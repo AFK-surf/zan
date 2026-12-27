@@ -115,7 +115,8 @@ ZanPeekBackdrop::~ZanPeekBackdrop() {
   }
 }
 
-void ZanPeekBackdrop::Set(double progress, const gfx::Point& center_in_screen) {
+void ZanPeekBackdrop::Set(double progress, const gfx::Point& center_in_screen,
+                          double shown) {
   views::View* const pages = pages_.view();
   if (!group_ || !pages) {
     return;
@@ -125,10 +126,11 @@ void ZanPeekBackdrop::Set(double progress, const gfx::Point& center_in_screen) {
                            pages->GetBoundsInScreen().OffsetFromOrigin());
   group_->SetTransform(gfx::TransformAboutPivot(
       center, gfx::Transform::MakeScale(static_cast<float>(look.scale))));
-  group_->SetOpacity(static_cast<float>(look.opacity));
+  group_->SetOpacity(static_cast<float>(
+      look.opacity * (std::max)(shown, peek_motion::kUnseen)));
   // The card's edge has left the strip: its shadow goes altogether.
   SetCardSideShadowOpacity(side_shadow_.view(),
-                           static_cast<float>(1 - progress));
+                           static_cast<float>((1 - progress) * shown));
 }
 
 }  // namespace zan

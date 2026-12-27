@@ -15,6 +15,7 @@
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_peek_switch.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/page_zoom.h"
@@ -131,6 +132,13 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // next to the active tab, then closes Peek.
   PromoteResult PromoteToSplit();
 
+  // The way back: `page`, a pane of the active Split View, shown in Peek over
+  // the page of the other pane. CanReturn: neither pinned nor a Favorite, and
+  // one Peek may show (a page in no tab is Peek's own).
+  static bool CanReturn(BrowserWindowInterface* browser,
+                        content::WebContents* page);
+  bool ReturnFromSplit(content::WebContents* page);
+
   bool IsOpen() const;
   bool IsActive() const;
 
@@ -215,6 +223,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void ReassertFocusIfBrowserTookIt(uint64_t generation);
   struct Opening;
   struct Closing;
+  struct Switch;
   class Afterglow;
   void AdoptContents(std::unique_ptr<content::WebContents> contents);
   void EndMotionsBeforeOpen(bool shown);
@@ -235,16 +244,27 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void CancelOpening();
   // kMoving: the card moves back when it can; kAtOnce: no motion (the browser
   // window going); kTornDown: the Peek widget is being destroyed natively, the
-  // close ends at once, the widget not hidden.
-  enum class CloseKind { kMoving, kAtOnce, kTornDown };
+  // close ends at once, the widget not hidden; kSwitch: the page is in a pane
+  // now, the card goes there.
+  enum class CloseKind { kMoving, kAtOnce, kTornDown, kSwitch };
   bool CloseInternal(CloseKind kind);
+  PromoteResult PromoteToSplit(CloseKind kind);
   // A button of the header; false: it is the header's to do, to the page.
   bool OnHeaderButton(SplitHeaderIntent intent);
   // Open as Tab / Split View from the header buttons: as the other promotions,
-  // then the new tab pulses or drops in.
+  // but the new tab pulses, and the card and the page behind go to their panes.
   void PromoteFromButton(bool split);
+  // Between Peek and Split View, both ways: pictures of both pages are put over
+  // them, then travel as the page goes. Where that cannot be, it goes at once.
+  bool SwitchToSplit();
+  void BeginSwitch(bool to_split,
+                   content::WebContents* page,
+                   content::WebContents* behind);
+  void OnSwitchPictures(uint64_t generation, PeekPictures pictures);
+  void OnSwitchCovered();
+  // Off before the page went anywhere.
+  void AbandonSwitch();
   void StartAfterglow(base::WeakPtr<content::WebContents> page,
-                      bool split,
                       uint64_t generation);
   void OnAfterglowDone(uint64_t generation);
   // How a close ends: its widget hidden; or being destroyed natively (not
@@ -254,6 +274,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // widget and page deleted after this call stack. Only that close.
   void FinishClosing(uint64_t generation,
                      ClosingEnd end = ClosingEnd::kHide);
+  // The same, cut short between Peek and Split View: once the browser window,
+  // drawn on its own, shows the pages again.
+  void FinishClosingOverPages(uint64_t generation);
   void PostDeletePending();
   // Detaches the WebContents from the WebView and this delegate (cancelling
   // its JavaScript dialogs first) and returns ownership to the caller. May
@@ -342,6 +365,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   std::unique_ptr<Afterglow> afterglow_;
   uint64_t afterglow_generation_ = 0;
   base::OneShotTimer afterglow_deadline_;
+  std::unique_ptr<Switch> switch_;
+  uint64_t switch_generation_ = 0;
   std::unique_ptr<Closing> closing_;
   uint64_t closing_generation_ = 0;
   base::OneShotTimer closing_deadline_;

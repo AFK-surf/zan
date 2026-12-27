@@ -39,8 +39,10 @@ class ZanPeekBackdrop {
   ~ZanPeekBackdrop();
 
   // `progress`: 0 the pages as they are, 1 fully receded, about
-  // `center_in_screen`.
-  void Set(double progress, const gfx::Point& center_in_screen);
+  // `center_in_screen`. `shown`: how much of them is seen (their picture is
+  // over them, else).
+  void Set(double progress, const gfx::Point& center_in_screen,
+           double shown = 1);
 
  private:
   views::ViewTracker pages_;

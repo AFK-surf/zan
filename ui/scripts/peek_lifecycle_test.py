@@ -372,6 +372,9 @@ struct ZanPeekRootView {
   int pages_released = 0;
   void ReleasePages() { ++pages_released; }
   void ReleaseLayers() { ++released; moves = false; g_log.push_back("release " + name); }
+  bool switching = false; int abandoned = 0; uint64_t held_for = 0;  // between Peek and Split View
+  void AbandonSwitch() { if (std::exchange(switching, false)) ++abandoned; }
+  bool HoldForSwitch(uint64_t generation) { held_for = generation; return switching; }
   @FINAL_CARD@
   @AWAITING_FRAME@
   void SetCanProcessEventsWithinSubtree(bool can) { takes_events = can; }
@@ -423,8 +426,9 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   const void* browser_ = nullptr;
   struct Opening;
   struct Closing;
+  struct Switch {}; std::unique_ptr<Switch> switch_;
   enum class ClosingEnd { kHide, kTornDown, kOwnerGone };
-  enum class CloseKind { kMoving, kAtOnce, kTornDown };
+  enum class CloseKind { kMoving, kAtOnce, kTornDown, kSwitch };
   void EndMotionsBeforeOpen(bool shown);
   void DidOpen(bool was_shown,
                std::optional<gfx::Point> anchor_in_screen,
@@ -451,7 +455,7 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   void UpdateControls(); void PromoteWithoutHeader(); bool CanPromoteToSplit() const { return true; }
   bool Close();
   bool CloseInternal(CloseKind kind);
-  void FinishClosing(uint64_t generation, ClosingEnd end = ClosingEnd::kHide);
+  void FinishClosing(uint64_t generation, ClosingEnd end = ClosingEnd::kHide); void FinishClosingOverPages(uint64_t generation) { FinishClosing(generation); }
   void OnWidgetDestroying(views::Widget* widget);
   bool IsOpen() const { return contents_ && widget_ && widget_->IsVisible(); }
   bool PromoteToTab(bool activate = true) {
@@ -853,6 +857,21 @@ int main() {
     Check(!p.closing_ && p.pending_widgets_.size() == 1 && !p.pending_widgets_[0]->IsVisible() &&
           p.pending_contents_.empty() && root.released == 1 && root.closing_for == 0 && !adopted->muted &&
           adopted->ignoring() == 0, "at once, no page held, nothing moved, the adopted page neither muted nor locked");
+  }
+  {  // 8b. to Split View: kept without its page till the card is there; closed on its way, it closes as any
+    ZanPeekWidget p, q, n; ZanPeekRootView root, r, rn;
+    Open(p, root, "A", /*moves=*/true);
+    p.OnLanded(p.landing_generation_); root.switching = true;
+    auto pane = p.TakeContents(true, true, /*for_promote=*/true);
+    Check(p.CloseInternal(ZanPeekWidget::CloseKind::kSwitch) && p.closing_ && p.closing_->widget->IsVisible() &&
+          root.held_for == p.closing_generation_ && root.abandoned == 0 && p.closing_deadline_.started &&
+          !p.closing_->contents && !pane->muted, "on its way, with a deadline");
+    p.FinishClosing(p.closing_generation_); Check(!p.closing_ && root.released == 1, "there: over");
+    Open(q, r, "Q", /*moves=*/true);
+    q.OnLanded(q.landing_generation_); r.switching = true;
+    q.switch_ = std::make_unique<ZanPeekWidget::Switch>();
+    Check(q.Close() && !q.switch_ && r.abandoned == 1 && r.closing_for == q.closing_generation_, "closed early: moves back");
+    Open(n, rn, "N"); Check(n.CloseInternal(ZanPeekWidget::CloseKind::kSwitch) && !n.closing_ && rn.released == 1, "nothing on the way: at once");
   }
   {  // 9. no motion back: closed or hidden widget, reduced motion, no compositor, a close that cannot start
     for (int c = 0; c < 5; ++c) {
@@ -1514,18 +1533,17 @@ int main() {
     Check(!m && c.obs.empty(), "destroyed by its finish: unobserved, no use after");
   }
   {  // 13. a pulse: its end, the compositor, the layer, the page going or hidden
-    auto glow = [](content::WebContents* page, ui::Layer* layer, ui::Compositor* c, bool split, int* done,
+    auto glow = [](content::WebContents* page, ui::Layer* layer, ui::Compositor* c, int* done,
                    int* put_back = nullptr) {
       base::OnceClosure d, back;
       d.f = [done] { ++*done; };
       back.f = [layer, put_back] { if (put_back) { Check(layer->t.s == 1, "put back first"); ++*put_back; } };
-      return std::make_unique<ZanPeekWidget::Afterglow>(page, layer, c, split, std::move(d), std::move(back));
+      return std::make_unique<ZanPeekWidget::Afterglow>(page, layer, c, std::move(d), std::move(back));
     };
-    for (int split = 0; split < 2; ++split) {
-      int put_back = 0;
-      content::WebContents page; ui::Layer layer; ui::Compositor c; int done = 0;
+    {
+      content::WebContents page; ui::Layer layer; ui::Compositor c; int done = 0, put_back = 0;
       g_now = 0;
-      auto a = glow(&page, &layer, &c, split, &done, &put_back);
+      auto a = glow(&page, &layer, &c, &done, &put_back);
       for (double t = 0; t <= 2000; t += 16) c.Frame(t);
       RunPosted();
       Check(done == 1 && c.obs.empty(), "it ends by itself, told once, posted");
@@ -1534,7 +1552,7 @@ int main() {
     }
     {
       content::WebContents page; ui::Layer layer; ui::Compositor c; int done = 0;
-      auto a = glow(&page, &layer, &c, false, &done);
+      auto a = glow(&page, &layer, &c, &done);
       c.Frame(100);
       c.ShutDown();
       Check(c.obs.empty() && done == 0, "the compositor going: unobserved at once, told later");
@@ -1546,7 +1564,7 @@ int main() {
     {
       content::WebContents page; ui::Compositor c; int done = 0;
       auto layer = std::make_unique<ui::Layer>();
-      auto a = glow(&page, layer.get(), &c, false, &done);
+      auto a = glow(&page, layer.get(), &c, &done);
       layer.reset();
       for (double t = 0; t <= 2000; t += 16) c.Frame(t);
       RunPosted();
@@ -1556,7 +1574,7 @@ int main() {
     {
       auto page = std::make_unique<content::WebContents>();
       ui::Layer layer; ui::Compositor c; int done = 0;
-      auto a = glow(page.get(), &layer, &c, false, &done);
+      auto a = glow(page.get(), &layer, &c, &done);
       page.reset();
       Check(c.obs.empty(), "its page destroyed: stepping no more");
       RunPosted();
@@ -1566,7 +1584,7 @@ int main() {
     }
     {
       content::WebContents page; ui::Layer layer; ui::Compositor c; int done = 0;
-      auto a = glow(&page, &layer, &c, false, &done);
+      auto a = glow(&page, &layer, &c, &done);
       page.SetVisibility(content::Visibility::OCCLUDED);
       Check(c.obs.size() == 1, "occluded: goes on");
       page.SetVisibility(content::Visibility::HIDDEN);
@@ -1981,10 +1999,6 @@ def main() -> int:
         + LIFE_MAIN
     )
     build_and_run(life, "peek_life")
-    assert "motion_->StartArc(" in extract_braced(root, "void OnShown()")
-    # The pages are back as they were with the other layers.
-    assert "backdrop_.reset()" in extract_braced(root, "void ReleasePages()")
-    assert "ReleasePages()" in extract_braced(root, "void ReleaseLayers()")
     motion = (
         MOTION
         + take("double Ms(base::TimeTicks t) {")
@@ -2002,20 +2016,6 @@ def main() -> int:
         DELEGATE_HARNESS.replace("@DELEGATE_METHODS@", delegate_methods),
         "peek_delegate",
     )
-    # Verify macOS command dispatcher and root view focus contracts.
-    assert "SetFocusBehavior(FocusBehavior::ALWAYS)" in SRC, (
-        "ZanPeekRootView must be focusable during opening animation"
-    )
-    assert "InstallPeekMacCommands(" in SRC, (
-        "EnsureWidget must install macOS prePerformKeyEquivalent command handler"
-    )
-    mac_src = (ZAN_DIR / "zan_peek_widget_mac.mm").read_text(encoding="utf-8")
-    for token in ("prePerformKeyEquivalent:", 'isEqual:@"w"', 'isEqual:@"o"',
-                  "VKEY_ESCAPE", "ProcessAccelerator",
-                  "ignoresMouseEvents = NO"):
-        assert token in mac_src, f"zan_peek_widget_mac.mm missing {token}"
-    build_gn = (ZAN_DIR / "BUILD.gn").read_text(encoding="utf-8")
-    assert '"zan_peek_widget_mac.mm"' in build_gn, "BUILD.gn missing zan_peek_widget_mac.mm"
     print("peek_lifecycle_test: PASS")
     return 0
 

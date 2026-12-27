@@ -30,6 +30,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_pane_drag.h"
+#include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_split_header_color_policy.h"
 #include "chrome/browser/ui/zan/zan_split_header_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
@@ -146,6 +147,14 @@ class ZanInvarSplitHeader final
 #endif
   }
 
+  int width_on_screen() const {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    return composited() && mounted() ? RemoteLayerWidth(loader_, surface_) : 0;
+#else
+    return 0;
+#endif
+  }
+
   // On the Peek card (CreatePeekHeader).
   void BecomePeek(base::RepeatingCallback<bool(SplitHeaderIntent)> takes) {
     takes_ = std::move(takes);
@@ -161,9 +170,14 @@ class ZanInvarSplitHeader final
     }
   }
   bool on_peek() const { return !takes_.is_null(); }
-  void UpdatePeek(content::WebContents* wc, bool can_split) {
-    can_split_ = can_split;
-    UpdateState(wc, /*is_in_split=*/true, /*is_active=*/true);
+  void UpdatePeek(content::WebContents* wc, const PeekHeaderLook& look) {
+    look_ = look;
+    UpdateState(wc, /*is_in_split=*/true, look.active);
+  }
+  void SetDrawnWidth(int width) {
+    if (drawn_width_ == width) return;
+    drawn_width_ = width;
+    Sync();
   }
   void SetAtRest(bool at_rest) {
     if (at_rest_ == at_rest) return;
@@ -218,7 +232,7 @@ class ZanInvarSplitHeader final
     stand_in_->layer()->SetRoundedCornerRadius(top_radii);
     if (!mounted()) return;
     if (on_peek() && composited()) {
-      // (cut here, with the card)
+      // (cut here, not where it is drawn: that is another width on the way)
       layer()->SetRoundedCornerRadius(top_radii_);
       Push();
       return;
@@ -236,7 +250,9 @@ class ZanInvarSplitHeader final
     auto weak = weak_.GetWeakPtr();
     stand_in_->SetBoundsRect(GetLocalBounds());
     if (carried_ && !composited()) return;
-    host_->SetBoundsRect(GetLocalBounds());
+    gfx::Rect drawn = GetLocalBounds();
+    if (drawn_width_ > 0) drawn.set_width(drawn_width_);
+    host_->SetBoundsRect(drawn);
     if (!weak) return;
     SyncInvarNativeViewBoundsPlatform(host_, loader_->native_view()(surface_),
                                       0, 0, false, false, false, 0, kSplitHeaderHeight);
@@ -577,10 +593,13 @@ class ZanInvarSplitHeader final
     snap.Set("active", is_active_);
     snap.Set("darkMode", dark_mode_);
     snap.Set("isPrivate", is_private_);
-    snap.Set("paneDragV1", !on_peek());
-    if (on_peek()) {
+    const bool peek = on_peek() && look_.peek;
+    snap.Set("paneDragV1", !peek);
+    if (peek) {
       snap.Set("peek", true);
-      snap.Set("canSplit", can_split_);
+      snap.Set("canSplit", look_.can_split);
+    } else {
+      snap.Set("canPeek", ZanPeekWidget::CanReturn(browser_.get(), wc));
     }
     snap.Set("cornerRadius", static_cast<double>(
         top_radii_.upper_left() > 0.0f ? top_radii_.upper_left() : 8.0f));
@@ -717,6 +736,10 @@ class ZanInvarSplitHeader final
         return true;  // (over already: above)
       case SplitHeaderIntent::kOpenAsTab:
         return false;  // (Peek's: above)
+      case SplitHeaderIntent::kReturnToPeek:
+        if (auto* peek = ZanPeekWidget::FromBrowser(browser_.get()))
+          return peek->ReturnFromSplit(wc);
+        return false;
       case SplitHeaderIntent::kSplit:
         if (!sidebar_) return false;
         if (model->active_index() != idx) model->ActivateTabAt(idx);
@@ -757,6 +780,13 @@ class ZanInvarSplitHeader final
     DetachRwhObserver();
     CancelSampling();
     sampled_bg_.reset();
+    // A page going between Peek and a pane keeps its color.
+    for (const ZanInvarSplitHeader* h : LiveHeaders()) {
+      if (wc && h != this && h->page() == wc && h->sampled_bg_) {
+        sampled_bg_ = h->sampled_bg_;
+        guessed_ = h->guessed_;
+      }
+    }
     GuessGround();
     Observe(wc);
     RebindRwhObserver();
@@ -919,9 +949,10 @@ class ZanInvarSplitHeader final
   int drag_tab_id_ = -1;
   // On the Peek card: what sees its buttons first, and what it is drawn as.
   base::RepeatingCallback<bool(SplitHeaderIntent)> takes_;
-  bool can_split_ = true;
+  PeekHeaderLook look_;
   bool at_rest_ = true;
   bool aside_ = false;
+  int drawn_width_ = 0;
   std::string last_;
   base::WeakPtrFactory<ZanInvarSplitHeader> weak_{this};
 };
@@ -991,22 +1022,28 @@ std::unique_ptr<views::View> CreatePeekHeader(
   header->BecomePeek(std::move(takes));
   return header;
 }
-int UpdatePeekHeader(views::View* header, content::WebContents* wc, bool can_split) {
-  AsPeek(header)->UpdatePeek(wc, can_split);
+int UpdatePeekHeader(views::View* header, content::WebContents* wc, const PeekHeaderLook& look) {
+  AsPeek(header)->UpdatePeek(wc, look);
   return AsPeek(header)->mounted() ? kSplitHeaderHeight : 0;
 }
 void SetPeekHeaderCorners(views::View* header, float radius) {
   AsPeek(header)->SetTopCorners(gfx::RoundedCornersF(radius, radius, 0, 0));
 }
+void SetPeekHeaderDrawnWidth(views::View* header, int width) { AsPeek(header)->SetDrawnWidth(width); }
 void SetPeekHeaderAtRest(views::View* header, bool at_rest) { AsPeek(header)->SetAtRest(at_rest); }
 void SetPeekHeaderAside(views::View* header, bool aside) { AsPeek(header)->SetAside(aside); }
 bool PeekHeaderTakesViews(const views::View* header) { return AsPeek(header)->composited(); }
+int PeekHeaderWidthOnScreen(const views::View* header) { return AsPeek(header)->width_on_screen(); }
 bool PeekHeaderPresented(const views::View* header) { return AsPeek(header)->presented(); }
 SkColor PeekHeaderGround(const views::View* header) { return AsPeek(header)->ground(); }
 
 gfx::Rect SplitPaneBoundsInScreen(BrowserWindowInterface* browser, const content::WebContents* wc) {
   const ZanInvarSplitHeader* h = PaneHeader(browser, wc);
   return h && h->mounted() && h->GetVisible() ? h->parent()->GetBoundsInScreen() : gfx::Rect();
+}
+bool SplitPaneHeaderPresented(BrowserWindowInterface* browser, const content::WebContents* wc) {
+  const ZanInvarSplitHeader* h = PaneHeader(browser, wc);
+  return h && h->presented();
 }
 
 }  // namespace zan

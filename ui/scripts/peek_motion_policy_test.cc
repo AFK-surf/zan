@@ -1,8 +1,9 @@
-// Mock host: card, backdrop and promotion effects.
+// Mock host: card, backdrop, promotion pulse and the way to and from Split View.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -34,25 +35,6 @@ void TestCubicBezier() {
 }
 
 
-struct DropGolden {
-  double t, scale, opacity;
-};
-const std::vector<DropGolden> kSplitDrop = {
-    {0, 0.970000000000, 0.00000000000},
-    {50, 0.970000000000, 0.00000000000},
-    {99, 0.970000000000, 0.00000000000},
-    {100, 0.970000000000, 0.00000000000},
-    {108.333, 0.972614620686, 0.0871540228754},
-    {116.667, 0.978492278400, 0.283075946666},
-    {125, 0.985310211839, 0.510340394619},
-    {150, 0.999945494663, 0.998183155449},
-    {175, 1.00278557762, 1.00000000000},
-    {200, 1.00110781641, 1.00000000000},
-    {250, 0.999750544647, 0.991684821568},
-    {299, 1.00001453831, 1.00000000000},
-    {300, 1.00000000000, 1.00000000000},
-    {350, 1.00000000000, 1.00000000000},
-};
 // Open as Tab pulse: keyframes [1, 1.005, 1], 250 ms ease-in-out.
 const std::vector<std::pair<double, double>> kPulse = {
     {0, 1.00000000000},
@@ -68,12 +50,7 @@ const std::vector<std::pair<double, double>> kPulse = {
 
 };
 
-void TestSplitDropAndPulse() {
-  for (const DropGolden& g : kSplitDrop) {
-    const pm::Drop d = pm::SplitDrop(g.t);
-    Check(Near(d.scale, g.scale), "split drop scale", g.t);
-    Check(Near(d.opacity, g.opacity), "split drop opacity", g.t);
-  }
+void TestPulse() {
   for (const auto& [t, scale] : kPulse) {
     Check(Near(pm::ExpandPulse(t), scale), "expand pulse", t);
   }
@@ -168,12 +145,123 @@ void TestMotion() {
   Check(resize.At(30).finished, "resize ends closing");
 }
 
+void TestSwitch() {
+  // `ready`: when the pages are drawn where they go; never, in the last.
+  for (const std::optional<double> ready :
+       {std::optional<double>(0), std::optional<double>(90),
+        std::optional<double>(500), std::optional<double>()}) {
+    for (const bool to_split : {true, false}) {
+      pm::SwitchFrame last = pm::SwitchAt(0, ready, to_split);
+      Check(last.move == 0 && last.cover == 1 && !last.done && last.pages == 0,
+            "starts as it was");
+      double done_at = -1;
+      for (int t = 0; t <= 1200; t += 4) {
+        const pm::SwitchFrame f = pm::SwitchAt(t, ready, to_split, 40);
+        Check(f.move >= last.move - 1e-9 && f.move - last.move < 0.12 &&
+                  f.cover <= last.cover + 1e-9 && last.cover - f.cover < 0.08 &&
+                  f.pages >= last.pages - 1e-9 && f.done >= last.done &&
+                  f.next >= last.next - 1e-9 && f.next - last.next < 0.08 &&
+                  f.ahead >= f.move &&
+                  Near(f.ahead, pm::SwitchAt(t + 40, ready, to_split).move),
+              "one way, without a jump", t);
+        if (t < ready.value_or(pm::kSwitchWaitMs)) {
+          Check(f.cover == 1, "the pictures stay till the pages are drawn", t);
+        }
+        Check(f.cover == 1 || (f.move == 1 && f.next == 1),
+              "the pages show only once pictures of them lie on them", t);
+        Check(to_split ? f.cover == 1 || f.pages == 1 : Near(f.cover + f.pages, 1),
+              "the page behind is never missing", t);
+        if (f.done && done_at < 0) {
+          done_at = t;
+          Check(f.move == 1 && f.cover == 0 && f.pages == 1, "ends there", t);
+        }
+        last = f;
+      }
+      Check(done_at >= pm::kSwitchMs && done_at < 1000, "ends in time", done_at);
+    }
+  }
+  const pm::Rect a{0, 0, 100, 200}, b{50, 10, 300, 180};
+  const pm::Rect m = pm::Between(a, b, 0.5), e = pm::Between(a, b, 1);
+  Check(m.x == 25 && m.y == 5 && m.w == 200 && m.h == 190 && e.x == b.x &&
+            e.w == b.w && e.h == b.h,
+        "between two places");
+}
+
+// However late what is drawn comes, the header is as wide as its card.
+void TestHeaderLead() {
+  for (const int late : {1, 2, 4}) {  // frames
+    pm::HeaderLead lead;
+    std::vector<int> asked;
+    double before = 0;
+    for (int frame = 0; frame < 60; ++frame) {
+      const double now = frame * 16.0;
+      const auto width = [](double t) {
+        return static_cast<int>(std::lround(400 + t));
+      };
+      const int on_screen =
+          asked.empty() ? 400 : asked[std::max(0, frame - late)];
+      const double ahead = lead.At(now, on_screen);
+      Check(now + ahead >= before, "never back", now);
+      before = now + ahead;
+      asked.push_back(width(now + ahead));
+      lead.Ask(now, asked.back());
+      if (frame > 30) {
+        Check(std::abs(on_screen - width(now)) <= 2, "as wide as the card", now);
+      }
+    }
+  }
+}
+
+// A column of text `text_w` wide from `left`, on plain paper.
+struct Page {
+  int left, text_w;
+  int operator()(int x, int y) const {
+    const int at = x - left;
+    return at < 0 || at >= text_w || y % 24 > 12 ? 250
+                                                 : 30 + (at * 37 + y * 11) % 90;
+  }
+};
+
+void TestPictures() {
+  // Laid out for 460 and for 750: at the left, in the middle, and as wide as it
+  // may be (560), which is neither.
+  const auto place = [](Page narrow, Page wide) {
+    return pm::PlaceInWider(narrow, 460, wide, 750, 700);
+  };
+  Check(place({20, 300}, {20, 300}) == 0, "content at the left stays there");
+  Check(place({80, 300}, {225, 300}) == 145, "centered content");
+  Check(place({0, 460}, {95, 560}) == 95, "content as wide as it may be");
+  Check(place({0, 0}, {0, 0}) == 145, "a blank page: the middle");
+  Check(pm::PlaceInWider(Page{0, 9}, 460, Page{0, 9}, 460, 700) == 0,
+        "as wide as before");
+  Check(pm::LeftMargin(Page{95, 560}, 750, 700) == 95 &&
+            pm::LeftMargin(Page{0, 0}, 750, 700) == 0,
+        "where content begins");
+  Check(pm::GuessPlace(750, 460, 95) == -95 && pm::GuessPlace(750, 460, 200) == -145 &&
+            pm::GuessPlace(460, 750, 0) == 145,
+        "content never leaves a narrower page");
+  for (const double to : {0.0, 95.0, -145.0}) {
+    double last = 0;
+    for (double t = 0; t <= 1; t += 0.01) {
+      const auto at = pm::PlacePictures(t, pm::Clamp01(t * 3 - 1), to / 2, to);
+      Check(Near(at.old_x - at.next_x, to), "content lies on content", t);
+      Check(std::abs(at.old_x - last) < 4, "without a jump", t);
+      last = at.old_x;
+    }
+    const auto end = pm::PlacePictures(1, 1, to / 2, to);
+    Check(Near(end.next_x, 0) && Near(pm::PlacePictures(0, 0, 9, to).old_x, 0),
+          "from where the old one lay to where the next one does");
+  }
+}
 }  // namespace
 
 int main() {
   TestCubicBezier();
-  TestSplitDropAndPulse();
+  TestPulse();
   TestLayout();
   TestMotion();
+  TestSwitch();
+  TestPictures();
+  TestHeaderLead();
   std::printf("peek_motion_policy_test: PASS (%d checks)\n", g_checks);
 }

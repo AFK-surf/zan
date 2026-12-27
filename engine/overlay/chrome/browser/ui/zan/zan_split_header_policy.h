@@ -26,7 +26,7 @@ constexpr uint32_t SplitHeaderGround(bool active, bool dark, bool is_private) {
 enum class SplitHeaderIntent {
   kActivate, kBack, kForward, kReload, kStop, kCopy, kAddress, kSite, kDrmCard,
   kSplit, kClose,
-  kBeginPaneDrag, kEndPaneDrag, kCancelPaneDrag, kOpenAsTab,
+  kBeginPaneDrag, kEndPaneDrag, kCancelPaneDrag, kOpenAsTab, kReturnToPeek,
 };
 
 // Peek's address field (DIP, in the header): between the same buttons on
@@ -60,7 +60,8 @@ constexpr std::optional<SplitHeaderIntent> SplitHeaderRoute(
     if (method == "endPaneDrag") return kEndPaneDrag;
     if (method == "cancelPaneDrag") return kCancelPaneDrag;
     if (method == "openAsTab") return kOpenAsTab;
-      return std::nullopt;
+    if (method == "returnToPeek") return kReturnToPeek;
+    return std::nullopt;
   }
   if (fields == 2 && method == "beginPaneDrag" && rect.x >= 0 && rect.y >= 0 &&
       rect.x < width && rect.y < kSplitHeaderHeight) {
