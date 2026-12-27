@@ -32,6 +32,9 @@ class ZanInvarLoader {
   static ZanInvarLoader* ForSurface(std::string_view kind);
   static ZanInvarLoader* ForSidebar() { return ForSurface("sidebar"); }
   static ZanInvarLoader* RemoteIfLoaded();
+#if BUILDFLAG(IS_WIN)
+  static bool IsRemoteLoadAttempted();
+#endif
 #else
   static ZanInvarLoader* ForSidebar() { return Get(); }
 #endif
