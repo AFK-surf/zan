@@ -5,9 +5,12 @@
 #include <utility>
 
 #include "base/command_line.h"
+#include "base/containers/span.h"
+#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/important_file_writer.h"
+#include "base/json/json_reader.h"
 #include "base/logging.h"
 #include "base/process/launch.h"
 #include "base/process/process.h"
@@ -69,6 +72,78 @@ SyncOAuthConfig ReadSyncOAuthConfigBlocking(const base::FilePath& exe_dir) {
     return SyncOAuthConfig{};
   }
   return ParseSyncOAuthConfigFromVersionJson(raw);
+}
+
+SyncInboxSpacesReadResult::SyncInboxSpacesReadResult() = default;
+SyncInboxSpacesReadResult::SyncInboxSpacesReadResult(
+    SyncInboxSpacesReadResult&&) = default;
+SyncInboxSpacesReadResult& SyncInboxSpacesReadResult::operator=(
+    SyncInboxSpacesReadResult&&) = default;
+SyncInboxSpacesReadResult::~SyncInboxSpacesReadResult() = default;
+
+SyncInboxSpacesReadResult ReadSyncInboxSpacesBlocking(
+    const base::FilePath& user_data_dir,
+    std::string_view profile_id) {
+  SyncInboxSpacesReadResult res;
+  res.ok = false;
+  const base::FilePath sync_dir = GetProfileSyncDir(user_data_dir, profile_id);
+  if (sync_dir.empty()) {
+    res.error = "invalid_profile";
+    return res;
+  }
+  const base::FilePath inbox_path = sync_dir.AppendASCII("inbox.json");
+  base::File file(inbox_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!file.IsValid()) {
+    if (file.error_details() == base::File::FILE_ERROR_NOT_FOUND) {
+      res.ok = true;
+      res.has_spaces = false;
+      return res;
+    }
+    res.error = "inbox_unreadable";
+    return res;
+  }
+  // Read directly from the already-opened `base::File` (bounded to
+  // `kMaxSyncInboxJsonBytes`) to avoid a close-then-reopen TOCTOU window.
+  const int64_t length = file.GetLength();
+  if (length < 0 || length > static_cast<int64_t>(kMaxSyncInboxJsonBytes)) {
+    res.error = "inbox_read_failed";
+    return res;
+  }
+  if (length == 0) {
+    res.ok = true;
+    res.has_spaces = false;
+    return res;
+  }
+  std::string raw(static_cast<size_t>(length), '\0');
+  if (!file.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(raw))) {
+    res.error = "inbox_read_failed";
+    return res;
+  }
+  if (!IsSafeSyncJsonPayload(raw)) {
+    res.error = "inbox_unsafe_payload";
+    return res;
+  }
+  std::optional<base::DictValue> root =
+      base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
+  if (!root) {
+    res.error = "inbox_invalid_json";
+    return res;
+  }
+  const base::Value* spaces_val = root->Find("spaces");
+  if (!spaces_val) {
+    res.ok = true;
+    res.has_spaces = false;
+    return res;
+  }
+  const base::DictValue* spaces_dict = spaces_val->GetIfDict();
+  if (!spaces_dict) {
+    res.error = "inbox_invalid_spaces";
+    return res;
+  }
+  res.ok = true;
+  res.has_spaces = true;
+  res.spaces = spaces_dict->Clone();
+  return res;
 }
 
 SyncInboxInfo ReadSyncInboxBlocking(const base::FilePath& user_data_dir,

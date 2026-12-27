@@ -36,6 +36,27 @@ SyncStatusInfo ReadSyncStatusBlocking(const base::FilePath& user_data_dir,
 SyncInboxInfo ReadSyncInboxBlocking(const base::FilePath& user_data_dir,
                                     std::string_view profile_id);
 
+struct SyncInboxSpacesReadResult {
+  SyncInboxSpacesReadResult();
+  SyncInboxSpacesReadResult(SyncInboxSpacesReadResult&&);
+  SyncInboxSpacesReadResult& operator=(SyncInboxSpacesReadResult&&);
+  ~SyncInboxSpacesReadResult();
+  // True iff `inbox.json` was missing (`has_spaces == false`) or parsed cleanly
+  // without secret keys / syntax errors / mistyped `"spaces"`.
+  bool ok = true;
+  bool has_spaces = false;
+  std::string error;
+  base::DictValue spaces;
+};
+
+// Pure local read of the `"spaces"` object from
+// `<UserData>/sync/profiles/<profile>/inbox.json`. Strictly distinguishes
+// missing/empty (`ok == true, has_spaces == false`) from unreadable, corrupt,
+// secret-bearing, or mistyped payloads (`ok == false`).
+SyncInboxSpacesReadResult ReadSyncInboxSpacesBlocking(
+    const base::FilePath& user_data_dir,
+    std::string_view profile_id);
+
 // Dedicated ZanSharedStore origin ID for sync writes (prevents echo loops).
 static_assert(sizeof(uintptr_t) >= 8,
               "Zan desktop sync requires 64-bit uintptr_t");
