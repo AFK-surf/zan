@@ -26,6 +26,7 @@ int main() {
   assert(SplitHeaderRoute("toggleSplitView", 0, empty, 500) == kSplit);
   assert(SplitHeaderRoute("closePane", 0, empty, 500) == kClose);
   assert(SplitHeaderRoute("openAsTab", 0, empty, 500) == kOpenAsTab);
+  assert(SplitHeaderRoute("returnToPeek", 0, empty, 500) == kReturnToPeek);
   assert(!SplitHeaderRoute("unknown", 0, empty, 500).has_value());
   assert(!SplitHeaderRoute("closePane", 1, empty, 500).has_value());
 
