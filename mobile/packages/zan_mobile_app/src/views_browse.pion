@@ -1,0 +1,236 @@
+///| Arc Search browse surfaces: Screen 1 (Open to Search), Screen 2 (Full-Screen Reading + Floating Bar),
+///| Screen 3 (Page Action Sheet), Screen 6 (Incognito Privacy Shield), and bottom-docked Toast.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "ui"
+import "view"
+
+#render_thread
+fn surface_bottom_dock(parent : view::View, state : MobileAppState, active : MobileSurface) -> Unit {
+  let _ = parent.box(fn(wrap) {
+    let _ = wrap.shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true)).align_items(view::Along::Middle).padding(view::Live::By(fn() {
+      (mobile_tokens::safe_left(wrap) + mobile_tokens::sp_16, mobile_tokens::sp_8, inner_safe_right(wrap) + mobile_tokens::sp_16, mobile_tokens::safe_bottom(wrap) + mobile_tokens::sp_8)
+    }))
+    let _ = mobile_ui::Surface(wrap, kind=.Floating, radius=.Half(READING_BAR_H), children=fn(bar) {
+      let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(READING_BAR_H))).gap(view::Live::Is(mobile_tokens::sp_6)).padding(view::Live::Is((mobile_tokens::sp_6, 0.0, mobile_tokens::sp_6, 0.0))).align_items(view::Along::Middle)
+      let _ = mobile_ui::IconButton(bar, icon=invar_icons::search(), label=fn() { "Search" }, kind=if active == MobileSurface::Search { .Accent } else { .Plain }, on_press=fn() { state.open_new_search() })
+      let _ = mobile_ui::IconButton(bar, icon=invar_icons::layers(), label=fn() { "Tabs" }, kind=if active == MobileSurface::Tabs { .Accent } else { .Plain }, on_press=fn() { state.set_surface(MobileSurface::Tabs) })
+      let _ = mobile_ui::IconButton(bar, icon=invar_icons::compass(), label=fn() { "Spaces" }, kind=if active == MobileSurface::Spaces { .Accent } else { .Plain }, on_press=fn() { state.set_surface(MobileSurface::Spaces) })
+      let _ = mobile_ui::IconButton(bar, icon=invar_icons::settings(), label=fn() { "Settings" }, kind=if active == MobileSurface::Settings { .Accent } else { .Plain }, on_press=fn() { state.set_surface(MobileSurface::Settings) })
+    })
+  })
+}
+
+#render_thread
+fn search_surface(parent : view::View, state : MobileAppState) -> Unit {
+  let _ = parent.box(fn(col) {
+    let _ = col.fill()
+    let _ = col.box(fn(scroll_host) {
+      let _ = scroll_host.fill()
+      let _ = mobile_ui::ScrollColumn(scroll_host, top=fn(_) { 0.0 }, foot=fn(_) { 0.0 }, gap=mobile_tokens::sp_16, children=fn(body) {
+        let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::By(fn() {
+          (mobile_tokens::safe_left(body) + mobile_tokens::sp_16, mobile_tokens::safe_top(body) + mobile_tokens::sp_20, inner_safe_right(body) + mobile_tokens::sp_16, mobile_tokens::sp_24)
+        }))
+        let _ = body.box(fn(hdr) {
+          let _ = hdr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_12))
+          let _ = hdr.box(fn(ttl) { let _ = ttl.grow(view::Live::Is(1.0)); let _ = mobile_ui::Title(ttl, text=fn() { if state.is_incognito() { "Private Search" } else { "Zan" } }) })
+          let _ = mobile_ui::Chip(hdr, label=fn() { if state.is_incognito() { "Private On" } else { "Private" } }, selected=fn() { state.is_incognito() }, on_press=fn() { state.set_incognito(!state.is_incognito()) })
+        })
+        body.switch_by(fn() { if state.is_incognito() { state.incog_field_gen.get() } else { 0 } }, fn(slot, gen) {
+          let _ = slot.shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true))
+          let field = if gen == 0 { state.normal_search_field } else { state.incognito_search_field.v }
+          let _ = mobile_ui::SearchField(slot, field=field, placeholder=fn() { if gen == 0 { "Search or enter website" } else { "Private search or website" } }, on_submit=fn(raw) { let _ = state.submit_input(raw) })
+        })
+        body.show(fn() { state.input_error() != "" }, fn(err_row) { let _ = mobile_ui::Footnote(err_row, text=fn() { state.input_error() }) })
+        body.show(fn() { !state.is_incognito() }, fn(sug_col) {
+          let _ = sug_col.fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8))
+          let _ = mobile_ui::SectionHeader(sug_col, title=fn() { "Suggestions" })
+          sug_col.each(
+            fn() {
+              let urls : Array[String] = []
+              for it in state.suggestions_for(state.normal_search_field.text()) { urls.push(it.url) }
+              urls
+            },
+            fn(u) { u },
+            fn(row_host, url_sig) {
+              let _ = mobile_ui::ListRow(
+                row_host, icon=invar_icons::globe(),
+                title=fn() {
+                  let target = url_sig.get()
+                  for it in state.suggestions_for(state.normal_search_field.text()) { if it.url == target { return it.title } }
+                  mobile_core::display_host(target)
+                },
+                subtitle=fn() { mobile_core::display_host(url_sig.get()) },
+                on_press=fn() { let _ = state.open_url(url_sig.untracked()) },
+              )
+            },
+          )
+        })
+        body.show(fn() { state.is_incognito() }, fn(priv_note) {
+          let _ = mobile_ui::Surface(priv_note, kind=.Well, children=fn(box) {
+            let _ = box.padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_12, mobile_tokens::sp_16, mobile_tokens::sp_12))).gap(view::Live::Is(mobile_tokens::sp_4))
+            let _ = mobile_ui::Body(box, text=fn() { "Private Browsing" })
+            let _ = mobile_ui::Footnote(box, text=fn() { "Pages are isolated, never saved on restart, and shielded in the app switcher." })
+          })
+        })
+      })
+    })
+    surface_bottom_dock(col, state, MobileSurface::Search)
+  })
+}
+
+#render_thread
+fn reading_surface(parent : view::View, state : MobileAppState) -> Unit {
+  let _ = parent.box(fn(col) {
+    let _ = col.fill()
+    col.switch_by(fn() { state.active_banner_key() }, fn(bar, key) {
+      let _ = bar.shrink(view::Live::Is(0.0))
+      if key == "" { return }
+      let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).align_items(view::Along::Middle).padding(view::Live::By(fn() {
+        (mobile_tokens::safe_left(bar) + mobile_tokens::sp_16, mobile_tokens::safe_top(bar) + mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)
+      }))
+      if key == "input" { let _ = mobile_ui::Footnote(bar, text=fn() { state.input_error() }); return }
+      let _ = bar.box(fn(msg) { let _ = msg.grow(view::Live::Is(1.0)); let _ = mobile_ui::Footnote(msg, text=fn() { state.error_for(key) }) })
+      let _ = mobile_ui::Button(bar, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(key) })
+    })
+    let _ = col.box(fn(stage) {
+      let _ = stage.fill().padding(view::Live::By(fn() { (mobile_tokens::safe_left(stage), mobile_tokens::safe_top(stage), inner_safe_right(stage), 0.0) }))
+      stage.switch_by(fn() { state.active_stage_key() }, fn(pane, key) {
+        let _ = pane.fill()
+        if key == "" { let _ = pane.center(); let _ = mobile_ui::Footnote(pane, text=fn() { "Search or enter a website to begin." }); return }
+        let colon = key.index_of(":")
+        let id = if colon >= 0 { key.slice(0, colon) } else { key }
+        match state.browser_for(id) {
+          Some(nv) => { let _ = ui::native(pane, nv, kept=true).fill() }
+          None => {
+            let _ = pane.center().gap(view::Live::Is(mobile_tokens::sp_12))
+            let _ = mobile_ui::Footnote(pane, text=fn() { let e = state.error_for(id); if e != "" { e } else { "Could not open page." } })
+            let _ = mobile_ui::Button(pane, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(id) })
+          }
+        }
+      })
+    })
+    col.show(fn() { !ui::current().keyboard_up() }, fn(dock) { reading_bottom_bar(dock, state) })
+  })
+}
+
+#render_thread
+fn reading_bottom_bar(parent : view::View, state : MobileAppState) -> Unit {
+  let _ = parent.box(fn(wrap) {
+    let _ = wrap.shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true)).align_items(view::Along::Middle).padding(view::Live::By(fn() {
+      (mobile_tokens::safe_left(wrap) + mobile_tokens::sp_12, mobile_tokens::sp_8, inner_safe_right(wrap) + mobile_tokens::sp_12, mobile_tokens::safe_bottom(wrap) + mobile_tokens::sp_8)
+    }))
+    wrap.switch_by(fn() { state.reading_collapsed.get() }, fn(slot, collapsed) {
+      if collapsed {
+        let _ = mobile_ui::Surface(slot, kind=.Floating, radius=.Half(READING_BAR_COMPACT_H), children=fn(pill) {
+          let _ = pill.row(view::Live::Is(true)).height(view::Live::Is(Some(READING_BAR_COMPACT_H))).padding(view::Live::Is((mobile_tokens::sp_16, 0.0, mobile_tokens::sp_12, 0.0))).gap(view::Live::Is(mobile_tokens::sp_8)).align_items(view::Along::Middle)
+          let _ = mobile_ui::Caption(pill, text=fn() { active_domain_label(state) })
+          let _ = mobile_ui::IconButton(pill, icon=invar_icons::more_horizontal(), label=fn() { "Expand bar" }, kind=.Plain, on_press=fn() { state.reading_collapsed.set(false) })
+        })
+        return
+      }
+      let _ = mobile_ui::Surface(slot, kind=.Floating, radius=.Half(READING_BAR_H), children=fn(bar) {
+        let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(READING_BAR_H))).gap(view::Live::Is(mobile_tokens::sp_4)).padding(view::Live::Is((mobile_tokens::sp_6, 0.0, mobile_tokens::sp_6, 0.0))).align_items(view::Along::Middle)
+        let _ = mobile_ui::IconButton(bar, icon=invar_icons::chevron_left(), label=fn() { "Back" }, kind=.Plain, on_press=fn() { state.go_back_active() })
+        let _ = mobile_ui::IconButton(bar, icon=invar_icons::chevron_right(), label=fn() { "Forward" }, kind=.Plain, on_press=fn() { state.go_forward_active() })
+        let _ = bar.box(fn(dom) {
+          let _ = dom.grow(view::Live::Is(1.0)).center().padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
+          let _ = mobile_ui::Button(dom, label=fn() { active_domain_label(state) }, kind=.Text, size=.S, on_press=fn() { state.reading_collapsed.set(true) })
+        })
+        let _ = mobile_ui::IconButton(bar, icon=invar_icons::more_horizontal(), label=fn() { "Page actions" }, kind=.Plain, on_press=fn() { state.page_sheet.open() })
+        let _ = mobile_ui::IconButton(bar, icon=invar_icons::layers(), label=fn() { "Tabs" }, kind=.Plain, on_press=fn() { state.set_surface(MobileSurface::Tabs) })
+        let _ = mobile_ui::IconButton(bar, icon=invar_icons::plus(), label=fn() { "New Search" }, kind=.Accent, on_press=fn() { state.open_new_search() })
+      })
+    })
+  })
+}
+
+fn active_domain_label(state : MobileAppState) -> String {
+  let _ = state.rev.get()
+  match state.manager.v.active_tab() {
+    Some(t) => {
+      let host = mobile_core::display_host(t.url)
+      let label = if host != "" { host } else { t.title }
+      if t.incognito { "Private: " + label } else { label }
+    }
+    None => if state.is_incognito() { "Private" } else { "Zan" }
+  }
+}
+
+#render_thread
+fn page_action_sheet(parent : view::View, state : MobileAppState) -> Unit {
+  let _ = mobile_ui::Sheet(parent, host=state.page_sheet, content=fn(body) {
+    let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_20)))
+    let _ = mobile_ui::SectionHeader(body, title=fn() { "Page Actions" })
+    body.show(fn() { !state.is_incognito() && state.desktop_sync_view().spaces.length() > 0 }, fn(pin_sec) {
+      let _ = pin_sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8))
+      let _ = mobile_ui::Footnote(pin_sec, text=fn() { "Pin to Space" })
+      let _ = mobile_ui::ChipRow(pin_sec, label=fn() { "Pin to Space" }, children=fn(row) {
+        row.each(
+          fn() { let ids : Array[String] = []; for sp in state.desktop_sync_view().spaces { ids.push(sp.id) }; ids },
+          fn(id) { id },
+          fn(host, sid_sig) {
+            let _ = mobile_ui::Chip(
+              host,
+              label=fn() {
+                let sid = sid_sig.get()
+                for sp in state.desktop_sync_view().spaces { if sp.id == sid { return sp.name } }
+                sid
+              },
+              selected=fn() { state.selected_space_id.get() == sid_sig.get() },
+              on_press=fn() {
+                let sid = sid_sig.untracked()
+                state.selected_space_id.set(sid)
+                let _ = state.pin_active_tab_to_space(sid)
+                state.page_sheet.close()
+              },
+            )
+          },
+        )
+      })
+    })
+    let _ = mobile_ui::ListRow(body, icon=invar_icons::copy(), title=fn() { "Copy Link" }, on_press=fn() { let _ = state.copy_active_url(); state.page_sheet.close() })
+    let _ = mobile_ui::ListRow(body, icon=invar_icons::rotate_cw(), title=fn() { "Reload" }, on_press=fn() { state.reload_active_tab(); state.page_sheet.close() })
+    let _ = mobile_ui::ListRow(body, icon=invar_icons::shield(), title=fn() { "New Private Tab" }, on_press=fn() { state.page_sheet.close(); state.open_new_search(incognito=true) })
+    let _ = mobile_ui::ListRow(body, icon=invar_icons::settings(), title=fn() { "Settings" }, on_press=fn() { state.page_sheet.close(); state.set_surface(MobileSurface::Settings) })
+  })
+}
+
+///| Bottom-docked floating toast above the bottom dock (never overlaps top headers or Duo right rail).
+#render_thread
+fn bottom_toast_overlay(parent : view::View, state : MobileAppState) -> Unit {
+  state.toast_layer.v = Some(parent)
+  let _ = parent.owns(fn() { state.stop_toast_timer(); state.toast_layer.v = None })
+  state.wind_toast_timer()
+  parent.show(fn() { state.toast_text.get() != "" }, fn(ov) {
+    let _ = ov.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).justify(view::Lies::End).align_items(view::Along::Middle).padding(view::Live::By(fn() {
+      let bottom = READING_BAR_H + mobile_tokens::safe_bottom(ov) + mobile_tokens::sp_24
+      (mobile_tokens::safe_left(ov) + mobile_tokens::sp_16, 0.0, inner_safe_right(ov) + mobile_tokens::sp_16, bottom)
+    }))
+    let _ = mobile_ui::Surface(ov, kind=.Floating, radius=.Half(READING_BAR_COMPACT_H), children=fn(pill) {
+      let _ = pill.points(view::Live::Is(true)).row(view::Live::Is(true)).min_height(view::Live::Is(Some(READING_BAR_COMPACT_H))).gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_6, mobile_tokens::sp_12, mobile_tokens::sp_6))).align_items(view::Along::Middle)
+      let _ = mobile_ui::Footnote(pill, text=fn() { state.toast_text.get() })
+      pill.show(fn() { state.toast_undo_tab.get().is_some() }, fn(u_host) {
+        let _ = mobile_ui::Button(u_host, label=fn() { "Undo" }, kind=.Text, size=.S, on_press=fn() {
+          if state.toast_undo_tab.untracked() is Some(tid) { let _ = state.undo_archive(tid) }
+        })
+      })
+    })
+  })
+}
+
+#render_thread
+fn incognito_privacy_shield(parent : view::View) -> Unit {
+  let _ = mobile_ui::Surface(parent, kind=.Canvas, fill_by=fn() { ZAN_SHIELD_BG }, children=fn(bg) {
+    let _ = bg.fill().center().gap(view::Live::Is(mobile_tokens::sp_16))
+    let _ = mobile_ui::Surface(bg, kind=.Well, radius=.Half(72.0), fill_by=fn() { ZAN_SHIELD_DISC }, children=fn(disc) {
+      let _ = disc.width(view::Live::Is(Some(72.0))).height(view::Live::Is(Some(72.0))).center()
+      let _ = mobile_ui::Glyph(disc, name=invar_icons::shield(), size=32.0, ink=.Accent)
+    })
+    let _ = mobile_ui::Title(bg, text=fn() { "Private Browsing Hidden" })
+    let _ = mobile_ui::Footnote(bg, text=fn() { "Return to Zan to continue your private session." })
+  })
+}

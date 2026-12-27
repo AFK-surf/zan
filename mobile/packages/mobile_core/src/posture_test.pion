@@ -1,0 +1,29 @@
+///| Unit tests for device posture classification and iPhone Duo safe-rail geometry.
+
+test "classify_posture distinguishes CompactPhone, DuoCover, DuoPortrait, DuoLandscape, and short phone landscape" {
+  // Standard iPhone & Android phones -> CompactPhone, 0 right rail, no split pane.
+  for sz in [(390.0, 844.0), (402.0, 874.0), (412.0, 915.0), (844.0, 390.0)] {
+    let m = posture_metrics(sz.0, sz.1)
+    debug_assert(m.posture == DevicePosture::CompactPhone, "expected CompactPhone for \{sz.0}x\{sz.1}")
+    debug_assert(m.right_system_rail_pt == 0.0, "no right rail on CompactPhone")
+    debug_assert(!m.split_pane && m.bottom_dock, "single-column with bottom dock")
+  }
+
+  // iPhone Duo cover screen (466x678) -> DuoCover, 84pt right rail, single-column.
+  let cover = posture_metrics(466.0, 678.0)
+  debug_assert(cover.posture == DevicePosture::DuoCover, "466x678 is DuoCover")
+  debug_assert(cover.right_system_rail_pt == 84.0, "DuoCover reserves 84pt right rail")
+  debug_assert(!cover.split_pane && cover.bottom_dock, "DuoCover stays single-column")
+
+  // iPhone Duo unfolded portrait (669x951) -> DuoPortrait, NO right rail, wide reading + bottom dock.
+  let portrait = posture_metrics(669.0, 951.0)
+  debug_assert(portrait.posture == DevicePosture::DuoPortrait, "669x951 is DuoPortrait")
+  debug_assert(portrait.right_system_rail_pt == 0.0, "DuoPortrait has NO right system rail")
+  debug_assert(!portrait.split_pane && portrait.wide_reading && portrait.bottom_dock, "DuoPortrait wide + bottom dock")
+
+  // iPhone Duo unfolded landscape (951x669) -> DuoLandscape, 84pt right rail, split pane.
+  let land = posture_metrics(951.0, 669.0)
+  debug_assert(land.posture == DevicePosture::DuoLandscape, "951x669 is DuoLandscape")
+  debug_assert(land.right_system_rail_pt == 84.0, "DuoLandscape reserves 84pt right rail")
+  debug_assert(land.split_pane && land.sidebar_width_pt > 200.0 && land.wide_reading, "DuoLandscape uses split pane")
+}

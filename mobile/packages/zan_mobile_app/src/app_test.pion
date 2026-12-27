@@ -174,22 +174,32 @@ test "invalid initial URL recovers cleanly and Archive Stale respects real clock
   assert_all_views_closed(t, "recovery-and-archive")
 }
 
-test "walking skeleton passes mobile_audit::assert_mobile_native and assert_idle_quiet on iOS and Android" {
+test "Arc Search shell passes mobile_audit::assert_mobile_native and assert_idle_quiet on iOS and Android" {
   for android in [false, true] {
     for dark in [false, true] {
       let now = signals::ref_new(1000L)
-      let state = MobileAppState::new(clock=fn() { now.v })
+      let state = MobileAppState::new(clock=fn() { now.v }, sync_store=mobile_core::sample_desktop_sync_store(1000L))
       let t = make_tester(state, android~, dark~)
       let tag = (if android { "android" } else { "ios" }) + "-" + (if dark { "dark" } else { "light" })
       mobile_audit::assert_mobile_native(t, label=tag + "-search", android~)
       mobile_audit::assert_idle_quiet(t, label=tag + "-search-idle")
 
-      state.shell_tab.set(1)
+      let _ = state.open_url("https://zan.bz/docs", title="Zan Docs")
+      let _ = mobile_audit::walk_on(t, 45)
+      mobile_audit::assert_mobile_native(t, label=tag + "-reading", android~)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-reading-idle")
+
+      state.set_surface(MobileSurface::Tabs)
       let _ = mobile_audit::walk_on(t, 45)
       mobile_audit::assert_mobile_native(t, label=tag + "-tabs", android~)
       mobile_audit::assert_idle_quiet(t, label=tag + "-tabs-idle")
 
-      state.shell_tab.set(2)
+      state.set_surface(MobileSurface::Spaces)
+      let _ = mobile_audit::walk_on(t, 45)
+      mobile_audit::assert_mobile_native(t, label=tag + "-spaces", android~)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-spaces-idle")
+
+      state.set_surface(MobileSurface::Settings)
       let _ = mobile_audit::walk_on(t, 45)
       mobile_audit::assert_mobile_native(t, label=tag + "-settings", android~)
       mobile_audit::assert_idle_quiet(t, label=tag + "-settings-idle")
@@ -467,10 +477,9 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
         let vw = vx1 - vx0
         let vh = vy1 - vy0
         debug_assert(shown, "\{tag}: browser must be shown")
-        debug_assert(vw >= 200.0 && vh >= 200.0, "\{tag}: browser rect too small: \{vw}x\{vh}")
-        debug_assert(vy0 >= y + rh, "\{tag}: browser overlaps SearchField: vy0=\{vy0} < \{y + rh}")
-        debug_assert(vy1 <= max_y, "\{tag}: browser extends behind tab bar: vy1=\{vy1} > \{max_y}")
-        debug_assert(max_y - vy1 <= 32.0, "\{tag}: double bottom gap regression: gap=\{max_y - vy1} > 32")
+        debug_assert(vw >= 200.0 && vh >= 400.0, "\{tag}: full-screen reading browser rect too small: \{vw}x\{vh}")
+        debug_assert(vy0 >= safe_top && vy0 <= safe_top + 4.0, "\{tag}: reading browser must start edge-to-edge at safe_top: vy0=\{vy0} vs \{safe_top}")
+        debug_assert(vy1 <= max_y + 16.0, "\{tag}: browser extends behind bottom bar: vy1=\{vy1} > \{max_y + 16.0}")
         vy1
       }
       None => panic(tag + ": browser view not standing")
@@ -510,7 +519,7 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
   }
   debug_assert(lrw >= 200.0 && lrh > 0.0, "844x390: SearchField collapsed: \{lrw}x\{lrh}")
   debug_assert(lx >= 59.0 && lx + lrw <= 844.0 - 59.0, "844x390: SearchField outside horizontal safe area")
-  debug_assert(ly >= mobile_tokens::bar_h, "844x390: SearchField under NavBar: ly=\{ly}")
+  debug_assert(ly >= 20.0, "844x390: SearchField clipped at top: ly=\{ly}")
   let _ = state_l.open_url("https://zan.bz", title="Zan")
   tl.frame()
   let l_nv = match state_l.active_tab_id() {
@@ -519,8 +528,8 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
   }
   match tl.view_stands(l_nv) {
     Some((vx0, vy0, vx1, vy1, shown)) => {
-      debug_assert(shown && vx1 - vx0 >= 400.0 && vy1 - vy0 >= 80.0, "844x390: browser rect invalid")
-      debug_assert(vy0 >= ly + lrh && vy1 <= 390.0, "844x390: browser bounds invalid")
+      debug_assert(shown && vx1 - vx0 >= 400.0 && vy1 - vy0 >= 160.0, "844x390: browser rect invalid")
+      debug_assert(vx0 >= 59.0 && vx1 <= 844.0 - 59.0 && vy0 >= 0.0 && vy1 <= 390.0, "844x390: browser bounds invalid")
     }
     None => panic("844x390: browser not standing")
   }
@@ -621,4 +630,374 @@ test "pre-commit async LoadFailed rebuilds on retry/submit, retry_tab refreshes 
 
   t.dispose()
   assert_all_views_closed(t, "pre-commit-and-input-error-clear")
+}
+
+test "iPhone Duo 3-posture transitions (466x678 <-> 669x951 <-> 951x669) preserve NativeView::browser handle ID and safe rails" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v }, sync_store=mobile_core::sample_desktop_sync_store(1000L))
+  let t = ui::Tester::tree(
+    fn(root) { app_root_with_state(root, state, dark=fn() { false }) },
+    w=466.0, h=678.0, platform=1, words_over_held=false,
+  )
+  t.frame()
+  let tab = state.open_url("https://zan.bz/duo", title="Zan Duo")
+  t.frame()
+  let nv = match state.browser_for(tab.id) { Some(v) => v; None => panic("expected browser on DuoCover") }
+  let handle_id = nv.id()
+
+  // 1) DuoCover (466x678): 84pt right system rail reserved (vx1 <= 382).
+  match t.view_stands(nv) {
+    Some((vx0, _, vx1, _, shown)) => {
+      debug_assert(shown && vx0 <= 1.0 && vx1 <= 466.0 - 84.0 + 1.0, "DuoCover must reserve 84pt right rail: vx1=\{vx1}")
+    }
+    None => panic("DuoCover browser not standing")
+  }
+  mobile_audit::assert_mobile_native(t, label="duo-cover-reading", android=false)
+
+  // 2) Unfold to DuoPortrait (669x951): NO right rail (vx1 ~ 669), SAME handle_id, zero reload.
+  t.resize(669.0, 951.0)
+  t.frame()
+  let nv_p = match state.browser_for(tab.id) { Some(v) => v; None => panic("browser missing on DuoPortrait") }
+  debug_assert(nv_p.id() == handle_id && nv_p.page_at().0 == "https://zan.bz/duo", "DuoPortrait must reuse exact NativeView handle without reload")
+  match t.view_stands(nv_p) {
+    Some((_, _, vx1, _, shown)) => {
+      debug_assert(shown && vx1 >= 660.0, "DuoPortrait has no right system rail: vx1=\{vx1}")
+    }
+    None => panic("DuoPortrait browser not standing")
+  }
+  mobile_audit::assert_mobile_native(t, label="duo-portrait-reading", android=false)
+
+  // 3) Rotate to DuoLandscape (951x669): left 272pt sidebar + right 84pt system rail (vx0 >= 270, vx1 <= 867), SAME handle_id.
+  t.resize(951.0, 669.0)
+  t.frame()
+  let nv_l = match state.browser_for(tab.id) { Some(v) => v; None => panic("browser missing on DuoLandscape") }
+  debug_assert(nv_l.id() == handle_id && nv_l.page_at().0 == "https://zan.bz/duo", "DuoLandscape must reuse exact NativeView handle without reload")
+  match t.view_stands(nv_l) {
+    Some((vx0, _, vx1, _, shown)) => {
+      debug_assert(shown && vx0 >= 270.0 && vx1 <= 951.0 - 84.0 + 1.0, "DuoLandscape split + 84pt right rail: vx0=\{vx0} vx1=\{vx1}")
+    }
+    None => panic("DuoLandscape browser not standing")
+  }
+  mobile_audit::assert_mobile_native(t, label="duo-landscape-reading", android=false)
+
+  // 4) Fold back to DuoCover (466x678): STILL exact same handle_id.
+  t.resize(466.0, 678.0)
+  t.frame()
+  let nv_back = match state.browser_for(tab.id) { Some(v) => v; None => panic("browser missing on fold back") }
+  debug_assert(nv_back.id() == handle_id, "folding back must preserve exact NativeView handle")
+
+  t.dispose()
+  assert_all_views_closed(t, "duo-3-posture-preserve")
+}
+
+test "incognito background privacy shield binds to native app_visible/app_focused and restores same browser handle" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Normal tab in background is NOT shielded.
+  let norm = state.open_url("https://zan.bz/normal", title="Normal", incognito=false)
+  t.frame()
+  let norm_nv = match state.browser_for(norm.id) { Some(v) => v; None => panic("norm view") }
+  t.app_state(false, false)
+  t.frame()
+  debug_assert(!state.privacy_shield_active(), "normal tab not shielded in background")
+  debug_assert(t.view_stands(norm_nv) is Some(_), "normal browser stays standing")
+
+  // Incognito tab in foreground is visible; leaving visibility OR focus activates solid shield and hides native view.
+  t.app_state(true, true)
+  t.frame()
+  let priv_t = state.open_url("https://private.example.com/vault", title="Vault", incognito=true)
+  t.frame()
+  let priv_nv = match state.browser_for(priv_t.id) { Some(v) => v; None => panic("priv view") }
+  let priv_id = priv_nv.id()
+  debug_assert(!state.privacy_shield_active() && t.view_stands(priv_nv) is Some(_), "incognito visible in foreground")
+
+  t.app_state(true, false)
+  t.frame()
+  debug_assert(state.privacy_shield_active(), "shield activates when unfocused")
+  match t.view_stands(priv_nv) {
+    Some((_, _, _, _, shown)) => debug_assert(!shown, "native browser must not be shown while privacy shield covers screen")
+    None => ()
+  }
+  debug_assert(t.rect_of("Private Browsing Hidden") is Some(_), "privacy shield copy visible")
+
+  t.app_state(true, true)
+  t.frame()
+  debug_assert(!state.privacy_shield_active(), "shield dismisses on foreground return")
+  let priv_nv2 = match state.browser_for(priv_t.id) { Some(v) => v; None => panic("priv view after resume") }
+  debug_assert(priv_nv2.id() == priv_id && t.view_stands(priv_nv2) is Some(_), "exact same incognito browser restored after shield")
+
+  t.dispose()
+  assert_all_views_closed(t, "incognito-privacy-shield")
+}
+
+test "cold-restart persistence roundtrip, Arc Search flows, Page Sheet pin-to-space, and Private Close All" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v }, sync_store=mobile_core::sample_desktop_sync_store(1000L))
+  let t = make_tester(state)
+
+  // New Search enters blank Search surface (never opens example.com).
+  state.open_new_search()
+  t.frame()
+  debug_assert(state.surface.get() == MobileSurface::Search && state.active_tab_id() is None, "New Search opens blank Search")
+
+  // Instant suggestions rank synced favorites/pinned/history in normal mode, empty in private mode.
+  let sugs = state.suggestions_for("zan")
+  debug_assert(sugs.length() > 0, "local suggestions ranked from synced data")
+
+  // Open normal tab, pin to desktop Space via real mobile_core::pin_to_space, copy/share, and verify DesktopSyncView updates.
+  let tab = state.open_url("https://zan.bz/mobile-launch", title="Mobile Launch")
+  t.frame()
+  let pin_res = state.pin_active_tab_to_space("sp-work")
+  debug_assert(pin_res.is_ok(), "pin_active_tab_to_space succeeds")
+  let mut pinned_found = false
+  for sp in state.desktop_sync_view().spaces {
+    if sp.id == "sp-work" {
+      for p in sp.pinned_tabs { if p.url == "https://zan.bz/mobile-launch" { pinned_found = true } }
+    }
+  }
+  debug_assert(pinned_found, "pinned tab projected into DesktopSyncView")
+  debug_assert(state.copy_active_url() == "https://zan.bz/mobile-launch" && state.last_copied_url.v == "https://zan.bz/mobile-launch", "copy link")
+
+  // Update settings & open an incognito tab -> snapshot excludes incognito, restore_snapshot recovers normal tab + settings.
+  state.update_settings(mobile_core::MobileSettings::{ open_to: .Spaces, search_engine: .Kagi, archive_after: .Days7 })
+  let p1 = state.open_url("https://secret.example.com/1", title="S1", incognito=true)
+  let p2 = state.open_url("https://secret.example.com/2", title="S2", incognito=true)
+  t.frame()
+  let snap = state.snapshot_json()
+  debug_assert(!snap.contains("secret.example.com"), "incognito never persisted")
+
+  // Private Close All drops all incognito partitions with zero undo.
+  let d0 = t.browser_drops().length()
+  debug_assert(state.close_all_incognito() == 2, "close_all_incognito closes both")
+  debug_assert(drops_since(t, d0, "zan-incognito-" + p1.id) == 1 && drops_since(t, d0, "zan-incognito-" + p2.id) == 1, "both incognito partitions dropped")
+
+  // Cold-restart restore roundtrip.
+  debug_assert(state.restore_snapshot(snap).is_ok(), "restore_snapshot succeeds")
+  t.frame()
+  debug_assert(state.settings().open_to == mobile_core::OpenTo::Spaces && state.settings().search_engine == mobile_core::SearchEngine::Kagi && state.settings().archive_after == mobile_core::ArchiveAfter::Days7, "settings restored")
+  debug_assert(state.surface.get() == MobileSurface::Spaces, "startup_mode Spaces honored on restore")
+  debug_assert(state.visible_tab_ids().length() == 1 && state.visible_tab_ids()[0] == tab.id, "normal tab restored")
+
+  // Sign out clears synced view via clear_sync_session.
+  state.sign_out_sync()
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::SignedOut && state.desktop_sync_view().spaces.is_empty(), "sign_out_sync cleared view")
+
+  t.dispose()
+  assert_all_views_closed(t, "cold-restart-and-arc-flows")
+}
+
+test "R2: close_tab force-closes private tab with back history and clears capture exclusion on last close, close_all, and dispose" {
+  let now = signals::ref_new(1000L)
+  let excluded_log : Array[Bool] = []
+  let state = MobileAppState::new(clock=fn() { now.v }, set_capture_excluded=fn(ex) { excluded_log.push(ex) })
+  let t = make_tester(state)
+
+  let p1 = state.open_url("https://private.example.com/a", title="PA", incognito=true)
+  t.frame()
+  let nv = match state.browser_for(p1.id) { Some(v) => v; None => panic("p1 view") }
+  t.browser_follows(nv.id(), "https://private.example.com/b")
+  t.frame()
+  debug_assert(match state.tab_by_id(p1.id) { Some(x) => x.can_go_back; None => false }, "p1 has back history")
+  debug_assert(excluded_log.length() > 0 && excluded_log[excluded_log.length() - 1], "capture exclusion enabled in private mode")
+
+  // close_tab MUST force-close even with can_go_back == true, drop partition, exit incognito, and clear capture exclusion.
+  let d0 = t.browser_drops().length()
+  debug_assert(state.close_tab(p1.id), "close_tab closes private tab with back history")
+  t.frame()
+  debug_assert(state.browser_for(p1.id) is None, "private slot destroyed")
+  debug_assert(drops_since(t, d0, "zan-incognito-" + p1.id) == 1, "private partition dropped immediately")
+  debug_assert(!state.is_incognito(), "exited incognito after last private tab closed")
+  debug_assert(!excluded_log[excluded_log.length() - 1], "capture exclusion cleared on last private tab close")
+
+  // close_all_incognito also clears capture exclusion.
+  let _ = state.open_url("https://private.example.com/c", title="PC", incognito=true)
+  t.frame()
+  debug_assert(excluded_log[excluded_log.length() - 1], "capture exclusion re-enabled")
+  debug_assert(state.close_all_incognito() == 1 && !state.is_incognito(), "close_all exits incognito")
+  t.frame()
+  debug_assert(!excluded_log[excluded_log.length() - 1], "capture exclusion cleared on close_all_incognito")
+
+  // dispose() explicitly clears capture exclusion even when still in incognito.
+  let _ = state.open_url("https://private.example.com/d", title="PD", incognito=true)
+  t.frame()
+  debug_assert(excluded_log[excluded_log.length() - 1], "capture exclusion enabled before dispose")
+  t.dispose()
+  debug_assert(!excluded_log[excluded_log.length() - 1], "dispose explicitly clears capture exclusion")
+  assert_all_views_closed(t, "r2-private-close-and-capture")
+}
+
+test "R2: clear_browsing_data clears normal, archived, private tabs/partitions, drafts, and copied link honestly" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let _ = state.open_url("https://zan.bz/open", title="Open")
+  let arch = state.open_url("https://zan.bz/old", title="Old")
+  let _ = state.archive_tab(arch.id)
+  let _ = state.copy_active_url()
+  state.normal_search_field.set("normal draft")
+  let p1 = state.open_url("https://private.example.com/secret", title="Secret", incognito=true)
+  state.active_search_field().set("private draft")
+  t.frame()
+
+  let d0 = t.browser_drops().length()
+  let cleared = state.clear_browsing_data()
+  t.frame()
+  debug_assert(cleared == 2, "cleared 1 normal + 1 private")
+  debug_assert(!state.is_incognito() && state.visible_tab_ids().is_empty() && state.archived_count() == 0, "all tabs and archive cleared")
+  debug_assert(drops_since(t, d0, "zan-incognito-" + p1.id) == 1, "private partition dropped")
+  debug_assert(state.normal_search_field.text() == "" && state.incognito_search_field.v.text() == "", "both search drafts cleared")
+  debug_assert(state.last_copied_url.v == "", "last_copied_url cleared")
+  debug_assert(state.toast_text.get().contains("open tabs") && state.toast_text.get().contains("private"), "honest toast copy")
+
+  t.dispose()
+  assert_all_views_closed(t, "r2-clear-browsing-data")
+}
+
+test "R2: pluggable persistence auto-restores tabs/settings/Spaces and auto-archives on cold start and foreground resume" {
+  let stored = signals::ref_new("")
+  let now = signals::ref_new(1000L)
+  let s1 = MobileAppState::new(clock=fn() { now.v }, load_snapshot=fn() { stored.v }, save_snapshot=fn(j) { stored.v = j })
+  let t1 = make_tester(s1)
+  let stale = s1.open_url("https://zan.bz/stale", title="Stale")
+  now.v = 50000000L
+  let fresh = s1.open_url("https://zan.bz/fresh", title="Fresh")
+  let _ = s1.open_url("https://private.example.com/no-save", title="Secret", incognito=true)
+  s1.update_settings(mobile_core::MobileSettings::{ open_to: .Spaces, search_engine: .Kagi, archive_after: .Hours24 })
+  t1.frame()
+  debug_assert(stored.v != "" && !stored.v.contains("private.example.com"), "persisted without incognito")
+  t1.dispose()
+
+  // Cold start at 24h + 1ms after `stale`: brand-new state auto-loads snapshot, opens to Spaces, and auto-archives `stale`.
+  now.v = 1000L + 86400000L + 1L
+  let s2 = MobileAppState::new(clock=fn() { now.v }, load_snapshot=fn() { stored.v }, save_snapshot=fn(j) { stored.v = j })
+  let t2 = make_tester(s2)
+  debug_assert(s2.surface.get() == MobileSurface::Spaces, "auto-restored open_to Spaces")
+  debug_assert(s2.settings().search_engine == mobile_core::SearchEngine::Kagi, "auto-restored search engine")
+  debug_assert(s2.visible_tab_ids().length() == 1 && s2.visible_tab_ids()[0] == fresh.id, "fresh kept, stale auto-archived on cold start")
+  debug_assert(s2.archived_count() == 1 && s2.archived_tab_ids()[0] == stale.id, "stale moved to archived")
+
+  // Foreground resume past `fresh`'s 24h deadline automatically archives `fresh`.
+  t2.app_state(false, false)
+  t2.frame()
+  now.v = 50000000L + 86400000L + 1L
+  t2.app_state(true, true)
+  t2.frame()
+  debug_assert(s2.visible_tab_ids().is_empty() && s2.archived_count() == 2, "foreground resume auto-archived fresh")
+
+  t2.dispose()
+  assert_all_views_closed(t2, "r2-auto-persist-and-archive")
+}
+
+test "R2: DuoCover (466x678) Page Action Sheet stays strictly clear of 84pt right system rail and Spaces shows all sync states" {
+  let now = signals::ref_new(1000L)
+  let sign_in_calls = signals::ref_new(0)
+  let state = MobileAppState::new(clock=fn() { now.v }, on_sign_in=fn() { sign_in_calls.v += 1 })
+  let t = ui::Tester::tree(
+    fn(root) { app_root_with_state(root, state, dark=fn() { false }) },
+    w=466.0, h=678.0, platform=1, words_over_held=false,
+  )
+  t.frame()
+  let _ = state.open_url("https://zan.bz/duo-sheet", title="Duo Sheet")
+  t.frame()
+  state.page_sheet.open()
+  let _ = mobile_audit::walk_on(t, 45)
+  match t.rect_of("Copy Link") {
+    Some((x, _, rw, _)) => debug_assert(x >= 0.0 && x + rw <= 466.0 - 84.0 + 1.0, "DuoCover Sheet Copy Link must stay <= 382pt: right=\{x + rw}")
+    None => panic("DuoCover Sheet Copy Link missing")
+  }
+  // Tapping inside x < 382 hits Copy Link and emits bottom Toast strictly within <= 382pt.
+  let tap_said = t.drive("timeout 3000\ntap Copy Link\nwait 150", max=12000)
+  debug_assert(tap_said.contains("DRIVE PASS"), "DuoCover Copy Link tap: " + tap_said.join("\n"))
+  debug_assert(state.last_copied_url.v == "https://zan.bz/duo-sheet", "Copy Link tapped inside x < 382")
+  match t.rect_of("Link copied") {
+    Some((tx, _, tw, _)) => debug_assert(tx >= 0.0 && tx + tw <= 466.0 - 84.0 + 1.0, "DuoCover Toast must stay <= 382pt: right=\{tx + tw}")
+    None => panic("DuoCover Toast missing")
+  }
+  state.dismiss_toast()
+  let _ = mobile_audit::walk_on(t, 45)
+
+  // Spaces sync states: SignedOut includes password disclaimer; Syncing shows Syncing...; trigger_sign_in invokes callback.
+  state.set_surface(MobileSurface::Spaces)
+  t.frame()
+  debug_assert(t.rect_of("Sign in with Google") is Some(_), "SignedOut sign-in CTA visible")
+  state.trigger_sign_in()
+  debug_assert(sign_in_calls.v == 1, "on_sign_in callback invoked")
+  state.set_sync_ui_state(mobile_core::SyncUiState::Syncing)
+  t.frame()
+  debug_assert(t.rect_of("Syncing...") is Some(_), "Syncing state shown explicitly")
+
+  t.dispose()
+  assert_all_views_closed(t, "r2-duo-sheet-and-spaces-states")
+}
+
+test "R3: ID-keyed Spaces/Other Devices lists never mix duplicate URL titles across spaces or drop duplicate device tabs" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // load_sync_snapshot loads sample store and resets invalid selected_space_id to first Space.
+  state.selected_space_id.set("sp-deleted")
+  let store = mobile_core::sample_desktop_sync_store(1000L)
+  debug_assert(store.pin_url_to_space("https://zan.bz/shared", "Work Shared Title", "sp-work", 2000L).is_ok(), "pin in sp-work")
+  debug_assert(store.pin_url_to_space("https://zan.bz/shared", "Reading Shared Title", "sp-read", 2001L).is_ok(), "pin same URL in sp-read")
+  state.load_sync_snapshot(store)
+  state.set_surface(MobileSurface::Spaces)
+  t.frame()
+
+  // Invalid space_id reset to first available Space; selecting sp-work shows Work Shared Title & both duplicate-URL device tabs.
+  debug_assert(state.selected_space_id.get() == store.view.spaces[0].id, "invalid space_id reset to first Space")
+  state.selected_space_id.set("sp-work")
+  t.frame()
+  debug_assert(t.rect_of("Work Shared Title") is Some(_), "sp-work shows its own title for shared URL")
+  debug_assert(t.rect_of("Reading Shared Title") is None, "sp-read title not leaked into sp-work")
+  debug_assert(t.rect_of("Zan Browser") is Some(_) && t.rect_of("Zan Browser (Release)") is Some(_), "duplicate-URL tabs on same device both rendered")
+
+  // Switching to sp-read shows Reading Shared Title (never Work Shared Title).
+  state.selected_space_id.set("sp-read")
+  t.frame()
+  debug_assert(t.rect_of("Reading Shared Title") is Some(_), "sp-read shows its own title for shared URL")
+  debug_assert(t.rect_of("Work Shared Title") is None, "sp-work title not leaked into sp-read")
+
+  t.dispose()
+  assert_all_views_closed(t, "r3-id-keyed-spaces-and-devices")
+}
+
+test "R3: bottom Toast auto-dismisses after ttl_ms, replacement cancels old timer, and set_incognito clears stale Undo" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // 1) Toast auto-dismisses after ttl_ms.
+  state.show_toast("First toast", ttl_ms=200.0)
+  t.frame()
+  debug_assert(state.toast_text.get() == "First toast" && t.rect_of("First toast") is Some(_), "first toast visible")
+  t.frame(ms=250.0)
+  debug_assert(state.toast_text.get() == "" && t.rect_of("First toast") is None, "first toast auto-dismissed after ttl_ms")
+
+  // 2) Second toast cancels first timer so first expiry does not clear second toast prematurely.
+  state.show_toast("Toast A", ttl_ms=200.0)
+  t.frame()
+  t.frame(ms=100.0)
+  state.show_toast("Toast B", ttl_ms=300.0)
+  t.frame()
+  t.frame(ms=150.0)
+  debug_assert(state.toast_text.get() == "Toast B", "Toast B survives past Toast A's original expiry")
+  t.frame(ms=200.0)
+  debug_assert(state.toast_text.get() == "", "Toast B dismisses after its own ttl_ms")
+
+  // 3) Archiving a normal tab shows Undo, and switching to Private immediately clears stale Undo.
+  let tab = state.open_url("https://zan.bz/arch", title="Arch")
+  t.frame()
+  debug_assert(state.archive_tab(tab.id), "archived normal tab")
+  t.frame()
+  debug_assert(state.toast_undo_tab.get() == Some(tab.id), "Undo toast active")
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(state.toast_text.get() == "" && state.toast_undo_tab.get() is None, "set_incognito clears stale Undo toast")
+
+  t.dispose()
+  assert_all_views_closed(t, "r3-toast-ttl-and-mode-clear")
 }

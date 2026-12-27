@@ -266,12 +266,26 @@ pub fn TabManager::swipe_right(self : TabManager, id : String, now_ms : Int64) -
   }
   if tabs_find_idx(self.incognito_tabs, id) is Some(i) {
     if self.incognito_tabs[i].can_go_back { return SwipeRightOutcome::GoBack }
-    let _ = tabs_remove_at(self.incognito_tabs, i)
-    if self.active_incognito_tab_id == Some(id) { self.active_incognito_tab_id = tabs_last_id(self.incognito_tabs) }
-    if self.incognito_mode && self.active_tab_id == Some(id) { self.active_tab_id = self.active_incognito_tab_id }
+    let _ = self.close_incognito_tab(id)
     return SwipeRightOutcome::ClosedIncognito(id)
   }
   SwipeRightOutcome::NoOp
+}
+
+///| Force-closes an incognito tab regardless of `can_go_back`; exits incognito mode when last private tab closes.
+pub fn TabManager::close_incognito_tab(self : TabManager, id : String) -> Bool {
+  let i = match tabs_find_idx(self.incognito_tabs, id) { Some(v) => v; None => return false }
+  let _ = tabs_remove_at(self.incognito_tabs, i)
+  if self.incognito_tabs.length() == 0 {
+    self.active_incognito_tab_id = None
+    self.incognito_mode = false
+    self.active_normal_tab_id = tabs_valid_id(self.tabs, self.active_normal_tab_id)
+    self.active_tab_id = self.active_normal_tab_id
+  } else {
+    if self.active_incognito_tab_id == Some(id) { self.active_incognito_tab_id = tabs_last_id(self.incognito_tabs) }
+    if self.incognito_mode && self.active_tab_id == Some(id) { self.active_tab_id = self.active_incognito_tab_id }
+  }
+  true
 }
 
 fn tabs_tab_to_json(t : MobileTab) -> json::JsonValue {
@@ -290,7 +304,10 @@ fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -
   let out : Array[MobileTab] = []
   let items = match json::obj_get(doc, key) { Some(a) => json::as_arr(a).unwrap_or([]); None => [] }
   for it in items {
-    if json::obj_get(it, "incognito") is Some(v) && json::as_bool(v).unwrap_or(false) { continue }
+    match json::obj_get(it, "incognito") {
+      None => ()
+      Some(v) => match json::as_bool(v) { Some(false) => (); _ => continue }
+    }
     let (id, url, title) = (tabs_str(it, "id"), tabs_str(it, "url"), tabs_str(it, "title"))
     if id is Some(i) && i != "" && !i.starts_with("incog-") && !seen.contains(i) && url is Some(u) && title is Some(ti) {
       seen.push(i)
@@ -299,6 +316,85 @@ fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -
   }
   out
 }
+
+pub fn TabManager::set_settings(self : TabManager, settings : MobileSettings) -> Unit {
+  self.settings = settings
+}
+
+///| Closes all incognito tabs immediately with zero undo or archiving; exits incognito mode and returns closed IDs.
+pub fn TabManager::close_all_incognito(self : TabManager) -> Array[String] {
+  let ids : Array[String] = []
+  for t in self.incognito_tabs { ids.push(t.id) }
+  self.incognito_tabs.clear()
+  self.active_incognito_tab_id = None
+  self.incognito_mode = false
+  self.active_normal_tab_id = tabs_valid_id(self.tabs, self.active_normal_tab_id)
+  self.active_tab_id = self.active_normal_tab_id
+  ids
+}
+
+///| Clears all normal active and archived tabs (used by Settings -> Clear Browsing Data).
+///| Returns the IDs of previously active normal tabs so the caller can tear down live browser slots.
+pub fn TabManager::clear_browsing_data(self : TabManager) -> Array[String] {
+  let ids : Array[String] = []
+  for t in self.tabs { ids.push(t.id) }
+  self.tabs.clear()
+  self.archived_tabs.clear()
+  self.active_normal_tab_id = None
+  if !self.incognito_mode { self.active_tab_id = None }
+  ids
+}
+
+///| Computes milliseconds remaining until `tab` auto-archives under current settings.
+///| Returns `None` for incognito tabs or when `archive_after == Never`.
+pub fn TabManager::remaining_archive_ms(self : TabManager, tab : MobileTab, now_ms : Int64) -> Option[Int64] {
+  if tab.incognito { return None }
+  match self.settings.archive_after.ms() {
+    None => None
+    Some(threshold) => {
+      let elapsed = now_ms - tab.last_active_ms
+      let rem = threshold - elapsed
+      Some(if rem > 0L { rem } else { 0L })
+    }
+  }
+}
+
+///| Formats remaining auto-archive duration into concise human copy (e.g. `23h left`, `45m left`, `Never`).
+pub fn format_archive_remaining(remaining_ms : Option[Int64]) -> String {
+  match remaining_ms {
+    None => "Never"
+    Some(ms) => {
+      if ms <= 0L { return "Soon" }
+      let mins = (ms + 59999L) / 60000L
+      if mins < 60L { return "\{mins}m left" }
+      let hours = ms / 3600000L
+      if hours < 48L { return "\{hours}h left" }
+      let days = hours / 24L
+      "\{days}d left"
+    }
+  }
+}
+
+///| Extracts a compact display host from a URL (e.g. `https://www.zan.bz/docs?a=1` -> `zan.bz`).
+pub fn display_host(url : String) -> String {
+  let trimmed = url.trim()
+  if trimmed == "" { return "" }
+  let si = trimmed.index_of("://")
+  let rest = if si >= 0 { trimmed.slice(si + 3, trimmed.length()) } else { trimmed }
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 { end = i; break }
+  }
+  let host = rest.slice(0, end)
+  if host.starts_with("www.") && host.length() > 4 { host.slice(4, host.length()) } else { host }
+}
+
+///| Spec-aligned alias for cold-restart snapshot encoding (strictly excludes incognito tabs).
+pub fn encode_mobile_state_snapshot(tm : TabManager) -> String { tm.snapshot_json() }
+
+///| Spec-aligned alias for cold-restart snapshot decoding.
+pub fn decode_mobile_state_snapshot(raw : String) -> Result[TabManager, String] { TabManager::from_snapshot_json(raw) }
 
 ///| Serializes normal tabs, archived tabs, and settings. Incognito tabs are NEVER persisted.
 pub fn TabManager::snapshot_json(self : TabManager) -> String {

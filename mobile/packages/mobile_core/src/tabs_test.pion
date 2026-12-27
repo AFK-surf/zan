@@ -131,3 +131,57 @@ test "passive nav updates do not refresh archive clock, 24h boundary is exact, a
   debug_assert(arch2.length() == 1 && arch2[0] == t1.id, "touched t1 archives at new 24h deadline")
   debug_assert(restored.active_tab_id == None, "no active tab after all archived")
 }
+
+test "snapshot roundtrip preserves settings and normal tabs while excluding incognito, plus remaining archive formatting" {
+  let tm = TabManager::new()
+  tm.set_settings(MobileSettings::{
+    open_to: OpenTo::Spaces,
+    search_engine: SearchEngine::Kagi,
+    archive_after: ArchiveAfter::Days3,
+  })
+  let t1 = tm.open_tab("https://www.zan.bz/docs?utm_source=x", "Zan Docs", 1000L)
+  let p1 = tm.open_tab("https://private.example.com/secret", "Secret", 2000L, incognito=true)
+
+  debug_assert(display_host(t1.url) == "zan.bz", "display_host strips www and path")
+  debug_assert(format_archive_remaining(tm.remaining_archive_ms(t1, 1000L + 3600000L)) == "2d left", "3d minus 1h -> 2d left")
+  debug_assert(tm.remaining_archive_ms(p1, 2000L) is None, "incognito has no archive countdown")
+
+  tm.set_settings(MobileSettings::{ ..tm.settings, archive_after: ArchiveAfter::Hours24 })
+  debug_assert(format_archive_remaining(tm.remaining_archive_ms(t1, 1000L + 3600000L)) == "23h left", "24h minus 1h -> 23h left")
+  debug_assert(format_archive_remaining(tm.remaining_archive_ms(t1, 1000L + 86400000L - 1800000L)) == "30m left", "30m left")
+
+  let raw = encode_mobile_state_snapshot(tm)
+  debug_assert(!raw.contains("private.example.com"), "incognito excluded from snapshot")
+  let decoded = match decode_mobile_state_snapshot(raw) {
+    Ok(v) => v
+    Err(e) => panic("decode failed: " + e)
+  }
+  debug_assert(decoded.settings.open_to == OpenTo::Spaces && decoded.settings.search_engine == SearchEngine::Kagi && decoded.settings.archive_after == ArchiveAfter::Hours24, "settings roundtripped")
+  debug_assert(decoded.tabs.length() == 1 && decoded.tabs[0].id == t1.id && decoded.incognito_tabs.length() == 0, "tabs roundtripped without incognito")
+
+  let closed_incog = tm.close_all_incognito()
+  debug_assert(closed_incog.length() == 1 && closed_incog[0] == p1.id && tm.incognito_tabs.length() == 0, "close_all_incognito clears all")
+  debug_assert(!tm.incognito_mode, "closing all incognito tabs exits incognito mode")
+  let cleared = tm.clear_browsing_data()
+  debug_assert(cleared.length() == 1 && cleared[0] == t1.id && tm.tabs.length() == 0 && tm.archived_tabs.length() == 0, "clear_browsing_data clears all normal tabs")
+}
+
+test "from_snapshot_json strictly rejects non-bool incognito values in both tabs and archived_tabs" {
+  let raw = "{\"tabs\":[{\"id\":\"tab-1\",\"url\":\"https://zan.bz/ok\",\"title\":\"Ok\",\"incognito\":false,\"last_active_ms\":10},{\"id\":\"tab-2\",\"url\":\"https://secret.example.com/s\",\"title\":\"Str\",\"incognito\":\"false\",\"last_active_ms\":11},{\"id\":\"tab-3\",\"url\":\"https://secret.example.com/n\",\"title\":\"Num\",\"incognito\":0,\"last_active_ms\":12},{\"id\":\"tab-4\",\"url\":\"https://secret.example.com/null\",\"title\":\"Null\",\"incognito\":null,\"last_active_ms\":13},{\"id\":\"tab-5\",\"url\":\"https://secret.example.com/arr\",\"title\":\"Arr\",\"incognito\":[],\"last_active_ms\":14},{\"id\":\"tab-6\",\"url\":\"https://secret.example.com/obj\",\"title\":\"Obj\",\"incognito\":{},\"last_active_ms\":15}],\"archived_tabs\":[{\"id\":\"tab-7\",\"url\":\"https://zan.bz/arch-ok\",\"title\":\"ArchOk\",\"last_active_ms\":20},{\"id\":\"tab-8\",\"url\":\"https://secret.example.com/a1\",\"title\":\"AStr\",\"incognito\":\"true\",\"last_active_ms\":21},{\"id\":\"tab-9\",\"url\":\"https://secret.example.com/a2\",\"title\":\"ANum\",\"incognito\":1,\"last_active_ms\":22},{\"id\":\"tab-10\",\"url\":\"https://secret.example.com/a3\",\"title\":\"ANull\",\"incognito\":null,\"last_active_ms\":23}]}"
+  let restored = match TabManager::from_snapshot_json(raw) {
+    Ok(v) => v
+    Err(e) => panic("decode failed: " + e)
+  }
+  debug_assert(restored.tabs.length() == 1 && restored.tabs[0].id == "tab-1", "only explicit incognito:false survives in tabs")
+  debug_assert(restored.archived_tabs.length() == 1 && restored.archived_tabs[0].id == "tab-7", "only missing/false incognito survives in archived_tabs")
+}
+
+test "close_incognito_tab force-closes tab with back history and exits incognito mode when last private tab closes" {
+  let tm = TabManager::new()
+  let n1 = tm.open_tab("https://zan.bz/home", "Home", 1000L)
+  let p1 = tm.open_tab("https://private.example.com/a", "A", 2000L, incognito=true)
+  debug_assert(tm.update_tab_nav(p1.id, "https://private.example.com/b", "B", true), "can_go_back=true")
+  debug_assert(tm.close_incognito_tab(p1.id), "close_incognito_tab closes even with can_go_back")
+  debug_assert(tm.incognito_tabs.is_empty() && !tm.incognito_mode, "last private tab closed -> exits incognito mode")
+  debug_assert(tm.active_tab_id == Some(n1.id), "restores previously active normal tab")
+}

@@ -1,0 +1,36 @@
+///| Centralized visual tokens for Zan Mobile (Layer A solid floating surfaces + shadows).
+///| Isolated in one file so visual design / reskinning can swap palette, radii, and incognito accents.
+
+import "mobile_core"
+import "mobile_tokens"
+import "view"
+
+///| Distinct deep purple-violet incognito accent & background privacy shield colors (RGBA: 0xRRGGBBAA).
+pub let ZAN_INCOG_ACCENT : Int64 = 0x8B6EFFFFL
+pub let ZAN_SHIELD_BG : Int64 = 0x120D20FFL
+pub let ZAN_SHIELD_DISC : Int64 = 0x281F44FFL
+
+///| Concentric floating bottom bar measures (44pt Regular IconButton + 6pt inset = 56pt height).
+pub let READING_BAR_H : Double = 56.0
+pub let READING_BAR_COMPACT_H : Double = 44.0
+
+///| Builds `mobile_tokens::MobilePreset` for normal or incognito mode (OKLCH contrast maintained).
+pub fn zan_mobile_preset(dark : Bool, incognito : Bool) -> mobile_tokens::MobilePreset {
+  if incognito {
+    mobile_tokens::MobilePreset::default().with_tab_bar(.Floating, labels=true).with_dark(true).with_brand(ZAN_INCOG_ACCENT)
+  } else {
+    mobile_tokens::MobilePreset::default().with_tab_bar(.Floating, labels=true).with_dark(dark)
+  }
+}
+
+///| Reactive device posture metrics derived from `v.window_w()` and `v.window_h()`.
+pub fn posture_of(v : view::View) -> mobile_core::PostureMetrics {
+  mobile_core::posture_metrics(v.window_w(), v.window_h())
+}
+
+///| Additional inner right safe inset after the outer frame reserves `right_system_rail_pt`.
+pub fn inner_safe_right(v : view::View) -> Double {
+  let m = posture_of(v)
+  let os_r = mobile_tokens::safe_right(v)
+  if m.right_system_rail_pt >= os_r { 0.0 } else { os_r - m.right_system_rail_pt }
+}

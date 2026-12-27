@@ -256,3 +256,31 @@ test "parity 4: unknown platform, corrupt/truncated JSONL, valid final line at E
   let view = project_desktop_sync_view(zan_sync_core::empty_spaces_doc(), [dev], history_visits=visits)
   debug_assert(view.other_devices.length() == 1 && view.other_devices[0].0.platform == Platform::Unknown("visionos"), "unknown platform preserved")
 }
+
+test "MobileSyncStore generates globally unique pin IDs across restarts and across devices at identical timestamps" {
+  // 0) Fail-closed: default MobileSyncStore::signed_out() with empty device_id rejects pin_url_to_space.
+  let unconfigured = MobileSyncStore::signed_out()
+  debug_assert(unconfigured.pin_url_to_space("https://example.com/x", "X", "sp-work", 1000L).is_err(), "empty device_id must fail-closed")
+
+  // 1) Restart with existing mobile-pin-1 (Tab A) in loaded SpacesDoc -> pinning Tab B must preserve BOTH A and B.
+  let existing_raw = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"updated_at_ms\":4000}],\"pinnedTabs\":[{\"id\":\"mobile-pin-1\",\"title\":\"Tab A\",\"url\":\"https://example.com/a\",\"space_id\":\"sp-work\",\"updated_at_ms\":4100}]}"
+  let existing_doc = expect_ok(zan_sync_core::parse_spaces_doc(existing_raw), "parse existing")
+  let restarted = MobileSyncStore::signed_out(device_id="ios-1")
+  restarted.load_snapshot(SyncUiState::Synced(5000L), existing_doc, [])
+  let pin_b = expect_ok(restarted.pin_url_to_space("https://example.com/b", "Tab B", "sp-work", 6000L), "pin Tab B")
+  debug_assert(pin_b != "mobile-pin-1", "new pin ID must not collide with existing mobile-pin-1")
+  debug_assert(restarted.view.spaces[0].pinned_tabs.length() == 2, "both Tab A and Tab B preserved after restart")
+
+  // 2) Two devices (ios-1 and android-1) pin different URLs to same Space at identical timestamp -> merge keeps BOTH.
+  let base_doc = expect_ok(zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"updated_at_ms\":4000}]}"), "base")
+  let dev_ios = MobileSyncStore::signed_out(device_id="ios-1")
+  let dev_and = MobileSyncStore::signed_out(device_id="android-1")
+  dev_ios.load_snapshot(SyncUiState::Synced(5000L), base_doc, [])
+  dev_and.load_snapshot(SyncUiState::Synced(5000L), base_doc, [])
+  let id_ios = expect_ok(dev_ios.pin_url_to_space("https://example.com/ios", "iOS Page", "sp-work", 7000L), "ios pin")
+  let id_and = expect_ok(dev_and.pin_url_to_space("https://example.com/android", "Android Page", "sp-work", 7000L), "android pin")
+  debug_assert(id_ios != id_and, "cross-device pin IDs at same timestamp must differ: " + id_ios + " vs " + id_and)
+  let merged = zan_sync_core::merge_spaces_docs([("ios-1", dev_ios.spaces_doc_snapshot()), ("android-1", dev_and.spaces_doc_snapshot())])
+  let proj = project_desktop_sync_view(merged, [])
+  debug_assert(proj.spaces[0].pinned_tabs.length() == 2, "both cross-device pins survive merge")
+}

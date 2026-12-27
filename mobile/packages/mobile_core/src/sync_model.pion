@@ -462,3 +462,138 @@ pub fn validate_outbound_sync_payload(raw_json : String) -> Result[Unit, String]
 pub fn payload_contains_forbidden_secrets(raw_json : String) -> Bool {
   validate_outbound_sync_payload(raw_json).is_err()
 }
+
+///| Stateful mobile sync projection holder wrapping `zan_sync_core::SpacesDoc`, other devices,
+///| and history visits so UI code can pin/update tabs and sign out without touching wire codecs.
+pub struct MobileSyncStore {
+  pub device_id : String
+  pub mut ui_state : SyncUiState
+  pub mut view : DesktopSyncView
+  priv mut spaces_doc : zan_sync_core::SpacesDoc
+  priv mut other_devices : Array[zan_sync_core::OtherDeviceTabs]
+  priv mut history_visits : Array[zan_sync_core::HistoryVisit]
+  priv mut history_deletes : Array[zan_sync_core::HistoryDelete]
+  priv mut next_pin_seq : Int
+}
+
+pub fn MobileSyncStore::signed_out(device_id~ : String = "") -> MobileSyncStore {
+  MobileSyncStore::{
+    device_id,
+    ui_state: SyncUiState::SignedOut,
+    view: DesktopSyncView::empty(),
+    spaces_doc: zan_sync_core::empty_spaces_doc(),
+    other_devices: [],
+    history_visits: [],
+    history_deletes: [],
+    next_pin_seq: 1,
+  }
+}
+
+pub fn MobileSyncStore::spaces_doc_snapshot(self : MobileSyncStore) -> zan_sync_core::SpacesDoc { self.spaces_doc }
+
+fn MobileSyncStore::has_pin_id(self : MobileSyncStore, id : String) -> Bool {
+  for p in self.spaces_doc.pinned_tabs { if p.id == id { return true } }
+  false
+}
+
+fn MobileSyncStore::advance_seq_past_loaded(self : MobileSyncStore) -> Unit {
+  let mut max_seq = self.next_pin_seq - 1
+  for p in self.spaces_doc.pinned_tabs {
+    let mut dash = -1
+    for i in 0..<p.id.length() { if p.id.code_unit_at(i).to_int() == 0x2D { dash = i } }
+    if dash >= 0 && dash + 1 < p.id.length() {
+      if p.id.slice(dash + 1, p.id.length()).to_int() is Some(n) && n > max_seq { max_seq = n }
+    }
+  }
+  if max_seq + 1 > self.next_pin_seq { self.next_pin_seq = max_seq + 1 }
+}
+
+fn MobileSyncStore::reproject(self : MobileSyncStore) -> Unit {
+  self.view = project_desktop_sync_view(self.spaces_doc, self.other_devices, history_visits=self.history_visits, history_deletes=self.history_deletes)
+}
+
+///| Loads a synced snapshot into the store (used by sync IO layer and deterministic tests/renders).
+pub fn MobileSyncStore::load_snapshot(
+  self : MobileSyncStore,
+  ui_state : SyncUiState,
+  spaces_doc : zan_sync_core::SpacesDoc,
+  other_devices : Array[zan_sync_core::OtherDeviceTabs],
+  history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
+  history_deletes~ : Array[zan_sync_core::HistoryDelete] = [],
+) -> Unit {
+  self.ui_state = ui_state
+  self.spaces_doc = spaces_doc
+  self.other_devices = other_devices
+  self.history_visits = history_visits
+  self.history_deletes = history_deletes
+  self.advance_seq_past_loaded()
+  self.reproject()
+}
+
+///| Pins `url` into `space_id` via `pin_to_space` (or updates an existing pin with the same URL via
+///| `update_pinned_tab_in_doc`), merges via `zan_sync_core::merge_spaces_docs`, and refreshes `view`.
+pub fn MobileSyncStore::pin_url_to_space(self : MobileSyncStore, url : String, title : String, space_id : String, now_ms : Int64) -> Result[String, String] {
+  if self.device_id.trim() == "" { return Err("missing device_id") }
+  if url == "" || space_id == "" { return Err("missing url or space") }
+  let mut existing_id : Option[String] = None
+  for sp in self.view.spaces {
+    if sp.id == space_id {
+      for p in sp.pinned_tabs { if p.url == url { existing_id = Some(p.id); break } }
+    }
+  }
+  let entry = match existing_id {
+    Some(pid) => update_pinned_tab_in_doc(self.spaces_doc, pid, now_ms, title=title, url=url, space_id=space_id)?
+    None => {
+      let mut pid = "pin-" + self.device_id + "-\{now_ms}-\{self.next_pin_seq}"
+      self.next_pin_seq += 1
+      while self.has_pin_id(pid) {
+        pid = "pin-" + self.device_id + "-\{now_ms}-\{self.next_pin_seq}"
+        self.next_pin_seq += 1
+      }
+      pin_to_space(pid, url, title, space_id, now_ms)
+    }
+  }
+  let delta = build_mobile_spaces_delta([entry], now_ms)
+  self.spaces_doc = zan_sync_core::merge_spaces_docs([("desktop", self.spaces_doc), ("mobile", delta)])
+  self.reproject()
+  Ok(entry.id)
+}
+
+///| Signs out and clears all local synced projections via `clear_sync_session`.
+pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
+  let (st, empty_view) = clear_sync_session(self.view)
+  self.ui_state = st
+  self.view = empty_view
+  self.spaces_doc = zan_sync_core::empty_spaces_doc()
+  self.other_devices = []
+  self.history_visits = []
+  self.history_deletes = []
+}
+
+///| Builds a deterministic sample synced desktop snapshot (fictional data only) for previews/tests.
+pub fn sample_desktop_sync_store(now_ms : Int64, device_id~ : String = "demo-ios-1") -> MobileSyncStore {
+  let store = MobileSyncStore::signed_out(device_id~)
+  let spaces_raw = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"updated_at_ms\":4000},{\"id\":\"sp-read\",\"name\":\"Reading\",\"updated_at_ms\":4100}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Zan Docs\",\"url\":\"https://zan.bz/docs\",\"updated_at_ms\":4100},{\"id\":\"fav-2\",\"title\":\"Release Notes\",\"url\":\"https://zan.bz/changelog\",\"updated_at_ms\":4150}],\"pinnedTabs\":[{\"id\":\"pin-1\",\"title\":\"Mobile Spec\",\"url\":\"https://example.com/mobile-spec\",\"space_id\":\"sp-work\",\"updated_at_ms\":4200},{\"id\":\"pin-2\",\"title\":\"Design System\",\"url\":\"https://example.com/design\",\"space_id\":\"sp-work\",\"updated_at_ms\":4210},{\"id\":\"pin-3\",\"title\":\"Weekend Essay\",\"url\":\"https://example.com/essay\",\"space_id\":\"sp-read\",\"updated_at_ms\":4220}]}"
+  let spaces_doc = match zan_sync_core::parse_spaces_doc(spaces_raw) {
+    Ok(d) => d
+    Err(_) => zan_sync_core::empty_spaces_doc()
+  }
+  let mac_dev = zan_sync_core::OtherDeviceTabs::{
+    device_id: "mac-studio-demo",
+    device_name: "Lin's MacBook Pro",
+    platform: "macos",
+    updated_at_ms: now_ms,
+    tabs: [
+      zan_sync_core::TabRecord::{ title: "Zan Browser", url: "https://zan.bz", space_id: Some("sp-work"), favicon_url: None, updated_at_ms: now_ms, pinned: Some(false), last_active_ms: Some(now_ms), extra: [] },
+      zan_sync_core::TabRecord::{ title: "Zan Browser (Release)", url: "https://zan.bz", space_id: Some("sp-work"), favicon_url: None, updated_at_ms: now_ms, pinned: Some(false), last_active_ms: Some(now_ms), extra: [] },
+      zan_sync_core::TabRecord::{ title: "Architecture Notes", url: "https://example.com/arch", space_id: Some("sp-work"), favicon_url: None, updated_at_ms: now_ms, pinned: Some(false), last_active_ms: Some(now_ms), extra: [] },
+    ],
+    extra: [],
+  }
+  let visits = [
+    zan_sync_core::HistoryVisit::{ url: "https://zan.bz/docs", title: "Zan Documentation", visited_at_ms: now_ms - 60000L, visit_id: "v-1", extra: [] },
+    zan_sync_core::HistoryVisit::{ url: "https://example.com/guide", title: "Getting Started Guide", visited_at_ms: now_ms - 120000L, visit_id: "v-2", extra: [] },
+  ]
+  store.load_snapshot(SyncUiState::Synced(now_ms), spaces_doc, [mac_dev], history_visits=visits)
+  store
+}

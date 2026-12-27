@@ -1,0 +1,275 @@
+///| Arc Search panel surfaces: Screen 4 (Tabs & 24h Auto-Archive), Screen 5 (Spaces & Devices),
+///| Screen 7 (Settings), and the full-height DuoLandscape left sidebar rail.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "view"
+
+#render_thread
+fn panel_scaffold(parent : view::View, state : MobileAppState, active : MobileSurface, content : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(col) {
+    let _ = col.fill()
+    let _ = col.box(fn(sc_host) {
+      let _ = sc_host.fill()
+      let _ = mobile_ui::ScrollColumn(sc_host, top=fn(_) { 0.0 }, foot=fn(_) { 0.0 }, gap=mobile_tokens::sp_12, children=fn(body) {
+        let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::By(fn() {
+          (mobile_tokens::safe_left(body) + mobile_tokens::sp_16, mobile_tokens::safe_top(body) + mobile_tokens::sp_16, inner_safe_right(body) + mobile_tokens::sp_16, mobile_tokens::sp_24)
+        }))
+        content(body)
+      })
+    })
+    surface_bottom_dock(col, state, active)
+  })
+}
+
+#render_thread
+fn tabs_surface(parent : view::View, state : MobileAppState) -> Unit {
+  panel_scaffold(parent, state, MobileSurface::Tabs, fn(body) {
+    let _ = body.box(fn(hdr) {
+      let _ = hdr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_8))
+      let _ = hdr.box(fn(ttl) { let _ = ttl.grow(view::Live::Is(1.0)); let _ = mobile_ui::Title(ttl, text=fn() { if state.is_incognito() { "Private Tabs" } else { "Today's Tabs" } }) })
+      let _ = mobile_ui::Button(hdr, label=fn() { "New Search" }, size=.S, on_press=fn() { state.open_new_search() })
+    })
+    let _ = body.box(fn(mode_row) {
+      let _ = mode_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).align_items(view::Along::Middle)
+      let _ = mobile_ui::Chip(mode_row, label=fn() { "Normal" }, selected=fn() { !state.is_incognito() }, on_press=fn() { state.set_incognito(false) })
+      let _ = mobile_ui::Chip(mode_row, label=fn() { "Private" }, selected=fn() { state.is_incognito() }, on_press=fn() { state.set_incognito(true) })
+      mode_row.show(fn() { state.is_incognito() && state.visible_tab_ids().length() > 0 }, fn(clr) {
+        let _ = mobile_ui::Button(clr, label=fn() { "Close All" }, kind=.Destructive, size=.S, on_press=fn() { let _ = state.close_all_incognito() })
+      })
+    })
+    body.show(fn() { state.visible_tab_ids().length() == 0 }, fn(empty_host) {
+      empty_host.switch_by(fn() { state.is_incognito() }, fn(eh, incog) {
+        let _ = mobile_ui::EmptyState(
+          eh, icon=if incog { invar_icons::shield() } else { invar_icons::layers() },
+          title=fn() { if incog { "No Private Tabs" } else { "No Open Tabs" } },
+          message=fn() { if incog { "Private tabs stay isolated and never save on restart." } else { "Start a new search to open a tab." } },
+          action=(fn() { "New Search" }, fn() { state.open_new_search() }),
+        )
+      })
+    })
+    body.each(fn() { state.visible_tab_ids() }, fn(id) { id }, fn(card_host, id_sig) {
+      let _ = mobile_ui::Surface(card_host, kind=.Raised, children=fn(card) {
+        let _ = card.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).align_items(view::Along::Middle).padding(view::Live::Is((mobile_tokens::sp_12, mobile_tokens::sp_8, mobile_tokens::sp_8, mobile_tokens::sp_8))).gap(view::Live::Is(mobile_tokens::sp_8))
+        let _ = card.box(fn(info) {
+          let _ = info.grow(view::Live::Is(1.0))
+          info.switch_by(fn() { state.is_incognito() }, fn(r_host, incog) {
+            let _ = mobile_ui::ListRow(
+              r_host, icon=if incog { invar_icons::shield() } else { invar_icons::globe() },
+              title=fn() { match state.tab_by_id(id_sig.get()) { Some(t) => t.title; None => "" } },
+              subtitle=fn() {
+                let id = id_sig.get()
+                match state.tab_by_id(id) {
+                  Some(t) => { let (h, rem) = (mobile_core::display_host(t.url), state.remaining_archive_label(id)); if rem != "" { h + " (" + rem + ")" } else { h } }
+                  None => ""
+                }
+              },
+              on_press=fn() { state.select_tab(id_sig.untracked()) },
+            )
+          })
+        })
+        let _ = mobile_ui::IconButton(card, icon=invar_icons::archive(), label=fn() { if state.is_incognito() { "Close tab" } else { "Archive tab" } }, kind=.Plain, on_press=fn() {
+          let _ = state.close_tab(id_sig.untracked())
+        })
+      })
+    })
+    body.show(fn() { !state.is_incognito() }, fn(arch_sec) {
+      let _ = mobile_ui::DisclosureGroup(arch_sec, title=fn() { "Archived (\{state.archived_count()})" }, open=fn() { state.archived_expanded.get() }, on_toggle=fn(v) { state.archived_expanded.set(v) }, children=fn(arch_list) {
+        arch_list.show(fn() { state.archived_count() == 0 }, fn(none_box) { let _ = mobile_ui::Footnote(none_box, text=fn() { "Auto-archived tabs appear here and can be restored anytime." }) })
+        arch_list.each(fn() { state.archived_tab_ids() }, fn(id) { id }, fn(row_host, id_sig) {
+          let _ = mobile_ui::ListRow(
+            row_host, icon=invar_icons::rotate_ccw(),
+            title=fn() { match state.archived_tab_by_id(id_sig.get()) { Some(t) => t.title; None => "" } },
+            subtitle=fn() { match state.archived_tab_by_id(id_sig.get()) { Some(t) => mobile_core::display_host(t.url); None => "" } },
+            on_press=fn() { let _ = state.undo_archive(id_sig.untracked()) },
+          )
+        })
+      })
+    })
+  })
+}
+
+#render_thread
+fn spaces_surface(parent : view::View, state : MobileAppState) -> Unit {
+  panel_scaffold(parent, state, MobileSurface::Spaces, fn(body) {
+    let _ = mobile_ui::Title(body, text=fn() { "Spaces & Devices" })
+    body.switch_by(fn() { state.sync_ui_state() }, fn(slot, st) {
+      let _ = slot.fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12))
+      match st {
+        SignedOut => {
+          let _ = mobile_ui::EmptyState(
+            slot, icon=invar_icons::compass(),
+            title=fn() { "Keep Your Spaces in Sync" },
+            message=fn() { "Sign in with Google to access your desktop Spaces, Favorites, and open tabs. Passwords and passkeys are never synced by Zan." },
+            action=(fn() { "Sign in with Google" }, fn() { state.trigger_sign_in() }),
+          )
+        }
+        Syncing => {
+          let _ = mobile_ui::EmptyState(slot, icon=invar_icons::rotate_cw(), title=fn() { "Syncing..." }, message=fn() { st.message() })
+        }
+        PausedReauth | Error(_) => {
+          let _ = mobile_ui::EmptyState(
+            slot, icon=invar_icons::shield(), title=fn() { "Sync Needs Attention" }, message=fn() { st.message() },
+            action=(fn() { "Sign in with Google" }, fn() { state.trigger_sign_in() }),
+          )
+        }
+        Offline | Synced(_) => {
+          if st == mobile_core::SyncUiState::Offline { let _ = mobile_ui::Footnote(slot, text=fn() { st.message() }) }
+          spaces_synced_content(slot, state)
+        }
+      }
+    })
+  })
+}
+
+fn active_space_id(state : MobileAppState) -> String {
+  let cur = state.selected_space_id.get()
+  let sps = state.desktop_sync_view().spaces
+  for sp in sps { if sp.id == cur { return cur } }
+  if sps.length() > 0 { sps[0].id } else { "" }
+}
+
+fn find_space_pin(state : MobileAppState, sid : String, pid : String) -> Option[mobile_core::PinnedTabEntry] {
+  for sp in state.desktop_sync_view().spaces {
+    if sp.id == sid { for p in sp.pinned_tabs { if p.id == pid { return Some(p) } } }
+  }
+  None
+}
+
+fn find_device_tab(state : MobileAppState, did : String, idx : Int) -> Option[mobile_core::SyncedTab] {
+  for e in state.desktop_sync_view().other_devices {
+    if e.0.device_id == did && idx >= 0 && idx < e.1.length() { return Some(e.1[idx]) }
+  }
+  None
+}
+
+#render_thread
+fn spaces_synced_content(parent : view::View, state : MobileAppState) -> Unit {
+  let _ = mobile_ui::ChipRow(parent, label=fn() { "Spaces" }, children=fn(row) {
+    row.each(fn() { let ids : Array[String] = []; for sp in state.desktop_sync_view().spaces { ids.push(sp.id) }; ids }, fn(id) { id }, fn(host, sid_sig) {
+      let _ = mobile_ui::Chip(host, label=fn() { let sid = sid_sig.get(); for sp in state.desktop_sync_view().spaces { if sp.id == sid { return sp.name } }; sid }, selected=fn() { active_space_id(state) == sid_sig.get() }, on_press=fn() { state.selected_space_id.set(sid_sig.untracked()) })
+    })
+  })
+  parent.show(fn() { state.desktop_sync_view().favorites.length() > 0 }, fn(fav_sec) {
+    let _ = fav_sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_4))
+    let _ = mobile_ui::SectionHeader(fav_sec, title=fn() { "Favorites" })
+    fav_sec.each(fn() { let ids : Array[String] = []; for f in state.desktop_sync_view().favorites { ids.push(f.id) }; ids }, fn(id) { id }, fn(host, fid_sig) {
+      let _ = mobile_ui::ListRow(host, icon=invar_icons::star(), title=fn() { let fid = fid_sig.get(); for f in state.desktop_sync_view().favorites { if f.id == fid { return f.title } }; "" }, subtitle=fn() { let fid = fid_sig.get(); for f in state.desktop_sync_view().favorites { if f.id == fid { return mobile_core::display_host(f.url) } }; "" }, on_press=fn() { let fid = fid_sig.untracked(); for f in state.sync_store.v.view.favorites { if f.id == fid { let _ = state.open_url(f.url, title=f.title); break } } })
+    })
+  })
+  let _ = mobile_ui::SectionHeader(parent, title=fn() { "Pinned Tabs" })
+  parent.each(
+    fn() {
+      let sid = active_space_id(state)
+      let ids : Array[String] = []
+      for sp in state.desktop_sync_view().spaces { if sp.id == sid { for p in sp.pinned_tabs { ids.push(p.id) } } }
+      ids
+    },
+    fn(id) { id },
+    fn(host, pid_sig) {
+      let _ = mobile_ui::ListRow(host, icon=invar_icons::pin(), title=fn() { match find_space_pin(state, active_space_id(state), pid_sig.get()) { Some(p) => p.title; None => "" } }, subtitle=fn() { match find_space_pin(state, active_space_id(state), pid_sig.get()) { Some(p) => mobile_core::display_host(p.url); None => "" } }, on_press=fn() {
+        let (sid, pid) = (active_space_id(state), pid_sig.untracked())
+        for sp in state.sync_store.v.view.spaces { if sp.id == sid { for p in sp.pinned_tabs { if p.id == pid { let _ = state.open_url(p.url, title=p.title); return } } } }
+      })
+    },
+  )
+  parent.show(fn() { state.desktop_sync_view().other_devices.length() > 0 }, fn(dev_sec) {
+    let _ = dev_sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_4))
+    let _ = mobile_ui::SectionHeader(dev_sec, title=fn() { "Other Devices" })
+    dev_sec.each(fn() { let ids : Array[String] = []; for e in state.desktop_sync_view().other_devices { ids.push(e.0.device_id) }; ids }, fn(id) { id }, fn(d_host, did_sig) {
+      let _ = d_host.fills_across(view::Live::Is(true))
+      let _ = d_host.box(fn(lbl) { let _ = lbl.padding(view::Live::Is((mobile_tokens::sp_16, 0.0, mobile_tokens::sp_16, 0.0))); let _ = mobile_ui::Footnote(lbl, text=fn() { let did = did_sig.get(); for e in state.desktop_sync_view().other_devices { if e.0.device_id == did { return e.0.name } }; did }) })
+      d_host.each(
+        fn() {
+          let did = did_sig.get()
+          let keys : Array[String] = []
+          for e in state.desktop_sync_view().other_devices { if e.0.device_id == did { for i in 0..<e.1.length() { keys.push("\{i}") } } }
+          keys
+        },
+        fn(k) { k },
+        fn(t_host, idx_sig) {
+          let _ = mobile_ui::ListRow(t_host, icon=invar_icons::laptop(), title=fn() { match find_device_tab(state, did_sig.get(), idx_sig.get().to_int().unwrap_or(-1)) { Some(t) => t.title; None => "" } }, subtitle=fn() { match find_device_tab(state, did_sig.get(), idx_sig.get().to_int().unwrap_or(-1)) { Some(t) => mobile_core::display_host(t.url); None => "" } }, on_press=fn() {
+            let (did, idx) = (did_sig.untracked(), idx_sig.untracked().to_int().unwrap_or(-1))
+            for e in state.sync_store.v.view.other_devices { if e.0.device_id == did && idx >= 0 && idx < e.1.length() { let _ = state.open_url(e.1[idx].url, title=e.1[idx].title); return } }
+          })
+        },
+      )
+    })
+  })
+}
+
+#render_thread
+fn settings_surface(parent : view::View, state : MobileAppState) -> Unit {
+  panel_scaffold(parent, state, MobileSurface::Settings, fn(body) {
+    let _ = mobile_ui::Title(body, text=fn() { "Settings" })
+    let _ = mobile_ui::SectionHeader(body, title=fn() { "Startup" })
+    let _ = mobile_ui::ChipRow(body, label=fn() { "Open To" }, children=fn(row) {
+      let _ = mobile_ui::Chip(row, label=fn() { "Open to Search" }, selected=fn() { state.settings().open_to == mobile_core::OpenTo::Search }, on_press=fn() { state.update_settings(mobile_core::MobileSettings::{ ..state.settings(), open_to: mobile_core::OpenTo::Search }) })
+      let _ = mobile_ui::Chip(row, label=fn() { "Open to Spaces" }, selected=fn() { state.settings().open_to == mobile_core::OpenTo::Spaces }, on_press=fn() { state.update_settings(mobile_core::MobileSettings::{ ..state.settings(), open_to: mobile_core::OpenTo::Spaces }) })
+    })
+    let _ = mobile_ui::SectionHeader(body, title=fn() { "Auto-Archive Tabs" })
+    let periods = [(mobile_core::ArchiveAfter::Hours12, "12h"), (mobile_core::ArchiveAfter::Hours24, "24h"), (mobile_core::ArchiveAfter::Days3, "3d"), (mobile_core::ArchiveAfter::Days7, "7d"), (mobile_core::ArchiveAfter::Never, "Never")]
+    let _ = mobile_ui::ChipRow(body, label=fn() { "Auto-Archive" }, children=fn(row) {
+      for pair in periods {
+        let (period, lbl) = pair
+        let _ = mobile_ui::Chip(row, label=fn() { lbl }, selected=fn() { state.settings().archive_after == period }, on_press=fn() { state.update_settings(mobile_core::MobileSettings::{ ..state.settings(), archive_after: period }) })
+      }
+    })
+    let _ = mobile_ui::SectionHeader(body, title=fn() { "Default Search Engine" })
+    let engines = [(mobile_core::SearchEngine::Google, "Google"), (mobile_core::SearchEngine::DuckDuckGo, "DDG"), (mobile_core::SearchEngine::Bing, "Bing"), (mobile_core::SearchEngine::Kagi, "Kagi")]
+    let _ = mobile_ui::ChipRow(body, label=fn() { "Search Engine" }, children=fn(row) {
+      for pair in engines {
+        let (eng, lbl) = pair
+        let _ = mobile_ui::Chip(row, label=fn() { lbl }, selected=fn() { state.settings().search_engine == eng }, on_press=fn() { state.update_settings(mobile_core::MobileSettings::{ ..state.settings(), search_engine: eng }) })
+      }
+    })
+    let _ = mobile_ui::SectionHeader(body, title=fn() { "Google Sync" })
+    let _ = mobile_ui::ValueRow(body, title=fn() { "Status" }, value=fn() { state.sync_ui_state().message() })
+    let _ = mobile_ui::Footnote(body, text=fn() { "Passwords and passkeys are never synced by Zan and remain managed by your system password autofill." })
+    body.show(fn() { state.sync_ui_state() == mobile_core::SyncUiState::SignedOut || state.sync_ui_state() == mobile_core::SyncUiState::PausedReauth }, fn(btn_row) {
+      let _ = mobile_ui::Button(btn_row, label=fn() { "Sign in with Google" }, size=.M, on_press=fn() { state.trigger_sign_in() })
+    })
+    body.show(fn() { state.sync_ui_state() != mobile_core::SyncUiState::SignedOut }, fn(out_row) {
+      let _ = mobile_ui::DestructiveRow(out_row, title=fn() { "Sign Out" }, on_press=fn() { state.sign_out_sync() })
+    })
+    let _ = mobile_ui::SectionHeader(body, title=fn() { "Privacy & Data" })
+    let _ = mobile_ui::DestructiveRow(body, title=fn() { "Clear Tabs & Private Sessions" }, on_press=fn() { let _ = state.clear_browsing_data() })
+  })
+}
+
+#render_thread
+fn duo_sidebar(parent : view::View, state : MobileAppState) -> Unit {
+  let _ = parent.box(fn(rail) {
+    let _ = mobile_ui::surface(rail, .Well)
+    let _ = rail.fill().width(view::Live::Is(Some(272.0))).shrink(view::Live::Is(0.0))
+    let _ = mobile_ui::ScrollColumn(rail, top=fn(_) { 0.0 }, foot=fn(_) { 0.0 }, gap=mobile_tokens::sp_8, children=fn(body) {
+      let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::By(fn() {
+        (mobile_tokens::safe_left(body) + mobile_tokens::sp_12, mobile_tokens::safe_top(body) + mobile_tokens::sp_12, mobile_tokens::sp_12, mobile_tokens::safe_bottom(body) + mobile_tokens::sp_12)
+      }))
+      let _ = body.box(fn(hdr) {
+        let _ = hdr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_8))
+        let _ = hdr.box(fn(t) { let _ = t.grow(view::Live::Is(1.0)); let _ = mobile_ui::Body(t, text=fn() { if state.is_incognito() { "Private" } else { "Zan" } }) })
+        let _ = mobile_ui::IconButton(hdr, icon=invar_icons::plus(), label=fn() { "New Search" }, kind=.Quiet, on_press=fn() { state.open_new_search() })
+      })
+      let _ = mobile_ui::SectionHeader(body, title=fn() { "Tabs" })
+      body.each(fn() { state.visible_tab_ids() }, fn(id) { id }, fn(row_host, id_sig) {
+        row_host.switch_by(fn() { state.is_incognito() }, fn(r_host, incog) {
+          let _ = mobile_ui::ListRow(r_host, icon=if incog { invar_icons::shield() } else { invar_icons::globe() }, title=fn() { match state.tab_by_id(id_sig.get()) { Some(t) => t.title; None => "" } }, subtitle=fn() { match state.tab_by_id(id_sig.get()) { Some(t) => mobile_core::display_host(t.url); None => "" } }, on_press=fn() { state.select_tab(id_sig.untracked()) })
+        })
+      })
+      body.show(fn() { state.desktop_sync_view().spaces.length() > 0 }, fn(sp_sec) {
+        let _ = sp_sec.fills_across(view::Live::Is(true))
+        let _ = mobile_ui::SectionHeader(sp_sec, title=fn() { "Spaces" })
+        sp_sec.each(
+          fn() { let ids : Array[String] = []; for sp in state.desktop_sync_view().spaces { ids.push(sp.id) }; ids },
+          fn(id) { id },
+          fn(host, sid_sig) {
+            let _ = mobile_ui::ListRow(host, icon=invar_icons::folder(), title=fn() { let sid = sid_sig.get(); for sp in state.desktop_sync_view().spaces { if sp.id == sid { return sp.name } }; sid }, on_press=fn() { state.selected_space_id.set(sid_sig.untracked()); state.set_surface(MobileSurface::Spaces) })
+          },
+        )
+      })
+    })
+  })
+}
