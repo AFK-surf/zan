@@ -15,6 +15,7 @@
 namespace zan {
 
 struct SyncPrefs {
+  bool feature_enabled = false;
   bool enabled = false;
   bool tabs = false;
   bool history = false;
@@ -41,6 +42,7 @@ struct SyncStatusInfo {
   std::string account_email;
   int64_t last_sync_ms = 0;
   int64_t next_retry_ms = 0;
+  int consecutive_failures = 0;
   std::string device_id;
   bool pending_changes = false;
   std::vector<std::string> synced_scopes;
@@ -410,6 +412,81 @@ inline bool IsValidSyncState(std::string_view state) {
          state == "paused_reauth" || state == "error";
 }
 
+inline bool IsValidUtf8(std::string_view s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 <= 0x7Fu) {
+      ++i;
+      continue;
+    }
+    if (c0 >= 0xC2u && c0 <= 0xDFu) {
+      if (i + 1 >= s.size()) return false;
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      if ((c1 & 0xC0u) != 0x80u) return false;
+      i += 2;
+      continue;
+    }
+    if (c0 >= 0xE0u && c0 <= 0xEFu) {
+      if (i + 2 >= s.size()) return false;
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+      if (c0 == 0xE0u && c1 < 0xA0u) return false;  // overlong
+      if (c0 == 0xEDu && c1 >= 0xA0u) return false;  // UTF-16 surrogates
+      i += 3;
+      continue;
+    }
+    if (c0 >= 0xF0u && c0 <= 0xF4u) {
+      if (i + 3 >= s.size()) return false;
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+      if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u ||
+          (c3 & 0xC0u) != 0x80u) {
+        return false;
+      }
+      if (c0 == 0xF0u && c1 < 0x90u) return false;  // overlong
+      if (c0 == 0xF4u && c1 > 0x8Fu) return false;  // > U+10FFFF
+      i += 4;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+inline uint32_t Fnv1a32(std::string_view s) {
+  uint32_t h = 2166136261u;
+  for (char ch : s) {
+    h ^= static_cast<unsigned char>(ch);
+    h *= 16777619u;
+  }
+  return h;
+}
+
+inline std::string Hex8(uint32_t v) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(8, '0');
+  for (int i = 7; i >= 0; --i) {
+    out[static_cast<size_t>(i)] = kHex[v & 0xFu];
+    v >>= 4;
+  }
+  return out;
+}
+
+inline bool IsWindowsReservedSlug(std::string_view slug) {
+  const size_t dot = slug.find('.');
+  const std::string_view stem =
+      (dot == std::string_view::npos) ? slug : slug.substr(0, dot);
+  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") {
+    return true;
+  }
+  return stem.size() == 4 &&
+         (stem.substr(0, 3) == "com" || stem.substr(0, 3) == "lpt") &&
+         stem[3] >= '1' && stem[3] <= '9';
+}
+
 }  // namespace sync_policy_detail
 
 // Allows only `http://` and `https://` URLs with a non-empty authority (no
@@ -503,22 +580,127 @@ inline std::string ValidateSyncProfileId(std::string_view profile_id) {
                     ch == '.' || ch == '_' || ch == '-';
     if (!ok) return {};
   }
-  const size_t dot = profile_id.find('.');
-  const std::string_view stem =
-      (dot == std::string_view::npos) ? profile_id : profile_id.substr(0, dot);
-  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") {
-    return {};
-  }
-  if (stem.size() == 4 &&
-      (stem.substr(0, 3) == "com" || stem.substr(0, 3) == "lpt") &&
-      stem[3] >= '1' && stem[3] <= '9') {
+  if (sync_policy_detail::IsWindowsReservedSlug(profile_id)) {
     return {};
   }
   return std::string(profile_id);
 }
 
-// Resolves `<user_data_dir>/sync/profiles/<validated_profile>`. Returns empty
-// string if `user_data_dir_raw` is empty or `profile_id` is invalid.
+// Maps a Chromium profile directory name (e.g. `"Default"` -> `"default"`,
+// `"Profile 1"` -> `"profile-1"`; Chromium desktop creates `Default` and
+// `Profile N`, so ASCII case-folding is deterministic for real profile dirs)
+// into a valid lowercase `[a-z0-9._-]` sync slug accepted by
+// `ValidateSyncProfileId`. Rejects empty strings, path separators, control
+// characters, and dot-traversal (`"."`, `".."`, leading or trailing `"."`).
+// Appends a deterministic 8-hex FNV-1a suffix when lossy sanitization,
+// truncation, or reserved-name prefixing is needed so distinct directory names
+// do not trivially collide.
+inline std::string MapProfileDirToSyncSlug(std::string_view dir_name) {
+  if (dir_name.empty() || dir_name == "." || dir_name == ".." ||
+      dir_name.front() == '.' || dir_name.back() == '.' ||
+      dir_name.find("..") != std::string_view::npos) {
+    return {};
+  }
+  std::string slug;
+  slug.reserve(dir_name.size());
+  bool lossy = false;
+  for (char ch : dir_name) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    if (uc < 0x20u || uc == 0x7Fu || ch == '/' || ch == '\\') {
+      return {};
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+      slug.push_back(sync_policy_detail::ToLowerAscii(ch));
+    } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+               ch == '.' || ch == '_' || ch == '-') {
+      slug.push_back(ch);
+    } else if (ch == ' ') {
+      slug.push_back('-');
+    } else {
+      lossy = true;
+      if (slug.empty() || slug.back() != '-') {
+        slug.push_back('-');
+      }
+    }
+  }
+  while (!slug.empty() && (slug.front() == '.' || slug.front() == '-')) {
+    slug.erase(slug.begin());
+    lossy = true;
+  }
+  while (!slug.empty() && (slug.back() == '.' || slug.back() == '-')) {
+    slug.pop_back();
+    lossy = true;
+  }
+  const bool reserved = !slug.empty() && sync_policy_detail::IsWindowsReservedSlug(slug);
+  if (slug.empty()) {
+    slug = "p";
+    lossy = true;
+  } else if (reserved) {
+    slug = "p-" + slug;
+    lossy = true;
+  }
+  if (lossy || slug.size() > 64) {
+    const std::string suffix = "-" + sync_policy_detail::Hex8(sync_policy_detail::Fnv1a32(dir_name));
+    constexpr size_t kMaxPrefix = 64 - 9;
+    if (slug.size() > kMaxPrefix) {
+      slug.resize(kMaxPrefix);
+      while (!slug.empty() && (slug.back() == '.' || slug.back() == '-')) {
+        slug.pop_back();
+      }
+      if (slug.empty()) slug = "p";
+    }
+    slug.append(suffix);
+  }
+  return ValidateSyncProfileId(slug);
+}
+
+// Validates `--expected-email` for `delete-remote` (strictly aligned with
+// `sync/pion/src/util.pion` `validate_expected_email`): non-empty after ASCII
+// trim, <= 320 bytes, valid UTF-8 (so Windows `CommandLine::AppendArg` never
+// DCHECKs on non-UTF-8 bytes), no whitespace or control characters, and
+// exactly one `@` not at the start or end. Returns empty string on invalid.
+inline std::string ValidateExpectedSyncEmail(std::string_view raw) {
+  const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw);
+  if (trimmed.empty() || trimmed.size() > 320 ||
+      !sync_policy_detail::IsValidUtf8(trimmed)) {
+    return {};
+  }
+  int at_count = 0;
+  size_t at_pos = 0;
+  for (size_t i = 0; i < trimmed.size(); ++i) {
+    const unsigned char uc = static_cast<unsigned char>(trimmed[i]);
+    if (uc <= 0x20u || uc == 0x7Fu) return {};
+    if (trimmed[i] == '@') {
+      ++at_count;
+      at_pos = i;
+    }
+  }
+  if (at_count != 1 || at_pos == 0 || at_pos + 1 >= trimmed.size()) {
+    return {};
+  }
+  return std::string(trimmed);
+}
+
+inline bool SyncEmailsEqualIgnoreCase(std::string_view a, std::string_view b) {
+  return sync_policy_detail::EqualsIgnoreCaseAscii(a, b);
+}
+
+// Plan B recovery banner rule: 0 persistent sync icons normally; show recovery
+// banner ONLY when the sync feature flag is enabled AND auth expired
+// (`paused_reauth`) or >= 2 consecutive transient failures occurred (1st
+// transient failure retries silently).
+inline bool ShouldShowRecoveryBanner(bool feature_enabled,
+                                     std::string_view state,
+                                     int consecutive_failures) {
+  return feature_enabled &&
+         (state == "paused_reauth" || consecutive_failures >= 2);
+}
+
+// Resolves `<user_data_dir>/sync/profiles/<validated_profile>` for an
+// already-normalized sync slug (callers with raw Chromium profile dir names
+// such as `"Profile 1"` should map via `MapProfileDirToSyncSlug` first).
+// Returns empty string if `user_data_dir_raw` is empty or `profile_id` is
+// invalid.
 inline std::string ResolveProfileSyncDirPath(std::string_view user_data_dir_raw,
                                              std::string_view profile_id) {
   const std::string_view base =
@@ -599,6 +781,12 @@ inline SyncStatusInfo ParseSyncStatusJson(std::string_view json,
     if (key == "device_id" && sc.Peek('"')) return sc.ParseString(&info.device_id);
     if (key == "last_sync_ms") return sync_policy_detail::ParseNonNegInt64OrSkip(sc, &info.last_sync_ms, 1);
     if (key == "next_retry_ms") return sync_policy_detail::ParseNonNegInt64OrSkip(sc, &info.next_retry_ms, 1);
+    if (key == "consecutive_failures") {
+      int64_t cf = 0;
+      if (!sync_policy_detail::ParseNonNegInt64OrSkip(sc, &cf, 1)) return false;
+      info.consecutive_failures = cf > 1000000 ? 1000000 : static_cast<int>(cf);
+      return true;
+    }
     if (key == "pending_changes") {
       bool b = false;
       if (sc.ParseBool(&b)) { info.pending_changes = b; return true; }
@@ -655,8 +843,12 @@ inline SyncInboxInfo ParseOtherDevicesFromInboxJson(std::string_view json) {
         while (true) {
           OtherDeviceTabInfo tab;
           if (!parse_tab(&tab)) return false;
-          if (ShouldSyncUrl(tab.url)) {
-            if (!tab.favicon_url.empty() && !ShouldSyncUrl(tab.favicon_url)) tab.favicon_url.clear();
+          if (ShouldSyncUrl(tab.url) && sync_policy_detail::IsValidUtf8(tab.url)) {
+            if (!tab.favicon_url.empty() &&
+                (!ShouldSyncUrl(tab.favicon_url) ||
+                 !sync_policy_detail::IsValidUtf8(tab.favicon_url))) {
+              tab.favicon_url.clear();
+            }
             dev->tabs.push_back(std::move(tab));
           }
           if (sc.Consume(']')) return true;

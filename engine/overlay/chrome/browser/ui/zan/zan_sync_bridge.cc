@@ -33,14 +33,15 @@ bool IsMacPlatform() {
 #endif
 }
 
-// Resolves `<UserData>/sync/profiles/<validated_profile>`. Returns empty path
-// if `user_data_dir` is empty or `profile_id` fails validation.
+// Resolves `<UserData>/sync/profiles/<mapped_slug>`. Maps Chromium profile dir
+// names (e.g. `"Default"` -> `"default"`, `"Profile 1"` -> `"profile-1"`) via
+// `MapProfileDirToSyncSlug` and fails closed on empty/traversal inputs.
 base::FilePath GetProfileSyncDir(const base::FilePath& user_data_dir,
                                  std::string_view profile_id) {
   if (user_data_dir.empty()) {
     return base::FilePath();
   }
-  const std::string valid_profile = ValidateSyncProfileId(profile_id);
+  const std::string valid_profile = MapProfileDirToSyncSlug(profile_id);
   if (valid_profile.empty()) {
     return base::FilePath();
   }
@@ -84,12 +85,41 @@ SyncInboxInfo ReadSyncInboxBlocking(const base::FilePath& user_data_dir,
   return ParseOtherDevicesFromInboxJson(raw);
 }
 
+SyncPrefs SyncPrefsFromProfileDict(const base::DictValue* profile_dict,
+                                   const std::string& profile_id) {
+  SyncPrefs p;
+  p.profile_id = profile_id;
+  if (!profile_dict) return p;
+  const base::DictValue* sp = profile_dict->FindDict("syncPrefs");
+  if (!sp) return p;
+  p.feature_enabled = sp->FindBool("featureEnabled").value_or(false);
+  p.enabled = sp->FindBool("enabled").value_or(false);
+  p.tabs = sp->FindBool("tabs").value_or(false);
+  p.history = sp->FindBool("history").value_or(false);
+  p.spaces = sp->FindBool("spaces").value_or(false);
+  p.bookmarks = sp->FindBool("bookmarks").value_or(false);
+  p.extensions = sp->FindBool("extensions").value_or(false);
+  return p;
+}
+
+base::DictValue SyncPrefsToDict(const SyncPrefs& prefs) {
+  base::DictValue d;
+  d.Set("featureEnabled", prefs.feature_enabled);
+  d.Set("enabled", prefs.enabled);
+  d.Set("tabs", prefs.tabs);
+  d.Set("history", prefs.history);
+  d.Set("spaces", prefs.spaces);
+  d.Set("bookmarks", prefs.bookmarks);
+  d.Set("extensions", prefs.extensions);
+  return d;
+}
+
 SyncStatusInfo ReadSyncStatusBlocking(const base::FilePath& user_data_dir,
                                       const base::FilePath& exe_dir,
                                       std::string_view profile_id,
                                       bool enabled) {
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
-  const std::string valid_profile = ValidateSyncProfileId(profile_id);
+  const std::string valid_profile = MapProfileDirToSyncSlug(profile_id);
   if (valid_profile.empty()) {
     SyncStatusInfo err;
     err.configured = oauth.IsConfigured();
@@ -147,7 +177,8 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       std::string_view scopes_csv,
                                       bool confirm,
                                       base::TimeDelta timeout,
-                                      bool enabled) {
+                                      bool enabled,
+                                      std::string_view expected_email) {
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
   if (!IsAllowedSyncSubcommand(subcommand)) {
     SyncStatusInfo err;
@@ -158,7 +189,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     return err;
   }
 
-  const std::string valid_profile = ValidateSyncProfileId(profile_id);
+  const std::string valid_profile = MapProfileDirToSyncSlug(profile_id);
   if (valid_profile.empty()) {
     SyncStatusInfo err;
     err.configured = oauth.IsConfigured();
@@ -166,6 +197,18 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     err.state = "error";
     err.message = "Sync profile is not valid.";
     return err;
+  }
+
+  std::string valid_expected_email;
+  if (subcommand == "delete-remote") {
+    valid_expected_email = ValidateExpectedSyncEmail(expected_email);
+    if (!confirm || valid_expected_email.empty()) {
+      SyncStatusInfo err = ReadSyncStatusBlocking(
+          user_data_dir, exe_dir, valid_profile, enabled);
+      err.state = "error";
+      err.message = "Please confirm deleting cloud data again.";
+      return err;
+    }
   }
 
   if (ShouldSkipSyncCommand(subcommand, scopes_csv)) {
@@ -209,6 +252,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
   if (confirm) {
     cmd.AppendArg("--confirm");
+  }
+  if (!valid_expected_email.empty()) {
+    cmd.AppendArg("--expected-email");
+    cmd.AppendArg(valid_expected_email);
   }
 
   base::LaunchOptions opts;
@@ -272,22 +319,32 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   return updated;
 }
 
-base::DictValue SyncStatusToDict(const SyncStatusInfo& info) {
+base::DictValue SyncStatusToDict(const SyncStatusInfo& info,
+                                 const SyncPrefs& prefs) {
   base::DictValue d;
   d.Set("configured", info.configured);
+  d.Set("featureEnabled", prefs.feature_enabled);
   d.Set("enabled", info.enabled);
   d.Set("state", SafeUtf8(info.state));
   d.Set("message", SafeUtf8(info.message));
   d.Set("accountEmail", SafeUtf8(info.account_email));
   d.Set("lastSyncMs", static_cast<double>(info.last_sync_ms));
   d.Set("nextRetryMs", static_cast<double>(info.next_retry_ms));
+  d.Set("consecutiveFailures", info.consecutive_failures);
   d.Set("deviceId", SafeUtf8(info.device_id));
   d.Set("pendingChanges", info.pending_changes);
-  base::ListValue scopes;
+  base::ListValue synced_scopes;
   for (const std::string& scope : info.synced_scopes) {
-    scopes.Append(SafeUtf8(scope));
+    synced_scopes.Append(SafeUtf8(scope));
   }
-  d.Set("syncedScopes", std::move(scopes));
+  d.Set("syncedScopes", std::move(synced_scopes));
+  base::DictValue scopes;
+  scopes.Set("tabs", prefs.tabs);
+  scopes.Set("history", prefs.history);
+  scopes.Set("spaces", prefs.spaces);
+  scopes.Set("bookmarks", prefs.bookmarks);
+  scopes.Set("extensions", prefs.extensions);
+  d.Set("scopes", std::move(scopes));
   return d;
 }
 
@@ -302,11 +359,18 @@ base::ListValue OtherDevicesToList(
     dd.Set("updatedAtMs", static_cast<double>(dev.updated_at_ms));
     base::ListValue tabs;
     for (const OtherDeviceTabInfo& tab : dev.tabs) {
+      const std::string safe_url = SafeUtf8(tab.url);
+      if (safe_url.empty() || !ShouldSyncUrl(safe_url)) {
+        continue;
+      }
+      const std::string safe_fav = SafeUtf8(tab.favicon_url);
       base::DictValue td;
       td.Set("title", SafeUtf8(tab.title));
-      td.Set("url", SafeUtf8(tab.url));
+      td.Set("url", safe_url);
       td.Set("spaceId", SafeUtf8(tab.space_id));
-      td.Set("faviconUrl", SafeUtf8(tab.favicon_url));
+      td.Set("faviconUrl",
+             (!safe_fav.empty() && ShouldSyncUrl(safe_fav)) ? safe_fav
+                                                            : std::string());
       td.Set("updatedAtMs", static_cast<double>(tab.updated_at_ms));
       td.Set("pinned", tab.pinned);
       td.Set("lastActiveMs", static_cast<double>(tab.last_active_ms));
