@@ -23,10 +23,14 @@ DO_CHECK=0
 DO_IOS_SIM=0
 DO_ANDROID_APK=0
 TMP_ROOT=""
+TMP_INVAR=""
 
 cleanup() {
   if [ -n "$TMP_ROOT" ] && [ -d "$TMP_ROOT" ]; then
     rm -rf "$TMP_ROOT"
+  fi
+  if [ -n "$TMP_INVAR" ] && [ -d "$TMP_INVAR" ]; then
+    rm -rf "$TMP_INVAR"
   fi
 }
 trap cleanup EXIT
@@ -152,16 +156,16 @@ for name, val in [("PION_REV", pion_rev), ("INVAR_REV", invar_rev), ("INVAR_UI_R
     if not hex40.match(val):
         raise SystemExit(f"ERROR: mobile/deps.env {name} is not a 40-char SHA: {val!r}")
 
-def parse_toml_deps(text: str) -> dict[str, dict[str, str]]:
-    """Minimal strict parser for inline table entries in pion.toml."""
-    deps: dict[str, dict[str, str]] = {}
+def parse_toml_deps(text: str, section: str) -> dict[str, tuple[dict[str, object], str]]:
+    """Minimal strict parser for inline table entries in a single pion.toml table."""
+    deps: dict[str, tuple[dict[str, object], str]] = {}
     in_deps = False
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if not line:
             continue
         if line.startswith("["):
-            in_deps = line in ("[dependencies]", "[workspace.dependencies]")
+            in_deps = line == section
             continue
         if not in_deps:
             continue
@@ -169,17 +173,40 @@ def parse_toml_deps(text: str) -> dict[str, dict[str, str]]:
         if not m:
             continue
         key, body = m.group(1), m.group(2)
-        fields = dict(re.findall(r'([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', body))
-        deps[key] = fields
+        fields: dict[str, object] = {}
+        for k, s_val, b_val in re.findall(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|(true|false))', body):
+            fields[k] = s_val if b_val == "" else (b_val == "true")
+        deps[key] = (fields, body)
     return deps
 
 # 1. Strict drift check across host_entry/pion.toml, mobile/pion.toml, and mobile/pion.lock
 host_toml_text = (pkg_dir / "host_entry" / "pion.toml").read_text(encoding="utf-8")
-host_deps = parse_toml_deps(host_toml_text)
-for dep_name in ("host", "ui", "view"):
-    entry = host_deps.get(dep_name)
-    if not entry:
+host_deps = parse_toml_deps(host_toml_text, "[dependencies]")
+thread_pair = host_deps.get("thread")
+if not thread_pair:
+    raise SystemExit("ERROR: host_entry/pion.toml missing 'thread = { std = true }'")
+thread_entry, thread_raw = thread_pair
+if (
+    thread_entry != {"std": True}
+    or type(thread_entry.get("std")) is not bool
+    or not re.fullmatch(r"\s*std\s*=\s*true\s*", thread_raw)
+):
+    raise SystemExit(
+        f"ERROR: host_entry/pion.toml 'thread' must be exactly '{{ std = true }}', got '{{{thread_raw}}}'"
+    )
+for dep_name in ("mobile_worker", "zan_mobile_app"):
+    pair = host_deps.get(dep_name)
+    if not pair:
         raise SystemExit(f"ERROR: host_entry/pion.toml missing dependency '{dep_name}'")
+    entry, _ = pair
+    expected_path = f"../../packages/{dep_name}"
+    if entry.get("path") != expected_path:
+        raise SystemExit(f"ERROR: host_entry/pion.toml '{dep_name}' path {entry.get('path')!r} != {expected_path!r}")
+for dep_name in ("host", "hostapi", "ui", "view"):
+    pair = host_deps.get(dep_name)
+    if not pair:
+        raise SystemExit(f"ERROR: host_entry/pion.toml missing dependency '{dep_name}'")
+    entry, _ = pair
     if entry.get("git") != "https://github.com/AFK-surf/invar.git":
         raise SystemExit(f"ERROR: host_entry/pion.toml '{dep_name}' git URL mismatch: {entry.get('git')!r}")
     if entry.get("rev") != invar_rev:
@@ -191,10 +218,10 @@ for forbidden_flag in ("INVAR_IOS_MIC", "INVAR_IOS_CAMERA", "INVAR_IOS_PHOTOS"):
     if forbidden_flag in host_toml_text:
         raise SystemExit(f"ERROR: host_entry/pion.toml must not enable {forbidden_flag} by default")
 
-ws_toml_deps = parse_toml_deps((mobile_dir / "pion.toml").read_text(encoding="utf-8"))
+ws_toml_deps = parse_toml_deps((mobile_dir / "pion.toml").read_text(encoding="utf-8"), "[workspace.dependencies]")
 invar_ws_count = 0
 invar_ui_ws_count = 0
-for dep_name, entry in ws_toml_deps.items():
+for dep_name, (entry, _) in ws_toml_deps.items():
     git_url = entry.get("git", "")
     if git_url == "https://github.com/AFK-surf/invar.git":
         invar_ws_count += 1
@@ -556,12 +583,48 @@ build_android_apk() {
   gradle_bin="$(resolve_gradle_bin)"
 
   # Locate pinned invar checkout for Android host Java sources & resources (read-only).
+  # Newer pionc uses sparse checkouts for `subdir` deps, so fall back to caching
+  # the exact pinned `android/` subtree under ~/.cache/zan-mobile/invar-android-<INVAR_REV>.
   local invar_dir="$HOME/.cache/pion/git/checkouts/$INVAR_REV"
   if [ ! -d "$invar_dir/android/app/src/main/java/dev/invar" ]; then
-    echo "[android-apk] fetching pinned invar@${INVAR_REV:0:10} into pion git cache..."
-    "$PIONC" fetch "$HOST_ENTRY_DIR" >/dev/null
+    local cache_invar="${XDG_CACHE_HOME:-$HOME/.cache}/zan-mobile/invar-android-${INVAR_REV}"
+    if [ ! -d "$cache_invar/android/app/src/main/java/dev/invar" ]; then
+      echo "[android-apk] fetching pinned AFK-surf/invar@${INVAR_REV:0:10} android host sources into $cache_invar..."
+      mkdir -p "$(dirname "$cache_invar")"
+      TMP_INVAR="$(mktemp -d "$(dirname "$cache_invar")/invar-android-${INVAR_REV:0:10}.XXXXXX")"
+      git init -q "$TMP_INVAR"
+      git -C "$TMP_INVAR" remote add origin https://github.com/AFK-surf/invar.git
+      git -C "$TMP_INVAR" sparse-checkout init --cone
+      git -C "$TMP_INVAR" sparse-checkout set android
+      git -C "$TMP_INVAR" fetch -q --depth=1 --filter=blob:none origin "$INVAR_REV"
+      git -C "$TMP_INVAR" checkout -q FETCH_HEAD
+      if python3 - "$TMP_INVAR" "$cache_invar" <<'PY'
+import os, sys
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError:
+    sys.exit(1)
+PY
+      then
+        TMP_INVAR=""
+      else
+        rm -rf "$TMP_INVAR"
+        TMP_INVAR=""
+      fi
+    fi
+    if [ ! -d "$cache_invar/android/app/src/main/java/dev/invar" ]; then
+      echo "ERROR: invar android host cache missing expected sources at $cache_invar" >&2
+      exit 1
+    fi
+    local cached_rev
+    cached_rev="$(git -C "$cache_invar" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$cached_rev" != "$INVAR_REV" ]; then
+      echo "ERROR: invar android host cache at $cache_invar has HEAD '$cached_rev' != expected '$INVAR_REV'" >&2
+      exit 1
+    fi
+    invar_dir="$cache_invar"
   fi
-  [ -d "$invar_dir/android/app/src/main/java/dev/invar" ] || { echo "ERROR: invar checkout missing at $invar_dir" >&2; exit 1; }
+  [ -d "$invar_dir/android/app/src/main/java/dev/invar" ] || { echo "ERROR: invar android host sources missing at $invar_dir" >&2; exit 1; }
 
   TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zan-mobile-build.XXXXXX")"
   local stage_jni="$TMP_ROOT/jniLibs"

@@ -1,14 +1,48 @@
-///| Minimal native host entry point for Zan Mobile iOS Simulator and Android APK builds.
+///| Native host entry point for Zan Mobile iOS Simulator and Android APK builds.
 ///| Kept outside `mobile/pion.toml` workspace members so headless `pionc test mobile`
 ///| stays fast and independent of platform host link targets.
 
 import "host"
+import "hostapi"
+import "mobile_worker"
+import "thread"
 import "ui"
 import "view"
 import "zan_mobile_app"
 
-pub fn main() -> Int {
+pub fn main(w : World) -> Int {
   host::install()
-  ui::run("Zan", fn(root : view::View) { zan_mobile_app::app_root(root) })
+  ui::run("Zan", fn(root : view::View) {
+    let state = zan_mobile_app::MobileAppState::new()
+    zan_mobile_app::app_root_with_state(root, state)
+    let data_dir = hostapi::data_root()
+    if data_dir != "" {
+      let (pw, pctx) : (
+        ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv],
+        ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv],
+      ) = ui::Worker::pair()
+      match thread::start(fn() { mobile_worker::run_persist_worker(w, pctx, data_dir) }) {
+        Ok(th) => {
+          pw.bind_in(
+            root,
+            fn(ev : zan_mobile_app::PersistEv) { state.handle_persist_event(ev) },
+            close_on_unmount=true,
+          )
+          state.attach_persist_worker(pw)
+          let _ = root.owns(fn() {
+            pw.close()
+            th.join()
+          })
+          let _ = state.request_persisted_load()
+        }
+        Err(e) => {
+          pw.close()
+          hostapi::log("zan_mobile: thread::start failed: " + e.message)
+        }
+      }
+    } else {
+      hostapi::log("zan_mobile: hostapi::data_root() empty; persistence disabled")
+    }
+  })
   0
 }

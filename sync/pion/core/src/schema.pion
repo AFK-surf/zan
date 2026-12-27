@@ -915,14 +915,14 @@ fn merge_top_extras(items : Array[(Int64, String, Array[json::JsonField])]) -> A
   out
 }
 
-let SPACES_KNOWN : Array[String] = ["id", "name", "icon", "color", "theme", "order", "updated_at_ms", "deleted_at_ms"]
-let FAVORITES_KNOWN : Array[String] = ["id", "title", "url", "space_id", "favicon_url", "order", "updated_at_ms", "deleted_at_ms"]
-let FOLDERS_KNOWN : Array[String] = ["id", "title", "space_id", "parent_id", "order", "collapsed", "updated_at_ms", "deleted_at_ms"]
-let PINNED_TABS_KNOWN : Array[String] = ["id", "title", "url", "space_id", "folder_id", "favicon_url", "order", "updated_at_ms", "deleted_at_ms"]
-let ARCHIVED_TABS_KNOWN : Array[String] = ["id", "title", "url", "space_id", "archived_at_ms", "updated_at_ms", "deleted_at_ms"]
-let BOOSTS_KNOWN : Array[String] = ["id", "name", "domain", "enabled", "css", "js", "updated_at_ms", "deleted_at_ms"]
-let BOOKMARKS_KNOWN : Array[String] = ["id", "title", "url", "parent_id", "order", "updated_at_ms", "deleted_at_ms"]
-let EXTENSIONS_KNOWN : Array[String] = ["id", "enabled", "updated_at_ms", "deleted_at_ms"]
+fn spaces_known() -> Array[String] { ["id", "name", "icon", "color", "theme", "order", "updated_at_ms", "deleted_at_ms"] }
+fn favorites_known() -> Array[String] { ["id", "title", "url", "space_id", "favicon_url", "order", "updated_at_ms", "deleted_at_ms"] }
+fn folders_known() -> Array[String] { ["id", "title", "space_id", "parent_id", "order", "collapsed", "updated_at_ms", "deleted_at_ms"] }
+fn pinned_tabs_known() -> Array[String] { ["id", "title", "url", "space_id", "folder_id", "favicon_url", "order", "updated_at_ms", "deleted_at_ms"] }
+fn archived_tabs_known() -> Array[String] { ["id", "title", "url", "space_id", "archived_at_ms", "updated_at_ms", "deleted_at_ms"] }
+fn boosts_known() -> Array[String] { ["id", "name", "domain", "enabled", "css", "js", "updated_at_ms", "deleted_at_ms"] }
+fn bookmarks_known() -> Array[String] { ["id", "title", "url", "parent_id", "order", "updated_at_ms", "deleted_at_ms"] }
+fn extensions_known() -> Array[String] { ["id", "enabled", "updated_at_ms", "deleted_at_ms"] }
 
 pub fn merge_spaces_docs(sources : Array[(String, SpacesDoc)]) -> SpacesDoc {
   let s : Array[(String, Array[LwwEntry])] = []
@@ -942,12 +942,12 @@ pub fn merge_spaces_docs(sources : Array[(String, SpacesDoc)]) -> SpacesDoc {
   }
   SpacesDoc::{
     updated_at_ms: bt,
-    spaces: merge_lww_entries(s, SPACES_KNOWN),
-    favorites: merge_lww_entries(fv, FAVORITES_KNOWN),
-    folders: merge_lww_entries(fl, FOLDERS_KNOWN),
-    pinned_tabs: merge_lww_entries(pn, PINNED_TABS_KNOWN),
-    archived_tabs: merge_lww_entries(ar, ARCHIVED_TABS_KNOWN),
-    boosts: merge_lww_entries(bs, BOOSTS_KNOWN),
+    spaces: merge_lww_entries(s, spaces_known()),
+    favorites: merge_lww_entries(fv, favorites_known()),
+    folders: merge_lww_entries(fl, folders_known()),
+    pinned_tabs: merge_lww_entries(pn, pinned_tabs_known()),
+    archived_tabs: merge_lww_entries(ar, archived_tabs_known()),
+    boosts: merge_lww_entries(bs, boosts_known()),
     extra: merge_top_extras(ex),
   }
 }
@@ -962,7 +962,7 @@ pub fn merge_bookmarks_docs(sources : Array[(String, BookmarksDoc)]) -> Bookmark
     if doc.updated_at_ms > bt { bt = doc.updated_at_ms }
     if !doc.extra.is_empty() { ex.push((doc.updated_at_ms, d, doc.extra)) }
   }
-  BookmarksDoc::{ updated_at_ms: bt, bookmarks: merge_lww_entries(items, BOOKMARKS_KNOWN), extra: merge_top_extras(ex) }
+  BookmarksDoc::{ updated_at_ms: bt, bookmarks: merge_lww_entries(items, bookmarks_known()), extra: merge_top_extras(ex) }
 }
 
 pub fn merge_extensions_docs(sources : Array[(String, ExtensionsDoc)]) -> ExtensionsDoc {
@@ -975,7 +975,7 @@ pub fn merge_extensions_docs(sources : Array[(String, ExtensionsDoc)]) -> Extens
     if doc.updated_at_ms > bt { bt = doc.updated_at_ms }
     if !doc.extra.is_empty() { ex.push((doc.updated_at_ms, d, doc.extra)) }
   }
-  ExtensionsDoc::{ updated_at_ms: bt, extensions: merge_lww_entries(items, EXTENSIONS_KNOWN), extra: merge_top_extras(ex) }
+  ExtensionsDoc::{ updated_at_ms: bt, extensions: merge_lww_entries(items, extensions_known()), extra: merge_top_extras(ex) }
 }
 
 pub fn filter_history_visits(visits : Array[HistoryVisit], deletes : Array[HistoryDelete]) -> Array[HistoryVisit] {
