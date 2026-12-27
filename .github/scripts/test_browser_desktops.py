@@ -429,41 +429,21 @@ class DesktopTest(unittest.TestCase):
                         gates.download(row, dest, "darwin-arm64", trace=trace)
                         self.assertEqual({f.name: f.read_bytes() for f in dest.iterdir()}, files)
 
-    def test_ci_library_marker_before_extraction(self):
-        row, _ = fixture("win32-x64")
-        win = gates.win_candidate
-        # The fixture is the single library of a host before 0.5.26, whatever the checked-in manifest says.
-        with tempfile.TemporaryDirectory() as tmp, patch.object(win, "libraries", return_value=(win.LOCAL,)):
-            archive = Path(tmp, "fixture.zip")
-            for trace in (False, True):
-                with zipfile.ZipFile(archive, "w") as z:
-                    z.writestr("zan_invar_shell.dll", b"ZAN_TEST_ACTION_TRACE_FILE" if trace else b"production")
-                data = archive.read_bytes()
-                row["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
-                with patch.object(gates, "_open_url", side_effect=lambda *_a, **_k: io.BytesIO(data)):
-                    dest = Path(tmp, str(trace))
-                    with self.assertRaisesRegex(ValueError, "marker"):
-                        gates.download(row, dest, "win32-x64", trace=not trace)
-                    with self.assertRaisesRegex(ValueError, "Wrong CI library"):
-                        gates.download(row, dest, "darwin-arm64", trace=trace)
-                    self.assertFalse(dest.exists())
-                    gates.download(row, dest, "win32-x64", trace=trace)
-
-    def test_win_remote_artifacts_require_all_three_and_only_ui_can_trace(self):
+    def test_win_remote_artifacts_require_pair_and_only_ui_can_trace(self):
         row, _ = fixture("win32-x64")
         win = gates.win_candidate
         marker = b"ZAN_TEST_ACTION_TRACE_FILE"
-        three = (win.REMOTE, win.GPU, win.LOCAL)
-        with tempfile.TemporaryDirectory() as tmp, patch.object(win, "libraries", return_value=three):
-            archive = Path(tmp, "three.zip")
+        pair = (win.REMOTE, win.GPU)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(win, "libraries", return_value=pair):
+            archive = Path(tmp, "pair.zip")
             for files, trace, error in [
-                ({win.REMOTE: marker, win.GPU: b"gpu"}, True, "Wrong CI library"),
+                ({win.REMOTE: marker}, True, "Wrong CI library"),
                 ({win.LOCAL: b"shell"}, False, "Wrong CI library"),
-                ({win.REMOTE: marker, win.GPU: marker, win.LOCAL: b"shell"}, True, "marker"),
-                ({win.REMOTE: marker, win.GPU: b"gpu", win.LOCAL: marker}, True, "marker"),
-                ({win.REMOTE: marker, win.GPU: b"gpu", win.LOCAL: b"shell"}, False, "marker"),
-                ({win.REMOTE: marker, win.GPU: b"gpu", win.LOCAL: b"shell"}, True, None),
-                ({win.REMOTE: b"ui", win.GPU: b"gpu", win.LOCAL: b"shell"}, False, None),
+                ({win.REMOTE: marker, win.GPU: b"gpu", win.LOCAL: b"shell"}, True, "Wrong CI library"),
+                ({win.REMOTE: marker, win.GPU: marker}, True, "marker"),
+                ({win.REMOTE: marker, win.GPU: b"gpu"}, False, "marker"),
+                ({win.REMOTE: marker, win.GPU: b"gpu"}, True, None),
+                ({win.REMOTE: b"ui", win.GPU: b"gpu"}, False, None),
             ]:
                 with zipfile.ZipFile(archive, "w") as z:
                     for name, data in files.items():
@@ -480,7 +460,7 @@ class DesktopTest(unittest.TestCase):
                         gates.download(row, dest, "win32-x64", trace=trace)
                         self.assertEqual({f.name: f.read_bytes() for f in dest.iterdir()}, files)
                         gates.verify_library_dir(dest, "win32-x64", trace=trace)
-                        (dest / win.LOCAL).unlink()
+                        (dest / win.GPU).unlink()
                         with self.assertRaisesRegex(ValueError, "Wrong CI library"):
                             gates.verify_library_dir(dest, "win32-x64", trace=trace)
 
@@ -1007,9 +987,9 @@ class DesktopTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             win = Path(tmp, "win")
             win.mkdir()
-            (win / "zan_invar_shell.dll").write_bytes(marker)
-            # A host before 0.5.26: one library, whatever the checked-in manifest says.
-            with patch.object(win_mod, "libraries", return_value=(win_mod.LOCAL,)):
+            (win / win_mod.REMOTE).write_bytes(marker)
+            (win / win_mod.GPU).write_bytes(b"gpu")
+            with patch.object(win_mod, "libraries", return_value=(win_mod.REMOTE, win_mod.GPU)):
                 gates.verify_library_dir(win, "win32-x64", trace=True)
                 with self.assertRaisesRegex(ValueError, "marker"):
                     gates.verify_library_dir(win, "win32-x64", trace=False)

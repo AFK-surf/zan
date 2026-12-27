@@ -10,7 +10,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-004 | Arch | Pure Pion updater + single-file Windows installer (`ZANSFX02`) | Accepted | 2026-12-18 | #706, #710, #712, #713 |
 | ADR-005 | Arch | Two-step macOS notarization + R2 release distribution | Accepted | 2026-12-18 | #716 |
 | ADR-006 | Arch | Layer ownership gate: zero silent Invar/Pion workarounds | Accepted | 2026-12-18 | `AGENTS.md` |
-| ADR-007 | Arch | Keep `zan_invar_view_win.cc` fallback until shared texture supports WARP | Accepted | 2026-12-18 | `zan_invar_texture_view_win.cc` |
+| ADR-007 | Arch | Keep `zan_invar_view_win.cc` fallback until shared texture supports WARP | Superseded by ADR-017 | 2026-12-18 | `zan_invar_texture_view_win.cc` |
 | ADR-008 | Arch | The Setup's UI is also the "Updating Zan" window, shipped in both bundles | Accepted | 2026-12-19 | `installer/ui/src/update.pion`, `updater/pion/src/relaunch_ui.pion` |
 | ADR-009 | Arch | Release safety gates: Chromium Stable promotion, changelog drift & ZAN_ENGINE_FREEZE | Accepted | 2026-12-20 | #906, #907 |
 | ADR-010 | Arch | Side-by-side Windows machine updates | Superseded by ADR-011 | 2026-12-20 | `updater/pion/src/machine_layout.pion` |
@@ -19,6 +19,8 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-013 | Arch | macOS GPU replay reports back to the UI host, and grants 3D pipelines | Proposed | 2026-12-20 | `engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h`, `engine/patches/0012-mac-gpu.patch` |
 | ADR-014 | Arch | Windows machine installs apply a staged update on a cold start | Accepted | 2026-12-25 | `updater/pion/src/launcher_apply.pion`, `updater/pion/src/relaunch.pion` |
 | ADR-015 | Arch | Testing tiering & anti-over-testing hygiene | Accepted | 2026-12-25 | `AGENTS.md`, `scripts/release/packaging.test.mjs` |
+| ADR-016 | Arch | Windows fixed `Application\` path + minimal on-demand LocalSystem update service (0 UAC) | Accepted | 2026-12-25 | `updater/pion/src/machine_service.pion` |
+| ADR-017 | Arch | Retire non-Remote GPU UI shells on macOS and Windows | Accepted | 2026-12-27 | #1491, #1500, #1501, #1506 |
 | PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
 | PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008 | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
@@ -85,7 +87,7 @@ Rules:
 
 ## ADR-007 — Keep `zan_invar_view_win.cc` fallback until shared texture supports WARP
 
-- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc`, `engine/overlay/chrome/browser/ui/zan/zan_invar_texture_view_win.cc`
+- **Status**: Superseded by ADR-017 · **Date**: 2026-12-18 · **Ref**: `engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc`, `engine/overlay/chrome/browser/ui/zan/zan_invar_texture_view_win.cc`
 - **Decision**: The legacy Windows view path stays. `zan_invar_texture_view_win.cc` rejects attach when the context, adapter LUID or WARP software renderer check fails and falls back to it. Windows real-browser CI runs Chromium on WARP (`--use-angle=d3d11-warp`, `ui/scripts/real_browser/profiles.py`) and depends on that path.
 - **Why**: Removing the fallback would break Windows CI and software-rendered machines.
 - **Consequences**: Retire the fallback only after the shared-texture path is verified on hardware, WARP and LUID-mismatch configurations; record that as a superseding entry.
@@ -168,6 +170,17 @@ Rules:
   - **Clean uninstall**: Silent uninstall stops and deletes `ZanUpdateService`, deletes the inbox (returning `rc=3` if locked so retry finishes cleanly), and removes `Program Files\Zan` with zero residue while preserving user Profiles.
 - **Why**: Everyday UAC prompts on Restart to Update and cold-start apply disrupted updates and blocked standard users, while ADR-010's periodic scheduled task and versioned `app-<ver>\` directories broke `chrome.exe` path stability.
 - **Consequences**: Standard and admin users update `N -> N+1` with 0 UAC on an immutable `Application\chrome.exe` path; `v0.5.27` installs prompt UAC at most once to provision the service.
+
+## ADR-017 — Retire non-Remote GPU UI shells on macOS and Windows
+
+- **Status**: Accepted (owner-approved `2026-12-27T04:55Z` / `05:57Z` / `08:09Z` in `#1491`) · **Date**: 2026-12-27 · **Ref**: #1491, #1500, #1501, #1506, `engine/overlay/chrome/browser/ui/zan/zan_remote_win_policy.h`, `engine/overlay/chrome/browser/ui/zan/zan_remote_gpu_win.cc`, `engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc`
+- **Supersedes**: ADR-007 (and retires the legacy in-process shell fallback clause of ADR-012 Phase C Step 1)
+- **Decision**: Both macOS and Windows run the split Remote GPU UI architecture exclusively (`libzan_remote.dylib` + `libzan_invar_gpu.dylib` on macOS; `zan_remote.dll` + `zan_invar_gpu.dll` on Windows):
+  - **Retire legacy shells & switches**: Remove `zan_invar_shell.dll` and `libzan_invar_shell.dylib` from builds, CI matrices, packaging, signing, updater delta layouts, and release verification; delete `ZanInvarTextureViewWin`, `ZanWinVsyncPump`, `WS_CHILD` local surface embedding in `zan_invar_view_win.cc`, and legacy startup switches (`--disable-zan-win-remote-gpu`, `--zan-win-remote-gpu`, and Windows `--zan-invar-lib`). `ZanInvarLoader::EnsureLoaded()` never loads a local shell on macOS or Windows; Windows background prewarm exclusively preloads `zan_remote.dll` when `EvaluateWinRemoteGate()` passes. Keep `zan_invar_shell.dll` solely in `updater/pion/src/platform_win.pion:win_app_busy` so live upgrades from running `v0.6.0` installations still detect busy processes, and clean up stale `zan_invar_shell.dll` / `libzan_invar_shell.dylib` during packaging/staging.
+  - **Fail-open degradation without a legacy shell**: When GPU compositing is disabled (`--disable-gpu`, `--disable-gpu-compositing`, or `GpuDataManager::IsGpuCompositingDisabled()`), split DLLs are missing, or `RemoteHostWin`'s circuit breaker trips (`kDeviceLostBudgetExceeded` / `kPermanentHostFailure`), `RemoteHostWin::FinishTrip()` runs `ReleaseAllBackdrops` first on `fallback_callbacks_`, detaches all remote layers/input views/AX/IME state, and notifies every mounted Zan widget to release cleanly (`ZanShellView::OnWinRemoteFallback()` clears any pre-welcome hidden state, unregisters shortcut/toast interception, sets `needs_fallback_toolbar_ = true`, and reveals Chromium's native top toolbar). Users retain a fully usable Chromium address bar and tabs with zero crashes or blank chrome, while WARP (`--use-angle=d3d11-warp`) continues running the full Remote GPU UI cleanly in CI and on software-composited D3D11 machines.
+  - **Approved `#1369` RTX 5080 baseline contract**: Because `0.6.1` no longer ships `--disable-zan-win-remote-gpu`, `#1369` cold/warm first-paint validation compares signed `v0.6.0` Legacy (5 cold + 5 warm) against the `0.6.1` Remote-only candidate (5 cold + 5 warm) on the same RTX 5080 host, driver, DWM configuration, and profile while retaining the strict 0/20 `hidden`-hang and `<1200ms` / `<700ms` p95 gates (owner-approved `2026-12-27T08:09:45Z`).
+- **Why**: Maintaining two parallel native UI rendering paths caused recurring behavioral drift (such as `#1488` hover-flyout drag breakage and missing popup acrylic on Remote surfaces), added 13 MB of redundant Windows binary payload (`zan_invar_shell.dll`), and slowed shipping by requiring every feature and bug fix to preserve dual lifecycles. All remaining Windows surfaces (`ZanDrmInvarSurface` in `#1500`, `ZanContextMenuWidget` in `#1501`, and Win11 rounded acrylic backdrops in `#1506`) now run natively on Remote GPU.
+- **Consequences**: Single Remote GPU UI architecture across both desktop platforms, ~13 MB smaller Windows payloads, and simpler host/CI lifecycles. Machines with hardware acceleration forcibly disabled (`--disable-gpu` or disabled GPU compositing) fail open to Chromium's native top toolbar instead of a legacy Invar shell.
 
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 

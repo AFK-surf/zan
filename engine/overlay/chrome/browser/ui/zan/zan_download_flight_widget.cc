@@ -23,7 +23,6 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
 
 namespace zan {
@@ -150,8 +149,6 @@ bool ZanDownloadFlightWidget::Attach(const gfx::Rect& bounds) {
   }
   view_ = reinterpret_cast<uintptr_t>(nv);
 #if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
-                                          widget_.get());
   if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
     remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
         base::BindRepeating(&ZanDownloadFlightWidget::OnWinRemoteFallback,
@@ -181,9 +178,6 @@ void ZanDownloadFlightWidget::Push(const char* key, base::DictValue value) {
     owner_->push_snapshot()(surface_id_, payload->data(),
                             static_cast<uint32_t>(payload->size()));
   }
-#if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-#endif
 }
 
 bool ZanDownloadFlightWidget::Fly(const DownloadFlightPlan& plan,
@@ -223,7 +217,6 @@ void ZanDownloadFlightWidget::DetachSurface() {
   if (surface_id_ > 0) {
 #if BUILDFLAG(IS_WIN)
     remote_fallback_sub_ = {};
-    ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
     void* nv = owner_ && owner_->is_loaded()
                    ? owner_->native_view()(surface_id_)

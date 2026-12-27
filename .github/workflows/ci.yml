@@ -2139,7 +2139,7 @@ jobs:
           cache_version: v3
           fetch_webview2: 'true'
 
-      - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
+      - name: Test, build Remote GPU DLLs, and run WARP E2E
         env:
           ZAN_REACH_DIR: ${{ github.workspace }}\.cache\zan-reach-win
           ZAN_REACH_SEED_INVENTORY: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) && '1' || '0' }}
@@ -2174,16 +2174,6 @@ jobs:
             python -X utf8 ui/scripts/real_browser/win_candidate.py --stage
             if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
           )
-
-      # The sidebar card's corner stages (before/after/docked/fallback/recovered over red and blue), as the Win32
-      # smoke's own window showed them on screen at the runner's 96 DPI. Only once that smoke has started writing them.
-      - name: Upload Win32 sidebar corner pixels
-        if: always() && hashFiles('ui/out/corners/*.bmp') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: win-sidebar-corners
-          path: ui/out/corners/*.bmp
-          retention-days: 7
 
       - name: Upload browser candidate
         id: candidate

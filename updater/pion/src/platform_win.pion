@@ -415,7 +415,8 @@ fn win_register_stage(w : World, root : String, name : String, add : Bool) -> Re
 }
 
 fn win_app_busy(w : World, dir : String) -> Bool {
-  for name in ["chrome.exe", "chrome.dll", "zan_invar_shell.dll", "chrome_crashpad_handler.exe"] {
+  // Keep zan_invar_shell.dll in the busy check so live upgrades from v0.6.0 still detect running instances.
+  for name in ["chrome.exe", "chrome.dll", "zan_remote.dll", "zan_invar_gpu.dll", "zan_invar_shell.dll", "chrome_crashpad_handler.exe"] {
     if win_file_busy(w, path_join(dir, name)) { return true }
   }
   false

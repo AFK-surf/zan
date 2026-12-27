@@ -86,9 +86,6 @@ class ZanSpaceTipWidget;
 class ZanExtensionsBridge;
 class ZanFaviconFetcher;
 class ZanInvarLoader;
-#if BUILDFLAG(IS_WIN)
-class ZanInvarTextureViewWin;
-#endif
 class ZanOmniboxSession;
 class ZanShellView;
 
@@ -247,9 +244,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static void ApplyInitialWindowPreferences(BrowserWindowInterface* browser);
   bool OnAddedToWidget();
   void OnRemovedFromWidget();
-#if BUILDFLAG(IS_WIN)
-  bool ReattachLocalAfterRemoteFallback();
-#endif
   void DismissTransientPopovers();
   void OnHostBoundsChanged();
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
@@ -359,10 +353,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
     return {surface_id_, surface_instance_};
   }
   PopupSurface ActivePopupSurface() const;
-#if BUILDFLAG(IS_WIN)
-  ZanInvarTextureViewWin* ActiveTextureHostView(
-      bool require_drawn = true) const;
-#endif
   gfx::Rect PopupWorkArea() const;
   gfx::Rect PopupScreenWorkArea() const;
   gfx::Point SidebarOriginInScreen() const;
@@ -382,11 +372,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                const std::string& params_json);
   void RefreshDefaultBrowserStatusAsync();
 #if BUILDFLAG(IS_WIN)
-  void HandleTextureInvokeJson(uint64_t req_id,
-                               int32_t reply_surface_id,
-                               const std::string& method,
-                               const std::string& params_json);
-  void HandleTextureSetDragRects(const ZanInvarRect* rects, uint32_t count);
   bool ConsumeOverlayNavigationCommitted() {
     const bool committed = last_overlay_nav_committed_;
     last_overlay_nav_committed_ = false;
@@ -883,11 +868,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool in_composed_ = false;
   bool attached_to_host_view_ = false;
   bool initial_snapshot_pushed_ = false;
-#if BUILDFLAG(IS_WIN)
-  bool in_flyout_present_now_ = false;
-  bool legacy_snapshot_dirty_ = false;
-  bool flyout_visual_cleared_ = false;
-#endif
   int top_inset_ = 0;
   int leading_inset_ = 0;
   // The address capsule as the sidebar surface last laid it out (w == 0: none).

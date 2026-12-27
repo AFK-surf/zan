@@ -23,12 +23,8 @@ def _parse_version(engine_version):
 
 
 def libraries(manifest_path=Path("engine-manifest.json")):
-    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    if _parse_version(manifest["engineVersion"]) >= REMOTE_DEFAULT_MIN_VERSION:
-        # The candidate first. A default-remote host falls back to LOCAL in its own directory, so a CI candidate
-        # carries all three libraries of an installed Zan.
-        return (REMOTE, GPU, LOCAL)
-    return (LOCAL,)
+    _ = manifest_path
+    return (REMOTE, GPU)
 
 
 def host_defaults_remote(exe):
@@ -45,16 +41,14 @@ def host_defaults_remote(exe):
 
 
 def packaged(exe, manifest_path=Path("engine-manifest.json")):
+    _ = manifest_path
     app_dir = Path(exe).parent
-    if libraries(manifest_path) == (LOCAL,):
-        legacy = app_dir / LOCAL
-        if not legacy.is_file():
-            raise RuntimeError(f"Expected {LOCAL} beside {exe}")
-        return legacy
     remote = app_dir / REMOTE
     gpu = app_dir / GPU
     if not remote.is_file() or not gpu.is_file():
         raise RuntimeError(f"Expected {REMOTE} and {GPU} beside {exe}")
+    if (app_dir / LOCAL).exists():
+        raise RuntimeError(f"Unexpected legacy {LOCAL} beside {exe}")
     return remote
 
 
@@ -95,7 +89,10 @@ def install_libraries(app_dir, lib):
     app_dir = Path(app_dir)
     lib = Path(lib)
     app_root = app_dir.resolve()
-    for src in (lib, lib.with_name(GPU), lib.with_name(LOCAL)):
+    stale_local = app_dir / LOCAL
+    if stale_local.exists() or stale_local.is_symlink():
+        stale_local.unlink()
+    for src in (lib, lib.with_name(GPU)):
         if not src.is_file():
             raise RuntimeError(f"Missing Windows candidate library: {src}")
         dst = app_dir / src.name
@@ -114,8 +111,6 @@ def install_libraries(app_dir, lib):
 
 def swap_libraries(browser_exe, lib):
     if sys.platform != "win32" or lib is None:
-        return lib
-    if lib.name == LOCAL and libraries() == (LOCAL,):
         return lib
     if lib.name != REMOTE:
         raise RuntimeError("Expected a remote Windows UI candidate")
@@ -136,9 +131,6 @@ def candidate(exe, lib, *, explicit_remote=False):
     if sys.platform != "win32" or lib is None:
         yield exe, lib
         return
-    if lib.name == LOCAL and libraries() == (LOCAL,):
-        yield exe, lib
-        return
     if lib.name != REMOTE:
         raise RuntimeError("Expected a remote Windows UI candidate")
     app_dir = Path(exe).parent
@@ -154,7 +146,7 @@ def candidate(exe, lib, *, explicit_remote=False):
         if not explicit_remote and not host_defaults_remote(browser):
             raise RuntimeError(
                 f"Staged remote Windows UI libraries require a host with "
-                f"{WIN_REMOTE_DEFAULT_MARKER.decode('ascii')} (or explicit --win-remote-mode enable)"
+                f"{WIN_REMOTE_DEFAULT_MARKER.decode('ascii')}"
             )
         yield browser, None
 

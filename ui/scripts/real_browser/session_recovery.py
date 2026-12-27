@@ -159,7 +159,7 @@ def native_launch(exe, profile, lib, *extra):
 
     # A URL or automation switch on the second launch bypasses product recovery.
     args = [exe, "--user-data-dir=" + str(profile)]
-    if lib:
+    if lib and sys.platform not in ("darwin", "win32"):
         args.append("--zan-invar-lib=" + str(lib))
     with subprocess.Popen([*args, *extra], env=environment(profile)) as proc:
         failed = True

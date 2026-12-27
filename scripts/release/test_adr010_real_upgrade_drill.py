@@ -125,7 +125,8 @@ class TestLayoutServiceAndFallback(unittest.TestCase):
         if chrome:
             (d / "chrome.exe").write_bytes(b"MZ")
         if shell_dll:
-            (d / "zan_invar_shell.dll").write_bytes(b"DLL")
+            (d / "zan_remote.dll").write_bytes(b"DLL")
+            (d / "zan_invar_gpu.dll").write_bytes(b"DLL")
         (d / "zan-version.json").write_text(json.dumps({"version": version}), encoding="utf-8")
 
     def _write_root_bins(self, root: Path) -> None:
@@ -233,12 +234,12 @@ class TestLayoutServiceAndFallback(unittest.TestCase):
             self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15")["ok"])
             (root / ".zan-installed").write_text("zan=0.5.15\r\nlayout=machine-application-v1\r\n", encoding="utf-8")
 
-            # Residual Application.old*, Application.staging*, APP-* (case-insensitive), or missing zan_invar_shell.dll rejected
+            # Residual Application.old*, Application.staging*, APP-* (case-insensitive), or missing Windows UI DLLs rejected
             for bad_dir in ("Application.old", "Application.old1", "Application.staging.2", "APP-0.5.14"):
                 (root / bad_dir).mkdir()
                 self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15")["ok"], bad_dir)
                 (root / bad_dir).rmdir()
-            (root / "Application" / "zan_invar_shell.dll").unlink()
+            (root / "Application" / "zan_remote.dll").unlink()
             self.assertFalse(drill.validate_adr011_layout(root, "0.5.15", "0.5.15", require_shell_dll=True)["ok"])
 
             # ProgramData/Zan/Updater stage-*/apply-* detection preserves watermark.json

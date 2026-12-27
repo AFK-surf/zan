@@ -63,11 +63,8 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #elif BUILDFLAG(IS_WIN)
-#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
-#include "ui/views/window/non_client_view.h"
 #endif
 
 namespace zan {
@@ -435,24 +432,10 @@ class ZanInvarSplitHeader final
       host_->layer()->SetFillsBoundsOpaquely(false);
     }
 #elif BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->RegisterSurface(Key(), GetWidget());
     if (remote) {
       remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
           base::BindRepeating(&ZanInvarSplitHeader::OnWinRemoteFallback,
                               weak_.GetWeakPtr()));
-    } else if (browser_) {
-      const BrowserWindowInterface* bwi = browser_.get();
-      obstruction_browser_key_ = reinterpret_cast<uintptr_t>(bwi);
-      SetWinChildHwndTopObstruction(bwi, this, true);
-      if (views::Widget* w = GetWidget()) {
-        if (BrowserView* bv = BrowserView::GetBrowserViewForNativeWindow(
-                w->GetNativeWindow())) {
-          bv->InvalidateLayout();
-        }
-        if (w->non_client_view()) {
-          w->non_client_view()->InvalidateLayout();
-        }
-      }
     }
 #endif
     SetTopCorners(top_radii_);
@@ -470,23 +453,6 @@ class ZanInvarSplitHeader final
     last_.clear();
 #if BUILDFLAG(IS_WIN)
     remote_fallback_sub_ = {};
-    if (obstruction_browser_key_) {
-      SetWinChildHwndTopObstruction(
-          reinterpret_cast<const BrowserWindowInterface*>(
-              obstruction_browser_key_),
-          this, false);
-      obstruction_browser_key_ = 0;
-      if (views::Widget* w = GetWidget()) {
-        if (BrowserView* bv = BrowserView::GetBrowserViewForNativeWindow(
-                w->GetNativeWindow())) {
-          bv->InvalidateLayout();
-        }
-        if (w->non_client_view()) {
-          w->non_client_view()->InvalidateLayout();
-        }
-      }
-    }
-    ZanWinVsyncPump::Get()->UnregisterSurface(Key());
 #endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, id, nullptr, 0);
@@ -501,15 +467,8 @@ class ZanInvarSplitHeader final
   void OnWinRemoteFallback() {
     remote_fallback_sub_ = {};
     if (!mounted() || !loader_ || loader_ == ZanInvarLoader::Get()) return;
-    const bool was_visible = GetVisible();
     Release();
-    if (was_visible && Mount()) {
-      BindWebContentsForSampling(web_contents_.get());
-      Sync();
-      Push();
-    } else {
-      SetVisible(false);
-    }
+    SetVisible(false);
   }
 #endif
 
@@ -574,9 +533,6 @@ class ZanInvarSplitHeader final
     auto json = base::WriteJson(snap);
     if (!json || *json == last_) return;
     last_ = *json;
-#if BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->Kick(Key());
-#endif
     loader_->push_snapshot()(surface_, json->data(), json->size());
   }
 
@@ -863,7 +819,6 @@ class ZanInvarSplitHeader final
   raw_ptr<ZanInvarLoader> loader_ = nullptr;
 #if BUILDFLAG(IS_WIN)
   base::CallbackListSubscription remote_fallback_sub_;
-  uintptr_t obstruction_browser_key_ = 0;
 #endif
   int surface_ = -1;
   bool is_active_ = true, dark_mode_ = false, is_private_ = false;

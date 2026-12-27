@@ -12,7 +12,7 @@
 
 static const ZanRemoteApi *api;
 static ZanRemoteLease lease;
-static int packets, keys, localKeys, opens, dismisses, closes;
+static int packets, keys, opens, dismisses, closes;
 static uint64_t request;
 static ZanInvarRect gap;
 static int reloads;
@@ -28,7 +28,7 @@ static int enqueue(void *ctx, ZanRemoteLease key, void *data, uint32_t flags) {
 }
 
 static int32_t key(void *ctx, uint32_t code, uint32_t mods) {
-  assert((ctx == &keys || ctx == &localKeys) && code == 31 && mods == 8);
+  assert(ctx == &keys && code == 31 && mods == 8);
   ++*(int *)ctx;
   return 0;
 }
@@ -144,38 +144,6 @@ int main(int argc, char **argv) {
         assert(!api->view(1));
       }
       puts("REMOTE_HOST_OK top toolbar drag, reload and remount");
-      return 0;
-    }
-    if (!strcmp(argv[2], "sidebar")) {
-      assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR));
-      assert(api->attach(kind, sizeof(kind) - 1, 1, &host, &keys) < 0);
-      assert(api->attach(top, sizeof(top) - 1, 1, &host, &keys) < 0);
-      assert(api->attach("sidebar", 7, 0, &host, &keys) == 1);
-      void *local = dlopen("ui/out/libzan_invar_shell.dylib", RTLD_NOW | RTLD_LOCAL);
-      zan_invar_init_fn init = dlsym(local, "zan_invar_init");
-      zan_invar_attach_fn attach = dlsym(local, "zan_invar_attach");
-      zan_invar_native_view_fn view = dlsym(local, "zan_invar_native_view");
-      zan_invar_detach_fn detach = dlsym(local, "zan_invar_detach");
-      assert(local && init && attach && view && detach && init(ZAN_INVAR_ABI_VERSION) == 1);
-      ZanInvarHostVtable localHost = {sizeof(localHost), 0, NULL, NULL, key};
-      assert(attach(kind, sizeof(kind) - 1, 1, &localHost, &localKeys) == 1);
-      NSView *box = (__bridge NSView *)api->view(1);
-      NSView *bar = (__bridge NSView *)view(1);
-      NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 860, 640)
-          styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
-      [w.contentView addSubview:box];
-      [w.contentView addSubview:bar];
-      shortcut(w, bar.subviews.lastObject);
-      assert(localKeys == 1 && !keys);
-      shortcut(w, box.subviews.lastObject);
-      assert(localKeys == 1 && keys == 1);
-      [bar removeFromSuperview];
-      detach(1);
-      shortcut(w, box.subviews.lastObject);
-      assert(localKeys == 1 && keys == 2);
-      assert(box && api->view(1) == (__bridge void *)box && api->resize(1, 240, 640, 1));
-      api->detach(1);
-      puts("REMOTE_HOST_OK local bar and remote sidebar sharing ID 1");
       return 0;
     }
     assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_LITTLE_ZAN));

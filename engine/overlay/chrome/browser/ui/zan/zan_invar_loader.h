@@ -4,7 +4,6 @@
 #include <atomic>
 #include <memory>
 #include <string_view>
-#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
@@ -17,7 +16,9 @@
 #endif
 #include "chrome/browser/ui/zan/zan_diag_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
+#endif
 
 namespace zan {
 
@@ -42,8 +43,6 @@ class ZanInvarLoader {
 #if BUILDFLAG(IS_WIN)
   void StartWinPrewarmIfEligible();
   void ShutdownWinPrewarm();
-  bool ShouldDeferStartupInit() const;
-  void WaitForPrewarmThenRun(base::OnceClosure callback);
 #endif
   void BindDiagnostics(const ZanDiagApi& api);
   bool is_loaded() const { return loaded_; }
@@ -139,14 +138,6 @@ class ZanInvarLoader {
            get_cursor_;
   }
 
-  bool HasTextureTextInputSupport() const {
-    return TextureTextInputSupported(
-        HasTexturePointerInputSupport(),
-        HasCapability(ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT),
-        inject_vk_ != nullptr || inject_key_ != nullptr, inject_text_,
-        inject_focus_, get_ime_state_);
-  }
-
  private:
   friend class base::NoDestructor<ZanInvarLoader>;
   ZanInvarLoader();
@@ -158,21 +149,13 @@ class ZanInvarLoader {
 #if BUILDFLAG(IS_WIN)
   class WinPrewarmThreadDelegate;
   void RunWinPrewarmWorker(const base::FilePath& lib_path);
-  void OnPrewarmWaitComplete();
   mutable base::Lock prewarm_lock_;
   std::atomic<bool> prewarm_started_{false};
-  std::atomic<bool> prewarm_finished_{false};
   bool prewarm_cancel_requested_ = false;
   base::PlatformThreadHandle prewarm_thread_handle_;
   std::unique_ptr<WinPrewarmThreadDelegate> prewarm_thread_delegate_;
-  RAW_PTR_EXCLUSION void* prewarm_done_event_ = nullptr;
-  RAW_PTR_EXCLUSION void* prewarm_module_ = nullptr;
-  zan_invar_warm_embed_status_fn prewarm_status_fn_ = nullptr;
-  zan_invar_warm_embed_discard_fn prewarm_discard_fn_ = nullptr;
-  bool prewarm_wait_posted_ = false;
-  std::vector<base::OnceClosure> prewarm_callbacks_;
 #endif
-#if !BUILDFLAG(IS_MAC)
+#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
   RAW_PTR_EXCLUSION void* lib_handle_ = nullptr;
 
   zan_invar_init_fn init_ = nullptr;
@@ -193,8 +176,6 @@ class ZanInvarLoader {
   zan_invar_inject_pointer_fn inject_pointer_ = nullptr;
   zan_invar_inject_wheel_fn inject_wheel_ = nullptr;
   zan_invar_get_cursor_fn get_cursor_ = nullptr;
-  zan_invar_set_preferred_adapter_luid_fn set_preferred_adapter_luid_ = nullptr;
-  PreferredAdapterLuidGate preferred_luid_gate_;
   zan_invar_native_view_fn native_view_ = nullptr;
   zan_invar_push_snapshot_fn push_snapshot_ = nullptr;
   zan_invar_invoke_reply_fn invoke_reply_ = nullptr;

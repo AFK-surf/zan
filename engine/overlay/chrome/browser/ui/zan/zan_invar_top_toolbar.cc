@@ -41,7 +41,6 @@
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
 
 namespace zan {
@@ -252,7 +251,6 @@ class ZanInvarTopToolbar final : public views::View {
       host_->layer()->SetFillsBoundsOpaquely(false);
     }
 #elif BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->RegisterSurface(Key(), GetWidget());
     if (remote) {
       remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
           base::BindRepeating(&ZanInvarTopToolbar::OnWinRemoteFallback,
@@ -360,7 +358,6 @@ class ZanInvarTopToolbar final : public views::View {
       ScheduleFrameRelayout();
 #if BUILDFLAG(IS_WIN)
     remote_fallback_sub_ = {};
-    ZanWinVsyncPump::Get()->UnregisterSurface(Key());
 #endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, id, nullptr, 0);
@@ -401,9 +398,6 @@ class ZanInvarTopToolbar final : public views::View {
     if (!json || *json == last_)
       return;
     last_ = *json;
-#if BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->Kick(Key());
-#endif
     loader_->push_snapshot()(surface_, json->data(), json->size());
   }
 

@@ -505,12 +505,7 @@ const outDir = path.resolve(rootDir, readFlag("--out-dir", "dist/darwin-arm64"))
 const gpuLibPath = path.resolve(rootDir, readFlag("--invar-gpu-lib", "ui/out/libzan_invar_gpu.dylib"));
 const remoteLibPath = path.resolve(rootDir, readFlag("--remote-lib", "ui/out/libzan_remote.dylib"));
 const chromiumAppArg = readFlag("--chromium-app", process.env.ZAN_CHROMIUM_APP || "");
-// Only the verified, synced 0.5.3 pin predates the remote ABI. An explicit
-// Chromium app must always advertise remote support, even on that manifest.
-const legacyPin = !chromiumAppArg && manifest.artifacts["darwin-arm64"].sha256 ===
-  "a8ba3cba20c5ccdc6aa45d55867239086ca11ee8d05ae574da564d4937c9ce6d";
 const legacyName = "libzan_invar_shell.dylib";
-const legacyPath = path.join(rootDir, "ui/out", legacyName);
 const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
 const skipBuild = args.includes("--skip-build");
 const skipDmg = args.includes("--skip-dmg");
@@ -725,27 +720,18 @@ if (!skipBuild) {
   if (!env.PION_SRC && fs.existsSync(path.join(rootDir, "ui/deps/pion/std/os/pion.toml"))) {
     env.PION_SRC = path.join(rootDir, "ui/deps/pion");
   }
-  if (legacyPin) {
-    run(pionc, ["build", "--no-main", "--emit-cdylib", legacyPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
-  } else {
-    const dsymEnv = dsymDir ? { ...env, ZAN_DSYM_OUT_DIR: dsymDir } : env;
-    run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir, env: dsymEnv });
-    run("bash", ["ui/scripts/build-mac-remote.sh", remoteLibPath], { cwd: rootDir, env: { ...dsymEnv, PIONC: pionc } });
-  }
+  const dsymEnv = dsymDir ? { ...env, ZAN_DSYM_OUT_DIR: dsymDir } : env;
+  run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir, env: dsymEnv });
+  run("bash", ["ui/scripts/build-mac-remote.sh", remoteLibPath], { cwd: rootDir, env: { ...dsymEnv, PIONC: pionc } });
 }
-if (legacyPin) {
-  console.log("Packaging the 0.5.3 pinned engine with its matching UI ABI.");
-  assertNativeInvarLib(legacyPath, "darwin");
-} else {
-  assertNativeInvarLib(gpuLibPath, "darwin");
-  assertNativeInvarLib(remoteLibPath, "darwin");
-  const remoteExports = execFileSync("nm", ["-gjU", remoteLibPath], { encoding: "utf8" }).trim();
-  if (remoteExports !== "_zan_remote_v1") throw new Error(`Invalid remote library at ${remoteLibPath}`);
-  const gpuExports = execFileSync("nm", ["-gjU", gpuLibPath], { encoding: "utf8" }).trim();
-  assertMacGpuExports(gpuExports, gpuLibPath);
-  if (fs.readFileSync(remoteLibPath).includes("ZAN_TEST_ACTION_TRACE_FILE")) {
-    throw new Error("Refusing to package a trace library");
-  }
+assertNativeInvarLib(gpuLibPath, "darwin");
+assertNativeInvarLib(remoteLibPath, "darwin");
+const remoteExports = execFileSync("nm", ["-gjU", remoteLibPath], { encoding: "utf8" }).trim();
+if (remoteExports !== "_zan_remote_v1") throw new Error(`Invalid remote library at ${remoteLibPath}`);
+const gpuExports = execFileSync("nm", ["-gjU", gpuLibPath], { encoding: "utf8" }).trim();
+assertMacGpuExports(gpuExports, gpuLibPath);
+if (fs.readFileSync(remoteLibPath).includes("ZAN_TEST_ACTION_TRACE_FILE")) {
+  throw new Error("Refusing to package a trace library");
 }
 
 // 2. Locate Chromium host (.app via explicit --chromium-app or synced engine-manifest.json)
@@ -770,7 +756,7 @@ if (chromiumAppArg) {
 }
 // Refuse to package a native GPU bundle on top of a pre-3C or plain Chromium host.
 assertNativeGpuHost(hostAppSrc, "darwin");
-if (!legacyPin) assertNativeGpuHost(hostAppSrc, "darwin", "ZAN_MAC_REMOTE_ONLY_V1");
+assertNativeGpuHost(hostAppSrc, "darwin", "ZAN_MAC_REMOTE_ONLY_V1");
 const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   explicitVersion: engineVersionOverride,
   isOverride: Boolean(chromiumAppArg),
@@ -782,15 +768,14 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
 
   const resources = path.join(appPath, "Contents", "Resources");
   fs.rmSync(path.join(resources, "zan-shell"), { recursive: true, force: true });
-  const localOut = path.join(resources, legacyName);
   const gpuDylibOut = path.join(appPath, "Contents", "Frameworks", "libzan_invar_gpu.dylib");
   const remoteOut = path.join(appPath, "Contents", "Frameworks", "libzan_remote.dylib");
-  const libraries = legacyPin ? [[legacyPath, localOut]] : [[gpuLibPath, gpuDylibOut], [remoteLibPath, remoteOut]];
+  const libraries = [[gpuLibPath, gpuDylibOut], [remoteLibPath, remoteOut]];
   for (const [src, dest] of libraries) {
     fs.copyFileSync(src, dest);
     fs.chmodSync(dest, 0o755);
   }
-  if (!legacyPin && fs.readdirSync(appPath, { recursive: true }).some(file => path.basename(file) === legacyName)) {
+  if (fs.readdirSync(appPath, { recursive: true }).some(file => path.basename(file) === legacyName)) {
     throw new Error("Unexpected local Metal library in remote macOS bundle");
   }
   const versionMeta = buildZanVersionMetadata({
@@ -962,12 +947,8 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
     codesignTarget(fwBundle, { withJitEntitlements: false });
   }
 
-  if (legacyPin) {
-    codesignTarget(localOut, { withJitEntitlements: false, hardenedRuntime: true });
-  } else {
-    codesignTarget(remoteOut, { withJitEntitlements: false, hardenedRuntime: true });
-    codesignTarget(gpuDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
-  }
+  codesignTarget(remoteOut, { withJitEntitlements: false, hardenedRuntime: true });
+  codesignTarget(gpuDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
 
   // P1-11: Sign zan-updater with the same AFK TeamID + Hardened Runtime (no JIT entitlements)
   // so macOS App Management permits atomic swap of /Applications/Zan.app.
@@ -994,7 +975,7 @@ const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   // Signing rewrites the binaries but not their LC_UUID. Checked on what ships: each of Zan's own binaries has
   // its dSYM from this very build in the symbol directory release.yml uploads (the 0.5.3 pin ships a library
   // built back then, without one).
-  if (dsymDir && !legacyPin) {
+  if (dsymDir) {
     const { matched, exempt } = assertMacSymbolsMatchApp({ appPath, dsymDir });
     for (const m of matched) console.log(`Symbols: ${m.file} ${m.uuid} <- ${m.dsym}`);
     for (const e of exempt) console.log(`Symbols: not from packaging: ${e.file} (${e.reason})`);

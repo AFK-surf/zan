@@ -30,8 +30,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
-#include <cwchar>
 #include <map>
+#include <string_view>
 #include <utility>
 
 #include "base/win/registry.h"
@@ -158,7 +158,7 @@ class D2D1BackdropEffect final : public fx::IGraphicsEffect,
     ComPtr<foundation::IPropertyValue> value;
   };
 
-  D2D1BackdropEffect(GUID clsid, const wchar_t* class_name, UINT prop_count)
+  D2D1BackdropEffect(GUID clsid, std::wstring_view class_name, UINT prop_count)
       : clsid_(clsid), class_name_(class_name), prop_count_(prop_count) {
     ::CoCreateFreeThreadedMarshaler(static_cast<fx::IGraphicsEffect*>(this), &ftm_);
   }
@@ -201,8 +201,9 @@ class D2D1BackdropEffect final : public fx::IGraphicsEffect,
   IFACEMETHODIMP GetRuntimeClassName(HSTRING* name) noexcept override {
     if (!name) return E_POINTER;
     *name = nullptr;
-    return (class_name_ && Procs().create_string)
-               ? Procs().create_string(class_name_, static_cast<UINT32>(::wcslen(class_name_)), name)
+    return (!class_name_.empty() && Procs().create_string)
+               ? Procs().create_string(
+                     class_name_.data(), static_cast<UINT32>(class_name_.size()), name)
                : S_OK;
   }
   IFACEMETHODIMP GetTrustLevel(TrustLevel* level) noexcept override {
@@ -267,7 +268,7 @@ class D2D1BackdropEffect final : public fx::IGraphicsEffect,
   }
 
   GUID clsid_;
-  const wchar_t* class_name_ = nullptr;
+  std::wstring_view class_name_;
   UINT prop_count_ = 0;
   std::atomic<ULONG> ref_count_{1};
   HSTRING name_ = nullptr;
@@ -337,6 +338,20 @@ bool ShouldReduceTransparencyWin(bool ro_ready) {
   return !enabled;
 }
 
+// CoreMessaging binds one DispatcherQueue per thread. Keeping the thread's
+// controller and WinRT init alive across manager teardown avoids the
+// CoreMessaging.dll null-deref crash when ShutdownQueueAsync() is dropped
+// before completion and lets a subsequent manager on the same thread reuse it.
+struct ThreadDispatcherState {
+  bool ro_initialized = false;
+  sys::IDispatcherQueueController* controller = nullptr;
+};
+
+ThreadDispatcherState& ThreadState() {
+  thread_local ThreadDispatcherState state;
+  return state;
+}
+
 }  // namespace
 
 struct ZanRemoteBackdropWin::Impl {
@@ -354,9 +369,7 @@ struct ZanRemoteBackdropWin::Impl {
     std::map<int, SideVisual> side_visuals;
   };
 
-  bool ro_initialized = false;
   WinRemoteBackdropEnvCache env_cache;
-  ComPtr<sys::IDispatcherQueueController> dispatcher_controller;
   ComPtr<comp::ICompositor> compositor;
   ComPtr<comp::ICompositionEffectFactory> effect_factory;
   ComPtr<comp::ICompositionBrush> shared_brush;
@@ -364,10 +377,14 @@ struct ZanRemoteBackdropWin::Impl {
 
   bool EnsureWinRt() {
     if (!Procs().EnsureLoaded() || Procs().IsShuttingDown()) return false;
-    if (!ro_initialized) {
+    auto& thread_state = ThreadState();
+    if (!thread_state.ro_initialized) {
       const HRESULT hr = Procs().ro_init(RO_INIT_SINGLETHREADED);
-      if (SUCCEEDED(hr)) ro_initialized = true;
-      else if (hr != RPC_E_CHANGED_MODE) return false;
+      if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+        thread_state.ro_initialized = true;
+      } else {
+        return false;
+      }
     }
     return true;
   }
@@ -417,12 +434,13 @@ struct ZanRemoteBackdropWin::Impl {
     if (FAILED(GetWinRtActivationFactory(HStringRef(L"Windows.System.DispatcherQueue"), queues)))
       return false;
     queues->GetForCurrentThread(&queue);
-    if (!queue && !dispatcher_controller) {
+    auto& thread_state = ThreadState();
+    if (!queue && !thread_state.controller) {
       if (!Procs().create_dispatcher_queue) return false;
       DispatcherQueueOptions opts = {sizeof(opts), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE};
       PDISPATCHERQUEUECONTROLLER raw_ctrl = nullptr;
       if (FAILED(Procs().create_dispatcher_queue(opts, &raw_ctrl)) || !raw_ctrl) return false;
-      dispatcher_controller.Attach(reinterpret_cast<sys::IDispatcherQueueController*>(raw_ctrl));
+      thread_state.controller = reinterpret_cast<sys::IDispatcherQueueController*>(raw_ctrl);
     }
 
     ComPtr<IInspectable> comp_inst;
@@ -621,20 +639,6 @@ struct ZanRemoteBackdropWin::Impl {
   void ShutdownAll(bool shutting_down) {
     ResetCompositorResources(shutting_down);
     surfaces.clear();
-    if (shutting_down) {
-      (void)dispatcher_controller.Detach();
-      ro_initialized = false;
-      return;
-    }
-    if (dispatcher_controller) {
-      ComPtr<foundation::IAsyncAction> shutdown_action;
-      dispatcher_controller->ShutdownQueueAsync(&shutdown_action);
-      dispatcher_controller.Reset();
-    }
-    if (ro_initialized && Procs().ro_uninit) {
-      Procs().ro_uninit();
-      ro_initialized = false;
-    }
   }
 };
 

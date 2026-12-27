@@ -10,12 +10,9 @@
 namespace zan {
 
 inline constexpr char kDisableZanShellSwitch[] = "disable-zan-shell";
-#if !BUILDFLAG(IS_MAC)
+#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
 #endif
-inline constexpr char kZanWinRemoteGpuSwitch[] = "zan-win-remote-gpu";
-inline constexpr char kDisableZanWinRemoteGpuSwitch[] =
-    "disable-zan-win-remote-gpu";
 #if BUILDFLAG(IS_WIN)
 inline constexpr char kZanRemoteLibSwitch[] = "zan-remote-lib";
 #endif
@@ -31,15 +28,12 @@ extern const char kZanDefaultNativeGpuMarker[];
 bool IsShellEnabled();
 bool IsInvarUiEnabled();
 bool IsTopToolbarHiddenByDefault();
-bool IsWinRemoteGpuExplicitlyEnabled();
-bool IsWinRemoteGpuExplicitlyDisabled();
 bool IsRailInPlaceHostEnabled();
 bool IsRailInPlaceDevEnabled();
-#if !BUILDFLAG(IS_MAC)
+#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 base::FilePath GetInvarLibraryPath();
 #endif
 #if BUILDFLAG(IS_WIN)
-bool HasExplicitInvarLibSwitch();
 bool HasExplicitRemoteLibSwitch();
 WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
                                            const base::FilePath& gpu_dll,

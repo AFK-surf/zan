@@ -312,7 +312,7 @@ test("Chromium downgrade user-data snapshot restore is unconditionally disabled"
   assert.doesNotMatch(delegate, /IsEnterpriseDevice|RetrieveDMToken/);
 });
 
-const assertVizReentrancyContract = (viz, vizHeader, texView) => {
+const assertVizReentrancyContract = (viz, vizHeader) => {
   assert.match(vizHeader, /gpu::ContextResult TryCreateContextsForGpuCompositing\(\s*scoped_refptr<gpu::GpuChannelHost>& gpu_channel_host\);/);
   const shared = viz.split("if (!main_context_provider_) {")[1]?.split("if (gpu_compositing) {")[0] ?? "";
   inOrder(shared, "gpu_channel_establish_factory_->EstablishGpuChannelSync();", "if (is_gpu_compositing_disabled_) {\n        return nullptr;", "TryCreateContextsForGpuCompositing(gpu_channel_host);");
@@ -324,30 +324,25 @@ const assertVizReentrancyContract = (viz, vizHeader, texView) => {
   assert.match(tryCreate, /^VizProcessTransportFactory::TryCreateContextsForGpuCompositing\(\s*scoped_refptr<gpu::GpuChannelHost>& gpu_channel_host\)\s*\{/);
   inOrder(after(tryCreate, 'UMA_HISTOGRAM_BOOLEAN("GPU.EstablishGpuChannelSyncRetry",'), "if (is_gpu_compositing_disabled_) {\n      return gpu::ContextResult::kFatalFailure;", "if (!gpu_channel_host) {");
   assert.doesNotMatch(tryCreate, /CreateContextProvider\(\s*std::move\(gpu_channel_host\)/);
-  const bind = after(texView, "void ZanInvarTextureViewWin::BindContextProvider() {").split("\n}\n")[0];
-  inOrder(bind, "if (context_provider_) return;", "if (gpu && !gpu->HardwareAccelerationEnabled()) return;", "SharedMainThreadRasterContextProvider()");
 };
 
 test("VizProcessTransportFactory guards software-compositing re-entrancy after EstablishGpuChannelSync", () => {
   assertVizReentrancyContract(
     postImage("content/browser/compositor/viz_process_transport_factory.cc"),
     postImage("content/browser/compositor/viz_process_transport_factory.h"),
-    overlay("zan_invar_texture_view_win.cc"),
   );
 });
 
-test("removing VizProcessTransportFactory re-entrancy or BindContextProvider hardware-accel guards fails the contract", () => {
+test("removing VizProcessTransportFactory re-entrancy guards fails the contract", () => {
   const base = [
     postImage("content/browser/compositor/viz_process_transport_factory.cc"),
     postImage("content/browser/compositor/viz_process_transport_factory.h"),
-    overlay("zan_invar_texture_view_win.cc"),
   ];
   assertMutationsFail(assertVizReentrancyContract, base, [
     [0, "if (is_gpu_compositing_disabled_) {\n        return nullptr;\n      }", ""],
     [0, "if (!compositor_weak_ptr) {\n      return;\n    }", ""],
     [0, "main_context_provider_ = CreateContextProvider(\n        gpu_channel_host,", "main_context_provider_ = CreateContextProvider(\n        std::move(gpu_channel_host),"],
     [1, "scoped_refptr<gpu::GpuChannelHost>& gpu_channel_host);", "scoped_refptr<gpu::GpuChannelHost> gpu_channel_host);"],
-    [2, "if (gpu && !gpu->HardwareAccelerationEnabled()) return;", ""],
   ]);
 });
 

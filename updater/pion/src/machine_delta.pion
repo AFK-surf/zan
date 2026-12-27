@@ -139,7 +139,7 @@ fn machine_delta_guard(w : World, root : String) -> Result[Int, String] {
   })?
   for file in [MACHINE_PUBLIC_STATUS_FILE, MACHINE_PUBLIC_STATUS_FILE + ".tmp", "current.json", "current.json.tmp", ".zan-installed.tmp", ".zan-staging.tmp",
     "Application/zan-setup-ui.exe", "zan.ico", "Application/ZanLauncher.exe", "Application/zan-updater.exe",
-    "Application/chrome.dll", "Application/zan_invar_shell.dll"] {
+    "Application/chrome.dll", "Application/zan_remote.dll", "Application/zan_invar_gpu.dll", "Application/zan_invar_shell.dll"] {
     paths.push((path_join(root, file), false))
   }
   for item in paths {

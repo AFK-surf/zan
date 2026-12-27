@@ -152,8 +152,8 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
   }
   assert.ok(pkgMac.includes('assertNativeGpuHost(hostAppSrc, "darwin", "ZAN_MAC_REMOTE_ONLY_V1")'));
   assert.ok(pkgMac.includes("Unexpected local Metal library") && !pkgMac.includes('--invar-lib"'));
-  assert.ok(pkgWin.includes("zan_invar_shell.dll") && pkgWin.includes("assertNativeGpuHost") && !pkgWin.includes("--zan-shell-dir") && pkgWin.includes("package-win-sfx.mjs"));
-  assert.ok(releaseYml.includes("zan_invar_shell.dll") && !releaseYml.includes("libzan_invar_shell.dylib") && !releaseYml.includes("zan-shell-public"));
+  assert.ok(pkgWin.includes("zan_remote.dll") && pkgWin.includes("zan_invar_gpu.dll") && !pkgWin.includes("--invar-lib") && pkgWin.includes("assertNativeGpuHost") && !pkgWin.includes("--zan-shell-dir") && pkgWin.includes("package-win-sfx.mjs"));
+  assert.ok(releaseYml.includes("zan_remote.dll") && releaseYml.includes("zan_invar_gpu.dll") && !releaseYml.includes("--invar-lib") && !releaseYml.includes("libzan_invar_shell.dylib") && !releaseYml.includes("zan-shell-public"));
   for (const retired of ["shell-pack", "--shell-dir", "zan-shell-"]) {
     assert.ok(!pubR2.includes(retired), `publish-r2-release.mjs must not publish retired ${retired}`);
   }
@@ -377,9 +377,9 @@ test("assertNativeGpuHost enforces target arch/slice (rejecting Intel-only, Univ
     );
 
     // 9. Binary library format checks: Windows PE x64 DLL vs EXE vs Mach-O, macOS arm64 MH_DYLIB vs MH_EXECUTE vs x86_64.
-    const peDll = path.join(tmp, "zan_invar_shell.dll");
+    const peDll = path.join(tmp, "zan_remote.dll");
     const peExe = path.join(tmp, "not_a_dll.exe");
-    const machoArm64Dylib = path.join(tmp, "libzan_invar_shell.dylib");
+    const machoArm64Dylib = path.join(tmp, "libzan_remote.dylib");
     const machoX64Dylib = path.join(tmp, "libzan_x64.dylib");
     const machoArm64Exe = path.join(tmp, "arm64_exec");
     fs.writeFileSync(peDll, makeSyntheticPeBuf({ machine: 0x8664, characteristics: 0x2002 }));
@@ -424,14 +424,16 @@ test("e2e-real-engine.mjs negative control rejects plain non-Zan binaries before
 test("package-win.mjs refuses cross-arch Mach-O DLL and refuses 0-UI SFX packaging", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-pkgwin-neg-"));
   try {
-    const machoDylib = path.join(tmp, "libzan_invar_shell.dylib");
-    const peDll = path.join(tmp, "zan_invar_shell.dll");
+    const machoDylib = path.join(tmp, "libzan_remote.dylib");
+    const peDll = path.join(tmp, "zan_remote.dll");
+    const gpuDll = path.join(tmp, "zan_invar_gpu.dll");
     fs.writeFileSync(machoDylib, makeSyntheticMachOBuf());
     fs.writeFileSync(peDll, makeSyntheticPeBuf({ machine: 0x8664, characteristics: 0x2002 }));
+    fs.writeFileSync(gpuDll, makeSyntheticPeBuf({ machine: 0x8664, characteristics: 0x2002 }));
 
     const badArch = spawnSync(
       process.execPath,
-      [path.join(scriptDir, "package-win.mjs"), "--skip-build", "--invar-lib", machoDylib, "--skip-installer"],
+      [path.join(scriptDir, "package-win.mjs"), "--skip-build", "--remote-lib", machoDylib, "--invar-gpu-lib", gpuDll, "--skip-installer"],
       { encoding: "utf8" },
     );
     assert.notEqual(badArch.status, 0);
@@ -442,8 +444,10 @@ test("package-win.mjs refuses cross-arch Mach-O DLL and refuses 0-UI SFX packagi
       [
         path.join(scriptDir, "package-win.mjs"),
         "--skip-build",
-        "--invar-lib",
+        "--remote-lib",
         peDll,
+        "--invar-gpu-lib",
+        gpuDll,
         "--sfx-ui",
         path.join(tmp, "does-not-exist-ui.exe"),
       ],

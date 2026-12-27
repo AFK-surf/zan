@@ -79,12 +79,12 @@ int main() {
 
   zan::WinRemoteWinPolicy policy;
   zan::WinRemoteEnvConfig env{};
+  env.shell_enabled = false;
   env.gpu_compositing_available = true;
   env.dlls_available = true;
-  assert(policy.EvaluateStart(env, {0x1234, 0}).action == zan::WinRemoteAction::kFallbackToLegacy);
-
+  assert(policy.EvaluateStart(env, {0x1234, 0}).action == zan::WinRemoteAction::kDisableRemote);
   zan::WinRemoteWinPolicy policy2;
-  env.explicit_enable = true;
+  env.shell_enabled = true;
   assert(policy2.EvaluateStart(env, {0x1234, 0}).action == zan::WinRemoteAction::kUseRemote);
   assert(policy2.OnAdapterLuid({0x5678, 0}).action == zan::WinRemoteAction::kRebuildRemote);
   return 0;

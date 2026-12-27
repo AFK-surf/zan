@@ -19,9 +19,6 @@
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #endif
-#if BUILDFLAG(IS_WIN)
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
-#endif
 
 namespace zan {
 
@@ -139,8 +136,6 @@ bool ZanDragCardWidget::Attach() {
   }
   view_ = reinterpret_cast<uintptr_t>(nv);
 #if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
-                                          widget_.get());
   if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
     remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
         base::BindRepeating(&ZanDragCardWidget::OnWinRemoteFallback,
@@ -232,9 +227,6 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
       SyncRemoteLayer(owner_, surface_id_, host_, 0);
     }
 #endif
-#if BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-#endif
   }
   // Pointer motion alone must not reserialize a 64 KiB data URL.
   const bool card_changed =
@@ -252,9 +244,6 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
       last_thumbnail_ = thumbnail;
       owner_->push_snapshot()(
           surface_id_, payload->data(), static_cast<uint32_t>(payload->size()));
-#if BUILDFLAG(IS_WIN)
-      ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-#endif
     }
   }
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
@@ -288,7 +277,6 @@ void ZanDragCardWidget::End(bool popup_going) {
   if (surface_id_ > 0) {
 #if BUILDFLAG(IS_WIN)
     remote_fallback_sub_ = {};
-    ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
     void* nv = ViewOfId();
     bool owns = Owns();

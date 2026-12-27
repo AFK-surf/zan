@@ -115,7 +115,7 @@ export function compare(candidate, baseline, { top = 20, gnArgs, allowProfileCha
   const framework = fw + "Chromium Framework";
   const required = windows ? ["chrome.exe", "chrome.dll", "chrome_elf.dll"] :
     ["Contents/MacOS/Chromium", framework, ...helpers.map(h => fw + "Helpers/" + h + ".app/Contents/MacOS/" + h)];
-  if (windows && candidate.role === "full") required.push("zan_invar_shell.dll");
+  if (windows && candidate.role === "full") required.push("zan_remote.dll", "zan_invar_gpu.dll");
   for (const key of required) {
     const file = current.get(key);
     if (!file?.bytes || (!windows && !file.executable)) errors.push(`Missing or invalid core binary: ${key}`);

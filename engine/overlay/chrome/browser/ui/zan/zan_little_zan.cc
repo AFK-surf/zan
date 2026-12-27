@@ -143,7 +143,6 @@ bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
 #include "base/path_service.h"
 #include "base/scoped_observation.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
-#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "chrome/browser/ui/zan/zan_win_identity_policy.h"
 #include "chrome/install_static/install_util.h"
 #include "content/public/browser/gpu_data_manager.h"
@@ -459,7 +458,6 @@ class LittleZan final : public views::WidgetDelegate,
     }
 #elif BUILDFLAG(IS_WIN)
     SetInvarChildTopResizePassthroughDip(NativeBar(), kLittleZanTopResizeDip);
-    ZanWinVsyncPump::Get()->RegisterSurface(SurfaceKey(), widget_.get());
     if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
       remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
           base::BindRepeating(&LittleZan::OnWinRemoteFallback,
@@ -575,11 +573,7 @@ class LittleZan final : public views::WidgetDelegate,
                              ok ? 4 : 5);
     }
   }
-  void Kick() {
-#if BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->Kick(SurfaceKey());
-#endif
-  }
+  void Kick() {}
 
   void DetachBar() {
     if (surface_ <= 0) {
@@ -597,9 +591,6 @@ class LittleZan final : public views::WidgetDelegate,
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
       SyncRemoteLayer(owner, id, nullptr, 0);
 #endif
-#if BUILDFLAG(IS_WIN)
-      ZanWinVsyncPump::Get()->UnregisterSurface(SurfaceKey());
-#endif
       if (owner && owner->is_loaded()) {
         DetachInvarNativeViewPlatform(bar_, owner->native_view()(id));
       }
@@ -616,39 +607,9 @@ class LittleZan final : public views::WidgetDelegate,
     if (surface_ <= 0 || !owner_ || owner_ == ZanInvarLoader::Get()) {
       return;
     }
-    const bool had_focus = mounted_ && InvarNativeViewHasFocusPlatform(NativeBar());
     DetachBar();
-    if (!bar_ || !widget_ || widget_->IsClosed() || !BarAvailable()) {
-      return;
-    }
-    ZanInvarLoader* local = ZanInvarLoader::Get();
-    static constexpr ZanInvarHostVtable kHost = {
-        sizeof(ZanInvarHostVtable), ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES,
-        &Invoke, nullptr, &UnhandledKey};
-    owner_ = local;
-    do {
-      surface_ = owner_->attach_ex()(kBarKind, sizeof(kBarKind) - 1,
-                                     /*clear_bg=*/1, /*flags=*/0, &kHost, this);
-    } while (surface_ <= 0 && ReclaimBarSlot());
-    if (surface_ <= 0) {
-      owner_ = nullptr;
-      return;
-    }
-    if (!AttachInvarNativeViewPlatform(bar_, NativeBar(), false,
-                                       SurfaceKey())) {
-      owner_->detach()(surface_);
-      surface_ = -1;
-      owner_ = nullptr;
-      return;
-    }
-    ++mount_gen_;
-    mounted_ = true;
-    SetInvarChildTopResizePassthroughDip(NativeBar(), kLittleZanTopResizeDip);
-    ZanWinVsyncPump::Get()->RegisterSurface(SurfaceKey(), widget_.get());
-    Layout();
-    Push();
-    if (had_focus && widget_->IsActive()) {
-      FocusInvarNativeViewPlatform(bar_, NativeBar());
+    if (bar_) {
+      bar_->SetVisible(false);
     }
   }
 #endif

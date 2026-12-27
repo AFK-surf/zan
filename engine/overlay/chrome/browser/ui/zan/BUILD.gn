@@ -632,8 +632,6 @@ source_set("zan") {
       "zan_content_window_drag_win.cc",
       "zan_default_browser_win.cc",
       "zan_download_thumbnailer_win.cc",
-      "zan_invar_texture_view_win.cc",
-      "zan_invar_texture_view_win.h",
       "zan_invar_view_win.cc",
       "zan_mru_switcher_win.cc",
       "zan_remote_api.h",
@@ -651,9 +649,6 @@ source_set("zan") {
       "zan_remote_surface_win.h",
       "zan_remote_win_api.h",
       "zan_texture_embed_policy.h",
-      "zan_vsync_pump.cc",
-      "zan_vsync_pump.h",
-      "zan_vsync_pump_policy.h",
       "zan_win_flyout_region.h",
       "zan_window_group_win.cc",
     ]

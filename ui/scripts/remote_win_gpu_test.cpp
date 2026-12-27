@@ -974,7 +974,7 @@ int main(int argc, char** argv) {
   // Exercise the production reset threshold with synthetic timestamps.
   zan::WinRemoteWinPolicy policy;
   zan::WinRemoteEnvConfig env;
-  env.explicit_enable = true;
+  env.shell_enabled = true;
   env.gpu_compositing_available = true;
   CHECK(policy.EvaluateStart(env, {1u, 0}).action == zan::WinRemoteAction::kUseRemote);
   CHECK(policy.OnDeviceLost(1000).action == zan::WinRemoteAction::kRebuildRemote);

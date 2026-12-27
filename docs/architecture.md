@@ -14,19 +14,17 @@ Because the host and UI shell communicate across a versioned C ABI (`ZAN_INVAR_A
 
 | Path | Browser process | GPU replay |
 |---|---|---|
-| macOS | `libzan_remote.dylib` | `libzan_invar_gpu.dylib` (Metal) |
-| Windows default ([ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay)) | `zan_remote.dll` | `zan_invar_gpu.dll` (D3D11) |
-| Windows fallback (`--disable-zan-win-remote-gpu` / software) | `zan_invar_shell.dll` | Local D3D11 rendering |
+| macOS ([ADR-002](decisions.md#adr-002--macos-split-remote-ui-host--gpu-process-metal-replay), [ADR-017](decisions.md#adr-017--retire-non-remote-gpu-ui-shells-on-macos-and-windows)) | `libzan_remote.dylib` | `libzan_invar_gpu.dylib` (Metal) |
+| Windows ([ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay), [ADR-017](decisions.md#adr-017--retire-non-remote-gpu-ui-shells-on-macos-and-windows)) | `zan_remote.dll` | `zan_invar_gpu.dll` (D3D11) |
 
-The split paths encode UI frames in the browser and replay them in Chromium's GPU process. Under [ADR-012](decisions.md#adr-012--windows-split-remote-ui-host--d3d11-gpu-replay) Phase C Step 1, Windows split replay is enabled by default when both DLLs are bundled and GPU compositing is available, negotiating shaders, layers, mesh, and 3D pipelines via device reports, while automatically falling back to `zan_invar_shell.dll` (`zan_invar_view_win.cc`, ADR-007) when `--disable-zan-win-remote-gpu` or `--disable-gpu` is set, either split DLL is missing, or GPU compositing/device-loss fallback triggers.
+Both desktop platforms exclusively run the split Remote GPU architecture: the browser process encodes UI frames and replays them in Chromium's GPU process (negotiating shaders, layers, mesh, and 3D pipelines via device reports). The legacy in-process local shell libraries (`libzan_invar_shell.dylib`, `zan_invar_shell.dll`) and fallback switches were retired under [ADR-017](decisions.md#adr-017--retire-non-remote-gpu-ui-shells-on-macos-and-windows). If GPU compositing is unavailable or the remote circuit breaker trips, Zan fails open cleanly to Chromium's native top toolbar.
 
 ```mermaid
 flowchart LR
   Browser["BrowserView + MultiContentsView"] <--> Bridge["Zan C++ overlay"]
-  Bridge <-->|"C ABI"| Shell["Pion + Invar"]
+  Bridge <-->|"C ABI"| Shell["Pion + Invar (Remote)"]
   Shell -->|"Encoded frames"| GPU["GPU process replay"]
   GPU -->|"Device reports"| Shell
-  Shell -->|"Windows fallback"| Local["Local D3D11"]
 ```
 
 ### Runtime Invariants (`engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h`)

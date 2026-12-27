@@ -59,9 +59,6 @@ class ZanMruSwitcher;
 class ZanOverlayWidget;
 class ZanPeekWidget;
 class ZanToastWidget;
-#if BUILDFLAG(IS_WIN)
-class ZanInvarTextureViewWin;
-#endif
 
 // Native GPU (Pion + Invar) sidebar container view. Also owns the window-scoped
 // native surfaces (floating Cmd+K / Settings overlay and Peek) so their
@@ -107,22 +104,12 @@ class ZanShellView : public views::View,
   void DismissDrmRetryToastIfNotVisible(
       const std::vector<int>& visible_tab_ids);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
-  PopupSurface FlyoutTextureSurface() const;
   bool IsOverlayShowing() const;
   bool IsEmptyNtpShowing() const;
   bool CanPushOverlayOmniboxDelta() const;
   void NotifyOverlayOmniboxUpdated(const base::DictValue& omnibox_dict);
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot,
                                     bool omnibox_only = false);
-#if BUILDFLAG(IS_WIN)
-  bool IsEmptyNtpShowingLegacyHwnd() const;
-  void OnSidebarSnapshotEncoded(const std::string& encoded_json);
-  void OnSidebarTransientSnapshotEncoded(const std::string& encoded_json);
-  bool IsUsingTextureHost() const { return win_flyout_texture_active_; }
-  ZanInvarTextureViewWin* texture_host_view() const {
-    return invar_texture_view_.get();
-  }
-#endif
 
 #if BUILDFLAG(IS_MAC)
   ZanEmptyNtpController* empty_ntp() const { return empty_ntp_.get(); }
@@ -218,9 +205,6 @@ class ZanShellView : public views::View,
  private:
   void InitInvarSidebar();
   void AttachSidebarToWidget();
-#if BUILDFLAG(IS_WIN)
-  void CompleteDeferredInvarInit();
-#endif
   void ResetSidebarObservation();
   void OnEvent(const ui::Event& event) override;
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
@@ -247,17 +231,7 @@ class ZanShellView : public views::View,
   void ScheduleThemeBoundsNotification();
   bool theme_notification_pending_ = false;
 #if BUILDFLAG(IS_WIN)
-  void EnsureWinTextureView();
   void OnWinRemoteFallback();
-  void SyncWinFlyoutTextureHost(ShadowFrameView* shadow = nullptr);
-  void OnWinFlyoutTextureHalted();
-  void OnWinFlyoutTextureFrameStateChanged();
-  void OnWinFlyoutTextureInvokeJson(uint64_t req_id,
-                                    int32_t surface_id,
-                                    const std::string& method,
-                                    const std::string& params_json);
-  void OnWinFlyoutTextureDragRects(const ZanInvarRect* rects, uint32_t count);
-  bool OnWinFlyoutTextureUnhandledKey(uint32_t key_code, uint32_t mods);
 #endif
   void OnRailPinFallbackTimeout();
   void CompleteReleaseFlyoutPassiveFocus(uint64_t generation);
@@ -302,12 +276,7 @@ class ZanShellView : public views::View,
   std::unique_ptr<ZanToastWidget> toast_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
 #if BUILDFLAG(IS_WIN)
-  raw_ptr<ZanInvarTextureViewWin> invar_texture_view_ = nullptr;
   base::CallbackListSubscription win_remote_fallback_sub_;
-  bool win_flyout_texture_fallback_ = false;
-  bool win_flyout_texture_active_ = false;
-  bool deferred_invar_init_pending_ = false;
-  bool pending_auto_welcome_ = false;
 #endif
   uint64_t flyout_focus_release_gen_ = 0;
   bool sidebar_transient_open_ = false;
