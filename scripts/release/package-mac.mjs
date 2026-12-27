@@ -51,6 +51,9 @@ export const MAC_APP_ICON_PATH = path.join(scriptDir, "zan.icns");
 export const MAC_APP_ICON_ASSETS_PATH = path.join(scriptDir, "Assets.car");
 export const MAC_APP_ICON_BUNDLE_PATH = path.join(scriptDir, "Zan.icon");
 export const MAC_APP_ICON_NAME = "Zan";
+// Finder window of the DMG (dmg/README.md). DS_Store finds its background through this volume name: change them together.
+const MAC_DMG_LAYOUT_DIR = path.join(scriptDir, "dmg");
+const MAC_DMG_VOLUME_NAME = "Zan";
 export const MAC_HELPER_ENTITLEMENTS_PATH = path.join(scriptDir, "entitlements-mac.plist");
 export const MAC_HELPER_UTILITY_ENTITLEMENTS_PATH = path.join(scriptDir, "entitlements-mac-helper-utility.plist");
 
@@ -1127,6 +1130,8 @@ function buildDmg() {
       run("ditto", [appPath, path.join(dmgStage, "Zan.app")]);
     }
     fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
+    fs.copyFileSync(path.join(MAC_DMG_LAYOUT_DIR, "DS_Store"), path.join(dmgStage, ".DS_Store"));
+    fs.copyFileSync(path.join(MAC_DMG_LAYOUT_DIR, "background.tiff"), path.join(dmgStage, ".background.tiff"));
 
     const dmgZlibLevel = process.env.ZAN_DMG_ZLIB_LEVEL || "4";
     let dmgCreated = false;
@@ -1137,7 +1142,7 @@ function buildDmg() {
         run("hdiutil", [
           "create",
           "-volname",
-          `Zan ${version}`,
+          MAC_DMG_VOLUME_NAME,
           "-srcfolder",
           dmgStage,
           "-ov",
