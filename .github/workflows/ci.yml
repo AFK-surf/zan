@@ -309,7 +309,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
-          key: zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**') }}
+          key: zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**', 'sync/pion/**') }}
           restore-keys: |
             zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
@@ -386,6 +386,9 @@ jobs:
             "$PIONC" test --locked --json updater/pion
             "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
             python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
+            "$PIONC" fmt --check sync/pion/core
+            "$PIONC" check --locked --json sync/pion/core
+            "$PIONC" test --locked --json sync/pion/core
 
             # Both tests build Pion binaries. Keep them behind the locked checks and protocol tests.
             export CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}"
@@ -481,7 +484,7 @@ jobs:
         id: pion-cas-pack
         if: steps.pion-cas.outputs.cache-hit != 'true'
         continue-on-error: ${{ github.ref == 'refs/heads/main' }}
-        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml --used-since "$PION_CAS_SINCE" --json
+        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml,sync/pion/core/pion.lock --used-since "$PION_CAS_SINCE" --json
 
       - name: Save updater Pion CAS (main only)
         id: pion-cas-save
@@ -548,7 +551,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**') }}
+          key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**', 'sync/pion/**') }}
           restore-keys: |
             zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
             zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
@@ -589,6 +592,12 @@ jobs:
           Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
           & python -X utf8 .github/scripts/test-updater-win.py --run-parity
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC fmt --check sync/pion/core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC check --locked --json sync/pion/core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC test --locked --json sync/pion/core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Keeps only the git checkouts updater/pion locks and what this run used, then main saves it.
       # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
@@ -597,7 +606,7 @@ jobs:
         if: steps.pion-cas.outputs.cache-hit != 'true'
         continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         shell: cmd
-        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml --used-since %PION_CAS_SINCE% --json'
+        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml,sync/pion/core/pion.lock --used-since %PION_CAS_SINCE% --json'
 
       - name: Save updater Pion CAS (main only)
         id: pion-cas-save
@@ -663,7 +672,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**') }}
+          key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**', 'sync/pion/**') }}
           restore-keys: |
             zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 

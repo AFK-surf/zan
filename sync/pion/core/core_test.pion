@@ -1,0 +1,240 @@
+///| Unit tests for zan_sync_core (pure World-free sync protocol, LWW, PKCE, safety).
+
+import "dal"
+import "json"
+
+fn ok_or_fail[T](res : Result[T, String], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, label + ": " + e)
+      panic(label + ": " + e)
+    }
+  }
+}
+
+test "pkce_s256_rfc7636_vector" {
+  let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  assert(pkce_code_challenge_s256(verifier) == expected, "PKCE S256 RFC 7636 vector mismatch")
+  let with_sec = build_token_exchange_body("c", verifier, "cid", Some("csec"), "http://127.0.0.1:9/cb")
+  assert(with_sec.contains("client_secret=csec"), "desktop exchange includes client_secret")
+  let no_sec = build_token_exchange_body("c", verifier, "cid", None, "zan://cb")
+  assert(!no_sec.contains("client_secret"), "mobile exchange omits client_secret")
+  let ref_no_sec = build_token_refresh_body("rt", "cid", None)
+  assert(!ref_no_sec.contains("client_secret"), "mobile refresh omits client_secret")
+}
+
+test "loopback_and_https_url_validation" {
+  assert(validate_endpoint_url("https://www.googleapis.com/drive/v3") == Ok(false), "https allowed")
+  assert(validate_endpoint_url("http://127.0.0.1:8080/token") == Ok(true), "127.0.0.1 allowed")
+  assert(validate_endpoint_url("http://localhost:9000/auth") == Ok(true), "localhost allowed")
+  assert(validate_endpoint_url("http://[::1]:9000/drive/v3") == Ok(true), "[::1] allowed")
+  assert(validate_endpoint_url("http://example.com/token").is_err(), "non-loopback http rejected")
+  assert(validate_endpoint_url("http://127.0.0.2:8080/token").is_err(), "non-127.0.0.1 rejected")
+  assert(validate_endpoint_url("ftp://example.com/file").is_err(), "ftp rejected")
+  assert(validate_endpoint_url("https://user:pass@example.com/drive").is_err(), "userinfo rejected")
+}
+
+test "status_messages_have_zero_technical_jargon" {
+  let forbidden = [
+    "appDataFolder",
+    "ETag",
+    "PKCE",
+    "refresh_token",
+    "access_token",
+    "client_secret",
+    "WebDAV",
+    "OAuth",
+    "Bearer",
+    "LWW",
+    "HTTP",
+  ]
+  let msgs = all_user_status_messages()
+  assert(msgs.length() >= 6, "expected >= 6 status messages")
+  for msg in msgs {
+    for term in forbidden {
+      assert(!contains_ascii_ci(msg, term), "status message contained jargon: " + term)
+    }
+  }
+}
+
+fn check_lww_spaces_order(sources : Array[(String, SpacesDoc)]) -> Unit {
+  let merged = merge_spaces_docs(sources)
+  assert(merged.spaces.length() == 3, "expected 3 merged spaces")
+  let parsed = ok_or_fail(parse_spaces_doc(stringify_spaces_doc(merged)), "reparse merged spaces")
+  let mut s1_name = ""
+  let mut s1_boost = ""
+  let mut s1_mobile = false
+  let mut s2_name = ""
+  let mut s3_deleted : Option[Int64] = None
+  for entry in parsed.spaces {
+    if entry.id == "s1" {
+      for f in entry.raw_fields {
+        if f.key == "name" && f.value is json::JsonValue::JStr(v) { s1_name = v }
+        if f.key == "desktop_boost" && f.value is json::JsonValue::JStr(v) { s1_boost = v }
+        if f.key == "mobile_hint" && f.value is json::JsonValue::JBool(v) { s1_mobile = v }
+      }
+    } else if entry.id == "s2" {
+      for f in entry.raw_fields {
+        if f.key == "name" && f.value is json::JsonValue::JStr(v) { s2_name = v }
+      }
+    } else if entry.id == "s3" {
+      s3_deleted = entry.deleted_at_ms
+    }
+  }
+  assert(s1_name == "Work Mobile", "newer timestamp must win")
+  assert(s1_boost == "css-v1", "older unknown field desktop_boost must survive same-ID LWW merge")
+  assert(s1_mobile, "newer unknown field mobile_hint must survive")
+  assert(s2_name == "TieB", "lexicographically larger device_id must win on equal timestamp")
+  assert(s3_deleted == Some(120L), "tombstone must win")
+}
+
+test "lww_merge_preserves_older_unknown_fields_both_orders_and_tombstone_boundary" {
+  let a_json = "{\"updated_at_ms\":200,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"updated_at_ms\":100,\"desktop_boost\":\"css-v1\"},{\"id\":\"s2\",\"name\":\"TieA\",\"updated_at_ms\":150},{\"id\":\"s3\",\"name\":\"Old\",\"updated_at_ms\":100}]}"
+  let b_json = "{\"updated_at_ms\":250,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work Mobile\",\"updated_at_ms\":200,\"mobile_hint\":true},{\"id\":\"s2\",\"name\":\"TieB\",\"updated_at_ms\":150},{\"id\":\"s3\",\"name\":\"Old\",\"updated_at_ms\":100,\"deleted_at_ms\":120}]}"
+  let doc_a = ok_or_fail(parse_spaces_doc(a_json), "parse doc_a")
+  let doc_b = ok_or_fail(parse_spaces_doc(b_json), "parse doc_b")
+  check_lww_spaces_order([("dev-a", doc_a), ("dev-b", doc_b)])
+  check_lww_spaces_order([("dev-b", doc_b), ("dev-a", doc_a)])
+
+  // Tombstone boundary: t=100 live (desktop_boost) -> t=150 tombstone -> t=200 live (mobile_hint)
+  // must NOT resurrect desktop_boost; t=250 tombstone wins.
+  let t100 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":100,\"spaces\":[{\"id\":\"x\",\"name\":\"V1\",\"updated_at_ms\":100,\"desktop_boost\":\"old\"}]}"), "t100")
+  let t150 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":150,\"spaces\":[{\"id\":\"x\",\"updated_at_ms\":150,\"deleted_at_ms\":150}]}"), "t150")
+  let t200 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":200,\"spaces\":[{\"id\":\"x\",\"name\":\"V2\",\"updated_at_ms\":200,\"mobile_hint\":true}]}"), "t200")
+  let t250 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":250,\"spaces\":[{\"id\":\"x\",\"updated_at_ms\":250,\"deleted_at_ms\":250}]}"), "t250")
+  let recreated = stringify_spaces_doc(merge_spaces_docs([("d3", t200), ("d1", t100), ("d2", t150)]))
+  assert(!recreated.contains("desktop_boost"), "tombstone at t=150 must drop prior desktop_boost")
+  assert(recreated.contains("\"mobile_hint\":true"), "recreated live entry keeps mobile_hint")
+  let deleted_again = merge_spaces_docs([("d4", t250), ("d3", t200), ("d1", t100), ("d2", t150)])
+  assert(deleted_again.spaces[0].deleted_at_ms == Some(250L), "t=250 tombstone wins")
+}
+
+test "ignore_unknown_passthrough_all_v1_schemas_and_four_platforms" {
+  for plat in ["macos", "windows", "ios", "android", "visionos"] {
+    let raw = "{\"schema_version\":1,\"device_id\":\"d1\",\"device_name\":\"Phone\",\"platform\":\"" + plat + "\",\"app_version\":\"0.6.2\",\"updated_at_ms\":1000,\"future_flag\":42}"
+    let meta = ok_or_fail(parse_device_meta(raw), "parse meta")
+    assert(meta.platform == plat, "platform must be preserved verbatim")
+    let roundtrip = stringify_device_meta(meta)
+    assert(roundtrip.contains("\"future_flag\":42"), "meta unknown field must survive")
+  }
+
+  let tabs_raw = "{\"platform\":\"ios\",\"updated_at_ms\":500,\"top_unknown\":\"keep-me\",\"tabs\":[{\"title\":\"Zan\",\"url\":\"https://zan.bz\",\"space_id\":\"sp1\",\"favicon_url\":\"https://zan.bz/ico\",\"updated_at_ms\":500,\"pinned\":true,\"last_active_ms\":490,\"split_ratio\":0.5}]}"
+  let tabs = ok_or_fail(parse_tabs_doc(tabs_raw), "parse tabs")
+  assert(tabs.platform == "ios", "tabs platform")
+  assert(tabs.tabs[0].favicon_url == Some("https://zan.bz/ico"), "favicon_url")
+  let tabs_out = stringify_tabs_doc(tabs)
+  assert(tabs_out.contains("\"top_unknown\":\"keep-me\""), "tabs top-level unknown field")
+  assert(tabs_out.contains("\"split_ratio\":0.5"), "tab item unknown field")
+
+  let sp_raw = "{\"updated_at_ms\":300,\"desktop_top\":1,\"spaces\":[{\"id\":\"sp1\",\"updated_at_ms\":300,\"desktop_split_layout\":{\"pane\":2}}],\"boosts\":[{\"id\":\"b1\",\"updated_at_ms\":300,\"css\":\"body{}\",\"custom_shader\":\"glass\"}]}"
+  let sp_mobile_raw = "{\"updated_at_ms\":400,\"mobile_top\":2,\"pinnedTabs\":[{\"id\":\"pt1\",\"space_id\":\"sp1\",\"url\":\"https://zan.bz\",\"updated_at_ms\":400}]}"
+  let sp_merged = merge_spaces_docs([("dev-mac", ok_or_fail(parse_spaces_doc(sp_raw), "sp")), ("dev-ios", ok_or_fail(parse_spaces_doc(sp_mobile_raw), "sp_m"))])
+  let sp_out = stringify_spaces_doc(sp_merged)
+  assert(sp_out.contains("\"desktop_top\":1"), "older device top-level unknown field must survive")
+  assert(sp_out.contains("\"mobile_top\":2"), "newer device top-level unknown field must survive")
+  assert(sp_out.contains("\"pt1\""), "mobile pinnedTabs item-level LWW add must merge")
+  assert(ascii_lower("书签/Work") == "书签/work", "ascii_lower must preserve non-ASCII UTF-8 bytes")
+
+  let bm_raw = "{\"updated_at_ms\":400,\"bm_meta\":1,\"bookmarks\":[{\"id\":\"bm1\",\"url\":\"https://zan.bz\",\"updated_at_ms\":400,\"folder_color\":\"amber\"}]}"
+  let bm_out = stringify_bookmarks_doc(merge_bookmarks_docs([("dev-win", ok_or_fail(parse_bookmarks_doc(bm_raw), "parse bm"))]))
+  assert(bm_out.contains("\"bm_meta\":1") && bm_out.contains("\"folder_color\":\"amber\""), "bookmarks unknown")
+
+  let ext_raw = "{\"updated_at_ms\":400,\"extensions\":[{\"id\":\"ext1\",\"enabled\":true,\"updated_at_ms\":400,\"pin_order\":3,\"storage\":\"secret-drop\"}]}"
+  let ext_out = stringify_extensions_doc(merge_extensions_docs([("dev-win", ok_or_fail(parse_extensions_doc(ext_raw), "parse ext"))]))
+  assert(ext_out.contains("\"pin_order\":3") && !ext_out.contains("secret-drop"), "ext unknown + secret strip")
+}
+
+test "history_deletes_tombstone_filtering_and_append_only_jsonl" {
+  let v1 = HistoryVisit::{ url: "https://a.example", title: "A1", visited_at_ms: 100L, visit_id: "v1", extra: [] }
+  let v2 = HistoryVisit::{ url: "https://a.example", title: "A2", visited_at_ms: 200L, visit_id: "v2", extra: [] }
+  let v3 = HistoryVisit::{ url: "https://a.example", title: "A3", visited_at_ms: 300L, visit_id: "v3", extra: [] }
+  let v4 = HistoryVisit::{ url: "https://b.example", title: "B1", visited_at_ms: 150L, visit_id: "v4", extra: [] }
+  let deletes = [HistoryDelete::{ url: "https://a.example", deleted_at_ms: 200L, extra: [] }]
+  let kept = filter_history_visits([v1, v2, v3, v4], deletes)
+  assert(kept.length() == 2 && kept[0].visit_id == "v4" && kept[1].visit_id == "v3", "tombstone filter")
+
+  let initial = match ok_or_fail(append_jsonl_visits(Bytes::new(0), [v1]), "initial append") {
+    Some(b) => b
+    None => { assert(false, "expected initial bytes"); Bytes::new(0) }
+  }
+  assert(ok_or_fail(append_jsonl_visits(initial, [v1]), "dup check").is_none(), "duplicate visit must not append")
+  let appended = match ok_or_fail(append_jsonl_visits(initial, [v1, v4]), "append v4") {
+    Some(b) => b
+    None => { assert(false, "expected appended bytes"); Bytes::new(0) }
+  }
+  assert(appended.to_string().starts_with(initial.to_string()), "existing byte prefix must be preserved")
+  let (lns, cur) = parse_jsonl_incremental(appended, 0L)
+  assert(lns.length() == 2 && cur == appended.length().to_int64(), "2 complete lines")
+
+  // Trailing valid record without '\n': same-ID heal appends exactly one '\n' so incremental readers can consume it;
+  // repeating on healed returns Ok(None); appending a new record inserts '\n' and deduplicates.
+  let no_nl = json::stringify(history_visit_to_json(v1)).to_bytes()
+  let healed_v = match ok_or_fail(append_jsonl_visits(no_nl, [v1]), "heal no-nl visit") {
+    Some(b) => b
+    None => { assert(false, "expected healed visit bytes with trailing LF"); Bytes::new(0) }
+  }
+  assert(healed_v.length() == no_nl.length() + 1 && healed_v[healed_v.length() - 1] == b'\n', "heal adds exactly one LF")
+  let (hv_lns, hv_cur) = parse_jsonl_incremental(healed_v, 0L)
+  assert(hv_lns.length() == 1 && hv_cur == healed_v.length().to_int64(), "healed visit yields 1 complete line")
+  assert(ok_or_fail(append_jsonl_visits(healed_v, [v1]), "re-append healed visit").is_none(), "re-appending to healed visit returns Ok(None)")
+  let no_nl_appended = match ok_or_fail(append_jsonl_visits(no_nl, [v1, v4]), "no-nl append") {
+    Some(b) => b
+    None => { assert(false, "expected appended bytes after no-nl tail"); Bytes::new(0) }
+  }
+  let (nl_lns, nl_cur) = parse_jsonl_incremental(no_nl_appended, 0L)
+  assert(nl_lns.length() == 2 && nl_cur == no_nl_appended.length().to_int64(), "no-nl tail + appended visit = 2 complete lines")
+
+  // Same no-LF healing & dedup coverage for deletes.jsonl.
+  let d1 = deletes[0]
+  let d2 = HistoryDelete::{ url: "https://c.example", deleted_at_ms: 250L, extra: [] }
+  let no_nl_d = json::stringify(history_delete_to_json(d1)).to_bytes()
+  let healed_d = match ok_or_fail(append_jsonl_deletes(no_nl_d, [d1]), "heal no-nl delete") {
+    Some(b) => b
+    None => { assert(false, "expected healed delete bytes with trailing LF"); Bytes::new(0) }
+  }
+  assert(healed_d.length() == no_nl_d.length() + 1 && healed_d[healed_d.length() - 1] == b'\n', "heal delete adds exactly one LF")
+  let (hd_lns, hd_cur) = parse_jsonl_incremental(healed_d, 0L)
+  assert(hd_lns.length() == 1 && hd_cur == healed_d.length().to_int64(), "healed delete yields 1 complete line")
+  assert(ok_or_fail(append_jsonl_deletes(healed_d, [d1]), "re-append healed delete").is_none(), "re-appending to healed delete returns Ok(None)")
+  let no_nl_d_appended = match ok_or_fail(append_jsonl_deletes(no_nl_d, [d1, d2]), "no-nl delete append") {
+    Some(b) => b
+    None => { assert(false, "expected appended delete bytes after no-nl tail"); Bytes::new(0) }
+  }
+  let (nld_lns, nld_cur) = parse_jsonl_incremental(no_nl_d_appended, 0L)
+  assert(nld_lns.length() == 2 && nld_cur == no_nl_d_appended.length().to_int64(), "no-nl delete tail + appended = 2 complete lines")
+
+  // Truncated/malformed trailing JSON without '\n' must fail instead of cementing corrupt record.
+  assert(append_jsonl_visits("{\"url\":\"https://a.example\"".to_bytes(), [v4]).is_err(), "truncated visit tail must error")
+  assert(append_jsonl_deletes("{\"url\":\"https://a.example\"".to_bytes(), deletes).is_err(), "truncated delete tail must error")
+}
+
+test "duplicate_gdrive_file_id_resolution_and_inbox_roundtrip" {
+  let e1 = dal::GdrivePathEntry::{ file_id: "id-a", version: Some("1"), size: Some(10L), modified_time: Some("2026-12-27T01:00:00.000Z") }
+  let e2 = dal::GdrivePathEntry::{ file_id: "id-c", version: Some("2"), size: Some(12L), modified_time: Some("2026-12-27T02:00:00.000Z") }
+  let e3 = dal::GdrivePathEntry::{ file_id: "id-b", version: Some("2"), size: Some(12L), modified_time: Some("2026-12-27T02:00:00.000Z") }
+  match resolve_duplicate_gdrive_entries([e1, e2, e3]) {
+    Some((winner, obsolete)) => assert(winner.file_id == "id-c" && obsolete.length() == 2, "dup winner")
+    None => assert(false, "expected winner")
+  }
+  let inbox = InboxDoc::{
+    updated_at_ms: 999L,
+    synced_scopes: ["tabs", "spaces"],
+    other_devices: [],
+    history_visits: [],
+    history_deletes: [],
+    spaces: empty_spaces_doc(),
+    bookmarks: empty_bookmarks_doc(),
+    extensions: empty_extensions_doc(),
+  }
+  let rt = ok_or_fail(parse_inbox_doc(json::stringify(inbox_doc_to_json(inbox))), "parse inbox")
+  assert(rt.synced_scopes.length() == 2 && rt.synced_scopes[0] == "tabs", "synced_scopes roundtrip")
+}
+
+test "secret_redaction_and_json_guard" {
+  let clean = status_to_json(default_sync_status("dev-1"))
+  assert(!json_contains_secret_keys(clean), "status.json must not contain secrets")
+  let leaky = ok_or_fail(json::parse("{\"access_token\":\"secret-123\"}"), "parse leaky")
+  assert(json_contains_secret_keys(leaky), "must detect access_token")
+}

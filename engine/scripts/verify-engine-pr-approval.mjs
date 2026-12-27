@@ -2,7 +2,7 @@
 // Merge-queue mechanical gate: every PR in a merge_group batch that touches
 // ENGINE_INPUTS (SSOT from engine-build-id.mjs) or EXTRA_SENSITIVE_PATHS
 // (deps pins, workflows, local actions, release scripts, real_browser harness, updater,
-// installer, ui/native host code, or this gate)
+// installer, sync, ui/native host code, or this gate)
 // must carry an explicit line-anchored `APPROVE <40-hex-head-sha>` comment
 // with auditable allowlisted `Review seat` (astra / neon / fable) + ISO-8601 UTC
 // `Verdict UTC` metadata (or a GitHub native APPROVED review on head.sha), with no later
@@ -22,6 +22,7 @@ export const EXTRA_SENSITIVE_PATHS = [
   "ui/scripts/real_browser",
   "updater",
   "installer",
+  "sync",
   "ui/native",
   "engine/scripts/verify-engine-pr-approval.mjs",
 ];

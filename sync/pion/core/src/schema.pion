@@ -1,0 +1,751 @@
+///| v1/ schema codecs (four-platform + ignore-unknown passthrough), LWW merge, tombstones,
+///| append-only JSONL helpers, and Drive duplicate resolution.
+
+import "dal"
+import "json"
+import "time"
+
+pub struct DeviceMeta {
+  pub schema_version : Int
+  pub device_id : String
+  pub device_name : String
+  pub platform : String
+  pub app_version : String
+  pub updated_at_ms : Int64
+  pub extra : Array[json::JsonField]
+}
+
+pub fn parse_device_meta_value(jval : json::JsonValue) -> Result[DeviceMeta, String] {
+  let f = as_obj(jval, "meta.json")?
+  let known = ["schema_version", "device_id", "device_name", "platform", "app_version", "updated_at_ms"]
+  Ok(DeviceMeta::{
+    schema_version: j_get_i64(f, "schema_version").unwrap_or(1L).to_int(),
+    device_id: j_get_str(f, "device_id").unwrap_or(""),
+    device_name: j_get_str(f, "device_name").unwrap_or(""),
+    platform: j_get_str(f, "platform").unwrap_or(""),
+    app_version: j_get_str(f, "app_version").unwrap_or(""),
+    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    extra: j_collect_extra(f, known),
+  })
+}
+pub fn parse_device_meta(raw : String) -> Result[DeviceMeta, String] { parse_device_meta_value(json::parse(raw)?) }
+
+pub fn device_meta_to_json(m : DeviceMeta) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_i(f, "schema_version", m.schema_version.to_int64())
+  jf_s(f, "device_id", m.device_id)
+  jf_s(f, "device_name", m.device_name)
+  jf_s(f, "platform", m.platform)
+  jf_s(f, "app_version", m.app_version)
+  jf_i(f, "updated_at_ms", m.updated_at_ms)
+  j_append_extra(f, m.extra)
+  json::JsonValue::JObj(f)
+}
+pub fn stringify_device_meta(m : DeviceMeta) -> String { json::stringify(device_meta_to_json(m)) }
+
+pub struct TabRecord {
+  pub title : String
+  pub url : String
+  pub space_id : Option[String]
+  pub favicon_url : Option[String]
+  pub updated_at_ms : Int64
+  pub pinned : Option[Bool]
+  pub last_active_ms : Option[Int64]
+  pub extra : Array[json::JsonField]
+}
+
+pub fn parse_tab_record_value(jval : json::JsonValue) -> Result[TabRecord, String] {
+  let f = as_obj(jval, "tab record")?
+  let known = ["title", "url", "space_id", "favicon_url", "updated_at_ms", "pinned", "last_active_ms"]
+  Ok(TabRecord::{
+    title: j_get_str(f, "title").unwrap_or(""),
+    url: j_get_str(f, "url").unwrap_or(""),
+    space_id: j_get_str(f, "space_id"),
+    favicon_url: j_get_str(f, "favicon_url"),
+    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    pinned: j_get_bool(f, "pinned"),
+    last_active_ms: j_get_i64(f, "last_active_ms"),
+    extra: j_collect_extra(f, known),
+  })
+}
+
+pub fn tab_record_to_json(t : TabRecord) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "title", t.title)
+  jf_s(f, "url", t.url)
+  jf_i(f, "updated_at_ms", t.updated_at_ms)
+  if t.space_id is Some(v) { jf_s(f, "space_id", v) }
+  if t.favicon_url is Some(v) { jf_s(f, "favicon_url", v) }
+  if t.pinned is Some(v) { jf_b(f, "pinned", v) }
+  if t.last_active_ms is Some(v) { jf_i(f, "last_active_ms", v) }
+  j_append_extra(f, t.extra)
+  json::JsonValue::JObj(f)
+}
+
+pub struct TabsDoc { pub platform : String; pub updated_at_ms : Int64; pub tabs : Array[TabRecord]; pub extra : Array[json::JsonField] }
+
+pub fn parse_tabs_doc_value(jval : json::JsonValue) -> Result[TabsDoc, String] {
+  let f = as_obj(jval, "tabs.json")?
+  let tabs : Array[TabRecord] = []
+  if j_get_arr(f, "tabs") is Some(items) { for it in items { tabs.push(parse_tab_record_value(it)?) } }
+  Ok(TabsDoc::{
+    platform: j_get_str(f, "platform").unwrap_or(""),
+    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    tabs,
+    extra: j_collect_extra(f, ["platform", "updated_at_ms", "tabs"]),
+  })
+}
+pub fn parse_tabs_doc(raw : String) -> Result[TabsDoc, String] { parse_tabs_doc_value(json::parse(raw)?) }
+
+pub fn tabs_doc_to_json(doc : TabsDoc) -> json::JsonValue {
+  let tv : Array[json::JsonValue] = []
+  for t in doc.tabs { tv.push(tab_record_to_json(t)) }
+  let f : Array[json::JsonField] = []
+  jf_s(f, "platform", doc.platform)
+  jf_i(f, "updated_at_ms", doc.updated_at_ms)
+  jf_v(f, "tabs", json::JsonValue::JArr(tv))
+  j_append_extra(f, doc.extra)
+  json::JsonValue::JObj(f)
+}
+pub fn stringify_tabs_doc(doc : TabsDoc) -> String { json::stringify(tabs_doc_to_json(doc)) }
+
+pub struct HistoryVisit { pub url : String; pub title : String; pub visited_at_ms : Int64; pub visit_id : String; pub extra : Array[json::JsonField] }
+
+pub fn history_visit_key(v : HistoryVisit) -> String {
+  if v.visit_id.length() > 0 { "id:" + v.visit_id } else { "uv:" + v.url + "|" + v.visited_at_ms.to_string() }
+}
+
+pub fn parse_history_visit_value(jval : json::JsonValue) -> Result[HistoryVisit, String] {
+  let f = as_obj(jval, "history visit")?
+  Ok(HistoryVisit::{
+    url: j_get_str(f, "url").unwrap_or(""),
+    title: j_get_str(f, "title").unwrap_or(""),
+    visited_at_ms: j_get_i64(f, "visited_at_ms").unwrap_or(0L),
+    visit_id: j_get_str(f, "visit_id").unwrap_or(""),
+    extra: j_collect_extra(f, ["url", "title", "visited_at_ms", "visit_id"]),
+  })
+}
+pub fn parse_history_visit(line : String) -> Result[HistoryVisit, String] { parse_history_visit_value(json::parse(line)?) }
+
+pub fn history_visit_to_json(v : HistoryVisit) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "url", v.url)
+  jf_s(f, "title", v.title)
+  jf_i(f, "visited_at_ms", v.visited_at_ms)
+  jf_s(f, "visit_id", v.visit_id)
+  j_append_extra(f, v.extra)
+  json::JsonValue::JObj(f)
+}
+
+pub struct HistoryDelete { pub url : String; pub deleted_at_ms : Int64; pub extra : Array[json::JsonField] }
+pub fn history_delete_key(d : HistoryDelete) -> String { d.url + "|" + d.deleted_at_ms.to_string() }
+
+pub fn parse_history_delete_value(jval : json::JsonValue) -> Result[HistoryDelete, String] {
+  let f = as_obj(jval, "history delete")?
+  Ok(HistoryDelete::{
+    url: j_get_str(f, "url").unwrap_or(""),
+    deleted_at_ms: j_get_i64(f, "deleted_at_ms").unwrap_or(0L),
+    extra: j_collect_extra(f, ["url", "deleted_at_ms"]),
+  })
+}
+pub fn parse_history_delete(line : String) -> Result[HistoryDelete, String] { parse_history_delete_value(json::parse(line)?) }
+
+pub fn history_delete_to_json(d : HistoryDelete) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "url", d.url)
+  jf_i(f, "deleted_at_ms", d.deleted_at_ms)
+  j_append_extra(f, d.extra)
+  json::JsonValue::JObj(f)
+}
+
+pub struct LwwEntry { pub id : String; pub updated_at_ms : Int64; pub deleted_at_ms : Option[Int64]; pub raw_fields : Array[json::JsonField] }
+
+pub fn parse_lww_entry_value(jval : json::JsonValue, strip_ext_secrets : Bool = false) -> Result[LwwEntry, String] {
+  let fields = as_obj(jval, "LWW entry")?
+  let id = match j_get_str(fields, "id") {
+    Some(s) if s.length() > 0 => s
+    _ => return Err("LWW entry missing id")
+  }
+  let kept : Array[json::JsonField] = []
+  for f in fields {
+    if strip_ext_secrets {
+      let lk = ascii_lower(f.key)
+      if lk == "storage" || lk == "private_storage" || lk == "token" || lk == "access_token" || lk == "refresh_token" || lk == "secret" || lk == "client_secret" {
+        continue
+      }
+    }
+    kept.push(f)
+  }
+  Ok(LwwEntry::{
+    id,
+    updated_at_ms: j_get_i64(fields, "updated_at_ms").unwrap_or(0L),
+    deleted_at_ms: j_get_i64(fields, "deleted_at_ms"),
+    raw_fields: kept,
+  })
+}
+
+fn parse_lww_arr(fields : Array[json::JsonField], key : String, strip : Bool = false) -> Result[Array[LwwEntry], String] {
+  let out : Array[LwwEntry] = []
+  if j_get_arr(fields, key) is Some(items) {
+    for it in items { out.push(parse_lww_entry_value(it, strip_ext_secrets=strip)?) }
+  }
+  Ok(out)
+}
+
+fn lww_arr_json(entries : Array[LwwEntry]) -> json::JsonValue {
+  let v : Array[json::JsonValue] = []
+  for e in entries { v.push(json::JsonValue::JObj(e.raw_fields)) }
+  json::JsonValue::JArr(v)
+}
+
+pub struct SpacesDoc {
+  pub updated_at_ms : Int64
+  pub spaces : Array[LwwEntry]
+  pub favorites : Array[LwwEntry]
+  pub folders : Array[LwwEntry]
+  pub pinned_tabs : Array[LwwEntry]
+  pub archived_tabs : Array[LwwEntry]
+  pub boosts : Array[LwwEntry]
+  pub extra : Array[json::JsonField]
+}
+
+pub fn empty_spaces_doc() -> SpacesDoc {
+  SpacesDoc::{ updated_at_ms: 0L, spaces: [], favorites: [], folders: [], pinned_tabs: [], archived_tabs: [], boosts: [], extra: [] }
+}
+
+pub fn parse_spaces_doc_value(jval : json::JsonValue) -> Result[SpacesDoc, String] {
+  let f = as_obj(jval, "spaces.json")?
+  let known = ["updated_at_ms", "spaces", "favorites", "folders", "pinnedTabs", "archivedTabs", "boosts"]
+  Ok(SpacesDoc::{
+    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    spaces: parse_lww_arr(f, "spaces")?,
+    favorites: parse_lww_arr(f, "favorites")?,
+    folders: parse_lww_arr(f, "folders")?,
+    pinned_tabs: parse_lww_arr(f, "pinnedTabs")?,
+    archived_tabs: parse_lww_arr(f, "archivedTabs")?,
+    boosts: parse_lww_arr(f, "boosts")?,
+    extra: j_collect_extra(f, known),
+  })
+}
+pub fn parse_spaces_doc(raw : String) -> Result[SpacesDoc, String] { parse_spaces_doc_value(json::parse(raw)?) }
+
+pub fn spaces_doc_to_json(d : SpacesDoc) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_i(f, "updated_at_ms", d.updated_at_ms)
+  jf_v(f, "spaces", lww_arr_json(d.spaces))
+  jf_v(f, "favorites", lww_arr_json(d.favorites))
+  jf_v(f, "folders", lww_arr_json(d.folders))
+  jf_v(f, "pinnedTabs", lww_arr_json(d.pinned_tabs))
+  jf_v(f, "archivedTabs", lww_arr_json(d.archived_tabs))
+  jf_v(f, "boosts", lww_arr_json(d.boosts))
+  j_append_extra(f, d.extra)
+  json::JsonValue::JObj(f)
+}
+pub fn stringify_spaces_doc(d : SpacesDoc) -> String { json::stringify(spaces_doc_to_json(d)) }
+
+pub struct BookmarksDoc { pub updated_at_ms : Int64; pub bookmarks : Array[LwwEntry]; pub extra : Array[json::JsonField] }
+pub fn empty_bookmarks_doc() -> BookmarksDoc { BookmarksDoc::{ updated_at_ms: 0L, bookmarks: [], extra: [] } }
+pub fn parse_bookmarks_doc_value(jval : json::JsonValue) -> Result[BookmarksDoc, String] {
+  let f = as_obj(jval, "bookmarks.json")?
+  Ok(BookmarksDoc::{ updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L), bookmarks: parse_lww_arr(f, "bookmarks")?, extra: j_collect_extra(f, ["updated_at_ms", "bookmarks"]) })
+}
+pub fn parse_bookmarks_doc(raw : String) -> Result[BookmarksDoc, String] { parse_bookmarks_doc_value(json::parse(raw)?) }
+pub fn bookmarks_doc_to_json(d : BookmarksDoc) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_i(f, "updated_at_ms", d.updated_at_ms)
+  jf_v(f, "bookmarks", lww_arr_json(d.bookmarks))
+  j_append_extra(f, d.extra)
+  json::JsonValue::JObj(f)
+}
+pub fn stringify_bookmarks_doc(d : BookmarksDoc) -> String { json::stringify(bookmarks_doc_to_json(d)) }
+
+pub struct ExtensionsDoc { pub updated_at_ms : Int64; pub extensions : Array[LwwEntry]; pub extra : Array[json::JsonField] }
+pub fn empty_extensions_doc() -> ExtensionsDoc { ExtensionsDoc::{ updated_at_ms: 0L, extensions: [], extra: [] } }
+pub fn parse_extensions_doc_value(jval : json::JsonValue) -> Result[ExtensionsDoc, String] {
+  let f = as_obj(jval, "extensions.json")?
+  Ok(ExtensionsDoc::{ updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L), extensions: parse_lww_arr(f, "extensions", strip=true)?, extra: j_collect_extra(f, ["updated_at_ms", "extensions"]) })
+}
+pub fn parse_extensions_doc(raw : String) -> Result[ExtensionsDoc, String] { parse_extensions_doc_value(json::parse(raw)?) }
+pub fn extensions_doc_to_json(d : ExtensionsDoc) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_i(f, "updated_at_ms", d.updated_at_ms)
+  jf_v(f, "extensions", lww_arr_json(d.extensions))
+  j_append_extra(f, d.extra)
+  json::JsonValue::JObj(f)
+}
+pub fn stringify_extensions_doc(d : ExtensionsDoc) -> String { json::stringify(extensions_doc_to_json(d)) }
+
+pub struct SyncStateDoc {
+  pub device_id : String
+  pub file_ids : Map[String, String]
+  pub history_cursors : Map[String, Int64]
+  pub history_cursor_fids : Map[String, String]
+  pub last_sync_ms : Int64
+  pub content_hashes : Map[String, String]
+  pub next_retry_ms : Int64
+}
+
+pub fn empty_sync_state_doc(device_id : String) -> SyncStateDoc {
+  SyncStateDoc::{
+    device_id, file_ids: Map::new(), history_cursors: Map::new(),
+    history_cursor_fids: Map::new(), last_sync_ms: 0L, content_hashes: Map::new(), next_retry_ms: 0L,
+  }
+}
+
+pub fn has_sync_state(st : SyncStateDoc) -> Bool {
+  st.last_sync_ms > 0L || st.file_ids.length() > 0 || st.history_cursors.length() > 0 ||
+  st.history_cursor_fids.length() > 0 || st.content_hashes.length() > 0
+}
+
+pub fn content_cache_entry(file_id : String, version : String, sha256 : String) -> String {
+  file_id + "|" + version + "|" + sha256
+}
+
+fn parse_str_map(fields : Array[json::JsonField], key : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  if j_get(fields, key) is Some(json::JsonValue::JObj(m)) {
+    for e in m { if e.value is json::JsonValue::JStr(v) { out.set(e.key, v) } }
+  }
+  out
+}
+
+pub fn parse_sync_state_doc(raw : String) -> Result[SyncStateDoc, String] {
+  let f = parse_obj(raw, "state.json")?
+  let history_cursors : Map[String, Int64] = Map::new()
+  if j_get(f, "history_cursors") is Some(json::JsonValue::JObj(m)) {
+    for e in m { if e.value is json::JsonValue::JInt(v) { history_cursors.set(e.key, v) } }
+  }
+  Ok(SyncStateDoc::{
+    device_id: j_get_str(f, "device_id").unwrap_or(""),
+    file_ids: parse_str_map(f, "file_ids"),
+    history_cursors,
+    history_cursor_fids: parse_str_map(f, "history_cursor_fids"),
+    last_sync_ms: j_get_i64(f, "last_sync_ms").unwrap_or(0L),
+    content_hashes: parse_str_map(f, "content_hashes"),
+    next_retry_ms: j_get_i64(f, "next_retry_ms").unwrap_or(0L),
+  })
+}
+
+fn str_map_json(m : Map[String, String]) -> json::JsonValue {
+  let ks : Array[String] = []
+  for k in m.keys() { ks.push(k) }
+  sort_strings(ks)
+  let f : Array[json::JsonField] = []
+  for k in ks { if m.get(k) is Some(v) { jf_s(f, k, v) } }
+  json::JsonValue::JObj(f)
+}
+
+fn i64_map_json(m : Map[String, Int64]) -> json::JsonValue {
+  let ks : Array[String] = []
+  for k in m.keys() { ks.push(k) }
+  sort_strings(ks)
+  let f : Array[json::JsonField] = []
+  for k in ks { if m.get(k) is Some(v) { jf_i(f, k, v) } }
+  json::JsonValue::JObj(f)
+}
+
+pub fn sync_state_doc_to_json(st : SyncStateDoc) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "device_id", st.device_id)
+  jf_v(f, "file_ids", str_map_json(st.file_ids))
+  jf_v(f, "history_cursors", i64_map_json(st.history_cursors))
+  jf_v(f, "history_cursor_fids", str_map_json(st.history_cursor_fids))
+  jf_i(f, "last_sync_ms", st.last_sync_ms)
+  jf_v(f, "content_hashes", str_map_json(st.content_hashes))
+  jf_i(f, "next_retry_ms", st.next_retry_ms)
+  json::JsonValue::JObj(f)
+}
+
+pub struct OutboxDoc {
+  pub meta : Option[DeviceMeta]
+  pub tabs : Option[TabsDoc]
+  pub history_visits : Array[HistoryVisit]
+  pub history_deletes : Array[HistoryDelete]
+  pub spaces : Option[SpacesDoc]
+  pub bookmarks : Option[BookmarksDoc]
+  pub extensions : Option[ExtensionsDoc]
+}
+
+pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
+  let f = parse_obj(raw, "outbox.json")?
+  let hv : Array[HistoryVisit] = []
+  if j_get_arr(f, "history_visits") is Some(items) { for it in items { hv.push(parse_history_visit_value(it)?) } }
+  let hd : Array[HistoryDelete] = []
+  if j_get_arr(f, "history_deletes") is Some(items) { for it in items { hd.push(parse_history_delete_value(it)?) } }
+  Ok(OutboxDoc::{
+    meta: match j_get(f, "meta") { Some(v) => Some(parse_device_meta_value(v)?), None => None },
+    tabs: match j_get(f, "tabs") { Some(v) => Some(parse_tabs_doc_value(v)?), None => None },
+    history_visits: hv,
+    history_deletes: hd,
+    spaces: match j_get(f, "spaces") { Some(v) => Some(parse_spaces_doc_value(v)?), None => None },
+    bookmarks: match j_get(f, "bookmarks") { Some(v) => Some(parse_bookmarks_doc_value(v)?), None => None },
+    extensions: match j_get(f, "extensions") { Some(v) => Some(parse_extensions_doc_value(v)?), None => None },
+  })
+}
+
+pub struct OtherDeviceTabs {
+  pub device_id : String
+  pub device_name : String
+  pub platform : String
+  pub updated_at_ms : Int64
+  pub tabs : Array[TabRecord]
+  pub extra : Array[json::JsonField]
+}
+
+pub fn parse_other_device_tabs_value(jval : json::JsonValue) -> Result[OtherDeviceTabs, String] {
+  let f = as_obj(jval, "other_device")?
+  let tabs : Array[TabRecord] = []
+  if j_get_arr(f, "tabs") is Some(items) { for it in items { tabs.push(parse_tab_record_value(it)?) } }
+  Ok(OtherDeviceTabs::{
+    device_id: j_get_str(f, "device_id").unwrap_or(""),
+    device_name: j_get_str(f, "device_name").unwrap_or(""),
+    platform: j_get_str(f, "platform").unwrap_or(""),
+    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    tabs,
+    extra: j_collect_extra(f, ["device_id", "device_name", "platform", "updated_at_ms", "tabs"]),
+  })
+}
+
+pub struct InboxDoc {
+  pub updated_at_ms : Int64
+  pub synced_scopes : Array[String]
+  pub other_devices : Array[OtherDeviceTabs]
+  pub history_visits : Array[HistoryVisit]
+  pub history_deletes : Array[HistoryDelete]
+  pub spaces : SpacesDoc
+  pub bookmarks : BookmarksDoc
+  pub extensions : ExtensionsDoc
+}
+
+pub fn parse_inbox_doc(raw : String) -> Result[InboxDoc, String] {
+  let f = parse_obj(raw, "inbox.json")?
+  let synced_scopes : Array[String] = []
+  if j_get_arr(f, "synced_scopes") is Some(items) {
+    for it in items { if it is json::JsonValue::JStr(s) { synced_scopes.push(s) } }
+  }
+  let other_devices : Array[OtherDeviceTabs] = []
+  if j_get_arr(f, "other_devices") is Some(items) { for it in items { other_devices.push(parse_other_device_tabs_value(it)?) } }
+  let history_visits : Array[HistoryVisit] = []
+  if j_get_arr(f, "history_visits") is Some(items) { for it in items { history_visits.push(parse_history_visit_value(it)?) } }
+  let history_deletes : Array[HistoryDelete] = []
+  if j_get_arr(f, "history_deletes") is Some(items) { for it in items { history_deletes.push(parse_history_delete_value(it)?) } }
+  Ok(InboxDoc::{
+    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    synced_scopes,
+    other_devices,
+    history_visits,
+    history_deletes,
+    spaces: match j_get(f, "spaces") { Some(v) => parse_spaces_doc_value(v)?, None => empty_spaces_doc() },
+    bookmarks: match j_get(f, "bookmarks") { Some(v) => parse_bookmarks_doc_value(v)?, None => empty_bookmarks_doc() },
+    extensions: match j_get(f, "extensions") { Some(v) => parse_extensions_doc_value(v)?, None => empty_extensions_doc() },
+  })
+}
+
+pub fn inbox_doc_to_json(doc : InboxDoc) -> json::JsonValue {
+  let sv : Array[json::JsonValue] = []
+  for s in doc.synced_scopes { sv.push(json::JsonValue::JStr(s)) }
+  let dv : Array[json::JsonValue] = []
+  for d in doc.other_devices {
+    let tv : Array[json::JsonValue] = []
+    for t in d.tabs { tv.push(tab_record_to_json(t)) }
+    let df : Array[json::JsonField] = []
+    jf_s(df, "device_id", d.device_id)
+    jf_s(df, "device_name", d.device_name)
+    jf_s(df, "platform", d.platform)
+    jf_i(df, "updated_at_ms", d.updated_at_ms)
+    jf_v(df, "tabs", json::JsonValue::JArr(tv))
+    j_append_extra(df, d.extra)
+    dv.push(json::JsonValue::JObj(df))
+  }
+  let vv : Array[json::JsonValue] = []
+  for v in doc.history_visits { vv.push(history_visit_to_json(v)) }
+  let dl : Array[json::JsonValue] = []
+  for d in doc.history_deletes { dl.push(history_delete_to_json(d)) }
+  let f : Array[json::JsonField] = []
+  jf_i(f, "updated_at_ms", doc.updated_at_ms)
+  jf_v(f, "synced_scopes", json::JsonValue::JArr(sv))
+  jf_v(f, "other_devices", json::JsonValue::JArr(dv))
+  jf_v(f, "history_visits", json::JsonValue::JArr(vv))
+  jf_v(f, "history_deletes", json::JsonValue::JArr(dl))
+  jf_v(f, "spaces", spaces_doc_to_json(doc.spaces))
+  jf_v(f, "bookmarks", bookmarks_doc_to_json(doc.bookmarks))
+  jf_v(f, "extensions", extensions_doc_to_json(doc.extensions))
+  json::JsonValue::JObj(f)
+}
+
+fn lww_ts(e : LwwEntry) -> Int64 {
+  match e.deleted_at_ms { Some(d) if d > e.updated_at_ms => d, _ => e.updated_at_ms }
+}
+
+fn cmp_lww_item(a : (String, LwwEntry), b : (String, LwwEntry)) -> Int {
+  let (da, ea) = a
+  let (db, eb) = b
+  let ta = lww_ts(ea)
+  let tb = lww_ts(eb)
+  if ta != tb { return if ta < tb { -1 } else { 1 } }
+  let dc = str_cmp_utf8(da, db)
+  if dc != 0 { return dc }
+  (if ea.deleted_at_ms.is_some() { 1 } else { 0 }) - (if eb.deleted_at_ms.is_some() { 1 } else { 0 })
+}
+
+///| Fold all versions of a single LWW ID in ascending `(lww_ts, device_id, is_tombstone)` order:
+///| tombstones drop prior unknown fields; live entries carry forward unknown fields from prior live entries.
+pub fn merge_lww_entries(
+  sources : Array[(String, Array[LwwEntry])], known_keys : Array[String],
+) -> Array[LwwEntry] {
+  let by_id : Map[String, Array[(String, LwwEntry)]] = Map::new()
+  for src in sources {
+    let (dev, entries) = src
+    for e in entries {
+      match by_id.get(e.id) { Some(list) => list.push((dev, e)), None => by_id.set(e.id, [(dev, e)]) }
+    }
+  }
+  let ids : Array[String] = []
+  for k in by_id.keys() { ids.push(k) }
+  sort_strings(ids)
+  let out : Array[LwwEntry] = []
+  for id in ids {
+    let versions = match by_id.get(id) { Some(v) => v, None => continue }
+    stable_sort(versions, cmp_lww_item)
+    let mut cur_live = false
+    let mut carried : Map[String, json::JsonValue] = Map::new()
+    let mut winner = versions[0].1
+    for ver in versions {
+      let (_, e) = ver
+      winner = e
+      if e.deleted_at_ms.is_some() {
+        cur_live = false
+        carried = Map::new()
+      } else {
+        if !cur_live { carried = Map::new() }
+        cur_live = true
+        for f in e.raw_fields {
+          if !known_keys.contains(f.key) { carried.set(f.key, f.value) }
+        }
+      }
+    }
+    if !cur_live {
+      out.push(winner)
+    } else {
+      let merged_f : Array[json::JsonField] = []
+      for f in winner.raw_fields { if known_keys.contains(f.key) { merged_f.push(f) } }
+      let eks : Array[String] = []
+      for k in carried.keys() { eks.push(k) }
+      sort_strings(eks)
+      for k in eks { if carried.get(k) is Some(v) { jf_v(merged_f, k, v) } }
+      out.push(LwwEntry::{ ..winner, raw_fields: merged_f })
+    }
+  }
+  out
+}
+
+fn merge_top_extras(items : Array[(Int64, String, Array[json::JsonField])]) -> Array[json::JsonField] {
+  stable_sort(items, fn(a, b) {
+    let (ta, da, _) = a
+    let (tb, db, _) = b
+    if ta != tb { if ta < tb { -1 } else { 1 } } else { str_cmp_utf8(da, db) }
+  })
+  let m : Map[String, json::JsonValue] = Map::new()
+  for it in items { let (_, _, ex) = it; for f in ex { m.set(f.key, f.value) } }
+  let ks : Array[String] = []
+  for k in m.keys() { ks.push(k) }
+  sort_strings(ks)
+  let out : Array[json::JsonField] = []
+  for k in ks { if m.get(k) is Some(v) { jf_v(out, k, v) } }
+  out
+}
+
+let SPACES_KNOWN : Array[String] = ["id", "name", "icon", "color", "theme", "order", "updated_at_ms", "deleted_at_ms"]
+let FAVORITES_KNOWN : Array[String] = ["id", "title", "url", "space_id", "favicon_url", "order", "updated_at_ms", "deleted_at_ms"]
+let FOLDERS_KNOWN : Array[String] = ["id", "title", "space_id", "parent_id", "order", "collapsed", "updated_at_ms", "deleted_at_ms"]
+let PINNED_TABS_KNOWN : Array[String] = ["id", "title", "url", "space_id", "folder_id", "favicon_url", "order", "updated_at_ms", "deleted_at_ms"]
+let ARCHIVED_TABS_KNOWN : Array[String] = ["id", "title", "url", "space_id", "archived_at_ms", "updated_at_ms", "deleted_at_ms"]
+let BOOSTS_KNOWN : Array[String] = ["id", "name", "domain", "enabled", "css", "js", "updated_at_ms", "deleted_at_ms"]
+let BOOKMARKS_KNOWN : Array[String] = ["id", "title", "url", "parent_id", "order", "updated_at_ms", "deleted_at_ms"]
+let EXTENSIONS_KNOWN : Array[String] = ["id", "enabled", "updated_at_ms", "deleted_at_ms"]
+
+pub fn merge_spaces_docs(sources : Array[(String, SpacesDoc)]) -> SpacesDoc {
+  let s : Array[(String, Array[LwwEntry])] = []
+  let fv : Array[(String, Array[LwwEntry])] = []
+  let fl : Array[(String, Array[LwwEntry])] = []
+  let pn : Array[(String, Array[LwwEntry])] = []
+  let ar : Array[(String, Array[LwwEntry])] = []
+  let bs : Array[(String, Array[LwwEntry])] = []
+  let ex : Array[(Int64, String, Array[json::JsonField])] = []
+  let mut bt = 0L
+  for src in sources {
+    let (d, doc) = src
+    s.push((d, doc.spaces)); fv.push((d, doc.favorites)); fl.push((d, doc.folders))
+    pn.push((d, doc.pinned_tabs)); ar.push((d, doc.archived_tabs)); bs.push((d, doc.boosts))
+    if doc.updated_at_ms > bt { bt = doc.updated_at_ms }
+    if !doc.extra.is_empty() { ex.push((doc.updated_at_ms, d, doc.extra)) }
+  }
+  SpacesDoc::{
+    updated_at_ms: bt,
+    spaces: merge_lww_entries(s, SPACES_KNOWN),
+    favorites: merge_lww_entries(fv, FAVORITES_KNOWN),
+    folders: merge_lww_entries(fl, FOLDERS_KNOWN),
+    pinned_tabs: merge_lww_entries(pn, PINNED_TABS_KNOWN),
+    archived_tabs: merge_lww_entries(ar, ARCHIVED_TABS_KNOWN),
+    boosts: merge_lww_entries(bs, BOOSTS_KNOWN),
+    extra: merge_top_extras(ex),
+  }
+}
+
+pub fn merge_bookmarks_docs(sources : Array[(String, BookmarksDoc)]) -> BookmarksDoc {
+  let items : Array[(String, Array[LwwEntry])] = []
+  let ex : Array[(Int64, String, Array[json::JsonField])] = []
+  let mut bt = 0L
+  for src in sources {
+    let (d, doc) = src
+    items.push((d, doc.bookmarks))
+    if doc.updated_at_ms > bt { bt = doc.updated_at_ms }
+    if !doc.extra.is_empty() { ex.push((doc.updated_at_ms, d, doc.extra)) }
+  }
+  BookmarksDoc::{ updated_at_ms: bt, bookmarks: merge_lww_entries(items, BOOKMARKS_KNOWN), extra: merge_top_extras(ex) }
+}
+
+pub fn merge_extensions_docs(sources : Array[(String, ExtensionsDoc)]) -> ExtensionsDoc {
+  let items : Array[(String, Array[LwwEntry])] = []
+  let ex : Array[(Int64, String, Array[json::JsonField])] = []
+  let mut bt = 0L
+  for src in sources {
+    let (d, doc) = src
+    items.push((d, doc.extensions))
+    if doc.updated_at_ms > bt { bt = doc.updated_at_ms }
+    if !doc.extra.is_empty() { ex.push((doc.updated_at_ms, d, doc.extra)) }
+  }
+  ExtensionsDoc::{ updated_at_ms: bt, extensions: merge_lww_entries(items, EXTENSIONS_KNOWN), extra: merge_top_extras(ex) }
+}
+
+pub fn filter_history_visits(visits : Array[HistoryVisit], deletes : Array[HistoryDelete]) -> Array[HistoryVisit] {
+  let max_del : Map[String, Int64] = Map::new()
+  for d in deletes {
+    if !(max_del.get(d.url) is Some(prev) && prev >= d.deleted_at_ms) { max_del.set(d.url, d.deleted_at_ms) }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let kept : Array[HistoryVisit] = []
+  for v in visits {
+    if max_del.get(v.url) is Some(dt) && dt >= v.visited_at_ms { continue }
+    let key = history_visit_key(v)
+    if seen.get(key) is Some(true) { continue }
+    seen.set(key, true)
+    kept.push(v)
+  }
+  stable_sort(kept, fn(a, b) {
+    if a.visited_at_ms != b.visited_at_ms {
+      if a.visited_at_ms < b.visited_at_ms { -1 } else { 1 }
+    } else {
+      str_cmp_utf8(a.visit_id, b.visit_id)
+    }
+  })
+  kept
+}
+
+pub fn parse_jsonl_incremental(chunk : Bytes, cursor : Int64) -> (Array[String], Int64) {
+  let lines : Array[String] = []
+  let mut start = 0
+  let mut consumed = 0
+  for i = 0; i < chunk.length(); i = i + 1 {
+    if chunk[i] == b'\n' {
+      let end = if i > start && chunk[i - 1] == b'\r' { i - 1 } else { i }
+      if end > start {
+        let sl = Bytes::new(end - start)
+        for k = 0; k < end - start; k = k + 1 { sl[k] = chunk[start + k] }
+        let ln = trim_ws(sl.to_string())
+        if ln.length() > 0 { lines.push(ln) }
+      }
+      consumed = i + 1
+      start = i + 1
+    }
+  }
+  (lines, cursor + consumed.to_int64())
+}
+
+fn concat_bytes(prefix : Bytes, add_newline : Bool, suffix : Bytes) -> Bytes {
+  let extra = if add_newline { 1 } else { 0 }
+  let out = Bytes::new(prefix.length() + extra + suffix.length())
+  for i = 0; i < prefix.length(); i = i + 1 { out[i] = prefix[i] }
+  if add_newline { out[prefix.length()] = b'\n' }
+  let off = prefix.length() + extra
+  for i = 0; i < suffix.length(); i = i + 1 { out[off + i] = suffix[i] }
+  out
+}
+
+fn trailing_jsonl_tail(chunk : Bytes, consumed : Int) -> String {
+  if consumed >= chunk.length() { return "" }
+  let len = chunk.length() - consumed
+  let sl = Bytes::new(len)
+  for k = 0; k < len; k = k + 1 { sl[k] = chunk[consumed + k] }
+  trim_ws(sl.to_string())
+}
+
+pub fn append_jsonl_visits(existing : Bytes, new_visits : Array[HistoryVisit]) -> Result[Option[Bytes], String] {
+  let seen : Map[String, Bool] = Map::new()
+  let (existing_lines, consumed) = parse_jsonl_incremental(existing, 0L)
+  for ln in existing_lines { if parse_history_visit(ln) is Ok(v) { seen.set(history_visit_key(v), true) } }
+  let tail = trailing_jsonl_tail(existing, consumed.to_int())
+  if tail.length() > 0 {
+    let tv = parse_history_visit(tail)?
+    seen.set(history_visit_key(tv), true)
+  }
+  let sb = StringBuilder()
+  let mut added = 0
+  for v in new_visits {
+    let k = history_visit_key(v)
+    if seen.get(k) is Some(true) { continue }
+    seen.set(k, true)
+    sb.write_string(json::stringify(history_visit_to_json(v)) + "\n")
+    added = added + 1
+  }
+  if added == 0 && tail.length() == 0 { return Ok(None) }
+  let need_nl = existing.length() > 0 && existing[existing.length() - 1] != b'\n'
+  Ok(Some(concat_bytes(existing, need_nl, sb.to_string().to_bytes())))
+}
+
+pub fn append_jsonl_deletes(existing : Bytes, new_deletes : Array[HistoryDelete]) -> Result[Option[Bytes], String] {
+  let seen : Map[String, Bool] = Map::new()
+  let (existing_lines, consumed) = parse_jsonl_incremental(existing, 0L)
+  for ln in existing_lines { if parse_history_delete(ln) is Ok(d) { seen.set(history_delete_key(d), true) } }
+  let tail = trailing_jsonl_tail(existing, consumed.to_int())
+  if tail.length() > 0 {
+    let td = parse_history_delete(tail)?
+    seen.set(history_delete_key(td), true)
+  }
+  let sb = StringBuilder()
+  let mut added = 0
+  for d in new_deletes {
+    let k = history_delete_key(d)
+    if seen.get(k) is Some(true) { continue }
+    seen.set(k, true)
+    sb.write_string(json::stringify(history_delete_to_json(d)) + "\n")
+    added = added + 1
+  }
+  if added == 0 && tail.length() == 0 { return Ok(None) }
+  let need_nl = existing.length() > 0 && existing[existing.length() - 1] != b'\n'
+  Ok(Some(concat_bytes(existing, need_nl, sb.to_string().to_bytes())))
+}
+
+pub fn resolve_duplicate_gdrive_entries(
+  entries : Array[dal::GdrivePathEntry],
+) -> Option[(dal::GdrivePathEntry, Array[String])] {
+  if entries.is_empty() { return None }
+  let mut w = entries[0]
+  for i = 1; i < entries.length(); i = i + 1 {
+    let cm = str_cmp_utf8(entries[i].modified_time.unwrap_or(""), w.modified_time.unwrap_or(""))
+    if cm > 0 || (cm == 0 && str_cmp_utf8(entries[i].file_id, w.file_id) > 0) { w = entries[i] }
+  }
+  let obs : Array[String] = []
+  for e in entries { if e.file_id != w.file_id && !obs.contains(e.file_id) { obs.push(e.file_id) } }
+  Some((w, obs))
+}
+
+pub fn hour_bucket_from_ms(ts_ms : Int64) -> String {
+  match time::Timestamp::from_second(if ts_ms >= 0L { ts_ms / 1000L } else { 0L }) {
+    Ok(ts) => {
+      let iso = ts.to_rfc3339()
+      if iso.length() >= 13 { iso.slice(0, 13) } else { "1970-01-01T00" }
+    }
+    Err(_) => "1970-01-01T00"
+  }
+}
