@@ -1386,6 +1386,8 @@ for rel, want10, want60 in (
     ("installer/ui/src/main.pion", {"ui_mac"}, {"ui_mac"}),
     ("mobile/deps.env", {"mobile"}, {"mobile"}),
     ("mobile/pion.lock", {"mobile"}, {"mobile"}),
+    ("mobile/packaging/host_entry/pion.toml", {"mobile"}, {"mobile"}),
+    ("mobile/packaging/host_entry/pion.lock", {"mobile"}, {"mobile"}),
 ):
     h = commit_paths(".github/workflows/ci.yml", rel)
     if active_at(h, 10) != want10: sys.exit(f"group-push {rel} at 10m: got {active_at(h, 10)}, want {want10}")
