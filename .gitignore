@@ -23,6 +23,7 @@ installer/deps/
 pion.lock
 !/installer/ui/pion.lock
 !/mobile/pion.lock
+!/mobile/packaging/host_entry/pion.lock
 !/ui/packages/shell_ui/pion.lock
 !/ui/packages/zan_shell/pion.lock
 !/updater/pion/pion.lock
