@@ -1051,7 +1051,8 @@ int main(int argc, char** argv) {
   double now_ms = 100.0;
   constexpr uint64_t kEpoch1 = 1;
   const int start_level = remote->start(
-      &sink, on_wake, on_packet, kEpoch1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY);
+      &sink, on_wake, on_packet, kEpoch1,
+      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_CONTEXT_MENU);
   CHECK(start_level == ZAN_REMOTE_WITH_SPLIT_HEADER);
 
   LiveAxCapture ax_cap = {};
@@ -1816,6 +1817,101 @@ int main(int argc, char** argv) {
     if (dxgi_a) dxgi_a->Release();
     if (ctx_a) ctx_a->Release();
     if (dev_a) dev_a->Release();
+  }
+
+  // ---- 7b. Windowless backdrop callback forwarding + mixed-size input ABI ----
+  {
+    struct BackdropCapture {
+      int accept = 1;
+      int rect_calls = 0;
+      int clear_calls = 0;
+      int last_sid = 0;
+      int last_side = -1;
+      double last_w = 0.0;
+      double last_h = 0.0;
+      double last_r = 0.0;
+    };
+    auto on_backdrop_rect = [](void* ctx, int id, int side, double, double,
+                               double w, double h, double r) -> int {
+      auto* cap = static_cast<BackdropCapture*>(ctx);
+      cap->last_sid = id;
+      cap->last_side = side;
+      if (w > 0.0 && h > 0.0) {
+        ++cap->rect_calls;
+        cap->last_w = w;
+        cap->last_h = h;
+        cap->last_r = r;
+        return cap->accept;
+      }
+      ++cap->clear_calls;
+      return 1;
+    };
+    auto on_backdrop_opacity = [](void*, int, double) -> int { return 1; };
+
+    // Older host struct_size (truncated at request_drag) remains accepted.
+    ZanRemoteWinInputCallbacks legacy_cb = {};
+    legacy_cb.struct_size = static_cast<uint32_t>(
+        offsetof(ZanRemoteWinInputCallbacks, request_drag) +
+        sizeof(legacy_cb.request_drag));
+    legacy_cb.abi_version = ZAN_REMOTE_WIN_INPUT_ABI_V1;
+    CHECK(remote->set_input_callbacks(&legacy_cb) == 1);
+
+    BackdropCapture cap = {};
+    ZanRemoteWinInputCallbacks full_cb = {};
+    full_cb.struct_size = sizeof(full_cb);
+    full_cb.abi_version = ZAN_REMOTE_WIN_INPUT_ABI_V1;
+    full_cb.context = &cap;
+    full_cb.set_backdrop_rect = on_backdrop_rect;
+    full_cb.set_backdrop_opacity = on_backdrop_opacity;
+    CHECK(remote->set_input_callbacks(&full_cb) == 1);
+
+    const int menu_sid = remote->attach_ex(
+        "context_menu", 12, /*clear_bg=*/1, ZAN_INVAR_EMBED_NON_ACTIVATING,
+        &vt, nullptr);
+    CHECK(menu_sid > 0);
+    CHECK(remote->resize(menu_sid, 236.0, 140.0, 1.5) == 1);
+    static constexpr const char* kMenuSnap =
+        R"({"pageMenuOnly":true,"menu":{"epoch":1,"level":0,"pivotX":0.0,"pivotY":0.0,"items":[{"type":"command","id":33000,"label":"Back","accel":"","enabled":true,"checked":false,"icon":""},{"type":"command","id":33002,"label":"Reload","accel":"","enabled":true,"checked":false,"icon":""}],"path":[],"subRect":[0,0,0,0],"iconScope":"","darkMode":false}})";
+    remote->snapshot(menu_sid, kMenuSnap, static_cast<uint32_t>(strlen(kMenuSnap)));
+    CapturedPacket mpkt = {};
+    CHECK(tick_for_packet(remote, sink, now_ms, mpkt));
+    CHECK(mpkt.lease.surface == static_cast<uint32_t>(menu_sid));
+    CHECK(cap.rect_calls >= 1);
+    CHECK(cap.last_sid == menu_sid && cap.last_side == 0);
+    // PAGE_MENU_MIN_W is 196 DIP; first unfolding frame requests 0.9x (~176.4 DIP).
+    fprintf(stderr, "remote_win_gpu_test: [backdrop] sid=%d side=%d w=%.1f h=%.1f r=%.1f\n",
+            cap.last_sid, cap.last_side, cap.last_w, cap.last_h, cap.last_r);
+    CHECK(cap.last_w >= 170.0 && cap.last_w <= 236.0 &&
+          cap.last_h >= 40.0 && cap.last_r > 0.0);
+    remote->retire(mpkt.lease, 0);
+
+    // Clearing the menu via empty snapshot clears the backdrop rect synchronously.
+    static constexpr const char* kEmptyMenuSnap =
+        R"({"pageMenuOnly":true,"menu":{"epoch":0,"level":0,"pivotX":0.0,"pivotY":0.0,"items":[],"path":[],"subRect":[0,0,0,0],"iconScope":""}})";
+    remote->snapshot(menu_sid, kEmptyMenuSnap,
+                     static_cast<uint32_t>(strlen(kEmptyMenuSnap)));
+    for (int i = 0; i < 4 && cap.clear_calls == 0; ++i) {
+      CapturedPacket cpkt = {};
+      if (tick_once(remote, sink, now_ms, cpkt) == TickStatus::kPacket) {
+        remote->retire(cpkt.lease, 0);
+      }
+    }
+    CHECK(cap.clear_calls >= 1);
+
+    // Refusal (WARP / software / unsupported) falls back cleanly with zero crash.
+    cap.accept = 0;
+    cap.rect_calls = 0;
+    static constexpr const char* kMenuSnap2 =
+        R"({"pageMenuOnly":true,"menu":{"epoch":2,"level":0,"pivotX":0.0,"pivotY":0.0,"items":[{"type":"command","id":33000,"label":"Back","accel":"","enabled":true,"checked":false,"icon":""}],"path":[],"subRect":[0,0,0,0],"iconScope":"","darkMode":true}})";
+    remote->snapshot(menu_sid, kMenuSnap2, static_cast<uint32_t>(strlen(kMenuSnap2)));
+    CapturedPacket mpkt2 = {};
+    CHECK(tick_for_packet(remote, sink, now_ms, mpkt2));
+    CHECK(mpkt2.lease.surface == static_cast<uint32_t>(menu_sid));
+    CHECK(cap.rect_calls >= 1);
+    remote->retire(mpkt2.lease, 0);
+
+    remote->detach(menu_sid);
+    CHECK(remote->set_input_callbacks(nullptr) == 1);
   }
 
   // ---- 8. Wire v2 (`zan_gpu_v2` + level-7 `ZAN_REMOTE_WITH_REPORTS`) in fresh child process ----

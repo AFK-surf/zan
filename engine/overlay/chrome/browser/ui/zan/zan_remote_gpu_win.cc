@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/command_line.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
@@ -34,6 +35,8 @@
 #include "cc/trees/zan_frame_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_remote_ax_tree.h"
+#include "chrome/browser/ui/zan/zan_remote_backdrop_policy.h"
+#include "chrome/browser/ui/zan/zan_remote_backdrop_win.h"
 #include "chrome/browser/ui/zan/zan_remote_input_view_win.h"
 #include "chrome/browser/ui/zan/zan_remote_surface_win.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
@@ -161,6 +164,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   }
   RemoteHostWin() { set_check_active_duration(false); }
   ~RemoteHostWin() override {
+    backdrop_.Shutdown();
     gpu_data_observation_.Reset();
     DetachVsync();
   }
@@ -204,7 +208,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
         sizeof(ZanRemoteWinInputCallbacks), ZAN_REMOTE_WIN_INPUT_ABI_V1, this,
         &RemoteHostWin::OnSetCursor, &RemoteHostWin::OnSetIme,
         &RemoteHostWin::OnSetClipboard, nullptr, &RemoteHostWin::OnSetAxTree,
-        &RemoteHostWin::OnRequestDrag};
+        &RemoteHostWin::OnRequestDrag, &RemoteHostWin::OnSetBackdropRect,
+        &RemoteHostWin::OnSetBackdropOpacity};
     if (api->set_input_callbacks) api->set_input_callbacks(&kInputCallbacks);
     if (auto* gpu = content::GpuDataManager::GetInstance())
       gpu_data_observation_.Observe(gpu);
@@ -225,6 +230,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     webview_api_getter_ = has_webview_slot ? api->webview_api : nullptr;
     cc::SetZanFrameObserver(&RemoteHostWin::Submitted);
     api_ = api;
+    backdrop_fallback_sub_ = fallback_callbacks_.Add(base::BindRepeating(
+        &RemoteHostWin::ReleaseAllBackdrops, base::Unretained(this)));
     replies_.set_disconnect_handler(base::BindRepeating(&RemoteHostWin::Lost, base::Unretained(this)));
     LOG(INFO) << "[zan-remote-win] started: epoch=" << policy_.epoch()
               << " reports=" << reports_
@@ -288,10 +295,34 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     return true;
   }
   void SyncViewBounds(views::NativeViewHost* host, int32_t sid) {
-    if (auto it = input_views_.find(sid); it != input_views_.end() && it->second && host)
+    if (auto it = input_views_.find(sid); it != input_views_.end() && it->second && host) {
       it->second->SetBoundsRect(host->GetLocalBounds());
+    }
+    if (sid > 0 && host) {
+      SyncBackdrop(sid, host);
+    }
+  }
+  void SyncBackdrop(int32_t sid, views::NativeViewHost* host) {
+    if (sid <= 0) return;
+    if (!host || policy_.is_fallen_back()) {
+      backdrop_hosts_.erase(sid);
+      backdrop_.ReleaseSurface(sid);
+      return;
+    }
+    backdrop_hosts_[sid] = host;
+    if (!backdrop_.HasSurface(sid)) return;
+    views::Widget* widget = host->GetWidget();
+    HWND hwnd = widget ? views::HWNDForWidget(widget) : nullptr;
+    const double scale = ResolveSurfaceScale(sid, host, hwnd);
+    const bool software = backdrop_.HasActiveSides(sid) ? IsBackdropSoftwareRenderer() : false;
+    backdrop_.SyncSurface(sid, hwnd, scale, software);
+  }
+  void ClearBackdrop(int32_t sid) {
+    if (sid > 0) backdrop_.ClearSurface(sid);
   }
   void DetachView(int32_t sid) {
+    backdrop_hosts_.erase(sid);
+    backdrop_.ReleaseSurface(sid);
     if (auto it = input_views_.find(sid); it != input_views_.end()) {
       ZanRemoteInputViewWin* v = it->second;
       input_views_.erase(it);
@@ -495,6 +526,94 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       self->ax_tree_pending_sync_.insert(id);
     }
   }
+  views::NativeViewHost* FindBackdropHost(int32_t sid) const {
+    if (auto it = input_hosts_.find(sid); it != input_hosts_.end() && it->second) {
+      return it->second.get();
+    }
+    auto bit = backdrop_hosts_.find(sid);
+    return bit != backdrop_hosts_.end() ? bit->second.get() : nullptr;
+  }
+  bool IsBackdropSoftwareRenderer() const {
+    std::string angle;
+    if (const auto* cmd = base::CommandLine::ForCurrentProcess()) {
+      angle = cmd->GetSwitchValueASCII("use-angle");
+    }
+    auto* gpu = content::GpuDataManager::GetInstance();
+    const bool hw_accel = gpu && gpu->HardwareAccelerationEnabled();
+    const gpu::GPUInfo info =
+        channel_ ? channel_->gpu_info()
+                 : (gpu ? gpu->GetGPUInfo() : gpu::GPUInfo());
+    return IsWinRemoteBackdropSoftwareAdapter(
+        info.active_gpu().vendor_id, info.active_gpu().device_id,
+        info.UsesSwiftShader(), hw_accel, IsWinGpuCompositingDisabled(), angle);
+  }
+  void ReleaseAllBackdrops() {
+    backdrop_hosts_.clear();
+    backdrop_.ReleaseAll();
+  }
+  void SyncAllBackdrops() {
+    std::optional<bool> software;
+    for (const auto& [sid, host] : backdrop_hosts_) {
+      if (!backdrop_.HasSurface(sid)) continue;
+      views::Widget* widget = host ? host->GetWidget() : nullptr;
+      HWND hwnd = widget ? views::HWNDForWidget(widget) : nullptr;
+      const bool sw = backdrop_.HasActiveSides(sid)
+                          ? (software ? *software : *(software = IsBackdropSoftwareRenderer()))
+                          : false;
+      backdrop_.SyncSurface(sid, hwnd, ResolveSurfaceScale(sid, host.get(), hwnd), sw);
+    }
+  }
+  double ResolveSurfaceScale(int32_t sid,
+                             views::NativeViewHost* host,
+                             HWND hwnd) const {
+    if (auto it = surfaces_.find(sid);
+        it != surfaces_.end() && it->second.layer.device_scale_factor() > 0.0f) {
+      return it->second.layer.device_scale_factor();
+    }
+    if (host && host->GetWidget()) {
+      if (auto* compositor = host->GetWidget()->GetCompositor();
+          compositor && compositor->device_scale_factor() > 0.0f) {
+        return compositor->device_scale_factor();
+      }
+    }
+    if (hwnd && ::IsWindow(hwnd)) {
+      if (const UINT dpi = ::GetDpiForWindow(hwnd); dpi > 0) {
+        return static_cast<double>(dpi) / 96.0;
+      }
+    }
+    return 1.0;
+  }
+  static int OnSetBackdropRect(void* ctx,
+                               int id,
+                               int side,
+                               double x,
+                               double y,
+                               double w,
+                               double h,
+                               double radius) {
+    auto* self = static_cast<RemoteHostWin*>(ctx);
+    if (!self || self->is_fallen_back() || id <= 0) return 0;
+    views::NativeViewHost* host = self->FindBackdropHost(id);
+    views::Widget* widget = host ? host->GetWidget() : nullptr;
+    HWND hwnd = widget ? views::HWNDForWidget(widget) : nullptr;
+    if (w > 0.0 && h > 0.0 && host) {
+      gfx::Point origin;
+      views::View::ConvertPointToWidget(host, &origin);
+      x += origin.x();
+      y += origin.y();
+    }
+    const double scale = self->ResolveSurfaceScale(id, host, hwnd);
+    return self->backdrop_.SetBackdropRect(
+               id, hwnd, side, {x, y, w, h, radius}, scale,
+               self->IsBackdropSoftwareRenderer())
+               ? 1
+               : 0;
+  }
+  static int OnSetBackdropOpacity(void* ctx, int id, double opacity) {
+    auto* self = static_cast<RemoteHostWin*>(ctx);
+    if (!self || self->is_fallen_back() || id <= 0) return 0;
+    return self->backdrop_.SetBackdropOpacity(id, opacity) ? 1 : 0;
+  }
   static void OnRequestDrag(void* ctx, int id) {
     if (auto* v = static_cast<RemoteHostWin*>(ctx)->FindInputView(id)) v->RequestNativeDrag();
   }
@@ -517,7 +636,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     wake_immediate_ = true;
     Schedule(0);
   }
-  bool ConfigureSurface(SurfaceWin& s, views::NativeViewHost* host, int radius) {
+  bool ConfigureSurface(SurfaceWin& s,
+                        views::NativeViewHost* host,
+                        int radius) {
     if (!s.wake) s.wake = base::BindRepeating(&RemoteHostWin::Schedule, base::Unretained(this), 0);
     const bool unparking = host && s.parked;
     s.parked = false;
@@ -771,6 +892,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     }
     channel_ = std::move(channel);
     images_ = channel_->CreateClientSharedImageInterface();
+    backdrop_.InvalidateSupportCache();
+    SyncAllBackdrops();
     Schedule(0);
   }
   void OnGpuChannelLost() override {
@@ -790,6 +913,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   }
   void OnContextLost() override { Lost(); }
   void Lost() {
+    backdrop_.ReleaseAll();
     if (!policy_.is_fallen_back()) ApplyDecision(policy_.OnDeviceLost(NowMsInt()));
   }
   void ResetGpu() {
@@ -1201,6 +1325,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   std::map<int, SurfaceWin> surfaces_;
   std::map<int32_t, raw_ptr<ZanRemoteInputViewWin>> input_views_;
   std::map<int32_t, raw_ptr<views::NativeViewHost>> input_hosts_;
+  std::map<int32_t, raw_ptr<views::NativeViewHost>> backdrop_hosts_;
   std::map<int32_t, int> top_resize_passthrough_dip_;
   struct RemoteImeState {
     bool active = false;
@@ -1212,6 +1337,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   std::map<int32_t, RemoteAxTree> ax_trees_;
   std::unordered_set<int32_t> ax_tree_pending_sync_;
   std::map<int32_t, RemoteImeState> ime_states_;
+  ZanRemoteBackdropWin backdrop_;
   std::vector<Lease> skipped_;
   WinRemoteWinPolicy policy_;
   bool connecting_ = false, receipts_ = false, lazy_boost_css_ = false, omnibox_delta_ = false,
@@ -1224,6 +1350,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   raw_ptr<const ZanWebViewApi> webview_api_ = nullptr;
   bool webview_api_init_failed_ = false;
   base::RepeatingClosureList fallback_callbacks_;
+  base::CallbackListSubscription backdrop_fallback_sub_;
   base::ScopedObservation<content::GpuDataManager,
                           content::GpuDataManagerObserver>
       gpu_data_observation_{this};
@@ -1292,10 +1419,16 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
 }
 
 void PrepareRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost* host, int radius) {
-  if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) RemoteHostWin::Get().Prepare(id, host, radius);
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) {
+    RemoteHostWin::Get().SyncBackdrop(id, host);
+    RemoteHostWin::Get().Prepare(id, host, radius);
+  }
 }
 void SyncRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost* host, int radius) {
-  if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) RemoteHostWin::Get().Sync(id, host, radius);
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) {
+    RemoteHostWin::Get().SyncBackdrop(id, host);
+    RemoteHostWin::Get().Sync(id, host, radius);
+  }
 }
 
 void SyncRemoteSidebarLayer(ZanInvarLoader* owner,
@@ -1307,11 +1440,15 @@ void SyncRemoteSidebarLayer(ZanInvarLoader* owner,
     // Clip retained frames before a negative origin can cover web content.
     if (host && host->layer())
       host->layer()->SetMasksToBounds(true);
+    RemoteHostWin::Get().SyncBackdrop(id, host);
     RemoteHostWin::Get().Sync(id, host, radius, align_right);
   }
 }
 void ParkRemoteLayer(ZanInvarLoader* owner, int id) {
-  if (owner && owner == ZanInvarLoader::RemoteIfLoaded() && id > 0) RemoteHostWin::Get().Park(id);
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded() && id > 0) {
+    RemoteHostWin::Get().ClearBackdrop(id);
+    RemoteHostWin::Get().Park(id);
+  }
 }
 void WatchRemotePresentation(ZanInvarLoader* owner, int id, base::RepeatingClosure changed) {
   if (owner && owner == ZanInvarLoader::RemoteIfLoaded()) RemoteHostWin::Get().Watch(id, std::move(changed));
