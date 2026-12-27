@@ -1374,8 +1374,12 @@ ZanInvarLoader* ZanInvarLoader::RemoteIfLoaded() {
   return Remote()->is_loaded() && !RemoteHostWin::Get().is_fallen_back() ? Remote() : nullptr;
 }
 
+bool ZanInvarLoader::IsRemoteLoadAttempted() {
+  return Remote()->load_attempted();
+}
+
 bool IsWinRemoteLoadAttempted() {
-  return ZanInvarLoader::Remote()->load_attempted();
+  return ZanInvarLoader::IsRemoteLoadAttempted();
 }
 
 const ZanWebViewApi* GetWinRemoteWebViewApi() {
