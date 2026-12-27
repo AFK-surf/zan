@@ -1,0 +1,317 @@
+///| Deterministic unit tests for `SyncScheduler` adaptive debouncing, triggers, backoff, and banner contract.
+
+test "signed out, paused reauth, and offline never schedule sync" {
+  let s = SyncScheduler::new()
+  debug_assert(s.banner_kind() == SyncBannerKind::Hidden, "default banner hidden")
+  debug_assert(s.next_due_ms() is None, "signed out next_due_ms is None")
+  debug_assert(s.poll_due(100000L) is None, "signed out poll_due is None")
+  s.mark_structural_dirty(1000L)
+  debug_assert(s.next_due_ms() is None, "signed out ignores dirty")
+  debug_assert(s.on_visibility_change(false, 2000L) is None, "signed out no background flush")
+  debug_assert(s.on_visibility_change(true, 50000L) is None, "signed out no foreground resume")
+  debug_assert(s.on_other_devices_opened(60000L) is None, "signed out no other devices refresh")
+
+  // Offline while signed in suppresses scheduling while retaining dirty state.
+  s.on_session_activated(1000L)
+  debug_assert(s.next_due_ms() == Some(61000L), "foreground 60s poll armed on activation")
+  debug_assert(s.on_online_change(false, 2000L) is None, "going offline returns None")
+  s.mark_structural_dirty(3000L)
+  debug_assert(s.next_due_ms() is None, "offline next_due_ms is None")
+  debug_assert(s.poll_due(999999L) is None, "offline poll_due is None")
+
+  // PausedReauth suppresses all automatic scheduling until on_session_activated.
+  debug_assert(s.on_online_change(true, 4000L) == Some(SyncTriggerReason::NetworkReconnect), "online with last_success==0 triggers reconnect")
+  s.on_auth_expired()
+  debug_assert(s.banner_kind() == SyncBannerKind::NeedsReauth, "AuthExpired shows NeedsReauth")
+  debug_assert(s.banner_kind().message() != "", "NeedsReauth has recovery copy")
+  debug_assert(s.next_due_ms() is None, "PausedReauth next_due_ms is None")
+  s.mark_structural_dirty(5000L)
+  debug_assert(s.next_due_ms() is None, "PausedReauth ignores dirty")
+  debug_assert(s.on_visibility_change(true, 90000L) is None, "PausedReauth ignores foreground resume")
+  debug_assert(s.on_other_devices_opened(95000L) is None, "PausedReauth ignores other devices")
+
+  // Re-activating session resets PausedReauth and restores Hidden banner.
+  s.on_session_activated(100000L)
+  debug_assert(s.banner_kind() == SyncBannerKind::Hidden, "reauth clears NeedsReauth banner")
+  debug_assert(s.next_due_ms() == Some(160000L), "foreground poll restored after reauth")
+}
+
+test "3s structural and 20s browse debounce coalescing: structural pulls forward, browse never delays structural" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+
+  // Browse edit at t=2000 -> due at 22000 (20s).
+  s.mark_browse_dirty(2000L)
+  debug_assert(s.next_due_ms() == Some(22000L), "browse debounce 20s")
+  debug_assert(s.poll_due(21999L) is None, "not due 1ms before 20s")
+
+  // Structural edit at t=5000 -> pulls deadline forward to min(22000, 8000) = 8000 (3s).
+  s.mark_structural_dirty(5000L)
+  debug_assert(s.next_due_ms() == Some(8000L), "structural pulls 20s deadline forward to 3s")
+  debug_assert(s.poll_due(7999L) is None, "not due at 7999")
+  debug_assert(s.poll_due(8000L) == Some(SyncTriggerReason::StructuralDebounce), "due at 8000 as StructuralDebounce")
+
+  // Complete sync, then test reverse order: structural at t=10000 (due 13000), browse at t=11000 must NOT delay 13000.
+  s.on_sync_started(8000L)
+  s.on_sync_success(9000L)
+  s.mark_structural_dirty(10000L)
+  debug_assert(s.next_due_ms() == Some(13000L), "structural due at 13000")
+  s.mark_browse_dirty(11000L)
+  debug_assert(s.next_due_ms() == Some(13000L), "browse edit must not delay 3s structural deadline")
+  debug_assert(s.poll_due(13000L) == Some(SyncTriggerReason::StructuralDebounce), "fires at 13000")
+
+  // Pure browse edit fires as BrowseDebounce at +20s.
+  s.on_sync_started(13000L)
+  s.on_sync_success(14000L)
+  s.mark_browse_dirty(20000L)
+  debug_assert(s.next_due_ms() == Some(40000L), "pure browse due at 40000")
+  debug_assert(s.poll_due(40000L) == Some(SyncTriggerReason::BrowseDebounce), "fires BrowseDebounce at 40000")
+}
+
+test "background flush fires once for dirty edits and pauses 60s foreground poll while backgrounded" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+  s.on_sync_success(2000L)
+
+  // Dirty browse edit pending (would normally wait 20s until 25000).
+  s.mark_browse_dirty(5000L)
+  debug_assert(s.next_due_ms() == Some(25000L), "browse pending at 25000")
+
+  // Going to background flushes immediately.
+  debug_assert(s.on_visibility_change(false, 6000L) == Some(SyncTriggerReason::BackgroundFlush), "background flush triggered")
+  debug_assert(s.next_due_ms() == Some(6000L), "flush due immediately")
+  debug_assert(s.poll_due(6000L) == Some(SyncTriggerReason::BackgroundFlush), "poll_due returns BackgroundFlush")
+
+  // After background flush completes, 60s foreground poll is paused in background.
+  s.on_sync_started(6000L)
+  s.on_sync_success(6500L)
+  debug_assert(s.next_due_ms() is None, "no 60s poll while backgrounded")
+  debug_assert(s.poll_due(200000L) is None, "still idle in background after 200s")
+
+  // Going to background without dirty edits does not trigger flush.
+  debug_assert(s.on_visibility_change(true, 20000L) is None, "foreground within 30s not stale")
+  debug_assert(s.on_visibility_change(false, 21000L) is None, "clean background transition no flush")
+  debug_assert(s.next_due_ms() is None, "clean background idle")
+}
+
+test "foreground resume (>30s), network reconnect (>30s), other devices (>15s), and foreground 60s poll" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+  s.on_sync_success(10000L)
+
+  // Foreground resume <= 30s does not trigger; > 30s triggers ForegroundResume.
+  debug_assert(s.on_visibility_change(false, 15000L) is None, "clean bg")
+  debug_assert(s.on_visibility_change(true, 40000L) is None, "exact 30s (40000 - 10000) not stale")
+  debug_assert(s.on_visibility_change(false, 40000L) is None, "clean bg 2")
+  debug_assert(s.on_visibility_change(true, 40001L) == Some(SyncTriggerReason::ForegroundResume), ">30s triggers ForegroundResume")
+  s.on_sync_started(40001L)
+  s.on_sync_success(41000L)
+
+  // Network reconnect <= 30s does not trigger; > 30s triggers NetworkReconnect.
+  debug_assert(s.on_online_change(false, 50000L) is None, "offline")
+  debug_assert(s.on_online_change(true, 71000L) is None, "exact 30s after 41000 not stale")
+  debug_assert(s.on_online_change(false, 71000L) is None, "offline 2")
+  debug_assert(s.on_online_change(true, 71001L) == Some(SyncTriggerReason::NetworkReconnect), ">30s triggers NetworkReconnect")
+  s.on_sync_started(71001L)
+  s.on_sync_success(72000L)
+
+  // Other devices <= 15s does not trigger; > 15s triggers OtherDevicesOpened.
+  debug_assert(s.on_other_devices_opened(87000L) is None, "exact 15s after 72000 not stale")
+  debug_assert(s.on_other_devices_opened(87001L) == Some(SyncTriggerReason::OtherDevicesOpened), ">15s triggers OtherDevicesOpened")
+  s.on_sync_started(87001L)
+  s.on_sync_success(88000L)
+
+  // Foreground 60s lightweight poll.
+  debug_assert(s.next_due_ms() == Some(148000L), "next foreground poll at 88000 + 60000")
+  debug_assert(s.poll_due(147999L) is None, "not due at 147999")
+  debug_assert(s.poll_due(148000L) == Some(SyncTriggerReason::ForegroundPoll), "ForegroundPoll at 148000")
+}
+
+test "exponential backoff 30s -> 120s -> 600s, silent first failure vs banner on >= 2 consecutive failures, and reset on success" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+
+  // Failure #1: 30s backoff, banner remains Hidden!
+  s.on_sync_failure(2000L)
+  debug_assert(s.consecutive_failures() == 1, "1 failure")
+  debug_assert(s.banner_kind() == SyncBannerKind::Hidden, "1st transient failure stays Hidden")
+  debug_assert(s.backoff_until_ms() == Some(32000L), "1st backoff 30s")
+  debug_assert(s.next_due_ms() == Some(32000L), "next due is backoff 32000")
+  // Cooldown suppresses premature foreground resume / reconnect / other devices.
+  debug_assert(s.on_visibility_change(false, 9000L) is None, "cooldown bg")
+  debug_assert(s.on_visibility_change(true, 10000L) is None, "cooldown blocks foreground resume")
+  debug_assert(s.on_other_devices_opened(20000L) is None, "cooldown blocks other devices")
+  debug_assert(s.poll_due(31999L) is None, "not due before backoff ends")
+  debug_assert(s.poll_due(32000L) == Some(SyncTriggerReason::BackoffRetry), "BackoffRetry at 32000")
+
+  // Failure #2: 120s backoff, banner becomes ConsecutiveFailures(2).
+  s.on_sync_started(32000L)
+  s.on_sync_failure(33000L)
+  debug_assert(s.consecutive_failures() == 2, "2 failures")
+  debug_assert(s.banner_kind() == SyncBannerKind::ConsecutiveFailures(2), "2nd failure shows banner")
+  debug_assert(s.backoff_until_ms() == Some(153000L), "2nd backoff 120s")
+  debug_assert(s.next_due_ms() == Some(153000L), "60s foreground poll does not bypass 120s backoff")
+  debug_assert(s.poll_due(152999L) is None, "still in 120s backoff")
+  debug_assert(s.poll_due(153000L) == Some(SyncTriggerReason::BackoffRetry), "BackoffRetry at 153000")
+
+  // Failure #3 & #4: capped at 600s.
+  s.on_sync_started(153000L)
+  s.on_sync_failure(154000L)
+  debug_assert(s.banner_kind() == SyncBannerKind::ConsecutiveFailures(3), "3rd failure banner")
+  debug_assert(s.backoff_until_ms() == Some(754000L), "3rd backoff 600s")
+  s.on_sync_started(754000L)
+  s.on_sync_failure(755000L)
+  debug_assert(s.banner_kind() == SyncBannerKind::ConsecutiveFailures(4), "4th failure banner")
+  debug_assert(s.backoff_until_ms() == Some(1355000L), "4th backoff capped at 600s")
+
+  // Success resets failure counter, backoff, and restores Hidden banner.
+  s.on_sync_started(1355000L)
+  s.on_sync_success(1356000L)
+  debug_assert(s.consecutive_failures() == 0, "failures cleared on success")
+  debug_assert(s.backoff_until_ms() is None, "backoff cleared on success")
+  debug_assert(s.banner_kind() == SyncBannerKind::Hidden, "banner hidden after recovery")
+  debug_assert(s.last_success_ms() == 1356000L, "last_success_ms updated")
+}
+
+test "in-flight deduplication queues dirty_while_in_flight for follow-up, and sign_out clears everything" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+  debug_assert(s.is_in_flight(), "in_flight true")
+  debug_assert(s.next_due_ms() is None, "in_flight suppresses next_due_ms")
+  debug_assert(s.poll_due(999999L) is None, "in_flight suppresses poll_due")
+  debug_assert(s.on_other_devices_opened(50000L) is None, "in_flight deduplicates other_devices")
+
+  // Dirty browse + structural edits while in-flight are coalesced and scheduled once sync completes.
+  s.mark_browse_dirty(2000L)
+  s.mark_structural_dirty(2500L)
+  debug_assert(s.next_due_ms() is None, "still in_flight")
+  s.on_sync_success(3000L)
+  debug_assert(!s.is_in_flight(), "in_flight cleared")
+  debug_assert(s.next_due_ms() == Some(5500L), "dirty_while_in_flight promoted with 3s structural deadline")
+  debug_assert(s.poll_due(5500L) == Some(SyncTriggerReason::StructuralDebounce), "follow-up fires as StructuralDebounce")
+
+  // Sign out clears dirty, failures, backoff, in-flight, and banner.
+  s.on_sync_started(5500L)
+  s.on_sync_failure(6000L)
+  s.on_sync_started(36000L)
+  s.on_sync_failure(37000L)
+  s.mark_structural_dirty(38000L)
+  debug_assert(s.banner_kind() == SyncBannerKind::ConsecutiveFailures(2), "banner shown before sign_out")
+  s.sign_out()
+  debug_assert(!s.is_signed_in() && !s.is_in_flight() && !s.has_dirty(), "sign_out cleared state")
+  debug_assert(s.consecutive_failures() == 0 && s.backoff_until_ms() is None, "sign_out cleared failures and backoff")
+  debug_assert(s.banner_kind() == SyncBannerKind::Hidden, "sign_out hides banner")
+  debug_assert(s.next_due_ms() is None, "sign_out stops scheduling")
+}
+
+test "failed background flush retains dirty_kind and retries after backoff" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+  s.on_sync_success(2000L)
+
+  // Dirty edit pending -> background flush starts -> fails.
+  s.mark_browse_dirty(5000L)
+  debug_assert(s.on_visibility_change(false, 6000L) == Some(SyncTriggerReason::BackgroundFlush), "bg flush triggered")
+  s.on_sync_started(6000L)
+  debug_assert(s.has_dirty(), "in_flight_dirty preserved while flushing")
+  s.on_sync_failure(7000L)
+  debug_assert(s.has_dirty(), "dirty_kind restored after failed background flush")
+  debug_assert(s.next_due_ms() == Some(37000L), "failed background flush schedules 30s backoff retry")
+  debug_assert(s.poll_due(36999L) is None, "blocked before 30s backoff")
+  debug_assert(s.poll_due(37000L) == Some(SyncTriggerReason::BackoffRetry), "retries in background at 37000")
+
+  // Once retry succeeds, background becomes idle (no 60s poll).
+  s.on_sync_started(37000L)
+  s.on_sync_success(38000L)
+  debug_assert(!s.has_dirty(), "dirty cleared after successful retry")
+  debug_assert(s.next_due_ms() is None, "idle in background after recovery")
+}
+
+test "backgrounding clears pending foreground pull, and in-flight dirty edit schedules immediate BackgroundFlush on completion" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+  s.on_sync_success(2000L)
+
+  // Pending OtherDevicesOpened pull (not yet dispatched) must be cleared when going to background cleanly.
+  debug_assert(s.on_other_devices_opened(20000L) == Some(SyncTriggerReason::OtherDevicesOpened), "other devices pull armed")
+  debug_assert(s.on_visibility_change(false, 20500L) is None, "backgrounding without dirty does not flush")
+  debug_assert(s.next_due_ms() is None, "pending foreground pull cleared on background")
+  debug_assert(s.poll_due(20500L) is None, "no foreground pull fires in background")
+
+  // Return to foreground, start sync, edit while in-flight, go to background before sync completes -> on_sync_success immediately schedules BackgroundFlush!
+  debug_assert(s.on_visibility_change(true, 40000L) == Some(SyncTriggerReason::ForegroundResume), "fg resume")
+  s.on_sync_started(40000L)
+  s.mark_browse_dirty(41000L)
+  debug_assert(s.on_visibility_change(false, 41500L) is None, "in-flight defers flush")
+  s.on_sync_success(42000L)
+  debug_assert(s.next_due_ms() == Some(42000L), "in-flight dirty promoted to immediate BackgroundFlush")
+  debug_assert(s.poll_due(42000L) == Some(SyncTriggerReason::BackgroundFlush), "fires BackgroundFlush immediately")
+}
+
+test "signed out and PausedReauth ignore direct on_sync_success and on_sync_failure calls" {
+  let s = SyncScheduler::new()
+  s.on_sync_success(5000L)
+  s.on_sync_failure(6000L)
+  s.on_sync_failure(7000L, auth_expired=true)
+  debug_assert(s.last_success_ms() == 0L, "signed out ignores on_sync_success")
+  debug_assert(s.consecutive_failures() == 0 && s.backoff_until_ms() is None, "signed out ignores on_sync_failure")
+  debug_assert(s.banner_kind() == SyncBannerKind::Hidden && !s.is_paused_reauth(), "signed out ignores auth_expired")
+
+  s.on_session_activated(10000L)
+  s.on_auth_expired()
+  debug_assert(s.banner_kind() == SyncBannerKind::NeedsReauth, "PausedReauth active")
+  s.on_sync_success(11000L)
+  s.on_sync_failure(12000L)
+  debug_assert(s.last_success_ms() == 0L, "PausedReauth ignores on_sync_success")
+  debug_assert(s.consecutive_failures() == 0 && s.backoff_until_ms() is None, "PausedReauth ignores on_sync_failure")
+  debug_assert(s.banner_kind() == SyncBannerKind::NeedsReauth, "PausedReauth banner preserved")
+}
+
+test "duplicate visibility and online notifications are idempotent no-ops" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+  s.on_sync_success(2000L)
+
+  // Already foreground & online: duplicate true notifications after >30s must return None.
+  debug_assert(s.on_visibility_change(true, 35000L) is None, "duplicate foreground true is no-op")
+  debug_assert(s.on_online_change(true, 35000L) is None, "duplicate online true is no-op")
+  debug_assert(s.next_due_ms() == Some(62000L), "60s poll unchanged by duplicate notifications")
+
+  // Duplicate false notifications are also no-ops (do not spuriously re-trigger BackgroundFlush).
+  debug_assert(s.on_visibility_change(false, 36000L) is None, "clean bg")
+  s.mark_browse_dirty(37000L)
+  debug_assert(s.on_visibility_change(false, 38000L) is None, "duplicate background false is no-op")
+  debug_assert(s.on_online_change(false, 39000L) is None, "go offline")
+  debug_assert(s.on_online_change(false, 40000L) is None, "duplicate offline false is no-op")
+}
+
+test "concurrent on_sync_started absorbs dirty_while_in_flight, and keep_in_flight success resets failures" {
+  let s = SyncScheduler::new()
+  s.on_session_activated(1000L)
+  s.on_sync_started(1000L)
+  s.on_sync_failure(2000L)
+  debug_assert(s.consecutive_failures() == 1, "failure #1")
+
+  // seq2 starts at 32000, dirty edit arrives at 33000, concurrent manual seq3 starts at 34000 (absorbing dirty_while_in_flight).
+  s.on_sync_started(32000L)
+  s.mark_structural_dirty(33000L)
+  s.on_sync_started(34000L)
+
+  // seq2 succeeds while seq3 is still in-flight: failures & backoff reset, in_flight stays true.
+  s.on_sync_success(35000L, keep_in_flight=true)
+  debug_assert(s.is_in_flight(), "keep_in_flight preserves in_flight")
+  debug_assert(s.consecutive_failures() == 0 && s.backoff_until_ms() is None, "intermediate success clears failures & backoff")
+  debug_assert(s.last_success_ms() == 35000L, "intermediate success records last_success_ms")
+
+  // seq3 succeeds -> zero follow-up dirty left because seq3 snapshot already covered 33000L edit!
+  s.on_sync_success(36000L)
+  debug_assert(!s.is_in_flight() && !s.has_dirty(), "seq3 completion leaves zero extra dirty")
+  debug_assert(s.next_due_ms() == Some(96000L), "next due is 60s foreground poll, no extra sync")
+}
