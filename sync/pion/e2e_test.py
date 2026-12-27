@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import socketserver
 import subprocess
 import tempfile
@@ -928,6 +929,179 @@ def run_all_tests(bin_path):
             assert not os.path.exists(os.path.join(pdir(dir_b), "outbox.json")), "A's outbox must be parked when B logs in after delete-remote"
             assert len(glob.glob(os.path.join(pdir(dir_b), "outbox.parked.*.json"))) == 1
             print("[PASS] 7. Dual-profile/outbox parking, 0-DELETE guard, pending recovery, delete-remote + same/other re-login")
+
+            # 8) consecutive_failures lifecycle (increment, backoff/status/offline preservation, paused_reauth,
+            #    reset on sync/login/delete-remote) + redacted rolling sync.log + rotation + zero PII/secret leak
+            dir_f = os.path.join(tmp, "failures_and_log")
+            kr_f = os.path.join(tmp, "kr_f")
+            with state.lock:
+                state.about_email = "lin@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_f, kr_f)
+            assert rc == 0, err
+            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 0
+            assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 0
+
+            # 1st failure (corrupt inbox.json) -> consecutive_failures == 1
+            open(os.path.join(pdir(dir_f), "inbox.json"), "w").write("{}")
+            r = run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env)
+            assert r.returncode != 0
+            assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 1
+            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 1
+
+            # Read-only status preserves consecutive_failures == 1 and does NOT append to sync.log
+            log_f = os.path.join(pdir(dir_f), "sync.log")
+            log_before_status = open(log_f, "r", encoding="utf-8").read()
+            st_ro = run_cli(bin_path, ["status", "--data-dir", dir_f])
+            assert st_ro.returncode == 0 and json.loads(st_ro.stdout)["consecutive_failures"] == 1
+            assert open(log_f, "r", encoding="utf-8").read() == log_before_status, "read-only status must not write sync.log"
+
+            # Offline connect failure (closed loopback port -> fetch::ErrorKind::Connect) must NOT increment consecutive_failures
+            os.remove(os.path.join(pdir(dir_f), "inbox.json"))
+            closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed_sock.bind(("127.0.0.1", 0))
+            closed_port = closed_sock.getsockname()[1]
+            closed_sock.close()
+            r_off = run_cli(
+                bin_path,
+                [
+                    "sync", "--once",
+                    "--token-url", f"http://127.0.0.1:{closed_port}/oauth2/token",
+                    "--api-base", f"http://127.0.0.1:{closed_port}/drive/v3",
+                    "--upload-base", f"http://127.0.0.1:{closed_port}/upload/drive/v3",
+                    "--data-dir", dir_f, "--keyring-file", kr_f,
+                ],
+                env=sync_env,
+            )
+            assert r_off.returncode != 0
+            assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 1, "offline must not increment consecutive_failures"
+            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 1
+            assert "outcome=offline" in open(log_f, "r", encoding="utf-8").read(), "offline must log outcome=offline"
+
+            # Backoff window early-exit preserves consecutive_failures == 1
+            st_f_doc = json.load(open(os.path.join(pdir(dir_f), "state.json")))
+            st_f_doc["next_retry_ms"] = 4102444800000
+            json.dump(st_f_doc, open(os.path.join(pdir(dir_f), "state.json"), "w"))
+            assert run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env).returncode != 0
+            assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 1
+            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 1
+            st_f_doc["next_retry_ms"] = 0
+            json.dump(st_f_doc, open(os.path.join(pdir(dir_f), "state.json"), "w"))
+
+            # 2nd failure -> consecutive_failures == 2
+            open(os.path.join(pdir(dir_f), "inbox.json"), "w").write("{}")
+            assert run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env).returncode != 0
+            assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 2
+            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 2
+            os.remove(os.path.join(pdir(dir_f), "inbox.json"))
+
+            # 401 PausedReauth preserves state == paused_reauth and consecutive_failures == 2,
+            # and emits EXACTLY ONE diagnostic log line with real HTTP status code and final failures count
+            lines_before_401 = len(open(log_f, "r", encoding="utf-8").read().splitlines())
+            with state.lock:
+                state.force_401 = True
+            assert run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env).returncode != 0
+            with state.lock:
+                state.force_401 = False
+            su_reauth = json.load(open(os.path.join(pdir(dir_f), "status.json")))
+            assert su_reauth["state"] == "paused_reauth" and su_reauth["consecutive_failures"] == 2, su_reauth
+            reauth_new_lines = open(log_f, "r", encoding="utf-8").read().splitlines()[lines_before_401:]
+            assert len(reauth_new_lines) == 1, f"refresh/401 failure must log exactly 1 line, got: {reauth_new_lines}"
+            assert "outcome=reauth http=401" in reauth_new_lines[0] and "failures=2" in reauth_new_lines[0], reauth_new_lines
+
+            # Legacy inbox.json with LWW entry missing updated_at_ms still loads & self-heals on next sync
+            legacy_inbox = {
+                "updated_at_ms": 1,
+                "synced_scopes": ["spaces"],
+                "other_devices": [],
+                "history_visits": [],
+                "history_deletes": [],
+                "spaces": {"updated_at_ms": 1, "spaces": [{"id": "sp-legacy", "name": "Legacy"}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "bookmarks": {"updated_at_ms": 1, "bookmarks": []},
+                "extensions": {"updated_at_ms": 1, "extensions": []},
+            }
+            json.dump(legacy_inbox, open(os.path.join(pdir(dir_f), "inbox.json"), "w"))
+
+            # Successful sync resets consecutive_failures -> 0
+            r_ok = run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env)
+            assert r_ok.returncode == 0, r_ok.stderr
+            assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 0
+            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 0
+
+            # Rotation blocked when sync.log.1 is a directory: must not append and must preserve sync.log bytes
+            filler_line = "1700000000000 cmd=sync stage=done outcome=ok http=200 count=1 dur_ms=1 failures=0\n"
+            oversized_body = filler_line * ((256 * 1024 // len(filler_line)) + 5)
+            with open(log_f, "w", encoding="utf-8") as lf:
+                lf.write(oversized_body)
+            if os.name != "nt":
+                os.chmod(log_f, 0o600)
+            log_bak = log_f + ".1"
+            os.mkdir(log_bak)
+            r_dir_bak = run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env)
+            assert r_dir_bak.returncode == 0, r_dir_bak.stderr
+            assert os.path.isdir(log_bak), "sync.log.1 directory must not be removed"
+            assert open(log_f, "r", encoding="utf-8").read() == oversized_body, "sync.log bytes must remain unchanged when rotation fails"
+            os.rmdir(log_bak)
+
+            # Rotation test: pre-fill sync.log past 256 KiB -> next sync rotates to sync.log.1 and bounds sync.log
+            assert os.path.getsize(log_f) > 256 * 1024
+            r_rot = run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env)
+            assert r_rot.returncode == 0, r_rot.stderr
+            assert os.path.exists(log_bak), "sync.log.1 must be created on rotation"
+            assert 0 < os.path.getsize(log_f) < 256 * 1024, "active sync.log must stay bounded after rotation"
+            if os.name != "nt":
+                assert (os.stat(log_f).st_mode & 0o777) == 0o600, f"expected 0600 mode on sync.log, got {oct(os.stat(log_f).st_mode & 0o777)}"
+
+                # Loose-permission sync.log (0644) must be skipped without appending
+                os.chmod(log_f, 0o644)
+                loose_before = open(log_f, "r", encoding="utf-8").read()
+                r_loose = run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env)
+                assert r_loose.returncode == 0, r_loose.stderr
+                assert open(log_f, "r", encoding="utf-8").read() == loose_before, "loose 0644 sync.log must be skipped"
+                os.chmod(log_f, 0o600)
+
+                # Non-regular sync.log (FIFO without reader) must NEVER block or fail sync
+                fifo_dir = os.path.join(tmp, "fifo_log")
+                kr_fifo = os.path.join(tmp, "kr_fifo")
+                os.makedirs(pdir(fifo_dir), exist_ok=True)
+                fifo_log = os.path.join(pdir(fifo_dir), "sync.log")
+                os.mkfifo(fifo_log)
+                r_fifo = run_cli(bin_path, common_sync + ["--data-dir", fifo_dir, "--keyring-file", kr_fifo], env=sync_env, timeout=10)
+                assert r_fifo.returncode == 0, f"FIFO sync.log must not hang or fail sync: {r_fifo.stderr}"
+                os.remove(fifo_log)
+
+                # save_state_file failure on logout (read-only profile dir with consecutive_failures > 0) must exit non-zero
+                dir_ro_fail = os.path.join(tmp, "ro_state_fail")
+                kr_ro_fail = os.path.join(tmp, "kr_ro_fail")
+                rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_ro_fail, kr_ro_fail)
+                assert rc == 0, err
+                st_ro_doc = json.load(open(os.path.join(pdir(dir_ro_fail), "state.json")))
+                st_ro_doc["consecutive_failures"] = 2
+                json.dump(st_ro_doc, open(os.path.join(pdir(dir_ro_fail), "state.json"), "w"))
+                os.chmod(pdir(dir_ro_fail), 0o500)
+                try:
+                    r_lo_fail = run_cli(bin_path, ["logout", "--data-dir", dir_ro_fail, "--keyring-file", kr_ro_fail])
+                    assert r_lo_fail.returncode != 0, "logout must fail non-zero when save_state_file fails"
+                finally:
+                    os.chmod(pdir(dir_ro_fail), 0o700)
+
+            # Validate structured format & zero secret/PII/URL/title leakage across EVERY sync.log* produced in tmp
+            log_line_re = re.compile(
+                r"^\d+ cmd=[a-z0-9_-]+ stage=[a-z0-9_-]+ outcome=(ok|reauth|rate_limited|offline|error|skipped) http=\d+ count=\d+ dur_ms=\d+ failures=\d+$"
+            )
+            forbidden_in_logs = (
+                "access_token", "refresh_token", "client_secret", "id_token", "test-client-secret",
+                "acc_", "ref_", "lin@example.com", "other@example.com", "http://", "https://",
+                "A_PRIVATE_MARKER", "PENDING_PARK_MARKER", "Work-A", "Work-B", "CorrectedSwap",
+            )
+            log_files = glob.glob(os.path.join(tmp, "**", "sync.log*"), recursive=True)
+            assert len(log_files) >= 3, f"expected sync.log files to be produced, found {log_files}"
+            for lp in log_files:
+                content = open(lp, "r", encoding="utf-8").read()
+                for bad_tok in forbidden_in_logs:
+                    assert bad_tok not in content, f"Forbidden secret/PII {bad_tok!r} leaked into {lp}"
+                for ln in content.splitlines():
+                    assert log_line_re.match(ln), f"Malformed diagnostic log line in {lp}: {ln!r}"
+            print("[PASS] 8. consecutive_failures lifecycle, offline skip, rolling sync.log rotation (0600), and zero secret/PII leak")
 
     finally:
         server.shutdown()

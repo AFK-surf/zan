@@ -12,7 +12,10 @@ fn run_status(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     Some(raw) => zan_sync_core::parse_status(raw)?
     None => {
       let st_doc = load_or_init_state(w, cfg, false)?
-      zan_sync_core::default_sync_status(st_doc.device_id)
+      zan_sync_core::SyncStatus::{
+        ..zan_sync_core::default_sync_status(st_doc.device_id),
+        consecutive_failures: st_doc.consecutive_failures,
+      }
     }
   }
   Ok(zan_sync_core::stringify_status(st) + "\n")

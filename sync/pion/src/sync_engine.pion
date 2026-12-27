@@ -4,6 +4,7 @@ import "crypto"
 import "dal"
 import "json"
 import "os"
+import "proc"
 import "rand"
 import "seep_webdav"
 import "zan_sync_core"
@@ -11,17 +12,29 @@ import "zan_sync_core"
 struct SyncSession {
   w : World
   cfg : SyncCliConfig
+  cmd : String
+  start_mono_ms : Int64
   mut tokens : zan_sync_core::OAuthTokens
   mut refreshed_once : Bool
   retry : dal::RetryPolicy
 }
 
 enum DriveCallErr {
-  Reauth(String)
-  RateLimited(Int64, String)
+  Reauth(Int, String)
+  RateLimited(Int64, Int, String)
+  Offline(String)
   NotFound(String)
   InvalidRange(String)
+  HttpError(Int, String)
   Other(String)
+}
+
+fn refresh_err_to_drive(err : RefreshTokenErr) -> DriveCallErr {
+  match err {
+    RefreshTokenErr::Reauth(code, m) => DriveCallErr::Reauth(code, m)
+    RefreshTokenErr::Offline(m) => DriveCallErr::Offline(m)
+    RefreshTokenErr::Other(code, m) => DriveCallErr::HttpError(code, m)
+  }
 }
 
 fn gdrive_cfg(s : SyncSession) -> dal::GdriveConfig {
@@ -74,19 +87,20 @@ fn call_drive[T](
     }
     let res = match execute_dal_request(s.w, spec) {
       Ok(r) => parse(r)
-      Err(e) => Err(e)
+      Err(DalRequestErr::Offline(msg)) => return Err(DriveCallErr::Offline(msg))
+      Err(DalRequestErr::Dal(e)) => Err(e)
     }
     match res {
       Ok(v) => return Ok(v)
       Err(dal::DalError::AuthFailed(401, msg)) => {
         if !s.refreshed_once {
           s.refreshed_once = true
-          match refresh_access_token(s.w, s.cfg, s.tokens) {
+          match refresh_access_token(s.w, s.cfg, s.tokens, cmd=s.cmd) {
             Ok(nt) => { s.tokens = nt; continue }
-            Err((reauth, reason)) => return Err(if reauth { DriveCallErr::Reauth(reason) } else { DriveCallErr::Other(reason) })
+            Err(re) => return Err(refresh_err_to_drive(re))
           }
         }
-        return Err(DriveCallErr::Reauth(msg))
+        return Err(DriveCallErr::Reauth(401, msg))
       }
       Err(e) =>
       match s.retry.next_delay_ms(attempt, e) {
@@ -96,8 +110,8 @@ fn call_drive[T](
         }
         None =>
         match e {
-          dal::DalError::RateLimited(_, ra, msg) => return Err(DriveCallErr::RateLimited(clock_now_ms(s.w) + ra.unwrap_or(60000L), msg))
-          dal::DalError::ServerError(_, ra, msg) => return Err(DriveCallErr::RateLimited(clock_now_ms(s.w) + ra.unwrap_or(60000L), msg))
+          dal::DalError::RateLimited(code, ra, msg) => return Err(DriveCallErr::RateLimited(clock_now_ms(s.w) + ra.unwrap_or(60000L), code, msg))
+          dal::DalError::ServerError(code, ra, msg) => return Err(DriveCallErr::RateLimited(clock_now_ms(s.w) + ra.unwrap_or(60000L), code, msg))
           dal::DalError::NotFound(msg) => return Err(DriveCallErr::NotFound(msg))
           dal::DalError::InvalidRange(msg) => return Err(DriveCallErr::InvalidRange(msg))
           _ => return Err(DriveCallErr::Other(e.to_string()))
@@ -287,30 +301,80 @@ fn read_existing_append_target(
   }
 }
 
-fn fail_drive(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc, email : Option[String], err : DriveCallErr) -> String {
+fn persist_error_failure(
+  w : World,
+  cfg : SyncCliConfig,
+  st : zan_sync_core::SyncStateDoc,
+  email : Option[String],
+  msg : String,
+  cmd : String,
+  stage : String,
+  http_code : Int,
+  dur : Int64,
+) -> String {
+  let next_f = zan_sync_core::next_consecutive_failures(st.consecutive_failures)
+  let next_st = zan_sync_core::SyncStateDoc::{ ..st, consecutive_failures: next_f }
+  let (saved_st, out_msg) = match save_state_file(w, cfg, next_st) {
+    Ok(_) => (next_st, msg)
+    Err(se) => (st, msg + "; failed to save state.json: " + se)
+  }
+  let _ = write_status(w, cfg, saved_st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), email, 0L)
+  log_sync_event(w, cfg, cmd, stage, DiagOutcome::Error, http=http_code, dur_ms=dur, failures=saved_st.consecutive_failures)
+  out_msg
+}
+
+fn fail_drive(
+  w : World,
+  cfg : SyncCliConfig,
+  st : zan_sync_core::SyncStateDoc,
+  email : Option[String],
+  err : DriveCallErr,
+  cmd : String = "sync",
+  stage : String = "drive",
+  start_mono_ms : Int64 = 0L,
+) -> String {
+  let dur = if start_mono_ms > 0L { elapsed_dur_ms(w, start_mono_ms) } else { 0L }
   match err {
-    DriveCallErr::Reauth(m) => {
+    DriveCallErr::Reauth(http_code, m) => {
       let _ = write_status(w, cfg, st, zan_sync_core::SyncState::PausedReauth, zan_sync_core::status_message_paused_reauth(), email, 0L)
+      log_sync_event(w, cfg, cmd, stage, DiagOutcome::Reauth, http=http_code, dur_ms=dur, failures=st.consecutive_failures)
       m
     }
-    DriveCallErr::RateLimited(nx, m) => {
-      let out_msg = match save_state_file(w, cfg, zan_sync_core::SyncStateDoc::{ ..st, next_retry_ms: nx }) {
-        Ok(_) => m
-        Err(se) => m + "; failed to save retry window: " + se
+    DriveCallErr::RateLimited(nx, http_code, m) => {
+      let next_f = zan_sync_core::next_consecutive_failures(st.consecutive_failures)
+      let next_st = zan_sync_core::SyncStateDoc::{ ..st, next_retry_ms: nx, consecutive_failures: next_f }
+      let (saved_st, out_msg) = match save_state_file(w, cfg, next_st) {
+        Ok(_) => (next_st, m)
+        Err(se) => (st, m + "; failed to save retry window: " + se)
       }
-      let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_rate_limited(), email, nx)
+      let _ = write_status(w, cfg, saved_st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_rate_limited(), email, saved_st.next_retry_ms)
+      log_sync_event(w, cfg, cmd, stage, DiagOutcome::RateLimited, http=http_code, dur_ms=dur, failures=saved_st.consecutive_failures)
       out_msg
     }
-    DriveCallErr::Other(m) | DriveCallErr::NotFound(m) | DriveCallErr::InvalidRange(m) => {
+    DriveCallErr::Offline(m) => {
       let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), email, 0L)
+      log_sync_event(w, cfg, cmd, stage, DiagOutcome::Offline, http=0, dur_ms=dur, failures=st.consecutive_failures)
       m
     }
+    DriveCallErr::NotFound(m) => persist_error_failure(w, cfg, st, email, m, cmd, stage, 404, dur)
+    DriveCallErr::InvalidRange(m) => persist_error_failure(w, cfg, st, email, m, cmd, stage, 416, dur)
+    DriveCallErr::HttpError(http_code, m) => persist_error_failure(w, cfg, st, email, m, cmd, stage, http_code, dur)
+    DriveCallErr::Other(m) => persist_error_failure(w, cfg, st, email, m, cmd, stage, 0, dur)
   }
 }
 
-fn fail_local(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc, email : Option[String], msg : String) -> String {
-  let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), email, 0L)
-  msg
+fn fail_local(
+  w : World,
+  cfg : SyncCliConfig,
+  st : zan_sync_core::SyncStateDoc,
+  email : Option[String],
+  msg : String,
+  cmd : String = "sync",
+  stage : String = "local",
+  start_mono_ms : Int64 = 0L,
+) -> String {
+  let dur = if start_mono_ms > 0L { elapsed_dur_ms(w, start_mono_ms) } else { 0L }
+  persist_error_failure(w, cfg, st, email, msg, cmd, stage, 0, dur)
 }
 
 fn group_by_path(items : Array[(String, dal::GdrivePathEntry)]) -> Map[String, Array[dal::GdrivePathEntry]] {
@@ -559,33 +623,33 @@ fn verify_account_binding(
   inbox_exists : Bool,
 ) -> Result[zan_sync_core::SyncStateDoc, String] {
   if sess.tokens.account_email.is_none() {
-    let em = try_drive(sess, st, fetch_about_email_via_drive(sess))?
+    let em = try_drive(sess, st, fetch_about_email_via_drive(sess), stage="account_bind")?
     sess.tokens = zan_sync_core::OAuthTokens::{ ..sess.tokens, account_email: Some(em) }
     if save_keyring_tokens(sess.w, sess.cfg, sess.tokens) is Err(e) {
-      return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, e))
+      return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
     }
   }
   let cur_email = match sess.tokens.account_email {
     Some(e) if e.length() > 0 => e
-    _ => return Err(fail_local(sess.w, sess.cfg, st, st.account_email, "cannot confirm signed-in Google account identity"))
+    _ => return Err(fail_local(sess.w, sess.cfg, st, st.account_email, "cannot confirm signed-in Google account identity", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
   }
   let has_local = zan_sync_core::has_sync_state(st) || inbox_exists
   if has_local {
     match st.account_email {
-      None => return Err(fail_local(sess.w, sess.cfg, st, None, "existing local sync data has unknown account identity; clear local cache or use a separate --profile"))
+      None => return Err(fail_local(sess.w, sess.cfg, st, None, "existing local sync data has unknown account identity; clear local cache or use a separate --profile", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       Some(bound) if !emails_equal_ci(bound, cur_email) =>
-      return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "signed-in Google account does not match profile sync state"))
+      return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       Some(_) => return Ok(st)
     }
   }
   match st.account_email {
     Some(bound) if !emails_equal_ci(bound, cur_email) =>
-    Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "signed-in Google account does not match profile sync state"))
+    Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
     Some(_) => Ok(st)
     None => {
       let bound_st = zan_sync_core::SyncStateDoc::{ ..st, account_email: Some(cur_email) }
       if save_state_file(sess.w, sess.cfg, bound_st) is Err(e) {
-        return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, e))
+        return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       }
       Ok(bound_st)
     }
@@ -596,10 +660,10 @@ pub fn run_sync(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   with_sync_lock(w, cfg, fn() { run_sync_locked(w, cfg) })
 }
 
-fn try_drive[T](sess : SyncSession, st : zan_sync_core::SyncStateDoc, res : Result[T, DriveCallErr]) -> Result[T, String] {
+fn try_drive[T](sess : SyncSession, st : zan_sync_core::SyncStateDoc, res : Result[T, DriveCallErr], stage : String = "drive") -> Result[T, String] {
   match res {
     Ok(v) => Ok(v)
-    Err(e) => Err(fail_drive(sess.w, sess.cfg, st, sess.tokens.account_email, e))
+    Err(e) => Err(fail_drive(sess.w, sess.cfg, st, sess.tokens.account_email, e, cmd=sess.cmd, stage=stage, start_mono_ms=sess.start_mono_ms))
   }
 }
 
@@ -611,12 +675,12 @@ fn read_remote_doc[T](
   parse : (String) -> Result[T, String],
 ) -> Result[T, String] {
   if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
-    return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "remote " + path + " exceeds 32 MiB limit"))
+    return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "remote " + path + " exceeds 32 MiB limit", cmd=sess.cmd, stage="download", start_mono_ms=sess.start_mono_ms))
   }
-  let r = try_drive(sess, st, read_bytes(sess, entry.file_id, None))?
+  let r = try_drive(sess, st, read_bytes(sess, entry.file_id, None), stage="download")?
   match parse(r.data.to_string()) {
     Ok(v) => Ok(v)
-    Err(e) => Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "invalid remote " + path + ": " + e))
+    Err(e) => Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "invalid remote " + path + ": " + e, cmd=sess.cmd, stage="download", start_mono_ms=sess.start_mono_ms))
   }
 }
 
@@ -686,34 +750,49 @@ fn read_history_buckets(
 }
 
 fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  let start_mono = proc::monotonic_ms(w)
   let _ = zan_sync_core::validate_endpoint_url(cfg.api_base)?
   let _ = zan_sync_core::validate_endpoint_url(cfg.upload_base)?
   reconcile_pending_switch(w, cfg)?
   let mut st = load_or_init_state(w, cfg, true)?
   if save_state_file(w, cfg, st) is Err(e) {
     write_error_preserving_status(w, cfg, st, st.account_email, zan_sync_core::status_message_error())
+    log_sync_event(w, cfg, "sync", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
     return Err(e)
   }
 
   let raw_tok = match read_keyring_tokens(w, cfg) {
     Ok(Some(s)) => s
     Ok(None) => {
+      if st.consecutive_failures != 0 {
+        let cleared = zan_sync_core::SyncStateDoc::{ ..st, consecutive_failures: 0 }
+        if save_state_file(w, cfg, cleared) is Err(se) {
+          let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), None, 0L)
+          log_sync_event(w, cfg, "sync", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
+          return Err("failed to update state.json on signed_out: " + se)
+        }
+        st = cleared
+      }
       let out = write_status(w, cfg, st, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)?
+      log_sync_event(w, cfg, "sync", "keyring", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
       return Ok(zan_sync_core::stringify_status(out) + "\n")
     }
-    Err(e) => return Err(fail_local(w, cfg, st, None, e))
+    Err(e) => return Err(fail_local(w, cfg, st, None, e, cmd="sync", stage="keyring", start_mono_ms=start_mono))
   }
   let mut tokens = match zan_sync_core::parse_stored_tokens(raw_tok) {
     Ok(t) => t
-    Err(e) => return Err(fail_local(w, cfg, st, None, e))
+    Err(e) => return Err(fail_local(w, cfg, st, None, e, cmd="sync", stage="keyring", start_mono_ms=start_mono))
   }
 
-  check_retry_window(w, cfg, st, tokens.account_email)?
+  if check_retry_window(w, cfg, st, tokens.account_email) is Err(e) {
+    log_sync_event(w, cfg, "sync", "retry_window", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
+    return Err(e)
+  }
 
   let inbox_path = sync_path(cfg, "inbox.json")
   let inbox_exists = match stat_file_exists(w, inbox_path) {
     Ok(b) => b
-    Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, e))
+    Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, e, cmd="sync", stage="inbox", start_mono_ms=start_mono))
   }
 
   // Load previous inbox before Drive calls: reuse cursors only if inbox.updated_at_ms == st.last_sync_ms > 0.
@@ -727,21 +806,21 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       } else {
         (Some(doc), Map::new(), Map::new())
       }
-      Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, "corrupt inbox.json: " + e))
+      Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, "corrupt inbox.json: " + e, cmd="sync", stage="inbox", start_mono_ms=start_mono))
     }
-    Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, e))
+    Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, e, cmd="sync", stage="inbox", start_mono_ms=start_mono))
   }
 
   let mut refreshed = false
   if tokens.expires_at_ms > 0L && clock_now_ms(w) + 60000L >= tokens.expires_at_ms {
     refreshed = true
-    match refresh_access_token(w, cfg, tokens) {
+    match refresh_access_token(w, cfg, tokens, cmd="sync") {
       Ok(nt) => tokens = nt
-      Err((reauth, reason)) => return Err(fail_drive(w, cfg, st, tokens.account_email, if reauth { DriveCallErr::Reauth(reason) } else { DriveCallErr::Other(reason) }))
+      Err(re) => return Err(fail_drive(w, cfg, st, tokens.account_email, refresh_err_to_drive(re), cmd="sync", stage="token_refresh", start_mono_ms=start_mono))
     }
   }
 
-  let sess = SyncSession::{ w, cfg, tokens, refreshed_once: refreshed, retry: dal::RetryPolicy::default() }
+  let sess = SyncSession::{ w, cfg, cmd: "sync", start_mono_ms: start_mono, tokens, refreshed_once: refreshed, retry: dal::RetryPolicy::default() }
   st = verify_account_binding(sess, st, inbox_exists)?
 
   let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Syncing, zan_sync_core::status_message_syncing(), sess.tokens.account_email, 0L)?
@@ -752,16 +831,16 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     Ok(Some(oraw)) => {
       if sc.history {
         if zan_sync_core::validate_outbox_history_raw(oraw) is Err(e) {
-          return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e))
+          return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
         }
       }
       match zan_sync_core::parse_outbox_doc(oraw) {
         Ok(v) => Some(v)
-        Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e))
+        Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
       }
     }
     Ok(None) => None
-    Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, e))
+    Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
   }
 
   // 1) List & deduplicate enabled own files in appDataFolder (merge unique JSONL before deleting obs).
@@ -900,7 +979,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
   // Atomic commit order: inbox.json first, then state.json with staged cursors, then status.json.
   if atomic_write_text(w, inbox_path, json::stringify(inbox_j) + "\n") is Err(e) {
-    return Err(fail_local(w, cfg, st, sess.tokens.account_email, e))
+    return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
   let committed = zan_sync_core::SyncStateDoc::{
     ..st,
@@ -908,11 +987,13 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     history_cursor_fids: staged_fids,
     last_sync_ms: done_ms,
     next_retry_ms: 0L,
+    consecutive_failures: 0,
   }
   if save_state_file(w, cfg, committed) is Err(e) {
-    return Err(fail_local(w, cfg, st, sess.tokens.account_email, e))
+    return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
   let final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess.tokens.account_email, 0L)?
+  log_sync_event(w, cfg, "sync", "done", DiagOutcome::Ok, http=200, count=paths.length(), dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
   Ok(zan_sync_core::stringify_status(final_st) + "\n")
 }
 
@@ -920,7 +1001,7 @@ pub fn run_delete_remote(w : World, cfg : SyncCliConfig) -> Result[String, Strin
   with_sync_lock(w, cfg, fn() { run_delete_remote_locked(w, cfg) })
 }
 
-fn fail_account_changed(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc) -> String {
+fn fail_account_changed(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc, start_mono_ms : Int64) -> String {
   let msg = "Account changed — please confirm deleting cloud data again"
   let now = clock_now_ms(w)
   let retry = if st.next_retry_ms > now { st.next_retry_ms } else { 0L }
@@ -929,18 +1010,23 @@ fn fail_account_changed(w : World, cfg : SyncCliConfig, st : zan_sync_core::Sync
     _ => None
   }
   let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, msg, email, retry)
+  log_sync_event(w, cfg, "delete-remote", "account_bind", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono_ms), failures=st.consecutive_failures)
   msg
 }
 
 fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  let start_mono = proc::monotonic_ms(w)
   if !cfg.confirm { return Err("delete-remote requires --confirm") }
   let _ = zan_sync_core::validate_endpoint_url(cfg.api_base)?
   reconcile_pending_switch(w, cfg)?
   let mut st = load_or_init_state(w, cfg, false)?
   if cfg.expected_email is Some(exp) && st.account_email is Some(se) && !emails_equal_ci(se, exp) {
-    return Err(fail_account_changed(w, cfg, st))
+    return Err(fail_account_changed(w, cfg, st, start_mono))
   }
-  check_retry_window(w, cfg, st, st.account_email)?
+  if check_retry_window(w, cfg, st, st.account_email) is Err(e) {
+    log_sync_event(w, cfg, "delete-remote", "retry_window", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
+    return Err(e)
+  }
   let raw_tok = match read_keyring_tokens(w, cfg) {
     Ok(Some(s)) => s
     Ok(None) => return Err("cannot delete remote data: credentials missing")
@@ -950,29 +1036,29 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   let mut refreshed = false
   if tokens.expires_at_ms > 0L && clock_now_ms(w) + 60000L >= tokens.expires_at_ms {
     refreshed = true
-    match refresh_access_token(w, cfg, tokens) {
+    match refresh_access_token(w, cfg, tokens, cmd="delete-remote") {
       Ok(nt) => tokens = nt
-      Err((reauth, reason)) => return Err(fail_drive(w, cfg, st, tokens.account_email, if reauth { DriveCallErr::Reauth(reason) } else { DriveCallErr::Other(reason) }))
+      Err(re) => return Err(fail_drive(w, cfg, st, tokens.account_email, refresh_err_to_drive(re), cmd="delete-remote", stage="token_refresh", start_mono_ms=start_mono))
     }
   }
   let inbox_path = sync_path(cfg, "inbox.json")
   let inbox_exists = stat_file_exists(w, inbox_path)?
-  let sess = SyncSession::{ w, cfg, tokens, refreshed_once: refreshed, retry: dal::RetryPolicy::default() }
+  let sess = SyncSession::{ w, cfg, cmd: "delete-remote", start_mono_ms: start_mono, tokens, refreshed_once: refreshed, retry: dal::RetryPolicy::default() }
   st = verify_account_binding(sess, st, inbox_exists)?
   if cfg.expected_email is Some(exp) {
-    let live_email = try_drive(sess, st, fetch_about_email_via_drive(sess))?
+    let live_email = try_drive(sess, st, fetch_about_email_via_drive(sess), stage="account_bind")?
     if live_email.length() == 0 || !emails_equal_ci(live_email, exp) {
-      return Err(fail_account_changed(w, cfg, st))
+      return Err(fail_account_changed(w, cfg, st, start_mono))
     }
     if st.account_email is Some(se) && !emails_equal_ci(se, exp) {
-      return Err(fail_account_changed(w, cfg, st))
+      return Err(fail_account_changed(w, cfg, st, start_mono))
     }
   }
 
-  let listed = try_drive(sess, st, list_all(sess, "v1"))?
+  let listed = try_drive(sess, st, list_all(sess, "v1"), stage="delete_files")?
   for it in listed {
     let (_, e) = it
-    try_drive(sess, st, delete_remote_file(sess, e.file_id))?
+    try_drive(sess, st, delete_remote_file(sess, e.file_id), stage="delete_files")?
   }
   delete_keyring_checked(w, cfg)?
   let inbox_err = match remove_optional_file(w, inbox_path) {
@@ -988,11 +1074,14 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   }
   let out_res = write_status(w, cfg, reset, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
   if inbox_err is Some(ie) {
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=listed.length(), dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to remove inbox.json: " + ie)
   }
   if state_err is Some(se) {
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=listed.length(), dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to reset state.json: " + se)
   }
   let out = out_res?
+  log_sync_event(w, cfg, "delete-remote", "done", DiagOutcome::Ok, http=200, count=listed.length(), dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
   Ok(zan_sync_core::stringify_status(out) + "\n")
 }

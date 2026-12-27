@@ -433,6 +433,7 @@ pub fn write_status(
     next_retry_ms,
     device_id: doc.device_id,
     pending_changes: false,
+    consecutive_failures: doc.consecutive_failures,
   }
   let jval = zan_sync_core::status_to_json(st)
   if zan_sync_core::json_contains_secret_keys(jval) {
@@ -477,10 +478,24 @@ fn configure_req(req : fetch::Request, is_loopback : Bool) -> Unit {
   let _ = fetch::set_header(req, "Accept-Encoding", "identity")
 }
 
-pub fn execute_dal_request(w : World, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, dal::DalError] {
+pub enum DalRequestErr {
+  Offline(String)
+  Dal(dal::DalError)
+}
+
+pub enum OAuthFormErr {
+  Offline(String)
+  Other(String)
+}
+
+pub fn is_offline_fetch_error(e : fetch::FetchError) -> Bool {
+  e.kind == fetch::ErrorKind::Connect || e.kind == fetch::ErrorKind::ConnectTimeout
+}
+
+pub fn execute_dal_request(w : World, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, DalRequestErr] {
   let is_lb = match zan_sync_core::validate_endpoint_url(spec.url) {
     Ok(v) => v
-    Err(e) => return Err(dal::DalError::InvalidConfig(e))
+    Err(e) => return Err(DalRequestErr::Dal(dal::DalError::InvalidConfig(e)))
   }
   let req = fetch::minimal(spec.method, spec.url)
   configure_req(req, is_lb)
@@ -488,17 +503,25 @@ pub fn execute_dal_request(w : World, spec : seep_webdav::HttpRequestSpec) -> Re
     let lk = zan_sync_core::ascii_lower(h.name)
     if lk == "host" || lk == "content-length" { continue }
     if fetch::set_header(req, h.name, h.value) is Err(e) {
-      return Err(dal::DalError::InvalidConfig(e.to_string()))
+      return Err(DalRequestErr::Dal(dal::DalError::InvalidConfig(e.to_string())))
     }
   }
   if spec.body.length() > 0 { fetch::set_body(req, spec.body) }
   let resp = match fetch::send(w, req) {
     Ok(r) => r
-    Err(e) =>
-    return Err(if fetch::is_timeout(e) { dal::DalError::Timeout(e.to_string()) } else { dal::DalError::ServerError(503, None, e.to_string()) })
+    Err(e) => {
+      if is_offline_fetch_error(e) {
+        return Err(DalRequestErr::Offline(e.to_string()))
+      }
+      return Err(
+        DalRequestErr::Dal(
+          if fetch::is_timeout(e) { dal::DalError::Timeout(e.to_string()) } else { dal::DalError::ServerError(503, None, e.to_string()) },
+        ),
+      )
+    }
   }
   if resp.status >= 300 && resp.status < 400 {
-    return Err(dal::DalError::RedirectBlocked("HTTP redirect refused"))
+    return Err(DalRequestErr::Dal(dal::DalError::RedirectBlocked("HTTP redirect refused")))
   }
   let hdrs : Array[seep_webdav::HttpHeader] = []
   for i = 0; i < fetch::headers_len(resp.headers); i = i + 1 {
@@ -507,15 +530,28 @@ pub fn execute_dal_request(w : World, spec : seep_webdav::HttpRequestSpec) -> Re
   Ok(seep_webdav::HttpResponseView::{ status: resp.status, headers: hdrs, body: resp.body })
 }
 
-pub fn post_oauth_form(w : World, target_url : String, form_body : String) -> Result[(Int, String), String] {
-  let is_lb = zan_sync_core::validate_endpoint_url(target_url)?
+pub fn post_oauth_form(w : World, target_url : String, form_body : String) -> Result[(Int, String), OAuthFormErr] {
+  let is_lb = match zan_sync_core::validate_endpoint_url(target_url) {
+    Ok(v) => v
+    Err(e) => return Err(OAuthFormErr::Other(e))
+  }
   let req = fetch::minimal("POST", target_url)
   configure_req(req, is_lb)
   let _ = fetch::set_header(req, "Content-Type", "application/x-www-form-urlencoded")
   fetch::set_body_string(req, form_body)
   match fetch::send(w, req) {
-    Ok(resp) => if resp.status >= 300 && resp.status < 400 { Err("redirect refused") } else { Ok((resp.status, fetch::text(resp))) }
-    Err(e) => Err("token request failed: " + e.to_string())
+    Ok(resp) =>
+    if resp.status >= 300 && resp.status < 400 {
+      Err(OAuthFormErr::Other("redirect refused"))
+    } else {
+      Ok((resp.status, fetch::text(resp)))
+    }
+    Err(e) =>
+    if is_offline_fetch_error(e) {
+      Err(OAuthFormErr::Offline("token request failed: " + e.to_string()))
+    } else {
+      Err(OAuthFormErr::Other("token request failed: " + e.to_string()))
+    }
   }
 }
 
