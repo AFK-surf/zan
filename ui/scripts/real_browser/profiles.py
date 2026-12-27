@@ -1715,9 +1715,7 @@ def main():
             run_ci_suites(browser, override, trace_lib, tier=args.tier)
         elif args.suite == "extended_smoke":
             import extended_smoke
-            # Remove with the host cut that pins 0.6.1, whose hosts must keep such a drag (#1488, #1502).
-            extended_smoke.run(browser, override, launch, until, seed_compact_spaces,
-                               flyout_drag=meets_min_engine_version(version, (0, 6, 1)))
+            extended_smoke.run(browser, override, launch, until, seed_compact_spaces)
             if sys.platform == "win32" and meets_min_engine_version(version, (0, 6, 2)):
                 import win_gpu_fallback_probe
                 # Expiry: remove version gate once engine-manifest.json pins >= 0.6.2 (Refs #1539).

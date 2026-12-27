@@ -418,14 +418,10 @@ def system_playback(b, wait, base):
         raise
 
 
-def run(exe, lib, launch, wait, seed_compact_spaces, *, flyout_drag=True):
+def run(exe, lib, launch, wait, seed_compact_spaces):
     failed = []
     start = time.monotonic()
     cases = [split, flyout_split, tearoff, mru, undo, peek, little_zan, downloads, theme, system_playback]
-    if not flyout_drag:
-        # The pinned 0.6.0 hosts drop a drag once the flyout it started in has closed (#1488, #1502).
-        cases.remove(flyout_split)
-        print("SKIP flyout_split: the pinned host predates 0.6.1", flush=True)
     with search_provider() as (base, _, _):
         for case in cases:
             name = case.__name__
