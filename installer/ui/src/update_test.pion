@@ -313,3 +313,81 @@ test "both windows show Zan's app icon, its PNG handed over whole" {
   }
   t.dispose()
 }
+
+test "default show promotes the update window to Floating on slow update and failure, not on quick exit" {
+  for platform in [0, 3] {
+    // Quick update: never shows and never elevates window level.
+    let mut emit_quick : Option[(UpdateEv) -> Unit] = None
+    let w_quick = ui::Worker::inline(fn(_cmd : UpdateCmd, e : (UpdateEv) -> Unit) -> Unit { emit_quick = Some(e) })
+    let t_quick = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_update_view(root, UpdateConfig::default(), w_quick, on_close=fn() -> Unit { () })
+      },
+      w=update_window_w,
+      h=update_window_h,
+      platform=platform,
+      theme=lg::ui_theme,
+    )
+    t_quick.frame(ms=100.0)
+    match emit_quick {
+      Some(e) => {
+        e(UpdateEv::Finished)
+        e(UpdateEv::Ended)
+      }
+      None => debug_assert(false, "quick worker emitted")
+    }
+    t_quick.frame(ms=1000.0)
+    debug_assert(t_quick.window_shows() == 0, "platform \{platform}: quick update does not show")
+    debug_assert(!t_quick.window_lifecycle().contains("window_level:0:1"), "platform \{platform}: quick update stays normal level")
+    t_quick.dispose()
+    w_quick.close()
+
+    // Slow update: elevates primary window to Floating and shows after update_show_after_ms.
+    let mut emit_slow : Option[(UpdateEv) -> Unit] = None
+    let w_slow = ui::Worker::inline(fn(_cmd : UpdateCmd, e : (UpdateEv) -> Unit) -> Unit { emit_slow = Some(e) })
+    let t_slow = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_update_view(root, UpdateConfig::default(), w_slow, on_close=fn() -> Unit { () })
+      },
+      w=update_window_w,
+      h=update_window_h,
+      platform=platform,
+      theme=lg::ui_theme,
+    )
+    t_slow.frame(ms=update_show_after_ms - 50.0)
+    debug_assert(t_slow.window_shows() == 0, "platform \{platform}: not shown before delay")
+    debug_assert(!t_slow.window_lifecycle().contains("window_level:0:1"), "platform \{platform}: not floating before show")
+    match emit_slow {
+      Some(e) => e(UpdateEv::Step(0.45, "Installing update"))
+      None => debug_assert(false, "slow worker emitted")
+    }
+    t_slow.frame(ms=100.0)
+    debug_assert(t_slow.window_shows() == 1, "platform \{platform}: shown after delay")
+    debug_assert(t_slow.window_lifecycle().contains("window_level:0:1"), "platform \{platform}: elevated to Floating when shown")
+    t_slow.dispose()
+    w_slow.close()
+
+    // Failure: elevates to Floating and shows at once.
+    let mut emit_fail : Option[(UpdateEv) -> Unit] = None
+    let w_fail = ui::Worker::inline(fn(_cmd : UpdateCmd, e : (UpdateEv) -> Unit) -> Unit { emit_fail = Some(e) })
+    let t_fail = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_update_view(root, UpdateConfig::default(), w_fail, on_close=fn() -> Unit { () })
+      },
+      w=update_window_w,
+      h=update_window_h,
+      platform=platform,
+      theme=lg::ui_theme,
+    )
+    t_fail.frame(ms=50.0)
+    match emit_fail {
+      Some(e) => e(UpdateEv::Failed(longest_failure))
+      None => debug_assert(false, "fail worker emitted")
+    }
+    t_fail.frame(ms=16.0)
+    debug_assert(t_fail.window_shows() == 1, "platform \{platform}: failure shows at once")
+    debug_assert(t_fail.window_lifecycle().contains("window_level:0:1"), "platform \{platform}: failure elevates to Floating")
+    t_fail.dispose()
+    w_fail.close()
+  }
+}

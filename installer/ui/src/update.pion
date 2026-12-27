@@ -148,7 +148,12 @@ pub fn build_update_view(
 ) -> Unit {
   let show_window = match on_show {
     Some(f) => f
-    None => fn() -> Unit { hostapi::window_show() }
+    None => fn() -> Unit {
+      // `zan-updater relaunch` starts this window from a background process (no Windows foreground lock; macOS runs
+      // as an Accessory app without activation), so float it above normal windows when shown.
+      hostapi::window_set_level(0, hostapi::WindowLevel::Floating)
+      hostapi::window_show()
+    }
   }
   // (the process ends, not just its window: inside Zan.app, as it ships on macOS, a closed window is only put away)
   let close_window = match on_close {
