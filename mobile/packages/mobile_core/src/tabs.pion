@@ -59,10 +59,11 @@ pub struct MobileSettings {
   pub open_to : OpenTo
   pub search_engine : SearchEngine
   pub archive_after : ArchiveAfter
+  pub mut sync_feature_enabled : Bool
 }
 
 pub fn MobileSettings::default() -> MobileSettings {
-  MobileSettings::{ open_to: OpenTo::default(), search_engine: SearchEngine::default(), archive_after: ArchiveAfter::default() }
+  MobileSettings::{ open_to: OpenTo::default(), search_engine: SearchEngine::default(), archive_after: ArchiveAfter::default(), sync_feature_enabled: false }
 }
 
 pub struct MobileTab {
@@ -318,6 +319,7 @@ pub fn TabManager::snapshot_json(self : TabManager) -> String {
     json::field("open_to", json::JsonValue::JStr(self.settings.open_to.key())),
     json::field("search_engine", json::JsonValue::JStr(self.settings.search_engine.key())),
     json::field("archive_after", json::JsonValue::JStr(self.settings.archive_after.key())),
+    json::field("sync_feature_enabled", json::JsonValue::JBool(self.settings.sync_feature_enabled)),
   ])
   json::stringify(json::JsonValue::JObj([
     json::field("tabs", json::JsonValue::JArr(normal_arr)),
@@ -336,6 +338,10 @@ pub fn TabManager::from_snapshot_json(raw : String) -> Result[TabManager, String
       open_to: OpenTo::from_key(tabs_str(s, "open_to").unwrap_or("search")),
       search_engine: SearchEngine::from_key(tabs_str(s, "search_engine").unwrap_or("google")),
       archive_after: ArchiveAfter::from_key(tabs_str(s, "archive_after").unwrap_or("24h")),
+      sync_feature_enabled: match json::obj_get(s, "sync_feature_enabled") {
+        Some(v) => json::as_bool(v).unwrap_or(false)
+        None => false
+      },
     }
     Some(_) => return Err("snapshot settings must be object")
     None => MobileSettings::default()

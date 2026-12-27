@@ -10,12 +10,26 @@ import "ui"
 import "view"
 import "zan_mobile_app"
 
+struct SyncWorkerSlot {
+  mut started : Bool
+  mut worker : Option[ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]
+  mut thread : Option[thread::Thread]
+}
+
 pub fn main(w : World) -> Int {
   host::install()
   ui::run("Zan", fn(root : view::View) {
     let state = zan_mobile_app::MobileAppState::new()
-    zan_mobile_app::app_root_with_state(root, state)
+    state.set_auth_entropy_provider(fn() { mobile_worker::generate_auth_entropy(w) })
     let data_dir = hostapi::data_root()
+    let platform_id = hostapi::platform()
+    let ctrl = mobile_worker::create_host_sync_controller(w, platform_id)
+    let sync_epoch_atom = ctrl.epoch_atom
+    state.attach_sync_controller(ctrl)
+    zan_mobile_app::app_root_with_state(root, state)
+
+    let mut persist_w : Option[ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]] = None
+    let mut persist_th : Option[thread::Thread] = None
     if data_dir != "" {
       let (pw, pctx) : (
         ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv],
@@ -29,20 +43,57 @@ pub fn main(w : World) -> Int {
             close_on_unmount=true,
           )
           state.attach_persist_worker(pw)
-          let _ = root.owns(fn() {
-            pw.close()
-            th.join()
-          })
+          persist_w = Some(pw)
+          persist_th = Some(th)
           let _ = state.request_persisted_load()
+          let _ = state.request_device_id_load()
         }
         Err(e) => {
           pw.close()
-          hostapi::log("zan_mobile: thread::start failed: " + e.message)
+          hostapi::log("zan_mobile: persist thread::start failed: " + e.message)
         }
       }
     } else {
       hostapi::log("zan_mobile: hostapi::data_root() empty; persistence disabled")
     }
+
+    let sync_slot = SyncWorkerSlot::{ started: false, worker: None, thread: None }
+    root.reacts(
+      fn() { state.sync_feature_enabled() },
+      fn(enabled : Bool) {
+        if !enabled || sync_slot.started { return }
+        sync_slot.started = true
+        let (sw, sctx) : (
+          ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
+          ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
+        ) = ui::Worker::pair()
+        match thread::start(fn() { mobile_worker::run_sync_worker(w, sctx, sync_epoch_atom) }) {
+          Ok(th) => {
+            sw.bind_in(
+              root,
+              fn(ev : zan_mobile_app::SyncEv) { state.handle_sync_event(ev) },
+              close_on_unmount=true,
+            )
+            state.attach_sync_worker(sw)
+            sync_slot.worker = Some(sw)
+            sync_slot.thread = Some(th)
+          }
+          Err(e) => {
+            sync_slot.started = false
+            sw.close()
+            hostapi::log("zan_mobile: sync thread::start failed: " + e.message)
+          }
+        }
+      },
+      at_start=true,
+    )
+
+    let _ = root.owns(fn() {
+      if persist_w is Some(pw) { pw.close() }
+      if sync_slot.worker is Some(sw2) { sw2.close() }
+      if persist_th is Some(th) { th.join() }
+      if sync_slot.thread is Some(th) { th.join() }
+    })
   })
   0
 }

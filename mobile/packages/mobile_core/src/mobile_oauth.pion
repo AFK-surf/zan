@@ -82,6 +82,20 @@ fn validate_ios_config(cfg : MobileAuthConfig) -> Result[Unit, String] {
   Ok(())
 }
 
+///| Single source of truth for validating platform-specific `MobileAuthConfig` readiness.
+pub fn validate_mobile_auth_config(cfg : MobileAuthConfig) -> Result[Unit, String] {
+  match cfg.transport {
+    MobileAuthTransport::IosWebAuth => validate_ios_config(cfg)
+    MobileAuthTransport::AndroidPlayAuth => {
+      if zan_sync_core::trim_ws(cfg.client_id) == "" {
+        Err("missing Android OAuth client_id")
+      } else {
+        Ok(())
+      }
+    }
+  }
+}
+
 pub fn MobileAuthConfig::ios(client_id : String, reversed_scheme : String) -> MobileAuthConfig {
   let redirect = if reversed_scheme == "" { "" } else { reversed_scheme + ":/oauth2redirect" }
   MobileAuthConfig::{
@@ -264,9 +278,7 @@ pub fn MobileOAuthMachine::start_android_play_auth(
   if self.config.transport != MobileAuthTransport::AndroidPlayAuth {
     return Err("iOS OAuth must use WebAuth (ASWebAuthenticationSession), not Android Play Services")
   }
-  if zan_sync_core::trim_ws(self.config.client_id) == "" {
-    return Err("missing Android OAuth client_id")
-  }
+  validate_mobile_auth_config(self.config)?
   if self.pending is Some(prev) { self.mark_consumed(prev.request_id) }
   self.ever_started = true
   let rid = self.next_request_id
@@ -625,6 +637,18 @@ pub fn MobileOAuthMachine::finish_token_exchange(
       Err(ui_err)
     }
   }
+}
+
+///| Cancels any in-progress auth attempt (`AwaitingCallback`, `AwaitingResolution`, `ExchangingCode`)
+///| without disturbing an already `SignedIn` session.
+pub fn MobileOAuthMachine::cancel_pending(self : MobileOAuthMachine) -> Unit {
+  if self.phase is MobileAuthPhase::SignedIn(_) { return }
+  if self.pending is Some(prev) { self.mark_consumed(prev.request_id) }
+  self.pending = None
+  self.pending_is_cold_restored = false
+  self.ever_started = true
+  self.next_request_id += 1
+  self.phase = MobileAuthPhase::Idle
 }
 
 ///| Signs out and invalidates any in-flight auth request.

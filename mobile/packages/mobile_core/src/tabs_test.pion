@@ -5,6 +5,27 @@ test "default settings match product defaults" {
   debug_assert(s.open_to == OpenTo::Search, "default open_to is Search")
   debug_assert(s.search_engine == SearchEngine::Google, "default engine is Google")
   debug_assert(s.archive_after == ArchiveAfter::Hours24, "default archive_after is 24h")
+  debug_assert(!s.sync_feature_enabled, "default sync_feature_enabled is false")
+}
+
+test "sync_feature_enabled persists through snapshot JSON and defaults false for legacy JSON" {
+  let tm = TabManager::new()
+  debug_assert(!tm.settings.sync_feature_enabled, "starts disabled")
+  tm.settings = MobileSettings::{ ..tm.settings, sync_feature_enabled: true }
+  let snap = tm.snapshot_json()
+  debug_assert(snap.contains("\"sync_feature_enabled\":true"), "snapshot persists sync_feature_enabled=true")
+  let restored = match TabManager::from_snapshot_json(snap) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.settings.sync_feature_enabled, "restored sync_feature_enabled is true")
+
+  let legacy = "{\"tabs\":[],\"archived_tabs\":[],\"active_tab_id\":null,\"settings\":{\"open_to\":\"search\",\"search_engine\":\"google\",\"archive_after\":\"24h\"},\"next_id\":1}"
+  let from_legacy = match TabManager::from_snapshot_json(legacy) {
+    Ok(v) => v
+    Err(e) => panic("legacy decode failed: " + e)
+  }
+  debug_assert(!from_legacy.settings.sync_feature_enabled, "legacy snapshot without key defaults to false")
 }
 
 test "normal and incognito tabs stay isolated and incognito never mutates normal snapshot" {
