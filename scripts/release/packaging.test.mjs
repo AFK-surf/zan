@@ -49,6 +49,8 @@ import {
   buildZanVersionMetadata,
   validateCrashUploadUrl,
   validateGoogleApiKey,
+  validateGoogleOAuthClientId,
+  validateGoogleOAuthClientSecret,
   validateReleaseCrashUploadUrl,
 } from "./version-metadata.mjs";
 import {
@@ -1368,26 +1370,63 @@ test("version-metadata.mjs writes optional crashUploadUrl/crashEnvironment only 
   }
 });
 
-test("version-metadata.mjs writes googleApiKey only when configured, never prints it, and a release candidate must carry it and the crash upload URL", () => {
+test("version-metadata.mjs writes googleApiKey and Google OAuth credentials only when configured, never prints them, and a release candidate must carry all release config", () => {
   const base = { version: "0.5.25", engineVersion: "0.5.25-m159.0.8154.113", hostSource: "manifest", platform: "darwin-arm64" };
   const key = `AIza${"x".repeat(35)}`, notAIza = `BIza${"x".repeat(35)}`, other = `AIza${"y".repeat(35)}`;
-  assert.equal("googleApiKey" in buildZanVersionMetadata({ ...base, googleApiKey: "" }), false);
-  assert.equal(buildZanVersionMetadata({ ...base, googleApiKey: ` ${key}\n` }).googleApiKey, key);
+  const oauthId = "653413179432-abc123def456.apps.googleusercontent.com";
+  const otherOAuthId = "653413179432-other999.apps.googleusercontent.com";
+  const oauthSecret = "GOCSPX-TestOnlySecretValue123456";
+  const otherOAuthSecret = "GOCSPX-OtherSecretValue987654321";
+
+  const emptyMeta = buildZanVersionMetadata({ ...base, googleApiKey: "", googleOAuthClientId: "", googleOAuthClientSecret: "" });
+  assert.equal("googleApiKey" in emptyMeta, false);
+  assert.equal("googleOAuthClientId" in emptyMeta, false);
+  assert.equal("googleOAuthClientSecret" in emptyMeta, false);
+  const fullMeta = buildZanVersionMetadata({
+    ...base,
+    googleApiKey: ` ${key}\n`,
+    googleOAuthClientId: ` ${oauthId}\n`,
+    googleOAuthClientSecret: ` ${oauthSecret}\n`,
+  });
+  assert.equal(fullMeta.googleApiKey, key);
+  assert.equal(fullMeta.googleOAuthClientId, oauthId);
+  assert.equal(fullMeta.googleOAuthClientSecret, oauthSecret);
+  assert.throws(() => buildZanVersionMetadata({ ...base, googleOAuthClientId: oauthId }), /requires both googleOAuthClientId and googleOAuthClientSecret/);
+  assert.throws(() => buildZanVersionMetadata({ ...base, googleOAuthClientSecret: oauthSecret }), /requires both googleOAuthClientId and googleOAuthClientSecret/);
+
   for (const bad of [key.slice(0, -1), `${key}x`, key.replace("x", "!"), notAIza, key.toLowerCase()]) {
     assert.throws(() => validateGoogleApiKey(bad), (err) => /expected AIza and 35 more/.test(err.message) && !err.message.includes(bad));
   }
+  for (const badId of ["not-an-oauth-id", "123.apps.googleusercontent.com/extra", "bad space.apps.googleusercontent.com"]) {
+    assert.throws(() => validateGoogleOAuthClientId(badId), (err) => /Invalid Google OAuth client ID/.test(err.message) && !err.message.includes(badId));
+  }
+  assert.throws(() => validateGoogleOAuthClientId(".apps.googleusercontent.com"), /Invalid Google OAuth client ID/);
+  for (const badSecret of ["short-secret", "GOCSPX-has space in secret", "GOCSPX-has\"quote\"1234567890"]) {
+    assert.throws(() => validateGoogleOAuthClientSecret(badSecret), (err) => /Invalid Google OAuth client secret/.test(err.message) && !err.message.includes(badSecret));
+  }
 
   const url = "https://o1.ingest.example.com/api/2/minidump/?sentry_key=0123456789abcdef";
-  const text = (googleApiKey, crashUploadUrl = url) => JSON.stringify({ ...base, crashUploadUrl, googleApiKey });
-  const line = assertReleaseVersionMetadata(text(key), { crashUploadUrl: url, googleApiKey: key });
-  assert.equal(line, `zan-version.json carries crashUploadUrl (${url.length} characters) and googleApiKey (39 characters)`);
+  const text = (googleApiKey, crashUploadUrl = url, googleOAuthClientId = oauthId, googleOAuthClientSecret = oauthSecret) =>
+    JSON.stringify({ ...base, crashUploadUrl, googleApiKey, googleOAuthClientId, googleOAuthClientSecret });
+  const line = assertReleaseVersionMetadata(text(key), {
+    crashUploadUrl: url,
+    googleApiKey: key,
+    googleOAuthClientId: oauthId,
+    googleOAuthClientSecret: oauthSecret,
+  });
+  assert.equal(
+    line,
+    `zan-version.json carries crashUploadUrl (${url.length} characters), googleApiKey (39 characters), googleOAuthClientId (${oauthId.length} characters), and googleOAuthClientSecret (${oauthSecret.length} characters)`,
+  );
   assert.equal(assertReleaseVersionMetadata(text(key)), line);
   const refused = (jsonText, expected, reason) => assert.throws(
     () => assertReleaseVersionMetadata(jsonText, expected),
-    (err) => reason.test(err.message) && ![key, key.slice(0, 8), "xxxx", "example.com", "0123456789abcdef"].some((s) => err.message.includes(s)),
+    (err) => reason.test(err.message) && ![key, key.slice(0, 8), "xxxx", "example.com", "0123456789abcdef", oauthId, oauthSecret, "TestOnlySecret"].some((s) => err.message.includes(s)),
   );
-  refused(JSON.stringify({ ...base, crashUploadUrl: url }), { googleApiKey: key }, /lacks googleApiKey \(secret ZAN_GOOGLE_API_KEY\)$/);
-  refused(JSON.stringify({ ...base, googleApiKey: key }), { crashUploadUrl: url }, /lacks crashUploadUrl \(secret ZAN_SENTRY_MINIDUMP_URL\)$/);
+  refused(JSON.stringify({ ...base, crashUploadUrl: url, googleOAuthClientId: oauthId, googleOAuthClientSecret: oauthSecret }), { googleApiKey: key }, /lacks googleApiKey \(secret ZAN_GOOGLE_API_KEY\)$/);
+  refused(JSON.stringify({ ...base, googleApiKey: key, googleOAuthClientId: oauthId, googleOAuthClientSecret: oauthSecret }), { crashUploadUrl: url }, /lacks crashUploadUrl \(secret ZAN_SENTRY_MINIDUMP_URL\)$/);
+  refused(JSON.stringify({ ...base, crashUploadUrl: url, googleApiKey: key, googleOAuthClientSecret: oauthSecret }), { googleOAuthClientId: oauthId }, /lacks googleOAuthClientId \(secret ZAN_GOOGLE_OAUTH_CLIENT_ID\)$/);
+  refused(JSON.stringify({ ...base, crashUploadUrl: url, googleApiKey: key, googleOAuthClientId: oauthId }), { googleOAuthClientSecret: oauthSecret }, /lacks googleOAuthClientSecret \(secret ZAN_GOOGLE_OAUTH_CLIENT_SECRET\)$/);
   for (const bad of [` ${url}`, `${url}\n`, [url], 1, null, "", url.replace("https:", "http:"), url.replace("/minidump/", "/store/"), "not a url"]) {
     refused(text(key, bad), undefined, /has a crashUploadUrl that is not a release's minidump upload URL$/);
   }
@@ -1406,6 +1445,14 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
   }
   for (const bad of [` ${key}`, `${key}\n`, [key], { key }, 39, null, "", notAIza]) refused(text(bad), undefined, /has a googleApiKey the engine would ignore$/);
   refused(text(other), { googleApiKey: key }, /has a googleApiKey other than the one packaged$/);
+  for (const badId of [` ${oauthId}`, `${oauthId}\n`, [oauthId], 1, null, "", "not-an-id"]) {
+    refused(text(key, url, badId), undefined, /has a googleOAuthClientId that is not a Google OAuth client ID$/);
+  }
+  refused(text(key, url, otherOAuthId), { googleOAuthClientId: oauthId }, /has a googleOAuthClientId other than the one packaged$/);
+  for (const badSecret of [` ${oauthSecret}`, `${oauthSecret}\n`, [oauthSecret], 1, null, "", "too-short"]) {
+    refused(text(key, url, oauthId, badSecret), undefined, /has a googleOAuthClientSecret that is not a valid Google OAuth client secret$/);
+  }
+  refused(text(key, url, oauthId, otherOAuthSecret), { googleOAuthClientSecret: oauthSecret }, /has a googleOAuthClientSecret other than the one packaged$/);
   for (const broken of [text(key).replace(`"${key}"`, `${key}"`), text(key).slice(0, -1), "", "null"]) refused(broken, { googleApiKey: key }, /is not valid JSON$|lacks crashUploadUrl/);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-release-config-"));
@@ -1424,6 +1471,8 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
       assert.equal(assertReleaseArchive(archive(name, inner, text(key))), line, name);
       assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify(base))), /lacks crashUploadUrl/, name);
       assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify({ ...base, crashUploadUrl: url }))), /lacks googleApiKey/, name);
+      assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify({ ...base, crashUploadUrl: url, googleApiKey: key }))), /lacks googleOAuthClientId/, name);
+      assert.throws(() => assertReleaseArchive(archive(name, inner, JSON.stringify({ ...base, crashUploadUrl: url, googleApiKey: key, googleOAuthClientId: oauthId }))), /lacks googleOAuthClientSecret/, name);
       assert.throws(() => assertReleaseArchive(archive(name, inner, text(notAIza))), /the engine would ignore/, name);
       assert.throws(() => assertReleaseArchive(archive(name, inner, null)), /Could not read zan-version\.json from /, name);
       const good = spawnSync(process.execPath, [path.join(scriptDir, "version-metadata.mjs"), "--check-archives", archive(name, inner, text(key))], { encoding: "utf8" });
@@ -1437,20 +1486,53 @@ test("version-metadata.mjs writes googleApiKey only when configured, never print
   }
 
   for (const script of process.platform === "darwin" ? ["package-win.mjs", "package-mac.mjs"] : ["package-win.mjs"]) {
-    const run = (env) => spawnSync(process.execPath, [path.join(scriptDir, script), "--skip-build"], {
-      encoding: "utf8", env: { PATH: process.env.PATH, ZAN_REQUIRE_RELEASE_CONFIG: "1", ZAN_SENTRY_MINIDUMP_URL: url, ...env },
-    });
-    for (const [env, re] of [
-      [{ ZAN_SENTRY_MINIDUMP_URL: "", ZAN_GOOGLE_API_KEY: key }, /a release candidate needs the crash upload URL/],
-      [{ ZAN_SENTRY_MINIDUMP_URL: "http://127.0.0.1:8080/minidump/", ZAN_GOOGLE_API_KEY: key }, /Invalid crash upload URL for a release candidate/],
-      [{}, /a release candidate needs the Google API key/],
+    const run = (env, extraArgs = []) => {
+      const mergedEnv = {
+        PATH: process.env.PATH,
+        ZAN_REQUIRE_RELEASE_CONFIG: "1",
+        ZAN_SENTRY_MINIDUMP_URL: url,
+        ZAN_GOOGLE_API_KEY: key,
+        ZAN_GOOGLE_OAUTH_CLIENT_ID: oauthId,
+        ZAN_GOOGLE_OAUTH_CLIENT_SECRET: oauthSecret,
+        ...env,
+      };
+      const res = spawnSync(process.execPath, [path.join(scriptDir, script), "--skip-build", ...extraArgs], {
+        encoding: "utf8",
+        env: mergedEnv,
+      });
+      return { res, mergedEnv };
+    };
+    for (const [env, re, extraArgs = []] of [
+      [{ ZAN_SENTRY_MINIDUMP_URL: "" }, /a release candidate needs the crash upload URL/],
+      [{ ZAN_SENTRY_MINIDUMP_URL: "http://127.0.0.1:8080/minidump/" }, /Invalid crash upload URL for a release candidate/],
+      [{ ZAN_GOOGLE_API_KEY: "" }, /a release candidate needs the Google API key/],
       [{ ZAN_GOOGLE_API_KEY: "not-a-key" }, /expected AIza.*got 9 characters/],
       [{ ZAN_GOOGLE_API_KEY: notAIza }, /expected AIza.*got 39 characters/],
+      [{ ZAN_GOOGLE_OAUTH_CLIENT_ID: "" }, /a release candidate needs the Google OAuth client ID/],
+      [{ ZAN_GOOGLE_OAUTH_CLIENT_ID: "bad-oauth-id" }, /Invalid Google OAuth client ID/],
+      [{ ZAN_GOOGLE_OAUTH_CLIENT_SECRET: "" }, /a release candidate needs the Google OAuth client secret/],
+      [{ ZAN_GOOGLE_OAUTH_CLIENT_SECRET: "short" }, /Invalid Google OAuth client secret/],
+      [{ ZAN_REQUIRE_RELEASE_CONFIG: "", ZAN_GOOGLE_OAUTH_CLIENT_SECRET: "" }, /requires both ZAN_GOOGLE_OAUTH_CLIENT_ID and ZAN_GOOGLE_OAUTH_CLIENT_SECRET/],
+      [
+        { ZAN_GOOGLE_OAUTH_CLIENT_ID: "", ZAN_GOOGLE_OAUTH_CLIENT_SECRET: "" },
+        /a release candidate needs the Google OAuth client ID/,
+        ["--google-oauth-client-id", oauthId, "--google-oauth-client-secret", oauthSecret],
+      ],
     ]) {
-      const r = run(env);
+      const { res: r, mergedEnv } = run(env, extraArgs);
       assert.equal(r.status, 1, script);
       assert.match(r.stderr, re, script);
-      if (env.ZAN_GOOGLE_API_KEY) assert.equal(`${r.stdout}${r.stderr}`.includes(env.ZAN_GOOGLE_API_KEY), false);
+      const out = `${r.stdout}${r.stderr}`;
+      for (const secretVal of [
+        mergedEnv.ZAN_SENTRY_MINIDUMP_URL,
+        mergedEnv.ZAN_GOOGLE_API_KEY,
+        mergedEnv.ZAN_GOOGLE_OAUTH_CLIENT_ID,
+        mergedEnv.ZAN_GOOGLE_OAUTH_CLIENT_SECRET,
+        oauthId,
+        oauthSecret,
+      ]) {
+        if (secretVal) assert.equal(out.includes(secretVal), false, `${script} leaked secret value`);
+      }
     }
   }
   for (const script of ["package-win.mjs", "package-mac.mjs"]) {

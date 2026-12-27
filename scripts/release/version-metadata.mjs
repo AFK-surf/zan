@@ -7,7 +7,9 @@
  * upload connections.
  *
  * `googleApiKey` is the Google API key the engine reads at startup (Safe Browsing and the other keyed Google
- * services). It is opt-in the same way, and is never printed: messages give its length only.
+ * services). `googleOAuthClientId` and `googleOAuthClientSecret` are the Google Cloud Desktop app OAuth
+ * credentials for optional Google Drive sync (`drive.appdata`, PDR-012). All are opt-in the same way, and
+ * are never printed: messages give their lengths only.
  */
 
 import { execFileSync } from "node:child_process";
@@ -74,6 +76,8 @@ export function validateReleaseCrashUploadUrl(rawUrl) {
 
 // The engine's own rule: it treats a value that does not match as no key at all, silently.
 const GOOGLE_API_KEY_RE = /^AIza[0-9A-Za-z_-]{35}$/;
+const GOOGLE_OAUTH_CLIENT_ID_RE = /^[0-9A-Za-z._-]+\.apps\.googleusercontent\.com$/;
+const GOOGLE_OAUTH_CLIENT_SECRET_RE = /^[0-9A-Za-z._-]{16,256}$/;
 
 export function validateGoogleApiKey(rawKey) {
   const trimmed = String(rawKey || "").trim();
@@ -84,11 +88,29 @@ export function validateGoogleApiKey(rawKey) {
   return trimmed;
 }
 
+export function validateGoogleOAuthClientId(rawId) {
+  const trimmed = String(rawId || "").trim();
+  if (!trimmed) return "";
+  if (!GOOGLE_OAUTH_CLIENT_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid Google OAuth client ID: expected <id>.apps.googleusercontent.com, got ${trimmed.length} characters`);
+  }
+  return trimmed;
+}
+
+export function validateGoogleOAuthClientSecret(rawSecret) {
+  const trimmed = String(rawSecret || "").trim();
+  if (!trimmed) return "";
+  if (!GOOGLE_OAUTH_CLIENT_SECRET_RE.test(trimmed)) {
+    throw new Error(`Invalid Google OAuth client secret: expected 16-256 of A-Z a-z 0-9 . _ -, got ${trimmed.length} characters`);
+  }
+  return trimmed;
+}
+
 /**
- * What a release candidate's packaged `zan-version.json` must carry: where crashes are uploaded and the Google
- * API key, each a string in the one form the packager writes (nothing around it) and, where
- * the caller knows what it packaged (`expected`), that very value. Takes the file's text. Returns a line safe to
- * log; no message carries a value or any of the text.
+ * What a release candidate's packaged `zan-version.json` must carry: where crashes are uploaded, the Google
+ * API key, and the Desktop Google OAuth client credentials, each a string in the one form the packager writes
+ * (nothing around it) and, where the caller knows what it packaged (`expected`), that very value. Takes the
+ * file's text. Returns a line safe to log; no message carries a value or any of the text.
  */
 export function assertReleaseVersionMetadata(jsonText, expected = {}) {
   let meta;
@@ -100,6 +122,8 @@ export function assertReleaseVersionMetadata(jsonText, expected = {}) {
   const fields = [
     ["crashUploadUrl", "ZAN_SENTRY_MINIDUMP_URL", (v) => validateReleaseCrashUploadUrl(v) === v, "that is not a release's minidump upload URL"],
     ["googleApiKey", "ZAN_GOOGLE_API_KEY", (v) => GOOGLE_API_KEY_RE.test(v), "the engine would ignore"],
+    ["googleOAuthClientId", "ZAN_GOOGLE_OAUTH_CLIENT_ID", (v) => GOOGLE_OAUTH_CLIENT_ID_RE.test(v), "that is not a Google OAuth client ID"],
+    ["googleOAuthClientSecret", "ZAN_GOOGLE_OAUTH_CLIENT_SECRET", (v) => GOOGLE_OAUTH_CLIENT_SECRET_RE.test(v), "that is not a valid Google OAuth client secret"],
   ];
   for (const [name, secret, accepted, fault] of fields) {
     const value = meta?.[name];
@@ -115,7 +139,7 @@ export function assertReleaseVersionMetadata(jsonText, expected = {}) {
       throw new Error(`zan-version.json of a release candidate has a ${name} other than the one packaged`);
     }
   }
-  return `zan-version.json carries crashUploadUrl (${meta.crashUploadUrl.length} characters) and googleApiKey (${meta.googleApiKey.length} characters)`;
+  return `zan-version.json carries crashUploadUrl (${meta.crashUploadUrl.length} characters), googleApiKey (${meta.googleApiKey.length} characters), googleOAuthClientId (${meta.googleOAuthClientId.length} characters), and googleOAuthClientSecret (${meta.googleOAuthClientSecret.length} characters)`;
 }
 
 const VERSION_JSON_IN_ARCHIVE = [
@@ -148,9 +172,16 @@ export function buildZanVersionMetadata({
   crashUploadUrl = "",
   crashEnvironment = "",
   googleApiKey = "",
+  googleOAuthClientId = "",
+  googleOAuthClientSecret = "",
 }) {
   const validatedUrl = validateCrashUploadUrl(crashUploadUrl);
   const validatedKey = validateGoogleApiKey(googleApiKey);
+  const validatedOAuthClientId = validateGoogleOAuthClientId(googleOAuthClientId);
+  const validatedOAuthClientSecret = validateGoogleOAuthClientSecret(googleOAuthClientSecret);
+  if (Boolean(validatedOAuthClientId) !== Boolean(validatedOAuthClientSecret)) {
+    throw new Error("Google OAuth config requires both googleOAuthClientId and googleOAuthClientSecret");
+  }
   const meta = {
     version,
     engineVersion,
@@ -163,6 +194,10 @@ export function buildZanVersionMetadata({
     meta.crashEnvironment = String(crashEnvironment || "").trim() || "release";
   }
   if (validatedKey) meta.googleApiKey = validatedKey;
+  if (validatedOAuthClientId && validatedOAuthClientSecret) {
+    meta.googleOAuthClientId = validatedOAuthClientId;
+    meta.googleOAuthClientSecret = validatedOAuthClientSecret;
+  }
   return meta;
 }
 
