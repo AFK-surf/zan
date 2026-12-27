@@ -270,7 +270,8 @@ test "Split Header DRM badge: frame-by-frame widths 180..520 active & inactive, 
           sh_t.draw()
           sh_assert_no_overlap(sh_t, width, shell_ui::SPLIT_HEADER_H, "split header expand step active=\{active} w=\{width}")
         }
-        let want_pill = if active { width >= 440.0 } else { width >= 360.0 }
+        // (an unfocused pane keeps the room of the buttons it holds back, so both panes have the same width for it)
+        let want_pill = width >= 440.0
         if want_pill {
           debug_assert(sh_t.find("System Playback") is Some(_), "split header active=\{active} w=\{width} expands pill")
         } else {

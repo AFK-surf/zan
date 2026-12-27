@@ -93,6 +93,10 @@ test "split_header active vs inactive buttons and RPC dispatch" {
     debug_assert(sh_has_btn(t, "Site Controls"), "active pane shows Site Controls")
     debug_assert(sh_has_btn(t, "Split View"), "active pane shows Split View")
     debug_assert(sh_has_btn(t, "Close Split Pane"), "active pane shows Close")
+    let close = t.get(view::Role::Button, label="Close Split Pane").rect
+    let right_gap = 640.0 - (close.0 + close.2) + (shell_ui::SPLIT_HEADER_BTN_W - shell_ui::SPLIT_HEADER_BTN_FACE) / 2.0
+    let top_gap = close.1 + (close.3 - shell_ui::SPLIT_HEADER_BTN_FACE) / 2.0
+    debug_assert((right_gap - top_gap).abs() < 0.01, "Close is as far from the right edge (\{right_gap}) as from the top (\{top_gap})")
 
     t.act(view::Role::Button, view::Action::Activate, label="Back")
     t.act(view::Role::Button, view::Action::Activate, label="Reload")
@@ -121,7 +125,57 @@ test "split_header active vs inactive buttons and RPC dispatch" {
     debug_assert(!sh_has_btn(t, "Split View"), "inactive pane hides Split View")
     debug_assert(sh_has_btn(t, "Close Split Pane"), "inactive pane keeps Close")
     sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "inactive-640")
+
+    // Pointed at anywhere on its header, an unfocused pane shows and runs all of them; the address does not move.
+    let rest = t.get(view::Role::Button, label="Address Bar").rect
+    calls.clear()
+    t.move_to(rest.0 - 60.0, 16.0)
+    t.draw()
+    t.advance(400.0)
+    for label in ["Reload", "Site Controls", "Split View", "Close Split Pane"] {
+      debug_assert(sh_has_btn(t, label), "pointed-at pane shows \{label}")
+    }
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "pointed-640")
+    debug_assert(t.contrast_faults().length() == 0, "pointed-at contrast == 0")
+    debug_assert(t.get(view::Role::Button, label="Address Bar").rect == rest, "the address stays where it is")
+    let site = t.get(view::Role::Button, label="Site Controls").rect
+    t.move_to(site.0 + site.2 / 2.0, site.1 + site.3 / 2.0)
+    t.press_at(site.0 + site.2 / 2.0, site.1 + site.3 / 2.0)
+    t.release(site.0 + site.2 / 2.0, site.1 + site.3 / 2.0)
+    t.draw()
+    debug_assert(calls.length() == 1 && calls[0].0 == "openSiteControls", "the unfocused pane's Site Controls works in one click")
+    // On the address itself, its text is at full strength on the wash.
+    t.move_to(rest.0 + rest.2 / 2.0, 16.0)
+    t.advance(400.0)
+    debug_assert(t.contrast_faults().length() == 0, "pointed-at address contrast == 0")
+    // All the way along the bar, between the buttons and above them too, they stay.
+    for y in [1.0, 16.0, shell_ui::SPLIT_HEADER_H - 1.0] {
+      for i in 0..<320 {
+        t.move_to((i * 2 + 1).to_double(), y)
+        t.advance(16.0)
+        debug_assert(sh_has_btn(t, "Reload") && sh_has_btn(t, "Site Controls") && sh_has_btn(t, "Split View"), "shown with the pointer at \{i * 2 + 1}, \{y}")
+      }
+    }
+    t.move_to(320.0, 400.0)
+    t.draw()
+    t.advance(400.0)
+    debug_assert(!sh_has_btn(t, "Reload") && !sh_has_btn(t, "Site Controls") && !sh_has_btn(t, "Split View"), "held back again once the pointer leaves")
+    let idle = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == idle, "0Hz idle after the pointer left")
   })
+}
+
+test "split_header unfocused address is lighter than the focused one and still readable" {
+  for page in [None, Some(0xFFFFFFFFL), Some(0xF3EFE7FFL), Some(0x0D1117FFL)] {
+    for dark in [false, true] {
+      let on = shell_ui::SplitHeaderState::{ ..shell_ui::SplitHeaderState::empty(), dark, page_bg: page }
+      let off = shell_ui::SplitHeaderState::{ ..on, active: false }
+      let strong = shell_ui::top_toolbar_eff_contrast(shell_ui::split_header_primary_ink(on), shell_ui::split_header_bg(on))
+      let light = shell_ui::top_toolbar_eff_contrast(shell_ui::split_header_address_rest_ink(off), shell_ui::split_header_bg(off))
+      debug_assert(light >= 4.5 && light * 2.0 <= strong, "unfocused \{light} vs focused \{strong}")
+    }
+  }
 }
 
 test "split_header contrast == 0 and zero overlap across themes and widths" {
@@ -161,8 +215,8 @@ test "split_header contrast == 0 and zero overlap across themes and widths" {
             debug_assert(!sh_rects_overlap(grip, b.rect), "\{tag}@\{w}: the grip is clear of \{b.label}")
           }
           // (it takes no room from the address: what does not fit beside it goes instead)
-          let bare = shell_ui::split_header_layout(st.active, w - shell_ui::SPLIT_HEADER_GRIP_W - 2.0)
-          let with_grip = shell_ui::split_header_layout(st.active, w, grip=true)
+          let bare = shell_ui::split_header_layout(w - shell_ui::SPLIT_HEADER_GRIP_W - 2.0)
+          let with_grip = shell_ui::split_header_layout(w, grip=true)
           debug_assert(with_grip.show_grip && with_grip.show_reload == bare.show_reload && with_grip.show_site_controls == bare.show_site_controls &&
             with_grip.show_split_toggle == bare.show_split_toggle && with_grip.show_copy_icon == bare.show_copy_icon, "\{tag}@\{w}: laid out in what is left")
         }
