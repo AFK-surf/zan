@@ -65,8 +65,9 @@ def _row_bounds_signature(desktop, node):
     return desktop.row_point(node, 0.0), desktop.row_point(node, 1.0)
 
 
-def settled_tab_rows(browser, until, titles, *, pinned, min_stable_s=0.12, clock=time.monotonic):
+def settled_tab_rows(browser, until, titles, *, pinned, absent=(), min_stable_s=0.20, clock=time.monotonic):
     wanted = tuple(titles)
+    forbidden = frozenset(absent)
     previous = None
     stable_since = None
 
@@ -76,13 +77,16 @@ def settled_tab_rows(browser, until, titles, *, pinned, min_stable_s=0.12, clock
             previous = stable_since = None
             return None
         buttons = browser.desktop.tab_buttons()
+        if forbidden and any(label in forbidden for label, _ in buttons):
+            previous = stable_since = None
+            return None
         dividers = [node for label, node in buttons if label == "New Tab"]
         if len(dividers) != 1:
             previous = stable_since = None
             return None
         new_tab_y = browser.desktop.row_point(dividers[0])[1]
         found = {}
-        signature = []
+        signature = [new_tab_y]
         for title in wanted:
             rows = [node for label, node in buttons if label == title]
             if len(rows) != 1:
@@ -108,9 +112,9 @@ def settled_tab_rows(browser, until, titles, *, pinned, min_stable_s=0.12, clock
     return until(f"{', '.join(wanted)} settled in {section} tabs", settled, browser.proc)
 
 
-def settled_tab_row(browser, until, title, *, pinned, min_stable_s=0.12, clock=time.monotonic):
+def settled_tab_row(browser, until, title, *, pinned, absent=(), min_stable_s=0.20, clock=time.monotonic):
     return settled_tab_rows(
-        browser, until, (title,), pinned=pinned, min_stable_s=min_stable_s, clock=clock
+        browser, until, (title,), pinned=pinned, absent=absent, min_stable_s=min_stable_s, clock=clock
     )[title]
 
 
@@ -258,6 +262,7 @@ def check_tabs(browser, until):
     baseline, = targets()
     check_audible(browser, until)
     until("only control tab after audio fixture", lambda: set(targets()) == {baseline}, browser.proc)
+    settled_tab_row(browser, until, control, pinned=False, absent=("Audible mute fixture",))
     title = "Tab actions fixture"
     url = "data:text/html,<title>Tab%20actions%20fixture</title>"
     target = browser.cdp("Target.createTarget", url=url)["targetId"]
@@ -270,14 +275,17 @@ def check_tabs(browser, until):
     def row_y(label):
         return browser.desktop.row_point(browser.control(label, control_type="TabItem"))[1]
 
-    rows = settled_tab_rows(browser, until, (title, control), pinned=False)
+    rows = settled_tab_rows(
+        browser,
+        until,
+        (title, control),
+        pinned=False,
+        absent=("Audible mute fixture",),
+    )
     upper, lower = sorted((control, title), key=lambda label: browser.desktop.row_point(rows[label])[1])
     start = browser.desktop.row_point(rows[lower])
     end = browser.desktop.row_point(rows[upper], .15)
-    if sys.platform == "darwin":
-        browser.desktop.drag(start, end, steps=16)
-    else:
-        browser.desktop.drag(start, end)
+    browser.desktop.drag(start, end)
     until("drag changed the order of both tab rows", lambda: row_y(lower) < row_y(upper), browser.proc)
     if set(targets()) != {baseline, target}:
         raise AssertionError("Tab identities changed on drag")
