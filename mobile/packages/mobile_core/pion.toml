@@ -1,0 +1,6 @@
+[package]
+name = "mobile_core"
+version = "0.1.0"
+
+[dependencies]
+json = { std = true }

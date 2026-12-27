@@ -1,0 +1,66 @@
+///| Unit tests for mobile sync presentation models, unknown platform tolerance, and jargon-free SyncUiState.
+
+test "Platform decodes known and unknown values without error" {
+  debug_assert(Platform::from_wire("macos") == Platform::MacOS, "macos")
+  debug_assert(Platform::from_wire("windows") == Platform::Windows, "windows")
+  debug_assert(Platform::from_wire("ios") == Platform::IOS, "ios")
+  debug_assert(Platform::from_wire("android") == Platform::Android, "android")
+  debug_assert(Platform::from_wire("visionos") == Platform::Unknown("visionos"), "unknown preserved")
+  debug_assert(Platform::Unknown("linux").to_wire() == "linux", "unknown roundtrip")
+}
+
+test "make_pin_to_space_entry and DesktopSyncView construct mobile view models cleanly" {
+  let pin = make_pin_to_space_entry(
+    "pin-1",
+    "https://example.com/spec",
+    "Design Spec",
+    "space-work",
+    "ios-01",
+    1700000100L,
+    favicon_url="https://example.com/favicon.ico",
+  )
+  debug_assert(pin.space_id == "space-work" && pin.deleted_at_ms == None, "live pin entry")
+  let dev = DeviceInfo::{ device_id: "mac-01", name: "Studio", platform: Platform::MacOS, updated_at_ms: 1700000300L }
+  let tab = SyncedTab::{
+    url: "https://example.com/docs",
+    title: "Docs",
+    space_id: Some("space-work"),
+    favicon_url: Some("https://example.com/icon.png"),
+    pinned: true,
+    last_active_ms: Some(1700000250L),
+    updated_at_ms: 1700000300L,
+  }
+  let view = DesktopSyncView::{
+    spaces: [SyncedSpace::{ id: "space-work", name: "Work", pinned_tabs: [pin], updated_at_ms: 1700000100L }],
+    favorites: [SyncedFavorite::{ id: "fav-1", url: "https://example.com", title: "Home", favicon_url: None, updated_at_ms: 1700000100L }],
+    other_devices: [(dev, [tab])],
+  }
+  debug_assert(view.spaces.length() == 1 && view.favorites.length() == 1 && view.other_devices.length() == 1, "desktop view populated")
+}
+
+test "SyncUiState messages contain zero technical jargon even on raw technical errors" {
+  let states = [
+    SyncUiState::SignedOut,
+    SyncUiState::Syncing,
+    SyncUiState::Synced(1700000000L),
+    SyncUiState::PausedReauth,
+    SyncUiState::Error("HTTP 401 OAuth refresh_token JSON LWW"),
+  ]
+  for st in states {
+    let msg = st.message()
+    debug_assert(msg != "", "non-empty message")
+    debug_assert(
+      !msg.contains("OAuth") &&
+      !msg.contains("token") &&
+      !msg.contains("JSON") &&
+      !msg.contains("HTTP") &&
+      !msg.contains("LWW") &&
+      !msg.contains("401"),
+      "no jargon: " + msg,
+    )
+  }
+  debug_assert(
+    SyncUiState::Error("HTTP 401 OAuth refresh_token JSON LWW").message() == "Could not update right now.",
+    "error copy is fixed human message",
+  )
+}

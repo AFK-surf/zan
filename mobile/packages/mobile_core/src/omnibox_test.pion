@@ -1,0 +1,95 @@
+///| Unit tests for omnibox URL/search resolution, tracking stripping, and suggestion ranking.
+
+test "resolve_input classifies URLs, ports, IPv6, and search queries strictly" {
+  debug_assert(resolve_input("https://example.com/a?x=1") == OmniboxTarget::Url("https://example.com/a?x=1"), "https passthrough")
+  debug_assert(resolve_input("http://example.org/docs") == OmniboxTarget::Url("http://example.org/docs"), "http passthrough")
+  debug_assert(resolve_input("https://intranet/docs?ref=internal") == OmniboxTarget::Url("https://intranet/docs?ref=internal"), "explicit intranet URL must not leak to search")
+  debug_assert(resolve_input("https://example.com./a") == OmniboxTarget::Url("https://example.com./a"), "explicit FQDN with trailing dot")
+  debug_assert(resolve_input("https://[::1]:8080/api") == OmniboxTarget::Url("https://[::1]:8080/api"), "ipv6 with port")
+  debug_assert(resolve_input("localhost:1/a") == OmniboxTarget::Url("http://localhost:1/a"), "min valid port 1")
+  debug_assert(resolve_input("localhost:65535") == OmniboxTarget::Url("http://localhost:65535"), "max valid port 65535")
+  debug_assert(resolve_input("localhost") == OmniboxTarget::Url("http://localhost"), "bare localhost")
+  debug_assert(resolve_input("127.0.0.1:8080/health") == OmniboxTarget::Url("http://127.0.0.1:8080/health"), "ipv4 port")
+  debug_assert(resolve_input("192.168.1.1") == OmniboxTarget::Url("http://192.168.1.1"), "bare ipv4")
+  debug_assert(resolve_input("docs.rs/tokio") == OmniboxTarget::Url("https://docs.rs/tokio"), "domain with tld")
+  debug_assert(resolve_input("example.com:8080/path") == OmniboxTarget::Url("https://example.com:8080/path"), "domain with valid port")
+  debug_assert(resolve_input("  zan.bz  ") == OmniboxTarget::Url("https://zan.bz"), "trimmed domain")
+
+  // Search engines & encoding (spaces, Chinese, emoji, reserved chars, empty string).
+  match resolve_input("rust async tutorial") {
+    OmniboxTarget::Search(u, q) => {
+      debug_assert(q == "rust async tutorial", "query kept")
+      debug_assert(u == "https://www.google.com/search?q=rust%20async%20tutorial", "google search url: " + u)
+    }
+    _ => panic("spaces must be search")
+  }
+  match resolve_input("weather", engine=SearchEngine::DuckDuckGo) {
+    OmniboxTarget::Search(u, _) => debug_assert(u == "https://duckduckgo.com/?q=weather", "ddg url: " + u)
+    _ => panic("no-dot word must be search")
+  }
+  match resolve_input("a+b & c", engine=SearchEngine::Kagi) {
+    OmniboxTarget::Search(u, _) => debug_assert(u == "https://kagi.com/search?q=a%2Bb%20%26%20c", "kagi encoding: " + u)
+    _ => panic("must encode query")
+  }
+  match resolve_input("浏览器 🚀", engine=SearchEngine::Bing) {
+    OmniboxTarget::Search(u, _) => debug_assert(u == "https://www.bing.com/search?q=%E6%B5%8F%E8%A7%88%E5%99%A8%20%F0%9F%9A%80", "utf8 + emoji encoding: " + u)
+    _ => panic("utf8 search")
+  }
+  match resolve_input("   ") {
+    OmniboxTarget::Search(u, q) => debug_assert(q == "" && u == "https://www.google.com/search?q=", "empty query")
+    _ => panic("empty must be search")
+  }
+
+  // Malformed URLs, emails, port boundaries (0, 65536), and non-http(s) schemes fall back to search.
+  let must_search = [
+    "a@b.com",
+    "https://",
+    "https://example.com:abc",
+    "https://example.com:99999",
+    "https://[1:2]/",
+    "https://[::1::2]/",
+    "https://example.com/a\\b",
+    "example.com:0/x",
+    "example.com:65536/x",
+    "localhost:notaport",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    "-bad.com",
+  ]
+  for bad in must_search {
+    match resolve_input(bad) {
+      OmniboxTarget::Search(_, q) => debug_assert(q == bad, "expected search for: " + bad)
+      _ => panic("must fall back to search: " + bad)
+    }
+  }
+}
+
+test "strip_tracking_params decodes percent-encoded keys and preserves functional params and fragment" {
+  let clean1 = strip_tracking_params("https://example.com/post?id=42&utm_source=twitter&utm_medium=social&fbclid=abc#comments")
+  debug_assert(clean1 == "https://example.com/post?id=42#comments", "got: " + clean1)
+
+  let clean_pct = strip_tracking_params("https://example.com/post?%75tm_source=x&a=1%202&b=3#f")
+  debug_assert(clean_pct == "https://example.com/post?a=1%202&b=3#f", "percent-encoded tracker stripped & order/bytes kept: " + clean_pct)
+
+  let clean2 = strip_tracking_params("https://example.com/item?gclid=xyz&igshid=123")
+  debug_assert(clean2 == "https://example.com/item", "all params stripped: " + clean2)
+
+  let clean3 = strip_tracking_params("https://example.com/plain#top")
+  debug_assert(clean3 == "https://example.com/plain#top", "no query untouched: " + clean3)
+}
+
+test "rank_suggestions prioritizes domain/title match and recency" {
+  let items = [
+    SuggestionItem::{ title: "Old Rust Book", url: "https://doc.rust-lang.org/book", source: SuggestionSource::History, last_visited_ms: 100L },
+    SuggestionItem::{ title: "Rust Playground", url: "https://play.rust-lang.org/", source: SuggestionSource::Favorite, last_visited_ms: 200L },
+    SuggestionItem::{ title: "Unrelated Cooking", url: "https://cooking.example.com/", source: SuggestionSource::DesktopTab, last_visited_ms: 999L },
+    SuggestionItem::{ title: "Rustacean Station", url: "https://rustacean-station.org/", source: SuggestionSource::DesktopTab, last_visited_ms: 500L },
+  ]
+  let ranked = rank_suggestions("rust", items, limit=2)
+  debug_assert(ranked.length() == 2, "limit respected")
+  debug_assert(ranked[0].title == "Rust Playground", "favorite prefix match first, got: " + ranked[0].title)
+  debug_assert(ranked[1].title == "Rustacean Station", "newer prefix match second, got: " + ranked[1].title)
+
+  let recent = rank_suggestions("", items, limit=2)
+  debug_assert(recent.length() == 2 && recent[0].title == "Unrelated Cooking", "empty query ranks by recency")
+}

@@ -1,0 +1,114 @@
+///| Lightweight mobile UI sync presentation models aligned with PDR-012 (`v1/devices/<device_id>/`).
+///| Single source of truth for `v1/` JSON wire codecs, `ignore-unknown` preservation, and cross-device
+///| merge state machines lives in `sync/pion/core/` and will be wired into mobile in PR #4.
+
+#derive(Eq)
+pub enum Platform {
+  MacOS
+  Windows
+  IOS
+  Android
+  Unknown(String)
+}
+
+pub fn Platform::to_wire(self : Platform) -> String {
+  match self {
+    MacOS => "macos"
+    Windows => "windows"
+    IOS => "ios"
+    Android => "android"
+    Unknown(raw) => raw
+  }
+}
+
+pub fn Platform::from_wire(s : String) -> Platform {
+  match s {
+    "macos" => Platform::MacOS
+    "windows" => Platform::Windows
+    "ios" => Platform::IOS
+    "android" => Platform::Android
+    other => Platform::Unknown(other)
+  }
+}
+
+pub struct DeviceInfo {
+  pub device_id : String
+  pub name : String
+  pub platform : Platform
+  pub updated_at_ms : Int64
+}
+
+pub struct SyncedTab {
+  pub url : String
+  pub title : String
+  pub space_id : Option[String]
+  pub favicon_url : Option[String]
+  pub pinned : Bool
+  pub last_active_ms : Option[Int64]
+  pub updated_at_ms : Int64
+}
+
+pub struct PinnedTabEntry {
+  pub id : String
+  pub url : String
+  pub title : String
+  pub space_id : String
+  pub favicon_url : Option[String]
+  pub device_id : String
+  pub updated_at_ms : Int64
+  pub deleted_at_ms : Option[Int64]
+}
+
+pub struct SyncedSpace {
+  pub id : String
+  pub name : String
+  pub pinned_tabs : Array[PinnedTabEntry]
+  pub updated_at_ms : Int64
+}
+
+pub struct SyncedFavorite {
+  pub id : String
+  pub url : String
+  pub title : String
+  pub favicon_url : Option[String]
+  pub updated_at_ms : Int64
+}
+
+pub struct DesktopSyncView {
+  pub spaces : Array[SyncedSpace]
+  pub favorites : Array[SyncedFavorite]
+  pub other_devices : Array[(DeviceInfo, Array[SyncedTab])]
+}
+
+#derive(Eq)
+pub enum SyncUiState {
+  SignedOut
+  Syncing
+  Synced(Int64)
+  PausedReauth
+  Error(String)
+}
+
+///| User-facing sync status copy; never leaks raw technical error details into the UI.
+pub fn SyncUiState::message(self : SyncUiState) -> String {
+  match self {
+    SignedOut => "Sign in to keep your Spaces and tabs in sync."
+    Syncing => "Updating your Spaces and tabs..."
+    Synced(_) => "Up to date"
+    PausedReauth => "Sign in again to resume syncing."
+    Error(_) => "Could not update right now."
+  }
+}
+
+///| Builds an entry-level LWW pinned tab entry for `v1/devices/<device_id>/spaces.json`.
+pub fn make_pin_to_space_entry(
+  id : String,
+  url : String,
+  title : String,
+  space_id : String,
+  device_id : String,
+  updated_at_ms : Int64,
+  favicon_url? : String,
+) -> PinnedTabEntry {
+  PinnedTabEntry::{ id, url, title, space_id, favicon_url, device_id, updated_at_ms, deleted_at_ms: None }
+}

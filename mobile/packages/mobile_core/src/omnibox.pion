@@ -1,0 +1,277 @@
+///| Omnibox URL/search classification, tracking parameter stripping, and suggestion ranking.
+
+#derive(Eq)
+pub enum SearchEngine { Google; DuckDuckGo; Kagi; Bing }
+
+pub fn SearchEngine::default() -> SearchEngine { SearchEngine::Google }
+pub fn SearchEngine::label(self : SearchEngine) -> String { match self { Google => "Google"; DuckDuckGo => "DuckDuckGo"; Kagi => "Kagi"; Bing => "Bing" } }
+pub fn SearchEngine::key(self : SearchEngine) -> String { match self { Google => "google"; DuckDuckGo => "duckduckgo"; Kagi => "kagi"; Bing => "bing" } }
+pub fn SearchEngine::from_key(k : String) -> SearchEngine { match k { "duckduckgo" => SearchEngine::DuckDuckGo; "kagi" => SearchEngine::Kagi; "bing" => SearchEngine::Bing; _ => SearchEngine::Google } }
+
+fn omni_to_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  let lo = "abcdefghijklmnopqrstuvwxyz"
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 0x41 && cu <= 0x5A { sb.write_string(lo.slice(cu - 0x41, cu - 0x40)) } else { sb.write_string(s.slice(i, i + 1)) }
+  }
+  sb.to_string()
+}
+
+fn omni_percent_encode(s : String) -> String {
+  let bytes = s.to_bytes()
+  let sb = StringBuilder::new()
+  let hex = "0123456789ABCDEF"
+  let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    let safe = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x2E || b == 0x5F || b == 0x7E
+    if safe { sb.write_string(ascii.slice(b - 0x20, b - 0x1F)) } else {
+      let hi = (b >> 4) & 0xF
+      let lo = b & 0xF
+      sb.write_string("%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn omni_hex_val(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x41 && c <= 0x46 { c - 0x41 + 10 } else if c >= 0x61 && c <= 0x66 { c - 0x61 + 10 } else { -1 }
+}
+
+fn omni_percent_decode_ascii(s : String) -> String {
+  let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  let sb = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(i).to_int() == 0x25 && i + 2 < n {
+      let (hi, lo) = (omni_hex_val(s.code_unit_at(i + 1).to_int()), omni_hex_val(s.code_unit_at(i + 2).to_int()))
+      let v = if hi >= 0 && lo >= 0 { (hi << 4) | lo } else { -1 }
+      if v >= 0x20 && v <= 0x7E { sb.write_string(ascii.slice(v - 0x20, v - 0x1F)); i += 3; continue }
+    }
+    sb.write_string(s.slice(i, i + 1))
+    i += 1
+  }
+  sb.to_string()
+}
+
+pub fn SearchEngine::search_url(self : SearchEngine, query : String) -> String {
+  let q = omni_percent_encode(query)
+  match self {
+    Google => "https://www.google.com/search?q=" + q
+    DuckDuckGo => "https://duckduckgo.com/?q=" + q
+    Kagi => "https://kagi.com/search?q=" + q
+    Bing => "https://www.bing.com/search?q=" + q
+  }
+}
+
+#derive(Eq)
+pub enum OmniboxTarget { Url(String); Search(String, String) }
+pub fn OmniboxTarget::url(self : OmniboxTarget) -> String { match self { Url(u) => u; Search(u, _) => u } }
+
+fn omni_has_forbidden_url_char(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c <= 0x20 || c == 0x7F || c == 0x5C { return true }
+  }
+  false
+}
+
+fn omni_authority(s : String) -> String {
+  let mut end = s.length()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 { end = i; break }
+  }
+  s.slice(0, end)
+}
+
+fn omni_parse_port(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 5 { return None }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c < 0x30 || c > 0x39 { return None }
+  }
+  match s.to_int() { Some(n) if n >= 1 && n <= 65535 => Some(n); _ => None }
+}
+
+fn omni_is_ipv4(host : String) -> Bool {
+  let parts = host.split(".")
+  if parts.length() != 4 { return false }
+  for p in parts {
+    if p.length() == 0 || p.length() > 3 { return false }
+    for i in 0..<p.length() { let c = p.code_unit_at(i).to_int(); if c < 0x30 || c > 0x39 { return false } }
+    match p.to_int() { Some(n) if n >= 0 && n <= 255 => (); _ => return false }
+  }
+  true
+}
+
+fn omni_count_ipv6_groups(part : String, allow_ipv4_tail : Bool) -> Option[Int] {
+  if part == "" { return Some(0) }
+  let segs = part.split(":")
+  let mut count = 0
+  for i in 0..<segs.length() {
+    let seg = segs[i]
+    if seg == "" { return None }
+    if allow_ipv4_tail && i == segs.length() - 1 && seg.contains(".") {
+      if !omni_is_ipv4(seg) { return None }
+      count += 2
+    } else {
+      if seg.length() > 4 { return None }
+      for j in 0..<seg.length() { if omni_hex_val(seg.code_unit_at(j).to_int()) < 0 { return None } }
+      count += 1
+    }
+  }
+  Some(count)
+}
+
+fn omni_is_ipv6_bracket(host : String) -> Bool {
+  if host.length() < 4 || !host.starts_with("[") || !host.ends_with("]") { return false }
+  let inner = host.slice(1, host.length() - 1)
+  let dc = inner.index_of("::")
+  if dc >= 0 {
+    let right = inner.slice(dc + 2, inner.length())
+    if right.contains("::") { return false }
+    match (omni_count_ipv6_groups(inner.slice(0, dc), false), omni_count_ipv6_groups(right, true)) {
+      (Some(l), Some(r)) => l + r < 8
+      _ => false
+    }
+  } else {
+    omni_count_ipv6_groups(inner, true) == Some(8)
+  }
+}
+
+fn omni_is_dns_label(l : String) -> Bool {
+  if l.length() == 0 || l.length() > 63 || l.starts_with("-") || l.ends_with("-") { return false }
+  for i in 0..<l.length() {
+    let c = l.code_unit_at(i).to_int()
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D) { return false }
+  }
+  true
+}
+
+fn omni_is_domain(host : String) -> Bool {
+  if host.length() < 3 || host.length() > 253 || host.starts_with(".") || host.ends_with(".") { return false }
+  let labels = host.split(".")
+  if labels.length() < 2 { return false }
+  for l in labels { if !omni_is_dns_label(l) { return false } }
+  let tld = labels[labels.length() - 1]
+  if tld.length() < 2 { return false }
+  for i in 0..<tld.length() { let c = tld.code_unit_at(i).to_int(); if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)) { return false } }
+  true
+}
+
+fn omni_valid_explicit_host(raw_host : String) -> Bool {
+  if raw_host == "" || raw_host.starts_with(".") { return false }
+  if omni_is_ipv4(raw_host) || omni_is_ipv6_bracket(raw_host) { return true }
+  let host = if raw_host.ends_with(".") { raw_host.slice(0, raw_host.length() - 1) } else { raw_host }
+  if host == "" || host.length() > 253 || host.ends_with(".") { return false }
+  for l in host.split(".") { if !omni_is_dns_label(l) { return false } }
+  true
+}
+
+fn omni_split_host_port(s : String) -> Option[(String, Option[Int])] {
+  let hp = omni_authority(s)
+  if hp == "" || hp.contains("@") { return None }
+  if hp.starts_with("[") {
+    let rb = hp.index_of("]")
+    if rb < 0 { return None }
+    let host = hp.slice(0, rb + 1)
+    if !omni_is_ipv6_bracket(host) { return None }
+    if rb + 1 == hp.length() { return Some((host, None)) }
+    if hp.code_unit_at(rb + 1).to_int() != 0x3A { return None }
+    return match omni_parse_port(hp.slice(rb + 2, hp.length())) { Some(p) => Some((host, Some(p))); None => None }
+  }
+  let colon = hp.index_of(":")
+  if colon < 0 { return Some((hp, None)) }
+  let port_str = hp.slice(colon + 1, hp.length())
+  if port_str.contains(":") { return None }
+  match omni_parse_port(port_str) { Some(p) => Some((hp.slice(0, colon), Some(p))); None => None }
+}
+
+pub fn resolve_input(input : String, engine~ : SearchEngine = SearchEngine::Google) -> OmniboxTarget {
+  let trimmed = input.trim()
+  if trimmed == "" || omni_has_forbidden_url_char(trimmed) { return OmniboxTarget::Search(engine.search_url(trimmed), trimmed) }
+  let lower = omni_to_lower(trimmed)
+  if lower.starts_with("https://") || lower.starts_with("http://") {
+    let rest = if lower.starts_with("https://") { lower.slice(8, lower.length()) } else { lower.slice(7, lower.length()) }
+    return match omni_split_host_port(rest) {
+      Some((host, _)) if omni_valid_explicit_host(host) => OmniboxTarget::Url(trimmed)
+      _ => OmniboxTarget::Search(engine.search_url(trimmed), trimmed)
+    }
+  }
+  match omni_split_host_port(lower) {
+    Some((host, _)) => {
+      if host == "localhost" || omni_is_ipv4(host) || omni_is_ipv6_bracket(host) { return OmniboxTarget::Url("http://" + trimmed) }
+      if omni_is_domain(host) { return OmniboxTarget::Url("https://" + trimmed) }
+    }
+    None => ()
+  }
+  OmniboxTarget::Search(engine.search_url(trimmed), trimmed)
+}
+
+fn omni_is_tracking_key(raw_key : String) -> Bool {
+  let k = omni_to_lower(omni_percent_decode_ascii(raw_key))
+  k.starts_with("utm_") || k == "fbclid" || k == "gclid" || k == "dclid" || k == "igshid" || k == "mc_cid" || k == "mc_eid" || k == "ref_src" || k == "si"
+}
+
+pub fn strip_tracking_params(url : String) -> String {
+  let hi = url.index_of("#")
+  let (before_hash, hash) = if hi >= 0 { (url.slice(0, hi), url.slice(hi, url.length())) } else { (url, "") }
+  let qi = before_hash.index_of("?")
+  if qi < 0 { return url }
+  let base = before_hash.slice(0, qi)
+  let kept : Array[String] = []
+  for pair in before_hash.slice(qi + 1, before_hash.length()).split("&") {
+    if pair == "" { continue }
+    let ei = pair.index_of("=")
+    if !omni_is_tracking_key(if ei >= 0 { pair.slice(0, ei) } else { pair }) { kept.push(pair) }
+  }
+  if kept.length() == 0 { base + hash } else { base + "?" + kept.join("&") + hash }
+}
+
+#derive(Eq)
+pub enum SuggestionSource { History; Favorite; DesktopTab }
+
+pub struct SuggestionItem {
+  pub title : String
+  pub url : String
+  pub source : SuggestionSource
+  pub last_visited_ms : Int64
+}
+
+fn omni_score_item(q : String, item : SuggestionItem) -> Int {
+  let title = omni_to_lower(item.title)
+  let url_l = omni_to_lower(item.url)
+  let si = url_l.index_of("://")
+  let rest = if si >= 0 { url_l.slice(si + 3, url_l.length()) } else { url_l }
+  let host = match omni_split_host_port(rest) { Some((h, _)) => h; None => omni_authority(rest) }
+  let base = if host.starts_with(q) { 120 } else if title.starts_with(q) { 100 } else if host.contains(q) { 80 } else if title.contains(q) { 60 } else if url_l.contains(q) { 30 } else { 0 }
+  if base == 0 { return 0 }
+  base + match item.source { Favorite => 40; DesktopTab => 10; History => 0 }
+}
+
+pub fn rank_suggestions(query : String, items : Array[SuggestionItem], limit~ : Int = 8) -> Array[SuggestionItem] {
+  if limit <= 0 { return [] }
+  let q = omni_to_lower(query.trim())
+  let scored : Array[(Int, SuggestionItem)] = []
+  for item in items {
+    let s = if q == "" { 1 } else { omni_score_item(q, item) }
+    if s > 0 { scored.push((s, item)) }
+  }
+  let n = scored.length()
+  for i in 1..<n {
+    let cur = scored[i]
+    let mut j = i
+    while j > 0 && (cur.0 > scored[j - 1].0 || (cur.0 == scored[j - 1].0 && cur.1.last_visited_ms > scored[j - 1].1.last_visited_ms)) {
+      scored[j] = scored[j - 1]
+      j -= 1
+    }
+    scored[j] = cur
+  }
+  let out : Array[SuggestionItem] = []
+  let take = if n < limit { n } else { limit }
+  for i in 0..<take { out.push(scored[i].1) }
+  out
+}
