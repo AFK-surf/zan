@@ -529,6 +529,7 @@ enum class PageMenuWarmAcquireResult {
   kMiss,
   kReuseSameParent,
   kEvictDifferentParentAndMiss,
+  kEvictLoaderMismatchAndMiss,
 };
 
 enum class PageMenuWarmParkResult {
@@ -544,11 +545,13 @@ class PageMenuWarmPoolState {
   bool has_slot() const { return slot_id_ != 0; }
   uint64_t slot_id() const { return slot_id_; }
   uintptr_t parent_key() const { return parent_key_; }
+  uintptr_t loader_key() const { return loader_key_; }
   int64_t parked_at_ms() const { return parked_at_ms_; }
 
   PageMenuWarmAcquireResult TryAcquire(uintptr_t parent_key,
                                        bool parent_alive,
-                                       uint64_t* slot_out = nullptr) {
+                                       uint64_t* slot_out = nullptr,
+                                       uintptr_t loader_key = 0) {
     if (slot_out) {
       *slot_out = 0;
     }
@@ -559,10 +562,14 @@ class PageMenuWarmPoolState {
       return PageMenuWarmAcquireResult::kMiss;
     }
     const uint64_t id = slot_id_;
+    const bool same_loader = loader_key_ == loader_key;
     const bool same_parent = parent_key_ == parent_key;
     Clear();
     if (slot_out) {
       *slot_out = id;
+    }
+    if (!same_loader) {
+      return PageMenuWarmAcquireResult::kEvictLoaderMismatchAndMiss;
     }
     return same_parent
                ? PageMenuWarmAcquireResult::kReuseSameParent
@@ -575,7 +582,8 @@ class PageMenuWarmPoolState {
                                  bool teardown_now,
                                  bool surface_healthy,
                                  int64_t now_ms,
-                                 uint64_t* evicted_slot_out = nullptr) {
+                                 uint64_t* evicted_slot_out = nullptr,
+                                 uintptr_t loader_key = 0) {
     if (evicted_slot_out) {
       *evicted_slot_out = 0;
     }
@@ -589,6 +597,7 @@ class PageMenuWarmPoolState {
     }
     slot_id_ = slot_id;
     parent_key_ = parent_key;
+    loader_key_ = loader_key;
     parked_at_ms_ = now_ms;
     return had_old ? PageMenuWarmParkResult::kReplacedAndParked
                    : PageMenuWarmParkResult::kParked;
@@ -623,17 +632,42 @@ class PageMenuWarmPoolState {
     return true;
   }
 
+  bool ReclaimForLoader(uintptr_t loader_key,
+                        uint64_t* evicted_slot_out = nullptr) {
+    if (evicted_slot_out) {
+      *evicted_slot_out = 0;
+    }
+    if (!has_slot() || loader_key_ != loader_key) {
+      return false;
+    }
+    if (evicted_slot_out) {
+      *evicted_slot_out = slot_id_;
+    }
+    Clear();
+    return true;
+  }
+
  private:
   void Clear() {
     slot_id_ = 0;
     parent_key_ = 0;
+    loader_key_ = 0;
     parked_at_ms_ = 0;
   }
 
   uint64_t slot_id_ = 0;
   uintptr_t parent_key_ = 0;
+  uintptr_t loader_key_ = 0;
   int64_t parked_at_ms_ = 0;
 };
+
+inline constexpr bool ShouldUsePageMenuLegacyVsyncPump(bool is_remote_loader) {
+  return !is_remote_loader;
+}
+
+inline constexpr bool ShouldUsePageMenuLegacyPresent(bool is_remote_loader) {
+  return !is_remote_loader;
+}
 
 // Stale invokes from a closed or parked surface are silently dropped.
 inline bool PageMenuShouldDispatchInvoke(bool has_active_owner,
