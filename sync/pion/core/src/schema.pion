@@ -19,12 +19,12 @@ pub fn parse_device_meta_value(jval : json::JsonValue) -> Result[DeviceMeta, Str
   let f = as_obj(jval, "meta.json")?
   let known = ["schema_version", "device_id", "device_name", "platform", "app_version", "updated_at_ms"]
   Ok(DeviceMeta::{
-    schema_version: j_get_i64(f, "schema_version").unwrap_or(1L).to_int(),
-    device_id: j_get_str(f, "device_id").unwrap_or(""),
-    device_name: j_get_str(f, "device_name").unwrap_or(""),
-    platform: j_get_str(f, "platform").unwrap_or(""),
-    app_version: j_get_str(f, "app_version").unwrap_or(""),
-    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    schema_version: opt_i64(f, "schema_version", "meta.json")?.unwrap_or(1L).to_int(),
+    device_id: opt_str(f, "device_id", "meta.json")?.unwrap_or(""),
+    device_name: opt_str(f, "device_name", "meta.json")?.unwrap_or(""),
+    platform: opt_str(f, "platform", "meta.json")?.unwrap_or(""),
+    app_version: opt_str(f, "app_version", "meta.json")?.unwrap_or(""),
+    updated_at_ms: opt_i64(f, "updated_at_ms", "meta.json")?.unwrap_or(0L),
     extra: j_collect_extra(f, known),
   })
 }
@@ -58,13 +58,13 @@ pub fn parse_tab_record_value(jval : json::JsonValue) -> Result[TabRecord, Strin
   let f = as_obj(jval, "tab record")?
   let known = ["title", "url", "space_id", "favicon_url", "updated_at_ms", "pinned", "last_active_ms"]
   Ok(TabRecord::{
-    title: j_get_str(f, "title").unwrap_or(""),
-    url: j_get_str(f, "url").unwrap_or(""),
-    space_id: j_get_str(f, "space_id"),
-    favicon_url: j_get_str(f, "favicon_url"),
-    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
-    pinned: j_get_bool(f, "pinned"),
-    last_active_ms: j_get_i64(f, "last_active_ms"),
+    title: opt_str(f, "title", "tab record")?.unwrap_or(""),
+    url: opt_str(f, "url", "tab record")?.unwrap_or(""),
+    space_id: opt_null_str(f, "space_id", "tab record")?,
+    favicon_url: opt_null_str(f, "favicon_url", "tab record")?,
+    updated_at_ms: opt_i64(f, "updated_at_ms", "tab record")?.unwrap_or(0L),
+    pinned: opt_null_bool(f, "pinned", "tab record")?,
+    last_active_ms: opt_null_i64(f, "last_active_ms", "tab record")?,
     extra: j_collect_extra(f, known),
   })
 }
@@ -87,10 +87,10 @@ pub struct TabsDoc { pub platform : String; pub updated_at_ms : Int64; pub tabs 
 pub fn parse_tabs_doc_value(jval : json::JsonValue) -> Result[TabsDoc, String] {
   let f = as_obj(jval, "tabs.json")?
   let tabs : Array[TabRecord] = []
-  if j_get_arr(f, "tabs") is Some(items) { for it in items { tabs.push(parse_tab_record_value(it)?) } }
+  if opt_arr(f, "tabs", "tabs.json")? is Some(items) { for it in items { tabs.push(parse_tab_record_value(it)?) } }
   Ok(TabsDoc::{
-    platform: j_get_str(f, "platform").unwrap_or(""),
-    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    platform: opt_str(f, "platform", "tabs.json")?.unwrap_or(""),
+    updated_at_ms: opt_i64(f, "updated_at_ms", "tabs.json")?.unwrap_or(0L),
     tabs,
     extra: j_collect_extra(f, ["platform", "updated_at_ms", "tabs"]),
   })
@@ -118,10 +118,10 @@ pub fn history_visit_key(v : HistoryVisit) -> String {
 pub fn parse_history_visit_value(jval : json::JsonValue) -> Result[HistoryVisit, String] {
   let f = as_obj(jval, "history visit")?
   Ok(HistoryVisit::{
-    url: j_get_str(f, "url").unwrap_or(""),
-    title: j_get_str(f, "title").unwrap_or(""),
-    visited_at_ms: j_get_i64(f, "visited_at_ms").unwrap_or(0L),
-    visit_id: j_get_str(f, "visit_id").unwrap_or(""),
+    url: opt_str(f, "url", "history visit")?.unwrap_or(""),
+    title: opt_str(f, "title", "history visit")?.unwrap_or(""),
+    visited_at_ms: opt_i64(f, "visited_at_ms", "history visit")?.unwrap_or(0L),
+    visit_id: opt_str(f, "visit_id", "history visit")?.unwrap_or(""),
     extra: j_collect_extra(f, ["url", "title", "visited_at_ms", "visit_id"]),
   })
 }
@@ -143,8 +143,8 @@ pub fn history_delete_key(d : HistoryDelete) -> String { d.url + "|" + d.deleted
 pub fn parse_history_delete_value(jval : json::JsonValue) -> Result[HistoryDelete, String] {
   let f = as_obj(jval, "history delete")?
   Ok(HistoryDelete::{
-    url: j_get_str(f, "url").unwrap_or(""),
-    deleted_at_ms: j_get_i64(f, "deleted_at_ms").unwrap_or(0L),
+    url: opt_str(f, "url", "history delete")?.unwrap_or(""),
+    deleted_at_ms: opt_i64(f, "deleted_at_ms", "history delete")?.unwrap_or(0L),
     extra: j_collect_extra(f, ["url", "deleted_at_ms"]),
   })
 }
@@ -163,19 +163,19 @@ pub fn history_delete_to_json(d : HistoryDelete) -> json::JsonValue {
 ///| and string `title` (when present), while preserving extra unknown fields.
 pub fn parse_strict_history_visit_value(jval : json::JsonValue) -> Result[HistoryVisit, String] {
   let f = as_obj(jval, "history visit")?
-  match j_get(f, "url") {
+  match j_get_unique(f, "url", "history visit")? {
     Some(json::JsonValue::JStr(u)) if u.length() > 0 => ()
     _ => return Err("history visit missing non-empty string 'url'")
   }
-  match j_get(f, "visit_id") {
+  match j_get_unique(f, "visit_id", "history visit")? {
     Some(json::JsonValue::JStr(_)) => ()
     _ => return Err("history visit missing string 'visit_id'")
   }
-  match j_get(f, "visited_at_ms") {
+  match j_get_unique(f, "visited_at_ms", "history visit")? {
     Some(json::JsonValue::JInt(_)) => ()
     _ => return Err("history visit missing integer 'visited_at_ms'")
   }
-  match j_get(f, "title") {
+  match j_get_unique(f, "title", "history visit")? {
     None | Some(json::JsonValue::JStr(_)) => ()
     Some(_) => return Err("history visit field 'title' must be a string")
   }
@@ -190,11 +190,11 @@ pub fn parse_strict_history_visit(line : String) -> Result[HistoryVisit, String]
 ///| requires non-empty string `url` and integer `deleted_at_ms`, preserving unknown fields.
 pub fn parse_strict_history_delete_value(jval : json::JsonValue) -> Result[HistoryDelete, String] {
   let f = as_obj(jval, "history delete")?
-  match j_get(f, "url") {
+  match j_get_unique(f, "url", "history delete")? {
     Some(json::JsonValue::JStr(u)) if u.length() > 0 => ()
     _ => return Err("history delete missing non-empty string 'url'")
   }
-  match j_get(f, "deleted_at_ms") {
+  match j_get_unique(f, "deleted_at_ms", "history delete")? {
     Some(json::JsonValue::JInt(_)) => ()
     _ => return Err("history delete missing integer 'deleted_at_ms'")
   }
@@ -226,12 +226,12 @@ pub fn parse_strict_jsonl_deletes_incremental(chunk : Bytes, cursor : Int64) -> 
 ///| Strictly validate `history_visits` and `history_deletes` arrays inside raw `outbox.json`.
 pub fn validate_outbox_history_raw(oraw : String) -> Result[Unit, String] {
   let f = parse_obj(oraw, "outbox.json")?
-  match j_get(f, "history_visits") {
+  match j_get_unique(f, "history_visits", "outbox.json")? {
     None => ()
     Some(json::JsonValue::JArr(items)) => { for it in items { let _ = parse_strict_history_visit_value(it)? } }
     Some(_) => return Err("outbox.json field 'history_visits' must be an array")
   }
-  match j_get(f, "history_deletes") {
+  match j_get_unique(f, "history_deletes", "outbox.json")? {
     None => ()
     Some(json::JsonValue::JArr(items)) => { for it in items { let _ = parse_strict_history_delete_value(it)? } }
     Some(_) => return Err("outbox.json field 'history_deletes' must be an array")
@@ -243,7 +243,7 @@ pub struct LwwEntry { pub id : String; pub updated_at_ms : Int64; pub deleted_at
 
 pub fn parse_lww_entry_value(jval : json::JsonValue, strip_ext_secrets : Bool = false) -> Result[LwwEntry, String] {
   let fields = as_obj(jval, "LWW entry")?
-  let id = match j_get_str(fields, "id") {
+  let id = match opt_str(fields, "id", "LWW entry")? {
     Some(s) if s.length() > 0 => s
     _ => return Err("LWW entry missing id")
   }
@@ -259,16 +259,101 @@ pub fn parse_lww_entry_value(jval : json::JsonValue, strip_ext_secrets : Bool = 
   }
   Ok(LwwEntry::{
     id,
-    updated_at_ms: j_get_i64(fields, "updated_at_ms").unwrap_or(0L),
-    deleted_at_ms: j_get_i64(fields, "deleted_at_ms"),
+    updated_at_ms: opt_i64(fields, "updated_at_ms", "LWW entry")?.unwrap_or(0L),
+    deleted_at_ms: opt_null_i64(fields, "deleted_at_ms", "LWW entry")?,
     raw_fields: kept,
   })
 }
 
-fn parse_lww_arr(fields : Array[json::JsonField], key : String, strip : Bool = false) -> Result[Array[LwwEntry], String] {
+fn validate_opt_null_str_or_obj(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Unit, String] {
+  match j_get_unique(fields, key, ctx)? {
+    None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JStr(_)) | Some(json::JsonValue::JObj(_)) => Ok(())
+    Some(_) => Err(ctx + " field '" + key + "' must be a string, object, or null")
+  }
+}
+
+fn validate_lww_known_fields(
+  fields : Array[json::JsonField], collection : String, ctx : String, is_tombstone : Bool,
+) -> Result[Unit, String] {
+  match collection {
+    "spaces" => {
+      let _ = opt_str(fields, "name", ctx)?
+      let _ = opt_null_str(fields, "icon", ctx)?
+      let _ = opt_null_str(fields, "color", ctx)?
+      let _ = validate_opt_null_str_or_obj(fields, "theme", ctx)?
+      let _ = opt_null_i64(fields, "order", ctx)?
+    }
+    "favorites" => {
+      let _ = opt_str(fields, "title", ctx)?
+      let _ = opt_str(fields, "url", ctx)?
+      let _ = opt_null_str(fields, "space_id", ctx)?
+      let _ = opt_null_str(fields, "favicon_url", ctx)?
+      let _ = opt_null_i64(fields, "order", ctx)?
+    }
+    "folders" => {
+      let _ = opt_str(fields, "title", ctx)?
+      let _ = opt_null_str(fields, "space_id", ctx)?
+      let _ = opt_null_str(fields, "parent_id", ctx)?
+      let _ = opt_null_i64(fields, "order", ctx)?
+      let _ = opt_bool(fields, "collapsed", ctx)?
+    }
+    "pinnedTabs" => {
+      let _ = opt_str(fields, "title", ctx)?
+      if is_tombstone {
+        let _ = opt_null_str(fields, "url", ctx)?
+        let _ = opt_null_str(fields, "space_id", ctx)?
+      } else {
+        match opt_str(fields, "url", ctx)? {
+          Some(s) if trim_ws(s) != "" => ()
+          _ => return Err(ctx + " missing required non-empty string 'url'")
+        }
+        match opt_str(fields, "space_id", ctx)? {
+          Some(s) if trim_ws(s) != "" => ()
+          _ => return Err(ctx + " missing required non-empty string 'space_id'")
+        }
+      }
+      let _ = opt_null_str(fields, "folder_id", ctx)?
+      let _ = opt_null_str(fields, "favicon_url", ctx)?
+      let _ = opt_null_i64(fields, "order", ctx)?
+    }
+    "archivedTabs" => {
+      let _ = opt_str(fields, "title", ctx)?
+      let _ = opt_str(fields, "url", ctx)?
+      let _ = opt_null_str(fields, "space_id", ctx)?
+      let _ = opt_null_i64(fields, "archived_at_ms", ctx)?
+    }
+    "boosts" => {
+      let _ = opt_str(fields, "name", ctx)?
+      let _ = opt_str(fields, "domain", ctx)?
+      let _ = opt_bool(fields, "enabled", ctx)?
+      let _ = opt_str(fields, "css", ctx)?
+      let _ = opt_str(fields, "js", ctx)?
+    }
+    "bookmarks" => {
+      let _ = opt_str(fields, "title", ctx)?
+      let _ = opt_null_str(fields, "url", ctx)?
+      let _ = opt_null_str(fields, "parent_id", ctx)?
+      let _ = opt_null_i64(fields, "order", ctx)?
+    }
+    "extensions" => {
+      let _ = opt_bool(fields, "enabled", ctx)?
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+fn parse_lww_arr(
+  fields : Array[json::JsonField], key : String, ctx : String, strip : Bool = false,
+) -> Result[Array[LwwEntry], String] {
   let out : Array[LwwEntry] = []
-  if j_get_arr(fields, key) is Some(items) {
-    for it in items { out.push(parse_lww_entry_value(it, strip_ext_secrets=strip)?) }
+  let item_ctx = ctx + "." + key
+  if opt_arr(fields, key, ctx)? is Some(items) {
+    for it in items {
+      let entry = parse_lww_entry_value(it, strip_ext_secrets=strip)?
+      let _ = validate_lww_known_fields(entry.raw_fields, key, item_ctx, entry.deleted_at_ms.is_some())?
+      out.push(entry)
+    }
   }
   Ok(out)
 }
@@ -298,13 +383,13 @@ pub fn parse_spaces_doc_value(jval : json::JsonValue) -> Result[SpacesDoc, Strin
   let f = as_obj(jval, "spaces.json")?
   let known = ["updated_at_ms", "spaces", "favorites", "folders", "pinnedTabs", "archivedTabs", "boosts"]
   Ok(SpacesDoc::{
-    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
-    spaces: parse_lww_arr(f, "spaces")?,
-    favorites: parse_lww_arr(f, "favorites")?,
-    folders: parse_lww_arr(f, "folders")?,
-    pinned_tabs: parse_lww_arr(f, "pinnedTabs")?,
-    archived_tabs: parse_lww_arr(f, "archivedTabs")?,
-    boosts: parse_lww_arr(f, "boosts")?,
+    updated_at_ms: opt_i64(f, "updated_at_ms", "spaces.json")?.unwrap_or(0L),
+    spaces: parse_lww_arr(f, "spaces", "spaces.json")?,
+    favorites: parse_lww_arr(f, "favorites", "spaces.json")?,
+    folders: parse_lww_arr(f, "folders", "spaces.json")?,
+    pinned_tabs: parse_lww_arr(f, "pinnedTabs", "spaces.json")?,
+    archived_tabs: parse_lww_arr(f, "archivedTabs", "spaces.json")?,
+    boosts: parse_lww_arr(f, "boosts", "spaces.json")?,
     extra: j_collect_extra(f, known),
   })
 }
@@ -328,7 +413,11 @@ pub struct BookmarksDoc { pub updated_at_ms : Int64; pub bookmarks : Array[LwwEn
 pub fn empty_bookmarks_doc() -> BookmarksDoc { BookmarksDoc::{ updated_at_ms: 0L, bookmarks: [], extra: [] } }
 pub fn parse_bookmarks_doc_value(jval : json::JsonValue) -> Result[BookmarksDoc, String] {
   let f = as_obj(jval, "bookmarks.json")?
-  Ok(BookmarksDoc::{ updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L), bookmarks: parse_lww_arr(f, "bookmarks")?, extra: j_collect_extra(f, ["updated_at_ms", "bookmarks"]) })
+  Ok(BookmarksDoc::{
+    updated_at_ms: opt_i64(f, "updated_at_ms", "bookmarks.json")?.unwrap_or(0L),
+    bookmarks: parse_lww_arr(f, "bookmarks", "bookmarks.json")?,
+    extra: j_collect_extra(f, ["updated_at_ms", "bookmarks"]),
+  })
 }
 pub fn parse_bookmarks_doc(raw : String) -> Result[BookmarksDoc, String] { parse_bookmarks_doc_value(json::parse(raw)?) }
 pub fn bookmarks_doc_to_json(d : BookmarksDoc) -> json::JsonValue {
@@ -344,7 +433,11 @@ pub struct ExtensionsDoc { pub updated_at_ms : Int64; pub extensions : Array[Lww
 pub fn empty_extensions_doc() -> ExtensionsDoc { ExtensionsDoc::{ updated_at_ms: 0L, extensions: [], extra: [] } }
 pub fn parse_extensions_doc_value(jval : json::JsonValue) -> Result[ExtensionsDoc, String] {
   let f = as_obj(jval, "extensions.json")?
-  Ok(ExtensionsDoc::{ updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L), extensions: parse_lww_arr(f, "extensions", strip=true)?, extra: j_collect_extra(f, ["updated_at_ms", "extensions"]) })
+  Ok(ExtensionsDoc::{
+    updated_at_ms: opt_i64(f, "updated_at_ms", "extensions.json")?.unwrap_or(0L),
+    extensions: parse_lww_arr(f, "extensions", "extensions.json", strip=true)?,
+    extra: j_collect_extra(f, ["updated_at_ms", "extensions"]),
+  })
 }
 pub fn parse_extensions_doc(raw : String) -> Result[ExtensionsDoc, String] { parse_extensions_doc_value(json::parse(raw)?) }
 pub fn extensions_doc_to_json(d : ExtensionsDoc) -> json::JsonValue {
@@ -422,33 +515,57 @@ pub fn content_cache_entry(file_id : String, version : String, sha256 : String) 
   file_id + "|" + version + "|" + sha256
 }
 
-fn parse_str_map(fields : Array[json::JsonField], key : String) -> Map[String, String] {
+fn parse_str_map_strict(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Map[String, String], String] {
   let out : Map[String, String] = Map::new()
-  if j_get(fields, key) is Some(json::JsonValue::JObj(m)) {
-    for e in m { if e.value is json::JsonValue::JStr(v) { out.set(e.key, v) } }
+  match j_get_unique(fields, key, ctx)? {
+    None => Ok(out)
+    Some(json::JsonValue::JObj(m)) => {
+      for e in m {
+        if out.get(e.key).is_some() { return Err(ctx + " duplicate key '" + key + "." + e.key + "'") }
+        match e.value {
+          json::JsonValue::JStr(v) => out.set(e.key, v)
+          _ => return Err(ctx + " field '" + key + "." + e.key + "' must be a string")
+        }
+      }
+      Ok(out)
+    }
+    Some(_) => Err(ctx + " field '" + key + "' must be an object")
   }
-  out
+}
+
+fn parse_i64_map_strict(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Map[String, Int64], String] {
+  let out : Map[String, Int64] = Map::new()
+  match j_get_unique(fields, key, ctx)? {
+    None => Ok(out)
+    Some(json::JsonValue::JObj(m)) => {
+      for e in m {
+        if out.get(e.key).is_some() { return Err(ctx + " duplicate key '" + key + "." + e.key + "'") }
+        match e.value {
+          json::JsonValue::JInt(v) => out.set(e.key, v)
+          _ => return Err(ctx + " field '" + key + "." + e.key + "' must be an integer")
+        }
+      }
+      Ok(out)
+    }
+    Some(_) => Err(ctx + " field '" + key + "' must be an object")
+  }
 }
 
 pub fn parse_sync_state_doc(raw : String) -> Result[SyncStateDoc, String] {
   let f = parse_obj(raw, "state.json")?
-  let history_cursors : Map[String, Int64] = Map::new()
-  if j_get(f, "history_cursors") is Some(json::JsonValue::JObj(m)) {
-    for e in m { if e.value is json::JsonValue::JInt(v) { history_cursors.set(e.key, v) } }
-  }
-  let account_email = match j_get_str(f, "account_email") {
+  let account_email = match opt_null_str(f, "account_email", "state.json")? {
     Some(e) if e.length() > 0 => Some(e)
     _ => None
   }
   Ok(SyncStateDoc::{
-    device_id: j_get_str(f, "device_id").unwrap_or(""),
+    device_id: opt_str(f, "device_id", "state.json")?.unwrap_or(""),
     account_email,
-    file_ids: parse_str_map(f, "file_ids"),
-    history_cursors,
-    history_cursor_fids: parse_str_map(f, "history_cursor_fids"),
-    last_sync_ms: j_get_i64(f, "last_sync_ms").unwrap_or(0L),
-    content_hashes: parse_str_map(f, "content_hashes"),
-    next_retry_ms: j_get_i64(f, "next_retry_ms").unwrap_or(0L),
+    file_ids: parse_str_map_strict(f, "file_ids", "state.json")?,
+    history_cursors: parse_i64_map_strict(f, "history_cursors", "state.json")?,
+    history_cursor_fids: parse_str_map_strict(f, "history_cursor_fids", "state.json")?,
+    last_sync_ms: opt_i64(f, "last_sync_ms", "state.json")?.unwrap_or(0L),
+    content_hashes: parse_str_map_strict(f, "content_hashes", "state.json")?,
+    next_retry_ms: opt_i64(f, "next_retry_ms", "state.json")?.unwrap_or(0L),
   })
 }
 
@@ -496,17 +613,32 @@ pub struct OutboxDoc {
 pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
   let f = parse_obj(raw, "outbox.json")?
   let hv : Array[HistoryVisit] = []
-  if j_get_arr(f, "history_visits") is Some(items) { for it in items { hv.push(parse_history_visit_value(it)?) } }
+  if opt_arr(f, "history_visits", "outbox.json")? is Some(items) { for it in items { hv.push(parse_history_visit_value(it)?) } }
   let hd : Array[HistoryDelete] = []
-  if j_get_arr(f, "history_deletes") is Some(items) { for it in items { hd.push(parse_history_delete_value(it)?) } }
+  if opt_arr(f, "history_deletes", "outbox.json")? is Some(items) { for it in items { hd.push(parse_history_delete_value(it)?) } }
   Ok(OutboxDoc::{
-    meta: match j_get(f, "meta") { Some(v) => Some(parse_device_meta_value(v)?), None => None },
-    tabs: match j_get(f, "tabs") { Some(v) => Some(parse_tabs_doc_value(v)?), None => None },
+    meta: match j_get_unique(f, "meta", "outbox.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(v) => Some(parse_device_meta_value(v)?)
+    },
+    tabs: match j_get_unique(f, "tabs", "outbox.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(v) => Some(parse_tabs_doc_value(v)?)
+    },
     history_visits: hv,
     history_deletes: hd,
-    spaces: match j_get(f, "spaces") { Some(v) => Some(parse_spaces_doc_value(v)?), None => None },
-    bookmarks: match j_get(f, "bookmarks") { Some(v) => Some(parse_bookmarks_doc_value(v)?), None => None },
-    extensions: match j_get(f, "extensions") { Some(v) => Some(parse_extensions_doc_value(v)?), None => None },
+    spaces: match j_get_unique(f, "spaces", "outbox.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(v) => Some(parse_spaces_doc_value(v)?)
+    },
+    bookmarks: match j_get_unique(f, "bookmarks", "outbox.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(v) => Some(parse_bookmarks_doc_value(v)?)
+    },
+    extensions: match j_get_unique(f, "extensions", "outbox.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(v) => Some(parse_extensions_doc_value(v)?)
+    },
   })
 }
 
@@ -522,12 +654,12 @@ pub struct OtherDeviceTabs {
 pub fn parse_other_device_tabs_value(jval : json::JsonValue) -> Result[OtherDeviceTabs, String] {
   let f = as_obj(jval, "other_device")?
   let tabs : Array[TabRecord] = []
-  if j_get_arr(f, "tabs") is Some(items) { for it in items { tabs.push(parse_tab_record_value(it)?) } }
+  if opt_arr(f, "tabs", "other_device")? is Some(items) { for it in items { tabs.push(parse_tab_record_value(it)?) } }
   Ok(OtherDeviceTabs::{
-    device_id: j_get_str(f, "device_id").unwrap_or(""),
-    device_name: j_get_str(f, "device_name").unwrap_or(""),
-    platform: j_get_str(f, "platform").unwrap_or(""),
-    updated_at_ms: j_get_i64(f, "updated_at_ms").unwrap_or(0L),
+    device_id: opt_str(f, "device_id", "other_device")?.unwrap_or(""),
+    device_name: opt_str(f, "device_name", "other_device")?.unwrap_or(""),
+    platform: opt_str(f, "platform", "other_device")?.unwrap_or(""),
+    updated_at_ms: opt_i64(f, "updated_at_ms", "other_device")?.unwrap_or(0L),
     tabs,
     extra: j_collect_extra(f, ["device_id", "device_name", "platform", "updated_at_ms", "tabs"]),
   })
@@ -545,7 +677,7 @@ pub struct InboxDoc {
 }
 
 fn req_str_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[String, String] {
-  match j_get(fields, key) {
+  match j_get_unique(fields, key, ctx)? {
     Some(json::JsonValue::JStr(s)) => Ok(s)
     Some(_) => Err(ctx + " field '" + key + "' must be a string")
     None => Err(ctx + " missing required field '" + key + "'")
@@ -553,7 +685,7 @@ fn req_str_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> R
 }
 
 fn req_i64_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Int64, String] {
-  match j_get(fields, key) {
+  match j_get_unique(fields, key, ctx)? {
     Some(json::JsonValue::JInt(v)) => Ok(v)
     Some(_) => Err(ctx + " field '" + key + "' must be an integer")
     None => Err(ctx + " missing required field '" + key + "'")
@@ -561,7 +693,7 @@ fn req_i64_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> R
 }
 
 fn req_arr_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Array[json::JsonValue], String] {
-  match j_get(fields, key) {
+  match j_get_unique(fields, key, ctx)? {
     Some(json::JsonValue::JArr(items)) => Ok(items)
     Some(_) => Err(ctx + " field '" + key + "' must be an array")
     None => Err(ctx + " missing required field '" + key + "'")
@@ -569,7 +701,7 @@ fn req_arr_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> R
 }
 
 fn req_obj_val(fields : Array[json::JsonField], key : String) -> Result[json::JsonValue, String] {
-  match j_get(fields, key) {
+  match j_get_unique(fields, key, "inbox.json")? {
     Some(json::JsonValue::JObj(v)) => Ok(json::JsonValue::JObj(v))
     Some(_) => Err("inbox.json field '" + key + "' must be an object")
     None => Err("inbox.json missing required field '" + key + "'")
@@ -682,7 +814,7 @@ pub fn inbox_doc_to_json(doc : InboxDoc) -> json::JsonValue {
     jf_s(df, "platform", d.platform)
     jf_i(df, "updated_at_ms", d.updated_at_ms)
     jf_v(df, "tabs", json::JsonValue::JArr(tv))
-    j_append_extra(df, d.extra)
+    j_append_extra(df, j_collect_extra(d.extra, ["device_id", "device_name", "platform", "updated_at_ms", "tabs"]))
     dv.push(json::JsonValue::JObj(df))
   }
   let vv : Array[json::JsonValue] = []
@@ -911,10 +1043,13 @@ fn trailing_jsonl_tail(chunk : Bytes, consumed : Int) -> String {
 pub fn append_jsonl_visits(existing : Bytes, new_visits : Array[HistoryVisit]) -> Result[Option[Bytes], String] {
   let seen : Map[String, Bool] = Map::new()
   let (existing_lines, consumed) = parse_jsonl_incremental(existing, 0L)
-  for ln in existing_lines { if parse_history_visit(ln) is Ok(v) { seen.set(history_visit_key(v), true) } }
+  for ln in existing_lines {
+    let v = parse_strict_history_visit(ln)?
+    seen.set(history_visit_key(v), true)
+  }
   let tail = trailing_jsonl_tail(existing, consumed.to_int())
   if tail.length() > 0 {
-    let tv = parse_history_visit(tail)?
+    let tv = parse_strict_history_visit(tail)?
     seen.set(history_visit_key(tv), true)
   }
   let sb = StringBuilder()
@@ -934,10 +1069,13 @@ pub fn append_jsonl_visits(existing : Bytes, new_visits : Array[HistoryVisit]) -
 pub fn append_jsonl_deletes(existing : Bytes, new_deletes : Array[HistoryDelete]) -> Result[Option[Bytes], String] {
   let seen : Map[String, Bool] = Map::new()
   let (existing_lines, consumed) = parse_jsonl_incremental(existing, 0L)
-  for ln in existing_lines { if parse_history_delete(ln) is Ok(d) { seen.set(history_delete_key(d), true) } }
+  for ln in existing_lines {
+    let d = parse_strict_history_delete(ln)?
+    seen.set(history_delete_key(d), true)
+  }
   let tail = trailing_jsonl_tail(existing, consumed.to_int())
   if tail.length() > 0 {
-    let td = parse_history_delete(tail)?
+    let td = parse_strict_history_delete(tail)?
     seen.set(history_delete_key(td), true)
   }
   let sb = StringBuilder()

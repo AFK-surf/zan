@@ -83,15 +83,15 @@ pub fn stringify_status(st : SyncStatus) -> String { json::stringify(status_to_j
 
 pub fn parse_status(raw : String) -> Result[SyncStatus, String] {
   let f = parse_obj(raw, "status.json")?
-  let state = parse_sync_state(j_get_str(f, "state").unwrap_or("signed_out"))?
+  let state = parse_sync_state(opt_str(f, "state", "status.json")?.unwrap_or("signed_out"))?
   Ok(SyncStatus::{
     state,
-    message: j_get_str(f, "message").unwrap_or(status_message_signed_out()),
-    account_email: j_get_str(f, "account_email"),
-    last_sync_ms: j_get_i64(f, "last_sync_ms").unwrap_or(0L),
-    next_retry_ms: j_get_i64(f, "next_retry_ms").unwrap_or(0L),
-    device_id: j_get_str(f, "device_id").unwrap_or(""),
-    pending_changes: j_get_bool(f, "pending_changes").unwrap_or(false),
+    message: opt_str(f, "message", "status.json")?.unwrap_or(status_message_signed_out()),
+    account_email: opt_null_str(f, "account_email", "status.json")?,
+    last_sync_ms: opt_i64(f, "last_sync_ms", "status.json")?.unwrap_or(0L),
+    next_retry_ms: opt_i64(f, "next_retry_ms", "status.json")?.unwrap_or(0L),
+    device_id: opt_str(f, "device_id", "status.json")?.unwrap_or(""),
+    pending_changes: opt_bool(f, "pending_changes", "status.json")?.unwrap_or(false),
   })
 }
 
@@ -240,16 +240,16 @@ pub fn parse_oauth_token_response(
   body : String, now_ms : Int64, existing_refresh_token : String = "", existing_email : Option[String] = None,
 ) -> Result[OAuthTokens, String] {
   let f = parse_obj(body, "token response")?
-  let access_token = match j_get_str(f, "access_token") {
+  let access_token = match opt_str(f, "access_token", "token response")? {
     Some(s) if s.length() > 0 => s
     _ => return Err("token response missing access_token")
   }
-  let refresh_token = match j_get_str(f, "refresh_token") {
+  let refresh_token = match opt_null_str(f, "refresh_token", "token response")? {
     Some(s) if s.length() > 0 => s
     _ => existing_refresh_token
   }
-  let expires_at_ms = now_ms + j_get_i64(f, "expires_in").unwrap_or(3600L) * 1000L
-  let account_email = match j_get_str(f, "account_email") {
+  let expires_at_ms = now_ms + opt_i64(f, "expires_in", "token response")?.unwrap_or(3600L) * 1000L
+  let account_email = match opt_null_str(f, "account_email", "token response")? {
     Some(e) if e.length() > 0 => Some(e)
     _ => existing_email
   }
@@ -267,15 +267,15 @@ pub fn stringify_stored_tokens(t : OAuthTokens) -> String {
 
 pub fn parse_stored_tokens(raw : String) -> Result[OAuthTokens, String] {
   let f = parse_obj(raw, "stored tokens")?
-  let access_token = j_get_str(f, "access_token").unwrap_or("")
-  let refresh_token = j_get_str(f, "refresh_token").unwrap_or("")
+  let access_token = opt_str(f, "access_token", "stored tokens")?.unwrap_or("")
+  let refresh_token = opt_str(f, "refresh_token", "stored tokens")?.unwrap_or("")
   if access_token.length() == 0 && refresh_token.length() == 0 {
     return Err("stored tokens missing credentials")
   }
   Ok(OAuthTokens::{
     access_token, refresh_token,
-    expires_at_ms: j_get_i64(f, "expires_at_ms").unwrap_or(0L),
-    account_email: j_get_str(f, "account_email"),
+    expires_at_ms: opt_i64(f, "expires_at_ms", "stored tokens")?.unwrap_or(0L),
+    account_email: opt_null_str(f, "account_email", "stored tokens")?,
   })
 }
 
@@ -358,6 +358,73 @@ pub fn j_get_str(fields : Array[json::JsonField], key : String) -> Option[String
 pub fn j_get_i64(fields : Array[json::JsonField], key : String) -> Option[Int64] { match j_get(fields, key) { Some(json::JsonValue::JInt(v)) => Some(v), _ => None } }
 pub fn j_get_bool(fields : Array[json::JsonField], key : String) -> Option[Bool] { match j_get(fields, key) { Some(json::JsonValue::JBool(v)) => Some(v), _ => None } }
 pub fn j_get_arr(fields : Array[json::JsonField], key : String) -> Option[Array[json::JsonValue]] { match j_get(fields, key) { Some(json::JsonValue::JArr(a)) => Some(a), _ => None } }
+
+pub fn j_get_unique(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[json::JsonValue], String] {
+  let mut found : Option[json::JsonValue] = None
+  for f in fields {
+    if f.key == key {
+      if found.is_some() { return Err(ctx + " duplicate field '" + key + "'") }
+      found = Some(f.value)
+    }
+  }
+  Ok(found)
+}
+
+pub fn opt_str(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[String], String] {
+  match j_get_unique(fields, key, ctx)? {
+    None => Ok(None)
+    Some(json::JsonValue::JStr(s)) => Ok(Some(s))
+    Some(_) => Err(ctx + " field '" + key + "' must be a string")
+  }
+}
+
+pub fn opt_i64(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[Int64], String] {
+  match j_get_unique(fields, key, ctx)? {
+    None => Ok(None)
+    Some(json::JsonValue::JInt(v)) => Ok(Some(v))
+    Some(_) => Err(ctx + " field '" + key + "' must be an integer")
+  }
+}
+
+pub fn opt_bool(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[Bool], String] {
+  match j_get_unique(fields, key, ctx)? {
+    None => Ok(None)
+    Some(json::JsonValue::JBool(v)) => Ok(Some(v))
+    Some(_) => Err(ctx + " field '" + key + "' must be a boolean")
+  }
+}
+
+pub fn opt_arr(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[Array[json::JsonValue]], String] {
+  match j_get_unique(fields, key, ctx)? {
+    None => Ok(None)
+    Some(json::JsonValue::JArr(a)) => Ok(Some(a))
+    Some(_) => Err(ctx + " field '" + key + "' must be an array")
+  }
+}
+
+pub fn opt_null_str(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[String], String] {
+  match j_get_unique(fields, key, ctx)? {
+    None | Some(json::JsonValue::JNull) => Ok(None)
+    Some(json::JsonValue::JStr(s)) => Ok(Some(s))
+    Some(_) => Err(ctx + " field '" + key + "' must be a string or null")
+  }
+}
+
+pub fn opt_null_i64(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[Int64], String] {
+  match j_get_unique(fields, key, ctx)? {
+    None | Some(json::JsonValue::JNull) => Ok(None)
+    Some(json::JsonValue::JInt(v)) => Ok(Some(v))
+    Some(_) => Err(ctx + " field '" + key + "' must be an integer or null")
+  }
+}
+
+pub fn opt_null_bool(fields : Array[json::JsonField], key : String, ctx : String) -> Result[Option[Bool], String] {
+  match j_get_unique(fields, key, ctx)? {
+    None | Some(json::JsonValue::JNull) => Ok(None)
+    Some(json::JsonValue::JBool(v)) => Ok(Some(v))
+    Some(_) => Err(ctx + " field '" + key + "' must be a boolean or null")
+  }
+}
 pub fn j_collect_extra(fields : Array[json::JsonField], known : Array[String]) -> Array[json::JsonField] {
   let out : Array[json::JsonField] = []
   for f in fields { if !known.contains(f.key) { out.push(f) } }
