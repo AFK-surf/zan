@@ -1,0 +1,376 @@
+///| Pure World-free core: status, zero-jargon messages, scopes, URL safety, PKCE S256, and helpers.
+
+import "base64"
+import "crypto"
+import "json"
+import "url"
+
+pub let GOOGLE_AUTH_URL : String = "https://accounts.google.com/o/oauth2/v2/auth"
+pub let GOOGLE_TOKEN_URL : String = "https://oauth2.googleapis.com/token"
+pub let GOOGLE_DRIVE_APPDATA_SCOPE : String = "https://www.googleapis.com/auth/drive.appdata"
+
+#derive(Eq)
+pub enum SyncState { SignedOut; Syncing; Synced; PausedReauth; Error }
+
+pub fn SyncState::as_str(self : SyncState) -> String {
+  match self {
+    SignedOut => "signed_out"
+    Syncing => "syncing"
+    Synced => "synced"
+    PausedReauth => "paused_reauth"
+    Error => "error"
+  }
+}
+
+pub fn parse_sync_state(s : String) -> Result[SyncState, String] {
+  match s {
+    "signed_out" => Ok(SyncState::SignedOut)
+    "syncing" => Ok(SyncState::Syncing)
+    "synced" => Ok(SyncState::Synced)
+    "paused_reauth" => Ok(SyncState::PausedReauth)
+    "error" => Ok(SyncState::Error)
+    _ => Err("unknown sync state: " + s)
+  }
+}
+
+pub struct SyncStatus {
+  pub state : SyncState
+  pub message : String
+  pub account_email : Option[String]
+  pub last_sync_ms : Int64
+  pub next_retry_ms : Int64
+  pub device_id : String
+  pub pending_changes : Bool
+}
+
+pub fn status_message_signed_out() -> String { "Sync is off" }
+pub fn status_message_signed_in() -> String { "Signed in with Google" }
+pub fn status_message_syncing() -> String { "Syncing..." }
+pub fn status_message_synced() -> String { "Synced" }
+pub fn status_message_paused_reauth() -> String { "Paused — sign in to Google again" }
+pub fn status_message_rate_limited() -> String { "Sync paused temporarily — will try again later" }
+pub fn status_message_missing_config() -> String { "Google sign-in is not configured in this build" }
+pub fn status_message_error() -> String { "Sync could not finish — will try again later" }
+
+pub fn all_user_status_messages() -> Array[String] {
+  [
+    status_message_signed_out(), status_message_signed_in(), status_message_syncing(),
+    status_message_synced(), status_message_paused_reauth(), status_message_rate_limited(),
+    status_message_missing_config(), status_message_error(),
+  ]
+}
+
+pub fn default_sync_status(device_id : String) -> SyncStatus {
+  SyncStatus::{
+    state: SyncState::SignedOut, message: status_message_signed_out(), account_email: None,
+    last_sync_ms: 0L, next_retry_ms: 0L, device_id, pending_changes: false,
+  }
+}
+
+pub fn status_to_json(st : SyncStatus) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "state", st.state.as_str())
+  jf_s(f, "message", st.message)
+  jf_i(f, "last_sync_ms", st.last_sync_ms)
+  jf_i(f, "next_retry_ms", st.next_retry_ms)
+  jf_s(f, "device_id", st.device_id)
+  jf_b(f, "pending_changes", st.pending_changes)
+  if st.account_email is Some(email) && email.length() > 0 { jf_s(f, "account_email", email) }
+  json::JsonValue::JObj(f)
+}
+
+pub fn stringify_status(st : SyncStatus) -> String { json::stringify(status_to_json(st)) }
+
+pub fn parse_status(raw : String) -> Result[SyncStatus, String] {
+  let f = parse_obj(raw, "status.json")?
+  let state = parse_sync_state(j_get_str(f, "state").unwrap_or("signed_out"))?
+  Ok(SyncStatus::{
+    state,
+    message: j_get_str(f, "message").unwrap_or(status_message_signed_out()),
+    account_email: j_get_str(f, "account_email"),
+    last_sync_ms: j_get_i64(f, "last_sync_ms").unwrap_or(0L),
+    next_retry_ms: j_get_i64(f, "next_retry_ms").unwrap_or(0L),
+    device_id: j_get_str(f, "device_id").unwrap_or(""),
+    pending_changes: j_get_bool(f, "pending_changes").unwrap_or(false),
+  })
+}
+
+pub struct SyncScopes { pub tabs : Bool; pub history : Bool; pub spaces : Bool; pub bookmarks : Bool; pub extensions : Bool }
+
+pub fn default_scopes() -> SyncScopes {
+  SyncScopes::{ tabs: true, history: true, spaces: true, bookmarks: true, extensions: true }
+}
+
+pub fn scopes_to_names(sc : SyncScopes) -> Array[String] {
+  let out : Array[String] = []
+  if sc.tabs { out.push("tabs") }
+  if sc.history { out.push("history") }
+  if sc.spaces { out.push("spaces") }
+  if sc.bookmarks { out.push("bookmarks") }
+  if sc.extensions { out.push("extensions") }
+  out
+}
+
+pub fn parse_scopes(csv : String) -> Result[SyncScopes, String] {
+  let trimmed = trim_ws(csv)
+  if trimmed.length() == 0 { return Ok(default_scopes()) }
+  let mut tabs = false
+  let mut history = false
+  let mut spaces = false
+  let mut bookmarks = false
+  let mut extensions = false
+  for part in trimmed.split(",") {
+    let tok = ascii_lower(trim_ws(part))
+    if tok == "" { continue }
+    if tok == "tabs" { tabs = true }
+    else if tok == "history" { history = true }
+    else if tok == "spaces" { spaces = true }
+    else if tok == "bookmarks" { bookmarks = true }
+    else if tok == "extensions" { extensions = true }
+    else { return Err("unknown sync scope: " + tok) }
+  }
+  Ok(SyncScopes::{ tabs, history, spaces, bookmarks, extensions })
+}
+
+///| Allows `https://` for any host, and `http://` ONLY for explicit loopback (`127.0.0.1`, `localhost`, `[::1]`).
+pub fn validate_endpoint_url(raw : String) -> Result[Bool, String] {
+  let parsed = match url::Url::parse(raw) {
+    Ok(u) => u
+    Err(e) => return Err("invalid URL: " + e.to_string())
+  }
+  if parsed.username().length() > 0 || parsed.password().is_some() {
+    return Err("URL must not contain embedded credentials")
+  }
+  let host = match parsed.host() {
+    Some(h) => url::host_to_string(h)
+    None => return Err("URL missing host")
+  }
+  let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
+  let scheme = parsed.scheme()
+  if scheme == "https" { return Ok(is_loopback) }
+  if scheme == "http" {
+    return if is_loopback { Ok(true) } else { Err("plain HTTP is only allowed for loopback hosts") }
+  }
+  Err("unsupported URL scheme: " + scheme)
+}
+
+pub fn json_contains_secret_keys(jval : json::JsonValue) -> Bool {
+  match jval {
+    json::JsonValue::JObj(fields) => {
+      for f in fields {
+        let k = ascii_lower(f.key)
+        if k == "access_token" || k == "refresh_token" || k == "client_secret" || k == "id_token" || k == "authorization" {
+          return true
+        }
+        if json_contains_secret_keys(f.value) { return true }
+      }
+      false
+    }
+    json::JsonValue::JArr(items) => {
+      for item in items { if json_contains_secret_keys(item) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+pub struct OAuthTokens {
+  pub access_token : String
+  pub refresh_token : String
+  pub expires_at_ms : Int64
+  pub account_email : Option[String]
+}
+
+pub fn pkce_code_verifier_from_bytes(raw : Bytes) -> String { base64::url_encode_no_pad(raw) }
+pub fn pkce_code_challenge_s256(verifier : String) -> String { base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes())) }
+
+pub fn url_encode_component(s : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let bytes = s.to_bytes()
+  let sb = StringBuilder::with_capacity(bytes.length() + 16)
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 {
+      sb.write_byte(b.to_byte())
+    } else {
+      sb.write_byte(b'%')
+      sb.write_byte(hex.code_unit_at((b >> 4) & 0xF).to_byte())
+      sb.write_byte(hex.code_unit_at(b & 0xF).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+pub fn build_google_auth_url(
+  auth_base : String, client_id : String, redirect_uri : String, state : String, code_challenge : String,
+) -> String {
+  let sep = if auth_base.contains("?") { "&" } else { "?" }
+  auth_base + sep + "client_id=" + url_encode_component(client_id) +
+  "&redirect_uri=" + url_encode_component(redirect_uri) +
+  "&response_type=code&scope=" + url_encode_component(GOOGLE_DRIVE_APPDATA_SCOPE) +
+  "&access_type=offline&prompt=consent&state=" + url_encode_component(state) +
+  "&code_challenge=" + url_encode_component(code_challenge) + "&code_challenge_method=S256"
+}
+
+pub fn build_token_exchange_body(
+  code : String, code_verifier : String, client_id : String, client_secret : Option[String], redirect_uri : String,
+) -> String {
+  let base = "grant_type=authorization_code&code=" + url_encode_component(code) +
+  "&code_verifier=" + url_encode_component(code_verifier) +
+  "&client_id=" + url_encode_component(client_id) +
+  "&redirect_uri=" + url_encode_component(redirect_uri)
+  match client_secret {
+    Some(sec) if sec.length() > 0 => base + "&client_secret=" + url_encode_component(sec)
+    _ => base
+  }
+}
+
+pub fn build_token_refresh_body(
+  refresh_token : String, client_id : String, client_secret : Option[String],
+) -> String {
+  let base = "grant_type=refresh_token&refresh_token=" + url_encode_component(refresh_token) +
+  "&client_id=" + url_encode_component(client_id)
+  match client_secret {
+    Some(sec) if sec.length() > 0 => base + "&client_secret=" + url_encode_component(sec)
+    _ => base
+  }
+}
+
+pub fn parse_oauth_token_response(
+  body : String, now_ms : Int64, existing_refresh_token : String = "", existing_email : Option[String] = None,
+) -> Result[OAuthTokens, String] {
+  let f = parse_obj(body, "token response")?
+  let access_token = match j_get_str(f, "access_token") {
+    Some(s) if s.length() > 0 => s
+    _ => return Err("token response missing access_token")
+  }
+  let refresh_token = match j_get_str(f, "refresh_token") {
+    Some(s) if s.length() > 0 => s
+    _ => existing_refresh_token
+  }
+  let expires_at_ms = now_ms + j_get_i64(f, "expires_in").unwrap_or(3600L) * 1000L
+  let account_email = match j_get_str(f, "account_email") {
+    Some(e) if e.length() > 0 => Some(e)
+    _ => existing_email
+  }
+  Ok(OAuthTokens::{ access_token, refresh_token, expires_at_ms, account_email })
+}
+
+pub fn stringify_stored_tokens(t : OAuthTokens) -> String {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "access_token", t.access_token)
+  jf_s(f, "refresh_token", t.refresh_token)
+  jf_i(f, "expires_at_ms", t.expires_at_ms)
+  if t.account_email is Some(e) && e.length() > 0 { jf_s(f, "account_email", e) }
+  json::stringify(json::JsonValue::JObj(f))
+}
+
+pub fn parse_stored_tokens(raw : String) -> Result[OAuthTokens, String] {
+  let f = parse_obj(raw, "stored tokens")?
+  let access_token = j_get_str(f, "access_token").unwrap_or("")
+  let refresh_token = j_get_str(f, "refresh_token").unwrap_or("")
+  if access_token.length() == 0 && refresh_token.length() == 0 {
+    return Err("stored tokens missing credentials")
+  }
+  Ok(OAuthTokens::{
+    access_token, refresh_token,
+    expires_at_ms: j_get_i64(f, "expires_at_ms").unwrap_or(0L),
+    account_email: j_get_str(f, "account_email"),
+  })
+}
+
+pub fn ascii_lower(s : String) -> String {
+  let bytes = s.to_bytes()
+  let sb = StringBuilder::with_capacity(bytes.length())
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    sb.write_byte((if b >= 65 && b <= 90 { b + 32 } else { b }).to_byte())
+  }
+  sb.to_string()
+}
+
+pub fn contains_ascii_ci(haystack : String, needle : String) -> Bool { ascii_lower(haystack).contains(ascii_lower(needle)) }
+
+pub fn trim_ws(s : String) -> String {
+  let mut a = 0
+  let mut b = s.length()
+  while a < b && (s.code_unit_at(a) == 32 || s.code_unit_at(a) == 9 || s.code_unit_at(a) == 10 || s.code_unit_at(a) == 13) { a = a + 1 }
+  while b > a && (s.code_unit_at(b - 1) == 32 || s.code_unit_at(b - 1) == 9 || s.code_unit_at(b - 1) == 10 || s.code_unit_at(b - 1) == 13) { b = b - 1 }
+  s.slice(a, b)
+}
+
+pub fn str_cmp_utf8(a : String, b : String) -> Int {
+  let ba = a.to_bytes()
+  let bb = b.to_bytes()
+  let n = if ba.length() < bb.length() { ba.length() } else { bb.length() }
+  for i = 0; i < n; i = i + 1 {
+    let ca = ba[i].to_int() & 0xFF
+    let cb = bb[i].to_int() & 0xFF
+    if ca != cb { return if ca < cb { -1 } else { 1 } }
+  }
+  if ba.length() < bb.length() { -1 } else if ba.length() > bb.length() { 1 } else { 0 }
+}
+
+///| O(n log n) bottom-up stable mergesort in place.
+pub fn stable_sort[T](arr : Array[T], cmp : (T, T) -> Int) -> Unit {
+  let n = arr.length()
+  if n <= 1 { return }
+  let buf : Array[T] = []
+  for i = 0; i < n; i = i + 1 { buf.push(arr[i]) }
+  let mut width = 1
+  while width < n {
+    let mut left = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + 2 * width < n { left + 2 * width } else { n }
+      let mut i = left
+      let mut j = mid
+      let mut k = left
+      while i < mid && j < right {
+        if cmp(arr[i], arr[j]) <= 0 { buf[k] = arr[i]; i = i + 1 } else { buf[k] = arr[j]; j = j + 1 }
+        k = k + 1
+      }
+      while i < mid { buf[k] = arr[i]; i = i + 1; k = k + 1 }
+      while j < right { buf[k] = arr[j]; j = j + 1; k = k + 1 }
+      for p = left; p < right; p = p + 1 { arr[p] = buf[p] }
+      left = left + 2 * width
+    }
+    width = width * 2
+  }
+}
+
+pub fn sort_strings(arr : Array[String]) -> Unit { stable_sort(arr, str_cmp_utf8) }
+pub fn parse_obj(raw : String, label : String) -> Result[Array[json::JsonField], String] { as_obj(json::parse(raw)?, label) }
+pub fn as_obj(jval : json::JsonValue, label : String) -> Result[Array[json::JsonField], String] {
+  match jval { json::JsonValue::JObj(f) => Ok(f), _ => Err(label + " must be a JSON object") }
+}
+pub fn jf_s(dst : Array[json::JsonField], k : String, v : String) -> Unit { dst.push(json::field(k, json::JsonValue::JStr(v))) }
+pub fn jf_i(dst : Array[json::JsonField], k : String, v : Int64) -> Unit { dst.push(json::field(k, json::JsonValue::JInt(v))) }
+pub fn jf_b(dst : Array[json::JsonField], k : String, v : Bool) -> Unit { dst.push(json::field(k, json::JsonValue::JBool(v))) }
+pub fn jf_v(dst : Array[json::JsonField], k : String, v : json::JsonValue) -> Unit { dst.push(json::field(k, v)) }
+
+pub fn j_get(fields : Array[json::JsonField], key : String) -> Option[json::JsonValue] {
+  let mut i = fields.length()
+  while i > 0 { i = i - 1; if fields[i].key == key { return Some(fields[i].value) } }
+  None
+}
+pub fn j_get_str(fields : Array[json::JsonField], key : String) -> Option[String] { match j_get(fields, key) { Some(json::JsonValue::JStr(s)) => Some(s), _ => None } }
+pub fn j_get_i64(fields : Array[json::JsonField], key : String) -> Option[Int64] { match j_get(fields, key) { Some(json::JsonValue::JInt(v)) => Some(v), _ => None } }
+pub fn j_get_bool(fields : Array[json::JsonField], key : String) -> Option[Bool] { match j_get(fields, key) { Some(json::JsonValue::JBool(v)) => Some(v), _ => None } }
+pub fn j_get_arr(fields : Array[json::JsonField], key : String) -> Option[Array[json::JsonValue]] { match j_get(fields, key) { Some(json::JsonValue::JArr(a)) => Some(a), _ => None } }
+pub fn j_collect_extra(fields : Array[json::JsonField], known : Array[String]) -> Array[json::JsonField] {
+  let out : Array[json::JsonField] = []
+  for f in fields { if !known.contains(f.key) { out.push(f) } }
+  out
+}
+pub fn j_append_extra(dst : Array[json::JsonField], extra : Array[json::JsonField]) -> Unit { for f in extra { dst.push(f) } }
+pub fn clone_str_map(src : Map[String, String]) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for k in src.keys() { if src.get(k) is Some(v) { out.set(k, v) } }
+  out
+}
+pub fn clone_i64_map(src : Map[String, Int64]) -> Map[String, Int64] {
+  let out : Map[String, Int64] = Map::new()
+  for k in src.keys() { if src.get(k) is Some(v) { out.set(k, v) } }
+  out
+}
