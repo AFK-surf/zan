@@ -2420,13 +2420,32 @@ jobs:
           "$PIONC" check --locked --json mobile
           "$PIONC" test --locked --json mobile
 
-      # Keeps only the git checkouts mobile/pion.lock locks and what this run used, then main saves it.
+      - name: Verify mobile packaging static pins and scripts
+        run: |
+          set -euo pipefail
+          PIONC="$PWD/.pion/out/pionc2" bash mobile/scripts/build-mobile-hosts.sh --check-only
+
+      - name: Run mobile simulator smoke harness self-tests
+        run: |
+          set -euo pipefail
+          bash mobile/scripts/sim-smoke.sh --self-test
+
+      - name: Type-check mobile host_entry wrapper
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+          export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+          "$PIONC" check --locked --json mobile/packaging/host_entry
+
+      # Keeps only the git checkouts mobile/pion.lock and mobile/packaging/host_entry/pion.lock lock and what this run used, then main saves it.
       # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
       - name: Pack mobile Pion CAS
         id: pion-cas-pack
         if: steps.pion-cas.outputs.cache-hit != 'true'
         continue-on-error: ${{ github.ref == 'refs/heads/main' }}
-        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks mobile/pion.lock --used-since "$PION_CAS_SINCE" --json
+        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks mobile/pion.lock,mobile/packaging/host_entry/pion.lock --used-since "$PION_CAS_SINCE" --json
 
       - name: Save mobile Pion CAS (main only)
         id: pion-cas-save
