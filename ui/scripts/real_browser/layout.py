@@ -4,7 +4,7 @@ import sys
 import time
 from urllib.parse import quote
 
-from tabs import find_control
+from tabs import find_control, find_many
 from userdata import read
 import window_actions
 
@@ -14,9 +14,11 @@ HOVER = "Expand Sidebar on Hover: "
 
 def switch_value(browser, until, prefix, on, off, expected=None):
     wanted = None if expected is None else (on if expected else off)
+    specs = ((prefix + on, "Switch"), (prefix + off, "Switch"))
 
     def unique():
-        labels = [value for value in (on, off) for _ in find_control(browser.desktop, prefix + value, "Switch")]
+        found = find_many(browser.desktop, specs)
+        labels = [value for value in (on, off) for _ in found[(prefix + value, "Switch")]]
         if len(labels) == 1 and (wanted is None or labels[0] == wanted):
             return labels[0]
 
@@ -201,8 +203,26 @@ def wait_stable(browser, until, description, observe, *, settle=.5):
 
 def native_toolbar(browser, until, shown):
     browser.click("Close Settings", control_type="Button")
+    batch_find = getattr(type(browser.desktop), "find_many", None)
+    views_visible_fn = getattr(type(browser.desktop), "views_address_visible", None)
 
     def visible():
+        if callable(batch_find) and callable(views_visible_fn):
+            specs = [("Close Settings", None), ("Top Address Toolbar", "ToolBar")]
+            if not shown:
+                specs.append(("Address Bar Host", None))
+            found = find_many(browser.desktop, specs)
+            if found[("Close Settings", None)]:
+                return None
+            # Only the sidebar has an Address Bar Host. Search all windows because a member can take focus.
+            if not shown and not found[("Address Bar Host", None)]:
+                return None
+            toolbar_visible = (
+                True
+                if found[("Top Address Toolbar", "ToolBar")]
+                else bool(views_visible_fn(browser.desktop))
+            )
+            return True if toolbar_visible == shown else None
         if browser.desktop.find("Close Settings"):
             return None
         # Only the sidebar has an Address Bar Host. Search all windows because a member can take focus.

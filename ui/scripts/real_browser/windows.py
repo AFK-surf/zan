@@ -541,6 +541,42 @@ class DesktopInput:
                 pass
         return (width if width > 0 else None), dpi / 96.0
 
+    def find_many(self, specs, *, within=None):
+        """Find multiple (label, control_type) specs in a single roots() and UIA tree pass."""
+        spec_list = list(dict.fromkeys(specs))
+        if not spec_list:
+            return {}
+        by_label = {}
+        for spec in spec_list:
+            label, _ = spec
+            by_label.setdefault(label, []).append(spec)
+        for attempt in range(3):
+            try:
+                roots = self.roots() if within is None else [within]
+                results = {spec: [] for spec in spec_list}
+                for root in roots:
+                    for el in root.descendants():
+                        name = el.element_info.name
+                        candidates = by_label.get(name)
+                        if not candidates:
+                            continue
+                        ct = el.element_info.control_type
+                        matched = [spec for spec in candidates if spec[1] is None or spec[1] == ct]
+                        if not matched:
+                            continue
+                        if not el.is_visible():
+                            continue
+                        rect = el.rectangle()
+                        if rect.width() <= 0 or rect.height() <= 0:
+                            continue
+                        for spec in matched:
+                            results[spec].append(el)
+                return results
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error) or attempt == 2:
+                    raise
+                time.sleep(.05)
+
     def find(self, label, *, within=None, buttons_only=False, control_type=None):
         # Closing a native menu can invalidate its UIA provider between the
         # enumeration and bounds query. Require a fresh complete enumeration.
@@ -612,12 +648,8 @@ class DesktopInput:
         self.require_own_point(position)
         self._last_click = send_click(self._user32, position, "right", self._last_click)
 
-    def native_address_visible(self):
-        # find scopes the exact title to visible, nonempty controls in Zan's Invar windows.
-        if any(el.element_info.control_type == "ToolBar" for el in self.find("Top Address Toolbar")):
-            return True
-
-        # Older hosts expose the Views omnibox in the Chromium window.
+    def views_address_visible(self):
+        # Older hosts (and GPU fallback windows) expose the Views omnibox in the Chromium window.
         handles = []
 
         def collect(hwnd, _):
@@ -645,6 +677,12 @@ class DesktopInput:
                         return True
                     hit = hit.parent()
         return False
+
+    def native_address_visible(self):
+        # find scopes the exact title to visible, nonempty controls in Zan's Invar windows.
+        if any(el.element_info.control_type == "ToolBar" for el in self.find("Top Address Toolbar")):
+            return True
+        return self.views_address_visible()
 
     def fullscreen_focus(self):
         hwnd = win32gui.GetForegroundWindow()
@@ -746,10 +784,17 @@ class DesktopInput:
     def tab_buttons(self):
         for attempt in range(3):
             try:
-                return [(el.window_text(), el) for group in self.find("Tabs")
-                        for ct in ("TabItem", "Button")
-                        for el in group.descendants(control_type=ct)
-                        if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+                rows = []
+                for group in self.find("Tabs"):
+                    for el in group.descendants():
+                        if el.element_info.control_type not in ("TabItem", "Button"):
+                            continue
+                        if not el.is_visible():
+                            continue
+                        rect = el.rectangle()
+                        if rect.width() > 0 and rect.height() > 0:
+                            rows.append((el.window_text(), el))
+                return rows
             except (COMError, KeyError) as error:
                 if not _is_transient_uia_error(error) or attempt == 2:
                     raise
