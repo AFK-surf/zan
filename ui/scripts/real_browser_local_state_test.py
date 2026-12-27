@@ -1,10 +1,11 @@
 """Unit tests for reading Profile names from Chromium's Local State after a clean shutdown."""
+from contextlib import ExitStack, contextmanager, redirect_stdout
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 REAL_BROWSER_DIR = Path(__file__).resolve().parent / "real_browser"
@@ -14,6 +15,17 @@ with mock.patch.dict(sys.modules, {"websocket": mock.MagicMock(), "psutil": mock
     import crashpad
     import profiles
     import session_recovery
+
+
+@contextmanager
+def _tmp_ctx(prefix):
+    with tempfile.TemporaryDirectory(prefix=prefix) as d:
+        yield Path(d)
+
+
+@contextmanager
+def _provider_ctx():
+    yield ("http://127.0.0.1:0", None)
 
 
 def local_state(directory, names):
@@ -119,20 +131,13 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
         browser.settings.side_effect = lambda *a, **k: events.append("settings")
         browser.click.side_effect = lambda label, **k: events.append(f"click:{label}")
 
-        from contextlib import contextmanager
-
         @contextmanager
         def ctx(*a, **k):
             yield browser
 
-        @contextmanager
-        def tmp_ctx(prefix):
-            with tempfile.TemporaryDirectory(prefix=prefix) as d:
-                yield Path(d)
-
         with mock.patch.object(profiles.TRACE, "enabled", True), \
                 mock.patch.object(profiles.TRACE, "check_complete", lambda: events.append("trace_complete")), \
-                mock.patch.object(profiles, "scratch", tmp_ctx), \
+                mock.patch.object(profiles, "scratch", _tmp_ctx), \
                 mock.patch.object(profiles, "launch", ctx), \
                 mock.patch.object(profiles, "catalog", lambda _p: {}), \
                 mock.patch.object(profiles, "names_on_disk", lambda _p: (events.append("names_on_disk"), {"Default": "Your Zan"})[1]), \
@@ -162,20 +167,9 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
         browser.click.side_effect = lambda label, **k: events.append(f"click:{label}")
         browser.profile_id.side_effect = lambda name: (events.append(f"profile_id:{name}"), "Profile 1" if name == profiles.NAME else "Default")[1]
 
-        from contextlib import contextmanager
-
         @contextmanager
         def ctx(*a, **k):
             yield browser
-
-        @contextmanager
-        def tmp_ctx(prefix):
-            with tempfile.TemporaryDirectory(prefix=prefix) as d:
-                yield Path(d)
-
-        @contextmanager
-        def provider_ctx():
-            yield ("http://127.0.0.1:0", None)
 
         disk_snapshots = iter([
             {"Default": "HandoffHome", "Profile 1": profiles.RENAMED},
@@ -188,13 +182,13 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
 
         with mock.patch.object(profiles.TRACE, "enabled", False), \
                 mock.patch.object(profiles, "recovery_session", recovery_ctx), \
-                mock.patch.object(profiles, "search_provider", provider_ctx), \
+                mock.patch.object(profiles, "search_provider", _provider_ctx), \
                 mock.patch.object(profiles, "only_page", lambda _b: {"targetId": "t1"}), \
                 mock.patch.object(profiles, "check_search", lambda *a: events.append("search")), \
                 mock.patch.object(profiles, "check_windows", lambda *a: events.append("windows")), \
                 mock.patch.object(profiles, "check_navigation", lambda *a, **k: events.append("nav")), \
                 mock.patch.object(profiles, "restore_control_page", lambda *a, **k: events.append("restore")), \
-                mock.patch.object(profiles, "scratch", tmp_ctx), \
+                mock.patch.object(profiles, "scratch", _tmp_ctx), \
                 mock.patch.object(profiles, "launch", ctx), \
                 mock.patch.object(profiles, "catalog", lambda _p: {}), \
                 mock.patch.object(profiles, "case_create", lambda _b, persisted=True: (events.append(f"create:{persisted}"), None)[1]), \
@@ -331,22 +325,16 @@ class InitialProfileNameAndFastDeleteTest(unittest.TestCase):
             (profile / "Local State").unlink()
             seen_before_launch = []
 
-            class FakeLaunch:
-                def __init__(self, *args):
-                    self.args = args
-
-                def __enter__(self):
-                    raw = json.loads((profile / "Local State").read_text(encoding="utf8"))
-                    seen_before_launch.append((self.args, raw))
-                    raise RuntimeError("stop-after-launch-check")
-
-                def __exit__(self, *_):
-                    return False
+            @contextmanager
+            def fake_launch(*args):
+                seen_before_launch.append((args, json.loads((profile / "Local State").read_text(encoding="utf8"))))
+                raise RuntimeError("stop-after-launch-check")
+                yield
 
             server = mock.MagicMock()
             server.lock = mock.MagicMock()
             server.hits = {}
-            with mock.patch.object(session_recovery, "native_launch", FakeLaunch):
+            with mock.patch.object(session_recovery, "native_launch", fake_launch):
                 with self.assertRaisesRegex(RuntimeError, "stop-after-launch-check"):
                     session_recovery.native_restart("zan.exe", profile, None, server, lambda *a: None)
             self.assertEqual(len(seen_before_launch), 1)
@@ -399,14 +387,41 @@ class InitialProfileNameAndFastDeleteTest(unittest.TestCase):
                     session_recovery.mark_onboarding_seen(profile, retries=2, sleep=lambda _: None)
             self.assertEqual(json.loads(local_state_path.read_text(encoding="utf8")), existing)
 
+    def test_native_launch_windows_warp_and_require_remote(self):
+        cases = (
+            ("win32", "windows", "zan.exe", ["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"], {"allow_remote": True, "require_remote": True}),
+            ("darwin", "mac", "/app/Zan", [], {}),
+        )
+        for plat, mod_name, exe, expected_gpu_flags, expected_desktop_kw in cases:
+            with self.subTest(platform=plat), tempfile.TemporaryDirectory() as tmp:
+                profile = Path(tmp)
+                proc = mock.MagicMock(pid=4321)
+                proc.poll.return_value = 0
+                popen_cm = mock.MagicMock()
+                popen_cm.__enter__.return_value = proc
+                desktop_cls = mock.MagicMock()
+                fake_mod = mock.MagicMock(DesktopInput=desktop_cls)
+                with mock.patch.object(session_recovery.sys, "platform", plat), \
+                        mock.patch.dict(sys.modules, {mod_name: fake_mod}), \
+                        mock.patch.object(session_recovery.subprocess, "Popen", return_value=popen_cm) as popen, \
+                        mock.patch.object(session_recovery, "environment", return_value={"K": "V"}), \
+                        mock.patch.object(session_recovery, "verify_handler", return_value=None), \
+                        mock.patch.object(session_recovery, "wind_down"), \
+                        mock.patch.object(session_recovery, "no_dumps"), \
+                        mock.patch.object(session_recovery.frame_intervals, "check"):
+                    with session_recovery.native_launch(exe, profile, Path("/tmp/lib"), "--no-first-run") as got:
+                        self.assertEqual(got, (proc, desktop_cls.return_value))
+                popen.assert_called_once_with(
+                    [exe, f"--user-data-dir={profile}", *expected_gpu_flags, "--no-first-run"],
+                    env={"K": "V"},
+                )
+                desktop_cls.assert_called_once_with(4321, **expected_desktop_kw)
+
 
 class DebrittleAndReportAllTest(unittest.TestCase):
     """Offline tests for non-fail-fast run_ci_suites, debrittled guards, control-type scoping, and settings_local."""
 
     def test_run_ci_suites_runs_all_phases_and_aggregates_failures(self):
-        import io
-        from contextlib import redirect_stdout
-
         ran = []
 
         def fake_profiles(b, lib, *, include_multiselect=False, include_e2e=False, smoke=False):
@@ -456,9 +471,6 @@ class CiTierSmokeAndTimingTest(unittest.TestCase):
     """Behavior contracts for --tier smoke|full, per-case timing, and zero-case fail-closed guard."""
 
     def test_run_ci_suites_smoke_runs_profiles_smoke_and_trace_only(self):
-        import io
-        from contextlib import redirect_stdout
-
         events = []
 
         def fake_profiles(b, lib, *, include_multiselect=False, include_e2e=False, smoke=False):
@@ -493,9 +505,6 @@ class CiTierSmokeAndTimingTest(unittest.TestCase):
             self.assertIn("[tier=smoke] phases=Run profiles,Run trace executed_cases=2 cases=profiles.case_create,trace.case_create", out)
 
     def test_run_ci_suites_fails_closed_on_zero_cases_or_smoke_failure(self):
-        import io
-        from contextlib import redirect_stdout
-
         def noop_profiles(*_a, **_k):
             pass
 
@@ -539,8 +548,6 @@ class CiTierSmokeAndTimingTest(unittest.TestCase):
                 profiles.run_ci_suites(Path("/tmp/app"), Path("/tmp/ui"), Path("/tmp/trace"), tier="smoke")
 
     def test_check_profiles_smoke_single_launch_skips_recovery_delete_and_multiselect(self):
-        from contextlib import ExitStack, contextmanager
-
         events = []
         browser = mock.MagicMock()
         browser.proc.poll.return_value = None
@@ -558,15 +565,6 @@ class CiTierSmokeAndTimingTest(unittest.TestCase):
             events.append(("launch", k.get("dedicated_pgid"), k.get("verify_residuals")))
             yield browser
 
-        @contextmanager
-        def tmp_ctx(prefix):
-            with tempfile.TemporaryDirectory(prefix=prefix) as d:
-                yield Path(d)
-
-        @contextmanager
-        def provider_ctx():
-            yield ("http://127.0.0.1:0", None)
-
         def fail_called(name):
             def _boom(*_a, **_k):
                 raise AssertionError(f"{name} must not run in smoke mode")
@@ -579,13 +577,13 @@ class CiTierSmokeAndTimingTest(unittest.TestCase):
                 (profiles.e2e_checks, "verify_in_launch",
                  lambda _b, _u, tid, restore: (events.append(("e2e_inline", tid)), restore())),
                 (profiles, "recovery_session", fail_called("recovery_session")),
-                (profiles, "search_provider", provider_ctx),
+                (profiles, "search_provider", _provider_ctx),
                 (profiles, "only_page", lambda _b: {"targetId": "t1"}),
                 (profiles, "check_search", lambda *a: events.append("search")),
                 (profiles, "check_windows", lambda *a: events.append("windows")),
                 (profiles, "check_navigation", lambda *a, **k: events.append("nav")),
                 (profiles, "restore_control_page", lambda *a, **k: events.append("restore")),
-                (profiles, "scratch", tmp_ctx),
+                (profiles, "scratch", _tmp_ctx),
                 (profiles, "launch", ctx),
                 (profiles, "catalog", lambda _p: {}),
                 (profiles, "case_create", lambda _b, persisted=True: (events.append(f"create:{persisted}"), None)[1]),
