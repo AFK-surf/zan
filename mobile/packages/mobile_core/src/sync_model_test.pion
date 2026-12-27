@@ -1,4 +1,15 @@
-///| Unit tests for mobile sync presentation models, unknown platform tolerance, and jargon-free SyncUiState.
+///| Deterministic 4-way cross-platform Google `drive.appdata` parity tests over `zan_sync_core`,
+///| unknown platform tolerance, incremental/EOF JSONL decoding, fail-closed credential guard,
+///| known-field preservation on mobile pin updates, and zero-jargon UI copy.
+
+import "zan_sync_core"
+
+fn expect_ok[T](res : Result[T, String], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => panic(label + ": " + e)
+  }
+}
 
 test "Platform decodes known and unknown values without error" {
   debug_assert(Platform::from_wire("macos") == Platform::MacOS, "macos")
@@ -9,58 +20,239 @@ test "Platform decodes known and unknown values without error" {
   debug_assert(Platform::Unknown("linux").to_wire() == "linux", "unknown roundtrip")
 }
 
-test "make_pin_to_space_entry and DesktopSyncView construct mobile view models cleanly" {
-  let pin = make_pin_to_space_entry(
-    "pin-1",
-    "https://example.com/spec",
-    "Design Spec",
-    "space-work",
-    "ios-01",
-    1700000100L,
-    favicon_url="https://example.com/favicon.ico",
+test "parity 1: desktop -> mobile decodes spaces.json, history JSONL, and desktop tabs.json with unknown fields" {
+  let spaces_raw = "{\"updated_at_ms\":5000,\"desktop_ext\":{\"layout\":\"compact\"},\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"updated_at_ms\":4000,\"desktop_boost\":\"dark-css\"},{\"id\":\"sp-gone\",\"name\":\"Deleted\",\"updated_at_ms\":3000,\"deleted_at_ms\":3500}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://zan.bz/docs\",\"updated_at_ms\":4100,\"custom_badge\":\"star\"}],\"pinnedTabs\":[{\"id\":\"pin-1\",\"title\":\"Spec\",\"url\":\"https://example.com/spec\",\"space_id\":\"sp-work\",\"folder_id\":\"fld-eng\",\"order\":7,\"favicon_url\":\"https://example.com/f.ico\",\"updated_at_ms\":4200,\"created_at\":1000}]}"
+  let spaces_doc = expect_ok(zan_sync_core::parse_spaces_doc(spaces_raw), "parse desktop spaces.json")
+
+  let tabs_raw = "{\"platform\":\"macos\",\"updated_at_ms\":4800,\"desktop_window_id\":\"win-9\",\"tabs\":[{\"title\":\"Release Notes\",\"url\":\"https://zan.bz/changelog\",\"space_id\":\"sp-work\",\"pinned\":true,\"last_active_ms\":4750,\"updated_at_ms\":4800,\"tab_group_color\":\"blue\"}]}"
+  let tabs_doc = expect_ok(zan_sync_core::parse_tabs_doc(tabs_raw), "parse desktop tabs.json")
+  let desktop_dev = zan_sync_core::OtherDeviceTabs::{
+    device_id: "mac-studio-01",
+    device_name: "Mac Studio",
+    platform: tabs_doc.platform,
+    updated_at_ms: tabs_doc.updated_at_ms,
+    tabs: tabs_doc.tabs,
+    extra: tabs_doc.extra,
+  }
+
+  let history_chunk = (
+    "{\"url\":\"https://zan.bz/a\",\"title\":\"Alpha\",\"visited_at_ms\":1000,\"visit_id\":\"v1\",\"desktop_transition\":\"typed\"}\n" +
+    "{\"url\":\"https://zan.bz/b\",\"title\":\"Removed\",\"visited_at_ms\":2000,\"visit_id\":\"v2\"}\n"
+  ).to_bytes()
+  let (visits, skipped) = decode_history_jsonl_safe(history_chunk)
+  debug_assert(skipped == 0 && visits.length() == 2, "clean history jsonl decoded")
+  let del = expect_ok(
+    zan_sync_core::parse_history_delete("{\"url\":\"https://zan.bz/b\",\"deleted_at_ms\":2500}"),
+    "parse history delete",
   )
-  debug_assert(pin.space_id == "space-work" && pin.deleted_at_ms == None, "live pin entry")
-  let dev = DeviceInfo::{ device_id: "mac-01", name: "Studio", platform: Platform::MacOS, updated_at_ms: 1700000300L }
-  let tab = SyncedTab::{
-    url: "https://example.com/docs",
-    title: "Docs",
-    space_id: Some("space-work"),
-    favicon_url: Some("https://example.com/icon.png"),
-    pinned: true,
-    last_active_ms: Some(1700000250L),
-    updated_at_ms: 1700000300L,
-  }
-  let view = DesktopSyncView::{
-    spaces: [SyncedSpace::{ id: "space-work", name: "Work", pinned_tabs: [pin], updated_at_ms: 1700000100L }],
-    favorites: [SyncedFavorite::{ id: "fav-1", url: "https://example.com", title: "Home", favicon_url: None, updated_at_ms: 1700000100L }],
-    other_devices: [(dev, [tab])],
-  }
-  debug_assert(view.spaces.length() == 1 && view.favorites.length() == 1 && view.other_devices.length() == 1, "desktop view populated")
+
+  let view = project_desktop_sync_view(spaces_doc, [desktop_dev], history_visits=visits, history_deletes=[del])
+  debug_assert(view.spaces.length() == 1 && view.spaces[0].id == "sp-work" && view.spaces[0].name == "Work", "live space projected, tombstone dropped")
+  let p0 = view.spaces[0].pinned_tabs[0]
+  debug_assert(p0.url == "https://example.com/spec" && p0.folder_id == Some("fld-eng") && p0.order == Some(7L), "pinned tab known fields projected")
+  debug_assert(view.favorites.length() == 1 && view.favorites[0].url == "https://zan.bz/docs", "favorite projected")
+  debug_assert(view.other_devices.length() == 1, "desktop device projected")
+  let (dev_info, dev_tabs) = view.other_devices[0]
+  debug_assert(dev_info.platform == Platform::MacOS && dev_tabs.length() == 1 && dev_tabs[0].pinned, "desktop tabs projected")
+  debug_assert(view.recent_history.length() == 1 && view.recent_history[0].visit_id == "v1", "deleted history visit filtered")
 }
 
-test "SyncUiState messages contain zero technical jargon even on raw technical errors" {
+test "parity 2: mobile update of existing desktop pin preserves folder_id, order, favicon_url, created_at, and unknown fields in both merge orders" {
+  let desktop_raw = "{\"updated_at_ms\":5000,\"desktop_schema_ext\":\"keep-me\",\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"updated_at_ms\":4000,\"desktop_boost\":\"css-v2\"}],\"pinnedTabs\":[{\"id\":\"pin-shared\",\"title\":\"Old Title\",\"url\":\"https://example.com/shared\",\"space_id\":\"sp-work\",\"folder_id\":\"fld-projects\",\"order\":12,\"favicon_url\":\"https://example.com/desktop-ico.png\",\"updated_at_ms\":4000,\"created_at\":1700000001,\"desktop_scroll_y\":420}]}"
+  let desktop_doc = expect_ok(zan_sync_core::parse_spaces_doc(desktop_raw), "parse desktop doc")
+
+  // Mobile updates ONLY title + timestamp on existing desktop pinned tab; folder_id/order/favicon_url/created_at must survive!
+  let mobile_updated_pin = expect_ok(
+    update_pinned_tab_in_doc(desktop_doc, "pin-shared", 6000L, title="Shared From Phone"),
+    "update existing pin",
+  )
+  let mobile_new_pin = pin_to_space(
+    "pin-mobile-1",
+    "https://zan.bz/mobile",
+    "Mobile Read",
+    "sp-work",
+    6100L,
+    order=20L,
+  )
+  let mobile_delta = build_mobile_spaces_delta([mobile_updated_pin, mobile_new_pin], 6100L)
+
+  // Verify both merge orders (desktop-first and mobile-first) by parsed entry ID & fields.
+  for order in [[("mac-01", desktop_doc), ("ios-01", mobile_delta)], [("ios-01", mobile_delta), ("mac-01", desktop_doc)]] {
+    let merged = zan_sync_core::merge_spaces_docs(order)
+    let wire = zan_sync_core::stringify_spaces_doc(merged)
+    debug_assert(validate_outbound_sync_payload(wire).is_ok(), "merged spaces payload passes fail-closed guard")
+    debug_assert(wire.contains("\"desktop_schema_ext\":\"keep-me\""), "top-level desktop unknown field preserved")
+    debug_assert(wire.contains("\"desktop_boost\":\"css-v2\""), "desktop space unknown field preserved")
+
+    let reparsed = expect_ok(zan_sync_core::parse_spaces_doc(wire), "reparse merged spaces")
+    debug_assert(reparsed.spaces.length() == 1 && reparsed.pinned_tabs.length() == 2, "merged counts intact")
+    let mut checked_shared = false
+    for entry in reparsed.pinned_tabs {
+      if entry.id == "pin-shared" {
+        checked_shared = true
+        debug_assert(zan_sync_core::j_get_str(entry.raw_fields, "title") == Some("Shared From Phone"), "newer mobile title won LWW")
+        debug_assert(zan_sync_core::j_get_str(entry.raw_fields, "folder_id") == Some("fld-projects"), "desktop known field folder_id preserved")
+        debug_assert(zan_sync_core::j_get_i64(entry.raw_fields, "order") == Some(12L), "desktop known field order preserved")
+        debug_assert(zan_sync_core::j_get_str(entry.raw_fields, "favicon_url") == Some("https://example.com/desktop-ico.png"), "desktop known field favicon_url preserved")
+        debug_assert(zan_sync_core::j_get_i64(entry.raw_fields, "created_at") == Some(1700000001L), "desktop created_at preserved")
+        debug_assert(zan_sync_core::j_get_i64(entry.raw_fields, "desktop_scroll_y") == Some(420L), "desktop unknown field preserved")
+      }
+    }
+    debug_assert(checked_shared, "pin-shared must exist in merged doc")
+  }
+
+  // Single-writer devices/<mobile_id>/tabs.json for both iOS and Android, excluding incognito and archived tabs.
+  let mgr = TabManager::new()
+  let _ = mgr.open_tab("https://zan.bz/open", "Open", 1000L)
+  let arch = mgr.open_tab("https://zan.bz/old", "Old", 1100L)
+  let _ = mgr.archive_tab(arch.id, 1200L)
+  let _ = mgr.open_tab("https://private.example.com/secret", "Secret", 1300L, incognito=true)
+  let all_tabs : Array[MobileTab] = []
+  for t in mgr.tabs { all_tabs.push(t) }
+  for t in mgr.incognito_tabs { all_tabs.push(t) }
+  for t in mgr.archived_tabs { all_tabs.push(t) }
+
+  for plat in [Platform::IOS, Platform::Android] {
+    let tabs_doc = build_mobile_device_tabs(all_tabs, plat, 7000L)
+    let wire = zan_sync_core::stringify_tabs_doc(tabs_doc)
+    debug_assert(validate_outbound_sync_payload(wire).is_ok(), "tabs payload passes fail-closed guard")
+    debug_assert(!wire.contains("private.example.com"), "incognito tab must never enter synced tabs.json")
+    debug_assert(!wire.contains("zan.bz/old"), "archived tab must not enter active tabs.json")
+    let parsed = expect_ok(zan_sync_core::parse_tabs_doc(wire), "reparse mobile tabs.json")
+    debug_assert(parsed.platform == plat.to_wire() && parsed.tabs.length() == 1, "platform and active tab preserved")
+  }
+}
+
+test "parity 3: local sign-out/wipe clears non-empty synced state, offline/error copy is zero-jargon, and secret guard is fail-closed" {
+  // Start from a genuinely populated synced view (Spaces, Pins, Favorites, OpenTabs, History).
+  // Note: tests local projection/state clearing only; real Google Drive network file deletion is not tested here.
+  let populated_spaces = expect_ok(
+    zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"updated_at_ms\":4000}],\"favorites\":[{\"id\":\"f1\",\"title\":\"Home\",\"url\":\"https://zan.bz\",\"updated_at_ms\":4000}],\"pinnedTabs\":[{\"id\":\"p1\",\"title\":\"Spec\",\"url\":\"https://zan.bz/spec\",\"space_id\":\"s1\",\"updated_at_ms\":4000}]}"),
+    "parse populated spaces",
+  )
+  let populated_dev = zan_sync_core::OtherDeviceTabs::{
+    device_id: "mac-1",
+    device_name: "Mac",
+    platform: "macos",
+    updated_at_ms: 4500L,
+    tabs: [zan_sync_core::TabRecord::{ title: "Tab", url: "https://zan.bz/t", space_id: Some("s1"), favicon_url: None, updated_at_ms: 4500L, pinned: Some(false), last_active_ms: None, extra: [] }],
+    extra: [],
+  }
+  let (visits, _) = decode_history_jsonl_safe("{\"url\":\"https://zan.bz/h\",\"title\":\"Hist\",\"visited_at_ms\":4600,\"visit_id\":\"v1\"}\n".to_bytes())
+  let before_view = project_desktop_sync_view(populated_spaces, [populated_dev], history_visits=visits)
+  debug_assert(
+    before_view.spaces.length() == 1 &&
+    before_view.spaces[0].pinned_tabs.length() == 1 &&
+    before_view.favorites.length() == 1 &&
+    before_view.other_devices.length() == 1 &&
+    before_view.recent_history.length() == 1,
+    "precondition: synced view is non-empty across all projections",
+  )
+
+  let (st_out, cleared_view) = clear_sync_session(before_view)
+  debug_assert(st_out == SyncUiState::SignedOut, "sign-out transitions state to SignedOut")
+  debug_assert(
+    cleared_view.spaces.is_empty() &&
+    cleared_view.favorites.is_empty() &&
+    cleared_view.other_devices.is_empty() &&
+    cleared_view.recent_history.is_empty(),
+    "sign-out/wipe clears all synced projections",
+  )
+
+  let core_synced = zan_sync_core::SyncStatus::{
+    ..zan_sync_core::default_sync_status("ios-01"),
+    state: zan_sync_core::SyncState::Synced,
+    message: zan_sync_core::status_message_synced(),
+    last_sync_ms: 1700000500L,
+  }
+  debug_assert(SyncUiState::from_core_status(core_synced) == SyncUiState::Synced(1700000500L), "core Synced projected")
+  debug_assert(SyncUiState::from_failure(SyncFailureKind::Offline) == SyncUiState::Offline, "offline degraded cleanly")
+  debug_assert(SyncUiState::from_failure(SyncFailureKind::AuthExpired) == SyncUiState::PausedReauth, "reauth mapped")
+  debug_assert(SyncUiState::from_failure(SyncFailureKind::CloudDataDeleted) == SyncUiState::SignedOut, "cloud wipe mapped")
+
+  let forbidden = ["OAuth", "token", "JSON", "HTTP", "LWW", "401", "PKCE", "ETag", "appDataFolder", "Bearer", "WebDAV"]
   let states = [
     SyncUiState::SignedOut,
     SyncUiState::Syncing,
     SyncUiState::Synced(1700000000L),
     SyncUiState::PausedReauth,
+    SyncUiState::Offline,
     SyncUiState::Error("HTTP 401 OAuth refresh_token JSON LWW"),
+    SyncUiState::from_failure(SyncFailureKind::RateLimited),
+    SyncUiState::from_failure(SyncFailureKind::MissingConfig),
+    SyncUiState::from_failure(SyncFailureKind::TransportError("HTTP 503 appDataFolder ETag")),
   ]
   for st in states {
     let msg = st.message()
     debug_assert(msg != "", "non-empty message")
-    debug_assert(
-      !msg.contains("OAuth") &&
-      !msg.contains("token") &&
-      !msg.contains("JSON") &&
-      !msg.contains("HTTP") &&
-      !msg.contains("LWW") &&
-      !msg.contains("401"),
-      "no jargon: " + msg,
-    )
+    for term in forbidden {
+      debug_assert(!zan_sync_core::contains_ascii_ci(msg, term), "no jargon " + term + " in: " + msg)
+    }
   }
   debug_assert(
     SyncUiState::Error("HTTP 401 OAuth refresh_token JSON LWW").message() == "Could not update right now.",
     "error copy is fixed human message",
   )
+
+  // Fail-closed secret/credential boundary: forbidden keys AND malformed/truncated JSON are rejected.
+  debug_assert(payload_contains_forbidden_secrets("{\"passwords\":[{\"user\":\"a\"}]}"), "passwords blocked")
+  debug_assert(payload_contains_forbidden_secrets("{\"nested\":{\"passkeys\":[1]}}"), "passkeys blocked")
+  debug_assert(payload_contains_forbidden_secrets("{\"refresh_token\":\"rt-1\"}"), "refresh_token blocked")
+  debug_assert(payload_contains_forbidden_secrets("{truncated json"), "malformed JSON must fail-closed")
+  debug_assert(payload_contains_forbidden_secrets(""), "empty payload must fail-closed")
+  debug_assert(validate_outbound_sync_payload("{not-json").is_err(), "validate_outbound_sync_payload rejects invalid JSON")
+  debug_assert(validate_outbound_sync_payload("{\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\"}]}").is_ok(), "clean spaces allowed")
+}
+
+test "parity 4: unknown platform, corrupt/truncated JSONL, valid final line at EOF, and cross-chunk reassembly" {
+  let unknown_tabs_raw = "{\"platform\":\"visionos\",\"updated_at_ms\":9000,\"tabs\":[{\"title\":\"Spatial\",\"url\":\"https://example.com/3d\",\"updated_at_ms\":9000}]}"
+  let parsed_tabs = expect_ok(zan_sync_core::parse_tabs_doc(unknown_tabs_raw), "parse unknown platform tabs")
+  let dev = zan_sync_core::OtherDeviceTabs::{
+    device_id: "vision-1",
+    device_name: "Vision",
+    platform: parsed_tabs.platform,
+    updated_at_ms: parsed_tabs.updated_at_ms,
+    tabs: parsed_tabs.tabs,
+    extra: parsed_tabs.extra,
+  }
+
+  let corrupt_jsonl = (
+    "{\"url\":\"https://zan.bz/good1\",\"title\":\"Good 1\",\"visited_at_ms\":100,\"visit_id\":\"v1\"}\n" +
+    "{not valid json at all\n" +
+    "\"just a json string, not object\"\n" +
+    "{\"url\":\"\",\"title\":\"Missing URL\",\"visited_at_ms\":150,\"visit_id\":\"v-empty\"}\n" +
+    "{\"url\":\"https://zan.bz/good2\",\"title\":\"Good 2\",\"visited_at_ms\":200,\"visit_id\":\"v2\"}\n" +
+    "{\"url\":\"https://zan.bz/truncated\",\"title\":\"Half"
+  ).to_bytes()
+
+  let (visits, skipped) = decode_history_jsonl_safe(corrupt_jsonl, eof=true)
+  debug_assert(visits.length() == 2 && visits[0].visit_id == "v1" && visits[1].visit_id == "v2", "only 2 valid visits survive")
+  debug_assert(skipped == 4, "3 corrupt/invalid lines + 1 truncated trailing fragment skipped at EOF")
+
+  // Valid final line WITHOUT trailing newline MUST be emitted when eof=true.
+  let no_trailing_nl = (
+    "{\"url\":\"https://zan.bz/one\",\"title\":\"One\",\"visited_at_ms\":10,\"visit_id\":\"v1\"}\n" +
+    "{\"url\":\"https://zan.bz/two\",\"title\":\"Two\",\"visited_at_ms\":20,\"visit_id\":\"v2\"}"
+  ).to_bytes()
+  let (eof_visits, eof_consumed, eof_skipped) = decode_history_jsonl_chunk(no_trailing_nl, eof=true)
+  debug_assert(eof_visits.length() == 2 && eof_visits[1].visit_id == "v2" && eof_skipped == 0, "valid non-newline-terminated final line parsed at EOF")
+  debug_assert(eof_consumed == no_trailing_nl.length(), "entire buffer consumed at EOF")
+
+  // Incremental chunk split mid-line: eof=false leaves partial tail unconsumed; prepending tail to chunk 2 parses completely.
+  let full_stream = "{\"url\":\"https://zan.bz/c1\",\"title\":\"C1\",\"visited_at_ms\":1,\"visit_id\":\"vc1\"}\n{\"url\":\"https://zan.bz/c2\",\"title\":\"C2\",\"visited_at_ms\":2,\"visit_id\":\"vc2\"}\n"
+  let split_at = 100
+  let part1 = full_stream.slice(0, split_at).to_bytes()
+  let part2 = full_stream.slice(split_at, full_stream.length()).to_bytes()
+  let (v_p1, c1, s1) = decode_history_jsonl_chunk(part1, eof=false)
+  debug_assert(v_p1.length() == 1 && v_p1[0].visit_id == "vc1" && s1 == 0, "chunk 1 emits complete line without skipping partial tail")
+  debug_assert(c1 < part1.length(), "chunk 1 leaves incomplete tail unconsumed")
+  let rem = part1.length() - c1
+  let combined = Bytes::new(rem + part2.length())
+  for i in 0..<rem { combined[i] = part1[c1 + i] }
+  for i in 0..<part2.length() { combined[rem + i] = part2[i] }
+  let (v_p2, c2, s2) = decode_history_jsonl_chunk(combined, eof=true)
+  debug_assert(v_p2.length() == 1 && v_p2[0].visit_id == "vc2" && s2 == 0 && c2 == combined.length(), "reassembled chunk 2 parses cleanly")
+
+  let view = project_desktop_sync_view(zan_sync_core::empty_spaces_doc(), [dev], history_visits=visits)
+  debug_assert(view.other_devices.length() == 1 && view.other_devices[0].0.platform == Platform::Unknown("visionos"), "unknown platform preserved")
 }

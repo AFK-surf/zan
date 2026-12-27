@@ -4,6 +4,13 @@ version = 1
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+subdir = "packages/base64"
+
+[[package]]
+name = "base64"
+git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:base64-v0.1.2"
 rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/base64"
@@ -21,6 +28,20 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:1b5d5f459f95289b2b885f083ba573287af50cf5"
 rev = "1b5d5f459f95289b2b885f083ba573287af50cf5"
 subdir = "packages/color"
+
+[[package]]
+name = "crypto"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+subdir = "packages/crypto"
+
+[[package]]
+name = "dal"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+subdir = "packages/dal"
 
 [[package]]
 name = "dmath"
@@ -170,6 +191,13 @@ rev = "944191f30c2484dddc83ae485f1e29927b75690c"
 subdir = "packages/thumbhash"
 
 [[package]]
+name = "time"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+subdir = "packages/time"
+
+[[package]]
 name = "ui"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:1b5d5f459f95289b2b885f083ba573287af50cf5"
@@ -189,6 +217,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:unicode_props-v0.1.2"
 rev = "19cd11c5dd4a220ddf6c2c671f28d0cf1a01efa5"
 subdir = "packages/unicode_props"
+
+[[package]]
+name = "url"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+subdir = "packages/url"
 
 [[package]]
 name = "url"

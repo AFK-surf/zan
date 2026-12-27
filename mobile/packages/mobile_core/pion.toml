@@ -4,3 +4,4 @@ version = "0.1.0"
 
 [dependencies]
 json = { std = true }
+zan_sync_core = { path = "../../../sync/pion/core" }
