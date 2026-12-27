@@ -2,7 +2,7 @@
 # Writes the icon pack ui/packages/shell_ui and installer/ui draw their icons from: ui/deps/icon_pack and
 # installer/deps/icon_pack (both gitignored; fetch-deps.sh runs this).
 #
-#   bash ui/scripts/deps-icons.sh                  # default: invar-icons from AFK-surf/invar-component (MIT)
+#   bash ui/scripts/deps-icons.sh                  # default: invar-icons from AFK-surf/invar-ui (MIT)
 #   ZAN_ICONS=central bash ui/scripts/deps-icons.sh # Central Icons by Iconists (opt-in)
 #   ZAN_ICONS=invar bash ui/scripts/deps-icons.sh   # the empty pack: invar's own MIT icons by the same names, no network
 #
@@ -16,9 +16,9 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VER=1.2.31
 OUTLINED_SHA256=689659109abf03f0de5fd9dbc4bf8ad20403780229737a02f9305455e8257618
 FILLED_SHA256=e3f4b3ea0abb099b86474af691f6f0ba242d461b1c3c7303bcfc106407b0b84d
-# (the set of 2026-12-23 with the later `face` and `paintbrush-round` added: icons/2026-12-23-face-paintbrush there)
-INVAR_ICONS_REV=6430a9ca7c8d34e1d285982718300a0c4eb325d9
-INVAR_ICONS_REPO_URL="${INVAR_ICONS_REPO_URL:-https://github.com/AFK-surf/invar-component.git}"
+# AFK-surf/invar-ui packages/invar_icons (MIT)
+INVAR_ICONS_REV=1309961381c244e5f6c6b6965de39186ed97b61d
+INVAR_ICONS_REPO_URL="${INVAR_ICONS_REPO_URL:-https://github.com/AFK-surf/invar-ui.git}"
 MODE="${ZAN_ICONS:-invar-icons}"
 
 PY=""
@@ -49,22 +49,29 @@ trap 'rm -rf "$STAGE"' EXIT INT TERM
 case "$MODE" in
   invar-icons)
     CACHE="$ROOT/ui/deps/icon_pack_src/invar-icons-$INVAR_ICONS_REV"
-    if [ ! -f "$CACHE/data.pion" ] || [ ! -f "$CACHE/draw.pion" ] || [ ! -f "$CACHE/list.pion" ]; then
-      git init -q "$STAGE/invar-component"
-      git -C "$STAGE/invar-component" remote add origin "$INVAR_ICONS_REPO_URL"
-      git -C "$STAGE/invar-component" sparse-checkout set packages/invar_icons/src
-      git -C "$STAGE/invar-component" fetch --depth=1 --no-tags --filter=blob:none origin "$INVAR_ICONS_REV"
-      git -C "$STAGE/invar-component" checkout --detach --no-overwrite-ignore "$INVAR_ICONS_REV"
-      SRC_DIR="$STAGE/invar-component/packages/invar_icons/src"
-      for f in data.pion draw.pion list.pion; do
+    INVAR_ICON_FILES=(draw.pion icon.pion list.pion named.pion)
+    cached_ok=1
+    for f in "${INVAR_ICON_FILES[@]}"; do
+      [ -f "$CACHE/$f" ] || cached_ok=0
+    done
+    if [ "$cached_ok" = 0 ]; then
+      git init -q "$STAGE/invar-ui"
+      git -C "$STAGE/invar-ui" remote add origin "$INVAR_ICONS_REPO_URL"
+      git -C "$STAGE/invar-ui" sparse-checkout set packages/invar_icons/src
+      git -C "$STAGE/invar-ui" fetch --depth=1 --no-tags --filter=blob:none origin "$INVAR_ICONS_REV"
+      git -C "$STAGE/invar-ui" checkout --detach --no-overwrite-ignore "$INVAR_ICONS_REV"
+      SRC_DIR="$STAGE/invar-ui/packages/invar_icons/src"
+      for f in "${INVAR_ICON_FILES[@]}"; do
         [ -f "$SRC_DIR/$f" ] || { echo "deps-icons: missing packages/invar_icons/src/$f at $INVAR_ICONS_REV" >&2; exit 1; }
       done
       mkdir -p "$ROOT/ui/deps/icon_pack_src"
       TMP_CACHE="$(mktemp -d "$ROOT/ui/deps/icon_pack_src/.invar-icons.XXXXXX")"
-      cp "$SRC_DIR/data.pion" "$SRC_DIR/draw.pion" "$SRC_DIR/list.pion" "$TMP_CACHE/"
+      for f in "${INVAR_ICON_FILES[@]}"; do
+        cp "$SRC_DIR/$f" "$TMP_CACHE/"
+      done
       if ! rename_dir "$TMP_CACHE" "$CACHE"; then
         rm -rf "$TMP_CACHE"
-        for f in data.pion draw.pion list.pion; do
+        for f in "${INVAR_ICON_FILES[@]}"; do
           [ -f "$CACHE/$f" ] || { echo "deps-icons: failed to cache invar-icons at $CACHE" >&2; exit 1; }
         done
       fi
@@ -72,7 +79,9 @@ case "$MODE" in
     mkdir -p "$STAGE/pack/src"
     cp "$ROOT/ui/scripts/icon_pack_invar_icons/pion.toml.in" "$STAGE/pack/pion.toml"
     cp "$ROOT/ui/scripts/icon_pack_invar_icons/pack.pion.in" "$STAGE/pack/src/pack.pion"
-    cp "$CACHE/data.pion" "$CACHE/draw.pion" "$CACHE/list.pion" "$STAGE/pack/src/"
+    for f in "${INVAR_ICON_FILES[@]}"; do
+      cp "$CACHE/$f" "$STAGE/pack/src/"
+    done
     ;;
   invar)
     mkdir -p "$STAGE/pack/src"
