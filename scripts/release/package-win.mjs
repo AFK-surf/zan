@@ -285,10 +285,11 @@ try {
     fs.copyFileSync(zanIcoSrc, path.join(payloadDir, "zan.ico"));
   }
 
-  // Compile the Pion ZanLauncher.exe (GUI subsystem, zero console flash) and zan-updater.exe with this version
-  console.log("Compiling win32-x64 ZanLauncher.exe & zan-updater.exe ...");
+  // Compile the Pion ZanLauncher.exe (GUI subsystem, zero console flash), zan-updater.exe, and zan-sync.exe
+  console.log("Compiling win32-x64 ZanLauncher.exe, zan-updater.exe & zan-sync.exe ...");
   buildWinPionExe({ pkg: "launcher", out: path.join(payloadDir, "ZanLauncher.exe"), version });
   buildWinPionExe({ pkg: "updater", out: path.join(payloadDir, "zan-updater.exe"), version });
+  buildPionTool({ pkgDir: path.join(rootDir, "sync", "pion"), out: path.join(payloadDir, "zan-sync.exe") });
   const releaseTool = buildPionTool({ out: path.join(stageRoot, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool") });
   // The Setup's own interface is also the "Updating Zan" window zan-updater relaunch shows (from a copy of its own:
   // run in place it would lock Application\). Signed with the tree; without one, updates go on windowless.

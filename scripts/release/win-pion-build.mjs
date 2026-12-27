@@ -45,11 +45,13 @@ export function buildWinPionExe({ pkg, out, version, pionc = process.env.PIONC |
   }
 }
 
-// Builds a package under updater/pion for this host, as it is: the release tool
-// (".", run as zan-release-tool), or the macOS updater ("updater"). Its Windows
-// resources, and so a version, only matter to buildWinPionExe.
+// Builds a Pion package for this host, in place: by default a package under
+// updater/pion (the release tool ".", or the macOS updater "updater"), or any
+// explicit package directory via `pkgDir` (such as sync/pion for zan-sync).
+// Windows VERSIONINFO resources only matter to buildWinPionExe.
 export function buildPionTool({
   pkg = ".",
+  pkgDir,
   out,
   debug = false,
   pionc,
@@ -62,9 +64,10 @@ export function buildPionTool({
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const resolvedPionc = pionc || env?.PIONC || process.env.PIONC || "pionc";
   const runOpts = env ? { stdio, env } : { stdio };
-  // Optimize the compression tool only. The updater ships in the macOS bundle.
-  const profile = pkg === "." && !debug ? ["--release"] : [];
-  run(resolvedPionc, ["build", "--locked", ...profile, path.join(pionDir, pkg), "-o", target], runOpts);
+  const resolvedPkgDir = pkgDir ? path.resolve(pkgDir) : path.join(pionDir, pkg);
+  // Optimize the compression tool only. Helper programs (updater, sync) ship in the app bundle.
+  const profile = !pkgDir && pkg === "." && !debug ? ["--release"] : [];
+  run(resolvedPionc, ["build", "--locked", ...profile, resolvedPkgDir, "-o", target], runOpts);
   return target;
 }
 

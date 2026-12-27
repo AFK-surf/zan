@@ -1818,6 +1818,7 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
       put(app, "Contents/Frameworks/libzan_remote.dylib", macho(U.remote));
       put(app, "Contents/MacOS/Chromium", macho("4C4C4453-5555-3144-A153-3E49BB4D6495"));
       put(app, "Contents/MacOS/zan-updater", macho("9A864425-A0F5-3643-B3FA-C411D57E9FC3"));
+      put(app, "Contents/MacOS/zan-sync", macho("7B312490-4F2A-4D8C-9E61-5A82C3D1F402"));
       put(app, "Contents/MacOS/zan-setup-ui", macho("C88E54B7-E896-32E0-9F88-1BE371247489"));
       put(app, `${fw}/Chromium Framework`, macho(U.host));
       put(app, `${fw}/Helpers/chrome_crashpad_handler`, macho("4C4C44C1-5555-3144-A1F6-7A47471E1991"));
@@ -1848,7 +1849,7 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
       { file: "Contents/MacOS/ZanLauncher", uuid: U.launcher, dsym: "ZanLauncher.dSYM" },
     ]);
     assert.deepEqual(ok.exempt.map((e) => e.file), [
-      `${fw}/Chromium Framework`, `${fw}/Helpers/chrome_crashpad_handler`, "Contents/MacOS/Chromium", "Contents/MacOS/zan-setup-ui", "Contents/MacOS/zan-updater",
+      `${fw}/Chromium Framework`, `${fw}/Helpers/chrome_crashpad_handler`, "Contents/MacOS/Chromium", "Contents/MacOS/zan-setup-ui", "Contents/MacOS/zan-sync", "Contents/MacOS/zan-updater",
     ]);
     assert.ok(MAC_SYMBOLS_NOT_FROM_PACKAGING.every(([re, reason]) => re instanceof RegExp && reason.length > 20), "every exemption says why");
 
@@ -1875,14 +1876,14 @@ test("the macOS packager holds each of Zan's own binaries to a dSYM of the same 
     // A binary nobody listed is held to the rule, wherever it sits; the host's symbols do not excuse it.
     refused(build("app-new-binary", { extra: [["Contents/MacOS/zan-new-tool", macho(U.other)]] }), good, [`Contents/MacOS/zan-new-tool: no dSYM with its UUID ${U.other}`]);
     // The list names exact places: a longer name, the same path deeper in the app, or other letter case is not on it.
-    for (const stray of ["Contents/MacOS/zan-updater-helper", "Contents/Resources/Contents/MacOS/Chromium",
+    for (const stray of ["Contents/MacOS/zan-updater-helper", "Contents/MacOS/zan-sync-helper", "Contents/Resources/Contents/MacOS/Chromium",
       "Contents/MacOS/Chromium Helper", "Contents/Frameworks/Chromium Framework.framework.bak/x"]) {
       refused(build(`app-stray-${stray.replace(/[^a-z]/gi, "")}`, { extra: [[stray, macho(U.other)]] }), good, [`${stray}: no dSYM with its UUID ${U.other}`]);
     }
     // Other letter case likewise (asked of the list itself: the disk these tests run on may fold case).
     const listed = (rel) => MAC_SYMBOLS_NOT_FROM_PACKAGING.some(([re]) => re.test(rel));
-    for (const rel of ["Contents/MacOS/zan-updater", "Contents/MacOS/zan-setup-ui", "Contents/MacOS/Chromium", `${fw}/Chromium Framework`]) assert.equal(listed(rel), true, rel);
-    for (const rel of ["Contents/MacOS/Zan-Updater", "contents/macos/zan-setup-ui", "Contents/MacOS/chromium", "Contents/Frameworks/chromium framework.framework/x",
+    for (const rel of ["Contents/MacOS/zan-updater", "Contents/MacOS/zan-sync", "Contents/MacOS/zan-setup-ui", "Contents/MacOS/Chromium", `${fw}/Chromium Framework`]) assert.equal(listed(rel), true, rel);
+    for (const rel of ["Contents/MacOS/Zan-Updater", "Contents/MacOS/Zan-Sync", "contents/macos/zan-setup-ui", "Contents/MacOS/chromium", "Contents/Frameworks/chromium framework.framework/x",
       "Contents/MacOS/ZanLauncher", "Contents/Frameworks/libzan_remote.dylib"]) assert.equal(listed(rel), false, rel);
     refused(build("app-no-uuid", { extra: [["Contents/Resources/helper", macho(U.other, { withUuid: false })]] }), good, ["Contents/Resources/helper: no arm64 LC_UUID"]);
     // Nothing of Zan's own to check is a broken app, not a pass.

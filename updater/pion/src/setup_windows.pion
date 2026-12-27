@@ -38,7 +38,7 @@ fn setup_inspect_machine(w : World, engine : SetupEngine) -> Result[Unit, String
   }
   let files = [MACHINE_PUBLIC_STATUS_FILE, MACHINE_PUBLIC_STATUS_FILE + ".tmp", "current.json.tmp", ".zan-installed.tmp", ".zan-staging", ".zan-staging.tmp",
     "Application/chrome.exe", "Application/zan-version.json", "Application/chrome.dll",
-    "Application/zan_remote.dll", "Application/zan_invar_gpu.dll", "Application/zan_invar_shell.dll", "Application/ZanLauncher.exe", "Application/zan-updater.exe", "Application/zan-setup-ui.exe"]
+    "Application/zan_remote.dll", "Application/zan_invar_gpu.dll", "Application/zan_invar_shell.dll", "Application/ZanLauncher.exe", "Application/zan-updater.exe", "Application/zan-sync.exe", "Application/zan-setup-ui.exe"]
   for name in setup_machine_files() {
     files.push(name)
     files.push(name + ".new")
