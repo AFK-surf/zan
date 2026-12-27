@@ -282,6 +282,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // for the sidebar to open its Zan Menu from the keys (or close it). Focuses
   // the sidebar's surface so the menu's rows take the keys that follow.
   void ToggleAppMenuFromShortcut();
+  // Consumed by PDR-011 UI (PR #1398); do not prune as unused.
+  // Top toolbar `...` button (Windows / Linux under PDR-011): opens the Zan
+  // Menu anchored at `anchor` in window-client DIPs.
+  void ToggleAppMenuAtAnchor(const gfx::Rect& anchor);
   // Whether this window's Spaces have keys: not in a private or guest window,
   // which shows no other Profile.
   bool SpaceShortcutsAvailable() const;
@@ -851,6 +855,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   raw_ptr<ZanShellView> shell_view_;
   SidebarTransientDismissState transient_dismiss_;
   int app_menu_toggle_seq_ = 0;
+  std::optional<gfx::Rect> app_menu_anchor_;
   // A sidebar panel the menu bar asked for (`hostUiAction`, counted up in
   // `hostUiActionSeq`; zan_mac_menu_policy.h HostUiActionFor).
   void PushHostUiAction(std::string_view action);
