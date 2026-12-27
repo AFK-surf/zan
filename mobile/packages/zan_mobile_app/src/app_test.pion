@@ -1,5 +1,6 @@
 ///| Pure `ui::Tester` end-to-end smoke, lifecycle, partition-drop, and `mobile_audit` tests for Zan Mobile.
 
+import "fs"
 import "hostapi"
 import "mobile_audit"
 import "mobile_core"
@@ -621,4 +622,329 @@ test "pre-commit async LoadFailed rebuilds on retry/submit, retry_tab refreshes 
 
   t.dispose()
   assert_all_views_closed(t, "pre-commit-and-input-error-clear")
+}
+
+fn find_mobile_dir(w : World) -> String {
+  for cand in ["mobile", ".", "../.."] {
+    if fs::stat(w, cand + "/deps.env").is_ok() { return cand }
+  }
+  panic("could not locate mobile/deps.env from test cwd")
+}
+
+fn read_repo_file(w : World, path : String) -> String {
+  match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => panic("failed to read " + path + ": " + e.message)
+  }
+}
+
+fn is_hex40(s : String) -> Bool {
+  if s.length() != 40 { return false }
+  let b = s.to_bytes()
+  if b.length() != 40 { return false }
+  for i in 0..<40 {
+    let c = b[i].to_int() & 0xFF
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+fn is_rfc3986_scheme(s : String) -> Bool {
+  if s.length() == 0 { return false }
+  let b = s.to_bytes()
+  if b.length() != s.length() { return false }
+  let first = b[0].to_int() & 0xFF
+  if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return false }
+  for i in 1..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+    if !ok { return false }
+  }
+  true
+}
+
+fn strip_toml_comment(line : String) -> String {
+  let b = line.to_bytes()
+  let mut in_quote = false
+  let mut esc = false
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if in_quote {
+      if esc { esc = false } else if c == 92 { esc = true } else if c == 34 { in_quote = false }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 35 {
+      return line.slice(0, i).trim()
+    }
+  }
+  line.trim()
+}
+
+fn strip_xml_comments(text : String) -> String {
+  let sb = StringBuilder::with_capacity(text.length())
+  let mut pos = 0
+  while pos < text.length() {
+    let tail = text.slice(pos, text.length())
+    let start = tail.index_of("<!--")
+    if start < 0 {
+      sb.write_string(tail)
+      break
+    }
+    sb.write_string(tail.slice(0, start))
+    let after = tail.slice(start + 4, tail.length())
+    let end = after.index_of("-->")
+    if end < 0 { break }
+    pos += start + 4 + end + 3
+  }
+  sb.to_string()
+}
+
+fn strip_c_line_and_block_comments(text : String) -> String {
+  let sb = StringBuilder::with_capacity(text.length())
+  let mut pos = 0
+  while pos < text.length() {
+    let tail = text.slice(pos, text.length())
+    let blk = tail.index_of("/*")
+    if blk < 0 {
+      sb.write_string(tail)
+      break
+    }
+    sb.write_string(tail.slice(0, blk))
+    let after = tail.slice(blk + 2, tail.length())
+    let end = after.index_of("*/")
+    if end < 0 { break }
+    pos += blk + 2 + end + 2
+  }
+  let no_blk = sb.to_string()
+  let out = StringBuilder::with_capacity(no_blk.length())
+  for raw_line in no_blk.split("\n") {
+    let b = raw_line.to_bytes()
+    let mut in_quote = false
+    let mut esc = false
+    let mut cut = raw_line.length()
+    for i in 0..<b.length() {
+      let c = b[i].to_int() & 0xFF
+      if in_quote {
+        if esc { esc = false } else if c == 92 { esc = true } else if c == 34 { in_quote = false }
+      } else if c == 34 {
+        in_quote = true
+      } else if c == 47 && i + 1 < b.length() && (b[i + 1].to_int() & 0xFF) == 47 {
+        cut = i
+        break
+      }
+    }
+    out.write_string(raw_line.slice(0, cut))
+    out.write_string("\n")
+  }
+  out.to_string()
+}
+
+fn is_ident_or_digit_byte(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn parse_env_var_strict(text : String, key : String) -> Result[String, String] {
+  let prefix = key + "="
+  let mut found : Option[String] = None
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line == "" || line.starts_with("#") { continue }
+    if line.starts_with(prefix) {
+      if found.is_some() { return Err("duplicate " + key + " in mobile/deps.env") }
+      found = Some(line.slice(prefix.length(), line.length()).trim())
+    }
+  }
+  match found {
+    Some(v) => Ok(v)
+    None => Err("missing " + key + " in mobile/deps.env")
+  }
+}
+
+fn extract_quoted_field(text : String, key : String) -> Option[String] {
+  let needle = key + " = \""
+  let idx = text.index_of(needle)
+  if idx < 0 { return None }
+  let rest = text.slice(idx + needle.length(), text.length())
+  let end = rest.index_of("\"")
+  if end < 0 { None } else { Some(rest.slice(0, end)) }
+}
+
+fn check_ws_toml_pins(text : String, invar_rev : String, invar_ui_rev : String) -> Result[Unit, String] {
+  let mut ws_invar = 0
+  let mut ws_invar_ui = 0
+  for raw_line in text.split("\n") {
+    let line = strip_toml_comment(raw_line)
+    if line == "" { continue }
+    if line.contains("\"https://github.com/AFK-surf/invar.git\"") {
+      ws_invar += 1
+      if extract_quoted_field(line, "rev") != Some(invar_rev) { return Err("mobile/pion.toml invar rev drift: " + line) }
+    } else if line.contains("\"https://github.com/AFK-surf/invar-ui.git\"") {
+      ws_invar_ui += 1
+      if extract_quoted_field(line, "rev") != Some(invar_ui_rev) { return Err("mobile/pion.toml invar-ui rev drift: " + line) }
+    }
+  }
+  if ws_invar == 0 || ws_invar_ui == 0 { return Err("mobile/pion.toml must pin both invar and invar-ui") }
+  Ok(())
+}
+
+fn check_host_entry_toml_pins(text : String, invar_rev : String) -> Result[Unit, String] {
+  let mut saw_host = false
+  let mut saw_ui = false
+  let mut saw_view = false
+  for raw_line in text.split("\n") {
+    let line = strip_toml_comment(raw_line)
+    if line == "" { continue }
+    if line.contains("\"https://github.com/AFK-surf/invar.git\"") {
+      if extract_quoted_field(line, "rev") != Some(invar_rev) { return Err("host_entry/pion.toml invar rev drift: " + line) }
+      let eq = line.index_of("=")
+      if eq > 0 {
+        let dep = line.slice(0, eq).trim()
+        if dep == "host" { saw_host = true }
+        if dep == "ui" { saw_ui = true }
+        if dep == "view" { saw_view = true }
+      }
+    }
+  }
+  if !saw_host || !saw_ui || !saw_view {
+    return Err("host_entry/pion.toml must pin active non-comment host, ui, and view deps to INVAR_REV")
+  }
+  Ok(())
+}
+
+fn check_android_gradle(text : String) -> Result[Unit, String] {
+  let clean = strip_c_line_and_block_comments(text)
+  let mut found = false
+  for raw_line in clean.split("\n") {
+    let line = raw_line.trim()
+    if line.starts_with("minSdk") {
+      let eq = line.index_of("=")
+      if eq > 0 && line.slice(0, eq).trim() == "minSdk" {
+        let rhs = line.slice(eq + 1, line.length()).trim()
+        if rhs == "30" {
+          found = true
+        } else {
+          return Err("Android build.gradle.kts minSdk must be exactly 30, got: " + rhs)
+        }
+      }
+    }
+  }
+  if !found { return Err("Android build.gradle.kts missing active minSdk = 30") }
+  Ok(())
+}
+
+fn check_android_manifest(text : String) -> Result[Unit, String] {
+  let clean = strip_xml_comments(text)
+  let needle = "android:allowBackup=\"false\""
+  let idx = clean.index_of(needle)
+  if idx < 0 { return Err("AndroidManifest.xml missing active android:allowBackup=\"false\"") }
+  if idx > 0 {
+    let prev = clean.to_bytes()[idx - 1].to_int() & 0xFF
+    if is_ident_or_digit_byte(prev) || prev == 58 { return Err("unexpected prefix before android:allowBackup") }
+  }
+  Ok(())
+}
+
+fn check_ios_plist_schemes(text : String) -> Result[Unit, String] {
+  let clean = strip_xml_comments(text)
+  let key_tok = "<key>CFBundleURLSchemes</key>"
+  let mut total_schemes = 0
+  let mut blocks = 0
+  let mut cursor = 0
+  while cursor < clean.length() {
+    let rem = clean.slice(cursor, clean.length())
+    let key_idx = rem.index_of(key_tok)
+    if key_idx < 0 { break }
+    blocks += 1
+    let after_key = rem.slice(key_idx + key_tok.length(), rem.length())
+    let arr_start = after_key.index_of("<array>")
+    let arr_end = after_key.index_of("</array>")
+    if arr_start < 0 || arr_end <= arr_start { return Err("Info.plist CFBundleURLSchemes missing <array>") }
+    let schemes_block = after_key.slice(arr_start + 7, arr_end)
+    let mut block_count = 0
+    let mut pos = 0
+    while pos < schemes_block.length() {
+      let tail = schemes_block.slice(pos, schemes_block.length())
+      let s_open = tail.index_of("<string>")
+      if s_open < 0 { break }
+      let after_open = tail.slice(s_open + 8, tail.length())
+      let s_close = after_open.index_of("</string>")
+      if s_close < 0 { return Err("unclosed <string> in CFBundleURLSchemes") }
+      // Never .trim(): leading/trailing whitespace inside <string> is an invalid URL scheme.
+      let scheme = after_open.slice(0, s_close)
+      block_count += 1
+      total_schemes += 1
+      if scheme.contains("TODO") || scheme.contains("YOUR_") || scheme.contains("ZAN_IOS_OAUTH_CLIENT_PREFIX") || scheme.contains("_") {
+        return Err("Info.plist URL scheme contains placeholder/underscore: " + scheme)
+      }
+      if !is_rfc3986_scheme(scheme) {
+        return Err("Info.plist URL scheme violates RFC 3986: " + scheme)
+      }
+      pos += s_open + 8 + s_close + 9
+    }
+    if block_count == 0 { return Err("Info.plist CFBundleURLSchemes <array> is empty") }
+    cursor += key_idx + key_tok.length() + arr_end + 8
+  }
+  if blocks == 0 || total_schemes == 0 { return Err("Info.plist missing CFBundleURLSchemes") }
+  Ok(())
+}
+
+test "mobile_audit packaging consistency: 4-way invar/invar-ui pin parity, Android minSdk/allowBackup, and iOS RFC 3986 URL schemes" (w : World) {
+  let mdir = find_mobile_dir(w)
+  let deps_env = read_repo_file(w, mdir + "/deps.env")
+  let invar_rev = match parse_env_var_strict(deps_env, "INVAR_REV") { Ok(v) => v; Err(e) => panic(e) }
+  let invar_ui_rev = match parse_env_var_strict(deps_env, "INVAR_UI_REV") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(is_hex40(invar_rev), "deps.env INVAR_REV must be 40-char lowercase hex: " + invar_rev)
+  debug_assert(is_hex40(invar_ui_rev), "deps.env INVAR_UI_REV must be 40-char lowercase hex: " + invar_ui_rev)
+
+  // 1. mobile/pion.toml matches deps.env for every active invar and invar-ui dependency.
+  match check_ws_toml_pins(read_repo_file(w, mdir + "/pion.toml"), invar_rev, invar_ui_rev) { Ok(_) => (); Err(e) => panic(e) }
+
+  // 2. mobile/pion.lock matches deps.env for every invar and invar-ui package block.
+  let lock_text = read_repo_file(w, mdir + "/pion.lock")
+  let mut lock_invar = 0
+  let mut lock_invar_ui = 0
+  for block in lock_text.split("[[") {
+    if block.contains("\"https://github.com/AFK-surf/invar.git\"") {
+      lock_invar += 1
+      debug_assert(extract_quoted_field(block, "rev") == Some(invar_rev), "mobile/pion.lock invar rev drift")
+    } else if block.contains("\"https://github.com/AFK-surf/invar-ui.git\"") {
+      lock_invar_ui += 1
+      debug_assert(extract_quoted_field(block, "rev") == Some(invar_ui_rev), "mobile/pion.lock invar-ui rev drift")
+    }
+  }
+  debug_assert(lock_invar > 0 && lock_invar_ui > 0, "mobile/pion.lock must pin both invar and invar-ui")
+
+  // 3. mobile/packaging/host_entry/pion.toml matches deps.env INVAR_REV for active host/ui/view deps.
+  match check_host_entry_toml_pins(read_repo_file(w, mdir + "/packaging/host_entry/pion.toml"), invar_rev) { Ok(_) => (); Err(e) => panic(e) }
+
+  // 4. Android packaging invariants: active minSdk = 30 and android:allowBackup="false".
+  match check_android_gradle(read_repo_file(w, mdir + "/packaging/android/build.gradle.kts")) { Ok(_) => (); Err(e) => panic(e) }
+  match check_android_manifest(read_repo_file(w, mdir + "/packaging/android/AndroidManifest.xml")) { Ok(_) => (); Err(e) => panic(e) }
+
+  // 5. iOS Info.plist URL schemes: every CFBundleURLSchemes block is non-empty, RFC 3986 valid, zero placeholders/whitespace.
+  match check_ios_plist_schemes(read_repo_file(w, mdir + "/packaging/ios/Info.plist")) { Ok(_) => (); Err(e) => panic(e) }
+}
+
+test "mobile_audit packaging consistency helpers reject comments, duplicates, boundary mismatches, whitespace, and second invalid URL scheme block" {
+  let rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5"
+  // deps.env ignores comments and rejects duplicate assignments.
+  debug_assert(parse_env_var_strict("# INVAR_REV=deadbeef\nINVAR_REV=" + rev + "\n", "INVAR_REV") == Ok(rev), "deps.env skips comment line")
+  debug_assert(parse_env_var_strict("INVAR_REV=" + rev + "\nINVAR_REV=" + rev + "\n", "INVAR_REV").is_err(), "deps.env rejects duplicate assignment")
+
+  // host_entry/pion.toml rejects commented-out host dep.
+  let commented_host = "# host = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"" + rev + "\", subdir = \"packages/host\" }\n" +
+  "ui = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"" + rev + "\", subdir = \"packages/ui\" }\n" +
+  "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"" + rev + "\", subdir = \"packages/view\" }\n"
+  debug_assert(check_host_entry_toml_pins(commented_host, rev).is_err(), "commented-out host dep must fail")
+
+  // Android Gradle rejects minSdk = 300 and commented-out minSdk = 30; Manifest rejects commented-out allowBackup.
+  debug_assert(check_android_gradle("defaultConfig {\n  minSdk = 300\n}\n").is_err(), "minSdk = 300 must fail")
+  debug_assert(check_android_gradle("defaultConfig {\n  // minSdk = 30\n  minSdk = 24\n}\n").is_err(), "commented minSdk = 30 must fail")
+  debug_assert(check_android_manifest("<!-- android:allowBackup=\"false\" -->\n<application android:allowBackup=\"true\" />").is_err(), "commented allowBackup must fail")
+
+  // iOS Info.plist rejects whitespace inside <string> and rejects invalid scheme in a second CFBundleURLSchemes block.
+  let ws_plist = "<dict><key>CFBundleURLSchemes</key><array><string> zan </string></array></dict>"
+  debug_assert(check_ios_plist_schemes(ws_plist).is_err(), "whitespace-padded scheme must fail")
+  let second_bad_plist = "<dict><key>CFBundleURLSchemes</key><array><string>zan</string></array><key>CFBundleURLSchemes</key><array><string>com.googleusercontent.apps.YOUR_CLIENT_ID</string></array></dict>"
+  debug_assert(check_ios_plist_schemes(second_bad_plist).is_err(), "second CFBundleURLSchemes block with placeholder must fail")
 }

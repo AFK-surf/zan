@@ -19,6 +19,7 @@ ui = { workspace = true }
 view = { workspace = true }
 
 [dev-dependencies]
+fs = { std = true }
 mobile_audit = { workspace = true }
 
 [render_thread]

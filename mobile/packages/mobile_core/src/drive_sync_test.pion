@@ -291,12 +291,11 @@ test "P0 + P1 #1 + P1 #3: strict pending_pins restore/upload validation, tabs.js
   debug_assert(srv.patch_count == 0, "0 PATCH on pinnedTabs:{}")
   let _ = srv.seed("v1/devices/ios-a/spaces.json", orig_self)
 
-  // 3. P1 #1/#3: tabs.json non-null fields reject explicit null + wrong types; unknown extra fields like id:42 pass & preserved!
+  // 3. P1 #1/#3: tabs.json non-null fields reject explicit null + wrong types; #1533 Option[Bool] pinned:null yields None; unknown extra fields pass & preserved!
   for bad_tabs in [
     "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":null}]}",
     "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"title\":null}]}",
     "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"updated_at_ms\":null}]}",
-    "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"pinned\":null}]}",
     "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"updated_at_ms\":\"bad\"}]}",
     "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"pinned\":\"false\"}]}",
     "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://x\",\"title\":7}]}",
@@ -305,7 +304,7 @@ test "P0 + P1 #1 + P1 #3: strict pending_pins restore/upload validation, tabs.js
     debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv.handle(req) }).is_err(), "mistyped or null remote tabs.json rejected")
     debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 writes on mistyped remote tabs.json")
   }
-  let _ = srv.seed("v1/devices/mac-z/tabs.json", "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://zan.bz/x\",\"title\":\"ExtraTab\",\"id\":42,\"folder_id\":99,\"pinned\":true}]}")
+  let _ = srv.seed("v1/devices/mac-z/tabs.json", "{\"updated_at_ms\":4000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://zan.bz/x\",\"title\":\"ExtraTab\",\"id\":42,\"folder_id\":99,\"pinned\":null,\"space_id\":null}]}")
 
   // 4. P1 #2: max_upload_bytes > 32 MiB rejected; tabs.json <= limit while merged spaces.json > limit rejected BEFORE first upload (0 POST / 0 PATCH)!
   debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv.handle(req) }, max_upload_bytes=33554433L).is_err(), ">32 MiB max_upload_bytes rejected")
@@ -442,4 +441,153 @@ test "strict #1528 history JSONL rejects bad lines without advancing cursor and 
   debug_assert(visits.length() == 1 && cur == good.to_bytes().length().to_int64(), "cursor commits only at newline")
   debug_assert(decode_history_jsonl_appendable((good + "{\"url\":\"https://x\",\"title\":123,\"visited_at_ms\":2000,\"visit_id\":\"v2\"}\n").to_bytes(), 0L).is_err(), "bad line rejected")
   debug_assert(must_ok(decode_history_deletes_jsonl_appendable("{\"url\":\"https://x\",\"deleted_at_ms\":3000}\n".to_bytes(), 0L)).0.length() == 1, "valid delete parsed")
+}
+
+test "cross-impl golden roundtrip: desktop spaces.json -> mobile run_drive_sync_cycle (live + tombstone pins) -> desktop zan_sync_core merge & tabs.json parse" {
+  let srv = MockDriveServer::new()
+  let desktop_spaces_raw =
+  "{\"updated_at_ms\":5000,\"desktop_sync_meta\":{\"engine\":\"m159\",\"rev\":3}," +
+  "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"icon\":\"briefcase\",\"color\":\"#4f46e5\",\"theme\":{\"mode\":\"dark\",\"accent\":\"#4f46e5\",\"gradient\":[\"#111\",\"#222\"]},\"order\":1,\"updated_at_ms\":4000,\"desktop_space_ext\":\"keep-space\"}]," +
+  "\"folders\":[{\"id\":\"fld-eng\",\"title\":\"Engineering\",\"space_id\":\"sp-work\",\"parent_id\":null,\"order\":2,\"collapsed\":false,\"updated_at_ms\":4100,\"folder_ext\":\"keep-folder\"}]," +
+  "\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Zan Docs\",\"url\":\"https://zan.bz/docs\",\"space_id\":\"sp-work\",\"favicon_url\":\"https://zan.bz/f.ico\",\"order\":0,\"updated_at_ms\":4200,\"fav_ext\":\"keep-fav\"}]," +
+  "\"pinnedTabs\":[{\"id\":\"pin-keep\",\"title\":\"Spec\",\"url\":\"https://zan.bz/spec\",\"space_id\":\"sp-work\",\"folder_id\":\"fld-eng\",\"favicon_url\":\"https://zan.bz/s.ico\",\"order\":5,\"updated_at_ms\":4300,\"created_at\":1700000001},{\"id\":\"pin-del\",\"title\":\"Obsolete\",\"url\":\"https://zan.bz/old\",\"space_id\":\"sp-work\",\"updated_at_ms\":4350,\"pin_ext\":\"gone-on-tombstone\"}]," +
+  "\"archivedTabs\":[{\"id\":\"arch-1\",\"title\":\"Old Note\",\"url\":\"https://zan.bz/note\",\"space_id\":\"sp-work\",\"archived_at_ms\":4400,\"updated_at_ms\":4400,\"arch_ext\":\"keep-arch\"}]," +
+  "\"boosts\":[{\"id\":\"boost-1\",\"name\":\"Clean\",\"domain\":\"zan.bz\",\"enabled\":true,\"css\":\"body{}\",\"js\":\"\",\"updated_at_ms\":4500,\"boost_ext\":99}]}"
+  let _ = srv.seed("v1/devices/mac-desktop-01/spaces.json", desktop_spaces_raw)
+  let _ = srv.seed("v1/devices/mac-desktop-01/meta.json", "{\"schema_version\":1,\"device_id\":\"mac-desktop-01\",\"device_name\":\"Mac Studio\",\"platform\":\"macos\",\"app_version\":\"0.5.30\",\"updated_at_ms\":5000,\"meta_ext\":true}")
+  let _ = srv.seed("v1/devices/ios-phone-01/spaces.json", "{\"updated_at_ms\":4600,\"mobile_top_ext\":\"stay\",\"spaces\":[],\"favorites\":[],\"folders\":[],\"pinnedTabs\":[{\"id\":\"pin-prev\",\"title\":\"Prev\",\"url\":\"https://zan.bz/prev\",\"space_id\":\"sp-work\",\"updated_at_ms\":4600,\"prev_ext\":\"keep-prev\"}],\"archivedTabs\":[],\"boosts\":[]}")
+
+  let live_pin = pin_to_space("pin-mob-live", "https://zan.bz/mobile", "From Phone", "sp-work", 6000L, folder_id="fld-eng", order=9L)
+  let tomb_fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(tomb_fields, "id", "pin-del")
+  zan_sync_core::jf_i(tomb_fields, "updated_at_ms", 6100L)
+  zan_sync_core::jf_i(tomb_fields, "deleted_at_ms", 6100L)
+  let tomb_pin = zan_sync_core::LwwEntry::{ id: "pin-del", updated_at_ms: 6100L, deleted_at_ms: Some(6100L), raw_fields: tomb_fields }
+  let mob_tab = MobileTab::{ id: "mt-1", url: "https://zan.bz/read", title: "Reading", incognito: false, last_active_ms: 6200L, archived_at_ms: None, space_id: Some("sp-work"), can_go_back: false }
+  let incog_tab = MobileTab::{ id: "mt-2", url: "https://secret.example/x", title: "Secret", incognito: true, last_active_ms: 6250L, archived_at_ms: None, space_id: None, can_go_back: false }
+
+  let out = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-phone-01", platform: Platform::IOS, normal_tabs: [mob_tab, incog_tab], pending_pins: [live_pin, tomb_pin], history_cursors: Map::new(), now_ms: 6300L },
+    fn(req) { srv.handle(req) },
+  ))
+  debug_assert(out.uploaded_pin_sigs.length() == 2, "both live and tombstone pins settled")
+
+  // Desktop shared core merges the real desktop_doc received via run_drive_sync_cycle with mobile's written spaces.json.
+  let mut desktop_doc_opt : Option[zan_sync_core::SpacesDoc] = None
+  for pair in out.remote_spaces {
+    if pair.0 == "mac-desktop-01" {
+      desktop_doc_opt = Some(pair.1)
+      break
+    }
+  }
+  let desktop_doc = must_some(desktop_doc_opt, "mac-desktop-01 spaces.json missing from out.remote_spaces")
+  debug_assert(
+    desktop_doc.spaces.length() == 1 &&
+    desktop_doc.folders.length() == 1 &&
+    desktop_doc.favorites.length() == 1 &&
+    desktop_doc.archived_tabs.length() == 1 &&
+    desktop_doc.boosts.length() == 1 &&
+    match zan_sync_core::j_get(desktop_doc.spaces[0].raw_fields, "theme") {
+      Some(json::JsonValue::JObj(_)) => true
+      _ => false
+    } &&
+    zan_sync_core::j_get_str(desktop_doc.spaces[0].raw_fields, "desktop_space_ext") == Some("keep-space"),
+    "desktop_doc from out.remote_spaces preserved object theme, extra, and all collections",
+  )
+  let mobile_written_spaces = must_some(srv.entries.get("v1/devices/ios-phone-01/spaces.json"), "mobile spaces.json").body
+  let mobile_doc = must_ok(zan_sync_core::parse_spaces_doc(mobile_written_spaces))
+  for order in [[("mac-desktop-01", desktop_doc), ("ios-phone-01", mobile_doc)], [("ios-phone-01", mobile_doc), ("mac-desktop-01", desktop_doc)]] {
+    let merged = zan_sync_core::merge_spaces_docs(order)
+    let wire = zan_sync_core::stringify_spaces_doc(merged)
+    let rt = must_ok(zan_sync_core::parse_spaces_doc(wire))
+    debug_assert(wire.contains("\"desktop_sync_meta\":{\"engine\":\"m159\",\"rev\":3}"), "top-level desktop unknown preserved")
+    debug_assert(wire.contains("\"mobile_top_ext\":\"stay\""), "top-level mobile unknown preserved")
+    debug_assert(rt.spaces.length() == 1 && rt.folders.length() == 1 && rt.favorites.length() == 1 && rt.archived_tabs.length() == 1 && rt.boosts.length() == 1, "all desktop collections preserved")
+    // Verify object-typed spaces[].theme and unknown fields survived zero-loss.
+    debug_assert(match zan_sync_core::j_get(rt.spaces[0].raw_fields, "theme") { Some(json::JsonValue::JObj(_)) => true; _ => false }, "object theme preserved with JObj type")
+    debug_assert(zan_sync_core::j_get_str(rt.spaces[0].raw_fields, "desktop_space_ext") == Some("keep-space"), "space unknown preserved")
+    debug_assert(zan_sync_core::j_get_bool(rt.folders[0].raw_fields, "collapsed") == Some(false) && zan_sync_core::j_get_str(rt.folders[0].raw_fields, "folder_ext") == Some("keep-folder"), "folder fields preserved")
+    debug_assert(zan_sync_core::j_get_str(rt.favorites[0].raw_fields, "fav_ext") == Some("keep-fav"), "favorite unknown preserved")
+    debug_assert(zan_sync_core::j_get_i64(rt.archived_tabs[0].raw_fields, "archived_at_ms") == Some(4400L) && zan_sync_core::j_get_str(rt.archived_tabs[0].raw_fields, "arch_ext") == Some("keep-arch"), "archivedTabs preserved")
+    debug_assert(zan_sync_core::j_get_bool(rt.boosts[0].raw_fields, "enabled") == Some(true) && zan_sync_core::j_get_i64(rt.boosts[0].raw_fields, "boost_ext") == Some(99L), "boosts preserved")
+    // Verify pinnedTabs: pin-keep (desktop), pin-prev (mobile prior), pin-mob-live (new mobile), pin-del (tombstone).
+    debug_assert(rt.pinned_tabs.length() == 4, "all 4 pinnedTabs entries present")
+    let mut saw_keep = false
+    let mut saw_prev = false
+    let mut saw_live = false
+    let mut saw_tomb = false
+    for p in rt.pinned_tabs {
+      if p.id == "pin-keep" && p.deleted_at_ms.is_none() && zan_sync_core::j_get_i64(p.raw_fields, "created_at") == Some(1700000001L) { saw_keep = true }
+      if p.id == "pin-prev" && p.deleted_at_ms.is_none() && zan_sync_core::j_get_str(p.raw_fields, "prev_ext") == Some("keep-prev") { saw_prev = true }
+      if p.id == "pin-mob-live" && p.deleted_at_ms.is_none() && zan_sync_core::j_get_str(p.raw_fields, "folder_id") == Some("fld-eng") && zan_sync_core::j_get_i64(p.raw_fields, "order") == Some(9L) { saw_live = true }
+      if p.id == "pin-del" && p.deleted_at_ms == Some(6100L) { saw_tomb = true }
+    }
+    debug_assert(saw_keep && saw_prev && saw_live && saw_tomb, "all 4 pinnedTabs verified")
+  }
+
+  // Desktop shared core parses mobile's written tabs.json with zero incognito leakage.
+  let mobile_written_tabs = must_some(srv.entries.get("v1/devices/ios-phone-01/tabs.json"), "mobile tabs.json").body
+  let parsed_tabs = must_ok(zan_sync_core::parse_tabs_doc(mobile_written_tabs))
+  debug_assert(parsed_tabs.platform == "ios" && parsed_tabs.updated_at_ms == 6300L, "mobile tabs.json header")
+  debug_assert(parsed_tabs.tabs.length() == 1 && parsed_tabs.tabs[0].url == "https://zan.bz/read" && parsed_tabs.tabs[0].space_id == Some("sp-work"), "mobile tabs.json exact tab")
+}
+
+test "strict rejection matrix (0 POST / 0 PATCH): mistyped fields, non-nullable null, duplicate keys, bad deleted_at_ms, and >32 MiB" {
+  let clean_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 9000L }
+
+  let bad_cases : Array[(String, String, String)] = [
+    ("mistyped spaces.theme", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"spaces\":[{\"id\":\"s1\",\"theme\":42,\"updated_at_ms\":1}]}"),
+    ("mistyped folders.collapsed", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"folders\":[{\"id\":\"f1\",\"collapsed\":\"yes\",\"updated_at_ms\":1}]}"),
+    ("mistyped boosts.enabled", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"boosts\":[{\"id\":\"b1\",\"enabled\":1,\"updated_at_ms\":1}]}"),
+    ("non-nullable spaces:null", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"spaces\":null}"),
+    ("non-nullable spaces[].name:null", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"spaces\":[{\"id\":\"s1\",\"name\":null,\"updated_at_ms\":1}]}"),
+    ("non-nullable pinnedTabs[].url:null", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"pinnedTabs\":[{\"id\":\"p1\",\"url\":null,\"space_id\":\"s1\",\"updated_at_ms\":1}]}"),
+    ("duplicate JSON key in spaces.json", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"pinnedTabs\":[],\"pinnedTabs\":[]}"),
+    ("duplicate JSON key in tabs.json", "v1/devices/mac-z/tabs.json", "{\"platform\":\"macos\",\"tabs\":[],\"tabs\":[]}"),
+    ("mistyped deleted_at_ms string", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":1,\"deleted_at_ms\":\"123\"}]}"),
+    ("mistyped deleted_at_ms bool", "v1/devices/mac-z/spaces.json", "{\"updated_at_ms\":1,\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":1,\"deleted_at_ms\":true}]}"),
+    ("non-nullable meta.device_id:null", "v1/devices/mac-z/meta.json", "{\"device_id\":null,\"device_name\":\"Mac\"}"),
+    ("mistyped meta.schema_version", "v1/devices/mac-z/meta.json", "{\"schema_version\":\"1\",\"device_id\":\"mac-z\"}"),
+    ("duplicate JSON key in meta.json", "v1/devices/mac-z/meta.json", "{\"device_name\":\"A\",\"device_name\":\"B\"}"),
+  ]
+  for c in bad_cases {
+    let (label, path, payload) = c
+    let srv = MockDriveServer::new()
+    let _ = srv.seed(path, payload)
+    debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv.handle(req) }).is_err(), "must reject: " + label)
+    debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 POST / 0 PATCH on: " + label)
+  }
+
+  // Over-32 MiB payload rejection (both hard cap >32 MiB and outbound payload exceeding limit) with 0 writes.
+  let srv_sz = MockDriveServer::new()
+  debug_assert(check_drive_upload_size_limit("{}", max_bytes=33554433L).is_err(), ">32 MiB cap rejected")
+  debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv_sz.handle(req) }, max_upload_bytes=10L).is_err(), "outbound tabs.json exceeding byte limit rejected")
+  debug_assert(srv_sz.create_count == 0 && srv_sz.patch_count == 0, "0 POST / 0 PATCH on oversized payload")
+
+  // P1 #1 LWW invariant regressions: blank id and missing updated_at_ms rejected on both other device and self (with & without pending pins), 0 writes.
+  let with_pin_in = DriveSyncInput::{
+    config: test_cfg(),
+    self_device_id: "ios-a",
+    platform: Platform::IOS,
+    normal_tabs: [],
+    pending_pins: [pin_to_space("pin-new", "https://zan.bz/n", "New", "sp-1", 9500L)],
+    history_cursors: Map::new(),
+    now_ms: 9500L,
+  }
+  let lww_bad_cases : Array[(String, String, String, Bool)] = [
+    ("other device missing updated_at_ms", "v1/devices/mac-z/spaces.json", "{\"spaces\":[{\"id\":\"s\"}]}", false),
+    ("other device blank id", "v1/devices/mac-z/spaces.json", "{\"spaces\":[{\"id\":\" \",\"updated_at_ms\":1}]}", false),
+    ("self device (no pending) missing updated_at_ms", "v1/devices/ios-a/spaces.json", "{\"spaces\":[{\"id\":\"s\"}]}", false),
+    ("self device (no pending) blank id", "v1/devices/ios-a/spaces.json", "{\"spaces\":[{\"id\":\" \",\"updated_at_ms\":1}]}", false),
+    ("self device (with pending) missing updated_at_ms", "v1/devices/ios-a/spaces.json", "{\"spaces\":[{\"id\":\"s\"}]}", true),
+    ("self device (with pending) blank id", "v1/devices/ios-a/spaces.json", "{\"spaces\":[{\"id\":\" \",\"updated_at_ms\":1}]}", true),
+  ]
+  for c in lww_bad_cases {
+    let (label, path, payload, use_pin) = c
+    let srv_lww = MockDriveServer::new()
+    let _ = srv_lww.seed(path, payload)
+    let inp = if use_pin { with_pin_in } else { clean_in }
+    debug_assert(run_drive_sync_cycle(inp, fn(req) { srv_lww.handle(req) }).is_err(), "must reject: " + label)
+    debug_assert(srv_lww.create_count == 0 && srv_lww.patch_count == 0, "0 POST / 0 PATCH on: " + label)
+  }
 }

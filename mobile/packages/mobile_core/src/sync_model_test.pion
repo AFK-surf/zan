@@ -257,18 +257,52 @@ test "parity 4: unknown platform, corrupt/truncated JSONL, valid final line at E
   debug_assert(view.other_devices.length() == 1 && view.other_devices[0].0.platform == Platform::Unknown("visionos"), "unknown platform preserved")
 }
 
-test "desktop spaces.json object theme passes strict validation while wrong types are rejected" {
+test "desktop spaces.json object theme passes zan_sync_core SSOT validation while wrong types are rejected" {
   let obj_theme = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"theme\":{\"mode\":\"dark\",\"accent\":\"#112233\"},\"updated_at_ms\":4000}]}"
-  debug_assert(validate_spaces_doc_json_strict(obj_theme).is_ok(), "object theme must pass")
+  debug_assert(zan_sync_core::parse_spaces_doc(obj_theme).is_ok(), "object theme must pass")
   let str_theme = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"theme\":\"ocean\",\"updated_at_ms\":4000}]}"
-  debug_assert(validate_spaces_doc_json_strict(str_theme).is_ok(), "string theme must pass")
+  debug_assert(zan_sync_core::parse_spaces_doc(str_theme).is_ok(), "string theme must pass")
   let null_theme = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"theme\":null,\"updated_at_ms\":4000}]}"
-  debug_assert(validate_spaces_doc_json_strict(null_theme).is_ok(), "null theme must pass")
+  debug_assert(zan_sync_core::parse_spaces_doc(null_theme).is_ok(), "null theme must pass")
   for bad in [
     "{\"spaces\":[{\"id\":\"sp-1\",\"theme\":42,\"updated_at_ms\":4000}]}",
     "{\"spaces\":[{\"id\":\"sp-1\",\"theme\":true,\"updated_at_ms\":4000}]}",
     "{\"spaces\":[{\"id\":\"sp-1\",\"theme\":[\"dark\"],\"updated_at_ms\":4000}]}",
+    "{\"spaces\":[{\"id\":\"sp-1\",\"name\":null,\"updated_at_ms\":4000}]}",
+    "{\"spaces\":[],\"spaces\":[]}",
   ] {
-    debug_assert(validate_spaces_doc_json_strict(bad).is_err(), "invalid theme type must fail: " + bad)
+    debug_assert(zan_sync_core::parse_spaces_doc(bad).is_err(), "invalid spaces.json must fail: " + bad)
+  }
+}
+
+test "mobile tabs.json roundtrip through desktop zan_sync_core::parse_tabs_doc preserves exact fields" {
+  let tabs : Array[MobileTab] = [
+    MobileTab::{ id: "t-1", url: "https://zan.bz/docs", title: "Docs", incognito: false, last_active_ms: 4200L, archived_at_ms: None, space_id: Some("sp-work"), can_go_back: true },
+    MobileTab::{ id: "t-2", url: "https://zan.bz/home", title: "Home", incognito: false, last_active_ms: 4500L, archived_at_ms: None, space_id: None, can_go_back: false },
+    MobileTab::{ id: "t-incog", url: "https://private.example/x", title: "Private", incognito: true, last_active_ms: 4600L, archived_at_ms: None, space_id: None, can_go_back: false },
+    MobileTab::{ id: "t-arch", url: "https://zan.bz/old", title: "Old", incognito: false, last_active_ms: 1000L, archived_at_ms: Some(2000L), space_id: Some("sp-work"), can_go_back: false },
+  ]
+  for plat in [Platform::IOS, Platform::Android] {
+    let wire = zan_sync_core::stringify_tabs_doc(build_mobile_device_tabs(tabs, plat, 9000L))
+    debug_assert(validate_outbound_sync_payload(wire).is_ok(), "tabs wire passes outbound guard")
+    let parsed = expect_ok(zan_sync_core::parse_tabs_doc(wire), "desktop parse_tabs_doc")
+    debug_assert(parsed.platform == plat.to_wire() && parsed.updated_at_ms == 9000L, "header roundtripped")
+    debug_assert(parsed.tabs.length() == 2, "only 2 live normal tabs serialized")
+    debug_assert(
+      parsed.tabs[0].url == "https://zan.bz/docs" &&
+      parsed.tabs[0].title == "Docs" &&
+      parsed.tabs[0].space_id == Some("sp-work") &&
+      parsed.tabs[0].pinned == Some(false) &&
+      parsed.tabs[0].last_active_ms == Some(4200L) &&
+      parsed.tabs[0].updated_at_ms == 4200L,
+      "tab 0 exact roundtrip",
+    )
+    debug_assert(
+      parsed.tabs[1].url == "https://zan.bz/home" &&
+      parsed.tabs[1].space_id.is_none() &&
+      parsed.tabs[1].pinned == Some(false) &&
+      parsed.tabs[1].last_active_ms == Some(4500L),
+      "tab 1 exact roundtrip",
+    )
   }
 }
