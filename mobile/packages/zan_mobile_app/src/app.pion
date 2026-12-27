@@ -76,6 +76,8 @@ pub struct MobileAppState {
   priv about_open : signals::Signal[Bool]
   priv auth_entropy : signals::Ref[() -> Result[(String, Bytes), String]]
   priv android_play_auth_starter : signals::Ref[(Int, String, Array[String]) -> Result[Unit, String]]
+  priv exclude_capture_hook : signals::Ref[Option[(Bool) -> Bool]]
+  priv capture_exclusion_unconfirmed : signals::Signal[Bool]
 }
 
 pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_int64() }) -> MobileAppState {
@@ -105,6 +107,8 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     about_open: signals::signal(false),
     auth_entropy: signals::ref_new(fn() { Err("auth entropy provider not configured") }),
     android_play_auth_starter: signals::ref_new(fn(_rid, _cid, _scopes) { Err("Android Google Sign-In host bridge is not wired in this build yet.") }),
+    exclude_capture_hook: signals::ref_new(None),
+    capture_exclusion_unconfirmed: signals::signal(false),
   }
 }
 
@@ -324,7 +328,53 @@ pub fn MobileAppState::tab_by_id(self : MobileAppState, id : String) -> Option[m
   None
 }
 
+pub fn MobileAppState::set_exclude_capture_hook(self : MobileAppState, hook : (Bool) -> Bool) -> Unit {
+  self.exclude_capture_hook.v = Some(hook)
+}
+
+pub fn MobileAppState::has_custom_exclude_capture_hook(self : MobileAppState) -> Bool {
+  self.exclude_capture_hook.v is Some(_)
+}
+
+fn MobileAppState::apply_exclude_capture(self : MobileAppState, exclude : Bool) -> Bool {
+  match self.exclude_capture_hook.v {
+    Some(hook) => hook(exclude)
+    None => ui::window_set_exclude_from_capture(0, exclude)
+  }
+}
+
+pub fn MobileAppState::should_exclude_from_capture(self : MobileAppState) -> Bool {
+  let _ = self.rev.get()
+  let shell = self.shell_tab.get()
+  let incognito_browse_input_visible = shell == 0 && self.manager.v.incognito_mode
+  mobile_core::should_exclude_from_capture(
+    self.manager.v.active_tab_is_incognito(),
+    incognito_browse_input_visible,
+    shell == 1,
+    self.manager.v.incognito_tab_count(),
+  )
+}
+
+pub fn MobileAppState::should_show_privacy_shield(self : MobileAppState, app_active : Bool) -> Bool {
+  let _ = self.rev.get()
+  let shell = self.shell_tab.get()
+  let incognito_browse_input_visible = shell == 0 && self.manager.v.incognito_mode
+  mobile_core::should_show_privacy_shield(
+    app_active,
+    self.manager.v.active_tab_is_incognito(),
+    incognito_browse_input_visible,
+    shell == 1,
+    self.manager.v.incognito_tab_count(),
+  )
+}
+
+pub fn MobileAppState::privacy_shield_active(self : MobileAppState) -> Bool {
+  self.should_show_privacy_shield(ui::app_visible() && ui::app_focused()) ||
+  (self.should_exclude_from_capture() && self.capture_exclusion_unconfirmed.get())
+}
+
 fn MobileAppState::active_stage_key(self : MobileAppState) -> String {
+  if self.privacy_shield_active() { return "__privacy_shield__" }
   match self.active_tab_id() {
     None => ""
     Some(id) => match self.find_slot(id) { Some(s) => id + ":\{s.view.id()}"; None => id + ":0" }
@@ -1175,6 +1225,26 @@ pub fn app_root_with_state(root : view::View, state : MobileAppState, dark~ : ()
     }
   }, at_start=true)
   root.reacts(ui::app_visible, fn(visible) { state.on_app_visibility_change(visible) }, at_start=false)
+  let last_excluded : signals::Ref[Option[Bool]] = signals::ref_new(None)
+  root.reacts(
+    fn() { (state.should_exclude_from_capture(), ui::app_visible(), ui::app_focused()) },
+    fn(sig) {
+      let (exclude, _vis, _foc) = sig
+      if last_excluded.v == Some(exclude) { return }
+      let ok = state.apply_exclude_capture(exclude)
+      let is_android = hostapi::platform() == 2
+      if ok {
+        last_excluded.v = Some(exclude)
+        state.capture_exclusion_unconfirmed.set(false)
+      } else if is_android {
+        state.capture_exclusion_unconfirmed.set(exclude)
+      } else {
+        last_excluded.v = Some(exclude)
+        state.capture_exclusion_unconfirmed.set(false)
+      }
+    },
+    at_start=true,
+  )
   mobile_tokens::provide_preset(root, fn() { mobile_tokens::MobilePreset::default().with_tab_bar(.Floating, labels=true).with_dark(dark()) })
   root.reacts(dark, hostapi::set_dark)
   let tabs = [
@@ -1186,6 +1256,28 @@ pub fn app_root_with_state(root : view::View, state : MobileAppState, dark~ : ()
     root.fill(), tabs=fn() { tabs }, selected=fn() { state.shell_tab.get() }, on_select=fn(i) { state.shell_tab.set(i) },
     root=fn(page, at) { if at == 0 { browse_page(page, state) } else if at == 1 { tabs_page(page, state) } else { settings_page(page, state) } },
   )
+  let _ = root.box(fn(overlay) {
+    let _ = overlay
+    .over(view::Live::Is(true))
+    .over_edges(view::Live::Is(view::over_fill()))
+    .points(view::Live::By(fn() { state.privacy_shield_active() }))
+    overlay.switch_by(
+      fn() { if state.privacy_shield_active() { 1 } else { 0 } },
+      fn(shield, shown) {
+        if shown == 0 { return }
+        let _ = shield
+        .fill()
+        .ground(view::Live::Is(0x141418FFL))
+        .center()
+        .gap(view::Live::Is(mobile_tokens::sp_12))
+        .on_press(fn() { })
+        mobile_tokens::provide_preset(shield, fn() { mobile_tokens::MobilePreset::default().with_dark(true) })
+        let _ = mobile_ui::Glyph(shield, name=invar_icons::shield(), size=40.0)
+        let _ = mobile_ui::Title(shield, text=fn() { "Private" }, level=2, centered=true)
+        let _ = mobile_ui::Footnote(shield, text=fn() { "Content hidden while inactive" }, centered=true)
+      },
+    )
+  })
 }
 
 pub fn app_root(root : view::View) -> Unit { app_root_with_state(root, MobileAppState::new()) }
@@ -1254,6 +1346,7 @@ fn browse_page(v : view::View, state : MobileAppState) -> Unit {
           let _ = stage.fill()
           stage.switch_by(fn() { state.active_stage_key() }, fn(pane, key) {
             let _ = pane.fill()
+            if key == "__privacy_shield__" { return }
             if key == "" {
               let _ = pane.center()
               let _ = mobile_ui::Footnote(pane, text=fn() { "Search or enter a website to begin." })

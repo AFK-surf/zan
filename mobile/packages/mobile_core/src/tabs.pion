@@ -149,6 +149,17 @@ pub fn TabManager::active_tab(self : TabManager) -> Option[MobileTab] {
   }
 }
 
+pub fn TabManager::active_tab_is_incognito(self : TabManager) -> Bool {
+  match self.active_tab() {
+    Some(t) => t.incognito
+    None => false
+  }
+}
+
+pub fn TabManager::incognito_tab_count(self : TabManager) -> Int {
+  self.incognito_tabs.length()
+}
+
 pub fn TabManager::open_tab(self : TabManager, url : String, title : String, now_ms : Int64, incognito? : Bool, space_id? : String) -> MobileTab {
   let is_incog = incognito.unwrap_or(self.incognito_mode)
   let id = if is_incog { let n = self.next_incognito_id; self.next_incognito_id += 1; "incog-\{n}" } else { let n = self.next_id; self.next_id += 1; "tab-\{n}" }

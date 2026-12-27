@@ -1,0 +1,78 @@
+///| Unit tests for pure incognito capture-exclusion and privacy-shield policies.
+
+test "should_exclude_from_capture covers full truth table" {
+  // No incognito tabs and no incognito browse input -> always false.
+  debug_assert(!should_exclude_from_capture(false, false, false, 0), "normal browse, 0 incog")
+  debug_assert(!should_exclude_from_capture(false, false, true, 0), "empty private/normal tabs view, 0 incog")
+
+  // Unsubmitted incognito Browse input visible -> true even with 0 incognito tabs.
+  debug_assert(should_exclude_from_capture(false, true, false, 0), "private browse input, 0 incog tabs")
+  debug_assert(should_exclude_from_capture(false, true, false, 2), "private browse input with incog tabs")
+
+  // Background incognito tabs exist, but user is browsing a normal tab -> false.
+  debug_assert(!should_exclude_from_capture(false, false, false, 1), "normal browse with 1 background incog")
+  debug_assert(!should_exclude_from_capture(false, false, false, 3), "normal browse with 3 background incog")
+
+  // Tabs switcher view with >=1 incognito tab -> true.
+  debug_assert(should_exclude_from_capture(false, false, true, 1), "tabs view with 1 incog")
+  debug_assert(should_exclude_from_capture(true, false, true, 2), "tabs view with active incog")
+
+  // Active tab is incognito -> true regardless of shell tab (including Settings).
+  debug_assert(should_exclude_from_capture(true, true, false, 1), "active incog on browse")
+  debug_assert(should_exclude_from_capture(true, false, false, 1), "active incog on settings")
+  debug_assert(should_exclude_from_capture(true, false, true, 1), "active incog on tabs")
+}
+
+test "should_show_privacy_shield requires both inactive app and capture-excluded content" {
+  // Foreground active -> never show shield, even on incognito tab, private input, or Tabs view.
+  debug_assert(!should_show_privacy_shield(true, false, false, false, 0), "active normal")
+  debug_assert(!should_show_privacy_shield(true, false, true, false, 0), "active private browse input")
+  debug_assert(!should_show_privacy_shield(true, true, true, false, 1), "active incog browse")
+  debug_assert(!should_show_privacy_shield(true, false, false, true, 1), "active tabs with incog")
+  debug_assert(!should_show_privacy_shield(true, true, false, true, 2), "active incog tabs")
+
+  // Inactive / backgrounded -> show shield iff should_exclude_from_capture is true.
+  debug_assert(!should_show_privacy_shield(false, false, false, false, 0), "inactive normal, 0 incog")
+  debug_assert(!should_show_privacy_shield(false, false, false, true, 0), "inactive tabs, 0 incog")
+  debug_assert(!should_show_privacy_shield(false, false, false, false, 2), "inactive normal with background incog")
+  debug_assert(should_show_privacy_shield(false, false, true, false, 0), "inactive private browse input, 0 incog")
+  debug_assert(should_show_privacy_shield(false, true, true, false, 1), "inactive active incog")
+  debug_assert(should_show_privacy_shield(false, true, false, false, 1), "inactive active incog on settings")
+  debug_assert(should_show_privacy_shield(false, false, false, true, 1), "inactive tabs with incog")
+  debug_assert(should_show_privacy_shield(false, true, false, true, 1), "inactive incog on tabs")
+}
+
+test "TabManager helpers match capture exclusion across tab lifecycle" {
+  let tm = TabManager::new()
+  debug_assert(!tm.active_tab_is_incognito() && tm.incognito_tab_count() == 0, "empty")
+
+  // Normal tab only.
+  let n1 = tm.open_tab("https://example.com", "Example", 1000L, incognito=false)
+  debug_assert(!should_exclude_from_capture(tm.active_tab_is_incognito(), tm.incognito_mode, false, tm.incognito_tab_count()), "normal browse")
+  debug_assert(!should_exclude_from_capture(tm.active_tab_is_incognito(), false, true, tm.incognito_tab_count()), "normal tabs view")
+
+  // Toggling incognito mode with 0 incognito tabs: Private Browse is protected, empty Private Tabs is not.
+  tm.set_incognito_mode(true)
+  debug_assert(!tm.active_tab_is_incognito() && tm.incognito_tab_count() == 0, "empty private mode")
+  debug_assert(should_exclude_from_capture(tm.active_tab_is_incognito(), tm.incognito_mode, false, tm.incognito_tab_count()), "empty private browse protected")
+  debug_assert(!should_exclude_from_capture(tm.active_tab_is_incognito(), false, true, tm.incognito_tab_count()), "empty private tabs not excluded")
+  debug_assert(!should_exclude_from_capture(tm.active_tab_is_incognito(), false, false, tm.incognito_tab_count()), "settings with 0 incog tabs not excluded")
+
+  // Open an incognito tab -> excluded on browse, tabs, and settings.
+  let p1 = tm.open_tab("https://private.example", "Private", 2000L, incognito=true)
+  debug_assert(tm.active_tab_is_incognito() && tm.incognito_tab_count() == 1, "active incog")
+  debug_assert(should_exclude_from_capture(tm.active_tab_is_incognito(), tm.incognito_mode, false, tm.incognito_tab_count()), "incog browse excluded")
+  debug_assert(should_exclude_from_capture(tm.active_tab_is_incognito(), false, true, tm.incognito_tab_count()), "incog tabs excluded")
+  debug_assert(should_exclude_from_capture(tm.active_tab_is_incognito(), false, false, tm.incognito_tab_count()), "incog settings excluded")
+
+  // Switch back to normal tab while p1 remains open in background.
+  debug_assert(tm.select_tab(n1.id, 3000L), "select normal")
+  debug_assert(!tm.active_tab_is_incognito() && tm.incognito_tab_count() == 1, "normal active, 1 bg incog")
+  debug_assert(!should_exclude_from_capture(tm.active_tab_is_incognito(), tm.incognito_mode, false, tm.incognito_tab_count()), "normal browse not excluded")
+  debug_assert(should_exclude_from_capture(tm.active_tab_is_incognito(), false, true, tm.incognito_tab_count()), "tabs view with bg incog excluded")
+
+  // Close last incognito tab -> no longer excluded on Tabs view.
+  debug_assert(tm.swipe_right(p1.id, 4000L) == SwipeRightOutcome::ClosedIncognito(p1.id), "close p1")
+  debug_assert(!tm.active_tab_is_incognito() && tm.incognito_tab_count() == 0, "no incog left")
+  debug_assert(!should_exclude_from_capture(tm.active_tab_is_incognito(), false, true, tm.incognito_tab_count()), "tabs view cleared")
+}

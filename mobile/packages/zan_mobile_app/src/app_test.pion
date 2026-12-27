@@ -29,6 +29,12 @@ fn drops_since(t : ui::Tester, start : Int, partition : String) -> Int {
 }
 
 fn make_tester(state : MobileAppState, android~ : Bool = false, dark~ : Bool = false) -> ui::Tester {
+  if android && !state.has_custom_exclude_capture_hook() {
+    state.set_exclude_capture_hook(fn(ex) {
+      let _ = ui::window_set_exclude_from_capture(0, ex)
+      true
+    })
+  }
   let dark_sig = signals::signal(dark)
   let t = ui::Tester::tree(
     fn(root) { app_root_with_state(root, state, dark=fn() { dark_sig.get() }) },
@@ -1660,4 +1666,308 @@ test "narrow 320pt browse sync recovery banner stays single-line" {
     None => panic("320pt sync banner footnote missing")
   }
   tn.dispose()
+}
+
+test "window_set_exclude_from_capture toggles reactively and idempotently across incognito, private browse input, and Tabs transitions" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let calls : Array[Bool] = []
+  state.set_exclude_capture_hook(fn(exclude) {
+    calls.push(exclude)
+    let _ = ui::window_set_exclude_from_capture(0, exclude)
+    true
+  })
+  let t = make_tester(state, android=true)
+
+  // Initial mount: false once.
+  debug_assert(calls == [false], "initial exclude call must be [false], got \{calls.length()}")
+
+  // Normal tab: idempotent, no redundant call.
+  let n1 = state.open_url("https://example.com", title="Normal", incognito=false)
+  t.frame()
+  debug_assert(calls == [false], "normal tab must not toggle capture exclusion")
+
+  // Unsubmitted incognito Browse input (before any incognito tab exists): protected on Browse, NOT on empty Private Tabs or Settings.
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(calls == [false, true], "private browse input with 0 incognito tabs must enable capture exclusion")
+  state.shell_tab.set(1)
+  t.frame()
+  debug_assert(calls == [false, true, false], "empty private Tabs view with 0 incognito tabs must clear exclusion")
+  state.shell_tab.set(2)
+  t.frame()
+  debug_assert(calls == [false, true, false], "Settings with 0 incognito tabs must remain false")
+  state.shell_tab.set(0)
+  t.frame()
+  debug_assert(calls == [false, true, false, true], "returning to private Browse input re-enables exclusion")
+
+  // Enter incognito tab: already true (idempotent).
+  let p1 = state.open_url("https://private.example/1", title="Private 1", incognito=true)
+  t.frame()
+  debug_assert(calls == [false, true, false, true], "opening first incognito tab from private Browse is idempotent true")
+
+  // Opening a 2nd incognito tab is idempotent (no duplicate true call).
+  let p2 = state.open_url("https://private.example/2", title="Private 2", incognito=true)
+  t.frame()
+  debug_assert(calls == [false, true, false, true], "second incognito tab must be idempotent")
+
+  // Settings while active tab is incognito stays true.
+  state.shell_tab.set(2)
+  t.frame()
+  debug_assert(calls == [false, true, false, true], "Settings with active incognito tab stays excluded")
+
+  // Switching back to normal tab while incognito tabs stay in background: flips to false.
+  state.select_tab(n1.id)
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false], "normal browse with background incognito must clear exclusion")
+
+  // Entering Tabs view while >=1 incognito tab exists: flips to true.
+  state.shell_tab.set(1)
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false, true], "Tabs view with incognito tabs must enable exclusion")
+
+  // Leaving Tabs view to Settings while normal tab is active: flips to false.
+  state.shell_tab.set(2)
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false, true, false], "Settings with normal active tab must clear exclusion")
+
+  // Returning to Tabs view: flips back to true.
+  state.shell_tab.set(1)
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false, true, false, true], "returning to Tabs view re-enables exclusion")
+
+  // Closing one incognito tab keeps exclusion true; closing last incognito tab clears it on Tabs view.
+  debug_assert(state.swipe_right(p1.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p1.id), "close p1")
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false, true, false, true], "still 1 incognito tab -> idempotent true")
+  debug_assert(state.swipe_right(p2.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p2.id), "close p2")
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false, true, false, true, false], "closing last incognito tab clears exclusion on Tabs")
+
+  // Closing the last incognito tab while staying on Private Browse keeps exclusion true until leaving Private Browse.
+  let p3 = state.open_url("https://private.example/3", title="Private 3", incognito=true)
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false, true, false, true, false, true], "open p3 enables exclusion")
+  debug_assert(state.swipe_right(p3.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p3.id), "close p3 on private browse")
+  t.frame()
+  debug_assert(state.shell_tab.get() == 0 && state.is_incognito(), "still on private browse after closing last incognito tab")
+  debug_assert(calls == [false, true, false, true, false, true, false, true, false, true], "private browse input remains protected after closing last incognito tab")
+  state.set_incognito(false)
+  t.frame()
+  debug_assert(calls == [false, true, false, true, false, true, false, true, false, true, false], "exiting private mode clears exclusion")
+
+  t.dispose()
+  assert_all_views_closed(t, "exclude-capture-transitions")
+}
+
+test "window_set_exclude_from_capture failure retries on Android with fail-closed shield and never sticks on iOS" {
+  // 1. Android: failed enable is NOT cached, triggers fail-closed shield + hides NativeView, retries on app_state change.
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let calls : Array[Bool] = []
+  let allow_ok = signals::ref_new(true)
+  state.set_exclude_capture_hook(fn(exclude) {
+    calls.push(exclude)
+    allow_ok.v
+  })
+  let t = make_tester(state, android=true)
+  debug_assert(calls == [false], "initial confirmed false")
+  let n1 = state.open_url("https://example.com/norm", title="Normal", incognito=false)
+  t.frame()
+
+  // Simulate Android Activity unavailable when enabling FLAG_SECURE.
+  allow_ok.v = false
+  let p1 = state.open_url("https://private.example/fail-enable", title="Secret", incognito=true)
+  t.frame()
+  let nv = match state.browser_for(p1.id) { Some(v) => v; None => panic("incog browser missing") }
+  debug_assert(calls == [false, true], "attempted enable once")
+  debug_assert(state.privacy_shield_active(), "Android failed enable must fail-closed with privacy shield")
+  debug_assert(t.rect_of("Content hidden while inactive") is Some(_), "fail-closed shield rendered")
+  debug_assert(t.native_nodes().length() == 0, "fail-closed shield hides NativeView")
+  debug_assert(nv.here(), "NativeView must remain alive under fail-closed shield")
+  debug_assert(t.view_stands(nv) is None, "NativeView must not be placed on screen while fail-closed before first frame")
+
+  // Activity becomes available and app_state fires -> retries enable, succeeds, clears shield & restores NativeView.
+  allow_ok.v = true
+  t.app_state(true, false)
+  t.frame()
+  debug_assert(calls == [false, true, true], "app_state change must retry unconfirmed enable")
+  t.app_state(true, true)
+  t.frame()
+  debug_assert(calls == [false, true, true], "once confirmed true, subsequent app_state transitions are idempotent")
+  debug_assert(!state.privacy_shield_active(), "foreground confirmed enable drops fail-closed shield")
+  debug_assert(t.native_nodes().length() == 1, "NativeView remounted after confirmed enable")
+  match t.view_stands(nv) {
+    Some((_, _, _, _, shown)) => debug_assert(shown, "NativeView shown restored after confirmed enable")
+    None => panic("NativeView missing after confirmed enable")
+  }
+
+  // Simulate Android Activity unavailable when clearing FLAG_SECURE (exclude=false).
+  allow_ok.v = false
+  state.select_tab(n1.id)
+  t.frame()
+  debug_assert(calls == [false, true, true, false], "attempted clear once")
+  debug_assert(!state.privacy_shield_active(), "failed clear on normal tab must not keep privacy shield up")
+  // Activity becomes available and app_state changes -> retries clear, succeeds, then stays idempotent.
+  allow_ok.v = true
+  t.app_state(true, false)
+  t.frame()
+  debug_assert(calls == [false, true, true, false, false], "app_state change must retry unconfirmed clear")
+  t.app_state(true, true)
+  t.frame()
+  debug_assert(calls == [false, true, true, false, false], "once confirmed false, subsequent app_state transitions are idempotent")
+  t.dispose()
+  assert_all_views_closed(t, "android-exclude-failure-retry")
+
+  // 2. iOS: host returning false (unsupported) must NOT trigger permanent foreground shield.
+  let ios_state = MobileAppState::new(clock=fn() { now.v })
+  let ios_calls : Array[Bool] = []
+  ios_state.set_exclude_capture_hook(fn(exclude) {
+    ios_calls.push(exclude)
+    false
+  })
+  let ti = make_tester(ios_state, android=false)
+  let ip1 = ios_state.open_url("https://private.example/ios", title="iOS Secret", incognito=true)
+  ti.frame()
+  let inv = match ios_state.browser_for(ip1.id) { Some(v) => v; None => panic("ios incog browser missing") }
+  debug_assert(ios_calls == [false, true], "iOS invoked hook on transitions")
+  debug_assert(!ios_state.privacy_shield_active(), "iOS returning false must not stick foreground shield")
+  match ti.view_stands(inv) {
+    Some((_, _, _, _, shown)) => debug_assert(shown, "iOS foreground NativeView stays shown")
+    None => panic("iOS NativeView missing")
+  }
+  ti.app_state(true, false)
+  ti.frame()
+  debug_assert(ios_calls == [false, true], "iOS caches unsupported false without redundant retries")
+  debug_assert(ios_state.privacy_shield_active(), "iOS still shows shield when inactive")
+  ti.dispose()
+  assert_all_views_closed(ti, "ios-exclude-false-no-stick")
+}
+
+test "privacy shield hides NativeView without reload on inactive/background, blocks taps, and has 0 contrast faults" {
+  for android in [false, true] {
+    for dark in [false, true] {
+      let now = signals::ref_new(1000L)
+      let state = MobileAppState::new(clock=fn() { now.v })
+      let t = make_tester(state, android~, dark~)
+
+      // 1. Normal tab active + inactive -> NO privacy shield, normal NativeView stays mounted.
+      let n1 = state.open_url("https://example.com/normal", title="Normal", incognito=false)
+      t.frame()
+      debug_assert(t.native_nodes().length() == 1, "normal native mounted")
+      t.app_state(true, false)
+      t.frame()
+      debug_assert(!state.privacy_shield_active(), "normal tab must not show shield when inactive")
+      debug_assert(t.rect_of("Content hidden while inactive") is None, "no shield text on normal tab")
+      debug_assert(t.native_nodes().length() == 1, "normal native stays mounted when inactive")
+      t.app_state(true, true)
+      t.frame()
+
+      // 1b. Unsubmitted private Browse input (0 incognito tabs) -> shielded when inactive; empty Private Tabs -> NOT shielded.
+      state.set_incognito(true)
+      t.frame()
+      t.app_state(true, false)
+      t.frame()
+      debug_assert(state.privacy_shield_active(), "inactive private Browse with 0 incognito tabs must show shield")
+      t.app_state(true, true)
+      state.shell_tab.set(1)
+      t.frame()
+      t.app_state(true, false)
+      t.frame()
+      debug_assert(!state.privacy_shield_active(), "inactive empty Private Tabs must not show shield")
+      t.app_state(true, true)
+      state.shell_tab.set(0)
+      t.frame()
+
+      // 2. Incognito tab active in foreground -> NO shield, incognito NativeView mounted & shown.
+      let p1 = state.open_url("https://private.example/secret", title="Secret", incognito=true)
+      t.frame()
+      let nv = match state.browser_for(p1.id) { Some(v) => v; None => panic("incog browser missing") }
+      let nv_id = nv.id()
+      debug_assert(!state.privacy_shield_active(), "active incognito must not show shield")
+      debug_assert(t.native_nodes().length() == 1, "incog native mounted in foreground")
+      match t.view_stands(nv) {
+        Some((_, _, _, _, shown)) => debug_assert(shown, "incog NativeView shown must be true in foreground")
+        None => panic("incog NativeView missing in foreground")
+      }
+
+      // Positive control for tap-swallowing at the exact same bottom-bar coordinates (195, 810).
+      debug_assert(state.shell_tab.get() == 0, "positive control starts on Browse")
+      t.tap(195.0, 810.0)
+      t.frame()
+      debug_assert(state.shell_tab.get() == 1, "positive control: unshielded tap at (195, 810) must switch to Tabs")
+      state.shell_tab.set(0)
+      t.frame()
+      debug_assert(state.shell_tab.get() == 0, "returned to Browse before shielding")
+
+      let views_before = t.views().length()
+
+      // 3. willResignActive (visible=true, focused=false) -> shield ON, NativeView hidden (NOT closed!), 0 contrast faults.
+      t.app_state(true, false)
+      t.frame()
+      debug_assert(state.privacy_shield_active(), "inactive incognito must show shield")
+      debug_assert(t.rect_of("Content hidden while inactive") is Some(_), "shield text rendered")
+      debug_assert(t.native_nodes().length() == 0, "NativeView must be hidden under privacy shield")
+      match t.view_stands(nv) {
+        Some((_, _, _, _, shown)) => debug_assert(!shown, "NativeView shown must be false on inactive")
+        None => panic("NativeView must remain alive (not closed) under privacy shield")
+      }
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "privacy shield contrast_faults (android=\{android}, dark=\{dark}): " + cf.join("; "))
+
+      // Tapping the exact same bottom tab bar coordinate while shield is up must be swallowed (no click-through to Tabs).
+      t.tap(195.0, 810.0)
+      t.frame()
+      debug_assert(state.shell_tab.get() == 0, "privacy shield must swallow taps underneath")
+
+      // 4. didEnterBackground (visible=false, focused=false) -> shield remains ON, NativeView still alive & hidden.
+      t.app_state(false, false)
+      t.frame()
+      debug_assert(state.privacy_shield_active(), "backgrounded incognito keeps shield")
+      debug_assert(t.native_nodes().length() == 0, "NativeView still unmounted in background")
+      match t.view_stands(nv) {
+        Some((_, _, _, _, shown)) => debug_assert(!shown, "NativeView shown must remain false in background")
+        None => panic("NativeView must remain alive in background")
+      }
+
+      // 5. Return to foreground (visible=true, focused=true) -> shield OFF, same NativeView restored with zero reload.
+      t.app_state(true, true)
+      t.frame()
+      debug_assert(!state.privacy_shield_active(), "foreground clears shield")
+      debug_assert(t.rect_of("Content hidden while inactive") is None, "shield text removed")
+      debug_assert(t.native_nodes().length() == 1, "NativeView remounted on foreground")
+      match t.view_stands(nv) {
+        Some((_, _, _, _, shown)) => debug_assert(shown, "NativeView shown must be true after foreground resume")
+        None => panic("NativeView missing after foreground resume")
+      }
+      let nv_after = match state.browser_for(p1.id) { Some(v) => v; None => panic("incog browser missing after resume") }
+      debug_assert(nv_after.id() == nv_id, "NativeView id must be unchanged after resume")
+      let all_views = t.views()
+      for i in views_before..<all_views.length() {
+        let ev = all_views[i]
+        debug_assert(!ev.starts_with("open "), "unexpected open during shield cycle: " + ev)
+        debug_assert(!ev.starts_with("close "), "unexpected close during shield cycle: " + ev)
+        debug_assert(!ev.starts_with("site load \{nv_id} "), "unexpected site load during shield cycle: " + ev)
+        debug_assert(!ev.starts_with("refused load \{nv_id} "), "unexpected refused load during shield cycle: " + ev)
+        debug_assert(!ev.starts_with("control \{nv_id} 7 "), "unexpected reload during shield cycle: " + ev)
+      }
+
+      // 6. Normal tab active with background incognito tab -> no shield on browse, YES shield on Tabs view.
+      state.select_tab(n1.id)
+      t.frame()
+      t.app_state(true, false)
+      t.frame()
+      debug_assert(!state.privacy_shield_active(), "normal browse with bg incognito must not show shield")
+      t.app_state(true, true)
+      state.shell_tab.set(1)
+      t.frame()
+      t.app_state(true, false)
+      t.frame()
+      debug_assert(state.privacy_shield_active(), "Tabs view with bg incognito must show shield when inactive")
+      debug_assert(t.rect_of("Content hidden while inactive") is Some(_), "shield shown over Tabs view")
+
+      t.dispose()
+      assert_all_views_closed(t, "privacy-shield-android-\{android}-dark-\{dark}")
+    }
+  }
 }

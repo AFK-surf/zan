@@ -1,0 +1,39 @@
+///| Pure privacy policy for incognito screen-capture exclusion (`FLAG_SECURE`) and
+///| background/inactive privacy shielding.
+
+///| Returns `true` when the primary window must be excluded from screen capture:
+///| - the currently active tab is incognito, OR
+///| - the incognito Browse search/address input is currently visible (even before the first
+///|   incognito tab is committed or after the last incognito tab is closed), OR
+///| - the user is on the Tabs switcher/list view and at least one incognito tab exists.
+///| Returns `false` when browsing a normal tab (even if incognito tabs exist in the background)
+///| or when on empty Private Tabs / Settings with no active incognito tab.
+pub fn should_exclude_from_capture(
+  active_tab_is_incognito : Bool,
+  incognito_browse_input_visible : Bool,
+  on_tabs_view : Bool,
+  incognito_tab_count : Int,
+) -> Bool {
+  active_tab_is_incognito || incognito_browse_input_visible || (on_tabs_view && incognito_tab_count > 0)
+}
+
+///| Returns `true` when the full-screen opaque privacy shield must cover the UI and hide
+///| any live `NativeView::browser` (without destroying or reloading its page state):
+///| - the app is inactive or backgrounded (`!app_active`), AND
+///| - `should_exclude_from_capture(...)` is `true`.
+///| Returns `false` when active in the foreground or when no incognito content is exposed.
+pub fn should_show_privacy_shield(
+  app_active : Bool,
+  active_tab_is_incognito : Bool,
+  incognito_browse_input_visible : Bool,
+  on_tabs_view : Bool,
+  incognito_tab_count : Int,
+) -> Bool {
+  !app_active &&
+  should_exclude_from_capture(
+    active_tab_is_incognito,
+    incognito_browse_input_visible,
+    on_tabs_view,
+    incognito_tab_count,
+  )
+}
