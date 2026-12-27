@@ -472,25 +472,6 @@ inline std::vector<uint32_t> GenerateCustomGrainTileArgb() {
   return pixels;
 }
 
-inline uint32_t SampleWindowGrainTileArgb(const std::vector<uint32_t>& tile_pixels,
-                                          int tile_px,
-                                          double tile_dip,
-                                          double win_x,
-                                          double win_y) noexcept {
-  if (tile_pixels.empty() || tile_px <= 0 || tile_dip <= 0.0) {
-    return 0u;
-  }
-  auto wrap = [&](double v) -> int {
-    double m = std::fmod(v, tile_dip);
-    if (m < 0.0) {
-      m += tile_dip;
-    }
-    return std::clamp(static_cast<int>(std::floor((m / tile_dip) * static_cast<double>(tile_px))), 0, tile_px - 1);
-  };
-  const size_t offset = static_cast<size_t>(wrap(win_y)) * static_cast<size_t>(tile_px) + static_cast<size_t>(wrap(win_x));
-  return offset < tile_pixels.size() ? tile_pixels[offset] : 0u;
-}
-
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_FRAME_THEME_POLICY_H_

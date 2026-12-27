@@ -311,13 +311,6 @@ inline std::string ResolveMacVersionJsonPathFromExe(std::string_view exe_path) {
          "Resources/zan-version.json";
 }
 
-inline std::string ResolveWinVersionJsonPathFromExeUtf8(std::string_view exe_path) {
-  if (exe_path.empty()) return {};
-  const size_t sep = exe_path.find_last_of("\\/");
-  return (sep == std::string_view::npos ? std::string() : std::string(exe_path.substr(0, sep + 1))) +
-         "zan-version.json";
-}
-
 #if defined(_WIN32)
 inline std::wstring ResolveWinVersionJsonPathFromExeW(std::wstring_view exe_path) {
   if (exe_path.empty()) return {};

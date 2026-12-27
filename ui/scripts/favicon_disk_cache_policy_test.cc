@@ -301,17 +301,7 @@ void TestInFlightABATransitionAndColdStart2xDiskProtection() {
 
 void TestProfileScopedPathAntiResurrectionAndOverwriteFalseDiskRetry() {
   namespace fs = std::filesystem;
-  // 1. Path contract: `<User Data>/<safe_pid>/zan-favicons` inside Chromium's
-  //    profile dir; non-persistable/unsafe scopes resolve to empty.
-  assert(zan::BuildFaviconProfileCacheRelPath("p:Default") == "Default/zan-favicons");
-  assert(zan::BuildFaviconProfileCacheRelPath("p:Profile 1") == "Profile 1/zan-favicons");
-  assert(zan::BuildFaviconProfileCacheRelPath("otr:win1").empty());
-  assert(zan::BuildFaviconProfileCacheRelPath("ephemeral:win1").empty());
-  assert(zan::BuildFaviconProfileCacheRelPath("p:../escape").empty());
-  assert(zan::BuildFaviconProfileCacheRelPath("p:").empty());
-  assert(zan::BuildFaviconProfileCacheRelPath("").empty());
-
-  // 2. Non-recursive leaf creation (production EnsureLeafDirectoryWithoutCreatingParent):
+  // Non-recursive leaf creation (production EnsureLeafDirectoryWithoutCreatingParent):
   //    (a) missing parent profile dir -> returns false and never resurrects parent;
   //    (b) existing parent profile dir -> first create & repeat EEXIST both return true;
   //    (c) leaf path is a regular file -> returns false.

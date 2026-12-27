@@ -273,14 +273,6 @@ inline constexpr bool DrmInvarSurfaceCapsReady(uint32_t capabilities,
 // can never stall hidden even under continuous resize.
 inline constexpr int kDrmPrepareShowFailOpenMs = 150;
 
-inline constexpr bool DrmInvarPrepareShowCapsReady(uint32_t capabilities,
-                                                   bool has_set_cb,
-                                                   bool has_prepare,
-                                                   bool has_cancel) {
-  return (capabilities & ZAN_INVAR_CAP_PREPARE_SHOW) != 0 && has_set_cb &&
-         has_prepare && has_cancel;
-}
-
 enum class DrmPrepareShowPhase {
   kHidden = 0,
   kPreparing,

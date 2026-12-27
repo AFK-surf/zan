@@ -51,7 +51,6 @@ class ZanFaviconFetcher : public ProfileObserver {
   void RequestBatch(Profile* profile,
                     const std::string& scope,
                     std::vector<PrefetchTarget> targets);
-  void InvalidateNegativeCache(const std::string& host_key) { tracker_.InvalidateFailed(host_key); }
   void ReconcileStoredUrls(Profile* profile, const std::string& scope,
                            StoredFaviconHosts urls) {
     if (!profile || scope.empty()) return;

@@ -82,12 +82,6 @@ void TestBundlePathResolution() {
          "/Applications/Zan.app/Contents/Resources/zan-version.json");
   // Non-bundle binary
   assert(zan::ResolveMacVersionJsonPathFromExe("/usr/local/bin/chromium").empty());
-
-  // Windows app directory
-  assert(zan::ResolveWinVersionJsonPathFromExeUtf8(
-             "C:\\Program Files\\Zan\\app-0.5.13\\zan.exe") ==
-         "C:\\Program Files\\Zan\\app-0.5.13\\zan-version.json");
-  assert(zan::ResolveWinVersionJsonPathFromExeUtf8("").empty());
 }
 
 void TestUrlPriorityAndAnnotations() {

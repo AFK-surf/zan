@@ -64,10 +64,6 @@ inline constexpr bool IsCompactTopbarButtonsInteractive(CompactTopbarState s) {
   return s == CompactTopbarState::kRevealing || s == CompactTopbarState::kVisible;
 }
 
-inline constexpr bool IsCompactTopbarAnimating(CompactTopbarState s) {
-  return s == CompactTopbarState::kRevealing || s == CompactTopbarState::kHiding;
-}
-
 inline constexpr bool IsCompactTopbarShownOrPendingHide(CompactTopbarState s) {
   return s == CompactTopbarState::kRevealing ||
          s == CompactTopbarState::kVisible ||
@@ -174,12 +170,6 @@ inline constexpr CompactHeaderRect ComputeCompactTopbarLogicalBounds(
   const int bar_width = frame_width - leading_inset;
   return {leading_inset, visible_top_y, bar_width > 0 ? bar_width : 0,
           kZanCompactOpenHeightDip};
-}
-
-inline constexpr CompactHeaderRect MirrorCompactHeaderRect(
-    const CompactHeaderRect& logical, int frame_width, bool is_rtl) {
-  if (!is_rtl) return logical;
-  return {frame_width - logical.right(), logical.y, logical.width, logical.height};
 }
 
 inline constexpr CompactHeaderRect ComputeCompactRevealTriggerRect(

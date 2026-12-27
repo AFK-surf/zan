@@ -486,7 +486,6 @@ source_set("zan") {
     "//chrome/common:constants",
     "//chrome/common:version_header",
     "//components/autofill/core/browser",
-    "//components/blocked_content",
     "//components/bookmarks/browser",
     "//components/bookmarks/common",
     "//components/content_settings/browser",

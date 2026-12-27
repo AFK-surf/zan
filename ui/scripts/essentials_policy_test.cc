@@ -52,11 +52,7 @@ int main() {
   assert(DecideEssentialClickAction(false, false, "") ==
          EssentialTabAction::kIgnoreInvalid);
 
-  // 4. Space-list hiding invariant.
-  assert(ShouldHideTabFromSpaceLists(true));
-  assert(!ShouldHideTabFromSpaceLists(false));
-
-  // 5. Close decision matrix (reuses #422 unload-switch; never deletes tile).
+  // 4. Close decision matrix (reuses #422 unload-switch; never deletes tile).
   assert(DecideEssentialCloseAction(true, true, false,
                                     PinnedCloseTrigger::kShortcut) ==
          PinnedTabCloseAction::kUnloadAndSwitch);

@@ -65,14 +65,6 @@ inline std::string ExtractPersistableProfileIdFromScope(std::string_view scope) 
   return IsSafeFaviconDiskProfileId(pid) ? std::string(pid) : std::string();
 }
 
-// Relative path under `<User Data>` for a persistable profile's favicon cache:
-// `<safe_pid>/zan-favicons` (co-located inside Chromium's profile directory so
-// Chromium natively owns profile deletion, cleanup, and non-reuse).
-inline std::string BuildFaviconProfileCacheRelPath(std::string_view scope) {
-  const std::string pid = ExtractPersistableProfileIdFromScope(scope);
-  return pid.empty() ? std::string() : (pid + "/zan-favicons");
-}
-
 // Non-recursively creates only the leaf directory (never creating a missing
 // parent profile directory, eliminating TOCTOU profile-dir resurrection).
 #if defined(_WIN32)

@@ -311,37 +311,13 @@ constexpr bool AllowLittleZan(std::string_view scheme,
           (source == LittleZanSource::kExternal && external_enabled));
 }
 
-// History keys: Cmd/Ctrl+[ goes back and Cmd/Ctrl+] forward (the US-layout
-// bracket keys, VKEY_OEM_4 and VKEY_OEM_6). The bar draws Back only; forward
-// has these keys alone. Steps through the session history, 0 for any other key.
 inline constexpr int kLittleZanBackKey = 0xDB;
 inline constexpr int kLittleZanForwardKey = 0xDD;
-constexpr int LittleZanHistoryStep(int key_code) {
-  return key_code == kLittleZanBackKey      ? -1
-         : key_code == kLittleZanForwardKey ? 1
-                                            : 0;
-}
-
-// Reload keys: Cmd/Ctrl+R (and F5 on Windows) reloads the page; with Shift
-// (or Ctrl+F5 on Windows) it bypasses the cache.
 inline constexpr int kLittleZanReloadKey = 0x52;
 inline constexpr int kLittleZanF5Key = 0x74;
 inline constexpr int kLittleZanPromoteKey = 0x4F;
 inline constexpr int kLittleZanCloseKey = 0x57;
 inline constexpr int kLittleZanEscapeKey = 0x1B;
-enum class LittleZanReload { kNone, kNormal, kBypassCache };
-constexpr LittleZanReload LittleZanReloadFor(int key_code,
-                                             bool command,
-                                             bool shift,
-                                             bool mac) {
-  if (key_code == kLittleZanReloadKey && command) {
-    return shift ? LittleZanReload::kBypassCache : LittleZanReload::kNormal;
-  }
-  if (!mac && key_code == kLittleZanF5Key && !shift) {
-    return command ? LittleZanReload::kBypassCache : LittleZanReload::kNormal;
-  }
-  return LittleZanReload::kNone;
-}
 
 // Actions mapped from Invar's unhandled-key callback while the top bar holds
 // native focus. macOS sends NSEvent hardware key codes (Shift=1, Ctrl=2,

@@ -141,16 +141,10 @@ int main() {
       1280, 0, ltr_sidebar, true, false);
   const CompactHeaderRect rtl_logical = ComputeCompactTopbarLogicalBounds(
       1280, 0, rtl_sidebar, true, true);
-  const CompactHeaderRect ltr_visual = MirrorCompactHeaderRect(ltr_logical, 1280, false);
-  const CompactHeaderRect rtl_visual = MirrorCompactHeaderRect(rtl_logical, 1280, true);
   check(ltr_logical == (CompactHeaderRect{240, 0, 1040, 34}),
         "LTR docked sidebar leaves full web width [240, 1280) x 34");
-  check(ltr_visual == (CompactHeaderRect{240, 0, 1040, 34}),
-        "LTR visual matches logical");
   check(rtl_logical == (CompactHeaderRect{240, 0, 1040, 34}),
         "RTL logical mirrors cleanly via Views GetMirroredRect");
-  check(rtl_visual == (CompactHeaderRect{0, 0, 1040, 34}),
-        "RTL visual spans [0, 1040) to the left of the trailing sidebar");
   // Floating flyout does NOT shrink the full-width topbar.
   const CompactHeaderRect flyout_card{4, 4, 232, 792};
   const CompactHeaderRect flyout_bar = ComputeCompactTopbarLogicalBounds(

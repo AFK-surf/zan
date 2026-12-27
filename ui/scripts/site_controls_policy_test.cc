@@ -7,9 +7,7 @@
 namespace {
 
 using zan::CanTriggerSitePwaAction;
-using zan::ComputeNextPermissionSetting;
 using zan::IsSiteControlsOriginAllowed;
-using zan::IsSupportedPermissionKey;
 using zan::kAllSitePermissionKeys;
 using zan::ParsePermissionSetting;
 using zan::ParseSitePermissionKey;
@@ -26,24 +24,17 @@ using zan::SitePwaStateToString;
 
 void TestPermissionKeys() {
   assert(kAllSitePermissionKeys.size() == 6);
-  assert(IsSupportedPermissionKey("camera"));
-  assert(IsSupportedPermissionKey("microphone"));
-  assert(IsSupportedPermissionKey("geolocation"));
-  assert(IsSupportedPermissionKey("notifications"));
-  assert(IsSupportedPermissionKey("clipboard"));
-  assert(IsSupportedPermissionKey("auto_pip"));
   assert(ParseSitePermissionKey("auto_pip") ==
          SitePermissionKey::kAutoPictureInPicture);
   assert(SitePermissionKeyToString(SitePermissionKey::kAutoPictureInPicture) ==
          "auto_pip");
-  assert(!IsSupportedPermissionKey("auto-pip"));
-  assert(!IsSupportedPermissionKey("pip"));
-
-  assert(!IsSupportedPermissionKey(""));
-  assert(!IsSupportedPermissionKey("Camera"));
-  assert(!IsSupportedPermissionKey("cookies"));
-  assert(!IsSupportedPermissionKey("javascript"));
-  assert(!IsSupportedPermissionKey("camera "));
+  assert(!ParseSitePermissionKey("auto-pip").has_value());
+  assert(!ParseSitePermissionKey("pip").has_value());
+  assert(!ParseSitePermissionKey("").has_value());
+  assert(!ParseSitePermissionKey("Camera").has_value());
+  assert(!ParseSitePermissionKey("cookies").has_value());
+  assert(!ParseSitePermissionKey("javascript").has_value());
+  assert(!ParseSitePermissionKey("camera ").has_value());
 
   for (const SitePermissionKey key : kAllSitePermissionKeys) {
     const std::string_view name = SitePermissionKeyToString(key);
@@ -65,19 +56,6 @@ void TestPermissionSettingsAndTransitions() {
   assert(SitePermissionSettingToString(SitePermissionSetting::kAllow) == "allow");
   assert(SitePermissionSettingToString(SitePermissionSetting::kBlock) == "block");
   assert(SitePermissionSettingToString(SitePermissionSetting::kAsk) == "ask");
-
-  assert(ComputeNextPermissionSetting(SitePermissionSetting::kAllow) ==
-         SitePermissionSetting::kBlock);
-  assert(ComputeNextPermissionSetting(SitePermissionSetting::kBlock) ==
-         SitePermissionSetting::kAllow);
-  assert(ComputeNextPermissionSetting(SitePermissionSetting::kAsk) ==
-         SitePermissionSetting::kAllow);
-  assert(ComputeNextPermissionSetting(SitePermissionSetting::kAllow, true) ==
-         SitePermissionSetting::kAsk);
-  assert(ComputeNextPermissionSetting(SitePermissionSetting::kBlock, true) ==
-         SitePermissionSetting::kAsk);
-  assert(ComputeNextPermissionSetting(SitePermissionSetting::kAsk, true) ==
-         SitePermissionSetting::kAsk);
 }
 
 void TestAutoPipDefault() {

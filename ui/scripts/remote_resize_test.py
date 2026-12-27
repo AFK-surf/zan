@@ -721,7 +721,6 @@ if __name__ == "__main__":
                         ("struct Reply", "struct Surface"))
     structs = structs.replace(extract_braced(src, "void Shade("), "void Shade(uint8_t) {}")
     methods = "\n".join(extract_braced(src, sig) for sig in (
-        "bool HasWebViewApi(",
         "const ZanWebViewApi* GetWebViewApi(",
         "bool SurfaceReadyToTick(",
         "void SyncPause(",

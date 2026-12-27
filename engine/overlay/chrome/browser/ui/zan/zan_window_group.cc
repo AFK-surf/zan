@@ -64,15 +64,6 @@ std::string ProfileIdFor(const Profile* profile) {
   return (orig ? orig : profile)->GetPath().BaseName().AsUTF8Unsafe();
 }
 
-base::DictValue RectToDict(const gfx::Rect& r) {
-  base::DictValue d;
-  d.Set("x", r.x());
-  d.Set("y", r.y());
-  d.Set("width", r.width());
-  d.Set("height", r.height());
-  return d;
-}
-
 bool HasChromiumProfileDeletionKeepAlive(ProfileManager* pm,
                                          const base::FilePath& profile_path) {
   if (!pm || profile_path.empty()) {
@@ -600,30 +591,6 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
   return true;
 }
 
-bool ZanWindowGroup::CloseProfileMember(Profile* target_profile) {
-  if (!host_ || !target_profile || target_profile == host_->GetProfile()) {
-    return false;
-  }
-  auto it = members_.find(target_profile);
-  if (it == members_.end()) {
-    return false;
-  }
-  BrowserWindowInterface* member = it->second.get();
-  if (active_profile_ == target_profile) {
-    HideMember(member);
-    SetActiveProfile(host_->GetProfile());
-    SetHostContentVisible(true);
-    ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
-        host_, active_profile_);
-  }
-  // Keep `member` tracked in `members_` until `OnBrowserClosed` fires so a
-  // `beforeunload` cancellation cannot leave an untracked duplicate Browser.
-  if (views::Widget* mw = WidgetForBrowser(member)) {
-    mw->Close();
-  }
-  return true;
-}
-
 void ZanWindowGroup::SyncActiveMemberBounds() {
   if (!host_ || !active_profile_ || active_profile_ == host_->GetProfile()) {
     return;
@@ -897,32 +864,6 @@ ZanWindowGroup::GetSurvivingMembers() const {
       out.emplace_back(prof, member.get());
     }
   }
-  return out;
-}
-
-base::DictValue ZanWindowGroup::BuildDebugState() const {
-  base::DictValue out;
-  out.Set("hostProfileId",
-          host_ ? ProfileIdFor(host_->GetProfile()) : std::string());
-  out.Set("activeProfileId", ProfileIdFor(active_profile_));
-  out.Set("hostContentBounds", RectToDict(GetHostContentBoundsInScreen()));
-  views::Widget* hw = GetHostWidget();
-  base::ListValue member_list;
-  for (const auto& [profile, member] : members_) {
-    base::DictValue m;
-    m.Set("profileId", ProfileIdFor(profile));
-    m.Set("tabCount",
-          member && member->GetTabStripModel()
-              ? member->GetTabStripModel()->count()
-              : 0);
-    views::Widget* mw = WidgetForBrowser(member.get());
-    m.Set("visible", mw ? mw->IsVisible() : false);
-    m.Set("attachedToHost", IsMemberAttachedToHostPlatform(mw, hw));
-    m.Set("bounds",
-          RectToDict(mw ? mw->GetWindowBoundsInScreen() : gfx::Rect()));
-    member_list.Append(std::move(m));
-  }
-  out.Set("members", std::move(member_list));
   return out;
 }
 

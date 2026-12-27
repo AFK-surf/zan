@@ -346,37 +346,6 @@ int main() {
                 LittleZanFront::kRelease);
   static_assert(LittleZanFrontLost(-1, false, true) == LittleZanFront::kRelease);
 
-  // URL edit navigation only allows http/https and overlay open combines menu + URL edit.
-  // Cmd/Ctrl+[ steps back and +] forward; no other key moves through history.
-  static_assert(zan::LittleZanHistoryStep(0xDB) == -1);
-  static_assert(zan::LittleZanHistoryStep(0xDD) == 1);
-  for (int key : {0, 0x4F, 0x57, 0x1B, 0x25, 0x27, 0xDC}) {
-    assert(zan::LittleZanHistoryStep(key) == 0);
-  }
-  // Cmd/Ctrl+R (and F5 on Windows) reloads; Shift or Ctrl+F5 bypasses cache.
-  using zan::LittleZanReload;
-  using zan::LittleZanReloadFor;
-  for (bool mac : {true, false}) {
-    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, true, false, mac) ==
-           LittleZanReload::kNormal);
-    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, true, true, mac) ==
-           LittleZanReload::kBypassCache);
-    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, false, false, mac) ==
-           LittleZanReload::kNone);
-    assert(LittleZanReloadFor(zan::kLittleZanReloadKey, false, true, mac) ==
-           LittleZanReload::kNone);
-    assert(LittleZanReloadFor('A', true, false, mac) == LittleZanReload::kNone);
-  }
-  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, false, false, false) ==
-                LittleZanReload::kNormal);
-  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, true, false, false) ==
-                LittleZanReload::kBypassCache);
-  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, false, true, false) ==
-                LittleZanReload::kNone);
-  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, false, false, true) ==
-                LittleZanReload::kNone);
-  static_assert(LittleZanReloadFor(zan::kLittleZanF5Key, true, false, true) ==
-                LittleZanReload::kNone);
   // Invar bar unhandled-key routing: Windows embed passes Win32 VK_* codes and
   // Windows remote passes 1000+char codes; macOS passes NSEvent key codes.
   using zan::LittleZanUnhandledKey;

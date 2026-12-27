@@ -609,22 +609,6 @@ class PageMenuWarmPoolState {
     return true;
   }
 
-  bool OnReclaimTimer(int64_t now_ms,
-                      int64_t reclaim_delay_ms = kPageMenuWarmReclaimMs,
-                      uint64_t* evicted_slot_out = nullptr) {
-    if (evicted_slot_out) {
-      *evicted_slot_out = 0;
-    }
-    if (!has_slot() || now_ms - parked_at_ms_ < reclaim_delay_ms) {
-      return false;
-    }
-    if (evicted_slot_out) {
-      *evicted_slot_out = slot_id_;
-    }
-    Clear();
-    return true;
-  }
-
   bool ReclaimOne(uint64_t* evicted_slot_out = nullptr) {
     if (evicted_slot_out) {
       *evicted_slot_out = 0;

@@ -752,17 +752,6 @@ inline MachineInstalledMarker ParseMachineInstalledMarker(
   return out;
 }
 
-inline bool HasCommittedMachineApplicationMarker(
-    std::string_view raw,
-    std::string_view expected_version) {
-  if (expected_version.empty()) {
-    return false;
-  }
-  const MachineInstalledMarker marker = ParseMachineInstalledMarker(raw);
-  return marker.layout == MachineInstallLayout::kApplicationV1 &&
-         marker.version == expected_version;
-}
-
 inline bool HasMachineLayoutMarker(std::string_view raw) {
   return ParseMachineInstalledMarker(raw).layout != MachineInstallLayout::kNone;
 }

@@ -662,7 +662,6 @@ class FaviconPrefetchTracker {
     }
     last_stored_ = std::move(next);
   }
-  void InvalidateFailed(const std::string& hk) { failed_.erase(hk); }
   void Clear() { in_flight_.clear(); failed_.clear(); last_stored_.clear(); }
   bool IsInFlight(const std::string& hk) const { return in_flight_.contains(hk); }
   size_t failed_size() const { return failed_.size(); }

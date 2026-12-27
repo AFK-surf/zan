@@ -18,11 +18,6 @@ from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
 
-DISPATCH = take(
-    SIDEBAR_CC,
-    '  if (method == "detachTabToNewWindow") {',
-    '  if (method == "pairSplitTabs") {',
-)
 GUARD_IMPL = take(
     SIDEBAR_CC,
     "// Whether the strip a batch runs on still stands",
@@ -49,46 +44,10 @@ HARNESS = (
 namespace {
 """ + stubs.checker("TAB_TEAROFF_HOST_FAIL") + r"""}  // namespace
 
-#define FROM_HERE 0
-
 namespace base {
 """ + stubs.BASE_VALUES + r"""
 
-std::string UTF16ToUTF8(const std::u16string& s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char16_t c : s) out.push_back(static_cast<char>(c));
-  return out;
-}
-
 """ + stubs.BASE_TAB_LIFETIME + r"""
-
-template <class Fn, class Arg>
-auto BindOnce(Fn&& fn, Arg&& arg) {
-  return [f = std::forward<Fn>(fn),
-          a = std::forward<Arg>(arg)]() mutable { f(std::move(a)); };
-}
-
-struct SequencedTaskRunner {
-  std::vector<std::function<void()>> queue;
-  static bool enabled;
-  static SequencedTaskRunner* GetCurrentDefault() {
-    static SequencedTaskRunner r;
-    return &r;
-  }
-  static bool HasCurrentDefault() { return enabled; }
-  void PostTask(int, std::function<void()> cb) {
-    queue.push_back(std::move(cb));
-  }
-  void Drain() {
-    while (!queue.empty()) {
-      auto copy = std::move(queue);
-      queue.clear();
-      for (auto& cb : copy) cb();
-    }
-  }
-};
-bool SequencedTaskRunner::enabled = true;
 
 }  // namespace base
 
@@ -134,13 +93,6 @@ class TabStripModel {
 TabStripModelObserver::~TabStripModelObserver() {
   if (watched_) watched_->RemoveObserver(this);
 }
-
-struct MockBrowserProcess {
-  bool shutting_down = false;
-  bool IsShuttingDown() const { return shutting_down; }
-};
-MockBrowserProcess g_mock_browser_process;
-MockBrowserProcess* g_browser_process = &g_mock_browser_process;
 
 struct MockBaseWindow {
   int shows = 0;
@@ -354,14 +306,11 @@ class ZanInvarSidebar {
   friend class ZanSnapshotBatchGuard;
   BrowserWindowInterface* browser_ = nullptr;
   std::string window_id_;
-  bool attached_to_host_view_ = true;
-  int32_t surface_id_ = 1;
   std::string active_space_id_ = "s1";
   std::map<std::string, std::map<int, TabPlacement>> tab_placements_by_profile_;
   zan::SnapshotBatch snapshot_batch_;
   base::OneShotTimer snapshot_coalesce_timer_;
   int pushes = 0;
-  int coalesced_schedules = 0;
   bool replied = false;
   bool last_ok = false;
   base::Value last_val;
@@ -380,7 +329,6 @@ class ZanInvarSidebar {
   }
 
   const std::string& window_id() const { return window_id_; }
-  bool IsAttached() const { return attached_to_host_view_ && surface_id_ > 0; }
   BrowserWindowInterface* GetActiveBrowser() const {
     if (!browser_) return nullptr;
     if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
@@ -405,10 +353,6 @@ class ZanInvarSidebar {
     if (snapshot_batch_.Hold()) return;
     snapshot_coalesce_timer_.Stop();
     ++pushes;
-  }
-  void ScheduleCoalescedSnapshot() {
-    ++coalesced_schedules;
-    snapshot_coalesce_timer_.running = true;
   }
   void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
     replied = true;
@@ -449,11 +393,11 @@ class ZanInvarSidebar {
     replied = false;
     last_ok = false;
     last_val = base::Value();
-    int32_t reply_surface_id = 1;
-    uint64_t req_id = 1;
-"""
-    + DISPATCH
-    + r"""
+    if (method == "detachTabToNewWindow") {
+      HandleDetachTabToNewWindow(model, params, 1, 1);
+    } else if (method == "moveTabToWindow") {
+      HandleMoveTabToWindow(model, params, 1, 1);
+    }
   }
 };
 
@@ -529,8 +473,6 @@ void ResetGlobals() {
   zan::ZanWindowGroupManager::GetInstance()->groups.clear();
   zan::GlobalTabPlacementHandoff().ClearAll();
   zan::SavedWindowSpaces().clear();
-  base::SequencedTaskRunner::GetCurrentDefault()->queue.clear();
-  g_mock_browser_process.shutting_down = false;
   g_create_browser_window = nullptr;
   chrome::g_on_move_tabs = nullptr;
 }

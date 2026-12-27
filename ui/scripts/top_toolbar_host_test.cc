@@ -92,9 +92,9 @@ int main() {
   assert(route("openDrmCard", 4, box) == kDrmCard);
   assert(!route("openDrmCard"));
   assert(route("openExtensionsMenu", 4, box) == kExtensions);
-  assert(route("openAppMenu", 4, box) == kAppMenu);
   assert(route("activateExtension", 5, box, id) == kExtension);
-  assert(!route("openAppMenu") && !route("executeCommand"));
+  assert(!route("openAppMenu", 4, box) && !route("openAppMenu") &&
+         !route("executeCommand"));
   assert(!route("reload", 4, box) && !route("openSiteControls"));
   assert(!route("activateExtension", 4, box));
   assert(!route("activateExtension", 5, box, "short"));
@@ -110,7 +110,6 @@ int main() {
                             {INT_MAX, 0, 32, 40},
                             {830, INT_MAX, 32, 1}}) {
     assert(!route("focusAddressBar", 4, bad));
-    assert(!route("openAppMenu", 4, bad));
     assert(!route("activateExtension", 5, bad, id));
   }
 }

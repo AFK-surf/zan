@@ -430,15 +430,6 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool split_header() const { return split_header_; }
   bool space_tip() const { return space_tip_; }
   uint32_t ui_capabilities() const { return ui_capabilities_; }
-  bool HasWebViewApi() const {
-    if (!webview_api_getter_ || webview_api_init_failed_)
-      return false;
-    if (webview_api_) {
-      return webview_api_->capabilities &&
-             (webview_api_->capabilities() & IV_WEB_CAN_SHOW) != 0;
-    }
-    return true;
-  }
   const ZanWebViewApi* GetWebViewApi() {
     if (!webview_api_ && !webview_api_init_failed_ && webview_api_getter_) {
       webview_api_ = webview_api_getter_();
@@ -1451,10 +1442,6 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
     }
   }
   return loader;
-}
-
-bool HasMacRemoteWebViewApi() {
-  return ZanInvarLoader::RemoteIfLoaded() && RemoteHost::Get().HasWebViewApi();
 }
 
 const ZanWebViewApi* GetMacRemoteWebViewApi() {

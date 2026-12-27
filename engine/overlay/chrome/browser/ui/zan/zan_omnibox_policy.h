@@ -248,24 +248,6 @@ struct OverlaySyncState {
   }
 };
 
-// Decides whether an omnibox result update from `ZanInvarSidebar` can skip
-// `BuildSnapshot()` completely and push only `{"omniboxOnly":true,"omnibox":{...}}`.
-inline OverlayOmniboxPushMode PlanSidebarOmniboxDispatch(
-    bool overlay_showing,
-    bool empty_ntp_showing,
-    bool popup_active,
-    const OverlaySyncState& overlay_sync_state,
-    bool has_omnibox_delta_cap) {
-  if (!overlay_showing && !empty_ntp_showing) {
-    return OverlayOmniboxPushMode::kSkip;
-  }
-  if (overlay_showing && !empty_ntp_showing && !popup_active) {
-    return overlay_sync_state.PlanOmniboxPush(/*overlay_showing=*/true,
-                                              has_omnibox_delta_cap);
-  }
-  return OverlayOmniboxPushMode::kFullSnapshot;
-}
-
 inline constexpr size_t kMaxEmptyQueryTopSites = 8;
 
 struct ZanTopSiteEntry {

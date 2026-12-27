@@ -107,18 +107,11 @@ int main(int argc, char** argv) {
     assert(!zan::IsNewerMachineApp("0.5.12", "0.5.12", "app-0.5.12"));
     assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-0.5.13"));
     assert(!zan::IsNewerMachineApp("0.5.11", "0.5.12", "app-../bad"));
-    assert(zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.15"));
-    assert(zan::HasCommittedMachineApplicationMarker("\xef\xbb\xbfzan=0.5.15\nlayout=machine-application-v1\n", "0.5.15"));
-    assert(!zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.14"));
-    assert(!zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-versioned-v2\r\n", "0.5.15"));
-    assert(!zan::HasCommittedMachineApplicationMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n", ""));
     // Last recognized layout= wins: v1 followed by v2 is v2 (not v1).
     auto v1_then_v2 = zan::ParseMachineInstalledMarker(
         "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n");
     assert(v1_then_v2.layout == zan::MachineInstallLayout::kVersionedV2 &&
            v1_then_v2.version == "0.5.15");
-    assert(!zan::HasCommittedMachineApplicationMarker(
-        "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n", "0.5.15"));
     // (1) Application=0.5.15 + valid pending=0.5.16 -> ready with available=0.5.16 and 0.5.16 metadata.
     auto m_v1_15 = zan::ParseMachineInstalledMarker("zan=0.5.15\r\nlayout=machine-application-v1\r\n");
     zan::StagedAppTarget pend_16{true, "0.5.16", "installer", 123, 456, false};
