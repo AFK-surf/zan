@@ -185,6 +185,21 @@ void ZanCompactCurtain::SetHostDeps(
   if (!set_container_corners_cb_) ClearPendingCorners();
 }
 
+void ZanCompactCurtain::SetSplitShadows(
+    std::array<ZanInsetCornerMasks*, 2> split_shadows) {
+  SuppressSplitShadows(false);
+  for (size_t i = 0; i < split_shadows.size(); ++i) {
+    split_shadows_[i] = split_shadows[i];
+  }
+  if (IsActive()) ApplyAll();
+}
+
+void ZanCompactCurtain::SuppressSplitShadows(bool suppressed) {
+  for (ZanInsetCornerMasks* shadow : split_shadows_) {
+    if (shadow) shadow->SetCurtainSuppressed(suppressed);
+  }
+}
+
 void ZanCompactCurtain::SetTargets(const std::vector<Target>& targets,
                                    bool is_in_split, bool draw_card_shadow,
                                    float shadow_radius,
@@ -278,6 +293,7 @@ void ZanCompactCurtain::Detach() {
     if (v) v->RemoveObserver(this);
   }
   corner_masks_ = nullptr;
+  split_shadows_ = {};
   set_container_corners_cb_.Reset();
   divider_owns_layer_ = divider_modified_ = false;
   cached_np_radius_ = -1.0f;
@@ -349,11 +365,13 @@ void ZanCompactCurtain::ApplyAll() {
     gfx::Rect active_vis;
     bool has_active = false;
     int active_cut = 0;
+    bool split_cut = false;
     for (auto& slot : slots_) {
       ApplySlot(slot.get());
       if (!has_active && slot->attached && slot->view &&
           slot->view->GetVisible() && !slot->view->bounds().IsEmpty()) {
         const CompactCardClip clip = ClipForView(edge_y_in_frame_, slot->view);
+        split_cut |= is_in_split_ && clip.cut > 0;
         if (!clip.fully_clipped) {
           const gfx::Rect b = slot->view->bounds();
           active_vis = gfx::Rect(b.x(), b.y() + clip.cut, b.width(), b.height() - clip.cut);
@@ -363,6 +381,7 @@ void ZanCompactCurtain::ApplyAll() {
       }
     }
     ApplySplitDivider();
+    SuppressSplitShadows(split_cut);
     SyncShadow(has_active ? &active_vis : nullptr, active_cut);
   }
   FlushPendingCorners();
@@ -509,6 +528,7 @@ void ZanCompactCurtain::TearDownAll(bool restore_corners) {
     if (shadow_view_) shadow_view_->SetVisible(false);
     SyncSideShadow(0);
     if (corner_masks_) corner_masks_->SetCurtainSuppressed(false);
+    SuppressSplitShadows(false);
   }
   FlushPendingCorners();
 }
