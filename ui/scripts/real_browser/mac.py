@@ -70,11 +70,15 @@ class DesktopInput:
         sidebar_labels = [desc or title or ""
                           for _node, role, (desc, title) in self.walk(sidebars, ("AXDescription", "AXTitle"))
                           if role == "AXButton"]
+        sidebar_tabs = [desc or title or ""
+                        for _node, role, (desc, title) in self.walk(sidebars, ("AXDescription", "AXTitle"))
+                        if role == "AXRadioButton"]
         return dict(frontmost=bool(frontmost), focused_window=bool(focused),
                     focused_title=attr(focused, "AXTitle") if focused else None,
                     windows=self.window_titles(),
                     sidebar_roles=[attr(node, "AXRole") for node in sidebars],
-                    sidebar_buttons=sidebar_labels)
+                    sidebar_buttons=sidebar_labels,
+                    sidebar_tabs=sidebar_tabs)
 
     def sidebar_buttons(self, label):
         window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))
@@ -269,7 +273,7 @@ class DesktopInput:
             for i in range(1, steps + 1):
                 sleep(.025)
                 send(Q.kCGEventLeftMouseDragged, tuple(a + (b - a) * i / steps for a, b in zip(start, end)))
-            sleep(.025)
+            sleep(.05)
         finally:
             send(Q.kCGEventLeftMouseUp, end)
         return began
