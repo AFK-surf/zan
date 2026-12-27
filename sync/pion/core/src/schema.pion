@@ -258,10 +258,14 @@ pub fn parse_lww_entry_value(jval : json::JsonValue, strip_ext_secrets : Bool = 
     }
     kept.push(f)
   }
+  let deleted_at_ms = match opt_null_i64(fields, "deleted_at_ms", "LWW entry")? {
+    Some(v) if v <= 0L => return Err("LWW entry field 'deleted_at_ms' must be a positive integer")
+    other => other
+  }
   Ok(LwwEntry::{
     id,
     updated_at_ms,
-    deleted_at_ms: opt_null_i64(fields, "deleted_at_ms", "LWW entry")?,
+    deleted_at_ms,
     raw_fields: kept,
   })
 }
