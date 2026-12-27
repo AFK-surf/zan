@@ -42,7 +42,7 @@ on:
           - 'full'
           - 'smoke'
       only_job:
-        description: 'Optional single job id to run on workflow_dispatch (empty or all = full matrix; e.g. updater-win-sfx, native-ui-win, native-ui, native-ui-offline, updater, updater-win, win-installer-smoke, browser-mac, browser-win, patch-cold-check)'
+        description: 'Optional single job id to run on workflow_dispatch (empty or all = full matrix; e.g. updater-win-sfx, native-ui-win, native-ui, native-ui-offline, updater, updater-win, win-installer-smoke, browser-mac, browser-win, patch-cold-check, mobile)'
         required: false
         type: string
         default: ''
@@ -83,6 +83,7 @@ jobs:
       browser: ${{ steps.filter.outputs.browser }}
       leak_long: ${{ steps.filter.outputs.leak_long }}
       patch_cold: ${{ steps.filter.outputs.patch_cold }}
+      mobile: ${{ steps.filter.outputs.mobile }}
       browser_repeats: ${{ steps.soak.outputs.repeats }}
       browser_suites: ${{ steps.soak.outputs.suites }}
       browser_tier: ${{ steps.browser_tier.outputs.tier }}
@@ -250,9 +251,9 @@ jobs:
           only_job="${INPUT_ONLY_JOB:-}"
           case "${only_job}" in
             ""|all) only_job="" ;;
-            updater|updater-win|updater-win-sfx|win-installer-smoke|native-ui|native-ui-offline|native-ui-win|browser-mac|browser-win|patch-cold-check) ;;
+            updater|updater-win|updater-win-sfx|win-installer-smoke|native-ui|native-ui-offline|native-ui-win|browser-mac|browser-win|patch-cold-check|mobile) ;;
             *)
-              echo "::error::Invalid only_job input (expected empty, 'all', or one of: updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check)" >&2
+              echo "::error::Invalid only_job input (expected empty, 'all', or one of: updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check, mobile)" >&2
               exit 1
               ;;
           esac
@@ -2359,12 +2360,79 @@ jobs:
           path: ${{ runner.temp }}/zan-upstream
           key: ${{ steps.upstream-cache.outputs.cache-primary-key }}
 
+  mobile:
+    outputs:
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
+    name: Mobile Workspace (Pion+Invar Fast Check)
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'mobile')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load pinned mobile Pion revision and Linux C toolchain id
+        id: deps
+        run: |
+          set -euo pipefail
+          source mobile/deps.env
+          test -n "${PION_REV}"
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "LINUX_TC_ID=$(cc --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
+
+      # Pull requests and merge groups restore only; main runs save.
+      - name: Restore Linux mobile Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: zan-linux-mobile-pion-cas-v1-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('mobile/**') }}
+          restore-keys: |
+            zan-linux-mobile-pion-cas-v1-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      - name: Run mobile workspace fmt, check, and tests (including mobile_audit)
+        env:
+          PION_REV: ${{ steps.deps.outputs.pion_rev }}
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
+          export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+          export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+          "$PIONC" fmt --check mobile
+          "$PIONC" check --locked --json mobile
+          "$PIONC" test --locked --json mobile
+
+      # Keeps only the git checkouts mobile/pion.lock locks and what this run used, then main saves it.
+      # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
+      - name: Pack mobile Pion CAS
+        id: pion-cas-pack
+        if: steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks mobile/pion.lock --used-since "$PION_CAS_SINCE" --json
+
+      - name: Save mobile Pion CAS (main only)
+        id: pion-cas-save
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Record mobile cache prefix for Linux prune job
+        id: prune-out
+        if: steps.pion-cas-save.outcome == 'success'
+        run: echo "prefixes=zan-linux-mobile-pion-cas-v1-${LINUX_TC_ID}-" >> "$GITHUB_OUTPUT"
+
   integration-required:
     # The one check the main ruleset requires of this workflow. It always runs: it passes only when the classification
     # succeeded, every job it switched on succeeded, and every other job was skipped as planned
     # (.github/scripts/integration-required.py, held to this file by test-classify-ci-changes.sh).
     name: Integration Required
-    needs: [changes, updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check]
+    needs: [changes, updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check, mobile]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -2416,11 +2484,11 @@ jobs:
           key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
 
   prune-caches:
-    # Prune superseded main-branch caches written by macOS (10x), Windows (2x), and patch-cold-check on one 1x Linux job
+    # Prune superseded main-branch caches written by macOS (10x), Windows (2x), patch-cold-check, and mobile on one 1x Linux job
     # so expensive desktop runners do not wait on GitHub Actions cache DELETE API calls.
     name: Prune Superseded Main Caches
-    needs: [changes, updater-win, win-installer-smoke, native-ui, native-ui-win, patch-cold-check]
-    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (needs.changes.outputs.prune_prefixes != '' || needs.updater-win.outputs.prune_prefixes != '' || needs.win-installer-smoke.outputs.prune_prefixes != '' || needs.native-ui.outputs.prune_prefixes != '' || needs.native-ui-win.outputs.prune_prefixes != '' || needs.patch-cold-check.outputs.prune_prefixes != '')
+    needs: [changes, updater-win, win-installer-smoke, native-ui, native-ui-win, patch-cold-check, mobile]
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (needs.changes.outputs.prune_prefixes != '' || needs.updater-win.outputs.prune_prefixes != '' || needs.win-installer-smoke.outputs.prune_prefixes != '' || needs.native-ui.outputs.prune_prefixes != '' || needs.native-ui-win.outputs.prune_prefixes != '' || needs.patch-cold-check.outputs.prune_prefixes != '' || needs.mobile.outputs.prune_prefixes != '')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -2444,6 +2512,7 @@ jobs:
             ${{ needs.native-ui.outputs.prune_prefixes }}
             ${{ needs.native-ui-win.outputs.prune_prefixes }}
             ${{ needs.patch-cold-check.outputs.prune_prefixes }}
+            ${{ needs.mobile.outputs.prune_prefixes }}
         run: |
           set -euo pipefail
           read -r -a prefixes <<< "${PRUNE_PREFIXES:-}"

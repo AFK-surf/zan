@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "leak_long", "patch_cold")
+OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "leak_long", "patch_cold", "mobile")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(name, output, *excluded, pr_output=None, only_aliases=()):
@@ -52,6 +52,7 @@ JOBS = {
     "browser-mac": job("browser-mac", "browser", "pull_request"),
     "browser-win": job("browser-win", "browser", "pull_request"),
     "patch-cold-check": job("patch-cold-check", "patch_cold"),
+    "mobile": job("mobile", "mobile"),
 }
 
 
@@ -94,7 +95,7 @@ def judge(needs, event, schedule_cron=""):
             patrol_on = ("ui_mac", "ui_win", "browser", "leak_long")
             if not all(outputs[k] for k in patrol_on) or any(outputs[k] for k in OUTPUTS if k not in patrol_on):
                 bad("schedule 47 */4 * * * must select only full patrol jobs (ui_mac, ui_win, browser, leak_long)")
-        elif any(outputs[k] for k in ("updater", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "browser", "leak_long", "ui_mac_pr", "ui_win_pr")):
+        elif any(outputs[k] for k in ("updater", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "browser", "leak_long", "ui_mac_pr", "ui_win_pr", "mobile")):
             bad("schedule may only select cache jobs")
     if outputs.get("ui_mac_pr") and not outputs.get("ui_mac"):
         bad("changes: ui_mac_pr=true requires ui_mac=true")

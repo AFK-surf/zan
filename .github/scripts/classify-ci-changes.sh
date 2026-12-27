@@ -13,7 +13,7 @@
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
 #   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
-# Outputs: updater, updater_win, updater_win_sfx, updater_win_sfx_pr, updater_mac, installer, ui_mac, ui_mac_pr, ui_offline, ui_win, ui_win_pr, browser, patch_cold (which jobs and steps run) and leak_long (see the
+# Outputs: updater, updater_win, updater_win_sfx, updater_win_sfx_pr, updater_mac, installer, ui_mac, ui_mac_pr, ui_offline, ui_win, ui_win_pr, browser, patch_cold, mobile (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Pion updater tests, Node script checks); updater_win
 # runs Windows updater tests. updater_win_sfx follows it except for scheduled or queue-verified cache refreshes, and
 # updater_win_sfx_pr narrows pull_request runs of updater-win-sfx to dep pins, updater manifests/locks, and SFX scripts.
@@ -22,7 +22,7 @@
 # ui_mac_pr narrows pull_request runs of native-ui to dep pins, UI manifests/locks, and macOS harness/build paths.
 # ui_win_pr narrows pull_request runs of native-ui-win to dep pins, UI manifests/locks, and Windows-specific UI/reach-cache/overlay/CI paths.
 # browser is the real browser cases on two desktops after each native UI job. patch_cold runs patch-manifest.mjs cold-check
-# on the pinned Chromium commit for what the patch applier reads.
+# on the pinned Chromium commit for what the patch applier reads. mobile runs the fast mobile/ Pion+Invar workspace check on Linux.
 set -euo pipefail
 
 EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
@@ -37,10 +37,10 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" updater_win="$2" installer="$3" ui_mac="$4" ui_offline="$5" ui_win="$6" ui_win_pr="$7" browser="$8" leak_long="$9" patch_cold="${10}" updater_win_sfx="${11}" updater_mac="${12}" ui_mac_pr="${13}" updater_win_sfx_pr="${14}"
+  local updater="$1" updater_win="$2" installer="$3" ui_mac="$4" ui_offline="$5" ui_win="$6" ui_win_pr="$7" browser="$8" leak_long="$9" patch_cold="${10}" updater_win_sfx="${11}" updater_mac="${12}" ui_mac_pr="${13}" updater_win_sfx_pr="${14}" mobile="${15}"
   local lines
-  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
-    "${updater}" "${updater_win}" "${updater_win_sfx}" "${updater_win_sfx_pr}" "${updater_mac}" "${installer}" "${ui_mac}" "${ui_mac_pr}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}")"
+  lines="$(printf 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s\nmobile=%s' \
+    "${updater}" "${updater_win}" "${updater_win_sfx}" "${updater_win_sfx_pr}" "${updater_mac}" "${installer}" "${ui_mac}" "${ui_mac_pr}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${mobile}")"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf '%s\n' "${lines}" >> "${GITHUB_OUTPUT}"
   else
@@ -50,7 +50,7 @@ emit_outputs() {
 
 fallback_all_true() {
   echo "Fallback to full CI matrix: $1" >&2
-  emit_outputs true true true true true true true true true true true true true true
+  emit_outputs true true true true true true true true true true true true true true true
   exit 0
 }
 
@@ -60,7 +60,7 @@ emit_main_plan() {
   local key helper skip
   local args=("$@" "${HEAD_SHA}")
   local groups=()
-  for key in updater updater_win installer ui_mac ui_offline ui_win patch_cold; do
+  for key in updater updater_win installer ui_mac ui_offline ui_win patch_cold mobile; do
     if [[ "${!key}" == true ]]; then groups+=("${key}"); fi
   done
   if [[ "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_SHA:-}" == "${HEAD_SHA}" &&
@@ -68,11 +68,11 @@ emit_main_plan() {
     helper="$(cd "$(dirname "$0")" && pwd)/main-ci-reuse.py"
     skip="$(cd "${REPO_DIR}" && python3 -I -B "${helper}" "${args[@]}" "${groups[@]}")" || skip=run
     echo "Main CI reuse for ${HEAD_SHA}: ${skip}" >&2
-    for key in updater updater_win updater_win_sfx updater_win_sfx_pr updater_mac installer ui_mac ui_mac_pr ui_offline ui_win ui_win_pr browser leak_long patch_cold; do
+    for key in updater updater_win updater_win_sfx updater_win_sfx_pr updater_mac installer ui_mac ui_mac_pr ui_offline ui_win ui_win_pr browser leak_long patch_cold mobile; do
       if [[ " ${skip} " == *" ${key} "* ]]; then printf -v "${key}" false; fi
     done
   fi
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}" "${ui_mac_pr}" "${updater_win_sfx_pr}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}" "${ui_mac_pr}" "${updater_win_sfx_pr}" "${mobile}"
 }
 
 case "${EVENT_NAME}" in
@@ -81,14 +81,14 @@ case "${EVENT_NAME}" in
   merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
   schedule)
     if [[ "${SCHEDULE_CRON:-}" == "47 */4 * * *" ]]; then
-      emit_outputs false false false true false true false true true false false false false false
+      emit_outputs false false false true false true false true true false false false false false false
       exit 0
     fi
-    updater=false updater_win=true updater_win_sfx=false updater_win_sfx_pr=false updater_mac=false installer=true ui_mac=true ui_mac_pr=false ui_offline=true ui_win=true ui_win_pr=false browser=false leak_long=false patch_cold=true
+    updater=false updater_win=true updater_win_sfx=false updater_win_sfx_pr=false updater_mac=false installer=true ui_mac=true ui_mac_pr=false ui_offline=true ui_win=true ui_win_pr=false browser=false leak_long=false patch_cold=true mobile=false
     emit_main_plan --schedule
     exit 0
     ;;
-  workflow_dispatch) emit_outputs true true true true true true true true true true true true true true; exit 0 ;;
+  workflow_dispatch) emit_outputs true true true true true true true true true true true true true true true; exit 0 ;;
   *) fallback_all_true "event '${EVENT_NAME}' has no diff base" ;;
 esac
 
@@ -123,6 +123,7 @@ ui_mac_pr=false
 ui_win_pr=false
 browser=false
 patch_cold=false
+mobile=false
 seen=0
 
 echo "Changed files (${EVENT_NAME} ${BASE_SHA:0:12}..${HEAD_SHA:0:12}):" >&2
@@ -142,6 +143,9 @@ while :; do
   case "${p}" in
     docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml)
       continue
+      ;;
+    mobile/*)
+      mobile=true
       ;;
     ui/deps.env)
       # Both updater parity steps also read the Pion pin from ui/deps.env.
@@ -237,6 +241,7 @@ while :; do
       ui_win_pr=true
       browser=true
       patch_cold=true
+      mobile=true
       ;;
   esac
   case "${p}" in
@@ -299,5 +304,5 @@ if [[ "${EVENT_NAME}" == push ]]; then
   updater_mac=true
   emit_main_plan
 else
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}" "${ui_mac_pr}" "${updater_win_sfx_pr}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui_mac}" "${ui_offline}" "${ui_win}" "${ui_win_pr}" "${browser}" "${leak_long}" "${patch_cold}" "${updater_win_sfx}" "${updater_mac}" "${ui_mac_pr}" "${updater_win_sfx_pr}" "${mobile}"
 fi
