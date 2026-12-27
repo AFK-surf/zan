@@ -9,6 +9,8 @@ _MAC_ROLES = {
     "Edit": "AXTextField",
     "MenuItem": "AXMenuItem",
     "Group": "AXGroup",
+    "ToolBar": "AXToolbar",
+    "Window": "AXWindow",
 }
 _WIN_CONTROL_TYPES = {"Switch": "Button"}
 
@@ -17,6 +19,30 @@ def find_control(desktop, label, control_type, **kwargs):
     if sys.platform == "darwin":
         return desktop.find(label, role=_MAC_ROLES[control_type], **kwargs)
     return desktop.find(label, control_type=_WIN_CONTROL_TYPES.get(control_type, control_type), **kwargs)
+
+
+def _platform_control_type(control_type):
+    if control_type is None:
+        return None
+    if sys.platform == "darwin":
+        return _MAC_ROLES[control_type]
+    return _WIN_CONTROL_TYPES.get(control_type, control_type)
+
+
+def find_many(desktop, specs):
+    """Find multiple (label, control_type) pairs in one desktop pass when supported."""
+    spec_list = list(dict.fromkeys(specs))
+    if not spec_list:
+        return {}
+    batch = getattr(type(desktop), "find_many", None)
+    if callable(batch):
+        mapped = [(label, _platform_control_type(ct)) for label, ct in spec_list]
+        raw = batch(desktop, mapped)
+        return {spec: raw.get(key, []) for spec, key in zip(spec_list, mapped)}
+    results = {}
+    for label, ct in spec_list:
+        results[(label, ct)] = desktop.find(label) if ct is None else find_control(desktop, label, ct)
+    return results
 
 
 def menu_item(browser, until, action):
@@ -100,8 +126,9 @@ def invoke(browser, until, action, item, seconds=15):
     else:
         browser.desktop.click(item)
     until("tab menu dismissed after " + action,
-          lambda: not browser.desktop.find("Dismiss Context Menu")
-          and not browser.desktop.find("Sidebar Context Menu"),
+          lambda: not any(
+              find_many(browser.desktop, (("Dismiss Context Menu", None), ("Sidebar Context Menu", None))).values()
+          ),
           browser.proc, deadline - time.monotonic())
     return deadline
 
@@ -120,8 +147,9 @@ def check_same_tab(browser, until, title):
     # The initial menu may have been the local copy. Recheck both controls
     # after Dismiss settles in the popup, before closing it or touching CDP.
     dismiss = menu_item(browser, until, "Dismiss Context Menu")
-    speaker, _ = mute_state(browser.desktop, title)
-    menu, _ = mute_state(browser.desktop, "Tab")
+    states = mute_states(browser.desktop, (title, "Tab"))
+    speaker, _ = states[title]
+    menu, _ = states["Tab"]
     require_muted(title, menu, speaker)
     invoke(browser, until, "Dismiss Context Menu", dismiss)
     browser.check("native mute on " + title)
@@ -133,14 +161,34 @@ def require_muted(title, menu, speaker):
         raise AssertionError(f"Expected both controls to offer Unmute on the same tab: menu={menu!r}, speaker={speaker!r}")
 
 
-def mute_state(desktop, subject):
+def _classify_mute_state(subject, matches, old_matches):
     expected, old = "Unmute " + subject, "Mute " + subject
-    matches = find_control(desktop, expected, "Button")
-    if find_control(desktop, old, "Button"):
+    if old_matches:
         return (old + " and " + expected if matches else old), None
     if len(matches) != 1:
         return ("ambiguous" if matches else "absent"), None
     return expected, matches[0]
+
+
+def mute_states(desktop, subjects):
+    subject_list = list(dict.fromkeys(subjects))
+    specs = []
+    for subject in subject_list:
+        specs.append(("Unmute " + subject, "Button"))
+        specs.append(("Mute " + subject, "Button"))
+    found = find_many(desktop, specs)
+    return {
+        subject: _classify_mute_state(
+            subject,
+            found[("Unmute " + subject, "Button")],
+            found[("Mute " + subject, "Button")],
+        )
+        for subject in subject_list
+    }
+
+
+def mute_state(desktop, subject):
+    return mute_states(desktop, (subject,))[subject]
 
 
 def wait_for_unmute(desktop, subject, deadline):
@@ -156,7 +204,7 @@ def wait_for_unmute(desktop, subject, deadline):
                 return state if time.monotonic() <= deadline else "late " + state
             previous = point
             state = "moving " + state
-        time.sleep(max(0, min(.025, deadline - time.monotonic())))
+        time.sleep(max(0, min(.015, deadline - time.monotonic())))
     return state
 
 
@@ -182,6 +230,22 @@ def check_audible(browser, until):
     browser.control("Mute " + title, control_type="Button")
     check_same_tab(browser, until, title)
     browser.cdp("Target.closeTarget", targetId=target)
+
+
+def win_selected_pair(desktop, active_label, inactive_label):
+    found = find_many(desktop, ((active_label, "TabItem"), (inactive_label, "TabItem")))
+    active_items = found[(active_label, "TabItem")]
+    inactive_items = found[(inactive_label, "TabItem")]
+    if len(active_items) > 1:
+        raise RuntimeError(f"Ambiguous visible native control: {active_label}")
+    if len(inactive_items) > 1:
+        raise RuntimeError(f"Ambiguous visible native control: {inactive_label}")
+    if not active_items or not inactive_items:
+        return False
+    return (
+        bool(active_items[0].iface_selection_item.CurrentIsSelected)
+        and not bool(inactive_items[0].iface_selection_item.CurrentIsSelected)
+    )
 
 
 def check_tabs(browser, until):
@@ -254,10 +318,7 @@ def check_tabs(browser, until):
         if sys.platform == "win32":
             until(
                 "UIA SelectionItem.IsSelected reflects active control tab",
-                lambda: (
-                    bool(browser.control(control, control_type="TabItem").iface_selection_item.CurrentIsSelected)
-                    and not bool(browser.control(title, control_type="TabItem").iface_selection_item.CurrentIsSelected)
-                ),
+                lambda: win_selected_pair(browser.desktop, control, title),
                 browser.proc,
             )
         browser.click(title, control_type="TabItem")
@@ -265,10 +326,7 @@ def check_tabs(browser, until):
         if sys.platform == "win32":
             until(
                 "UIA SelectionItem.IsSelected reflects active fixture tab",
-                lambda: (
-                    bool(browser.control(title, control_type="TabItem").iface_selection_item.CurrentIsSelected)
-                    and not bool(browser.control(control, control_type="TabItem").iface_selection_item.CurrentIsSelected)
-                ),
+                lambda: win_selected_pair(browser.desktop, title, control),
                 browser.proc,
             )
         menu(title)

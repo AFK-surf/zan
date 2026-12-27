@@ -154,6 +154,29 @@ class DesktopInput:
         for node, role, _rest in self.walk(roots):
             yield node, role
 
+    def find_many(self, specs, *, roots=None):
+        spec_list = list(dict.fromkeys(specs))
+        if not spec_list:
+            return {}
+        by_label = {}
+        for spec in spec_list:
+            label, _ = spec
+            by_label.setdefault(label, []).append(spec)
+        if roots is None:
+            roots = attr(self.app, "AXWindows") or []
+        results = {spec: [] for spec in spec_list}
+        for node, kind, (title, desc) in self.walk(roots, ("AXTitle", "AXDescription")):
+            matched = []
+            for label in (title, desc):
+                if label is None:
+                    continue
+                for spec in by_label.get(label, ()):
+                    if (spec[1] is None or spec[1] == kind) and spec not in matched:
+                        matched.append(spec)
+            for spec in matched:
+                results[spec].append(node)
+        return results
+
     def find(self, label, *, roots=None, role=None):
         if roots is None:
             roots = attr(self.app, "AXWindows") or []

@@ -33,7 +33,7 @@ from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from sidebar_navigation import exercise as check_navigation, only_page
-from tabs import check_tabs, choose, find_control
+from tabs import check_tabs, choose, find_control, find_many
 
 TRACE = ActionTrace()
 _EXECUTED_CASES = None
@@ -58,7 +58,7 @@ RENAMED = "RenamedProfile"
 
 def until(description, observe, proc=None, seconds=15):
     end = time.monotonic() + seconds
-    step = 0.025
+    step = 0.015
     while (now := time.monotonic()) < end:
         if proc and proc.poll() is not None:
             raise RuntimeError(f"Browser exited ({proc.returncode}) waiting for {description}")
@@ -66,7 +66,7 @@ def until(description, observe, proc=None, seconds=15):
         if value:
             return value
         time.sleep(min(step, end - now))
-        step = min(step * 1.5, 0.1)
+        step = min(step * 1.5, 0.05)
     raise RuntimeError(f"Timed out waiting for {description}")
 
 
@@ -260,10 +260,14 @@ class Browser:
         def settled():
             nonlocal first_rects, stable_rects, stable_since
             try:
-                panels = self.desktop.find("Settings", control_type="Window")
+                found = find_many(
+                    self.desktop,
+                    (("Settings", "Window"), ("Filter Settings", "Edit")),
+                )
+                panels = found[("Settings", "Window")]
                 if len(panels) > 1:
                     raise RuntimeError("Ambiguous visible native control: Settings")
-                filters = self.desktop.find("Filter Settings", control_type="Edit")
+                filters = found[("Filter Settings", "Edit")]
                 if len(filters) > 1:
                     raise RuntimeError("Ambiguous visible native control: Filter Settings")
                 if len(panels) != 1 or len(filters) != 1:
@@ -945,11 +949,30 @@ def member_case(start, profile, until):
         for name, previous, shown in ((NAME, original, True), (original, NAME, False)):
             browser.settings()
             switch = "Switch to Profile " + name
+            prev_switch = "Switch to Profile " + previous
             browser.click(switch, control_type="Button")
-            until("Profile switch", lambda: not find_control(browser.desktop, switch, "Button"), browser.proc)
-            if not find_control(browser.desktop, "Filter Settings", "Edit"):
+            post_switch = {"filter": False, "previous": False}
+
+            def switched():
+                found = find_many(
+                    browser.desktop,
+                    ((switch, "Button"), ("Filter Settings", "Edit"), (prev_switch, "Button")),
+                )
+                if found[(switch, "Button")]:
+                    return False
+                prev_matches = found[(prev_switch, "Button")]
+                if len(prev_matches) > 1:
+                    raise RuntimeError(f"Ambiguous visible native control: {prev_switch}")
+                post_switch["filter"] = bool(found[("Filter Settings", "Edit")])
+                post_switch["previous"] = len(prev_matches) == 1
+                return True
+
+            until("Profile switch", switched, browser.proc)
+            if not post_switch["filter"]:
                 browser.settings()
-            browser.control("Switch to Profile " + previous, control_type="Button")
+                browser.control(prev_switch, control_type="Button")
+            elif not post_switch["previous"]:
+                browser.control(prev_switch, control_type="Button")
             active_target = check_active_profile_path(browser, member_id if shown else "Default")
             if shown:
                 check_member_pages(browser, host_target, active_target)
@@ -1351,8 +1374,13 @@ def case_compact_spaces(browser):
 
 def close_settings(browser, description="Settings closed"):
     browser.click("Close Settings", control_type="Button")
-    until(description, lambda: not browser.desktop.find("Filter Settings")
-          and not browser.desktop.find("Close Settings"), browser.proc)
+    until(
+        description,
+        lambda: not any(
+            find_many(browser.desktop, (("Filter Settings", None), ("Close Settings", None))).values()
+        ),
+        browser.proc,
+    )
 
 
 def restore_control_page(browser, target_id, title="Profile smoke"):

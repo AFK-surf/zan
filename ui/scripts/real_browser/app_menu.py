@@ -2,6 +2,7 @@
 from urllib.parse import urlsplit
 
 import settings_local
+from tabs import find_many
 
 
 # A path through the menu: Bookmarks sits on its More Tools page (an in-place page of the same card).
@@ -57,7 +58,9 @@ def check_pages(browser, until, *, settings=False):
             def dismissed():
                 if host is None:
                     unchanged()
-                return not browser.desktop.find("Filter Settings") and not browser.desktop.find("Close Settings")
+                return not any(
+                    find_many(browser.desktop, (("Filter Settings", None), ("Close Settings", None))).values()
+                )
 
             until(label + " dismissed Settings", dismissed, browser.proc)
             if host is None:
