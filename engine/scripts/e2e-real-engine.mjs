@@ -916,6 +916,7 @@ export function buildLaunchArgs(profileDir, cdpPort, url, { invarLib = "", platf
     "--disable-default-apps",
     "--no-proxy-server",
     "--window-size=1280,820",
+    ...(platform === "win32" ? ["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"] : []),
     ...(platform === "darwin" ? ["--use-mock-keychain"] : []),
     ...(invarLib ? [`--zan-invar-lib=${invarLib}`] : []),
     url,

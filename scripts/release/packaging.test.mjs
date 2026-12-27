@@ -2175,6 +2175,20 @@ test("build-mac-remote.sh kernel flock serializes concurrent callers, preserves 
   }
 });
 
+test("e2e-real-engine.mjs buildLaunchArgs enables D3D11 WARP on win32 only", () => {
+  const winArgs = buildLaunchArgs("C:\\zan-prof", 9222, "http://127.0.0.1/?page=home", { platform: "win32" });
+  assert.equal(winArgs.includes("--use-angle=d3d11-warp"), true);
+  assert.equal(winArgs.includes("--ignore-gpu-blocklist"), true);
+  assert.equal(winArgs.includes("--use-mock-keychain"), false);
+  assertZeroZanUiSwitches(winArgs);
+
+  const macArgs = buildLaunchArgs("/tmp/zan-prof", 9222, "http://127.0.0.1/?page=home", { platform: "darwin" });
+  assert.equal(macArgs.includes("--use-angle=d3d11-warp"), false);
+  assert.equal(macArgs.includes("--ignore-gpu-blocklist"), false);
+  assert.equal(macArgs.includes("--use-mock-keychain"), true);
+  assertZeroZanUiSwitches(macArgs);
+});
+
 test("e2e-real-engine.mjs buildChromiumSpawnEnv enforces ZAN_DISABLE_CRASH_UPLOAD=1 without touching CHROME_HEADLESS and allows explicit override", () => {
   const defEnv = buildChromiumSpawnEnv("run-1", "/tmp/zan-prof", { baseEnv: { PATH: "/usr/bin" } });
   assert.equal(defEnv.ZAN_DISABLE_CRASH_UPLOAD, "1");
