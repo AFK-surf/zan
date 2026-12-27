@@ -152,3 +152,76 @@ test "passive nav updates do not refresh archive clock, 24h boundary is exact, a
   debug_assert(arch2.length() == 1 && arch2[0] == t1.id, "touched t1 archives at new 24h deadline")
   debug_assert(restored.active_tab_id == None, "no active tab after all archived")
 }
+
+test "initial_startup_surface routes OpenTo::Spaces directly to Spaces regardless of open tabs" {
+  let tm = TabManager::new(settings=MobileSettings::{ ..MobileSettings::default(), open_to: OpenTo::Spaces })
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Spaces, "empty tabs with OpenTo::Spaces -> Spaces")
+
+  let _ = tm.open_tab("https://zan.bz/docs", "Docs", 1000L)
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Spaces, "normal active tab with OpenTo::Spaces -> Spaces")
+
+  let _ = tm.open_tab("https://private.example.com", "Private", 2000L, incognito=true)
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Spaces, "incognito tab with OpenTo::Spaces -> Spaces")
+}
+
+test "initial_startup_surface routes OpenTo::Search to valid active normal tab or Search fallback" {
+  let tm = TabManager::new()
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "no tabs -> Search")
+
+  // Incognito-only session must never leak into startup surface.
+  let p1 = tm.open_tab("https://private.example.com", "Private", 1000L, incognito=true)
+  debug_assert(tm.active_tab_id == Some(p1.id), "precondition: incognito tab is currently active")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "incognito-only -> Search")
+
+  // Opening a normal tab makes it the startup ActiveTab; subsequent incognito tabs do not override it.
+  let t1 = tm.open_tab("https://zan.bz/one", "One", 2000L, incognito=false)
+  let t2 = tm.open_tab("https://zan.bz/two", "Two", 2500L, incognito=false)
+  debug_assert(tm.select_tab(t1.id, 3000L), "select t1")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::ActiveTab(t1.id), "valid active normal tab -> ActiveTab(t1)")
+
+  let _ = tm.open_tab("https://private.example.com/2", "Private 2", 3500L, incognito=true)
+  debug_assert(tm.initial_startup_surface() == StartupSurface::ActiveTab(t1.id), "incognito tab does not interfere with normal startup tab")
+
+  // Archiving all normal tabs falls back to Search.
+  debug_assert(tm.archive_tab(t1.id, 4000L), "archive t1")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::ActiveTab(t2.id), "falls back to remaining normal tab t2")
+  debug_assert(tm.archive_tab(t2.id, 4100L), "archive t2")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "no remaining normal tabs -> Search")
+
+  // Defensive checks: dangling active_normal_tab_id or incognito-flagged tab in self.tabs -> Search.
+  let t3 = tm.open_tab("https://zan.bz/three", "Three", 5000L, incognito=false)
+  tm.tabs = []
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "dangling active_normal_tab_id -> Search")
+
+  tm.tabs = [MobileTab::{ ..t3, incognito: true }]
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "incognito-flagged tab in self.tabs -> Search")
+}
+
+test "initial_startup_surface preserves OpenTo::Spaces and Search routing across snapshot cold-relaunch roundtrip" {
+  let tm_spaces = TabManager::new(settings=MobileSettings::{ ..MobileSettings::default(), open_to: OpenTo::Spaces })
+  let _ = tm_spaces.open_tab("https://zan.bz/work", "Work", 1000L)
+  let _ = tm_spaces.open_tab("https://private.example.com", "Private", 1500L, incognito=true)
+  let restored_spaces = match TabManager::from_snapshot_json(tm_spaces.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored_spaces.settings.open_to == OpenTo::Spaces, "OpenTo::Spaces persisted")
+  debug_assert(restored_spaces.initial_startup_surface() == StartupSurface::Spaces, "cold relaunch with OpenTo::Spaces -> Spaces")
+
+  let tm_search = TabManager::new()
+  let t1 = tm_search.open_tab("https://zan.bz/home", "Home", 2000L)
+  let _ = tm_search.open_tab("https://private.example.com/x", "Private", 2500L, incognito=true)
+  let restored_search = match TabManager::from_snapshot_json(tm_search.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored_search.initial_startup_surface() == StartupSurface::ActiveTab(t1.id), "cold relaunch with OpenTo::Search + normal tab -> ActiveTab")
+
+  let tm_incog_only = TabManager::new()
+  let _ = tm_incog_only.open_tab("https://private.example.com/only", "Only Private", 3000L, incognito=true)
+  let restored_incog = match TabManager::from_snapshot_json(tm_incog_only.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored_incog.initial_startup_surface() == StartupSurface::Search, "cold relaunch after incognito-only -> Search")
+}
