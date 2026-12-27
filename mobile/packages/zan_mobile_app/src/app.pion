@@ -241,6 +241,7 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
         if nav_changed && !incognito {
           self.update_startup_op_nav(tab_id, u, next_t)
           self.persist_normal_state()
+          self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
         }
         self.bump()
       }
@@ -353,6 +354,7 @@ pub fn MobileAppState::open_url(self : MobileAppState, url : String, title~ : St
     } else {
       self.persist_normal_state()
     }
+    self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
   }
   self.shell_tab.set(0)
   self.bump()
@@ -375,6 +377,7 @@ pub fn MobileAppState::submit_input(self : MobileAppState, raw : String) -> Stri
   match self.manager.v.active_tab() {
     Some(tab) => {
       let _ = self.manager.v.touch_tab(tab.id, self.now())
+      if !tab.incognito { self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse) }
       match self.find_slot(tab.id) {
         Some(slot) if self.slot_reusable(slot) => { slot.view.load(url); self.shell_tab.set(0); self.bump(); url }
         _ => { let _ = self.attach_slot(tab.id, url, tab.incognito); self.shell_tab.set(0); self.bump(); url }
@@ -388,6 +391,7 @@ pub fn MobileAppState::retry_tab(self : MobileAppState, id : String) -> String {
   let tab = match self.find_any_tab(id) { Some(t) => t; None => return "" }
   self.set_input_error("")
   let _ = self.manager.v.touch_tab(tab.id, self.now())
+  if !tab.incognito { self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse) }
   let saved = self.retry_url_for(tab.id)
   let url = if saved != "" { saved } else { tab.url }
   match self.find_slot(tab.id) {
@@ -408,6 +412,7 @@ pub fn MobileAppState::select_tab(self : MobileAppState, id : String) -> Unit {
     self.ensure_active_slot()
     if !self.manager.v.incognito_mode {
       if self.is_buffering_startup() { self.startup_ops.push(StartupOp::SelectTab(id, ts)) } else { self.persist_normal_state() }
+      self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
     }
     self.shell_tab.set(0)
     self.bump()
@@ -433,6 +438,7 @@ pub fn MobileAppState::archive_tab(self : MobileAppState, id : String) -> Bool {
     if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
     self.ensure_active_slot()
     if self.is_buffering_startup() { self.startup_ops.push(StartupOp::ArchiveTab(id, ts)) } else { self.persist_normal_state() }
+    self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
     self.bump()
     return true
   }
@@ -447,6 +453,7 @@ pub fn MobileAppState::undo_archive(self : MobileAppState, id : String) -> Bool 
     if was_incog { self.clear_incognito_field() }
     self.ensure_active_slot()
     if self.is_buffering_startup() { self.startup_ops.push(StartupOp::UndoArchive(id, ts)) } else { self.persist_normal_state() }
+    self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
     self.shell_tab.set(0)
     self.bump()
     return true
@@ -469,6 +476,7 @@ pub fn MobileAppState::swipe_right(self : MobileAppState, id : String) -> mobile
       if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
       self.ensure_active_slot()
       if self.is_buffering_startup() { self.startup_ops.push(StartupOp::ArchiveTab(tid, self.now())) } else { self.persist_normal_state() }
+      self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
       self.bump()
     }
     ClosedIncognito(tid) => {
@@ -495,6 +503,7 @@ pub fn MobileAppState::run_auto_archive(self : MobileAppState) -> Array[String] 
     } else {
       self.persist_normal_state()
     }
+    self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
     self.bump()
   }
   archived
@@ -539,6 +548,47 @@ pub fn MobileAppState::ctrl_gen(self : MobileAppState) -> Int { self.ctrl_gen.v 
 pub fn MobileAppState::sync_ui_state(self : MobileAppState) -> mobile_core::SyncUiState {
   let _ = self.rev.get()
   match self.sync_ctrl.v { Some(c) => c.store.ui_state; None => mobile_core::SyncUiState::SignedOut }
+}
+
+pub fn MobileAppState::sync_banner_kind(self : MobileAppState) -> mobile_core::SyncBannerKind {
+  let _ = self.rev.get()
+  match self.sync_ctrl.v { Some(c) => c.scheduler.banner_kind(); None => mobile_core::SyncBannerKind::Hidden }
+}
+
+fn MobileAppState::mark_sync_dirty(self : MobileAppState, kind : mobile_core::SyncDirtyKind) -> Unit {
+  if self.sync_ctrl.v is Some(ctrl) {
+    ctrl.scheduler.mark_dirty(kind, self.now())
+  }
+}
+
+pub fn MobileAppState::on_app_visibility_change(self : MobileAppState, visible : Bool) -> Unit {
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
+  if ctrl.scheduler.on_visibility_change(visible, self.now()).is_some() {
+    let _ = self.request_sync()
+  }
+}
+
+pub fn MobileAppState::on_network_online_change(self : MobileAppState, online : Bool) -> Unit {
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
+  if ctrl.scheduler.on_online_change(online, self.now()).is_some() {
+    let _ = self.request_sync()
+  }
+}
+
+pub fn MobileAppState::on_other_devices_opened(self : MobileAppState) -> Unit {
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
+  if ctrl.scheduler.on_other_devices_opened(self.now()).is_some() {
+    let _ = self.request_sync()
+  }
+}
+
+pub fn MobileAppState::tick_sync_scheduler(self : MobileAppState) -> Bool {
+  if self.is_buffering_startup() { return false }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return false }
+  if ctrl.scheduler.poll_due(self.now()).is_some() {
+    return self.request_sync()
+  }
+  false
 }
 
 pub fn MobileAppState::attach_persist_worker(self : MobileAppState, w : ui::Worker[PersistCmd, PersistEv]) -> Unit {
@@ -770,6 +820,7 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
 pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, title : String, space_id : String) -> Result[String, String] {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("sync controller not attached") }
   let id = ctrl.store.pin_url_to_space(url, title, space_id, self.now())?
+  ctrl.scheduler.mark_dirty(mobile_core::SyncDirtyKind::Structural, self.now())
   self.persist_pending_pins_mutation()
   self.bump()
   Ok(id)
@@ -778,6 +829,7 @@ pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, tit
 pub fn MobileAppState::unpin_synced_pin(self : MobileAppState, pin_id : String) -> Result[String, String] {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("sync controller not attached") }
   let id = ctrl.store.unpin_from_space(pin_id, self.now())?
+  ctrl.scheduler.mark_dirty(mobile_core::SyncDirtyKind::Structural, self.now())
   self.persist_pending_pins_mutation()
   self.bump()
   Ok(id)
@@ -799,7 +851,7 @@ pub fn MobileAppState::complete_android_play_result(
   host_error~ : String = "",
 ) -> mobile_core::AuthCallbackDecision {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return mobile_core::AuthCallbackDecision::IgnoredStale("no_sync_controller") }
-  let dec = ctrl.complete_android_play_result(rid, play_result, account_key~, host_error~)
+  let dec = ctrl.complete_android_play_result(rid, play_result, account_key~, host_error~, now_ms=self.now())
   if dec is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _) {
     self.pins_load_phase.v = PinsLoadPhase::Idle
     let _ = self.request_pending_pins_load()

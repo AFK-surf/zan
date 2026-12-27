@@ -948,3 +948,343 @@ test "mobile_audit packaging consistency helpers reject comments, duplicates, bo
   let second_bad_plist = "<dict><key>CFBundleURLSchemes</key><array><string>zan</string></array><key>CFBundleURLSchemes</key><array><string>com.googleusercontent.apps.YOUR_CLIENT_ID</string></array></dict>"
   debug_assert(check_ios_plist_schemes(second_bad_plist).is_err(), "second CFBundleURLSchemes block with placeholder must fail")
 }
+
+fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64) -> SyncEv {
+  SyncEv::SyncDone(SyncDonePayload::{
+    session_epoch: epoch, sync_seq: seq, synced_at_ms,
+    remote_spaces_json: "[]", other_devices_json: "[]",
+    history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
+    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+  })
+}
+
+fn recv_run_sync(sctx : ui::WorkerCtx[SyncCmd, SyncEv], label : String) -> SyncRequest {
+  match sctx.recv() {
+    Some(SyncCmd::RunSync(req)) => req
+    _ => panic(label + ": expected RunSync command")
+  }
+}
+
+fn count_closed_run_syncs(sctx : ui::WorkerCtx[SyncCmd, SyncEv]) -> Int {
+  let mut n = 0
+  while sctx.recv() is Some(cmd) {
+    if cmd is SyncCmd::RunSync(_) { n += 1 }
+  }
+  n
+}
+
+test "sync scheduler wiring: 3s structural vs 20s browse debounce, incognito zero-trigger, and in-flight follow-up" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-1", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  let t = make_tester(state)
+
+  // Signed out: banner is Hidden, mutations never schedule sync.
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "signed out banner Hidden")
+  let _ = state.open_url("https://example.com/pre", title="Pre")
+  t.frame()
+  now.v = 30000L
+  debug_assert(!state.tick_sync_scheduler(), "signed out never dispatches")
+  debug_assert(!ctrl.scheduler.is_in_flight(), "0 sync cmds while signed out")
+
+  // Activate session at t=30000 -> initial sync completes at t=31000.
+  let ep = ctrl.activate_session("tok-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "initial sync")
+  let init_req = recv_run_sync(sctx, "initial sync")
+  now.v = 31000L
+  state.handle_sync_event(make_sync_done_ev(ep, init_req.sync_seq, now.v))
+
+  // Incognito open, navigation, select_tab, and swipe close must NEVER mark dirty or trigger sync.
+  now.v = 32000L
+  let inc = state.open_url("https://private.example.com/1", title="P1", incognito=true)
+  let inc2 = state.open_url("https://private.example.com/b", title="PB", incognito=true)
+  t.frame()
+  state.select_tab(inc.id)
+  t.frame()
+  let inc_nv = match state.browser_for(inc.id) { Some(v) => v; None => panic("inc view") }
+  t.browser_follows(inc_nv.id(), "https://private.example.com/2")
+  t.frame()
+  debug_assert(state.swipe_right(inc.id) == mobile_core::SwipeRightOutcome::GoBack, "incognito with back history goes back first")
+  debug_assert(state.swipe_right(inc2.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(inc2.id), "incognito root tab closes on swipe_right")
+  t.frame()
+  debug_assert(state.tab_by_id(inc2.id) is None, "closed incognito tab removed")
+  debug_assert(!ctrl.scheduler.has_dirty(), "incognito ops must never mark sync dirty")
+  now.v = 60000L
+  debug_assert(!state.tick_sync_scheduler(), "no sync triggered by incognito ops before 60s poll")
+
+  // Normal open_url marks 20s browse debounce; pin_url_to_space pulls deadline forward to 3s.
+  now.v = 62000L
+  let n1 = state.open_url("https://example.com/a", title="A", incognito=false)
+  t.frame()
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(82000L), "open_url sets 20s browse debounce")
+  now.v = 65000L
+  let pin_id = match state.pin_url_to_space("https://example.com/pin", "Pin", "space-1") { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(68000L), "pin_url_to_space pulls deadline forward to 3s")
+  now.v = 67999L
+  debug_assert(!state.tick_sync_scheduler(), "not due 1ms early")
+  now.v = 68000L
+  debug_assert(state.tick_sync_scheduler(), "dispatched at 3s structural deadline")
+  let req1 = recv_run_sync(sctx, "structural debounce")
+
+  // In-flight deduplication: tick during in-flight returns false; unpin_synced_pin queues dirty_while_in_flight.
+  now.v = 69000L
+  debug_assert(!state.tick_sync_scheduler(), "in-flight deduplicated")
+  let _ = match state.unpin_synced_pin(pin_id) { Ok(id) => id; Err(e) => panic(e) }
+  now.v = 70000L
+  state.handle_sync_event(make_sync_done_ev(ep, req1.sync_seq, now.v))
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(72000L), "in-flight structural unpin promoted for follow-up")
+  now.v = 72000L
+  debug_assert(state.tick_sync_scheduler(), "follow-up sync dispatched")
+  let req2 = recv_run_sync(sctx, "in-flight follow-up")
+  now.v = 73000L
+  state.handle_sync_event(make_sync_done_ev(ep, req2.sync_seq, now.v))
+
+  // Independent clean-scheduler verification for archive_tab, undo_archive, select_tab, page_at nav, and normal swipe_right.
+  let flush_clean = fn(ts : Int64) {
+    now.v = ts
+    debug_assert(state.request_sync(), "flush sync")
+    let r = recv_run_sync(sctx, "flush")
+    now.v = ts + 100L
+    state.handle_sync_event(make_sync_done_ev(ep, r.sync_seq, now.v))
+    debug_assert(!ctrl.scheduler.has_dirty(), "scheduler clean")
+  }
+  now.v = 74000L
+  debug_assert(state.archive_tab(n1.id), "archive normal tab")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(94000L), "archive_tab marks 20s browse dirty")
+  flush_clean(75000L)
+
+  now.v = 76000L
+  debug_assert(state.undo_archive(n1.id), "undo_archive")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(96000L), "undo_archive marks 20s browse dirty from clean")
+  flush_clean(77000L)
+
+  let n2 = state.open_url("https://example.com/b", title="B", incognito=false)
+  t.frame()
+  flush_clean(78000L)
+
+  now.v = 79000L
+  state.select_tab(n1.id)
+  t.frame()
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(99000L), "select_tab normal marks 20s browse dirty from clean")
+  flush_clean(80000L)
+
+  now.v = 81000L
+  let n1_nv = match state.browser_for(n1.id) { Some(v) => v; None => panic("n1 view") }
+  t.browser_follows(n1_nv.id(), "https://example.com/a-nav")
+  t.frame()
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(101000L), "page_at nav marks 20s browse dirty from clean")
+  flush_clean(82000L)
+
+  now.v = 83000L
+  debug_assert(state.swipe_right(n2.id) == mobile_core::SwipeRightOutcome::Archived(n2.id), "normal swipe_right archives")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(103000L), "normal swipe_right marks 20s browse dirty from clean")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected extra RunSync commands")
+}
+
+test "sync scheduler wiring: visibility flush, stale triggers, backoff banner (>=2), AuthExpired pause, and sign_out reset" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-2", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-2", Some("bob@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "initial sync")
+  let r0 = recv_run_sync(sctx, "initial sync")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep, r0.sync_seq, now.v))
+
+  // Background flush on dirty edit, then background pauses 60s poll.
+  now.v = 5000L
+  let _ = state.open_url("https://example.com/bg", title="BG", incognito=false)
+  t.frame()
+  now.v = 6000L
+  state.on_app_visibility_change(false)
+  let r_bg = recv_run_sync(sctx, "background flush")
+  now.v = 7000L
+  state.handle_sync_event(make_sync_done_ev(ep, r_bg.sync_seq, now.v))
+  now.v = 200000L
+  debug_assert(!state.tick_sync_scheduler(), "60s poll paused in background")
+
+  // Foreground resume > 30s triggers sync immediately.
+  state.on_app_visibility_change(true)
+  let r_fg = recv_run_sync(sctx, "foreground resume")
+  now.v = 201000L
+  state.handle_sync_event(make_sync_done_ev(ep, r_fg.sync_seq, now.v))
+
+  // Network offline suppresses scheduling; reconnect > 30s triggers sync.
+  now.v = 210000L
+  state.on_network_online_change(false)
+  debug_assert(ctrl.scheduler.next_due_ms() is None, "offline suppresses scheduling")
+  now.v = 232000L
+  state.on_network_online_change(true)
+  let r_net = recv_run_sync(sctx, "network reconnect")
+  now.v = 233000L
+  state.handle_sync_event(make_sync_done_ev(ep, r_net.sync_seq, now.v))
+
+  // Other devices opened > 15s triggers sync.
+  now.v = 249000L
+  state.on_other_devices_opened()
+  let r_od = recv_run_sync(sctx, "other devices opened")
+
+  // Failure #1 -> banner stays Hidden, backoff 30s.
+  now.v = 250000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "1st failure keeps banner Hidden")
+  now.v = 279999L
+  debug_assert(!state.tick_sync_scheduler(), "blocked during 30s backoff")
+  now.v = 280000L
+  debug_assert(state.tick_sync_scheduler(), "backoff retry #1 at +30s")
+  let r_b1 = recv_run_sync(sctx, "backoff retry #1")
+
+  // Failure #2 -> banner surfaces ConsecutiveFailures(2), backoff 120s.
+  now.v = 281000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_b1.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::ConsecutiveFailures(2), "2nd failure surfaces banner")
+  now.v = 400999L
+  debug_assert(!state.tick_sync_scheduler(), "blocked during 120s backoff")
+  now.v = 401000L
+  debug_assert(state.tick_sync_scheduler(), "backoff retry #2 at +120s")
+  let r_b2 = recv_run_sync(sctx, "backoff retry #2")
+
+  // AuthExpired -> NeedsReauth immediately, zero scheduling until re-activated.
+  now.v = 402000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_b2.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::NeedsReauth, "AuthExpired shows NeedsReauth")
+  now.v = 999999L
+  debug_assert(!state.tick_sync_scheduler(), "PausedReauth halts scheduling")
+
+  // Re-activate resets banner to Hidden, and sign_out_sync clears everything.
+  let _ = ctrl.activate_session("tok-3", Some("bob@example.com"), now_ms=now.v)
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "reauth clears NeedsReauth")
+  state.sign_out_sync()
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "sign_out hides banner")
+  debug_assert(ctrl.scheduler.next_due_ms() is None, "sign_out stops scheduling")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected extra RunSync commands")
+}
+
+test "sync scheduler wiring: concurrent manual request_sync keeps in_flight until latest seq, and closed worker clears immediate_reason and advances backoff" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-3", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-c", Some("carol@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "seq=1 dispatched")
+  debug_assert(state.request_sync(), "seq=2 manual concurrent dispatched")
+  let r1 = recv_run_sync(sctx, "seq=1")
+  let r2 = recv_run_sync(sctx, "seq=2")
+  debug_assert(r2.sync_seq > r1.sync_seq, "seq monotonic")
+
+  // seq=1 failing (or succeeding) must NOT clear in_flight or increment failures while seq=2 is still in flight.
+  now.v = 2000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("stale-1")))
+  debug_assert(ctrl.scheduler.is_in_flight(), "seq=1 failure must not clear in_flight while seq=2 is active")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 0, "seq=1 failure must not increment backoff")
+
+  // seq=2 completing clears in_flight and updates last_success_ms.
+  now.v = 3000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "seq=2 completion clears in_flight")
+  debug_assert(ctrl.scheduler.last_success_ms() == 3000L, "seq=2 recorded last_success_ms")
+
+  // Closed worker send failure clears immediate_reason, enters 30s backoff, and surfaces ConsecutiveFailures(2) on 2nd failure.
+  sw.close()
+  now.v = 20000L
+  state.on_other_devices_opened()
+  debug_assert(ctrl.scheduler.consecutive_failures() == 1, "closed worker failure #1 recorded")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(50000L), "immediate_reason cleared; 30s backoff armed")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "1st closed-worker failure stays Hidden")
+  now.v = 49999L
+  debug_assert(!state.tick_sync_scheduler(), "blocked during 30s backoff")
+  now.v = 50000L
+  debug_assert(!state.tick_sync_scheduler(), "retry #2 also fails on closed worker")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 2, "closed worker failure #2 recorded")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::ConsecutiveFailures(2), "2nd closed-worker failure surfaces banner")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(170000L), "120s backoff armed after 2nd failure")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected RunSync commands")
+}
+
+test "sync scheduler wiring: P1 success between failures resets count, P2#1 concurrent pin absorbed, and startup Loading defers OtherDevicesOpened" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-4", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-p1", Some("dave@example.com"), now_ms=now.v)
+
+  // Startup Loading defers on_other_devices_opened until LoadedState transitions to Ready, then tick dispatches once.
+  debug_assert(state.request_persisted_load(), "enter Loading")
+  now.v = 20000L
+  state.on_other_devices_opened()
+  debug_assert(!ctrl.scheduler.is_in_flight(), "deferred during Loading")
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  debug_assert(state.tick_sync_scheduler(), "dispatched once after Ready")
+  let r_od = recv_run_sync(sctx, "deferred other_devices")
+  debug_assert(!state.tick_sync_scheduler(), "only dispatched once")
+
+  // P1: seq1 fails (failures=1) -> seq2 starts at +30s -> manual seq3 starts while seq2 in-flight -> seq2 succeeds -> seq3 fails => failures=1 (Hidden, 30s backoff)!
+  now.v = 21000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("err1")))
+  debug_assert(ctrl.scheduler.consecutive_failures() == 1, "seq1 failed => 1")
+  now.v = 51000L
+  debug_assert(state.tick_sync_scheduler(), "seq2 retry")
+  let r2 = recv_run_sync(sctx, "seq2")
+  now.v = 52000L
+  let _ = match state.pin_url_to_space("https://example.com/p", "P", "sp-1") { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(state.request_sync(), "seq3 manual concurrent (covers pin edit)")
+  let r3 = recv_run_sync(sctx, "seq3")
+
+  now.v = 53000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(ctrl.scheduler.is_in_flight(), "seq2 success keeps in_flight while seq3 active")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 0, "seq2 success reset failure count")
+
+  now.v = 54000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r3.sync_seq, mobile_core::SyncFailureKind::TransportError("err3")))
+  debug_assert(ctrl.scheduler.consecutive_failures() == 1, "seq3 failure is 1st failure, not 2nd")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "stays Hidden after 1st post-success failure")
+  debug_assert(ctrl.scheduler.backoff_until_ms() == Some(84000L), "30s backoff, not 120s")
+
+  // P2#1: Retry at 84000 -> edit pin during seq4 -> manual seq5 -> both succeed -> 0 extra sync!
+  now.v = 84000L
+  debug_assert(state.tick_sync_scheduler(), "seq4 retry")
+  let r4 = recv_run_sync(sctx, "seq4")
+  now.v = 85000L
+  let _ = match state.pin_url_to_space("https://example.com/p2", "P2", "sp-1") { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(state.request_sync(), "seq5 manual absorbs dirty_while_in_flight")
+  let r5 = recv_run_sync(sctx, "seq5")
+  now.v = 86000L
+  state.handle_sync_event(make_sync_done_ev(ep, r4.sync_seq, now.v))
+  now.v = 87000L
+  state.handle_sync_event(make_sync_done_ev(ep, r5.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.has_dirty(), "absorbed dirty leaves zero extra follow-up")
+  now.v = 95000L
+  debug_assert(!state.tick_sync_scheduler(), "no extra 3rd sync scheduled")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected extra RunSync commands")
+}

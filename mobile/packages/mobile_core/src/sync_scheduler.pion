@@ -1,0 +1,436 @@
+///| Pure Sans-IO adaptive sync scheduler and zero-persistent-icon recovery banner state machine.
+///| Zero IO, zero wall-clock calls, zero UI dependencies: all time enters as explicit `now_ms : Int64`.
+
+pub let DEBOUNCE_STRUCTURAL_MS : Int64 = 3000L
+pub let DEBOUNCE_BROWSE_MS : Int64 = 20000L
+pub let PULL_FOREGROUND_STALE_MS : Int64 = 30000L
+pub let PULL_OTHER_DEVICES_STALE_MS : Int64 = 15000L
+pub let FOREGROUND_POLL_MS : Int64 = 60000L
+
+pub let BACKOFF_STEP_1_MS : Int64 = 30000L
+pub let BACKOFF_STEP_2_MS : Int64 = 120000L
+pub let BACKOFF_MAX_MS : Int64 = 600000L
+
+#derive(Eq)
+pub enum SyncDirtyKind {
+  Structural
+  Browse
+}
+
+#derive(Eq)
+pub enum SyncBannerKind {
+  Hidden
+  NeedsReauth
+  ConsecutiveFailures(Int)
+}
+
+///| User-facing recovery copy for non-hidden sync banners; empty when `Hidden`.
+pub fn SyncBannerKind::message(self : SyncBannerKind) -> String {
+  match self {
+    Hidden => ""
+    NeedsReauth => "Sign in again to resume syncing."
+    ConsecutiveFailures(_) => "Could not update right now. Tap to retry."
+  }
+}
+
+#derive(Eq)
+pub enum SyncTriggerReason {
+  StructuralDebounce
+  BrowseDebounce
+  BackgroundFlush
+  ForegroundResume
+  NetworkReconnect
+  OtherDevicesOpened
+  ForegroundPoll
+  BackoffRetry
+  Manual
+}
+
+///| Exponential backoff sequence: 30s -> 2m -> 10m (capped at 10m).
+pub fn sync_backoff_delay_ms(consecutive_failures : Int) -> Int64 {
+  if consecutive_failures <= 0 {
+    0L
+  } else if consecutive_failures == 1 {
+    BACKOFF_STEP_1_MS
+  } else if consecutive_failures == 2 {
+    BACKOFF_STEP_2_MS
+  } else {
+    BACKOFF_MAX_MS
+  }
+}
+
+fn debounce_for(kind : SyncDirtyKind) -> Int64 {
+  match kind {
+    Structural => DEBOUNCE_STRUCTURAL_MS
+    Browse => DEBOUNCE_BROWSE_MS
+  }
+}
+
+fn merge_dirty_kind(existing : Option[SyncDirtyKind], incoming : SyncDirtyKind) -> SyncDirtyKind {
+  match (existing, incoming) {
+    (Some(Structural), _) | (_, Structural) => SyncDirtyKind::Structural
+    _ => SyncDirtyKind::Browse
+  }
+}
+
+fn min_due(existing : Option[Int64], cand : Int64) -> Int64 {
+  match existing {
+    Some(cur) if cur < cand => cur
+    _ => cand
+  }
+}
+
+///| Pure Sans-IO scheduler state machine for Zan Mobile Drive sync.
+pub struct SyncScheduler {
+  priv mut signed_in : Bool
+  priv mut paused_reauth : Bool
+  priv mut online : Bool
+  priv mut foreground : Bool
+  priv mut in_flight : Bool
+  priv mut last_success_ms : Int64
+  priv mut last_poll_anchor_ms : Int64
+  priv mut dirty_kind : Option[SyncDirtyKind]
+  priv mut dirty_due_ms : Option[Int64]
+  priv mut in_flight_dirty : Option[SyncDirtyKind]
+  priv mut in_flight_dirty_due_ms : Option[Int64]
+  priv mut dirty_while_in_flight : Option[SyncDirtyKind]
+  priv mut dirty_while_in_flight_due_ms : Option[Int64]
+  priv mut immediate_reason : Option[SyncTriggerReason]
+  priv mut immediate_due_ms : Option[Int64]
+  priv mut consecutive_failures : Int
+  priv mut backoff_until_ms : Option[Int64]
+}
+
+pub fn SyncScheduler::new() -> SyncScheduler {
+  SyncScheduler::{
+    signed_in: false,
+    paused_reauth: false,
+    online: true,
+    foreground: true,
+    in_flight: false,
+    last_success_ms: 0L,
+    last_poll_anchor_ms: 0L,
+    dirty_kind: None,
+    dirty_due_ms: None,
+    in_flight_dirty: None,
+    in_flight_dirty_due_ms: None,
+    dirty_while_in_flight: None,
+    dirty_while_in_flight_due_ms: None,
+    immediate_reason: None,
+    immediate_due_ms: None,
+    consecutive_failures: 0,
+    backoff_until_ms: None,
+  }
+}
+
+pub fn SyncScheduler::is_signed_in(self : SyncScheduler) -> Bool { self.signed_in }
+pub fn SyncScheduler::is_paused_reauth(self : SyncScheduler) -> Bool { self.paused_reauth }
+pub fn SyncScheduler::is_online(self : SyncScheduler) -> Bool { self.online }
+pub fn SyncScheduler::is_foreground(self : SyncScheduler) -> Bool { self.foreground }
+pub fn SyncScheduler::is_in_flight(self : SyncScheduler) -> Bool { self.in_flight }
+pub fn SyncScheduler::last_success_ms(self : SyncScheduler) -> Int64 { self.last_success_ms }
+pub fn SyncScheduler::consecutive_failures(self : SyncScheduler) -> Int { self.consecutive_failures }
+pub fn SyncScheduler::backoff_until_ms(self : SyncScheduler) -> Option[Int64] { self.backoff_until_ms }
+pub fn SyncScheduler::has_dirty(self : SyncScheduler) -> Bool { self.dirty_kind.is_some() || self.in_flight_dirty.is_some() || self.dirty_while_in_flight.is_some() }
+
+fn SyncScheduler::can_schedule(self : SyncScheduler) -> Bool {
+  self.signed_in && !self.paused_reauth && self.online
+}
+
+fn SyncScheduler::in_backoff_cooldown(self : SyncScheduler, now_ms : Int64) -> Bool {
+  match self.backoff_until_ms {
+    Some(until) => now_ms < until
+    None => false
+  }
+}
+
+///| Recovery banner contract:
+///| - Default `Hidden` (zero persistent sync icon).
+///| - `NeedsReauth` immediately on `AuthExpired`.
+///| - `ConsecutiveFailures(n)` only when `n >= 2` (1st transient failure stays `Hidden`).
+pub fn SyncScheduler::banner_kind(self : SyncScheduler) -> SyncBannerKind {
+  if self.paused_reauth {
+    SyncBannerKind::NeedsReauth
+  } else if !self.signed_in {
+    SyncBannerKind::Hidden
+  } else if self.consecutive_failures >= 2 {
+    SyncBannerKind::ConsecutiveFailures(self.consecutive_failures)
+  } else {
+    SyncBannerKind::Hidden
+  }
+}
+
+///| Activates (or re-activates after reauth) a signed-in sync session.
+pub fn SyncScheduler::on_session_activated(self : SyncScheduler, now_ms : Int64) -> Unit {
+  self.signed_in = true
+  self.paused_reauth = false
+  self.in_flight = false
+  self.last_success_ms = 0L
+  self.last_poll_anchor_ms = now_ms
+  self.dirty_kind = None
+  self.dirty_due_ms = None
+  self.in_flight_dirty = None
+  self.in_flight_dirty_due_ms = None
+  self.dirty_while_in_flight = None
+  self.dirty_while_in_flight_due_ms = None
+  self.immediate_reason = None
+  self.immediate_due_ms = None
+  self.consecutive_failures = 0
+  self.backoff_until_ms = None
+}
+
+///| Explicit sign-out: clears all dirty flags, backoff, failure counters, in-flight state, and banner.
+pub fn SyncScheduler::sign_out(self : SyncScheduler) -> Unit {
+  self.signed_in = false
+  self.paused_reauth = false
+  self.in_flight = false
+  self.last_success_ms = 0L
+  self.last_poll_anchor_ms = 0L
+  self.dirty_kind = None
+  self.dirty_due_ms = None
+  self.in_flight_dirty = None
+  self.in_flight_dirty_due_ms = None
+  self.dirty_while_in_flight = None
+  self.dirty_while_in_flight_due_ms = None
+  self.immediate_reason = None
+  self.immediate_due_ms = None
+  self.consecutive_failures = 0
+  self.backoff_until_ms = None
+}
+
+///| Marks a local dirty mutation with adaptive debounce:
+///| - Structural (Spaces / favorites / pins / bookmarks): 3s
+///| - Browse (normal tabs / history): 20s
+///| - Tightens an existing later deadline (`min(existing, now + debounce)`), never delays an earlier one.
+///| - While in-flight, records into `dirty_while_in_flight` for follow-up scheduling on completion.
+pub fn SyncScheduler::mark_dirty(self : SyncScheduler, kind : SyncDirtyKind, now_ms : Int64) -> Unit {
+  if !self.signed_in || self.paused_reauth { return }
+  let cand_due = now_ms + debounce_for(kind)
+  if self.in_flight {
+    self.dirty_while_in_flight = Some(merge_dirty_kind(self.dirty_while_in_flight, kind))
+    self.dirty_while_in_flight_due_ms = Some(min_due(self.dirty_while_in_flight_due_ms, cand_due))
+    return
+  }
+  self.dirty_kind = Some(merge_dirty_kind(self.dirty_kind, kind))
+  self.dirty_due_ms = Some(min_due(self.dirty_due_ms, cand_due))
+}
+
+pub fn SyncScheduler::mark_structural_dirty(self : SyncScheduler, now_ms : Int64) -> Unit {
+  self.mark_dirty(SyncDirtyKind::Structural, now_ms)
+}
+
+pub fn SyncScheduler::mark_browse_dirty(self : SyncScheduler, now_ms : Int64) -> Unit {
+  self.mark_dirty(SyncDirtyKind::Browse, now_ms)
+}
+
+///| Handles foreground/background transitions:
+///| - Going to background with pending dirty changes (signed in & online & not in backoff): schedules `BackgroundFlush` immediately; pauses 60s poll while backgrounded.
+///| - Returning to foreground when stale (`last_success_ms == 0 || now - last_success_ms > 30s`) and not in backoff: schedules `ForegroundResume` immediately.
+pub fn SyncScheduler::on_visibility_change(self : SyncScheduler, visible : Bool, now_ms : Int64) -> Option[SyncTriggerReason] {
+  if visible == self.foreground { return None }
+  self.foreground = visible
+  if !visible {
+    self.immediate_reason = None
+    self.immediate_due_ms = None
+    if self.can_schedule() && !self.in_flight && self.dirty_kind.is_some() && !self.in_backoff_cooldown(now_ms) {
+      self.immediate_reason = Some(SyncTriggerReason::BackgroundFlush)
+      self.immediate_due_ms = Some(now_ms)
+      return Some(SyncTriggerReason::BackgroundFlush)
+    }
+    return None
+  }
+  if self.last_poll_anchor_ms == 0L {
+    self.last_poll_anchor_ms = now_ms
+  }
+  if self.can_schedule() && !self.in_flight && !self.in_backoff_cooldown(now_ms) {
+    if self.last_success_ms == 0L || now_ms - self.last_success_ms > PULL_FOREGROUND_STALE_MS {
+      self.immediate_reason = Some(SyncTriggerReason::ForegroundResume)
+      self.immediate_due_ms = Some(now_ms)
+      return Some(SyncTriggerReason::ForegroundResume)
+    }
+  }
+  None
+}
+
+///| Handles network connectivity transitions:
+///| - Offline: stops scheduling immediately (`next_due_ms() == None`), preserving pending dirty flags.
+///| - Online: when stale (`last_success_ms == 0 || now - last_success_ms > 30s`) and not in backoff, schedules `NetworkReconnect` immediately.
+pub fn SyncScheduler::on_online_change(self : SyncScheduler, online : Bool, now_ms : Int64) -> Option[SyncTriggerReason] {
+  if online == self.online { return None }
+  self.online = online
+  if !online {
+    self.immediate_reason = None
+    self.immediate_due_ms = None
+    return None
+  }
+  if self.can_schedule() && !self.in_flight && !self.in_backoff_cooldown(now_ms) {
+    if self.last_success_ms == 0L || now_ms - self.last_success_ms > PULL_FOREGROUND_STALE_MS {
+      self.immediate_reason = Some(SyncTriggerReason::NetworkReconnect)
+      self.immediate_due_ms = Some(now_ms)
+      return Some(SyncTriggerReason::NetworkReconnect)
+    }
+  }
+  None
+}
+
+///| Handles opening the "Other Devices" view:
+///| - When signed in, online, not in-flight, not in backoff, and stale (`last_success_ms == 0 || now - last_success_ms > 15s`), schedules `OtherDevicesOpened` immediately.
+pub fn SyncScheduler::on_other_devices_opened(self : SyncScheduler, now_ms : Int64) -> Option[SyncTriggerReason] {
+  if self.can_schedule() && !self.in_flight && !self.in_backoff_cooldown(now_ms) {
+    if self.last_success_ms == 0L || now_ms - self.last_success_ms > PULL_OTHER_DEVICES_STALE_MS {
+      self.immediate_reason = Some(SyncTriggerReason::OtherDevicesOpened)
+      self.immediate_due_ms = Some(now_ms)
+      return Some(SyncTriggerReason::OtherDevicesOpened)
+    }
+  }
+  None
+}
+
+///| Records that a sync request has been dispatched to the worker.
+///| Merges both pending `dirty_*` and any `dirty_while_in_flight*` into `in_flight_dirty*`
+///| because the newly dispatched snapshot already covers edits made before dispatch.
+pub fn SyncScheduler::on_sync_started(self : SyncScheduler, _now_ms : Int64) -> Unit {
+  if !self.signed_in || self.paused_reauth { return }
+  if self.dirty_kind is Some(kind) {
+    self.in_flight_dirty = Some(merge_dirty_kind(self.in_flight_dirty, kind))
+    if self.dirty_due_ms is Some(due) {
+      self.in_flight_dirty_due_ms = Some(min_due(self.in_flight_dirty_due_ms, due))
+    }
+  }
+  if self.dirty_while_in_flight is Some(kind) {
+    self.in_flight_dirty = Some(merge_dirty_kind(self.in_flight_dirty, kind))
+    if self.dirty_while_in_flight_due_ms is Some(due) {
+      self.in_flight_dirty_due_ms = Some(min_due(self.in_flight_dirty_due_ms, due))
+    }
+  }
+  self.in_flight = true
+  self.dirty_kind = None
+  self.dirty_due_ms = None
+  self.dirty_while_in_flight = None
+  self.dirty_while_in_flight_due_ms = None
+  self.immediate_reason = None
+  self.immediate_due_ms = None
+}
+
+fn SyncScheduler::promote_in_flight_dirty(self : SyncScheduler) -> Unit {
+  if self.dirty_while_in_flight is Some(kind) {
+    self.dirty_kind = Some(merge_dirty_kind(self.dirty_kind, kind))
+    if self.dirty_while_in_flight_due_ms is Some(due) {
+      self.dirty_due_ms = Some(min_due(self.dirty_due_ms, due))
+    }
+    self.dirty_while_in_flight = None
+    self.dirty_while_in_flight_due_ms = None
+  }
+}
+
+///| Records a successful sync completion: always resets failure count & backoff and updates `last_success_ms`;
+///| when `keep_in_flight == false` (latest dispatched seq settled), also clears `in_flight` / `in_flight_dirty*`,
+///| promotes any edits made while in-flight, and schedules an immediate `BackgroundFlush` if backgrounded with dirty edits.
+pub fn SyncScheduler::on_sync_success(self : SyncScheduler, now_ms : Int64, keep_in_flight~ : Bool = false) -> Unit {
+  if !self.signed_in || self.paused_reauth { return }
+  self.consecutive_failures = 0
+  self.backoff_until_ms = None
+  self.last_success_ms = now_ms
+  self.last_poll_anchor_ms = now_ms
+  if keep_in_flight { return }
+  self.in_flight = false
+  self.in_flight_dirty = None
+  self.in_flight_dirty_due_ms = None
+  self.promote_in_flight_dirty()
+  if !self.foreground && self.can_schedule() && self.dirty_kind.is_some() && !self.in_backoff_cooldown(now_ms) {
+    self.immediate_reason = Some(SyncTriggerReason::BackgroundFlush)
+    self.immediate_due_ms = Some(now_ms)
+  }
+}
+
+///| Records a sync failure.
+///| - `auth_expired = true`: pauses automatic scheduling immediately (`NeedsReauth`) until `on_session_activated`.
+///| - `auth_expired = false`: increments `consecutive_failures`, clears stale immediate intent, restores `in_flight_dirty`, and applies 30s -> 120s -> 600s backoff.
+pub fn SyncScheduler::on_sync_failure(self : SyncScheduler, now_ms : Int64, auth_expired~ : Bool = false) -> Unit {
+  if !self.signed_in || self.paused_reauth { return }
+  if auth_expired {
+    self.on_auth_expired()
+    return
+  }
+  self.in_flight = false
+  self.immediate_reason = None
+  self.immediate_due_ms = None
+  self.consecutive_failures += 1
+  self.backoff_until_ms = Some(now_ms + sync_backoff_delay_ms(self.consecutive_failures))
+  if self.in_flight_dirty is Some(kind) {
+    self.dirty_kind = Some(merge_dirty_kind(self.dirty_kind, kind))
+    if self.in_flight_dirty_due_ms is Some(due) {
+      self.dirty_due_ms = Some(min_due(self.dirty_due_ms, due))
+    }
+    self.in_flight_dirty = None
+    self.in_flight_dirty_due_ms = None
+  }
+  self.promote_in_flight_dirty()
+}
+
+///| Immediately enters `PausedReauth` and halts all automatic scheduling until `on_session_activated`.
+pub fn SyncScheduler::on_auth_expired(self : SyncScheduler) -> Unit {
+  if !self.signed_in { return }
+  self.paused_reauth = true
+  self.in_flight = false
+  self.immediate_reason = None
+  self.immediate_due_ms = None
+  self.backoff_until_ms = None
+  self.in_flight_dirty = None
+  self.in_flight_dirty_due_ms = None
+  self.dirty_while_in_flight = None
+  self.dirty_while_in_flight_due_ms = None
+}
+
+fn SyncScheduler::next_due_entry(self : SyncScheduler) -> Option[(Int64, SyncTriggerReason)] {
+  if !self.can_schedule() || self.in_flight { return None }
+  if self.backoff_until_ms is Some(b) {
+    if (self.immediate_reason, self.immediate_due_ms) is (Some(r), Some(t)) {
+      let due = if t > b { t } else { b }
+      return Some((due, r))
+    }
+    if self.foreground || self.dirty_kind.is_some() {
+      return Some((b, SyncTriggerReason::BackoffRetry))
+    }
+    return None
+  }
+  let mut best : Option[(Int64, SyncTriggerReason)] = None
+  if (self.immediate_reason, self.immediate_due_ms) is (Some(r), Some(t)) {
+    best = Some((t, r))
+  }
+  if (self.dirty_kind, self.dirty_due_ms) is (Some(k), Some(t)) {
+    let r = match k {
+      Structural => SyncTriggerReason::StructuralDebounce
+      Browse => SyncTriggerReason::BrowseDebounce
+    }
+    match best {
+      Some((bt, _)) if bt <= t => ()
+      _ => best = Some((t, r))
+    }
+  }
+  if self.foreground {
+    let anchor = if self.last_success_ms > self.last_poll_anchor_ms { self.last_success_ms } else { self.last_poll_anchor_ms }
+    let poll_t = anchor + FOREGROUND_POLL_MS
+    match best {
+      Some((bt, _)) if bt <= poll_t => ()
+      _ => best = Some((poll_t, SyncTriggerReason::ForegroundPoll))
+    }
+  }
+  best
+}
+
+///| Returns the next timestamp at which an automatic sync should be triggered, or `None` when idle/blocked.
+pub fn SyncScheduler::next_due_ms(self : SyncScheduler) -> Option[Int64] {
+  match self.next_due_entry() {
+    Some((t, _)) => Some(t)
+    None => None
+  }
+}
+
+///| Returns `Some(reason)` if an automatic sync is due at `now_ms`, otherwise `None`.
+pub fn SyncScheduler::poll_due(self : SyncScheduler, now_ms : Int64) -> Option[SyncTriggerReason] {
+  match self.next_due_entry() {
+    Some((t, r)) if now_ms >= t => Some(r)
+    _ => None
+  }
+}

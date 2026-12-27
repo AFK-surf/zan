@@ -230,12 +230,14 @@ fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_s
 pub struct MobileAuthSyncController {
   pub oauth : mobile_core::MobileOAuthMachine
   pub store : mobile_core::MobileSyncStore
+  pub scheduler : mobile_core::SyncScheduler
   pub platform : mobile_core::Platform
   pub api_base : String
   pub upload_base : String
   pub epoch_atom : AtomicInt
   priv mut session_epoch : Int
   priv mut next_sync_seq : Int
+  priv mut latest_dispatched_seq : Int
   priv mut last_event_seq : Int
   priv mut access_token : Option[String]
   priv mut persistent_account_key : Option[String]
@@ -249,8 +251,9 @@ pub fn MobileAuthSyncController::new(config : mobile_core::MobileAuthConfig, dev
   MobileAuthSyncController::{
     oauth: mobile_core::MobileOAuthMachine::new(config),
     store: mobile_core::MobileSyncStore::signed_out(device_id=device_id),
+    scheduler: mobile_core::SyncScheduler::new(),
     platform, api_base, upload_base,
-    epoch_atom: AtomicInt::new(0), session_epoch: 0, next_sync_seq: 1, last_event_seq: 0,
+    epoch_atom: AtomicInt::new(0), session_epoch: 0, next_sync_seq: 1, latest_dispatched_seq: 0, last_event_seq: 0,
     access_token: None, persistent_account_key: None, history_cursors: Map::new(),
     last_history_count: 0, ios_web_auth: None, sync_worker: None,
   }
@@ -272,13 +275,14 @@ pub fn MobileAuthSyncController::pins_file_key(self : MobileAuthSyncController) 
 
 fn MobileAuthSyncController::advance_epoch(self : MobileAuthSyncController) -> Int {
   self.session_epoch += 1
+  self.latest_dispatched_seq = 0
   self.epoch_atom.store(self.session_epoch)
   self.session_epoch
 }
 
 ///| Unconditionally advances `session_epoch`, resets remote views & cursors, preserves `local_pending_pins`
 ///| only on same-account reauth, and binds `persistent_account_key` only for real stable account IDs.
-pub fn MobileAuthSyncController::activate_session(self : MobileAuthSyncController, access_token : String, account_key : Option[String]) -> Int {
+pub fn MobileAuthSyncController::activate_session(self : MobileAuthSyncController, access_token : String, account_key : Option[String], now_ms~ : Int64 = 0L) -> Int {
   let clean_tok = zan_sync_core::trim_ws(access_token)
   let next_acc = match account_key {
     Some(k) if zan_sync_core::trim_ws(k) != "" => Some(zan_sync_core::ascii_lower(zan_sync_core::trim_ws(k)))
@@ -294,6 +298,11 @@ pub fn MobileAuthSyncController::activate_session(self : MobileAuthSyncControlle
   self.access_token = if clean_tok == "" { None } else { Some(clean_tok) }
   self.persistent_account_key = next_acc
   self.store.ui_state = if self.access_token.is_some() { mobile_core::SyncUiState::Syncing } else { mobile_core::SyncUiState::SignedOut }
+  if self.access_token.is_some() {
+    self.scheduler.on_session_activated(now_ms)
+  } else {
+    self.scheduler.sign_out()
+  }
   ep
 }
 
@@ -330,9 +339,9 @@ pub fn MobileAuthSyncController::poll_ios_web_auth(self : MobileAuthSyncControll
 
 pub fn MobileAuthSyncController::begin_android_sign_in(self : MobileAuthSyncController, now_ms : Int64) -> Result[Int, String] { self.oauth.start_android_play_auth(now_ms) }
 
-pub fn MobileAuthSyncController::complete_android_play_result(self : MobileAuthSyncController, rid : Int, play_result : mobile_core::AndroidPlayResult, account_key~ : Option[String] = None, host_error~ : String = "") -> mobile_core::AuthCallbackDecision {
+pub fn MobileAuthSyncController::complete_android_play_result(self : MobileAuthSyncController, rid : Int, play_result : mobile_core::AndroidPlayResult, account_key~ : Option[String] = None, host_error~ : String = "", now_ms~ : Int64 = 0L) -> mobile_core::AuthCallbackDecision {
   let dec = self.oauth.handle_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid), callback_url: "", host_error, play_result: Some(play_result) })
-  if dec is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, tok) { let _ = self.activate_session(tok, account_key) }
+  if dec is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, tok) { let _ = self.activate_session(tok, account_key, now_ms=now_ms) }
   dec
 }
 
@@ -349,8 +358,11 @@ pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, n
   self.store.ui_state = mobile_core::SyncUiState::Syncing
   if !w.send(SyncCmd::RunSync(req)) {
     self.store.ui_state = mobile_core::SyncUiState::from_failure(mobile_core::SyncFailureKind::TransportError("sync_worker_closed"))
+    self.scheduler.on_sync_failure(now_ms, auth_expired=false)
     return false
   }
+  self.latest_dispatched_seq = req.sync_seq
+  self.scheduler.on_sync_started(now_ms)
   true
 }
 
@@ -361,7 +373,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
     TokenExchanged(epoch, rid, body_res) => {
       if epoch != self.session_epoch || self.oauth.phase != mobile_core::MobileAuthPhase::ExchangingCode(rid) { return SyncApplyOutcome::Ignored }
       match self.oauth.finish_token_exchange(rid, body_res, now_ms) {
-        Ok(tokens) => { let _ = self.activate_session(tokens.access_token, tokens.account_email); SyncApplyOutcome::SessionActivated }
+        Ok(tokens) => { let _ = self.activate_session(tokens.access_token, tokens.account_email, now_ms=now_ms); SyncApplyOutcome::SessionActivated }
         Err(ui_err) => { self.store.ui_state = ui_err; SyncApplyOutcome::ErrorUpdated }
       }
     }
@@ -373,6 +385,9 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
           if p.sync_seq <= self.store.last_sync_seq() { return SyncApplyOutcome::Ignored }
           self.last_event_seq = p.sync_seq
           self.store.ui_state = mobile_core::SyncUiState::Error(e)
+          if self.latest_dispatched_seq == 0 || p.sync_seq == self.latest_dispatched_seq {
+            self.scheduler.on_sync_failure(now_ms, auth_expired=false)
+          }
           return SyncApplyOutcome::ErrorUpdated
         }
       }
@@ -384,6 +399,8 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
       self.last_event_seq = p.sync_seq
       self.history_cursors = n_cur
       self.last_history_count = self.store.view.recent_history.length()
+      let keep_in_flight = self.latest_dispatched_seq > 0 && p.sync_seq != self.latest_dispatched_seq
+      self.scheduler.on_sync_success(now_ms, keep_in_flight=keep_in_flight)
       SyncApplyOutcome::SnapshotSynced
     }
     SyncFailed(epoch, sync_seq, kind) => {
@@ -396,9 +413,13 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
         self.access_token = None
         self.oauth.phase = mobile_core::MobileAuthPhase::PausedReauth
         self.store.ui_state = mobile_core::SyncUiState::PausedReauth
+        self.scheduler.on_auth_expired()
         return SyncApplyOutcome::AuthExpired
       }
       self.store.ui_state = mobile_core::SyncUiState::from_failure(kind)
+      if self.latest_dispatched_seq == 0 || sync_seq == self.latest_dispatched_seq {
+        self.scheduler.on_sync_failure(now_ms, auth_expired=false)
+      }
       SyncApplyOutcome::ErrorUpdated
     }
   }
@@ -414,6 +435,7 @@ pub fn MobileAuthSyncController::sign_out(self : MobileAuthSyncController) -> Op
   let ep = self.advance_epoch()
   self.oauth.sign_out()
   self.store.sign_out()
+  self.scheduler.sign_out()
   self.access_token = None
   self.persistent_account_key = None
   self.history_cursors.clear()
