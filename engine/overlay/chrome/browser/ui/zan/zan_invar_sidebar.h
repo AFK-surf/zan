@@ -715,7 +715,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         const base::DictValue& params,
                         int32_t reply_surface_id,
                         uint64_t req_id);
-  base::ListValue BuildOtherWindowsList() const;
   void HandleDetachTabToNewWindow(TabStripModel* model,
                                   const base::DictValue& params,
                                   int32_t reply_surface_id,
@@ -760,8 +759,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
       bool suppress_animation);
   void CollectOtherWindowsForDrag(const gfx::Point& cursor,
                                   WebViewDragZoneInput& input);
-  void NotifyOtherSidebarsWindowListChanged(Profile* profile,
-                                            bool exclude_self = true);
   zan::TabBatchView BuildTabBatchView(TabStripModel* model) const;
   // The Space the sidebar shows (zan_effective_space_id); `profile_spaces`,
   // when given, takes the Spaces of the active Profile.

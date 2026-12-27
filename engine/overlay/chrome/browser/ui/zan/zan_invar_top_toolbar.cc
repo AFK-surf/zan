@@ -82,7 +82,6 @@ base::DictValue ToolbarSnapshot(const base::DictValue& src) {
   }
   const bool placeholder = src.FindBool("activeIsPlaceholder").value_or(false);
   const GURL url(placeholder ? std::string() : Field(src, "activeUrl"));
-  out.Set("isPlaceholder", placeholder);
   out.Set("url", url.spec());
   std::string host = url.GetHost();
   if (url.has_port())
@@ -159,7 +158,6 @@ void ApplyFrameTheme(base::DictValue& snapshot, const FrameThemeSpec& theme) {
   snapshot.Set("isPaper", theme.paper);
   snapshot.Set("paperNoise", theme.paper || theme.HasCustomGrain());
   snapshot.Set("translucent", theme.IsTranslucent());
-  snapshot.Set("frameAlpha", theme.alpha);
   snapshot.Set("frameBg", theme.HasGradient() ? "" : hex(theme.solid_argb));
   snapshot.Remove("accentHex");
 }

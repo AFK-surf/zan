@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Production C++20 host test of Tab Tear-off RPCs (`detachTabToNewWindow`,
-`moveTabToWindow`), `BuildOtherWindowsList`, and lifecycle refresh.
+`moveTabToWindow`) and lifecycle safety.
 
 Extracts and compiles the real production `ZanTabBatchStripWatch`,
-`ZanSnapshotBatchGuard`, `BuildOtherWindowsList`, `HandleDetachTabToNewWindow`,
-`HandleMoveTabToWindow`, `NotifyOtherSidebarsWindowListChanged`, and dispatch
+`ZanSnapshotBatchGuard`, `HandleDetachTabToNewWindow`,
+`HandleMoveTabToWindow`, and dispatch
 from `zan_invar_sidebar.cc` under -Wall -Wextra -Werror -Wunsafe-buffer-usage
 (and ASan/UBSan on macOS/Linux).
 Evidence tier: Mock host (production sidebar methods; no Chromium).
@@ -371,13 +371,11 @@ class ZanInvarSidebar {
       : browser_(b), window_id_(std::move(wid)) {
     if (browser_) {
       LiveSidebarsByHost()[browser_] = this;
-      NotifyOtherSidebarsWindowListChanged(browser_->GetProfile(), true);
     }
   }
   ~ZanInvarSidebar() {
     if (browser_) {
       LiveSidebarsByHost().erase(browser_);
-      NotifyOtherSidebarsWindowListChanged(nullptr, true);
     }
   }
 
@@ -432,7 +430,6 @@ class ZanInvarSidebar {
                         int tab_id,
                         const std::string& space_id);
   bool TakeHandedPlacement(const std::string& profile_id, int tab_id);
-  base::ListValue BuildOtherWindowsList() const;
   void HandleDetachTabToNewWindow(TabStripModel* model,
                                   const base::DictValue& params,
                                   int32_t reply_surface_id,
@@ -445,8 +442,6 @@ class ZanInvarSidebar {
                           BrowserWindowCreateParams* create_params) const {
     create_params->placed_at_x = params.FindInt("dropX").value_or(-1);
   }
-  void NotifyOtherSidebarsWindowListChanged(Profile* profile,
-                                            bool exclude_self = true);
 
   void Dispatch(TabStripModel* model,
                 const std::string& method,
@@ -541,82 +536,12 @@ void ResetGlobals() {
 }
 
 int main() {
-  // 1. BuildOtherWindowsList: activation order, Profile/OTR isolation, closing,
-  //    placeholder title fallback, and ZanWindowGroup member resolution.
-  {
-    ResetGlobals();
-    Profile p1{"Default", false, false, true};
-    Profile p2{"Profile 2", false, false, true};
-    Profile p_otr{"Default", true, false, true};
-
-    MockWindow w1(&p1, "w1");
-    w1.AddTab(1, u"Tab 1");
-    MockWindow w2(&p1, "w2");
-    w2.AddTab(2, u"Work Docs");
-    w2.AddTab(3, u"Placeholder", /*placeholder=*/true);
-    MockWindow w3(&p1, "w3");
-    w3.AddTab(4, u"", /*placeholder=*/true);  // 0 real tabs -> "Zan Window"
-    MockWindow w_closing(&p1, "w-closing");
-    w_closing.browser->closing = true;
-    w_closing.AddTab(5, u"Closing");
-    MockWindow w_p2(&p2, "w-p2");
-    w_p2.AddTab(6, u"Other Profile");
-    MockWindow w_otr(&p_otr, "w-otr");
-    w_otr.AddTab(7, u"Incognito");
-    MockWindow w_otr2(&p_otr, "w-otr2");
-    w_otr2.AddTab(8, u"Incognito 2");
-
-    // Host w_group has host profile p2, with surviving member for p1!
-    MockWindow w_group(&p2, "w-group");
-    w_group.AddTab(9, u"P2 Host Tab");
-    TabStripModel member_model;
-    auto mwc = std::make_unique<content::WebContents>();
-    mwc->id = 10;
-    mwc->title = u"P1 Member Tab";
-    member_model.tabs.push_back(TabStripModel::Entry{std::move(mwc), false, ""});
-    BrowserWindowInterface member_browser;
-    member_browser.profile = &p1;
-    member_browser.model = &member_model;
-    member_browser.is_member = true;
-    GlobalBrowserCollection::GetInstance()->browsers.push_back(&member_browser);
-    zan::ZanWindowGroup grp;
-    grp.host_ = w_group.browser.get();
-    grp.active_profile_ = &p2;
-    grp.members_[&p1] = &member_browser;
-    zan::ZanWindowGroupManager::GetInstance()->groups[w_group.browser.get()] = &grp;
-
-    base::ListValue list = w1.sidebar->BuildOtherWindowsList();
-    Check(list.size() == 3, "w1 sees w2, w3, and w-group (member p1)");
-    Check(*list[0].GetIfDict()->FindString("windowId") == "w2" &&
-              *list[0].GetIfDict()->FindString("title") == "Work Docs" &&
-              *list[0].GetIfDict()->FindInt("tabCount") == 1,
-          "w2 entry has real title and real tab count");
-    Check(*list[1].GetIfDict()->FindString("windowId") == "w3" &&
-              *list[1].GetIfDict()->FindString("title") == "Zan Window" &&
-              *list[1].GetIfDict()->FindInt("tabCount") == 0,
-          "w3 placeholder-only falls back to 'Zan Window' with tabCount 0");
-    Check(*list[2].GetIfDict()->FindString("windowId") == "w-group" &&
-              *list[2].GetIfDict()->FindString("title") == "P1 Member Tab" &&
-              *list[2].GetIfDict()->FindInt("tabCount") == 1,
-          "w-group exposes p1 member title and tabCount");
-
-    // OTR window only sees same OTR Profile* window.
-    base::ListValue otr_list = w_otr.sidebar->BuildOtherWindowsList();
-    Check(otr_list.size() == 1 &&
-              *otr_list[0].GetIfDict()->FindString("windowId") == "w-otr2",
-          "OTR window only sees sibling OTR window");
-  }
-
-  // 2. detachTabToNewWindow: only_tab, creation blocked/failed, partial split
+  // 1. detachTabToNewWindow: only_tab, creation blocked/failed, partial split
   //    pre-break, full split preserved, placement handoff normalization.
   {
     ResetGlobals();
     Profile p1{"Default", false, false, true};
     MockWindow w1(&p1, "w1");
-    MockWindow w_other(&p1, "w-other");
-    w_other.AddTab(99, u"Other");
-    base::SequencedTaskRunner::GetCurrentDefault()->Drain();
-    w_other.sidebar->coalesced_schedules = 0;
 
     w1.AddTab(10, u"A", false, true, "sp-1", "s2", "folder-1", "ess-1");
     w1.AddTab(20, u"B", false, true, "sp-1", "s2", "folder-1", "");
@@ -715,9 +640,6 @@ int main() {
           "handoff preserves space_id and clears folder_id");
     Check(!w1.sidebar->tab_placements_by_profile_["Default"].contains(10),
           "source placement erased for moved tab 10");
-    base::SequencedTaskRunner::GetCurrentDefault()->Drain();
-    Check(w_other.sidebar->coalesced_schedules >= 1,
-          "other same-profile sidebar notified of new window");
 
     // Full split pair detached together (no RemoveSplit).
     w1.AddTab(40, u"D", false, false, "sp-2", "s1", "", "");
@@ -777,11 +699,8 @@ int main() {
     zan::ZanWindowGroupManager::GetInstance()->groups[dst_host.browser.get()] =
         &grp;
 
-    // P1-2: member closing / delete_scheduled -> filtered from otherWindows and
-    // rejected by moveTabToWindow!
+    // P1-2: member closing / delete_scheduled -> rejected by moveTabToWindow!
     p1_member.closing = true;
-    Check(src.sidebar->BuildOtherWindowsList().empty(),
-          "P1-2: closing Route D member filtered from otherWindows");
     base::DictValue move_req;
     move_req.Set("id", 100);
     move_req.Set("targetWindowId", "w-dst");
@@ -792,8 +711,6 @@ int main() {
           "P1-2: closing member rejected by moveTabToWindow");
     p1_member.closing = false;
     p1_member.delete_scheduled = true;
-    Check(src.sidebar->BuildOtherWindowsList().empty(),
-          "P1-2: delete_scheduled Route D member filtered from otherWindows");
     src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_req);
     Check(!src.sidebar->last_ok &&
               *src.sidebar->last_val.GetIfDict()->FindString("reason") ==
@@ -884,33 +801,12 @@ int main() {
           "source strip allowed to move last real tab");
   }
 
-  // 4. Lifecycle notification safety & re-entrant destruction under ASan/UBSan.
+  // 3. Re-entrant destruction under ASan/UBSan.
   {
     ResetGlobals();
     Profile p1{"Default", false, false, true};
     MockWindow w1(&p1, "w1");
     MockWindow w2(&p1, "w2");
-    base::SequencedTaskRunner::GetCurrentDefault()->Drain();
-    w1.sidebar->coalesced_schedules = 0;
-
-    // Destroy w3 -> queues notification for w1, does NOT re-enter w3.
-    {
-      MockWindow w3(&p1, "w3");
-    }
-    base::SequencedTaskRunner::GetCurrentDefault()->Drain();
-    Check(w1.sidebar->coalesced_schedules >= 1,
-          "ctor/dtor of w3 notifies surviving same-profile sidebar w1");
-
-    // P2-1: shutdown suppresses broadcast tasks.
-    w1.sidebar->coalesced_schedules = 0;
-    g_mock_browser_process.shutting_down = true;
-    {
-      MockWindow w4(&p1, "w4");
-    }
-    base::SequencedTaskRunner::GetCurrentDefault()->Drain();
-    Check(w1.sidebar->coalesced_schedules == 0,
-          "P2-1: IsShuttingDown suppresses window-list broadcast");
-    g_mock_browser_process.shutting_down = false;
 
     // P1-1: re-entrant destruction of source sidebar inside CreateBrowserWindow
     // closes the newly created 0-tab zombie window cleanly under ASan/UBSan.

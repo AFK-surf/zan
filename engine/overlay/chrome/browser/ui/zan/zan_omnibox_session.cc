@@ -256,9 +256,6 @@ base::ListValue ZanOmniboxSession::SerializeCurrentResult() const {
     item.Set("url", url_spec);
     item.Set("subtitle", std::move(subtitle));
     item.Set("fillIntoEdit", base::UTF16ToUTF8(match.fill_into_edit));
-    item.Set("inlineAutocompletion",
-             base::UTF16ToUTF8(match.inline_autocompletion));
-    item.Set("allowedToBeDefaultMatch", match.allowed_to_be_default_match);
     item.Set("relevance", match.relevance);
     out.Append(std::move(item));
   }
@@ -313,8 +310,6 @@ base::ListValue ZanOmniboxSession::SerializeTopSiteRows(
     item.Set("url", row.url);
     item.Set("subtitle", row.subtitle);
     item.Set("fillIntoEdit", row.url);
-    item.Set("inlineAutocompletion", "");
-    item.Set("allowedToBeDefaultMatch", false);
     item.Set("relevance", relevance);
     relevance -= 10;
     out.Append(std::move(item));

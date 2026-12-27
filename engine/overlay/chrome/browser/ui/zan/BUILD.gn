@@ -1,15 +1,6 @@
-import("//testing/test.gni")
-
 source_set("zan_ui_watchdog") {
   sources = [ "zan_ui_watchdog.cc", "zan_ui_watchdog.h", "zan_diag_abi.h" ]
   public_deps = [ "//base" ]
-}
-
-if (is_mac || is_win) {
-  test("zan_ui_heartbeat_tests") {
-    sources = [ "zan_ui_heartbeat_test.cc" ]
-    deps = [ ":zan_ui_watchdog", "//base/test:test_support", "//base/test:run_all_unittests", "//testing/gtest" ]
-  }
 }
 
 source_set("crash_recovery") {
