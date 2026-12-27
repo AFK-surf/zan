@@ -1,11 +1,269 @@
 #include <cassert>
 #include <cstdio>
+#include <algorithm>
+#include <string_view>
 
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_resize_policy.h"
+#include "chrome/browser/ui/zan/zan_window_min_size_policy.h"
 
-int main() {
+namespace {
+
+using namespace zan;
+
+const char* MotionStateName(RailInPlaceMotionState s) {
+  switch (s) {
+    case RailInPlaceMotionState::kIdle:
+      return "idle";
+    case RailInPlaceMotionState::kPinningPending:
+      return "pinning_pending";
+    case RailInPlaceMotionState::kUnpinningPending:
+      return "unpinning_pending";
+    case RailInPlaceMotionState::kCollapsingToRail:
+      return "collapsing_to_rail";
+  }
+  return "idle";
+}
+
+const char* TimerActionName(RailMotionTimerAction a) {
+  switch (a) {
+    case RailMotionTimerAction::kNone:
+      return "none";
+    case RailMotionTimerAction::kStart:
+      return "start";
+    case RailMotionTimerAction::kStop:
+      return "stop";
+  }
+  return "none";
+}
+
+
+// Replay the policy at snapshot boundaries. The host can publish a new intent
+// before the surface is resized, so keep the last committed geometry separate.
+struct Sequence {
+  bool right = false;
+  bool split = false;
+  int window = 1280;
+  int exclusion = 0;
+
+  bool collapsed = true;
+  bool hover = false;
+  bool collapsed_rail_active = false;
+  bool flyout_layout_active = false;
+  RailInPlaceMotionState motion = RailInPlaceMotionState::kIdle;
+  int region = 0;
+  int shadow = 0;
+  int gap = 0;
+  int inset = 0;
+  int card = 0;
+  SidebarShellLayout surface{};
+
+  static constexpr int kPreferred = 240;
+  static constexpr int kHandle = 5;
+  static constexpr int kHeight = 780;
+
+  void Begin(const char* name) {
+    std::printf("    {\"name\":\"%s\",\"windowWidth\":%d,\"toolbarExclusion\":%d,"
+                "\"split\":%s,\"steps\":[\n", name, window, exclusion,
+                split ? "true" : "false");
+    Snapshot(collapsed ? "rest_rail" : "pinned_rest", {});
+  }
+
+  void Snapshot(const char* step, RailMotionTimerDecision timer,
+                bool before_layout = false) {
+    const int resting_gap = ComputeDockedSidebarClaimedGapDip(
+        true, false, true, split, false, false);
+    // Integer device scale: GetVerticalTabStripContentOverlap() == 0.
+    const bool rail = collapsed && !hover;
+    const bool moving = motion != RailInPlaceMotionState::kIdle;
+    const int handle = ComputeRailInPlaceHandleWidthDip(
+        true, rail, moving, 0, kHandle, resting_gap);
+    if (!before_layout) {
+      const int budget = SidebarWidthBudget(
+          window, WindowContentMinimumWidth(split, 200, 500),
+          TopToolbarMinimumWidth(true), exclusion);
+      const int allocated = std::clamp(budget, kZanSidebarUncollapsedMinWidthDip,
+                                       kPreferred);
+      const bool settled = IsRailInPlaceExpandedSettled(
+          true, !collapsed, false, motion);
+      gap = ComputeDockedSidebarClaimedGapDip(
+          true, false, IsDockedGapEligibleForLayout(settled, hover, false),
+          split, false, false);
+
+      region = ComputeRailInPlaceRegionWidthDip(
+          true, 0, kCollapsedIconRailWidthDip, allocated + resting_gap,
+          collapsed, hover, motion);
+      const auto next_surface = ComputeRailInPlaceShellLayout(
+          true, right, region, kHeight, handle, false, {});
+      // Each changed setter pushes a snapshot synchronously. Preserve the
+      // previous shell bounds through all four setters, just like 0004.
+      auto publish = [&](const char* name) {
+        if (surface.w) {
+          Snapshot(name, timer, true);
+          timer = {};
+          std::printf(",\n");
+        }
+      };
+      const int next_shadow = ComputeRailInPlaceShadowRoomDip(true, hover, motion);
+      if (shadow != next_shadow) {
+        shadow = next_shadow;
+        if (motion == RailInPlaceMotionState::kPinningPending)
+          publish("pin_shadow");
+        else if (motion == RailInPlaceMotionState::kUnpinningPending)
+          publish("unpin_pre_layout");
+        else
+          publish("shadow_changed");
+      }
+      if (collapsed_rail_active != rail) {
+        collapsed_rail_active = rail;
+        publish(!collapsed ? "pin_pre_layout" : "rail_changed");
+      }
+      if (flyout_layout_active != hover) {
+        flyout_layout_active = hover;
+        publish("flyout_changed");
+      }
+      if (!rail || moving) {
+        const int next_card = std::max(1, next_surface.w - shadow);
+        if (next_card != card) {
+          card = next_card;
+          publish("expanded_width");
+        }
+      }
+      surface = next_surface;
+      // Layout inset before the page's own frame padding.
+      inset = ComputeRailInPlacePageInsetDip(
+          true, 0, kCollapsedIconRailWidthDip, allocated + gap, collapsed, motion);
+    }
+    const auto presentation = ResolveSidebarPresentation(
+        true, collapsed, flyout_layout_active,
+        collapsed_rail_active || ShouldInferCollapsedRailPresentation(
+            true, collapsed, flyout_layout_active, kCollapsedIconRailWidthDip));
+    const int expanded = ComputeRailInPlaceExpandedSurfaceWidthDip(
+        true, card, kPreferred, kHandle, resting_gap);
+    const int origin = ComputeRailInPlaceRegionXDip(right, 0, window, region);
+    std::printf(
+        "      {\"step\":\"%s\",\"substep\":\"%s\","
+        "\"motionState\":\"%s\",\"isCollapsed\":%s,\"isExpandedOnHover\":%s,"
+        "\"sidebarPresentation\":\"%.*s\",\"sidebarDocking\":%s,"
+        "\"sidebarSide\":\"%s\",\"sidebarExpandedWidth\":%d,"
+        "\"trailingSeamInset\":%d,\"shadowRoom\":%d,"
+        "\"regionWidthDip\":%d,\"surfaceX\":%d,\"surfaceY\":%d,"
+        "\"surfaceWidthDip\":%d,\"surfaceHeightDip\":%d,"
+        "\"sidebarOriginX\":%d,\"sidebarOriginY\":%d,"
+        "\"resizeHandleX\":%d,\"resizeHandleVisible\":%s,"
+        "\"claimedGapDip\":%d,\"pageInsetDip\":%d,"
+        "\"timerAction\":\"%s\",\"timerTimeoutMs\":%d}",
+        step, before_layout ? "pre_layout" : "layout", MotionStateName(motion),
+        collapsed ? "true" : "false", hover ? "true" : "false",
+        static_cast<int>(presentation.size()), presentation.data(),
+        IsRailInPlaceSidebarDocking(true, false, motion) ? "true" : "false",
+        right ? "right" : "left", expanded,
+        ComputeRailInPlaceTrailingSeamInsetDip(true, 0, kHandle, resting_gap),
+        shadow, region, surface.x, surface.y, surface.w, surface.h,
+        origin + surface.x, kTopToolbarHeight + surface.y,
+        ComputeRailInPlaceResizeAreaXDip(right, surface.x, surface.w, shadow),
+        ShouldShowRailInPlaceResizeArea(true, rail || collapsed_rail_active,
+                                         moving, handle) ? "true" : "false",
+        gap, inset, TimerActionName(timer.action), timer.timeout_ms);
+  }
+
+  void Emit(const char* name, RailInPlaceMotionEvent event) {
+    const auto prev = motion;
+    motion = StepRailInPlaceMotionState(prev, event);
+    std::printf(",\n");
+    Snapshot(name, ResolveRailMotionTimerDecision(prev, motion, event));
+  }
+
+  void Hover() {
+    hover = true;
+    Emit("hover_enter", RailInPlaceMotionEvent::kStartHover);
+  }
+
+  void Pin(bool from_hover) {
+    using enum RailInPlaceMotionEvent;
+    if (from_hover)
+      Hover();
+    // RequestCollapse publishes the controller change before starting motion.
+    // The shell's presentation flags still belong to the previous layout.
+    collapsed = hover = false;
+    std::printf(",\n");
+    Snapshot("pin_requested", {}, true);
+    Emit(from_hover ? "pin_from_hover" : "pin_layout", kStartPin);
+    Emit("pin_settled", kUiSettledPinned);
+  }
+
+  void Unpin(bool timeout = false) {
+    using enum RailInPlaceMotionEvent;
+    collapsed = true;
+    std::printf(",\n");
+    Snapshot("unpin_requested", {}, true);
+    Emit("unpin_pending", kStartUnpin);
+    if (timeout) {
+      Emit("unpin_timeout", kFallbackTimeout);
+      Emit("collapse_timeout", kFallbackTimeout);
+    } else {
+      Emit("unpin_docking", kUiSettledDocking);
+      Emit("unpin_settled", kUiSettledRail);
+    }
+  }
+};
+
+void DumpRailInPlaceSequenceFixture() {
+  std::printf("{\n  \"schemaVersion\":1,\n"
+              "  \"constants\":{\"toolbarHeight\":%d,\"regionHeight\":%d,"
+              "\"collapsedWidth\":%d,\"preferredWidth\":%d,\"handleWidth\":%d,"
+              "\"shadowRoomDip\":%d,\"pinFallbackTimeoutMs\":%d,"
+              "\"unpinReadyTimeoutMs\":%d},\n  \"sequences\":[\n",
+              kTopToolbarHeight, Sequence::kHeight, kCollapsedIconRailWidthDip,
+              Sequence::kPreferred, Sequence::kHandle, kRailInPlaceShadowRoomDip,
+              kRailPinFallbackTimeoutMs, kRailUnpinReadyTimeoutMs);
+  bool first = true;
+  auto run = [&](const char* name, Sequence seq, auto actions) {
+    if (!first)
+      std::printf(",\n");
+    first = false;
+    seq.Begin(name);
+    actions(seq);
+    std::printf("\n    ]}");
+  };
+  auto hover_pin = [](Sequence& seq) {
+    seq.Pin(true);
+    seq.Unpin();
+  };
+  auto direct = [](Sequence& seq) { seq.Pin(false); };
+  auto split = [](Sequence& seq) {
+    seq.Pin(false);
+    seq.Unpin();
+  };
+  run("left_hover_pin_unpin", {}, hover_pin);
+  run("left_rest_direct_pin", {}, direct);
+  run("left_hover_exit", {}, [](Sequence& seq) {
+    using enum RailInPlaceMotionEvent;
+    seq.Hover();
+    seq.hover = false;
+    seq.Emit("hover_exit", kEndHover);
+    seq.Emit("hover_exit_docking", kUiSettledDocking);
+    seq.Emit("hover_exit_settled", kUiSettledRail);
+  });
+  run("left_unpin_timeout_failopen", {.collapsed = false},
+      [](Sequence& seq) { seq.Unpin(true); });
+  run("left_split_view_gap0_pin_unpin", {.split = true}, split);
+  run("right_hover_pin_unpin", {.right = true}, hover_pin);
+  run("right_rest_direct_pin", {.right = true}, direct);
+  run("right_split_view_gap0_pin_unpin", {.right = true, .split = true}, split);
+  run("narrow_direct_pin", {.window = 360}, direct);
+  run("narrow_direct_pin_with_exclusion", {.window = 360, .exclusion = 78}, direct);
+  std::printf("\n  ]\n}\n");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc >= 2 && std::string_view(argv[1]) == "--dump-fixture") {
+    DumpRailInPlaceSequenceFixture();
+    return 0;
+  }
   using namespace zan;
 
   // 1. ABI capability bit 25 is unique and does not collide with prior bits.
