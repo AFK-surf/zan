@@ -92,6 +92,11 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   assert(zan::ComputeDockedSidebarHandleWidthDip(5, zan::kPageFrameInsetDip) == 4);
   assert(zan::ComputeDockedSidebarHandleWidthDip(5, 0) == 5);
   assert(zan::ComputeDockedSidebarHandleWidthDip(0, zan::kPageFrameInsetDip) == 0);
+  assert(zan::ComputeDockedSidebarContentOverlapDip(1, zan::kPageFrameInsetDip) == 0);
+  assert(zan::ComputeDockedSidebarContentOverlapDip(0, zan::kPageFrameInsetDip) == 0);
+  assert(zan::ComputeDockedSidebarContentOverlapDip(1, 0) == 1);
+  assert(zan::ComputeDockedSidebarContentOverlapDip(0, 0) == 0);
+  assert(zan::ComputeDockedSidebarContentOverlapDip(-1, 0) == 0);
   assert(zan::ComputeDockedSidebarTrailingSeamDip(5, zan::kPageFrameInsetDip) == 9);
   assert(zan::ComputeDockedSidebarTrailingSeamDip(5, 0) == 0);
   // Every non-docked-single-Arc state keeps 0 claimed gap:
