@@ -1,6 +1,6 @@
 // Copied from ui/scripts/icon_pack_invar_icons/pack.pion.in by ui/scripts/deps-icons.sh (ZAN_ICONS=invar-icons). Do not edit.
 
-// Adapter over AFK-surf/invar-component packages/invar_icons (MIT): data.pion, draw.pion, and list.pion
+// Adapter over AFK-surf/invar-ui packages/invar_icons (MIT): draw.pion, icon.pion, list.pion, and named.pion
 // are copied beside this file by ui/scripts/deps-icons.sh so icon_pack stays self-contained.
 import "paint"
 
@@ -33,23 +33,17 @@ fn invar_alias(name : String) -> (String, Bool) {
     "git-filled" => ("git-branch", true)
     "robot-filled" => ("bot", true)
     "vault-filled" => ("safe", true)
-    "handshake-filled" => ("team", true)
     "card-filled" => ("credit-card", true)
     "bag-filled" => ("shopping-bag", true)
     "location-filled" => ("map-pin", true)
-    "suitcase-filled" => ("luggage", true)
     "food-filled" => ("utensils", true)
     "pets-filled" => ("paw", true)
-    "books-filled" => ("library", true)
     "graduation-filled" => ("graduation-cap", true)
-    "school-filled" => ("backpack", true)
     _ => {
       if name.ends_with("-filled") {
-        let exact = invar_id(name)
-        if exact >= 0 {
-          (name, true)
-        } else {
-          (name.slice(0, name.length() - 7), true)
+        match icon_named(name) {
+          Some(_) => (name, true)
+          None => (name.slice(0, name.length() - 7), true)
         }
       } else {
         (name, false)
@@ -61,10 +55,12 @@ fn invar_alias(name : String) -> (String, Bool) {
 pub fn pack_shapes(name : String, scale : Double, ink : Int64, width : Double) -> Option[Array[paint::Shape]] {
   if !(scale > 0.0) { return None }
   let (mapped, solid) = invar_alias(name)
-  let id = invar_id(mapped)
-  if id < 0 { return None }
+  let icon = match icon_named(mapped) {
+    Some(ic) => ic
+    None => return None
+  }
   let size = scale * 24.0
   let pen = invar_pen(width / scale, size)
-  let shapes = invar_draw(id, scale, ink, pen, true, -1, 3, false, solid)
+  let shapes = invar_draw(icon, scale, ink, pen, InvarLook::of(3, solid=solid), optical=true)
   if shapes.is_empty() { None } else { Some(shapes) }
 }

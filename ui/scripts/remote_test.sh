@@ -97,7 +97,7 @@ if [[ -n "$build_only_dir" ]]; then
 fi
 
 lib="$PWD/ui/out/libzan_remote.dylib"
-# Run the 5 read-only nm/otool/strings dumps in parallel; fail closed if any exits non-zero.
+# Run the 6 read-only nm/otool/strings dumps in parallel; fail closed if any exits non-zero.
 dump_pids=()
 nm "$lib" >"$tmp/names" &
 dump_pids+=("$!")
@@ -106,6 +106,8 @@ dump_pids+=("$!")
 otool -l "$lib" >"$tmp/sections" &
 dump_pids+=("$!")
 otool -v -s __TEXT __objc_methname "$lib" >"$tmp/objc" &
+dump_pids+=("$!")
+otool -v -s __TEXT __objc_classname "$lib" >"$tmp/objc_cls" &
 dump_pids+=("$!")
 strings -a "$lib" >"$tmp/strings" &
 dump_pids+=("$!")
@@ -119,8 +121,17 @@ grep -q 'hitTest:' "$tmp/strings"
 grep -q '_iv_host_encode' "$tmp/names"
 grep -q AppKit.framework "$tmp/links"
 grep -q __text "$tmp/sections"
-if grep -E 'MTL[A-Z]|CAMetalLayer|Metal(Kit)?\.framework|newCommandQueue|commandBuffer|newTextureWith|newBufferWithLength:options:|presentDrawable:|(render|compute|blit)CommandEncoder|_iv_gpu_' \
-    "$tmp"/{names,links,sections,objc,strings}; then
+if grep -E 'MTL[0-9]?[A-Z]|CAMetalLayer|Metal(Kit)?\.framework|newCommandQueue|commandBuffer|newTextureWith|newBufferWithLength:options:|presentDrawable:|(render|compute|blit)CommandEncoder|_iv_gpu_' \
+    "$tmp"/{names,links,sections,objc,objc_cls}; then
+  exit 1
+else
+  [[ $? == 1 ]] || exit 1
+fi
+# Raw strings require a lowercase letter plus a following letter after MTL[0-9]?[A-Z]+ (matching real Apple SDK
+# Metal 3/4, acronym, and short-word identifiers like MTLDevice, MTLIOCreateCompressionContext, MTL4CommandQueue,
+# and __MTLIsInternalBuild, while avoiding packed icon path false positives like `nMTLTDTo.pN` and `MnMTLT:Tn`).
+if grep -E 'MTL[0-9]?[A-Z]+[a-z][A-Za-z]|CAMetalLayer|Metal(Kit)?\.framework|newCommandQueue|commandBuffer|newTextureWith|newBufferWithLength:options:|presentDrawable:|(render|compute|blit)CommandEncoder|_iv_gpu_' \
+    "$tmp/strings"; then
   exit 1
 else
   [[ $? == 1 ]] || exit 1
