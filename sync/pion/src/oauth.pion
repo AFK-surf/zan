@@ -194,13 +194,13 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let (code, resp_text) = match post_oauth_form(w, cfg.token_url, body) {
     Ok(v) => v
     Err(OAuthFormErr::Offline(e)) => {
-      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), last_error_offline=true)
       log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Offline, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
       return Err(e)
     }
-    Err(OAuthFormErr::Other(e)) => {
+    Err(OAuthFormErr::Other(http_code, e)) => {
       write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
-      log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+      log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, http=http_code, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
       return Err(e)
     }
   }
@@ -287,12 +287,13 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         return Err(e)
       }
       let bound = match state_doc.account_email { Some(e) => Some(e), None => tokens.account_email }
-      state_doc = zan_sync_core::SyncStateDoc::{ ..state_doc, account_email: bound, consecutive_failures: 0 }
-      if save_state_file(w, cfg, state_doc) is Err(e) {
+      let next_state = zan_sync_core::SyncStateDoc::{ ..state_doc, account_email: bound, consecutive_failures: 0 }
+      if save_state_file(w, cfg, next_state) is Err(e) {
         write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
         log_sync_event(w, cfg, "login", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
         return Err(e)
       }
+      state_doc = next_state
     }
   }
 
@@ -364,7 +365,7 @@ pub fn refresh_access_token(
   let (code, text) = match post_oauth_form(w, cfg.token_url, body) {
     Ok(v) => v
     Err(OAuthFormErr::Offline(e)) => return Err(RefreshTokenErr::Offline(e))
-    Err(OAuthFormErr::Other(e)) => return Err(RefreshTokenErr::Other(0, e))
+    Err(OAuthFormErr::Other(http_code, e)) => return Err(RefreshTokenErr::Other(http_code, e))
   }
   if code == 400 || code == 401 {
     return Err(RefreshTokenErr::Reauth(code, "sign-in expired (" + code.to_string() + ")"))

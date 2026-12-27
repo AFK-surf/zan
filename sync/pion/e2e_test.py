@@ -36,6 +36,8 @@ class MockGoogleState:
         self.about_email = "lin@example.com"
         self.about_override_email = None
         self.force_401 = False
+        self.force_refresh_redirect = None
+        self.redirect_target_hits = 0
         self.force_429_retry_after = None
         self.force_429_exact_name = None
         self.force_about_429_retry_after = None
@@ -113,6 +115,12 @@ def make_handler(state: MockGoogleState):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b""
 
+            if parsed.path == "/redirect-target":
+                with state.lock:
+                    state.redirect_target_hits += 1
+                self._send_json(200, {"redirected": True})
+                return
+
             if parsed.path == "/oauth2/token":
                 params = urllib.parse.parse_qs(body.decode("utf-8"))
                 flat = {k: v[0] for k, v in params.items()}
@@ -141,6 +149,15 @@ def make_handler(state: MockGoogleState):
                     })
                     return
                 if grant == "refresh_token":
+                    with state.lock:
+                        redir = state.force_refresh_redirect
+                    if redir is not None:
+                        r_code, r_loc = redir
+                        self.send_response(r_code)
+                        self.send_header("Location", r_loc)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     rt = flat.get("refresh_token", "")
                     with state.lock:
                         if state.force_401 or rt not in state.refresh_to_email:
@@ -239,6 +256,12 @@ def make_handler(state: MockGoogleState):
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/redirect-target":
+                with state.lock:
+                    state.redirect_target_hits += 1
+                self._send_json(200, {"redirected": True})
+                return
 
             if parsed.path == "/drive/v3/about":
                 with state.lock:
@@ -938,15 +961,19 @@ def run_all_tests(bin_path):
                 state.about_email = "lin@example.com"
             rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_f, kr_f)
             assert rc == 0, err
-            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 0
+            su_login = json.load(open(os.path.join(pdir(dir_f), "status.json")))
+            assert su_login["consecutive_failures"] == 0
+            assert su_login["last_error_offline"] is False
             assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 0
 
-            # 1st failure (corrupt inbox.json) -> consecutive_failures == 1
+            # 1st failure (corrupt inbox.json) -> consecutive_failures == 1, last_error_offline == False
             open(os.path.join(pdir(dir_f), "inbox.json"), "w").write("{}")
             r = run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env)
             assert r.returncode != 0
             assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 1
-            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 1
+            su_err1 = json.load(open(os.path.join(pdir(dir_f), "status.json")))
+            assert su_err1["consecutive_failures"] == 1
+            assert su_err1["last_error_offline"] is False
 
             # Read-only status preserves consecutive_failures == 1 and does NOT append to sync.log
             log_f = os.path.join(pdir(dir_f), "sync.log")
@@ -974,7 +1001,11 @@ def run_all_tests(bin_path):
             )
             assert r_off.returncode != 0
             assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 1, "offline must not increment consecutive_failures"
-            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 1
+            su_off = json.load(open(os.path.join(pdir(dir_f), "status.json")))
+            assert su_off["consecutive_failures"] == 1
+            assert su_off["last_error_offline"] is True, f"offline failure must set last_error_offline=True, got {su_off}"
+            st_off_ro = run_cli(bin_path, ["status", "--data-dir", dir_f])
+            assert st_off_ro.returncode == 0 and json.loads(st_off_ro.stdout)["last_error_offline"] is True
             assert "outcome=offline" in open(log_f, "r", encoding="utf-8").read(), "offline must log outcome=offline"
 
             # Backoff window early-exit preserves consecutive_failures == 1
@@ -987,15 +1018,17 @@ def run_all_tests(bin_path):
             st_f_doc["next_retry_ms"] = 0
             json.dump(st_f_doc, open(os.path.join(pdir(dir_f), "state.json"), "w"))
 
-            # 2nd failure -> consecutive_failures == 2
+            # 2nd failure -> consecutive_failures == 2, non-offline error resets last_error_offline -> False
             open(os.path.join(pdir(dir_f), "inbox.json"), "w").write("{}")
             assert run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env).returncode != 0
             assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 2
-            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 2
+            su_err2 = json.load(open(os.path.join(pdir(dir_f), "status.json")))
+            assert su_err2["consecutive_failures"] == 2
+            assert su_err2["last_error_offline"] is False, f"non-offline error must clear last_error_offline, got {su_err2}"
             os.remove(os.path.join(pdir(dir_f), "inbox.json"))
 
             # 401 PausedReauth preserves state == paused_reauth and consecutive_failures == 2,
-            # and emits EXACTLY ONE diagnostic log line with real HTTP status code and final failures count
+            # clears last_error_offline, and emits EXACTLY ONE diagnostic log line with real HTTP status code
             lines_before_401 = len(open(log_f, "r", encoding="utf-8").read().splitlines())
             with state.lock:
                 state.force_401 = True
@@ -1003,7 +1036,7 @@ def run_all_tests(bin_path):
             with state.lock:
                 state.force_401 = False
             su_reauth = json.load(open(os.path.join(pdir(dir_f), "status.json")))
-            assert su_reauth["state"] == "paused_reauth" and su_reauth["consecutive_failures"] == 2, su_reauth
+            assert su_reauth["state"] == "paused_reauth" and su_reauth["consecutive_failures"] == 2 and su_reauth["last_error_offline"] is False, su_reauth
             reauth_new_lines = open(log_f, "r", encoding="utf-8").read().splitlines()[lines_before_401:]
             assert len(reauth_new_lines) == 1, f"refresh/401 failure must log exactly 1 line, got: {reauth_new_lines}"
             assert "outcome=reauth http=401" in reauth_new_lines[0] and "failures=2" in reauth_new_lines[0], reauth_new_lines
@@ -1021,11 +1054,58 @@ def run_all_tests(bin_path):
             }
             json.dump(legacy_inbox, open(os.path.join(pdir(dir_f), "inbox.json"), "w"))
 
-            # Successful sync resets consecutive_failures -> 0
+            # Successful sync resets consecutive_failures -> 0 and last_error_offline -> False
             r_ok = run_cli(bin_path, common_sync + ["--data-dir", dir_f, "--keyring-file", kr_f], env=sync_env)
             assert r_ok.returncode == 0, r_ok.stderr
             assert json.load(open(os.path.join(pdir(dir_f), "state.json")))["consecutive_failures"] == 0
-            assert json.load(open(os.path.join(pdir(dir_f), "status.json")))["consecutive_failures"] == 0
+            su_ok = json.load(open(os.path.join(pdir(dir_f), "status.json")))
+            assert su_ok["consecutive_failures"] == 0
+            assert su_ok["last_error_offline"] is False
+
+            # Refresh endpoint 302 redirect: must refuse redirect (0 hits to target), preserve http=302 in sync.log/error,
+            # and set last_error_offline=False
+            dir_r302 = os.path.join(tmp, "refresh_302")
+            kr_r302 = os.path.join(tmp, "kr_r302")
+            with state.lock:
+                state.token_expires_in = 1
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_r302, kr_r302)
+            with state.lock:
+                state.token_expires_in = 3600
+                state.redirect_target_hits = 0
+                state.force_refresh_redirect = (302, f"{base_url}/redirect-target")
+            assert rc == 0, err
+            log_r302 = os.path.join(pdir(dir_r302), "sync.log")
+            lines_before_302 = len(open(log_r302, "r", encoding="utf-8").read().splitlines())
+            r_302 = run_cli(bin_path, common_sync + ["--data-dir", dir_r302, "--keyring-file", kr_r302], env=sync_env)
+            with state.lock:
+                state.force_refresh_redirect = None
+                redir_hits = state.redirect_target_hits
+            assert r_302.returncode != 0, "302 on token refresh must fail"
+            assert redir_hits == 0, f"refresh 302 must NOT follow redirect, got {redir_hits} hits"
+            assert "redirect refused" in r_302.stderr and "302" in r_302.stderr, f"expected 302 redirect error, got: {r_302.stderr}"
+            r302_lines = open(log_r302, "r", encoding="utf-8").read().splitlines()[lines_before_302:]
+            assert len(r302_lines) == 1 and "cmd=sync stage=token_refresh outcome=error http=302" in r302_lines[0], r302_lines
+            su_302 = json.load(open(os.path.join(pdir(dir_r302), "status.json")))
+            assert su_302["state"] == "error" and su_302["last_error_offline"] is False, su_302
+
+            # Offline failure followed by logout (signed_out) must reset last_error_offline -> False
+            r_off2 = run_cli(
+                bin_path,
+                [
+                    "sync", "--once",
+                    "--token-url", f"http://127.0.0.1:{closed_port}/oauth2/token",
+                    "--api-base", f"http://127.0.0.1:{closed_port}/drive/v3",
+                    "--upload-base", f"http://127.0.0.1:{closed_port}/upload/drive/v3",
+                    "--data-dir", dir_r302, "--keyring-file", kr_r302,
+                ],
+                env=sync_env,
+            )
+            assert r_off2.returncode != 0
+            assert json.load(open(os.path.join(pdir(dir_r302), "status.json")))["last_error_offline"] is True
+            r_lo_off = run_cli(bin_path, ["logout", "--data-dir", dir_r302, "--keyring-file", kr_r302])
+            assert r_lo_off.returncode == 0, r_lo_off.stderr
+            su_lo_off = json.load(open(os.path.join(pdir(dir_r302), "status.json")))
+            assert su_lo_off["state"] == "signed_out" and su_lo_off["last_error_offline"] is False, su_lo_off
 
             # Rotation blocked when sync.log.1 is a directory: must not append and must preserve sync.log bytes
             filler_line = "1700000000000 cmd=sync stage=done outcome=ok http=200 count=1 dur_ms=1 failures=0\n"
@@ -1077,8 +1157,22 @@ def run_all_tests(bin_path):
                 st_ro_doc = json.load(open(os.path.join(pdir(dir_ro_fail), "state.json")))
                 st_ro_doc["consecutive_failures"] = 2
                 json.dump(st_ro_doc, open(os.path.join(pdir(dir_ro_fail), "state.json"), "w"))
+                su_ro_doc = json.load(open(os.path.join(pdir(dir_ro_fail), "status.json")))
+                su_ro_doc["consecutive_failures"] = 2
+                json.dump(su_ro_doc, open(os.path.join(pdir(dir_ro_fail), "status.json"), "w"))
+                log_ro = os.path.join(pdir(dir_ro_fail), "sync.log")
+                lines_before_relogin = len(open(log_ro, "r", encoding="utf-8").read().splitlines())
                 os.chmod(pdir(dir_ro_fail), 0o500)
                 try:
+                    # Same-account re-login with save_state_file failure must NOT publish uncommitted consecutive_failures=0
+                    rc_relogin, _, _, _, _, _ = do_login(bin_path, base_url, dir_ro_fail, kr_ro_fail)
+                    assert rc_relogin != 0, "re-login must fail non-zero when save_state_file fails"
+                    relogin_lines = open(log_ro, "r", encoding="utf-8").read().splitlines()[lines_before_relogin:]
+                    assert len(relogin_lines) == 1 and "cmd=login stage=commit outcome=error" in relogin_lines[0], relogin_lines
+                    assert "failures=2" in relogin_lines[0], f"re-login commit failure must preserve failures=2, got: {relogin_lines[0]}"
+                    assert json.load(open(os.path.join(pdir(dir_ro_fail), "state.json")))["consecutive_failures"] == 2
+                    assert json.load(open(os.path.join(pdir(dir_ro_fail), "status.json")))["consecutive_failures"] == 2
+
                     r_lo_fail = run_cli(bin_path, ["logout", "--data-dir", dir_ro_fail, "--keyring-file", kr_ro_fail])
                     assert r_lo_fail.returncode != 0, "logout must fail non-zero when save_state_file fails"
                 finally:

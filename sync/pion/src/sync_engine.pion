@@ -352,7 +352,7 @@ fn fail_drive(
       out_msg
     }
     DriveCallErr::Offline(m) => {
-      let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), email, 0L)
+      let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), email, 0L, last_error_offline=true)
       log_sync_event(w, cfg, cmd, stage, DiagOutcome::Offline, http=0, dur_ms=dur, failures=st.consecutive_failures)
       m
     }
