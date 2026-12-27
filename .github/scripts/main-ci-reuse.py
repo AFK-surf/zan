@@ -38,7 +38,8 @@ GROUP_PUSH_INPUTS = {
     "ui_mac": (*REACH_INPUTS, *ICON_PACK_PATHS, "installer/ui/"),
     "ui_win": (*REACH_INPUTS, *ICON_PACK_PATHS),
     "patch_cold": PATCH_COLD_INPUTS,
-    "mobile": ("mobile/deps.env", "mobile/pion.toml", "mobile/pion.lock"),
+    "mobile": ("mobile/deps.env", "mobile/pion.toml", "mobile/pion.lock",
+               "mobile/packaging/host_entry/pion.toml", "mobile/packaging/host_entry/pion.lock"),
 }
 # Active main pushes refresh drifted UI caches on a per-OS cooldown (idle periods cost 0).
 # Pin changes in INPUTS and GROUP_PUSH_INPUTS always bypass cooldowns and refresh immediately.
