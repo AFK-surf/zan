@@ -228,13 +228,21 @@ import os
 import re
 import socketserver
 import ssl
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 
 MIN_WEBVIEW_MAJOR = 133
 
 FULLWIDTH_RE = re.compile(r"[\u3000-\u303F\uFF01-\uFF60\uFFE0-\uFFE6]")
+MONO_PREFIX_RE = re.compile(r"^\[mono=([0-9]+(?:\.[0-9]+)?)\]\s+")
+
+
+def mono_now():
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
 SEARCH_ENGINE_PATTERNS = (
     "google.com/search",
     "bing.com/search",
@@ -465,7 +473,8 @@ def serve_smoke_pages(bind_host, port_file, req_log_file, tls_cert=None, tls_key
         def log_message(self, fmt, *args):
             if req_log_file:
                 with open(req_log_file, "a", encoding="utf-8") as lf:
-                    lf.write(f"{self.address_string()} - {fmt % args}\n")
+                    lf.write(f"[mono={mono_now():.6f}] {self.address_string()} - {fmt % args}\n")
+                    lf.flush()
 
         def do_GET(self):
             path = urllib.parse.urlsplit(self.path).path
@@ -517,21 +526,234 @@ def serve_smoke_pages(bind_host, port_file, req_log_file, tls_cert=None, tls_key
         httpd.serve_forever()
 
 
-def check_request_log(req_log_path, pre_lines, expected_path):
+def check_request_log(req_log_path, pre_lines, expected_path, max_mono=None, read_mono=None):
     """Verify smoke-server.log recorded a fresh HTTP 200 GET for exact expected_path after pre_lines."""
     if not os.path.isfile(req_log_path):
-        return False, f"smoke server request log missing at {req_log_path}"
+        return False, f"smoke server request log missing at {req_log_path}", None
     with open(req_log_path, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
     new_lines = lines[pre_lines:]
     pat = re.compile(r'"GET ' + re.escape(expected_path) + r' HTTP/1\.[01]"\s+200\b')
     for line in new_lines:
-        if pat.search(line):
-            return True, f"server HTTP 200 request confirmed for {expected_path}: {line.strip()}"
-    return False, (
-        f"no new HTTP 200 'GET {expected_path}' request recorded "
-        f"(observed {len(new_lines)} new server log line(s) after line {pre_lines})"
+        if not pat.search(line):
+            continue
+        m_mono = MONO_PREFIX_RE.match(line)
+        line_mono = float(m_mono.group(1)) if m_mono else None
+        if max_mono is None:
+            return True, f"server HTTP 200 request confirmed for {expected_path}: {line.strip()}", line_mono
+        if line_mono is not None:
+            if line_mono <= max_mono:
+                return True, f"server HTTP 200 request confirmed for {expected_path}: {line.strip()}", line_mono
+            continue
+        if read_mono is not None and read_mono <= max_mono:
+            return True, f"server HTTP 200 request confirmed for {expected_path}: {line.strip()}", None
+    return (
+        False,
+        (
+            f"no new HTTP 200 'GET {expected_path}' request recorded "
+            f"(observed {len(new_lines)} new server log line(s) after line {pre_lines})"
+        ),
+        None,
     )
+
+
+def read_new_request_lines(req_log_path, pre_lines):
+    if not os.path.isfile(req_log_path):
+        return None
+    with open(req_log_path, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    return [ln.strip() for ln in lines[pre_lines:] if ln.strip()]
+
+
+def format_tail_lines(new_lines, limit=10):
+    if new_lines is None:
+        return "log file missing"
+    if not new_lines:
+        return "no new server log lines observed"
+    tail = new_lines[-limit:]
+    if len(new_lines) > limit:
+        prefix = f"last {len(tail)} of {len(new_lines)} new server log line(s):"
+    else:
+        prefix = f"observed {len(new_lines)} new server log line(s):"
+    return prefix + "\n" + "\n".join(f"  {ln}" for ln in tail)
+
+
+def cleanup_probe_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def wait_for_request_log(
+    req_log_path,
+    pre_lines,
+    expected_path,
+    timeout_sec=15.0,
+    poll_ms=250.0,
+    pid_check_cmd=None,
+):
+    """Bounded poll of smoke-server.log for a fresh HTTP 200 GET after pre_lines.
+
+    relaunch_first_200_ms is measured monotonically from entry into wait-request
+    (after the platform launch command returns), excluding launch-command overhead.
+    """
+    start = mono_now()
+    deadline = start + max(0.0, float(timeout_sec))
+    poll_sec = max(0.01, float(poll_ms) / 1000.0)
+    pid_miss_count = 0
+    probe_proc = None
+    probe_deadline = 0.0
+    next_probe_at = start
+
+    try:
+        while True:
+            now = mono_now()
+            ok, msg, matched_mono = check_request_log(
+                req_log_path, pre_lines, expected_path, max_mono=deadline, read_mono=now
+            )
+            if ok:
+                hit_mono = matched_mono if matched_mono is not None else now
+                elapsed_ms = max(0, int(round((hit_mono - start) * 1000)))
+                return True, f"relaunch_first_200_ms={elapsed_ms} ({msg})"
+            if now >= deadline:
+                elapsed_ms = max(0, int(round((now - start) * 1000)))
+                new_lines = read_new_request_lines(req_log_path, pre_lines)
+                return False, (
+                    f"timed out after {elapsed_ms}ms (limit {timeout_sec:g}s) waiting for new HTTP 200 "
+                    f"'GET {expected_path}' after line {pre_lines}; {format_tail_lines(new_lines)}"
+                )
+
+            if pid_check_cmd:
+                if probe_proc is not None:
+                    rc = probe_proc.poll()
+                    if rc is not None:
+                        out = ""
+                        try:
+                            out, _ = probe_proc.communicate(timeout=0.2)
+                        except Exception:
+                            pass
+                        finally:
+                            cleanup_probe_proc(probe_proc)
+                            probe_proc = None
+                        alive = rc == 0 and bool(out.strip())
+                        if alive:
+                            pid_miss_count = 0
+                        else:
+                            pid_miss_count += 1
+                            if pid_miss_count >= 2:
+                                elapsed_ms = max(0, int(round((mono_now() - start) * 1000)))
+                                new_lines = read_new_request_lines(req_log_path, pre_lines)
+                                return False, (
+                                    f"target process is not running while waiting for HTTP 200 'GET {expected_path}' "
+                                    f"after {elapsed_ms}ms; {format_tail_lines(new_lines)}"
+                                )
+                    elif now >= probe_deadline:
+                        cleanup_probe_proc(probe_proc)
+                        probe_proc = None
+
+                if probe_proc is None and now < deadline and now >= next_probe_at:
+                    try:
+                        probe_proc = subprocess.Popen(
+                            pid_check_cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        )
+                        probe_deadline = min(deadline, now + 5.0)
+                        next_probe_at = now + poll_sec
+                    except Exception:
+                        probe_proc = None
+                        next_probe_at = now + poll_sec
+                        pid_miss_count += 1
+                        if pid_miss_count >= 2:
+                            elapsed_ms = max(0, int(round((mono_now() - start) * 1000)))
+                            new_lines = read_new_request_lines(req_log_path, pre_lines)
+                            return False, (
+                                f"target process is not running while waiting for HTTP 200 'GET {expected_path}' "
+                                f"after {elapsed_ms}ms; {format_tail_lines(new_lines)}"
+                            )
+
+            sleep_for = min(poll_sec, max(0.0, deadline - mono_now()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+    finally:
+        cleanup_probe_proc(probe_proc)
+
+
+def run_wait_request_cli(argv):
+    if len(argv) < 3:
+        return (
+            2,
+            "",
+            "ERROR: wait-request requires <req_log_path> <pre_lines> <expected_path> "
+            "[--timeout <sec>] [--poll-ms <ms>] [--pid-check <cmd...>]",
+        )
+    req_log_path = argv[0]
+    try:
+        pre_lines = int(argv[1])
+    except ValueError:
+        return 2, "", f"ERROR: wait-request pre_lines must be an integer, got {argv[1]!r}"
+    if pre_lines < 0:
+        return 2, "", f"ERROR: wait-request pre_lines must be >= 0, got {pre_lines}"
+    expected_path = argv[2]
+    timeout_sec = 15.0
+    poll_ms = 250.0
+    pid_check_cmd = None
+    i = 3
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--timeout":
+            if i + 1 >= len(argv):
+                return 2, "", "ERROR: wait-request --timeout requires a value"
+            try:
+                timeout_sec = float(argv[i + 1])
+            except ValueError:
+                return 2, "", f"ERROR: wait-request --timeout must be numeric, got {argv[i + 1]!r}"
+            if timeout_sec < 0:
+                return 2, "", f"ERROR: wait-request --timeout must be >= 0, got {timeout_sec}"
+            i += 2
+        elif tok == "--poll-ms":
+            if i + 1 >= len(argv):
+                return 2, "", "ERROR: wait-request --poll-ms requires a value"
+            try:
+                poll_ms = float(argv[i + 1])
+            except ValueError:
+                return 2, "", f"ERROR: wait-request --poll-ms must be numeric, got {argv[i + 1]!r}"
+            if poll_ms <= 0:
+                return 2, "", f"ERROR: wait-request --poll-ms must be > 0, got {poll_ms}"
+            i += 2
+        elif tok == "--pid-check":
+            pid_check_cmd = argv[i + 1 :]
+            if not pid_check_cmd:
+                return 2, "", "ERROR: wait-request --pid-check requires a command"
+            break
+        else:
+            return 2, "", f"ERROR: unknown wait-request option: {tok}"
+
+    ok, msg = wait_for_request_log(
+        req_log_path,
+        pre_lines,
+        expected_path,
+        timeout_sec=timeout_sec,
+        poll_ms=poll_ms,
+        pid_check_cmd=pid_check_cmd,
+    )
+    if not ok:
+        return 1, "", f"FAIL: {msg}"
+    return 0, f"PASS: {msg}", ""
 
 
 def run_self_test():
@@ -673,30 +895,182 @@ def run_self_test():
             f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
             f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
 
-        ok_neg, msg_neg = check_request_log(req_log_p, 2, "/page-b")
+        ok_neg, msg_neg, _ = check_request_log(req_log_p, 2, "/page-b")
         assert not ok_neg, "relaunch reload negative (0 new lines) unexpectedly passed"
         print(f"[self-test] PASS negative (relaunch-no-reload): rejected -> {msg_neg}")
 
-        ok_inc_neg, msg_inc_neg = check_request_log(req_log_p, 2, "/incognito")
+        ok_inc_neg, msg_inc_neg, _ = check_request_log(req_log_p, 2, "/incognito")
         assert not ok_inc_neg, "incognito-not-visited negative unexpectedly passed"
         print(f"[self-test] PASS negative (incognito-not-visited): rejected -> {msg_inc_neg}")
 
         with open(req_log_p, "a", encoding="utf-8") as f:
             f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 500 -\n')
             f.write('127.0.0.1 - "GET /page-b-other HTTP/1.1" 200 -\n')
-        ok_500, msg_500 = check_request_log(req_log_p, 2, "/page-b")
+        ok_500, msg_500, _ = check_request_log(req_log_p, 2, "/page-b")
         assert not ok_500, "HTTP 500 / wrong-path negative unexpectedly passed"
         print(f"[self-test] PASS negative (relaunch-500-or-wrong-path): rejected -> {msg_500}")
 
         with open(req_log_p, "a", encoding="utf-8") as f:
             f.write('127.0.0.1 - "GET /incognito HTTP/1.1" 200 -\n')
             f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-        ok_inc_pos, msg_inc_pos = check_request_log(req_log_p, 4, "/incognito")
+        ok_inc_pos, msg_inc_pos, _ = check_request_log(req_log_p, 4, "/incognito")
         assert ok_inc_pos, f"incognito positive failed: {msg_inc_pos}"
         print(f"[self-test] PASS positive (incognito-visited): {msg_inc_pos}")
-        ok_pos, msg_pos = check_request_log(req_log_p, 4, "/page-b")
+        ok_pos, msg_pos, _ = check_request_log(req_log_p, 4, "/page-b")
         assert ok_pos, f"relaunch reload positive failed: {msg_pos}"
         print(f"[self-test] PASS positive (relaunch-reload): {msg_pos}")
+
+        # 8. Bounded wait-request regression cases
+        wait_log_p = os.path.join(td, "wait-relaunch.log")
+        with open(wait_log_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+
+        # 8a. Delayed append of fresh GET /page-b 200 (background thread after 300ms) -> succeeds with relaunch_first_200_ms=
+        def append_delayed_200():
+            time.sleep(0.3)
+            with open(wait_log_p, "a", encoding="utf-8") as wf:
+                wf.write(f'[mono={mono_now():.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+                wf.flush()
+
+        writer_thread = threading.Thread(target=append_delayed_200, daemon=True)
+        writer_thread.start()
+        rc_delayed, out_delayed, err_delayed = run_wait_request_cli(
+            [wait_log_p, "2", "/page-b", "--timeout", "5", "--poll-ms", "50"]
+        )
+        writer_thread.join(timeout=2.0)
+        assert rc_delayed == 0, f"wait-request delayed 200 unexpectedly failed (rc={rc_delayed}): {err_delayed}"
+        assert "relaunch_first_200_ms=" in out_delayed, f"missing relaunch_first_200_ms= in stdout: {out_delayed!r}"
+        print(f"[self-test] PASS positive (wait-request-delayed-200): {out_delayed}")
+
+        # 8b. Timeout with stale /page-b 200 in old lines and only /page-a 200 in new lines -> hard fail (non-zero)
+        wait_timeout_p = os.path.join(td, "wait-timeout.log")
+        with open(wait_timeout_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
+        rc_to, out_to, err_to = run_wait_request_cli(
+            [wait_timeout_p, "1", "/page-b", "--timeout", "0.25", "--poll-ms", "50"]
+        )
+        assert rc_to != 0, f"wait-request timeout negative unexpectedly passed: {out_to}"
+        assert "/page-a" in err_to, f"wait-request timeout error missing observed new line: {err_to!r}"
+        print(f"[self-test] PASS negative (wait-request-timeout-stale-only): rejected -> {err_to.splitlines()[0]}")
+
+        # 8c. New request has HTTP 500 for /page-b and no subsequent 200 -> hard fail (non-zero)
+        wait_500_p = os.path.join(td, "wait-500.log")
+        with open(wait_500_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 500 -\n')
+        rc_500, out_500, err_500 = run_wait_request_cli(
+            [wait_500_p, "1", "/page-b", "--timeout", "0.25", "--poll-ms", "50"]
+        )
+        assert rc_500 != 0, f"wait-request 500-only negative unexpectedly passed: {out_500}"
+        assert "500" in err_500, f"wait-request 500 error missing observed 500 line: {err_500!r}"
+        print(f"[self-test] PASS negative (wait-request-500-no-200): rejected -> {err_500.splitlines()[0]}")
+
+        # 8d. Early process death detected via --pid-check -> hard fail quickly (< 1.5s, not 5s)
+        t_dead_start = mono_now()
+        rc_dead, out_dead, err_dead = run_wait_request_cli(
+            [wait_timeout_p, "1", "/page-b", "--timeout", "5", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import sys; sys.exit(1)"]
+        )
+        t_dead_elapsed = mono_now() - t_dead_start
+        assert rc_dead != 0, f"wait-request dead-process negative unexpectedly passed: {out_dead}"
+        assert "not running" in err_dead, f"wait-request dead-process error unexpected: {err_dead!r}"
+        assert t_dead_elapsed < 1.5, f"wait-request dead-process failed too slowly: {t_dead_elapsed:.3f}s (expected < 1.5s)"
+        print(f"[self-test] PASS negative (wait-request-pid-check-dead): rejected in {t_dead_elapsed:.3f}s -> {err_dead.splitlines()[0]}")
+
+        # 8e. Slow --pid-check is hard-capped by deadline and reports actual elapsed_ms (>= 500)
+        t_slow_start = mono_now()
+        rc_slow, out_slow, err_slow = run_wait_request_cli(
+            [wait_timeout_p, "1", "/page-b", "--timeout", "0.6", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import time; time.sleep(2.0)"]
+        )
+        t_slow_elapsed = mono_now() - t_slow_start
+        assert rc_slow != 0, f"wait-request slow-pid-check negative unexpectedly passed: {out_slow}"
+        assert "timed out after " in err_slow, f"slow pid-check should report timeout, not process exit: {err_slow!r}"
+        assert t_slow_elapsed < 1.3, f"slow pid-check exceeded deadline cap: {t_slow_elapsed:.3f}s (expected < 1.3s)"
+        m_slow_ms = re.search(r"timed out after (\d+)ms", err_slow)
+        assert m_slow_ms and int(m_slow_ms.group(1)) >= 500, f"slow pid-check elapsed_ms stale or < 500: {err_slow!r}"
+        print(f"[self-test] PASS negative (wait-request-slow-pid-check-cap): capped in {t_slow_elapsed:.3f}s -> {err_slow.splitlines()[0]}")
+
+        # 8f. Fresh 200 arriving during a slow --pid-check probe must still succeed (never misreported as timeout)
+        wait_slow_200_p = os.path.join(td, "wait-slow-200.log")
+        with open(wait_slow_200_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+
+        def append_200_during_slow_probe():
+            time.sleep(0.15)
+            with open(wait_slow_200_p, "a", encoding="utf-8") as wf:
+                wf.write(f'[mono={mono_now():.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+                wf.flush()
+
+        slow_writer = threading.Thread(target=append_200_during_slow_probe, daemon=True)
+        slow_writer.start()
+        rc_slow_200, out_slow_200, err_slow_200 = run_wait_request_cli(
+            [wait_slow_200_p, "1", "/page-b", "--timeout", "0.4", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import time; time.sleep(0.5)"]
+        )
+        slow_writer.join(timeout=2.0)
+        assert rc_slow_200 == 0, f"wait-request fresh 200 during slow probe failed (rc={rc_slow_200}): {err_slow_200}"
+        assert "relaunch_first_200_ms=" in out_slow_200, f"missing relaunch_first_200_ms= in stdout: {out_slow_200!r}"
+        print(f"[self-test] PASS positive (wait-request-200-during-slow-probe): {out_slow_200}")
+
+        # 8g. Fresh 200 arriving strictly AFTER deadline during a slow --pid-check must be rejected as timeout
+        wait_late_200_p = os.path.join(td, "wait-late-200.log")
+        with open(wait_late_200_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+
+        def append_post_deadline_200():
+            time.sleep(0.48)
+            with open(wait_late_200_p, "a", encoding="utf-8") as wf:
+                wf.write(f'[mono={mono_now():.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+                wf.flush()
+
+        late_writer = threading.Thread(target=append_post_deadline_200, daemon=True)
+        late_writer.start()
+        t_late_start = mono_now()
+        rc_late, out_late, err_late = run_wait_request_cli(
+            [wait_late_200_p, "1", "/page-b", "--timeout", "0.4", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import time; time.sleep(0.6)"]
+        )
+        t_late_elapsed = mono_now() - t_late_start
+        late_writer.join(timeout=2.0)
+        assert rc_late != 0, f"wait-request post-deadline 200 unexpectedly passed: {out_late}"
+        assert "timed out after " in err_late, f"post-deadline 200 should fail with timeout: {err_late!r}"
+        assert t_late_elapsed < 0.7, f"post-deadline timeout took too long: {t_late_elapsed:.3f}s (expected < 0.7s)"
+        print(f"[self-test] PASS negative (wait-request-post-deadline-200-rejected): rejected in {t_late_elapsed:.3f}s -> {err_late.splitlines()[0]}")
+
+        # 8h. Pre-deadline [mono=...] 200 read on post-deadline wakeup must still PASS with relaunch_first_200_ms <= 50
+        wait_8h_p = os.path.join(td, "wait-8h-in-deadline.log")
+        with open(wait_8h_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
+        t_8h_start = mono_now()
+
+        def append_8h_before_deadline():
+            time.sleep(0.015)
+            with open(wait_8h_p, "a", encoding="utf-8") as wf:
+                wf.write(f'[mono={t_8h_start + 0.03:.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+                wf.flush()
+
+        writer_8h = threading.Thread(target=append_8h_before_deadline, daemon=True)
+        writer_8h.start()
+        rc_8h, out_8h, err_8h = run_wait_request_cli(
+            [wait_8h_p, "1", "/page-b", "--timeout", "0.05", "--poll-ms", "100"]
+        )
+        writer_8h.join(timeout=2.0)
+        assert rc_8h == 0, f"wait-request 8h pre-deadline 200 unexpectedly failed (rc={rc_8h}): {err_8h}"
+        m_8h_ms = re.search(r"relaunch_first_200_ms=(\d+)", out_8h)
+        assert m_8h_ms and int(m_8h_ms.group(1)) <= 50, f"8h relaunch_first_200_ms missing or > 50: {out_8h!r}"
+        print(f"[self-test] PASS positive (wait-request-8h-pre-deadline-on-final-poll): {out_8h}")
+
+        # 8i. Post-deadline [mono=...] 200 present in log must be REJECTED as timeout
+        wait_8i_p = os.path.join(td, "wait-8i-post-deadline.log")
+        t_8i_start = mono_now()
+        with open(wait_8i_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
+            f.write(f'[mono={t_8i_start + 0.065:.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+        rc_8i, out_8i, err_8i = run_wait_request_cli(
+            [wait_8i_p, "1", "/page-b", "--timeout", "0.05", "--poll-ms", "20"]
+        )
+        assert rc_8i != 0, f"wait-request 8i post-deadline [mono=...] 200 unexpectedly passed: {out_8i}"
+        assert "timed out after " in err_8i, f"8i post-deadline 200 should fail with timeout: {err_8i!r}"
+        print(f"[self-test] PASS negative (wait-request-8i-post-deadline-mono-rejected): rejected -> {err_8i.splitlines()[0]}")
 
     print("[self-test] ALL ASSERTION ENGINE SELF-TESTS PASSED")
 
@@ -729,11 +1103,18 @@ elif cmd == "check-ascii-url":
         sys.stderr.write(f"FAIL: {msg}\n")
         sys.exit(1)
 elif cmd == "verify-request":
-    ok, msg = check_request_log(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+    ok, msg, _ = check_request_log(sys.argv[2], int(sys.argv[3]), sys.argv[4])
     if not ok:
         sys.stderr.write(f"FAIL: {msg}\n")
         sys.exit(1)
     print(f"PASS: {msg}")
+elif cmd == "wait-request":
+    rc, out_msg, err_msg = run_wait_request_cli(sys.argv[2:])
+    if out_msg:
+        print(out_msg)
+    if err_msg:
+        sys.stderr.write(err_msg + "\n")
+    sys.exit(rc)
 elif cmd == "verify":
     # verify <platform> <state_json> <log_file> <webview_ver_or_empty> <exp_url::title> ... [--app-id <id>] --forbid <sub1> ...
     platform = sys.argv[2]
@@ -1141,18 +1522,31 @@ run_android_smoke() {
   echo "[android] cold-relaunching $ANDROID_APP_ID..."
   run_with_timeout 15 adb -s "$serial" logcat -c
   run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
-  sleep 4
-  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png"
 
   local relaunch_pid relaunch_log="$OUT_DIR/android-relaunch-logcat.log"
   local relaunch_state="$OUT_DIR/mobile_state.after-relaunch.json"
+  relaunch_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
+  if [ -z "$relaunch_pid" ]; then
+    run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
+    echo "FAIL: $ANDROID_APP_ID is not running after cold relaunch" >&2
+    exit 1
+  fi
+  if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"; then
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png" 2>/dev/null || true
+    run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
+    exit 1
+  fi
+  # Brief settle after HTTP 200 so WebView paints the first frame before capture.
+  sleep 1
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png"
   run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log"
   relaunch_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
   if [ -z "$relaunch_pid" ]; then
     echo "FAIL: $ANDROID_APP_ID is not running after cold relaunch" >&2
     exit 1
   fi
-  run_py_engine verify-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b"
   if ! android_pull_state_json "$serial" "$ANDROID_APP_ID" "$relaunch_state"; then
     echo "FAIL: could not extract post-relaunch mobile_state.json via run-as $ANDROID_APP_ID" >&2
     exit 1
@@ -1394,19 +1788,33 @@ if m:
   local relaunch_out
   relaunch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
   echo "[ios] relaunched: $relaunch_out"
-  sleep 4
-  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null
 
-  local relaunch_pid
+  local relaunch_pid relaunch_log="$OUT_DIR/ios-relaunch.log"
+  local relaunch_state="$OUT_DIR/mobile_state.after-relaunch.json"
   relaunch_pid="$(printf '%s\n' "$relaunch_out" | awk '{print $NF}')"
+  if ! ps -p "$relaunch_pid" >/dev/null 2>&1; then
+    run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$relaunch_ts" \
+      --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+      > "$relaunch_log" 2>/dev/null || true
+    echo "FAIL: iOS app process $relaunch_pid exited after cold relaunch" >&2
+    exit 1
+  fi
+  if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$relaunch_pid"; then
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null 2>&1 || true
+    run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$relaunch_ts" \
+      --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+      > "$relaunch_log" 2>/dev/null || true
+    exit 1
+  fi
+  # Brief settle after HTTP 200 so WKWebView paints the first frame before capture.
+  sleep 1
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null
   if ! ps -p "$relaunch_pid" >/dev/null 2>&1; then
     echo "FAIL: iOS app process $relaunch_pid exited after cold relaunch" >&2
     exit 1
   fi
-  run_py_engine verify-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b"
-
-  local relaunch_log="$OUT_DIR/ios-relaunch.log"
-  local relaunch_state="$OUT_DIR/mobile_state.after-relaunch.json"
   if ! run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$relaunch_ts" \
     --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
     > "$relaunch_log"; then
