@@ -1,4 +1,5 @@
 """Scheduled desktop interactions. Each case owns its browser and profile."""
+import itertools
 import sys
 import time
 import traceback
@@ -49,6 +50,66 @@ def split(b, wait, base):
     wait("one full-width page", lambda: sorted(widths()) == [0, width], b.proc)
 
 
+def pointer():
+    """Raw pointer input for a drag that is held across waits: hover, press, drag_to, release."""
+    if sys.platform == "darwin":
+        from mac import Q
+        def send(kind):
+            return lambda point: Q.CGEventPost(Q.kCGHIDEventTap, Q.CGEventCreateMouseEvent(
+                None, kind, point, Q.kCGMouseButtonLeft))
+        return (send(Q.kCGEventMouseMoved), send(Q.kCGEventLeftMouseDown),
+                send(Q.kCGEventLeftMouseDragged), send(Q.kCGEventLeftMouseUp))
+    from pywinauto import mouse
+    move = lambda point: mouse.move(coords=point)
+    return move, lambda point: mouse.press(coords=point), move, lambda point: mouse.release(coords=point)
+
+
+def flyout_split(b, wait, base):
+    # With the sidebar collapsed, hovering the window's edge flies it out over the page. A tab
+    # dragged out of it closes the flyout under the held drag; dropped on the page's far edge it
+    # must still split the view.
+    first = attach(b, layout.probe_target(b))
+    _, second = new_tab(b, wait, "Partner")
+    docked = evaluate(b, second, "innerWidth")
+    bounds = layout.window_bounds(b)
+    left, y = bounds["left"], bounds["top"] + bounds["height"] // 2
+    on_page = (left + bounds["width"] * 5 // 8, y)
+    drop = (left + bounds["width"] - 80, y)
+    hover, press, drag_to, release = pointer()
+    shown = lambda: bool(b.desktop.find("Tabs"))
+
+    hover(on_page)
+    b.click("Toggle Sidebar", control_type="Button", invoke=True)
+    wait("sidebar collapsed", lambda: not shown(), b.proc)
+    full = layout.wait_stable(b, wait, "page width with the sidebar collapsed",
+                              lambda: w if (w := evaluate(b, second, "innerWidth")) > docked else None)
+
+    def widths():
+        return [evaluate(b, s, "document.hidden ? 0 : innerWidth") for s in (first, second)]
+
+    # The edge strip is a few pixels wide and starts at the window's visible edge, which on
+    # Windows lies inside the reported bounds (the invisible resize border): sweep both.
+    edge = itertools.cycle((left + dx, y) for dx in (2, 5, 9, 12))
+    wait("hovering the window edge flies the sidebar out", lambda: hover(next(edge)) or shown(), b.proc)
+    row = tabs.settled_tab_row(b, wait, "Origin", pinned=False)
+    start = tuple(map(round, b.desktop.row_point(row)))
+    b.desktop.require_own_point(start)
+    hover(start)
+    press(start)
+    try:
+        for i in range(1, 13):
+            time.sleep(.025)
+            drag_to(tuple(round(a + (c - a) * i / 12) for a, c in zip(start, on_page)))
+        held = itertools.cycle((on_page, (on_page[0] + 2, on_page[1] + 1)))
+        wait("flyout closes under the held drag", lambda: drag_to(next(held)) or not shown(), b.proc)
+        for i in range(1, 7):
+            time.sleep(.025)
+            drag_to(tuple(round(a + (c - a) * i / 6) for a, c in zip(on_page, drop)))
+    finally:
+        release(drop)
+    wait("two visible narrower pages", lambda: all(0 < w < full for w in widths()), b.proc)
+
+
 def tearoff(b, wait, base):
     original = layout.probe_target(b)
     target, _ = new_tab(b, wait, "Detach")
@@ -66,25 +127,14 @@ def tearoff(b, wait, base):
     start = b.desktop.row_point(row)
     b.desktop.require_own_point(start)
     end = (950, start[1])
-    if sys.platform == "darwin":
-        from mac import Q
-        def send(kind, point):
-            Q.CGEventPost(Q.kCGHIDEventTap,
-                          Q.CGEventCreateMouseEvent(None, kind, point, Q.kCGMouseButtonLeft))
-        send(Q.kCGEventMouseMoved, start)
-        send(Q.kCGEventLeftMouseDown, start)
-        move = lambda point: send(Q.kCGEventLeftMouseDragged, point)
-        release = lambda: send(Q.kCGEventLeftMouseUp, end)
-    else:
-        from pywinauto import mouse
-        mouse.press(coords=start)
-        move = lambda point: mouse.move(coords=point)
-        release = lambda: mouse.release(coords=end)
+    hover, press, drag_to, release = pointer()
+    hover(start)
+    press(start)
     try:
         for i in range(1, 13):
-            move((round(start[0] + (950 - start[0]) * i / 12), start[1]))
+            drag_to((round(start[0] + (950 - start[0]) * i / 12), start[1]))
     finally:
-        release()
+        release(end)
     wait("detached page in its own window", lambda: window(original) == source
          and window(target) != source, b.proc)
 
@@ -335,11 +385,16 @@ def system_playback(b, wait, base):
         raise
 
 
-def run(exe, lib, launch, wait, seed_compact_spaces):
+def run(exe, lib, launch, wait, seed_compact_spaces, *, flyout_drag=True):
     failed = []
     start = time.monotonic()
+    cases = [split, flyout_split, tearoff, mru, undo, peek, little_zan, downloads, theme, system_playback]
+    if not flyout_drag:
+        # The pinned 0.6.0 hosts drop a drag once the flyout it started in has closed (#1488, #1502).
+        cases.remove(flyout_split)
+        print("SKIP flyout_split: the pinned host predates 0.6.1", flush=True)
     with search_provider() as (base, _, _):
-        for case in (split, tearoff, mru, undo, peek, little_zan, downloads, theme, system_playback):
+        for case in cases:
             name = case.__name__
             print(f"::group::Extended {name}", flush=True)
             try:
