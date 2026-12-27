@@ -277,9 +277,43 @@ _DRM_FAILURE_TOASTS = (
     "System Playback failed. Using standard mode.",
     "System Playback stopped. Using standard mode.",
 )
-_DRM_FATAL_LOG_MARKERS = ("could not be made", "0x80004005", "told -1")
-_DRM_LOG_AUDIT_NEEDLES = ("view ", "webview2", "slow open_ms")
-_DRM_LOG_DIAG_NEEDLES = ("view ", "webview2", "slow open_ms", "could not be made", "0x80004005", "told ", "drm", "fail", "error")
+_DRM_FATAL_LOG_MARKERS = (
+    "could not be made",
+    "0x80004005",
+    "told -1",
+    "webview2 environment creation failed",
+    "webview2environment10 unavailable",
+)
+_DRM_LOG_AUDIT_NEEDLES = ("view ", "webview2", "slow open_ms", "[zan-drm-webview]")
+_DRM_LOG_DIAG_NEEDLES = (
+    "view ",
+    "webview2",
+    "slow open_ms",
+    "[zan-drm-webview]",
+    "could not be made",
+    "0x80004005",
+    "told ",
+    "drm",
+    "fail",
+    "error",
+)
+
+
+def win_drm_webview_created(log_text):
+    lower = log_text.lower()
+    if "web view made" in lower:
+        return True
+    return any("[zan-drm-webview] opened" in ln and "error=0" in ln for ln in lower.splitlines())
+
+
+def win_drm_webview_activated(log_text):
+    lower = log_text.lower()
+    if "web view made" in lower and "told 1" in lower:
+        return True
+    lines = lower.splitlines()
+    opened_ok = any("[zan-drm-webview] opened" in ln and "error=0" in ln for ln in lines)
+    loaded_ok = any("[zan-drm-webview] loaded" in ln and "error=0" in ln for ln in lines)
+    return opened_ok and loaded_ok
 
 
 def _read_drm_log_lines(stderr_path):
@@ -329,11 +363,11 @@ def system_playback(b, wait, base):
             fatal = [m for m in _DRM_FATAL_LOG_MARKERS if m in log_text]
             if fatal:
                 raise AssertionError(f"System Playback fatal degradation ({msg}): matched {fatal}")
-            if sys.platform == "win32" and "web view made" not in log_text:
+            if sys.platform == "win32" and not win_drm_webview_created(log_text):
                 raise AssertionError(
-                    f"System Playback degraded ({msg}) without 'web view made' in browser log"
+                    f"System Playback degraded ({msg}) without WebView2 creation log in browser log"
                 )
-            if sys.platform == "win32" and not retried and "web view made" in log_text:
+            if sys.platform == "win32" and not retried and win_drm_webview_created(log_text):
                 raise _ColdStartRetry(msg)
             raise AssertionError(f"System Playback degraded: {msg}")
         badges = tabs.find_control(b.desktop, "Using System Playback", "Button")
@@ -354,9 +388,8 @@ def system_playback(b, wait, base):
             wait("System Playback active (warm retry)", active_badge, b.proc, seconds=30)
 
         if sys.platform == "win32":
-            wait("Windows WebView2 activation log (web view made + told 1)",
-                 lambda: (txt := "\n".join(_read_drm_log_lines(stderr_path)).lower())
-                 and "web view made" in txt and "told 1" in txt,
+            wait("Windows WebView2 activation log",
+                 lambda: win_drm_webview_activated("\n".join(_read_drm_log_lines(stderr_path))),
                  b.proc, seconds=5)
             log_text = "\n".join(_read_drm_log_lines(stderr_path)).lower()
             for marker in ("could not be made", "0x80004005"):

@@ -249,14 +249,37 @@ class DesktopInput:
                     if top_hwnd in remote_seen or deadline is None or clock() >= deadline or check_remote_with_local:
                         wrapper = _wrap_hwnd(top_hwnd)
                         if wrapper is not None:
+                            descendants_failed = False
                             try:
                                 surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
                             except (COMError, KeyError, ElementNotFoundError):
+                                descendants_failed = True
                                 if top_hwnd in remote_seen:
                                     continue
                                 if not handles:
                                     miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
                                 surfaces = []
+                            if not surfaces and not descendants_failed:
+                                # Invar's InvarWebViewChild WM_GETOBJECT provider truncates parent
+                                # FindAll(TreeScope_Descendants) on Chrome_WidgetWin_1 (reported
+                                # upstream to AFK-surf/invar); fall back to direct children and skip
+                                # InvarWebViewChild so BrowserRootView's ZanRemoteInputViewWin is found.
+                                children_fn = getattr(wrapper, "children", None)
+                                if callable(children_fn):
+                                    try:
+                                        direct_children = children_fn()
+                                    except (COMError, KeyError, ElementNotFoundError):
+                                        direct_children = ()
+                                    found = []
+                                    for child in direct_children:
+                                        info = getattr(child, "element_info", None)
+                                        if getattr(info, "class_name", None) == "InvarWebViewChild":
+                                            continue
+                                        try:
+                                            found.extend(child.descendants(class_name=REMOTE_SURFACE_CLASS))
+                                        except (COMError, KeyError, ElementNotFoundError):
+                                            continue
+                                    surfaces = found
                             if surfaces:
                                 for surface in surfaces:
                                     rid = _remote_surface_runtime_id(surface)
