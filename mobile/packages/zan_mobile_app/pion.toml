@@ -3,7 +3,9 @@ name = "zan_mobile_app"
 version = "0.1.0"
 
 [dependencies]
+json = { std = true }
 mobile_core = { workspace = true }
+zan_sync_core = { workspace = true }
 mobile_ui = { workspace = true }
 mobile_tokens = { workspace = true }
 collections = { workspace = true }

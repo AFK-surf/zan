@@ -2,10 +2,12 @@
 members = [
   "packages/mobile_core",
   "packages/zan_mobile_app",
+  "packages/mobile_worker",
 ]
 
 [workspace.dependencies]
 mobile_core = { path = "packages/mobile_core" }
+zan_mobile_app = { path = "packages/zan_mobile_app" }
 zan_sync_core = { path = "../sync/pion/core" }
 dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/dal" }
 seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/seep_webdav" }

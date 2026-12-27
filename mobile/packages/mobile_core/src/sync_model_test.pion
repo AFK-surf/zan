@@ -256,3 +256,19 @@ test "parity 4: unknown platform, corrupt/truncated JSONL, valid final line at E
   let view = project_desktop_sync_view(zan_sync_core::empty_spaces_doc(), [dev], history_visits=visits)
   debug_assert(view.other_devices.length() == 1 && view.other_devices[0].0.platform == Platform::Unknown("visionos"), "unknown platform preserved")
 }
+
+test "desktop spaces.json object theme passes strict validation while wrong types are rejected" {
+  let obj_theme = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"theme\":{\"mode\":\"dark\",\"accent\":\"#112233\"},\"updated_at_ms\":4000}]}"
+  debug_assert(validate_spaces_doc_json_strict(obj_theme).is_ok(), "object theme must pass")
+  let str_theme = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"theme\":\"ocean\",\"updated_at_ms\":4000}]}"
+  debug_assert(validate_spaces_doc_json_strict(str_theme).is_ok(), "string theme must pass")
+  let null_theme = "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"theme\":null,\"updated_at_ms\":4000}]}"
+  debug_assert(validate_spaces_doc_json_strict(null_theme).is_ok(), "null theme must pass")
+  for bad in [
+    "{\"spaces\":[{\"id\":\"sp-1\",\"theme\":42,\"updated_at_ms\":4000}]}",
+    "{\"spaces\":[{\"id\":\"sp-1\",\"theme\":true,\"updated_at_ms\":4000}]}",
+    "{\"spaces\":[{\"id\":\"sp-1\",\"theme\":[\"dark\"],\"updated_at_ms\":4000}]}",
+  ] {
+    debug_assert(validate_spaces_doc_json_strict(bad).is_err(), "invalid theme type must fail: " + bad)
+  }
+}
