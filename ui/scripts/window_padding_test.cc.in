@@ -339,23 +339,23 @@ int main(int argc, char** argv) {
       vts_stub.right_active = false;
       vts_stub.shadow_room = 0;
     }
-    // C1, C2, C3: zan_sidebar_right requires zan_rail_in_place and latches it.
+    // A fullscreen flyout keeps its side without the rail until exit.
     {
       vts_stub.right_active = true;
-      vts_stub.latched_right = false;
-      vts_stub.set_right_calls = 0;
-      {
+      int calls = vts_stub.set_right_calls = 0;
+      for (bool fullscreen : {false, true, false}) {
+        layout_data_->window_state = fullscreen;
         const bool zan_rail_in_place = false;
 /* RAIL_SIDEBAR_RIGHT */
-        assert(!zan_sidebar_right && !vts_stub.latched_right &&
-               vts_stub.set_right_calls == 1);
+        assert(zan_sidebar_right == fullscreen);
+        assert(vts_stub.latched_right == fullscreen);
+        ++calls;
+        assert(vts_stub.set_right_calls == calls);
       }
-      {
-        const bool zan_rail_in_place = true;
+      const bool zan_rail_in_place = true;
 /* RAIL_SIDEBAR_RIGHT */
-        assert(zan_sidebar_right && vts_stub.latched_right &&
-               vts_stub.set_right_calls == 2);
-      }
+      assert(zan_sidebar_right && vts_stub.latched_right &&
+             vts_stub.set_right_calls == 4);
     }
     const bool zan_rail_in_place = true;
     const int vertical_tab_strip_width = 52;
