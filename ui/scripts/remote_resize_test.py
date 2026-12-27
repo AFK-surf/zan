@@ -17,6 +17,7 @@ GpuHardwareState QueryGpuHardwareState() { return hardware; }
 #include "chrome/browser/ui/zan/zan_remote_api.h"
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
+#include "chrome/browser/ui/zan/zan_remote_vsync_policy.h"
 #define VLOG(x) if (false) std::clog
 #define LOG(x) std::clog
 #define CHECK(x) assert(x)
@@ -178,9 +179,9 @@ struct Compositor {
   ContextFactory factory;
   CompositorObserver* observer = nullptr;
   CompositorAnimationObserver* anim_observer = nullptr;
+  uint64_t anim_gen = 0;
   bool visible = true;
-  int active_locks = 0;
-  int last_lock_timeout_ms = 0;
+  int active_locks = 0, last_lock_timeout_ms = 0;
   bool IsVisible() { return visible; }
   std::unique_ptr<CompositorLock> GetCompositorLock(void*, int timeout_ms) {
     last_lock_timeout_ms = timeout_ms;
@@ -188,20 +189,17 @@ struct Compositor {
   }
   ContextFactory* context_factory() { return &factory; }
   void Show(bool v) { visible = v; if (observer) observer->OnCompositorVisibilityChanged(this, v); }
-  void AddAnimationObserver(CompositorAnimationObserver* o) {
-    assert(!anim_observer);
-    anim_observer = o;
-  }
-  void RemoveAnimationObserver(CompositorAnimationObserver* o) {
-    assert(anim_observer == o);
-    anim_observer = nullptr;
-  }
+  void AddAnimationObserver(CompositorAnimationObserver* o) { assert(!anim_observer); anim_observer = o; ++anim_gen; }
+  void RemoveAnimationObserver(CompositorAnimationObserver* o) { assert(anim_observer == o); anim_observer = nullptr; }
   void Step() {
-    if (auto* o = anim_observer) o->OnAnimationStep({});
+    uint64_t seen = anim_gen;
+    for (int n = 0; anim_observer && n < 16; ++n) {
+      anim_observer->OnAnimationStep({});
+      if (!anim_observer || anim_gen == seen) break;
+      seen = anim_gen;
+    }
   }
-  void ShutdownAnimation() {
-    if (auto* o = anim_observer) o->OnCompositingShuttingDown(this);
-  }
+  void ShutdownAnimation() { if (auto* o = anim_observer) o->OnCompositingShuttingDown(this); }
 };
 struct LayerSolidColor {};
 struct LayerWithExternalTexture;
@@ -295,7 +293,7 @@ struct RailPresentation {
 struct RemoteHost : public ui::CompositorAnimationObserver {
   static constexpr int kVsyncFallbackMs = 16;
   RemoteHost() { set_check_active_duration(false); }
-  ~RemoteHost() override { DetachVsync(); }
+  ~RemoteHost() override { DetachVsync(true); }
   uint64_t epoch_ = 1;
   std::map<unsigned, Surface> surfaces_;
   struct Channel {
@@ -380,6 +378,7 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   bool wake_pending_ = false;
   bool wake_immediate_ = false;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
+  zan::RemoteVsyncStepPolicy vsync_step_;
   base::OneShotTimer timer_;
   int& delay = timer_.last_delay;
   int ticks = 0;

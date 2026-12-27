@@ -400,6 +400,27 @@ void TestContinuousPionAnimationVsyncNoFreeze() {
   assert(h.api.ticked == 3 && !s.flow.busy() && h.wake_pending_ && !h.wake_immediate_);
   assert(s.layer.compositor.anim_observer == &h);
   assert(h.timer_.IsRunning() && h.delay == RemoteHost::kVsyncFallbackMs);
+
+  // Subsequent VSync steps under Chromium's ObserverListPolicy::ALL must run at
+  // most one tick per BeginMainFrame without remove+re-add self-reentrancy, and
+  // cleanly detach once Wake() stops.
+  int remaining_wakes = 2;
+  h.api.on_tick = [&] {
+    if (remaining_wakes-- > 0) RemoteHost::Wake(&h);
+  };
+  const uint64_t gen_before = s.layer.compositor.anim_gen;
+  s.layer.compositor.Step();
+  assert(h.api.ticked == 4 && s.layer.compositor.anim_observer == &h);
+  assert(s.layer.compositor.anim_gen == gen_before);
+  assert(h.timer_.IsRunning() && h.delay == RemoteHost::kVsyncFallbackMs);
+
+  s.layer.compositor.Step();
+  assert(h.api.ticked == 5 && s.layer.compositor.anim_observer == &h);
+  assert(s.layer.compositor.anim_gen == gen_before);
+  assert(h.timer_.IsRunning() && h.delay == RemoteHost::kVsyncFallbackMs);
+
+  s.layer.compositor.Step();
+  assert(h.api.ticked == 6 && !s.layer.compositor.anim_observer && !h.timer_.IsRunning());
 }
 
 void TestParkPreservesBindingAndPoolOnReopen() {

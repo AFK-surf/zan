@@ -1284,7 +1284,7 @@ struct FakeRemoteHost {
   std::vector<int> detached_input_views;
   base::RepeatingClosureList fallback_callbacks_;
   struct GpuDataObs { void Reset() {} } gpu_data_observation_;
-  void DetachVsync() {}
+  void DetachVsync(bool = false) {}
 """
             + reset_gpu_src
             + r"""
@@ -2022,7 +2022,7 @@ class RemoteHostWin {
   std::map<int, int> rebinds_;
   int tick_calls = 0;
 
-  void DetachVsync() {}
+  void DetachVsync(bool = false) {}
   void Lost() { assert(false); }
   void ApplyDecision(WinRemoteDecision) { assert(false); }
   void FinishRebuild(uint64_t) { assert(false); }
@@ -2898,7 +2898,7 @@ class RemoteHostWin {
 
   double NowMs() { return static_cast<double>(now_ms_); }
   int64_t NowMsInt() { return now_ms_; }
-  void DetachVsync() {}
+  void DetachVsync(bool = false) {}
   void Schedule(int = 8) {}
   void SchedulePendingWake(SurfaceWin* = nullptr) {}
   void ScheduleVsync(ui::Compositor*) {}
@@ -3402,7 +3402,7 @@ class RemoteHostWin {
     api_s.host = this;
     current_host = this;
   }
-  void DetachVsync() {}
+  void DetachVsync(bool = false) {}
   void Lost() { assert(false); }
   void Connected(uint64_t, int) {}
   void Rebind(SurfaceWin&, int, bool) {}

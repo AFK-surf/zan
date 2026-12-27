@@ -371,6 +371,7 @@ source_set("zan") {
     "zan_profile_gate.cc",
     "zan_profile_gate.h",
     "zan_remote_pointer_policy.h",
+    "zan_remote_vsync_policy.h",
     "zan_shared_store.cc",
     "zan_shared_store.h",
     "zan_shell_view.cc",
