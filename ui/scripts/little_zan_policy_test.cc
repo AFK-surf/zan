@@ -56,21 +56,189 @@ int main() {
       !zan::LittleZanActivatedByLink(-zan::kLittleZanActivationMs - 1));
   static_assert(!zan::LittleZanActivatedByLink(3600e3));
 
-  // A link asking for a new tab or window opens in the window itself, only on
-  // a person's click; an in-place navigation needs none.
-  using zan::AllowLittleZanOpen;
+  // OpenURLFromTab routing: current tab loads in place without needing a
+  // gesture; new tab/window links load in place on user gesture; popups open
+  // in a real popup window on user gesture; other dispositions are denied.
+  using zan::LittleZanNewContentsRequest;
+  using zan::LittleZanOpenAction;
   using zan::LittleZanTarget;
+  using zan::ResolveLittleZanAddNewContents;
+  using zan::ResolveLittleZanOpenUrl;
   for (auto scheme : {"http", "https"}) {
     for (bool gesture : {false, true}) {
-      assert(AllowLittleZanOpen(scheme, LittleZanTarget::kCurrent, gesture));
-      assert(AllowLittleZanOpen(scheme, LittleZanTarget::kNewTabOrWindow,
-                                gesture) == gesture);
-      assert(!AllowLittleZanOpen(scheme, LittleZanTarget::kOther, gesture));
+      assert(ResolveLittleZanOpenUrl(scheme, LittleZanTarget::kCurrent,
+                                     gesture) ==
+             LittleZanOpenAction::kLoadInPlace);
+      assert(ResolveLittleZanOpenUrl(scheme, LittleZanTarget::kNewTabOrWindow,
+                                     gesture) ==
+             (gesture ? LittleZanOpenAction::kLoadInPlace
+                      : LittleZanOpenAction::kDeny));
+      assert(ResolveLittleZanOpenUrl(scheme, LittleZanTarget::kPopup,
+                                     gesture) ==
+             (gesture ? LittleZanOpenAction::kOpenPopup
+                      : LittleZanOpenAction::kDeny));
+      assert(ResolveLittleZanOpenUrl(scheme, LittleZanTarget::kOther,
+                                     gesture) == LittleZanOpenAction::kDeny);
     }
   }
-  for (auto scheme : {"", "file", "chrome", "data", "javascript", "blob"}) {
-    assert(!AllowLittleZanOpen(scheme, LittleZanTarget::kCurrent, true));
-    assert(!AllowLittleZanOpen(scheme, LittleZanTarget::kNewTabOrWindow, true));
+  for (auto scheme : {"", "about", "file", "chrome", "data", "javascript",
+                      "blob"}) {
+    assert(ResolveLittleZanOpenUrl(scheme, LittleZanTarget::kCurrent, true) ==
+           LittleZanOpenAction::kDeny);
+    assert(ResolveLittleZanOpenUrl(scheme, LittleZanTarget::kNewTabOrWindow,
+                                   true) == LittleZanOpenAction::kDeny);
+    assert(ResolveLittleZanOpenUrl(scheme, LittleZanTarget::kPopup, true) ==
+           LittleZanOpenAction::kDeny);
+  }
+
+  // AddNewContents routing:
+  // 1) Ordinary opener-suppressed target=_blank http(s) link loads in place.
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kNewTabOrWindow,
+          .user_gesture = true,
+      }) == LittleZanOpenAction::kLoadInPlace);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "http",
+          .target = LittleZanTarget::kNewTabOrWindow,
+          .user_gesture = true,
+      }) == LittleZanOpenAction::kLoadInPlace);
+  // 2) Google Sign-In / OAuth popups (kNewPopup with opener) open as real
+  //    popups, including window.open("", ...) / about:blank before redirect.
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kPopup,
+          .user_gesture = true,
+          .has_opener = true,
+          .has_popup_features = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "",
+          .is_empty_or_about_blank = true,
+          .target = LittleZanTarget::kPopup,
+          .user_gesture = true,
+          .has_opener = true,
+          .has_popup_features = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "about",
+          .is_empty_or_about_blank = true,
+          .target = LittleZanTarget::kPopup,
+          .user_gesture = true,
+          .has_opener = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  // 3) Opener-retaining window.open(url, "_blank") without popup features
+  //    still opens a real popup to preserve window.opener and WindowProxy.
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kNewTabOrWindow,
+          .user_gesture = true,
+          .has_opener = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "",
+          .is_empty_or_about_blank = true,
+          .target = LittleZanTarget::kNewTabOrWindow,
+          .user_gesture = true,
+          .has_opener = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  // 4) Opener-suppressed popups (noopener + popup features) and cross-window
+  //    POST forms preserve their dedicated popup WebContents for http(s),
+  //    while refusing dead opener-less blank popups.
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kPopup,
+          .user_gesture = true,
+          .has_opener = false,
+          .has_popup_features = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kNewTabOrWindow,
+          .user_gesture = true,
+          .has_opener = false,
+          .has_popup_features = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kNewTabOrWindow,
+          .user_gesture = true,
+          .has_opener = false,
+          .has_post_data = true,
+      }) == LittleZanOpenAction::kOpenPopup);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "",
+          .is_empty_or_about_blank = true,
+          .target = LittleZanTarget::kPopup,
+          .user_gesture = true,
+          .has_opener = false,
+      }) == LittleZanOpenAction::kDeny);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "about",
+          .is_empty_or_about_blank = true,
+          .target = LittleZanTarget::kPopup,
+          .user_gesture = true,
+          .has_opener = false,
+      }) == LittleZanOpenAction::kDeny);
+  // 5) No user gesture, disallowed targets (kCurrent / kOther), or disallowed
+  //    schemes are always denied even with opener or popup features.
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kPopup,
+          .user_gesture = false,
+          .has_opener = true,
+          .has_popup_features = true,
+      }) == LittleZanOpenAction::kDeny);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kNewTabOrWindow,
+          .user_gesture = false,
+          .has_opener = true,
+      }) == LittleZanOpenAction::kDeny);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kCurrent,
+          .user_gesture = true,
+          .has_opener = true,
+      }) == LittleZanOpenAction::kDeny);
+  static_assert(
+      ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+          .scheme = "https",
+          .target = LittleZanTarget::kOther,
+          .user_gesture = true,
+          .has_opener = true,
+      }) == LittleZanOpenAction::kDeny);
+  for (auto scheme : {"file", "chrome", "data", "javascript", "blob",
+                      "chrome-extension", "about"}) {
+    assert(ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+               .scheme = scheme,
+               .is_empty_or_about_blank = false,
+               .target = LittleZanTarget::kPopup,
+               .user_gesture = true,
+               .has_opener = true,
+               .has_popup_features = true,
+           }) == LittleZanOpenAction::kDeny);
+    assert(ResolveLittleZanAddNewContents(LittleZanNewContentsRequest{
+               .scheme = scheme,
+               .is_empty_or_about_blank = false,
+               .target = LittleZanTarget::kNewTabOrWindow,
+               .user_gesture = true,
+           }) == LittleZanOpenAction::kDeny);
   }
 
   assert(LittleZanSpaceMatches("Default", "", "legacy"));

@@ -231,6 +231,7 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
 // Takes the front back from a window that took it by itself while Zan starts.
 @interface ZanLittleFront : NSObject
 - (instancetype)initWithWindow:(NSWindow*)window;
+- (void)releaseHold;
 @end
 @implementation ZanLittleFront {
   __weak NSWindow* _window;
@@ -251,6 +252,13 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
     }
   }
   return self;
+}
+- (void)releaseHold {
+  _window = nil;
+  [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (void)dealloc {
+  [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 - (void)lost:(NSNotification*)note {
   NSWindow* window = _window;
@@ -276,9 +284,12 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
     return;
   }
   // (the window taking the front is still being ordered in)
+  __weak ZanLittleFront* weakSelf = self;
   dispatch_async(dispatch_get_main_queue(), ^{
-    if (window.visible && !window.miniaturized) {
-      [window makeKeyAndOrderFront:nil];
+    ZanLittleFront* strongSelf = weakSelf;
+    NSWindow* target = strongSelf ? strongSelf->_window : nil;
+    if (target.visible && !target.miniaturized) {
+      [target makeKeyAndOrderFront:nil];
     }
   });
 }
@@ -292,6 +303,8 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
 @end
 
 namespace {
+
+char kLittleFrontKey;
 
 // When Zan last became the active app, and the window a link opened just
 // before it did (the link and the activation come in either order). In
@@ -403,9 +416,18 @@ void PresentLittleZanWindow(NSWindow* window, bool from_outside) {
       return;
     }
   }
-  static char key;
-  objc_setAssociatedObject(window, &key,
+  objc_setAssociatedObject(window, &kLittleFrontKey,
                            [[ZanLittleFront alloc] initWithWindow:window],
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+void ReleaseLittleZanFrontWindow(NSWindow* window) {
+  if (!window) {
+    return;
+  }
+  ZanLittleFront* front = objc_getAssociatedObject(window, &kLittleFrontKey);
+  [front releaseHold];
+  objc_setAssociatedObject(window, &kLittleFrontKey, nil,
                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 

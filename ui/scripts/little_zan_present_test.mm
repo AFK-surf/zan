@@ -340,6 +340,39 @@ int main(int argc, char** argv) {
     Spin(0.3);
     Check(little.keyWindow && Over(little, browser),
           "took the front back from the browser window, and lies over it");
+
+    // Releasing the front hold on the same window that just proved it reclaims
+    // focus cancels both an already-queued async reclaim and later activation
+    // notices (e.g. when Little Zan opens an OAuth popup window).
+    NSWindow* popup = MakeWindow(NSInsetRect(asked, 80, 60), false);
+    popup.title = @"OAuth popup";
+    [popup makeKeyAndOrderFront:nil];
+    // `makeKeyAndOrderFront:` synchronously notifies ZanLittleFront::lost:,
+    // queueing a main-queue reclaim; releasing before the queue drains must
+    // cancel that reclaim so `popup` keeps focus.
+    zan::ReleaseLittleZanFrontWindow(little);
+    __block bool drained = false;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      drained = true;
+    });
+    for (int i = 0; i < 50 && !drained; ++i) {
+      Spin(0.01);
+    }
+    Check(drained, "main queue drained");
+    Check(popup.keyWindow && Over(popup, little),
+          "releasing the front hold cancels queued reclaim and lets popup stay in front");
+    // A subsequent activation of another window stays uncontested too.
+    [browser makeKeyAndOrderFront:nil];
+    drained = false;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      drained = true;
+    });
+    for (int i = 0; i < 50 && !drained; ++i) {
+      Spin(0.01);
+    }
+    Check(drained && browser.keyWindow && Over(browser, little),
+          "subsequent activation after release stays uncontested");
+    [popup close];
     [little close];
     Spin(0.1);
 

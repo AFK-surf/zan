@@ -80,6 +80,7 @@
 namespace zan {
 
 void PresentLittleZanWindow(NSWindow* window, bool from_outside);
+void ReleaseLittleZanFrontWindow(NSWindow* window);
 
 bool DismissLittleZanWindow(NSWindow* window, void (^done)());
 
@@ -93,6 +94,12 @@ bool DismissLittleZan(views::Widget* widget, base::RepeatingClosure done) {
 void PresentLittleZan(views::Widget* widget, bool from_outside) {
   PresentLittleZanWindow(widget->GetNativeWindow().GetNativeNSWindow(),
                          from_outside);
+}
+
+void ReleaseLittleZanFront(views::Widget* widget) {
+  if (widget && !widget->IsClosed()) {
+    ReleaseLittleZanFrontWindow(widget->GetNativeWindow().GetNativeNSWindow());
+  }
 }
 
 class LittleZanNativeWidget final : public views::NativeWidgetMac {

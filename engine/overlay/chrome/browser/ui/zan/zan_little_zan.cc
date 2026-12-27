@@ -37,6 +37,8 @@
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/startup/startup_tab.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_context_menu_widget.h"
@@ -82,6 +84,7 @@
 #include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "content/public/browser/zan_created_window_info.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/page_zoom.h"
 #include "content/public/common/referrer.h"
@@ -90,6 +93,7 @@
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
+#include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
@@ -133,6 +137,7 @@ views::NativeWidget* CreateLittleZanNativeWidget(
     base::RepeatingClosure on_fullscreen_complete);
 std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
 void PresentLittleZan(views::Widget*, bool from_outside);
+void ReleaseLittleZanFront(views::Widget*);
 // Shrinks the window back into the link it came from, then runs `done`; false
 // when it closes as it is (Reduce Motion, hidden, full screen, ...).
 bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
@@ -1792,7 +1797,7 @@ class LittleZan final : public views::WidgetDelegate,
       content::WebContents* source,
       const content::OpenURLParams& params,
       base::OnceCallback<void(content::NavigationHandle&)> callback) override {
-    if (source != contents_.get()) {
+    if (source != contents_.get() || before_unload_) {
       return nullptr;
     }
     if (ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
@@ -1800,9 +1805,35 @@ class LittleZan final : public views::WidgetDelegate,
             params.initiator_origin, content::WeakDocumentPtr())) {
       return nullptr;
     }
-    if (!AllowLittleZanOpen(params.url.scheme(), TargetOf(params.disposition),
-                            params.user_gesture)) {
+    const LittleZanOpenAction action = ResolveLittleZanOpenUrl(
+        params.url.scheme(), TargetOf(params.disposition), params.user_gesture);
+    if (action == LittleZanOpenAction::kDeny) {
       return nullptr;
+    }
+    if (action == LittleZanOpenAction::kOpenPopup) {
+      if (!profile_ || !widget_ || widget_->IsClosed()) {
+        return nullptr;
+      }
+#if BUILDFLAG(IS_MAC)
+      ReleaseLittleZanFront(widget_.get());
+#endif
+      NavigateParams nav_params(profile_, params.url, params.transition);
+      nav_params.FillNavigateParamsFromOpenURLParams(params);
+      nav_params.initiating_profile = profile_;
+      nav_params.source_contents = source;
+      nav_params.disposition = WindowOpenDisposition::kNewPopup;
+      nav_params.window_action = NavigateParams::WindowAction::kShowWindow;
+      nav_params.should_trigger_session_restore = false;
+      base::WeakPtr<content::NavigationHandle> navigation =
+          ::Navigate(&nav_params);
+      base::WeakPtr<content::WebContents> opened =
+          nav_params.navigated_or_inserted_contents
+              ? nav_params.navigated_or_inserted_contents->GetWeakPtr()
+              : nullptr;
+      if (navigation && callback) {
+        std::move(callback).Run(*navigation);
+      }
+      return opened.get();
     }
     auto navigation = source->GetController().LoadURLWithParams(
         content::NavigationController::LoadURLParams(params));
@@ -1812,20 +1843,22 @@ class LittleZan final : public views::WidgetDelegate,
     return source;
   }
 
-  // target=_blank and window.open(): the page the link asked a new window for
-  // loads in this one, and the window Chromium made for it is dropped.
+  // Ordinary target=_blank links load in-place; popups, opener-retaining
+  // windows (e.g. OAuth / Google Sign-In), and cross-window POST forms open in
+  // a real Chromium popup window so `new_contents` and `window.opener` survive.
   content::WebContents* AddNewContents(
       content::WebContents* source,
       std::unique_ptr<content::WebContents> new_contents,
       const GURL& target_url,
       WindowOpenDisposition disposition,
-      const blink::mojom::WindowFeatures&,
+      const blink::mojom::WindowFeatures& window_features,
       bool user_gesture,
       bool* was_blocked) override {
     if (was_blocked) {
       *was_blocked = true;
     }
-    if (source != contents_.get()) {
+    if (source != contents_.get() || !new_contents || !profile_ || !widget_ ||
+        widget_->IsClosed() || before_unload_) {
       return nullptr;
     }
     if (ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
@@ -1833,13 +1866,57 @@ class LittleZan final : public views::WidgetDelegate,
             std::nullopt, content::WeakDocumentPtr())) {
       return nullptr;
     }
-    if (!AllowLittleZanOpen(target_url.scheme(), TargetOf(disposition),
-                            user_gesture)) {
+    const CreatedWindowInfo* created_info =
+        GetCreatedWindowInfo(new_contents.get());
+    const bool has_opener = new_contents->HasOpener();
+    const bool has_popup_features =
+        window_features.is_popup || window_features.has_x ||
+        window_features.has_y || window_features.has_width ||
+        window_features.has_height;
+    const bool has_post_data = created_info && created_info->has_post_data;
+    const LittleZanOpenAction action = ResolveLittleZanAddNewContents({
+        .scheme = target_url.scheme(),
+        .is_empty_or_about_blank =
+            target_url.is_empty() || target_url.IsAboutBlank(),
+        .target = TargetOf(disposition),
+        .user_gesture = user_gesture,
+        .has_opener = has_opener,
+        .has_popup_features = has_popup_features,
+        .has_post_data = has_post_data,
+    });
+    if (action == LittleZanOpenAction::kDeny) {
       return nullptr;
+    }
+    if (action == LittleZanOpenAction::kOpenPopup) {
+#if BUILDFLAG(IS_MAC)
+      ReleaseLittleZanFront(widget_.get());
+#endif
+      base::WeakPtr<content::WebContents> weak_new =
+          new_contents->GetWeakPtr();
+      NavigateParams nav_params(profile_, target_url, ui::PAGE_TRANSITION_LINK);
+      nav_params.contents_to_insert = std::move(new_contents);
+      nav_params.source_contents = source;
+      nav_params.disposition = WindowOpenDisposition::kNewPopup;
+      nav_params.window_features = window_features;
+      nav_params.window_action = NavigateParams::WindowAction::kShowWindow;
+      nav_params.user_gesture = true;
+      nav_params.original_user_gesture = user_gesture;
+      nav_params.opened_by_another_window = true;
+      nav_params.should_trigger_session_restore = false;
+      ::Navigate(&nav_params);
+      content::WebContents* inserted =
+          weak_new ? nav_params.navigated_or_inserted_contents.get() : nullptr;
+      if (inserted && was_blocked) {
+        *was_blocked = false;
+      }
+      return inserted;
     }
     // As the link itself would navigate: from the page, not typed by a person
     // (SameSite cookies, Sec-Fetch-Site), and with no referrer.
     auto* frame = source->GetPrimaryMainFrame();
+    if (!frame) {
+      return nullptr;
+    }
     content::NavigationController::LoadURLParams load(target_url);
     load.transition_type = ui::PAGE_TRANSITION_LINK;
     load.is_renderer_initiated = true;
@@ -1857,8 +1934,9 @@ class LittleZan final : public views::WidgetDelegate,
       case WindowOpenDisposition::kNewForegroundTab:
       case WindowOpenDisposition::kNewBackgroundTab:
       case WindowOpenDisposition::kNewWindow:
-      case WindowOpenDisposition::kNewPopup:
         return LittleZanTarget::kNewTabOrWindow;
+      case WindowOpenDisposition::kNewPopup:
+        return LittleZanTarget::kPopup;
       default:
         return LittleZanTarget::kOther;
     }

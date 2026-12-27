@@ -473,17 +473,68 @@ constexpr bool AllowLittleZanNavigation(std::string_view scheme) {
   return AllowLittleZan(scheme, LittleZanSource::kMenu, false);
 }
 
-// Little Zan has one page and no tab strip: a link that asks for a new tab or
-// window (target=_blank, Cmd/Ctrl+click, middle click, window.open) opens in
-// the window itself. There is no popup blocker here, so only when a person
-// clicked. Every other disposition (save to disk, off the record) is refused.
-enum class LittleZanTarget { kCurrent, kNewTabOrWindow, kOther };
-constexpr bool AllowLittleZanOpen(std::string_view scheme,
-                                  LittleZanTarget target,
-                                  bool user_gesture) {
-  return AllowLittleZanNavigation(scheme) &&
-         (target == LittleZanTarget::kCurrent ||
-          (target == LittleZanTarget::kNewTabOrWindow && user_gesture));
+// Little Zan has one page and no tab strip: ordinary links asking for a new
+// tab or window (target=_blank without opener, Cmd/Ctrl+click, middle click)
+// open in place. Popups, opener-retaining windows (OAuth / Google Sign-In
+// relying on window.opener and window.close()), and cross-window POST forms
+// must open in a real popup window so the opener page and WindowProxy survive.
+// There is no popup blocker here, so every non-current target requires a user
+// gesture; every other disposition (save to disk, off the record) is refused.
+enum class LittleZanTarget { kCurrent, kNewTabOrWindow, kPopup, kOther };
+enum class LittleZanOpenAction { kDeny, kLoadInPlace, kOpenPopup };
+
+constexpr LittleZanOpenAction ResolveLittleZanOpenUrl(
+    std::string_view scheme,
+    LittleZanTarget target,
+    bool user_gesture) noexcept {
+  if (!AllowLittleZanNavigation(scheme)) {
+    return LittleZanOpenAction::kDeny;
+  }
+  switch (target) {
+    case LittleZanTarget::kCurrent:
+      return LittleZanOpenAction::kLoadInPlace;
+    case LittleZanTarget::kNewTabOrWindow:
+      return user_gesture ? LittleZanOpenAction::kLoadInPlace
+                          : LittleZanOpenAction::kDeny;
+    case LittleZanTarget::kPopup:
+      return user_gesture ? LittleZanOpenAction::kOpenPopup
+                          : LittleZanOpenAction::kDeny;
+    case LittleZanTarget::kOther:
+      return LittleZanOpenAction::kDeny;
+  }
+}
+
+struct LittleZanNewContentsRequest {
+  std::string_view scheme;
+  bool is_empty_or_about_blank = false;
+  LittleZanTarget target = LittleZanTarget::kOther;
+  bool user_gesture = false;
+  bool has_opener = false;
+  bool has_popup_features = false;
+  bool has_post_data = false;
+};
+
+constexpr LittleZanOpenAction ResolveLittleZanAddNewContents(
+    const LittleZanNewContentsRequest& req) noexcept {
+  if (!req.user_gesture) {
+    return LittleZanOpenAction::kDeny;
+  }
+  if (req.target != LittleZanTarget::kNewTabOrWindow &&
+      req.target != LittleZanTarget::kPopup) {
+    return LittleZanOpenAction::kDeny;
+  }
+  const bool preserve_window = req.target == LittleZanTarget::kPopup ||
+                               req.has_opener || req.has_popup_features ||
+                               req.has_post_data;
+  if (preserve_window) {
+    const bool allowed_url = AllowLittleZanNavigation(req.scheme) ||
+                             (req.has_opener && req.is_empty_or_about_blank);
+    return allowed_url ? LittleZanOpenAction::kOpenPopup
+                       : LittleZanOpenAction::kDeny;
+  }
+  return AllowLittleZanNavigation(req.scheme)
+             ? LittleZanOpenAction::kLoadInPlace
+             : LittleZanOpenAction::kDeny;
 }
 
 // Older Space records without an owner belong to the Default profile.
