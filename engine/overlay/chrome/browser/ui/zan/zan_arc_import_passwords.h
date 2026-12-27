@@ -73,9 +73,15 @@ bool CanonicalizeLogin(arc::Login& l);
 // Builds a Chromium `StoredCredential` (`Scheme::kHtml`, `Type::kImported`) from a normalized `arc::Login`.
 password_manager::StoredCredential BuildStoredCredential(const arc::Login& l, std::u16string password, int64_t now);
 
+struct PasswordScanSummary {
+  int count = 0;
+  std::string error;
+};
+
 // Blocking, and never asks for the source key: how many saved logins the profiles' Login Data hold that an import
-// would open (for the preview).
-int CountArcPasswords(const base::FilePath& user_data, const std::vector<std::string>& profiles);
+// would open (for the preview), preserving permission-denied and Windows lock errors.
+PasswordScanSummary CountArcPasswords(const base::FilePath& user_data,
+                                      const std::vector<std::string>& profiles);
 
 // Blocking: reads and decrypts saved logins using `shared_key`.
 std::unique_ptr<ZanArcImport::Logins> ReadArcLoginsWithKey(const arc::BrowserSource* source,

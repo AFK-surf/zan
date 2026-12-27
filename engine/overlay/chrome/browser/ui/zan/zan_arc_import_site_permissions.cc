@@ -7,7 +7,6 @@
 #include <utility>
 #include <vector>
 
-#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
@@ -80,22 +79,12 @@ ContentSetting ToChromiumContentSetting(arc::SitePermissionDecision decision) {
 arc::SitePermissionsStatus ReadPreferencesJson(const base::FilePath& pref_file, std::optional<arc::Json>& out) {
   out.reset();
   if (HasSymlinkInChain(pref_file)) return arc::SitePermissionsStatus::kReadFailed;
-  base::File probe(pref_file, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  if (!probe.IsValid()) {
-    const base::File::Error err = probe.error_details();
-    if (err == base::File::FILE_ERROR_NOT_FOUND) return arc::SitePermissionsStatus::kMissing;
-    if (err == base::File::FILE_ERROR_ACCESS_DENIED) return arc::SitePermissionsStatus::kPermissionDenied;
-    return arc::SitePermissionsStatus::kReadFailed;
-  }
-  base::File::Info info;
-  if (!probe.GetInfo(&info) || info.is_directory || info.size < 0 ||
-      static_cast<size_t>(info.size) > arc::kMaxSourceBytes) {
-    return arc::SitePermissionsStatus::kReadFailed;
-  }
-  probe.Close();
-  out = ReadArcJson(pref_file);
-  if (!out) return arc::SitePermissionsStatus::kReadFailed;
-  return arc::SitePermissionsStatus::kOk;
+  JsonReadResult read = ReadArcJsonWithStatus(pref_file);
+  out = std::move(read.json);
+  return read.status == OpenDbStatus::kOk                 ? arc::SitePermissionsStatus::kOk
+         : read.status == OpenDbStatus::kMissing          ? arc::SitePermissionsStatus::kMissing
+         : read.status == OpenDbStatus::kPermissionDenied ? arc::SitePermissionsStatus::kPermissionDenied
+                                                          : arc::SitePermissionsStatus::kReadFailed;
 }
 
 }  // namespace

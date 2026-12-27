@@ -2,6 +2,8 @@
 
 #import <Cocoa/Cocoa.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -79,6 +81,7 @@ arc::SafariReadStatus MapOpenStatus(OpenDbStatus st) {
       return arc::SafariReadStatus::kMissing;
     case OpenDbStatus::kPermissionDenied:
       return arc::SafariReadStatus::kPermissionDenied;
+    case OpenDbStatus::kLocked:
     case OpenDbStatus::kError:
       return arc::SafariReadStatus::kReadFailed;
   }
@@ -109,20 +112,7 @@ bool HasSymlinkAncestor(const base::FilePath& path, int levels) {
 OpenDbStatus ReadSmallRegularFile(const base::FilePath& path, int symlink_levels, size_t max_bytes, std::string& out) {
   out.clear();
   if (path.empty() || HasSymlinkAncestor(path, symlink_levels)) return OpenDbStatus::kError;
-  base::File f(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  if (!f.IsValid()) {
-    const base::File::Error err = f.error_details();
-    if (err == base::File::FILE_ERROR_NOT_FOUND) return OpenDbStatus::kMissing;
-    if (err == base::File::FILE_ERROR_ACCESS_DENIED) return OpenDbStatus::kPermissionDenied;
-    return OpenDbStatus::kError;
-  }
-  base::File::Info info;
-  if (!f.GetInfo(&info) || info.is_directory || info.size < 0 || static_cast<size_t>(info.size) > max_bytes) {
-    return OpenDbStatus::kError;
-  }
-  f.Close();
-  if (!base::ReadFileToStringWithMaxSize(path, &out, max_bytes)) return OpenDbStatus::kError;
-  return OpenDbStatus::kOk;
+  return ReadFileBytesExact(path, max_bytes, out);
 }
 
 // Reads Safari's `Cookies.binarycookies`: modern sandboxed container path first; only falls back to
@@ -161,9 +151,8 @@ OpenDbStatus ProbeDirReadable(const base::FilePath& dir, int symlink_levels) {
 
 bool SafariDirExists(const base::FilePath& root) {
   if (root.empty() || base::IsLink(root)) return false;
-  if (base::DirectoryExists(root)) return true;
-  base::File probe(root, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  return !probe.IsValid() && probe.error_details() == base::File::FILE_ERROR_ACCESS_DENIED;
+  struct stat st {};  // (stat() alone: opening the folder is what macOS guards)
+  return ::stat(root.value().c_str(), &st) == 0 ? S_ISDIR(st.st_mode) : errno == EPERM || errno == EACCES;
 }
 
 SafariBookmarksRead ReadSafariBookmarks(const base::FilePath& root) {
@@ -500,10 +489,14 @@ std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadSafariLocalStorage(const
   return read;
 }
 
-bool OpenSafariFullDiskAccessSettings() {
+bool OpenBrowserAccessSettings(arc::BrowserAccessPane pane) {
   @autoreleasepool {
     NSWorkspace* ws = [NSWorkspace sharedWorkspace];
     if (!ws) return false;
+    if (pane == arc::BrowserAccessPane::kFilesAndFolders) {
+      NSURL* url = [NSURL URLWithString:@(arc::kMacFilesAndFoldersUrlPrimary)];
+      return url && [ws openURL:url];
+    }
     NSURL* primary = [NSURL URLWithString:@(arc::kMacFullDiskAccessUrlPrimary)];
     if (primary && [ws openURL:primary]) return true;
     NSURL* fallback = [NSURL URLWithString:@(arc::kMacFullDiskAccessUrlFallback)];

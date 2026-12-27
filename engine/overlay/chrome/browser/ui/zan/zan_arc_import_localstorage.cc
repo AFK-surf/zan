@@ -69,33 +69,22 @@ arc::LocalStorageDbStatus MapOpenStatus(OpenDbStatus s) {
                                                 : arc::LocalStorageDbStatus::kReadFailed;
 }
 
-// Probes whether a file or directory exists, preserving EPERM/EACCES instead of treating it as missing.
+// Probes whether a file or directory exists, telling EPERM/EACCES and a Windows lock from missing.
 OpenDbStatus ProbePath(const base::FilePath& path, bool expect_dir) {
   if (base::IsLink(path)) return OpenDbStatus::kError;
-  if (expect_dir) {
-    if (base::DirectoryExists(path)) return OpenDbStatus::kOk;
-  } else {
-    base::File probe(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
-    if (probe.IsValid()) return OpenDbStatus::kOk;
-    if (probe.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) return OpenDbStatus::kPermissionDenied;
-    if (probe.error_details() == base::File::FILE_ERROR_NOT_FOUND) return OpenDbStatus::kMissing;
-    return OpenDbStatus::kError;
-  }
-  base::File probe(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  if (!probe.IsValid() && probe.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) {
-    return OpenDbStatus::kPermissionDenied;
-  }
-  return base::PathExists(path) ? OpenDbStatus::kError : OpenDbStatus::kMissing;
+  if (expect_dir && base::DirectoryExists(path)) return OpenDbStatus::kOk;
+  const OpenDbStatus st = ProbeImportRegularFile(path, /*note_ok=*/!expect_dir);
+  return expect_dir && st == OpenDbStatus::kOk ? OpenDbStatus::kError : st;
 }
 
 // Resolves which backend to read per M160 dom_storage_database.cc:905-912 & 949-952.
-// Never falls back silently across EPERM/EACCES.
+// Never falls back silently across EPERM/EACCES or a Windows lock.
 struct BackendProbe {
   arc::LocalStorageBackend backend = arc::LocalStorageBackend::kNone;
   arc::LocalStorageDbStatus error = arc::LocalStorageDbStatus::kOk;
 };
 
-// Checks whether a LevelDB directory has at least one regular file (excluding LOCK) without copying or opening it.
+// Checks whether a LevelDB directory has a regular file (excluding LOCK), and that all of them open, copying none.
 OpenDbStatus ProbeLevelDbNonEmpty(const base::FilePath& dir) {
   for (const base::FilePath& p : {dir, dir.DirName(), dir.DirName().DirName()}) {
     if (!p.empty() && base::IsLink(p)) return OpenDbStatus::kError;
@@ -105,25 +94,25 @@ OpenDbStatus ProbeLevelDbNonEmpty(const base::FilePath& dir) {
   base::FileEnumerator it(dir, /*recursive=*/false, base::FileEnumerator::FILES, base::FilePath::StringType(),
                           base::FileEnumerator::FolderSearchPolicy::MATCH_ONLY,
                           base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
-  for (base::FilePath p = it.Next(); !p.empty(); p = it.Next()) {
-    if (base::IsLink(p)) continue;
-    if (p.BaseName().value() == FILE_PATH_LITERAL("LOCK")) continue;
-    return OpenDbStatus::kOk;
-  }
+  const OpenDbStatus files = arc::ProbeFileSet(arc::kMaxLocalStorageDirFiles, [&]() -> std::optional<OpenDbStatus> {
+    base::FilePath p = it.Next();
+    while (!p.empty() && (base::IsLink(p) || p.BaseName().value() == FILE_PATH_LITERAL("LOCK"))) p = it.Next();
+    if (p.empty()) return std::nullopt;
+    return ProbeImportRegularFile(p);
+  });
+  if (arc::IsRefused(files)) return files;
   const base::File::Error err = it.GetError();
   if (err == base::File::FILE_ERROR_ACCESS_DENIED) return OpenDbStatus::kPermissionDenied;
   if (err == base::File::FILE_ERROR_NOT_FOUND) return OpenDbStatus::kMissing;
   if (err != base::File::FILE_OK) return OpenDbStatus::kError;
-  return OpenDbStatus::kMissing;
+  return files;
 }
 
 BackendProbe ProbeBackend(const base::FilePath& profile_path) {
   const OpenDbStatus sq = ProbePath(SqliteLocalStoragePath(profile_path), /*expect_dir=*/false);
-  if (sq == OpenDbStatus::kPermissionDenied) return {arc::LocalStorageBackend::kNone, arc::LocalStorageDbStatus::kPermissionDenied};
+  if (arc::IsRefused(sq)) return {arc::LocalStorageBackend::kNone, MapOpenStatus(sq)};
   const OpenDbStatus ldb = ProbeLevelDbNonEmpty(LevelDbLocalStoragePath(profile_path));
-  if (ldb == OpenDbStatus::kPermissionDenied && sq != OpenDbStatus::kOk) {
-    return {arc::LocalStorageBackend::kNone, arc::LocalStorageDbStatus::kPermissionDenied};
-  }
+  if (arc::IsRefused(ldb) && sq != OpenDbStatus::kOk) return {arc::LocalStorageBackend::kNone, MapOpenStatus(ldb)};
   const arc::LocalStorageBackend chosen =
       arc::ChooseLocalStorageBackend(sq == OpenDbStatus::kOk, ldb == OpenDbStatus::kOk);
   if (chosen == arc::LocalStorageBackend::kNone) {

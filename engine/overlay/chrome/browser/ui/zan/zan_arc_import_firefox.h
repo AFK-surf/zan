@@ -44,7 +44,11 @@ struct ZenWorkspacesRead {
 };
 
 // Blocking: parses `root/profiles.ini` and returns profiles whose directories exist (no symlinks) and hold data.
+// Where `profiles.ini` is refused or locked: one profile with an empty id, so the browser is still listed.
 std::vector<arc::SourceProfile> ExistingFirefoxProfiles(const base::FilePath& root);
+
+// Blocking: how `root/profiles.ini` opened.
+arc::OpenDbStatus FirefoxProfileListStatus(const base::FilePath& root);
 
 // Blocking: resolves `profile_id` (section name from `profiles.ini`, or default when empty) to its directory path.
 base::FilePath ResolveFirefoxProfileDir(const base::FilePath& root, std::string_view profile_id);
