@@ -4,4 +4,6 @@ version = "0.1.0"
 
 [dependencies]
 json = { std = true }
-zan_sync_core = { path = "../../../sync/pion/core" }
+zan_sync_core = { workspace = true }
+dal = { workspace = true }
+seep_webdav = { workspace = true }

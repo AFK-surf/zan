@@ -1,0 +1,336 @@
+///| Sans-IO Google Drive `drive.appdata` sync engine (`packages/dal` + `zan_sync_core`).
+///| - Fail-closed structural validation on `spaces.json`, `tabs.json`, `meta.json` before merge/write.
+///| - Exact HTTP status inspection (200/416/404) BEFORE `dal::parse_gdrive_read_response`.
+///| - Per-file history buckets (`replace_bucket` + `active_history_paths`) for full rebuild on reset/vanish.
+///| - Optional `should_cancel` hook checked before every read and every Drive write.
+import "dal"
+import "seep_webdav"
+import "zan_sync_core"
+
+let DRIVE_MAX_FILE_BYTES : Int64 = 33554432L
+let DRIVE_DEVICES_PREFIX : String = "v1/devices/"
+
+pub struct DriveSyncInput {
+  pub config : dal::GdriveConfig
+  pub self_device_id : String
+  pub platform : Platform
+  pub normal_tabs : Array[MobileTab]
+  pub pending_pins : Array[zan_sync_core::LwwEntry]
+  pub history_cursors : Map[String, (String, Int64)]
+  pub now_ms : Int64
+}
+
+pub struct DriveSyncOutput {
+  pub remote_spaces : Array[(String, zan_sync_core::SpacesDoc)]
+  pub other_devices : Array[zan_sync_core::OtherDeviceTabs]
+  pub history_visits : Array[zan_sync_core::HistoryVisit]
+  pub history_deletes : Array[zan_sync_core::HistoryDelete]
+  pub history_visit_buckets : Array[(String, Bool, Array[zan_sync_core::HistoryVisit])]
+  pub history_delete_buckets : Array[(String, Bool, Array[zan_sync_core::HistoryDelete])]
+  pub active_history_paths : Array[String]
+  pub file_ids : Map[String, String]
+  pub history_cursors : Map[String, (String, Int64)]
+  pub uploaded_pin_sigs : Array[(String, String)]
+  pub synced_at_ms : Int64
+}
+
+fn map_dal_error(err : dal::DalError) -> SyncFailureKind {
+  match err {
+    dal::DalError::AuthFailed(_, _) => SyncFailureKind::AuthExpired
+    dal::DalError::RateLimited(_, _, _) => SyncFailureKind::RateLimited
+    dal::DalError::InvalidConfig(_) => SyncFailureKind::MissingConfig
+    dal::DalError::Timeout(_) => SyncFailureKind::Offline
+    other => SyncFailureKind::TransportError(other.to_string())
+  }
+}
+
+fn map_transport_error(msg : String) -> SyncFailureKind {
+  let low = zan_sync_core::ascii_lower(msg)
+  if low.contains("offline") || low.contains("refused") || low.contains("timeout") || low.contains("unreachable") || low.contains("dns") { SyncFailureKind::Offline } else { SyncFailureKind::TransportError(msg) }
+}
+
+fn check_cancelled(should_cancel : () -> Bool) -> Result[Unit, SyncFailureKind] {
+  if should_cancel() { Err(SyncFailureKind::TransportError("cancelled")) } else { Ok(()) }
+}
+
+fn run_drive_req[T](req_res : Result[seep_webdav::HttpRequestSpec, dal::DalError], parse : (seep_webdav::HttpResponseView) -> Result[T, dal::DalError], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String]) -> Result[T, SyncFailureKind] {
+  let req = match req_res { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
+  let resp = match exec(req) { Ok(r) => r; Err(e) => return Err(map_transport_error(e)) }
+  match parse(resp) { Ok(v) => Ok(v); Err(e) => Err(map_dal_error(e)) }
+}
+
+fn list_all_device_files(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[Map[String, dal::GdrivePathEntry], SyncFailureKind] {
+  let grouped : Map[String, Array[dal::GdrivePathEntry]] = Map::new()
+  let seen : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  let mut completed = false
+  for _page in 0..<100 {
+    check_cancelled(should_cancel)?
+    let (page, entries) = run_drive_req(dal::gdrive_list_request(cfg, DRIVE_DEVICES_PREFIX, cursor, Some(1000)), fn(r) { dal::parse_gdrive_list_response(DRIVE_DEVICES_PREFIX, r) }, exec)?
+    for item in entries {
+      match grouped.get(item.0) { Some(list) => list.push(item.1); None => grouped.set(item.0, [item.1]) }
+    }
+    match page.next_cursor {
+      Some(tok) if tok != "" => {
+        if seen.get(tok) is Some(true) { return Err(SyncFailureKind::TransportError("duplicate pagination cursor")) }
+        seen.set(tok, true); cursor = Some(tok)
+      }
+      _ => { completed = true; break }
+    }
+  }
+  if !completed { return Err(SyncFailureKind::TransportError("Drive listing exceeded 100-page safety limit")) }
+  let resolved : Map[String, dal::GdrivePathEntry] = Map::new()
+  for path in grouped.keys() {
+    if grouped.get(path) is Some(list) && zan_sync_core::resolve_duplicate_gdrive_entries(list) is Some((w, _)) { resolved.set(path, w) }
+  }
+  Ok(resolved)
+}
+
+fn split_device_path(path : String) -> Option[(String, String)] {
+  if !path.starts_with(DRIVE_DEVICES_PREFIX) { return None }
+  let rest = path.slice(DRIVE_DEVICES_PREFIX.length(), path.length())
+  let slash = rest.index_of("/")
+  if slash <= 0 || slash + 1 >= rest.length() { None } else { Some((rest.slice(0, slash), rest.slice(slash + 1, rest.length()))) }
+}
+
+fn is_ascii_digit(b : Int) -> Bool { b >= 48 && b <= 57 }
+
+///| Matches desktop `history/YYYY-MM-DDTHH.jsonl` (27 bytes: `history/` + 13 + `.jsonl`).
+pub fn is_hour_bucket_rel_path(rel : String) -> Bool {
+  if !rel.starts_with("history/") || !rel.ends_with(".jsonl") || rel.length() != 27 { return false }
+  let b = rel.to_bytes()
+  is_ascii_digit(b[8].to_int()) && is_ascii_digit(b[9].to_int()) && is_ascii_digit(b[10].to_int()) && is_ascii_digit(b[11].to_int()) &&
+  b[12].to_int() == 45 && is_ascii_digit(b[13].to_int()) && is_ascii_digit(b[14].to_int()) &&
+  b[15].to_int() == 45 && is_ascii_digit(b[16].to_int()) && is_ascii_digit(b[17].to_int()) &&
+  b[18].to_int() == 84 && is_ascii_digit(b[19].to_int()) && is_ascii_digit(b[20].to_int())
+}
+
+fn concat_bytes(a : Bytes, b : Bytes) -> Bytes {
+  if a.length() == 0 { return b }
+  if b.length() == 0 { return a }
+  let out = Bytes::new(a.length() + b.length())
+  for i in 0..<a.length() { out[i] = a[i] }
+  for j in 0..<b.length() { out[a.length() + j] = b[j] }
+  out
+}
+
+fn fetch_drive_read_resp(cfg : dal::GdriveConfig, fid : String, rng : Option[dal::ByteRange], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String]) -> Result[seep_webdav::HttpResponseView, SyncFailureKind] {
+  let req = match dal::gdrive_read_request(cfg, fid, rng) { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
+  match exec(req) { Ok(r) => Ok(r); Err(e) => Err(map_transport_error(e)) }
+}
+
+fn read_drive_file_full(cfg : dal::GdriveConfig, fid : String, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String]) -> Result[dal::ReadResult, SyncFailureKind] {
+  let resp = fetch_drive_read_resp(cfg, fid, None, exec)?
+  match dal::parse_gdrive_read_response(resp, None, DRIVE_MAX_FILE_BYTES) { Ok(res) => Ok(res); Err(e) => Err(map_dal_error(e)) }
+}
+
+///| Write-side 32 MiB upload size pre-flight (hard cap `DRIVE_MAX_FILE_BYTES`, never raisable).
+pub fn check_drive_upload_size_limit(raw_json : String, max_bytes~ : Int64 = DRIVE_MAX_FILE_BYTES) -> Result[Unit, String] {
+  if max_bytes <= 0L || max_bytes > DRIVE_MAX_FILE_BYTES {
+    return Err("invalid upload size limit (" + max_bytes.to_string() + ", hard cap " + DRIVE_MAX_FILE_BYTES.to_string() + ")")
+  }
+  let sz = raw_json.to_bytes().length().to_int64()
+  if sz > max_bytes { Err("outbound upload exceeds size limit (" + sz.to_string() + " > " + max_bytes.to_string() + " bytes)") } else { Ok(()) }
+}
+
+///| Reads a remote append-only JSONL file to EOF, inspecting HTTP `200`/`416` BEFORE `dal::parse_gdrive_read_response`.
+///| Returns `(bytes, base_offset, was_reset)` so callers replace the per-file history bucket on any reset or offset-0 read.
+fn read_jsonl_to_eof(cfg : dal::GdriveConfig, entry : dal::GdrivePathEntry, prev_cursor : Option[(String, Int64)], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[(Bytes, Int64, Bool), SyncFailureKind] {
+  let mut was_reset = false
+  let mut base_off = match prev_cursor {
+    Some((pfid, poff)) => {
+      if pfid != entry.file_id {
+        was_reset = true; 0L
+      } else if poff > 0L {
+        match entry.size { Some(sz) if sz < poff => { was_reset = true; 0L }; _ => poff }
+      } else { 0L }
+    }
+    None => 0L
+  }
+  if base_off == 0L { was_reset = true }
+  if !was_reset && base_off > 0L && entry.size is Some(sz) && sz == base_off { return Ok((Bytes::new(0), base_off, false)) }
+  let mut buf = Bytes::new(0)
+  let mut cur = base_off
+  let mut reset_once = false
+  for _chunk in 0..<256 {
+    check_cancelled(should_cancel)?
+    let rng = if cur > 0L { Some(dal::ByteRange::{ start: cur, end_inclusive: None }) } else { None }
+    let resp = fetch_drive_read_resp(cfg, entry.file_id, rng, exec)?
+    if cur > 0L && resp.status == 200 {
+      if reset_once { return Err(SyncFailureKind::TransportError("unexpected repeated 200 on range read")) }
+      let res = match dal::parse_gdrive_read_response(resp, None, DRIVE_MAX_FILE_BYTES) { Ok(v) => v; Err(e) => return Err(map_dal_error(e)) }
+      return Ok((res.data, 0L, true))
+    }
+    if cur > 0L && resp.status == 416 {
+      if buf.length() == 0 && entry.size is Some(sz) && sz == cur { return Ok((buf, base_off, was_reset)) }
+      if reset_once { return Err(SyncFailureKind::TransportError("HTTP 416 after cursor reset")) }
+      reset_once = true; was_reset = true; base_off = 0L; cur = 0L; buf = Bytes::new(0)
+      continue
+    }
+    let res = match dal::parse_gdrive_read_response(resp, rng, DRIVE_MAX_FILE_BYTES) { Ok(v) => v; Err(e) => return Err(map_dal_error(e)) }
+    if base_off + buf.length().to_int64() + res.data.length().to_int64() > DRIVE_MAX_FILE_BYTES {
+      return Err(SyncFailureKind::TransportError("remote JSONL exceeds 32 MiB limit"))
+    }
+    buf = concat_bytes(buf, res.data)
+    cur = cur + res.data.length().to_int64()
+    if res.eof || res.data.length() == 0 { return Ok((buf, base_off, was_reset)) }
+  }
+  Err(SyncFailureKind::TransportError("JSONL chunk read exceeded safety limit"))
+}
+
+fn upload_drive_json(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, raw_json : String, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
+  check_cancelled(should_cancel)?
+  if validate_outbound_sync_payload(raw_json) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+  let data = raw_json.to_bytes()
+  if fresh_file_ids.get(path) is Some(fid) && fid != "" {
+    let req = match dal::gdrive_write_update_request(cfg, fid, data) { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
+    let resp = match exec(req) { Ok(r) => r; Err(e) => return Err(map_transport_error(e)) }
+    match dal::parse_gdrive_write_response(resp) {
+      Ok((_, nfid)) => { fresh_file_ids.set(path, nfid); return Ok(nfid) }
+      Err(dal::DalError::NotFound(_)) => { let _ = fresh_file_ids.remove(path) }
+      Err(e) => return Err(map_dal_error(e))
+    }
+  }
+  check_cancelled(should_cancel)?
+  let boundary = "zanmob_" + seed.to_string() + "_" + data.length().to_string()
+  let (_, cid) = run_drive_req(dal::gdrive_write_create_request(cfg, path, data, boundary), fn(r) { dal::parse_gdrive_write_response(r) }, exec)?
+  fresh_file_ids.set(path, cid); Ok(cid)
+}
+
+pub fn run_drive_sync_cycle(
+  input : DriveSyncInput,
+  exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
+  should_cancel~ : () -> Bool = fn() { false },
+  max_upload_bytes~ : Int64 = DRIVE_MAX_FILE_BYTES,
+) -> Result[DriveSyncOutput, SyncFailureKind] {
+  check_cancelled(should_cancel)?
+  if max_upload_bytes <= 0L || max_upload_bytes > DRIVE_MAX_FILE_BYTES {
+    return Err(SyncFailureKind::TransportError("invalid max_upload_bytes (must be in 1..33554432)"))
+  }
+  if validate_mobile_device_id(input.self_device_id).is_err() { return Err(SyncFailureKind::MissingConfig) }
+  if zan_sync_core::trim_ws(input.config.access_token) == "" { return Err(SyncFailureKind::AuthExpired) }
+  if !input.pending_pins.is_empty() && validate_pending_pin_entries(input.pending_pins) is Err(msg) {
+    return Err(SyncFailureKind::TransportError("invalid pending pins: " + msg))
+  }
+
+  let remote = list_all_device_files(input.config, exec, should_cancel)?
+  let fresh_file_ids : Map[String, String] = Map::new()
+  let paths : Array[String] = []
+  for p in remote.keys() {
+    paths.push(p)
+    if remote.get(p) is Some(e) { fresh_file_ids.set(p, e.file_id) }
+  }
+  zan_sync_core::sort_strings(paths)
+
+  let next_cursors : Map[String, (String, Int64)] = Map::new()
+  for k in input.history_cursors.keys() {
+    if remote.get(k) is Some(_) && input.history_cursors.get(k) is Some(v) { next_cursors.set(k, v) }
+  }
+
+  let device_names : Map[String, String] = Map::new()
+  for p in paths {
+    if split_device_path(p) is Some((dev_id, "meta.json")) && remote.get(p) is Some(e) {
+      check_cancelled(should_cancel)?
+      let resp = fetch_drive_read_resp(input.config, e.file_id, None, exec)?
+      if resp.status == 404 { continue }
+      let res = match dal::parse_gdrive_read_response(resp, None, DRIVE_MAX_FILE_BYTES) { Ok(v) => v; Err(err) => return Err(map_dal_error(err)) }
+      let raw = res.data.to_string()
+      if validate_device_meta_json_strict(raw) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      let meta = match zan_sync_core::parse_device_meta(raw) { Ok(m) => m; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      if meta.device_name != "" { device_names.set(dev_id, meta.device_name) }
+    }
+  }
+
+  let remote_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
+  let other_devices : Array[zan_sync_core::OtherDeviceTabs] = []
+  let history_visits : Array[zan_sync_core::HistoryVisit] = []
+  let history_deletes : Array[zan_sync_core::HistoryDelete] = []
+  let history_visit_buckets : Array[(String, Bool, Array[zan_sync_core::HistoryVisit])] = []
+  let history_delete_buckets : Array[(String, Bool, Array[zan_sync_core::HistoryDelete])] = []
+  let active_history_paths : Array[String] = []
+  let mut remote_self_spaces : Option[zan_sync_core::SpacesDoc] = None
+
+  for p in paths {
+    let (dev_id, rel) = match split_device_path(p) { Some(v) => v; None => continue }
+    let entry = match remote.get(p) { Some(e) => e; None => continue }
+    if rel == "spaces.json" {
+      check_cancelled(should_cancel)?
+      let res = read_drive_file_full(input.config, entry.file_id, exec)?
+      let raw = res.data.to_string()
+      if validate_spaces_doc_json_strict(raw) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      let doc = match zan_sync_core::parse_spaces_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      if dev_id == input.self_device_id { remote_self_spaces = Some(doc) }
+      remote_spaces.push((dev_id, doc))
+    } else if rel == "tabs.json" && dev_id != input.self_device_id {
+      check_cancelled(should_cancel)?
+      let res = read_drive_file_full(input.config, entry.file_id, exec)?
+      let raw = res.data.to_string()
+      if validate_tabs_doc_json_strict(raw) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      let tdoc = match zan_sync_core::parse_tabs_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      other_devices.push(zan_sync_core::OtherDeviceTabs::{ device_id: dev_id, device_name: device_names.get(dev_id).unwrap_or(dev_id), platform: tdoc.platform, updated_at_ms: tdoc.updated_at_ms, tabs: tdoc.tabs, extra: tdoc.extra })
+    } else if rel == "deletes.jsonl" || is_hour_bucket_rel_path(rel) {
+      active_history_paths.push(p)
+      let (raw, base_off, was_reset) = read_jsonl_to_eof(input.config, entry, next_cursors.get(p), exec, should_cancel)?
+      if raw.length() > 0 {
+        if rel == "deletes.jsonl" {
+          let (dels, nc) = match decode_history_deletes_jsonl_appendable(raw, base_off) { Ok(v) => v; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+          for d in dels { history_deletes.push(d) }
+          history_delete_buckets.push((p, was_reset, dels))
+          next_cursors.set(p, (entry.file_id, nc))
+        } else {
+          let (visits, nc) = match decode_history_jsonl_appendable(raw, base_off) { Ok(v) => v; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+          for v in visits { history_visits.push(v) }
+          history_visit_buckets.push((p, was_reset, visits))
+          next_cursors.set(p, (entry.file_id, nc))
+        }
+      } else {
+        if was_reset {
+          if rel == "deletes.jsonl" { history_delete_buckets.push((p, true, [])) } else { history_visit_buckets.push((p, true, [])) }
+        }
+        next_cursors.set(p, (entry.file_id, base_off))
+      }
+    }
+  }
+
+  // Pre-flight BOTH final output documents (strict schema + secret guard + 32 MiB limit) BEFORE any Drive write.
+  let self_tabs_wire = zan_sync_core::stringify_tabs_doc(build_mobile_device_tabs(input.normal_tabs, input.platform, input.now_ms))
+  if validate_tabs_doc_json_strict(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound tabs.json: " + msg)) }
+  if validate_outbound_sync_payload(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+  if check_drive_upload_size_limit(self_tabs_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+
+  let mut merged_self_opt : Option[(zan_sync_core::SpacesDoc, String)] = None
+  if !input.pending_pins.is_empty() {
+    let base_self = match remote_self_spaces { Some(d) => d; None => zan_sync_core::empty_spaces_doc() }
+    let delta = build_mobile_spaces_delta(input.pending_pins, input.now_ms)
+    // Pass `(self, base_self)` then `(self, delta)`: `stable_sort` keeps later entry on exact `(ts, device_id)` tie
+    // so same-ms local edits win over stale remote self while carrying forward unknown fields.
+    let merged_self = zan_sync_core::merge_spaces_docs([(input.self_device_id, base_self), (input.self_device_id, delta)])
+    let merged_wire = zan_sync_core::stringify_spaces_doc(merged_self)
+    if validate_spaces_doc_json_strict(merged_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound spaces.json: " + msg)) }
+    if validate_outbound_sync_payload(merged_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+    if check_drive_upload_size_limit(merged_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+    merged_self_opt = Some((merged_self, merged_wire))
+  }
+
+  let _ = upload_drive_json(input.config, fresh_file_ids, DRIVE_DEVICES_PREFIX + input.self_device_id + "/tabs.json", self_tabs_wire, input.now_ms, exec, should_cancel)?
+
+  let uploaded_pin_sigs : Array[(String, String)] = []
+  if merged_self_opt is Some((merged_self, merged_wire)) {
+    let _ = upload_drive_json(input.config, fresh_file_ids, DRIVE_DEVICES_PREFIX + input.self_device_id + "/spaces.json", merged_wire, input.now_ms + 1L, exec, should_cancel)?
+    for pin in input.pending_pins { uploaded_pin_sigs.push((pin.id, lww_entry_signature(pin))) }
+    let next_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
+    let mut replaced = false
+    for pair in remote_spaces {
+      if pair.0 == input.self_device_id { next_spaces.push((input.self_device_id, merged_self)); replaced = true } else { next_spaces.push(pair) }
+    }
+    if !replaced { next_spaces.push((input.self_device_id, merged_self)) }
+    remote_spaces.clear()
+    for pair in next_spaces { remote_spaces.push(pair) }
+  }
+
+  Ok(DriveSyncOutput::{
+    remote_spaces, other_devices, history_visits, history_deletes,
+    history_visit_buckets, history_delete_buckets, active_history_paths,
+    file_ids: fresh_file_ids, history_cursors: next_cursors, uploaded_pin_sigs, synced_at_ms: input.now_ms,
+  })
+}

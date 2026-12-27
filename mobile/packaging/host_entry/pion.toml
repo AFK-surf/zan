@@ -4,9 +4,9 @@ version = "0.1.0"
 
 [dependencies]
 zan_mobile_app = { path = "../../packages/zan_mobile_app" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "1b5d5f459f95289b2b885f083ba573287af50cf5", subdir = "packages/host" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "1b5d5f459f95289b2b885f083ba573287af50cf5", subdir = "packages/ui" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "1b5d5f459f95289b2b885f083ba573287af50cf5", subdir = "packages/view" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/host" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/view" }
 
 [render_thread]
 enabled = true
