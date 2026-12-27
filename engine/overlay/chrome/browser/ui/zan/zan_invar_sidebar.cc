@@ -3197,12 +3197,23 @@ bool ZanInvarSidebar::OnAddedToWidget() {
 void ZanInvarSidebar::DismissTransientPopovers() {
   if (!transient_dismiss_.TriggerDismiss())
     return;
+  app_menu_anchor_.reset();
   if (shell_view_)
     shell_view_->SetSidebarTransientOpen(false);
   PushSnapshot();
 }
 
 void ZanInvarSidebar::ToggleAppMenuFromShortcut() {
+  app_menu_anchor_.reset();
+  ++app_menu_toggle_seq_;
+  PushSnapshot();
+  if (void* native = NativePopupOpenerView(/*require_drawn=*/true)) {
+    FocusInvarNativeViewPlatform(host_view_, native);
+  }
+}
+
+void ZanInvarSidebar::ToggleAppMenuAtAnchor(const gfx::Rect& anchor) {
+  app_menu_anchor_ = anchor.IsEmpty() ? std::nullopt : std::optional(anchor);
   ++app_menu_toggle_seq_;
   PushSnapshot();
   if (void* native = NativePopupOpenerView(/*require_drawn=*/true)) {
@@ -4179,6 +4190,13 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
       bounds.Set("h", overlay_rect.height());
       request.Set("anchor", std::move(bounds));
       return shell_view_->overlay()->Show(std::move(request));
+    }
+    case kAppMenu: {
+      if (shell_view_->overlay() && shell_view_->overlay()->IsShowing()) {
+        shell_view_->overlay()->Hide();
+      }
+      ToggleAppMenuAtAnchor(overlay_rect);
+      return true;
     }
   }
 }
@@ -5216,6 +5234,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "setSidebarTransientOpen") {
     const bool open = params.FindBool("open").value_or(false);
+    if (!open) {
+      app_menu_anchor_.reset();
+    }
     transient_dismiss_.SetTransientOpen(open);
     if (shell_view_)
       shell_view_->SetSidebarTransientOpen(open);
@@ -11254,6 +11275,14 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("canOpenWindow",
            browser_ && IsWindowCommandEnabled(browser_, active, IDC_NEW_WINDOW));
   snap.Set("windowId", window_id_);
+  if (app_menu_toggle_seq_ > 0 && app_menu_anchor_) {
+    base::DictValue anchor;
+    anchor.Set("x", app_menu_anchor_->x());
+    anchor.Set("y", app_menu_anchor_->y());
+    anchor.Set("w", app_menu_anchor_->width());
+    anchor.Set("h", app_menu_anchor_->height());
+    snap.Set("appMenuAnchor", std::move(anchor));
+  }
   snap.Set("activeProfileId", active_profile_id);
   snap.Set("activeSpaceId", active_space_id_);
   const bool is_off_the_record =
