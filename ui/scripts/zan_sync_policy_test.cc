@@ -26,6 +26,7 @@ void Check(bool ok, const char* what) {
 
 void TestDefaultPrefsAndScopes() {
   const zan::SyncPrefs defaults;
+  Check(!defaults.feature_enabled, "sync feature flag is off by default");
   Check(!defaults.enabled, "sync is off by default");
   Check(!defaults.tabs && !defaults.history && !defaults.spaces &&
             !defaults.bookmarks && !defaults.extensions,
@@ -192,6 +193,72 @@ void TestProfileIdValidationAndPaths() {
         "invalid profile_id fails closed in ResolveProfileSyncDirPath");
   Check(zan::ResolveProfileSyncDirPath("", "default").empty(),
         "empty user_data_dir fails closed in ResolveProfileSyncDirPath");
+
+  // MapProfileDirToSyncSlug: Chromium profile dir names -> valid slugs.
+  Check(zan::MapProfileDirToSyncSlug("Default") == "default",
+        "Default maps to default");
+  Check(zan::MapProfileDirToSyncSlug("Profile 1") == "profile-1",
+        "Profile 1 maps to profile-1");
+  Check(zan::MapProfileDirToSyncSlug("Profile 12") == "profile-12",
+        "Profile 12 maps to profile-12");
+  Check(zan::MapProfileDirToSyncSlug("work_2.0") == "work_2.0",
+        "already valid slug preserved");
+  const std::string sym_a = zan::MapProfileDirToSyncSlug("Profile@1");
+  const std::string sym_b = zan::MapProfileDirToSyncSlug("Profile#1");
+  Check(!sym_a.empty() && !sym_b.empty() && sym_a != sym_b,
+        "distinct special-char profile dirs do not collide");
+  Check(zan::ValidateSyncProfileId(sym_a) == sym_a &&
+            zan::ValidateSyncProfileId(sym_b) == sym_b,
+        "lossy mapped slugs pass ValidateSyncProfileId");
+  const std::string reserved_slug = zan::MapProfileDirToSyncSlug("CON");
+  Check(!reserved_slug.empty() &&
+            zan::ValidateSyncProfileId(reserved_slug) == reserved_slug,
+        "Windows reserved profile dir is safely prefixed with hash");
+  const std::string long_a = std::string(70, 'A') + "1";
+  const std::string long_b = std::string(70, 'A') + "2";
+  const std::string map_a = zan::MapProfileDirToSyncSlug(long_a);
+  const std::string map_b = zan::MapProfileDirToSyncSlug(long_b);
+  Check(!map_a.empty() && map_a.size() <= 64 && map_a != map_b &&
+            zan::ValidateSyncProfileId(map_a) == map_a,
+        "overlong profile dirs truncate <=64 with deterministic hash");
+  for (const char* bad : {"", ".", "..", ".hidden", "trail.", "a..b", "a/b",
+                          "a\\b", "../escape", "bad\nline", "bad\tname"}) {
+    Check(zan::MapProfileDirToSyncSlug(bad).empty(),
+          "empty/traversal/control dir names rejected by MapProfileDirToSyncSlug");
+  }
+
+  // ValidateExpectedSyncEmail & ShouldShowRecoveryBanner.
+  Check(zan::ValidateExpectedSyncEmail("lin@example.com") == "lin@example.com",
+        "valid expected email accepted");
+  Check(zan::ValidateExpectedSyncEmail("  Lin@Example.COM ") == "Lin@Example.COM",
+        "trimmed expected email accepted");
+  Check(zan::SyncEmailsEqualIgnoreCase("Lin@Example.COM", "lin@example.com"),
+        "email comparison is ASCII case-insensitive");
+  for (const char* bad_email : {"", "   ", "no-at", "@domain.com", "user@",
+                                "a@b@c.com", "a b@example.com", "a\n@b.com"}) {
+    Check(zan::ValidateExpectedSyncEmail(bad_email).empty(),
+          "invalid expected email rejected");
+  }
+  const std::string overlong_email = std::string(310, 'a') + "@example.com";
+  Check(zan::ValidateExpectedSyncEmail(overlong_email).empty(),
+        "expected email >320 bytes rejected");
+  std::string bad_utf8_email = "lin";
+  bad_utf8_email.push_back(static_cast<char>(0xFF));
+  bad_utf8_email.append("@example.com");
+  Check(zan::ValidateExpectedSyncEmail(bad_utf8_email).empty(),
+        "non-UTF-8 expected email rejected");
+  Check(!zan::ShouldShowRecoveryBanner(true, "synced", 0),
+        "synced with 0 failures hides banner");
+  Check(!zan::ShouldShowRecoveryBanner(true, "error", 1),
+        "1st transient failure stays silent (no banner)");
+  Check(zan::ShouldShowRecoveryBanner(true, "error", 2),
+        "2nd consecutive failure shows recovery banner when feature enabled");
+  Check(zan::ShouldShowRecoveryBanner(true, "paused_reauth", 0),
+        "paused_reauth immediately shows recovery banner when feature enabled");
+  Check(!zan::ShouldShowRecoveryBanner(false, "error", 5),
+        "feature_enabled=false suppresses consecutive failure banner");
+  Check(!zan::ShouldShowRecoveryBanner(false, "paused_reauth", 0),
+        "feature_enabled=false suppresses paused_reauth banner");
 }
 
 void TestOAuthConfigParsing() {
@@ -300,6 +367,24 @@ void TestStatusJsonParsing() {
     Check(st.state == "synced" && st.message == "Synced ok" &&
               st.device_id == "dev-1" && st.last_sync_ms == 0,
           "float/scientific timestamp skipped cleanly without failing parse");
+  }
+
+  // consecutive_failures parsed when valid, clamped/defaulted to 0 when missing/negative/mistyped.
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"error","consecutive_failures":3,"message":"Try again"})",
+        true, true);
+    Check(st.consecutive_failures == 3, "consecutive_failures=3 parsed");
+  }
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"error","consecutive_failures":-5})", true, true);
+    Check(st.consecutive_failures == 0, "negative consecutive_failures clamped to 0");
+  }
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"error","consecutive_failures":"bad"})", true, true);
+    Check(st.consecutive_failures == 0, "mistyped consecutive_failures defaults to 0");
   }
 
   // Lone high and lone low UTF-16 surrogates are replaced with U+FFFD.
@@ -414,6 +499,19 @@ void TestInboxOtherDevicesParsing() {
       R"({"other_devices":[{"device_id":"d","refresh_token":"bad","tabs":[]}]})");
   Check(rejected.other_devices.empty() && rejected.synced_scopes.empty(),
         "inbox with secret keys is rejected");
+
+  // Tab with invalid UTF-8 bytes in url is dropped (never produces empty url).
+  std::string bad_utf8_inbox =
+      R"({"other_devices":[{"device_id":"d","device_name":"D","platform":"macos","updated_at_ms":1,"tabs":[{"title":"Bad","url":"https://example.com/)";
+  bad_utf8_inbox.push_back(static_cast<char>(0xFF));
+  bad_utf8_inbox.append(
+      R"(","updated_at_ms":1},{"title":"Good","url":"https://ok.example.com/","updated_at_ms":2}]}]})");
+  const zan::SyncInboxInfo utf8_inbox =
+      zan::ParseOtherDevicesFromInboxJson(bad_utf8_inbox);
+  Check(utf8_inbox.other_devices.size() == 1 &&
+            utf8_inbox.other_devices[0].tabs.size() == 1 &&
+            utf8_inbox.other_devices[0].tabs[0].url == "https://ok.example.com/",
+        "tab with invalid UTF-8 URL is dropped while valid tab is kept");
 }
 
 void TestHelperPathsAndTimeouts() {

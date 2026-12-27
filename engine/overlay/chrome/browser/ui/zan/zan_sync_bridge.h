@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SYNC_BRIDGE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SYNC_BRIDGE_H_
 
+#include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -34,6 +36,17 @@ SyncStatusInfo ReadSyncStatusBlocking(const base::FilePath& user_data_dir,
 SyncInboxInfo ReadSyncInboxBlocking(const base::FilePath& user_data_dir,
                                     std::string_view profile_id);
 
+// Dedicated ZanSharedStore origin ID for sync writes (prevents echo loops).
+static_assert(sizeof(uintptr_t) >= 8,
+              "Zan desktop sync requires 64-bit uintptr_t");
+inline constexpr uintptr_t kSyncStoreOriginId = 0x5A414E53594E4301ULL;
+
+// Reads/writes per-profile `syncPrefs` stored in `ZanSharedStore`
+// (`profiles/<id>.json`). Defaults to all-off when absent.
+SyncPrefs SyncPrefsFromProfileDict(const base::DictValue* profile_dict,
+                                   const std::string& profile_id);
+base::DictValue SyncPrefsToDict(const SyncPrefs& prefs);
+
 // Atomically writes `outbox_json` (temp file + atomic rename) to
 // `<UserData>/sync/profiles/<profile>/outbox.json`. Fails closed on invalid
 // `profile_id`, invalid/overly-deep JSON, or payloads containing secret field
@@ -52,6 +65,9 @@ bool WriteSyncOutboxBlocking(const base::FilePath& user_data_dir,
 // OAuth credentials are passed exclusively via child process environment
 // variables (`ZAN_SYNC_GOOGLE_CLIENT_ID`, `ZAN_SYNC_GOOGLE_CLIENT_SECRET`),
 // never on the command line.
+// When `subcommand == "delete-remote"`, `confirm` must be true and
+// `expected_email` must be a valid non-empty single-`@` email (passed as
+// `--expected-email <email>`); otherwise fails closed without spawning.
 SyncStatusInfo RunSyncCommandBlocking(
     std::string_view subcommand,
     const base::FilePath& user_data_dir,
@@ -60,10 +76,13 @@ SyncStatusInfo RunSyncCommandBlocking(
     std::string_view scopes_csv,
     bool confirm,
     base::TimeDelta timeout = base::TimeDelta(),
-    bool enabled = true);
+    bool enabled = true,
+    std::string_view expected_email = {});
 
-// Serializes `SyncStatusInfo` into the snapshot / RPC dict format.
-base::DictValue SyncStatusToDict(const SyncStatusInfo& info);
+// Serializes `SyncStatusInfo` + per-category `SyncPrefs` into the snapshot /
+// RPC dict format (`syncStatus`).
+base::DictValue SyncStatusToDict(const SyncStatusInfo& info,
+                                 const SyncPrefs& prefs = SyncPrefs{});
 
 // Serializes `OtherDeviceInfo` entries into the snapshot / RPC list format.
 base::ListValue OtherDevicesToList(const std::vector<OtherDeviceInfo>& devices);
