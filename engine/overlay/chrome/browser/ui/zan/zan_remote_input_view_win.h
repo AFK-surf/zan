@@ -19,6 +19,7 @@
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "ui/base/ime/text_input_client.h"
 #include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/views/view.h"
 #include "ui/views/view_targeter_delegate.h"
 #include "ui/views/view_tracker.h"
@@ -81,8 +82,10 @@ class ZanRemoteInputViewWin final : public views::View,
   void FinishPopupPointer() { pointer_focus_.open.reset(); }
   void ResetPopupPointer() { pointer_focus_ = {}; }
 
+  bool CanAcceptEvent(const ui::Event& event) override;
   bool DoesIntersectRect(const views::View* target,
                          const gfx::Rect& rect) const override;
+  void OnMouseEvent(ui::MouseEvent* event) override;
   bool OnMousePressed(const ui::MouseEvent& event) override;
   bool OnMouseDragged(const ui::MouseEvent& event) override;
   void OnMouseReleased(const ui::MouseEvent& event) override;
@@ -91,11 +94,14 @@ class ZanRemoteInputViewWin final : public views::View,
   void OnMouseCaptureLost() override;
   bool OnMouseWheel(const ui::MouseWheelEvent& event) override;
   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
+  void VisibilityChanged(views::View* starting_from, bool is_visible) override;
   void OnFocus() override;
   void OnBlur() override;
   void AddedToWidget() override;
   void RemovedFromWidget() override;
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
+  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible) override;
+  void OnWidgetDestroying(views::Widget* widget) override;
   bool HandleAccessibleAction(const ui::AXActionData& action_data) override;
   bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override;
   void OnKeyEvent(ui::KeyEvent* event) override;
@@ -175,6 +181,7 @@ class ZanRemoteInputViewWin final : public views::View,
     double w = 0.0;
     double h = 0.0;
   };
+  void SyncHiddenPointerAfterCollapse();
   void ApplyRemoteImeState(bool notify_input_method);
   bool AcquireTemporaryFocus(bool for_ime);
   void ReleaseTemporaryFocus();
@@ -196,6 +203,8 @@ class ZanRemoteInputViewWin final : public views::View,
   bool focus_acquired_for_ime_ = false;
   bool focus_acquired_for_drag_ = false;
   bool pending_ime_focus_on_activate_ = false;
+  bool has_dragged_ = false;
+  gfx::Rect last_drawn_bounds_;
   views::ViewTracker pre_temp_focus_view_;
   PopupPointerFocus<bool> pointer_focus_;
   base::RepeatingClosure blur_;

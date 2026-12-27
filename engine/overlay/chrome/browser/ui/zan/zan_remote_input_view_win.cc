@@ -15,7 +15,10 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "chrome/browser/ui/zan/zan_remote_pointer_policy.h"
 #include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/accessibility/ax_role_properties.h"
@@ -26,6 +29,7 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/events/event.h"
 #include "ui/events/event_constants.h"
+#include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/views/accessibility/ax_virtual_view.h"
 #include "ui/views/accessibility/view_accessibility.h"
@@ -602,6 +606,28 @@ void ZanRemoteInputViewWin::RequestNativeDrag() {
   ::SendMessageW(root, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
 }
 
+bool ZanRemoteInputViewWin::CanAcceptEvent(const ui::Event& event) {
+  if (views::View::CanAcceptEvent(event))
+    return true;
+  if (!GetCanProcessEventsWithinSubtree() || !event.IsMouseEvent())
+    return false;
+  const ui::MouseEvent* mouse = event.AsMouseEvent();
+  constexpr int kMouseButtons = ui::EF_LEFT_MOUSE_BUTTON |
+                                ui::EF_RIGHT_MOUSE_BUTTON |
+                                ui::EF_MIDDLE_MOUSE_BUTTON;
+  const bool is_drag_or_release =
+      mouse->type() == ui::EventType::kMouseDragged ||
+      mouse->type() == ui::EventType::kMouseReleased ||
+      (mouse->type() == ui::EventType::kMouseMoved &&
+       (mouse->flags() & kMouseButtons) != 0);
+  const views::Widget* widget = GetWidget();
+  const bool widget_visible =
+      widget && !widget->IsClosed() && widget->IsVisible();
+  return ShouldAcceptHiddenRemotePointerEvent(
+      pointer_focus_.pressed.has_value(), has_dragged_, forward_shortcuts_,
+      is_drag_or_release, widget_visible);
+}
+
 bool ZanRemoteInputViewWin::DoesIntersectRect(const views::View* target,
                                               const gfx::Rect& rect) const {
   if (!views::ViewTargeterDelegate::DoesIntersectRect(target, rect))
@@ -618,6 +644,49 @@ bool ZanRemoteInputViewWin::DoesIntersectRect(const views::View* target,
   if (!api_ || !api_->hit_test)
     return true;
   return api_->hit_test(sid_, c.x(), c.y()) != 0;
+}
+
+void ZanRemoteInputViewWin::OnMouseEvent(ui::MouseEvent* event) {
+  constexpr int kMouseButtons = ui::EF_LEFT_MOUSE_BUTTON |
+                                ui::EF_RIGHT_MOUSE_BUTTON |
+                                ui::EF_MIDDLE_MOUSE_BUTTON;
+  const ui::EventType type = event->type();
+  const bool is_drag = type == ui::EventType::kMouseDragged ||
+                       (type == ui::EventType::kMouseMoved &&
+                        (event->flags() & kMouseButtons) != 0);
+  const bool is_release = type == ui::EventType::kMouseReleased;
+  const bool drawn = IsDrawn();
+  const uint32_t remaining_buttons =
+      is_release ? static_cast<uint32_t>((event->flags() & kMouseButtons) &
+                                         ~event->changed_button_flags())
+                 : 0u;
+  const gfx::Rect local_bounds = GetLocalBounds();
+  if (drawn && !local_bounds.IsEmpty()) {
+    last_drawn_bounds_ = local_bounds;
+  }
+  if (type == ui::EventType::kMousePressed) {
+    has_dragged_ = false;
+  } else if (is_drag && pointer_focus_.pressed.has_value()) {
+    has_dragged_ = true;
+  }
+  const gfx::Rect surface_bounds =
+      !local_bounds.IsEmpty() ? local_bounds : last_drawn_bounds_;
+  const bool point_inside_surface = surface_bounds.Contains(event->location());
+  if (ShouldRewriteHiddenRemotePointerLocation(drawn, is_drag || is_release,
+                                               point_inside_surface)) {
+    event->set_location(
+        gfx::Point(kHiddenRemotePointerCoord, kHiddenRemotePointerCoord));
+  }
+  auto weak = weak_factory_.GetWeakPtr();
+  views::View::OnMouseEvent(event);
+  if (!weak)
+    return;
+  if (is_release) {
+    has_dragged_ = false;
+    if (ShouldCancelRemainingButtonsOnHiddenRelease(drawn, remaining_buttons)) {
+      OnMouseCaptureLost();
+    }
+  }
 }
 
 bool ZanRemoteInputViewWin::OnMousePressed(const ui::MouseEvent& event) {
@@ -719,6 +788,55 @@ ui::Cursor ZanRemoteInputViewWin::GetCursor(const ui::MouseEvent&) {
   return ui::Cursor(MapRemoteCursor(cursor_kind_));
 }
 
+void ZanRemoteInputViewWin::VisibilityChanged(views::View* starting_from,
+                                              bool is_visible) {
+  views::View::VisibilityChanged(starting_from, is_visible);
+  if (IsDrawn())
+    return;
+  if (!pointer_focus_.pressed.has_value()) {
+    has_dragged_ = false;
+    return;
+  }
+  const views::Widget* widget = GetWidget();
+  const bool widget_visible =
+      widget && !widget->IsClosed() && widget->IsVisible();
+  switch (DecideHiddenRemotePointerAction(
+      /*has_active_press=*/true, has_dragged_, forward_shortcuts_,
+      widget_visible)) {
+    case HiddenRemotePointerAction::kContinueHiddenGesture:
+      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+          FROM_HERE,
+          base::BindOnce(&ZanRemoteInputViewWin::SyncHiddenPointerAfterCollapse,
+                         weak_factory_.GetWeakPtr()),
+          base::Milliseconds(kHiddenRemotePointerSyncDelayMs));
+      break;
+    case HiddenRemotePointerAction::kCancelCapture:
+      has_dragged_ = false;
+      OnMouseCaptureLost();
+      break;
+    case HiddenRemotePointerAction::kNone:
+      break;
+  }
+}
+
+void ZanRemoteInputViewWin::SyncHiddenPointerAfterCollapse() {
+  const views::Widget* widget = GetWidget();
+  const bool widget_visible =
+      widget && !widget->IsClosed() && widget->IsVisible();
+  if (IsDrawn() ||
+      DecideHiddenRemotePointerAction(pointer_focus_.pressed.has_value(),
+                                      has_dragged_, forward_shortcuts_,
+                                      widget_visible) !=
+          HiddenRemotePointerAction::kContinueHiddenGesture ||
+      !api_ || !api_->input_pointer) {
+    return;
+  }
+  api_->input_pointer(sid_, ZAN_REMOTE_WIN_POINTER_MOVE,
+                      kHiddenRemotePointerCoord, kHiddenRemotePointerCoord, 0,
+                      0, NowMs());
+  wake_.Run();
+}
+
 void ZanRemoteInputViewWin::OnFocus() {
   views::View::OnFocus();
   if (ime_.focused || !api_ || !api_->input_focus)
@@ -761,6 +879,10 @@ void ZanRemoteInputViewWin::AddedToWidget() {
 void ZanRemoteInputViewWin::RemovedFromWidget() {
   widget_observation_.Reset();
   views::View::RemovedFromWidget();
+  if (pointer_focus_.pressed.has_value()) {
+    has_dragged_ = false;
+    OnMouseCaptureLost();
+  }
 }
 
 void ZanRemoteInputViewWin::OnWidgetActivationChanged(views::Widget*,
@@ -769,6 +891,22 @@ void ZanRemoteInputViewWin::OnWidgetActivationChanged(views::Widget*,
     pending_ime_focus_on_activate_ = false;
     if (forward_shortcuts_ && remote_ime_.active && !HasFocus())
       AcquireTemporaryFocus(/*for_ime=*/true);
+  }
+}
+
+void ZanRemoteInputViewWin::OnWidgetVisibilityChanged(views::Widget*,
+                                                      bool visible) {
+  if (!visible && pointer_focus_.pressed.has_value()) {
+    has_dragged_ = false;
+    OnMouseCaptureLost();
+  }
+}
+
+void ZanRemoteInputViewWin::OnWidgetDestroying(views::Widget*) {
+  widget_observation_.Reset();
+  if (pointer_focus_.pressed.has_value()) {
+    has_dragged_ = false;
+    OnMouseCaptureLost();
   }
 }
 
