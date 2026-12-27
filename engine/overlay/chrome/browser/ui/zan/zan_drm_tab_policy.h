@@ -183,11 +183,6 @@ inline DrmRule MatchDrmRule(const DrmUrl& url, const DrmRoutingConfig& config) {
   return {};
 }
 
-inline DrmDomainClass ClassifyDrmDomain(const DrmUrl& url,
-                                        const DrmRoutingConfig& config) {
-  return MatchDrmRule(url, config).cls;
-}
-
 inline std::string ExtractDrmQueryParam(std::string_view query,
                                         std::string_view key) {
   size_t pos = 0;

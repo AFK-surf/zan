@@ -3197,23 +3197,12 @@ bool ZanInvarSidebar::OnAddedToWidget() {
 void ZanInvarSidebar::DismissTransientPopovers() {
   if (!transient_dismiss_.TriggerDismiss())
     return;
-  app_menu_anchor_.reset();
   if (shell_view_)
     shell_view_->SetSidebarTransientOpen(false);
   PushSnapshot();
 }
 
 void ZanInvarSidebar::ToggleAppMenuFromShortcut() {
-  app_menu_anchor_.reset();
-  ++app_menu_toggle_seq_;
-  PushSnapshot();
-  if (void* native = NativePopupOpenerView(/*require_drawn=*/true)) {
-    FocusInvarNativeViewPlatform(host_view_, native);
-  }
-}
-
-void ZanInvarSidebar::ToggleAppMenuAtAnchor(const gfx::Rect& anchor) {
-  app_menu_anchor_ = anchor.IsEmpty() ? std::nullopt : std::optional(anchor);
   ++app_menu_toggle_seq_;
   PushSnapshot();
   if (void* native = NativePopupOpenerView(/*require_drawn=*/true)) {
@@ -4190,13 +4179,6 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
       bounds.Set("h", overlay_rect.height());
       request.Set("anchor", std::move(bounds));
       return shell_view_->overlay()->Show(std::move(request));
-    }
-    case kAppMenu: {
-      if (shell_view_->overlay() && shell_view_->overlay()->IsShowing()) {
-        shell_view_->overlay()->Hide();
-      }
-      ToggleAppMenuAtAnchor(overlay_rect);
-      return true;
     }
   }
 }
@@ -5234,9 +5216,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "setSidebarTransientOpen") {
     const bool open = params.FindBool("open").value_or(false);
-    if (!open) {
-      app_menu_anchor_.reset();
-    }
     transient_dismiss_.SetTransientOpen(open);
     if (shell_view_)
       shell_view_->SetSidebarTransientOpen(open);
@@ -5495,11 +5474,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                                        weak_factory_.GetWeakPtr(),
                                        reply_surface_id, mount_gen_, req_id),
                         std::move(open_tabs_writer));
-    return;
-  }
-
-  if (method == "getSnapshot") {
-    Reply(reply_surface_id, req_id, true, base::Value(BuildSnapshot()));
     return;
   }
 
@@ -6611,13 +6585,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
-  if (method == "getUpdateStatus") {
-    RefreshUpdateStatusAsync();
-    Reply(reply_surface_id, req_id, true,
-          base::Value(UpdateStatusToDict(cached_update_status_)));
-    return;
-  }
-
   if (method == "checkForUpdates") {
     if (update_check_in_flight_) {
       Reply(reply_surface_id, req_id, true,
@@ -6686,16 +6653,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (self) {
       Reply(reply_surface_id, req_id, true, base::Value(true));
     }
-    return;
-  }
-
-  if (method == "detachTabToNewWindow") {
-    HandleDetachTabToNewWindow(model, params, reply_surface_id, req_id);
-    return;
-  }
-
-  if (method == "moveTabToWindow") {
-    HandleMoveTabToWindow(model, params, reply_surface_id, req_id);
     return;
   }
 
@@ -7110,7 +7067,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   if (method == "addFavorite" || method == "removeFavorite" ||
       method == "reorderFavorites" || method == "releaseFavorite" ||
       method == "createFolder" || method == "toggleFolderCollapsed" ||
-      method == "renameFolder" || method == "moveFolder" ||
+      method == "renameFolder" ||
       method == "deleteFolder" || method == "createLiveFolder" ||
       method == "refreshLiveFolder" || method == "dismissLiveItem" ||
       method == "moveTabToFolder" || method == "archiveTab" ||
@@ -7463,67 +7420,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           pid,
           MakeCollectionFieldPatch("folders", *id, "name",
                                    base::Value(std::move(name))),
-          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
-      return;
-    }
-
-    if (method == "moveFolder") {
-      const std::string* id = params.FindString("id");
-      if (!id || id->empty() || cached_favorites_profile_id_ != pid) {
-        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
-        return;
-      }
-      const std::string* req_parent = params.FindString("parentId");
-      const std::string parent_id = req_parent ? *req_parent : std::string();
-      std::map<std::string, std::pair<std::string, std::string>> by_id;
-      for (const base::Value& fitem : cached_folders_) {
-        if (const base::DictValue* fd = fitem.GetIfDict()) {
-          const std::string* fid = fd->FindString("id");
-          if (!fid || fid->empty()) continue;
-          const std::string* fsp = fd->FindString("spaceId");
-          const std::string* fpar = fd->FindString("parentId");
-          by_id[*fid] = {fsp ? *fsp : std::string(),
-                         fpar ? *fpar : std::string()};
-        }
-      }
-      auto self_it = by_id.find(*id);
-      if (self_it == by_id.end()) {
-        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
-        return;
-      }
-      if (!parent_id.empty()) {
-        if (parent_id == *id) {
-          Reply(reply_surface_id, req_id, false, base::Value("folder_cycle"));
-          return;
-        }
-        auto par_it = by_id.find(parent_id);
-        if (par_it == by_id.end()) {
-          Reply(reply_surface_id, req_id, false,
-                base::Value("folder_not_found"));
-          return;
-        }
-        if (!self_it->second.first.empty() && !par_it->second.first.empty() &&
-            self_it->second.first != par_it->second.first) {
-          Reply(reply_surface_id, req_id, false,
-                base::Value("folder_space_mismatch"));
-          return;
-        }
-        std::set<std::string> seen;
-        std::string cur = parent_id;
-        while (!cur.empty() && seen.insert(cur).second) {
-          if (cur == *id) {
-            Reply(reply_surface_id, req_id, false, base::Value("folder_cycle"));
-            return;
-          }
-          auto it = by_id.find(cur);
-          if (it == by_id.end()) break;
-          cur = it->second.second;
-        }
-      }
-      store->WriteProfile(
-          pid,
-          MakeCollectionFieldPatch("folders", *id, "parentId",
-                                   base::Value(parent_id)),
           reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
       return;
     }
@@ -11358,14 +11254,6 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("canOpenWindow",
            browser_ && IsWindowCommandEnabled(browser_, active, IDC_NEW_WINDOW));
   snap.Set("windowId", window_id_);
-  if (app_menu_toggle_seq_ > 0 && app_menu_anchor_) {
-    base::DictValue anchor;
-    anchor.Set("x", app_menu_anchor_->x());
-    anchor.Set("y", app_menu_anchor_->y());
-    anchor.Set("w", app_menu_anchor_->width());
-    anchor.Set("h", app_menu_anchor_->height());
-    snap.Set("appMenuAnchor", std::move(anchor));
-  }
   snap.Set("activeProfileId", active_profile_id);
   snap.Set("activeSpaceId", active_space_id_);
   const bool is_off_the_record =

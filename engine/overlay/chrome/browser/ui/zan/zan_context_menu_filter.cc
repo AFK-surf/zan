@@ -110,15 +110,6 @@ void FilterModel(ui::SimpleMenuModel& model,
 
 }  // namespace
 
-void HideGoogleOnlyContextMenuItems(
-    ui::SimpleMenuModel* menu,
-    std::initializer_list<ui::SimpleMenuModel*> submenus) {
-  if (!menu || !IsShellEnabled()) {
-    return;
-  }
-  FilterModel(*menu, submenus);
-}
-
 void HideGoogleOnlyPageContextMenuItems(ui::SimpleMenuModel* menu_model) {
   if (!menu_model || !IsShellEnabled()) {
     return;

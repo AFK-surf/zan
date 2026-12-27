@@ -829,15 +829,6 @@ void NotifyFrameThemeChangedForBrowser(const BrowserWindowInterface* browser) {
   }
 }
 
-void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
-                             std::optional<uint32_t> argb) {
-  if (!argb.has_value()) {
-    SetFrameThemeForBrowser(browser, std::nullopt);
-    return;
-  }
-  SetFrameThemeForBrowser(browser, MakeSolidFrameTheme(*argb));
-}
-
 std::optional<uint32_t> GetFrameColorForBrowser(
     const BrowserWindowInterface* browser) {
   if (!browser) {
@@ -960,12 +951,6 @@ void MarkAsEmptyPlaceholderTab(content::WebContents* contents) {
   if (!contents->GetUserData(kZanEmptyTabMarkerKey)) {
     contents->SetUserData(kZanEmptyTabMarkerKey,
                           std::make_unique<ZanEmptyTabMarker>(contents));
-  }
-}
-
-void ClearEmptyPlaceholderTab(content::WebContents* contents) {
-  if (contents) {
-    contents->RemoveUserData(kZanEmptyTabMarkerKey);
   }
 }
 

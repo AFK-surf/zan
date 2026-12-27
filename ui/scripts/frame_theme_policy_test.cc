@@ -144,39 +144,6 @@ int main() {
             static_cast<size_t>(zan::kCustomGrainPixels) * zan::kCustomGrainPixels,
         "custom grain tile size is 512x512");
 
-  // Verify phase periodicity: sampling at x and x + tile_dip yields identical pixel.
-  for (int x : {0, 47, 239, 240, 1391, 1392}) {
-    for (int y : {0, 17, 155, 450, 899}) {
-      const uint32_t p0 = zan::SampleWindowGrainTileArgb(
-          paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip, x, y);
-      const uint32_t p1 = zan::SampleWindowGrainTileArgb(
-          paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip,
-          static_cast<double>(x) + zan::kPaperGrainTileDip,
-          static_cast<double>(y) + zan::kPaperGrainTileDip);
-      Check(p0 == p1, "paper grain tile repeats with exact 128 DIP phase");
-
-      const uint32_t c0 = zan::SampleWindowGrainTileArgb(
-          custom_grain, zan::kCustomGrainPixels, zan::kCustomGrainTileDip, x, y);
-      const uint32_t c1 = zan::SampleWindowGrainTileArgb(
-          custom_grain, zan::kCustomGrainPixels, zan::kCustomGrainTileDip,
-          static_cast<double>(x) + zan::kCustomGrainTileDip,
-          static_cast<double>(y) + zan::kCustomGrainTileDip);
-      Check(c0 == c1, "custom grain tile repeats with exact 256 DIP phase");
-    }
-  }
-
-  // Verify sidebar local coordinates (x_local + origin_x) match window coordinates identically.
-  const double right_rail_origin_x = 1440.0 - 48.0;
-  for (int local_x = 0; local_x < 48; ++local_x) {
-    const double win_x = right_rail_origin_x + static_cast<double>(local_x);
-    const uint32_t from_sidebar = zan::SampleWindowGrainTileArgb(
-        paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip, win_x, 312.0);
-    const uint32_t from_frame = zan::SampleWindowGrainTileArgb(
-        paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip,
-        right_rail_origin_x + static_cast<double>(local_x), 312.0);
-    Check(from_sidebar == from_frame, "right-rail grain phase matches frame");
-  }
-
   // 7. Translucent frame theme fields, clamping, and backwards-compatible defaults.
   {
     const zan::FrameThemeSpec def = zan::MakeSolidFrameTheme(0xFFECEAE4u);

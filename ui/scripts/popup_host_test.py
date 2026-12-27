@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (path / "receipt.inc").write_text(sidebar[start:end].replace("ZanInvarSidebar::", "Sidebar::"))
     # Ordinary full snapshots never replay a receipt from an earlier profile.
     assert "popupClosed" not in sidebar.split("ZanInvarSidebar::BuildSnapshot() const", 1)[1]
-    dispatcher = sidebar.split('if (method == "popupGeometry"',1)[1].split('if (method == "getSnapshot")',1)[0]
+    dispatcher = sidebar.split('if (method == "popupGeometry"',1)[1].split('if (method == "setPref")',1)[0]
     assert dispatcher.count("caller_is_live()") >= 2 and "caller.IsLive(" in dispatcher
     assert "if (reply_surface_id > 0)\n        Reply(reply_surface_id, req_id, false, base::Value(false));" in dispatcher
     (path / "bounds.inc").write_text(

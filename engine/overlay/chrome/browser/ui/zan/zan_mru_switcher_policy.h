@@ -48,10 +48,6 @@ inline MruThumbnailPlan PlanMruThumbnailCrop(int src_w, int src_h) noexcept {
           (std::max)(1, (std::min)(kMruThumbnailTargetWidth, static_cast<int>(std::lround(crop_w * scale)))),
           (std::max)(1, (std::min)(kMruThumbnailTargetHeight, static_cast<int>(std::lround(crop_h * scale))))};
 }
-inline std::pair<int, int> PlanMruThumbnailSize(int src_w, int src_h) noexcept {
-  const MruThumbnailPlan p = PlanMruThumbnailCrop(src_w, src_h);
-  return {p.out_w, p.out_h};
-}
 inline bool ShouldCaptureMruThumbnailUrl(std::string_view url) noexcept {
   return !url.empty() && !(url == "about:blank" || url.starts_with("about:") || url.starts_with("chrome://") ||
          url.starts_with("chrome-extension://") || url.starts_with("devtools://") || url.starts_with("view-source:"));

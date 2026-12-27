@@ -115,31 +115,31 @@ void TestClassification() {
         "www.primevideo.com", "tv.apple.com", "play.max.com",
         "play.hbomax.com", "www.hulu.com", "www.paramountplus.com",
         "www.peacocktv.com"}) {
-    check(ClassifyDrmDomain(Url(host, "/watch/1"), cfg) ==
+    check(MatchDrmRule(Url(host, "/watch/1"), cfg).cls ==
               DrmDomainClass::kDedicatedStreaming,
           "Default dedicated streaming site");
   }
   DrmUrl http = Url("www.netflix.com", "/watch/1");
   http.scheme = "http";
-  check(ClassifyDrmDomain(http, cfg) == DrmDomainClass::kNone,
+  check(MatchDrmRule(http, cfg).cls == DrmDomainClass::kNone,
         "Plain http is never routed");
-  check(ClassifyDrmDomain(DrmUrl{}, cfg) == DrmDomainClass::kNone,
+  check(MatchDrmRule(DrmUrl{}, cfg).cls == DrmDomainClass::kNone,
         "An empty URL is never routed");
   for (const char* host :
        {"WWW.NETFLIX.COM", "WWW.netflix.com", "www.netflix.com.",
         ".netflix.com", "www..netflix.com", "www netflix.com"}) {
-    check(ClassifyDrmDomain(Url(host), cfg) == DrmDomainClass::kNone &&
+    check(MatchDrmRule(Url(host), cfg).cls == DrmDomainClass::kNone &&
               !DrmHostMatchesDomain(host, "netflix.com"),
           "A host that is not canonical matches nothing, by suffix either");
   }
-  check(ClassifyDrmDomain(Url("notnetflix.com"), cfg) == DrmDomainClass::kNone &&
-            ClassifyDrmDomain(Url("netflix.com.evil.example"), cfg) ==
+  check(MatchDrmRule(Url("notnetflix.com"), cfg).cls == DrmDomainClass::kNone &&
+            MatchDrmRule(Url("netflix.com.evil.example"), cfg).cls ==
                 DrmDomainClass::kNone &&
-            ClassifyDrmDomain(Url("myyoutube.com", "/watch", "v=1"), cfg) ==
+            MatchDrmRule(Url("myyoutube.com", "/watch", "v=1"), cfg).cls ==
                 DrmDomainClass::kNone,
         "Lookalike hosts are not routed");
-  check(ClassifyDrmDomain(Url("apple.com"), cfg) == DrmDomainClass::kNone &&
-            ClassifyDrmDomain(Url("music.apple.com"), cfg) ==
+  check(MatchDrmRule(Url("apple.com"), cfg).cls == DrmDomainClass::kNone &&
+            MatchDrmRule(Url("music.apple.com"), cfg).cls ==
                 DrmDomainClass::kNone,
         "tv.apple.com does not take the rest of apple.com with it");
 
@@ -148,32 +148,32 @@ void TestClassification() {
                         "custom-cinema.example"};
   for (const char* host : {"www.youtube.com", "m.youtube.com",
                            "music.youtube.com", "tv.youtube.com", "youtu.be"}) {
-    check(ClassifyDrmDomain(Url(host, "/watch", "v=abc"), cfg) ==
+    check(MatchDrmRule(Url(host, "/watch", "v=abc"), cfg).cls ==
               DrmDomainClass::kOnDemandEmeOnly,
           "YouTube cannot be promoted to a dedicated site");
   }
-  check(ClassifyDrmDomain(Url("play.custom-cinema.example"), cfg) ==
+  check(MatchDrmRule(Url("play.custom-cinema.example"), cfg).cls ==
             DrmDomainClass::kDedicatedStreaming,
         "The user allowlist adds a dedicated site");
 
   // Audio sites Chromium already plays.
   for (const char* host : {"open.spotify.com", "listen.tidal.com"}) {
     DrmRoutingConfig audio = Enabled();
-    check(ClassifyDrmDomain(Url(host, "/track/7"), audio) ==
+    check(MatchDrmRule(Url(host, "/track/7"), audio).cls ==
               DrmDomainClass::kOnDemandEmeOnly,
           "L3 audio site is not dedicated by default");
     audio.user_allowlist = {host};
-    check(ClassifyDrmDomain(Url(host, "/track/7"), audio) ==
+    check(MatchDrmRule(Url(host, "/track/7"), audio).cls ==
               DrmDomainClass::kDedicatedStreaming,
           "L3 audio site is dedicated once the user allowlists it");
   }
 
   cfg.user_denylist = {"netflix.com", "youtube.com"};
-  check(ClassifyDrmDomain(Url("www.netflix.com"), cfg) == DrmDomainClass::kNone &&
-            ClassifyDrmDomain(Url("www.youtube.com", "/watch", "v=1"), cfg) ==
+  check(MatchDrmRule(Url("www.netflix.com"), cfg).cls == DrmDomainClass::kNone &&
+            MatchDrmRule(Url("www.youtube.com", "/watch", "v=1"), cfg).cls ==
                 DrmDomainClass::kNone,
         "The user denylist wins over every list");
-  check(ClassifyDrmDomain(Url("www.hulu.com"), cfg) ==
+  check(MatchDrmRule(Url("www.hulu.com"), cfg).cls ==
             DrmDomainClass::kDedicatedStreaming,
         "The denylist covers only what it names");
 
@@ -205,16 +205,16 @@ void TestClassification() {
     }
   }
   for (const char* host : {"spotify.com", "open.spotify.com", "tidal.com"}) {
-    check(ClassifyDrmDomain(Url(host, "/track/7"), untouched) ==
+    check(MatchDrmRule(Url(host, "/track/7"), untouched).cls ==
               DrmDomainClass::kOnDemandEmeOnly,
           "Default config: L3 audio site stays on-demand EME only");
   }
   for (const char* host : {"youtube.com", "www.youtube.com", "youtu.be"}) {
-    check(ClassifyDrmDomain(Url(host, "/watch", "v=1"), untouched) ==
+    check(MatchDrmRule(Url(host, "/watch", "v=1"), untouched).cls ==
               DrmDomainClass::kOnDemandEmeOnly,
           "Default config: YouTube stays on-demand EME only");
   }
-  check(ClassifyDrmDomain(Url("www.netflix.com", "/watch/1"), untouched) ==
+  check(MatchDrmRule(Url("www.netflix.com", "/watch/1"), untouched).cls ==
             DrmDomainClass::kDedicatedStreaming,
         "Default config: dedicated streaming site is classified by default");
 }

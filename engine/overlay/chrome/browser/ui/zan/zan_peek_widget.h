@@ -132,12 +132,6 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool IsOpen() const;
   bool IsActive() const;
 
-  // `{open, url, title, loading}` for `ZanSnapshot.peek`.
-  base::DictValue SerializeState();
-
-  base::CallbackListSubscription RegisterStateChangedCallback(
-      base::RepeatingClosure callback);
-
   base::WeakPtr<ZanPeekWidget> GetWeakPtr();
 
   // content::WebContentsDelegate:
@@ -343,7 +337,6 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   std::optional<uint64_t> closing_open_generation_;
   // Arms this window's tabs for Shift+click into Peek.
   std::unique_ptr<ZanPeekTabArming> tab_arming_;
-  base::RepeatingClosureList state_changed_callbacks_;
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
       widget_observations_{this};
   base::WeakPtrFactory<ZanPeekWidget> weak_factory_{this};

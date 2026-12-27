@@ -782,7 +782,7 @@ void TestSameFilmOnADeniedHost() {
   const DrmUrl short_link = Url("youtu.be", "/FILM_A");
   check(ComputeProtectedMediaScope(short_link) ==
                 ComputeProtectedMediaScope(kFilmA) &&
-            ClassifyDrmDomain(short_link, cfg) == DrmDomainClass::kNone,
+            MatchDrmRule(short_link, cfg).cls == DrmDomainClass::kNone,
         "setup: one film, two hosts, one of them denied");
 
   DrmTabStateMachine tab(DrmPlatform::kMacOS, true);

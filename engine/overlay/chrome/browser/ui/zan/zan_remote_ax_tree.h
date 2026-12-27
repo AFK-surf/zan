@@ -355,18 +355,6 @@ class RemoteAxTree {
     return out;
   }
 
-  static char ActionCharForVerb(std::string_view verb) {
-    if (verb == "activate") return 'a';
-    if (verb == "focus") return 'f';
-    if (verb == "set_text") return 't';
-    if (verb == "expand") return 'e';
-    if (verb == "collapse") return 'c';
-    if (verb == "increment") return 'i';
-    if (verb == "decrement") return 'd';
-    if (verb == "dismiss") return 'x';
-    return '\0';
-  }
-
   static std::string FormatActionJson(
       int32_t sid,
       int32_t widget,

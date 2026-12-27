@@ -26,7 +26,6 @@ void Check(bool ok, const char* what) {
 }
 
 using zan::ComputeAnchoredUndoMoveIndex;
-using zan::ComputeClampedUndoMoveIndex;
 using zan::IsInvarUnhandledTabUndoKey;
 using zan::PairSplitUndoRecord;
 using zan::PlanSplitDragPair;
@@ -205,9 +204,10 @@ struct SimStrip {
       }
       if (plan.move_source) {
         const int cur = *FindIndex(rec.source_tab_id);
-        const auto clamped = ComputeClampedUndoMoveIndex(
-            cur, plan.target_index, tabs[static_cast<size_t>(cur)].pinned,
-            FirstNonPinned(), static_cast<int>(tabs.size()));
+        const auto clamped = ComputeAnchoredUndoMoveIndex(
+            cur, plan.target_index, std::nullopt, std::nullopt,
+            tabs[static_cast<size_t>(cur)].pinned, FirstNonPinned(),
+            static_cast<int>(tabs.size()));
         if (clamped) {
           MoveTab(cur, *clamped);
         }
@@ -387,12 +387,6 @@ void TestDeletedFolderFallbackAndClamping() {
         "undo with deleted folder succeeds");
   Check(strip.ReadState(10).folder_id.empty(),
         "deleted folder falls back to root");
-
-  // Clamping when tabs shrank after pairing.
-  const auto clamped = ComputeClampedUndoMoveIndex(
-      /*current_index=*/1, /*desired_index=*/9, /*is_pinned=*/false,
-      /*first_non_pinned=*/1, /*tab_count=*/3);
-  Check(clamped.has_value() && *clamped == 2, "desired index clamps to count-1");
 
   // Neighbor-anchored undo index: closing a tab before the split must not shift
   // the restored tab past its former right neighbor.

@@ -81,10 +81,6 @@ constexpr std::optional<SitePermissionKey> ParseSitePermissionKey(
   return std::nullopt;
 }
 
-constexpr bool IsSupportedPermissionKey(std::string_view raw) noexcept {
-  return ParseSitePermissionKey(raw).has_value();
-}
-
 enum class SitePermissionSetting {
   kAsk,
   kAllow,
@@ -116,23 +112,6 @@ constexpr std::optional<SitePermissionSetting> ParsePermissionSetting(
     return SitePermissionSetting::kAsk;
   }
   return std::nullopt;
-}
-
-// Toggles Allow <-> Block (or Ask -> Allow), or resets to Ask when requested.
-constexpr SitePermissionSetting ComputeNextPermissionSetting(
-    SitePermissionSetting current,
-    bool reset = false) noexcept {
-  if (reset) {
-    return SitePermissionSetting::kAsk;
-  }
-  switch (current) {
-    case SitePermissionSetting::kAllow:
-      return SitePermissionSetting::kBlock;
-    case SitePermissionSetting::kBlock:
-    case SitePermissionSetting::kAsk:
-      return SitePermissionSetting::kAllow;
-  }
-  return SitePermissionSetting::kAllow;
 }
 
 // Zan allows Automatic Picture-in-Picture by default: migrate a regular

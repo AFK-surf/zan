@@ -10,7 +10,6 @@ int main() {
   using zan::DefaultBrowserSetStartKind;
   using zan::DefaultBrowserState;
   using zan::DefaultBrowserStateToWire;
-  using zan::IsValidDefaultBrowserStateWire;
   using zan::IsValidZanWinUrlAssociations;
   using zan::ResolveSetDefaultBrowserOutcome;
   using zan::ResolveWinDefaultBrowserRegistration;
@@ -43,12 +42,6 @@ int main() {
   assert(DefaultBrowserStateToWire(DefaultBrowserState::kUnavailable) ==
          "unavailable");
   assert(DefaultBrowserStateToWire(DefaultBrowserState::kUnknown).empty());
-
-  assert(IsValidDefaultBrowserStateWire("default"));
-  assert(IsValidDefaultBrowserStateWire("not_default"));
-  assert(IsValidDefaultBrowserStateWire("unavailable"));
-  assert(!IsValidDefaultBrowserStateWire(""));
-  assert(!IsValidDefaultBrowserStateWire("unknown"));
 
   assert(ShouldRefreshDefaultBrowserOnOverlayIntent("settings"));
   assert(!ShouldRefreshDefaultBrowserOnOverlayIntent("command"));

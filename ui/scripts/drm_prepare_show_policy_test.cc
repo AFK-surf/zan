@@ -20,23 +20,8 @@ int g_failed = 0;
 
 using zan::DrmBoundsEqual;
 using zan::DrmContainerBounds;
-using zan::DrmInvarPrepareShowCapsReady;
 using zan::DrmPrepareShowMachine;
 using zan::DrmPrepareShowPhase;
-
-void TestPrepareShowCapsGate() {
-  CHECK(DrmInvarPrepareShowCapsReady(ZAN_INVAR_CAP_PREPARE_SHOW, true, true,
-                                     true));
-  CHECK(!DrmInvarPrepareShowCapsReady(0, true, true, true));
-  CHECK(!DrmInvarPrepareShowCapsReady(ZAN_INVAR_CAP_DRM_CONTAINER, true, true,
-                                      true));
-  CHECK(!DrmInvarPrepareShowCapsReady(ZAN_INVAR_CAP_PREPARE_SHOW, false, true,
-                                      true));
-  CHECK(!DrmInvarPrepareShowCapsReady(ZAN_INVAR_CAP_PREPARE_SHOW, true, false,
-                                      true));
-  CHECK(!DrmInvarPrepareShowCapsReady(ZAN_INVAR_CAP_PREPARE_SHOW, true, true,
-                                      false));
-}
 
 void TestBasicShowReadyHideReshowAndVisibleResize() {
   DrmPrepareShowMachine m;
@@ -341,7 +326,6 @@ int main() {
   CHECK(ZAN_INVAR_CAP_PREPARE_SHOW == (1u << 24));
   CHECK((ZAN_INVAR_CAP_PREPARE_SHOW & ZAN_INVAR_CAP_DRM_CONTAINER) == 0);
   CHECK((ZAN_INVAR_CAP_PREPARE_SHOW & ZAN_INVAR_CAP_DOWNLOAD_HOLD) == 0);
-  TestPrepareShowCapsGate();
   TestBasicShowReadyHideReshowAndVisibleResize();
   TestSyncReentrancyAndSyncHideDuringPrepare();
   TestTicketZeroMissingCapAndLoseCapMidPrepare();

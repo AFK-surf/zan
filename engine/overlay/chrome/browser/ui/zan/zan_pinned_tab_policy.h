@@ -83,22 +83,6 @@ constexpr std::string_view ResolvePinnedUrlOnPin(
   return NormalizePinnedTabUrl(current_url);
 }
 
-// Context menu shows "Reset Pinned Tab" only when the tab is pinned, has a
-// recorded initial URL, and has navigated away from that URL.
-constexpr bool ShouldShowResetPinnedTabAction(
-    bool is_pinned,
-    std::string_view pinned_url,
-    std::string_view current_url) noexcept {
-  if (!is_pinned) {
-    return false;
-  }
-  const std::string_view recorded = NormalizePinnedTabUrl(pinned_url);
-  if (recorded.empty()) {
-    return false;
-  }
-  return recorded != NormalizePinnedTabUrl(current_url);
-}
-
 // Executing `resetPinnedTab` is valid whenever the tab is pinned with a valid
 // recorded URL and either has navigated away or is currently discarded (so
 // resetting an unloaded pinned tab activates and reloads it at `pinnedUrl`).

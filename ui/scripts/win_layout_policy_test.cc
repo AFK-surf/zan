@@ -779,7 +779,6 @@ void TestOmniboxPolicyClassificationAndStaleGuard() {
 
 void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   using zan::CanToggleExtensionPin;
-  using zan::ClampExtensionAnchorRect;
   using zan::ClampExtensionAnchorRectInBounds;
   using zan::ExtensionActionMeta;
   using zan::FormatExtensionIconKey;
@@ -807,12 +806,6 @@ void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   assert(ordered[1].id == "ext-b" && ordered[1].pinned);
   assert(ordered[2].id == "ext-a" && !ordered[2].pinned);
   assert(ordered[3].id == "ext-z" && !ordered[3].pinned);
-
-  // Anchor rect clamping stays inside sidebar bounds and provides top-trailing fallback:
-  auto fb = ClampExtensionAnchorRect(240, 700, 0, 0, 0, 0);
-  assert(fb.x == 204 && fb.y == 8 && fb.w == 28 && fb.h == 28);
-  auto clamped = ClampExtensionAnchorRect(240, 700, 999, -20, 28, 28);
-  assert(clamped.x == 212 && clamped.y == 0 && clamped.w == 28 && clamped.h == 28);
 
   // Work-area bounds clamping (popupV1 anchors outside narrow/right sidebars):
   // 1) Narrow left sidebar (host_w=120, window 1400x900, min_x=-8): x=210 stays 210 (not 92).
@@ -1031,26 +1024,11 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
   assert(!zan::IsNewerMachineApp("0.5.11", "xyz", "Application"));
   assert(!zan::IsNewerMachineApp("0.5.11", "1.2.3.4", "app-1.2.3.4"));
   assert(!zan::IsNewerMachineApp("0.5.11", "1.2.3.4", "Application"));
-  assert(zan::HasCommittedMachineApplicationMarker(
-      "zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.15"));
-  assert(zan::HasCommittedMachineApplicationMarker(
-      "\xef\xbb\xbf  layout=machine-application-v1 \r\n\tzan=0.5.15 \n", "0.5.15"));
-  assert(!zan::HasCommittedMachineApplicationMarker(
-      "zan=0.5.15\r\nlayout=machine-application-v1\r\n", "0.5.14"));
-  assert(!zan::HasCommittedMachineApplicationMarker(
-      "zan=0.5.15\r\nlayout=machine-versioned-v2\r\n", "0.5.15"));
-  assert(!zan::HasCommittedMachineApplicationMarker(
-      "layout=machine-application-v1\r\n", "0.5.15"));
-  assert(!zan::HasCommittedMachineApplicationMarker(
-      "zan=0.5.15\r\nlayout=machine-application-v1\r\n", ""));
   // Last recognized layout= line wins (v1 followed by v2 -> v2, not v1).
   const auto v1_then_v2 = zan::ParseMachineInstalledMarker(
       "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n");
   assert(v1_then_v2.layout == zan::MachineInstallLayout::kVersionedV2 &&
          v1_then_v2.version == "0.5.15");
-  assert(!zan::HasCommittedMachineApplicationMarker(
-      "layout=machine-application-v1\r\nlayout=machine-versioned-v2\r\nzan=0.5.15\r\n",
-      "0.5.15"));
   // SelectMachineStagedTarget prioritizes valid pending.json over committed Application,
   // enforces completeness, ignores leftover current.json in v1, and avoids cross-version metadata bleed.
   {

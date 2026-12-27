@@ -2254,22 +2254,6 @@ bool ZanPeekWidget::IsActive() const {
   return IsOpen() && widget_->IsActive();
 }
 
-base::DictValue ZanPeekWidget::SerializeState() {
-  base::DictValue dict;
-  const bool open = IsOpen();
-  dict.Set("open", open);
-  dict.Set("url", open ? contents_->GetVisibleURL().spec() : std::string());
-  dict.Set("title", open ? base::UTF16ToUTF8(contents_->GetTitle())
-                         : std::string());
-  dict.Set("loading", open && contents_->ShouldShowLoadingUI());
-  return dict;
-}
-
-base::CallbackListSubscription ZanPeekWidget::RegisterStateChangedCallback(
-    base::RepeatingClosure callback) {
-  return state_changed_callbacks_.Add(std::move(callback));
-}
-
 base::WeakPtr<ZanPeekWidget> ZanPeekWidget::GetWeakPtr() {
   return weak_factory_.GetWeakPtr();
 }
@@ -2279,7 +2263,6 @@ void ZanPeekWidget::NotifyStateChanged() {
     root_view_->SetTitle(contents_->GetTitle());
   }
   UpdateControls();
-  state_changed_callbacks_.Notify();
 }
 
 bool ZanPeekWidget::CanPromoteToSplit() const {

@@ -56,12 +56,6 @@ constexpr EssentialTabAction DecideEssentialClickAction(
   return EssentialTabAction::kCreatePinnedTabAndBind;
 }
 
-// Tabs bound to an Essential tile live exclusively in the top cross-Space
-// Essentials grid and must not duplicate in per-Space Pinned or Today lists.
-constexpr bool ShouldHideTabFromSpaceLists(bool is_essential_bound) noexcept {
-  return is_essential_bound;
-}
-
 // Closing an Essential-bound tab via Ctrl/Cmd+W or row close reuses the #422
 // unload-and-switch policy and never deletes the Essential tile.
 constexpr PinnedTabCloseAction DecideEssentialCloseAction(

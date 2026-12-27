@@ -161,16 +161,6 @@ inline ExtensionAnchorRect ClampExtensionAnchorRectInBounds(int min_x,
   return out;
 }
 
-inline ExtensionAnchorRect ClampExtensionAnchorRect(int host_w,
-                                                    int host_h,
-                                                    int x,
-                                                    int y,
-                                                    int w,
-                                                    int h) {
-  return ClampExtensionAnchorRectInBounds(0, 0, host_w, host_h, host_w, x, y, w,
-                                          h);
-}
-
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_EXTENSIONS_POLICY_H_

@@ -479,25 +479,6 @@ inline UndoPairSplitPlan PlanUndoPairSplit(const PairSplitUndoRecord& rec,
   return plan;
 }
 
-// Clamps a recorded pre-split index into the valid pinned/unpinned partition
-// after the split has been removed and pinned state restored.
-inline std::optional<int> ComputeClampedUndoMoveIndex(int current_index,
-                                                      int desired_index,
-                                                      bool is_pinned,
-                                                      int first_non_pinned,
-                                                      int tab_count) {
-  if (current_index < 0 || current_index >= tab_count || tab_count <= 0 ||
-      desired_index < 0) {
-    return std::nullopt;
-  }
-  const int min_idx = is_pinned ? 0 : first_non_pinned;
-  const int max_idx = is_pinned ? (first_non_pinned - 1) : (tab_count - 1);
-  if (max_idx < min_idx) {
-    return std::nullopt;
-  }
-  return std::clamp(desired_index, min_idx, max_idx);
-}
-
 // Computes the post-unsplit move target for `source` using live neighbor
 // anchors in the same pinned/unpinned partition first (so closing or inserting
 // tabs before the split does not shift `source` to the wrong slot), falling

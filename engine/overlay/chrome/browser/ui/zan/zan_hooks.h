@@ -165,8 +165,6 @@ bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser);
 // and full-window Space theme (Paper gradient + grain or 1-3 stop gradient +
 // grain) synchronized from the native GPU sidebar surface to Chromium's frame
 // chrome, MultiContentsBackgroundView, resize strip, and Windows compact topbar.
-void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
-                             std::optional<uint32_t> argb);
 std::optional<uint32_t> GetFrameColorForBrowser(
     const BrowserWindowInterface* browser);
 void SetFrameThemeForBrowser(const BrowserWindowInterface* browser,
@@ -221,7 +219,6 @@ void UpdateMultiContentsDropTarget(const BrowserWindowInterface* browser,
 // Single source of truth for the on-demand invisible empty-window placeholder
 // tab (`ZanEmptyTabMarker` attached via `SupportsUserData` before insertion).
 void MarkAsEmptyPlaceholderTab(content::WebContents* contents);
-void ClearEmptyPlaceholderTab(content::WebContents* contents);
 bool IsEmptyPlaceholderTab(const content::WebContents* contents);
 
 // Returns true when `TabStripModel::CloseTabs` / `ExecuteCloseTabs` should

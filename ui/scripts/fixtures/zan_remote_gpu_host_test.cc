@@ -1730,36 +1730,30 @@ void TestMixedVersionWebViewApiLevelGate() {
     old_ui.webview_api_getter_ =
         (level >= ZAN_REMOTE_WITH_WEBVIEW) ? raw.webview_api : nullptr;
     getter_calls = 0;
-    assert(!old_ui.HasWebViewApi());
     assert(old_ui.GetWebViewApi() == nullptr);
     assert(getter_calls == 0);
   }
 
-  // Level 11 (== ZAN_REMOTE_WITH_WEBVIEW): zero-side-effect probe + lazy init.
+  // Level 11 (== ZAN_REMOTE_WITH_WEBVIEW): lazy init and cache.
   {
     RemoteHost new_ui;
     const int level = ZAN_REMOTE_WITH_WEBVIEW;
     new_ui.webview_api_getter_ =
         (level >= ZAN_REMOTE_WITH_WEBVIEW) ? raw.webview_api : nullptr;
     getter_calls = 0;
-    assert(new_ui.HasWebViewApi());
-    assert(getter_calls == 0);
     assert(new_ui.GetWebViewApi() == &fake_wv);
     assert(getter_calls == 1);
-    assert(new_ui.HasWebViewApi());
     assert(new_ui.GetWebViewApi() == &fake_wv);
     assert(getter_calls == 1);
   }
 
-  // Init failure latches webview_api_init_failed_ so HasWebViewApi() turns false.
+  // Init failure latches webview_api_init_failed_.
   {
     RemoteHost failed_ui;
     failed_ui.webview_api_getter_ = fail_getter;
     getter_calls = 0;
-    assert(failed_ui.HasWebViewApi());
     assert(failed_ui.GetWebViewApi() == nullptr);
     assert(getter_calls == 1);
-    assert(!failed_ui.HasWebViewApi());
     assert(failed_ui.GetWebViewApi() == nullptr);
     assert(getter_calls == 1);
   }

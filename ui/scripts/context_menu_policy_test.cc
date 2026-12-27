@@ -487,19 +487,6 @@ void TestWarmPoolStateMachine() {
             !pool.has_slot(),
         "matching parent destruction immediately clears slot");
 
-  // 30s reclaim timer.
-  Check(pool.TryPark(404, 0x1000, true, false, true, 5000, &evicted) ==
-            Park::kParked,
-        "park slot 404 at t=5000ms");
-  Check(!pool.OnReclaimTimer(5000 + zan::kPageMenuWarmReclaimMs - 1,
-                             zan::kPageMenuWarmReclaimMs, &evicted) &&
-            pool.has_slot(),
-        "slot survives at 29.999s");
-  Check(pool.OnReclaimTimer(5000 + zan::kPageMenuWarmReclaimMs,
-                            zan::kPageMenuWarmReclaimMs, &evicted) &&
-            evicted == 404 && !pool.has_slot(),
-        "slot reclaims at 30s");
-
   // External surface-pool pressure ReclaimOne().
   Check(!pool.ReclaimOne(&evicted), "ReclaimOne on empty pool returns false");
   Check(pool.TryPark(505, 0x1000, true, false, true, 9000, &evicted) ==

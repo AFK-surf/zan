@@ -40,15 +40,7 @@ int main() {
          "https://mail.example.com/inbox");
   assert(ResolvePinnedUrlOnPin("", "chrome://newtab/").empty());
 
-  // 2. Reset visibility and execution policy.
-  assert(!ShouldShowResetPinnedTabAction(false, "https://a.test/",
-                                         "https://a.test/sub"));
-  assert(!ShouldShowResetPinnedTabAction(true, "", "https://a.test/sub"));
-  assert(!ShouldShowResetPinnedTabAction(true, "https://a.test/",
-                                         "https://a.test/"));
-  assert(ShouldShowResetPinnedTabAction(true, "https://a.test/",
-                                        "https://a.test/sub"));
-
+  // 2. Reset execution policy.
   assert(!ShouldExecuteResetPinnedTab(false, "https://a.test/",
                                       "https://a.test/sub", false));
   assert(!ShouldExecuteResetPinnedTab(true, "", "https://a.test/sub", true));

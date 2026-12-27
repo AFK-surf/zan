@@ -19,7 +19,6 @@ using zan::MruThumbnailCache;
 using zan::MruThumbnailEntry;
 using zan::MruThumbnailPlan;
 using zan::PlanMruThumbnailCrop;
-using zan::PlanMruThumbnailSize;
 using zan::ShouldCaptureMruThumbnailUrl;
 using zan::ShouldConsumeWinMruKeyAction;
 using zan::SpaceTabEntry;
@@ -254,12 +253,6 @@ void TestThumbnailCacheLruAndSizing() {
   assert(tall.crop_w == 600 && tall.crop_h == 401);
   assert(tall.crop_x == 0 && tall.crop_y == 399);
   assert(tall.out_w == 314 && tall.out_h == 210);
-
-  const auto exact = PlanMruThumbnailSize(314, 210);
-  assert(exact.first == 314 && exact.second == 210);
-
-  const auto unknown = PlanMruThumbnailSize(0, 0);
-  assert(unknown.first == 314 && unknown.second == 210);
 
   assert(ShouldCaptureMruThumbnailUrl("https://example.com/design"));
   assert(!ShouldCaptureMruThumbnailUrl(""));

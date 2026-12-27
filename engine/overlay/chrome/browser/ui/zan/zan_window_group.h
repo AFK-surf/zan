@@ -94,12 +94,10 @@ class ZanWindowGroup : public views::WidgetObserver,
   views::Widget* GetActiveMemberWidget() const;
 
   bool ShowProfile(Profile* target_profile, const GURL& initial_url);
-  bool CloseProfileMember(Profile* target_profile);
   void RescueSurvivingMembers();
   void OnBrowserClosed(BrowserWindowInterface* browser);
   std::vector<std::pair<Profile*, BrowserWindowInterface*>>
   GetSurvivingMembers() const;
-  base::DictValue BuildDebugState() const;
 
   // views::WidgetObserver:
   void OnWidgetBoundsChanged(views::Widget* widget,

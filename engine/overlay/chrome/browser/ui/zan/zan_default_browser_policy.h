@@ -152,12 +152,6 @@ constexpr std::string_view DefaultBrowserStateToWire(
   return {};
 }
 
-constexpr bool IsValidDefaultBrowserStateWire(std::string_view wire) {
-  return wire == kDefaultBrowserStateDefault ||
-         wire == kDefaultBrowserStateNotDefault ||
-         wire == kDefaultBrowserStateUnavailable;
-}
-
 constexpr bool ShouldRefreshDefaultBrowserOnOverlayIntent(
     std::string_view intent) {
   return intent == "settings";
