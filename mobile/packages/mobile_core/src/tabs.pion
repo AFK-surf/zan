@@ -286,9 +286,13 @@ fn tabs_tab_to_json(t : MobileTab) -> json::JsonValue {
   json::JsonValue::JObj(fs)
 }
 
-fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -> Array[MobileTab] {
+fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -> Result[Array[MobileTab], String] {
   let out : Array[MobileTab] = []
-  let items = match json::obj_get(doc, key) { Some(a) => json::as_arr(a).unwrap_or([]); None => [] }
+  let items = match json::obj_get(doc, key) {
+    Some(json::JsonValue::JArr(a)) => a
+    Some(_) => return Err("snapshot " + key + " must be array")
+    None => []
+  }
   for it in items {
     if json::obj_get(it, "incognito") is Some(v) && json::as_bool(v).unwrap_or(false) { continue }
     let (id, url, title) = (tabs_str(it, "id"), tabs_str(it, "url"), tabs_str(it, "title"))
@@ -297,7 +301,7 @@ fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -
       out.push(MobileTab::{ id: i, url: u, title: ti, incognito: false, can_go_back: false, last_active_ms: tabs_int(it, "last_active_ms").unwrap_or(0L), archived_at_ms: tabs_int(it, "archived_at_ms"), space_id: tabs_str(it, "space_id") })
     }
   }
-  out
+  Ok(out)
 }
 
 ///| Serializes normal tabs, archived tabs, and settings. Incognito tabs are NEVER persisted.
@@ -326,17 +330,19 @@ pub fn TabManager::snapshot_json(self : TabManager) -> String {
 
 pub fn TabManager::from_snapshot_json(raw : String) -> Result[TabManager, String] {
   let doc = match json::parse(raw) { Ok(v) => v; Err(e) => return Err(e) }
+  guard doc is json::JsonValue::JObj(_) else { return Err("snapshot root must be object") }
   let settings = match json::obj_get(doc, "settings") {
-    Some(s) => MobileSettings::{
+    Some(s) if s is json::JsonValue::JObj(_) => MobileSettings::{
       open_to: OpenTo::from_key(tabs_str(s, "open_to").unwrap_or("search")),
       search_engine: SearchEngine::from_key(tabs_str(s, "search_engine").unwrap_or("google")),
       archive_after: ArchiveAfter::from_key(tabs_str(s, "archive_after").unwrap_or("24h")),
     }
+    Some(_) => return Err("snapshot settings must be object")
     None => MobileSettings::default()
   }
   let seen : Array[String] = []
-  let tabs = tabs_decode_list(doc, "tabs", seen)
-  let archived_tabs = tabs_decode_list(doc, "archived_tabs", seen)
+  let tabs = tabs_decode_list(doc, "tabs", seen)?
+  let archived_tabs = tabs_decode_list(doc, "archived_tabs", seen)?
   let mut max_seen = 0
   for list in [tabs, archived_tabs] {
     for t in list {
@@ -353,4 +359,17 @@ pub fn TabManager::from_snapshot_json(raw : String) -> Result[TabManager, String
     tabs, incognito_tabs: [], archived_tabs, active_tab_id: active_normal_tab_id, incognito_mode: false, settings,
     active_normal_tab_id, active_incognito_tab_id: None, next_id, next_incognito_id: 1,
   })
+}
+
+///| Restores normal tabs, archived tabs, and settings from a decoded snapshot while leaving
+///| any live incognito tabs, incognito IDs, and incognito mode untouched.
+pub fn TabManager::restore_normal_from(self : TabManager, restored : TabManager) -> Unit {
+  self.tabs = restored.tabs
+  self.archived_tabs = restored.archived_tabs
+  self.settings = restored.settings
+  if restored.next_id > self.next_id { self.next_id = restored.next_id }
+  self.active_normal_tab_id = restored.active_normal_tab_id
+  if !self.incognito_mode {
+    self.active_tab_id = self.active_normal_tab_id
+  }
 }

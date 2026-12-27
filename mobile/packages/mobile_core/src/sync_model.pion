@@ -554,7 +554,11 @@ fn validate_lww_array_strict(arr : Array[json::JsonValue], list_name : String) -
       }
       check_opt_str(fields, "title", list_name)?; check_opt_str(fields, "folder_id", list_name)?; check_opt_str(fields, "favicon_url", list_name)?; check_opt_int(fields, "order", list_name)?
     } else if list_name == "spaces" {
-      for k in ["name", "icon", "color", "theme"] { check_opt_str(fields, k, list_name)? }
+      for k in ["name", "icon", "color"] { check_opt_str(fields, k, list_name)? }
+      match zan_sync_core::j_get(fields, "theme") {
+        None | Some(json::JsonValue::JNull) | Some(json::JsonValue::JStr(_)) | Some(json::JsonValue::JObj(_)) => ()
+        _ => return Err("spaces 'theme' must be string or object")
+      }
       check_opt_int(fields, "order", list_name)?
     } else if list_name == "favorites" {
       for k in ["url", "title", "favicon_url", "space_id"] { check_opt_str(fields, k, list_name)? }
@@ -954,6 +958,39 @@ pub fn MobileSyncStore::restore_pending_pins_envelope(self : MobileSyncStore, ra
   if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
   let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
   self.restore_pending_pins_json(json::stringify(sdoc_val))
+}
+
+///| Merges disk-persisted pending pins with any in-memory pending pins added during async load.
+///| When the same `id` exists in both, the newer in-memory entry wins (never clobbers new pins).
+pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw : String, expected_account_key : String) -> Result[Int, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  if zan_sync_core::trim_ws(expected_account_key) == "" { return Err("missing expected account_key") }
+  let fields = zan_sync_core::parse_obj(raw, "pending pins envelope")?
+  let acc = zan_sync_core::j_get_str(fields, "account_key").unwrap_or("")
+  let dev = zan_sync_core::j_get_str(fields, "device_id").unwrap_or("")
+  if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
+  let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
+  let sdoc_raw = json::stringify(sdoc_val)
+  validate_spaces_doc_json_strict(sdoc_raw)?
+  let doc = zan_sync_core::parse_spaces_doc(sdoc_raw)?
+  validate_pending_pin_entries(doc.pinned_tabs)?
+  let mem_doc = zan_sync_core::SpacesDoc::{ ..zan_sync_core::empty_spaces_doc(), pinned_tabs: self.local_pending_pins }
+  let merged = zan_sync_core::merge_spaces_docs([(self.device_id, doc), (self.device_id, mem_doc)])
+  self.local_pending_pins = merged.pinned_tabs
+  self.advance_seq_past_pins(self.local_pending_pins)
+  self.reproject()
+  Ok(self.local_pending_pins.length())
+}
+
+///| Last applied `sync_seq` watermark for out-of-order rejection.
+pub fn MobileSyncStore::last_sync_seq(self : MobileSyncStore) -> Int { self.last_sync_seq }
+
+///| Resets remote projections & sync watermark for same-account reauth while preserving `local_pending_pins`.
+pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {
+  self.remote_spaces = Map::new(); self.other_devices = []
+  self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
+  self.last_synced_ms = 0L; self.last_sync_seq = 0
+  self.reproject()
 }
 
 ///| Signs out and clears all local synced projections, pending pins, and sync watermark.

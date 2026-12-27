@@ -1,0 +1,25 @@
+[package]
+name = "mobile_worker"
+version = "0.1.0"
+
+[dependencies]
+fetch = { std = true }
+fs = { std = true }
+ioerr = { std = true }
+json = { std = true }
+os = { std = true }
+rand = { std = true }
+dal = { workspace = true }
+mobile_core = { workspace = true }
+seep_webdav = { workspace = true }
+ui = { workspace = true }
+view = { workspace = true }
+zan_mobile_app = { workspace = true }
+zan_sync_core = { workspace = true }
+
+[dev-dependencies]
+hostapi = { workspace = true }
+signals = { workspace = true }
+
+[native]
+allow_deps = ["halt", "hostapi"]
