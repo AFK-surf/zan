@@ -985,8 +985,6 @@ ZanInvarSidebar::ZanInvarSidebar(
       window_id_(std::move(window_id)) {
   if (browser_) {
     LiveSidebarsByHost()[browser_] = this;
-    NotifyOtherSidebarsWindowListChanged(browser_->GetProfile(),
-                                         /*exclude_self=*/true);
   }
 }
 
@@ -999,8 +997,6 @@ ZanInvarSidebar::~ZanInvarSidebar() {
       backdrop_callback_token_ = 0;
     }
     LiveSidebarsByHost().erase(browser_);
-    NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
-                                         /*exclude_self=*/true);
   }
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
@@ -2237,13 +2233,8 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       live->Sync(cached_folders_);
     }
 
-    const StoreReadAction action = GlobalProfileMigrationGate().OnStoreRead(
-        profile_id, global_status, profile_status);
-    if (action == StoreReadAction::kStartLegacyMigration) {
-      const uint64_t migration_token =
-          GlobalProfileMigrationGate().current_migration_token(profile_id);
-      GlobalProfileMigrationGate().OnNoLegacyData(profile_id, migration_token);
-    }
+    GlobalProfileMigrationGate().OnStoreRead(profile_id, global_status,
+                                             profile_status);
 
     if (profile_status == "ok" ||
         GlobalProfileMigrationGate().IsWritable(profile_id)) {
@@ -2906,8 +2897,6 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
-  NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
-                                       /*exclude_self=*/true);
   BindTopToolbarPreference(active_profile);
   PushSnapshot();
 }
@@ -4661,7 +4650,6 @@ void ZanInvarSidebar::OnTabStripModelChanged(
   const std::string favicon_scope = GetFaviconScopeKey();
   bool favicon_pushed = false;
   bool inserted_real = false;
-  bool removed_real = false;
   if (change.type() == TabStripModelChange::kInserted) {
     if (auto* active = GetActiveBrowser()) {
       if (auto space = TakeRestoredWindowSpace(active)) {
@@ -4988,9 +4976,6 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       if (!removed.contents) {
         continue;
       }
-      if (!IsEmptyPlaceholderTab(removed.contents)) {
-        removed_real = true;
-      }
       ForgetFaviconSource(removed.contents);
       const int tid =
           sessions::SessionTabHelper::IdForTab(removed.contents).id();
@@ -5016,12 +5001,6 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     }
   }
   PushSnapshot();
-  if (weak_self && (inserted_real || removed_real) &&
-      LiveSidebarsByHost().size() > 1) {
-    BrowserWindowInterface* active = GetActiveBrowser();
-    NotifyOtherSidebarsWindowListChanged(
-        active ? active->GetProfile() : nullptr, /*exclude_self=*/true);
-  }
 #if BUILDFLAG(IS_WIN)
   if (selection.active_tab_changed() && weak_self && weak_self->host_view_) {
     // Keep an active Flyout sidebar above the newly activated tab's
@@ -11329,7 +11308,6 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("tabBatchV1", true);
   // (batchTabs ops `space` and `split`)
   caps.Set("tabBatchV2", true);
-  caps.Set("tabTearOffV1", true);
   caps.Set("tabTearOffV2", true);
   caps.Set("webviewSplitDragV1", true);
   caps.Set("updateSpaceV1", true);
@@ -11388,7 +11366,6 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     anchor.Set("h", app_menu_anchor_->height());
     snap.Set("appMenuAnchor", std::move(anchor));
   }
-  snap.Set("otherWindows", BuildOtherWindowsList());
   snap.Set("activeProfileId", active_profile_id);
   snap.Set("activeSpaceId", active_space_id_);
   const bool is_off_the_record =
@@ -14959,7 +14936,7 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
   Reply(reply_surface_id, req_id, true, base::Value(std::move(result)));
 }
 
-// Tab Tear-off (`detachTabToNewWindow`, `moveTabToWindow`, `otherWindows`).
+// Tab Tear-off (`detachTabToNewWindow`, `moveTabToWindow`).
 namespace {
 
 BrowserWindowInterface* FindBrowserForProfileOnHost(
@@ -15090,113 +15067,6 @@ std::vector<split_tabs::SplitTabId> CollectLiveSplitIdsToBreak(
 }
 
 }  // namespace
-
-void ZanInvarSidebar::NotifyOtherSidebarsWindowListChanged(Profile* profile,
-                                                           bool exclude_self) {
-  if (g_browser_process && g_browser_process->IsShuttingDown()) {
-    return;
-  }
-  std::vector<base::WeakPtr<ZanInvarSidebar>> targets;
-  for (const auto& [host, sb] : LiveSidebarsByHost()) {
-    if (!sb || (exclude_self && sb == this) || !sb->IsAttached()) {
-      continue;
-    }
-    if (profile != nullptr) {
-      BrowserWindowInterface* sb_active = sb->GetActiveBrowser();
-      Profile* sb_profile =
-          sb_active ? sb_active->GetProfile() : (host ? host->GetProfile() : nullptr);
-      if (sb_profile != profile && (!host || host->GetProfile() != profile)) {
-        continue;
-      }
-    }
-    targets.push_back(sb->weak_factory_.GetWeakPtr());
-  }
-  if (targets.empty() || !base::SequencedTaskRunner::HasCurrentDefault()) {
-    return;
-  }
-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(
-          [](std::vector<base::WeakPtr<ZanInvarSidebar>> list) {
-            for (const auto& other : list) {
-              if (other && other->IsAttached()) {
-                other->ScheduleCoalescedSnapshot();
-              }
-            }
-          },
-          std::move(targets)));
-}
-
-base::ListValue ZanInvarSidebar::BuildOtherWindowsList() const {
-  base::ListValue out;
-  BrowserWindowInterface* active_browser = GetActiveBrowser();
-  Profile* src_profile = active_browser ? active_browser->GetProfile() : nullptr;
-  auto* collection = GlobalBrowserCollection::GetInstance();
-  if (!src_profile || !collection) {
-    return out;
-  }
-
-  std::vector<zan::OtherWindowCandidateInput> candidates;
-  const auto& live_sidebars = LiveSidebarsByHost();
-  collection->ForEach(
-      [&](BrowserWindowInterface* b) {
-        if (!b || b->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
-            IsMemberBrowser(b)) {
-          return true;
-        }
-        auto sit = live_sidebars.find(b);
-        if (sit == live_sidebars.end() || !sit->second) {
-          return true;
-        }
-        ZanInvarSidebar* sb = sit->second;
-        BrowserWindowInterface* profile_browser =
-            FindBrowserForProfileOnHost(b, src_profile);
-
-        zan::OtherWindowCandidateInput in;
-        in.window_id = sb->window_id();
-        in.is_self = (b == browser_ || sb == this);
-        in.is_normal = (b->GetType() == BrowserWindowInterface::TYPE_NORMAL);
-        in.is_member = IsMemberBrowser(b);
-        in.is_closing = IsBrowserClosing(b) || IsBrowserClosing(profile_browser);
-        in.profile_matches = (profile_browser != nullptr);
-
-        if (profile_browser && profile_browser->GetTabStripModel()) {
-          TabStripModel* m = profile_browser->GetTabStripModel();
-          int real_count = 0;
-          std::string fallback_title;
-          for (int i = 0; i < m->count(); ++i) {
-            content::WebContents* wc = m->GetWebContentsAt(i);
-            if (!wc || IsEmptyPlaceholderTab(wc)) {
-              continue;
-            }
-            ++real_count;
-            if (fallback_title.empty()) {
-              fallback_title = base::UTF16ToUTF8(wc->GetTitle());
-            }
-          }
-          in.real_tab_count = real_count;
-          content::WebContents* active_wc = m->GetActiveWebContents();
-          if (active_wc && !IsEmptyPlaceholderTab(active_wc)) {
-            in.active_tab_title = base::UTF16ToUTF8(active_wc->GetTitle());
-          }
-          if (in.active_tab_title.empty()) {
-            in.active_tab_title = std::move(fallback_title);
-          }
-        }
-        candidates.push_back(std::move(in));
-        return true;
-      },
-      BrowserCollection::Order::kActivation);
-
-  for (const auto& item : zan::BuildOtherWindowsCandidates(candidates)) {
-    base::DictValue entry;
-    entry.Set("windowId", item.window_id);
-    entry.Set("title", item.title);
-    entry.Set("tabCount", item.tab_count);
-    out.Append(std::move(entry));
-  }
-  return out;
-}
 
 void ZanInvarSidebar::HandleDetachTabToNewWindow(TabStripModel* model,
                                                  const base::DictValue& params,
@@ -15412,7 +15282,6 @@ void ZanInvarSidebar::HandleDetachTabToNewWindow(TabStripModel* model,
   if (!weak) {
     return;
   }
-  NotifyOtherSidebarsWindowListChanged(src_profile, /*exclude_self=*/true);
   Reply(reply_surface_id, req_id, true,
         base::Value(MakeTearOffSuccess(moved_count, target_window_id)));
 }
@@ -15652,7 +15521,6 @@ void ZanInvarSidebar::HandleMoveTabToWindow(TabStripModel* model,
   if (!weak) {
     return;
   }
-  NotifyOtherSidebarsWindowListChanged(src_profile, /*exclude_self=*/true);
   Reply(reply_surface_id, req_id, true,
         base::Value(MakeTearOffSuccess(moved_count, target_wid)));
 }

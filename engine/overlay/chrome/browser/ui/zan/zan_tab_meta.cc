@@ -18,7 +18,6 @@
 #include "chrome/browser/ui/zan/zan_favicon_disk_cache.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
-#include "components/blocked_content/popup_blocker_tab_helper.h"
 #include "components/favicon/content/content_favicon_driver.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/browser_context.h"
@@ -82,8 +81,6 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
   entry.Set("canGoForward", chrome::CanGoForward(wc));
   entry.Set("audible", wc->IsCurrentlyAudible());
   entry.Set("muted", wc->IsAudioMuted());
-  entry.Set("inPip", wc->HasPictureInPictureVideo() ||
-                         wc->HasPictureInPictureDocument());
 
   int zoom_percent = 100;
   if (auto* zoom_ctrl = zoom::ZoomController::FromWebContents(wc)) {
@@ -92,13 +89,6 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
   entry.Set("zoomPercent", zoom_percent);
 
   entry.Set("discarded", IsTabDiscarded(wc));
-
-  int blocked_popups = 0;
-  if (auto* popup_helper =
-          blocked_content::PopupBlockerTabHelper::FromWebContents(wc)) {
-    blocked_popups = static_cast<int>(popup_helper->GetBlockedPopupsCount());
-  }
-  entry.Set("blockedPopupCount", blocked_popups);
 }
 
 bool IsFaviconHostCached(const std::string& scope,

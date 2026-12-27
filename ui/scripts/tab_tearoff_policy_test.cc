@@ -253,66 +253,12 @@ int main() {
           "break indices match sp-2 and sp-3");
   }
 
-  // 9. BuildOtherWindowsCandidates filtering, order, dedup, title fallback.
+  // 9. NormalizeOtherWindowTitle trimming and blank fallback.
   {
-    std::vector<zan::OtherWindowCandidateInput> inputs = {
-        {.window_id = "w-self",
-         .is_self = true,
-         .is_normal = true,
-         .profile_matches = true,
-         .active_tab_title = "Self",
-         .real_tab_count = 3},
-        {.window_id = "",
-         .is_normal = true,
-         .profile_matches = true,
-         .active_tab_title = "EmptyId",
-         .real_tab_count = 1},
-        {.window_id = "w-popup",
-         .is_normal = false,
-         .profile_matches = true,
-         .active_tab_title = "Popup",
-         .real_tab_count = 1},
-        {.window_id = "w-member",
-         .is_normal = true,
-         .is_member = true,
-         .profile_matches = true,
-         .active_tab_title = "Member",
-         .real_tab_count = 2},
-        {.window_id = "w-closing",
-         .is_normal = true,
-         .is_closing = true,
-         .profile_matches = true,
-         .active_tab_title = "Closing",
-         .real_tab_count = 2},
-        {.window_id = "w-otr",
-         .is_normal = true,
-         .profile_matches = false,
-         .active_tab_title = "OTR",
-         .real_tab_count = 2},
-        {.window_id = "w-2",
-         .is_normal = true,
-         .profile_matches = true,
-         .active_tab_title = "  Docs  ",
-         .real_tab_count = 4},
-        {.window_id = "w-2",
-         .is_normal = true,
-         .profile_matches = true,
-         .active_tab_title = "Duplicate",
-         .real_tab_count = 9},
-        {.window_id = "w-3",
-         .is_normal = true,
-         .profile_matches = true,
-         .active_tab_title = "   \t\n ",
-         .real_tab_count = -2},
-    };
-    auto out = zan::BuildOtherWindowsCandidates(inputs);
-    Check(out.size() == 2, "only 2 eligible other windows");
-    Check(out[0].window_id == "w-2" && out[0].title == "Docs" &&
-              out[0].tab_count == 4,
-          "first candidate preserves activation order and trims title");
-    Check(out[1].window_id == "w-3" && out[1].title == "Zan Window" &&
-              out[1].tab_count == 0,
-          "blank title falls back to 'Zan Window' and negative tab_count clamps to 0");
+    Check(zan::NormalizeOtherWindowTitle("  Docs  ") == "Docs",
+          "trims surrounding whitespace");
+    Check(zan::NormalizeOtherWindowTitle("   \t\n ") == "Zan Window",
+          "blank title falls back to 'Zan Window'");
   }
 
   std::cout << "TAB_TEAROFF_POLICY_TEST_OK: " << g_checks << " checks passed\n";

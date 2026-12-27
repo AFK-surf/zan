@@ -12,8 +12,7 @@
 namespace zan {
 
 // Pure, Chromium-free planning and filtering logic for Tab Tear-off RPCs
-// (`detachTabToNewWindow`, `moveTabToWindow`) and `otherWindows` snapshot
-// candidates.
+// (`detachTabToNewWindow`, `moveTabToWindow`) and cross-window drag titles.
 
 inline constexpr std::string_view kDefaultOtherWindowTitle = "Zan Window";
 
@@ -181,23 +180,6 @@ inline TabTearOffPlan PlanTabTearOff(const TabTearOffPlanInput& in) {
   return plan;
 }
 
-struct OtherWindowCandidateInput {
-  std::string window_id;
-  bool is_self = false;
-  bool is_normal = true;
-  bool is_member = false;
-  bool is_closing = false;
-  bool profile_matches = false;
-  std::string active_tab_title;
-  int real_tab_count = 0;
-};
-
-struct OtherWindowCandidate {
-  std::string window_id;
-  std::string title;
-  int tab_count = 0;
-};
-
 inline std::string NormalizeOtherWindowTitle(std::string_view raw) {
   size_t start = 0;
   while (start < raw.size() &&
@@ -215,27 +197,6 @@ inline std::string NormalizeOtherWindowTitle(std::string_view raw) {
     return std::string(kDefaultOtherWindowTitle);
   }
   return std::string(raw.substr(start, end - start));
-}
-
-inline std::vector<OtherWindowCandidate> BuildOtherWindowsCandidates(
-    const std::vector<OtherWindowCandidateInput>& inputs) {
-  std::vector<OtherWindowCandidate> out;
-  std::set<std::string> seen_ids;
-  for (const auto& in : inputs) {
-    if (in.window_id.empty() || in.is_self || !in.is_normal || in.is_member ||
-        in.is_closing || !in.profile_matches) {
-      continue;
-    }
-    if (!seen_ids.insert(in.window_id).second) {
-      continue;
-    }
-    OtherWindowCandidate item;
-    item.window_id = in.window_id;
-    item.title = NormalizeOtherWindowTitle(in.active_tab_title);
-    item.tab_count = std::max(0, in.real_tab_count);
-    out.push_back(std::move(item));
-  }
-  return out;
 }
 
 }  // namespace zan
