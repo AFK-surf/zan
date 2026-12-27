@@ -1,0 +1,14 @@
+///| Minimal native host entry point for Zan Mobile iOS Simulator and Android APK builds.
+///| Kept outside `mobile/pion.toml` workspace members so headless `pionc test mobile`
+///| stays fast and independent of platform host link targets.
+
+import "host"
+import "ui"
+import "view"
+import "zan_mobile_app"
+
+pub fn main() -> Int {
+  host::install()
+  ui::run("Zan", fn(root : view::View) { zan_mobile_app::app_root(root) })
+  0
+}

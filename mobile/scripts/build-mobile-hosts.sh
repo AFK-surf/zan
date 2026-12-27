@@ -1,0 +1,636 @@
+#!/usr/bin/env bash
+# Reproducible Zan Mobile host packaging preflight & unsigned debug host builder.
+#
+# Usage:
+#   bash mobile/scripts/build-mobile-hosts.sh --check-only
+#   bash mobile/scripts/build-mobile-hosts.sh --ios-sim [--out-dir <dir>]
+#   bash mobile/scripts/build-mobile-hosts.sh --android-apk [--out-dir <dir>]
+#   bash mobile/scripts/build-mobile-hosts.sh --ios-sim --android-apk [--out-dir <dir>]
+#
+# Output bundles produced by --ios-sim (ad-hoc signed simulator .app) and
+# --android-apk (Gradle assembleDebug .apk) are strictly unsigned/debug
+# verification artifacts and must never be treated as App Store / Play release builds.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MOBILE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$MOBILE_DIR/.." && pwd)"
+PKG_DIR="$MOBILE_DIR/packaging"
+HOST_ENTRY_DIR="$PKG_DIR/host_entry"
+OUT_DIR="${ZAN_MOBILE_OUT_DIR:-$REPO_ROOT/out/mobile-hosts}"
+
+DO_CHECK=0
+DO_IOS_SIM=0
+DO_ANDROID_APK=0
+TMP_ROOT=""
+
+cleanup() {
+  if [ -n "$TMP_ROOT" ] && [ -d "$TMP_ROOT" ]; then
+    rm -rf "$TMP_ROOT"
+  fi
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<'EOF'
+Usage: build-mobile-hosts.sh [--check-only] [--ios-sim] [--android-apk] [--out-dir <dir>]
+
+Options:
+  --check-only     Run fast static manifest/plist/gradle/pin validation only.
+  --ios-sim        Build unsigned (ad-hoc) iOS Simulator arm64 Zan.app bundle.
+  --android-apk    Build Android arm64-v8a debug APK via Gradle (assembleDebug).
+  --out-dir <dir>  Output directory (default: out/mobile-hosts; cannot be empty or /).
+EOF
+}
+
+validate_out_dir() {
+  local d="$1"
+  local trimmed="${d#"${d%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  if [ -z "$trimmed" ]; then
+    echo "ERROR: --out-dir must be non-empty" >&2
+    exit 2
+  fi
+  local stripped="${trimmed%/}"
+  if [ -z "$stripped" ]; then
+    echo "ERROR: refusing dangerous --out-dir '$d'" >&2
+    exit 2
+  fi
+}
+
+validate_rfc3986_scheme() {
+  local scheme="$1"
+  if [[ ! "$scheme" =~ ^[A-Za-z][A-Za-z0-9+.-]*$ ]]; then
+    echo "ERROR: invalid RFC 3986 URL scheme '$scheme' (must match ^[A-Za-z][A-Za-z0-9+.-]*$)" >&2
+    return 1
+  fi
+}
+
+validate_android_app_id() {
+  local app_id="$1"
+  if [[ ! "$app_id" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]]; then
+    echo "ERROR: invalid Android applicationId '$app_id'" >&2
+    return 1
+  fi
+}
+
+file_size_bytes() {
+  wc -c < "$1" | tr -d '[:space:]'
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --check-only) DO_CHECK=1 ;;
+    --ios-sim) DO_IOS_SIM=1 ;;
+    --android-apk) DO_ANDROID_APK=1 ;;
+    --out-dir)
+      shift
+      [ "$#" -gt 0 ] || { echo "ERROR: --out-dir requires a path" >&2; exit 2; }
+      OUT_DIR="$1"
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ "$DO_CHECK" -eq 0 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_ANDROID_APK" -eq 0 ]; then
+  usage >&2
+  exit 2
+fi
+
+validate_out_dir "$OUT_DIR"
+
+# Load pinned revisions from mobile/deps.env (SSOT)
+DEPS_ENV="$MOBILE_DIR/deps.env"
+[ -f "$DEPS_ENV" ] || { echo "ERROR: missing $DEPS_ENV" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$DEPS_ENV"
+
+resolve_pionc_bin() {
+  local rev10="${PION_REV:0:10}"
+  if [ -n "${PIONC:-}" ]; then
+    echo "$PIONC"
+  elif [ -x "$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/pionc2" ]; then
+    echo "$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/pionc2"
+  elif command -v pionc >/dev/null 2>&1; then
+    command -v pionc
+  else
+    echo ""
+  fi
+}
+
+run_check_only() {
+  echo "[check-only] validating shell syntax, deps.env pins, iOS plists, and Android Gradle templates..."
+  bash -n "$0"
+
+  # Built-in negative check: ensure RFC 3986 scheme validator rejects underscores.
+  if validate_rfc3986_scheme "com.googleusercontent.apps.ZAN_IOS_OAUTH_CLIENT_PREFIX" 2>/dev/null; then
+    echo "ERROR: RFC 3986 scheme validator unexpectedly accepted underscore placeholder" >&2
+    exit 1
+  fi
+  if [ -n "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" ]; then
+    validate_rfc3986_scheme "$ZAN_IOS_OAUTH_REVERSED_SCHEME"
+  fi
+  validate_android_app_id "${ZAN_ANDROID_APP_ID:-surf.afk.zan}"
+
+  python3 - "$MOBILE_DIR" "$PION_REV" "$INVAR_REV" "$INVAR_UI_REV" <<'PY'
+import pathlib
+import plistlib
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+mobile_dir = pathlib.Path(sys.argv[1])
+pion_rev, invar_rev, invar_ui_rev = sys.argv[2], sys.argv[3], sys.argv[4]
+pkg_dir = mobile_dir / "packaging"
+
+hex40 = re.compile(r"^[0-9a-f]{40}$")
+rfc3986_scheme = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+
+for name, val in [("PION_REV", pion_rev), ("INVAR_REV", invar_rev), ("INVAR_UI_REV", invar_ui_rev)]:
+    if not hex40.match(val):
+        raise SystemExit(f"ERROR: mobile/deps.env {name} is not a 40-char SHA: {val!r}")
+
+def parse_toml_deps(text: str) -> dict[str, dict[str, str]]:
+    """Minimal strict parser for inline table entries in pion.toml."""
+    deps: dict[str, dict[str, str]] = {}
+    in_deps = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_deps = line in ("[dependencies]", "[workspace.dependencies]")
+            continue
+        if not in_deps:
+            continue
+        m = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*\{(.*)\}\s*$', line)
+        if not m:
+            continue
+        key, body = m.group(1), m.group(2)
+        fields = dict(re.findall(r'([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', body))
+        deps[key] = fields
+    return deps
+
+# 1. Strict drift check across host_entry/pion.toml, mobile/pion.toml, and mobile/pion.lock
+host_toml_text = (pkg_dir / "host_entry" / "pion.toml").read_text(encoding="utf-8")
+host_deps = parse_toml_deps(host_toml_text)
+for dep_name in ("host", "ui", "view"):
+    entry = host_deps.get(dep_name)
+    if not entry:
+        raise SystemExit(f"ERROR: host_entry/pion.toml missing dependency '{dep_name}'")
+    if entry.get("git") != "https://github.com/AFK-surf/invar.git":
+        raise SystemExit(f"ERROR: host_entry/pion.toml '{dep_name}' git URL mismatch: {entry.get('git')!r}")
+    if entry.get("rev") != invar_rev:
+        raise SystemExit(f"ERROR: host_entry/pion.toml '{dep_name}' rev {entry.get('rev')!r} != INVAR_REV {invar_rev!r}")
+    if entry.get("subdir") != f"packages/{dep_name}":
+        raise SystemExit(f"ERROR: host_entry/pion.toml '{dep_name}' subdir mismatch: {entry.get('subdir')!r}")
+
+for forbidden_flag in ("INVAR_IOS_MIC", "INVAR_IOS_CAMERA", "INVAR_IOS_PHOTOS"):
+    if forbidden_flag in host_toml_text:
+        raise SystemExit(f"ERROR: host_entry/pion.toml must not enable {forbidden_flag} by default")
+
+ws_toml_deps = parse_toml_deps((mobile_dir / "pion.toml").read_text(encoding="utf-8"))
+invar_ws_count = 0
+invar_ui_ws_count = 0
+for dep_name, entry in ws_toml_deps.items():
+    git_url = entry.get("git", "")
+    if git_url == "https://github.com/AFK-surf/invar.git":
+        invar_ws_count += 1
+        if entry.get("rev") != invar_rev:
+            raise SystemExit(f"ERROR: mobile/pion.toml '{dep_name}' rev {entry.get('rev')!r} != INVAR_REV {invar_rev!r}")
+    elif git_url == "https://github.com/AFK-surf/invar-ui.git":
+        invar_ui_ws_count += 1
+        if entry.get("rev") != invar_ui_rev:
+            raise SystemExit(f"ERROR: mobile/pion.toml '{dep_name}' rev {entry.get('rev')!r} != INVAR_UI_REV {invar_ui_rev!r}")
+if invar_ws_count == 0 or invar_ui_ws_count == 0:
+    raise SystemExit("ERROR: mobile/pion.toml missing expected invar or invar-ui workspace dependencies")
+
+lock_text = (mobile_dir / "pion.lock").read_text(encoding="utf-8")
+for repo_url, expected_rev, label in (
+    ("https://github.com/AFK-surf/invar.git", invar_rev, "INVAR_REV"),
+    ("https://github.com/AFK-surf/invar-ui.git", invar_ui_rev, "INVAR_UI_REV"),
+):
+    revs = set(re.findall(
+        rf'git\s*=\s*"{re.escape(repo_url)}"[^\n]*\n(?:[^\[]*?\n)?rev\s*=\s*"([0-9a-f]{{40}})"',
+        lock_text,
+    ))
+    if not revs:
+        # Also handle single-line or reversed key order inside [[package]] blocks
+        for block in lock_text.split("[["):
+            if repo_url in block:
+                m = re.search(r'rev\s*=\s*"([0-9a-f]{40})"', block)
+                if m:
+                    revs.add(m.group(1))
+    if not revs:
+        raise SystemExit(f"ERROR: mobile/pion.lock contains no entries for {repo_url}")
+    if revs != {expected_rev}:
+        raise SystemExit(f"ERROR: mobile/pion.lock {repo_url} revs {sorted(revs)} != {label} {expected_rev}")
+
+# 2. iOS Info.plist validation (invar@c13bb377 / docs/upgrade/ios-privacy.md)
+info_path = pkg_dir / "ios" / "Info.plist"
+with info_path.open("rb") as f:
+    info = plistlib.load(f)
+
+if info.get("InvarEdge") is not True:
+    raise SystemExit("ERROR: Info.plist must set InvarEdge = true")
+if info.get("CADisableMinimumFrameDurationOnPhone") is not True:
+    raise SystemExit("ERROR: Info.plist must set CADisableMinimumFrameDurationOnPhone = true")
+if info.get("UIDeviceFamily") != [1, 2]:
+    raise SystemExit(f"ERROR: Info.plist UIDeviceFamily must be [1, 2], got {info.get('UIDeviceFamily')!r}")
+if info.get("UIRequiresFullScreen") is not False:
+    raise SystemExit("ERROR: Info.plist must set UIRequiresFullScreen = false for iPad / iPhone Duo postures")
+if info.get("LSRequiresIPhoneOS") is not True:
+    raise SystemExit("ERROR: Info.plist must set LSRequiresIPhoneOS = true")
+if info.get("ITSAppUsesNonExemptEncryption") is not False:
+    raise SystemExit("ERROR: Info.plist must set ITSAppUsesNonExemptEncryption = false")
+if not info.get("CFBundleIdentifier"):
+    raise SystemExit("ERROR: Info.plist missing CFBundleIdentifier")
+
+for forbidden_key in (
+    "NSMicrophoneUsageDescription",
+    "NSCameraUsageDescription",
+    "NSPhotoLibraryUsageDescription",
+    "NSPhotoLibraryAddUsageDescription",
+):
+    if forbidden_key in info:
+        raise SystemExit(f"ERROR: Info.plist must not declare unused privacy key {forbidden_key}")
+
+url_schemes = []
+for entry in info.get("CFBundleURLTypes", []):
+    url_schemes.extend(entry.get("CFBundleURLSchemes", []))
+if url_schemes != ["zan"]:
+    raise SystemExit(f"ERROR: template Info.plist CFBundleURLSchemes must default to ['zan'] only, got {url_schemes!r}")
+for s in url_schemes:
+    if not rfc3986_scheme.match(s):
+        raise SystemExit(f"ERROR: Info.plist contains non-RFC-3986 URL scheme: {s!r}")
+
+# 3. iOS ExportOptions.plist validation
+export_path = pkg_dir / "ios" / "ExportOptions.plist"
+with export_path.open("rb") as f:
+    export_opts = plistlib.load(f)
+if export_opts.get("teamID") != "D9AAN3VJK8":
+    raise SystemExit(f"ERROR: ExportOptions.plist teamID must be D9AAN3VJK8, got {export_opts.get('teamID')!r}")
+if export_opts.get("method") != "app-store-connect":
+    raise SystemExit("ERROR: ExportOptions.plist method must be app-store-connect")
+if export_opts.get("signingStyle") != "manual":
+    raise SystemExit("ERROR: ExportOptions.plist signingStyle must be manual")
+
+# 4. Android AndroidManifest.xml validation
+manifest_path = pkg_dir / "android" / "AndroidManifest.xml"
+tree = ET.parse(manifest_path)
+root = tree.getroot()
+ns = "{http://schemas.android.com/apk/res/android}"
+
+perms = {el.attrib.get(f"{ns}name", "") for el in root.findall("uses-permission")}
+if "android.permission.INTERNET" not in perms:
+    raise SystemExit("ERROR: AndroidManifest.xml must declare android.permission.INTERNET")
+for forbidden_perm in (
+    "android.permission.RECORD_AUDIO",
+    "android.permission.CAMERA",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+):
+    if forbidden_perm in perms:
+        raise SystemExit(f"ERROR: AndroidManifest.xml must not declare unused permission {forbidden_perm}")
+
+app = root.find("application")
+if app is None:
+    raise SystemExit("ERROR: AndroidManifest.xml missing <application>")
+if app.attrib.get(f"{ns}allowBackup") != "false":
+    raise SystemExit('ERROR: AndroidManifest.xml <application> must explicitly set android:allowBackup="false"')
+
+meta = {
+    el.attrib.get(f"{ns}name", ""): el.attrib.get(f"{ns}value", "")
+    for el in app.findall("meta-data")
+}
+if meta.get("dev.invar.edge") != "true":
+    raise SystemExit('ERROR: AndroidManifest.xml must set <meta-data android:name="dev.invar.edge" android:value="true" />')
+
+activities = {el.attrib.get(f"{ns}name", ""): el for el in app.findall("activity")}
+main_act = activities.get("dev.invar.MainActivity")
+if main_act is None:
+    raise SystemExit("ERROR: AndroidManifest.xml missing dev.invar.MainActivity")
+cfg_changes = set(main_act.attrib.get(f"{ns}configChanges", "").split("|"))
+for req_cfg in ("orientation", "screenSize", "smallestScreenSize", "screenLayout"):
+    if req_cfg not in cfg_changes:
+        raise SystemExit(f"ERROR: MainActivity configChanges missing {req_cfg}")
+
+manifest_text = manifest_path.read_text(encoding="utf-8")
+if "com.googleusercontent.apps." in manifest_text:
+    raise SystemExit("ERROR: AndroidManifest.xml must not register custom URL schemes for Android Google OAuth")
+
+# 5. Android Gradle project static check
+for req_gradle_file in ("settings.gradle.kts", "gradle.properties", "build.gradle.kts"):
+    if not (pkg_dir / "android" / req_gradle_file).is_file():
+        raise SystemExit(f"ERROR: missing mobile/packaging/android/{req_gradle_file}")
+
+gradle_text = (pkg_dir / "android" / "build.gradle.kts").read_text(encoding="utf-8")
+for req_token in (
+    'namespace = "dev.invar"',
+    "minSdk = 30",
+    "compileSdk = 35",
+    "targetSdk = 35",
+    "ZAN_ANDROID_KEYSTORE_PATH",
+    "ZAN_ANDROID_KEYSTORE_PASSWORD",
+    "ZAN_ANDROID_KEY_ALIAS",
+    "ZAN_ANDROID_KEY_PASSWORD",
+    "androidx.webkit:webkit:1.15.0",
+    "androidx.media3:media3-exoplayer:1.8.0",
+    "play-services-auth",
+    "AuthorizationClient",
+):
+    if req_token not in gradle_text:
+        raise SystemExit(f"ERROR: build.gradle.kts missing expected token: {req_token}")
+if re.search(r'storePassword\s*=\s*"[^"]+"', gradle_text) or re.search(r'keyPassword\s*=\s*"[^"]+"', gradle_text):
+    raise SystemExit("ERROR: build.gradle.kts must not hardcode signing passwords")
+
+print("OK: mobile packaging static checks passed (deps.env/pion.toml/pion.lock/host_entry aligned, iOS plists, Android Gradle/manifest)")
+PY
+
+  if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$PKG_DIR/ios/Info.plist"
+    plutil -lint "$PKG_DIR/ios/ExportOptions.plist"
+  fi
+
+  local pionc_bin
+  pionc_bin="$(resolve_pionc_bin)"
+  if [ -n "$pionc_bin" ]; then
+    local ver_line
+    ver_line="$("$pionc_bin" --version 2>&1)"
+    if [[ "$ver_line" != *"git_rev=${PION_REV}"* ]]; then
+      echo "ERROR: external pionc ($pionc_bin) does not match PION_REV=${PION_REV}: $ver_line" >&2
+      exit 1
+    fi
+    echo "[check-only] external pionc version verified: git_rev=${PION_REV} (note: host_entry builds outside mobile/pion.lock)"
+  else
+    echo "[check-only] external pionc not on PATH; skipped compiler git_rev check (set PIONC to verify)"
+  fi
+}
+
+resolve_pion_toolchain() {
+  local rev10="${PION_REV:0:10}"
+  if [ -z "${PIONC:-}" ]; then
+    if [ -x "$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/pionc2" ]; then
+      PIONC="$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/pionc2"
+      export PION_STD_DIR="${PION_STD_DIR:-$HOME/.cache/shelf/pion-${rev10}-prebuilt/std}"
+      export PION_QBE="${PION_QBE:-$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/qbe}"
+    elif command -v pionc >/dev/null 2>&1; then
+      PIONC="$(command -v pionc)"
+    else
+      echo "ERROR: could not locate pionc for PION_REV=${PION_REV} (set PIONC)" >&2
+      exit 1
+    fi
+  fi
+  export PIONC
+
+  # Ensure PION_SRC is available so pionc can cross-build libpionrt.a for iOS/Android targets.
+  if [ -z "${PION_SRC:-}" ] || [ ! -f "${PION_SRC}/runtime/pion_rt.c" ]; then
+    local cache_src="${XDG_CACHE_HOME:-$HOME/.cache}/zan-mobile/pion-src-${rev10}"
+    if [ ! -f "$cache_src/runtime/pion_rt.c" ]; then
+      echo "[toolchain] fetching AFK-surf/pion@${rev10} runtime sources into $cache_src..."
+      mkdir -p "$(dirname "$cache_src")"
+      local tmp_src
+      tmp_src="$(mktemp -d "$(dirname "$cache_src")/pion-src-${rev10}.XXXXXX")"
+      git init -q "$tmp_src"
+      git -C "$tmp_src" remote add origin https://github.com/AFK-surf/pion.git
+      git -C "$tmp_src" fetch -q --depth=1 origin "$PION_REV"
+      git -C "$tmp_src" checkout -q FETCH_HEAD
+      # Atomic move if target still absent; otherwise discard race loser cleanly.
+      if [ ! -e "$cache_src" ]; then
+        mv "$tmp_src" "$cache_src" 2>/dev/null || rm -rf "$tmp_src"
+      else
+        rm -rf "$tmp_src"
+      fi
+    fi
+    [ -f "$cache_src/runtime/pion_rt.c" ] || { echo "ERROR: failed to stage PION_SRC at $cache_src" >&2; exit 1; }
+    export PION_SRC="$cache_src"
+  fi
+}
+
+resolve_xcode_developer_dir() {
+  if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+    return 0
+  fi
+  local cand
+  for cand in /Applications/Xcode_27.app/Contents/Developer /Applications/Xcode.app/Contents/Developer; do
+    if [ -d "$cand" ] && DEVELOPER_DIR="$cand" xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+      export DEVELOPER_DIR="$cand"
+      return 0
+    fi
+  done
+  echo "ERROR: Xcode with iphonesimulator SDK not found (set DEVELOPER_DIR)" >&2
+  exit 1
+}
+
+resolve_gradle_bin() {
+  if [ -n "${GRADLE_BIN:-}" ] && [ -x "$GRADLE_BIN" ]; then
+    echo "$GRADLE_BIN"
+    return 0
+  fi
+  if command -v gradle >/dev/null 2>&1; then
+    command -v gradle
+    return 0
+  fi
+  local cached
+  cached="$(find "$HOME/.gradle/wrapper/dists" -maxdepth 5 -type f -name gradle -path '*/bin/gradle' 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [ -n "$cached" ] && [ -x "$cached" ]; then
+    echo "$cached"
+    return 0
+  fi
+  echo "ERROR: gradle not found on PATH or in ~/.gradle/wrapper/dists (set GRADLE_BIN)" >&2
+  exit 1
+}
+
+build_ios_sim() {
+  resolve_pion_toolchain
+  resolve_xcode_developer_dir
+
+  local ios_out="$OUT_DIR/ios-sim"
+  local app_dir="$ios_out/Zan.app"
+  local bin_path="$app_dir/Zan"
+  local bundle_id="${ZAN_IOS_BUNDLE_ID:-surf.afk.zan}"
+
+  mkdir -p "$ios_out"
+  rm -rf "$app_dir"
+  mkdir -p "$app_dir"
+
+  echo "[ios-sim] SDK: $(xcrun --sdk iphonesimulator --show-sdk-path) ($(xcrun --sdk iphonesimulator --show-sdk-version))"
+  echo "[ios-sim] compiling zan_mobile_host_entry for ios_sim_arm64..."
+  "$PIONC" build --release --target ios_sim_arm64 "$HOST_ENTRY_DIR" -o "$bin_path"
+
+  cp "$PKG_DIR/ios/Info.plist" "$app_dir/Info.plist"
+  if [ "$bundle_id" != "surf.afk.zan" ]; then
+    plutil -replace CFBundleIdentifier -string "$bundle_id" "$app_dir/Info.plist"
+  fi
+  if [ -n "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" ]; then
+    validate_rfc3986_scheme "$ZAN_IOS_OAUTH_REVERSED_SCHEME"
+    python3 - "$app_dir/Info.plist" "$ZAN_IOS_OAUTH_REVERSED_SCHEME" <<'PY'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+scheme = sys.argv[2]
+with p.open("rb") as f:
+    data = plistlib.load(f)
+url_types = data.get("CFBundleURLTypes", [])
+if not url_types:
+    raise SystemExit("ERROR: Info.plist missing CFBundleURLTypes")
+schemes = url_types[0].setdefault("CFBundleURLSchemes", [])
+if scheme not in schemes:
+    schemes.append(scheme)
+with p.open("wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+PY
+  fi
+
+  # Post-build Info.plist verification: valid XML, RFC 3986 schemes only, zero placeholder strings.
+  plutil -lint "$app_dir/Info.plist"
+  python3 - "$app_dir/Info.plist" <<'PY'
+import pathlib, plistlib, re, sys
+p = pathlib.Path(sys.argv[1])
+with p.open("rb") as f:
+    data = plistlib.load(f)
+rfc3986 = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+for entry in data.get("CFBundleURLTypes", []):
+    for s in entry.get("CFBundleURLSchemes", []):
+        if "ZAN_IOS_OAUTH_CLIENT_PREFIX" in s or not rfc3986.match(s):
+            raise SystemExit(f"ERROR: built Info.plist contains invalid URL scheme: {s!r}")
+PY
+
+  codesign --force --sign - "$app_dir" >/dev/null 2>&1
+
+  # Verify invar ios-privacy.md hygiene without swallowing otool/nm exit codes.
+  local otool_out nm_out
+  otool_out="$(otool -L "$bin_path")"
+  if printf '%s\n' "$otool_out" | grep -Eq 'Photos\.framework|Contacts\.framework'; then
+    echo "ERROR: unexpected restricted framework linkage in $bin_path:" >&2
+    printf '%s\n' "$otool_out" | grep -E 'Photos\.framework|Contacts\.framework' >&2
+    exit 1
+  fi
+  nm_out="$(nm -u "$bin_path")"
+  if printf '%s\n' "$nm_out" | grep -Eq '[rR]ecordPermission|CategoryRecord|PlayAndRecord|inputNode|AVAudioRecorder|AVCapture|AVMediaType|UIImagePicker|PHPhotoLibrary|PHAsset|PHImageManager|CNContactStore'; then
+    echo "ERROR: unexpected unrequested privacy API symbols in $bin_path:" >&2
+    printf '%s\n' "$nm_out" | grep -E '[rR]ecordPermission|CategoryRecord|PlayAndRecord|inputNode|AVAudioRecorder|AVCapture|AVMediaType|UIImagePicker|PHPhotoLibrary|PHAsset|PHImageManager|CNContactStore' >&2
+    exit 1
+  fi
+
+  local size_bytes sha256
+  size_bytes="$(file_size_bytes "$bin_path")"
+  sha256="$(shasum -a 256 "$bin_path" | awk '{print $1}')"
+  echo "[ios-sim] BUILT (unsigned/ad-hoc simulator bundle, NOT App Store signed):"
+  echo "  app_bundle: $app_dir"
+  echo "  executable: $bin_path"
+  echo "  arch:       $(lipo -info "$bin_path" 2>&1)"
+  echo "  size_bytes: $size_bytes"
+  echo "  sha256:     $sha256"
+}
+
+build_android_apk() {
+  resolve_pion_toolchain
+
+  local app_id="${ZAN_ANDROID_APP_ID:-surf.afk.zan}"
+  validate_android_app_id "$app_id"
+
+  local sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+  [ -d "$sdk" ] || { echo "ERROR: ANDROID_HOME not found at $sdk" >&2; exit 1; }
+  export ANDROID_HOME="$sdk"
+  export ANDROID_SDK_ROOT="$sdk"
+
+  if [ -z "${JAVA_HOME:-}" ]; then
+    if [ -d "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home" ]; then
+      export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+    elif [ -x /usr/libexec/java_home ]; then
+      JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || /usr/libexec/java_home)"
+      export JAVA_HOME
+    fi
+  fi
+  export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$sdk/platform-tools:$PATH"
+
+  local ndk_dir bt_dir gradle_bin
+  ndk_dir="${ANDROID_NDK_HOME:-$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)}"
+  [ -n "$ndk_dir" ] && [ -d "$ndk_dir" ] || { echo "ERROR: Android NDK not found under $sdk/ndk" >&2; exit 1; }
+  export ANDROID_NDK_HOME="$ndk_dir"
+
+  bt_dir="$(ls -d "$sdk"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  [ -n "$bt_dir" ] && [ -x "$bt_dir/aapt2" ] && [ -x "$bt_dir/dexdump" ] || { echo "ERROR: Android build-tools (aapt2/dexdump) not found under $sdk/build-tools" >&2; exit 1; }
+
+  gradle_bin="$(resolve_gradle_bin)"
+
+  # Locate pinned invar checkout for Android host Java sources & resources (read-only).
+  local invar_dir="$HOME/.cache/pion/git/checkouts/$INVAR_REV"
+  if [ ! -d "$invar_dir/android/app/src/main/java/dev/invar" ]; then
+    echo "[android-apk] fetching pinned invar@${INVAR_REV:0:10} into pion git cache..."
+    "$PIONC" fetch "$HOST_ENTRY_DIR" >/dev/null
+  fi
+  [ -d "$invar_dir/android/app/src/main/java/dev/invar" ] || { echo "ERROR: invar checkout missing at $invar_dir" >&2; exit 1; }
+
+  TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zan-mobile-build.XXXXXX")"
+  local stage_jni="$TMP_ROOT/jniLibs"
+  local gradle_build="$TMP_ROOT/gradle-build"
+  mkdir -p "$stage_jni/arm64-v8a" "$gradle_build"
+
+  echo "[android-apk] gradle: $gradle_bin, ndk: $(basename "$ndk_dir"), build-tools: $(basename "$bt_dir")"
+  echo "[android-apk] compiling libinvar_android.so (android_arm64, --entry-symbol invar_main)..."
+  "$PIONC" build --release --target android_arm64 --entry-symbol invar_main \
+    --emit-cdylib "$stage_jni/arm64-v8a/libinvar_android.so" "$HOST_ENTRY_DIR"
+
+  echo "[android-apk] running Gradle assembleDebug (isolated build & cache dirs)..."
+  ZAN_ANDROID_APP_ID="$app_id" "$gradle_bin" --no-daemon \
+    --project-cache-dir "$TMP_ROOT/gradle-project-cache" \
+    -p "$PKG_DIR/android" \
+    -PzanInvarAndroidDir="$invar_dir/android" \
+    -PzanAndroidJniLibsDir="$stage_jni" \
+    -PzanAndroidBuildDir="$gradle_build" \
+    assembleDebug
+
+  local built_apk
+  built_apk="$(find "$gradle_build/outputs/apk/debug" -maxdepth 2 -name '*.apk' | sort | head -n 1 || true)"
+  [ -f "$built_apk" ] || { echo "ERROR: Gradle assembleDebug did not produce an APK under $gradle_build/outputs/apk/debug" >&2; exit 1; }
+
+  local apk_out="$OUT_DIR/android-apk"
+  local final_apk="$apk_out/zan-mobile-debug.apk"
+  mkdir -p "$apk_out"
+  cp "$built_apk" "$final_apk"
+
+  # Verify merged manifest minSdk=30 and required runtime DEX classes (no silent missing runtime deps).
+  local badging_file="$TMP_ROOT/badging.txt"
+  local dex_file="$TMP_ROOT/dexdump.txt"
+  "$bt_dir/aapt2" dump badging "$final_apk" > "$badging_file"
+  if ! grep -Eq "^(minSdkVersion|sdkVersion):'30'$" "$badging_file"; then
+    echo "ERROR: expected minSdkVersion:'30' / sdkVersion:'30' in APK badging:" >&2
+    head -n 10 "$badging_file" >&2
+    exit 1
+  fi
+  "$bt_dir/dexdump" -f "$final_apk" > "$dex_file"
+  local req_class
+  for req_class in \
+    "Lkotlin/jvm/internal/Intrinsics;" \
+    "Lkotlinx/coroutines/CoroutineScope;" \
+    "Landroidx/webkit/WebViewCompat;" \
+    "Lcom/google/android/gms/auth/api/identity/AuthorizationClient;"; do
+    if ! grep -Fq "$req_class" "$dex_file"; then
+      echo "ERROR: built APK DEX is missing required runtime class $req_class" >&2
+      exit 1
+    fi
+  done
+
+  local size_bytes sha256
+  size_bytes="$(file_size_bytes "$final_apk")"
+  sha256="$(shasum -a 256 "$final_apk" | awk '{print $1}')"
+  echo "[android-apk] BUILT (Gradle debug APK, NOT Play Store release signed):"
+  echo "  apk_path:   $final_apk"
+  echo "  app_id:     $app_id"
+  echo "  min_sdk:    30"
+  echo "  size_bytes: $size_bytes"
+  echo "  sha256:     $sha256"
+}
+
+# Always run static validation first.
+run_check_only
+
+if [ "$DO_IOS_SIM" -eq 1 ]; then
+  build_ios_sim
+fi
+
+if [ "$DO_ANDROID_APK" -eq 1 ]; then
+  build_android_apk
+fi
