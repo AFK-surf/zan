@@ -477,7 +477,7 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         self.assertNotIn("host_gpu3d", parsed["dependencies"])
         self.assertIn("ui", parsed["dependencies"])
         self.assertNotIn("dev-dependencies", parsed)
-        self.assertEqual(parsed["link"]["windows"]["c_sources"], ["../../native/zan_remote_win.cpp"])
+        self.assertEqual(parsed["link"]["windows"]["c_sources"], ["../../native/zan_remote_win.cpp", "../../deps/invar/packages/host/native/win_webview.cpp"])
 
     def test_real_zan_shell_pion_toml_dependencies_parity(self):
         real_toml_path = SCRIPTS.parent / "packages" / "zan_shell" / "pion.toml"
@@ -492,7 +492,7 @@ class WinRemoteGpuBuildTest(unittest.TestCase):
         self.assertEqual(rewritten["dependencies"], expected_deps)
         self.assertEqual(rewritten["package"], orig["package"])
         self.assertNotIn("dev-dependencies", rewritten)
-        self.assertEqual(rewritten["link"]["windows"]["c_sources"], ["../../native/zan_remote_win.cpp"])
+        self.assertEqual(rewritten["link"]["windows"]["c_sources"], ["../../native/zan_remote_win.cpp", "../../deps/invar/packages/host/native/win_webview.cpp"])
         self.assertNotIn("-DZAN_TEST_ACTION_TRACE", rewritten["link"]["windows"]["cc_flags"])
 
         rewritten_trace = tomllib.loads(build_win_remote.render_remote_pion_toml(raw, trace=True))

@@ -84,10 +84,19 @@ def render_remote_pion_toml(shell_toml: str, *, trace: bool = False) -> str:
         raise RuntimeError("Could not find `host = ...` dependency in ui/packages/zan_shell/pion.toml")
     trace_flag = '"-DZAN_TEST_ACTION_TRACE", ' if trace else ""
     lines.extend([
-        "", "[link.windows]", 'c_sources = ["../../native/zan_remote_win.cpp"]',
+        "", "[link.windows]",
+        'c_sources = ["../../native/zan_remote_win.cpp", "../../deps/invar/packages/host/native/win_webview.cpp"]',
         f'cc_flags = [{trace_flag}"-std=c++17", "-O2", "-I../../../engine/overlay", '
         '"-I../../../engine/overlay/chrome/browser/ui/zan", '
+        '"-I../../deps/invar/packages/host/compat", '
+        '"-I../../deps/invar/packages/host/native", '
+        '"-I../../deps/invar/packages/host/native/webview2/1.0.4258.31/build/native/include", '
         '"-I../../deps/invar/packages/host_remote/native", "-I../../native"]',
+        'libs = ["advapi32", "gdi32", "ole32", "oleaut32", "shlwapi", "user32", "version"]',
+        "", "[link.amd64_win]",
+        'objects = ["../../deps/invar/packages/host/native/webview2/1.0.4258.31/build/native/x64/WebView2LoaderStatic.lib"]',
+        "", "[link.arm64_win]",
+        'objects = ["../../deps/invar/packages/host/native/webview2/1.0.4258.31/build/native/arm64/WebView2LoaderStatic.lib"]',
     ])
     return "\n".join(lines) + "\n"
 

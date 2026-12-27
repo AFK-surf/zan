@@ -256,9 +256,8 @@ inline constexpr DrmWinPlaceDecision ComputeDrmWinPlaceDecision(
   };
 }
 
-// Mixed-version safety gate: an older UI library without
-// `ZAN_INVAR_CAP_DRM_CONTAINER` or without any required surface symbol causes
-// `ZanDrmInvarSurface::Create` to fail open to Chromium.
+// Legacy mixed-version capability gate for the retired in-process
+// `drm_container` surface route (`ZAN_INVAR_CAP_DRM_CONTAINER`).
 inline constexpr bool DrmInvarSurfaceCapsReady(uint32_t capabilities,
                                                bool has_attach_ex,
                                                bool has_detach,

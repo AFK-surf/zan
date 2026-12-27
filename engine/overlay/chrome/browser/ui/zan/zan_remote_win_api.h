@@ -124,6 +124,9 @@ typedef struct {
   zan_invar_capabilities_fn capabilities;
   // Appended for Windows remote accessibility actions (guarded via `struct_size`):
   void (*input_ax_action)(int sid, const char* utf8, size_t length);
+  // Appended for standalone WebView2 DRM container (guarded via `struct_size`):
+  // lazily initialized `iv_webview.h` ABI v1 function table (NULL on init error).
+  const ZanWebViewApi* (*webview_api)(void);
 } ZanRemoteWinApi;
 
 typedef const ZanRemoteWinApi* (*zan_remote_win_v1_fn)(void);

@@ -17,7 +17,6 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/tab_list/tab_removed_reason.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
-#include "chrome/browser/ui/zan/zan_drm_invar_surface.h"
 #include "chrome/browser/ui/zan/zan_drm_invar_surface_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
@@ -66,8 +65,10 @@
 
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
+#include "chrome/browser/ui/zan/zan_drm_webview_host.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_split_header.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/win/hwnd_util.h"
@@ -101,15 +102,6 @@ void BroadcastRuntimeUnavailable() {
     if (weak) weak->NotifyRuntimeUnavailable();
   }
 }
-#if BUILDFLAG(IS_WIN)
-bool IsWinDrmLoaderCapsReady(ZanInvarLoader* loader) {
-  return loader && loader->is_loaded() &&
-         DrmInvarSurfaceCapsReady(
-             loader->capabilities(), loader->attach_ex() != nullptr,
-             loader->detach() != nullptr, loader->push_snapshot() != nullptr,
-             loader->native_view() != nullptr);
-}
-#endif
 DrmPlatform CurrentDrmPlatform() {
 #if BUILDFLAG(IS_MAC)
   return DrmPlatform::kMacOS;
@@ -298,13 +290,11 @@ void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry) {
 }
 bool IsSystemDrmAvailable() {
 #if BUILDFLAG(IS_WIN)
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  return IsWinDrmInvarCandidateAvailable(
-      loader != nullptr, loader && loader->load_attempted(),
-      loader && loader->is_loaded(), IsWinDrmLoaderCapsReady(loader));
+  if (!IsWinRemoteLoadAttempted()) return true;
+  return IsDrmWebViewRuntimeReady(GetWinRemoteWebViewApi());
 #elif BUILDFLAG(IS_MAC)
   if (!IsMacRemoteLoadAttempted()) return true;
-  return IsMacDrmWebViewRuntimeReady(GetMacRemoteWebViewApi());
+  return IsDrmWebViewRuntimeReady(GetMacRemoteWebViewApi());
 #else
   return false;
 #endif
@@ -614,27 +604,17 @@ void ZanDrmTabHelper::OnDetachingFromWindow() {
 }
 std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
     DrmContainerBackend backend) {
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 #if BUILDFLAG(IS_WIN)
-  const auto unsupported = DrmInvarHostUnsupportedMask(backend);
-  if (!unsupported.has_value()) return nullptr;
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (!loader || !loader->EnsureLoaded() ||
-      !IsWinDrmLoaderCapsReady(loader)) {
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&BroadcastRuntimeUnavailable));
-    return nullptr;
-  }
-  auto host = CreateZanDrmInvarContainerHost(backend, *unsupported);
-  if (host) {
-    ++counters_.containers_created;
-    ++GlobalCounters().containers_created;
-  }
-  return host;
-#elif BUILDFLAG(IS_MAC)
+  if (backend != DrmContainerBackend::kWebView2) return nullptr;
+  ZanInvarLoader::ForSurface("sidebar");
+  const ZanWebViewApi* api = GetWinRemoteWebViewApi();
+#else
   if (backend != DrmContainerBackend::kWebKitFairPlay) return nullptr;
   ZanInvarLoader::ForSurface("sidebar");
   const ZanWebViewApi* api = GetMacRemoteWebViewApi();
-  if (!IsMacDrmWebViewRuntimeReady(api)) {
+#endif
+  if (!IsDrmWebViewRuntimeReady(api)) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&BroadcastRuntimeUnavailable));
     return nullptr;
@@ -646,8 +626,33 @@ std::unique_ptr<DrmContainerHost> ZanDrmTabHelper::CreateDrmContainerHost(
         site_url,
         net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
   };
+  DrmWebViewContainerHost::OrderResolver order_resolver;
+#if BUILDFLAG(IS_WIN)
+  order_resolver = [](void* parent_raw, void* self_raw,
+                      bool visible) -> DrmWebViewOrderTarget {
+    HWND parent = static_cast<HWND>(parent_raw);
+    HWND self_hwnd = static_cast<HWND>(self_raw);
+    if (!parent || !::IsWindow(parent)) return {};
+    HWND flyout = visible ? reinterpret_cast<HWND>(
+                                ::GetPropW(parent, kDrmWinFlyoutSidebarProp))
+                          : nullptr;
+    const bool flyout_is_window = flyout && ::IsWindow(flyout);
+    const DrmWinPlaceDecision decision = ComputeDrmWinPlaceDecision(
+        visible, flyout != nullptr, flyout != self_hwnd, flyout_is_window,
+        flyout_is_window && ::GetParent(flyout) == parent,
+        flyout_is_window && ::IsWindowVisible(flyout));
+    if (decision.no_zorder) return {};
+    return DrmWebViewOrderTarget{
+        .apply = true,
+        .sibling =
+            decision.insert_after_flyout ? static_cast<void*>(flyout) : nullptr,
+        .above = decision.insert_after_flyout ? -1 : 1,
+    };
+  };
+#endif
   auto host = std::make_unique<DrmWebViewContainerHost>(
-      api, backend, std::function<int64_t()>{}, std::move(psl_normalizer));
+      api, backend, std::function<int64_t()>{}, std::move(psl_normalizer),
+      std::move(order_resolver));
   ++counters_.containers_created;
   ++GlobalCounters().containers_created;
   return host;

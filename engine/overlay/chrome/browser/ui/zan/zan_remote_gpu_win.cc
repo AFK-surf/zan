@@ -217,6 +217,12 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
             offsetof(ZanRemoteWinApi, capabilities) + sizeof(api->capabilities) &&
         api->capabilities != nullptr;
     ui_capabilities_ = has_capabilities_slot ? api->capabilities() : 0u;
+    const bool has_webview_slot =
+        api &&
+        api->struct_size >=
+            offsetof(ZanRemoteWinApi, webview_api) + sizeof(api->webview_api) &&
+        api->webview_api != nullptr;
+    webview_api_getter_ = has_webview_slot ? api->webview_api : nullptr;
     cc::SetZanFrameObserver(&RemoteHostWin::Submitted);
     api_ = api;
     replies_.set_disconnect_handler(base::BindRepeating(&RemoteHostWin::Lost, base::Unretained(this)));
@@ -236,6 +242,15 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   bool omnibox_delta() const { return omnibox_delta_; }
   bool split_header() const { return split_header_; }
   uint32_t ui_capabilities() const { return ui_capabilities_; }
+  // UI-thread-only lazy accessor; latches first init failure for process
+  // lifetime so unavailable runtimes fail open without retrying on every tab.
+  const ZanWebViewApi* GetWebViewApi() {
+    if (!webview_api_ && !webview_api_init_failed_ && webview_api_getter_) {
+      webview_api_ = webview_api_getter_();
+      if (!webview_api_) webview_api_init_failed_ = true;
+    }
+    return webview_api_;
+  }
 
   bool AttachView(views::NativeViewHost* host, int32_t sid, bool forward_shortcuts) {
     if (!host || sid <= 0 || !api_ || policy_.is_fallen_back()) return false;
@@ -1205,6 +1220,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
        deferred_trip_reset_ = false, trip_notified_ = false;
   std::optional<uint64_t> deferred_rebuild_epoch_;
   uint32_t ui_capabilities_ = 0;
+  const ZanWebViewApi* (*webview_api_getter_)() = nullptr;
+  raw_ptr<const ZanWebViewApi> webview_api_ = nullptr;
+  bool webview_api_init_failed_ = false;
   base::RepeatingClosureList fallback_callbacks_;
   base::ScopedObservation<content::GpuDataManager,
                           content::GpuDataManagerObserver>
@@ -1226,6 +1244,14 @@ ZanInvarLoader* ZanInvarLoader::Remote() {
 
 ZanInvarLoader* ZanInvarLoader::RemoteIfLoaded() {
   return Remote()->is_loaded() && !RemoteHostWin::Get().is_fallen_back() ? Remote() : nullptr;
+}
+
+bool IsWinRemoteLoadAttempted() {
+  return ZanInvarLoader::Remote()->load_attempted();
+}
+
+const ZanWebViewApi* GetWinRemoteWebViewApi() {
+  return RemoteHostWin::Get().GetWebViewApi();
 }
 
 ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
