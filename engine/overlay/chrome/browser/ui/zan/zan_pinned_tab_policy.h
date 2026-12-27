@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_PINNED_TAB_POLICY_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <string>
@@ -161,17 +162,227 @@ constexpr PinPlaceMerge MergePinPlace(bool synced,
                                : PinPlaceMerge{record, false};
 }
 
-// What a pinned row is called: the name given it, else the pinned page's title
-// while the row stands for that page, else the title of the page it is on.
-constexpr std::string_view PinnedRowTitle(std::string_view name,
-                                          std::string_view pinned_title,
-                                          std::string_view page_title,
-                                          bool stands_for_pin) noexcept {
+// What a pinned row is called (Arc / Zen semantics):
+// 1. User's explicit custom `name`, if set (stays wherever the tab goes).
+// 2. When away from the pinned page, or when live at the pinned page with an
+//    explicit document `<title>` (`has_live_page_title`), show `page_title`.
+// 3. Otherwise (held back, asleep/discarded, queued to wake at its pin, or
+//    waking/loading at its pinned URL before `<title>` arrives), show the
+//    saved `pinned_title` if non-empty, else `page_title`.
+constexpr std::string_view PinnedRowTitle(
+    std::string_view name,
+    std::string_view pinned_title,
+    std::string_view page_title,
+    bool stands_for_pin,
+    bool has_live_page_title = false) noexcept {
   if (!name.empty()) {
     return name;
   }
-  return stands_for_pin && !pinned_title.empty() ? pinned_title : page_title;
+  if (!stands_for_pin) {
+    return page_title;
+  }
+  if (has_live_page_title && !page_title.empty()) {
+    return page_title;
+  }
+  return !pinned_title.empty() ? pinned_title : page_title;
 }
+
+struct PinnedSavedTitleInput {
+  bool is_asleep = false;
+  bool is_loading = false;
+  bool is_normal_page = false;
+  std::string_view pinned_url;
+  std::string_view committed_url;
+  // Explicit document `<title>` from NavigationEntry::GetTitle(), never
+  // Chromium's formatted-URL fallback from WebContents::GetTitle().
+  std::string_view document_title;
+};
+
+// Returns the trimmed document title eligible to persist as a pin's fallback
+// `title`, or empty when the tab is asleep, loading, non-normal (e.g. error
+// page), off its pinned URL, or has no explicit `<title>`.
+constexpr std::string_view ResolvePinnedSavedTitle(
+    const PinnedSavedTitleInput& in) noexcept {
+  if (in.is_asleep || in.is_loading || !in.is_normal_page) {
+    return {};
+  }
+  if (in.pinned_url.empty() || in.committed_url != in.pinned_url) {
+    return {};
+  }
+  return TrimPinnedTabUrl(in.document_title);
+}
+
+// Decides whether this window should persist `candidate_title` into the
+// Profile's `pinnedTabs` record:
+// - Never writes empty candidates, redundant equal values, or a value already
+//   in flight from this window (`pending_title`).
+// - Always populates a missing/empty stored title.
+// - Otherwise writes only when this window's own committed title changed since
+//   it last confirmed a sync (`candidate_title != last_synced_title`),
+//   repairing stale records on disk while preventing two windows with different
+//   live titles for the same pin from ping-ponging writes across SharedStore.
+constexpr bool ShouldWritePinnedSavedTitle(
+    std::string_view last_synced_title,
+    std::string_view pending_title,
+    std::string_view stored_title,
+    std::string_view candidate_title) noexcept {
+  if (candidate_title.empty() || candidate_title == stored_title ||
+      candidate_title == pending_title) {
+    return false;
+  }
+  return stored_title.empty() || candidate_title != last_synced_title;
+}
+
+// Atomic SharedStore merge guard for `pinnedTabs` title patches:
+// When a patch carries `expected_url` (auto-title sync for a specific pinned
+// URL), only apply the `title` field if the record on disk still points to
+// `expected_url`. Explicit `Replace Pinned URL` patches carry no `expected_url`
+// because they update `url` and `title` atomically together.
+constexpr bool ShouldApplyPinnedTitlePatch(
+    std::string_view expected_url,
+    std::string_view current_url) noexcept {
+  return expected_url.empty() || current_url == expected_url;
+}
+
+struct PinCreateFinish {
+  bool remove_cached_pin = false;
+  bool reconcile_existing = false;
+  bool schedule_resync = false;
+};
+
+struct PinTitleWriteFinish {
+  bool adopt_title_in_cache = false;
+  bool reconcile_from_disk = false;
+};
+
+// Per-`(profile_id, pin_id)` write coordinator shared by `SyncPins` and
+// `HandlePinEdit`. Keyed by stable `pin_id` so tab discard (`old_id -> new_id`)
+// never strands in-flight writes.
+struct PinWriteTracker {
+  bool creating = false;
+  bool resync_after_create = false;
+  uint64_t create_gen = 0;
+  uint64_t reset_gen = 0;
+  std::string confirmed_title;
+  std::string pending_title;
+  uint64_t title_gen = 0;
+
+  void BeginCreate(uint64_t gen, std::string_view initial_title) {
+    creating = true;
+    resync_after_create = false;
+    create_gen = gen;
+    reset_gen = gen;
+    confirmed_title.clear();
+    pending_title = std::string(initial_title);
+    title_gen = gen;
+  }
+
+  void BeginTitleWrite(uint64_t gen, std::string_view title) {
+    pending_title = std::string(title);
+    title_gen = gen;
+  }
+
+  void BeginReplace(uint64_t gen, std::string_view title) {
+    reset_gen = gen;
+    confirmed_title.clear();
+    pending_title = std::string(title);
+    title_gen = gen;
+  }
+
+  void NoteObservedSyncedTitle(std::string_view title) {
+    if (!title.empty() && pending_title.empty()) {
+      confirmed_title = std::string(title);
+    }
+  }
+
+  PinCreateFinish FinishCreate(uint64_t gen,
+                               bool ok,
+                               bool inserted,
+                               std::string_view initial_title,
+                               bool existing_matches_initial) {
+    PinCreateFinish out;
+    if (!creating || create_gen != gen) {
+      return out;
+    }
+    const bool want_resync = resync_after_create;
+    creating = false;
+    resync_after_create = false;
+    const bool latest_title = (title_gen == gen);
+    if (!ok) {
+      if (latest_title) {
+        pending_title.clear();
+      }
+      out.remove_cached_pin = true;
+      return out;
+    }
+    if (inserted) {
+      if (latest_title) {
+        if (!initial_title.empty()) {
+          confirmed_title = std::string(initial_title);
+        }
+        pending_title.clear();
+      }
+      out.schedule_resync = want_resync;
+      return out;
+    }
+    if (latest_title) {
+      pending_title.clear();
+      if (existing_matches_initial && !initial_title.empty()) {
+        confirmed_title = std::string(initial_title);
+      } else {
+        confirmed_title.clear();
+      }
+      out.reconcile_existing = true;
+    }
+    out.schedule_resync = true;
+    return out;
+  }
+
+  PinTitleWriteFinish FinishTitleWrite(uint64_t gen,
+                                       bool ok,
+                                       bool title_landed,
+                                       bool same_url_now,
+                                       std::string_view title) {
+    PinTitleWriteFinish out;
+    if (gen < reset_gen) {
+      return out;
+    }
+    const bool is_latest = (title_gen == gen);
+    if (!ok) {
+      if (is_latest) {
+        pending_title.clear();
+      }
+      return out;
+    }
+    if (title_landed) {
+      if (same_url_now) {
+        confirmed_title = std::string(title);
+        out.adopt_title_in_cache = true;
+      }
+      if (is_latest) {
+        pending_title.clear();
+      }
+      return out;
+    }
+    if (is_latest) {
+      pending_title.clear();
+    }
+    if (same_url_now) {
+      out.reconcile_from_disk = true;
+    }
+    return out;
+  }
+
+  void FinishReplace(uint64_t gen, bool ok, std::string_view title) {
+    if (title_gen != gen) {
+      return;
+    }
+    if (ok) {
+      confirmed_title = std::string(title);
+    }
+    pending_title.clear();
+  }
+};
 
 // A background wake may already have navigated elsewhere. Never retry a stale reset.
 inline bool ConsumePinnedWakeReset(std::string& reset_from_url,

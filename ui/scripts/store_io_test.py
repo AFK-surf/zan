@@ -41,6 +41,7 @@ def space_reply(name):
 HARNESS_CODE = (
     stubs.STD_INCLUDES
     + r"""#include "chrome/browser/ui/zan/zan_boost_policy.h"
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include <cctype>
 #include <climits>
 #include <filesystem>
@@ -1130,72 +1131,69 @@ int main() {
            "an explicit empty string clears CSS");
   }
 
-  // Insert-only imports run after other deltas on the FIFO writer. A skipped
-  // insert returns a receipt without creating a file or invalidating readers.
+  // Insert-only imports & pinnedTabs concurrency guards on the FIFO writer.
   {
     auto dir = base_tmp / "arc_assets";
     base::FilePath root(dir);
     Store store;
-    auto profile = [&](D op) {
-      D patch{{"__ops", D{{"boosts", std::move(op)}}}};
-      return store.DispatchWriteReply("Default", store.WriteProfileOnIo(root, "Default", std::move(patch)));
-    };
-    auto global = [&](D ops) {
-      return store.DispatchWriteReply("", store.WriteGlobalOnIo(root, D{{"__ops", std::move(ops)}}));
-    };
+    auto profile = [&](D op) { return store.DispatchWriteReply("Default", store.WriteProfileOnIo(root, "Default", D{{"__ops", D{{"boosts", std::move(op)}}}})); };
+    auto pins_op = [&](D op) { return store.DispatchWriteReply("Default", store.WriteProfileOnIo(root, "Default", D{{"__ops", D{{"pinnedTabs", std::move(op)}}}})); };
+    auto global = [&](D ops) { return store.DispatchWriteReply("", store.WriteGlobalOnIo(root, D{{"__ops", std::move(ops)}})); };
     const D invalid{{"id", "gone"}, {"targetSpaceId", "missing"}};
     auto ignored = global(D{{"atcRules", D{{"insert", L{invalid}}}}});
     auto empty = profile(D{{"insert", L{}}});
-    Expect(ignored->called && ignored->ok && ignored->applied.FindList("__inserted_atcRules")->empty(),
-           "orphan ATC skipped with a zero receipt");
-    Expect(empty->called && empty->ok && empty->applied.FindList("__inserted_boosts")->empty(),
-           "empty Boost insert acknowledged");
-    Expect(!std::filesystem::exists(dir / "global.json") &&
-           !std::filesystem::exists(dir / "profiles" / "Default.json"), "no empty files");
+    Expect(ignored->called && ignored->ok && ignored->applied.FindList("__inserted_atcRules")->empty(), "orphan ATC skipped with a zero receipt");
+    Expect(empty->called && empty->ok && empty->applied.FindList("__inserted_boosts")->empty(), "empty Boost insert acknowledged");
+    Expect(!std::filesystem::exists(dir / "global.json") && !std::filesystem::exists(dir / "profiles" / "Default.json"), "no empty files");
     Expect(store.version_ == 0 && store.change_callbacks_.events.empty(), "no empty notifications");
-
-    const D mine{{"host", "keep.example"}, {"customCss", "mine"}};
-    const D clash{{"host", "keep.example"}, {"customCss", "arc"}};
-    const D fresh{{"host", "new.example"}, {"customCss", "new"}};
+    const D mine{{"host", "keep.example"}, {"customCss", "mine"}}, clash{{"host", "keep.example"}, {"customCss", "arc"}}, fresh{{"host", "new.example"}, {"customCss", "new"}};
     Expect(profile(D{{"upsert", L{mine}}})->ok, "seed user Boost");
     auto mixed = profile(D{{"insert", L{fresh}}, {"remove", L{"keep.example"}}});
     Expect(!mixed->ok && mixed->error == "invalid_insert", "reject ambiguous operation atomically");
     const D batch{{"insert", L{clash, fresh}}};
     auto wrote = profile(batch);
-    Expect(wrote->ok && *wrote->applied.FindList("__inserted_boosts")->at(0).GetIfString() == "new.example" &&
-           *wrote->applied.FindList("__skipped_boosts")->at(0).GetIfString() == "keep.example",
-           "report inserted and skipped hosts separately");
+    Expect(wrote->ok && *wrote->applied.FindList("__inserted_boosts")->at(0).GetIfString() == "new.example" && *wrote->applied.FindList("__skipped_boosts")->at(0).GetIfString() == "keep.example", "report inserted and skipped hosts separately");
     const auto* boosts = store.io_profiles_["Default"].FindList("boosts");
-    Expect(boosts && boosts->size() == 2 &&
-           *boosts->front().GetIfDict()->FindString("customCss") == "mine", "never overwrite existing Boost");
+    Expect(boosts && boosts->size() == 2 && *boosts->front().GetIfDict()->FindString("customCss") == "mine", "never overwrite existing Boost");
     auto again = profile(batch);
-    Expect(again->ok && again->applied.FindList("__inserted_boosts")->empty() &&
-           again->applied.FindList("__skipped_boosts")->size() == 2 &&
-           store.version_ == 2 && store.change_callbacks_.events.size() == 2, "retry adds no version or event");
-    Expect(ReadFileText(dir / "profiles" / "Default.json").find("__skipped") == string::npos,
-           "receipts stay off disk");
-
-    L spaces{D{{"id", "arc-a"}, {"profileId", "Profile 1"}},
-             D{{"id", "arc-b"}, {"profileId", "Profile 1"}}};
-    const D a{{"id", "arc-atc-first"}, {"targetSpaceId", "arc-a"}, {"targetProfileId", "Wrong"}};
-    const D b{{"id", "arc-atc-keep"}, {"targetSpaceId", "arc-b"}};
+    Expect(again->ok && again->applied.FindList("__inserted_boosts")->empty() && again->applied.FindList("__skipped_boosts")->size() == 2 && store.version_ == 2 && store.change_callbacks_.events.size() == 2, "retry adds no version or event");
+    Expect(ReadFileText(dir / "profiles" / "Default.json").find("__skipped") == string::npos, "receipts stay off disk");
+    L spaces{D{{"id", "arc-a"}, {"profileId", "Profile 1"}}, D{{"id", "arc-b"}, {"profileId", "Profile 1"}}};
+    const D a{{"id", "arc-atc-first"}, {"targetSpaceId", "arc-a"}, {"targetProfileId", "Wrong"}}, b{{"id", "arc-atc-keep"}, {"targetSpaceId", "arc-b"}};
     D routes{{"insert", L{a, invalid, b}}};
     auto added = global(D{{"atcRules", routes}, {"spaces", D{{"upsert", spaces}}}});
-    Expect(added->ok && added->applied.FindList("__inserted_atcRules")->size() == 2,
-           "resolve against same-write Spaces, skipping missing targets");
+    Expect(added->ok && added->applied.FindList("__inserted_atcRules")->size() == 2, "resolve against same-write Spaces, skipping missing targets");
     const auto* rules = store.io_global_.FindList("atcRules");
-    Expect(rules && rules->size() == 2 &&
-           *rules->front().GetIfDict()->FindString("targetProfileId") == "Profile 1", "take actual owner");
+    Expect(rules && rules->size() == 2 && *rules->front().GetIfDict()->FindString("targetProfileId") == "Profile 1", "take actual owner");
     auto replay = global(D{{"atcRules", routes}});
-    Expect(replay->ok && replay->applied.FindList("__inserted_atcRules")->empty() &&
-           store.version_ == 3 && store.change_callbacks_.events.size() == 3, "no duplicate rules or event");
+    Expect(replay->ok && replay->applied.FindList("__inserted_atcRules")->empty() && store.version_ == 3 && store.change_callbacks_.events.size() == 3, "no duplicate rules or event");
     auto removed = store.DeleteSpaceOnIo(root, "arc-a");
     const auto* kept = removed.updated_global_patch.FindList("atcRules");
-    Expect(removed.ok && kept && kept->size() == 1 &&
-           *kept->front().GetIfDict()->FindString("id") == "arc-atc-keep", "cascade only deleted Space routes");
+    Expect(removed.ok && kept && kept->size() == 1 && *kept->front().GetIfDict()->FindString("id") == "arc-atc-keep", "cascade only deleted Space routes");
     const string disk = ReadFileText(dir / "global.json");
-    Expect(disk.find("arc-atc-first") == string::npos && disk.find("arc-atc-keep") != string::npos &&
-           disk.find("__inserted") == string::npos, "persist exact remaining routes");
+    Expect(disk.find("arc-atc-first") == string::npos && disk.find("arc-atc-keep") != string::npos && disk.find("__inserted") == string::npos, "persist exact remaining routes");
+
+    // pinnedTabs: insert-if-absent, disk-failure retry, and expectedTitleUrl guard.
+    const D p1_a{{"id", "p1"}, {"url", "https://a.test/"}, {"title", "A1"}, {"spaceId", "work"}};
+    const D p2_c{{"id", "p2"}, {"url", "https://c.test/"}, {"spaceId", "work"}};
+    base::g_write_call_count = 0; base::g_fail_write_on_call = 1;
+    auto p_fail = pins_op(D{{"insert", L{p1_a}}});
+    base::g_fail_write_on_call = 0;
+    Expect(!p_fail->ok && p_fail->error == "disk_write_failed" && !store.io_profiles_["Default"].FindList("pinnedTabs"), "failed pin insert leaves no phantom");
+    auto p_ok = pins_op(D{{"insert", L{p1_a}}});
+    Expect(p_ok->ok && p_ok->applied.FindList("__inserted_pinnedTabs")->size() == 1, "retry pin insert succeeds");
+    Expect(pins_op(D{{"patch", L{D{{"id", "p1"}, {"url", "https://b.test/"}, {"title", "B1"}, {"name", "Docs"}}}}})->ok, "explicit Replace updates url, title and name");
+    const uint64_t ver_before = store.version_; const size_t ev_before = store.change_callbacks_.events.size();
+    auto p_clash = pins_op(D{{"insert", L{p1_a}}});
+    const auto* ex = p_clash->applied.FindList("__existing_pinnedTabs");
+    Expect(p_clash->ok && p_clash->applied.FindList("__inserted_pinnedTabs")->empty() && p_clash->applied.FindList("__skipped_pinnedTabs")->size() == 1 && ex && ex->size() == 1 && *ex->front().GetIfDict()->FindString("url") == "https://b.test/" && *ex->front().GetIfDict()->FindString("name") == "Docs" && store.version_ == ver_before && store.change_callbacks_.events.size() == ev_before, "stale pin insert skips without clobbering or bumping version");
+    auto p_mix = pins_op(D{{"insert", L{p1_a, p2_c}}});
+    Expect(p_mix->ok && *p_mix->applied.FindList("__inserted_pinnedTabs")->at(0).GetIfString() == "p2" && *p_mix->applied.FindList("__skipped_pinnedTabs")->at(0).GetIfString() == "p1", "mixed pin insert preserves existing and adds fresh");
+    Expect(pins_op(D{{"patch", L{D{{"id", "p1"}, {"title", "A2"}, {"spaceId", "lab"}}}}, {"expectedTitleUrl", "https://a.test/"}})->ok, "stale expectedTitleUrl patch succeeds with title dropped");
+    const auto& p1_after_stale = store.io_profiles_["Default"].FindList("pinnedTabs")->front().GetDict();
+    Expect(*p1_after_stale.FindString("url") == "https://b.test/" && *p1_after_stale.FindString("title") == "B1" && *p1_after_stale.FindString("spaceId") == "lab", "stale auto-title dropped while sibling spaceId applied");
+    Expect(pins_op(D{{"patch", L{D{{"id", "p1"}, {"title", "B2"}}}}, {"expectedTitleUrl", "https://b.test/"}})->ok, "matching expectedTitleUrl updates title");
+    Expect(*store.io_profiles_["Default"].FindList("pinnedTabs")->front().GetDict().FindString("title") == "B2" && ReadFileText(dir / "profiles" / "Default.json").find("__existing_pinnedTabs") == string::npos, "matching title persisted and pin receipts stay off disk");
   }
 
   // DeleteSpaceOnIo removes folders (including nested subfolders), tabMetaByUrl,

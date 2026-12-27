@@ -20,6 +20,7 @@
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
@@ -181,7 +182,9 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     }
 
     if (op->contains("insert")) {
-      if ((field != "boosts" && field != "atcRules") || !op->FindList("insert") || op->size() != 1)
+      if ((field != "boosts" && field != "atcRules" &&
+           field != "pinnedTabs") ||
+          !op->FindList("insert") || op->size() != 1)
         return "invalid_insert";
       continue;  // Resolve these against the final Spaces below, regardless of key order.
     }
@@ -264,10 +267,23 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
           }
           base::DictValue updated = dict->Clone();
           if (const base::DictValue* pdict = patch_by_key.FindDict(*k)) {
+            const std::string* expected_title_url =
+                field == "pinnedTabs" ? op->FindString("expectedTitleUrl")
+                                      : nullptr;
+            const std::string* current_url =
+                field == "pinnedTabs" ? dict->FindString("url") : nullptr;
             for (const auto [pk, pv] : *pdict) {
-              if (pk != key_field) {
-                updated.Set(pk, pv.Clone());
+              if (pk == key_field) {
+                continue;
               }
+              if (pk == "title" && expected_title_url &&
+                  !ShouldApplyPinnedTitlePatch(
+                      *expected_title_url,
+                      current_url ? std::string_view(*current_url)
+                                  : std::string_view())) {
+                continue;
+              }
+              updated.Set(pk, pv.Clone());
             }
           }
           merged.Append(std::move(updated));
@@ -359,9 +375,10 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     effective_patch.Set(field, merged.Clone());
     candidate.Set(field, std::move(merged));
   }
-  // Only the FIFO writer can decide that a host is still free or a target
-  // still exists. Return inserted keys to the caller, never persist receipts.
-  for (const std::string field : {"boosts", "atcRules"}) {
+  // Only the FIFO writer can decide that a host is still free, a target still
+  // exists, or a pin id has not been claimed by another window. Return receipts
+  // to the caller without persisting them.
+  for (const std::string field : {"boosts", "atcRules", "pinnedTabs"}) {
     const auto* op = ops.FindDict(field);
     const auto* insert = op ? op->FindList("insert") : nullptr;
     if (!insert) continue;
@@ -385,13 +402,23 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
         }
       }
     }
-    base::ListValue inserted, skipped;
+    base::ListValue inserted, skipped, existing_skipped;
     for (const auto& item : *insert) {
       const auto* dict = item.GetIfDict();
       const auto* k = dict ? dict->FindString(key) : nullptr;
       if (!k || k->empty()) continue;
       if (seen.contains(*k)) {
         skipped.Append(*k);
+        if (field == "pinnedTabs") {
+          for (const auto& cur_item : merged) {
+            const auto* cd = cur_item.GetIfDict();
+            const auto* ck = cd ? cd->FindString(key) : nullptr;
+            if (ck && *ck == *k) {
+              existing_skipped.Append(cd->Clone());
+              break;
+            }
+          }
+        }
         continue;
       }
       auto row = dict->Clone();
@@ -410,6 +437,9 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     }
     effective_patch.Set("__inserted_" + field, std::move(inserted));
     if (!skipped.empty()) effective_patch.Set("__skipped_" + field, std::move(skipped));
+    if (!existing_skipped.empty()) {
+      effective_patch.Set("__existing_" + field, std::move(existing_skipped));
+    }
   }
   return std::string();
 }
@@ -470,7 +500,9 @@ bool OnlyInsertReceipts(const base::DictValue& patch) {
   if (patch.empty()) return false;
   for (const auto [key, value] : patch) {
     if (key != "__inserted_boosts" && key != "__skipped_boosts" &&
-        key != "__inserted_atcRules" && key != "__skipped_atcRules") return false;
+        key != "__inserted_atcRules" && key != "__skipped_atcRules" &&
+        key != "__inserted_pinnedTabs" && key != "__skipped_pinnedTabs" &&
+        key != "__existing_pinnedTabs") return false;
   }
   return true;
 }
