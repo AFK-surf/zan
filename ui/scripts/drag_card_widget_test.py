@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Compiles zan_drag_card_widget.cc as it is over the Peek rail test's mock
-Chromium headers and a fake Invar (Mock host), with ASan/UBSan: the card's
+"""Compiles zan_drag_card_widget.cc as it is over mock Chromium headers
+(widget_host_mocks.py) and a fake Invar (Mock host), with ASan/UBSan: the card's
 surface is attached on its first show, pushed only what changed, detached
-when the drag ends, and never written or detached once
-the id names another surface's view."""
+when the drag ends, never written nor detached once the id is another's."""
 
 import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run
-from peek_rail_widget_test import MOCKS as RAIL_MOCKS
+from widget_host_mocks import MOCKS as RAIL_MOCKS
 from chromium_test_stubs import STD_INCLUDES
 
 MOCKS = dict(RAIL_MOCKS)
@@ -54,6 +53,7 @@ class ZanInvarLoader;
 inline void SyncRemoteLayer(ZanInvarLoader*, int, views::NativeViewHost*, int) {}
 inline void WatchRemotePresentation(ZanInvarLoader*, int, base::RepeatingClosure) {}
 inline bool RemoteLayerPresented(ZanInvarLoader*, int) { return false; }
+inline int RemoteLayerWidth(ZanInvarLoader*, int) { return 0; }
 inline base::CallbackListSubscription RegisterWinRemoteFallbackCallback(base::RepeatingClosure) { return {}; }
 }
 '''

@@ -412,3 +412,87 @@ test "split_header adaptive bg transitions on same tab and settles idle == 0" {
     debug_assert(t.contrast_faults().length() == 0, "tab switch contrast == 0")
   })
 }
+
+test "split_header on the Peek card: its own controls, and a pane's once the page is split" {
+  with_zan_test_globals(fn() {
+    let with = fn(more : String) -> String {
+      let pane = sh_sample_json(true, false, "https://oooo.so/", "oooo.so")
+      pane.slice(0, pane.length() - 1) + ",\"paneDragV1\":true" + more + "}"
+    }
+    let sig = signals::signal(sh_must_parse(with(",\"peek\":true,\"canSplit\":false")))
+    let calls : Array[String] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(m : String, p : String) -> Unit { calls.push(m + ":" + p) })
+      },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    let grip = fn() -> Bool {
+      for g in t.all(view::Role::Group) { if g.label == "Move Split Pane" { return true } }
+      false
+    }
+    for label in ["Back", "Forward", "Reload", "Copy Link", "Address Bar", "Open as Tab", "Open in Split View", "Close Peek"] {
+      debug_assert(sh_has_btn(t, label), "Peek shows " + label)
+    }
+    debug_assert(!sh_has_btn(t, "Site Controls") && !sh_has_btn(t, "Open in Peek") && !grip(), "nothing of a pane's")
+    debug_assert(t.find("/ Example") is Some(_), "the title after the site")
+    debug_assert(t.contrast_faults().length() == 0, "contrast in Peek")
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "peek-640")
+    t.act(view::Role::Button, view::Action::Activate, label="Open as Tab")
+    t.act(view::Role::Button, view::Action::Activate, label="Close Peek")
+    debug_assert(calls == ["openAsTab:{}", "closePane:{}"], "Peek's calls: " + calls.join(","))
+    calls.clear()
+
+    // Becoming a pane: Close stays where it is throughout, the others move without a jump.
+    let close = t.get(view::Role::Button, label="Close Peek").rect
+    let mut back = t.get(view::Role::Button, label="Back").rect.0
+    sig.set(sh_must_parse(with(",\"canPeek\":true")))
+    for _ in 0..<40 {
+      t.advance(8.0)
+      let now = t.get(view::Role::Button, label="Back").rect.0
+      debug_assert(now >= back - 0.01 && now - back < 6.0, "Back slides: \{back} -> \{now}")
+      back = now
+      debug_assert(t.get(view::Role::Button, label="Close Split Pane").rect == close, "Close stays")
+    }
+    t.draw()
+    for label in ["Site Controls", "Open in Peek", "Split View", "Close Split Pane"] {
+      debug_assert(sh_has_btn(t, label), "a pane shows " + label)
+    }
+    debug_assert(grip(), "a pane has its grip")
+    debug_assert(!sh_has_btn(t, "Open as Tab"), "Open as Tab is gone")
+    debug_assert(t.find("/ Example") is None, "the title is gone")
+    let rested = t.get(view::Role::Button, label="Back").rect
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "from-peek-640")
+    let f0 = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == f0, "nothing drawn at rest")
+    t.act(view::Role::Button, view::Action::Activate, label="Open in Peek")
+    debug_assert(calls == ["returnToPeek:{}"], "a pane goes back into Peek: " + calls.join(","))
+    t.dispose()
+
+    // Drawn just as a pane that never was in Peek: the host swaps one for the other.
+    let pane = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_split_header_surface(root, sig, fn(_, _) { () }) },
+      w=640.0, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme, fanout_limit=64,
+    )
+    pane.draw()
+    debug_assert(pane.get(view::Role::Button, label="Back").rect == rested, "as a pane built as one")
+
+    // Without the focus it holds Open in Peek back like the rest, its room kept, and shows it when pointed at.
+    let swap = pane.get(view::Role::Button, label="Open in Peek").rect
+    let rest = pane.get(view::Role::Button, label="Address Bar").rect
+    sig.set(shell_ui::SplitHeaderState::{ ..sig.untracked(), active: false })
+    pane.draw()
+    debug_assert(!sh_has_btn(pane, "Open in Peek"), "an unfocused pane holds Open in Peek back")
+    pane.move_to(rest.0 - 60.0, 16.0)
+    pane.draw()
+    pane.advance(400.0)
+    debug_assert(pane.get(view::Role::Button, label="Open in Peek").rect == swap, "pointed at, it is where it was")
+    debug_assert(pane.get(view::Role::Button, label="Address Bar").rect == rest, "the address does not move")
+    pane.dispose()
+  })
+}

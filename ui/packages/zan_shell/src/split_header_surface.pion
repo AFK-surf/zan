@@ -78,6 +78,9 @@ pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderStat
         pane_drag: jv_bool(m, "paneDragV1", false),
         page_bg: sh_jv_page_bg_opt(m, "pageBg"),
         drm,
+        peek: jv_bool(m, "peek", false),
+        can_peek: jv_bool(m, "canPeek", false),
+        can_split: jv_bool(m, "canSplit", true),
       })
     }
     _ => None
@@ -107,6 +110,8 @@ pub fn build_split_header_surface(
       shell_ui::SplitHeaderIntent::OpenDrmCard(x, y, w, h) => invoke("openDrmCard", sh_rect_json(x, y, w, h))
       shell_ui::SplitHeaderIntent::ToggleSplitView => invoke("toggleSplitView", "{}")
       shell_ui::SplitHeaderIntent::ClosePane => invoke("closePane", "{}")
+      shell_ui::SplitHeaderIntent::OpenAsTab => invoke("openAsTab", "{}")
+      shell_ui::SplitHeaderIntent::ReturnToPeek => invoke("returnToPeek", "{}")
       shell_ui::SplitHeaderIntent::BeginPaneDrag(x, y) =>
         invoke("beginPaneDrag", json::to_string(SplitHeaderPointParams::{ x: x.to_int(), y: y.to_int() }))
       shell_ui::SplitHeaderIntent::EndPaneDrag => invoke("endPaneDrag", "{}")

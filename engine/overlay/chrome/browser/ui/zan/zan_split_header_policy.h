@@ -26,8 +26,22 @@ constexpr uint32_t SplitHeaderGround(bool active, bool dark, bool is_private) {
 enum class SplitHeaderIntent {
   kActivate, kBack, kForward, kReload, kStop, kCopy, kAddress, kSite, kDrmCard,
   kSplit, kClose,
-  kBeginPaneDrag, kEndPaneDrag, kCancelPaneDrag,
+  kBeginPaneDrag, kEndPaneDrag, kCancelPaneDrag, kOpenAsTab,
 };
+
+// Peek's address field (DIP, in the header): between the same buttons on
+// either side, where the address it stands for is centered. Empty: no room.
+inline constexpr int kPeekFieldInset = 96;
+inline constexpr int kPeekFieldMaxWidth = 560;
+inline constexpr int kPeekFieldHeight = 24;
+struct PeekField { int x = 0, y = 0, w = 0, h = 0; };
+constexpr PeekField PlacePeekField(int width) {
+  const int room = width - 2 * kPeekFieldInset;
+  if (room < 80) return {};
+  const int w = room < kPeekFieldMaxWidth ? room : kPeekFieldMaxWidth;
+  return {(width - w) / 2, (kSplitHeaderHeight - 1 - kPeekFieldHeight) / 2, w,
+          kPeekFieldHeight};
+}
 
 struct SplitHeaderAnchor { int x = 0, y = 0, w = 0, h = 0; };
 
@@ -45,7 +59,8 @@ constexpr std::optional<SplitHeaderIntent> SplitHeaderRoute(
     if (method == "closePane") return kClose;
     if (method == "endPaneDrag") return kEndPaneDrag;
     if (method == "cancelPaneDrag") return kCancelPaneDrag;
-    return std::nullopt;
+    if (method == "openAsTab") return kOpenAsTab;
+      return std::nullopt;
   }
   if (fields == 2 && method == "beginPaneDrag" && rect.x >= 0 && rect.y >= 0 &&
       rect.x < width && rect.y < kSplitHeaderHeight) {

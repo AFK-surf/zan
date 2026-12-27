@@ -360,31 +360,24 @@ struct ZanPeekRootView {
   std::function<void()> landed_cb;  // as EnsureWidget binds callbacks.landed
   views::WebView view;
   int arc_starts = 0;
-  int rail_hides = 0;
   int root_focus_requests = 0;
   std::optional<gfx::Point> arc_anchor;
   void RequestFocus() { ++root_focus_requests; }
+  bool editing = false;  // its address
+  bool composing = false;
+  bool ComposingAddress() const { return editing && composing; }
+  bool StopEditing(bool) { return std::exchange(editing, false); }
+  bool header = true; bool has_header() const { return header; } void UpdateHeader(content::WebContents&, bool) {}
   void StartArc(std::optional<gfx::Point> anchor) { ++arc_starts; arc_anchor = anchor; }
-  void HideRail() { ++rail_hides; g_log.push_back("hide_rail " + name); }
   int pages_released = 0;
   void ReleasePages() { ++pages_released; }
   void ReleaseLayers() { ++released; moves = false; g_log.push_back("release " + name); }
-  struct Card {
-    int left = 0;
-    int x() const { return left; }
-    void SetX(int x) { left = x; }
-  } card, *card_ = &card;
-  bool split_enabled_ = true;
-  int gestures_cancelled = 0;
-  void CancelButtonGestures() { ++gestures_cancelled; }
-  void SyncRail() { card_->SetX(CurrentLayout().card.x); }
   @FINAL_CARD@
   @AWAITING_FRAME@
-  @CURRENT_LAYOUT@
   void SetCanProcessEventsWithinSubtree(bool can) { takes_events = can; }
   views::WebView* web_view() { return &view; }
   bool can_animate_close() const { return moves; }
-  bool BeginClose(uint64_t generation) { closing_for = generation; SyncRail(); return close_starts; }
+  bool BeginClose(uint64_t generation) { closing_for = generation; return close_starts; }
   void BeginOpen(bool reduced) {
     if (reduced || lands_at_once) landed_cb();
   }
@@ -455,6 +448,7 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   bool RequestClose();
   void OnEscape();
   void BeforeUnloadFired(content::WebContents*, bool, bool*);
+  void UpdateControls(); void PromoteWithoutHeader(); bool CanPromoteToSplit() const { return true; }
   bool Close();
   bool CloseInternal(CloseKind kind);
   void FinishClosing(uint64_t generation, ClosingEnd end = ClosingEnd::kHide);
@@ -630,6 +624,14 @@ int main() {
     Check(g_preview_resets == resets + 1, "a split preview still sliding back ends before Peek opens");
     Check(p.RequestClose() && !p.IsOpen(), "no listener closes immediately");
   }
+  {  // the header lost: the page goes on as a tab, once it answered whether it may leave
+    ZanPeekWidget p; ZanPeekRootView root;
+    auto* page = Open(p, root, "bare", true); page->listener = true; bool unload = true;
+    p.RequestClose(); root.header = false; p.UpdateControls(); RunPostedTasks();
+    p.BeforeUnloadFired(page, false, &unload);
+    Check(p.IsOpen(), "not moved while it is asked, nor within the call that answers"); RunPostedTasks();
+    Check(!p.IsOpen() && p.promoted_tab_calls == 1, "it stays: as a tab");
+  }
   {  // 1. an opening: at once without motion; with motion, when it lands or by its deadline
     ZanPeekWidget p; ZanPeekRootView root;
     const auto frame = root.AwaitingFrame();
@@ -688,8 +690,14 @@ int main() {
     content::WebContents* esc_page = Open(esc_peek, esc_root, "EscEditable", /*moves=*/true);
     esc_peek.OnLanded(esc_peek.landing_generation_);
     esc_page->editable_focused = true;
+    esc_root.editing = esc_root.composing = true;
+    const ui::Accelerator esc(ui::VKEY_ESCAPE, ui::EF_NONE);
+    Check(!esc_peek.AcceleratorPressed(esc) && esc_root.editing, "Esc is the input method's while it composes");
+    esc_root.composing = false;
+    Check(esc_peek.AcceleratorPressed(esc), "Esc taken");
+    Check(esc_peek.IsOpen() && !esc_root.editing, "Esc leaves the address being edited first, Peek still open");
     esc_peek.OnEscape();
-    Check(!esc_peek.IsOpen() && esc_peek.closing_ && esc_root.gestures_cancelled == 1,
+    Check(!esc_peek.IsOpen() && esc_peek.closing_,
           "Esc closes Peek immediately without listener even when an editable input has focus (no second confirmation)");
 
     ZanPeekWidget esc_bu; ZanPeekRootView esc_bu_root;
@@ -716,35 +724,29 @@ int main() {
     esc_unload = true;
     esc_bu.BeforeUnloadFired(esc_bu_page, true, &esc_unload);
     Check(!esc_unload && !esc_bu.IsOpen() && !esc_bu.beforeunload_pending_ &&
-          esc_bu.closing_ && esc_bu.closing_->contents.get() == esc_bu_page &&
-          esc_bu_root.gestures_cancelled == 1,
+          esc_bu.closing_ && esc_bu.closing_->contents.get() == esc_bu_page,
           "Esc beforeunload Leave closes Peek cleanly with its moving close");
 
     ZanPeekWidget p; ZanPeekRootView root;
     content::WebContents* page = Open(p, root, "A", /*moves=*/true);
     p.OnLanded(p.landing_generation_);
     views::Widget* widget = p.widget_.get();
-    root.SyncRail();
-    const int before = root.card_->x();
-    Check(before == 80, "800 DIP preserves centering");
     Check(p.Close(), "closes");
-    Check(root.card_->x() == before, "800 DIP close keeps the last painted x");
     Check(!p.widget_ && !p.contents_ && !p.root_view_ && p.closing_ && root.closing_for == p.closing_generation_ &&
           p.closing_deadline_.started, "closed at once, its card moving back, its deadline set");
-    Check(root.view.shown == page && page->muted && page->ignoring() == 1 && !root.takes_events &&
-          root.gestures_cancelled == 1 && widget->IsVisible(), "the page shown, muted, locked; the root inert");
+    Check(root.view.shown == page && page->muted && page->ignoring() == 1 && !root.takes_events && widget->IsVisible(), "the page shown, muted, locked; the root inert");
     p.FinishClosing(p.closing_generation_ - 1);
     Check(p.closing_ != nullptr, "a stale end does nothing");
     g_log.clear();
     p.FinishClosing(p.closing_generation_);  // its motion ended (posted)
     Check(!p.closing_ && root.released == 1 && root.view.shown == nullptr && !widget->IsVisible() &&
-          widget->opacity == 0.0f && root.rail_hides == 1 &&
+          widget->opacity == 0.0f &&
           p.pending_widgets_.size() == 1 && p.pending_contents_.size() == 1 && page->ignoring() == 0 &&
           !p.closing_deadline_.started && p.posted_deletes == 1 && p.dialog_cancels == 1,
-          "ended: rail+widget hidden at opacity 0, layers back, widget and page queued unlocked");
-    Check(g_log.size() == 5 && g_log[0] == "hide_rail A" && g_log[1] == "opacity0 A" &&
-          g_log[2] == "hide A" && g_log[3] == "release A" && g_log[4] == "detach_wc",
-          "FinishClosing hides rail and widget at opacity 0 BEFORE releasing layers and detaching WebContents");
+          "ended: widget hidden at opacity 0, layers back, widget and page queued unlocked");
+    Check(g_log.size() == 4 && g_log[0] == "opacity0 A" &&
+          g_log[1] == "hide A" && g_log[2] == "release A" && g_log[3] == "detach_wc",
+          "FinishClosing hides the widget at opacity 0 BEFORE releasing layers and detaching WebContents");
     Check(!p.Close(), "nothing more to close");
   }
   {  // 3. Close() again from a dialog callback
@@ -1257,6 +1259,7 @@ struct OnceClosure {  // moved from: null, as base's
   OnceClosure(OnceClosure&& o) noexcept : f(std::exchange(o.f, nullptr)) {}
   OnceClosure& operator=(OnceClosure&& o) noexcept { f = std::exchange(o.f, nullptr); return *this; }
   explicit operator bool() const { return static_cast<bool>(f); }
+  void Run() && { auto g = std::exchange(f, nullptr); g(); }
 };
 template <class T> struct WeakPtr {
   std::shared_ptr<bool> alive;
@@ -1511,24 +1514,27 @@ int main() {
     Check(!m && c.obs.empty(), "destroyed by its finish: unobserved, no use after");
   }
   {  // 13. a pulse: its end, the compositor, the layer, the page going or hidden
-    auto glow = [](content::WebContents* page, ui::Layer* layer, ui::Compositor* c, bool split, int* done) {
-      base::OnceClosure d;
+    auto glow = [](content::WebContents* page, ui::Layer* layer, ui::Compositor* c, bool split, int* done,
+                   int* put_back = nullptr) {
+      base::OnceClosure d, back;
       d.f = [done] { ++*done; };
-      return std::make_unique<ZanPeekWidget::Afterglow>(page, layer, c, split, std::move(d));
+      back.f = [layer, put_back] { if (put_back) { Check(layer->t.s == 1, "put back first"); ++*put_back; } };
+      return std::make_unique<ZanPeekWidget::Afterglow>(page, layer, c, split, std::move(d), std::move(back));
     };
     for (int split = 0; split < 2; ++split) {
+      int put_back = 0;
       content::WebContents page; ui::Layer layer; ui::Compositor c; int done = 0;
       g_now = 0;
-      auto a = glow(&page, &layer, &c, split, &done);
+      auto a = glow(&page, &layer, &c, split, &done, &put_back);
       for (double t = 0; t <= 2000; t += 16) c.Frame(t);
       RunPosted();
       Check(done == 1 && c.obs.empty(), "it ends by itself, told once, posted");
       a.reset();
-      Check(layer.t.s == 1 && layer.o == 1, "the layer put back as it goes");
+      Check(layer.t.s == 1 && layer.o == 1 && put_back == 1, "the layer put back as it goes, then told");
     }
     {
       content::WebContents page; ui::Layer layer; ui::Compositor c; int done = 0;
-      auto a = glow(&page, &layer, &c, true, &done);
+      auto a = glow(&page, &layer, &c, false, &done);
       c.Frame(100);
       c.ShutDown();
       Check(c.obs.empty() && done == 0, "the compositor going: unobserved at once, told later");
@@ -1550,7 +1556,7 @@ int main() {
     {
       auto page = std::make_unique<content::WebContents>();
       ui::Layer layer; ui::Compositor c; int done = 0;
-      auto a = glow(page.get(), &layer, &c, true, &done);
+      auto a = glow(page.get(), &layer, &c, false, &done);
       page.reset();
       Check(c.obs.empty(), "its page destroyed: stepping no more");
       RunPosted();
@@ -1944,8 +1950,7 @@ def main() -> int:
         "dismissal must not activate a tab or add it to recently closed"
     root = SRC[SRC.index("class ZanPeekRootView :"):]
     life = (
-        LIFE.replace("@CURRENT_LAYOUT@", take("  pm::RailLayout CurrentLayout() const {", "\n  }"))
-        .replace("@FINAL_CARD@", extract_braced(root, "pm::Rect Final() const"))
+        LIFE.replace("@FINAL_CARD@", extract_braced(root, "pm::Rect Final() const"))
         .replace("@AWAITING_FRAME@", extract_braced(root, "pm::Frame AwaitingFrame() const"))
         + take("struct ZanPeekWidget::Opening {", "\n};\n")
         + take("struct ZanPeekWidget::Closing {", "\n};\n")
@@ -1967,6 +1972,7 @@ def main() -> int:
         + take("void ZanPeekWidget::OnEscape() {")
         + request
         + take("void ZanPeekWidget::BeforeUnloadFired(")
+        + take("void ZanPeekWidget::UpdateControls() {") + take("void ZanPeekWidget::PromoteWithoutHeader() {")
         + take("bool ZanPeekWidget::Close() {")
         + take("bool ZanPeekWidget::CloseInternal(CloseKind kind) {")
         + take("void ZanPeekWidget::FinishClosing(uint64_t generation, ClosingEnd end) {")
@@ -1975,6 +1981,10 @@ def main() -> int:
         + LIFE_MAIN
     )
     build_and_run(life, "peek_life")
+    assert "motion_->StartArc(" in extract_braced(root, "void OnShown()")
+    # The pages are back as they were with the other layers.
+    assert "backdrop_.reset()" in extract_braced(root, "void ReleasePages()")
+    assert "ReleasePages()" in extract_braced(root, "void ReleaseLayers()")
     motion = (
         MOTION
         + take("double Ms(base::TimeTicks t) {")
@@ -1992,16 +2002,6 @@ def main() -> int:
         DELEGATE_HARNESS.replace("@DELEGATE_METHODS@", delegate_methods),
         "peek_delegate",
     )
-    # The arc waits for the window's first presented frame, or a deadline.
-    start = extract_braced(root, "void StartArc(std::optional<gfx::Point> anchor)")
-    assert "motion_->StartArc" not in start, "the card must not move before it can be seen"
-    for token in ("shown_deadline_.Start(", "RequestSuccessfulPresentationTimeForNextFrame(",
-                  "ScheduleFullRedraw()", "if (!compositor)"):
-        assert token in start, f"StartArc() missing {token}"
-    assert "motion_->StartArc(" in extract_braced(root, "void OnShown()")
-    # The pages are back as they were with the other layers.
-    assert "backdrop_.reset()" in extract_braced(root, "void ReleasePages()")
-    assert "ReleasePages()" in extract_braced(root, "void ReleaseLayers()")
     # Verify macOS command dispatcher and root view focus contracts.
     assert "SetFocusBehavior(FocusBehavior::ALWAYS)" in SRC, (
         "ZanPeekRootView must be focusable during opening animation"

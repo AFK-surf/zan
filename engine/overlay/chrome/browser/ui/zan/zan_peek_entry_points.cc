@@ -7,6 +7,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_invar_split_header.h"
 #include "chrome/browser/ui/zan/zan_peek_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
@@ -330,6 +331,7 @@ class PinnedAutoPeekNavigationThrottle : public content::NavigationThrottle {
 bool ShouldOfferPeekForLink(content::WebContents* source,
                             const GURL& link_url) {
   return IsShellEnabled() && ZanPeekWidget::IsAllowedUrl(link_url) &&
+         CanDrawPeekHeader() &&
          PeekForSource(source) != nullptr;
 }
 

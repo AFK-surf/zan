@@ -389,6 +389,11 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     return it != surfaces_.end() && !it->second.NeedsBind() && it->second.watch &&
            it->second.watch->presented();
   }
+  // The width of what is on the layer now.
+  int Width(int id) const {
+    auto it = surfaces_.find(id);
+    return it == surfaces_.end() ? 0 : it->second.layer.bounds().width();
+  }
   void Park(int id) {
     if (policy_.is_fallen_back() || !api_ || id <= 0) return;
     auto it = surfaces_.find(id);
@@ -1428,7 +1433,7 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
           RemoteHostWin::Get().ui_capabilities() &
           (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL | ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
            ZAN_INVAR_CAP_DOWNLOAD_FLIGHT | ZAN_INVAR_CAP_DOWNLOAD_HOLD |
-           ZAN_INVAR_CAP_RAIL_IN_PLACE);
+           ZAN_INVAR_CAP_RAIL_IN_PLACE | ZAN_INVAR_CAP_PEEK_BAR);
       loader->loaded_ = true;
     }
   }
@@ -1472,6 +1477,9 @@ void WatchRemotePresentation(ZanInvarLoader* owner, int id, base::RepeatingClosu
 }
 bool RemoteLayerPresented(ZanInvarLoader* owner, int id) {
   return owner && owner == ZanInvarLoader::RemoteIfLoaded() && RemoteHostWin::Get().Presented(id);
+}
+int RemoteLayerWidth(ZanInvarLoader* owner, int id) {
+  return owner && owner == ZanInvarLoader::RemoteIfLoaded() ? RemoteHostWin::Get().Width(id) : 0;
 }
 bool AttachWinRemoteSurfaceView(views::NativeViewHost* host, int32_t sid, bool forward_browser_shortcuts) {
   return RemoteHostWin::Get().AttachView(host, sid, forward_browser_shortcuts);

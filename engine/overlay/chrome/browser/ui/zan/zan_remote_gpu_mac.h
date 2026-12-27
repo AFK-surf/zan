@@ -39,6 +39,8 @@ void WatchRemotePresentation(ZanInvarLoader* owner,
                              int id,
                              base::RepeatingClosure changed);
 bool RemoteLayerPresented(ZanInvarLoader* owner, int id);
+// The width of the frame on its layer now, 0 with none.
+int RemoteLayerWidth(ZanInvarLoader* owner, int id);
 }  // namespace zan
 
 #endif

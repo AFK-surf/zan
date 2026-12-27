@@ -21,7 +21,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-015 | Arch | Testing tiering & anti-over-testing hygiene | Accepted | 2026-12-25 | `AGENTS.md`, `scripts/release/packaging.test.mjs` |
 | ADR-016 | Arch | Windows fixed `Application\` path + minimal on-demand LocalSystem update service (0 UAC) | Accepted | 2026-12-25 | `updater/pion/src/machine_service.pion` |
 | ADR-017 | Arch | Retire non-Remote GPU UI shells on macOS and Windows | Accepted | 2026-12-27 | #1491, #1500, #1501, #1506 |
-| PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Accepted | 2026-12-16 | #620 |
+| PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Superseded by PDR-013 | 2026-12-16 | #620 |
 | PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008 | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
 | PDR-004 | Product | Reference-first UX parity + permanent exclusions | Superseded in part by PDR-009 | 2026-12-18 | `AGENTS.md` |
@@ -33,6 +33,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-010 | Product | Mixed DRM Tab: strong-DRM playback in a system engine container inside the same tab | Accepted | 2026-12-26 | `docs/mixed-drm-tab.md`, `zan_drm_tab_policy.h`, `zan_drm_tab_state.h`, `zan_drm_container_host.h`, `zan_drm_webview_api.h` |
 | PDR-011 | Product | The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right | Proposed | 2026-12-25 | `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion` |
 | PDR-012 | Product | Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core | Accepted | 2026-12-27 | `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs` |
+| PDR-013 | Product | Peek card with a navigation bar on top | Accepted | 2026-12-25 | `zan_peek_widget.cc`, `split_header.pion` |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -185,7 +186,7 @@ Rules:
 
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 
-- **Status**: Accepted · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
+- **Status**: Superseded by PDR-013 · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
 - **Decision**: Peek is a headerless card with 12pt rounded corners; Close, Open as Tab and Split View are three floating discs on a rail outside the card's right edge. Shift+Click link-origin zoom motion and page `beforeunload` are kept; Esc, `×`, a click beside the card and Cmd+W close directly with no second-confirmation pill.
 - **Why**: Matches real Arc; the header cost 41pt of page and duplicated the rail's controls.
 - **Supersedes**: the 41pt built-in top header (`25abe992`, `de5e2b36`).
@@ -317,3 +318,11 @@ Rules:
   - Step 1 (`pion-packages` `packages/dal`) and Step 2 (`sync/pion/`) do not touch `ENGINE_INPUTS` and can land independently; Step 3 (`engine/` + `zan_invar_abi.h`) schedules outside host-cut freeze windows for `v0.6.2`.
   - Release packaging (`scripts/release/version-metadata.mjs`) validates OAuth client injection for signed release candidates while keeping local unconfigured builds opt-in with zero network calls.
 - **Acceptance**: Owner-approved on 2026-12-27.
+
+## PDR-013 — Peek card with a navigation bar on top
+
+- **Status**: Accepted · **Date**: 2026-12-25 · **Ref**: `engine/overlay/chrome/browser/ui/zan/zan_peek_widget.cc`, `ui/packages/shell_ui/split_header.pion`
+- **Decision**: The Peek card is topped by the split panes' own 32pt header (`split_header`, on the page's colour), in its Peek state: Back, Forward, Reload / Stop, the address (host, then the page's title), then Open as Tab, Split View and Close. A click on the address edits the full URL in place: Enter goes there (or searches), Esc leaves the address before a second Esc closes Peek. The card is centered at every width; nothing floats beside it. It closes the way it opened, back to the link.
+- **Why**: Asked for by the owner of PDR-001: a peeked page is browsed, and needs to say where it is and go back; a page keeps one header wherever it is shown.
+- **Supersedes**: PDR-001's headerless card and floating rail.
+- **Consequences**: The rest of PDR-001 stays: link-origin zoom, page `beforeunload`, no second-confirmation pill, see-through pages behind. Hosts before this still ask for `mode == "rail"`; keep drawing it until no supported host does.

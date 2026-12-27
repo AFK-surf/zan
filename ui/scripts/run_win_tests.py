@@ -59,7 +59,6 @@ RUN_FIRST = (
     UPDATER_TEST,  # runs prebuilt zan-updater (or builds it where PIONC is set and run_win_ci.py prebuilt none)
     "native_ci_test.py",
     "zan_invar_bridge_lease_test.py",
-    "peek_rail_widget_test.py",
     "drag_card_widget_test.py",
     "cpp_host_harness_test.py",
     "pion_panic_hook_test.py",

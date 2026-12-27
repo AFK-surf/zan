@@ -18,9 +18,11 @@ Frame Motion::At(double now) const {
   if (closing()) {
     from = from_.card;
     to = origin;
-    p = EaseOut(t / kCloseDurationMs);
+    const double u = Clamp01(t / kCloseDurationMs);
+    p = CubicBezier(0.4, 0, 0.2, 1, u);
     f.backdrop = from_.backdrop * (1 - p);
-    f.card_opacity = from_.card_opacity * (1 - p);
+    f.card_opacity = from_.card_opacity *
+                     (1 - Clamp01((u - kCloseFadeFrom) / (1 - kCloseFadeFrom)));
     f.content_opacity = from_.content_opacity;
     f.finished = f.settled = t >= kCloseDurationMs;
   } else {

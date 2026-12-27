@@ -92,6 +92,9 @@ extern "C" {
 // The UI advertises support for `Settings -> Sync` and `Library -> Other
 // Devices` (PDR-012 optional Google Drive sync).
 #define ZAN_INVAR_CAP_SYNC (1u << 26)
+// `kind = "split_header"` also draws the Peek card's header (`peek`), and turns
+// one into the other in place.
+#define ZAN_INVAR_CAP_PEEK_BAR (1u << 27)
 
 typedef struct ZanInvarRect {
   float x;
