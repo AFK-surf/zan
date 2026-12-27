@@ -89,6 +89,9 @@ extern "C" {
 // and Windows `...` button, in-place hover card, `hidden` presentation,
 // `sidebarMotionSettled`, and right-side placement).
 #define ZAN_INVAR_CAP_RAIL_IN_PLACE (1u << 25)
+// The UI advertises support for `Settings -> Sync` and `Library -> Other
+// Devices` (PDR-012 optional Google Drive sync).
+#define ZAN_INVAR_CAP_SYNC (1u << 26)
 
 typedef struct ZanInvarRect {
   float x;

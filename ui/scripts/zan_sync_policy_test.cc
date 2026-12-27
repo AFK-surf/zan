@@ -1,0 +1,481 @@
+// Offline pure C++20 unit test for Zan optional Google Drive sync policy
+// (PDR-012): default-off prefs, URL/context/extension privacy gates, scope CSV,
+// secret-key guard, zan-version.json OAuth parsing, status.json parsing,
+// inbox.json multi-platform other_devices parsing, and helper path/timeout
+// resolution.
+
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_sync_policy.h"
+
+namespace {
+
+int g_checks = 0;
+
+void Check(bool ok, const char* what) {
+  ++g_checks;
+  if (!ok) {
+    std::cerr << "ZAN_SYNC_POLICY_FAIL: " << what << "\n";
+    std::exit(1);
+  }
+}
+
+void TestDefaultPrefsAndScopes() {
+  const zan::SyncPrefs defaults;
+  Check(!defaults.enabled, "sync is off by default");
+  Check(!defaults.tabs && !defaults.history && !defaults.spaces &&
+            !defaults.bookmarks && !defaults.extensions,
+        "all category toggles default to false");
+  Check(defaults.profile_id.empty(), "default profile_id is empty");
+  Check(zan::ComputeEnabledScopesCsv(defaults).empty(),
+        "default scopes CSV is empty");
+
+  zan::SyncPrefs all;
+  all.enabled = true;
+  all.tabs = true;
+  all.history = true;
+  all.spaces = true;
+  all.bookmarks = true;
+  all.extensions = true;
+  Check(zan::ComputeEnabledScopesCsv(all) ==
+            "tabs,history,spaces,bookmarks,extensions",
+        "all scopes CSV preserves canonical order");
+
+  zan::SyncPrefs subset;
+  subset.enabled = true;
+  subset.spaces = true;
+  subset.extensions = true;
+  Check(zan::ComputeEnabledScopesCsv(subset) == "spaces,extensions",
+        "subset scopes CSV joins only enabled categories");
+}
+
+void TestPrivacyGates() {
+  // URL allowlist: only http:// and https:// with a non-empty host.
+  Check(zan::ShouldSyncUrl("https://example.com/path?q=1#frag"),
+        "https URL is syncable");
+  Check(zan::ShouldSyncUrl("http://localhost:8080/app"),
+        "http URL is syncable");
+  Check(zan::ShouldSyncUrl("HTTPS://ZAN.BZ/"),
+        "uppercase HTTPS scheme is syncable");
+
+  for (const char* blocked : {
+           "",
+           "http://",
+           "https://",
+           "https:///no-host",
+           "https://?query-only",
+           "chrome://settings",
+           "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html",
+           "file:///Users/alice/secret.txt",
+           "javascript:alert(1)",
+           "data:text/html,<h1>hi</h1>",
+           "devtools://devtools/bundled/inspector.html",
+           "about:blank",
+           "blob:https://example.com/1234",
+           "https://example.com/has space",
+           "https://example.com/has\nnewline",
+           "https://user:pass@host/",
+           "https://:443/",
+           "https://@/",
+       }) {
+    Check(!zan::ShouldSyncUrl(blocked), "disallowed URL is blocked");
+  }
+
+  // Browser context gate: regular profile only; never OTR, guest, or system.
+  Check(zan::ShouldSyncBrowserContext(false, false, false),
+        "regular browser context is syncable");
+  Check(!zan::ShouldSyncBrowserContext(true, false, false),
+        "off-the-record context is never synced");
+  Check(!zan::ShouldSyncBrowserContext(false, true, false),
+        "guest context is never synced");
+  Check(!zan::ShouldSyncBrowserContext(false, false, true),
+        "system context is never synced");
+  Check(!zan::ShouldSyncBrowserContext(true, true, true),
+        "combined special context is never synced");
+
+  // Extension gate: reject empty, component extensions, and illegal characters.
+  Check(zan::IsExtensionSyncable("cjpalhdlnbpafiamejdnhcphjbkeiagm", false),
+        "normal extension ID is syncable");
+  Check(zan::IsExtensionSyncable("ext_1-alpha", false),
+        "alphanumeric/dash/underscore ID is syncable");
+  Check(!zan::IsExtensionSyncable("", false), "empty extension ID is rejected");
+  Check(!zan::IsExtensionSyncable("cjpalhdlnbpafiamejdnhcphjbkeiagm", true),
+        "component extension is rejected");
+  for (const char* bad_id : {
+           "../escape",
+           "ext/slash",
+           "ext\\backslash",
+           "ext space",
+           "ext:colon",
+           "ext\nnewline",
+           "ext\"quote",
+       }) {
+    Check(!zan::IsExtensionSyncable(bad_id, false),
+          "illegal extension ID characters are rejected");
+  }
+}
+
+void TestSecretFieldGuard() {
+  Check(!zan::HasSecretFieldNames("{}"), "empty JSON has no secret keys");
+  Check(!zan::HasSecretFieldNames(
+            R"({"state":"synced","message":"Synced","tabs":[{"title":"access_token in value"}]})"),
+        "secret word inside string value is not a secret key");
+  Check(zan::HasSecretFieldNames(R"({"access_token":"abc"})"),
+        "top-level access_token key is detected");
+  Check(zan::HasSecretFieldNames(R"({"REFRESH_TOKEN":"xyz"})"),
+        "uppercase REFRESH_TOKEN key is detected");
+  Check(zan::HasSecretFieldNames(
+            R"({"nested":{"items":[{"Client_Secret":"s"}]}})"),
+        "nested client_secret key inside array/object is detected");
+  Check(zan::HasSecretFieldNames(R"({"meta":{"id_token":"jwt"}})"),
+        "nested id_token key is detected");
+  Check(zan::HasSecretFieldNames(R"({"headers":{"Authorization":"Bearer x"}})"),
+        "case-insensitive authorization key is detected");
+  Check(zan::HasSecretFieldNames(R"({"acc\u0065ss_token":"escaped"})"),
+        "unicode-escaped access_token key is detected");
+
+  // Fail-closed: >64-deep nesting (including hidden access_token) and
+  // malformed JSON / trailing garbage must be rejected.
+  std::string deep_secret;
+  for (int i = 0; i < 65; ++i) deep_secret.append(R"({"a":)");
+  deep_secret.append(R"({"access_token":"hidden"})");
+  for (int i = 0; i < 65; ++i) deep_secret.push_back('}');
+  Check(zan::HasSecretFieldNames(deep_secret),
+        "65-level nested JSON with secret fails closed");
+  Check(!zan::IsSafeSyncJsonPayload(deep_secret),
+        "65-level nested JSON is rejected by IsSafeSyncJsonPayload");
+  Check(zan::HasSecretFieldNames("{broken"),
+        "malformed JSON fails closed in HasSecretFieldNames");
+  Check(!zan::IsSafeSyncJsonPayload("{broken"),
+        "malformed JSON is rejected by IsSafeSyncJsonPayload");
+  Check(!zan::IsSafeSyncJsonPayload(R"({"ok":true} trailing)"),
+        "trailing tokens fail closed in IsSafeSyncJsonPayload");
+  Check(zan::IsSafeSyncJsonPayload(R"({"tabs":[],"spaces":{}})"),
+        "valid JSON without secret keys passes IsSafeSyncJsonPayload");
+}
+
+void TestProfileIdValidationAndPaths() {
+  Check(zan::ValidateSyncProfileId("") == "default",
+        "empty profile_id normalizes to default");
+  Check(zan::ValidateSyncProfileId("default") == "default",
+        "default profile_id accepted");
+  Check(zan::ValidateSyncProfileId("profile_1-work.2") == "profile_1-work.2",
+        "lowercase alphanumeric/dot/underscore/dash profile_id accepted");
+  const std::string max64(64, 'a');
+  Check(zan::ValidateSyncProfileId(max64) == max64,
+        "64-char profile_id accepted");
+  const std::string too_long65(65, 'a');
+  Check(zan::ValidateSyncProfileId(too_long65).empty(),
+        "65-char profile_id rejected");
+  for (const char* bad : {".", "..", ".hidden", "trail.", "a..b", "Profile_1",
+                          "UPPER", "con", "prn", "aux", "nul", "nul.json",
+                          "com1", "com9.txt", "lpt1", "lpt9", "a/b", "a\\b",
+                          "has space", "../escape", "prof:1", "prof\n1"}) {
+    Check(zan::ValidateSyncProfileId(bad).empty(),
+          "invalid profile_id rejected");
+  }
+
+  Check(zan::ResolveProfileSyncDirPath("/tmp/UserData", "") ==
+            "/tmp/UserData/sync/profiles/default",
+        "POSIX default profile sync dir");
+  Check(zan::ResolveProfileSyncDirPath("/tmp/UserData/", "profile_1") ==
+            "/tmp/UserData/sync/profiles/profile_1",
+        "POSIX named profile sync dir");
+  Check(zan::ResolveProfileSyncDirPath(R"(C:\Users\lin\Zan)", "work") ==
+            R"(C:\Users\lin\Zan\sync\profiles\work)",
+        "Windows named profile sync dir");
+  Check(zan::ResolveProfileSyncDirPath("/tmp/UserData", "../escape").empty(),
+        "invalid profile_id fails closed in ResolveProfileSyncDirPath");
+  Check(zan::ResolveProfileSyncDirPath("", "default").empty(),
+        "empty user_data_dir fails closed in ResolveProfileSyncDirPath");
+}
+
+void TestOAuthConfigParsing() {
+  {
+    const zan::SyncOAuthConfig cfg = zan::ParseSyncOAuthConfigFromVersionJson(
+        R"({"version":"0.6.2","googleOAuthClientId":"123.apps.googleusercontent.com","googleOAuthClientSecret":"GOCSPX-test-only"})");
+    Check(cfg.IsConfigured(), "both OAuth fields present -> configured");
+    Check(cfg.client_id == "123.apps.googleusercontent.com",
+          "client_id parsed");
+    Check(cfg.client_secret == "GOCSPX-test-only", "client_secret parsed");
+  }
+  {
+    const zan::SyncOAuthConfig cfg = zan::ParseSyncOAuthConfigFromVersionJson(
+        R"({"version":"0.6.2","googleOAuthClientId":"123.apps.googleusercontent.com"})");
+    Check(!cfg.IsConfigured(), "missing client_secret -> not configured");
+  }
+  {
+    const zan::SyncOAuthConfig cfg = zan::ParseSyncOAuthConfigFromVersionJson(
+        R"({"version":"0.6.2","googleOAuthClientId":"  ","googleOAuthClientSecret":"sec"})");
+    Check(!cfg.IsConfigured(), "blank client_id -> not configured");
+  }
+  {
+    const zan::SyncOAuthConfig cfg =
+        zan::ParseSyncOAuthConfigFromVersionJson("not json");
+    Check(!cfg.IsConfigured(), "invalid JSON -> not configured");
+  }
+  {
+    const std::string with_bom =
+        "\xEF\xBB\xBF"
+        R"({"googleOAuthClientId":"bom-id","googleOAuthClientSecret":"bom-sec"})";
+    const zan::SyncOAuthConfig cfg =
+        zan::ParseSyncOAuthConfigFromVersionJson(with_bom);
+    Check(cfg.IsConfigured() && cfg.client_id == "bom-id" &&
+              cfg.client_secret == "bom-sec",
+          "UTF-8 BOM in zan-version.json is stripped cleanly");
+  }
+}
+
+void TestStatusJsonParsing() {
+  // Missing/empty status file -> signed_out with plain-language message.
+  {
+    const zan::SyncStatusInfo st =
+        zan::ParseSyncStatusJson("", /*oauth_configured=*/false, false);
+    Check(!st.configured && !st.enabled, "flags propagated when empty");
+    Check(st.state == "signed_out", "empty status defaults to signed_out");
+    Check(!st.message.empty(), "empty status has plain message");
+  }
+
+  // All 5 valid states.
+  for (const char* valid_state :
+       {"signed_out", "syncing", "synced", "paused_reauth", "error"}) {
+    const std::string json =
+        std::string(R"({"state":")") + valid_state +
+        R"(","message":"Plain status","account_email":"lin@example.com","last_sync_ms":1735000000000,"next_retry_ms":1735000060000,"device_id":"dev-mac-1","pending_changes":true,"synced_scopes":["tabs","spaces"]})";
+    const zan::SyncStatusInfo st =
+        zan::ParseSyncStatusJson(json, /*oauth_configured=*/true, true);
+    Check(st.configured && st.enabled, "configured & enabled preserved");
+    Check(st.state == valid_state, "valid state preserved");
+    Check(st.message == "Plain status", "message preserved");
+    Check(st.account_email == "lin@example.com", "account_email preserved");
+    Check(st.last_sync_ms == 1735000000000LL, "last_sync_ms preserved");
+    Check(st.next_retry_ms == 1735000060000LL, "next_retry_ms preserved");
+    Check(st.device_id == "dev-mac-1", "device_id preserved");
+    Check(st.pending_changes, "pending_changes preserved");
+    Check(st.synced_scopes.size() == 2 && st.synced_scopes[0] == "tabs" &&
+              st.synced_scopes[1] == "spaces",
+          "synced_scopes preserved");
+  }
+
+  // Unknown state collapses to error with plain-English message (no jargon).
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"weird_internal_state","message":"ETag mismatch"})", true,
+        true);
+    Check(st.state == "error", "unknown state falls back to error");
+    Check(!st.message.empty() && st.message.find("ETag") == std::string::npos &&
+              st.message.find("weird_internal_state") == std::string::npos,
+          "unknown state replaces message with plain English");
+  }
+
+  // Status JSON containing secret field names is rejected for safety.
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"synced","account_email":"lin@example.com","access_token":"leaked"})",
+        true, true);
+    Check(st.state == "error", "secret key in status.json forces error");
+    Check(st.account_email.empty(), "rejected status clears account_email");
+    Check(st.message.find("token") == std::string::npos &&
+              st.message.find("secret") == std::string::npos,
+          "rejected status message avoids technical jargon");
+  }
+
+  // Malformed JSON -> error.
+  {
+    const zan::SyncStatusInfo st =
+        zan::ParseSyncStatusJson("{broken", true, true);
+    Check(st.state == "error", "malformed status.json returns error");
+  }
+
+  // Scientific/decimal timestamp does not fail the entire document (ParseInt64
+  // restores pos_ so SkipValue skips `1.5e3` cleanly).
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"synced","last_sync_ms":1.5e3,"message":"Synced ok","device_id":"dev-1"})",
+        true, true);
+    Check(st.state == "synced" && st.message == "Synced ok" &&
+              st.device_id == "dev-1" && st.last_sync_ms == 0,
+          "float/scientific timestamp skipped cleanly without failing parse");
+  }
+
+  // Lone high and lone low UTF-16 surrogates are replaced with U+FFFD.
+  {
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(
+        R"({"state":"synced","message":"hi \uD800 mid \uDC00 end"})", true,
+        true);
+    const std::string expected = "hi \xEF\xBF\xBD mid \xEF\xBF\xBD end";
+    Check(st.state == "synced" && st.message == expected,
+          "lone high and low surrogates replaced with U+FFFD");
+  }
+}
+
+void TestInboxOtherDevicesParsing() {
+  const std::string inbox_json = R"JSON({
+    "updated_at_ms": 1735000123000,
+    "synced_scopes": ["tabs", "history", "spaces", "bookmarks", "extensions"],
+    "other_devices": [
+      {
+        "device_id": "dev-mac",
+        "device_name": "MacBook Pro",
+        "platform": "macos",
+        "updated_at_ms": 1735000100000,
+        "tabs": [
+          {
+            "title": "Zan",
+            "url": "https://zan.bz/",
+            "space_id": "sp-work",
+            "favicon_url": "https://zan.bz/favicon.ico",
+            "updated_at_ms": 1735000099000,
+            "pinned": true,
+            "last_active_ms": 1735000098000
+          },
+          {
+            "title": "Blocked internal",
+            "url": "chrome://settings",
+            "updated_at_ms": 1735000097000
+          },
+          {
+            "title": "Bad favicon sanitized",
+            "url": "http://example.org/docs",
+            "favicon_url": "javascript:alert(1)",
+            "updated_at_ms": 1735000096000
+          }
+        ]
+      },
+      {
+        "device_id": "dev-win",
+        "device_name": "Desktop PC",
+        "platform": "windows",
+        "updated_at_ms": 1735000080000,
+        "tabs": []
+      },
+      {
+        "device_id": "dev-ios",
+        "device_name": "iPhone",
+        "platform": "ios",
+        "updated_at_ms": 1735000070000,
+        "tabs": [{"title": "Mobile", "url": "https://m.example.com", "updated_at_ms": 10}]
+      },
+      {
+        "device_id": "dev-android",
+        "device_name": "Pixel",
+        "platform": "android",
+        "updated_at_ms": 1735000060000,
+        "tabs": []
+      },
+      {
+        "device_id": "dev-future",
+        "device_name": "Vision",
+        "platform": "visionos",
+        "updated_at_ms": 1735000050000,
+        "tabs": [{"title": "Future", "url": "https://future.example.com", "updated_at_ms": 20}]
+      }
+    ]
+  })JSON";
+
+  const zan::SyncInboxInfo inbox =
+      zan::ParseOtherDevicesFromInboxJson(inbox_json);
+  Check(inbox.updated_at_ms == 1735000123000LL, "inbox updated_at_ms parsed");
+  Check(inbox.synced_scopes.size() == 5 &&
+            inbox.synced_scopes[0] == "tabs" &&
+            inbox.synced_scopes[4] == "extensions",
+        "inbox synced_scopes parsed");
+  Check(inbox.other_devices.size() == 5,
+        "all 4 known platforms + unknown platform preserved");
+
+  const zan::OtherDeviceInfo& mac = inbox.other_devices[0];
+  Check(mac.device_id == "dev-mac" && mac.device_name == "MacBook Pro" &&
+            mac.platform == "macos" && mac.updated_at_ms == 1735000100000LL,
+        "macos device metadata parsed");
+  Check(mac.tabs.size() == 2, "illegal chrome:// tab filtered out");
+  Check(mac.tabs[0].title == "Zan" && mac.tabs[0].url == "https://zan.bz/" &&
+            mac.tabs[0].space_id == "sp-work" &&
+            mac.tabs[0].favicon_url == "https://zan.bz/favicon.ico" &&
+            mac.tabs[0].updated_at_ms == 1735000099000LL &&
+            mac.tabs[0].pinned &&
+            mac.tabs[0].last_active_ms == 1735000098000LL,
+        "tab record fields parsed completely");
+  Check(mac.tabs[1].url == "http://example.org/docs" &&
+            mac.tabs[1].favicon_url.empty(),
+        "javascript: favicon_url stripped while keeping valid http tab");
+
+  Check(inbox.other_devices[1].platform == "windows", "windows preserved");
+  Check(inbox.other_devices[2].platform == "ios", "ios preserved");
+  Check(inbox.other_devices[3].platform == "android", "android preserved");
+  Check(inbox.other_devices[4].platform == "visionos",
+        "unknown platform preserved verbatim");
+
+  // Inbox containing secret keys is rejected.
+  const zan::SyncInboxInfo rejected = zan::ParseOtherDevicesFromInboxJson(
+      R"({"other_devices":[{"device_id":"d","refresh_token":"bad","tabs":[]}]})");
+  Check(rejected.other_devices.empty() && rejected.synced_scopes.empty(),
+        "inbox with secret keys is rejected");
+}
+
+void TestHelperPathsAndTimeouts() {
+  Check(zan::ResolveSyncBinaryPath("/Applications/Zan.app/Contents/MacOS",
+                                   /*is_macos=*/true) ==
+            "/Applications/Zan.app/Contents/MacOS/zan-sync",
+        "macOS zan-sync binary path");
+  Check(zan::ResolveSyncVersionFilePath("/Applications/Zan.app/Contents/MacOS",
+                                        /*is_macos=*/true) ==
+            "/Applications/Zan.app/Contents/Resources/zan-version.json",
+        "macOS zan-version.json path");
+  Check(zan::ResolveSyncBinaryPath(R"(C:\Program Files\Zan\Application)",
+                                   /*is_macos=*/false) ==
+            R"(C:\Program Files\Zan\Application\zan-sync.exe)",
+        "Windows zan-sync.exe binary path");
+  Check(zan::ResolveSyncVersionFilePath(R"(C:\Program Files\Zan\Application)",
+                                        /*is_macos=*/false) ==
+            R"(C:\Program Files\Zan\Application\zan-version.json)",
+        "Windows zan-version.json path");
+
+  Check(zan::TimeoutSecondsForSyncCommand("login") == 180,
+        "login timeout is 180s");
+  Check(zan::TimeoutSecondsForSyncCommand("sync") == 120,
+        "sync timeout is 120s");
+  Check(zan::TimeoutSecondsForSyncCommand("logout") == 30,
+        "logout timeout is 30s");
+  Check(zan::TimeoutSecondsForSyncCommand("delete-remote") == 30,
+        "delete-remote timeout is 30s");
+  Check(zan::TimeoutSecondsForSyncCommand("status") == 30,
+        "status timeout is 30s");
+  Check(zan::IsAllowedSyncSubcommand("login") &&
+            zan::IsAllowedSyncSubcommand("sync") &&
+            zan::IsAllowedSyncSubcommand("logout") &&
+            zan::IsAllowedSyncSubcommand("delete-remote") &&
+            zan::IsAllowedSyncSubcommand("status"),
+        "known subcommands allowed");
+  Check(!zan::IsAllowedSyncSubcommand("--evil") &&
+            !zan::IsAllowedSyncSubcommand(""),
+        "unknown subcommands rejected");
+  Check(zan::ShouldSkipSyncCommand("sync", ""),
+        "sync with empty scopes is skipped");
+  Check(zan::ShouldSkipSyncCommand("sync", "   "),
+        "sync with whitespace-only scopes is skipped");
+  Check(!zan::ShouldSkipSyncCommand("sync", "tabs"),
+        "sync with active scope is not skipped");
+  Check(!zan::ShouldSkipSyncCommand("login", "") &&
+            !zan::ShouldSkipSyncCommand("status", "") &&
+            !zan::ShouldSkipSyncCommand("logout", ""),
+        "non-sync subcommands are not skipped on empty scopes");
+}
+
+}  // namespace
+
+int main() {
+  TestDefaultPrefsAndScopes();
+  TestPrivacyGates();
+  TestSecretFieldGuard();
+  TestProfileIdValidationAndPaths();
+  TestOAuthConfigParsing();
+  TestStatusJsonParsing();
+  TestInboxOtherDevicesParsing();
+  TestHelperPathsAndTimeouts();
+  std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
+  return 0;
+}
