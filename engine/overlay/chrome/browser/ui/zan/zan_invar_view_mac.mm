@@ -18,6 +18,7 @@
 #include "chrome/browser/ui/zan/zan_invar_clip_mac.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_mac_hidden_pointer_drag.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -105,6 +106,7 @@ class SidebarPointerDispatch final : public content::NativeEventProcessorObserve
     [(id<NativeEventProcessor>)NSApp addNativeEventProcessorObserver:this];
   }
   ~SidebarPointerDispatch() {
+    hidden_drag_.Reset();
     [(id<NativeEventProcessor>)NSApp removeNativeEventProcessorObserver:this];
   }
   void WillRunNativeEvent(uintptr_t value) override {
@@ -112,7 +114,10 @@ class SidebarPointerDispatch final : public content::NativeEventProcessorObserve
     focus.pressed.reset();
     NSEvent* event = (__bridge NSEvent*)reinterpret_cast<void*>(value);
     NSView* box = box_;
-    if (!box || !event || event.window != box.window ||
+    if (!event)
+      return;
+    hidden_drag_.WillRunNativeEvent(box, event);
+    if (!box || event.window != box.window ||
         (event.type != NSEventTypeLeftMouseDown &&
          event.type != NSEventTypeRightMouseDown &&
          event.type != NSEventTypeOtherMouseDown))
@@ -135,6 +140,7 @@ class SidebarPointerDispatch final : public content::NativeEventProcessorObserve
  private:
   __weak NSView* box_;
   uintptr_t active_ = 0;
+  MacHiddenPointerDragRelay hidden_drag_;
 };
 
 }  // namespace zan

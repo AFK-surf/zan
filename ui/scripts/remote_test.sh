@@ -40,6 +40,9 @@ build_harnesses() {
   python3 -B "$cas_cc" --cas-compile -o "$tmp/present.o" -- \
     clang++ -std=c++20 "${flags[@]}" -c ui/scripts/little_zan_present_test.mm -o "$tmp/present.o" &
   cc_pids+=("$!")
+  python3 -B "$cas_cc" --cas-compile -o "$tmp/hidden_drag.o" -- \
+    clang++ -std=c++20 "${flags[@]}" -c ui/scripts/mac_hidden_pointer_drag_test.mm -o "$tmp/hidden_drag.o" &
+  cc_pids+=("$!")
   python3 -B "$cas_cc" --cas-compile -o "$tmp/gpu.o" -- \
     clang "${flags[@]}" -c ui/scripts/remote_gpu_test.m -o "$tmp/gpu.o" &
   cc_pids+=("$!")
@@ -74,6 +77,9 @@ build_harnesses() {
   ld_pids+=("$!")
   clang++ -std=c++20 -fobjc-arc "$tmp/present.o" \
     -framework AppKit -framework Foundation -framework QuartzCore -o "$out_dir/present" &
+  ld_pids+=("$!")
+  clang++ -std=c++20 -fobjc-arc "$tmp/hidden_drag.o" \
+    -framework Cocoa -o "$out_dir/hidden_drag" &
   ld_pids+=("$!")
   clang -fobjc-arc "$tmp/gpu.o" -framework Foundation -framework Metal -o "$out_dir/gpu" &
   ld_pids+=("$!")
@@ -131,7 +137,7 @@ test ! -s "$tmp/conflicts" || { cat "$tmp/conflicts"; exit 1; }
 echo "Remote: no Metal imports, selectors or duplicate Objective-C classes"
 
 if [[ -n "${ZAN_REMOTE_HARNESS_DIR:-}" ]]; then
-  for bin in host invoke card reentry bar present gpu abi_parity; do
+  for bin in host invoke card reentry bar present hidden_drag gpu abi_parity; do
     test -x "$ZAN_REMOTE_HARNESS_DIR/$bin" || {
       echo "ERROR: missing prebuilt remote test harness: $ZAN_REMOTE_HARNESS_DIR/$bin" >&2
       exit 1
@@ -148,6 +154,7 @@ fi
 # so never run it concurrently with other AppKit window harnesses (and let verify-native-ui.sh defer
 # it until all background AppKit tests have drained).
 "$tmp/abi_parity"
+"$tmp/hidden_drag"
 "$tmp/invoke" >"$tmp/invoke.out" 2>&1 &
 run_invoke=$!
 "$tmp/card" >"$tmp/card.out" 2>&1 &

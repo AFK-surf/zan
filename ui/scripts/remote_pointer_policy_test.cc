@@ -324,6 +324,76 @@ int TestPredicateMatrix() {
   return 0;
 }
 
+int TestMacHiddenRemotePointerCoordinateMapping() {
+  // Cocoa window-space frame (origin=(10, 20), size=(240, 600)) has top at y=620.
+  // Visible drag inside surface maps directly to flipped local coords without rewrite.
+  const auto vis_inside = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      10.0, 20.0, 240.0, 600.0, 60.0, 520.0, /*is_drawn=*/true,
+      /*is_drag_or_release=*/true);
+  CHECK(vis_inside.x == 50.0 && vis_inside.y == 100.0 &&
+        !vis_inside.rewritten_off_surface);
+
+  // Hidden drag outside last drawn frame (e.g. over webview to the right) preserves
+  // exact flipped local coordinates relative to last drawn frame.
+  const auto hid_outside = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      10.0, 20.0, 240.0, 600.0, 310.0, 520.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true);
+  CHECK(hid_outside.x == 300.0 && hid_outside.y == 100.0 &&
+        !hid_outside.rewritten_off_surface);
+
+  // Hidden drag outside window bounds (negative X or past right edge) stays exact.
+  const auto hid_neg = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      0.0, 0.0, 240.0, 600.0, -40.0, 500.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true);
+  CHECK(hid_neg.x == -40.0 && hid_neg.y == 100.0 &&
+        !hid_neg.rewritten_off_surface);
+
+  // Hidden drag back inside last drawn frame rewrites to off-surface sentinel (-1, -1).
+  const auto hid_inside = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      10.0, 20.0, 240.0, 600.0, 60.0, 520.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true);
+  CHECK(hid_inside.x == zan::kHiddenRemotePointerCoord &&
+        hid_inside.y == zan::kHiddenRemotePointerCoord &&
+        hid_inside.rewritten_off_surface);
+
+  // Half-open boundary [0, w) x [0, h): (0, 0) is inside, (w, 0) and (0, h) are outside.
+  const auto hid_origin = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      10.0, 20.0, 240.0, 600.0, 10.0, 620.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true);
+  CHECK(hid_origin.rewritten_off_surface &&
+        hid_origin.x == zan::kHiddenRemotePointerCoord &&
+        hid_origin.y == zan::kHiddenRemotePointerCoord);
+
+  const auto hid_right_edge = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      10.0, 20.0, 240.0, 600.0, 250.0, 620.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true);
+  CHECK(!hid_right_edge.rewritten_off_surface && hid_right_edge.x == 240.0 &&
+        hid_right_edge.y == 0.0);
+
+  const auto hid_bottom_edge = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      10.0, 20.0, 240.0, 600.0, 10.0, 20.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true);
+  CHECK(!hid_bottom_edge.rewritten_off_surface && hid_bottom_edge.x == 0.0 &&
+        hid_bottom_edge.y == 600.0);
+
+  // Unflipped view uses Y-up local coordinate (win_y - frame_y).
+  const auto unflipped = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      10.0, 20.0, 240.0, 600.0, 310.0, 120.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true, /*is_flipped=*/false);
+  CHECK(!unflipped.rewritten_off_surface && unflipped.x == 300.0 &&
+        unflipped.y == 100.0);
+
+  // Empty/invalid last drawn frame while hidden rewrites to off-surface sentinel.
+  const auto empty_frame = zan::ResolveMacHiddenRemotePointerLocalPoint(
+      0.0, 0.0, 0.0, 0.0, 300.0, 500.0, /*is_drawn=*/false,
+      /*is_drag_or_release=*/true);
+  CHECK(empty_frame.rewritten_off_surface &&
+        empty_frame.x == zan::kHiddenRemotePointerCoord &&
+        empty_frame.y == zan::kHiddenRemotePointerCoord);
+
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -337,6 +407,7 @@ int main() {
   if (TestReshowMidDragRestoresLocalCoordinates() != 0) return 1;
   if (TestHiddenChordedReleaseCancelsRemainingButtons() != 0) return 1;
   if (TestPredicateMatrix() != 0) return 1;
+  if (TestMacHiddenRemotePointerCoordinateMapping() != 0) return 1;
   std::printf("remote_pointer_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;
 }
