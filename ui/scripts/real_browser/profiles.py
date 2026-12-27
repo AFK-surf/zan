@@ -1729,7 +1729,9 @@ def main():
             run_ci_suites(browser, override, trace_lib, tier=args.tier)
         elif args.suite == "extended_smoke":
             import extended_smoke
-            extended_smoke.run(browser, override, launch, until, seed_compact_spaces)
+            # Remove with the host cut that pins 0.6.1, whose hosts must keep such a drag (#1488, #1502).
+            extended_smoke.run(browser, override, launch, until, seed_compact_spaces,
+                               flyout_drag=meets_min_engine_version(version, (0, 6, 1)))
         elif args.suite == "layout":
             start = time.monotonic()
             layout_cases(browser, override)
