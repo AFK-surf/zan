@@ -3470,7 +3470,11 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
                              ? (std::max)(flyout_top_corner_radius_dip_,
                                           flyout_bottom_corner_radius_dip_)
                              : 0;
-      SyncRemoteLayer(loader, surface_id_, host_view_, radius);
+      // Match BuildSnapshot sidebarSide until it uses IsSidebarOnVisualRightEdge.
+      const bool align_right = shell_view_ && shell_view_->IsRightSideActive() &&
+                               !base::i18n::IsRTL();
+      SyncRemoteSidebarLayer(loader, surface_id_, host_view_, radius,
+                             align_right);
     }
 #endif
     if (!weak) {

@@ -9,6 +9,41 @@
 
 namespace zan {
 
+// The pending draw can already describe a different size. Keep the last
+// installed full frame anchored until its replacement actually arrives.
+// Cropped targets have their own origin and surrounding shade bands.
+struct RemoteFramePlacement {
+  int width = 0;
+  int height = 0;
+  bool align_right = false;
+
+  int OriginX(int host_width) const {
+    return align_right && width > 0 && host_width > 0 ? host_width - width : 0;
+  }
+
+  int InstallFullFrame(int w, int h, int host_width) {
+    width = w;
+    height = h;
+    return OriginX(host_width);
+  }
+
+  template <class Rect, class Size, class Layer>
+  void Install(const Rect& target, Size frame, Size host, Layer& layer) {
+    const bool full = target == Rect(frame);
+    const int x = InstallFullFrame(full ? frame.width() : 0,
+                                   full ? frame.height() : 0, host.width());
+    layer.SetBounds(x ? Rect(x, 0, width, height) : target);
+  }
+
+  template <class Rect, class Layer>
+  void Sync(bool right, int host_width, Layer& layer) {
+    const bool reposition = right || align_right;
+    align_right = right;
+    if (reposition && width > 0)
+      layer.SetBounds(Rect(OriginX(host_width), 0, width, height));
+  }
+};
+
 // Only one draw can await a reply. All three leases may be queued when
 // the compositor holds every buffer and no draw is in flight.
 template <class Packet>

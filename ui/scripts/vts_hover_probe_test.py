@@ -3545,6 +3545,7 @@ inline void SetWinRemoteTopResizePassthroughDip(int32_t, int) {}
 inline void SetWinRemotePopupShortcutTarget(int32_t, base::RepeatingCallback<void*()>) {}
 inline bool IsWinRemoteSurfaceVisible(views::NativeViewHost*, int32_t) { return false; }
 inline void SyncRemoteLayer(auto...) {}
+inline void SyncRemoteSidebarLayer(auto...) {}
 struct WinFlyoutPresentProbeState {
   bool host_drawn_and_non_empty = false;
   bool parent_visible_and_not_iconic = false;
@@ -3565,7 +3566,6 @@ struct ZanWinVsyncPump {
   void RegisterSurface(uint64_t, views::Widget*) {}
   void UnregisterSurface(uint64_t) {}
 };
-
 struct ZanShellView {
   struct Sidebar {
     std::function<void()> snapshot;
@@ -3574,10 +3574,10 @@ struct ZanShellView {
   Sidebar* invar_sidebar_ = &sidebar;
   std::function<void()> sync;
   void SyncWinFlyoutTextureHost() { sync(); }
+  bool IsRightSideActive() const { return false; }
   bool using_tex = false;
   bool IsUsingTextureHost() const { return using_tex; }
 };
-
 struct ZanInvarLoader {
   bool loaded = true;
   bool text_support = true;

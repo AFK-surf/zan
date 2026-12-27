@@ -109,6 +109,12 @@ void SyncRemoteLayer(ZanInvarLoader* owner,
                      int id,
                      views::NativeViewHost* host,
                      int radius);
+
+void SyncRemoteSidebarLayer(ZanInvarLoader* owner,
+                            int id,
+                            views::NativeViewHost* host,
+                            int radius,
+                            bool align_right);
 void ParkRemoteLayer(ZanInvarLoader* owner, int id);
 void WatchRemotePresentation(ZanInvarLoader* owner,
                              int id,

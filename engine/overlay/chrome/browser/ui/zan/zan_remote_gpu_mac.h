@@ -22,6 +22,12 @@ void SyncRemoteLayer(ZanInvarLoader* owner,
                      views::NativeViewHost* host,
                      int radius);
 
+void SyncRemoteSidebarLayer(ZanInvarLoader* owner,
+                            int id,
+                            views::NativeViewHost* host,
+                            int radius,
+                            bool align_right);
+
 // Clears the displayed texture and stops rendering while hidden, keeping the
 // RemoteHost binding, target rect, and buffer pool warm until
 // SyncRemoteLayer(..., nullptr, 0) unbinds and releases them.
