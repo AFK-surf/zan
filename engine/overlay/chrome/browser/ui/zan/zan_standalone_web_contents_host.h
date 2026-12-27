@@ -12,11 +12,13 @@
 #include "base/scoped_multi_source_observation.h"
 #include "base/scoped_observation.h"
 #include "components/download/public/common/download_item.h"
+#include "components/sessions/core/session_id.h"
 #include "components/web_modal/web_contents_modal_dialog_host.h"
 #include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
 #include "content/public/browser/download_manager.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "extensions/buildflags/buildflags.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
@@ -34,6 +36,12 @@ namespace download {
 class DownloadNavigationObserver;
 }  // namespace download
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+namespace extensions {
+class NavigationExtensionEnabler;
+}  // namespace extensions
+#endif
+
 namespace url {
 class Origin;
 }  // namespace url
@@ -50,9 +58,11 @@ namespace zan {
 // Attaches idempotent tab helpers (external protocol observer, web-modal dialog
 // manager + host, page-specific content settings, permission request manager,
 // zoom controller, download navigation observer, autofill + password manager,
-// find-in-page, favicon driver) and tears down owned observers and modal dialog
-// delegate bindings cleanly before Promote or destruction so TabFeatures::Init
-// takes over with zero DCHECKs or dangling delegates.
+// find-in-page, favicon driver, session tab helper, translate client, extension
+// tab/webNavigation helpers + standalone WindowController) and tears down owned
+// observers, standalone window registration, and modal dialog delegate bindings
+// cleanly before Promote or destruction so TabFeatures::Init takes over with
+// zero DCHECKs or dangling delegates.
 class ZanStandaloneWebContentsHost final
     : public content::WebContentsObserver,
       public content::DownloadManager::Observer,
@@ -133,11 +143,18 @@ class ZanStandaloneWebContentsHost final
   void NotifyPositionRequiresUpdate() override;
 
   // views::WidgetObserver:
+  void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetBoundsChanged(views::Widget* widget,
                              const gfx::Rect& new_bounds) override;
   void OnWidgetDestroying(views::Widget* widget) override;
 
  private:
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  class StandaloneBaseWindow;
+  class StandaloneExtensionWindowController;
+#endif
+
+  void DetachInternal(bool for_promote, bool for_reattach_same_web_contents);
   void InvalidatePendingDownloadAutoClose();
   void MaybeAutoCloseForDownload(download::DownloadItem* item);
   void CloseIfStillEmptyForDownload(uint64_t expected_generation);
@@ -158,6 +175,17 @@ class ZanStandaloneWebContentsHost final
   std::unique_ptr<ExternalProtocolObserver> external_protocol_observer_;
   std::unique_ptr<download::DownloadNavigationObserver>
       download_navigation_observer_;
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  SessionID owned_extension_window_id_ = SessionID::InvalidValue();
+  // Declared before `extension_window_controller_` so reverse-order teardown
+  // unregisters from WindowControllerList while `standalone_base_window_` is
+  // still alive.
+  std::unique_ptr<StandaloneBaseWindow> standalone_base_window_;
+  std::unique_ptr<StandaloneExtensionWindowController>
+      extension_window_controller_;
+  std::unique_ptr<extensions::NavigationExtensionEnabler>
+      navigation_extension_enabler_;
+#endif
 
   base::ObserverList<web_modal::ModalDialogHostObserver> observer_list_;
   base::ScopedObservation<views::Widget, views::WidgetObserver>

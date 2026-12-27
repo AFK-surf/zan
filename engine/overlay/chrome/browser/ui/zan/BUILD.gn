@@ -69,6 +69,10 @@ source_set("zan_switches") {
   ]
 }
 
+source_set("zan_standalone_policy") {
+  public = [ "zan_standalone_web_contents_policy.h" ]
+}
+
 source_set("zan_win_policies") {
   public = [
     "zan_remote_win_policy.h",
@@ -402,7 +406,6 @@ source_set("zan") {
     "zan_standalone_shortcut_policy.h",
     "zan_standalone_web_contents_host.cc",
     "zan_standalone_web_contents_host.h",
-    "zan_standalone_web_contents_policy.h",
     "zan_window_bridge.cc",
     "zan_window_bridge.h",
     "zan_window_group.cc",
@@ -414,6 +417,7 @@ source_set("zan") {
     ":session_placement",
     ":zan_hooks",
     ":zan_sidebar_resize",
+    ":zan_standalone_policy",
     ":zan_switches",
     "//base",
     "//content/public/browser",
@@ -438,6 +442,7 @@ source_set("zan") {
     "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/browser/download",
     "//chrome/browser/extensions",
+    "//chrome/browser/extensions/api/web_navigation",
     "//chrome/browser/external_protocol",
     "//chrome/browser/favicon",
     "//chrome/browser/history",
@@ -455,6 +460,7 @@ source_set("zan") {
     "//chrome/browser/sessions",
     "//chrome/browser/ssl",
     "//chrome/browser/themes",
+    "//chrome/browser/translate",
     "//chrome/browser/ui:browser_commands",
     "//chrome/browser/ui:browser_live_tab_context",
     "//chrome/browser/ui:browser_tabrestore",
@@ -532,7 +538,9 @@ source_set("zan") {
     "//content/public/common",
     "//extensions/browser",
     "//extensions/browser/updater",
+    "//extensions/buildflags",
     "//extensions/common",
+    "//extensions/common:mojom",
     "//mojo/public/cpp/bindings",
     "//net",
     "//services/data_decoder/public/cpp",

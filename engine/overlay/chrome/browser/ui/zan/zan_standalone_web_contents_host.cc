@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
 
+#include <string>
 #include <utility>
 
 #include "base/auto_reset.h"
@@ -15,6 +16,8 @@
 #include "chrome/browser/password_manager/chrome_password_manager_client.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_key.h"
+#include "chrome/browser/sessions/session_tab_helper_factory.h"
+#include "chrome/browser/translate/chrome_translate_client.h"
 #include "chrome/browser/ui/autofill/autofill_client_provider.h"
 #include "chrome/browser/ui/autofill/autofill_client_provider_factory.h"
 #include "chrome/browser/ui/zan/zan_standalone_web_contents_policy.h"
@@ -24,6 +27,7 @@
 #include "components/download/public/common/download_interrupt_reasons.h"
 #include "components/find_in_page/find_tab_helper.h"
 #include "components/permissions/permission_request_manager.h"
+#include "components/sessions/content/session_tab_helper.h"
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/download_item_utils.h"
@@ -38,7 +42,366 @@
 #include "url/gurl.h"
 #include "url/origin.h"
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "base/memory/scoped_refptr.h"
+#include "base/values.h"
+#include "build/build_config.h"
+#include "chrome/browser/extensions/api/tabs/tabs_constants.h"
+#include "chrome/browser/extensions/api/web_navigation/web_navigation_tab_observer.h"
+#include "chrome/browser/extensions/extension_tab_util.h"
+#include "chrome/browser/extensions/navigation_extension_enabler.h"
+#include "chrome/browser/extensions/tab_helper.h"
+#include "chrome/browser/extensions/window_controller.h"
+#include "chrome/browser/extensions/window_controller_list.h"
+#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "extensions/browser/event_router.h"
+#include "extensions/browser/extension_web_contents_observer.h"
+#include "extensions/browser/view_type_utils.h"
+#include "extensions/common/constants.h"
+#include "extensions/common/event_args.h"
+#include "extensions/common/mojom/context_type.mojom.h"
+#include "extensions/common/mojom/view_type.mojom.h"
+#include "ui/base/base_window.h"
+#include "ui/base/mojom/window_show_state.mojom.h"
+#include "ui/base/ui_base_types.h"
+#endif
+
 namespace zan {
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+
+namespace {
+
+constexpr const char* StandaloneExtensionWindowStateName(
+    StandaloneExtensionWindowState state) noexcept {
+  switch (state) {
+    case StandaloneExtensionWindowState::kMinimized:
+      return "minimized";
+    case StandaloneExtensionWindowState::kFullscreen:
+      return "fullscreen";
+    case StandaloneExtensionWindowState::kMaximized:
+      return "maximized";
+    case StandaloneExtensionWindowState::kNormal:
+      return "normal";
+  }
+  return "normal";
+}
+
+}  // namespace
+
+class ZanStandaloneWebContentsHost::StandaloneBaseWindow final
+    : public ui::BaseWindow {
+ public:
+  explicit StandaloneBaseWindow(views::Widget* host_widget)
+      : host_widget_(host_widget) {}
+  StandaloneBaseWindow(const StandaloneBaseWindow&) = delete;
+  StandaloneBaseWindow& operator=(const StandaloneBaseWindow&) = delete;
+  ~StandaloneBaseWindow() = default;
+
+  bool IsActive() const override {
+    views::Widget* widget = AliveWidget();
+    return widget && widget->IsActive();
+  }
+
+  bool IsMaximized() const override {
+    views::Widget* widget = AliveWidget();
+    return widget && widget->IsMaximized();
+  }
+
+  bool IsMinimized() const override {
+    views::Widget* widget = AliveWidget();
+    return widget && widget->IsMinimized();
+  }
+
+  bool IsFullscreen() const override {
+    views::Widget* widget = AliveWidget();
+    return widget && widget->IsFullscreen();
+  }
+
+  gfx::NativeWindow GetNativeWindow() const override {
+    views::Widget* widget = AliveWidget();
+    return widget ? widget->GetNativeWindow() : gfx::NativeWindow();
+  }
+
+  gfx::Rect GetRestoredBounds() const override {
+    views::Widget* widget = AliveWidget();
+    return widget ? widget->GetRestoredBounds() : gfx::Rect();
+  }
+
+  ui::mojom::WindowShowState GetRestoredState() const override {
+    views::Widget* widget = AliveWidget();
+    switch (ResolveStandaloneExtensionWindowState(
+        widget != nullptr, widget && widget->IsMinimized(),
+        widget && widget->IsFullscreen(), widget && widget->IsMaximized())) {
+      case StandaloneExtensionWindowState::kMinimized:
+        return ui::mojom::WindowShowState::kMinimized;
+      case StandaloneExtensionWindowState::kFullscreen:
+        return ui::mojom::WindowShowState::kFullscreen;
+      case StandaloneExtensionWindowState::kMaximized:
+        return ui::mojom::WindowShowState::kMaximized;
+      case StandaloneExtensionWindowState::kNormal:
+        return ui::mojom::WindowShowState::kNormal;
+    }
+    return ui::mojom::WindowShowState::kNormal;
+  }
+
+  gfx::Rect GetBounds() const override {
+    views::Widget* widget = AliveWidget();
+    return widget ? widget->GetWindowBoundsInScreen() : gfx::Rect();
+  }
+
+  void Show() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Show();
+    }
+  }
+
+  void Hide() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Hide();
+    }
+  }
+
+  bool IsVisible() const override {
+    views::Widget* widget = AliveWidget();
+    return widget && widget->IsVisible();
+  }
+
+  void ShowInactive() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->ShowInactive();
+    }
+  }
+
+  void Close() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Close();
+    }
+  }
+
+  void Activate() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Activate();
+    }
+  }
+
+  void Deactivate() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Deactivate();
+    }
+  }
+
+#if BUILDFLAG(IS_ANDROID)
+  bool CanResize(ui::WindowResizePrecheckResult& result) const override {
+    result = ui::WindowResizePrecheckResult::kOk;
+    return false;
+  }
+#endif
+
+  void Maximize() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Maximize();
+    }
+  }
+
+  void Minimize() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Minimize();
+    }
+  }
+
+  void Restore() override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->Restore();
+    }
+  }
+
+  void SetBounds(const gfx::Rect& bounds) override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->SetBounds(bounds);
+    }
+  }
+
+  void FlashFrame(bool flash) override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->FlashFrame(flash);
+    }
+  }
+
+  ui::ZOrderLevel GetZOrderLevel() const override {
+    views::Widget* widget = AliveWidget();
+    return widget ? widget->GetZOrderLevel() : ui::ZOrderLevel::kNormal;
+  }
+
+  void SetZOrderLevel(ui::ZOrderLevel order) override {
+    if (views::Widget* widget = AliveWidget()) {
+      widget->SetZOrderLevel(order);
+    }
+  }
+
+ private:
+  views::Widget* AliveWidget() const {
+    return (host_widget_ && !host_widget_->IsClosed()) ? host_widget_.get()
+                                                       : nullptr;
+  }
+
+  raw_ptr<views::Widget> host_widget_ = nullptr;
+};
+
+class ZanStandaloneWebContentsHost::StandaloneExtensionWindowController final
+    : public extensions::WindowController,
+      public BrowserCollectionObserver {
+ public:
+  StandaloneExtensionWindowController(ui::BaseWindow* base_window,
+                                      Profile* profile,
+                                      SessionID session_id,
+                                      content::WebContents* web_contents)
+      : extensions::WindowController(base_window, profile),
+        session_id_(session_id),
+        web_contents_(web_contents) {
+    extensions::WindowControllerList::GetInstance()->AddExtensionWindow(this);
+    if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+      browser_collection_observation_.Observe(collection);
+    }
+    if (base_window && base_window->IsActive()) {
+      MarkActivated();
+    }
+  }
+
+  StandaloneExtensionWindowController(
+      const StandaloneExtensionWindowController&) = delete;
+  StandaloneExtensionWindowController& operator=(
+      const StandaloneExtensionWindowController&) = delete;
+
+  ~StandaloneExtensionWindowController() override {
+    browser_collection_observation_.Reset();
+    extensions::WindowControllerList::GetInstance()->RemoveExtensionWindow(
+        this);
+  }
+
+  void MarkActivated() {
+    static uint64_t next_seq = 0;
+    last_activated_seq_ = ++next_seq;
+  }
+
+  bool IsEnumeratedStandaloneWindow() const override { return true; }
+
+  uint64_t GetStandaloneLastActivatedSeq() const override {
+    return last_activated_seq_;
+  }
+
+  void OnBrowserActivated(BrowserWindowInterface* browser) override {
+    if (!browser ||
+        !extensions::ExtensionTabUtil::BrowserSupportsTabs(browser)) {
+      return;
+    }
+    if (window() && window()->IsActive()) {
+      return;
+    }
+    Profile* browser_profile = browser->GetProfile();
+    if (!browser_profile || !profile()) {
+      return;
+    }
+    if (browser_profile == profile() ||
+        profile()->IsSameOrParent(browser_profile) ||
+        browser_profile->IsSameOrParent(profile())) {
+      last_activated_seq_ = 0;
+    }
+  }
+
+  int GetWindowId() const override { return session_id_.id(); }
+
+  std::string GetWindowTypeText() const override {
+    return extensions::api::tabs::ToString(
+        extensions::api::tabs::WindowType::kPopup);
+  }
+
+  void SetFullscreenMode(bool /*is_fullscreen*/,
+                         const GURL& /*extension_url*/) const override {}
+
+  content::WebContents* GetActiveTab() const override {
+    return web_contents_.get();
+  }
+
+  int GetTabCount() const override { return web_contents_ ? 1 : 0; }
+
+  content::WebContents* GetWebContentsAt(int i) const override {
+    return i == 0 ? web_contents_.get() : nullptr;
+  }
+
+  // Excluded from Browser-only window creation and mutation APIs; opts in to
+  // read-only tabs.query / windows.getAll via IsEnumeratedStandaloneWindow()
+  // while remaining resolvable by GetTabById() and GetWindowControllerOfTab().
+  bool IsVisibleToTabsAPIForExtension(
+      const extensions::Extension* /*extension*/,
+      bool /*include_dev_tools_windows*/) const override {
+    return false;
+  }
+
+  base::DictValue CreateWindowValueForExtension(
+      const extensions::Extension* extension,
+      PopulateTabBehavior populate_tab_behavior,
+      extensions::mojom::ContextType context) const override {
+    base::DictValue dict;
+    const ui::BaseWindow* win = window();
+    dict.Set(extension_misc::kId, session_id_.id());
+    dict.Set("type", GetWindowTypeText());
+    dict.Set("focused", win && win->IsActive());
+    dict.Set("incognito", profile()->IsOffTheRecord());
+    dict.Set("alwaysOnTop",
+             win && win->GetZOrderLevel() == ui::ZOrderLevel::kFloatingWindow);
+    dict.Set("state", StandaloneExtensionWindowStateName(
+                          ResolveStandaloneExtensionWindowState(
+                              win != nullptr, win && win->IsMinimized(),
+                              win && win->IsFullscreen(),
+                              win && win->IsMaximized())));
+    const gfx::Rect bounds =
+        win ? (win->IsMinimized() ? win->GetRestoredBounds() : win->GetBounds())
+            : gfx::Rect();
+    dict.Set("left", bounds.x());
+    dict.Set("top", bounds.y());
+    dict.Set("width", bounds.width());
+    dict.Set("height", bounds.height());
+    if (populate_tab_behavior == kPopulateTabs) {
+      dict.Set(extensions::ExtensionTabUtil::kTabsKey,
+               CreateTabList(extension, context));
+    }
+    return dict;
+  }
+
+  base::ListValue CreateTabList(
+      const extensions::Extension* extension,
+      extensions::mojom::ContextType context) const override {
+    base::ListValue tab_list;
+    if (!web_contents_) {
+      return tab_list;
+    }
+    const extensions::ExtensionTabUtil::ScrubTabBehavior scrub =
+        extensions::ExtensionTabUtil::GetScrubTabBehavior(extension, context,
+                                                          web_contents_.get());
+    tab_list.Append(extensions::ExtensionTabUtil::CreateTabObject(
+                        web_contents_.get(), scrub, extension, nullptr, 0)
+                        .ToValue());
+    return tab_list;
+  }
+
+  bool OpenOptionsPage(const extensions::Extension* /*extension*/,
+                       const GURL& /*url*/,
+                       bool /*open_in_tab*/) override {
+    return false;
+  }
+
+ private:
+  const SessionID session_id_;
+  raw_ptr<content::WebContents> web_contents_ = nullptr;
+  uint64_t last_activated_seq_ = 0;
+  base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
+      browser_collection_observation_{this};
+};
+
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 ZanStandaloneWebContentsHost::ZanStandaloneWebContentsHost() = default;
 
@@ -71,6 +434,12 @@ void ZanStandaloneWebContentsHost::Attach(
       download_manager_observation_.Reset();
       download_manager_observation_.Observe(download_manager);
     }
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+    if (host_widget_ && !host_widget_->IsClosed() && host_widget_->IsActive() &&
+        extension_window_controller_) {
+      extension_window_controller_->MarkActivated();
+    }
+#endif
     return;
   }
 
@@ -78,7 +447,8 @@ void ZanStandaloneWebContentsHost::Attach(
       (web_contents != nullptr && web_contents == web_contents_.get());
   const bool prev_owned = created_permission_request_manager_;
 
-  DetachForPromoteOrDestroy(/*for_promote=*/false);
+  DetachInternal(/*for_promote=*/false,
+                 /*for_reattach_same_web_contents=*/same_wc);
   if (!web_contents || !profile) {
     return;
   }
@@ -138,6 +508,42 @@ void ZanStandaloneWebContentsHost::Attach(
   find_in_page::FindTabHelper::CreateForWebContents(web_contents);
   favicon::CreateContentFaviconDriverForWebContents(web_contents);
 
+  CreateSessionServiceTabHelper(web_contents);
+  ChromeTranslateClient::CreateForWebContents(web_contents);
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  // TabHelper's constructor dereferences ExtensionWebContentsObserver, which
+  // is absent on profiles with extensions disabled.
+  if (extensions::ExtensionWebContentsObserver::GetForWebContents(
+          web_contents)) {
+    auto* session_tab_helper =
+        sessions::SessionTabHelper::FromWebContents(web_contents);
+    const bool existing_window_id_valid =
+        session_tab_helper && session_tab_helper->window_id().is_valid();
+    if (ShouldAssignStandaloneExtensionWindowIdOnAttach(
+            session_tab_helper != nullptr, existing_window_id_valid)) {
+      const SessionID standalone_window_id = SessionID::NewUnique();
+      standalone_base_window_ =
+          std::make_unique<StandaloneBaseWindow>(host_widget_);
+      extension_window_controller_ =
+          std::make_unique<StandaloneExtensionWindowController>(
+              standalone_base_window_.get(), profile, standalone_window_id,
+              web_contents);
+      session_tab_helper->SetWindowID(standalone_window_id);
+      owned_extension_window_id_ = standalone_window_id;
+    }
+    if (extensions::GetViewType(web_contents) ==
+        extensions::mojom::ViewType::kInvalid) {
+      extensions::SetViewType(web_contents,
+                              extensions::mojom::ViewType::kTabContents);
+    }
+    extensions::WebNavigationTabObserver::CreateForWebContents(web_contents);
+    extensions::TabHelper::CreateForWebContents(web_contents);
+    navigation_extension_enabler_ =
+        std::make_unique<extensions::NavigationExtensionEnabler>(web_contents);
+  }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+
   if (auto* download_manager = profile->GetDownloadManager()) {
     download_manager_observation_.Observe(download_manager);
   }
@@ -148,6 +554,12 @@ void ZanStandaloneWebContentsHost::Attach(
 }
 
 void ZanStandaloneWebContentsHost::DetachForPromoteOrDestroy(bool for_promote) {
+  DetachInternal(for_promote, /*for_reattach_same_web_contents=*/false);
+}
+
+void ZanStandaloneWebContentsHost::DetachInternal(
+    bool for_promote,
+    bool for_reattach_same_web_contents) {
   if (detaching_) {
     return;
   }
@@ -162,6 +574,12 @@ void ZanStandaloneWebContentsHost::DetachForPromoteOrDestroy(bool for_promote) {
   Observe(nullptr);
   external_protocol_observer_.reset();
   download_navigation_observer_.reset();
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  navigation_extension_enabler_.reset();
+  const SessionID removed_window_id = owned_extension_window_id_;
+  int removed_tab_id = -1;
+  Profile* removed_profile = nullptr;
+#endif
 
   if (content::WebContents* wc = web_contents_.get()) {
     if (auto* manager =
@@ -185,13 +603,55 @@ void ZanStandaloneWebContentsHost::DetachForPromoteOrDestroy(bool for_promote) {
                    prm->has_pending_requests())) {
       wc->RemoveUserData(permissions::PermissionRequestManager::UserDataKey());
     }
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+    removed_tab_id = extensions::ExtensionTabUtil::GetTabId(wc);
+    removed_profile = Profile::FromBrowserContext(wc->GetBrowserContext());
+    if (auto* session_tab_helper =
+            sessions::SessionTabHelper::FromWebContents(wc);
+        session_tab_helper &&
+        ShouldResetStandaloneExtensionWindowIdOnDetach(
+            owned_extension_window_id_.is_valid(),
+            session_tab_helper->window_id() == owned_extension_window_id_,
+            wc->IsBeingDestroyed())) {
+      session_tab_helper->SetWindowID(SessionID::InvalidValue());
+    }
+#endif
   }
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  extension_window_controller_.reset();
+  standalone_base_window_.reset();
+  owned_extension_window_id_ = SessionID::InvalidValue();
+#endif
 
   created_permission_request_manager_ = false;
   web_contents_ = nullptr;
   host_widget_ = nullptr;
   content_view_ = nullptr;
   on_blocked_changed_.Reset();
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (removed_profile &&
+      ShouldDispatchStandaloneTabRemovedOnDetach(
+          removed_window_id.is_valid(), SessionID::IsValidValue(removed_tab_id),
+          for_promote, for_reattach_same_web_contents)) {
+    if (auto* event_router = extensions::EventRouter::Get(removed_profile)) {
+      auto args = base::MakeRefCounted<extensions::EventArgs>();
+      args->data.Append(removed_tab_id);
+      base::DictValue object_args;
+      object_args.Set(extensions::tabs_constants::kWindowIdKey,
+                      removed_window_id.id());
+      object_args.Set(extensions::tabs_constants::kIsWindowClosingKey, true);
+      args->data.Append(std::move(object_args));
+      auto event = std::make_unique<extensions::Event>(
+          extensions::events::TABS_ON_REMOVED,
+          extensions::api::tabs::OnRemoved::kEventName, std::move(args),
+          removed_profile);
+      event->user_gesture = extensions::EventRouter::UserGestureState::kUnknown;
+      event_router->BroadcastEvent(std::move(event));
+    }
+  }
+#endif
 
   for (auto& observer : observer_list_) {
     observer.OnHostDestroying();
@@ -504,6 +964,16 @@ void ZanStandaloneWebContentsHost::NotifyPositionRequiresUpdate() {
   for (auto& observer : observer_list_) {
     observer.OnPositionRequiresUpdate();
   }
+}
+
+void ZanStandaloneWebContentsHost::OnWidgetActivationChanged(
+    views::Widget* widget,
+    bool active) {
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (widget == host_widget_ && active && extension_window_controller_) {
+    extension_window_controller_->MarkActivated();
+  }
+#endif
 }
 
 void ZanStandaloneWebContentsHost::OnWidgetBoundsChanged(

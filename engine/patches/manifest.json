@@ -20,7 +20,8 @@
       "engine/patches/0015-download-bubble.patch",
       "engine/patches/0016-mac-accessibility-activation.patch",
       "engine/patches/0017-mac-window-reveal.patch",
-      "engine/patches/0018-drm-eme-signal.patch"
+      "engine/patches/0018-drm-eme-signal.patch",
+      "engine/patches/0019-standalone-tabs-query.patch"
     ]
   },
   "upstreamPatches": [
@@ -80,7 +81,11 @@
     "chrome/browser/webauthn/chrome_web_authentication_delegate.cc",
     "components/os_crypt/common/keychain_password_mac.mm",
     "chrome/app/chrome_exe_main_mac.c",
+    "chrome/browser/extensions/BUILD.gn",
     "chrome/browser/extensions/api/messaging/launch_context_posix.cc",
+    "chrome/browser/extensions/api/tabs/tabs_api.cc",
+    "chrome/browser/extensions/api/tabs/windows_api.cc",
+    "chrome/browser/extensions/window_controller.h",
     "tools/grit/grit/node/message.py",
     "chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc",
     "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h",
