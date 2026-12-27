@@ -417,6 +417,12 @@ test "strict_schema_rejects_mistyped_known_fields_while_preserving_absent_and_nu
   assert(pin_tomb_rt.pinned_tabs.length() == 1 && pin_tomb_rt.pinned_tabs[0].deleted_at_ms == Some(20L), "pinnedTabs tombstone roundtrips")
   assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p-del\",\"url\":7,\"updated_at_ms\":10,\"deleted_at_ms\":20}]}").is_err(), "pinnedTabs tombstone url int must fail")
   assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p-del\",\"space_id\":7,\"updated_at_ms\":10,\"deleted_at_ms\":20}]}").is_err(), "pinnedTabs tombstone space_id int must fail")
+  // LWW deleted_at_ms must be absent/null (live) or positive integer > 0 (tombstone); 0 and negative fail closed.
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-zero\",\"updated_at_ms\":10,\"deleted_at_ms\":0}]}").is_err(), "deleted_at_ms == 0 must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-neg\",\"updated_at_ms\":10,\"deleted_at_ms\":-1}]}").is_err(), "deleted_at_ms == -1 must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-str\",\"updated_at_ms\":10,\"deleted_at_ms\":\"1\"}]}").is_err(), "deleted_at_ms string must fail")
+  let del_live = ok_or_fail(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-null\",\"updated_at_ms\":10,\"deleted_at_ms\":null},{\"id\":\"s-abs\",\"updated_at_ms\":10},{\"id\":\"s-one\",\"updated_at_ms\":10,\"deleted_at_ms\":1}]}"), "deleted_at_ms null/absent live + 1 tombstone")
+  assert(del_live.spaces.length() == 3 && del_live.spaces[0].deleted_at_ms.is_none() && del_live.spaces[1].deleted_at_ms.is_none() && del_live.spaces[2].deleted_at_ms == Some(1L), "deleted_at_ms live/tombstone semantics")
   assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://zan.bz\",\"space_id\":null,\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs space_id null must fail")
   assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://zan.bz\",\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs missing space_id must fail")
   assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://zan.bz\",\"space_id\":\"   \",\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs blank space_id must fail")
