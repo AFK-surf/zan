@@ -744,6 +744,17 @@ class FaviconFifoMapT {
     return it != hash_by_key_.end() ? it->second : std::string();
   }
 
+  bool Erase(const std::string& key) {
+    auto it = hash_by_key_.find(key);
+    if (it == hash_by_key_.end()) {
+      return false;
+    }
+    hash_by_key_.erase(it);
+    pixel_area_by_key_.erase(key);
+    std::erase(order_, key);
+    return true;
+  }
+
   void ErasePrefix(std::string_view prefix) {
     for (auto it = hash_by_key_.begin(); it != hash_by_key_.end();) {
       if (it->first.starts_with(prefix)) {

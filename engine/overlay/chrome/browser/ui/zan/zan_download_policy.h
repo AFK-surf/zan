@@ -32,11 +32,11 @@ inline std::string_view ZanDownloadStateToString(ZanDownloadState state) {
 
 struct ZanDownloadItemView {
   uint32_t id = 0;
-  std::string filename, url;
+  std::string filename, url, full_path;
   ZanDownloadState state = ZanDownloadState::kInProgress;
   int64_t received_bytes = 0, total_bytes = 0;
   int percent = -1;
-  bool can_open = false, is_paused = false;
+  bool can_open = false, is_paused = false, file_externally_removed = false;
   int64_t updated_ms = 0;
   // What keeps it from going on: "keep" (the user's Keep or Discard settles it),
   // "review" (Discard, or a closer look on the Downloads page), "blocked" (a

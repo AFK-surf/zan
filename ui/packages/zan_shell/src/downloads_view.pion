@@ -290,27 +290,84 @@ fn zan_dl_tile_ink(hue : Int64, dark : Bool) -> Int64 {
   toward
 }
 
-/// A download's tile, `size` square: a soft card of its kind's hue, its glyph and (where it has one) its extension under it.
-fn zan_dl_tile(parent : view::View, item : () -> DownloadItem, size~ : Double = ZAN_DLP_TILE) -> Unit {
+/// The host's raw icon key for a completed download's real-content preview thumbnail, or "" when ineligible.
+/// Window-scoped (`zan-dl:<window_id>:<id>`) so closing or switching profiles in another window of the same
+/// profile never evicts this window's thumbnails, and with two colons so it never collides with `host:port`.
+pub fn zan_dl_thumb_key(it : DownloadItem, window_id~ : String = "") -> String {
+  if it.state != "complete" || it.id <= 0L { return "" }
+  let wid = if window_id == "" { "0" } else { window_id }
+  "zan-dl:" + wid + ":" + it.id.to_string()
+}
+
+/// A download's tile, `size` square: when the host has pushed a real content preview thumbnail for a completed file,
+/// renders it aspect-fill (`image_covers`) clipped to the tile's rounded corners with a subtle inner hairline border;
+/// otherwise renders the soft card of its kind's hue, its glyph and (where it has one) its extension under it.
+fn zan_dl_tile(parent : view::View, item : () -> DownloadItem, size~ : Double = ZAN_DLP_TILE, scope_by~ : () -> String = fn() { "" }, window_id_by~ : () -> String = fn() { "" }) -> Unit {
+  shell_ui::shell_site_icons_ensure_registered()
   let kind = fn() { zan_dl_kind(item().filename) }
+  let radius = shell_ui::shell_tile_radius(size)
+  let thumb = fn() -> Option[String] {
+    let key = zan_dl_thumb_key(item(), window_id=window_id_by())
+    if key == "" { None } else { shell_ui::shell_site_icon_raw_scoped(scope_by(), key) }
+  }
+  let has_thumb = fn() -> Bool { thumb().is_some() }
   let _ = parent.box(fn(t : view::View) -> Unit {
     let _ = t
     .width(view::Live::Is(Some(size)))
     .height(view::Live::Is(Some(size)))
-    .radius(view::Live::Is(shell_ui::shell_tile_radius(size)))
+    .radius(view::Live::Is(radius))
     .rigid()
     .center()
-    .gap(view::Live::Is(1.0))
     .points(view::Live::Is(false))
-    .ground(view::Live::By(fn() { zan_dl_tile_ground(kind().1, lg::is_dark_in(t)) }))
-    .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(t) { 0xFFFFFF1AL } else { 0x0000001AL }) }))
+    .ground(view::Live::By(fn() {
+      let dark = lg::is_dark_in(t)
+      if has_thumb() {
+        if dark { 0x2C2C2EFFL } else { 0xF2F2F7FFL }
+      } else {
+        zan_dl_tile_ground(kind().1, dark)
+      }
+    }))
+    .edge(view::Live::By(fn() {
+      if has_thumb() { (0.0, 0x00000000L) } else { (0.5, if lg::is_dark_in(t) { 0xFFFFFF1AL } else { 0x0000001AL }) }
+    }))
     .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(t), room=6.0) }))
     .shadow_outside(view::Live::Is(true))
-    let ink = fn() { zan_dl_tile_ink(kind().1, lg::is_dark_in(t)) }
-    let _ = shell_ui::shell_icon_by(t, fn() { kind().0 }, size=(size * 0.42).round(), color_by=ink)
-    t.show(fn() { zan_dl_ext(item().filename) != "" }, at_once=true, fn(lb : view::View) -> Unit {
-      let _ = lb.rigid().points(view::Live::Is(false))
-      let _ = <ui::Text in={lb} size={if size < ZAN_DLP_TILE { 7.0 } else { 8.0 }} weight={700} lines={1} color_by=>{ink()} text_by=>{zan_dl_ext(item().filename, upper=true)} />
+    t.show(has_thumb, at_once=true, fn(wrap : view::View) -> Unit {
+      let _ = wrap
+      .over(view::Live::Is(true))
+      .radius(view::Live::Is(radius))
+      .clips(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      let _ = wrap.box(fn(img : view::View) -> Unit {
+        let _ = img
+        .over(view::Live::Is(true))
+        .radius(view::Live::Is(radius))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+          match thumb() {
+            Some(k) => Some((k, "", 0))
+            None => None
+          }
+        }))
+        .image_covers(view::Live::Is(true))
+      })
+      let _ = wrap.box(fn(rim : view::View) -> Unit {
+        let _ = rim
+        .over(view::Live::Is(true))
+        .radius(view::Live::Is(radius))
+        .points(view::Live::Is(false))
+        .edge(view::Live::By(fn() { (0.75, if lg::is_dark_in(rim) { 0xFFFFFF26L } else { 0x0000001FL }) }))
+      })
+    })
+    t.show(fn() { !has_thumb() }, at_once=true, fn(badge : view::View) -> Unit {
+      let _ = badge.fill().center().gap(view::Live::Is(1.0)).points(view::Live::Is(false))
+      let ink = fn() { zan_dl_tile_ink(kind().1, lg::is_dark_in(badge)) }
+      let _ = shell_ui::shell_icon_by(badge, fn() { kind().0 }, size=(size * 0.42).round(), color_by=ink)
+      badge.show(fn() { zan_dl_ext(item().filename) != "" }, at_once=true, fn(lb : view::View) -> Unit {
+        let _ = lb.rigid().points(view::Live::Is(false))
+        let _ = <ui::Text in={lb} size={if size < ZAN_DLP_TILE { 7.0 } else { 8.0 }} weight={700} lines={1} color_by=>{ink()} text_by=>{zan_dl_ext(item().filename, upper=true)} />
+      })
     })
   })
 }
@@ -359,7 +416,7 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
       .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
       .ring_inset(true)
       shell_ui::shell_press(b, fn() { btn.pressed() })
-      zan_dl_tile(b, fn() { item.get() })
+      zan_dl_tile(b, fn() { item.get() }, scope_by=fn() { store.favicon_scope.get() }, window_id_by=fn() { store.snapshot.get().window_id })
       let _ = b.box(fn(col : view::View) -> Unit {
         let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
         .gap(view::Live::Is(2.0)).points(view::Live::Is(false))

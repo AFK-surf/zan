@@ -33,7 +33,8 @@ class ZanDownloadObserver : public content::DownloadManager::Observer,
 
   void SetProfile(Profile* profile);
   void Reset();
-  base::DictValue BuildSnapshotDict() const;
+  base::DictValue BuildSnapshotDict(
+      std::vector<ZanDownloadItemView>* items_out = nullptr) const;
   bool PerformAction(std::string_view method, uint32_t id);
 
   void OnDownloadCreated(content::DownloadManager* manager, download::DownloadItem* item) override;

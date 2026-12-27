@@ -76,6 +76,7 @@
 #include "chrome/browser/ui/zan/zan_download_flight_widget.h"
 #include "chrome/browser/ui/browser_command_controller.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
+#include "chrome/browser/ui/zan/zan_download_thumbnailer.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
 #include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
@@ -1047,6 +1048,9 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   }
   if (download_observer_) {
     download_observer_->Reset();
+  }
+  if (download_thumbnailer_) {
+    download_thumbnailer_->Reset();
   }
   if (boost_manager_) {
     boost_manager_->Reset();
@@ -9315,13 +9319,29 @@ void ZanInvarSidebar::SyncDownloadObserver() {
         base::BindRepeating(&ZanInvarSidebar::OnDownloadStarted,
                             weak_factory_.GetWeakPtr()));
   }
+  if (!download_thumbnailer_) {
+    download_thumbnailer_ = std::make_unique<ZanDownloadThumbnailer>(
+        base::BindRepeating(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                            weak_factory_.GetWeakPtr()));
+  }
   BrowserWindowInterface* active_browser = GetActiveBrowser();
   download_observer_->SetProfile(active_browser ? active_browser->GetProfile()
                                                 : nullptr);
+  if (surface_id_ <= 0) {
+    std::vector<ZanDownloadItemView> dl_items;
+    (void)download_observer_->BuildSnapshotDict(&dl_items);
+    download_thumbnailer_->Sync(GetFaviconScopeKey(), window_id_, dl_items);
+  }
 }
 
 void ZanInvarSidebar::OnDownloadsChanged() {
-  if (surface_id_ > 0) PushSnapshot();
+  if (surface_id_ > 0) {
+    PushSnapshot();
+  } else if (download_observer_ && download_thumbnailer_) {
+    std::vector<ZanDownloadItemView> dl_items;
+    (void)download_observer_->BuildSnapshotDict(&dl_items);
+    download_thumbnailer_->Sync(GetFaviconScopeKey(), window_id_, dl_items);
+  }
 }
 
 void ZanInvarSidebar::SyncBoostManager() {
@@ -12248,7 +12268,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
 #endif
   }
   if (download_observer_) {
-    snap.Set("downloads", download_observer_->BuildSnapshotDict());
+    std::vector<ZanDownloadItemView> dl_items;
+    snap.Set("downloads",
+             download_observer_->BuildSnapshotDict(
+                 download_thumbnailer_ ? &dl_items : nullptr));
+    if (download_thumbnailer_) {
+      download_thumbnailer_->Sync(GetFaviconScopeKey(), window_id_, dl_items);
+    }
   } else {
     base::DictValue dl;
     dl.Set("activeCount", 0); dl.Set("aggregatePercent", -1); dl.Set("items", base::ListValue());
@@ -12307,6 +12333,9 @@ void ZanInvarSidebar::DetachSurface() {
   }
   if (download_observer_) {
     download_observer_->Reset();
+  }
+  if (download_thumbnailer_) {
+    download_thumbnailer_->Reset();
   }
   if (boost_manager_) {
     boost_manager_->Reset();
