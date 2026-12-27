@@ -12,6 +12,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+#include "chrome/browser/ui/zan/zan_import_sources_policy.h"
 
 namespace zan {
 
@@ -55,8 +56,8 @@ LocalStorageScanSummary ProbeSafariLocalStorage(const base::FilePath& root);
 // Blocking: reads first-party http(s) localStorage from Safari's `WebsiteData/Default/<top>/<opening>/LocalStorage`.
 std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadSafariLocalStorage(const base::FilePath& root);
 
-// Opens macOS System Settings -> Privacy & Security -> Full Disk Access (no-op returning false off macOS).
-bool OpenSafariFullDiskAccessSettings();
+// Opens macOS System Settings -> Privacy & Security -> Files & Folders or Full Disk Access (no-op off macOS).
+bool OpenBrowserAccessSettings(arc::BrowserAccessPane pane);
 
 }  // namespace zan
 

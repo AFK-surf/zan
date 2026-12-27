@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "base/containers/span.h"
 #include "base/files/file.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
@@ -51,13 +50,17 @@ base::FilePath ResolveProfileEntryPath(const base::FilePath& root, const arc::Fi
   return base::DirectoryExists(target) ? target : base::FilePath();
 }
 
-std::vector<arc::FirefoxProfile> ReadProfilesIni(const base::FilePath& root) {
+std::vector<arc::FirefoxProfile> ReadProfilesIni(const base::FilePath& root, OpenDbStatus* status = nullptr) {
   if (root.empty() || base::IsLink(root)) return {};
   const base::FilePath ini = root.Append(FILE_PATH_LITERAL("profiles.ini"));
   if (base::IsLink(ini)) return {};
-  std::string text;
-  if (!base::ReadFileToStringWithMaxSize(ini, &text, arc::kMaxProfilesIniBytes)) return {};
-  return arc::ParseFirefoxProfilesIni(text);
+  decltype(ScanReads::profile_lists) own;
+  ScanReads* reads = ScanReads::Current();
+  const auto [it, unread] = (reads ? reads->profile_lists : own).try_emplace(ini);
+  auto& [st, text] = it->second;
+  if (unread) st = ReadFileBytesExact(ini, arc::kMaxProfilesIniBytes, text);
+  if (status) *status = st;
+  return st == OpenDbStatus::kOk ? arc::ParseFirefoxProfilesIni(text) : std::vector<arc::FirefoxProfile>();
 }
 
 bool FirefoxProfileHasData(const base::FilePath& dir) {
@@ -91,6 +94,7 @@ arc::CookieDbStatus MapCookieOpenStatus(OpenDbStatus st, bool unsupported_versio
       return arc::CookieDbStatus::kMissing;
     case OpenDbStatus::kPermissionDenied:
       return arc::CookieDbStatus::kPermissionDenied;
+    case OpenDbStatus::kLocked:
     case OpenDbStatus::kError:
       return arc::CookieDbStatus::kReadFailed;
   }
@@ -165,6 +169,7 @@ arc::FirefoxPlacesStatus MapOpenStatus(OpenDbStatus st, bool unsupported_version
       return arc::FirefoxPlacesStatus::kMissing;
     case OpenDbStatus::kPermissionDenied:
       return arc::FirefoxPlacesStatus::kPermissionDenied;
+    case OpenDbStatus::kLocked:
     case OpenDbStatus::kError:
       return arc::FirefoxPlacesStatus::kReadFailed;
   }
@@ -186,13 +191,22 @@ bool CheckPlacesSchema(sql::Database& db, bool& unsupported_version) {
 
 std::vector<arc::SourceProfile> ExistingFirefoxProfiles(const base::FilePath& root) {
   std::vector<arc::SourceProfile> out;
-  for (const arc::FirefoxProfile& p : ReadProfilesIni(root)) {
+  OpenDbStatus status = OpenDbStatus::kMissing;
+  const std::vector<arc::FirefoxProfile> profiles = ReadProfilesIni(root, &status);
+  if (arc::IsRefused(status)) return {arc::SourceProfile{"", "Default"}};
+  for (const arc::FirefoxProfile& p : profiles) {
     const base::FilePath dir = ResolveProfileEntryPath(root, p);
     if (FirefoxProfileHasData(dir)) {
       out.push_back(arc::SourceProfile{p.id, p.name});
     }
   }
   return out;
+}
+
+OpenDbStatus FirefoxProfileListStatus(const base::FilePath& root) {
+  OpenDbStatus status = OpenDbStatus::kMissing;
+  ReadProfilesIni(root, &status);
+  return status;
 }
 
 base::FilePath ResolveFirefoxProfileDir(const base::FilePath& root, std::string_view profile_id) {
@@ -558,19 +572,10 @@ std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadFirefoxLocalStorage(cons
 
 namespace {
 
-OpenDbStatus ProbeFirefoxJsonFile(const base::FilePath& path, size_t max_bytes) {
-  if (base::IsLink(path) || base::IsLink(path.DirName())) return OpenDbStatus::kError;
-  base::File f(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  if (!f.IsValid()) {
-    if (f.error_details() == base::File::FILE_ERROR_NOT_FOUND) return OpenDbStatus::kMissing;
-    if (f.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) return OpenDbStatus::kPermissionDenied;
-    return OpenDbStatus::kError;
-  }
-  base::File::Info info;
-  if (!f.GetInfo(&info) || info.is_directory || info.size < 0 || static_cast<size_t>(info.size) > max_bytes) {
-    return OpenDbStatus::kError;
-  }
-  return OpenDbStatus::kOk;
+JsonReadResult ReadFirefoxJson(const base::FilePath& path) {
+  static_assert(arc::kMaxFirefoxLoginsJsonBytes == arc::kMaxSourceBytes);
+  if (base::IsLink(path) || base::IsLink(path.DirName())) return {std::nullopt, OpenDbStatus::kError};
+  return ReadArcJsonWithStatus(path);
 }
 
 }  // namespace
@@ -579,11 +584,9 @@ FirefoxPasswordsScan CountFirefoxPasswords(const base::FilePath& root, std::stri
   const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
   if (dir.empty()) return {};
   const base::FilePath logins_path = dir.Append(FILE_PATH_LITERAL("logins.json"));
-  const OpenDbStatus st = ProbeFirefoxJsonFile(logins_path, arc::kMaxFirefoxLoginsJsonBytes);
+  const auto [json, st] = ReadFirefoxJson(logins_path);
   if (st == OpenDbStatus::kMissing) return {};
   if (st == OpenDbStatus::kPermissionDenied) return {0, false, "passwords_permission_denied"};
-  if (st != OpenDbStatus::kOk) return {0, false, "passwords_read_failed"};
-  const std::optional<arc::Json> json = ReadArcJson(logins_path);
   if (!json) return {0, false, "passwords_read_failed"};
   const arc::FirefoxLoginsParsed parsed = arc::ParseFirefoxLoginsJson(*json);
   if (!parsed.ok) return {0, false, "passwords_read_failed"};
@@ -597,17 +600,12 @@ std::unique_ptr<ZanArcImport::Logins> ReadFirefoxLogins(const base::FilePath& ro
   if (dir.empty()) return read;
 
   const base::FilePath logins_path = dir.Append(FILE_PATH_LITERAL("logins.json"));
-  const OpenDbStatus json_st = ProbeFirefoxJsonFile(logins_path, arc::kMaxFirefoxLoginsJsonBytes);
+  const auto [json, json_st] = ReadFirefoxJson(logins_path);
   if (json_st == OpenDbStatus::kMissing) return read;
   if (json_st == OpenDbStatus::kPermissionDenied) {
     read->key = arc::KeyStatus::kPermissionDenied;
     return read;
   }
-  if (json_st != OpenDbStatus::kOk) {
-    read->complete = false;
-    return read;
-  }
-  const std::optional<arc::Json> json = ReadArcJson(logins_path);
   if (!json) {
     read->complete = false;
     return read;
@@ -743,14 +741,14 @@ ZenWorkspacesRead ReadZenWorkspaces(const base::FilePath& root,
     return result;
   }
 
-  base::File file(session_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
-  if (!file.IsValid()) {
-    const base::File::Error err = file.error_details();
-    if (err == base::File::FILE_ERROR_ACCESS_DENIED) {
+  std::string compressed;
+  if (const OpenDbStatus st = ReadFileBytesExact(session_path, arc::kMaxZenSessionCompressedBytes, compressed);
+      st != OpenDbStatus::kOk) {
+    if (st == OpenDbStatus::kPermissionDenied) {
       result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kPermissionDenied));
       return result;
     }
-    if (err == base::File::FILE_ERROR_NOT_FOUND) {
+    if (st == OpenDbStatus::kMissing) {
       // Detect older Zen formats (`zen-workspaces.json` or `places.sqlite` `zen_workspaces`/`zen_pins` tables)
       // and report honestly as unrecognized format rather than silently returning 0.
       const base::FilePath legacy_json = dir.Append(FILE_PATH_LITERAL("zen-workspaces.json"));
@@ -771,18 +769,6 @@ ZenWorkspacesRead ReadZenWorkspaces(const base::FilePath& root,
       }
       return result;
     }
-    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kReadFailed));
-    return result;
-  }
-
-  base::File::Info info;
-  if (!file.GetInfo(&info) || info.is_directory || info.size < 0 ||
-      static_cast<size_t>(info.size) > arc::kMaxZenSessionCompressedBytes) {
-    result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kReadFailed));
-    return result;
-  }
-  std::string compressed(static_cast<size_t>(info.size), '\0');
-  if (info.size > 0 && !file.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(compressed))) {
     result.error = std::string(arc::ZenSessionsErrorCode(arc::ZenSessionsStatus::kReadFailed));
     return result;
   }
