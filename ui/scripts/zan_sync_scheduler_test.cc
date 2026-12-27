@@ -214,15 +214,34 @@ void TestBackoffOfflineReauthAndEpochGuard() {
     Check(!zan::ShouldShowRecoveryBanner(true, "error",
                                          off.consecutive_failures()),
           "offline failure keeps recovery banner hidden");
-    // Repeated offline failures while online never count up.
+    // Repeated offline failures while online back off 30s -> 2m -> 10m via
+    // independent counter while keeping consecutive_failures == 0.
     Check(off.OnSyncFailure(off.OnSyncStarted(), 32000, false, true),
-          "repeated offline failure accepted");
+          "2nd offline failure accepted");
     Check(off.consecutive_failures() == 0 && off.is_online() &&
-              off.NextDueMs(32000) == 62000,
-          "repeated offline failures stay uncounted and retry at +30s");
+              off.NextDueMs(32000) == 152000,
+          "2nd offline failure stays uncounted and backs off 2m");
+    Check(off.OnSyncFailure(off.OnSyncStarted(), 152000, false, true),
+          "3rd offline failure accepted");
+    Check(off.consecutive_failures() == 0 && off.is_online() &&
+              off.NextDueMs(152000) == 752000,
+          "3rd offline failure stays uncounted and caps at 10m");
   }
 
-  // P2-2: Stale/late callback from Session A cannot clear Session B's state.
+  // P2-2: Stale/late callback from Session A cannot clear Session B's state,
+  // and re-activating while in-flight preserves in-flight dirty edits.
+  {
+    zan::SyncScheduler ep_sched;
+    ep_sched.OnSessionActivated(1000, /*schedule_startup_pull=*/false);
+    ep_sched.MarkDirty(zan::SyncDirtyKind::kStructural, 1000);
+    const uint64_t react_ep = ep_sched.OnSyncStarted();
+    Check(react_ep > 0, "started before re-activation");
+    ep_sched.OnSessionActivated(2000, /*schedule_startup_pull=*/true);
+    Check(ep_sched.HasDirty(),
+          "OnSessionActivated while in-flight restores in_flight_dirty_");
+    Check(!ep_sched.OnSyncSuccess(react_ep, 2500),
+          "stale pre-reactivation epoch rejected");
+  }
   {
     zan::SyncScheduler ep_sched;
     ep_sched.OnSessionActivated(1000, /*schedule_startup_pull=*/false);
@@ -253,8 +272,12 @@ void TestBackoffOfflineReauthAndEpochGuard() {
     const int64_t rolled_back_now = 10000000 - 3600000;
     const auto clamped = clk.NextDueMs(rolled_back_now);
     Check(clamped.has_value() &&
-              *clamped <= rolled_back_now + zan::kSyncBackoffMaxMs,
-          "backward clock jump clamps backoff within kSyncBackoffMaxMs");
+              *clamped == rolled_back_now + zan::kSyncBackoffMaxMs,
+          "backward clock jump statefully clamps backoff to now + max backoff");
+    // Advancing past the clamped deadline fires (does not slide forward).
+    Check(clk.PollDue(rolled_back_now + zan::kSyncBackoffMaxMs) ==
+              zan::SyncTriggerReason::kBackoffRetry,
+          "statefully clamped backoff fires once clock reaches clamped due");
     // Fresh session rollback: poll anchor clamps to rolled_back_now + 60s.
     zan::SyncScheduler clk2;
     clk2.OnSessionActivated(10000000, /*schedule_startup_pull=*/false);
@@ -263,6 +286,17 @@ void TestBackoffOfflineReauthAndEpochGuard() {
     Check(poll_clamped.has_value() &&
               *poll_clamped == rolled_back_now + zan::kSyncForegroundPollMs,
           "backward clock jump clamps poll deadline to now + 60s");
+    Check(clk2.PollDue(rolled_back_now + zan::kSyncForegroundPollMs) ==
+              zan::SyncTriggerReason::kForegroundPoll,
+          "statefully clamped poll fires after 60s without sliding");
+    // P2-4: Clock rollback triggers immediate stale pull on Other Devices open
+    // (rolled_back detected before InBackoffCooldown rewrites last_success_ms_).
+    zan::SyncScheduler clk3;
+    clk3.OnSessionActivated(10000000, /*schedule_startup_pull=*/false);
+    Check(clk3.OnSyncSuccess(clk3.OnSyncStarted(), 10000000), "sync at t=10M");
+    Check(clk3.OnOtherDevicesOpened(rolled_back_now) ==
+              zan::SyncTriggerReason::kOtherDevicesOpened,
+          "backward clock jump triggers immediate stale pull on Other Devices");
   }
 
   // Re-login resets failures & resumes.

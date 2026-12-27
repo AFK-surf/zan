@@ -1,0 +1,169 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_SYNC_COORDINATOR_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_SYNC_COORDINATOR_H_
+
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "base/callback_list.h"
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
+#include "base/supports_user_data.h"
+#include "base/timer/timer.h"
+#include "base/values.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/zan/zan_sync_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_scheduler.h"
+#include "net/base/network_change_notifier.h"
+#include "services/network/public/cpp/network_connection_tracker.h"
+
+namespace zan {
+
+// Process-wide per-Original-Profile coordinator for Zan optional Google Drive
+// sync (PDR-012). Owns the single SyncScheduler, timer, in-flight mutex,
+// confirmed-persisted `prefs_` + serial FIFO write queue, cached status and
+// otherDevices, ZanSharedStore dirty listener, and NetworkConnectionTracker
+// observer.
+class ZanSyncCoordinator
+    : public base::SupportsUserData::Data,
+      public ProfileObserver,
+      public network::NetworkConnectionTracker::NetworkConnectionObserver {
+ public:
+  using RpcCallback =
+      base::OnceCallback<void(bool ok, const base::Value& result)>;
+
+  // Returns the per-Original-Profile coordinator, or nullptr for OTR / Guest /
+  // System profiles or profiles already shutting down.
+  static ZanSyncCoordinator* ForProfile(Profile* profile);
+
+  explicit ZanSyncCoordinator(Profile* profile);
+  ZanSyncCoordinator(const ZanSyncCoordinator&) = delete;
+  ZanSyncCoordinator& operator=(const ZanSyncCoordinator&) = delete;
+  ~ZanSyncCoordinator() override;
+
+  base::CallbackListSubscription RegisterChangeCallback(
+      base::RepeatingClosure callback);
+
+  // Hydrates `prefs_` ONCE on the first readable (`"ok"` or `"not_found"`)
+  // `ZanSharedStore` load; subsequent store reads are ignored so coordinator
+  // maintains sole ownership of `prefs_`.
+  void OnProfileStoreDictLoaded(const base::DictValue* profile_dict,
+                                bool readable);
+
+  base::DictValue StatusToDict() const;
+  base::ListValue OtherDevicesList() const;
+
+  void SetFeatureEnabled(bool enabled, RpcCallback callback);
+  void SetScope(std::string_view scope, bool enabled, RpcCallback callback);
+
+  void OnBrowseTabChanged();
+  void OnOtherDevicesOpened();
+
+  void RunRpc(std::string subcommand,
+              bool confirm,
+              std::string expected_email,
+              RpcCallback callback);
+
+  // ProfileObserver:
+  void OnProfileWillBeDestroyed(Profile* profile) override;
+
+  // network::NetworkConnectionTracker::NetworkConnectionObserver:
+  void OnConnectionChanged(
+      net::NetworkChangeNotifier::ConnectionType type) override;
+
+ private:
+  struct SyncRunResult {
+    SyncRunResult();
+    SyncRunResult(SyncRunResult&&);
+    SyncRunResult& operator=(SyncRunResult&&);
+    ~SyncRunResult();
+    SyncStatusInfo status;
+    SyncInboxInfo inbox;
+  };
+
+  struct PendingPrefWrite {
+    PendingPrefWrite();
+    PendingPrefWrite(PendingPrefWrite&&);
+    PendingPrefWrite& operator=(PendingPrefWrite&&);
+    ~PendingPrefWrite();
+    std::optional<uint64_t> expected_session_gen;
+    base::OnceCallback<void(SyncPrefs&)> mutate;
+    base::OnceCallback<void(bool ok, std::string error)> done;
+  };
+
+  SyncPrefs EffectivePrefs() const;
+  bool IsFeatureActive() const;
+  void EnqueuePrefWrite(
+      base::OnceCallback<void(SyncPrefs&)> mutate,
+      base::OnceCallback<void(bool ok, std::string error)> done = {},
+      std::optional<uint64_t> expected_session_gen = std::nullopt);
+  void PumpPrefWriteQueue();
+  void OnPrefWriteDone(SyncPrefs candidate,
+                       std::optional<uint64_t> expected_session_gen,
+                       bool ok,
+                       uint64_t version,
+                       std::string error,
+                       base::DictValue applied_patch);
+
+  void RefreshLocalStateAsync();
+  void OnLocalStateLoaded(uint64_t seq, SyncRunResult result);
+  void ArmTimer();
+  void OnTimerFired();
+  void StartOperation(std::string subcommand,
+                      bool confirm,
+                      std::string expected_email,
+                      RpcCallback callback);
+  void OnOperationFinished(uint64_t op_gen,
+                           uint64_t sync_epoch,
+                           std::string subcommand,
+                           SyncRunResult result);
+  void FinishOperation(bool ok,
+                       std::optional<base::Value> payload = std::nullopt);
+  void OnSharedStoreChanged(uintptr_t origin_id,
+                            const base::DictValue& payload);
+  void FlushOnShutdownIfDirty();
+  void NotifyChanged();
+
+  raw_ptr<Profile> profile_;
+  const std::string profile_id_;
+  bool shutting_down_ = false;
+  bool prefs_loaded_ = false;
+  bool local_state_loaded_ = false;
+  bool offline_ = false;
+  bool in_flight_ = false;
+  bool active_op_is_logout_ = false;
+  bool pref_write_in_flight_ = false;
+  bool runtime_feature_halted_ = false;
+  bool runtime_enabled_halted_ = false;
+  uint64_t local_read_seq_ = 0;
+  uint64_t feature_intent_seq_ = 0;
+  uint64_t session_gen_ = 0;
+
+  RpcCallback active_op_cb_;
+  base::OnceCallback<void(bool ok, std::string error)> active_pref_write_done_;
+  SyncPrefs prefs_;  // Confirmed-persisted prefs only.
+  std::deque<PendingPrefWrite> pref_write_queue_;
+  SyncStatusInfo status_;
+  std::vector<OtherDeviceInfo> other_devices_;
+  SyncScheduler scheduler_;
+  base::OneShotTimer timer_;
+
+  base::RepeatingClosureList change_callbacks_;
+  base::CallbackListSubscription shared_store_subscription_;
+  base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
+  base::ScopedObservation<
+      network::NetworkConnectionTracker,
+      network::NetworkConnectionTracker::NetworkConnectionObserver>
+      network_observation_{this};
+  base::WeakPtrFactory<ZanSyncCoordinator> weak_factory_{this};
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_COORDINATOR_H_

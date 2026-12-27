@@ -97,13 +97,11 @@ class SyncScheduler {
     ++next_epoch_;
     last_success_ms_ = 0;
     last_poll_anchor_ms_ = now_ms;
-    in_flight_dirty_.reset();
-    in_flight_dirty_due_ms_.reset();
-    dirty_while_in_flight_.reset();
-    dirty_while_in_flight_due_ms_.reset();
+    RestoreAllInFlightDirty();
     immediate_reason_.reset();
     immediate_due_ms_.reset();
     consecutive_failures_ = 0;
+    offline_retry_failures_ = 0;
     backoff_until_ms_.reset();
     if (schedule_startup_pull) {
       immediate_reason_ = SyncTriggerReason::kStartupPull;
@@ -128,6 +126,7 @@ class SyncScheduler {
     immediate_reason_.reset();
     immediate_due_ms_.reset();
     consecutive_failures_ = 0;
+    offline_retry_failures_ = 0;
     backoff_until_ms_.reset();
   }
 
@@ -187,6 +186,7 @@ class SyncScheduler {
       immediate_due_ms_.reset();
       return std::nullopt;
     }
+    offline_retry_failures_ = 0;
     return MaybeScheduleStalePull(SyncTriggerReason::kNetworkReconnect,
                                   kSyncPullForegroundStaleMs, now_ms);
   }
@@ -239,6 +239,7 @@ class SyncScheduler {
       return false;
     }
     consecutive_failures_ = 0;
+    offline_retry_failures_ = 0;
     backoff_until_ms_.reset();
     last_success_ms_ = now_ms;
     last_poll_anchor_ms_ = now_ms;
@@ -274,10 +275,13 @@ class SyncScheduler {
     RestoreAllInFlightDirty();
     if (offline || !online_) {
       if (online_) {
-        backoff_until_ms_ = ClampAdd(now_ms, kSyncBackoffStep1Ms);
+        ++offline_retry_failures_;
+        backoff_until_ms_ =
+            ClampAdd(now_ms, SyncBackoffDelayMs(offline_retry_failures_));
       }
       return true;
     }
+    offline_retry_failures_ = 0;
     ++consecutive_failures_;
     backoff_until_ms_ =
         ClampAdd(now_ms, SyncBackoffDelayMs(consecutive_failures_));
@@ -297,15 +301,13 @@ class SyncScheduler {
     RestoreAllInFlightDirty();
   }
 
-  std::optional<SyncDueEntry> NextDueEntry(int64_t now_ms) const {
+  std::optional<SyncDueEntry> NextDueEntry(int64_t now_ms) {
     if (!CanSchedule() || in_flight_) return std::nullopt;
+    NormalizeClockRollback(now_ms);
     if (backoff_until_ms_.has_value()) {
-      const int64_t max_b = ClampAdd(now_ms, kSyncBackoffMaxMs);
-      const int64_t b = *backoff_until_ms_ > max_b ? max_b : *backoff_until_ms_;
+      const int64_t b = *backoff_until_ms_;
       if (immediate_reason_.has_value() && immediate_due_ms_.has_value()) {
-        const int64_t max_imm = ClampAdd(now_ms, kSyncStartupPullDelayMs);
-        const int64_t t =
-            *immediate_due_ms_ > max_imm ? max_imm : *immediate_due_ms_;
+        const int64_t t = *immediate_due_ms_;
         return SyncDueEntry{t > b ? t : b, *immediate_reason_};
       }
       return SyncDueEntry{b, SyncTriggerReason::kBackoffRetry};
@@ -319,28 +321,19 @@ class SyncScheduler {
     };
 
     if (immediate_reason_.has_value() && immediate_due_ms_.has_value()) {
-      const int64_t max_imm = ClampAdd(now_ms, kSyncStartupPullDelayMs);
-      const int64_t t =
-          *immediate_due_ms_ > max_imm ? max_imm : *immediate_due_ms_;
-      consider(t, *immediate_reason_);
+      consider(*immediate_due_ms_, *immediate_reason_);
     }
     if (dirty_kind_.has_value() && dirty_due_ms_.has_value()) {
-      const int64_t max_dirty = ClampAdd(now_ms, DebounceFor(*dirty_kind_));
-      const int64_t t =
-          *dirty_due_ms_ > max_dirty ? max_dirty : *dirty_due_ms_;
       const SyncTriggerReason r =
           (*dirty_kind_ == SyncDirtyKind::kStructural)
               ? SyncTriggerReason::kStructuralDebounce
               : SyncTriggerReason::kBrowseDebounce;
-      consider(t, r);
+      consider(*dirty_due_ms_, r);
     }
 
-    const int64_t eff_success =
-        last_success_ms_ > now_ms ? now_ms : last_success_ms_;
-    const int64_t eff_anchor_raw =
-        last_poll_anchor_ms_ > now_ms ? now_ms : last_poll_anchor_ms_;
     const int64_t anchor =
-        eff_success > eff_anchor_raw ? eff_success : eff_anchor_raw;
+        last_success_ms_ > last_poll_anchor_ms_ ? last_success_ms_
+                                                : last_poll_anchor_ms_;
     const bool idle_background =
         !foreground_ && background_since_ms_.has_value() &&
         now_ms >= *background_since_ms_ &&
@@ -355,13 +348,13 @@ class SyncScheduler {
     return best;
   }
 
-  std::optional<int64_t> NextDueMs(int64_t now_ms) const {
+  std::optional<int64_t> NextDueMs(int64_t now_ms) {
     const auto entry = NextDueEntry(now_ms);
     return entry.has_value() ? std::optional<int64_t>(entry->due_ms)
                              : std::nullopt;
   }
 
-  std::optional<SyncTriggerReason> PollDue(int64_t now_ms) const {
+  std::optional<SyncTriggerReason> PollDue(int64_t now_ms) {
     const auto entry = NextDueEntry(now_ms);
     if (entry.has_value() && now_ms >= entry->due_ms) return entry->reason;
     return std::nullopt;
@@ -396,22 +389,44 @@ class SyncScheduler {
     return signed_in_ && !paused_reauth_ && online_ && !suspended_;
   }
 
-  bool InBackoffCooldown(int64_t now_ms) const {
-    if (!backoff_until_ms_.has_value()) return false;
-    const int64_t max_b = ClampAdd(now_ms, kSyncBackoffMaxMs);
-    const int64_t eff_b =
-        *backoff_until_ms_ > max_b ? max_b : *backoff_until_ms_;
-    return now_ms < eff_b;
+  // Statefully rewrites stored anchors and deadlines if the wall clock jumped
+  // backward, so subsequent ticks advance toward a fixed clamped deadline
+  // instead of sliding forward forever.
+  void NormalizeClockRollback(int64_t now_ms) {
+    if (last_success_ms_ > now_ms) last_success_ms_ = now_ms;
+    if (last_poll_anchor_ms_ > now_ms) last_poll_anchor_ms_ = now_ms;
+    if (background_since_ms_.has_value() && *background_since_ms_ > now_ms) {
+      background_since_ms_ = now_ms;
+    }
+    if (backoff_until_ms_.has_value()) {
+      const int64_t max_b = ClampAdd(now_ms, kSyncBackoffMaxMs);
+      if (*backoff_until_ms_ > max_b) backoff_until_ms_ = max_b;
+    }
+    if (dirty_kind_.has_value() && dirty_due_ms_.has_value()) {
+      const int64_t max_d = ClampAdd(now_ms, DebounceFor(*dirty_kind_));
+      if (*dirty_due_ms_ > max_d) dirty_due_ms_ = max_d;
+    }
+    if (immediate_due_ms_.has_value()) {
+      const int64_t max_imm = ClampAdd(now_ms, kSyncStartupPullDelayMs);
+      if (*immediate_due_ms_ > max_imm) immediate_due_ms_ = max_imm;
+    }
+  }
+
+  bool InBackoffCooldown(int64_t now_ms) {
+    NormalizeClockRollback(now_ms);
+    return backoff_until_ms_.has_value() && now_ms < *backoff_until_ms_;
   }
 
   std::optional<SyncTriggerReason> MaybeScheduleStalePull(
       SyncTriggerReason reason,
       int64_t stale_threshold_ms,
       int64_t now_ms) {
+    // Capture clock-rollback condition BEFORE InBackoffCooldown normalizes
+    // `last_success_ms_` down to `now_ms`.
+    const bool rolled_back = last_success_ms_ > 0 && now_ms < last_success_ms_;
     if (!CanSchedule() || in_flight_ || InBackoffCooldown(now_ms)) {
       return std::nullopt;
     }
-    const bool rolled_back = last_success_ms_ > 0 && now_ms < last_success_ms_;
     if (last_success_ms_ == 0 || rolled_back ||
         now_ms - last_success_ms_ > stale_threshold_ms) {
       immediate_reason_ = reason;
@@ -464,6 +479,7 @@ class SyncScheduler {
   std::optional<SyncTriggerReason> immediate_reason_;
   std::optional<int64_t> immediate_due_ms_;
   int consecutive_failures_ = 0;
+  int offline_retry_failures_ = 0;
   std::optional<int64_t> backoff_until_ms_;
 };
 

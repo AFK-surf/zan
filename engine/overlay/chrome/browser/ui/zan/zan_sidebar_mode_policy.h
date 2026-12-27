@@ -124,7 +124,7 @@ inline constexpr std::string_view kLibrarySectionDownloads = "downloads";
 
 constexpr bool IsLibrarySectionName(std::string_view name) {
   return name == kLibrarySectionDownloads || name == "spaces" ||
-         name == "boosts" || name == "archive";
+         name == "boosts" || name == "archive" || name == "devices";
 }
 
 constexpr std::string_view LibrarySectionOrDefault(std::string_view name) {
