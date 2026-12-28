@@ -4,11 +4,14 @@
 # Usage:
 #   bash mobile/scripts/build-mobile-hosts.sh --check-only
 #   bash mobile/scripts/build-mobile-hosts.sh --ios-sim [--out-dir <dir>]
+#   bash mobile/scripts/build-mobile-hosts.sh --ios-device --unsigned [--out-dir <dir>]
+#   bash mobile/scripts/build-mobile-hosts.sh --ios-device --profile <path.mobileprovision> [--install] [--device <udid>] [--sign-identity <id>] [--bundle-id <id>] [--team-id <id>] [--out-dir <dir>]
 #   bash mobile/scripts/build-mobile-hosts.sh --android-apk [--out-dir <dir>]
 #   bash mobile/scripts/build-mobile-hosts.sh --ios-sim --android-apk [--out-dir <dir>]
 #
-# Output bundles produced by --ios-sim (ad-hoc signed simulator .app) and
-# --android-apk (Gradle assembleDebug .apk) are strictly unsigned/debug
+# Output bundles produced by --ios-sim (ad-hoc signed simulator .app),
+# --ios-device (unsigned verification or local development-signed .app), and
+# --android-apk (Gradle assembleDebug .apk) are strictly local/debug
 # verification artifacts and must never be treated as App Store / Play release builds.
 set -euo pipefail
 
@@ -21,7 +24,17 @@ OUT_DIR="${ZAN_MOBILE_OUT_DIR:-$REPO_ROOT/out/mobile-hosts}"
 
 DO_CHECK=0
 DO_IOS_SIM=0
+DO_IOS_DEVICE=0
 DO_ANDROID_APK=0
+IOS_UNSIGNED=0
+IOS_INSTALL=0
+IOS_DEVICE_ID=""
+IOS_DEVICE_EXPLICIT=0
+IOS_SIGN_IDENTITY=""
+IOS_PROFILE=""
+IOS_BUNDLE_ID="${ZAN_IOS_BUNDLE_ID:-}"
+IOS_BUNDLE_ID_EXPLICIT=0
+IOS_TEAM_ID=""
 TMP_ROOT=""
 TMP_INVAR=""
 
@@ -333,14 +346,469 @@ test_prepare_host_entry_dir_fail_closed() {
 
 usage() {
   cat <<'EOF'
-Usage: build-mobile-hosts.sh [--check-only] [--ios-sim] [--android-apk] [--out-dir <dir>]
+Usage: build-mobile-hosts.sh [--check-only] [--ios-sim] [--ios-device ...] [--android-apk] [--out-dir <dir>]
 
 Options:
-  --check-only     Run fast static manifest/plist/gradle/pin validation only.
-  --ios-sim        Build unsigned (ad-hoc) iOS Simulator arm64 Zan.app bundle.
-  --android-apk    Build Android arm64-v8a debug APK via Gradle (assembleDebug).
-  --out-dir <dir>  Output directory (default: out/mobile-hosts; cannot be empty or /).
+  --check-only             Run fast static manifest/plist/gradle/pin validation and offline self-tests.
+  --ios-sim                Build unsigned (ad-hoc) iOS Simulator arm64 Zan.app bundle.
+  --ios-device             Build iOS physical-device arm64 (iphoneos SDK) Zan.app bundle.
+  --unsigned               With --ios-device: build unsigned Zan.app for compile verification only.
+  --profile <path>         With --ios-device: path to development .mobileprovision profile.
+  --sign-identity <id>     With --ios-device --profile: codesign identity name or SHA-1 (auto-matched by Team ID if omitted).
+  --bundle-id <id>         Override iOS CFBundleIdentifier (validated against --profile if provided).
+  --team-id <id>           Expected 10-character Apple Developer Team ID (validated against --profile).
+  --install                With --ios-device --profile: install signed Zan.app via xcrun devicectl.
+  --device <udid>          With --install: target physical iOS device UDID, CoreDevice ID, or name.
+  --android-apk            Build Android arm64-v8a debug APK via Gradle (assembleDebug).
+  --out-dir <dir>          Output directory (default: out/mobile-hosts; cannot be empty or /).
 EOF
+}
+
+validate_ios_bundle_id() {
+  local bid="$1"
+  if [[ ! "$bid" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+    echo "ERROR: invalid iOS bundle identifier '$bid' (expected reverse-DNS, e.g. surf.afk.zan)" >&2
+    return 1
+  fi
+}
+
+validate_ios_team_id() {
+  local tid="$1"
+  if [[ ! "$tid" =~ ^[A-Z0-9]{10}$ ]]; then
+    echo "ERROR: invalid Apple Developer Team ID '$tid' (expected 10 uppercase alphanumeric characters)" >&2
+    return 1
+  fi
+}
+
+validate_ios_device_flags() {
+  if [ "$DO_CHECK" -eq 1 ] && { [ "$DO_IOS_SIM" -eq 1 ] || [ "$DO_IOS_DEVICE" -eq 1 ] || [ "$DO_ANDROID_APK" -eq 1 ]; }; then
+    echo "ERROR: --check-only cannot be combined with --ios-sim, --ios-device, or --android-apk" >&2
+    exit 2
+  fi
+  if [ "$IOS_BUNDLE_ID_EXPLICIT" -eq 1 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_IOS_DEVICE" -eq 0 ]; then
+    echo "ERROR: --bundle-id requires --ios-sim or --ios-device" >&2
+    exit 2
+  fi
+  if [ -n "$IOS_BUNDLE_ID" ] && { [ "$DO_IOS_SIM" -eq 1 ] || [ "$DO_IOS_DEVICE" -eq 1 ] || [ "$IOS_BUNDLE_ID_EXPLICIT" -eq 1 ]; }; then
+    validate_ios_bundle_id "$IOS_BUNDLE_ID" || exit 2
+  fi
+  if [ -n "$IOS_TEAM_ID" ]; then
+    validate_ios_team_id "$IOS_TEAM_ID" || exit 2
+  fi
+  if [ "$DO_IOS_DEVICE" -eq 0 ]; then
+    if [ "$IOS_UNSIGNED" -eq 1 ] || [ "$IOS_INSTALL" -eq 1 ] || [ "$IOS_DEVICE_EXPLICIT" -eq 1 ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ -n "$IOS_PROFILE" ] || [ -n "$IOS_TEAM_ID" ]; then
+      echo "ERROR: --unsigned, --profile, --sign-identity, --team-id, --install, and --device require --ios-device" >&2
+      exit 2
+    fi
+    return 0
+  fi
+  if [ "$IOS_DEVICE_EXPLICIT" -eq 1 ]; then
+    if [ "$IOS_INSTALL" -eq 0 ]; then
+      echo "ERROR: --device requires --install" >&2
+      exit 2
+    fi
+    if [[ -z "${IOS_DEVICE_ID// /}" ]]; then
+      echo "ERROR: --device must be non-empty" >&2
+      exit 2
+    fi
+  fi
+  if [ "$IOS_UNSIGNED" -eq 1 ]; then
+    if [ -n "$IOS_PROFILE" ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ "$IOS_INSTALL" -eq 1 ]; then
+      echo "ERROR: --unsigned cannot be combined with --profile, --sign-identity, or --install" >&2
+      exit 2
+    fi
+  elif [ -z "$IOS_PROFILE" ]; then
+    cat >&2 <<'EOF'
+ERROR: --ios-device requires either --profile <path.mobileprovision> (for device signing/install) or --unsigned (for compile verification only).
+
+To obtain a local development provisioning profile in 1 step:
+  1. Open Xcode -> Settings -> Accounts -> select your Apple ID/Team -> Download Manual Profiles
+     (or build an empty iOS App target once with Automatically Manage Signing for your bundle ID).
+  2. Locate the .mobileprovision file under ~/Library/Developer/Xcode/UserData/Provisioning Profiles/
+     (or ~/Library/MobileDevice/Provisioning Profiles/) and re-run:
+       bash mobile/scripts/build-mobile-hosts.sh --ios-device --profile <path.mobileprovision> --install
+EOF
+    exit 2
+  fi
+}
+
+run_ios_device_py() {
+  python3 - "$@" <<'PY'
+from __future__ import annotations
+import datetime, fnmatch, hashlib, json, pathlib, plistlib, re, sys
+
+BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
+IDENTITY_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"\s*$')
+
+
+def extract_profile_cert_sha1s(profile: dict) -> set[str]:
+    certs = profile.get("DeveloperCertificates")
+    if not isinstance(certs, list) or not certs:
+        raise ValueError("provisioning profile is missing DeveloperCertificates")
+    sha1s = {hashlib.sha1(bytes(c)).hexdigest().upper() for c in certs if isinstance(c, (bytes, bytearray)) and c}
+    if not sha1s:
+        raise ValueError("provisioning profile DeveloperCertificates contains no valid certificate data")
+    return sha1s
+
+
+def parse_profile_dict(profile: dict, req_team: str, req_bundle_id: str, now_utc=None) -> tuple[str, str, dict]:
+    if not isinstance(profile, dict):
+        raise ValueError("provisioning profile payload is not a plist dictionary")
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    exp = profile.get("ExpirationDate")
+    if not isinstance(exp, datetime.datetime):
+        raise ValueError("provisioning profile is missing ExpirationDate")
+    exp_utc = exp if exp.tzinfo is not None else exp.replace(tzinfo=datetime.timezone.utc)
+    if exp_utc <= now:
+        raise ValueError(f"provisioning profile expired at {exp_utc.isoformat()}")
+    ent = profile.get("Entitlements")
+    if not isinstance(ent, dict):
+        raise ValueError("provisioning profile is missing Entitlements dictionary")
+    if ent.get("get-task-allow") is not True:
+        raise ValueError("provisioning profile must be a development profile (Entitlements.get-task-allow != true)")
+    prov_devices = [d.strip() for d in (profile.get("ProvisionedDevices") or []) if isinstance(d, str) and d.strip()]
+    if profile.get("ProvisionsAllDevices") is not True and not prov_devices:
+        raise ValueError("provisioning profile must list ProvisionedDevices or set ProvisionsAllDevices=true")
+    extract_profile_cert_sha1s(profile)
+    tids = profile.get("TeamIdentifier") or []
+    tid = tids[0].strip() if (isinstance(tids, list) and tids and isinstance(tids[0], str)) else ""
+    if not tid:
+        tid = str(ent.get("com.apple.developer.team-identifier", "")).strip()
+    if not TEAM_ID_RE.fullmatch(tid):
+        raise ValueError(f"provisioning profile has invalid or missing TeamIdentifier: {tid!r}")
+    if req_team and req_team != tid:
+        raise ValueError(f"--team-id ({req_team}) does not match profile TeamIdentifier ({tid})")
+    app_id = ent.get("application-identifier")
+    if not isinstance(app_id, str) or not app_id.startswith(tid + "."):
+        raise ValueError(f"profile Entitlements.application-identifier ({app_id!r}) does not start with '{tid}.'")
+    pat = app_id[len(tid) + 1 :]
+    if not pat:
+        raise ValueError("profile application-identifier has empty bundle suffix")
+    if req_bundle_id:
+        if not BUNDLE_ID_RE.fullmatch(req_bundle_id):
+            raise ValueError(f"invalid iOS bundle identifier: {req_bundle_id!r}")
+        if ("*" in pat and not fnmatch.fnmatchcase(req_bundle_id, pat)) or ("*" not in pat and req_bundle_id != pat):
+            raise ValueError(f"--bundle-id ({req_bundle_id}) does not match profile pattern ({pat})")
+        bid = req_bundle_id
+    elif "*" in pat:
+        if fnmatch.fnmatchcase("surf.afk.zan", pat):
+            bid = "surf.afk.zan"
+        else:
+            raise ValueError(f"wildcard profile ({pat}) does not match default 'surf.afk.zan'; pass --bundle-id")
+    else:
+        if not BUNDLE_ID_RE.fullmatch(pat):
+            raise ValueError(f"profile bundle ID is invalid: {pat!r}")
+        bid = pat
+    out_ent = {
+        "application-identifier": f"{tid}.{bid}",
+        "com.apple.developer.team-identifier": tid,
+        "get-task-allow": True,
+        "keychain-access-groups": [f"{tid}.{bid}"],
+    }
+    if isinstance(ent.get("com.apple.developer.web-browser"), bool):
+        out_ent["com.apple.developer.web-browser"] = ent["com.apple.developer.web-browser"]
+    return tid, bid, out_ent
+
+
+def match_signing_identity(find_identity_output: str, profile: dict, requested_id: str) -> str:
+    allowed = extract_profile_cert_sha1s(profile)
+    valid, seen = [], set()
+    for line in find_identity_output.splitlines():
+        if "(CSSMERR_" in line:
+            continue
+        m = IDENTITY_RE.match(line)
+        if m and m.group(1).upper() not in seen:
+            seen.add(m.group(1).upper())
+            valid.append((m.group(1).upper(), m.group(2)))
+    if requested_id:
+        req_u = requested_id.strip().upper()
+        req_s = requested_id.strip()
+        found = [(s, n) for s, n in valid if s == req_u or n == req_s]
+        if not found:
+            raise ValueError(f"--sign-identity {requested_id!r} not found among valid codesigning identities in keychain")
+        if len(found) > 1:
+            listing = "\n".join(f"  - {s}  {n}" for s, n in found)
+            raise ValueError(f"--sign-identity {requested_id!r} matches multiple identities; pass 40-char SHA-1:\n{listing}")
+        if found[0][0] not in allowed:
+            raise ValueError(f"--sign-identity {requested_id!r} ({found[0][0]}) is not in profile DeveloperCertificates")
+        return found[0][0]
+    matches = [(s, n) for s, n in valid if s in allowed]
+    if not matches:
+        raise ValueError(
+            "no valid keychain codesigning identity matches profile DeveloperCertificates; "
+            "install the matching Apple Development certificate or pass --sign-identity <SHA-1|name>"
+        )
+    if len(matches) > 1:
+        listing = "\n".join(f"  - {s}  {n}" for s, n in matches)
+        raise ValueError(f"multiple keychain identities match profile DeveloperCertificates; pass --sign-identity:\n{listing}")
+    return matches[0][0]
+
+
+def check_device_provisioned(profile: dict, target_udid: str) -> None:
+    if profile.get("ProvisionsAllDevices") is True:
+        return
+    prov = {d.strip().lower() for d in (profile.get("ProvisionedDevices") or []) if isinstance(d, str) and d.strip()}
+    if target_udid.strip().lower() not in prov:
+        raise ValueError(f"target device UDID {target_udid!r} is not listed in provisioning profile ProvisionedDevices")
+
+
+def _extract_device_info(dev: dict) -> dict:
+    props = dev.get("properties") if isinstance(dev.get("properties"), dict) else {}
+    hw = props.get("hardware") or dev.get("hardwareProperties") or {}
+    conn = props.get("connection") or dev.get("connectionProperties") or {}
+    state = props.get("state") or dev.get("deviceProperties") or {}
+    udid = str(hw.get("udid") or dev.get("identifier") or "").strip()
+    return {
+        "udid": udid,
+        "core_id": str(dev.get("identifier") or udid).strip(),
+        "name": str(state.get("name") or dev.get("name") or udid).strip(),
+        "model": str(hw.get("marketingName") or hw.get("productType") or "iOS Device").strip(),
+        "reality": str(hw.get("reality") or "").strip().lower(),
+        "platform": str(hw.get("platform") or "").strip().lower(),
+        "conn_state": str(conn.get("state") or conn.get("tunnelState") or "").strip().lower(),
+        "transport": str(conn.get("transportType") or "").strip().lower(),
+        "pairing": str(conn.get("pairingState") or "").strip().lower(),
+    }
+
+
+def _validate_explicit_device(dev: dict) -> tuple[str, str]:
+    if dev["pairing"] not in ("", "paired"):
+        raise ValueError(f"requested device {dev['name']} ({dev['udid']}) is not paired (pairingState={dev['pairing']})")
+    if dev["conn_state"] == "unavailable":
+        raise ValueError(f"requested device {dev['name']} ({dev['udid']}) is unavailable")
+    if dev["conn_state"] == "disconnected" and dev["transport"] != "wired":
+        raise ValueError(
+            f"requested device {dev['name']} ({dev['udid']}) is disconnected (transport={dev['transport'] or 'unknown'}); connect via USB"
+        )
+    return dev["udid"], dev["name"]
+
+
+def select_ios_device(devicectl_data: dict, requested: str) -> tuple[str, str]:
+    raw = (devicectl_data.get("result") or {}).get("devices") or []
+    phys = [i for i in (_extract_device_info(d) for d in raw if isinstance(d, dict)) if i["reality"] == "physical" and i["platform"] == "ios" and i["udid"]]
+    fmt_list = lambda xs: "\n".join(f"  - {d['name']} ({d['model']}, UDID={d['udid']}, state={d['conn_state'] or 'unknown'})" for d in xs)
+    if requested:
+        for i in phys:
+            if requested in (i["udid"], i["core_id"]):
+                return _validate_explicit_device(i)
+        by_name = [i for i in phys if i["name"].lower() == requested.lower()]
+        if len(by_name) == 1:
+            return _validate_explicit_device(by_name[0])
+        if len(by_name) > 1:
+            raise ValueError(f"multiple physical iOS devices named {requested!r}; pass --device <udid>:\n{fmt_list(by_name)}")
+        msg = f"requested device {requested!r} not found"
+        raise ValueError(f"{msg} among physical iOS devices:\n{fmt_list(phys)}" if phys else f"{msg} (no physical iOS devices detected)")
+    cands = [d for d in phys if d["conn_state"] in ("connected", "available") and d["pairing"] in ("", "paired")]
+    if not cands:
+        raise ValueError("no connected physical iOS device found via 'xcrun devicectl list devices'; connect via USB, unlock, trust Mac, enable Developer Mode")
+    if len(cands) > 1:
+        raise ValueError(f"multiple physical iOS devices connected; pass --device <udid>:\n{fmt_list(cands)}")
+    return cands[0]["udid"], cands[0]["name"]
+
+
+cmd = sys.argv[1]
+try:
+    if cmd == "parse-profile":
+        with pathlib.Path(sys.argv[2]).open("rb") as f:
+            prof = plistlib.load(f)
+        now_utc = datetime.datetime.fromisoformat(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else None
+        tid, bid, ent = parse_profile_dict(prof, sys.argv[3], sys.argv[4], now_utc)
+        with pathlib.Path(sys.argv[5]).open("wb") as f:
+            plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
+        print(f"{tid}\t{bid}")
+    elif cmd == "match-identity":
+        ids_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+        with pathlib.Path(sys.argv[3]).open("rb") as f:
+            prof = plistlib.load(f)
+        req_id = sys.argv[4] if len(sys.argv) > 4 else ""
+        print(match_signing_identity(ids_text, prof, req_id))
+    elif cmd == "select-device":
+        udid, name = select_ios_device(json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")), sys.argv[3] if len(sys.argv) > 3 else "")
+        print(f"{udid}\t{name}")
+    elif cmd == "check-device-provisioned":
+        with pathlib.Path(sys.argv[2]).open("rb") as f:
+            prof = plistlib.load(f)
+        check_device_provisioned(prof, sys.argv[3])
+    else:
+        raise SystemExit(f"ERROR: unknown ios-device command: {cmd}")
+except ValueError as exc:
+    raise SystemExit(f"ERROR: {exc}")
+PY
+}
+
+test_ios_device_shell_paths() {
+  ensure_tmp_root
+  local td="$TMP_ROOT/ios-dev-test"
+  rm -rf "$td"
+  mkdir -p "$td"
+  local fail_msg=""
+  python3 - "$td" <<'PY'
+import datetime, hashlib, json, pathlib, plistlib, sys
+td = pathlib.Path(sys.argv[1])
+cert_org = b"FAKE-DER-ORG-DEV-CERT-1"
+cert_other = b"FAKE-DER-OTHER-CERT-2"
+sha_org = hashlib.sha1(cert_org).hexdigest().upper()
+sha_other = hashlib.sha1(cert_other).hexdigest().upper()
+future = datetime.datetime(2027, 6, 1, tzinfo=datetime.timezone.utc)
+past = datetime.datetime(2025, 6, 1, tzinfo=datetime.timezone.utc)
+base = {
+    "TeamIdentifier": ["ABCDE12345"],
+    "ExpirationDate": future,
+    "DeveloperCertificates": [cert_org],
+    "ProvisionedDevices": ["00008110-0001"],
+    "Entitlements": {
+        "application-identifier": "ABCDE12345.surf.afk.*",
+        "com.apple.developer.team-identifier": "ABCDE12345",
+        "get-task-allow": True,
+        "keychain-access-groups": ["ABCDE12345.*"],
+        "com.apple.developer.web-browser": True,
+    },
+}
+def dump_p(name, obj):
+    with (td / name).open("wb") as f:
+        plistlib.dump(obj, f, fmt=plistlib.FMT_XML)
+dump_p("wild.plist", base)
+dump_p("expired.plist", {**base, "ExpirationDate": past})
+dump_p("no_exp.plist", {k: v for k, v in base.items() if k != "ExpirationDate"})
+dump_p("non_dev.plist", {**base, "Entitlements": {**base["Entitlements"], "get-task-allow": False}})
+dump_p("no_devs.plist", {k: v for k, v in base.items() if k != "ProvisionedDevices"})
+dump_p("all_devs.plist", {**{k: v for k, v in base.items() if k != "ProvisionedDevices"}, "ProvisionsAllDevices": True})
+(td / "ids.txt").write_text(
+    f'  1) {sha_org} "Apple Development: Member Name (MEMBERID12)"\n'
+    f'  2) {sha_other} "Apple Development: Other Cert (OTHERID999)"\n'
+    f'  3) {"3"*40} "Apple Development: Revoked (MEMBERID12)" (CSSMERR_TP_CERT_REVOKED)\n',
+    encoding="utf-8",
+)
+(td / "sha_org.txt").write_text(sha_org, encoding="utf-8")
+(td / "sha_other.txt").write_text(sha_other, encoding="utf-8")
+sim = {"identifier": "SIM-1", "properties": {"hardware": {"udid": "SIM-1", "reality": "simulated", "platform": "iOS"}, "connection": {"state": "connected", "pairingState": "paired"}, "state": {"name": "Sim"}}}
+p1 = {"identifier": "C-1", "properties": {"hardware": {"udid": "00008110-0001", "reality": "physical", "platform": "iOS", "marketingName": "iPhone"}, "connection": {"state": "connected", "pairingState": "paired"}, "state": {"name": "Dev iPhone"}}}
+p2 = {"identifier": "C-2", "hardwareProperties": {"udid": "00008110-0002", "reality": "physical", "platform": "iOS", "marketingName": "iPhone"}, "connectionProperties": {"tunnelState": "connected", "pairingState": "paired"}, "deviceProperties": {"name": "Dev iPhone"}}
+p_off = {"identifier": "C-3", "properties": {"hardware": {"udid": "00008110-0003", "reality": "physical", "platform": "iOS"}, "connection": {"state": "disconnected", "transportType": "localNetwork", "pairingState": "paired"}, "state": {"name": "Offline iPhone"}}}
+p_unav = {"identifier": "C-4", "properties": {"hardware": {"udid": "00008110-UNAV", "reality": "physical", "platform": "iOS"}, "connection": {"state": "unavailable", "transportType": "wired", "pairingState": "paired"}, "state": {"name": "Unavail iPhone"}}}
+p_unpr = {"identifier": "C-5", "properties": {"hardware": {"udid": "00008110-UNPR", "reality": "physical", "platform": "iOS"}, "connection": {"state": "connected", "transportType": "wired", "pairingState": "unpaired"}, "state": {"name": "Unpaired iPhone"}}}
+p_wire = {"identifier": "C-6", "properties": {"hardware": {"udid": "00008110-WIRE", "reality": "physical", "platform": "iOS"}, "connection": {"state": "disconnected", "transportType": "wired", "pairingState": "paired"}, "state": {"name": "Wired iPhone"}}}
+(td / "dev_one.json").write_text(json.dumps({"result": {"devices": [sim, p1, p_off]}}), encoding="utf-8")
+(td / "dev_dup.json").write_text(json.dumps({"result": {"devices": [p1, p2]}}), encoding="utf-8")
+(td / "dev_off.json").write_text(json.dumps({"result": {"devices": [sim, p_off, p_unav, p_unpr, p_wire]}}), encoding="utf-8")
+PY
+
+  local sha_org sha_other out
+  sha_org="$(cat "$td/sha_org.txt")"
+  sha_other="$(cat "$td/sha_other.txt")"
+
+  # Real shell path: parse-profile + verify concrete entitlements plist on disk
+  out="$(run_ios_device_py parse-profile "$td/wild.plist" "ABCDE12345" "surf.afk.zan.dev" "$td/ent.plist" "2026-06-01T00:00:00+00:00")"
+  [ "$out" = $'ABCDE12345\tsurf.afk.zan.dev' ] || fail_msg="unexpected parse-profile output: $out"
+  if [ -z "$fail_msg" ]; then
+    python3 - "$td/ent.plist" <<'PY' || fail_msg="concrete entitlements.plist check failed"
+import pathlib, plistlib, sys
+ent = plistlib.load(pathlib.Path(sys.argv[1]).open("rb"))
+assert ent == {
+    "application-identifier": "ABCDE12345.surf.afk.zan.dev",
+    "com.apple.developer.team-identifier": "ABCDE12345",
+    "get-task-allow": True,
+    "keychain-access-groups": ["ABCDE12345.surf.afk.zan.dev"],
+    "com.apple.developer.web-browser": True,
+}, ent
+PY
+  fi
+  for bad_p in expired.plist no_exp.plist non_dev.plist no_devs.plist; do
+    if [ -z "$fail_msg" ] && run_ios_device_py parse-profile "$td/$bad_p" "" "" "$td/bad.plist" "2026-06-01T00:00:00+00:00" >/dev/null 2>&1; then
+      fail_msg="parse-profile unexpectedly accepted $bad_p"
+    fi
+  done
+
+  # Real shell path: org-team DeveloperCertificates SHA-1 matching (file arg, no stdin)
+  if [ -z "$fail_msg" ]; then
+    out="$(run_ios_device_py match-identity "$td/ids.txt" "$td/wild.plist" "")"
+    [ "$out" = "$sha_org" ] || fail_msg="org-team match-identity expected $sha_org, got $out"
+  fi
+  if [ -z "$fail_msg" ]; then
+    out="$(run_ios_device_py match-identity "$td/ids.txt" "$td/wild.plist" "Apple Development: Member Name (MEMBERID12)")"
+    [ "$out" = "$sha_org" ] || fail_msg="explicit match-identity expected $sha_org, got $out"
+  fi
+  if [ -z "$fail_msg" ] && run_ios_device_py match-identity "$td/ids.txt" "$td/wild.plist" "$sha_other" >/dev/null 2>&1; then
+    fail_msg="match-identity unexpectedly accepted cert not in DeveloperCertificates"
+  fi
+
+  # Real shell path: select-device (connected only, duplicate name rejected) & ProvisionedDevices check
+  if [ -z "$fail_msg" ]; then
+    out="$(run_ios_device_py select-device "$td/dev_one.json" "")"
+    [ "$out" = $'00008110-0001\tDev iPhone' ] || fail_msg="select-device expected 00008110-0001, got $out"
+  fi
+  if [ -z "$fail_msg" ] && run_ios_device_py select-device "$td/dev_off.json" "" >/dev/null 2>&1; then
+    fail_msg="select-device unexpectedly accepted disconnected device"
+  fi
+  if [ -z "$fail_msg" ] && run_ios_device_py select-device "$td/dev_dup.json" "Dev iPhone" >/dev/null 2>&1; then
+    fail_msg="select-device unexpectedly accepted ambiguous duplicate device name"
+  fi
+  for bad_dev in "00008110-UNAV" "00008110-UNPR" "00008110-0003"; do
+    if [ -z "$fail_msg" ] && run_ios_device_py select-device "$td/dev_off.json" "$bad_dev" >/dev/null 2>&1; then
+      fail_msg="select-device unexpectedly accepted explicit device $bad_dev"
+    fi
+  done
+  if [ -z "$fail_msg" ]; then
+    out="$(run_ios_device_py select-device "$td/dev_off.json" "00008110-WIRE")"
+    [ "$out" = $'00008110-WIRE\tWired iPhone' ] || fail_msg="select-device rejected paired wired disconnected device: $out"
+  fi
+  if [ -z "$fail_msg" ]; then
+    run_ios_device_py check-device-provisioned "$td/wild.plist" "00008110-0001" || fail_msg="provisioned device rejected"
+    run_ios_device_py check-device-provisioned "$td/all_devs.plist" "00008110-9999" || fail_msg="ProvisionsAllDevices rejected"
+  fi
+  if [ -z "$fail_msg" ] && run_ios_device_py check-device-provisioned "$td/wild.plist" "00008110-0002" >/dev/null 2>&1; then
+    fail_msg="check-device-provisioned unexpectedly accepted unprovisioned device"
+  fi
+
+  rm -rf "$td"
+  if [ -n "$fail_msg" ]; then
+    echo "ERROR: $fail_msg" >&2
+    exit 1
+  fi
+  echo "OK: iOS device real shell-path profile, org-team SHA-1 identity, entitlements, and device checks passed"
+}
+
+test_ios_device_cli_validation() {
+  local rc out=""
+  set +e
+  out="$(ZAN_IOS_BUNDLE_ID="" bash "$0" --ios-device 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 2 ] || [[ "$out" != *"Provisioning Profiles"* ]]; then
+    echo "ERROR: expected exit 2 with Xcode profile guidance for '--ios-device', got rc=$rc" >&2
+    exit 1
+  fi
+  for bad_args in \
+    "--check-only --ios-device --unsigned" \
+    "--check-only --ios-sim" \
+    "--ios-device --unsigned --install" \
+    "--ios-device --unsigned --profile /nonexistent.mobileprovision" \
+    "--install" \
+    "--ios-device --unsigned --team-id bad" \
+    "--ios-device --unsigned --bundle-id invalid_bundle"; do
+    rc=0
+    # shellcheck disable=SC2086
+    ZAN_IOS_BUNDLE_ID="" bash "$0" $bad_args >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 2 ]; then
+      echo "ERROR: expected exit code 2 for 'build-mobile-hosts.sh $bad_args', got $rc" >&2
+      exit 1
+    fi
+  done
+  rc=0
+  ZAN_IOS_BUNDLE_ID="" bash "$0" --ios-device --profile /nonexistent.mobileprovision --install --device "" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne 2 ]; then
+    echo "ERROR: expected exit code 2 for empty --device '', got $rc" >&2
+    exit 1
+  fi
+  # Ensure invalid ZAN_IOS_BUNDLE_ID does not break non-iOS (--android-apk) flag validation.
+  (
+    DO_CHECK=0 DO_IOS_SIM=0 DO_IOS_DEVICE=0 DO_ANDROID_APK=1
+    IOS_BUNDLE_ID="invalid_ios_bundle" IOS_BUNDLE_ID_EXPLICIT=0
+    IOS_UNSIGNED=0 IOS_INSTALL=0 IOS_DEVICE_EXPLICIT=0 IOS_DEVICE_ID="" IOS_SIGN_IDENTITY="" IOS_PROFILE="" IOS_TEAM_ID=""
+    validate_ios_device_flags
+  ) || { echo "ERROR: invalid ZAN_IOS_BUNDLE_ID unexpectedly broke --android-apk validation" >&2; exit 1; }
+  echo "OK: iOS device CLI flag validation negative checks passed"
 }
 
 validate_out_dir() {
@@ -382,6 +850,36 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --check-only) DO_CHECK=1 ;;
     --ios-sim) DO_IOS_SIM=1 ;;
+    --ios-device) DO_IOS_DEVICE=1 ;;
+    --unsigned) IOS_UNSIGNED=1 ;;
+    --install) IOS_INSTALL=1 ;;
+    --device)
+      shift
+      [ "$#" -gt 0 ] || { echo "ERROR: --device requires a device UDID or name" >&2; exit 2; }
+      IOS_DEVICE_ID="$1"
+      IOS_DEVICE_EXPLICIT=1
+      ;;
+    --sign-identity)
+      shift
+      [ "$#" -gt 0 ] || { echo "ERROR: --sign-identity requires an identity name or SHA-1" >&2; exit 2; }
+      IOS_SIGN_IDENTITY="$1"
+      ;;
+    --profile)
+      shift
+      [ "$#" -gt 0 ] || { echo "ERROR: --profile requires a .mobileprovision path" >&2; exit 2; }
+      IOS_PROFILE="$1"
+      ;;
+    --bundle-id)
+      shift
+      [ "$#" -gt 0 ] || { echo "ERROR: --bundle-id requires a bundle identifier" >&2; exit 2; }
+      IOS_BUNDLE_ID="$1"
+      IOS_BUNDLE_ID_EXPLICIT=1
+      ;;
+    --team-id)
+      shift
+      [ "$#" -gt 0 ] || { echo "ERROR: --team-id requires an Apple Team ID" >&2; exit 2; }
+      IOS_TEAM_ID="$1"
+      ;;
     --android-apk) DO_ANDROID_APK=1 ;;
     --out-dir)
       shift
@@ -394,12 +892,13 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-if [ "$DO_CHECK" -eq 0 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_ANDROID_APK" -eq 0 ]; then
+if [ "$DO_CHECK" -eq 0 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_IOS_DEVICE" -eq 0 ] && [ "$DO_ANDROID_APK" -eq 0 ]; then
   usage >&2
   exit 2
 fi
 
 validate_out_dir "$OUT_DIR"
+validate_ios_device_flags
 
 # Load pinned revisions from mobile/deps.env (SSOT)
 DEPS_ENV="$MOBILE_DIR/deps.env"
@@ -413,6 +912,8 @@ resolve_pionc_bin() {
     echo "$PIONC"
   elif [ -x "$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/pionc2" ]; then
     echo "$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/pionc2"
+  elif [ -x "$HOME/.cache/pion-ui-toolchain/${PION_REV}/bin/pionc" ]; then
+    echo "$HOME/.cache/pion-ui-toolchain/${PION_REV}/bin/pionc"
   elif command -v pionc >/dev/null 2>&1; then
     command -v pionc
   else
@@ -438,6 +939,8 @@ run_check_only() {
     "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}" >/dev/null
   run_oauth_stage_py self-test "$HOST_ENTRY_DIR"
   test_prepare_host_entry_dir_fail_closed
+  test_ios_device_shell_paths
+  test_ios_device_cli_validation
   validate_android_app_id "${ZAN_ANDROID_APP_ID:-surf.afk.zan}"
 
   python3 - "$MOBILE_DIR" "$PION_REV" "$INVAR_REV" "$INVAR_UI_REV" <<'PY'
@@ -742,6 +1245,11 @@ resolve_pion_toolchain() {
       PIONC="$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/pionc2"
       export PION_STD_DIR="${PION_STD_DIR:-$HOME/.cache/shelf/pion-${rev10}-prebuilt/std}"
       export PION_QBE="${PION_QBE:-$HOME/.cache/shelf/pion-${rev10}-prebuilt/out/qbe}"
+    elif [ -x "$HOME/.cache/pion-ui-toolchain/${PION_REV}/bin/pionc" ]; then
+      PIONC="$HOME/.cache/pion-ui-toolchain/${PION_REV}/bin/pionc"
+      if [ -x "$HOME/.cache/pion-ui-toolchain/${PION_REV}/bin/qbe" ]; then
+        export PION_QBE="${PION_QBE:-$HOME/.cache/pion-ui-toolchain/${PION_REV}/bin/qbe}"
+      fi
     elif command -v pionc >/dev/null 2>&1; then
       PIONC="$(command -v pionc)"
     else
@@ -776,17 +1284,18 @@ resolve_pion_toolchain() {
 }
 
 resolve_xcode_developer_dir() {
-  if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+  local sdk="${1:-iphonesimulator}"
+  if xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
     return 0
   fi
   local cand
   for cand in /Applications/Xcode_27.app/Contents/Developer /Applications/Xcode.app/Contents/Developer; do
-    if [ -d "$cand" ] && DEVELOPER_DIR="$cand" xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+    if [ -d "$cand" ] && DEVELOPER_DIR="$cand" xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
       export DEVELOPER_DIR="$cand"
       return 0
     fi
   done
-  echo "ERROR: Xcode with iphonesimulator SDK not found (set DEVELOPER_DIR)" >&2
+  echo "ERROR: Xcode with ${sdk} SDK not found (set DEVELOPER_DIR)" >&2
   exit 1
 }
 
@@ -809,30 +1318,11 @@ resolve_gradle_bin() {
   exit 1
 }
 
-build_ios_sim() {
-  resolve_pion_toolchain
-  resolve_xcode_developer_dir
-
-  local ios_out="$OUT_DIR/ios-sim"
-  local app_dir="$ios_out/Zan.app"
-  local bin_path="$app_dir/Zan"
-  local bundle_id="${ZAN_IOS_BUNDLE_ID:-surf.afk.zan}"
-
-  mkdir -p "$ios_out"
-  rm -rf "$app_dir"
-  mkdir -p "$app_dir"
-
-  ensure_tmp_root
-  local effective_ios_scheme build_entry_dir
-  effective_ios_scheme="$(run_oauth_stage_py resolve-ios-scheme \
-    "${ZAN_IOS_OAUTH_CLIENT_ID:-}" \
-    "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" \
-    "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}")"
-  build_entry_dir="$(prepare_host_entry_dir)"
-
-  echo "[ios-sim] SDK: $(xcrun --sdk iphonesimulator --show-sdk-path) ($(xcrun --sdk iphonesimulator --show-sdk-version))"
-  echo "[ios-sim] compiling zan_mobile_host_entry for ios_sim_arm64..."
-  "$PIONC" build --release --locked --target ios_sim_arm64 "$build_entry_dir" -o "$bin_path"
+stage_ios_info_plist_and_verify() {
+  local app_dir="$1"
+  local bin_path="$2"
+  local bundle_id="$3"
+  local effective_ios_scheme="$4"
 
   cp "$PKG_DIR/ios/Info.plist" "$app_dir/Info.plist"
   if [ "$bundle_id" != "surf.afk.zan" ]; then
@@ -859,19 +1349,20 @@ PY
 
   # Post-build Info.plist verification: valid XML, RFC 3986 schemes only, zero placeholder strings.
   plutil -lint "$app_dir/Info.plist"
-  python3 - "$app_dir/Info.plist" <<'PY'
+  python3 - "$app_dir/Info.plist" "$bundle_id" <<'PY'
 import pathlib, plistlib, re, sys
 p = pathlib.Path(sys.argv[1])
+expected_bid = sys.argv[2]
 with p.open("rb") as f:
     data = plistlib.load(f)
+if data.get("CFBundleIdentifier") != expected_bid:
+    raise SystemExit(f"ERROR: built Info.plist CFBundleIdentifier {data.get('CFBundleIdentifier')!r} != {expected_bid!r}")
 rfc3986 = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
 for entry in data.get("CFBundleURLTypes", []):
     for s in entry.get("CFBundleURLSchemes", []):
         if "ZAN_IOS_OAUTH_CLIENT_PREFIX" in s or not rfc3986.match(s):
             raise SystemExit(f"ERROR: built Info.plist contains invalid URL scheme: {s!r}")
 PY
-
-  codesign --force --sign - "$app_dir" >/dev/null 2>&1
 
   # Verify invar ios-privacy.md hygiene without swallowing otool/nm exit codes.
   local otool_out nm_out
@@ -887,6 +1378,35 @@ PY
     printf '%s\n' "$nm_out" | grep -E '[rR]ecordPermission|CategoryRecord|PlayAndRecord|inputNode|AVAudioRecorder|AVCapture|AVMediaType|UIImagePicker|PHPhotoLibrary|PHAsset|PHImageManager|CNContactStore' >&2
     exit 1
   fi
+}
+
+build_ios_sim() {
+  resolve_pion_toolchain
+  resolve_xcode_developer_dir iphonesimulator
+
+  local ios_out="$OUT_DIR/ios-sim"
+  local app_dir="$ios_out/Zan.app"
+  local bin_path="$app_dir/Zan"
+  local bundle_id="${IOS_BUNDLE_ID:-surf.afk.zan}"
+
+  mkdir -p "$ios_out"
+  rm -rf "$app_dir"
+  mkdir -p "$app_dir"
+
+  ensure_tmp_root
+  local effective_ios_scheme build_entry_dir
+  effective_ios_scheme="$(run_oauth_stage_py resolve-ios-scheme \
+    "${ZAN_IOS_OAUTH_CLIENT_ID:-}" \
+    "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" \
+    "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}")"
+  build_entry_dir="$(prepare_host_entry_dir)"
+
+  echo "[ios-sim] SDK: $(xcrun --sdk iphonesimulator --show-sdk-path) ($(xcrun --sdk iphonesimulator --show-sdk-version))"
+  echo "[ios-sim] compiling zan_mobile_host_entry for ios_sim_arm64..."
+  "$PIONC" build --release --locked --target ios_sim_arm64 "$build_entry_dir" -o "$bin_path"
+
+  stage_ios_info_plist_and_verify "$app_dir" "$bin_path" "$bundle_id" "$effective_ios_scheme"
+  codesign --force --sign - "$app_dir" >/dev/null 2>&1
 
   local size_bytes sha256
   size_bytes="$(file_size_bytes "$bin_path")"
@@ -897,6 +1417,93 @@ PY
   echo "  arch:       $(lipo -info "$bin_path" 2>&1)"
   echo "  size_bytes: $size_bytes"
   echo "  sha256:     $sha256"
+}
+
+build_ios_device() {
+  resolve_pion_toolchain
+  resolve_xcode_developer_dir iphoneos
+  ensure_tmp_root
+
+  local bundle_id="${IOS_BUNDLE_ID:-surf.afk.zan}"
+  local profile_team_id=""
+  local profile_plist="$TMP_ROOT/profile.plist"
+  local entitlements_plist="$TMP_ROOT/ios-device-entitlements.plist"
+  local sign_identity="$IOS_SIGN_IDENTITY"
+
+  if [ "$IOS_UNSIGNED" -eq 0 ]; then
+    [ -f "$IOS_PROFILE" ] || { echo "ERROR: provisioning profile not found: $IOS_PROFILE" >&2; exit 1; }
+    if ! security cms -D -i "$IOS_PROFILE" > "$profile_plist" 2>/dev/null; then
+      echo "ERROR: failed to decode provisioning profile '$IOS_PROFILE' via 'security cms -D'" >&2
+      exit 1
+    fi
+    local parsed_pair
+    parsed_pair="$(run_ios_device_py parse-profile "$profile_plist" "$IOS_TEAM_ID" "$IOS_BUNDLE_ID" "$entitlements_plist")"
+    IFS=$'\t' read -r profile_team_id bundle_id <<< "$parsed_pair"
+
+    local ids_file="$TMP_ROOT/identities.txt"
+    security find-identity -v -p codesigning > "$ids_file"
+    sign_identity="$(run_ios_device_py match-identity "$ids_file" "$profile_plist" "$sign_identity")"
+  fi
+
+  local ios_out="$OUT_DIR/ios-device"
+  local app_dir="$ios_out/Zan.app"
+  local bin_path="$app_dir/Zan"
+
+  mkdir -p "$ios_out"
+  rm -rf "$app_dir"
+  mkdir -p "$app_dir"
+
+  local effective_ios_scheme build_entry_dir
+  effective_ios_scheme="$(run_oauth_stage_py resolve-ios-scheme \
+    "${ZAN_IOS_OAUTH_CLIENT_ID:-}" \
+    "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" \
+    "${ZAN_ANDROID_OAUTH_CLIENT_ID:-}")"
+  build_entry_dir="$(prepare_host_entry_dir)"
+
+  echo "[ios-device] SDK: $(xcrun --sdk iphoneos --show-sdk-path) ($(xcrun --sdk iphoneos --show-sdk-version))"
+  echo "[ios-device] compiling zan_mobile_host_entry for ios_arm64 (bundle_id=${bundle_id})..."
+  "$PIONC" build --release --locked --target ios_arm64 "$build_entry_dir" -o "$bin_path"
+
+  local build_ver
+  build_ver="$(otool -l "$bin_path" | grep -A 6 'LC_BUILD_VERSION')"
+  if ! printf '%s\n' "$build_ver" | grep -Eq 'platform (2|IOS)($|[[:space:]])'; then
+    echo "ERROR: built executable is not targeted for iOS device (LC_BUILD_VERSION platform != IOS/2):" >&2
+    printf '%s\n' "$build_ver" >&2
+    exit 1
+  fi
+
+  stage_ios_info_plist_and_verify "$app_dir" "$bin_path" "$bundle_id" "$effective_ios_scheme"
+
+  local sign_summary="unsigned (verification only; cannot install on device without --profile)"
+  if [ "$IOS_UNSIGNED" -eq 0 ]; then
+    cp "$IOS_PROFILE" "$app_dir/embedded.mobileprovision"
+    codesign --force --sign "$sign_identity" --entitlements "$entitlements_plist" --timestamp=none "$app_dir"
+    codesign --verify --deep --strict "$app_dir"
+    sign_summary="signed (team=${profile_team_id}, identity=${sign_identity})"
+  fi
+
+  local size_bytes sha256
+  size_bytes="$(file_size_bytes "$bin_path")"
+  sha256="$(shasum -a 256 "$bin_path" | awk '{print $1}')"
+  echo "[ios-device] BUILT (${sign_summary}):"
+  echo "  app_bundle: $app_dir"
+  echo "  executable: $bin_path"
+  echo "  bundle_id:  $bundle_id"
+  echo "  arch:       $(lipo -info "$bin_path" 2>&1)"
+  echo "  size_bytes: $size_bytes"
+  echo "  sha256:     $sha256"
+
+  if [ "$IOS_INSTALL" -eq 1 ]; then
+    local devices_json="$TMP_ROOT/devicectl-devices.json"
+    xcrun devicectl list devices --json-output "$devices_json" >/dev/null
+    local selected_pair target_udid target_name
+    selected_pair="$(run_ios_device_py select-device "$devices_json" "$IOS_DEVICE_ID")"
+    IFS=$'\t' read -r target_udid target_name <<< "$selected_pair"
+    run_ios_device_py check-device-provisioned "$profile_plist" "$target_udid"
+    echo "[ios-device] installing $app_dir onto ${target_name} (${target_udid})..."
+    xcrun devicectl device install app --device "$target_udid" "$app_dir"
+    echo "[ios-device] INSTALLED on ${target_name} (${target_udid})"
+  fi
 }
 
 build_android_apk() {
@@ -1045,6 +1652,10 @@ run_check_only
 
 if [ "$DO_IOS_SIM" -eq 1 ]; then
   build_ios_sim
+fi
+
+if [ "$DO_IOS_DEVICE" -eq 1 ]; then
+  build_ios_device
 fi
 
 if [ "$DO_ANDROID_APK" -eq 1 ]; then
