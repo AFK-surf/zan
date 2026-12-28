@@ -1,0 +1,322 @@
+///| Contract tests for the Metal shader library `family_cat.metal` (comment-stripped
+///| structural parsing of `struct U` exact 208-byte layout, per-entry-point parameter
+///| and slot-binding verification, and source hygiene).
+
+let cat_metal_src : String = include_str("family_cat.metal")
+
+fn is_ascii_ws(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D
+}
+
+fn strip_metal_comments(src : String) -> String {
+  let n = src.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    let c = src.code_unit_at(i).to_int()
+    if c == 0x2F && i + 1 < n {
+      let next = src.code_unit_at(i + 1).to_int()
+      if next == 0x2F {
+        i += 2
+        while i < n && src.code_unit_at(i).to_int() != 0x0A {
+          i += 1
+        }
+        sb.write_string(" ")
+        continue
+      }
+      if next == 0x2A {
+        i += 2
+        while i + 1 < n {
+          if src.code_unit_at(i).to_int() == 0x2A && src.code_unit_at(i + 1).to_int() == 0x2F {
+            i += 2
+            break
+          }
+          i += 1
+        }
+        sb.write_string(" ")
+        continue
+      }
+    }
+    sb.write_string(src.slice(i, i + 1))
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn collapse_ws(s : String) -> String {
+  let n = s.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut in_ws = true
+  for i in 0..<n {
+    let c = s.code_unit_at(i).to_int()
+    if is_ascii_ws(c) {
+      if !in_ws {
+        sb.write_string(" ")
+        in_ws = true
+      }
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+      in_ws = false
+    }
+  }
+  sb.to_string().trim()
+}
+
+fn strip_all_ws(s : String) -> String {
+  let n = s.length()
+  let sb = StringBuilder::with_capacity(n)
+  for i in 0..<n {
+    if !is_ascii_ws(s.code_unit_at(i).to_int()) {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn parse_pos_int(s : String) -> Int {
+  let trimmed = s.trim()
+  if trimmed.length() == 0 {
+    return -1
+  }
+  let mut acc = 0
+  for i in 0..<trimmed.length() {
+    let c = trimmed.code_unit_at(i).to_int()
+    if c < 0x30 || c > 0x39 {
+      return -1
+    }
+    acc = acc * 10 + (c - 0x30)
+  }
+  acc
+}
+
+fn extract_struct_body(clean : String, struct_name : String) -> String {
+  let needle = "struct " + struct_name
+  let mut search_from = 0
+  while search_from < clean.length() {
+    let tail = clean.slice(search_from, clean.length())
+    let rel = tail.index_of(needle)
+    if rel < 0 {
+      break
+    }
+    let after = search_from + rel + needle.length()
+    let mut j = after
+    while j < clean.length() && is_ascii_ws(clean.code_unit_at(j).to_int()) {
+      j += 1
+    }
+    if j < clean.length() && clean.code_unit_at(j).to_int() == 0x7B {
+      let body_start = j + 1
+      let mut depth = 1
+      let mut k = body_start
+      while k < clean.length() && depth > 0 {
+        let ch = clean.code_unit_at(k).to_int()
+        if ch == 0x7B {
+          depth += 1
+        } else if ch == 0x7D {
+          depth -= 1
+          if depth == 0 {
+            return clean.slice(body_start, k).trim()
+          }
+        }
+        k += 1
+      }
+      panic("unterminated struct " + struct_name)
+    }
+    search_from = after
+  }
+  panic("missing struct " + struct_name)
+}
+
+fn parse_struct_u_fields(clean : String) -> Array[(String, String, Int)] {
+  let body = extract_struct_body(clean, "U")
+  let stmts = body.split(";")
+  let fields : Array[(String, String, Int)] = []
+  for raw_stmt in stmts {
+    let stmt = collapse_ws(raw_stmt)
+    if stmt.length() == 0 {
+      continue
+    }
+    let sp = stmt.index_of(" ")
+    debug_assert(sp > 0, "malformed struct U field declaration: " + stmt)
+    let ty = stmt.slice(0, sp)
+    let rest = strip_all_ws(stmt.slice(sp + 1, stmt.length()))
+    let lb = rest.index_of("[")
+    if lb >= 0 {
+      let rb = rest.index_of("]")
+      debug_assert(rb > lb + 1 && rb == rest.length() - 1, "malformed array field in struct U: " + stmt)
+      let name = rest.slice(0, lb)
+      let count = parse_pos_int(rest.slice(lb + 1, rb))
+      debug_assert(count > 0, "invalid array length in struct U: " + stmt)
+      fields.push((ty, name, count))
+    } else {
+      fields.push((ty, rest, 1))
+    }
+  }
+  fields
+}
+
+fn metal_uniform_type_bytes(ty : String) -> Int {
+  match ty {
+    "float4" => 16
+    "float3" => 16
+    "float2" => 8
+    "float" => 4
+    "int4" => 16
+    "int" => 4
+    "uint" => 4
+    _ => -1
+  }
+}
+
+fn extract_entry_params(clean : String, stage : String, ret_type : String, name : String) -> String {
+  let sig = stage + " " + ret_type + " " + name
+  let mut search_from = 0
+  while search_from < clean.length() {
+    let tail = clean.slice(search_from, clean.length())
+    let rel = tail.index_of(sig)
+    if rel < 0 {
+      break
+    }
+    let after = search_from + rel + sig.length()
+    let mut j = after
+    while j < clean.length() && is_ascii_ws(clean.code_unit_at(j).to_int()) {
+      j += 1
+    }
+    if j < clean.length() && clean.code_unit_at(j).to_int() == 0x28 {
+      let param_start = j + 1
+      let mut depth = 1
+      let mut k = param_start
+      while k < clean.length() && depth > 0 {
+        let ch = clean.code_unit_at(k).to_int()
+        if ch == 0x28 {
+          depth += 1
+        } else if ch == 0x29 {
+          depth -= 1
+          if depth == 0 {
+            return clean.slice(param_start, k).trim()
+          }
+        }
+        k += 1
+      }
+      panic("unterminated parameter list for " + sig)
+    }
+    search_from = after
+  }
+  panic("missing entry point: " + sig)
+}
+
+fn assert_entry_buffer0_binding(clean : String, stage : String, ret_type : String, name : String, expect_buffer0 : Bool, expect_stage_in : Bool) -> String {
+  let params_str = extract_entry_params(clean, stage, ret_type, name)
+  let params = params_str.split(",")
+  let mut found_buffer0 = false
+  let mut found_stage_in = false
+  for raw_p in params {
+    let p = strip_all_ws(raw_p)
+    if p.contains("[[stage_in]]") {
+      found_stage_in = true
+    }
+    if p.contains("[[buffer(") {
+      debug_assert(expect_buffer0, name + ": unexpected buffer binding in param: " + raw_p.trim())
+      debug_assert(p.contains("[[buffer(0)]]"), name + ": uniform must bind [[buffer(0)]], got: " + raw_p.trim())
+      debug_assert(p.contains("constantU&"), name + ": [[buffer(0)]] must bind constant U&, got: " + raw_p.trim())
+      found_buffer0 = true
+    }
+  }
+  if expect_buffer0 {
+    debug_assert(found_buffer0, name + ": missing constant U& [[buffer(0)]] binding in (" + params_str + ")")
+  }
+  if expect_stage_in {
+    debug_assert(found_stage_in, name + ": missing [[stage_in]] parameter in (" + params_str + ")")
+  }
+  params_str
+}
+
+test "mobile_cat_metal: shader declares Metal stdlib and geometry constants" {
+  let clean = collapse_ws(strip_metal_comments(cat_metal_src))
+  let compact = strip_all_ws(clean)
+  debug_assert(clean.length() > 0, "family_cat.metal is empty")
+  debug_assert(clean.contains("#include <metal_stdlib>"), "missing #include <metal_stdlib>")
+  debug_assert(clean.contains("using namespace metal;"), "missing using namespace metal;")
+  debug_assert(compact.contains("constantfloathalfWidth=1.18;"), "missing halfWidth constant")
+  debug_assert(compact.contains("constantfloattopY=1.6775;"), "missing topY constant")
+  debug_assert(compact.contains("constantfloat3eyeCenter=float3(.344,.178,.641);"), "missing eyeCenter constant")
+}
+
+test "mobile_cat_metal: struct U exact 12-field (13xfloat4 = 208-byte) layout and stage-out structs" {
+  let clean = collapse_ws(strip_metal_comments(cat_metal_src))
+  let fields = parse_struct_u_fields(clean)
+  let expected = [
+    ("float4", "pose_pet", 1),
+    ("float4", "stroke", 1),
+    ("float4", "ears_sway", 1),
+    ("float4", "shift_tilt", 1),
+    ("float4", "paw", 2),
+    ("float4", "mood_lids", 1),
+    ("float4", "look_entrance", 1),
+    ("float4", "frame", 1),
+    ("float4", "rot0", 1),
+    ("float4", "rot1", 1),
+    ("float4", "rot2", 1),
+    ("float4", "eye_w", 1),
+  ]
+  debug_assert(fields.length() == expected.length(), "struct U field count mismatch: got \{fields.length()}, expected \{expected.length()}")
+  let mut total_bytes = 0
+  for i in 0..<expected.length() {
+    let (ty, name, count) = fields[i]
+    let (ety, ename, ecount) = expected[i]
+    debug_assert(ty == ety && name == ename && count == ecount, "struct U field[\{i}] mismatch: got (\{ty}, \{name}, \{count}), expected (\{ety}, \{ename}, \{ecount})")
+    let elem_bytes = metal_uniform_type_bytes(ty)
+    debug_assert(elem_bytes > 0, "unsupported uniform type: " + ty)
+    total_bytes += elem_bytes * count
+  }
+  debug_assert(total_bytes == 208, "struct U byte size mismatch: got \{total_bytes}, expected 208")
+
+  let vout = strip_all_ws(extract_struct_body(clean, "VOut"))
+  debug_assert(vout.contains("float4position[[position]];"), "VOut missing [[position]]")
+  debug_assert(vout.contains("floatclip_dist[[clip_distance]];"), "VOut missing [[clip_distance]]")
+  debug_assert(vout.contains("intpiece[[flat]];"), "VOut missing [[flat]]")
+  let blit_vout = strip_all_ws(extract_struct_body(clean, "BlitVOut"))
+  debug_assert(blit_vout.contains("float4position[[position]];"), "BlitVOut missing [[position]]")
+  debug_assert(blit_vout.contains("floatclip_dist[[clip_distance]];"), "BlitVOut missing [[clip_distance]]")
+  let shadow_vout = strip_all_ws(extract_struct_body(clean, "ShadowVOut"))
+  debug_assert(shadow_vout.contains("float4position[[position]];"), "ShadowVOut missing [[position]]")
+}
+
+test "mobile_cat_metal: all 8 vertex and 6 fragment entry points bind exact parameter slots" {
+  let clean = collapse_ws(strip_metal_comments(cat_metal_src))
+  let vertex_entries = [
+    ("VOut", "vs_p0"),
+    ("VOut", "vs_p1"),
+    ("VOut", "vs_p2"),
+    ("VOut", "vs_p3"),
+    ("VOut", "vs_p4"),
+    ("VOut", "vs_p5"),
+    ("ShadowVOut", "vs_p6"),
+    ("BlitVOut", "vs_blit"),
+  ]
+  for item in vertex_entries {
+    let (ret_type, name) = item
+    let _ = assert_entry_buffer0_binding(clean, "vertex", ret_type, name, true, false)
+  }
+
+  let frag_u_entries = ["fs_coat", "fs_eye", "fs_p6"]
+  for name in frag_u_entries {
+    let _ = assert_entry_buffer0_binding(clean, "fragment", "float4", name, true, true)
+  }
+
+  let frag_no_u_entries = ["fs_paw", "fs_pawfur"]
+  for name in frag_no_u_entries {
+    let _ = assert_entry_buffer0_binding(clean, "fragment", "float4", name, false, true)
+  }
+
+  let blit_params = strip_all_ws(assert_entry_buffer0_binding(clean, "fragment", "float4", "fs_blit", false, true))
+  debug_assert(blit_params.contains("texture2d<float>g_tex[[texture(0)]]"), "fs_blit missing [[texture(0)]] binding")
+  debug_assert(blit_params.contains("samplerg_samp[[sampler(0)]]"), "fs_blit missing [[sampler(0)]] binding")
+}
+
+test "mobile_cat_metal: shader source has no URLs, email addresses, or stray markers" {
+  debug_assert(!cat_metal_src.contains("http://"), "unexpected http:// in shader")
+  debug_assert(!cat_metal_src.contains("https://"), "unexpected https:// in shader")
+  debug_assert(!cat_metal_src.contains("@"), "unexpected @ in shader")
+  debug_assert(!cat_metal_src.contains("TODO"), "unexpected TODO in shader")
+  debug_assert(!cat_metal_src.contains("FIXME"), "unexpected FIXME in shader")
+}
