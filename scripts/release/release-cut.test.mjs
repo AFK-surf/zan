@@ -283,14 +283,26 @@ function makeFakeChild(onStart, onKill = () => true) {
   };
 }
 
+const VALID_TEST_ED25519_SIG_B64 = Buffer.alloc(64, 0x42).toString("base64");
+
+function makeLiveLatestFetch(engineVersion = `0.5.14-m${CHROMIUM_VERSION}`) {
+  return async () => new Response(JSON.stringify({
+    schemaVersion: 1,
+    signed: Buffer.from(JSON.stringify({ schemaVersion: 1, version: "0.5.14", engineVersion }), "utf8").toString("base64"),
+    sigs: [{ keyId: "zan-rel-2026-01", sig: VALID_TEST_ED25519_SIG_B64 }],
+  }), { status: 200 });
+}
+
 function makePublishRunner({
   runId = 999001, workflowPath = ".github/workflows/release.yml", headRepo = "AFK-surf/zan",
   attempt = 2, artifactAttempt = 2, includeUpdaterJob = true, includePublishJob = true,
   publishConclusion = "skipped", macNotarized = true, signed = true, tagExists = false,
-  version = "0.5.14", tokenExpired = false, revokeFails = false, ghCalls = [], gcloudCalls = [],
+  version = "0.5.14", engineVersion, tokenExpired = false, revokeFails = false, ghCalls = [], gcloudCalls = [],
   openIssues = [], prepPrs, prepPrComments = [], prByNumber,
   failIssuesApi = false, failPrListApi = false, failCommentsApi = false,
+  extendedSmokeRun = null, extendedSmokeJobs = null,
 } = {}) {
+  const effectiveEngineVersion = engineVersion || `${version}-m${CHROMIUM_VERSION}`;
   const defaultPrepPr = {
     number: 1339,
     title: `chore(release): prepare Zan ${version}`,
@@ -337,7 +349,13 @@ function makePublishRunner({
           ],
         });
       }
-      if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) return encodeContentsManifest({ appVersion: version });
+      if (extendedSmokeRun && args[0] === "api" && args[1].endsWith(`/runs/${extendedSmokeRun.id}`)) {
+        return JSON.stringify(extendedSmokeRun);
+      }
+      if (extendedSmokeRun && extendedSmokeJobs && args[0] === "api" && args[1].includes(`/runs/${extendedSmokeRun.id}/`) && args[1].includes("/jobs")) {
+        return JSON.stringify({ total_count: extendedSmokeJobs.length, jobs: extendedSmokeJobs });
+      }
+      if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) return encodeContentsManifest({ appVersion: version, engineVersion: effectiveEngineVersion });
       if (args[0] === "api" && args[1].includes(`/git/ref/tags/v${version}`)) {
         if (tagExists) {
           return JSON.stringify({
@@ -2208,12 +2226,14 @@ describe("release-cut publish and freeze parsing", () => {
 
     // Happy dispatch + single-account revoke + expired OAuth token tolerance + revoke failure preserves dispatched:true
     const expectedDispatch = ["workflow", "run", "release.yml", "--ref", "main", "-f", "publish_release=true", "-f", "reuse_run_id=999001"];
+    const sameEngineFetch = makeLiveLatestFetch(`0.5.14-m${CHROMIUM_VERSION}`);
     for (const [tokenExpired, revokeFails, wantRevoked] of [[false, false, true], [true, false, true], [false, true, false]]) {
       const ghCalls = [], gcloudCalls = [];
-      const res = await runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, revokeGcloud: true }, { run: makePublishRunner({ tokenExpired, revokeFails, ghCalls, gcloudCalls }) });
+      const res = await runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, revokeGcloud: true }, { run: makePublishRunner({ tokenExpired, revokeFails, ghCalls, gcloudCalls }), fetchImpl: sameEngineFetch });
       assert.equal(res.verificationScope, "metadata_only");
       assert.equal(res.dispatched, true); assert.equal(res.published, false); assert.equal(res.gcloudRevoked, wantRevoked);
       assert.equal(res.revokedAccount, wantRevoked ? "operator@example.com" : null);
+      assert.equal(res.extendedSmokeGate.skipped, true);
       const dispatches = ghCalls.filter((a) => a[0] === "workflow" && a[1] === "run");
       assert.deepEqual(dispatches, [expectedDispatch]);
       const revokes = gcloudCalls.filter((a) => a[0] === "auth" && a[1] === "revoke");
@@ -2223,11 +2243,11 @@ describe("release-cut publish and freeze parsing", () => {
 
     // --rollout-percent forwarded only when != 100; out-of-range rejected with 0 calls
     const gh10 = [];
-    const r10 = await runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, rolloutPercent: "10" }, { run: makePublishRunner({ ghCalls: gh10 }) });
+    const r10 = await runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, rolloutPercent: "10" }, { run: makePublishRunner({ ghCalls: gh10 }), fetchImpl: sameEngineFetch });
     assert.equal(r10.rolloutPercent, 10);
     assert.deepEqual(gh10.filter((a) => a[0] === "workflow" && a[1] === "run"), [[...expectedDispatch, "-f", "rollout_percent=10"]]);
     const gh100 = [];
-    await runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, rolloutPercent: "100" }, { run: makePublishRunner({ ghCalls: gh100 }) });
+    await runPublish({ runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true, rolloutPercent: "100" }, { run: makePublishRunner({ ghCalls: gh100 }), fetchImpl: sameEngineFetch });
     assert.deepEqual(gh100.filter((a) => a[0] === "workflow" && a[1] === "run"), [expectedDispatch]);
     for (const bad of ["0", "101", "-5", "1.5", "abc", ""]) {
       calls = 0;
@@ -2362,6 +2382,7 @@ describe("release-cut publish and freeze parsing", () => {
           openIssues: [...openP0, { number: 1370, title: "STOP-SHIP: installer glitch", labels: [] }],
           ghCalls: ghWaivedIssue,
         }),
+        fetchImpl: makeLiveLatestFetch(`0.5.14-m${CHROMIUM_VERSION}`),
         log: (s) => logsWaivedIssue.push(s),
       },
     );
@@ -2391,6 +2412,7 @@ describe("release-cut publish and freeze parsing", () => {
           ],
           ghCalls: ghLifted,
         }),
+        fetchImpl: makeLiveLatestFetch(`0.5.14-m${CHROMIUM_VERSION}`),
       },
     );
     assert.equal(resLifted.dispatched, true);
@@ -2407,6 +2429,7 @@ describe("release-cut publish and freeze parsing", () => {
           prepPrComments: [{ id: 55001, body: "STOP-SHIP: Win signing broken", user: { login: "qa" } }],
           ghCalls: ghWaivedComment,
         }),
+        fetchImpl: makeLiveLatestFetch(`0.5.14-m${CHROMIUM_VERSION}`),
         log: (s) => logsWaivedComment.push(s),
       },
     );
@@ -2426,6 +2449,7 @@ describe("release-cut publish and freeze parsing", () => {
           ],
           ghCalls: ghClosedAndMerged,
         }),
+        fetchImpl: makeLiveLatestFetch(`0.6.1-m${CHROMIUM_VERSION}`),
       },
     );
     assert.equal(resClosedAndMerged.dispatched, true);
@@ -2449,6 +2473,7 @@ describe("release-cut publish and freeze parsing", () => {
           },
           ghCalls: ghExplicitMerged,
         }),
+        fetchImpl: makeLiveLatestFetch(`0.6.1-m${CHROMIUM_VERSION}`),
       },
     );
     assert.equal(resExplicitMerged.dispatched, true);
@@ -2462,7 +2487,7 @@ describe("release-cut publish and freeze parsing", () => {
       const ghTs = [];
       const resTs = await runPublish(
         { runId: "999001", githubRepo: "AFK-surf/zan", prepPr: String(tsPr.number), confirmPublish: true },
-        { run: makePublishRunner({ version: "0.6.1", prByNumber: { [tsPr.number]: tsPr }, ghCalls: ghTs }) },
+        { run: makePublishRunner({ version: "0.6.1", prByNumber: { [tsPr.number]: tsPr }, ghCalls: ghTs }), fetchImpl: makeLiveLatestFetch(`0.6.1-m${CHROMIUM_VERSION}`) },
       );
       assert.equal(resTs.dispatched, true, tsLabel);
       assert.equal(resTs.releaseGate.prepPr, tsPr.number, tsLabel);
@@ -2698,6 +2723,103 @@ describe("release-cut publish and freeze parsing", () => {
       );
       assert.equal(ghErr.some((a) => a[0] === "workflow" && a[1] === "run"), false, label);
     }
+  });
+
+  it("enforces dual-platform extended_smoke gate in both read-only publish and --confirm-publish when engineVersion changes", async () => {
+    const headSha = "abcdef1234567890abcdef1234567890abcdef12";
+    const liveEng = `0.5.13-m${CHROMIUM_VERSION}`;
+    const nextEng = `0.5.14-m${CHROMIUM_VERSION}`;
+    const greenRun = {
+      id: 777001,
+      name: "CI (Native UI & Updater)",
+      path: ".github/workflows/ci.yml",
+      head_sha: headSha,
+      head_repository: { full_name: "AFK-surf/zan" },
+      status: "completed",
+      conclusion: "success",
+      run_attempt: 1,
+    };
+    const greenJobs = [
+      { name: "Browser darwin-arm64 / desktop", status: "completed", conclusion: "success" },
+      { name: "Browser darwin-arm64 / extended_smoke", status: "completed", conclusion: "success" },
+      { name: "Browser win32-x64 / desktop", status: "completed", conclusion: "success" },
+      { name: "Browser win32-x64 / extended_smoke", status: "completed", conclusion: "success" },
+      { name: "Integration Required", status: "completed", conclusion: "success" },
+      { name: "Mobile iOS (Simulator)", status: "completed", conclusion: "skipped" },
+    ];
+
+    // Reject CLI engine-version override flags on production publish with 0 calls
+    for (const badFlag of ["--live-engine-version", "--candidate-engine-version"]) {
+      let overrideCalls = 0;
+      const countRun = () => { overrideCalls++; return ""; };
+      assert.throws(() => parseCliArgs(["publish", "--run-id", "999001", badFlag, liveEng]), /not allowed for subcommand "publish"/);
+      await assert.rejects(
+        () => main(["publish", "--run-id", "999001", badFlag, liveEng, "--confirm-publish"], { run: countRun }),
+        /not allowed for subcommand "publish"/,
+      );
+      assert.equal(overrideCalls, 0);
+    }
+
+    // Reject malformed live latest.json envelopes (bare unsigned, missing sigs, illegal base64 '!' prefix) with 0 dispatches
+    const validSigned = Buffer.from(JSON.stringify({ schemaVersion: 1, version: "0.5.13", engineVersion: liveEng }), "utf8").toString("base64");
+    for (const [label, badBody, errRe] of [
+      ["bare unsigned latest.json", JSON.stringify({ engineVersion: nextEng }), /schemaVersion must be 1/],
+      ["missing sigs", JSON.stringify({ schemaVersion: 1, signed: validSigned }), /non-empty 'sigs' array/],
+      ["illegal base64 ! prefix", JSON.stringify({ schemaVersion: 1, signed: `!${validSigned}`, sigs: [{ keyId: "zan-rel-2026-01", sig: VALID_TEST_ED25519_SIG_B64 }] }), /valid canonical base64/],
+    ]) {
+      const ghBad = [];
+      await assert.rejects(
+        () =>
+          runPublish(
+            { runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish: true },
+            { run: makePublishRunner({ engineVersion: nextEng, ghCalls: ghBad }), fetchImpl: async () => new Response(badBody, { status: 200 }) },
+          ),
+        errRe,
+        label,
+      );
+      assert.equal(ghBad.some((a) => a[0] === "workflow" && a[1] === "run"), false, label);
+    }
+
+    // Changed engineVersion without --extended-smoke-run-id fails closed in both read-only and --confirm-publish
+    for (const confirmPublish of [false, true]) {
+      const ghCalls = [];
+      await assert.rejects(
+        () =>
+          runPublish(
+            { runId: "999001", githubRepo: "AFK-surf/zan", confirmPublish },
+            { run: makePublishRunner({ engineVersion: nextEng, ghCalls }), fetchImpl: makeLiveLatestFetch(liveEng) },
+          ),
+        /engineVersion changed.*--extended-smoke-run-id/,
+      );
+      assert.equal(ghCalls.some((a) => a[0] === "workflow" && a[1] === "run"), false);
+    }
+
+    // Changed engineVersion with a full green CI run passes both read-only verify and --confirm-publish
+    const readOnlyRes = await runPublish(
+      { runId: "999001", githubRepo: "AFK-surf/zan", extendedSmokeRunId: "777001" },
+      { run: makePublishRunner({ engineVersion: nextEng, extendedSmokeRun: greenRun, extendedSmokeJobs: greenJobs }), fetchImpl: makeLiveLatestFetch(liveEng) },
+    );
+    assert.equal(readOnlyRes.verified, true);
+    assert.equal(readOnlyRes.dispatched, false);
+    assert.equal(readOnlyRes.extendedSmokeGate.required, true);
+    assert.equal(readOnlyRes.extendedSmokeGate.passed, true);
+
+    const ghDispatched = [];
+    const logs = [];
+    await main(
+      [
+        "publish", "--run-id", "999001",
+        "--extended-smoke-run-id", "777001",
+        "--confirm-publish",
+      ],
+      {
+        run: makePublishRunner({ engineVersion: nextEng, extendedSmokeRun: greenRun, extendedSmokeJobs: greenJobs, ghCalls: ghDispatched }),
+        fetchImpl: makeLiveLatestFetch(liveEng),
+        log: (s) => logs.push(s),
+      },
+    );
+    assert.equal(ghDispatched.filter((a) => a[0] === "workflow" && a[1] === "run").length, 1);
+    assert.match(logs.join("\n"), /extended_smoke gate: engineVersion changed/);
   });
 
   it("parseEngineFreeze / updateEngineFreezeAllowlist / isVersionCutFreeze unify '; allow=<nums>' syntax and preserve manual reasons", () => {

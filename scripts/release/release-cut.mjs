@@ -31,6 +31,7 @@ import {
 } from "./engine-freeze.mjs";
 import { requirePionc } from "./pionc-resolve.mjs";
 import { parseRolloutPercent } from "./r2-state.mjs";
+import { verifyExtendedSmokeGate } from "./verify-extended-smoke-gate.mjs";
 
 export { formatEngineFreeze, isVersionCutFreeze, parseEngineFreeze, updateEngineFreezeAllowlist };
 
@@ -82,6 +83,7 @@ const ALLOWED_FLAGS = {
   publish: new Set([
     "--repo", "--run-id", "--allow-channel-mismatch", "--rollout-percent",
     "--prep-pr", "--waive-issue", "--waive-comment",
+    "--extended-smoke-run-id",
     "--confirm-publish", "--revoke-gcloud", "--json",
   ]),
 };
@@ -2756,13 +2758,24 @@ export async function runPublish(opts, deps = {}) {
     throw new Error(`Refusing publish for v${targetVersion} (run ${runId}):\n  - ${reasons.join("\n  - ")}`);
   }
 
+  const extendedSmokeGate = await verifyExtendedSmokeGate(
+    {
+      candidateEngineVersion: runManifest?.engineVersion,
+      extendedSmokeRunId: opts.extendedSmokeRunId,
+      expectedHeadSha: runData.head_sha,
+      repoSlug,
+      repo,
+    },
+    { run, fetchImpl: deps.fetchImpl || fetch, env },
+  );
+
   if (!opts.confirmPublish) {
     return {
       command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
       verified: true, verificationScope: "metadata_only",
       confirmed: false, dispatched: false, published: false, gcloudRevoked: false, rolloutPercent, artifacts,
-      releaseGate, ownerDisclosureSummary: releaseGate.ownerDisclosureSummary,
-      message: "Dry-run metadata verified (four-file sidecar verification runs inside release.yml). Re-run with --confirm-publish after owner approval.",
+      releaseGate, extendedSmokeGate, ownerDisclosureSummary: releaseGate.ownerDisclosureSummary,
+      message: "Dry-run metadata verified (four-file sidecar verification runs inside release.yml). Re-run with --confirm-publish after owner approval or under ADR-018 when all gates pass.",
     };
   }
 
@@ -2794,7 +2807,7 @@ export async function runPublish(opts, deps = {}) {
     confirmed: true, dispatched: true, published: false,
     allowChannelMismatch: allowChannelMismatch || null, rolloutPercent,
     gcloudRevoked, revokedAccount, revokeError, artifacts,
-    releaseGate, ownerDisclosureSummary: releaseGate.ownerDisclosureSummary,
+    releaseGate, extendedSmokeGate, ownerDisclosureSummary: releaseGate.ownerDisclosureSummary,
   };
 }
 
@@ -2812,6 +2825,7 @@ export function parseCliArgs(argv) {
     externalGithubCoordination: false, dryRun: false,
     manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, noRerunBlocked: false, runId: "", allowChannelMismatch: "",
     prepPr: "", waiveIssues: [], waiveComments: [],
+    extendedSmokeRunId: "",
     confirmPublish: false, revokeGcloud: false, json: false,
   };
   const valueFlags = new Map([
@@ -2822,6 +2836,7 @@ export function parseCliArgs(argv) {
     ["--manifest-dir", "manifestDir"], ["--defer-host", "deferHost"], ["--allow-profile-downgrade", "allowProfileDowngrade"],
     ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"], ["--rollout-percent", "rolloutPercent"],
     ["--prep-pr", "prepPr"],
+    ["--extended-smoke-run-id", "extendedSmokeRunId"],
     ["--machine-types", "machineTypes"], ["--win-config", "winConfig"],
   ]);
   const repeatableValueFlags = new Map([
@@ -2916,6 +2931,7 @@ function formatHuman(result) {
       `Publish Check (run_id=${result.runId}, attempt=${result.attempt}, version=${result.targetVersion}, dispatched=${result.dispatched}, published=${result.published})`,
       ...result.artifacts.map((a) => `  artifact: ${a.name} (${a.sizeBytes} bytes, digest=${a.digest})`),
     ];
+    if (result.extendedSmokeGate?.reason) lines.push(`  extended_smoke gate: ${result.extendedSmokeGate.reason}`);
     if (result.ownerDisclosureSummary) lines.push(result.ownerDisclosureSummary);
     if (result.revokeError) lines.push(`  WARNING: gcloud auth revoke failed after dispatch: ${result.revokeError}`);
     if (result.message) lines.push(`  ${result.message}`);
@@ -2976,7 +2992,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +
         "            [--no-rerun-blocked] [--dry-run] [--json]\n" +
         "  publish   --run-id ID [--allow-channel-mismatch REASON] [--rollout-percent 1-100] [--prep-pr NUM]\n" +
-        "            [--waive-issue NUM=REASON]... [--waive-comment ID=REASON]... [--confirm-publish] [--revoke-gcloud] [--json]",
+        "            [--extended-smoke-run-id ID] [--waive-issue NUM=REASON]... [--waive-comment ID=REASON]...\n" +
+        "            [--confirm-publish] [--revoke-gcloud] [--json]",
     );
     return 0;
   }
