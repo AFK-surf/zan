@@ -88,9 +88,11 @@ class ZanSyncCoordinator
     ~SyncRunResult();
     bool cancelled = false;
     bool outbox_written = false;
+    bool inbox_spaces_error = false;
     uint64_t built_dirty_seq = 0;
     SyncStatusInfo status;
     SyncInboxInfo inbox;
+    std::optional<base::DictValue> inbox_spaces_patch;
   };
 
   struct PendingPrefWrite {
@@ -145,16 +147,28 @@ class ZanSyncCoordinator
                            uint64_t sync_epoch,
                            std::string subcommand,
                            SyncRunResult result);
+  void OnInboxMerged(uint64_t op_gen,
+                     uint64_t sync_epoch,
+                     SyncRunResult result,
+                     bool ok,
+                     uint64_t version,
+                     std::string error,
+                     base::DictValue applied_patch,
+                     bool resync_needed);
   void FinishOperation(bool ok,
                        std::optional<base::Value> payload = std::nullopt);
   void OnSharedStoreChanged(uintptr_t origin_id,
                             const base::DictValue& payload);
+  bool IsPermanentlyDeleted() const;
+  void HaltForProfileDeletion();
+  bool HaltIfProfileDeleted();
   void FlushOnShutdownIfDirty();
   void NotifyChanged();
 
   raw_ptr<Profile> profile_;
   const std::string profile_id_;
   bool shutting_down_ = false;
+  bool permanently_deleted_ = false;
   bool prefs_loaded_ = false;
   bool local_state_loaded_ = false;
   bool offline_ = false;
@@ -172,6 +186,7 @@ class ZanSyncCoordinator
   size_t pending_scope_off_writes_ = 0;
 
   std::shared_ptr<std::atomic<bool>> active_op_cancel_;
+  std::optional<uint64_t> active_op_export_sync_rev_;
   std::string active_op_scopes_csv_;
   RpcCallback active_op_cb_;
   base::OnceCallback<void(bool ok, std::string error)> active_pref_write_done_;

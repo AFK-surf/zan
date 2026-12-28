@@ -16,6 +16,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_boost_policy.h"
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
 
@@ -132,7 +133,7 @@ std::string SyncItemKey(std::string_view collection, const base::DictValue& d) {
   }
   if (collection == "boosts") {
     if (const std::string* host = d.FindString("host"); host && !host->empty()) {
-      return NormalizeSyncBoostHost(*host);
+      return NormalizeBoostHost(*host);
     }
   }
   return std::string();
