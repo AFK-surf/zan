@@ -237,6 +237,12 @@ while :; do
         */*) browser=true ;;
       esac
       ;;
+    ui/packages/zan_shell/src/onboarding_cat.metal)
+      # Shared 3D onboarding cat Metal shader: mobile_cat_metal_test.pion compares against it byte-for-byte.
+      ui=true
+      browser=true
+      mobile=true
+      ;;
     ui/*)
       ui=true
       browser=true
