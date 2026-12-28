@@ -134,8 +134,30 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
     let words = fn() { if incognito { "Private search or website" } else { "Search or enter website" } }
     let _ = mobile_ui::SearchField(foot, field~, placeholder=words, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
   })
-  // (the keyboard once the page has come: a page on its way takes no focus)
-  v.reacts(fn() { s.app.shell_tab.get() == 0 && v.takes_input() }, fn(here) { if here { signals::after_flush(fn() { field.focus() }) } })
+  family_keyboard(v, s, field)
+}
+
+///| Brings the keyboard up for the search `v` once its page has come: a page on its way takes no focus, nor, unless asked
+///| for, one the saved tabs may yet take the place of.
+#render_thread
+fn family_keyboard(v : view::View, s : FamilyState, field : ui::Field) -> Unit {
+  // (once laid out: the host makes the app first and sends for its saved tabs right after)
+  let laid = v.memo(fn() { v.laid_size_told() is Some(_) })
+  let wants = fn() {
+    laid() && s.app.shell_tab.get() == 0 && v.takes_input() && !s.kbd_dismissed.get() && (s.searching.get() || !(s.app.state_load_phase() is Loading(_)))
+  }
+  v.reacts(wants, fn(here) { if here { signals::after_flush(fn() { field.focus() }) } })
+  // (while saved tabs are still loading, focusing the empty field is always explicit user intent)
+  v.reacts(fn() { field.focused() }, fn(focused) {
+    if focused && signals::untracked(fn() {
+      s.app.state_load_phase() is Loading(_) && !s.searching.untracked() && s.app.active_tab_id() is None
+    }) {
+      s.kbd_dismissed.set(false)
+      s.new_tab.v = true
+      s.searching.set(true)
+      if !s.app.manager.v.incognito_mode { s.app.set_startup_search_intent(true) }
+    }
+  }, at_start=false)
 }
 
 ///| How far over the screen's foot its bar stands: as the tray does, which so covers it edge to edge.

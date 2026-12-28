@@ -20,6 +20,7 @@ struct FamilyState {
   tray : mobile_ui::TrayHost
   toasts : mobile_ui::ToastHost
   searching : signals::Signal[Bool]
+  kbd_dismissed : signals::Signal[Bool]
   new_tab : signals::Ref[Bool]
   prefill : signals::Ref[String]
   undo : signals::Ref[Int]
@@ -41,10 +42,11 @@ fn family_look[T : Eq](root : view::View, f : () -> T) -> () -> T {
 fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) -> FamilyState {
   let space = fn() { let _ = app.space_rev.get(); app.space_store.v.active_space() }
   let searching = signals::signal(false)
+  let kbd_dismissed = signals::signal(false)
   let dark_now = family_look(root, fn() { dark() || app.is_incognito() })
   FamilyState::{
     app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
-    searching, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
+    searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
     here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
     hits_cache: signals::ref_new(None),
@@ -114,6 +116,7 @@ fn FamilyState::search(self : FamilyState, new_tab~ : Bool) -> Unit {
   }
   self.new_tab.v = new_tab
   self.prefill.v = url
+  self.kbd_dismissed.set(false)
   self.app.set_input_error("")
   self.turn(fn() { self.searching.set(true); self.app.select_shell_tab(0) })
 }
@@ -123,7 +126,11 @@ fn FamilyState::search_done(self : FamilyState) -> Unit {
   self.search_left()
 }
 
-fn FamilyState::search_ended(self : FamilyState) -> Unit { self.turn(fn() { self.app.set_input_error(""); self.search_done() }) }
+fn FamilyState::search_ended(self : FamilyState) -> Unit {
+  self.kbd_dismissed.set(true)
+  self.app.set_startup_search_intent(false)
+  self.turn(fn() { self.app.set_input_error(""); self.search_done() })
+}
 
 fn FamilyState::submit(self : FamilyState, raw : String) -> Unit { self.turn(fn() { self.send(raw) }) }
 
@@ -299,7 +306,10 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
     ready.v = at.1
     empty.v = at.0 is None
   }, at_start=false)
-  root.reacts(fn() { (app.shell_tab.get(), split(), app.active_tab_id()) }, fn(at) { s.settle(at.1) }, at_start=false)
+  root.reacts(fn() { (app.shell_tab.get(), split(), app.active_tab_id()) }, fn(at) {
+    if at.0 != 0 { s.kbd_dismissed.set(false) }
+    s.settle(at.1)
+  }, at_start=false)
   root.reacts(fn() { family_ids(s.stack.entries(), fn(e) { e.key }) }, fn(keys) { s.left(keys, signals::untracked(split)) }, at_start=false)
   root.reacts(fn() { app.undo_token() }, fn(token) { if s.undo.v != 0 && s.undo.v != token { s.toasts.hide() } }, at_start=false)
   root.switch_by(incognito_blocked, fn(host, blocked) {
