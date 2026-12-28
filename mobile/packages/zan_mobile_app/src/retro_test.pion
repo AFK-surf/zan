@@ -1,0 +1,351 @@
+///| Tactile shell regression tests (tray, native/contrast audit, two-pane, incognito isolation,
+///| keyboard scroll, double-tap guard, 3D sunset cat lifecycle, and compositor-only motion).
+
+import "hostapi"
+import "mobile_audit"
+import "mobile_core"
+import "signals"
+import "ui"
+import "view"
+
+test "tactile: the tray turns from the menu into the move, and staying, going or just closing each end where they say" {
+  for way in ["Stay", "Go There", "Close"] {
+    let r = family_rig(style=.Tactile)
+    let moved = match r.state.active_tab_id() { Some(x) => x; None => panic("no tab") }
+    r.go("tap More\nwait 600")
+    for x in ["Share", "Copy Link", "Refresh", "Move to Design", "Move to Personal"] { debug_assert(r.shows(x), "menu lacks " + x) }
+    r.go("tap Move to Design\nwait 600")
+    debug_assert(r.shows("Moved to Design"), "the tray says where it went")
+    r.go("tap \{way}\nwait 800")
+    debug_assert(!r.shows("Moved to Design"), "the tray is closed")
+    let home = match r.state.tab_by_id(moved) { Some(t) => t.space_id; None => None }
+    debug_assert(home == Some("space-design"), "\{way}: moved to \{home.unwrap_or("none")}")
+    debug_assert((r.state.active_tab_id() == Some(moved)) == (way == "Go There"), "\{way}: on the wrong tab")
+    debug_assert(r.shows(if way == "Go There" { "1 tab" } else { "2 tabs" }), "\{way}: in the wrong Space")
+    r.t.dispose()
+    assert_all_views_closed(r.t, way)
+  }
+}
+
+test "tactile: every page is native and reads, light, dark and incognito, on both platforms, zero idle frames" {
+  for android in [false, true] {
+    for look in ["light", "dark", "incognito"] {
+      let r = family_rig(style=.Tactile, android~, dark=look == "dark")
+      if look == "incognito" { family_open(r.t, r.state, "https://private.example.com", "Private", incognito=true); let _ = mobile_audit::walk_on(r.t, 60) }
+      let tag = look + (if android { " android" } else { " ios" })
+      r.sound(tag + " reading", android~)
+      r.go("tap More\nwait 700")
+      r.sound(tag + " tray", android~)
+      if look != "incognito" {
+        r.go("tap Move to Design\nwait 700")
+        r.sound(tag + " moved", android~)
+      }
+      r.go("tap Close\nwait 700")
+      r.state.shell_tab.set(1)
+      let _ = mobile_audit::walk_on(r.t, 60)
+      r.sound(tag + " spaces", android~)
+      r.go("tap New Tab\nwait 700\ntype exam\nwait 400")
+      r.sound(tag + " typing", android~)
+      r.t.dispose()
+    }
+  }
+}
+
+test "tactile: words at 1.3 fit a phone 375 wide on every page" {
+  let r = family_rig(style=.Tactile, w=375.0, h=667.0, scale=1.3)
+  r.sound("1.3 reading")
+  r.go("tap More\nwait 700")
+  r.sound("1.3 tray")
+  r.go("tap Move to Design\nwait 700")
+  r.sound("1.3 done")
+  r.go("tap Stay\nwait 700\ntap 2 tabs\nwait 700")
+  r.sound("1.3 spaces")
+  r.go("tap Settings\nwait 700")
+  r.sound("1.3 settings")
+  r.t.dispose()
+}
+
+test "tactile: the page's three cards are 76 tall and stand in one line, their names whole, on a phone 375 wide at 1.3 too" {
+  for at in [(393.0, 852.0, 1.0), (375.0, 667.0, 1.0), (375.0, 667.0, 1.3), (951.0, 669.0, 1.3)] {
+    for android in [false, true] {
+      let r = family_rig(style=.Tactile, w=at.0, h=at.1, scale=at.2, android~)
+      let tag = "\{at.0} at \{at.2}, android \{android}"
+      r.press("More")
+      let mut line = -1.0
+      for name in ["Share", "Copy Link", "Refresh"] {
+        let (x, y, w, h) = match r.at(name) { Some(b) => b; None => panic(tag + ": no " + name) }
+        let words = match r.t.rect_of(name) { Some(b) => b; None => panic(tag + ": cut: " + name) }
+        debug_assert(h >= 76.0 && h <= 88.0 && (line < 0.0 || line == y), "\{tag}: \{name} is \{h} tall at \{y}")
+        debug_assert(words.0 >= x + 6.0 && words.0 + words.2 <= x + w - 6.0 && !mobile_audit::words_cut(r.t, name), "\{tag}: \{name}, \{words.2} wide, does not fit \{w}")
+        line = y
+      }
+      r.sound(tag + " cards", android~)
+      r.t.dispose()
+    }
+  }
+}
+
+test "tactile: two panes only while the window is wider than tall, the tray in the page's own" {
+  let page_x0 = fn(r : FamilyRig) -> Double {
+    let nv = match r.state.active_tab_id() { Some(id) => match r.state.browser_for(id) { Some(v) => v; None => panic("no view") }; None => panic("no tab") }
+    match r.t.view_stands(nv) { Some((x0, _, _, _, true)) => x0; _ => panic("page not shown") }
+  }
+  let wide = family_rig(style=.Tactile, w=951.0, h=669.0)
+  let left = page_x0(wide)
+  debug_assert(left > 200.0 && wide.shows("Spaces") && !wide.shows("3 tabs"), "951x669 stands in two panes, Spaces beside the page: \{left}")
+  wide.sound("951x669")
+  wide.go("tap More\nwait 700")
+  debug_assert(wide.at("Copy Link") is Some((x, _, _, _)) && x > left, "the tray is in the page's pane")
+  wide.sound("951x669 tray")
+  wide.go("tap Close\nwait 700")
+  wide.t.set_ime_inset(300.0)
+  wide.t.resize(951.0, 369.0)
+  let _ = mobile_audit::walk_on(wide.t, 30)
+  debug_assert(page_x0(wide) == left, "the keyboard keeps both panes: \{page_x0(wide)} was \{left}")
+  wide.t.set_ime_inset(0.0)
+  wide.t.resize(669.0, 951.0)
+  let _ = mobile_audit::walk_on(wide.t, 60)
+  debug_assert(page_x0(wide) < 10.0 && wide.shows("3 tabs"), "669x951 is one column")
+  wide.sound("669x951")
+  wide.t.resize(951.0, 669.0)
+  let _ = mobile_audit::walk_on(wide.t, 60)
+  debug_assert(page_x0(wide) == left, "and two again")
+  wide.t.dispose()
+  let phone = family_rig(style=.Tactile, w=852.0, h=393.0)
+  debug_assert(page_x0(phone) < 10.0, "a phone on its side is too low for two")
+  phone.t.dispose()
+}
+
+test "tactile: 951x669, from an empty Work straight to an empty Incognito, nothing private reaches the normal field" {
+  for end in ["Work", "submit"] {
+    for android in [false, true] {
+      let r = family_rig(style=.Tactile, w=951.0, h=669.0, pages=0, android~)
+      let s = r.state
+      r.go("tap New Tab\nwait 500\ntype regular\nwait 300")
+      r.go_incognito()
+      debug_assert(s.is_incognito() && r.shows("Private search or website") && !r.shows("Search or enter website"), "the field on the page is Incognito's own")
+      debug_assert(!s.normal_search_field.focused() && !r.shows("regular"), "the normal field has let go of the keys")
+      r.go("tap Private search or website\nwait 400\ntype privateword\nwait 300")
+      let private = s.active_search_field()
+      debug_assert(private.text() == "privateword" && s.normal_search_field.text() == "regular", "typed to the wrong field: \{s.normal_search_field.text()}")
+      if end == "submit" {
+        r.go("enter\nwait 600")
+        debug_assert(s.manager.v.incognito_tabs.length() == 1 && s.active_search_field().text() == "", "it is sent, in Incognito")
+        r.go("tap Close tab 1\nwait 600")
+      } else {
+        r.press("Spaces")
+      }
+      debug_assert(!s.is_incognito() && s.space_store.v.active_space_id == "space-work", end + ": back in the Space it came from")
+      debug_assert(s.normal_search_field.text() == "regular" && s.incognito_search_field.v.text() == "" && private.text() == "", end + ": a private draft is left")
+      debug_assert(!s.snapshot_json().contains("privateword") && !r.shows("privateword"), end + ": it is nowhere to be read")
+      r.go_incognito()
+      debug_assert(s.is_incognito() && s.active_search_field().text() == "", end + ": Incognito starts empty again")
+      r.t.dispose()
+      assert_all_views_closed(r.t, end)
+    }
+  }
+}
+
+test "tactile: on 375x667 with the keyboard up what is out of sight takes no press, the best match stays at the field" {
+  for scale in [1.0, 1.3] {
+    let r = family_rig(style=.Tactile, w=375.0, h=667.0, scale~)
+    r.go("tap 3 tabs\nwait 650\ntap New Tab\nwait 650")
+    r.keyboard(375.0, 667.0, 260.0)
+    r.sound("\{scale} sites over the keyboard")
+    r.go("type exam\nwait 400")
+    r.sound("\{scale} hits over the keyboard")
+    let field = match r.at("Cancel") { Some((_, y, _, _)) => y; None => panic("no field") }
+    let mut foot = 0.0
+    for name in ["Field guide", "Harbour walks", "Autumn light in the old town"] { if r.at(name) is Some((_, y, _, h)) && y + h > foot { foot = y + h } }
+    debug_assert(foot > 0.0 && foot < field && field - foot < 90.0 * scale, "\{scale}: the best match ends at \{foot}, the field starts at \{field}")
+    let before = r.state.manager.v.tabs.length()
+    r.t.tap(300.0, 40.0)
+    r.rest()
+    debug_assert(r.state.manager.v.tabs.length() == before && r.state.normal_search_field.text() == "exam", "\{scale}: a row out of sight was pressed")
+    r.t.dispose()
+  }
+}
+
+test "tactile: a move is made once, and Back from its answer ends the tray" {
+  for next in ["", "Design", "Personal"] {
+    let r = family_rig(style=.Tactile, android=true)
+    let s = r.state
+    let id = s.active_tab_id().unwrap_or("")
+    let home = fn() { match s.tab_by_id(id) { Some(t) => t.space_id.unwrap_or(""); None => "" } }
+    r.go("tap More\nwait 600")
+    let mid = fn(name : String) -> (Double, Double) { match r.at(name) { Some((x, y, w, h)) => (x + w / 2.0, y + h / 2.0); None => panic("no card " + name) } }
+    let first = mid("Move to Design")
+    let second = if next == "" { first } else { mid("Move to " + next) }
+    r.t.tap(first.0, first.1)
+    if next != "" { r.t.tap(second.0, second.1) }
+    r.rest()
+    debug_assert(home() == "space-design", next + ": a second press moved it again, to " + home())
+    if next != "" { r.t.dispose(); continue }
+    debug_assert(r.shows("Moved to Design"), "the tray says so")
+    r.t.back()
+    r.rest()
+    debug_assert(home() == "space-design" && !r.shows("Moved to Design") && !r.shows("Move to Design"), "Back ends the tray")
+    debug_assert(r.shows("2 tabs") && s.space_store.v.active_space_id == "space-work" && s.active_tab_id() != Some(id), "as Stay does")
+    r.press("More")
+    debug_assert(r.shows("Share") && !r.shows("Go There"), "the tray starts at its menu again")
+    r.t.back()
+    r.rest()
+    s.select_tab(id)
+    r.rest()
+    debug_assert(r.shows("1 tab") && s.space_store.v.active_space_id == "space-design", "and the Space follows the tab opened")
+    r.t.dispose()
+  }
+}
+
+test "tactile: a tab's title is whole beside its close key, one to a line in a narrow pane, as a name is in the tray" {
+  let title = "Autumn light in the old town"
+  for at in [(951.0, 669.0, 1.0, 1), (669.0, 951.0, 1.0, 3), (393.0, 852.0, 1.0, 2), (375.0, 667.0, 1.3, 1)] {
+    let r = family_rig(style=.Tactile, w=at.0, h=at.1, scale=at.2, at=1)
+    let tag = "\{at.0}x\{at.1} at \{at.2}"
+    let (x, y, w, _) = match r.at("Tab 1, " + title) { Some(b) => b; None => panic(tag + ": no card") }
+    let (x2, y2, _, _) = match r.at("Tab 2, Harbour walks") { Some(b) => b; None => panic(tag + ": no second card") }
+    debug_assert((y2 > y) == (at.3 == 1) && (at.3 == 1 || x2 > x), tag + ": columns")
+    let (cx, cy, cw, ch) = match r.at("Close tab 1") { Some(b) => b; None => panic(tag + ": no close key") }
+    debug_assert(cw >= 44.0 && ch >= 44.0 && cx + cw <= x + w + 0.5, tag + ": the close key is \{cw}x\{ch}")
+    let (_, ty, _, _) = match r.t.rect_of(title) { Some(b) => b; None => panic(tag + ": the title is cut") }
+    debug_assert(ty >= cy + ch - 0.5 && !mobile_audit::words_cut(r.t, title), tag + ": the title runs under the close key")
+    r.t.tap(cx + cw / 2.0, cy + ch / 2.0)
+    r.rest()
+    debug_assert(r.state.manager.v.tabs.length() == 2 && r.state.shell_tab.untracked() == 1, tag + ": the key closes, never opens")
+    r.state.select_shell_tab(0)
+    r.rest()
+    r.go("tap More\nwait 600")
+    for name in ["Work", "Design", "Personal"] { debug_assert(!mobile_audit::words_cut(r.t, name), tag + ": " + name + " is cut") }
+    r.sound(tag + " tray")
+    r.t.dispose()
+  }
+}
+
+test "tactile: a double tap is one: the second is no answer to what the first brought, one made after it is" {
+  for android in [false, true] {
+    for frames in [0, 5, 10, 15] {
+      for to in ["Design", "Personal"] {
+        let r = family_rig(style=.Tactile, android~)
+        let s = r.state
+        let id = s.active_tab_id().unwrap_or("")
+        r.go("tap More\nwait 600")
+        let twice = fn(name : String) {
+          let (x, y, w, h) = match r.at(name) { Some(at) => at; None => panic("not there: " + name) }
+          r.t.tap(x + w / 2.0, y + h / 2.0)
+          let _ = mobile_audit::walk_on(r.t, frames)
+          r.t.tap(x + w / 2.0, y + h / 2.0)
+          r.rest()
+        }
+        twice("Move to " + to)
+        debug_assert(s.space_store.v.active_space_id == "space-work" && s.active_tab_id() != Some(id), "\{to} \{frames}: the second tap answered")
+        if frames == 0 && !r.shows("Moved to " + to) { r.t.dispose(); continue }
+        if to == "Personal" {
+          debug_assert(r.shows("Go There"), "\{to} \{frames}: the answers are gone")
+          r.press("Go There")
+          debug_assert(s.active_tab_id() == Some(id) && !r.shows("Go There"), "\{to} \{frames}: a tap of its own does")
+        }
+        r.t.dispose()
+      }
+    }
+  }
+}
+
+test "tactile: the page's menu and its choice of a Space go with their page, the word that it moved stays" {
+  for way in ["another", "closed", "incognito"] {
+    for step in ["menu", "done", "at once"] {
+      let r = family_rig(style=.Tactile)
+      let s = r.state
+      let tag = way + ", " + step
+      let was = match s.active_tab_id() { Some(id) => id; None => panic("no tab") }
+      r.press("More")
+      if step == "done" { r.press("Move to Design") }
+      let copy = r.at("Copy Link")
+      match way {
+        "another" => { let _ = s.open_url("https://incoming.example.org") }
+        "closed" => { let _ = s.close_tab(if step == "done" { s.active_tab_id().unwrap_or("") } else { was }) }
+        _ => { let _ = s.open_url("https://private.example.com", incognito=true) }
+      }
+      if step == "at once" && copy is Some((x, y, w, h)) { r.t.tap(x + w / 2.0, y + h / 2.0) }
+      r.rest()
+      debug_assert(!r.shows("Copy Link") && !r.shows("Move to Design") && r.shows("Moved to Design") == (step == "done"), tag + ": what the tray says")
+      debug_assert(r.t.clipboard() == "", tag + ": copied " + r.t.clipboard())
+      if step == "done" { r.press("Go There"); debug_assert(s.active_tab_id() == Some(was), tag + ": gone to another") }
+      r.t.dispose()
+      assert_all_views_closed(r.t, tag)
+    }
+  }
+}
+
+test "tactile: 3D sunset cat shares GPU3D lifecycle, 0 idle frames over 10s, and never mounts over Reading or occupied Spaces" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let (r, cleanup) = family_gpu3d_rig(pages=3, at=0, style=.Tactile, passes, hostapi::gpu3d_pipeline_ready)
+  // Reading & Tray open: 0 live GPU3D resources, 0 passes, 0 idle frames over 10s.
+  passes.v = 0
+  debug_assert(ui::gpu3d_live_count() == 0, "tactile reading must hold 0 live GPU3D resources")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="tactile-gpu3d-reading-10s")
+  debug_assert(passes.v == 0, "tactile reading must issue 0 GPU3D passes")
+  r.press("More")
+  debug_assert(ui::gpu3d_live_count() == 0 && passes.v == 0, "tactile tray open must hold 0 cat")
+  r.press("Close")
+  // Occupied Spaces: 0 live GPU3D resources.
+  r.press("3 tabs")
+  debug_assert(ui::gpu3d_live_count() == 0, "tactile occupied Spaces must hold 0 live GPU3D resources")
+  // Empty Search: 3D cat active, then 0 idle frames over 10s.
+  r.press("New Tab")
+  debug_assert(ui::gpu3d_live_count() > 0 && passes.v > 0, "tactile empty Search must render 3D GPU cat")
+  passes.v = 0
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="tactile-gpu3d-empty-search-10s")
+  debug_assert(passes.v == 0, "tactile idle empty Search must issue 0 GPU3D passes over 10s")
+  // Typing Search: 3D cat looks down (animates down=1.0 via GPU3D passes) and settles; clearing input restores resting pose.
+  passes.v = 0
+  r.t.type_text("harbour")
+  r.rest()
+  debug_assert(ui::gpu3d_live_count() > 0 && passes.v > 0, "tactile typing Search must animate 3D cat look-down")
+  passes.v = 0
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="tactile-gpu3d-typing-settled")
+  debug_assert(passes.v == 0, "tactile typing Search must settle to 0 idle passes")
+  r.press("Clear")
+  debug_assert(r.state.active_search_field().text() == "" && ui::gpu3d_live_count() > 0 && passes.v > 0, "clearing input must restore 3D cat pose")
+  r.press("Cancel")
+  debug_assert(ui::gpu3d_live_count() == 0, "returning to tactile Reading must drop GPU3D resources to 0")
+  // Empty Space & Incognito: 3D cat active, and Incognito board hides regular Spaces row.
+  r.press("3 tabs")
+  r.press("Personal")
+  debug_assert(r.shows("No tabs in Personal") && ui::gpu3d_live_count() > 0, "tactile empty Space must render 3D GPU cat")
+  r.press("Incognito")
+  debug_assert(r.shows("No tabs in Incognito") && !r.shows("Personal") && ui::gpu3d_live_count() > 0, "tactile empty Incognito must render 3D GPU cat and hide Spaces row")
+  r.press("Settings")
+  debug_assert(ui::gpu3d_live_count() == 0, "tactile Settings must hold 0 live GPU3D resources")
+  cleanup()
+  debug_assert(ui::gpu3d_live_count() == 0, "disposed tactile rig must leak 0 GPU3D resources")
+}
+
+test "tactile: keys, the track, cards that close in or come, and Undo all go on the compositor, nothing laid out on the way" {
+  for w in [393.0, 375.0] {
+    let r = family_rig(style=.Tactile, w~, at=1)
+    let mid = fn(name : String) -> (Double, Double) { match r.at(name) { Some((x, y, w, h)) => (x + w / 2.0, y + h / 2.0); None => panic("not there: " + name) } }
+    let goes = fn(label : String, does : () -> Unit) {
+      let changed : Array[Bool] = []
+      let laid = mobile_audit::motion_laid(r.t, does, frames=40, changed~)
+      debug_assert(laid.length() > 3, "\{label}: \{laid.length()} frames is no motion")
+      if mobile_audit::motion_fault(laid, exempt=0, changed~, opens=1) is Some(f) { panic(label + ": " + f) }
+      r.rest()
+      mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label~)
+    }
+    let (kx, ky) = mid("New Tab")
+    goes("a key down", fn() { r.t.press_at(kx, ky) })
+    r.t.release(kx, ky + 400.0)
+    r.rest()
+    let (cx, cy) = mid("Close tab 1")
+    goes("the others close in", fn() { r.t.tap(cx, cy) })
+    let (ux, uy) = mid("Undo")
+    goes("it comes back", fn() { r.t.tap(ux, uy) })
+    debug_assert(r.shows("Tab 3, Field guide"), "all three again")
+    let (ix, iy) = mid("Incognito")
+    goes("the track", fn() { r.t.tap(ix, iy) })
+    let (sx, sy) = mid("Spaces")
+    goes("and back, turned round on its way", fn() { r.t.tap(sx, sy); let _ = mobile_audit::walk_on(r.t, 3); r.t.tap(ix, iy); let _ = mobile_audit::walk_on(r.t, 3); r.t.tap(sx, sy) })
+    debug_assert(r.shows("Tab 1, Autumn light in the old town"), "back with the tabs")
+    r.t.dispose()
+  }
+}

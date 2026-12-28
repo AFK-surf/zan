@@ -28,8 +28,10 @@ struct FamilyState {
   beside : signals::Signal[Bool]
   here : () -> String
   accent : () -> Int64
+  skin : () -> RetroSkin
   dark : () -> Bool
   search_here : () -> Bool
+  tactile : () -> Bool
   hits_cache : signals::Ref[Option[(String, Int, Bool, Option[String], Array[mobile_core::SuggestionItem], Array[String], Map[String, Int])]]
 }
 
@@ -47,8 +49,9 @@ fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) 
   FamilyState::{
     app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
     searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
-    here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), dark: dark_now,
+    here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), skin: family_look(root, fn() { retro_skin_of(space()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
+    tactile: family_look(root, fn() { let _ = app.settings_rev.get(); app.manager.v.settings.ui_style == mobile_core::UiStyle::Tactile }),
     hits_cache: signals::ref_new(None),
   }
 }
@@ -285,14 +288,23 @@ fn family_panes(v : view::View) -> Option[(Double, Double)] {
   if v.window_w() > h && h >= 480.0 { mobile_ui::stack_panes_here(v) } else { None }
 }
 
+///| Mounts `family` or `tactile` for the active `UiStyle`, switching live while keeping tabs, drafts, and active page.
+#render_thread
+fn family_styled(v : view::View, s : FamilyState, family~ : (view::View, FamilyState) -> Unit, tactile~ : (view::View, FamilyState) -> Unit) -> Unit {
+  v.switch_by(s.tactile, fn(at, on) { if on { tactile(at.fill(), s) } else { family(at.fill(), s) } })
+}
+
 #render_thread
 fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shield_confirmed : signals::Signal[Bool]) -> Unit {
   let s = FamilyState::new(root, app, dark)
   let incognito_blocked = fn() { app.should_exclude_from_capture() && !shield_confirmed.get() }
+  let is_dark = fn() { (s.tactile)() || (s.dark)() }
+  let accent = family_look(root, fn() { family_accent(s.space(), is_dark()) })
   mobile_tokens::provide_preset(root, fn() {
-    mobile_tokens::MobilePreset::default().with_cta(.Ink).with_canvas(.OledBlack).with_dark((s.dark)()).with_brand((s.accent)())
+    let look = mobile_tokens::MobilePreset::default().with_canvas(.OledBlack).with_dark(is_dark()).with_brand(accent())
+    if (s.tactile)() { retro_look(look) } else { look.with_cta(.Ink) }
   })
-  root.reacts(s.dark, hostapi::set_dark)
+  root.reacts(is_dark, hostapi::set_dark)
   let _ = root.fill()
   let split = root.memo(fn() { family_panes(root) is Some(_) })
   s.settle(signals::untracked(split))
@@ -329,20 +341,20 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
       return
     }
     let _ = mobile_ui::NavStack(
-      host, nav=s.stack, panes=fn() { family_panes(root) }, root=fn(v) { family_spaces(v, s) }, rest=fn(v) { v.show(fn() { s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) }) },
+      host, nav=s.stack, panes=fn() { family_panes(root) }, root=fn(v) { family_styled(v, s, family=family_spaces, tactile=family_spaces) }, rest=fn(v) { v.show(fn() { s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) }) },
       page=fn(v, route) {
         match route {
           Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) })
-          Settings => family_settings(v, s)
-          SearchEngines => family_engines(v, s)
-          OpenTo => family_open_to(v, s)
-          Archive => family_archive(v, s)
-          Sync => family_sync(v, s)
-          About => family_about(v, s)
+          Settings => family_styled(v, s, family=family_settings, tactile=family_settings)
+          SearchEngines => family_styled(v, s, family=family_engines, tactile=family_engines)
+          OpenTo => family_styled(v, s, family=family_open_to, tactile=family_open_to)
+          Archive => family_styled(v, s, family=family_archive, tactile=family_archive)
+          Sync => family_styled(v, s, family=family_sync, tactile=family_sync)
+          About => family_styled(v, s, family=family_about, tactile=family_about)
         }
       },
     )
-    let _ = mobile_ui::ToastOverlay(host, host=s.toasts)
+    let _ = host.box(fn(at) { let _ = mobile_ui::ToastOverlay(retro_floats(at, s), host=s.toasts) })
   })
 }
 

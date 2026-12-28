@@ -55,6 +55,19 @@ pub fn OpenTo::key(self : OpenTo) -> String { match self { Search => "search"; S
 
 pub fn OpenTo::from_key(k : String) -> OpenTo { match k { "spaces" => OpenTo::Spaces; _ => OpenTo::Search } }
 
+///| What the whole of the app is drawn as.
+#derive(Eq)
+pub enum UiStyle {
+  Family
+  Tactile
+}
+
+pub fn UiStyle::default() -> UiStyle { UiStyle::Family }
+
+pub fn UiStyle::key(self : UiStyle) -> String { match self { Family => "family"; Tactile => "tactile" } }
+
+pub fn UiStyle::from_key(k : String) -> UiStyle { match k { "tactile" => UiStyle::Tactile; _ => UiStyle::Family } }
+
 #derive(Eq)
 pub enum StartupSurface {
   Search
@@ -67,10 +80,11 @@ pub struct MobileSettings {
   pub search_engine : SearchEngine
   pub archive_after : ArchiveAfter
   pub mut sync_feature_enabled : Bool
+  pub ui_style : UiStyle
 }
 
 pub fn MobileSettings::default() -> MobileSettings {
-  MobileSettings::{ open_to: OpenTo::default(), search_engine: SearchEngine::default(), archive_after: ArchiveAfter::default(), sync_feature_enabled: false }
+  MobileSettings::{ open_to: OpenTo::default(), search_engine: SearchEngine::default(), archive_after: ArchiveAfter::default(), sync_feature_enabled: false, ui_style: UiStyle::default() }
 }
 
 #derive(Eq)
@@ -371,6 +385,8 @@ fn tabs_write_snapshot_json(self : TabManager, sb : StringBuilder) -> Unit {
   json::write_json_string(sb, self.settings.archive_after.key())
   sb.write_string(",\"sync_feature_enabled\":")
   sb.write_string(if self.settings.sync_feature_enabled { "true" } else { "false" })
+  sb.write_string(",\"ui_style\":")
+  json::write_json_string(sb, self.settings.ui_style.key())
   sb.write_string("},\"next_id\":")
   sb.write_string(self.next_id.to_string())
   sb.write_string("}")
@@ -414,6 +430,7 @@ fn tabs_from_snapshot_value(doc : json::JsonValue) -> Result[TabManager, String]
         Some(v) => json::as_bool(v).unwrap_or(false)
         None => false
       },
+      ui_style: UiStyle::from_key(tabs_str(s, "ui_style").unwrap_or("family")),
     }
     Some(_) => return Err("snapshot settings must be object")
     None => MobileSettings::default()

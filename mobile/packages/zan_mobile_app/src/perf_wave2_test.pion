@@ -10,8 +10,9 @@ import "signals"
 import "ui"
 import "view"
 
-fn w2_rig_many(n_tabs : Int, w~ : Double = 393.0, h~ : Double = 852.0, at~ : Int = 1) -> FamilyRig {
+fn w2_rig_many(n_tabs : Int, w~ : Double = 393.0, h~ : Double = 852.0, at~ : Int = 1, style~ : mobile_core::UiStyle = mobile_core::UiStyle::Family) -> FamilyRig {
   let state = MobileAppState::new(clock=fn() { 1000L })
+  if style != .Family { state.set_ui_style(style) }
   let t = ui::Tester::tree(fn(root) {
     mobile_tokens::provide_safe_area(root, 59.0, 34.0)
     app_root_with_state(root, state, dark=fn() { false })
@@ -62,29 +63,32 @@ test "perf_wave2: 5 shell screens (Spaces, Search, Reading, Tray, Settings) matc
   r_settings.rest()
   let h_settings = r_settings.t.frame_hash()
   r_settings.t.dispose()
-  // Baseline main@4f6c426a (before top-level Sync row): 6993097756632075068L.
-  debug_assert(h_settings == 1551092969951675374L, "Settings frame_hash mismatch: got \{h_settings}")
+  // Baseline 61a6e070 (before top-level Style row): 1551092969951675374L.
+  debug_assert(h_settings == 8270227977875364105L, "Settings frame_hash mismatch: got \{h_settings}")
 }
 
-test "perf_wave2: spaces virtualization keeps instances, nodes, and live signals O(1) from 50 to 200 tabs" {
-  let r50 = w2_rig_many(50, at=1)
-  let insts50 = mobile_audit::insts_drawn(r50.t)
-  let nodes50 = mobile_audit::tree_nodes()
-  let sigs50 = signals::live_node_count()
-  r50.t.dispose()
+test "perf_wave2: spaces virtualization keeps instances, nodes, and live signals O(1) from 50 to 200 tabs in both Family and Tactile" {
+  for style in [mobile_core::UiStyle::Family, .Tactile] {
+    let tag = style.key()
+    let r50 = w2_rig_many(50, at=1, style~)
+    let insts50 = mobile_audit::insts_drawn(r50.t)
+    let nodes50 = mobile_audit::tree_nodes()
+    let sigs50 = signals::live_node_count()
+    r50.t.dispose()
 
-  let r200 = w2_rig_many(200, at=1)
-  let insts200 = mobile_audit::insts_drawn(r200.t)
-  let nodes200 = mobile_audit::tree_nodes()
-  let sigs200 = signals::live_node_count()
-  r200.t.dispose()
+    let r200 = w2_rig_many(200, at=1, style~)
+    let insts200 = mobile_audit::insts_drawn(r200.t)
+    let nodes200 = mobile_audit::tree_nodes()
+    let sigs200 = signals::live_node_count()
+    r200.t.dispose()
 
-  debug_assert(insts200 <= 650, "200-tab Spaces insts should stay bounded (<=650), got \{insts200}")
-  debug_assert(nodes200 <= 300, "200-tab Spaces nodes should stay bounded (<=300), got \{nodes200}")
-  debug_assert(sigs200 <= 2500, "200-tab Spaces live signals should stay bounded (<=2500), got \{sigs200}")
-  debug_assert(insts200 <= insts50 + 30, "200-tab insts (\{insts200}) should stay O(1) vs 50-tab (\{insts50})")
-  debug_assert(nodes200 <= nodes50 + 10, "200-tab nodes (\{nodes200}) should stay O(1) vs 50-tab (\{nodes50})")
-  debug_assert(sigs200 <= sigs50 + 600, "200-tab live signals (\{sigs200}) should stay bounded vs 50-tab (\{sigs50})")
+    debug_assert(insts200 <= 650, "\{tag}: 200-tab Spaces insts should stay bounded (<=650), got \{insts200}")
+    debug_assert(nodes200 <= 300, "\{tag}: 200-tab Spaces nodes should stay bounded (<=300), got \{nodes200}")
+    debug_assert(sigs200 <= 2500, "\{tag}: 200-tab Spaces live signals should stay bounded (<=2500), got \{sigs200}")
+    debug_assert(insts200 <= insts50 + 30, "\{tag}: 200-tab insts (\{insts200}) should stay O(1) vs 50-tab (\{insts50})")
+    debug_assert(nodes200 <= nodes50 + 10, "\{tag}: 200-tab nodes (\{nodes200}) should stay O(1) vs 50-tab (\{nodes50})")
+    debug_assert(sigs200 <= sigs50 + 600, "\{tag}: 200-tab live signals (\{sigs200}) should stay bounded vs 50-tab (\{sigs50})")
+  }
 }
 
 test "perf_wave2: fine-grained domain signals cap duo two-pane fan-out" {
@@ -173,31 +177,34 @@ test "perf_wave2: persist_normal_state skips encoding when persist_worker is Non
   state.dispose()
 }
 
-test "perf_wave2: P1 virtualized Spaces end_room keeps last card clear of New Tab FAB on 50 and 200 tabs" {
-  for n in [50, 200] {
-    let r = w2_rig_many(n, at=1)
-    let tabs = r.state.space_store.v.tabs_in_space("space-work")
-    let last_id = tabs[tabs.length() - 1].id
-    for _i in 0..<40 {
-      r.t.wheel(200.0, 400.0, 4000.0)
-      r.t.frame()
+test "perf_wave2: P1 virtualized Spaces end_room keeps last card clear of New Tab button on 50 and 200 tabs in both Family and Tactile" {
+  for style in [mobile_core::UiStyle::Family, .Tactile] {
+    let tag = style.key()
+    for n in [50, 200] {
+      let r = w2_rig_many(n, at=1, style~)
+      let tabs = r.state.space_store.v.tabs_in_space("space-work")
+      let last_id = tabs[tabs.length() - 1].id
+      for _i in 0..<40 {
+        r.t.wheel(200.0, 400.0, 4000.0)
+        r.t.frame()
+      }
+      r.rest()
+      let fabs = r.t.all(view::Role::Button, label="New Tab")
+      debug_assert(fabs.length() == 1, "\{tag}: expected New Tab button for \{n} tabs")
+      let (_fx, fy, _fw, _fh) = fabs[0].rect
+      let last_label = "Tab \{n}, Article \{n - 1} on site \{n - 1}"
+      let cards = r.t.all(view::Role::Button, label=last_label)
+      debug_assert(cards.length() == 1, "\{tag}: expected last card \{last_label} visible at bottom for \{n} tabs")
+      let (cx, cy, cw, ch) = cards[0].rect
+      debug_assert(cy + ch <= fy + 0.5, "\{tag} P1: last card bottom (\{cy + ch}) overlaps New Tab top (\{fy}) for \{n} tabs")
+      r.t.tap(cx + cw - 30.0, cy + 90.0)
+      r.rest()
+      debug_assert(r.state.shell_tab.untracked() == 0, "\{tag} P1: tapping last card must enter reading shell tab for \{n} tabs")
+      debug_assert(r.state.space_store.v.surface == mobile_core::MobileSurface::Reading, "\{tag} P1: tapping last card must stay in Reading, not Search, for \{n} tabs")
+      debug_assert(r.state.active_tab_id() == Some(last_id), "\{tag} P1: tapping last card must select last tab for \{n} tabs")
+      debug_assert(r.t.rect_of("Search or enter website") is None, "\{tag} P1: tapping last card must not open Search for \{n} tabs")
+      r.t.dispose()
     }
-    r.rest()
-    let fabs = r.t.all(view::Role::Button, label="New Tab")
-    debug_assert(fabs.length() == 1, "expected New Tab FAB for \{n} tabs")
-    let (_fx, fy, _fw, _fh) = fabs[0].rect
-    let last_label = "Tab \{n}, Article \{n - 1} on site \{n - 1}"
-    let cards = r.t.all(view::Role::Button, label=last_label)
-    debug_assert(cards.length() == 1, "expected last card \{last_label} visible at bottom for \{n} tabs")
-    let (cx, cy, cw, ch) = cards[0].rect
-    debug_assert(cy + ch <= fy + 0.5, "P1: last card bottom (\{cy + ch}) overlaps New Tab FAB top (\{fy}) for \{n} tabs")
-    r.t.tap(cx + cw - 30.0, cy + 90.0)
-    r.rest()
-    debug_assert(r.state.shell_tab.untracked() == 0, "P1: tapping last card must enter reading shell tab for \{n} tabs")
-    debug_assert(r.state.space_store.v.surface == mobile_core::MobileSurface::Reading, "P1: tapping last card must stay in Reading, not Search, for \{n} tabs")
-    debug_assert(r.state.active_tab_id() == Some(last_id), "P1: tapping last card must select last tab for \{n} tabs")
-    debug_assert(r.t.rect_of("Search or enter website") is None, "P1: tapping last card must not open Search for \{n} tabs")
-    r.t.dispose()
   }
 }
 

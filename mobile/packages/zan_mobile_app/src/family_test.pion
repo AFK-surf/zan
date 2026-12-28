@@ -16,8 +16,9 @@ fn family_open(t : ui::Tester, state : MobileAppState, url : String, title : Str
   match state.browser_for(tab.id) { Some(nv) => t.browser_page(nv.id(), title~, loading=false); None => panic("no view for " + url) }
 }
 
-fn family_rig(w~ : Double = 393.0, h~ : Double = 852.0, dark~ : Bool = false, android~ : Bool = false, scale~ : Double = 1.0, pages~ : Int = 3, at~ : Int = 0, clock~ : () -> Int64 = fn() { 1000L }, boot~ : (MobileAppState) -> Unit = fn(_s) { () }) -> FamilyRig {
+fn family_rig(w~ : Double = 393.0, h~ : Double = 852.0, dark~ : Bool = false, android~ : Bool = false, scale~ : Double = 1.0, pages~ : Int = 3, at~ : Int = 0, clock~ : () -> Int64 = fn() { 1000L }, style~ : mobile_core::UiStyle = mobile_core::UiStyle::Family, boot~ : (MobileAppState) -> Unit = fn(_s) { () }) -> FamilyRig {
   let state = MobileAppState::new(clock~)
+  if style != .Family { state.set_ui_style(style) }
   let t = ui::Tester::tree(fn(root) {
     mobile_tokens::provide_safe_area(root, 59.0, 34.0)
     app_root_with_state(root, state, dark=fn() { dark })
@@ -81,8 +82,9 @@ fn FamilyRig::press(self : FamilyRig, name : String) -> Unit {
   self.rest()
 }
 
-///| Opens Incognito from its card, past the edge of the row of Spaces.
+///| Opens Incognito from its card, past the edge of the row of Spaces, or by the tactile switch over them.
 fn FamilyRig::go_incognito(self : FamilyRig) -> Unit {
+  if self.shows("Spaces") && self.state.manager.v.settings.ui_style == .Tactile { self.press("Incognito"); return }
   let (x, y, w, h) = match self.at("Design") { Some(at) => at; None => panic("no Spaces") }
   self.t.drag(x + w / 2.0, y + h / 2.0, x + w / 2.0 - 220.0, y + h / 2.0)
   self.rest()
@@ -904,20 +906,21 @@ test "family: Undo lasts as long as its toast, held or not, and goes with it" {
   }
 }
 
-///| How much the search's `Cancel` is seen (0 to 1) and where it stands.
+///| How much the search's `Cancel`, in keys its `Go`, is seen (0 to 1) and where it stands.
 fn FamilyRig::search_seen(self : FamilyRig) -> (Double, Double) {
-  for word in self.t.words() { if word.0 == "Cancel" { return (word.5, word.2) } }
+  let key = if self.state.manager.v.settings.ui_style == .Tactile { "Go" } else { "Cancel" }
+  for word in self.t.words() { if word.0 == key { return (word.5, word.2) } }
   (0.0, 0.0)
 }
 
 test "family: the page turns to its search and back on the way, nothing laid out again, the field typed in from the first" {
-  for look in [(393.0, 852.0, false), (951.0, 669.0, false), (393.0, 852.0, true)] {
-    let (w, h, still) = look
-    let r = family_rig(w~, h~)
+  for look in [(393.0, 852.0, false, mobile_core::UiStyle::Family), (951.0, 669.0, false, .Family), (393.0, 852.0, true, .Family), (393.0, 852.0, false, .Tactile), (951.0, 669.0, false, .Tactile), (393.0, 852.0, true, .Tactile)] {
+    let (w, h, still, style) = look
+    let r = family_rig(w~, h~, style~)
     r.t.set_reduce_motion(still)
     r.rest()
     let field = r.state.normal_search_field
-    let tag = "\{w}x\{h}, reduced \{still}"
+    let tag = "\{style.key()} \{w}x\{h}, reduced \{still}"
     let tap = fn(name : String) { match r.at(name) { Some((x, y, w, h)) => r.t.tap(x + w / 2.0, y + h / 2.0); None => panic(tag + ": not there: " + name) } }
     let track = fn(name : String) -> Array[(Double, Double)] {
       let seen : Array[(Double, Double)] = []
@@ -1000,12 +1003,12 @@ test "family: one setting picked while the saved ones are read changes that one 
           _ => mobile_core::MobileSettings::{ ..was, archive_after: .Hours24 }
         }
       }
-      let disk = mobile_core::MobileSettings::{ open_to: .Spaces, search_engine: .DuckDuckGo, archive_after: .Never, sync_feature_enabled: true }
+      let disk = mobile_core::MobileSettings::{ open_to: .Spaces, search_engine: .DuckDuckGo, archive_after: .Never, sync_feature_enabled: true, ui_style: .Tactile }
       let seed = mobile_core::MobileSpaceStore::new()
       seed.tabs.settings = if same { picked(disk) } else { disk }
       s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
       r.rest()
-      let said = fn(x : mobile_core::MobileSettings) { "\{x.open_to.key()} \{x.search_engine.key()} \{x.archive_after.key()} \{x.sync_feature_enabled}" }
+      let said = fn(x : mobile_core::MobileSettings) { "\{x.open_to.key()} \{x.search_engine.key()} \{x.archive_after.key()} \{x.sync_feature_enabled} \{x.ui_style.key()}" }
       let (got, want) = (said(s.manager.v.settings), said(picked(disk)))
       debug_assert(got == want, "\{tag}: \{got}, not \{want}")
       let n = saves()
@@ -1506,10 +1509,12 @@ test "family: 3D cat surfaces pass 375x667 1.3x contrast and 852x393 / 667x375 l
 fn family_gpu3d_rig(
   pages~ : Int = 3,
   at~ : Int = 0,
+  style~ : mobile_core::UiStyle = mobile_core::UiStyle::Family,
   passes : signals::Ref[Int],
   status : Int,
 ) -> (FamilyRig, () -> Unit) {
   let state = MobileAppState::new(clock=fn() { 1000L })
+  if style != .Family { state.set_ui_style(style) }
   let prev_supported : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
   let prev_destroy : signals::Ref[(Int) -> Unit] = signals::ref_new(fn(_) { () })
   let t = ui::Tester::tree(fn(root) {

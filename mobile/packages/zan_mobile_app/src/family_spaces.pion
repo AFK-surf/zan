@@ -1,9 +1,11 @@
 ///| Every Space and the tabs of the open one.
 
+import "hostapi"
 import "invar_icons"
 import "mobile_core"
 import "mobile_tokens"
 import "mobile_ui"
+import "paint"
 import "signals"
 import "view"
 
@@ -14,6 +16,16 @@ let family_space_least : Double = 96.0
 ///| How tall the head of a tab's card is, and the whole of it.
 let family_tab_head_h : Double = 36.0
 let family_tab_h : Double = 168.0
+let retro_space_h : Double = 88.0
+let retro_space_least : Double = 82.0
+let retro_tab_h : Double = 148.0
+let retro_tab_r : Double = 22.0
+let retro_new_h : Double = 56.0
+let retro_new_w : Double = 172.0
+
+fn retro_day(day : mobile_core::TabDay) -> String { match day { Today => "Today"; Yesterday => "Yesterday"; Earlier => "Earlier" } }
+
+fn retro_day_h(v : view::View) -> Double { mobile_tokens::style_line_of(v, .Title2) + mobile_tokens::sp_24 + mobile_tokens::sp_12 }
 
 ///| How wide what holds `v` is laid out.
 fn family_wide(v : view::View) -> Double { match v.laid_size_told() { Some((w, _)) => w; None => v.window_w() } }
@@ -35,6 +47,7 @@ fn family_tab_columns(w : Double) -> Int {
 #derive(Eq)
 enum SpacesRow {
   Empty(String)
+  DayHeader(mobile_core::TabDay)
   TabRow(String, Int, Int, Array[String])
 }
 
@@ -78,11 +91,55 @@ fn family_build_spaces_layout(space_id : String, cols : Int, ids : Array[String]
   SpacesLayout::{ space_id, cols: per, keys, rows, places }
 }
 
+fn family_build_spaces_layout_tactile(space_id : String, cols : Int, tabs : Array[mobile_core::MobileTab], now_ms : Int64, offset_min : Int) -> SpacesLayout {
+  let keys : Array[String] = []
+  let rows : Map[String, SpacesRow] = Map::new()
+  let places : Map[String, Int] = Map::new()
+  let groups = mobile_core::tabs_by_day(tabs, now_ms, offset_min)
+  if groups.length() == 0 {
+    let k = "empty:" + space_id
+    keys.push(k)
+    rows.set(k, SpacesRow::Empty(space_id))
+    return SpacesLayout::{ space_id, cols, keys, rows, places }
+  }
+  let per = if cols < 1 { 1 } else { cols }
+  let mut place = 0
+  for g in groups {
+    let (day, list) = g
+    let dk = "day:" + space_id + ":" + retro_day(day)
+    keys.push(dk)
+    rows.set(dk, SpacesRow::DayHeader(day))
+    let n = list.length()
+    let n_rows = (n + per - 1) / per
+    for r in 0..<n_rows {
+      let row_ids : Array[String] = []
+      let mut rk = "row:" + space_id + ":" + retro_day(day) + ":\{per}:\{r}:\{place}:"
+      for i in 0..<per {
+        let idx = r * per + i
+        if idx < n {
+          let tid = list[idx].id
+          row_ids.push(tid)
+          places.set(tid, place)
+          place += 1
+          if i > 0 { rk = rk + "," }
+          rk = rk + tid
+        }
+      }
+      keys.push(rk)
+      rows.set(rk, SpacesRow::TabRow(space_id, per, r, row_ids))
+    }
+  }
+  SpacesLayout::{ space_id, cols: per, keys, rows, places }
+}
+
 #render_thread
 fn family_spaces(v : view::View, s : FamilyState) -> Unit {
+  let tactile = signals::untracked(s.tactile)
   let page = mobile_ui::screen(v)
-  let top = fn(c : view::View) { mobile_tokens::safe_top(c) + mobile_tokens::sp_8 }
-  let foot = fn(c : view::View) { mobile_tokens::foot_of(c) + mobile_tokens::fab_d + mobile_tokens::sp_24 }
+  let top = fn(c : view::View) { mobile_tokens::safe_top(c) + (if tactile { mobile_tokens::sp_4 } else { mobile_tokens::sp_8 }) }
+  let foot = fn(c : view::View) {
+    if tactile { family_foot(c) + retro_new_h + mobile_tokens::sp_24 } else { mobile_tokens::foot_of(c) + mobile_tokens::fab_d + mobile_tokens::sp_24 }
+  }
   let sc = view::Scroll::list()
   let _ = page.box(fn(root) {
     let _ = root.fill()
@@ -93,10 +150,16 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
       let (tabs, open) = (port.keyed_by(fn() { s.tabs_here() }, fn(t) { t.id }), port.selected(fn() { s.app.active_tab_id() }))
       let layout_ref : signals::Ref[SpacesLayout] = signals::ref_new(SpacesLayout::{ space_id: "", cols: 2, keys: [], rows: Map::new(), places: Map::new() })
       let keys = fn() -> Array[String] {
-        let cur = family_build_spaces_layout((s.here)(), columns(), family_ids(s.tabs_here(), fn(t) { t.id }))
+        let cur = if tactile {
+          let now = s.app.now()
+          family_build_spaces_layout_tactile((s.here)(), columns(), s.tabs_here(), now, hostapi::utc_offset_min(now.to_double()))
+        } else {
+          family_build_spaces_layout((s.here)(), columns(), family_ids(s.tabs_here(), fn(t) { t.id }))
+        }
         layout_ref.v = cur
         cur.keys
       }
+      let row_est = if tactile { retro_tab_h + retro_gap } else { family_tab_h + mobile_tokens::grid_gap_y }
       let _ = port.fill().scrolls_window(
         sc,
         keys,
@@ -115,11 +178,33 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
                 show_cat,
                 fn() { "No tabs in " + s.space().title },
                 fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } },
+                tactile~,
               )
             }
+            DayHeader(day) => {
+              let _ = row_v.shrink(0.0).padding(view::Live::By(fn() { (mobile_tokens::safe_left(row_v), 0.0, mobile_tokens::safe_right(row_v), 0.0) }))
+              let _ = row_v.box(fn(head) {
+                let _ = head.shrink(0.0).height(view::Live::By(fn() { Some(retro_day_h(head)) })).padding((retro_x + mobile_tokens::sp_8, mobile_tokens::sp_24, retro_x, mobile_tokens::sp_12))
+                let _ = mobile_ui::Label(head, text=fn() { retro_day(day) }, style=.Title2, weight=mobile_tokens::w_black, ink_by=fn() { retro_white }, lines=.One)
+              })
+            }
             TabRow(_, cols, r_idx, row_ids) => {
-              let top_pad = if r_idx > 0 { mobile_tokens::grid_gap_y } else { 0.0 }
               let _ = row_v.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { (mobile_tokens::safe_left(row_v), 0.0, mobile_tokens::safe_right(row_v), 0.0) }))
+              if tactile {
+                let top_pad = if r_idx > 0 { retro_gap } else { 0.0 }
+                let _ = row_v.box(fn(line) {
+                  retro_on_paper(line, s)
+                  let _ = line.row(true).gap(retro_gap).padding((retro_x, top_pad, retro_x, 0.0))
+                  for i in 0..<cols {
+                    let _ = line.box(fn(cell) {
+                      let _ = cell.grow(1.0).width(0.0)
+                      if i < row_ids.length() { let id = row_ids[i]; retro_tab_card(cell, s, id, cur.places.get(id).unwrap_or(0) + 1, fn() { tabs.get(id) }, fn() { open(id) }) }
+                    })
+                  }
+                })
+                return
+              }
+              let top_pad = if r_idx > 0 { mobile_tokens::grid_gap_y } else { 0.0 }
               let _ = row_v.box(fn(line) {
                 let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::grid_gap_x)).lines_up(view::Live::Is(Some(view::Along::Start)))
                 .padding(mobile_ui::page_x_padding(line, above=top_pad))
@@ -137,12 +222,13 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
             }
           }
         },
-        est=family_tab_h + mobile_tokens::grid_gap_y,
-        est_of=fn(rk) { if rk.starts_with("row:") { Some(family_tab_h + mobile_tokens::grid_gap_y) } else { Some(320.0) } },
+        est=row_est,
+        est_of=fn(rk) { if rk.starts_with("row:") { Some(row_est) } else if rk.starts_with("day:") { Some(64.0) } else { Some(320.0) } },
         gap=0.0,
         slop=240.0,
         head=fn(top_box) {
           let _ = top_box.padding(view::Live::By(fn() { (mobile_tokens::safe_left(top_box), top(top_box), mobile_tokens::safe_right(top_box), 0.0) }))
+          if tactile { retro_spaces_head(top_box, s); return }
           let _ = top_box.box(fn(head) {
             let _ = head.row(view::Live::Is(true)).align_items(view::Along::Middle).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(mobile_tokens::bar_h)))
             .padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::chrome_x, 0.0)))
@@ -171,9 +257,27 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
         end_room=fn() { foot(page) },
       )
     })
-    let _ = mobile_ui::EasingEdge(root, top=true, height=0.0, reach=fn(e : view::View) -> Double { mobile_tokens::safe_top(e) + mobile_tokens::sp_8 }, rest=fn() { mobile_tokens::sp_8 }, scroll=fn() { Some(sc) })
+    let _ = mobile_ui::EasingEdge(root, top=true, height=0.0, reach=fn(e : view::View) -> Double { mobile_tokens::safe_top(e) + (if tactile { mobile_tokens::sp_4 } else { mobile_tokens::sp_8 }) }, rest=fn() { mobile_tokens::sp_8 }, scroll=fn() { Some(sc) })
   })
-  let _ = mobile_ui::FAB(page, icon=invar_icons::plus(), label=fn() { "New Tab" }, on_press=fn() { s.search(new_tab=true) })
+  if tactile {
+    let _ = page.box(fn(veil) {
+      let _ = veil.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0))).points(false).height(view::Live::By(fn() { Some(foot(page)) })).gradient(Some(paint::linear_gradient(from=0x00000000L, to=0x000000FFL)))
+    })
+    let _ = page.box(fn(at) {
+      let _ = at.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0))).align_items(.Middle).points(false).padding(view::Live::By(fn() { (0.0, 0.0, 0.0, family_foot(page)) }))
+      let _ = at.box(fn(slot) {
+        let skin = s.skin
+        let _ = slot.width(retro_new_w).points(true)
+        let _ = retro_key(slot, skin~, h=retro_new_h - retro_lip, r=(retro_new_h - retro_lip) / 2.0, label=fn() { "New Tab" }, haptic=.Rigid, on_press=fn() { s.search(new_tab=true) }, children=fn(cap) {
+          let _ = cap.row(true).center().gap(mobile_tokens::sp_8).padding((0.0, 0.0, mobile_tokens::sp_16, 0.0))
+          let _ = mobile_ui::Glyph(cap, name=invar_icons::plus(), size=mobile_tokens::g_22, ink_by=fn() { skin().ink }, weight=.Semibold)
+          retro_words(cap, fn() { "New Tab" }, .Headline, fn() { skin().ink })
+        })
+      })
+    })
+  } else {
+    let _ = mobile_ui::FAB(page, icon=invar_icons::plus(), label=fn() { "New Tab" }, on_press=fn() { s.search(new_tab=true) })
+  }
 }
 
 ///| A Space: its mark in its own colour, its name, how many tabs it holds; the open one ringed.
@@ -239,11 +343,90 @@ fn family_tab_card(cell : view::View, s : FamilyState, id : String, place : Int,
   })
 }
 
+#render_thread
+fn retro_spaces_head(top_box : view::View, s : FamilyState) -> Unit {
+  let private = top_box.memo(fn() { (s.here)() == mobile_core::INCOGNITO_SPACE_ID })
+  let _ = top_box.box(fn(head) {
+    let _ = head.row(true).align_items(.Middle).gap(mobile_tokens::sp_8).shrink(0.0).padding((retro_x, 0.0, retro_x, 0.0))
+    let _ = retro_track(
+      head, names=[fn() { "Spaces" }, fn() { "Incognito" }], icons=[None, Some(invar_icons::eye_off())], chosen=fn() { if private() { 1 } else { 0 } },
+      skin=fn(i) { if i == 0 { retro_paper } else { retro_dark } },
+      on_choose=fn(i) { s.open_space(if i == 1 { mobile_core::INCOGNITO_SPACE_ID } else { s.app.space_store.v.regular_space_id() }) },
+    ).grow(1.0).width(0.0)
+    retro_icon_key(head, icon=invar_icons::settings(), label=fn() { "Settings" }, on_press=fn() { s.app.select_shell_tab(2) })
+  })
+  top_box.show(fn() { !private() }, at_once=true, fn(row) {
+    let _ = row.shrink(0.0).row(true).gap(mobile_tokens::sp_8).wraps(view::Live::Is(Some(mobile_tokens::sp_8))).padding((retro_x, mobile_tokens::sp_12, retro_x, 0.0))
+    row.each(fn() {
+      let saved = s.app.state_load_phase() == StateLoadPhase::Ready
+      let _ = s.app.space_rev.get()
+      let out : Array[(Bool, String)] = []
+      for x in s.app.space_store.v.spaces { if !x.is_incognito() { out.push((saved, x.id)) } }
+      out
+    }, fn(at) { "\{at.0} " + at.1 }, fn(slot, at) {
+      let space = match family_space_by(s, at.untracked().1) { Some(x) => x; None => return }
+      let _ = slot.shrink(0.0).width(view::Live::By(fn() { Some(family_share_w(family_wide(row) - 2.0 * retro_x, retro_space_least, mobile_tokens::sp_8)) }))
+      retro_space_key(slot, s, space)
+    })
+  })
+}
+
+#render_thread
+fn retro_space_key(slot : view::View, s : FamilyState, space : mobile_core::MobileSpace) -> Unit {
+  let chosen = slot.memo(fn() { (s.here)() == space.id })
+  let (lit, mark) = (retro_skin_of(space), family_accent(space, true))
+  let count = slot.memo(fn() { "\{s.store().tabs_in_space(space.id).length()}" })
+  let _ = retro_key(slot, skin=fn() { if chosen() { lit } else { retro_dark } }, h=retro_space_h - retro_lip, r=retro_tab_r, label=fn() { space.title }, value=count, selected=chosen, haptic=.Select, on_press=fn() { s.open_space(space.id) }, children=fn(cap) {
+    let _ = cap.justify(.Between).pad_xy(mobile_tokens::sp_12, mobile_tokens::sp_12)
+    let _ = cap.box(fn(top) {
+      let _ = top.row(true).align_items(.Middle).justify(.Between)
+      let _ = mobile_ui::Glyph(top, name=retro_space_icon(space.icon_key), size=mobile_tokens::g_24, ink_by=fn() { if chosen() { retro_white } else { mark } }, weight=.Semibold)
+      let _ = mobile_ui::Label(top, text=count, style=.Subheadline, weight=mobile_tokens::w_bold, ink_by=fn() { retro_white }, tabular=true)
+    })
+    let _ = mobile_ui::Label(cap, text=fn() { space.title }, style=.Subheadline, weight=mobile_tokens::w_bold, ink_by=fn() { retro_white }, lines=.One)
+  })
+}
+
+fn retro_site_skin(host : String) -> RetroSkin {
+  let seeds : Array[Int64] = [0xFF3B30FFL, 0xF2720CFFL, 0x1FA34AFFL, 0x0E9AA7FFL, 0x2F6BFFFFL, 0x7B4DFFFFL, 0xF0329BFFL]
+  let mut sum = 7
+  for i in 0..<host.length() { sum = (sum * 31 + host.code_unit_at(i).to_int()) % 9973 }
+  retro_candy(seeds[sum % seeds.length()])
+}
+
+#render_thread
+fn retro_tab_card(cell : view::View, s : FamilyState, id : String, place : Int, tab : () -> Option[mobile_core::MobileTab], open : () -> Bool) -> Unit {
+  let site = cell.memo(fn() { match tab() { Some(t) => family_host(t.url); None => "" } })
+  let title = fn() { match tab() { Some(t) if t.title != "" && t.title != t.url => t.title; Some(_) => site(); None => "" } }
+  let paper = fn() { s.paper() }
+  let _ = retro_key(cell, skin=paper, h=retro_tab_h - retro_lip, r=retro_tab_r, label=fn() { "Tab \{place}, " + title() }, description=site, selected=open, haptic=.None, on_press=fn() { s.select(id) }, children=fn(cap) {
+    let _ = cap.justify(.Between).pad_xy(mobile_tokens::sp_12, mobile_tokens::sp_12)
+    let _ = cap.box(fn(tile) {
+      let skin = tile.memo(fn() { retro_site_skin(site()) })
+      let _ = retro_cap(tile, skin, mobile_tokens::r_s).fixed(40.0, 40.0).center().shrink(0.0).hides(true)
+      retro_words(tile, fn() { family_letter(site()) }, .Title3, fn() { retro_white }, weight=mobile_tokens::w_black)
+    })
+    let _ = cap.box(fn(words) {
+      let _ = words.gap(mobile_tokens::sp_2)
+      let _ = mobile_ui::Label(words, text=title, style=.Subheadline, weight=mobile_tokens::w_bold, lines=.Max(2))
+      let _ = family_text(words, site, .Caption1, ink=.Secondary)
+    })
+  })
+  cell.show(open, at_once=true, fn(ring) {
+    let out = Some(-mobile_tokens::sp_4)
+    let _ = ring.over(true, edges=(out, out, out, out)).points(false).radius(retro_tab_r + mobile_tokens::sp_4).edge(view::Live::By(fn() { (2.5, family_accent(s.space(), true)) }))
+  })
+  let _ = cell.box(fn(corner) {
+    let _ = corner.over(true, edges=(None, Some(0.0), Some(0.0), None))
+    retro_small_key(corner, paper, icon=invar_icons::close(), label=fn() { "Close tab \{place}" }, on_press=fn() { if tab() is Some(t) { s.close_tab(t) } })
+  })
+}
+
 ///| Nothing here: the cat over a plate that says what it is and what would change it.
 ///| When a short/landscape window cannot fit both the 124pt cat room and the plate above the safe bottom,
 ///| the cat room yields so the title and message remain fully visible on the first screen.
 #render_thread
-fn family_cat_plate(parent : view::View, s : FamilyState, show_cat : () -> Bool, title : () -> String, message : () -> String) -> Unit {
+fn family_cat_plate(parent : view::View, s : FamilyState, show_cat : () -> Bool, title : () -> String, message : () -> String, tactile~ : Bool = false) -> Unit {
   let _ = parent.box(fn(col) {
     let _ = col.grow(view::Live::Is(1.0)).justify(view::Lies::Middle).padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, 0.0)))
     col.show(show_cat, at_once=true, fn(room) {
@@ -252,6 +435,16 @@ fn family_cat_plate(parent : view::View, s : FamilyState, show_cat : () -> Bool,
       stage.space.set((124.0, 0))
       family_cat(room, stage, 156.0, fn() { show_cat() && s.app.shell_tab.get() == 1 && s.tabs_here().length() == 0 && !(s.app.state_load_phase() is Loading(_)) }, s.dark, fn() { 0 })
     })
+    if tactile {
+      let _ = col.box(fn(plate) {
+        let _ = retro_slab(plate, fn() { retro_body }, retro_frame_r).shrink(0.0).gap(mobile_tokens::sp_6)
+        .padding(view::Live::By(fn() { let vy = if show_cat() { mobile_tokens::sp_24 } else { mobile_tokens::sp_12 }; (mobile_tokens::sp_24, vy, mobile_tokens::sp_24, vy + retro_lip) }))
+        .shadows([paint::drop_shadow(color=0x00000099L, dy=-2.0, blur=6.0)])
+        let _ = mobile_ui::Label(plate, text=title, style=.Title3, weight=mobile_tokens::w_black, centered=true, wrap=true)
+        let _ = mobile_ui::Label(plate, text=message, style=.Subheadline, ink_by=fn() { retro_quiet }, centered=true, wrap=true)
+      })
+      return
+    }
     let _ = mobile_ui::Surface(col, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(plate) {
       let _ = plate.shrink(view::Live::Is(0.0)).gap(view::Live::Is(mobile_tokens::sp_6))
       .padding(view::Live::By(fn() {

@@ -67,7 +67,7 @@ fn FamilyState::hits(self : FamilyState, typed : String) -> Array[FamilyHit] {
 }
 
 ///| The Space's own sites first, then those of its open tabs, each once, two rows at most.
-fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
+fn FamilyState::sites(self : FamilyState, name~ : (String) -> String = family_host) -> Array[mobile_core::PinnedSite] {
   let out : Array[mobile_core::PinnedSite] = []
   let seen : Array[String] = []
   for p in self.space().pinned_sites {
@@ -86,7 +86,7 @@ fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
       let host = family_host(t.url)
       if !seen.contains(host) {
         seen.push(host)
-        out.push(mobile_core::PinnedSite::{ url: t.url, title: family_host(t.url) })
+        out.push(mobile_core::PinnedSite::{ url: t.url, title: name(t.url) })
       }
     }
   }
@@ -232,18 +232,23 @@ fn family_hits(room : view::View, s : FamilyState, stage : CatStage) -> Unit {
   let _ = mobile_ui::Surface(room, kind=.Well, radius=.R(mobile_tokens::r_m), clips=true, children=fn(well) {
     let _ = well.margin(view::Live::By(fn() { let x = family_bar_side(room); (x, 0.0, x, 0.0) }))
     well.each(hits, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
-      let first = hit.untracked()
-      let words = first.tab_id == "search"
-      let icon = if words { invar_icons::search() } else if first.tab_id != "" { invar_icons::layers() } else { invar_icons::globe() }
-      let _ = mobile_ui::Row(
-        line, title=fn() { hit.get().title }, leading=.Glyph(icon, .Secondary), density=.Compact,
-        subtitle=fn() {
-          if words { if hit.get().title.contains("://") { "Open website" } else { "Search with " + s.app.manager.v.settings.search_engine.label() } } else if first.tab_id != "" { "Open tab, " + family_host(first.url) } else { family_host(first.url) }
-        },
-        on_press=fn() {
-          if words { s.submit(field.text()) } else if first.tab_id != "" { s.turn(fn() { s.search_done(); s.app.select_tab(first.tab_id) }) } else { s.submit(first.url) }
-        },
-      )
+      family_hit(line, s, field, hit, .Secondary)
     })
   })
+}
+
+#render_thread
+fn family_hit(line : view::View, s : FamilyState, field : ui::Field, hit : signals::Signal[FamilyHit], ink : mobile_ui::Ink) -> Unit {
+  let first = hit.untracked()
+  let words = first.tab_id == "search"
+  let icon = if words { invar_icons::search() } else if first.tab_id != "" { invar_icons::layers() } else { invar_icons::globe() }
+  let _ = mobile_ui::Row(
+    line, title=fn() { hit.get().title }, leading=.Glyph(icon, ink), density=.Compact,
+    subtitle=fn() {
+      if words { if hit.get().title.contains("://") { "Open website" } else { "Search with " + s.app.manager.v.settings.search_engine.label() } } else if first.tab_id != "" { "Open tab, " + family_host(first.url) } else { family_host(first.url) }
+    },
+    on_press=fn() {
+      if words { s.submit(field.text()) } else if first.tab_id != "" { s.turn(fn() { s.search_done(); s.app.select_tab(first.tab_id) }) } else { s.submit(first.url) }
+    },
+  )
 }

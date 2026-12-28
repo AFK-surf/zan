@@ -6,6 +6,20 @@ test "default settings match product defaults" {
   debug_assert(s.search_engine == SearchEngine::Google, "default engine is Google")
   debug_assert(s.archive_after == ArchiveAfter::Hours24, "default archive_after is 24h")
   debug_assert(!s.sync_feature_enabled, "default sync_feature_enabled is false")
+  debug_assert(s.ui_style == UiStyle::Family, "default ui_style is Family")
+}
+
+test "ui_style comes back from a snapshot, and one without it, or with one not known, is Family with all else kept" {
+  let read = fn(raw : String) -> MobileSettings { match TabManager::from_snapshot_json(raw) { Ok(v) => v.settings; Err(e) => panic("decode failed: " + e) } }
+  let tm = TabManager::new(settings=MobileSettings::{ ..MobileSettings::default(), ui_style: UiStyle::Tactile, search_engine: SearchEngine::Kagi })
+  let snap = tm.snapshot_json()
+  debug_assert(read(snap).ui_style == UiStyle::Tactile, "Tactile is kept")
+  for other in ["", ",\"ui_style\":\"neon\"", ",\"ui_style\":7", ",\"ui_style\":null"] {
+    let old = snap.replace(",\"ui_style\":\"tactile\"", other)
+    debug_assert(old != snap, "the snapshot says its style")
+    let s = read(old)
+    debug_assert(s.ui_style == UiStyle::Family && s.search_engine == SearchEngine::Kagi, "falls back alone: " + other)
+  }
 }
 
 test "sync_feature_enabled persists through snapshot JSON and defaults false for legacy JSON" {

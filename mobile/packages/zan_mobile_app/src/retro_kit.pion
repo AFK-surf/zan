@@ -1,0 +1,377 @@
+///| Tactile style primitives and shared chrome: slabs, keys, grooves, tracks, page frame, tray pane, and notices.
+///| Gradients and inset shadows only, no blur; all motion stays on the compositor.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "paint"
+import "signals"
+import "view"
+
+let retro_lip : Double = 4.0
+let retro_travel : Double = 3.0
+let retro_cap_h : Double = 44.0
+let retro_key_h : Double = 48.0
+let retro_bar_pad : Double = 8.0
+let retro_frame_r : Double = 32.0
+let retro_push : Double = 3.0
+let retro_track_r : Double = 18.0
+let retro_frame_x : Double = 6.0
+let retro_x : Double = 12.0
+let retro_gap : Double = 10.0
+
+#derive(Eq)
+struct RetroSkin { top : Int64; face : Int64; foot : Int64; lip : Int64; deep : Int64; rim : Int64; edge : Int64; sheen : Int64; roll : Int64; ink : Int64 }
+
+let retro_white : Int64 = 0xFFFFFFFFL
+let retro_pit : Int64 = 0x0B0B0CFFL
+let retro_quiet : Int64 = 0xB2B2BAFFL
+
+let retro_body : RetroSkin = RetroSkin::{ top: 0x303034FFL, face: 0x28282CFFL, foot: 0x202023FFL, lip: 0x111113FFL, deep: 0x070708FFL, rim: 0xFFFFFF3DL, edge: 0xFFFFFF1FL, sheen: 0L, roll: 0L, ink: retro_white }
+let retro_dark : RetroSkin = RetroSkin::{ top: 0x55555CFFL, face: 0x434349FFL, foot: 0x36363BFFL, lip: 0x29292DFFL, deep: 0x0D0D0FFFL, rim: 0xFFFFFF4DL, edge: 0xFFFFFF26L, sheen: 0xFFFFFF0FL, roll: 0x0000003DL, ink: retro_white }
+let retro_paper : RetroSkin = RetroSkin::{ top: 0xFCFCFEFFL, face: 0xF5F6FAFFL, foot: 0xEAEDF4FFL, lip: 0xC3C9D6FFL, deep: 0x868DA1FFL, rim: retro_white, edge: 0xFFFFFFCCL, sheen: 0xFFFFFF80L, roll: 0x5A648638L, ink: 0x17171BFFL }
+let retro_paper_dark : RetroSkin = RetroSkin::{ top: 0x38383DFFL, face: 0x2C2C30FFL, foot: 0x242428FFL, lip: 0x1D1D20FFL, deep: 0x0A0A0BFFL, rim: 0xFFFFFF33L, edge: 0xFFFFFF1AL, sheen: 0xFFFFFF0AL, roll: 0x00000033L, ink: 0xF5F5F7FFL }
+
+fn retro_candy(seed : Int64) -> RetroSkin {
+  let (_, c0, h) = mobile_tokens::oklch_of(seed)
+  let grey = c0 < 0.06
+  let c = if grey { c0 } else { c0.max(0.21) }
+  let mut l = if grey { 0.52 } else { 0.68 }
+  while l > 0.3 && mobile_tokens::contrast(retro_white, mobile_tokens::from_oklch(l, c, h)) < 4.6 { l -= 0.005 }
+  let at = fn(d : Double) { mobile_tokens::from_oklch(l + d, c, h) }
+  RetroSkin::{
+    top: at(0.05), face: at(0.0), foot: at(-0.02), lip: at(-0.11), deep: mobile_tokens::from_oklch(l - 0.25, c * 0.8, h), rim: 0xFFFFFF99L, edge: 0xFFFFFF4DL, sheen: 0xFFFFFF42L,
+    roll: mobile_tokens::with_alpha(at(0.13), 0.6), ink: retro_white,
+  }
+}
+
+fn retro_pit_of(skin : RetroSkin) -> Int64 { mobile_tokens::oklch_map(skin.face, fn(l, c, h) { (l - 0.13, c * 0.92, h) }) }
+
+fn retro_look(look : mobile_tokens::MobilePreset) -> mobile_tokens::MobilePreset {
+  look.with_faces(heading=.System, body=.System).with_display_weight(.Black).with_finish(.Tactile3D)
+}
+
+fn retro_floats(at : view::View, s : FamilyState) -> view::View {
+  mobile_tokens::theme_ctx.provide_by(at, fn() {
+    let look = match at.context_parent() { Some(p) => mobile_tokens::theme(p); None => mobile_tokens::Theme::dark() }
+    if !(s.tactile)() { return look }
+    mobile_tokens::Theme::{ ..look, floating: retro_dark.foot, well: retro_body.foot, rim: 0xFFFFFF38L, shadow_overlay: mobile_tokens::Shadow::{ blur: 0.0, dy: retro_lip, ink: retro_body.lip } }
+  })
+  at.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+}
+
+fn retro_skin_of(space : mobile_core::MobileSpace) -> RetroSkin { retro_candy(space.palette.light.accent) }
+
+fn FamilyState::paper(self : FamilyState) -> RetroSkin { if (self.dark)() { retro_paper_dark } else { retro_paper } }
+
+fn retro_on_paper(v : view::View, s : FamilyState) -> Unit {
+  let accent = family_look(v, fn() { family_accent(s.space(), (s.dark)()) })
+  mobile_tokens::provide_look(v, fn(look) { look.with_dark((s.dark)()).with_brand(accent()) })
+}
+
+fn retro_space_icon(key : String) -> invar_icons::Icon { if key == "sparkle" { invar_icons::heart() } else { family_space_icon(key) } }
+
+fn retro_site_name(url : String) -> String {
+  let host = family_host(url)
+  let mut end = 0
+  for i in 0..<host.length() { if host.code_unit_at(i).to_int() == 0x2E { end = i } }
+  if end == 0 || host.contains(":") { host } else { host.slice(0, end) }
+}
+
+fn retro_cap(v : view::View, skin : () -> RetroSkin, r : Double, held~ : () -> Double = fn() { 0.0 }) -> view::View {
+  v.radius(r).ground(view::Live::By(fn() { skin().face }))
+  .gradient(view::Live::By(fn() { let k = skin(); Some(paint::linear_gradient(from=k.top, to=k.foot)) }))
+  .inset_shadows(view::Live::By(fn() {
+    let k = skin()
+    let lights = [
+      paint::inset_shadow(color=k.sheen, dy=10.0, spread=-5.0, blur=9.0),
+      paint::inset_shadow(color=k.roll, dy=-9.0, spread=-4.5, blur=9.0),
+      paint::inset_shadow(color=k.edge, dy=-1.0, spread=-0.25, blur=1.25),
+      paint::inset_shadow(color=k.rim, dy=1.25, spread=-0.25, blur=1.25),
+    ]
+    let down = held()
+    if down > 0.0 { lights.push(paint::inset_shadow(color=mobile_tokens::with_alpha(0x000000FFL, 0.30 * down), dy=5.0, blur=16.0, spread=2.0)) }
+    lights
+  }))
+}
+
+fn retro_panel(v : view::View, skin : () -> RetroSkin, r : Double) -> view::View {
+  v.radius(r).ground(view::Live::By(fn() { skin().face }))
+  .gradient(view::Live::By(fn() { let k = skin(); Some(paint::linear_gradient(from=k.top, to=k.foot)) }))
+  .inset_shadows(view::Live::By(fn() { [paint::inset_shadow(color=skin().rim, dy=1.0, blur=1.0)] }))
+}
+
+fn retro_groove(v : view::View, r : Double, pit : () -> Int64) -> view::View {
+  v.radius(r).ground(view::Live::By(pit))
+  .inset_shadows([paint::inset_shadow(color=0x000000A6L, dy=2.0, blur=5.0), paint::inset_shadow(color=0x00000073L, dy=1.0, blur=1.0)])
+  .shadows([paint::drop_shadow(color=0xFFFFFF2BL, dy=1.0, blur=1.0)])
+}
+
+fn retro_slab(v : view::View, skin : () -> RetroSkin, r : Double, side~ : () -> Double = fn() { 1.0 }) -> view::View {
+  v.radius(r).ground(view::Live::By(fn() { skin().foot }))
+  .gradient(view::Live::By(fn() { let k = skin(); Some(paint::linear_gradient(from=k.top, to=k.foot)) }))
+  .inset_shadows(view::Live::By(fn() {
+    let (k, seen) = (skin(), side())
+    [paint::inset_shadow(color=mobile_tokens::with_alpha(k.edge, seen), dy=-retro_lip - 1.0, blur=1.0), paint::inset_shadow(color=mobile_tokens::with_alpha(k.lip, seen), dy=-retro_lip), paint::inset_shadow(color=k.rim, dy=1.25, spread=-0.25, blur=1.25)]
+  }))
+}
+
+#render_thread
+fn retro_score(parent : view::View, skin : () -> RetroSkin) -> Unit {
+  let _ = parent.box(fn(line) {
+    let _ = line.shrink(0.0).height(1.0).ground(view::Live::By(fn() { mobile_tokens::with_alpha(skin().lip, 0.8) }))
+    .shadows(view::Live::By(fn() { [paint::drop_shadow(color=skin().rim, dy=1.0)] }))
+  })
+}
+
+fn retro_sinks(cap : view::View, press : view::View) -> () -> Double {
+  let way = mobile_tokens::way_on(cap, fn() { mobile_ui::pressable_held(press) }, spec=mobile_tokens::m_press_in, back=mobile_tokens::m_sink_out, reach=retro_travel, tint=0.3)
+  let _ = mobile_tokens::moved_by_way_on_pixels(cap, way, fn(_w, _h, t) { (0.0, retro_travel * way.value_at(t)) })
+  fn() { way.shown(cap).min(1.0).max(0.0) }
+}
+
+fn retro_stem(v : view::View, skin : () -> RetroSkin, r : Double) -> view::View {
+  v.corners(Some((r + 2.0, r + 2.0, r, r))).ground(view::Live::By(fn() { skin().lip }))
+  .inset_shadows(view::Live::By(fn() { [paint::inset_shadow(color=skin().deep, dy=-2.0, blur=3.0)] }))
+  .shadows([paint::drop_shadow(color=0xFFFFFF1AL, dy=1.75, spread=0.5, blur=1.0), paint::drop_shadow(color=0x000000A6L, dy=2.0, blur=5.0, spread=0.25)])
+}
+
+#render_thread
+fn retro_key(
+  parent : view::View, skin~ : () -> RetroSkin, label~ : () -> String, on_press~ : () -> Unit, h~ : Double = retro_cap_h, r~ : Double = retro_cap_h / 2.0,
+  value? : () -> String, description? : () -> String, selected? : () -> Bool, disabled~ : () -> Bool = fn() { false }, haptic~ : mobile_ui::Haptic = mobile_ui::Haptic::Tap,
+  children~ : (view::View) -> Unit,
+) -> view::View {
+  let skin = parent.memo(skin)
+  mobile_ui::Pressable(parent, label~, on_press~, value?=value, description?=description, selected?=selected, disabled~, haptic~, feel=.None, children=fn(press) {
+    let _ = press.box(fn(foot) {
+      let _ = retro_stem(foot, skin, r).fills_across(true).padding((0.0, 0.0, 0.0, retro_lip))
+      let _ = foot.box(fn(cap) {
+        let _ = retro_cap(cap, skin, r, held=retro_sinks(cap, press)).fills_across(true).min_height(h)
+        children(cap)
+      })
+    })
+  })
+}
+
+#render_thread
+fn retro_icon_key(
+  parent : view::View, icon~ : invar_icons::Icon, label~ : () -> String, on_press~ : () -> Unit, w~ : Double = retro_key_h, skin~ : () -> RetroSkin = fn() { retro_dark },
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = parent.box(fn(slot) {
+    let _ = slot.shrink(0.0).width(w)
+    let _ = retro_key(slot, skin~, label~, on_press~, disabled~, children=fn(cap) {
+      let _ = cap.center()
+      let _ = mobile_ui::Glyph(cap, name=icon, size=mobile_tokens::g_22, ink_by=fn() { skin().ink }, weight=.Semibold, optical=true)
+    })
+  })
+}
+
+#render_thread
+fn retro_words(parent : view::View, text : () -> String, style : mobile_tokens::TextStyle, ink : () -> Int64, weight~ : Int = mobile_tokens::w_bold) -> Unit {
+  let _ = mobile_ui::Label(parent, text~, style~, weight~, ink_by=ink, centered=true, lines=.One)
+}
+
+fn retro_arc(out : Array[Double], c : (Double, Double), r : Double, u : (Double, Double), v : (Double, Double), tol : Double) -> Unit {
+  let (hx, hy) = ((u.0 + v.0) / 2.0, (u.1 + v.1) / 2.0)
+  let d = (hx * hx + hy * hy).sqrt()
+  if r - d > tol && d > 0.0 {
+    let mid = (hx * r / d, hy * r / d)
+    retro_arc(out, c, r, u, mid, tol)
+    retro_arc(out, c, r, mid, v, tol)
+  } else { out.push(c.0 + v.0); out.push(c.1 + v.1) }
+}
+
+fn retro_unit(x : Double, y : Double) -> (Double, Double) { let d = (x * x + y * y).sqrt(); (x / d, y / d) }
+
+fn retro_outline(corners : Array[(Double, Double, Double)], tol : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let n = corners.length()
+  for i in 0..<n {
+    let (px, py, _) = corners[(i + n - 1) % n]
+    let (x, y, r) = corners[i]
+    let (qx, qy, _) = corners[(i + 1) % n]
+    let (a, b) = (retro_unit(px - x, py - y), retro_unit(qx - x, qy - y))
+    let cos = a.0 * b.0 + a.1 * b.1
+    let along = r / ((1.0 - cos) / (1.0 + cos)).sqrt()
+    let into = r / ((1.0 - cos) / 2.0).sqrt()
+    let m = retro_unit(a.0 + b.0, a.1 + b.1)
+    let c = (x + m.0 * into, y + m.1 * into)
+    let u = (x + a.0 * along - c.0, y + a.1 * along - c.1)
+    out.push(c.0 + u.0)
+    out.push(c.1 + u.1)
+    retro_arc(out, c, r, u, (x + b.0 * along - c.0, y + b.1 * along - c.1), tol)
+  }
+  out
+}
+
+#render_thread
+fn retro_arrow_key(parent : view::View, skin~ : () -> RetroSkin, label~ : () -> String, on_press~ : () -> Unit, w~ : Double) -> Unit {
+  let h = retro_cap_h
+  let _ = parent.box(fn(slot) {
+    let _ = slot.shrink(0.0).width(w)
+    let _ = mobile_ui::Pressable(slot, label~, on_press~, haptic=.Tap, feel=.None, children=fn(press) {
+      let shape = fn(by : Double, down : Double, fill : Int64, light : Option[paint::LinearGradient], half : Bool) -> paint::Shape {
+        let (x0, y0, x1, y1) = (by, by + down, w - by, h - by + down)
+        let neck = w - h * 0.38
+        let line = retro_outline([(x0, y0, h / 2.0 - by - 0.01), (neck, y0, 9.0), (x1, (y0 + y1) / 2.0, 6.0), (neck, y1, 9.0), (x0, y1, h / 2.0 - by - 0.01)], paint::curve_tol(slot.pixel_scale()))
+        if half { for i in 0..<line.length() / 2 { line[2 * i + 1] = line[2 * i + 1].max(h * 0.6) } }
+        paint::shape_of([(line, true)], fill~, fill_gradient=light)
+      }
+      let _ = press.height(retro_key_h).shapes(view::Live::By(fn() {
+        let k = skin()
+        let side = fn(down : Double) { shape(0.0, down, mobile_tokens::over(k.lip, mobile_tokens::with_alpha(k.deep, down / retro_lip)), None, false) }
+        [shape(-0.75, retro_lip + 0.75, 0xFFFFFF12L, None, false), shape(-0.75, retro_lip - 0.25, 0x00000080L, None, false), side(retro_lip), side(retro_lip - 1.0), side(retro_lip - 2.0), side(retro_lip - 3.0)]
+      }))
+      let _ = press.box(fn(cap) {
+        let _ = cap.fixed(w, h).center().padding((0.0, 0.0, h * 0.16, 0.0)).shapes(view::Live::By(fn() {
+          let k = skin()
+          let ring = fn(by : Double, lit : Double) {
+            let at = fn(c : Int64, light : Int64) { mobile_tokens::over(c, mobile_tokens::with_alpha(mobile_tokens::over(c, light), lit)) }
+            shape(by, 0.0, k.face, Some(paint::linear_gradient(from=at(k.top, k.rim), to=at(k.foot, k.edge))), false)
+          }
+          let foot = shape(1.33, 0.0, k.roll, Some(paint::linear_gradient(from=mobile_tokens::with_alpha(k.roll, 0.0), to=mobile_tokens::with_alpha(k.roll, 0.4))), true)
+          [ring(0.0, 0.85), ring(0.67, 0.4), ring(1.33, 0.12), ring(2.0, 0.0), foot]
+        }))
+        let held = retro_sinks(cap, press)
+        let _ = cap.box(fn(shade) { let _ = shade.over(true, edges=(Some(0.0), Some(0.0), None, None)).fixed(w, h).points(false).shapes(view::Live::By(fn() { [shape(0.0, 0.0, 0x00000033L, None, false)] })).alpha(view::Live::By(held)) })
+        retro_words(cap, label, .Callout, fn() { skin().ink })
+      })
+    })
+  })
+}
+
+#render_thread
+fn retro_track(
+  parent : view::View, names~ : Array[() -> String], chosen~ : () -> Int, on_choose~ : (Int) -> Unit, icons~ : Array[Option[invar_icons::Icon]] = [],
+  skin~ : (Int) -> RetroSkin = fn(_i) { retro_paper }, says~ : (Int) -> String = fn(i) { names[i]() },
+) -> view::View {
+  let pad = mobile_tokens::sp_4
+  let pill_r = retro_track_r - pad
+  let n = names.length()
+  parent.box(fn(track) {
+    let _ = retro_groove(track, retro_track_r, fn() { retro_pit }).height(retro_key_h)
+    let cells = fn(edge : Double, each : (view::View, Int) -> Unit) -> view::View {
+      track.box(fn(row) {
+        let _ = row.over(true, edges=(Some(pad), Some(edge), Some(pad), Some(edge))).row(true)
+        for i in 0..<n { let _ = row.box(fn(cell) { let _ = cell.grow(1.0).width(0.0); each(cell, i) }) }
+      })
+    }
+    let _ = cells(pad, fn(cell, i) {
+      if i > 0 { return }
+      let _ = cell.box(fn(pill) {
+        let _ = retro_cap(pill, fn() { skin(chosen()) }, pill_r).height(retro_key_h - 2.0 * pad - retro_push)
+        .shadows(view::Live::By(fn() { [paint::drop_shadow(color=skin(chosen()).lip, dy=retro_push), paint::drop_shadow(color=0x00000099L, dy=retro_push + 1.0, blur=4.0)] }))
+        let at = fn(k : Int) { mobile_tokens::way_on(pill, fn() { chosen() == k }, spec=mobile_tokens::m_move, reach=mobile_tokens::sp_24 * 4.0, tint=0.0) }
+        let ways = [at(0)]
+        for k in 1..<n { ways.push(at(k)) }
+        let _ = mobile_tokens::moved_by_way_on_pixels(pill, ways[0], fn(w, _h, t) {
+          let mut at = 0.0
+          for k in 1..<n { at += k.to_double() * ways[k].value_at(t) }
+          (at * w, 0.0)
+        }, also=ways)
+      })
+    }).points(false)
+    let _ = cells(0.0, fn(cell, i) {
+      let on = fn() { chosen() == i }
+      let ink = fn() { if on() { skin(i).ink } else { retro_quiet } }
+      let _ = mobile_ui::Pressable(cell, label=fn() { says(i) }, selected=on, haptic=.Select, on_press=fn() { on_choose(i) }, children=fn(name) {
+        let _ = name.row(true).center().height(retro_key_h).padding((0.0, 0.0, 0.0, retro_push)).gap(mobile_tokens::sp_6)
+        if i < icons.length() && icons[i] is Some(icon) { let _ = mobile_ui::Glyph(name, name=icon, size=mobile_tokens::g_16, ink_by=ink, weight=.Semibold) }
+        retro_words(name, names[i], .Subheadline, ink)
+      })
+    })
+  })
+}
+
+#render_thread
+fn retro_word_key(parent : view::View, word : String, on_press : () -> Unit, h~ : Double = retro_cap_h, skin~ : () -> RetroSkin = fn() { retro_dark }) -> Unit {
+  let _ = parent.box(fn(slot) {
+    let _ = slot.shrink(0.0)
+    let _ = retro_key(slot, skin~, h~, r=h / 2.0, label=fn() { word }, on_press~, children=fn(cap) {
+      retro_words(cap.center().pad_xy(mobile_tokens::sp_16, 0.0), fn() { word }, if h < retro_cap_h { .Subheadline } else { .Callout }, fn() { skin().ink })
+    })
+  })
+}
+
+#render_thread
+fn retro_small_key(parent : view::View, skin : () -> RetroSkin, icon~ : invar_icons::Icon, label~ : () -> String, on_press~ : () -> Unit) -> Unit {
+  let _ = mobile_ui::Pressable(parent, label~, on_press~, feel=.None, haptic=.Tap, children=fn(press) {
+    let _ = press.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn).center()
+    let _ = press.box(fn(cap) {
+      let _ = retro_cap(cap, skin, 13.0, held=fn() { if mobile_ui::pressable_held(press) { 1.0 } else { 0.0 } }).fixed(26.0, 26.0).center()
+      .shadows(view::Live::By(fn() { [paint::drop_shadow(color=skin().lip, dy=1.5), paint::drop_shadow(color=0x00000059L, dy=2.0, blur=2.5)] }))
+      let _ = mobile_ui::Glyph(cap, name=icon, size=mobile_tokens::g_16, ink_by=fn() { skin().ink }, weight=.Semibold, optical=true)
+    })
+  })
+}
+
+#render_thread
+fn retro_tab_count(parent : view::View, s : FamilyState, skin : () -> RetroSkin) -> Unit {
+  parent.show(fn() { !mobile_ui::stack_paned(parent) }, at_once=true, fn(slot) {
+    let count = slot.memo(fn() { s.tabs_here().length() })
+    let _ = slot.shrink(0.0).width(retro_key_h)
+    let _ = retro_key(slot, skin~, label=fn() { let n = count(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, on_press=fn() { s.app.select_shell_tab(1) }, children=fn(cap) {
+      retro_words(cap.center(), fn() { let n = count(); if n > 99 { "99" } else { "\{n}" } }, .Headline, fn() { skin().ink })
+    })
+  })
+}
+
+#render_thread
+fn retro_page_frame(v : view::View, card~ : (view::View) -> Unit, barred~ : () -> Bool = fn() { true }, bar~ : (view::View) -> Unit) -> Unit {
+  let _ = v.padding(view::Live::By(fn() {
+    let foot = if v.keyboard_inset() > 0.0 { retro_frame_x } else { family_foot(v) }
+    (mobile_tokens::safe_left(v) + retro_frame_x, mobile_tokens::safe_top(v).max(retro_frame_x), mobile_tokens::safe_right(v) + retro_frame_x, foot)
+  }))
+  let _ = v.box(fn(frame) {
+    let _ = retro_slab(frame, fn() { retro_body }, retro_frame_r).grow(1.0).shrink(1.0)
+    let _ = frame.box(fn(at) { card(at.radius(retro_frame_r).grow(1.0).shrink(1.0)) })
+    frame.show(barred, at_once=true, fn(at) {
+      let p = retro_bar_pad
+      bar(at.row(true).align_items(.Middle).shrink(0.0).gap(p).padding((p, p, p, p + retro_lip)))
+    })
+  })
+}
+
+#render_thread
+fn retro_pane(v : view::View, title~ : () -> String, close~ : () -> Unit, next~ : Bool = false, children~ : (view::View) -> Unit) -> Unit {
+  let _ = v.box(fn(slab) {
+    let pad = mobile_tokens::sp_16
+    let there = signals::signal(!next)
+    let way = mobile_tokens::way_on(slab, fn() { there.get() }, spec=mobile_tokens::spring_of(1.0, 0.18, delay=0.2), tint=0.1)
+    there.set(true)
+    let _ = retro_slab(slab, fn() { retro_body }, mobile_tokens::r_sheet, side=fn() { way.shown(slab).max(0.0).min(1.0) })
+    .fills_across(true).padding((pad, pad, pad, pad + retro_lip)).gap(mobile_tokens::sp_12)
+    let _ = slab.box(fn(head) {
+      let _ = head.row(true).align_items(.Middle).gap(mobile_tokens::sp_12).padding((mobile_tokens::sp_8, 0.0, 0.0, 0.0))
+      let _ = mobile_ui::Title(head, text=title, level=2, weight=mobile_tokens::w_black, lines=.Max(2)).grow(1.0).shrink(1.0).width(0.0)
+      retro_icon_key(head, icon=invar_icons::close(), label=fn() { "Close" }, on_press=close, w=retro_cap_h)
+    })
+    children(slab)
+  })
+}
+
+#render_thread
+fn retro_notice(host : view::View, text : () -> String, action : String, run : () -> Unit) -> Unit {
+  let _ = host.shrink(0.0).padding((mobile_tokens::sp_8, mobile_tokens::sp_8, mobile_tokens::sp_8, 0.0))
+  let _ = host.box(fn(slab) {
+    let _ = retro_slab(slab, fn() { retro_body }, retro_frame_r - mobile_tokens::sp_8).row(true).align_items(.Middle).gap(mobile_tokens::sp_12).padding((mobile_tokens::sp_16, mobile_tokens::sp_6, mobile_tokens::sp_6, mobile_tokens::sp_6 + retro_lip))
+    let _ = mobile_ui::Label(slab, text~, style=.Footnote, weight=mobile_tokens::w_semibold, ink_by=fn() { retro_white }, lines=.One).grow(1.0).shrink(1.0).width(0.0)
+    retro_word_key(slab, action, run, h=34.0)
+  })
+}
+
+#render_thread
+fn retro_notices(v : view::View, s : FamilyState, paged~ : Bool) -> Unit {
+  let app = s.app
+  if paged {
+    v.switch_by(fn() { app.active_banner_key() }, fn(host, key) {
+      if key != "" && key != "input" { retro_notice(host, fn() { app.error_for(key) }, "Retry", fn() { let _ = app.retry_tab(key) }) }
+    })
+  }
+  v.switch_by(fn() { app.sync_banner_key() }, fn(host, key) {
+    if key != "" { retro_notice(host, family_sync_word(app, key), if key == "reauth" { "Sign In" } else { "Retry Sync" }, fn() { let _ = app.trigger_sync_recovery() }) }
+  })
+}

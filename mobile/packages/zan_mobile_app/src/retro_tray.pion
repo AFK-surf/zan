@@ -1,0 +1,141 @@
+///| Tactile reading surface, bottom hardware key bar, and page menu / Space-move tray.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+let retro_action_h : Double = 80.0
+let retro_bay_r : Double = 26.0
+let retro_bay_pad : Double = 6.0
+let retro_there_w : Double = 160.0
+
+#render_thread
+fn retro_reading(v : view::View, s : FamilyState) -> Unit {
+  let skin = s.skin
+  retro_page_frame(v, barred=fn() { v.keyboard_inset() <= 0.0 }, card=fn(card) {
+    retro_on_paper(card, s)
+    let _ = card.ground(view::Live::By(fn() { if (s.dark)() { retro_paper_dark.foot } else { retro_white } }))
+    retro_notices(card, s, paged=true)
+    let bannered = card.memo(fn() { let k = s.app.active_banner_key(); k != "" && k != "input" || s.app.sync_banner_key() != "" })
+    card.switch_by(fn() { s.app.active_stage_key() }, fn(pane, key) {
+      let _ = pane.fill()
+      let colon = key.index_of(":")
+      if colon < 0 { return }
+      let id = key.slice(0, colon)
+      match s.app.browser_for(id) {
+        Some(nv) => { let r = retro_frame_r; let _ = ui::native(pane, nv, corners=fn() { let head = if bannered() { 0.0 } else { r }; (head, head, r, r) }, kept=true).fill() }
+        None => retro_lost(pane, s, id)
+      }
+    })
+  }, bar=fn(bar) {
+    let way = mobile_tokens::way_on(bar, fn() { !s.tray.is_open() }, spec=mobile_tokens::m_snap, back=mobile_tokens::m_leave, reach=mobile_tokens::sp_12, reduced_fade_ms=120.0)
+    let _ = bar.alpha(view::Live::By(fn() { way.shown(bar) }))
+    let back = bar.memo(fn() { s.tab() is Some(t) && t.can_go_back })
+    retro_icon_key(bar, icon=invar_icons::arrow_left(), label=fn() { "Back" }, w=retro_back_w, disabled=fn() { !back() }, on_press=fn() { s.web_back() })
+    let site = bar.memo(fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } })
+    let _ = bar.box(fn(mid) {
+      let _ = mid.grow(1.0).shrink(1.0).width(0.0)
+      let _ = mobile_ui::Pressable(mid, label=site, description=fn() { "Search or enter website" }, on_press=fn() { s.search(new_tab=false) }, feel=.None, children=fn(groove) {
+        let held = fn() { mobile_ui::pressable_held(groove) }
+        let _ = retro_groove(groove, retro_key_h / 2.0, fn() { if held() { 0x1F1F22FFL } else { retro_pit } }).center().height(retro_key_h).pad_xy(mobile_tokens::sp_8, 0.0)
+        retro_words(groove, site, .Subheadline, fn() { retro_white })
+      })
+    })
+    retro_icon_key(bar, icon=invar_icons::more_horizontal(), label=fn() { "More" }, on_press=fn() { s.tray.open(retro_menu_step(s)) })
+    retro_tab_count(bar, s, skin)
+  })
+}
+
+#render_thread
+fn retro_lost(pane : view::View, s : FamilyState, id : String) -> Unit {
+  let _ = pane.justify(.Middle).padding((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, 0.0))
+  let _ = pane.box(fn(slab) {
+    let _ = retro_slab(slab, fn() { retro_body }, retro_frame_r).align_items(.Middle).gap(mobile_tokens::sp_12).padding((mobile_tokens::sp_24, mobile_tokens::sp_24, mobile_tokens::sp_24, mobile_tokens::sp_24 + retro_lip))
+    let _ = mobile_ui::Label(slab, text=fn() { "Page didn't open" }, style=.Title3, weight=mobile_tokens::w_black, ink_by=fn() { retro_white }, centered=true, wrap=true)
+    let _ = mobile_ui::Label(slab, text=fn() { let e = s.app.error_for(id); if e != "" { e } else { "Could not open page." } }, style=.Subheadline, ink_by=fn() { retro_quiet }, centered=true, wrap=true)
+    retro_word_key(slab, "Retry", fn() { let _ = s.app.retry_tab(id) }, skin=s.skin)
+  })
+}
+
+#render_thread
+fn retro_action(row : view::View, name : String, icon : invar_icons::Icon, skin : () -> RetroSkin, run : () -> Unit) -> Unit {
+  let _ = row.box(fn(cell) {
+    let _ = cell.shrink(0.0).width(view::Live::By(fn() { Some(family_share_w(family_wide(row) - 2.0 * retro_bay_pad, 66.0, retro_bay_pad)) }))
+    let _ = retro_key(cell, skin~, h=retro_action_h - retro_lip, r=retro_bay_r - retro_bay_pad, label=fn() { name }, on_press=run, children=fn(cap) {
+      let _ = cap.center().gap(mobile_tokens::sp_6).pad_xy(mobile_tokens::sp_2, mobile_tokens::sp_8)
+      let _ = mobile_ui::Glyph(cap, name=icon, size=mobile_tokens::g_24, ink_by=fn() { skin().ink }, weight=.Semibold, optical=true)
+      retro_words(cap, fn() { name }, .Footnote, fn() { skin().ink })
+    })
+  })
+}
+
+fn retro_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
+  mobile_ui::TrayStep::new("menu", said=fn() { "Page menu" }, build=fn(v, host) {
+    let (id, incognito) = match s.app.manager.v.active_tab() { Some(t) => (t.id, t.incognito); None => return }
+    let skin = retro_skin_of(s.app.space_store.v.active_space())
+    retro_pane(v, title=fn() { "Page" }, close=fn() { host.close() }, children=fn(body) {
+      let _ = body.box(fn(bay) {
+        let p = retro_bay_pad
+        let _ = retro_groove(bay, retro_bay_r, fn() { retro_pit }).row(true).gap(p).wraps(view::Live::Is(Some(p))).padding((p, p, p, p))
+        let acts = family_acts(s, host, id)
+        for i in 0..<acts.length() { retro_action(bay, acts[i].0, acts[i].1, fn() { if i == 0 { skin } else { retro_paper } }, acts[i].2) }
+      })
+      if !incognito { retro_moves(body, s, host, id, family_step_guard(v)) }
+    })
+  })
+}
+
+#render_thread
+fn retro_moves(body : view::View, s : FamilyState, host : mobile_ui::TrayHost, id : String, ready : () -> Bool) -> Unit {
+  let spaces : Array[mobile_core::MobileSpace] = []
+  let names : Array[() -> String] = []
+  for space in s.app.space_store.v.spaces { if !space.is_incognito() { spaces.push(space); names.push(fn() { space.title }) } }
+  let home = body.memo(fn() {
+    let store = s.store()
+    let mut at = 0
+    for i in 0..<spaces.length() { for t in store.tabs_in_space(spaces[i].id) { if t.id == id { at = i } } }
+    at
+  })
+  let _ = body.box(fn(at) {
+    let _ = at.gap(mobile_tokens::sp_6)
+    let _ = family_text(at.box(fn(line) { let _ = line.padding((mobile_tokens::sp_8, 0.0, 0.0, 0.0)) }), fn() { "Space" }, .Subheadline, ink=.Secondary)
+    let _ = retro_track(at, names~, says=fn(i) { "Move to " + spaces[i].title }, chosen=home, on_choose=fn(i) {
+      if !ready() || signals::untracked(fn() { host.step() }) != Some("menu") || i == signals::untracked(home) { return }
+      family_moves(s, host, id, spaces[i], retro_moved_step)
+    })
+  })
+}
+
+fn retro_moved_step(s : FamilyState, id : String, space : mobile_core::MobileSpace) -> mobile_ui::TrayStep {
+  mobile_ui::TrayStep::new("done", said=fn() { "Moved to " + space.title }, build=fn(v, host) {
+    let stay = fn() { host.close() }
+    let ready = family_step_guard(v)
+    let skin = retro_skin_of(space)
+    let _ = v.takes_back(stay).on_key(fn(k) { let ends = k.code == ui::key_escape && k.mods == 0; if ends { stay() }; ends })
+    retro_pane(v, title=fn() { "Moved to " + space.title }, close=stay, next=true, children=fn(body) {
+      let _ = body.box(fn(pit) {
+        let _ = retro_groove(pit, retro_bay_r, fn() { retro_pit }).row(true).align_items(.Middle).gap(mobile_tokens::sp_12).padding((mobile_tokens::sp_12, mobile_tokens::sp_12, mobile_tokens::sp_16, mobile_tokens::sp_12))
+        let _ = pit.box(fn(tile) {
+          let _ = retro_cap(tile, fn() { skin }, retro_bay_r - mobile_tokens::sp_12).fixed(40.0, 40.0).shrink(0.0).center().hides(true)
+          let _ = mobile_ui::Glyph(tile, name=retro_space_icon(space.icon_key), size=mobile_tokens::g_22, ink_by=fn() { retro_white }, weight=.Semibold, optical=true)
+        })
+        let _ = pit.box(fn(words) {
+          let _ = words.grow(1.0).shrink(1.0).width(0.0)
+          let _ = mobile_ui::Label(words, text=fn() { "The page is now with your other " + space.title + " tabs." }, style=.Subheadline, ink_by=fn() { retro_quiet }, wrap=true)
+        })
+      })
+      let _ = body.box(fn(row) {
+        let _ = row.row(true).gap(mobile_tokens::sp_8)
+        let _ = row.box(fn(cell) {
+          let _ = cell.grow(1.0).width(0.0)
+          let _ = retro_key(cell, skin=fn() { retro_dark }, label=fn() { "Stay" }, on_press=fn() { if ready() { stay() } }, children=fn(cap) { retro_words(cap.center(), fn() { "Stay" }, .Callout, fn() { retro_white }) })
+        })
+        retro_arrow_key(row, skin=fn() { skin }, label=fn() { "Go There" }, on_press=fn() { if ready() { s.select(id); host.close() } }, w=retro_there_w)
+      })
+    })
+  })
+}

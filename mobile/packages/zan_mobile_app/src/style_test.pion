@@ -1,0 +1,340 @@
+///| Dual-style (Family <-> Tactile) live switching, persistence, GPU3D leak checks,
+///| Settings cleanliness, and compact/landscape native audits.
+
+import "hostapi"
+import "mobile_audit"
+import "mobile_core"
+import "mobile_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn FamilyRig::drawn_as(self : FamilyRig) -> String {
+  let out : Array[String] = []
+  for d in self.t.drawn() {
+    if d.alpha == 0.0 { continue }
+    out.push("\{d.x},\{d.y} \{d.w}x\{d.h} \{d.ground} \{d.ink} \{d.radius} \{d.edge.0},\{d.edge.1} \{d.shadow.0},\{d.shadow.1},\{d.shadow.2} \{match d.image { Some(x) => x.0; None => "" }} \{d.words}")
+  }
+  out.join("\n")
+}
+
+fn FamilyRig::style(self : FamilyRig) -> mobile_core::UiStyle { self.state.manager.v.settings.ui_style }
+
+test "style: Family unless Tactile is picked in Settings, which turns all of it at once and leaves what a person was at" {
+  let r = family_rig()
+  let s = r.state
+  debug_assert(r.style() == .Family, "Family to begin with")
+  let (page, tab) = (r.view(), s.active_tab_id())
+  r.press("3 tabs")
+  r.go("tap New Tab\nwait 700\ntype harb\nwait 300")
+  r.state.select_shell_tab(2)
+  r.rest()
+  for style in [mobile_core::UiStyle::Tactile, .Family, .Tactile] {
+    let name = if style == .Tactile { "Tactile" } else { "Family" }
+    let before = r.drawn_as()
+    r.press(name)
+    debug_assert(r.style() == style && before != r.drawn_as(), name + ": nothing turned")
+    debug_assert(r.shows("Search Engine") && s.shell_tab.untracked() == 2, name + ": Settings is gone")
+    r.sound("settings turned to " + name)
+    debug_assert(s.active_tab_id() == tab && s.normal_search_field.text() == "harb", name + ": what was at hand is lost")
+  }
+  r.press("Back")
+  debug_assert(s.normal_search_field.text() == "harb" && r.shows("Open tab, maps.example.org"), "back to the search as it was, in the other style")
+  r.press("Cancel")
+  debug_assert(r.view().id() == page.id(), "the page read is the same one, never opened again")
+  r.t.dispose()
+  assert_all_views_closed(r.t, "styles")
+}
+
+test "style: turned to Tactile and back, every Family page is drawn as if it had never been" {
+  let mut clean : Array[String] = []
+  for turned in [false, true] {
+    let r = family_rig()
+    if turned { r.state.set_ui_style(.Tactile); r.rest(); r.press("More"); r.press("Close"); r.state.set_ui_style(.Family); r.rest() }
+    let out = [r.drawn_as()]
+    for name in ["More", "Close", "3 tabs", "Close tab 3", "Undo", "Settings", "About Zan"] { r.press(name); out.push(r.drawn_as()) }
+    if !turned { clean = out }
+    for i in 0..<out.length() {
+      debug_assert(clean[i] == out[i], "page \{i} is not as it was")
+    }
+    r.t.dispose()
+  }
+}
+
+test "style: the saved one comes with the saved tabs, and one picked while they are read is kept" {
+  for how in ["saved", "none said", "picked"] {
+    let (r, _) = family_loading()
+    if how == "picked" { r.state.set_ui_style(.Tactile) }
+    let seed = mobile_core::MobileSpaceStore::new(settings=mobile_core::MobileSettings::{ ..mobile_core::MobileSettings::default(), ui_style: if how == "saved" { .Tactile } else { .Family } })
+    let _ = seed.open_tab_in_space("space-work", "https://disk.example.org", "Disk", 100L)
+    let snap = seed.snapshot_json()
+    let snap = if how == "none said" { snap.replace(",\"ui_style\":\"family\"", "") } else { snap }
+    r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(snap))))
+    r.rest()
+    debug_assert(r.style() == (if how == "none said" { mobile_core::UiStyle::Family } else { .Tactile }), how + ": the style is \{r.style().key()}")
+    debug_assert(r.shows("More") && r.state.manager.v.tabs.length() == 1, how + ": the tab is there")
+    r.sound(how)
+    r.t.dispose()
+  }
+}
+
+test "tactile: Settings and all its pages are native and read, light, dark and incognito, on a phone 375 wide at 1.3 too" {
+  for size in [(393.0, 852.0, 1.0), (375.0, 667.0, 1.3)] {
+    for look in ["light", "dark", "incognito"] {
+      let r = family_rig(style=.Tactile, w=size.0, h=size.1, scale=size.2, dark=look == "dark", at=1)
+      let tag = "\{size.0} \{look}"
+      r.state.set_search_engine(.DuckDuckGo)
+      if look == "incognito" { r.go_incognito() }
+      r.press("Settings")
+      r.sound(tag + " settings")
+      for name in ["Style", "Family", "Tactile", "Search Engine", "Open To", "Archive", "Sync", "About Zan", "DuckDuckGo"] {
+        debug_assert(!mobile_audit::words_cut(r.t, name), "\{tag}: \{name} is cut")
+      }
+      r.press("Search Engine")
+      r.sound(tag + " engines")
+      r.press("Kagi")
+      debug_assert(r.state.manager.v.settings.search_engine == .Kagi, tag + ": Kagi is not chosen")
+      r.press("Back")
+      r.press("Open To")
+      r.sound(tag + " open-to")
+      r.press("Back")
+      r.press("Archive")
+      r.sound(tag + " archive")
+      r.press("3 days")
+      debug_assert(r.state.manager.v.settings.archive_after == .Days3, tag + ": 3 days is not chosen")
+      r.press("Back")
+      r.press("Sync")
+      r.go("tap Sync\nwait 300")
+      debug_assert(r.state.sync_feature_enabled(), tag + ": Sync is not on")
+      r.sound(tag + " sync")
+      r.press("Back")
+      r.press("About Zan")
+      r.sound(tag + " about")
+      r.t.dispose()
+    }
+  }
+}
+
+test "style: live Family <-> Tactile toggling across Search, typing, Spaces, Reading, Incognito, and Settings leaks 0 GPU3D resources" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let (r, cleanup) = family_gpu3d_rig(pages=3, at=0, style=.Family, passes, hostapi::gpu3d_pipeline_ready)
+  let toggle = fn(tag : String, expect_cat : Bool) {
+    let before = r.drawn_as()
+    r.state.set_ui_style(.Tactile)
+    r.rest()
+    debug_assert(r.drawn_as() != before, tag + ": Tactile did not repaint")
+    if expect_cat { debug_assert(ui::gpu3d_live_count() > 0, tag + " Tactile: expected live 3D cat") } else { debug_assert(ui::gpu3d_live_count() == 0, tag + " Tactile: expected 0 live GPU3D, got \{ui::gpu3d_live_count()}") }
+    r.state.set_ui_style(.Family)
+    r.rest()
+    if expect_cat { debug_assert(ui::gpu3d_live_count() > 0, tag + " Family: expected live 3D cat") } else { debug_assert(ui::gpu3d_live_count() == 0, tag + " Family: expected 0 live GPU3D, got \{ui::gpu3d_live_count()}") }
+  }
+  // 1. Reading
+  toggle("reading", false)
+  // 2. Occupied Spaces
+  r.press("3 tabs")
+  toggle("spaces", false)
+  // 3. Empty Search
+  r.press("New Tab")
+  toggle("empty-search", true)
+  // 4. Typing Search
+  r.t.type_text("harbour")
+  r.rest()
+  toggle("typing-search", true)
+  r.press("Cancel")
+  // 5. Empty Incognito Spaces
+  r.press("3 tabs")
+  r.go_incognito()
+  toggle("incognito-empty", true)
+  // 6. Settings
+  r.press("Settings")
+  toggle("settings", false)
+  cleanup()
+  debug_assert(ui::gpu3d_live_count() == 0, "live toggling leaked GPU3D resources: \{ui::gpu3d_live_count()}")
+}
+
+test "style: persisted Tactile cold-start keeps Tactile and Loading -> Reading has 0 GPU3D creations and 0 passes" {
+  let creates : signals::Ref[Int] = signals::ref_new(0)
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let prev_supported : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let prev_destroy : signals::Ref[(Int) -> Unit] = signals::ref_new(fn(_) { () })
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = ui::Tester::tree(fn(root) {
+    let ext = hostapi::host_ext()
+    prev_supported.v = ext.layer_supported
+    prev_destroy.v = ext.layer_destroy
+    ext.layer_supported = fn() { true }
+    ext.layer_destroy = fn(_id) { () }
+    hostapi::set_gpu3d_hooks(
+      fn() { hostapi::gpu3d_cap_supported },
+      fn(_, _, _) { creates.v += 1; true },
+      fn(_, _, _) { creates.v += 1; true },
+      fn(_) { () },
+      fn(_, _, _, _, _, _) { creates.v += 1; true },
+      fn(_) { () },
+      fn(_, _) { creates.v += 1; true },
+      fn(_) { () },
+      fn(_, _, _, _, _) { passes.v += 1; true },
+      fn() { () },
+      pipelines_create=Some(fn(_ids : Array[Int], _blob : Bytes) -> Bool { creates.v += 1; true }),
+      pipeline_status=Some(fn(_id : Int) -> Int { hostapi::gpu3d_pipeline_ready }),
+    )
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    app_root_with_state(root, state, dark=fn() { false })
+    state.attach_persist_worker(pw)
+    debug_assert(state.request_persisted_load(), "start loading")
+  }, w=393.0, h=852.0, platform=1)
+  t.frame()
+  let _ = mobile_audit::walk_on(t, 20)
+  debug_assert(creates.v == 0 && passes.v == 0 && ui::gpu3d_live_count() == 0, "Loading must have 0 GPU3D creates/passes")
+  let seed = mobile_core::MobileSpaceStore::new(settings=mobile_core::MobileSettings::{ ..mobile_core::MobileSettings::default(), ui_style: .Tactile })
+  let _ = seed.open_tab_in_space("space-work", "https://disk.example.org", "Disk", 100L)
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t.frame()
+  let _ = mobile_audit::walk_on(t, 40)
+  debug_assert(state.manager.v.settings.ui_style == .Tactile, "cold start must restore Tactile")
+  debug_assert(state.space_store.v.surface == mobile_core::MobileSurface::Reading, "must land in Reading")
+  debug_assert(creates.v == 0 && passes.v == 0 && ui::gpu3d_live_count() == 0, "Loading -> Reading in Tactile must have 0 GPU3D creates (\{creates.v}) and 0 passes (\{passes.v})")
+  t.dispose()
+  hostapi::reset_gpu3d_hooks()
+  let ext = hostapi::host_ext()
+  ext.layer_supported = prev_supported.v
+  ext.layer_destroy = prev_destroy.v
+}
+
+test "tactile: 375x667@1.3x and landscape 852x393@1.0x pass native, contrast, hit, and unseen_press audits with 0 exemptions" {
+  for cfg in [(375.0, 667.0, 1.3, "compact-1.3x"), (852.0, 393.0, 1.0, "landscape-1.0x")] {
+    let (w, h, scale, tag) = cfg
+    let r = family_rig(style=.Tactile, w~, h~, scale~, at=0)
+    r.sound(tag + " reading")
+    r.press("More")
+    r.sound(tag + " tray")
+    r.press("Close")
+    r.press("3 tabs")
+    r.sound(tag + " spaces")
+    r.press("New Tab")
+    r.sound(tag + " search-empty")
+    r.t.type_text("harb")
+    r.rest()
+    r.sound(tag + " search-typing")
+    r.press("Cancel")
+    r.press("3 tabs")
+    r.press("Settings")
+    r.sound(tag + " settings")
+    r.t.dispose()
+  }
+}
+
+test "tactile: multi-day Spaces keeps Tab N and Close tab N strictly unique and contiguous across open and close" {
+  let day_ms : Int64 = 86400000L
+  for cfg in [(393.0, 852.0, 1.0, "phone-1.0x"), (375.0, 667.0, 1.3, "compact-1.3x")] {
+    let (w, h, scale, tag) = cfg
+    let now_ref : signals::Ref[Int64] = signals::ref_new(10L * day_ms + 43200000L)
+    let state = MobileAppState::new(clock=fn() { now_ref.v })
+    state.set_ui_style(.Tactile)
+    let _ = state.open_url("https://y1.example.com", title="Yone")
+    let _ = state.open_url("https://y2.example.com", title="Ytwo")
+    now_ref.v = 11L * day_ms + 43200000L
+    let _ = state.open_url("https://t1.example.com", title="Tone")
+    state.shell_tab.set(1)
+    let t = ui::Tester::tree(fn(root) {
+      mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+      app_root_with_state(root, state, dark=fn() { false })
+    }, w~, h~, platform=1)
+    t.set_font_scale(scale)
+    t.frame()
+    let _ = mobile_audit::walk_on(t, 60)
+    let check_places = fn(step : String, expected : Int) {
+      let seen_tabs : Map[Int, String] = Map::new()
+      let seen_closes : Map[Int, Bool] = Map::new()
+      let scan = fn(at_tag : String) {
+        let frame_tabs : Map[Int, Int] = Map::new()
+        let frame_closes : Map[Int, Int] = Map::new()
+        for b in t.all(view::Role::Button) {
+          let lbl = b.label
+          if lbl.starts_with("Tab ") {
+            let comma = lbl.index_of(",")
+            if comma > 4 {
+              let num_s = lbl.slice(4, comma)
+              let mut matched = false
+              for k in 1..<(expected + 1) {
+                if num_s == "\{k}" {
+                  matched = true
+                  let c = frame_tabs.get(k).unwrap_or(0) + 1
+                  frame_tabs.set(k, c)
+                  debug_assert(c == 1, "\{tag} \{step} \{at_tag}: duplicate Tab \{k}")
+                  match seen_tabs.get(k) {
+                    Some(prev) => debug_assert(prev == lbl, "\{tag} \{step} \{at_tag}: Tab \{k} changed label: \{prev} vs \{lbl}")
+                    None => seen_tabs.set(k, lbl)
+                  }
+                }
+              }
+              debug_assert(matched, "\{tag} \{step} \{at_tag}: out-of-range Tab label \{lbl} (expected 1..\{expected})")
+            }
+          } else if lbl.starts_with("Close tab ") {
+            let num_s = lbl.slice(10, lbl.length())
+            let mut matched = false
+            for k in 1..<(expected + 1) {
+              if num_s == "\{k}" {
+                matched = true
+                let c = frame_closes.get(k).unwrap_or(0) + 1
+                frame_closes.set(k, c)
+                debug_assert(c == 1, "\{tag} \{step} \{at_tag}: duplicate Close tab \{k}")
+                seen_closes.set(k, true)
+              }
+            }
+            debug_assert(matched, "\{tag} \{step} \{at_tag}: out-of-range Close label \{lbl} (expected 1..\{expected})")
+          }
+        }
+      }
+      scan("top")
+      if seen_tabs.length() < expected {
+        t.wheel(w / 2.0, h / 2.0, 400.0)
+        let _ = mobile_audit::walk_on(t, 20)
+        scan("mid")
+        t.wheel(w / 2.0, h / 2.0, 400.0)
+        let _ = mobile_audit::walk_on(t, 20)
+        scan("bot")
+        t.wheel(w / 2.0, h / 2.0, -900.0)
+        let _ = mobile_audit::walk_on(t, 20)
+      }
+      for k in 1..<(expected + 1) {
+        debug_assert(seen_tabs.get(k) is Some(_), "\{tag} \{step}: missing Tab \{k}")
+        debug_assert(seen_closes.get(k).unwrap_or(false), "\{tag} \{step}: missing Close tab \{k}")
+      }
+      debug_assert(seen_tabs.length() == expected && seen_closes.length() == expected, "\{tag} \{step}: unique tabs=\{seen_tabs.length()} closes=\{seen_closes.length()} expected=\{expected}")
+    }
+    check_places("initial-3", 3)
+    let _ = state.open_url("https://t2.example.com", title="Ttwo")
+    state.shell_tab.set(1)
+    let _ = mobile_audit::walk_on(t, 60)
+    check_places("open-4", 4)
+    let _ = state.open_url("https://t3.example.com", title="Tthree")
+    state.shell_tab.set(1)
+    let _ = mobile_audit::walk_on(t, 60)
+    check_places("open-5", 5)
+    let close_btns = t.all(view::Role::Button, label="Close tab 1")
+    debug_assert(close_btns.length() == 1, "\{tag}: expected 1 Close tab 1 button")
+    let (cx, cy, cw, ch) = close_btns[0].rect
+    t.tap(cx + cw / 2.0, cy + ch / 2.0)
+    let _ = mobile_audit::walk_on(t, 60)
+    check_places("close1-4", 4)
+    t.dispose()
+  }
+}
+
+test "tactile: Page didn't open (retro_lost) passes native audit across portrait, compact, and landscape sizes" {
+  for cfg in [(393.0, 852.0, 1.0, "393x852@1.0"), (375.0, 667.0, 1.0, "375x667@1.0"), (375.0, 667.0, 1.3, "375x667@1.3"), (667.0, 375.0, 1.3, "667x375@1.3")] {
+    let (w, h, scale, tag) = cfg
+    let r = family_rig(style=.Tactile, w~, h~, scale~, at=0)
+    let id = match r.state.active_tab_id() { Some(x) => x; None => panic("no tab") }
+    let nv = match r.state.browser_for(id) { Some(v) => v; None => panic("no view") }
+    r.t.browser_fails(nv.id(), "Could not connect to server.", kind=hostapi::BrowserErrorKind::RendererExited, url="file:///etc/fail1")
+    r.t.frame()
+    let _ = r.state.retry_tab(id)
+    r.rest()
+    debug_assert(r.shows("Page didn't open") && r.shows("Retry"), tag + ": retro_lost not shown")
+    r.sound(tag + " retro_lost")
+    r.t.dispose()
+  }
+}
