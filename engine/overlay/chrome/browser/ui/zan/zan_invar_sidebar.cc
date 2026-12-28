@@ -58,6 +58,8 @@
 #include "chrome/browser/ui/browser_tabrestore.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "components/sessions/core/live_tab.h"
+#include "content/public/browser/media_session.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "components/sessions/core/tab_restore_service.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
@@ -254,6 +256,8 @@ void ApplyDrmTabSnapshot(content::WebContents* wc,
     entry.Set("canGoForward", merged.can_go_forward);
     entry.Set("audible", merged.audible);
     entry.Set("muted", merged.muted);
+    entry.Set("canPlayPause", false);
+    entry.Set("isPlaying", false);
   } else if (ds.activating) {
     entry.Set("muted", drm->user_muted());
   }
@@ -908,6 +912,53 @@ class ZanInvarSidebar::ActiveSecurityObserver
   raw_ptr<ZanInvarSidebar> owner_;
 };
 
+class ZanInvarSidebar::TabMediaSessionObserver
+    : public content::WebContentsObserver,
+      public media_session::mojom::MediaSessionObserver {
+ public:
+  TabMediaSessionObserver(content::WebContents* wc,
+                          ZanInvarSidebar* owner,
+                          uintptr_t key,
+                          content::MediaSession* session)
+      : content::WebContentsObserver(wc), owner_(owner), key_(key) {
+    if (session) {
+      session->AddObserver(receiver_.BindNewPipeAndPassRemote());
+    }
+  }
+  ~TabMediaSessionObserver() override = default;
+
+  void MediaSessionInfoChanged(
+      media_session::mojom::MediaSessionInfoPtr /*info*/) override {
+    if (owner_) {
+      owner_->ScheduleCoalescedSnapshot();
+    }
+  }
+  void MediaSessionMetadataChanged(
+      const std::optional<::media_session::MediaMetadata>&) override {}
+  void MediaSessionActionsChanged(
+      const std::vector<media_session::mojom::MediaSessionAction>&) override {}
+  void MediaSessionImagesChanged(
+      const base::flat_map<media_session::mojom::MediaSessionImageType,
+                           std::vector<::media_session::MediaImage>>&)
+      override {}
+  void MediaSessionPositionChanged(
+      const std::optional<::media_session::MediaPosition>&) override {}
+
+  void WebContentsDestroyed() override {
+    receiver_.reset();
+    const uintptr_t key = key_;
+    Observe(nullptr);
+    if (ZanInvarSidebar* owner = owner_) {
+      owner->RemoveTabMediaSessionObserver(key);
+    }
+  }
+
+ private:
+  raw_ptr<ZanInvarSidebar> owner_;
+  uintptr_t key_;
+  mojo::Receiver<media_session::mojom::MediaSessionObserver> receiver_{this};
+};
+
 class ZanInvarSidebar::ActiveContentSettingsObserver
     : public content_settings::Observer {
  public:
@@ -1026,6 +1077,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   }
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
+  tab_media_observers_.clear();
   active_zoom_observer_.reset();
   active_content_settings_observer_.reset();
   active_security_observer_.reset();
@@ -4984,6 +5036,8 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         continue;
       }
       ForgetFaviconSource(removed.contents);
+      RemoveTabMediaSessionObserver(
+          reinterpret_cast<uintptr_t>(removed.contents.get()));
       const int tid =
           sessions::SessionTabHelper::IdForTab(removed.contents).id();
       if (shell_view_) {
@@ -5019,9 +5073,30 @@ void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
                        weak_factory_.GetWeakPtr()));
   }
   if (tab) {
+    EnsureTabMediaSessionObserved(tab->GetContents());
     KeepPinCurrent(tab);
   }
   ScheduleCoalescedSnapshot();
+}
+
+void ZanInvarSidebar::EnsureTabMediaSessionObserved(
+    content::WebContents* wc) {
+  if (!wc) {
+    return;
+  }
+  const uintptr_t key = reinterpret_cast<uintptr_t>(wc);
+  if (tab_media_observers_.contains(key)) {
+    return;
+  }
+  if (auto* session = content::MediaSession::GetIfExists(wc)) {
+    tab_media_observers_.emplace(
+        key,
+        std::make_unique<TabMediaSessionObserver>(wc, this, key, session));
+  }
+}
+
+void ZanInvarSidebar::RemoveTabMediaSessionObserver(uintptr_t key) {
+  tab_media_observers_.erase(key);
 }
 
 #if CHROME_VERSION_MAJOR >= 160
@@ -5036,7 +5111,10 @@ void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle tab_handle) {
 }
 
 // M160 delivers mute and audibility changes separately from OnTabChangedAt.
-void ZanInvarSidebar::OnTabAudioChanged(tabs::TabInterface* /*tab*/) {
+void ZanInvarSidebar::OnTabAudioChanged(tabs::TabInterface* tab) {
+  if (tab) {
+    EnsureTabMediaSessionObserved(tab->GetContents());
+  }
   ScheduleCoalescedSnapshot();
 }
 #else
@@ -5693,16 +5771,16 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "sidebarMotionSettled") {
     const std::string* presentation = params.FindString("presentation");
-    const auto parsed =
+    const auto settled_presentation =
         presentation ? ParseSidebarMotionSettledPresentation(*presentation)
                      : std::nullopt;
-    if (!parsed) {
+    if (!settled_presentation) {
       Reply(reply_surface_id, req_id, false,
             base::Value("invalid_presentation"));
       return;
     }
     if (shell_view_) {
-      shell_view_->OnRailInPlaceMotionSettled(*parsed);
+      shell_view_->OnRailInPlaceMotionSettled(*settled_presentation);
     }
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
@@ -6810,6 +6888,31 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     content::WebContents* mute_wc = model->GetWebContentsAt(*idx);
     const bool ok = ApplyUserDrmTabMuted(mute_wc, *muted);
     if (ok && mute_wc && ZanDrmTabHelper::FromWebContents(mute_wc)) {
+      ScheduleCoalescedSnapshot();
+    }
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    return;
+  }
+
+  if (method == "setTabMediaPlaying") {
+    auto id = params.FindInt("id");
+    auto playing = params.FindBool("playing");
+    auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
+    if (!idx) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("invalid_media_playing"));
+      return;
+    }
+    content::WebContents* media_wc = model->GetWebContentsAt(*idx);
+    if (auto* drm = media_wc ? ZanDrmTabHelper::FromWebContents(media_wc)
+                             : nullptr;
+        drm && drm->snapshot().in_container) {
+      Reply(reply_surface_id, req_id, false, base::Value(false));
+      return;
+    }
+    EnsureTabMediaSessionObserved(media_wc);
+    const bool ok = SetTabMediaPlaying(media_wc, playing);
+    if (ok) {
       ScheduleCoalescedSnapshot();
     }
     Reply(reply_surface_id, req_id, ok, base::Value(ok));

@@ -39,16 +39,25 @@ fn zan_media_on_screen(t : TabItem, active : Int, split : String) -> Bool {
 }
 
 ///| The tabs the bar can show, in the snapshot's order: each tab not on screen that plays sound unmuted (Chromium
-///| still calls a muted tab audible while it plays), and `bar_muted` (muted from the bar) while it stays in the
-///| background muted, so it can be let play again in place. With none of those, `quiet` (the tab on the bar, gone
-///| quiet within its grace) while it stays in the background unmuted and loaded, so a pause does not take the bar away.
-pub fn zan_media_candidates(tabs : Array[TabItem], active : Int, bar_muted : Int, quiet~ : Int = -1) -> Array[TabItem] {
+///| still calls a muted tab audible while it plays), `bar_muted` (muted from the bar) while it stays in the
+///| background muted, and `bar_paused` (paused from the bar) while it stays in the background controllable and paused,
+///| so either can be resumed in place. With none of those, `quiet` (the tab on the bar, gone quiet within its grace)
+///| while it stays in the background unmuted and loaded, so a brief lull does not take the bar away.
+pub fn zan_media_candidates(
+  tabs : Array[TabItem],
+  active : Int,
+  bar_muted : Int,
+  quiet~ : Int = -1,
+  bar_paused~ : Int = -1,
+) -> Array[TabItem] {
   let split = zan_media_shown_split(tabs, active)
   let out : Array[TabItem] = []
   let kept : Array[TabItem] = []
   for t in tabs {
     if !zan_media_on_screen(t, active, split) {
-      if (t.audible && !t.muted) || (t.muted && t.id == bar_muted && !t.discarded) {
+      if (t.audible && !t.muted)
+        || (t.muted && t.id == bar_muted && !t.discarded)
+        || (t.can_play_pause && !t.is_playing && t.id == bar_paused && !t.discarded) {
         out.push(t)
       } else if t.id == quiet && !t.muted && !t.discarded {
         kept.push(t)
@@ -70,11 +79,36 @@ pub fn zan_media_bar_muted_state(tabs : Array[TabItem], active : Int, bar_muted 
   -1
 }
 
-///| The tab the bar shows (`quiet` as zan_media_candidates): `held` (the one it shows now) while it can be shown, so
-///| it does not jump as others start or stop, else the first that plays unmuted, else the first there is; `None` when
-///| there is none.
-pub fn zan_media_pick(tabs : Array[TabItem], active : Int, held : Int, bar_muted : Int, quiet~ : Int = -1) -> Option[MediaPick] {
-  let c = zan_media_candidates(tabs, active, bar_muted, quiet~)
+///| Where the tab `bar_paused` stands: -1 gone, on screen, discarded, or no longer controllable; 0 playing in the
+///| background; 1 paused in the background.
+pub fn zan_media_bar_paused_state(tabs : Array[TabItem], active : Int, bar_paused : Int) -> Int {
+  let split = zan_media_shown_split(tabs, active)
+  for t in tabs {
+    if t.id == bar_paused {
+      return if zan_media_on_screen(t, active, split) || t.discarded || !t.can_play_pause {
+        -1
+      } else if !t.is_playing {
+        1
+      } else {
+        0
+      }
+    }
+  }
+  -1
+}
+
+///| The tab the bar shows (`quiet`, `bar_paused` as zan_media_candidates): `held` (the one it shows now) while it can
+///| be shown, so it does not jump as others start or stop, else the first that plays unmuted, else the first there is;
+///| `None` when there is none.
+pub fn zan_media_pick(
+  tabs : Array[TabItem],
+  active : Int,
+  held : Int,
+  bar_muted : Int,
+  quiet~ : Int = -1,
+  bar_paused~ : Int = -1,
+) -> Option[MediaPick] {
+  let c = zan_media_candidates(tabs, active, bar_muted, quiet~, bar_paused~)
   let n = c.length()
   if n == 0 {
     return None
@@ -103,7 +137,13 @@ pub fn zan_media_pick(tabs : Array[TabItem], active : Int, held : Int, bar_muted
 ///| What the bar's first line says: whether the tab plays or is muted, and the Space it plays in when that is not
 ///| the one shown (`space_name`, empty for the shown Space or an Essential).
 pub fn zan_media_caption(t : TabItem, space_name : String) -> String {
-  let state = if t.muted { "Muted" } else { "Playing" }
+  let state = if t.can_play_pause && !t.is_playing {
+    "Paused"
+  } else if t.muted {
+    "Muted"
+  } else {
+    "Playing"
+  }
   if space_name == "" { state } else { state + " in " + space_name }
 }
 
@@ -210,20 +250,31 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
   // `lapsed`: the tab whose grace ran out, quiet all of it, let go till it plays again.
   let held : signals::Signal[Int] = signals::signal(-1)
   let bar_muted : signals::Signal[Int] = signals::signal(-1)
+  let bar_paused : signals::Signal[Int] = signals::signal(-1)
   let lapsed : signals::Signal[Int] = signals::signal(-1)
   let pick = signals::computed(fn(_) -> Option[MediaPick] {
     let h = held.get()
     let quiet = if h != lapsed.get() { h } else { -1 }
-    zan_media_pick(store.snapshot.get().tabs, store.active_tab_id.get(), h, bar_muted.get(), quiet~)
+    zan_media_pick(
+      store.snapshot.get().tabs,
+      store.active_tab_id.get(),
+      h,
+      bar_muted.get(),
+      quiet~,
+      bar_paused=bar_paused.get(),
+    )
   })
-  // The tab on the bar gone quiet (silent, unmuted) keeps it for ZAN_MEDIA_GRACE_MS, then is let go; its sound back,
-  // or the bar on another tab, ends the count. What takes it away for sure (shown, closed, discarded, muted elsewhere,
-  // another profile) does at once: it is no longer one pick can keep.
+  // The tab on the bar gone quiet (silent, unmuted, not paused from the bar) keeps it for ZAN_MEDIA_GRACE_MS, then is
+  // let go; its sound back, or the bar on another tab, ends the count. What takes it away for sure (shown, closed,
+  // discarded, muted elsewhere, another profile) does at once: it is no longer one pick can keep.
   let grace_stop : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
   sb.reacts(
     fn() {
       match pick.get() {
-        Some(p) => (p.tab.id, !p.tab.audible && !p.tab.muted)
+        Some(p) => (
+          p.tab.id,
+          !p.tab.audible && !p.tab.muted && !(p.tab.can_play_pause && !p.tab.is_playing && p.tab.id == bar_paused.get()),
+        )
         None => (-1, false)
       }
     },
@@ -273,6 +324,29 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
       }
     },
   )
+  // Resumed counts only once the host has said paused: the press sets `bar_paused` before the snapshot catches up.
+  let seen_paused : signals::Ref[Bool] = ui::ref_new(false)
+  sb.reacts(
+    fn() {
+      let id = bar_paused.get()
+      if id == -1 {
+        (-1, -1, false)
+      } else {
+        (id, zan_media_bar_paused_state(store.snapshot.get().tabs, store.active_tab_id.get(), id), held.get() == id)
+      }
+    },
+    fn(st : (Int, Int, Bool)) -> Unit {
+      let (id, state, on_bar) = st
+      if id == -1 {
+        seen_paused.v = false
+      } else if state == 1 {
+        seen_paused.v = true
+      } else if state == -1 || seen_paused.v || !on_bar {
+        seen_paused.v = false
+        bar_paused.set(-1)
+      }
+    },
+  )
   // Another profile: its tabs are other tabs (the first run is no change).
   let profile : signals::Ref[String] = ui::ref_new(signals::untracked(fn() { store.active_profile_id.get() }))
   sb.reacts(fn() { store.active_profile_id.get() }, fn(id : String) -> Unit {
@@ -282,6 +356,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
     profile.v = id
     if held.untracked() != -1 { held.set(-1) }
     if bar_muted.untracked() != -1 { bar_muted.set(-1) }
+    if bar_paused.untracked() != -1 { bar_paused.set(-1) }
     if lapsed.untracked() != -1 { lapsed.set(-1) }
   })
   // In and out on its way via the shared footer reveal holder.
@@ -374,10 +449,16 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
         fn() { "Next Playing Tab, \{cur().index + 1} of \{cur().count}" },
         fn() {
           let p = cur()
-          let c = zan_media_candidates(store.snapshot.get().tabs, store.active_tab_id.get(), bar_muted.untracked())
+          let c = zan_media_candidates(
+            store.snapshot.get().tabs,
+            store.active_tab_id.get(),
+            bar_muted.untracked(),
+            bar_paused=bar_paused.untracked(),
+          )
           if c.length() > 1 {
             let next = c[(p.index + 1) % c.length()].id
             bar_muted.set(-1)
+            bar_paused.set(-1)
             held.set(next)
           }
         },
@@ -392,6 +473,28 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
           />
         },
         wide=true,
+      )
+    })
+    // Play / Pause when the host exposes a controllable MediaSession (hidden on legacy hosts or non-controllable tabs).
+    bar.show(fn() { cur().tab.can_play_pause }, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.rigid()
+      zan_media_btn(
+        slot,
+        fn() { if cur().tab.is_playing { "Pause Now Playing" } else { "Play Now Playing" } },
+        fn() {
+          let t = cur().tab
+          let next_play = !t.is_playing
+          if !next_play { bar_paused.set(t.id) }
+          (store.invoke)("setTabMediaPlaying", json_obj_int_bool(t.id, "playing", next_play))
+        },
+        fn(b : view::View) -> Unit {
+          let _ = shell_ui::shell_icon_by(
+            b,
+            fn() { if cur().tab.is_playing { shell_ui::ICON_PAUSE } else { shell_ui::ICON_PLAY } },
+            size=shell_ui::IC_MD,
+            color_by=fn() { shell_ui::shell_frame_ink(dark()) },
+          )
+        },
       )
     })
     zan_media_btn(

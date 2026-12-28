@@ -18,9 +18,11 @@
 #include "chrome/browser/ui/zan/zan_favicon_disk_cache.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_media_control_policy.h"
 #include "components/favicon/content/content_favicon_driver.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/media_session.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/extension_registry.h"
@@ -79,6 +81,27 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
   entry.Set("canGoForward", chrome::CanGoForward(wc));
   entry.Set("audible", wc->IsCurrentlyAudible());
   entry.Set("muted", wc->IsAudioMuted());
+  const MediaControlSnapshot media_ctrl = [&]() {
+    MediaSessionRawState raw;
+    raw.is_discarded = IsTabDiscarded(wc);
+    if (!raw.is_discarded) {
+      if (auto* session = content::MediaSession::GetIfExists(wc)) {
+        if (auto info = session->GetMediaSessionInfoSync()) {
+          raw.has_session = true;
+          raw.is_controllable = info->is_controllable;
+          raw.is_inactive =
+              info->state ==
+              media_session::mojom::MediaSessionInfo::SessionState::kInactive;
+          raw.playback_playing =
+              info->playback_state ==
+              media_session::mojom::MediaPlaybackState::kPlaying;
+        }
+      }
+    }
+    return ComputeTabMediaControl(raw);
+  }();
+  entry.Set("canPlayPause", media_ctrl.can_play_pause);
+  entry.Set("isPlaying", media_ctrl.is_playing);
 
   int zoom_percent = 100;
   if (auto* zoom_ctrl = zoom::ZoomController::FromWebContents(wc)) {
@@ -414,6 +437,41 @@ bool SetTabMuted(content::WebContents* wc, bool muted) {
   }
   wc->SetAudioMuted(muted);
   return true;
+}
+
+bool SetTabMediaPlaying(content::WebContents* wc,
+                        std::optional<bool> playing) {
+  if (!wc || IsTabDiscarded(wc)) {
+    return false;
+  }
+  auto* session = content::MediaSession::GetIfExists(wc);
+  if (!session) {
+    return false;
+  }
+  auto info = session->GetMediaSessionInfoSync();
+  if (!info) {
+    return false;
+  }
+  MediaSessionRawState raw;
+  raw.has_session = true;
+  raw.is_controllable = info->is_controllable;
+  raw.is_inactive =
+      info->state ==
+      media_session::mojom::MediaSessionInfo::SessionState::kInactive;
+  raw.playback_playing =
+      info->playback_state ==
+      media_session::mojom::MediaPlaybackState::kPlaying;
+  const MediaControlSnapshot snap = ComputeTabMediaControl(raw);
+  const MediaControlAction action = DecideMediaToggleAction(snap, playing);
+  if (action == MediaControlAction::kPause) {
+    session->Suspend(content::MediaSession::SuspendType::kUI);
+    return true;
+  }
+  if (action == MediaControlAction::kPlay) {
+    session->Resume(content::MediaSession::SuspendType::kUI);
+    return true;
+  }
+  return false;
 }
 
 bool DuplicateTabAtIndex(BrowserWindowInterface* browser, int index) {
