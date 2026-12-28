@@ -34,7 +34,8 @@ void SyncRemoteSidebarLayer(ZanInvarLoader* owner,
 void ParkRemoteLayer(ZanInvarLoader* owner, int id);
 
 // Re-read RemoteLayerPresented on notification. Resizing and GPU loss
-// withdraw a previous success and arm a new ticket for the replay.
+// withdraw a previous success and arm a new ticket for the replay. A null
+// `changed` stops the watch; after a success the texture stays.
 void WatchRemotePresentation(ZanInvarLoader* owner,
                              int id,
                              base::RepeatingClosure changed);

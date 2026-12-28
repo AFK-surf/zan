@@ -30,6 +30,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_pane_drag.h"
+#include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_split_header_color_policy.h"
 #include "chrome/browser/ui/zan/zan_split_header_policy.h"
@@ -74,6 +75,8 @@ namespace {
 
 constexpr int kSplitHeaderId = 0x5A414E53;
 constexpr char kKind[] = "split_header";
+constexpr base::TimeDelta kPeekHeaderColorDeadline = base::Milliseconds(400);
+constexpr base::TimeDelta kPeekHeaderDrawDeadline = base::Milliseconds(250);
 
 class ZanInvarSplitHeader;
 std::vector<ZanInvarSplitHeader*>& LiveHeaders() {
@@ -141,7 +144,8 @@ class ZanInvarSplitHeader final
   // one of the window (never known for a native child).
   bool presented() const {
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
-    return mounted() && (!composited() || RemoteLayerWidth(loader_, surface_) > 0);
+    return mounted() && !awaits_color_ &&
+           (!composited() || (on_peek() ? drawn_ : RemoteLayerWidth(loader_, surface_) > 0));
 #else
     return mounted();
 #endif
@@ -158,6 +162,10 @@ class ZanInvarSplitHeader final
   // On the Peek card (CreatePeekHeader).
   void BecomePeek(base::RepeatingCallback<bool(SplitHeaderIntent)> takes) {
     takes_ = std::move(takes);
+    awaits_color_ = true;
+    color_deadline_.Start(FROM_HERE, kPeekHeaderColorDeadline,
+                          base::BindOnce(&ZanInvarSplitHeader::StopAwaitingColor,
+                                         base::Unretained(this)));
     SetPaintToLayer(ui::LAYER_NOT_DRAWN);
     layer()->SetMasksToBounds(true);
     for (const ZanInvarSplitHeader* h : LiveHeaders()) {
@@ -170,6 +178,27 @@ class ZanInvarSplitHeader final
     }
   }
   bool on_peek() const { return !takes_.is_null(); }
+  // Drawn, or in a moment: a page that is drawn says its color then, one still
+  // on its way may take any time.
+  bool presents_soon() const {
+    return !presented() && sampled_bg_.has_value();
+  }
+  bool awaits_color() const { return awaits_color_ && composited(); }
+  void OnColorSettled(base::OnceClosure settled) { color_settled_ = std::move(settled); }
+  // Known, or waited for long enough.
+  void SettleColor() {
+    if (std::exchange(awaits_color_, false) && color_settled_) std::move(color_settled_).Run();
+  }
+  void StopAwaitingColor() {
+    SettleColor();
+    Push();
+  }
+  // What is drawn takes the place of the plain ground, of the same color.
+  void Reveal() {
+    drawn_ = true;
+    color_deadline_.Stop();
+    if (host_->layer()) host_->layer()->SetOpacity(1);
+  }
   void UpdatePeek(content::WebContents* wc, const PeekHeaderLook& look) {
     look_ = look;
     UpdateState(wc, /*is_in_split=*/true, look.active);
@@ -260,7 +289,11 @@ class ZanInvarSplitHeader final
     SetTopCorners(top_radii_);
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     SyncRemoteLayer(loader_, surface_, host_, 0);
+    if (on_peek() && composited() && !drawn_ && host_->layer()) {
+      host_->layer()->SetOpacity(static_cast<float>(peek_motion::kUnseen));  // (till Reveal)
+    }
 #endif
+    synced_ = true;
     Push();
   }
 
@@ -505,6 +538,7 @@ class ZanInvarSplitHeader final
       return false;
     }
     surface_ = id;
+    synced_ = watched_ = drawn_ = false;
 #if BUILDFLAG(IS_MAC)
     if (remote) {
       if (!host_->layer()) host_->SetPaintToLayer();
@@ -615,10 +649,34 @@ class ZanInvarSplitHeader final
     }
     stand_in_->layer()->AsSolidColor()->SetColor(
         SkColor4f::FromColor(ground()));
+    if (awaits_color_ && !sampled_bg_) return;
+    SettleColor();
     auto json = base::WriteJson(snap);
-    if (!json || *json == last_) return;
-    last_ = *json;
-    loader_->push_snapshot()(surface_, json->data(), json->size());
+    if (json && *json != last_) {
+      last_ = *json;
+      loader_->push_snapshot()(surface_, json->data(), json->size());
+    }
+    WatchDraw();
+  }
+  // Till what was first pushed to Peek's header is on screen.
+  void WatchDraw() {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    if (!on_peek() || !composited() || !synced_ || std::exchange(watched_, true)) return;
+    WatchRemotePresentation(
+        loader_, surface_,
+        base::BindRepeating(
+            [](base::WeakPtr<ZanInvarSplitHeader> self) {
+              if (self && self->mounted() && RemoteLayerPresented(self->loader_, self->surface_)) {
+                self->Reveal();
+                // (or each new width would take its texture for a new receipt)
+                WatchRemotePresentation(self->loader_, self->surface_, {});
+              }
+            },
+            weak_.GetWeakPtr()));
+    // (seen by then, whatever became of it)
+    color_deadline_.Start(FROM_HERE, kPeekHeaderDrawDeadline,
+                          base::BindOnce(&ZanInvarSplitHeader::Reveal, base::Unretained(this)));
+#endif
   }
 
   static void Invoke(void* ctx, uint64_t req, const char* method, uint32_t len,
@@ -952,6 +1010,13 @@ class ZanInvarSplitHeader final
   PeekHeaderLook look_;
   bool at_rest_ = true;
   bool aside_ = false;
+  // Not drawn yet, for the page's color: drawn without, it is dark over a light
+  // page for some frames. Till then its plain ground is seen, of that color as
+  // soon as it is known.
+  bool awaits_color_ = false;
+  base::OnceClosure color_settled_;
+  base::OneShotTimer color_deadline_;
+  bool synced_ = false, watched_ = false, drawn_ = false;  // (WatchDraw)
   int drawn_width_ = 0;
   std::string last_;
   base::WeakPtrFactory<ZanInvarSplitHeader> weak_{this};
@@ -1035,6 +1100,9 @@ void SetPeekHeaderAside(views::View* header, bool aside) { AsPeek(header)->SetAs
 bool PeekHeaderTakesViews(const views::View* header) { return AsPeek(header)->composited(); }
 int PeekHeaderWidthOnScreen(const views::View* header) { return AsPeek(header)->width_on_screen(); }
 bool PeekHeaderPresented(const views::View* header) { return AsPeek(header)->presented(); }
+bool PeekHeaderAwaitsColor(const views::View* header) { return AsPeek(header)->awaits_color(); }
+void OnPeekHeaderColorSettled(views::View* header, base::OnceClosure settled) { AsPeek(header)->OnColorSettled(std::move(settled)); }
+bool PeekHeaderPresentsSoon(const views::View* header) { return AsPeek(header)->presents_soon(); }
 SkColor PeekHeaderGround(const views::View* header) { return AsPeek(header)->ground(); }
 
 gfx::Rect SplitPaneBoundsInScreen(BrowserWindowInterface* browser, const content::WebContents* wc) {

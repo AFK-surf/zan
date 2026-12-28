@@ -373,7 +373,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (it == surfaces_.end()) return;
     auto& s = it->second;
     if (s.watch) {
+      const bool settled = !changed && !s.watch->ticket();
       s.watch.reset();
+      if (settled) return;  // (what is on screen stays)
       s.dirty = true;
       s.Clear();
     }
