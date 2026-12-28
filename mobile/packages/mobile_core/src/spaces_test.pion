@@ -1,0 +1,367 @@
+///| Unit tests for Direction A spaces, palettes, surface & cat invariants, undo close,
+///| iPhone Duo posture preservation, StartupSurface mapping, legacy migration, and incognito isolation.
+
+test "default spaces provide Work, Design, Personal and always-last Incognito with 2+ Light/Dark glow points" {
+  let store = MobileSpaceStore::new()
+  debug_assert(store.spaces.length() == 4, "3 regular spaces + 1 built-in incognito")
+  debug_assert(store.spaces[0].id == "space-work" && store.spaces[0].title == "Work" && !store.spaces[0].is_incognito(), "slot 0 is Work")
+  debug_assert(store.spaces[1].id == "space-design" && store.spaces[1].title == "Design" && !store.spaces[1].is_incognito(), "slot 1 is Design")
+  debug_assert(store.spaces[2].id == "space-personal" && store.spaces[2].title == "Personal" && !store.spaces[2].is_incognito(), "slot 2 is Personal")
+  let last = store.spaces[store.spaces.length() - 1]
+  debug_assert(last.id == INCOGNITO_SPACE_ID && last.kind == SpaceKind::Incognito && last.is_incognito(), "last slot is Incognito")
+
+  for sp in store.spaces {
+    debug_assert(sp.palette.light.glow_points.length() >= 2 && sp.palette.dark.glow_points.length() >= 2, "each space has >= 2 light and dark glow points")
+    debug_assert(sp.palette.light.canvas_bg != sp.palette.dark.canvas_bg, "light and dark canvas_bg differ")
+  }
+  debug_assert(store.spaces[0].palette != store.spaces[1].palette && store.spaces[1].palette != store.spaces[2].palette, "regular spaces have distinct palettes")
+
+  // Adding a regular space keeps Incognito strictly in the last slot.
+  debug_assert(store.add_space("space-research", "Research", "book", space_palette_design()), "add regular space")
+  debug_assert(store.spaces.length() == 5, "5 spaces after add")
+  debug_assert(store.spaces[3].id == "space-research", "new regular space inserted before Incognito")
+  debug_assert(store.spaces[4].id == INCOGNITO_SPACE_ID && store.spaces[4].is_incognito(), "Incognito remains last")
+  debug_assert(!store.add_space(INCOGNITO_SPACE_ID, "Dup", "eye", space_palette_incognito()), "cannot duplicate incognito id")
+  debug_assert(!store.remove_space(INCOGNITO_SPACE_ID), "cannot remove built-in Incognito")
+}
+
+test "pinned sites support pin, deduplication, unpin, and reject incognito or empty URL" {
+  let store = MobileSpaceStore::new()
+  debug_assert(store.pin_site("space-work", "https://zan.bz/docs", "Zan Docs"), "pin site in Work")
+  debug_assert(store.pin_site("space-work", "  https://zan.bz/docs  ", "Docs Updated"), "re-pinning same URL deduplicates and updates title")
+  debug_assert(store.spaces[0].pinned_sites.length() == 1, "deduplicated to 1 pinned site")
+  debug_assert(store.spaces[0].pinned_sites[0].title == "Docs Updated", "title updated in place")
+
+  debug_assert(!store.pin_site("space-work", "   ", "Empty"), "empty URL rejected")
+  debug_assert(!store.pin_site(INCOGNITO_SPACE_ID, "https://secret.example.com", "Secret"), "incognito rejects pinned sites")
+  debug_assert(store.unpin_site("space-work", "https://zan.bz/docs"), "unpin succeeds")
+  debug_assert(store.spaces[0].pinned_sites.length() == 0, "pinned_sites empty after unpin")
+  debug_assert(!store.unpin_site("space-work", "https://zan.bz/docs"), "second unpin returns false")
+}
+
+test "switch_space and swipe_neighbor navigate across spaces and isolate per-space active tabs" {
+  let store = MobileSpaceStore::new()
+  let w1 = match store.open_tab_in_space("space-work", "https://example.com/w1", "W1", 1000L) {
+    Some(t) => t
+    None => panic("open w1")
+  }
+  let d1 = match store.open_tab_in_space("space-design", "https://example.com/d1", "D1", 1200L) {
+    Some(t) => t
+    None => panic("open d1")
+  }
+  debug_assert(store.active_space_id == "space-design" && store.tabs.active_tab_id == Some(d1.id), "Design active with d1")
+
+  debug_assert(store.swipe_neighbor(-1) == Some("space-work"), "swipe left to Work")
+  debug_assert(store.tabs.active_tab_id == Some(w1.id), "Work restores its active tab w1")
+  debug_assert(store.swipe_neighbor(-1) == None, "clamps at leftmost space")
+
+  debug_assert(store.swipe_neighbor(1) == Some("space-design"), "swipe right to Design")
+  debug_assert(store.swipe_neighbor(1) == Some("space-personal"), "swipe right to Personal")
+  debug_assert(store.tabs.active_tab_id == None, "empty Personal space has no active tab")
+  debug_assert(store.swipe_neighbor(1) == Some(INCOGNITO_SPACE_ID), "swipe right to Incognito")
+  debug_assert(store.tabs.incognito_mode, "entering Incognito turns on incognito_mode")
+  debug_assert(store.swipe_neighbor(1) == None, "clamps at rightmost Incognito space")
+  debug_assert(store.swipe_neighbor(0) == None, "zero delta is no-op")
+}
+
+test "snapshot_json persists active Space and tab consistently across cold launch without incognito leaks" {
+  let store = MobileSpaceStore::new()
+  debug_assert(store.pin_site("space-work", "https://zan.bz", "Zan"), "pin in Work")
+  let w1 = match store.open_tab_in_space("space-work", "https://example.com/work", "Work Tab", 1000L) {
+    Some(t) => t
+    None => panic("open work tab")
+  }
+  let d1 = match store.open_tab_in_space("space-design", "https://example.com/design", "Design Tab", 1100L) {
+    Some(t) => t
+    None => panic("open design tab")
+  }
+  // Switch back from Design to Work: both outer space and inner TabManager active_normal_tab_id must align to Work/w1.
+  debug_assert(store.switch_space("space-work"), "back to Work")
+  let snap_before = store.snapshot_json()
+  debug_assert(!snap_before.contains(INCOGNITO_SPACE_ID), "snapshot never contains incognito space id")
+
+  // Enter Incognito, open tabs, type private search draft, arm opaque shield & background.
+  let p1 = match store.open_tab_in_space(INCOGNITO_SPACE_ID, "https://private.example.com/a", "Private A", 2000L) {
+    Some(t) => t
+    None => panic("open incognito tab")
+  }
+  store.set_surface(MobileSurface::SearchEmpty)
+  store.set_search_draft("secret query")
+  store.arm_incognito_opaque_shield(true)
+  store.set_app_in_background(true)
+  let snap_during = store.snapshot_json()
+  debug_assert(snap_during == snap_before, "incognito activity leaves snapshot byte-identical")
+  debug_assert(!snap_during.contains("secret query") && !snap_during.contains("private.example.com"), "no incognito leak in JSON")
+
+  // Closing Incognito wipes tabs, draft, shield, and returns dropped tab IDs.
+  let dropped = store.close_incognito_space()
+  debug_assert(dropped.length() == 1 && dropped[0] == p1.id, "close_incognito_space reports dropped tab id")
+  debug_assert(store.tabs.incognito_tabs.length() == 0 && !store.opaque_shield_armed, "incognito tabs & shield cleared")
+  debug_assert(store.active_space_id == "space-work" && !store.tabs.incognito_mode, "returned to last active regular space")
+  debug_assert(store.snapshot_json() == snap_before, "snapshot still byte-identical after closing incognito")
+
+  // Cold-launch roundtrip must restore Work + w1 (not jump back to Design/d1).
+  let restored = match MobileSpaceStore::from_snapshot_json(snap_before) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.active_space_id == "space-work", "cold relaunch stays on Work space")
+  debug_assert(restored.tabs.active_tab_id == Some(w1.id), "cold relaunch restores Work active tab w1")
+  debug_assert(restored.spaces.length() == 4 && restored.spaces[3].id == INCOGNITO_SPACE_ID, "fresh Incognito appended last")
+  debug_assert(restored.spaces[0].pinned_sites.length() == 1 && restored.spaces[0].pinned_sites[0].url == "https://zan.bz", "pins restored")
+  debug_assert(restored.tabs_in_space("space-work").length() == 1 && restored.tabs_in_space("space-work")[0].id == w1.id, "Work tab restored")
+  debug_assert(restored.tabs_in_space("space-design").length() == 1 && restored.tabs_in_space("space-design")[0].id == d1.id, "Design tab restored")
+  debug_assert(restored.tabs.incognito_tabs.length() == 0, "no incognito tabs restored")
+
+  // Defensive decode strips poisoned incognito spaces and tabs.
+  let poisoned = "{\"version\":1,\"spaces\":[{\"id\":\"space-incognito\",\"title\":\"Incognito\",\"kind\":\"incognito\",\"is_incognito\":true},{\"id\":\"space-work\",\"title\":\"Work\",\"kind\":\"regular\"}],\"active_space_id\":\"space-incognito\",\"tab_snapshot\":{\"tabs\":[{\"id\":\"tab-1\",\"url\":\"https://private.example.com\",\"title\":\"Leak\",\"space_id\":\"space-incognito\",\"last_active_ms\":10},{\"id\":\"tab-2\",\"url\":\"https://example.com/ok\",\"title\":\"Ok\",\"space_id\":\"space-work\",\"last_active_ms\":20}],\"archived_tabs\":[],\"next_id\":3}}"
+  let clean = match MobileSpaceStore::from_snapshot_json(poisoned) {
+    Ok(v) => v
+    Err(e) => panic("poisoned decode failed: " + e)
+  }
+  debug_assert(clean.spaces.length() == 2 && clean.spaces[0].id == "space-work" && clean.spaces[1].id == INCOGNITO_SPACE_ID, "poisoned incognito space stripped and rebuilt last")
+  debug_assert(clean.active_space_id == "space-work", "active_space_id falls back to regular space")
+  debug_assert(clean.tabs.tabs.length() == 1 && clean.tabs.tabs[0].id == "tab-2", "tab tagged space-incognito stripped")
+}
+
+test "from_snapshot_json migrates legacy top-level TabManager snapshots losslessly and fails closed on empty objects" {
+  let legacy_tm = TabManager::new(settings=MobileSettings::{ open_to: OpenTo::Spaces, search_engine: SearchEngine::Kagi, archive_after: ArchiveAfter::Days7, sync_feature_enabled: true })
+  let t1 = legacy_tm.open_tab("https://zan.bz/legacy", "Legacy Tab", 5000L)
+  let raw = legacy_tm.snapshot_json()
+  let migrated = match MobileSpaceStore::from_snapshot_json(raw) {
+    Ok(v) => v
+    Err(e) => panic("legacy migration failed: " + e)
+  }
+  debug_assert(migrated.spaces.length() == 4 && migrated.spaces[3].id == INCOGNITO_SPACE_ID, "default regular spaces + Incognito built")
+  debug_assert(migrated.tabs.tabs.length() == 1 && migrated.tabs.tabs[0].id == t1.id, "legacy tab migrated losslessly")
+  debug_assert(migrated.tabs.settings.open_to == OpenTo::Spaces && migrated.tabs.settings.search_engine == SearchEngine::Kagi && migrated.tabs.settings.archive_after == ArchiveAfter::Days7 && migrated.tabs.settings.sync_feature_enabled, "legacy settings preserved")
+  debug_assert(migrated.surface == MobileSurface::TabGrid, "OpenTo::Spaces honored after migration")
+
+  // Empty/unrelated object without spaces, tab_snapshot, or tabs must fail closed.
+  debug_assert(MobileSpaceStore::from_snapshot_json("{}").is_err(), "empty object rejected fail-closed")
+  debug_assert(MobileSpaceStore::from_snapshot_json("{\"version\":1}").is_err(), "object without spaces/tabs rejected fail-closed")
+}
+
+test "cat_stage_for and background lifecycle enforce normal-bg Hidden, shield-before-shrink contract, and incognito cleanup" {
+  // Foreground rules:
+  debug_assert(cat_stage_for(MobileSurface::SearchEmpty, 0, false, false, false) == CatStage::PeekSearchBar, "fg SearchEmpty -> PeekSearchBar")
+  debug_assert(cat_stage_for(MobileSurface::SearchEmpty, 5, false, false, false) == CatStage::PeekSearchBar, "fg SearchEmpty non-empty -> PeekSearchBar")
+  debug_assert(cat_stage_for(MobileSurface::TabGrid, 0, false, false, false) == CatStage::PeekBottomBar, "fg empty TabGrid -> PeekBottomBar")
+  debug_assert(cat_stage_for(MobileSurface::TabGrid, 1, false, false, false) == CatStage::Hidden, "fg non-empty TabGrid -> Hidden")
+  for s in [MobileSurface::SearchTyping, MobileSurface::Reading, MobileSurface::ActionSheet, MobileSurface::Settings, MobileSurface::About] {
+    debug_assert(cat_stage_for(s, 0, false, false, false) == CatStage::Hidden, "fg zero-distraction surface stays Hidden (0 tabs)")
+    debug_assert(cat_stage_for(s, 3, false, false, false) == CatStage::Hidden, "fg zero-distraction surface stays Hidden (3 tabs)")
+  }
+
+  // Normal background is ALWAYS Hidden (never leaks peeking cat even on SearchEmpty or empty TabGrid):
+  for s in [MobileSurface::SearchEmpty, MobileSurface::TabGrid, MobileSurface::Reading] {
+    debug_assert(cat_stage_for(s, 0, false, true, false) == CatStage::Hidden, "normal bg unarmed -> Hidden")
+    debug_assert(cat_stage_for(s, 0, false, true, true) == CatStage::Hidden, "normal bg even with flag -> Hidden")
+  }
+
+  // Incognito background shows GuardIncognitoShield ONLY when opaque shield is armed:
+  debug_assert(cat_stage_for(MobileSurface::Reading, 1, true, true, false) == CatStage::Hidden, "incognito bg unarmed -> Hidden")
+  let guarded = cat_stage_for(MobileSurface::Reading, 1, true, true, true)
+  debug_assert(guarded == CatStage::GuardIncognitoShield && guarded.is_visible(), "incognito bg armed -> GuardIncognitoShield")
+
+  // Store lifecycle contract: normal background hides cat; incognito background blocks shrink/snapshot until shield armed; leaving incognito disarms shield.
+  let store = MobileSpaceStore::new()
+  store.set_surface(MobileSurface::SearchEmpty)
+  debug_assert(store.cat_stage() == CatStage::PeekSearchBar, "fg Work SearchEmpty shows cat")
+  store.set_app_in_background(true)
+  debug_assert(store.cat_stage() == CatStage::Hidden, "bg Work SearchEmpty hides cat")
+  debug_assert(store.can_shrink_or_snapshot_card(), "normal space may shrink/snapshot in bg")
+  store.set_app_in_background(false)
+
+  debug_assert(store.switch_space(INCOGNITO_SPACE_ID), "enter Incognito")
+  store.set_app_in_background(true)
+  debug_assert(!store.can_shrink_or_snapshot_card(), "incognito bg MUST block shrink/snapshot before opaque shield is armed")
+  debug_assert(store.cat_stage() == CatStage::Hidden, "unarmed incognito bg does not show guard cat yet")
+  store.arm_incognito_opaque_shield(true)
+  debug_assert(store.can_shrink_or_snapshot_card(), "armed incognito bg allows shrink/snapshot")
+  debug_assert(store.cat_stage() == CatStage::GuardIncognitoShield, "armed incognito bg shows GuardIncognitoShield")
+
+  // Switching away from Incognito automatically clears opaque_shield_armed.
+  debug_assert(store.switch_space("space-work"), "leave Incognito to Work")
+  debug_assert(!store.opaque_shield_armed, "leaving Incognito disarms opaque shield")
+  debug_assert(store.cat_stage() == CatStage::Hidden, "Work in bg remains Hidden")
+}
+
+test "reconcile_surface keeps search draft in sync across space switches and exits Reading on empty space" {
+  let store = MobileSpaceStore::new()
+  store.set_surface(MobileSurface::SearchEmpty)
+  store.set_search_draft("z")
+  debug_assert(store.surface == MobileSurface::SearchTyping && store.cat_stage() == CatStage::Hidden, "typing in Work -> SearchTyping, cat Hidden")
+
+  // Switch to Incognito (empty incognito draft -> SearchEmpty), then back to Work (still has "z" -> SearchTyping, cat Hidden).
+  debug_assert(store.switch_space(INCOGNITO_SPACE_ID), "switch to Incognito")
+  debug_assert(store.surface == MobileSurface::SearchEmpty && store.cat_stage() == CatStage::PeekSearchBar, "Incognito has empty draft -> SearchEmpty")
+  debug_assert(store.switch_space("space-work"), "switch back to Work")
+  debug_assert(store.surface == MobileSurface::SearchTyping && store.cat_stage() == CatStage::Hidden, "Work restores SearchTyping with non-empty draft and hides cat")
+
+  store.set_search_draft("")
+  debug_assert(store.surface == MobileSurface::SearchEmpty && store.cat_stage() == CatStage::PeekSearchBar, "clearing draft restores SearchEmpty and cat peek")
+
+  // Opening a tab enters Reading; switching to empty Personal exits Reading -> TabGrid.
+  let w1 = match store.open_tab_in_space("space-work", "https://example.com/w1", "W1", 1000L) { Some(t) => t; None => panic("w1") }
+  debug_assert(store.surface == MobileSurface::Reading, "open tab enters Reading")
+  debug_assert(store.switch_space("space-personal"), "switch to empty Personal")
+  debug_assert(store.surface == MobileSurface::TabGrid && store.tabs.active_tab_id == None, "empty Personal exits Reading to TabGrid")
+
+  // Returning to Work (Reading) and closing the last tab exits Reading -> TabGrid.
+  debug_assert(store.switch_space("space-work"), "back to Work")
+  store.set_surface(MobileSurface::Reading)
+  debug_assert(store.close_tab(w1.id, 2000L), "close last Work tab")
+  debug_assert(store.surface == MobileSurface::TabGrid && store.cat_stage() == CatStage::PeekBottomBar, "closing last tab exits Reading to empty TabGrid")
+}
+
+test "close_tab preserves active tab when closing non-active or background incognito tab, and undo invalidates on space switch or open" {
+  let store = MobileSpaceStore::new()
+  let t1 = match store.open_tab_in_space("space-work", "https://example.com/1", "One", 1000L) { Some(t) => t; None => panic("t1") }
+  let t2 = match store.open_tab_in_space("space-work", "https://example.com/2", "Two", 1100L) { Some(t) => t; None => panic("t2") }
+  let t3 = match store.open_tab_in_space("space-work", "https://example.com/3", "Three", 1200L) { Some(t) => t; None => panic("t3") }
+  // Active tab in Work is t3; closing non-active t1 must NOT change active tab t3.
+  debug_assert(store.tabs.active_tab_id == Some(t3.id), "t3 is active")
+  debug_assert(store.close_tab(t1.id, 2000L), "close non-active t1")
+  debug_assert(store.tabs.active_tab_id == Some(t3.id), "closing non-active t1 keeps t3 active")
+
+  // Undo within 5000ms restores t1 at exact index 0 and activates it.
+  debug_assert(store.can_undo_close(6999L) && !store.can_undo_close(7000L), "TTL boundary exact at 5000ms")
+  let restored = store.undo_close_tab(6999L)
+  debug_assert(restored is Some(r) && r.id == t1.id, "undo restores t1")
+  let after_undo = store.tabs_in_space("space-work")
+  debug_assert(after_undo.length() == 3 && after_undo[0].id == t1.id && after_undo[1].id == t2.id && after_undo[2].id == t3.id, "t1 restored at index 0")
+  debug_assert(store.tabs.active_tab_id == Some(t1.id), "restored t1 activated")
+
+  // Closing a background incognito tab while in Work must NOT pollute Work's active tab t1.
+  let p1 = match store.open_tab_in_space(INCOGNITO_SPACE_ID, "https://private.example.com/x", "Private X", 8000L) { Some(t) => t; None => panic("p1") }
+  debug_assert(store.switch_space("space-work"), "return to Work")
+  debug_assert(store.tabs.active_tab_id == Some(t1.id), "Work active tab is t1")
+  debug_assert(store.close_tab(p1.id, 8100L), "close background incognito tab p1")
+  debug_assert(store.active_space_id == "space-work" && store.tabs.active_tab_id == Some(t1.id), "closing background incognito keeps Work/t1 untouched")
+  debug_assert(store.closed_tab_undo.is_none(), "incognito tab never enters undo")
+
+  // Switching Space invalidates pending undo.
+  debug_assert(store.close_tab(t2.id, 9000L), "close t2")
+  debug_assert(store.can_undo_close(9100L), "undo pending before space switch")
+  debug_assert(store.switch_space("space-design"), "switch to Design")
+  debug_assert(store.undo_close_tab(9200L).is_none(), "space switch invalidates undo")
+
+  // Opening a new tab invalidates pending undo.
+  debug_assert(store.switch_space("space-work"), "back to Work")
+  debug_assert(store.close_tab(t3.id, 10000L), "close t3")
+  debug_assert(store.can_undo_close(10100L), "undo pending before open")
+  let _ = store.open_tab_in_space("space-work", "https://example.com/new", "New", 10200L)
+  debug_assert(store.undo_close_tab(10300L).is_none(), "opening a new tab invalidates undo")
+}
+
+test "iPhone Duo posture transitions strictly preserve space, tab, uncommitted search draft, scroll offset, and surface" {
+  let store = MobileSpaceStore::new()
+  let t1 = match store.open_tab_in_space("space-design", "https://example.com/article", "Article", 1000L) {
+    Some(t) => t
+    None => panic("t1")
+  }
+  store.scroll_offset_y = 428.5
+  store.set_surface(MobileSurface::SearchEmpty)
+  store.set_search_draft("invar metal shader")
+  debug_assert(store.surface == MobileSurface::SearchTyping, "surface is SearchTyping")
+
+  let folded = store.switch_posture(DevicePosture::DuoFolded)
+  debug_assert(folded.posture == DevicePosture::DuoFolded && !folded.posture.is_split_layout(), "folded is not split")
+  let landscape = store.switch_posture(DevicePosture::DuoLandscape)
+  debug_assert(landscape.posture == DevicePosture::DuoLandscape && landscape.posture.is_split_layout(), "DuoLandscape is split")
+  debug_assert(landscape.active_space_id == "space-design", "space preserved across fold -> landscape")
+  debug_assert(landscape.active_tab_id == Some(t1.id), "active tab preserved")
+  debug_assert(landscape.search_draft == "invar metal shader", "uncommitted search draft preserved")
+  debug_assert((landscape.scroll_offset_y - 428.5).abs() < 0.001, "scroll offset preserved")
+  debug_assert(landscape.surface == MobileSurface::SearchTyping, "SearchTyping surface preserved")
+
+  // Switching to Reading and rotating DuoLandscape -> DuoPortrait preserves reading state.
+  store.set_surface(MobileSurface::Reading)
+  let p_state = transition_posture(store.posture_state(), DevicePosture::DuoPortrait)
+  debug_assert(p_state.posture == DevicePosture::DuoPortrait && p_state.surface == MobileSurface::Reading, "Reading surface preserved")
+  debug_assert(p_state.active_tab_id == Some(t1.id) && p_state.search_draft == "invar metal shader" && (p_state.scroll_offset_y - 428.5).abs() < 0.001, "reading tab, draft, scroll preserved")
+}
+
+test "StartupSurface maps deterministically to initial MobileSurface and aligns active space" {
+  debug_assert(mobile_surface_from_startup(StartupSurface::Search) == MobileSurface::SearchEmpty, "Search -> SearchEmpty")
+  debug_assert(mobile_surface_from_startup(StartupSurface::ActiveTab("tab-1")) == MobileSurface::Reading, "ActiveTab -> Reading")
+  debug_assert(mobile_surface_from_startup(StartupSurface::Spaces) == MobileSurface::TabGrid, "Spaces -> TabGrid")
+
+  let store_spaces = MobileSpaceStore::new(settings=MobileSettings::{ ..MobileSettings::default(), open_to: OpenTo::Spaces })
+  debug_assert(store_spaces.surface == MobileSurface::TabGrid, "OpenTo::Spaces initializes TabGrid")
+  debug_assert(store_spaces.cat_stage() == CatStage::PeekBottomBar, "empty TabGrid shows cat peeking above bottom bar")
+
+  let store_search = MobileSpaceStore::new()
+  debug_assert(store_search.surface == MobileSurface::SearchEmpty, "empty OpenTo::Search initializes SearchEmpty")
+  let d1 = match store_search.open_tab_in_space("space-design", "https://zan.bz/design", "Design", 1000L) {
+    Some(t) => t
+    None => panic("d1")
+  }
+  debug_assert(store_search.apply_startup_surface() == MobileSurface::Reading, "active normal tab restores Reading")
+  debug_assert(store_search.active_space_id == "space-design" && store_search.tabs.active_tab_id == Some(d1.id), "startup aligns active space to restored tab")
+}
+
+test "cross-space select_tab invalidates undo, reconciles surface with non-empty draft, and close_incognito_space preserves empty regular space" {
+  // 1. select_tab across spaces invalidates pending undo_close_tab.
+  let store = MobileSpaceStore::new()
+  let d1 = match store.open_tab_in_space("space-design", "https://example.com/d1", "D1", 1000L) { Some(t) => t; None => panic("d1") }
+  let w1 = match store.open_tab_in_space("space-work", "https://example.com/w1", "W1", 1100L) { Some(t) => t; None => panic("w1") }
+  debug_assert(store.close_tab(w1.id, 1200L), "close Work tab w1")
+  debug_assert(store.can_undo_close(1300L), "undo pending before cross-space select_tab")
+  debug_assert(store.select_tab(d1.id, 1400L), "select Design tab d1 directly")
+  debug_assert(store.active_space_id == "space-design", "switched to Design")
+  debug_assert(store.undo_close_tab(1500L).is_none(), "cross-space select_tab invalidated Work undo")
+
+  // 2. select_tab across spaces with non-empty draft never leaves surface on SearchEmpty / cat visible.
+  let s2 = MobileSpaceStore::new()
+  let w2 = match s2.open_tab_in_space("space-work", "https://example.com/w2", "W2", 2000L) { Some(t) => t; None => panic("w2") }
+  s2.set_surface(MobileSurface::SearchEmpty)
+  s2.set_search_draft("z")
+  debug_assert(s2.switch_space(INCOGNITO_SPACE_ID), "switch to Incognito")
+  debug_assert(s2.surface == MobileSurface::SearchEmpty && s2.cat_stage() == CatStage::PeekSearchBar, "Incognito has empty draft -> SearchEmpty")
+  debug_assert(s2.select_tab(w2.id, 2100L), "select Work tab w2 directly from Incognito")
+  debug_assert(s2.active_space_id == "space-work" && s2.active_search_draft() == "z", "Work draft preserved")
+  debug_assert(s2.surface == MobileSurface::Reading && !s2.cat_stage().is_visible(), "select_tab enters Reading and hides cat")
+
+  // 3. close_incognito_space while on an empty regular space preserves None selection (no fallback to Work).
+  let s3 = MobileSpaceStore::new()
+  let _ = match s3.open_tab_in_space("space-work", "https://example.com/w3", "W3", 3000L) { Some(t) => t; None => panic("w3") }
+  let p3 = match s3.open_tab_in_space(INCOGNITO_SPACE_ID, "https://private.example.com/p3", "P3", 3100L) { Some(t) => t; None => panic("p3") }
+  debug_assert(s3.switch_space("space-personal"), "switch to empty Personal space")
+  debug_assert(s3.active_space_id == "space-personal" && s3.tabs.active_tab_id == None, "Personal is empty")
+  let dropped = s3.close_incognito_space()
+  debug_assert(dropped.length() == 1 && dropped[0] == p3.id, "incognito tab dropped")
+  debug_assert(s3.active_space_id == "space-personal" && s3.tabs.active_tab_id == None, "empty Personal keeps None selection instead of jumping to Work")
+}
+
+test "legacy snapshot derives active_space_id from active tab space_id and nested empty tab_snapshot fails closed" {
+  let legacy_tm = TabManager::new()
+  let d1 = legacy_tm.open_tab("https://example.com/design-only", "Design Only", 4000L, space_id="space-design")
+  let restored = match MobileSpaceStore::from_snapshot_json(legacy_tm.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("legacy decode failed: " + e)
+  }
+  debug_assert(restored.active_space_id == "space-design", "derived active_space_id from active tab space_id")
+  debug_assert(restored.tabs.active_tab_id == Some(d1.id), "active Design tab preserved")
+  debug_assert(restored.surface == MobileSurface::Reading, "active tab restores Reading")
+
+  // Nested empty tab_snapshot `{}` without `tabs` array must fail closed.
+  debug_assert(MobileSpaceStore::from_snapshot_json("{\"tab_snapshot\":{}}").is_err(), "empty nested tab_snapshot rejected")
+  debug_assert(MobileSpaceStore::from_snapshot_json("{\"version\":1,\"spaces\":[],\"tab_snapshot\":{}}").is_err(), "nested tab_snapshot without tabs array rejected")
+}
+
+test "undo_close_tab from Incognito empty search restores Work tab via select_tab and never leaks cat with non-empty draft" {
+  let store = MobileSpaceStore::new()
+  let w1 = match store.open_tab_in_space("space-work", "https://example.com/w1", "W1", 1000L) { Some(t) => t; None => panic("w1") }
+  store.set_surface(MobileSurface::SearchEmpty)
+  store.set_search_draft("z")
+  debug_assert(store.switch_space(INCOGNITO_SPACE_ID), "switch to Incognito")
+  debug_assert(store.surface == MobileSurface::SearchEmpty && store.cat_stage() == CatStage::PeekSearchBar, "Incognito empty search shows cat")
+  debug_assert(store.close_tab(w1.id, 1200L), "close background Work tab w1")
+  let restored = store.undo_close_tab(1300L)
+  debug_assert(restored is Some(r) && r.id == w1.id, "undo restores Work tab w1")
+  debug_assert(store.active_space_id == "space-work" && store.tabs.active_tab_id == Some(w1.id), "returned to Work with w1 active")
+  debug_assert(store.active_search_draft() == "z", "Work search draft preserved")
+  debug_assert(store.surface == MobileSurface::Reading && !store.cat_stage().is_visible(), "surface enters Reading and hides cat")
+}
