@@ -5,6 +5,8 @@
 // (PDR-012). Zero Chromium headers, zero OS headers, zero raw pointer members,
 // and clean under `-Wunsafe-buffer-usage -Werror` + ASan/UBSan.
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -929,13 +931,6 @@ inline int TimeoutSecondsForSyncCommand(std::string_view subcommand) {
   return 30;
 }
 
-// ASCII whitespace trim + lowercase (does not trim control chars like `\x01`).
-inline std::string NormalizeSyncBoostHost(std::string_view s) {
-  std::string out(sync_policy_detail::TrimAsciiWhitespace(s));
-  for (char& c : out) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-  return out;
-}
-
 // Shared effective order: keep explicit values iff all present & strictly increasing; else 0..n-1.
 inline std::vector<int64_t> ComputeSyncEffectiveOrderIndices(
     const std::vector<std::optional<int64_t>>& explicit_orders) {
@@ -950,6 +945,154 @@ inline std::vector<int64_t> ComputeSyncEffectiveOrderIndices(
   for (size_t i = 0; i < explicit_orders.size(); ++i)
     out.push_back(inc ? *explicit_orders[i] : static_cast<int64_t>(i));
   return out;
+}
+
+inline constexpr int64_t kSyncMaxSafeJsonInt = 9007199254740991LL;  // 2^53 - 1
+inline constexpr int64_t kSyncTombstoneRetentionMs = 30LL * 24 * 60 * 60 * 1000;
+inline constexpr int64_t kSyncFutureClockGraceMs = 10LL * 60 * 1000;  // 10 min
+inline constexpr size_t kSyncMaxTombstonesPerCollection = 500;
+
+// Clamps timestamps to `[0, kSyncMaxSafeJsonInt]` and advances monotonically
+// without signed int64 overflow or exceeding IEEE-754 exact integer precision.
+inline int64_t SyncSafeNextMonotonicMs(int64_t now_ms, int64_t prior_ms) {
+  const int64_t safe_now =
+      now_ms <= 0 ? 1 : (now_ms > kSyncMaxSafeJsonInt ? kSyncMaxSafeJsonInt : now_ms);
+  const int64_t safe_prior =
+      prior_ms <= 0 ? 0 : (prior_ms > kSyncMaxSafeJsonInt ? kSyncMaxSafeJsonInt : prior_ms);
+  if (safe_prior >= kSyncMaxSafeJsonInt) return kSyncMaxSafeJsonInt;
+  const int64_t min_next = safe_prior + 1;
+  return safe_now >= min_next ? safe_now : min_next;
+}
+
+inline int64_t SyncLwwEffectiveTs(int64_t updated_at_ms, int64_t deleted_at_ms) {
+  const int64_t u = updated_at_ms > 0 ? updated_at_ms : 0;
+  const int64_t d = deleted_at_ms > 0 ? deleted_at_ms : 0;
+  return d > u ? d : u;
+}
+
+enum class SyncLwwWinner { kLocal, kRemote };
+
+// Aligns with `sync/pion/core/src/schema.pion:849-858`: higher `max(upd, del)`
+// wins; on an `eff_ts` tie, `kRemote` wins by default (`inbox.json` already
+// resolved by `(eff_ts, device_id, is_tombstone)` in Pion; within a device,
+// callers pass tombstone as `kRemote` so tombstone beats live). When
+// `prefer_local_on_tie` is true (local store mutated after the outbox snapshot),
+// `kLocal` is preserved on ties and the caller schedules a re-sync.
+inline SyncLwwWinner CompareSyncLww(int64_t local_upd,
+                                    int64_t local_del,
+                                    int64_t remote_upd,
+                                    int64_t remote_del,
+                                    bool prefer_local_on_tie = false) {
+  const int64_t le = SyncLwwEffectiveTs(local_upd, local_del);
+  const int64_t re = SyncLwwEffectiveTs(remote_upd, remote_del);
+  if (re != le) return re > le ? SyncLwwWinner::kRemote : SyncLwwWinner::kLocal;
+  return prefer_local_on_tie ? SyncLwwWinner::kLocal : SyncLwwWinner::kRemote;
+}
+
+// Clock-skew-safe 30-day retention check: future-clock tombstones
+// (`deleted_at_ms >= now_ms`) never underflow `now_ms - deleted_at_ms` and are
+// treated as unexpired.
+inline bool IsSyncTombstoneExpired(int64_t deleted_at_ms,
+                                   int64_t now_ms,
+                                   int64_t retention_ms = kSyncTombstoneRetentionMs) {
+  if (deleted_at_ms <= 0) return true;
+  if (deleted_at_ms >= now_ms) return false;
+  return (now_ms - deleted_at_ms) > retention_ms;
+}
+
+// Computes indices `[0, existing_del_ms.size() + new_del_ms.size())` retained
+// under 30d expiry + 500-entry write-order FIFO (newly created unexpired
+// tombstones always append at the tail so future-clock older tombstones never
+// evict new deletes, while already-expired >30d incoming tombstones are dropped).
+inline std::vector<size_t> ComputeRetainedTombstoneIndices(
+    const std::vector<int64_t>& existing_del_ms,
+    const std::vector<int64_t>& new_del_ms,
+    int64_t now_ms,
+    int64_t retention_ms = kSyncTombstoneRetentionMs,
+    size_t max_count = kSyncMaxTombstonesPerCollection) {
+  std::vector<size_t> kept;
+  kept.reserve(existing_del_ms.size() + new_del_ms.size());
+  for (size_t i = 0; i < existing_del_ms.size(); ++i) {
+    if (!IsSyncTombstoneExpired(existing_del_ms[i], now_ms, retention_ms)) {
+      kept.push_back(i);
+    }
+  }
+  const size_t base = existing_del_ms.size();
+  for (size_t j = 0; j < new_del_ms.size(); ++j) {
+    if (!IsSyncTombstoneExpired(new_del_ms[j], now_ms, retention_ms)) {
+      kept.push_back(base + j);
+    }
+  }
+  if (kept.size() > max_count) {
+    const size_t drop = kept.size() - max_count;
+    kept.erase(kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(drop));
+  }
+  return kept;
+}
+
+// Order-independent merge tombstone retention (30d TTL + 500-entry cap):
+// keeps top `max_count` unexpired tombstones by `(in_range, eff_ts, id)` desc
+// where `in_range = (eff_ts <= now_ms + kSyncFutureClockGraceMs)`, then emits
+// them sorted ascending so future-clock / oldest tombstones sit at `[0]` (head)
+// and newest in-range tombstones sit at tail (compatible with local FIFO head-eviction).
+// Note: when total unexpired candidate tombstones exceed `max_count` (500),
+// any evicted tombstone (whether oldest in-range or out-of-range future-clock)
+// can no longer suppress a replayed stale live entry (stateless GC horizon).
+inline std::vector<size_t> ComputeRetainedTombstoneIndicesForMerge(
+    const std::vector<int64_t>& eff_ts,
+    const std::vector<std::string>& ids,
+    const std::vector<int64_t>& deleted_at_ms,
+    int64_t now_ms,
+    int64_t retention_ms = kSyncTombstoneRetentionMs,
+    size_t max_count = kSyncMaxTombstonesPerCollection) {
+  std::vector<size_t> idx;
+  idx.reserve(deleted_at_ms.size());
+  for (size_t i = 0; i < deleted_at_ms.size(); ++i) {
+    if (!IsSyncTombstoneExpired(deleted_at_ms[i], now_ms, retention_ms)) idx.push_back(i);
+  }
+  const int64_t future_cut = now_ms <= kSyncMaxSafeJsonInt - kSyncFutureClockGraceMs
+                                 ? now_ms + kSyncFutureClockGraceMs
+                                 : kSyncMaxSafeJsonInt;
+  auto key_lt = [&](size_t a, size_t b) {
+    const bool ia = eff_ts[a] <= future_cut, ib = eff_ts[b] <= future_cut;
+    if (ia != ib) return ia < ib;
+    if (eff_ts[a] != eff_ts[b]) return eff_ts[a] < eff_ts[b];
+    return ids[a] < ids[b];
+  };
+  std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return key_lt(b, a); });
+  if (idx.size() > max_count) idx.resize(max_count);
+  std::reverse(idx.begin(), idx.end());
+  return idx;
+}
+
+struct SyncOrderEntry {
+  std::string id;
+  std::optional<int64_t> explicit_order;
+  size_t tie_rank = 0;
+};
+
+// Deterministic `i64` order sort for merged live collections: items with valid
+// explicit `order` sort ascending before unordered items; explicit ties break
+// by `id` (independent of local `tie_rank`), unordered ties by `tie_rank`/`id`.
+inline std::vector<size_t> ComputeMergedOrderIndices(
+    const std::vector<SyncOrderEntry>& items) {
+  std::vector<size_t> idx(items.size());
+  for (size_t i = 0; i < items.size(); ++i) idx[i] = i;
+  std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+    const auto& ea = items[a];
+    const auto& eb = items[b];
+    const bool ha = ea.explicit_order.has_value();
+    const bool hb = eb.explicit_order.has_value();
+    if (ha != hb) return ha;
+    if (ha) {
+      if (*ea.explicit_order != *eb.explicit_order)
+        return *ea.explicit_order < *eb.explicit_order;
+      return ea.id < eb.id;
+    }
+    if (ea.tie_rank != eb.tie_rank) return ea.tie_rank < eb.tie_rank;
+    return ea.id < eb.id;
+  });
+  return idx;
 }
 
 }  // namespace zan

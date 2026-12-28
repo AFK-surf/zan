@@ -1,9 +1,15 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SHARED_STORE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHARED_STORE_H_
 
+#include <atomic>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "base/callback_list.h"
 #include "base/containers/flat_map.h"
@@ -30,6 +36,11 @@ class ZanSharedStore {
                                                 uint64_t version,
                                                 std::string error,
                                                 base::DictValue applied_patch)>;
+  using MergeCallback = base::OnceCallback<void(bool ok,
+                                                uint64_t version,
+                                                std::string error,
+                                                base::DictValue applied_patch,
+                                                bool resync_needed)>;
   using ChangeCallbackList =
       base::RepeatingCallbackList<void(uintptr_t, const base::DictValue&)>;
 
@@ -131,6 +142,20 @@ class ZanSharedStore {
                      uintptr_t origin_id,
                      WriteCallback callback);
 
+  // Merges validated `archivedTabs` from an `inbox.json` `spaces` patch
+  // (produced by `PrepareSyncInboxSpacesPatch`) into `profiles/<id>.json` on
+  // the FIFO `io_runner_` using 2-way LWW, bounded 30d/500-entry
+  // (clock-range, effective-ts, id) tombstones, local-space `spaceId`
+  // validation against `global.json`, and 200-item retention. Commits only the
+  // Profile file (`global_updated` is false; `RollbackProfileOnIo` is used by
+  // local `DeleteSpaceOnIo`/`RestoreSpaceOnIo`).
+  void MergeSyncedSpaces(const std::string& profile_id,
+                         base::DictValue normalized_spaces_patch,
+                         uintptr_t origin_id,
+                         std::shared_ptr<std::atomic<bool>> cancel_flag,
+                         std::optional<uint64_t> export_sync_rev,
+                         MergeCallback callback);
+
   base::CallbackListSubscription RegisterChangeCallback(
       ChangeCallbackList::CallbackType callback);
 
@@ -149,6 +174,7 @@ class ZanSharedStore {
     std::string profile_id;
     FileStatus profile_status = FileStatus::kNotFound;
     base::DictValue profile;
+    uint64_t sync_rev = 0;
   };
 
   struct IoWriteResult {
@@ -160,6 +186,7 @@ class ZanSharedStore {
     std::string error;
     base::DictValue effective_patch;
     bool global_updated = false;
+    bool resync_needed = false;
     // Not `ok`, and what was written of it could not be written back.
     bool left_changed = false;
     base::DictValue updated_global_patch;
@@ -212,6 +239,12 @@ class ZanSharedStore {
   IoWriteResult RestoreFolderOnIo(base::FilePath root,
                                   std::string profile_id,
                                   base::DictValue snapshot);
+  IoWriteResult MergeSyncedSpacesOnIo(
+      base::FilePath root,
+      std::string profile_id,
+      base::DictValue incoming,
+      std::shared_ptr<std::atomic<bool>> cancel_flag,
+      std::optional<uint64_t> export_sync_rev = std::nullopt);
   // Writes `candidate` as the state of `profile_id` and keeps it (every
   // Profile write's last step); false, with `error` set, when it cannot be
   // written.
@@ -219,6 +252,13 @@ class ZanSharedStore {
                          const std::string& profile_id,
                          base::DictValue candidate,
                          std::string* error);
+  void BumpSyncRevOnIo(std::string_view scope, std::string_view col);
+  void RollbackProfileOnIo(const base::FilePath& root,
+                           const std::string& profile_id,
+                           FileStatus prev_status,
+                           const base::DictValue* prev_prof,
+                           const char* op_name,
+                           IoWriteResult* out);
   // The reply to both folder writes, on the UI thread: versions the change,
   // tells every window of it and answers the caller.
   void OnFolderWriteDone(std::string profile_id,
@@ -235,6 +275,10 @@ class ZanSharedStore {
 
   // `io_runner_`-only authoritative state (single-threaded, lock-free):
   bool io_global_loaded_ = false;
+  uint64_t io_sync_rev_ = 0;
+  uint64_t io_invalidated_rev_ = 0;
+  std::map<std::pair<std::string, std::string>, uint64_t> io_col_sync_rev_;
+  std::map<std::string, uint64_t> io_profile_deleted_rev_;
   FileStatus io_global_status_ = FileStatus::kNotFound;
   base::DictValue io_global_;
   base::flat_map<std::string, FileStatus> io_profile_status_;

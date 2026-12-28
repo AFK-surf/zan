@@ -42,6 +42,7 @@ HARNESS_CODE = (
     stubs.STD_INCLUDES
     + r"""#include "chrome/browser/ui/zan/zan_boost_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <filesystem>
@@ -618,6 +619,9 @@ bool CreateDirectory(const FilePath& p) {
 inline int g_write_call_count = 0;
 inline int g_fail_write_on_call = 0;
 inline int g_fail_writes_from_call = 0;
+inline std::atomic<bool>* g_cancel_on_first_write = nullptr;
+struct NullLogStream { template <class T> NullLogStream& operator<<(const T&) { return *this; } };
+#define LOG(level) ::base::NullLogStream()
 
 struct ImportantFileWriter {
   static bool WriteFileAtomically(const FilePath& p, string content) {
@@ -629,6 +633,8 @@ struct ImportantFileWriter {
     std::ofstream f(p.p, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    if (f.good() && g_cancel_on_first_write && g_write_call_count == 1)
+      g_cancel_on_first_write->store(true, std::memory_order_release);
     return f.good();
   }
 };
@@ -771,6 +777,7 @@ struct ZanSharedStore {
     string error;
     base::DictValue effective_patch;
     bool global_updated = false;
+    bool resync_needed = false;
     bool left_changed = false;
     base::DictValue updated_global_patch;
     base::DictValue deleted_snapshot;
@@ -801,10 +808,7 @@ struct ZanSharedStore {
     }
   };
 
-  uint64_t version_ = 0;
-  ChangeCollector change_callbacks_;
-  bool io_global_loaded_ = false;
-  FileStatus io_global_status_ = FileStatus::kNotFound;
+  uint64_t version_ = 0; ChangeCollector change_callbacks_; bool io_global_loaded_ = false; uint64_t io_sync_rev_ = 0, io_invalidated_rev_ = 0; std::map<std::pair<string, string>, uint64_t> io_col_sync_rev_; std::map<string, uint64_t> io_profile_deleted_rev_; FileStatus io_global_status_ = FileStatus::kNotFound;
   base::DictValue io_global_;
   base::flat_map<string, FileStatus> io_profile_status_;
   base::flat_map<string, base::DictValue> io_profiles_;
@@ -829,10 +833,13 @@ struct ZanSharedStore {
   IoWriteResult RestoreFolderOnIo(base::FilePath root,
                                   string profile_id,
                                   base::DictValue snapshot);
-  bool CommitProfileOnIo(const base::FilePath& root,
-                         const string& profile_id,
-                         base::DictValue candidate,
-                         string* error);
+  IoWriteResult MergeSyncedSpacesOnIo(
+      base::FilePath root,
+      string profile_id,
+      base::DictValue incoming,
+      std::shared_ptr<std::atomic<bool>> cancel_flag,
+      std::optional<uint64_t> export_sync_rev = std::nullopt);
+  bool CommitProfileOnIo(const base::FilePath& root, const string& profile_id, base::DictValue candidate, string* error); void BumpSyncRevOnIo(std::string_view scope, std::string_view col); void RollbackProfileOnIo(const base::FilePath& root, const string& profile_id, FileStatus prev_status, const base::DictValue* prev_prof, const char* op_name, IoWriteResult* out);
   void OnFolderWriteDone(string profile_id,
                          uintptr_t origin_id,
                          WriteCallback callback,
@@ -2172,53 +2179,30 @@ int main() {
     auto dir = base_tmp / "missing_profiles_dir";
     std::filesystem::create_directories(dir);
     base::FilePath root(dir);
-    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
-                     D{{"id", "dead"}, {"profileId", "Ghost"}}}}};
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(g)),
-           "seed missing-profiles global.json");
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}, D{{"id", "dead"}, {"profileId", "Ghost"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed missing-profiles global.json");
     Store s;
     auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
-    Expect(res.ok && res.global_updated,
-           "missing profiles/ dir still cleans global.json orphans");
-    Expect(ReadFileText(dir / "global.json").find("Ghost") == string::npos,
-           "Ghost stripped when profiles/ dir absent");
+    Expect(res.ok && res.global_updated, "missing profiles/ dir still cleans global.json orphans");
+    Expect(ReadFileText(dir / "global.json").find("Ghost") == string::npos, "Ghost stripped when profiles/ dir absent");
   }
-
-  // 7. Deleting "Default" with vs without surviving fallback_profile_id +
-  //    directory masquerading as global.json fails closed as kError.
   {
     auto dir = base_tmp / "delete_default";
     std::filesystem::create_directories(dir / "profiles");
     base::FilePath root(dir);
-    D g{
-        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}}},
-        {"atcRules", L{D{{"id", "r_def"}, {"targetProfileId", "Default"}},
-                       D{{"id", "r_p1"}, {"targetProfileId", "Profile 1"}}}},
-    };
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(g)),
-           "seed delete_default global.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(
-               root.AppendASCII("profiles").AppendASCII("Default.json"), "{}"),
-           "seed Default.json");
-
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}}},
+        {"atcRules", L{D{{"id", "r_def"}, {"targetProfileId", "Default"}}, D{{"id", "r_p1"}, {"targetProfileId", "Profile 1"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed delete_default global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("profiles").AppendASCII("Default.json"), "{}"), "seed Default.json");
     Store s;
     auto refused = s.DeleteProfileOnIo(root, "Default", "");
-    Expect(!refused.ok && refused.error == "cannot_delete_sole_default_profile",
-           "deleting sole Default without fallback refused");
-
+    Expect(!refused.ok && refused.error == "cannot_delete_sole_default_profile", "deleting sole Default without fallback refused");
     auto allowed = s.DeleteProfileOnIo(root, "Default", "Profile 1");
-    Expect(allowed.ok && allowed.global_updated,
-           "deleting Default with surviving fallback Profile 1 succeeds");
-    Expect(!std::filesystem::exists(dir / "profiles" / "Default.json"),
-           "Default.json removed");
+    Expect(allowed.ok && allowed.global_updated, "deleting Default with surviving fallback Profile 1 succeeds");
+    Expect(!std::filesystem::exists(dir / "profiles" / "Default.json"), "Default.json removed");
     string disk = ReadFileText(dir / "global.json");
-    Expect(disk.find("\"Profile 1\"") != string::npos,
-           "fallback space rebound to Profile 1");
-    Expect(disk.find("r_def") == string::npos &&
-               disk.find("r_p1") != string::npos,
-           "Default ATC rule stripped while Profile 1 ATC rule kept");
+    Expect(disk.find("\"Profile 1\"") != string::npos, "fallback space rebound to Profile 1");
+    Expect(disk.find("r_def") == string::npos && disk.find("r_p1") != string::npos, "Default ATC rule stripped while Profile 1 ATC rule kept");
   }
   {
     auto dir = base_tmp / "global_is_dir";
@@ -2226,156 +2210,147 @@ int main() {
     base::FilePath root(dir);
     Store s;
     s.EnsureGlobalLoadedOnIo(root);
-    Expect(s.io_global_status_ == Store::FileStatus::kError,
-           "directory masquerading as global.json MUST be kError, not kNotFound");
+    Expect(s.io_global_status_ == Store::FileStatus::kError, "directory masquerading as global.json MUST be kError, not kNotFound");
   }
-
-  // 8. Astra PR #57 P2 #2 probe: rollback-succeeded vs rollback-failed
-  //    notification contract on BOTH DeleteProfile and ReconcileOrphanedProfiles,
-  //    plus runtime verification of permanent=true vs permanent=false broadcast.
 #if !defined(_WIN32)
   {
     auto dir = base_tmp / "rollback_notify_probe";
     std::filesystem::create_directories(dir / "profiles");
     base::FilePath root(dir);
-    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
-                     D{{"id", "ghost"}, {"profileId", "Ghost"}}}}};
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(g)),
-           "seed rollback probe global.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(
-               root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"),
-           "seed rollback probe Ghost.json");
-
-    // 8a. DeleteFile fails (read+exec only profiles/), rollback SUCCEEDS:
-    //     version stays 0 and 0 change broadcasts reach origin or peer host.
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}, D{{"id", "ghost"}, {"profileId", "Ghost"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed rollback probe global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"), "seed rollback probe Ghost.json");
     Store s_ok_rb;
     DualHostStandIn origin_ok_rb, peer_ok_rb;
-    std::filesystem::permissions(
-        dir / "profiles",
-        std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
     auto io_rb_ok = s_ok_rb.DeleteProfileOnIo(root, "Ghost", "Default");
-    std::filesystem::permissions(dir / "profiles",
-                                 std::filesystem::perms::owner_all);
-    Expect(!io_rb_ok.ok && io_rb_ok.error == "disk_delete_failed" &&
-               !io_rb_ok.global_updated,
-           "successful rollback clears global_updated");
-    auto cb_rb_ok = s_ok_rb.DispatchDeleteReply(
-        "Ghost", reinterpret_cast<uintptr_t>(&origin_ok_rb), false,
-        std::move(io_rb_ok));
-    g_host_write_reply(&origin_ok_rb, 1, cb_rb_ok->ok, cb_rb_ok->version,
-                       cb_rb_ok->error, cb_rb_ok->applied.Clone());
-    Expect(cb_rb_ok->called && !cb_rb_ok->ok && cb_rb_ok->version == 0 &&
-               s_ok_rb.version_ == 0 && s_ok_rb.change_callbacks_.events.empty() &&
-               origin_ok_rb.events == 0 && peer_ok_rb.events == 0 &&
-               origin_ok_rb.rejects == 1 && origin_ok_rb.resolves == 0,
-           "successful rollback keeps version and emits 0 notifications to both hosts");
-
-    // 8b. DeleteFile fails AND rollback write ALSO fails (fail on 2nd write):
-    //     global.json WAS updated on disk, so DeleteProfile UI callback MUST
-    //     bump version and broadcast scope=global with origin=0 so BOTH the
-    //     originating host (whose promise rejects) and peer host receive it!
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_all);
+    Expect(!io_rb_ok.ok && io_rb_ok.error == "disk_delete_failed" && !io_rb_ok.global_updated, "successful rollback clears global_updated");
+    auto cb_rb_ok = s_ok_rb.DispatchDeleteReply("Ghost", reinterpret_cast<uintptr_t>(&origin_ok_rb), false, std::move(io_rb_ok));
+    g_host_write_reply(&origin_ok_rb, 1, cb_rb_ok->ok, cb_rb_ok->version, cb_rb_ok->error, cb_rb_ok->applied.Clone());
+    Expect(cb_rb_ok->called && !cb_rb_ok->ok && cb_rb_ok->version == 0 && s_ok_rb.version_ == 0 && s_ok_rb.change_callbacks_.events.empty() && origin_ok_rb.events == 0 && peer_ok_rb.events == 0 && origin_ok_rb.rejects == 1 && origin_ok_rb.resolves == 0, "successful rollback keeps version and emits 0 notifications to both hosts");
     Store s_fail_rb;
     DualHostStandIn origin_fail_rb, peer_fail_rb;
-    std::filesystem::permissions(
-        dir / "profiles",
-        std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
-    base::g_write_call_count = 0;
-    base::g_fail_write_on_call = 2;  // 1st write commits global.json; 2nd (rollback) fails!
-    auto io_rb_fail = s_fail_rb.DeleteProfileOnIo(root, "Ghost", "Default");
-    base::g_fail_write_on_call = 0;
-    std::filesystem::permissions(dir / "profiles",
-                                 std::filesystem::perms::owner_all);
-    Expect(!io_rb_fail.ok && io_rb_fail.error == "disk_delete_failed" &&
-               io_rb_fail.global_updated,
-           "failed rollback preserves global_updated=true on IoWriteResult");
-    auto cb_rb_fail = s_fail_rb.DispatchDeleteReply(
-        "Ghost", reinterpret_cast<uintptr_t>(&origin_fail_rb), false,
-        std::move(io_rb_fail));
-    Expect(cb_rb_fail->called && !cb_rb_fail->ok && cb_rb_fail->version == 1 &&
-               s_fail_rb.version_ == 1,
-           "failed rollback bumps version while reporting failure to caller");
-    Expect(s_fail_rb.change_callbacks_.events.size() == 1 &&
-               s_fail_rb.change_callbacks_.events[0].first == 0 &&
-               *s_fail_rb.change_callbacks_.events[0].second.FindString("scope") ==
-                   "global",
-           "failed rollback broadcasts scope=global with origin=0");
-    origin_fail_rb.EmitSharedStateChange(
-        s_fail_rb.change_callbacks_.events[0].first,
-        s_fail_rb.change_callbacks_.events[0].second);
-    peer_fail_rb.EmitSharedStateChange(
-        s_fail_rb.change_callbacks_.events[0].first,
-        s_fail_rb.change_callbacks_.events[0].second);
-    g_host_write_reply(&origin_fail_rb, 1, cb_rb_fail->ok, cb_rb_fail->version,
-                       cb_rb_fail->error, cb_rb_fail->applied.Clone());
-    Expect(origin_fail_rb.events == 1 && peer_fail_rb.events == 1 &&
-               origin_fail_rb.rejects == 1 && origin_fail_rb.resolves == 0,
-           "both originating host and peer host receive committed global patch while origin request rejects");
-
-    // 8c. Same rollback-failed case via ReconcileOrphanedProfilesOnIo + reply:
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(g)),
-           "re-seed global.json for reconcile rollback-failed probe");
-    Store s_rec_fail;
-    DualHostStandIn origin_rec_fail, peer_rec_fail;
-    std::filesystem::permissions(
-        dir / "profiles",
-        std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
     base::g_write_call_count = 0;
     base::g_fail_write_on_call = 2;
-    auto io_rec_fail =
-        s_rec_fail.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    auto io_rb_fail = s_fail_rb.DeleteProfileOnIo(root, "Ghost", "Default");
     base::g_fail_write_on_call = 0;
-    std::filesystem::permissions(dir / "profiles",
-                                 std::filesystem::perms::owner_all);
-    Expect(!io_rec_fail.ok && io_rec_fail.error == "disk_delete_failed" &&
-               io_rec_fail.global_updated,
-           "ReconcileOrphanedProfilesOnIo surfaces step.global_updated on failed rollback");
-    auto cb_rec_fail = s_rec_fail.DispatchReconcileReply(
-        reinterpret_cast<uintptr_t>(&origin_rec_fail), std::move(io_rec_fail));
-    Expect(cb_rec_fail->called && !cb_rec_fail->ok &&
-               cb_rec_fail->version == 1 &&
-               s_rec_fail.change_callbacks_.events.size() == 1 &&
-               s_rec_fail.change_callbacks_.events[0].first == 0 &&
-               *s_rec_fail.change_callbacks_.events[0].second.FindString("scope") ==
-                   "global",
-           "ReconcileOrphanedProfiles reply broadcasts committed global delta with origin=0 on failed rollback");
-    origin_rec_fail.EmitSharedStateChange(
-        s_rec_fail.change_callbacks_.events[0].first,
-        s_rec_fail.change_callbacks_.events[0].second);
-    peer_rec_fail.EmitSharedStateChange(
-        s_rec_fail.change_callbacks_.events[0].first,
-        s_rec_fail.change_callbacks_.events[0].second);
-    g_host_write_reply(&origin_rec_fail, 1, cb_rec_fail->ok,
-                       cb_rec_fail->version, cb_rec_fail->error,
-                       cb_rec_fail->applied.Clone());
-    Expect(origin_rec_fail.events == 1 && peer_rec_fail.events == 1 &&
-               origin_rec_fail.rejects == 1 && origin_rec_fail.resolves == 0,
-           "ReconcileOrphanedProfiles partial commit reaches both origin and peer hosts");
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_all);
+    Expect(!io_rb_fail.ok && io_rb_fail.error == "disk_delete_failed" && io_rb_fail.global_updated, "failed rollback preserves global_updated=true on IoWriteResult");
+    auto cb_rb_fail = s_fail_rb.DispatchDeleteReply("Ghost", reinterpret_cast<uintptr_t>(&origin_fail_rb), false, std::move(io_rb_fail));
+    Expect(cb_rb_fail->called && !cb_rb_fail->ok && cb_rb_fail->version == 1 && s_fail_rb.version_ == 1, "failed rollback bumps version while reporting failure to caller");
+    Expect(s_fail_rb.change_callbacks_.events.size() == 1 && s_fail_rb.change_callbacks_.events[0].first == 0 && *s_fail_rb.change_callbacks_.events[0].second.FindString("scope") == "global", "failed rollback broadcasts scope=global with origin=0");
+    origin_fail_rb.EmitSharedStateChange(s_fail_rb.change_callbacks_.events[0].first, s_fail_rb.change_callbacks_.events[0].second);
+    peer_fail_rb.EmitSharedStateChange(s_fail_rb.change_callbacks_.events[0].first, s_fail_rb.change_callbacks_.events[0].second);
+    g_host_write_reply(&origin_fail_rb, 1, cb_rb_fail->ok, cb_rb_fail->version, cb_rb_fail->error, cb_rb_fail->applied.Clone());
+    Expect(origin_fail_rb.events == 1 && peer_fail_rb.events == 1 && origin_fail_rb.rejects == 1 && origin_fail_rb.resolves == 0, "both originating host and peer host receive committed global patch while origin request rejects");
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "re-seed global.json for reconcile rollback-failed probe");
+    Store s_rec_fail;
+    DualHostStandIn origin_rec_fail, peer_rec_fail;
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    base::g_write_call_count = 0;
+    base::g_fail_write_on_call = 2;
+    auto io_rec_fail = s_rec_fail.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    base::g_fail_write_on_call = 0;
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_all);
+    Expect(!io_rec_fail.ok && io_rec_fail.error == "disk_delete_failed" && io_rec_fail.global_updated, "ReconcileOrphanedProfilesOnIo surfaces step.global_updated on failed rollback");
+    auto cb_rec_fail = s_rec_fail.DispatchReconcileReply(reinterpret_cast<uintptr_t>(&origin_rec_fail), std::move(io_rec_fail));
+    Expect(cb_rec_fail->called && !cb_rec_fail->ok && cb_rec_fail->version == 1 && s_rec_fail.change_callbacks_.events.size() == 1 && s_rec_fail.change_callbacks_.events[0].first == 0 && *s_rec_fail.change_callbacks_.events[0].second.FindString("scope") == "global", "ReconcileOrphanedProfiles reply broadcasts committed global delta with origin=0 on failed rollback");
+    origin_rec_fail.EmitSharedStateChange(s_rec_fail.change_callbacks_.events[0].first, s_rec_fail.change_callbacks_.events[0].second);
+    peer_rec_fail.EmitSharedStateChange(s_rec_fail.change_callbacks_.events[0].first, s_rec_fail.change_callbacks_.events[0].second);
+    g_host_write_reply(&origin_rec_fail, 1, cb_rec_fail->ok, cb_rec_fail->version, cb_rec_fail->error, cb_rec_fail->applied.Clone());
+    Expect(origin_rec_fail.events == 1 && peer_rec_fail.events == 1 && origin_rec_fail.rejects == 1 && origin_rec_fail.resolves == 0, "ReconcileOrphanedProfiles partial commit reaches both origin and peer hosts");
   }
 #endif
-
-  // 8d. Runtime verification of DeleteProfile broadcast `permanent` flag
-  //     (false for legacy deleteProfileState vs true for Chromium deletion).
   {
     Store s_perm;
     Store::IoWriteResult ok_res;
     ok_res.ok = true;
     auto r1 = s_perm.DispatchDeleteReply("P1", 1, false, std::move(ok_res));
-    Expect(r1->called && r1->ok && s_perm.change_callbacks_.events.size() == 1,
-           "legacy DeleteProfile broadcast emitted");
-    Expect(s_perm.change_callbacks_.events[0].second.FindBool("permanent") ==
-               false,
-           "legacy DeleteProfile broadcasts permanent=false");
-
+    Expect(r1->called && r1->ok && s_perm.change_callbacks_.events.size() == 1, "legacy DeleteProfile broadcast emitted");
+    Expect(s_perm.change_callbacks_.events[0].second.FindBool("permanent") == false, "legacy DeleteProfile broadcasts permanent=false");
     Store::IoWriteResult ok_res2;
     ok_res2.ok = true;
     auto r2 = s_perm.DispatchDeleteReply("P2", 2, true, std::move(ok_res2));
-    Expect(r2->called && r2->ok && s_perm.change_callbacks_.events.size() == 2,
-           "permanent DeleteProfile broadcast emitted");
-    Expect(s_perm.change_callbacks_.events[1].second.FindBool("permanent") ==
-               true,
-           "Chromium DeleteProfile broadcasts permanent=true");
+    Expect(r2->called && r2->ok && s_perm.change_callbacks_.events.size() == 2, "permanent DeleteProfile broadcast emitted");
+    Expect(s_perm.change_callbacks_.events[1].second.FindBool("permanent") == true, "Chromium DeleteProfile broadcasts permanent=true");
+  }
+
+  const double kSyncNow = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+  auto put_j = [](const std::filesystem::path& p, const D& d) { base::ImportantFileWriter::WriteFileAtomically(base::FilePath(p), *base::WriteJson(d)); };
+  auto mk_dir = [&](const char* name) { auto d = base_tmp / name; std::filesystem::create_directories(d / "profiles"); return d; };
+  // Below tests pass pre-normalized inbox dicts directly to MergeSyncedSpacesOnIo (not linking zan_sync_data.cc).
+  {
+    auto dir = mk_dir("sync_write_reply_parity"), dir_all = mk_dir("sync_write_all_suppressed"); base::FilePath root(dir); std::string raw_g, raw_p;
+    put_j(dir / "global.json", D{{"spaces", L{D{{"id", "sp-keep"}, {"profileId", "Default"}, {"name", "Keep"}, {"updated_at_ms", kSyncNow - 5000.0}}, D{{"id", "sp-stale"}, {"profileId", "Default"}, {"name", "Stale"}, {"updated_at_ms", kSyncNow - 9000.0}}}}, {"syncTombstones", D{{"spaces", L{D{{"id", "sp-stale"}, {"profileId", "Default"}, {"updated_at_ms", kSyncNow - 7000.0}, {"deleted_at_ms", kSyncNow - 7000.0}}}}}}}); Store sg;
+    auto wr_g = sg.DispatchWriteReply("", sg.WriteGlobalOnIo(root, D{{"spaces", L{D{{"id", "sp-keep"}, {"profileId", "Default"}, {"name", "Keep2"}, {"updated_at_ms", kSyncNow - 5000.0}}, D{{"id", "sp-stale"}, {"profileId", "Default"}, {"name", "Stale"}, {"updated_at_ms", kSyncNow - 9000.0}}}}}));
+    base::ReadFileToStringWithMaxSize(base::FilePath(dir / "global.json"), &raw_g, 1 << 20); auto disk_g = base::JSONReader::ReadDict(raw_g, 0);
+    Expect(wr_g->ok && wr_g->applied.FindList("spaces")->size() == 1 && zan::TextOf((*wr_g->applied.FindList("spaces"))[0], "id") == "sp-keep" && *base::WriteJson(D{{"s", wr_g->applied.FindList("spaces")->Clone()}}) == *base::WriteJson(D{{"s", disk_g->FindList("spaces")->Clone()}}) && *base::WriteJson(D{{"s", sg.change_callbacks_.events.back().second.FindDict("data")->FindList("spaces")->Clone()}}) == *base::WriteJson(D{{"s", disk_g->FindList("spaces")->Clone()}}), "WriteGlobal reply applied==disk==Notify");
+    put_j(dir_all / "global.json", D{{"spaces", L{D{{"id", "sp-stale"}, {"profileId", "Default"}, {"name", "Stale"}, {"updated_at_ms", kSyncNow - 9000.0}}}}, {"syncTombstones", D{{"spaces", L{D{{"id", "sp-stale"}, {"profileId", "Default"}, {"updated_at_ms", kSyncNow - 7000.0}, {"deleted_at_ms", kSyncNow - 7000.0}}}}}}}); Store s_all; auto wr_all = s_all.WriteGlobalOnIo(base::FilePath(dir_all), D{{"spaces", L{D{{"id", "sp-stale"}, {"profileId", "Default"}, {"name", "Stale"}, {"updated_at_ms", kSyncNow - 9000.0}}}}});
+    Expect(wr_all.ok && wr_all.effective_patch.FindList("spaces") && wr_all.effective_patch.FindList("spaces")->empty(), "full tombstone suppression yields empty list");
+    put_j(dir / "profiles" / "Default.json", D{{"favorites", L{D{{"id", "f-keep"}, {"url", "https://keep.test"}, {"updated_at_ms", kSyncNow - 5000.0}}, D{{"id", "f-stale"}, {"url", "https://stale.test"}, {"updated_at_ms", kSyncNow - 9000.0}}}}, {"syncTombstones", D{{"favorites", L{D{{"id", "f-stale"}, {"updated_at_ms", kSyncNow - 7000.0}, {"deleted_at_ms", kSyncNow - 7000.0}}}}}}});
+    auto wr_p = sg.DispatchWriteReply("Default", sg.WriteProfileOnIo(root, "Default", D{{"favorites", L{D{{"id", "f-keep"}, {"url", "https://keep2.test"}, {"updated_at_ms", kSyncNow - 5000.0}}, D{{"id", "f-stale"}, {"url", "https://stale.test"}, {"updated_at_ms", kSyncNow - 9000.0}}}}}));
+    base::ReadFileToStringWithMaxSize(base::FilePath(dir / "profiles" / "Default.json"), &raw_p, 1 << 20); auto disk_p = base::JSONReader::ReadDict(raw_p, 0);
+    Expect(wr_p->ok && wr_p->applied.FindList("favorites")->size() == 1 && zan::TextOf((*wr_p->applied.FindList("favorites"))[0], "id") == "f-keep" && *base::WriteJson(D{{"f", wr_p->applied.FindList("favorites")->Clone()}}) == *base::WriteJson(D{{"f", disk_p->FindList("favorites")->Clone()}}) && *base::WriteJson(D{{"f", sg.change_callbacks_.events.back().second.FindDict("data")->FindList("favorites")->Clone()}}) == *base::WriteJson(D{{"f", disk_p->FindList("favorites")->Clone()}}), "WriteProfile reply applied==disk==Notify");
+    auto mdir = mk_dir("sync_archived_only_and_untouched"); base::FilePath mroot(mdir);
+    D init_g{{"spaces", L{D{{"id", "sp-1"}, {"profileId", "Default"}, {"name", "Local1"}, {"order", 0.0}, {"updated_at_ms", kSyncNow - 5000.0}}, D{{"id", "sp-other"}, {"profileId", "Other"}, {"name", "Other1"}, {"order", 0.0}, {"updated_at_ms", kSyncNow - 5000.0}}}}, {"syncTombstones", D{{"spaces", L{D{{"id", "sp-t"}, {"profileId", "Default"}, {"updated_at_ms", kSyncNow - 5000.0}, {"deleted_at_ms", kSyncNow - 5000.0}}}}}}};
+    D init_p{{"favorites", L{D{{"id", "fav-loc"}, {"url", "https://fav.test"}, {"updated_at_ms", kSyncNow - 5000.0}}}}, {"folders", L{D{{"id", "fld-loc"}, {"title", "Loc"}, {"spaceId", "sp-1"}, {"updated_at_ms", kSyncNow - 5000.0}}}}, {"pinnedTabs", L{D{{"id", "pin-loc"}, {"url", "https://loc.test"}, {"spaceId", "sp-1"}, {"updated_at_ms", kSyncNow - 5000.0}}}}, {"archivedTabs", L{D{{"id", "a-file"}, {"url", "file:///local.txt"}, {"archivedAt", 9000.0}, {"updated_at_ms", kSyncNow - 5000.0}}, D{{"id", "a-del"}, {"url", "https://del.test"}, {"spaceId", "sp-1"}, {"archivedAt", 4000.0}, {"updated_at_ms", kSyncNow - 5000.0}}}}, {"boosts", L{D{{"id", "proto-b1"}, {"host", "example.com"}, {"css", "old{}"}, {"updated_at_ms", kSyncNow - 5000.0}}}}, {"syncTombstones", D{{"favorites", L{D{{"id", "fav-t"}, {"updated_at_ms", kSyncNow - 5000.0}, {"deleted_at_ms", kSyncNow - 5000.0}}}}, {"folders", L{D{{"id", "fld-t"}, {"updated_at_ms", kSyncNow - 5000.0}, {"deleted_at_ms", kSyncNow - 5000.0}}}}, {"pinnedTabs", L{D{{"id", "pin-t"}, {"updated_at_ms", kSyncNow - 5000.0}, {"deleted_at_ms", kSyncNow - 5000.0}}}}, {"boosts", L{D{{"id", "b-t"}, {"updated_at_ms", kSyncNow - 5000.0}, {"deleted_at_ms", kSyncNow - 5000.0}}}}}}};
+    put_j(mdir / "global.json", init_g); put_j(mdir / "profiles" / "Default.json", init_p); Store sm, sm_rel;
+    Expect(!sm.MergeSyncedSpacesOnIo(mroot, "Default", D{}, std::make_shared<std::atomic<bool>>(true)).ok, "MergeSyncedSpacesOnIo honors cancel_flag");
+    D inc{{"spaces", L{D{{"id", "sp-1"}, {"name", "RemoteHijack"}, {"updated_at_ms", kSyncNow}}, D{{"id", "sp-new"}, {"name", "New"}, {"updated_at_ms", kSyncNow}}}}, {"favorites", L{D{{"id", "fav-loc"}, {"url", "https://fav-r.test"}, {"updated_at_ms", kSyncNow}}, D{{"id", "fav-new"}, {"url", "https://fav-n.test"}, {"updated_at_ms", kSyncNow}}}}, {"folders", L{D{{"id", "fld-loc"}, {"title", "Remote"}, {"spaceId", "sp-1"}, {"updated_at_ms", kSyncNow}}, D{{"id", "fld-new"}, {"title", "New"}, {"spaceId", "sp-1"}, {"updated_at_ms", kSyncNow}}}}, {"pinnedTabs", L{D{{"id", "pin-loc"}, {"url", "https://remote.test"}, {"spaceId", "sp-1"}, {"updated_at_ms", kSyncNow}}, D{{"id", "pin-new"}, {"url", "https://new.test"}, {"spaceId", "sp-1"}, {"updated_at_ms", kSyncNow}}}}, {"archivedTabs", L{D{{"id", "a-file"}, {"url", "https://spoof.test"}, {"spaceId", "sp-1"}, {"archivedAt", 9500.0}, {"updated_at_ms", kSyncNow}}, D{{"id", "a-bad-sp"}, {"url", "https://bad.test"}, {"spaceId", "sp-other"}, {"archivedAt", 6000.0}, {"updated_at_ms", kSyncNow}}, D{{"id", "a-del"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}, D{{"id", "a-ok"}, {"url", "https://ok.test"}, {"spaceId", "sp-1"}, {"archivedAt", 5000.0}, {"updated_at_ms", kSyncNow}}}}, {"boosts", L{D{{"id", "proto-b1"}, {"host", "example.com"}, {"css", "remote{}"}, {"updated_at_ms", kSyncNow}}, D{{"id", "b-new"}, {"host", "new.test"}, {"css", "n{}"}, {"updated_at_ms", kSyncNow}}}}};
+    auto m_res = sm.MergeSyncedSpacesOnIo(mroot, "Default", inc.Clone(), std::make_shared<std::atomic<bool>>(false)); int wc_m = base::g_write_call_count; auto m_rep = sm.MergeSyncedSpacesOnIo(mroot, "Default", inc.Clone(), std::make_shared<std::atomic<bool>>(false));
+    Expect(m_res.ok && !m_res.global_updated && m_res.effective_patch.size() == 1 && m_res.effective_patch.contains("archivedTabs") && m_rep.ok && m_rep.effective_patch.empty() && base::g_write_call_count == wc_m, "archivedTabs-only merge emits only archivedTabs in effective_patch, global_updated=false, 2nd round 0 writes");
+    Expect(sm_rel.MergeSyncedSpacesOnIo(mroot, "Default", inc.Clone(), nullptr).ok && base::g_write_call_count == wc_m, "reloaded store replays archivedTabs merge with 0 writes");
+    const auto& dp = sm_rel.io_profiles_["Default"]; const auto* at = dp.FindList("archivedTabs");
+    Expect(at->size() == 2 && zan::TextOf((*at)[0], "id") == "a-file" && zan::TextOf((*at)[1], "id") == "a-ok" && dp.FindDict("syncTombstones")->FindList("archivedTabs")->size() == 1, "archivedTabs keeps file://, validates spaceId against local spaces, applies remote tomb");
+    auto eq_list = [](const D& a, const D& b, const char* k) { return *base::WriteJson(D{{"v", a.FindList(k)->Clone()}}) == *base::WriteJson(D{{"v", b.FindList(k)->Clone()}}); };
+    Expect(zan::SyncDictEqual(sm_rel.io_global_, init_g, false) && eq_list(dp, init_p, "favorites") && eq_list(dp, init_p, "folders") && eq_list(dp, init_p, "pinnedTabs") && eq_list(dp, init_p, "boosts") && eq_list(*dp.FindDict("syncTombstones"), *init_p.FindDict("syncTombstones"), "favorites") && eq_list(*dp.FindDict("syncTombstones"), *init_p.FindDict("syncTombstones"), "folders") && eq_list(*dp.FindDict("syncTombstones"), *init_p.FindDict("syncTombstones"), "pinnedTabs") && eq_list(*dp.FindDict("syncTombstones"), *init_p.FindDict("syncTombstones"), "boosts"), "reloaded spaces/favorites/folders/pinnedTabs/boosts and their tombstones are byte-identical to pre-merge");
+    auto edel_dir = mk_dir("sync_archived_all_deleted"); base::FilePath edel_root(edel_dir); put_j(edel_dir / "profiles" / "Default.json", D{{"archivedTabs", L{D{{"id", "a-only"}, {"url", "https://only.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow - 5000.0}}}}}); Store s_ed;
+    auto ed_res = s_ed.MergeSyncedSpacesOnIo(edel_root, "Default", D{{"archivedTabs", L{D{{"id", "a-only"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}}}, nullptr);
+    Expect(ed_res.ok && ed_res.effective_patch.FindList("archivedTabs") && ed_res.effective_patch.FindList("archivedTabs")->empty() && s_ed.io_profiles_["Default"].FindList("archivedTabs")->empty(), "deleting all archivedTabs via remote tomb emits empty archivedTabs in effective_patch");
+    auto xdir = mk_dir("sync_ambiguous_space"); base::FilePath xroot(xdir); put_j(xdir / "global.json", D{{"spaces", L{D{{"id", "sp-x"}, {"profileId", "P2"}, {"name", "P2X"}}, D{{"id", "sp-y"}, {"profileId", "Default"}, {"name", "DefY"}}, D{{"id", "sp-x"}, {"profileId", "Default"}, {"name", "DefX"}}}}, {"atcRules", L{D{{"id", "r-p2"}, {"targetProfileId", "P2"}, {"targetSpaceId", "sp-x"}}}}}); Store sd; auto del_amb = sd.DeleteSpaceOnIo(xroot, "sp-x");
+    Expect(!del_amb.ok && del_amb.error == "ambiguous_space_id" && sd.io_global_.FindList("spaces")->size() == 3 && sd.io_global_.FindList("atcRules")->size() == 1 && !sd.io_global_.FindDict("syncTombstones"), "DeleteSpaceOnIo fails closed on cross-profile duplicate space id");
+    auto adir = mk_dir("sync_archived_200_and_rev"); base::FilePath aroot(adir); L arch200; for (int i = 0; i < 200; ++i) arch200.Append(D{{"id", "a-" + std::to_string(200 - i)}, {"url", "https://a.test/" + std::to_string(i)}, {"archivedAt", 1000.0 + i}, {"updated_at_ms", kSyncNow - 5000.0}});
+    put_j(adir / "profiles" / "Default.json", D{{"archivedTabs", std::move(arch200)}}); Store su; D inc_arch{{"archivedTabs", L{D{{"id", "a-newest"}, {"url", "https://new.test"}, {"archivedAt", 9999.0}, {"updated_at_ms", kSyncNow}}}}};
+    auto m_a1 = su.MergeSyncedSpacesOnIo(aroot, "Default", inc_arch.Clone(), nullptr); int wc_a1 = base::g_write_call_count; auto m_a2 = su.MergeSyncedSpacesOnIo(aroot, "Default", inc_arch.Clone(), nullptr); const auto* a_out = su.io_profiles_["Default"].FindList("archivedTabs");
+    Expect(m_a1.ok && m_a2.ok && wc_a1 == base::g_write_call_count && a_out->size() == 200 && zan::TextOf((*a_out)[0], "id") == "a-newest" && zan::TextOf((*a_out)[199], "id") == "a-199", "archivedTabs keeps newest 200 (drops oldest a-200) and replays idempotently");
+    auto bdir = mk_dir("sync_boost_host_canon_and_rev"); base::FilePath broot(bdir); Store sb, sb_rel;
+    auto ins_bad = sb.WriteProfileOnIo(broot, "Default", D{{"__ops", D{{"boosts", D{{"insert", L{D{{"host", "bad..test"}, {"css", "x{}"}}, D{{"host", "example.com."}, {"css", "1{}"}}}}}}}}});
+    Expect(ins_bad.ok && ins_bad.effective_patch.FindList("__inserted_boosts") && ins_bad.effective_patch.FindList("__inserted_boosts")->size() == 1 && sb.WriteProfileOnIo(broot, "Default", D{{"__ops", D{{"boosts", D{{"remove", L{"example.com:8443"}}}}}}}).ok && sb_rel.MergeSyncedSpacesOnIo(broot, "Default", D{}, nullptr).ok && sb_rel.io_profiles_["Default"].FindList("boosts")->empty(), "NormalizeBoostHost skips invalid insert, matches trailing-dot/port on remove, leaves no ghost across reload");
+    const uint64_t rev0 = sb.io_sync_rev_; Expect(sb.WriteProfileOnIo(broot, "Default", D{{"archivedTabs", L{D{{"id", "ax"}, {"url", "https://x.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow}}}}}).ok && sb.WriteProfileOnIo(broot, "Default", D{{"archivedTabs", L{}}}).ok && sb.io_sync_rev_ > rev0, "local delete bumps io_sync_rev_");
+    const double del_ts = (*sb.io_profiles_["Default"].FindDict("syncTombstones")->FindList("archivedTabs"))[0].GetDict().FindDouble("deleted_at_ms").value_or(0.0);
+    auto tie_keep = sb.MergeSyncedSpacesOnIo(broot, "Default", D{{"archivedTabs", L{D{{"id", "ax"}, {"url", "https://remote.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", del_ts}}}}}, nullptr, rev0); const bool kept_deleted = sb.io_profiles_["Default"].FindList("archivedTabs")->empty();
+    auto tie_conv = sb.MergeSyncedSpacesOnIo(broot, "Default", D{{"archivedTabs", L{D{{"id", "ax"}, {"url", "https://remote.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", del_ts}}}}}, nullptr, sb.io_sync_rev_);
+    Expect(tie_keep.ok && tie_keep.resync_needed && kept_deleted && tie_conv.ok && !tie_conv.resync_needed && sb.io_profiles_["Default"].FindList("archivedTabs")->size() == 1, "post-export local edit preserves local on same-ms tie and sets resync_needed until fresh rev");
+    const uint64_t r_iso = sb.io_sync_rev_; Expect(sb.WriteProfileOnIo(broot, "Other", D{{"archivedTabs", L{D{{"id", "o1"}, {"url", "https://o.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow}}}}}).ok && sb.WriteProfileOnIo(broot, "Default", D{{"favorites", L{D{{"id", "f1"}, {"url", "https://f.test"}, {"updated_at_ms", kSyncNow}}}}}).ok, "unrelated profile and unrelated collection writes");
+    auto iso_m = sb.MergeSyncedSpacesOnIo(broot, "Default", D{{"archivedTabs", L{D{{"id", "ax"}, {"url", "https://remote2.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", del_ts}}}}}, nullptr, r_iso);
+    Expect(iso_m.ok && !iso_m.resync_needed && zan::TextOf((*sb.io_profiles_["Default"].FindList("archivedTabs"))[0], "url") == "https://remote2.test", "unrelated profile/collection writes do not trigger prefer_local or resync_needed");
+    auto ddir = mk_dir("sync_del_restore_space_rb"), rsdir = mk_dir("sync_restore_notfound_rb"); base::FilePath droot(ddir), rsroot(rsdir); Store sdel, sres; put_j(ddir / "global.json", D{{"spaces", L{D{{"id", "s1"}, {"profileId", "Default"}, {"name", "S1"}}, D{{"id", "s2"}, {"profileId", "Default"}, {"name", "S2"}}}}}); put_j(ddir / "profiles" / "Default.json", D{{"folders", L{D{{"id", "fld1"}, {"spaceId", "s1"}}}}}); const uint64_t r_del = sdel.io_sync_rev_; base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto dr_ok = sdel.DeleteSpaceOnIo(droot, "s1"); base::g_fail_write_on_call = 0; std::filesystem::remove(ddir / "global.json"); std::filesystem::create_directories(ddir / "global.json" / "blocker"); sdel.io_global_loaded_ = true; sdel.io_global_status_ = Store::FileStatus::kOk; base::g_write_call_count = 0; base::g_fail_write_on_call = 3; auto dr_fail = sdel.DeleteSpaceOnIo(droot, "s1"); base::g_fail_write_on_call = 0; put_j(rsdir / "global.json", D{{"spaces", L{D{{"id", "s2"}, {"profileId", "Fresh"}, {"name", "S2"}}}}}); base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto rs_rb = sres.RestoreSpaceOnIo(rsroot, D{{"space", D{{"id", "s1"}, {"profileId", "Fresh"}, {"name", "S1"}}}, {"ownerProfileId", "Fresh"}, {"folders", L{D{{"id", "f1"}, {"spaceId", "s1"}}}}}); base::g_fail_write_on_call = 0;
+    Expect(!dr_ok.ok && !dr_ok.left_changed && !dr_fail.ok && dr_fail.left_changed && sdel.io_sync_rev_ > r_del && !sdel.io_global_loaded_ && !sdel.io_profile_status_.contains("Default") && !rs_rb.ok && !rs_rb.left_changed && !std::filesystem::exists(rsdir / "profiles" / "Fresh.json") && sres.io_profile_status_["Fresh"] == Store::FileStatus::kNotFound, "DeleteSpaceOnIo double-fault rollback invalidates+bumps rev, RestoreSpaceOnIo kNotFound deletes created profile");
+    auto cdir = mk_dir("sync_dup_exp_and_501"), fdir = mk_dir("sync_501_archived"); Store sc, sf;
+    put_j(cdir / "profiles" / "Default.json", D{{"syncTombstones", D{{"archivedTabs", L{D{{"id", "a-exp"}, {"updated_at_ms", kSyncNow - 31.0 * 86400000.0}, {"deleted_at_ms", kSyncNow - 31.0 * 86400000.0}}, D{{"id", "a-dup"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow - 31.0 * 86400000.0}}, D{{"id", "a-dup"}, {"updated_at_ms", kSyncNow - 86400000.0}, {"deleted_at_ms", kSyncNow - 86400000.0}}}}}}});
+    D inc_c{{"archivedTabs", L{D{{"id", "a-exp"}, {"url", "https://exp.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow - 40.0 * 86400000.0}}, D{{"id", "a-dup"}, {"url", "https://stale.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow - 2.0 * 86400000.0}}}}};
+    auto c2 = sc.MergeSyncedSpacesOnIo(base::FilePath(cdir), "Default", inc_c.Clone(), nullptr); auto c2_snap_p = sc.io_profiles_["Default"].Clone(); const int wc_before_rep = base::g_write_call_count; auto c2_rep = sc.MergeSyncedSpacesOnIo(base::FilePath(cdir), "Default", inc_c.Clone(), nullptr);
+    Expect(c2.ok && sc.io_profiles_["Default"].FindList("archivedTabs")->size() == 1 && zan::TextOf((*sc.io_profiles_["Default"].FindList("archivedTabs"))[0], "id") == "a-exp" && c2_rep.ok && !c2_rep.global_updated && c2_rep.effective_patch.empty() && base::g_write_call_count == wc_before_rep && zan::SyncDictEqual(c2_snap_p, sc.io_profiles_["Default"], false), "dup-exp keeps valid a-dup tomb, 2nd round strictly idempotent 0 writes");
+    L t501; t501.Append(D{{"id", "x-live"}, {"updated_at_ms", kSyncNow - 10.0}, {"deleted_at_ms", kSyncNow - 10.0}}); for (int i = 0; i < 500; ++i) t501.Append(D{{"id", "t-" + std::to_string(i)}, {"updated_at_ms", kSyncNow + i}, {"deleted_at_ms", kSyncNow + i}});
+    put_j(fdir / "profiles" / "Default.json", D{{"archivedTabs", L{D{{"id", "x-live"}, {"url", "https://x.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow - 20.0}}}}});
+    auto sf1 = sf.MergeSyncedSpacesOnIo(base::FilePath(fdir), "Default", D{{"archivedTabs", std::move(t501)}}, nullptr); auto snap1 = sf.io_profiles_["Default"].Clone(); auto sf2 = sf.MergeSyncedSpacesOnIo(base::FilePath(fdir), "Default", D{{"archivedTabs", L{D{{"id", "t-0"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}}}, nullptr);
+    Expect(sf1.ok && sf2.ok && sf2.effective_patch.empty() && sf.io_profiles_["Default"].FindList("archivedTabs")->empty() && sf.io_profiles_["Default"].FindDict("syncTombstones")->FindList("archivedTabs")->size() == 500 && zan::SyncDictEqual(snap1, sf.io_profiles_["Default"], false), "501 incoming deletes clear x-live + full-500 in-range tombstones stay 2-round idempotent");
+    // Store-layer `io_profile_deleted_rev_` gate (old coordinator halting is enforced by ZanSyncCoordinator via IsProfileDeletionCommitted + deleteProfile broadcast + permanently_deleted_) + KeepNewestArchived id tie-break.
+    auto delp_dir = mk_dir("sync_deleted_profile_rev"), tie_a_dir = mk_dir("sync_arch_tie_a"), tie_b_dir = mk_dir("sync_arch_tie_b"); base::FilePath delp_root(delp_dir); Store sdp, sta, stb;
+    put_j(delp_dir / "global.json", D{{"spaces", L{D{{"id", "sp-def"}, {"profileId", "Default"}, {"name", "D"}}, D{{"id", "sp-p"}, {"profileId", "P"}, {"name", "P"}}}}}); put_j(delp_dir / "profiles" / "P.json", D{{"archivedTabs", L{D{{"id", "a0"}, {"url", "https://a0.test"}, {"archivedAt", 100.0}, {"updated_at_ms", kSyncNow - 1000.0}}}}});
+    const uint64_t r_old = sdp.io_sync_rev_; Expect(sdp.DeleteProfileOnIo(delp_root, "P", "Default").ok && sdp.WriteProfileOnIo(delp_root, "Default", D{{"favorites", L{D{{"id", "f-bump"}, {"url", "https://b.test"}, {"updated_at_ms", kSyncNow}}}}}).ok, "delete profile P and advance global rev via unrelated write");
+    auto late_live = sdp.MergeSyncedSpacesOnIo(delp_root, "P", D{{"archivedTabs", L{D{{"id", "al"}, {"url", "https://l.test"}, {"archivedAt", 200.0}, {"updated_at_ms", kSyncNow}}}}}, nullptr, r_old);
+    auto late_tomb = sdp.MergeSyncedSpacesOnIo(delp_root, "P", D{{"archivedTabs", L{D{{"id", "at"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}}}, nullptr, r_old);
+    const bool p_absent_after_late = !std::filesystem::exists(delp_dir / "profiles" / "P.json");
+    const uint64_t r_new = sdp.io_sync_rev_; auto rec_ok = sdp.MergeSyncedSpacesOnIo(delp_root, "P", D{{"archivedTabs", L{D{{"id", "ar"}, {"url", "https://r.test"}, {"archivedAt", 300.0}, {"updated_at_ms", kSyncNow}}}}}, nullptr, r_new);
+    auto fresh_ok = sdp.MergeSyncedSpacesOnIo(delp_root, "BrandNew", D{{"archivedTabs", L{D{{"id", "ab"}, {"url", "https://b.test"}, {"archivedAt", 400.0}, {"updated_at_ms", kSyncNow}}}}}, nullptr, r_old);
+    Expect(!late_live.ok && late_live.error == "profile_deleted" && !late_tomb.ok && late_tomb.error == "profile_deleted" && p_absent_after_late && r_new > r_old && rec_ok.ok && std::filesystem::exists(delp_dir / "profiles" / "P.json") && fresh_ok.ok && std::filesystem::exists(delp_dir / "profiles" / "BrandNew.json"), "store-layer rev gate rejects r_old<r_del (live+tomb) even after unrelated rev bump, allows r_new>=r_del and never-deleted BrandNew");
+    L a_init, b_init, ab_inc; for (int i = 0; i < 199; ++i) { D it{{"id", "n-" + std::to_string(i)}, {"url", "https://n.test/" + std::to_string(i)}, {"archivedAt", 2000.0 + i}, {"updated_at_ms", kSyncNow}}; a_init.Append(it.Clone()); b_init.Append(it.Clone()); ab_inc.Append(std::move(it)); }
+    D it_x{{"id", "X"}, {"url", "https://x.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow}}, it_y{{"id", "Y"}, {"url", "https://y.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow}}; a_init.Append(it_x.Clone()); b_init.Append(it_y.Clone()); ab_inc.Append(it_y.Clone()); ab_inc.Append(it_x.Clone());
+    put_j(tie_a_dir / "profiles" / "Default.json", D{{"archivedTabs", std::move(a_init)}}); put_j(tie_b_dir / "profiles" / "Default.json", D{{"archivedTabs", std::move(b_init)}});
+    Expect(sta.MergeSyncedSpacesOnIo(base::FilePath(tie_a_dir), "Default", D{{"archivedTabs", ab_inc.Clone()}}, nullptr).ok && stb.MergeSyncedSpacesOnIo(base::FilePath(tie_b_dir), "Default", D{{"archivedTabs", std::move(ab_inc)}}, nullptr).ok && sta.io_profiles_["Default"].FindList("archivedTabs")->size() == 200 && zan::TextOf((*sta.io_profiles_["Default"].FindList("archivedTabs"))[199], "id") == "X" && zan::SyncDictEqual(sta.io_profiles_["Default"], stb.io_profiles_["Default"], false), "KeepNewestArchived breaks archivedAt ties deterministically by id (keeps X, drops Y on both devices)");
   }
 
   std::filesystem::remove_all(base_tmp, ec);
