@@ -1354,6 +1354,7 @@ fn ov_chrome_matches(store : SidebarStore, query : String) -> Bool {
   (ov_chrome_rail_visible(store) && shell_ui::shell_settings_matches_filter(query, ov_kw_chrome_rail))
 }
 let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window"
+let ov_kw_atc : String = "general air traffic control atc; link routing external links space rule rules"
 let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player"
 let ov_kw_crash : String = "general crash reports; send crash reports; crashes crashed crash reporting quits unexpectedly bug diagnostics privacy"
 let ov_kw_window_close : String = "general window close; closing the last window; keep tabs & pinned tabs; keep pinned tabs only; clear tabs & pinned tabs; reopen close last window"
@@ -1410,7 +1411,7 @@ fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   if store.crash_reporting_enabled.get() is Some(_) && m(ov_kw_crash) {
     return true
   }
-  if !store.is_off_the_record.get() && (m(ov_kw_pip) || m(ov_kw_folders) || m(ov_kw_favorites) || arc_import_matches(store, query)) {
+  if !store.is_off_the_record.get() && (m(ov_kw_pip) || m(ov_kw_folders) || m(ov_kw_favorites) || (store.atc_rules_known.get() && m(ov_kw_atc)) || arc_import_matches(store, query)) {
     return true
   }
   false
@@ -1704,6 +1705,125 @@ fn build_zan_settings_extra_general(
         },
         group=0,
       )
+    },
+  )
+
+  // 2b2. Air Traffic Control (hidden on older hosts lacking `atcRules` in snapshot).
+  let atc_pattern_field = ui::Field::new()
+  let atc_kind_idx : signals::Signal[Int] = signals::signal(0)
+  let atc_space_idx : signals::Signal[Int] = signals::signal(0)
+  let atc_kinds : Array[String] = ["contains", "domain", "prefix", "equals", "wildcard"]
+  let atc_space_name = fn(sid : String) -> String {
+    let sp = store.space_signal(sid).get()
+    if sp.name != "" { sp.name } else { sid }
+  }
+  let atc_submit = fn(raw : String) -> Unit {
+    let pat = raw.trim()
+    let sids = store.space_ids.untracked()
+    if pat == "" || sids.length() == 0 { return }
+    let sid = sids[atc_space_idx.untracked() % sids.length()]
+    let kind = atc_kinds[atc_kind_idx.untracked() % atc_kinds.length()]
+    let payload = "{\"pattern\":" + json::to_string(pat) +
+      ",\"matchType\":" + json::to_string(kind) +
+      ",\"targetSpaceId\":" + json::to_string(sid) +
+      ",\"enabled\":true}"
+    (store.invoke)("upsertAtcRule", payload)
+    atc_pattern_field.set("")
+  }
+  shell_ui::shell_settings_group(
+    parent,
+    "Air Traffic Control",
+    "Route links clicked in other apps to a matching Space automatically.",
+    fn() { store.atc_rules_known.get() && !store.is_off_the_record.get() && matches(ov_kw_atc) },
+    fn(g : view::View) -> Unit {
+      g.each(
+        fn() { store.atc_rules.get() },
+        fn(r : AtcRuleItem) { r.id },
+        fn(slot : view::View, r_sig : signals::Signal[AtcRuleItem]) -> Unit {
+          let r0 = r_sig.untracked()
+          let title = if r0.pattern_count > 1 {
+            r0.pattern + " (+" + (r0.pattern_count - 1).to_string() + " more)"
+          } else {
+            r0.pattern
+          }
+          shell_ui::shell_settings_row(
+            slot,
+            shell_ui::ICON_LINK,
+            title,
+            fn(tr : view::View) -> Unit {
+              let _ = tr.gap(view::Live::Is(8.0))
+              let _ = <ui::Text
+                in={tr}
+                size={12.0}
+                color_by=>{lg::surface_in(tr).ink_secondary}
+                text_by=>{
+                  let cur = r_sig.get()
+                  let target = if cur.target_space_id != "" {
+                    atc_space_name(cur.target_space_id)
+                  } else {
+                    cur.target_space_name
+                  }
+                  cur.match_type + " → " + target
+                }
+              />
+              let _ = shell_ui::shell_settings_toggle(
+                tr,
+                fn() { r_sig.get().enabled },
+                fn(next : Bool) -> Unit {
+                  let rid = r_sig.untracked().id
+                  (store.invoke)("toggleAtcRule", "{\"id\":" + json::to_string(rid) + ",\"enabled\":" + (if next { "true" } else { "false" }) + "}")
+                },
+                fn() { "Rule " + r_sig.get().pattern },
+              )
+              let _ = shell_ui::sk_button(
+                tr,
+                fn() { "Delete rule " + r_sig.get().pattern },
+                fn() {
+                  let rid = r_sig.untracked().id
+                  (store.invoke)("deleteAtcRule", "{\"id\":" + json::to_string(rid) + "}")
+                },
+                text_by=fn() { "Delete" },
+              )
+            },
+            group=0,
+          )
+          shell_ui::shell_settings_rule(slot)
+        },
+      )
+      let _ = g.box(fn(add_row : view::View) -> Unit {
+        let _ = add_row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .min_height(view::Live::Is(Some(42.0)))
+        .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+        .gap(view::Live::Is(8.0))
+        ov_add_settings_input(add_row, atc_pattern_field, "URL pattern (e.g. github.com/org)", "Air Traffic Control pattern", atc_submit)
+        let _ = shell_ui::sk_button(
+          add_row,
+          fn() { "Match type" },
+          fn() { atc_kind_idx.set((atc_kind_idx.untracked() + 1) % atc_kinds.length()) },
+          text_by=fn() { atc_kinds[atc_kind_idx.get() % atc_kinds.length()] },
+        )
+        let _ = shell_ui::sk_button(
+          add_row,
+          fn() { "Target Space" },
+          fn() {
+            let n = store.space_ids.untracked().length()
+            if n > 0 { atc_space_idx.set((atc_space_idx.untracked() + 1) % n) }
+          },
+          text_by=fn() {
+            let sids = store.space_ids.get()
+            if sids.length() == 0 { "No Space" } else { atc_space_name(sids[atc_space_idx.get() % sids.length()]) }
+          },
+        )
+        let _ = shell_ui::sk_button(
+          add_row,
+          fn() { "Add Rule" },
+          fn() { atc_submit(atc_pattern_field.text()) },
+          kind=shell_ui::SkButton::Primary,
+          text_by=fn() { "Add" },
+        )
+      })
     },
   )
 

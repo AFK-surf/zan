@@ -118,6 +118,17 @@ pub struct SpaceItem {
   pub search_engine : String
 }
 
+#derive(Eq)
+pub struct AtcRuleItem {
+  pub id : String
+  pub pattern : String
+  pub pattern_count : Int
+  pub match_type : String
+  pub target_space_id : String
+  pub target_space_name : String
+  pub enabled : Bool
+}
+
 ///| An engine a Space of the Profile in use may search with.
 #derive(Eq)
 pub struct SearchEngineItem {
@@ -337,6 +348,8 @@ pub struct SidebarSnapshot {
   ///| says them (an older host never does: what the panel changed stays as it was changed).
   pub boosts : Array[BoostItem]
   pub boosts_known : Bool
+  pub atc_rules : Array[AtcRuleItem]
+  pub atc_rules_known : Bool
   pub active_boost_host : String
   pub boost_zap_active : Bool
   pub can_go_back : Bool
@@ -433,6 +446,8 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     site_info: SiteInfo::none(),
     boosts: [],
     boosts_known: false,
+    atc_rules: [],
+    atc_rules_known: false,
     active_boost_host: "",
     boost_zap_active: false,
     can_go_back: false,
@@ -938,6 +953,49 @@ fn sj_parse_favorites(j : SnapJson) -> Array[FavoriteItem] {
           muted: fmuted,
           discarded: fdiscarded,
         })
+      }
+    }
+  }
+  out
+}
+
+fn sj_parse_atc_rules(j : SnapJson) -> Array[AtcRuleItem] {
+  let out : Array[AtcRuleItem] = []
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
+    if sj_begin_object(j) {
+      let mut id = ""
+      let mut pattern = ""
+      let mut pattern_count = 0
+      let mut match_type = "contains"
+      let mut target_space_id = ""
+      let mut target_space_name = ""
+      let mut enabled = true
+      while sj_next_key(j) {
+        if sj_key_eq(j, "id") { id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "pattern") { pattern = sj_read_str(j, "") }
+        else if sj_key_eq(j, "patterns") {
+          if sj_begin_array(j) {
+            while sj_next_elem(j) {
+              let p = sj_read_str(j, "")
+              if p != "" {
+                if pattern == "" { pattern = p }
+                pattern_count = pattern_count + 1
+              }
+            }
+          } else {
+            sj_skip(j)
+          }
+        }
+        else if sj_key_eq(j, "matchType") { match_type = sj_read_str(j, "contains") }
+        else if sj_key_eq(j, "targetSpaceId") { target_space_id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "targetSpaceName") { target_space_name = sj_read_str(j, "") }
+        else if sj_key_eq(j, "enabled") { enabled = sj_read_bool(j, true) }
+        else { sj_skip(j) }
+      }
+      if pattern_count == 0 && pattern != "" { pattern_count = 1 }
+      if id != "" && pattern != "" && (target_space_id != "" || target_space_name != "") {
+        out.push(AtcRuleItem::{ id, pattern, pattern_count, match_type, target_space_id, target_space_name, enabled })
       }
     }
   }
@@ -1527,6 +1585,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut active_pwa_can_uninstall = false
   let mut boosts : Array[BoostItem] = []
   let mut boosts_known = false
+  let mut atc_rules : Array[AtcRuleItem] = []
+  let mut atc_rules_known = false
   let mut active_boost_host : Option[String] = None
   let mut boost_zap_active = false
   let mut can_go_back = false
@@ -1616,6 +1676,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "activePwaAppId") { active_pwa_app_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activePwaCanUninstall") { active_pwa_can_uninstall = sj_read_bool(j, false) }
     else if sj_key_eq(j, "boosts") { boosts = sj_parse_boosts(j); boosts_known = true }
+    else if sj_key_eq(j, "atcRules") { atc_rules = sj_parse_atc_rules(j); atc_rules_known = true }
     else if sj_key_eq(j, "activeBoostHost") { active_boost_host = Some(sj_read_str(j, "")) }
     else if sj_key_eq(j, "boostZapActive") { boost_zap_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canGoBack") { can_go_back = sj_read_bool(j, false) }
@@ -1747,7 +1808,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       pwa_app_id: if active_pwa_state == "installed" { active_pwa_app_id } else { "" },
       pwa_can_uninstall: active_pwa_state == "installed" && active_pwa_can_uninstall,
     },
-    boosts, boosts_known, boost_zap_active,
+    boosts, boosts_known, atc_rules, atc_rules_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
     top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_archive_tabs_after, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
@@ -2404,6 +2465,8 @@ pub struct SidebarStore {
   pub new_space_in_flight : signals::Ref[Bool]
   pub extensions_menu_open : signals::Signal[Bool]
   pub boosts : signals::Signal[Array[BoostItem]]
+  pub atc_rules : signals::Signal[Array[AtcRuleItem]]
+  pub atc_rules_known : signals::Signal[Bool]
   pub active_boost_host : signals::Signal[String]
   pub boost_zap_active : signals::Signal[Bool]
   ///| The Boost panel's page: "main" (the card), "zap", "code" or "all".
@@ -2843,6 +2906,8 @@ pub fn SidebarStore::new(
     new_space_in_flight: signals::ref_new(false),
     extensions_menu_open: signals::signal(false),
     boosts: signals::signal([]),
+    atc_rules: signals::signal([]),
+    atc_rules_known: signals::signal(false),
     active_boost_host: signals::signal(""),
     boost_zap_active: signals::signal(false),
     boost_tab: signals::signal("main"),
@@ -4889,6 +4954,12 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.top_toolbar_requires_own_window.set(snap.top_toolbar_requires_own_window)
   self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
   self.little_zan_external_links.set(snap.little_zan_external_links)
+  self.atc_rules_known.set(snap.atc_rules_known)
+  if snap.atc_rules_known {
+    self.atc_rules.set(snap.atc_rules)
+  } else {
+    self.atc_rules.set([])
+  }
   self.crash_reporting_enabled.set(snap.crash_reporting_enabled)
   self.window_close_tab_policy.set(snap.window_close_tab_policy)
   self.auto_archive_tabs_after.set(snap.auto_archive_tabs_after)

@@ -1,0 +1,84 @@
+// Tests for Settings → General → Air Traffic Control:
+// 1. Mixed-version fail-open: older hosts omitting `atcRules` hide the section cleanly.
+// 2. New hosts render imported/saved rules, toggle, delete, and add rules via RPCs.
+// 3. Light + Dark mode pass contrast_faults == 0 and Apple UI checks.
+
+test "Settings: Air Traffic Control hides on legacy host without atcRules" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19701, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let legacy = "{\"windowId\":\"w-atc-old\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(legacy))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.atc_rules_known.untracked(), "legacy host must keep atc_rules_known=false")
+    t.act(view::Role::TextField, view::Action::SetText("Air Traffic Control"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.find("Air Traffic Control") is None, "legacy host must hide Air Traffic Control group")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control renders rules, emits toggle/delete/add RPCs, and passes Light+Dark contrast" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let store = SidebarStore::new(19702, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.draw()
+      let snap = "{\"windowId\":\"w-atc\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"arc-atc-1\",\"pattern\":\"github.com/AFK-surf\",\"patterns\":[\"github.com/AFK-surf\",\"/pulls\"],\"matchType\":\"contains\",\"targetSpaceId\":\"sp-work\",\"enabled\":true},{\"id\":\"arc-atc-name\",\"pattern\":\"linear.app\",\"patterns\":[\"linear.app\"],\"matchType\":\"domain\",\"targetSpaceId\":\"\",\"targetSpaceName\":\"Work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+      store.apply_snapshot(parse_snapshot_json(snap))
+      t.run_for(250.0)
+      t.draw()
+
+      // Search registration: "air traffic" and "routing" must match without empty state.
+      for q in ["air traffic", "routing"] {
+        t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
+        t.run_for(200.0)
+        t.draw()
+        debug_assert(t.find("Air Traffic Control") is Some(_), "\{tone}: ATC group visible for query \{q}")
+        debug_assert(t.find("No matching settings in this section") is None, "\{tone}: must not show empty search state for query \{q}")
+      }
+      debug_assert(t.find("github.com/AFK-surf (+1 more)") is Some(_), "\{tone}: multi-condition rule summary visible")
+      debug_assert(t.find("linear.app") is Some(_), "\{tone}: space-name-only rule visible")
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "\{tone} ATC settings contrast faults: \{cf.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-atc-" + tone)
+
+      // Toggle rule off.
+      calls.clear()
+      t.click(view::Role::Switch, label="Rule github.com/AFK-surf")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("toggleAtcRule:{\"id\":\"arc-atc-1\",\"enabled\":false}"),
+        "\{tone}: toggle must emit toggleAtcRule, got: \{calls.join(", ")}",
+      )
+
+      // Delete rule.
+      calls.clear()
+      t.click(view::Role::Button, label="Delete rule github.com/AFK-surf")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("deleteAtcRule:{\"id\":\"arc-atc-1\"}"),
+        "\{tone}: delete must emit deleteAtcRule, got: \{calls.join(", ")}",
+      )
+
+      // Add a new rule (cycle match type to domain, cycle space to Personal, submit).
+      calls.clear()
+      t.act(view::Role::TextField, view::Action::SetText("linear.app"), label="Air Traffic Control pattern")
+      t.click(view::Role::Button, label="Match type")
+      t.click(view::Role::Button, label="Target Space")
+      t.click(view::Role::Button, label="Add Rule")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("upsertAtcRule:{\"pattern\":\"linear.app\",\"matchType\":\"domain\",\"targetSpaceId\":\"sp-personal\",\"enabled\":true}"),
+        "\{tone}: add must emit upsertAtcRule, got: \{calls.join(", ")}",
+      )
+      t.dispose()
+    }
+  })
+}
