@@ -602,6 +602,17 @@ void TestHelperPathsAndTimeouts() {
         "non-sync subcommands are not skipped on empty scopes");
 }
 
+void TestHex8Boundaries() {
+  Check(zan::sync_policy_detail::Hex8(0u) == "00000000",
+        "Hex8(0) formats 8 leading zeros");
+  Check(zan::sync_policy_detail::Hex8(0xFFFFFFFFu) == "ffffffff",
+        "Hex8(UINT32_MAX) formats all f nibbles");
+  Check(zan::sync_policy_detail::Hex8(0x01234567u) == "01234567",
+        "Hex8 formats low hex digits in order");
+  Check(zan::sync_policy_detail::Hex8(0x89ABCDEFu) == "89abcdef",
+        "Hex8 formats high lowercase hex digits in order");
+}
+
 }  // namespace
 
 int main() {
@@ -613,6 +624,7 @@ int main() {
   TestStatusJsonParsing();
   TestInboxOtherDevicesParsing();
   TestHelperPathsAndTimeouts();
+  TestHex8Boundaries();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }

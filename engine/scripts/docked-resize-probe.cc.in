@@ -43,6 +43,7 @@ template<class T> class AutoReset {
 };
 }
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 namespace zan { inline bool IsShellEnabled() { return true; } constexpr int kZanShellViewId=1; }
 namespace ui {
 enum class EventType { kGestureTapDown, kGestureScrollBegin, kGestureScrollUpdate, kGestureEnd };
@@ -91,6 +92,10 @@ struct VerticalTabStripRegionView {
   Child child;
   bool is_expanded_on_hover_ = false;
   bool is_expanded_on_hover() const { return is_expanded_on_hover_; }
+  bool rail_in_place_active_ = false;
+  bool right_side_active_ = false;
+  bool IsZanRailInPlaceActive() const { return rail_in_place_active_; }
+  bool IsZanRightSideActive() const { return right_side_active_; }
   int uncollapsed_width() const { return target_collapse_state_.uncollapsed_width; }
   zan::ZanShellView shell;
   zan::ZanShellView* GetViewByID(int) { return &shell; }
