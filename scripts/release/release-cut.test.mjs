@@ -884,7 +884,13 @@ describe("release-cut cut-hosts", () => {
             return "";
           }
           if (args[0] === "variable" && args[1] === "get") return store.has(args[2]) ? `${store.get(args[2])}\n` : "";
+          if (args[0] === "variable" && args[1] === "set") {
+            const bodyIdx = args.indexOf("--body");
+            store.set(args[2], bodyIdx >= 0 ? args[bodyIdx + 1] : "");
+            return "";
+          }
           if (args[0] === "variable" && args[1] === "delete") { store.delete(args[2]); return ""; }
+          if (args[0] === "api" && args[1].includes("git/ref/heads/main")) return JSON.stringify({ object: { sha: fx.headSha } });
           if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) return encodeContentsManifest({ appVersion: "0.5.14" });
           if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) return JSON.stringify({ workflow_runs: [] });
           if (args[1] === "graphql") return graphqlPrsResponse([]);
@@ -1887,50 +1893,120 @@ describe("release-cut prepare, --gn-profile, --defer-host, and origin/main drift
 
     // 2. --dispatch-dry-run: remote version mismatch / active release.yml run preserve freeze; matching freeze (including '; allow=...') cleared, other version preserved; double-fail surfaces lockReleaseError
     const fx = sharedFx.none;
-    const makePrepRun = ({ remoteVer = "0.5.14", activeRun = false, freezeVal = "Cutting Zan 0.5.14 hosts", pages = [[]], failRuns = new Set(), failLockDel = false, failDispatch = false, ghCalls = [] } = {}) => (cmd, args, opts) => {
-      if (cmd === process.execPath) return execFileSync(cmd, args, { encoding: "utf8", ...opts });
-      ghCalls.push(args);
-      if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) return encodeContentsManifest({ appVersion: remoteVer });
-      if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) {
-        return JSON.stringify({ workflow_runs: activeRun && args[1].includes("status=in_progress") ? [{ id: 50666, status: "in_progress", event: "workflow_dispatch", display_title: "Release Zan" }] : [] });
-      }
-      if (args[0] === "variable" && args[1] === "get") return `${freezeVal}\n`;
-      if (args[0] === "variable" && args[1] === "delete" && args[2] === "ZAN_RELEASE_CUT_LOCK" && failLockDel) throw new Error("lock delete 500");
-      if (args[0] === "workflow" && args[1] === "run" && failDispatch) throw new Error("dispatch 502");
-      if (args[0] === "api" && args[1] === "graphql") {
-        const cArg = args.find((a) => a.startsWith("cursor=")), idx = cArg ? Number(cArg.slice("cursor=p".length)) : 0;
-        const hasNext = idx + 1 < pages.length;
-        return JSON.stringify({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: hasNext, endCursor: hasNext ? `p${idx + 1}` : null }, nodes: pages[idx] || [] } } } });
-      }
-      if (args[0] === "run" && args[1] === "rerun") { if (failRuns.has(Number(args[2]))) throw new Error(`HTTP 500 rerunning ${args[2]}`); return ""; }
-      return "";
+    const candidateSha = "a".repeat(40);
+    const makePrepRun = ({ remoteVer = "0.5.14", remoteSha = candidateSha, activeRun = false, freezeVal = "Cutting Zan 0.5.14 hosts", publishLockVal = "", publishLockPostConflict = null, pages = [[]], failRuns = new Set(), failLockDel = false, failDispatch = false, ghCalls = [] } = {}) => {
+      let currentPublishLock = publishLockVal;
+      return (cmd, args, opts) => {
+        if (cmd === process.execPath) return execFileSync(cmd, args, { encoding: "utf8", ...opts });
+        ghCalls.push(args);
+        if (args[0] === "api" && args[1].includes("git/ref/heads/main")) return JSON.stringify({ object: { sha: remoteSha } });
+        if (args[0] === "api" && args[1].includes("contents/engine-manifest.json")) return encodeContentsManifest({ appVersion: remoteVer });
+        if (args[0] === "api" && args[1].includes("/workflows/release.yml/runs?status=")) {
+          return JSON.stringify({ workflow_runs: activeRun && args[1].includes("status=in_progress") ? [{ id: 50666, status: "in_progress", event: "workflow_dispatch", display_title: "Release Zan" }] : [] });
+        }
+        if (args[0] === "api" && args.includes("POST") && args.some((a) => a.includes("/actions/variables"))) {
+          const name = (args.find((a) => a.startsWith("name=")) || "").slice(5);
+          const val = (args.find((a) => a.startsWith("value=")) || "").slice(6);
+          if (name === "ZAN_RELEASE_PUBLISH_LOCK") {
+            if (publishLockPostConflict !== null) {
+              currentPublishLock = publishLockPostConflict;
+              throw Object.assign(new Error("HTTP 409: Already exists"), { stderr: "Already exists" });
+            }
+            currentPublishLock = val;
+          }
+          return "";
+        }
+        if (args[0] === "variable" && args[1] === "get" && args[2] === "ZAN_RELEASE_PUBLISH_LOCK") return currentPublishLock ? `${currentPublishLock}\n` : "";
+        if (args[0] === "variable" && args[1] === "set" && args[2] === "ZAN_RELEASE_PUBLISH_LOCK") {
+          const bodyIdx = args.indexOf("--body");
+          currentPublishLock = bodyIdx >= 0 ? args[bodyIdx + 1] : "";
+          return "";
+        }
+        if (args[0] === "variable" && args[1] === "get") return `${freezeVal}\n`;
+        if (args[0] === "variable" && args[1] === "delete" && args[2] === "ZAN_RELEASE_CUT_LOCK" && failLockDel) throw new Error("lock delete 500");
+        if (args[0] === "workflow" && args[1] === "run" && failDispatch) throw new Error("dispatch 502");
+        if (args[0] === "api" && args[1] === "graphql") {
+          const cArg = args.find((a) => a.startsWith("cursor=")), idx = cArg ? Number(cArg.slice("cursor=p".length)) : 0;
+          const hasNext = idx + 1 < pages.length;
+          return JSON.stringify({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: hasNext, endCursor: hasNext ? `p${idx + 1}` : null }, nodes: pages[idx] || [] } } } });
+        }
+        if (args[0] === "run" && args[1] === "rerun") { if (failRuns.has(Number(args[2]))) throw new Error(`HTTP 500 rerunning ${args[2]}`); return ""; }
+        return "";
+      };
     };
 
     const callsMis = [];
     await assert.rejects(() => runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: makePrepRun({ remoteVer: "0.5.13", ghCalls: callsMis }) }), /expected "0\.5\.14"/);
-    assert.equal(callsMis.some((a) => a[0] === "variable" && a[1] === "delete"), false);
+    assert.equal(callsMis.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"), false);
+    assert.equal(callsMis.some((a) => a.some((x) => x.includes("ZAN_RELEASE_PUBLISH_LOCK"))), false);
     const callsAct = [];
     await assert.rejects(() => runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: makePrepRun({ activeRun: true, ghCalls: callsAct }) }), /active release\.yml run\(s\).*#50666/);
-    assert.equal(callsAct.some((a) => a[0] === "variable" && a[1] === "delete"), false);
+    assert.equal(callsAct.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"), false);
+    assert.equal(callsAct.some((a) => a.some((x) => x.includes("ZAN_RELEASE_PUBLISH_LOCK"))), false);
 
-    // Preserves other version freeze; clears own freeze (plain and '; allow=...') and forwards --allow-channel-mismatch
+    // Preserves other version freeze; clears own freeze (plain and '; allow=...') AFTER arming ZAN_RELEASE_PUBLISH_LOCK and forwards --allow-channel-mismatch
     for (const otherFreeze of ["Cutting Zan 0.5.15 hosts", "Cutting Zan 0.5.13 hosts; allow=1406"]) {
       const c = [];
       const r = await runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: makePrepRun({ freezeVal: otherFreeze, ghCalls: c }) });
       assert.equal(r.freezeCleared, false); assert.equal(r.freezePreserved, otherFreeze);
+      assert.equal(r.publishLock, `v0.5.14@${candidateSha}`); assert.equal(r.publishLockSet, true);
       assert.equal(c.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"), false);
     }
     for (const ownFreeze of ["Cutting Zan 0.5.14 hosts", "Cutting Zan 0.5.14 hosts; allow=1406"]) {
       const c = [];
       const r = await runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true, allowChannelMismatch: "Dash outage" }, { run: makePrepRun({ freezeVal: ownFreeze, ghCalls: c }) });
       assert.equal(r.freezeCleared, true); assert.equal(r.freezePreserved, null); assert.equal(r.dryRunDispatched, true);
-      assert.ok(c.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"));
-      assert.deepEqual(c.find((a) => a[0] === "workflow" && a[1] === "run"), ["workflow", "run", "release.yml", "--ref", "main", "-f", "publish_release=false", "-f", "require_win_signing=true", "-f", "allow_channel_mismatch=Dash outage"]);
+      assert.equal(r.publishLock, `v0.5.14@${candidateSha}`); assert.equal(r.publishLockSet, true);
+      const cutLockIdx = c.findIndex((a) => a[0] === "api" && a.includes("POST") && a.includes("name=ZAN_RELEASE_CUT_LOCK"));
+      const refIdx = c.findIndex((a) => a[0] === "api" && a[1].includes("git/ref/heads/main"));
+      const setPublishLockIdx = c.findIndex((a) => a[0] === "api" && a.includes("POST") && a.includes("name=ZAN_RELEASE_PUBLISH_LOCK") && a.includes(`value=v0.5.14@${candidateSha}`));
+      const delFreezeIdx = c.findIndex((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE");
+      assert.ok(cutLockIdx >= 0 && refIdx > cutLockIdx, `expected main SHA lookup (${refIdx}) inside ZAN_RELEASE_CUT_LOCK (${cutLockIdx})`);
+      assert.ok(setPublishLockIdx > refIdx, "expected ZAN_RELEASE_PUBLISH_LOCK creation after main SHA lookup");
+      assert.ok(delFreezeIdx > setPublishLockIdx, `expected ZAN_RELEASE_PUBLISH_LOCK (${setPublishLockIdx}) to be set BEFORE deleting ZAN_ENGINE_FREEZE (${delFreezeIdx})`);
+      assert.deepEqual(c.find((a) => a[0] === "workflow" && a[1] === "run"), ["workflow", "run", "release.yml", "--ref", "main", "-f", "publish_release=false", "-f", "require_win_signing=true", "-f", `expected_sha=${candidateSha}`, "-f", "allow_channel_mismatch=Dash outage"]);
+    }
+
+    // Fail-closed when ZAN_RELEASE_PUBLISH_LOCK is held by another version or malformed (never overwrites, never clears ZAN_ENGINE_FREEZE, both live and --dry-run)
+    for (const badLock of [`v0.5.13@${"b".repeat(40)}`, `v0.5.15@${"b".repeat(40)}`, "not-a-valid-lock"]) {
+      for (const isDry of [false, true]) {
+        const c = [];
+        await assert.rejects(
+          () => runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true, dryRun: isDry }, { run: makePrepRun({ publishLockVal: badLock, ghCalls: c }) }),
+          /ZAN_RELEASE_PUBLISH_LOCK/,
+        );
+        assert.equal(c.some((a) => a[0] === "api" && a.includes("POST") && a.includes("name=ZAN_RELEASE_PUBLISH_LOCK")), false);
+        assert.equal(c.some((a) => a[0] === "variable" && a[1] === "set" && a[2] === "ZAN_RELEASE_PUBLISH_LOCK"), false);
+        assert.equal(c.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"), false);
+        assert.equal(c.some((a) => a[0] === "workflow" && a[1] === "run"), false);
+      }
+    }
+
+    // Same-version publish lock: idempotent when identical SHA, updated via `gh variable set` when advancing SHA, and fail-closed on cross-version 409 race
+    {
+      const cSame = [];
+      const rSame = await runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: makePrepRun({ publishLockVal: `v0.5.14@${candidateSha}`, ghCalls: cSame }) });
+      assert.equal(rSame.publishLock, `v0.5.14@${candidateSha}`); assert.equal(rSame.publishLockSet, false);
+      assert.equal(cSame.some((a) => a[0] === "variable" && a[1] === "set" && a[2] === "ZAN_RELEASE_PUBLISH_LOCK"), false);
+
+      const cAdv = [];
+      const rAdv = await runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: makePrepRun({ publishLockVal: `v0.5.14@${"b".repeat(40)}`, ghCalls: cAdv }) });
+      assert.equal(rAdv.publishLock, `v0.5.14@${candidateSha}`); assert.equal(rAdv.publishLockSet, true);
+      const setIdx = cAdv.findIndex((a) => a[0] === "variable" && a[1] === "set" && a[2] === "ZAN_RELEASE_PUBLISH_LOCK" && a[4] === `v0.5.14@${candidateSha}`);
+      const delIdx = cAdv.findIndex((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE");
+      assert.ok(setIdx >= 0 && delIdx > setIdx);
+
+      const cRace = [];
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: makePrepRun({ publishLockPostConflict: `v0.5.15@${"c".repeat(40)}`, ghCalls: cRace }) }),
+        /ZAN_RELEASE_PUBLISH_LOCK is already held for v0\.5\.15/,
+      );
+      assert.equal(cRace.some((a) => a[0] === "variable" && a[1] === "delete" && a[2] === "ZAN_ENGINE_FREEZE"), false);
     }
     let dblErr;
     try { await runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true }, { run: makePrepRun({ failLockDel: true, failDispatch: true }) }); } catch (e) { dblErr = e; }
     assert.equal(dblErr.lockReleaseError, "lock delete 500");
-    assert.match(dblErr.message, /dispatch 502.*lock delete 500/);
+    assert.match(dblErr.message, new RegExp(`dispatch 502.*ZAN_RELEASE_PUBLISH_LOCK=v0\\.5\\.14@${candidateSha}.*freezeCleared=true.*lock delete 500.*gh run list.*gh variable delete ZAN_RELEASE_PUBLISH_LOCK`));
 
     // 3. Auto-rerun failed PR Red-Lines (selection, dedup, partial failure continues, --dry-run 0 writes, --no-rerun-blocked, 0-failure)
     const mkPr = (number, oid, suites, { commitOid = oid, isDraft = false } = {}) => ({
@@ -1958,7 +2034,8 @@ describe("release-cut prepare, --gn-profile, --defer-host, and origin/main drift
 
     const callsDry = [], logsDry = [];
     await main(["prepare", "--repo", fx.repo, "--version", "0.5.14", "--dispatch-dry-run", "--dry-run"], { run: makePrepRun({ pages: [p1, p2], freezeVal: "Cutting Zan 0.5.14 hosts; allow=1406", ghCalls: callsDry }), log: (s) => logsDry.push(s) });
-    assert.equal(callsDry.some((a) => ["rerun", "delete", "run"].includes(a[1])), false);
+    assert.equal(callsDry.some((a) => ["rerun", "delete", "run", "set"].includes(a[1]) || a.includes("POST")), false);
+    assert.match(logsDry.join("\n"), new RegExp(`would set ZAN_RELEASE_PUBLISH_LOCK=v0\\.5\\.14@${candidateSha}`));
     assert.match(logsDry.join("\n"), /would rerun 2/);
 
     const callsSkip = [];

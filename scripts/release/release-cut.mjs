@@ -371,11 +371,14 @@ function validateChannelMismatchReason(raw) {
   return clean;
 }
 
-function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", allowChannelMismatch = "", rolloutPercent = 100 }) {
+function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", expectedSha = "", allowChannelMismatch = "", rolloutPercent = 100 }) {
   const reason = validateChannelMismatchReason(allowChannelMismatch);
   const args = ["workflow", "run", RELEASE_WORKFLOW, "--ref", "main", "-f", `publish_release=${publishRelease ? "true" : "false"}`];
   if (publishRelease) args.push("-f", `reuse_run_id=${reuseRunId}`);
-  else args.push("-f", "require_win_signing=true");
+  else {
+    args.push("-f", "require_win_signing=true");
+    if (expectedSha) args.push("-f", `expected_sha=${expectedSha}`);
+  }
   if (reason) args.push("-f", `allow_channel_mismatch=${reason}`);
   if (publishRelease && rolloutPercent !== 100) args.push("-f", `rollout_percent=${rolloutPercent}`);
   return args;
@@ -538,13 +541,45 @@ async function verifyLocalFileIntegrity(localPath, expectedSize, expectedSha256)
   }
 }
 
-function readCurrentFreeze(repo, run, env) {
+function readRepoVariable(repo, name, run, env) {
   try {
-    return String(run("gh", ["variable", "get", "ZAN_ENGINE_FREEZE"], { cwd: repo, env }) || "").trim();
+    return String(run("gh", ["variable", "get", name], { cwd: repo, env }) || "").trim();
   } catch (err) {
     if (/not found|404/i.test(`${err.stderr || ""}\n${err.message || ""}`)) return "";
     throw err;
   }
+}
+
+function readCurrentFreeze(repo, run, env) {
+  return readRepoVariable(repo, "ZAN_ENGINE_FREEZE", run, env);
+}
+
+const PUBLISH_LOCK_RE = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?@([0-9a-f]{40})$/;
+
+function parsePublishLockSpec(rawValue) {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed || trimmed.includes("\n")) return null;
+  const m = PUBLISH_LOCK_RE.exec(trimmed);
+  if (!m) return null;
+  const version = `${m[1]}.${m[2]}.${m[3]}${m[4] || ""}`;
+  return { raw: trimmed, version, sha: m[5] };
+}
+
+function assertPublishLockCompatible(existingRaw, targetVersion) {
+  const trimmed = String(existingRaw || "").trim();
+  if (!trimmed) return null;
+  const parsed = parsePublishLockSpec(trimmed);
+  if (!parsed) {
+    throw new Error(
+      `Refusing --dispatch-dry-run: ZAN_RELEASE_PUBLISH_LOCK has malformed value "${trimmed}" (cannot overwrite for Zan ${targetVersion}; ZAN_ENGINE_FREEZE preserved)`,
+    );
+  }
+  if (parsed.version !== targetVersion) {
+    throw new Error(
+      `Refusing --dispatch-dry-run: ZAN_RELEASE_PUBLISH_LOCK is already held for v${parsed.version} ("${parsed.raw}"); cannot overwrite for Zan ${targetVersion} (ZAN_ENGINE_FREEZE preserved)`,
+    );
+  }
+  return parsed;
 }
 
 function createRepoVariable(repoSlug, name, value, run, repo, env) {
@@ -937,6 +972,17 @@ async function auditZeroGcpResources(project, runAsync, env, keptDisks = []) {
     remaining,
     clean: remaining.instances.length === 0 && remaining.disks.length === 0 && remaining.routers.length === 0,
   };
+}
+
+function fetchRemoteBranchSha(repoSlug, branch, run, repo, env) {
+  const payload = JSON.parse(
+    run("gh", ["api", `repos/${repoSlug}/git/ref/heads/${encodeURIComponent(branch)}`], { cwd: repo, env }),
+  );
+  const sha = String(payload?.object?.sha || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(sha)) {
+    throw new Error(`Unable to resolve 40-char commit SHA for ${repoSlug}@${branch} (got ${JSON.stringify(payload?.object?.sha)})`);
+  }
+  return sha;
 }
 
 function fetchRemoteManifest(repoSlug, ref, run, repo, env) {
@@ -2417,18 +2463,15 @@ export async function runPrepare(opts, deps = {}) {
 
   let freezeCleared = false;
   let freezePreserved = null;
+  let publishLock = null;
+  let publishLockSet = false;
+  let publishLockPlanned = null;
   let lockReleaseError = null;
   let dryRunDispatched = false;
   let rerunBlocked = null;
 
   if (opts.dispatchDryRun) {
     const repoSlug = opts.githubRepo || detectGitHubRepoSlug(repo, env) || "AFK-surf/zan";
-    const remoteManifest = fetchRemoteManifest(repoSlug, "main", run, repo, env);
-    if (remoteManifest?.appVersion !== version) {
-      throw new Error(
-        `Refusing --dispatch-dry-run: remote ${repoSlug}@main engine-manifest.json appVersion is "${remoteManifest?.appVersion}", expected "${version}" (merge release PR first; ZAN_ENGINE_FREEZE preserved)`,
-      );
-    }
 
     const activeById = new Map();
     for (const st of ACTIVE_RUN_STATUSES) {
@@ -2446,6 +2489,18 @@ export async function runPrepare(opts, deps = {}) {
     }
 
     if (opts.dryRun) {
+      const candidateSha = fetchRemoteBranchSha(repoSlug, "main", run, repo, env);
+      const remoteManifest = fetchRemoteManifest(repoSlug, candidateSha, run, repo, env);
+      if (remoteManifest?.appVersion !== version) {
+        throw new Error(
+          `Refusing --dispatch-dry-run: remote ${repoSlug}@main engine-manifest.json appVersion is "${remoteManifest?.appVersion}", expected "${version}" (merge release PR first; ZAN_ENGINE_FREEZE preserved)`,
+        );
+      }
+      const publishLockValue = `v${version}@${candidateSha}`;
+      const existingPublishLock = readRepoVariable(repo, "ZAN_RELEASE_PUBLISH_LOCK", run, env);
+      assertPublishLockCompatible(existingPublishLock, version);
+      publishLockPlanned = publishLockValue;
+
       if (opts.noRerunBlocked) {
         rerunBlocked = {
           skipped: true, reason: "disabled by --no-rerun-blocked", dryRun: true,
@@ -2470,7 +2525,43 @@ export async function runPrepare(opts, deps = {}) {
         }
       }
     } else {
+      let candidateSha = "";
       ({ lockReleaseError } = await withReleaseCutLock(repo, repoSlug, run, env, `prepare:${version}:${process.pid}`, () => {
+        candidateSha = fetchRemoteBranchSha(repoSlug, "main", run, repo, env);
+        const remoteManifest = fetchRemoteManifest(repoSlug, candidateSha, run, repo, env);
+        if (remoteManifest?.appVersion !== version) {
+          throw new Error(
+            `Refusing --dispatch-dry-run: remote ${repoSlug}@main engine-manifest.json appVersion is "${remoteManifest?.appVersion}", expected "${version}" (merge release PR first; ZAN_ENGINE_FREEZE preserved)`,
+          );
+        }
+        const publishLockValue = `v${version}@${candidateSha}`;
+        const existingPublishLock = readRepoVariable(repo, "ZAN_RELEASE_PUBLISH_LOCK", run, env);
+        assertPublishLockCompatible(existingPublishLock, version);
+        if (existingPublishLock === publishLockValue) {
+          publishLock = publishLockValue;
+          publishLockSet = false;
+        } else if (!existingPublishLock) {
+          try {
+            createRepoVariable(repoSlug, "ZAN_RELEASE_PUBLISH_LOCK", publishLockValue, run, repo, env);
+          } catch (err) {
+            if (/409|already exists/i.test(`${err.stderr || ""}\n${err.message || ""}`)) {
+              const raced = readRepoVariable(repo, "ZAN_RELEASE_PUBLISH_LOCK", run, env);
+              assertPublishLockCompatible(raced, version);
+              if (raced !== publishLockValue) {
+                run("gh", ["variable", "set", "ZAN_RELEASE_PUBLISH_LOCK", "--body", publishLockValue], { cwd: repo, env });
+              }
+            } else {
+              throw err;
+            }
+          }
+          publishLock = publishLockValue;
+          publishLockSet = true;
+        } else {
+          run("gh", ["variable", "set", "ZAN_RELEASE_PUBLISH_LOCK", "--body", publishLockValue], { cwd: repo, env });
+          publishLock = publishLockValue;
+          publishLockSet = true;
+        }
+
         const currentFreeze = readCurrentFreeze(repo, run, env);
         if (isVersionCutFreeze(currentFreeze, version)) {
           run("gh", ["variable", "delete", "ZAN_ENGINE_FREEZE"], { cwd: repo, env });
@@ -2500,12 +2591,21 @@ export async function runPrepare(opts, deps = {}) {
         }
       }
       try {
-        run("gh", buildReleaseDispatchArgs({ publishRelease: false, allowChannelMismatch }), { cwd: repo, env });
+        run("gh", buildReleaseDispatchArgs({ publishRelease: false, expectedSha: candidateSha, allowChannelMismatch }), { cwd: repo, env });
       } catch (dispatchErr) {
+        const stateParts = [
+          `ZAN_RELEASE_PUBLISH_LOCK=${publishLock || "(unset)"}`,
+          `freezeCleared=${freezeCleared}`,
+        ];
         if (lockReleaseError) {
           dispatchErr.lockReleaseError = lockReleaseError;
-          dispatchErr.message = `${dispatchErr.message} (WARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${lockReleaseError})`;
+          stateParts.push(`WARNING: failed to release ZAN_RELEASE_CUT_LOCK: ${lockReleaseError}`);
         }
+        const recovery =
+          `Recovery: check \`gh run list -R ${repoSlug} --workflow ${RELEASE_WORKFLOW} --limit 5\` first; ` +
+          `if no dry-run was created, re-run \`node scripts/release/release-cut.mjs prepare --version ${version} --dispatch-dry-run\` ` +
+          `or clear manually with \`gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${repoSlug}\`.`;
+        dispatchErr.message = `${dispatchErr.message} (${stateParts.join(", ")}. ${recovery})`;
         throw dispatchErr;
       }
       dryRunDispatched = true;
@@ -2518,7 +2618,9 @@ export async function runPrepare(opts, deps = {}) {
     ...(deferredHosts.length > 0 ? { deferredHosts } : {}),
     ...(profileDowngrades.length > 0 ? { profileDowngrades } : {}),
     changelogVerified: true, siteChangelogVerified: true,
-    freezeCleared, freezePreserved, lockReleaseError, dryRunDispatched, allowChannelMismatch: allowChannelMismatch || null,
+    freezeCleared, freezePreserved, publishLock, publishLockSet,
+    ...(publishLockPlanned ? { publishLockPlanned } : {}),
+    lockReleaseError, dryRunDispatched, allowChannelMismatch: allowChannelMismatch || null,
     ...(rerunBlocked ? { rerunBlocked } : {}),
   };
 }
@@ -2825,6 +2927,9 @@ function formatHuman(result) {
     notes.push(
       `NOTE: CHANGELOG 必须用 \`node scripts/release/check-changelog-drift.mjs --emit-post-cut\` 列出该平台（${result.deferredHosts.map((d) => d.platform).join(", ")}）未编入的引擎提交`,
     );
+  }
+  if (result.command === "prepare" && result.publishLockPlanned) {
+    notes.push(`Publish window lock (dry-run): would set ZAN_RELEASE_PUBLISH_LOCK=${result.publishLockPlanned}`);
   }
   if (result.command === "prepare" && result.rerunBlocked) {
     const rb = result.rerunBlocked;

@@ -34,6 +34,10 @@ on:
         description: "Allow releasing a Chromium milestone ahead of Chromium Dash Stable or as a Dash outage emergency override under --strict-network (single-line reason; must be re-supplied when publishing with reuse_run_id)"
         type: string
         default: ""
+      expected_sha:
+        description: "Optional 40-char lowercase commit SHA that a non-reuse workflow_dispatch must run on (prevents main drift between arming ZAN_RELEASE_PUBLISH_LOCK and dispatch)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -74,7 +78,9 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
           INPUT_REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          INPUT_EXPECTED_SHA: ${{ inputs.expected_sha }}
           INPUT_ROLLOUT_PERCENT: ${{ inputs.rollout_percent || '100' }}
+          CURRENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           # Refused here, before anything is built, signed, uploaded or tagged: publish-r2-release.mjs applies the same
@@ -94,6 +100,16 @@ jobs:
               exit 1
             fi
             REUSE_ID="${INPUT_REUSE_RUN_ID}"
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_EXPECTED_SHA}" && -z "${REUSE_ID}" ]]; then
+            if [[ ! "${INPUT_EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: invalid expected_sha '${INPUT_EXPECTED_SHA}' (expected 40-char lowercase hex commit SHA)" >&2
+              exit 1
+            fi
+            if [[ "${CURRENT_SHA}" != "${INPUT_EXPECTED_SHA}" ]]; then
+              echo "ERROR: workflow ran on commit ${CURRENT_SHA}, expected_sha is ${INPUT_EXPECTED_SHA} (main advanced after arming ZAN_RELEASE_PUBLISH_LOCK; re-run release-cut.mjs prepare --dispatch-dry-run to advance the lock and retry)" >&2
+              exit 1
+            fi
           fi
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
             RAW="${GITHUB_REF_NAME}"
@@ -1181,6 +1197,78 @@ jobs:
             --engine-manifest "${MANIFEST_PATH}" \
             --rollout-percent "${ROLLOUT_PERCENT}" \
             --summary-file "${RUNNER_TEMP}/r2-publish-summary.json"
+
+      # GITHUB_TOKEN cannot delete Actions repository variables (GitHub returns HTTP 403 even with actions: write).
+      # When secrets.ZAN_VARIABLES_TOKEN (fine-grained PAT with repository Variables: Read and write) is configured,
+      # serialize with release-cut.mjs via ZAN_RELEASE_CUT_LOCK and clear ZAN_RELEASE_PUBLISH_LOCK if and only if
+      # it still matches this published v<ver>@<sha>. Otherwise degrade safely with a warning and manual clear command
+      # instead of failing a completed release.
+      - name: Clear ZAN_RELEASE_PUBLISH_LOCK after publish
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          VARIABLES_TOKEN: ${{ secrets.ZAN_VARIABLES_TOKEN }}
+          CURRENT_LOCK_SNAPSHOT: ${{ vars.ZAN_RELEASE_PUBLISH_LOCK }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+          PUBLISHED_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          EXPECTED_LOCK="v${VER}@${PUBLISHED_SHA}"
+          TRIMMED_SNAPSHOT="${CURRENT_LOCK_SNAPSHOT#"${CURRENT_LOCK_SNAPSHOT%%[![:space:]]*}"}"
+          TRIMMED_SNAPSHOT="${TRIMMED_SNAPSHOT%"${TRIMMED_SNAPSHOT##*[![:space:]]}"}"
+          if [[ -z "${TRIMMED_SNAPSHOT}" ]]; then
+            echo "INFO: ZAN_RELEASE_PUBLISH_LOCK is not set; nothing to clear."
+            exit 0
+          fi
+          if [[ "${TRIMMED_SNAPSHOT}" != "${EXPECTED_LOCK}" ]]; then
+            echo "INFO: ZAN_RELEASE_PUBLISH_LOCK is '${TRIMMED_SNAPSHOT}' (expected '${EXPECTED_LOCK}'); preserving lock."
+            exit 0
+          fi
+          if [[ -z "${VARIABLES_TOKEN}" ]]; then
+            echo "::warning::ZAN_RELEASE_PUBLISH_LOCK matches ${EXPECTED_LOCK}, but secrets.ZAN_VARIABLES_TOKEN is not configured (GITHUB_TOKEN cannot write/delete Actions variables: HTTP 403). Clear manually: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            exit 0
+          fi
+          CUT_LOCK_VALUE="publish-clear:${VER}:${RUN_ID}:${RUN_ATTEMPT}"
+          CUT_LOCK_ACQUIRED=0
+          cleanup_cut_lock() {
+            if [[ "${CUT_LOCK_ACQUIRED}" -eq 1 ]]; then
+              if ! GH_TOKEN="${VARIABLES_TOKEN}" gh variable delete ZAN_RELEASE_CUT_LOCK -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+                echo "::warning::Failed to release ZAN_RELEASE_CUT_LOCK (${CUT_LOCK_VALUE}); delete manually if still present: gh variable delete ZAN_RELEASE_CUT_LOCK -R ${GITHUB_REPOSITORY}"
+              fi
+            fi
+          }
+          trap cleanup_cut_lock EXIT
+          CREATE_OUT=""
+          if ! CREATE_OUT="$(GH_TOKEN="${VARIABLES_TOKEN}" gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/variables" \
+            -f "name=ZAN_RELEASE_CUT_LOCK" \
+            -f "value=${CUT_LOCK_VALUE}" 2>&1)"; then
+            if printf '%s' "${CREATE_OUT}" | grep -Eiq '409|already exists'; then
+              echo "::warning::ZAN_RELEASE_CUT_LOCK is currently held by another release operation; preserving ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK}) and leaving ZAN_RELEASE_CUT_LOCK untouched. Clear manually once idle: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            else
+              echo "::warning::Failed to acquire ZAN_RELEASE_CUT_LOCK (${CREATE_OUT}); preserving ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK}). Clear manually: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            fi
+            exit 0
+          fi
+          CUT_LOCK_ACQUIRED=1
+          LIVE_LOCK=""
+          if ! LIVE_LOCK="$(GH_TOKEN="${VARIABLES_TOKEN}" gh variable get ZAN_RELEASE_PUBLISH_LOCK -R "${GITHUB_REPOSITORY}" 2>/dev/null)"; then
+            echo "::warning::Failed to re-read ZAN_RELEASE_PUBLISH_LOCK with ZAN_VARIABLES_TOKEN; clear manually if still set: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            exit 0
+          fi
+          LIVE_LOCK="${LIVE_LOCK#"${LIVE_LOCK%%[![:space:]]*}"}"
+          LIVE_LOCK="${LIVE_LOCK%"${LIVE_LOCK##*[![:space:]]}"}"
+          if [[ "${LIVE_LOCK}" != "${EXPECTED_LOCK}" ]]; then
+            echo "INFO: ZAN_RELEASE_PUBLISH_LOCK changed to '${LIVE_LOCK}' (expected '${EXPECTED_LOCK}'); preserving lock."
+            exit 0
+          fi
+          if GH_TOKEN="${VARIABLES_TOKEN}" gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R "${GITHUB_REPOSITORY}"; then
+            echo "Cleared ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK})."
+          else
+            echo "::warning::Failed to delete ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK}) with ZAN_VARIABLES_TOKEN; clear manually: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+          fi
 
       - name: Trigger N-1 -> N dual-platform real upgrade drills
         if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
