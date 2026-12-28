@@ -123,6 +123,17 @@ run_merge_window_tests() {
   sha_deps_comment="$(mw_commit "mw-deps-comment" "ui/deps.env" $'# comment only\nPION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n')"
   mw_expect_pass "deps-comment-only" "v0.6.5@${mw_base}" "${sha_deps_comment}"
 
+  # 5a. HEAD-executed reuse validation scripts from release.yml MUST also be blocked in merge-window mode
+  local sha_engine_drift sha_changelog_drift sha_chromium_channel
+  sha_engine_drift="$(mw_commit "mw-engine-drift" "engine/scripts/engine-drift.mjs" $'export const drift = 1;\n')"
+  mw_expect_fail "engine-drift-mjs" "v0.6.5@${mw_base}" "${sha_engine_drift}" "v0.6.5" "${mw_base}" "engine/scripts/engine-drift.mjs"
+
+  sha_changelog_drift="$(mw_commit "mw-changelog-drift" "scripts/release/check-changelog-drift.mjs" $'export const d = 1;\n')"
+  mw_expect_fail "check-changelog-drift-mjs" "v0.6.5@${mw_base}" "${sha_changelog_drift}" "v0.6.5" "${mw_base}" "scripts/release/check-changelog-drift.mjs"
+
+  sha_chromium_channel="$(mw_commit "mw-chromium-channel" "scripts/release/check-chromium-channel.mjs" $'export const c = 1;\n')"
+  mw_expect_fail "check-chromium-channel-mjs" "v0.6.5@${mw_base}" "${sha_chromium_channel}" "v0.6.5" "${mw_base}" "scripts/release/check-chromium-channel.mjs"
+
   # 5b. Fail-closed when awk fails inside extract_env_var (both --check-merge-window and default reuse mode)
   local bad_awk_bin="${WORK}/bad-awk-bin"
   mkdir -p "${bad_awk_bin}"
@@ -574,6 +585,9 @@ test_surface_case fail "engine-zan-drm-webview-api-h" "engine/overlay/chrome/bro
 test_surface_case fail "engine-sync-engine-mjs" "engine/scripts/sync-engine.mjs" $'export const sync = 1;\n'
 test_surface_case fail "engine-build-id-mjs" "engine/scripts/engine-build-id.mjs" $'export const id = 1;\n'
 test_surface_case fail "engine-gen-args-mjs" "engine/scripts/gen-args.mjs" $'export const args = 1;\n'
+test_surface_case fail "engine-drift-mjs" "engine/scripts/engine-drift.mjs" $'export const drift = 1;\n'
+test_surface_case fail "check-changelog-drift" "scripts/release/check-changelog-drift.mjs" $'export const d = 1;\n'
+test_surface_case fail "check-chromium-channel" "scripts/release/check-chromium-channel.mjs" $'export const c = 1;\n'
 test_surface_case fail "updater" "updater/src/main.pion" $'fn main() { 1 }\n'
 test_surface_case fail "ui-packages" "ui/packages/zan_shell/src/main.pion" $'fn main() { 1 }\n'
 test_surface_case fail "ui-native-c" "ui/native/foo.c" $'int foo(void) { return 1; }\n'
@@ -628,8 +642,6 @@ test_surface_case pass "release-cut-test" "scripts/release/release-cut.test.mjs"
 test_surface_case pass "package-win-sfx-test" "scripts/release/package-win-sfx.test.mjs" $'export const t = 1;\n'
 test_surface_case pass "mac-upgrade-drill" "scripts/release/mac_real_upgrade_drill.py" $'# drill\n'
 test_surface_case pass "test-mac-upgrade-drill" "scripts/release/test_mac_real_upgrade_drill.py" $'# test\n'
-test_surface_case pass "check-changelog-drift" "scripts/release/check-changelog-drift.mjs" $'export const d = 1;\n'
-test_surface_case pass "check-chromium-channel" "scripts/release/check-chromium-channel.mjs" $'export const c = 1;\n'
 test_surface_case pass "engine-freeze" "scripts/release/engine-freeze.mjs" $'export const f = 1;\n'
 test_surface_case pass "ui-policy-test-cc" "ui/scripts/foo_policy_test.cc" $'int main() { return 0; }\n'
 test_surface_case pass "ui-real-browser-profiles" "ui/scripts/real_browser/profiles.py" $'# profiles\n'
@@ -811,6 +823,144 @@ for label, payload in negative_cases:
         sys.exit(f"REQ_JOB loop unexpectedly accepted negative case '{label}'")
     if offline_name not in res.stderr:
         sys.exit(f"REQ_JOB loop negative case '{label}' missing job name in stderr: {res.stderr!r}")
+
+# Structured YAML extraction + behavioral tests for release.yml expected_sha guard and Clear ZAN_RELEASE_PUBLISH_LOCK step.
+import yaml
+wf = yaml.safe_load(text)
+on_cfg = wf.get("on") if "on" in wf else wf.get(True)
+wd_inputs = (on_cfg or {}).get("workflow_dispatch", {}).get("inputs", {})
+if "expected_sha" not in wd_inputs or wd_inputs["expected_sha"].get("default") != "":
+    sys.exit(f"release.yml workflow_dispatch.inputs.expected_sha missing or non-empty default: {wd_inputs.get('expected_sha')!r}")
+
+def find_step(job_id, step_name):
+    for s in wf["jobs"][job_id]["steps"]:
+        if isinstance(s, dict) and s.get("name") == step_name:
+            return s
+    sys.exit(f"release.yml job '{job_id}' missing step '{step_name}'")
+
+ver_step = find_step("resolve-version", "Resolve & validate version")
+ver_env = ver_step.get("env") or {}
+if ver_env.get("INPUT_EXPECTED_SHA") != "${{ inputs.expected_sha }}" or ver_env.get("CURRENT_SHA") != "${{ github.sha }}":
+    sys.exit(f"release.yml resolve-version env missing expected_sha/github.sha wiring: {ver_env!r}")
+ver_script = ver_step["run"]
+sha_a = "a" * 40
+sha_b = "b" * 40
+for label, expected_sha, cur_sha, reuse_id, want_rc, want_err in (
+    ("match", sha_a, sha_a, "", 0, ""),
+    ("drift-a-to-b", sha_a, sha_b, "", 1, f"expected_sha is {sha_a}"),
+    ("malformed-sha", "A" * 40, sha_a, "", 1, "invalid expected_sha"),
+    ("empty-manual-compat", "", sha_b, "", 0, ""),
+    ("reuse-ignores-expected-sha", sha_a, sha_b, "99999", 0, ""),
+):
+    with tempfile.TemporaryDirectory() as td:
+        gh_out = os.path.join(td, "gh_out")
+        stub_dir = os.path.join(td, "bin")
+        os.makedirs(stub_dir)
+        with open(os.path.join(td, "engine-manifest.json"), "w") as f:
+            json.dump({"appVersion": "0.6.5"}, f)
+        gh_stub = os.path.join(stub_dir, "gh")
+        with open(gh_stub, "w") as f:
+            f.write(f"#!/bin/sh\necho '{sha_a}'\n")
+        os.chmod(gh_stub, 0o755)
+        chk = subprocess.run(
+            ["bash", "-c", ver_script],
+            cwd=td,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "PATH": stub_dir + os.pathsep + os.environ["PATH"],
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REF_TYPE": "branch",
+                "GITHUB_REF_NAME": "main",
+                "GITHUB_REPOSITORY": "AFK-surf/zan",
+                "GITHUB_OUTPUT": gh_out,
+                "INPUT_VERSION": "0.6.5",
+                "INPUT_PUBLISH": "true" if reuse_id else "false",
+                "INPUT_REUSE_RUN_ID": reuse_id,
+                "INPUT_EXPECTED_SHA": expected_sha,
+                "INPUT_ROLLOUT_PERCENT": "100",
+                "CURRENT_SHA": cur_sha,
+            },
+        )
+        if chk.returncode != want_rc or (want_err and want_err not in chk.stderr):
+            sys.exit(
+                f"release.yml expected_sha case '{label}': rc={chk.returncode} want_rc={want_rc} "
+                f"stderr={chk.stderr!r} stdout={chk.stdout!r}"
+            )
+
+clear_step = find_step("publish-release", "Clear ZAN_RELEASE_PUBLISH_LOCK after publish")
+if clear_step.get("continue-on-error") is not True or clear_step.get("timeout-minutes") != 1:
+    sys.exit("release.yml clear publish lock step must be bounded (timeout-minutes: 1) and non-blocking (continue-on-error: true)")
+clear_env = clear_step.get("env") or {}
+if clear_env.get("PUBLISHED_SHA") != "${{ steps.reuse.outputs.artifact_sha || github.sha }}":
+    sys.exit(f"release.yml clear publish lock step must bind PUBLISHED_SHA to artifact_sha || github.sha: {clear_env!r}")
+if clear_env.get("VARIABLES_TOKEN") != "${{ secrets.ZAN_VARIABLES_TOKEN }}":
+    sys.exit(f"release.yml clear publish lock step must bind VARIABLES_TOKEN to secrets.ZAN_VARIABLES_TOKEN: {clear_env!r}")
+if any("GITHUB_TOKEN" in str(v) or "github.token" in str(v) for v in clear_env.values()):
+    sys.exit("release.yml clear publish lock step must not pass GITHUB_TOKEN to gh variable delete (HTTP 403)")
+clear_lock_script = clear_step["run"]
+pub_sha = "a" * 40
+other_sha = "b" * 40
+cut_post = "api --method POST repos/AFK-surf/zan/actions/variables -f name=ZAN_RELEASE_CUT_LOCK -f value=publish-clear:0.5.24:777:1"
+cut_del = "variable delete ZAN_RELEASE_CUT_LOCK -R AFK-surf/zan"
+pub_get = "variable get ZAN_RELEASE_PUBLISH_LOCK -R AFK-surf/zan"
+pub_del = "variable delete ZAN_RELEASE_PUBLISH_LOCK -R AFK-surf/zan"
+clear_cases = [
+    # (label, snapshot, token, cut_post_rc, cut_post_err, live_lock, del_rc, want_calls, want_out_sub)
+    ("unset", "", "tok", 0, "", "", 0, [], "nothing to clear"),
+    ("mismatch-ver", f"v0.5.25@{pub_sha}", "tok", 0, "", f"v0.5.25@{pub_sha}", 0, [], "preserving lock"),
+    ("mismatch-sha", f"v0.5.24@{other_sha}", "tok", 0, "", f"v0.5.24@{other_sha}", 0, [], "preserving lock"),
+    ("no-token-degrade", f"v0.5.24@{pub_sha}", "", 0, "", "", 0, [], "ZAN_VARIABLES_TOKEN is not configured"),
+    ("cut-lock-409-preserves-both", f"v0.5.24@{pub_sha}", "tok", 1, "gh: Already exists (HTTP 409)", f"v0.5.24@{pub_sha}", 0,
+     [cut_post], "leaving ZAN_RELEASE_CUT_LOCK untouched"),
+    ("exact-match-clears-both", f"  v0.5.24@{pub_sha}  ", "tok", 0, "", f"v0.5.24@{pub_sha}", 0,
+     [cut_post, pub_get, pub_del, cut_del], f"Cleared ZAN_RELEASE_PUBLISH_LOCK (v0.5.24@{pub_sha})"),
+    ("toctou-changed-preserves-pub-releases-cut", f"v0.5.24@{pub_sha}", "tok", 0, "", f"v0.5.25@{other_sha}", 0,
+     [cut_post, pub_get, cut_del], "preserving lock"),
+    ("delete-failed-degrades-and-releases-cut", f"v0.5.24@{pub_sha}", "tok", 0, "", f"v0.5.24@{pub_sha}", 1,
+     [cut_post, pub_get, pub_del, cut_del], "::warning::Failed to delete ZAN_RELEASE_PUBLISH_LOCK"),
+]
+for label, snapshot, token, cut_post_rc, cut_post_err, live_lock, del_rc, want_calls, want_out_sub in clear_cases:
+    with tempfile.TemporaryDirectory() as stub:
+        calls = os.path.join(stub, "calls")
+        gh_stub = os.path.join(stub, "gh")
+        with open(gh_stub, "w") as f:
+            f.write(
+                f"#!/bin/sh\n"
+                f'printf \'%s\\n\' "$*" >> "{calls}"\n'
+                f'if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "POST" ]; then\n'
+                f'  if [ {cut_post_rc} -ne 0 ]; then printf \'%s\\n\' "{cut_post_err}" >&2; fi\n'
+                f'  exit {cut_post_rc}\n'
+                f'fi\n'
+                f'if [ "$1" = "variable" ] && [ "$2" = "get" ]; then printf \'%s\\n\' "{live_lock}"; exit 0; fi\n'
+                f'if [ "$1" = "variable" ] && [ "$2" = "delete" ] && [ "$3" = "ZAN_RELEASE_PUBLISH_LOCK" ]; then exit {del_rc}; fi\n'
+                f'if [ "$1" = "variable" ] && [ "$2" = "delete" ] && [ "$3" = "ZAN_RELEASE_CUT_LOCK" ]; then exit 0; fi\n'
+                f"exit 1\n"
+            )
+        os.chmod(gh_stub, 0o755)
+        chk = subprocess.run(
+            ["bash", "-c", clear_lock_script],
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "PATH": stub + os.pathsep + os.environ["PATH"],
+                "GITHUB_REPOSITORY": "AFK-surf/zan",
+                "VER": "0.5.24",
+                "PUBLISHED_SHA": pub_sha,
+                "CURRENT_LOCK_SNAPSHOT": snapshot,
+                "VARIABLES_TOKEN": token,
+                "RUN_ID": "777",
+                "RUN_ATTEMPT": "1",
+            },
+        )
+        got = open(calls).read().splitlines() if os.path.exists(calls) else []
+        if chk.returncode != 0 or got != want_calls or want_out_sub not in chk.stdout:
+            sys.exit(
+                f"release.yml clear publish lock case '{label}': rc={chk.returncode} got_calls={got!r} "
+                f"want_calls={want_calls!r} stdout={chk.stdout!r} stderr={chk.stderr!r}"
+            )
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
 

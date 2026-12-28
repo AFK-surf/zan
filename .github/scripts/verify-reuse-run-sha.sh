@@ -100,6 +100,9 @@ collect_blocked_release_surface_changes() {
       engine/scripts/sync-engine.mjs|\
       engine/scripts/engine-build-id.mjs|\
       engine/scripts/gen-args.mjs|\
+      engine/scripts/engine-drift.mjs|\
+      scripts/release/check-changelog-drift.mjs|\
+      scripts/release/check-chromium-channel.mjs|\
       scripts/release/publish-r2-release.mjs|\
       scripts/release/r2-state.mjs|\
       scripts/release/r2-s3.mjs|\
