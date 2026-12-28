@@ -73,6 +73,7 @@ pub fn MobileSettings::default() -> MobileSettings {
   MobileSettings::{ open_to: OpenTo::default(), search_engine: SearchEngine::default(), archive_after: ArchiveAfter::default(), sync_feature_enabled: false }
 }
 
+#derive(Eq)
 pub struct MobileTab {
   pub id : String
   pub url : String

@@ -1,0 +1,339 @@
+///| The phone's shell: Spaces at the bottom of one stack, the page (search or reading) over it, settings over either.
+///| No tab bar. On an unfolded landscape device the stack stands in two panes: Spaces left, the page right, there for good.
+
+import "hostapi"
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "nav"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+enum FamilyRoute { Browse; Settings; SearchEngines; Archive; About }
+
+///| What the shell knows beside `MobileAppState`, which owns Spaces and tabs: what search, tray and toast are doing.
+struct FamilyState {
+  app : MobileAppState
+  stack : nav::NavController[FamilyRoute]
+  tray : mobile_ui::TrayHost
+  toasts : mobile_ui::ToastHost
+  searching : signals::Signal[Bool]
+  // (the search in progress opens a new tab, else it sends the open one somewhere)
+  new_tab : signals::Ref[Bool]
+  // (the address put in the field for editing: no suggestions until it is changed)
+  prefill : signals::Ref[String]
+  // (the closing the toast in sight offers to undo, 0 none)
+  undo : signals::Ref[Int]
+  // (a person has just turned the page to its search or back, `turn`: that alone moves)
+  turns : signals::Ref[Bool]
+  // (the page stands beside Spaces, no route of the stack: told once the stack stands so, for it is made in one place at a time)
+  beside : signals::Signal[Bool]
+}
+
+fn FamilyState::new(app : MobileAppState) -> FamilyState {
+  FamilyState::{
+    app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
+    searching: signals::signal(false), new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
+  }
+}
+
+///| The app's Spaces now: read anew each time, for the saved ones come in the place of the first.
+fn FamilyState::store(self : FamilyState) -> mobile_core::MobileSpaceStore {
+  let _ = self.app.rev.get()
+  self.app.space_store.v
+}
+
+fn FamilyState::space(self : FamilyState) -> mobile_core::MobileSpace { self.store().active_space() }
+
+fn FamilyState::tabs_here(self : FamilyState) -> Array[mobile_core::MobileTab] {
+  let store = self.store()
+  store.tabs_in_space(store.active_space_id)
+}
+
+fn FamilyState::tab(self : FamilyState) -> Option[mobile_core::MobileTab] { self.store().tabs.active_tab() }
+
+fn FamilyState::on_search(self : FamilyState) -> Bool { self.searching.get() || self.tab() is None }
+
+///| Does what a person asked, which may turn the page to its search or back: that then takes its way there.
+fn FamilyState::turn(self : FamilyState, does : () -> Unit) -> Unit {
+  self.turns.v = true
+  signals::after_flush(fn() { self.turns.v = false })
+  view::transition(does)
+}
+
+///| Leaves the search under way: its keyboard goes, and an address put there for editing; an unsent draft stays in its field.
+fn FamilyState::search_left(self : FamilyState) -> Unit {
+  let field = self.app.active_search_field()
+  field.let_go()
+  if self.prefill.v != "" { field.set("") }
+  self.prefill.v = ""
+  self.searching.set(false)
+}
+
+fn FamilyState::open_space(self : FamilyState, id : String) -> Unit {
+  self.search_left()
+  let _ = self.app.open_space(id)
+}
+
+fn FamilyState::open(self : FamilyState, url : String, title~ : String = "") -> Unit {
+  let _ = self.app.open_url(url, title~)
+  self.search_done()
+}
+
+fn FamilyState::select(self : FamilyState, id : String) -> Unit {
+  self.turn(fn() { self.app.select_tab(id); self.searching.set(false) })
+}
+
+fn FamilyState::search(self : FamilyState, new_tab~ : Bool) -> Unit {
+  let url = match signals::untracked(fn() { self.tab() }) { Some(t) if !new_tab => t.url; _ => "" }
+  let field = self.app.active_search_field()
+  // (an unsent draft stays; an address put there for editing does not)
+  if url != "" || self.prefill.v != "" {
+    field.set(url)
+    field.pick(0, url.length())
+  }
+  self.new_tab.v = new_tab
+  self.prefill.v = url
+  self.app.set_input_error("")
+  self.turn(fn() { self.searching.set(true); self.app.select_shell_tab(0) })
+}
+
+fn FamilyState::search_done(self : FamilyState) -> Unit {
+  self.app.active_search_field().set("")
+  self.search_left()
+}
+
+fn FamilyState::search_ended(self : FamilyState) -> Unit { self.turn(fn() { self.app.set_input_error(""); self.search_done() }) }
+
+fn FamilyState::submit(self : FamilyState, raw : String) -> Unit { self.turn(fn() { self.send(raw) }) }
+
+fn FamilyState::send(self : FamilyState, raw : String) -> Unit {
+  let words = raw.trim()
+  if words == "" { return }
+  if !self.new_tab.v && signals::untracked(fn() { self.tab() }) is Some(_) {
+    if self.app.submit_input(words) != "" { self.search_done() }
+    return
+  }
+  match mobile_core::resolve_input(words, engine=self.app.manager.v.settings.search_engine) {
+    InvalidUrl(msg) => self.app.set_input_error(msg)
+    target => self.open(target.url(), title=words)
+  }
+}
+
+///| Closes a tab at once. A normal one can be brought back from the toast; an incognito one is gone with its data.
+fn FamilyState::close_tab(self : FamilyState, tab : mobile_core::MobileTab) -> Unit {
+  if !self.app.close_tab(tab.id) || tab.incognito { return }
+  let token = signals::untracked(fn() { self.app.undo_token() })
+  if self.undo.v != 0 { self.toasts.hide() }
+  self.undo.v = token
+  let over = fn() { if self.undo.v == token { self.undo.v = 0 } }
+  // (Undo lasts as long as its toast, however long a finger holds that, and goes with it)
+  self.toasts.show(.Note, fn() { "Tab closed" }, action=(fn() { "Undo" }, fn() { over(); let _ = self.app.undo_close(token) }), on_gone=fn() { over(); self.app.drop_undo(token) })
+}
+
+///| Whether Back has something to do in the page before it leaves it: a search to end, or the page's own history.
+fn FamilyState::back_here(self : FamilyState) -> Bool {
+  match self.tab() {
+    Some(t) => self.searching.get() || t.can_go_back
+    None => self.app.active_search_field().text() != ""
+  }
+}
+
+fn FamilyState::back(self : FamilyState) -> Unit {
+  if signals::untracked(fn() { self.on_search() }) { self.search_ended() } else { self.web_back() }
+}
+
+fn FamilyState::web_back(self : FamilyState) -> Unit {
+  if self.app.manager.v.active_tab() is Some(t) && self.app.browser_for(t.id) is Some(nv) { nv.go_back() }
+}
+
+///| The saved tabs have come: a search begun (`empty`: on the page with no tab yet) goes on over them, and opens its own tab.
+fn FamilyState::loaded(self : FamilyState, empty : Bool) -> Unit {
+  let drafts = empty && self.app.shell_tab.untracked() == 0 && self.app.active_search_field().text() != ""
+  if !drafts && !self.searching.untracked() { return }
+  if self.prefill.v == "" { self.new_tab.v = true }
+  self.searching.set(true)
+}
+
+///| Puts the stack where `shell_tab`, what a person chose, says: 0 the page, 1 Spaces, 2 settings. In two panes the page
+///| is no route but what stands beside Spaces, so nothing goes back from it; what was chosen stays chosen for one column again.
+fn FamilyState::settle(self : FamilyState, split : Bool) -> Unit {
+  let tab = self.app.shell_tab.untracked()
+  let stack = self.stack
+  let routes = signals::untracked(fn() { stack.entries() })
+  let top = routes[routes.length() - 1]
+  let paged = routes.length() > 1 && routes[1].route == FamilyRoute::Browse
+  if tab == 2 {
+    if split && paged {
+      stack.pop_to_root()
+      for i in 2..<routes.length() { stack.push(routes[i].key, routes[i].route) }
+    }
+    if routes.length() == 1 || top.route == FamilyRoute::Browse { stack.push("settings", FamilyRoute::Settings) }
+  } else if split || tab == 1 {
+    stack.pop_to_root()
+  } else if !paged {
+    stack.pop_to_root()
+    stack.push("browse", FamilyRoute::Browse)
+  } else {
+    for _i in 2..<routes.length() { let _ = stack.pop() }
+  }
+  signals::after_flush(fn() { self.beside.set(split) })
+  // (a page restored behind Spaces is opened as it first comes in sight)
+  if split && self.app.manager.v.active_tab() is Some(t) && self.app.find_slot(t.id) is None {
+    self.app.ensure_active_slot()
+    self.app.bump()
+  }
+}
+
+///| A page left by a swipe or by Back is a choice too: `shell_tab` goes where that led. Where `settle` put the stack is none.
+fn FamilyState::left(self : FamilyState, keys : Array[String], split : Bool) -> Unit {
+  let chosen = self.app.shell_tab.untracked()
+  let at = if keys.length() == 1 { if split && chosen != 1 { 0 } else { 1 } } else if keys[keys.length() - 1] == "browse" { 0 } else { 2 }
+  if at != chosen { self.app.select_shell_tab(at) }
+}
+
+fn family_ids[T](items : Array[T], id : (T) -> String) -> Array[String] {
+  let out : Array[String] = []
+  for x in items { out.push(id(x)) }
+  out
+}
+
+fn family_tab_by(tabs : Array[mobile_core::MobileTab], id : String) -> Option[mobile_core::MobileTab] {
+  for t in tabs { if t.id == id { return Some(t) } }
+  None
+}
+
+fn family_space_by(s : FamilyState, id : String) -> Option[mobile_core::MobileSpace] {
+  for x in s.app.space_store.v.spaces { if x.id == id { return Some(x) } }
+  None
+}
+
+///| The least a Space's colour reads (APCA's `Lc`), `lc_text` and enough over it to be 4.5:1 too.
+let family_accent_least : Double = 66.0
+
+///| A Space's colour, dark or light enough to be read as words on a card (its `Cancel`, its caret, its mark).
+fn family_accent(space : mobile_core::MobileSpace, dark : Bool) -> Int64 {
+  let (seed, look) = if dark { (space.palette.dark.accent, mobile_tokens::Theme::dark()) } else { (space.palette.light.accent, mobile_tokens::Theme::light()) }
+  mobile_tokens::ensure_lc(seed, mobile_ui::surface_fill(look, .Well), family_accent_least)
+}
+
+fn family_space_icon(key : String) -> invar_icons::Icon {
+  match key {
+    "briefcase" => invar_icons::briefcase()
+    "palette" => invar_icons::palette()
+    "sparkle" => invar_icons::sparkle()
+    "eye_off" => invar_icons::eye_off()
+    _ => invar_icons::folder()
+  }
+}
+
+///| A page's site as a person knows it: `https://www.example.com/a?b` is `example.com`.
+fn family_host(url : String) -> String {
+  let from = url.index_of("://")
+  let rest = if from >= 0 { url.slice(from + 3, url.length()) } else { url }
+  let mut end = rest.length()
+  for mark in ["/", "?", "#"] {
+    let at = rest.index_of(mark)
+    if at >= 0 && at < end { end = at }
+  }
+  let named = rest.slice(rest.slice(0, end).index_of("@") + 1, end)
+  let host = if named.starts_with("www.") { named.slice(4, named.length()) } else { named }
+  if host == "" { url } else { host }
+}
+
+///| The first letter of a page's site, a capital.
+fn family_letter(url : String) -> String {
+  let host = family_host(url)
+  if host == "" { return "" }
+  let lead = host.code_unit_at(0).to_int()
+  if lead >= 0x61 && lead <= 0x7A { return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(lead - 0x61, lead - 0x60) }
+  host.slice(0, if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 })
+}
+
+///| How the two panes stand, only while the window is wider than tall: an unfolded device held upright keeps one column,
+///| and so does a phone on its side, too low for two. The keyboard takes height off the window, never turns it.
+fn family_panes(v : view::View) -> Option[(Double, Double)] {
+  let h = v.window_h() + v.keyboard_inset()
+  if v.window_w() > h && h >= 480.0 { mobile_ui::stack_panes_here(v) } else { None }
+}
+
+#render_thread
+fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool) -> Unit {
+  let s = FamilyState::new(app)
+  let is_dark = fn() { dark() || app.is_incognito() }
+  mobile_tokens::provide_preset(root, fn() {
+    mobile_tokens::MobilePreset::default().with_cta(.Ink).with_canvas(.OledBlack).with_dark(is_dark()).with_brand(family_accent(s.space(), is_dark()))
+  })
+  root.reacts(is_dark, hostapi::set_dark)
+  let _ = root.fill()
+  let split = root.memo(fn() { family_panes(root) is Some(_) })
+  s.settle(signals::untracked(split))
+  let ready = signals::ref_new(app.state_load_phase.v == StateLoadPhase::Ready)
+  let empty = signals::ref_new(app.manager.v.active_tab_id is None)
+  root.reacts(fn() { (app.active_tab_id(), app.state_load_phase() == StateLoadPhase::Ready) }, fn(at) {
+    let came = at.1 && !ready.v
+    // (a tray about the page goes as another takes its place, but not the word that a move is done, till tabs are numbered anew)
+    if came || signals::untracked(fn() { s.tray.step() }) != Some("done") { s.tray.close() }
+    if came { s.loaded(empty.v) } else { s.searching.set(false) }
+    ready.v = at.1
+    empty.v = at.0 is None
+  }, at_start=false)
+  root.reacts(fn() { (app.shell_tab.get(), split(), app.active_tab_id()) }, fn(at) { s.settle(at.1) }, at_start=false)
+  root.reacts(fn() { family_ids(s.stack.entries(), fn(e) { e.key }) }, fn(keys) { s.left(keys, signals::untracked(split)) }, at_start=false)
+  root.reacts(fn() { app.undo_token() }, fn(token) { if s.undo.v != 0 && s.undo.v != token { s.toasts.hide() } }, at_start=false)
+  let _ = mobile_ui::NavStack(
+    root, nav=s.stack, panes=fn() { family_panes(root) }, root=fn(v) { family_spaces(v, s) }, rest=fn(v) { v.show(fn() { s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) }) },
+    page=fn(v, route) {
+      match route {
+        Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) })
+        Settings => family_settings(v, s)
+        SearchEngines => family_engines(v, s)
+        Archive => family_archive(v, s)
+        About => family_about(v, s)
+      }
+    },
+  )
+  let _ = mobile_ui::ToastOverlay(root, host=s.toasts)
+}
+
+#render_thread
+fn family_text(
+  parent : view::View, text : () -> String, style : mobile_tokens::TextStyle, ink~ : mobile_ui::Ink = mobile_ui::Ink::Primary, tabular~ : Bool = false, centered~ : Bool = false,
+) -> view::View {
+  mobile_ui::Label(parent, text~, style~, ink~, tabular~, centered~, lines=mobile_ui::Lines::One)
+}
+
+///| A row that opens a page, its `›` dark enough to be seen by itself (`mobile_ui::NavRow` draws it 2.5:1).
+#render_thread
+fn family_push_row(parent : view::View, title : String, value~ : () -> String = fn() { "" }, leading~ : mobile_ui::Leading = mobile_ui::Leading::NoLead, on_push~ : () -> Unit) -> Unit {
+  let _ = mobile_ui::Row(parent, title=fn() { title }, leading~, density=.Setting, on_press=on_push, trailing=.Custom(fn(end) {
+    let _ = end.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_8))
+    let _ = family_text(end, value, .Body, ink=.Secondary, tabular=true)
+    let _ = mobile_ui::Accessory(end, kind=.Chevron, ink=mobile_ui::Ink::Secondary)
+  }))
+}
+
+///| A site's mark until its own icon can be fetched safely: its first letter.
+#render_thread
+fn family_site_mark(parent : view::View, url : String, size : Double) -> Unit {
+  let _ = mobile_ui::Surface(parent, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(box) {
+    let _ = box.fixed(size, size).center().hides(view::Live::Is(true))
+    let _ = family_text(box, fn() { family_letter(url) }, .Title3)
+  })
+}
+
+///| How many tabs are open, in a small frame; pressed, it goes to Spaces. Beside a pane that shows them it is not there.
+#render_thread
+fn family_tab_count(parent : view::View, s : FamilyState, kind : mobile_ui::IconButtonKind) -> Unit {
+  parent.show(fn() { !mobile_ui::stack_paned(parent) }, at_once=true, fn(slot) {
+    let _ = mobile_ui::IconButton(slot, label=fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, kind~, on_press=fn() { s.app.select_shell_tab(1) }, figure=fn(disc, size, ink) {
+      let _ = disc.box(fn(frame) {
+        let _ = mobile_ui::chosen_ring(frame.fixed(size, size).center(), radius=mobile_tokens::r_xs, width=2.0, ink~)
+        let _ = mobile_ui::Label(frame, text=fn() { let n = s.tabs_here().length(); if n > 99 { "99" } else { "\{n}" } }, style=.Caption1, weight=mobile_tokens::w_semibold, ink~, tabular=true)
+      })
+    })
+  })
+}

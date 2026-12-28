@@ -1,0 +1,140 @@
+///| Every Space and the tabs of the open one.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "view"
+
+///| How tall a Space's card is.
+let family_space_h : Double = 88.0
+///| The least it is wide: a name such as `Personal` whole.
+let family_space_least : Double = 96.0
+///| How tall the head of a tab's card is, and the whole of it.
+let family_tab_head_h : Double = 36.0
+let family_tab_h : Double = 168.0
+
+///| How wide what holds `v` is laid out.
+fn family_wide(v : view::View) -> Double { match v.laid_size_told() { Some((w, _)) => w; None => v.window_w() } }
+
+///| How wide a Space's card is among `n` in a row `w` wide: three to a phone with the next one showing, all of them where
+///| there is room.
+fn family_space_w(w : Double, n : Int) -> Double {
+  let gap = mobile_tokens::sp_12
+  let share = if w >= 560.0 { (w - 2.0 * mobile_tokens::page_x - gap * (n - 1).to_double()) / n.to_double() } else { (w - mobile_tokens::page_x - 3.0 * gap - mobile_tokens::sp_24) / 3.0 }
+  share.max(family_space_least * mobile_tokens::type_scale())
+}
+
+///| How many tabs stand side by side `w` wide, less for bigger words: one in a narrow pane, where two would cut every title.
+fn family_tab_columns(w : Double) -> Int {
+  let room = w / mobile_tokens::type_scale()
+  if room >= 560.0 { 3 } else if room >= 360.0 { 2 } else { 1 }
+}
+
+#render_thread
+fn family_spaces(v : view::View, s : FamilyState) -> Unit {
+  let page = mobile_ui::screen(v)
+  let _ = mobile_ui::ScrollColumn(page, top=fn(c) { mobile_tokens::safe_top(c) + mobile_tokens::sp_8 }, foot=fn(c) { mobile_tokens::foot_of(c) + mobile_tokens::fab_d + mobile_tokens::sp_24 }, top_edge=true, children=fn(col) {
+    let _ = col.box(fn(head) {
+      let _ = head.row(view::Live::Is(true)).align_items(view::Along::Middle).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(mobile_tokens::bar_h)))
+      .padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::chrome_x, 0.0)))
+      let _ = mobile_ui::Title(head, text=fn() { "Spaces" }, level=1).grow(view::Live::Is(1.0))
+      let _ = mobile_ui::IconButton(head, icon=invar_icons::settings(), label=fn() { "Settings" }, kind=.Quiet, on_press=fn() { s.app.select_shell_tab(2) })
+    })
+    let scroll = view::Scroll::across()
+    let row = mobile_ui::ScrollRow(col, label=fn() { "All Spaces" }, scroll~, children=fn(row) {
+      let _ = row.padding(view::Live::Is((mobile_tokens::page_x, mobile_tokens::sp_12, mobile_tokens::page_x, mobile_tokens::sp_24)))
+      // (each made anew once the saved Spaces have come: a card is of the Space as it was then)
+      row.each(fn() {
+        let saved = s.app.state_load_phase() == StateLoadPhase::Ready
+        let out : Array[(Bool, String)] = []
+        for x in s.store().spaces { out.push((saved, x.id)) }
+        out
+      }, fn(at) { "\{at.0} " + at.1 }, fn(slot, at) {
+        let space = match family_space_by(s, at.untracked().1) { Some(x) => x; None => return }
+        family_space_card(slot, s, space, width=fn() { family_space_w(family_wide(col), s.store().spaces.length()) }, on_press=fn() { s.open_space(space.id) })
+      })
+    })
+    // (Incognito is last, past the edge of a phone: in sight while it is the open one)
+    row.reacts(fn() { s.space().is_incognito() && row.laid_size_told() is Some(_) }, fn(last) { scroll.put(if last { scroll.most() } else { 0.0 }) })
+    let columns = fn() { family_tab_columns(family_wide(col)) }
+    col.switch_by(fn() { (s.space().id, columns(), family_ids(s.tabs_here(), fn(t) { t.id })) }, fn(grid, key) {
+      if key.2.length() == 0 {
+        let _ = grid.grow(view::Live::Is(1.0))
+        let hidden = s.app.space_store.v.active_space().is_incognito()
+        let _ = mobile_ui::EmptyState(
+          grid, icon=family_space_icon(s.app.space_store.v.active_space().icon_key), title=fn() { "No tabs in " + s.space().title },
+          message=fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } },
+        )
+        return
+      }
+      // (each card is told of its own tab alone, and of being the open one, however many there are)
+      let (tabs, open) = (grid.keyed_by(fn() { s.tabs_here() }, fn(t) { t.id }), grid.selected(fn() { s.app.active_tab_id() }))
+      let _ = mobile_ui::CoverGrid(grid, count=key.2.length(), columns=key.1, cell=fn(cell, i) { let id = key.2[i]; family_tab_card(cell, s, id, i + 1, fn() { tabs.get(id) }, fn() { open(id) }) })
+    })
+  })
+  let _ = mobile_ui::FAB(page, icon=invar_icons::plus(), label=fn() { "New Tab" }, on_press=fn() { s.search(new_tab=true) })
+}
+
+///| A Space: its mark in its own colour, its name, how many tabs it holds; the open one ringed.
+#render_thread
+fn family_space_card(parent : view::View, s : FamilyState, space : mobile_core::MobileSpace, width~ : () -> Double, on_press~ : () -> Unit) -> Unit {
+  let chosen = fn() { s.space().id == space.id }
+  let _ = parent.box(fn(cell) {
+    let _ = cell.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(width()) }))
+    // (its colour in the page's own light or dark; Incognito is dark everywhere)
+    mobile_tokens::provide_look(cell, fn(look) {
+      let dark = look.dark || space.is_incognito()
+      look.with_dark(dark).with_brand(family_accent(space, dark))
+    })
+    let _ = mobile_ui::Pressable(cell, label=fn() { space.title }, value=fn() { "\{s.store().tabs_in_space(space.id).length()}" }, selected=chosen, on_press~, children=fn(press) {
+      let _ = mobile_ui::Surface(press, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(card) {
+        let _ = card.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(family_space_h))).justify(view::Lies::Between).pad_xy(mobile_tokens::sp_12, mobile_tokens::sp_12)
+        let _ = card.box(fn(top) {
+          let _ = top.row(view::Live::Is(true)).align_items(view::Along::Middle).justify(view::Lies::Between)
+          let _ = mobile_ui::Glyph(top, name=family_space_icon(space.icon_key), size=mobile_tokens::g_22, ink=.Accent)
+          let _ = family_text(top, fn() { "\{s.store().tabs_in_space(space.id).length()}" }, .Footnote, ink=.Secondary, tabular=true)
+        })
+        let _ = family_text(card, fn() { space.title }, .Subheadline)
+      })
+    })
+    family_ring(cell, chosen)
+  })
+}
+
+///| The 2pt ring of a chosen card, 2 outside it.
+#render_thread
+fn family_ring(cell : view::View, chosen : () -> Bool) -> Unit {
+  cell.show(chosen, at_once=true, fn(ring) {
+    let out = Some(-mobile_tokens::sp_4)
+    let _ = mobile_ui::chosen_ring(ring.over(view::Live::Is(true), edges=(out, out, out, out)).points(view::Live::Is(false)), radius=mobile_tokens::r_m + mobile_tokens::sp_4, width=2.0)
+  })
+}
+
+#render_thread
+fn family_tab_card(cell : view::View, s : FamilyState, id : String, place : Int, tab : () -> Option[mobile_core::MobileTab], open : () -> Bool) -> Unit {
+  let title = fn() { match tab() { Some(t) if t.title != "" && t.title != t.url => t.title; Some(t) => family_host(t.url); None => "" } }
+  let site = fn() { match tab() { Some(t) => family_host(t.url); None => "" } }
+  let _ = mobile_ui::Pressable(cell, label=fn() { "Tab \{place}, " + title() }, description=site, selected=open, on_press=fn() { s.select(id) }, children=fn(press) {
+    let _ = mobile_ui::Surface(press, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(card) {
+      let _ = card.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(family_tab_h)))
+      let _ = card.box(fn(head) {
+        let _ = head.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::Is(Some(family_tab_head_h)))
+        .padding(view::Live::Is((mobile_tokens::sp_12, 0.0, mobile_tokens::round_btn - mobile_tokens::sp_4, 0.0)))
+        let _ = mobile_ui::Glyph(head, name=invar_icons::globe(), size=mobile_tokens::g_16, ink=.Secondary)
+        let _ = family_text(head, title, .Footnote)
+      })
+      let _ = card.box(fn(body) {
+        let _ = body.grow(view::Live::Is(1.0)).center().gap(view::Live::Is(mobile_tokens::sp_4)).padding(view::Live::Is((mobile_tokens::sp_12, 0.0, mobile_tokens::sp_12, mobile_tokens::sp_24)))
+        let _ = family_text(body, fn() { family_letter(site()) }, .Title1)
+        let _ = family_text(body, site, .Caption1, ink=.Secondary, centered=true)
+      })
+    })
+  })
+  family_ring(cell, open)
+  let _ = cell.box(fn(corner) {
+    let up = Some((family_tab_head_h - mobile_tokens::round_btn) / 2.0)
+    let _ = corner.over(view::Live::Is(true), edges=(None, up, Some(0.0), None))
+    let _ = mobile_ui::IconButton(corner, icon=invar_icons::close(), label=fn() { "Close tab \{place}" }, kind=.Plain, glyph=mobile_tokens::g_16, on_press=fn() { if tab() is Some(t) { s.close_tab(t) } })
+  })
+}

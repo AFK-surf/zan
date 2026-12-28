@@ -1,10 +1,7 @@
 ///| Minimal Zan Mobile walking skeleton built on `invar-ui` (`mobile_ui` + `mobile_tokens`) and `ui::NativeView::browser`.
 
 import "hostapi"
-import "invar_icons"
 import "mobile_core"
-import "mobile_tokens"
-import "mobile_ui"
 import "signals"
 import "ui"
 import "view"
@@ -41,12 +38,19 @@ pub enum PinsLoadPhase {
 }
 
 enum StartupOp {
-  OpenUrl(String, String, String, Int64)
+  // (the last: the Space it was opened in, where a person had chosen one; else that of the saved state)
+  OpenUrl(String, String, String, Int64, Option[String])
+  SwitchSpace(String)
+  MoveTab(String, String)
+  CloseTab(String, Int64)
+  UndoClose(Int64)
   ArchiveTab(String, Int64)
+  // (every tab left unused so long by then, those still being read too)
+  ArchiveUnused(Int64, mobile_core::ArchiveAfter)
   UndoArchive(String, Int64)
   SelectTab(String, Int64)
-  UpdateSettings(mobile_core::MobileSettings)
-  SetSyncFeatureEnabled(Bool)
+  // (what was asked alone, done on the settings that come: those left alone stay as saved)
+  ChangeSettings((mobile_core::MobileSettings) -> mobile_core::MobileSettings)
 }
 
 ///| Reactive state container for the Zan Mobile walking skeleton.
@@ -73,6 +77,8 @@ pub struct MobileAppState {
   priv state_load_gen : signals::Ref[Int]
   priv user_chose_shell_tab : signals::Ref[Bool]
   priv startup_ops : Array[StartupOp]
+  // (numbers each closing of a normal tab, so an Undo brings back its own and no later one)
+  priv close_seq : signals::Ref[Int]
   priv pins_load_phase : signals::Ref[PinsLoadPhase]
   priv pins_load_gen : signals::Ref[Int]
   priv last_state_persist_error : signals::Ref[String]
@@ -109,6 +115,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     state_load_gen: signals::ref_new(0),
     user_chose_shell_tab: signals::ref_new(false),
     startup_ops: [],
+    close_seq: signals::ref_new(0),
     pins_load_phase: signals::ref_new(PinsLoadPhase::Idle),
     pins_load_gen: signals::ref_new(0),
     last_state_persist_error: signals::ref_new(""),
@@ -243,9 +250,6 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
   self.set_tab_error(tab_id, "")
   let committed = signals::ref_new(false)
   let dead = signals::ref_new(false)
-  let last_u = signals::ref_new("")
-  let last_t = signals::ref_new("")
-  let last_b = signals::ref_new(false)
   let stop = signals::effect(fn() {
     let (u, back, _fwd, _loading, title) = nv.page_at()
     let err = nv.page_error()
@@ -253,12 +257,11 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
     let kind = nv.page_error_kind()
     if u != "" {
       committed.v = true
-      let next_t = if title != "" { title } else { u }
-      if u != last_u.v || next_t != last_t.v || back != last_b.v {
-        let nav_changed = u != last_u.v || next_t != last_t.v
-        last_u.v = u
-        last_t.v = next_t
-        last_b.v = back
+      // (held to what the tab says already: a page come again as it was is no change, one with no title yet keeps its own)
+      let (was_u, was_t, was_b) = match self.find_any_tab(tab_id) { Some(t) => (t.url, t.title, t.can_go_back); None => (u, title, back) }
+      let next_t = if title != "" { title } else if u == was_u && was_t != "" { was_t } else { u }
+      let nav_changed = u != was_u || next_t != was_t
+      if nav_changed || back != was_b {
         let _ = self.manager.v.update_tab_nav(tab_id, u, next_t, back)
         if nav_changed && !incognito {
           self.update_startup_op_nav(tab_id, u, next_t)
@@ -382,6 +385,11 @@ fn MobileAppState::regular_space_id(self : MobileAppState) -> String {
   "space-work"
 }
 
+fn MobileAppState::has_regular_space(self : MobileAppState, id : String) -> Bool {
+  for sp in self.space_store.v.spaces { if sp.id == id { return !sp.is_incognito() } }
+  false
+}
+
 fn MobileAppState::remember_regular_space(self : MobileAppState) -> Unit {
   if self.space_store.v.active_space_id != mobile_core::INCOGNITO_SPACE_ID {
     self.last_regular_space_id.v = self.space_store.v.active_space_id
@@ -394,6 +402,7 @@ fn MobileAppState::open_tab_in_store(
   title : String,
   ts : Int64,
   incognito : Bool,
+  space_id~ : Option[String] = None,
 ) -> mobile_core::MobileTab {
   if incognito {
     self.remember_regular_space()
@@ -402,7 +411,7 @@ fn MobileAppState::open_tab_in_store(
       None => self.manager.v.open_tab(url, title, ts, incognito=true, space_id=mobile_core::INCOGNITO_SPACE_ID)
     }
   } else {
-    let sid = self.regular_space_id()
+    let sid = match space_id { Some(id) if self.has_regular_space(id) => id; _ => self.regular_space_id() }
     self.last_regular_space_id.v = sid
     match self.space_store.v.open_tab_in_space(sid, url, title, ts) {
       Some(t) => t
@@ -476,7 +485,9 @@ pub fn MobileAppState::open_url(self : MobileAppState, url : String, title~ : St
   let _ = self.attach_slot(tab.id, url, tab.incognito)
   if !tab.incognito {
     if self.is_buffering_startup() {
-      self.startup_ops.push(StartupOp::OpenUrl(tab.id, url, label, ts))
+      let mut chosen : Option[String] = None
+      for op in self.startup_ops { if op is StartupOp::SwitchSpace(_) { chosen = tab.space_id } }
+      self.startup_ops.push(StartupOp::OpenUrl(tab.id, url, label, ts, chosen))
     } else {
       self.persist_normal_state()
     }
@@ -600,6 +611,96 @@ pub fn MobileAppState::undo_archive(self : MobileAppState, id : String) -> Bool 
   false
 }
 
+///| Told of a change to the saved tabs: kept for the saved state still being read, else saved, once.
+fn MobileAppState::note_normal_change(self : MobileAppState, op : StartupOp) -> Unit { if self.is_buffering_startup() { self.startup_ops.push(op) } else { self.persist_normal_state() } }
+
+///| A person has moved, closed or brought back a tab, or goes to another Space, while the saved state is still read: the one
+///| they stand in is their choice then, for the tabs opened till now too, not that of the saved state.
+fn MobileAppState::stands_here(self : MobileAppState) -> Unit {
+  if !self.is_buffering_startup() { return }
+  let here = self.regular_space_id()
+  for i in 0..<self.startup_ops.length() {
+    if self.startup_ops[i] is StartupOp::OpenUrl(id, url, title, ts, None) { self.startup_ops[i] = StartupOp::OpenUrl(id, url, title, ts, Some(here)) }
+  }
+}
+
+///| After the store took or gave a tab: the page follows, and one being read with none left turns to search.
+fn MobileAppState::follow_store(self : MobileAppState, prev_active : Option[String], prev_surface : mobile_core::MobileSurface) -> Unit {
+  if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
+  self.space_store.v.surface = if prev_surface == .Reading && self.manager.v.active_tab() is None { .SearchEmpty } else { prev_surface }
+  self.ensure_active_slot()
+  self.bump()
+}
+
+///| Opens a Space. Going into Incognito saves and syncs nothing; which regular one is open is saved.
+pub fn MobileAppState::open_space(self : MobileAppState, id : String) -> Bool {
+  if id == mobile_core::INCOGNITO_SPACE_ID {
+    if !self.manager.v.incognito_mode { self.set_incognito(true) }
+    return true
+  }
+  if !self.has_regular_space(id) { return false }
+  let (was_incog, was) = (self.manager.v.incognito_mode, self.regular_space_id())
+  let (prev_active, prev_surface) = (self.manager.v.active_tab_id, self.space_store.v.surface)
+  if self.is_buffering_startup() { self.user_chose_shell_tab.v = true; self.stands_here() }
+  let _ = self.space_store.v.switch_space(id)
+  self.remember_regular_space()
+  if was_incog { self.clear_incognito_field() }
+  if self.is_buffering_startup() || was != id { self.note_normal_change(StartupOp::SwitchSpace(id)) }
+  self.follow_store(prev_active, prev_surface)
+  true
+}
+
+///| Moves a normal tab to another regular Space. The open Space stays open, on the tab next to it.
+pub fn MobileAppState::move_tab(self : MobileAppState, id : String, space_id : String) -> Bool {
+  let (prev_active, prev_surface) = (self.manager.v.active_tab_id, self.space_store.v.surface)
+  if !self.space_store.v.move_tab(id, space_id) { return false }
+  self.stands_here()
+  self.note_normal_change(StartupOp::MoveTab(id, space_id))
+  self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
+  self.follow_store(prev_active, prev_surface)
+  true
+}
+
+///| Closes a tab. A normal one can be brought back (`undo_token`); an incognito one is gone with its data, and the last
+///| of them takes Incognito with it, back to the regular Space it was opened from.
+pub fn MobileAppState::close_tab(self : MobileAppState, id : String) -> Bool {
+  let (prev_active, prev_surface, ts) = (self.manager.v.active_tab_id, self.space_store.v.surface, self.now())
+  let incognito = match self.find_any_tab(id) { Some(t) => t.incognito; None => return false }
+  if !self.space_store.v.close_tab(id, ts) { return false }
+  self.close_slot(id, drop_incognito=incognito)
+  if !incognito {
+    self.close_seq.v += 1
+    self.stands_here()
+    self.note_normal_change(StartupOp::CloseTab(id, ts))
+    self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
+  } else if self.manager.v.incognito_tabs.length() == 0 {
+    let _ = self.space_store.v.close_incognito_space()
+    self.remember_regular_space()
+    self.clear_incognito_field()
+  }
+  self.follow_store(prev_active, prev_surface)
+  true
+}
+
+///| Which closing Undo would take back now (followed); 0 none: another Space, or `drop_undo`, ends it, no clock does.
+pub fn MobileAppState::undo_token(self : MobileAppState) -> Int {
+  let _ = self.rev.get()
+  if self.space_store.v.closed_tab_undo is Some(_) { self.close_seq.v } else { 0 }
+}
+
+///| What offered closing `token`'s Undo is gone, and it with it.
+pub fn MobileAppState::drop_undo(self : MobileAppState, token : Int) -> Unit { if token != 0 && token == signals::untracked(fn() { self.undo_token() }) { self.space_store.v.invalidate_undo() } }
+
+pub fn MobileAppState::undo_close(self : MobileAppState, token : Int) -> Bool {
+  let (prev_active, prev_surface, ts) = (self.manager.v.active_tab_id, self.space_store.v.surface, self.now())
+  if token == 0 || token != signals::untracked(fn() { self.undo_token() }) || self.space_store.v.undo_close_tab(ts, ignore_ttl=true) is None { return false }
+  self.stands_here()
+  self.note_normal_change(StartupOp::UndoClose(ts))
+  self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
+  self.follow_store(prev_active, prev_surface)
+  true
+}
+
 pub fn MobileAppState::swipe_right(self : MobileAppState, id : String) -> mobile_core::SwipeRightOutcome {
   let can_back_live = match self.find_slot(id) {
     Some(slot) => slot.view.here() && !slot.dead.v
@@ -636,16 +737,13 @@ pub fn MobileAppState::run_auto_archive(self : MobileAppState) -> Array[String] 
   let prev_space = self.regular_space_id()
   let ts = self.now()
   let archived = self.manager.v.auto_archive(ts)
+  if self.is_buffering_startup() { self.startup_ops.push(StartupOp::ArchiveUnused(ts, self.manager.v.settings.archive_after)) }
   for id in archived { self.close_slot(id) }
   if archived.length() > 0 {
     self.sync_store_after_archive(prev_space, prev_active)
     if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
     self.ensure_active_slot()
-    if self.is_buffering_startup() {
-      for id in archived { self.startup_ops.push(StartupOp::ArchiveTab(id, ts)) }
-    } else {
-      self.persist_normal_state()
-    }
+    self.persist_normal_state()
     self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
     self.bump()
   }
@@ -655,6 +753,9 @@ pub fn MobileAppState::run_auto_archive(self : MobileAppState) -> Array[String] 
 fn MobileAppState::is_buffering_startup(self : MobileAppState) -> Bool {
   self.state_load_phase.v is StateLoadPhase::Loading(_) || self.state_load_phase.v is StateLoadPhase::Failed
 }
+
+///| Whether a search is begun on the empty page: what is loaded behind it takes its place from no one.
+fn MobileAppState::has_draft(self : MobileAppState) -> Bool { self.shell_tab.untracked() == 0 && self.manager.v.active_tab() is None && signals::untracked(fn() { self.active_search_field().text() }) != "" }
 
 fn MobileAppState::ensure_active_slot(self : MobileAppState) -> Unit {
   match self.manager.v.active_tab() {
@@ -668,8 +769,8 @@ fn MobileAppState::ensure_active_slot(self : MobileAppState) -> Unit {
 fn MobileAppState::update_startup_op_nav(self : MobileAppState, tab_id : String, url : String, title : String) -> Unit {
   if !self.is_buffering_startup() { return }
   for i in 0..<self.startup_ops.length() {
-    if self.startup_ops[i] is StartupOp::OpenUrl(tid, _, _, ts) && tid == tab_id {
-      self.startup_ops[i] = StartupOp::OpenUrl(tid, url, title, ts)
+    if self.startup_ops[i] is StartupOp::OpenUrl(tid, _, _, ts, space) && tid == tab_id {
+      self.startup_ops[i] = StartupOp::OpenUrl(tid, url, title, ts, space)
       return
     }
   }
@@ -723,17 +824,15 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
   }
 }
 
-pub fn MobileAppState::set_sync_feature_enabled(self : MobileAppState, enabled : Bool) -> Unit {
-  let prev = self.manager.v.settings.sync_feature_enabled
-  if prev == enabled { return }
-  self.manager.v.settings = mobile_core::MobileSettings::{ ..self.manager.v.settings, sync_feature_enabled: enabled }
-  self.reconcile_sync_feature_change(prev, enabled)
-  if self.is_buffering_startup() {
-    self.startup_ops.push(StartupOp::SetSyncFeatureEnabled(enabled))
-  } else {
-    self.persist_normal_state()
-  }
-  self.bump()
+pub fn MobileAppState::set_sync_feature_enabled(self : MobileAppState, enabled : Bool) -> Unit { if self.manager.v.settings.sync_feature_enabled != enabled { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, sync_feature_enabled: enabled } }) } }
+
+///| Picks one setting. The one there is already is nothing to save, but a choice still while the saved ones are read.
+pub fn MobileAppState::set_search_engine(self : MobileAppState, engine : mobile_core::SearchEngine) -> Unit {
+  if self.is_buffering_startup() || self.manager.v.settings.search_engine != engine { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, search_engine: engine } }) }
+}
+
+pub fn MobileAppState::set_archive_after(self : MobileAppState, after : mobile_core::ArchiveAfter) -> Unit {
+  if self.is_buffering_startup() || self.manager.v.settings.archive_after != after { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, archive_after: after } }) }
 }
 
 fn MobileAppState::can_dispatch_sync_now(self : MobileAppState) -> Bool {
@@ -1017,15 +1116,13 @@ pub fn MobileAppState::attach_sync_controller(self : MobileAppState, ctrl : Mobi
   self.bump()
 }
 
-pub fn MobileAppState::update_settings(self : MobileAppState, settings : mobile_core::MobileSettings) -> Unit {
+pub fn MobileAppState::update_settings(self : MobileAppState, settings : mobile_core::MobileSettings) -> Unit { self.change_settings(fn(_now) { settings }) }
+
+fn MobileAppState::change_settings(self : MobileAppState, change : (mobile_core::MobileSettings) -> mobile_core::MobileSettings) -> Unit {
   let prev = self.manager.v.settings.sync_feature_enabled
-  self.manager.v.settings = settings
-  self.reconcile_sync_feature_change(prev, settings.sync_feature_enabled)
-  if self.is_buffering_startup() {
-    self.startup_ops.push(StartupOp::UpdateSettings(settings))
-  } else {
-    self.persist_normal_state()
-  }
+  self.manager.v.settings = change(self.manager.v.settings)
+  self.reconcile_sync_feature_change(prev, self.manager.v.settings.sync_feature_enabled)
+  self.note_normal_change(StartupOp::ChangeSettings(change))
   self.bump()
 }
 
@@ -1131,12 +1228,11 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         Ok(None) => {
           self.state_load_phase.v = StateLoadPhase::Ready
           self.last_state_persist_error.v = ""
-          let had_ops = !self.startup_ops.is_empty()
-          let user_chose_tab = self.user_chose_shell_tab.v
+          let user_chose_tab = self.user_chose_shell_tab.v || self.has_draft()
           self.user_chose_shell_tab.v = false
           let mut has_nav_op = false
           for op in self.startup_ops {
-            if op is StartupOp::OpenUrl(_, _, _, _) || op is StartupOp::UndoArchive(_, _) || op is StartupOp::SelectTab(_, _) {
+            if op is StartupOp::OpenUrl(_, _, _, _, _) || op is StartupOp::UndoArchive(_, _) || op is StartupOp::SelectTab(_, _) {
               has_nav_op = true
             }
           }
@@ -1171,7 +1267,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             self.space_store.v.surface = mobile_core::MobileSurface::TabGrid
           }
           if self.manager.v.settings.sync_feature_enabled { let _ = self.ensure_sync_worker() }
-          if had_ops { self.persist_normal_state() }
+          if self.space_store.v.snapshot_json() != mobile_core::MobileSpaceStore::new().snapshot_json() { self.persist_normal_state() }
           self.bump()
         }
         Ok(Some(raw)) => match mobile_core::MobileSpaceStore::from_snapshot_json(raw) {
@@ -1185,9 +1281,10 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             } else {
               None
             }
-            let user_chose_tab = self.user_chose_shell_tab.v
+            let user_chose_tab = self.user_chose_shell_tab.v || self.has_draft()
             self.user_chose_shell_tab.v = false
             let was_bg = self.space_store.v.app_in_background
+            let undoes = self.space_store.v.closed_tab_undo is Some(_)
             let was_shield = self.space_store.v.opaque_shield_armed
             let prev_sync = self.manager.v.settings.sync_feature_enabled
             let normal_ids : Array[String] = []
@@ -1197,19 +1294,25 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             restored_store.tabs = self.manager.v
             self.space_store.v = restored_store
             self.remember_regular_space()
+            let saved = self.space_store.v.snapshot_json()
             let ops : Array[StartupOp] = []
             for op in self.startup_ops { ops.push(op) }
             self.startup_ops.clear()
             let id_map : Map[String, String] = Map::new()
+            let opened : Array[String] = []
             let mut has_nav_op = false
             for op in ops {
               match op {
-                OpenUrl(orig, u, ti, ts) => {
+                OpenUrl(orig, u, ti, ts, space) => {
                   has_nav_op = true
-                  let t = self.open_tab_in_store(u, ti, ts, false)
+                  let t = self.open_tab_in_store(u, ti, ts, false, space_id=space)
                   id_map.set(orig, t.id)
-                  let _ = self.attach_slot(t.id, u, false)
+                  opened.push(t.id)
                 }
+                SwitchSpace(sid) => if self.space_store.v.switch_space(sid) { self.remember_regular_space() }
+                MoveTab(orig, sid) => { let _ = self.space_store.v.move_tab(id_map.get(orig).unwrap_or(orig), sid) }
+                CloseTab(orig, ts) => { let _ = self.space_store.v.close_tab(id_map.get(orig).unwrap_or(orig), ts) }
+                UndoClose(ts) => { let _ = self.space_store.v.undo_close_tab(ts, ignore_ttl=true) }
                 ArchiveTab(orig, ts) => {
                   let prev_active = self.manager.v.active_tab_id
                   let prev_space = self.regular_space_id()
@@ -1218,6 +1321,12 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
                     self.close_slot(tid)
                     self.sync_store_after_archive(prev_space, prev_active)
                   }
+                }
+                ArchiveUnused(ts, after) => {
+                  let (prev_active, prev_space, settings) = (self.manager.v.active_tab_id, self.regular_space_id(), self.manager.v.settings)
+                  self.manager.v.settings = mobile_core::MobileSettings::{ ..settings, archive_after: after }
+                  if self.manager.v.auto_archive(ts).length() > 0 { self.sync_store_after_archive(prev_space, prev_active) }
+                  self.manager.v.settings = settings
                 }
                 UndoArchive(orig, ts) => {
                   has_nav_op = true
@@ -1234,11 +1343,14 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
                     self.remember_regular_space()
                   }
                 }
-                UpdateSettings(st) => { self.manager.v.settings = st }
-                SetSyncFeatureEnabled(en) => {
-                  self.manager.v.settings = mobile_core::MobileSettings::{ ..self.manager.v.settings, sync_feature_enabled: en }
-                }
+                ChangeSettings(change) => { self.manager.v.settings = change(self.manager.v.settings) }
               }
+            }
+            // (its offer gone meanwhile, an Undo does not come again)
+            if !undoes { self.space_store.v.invalidate_undo() }
+            // (only those still open: one closed or archived meanwhile is not loaded again)
+            for tid in opened {
+              if self.find_any_tab(tid) is Some(t) && self.find_slot(tid) is None { let _ = self.attach_slot(tid, t.url, false) }
             }
             if was_incog {
               let _ = self.space_store.v.switch_space(mobile_core::INCOGNITO_SPACE_ID)
@@ -1285,7 +1397,8 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             self.space_store.v.set_app_in_background(was_bg)
             if was_bg && was_shield { self.space_store.v.arm_incognito_opaque_shield(true) }
             self.reconcile_sync_feature_change(prev_sync, self.manager.v.settings.sync_feature_enabled)
-            if !ops.is_empty() { self.persist_normal_state() }
+            // (into Incognito and out again, or back where it was: nothing to save)
+            if self.space_store.v.snapshot_json() != saved { self.persist_normal_state() }
             self.bump()
           }
         }
@@ -1491,198 +1604,7 @@ pub fn app_root_with_state(root : view::View, state : MobileAppState, dark~ : ()
     }
   }, at_start=true)
   root.reacts(ui::app_visible, fn(visible) { state.on_app_visibility_change(visible) }, at_start=false)
-  mobile_tokens::provide_preset(root, fn() { mobile_tokens::MobilePreset::default().with_tab_bar(.Floating, labels=true).with_dark(dark()) })
-  root.reacts(dark, hostapi::set_dark)
-  let tabs = [
-    mobile_ui::TabItem::new("Search", icon=invar_icons::search()),
-    mobile_ui::TabItem::new("Tabs", icon=invar_icons::layers()),
-    mobile_ui::TabItem::new("Settings", icon=invar_icons::settings()),
-  ]
-  let _ = mobile_ui::MobileShell(
-    root.fill(), tabs=fn() { tabs }, selected=fn() { state.shell_tab.get() }, on_select=fn(i) { state.select_shell_tab(i) },
-    root=fn(page, at) { if at == 0 { browse_page(page, state) } else if at == 1 { tabs_page(page, state) } else { settings_page(page, state) } },
-  )
+  family_shell(root, state, dark)
 }
 
 pub fn app_root(root : view::View) -> Unit { app_root_with_state(root, MobileAppState::new()) }
-
-#render_thread
-fn browse_page(v : view::View, state : MobileAppState) -> Unit {
-  let _ = mobile_ui::NavPage(
-    v, title=fn() { if state.is_incognito() { "Private" } else { "Zan" } }, mode=.Inline, scrolls=false,
-    children=fn(page) {
-      let _ = page.box(fn(col) {
-        let _ = col.fill().gap(view::Live::Is(mobile_tokens::sp_12)).padding(view::Live::By(fn() {
-          let top = mobile_ui::nav_bar_room(col, mode=.Inline) + mobile_tokens::sp_8
-          let bottom = mobile_tokens::foot_of(col)
-          (mobile_tokens::safe_left(col) + mobile_tokens::sp_16, top, mobile_tokens::safe_right(col) + mobile_tokens::sp_16, bottom)
-        }))
-        col.switch_by(
-          fn() { if state.is_incognito() { state.incog_field_gen.get() } else { 0 } },
-          fn(bar, gen) {
-            let _ = bar.shrink(view::Live::Is(0.0))
-            let field = if gen == 0 { state.normal_search_field } else { state.incognito_search_field.v }
-            let _ = mobile_ui::SearchField(bar, field=field, placeholder=fn() { if gen == 0 { "Search or enter website" } else { "Private search or website" } }, on_submit=fn(raw) { let _ = state.submit_input(raw) })
-          },
-        )
-        col.switch_by(
-          fn() { state.active_banner_key() },
-          fn(bar, key) {
-            let _ = bar.shrink(view::Live::Is(0.0))
-            if key == "" { return }
-            if key == "input" {
-              let _ = mobile_ui::Footnote(bar, text=fn() { state.input_error() })
-              return
-            }
-            let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).align_items(view::Along::Middle)
-            let _ = bar.box(fn(msg) {
-              let _ = msg.grow(view::Live::Is(1.0))
-              let _ = mobile_ui::Footnote(msg, text=fn() { state.error_for(key) })
-            })
-            let _ = mobile_ui::Button(bar, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(key) })
-          },
-        )
-        col.switch_by(
-          fn() { state.sync_banner_key() },
-          fn(bar, key) {
-            let _ = bar.shrink(view::Live::Is(0.0))
-            if key == "" { return }
-            let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).align_items(view::Along::Middle)
-            let _ = bar.box(fn(msg) {
-              let _ = msg.grow(view::Live::Is(1.0))
-              let _ = mobile_ui::Footnote(
-                msg,
-                text=fn() {
-                  if key == "reauth" && state.sync_auth_notice() != "" {
-                    state.sync_auth_notice()
-                  } else {
-                    state.sync_banner_kind().message()
-                  }
-                },
-                lines=mobile_ui::Lines::One,
-              )
-            })
-            let action_label = if key == "reauth" { "Sign In" } else { "Retry Sync" }
-            let _ = mobile_ui::Button(bar, label=fn() { action_label }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.trigger_sync_recovery() })
-          },
-        )
-        let _ = col.box(fn(stage) {
-          let _ = stage.fill()
-          stage.switch_by(fn() { state.active_stage_key() }, fn(pane, key) {
-            let _ = pane.fill()
-            if key == "" {
-              let _ = pane.center()
-              let _ = mobile_ui::Footnote(pane, text=fn() { "Search or enter a website to begin." })
-              return
-            }
-            let colon = key.index_of(":")
-            let id = if colon >= 0 { key.slice(0, colon) } else { key }
-            match state.browser_for(id) {
-              Some(nv) => { let _ = ui::native(pane, nv, kept=true).fill() }
-              None => {
-                let _ = pane.center().gap(view::Live::Is(mobile_tokens::sp_12))
-                let _ = mobile_ui::Footnote(pane, text=fn() {
-                  let e = state.error_for(id)
-                  if e != "" { e } else { "Could not open page." }
-                })
-                let _ = mobile_ui::Button(pane, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(id) })
-              }
-            }
-          })
-        })
-      })
-    },
-  )
-}
-
-#render_thread
-fn tabs_page(v : view::View, state : MobileAppState) -> Unit {
-  let _ = mobile_ui::NavPage(
-    v, title=fn() { "Tabs" }, mode=.Inline,
-    children=fn(page) {
-      let _ = mobile_ui::ToggleRow(page, title=fn() { "Private Mode" }, icon=invar_icons::shield(), on=fn() { state.is_incognito() }, on_change=fn(on) { state.set_incognito(on) })
-      let _ = page.box(fn(r) {
-        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)))
-        let _ = mobile_ui::Button(r, label=fn() { "New Tab" }, size=.M, on_press=fn() { let _ = state.open_url("https://example.com", title="New Tab") })
-        let _ = mobile_ui::Button(r, label=fn() { "Archive Stale" }, kind=.Secondary, size=.M, on_press=fn() { let _ = state.run_auto_archive() })
-      })
-      page.each(
-        fn() { state.visible_tab_ids() }, fn(id) { id },
-        fn(row_host, id_sig) {
-          let _ = mobile_ui::ListRow(
-            row_host,
-            title=fn() { match state.tab_by_id(id_sig.get()) { Some(t) => t.title; None => "" } },
-            subtitle=fn() { match state.tab_by_id(id_sig.get()) { Some(t) => t.url; None => "" } },
-            on_press=fn() { state.select_tab(id_sig.untracked()) },
-          )
-        },
-      )
-      let _ = page.box(fn(foot) {
-        let _ = foot.padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_12, mobile_tokens::sp_16, mobile_tokens::sp_12)))
-        let _ = mobile_ui::Footnote(foot, text=fn() { "Archived tabs: \{state.archived_count()}" })
-      })
-    },
-  )
-}
-
-#render_thread
-fn settings_page(v : view::View, state : MobileAppState) -> Unit {
-  v.switch_by(
-    fn() { if state.about_open.get() { 1 } else { 0 } },
-    fn(host, sub) {
-      let _ = host.fill()
-      if sub == 0 {
-        let _ = mobile_ui::NavPage(
-          host, title=fn() { "Settings" }, mode=.Inline,
-          children=fn(page) {
-            let _ = mobile_ui::ValueRow(page, title=fn() { "Search Engine" }, value=fn() { let _ = state.rev.get(); state.manager.v.settings.search_engine.label() })
-            let _ = mobile_ui::ValueRow(page, title=fn() { "Auto-Archive" }, value=fn() { let _ = state.rev.get(); state.manager.v.settings.archive_after.key() })
-            let _ = mobile_ui::ListRow(page, title=fn() { "About" }, subtitle=fn() { "Version & experimental features" }, on_press=fn() { state.about_open.set(true) })
-          },
-        )
-        return
-      }
-      let _ = mobile_ui::NavPage(
-        host, title=fn() { "About" }, mode=.Inline,
-        children=fn(page) {
-          let _ = page.box(fn(nav) {
-            let _ = nav.row(view::Live::Is(true)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_4)))
-            let _ = mobile_ui::Button(nav, label=fn() { "Back" }, kind=.Secondary, size=.S, on_press=fn() { state.about_open.set(false) })
-          })
-          let _ = mobile_ui::ValueRow(page, title=fn() { "Version" }, value=fn() { "Zan Mobile" })
-          let _ = mobile_ui::ToggleRow(page, title=fn() { "Sync" }, on=fn() { state.sync_feature_enabled() }, on_change=fn(on) { state.set_sync_feature_enabled(on) })
-          page.switch_by(
-            fn() { if state.sync_feature_enabled() { 1 } else { 0 } },
-            fn(sec, enabled) {
-              if enabled == 0 { return }
-              let _ = mobile_ui::ValueRow(sec, title=fn() { "Sync Status" }, value=fn() { state.sync_ui_state().message() })
-              sec.switch_by(
-                fn() { state.sync_settings_mode() },
-                fn(actions, mode) {
-                  let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_8, mobile_tokens::sp_16, mobile_tokens::sp_8)))
-                  if mode == "signed_in" {
-                    let _ = mobile_ui::Button(actions, label=fn() { "Sync now" }, size=.M, on_press=fn() { let _ = state.request_sync() })
-                    let _ = mobile_ui::Button(actions, label=fn() { "Sign out" }, kind=.Secondary, size=.M, on_press=fn() { state.sign_out_sync() })
-                  } else if mode == "reauth" {
-                    let _ = mobile_ui::Button(actions, label=fn() { "Sign In" }, size=.M, on_press=fn() { let _ = state.start_sign_in() })
-                    let _ = mobile_ui::Button(actions, label=fn() { "Sign out" }, kind=.Secondary, size=.M, on_press=fn() { state.sign_out_sync() })
-                  } else {
-                    let _ = mobile_ui::Button(actions, label=fn() { "Sign in with Google" }, size=.M, on_press=fn() { let _ = state.start_sign_in() })
-                  }
-                },
-              )
-              sec.switch_by(
-                fn() { if state.sync_auth_notice() != "" { 1 } else { 0 } },
-                fn(notice, shown) {
-                  if shown == 0 { return }
-                  let _ = notice.padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_4, mobile_tokens::sp_16, mobile_tokens::sp_8)))
-                  let _ = mobile_ui::Footnote(notice, text=fn() { state.sync_auth_notice() })
-                },
-              )
-            },
-          )
-        },
-      )
-    },
-  )
-}
