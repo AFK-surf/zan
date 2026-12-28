@@ -1,0 +1,349 @@
+import "json"
+
+#derive(Eq, Json)
+pub struct PopupRect {
+  x : Int
+  y : Int
+  w : Int
+  h : Int
+}
+
+pub fn PopupRect::empty() -> PopupRect {
+  PopupRect::{ x: 0, y: 0, w: 0, h: 0 }
+}
+
+fn popup_axis(pos : Int, anchor_end : Int, size : Int, lo : Int, hi : Int) -> Int {
+  if anchor_end + size <= hi { return anchor_end.max(lo) }
+  (pos - size).min(hi - size).max(lo)
+}
+
+fn popup_axis_prefer_before(pos : Int, anchor_end : Int, size : Int, lo : Int, hi : Int) -> Int {
+  if pos - size >= lo { return (pos - size).min(hi - size) }
+  anchor_end.min(hi - size).max(lo)
+}
+
+/// The shell chooses the edge. The host only clips the requested native
+/// rectangle. All arguments are in DIPs relative to the sidebar surface.
+fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : Int, shadow : Int, prefer_above~ : Bool = false) -> Option[PopupRect] {
+  if card_w <= 0 || card_h <= 0 || shadow < 0 ||
+      area.w <= shadow * 2 || area.h <= shadow * 2 { return None }
+  let w = (card_w + 2 * shadow).min(area.w)
+  let h = (card_h + 2 * shadow).min(area.h)
+  // Place the card edge at the anchor while retaining its painted shadow.
+  let x = popup_axis(anchor.x + shadow, anchor.x + anchor.w - shadow, w, area.x, area.x + area.w)
+  let y = if prefer_above {
+    popup_axis_prefer_before(anchor.y + shadow, anchor.y + anchor.h - shadow, h, area.y, area.y + area.h)
+  } else {
+    popup_axis(anchor.y + shadow, anchor.y + anchor.h - shadow, h, area.y, area.y + area.h)
+  }
+  Some(PopupRect::{ x, y, w, h })
+}
+
+let APP_MENU_CARD_W : Int = 208
+let APP_MENU_SUB_W : Int = 208
+let APP_MENU_SHADOW : Int = 8
+/// Shadow margin around a single-card native popup menu (Space/Tab/Folder/Essential/Download).
+/// 52pt clears macOS 26/27 NSGlassEffectView's size-scaled SDF drop shadow even for tall menus
+/// (11-row 196x313pt Tab menu reaches ~48pt bottom / ~40pt right / ~32pt top over #FFFFFF)
+/// without window-edge clipping and gives Windows/fallback `shell_popover_shadow` full unclipped room.
+let POPUP_MENU_SHADOW : Int = 52
+let POPUP_MENU_SHADOW_D : Double = 52.0
+
+#derive(Eq)
+pub struct MenuCascadeLayout {
+  bounds : PopupRect
+  main_card_x : Int
+  main_card_y : Int
+  sub_card_x : Int
+  sub_card_y : Int
+  flipped_left : Bool
+}
+
+/// Where the card of `w` x `h` that a row of another (`main_w` wide at `main_x`, `main_y`, the row `row_y` down it) opens
+/// stands in `area`: to that one's right, or to its left where there is no room (`left`: the left first, the way the
+/// cards before it went); level with the row, moved up as far as it must be to stand whole. And whether to the left.
+fn menu_card_beside(area : PopupRect, main_x : Int, main_y : Int, main_w : Int, w : Int, h : Int, row_y : Int, shadow : Int, left : Bool) -> (Int, Int, Bool) {
+  let over = PAGE_MENU_SUB_OVERLAP.to_int()
+  let min_x = area.x + shadow
+  let max_x = (area.x + area.w - shadow - w).max(min_x)
+  let (right_x, left_x) = (main_x + main_w - over, main_x - w + over)
+  let (fits_right, fits_left) = (right_x <= area.x + area.w - shadow - w, left_x >= min_x)
+  let (x, flipped) = if fits_right && !(left && fits_left) {
+    (right_x, false)
+  } else if fits_left {
+    (left_x.min(max_x), true)
+  } else {
+    let (r, l) = (right_x.min(max_x).max(min_x), left_x.min(max_x).max(min_x))
+    let hides = fn(at : Int) -> Int { ((main_x + main_w).min(at + w) - main_x.max(at)).max(0) }
+    if hides(l) < hides(r) { (l, true) } else { (r, false) }
+  }
+  (x, (main_y + row_y - CTX_CARD_PAD.to_int()).min(area.y + area.h - shadow - h).max(area.y + shadow), flipped)
+}
+
+/// How tall the cards beside a menu may always stand, however low the menu is (fifteen rows).
+let MENU_CARDS_TALL : Int = 366
+
+/// The highest a card beside the menu's (its top at `main_y`) may reach: the menu's own top, or as much above it as
+/// gives such a card `MENU_CARDS_TALL`.
+fn menu_cards_top(area : PopupRect, main_y : Int, shadow : Int) -> Int {
+  main_y.min(area.y + area.h - shadow - MENU_CARDS_TALL).max(area.y + shadow)
+}
+
+/// The window of a menu whose rows open cards `sub_w` wide, from the first: where the menu's own is `base`, with the
+/// room above and to the left that a card beside it can take. What is drawn in a window follows its move by a frame, so
+/// the menu would jump for one if its corner moved once it is seen: it only grows to the right and down then. `levels`:
+/// how many cards may stand open beside one another (`menu_cards_levels`): it reaches as far to the left as the furthest
+/// of them, and no further, since a press on what is clear of it closes the menu and does not reach what is under it.
+fn menu_cards_window(area : PopupRect, base : PopupRect, sub_w : Int, shadow : Int, levels : Int) -> PopupRect {
+  if levels <= 0 { return base }
+  let w = sub_w.min((area.w - 2 * shadow).max(1))
+  let mut on = (base.x + shadow, base.w - 2 * shadow, false)
+  let mut far = on.0
+  for _ in 0..<levels {
+    let (x, _, left) = menu_card_beside(area, on.0, base.y + shadow, on.1, w, 1, 0, shadow, on.2)
+    on = (x, w, left)
+    far = far.min(x)
+  }
+  popup_both(base, Some(PopupRect::{ x: (far - shadow).max(area.x), y: (menu_cards_top(area, base.y + shadow, shadow) - shadow).max(area.y), w: 1, h: 1 }))
+}
+
+/// `a` with `by` more on every side, as far as `area` goes.
+fn popup_grown(a : PopupRect, by : Int, area : PopupRect) -> PopupRect {
+  let (x, y) = ((a.x - by).max(area.x), (a.y - by).max(area.y))
+  PopupRect::{ x, y, w: ((a.x + a.w + by).min(area.x + area.w) - x).max(1), h: ((a.y + a.h + by).min(area.y + area.h) - y).max(1) }
+}
+
+/// The least rect that holds both.
+fn popup_both(a : PopupRect, b : Option[PopupRect]) -> PopupRect {
+  guard b is Some(b) else { return a }
+  let (x, y) = (a.x.min(b.x), a.y.min(b.y))
+  PopupRect::{ x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+}
+
+/// The union popup window bounds and both cards' absolute (sidebar-local DIP) coordinates for a menu `card_w` wide and
+/// the card of `sub_w` a row of it opens (menu_cascade.pion). Opening or closing the second never moves `main_card_x` /
+/// `main_card_y` (0px drift): when the right side fits inside `area`, `bounds` widens to the right; near the right edge,
+/// the second card flips to the left of the first and `bounds.x` shifts left while the first card's in-window x offset
+/// increases identically.
+fn menu_cascade_layout(
+  area : PopupRect,
+  anchor : PopupRect,
+  card_w : Int,
+  main_h : Int,
+  sub_open : Bool,
+  sub_card_w : Int,
+  sub_h : Int,
+  sub_row_y : Int,
+  shadow : Int,
+) -> Option[MenuCascadeLayout] {
+  guard popup_placement(area, anchor, card_w, main_h, shadow) is Some(base) else { return None }
+  let main_w = base.w - 2 * shadow
+  let main_card_h = base.h - 2 * shadow
+  let main_card_x = base.x + shadow
+  let main_card_y = base.y + shadow
+  if !sub_open || sub_h <= 0 {
+    return Some(MenuCascadeLayout::{
+      bounds: base,
+      main_card_x,
+      main_card_y,
+      sub_card_x: main_card_x,
+      sub_card_y: main_card_y,
+      flipped_left: false,
+    })
+  }
+  let sub_w = sub_card_w.min((area.w - 2 * shadow).max(1))
+  let eff_sub_h = sub_h.min((area.h - 2 * shadow).max(1))
+  let (sub_card_x, sub_card_y, flipped_left) = menu_card_beside(area, main_card_x, main_card_y, main_w, sub_w, eff_sub_h, sub_row_y, shadow, false)
+  let win_l = (main_card_x.min(sub_card_x) - shadow).max(area.x)
+  let win_t = (main_card_y.min(sub_card_y) - shadow).max(area.y)
+  let win_r = ((main_card_x + main_w).max(sub_card_x + sub_w) + shadow).min(area.x + area.w)
+  let win_b = ((main_card_y + main_card_h).max(sub_card_y + eff_sub_h) + shadow).min(area.y + area.h)
+  Some(MenuCascadeLayout::{
+    bounds: PopupRect::{ x: win_l, y: win_t, w: (win_r - win_l).max(1), h: (win_b - win_t).max(1) },
+    main_card_x,
+    main_card_y,
+    sub_card_x,
+    sub_card_y,
+    flipped_left,
+  })
+}
+
+fn popup_work_area(raw : String) -> Option[PopupRect] {
+  let parsed : Result[PopupRect, json::DecodeError] = json::from_str(raw)
+  match parsed {
+    Ok(r) if r.x >= -65536 && r.x <= 65536 && r.y >= -65536 && r.y <= 65536 &&
+        r.w > 0 && r.w <= 65536 && r.h > 0 && r.h <= 65536 => Some(r)
+    _ => None
+  }
+}
+
+///| The most a menu's payload holds across the window's layers (zan_popup.h `kPopupPayloadBytes`, ASCII here: kinds
+///| and ids). A menu whose payload is longer is never sent: it stays the sidebar's own, whole (never cut short to the
+///| ids that fit, never one row's).
+let POPUP_PAYLOAD_BYTES : Int = 8192
+
+fn popup_payload(kind : String, target : String) -> String { json_obj_str2("kind", kind, "target", target) }
+
+/// `popupOpen`'s parameters.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupOpenParams {
+  popup_id : String
+  opener_token : String
+  input_source : String
+  payload : String
+  anchor_local_dip : PopupRect
+  bounds_local_dip : PopupRect
+}
+
+fn popup_open_json(id : String, token : String, kind : String, target : String,
+                   keyboard : Bool, anchor : PopupRect, placement : PopupRect) -> String {
+  json::to_string(PopupOpenParams::{
+    popup_id: id, opener_token: token, input_source: if keyboard { "keyboard" } else { "pointer" },
+    payload: popup_payload(kind, target), anchor_local_dip: anchor, bounds_local_dip: placement,
+  })
+}
+
+#derive(Eq)
+pub struct PopupMenuState {
+  window_id : String
+  origin_surface : Int
+  id : String
+  generation : Int
+  keyboard : Bool
+  kind : String
+  target : String
+  anchor : PopupRect
+  area : PopupRect
+  bounds : PopupRect
+}
+
+fn sj_popup_rect(j : SnapJson) -> PopupRect {
+  let mut x = 0
+  let mut y = 0
+  let mut w = 0
+  let mut h = 0
+  if sj_begin_object(j) {
+    while sj_next_key(j) {
+      if sj_key_eq(j, "x") { x = sj_read_int(j, 0) }
+      else if sj_key_eq(j, "y") { y = sj_read_int(j, 0) }
+      else if sj_key_eq(j, "w") { w = sj_read_int(j, 0) }
+      else if sj_key_eq(j, "h") { h = sj_read_int(j, 0) }
+      else { sj_skip(j) }
+    }
+  }
+  PopupRect::{ x, y, w, h }
+}
+
+fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
+  if !sj_begin_object(j) { return None }
+  let mut window_id = ""
+  let mut origin_surface = 0
+  let mut id = ""
+  let mut generation = 0
+  let mut input_source = ""
+  let mut payload = ""
+  let mut anchor = PopupRect::{x:0, y:0, w:0, h:0}
+  let mut area = anchor
+  let mut bounds = anchor
+  while sj_next_key(j) {
+    if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "originSurface") { origin_surface = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "inputSource") { input_source = sj_read_str(j, "") }
+    else if sj_key_eq(j, "payload") { payload = sj_read_str(j, "") }
+    else if sj_key_eq(j, "anchorLocalDip") { anchor = sj_popup_rect(j) }
+    else if sj_key_eq(j, "workAreaLocalDip") { area = sj_popup_rect(j) }
+    else if sj_key_eq(j, "boundsLocalDip") { bounds = sj_popup_rect(j) }
+    else { sj_skip(j) }
+  }
+  if j.failed || window_id == "" || id == "" || generation <= 0 || area.w <= 0 || area.h <= 0 ||
+      bounds.w <= 0 || bounds.h <= 0 || payload.length() > POPUP_PAYLOAD_BYTES { return None }
+  if input_source != "keyboard" && input_source != "pointer" { return None }
+  match json::parse(payload) {
+    Ok(obj) if obj is json::JsonValue::JObj(_) => {
+      let kind = jv_str(obj, "kind", "")
+      let target = jv_str(obj, "target", "")
+      // (an Essential's, saved link's, Space's, App's, Create New's, Site Controls', DRM card's and download's menus all present in the host's popup so they clear the sidebar)
+      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem" && kind != "space" && kind != "app" && kind != "download" && kind != "create" && kind != "siteControls" && kind != "drmCard") || target == "" { return None }
+      if kind == "tabs" && parse_batch_target(target) is None { return None }
+      Some(PopupMenuState::{ window_id, origin_surface, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
+    }
+    _ => None
+  }
+}
+
+fn PopupMenuState::message(self : PopupMenuState, reason : String, bounds : Option[PopupRect]) -> String {
+  popup_message(self.window_id, self.id, self.generation, reason, bounds)
+}
+
+/// `popupUpdate`'s parameters (new bounds) and `popupClose`'s (a reason).
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupUpdateParams {
+  window_id : String
+  popup_id : String
+  generation : Int
+  bounds_local_dip : PopupRect
+}
+
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupCloseParams {
+  window_id : String
+  popup_id : String
+  generation : Int
+  reason : String
+}
+
+/// `popupClose`'s of a row that opened a field in the sidebar: the popup's window holds the keys, and the host sends
+/// them to the sidebar as it closes (a host that does not know `focus` closes as for any action).
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupFieldCloseParams {
+  window_id : String
+  popup_id : String
+  generation : Int
+  reason : String
+  focus : String
+}
+
+fn PopupMenuState::field_close(self : PopupMenuState) -> String {
+  json::to_string(PopupFieldCloseParams::{ window_id: self.window_id, popup_id: self.id, generation: self.generation, reason: "action", focus: "sidebar" })
+}
+
+fn popup_message(window : String, id : String, gen : Int, reason : String, bounds : Option[PopupRect]) -> String {
+  match bounds {
+    Some(rect) => json::to_string(PopupUpdateParams::{ window_id: window, popup_id: id, generation: gen, bounds_local_dip: rect })
+    None => json::to_string(PopupCloseParams::{ window_id: window, popup_id: id, generation: gen, reason })
+  }
+}
+
+#derive(Eq)
+pub struct PopupCloseReceipt {
+  id : String
+  generation : Int
+  opener : String
+  restore : Bool
+  failed : Bool
+}
+
+fn sj_popup_close(j : SnapJson) -> Option[PopupCloseReceipt] {
+  if !sj_begin_object(j) { return None }
+  let mut id = ""
+  let mut generation = 0
+  let mut opener = ""
+  let mut reason = ""
+  let mut restore = false
+  while sj_next_key(j) {
+    if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "openerToken") { opener = sj_read_str(j, "") }
+    else if sj_key_eq(j, "reason") { reason = sj_read_str(j, "") }
+    else if sj_key_eq(j, "restoreFocus") { restore = sj_read_bool(j, false) }
+    else { sj_skip(j) }
+  }
+  if j.failed || id == "" || generation <= 0 || opener == "" { return None }
+  Some(PopupCloseReceipt::{ id, generation, opener, failed:reason == "failed", restore:restore && reason == "escape" })
+}

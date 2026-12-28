@@ -1,0 +1,17 @@
+name: Setup Linux pionc
+description: Installs the prebuilt pionc that ui/deps.env pins in .pion and puts it in the job's environment.
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Linux Pion toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        source ui/deps.env
+        PION_REV="$PION_REV" bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
+        {
+          echo "PION_SRC=$PWD/.pion"
+          echo "PIONC=$PWD/.pion/out/pionc2"
+          echo "PION_QBE=$PWD/.pion/out/qbe"
+          echo "PION_RT_LIB=$PWD/.pion/out/libpionrt.a"
+        } >> "$GITHUB_ENV"

@@ -1,0 +1,118 @@
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+// The revision distinguishes edits that keep the same number of lines. The
+// cache lives in one surface's store and is cleared when its Profile changes.
+#derive(Eq)
+struct BoostCssKey {
+  host : String
+  lines : Int
+  revision : String
+}
+
+#derive(Eq)
+pub struct BoostCssRead {
+  key : BoostCssKey
+  epoch : Int
+  css : Option[String]
+  failed : Bool
+}
+
+fn boost_css_key(b : BoostItem) -> BoostCssKey {
+  BoostCssKey::{ host: b.host, lines: b.custom_css_lines, revision: b.custom_css_revision }
+}
+
+fn boost_css_read(store : SidebarStore, b : BoostItem) -> Option[BoostCssRead] {
+  let key = boost_css_key(b)
+  for read in store.boost_css_reads.get() {
+    if read.key == key { return Some(read) }
+  }
+  None
+}
+
+fn boost_css_value(store : SidebarStore, b : BoostItem) -> Option[String] {
+  if !b.custom_css_omitted { return Some(b.custom_css) }
+  match boost_css_read(store, b) { Some(read) => read.css; None => None }
+}
+
+fn boost_css_placeholder(store : SidebarStore, b : BoostItem) -> String {
+  if boost_css_value(store, b) is Some(_) { return "/* CSS for " + b.host + " */" }
+  if boost_css_read(store, b) is Some(read) && read.failed { return "Could not load CSS" }
+  "Loading CSS…"
+}
+
+fn boost_prune_css_reads(store : SidebarStore, boosts : Array[BoostItem]) -> Unit {
+  let reads = store.boost_css_reads.untracked()
+  if reads.length() == 0 { return }
+  let keep : Array[BoostCssRead] = []
+  for b in boosts {
+    if !b.custom_css_omitted { continue }
+    let key = boost_css_key(b)
+    for read in reads { if read.key == key { keep.push(read) } }
+  }
+  if keep.length() != reads.length() { store.boost_css_reads.set(keep) }
+}
+
+#derive(Json)
+#json(rename_all = "camelCase")
+struct GetBoostCssParams {
+  host : String
+  profile_id : String
+}
+
+fn boost_request_css(store : SidebarStore, key : BoostCssKey) -> Unit {
+  let reads = store.boost_css_reads.untracked()
+  for read in reads { if read.key == key && !read.failed { return } }
+  store.boost_css_epoch.v += 1
+  let next : Array[BoostCssRead] = []
+  for read in reads { if read.key.host != key.host { next.push(read) } }
+  next.push(BoostCssRead::{ key, epoch: store.boost_css_epoch.v, css: None, failed: false })
+  store.boost_css_reads.set(next)
+  (store.invoke)("getBoostCss", json::to_string(GetBoostCssParams::{
+    host: key.host, profile_id: store.active_profile_id.untracked(),
+  }))
+}
+
+fn boost_css_reply(store : SidebarStore, epoch : Int, ok : Bool, raw : String) -> Unit {
+  let next = store.boost_css_reads.untracked().copy()
+  for i, read in next {
+    if read.epoch != epoch { continue }
+    let mut css : Option[String] = None
+    if ok && json::parse(raw) is Ok(payload) &&
+      jv_str(payload, "host", "") == read.key.host &&
+      jv_str(payload, "customCssRevision", "") == read.key.revision &&
+      json::obj_get(payload, "customCss") is Some(json::JsonValue::JStr(text)) {
+      css = Some(text)
+    }
+    next[i] = BoostCssRead::{ ..read, css, failed: css is None }
+    store.boost_css_reads.set(next)
+    return
+  }
+}
+
+/// Both editors read the same snapshot/cached value. Leave text alone when it
+/// differs from the last saved value, including while a replacement is in flight.
+fn boost_watch_css(root : view::View, store : SidebarStore, host : () -> String, open : () -> Bool, css : ui::Field, kept : signals::Ref[String]) -> Unit {
+  let confirmed = signals::computed(fn(_) -> BoostItem {
+    let site = host()
+    let snap = store.snapshot.get()
+    if !snap.boosts_known { return boost_find(store, site).unwrap_or(BoostItem::blank(site)) }
+    for b in snap.boosts { if b.host == site { return b } }
+    BoostItem::blank(site)
+  })
+  root.reacts(fn() -> Option[(String, BoostCssKey)] {
+    let b = confirmed.get()
+    if !open() || !b.custom_css_omitted || store.is_off_the_record.get() { return None }
+    Some((store.active_profile_id.get(), boost_css_key(b)))
+  }, fn(read) {
+    if read is Some((_, key)) { boost_request_css(store, key) }
+  }, at_start=true)
+  root.reacts(fn() { boost_css_value(store, confirmed.get()) }, fn(now) {
+    if now is Some(text) {
+      if css.text() == kept.v && !css.composing() { css.set(text) }
+      kept.v = text
+    }
+  }, at_start=true)
+}

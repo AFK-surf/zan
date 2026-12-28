@@ -1,0 +1,68 @@
+// Right-edge sidebar remains permanently banned (PDR-002 / PDR-008):
+// legacy snapshots carrying `sidebarMode: "icon_rail"` / `sidebarSide: "right"`
+// stay on the left, emit zero RPCs, and never surface Sidebar Position in Settings.
+
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+/// `rail_snapshot` with a legacy `sidebarSide` field (`""` omits it).
+fn side_snapshot(mode : String, width : Int, side : String, dark~ : Bool = false, extra~ : String = "") -> String {
+  let side_json = if side == "" { "" } else { ",\"sidebarSide\":\"\{side}\"" }
+  rail_snapshot(mode, width, dark=dark, extra=side_json + extra)
+}
+
+/// Settings opened after applying a legacy `sidebarMode` + `sidebarSide` snapshot.
+fn side_settings(id : Int, mode : String, side : String, calls : Array[String]) -> (ui::Tester, SidebarStore) {
+  let (t, store) = rows_open(id, "all", calls=calls)
+  let snap = look_snapshot(false, "up-to-date", "all")
+    .replace("\"windowId\":\"w-look\"", "\"windowId\":\"w-look-\{id}\",\"sidebarMode\":\"\{mode}\",\"sidebarSide\":\"\{side}\"")
+  store.apply_snapshot(parse_snapshot_json(snap))
+  t.run_for(400.0)
+  t.draw()
+  (t, store)
+}
+
+test "Right-edge sidebar removed: legacy sidebarSide values are ignored with zero RPCs" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(4401, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    for side in ["", "left", "right", "Right", "trailing", "end"] {
+      store.apply_snapshot(parse_snapshot_json(side_snapshot("icon_rail", 60, side)))
+      debug_assert(!store.sidebar_rail_active.get(), "legacy side \"\{side}\" stays Arc")
+      debug_assert(store.sidebar_width.get() == 240, "legacy 60pt width does not overwrite Arc width")
+    }
+    debug_assert(calls.length() == 0, "legacy snapshots emit zero RPCs")
+  })
+}
+
+test "Settings: Sidebar Position stays hidden even when legacy snapshot sends icon_rail + right" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = side_settings(4404, "icon_rail", "right", calls)
+    debug_assert(!store.sidebar_rail_active.get(), "mode normalized to Arc")
+    debug_assert(t.find("Sidebar Style") is None, "Sidebar Style is hidden")
+    debug_assert(t.find("Sidebar Position") is None, "Sidebar Position is hidden")
+    debug_assert(t.query(view::Role::Button, label="Sidebar Position: Right") is None, "no Right button")
+    debug_assert(!calls.contains("setSidebarMode:{\"mode\":\"arc\"}"), "no reentrant setSidebarMode RPC sent")
+    lg::assert_apple_ui(t, label="settings-side-hidden")
+    debug_assert(t.contrast_faults().length() == 0, "settings contrast faults: \{t.contrast_faults().join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "Settings: search does not expose Sidebar Style or Sidebar Position keywords" {
+  with_zan_test_globals(fn() {
+    for word in ["left", "position", "expanded", "sidebar style", "sidebar position"] {
+      debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" must not match Sidebar & Toolbar")
+      debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome_rail), "\"\{word}\" must not match rail keywords")
+    }
+    for word in ["collapsed", "icon rail"] {
+      debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" must not match base Sidebar & Toolbar")
+    }
+    for word in ["top address toolbar", "expand sidebar on hover"] {
+      debug_assert(shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" still finds Sidebar & Toolbar")
+    }
+  })
+}

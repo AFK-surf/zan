@@ -1,0 +1,227 @@
+///| Unit tests for mobile tab list, incognito isolation, auto-archive, undo, swipe-right, and snapshot persistence.
+
+test "default settings match product defaults" {
+  let s = MobileSettings::default()
+  debug_assert(s.open_to == OpenTo::Search, "default open_to is Search")
+  debug_assert(s.search_engine == SearchEngine::Google, "default engine is Google")
+  debug_assert(s.archive_after == ArchiveAfter::Hours24, "default archive_after is 24h")
+  debug_assert(!s.sync_feature_enabled, "default sync_feature_enabled is false")
+}
+
+test "sync_feature_enabled persists through snapshot JSON and defaults false for legacy JSON" {
+  let tm = TabManager::new()
+  debug_assert(!tm.settings.sync_feature_enabled, "starts disabled")
+  tm.settings = MobileSettings::{ ..tm.settings, sync_feature_enabled: true }
+  let snap = tm.snapshot_json()
+  debug_assert(snap.contains("\"sync_feature_enabled\":true"), "snapshot persists sync_feature_enabled=true")
+  let restored = match TabManager::from_snapshot_json(snap) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.settings.sync_feature_enabled, "restored sync_feature_enabled is true")
+
+  let legacy = "{\"tabs\":[],\"archived_tabs\":[],\"active_tab_id\":null,\"settings\":{\"open_to\":\"search\",\"search_engine\":\"google\",\"archive_after\":\"24h\"},\"next_id\":1}"
+  let from_legacy = match TabManager::from_snapshot_json(legacy) {
+    Ok(v) => v
+    Err(e) => panic("legacy decode failed: " + e)
+  }
+  debug_assert(!from_legacy.settings.sync_feature_enabled, "legacy snapshot without key defaults to false")
+}
+
+test "normal and incognito tabs stay isolated and incognito never mutates normal snapshot" {
+  let tm = TabManager::new()
+  let a = tm.open_tab("https://example.com/a", "A", 1000L)
+  let _ = tm.open_tab("https://example.com/b", "B", 1500L)
+  debug_assert(tm.select_tab(a.id, 1800L), "select A")
+  let snap_before = tm.snapshot_json()
+
+  let p1 = tm.open_tab("https://secret.example.com/notes", "Secret", 2000L, incognito=true)
+  debug_assert(p1.incognito && tm.incognito_mode, "incognito active")
+  debug_assert(tm.incognito_tabs.length() == 1 && tm.tabs.length() == 2, "separate lists")
+  let snap_during = tm.snapshot_json()
+  debug_assert(snap_during == snap_before, "incognito open must not alter normal snapshot: " + snap_during)
+
+  let _ = tm.swipe_right(p1.id, 2500L)
+  tm.set_incognito_mode(false)
+  debug_assert(tm.active_tab_id == Some(a.id), "leaving incognito restores previously active normal tab A")
+  let snap_after = tm.snapshot_json()
+  debug_assert(snap_after == snap_before, "incognito lifecycle leaves snapshot byte-identical")
+
+  let restored = match TabManager::from_snapshot_json(snap_after) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.tabs.length() == 2 && restored.active_tab_id == Some(a.id), "normal tabs & active restored")
+  debug_assert(restored.incognito_tabs.length() == 0 && !restored.incognito_mode, "no incognito restored")
+}
+
+test "auto_archive deterministically archives stale normal tabs and undo_archive restores them" {
+  let tm = TabManager::new()
+  let t1 = tm.open_tab("https://example.com/old", "Old", 1000L)
+  let t2 = tm.open_tab("https://example.com/fresh", "Fresh", 80000000L)
+  let _ = tm.open_tab("https://private.example.com", "Private", 1000L, incognito=true)
+
+  let archived_ids = tm.auto_archive(86401000L)
+  debug_assert(archived_ids.length() == 1 && archived_ids[0] == t1.id, "only stale normal tab archived")
+  debug_assert(tm.tabs.length() == 1 && tm.tabs[0].id == t2.id, "fresh tab kept")
+  debug_assert(tm.archived_tabs.length() == 1 && tm.archived_tabs[0].archived_at_ms == Some(86401000L), "archived timestamp recorded")
+  debug_assert(tm.incognito_tabs.length() == 1, "incognito not auto-archived into archive list")
+
+  debug_assert(tm.undo_archive(t1.id, 86402000L), "undo_archive succeeds")
+  debug_assert(tm.archived_tabs.length() == 0 && tm.tabs.length() == 2, "tab restored to active list")
+  debug_assert(tm.active_tab_id == Some(t1.id), "restored tab becomes active")
+
+  tm.settings = MobileSettings::{ ..tm.settings, archive_after: ArchiveAfter::Never }
+  debug_assert(tm.auto_archive(999999999999L).length() == 0, "Never archives nothing")
+}
+
+test "swipe_right goes back when history exists, otherwise archives normal or closes incognito" {
+  let tm = TabManager::new()
+  let t1 = tm.open_tab("https://example.com/a", "A", 1000L)
+  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/b", "B", true), "nav updated")
+  debug_assert(tm.swipe_right(t1.id, 3000L) == SwipeRightOutcome::GoBack, "goes back when can_go_back")
+
+  debug_assert(tm.update_tab_nav(t1.id, "https://example.com/a", "A", false), "back to root")
+  debug_assert(tm.swipe_right(t1.id, 5000L) == SwipeRightOutcome::Archived(t1.id), "archives normal tab at root")
+  debug_assert(tm.tabs.length() == 0 && tm.archived_tabs.length() == 1, "moved to archived")
+
+  let p1 = tm.open_tab("https://private.example.com", "P", 6000L, incognito=true)
+  debug_assert(tm.swipe_right(p1.id, 7000L) == SwipeRightOutcome::ClosedIncognito(p1.id), "closes incognito at root")
+  debug_assert(tm.incognito_tabs.length() == 0 && tm.archived_tabs.length() == 1, "incognito not archived")
+}
+
+test "from_snapshot_json deduplicates IDs, drops incognito/empty entries, and clamps next_id" {
+  let raw = "{\"tabs\":[{\"id\":\"tab-5\",\"url\":\"https://example.com/a\",\"title\":\"A\",\"last_active_ms\":100},{\"id\":\"tab-5\",\"url\":\"https://example.com/dup\",\"title\":\"Dup\",\"last_active_ms\":101},{\"id\":\"\",\"url\":\"https://example.com/empty\",\"title\":\"Empty\",\"last_active_ms\":102},{\"id\":\"tab-7\",\"url\":\"https://secret.example.com\",\"title\":\"Incog\",\"incognito\":true,\"last_active_ms\":103}],\"archived_tabs\":[{\"id\":\"tab-5\",\"url\":\"https://example.com/dup-arch\",\"title\":\"DupArch\",\"last_active_ms\":40},{\"id\":\"tab-9\",\"url\":\"https://example.com/b\",\"title\":\"B\",\"last_active_ms\":50,\"archived_at_ms\":90}],\"active_tab_id\":\"tab-999\",\"next_id\":2}"
+  let restored = match TabManager::from_snapshot_json(raw) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.tabs.length() == 1 && restored.tabs[0].id == "tab-5", "deduped and rejected empty/incognito")
+  debug_assert(restored.archived_tabs.length() == 1 && restored.archived_tabs[0].id == "tab-9", "cross-list duplicate rejected")
+  debug_assert(restored.active_tab_id == Some("tab-5"), "dangling active_tab_id falls back to last normal tab")
+  let fresh = restored.open_tab("https://example.com/c", "C", 200L)
+  debug_assert(fresh.id == "tab-10", "next_id advances past max seen tab-9, got: " + fresh.id)
+}
+
+test "from_snapshot_json rejects incog- prefixed IDs so incognito nav never writes into normal snapshot" {
+  let raw = "{\"tabs\":[{\"id\":\"incog-1\",\"url\":\"https://example.com/poison\",\"title\":\"Poison\",\"last_active_ms\":100},{\"id\":\"tab-1\",\"url\":\"https://example.com/ok\",\"title\":\"Ok\",\"last_active_ms\":200}],\"archived_tabs\":[{\"id\":\"incog-2\",\"url\":\"https://example.com/p2\",\"title\":\"P2\",\"last_active_ms\":50}]}"
+  let restored = match TabManager::from_snapshot_json(raw) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.tabs.length() == 1 && restored.tabs[0].id == "tab-1", "incog-1 dropped from normal tabs")
+  debug_assert(restored.archived_tabs.length() == 0, "incog-2 dropped from archived tabs")
+  let snap_before = restored.snapshot_json()
+  let p = restored.open_tab("https://secret.example.com/1", "Secret 1", 300L, incognito=true)
+  debug_assert(restored.update_tab_nav(p.id, "https://secret.example.com/2", "Secret 2", true), "incognito nav")
+  debug_assert(restored.snapshot_json() == snap_before, "normal snapshot byte-identical after incognito nav")
+}
+
+test "passive nav updates do not refresh archive clock, 24h boundary is exact, and restored selection behaves consistently" {
+  let tm = TabManager::new()
+  let t1 = tm.open_tab("https://example.com/1", "One", 1000L)
+  let t2 = tm.open_tab("https://example.com/2", "Two", 2000L)
+  debug_assert(tm.select_tab(t1.id, 3000L), "select t1 at 3000ms")
+
+  // Passive title/URL update on background tab t2 does NOT extend its last_active_ms (2000L).
+  debug_assert(tm.update_tab_nav(t2.id, "https://example.com/2#ping", "Two (1 unread)", false), "passive nav update")
+  debug_assert(tm.tabs[1].last_active_ms == 2000L, "passive update must preserve last_active_ms")
+
+  // 1ms before 24h boundary for t2: nothing archived.
+  debug_assert(tm.auto_archive(2000L + 86400000L - 1L).length() == 0, "kept 1ms before 24h")
+  // Snapshot & restore before boundary preserves selected tab and last_active_ms identically.
+  let restored = match TabManager::from_snapshot_json(tm.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored.active_tab_id == Some(t1.id), "restored active tab is t1")
+  debug_assert(restored.auto_archive(2000L + 86400000L - 1L).length() == 0, "restored kept 1ms before 24h")
+
+  // At exact 24h for t2 (still 1000ms before 24h for t1): only t2 archived; active tab remains t1.
+  let arch1 = restored.auto_archive(2000L + 86400000L)
+  debug_assert(arch1.length() == 1 && arch1[0] == t2.id, "t2 archived at exact 24h despite passive title updates")
+  debug_assert(restored.active_tab_id == Some(t1.id), "active tab t1 remains selected")
+
+  // Explicit user touch_tab refreshes t1's last_active_ms so it survives 3000L + 86400000L.
+  debug_assert(restored.touch_tab(t1.id, 50000000L), "explicit touch refreshes t1")
+  debug_assert(restored.update_tab_nav(t1.id, "https://example.com/1b", "One B", true), "set can_go_back")
+  debug_assert(restored.clear_can_go_back(t1.id), "clear_can_go_back succeeds")
+  debug_assert(!restored.tabs[0].can_go_back && restored.tabs[0].url == "https://example.com/1b" && restored.tabs[0].title == "One B" && restored.tabs[0].last_active_ms == 50000000L, "clear_can_go_back preserves url/title/last_active_ms")
+  debug_assert(restored.auto_archive(3000L + 86400000L).length() == 0, "touched t1 survives original 24h deadline")
+  let arch2 = restored.auto_archive(50000000L + 86400000L)
+  debug_assert(arch2.length() == 1 && arch2[0] == t1.id, "touched t1 archives at new 24h deadline")
+  debug_assert(restored.active_tab_id == None, "no active tab after all archived")
+}
+
+test "initial_startup_surface routes OpenTo::Spaces directly to Spaces regardless of open tabs" {
+  let tm = TabManager::new(settings=MobileSettings::{ ..MobileSettings::default(), open_to: OpenTo::Spaces })
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Spaces, "empty tabs with OpenTo::Spaces -> Spaces")
+
+  let _ = tm.open_tab("https://zan.bz/docs", "Docs", 1000L)
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Spaces, "normal active tab with OpenTo::Spaces -> Spaces")
+
+  let _ = tm.open_tab("https://private.example.com", "Private", 2000L, incognito=true)
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Spaces, "incognito tab with OpenTo::Spaces -> Spaces")
+}
+
+test "initial_startup_surface routes OpenTo::Search to valid active normal tab or Search fallback" {
+  let tm = TabManager::new()
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "no tabs -> Search")
+
+  // Incognito-only session must never leak into startup surface.
+  let p1 = tm.open_tab("https://private.example.com", "Private", 1000L, incognito=true)
+  debug_assert(tm.active_tab_id == Some(p1.id), "precondition: incognito tab is currently active")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "incognito-only -> Search")
+
+  // Opening a normal tab makes it the startup ActiveTab; subsequent incognito tabs do not override it.
+  let t1 = tm.open_tab("https://zan.bz/one", "One", 2000L, incognito=false)
+  let t2 = tm.open_tab("https://zan.bz/two", "Two", 2500L, incognito=false)
+  debug_assert(tm.select_tab(t1.id, 3000L), "select t1")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::ActiveTab(t1.id), "valid active normal tab -> ActiveTab(t1)")
+
+  let _ = tm.open_tab("https://private.example.com/2", "Private 2", 3500L, incognito=true)
+  debug_assert(tm.initial_startup_surface() == StartupSurface::ActiveTab(t1.id), "incognito tab does not interfere with normal startup tab")
+
+  // Archiving all normal tabs falls back to Search.
+  debug_assert(tm.archive_tab(t1.id, 4000L), "archive t1")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::ActiveTab(t2.id), "falls back to remaining normal tab t2")
+  debug_assert(tm.archive_tab(t2.id, 4100L), "archive t2")
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "no remaining normal tabs -> Search")
+
+  // Defensive checks: dangling active_normal_tab_id or incognito-flagged tab in self.tabs -> Search.
+  let t3 = tm.open_tab("https://zan.bz/three", "Three", 5000L, incognito=false)
+  tm.tabs = []
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "dangling active_normal_tab_id -> Search")
+
+  tm.tabs = [MobileTab::{ ..t3, incognito: true }]
+  debug_assert(tm.initial_startup_surface() == StartupSurface::Search, "incognito-flagged tab in self.tabs -> Search")
+}
+
+test "initial_startup_surface preserves OpenTo::Spaces and Search routing across snapshot cold-relaunch roundtrip" {
+  let tm_spaces = TabManager::new(settings=MobileSettings::{ ..MobileSettings::default(), open_to: OpenTo::Spaces })
+  let _ = tm_spaces.open_tab("https://zan.bz/work", "Work", 1000L)
+  let _ = tm_spaces.open_tab("https://private.example.com", "Private", 1500L, incognito=true)
+  let restored_spaces = match TabManager::from_snapshot_json(tm_spaces.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored_spaces.settings.open_to == OpenTo::Spaces, "OpenTo::Spaces persisted")
+  debug_assert(restored_spaces.initial_startup_surface() == StartupSurface::Spaces, "cold relaunch with OpenTo::Spaces -> Spaces")
+
+  let tm_search = TabManager::new()
+  let t1 = tm_search.open_tab("https://zan.bz/home", "Home", 2000L)
+  let _ = tm_search.open_tab("https://private.example.com/x", "Private", 2500L, incognito=true)
+  let restored_search = match TabManager::from_snapshot_json(tm_search.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored_search.initial_startup_surface() == StartupSurface::ActiveTab(t1.id), "cold relaunch with OpenTo::Search + normal tab -> ActiveTab")
+
+  let tm_incog_only = TabManager::new()
+  let _ = tm_incog_only.open_tab("https://private.example.com/only", "Only Private", 3000L, incognito=true)
+  let restored_incog = match TabManager::from_snapshot_json(tm_incog_only.snapshot_json()) {
+    Ok(v) => v
+    Err(e) => panic("snapshot decode failed: " + e)
+  }
+  debug_assert(restored_incog.initial_startup_surface() == StartupSurface::Search, "cold relaunch after incognito-only -> Search")
+}

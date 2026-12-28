@@ -1,0 +1,2775 @@
+///| Pure `ui::Tester` end-to-end smoke, lifecycle, partition-drop, and `mobile_audit` tests for Zan Mobile.
+
+import "fs"
+import "hostapi"
+import "mobile_audit"
+import "mobile_core"
+import "mobile_tokens"
+import "signals"
+import "ui"
+
+fn assert_all_views_closed(t : ui::Tester, label : String) -> Unit {
+  let mut opens = 0
+  let mut closes = 0
+  for ev in t.views() {
+    if ev.starts_with("open ") { opens += 1 }
+    if ev.starts_with("close ") { closes += 1 }
+  }
+  debug_assert(opens == closes, "\{label}: opens=\{opens} != closes=\{closes}")
+  debug_assert(t.native_nodes().length() == 0, "\{label}: native_nodes remaining")
+}
+
+fn drops_since(t : ui::Tester, start : Int, partition : String) -> Int {
+  let drops = t.browser_drops()
+  let mut count = 0
+  for i in start..<drops.length() {
+    if drops[i] == partition { count += 1 }
+  }
+  count
+}
+
+fn make_tester(state : MobileAppState, android~ : Bool = false, dark~ : Bool = false) -> ui::Tester {
+  let dark_sig = signals::signal(dark)
+  let t = ui::Tester::tree(
+    fn(root) { app_root_with_state(root, state, dark=fn() { dark_sig.get() }) },
+    w=390.0, h=844.0, platform=if android { 2 } else { 1 },
+  )
+  t.frame()
+  t
+}
+
+test "typing in SearchField drives real NativeView::browser, page_at() sync, and RendererExited recovery" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let said = t.drive("timeout 3000\ntap Search or enter website\ntype zan mobile\nenter\nwait 200", max=12000)
+  debug_assert(said.contains("DRIVE PASS"), said.join("\n"))
+
+  let tab_id = match state.active_tab_id() { Some(id) => id; None => panic("expected active tab") }
+  let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic("expected NativeView::browser") }
+  debug_assert(t.view_stands(nv) is Some(_), "NativeView::browser must stand")
+  debug_assert(t.browser_partition(nv.id()) == Some("zan-default"), "normal partition")
+  debug_assert(t.browser_persistent(nv.id()), "normal browser must be persistent")
+  debug_assert(nv.page_at().0 == "https://www.google.com/search?q=zan%20mobile", "committed search URL")
+
+  now.v = 2000L
+  t.browser_follows(nv.id(), "https://example.com/article")
+  t.browser_page(nv.id(), title="Article")
+  t.frame()
+  let tab = match state.tab_by_id(tab_id) { Some(x) => x; None => panic("tab missing") }
+  debug_assert(tab.url == "https://example.com/article" && tab.title == "Article" && tab.can_go_back, "page_at synced")
+
+  // Provisional LoadFailed keeps committed URL and records tab-scoped error.
+  t.browser_fails(nv.id(), "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/down")
+  t.frame()
+  debug_assert(state.error_for(tab_id) == "offline", "tab-scoped error recorded")
+  let tab_after_fail = match state.tab_by_id(tab_id) { Some(x) => x; None => panic("tab missing") }
+  debug_assert(tab_after_fail.url == "https://example.com/article", "committed URL preserved on LoadFailed")
+
+  // RendererExited marks slot dead so next submit rebuilds a fresh NativeView::browser.
+  let old_id = nv.id()
+  t.browser_fails(old_id, "crashed", kind=hostapi::BrowserErrorKind::RendererExited, url="https://example.com/article")
+  t.frame()
+  let _ = state.submit_input("example.com/after-crash")
+  t.frame()
+  let nv2 = match state.browser_for(tab_id) { Some(v) => v; None => panic("expected rebuilt browser") }
+  debug_assert(nv2.id() != old_id, "RendererExited must rebuild a new NativeView")
+  debug_assert(t.view_stands(nv2) is Some(_) && nv2.page_at().0 == "https://example.com/after-crash", "rebuilt browser loaded")
+
+  t.dispose()
+  debug_assert(t.view_stands(nv2) is None, "browser closed on dispose")
+  assert_all_views_closed(t, "search-and-renderer-exited")
+}
+
+test "incognito isolation: fields, per-tab errors, and browser_drop_partition on close and dispose" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Normal tab with failed initial load (no slot) must NOT inherit background incognito errors.
+  let normal_bad = state.open_url("file:///etc/passwd", title="NormalBad")
+  t.frame()
+  debug_assert(state.browser_for(normal_bad.id) is None, "dead normal slot not cached")
+
+  // Unsubmitted incognito typing cleared on leaving incognito and on open_url(incognito=false).
+  state.set_incognito(true)
+  t.frame()
+  state.active_search_field().set("secret draft")
+  state.set_incognito(false)
+  t.frame()
+  debug_assert(state.normal_search_field.text() == "" && state.incognito_search_field.v.text() == "", "draft cleared")
+
+  // Open two incognito tabs (one valid, one failed with no slot).
+  let p1 = state.open_url("https://private.example.com/1", title="P1", incognito=true)
+  let p2 = state.open_url("https://private.example.com/2", title="P2", incognito=true)
+  let p_bad = state.open_url("file:///etc/shadow", title="PBad", incognito=true)
+  t.frame()
+  let p1_nv = match state.browser_for(p1.id) { Some(v) => v; None => panic("p1 view") }
+  debug_assert(!t.browser_persistent(p1_nv.id()), "incognito non-persistent")
+  debug_assert(t.browser_partition(p1_nv.id()) == Some("zan-incognito-" + p1.id), "isolated partition")
+  debug_assert(t.browser_drops().contains("zan-incognito-" + p_bad.id), "failed incognito partition dropped immediately")
+
+  // Switching back to normal mode must NOT drop still-open incognito partitions, and background incognito error must not leak to normal tab.
+  state.select_tab(normal_bad.id)
+  t.frame()
+  debug_assert(!t.browser_drops().contains("zan-incognito-" + p1.id), "switching mode keeps live incognito partition")
+  t.browser_fails(p1_nv.id(), "failed https://private.example.com/secret-token", kind=hostapi::BrowserErrorKind::LoadFailed)
+  t.frame()
+  debug_assert(!state.error_for(normal_bad.id).contains("secret-token"), "normal tab error isolated from background incognito")
+  debug_assert(state.error_for(p1.id).contains("secret-token"), "incognito error kept on p1 only")
+
+  // Closing p2 via swipe_right drops p2's partition; open_url(incognito=false) clears incognito field.
+  state.set_incognito(true)
+  state.active_search_field().set("another secret")
+  let _ = state.open_url("https://example.com/norm", title="Norm", incognito=false)
+  debug_assert(state.incognito_search_field.v.text() == "", "open_url(incognito=false) clears incognito field")
+
+  debug_assert(state.swipe_right(p2.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p2.id), "swipe closes p2")
+  debug_assert(t.browser_drops().contains("zan-incognito-" + p2.id), "swipe close drops p2 partition")
+
+  // dispose() drops remaining live incognito partition p1 and closes all views.
+  t.dispose()
+  debug_assert(t.browser_drops().contains("zan-incognito-" + p1.id), "dispose drops remaining incognito partition")
+  assert_all_views_closed(t, "incognito-full-isolation")
+}
+
+test "invalid initial URL recovers cleanly and Archive Stale respects real clock and swipe/undo lifecycle" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let tab = state.open_url("file:///etc/passwd", title="Bad")
+  t.frame()
+  debug_assert(state.browser_for(tab.id) is None && state.error_for(tab.id) != "", "invalid URL refused")
+
+  let _ = state.submit_input("example.com/recovered")
+  t.frame()
+  let nv = match state.browser_for(tab.id) { Some(v) => v; None => panic("expected recovered browser") }
+  debug_assert(t.view_stands(nv) is Some(_) && nv.page_at().0 == "https://example.com/recovered", "recovered browser stands")
+
+  let priv_tab = state.open_url("https://private.example.com", title="Private", incognito=true)
+  t.frame()
+  debug_assert(state.run_auto_archive().length() == 0, "fresh tab not archived")
+
+  now.v = 1000L + 86400000L
+  let archived = state.run_auto_archive()
+  t.frame()
+  debug_assert(archived.length() == 1 && archived[0] == tab.id, "stale normal tab archived at 86400000ms")
+  debug_assert(state.browser_for(tab.id) is None && state.browser_for(priv_tab.id) is Some(_), "normal closed, incognito kept")
+
+  debug_assert(state.undo_archive(tab.id), "undo_archive restores tab")
+  t.frame()
+  let restored_nv = match state.browser_for(tab.id) { Some(v) => v; None => panic("restored view missing") }
+  debug_assert(t.view_stands(restored_nv) is Some(_), "restored view stands")
+
+  debug_assert(state.swipe_right(tab.id) == mobile_core::SwipeRightOutcome::Archived(tab.id), "swipe archives root tab")
+  debug_assert(state.browser_for(tab.id) is None, "swiped tab closed")
+
+  state.set_incognito(true)
+  state.active_search_field().set("last incog query")
+  debug_assert(state.swipe_right(priv_tab.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(priv_tab.id), "close last incog")
+  debug_assert(state.incognito_search_field.v.text() == "", "closing last incognito tab clears incognito field")
+
+  t.dispose()
+  assert_all_views_closed(t, "recovery-and-archive")
+}
+
+test "walking skeleton passes mobile_audit::assert_mobile_native and assert_idle_quiet on iOS and Android" {
+  for android in [false, true] {
+    for dark in [false, true] {
+      let now = signals::ref_new(1000L)
+      let state = MobileAppState::new(clock=fn() { now.v })
+      let t = make_tester(state, android~, dark~)
+      let tag = (if android { "android" } else { "ios" }) + "-" + (if dark { "dark" } else { "light" })
+      mobile_audit::assert_mobile_native(t, label=tag + "-search", android~)
+      // (the field takes the keys as the page comes)
+      let _ = mobile_audit::walk_on(t, 60)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-search-idle")
+
+      state.shell_tab.set(1)
+      let _ = mobile_audit::walk_on(t, 45)
+      mobile_audit::assert_mobile_native(t, label=tag + "-tabs", android~)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-tabs-idle")
+
+      state.shell_tab.set(2)
+      let _ = mobile_audit::walk_on(t, 45)
+      mobile_audit::assert_mobile_native(t, label=tag + "-settings", android~)
+      mobile_audit::assert_idle_quiet(t, label=tag + "-settings-idle")
+      t.dispose()
+    }
+  }
+}
+
+test "invalid explicit URL never leaks to search, preserves committed page, and shows local error" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Before any tab exists, explicit invalid URL opens no tab and records local validation error.
+  debug_assert(state.submit_input("https://中文.example/") == "", "non-ASCII explicit URL rejected")
+  t.frame()
+  debug_assert(state.active_tab_id() is None, "no tab opened on invalid explicit URL")
+  debug_assert(state.input_error() != "", "local input error shown")
+
+  // Open a real committed page, then submit invalid explicit URLs: page stays intact, zero search requests.
+  let tab = state.open_url("https://example.com/safe", title="Safe")
+  t.frame()
+  debug_assert(state.input_error() == "", "open_url clears prior input error")
+  let nv = match state.browser_for(tab.id) { Some(v) => v; None => panic("expected live browser") }
+
+  for bad in ["https://中文.example/", "https://999.1.2.3/", "http://256.0.0.1/secret"] {
+    debug_assert(state.submit_input(bad) == "", "must reject: " + bad)
+    t.frame()
+    debug_assert(state.input_error() != "", "error shown for: " + bad)
+    debug_assert(nv.page_at().0 == "https://example.com/safe", "committed page preserved for: " + bad)
+  }
+
+  // Subsequent valid navigation clears the input error.
+  debug_assert(state.submit_input("example.com/next") == "https://example.com/next", "valid submit succeeds")
+  t.frame()
+  debug_assert(state.input_error() == "", "valid submit clears input error")
+  debug_assert(nv.page_at().0 == "https://example.com/next", "navigated to valid URL")
+
+  t.dispose()
+  assert_all_views_closed(t, "invalid-explicit-url")
+}
+
+test "live tab async LoadFailed shows tab-scoped retry strip, retries on tap, and auto-dismisses on success" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let t1 = state.open_url("https://example.com/one", title="One")
+  let t2 = state.open_url("https://example.com/two", title="Two")
+  state.select_tab(t1.id)
+  t.frame()
+  let nv1 = match state.browser_for(t1.id) { Some(v) => v; None => panic("t1 view") }
+
+  // Async LoadFailed on live tab t1 keeps committed URL and shows retry strip.
+  t.browser_fails(nv1.id(), "Connection lost", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/retry-target")
+  t.frame()
+  debug_assert(state.error_for(t1.id) == "Connection lost", "t1 error recorded")
+  debug_assert(state.error_for(t2.id) == "", "t2 unaffected")
+  debug_assert(nv1.page_at().0 == "https://example.com/one", "committed page preserved")
+  mobile_audit::assert_mobile_native(t, label="live-load-failed-retry-strip", android=false)
+
+  // Switching to t2 hides the retry strip (no cross-tab leakage); switching back restores it.
+  state.select_tab(t2.id)
+  t.frame()
+  debug_assert(state.active_banner_key() == "", "t2 has no error banner")
+  state.select_tab(t1.id)
+  t.frame()
+  debug_assert(state.active_banner_key() == t1.id, "t1 error banner restored on switch back")
+
+  // Tapping Retry re-submits the failed URL and auto-dismisses the strip on load success.
+  let said = t.drive("timeout 3000\ntap Retry\nwait 200", max=12000)
+  debug_assert(said.contains("DRIVE PASS"), said.join("\n"))
+  t.frame()
+  debug_assert(nv1.page_at().0 == "https://example.com/retry-target", "retry loaded failed URL")
+  debug_assert(state.error_for(t1.id) == "", "error cleared on load success")
+  debug_assert(state.active_banner_key() == "", "retry strip auto-dismissed")
+
+  t.dispose()
+  assert_all_views_closed(t, "live-load-failed-retry")
+}
+
+test "passive page_at() title updates do not extend archive clock, while explicit user submit does" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  let bg = state.open_url("https://example.com/bg", title="BG")
+  let fg = state.open_url("https://example.com/fg", title="FG")
+  let bg_nv = match state.browser_for(bg.id) { Some(v) => v; None => panic("bg view") }
+  t.frame()
+
+  // Background page passively updates title 1ms before 24h deadline: must NOT refresh last_active_ms.
+  now.v = 1000L + 86400000L - 1L
+  t.browser_page(bg_nv.id(), title="BG (99 unread)")
+  t.frame()
+  debug_assert(state.run_auto_archive().length() == 0, "kept 1ms before 24h")
+
+  // Active user submit on fg refreshes fg's last_active_ms, while bg archives at exact 24h.
+  let _ = state.submit_input("example.com/fg-active")
+  t.frame()
+  now.v = 1000L + 86400000L
+  let archived = state.run_auto_archive()
+  t.frame()
+  debug_assert(archived.length() == 1 && archived[0] == bg.id, "bg archived at 24h despite passive title update")
+  debug_assert(state.browser_for(bg.id) is None && state.browser_for(fg.id) is Some(_), "fg kept alive by user submit")
+
+  t.dispose()
+  assert_all_views_closed(t, "passive-nav-archive-clock")
+}
+
+test "parameterized lifecycle matrix: normal/incognito x create_fail/LoadFailed/RendererExited(rebuilt+unrebuilt) x switch/close/dispose" {
+  for incognito in [false, true] {
+    for fault in ["create_fail", "load_failed", "renderer_exited", "renderer_exited_unrebuilt"] {
+      for end_action in ["switch", "close", "dispose"] {
+        let cell = (if incognito { "incog" } else { "normal" }) + "/" + fault + "/" + end_action
+        let now = signals::ref_new(1000L)
+        let state = MobileAppState::new(clock=fn() { now.v })
+        let t = make_tester(state)
+
+        let anchor = state.open_url("https://example.com/anchor", title="Anchor", incognito=false)
+        t.frame()
+        let snap_before_incog = state.snapshot_json()
+        let d0 = t.browser_drops().length()
+
+        let target = if fault == "create_fail" {
+          state.open_url("file:///etc/blocked", title="Blocked", incognito=incognito)
+        } else {
+          state.open_url("https://example.com/live", title="Live", incognito=incognito)
+        }
+        t.frame()
+        let part = if incognito { "zan-incognito-" + target.id } else { "zan-default" }
+
+        if fault == "create_fail" {
+          debug_assert(state.browser_for(target.id) is None, cell + ": no slot on create_fail")
+          debug_assert(state.error_for(target.id) != "", cell + ": target error recorded")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": anchor error isolated")
+          if incognito {
+            debug_assert(drops_since(t, d0, part) == 1, cell + ": failed incognito dropped exactly once immediately")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated")
+          }
+        } else if fault == "load_failed" {
+          let nv = match state.browser_for(target.id) { Some(v) => v; None => panic(cell + ": expected view") }
+          debug_assert(t.browser_persistent(nv.id()) == !incognito, cell + ": persistent contract")
+          debug_assert(t.browser_partition(nv.id()) == Some(part), cell + ": partition contract")
+          let d1 = t.browser_drops().length()
+          t.browser_fails(nv.id(), "err-" + target.id, kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/fail")
+          t.frame()
+          debug_assert(state.error_for(target.id) == "err-" + target.id, cell + ": load_failed recorded")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": anchor unaffected by load_failed")
+          if incognito {
+            debug_assert(drops_since(t, d1, part) == 0, cell + ": live incognito partition kept on LoadFailed")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated")
+          }
+        } else {
+          let nv = match state.browser_for(target.id) { Some(v) => v; None => panic(cell + ": expected view") }
+          let old_id = nv.id()
+          debug_assert(t.browser_persistent(old_id) == !incognito, cell + ": persistent before crash")
+          debug_assert(t.browser_partition(old_id) == Some(part), cell + ": partition before crash")
+          let d1 = t.browser_drops().length()
+          t.browser_fails(old_id, "crash-" + target.id, kind=hostapi::BrowserErrorKind::RendererExited, url="https://example.com/live")
+          t.frame()
+          debug_assert(state.error_for(target.id) == "crash-" + target.id, cell + ": crash recorded")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": anchor unaffected by crash")
+          if incognito {
+            debug_assert(drops_since(t, d1, part) == 0, cell + ": crash alone must not drop incognito partition")
+          }
+
+          if fault == "renderer_exited" {
+            let d2 = t.browser_drops().length()
+            let _ = state.submit_input("example.com/rebuilt")
+            t.frame()
+            let nv2 = match state.browser_for(target.id) { Some(v) => v; None => panic(cell + ": expected rebuilt view") }
+            debug_assert(nv2.id() != old_id, cell + ": rebuilt instance ID must change")
+            debug_assert(t.view_stands(nv2) is Some(_) && nv2.page_at().0 == "https://example.com/rebuilt", cell + ": rebuilt view stands")
+            debug_assert(t.browser_persistent(nv2.id()) == !incognito, cell + ": persistent preserved after rebuild")
+            debug_assert(t.browser_partition(nv2.id()) == Some(part), cell + ": partition preserved after rebuild")
+            debug_assert(state.error_for(target.id) == "", cell + ": error cleared after rebuild")
+            if incognito {
+              debug_assert(drops_since(t, d2, part) == 0, cell + ": live incognito partition MUST NOT drop on RendererExited rebuild")
+              debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated after rebuild")
+            }
+          }
+        }
+
+        let d_end = t.browser_drops().length()
+        if end_action == "switch" {
+          state.select_tab(anchor.id)
+          t.frame()
+          debug_assert(state.active_tab_id() == Some(anchor.id), cell + ": switched to anchor")
+          debug_assert(state.error_for(anchor.id) == "", cell + ": no error leak after switch")
+          if incognito {
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated after switch")
+            debug_assert(drops_since(t, d_end, part) == 0, cell + ": switching away must not drop incognito partition")
+          }
+          let d_disp = t.browser_drops().length()
+          t.dispose()
+          if incognito { debug_assert(drops_since(t, d_disp, part) == 1, cell + ": incognito partition dropped on dispose") }
+        } else if end_action == "close" {
+          let outcome = state.swipe_right(target.id)
+          t.frame()
+          if incognito {
+            debug_assert(outcome == mobile_core::SwipeRightOutcome::ClosedIncognito(target.id), cell + ": closed incognito")
+            debug_assert(drops_since(t, d_end, part) == 1, cell + ": incognito partition dropped on close")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated on close")
+          } else {
+            debug_assert(outcome == mobile_core::SwipeRightOutcome::Archived(target.id), cell + ": archived normal")
+            debug_assert(state.browser_for(target.id) is None, cell + ": normal slot closed")
+            debug_assert(drops_since(t, d_end, "zan-default") == 0, cell + ": default partition never dropped")
+          }
+          t.dispose()
+        } else {
+          t.dispose()
+          if incognito {
+            debug_assert(drops_since(t, d_end, part) == 1, cell + ": incognito partition dropped on dispose")
+            debug_assert(state.snapshot_json() == snap_before_incog, cell + ": snapshot byte-isolated on dispose")
+          } else {
+            debug_assert(drops_since(t, d_end, "zan-default") == 0, cell + ": default partition never dropped on dispose")
+          }
+        }
+        assert_all_views_closed(t, cell)
+      }
+    }
+  }
+}
+
+test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, keyboard-open, and 844x390 landscape" {
+  let portrait_cases = [
+    ("390x844", 390.0, 844.0, 59.0, 34.0),
+    ("402x874", 402.0, 874.0, 62.0, 34.0),
+  ]
+  for c in portrait_cases {
+    let (tag, w, h, safe_top, safe_bottom) = c
+    let now = signals::ref_new(1000L)
+    let state = MobileAppState::new(clock=fn() { now.v })
+    let t = ui::Tester::tree(
+      fn(root) {
+        mobile_tokens::provide_safe_area(root, safe_top, safe_bottom)
+        app_root_with_state(root, state, dark=fn() { false })
+      },
+      w~, h~, platform=1,
+    )
+    t.frame()
+    mobile_audit::assert_mobile_native(t, label=tag + "-safe-area-home", android=false)
+
+    let (x, y, rw, rh) = match t.rect_of("Search or enter website") {
+      Some(r) => r
+      None => panic(tag + ": SearchField rect missing")
+    }
+    // One field at the thumb: under the page's head, over the foot's own room.
+    let min_y = safe_top + mobile_tokens::bar_h
+    let max_y = h - mobile_tokens::sp_16
+    debug_assert(rw >= 200.0, "\{tag}: SearchField input width too small: \{rw}")
+    debug_assert(rh > 0.0, "\{tag}: SearchField input height collapsed: \{rh}")
+    debug_assert(x >= 0.0 && x + rw <= w, "\{tag}: SearchField horizontally out of bounds: x=\{x} w=\{rw}")
+    debug_assert(y >= h / 2.0, "\{tag}: SearchField not at the bottom: y=\{y}")
+    debug_assert(y + rh <= max_y, "\{tag}: SearchField in the foot's room: bottom=\{y + rh} > \{max_y}")
+
+    let cx = x + rw / 2.0
+    let cy = y + rh / 2.0
+    let mut found_capsule = false
+    for r in t.drawn_rects() {
+      let (rx, ry, rrw, rrh, _) = r
+      if cx >= rx && cx <= rx + rrw && cy >= ry && cy <= ry + rrh && rrw >= 200.0 && rrh >= 40.0 && rrh <= 64.0 && ry >= min_y && ry + rrh <= max_y {
+        found_capsule = true
+      }
+    }
+    debug_assert(found_capsule, "\{tag}: visible SearchField capsule (w>=200, h>=40) missing inside safe area")
+
+    let said = t.drive("timeout 3000\ntap Search or enter website\ntype zan.bz\nenter\nwait 200", max=12000)
+    debug_assert(said.contains("DRIVE PASS"), tag + ": " + said.join("\n"))
+    let tab_id = match state.active_tab_id() { Some(id) => id; None => panic(tag + ": expected active tab") }
+    let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic(tag + ": expected browser") }
+    debug_assert(nv.page_at().0 == "https://zan.bz", tag + ": navigated to zan.bz")
+    // (the bar's buttons are 44 in its 56)
+    let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 28.0 }
+    let resting_vy1 = match t.view_stands(nv) {
+      Some((vx0, vy0, vx1, vy1, shown)) => {
+        debug_assert(shown, "\{tag}: browser must be shown")
+        debug_assert(vx0 == 0.0 && vx1 == w, "\{tag}: browser not as wide as the screen: \{vx0}..\{vx1}")
+        debug_assert((vy0 - safe_top).abs() < 0.6, "\{tag}: browser starts at \{vy0}, not under the status bar \{safe_top}")
+        debug_assert((bar_top - vy1 - 8.0).abs() < 0.6, "\{tag}: browser ends \{bar_top - vy1} over the reading bar, not 8")
+        vy1
+      }
+      None => panic(tag + ": browser view not standing")
+    }
+
+    // The page's own keyboard: the reading bar goes and the page takes its room.
+    t.set_ime_inset(260.0)
+    t.frame()
+    debug_assert(t.all(view::Role::Button, label="More").length() == 0, "\{tag}: reading bar over the keyboard")
+    match t.view_stands(nv) {
+      Some((_, _, _, k_vy1, _)) => {
+        debug_assert(k_vy1 > resting_vy1 + 30.0, "\{tag}: keyboard open must reclaim the reading bar's space: k_vy1=\{k_vy1} vs resting=\{resting_vy1}")
+        debug_assert(h - k_vy1 <= 48.0, "\{tag}: excessive bottom whitespace while keyboard open: \{h - k_vy1}")
+      }
+      None => panic(tag + ": browser missing while keyboard open")
+    }
+    t.set_ime_inset(0.0)
+    t.frame()
+
+    t.dispose()
+    assert_all_views_closed(t, tag + "-home-searchfield")
+  }
+
+  // Short landscape (844x390 with side safe insets): SearchField and browser both remain visible and non-overlapping.
+  let now_l = signals::ref_new(1000L)
+  let state_l = MobileAppState::new(clock=fn() { now_l.v })
+  let tl = ui::Tester::tree(
+    fn(root) {
+      mobile_tokens::provide_safe_area(root, 0.0, 21.0, left=59.0, right=59.0)
+      app_root_with_state(root, state_l, dark=fn() { false })
+    },
+    w=844.0, h=390.0, platform=1,
+  )
+  tl.frame()
+  let (lx, ly, lrw, lrh) = match tl.rect_of("Search or enter website") {
+    Some(r) => r
+    None => panic("844x390: SearchField rect missing")
+  }
+  debug_assert(lrw >= 200.0 && lrh > 0.0, "844x390: SearchField collapsed: \{lrw}x\{lrh}")
+  debug_assert(lx >= 59.0 && lx + lrw <= 844.0 - 59.0, "844x390: SearchField outside horizontal safe area")
+  debug_assert(ly >= mobile_tokens::bar_h, "844x390: SearchField under NavBar: ly=\{ly}")
+  let _ = state_l.open_url("https://zan.bz", title="Zan")
+  tl.frame()
+  let l_nv = match state_l.active_tab_id() {
+    Some(id) => match state_l.browser_for(id) { Some(v) => v; None => panic("844x390: missing browser") }
+    None => panic("844x390: missing tab")
+  }
+  match tl.view_stands(l_nv) {
+    Some((vx0, vy0, vx1, vy1, shown)) => {
+      debug_assert(shown && vx1 - vx0 >= 400.0 && vy1 - vy0 >= 80.0, "844x390: browser rect invalid")
+      debug_assert(vx0 >= 59.0 && vx1 <= 785.0 && vy1 <= 390.0 - 56.0, "844x390: browser bounds invalid")
+    }
+    None => panic("844x390: browser not standing")
+  }
+  tl.dispose()
+  assert_all_views_closed(tl, "844x390-landscape")
+}
+
+test "crashed tab with back history closes on first swipe_right, consecutive incognito rebuild failures preserve partition, and slotless error offers Retry" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Normal tab with can_go_back=true that crashes must archive on first swipe_right (never stuck in GoBack).
+  let n1 = state.open_url("https://example.com/a", title="A")
+  t.frame()
+  let n1_nv = match state.browser_for(n1.id) { Some(v) => v; None => panic("n1 view") }
+  t.browser_follows(n1_nv.id(), "https://example.com/b")
+  t.frame()
+  debug_assert(match state.tab_by_id(n1.id) { Some(x) => x.can_go_back; None => false }, "n1 has back history")
+  t.browser_fails(n1_nv.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited)
+  t.frame()
+  debug_assert(state.swipe_right(n1.id) == mobile_core::SwipeRightOutcome::Archived(n1.id), "crashed normal tab with back history must archive on first swipe")
+
+  // Incognito tab with back history crashes -> consecutive failed rebuilds keep partition -> swipe_right closes & drops partition.
+  let p1 = state.open_url("https://private.example.com/a", title="PA", incognito=true)
+  t.frame()
+  let p1_nv = match state.browser_for(p1.id) { Some(v) => v; None => panic("p1 view") }
+  let part = "zan-incognito-" + p1.id
+  t.browser_follows(p1_nv.id(), "https://private.example.com/b")
+  t.frame()
+  let d0 = t.browser_drops().length()
+  t.browser_fails(p1_nv.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited, url="file:///etc/fail1")
+  t.frame()
+  // Rebuild #1 fails -> slot is now None, but partition MUST remain alive (tracked in incog_partitions).
+  let _ = state.retry_tab(p1.id)
+  t.frame()
+  debug_assert(state.browser_for(p1.id) is None && state.error_for(p1.id) != "", "rebuild #1 failed without slot")
+  debug_assert(drops_since(t, d0, part) == 0, "rebuild #1 failure must not drop live incognito partition")
+  // Slotless error stage shows a tappable Retry button (and no duplicate top banner).
+  debug_assert(state.active_banner_key() == "", "no duplicate top banner when slotless")
+  debug_assert(t.rect_of("Retry") is Some(_), "slotless error view must expose Retry button")
+  // Rebuild #2 (via Retry tap) also fails -> partition STILL must not drop prematurely.
+  let retry_said = t.drive("timeout 3000\ntap Retry\nwait 200", max=12000)
+  debug_assert(retry_said.contains("DRIVE PASS"), "slotless Retry tap: " + retry_said.join("\n"))
+  debug_assert(drops_since(t, d0, part) == 0, "consecutive rebuild #2 failure must not drop incognito partition")
+  // First swipe_right closes incognito tab and drops its partition exactly once.
+  let d1 = t.browser_drops().length()
+  debug_assert(state.swipe_right(p1.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p1.id), "crashed incognito tab closes on swipe_right")
+  debug_assert(drops_since(t, d1, part) == 1, "closing incognito tab drops partition exactly once")
+
+  t.dispose()
+  assert_all_views_closed(t, "crashed-back-and-consecutive-rebuild")
+}
+
+test "pre-commit async LoadFailed rebuilds on retry/submit, retry_tab refreshes archive clock, and active-tab changes clear input_error" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let t = make_tester(state)
+
+  // Pre-commit async LoadFailed (before first page commit): next submit/retry must rebuild a fresh NativeView.
+  let pre = state.open_url("https://example.com/pre", title="Pre")
+  let pre_nv = match state.browser_for(pre.id) { Some(v) => v; None => panic("pre view") }
+  let pre_old_id = pre_nv.id()
+  debug_assert(pre_nv.page_at().0 == "", "pre-commit view has empty committed URL before frame")
+  state.set_tab_error(pre.id, "async refused", retry_url="https://example.com/pre")
+  let _ = state.retry_tab(pre.id)
+  t.frame()
+  let pre_nv2 = match state.browser_for(pre.id) { Some(v) => v; None => panic("pre rebuilt view") }
+  debug_assert(pre_nv2.id() != pre_old_id, "pre-commit LoadFailed must rebuild NativeView instead of reusing broken handle")
+  debug_assert(pre_nv2.page_at().0 == "https://example.com/pre", "rebuilt pre-commit view loaded")
+
+  // retry_tab refreshes last_active_ms so tab survives original 24h archive deadline.
+  now.v = 50000000L
+  t.browser_fails(pre_nv2.id(), "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/pre")
+  t.frame()
+  let _ = state.retry_tab(pre.id)
+  t.frame()
+  now.v = 1000L + 86400000L
+  debug_assert(state.run_auto_archive().length() == 0, "retry_tab refreshed archive clock")
+
+  // Active-tab changes (swipe_right, run_auto_archive, undo_archive) clear stale input_error.
+  let t2 = state.open_url("https://example.com/second", title="Second")
+  t.frame()
+  debug_assert(state.submit_input("https://中文.example/") == "", "invalid URL sets input_error")
+  debug_assert(state.input_error() != "", "input_error active before swipe")
+  let _ = state.swipe_right(t2.id)
+  debug_assert(state.input_error() == "", "swipe_right changing active tab clears input_error")
+
+  debug_assert(state.submit_input("https://999.1.2.3/") == "", "invalid IP sets input_error")
+  debug_assert(state.input_error() != "", "input_error active before undo_archive")
+  debug_assert(state.undo_archive(t2.id), "undo_archive restores t2")
+  debug_assert(state.input_error() == "", "undo_archive clears input_error")
+
+  debug_assert(state.submit_input("https://中文.example/") == "", "invalid URL sets input_error")
+  now.v = 1000L + 86400000L + 86400000L + 10000L
+  let _ = state.run_auto_archive()
+  debug_assert(state.input_error() == "", "run_auto_archive changing active tab clears input_error")
+
+  t.dispose()
+  assert_all_views_closed(t, "pre-commit-and-input-error-clear")
+}
+
+fn find_mobile_dir(w : World) -> String {
+  for cand in ["mobile", ".", "../.."] {
+    if fs::stat(w, cand + "/deps.env").is_ok() { return cand }
+  }
+  panic("could not locate mobile/deps.env from test cwd")
+}
+
+fn read_repo_file(w : World, path : String) -> String {
+  match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(e) => panic("failed to read " + path + ": " + e.message)
+  }
+}
+
+fn is_hex40(s : String) -> Bool {
+  if s.length() != 40 { return false }
+  let b = s.to_bytes()
+  if b.length() != 40 { return false }
+  for i in 0..<40 {
+    let c = b[i].to_int() & 0xFF
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+fn is_rfc3986_scheme(s : String) -> Bool {
+  if s.length() == 0 { return false }
+  let b = s.to_bytes()
+  if b.length() != s.length() { return false }
+  let first = b[0].to_int() & 0xFF
+  if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return false }
+  for i in 1..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+    if !ok { return false }
+  }
+  true
+}
+
+fn strip_toml_comment(line : String) -> String {
+  let b = line.to_bytes()
+  let mut in_quote = false
+  let mut esc = false
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if in_quote {
+      if esc { esc = false } else if c == 92 { esc = true } else if c == 34 { in_quote = false }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 35 {
+      return line.slice(0, i).trim()
+    }
+  }
+  line.trim()
+}
+
+fn strip_xml_comments(text : String) -> String {
+  let sb = StringBuilder::with_capacity(text.length())
+  let mut pos = 0
+  while pos < text.length() {
+    let tail = text.slice(pos, text.length())
+    let start = tail.index_of("<!--")
+    if start < 0 {
+      sb.write_string(tail)
+      break
+    }
+    sb.write_string(tail.slice(0, start))
+    let after = tail.slice(start + 4, tail.length())
+    let end = after.index_of("-->")
+    if end < 0 { break }
+    pos += start + 4 + end + 3
+  }
+  sb.to_string()
+}
+
+fn strip_c_line_and_block_comments(text : String) -> String {
+  let sb = StringBuilder::with_capacity(text.length())
+  let mut pos = 0
+  while pos < text.length() {
+    let tail = text.slice(pos, text.length())
+    let blk = tail.index_of("/*")
+    if blk < 0 {
+      sb.write_string(tail)
+      break
+    }
+    sb.write_string(tail.slice(0, blk))
+    let after = tail.slice(blk + 2, tail.length())
+    let end = after.index_of("*/")
+    if end < 0 { break }
+    pos += blk + 2 + end + 2
+  }
+  let no_blk = sb.to_string()
+  let out = StringBuilder::with_capacity(no_blk.length())
+  for raw_line in no_blk.split("\n") {
+    let b = raw_line.to_bytes()
+    let mut in_quote = false
+    let mut esc = false
+    let mut cut = raw_line.length()
+    for i in 0..<b.length() {
+      let c = b[i].to_int() & 0xFF
+      if in_quote {
+        if esc { esc = false } else if c == 92 { esc = true } else if c == 34 { in_quote = false }
+      } else if c == 34 {
+        in_quote = true
+      } else if c == 47 && i + 1 < b.length() && (b[i + 1].to_int() & 0xFF) == 47 {
+        cut = i
+        break
+      }
+    }
+    out.write_string(raw_line.slice(0, cut))
+    out.write_string("\n")
+  }
+  out.to_string()
+}
+
+fn is_ident_or_digit_byte(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn parse_env_var_strict(text : String, key : String) -> Result[String, String] {
+  let prefix = key + "="
+  let mut found : Option[String] = None
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line == "" || line.starts_with("#") { continue }
+    if line.starts_with(prefix) {
+      if found.is_some() { return Err("duplicate " + key + " in mobile/deps.env") }
+      found = Some(line.slice(prefix.length(), line.length()).trim())
+    }
+  }
+  match found {
+    Some(v) => Ok(v)
+    None => Err("missing " + key + " in mobile/deps.env")
+  }
+}
+
+fn extract_quoted_field(text : String, key : String) -> Option[String] {
+  let needle = key + " = \""
+  let idx = text.index_of(needle)
+  if idx < 0 { return None }
+  let rest = text.slice(idx + needle.length(), text.length())
+  let end = rest.index_of("\"")
+  if end < 0 { None } else { Some(rest.slice(0, end)) }
+}
+
+fn check_ws_toml_pins(text : String, invar_rev : String, invar_ui_rev : String) -> Result[Unit, String] {
+  let mut ws_invar = 0
+  let mut ws_invar_ui = 0
+  for raw_line in text.split("\n") {
+    let line = strip_toml_comment(raw_line)
+    if line == "" { continue }
+    if line.contains("\"https://github.com/AFK-surf/invar.git\"") {
+      ws_invar += 1
+      if extract_quoted_field(line, "rev") != Some(invar_rev) { return Err("mobile/pion.toml invar rev drift: " + line) }
+    } else if line.contains("\"https://github.com/AFK-surf/invar-ui.git\"") {
+      ws_invar_ui += 1
+      if extract_quoted_field(line, "rev") != Some(invar_ui_rev) { return Err("mobile/pion.toml invar-ui rev drift: " + line) }
+    }
+  }
+  if ws_invar == 0 || ws_invar_ui == 0 { return Err("mobile/pion.toml must pin both invar and invar-ui") }
+  Ok(())
+}
+
+fn check_host_entry_toml_pins(text : String, invar_rev : String) -> Result[Unit, String] {
+  let mut saw_host = false
+  let mut saw_ui = false
+  let mut saw_view = false
+  for raw_line in text.split("\n") {
+    let line = strip_toml_comment(raw_line)
+    if line == "" { continue }
+    if line.contains("\"https://github.com/AFK-surf/invar.git\"") {
+      if extract_quoted_field(line, "rev") != Some(invar_rev) { return Err("host_entry/pion.toml invar rev drift: " + line) }
+      let eq = line.index_of("=")
+      if eq > 0 {
+        let dep = line.slice(0, eq).trim()
+        if dep == "host" { saw_host = true }
+        if dep == "ui" { saw_ui = true }
+        if dep == "view" { saw_view = true }
+      }
+    }
+  }
+  if !saw_host || !saw_ui || !saw_view {
+    return Err("host_entry/pion.toml must pin active non-comment host, ui, and view deps to INVAR_REV")
+  }
+  Ok(())
+}
+
+fn check_android_gradle(text : String) -> Result[Unit, String] {
+  let clean = strip_c_line_and_block_comments(text)
+  let mut found = false
+  for raw_line in clean.split("\n") {
+    let line = raw_line.trim()
+    if line.starts_with("minSdk") {
+      let eq = line.index_of("=")
+      if eq > 0 && line.slice(0, eq).trim() == "minSdk" {
+        let rhs = line.slice(eq + 1, line.length()).trim()
+        if rhs == "30" {
+          found = true
+        } else {
+          return Err("Android build.gradle.kts minSdk must be exactly 30, got: " + rhs)
+        }
+      }
+    }
+  }
+  if !found { return Err("Android build.gradle.kts missing active minSdk = 30") }
+  Ok(())
+}
+
+fn check_android_manifest(text : String) -> Result[Unit, String] {
+  let clean = strip_xml_comments(text)
+  let needle = "android:allowBackup=\"false\""
+  let idx = clean.index_of(needle)
+  if idx < 0 { return Err("AndroidManifest.xml missing active android:allowBackup=\"false\"") }
+  if idx > 0 {
+    let prev = clean.to_bytes()[idx - 1].to_int() & 0xFF
+    if is_ident_or_digit_byte(prev) || prev == 58 { return Err("unexpected prefix before android:allowBackup") }
+  }
+  Ok(())
+}
+
+fn check_ios_plist_schemes(text : String) -> Result[Unit, String] {
+  let clean = strip_xml_comments(text)
+  let key_tok = "<key>CFBundleURLSchemes</key>"
+  let mut total_schemes = 0
+  let mut blocks = 0
+  let mut cursor = 0
+  while cursor < clean.length() {
+    let rem = clean.slice(cursor, clean.length())
+    let key_idx = rem.index_of(key_tok)
+    if key_idx < 0 { break }
+    blocks += 1
+    let after_key = rem.slice(key_idx + key_tok.length(), rem.length())
+    let arr_start = after_key.index_of("<array>")
+    let arr_end = after_key.index_of("</array>")
+    if arr_start < 0 || arr_end <= arr_start { return Err("Info.plist CFBundleURLSchemes missing <array>") }
+    let schemes_block = after_key.slice(arr_start + 7, arr_end)
+    let mut block_count = 0
+    let mut pos = 0
+    while pos < schemes_block.length() {
+      let tail = schemes_block.slice(pos, schemes_block.length())
+      let s_open = tail.index_of("<string>")
+      if s_open < 0 { break }
+      let after_open = tail.slice(s_open + 8, tail.length())
+      let s_close = after_open.index_of("</string>")
+      if s_close < 0 { return Err("unclosed <string> in CFBundleURLSchemes") }
+      // Never .trim(): leading/trailing whitespace inside <string> is an invalid URL scheme.
+      let scheme = after_open.slice(0, s_close)
+      block_count += 1
+      total_schemes += 1
+      if scheme.contains("TODO") || scheme.contains("YOUR_") || scheme.contains("ZAN_IOS_OAUTH_CLIENT_PREFIX") || scheme.contains("_") {
+        return Err("Info.plist URL scheme contains placeholder/underscore: " + scheme)
+      }
+      if !is_rfc3986_scheme(scheme) {
+        return Err("Info.plist URL scheme violates RFC 3986: " + scheme)
+      }
+      pos += s_open + 8 + s_close + 9
+    }
+    if block_count == 0 { return Err("Info.plist CFBundleURLSchemes <array> is empty") }
+    cursor += key_idx + key_tok.length() + arr_end + 8
+  }
+  if blocks == 0 || total_schemes == 0 { return Err("Info.plist missing CFBundleURLSchemes") }
+  Ok(())
+}
+
+test "mobile_audit packaging consistency: 4-way invar/invar-ui pin parity, Android minSdk/allowBackup, and iOS RFC 3986 URL schemes" (w : World) {
+  let mdir = find_mobile_dir(w)
+  let deps_env = read_repo_file(w, mdir + "/deps.env")
+  let invar_rev = match parse_env_var_strict(deps_env, "INVAR_REV") { Ok(v) => v; Err(e) => panic(e) }
+  let invar_ui_rev = match parse_env_var_strict(deps_env, "INVAR_UI_REV") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(is_hex40(invar_rev), "deps.env INVAR_REV must be 40-char lowercase hex: " + invar_rev)
+  debug_assert(is_hex40(invar_ui_rev), "deps.env INVAR_UI_REV must be 40-char lowercase hex: " + invar_ui_rev)
+
+  // 1. mobile/pion.toml matches deps.env for every active invar and invar-ui dependency.
+  match check_ws_toml_pins(read_repo_file(w, mdir + "/pion.toml"), invar_rev, invar_ui_rev) { Ok(_) => (); Err(e) => panic(e) }
+
+  // 2. mobile/pion.lock matches deps.env for every invar and invar-ui package block.
+  let lock_text = read_repo_file(w, mdir + "/pion.lock")
+  let mut lock_invar = 0
+  let mut lock_invar_ui = 0
+  for block in lock_text.split("[[") {
+    if block.contains("\"https://github.com/AFK-surf/invar.git\"") {
+      lock_invar += 1
+      debug_assert(extract_quoted_field(block, "rev") == Some(invar_rev), "mobile/pion.lock invar rev drift")
+    } else if block.contains("\"https://github.com/AFK-surf/invar-ui.git\"") {
+      lock_invar_ui += 1
+      debug_assert(extract_quoted_field(block, "rev") == Some(invar_ui_rev), "mobile/pion.lock invar-ui rev drift")
+    }
+  }
+  debug_assert(lock_invar > 0 && lock_invar_ui > 0, "mobile/pion.lock must pin both invar and invar-ui")
+
+  // 3. mobile/packaging/host_entry/pion.toml matches deps.env INVAR_REV for active host/ui/view deps.
+  match check_host_entry_toml_pins(read_repo_file(w, mdir + "/packaging/host_entry/pion.toml"), invar_rev) { Ok(_) => (); Err(e) => panic(e) }
+
+  // 4. Android packaging invariants: active minSdk = 30 and android:allowBackup="false".
+  match check_android_gradle(read_repo_file(w, mdir + "/packaging/android/build.gradle.kts")) { Ok(_) => (); Err(e) => panic(e) }
+  match check_android_manifest(read_repo_file(w, mdir + "/packaging/android/AndroidManifest.xml")) { Ok(_) => (); Err(e) => panic(e) }
+
+  // 5. iOS Info.plist URL schemes: every CFBundleURLSchemes block is non-empty, RFC 3986 valid, zero placeholders/whitespace.
+  match check_ios_plist_schemes(read_repo_file(w, mdir + "/packaging/ios/Info.plist")) { Ok(_) => (); Err(e) => panic(e) }
+}
+
+test "mobile_audit packaging consistency helpers reject comments, duplicates, boundary mismatches, whitespace, and second invalid URL scheme block" {
+  let rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5"
+  // deps.env ignores comments and rejects duplicate assignments.
+  debug_assert(parse_env_var_strict("# INVAR_REV=deadbeef\nINVAR_REV=" + rev + "\n", "INVAR_REV") == Ok(rev), "deps.env skips comment line")
+  debug_assert(parse_env_var_strict("INVAR_REV=" + rev + "\nINVAR_REV=" + rev + "\n", "INVAR_REV").is_err(), "deps.env rejects duplicate assignment")
+
+  // host_entry/pion.toml rejects commented-out host dep.
+  let commented_host = "# host = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"" + rev + "\", subdir = \"packages/host\" }\n" +
+  "ui = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"" + rev + "\", subdir = \"packages/ui\" }\n" +
+  "view = { git = \"https://github.com/AFK-surf/invar.git\", rev = \"" + rev + "\", subdir = \"packages/view\" }\n"
+  debug_assert(check_host_entry_toml_pins(commented_host, rev).is_err(), "commented-out host dep must fail")
+
+  // Android Gradle rejects minSdk = 300 and commented-out minSdk = 30; Manifest rejects commented-out allowBackup.
+  debug_assert(check_android_gradle("defaultConfig {\n  minSdk = 300\n}\n").is_err(), "minSdk = 300 must fail")
+  debug_assert(check_android_gradle("defaultConfig {\n  // minSdk = 30\n  minSdk = 24\n}\n").is_err(), "commented minSdk = 30 must fail")
+  debug_assert(check_android_manifest("<!-- android:allowBackup=\"false\" -->\n<application android:allowBackup=\"true\" />").is_err(), "commented allowBackup must fail")
+
+  // iOS Info.plist rejects whitespace inside <string> and rejects invalid scheme in a second CFBundleURLSchemes block.
+  let ws_plist = "<dict><key>CFBundleURLSchemes</key><array><string> zan </string></array></dict>"
+  debug_assert(check_ios_plist_schemes(ws_plist).is_err(), "whitespace-padded scheme must fail")
+  let second_bad_plist = "<dict><key>CFBundleURLSchemes</key><array><string>zan</string></array><key>CFBundleURLSchemes</key><array><string>com.googleusercontent.apps.YOUR_CLIENT_ID</string></array></dict>"
+  debug_assert(check_ios_plist_schemes(second_bad_plist).is_err(), "second CFBundleURLSchemes block with placeholder must fail")
+}
+
+fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64) -> SyncEv {
+  SyncEv::SyncDone(SyncDonePayload::{
+    session_epoch: epoch, sync_seq: seq, synced_at_ms,
+    remote_spaces_json: "[]", other_devices_json: "[]",
+    history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
+    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+  })
+}
+
+fn recv_run_sync(sctx : ui::WorkerCtx[SyncCmd, SyncEv], label : String) -> SyncRequest {
+  match sctx.recv() {
+    Some(SyncCmd::RunSync(req)) => req
+    _ => panic(label + ": expected RunSync command")
+  }
+}
+
+fn count_closed_run_syncs(sctx : ui::WorkerCtx[SyncCmd, SyncEv]) -> Int {
+  let mut n = 0
+  while sctx.recv() is Some(cmd) {
+    if cmd is SyncCmd::RunSync(_) { n += 1 }
+  }
+  n
+}
+
+test "sync scheduler wiring: 3s structural vs 20s browse debounce, incognito zero-trigger, and in-flight follow-up" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-1", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  // Signed out: banner is Hidden, mutations never schedule sync.
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "signed out banner Hidden")
+  let _ = state.open_url("https://example.com/pre", title="Pre")
+  t.frame()
+  now.v = 30000L
+  debug_assert(!state.tick_sync_scheduler(), "signed out never dispatches")
+  debug_assert(!ctrl.scheduler.is_in_flight(), "0 sync cmds while signed out")
+
+  // Activate session at t=30000 -> initial sync completes at t=31000.
+  let ep = ctrl.activate_session("tok-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "initial sync")
+  let init_req = recv_run_sync(sctx, "initial sync")
+  now.v = 31000L
+  state.handle_sync_event(make_sync_done_ev(ep, init_req.sync_seq, now.v))
+
+  // Incognito open, navigation, select_tab, and swipe close must NEVER mark dirty or trigger sync.
+  now.v = 32000L
+  let inc = state.open_url("https://private.example.com/1", title="P1", incognito=true)
+  let inc2 = state.open_url("https://private.example.com/b", title="PB", incognito=true)
+  t.frame()
+  state.select_tab(inc.id)
+  t.frame()
+  let inc_nv = match state.browser_for(inc.id) { Some(v) => v; None => panic("inc view") }
+  t.browser_follows(inc_nv.id(), "https://private.example.com/2")
+  t.frame()
+  debug_assert(state.swipe_right(inc.id) == mobile_core::SwipeRightOutcome::GoBack, "incognito with back history goes back first")
+  debug_assert(state.swipe_right(inc2.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(inc2.id), "incognito root tab closes on swipe_right")
+  t.frame()
+  debug_assert(state.tab_by_id(inc2.id) is None, "closed incognito tab removed")
+  debug_assert(!ctrl.scheduler.has_dirty(), "incognito ops must never mark sync dirty")
+  now.v = 60000L
+  debug_assert(!state.tick_sync_scheduler(), "no sync triggered by incognito ops before 60s poll")
+
+  // Normal open_url marks 20s browse debounce; pin_url_to_space pulls deadline forward to 3s.
+  now.v = 62000L
+  let n1 = state.open_url("https://example.com/a", title="A", incognito=false)
+  t.frame()
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(82000L), "open_url sets 20s browse debounce")
+  now.v = 65000L
+  let pin_id = match state.pin_url_to_space("https://example.com/pin", "Pin", "space-1") { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(68000L), "pin_url_to_space pulls deadline forward to 3s")
+  now.v = 67999L
+  debug_assert(!state.tick_sync_scheduler(), "not due 1ms early")
+  now.v = 68000L
+  debug_assert(state.tick_sync_scheduler(), "dispatched at 3s structural deadline")
+  let req1 = recv_run_sync(sctx, "structural debounce")
+
+  // In-flight deduplication: tick during in-flight returns false; unpin_synced_pin queues dirty_while_in_flight.
+  now.v = 69000L
+  debug_assert(!state.tick_sync_scheduler(), "in-flight deduplicated")
+  let _ = match state.unpin_synced_pin(pin_id) { Ok(id) => id; Err(e) => panic(e) }
+  now.v = 70000L
+  state.handle_sync_event(make_sync_done_ev(ep, req1.sync_seq, now.v))
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(72000L), "in-flight structural unpin promoted for follow-up")
+  now.v = 72000L
+  debug_assert(state.tick_sync_scheduler(), "follow-up sync dispatched")
+  let req2 = recv_run_sync(sctx, "in-flight follow-up")
+  now.v = 73000L
+  state.handle_sync_event(make_sync_done_ev(ep, req2.sync_seq, now.v))
+
+  // Independent clean-scheduler verification for archive_tab, undo_archive, select_tab, page_at nav, and normal swipe_right.
+  let flush_clean = fn(ts : Int64) {
+    now.v = ts
+    debug_assert(state.request_sync(), "flush sync")
+    let r = recv_run_sync(sctx, "flush")
+    now.v = ts + 100L
+    state.handle_sync_event(make_sync_done_ev(ep, r.sync_seq, now.v))
+    debug_assert(!ctrl.scheduler.has_dirty(), "scheduler clean")
+  }
+  now.v = 74000L
+  debug_assert(state.archive_tab(n1.id), "archive normal tab")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(94000L), "archive_tab marks 20s browse dirty")
+  flush_clean(75000L)
+
+  now.v = 76000L
+  debug_assert(state.undo_archive(n1.id), "undo_archive")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(96000L), "undo_archive marks 20s browse dirty from clean")
+  flush_clean(77000L)
+
+  let n2 = state.open_url("https://example.com/b", title="B", incognito=false)
+  t.frame()
+  flush_clean(78000L)
+
+  now.v = 79000L
+  state.select_tab(n1.id)
+  t.frame()
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(99000L), "select_tab normal marks 20s browse dirty from clean")
+  flush_clean(80000L)
+
+  now.v = 81000L
+  let n1_nv = match state.browser_for(n1.id) { Some(v) => v; None => panic("n1 view") }
+  t.browser_follows(n1_nv.id(), "https://example.com/a-nav")
+  t.frame()
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(101000L), "page_at nav marks 20s browse dirty from clean")
+  flush_clean(82000L)
+
+  now.v = 83000L
+  debug_assert(state.swipe_right(n2.id) == mobile_core::SwipeRightOutcome::Archived(n2.id), "normal swipe_right archives")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(103000L), "normal swipe_right marks 20s browse dirty from clean")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected extra RunSync commands")
+}
+
+test "sync scheduler wiring: visibility flush, stale triggers, backoff banner (>=2), AuthExpired pause, and sign_out reset" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-2", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-2", Some("bob@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "initial sync")
+  let r0 = recv_run_sync(sctx, "initial sync")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep, r0.sync_seq, now.v))
+
+  // Background flush on dirty edit, then background pauses 60s poll.
+  now.v = 5000L
+  let _ = state.open_url("https://example.com/bg", title="BG", incognito=false)
+  t.frame()
+  now.v = 6000L
+  state.on_app_visibility_change(false)
+  let r_bg = recv_run_sync(sctx, "background flush")
+  now.v = 7000L
+  state.handle_sync_event(make_sync_done_ev(ep, r_bg.sync_seq, now.v))
+  now.v = 200000L
+  debug_assert(!state.tick_sync_scheduler(), "60s poll paused in background")
+
+  // Foreground resume > 30s triggers sync immediately.
+  state.on_app_visibility_change(true)
+  let r_fg = recv_run_sync(sctx, "foreground resume")
+  now.v = 201000L
+  state.handle_sync_event(make_sync_done_ev(ep, r_fg.sync_seq, now.v))
+
+  // Network offline suppresses scheduling; reconnect > 30s triggers sync.
+  now.v = 210000L
+  state.on_network_online_change(false)
+  debug_assert(ctrl.scheduler.next_due_ms() is None, "offline suppresses scheduling")
+  now.v = 232000L
+  state.on_network_online_change(true)
+  let r_net = recv_run_sync(sctx, "network reconnect")
+  now.v = 233000L
+  state.handle_sync_event(make_sync_done_ev(ep, r_net.sync_seq, now.v))
+
+  // Other devices opened > 15s triggers sync.
+  now.v = 249000L
+  state.on_other_devices_opened()
+  let r_od = recv_run_sync(sctx, "other devices opened")
+
+  // Failure #1 -> banner stays Hidden, backoff 30s.
+  now.v = 250000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "1st failure keeps banner Hidden")
+  now.v = 279999L
+  debug_assert(!state.tick_sync_scheduler(), "blocked during 30s backoff")
+  now.v = 280000L
+  debug_assert(state.tick_sync_scheduler(), "backoff retry #1 at +30s")
+  let r_b1 = recv_run_sync(sctx, "backoff retry #1")
+
+  // Failure #2 -> banner surfaces ConsecutiveFailures(2), backoff 120s.
+  now.v = 281000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_b1.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::ConsecutiveFailures(2), "2nd failure surfaces banner")
+  now.v = 400999L
+  debug_assert(!state.tick_sync_scheduler(), "blocked during 120s backoff")
+  now.v = 401000L
+  debug_assert(state.tick_sync_scheduler(), "backoff retry #2 at +120s")
+  let r_b2 = recv_run_sync(sctx, "backoff retry #2")
+
+  // AuthExpired -> NeedsReauth immediately, zero scheduling until re-activated.
+  now.v = 402000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_b2.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::NeedsReauth, "AuthExpired shows NeedsReauth")
+  now.v = 999999L
+  debug_assert(!state.tick_sync_scheduler(), "PausedReauth halts scheduling")
+
+  // Re-activate resets banner to Hidden, and sign_out_sync clears everything.
+  let _ = ctrl.activate_session("tok-3", Some("bob@example.com"), now_ms=now.v)
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "reauth clears NeedsReauth")
+  state.sign_out_sync()
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "sign_out hides banner")
+  debug_assert(ctrl.scheduler.next_due_ms() is None, "sign_out stops scheduling")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected extra RunSync commands")
+}
+
+test "sync scheduler wiring: concurrent manual request_sync keeps in_flight until latest seq, and closed worker clears immediate_reason and advances backoff" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-3", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-c", Some("carol@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "seq=1 dispatched")
+  debug_assert(state.request_sync(), "seq=2 manual concurrent dispatched")
+  let r1 = recv_run_sync(sctx, "seq=1")
+  let r2 = recv_run_sync(sctx, "seq=2")
+  debug_assert(r2.sync_seq > r1.sync_seq, "seq monotonic")
+
+  // seq=1 failing (or succeeding) must NOT clear in_flight or increment failures while seq=2 is still in flight.
+  now.v = 2000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("stale-1")))
+  debug_assert(ctrl.scheduler.is_in_flight(), "seq=1 failure must not clear in_flight while seq=2 is active")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 0, "seq=1 failure must not increment backoff")
+
+  // seq=2 completing clears in_flight and updates last_success_ms.
+  now.v = 3000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "seq=2 completion clears in_flight")
+  debug_assert(ctrl.scheduler.last_success_ms() == 3000L, "seq=2 recorded last_success_ms")
+
+  // Closed worker send failure clears immediate_reason, enters 30s backoff, and surfaces ConsecutiveFailures(2) on 2nd failure.
+  sw.close()
+  now.v = 20000L
+  state.on_other_devices_opened()
+  debug_assert(ctrl.scheduler.consecutive_failures() == 1, "closed worker failure #1 recorded")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(50000L), "immediate_reason cleared; 30s backoff armed")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "1st closed-worker failure stays Hidden")
+  now.v = 49999L
+  debug_assert(!state.tick_sync_scheduler(), "blocked during 30s backoff")
+  now.v = 50000L
+  debug_assert(!state.tick_sync_scheduler(), "retry #2 also fails on closed worker")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 2, "closed worker failure #2 recorded")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::ConsecutiveFailures(2), "2nd closed-worker failure surfaces banner")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(170000L), "120s backoff armed after 2nd failure")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected RunSync commands")
+}
+
+test "sync scheduler wiring: P1 success between failures resets count, P2#1 concurrent pin absorbed, and startup Loading defers OtherDevicesOpened" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-sched-4", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  state.attach_persist_worker(pw)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-p1", Some("dave@example.com"), now_ms=now.v)
+
+  // Startup Loading defers on_other_devices_opened until LoadedState transitions to Ready, then tick dispatches once.
+  debug_assert(state.request_persisted_load(), "enter Loading")
+  now.v = 20000L
+  state.on_other_devices_opened()
+  debug_assert(!ctrl.scheduler.is_in_flight(), "deferred during Loading")
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  debug_assert(state.tick_sync_scheduler(), "dispatched once after Ready")
+  let r_od = recv_run_sync(sctx, "deferred other_devices")
+  debug_assert(!state.tick_sync_scheduler(), "only dispatched once")
+
+  // P1: seq1 fails (failures=1) -> seq2 starts at +30s -> manual seq3 starts while seq2 in-flight -> seq2 succeeds -> seq3 fails => failures=1 (Hidden, 30s backoff)!
+  now.v = 21000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("err1")))
+  debug_assert(ctrl.scheduler.consecutive_failures() == 1, "seq1 failed => 1")
+  now.v = 51000L
+  debug_assert(state.tick_sync_scheduler(), "seq2 retry")
+  let r2 = recv_run_sync(sctx, "seq2")
+  now.v = 52000L
+  let _ = match state.pin_url_to_space("https://example.com/p", "P", "sp-1") { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(state.request_sync(), "seq3 manual concurrent (covers pin edit)")
+  let r3 = recv_run_sync(sctx, "seq3")
+
+  now.v = 53000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(ctrl.scheduler.is_in_flight(), "seq2 success keeps in_flight while seq3 active")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 0, "seq2 success reset failure count")
+
+  now.v = 54000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r3.sync_seq, mobile_core::SyncFailureKind::TransportError("err3")))
+  debug_assert(ctrl.scheduler.consecutive_failures() == 1, "seq3 failure is 1st failure, not 2nd")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "stays Hidden after 1st post-success failure")
+  debug_assert(ctrl.scheduler.backoff_until_ms() == Some(84000L), "30s backoff, not 120s")
+
+  // P2#1: Retry at 84000 -> edit pin during seq4 -> manual seq5 -> both succeed -> 0 extra sync!
+  now.v = 84000L
+  debug_assert(state.tick_sync_scheduler(), "seq4 retry")
+  let r4 = recv_run_sync(sctx, "seq4")
+  now.v = 85000L
+  let _ = match state.pin_url_to_space("https://example.com/p2", "P2", "sp-1") { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(state.request_sync(), "seq5 manual absorbs dirty_while_in_flight")
+  let r5 = recv_run_sync(sctx, "seq5")
+  now.v = 86000L
+  state.handle_sync_event(make_sync_done_ev(ep, r4.sync_seq, now.v))
+  now.v = 87000L
+  state.handle_sync_event(make_sync_done_ev(ep, r5.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.has_dirty(), "absorbed dirty leaves zero extra follow-up")
+  now.v = 95000L
+  debug_assert(!state.tick_sync_scheduler(), "no extra 3rd sync scheduled")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected extra RunSync commands")
+}
+
+test "browse page has zero persistent sync banner normally and renders single-line recovery banner on NeedsReauth and ConsecutiveFailures(2)" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  state.set_auth_entropy_provider(fn() { Ok(("state-abc-123", Bytes::new(32))) })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-ui-1", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  // Signed out: 0 sync banner nodes on browse page.
+  debug_assert(t.rect_of("Sign In") is None && t.rect_of("Retry Sync") is None, "signed out has 0 sync banner buttons")
+  debug_assert(t.rect_of("Sign in again to resume syncing.") is None && t.rect_of("Could not update right now. Tap to retry.") is None, "signed out has 0 sync banner copy")
+
+  // Signed in + synced: still 0 sync banner nodes.
+  let ep = ctrl.activate_session("tok-ui-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "initial sync")
+  let r0 = recv_run_sync(sctx, "initial")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep, r0.sync_seq, now.v))
+  t.frame()
+  debug_assert(t.rect_of("Sign In") is None && t.rect_of("Retry Sync") is None, "synced has 0 persistent sync banner")
+
+  // 1st failure: still 0 sync banner nodes.
+  now.v = 3000L
+  debug_assert(state.request_sync(), "sync #1")
+  let r1 = recv_run_sync(sctx, "fail #1")
+  now.v = 4000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
+  t.frame()
+  debug_assert(t.rect_of("Retry Sync") is None, "1st failure keeps browse page clean")
+
+  // 2nd consecutive failure: single-line recovery banner appears and tapping Retry Sync dispatches RunSync.
+  now.v = 35000L
+  debug_assert(state.request_sync(), "sync #2")
+  let r2 = recv_run_sync(sctx, "fail #2")
+  now.v = 36000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r2.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
+  t.frame()
+  debug_assert(t.rect_of("Could not update right now. Tap to retry.") is Some(_), "2nd failure shows recovery copy")
+  debug_assert(t.rect_of("Retry Sync") is Some(_), "2nd failure shows Retry Sync button")
+  mobile_audit::assert_mobile_native(t, label="browse-sync-retry-banner", android=false)
+
+  let retry_said = t.drive("timeout 3000\ntap Retry Sync\nwait 100", max=12000)
+  debug_assert(retry_said.contains("DRIVE PASS"), retry_said.join("\n"))
+  let r_retry = recv_run_sync(sctx, "banner Retry Sync tap")
+
+  // AuthExpired: NeedsReauth banner appears and tapping Sign in again starts iOS PKCE sign-in.
+  now.v = 37000L
+  state.handle_sync_event(SyncEv::SyncFailed(ep, r_retry.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
+  t.frame()
+  debug_assert(t.rect_of("Sign in again to resume syncing.") is Some(_), "AuthExpired shows reauth copy")
+  debug_assert(t.rect_of("Sign In") is Some(_), "AuthExpired shows Sign In button")
+  mobile_audit::assert_mobile_native(t, label="browse-sync-reauth-banner", android=false)
+
+  let reauth_said = t.drive("timeout 3000\ntap Sign In\nwait 100", max=12000)
+  debug_assert(reauth_said.contains("DRIVE PASS"), reauth_said.join("\n"))
+  // In headless mock host where hostapi::web_auth_start returns None, begin_ios_sign_in rolls oauth back to Idle and shows visible feedback in the reauth banner.
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "web_auth_start None rolls oauth back to Idle")
+  debug_assert(state.sync_auth_notice() == "Unable to start sign-in session. Please try again.", "web_auth_start None surfaces clear feedback")
+  debug_assert(t.rect_of("Unable to start sign-in session. Please try again.") is Some(_), "reauth banner visibly renders web_auth_start failure feedback")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no unexpected RunSync")
+}
+
+test "settings hides Sync inside About behind default-off toggle, gates runtime when off, and runs unconfigured/Android/sign-out/toggle-off lifecycle" {
+  // 1. Default OFF: top-level Settings hides Sync completely; runtime entry points are silently blocked with 0 RunSync & 0 wakes.
+  let now0 = signals::ref_new(1000L)
+  let uncfg_state = MobileAppState::new(clock=fn() { now0.v })
+  let uncfg_ctrl = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::ios("", ""), "ios-dev-empty", mobile_core::Platform::IOS)
+  let (sw0, sctx0) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  uncfg_ctrl.attach_worker(sw0)
+  uncfg_state.attach_sync_controller(uncfg_ctrl)
+  uncfg_state.shell_tab.set(2)
+  let t0 = make_tester(uncfg_state)
+
+  debug_assert(!uncfg_state.sync_feature_enabled(), "sync feature defaults to OFF")
+  debug_assert(t0.rect_of("Sync") is None && t0.rect_of("Sign in with Google") is None, "top-level Settings must not expose Sync")
+  debug_assert(t0.rect_of("About Zan") is Some(_), "top-level Settings exposes About")
+  debug_assert(uncfg_state.next_sync_wake_delay_ms() is None && !uncfg_state.needs_sync_ticker(), "disabled sync arms 0 timers")
+  debug_assert(!uncfg_state.request_sync() && !uncfg_state.tick_sync_scheduler(), "disabled sync blocks request_sync/tick")
+  debug_assert(uncfg_state.start_sign_in() is Err(_), "disabled sync blocks start_sign_in")
+  mobile_audit::assert_idle_quiet(t0, label="settings-default-off-idle-quiet")
+  mobile_audit::assert_mobile_native(t0, label="settings-top-level-no-sync", android=false)
+
+  // Open About -> Sync toggle is OFF, so Sign in with Google is still hidden.
+  let open_about0 = t0.drive("timeout 3000\ntap About Zan\nwait 600", max=12000)
+  debug_assert(open_about0.contains("DRIVE PASS"), open_about0.join("\n"))
+  debug_assert(t0.rect_of("Sync") is Some(_), "About page exposes Sync toggle")
+  debug_assert(t0.rect_of("Sign in with Google") is None, "About page hides Sign in with Google while toggle is OFF")
+  mobile_audit::assert_mobile_native(t0, label="about-sync-off", android=false)
+
+  // Turn Sync toggle ON -> unconfigured OAuth Client ID shows clear hint and sends 0 network/auth requests.
+  t0.click(view::Role::Switch)
+  t0.frame()
+  debug_assert(uncfg_state.sync_feature_enabled(), "tapping Sync toggle in About enables sync feature")
+  debug_assert(t0.rect_of("Sign in with Google") is Some(_), "enabling Sync reveals Sign in with Google")
+  let tap_uncfg = t0.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(tap_uncfg.contains("DRIVE PASS"), tap_uncfg.join("\n"))
+  debug_assert(uncfg_state.sync_auth_notice().contains("not configured"), "clear unconfigured hint shown")
+  debug_assert(t0.rect_of("Google Sign-In is not configured for this build.") is Some(_), "hint rendered in About")
+  debug_assert(uncfg_ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "unconfigured never leaves Idle")
+  mobile_audit::assert_mobile_native(t0, label="about-sync-unconfigured", android=false)
+  t0.dispose()
+  debug_assert(count_closed_run_syncs(sctx0) == 0, "0 sync cmds when unconfigured")
+
+  // 2. Configured Android Play Auth inside About:
+  //    (a) Without host bridge wired: fail-closed -> stays Idle, clear notice, 0 RunSync.
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let ctrl = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-ui-1", mobile_core::Platform::Android)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.shell_tab.set(2)
+  let t = make_tester(state, android=true)
+
+  debug_assert(t.rect_of("Sync") is None && t.rect_of("Sign in with Google") is None, "Android top-level Settings hides Sync")
+  let open_about = t.drive("timeout 3000\ntap About Zan\nwait 600", max=12000)
+  debug_assert(open_about.contains("DRIVE PASS"), open_about.join("\n"))
+  t.click(view::Role::Switch)
+  t.frame()
+  debug_assert(state.sync_feature_enabled(), "Android About Sync toggle enabled")
+
+  let unwired_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(unwired_tap.contains("DRIVE PASS"), unwired_tap.join("\n"))
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "unwired Android host bridge must stay Idle (never stuck in AwaitingCallback)")
+  debug_assert(state.sync_auth_notice().contains("host bridge is not wired"), "clear unwired Android host bridge notice")
+
+  //    (b) With host bridge wired: assert exact (rid, client_id, scopes) and cover Cancelled, host_error, and DirectAuthorized.
+  let seen_rid = signals::ref_new(0)
+  let seen_cid = signals::ref_new("")
+  let seen_scopes : Array[String] = []
+  state.set_android_play_auth_starter(fn(rid, cid, scopes) {
+    seen_rid.v = rid
+    seen_cid.v = cid
+    seen_scopes.clear()
+    for sc in scopes { seen_scopes.push(sc) }
+    Ok(())
+  })
+
+  let cancel_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(cancel_tap.contains("DRIVE PASS"), cancel_tap.join("\n"))
+  debug_assert(seen_rid.v > 0 && seen_cid.v == "android-client-id" && seen_scopes.length() == 1 && seen_scopes[0] == "https://www.googleapis.com/auth/drive.appdata", "Android bridge received exact (rid, client_id, scopes)")
+  let dec_cancel = state.complete_android_play_result(seen_rid.v, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec_cancel == mobile_core::AuthCallbackDecision::Cancelled && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "Android Cancelled returns to Idle")
+
+  let err_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(err_tap.contains("DRIVE PASS"), err_tap.join("\n"))
+  let dec_err = state.complete_android_play_result(seen_rid.v, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="play_services_unavailable")
+  debug_assert(dec_err is mobile_core::AuthCallbackDecision::Rejected(_, _), "Android host_error rejected cleanly")
+
+  let sign_in_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
+  debug_assert(sign_in_tap.contains("DRIVE PASS"), sign_in_tap.join("\n"))
+  let rid = match ctrl.oauth.active_request_id() { Some(id) => id; None => panic("expected Android Play auth request") }
+  debug_assert(rid == seen_rid.v && !ctrl.has_active_ios_web_auth(), "Android uses Play Auth starter, never generic WebAuth")
+
+  let dec = state.complete_android_play_result(
+    rid,
+    mobile_core::AndroidPlayResult::DirectAuthorized("play-tok-1", ["https://www.googleapis.com/auth/drive.appdata"]),
+    account_key=Some("android@example.com"),
+  )
+  debug_assert(dec is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _), "Android Play auth succeeded")
+  t.frame()
+  debug_assert(t.rect_of("Sync now") is Some(_) && t.rect_of("Sign out") is Some(_), "signed in shows Sync now and Sign out")
+  mobile_audit::assert_mobile_native(t, label="about-sync-signed-in-android", android=true)
+
+  let sync_now_tap = t.drive("timeout 3000\ntap Sync now\nwait 100", max=12000)
+  debug_assert(sync_now_tap.contains("DRIVE PASS"), sync_now_tap.join("\n"))
+  let r_manual = recv_run_sync(sctx, "About Sync now")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ctrl.session_epoch(), r_manual.sync_seq, now.v))
+  t.frame()
+
+  // Toggle Sync back OFF while signed in -> hides Sync controls immediately, stops timers, blocks further syncs, and stays idle-quiet.
+  t.click(view::Role::Switch)
+  t.frame()
+  debug_assert(!state.sync_feature_enabled(), "Sync toggle turned back OFF")
+  debug_assert(t.rect_of("Sync now") is None && t.rect_of("Sign out") is None, "toggling OFF hides Sync actions")
+  debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "toggling OFF hides banner")
+  debug_assert(state.next_sync_wake_delay_ms() is None && !state.needs_sync_ticker(), "toggling OFF cancels timers")
+  debug_assert(!state.request_sync() && !state.tick_sync_scheduler(), "toggling OFF blocks sync dispatch")
+  // Let the Switch thumb spring animation settle, then assert 0 frames over 1000ms at rest.
+  t.frame(ms=500.0)
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="about-sync-toggled-off-idle-quiet")
+
+  // Re-enable and Sign out cleanly.
+  state.set_sync_feature_enabled(true)
+  t.frame()
+  let sign_out_tap = t.drive("timeout 3000\ntap Sign out\nwait 100", max=12000)
+  debug_assert(sign_out_tap.contains("DRIVE PASS"), sign_out_tap.join("\n"))
+  debug_assert(!ctrl.is_signed_in(), "Sign out cleared session")
+  debug_assert(t.rect_of("Sign in with Google") is Some(_), "signed out restores Sign in with Google")
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "0 unexpected RunSync after sign out")
+}
+
+test "app_root_with_state exact-due sync wake has zero 1Hz idle wakes, fires once at 3s debounce, validates SSOT iOS scheme mismatch, and forwards app_visible" {
+  // SSOT iOS scheme mismatch rejected by is_auth_configured().
+  let bad_cfg = mobile_core::MobileAuthConfig::ios("ios-client-a.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client-b")
+  let bad_ctrl = MobileAuthSyncController::new(bad_cfg, "ios-dev-mismatch", mobile_core::Platform::IOS)
+  debug_assert(!bad_ctrl.is_auth_configured(), "mismatched iOS reversed scheme must be rejected by SSOT validator")
+
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-timer-1", mobile_core::Platform::IOS)
+  debug_assert(ctrl.is_auth_configured(), "matching iOS reversed scheme accepted")
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  let t = make_tester(state)
+
+  // Default OFF: even if a session exists, 0 wakes, 0 banner, 0 dispatch on visibility/tick/request.
+  let ep = ctrl.activate_session("tok-timer-1", Some("timer@example.com"), now_ms=now.v)
+  debug_assert(state.next_sync_wake_delay_ms() is None && !state.needs_sync_ticker(), "default OFF has 0 timers even with session")
+  state.on_app_visibility_change(false)
+  state.on_network_online_change(true)
+  state.on_other_devices_opened()
+  debug_assert(!state.request_sync() && !state.tick_sync_scheduler(), "default OFF blocks all sync triggers")
+  // (the field takes the keys as the page comes)
+  let _ = mobile_audit::walk_on(t, 60)
+  mobile_audit::assert_idle_quiet(t, label="sync-default-off-idle-quiet")
+
+  // Enable Sync feature in About settings.
+  state.set_sync_feature_enabled(true)
+  t.frame()
+  debug_assert(state.request_sync(), "initial sync")
+  let r0 = recv_run_sync(sctx, "timer initial sync")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep, r0.sync_seq, now.v))
+  t.frame()
+
+  // Signed-in & synced idle (next poll 60s away): ZERO 1Hz wakes over 1000ms!
+  debug_assert(state.next_sync_wake_delay_ms() == Some(60000.0), "next wake scheduled for exact 60s poll")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="sync-signed-in-idle-zero-1hz")
+
+  // Pin edit sets 3000ms structural debounce (due at 5000ms): exact single-shot wake fires at +3000ms!
+  let _ = match state.pin_url_to_space("https://example.com/timer-pin", "TimerPin", "space-1") { Ok(id) => id; Err(e) => panic(e) }
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() == Some(3000.0), "pin edit arms exact 3000ms single-shot wake")
+  now.v += 2000L
+  t.frame(ms=2000.0)
+  debug_assert(!ctrl.scheduler.is_in_flight(), "must not fire before 3000ms deadline")
+  now.v += 1000L
+  t.frame(ms=1000.0)
+  let r_timer = recv_run_sync(sctx, "exact 3s single-shot wake drove structural sync")
+  now.v += 500L
+  state.handle_sync_event(make_sync_done_ev(ep, r_timer.sync_seq, now.v))
+  t.frame()
+
+  // Window visibility false with dirty browse edit flushes automatically via ui::app_visible hook.
+  let _ = state.open_url("https://example.com/vis-bg", title="VisBG", incognito=false)
+  t.frame()
+  now.v += 1000L
+  t.set_window_state(0, false, false)
+  t.frame()
+  let r_bg = recv_run_sync(sctx, "app_visible=false background flush")
+  now.v += 500L
+  state.handle_sync_event(make_sync_done_ev(ep, r_bg.sync_seq, now.v))
+  t.frame()
+
+  // Returning to foreground after > 30s triggers foreground resume sync automatically.
+  now.v += 35000L
+  t.set_window_state(0, true, true)
+  t.frame()
+  let r_fg = recv_run_sync(sctx, "app_visible=true foreground resume")
+  now.v += 500L
+  state.handle_sync_event(make_sync_done_ev(ep, r_fg.sync_seq, now.v))
+  t.frame()
+
+  // Turning Sync OFF stops all timers & blocks future wakes cleanly.
+  state.set_sync_feature_enabled(false)
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is None, "turning Sync OFF cancels wake")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="sync-disabled-again-idle-quiet")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "0 unexpected extra RunSync")
+}
+
+test "sync wake draws zero idle frames while unready and dispatches once when ready" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "", mobile_core::Platform::IOS)
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let _ = ctrl.activate_session("tok-spin", Some("spin@example.com"), now_ms=now.v)
+  let t = make_tester(state)
+
+  // Make scheduler overdue while device_id is empty and sync worker is missing.
+  now.v = 100000L
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is None, "empty device_id + no worker must not arm timer")
+  let _ = mobile_audit::walk_on(t, 60)
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="empty-devid-no-worker-zero-spin")
+
+  // Attach worker while device_id is still empty -> still zero timer wakes.
+  state.attach_sync_worker(sw)
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is None, "empty device_id with worker still arms 0 timers")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="empty-devid-zero-spin")
+
+  // Enter Failed state while device_id arrives -> still zero timer wakes.
+  debug_assert(state.request_persisted_load(), "enter Loading")
+  state.handle_persist_event(PersistEv::LoadedState(1, Err("disk corrupt")))
+  state.handle_persist_event(PersistEv::LoadedDeviceId(Ok("ios-dev-spin")))
+  t.frame()
+  debug_assert(state.state_load_phase() == StateLoadPhase::Failed && state.next_sync_wake_delay_ms() is None, "Failed phase arms 0 timers")
+  mobile_audit::assert_idle_quiet(t, ms=1000.0, label="failed-phase-zero-spin")
+
+  // Recover to Ready -> overdue scheduler fires exactly one RunSync.
+  debug_assert(state.request_persisted_load(), "retry Loading")
+  state.handle_persist_event(PersistEv::LoadedState(2, Ok(None)))
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() is Some(_), "ready + overdue arms single wake")
+  t.frame(ms=100.0)
+  let _ = recv_run_sync(sctx, "ready after Failed+LoadedDeviceId+attach_sync_worker")
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "0 extra RunSync")
+}
+
+test "toggling sync feature during startup load preserves persisted preferences" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  let t = make_tester(state)
+
+  debug_assert(state.request_persisted_load(), "enter Loading")
+  state.set_sync_feature_enabled(true)
+  let disk_snap = "{\"tabs\":[],\"archived_tabs\":[],\"active_tab_id\":null,\"settings\":{\"open_to\":\"search\",\"search_engine\":\"duckduckgo\",\"archive_after\":\"never\",\"sync_feature_enabled\":false},\"next_id\":1}"
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(disk_snap))))
+  t.frame()
+  debug_assert(state.sync_feature_enabled(), "startup toggle replayed sync_feature_enabled=true")
+  debug_assert(state.manager.v.settings.archive_after == mobile_core::ArchiveAfter::Never, "preserved disk archive_after=never")
+  debug_assert(state.manager.v.settings.search_engine == mobile_core::SearchEngine::DuckDuckGo, "preserved disk search_engine=duckduckgo")
+  t.dispose()
+}
+
+test "narrow 320pt browse sync recovery banner stays single-line" {
+  let now_n = signals::ref_new(1000L)
+  let st_n = MobileAppState::new(clock=fn() { now_n.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl_n = MobileAuthSyncController::new(cfg, "ios-dev-narrow", mobile_core::Platform::IOS)
+  let (sw_n, _sctx_n) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  st_n.attach_sync_controller(ctrl_n)
+  st_n.attach_sync_worker(sw_n)
+  st_n.set_sync_feature_enabled(true)
+  let ep_n = ctrl_n.activate_session("tok-n", Some("narrow@example.com"), now_ms=now_n.v)
+  let tn = ui::Tester::tree(fn(root) { app_root_with_state(root, st_n, dark=fn() { false }) }, w=320.0, h=640.0, platform=1)
+  tn.frame()
+  debug_assert(st_n.request_sync(), "narrow fail 1")
+  st_n.handle_sync_event(SyncEv::SyncFailed(ep_n, 1, mobile_core::SyncFailureKind::TransportError("e1")))
+  now_n.v = 40000L
+  debug_assert(st_n.request_sync(), "narrow fail 2")
+  st_n.handle_sync_event(SyncEv::SyncFailed(ep_n, 2, mobile_core::SyncFailureKind::TransportError("e2")))
+  tn.frame()
+  match tn.rect_of("Could not update right now. Tap to retry.") {
+    Some((_, _, _, rh)) => debug_assert(rh <= 24.0, "320pt sync banner must stay single-line, got height=\{rh}")
+    None => panic("320pt sync banner footnote missing")
+  }
+  tn.dispose()
+}
+
+test "DoD #3: cold-start routes StartupSurface (Spaces, Search, ActiveTab), persists MobileSpaceStore, migrates legacy snapshots, and never leaks incognito" {
+  // 1. Save normal tab + OpenTo::Spaces via MobileSpaceStore::snapshot_json(), verify incognito backgrounding never leaks into persisted snapshot.
+  let now = signals::ref_new(1000L)
+  let s1 = MobileAppState::new(clock=fn() { now.v })
+  let (pw1, pctx1) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s1.attach_persist_worker(pw1)
+  let t1 = make_tester(s1)
+
+  let norm = s1.open_url("https://example.com/work-doc", title="Work Doc")
+  t1.frame()
+  s1.update_settings(mobile_core::MobileSettings::{ ..s1.manager.v.settings, open_to: mobile_core::OpenTo::Spaces })
+  t1.frame()
+  let snap_spaces = s1.snapshot_json()
+  debug_assert(snap_spaces.contains("\"spaces\"") && snap_spaces.contains("\"tab_snapshot\""), "persisted snapshot uses MobileSpaceStore format")
+
+  // Enter incognito, open private tab, background and foreground -> snapshot stays byte-identical and zero incognito persists.
+  let _ = s1.open_url("https://private.example.com/secret-draft", title="Private", incognito=true)
+  s1.active_search_field().set("secret query")
+  s1.on_app_visibility_change(false)
+  debug_assert(s1.space_store.v.app_in_background, "space_store tracks background visibility")
+  s1.on_app_visibility_change(true)
+  debug_assert(!s1.space_store.v.app_in_background, "space_store tracks foreground visibility")
+  debug_assert(s1.snapshot_json() == snap_spaces, "incognito tab + background/foreground must not alter persisted snapshot")
+  debug_assert(!snap_spaces.contains("secret-draft") && !snap_spaces.contains("space-incognito"), "zero incognito data in snapshot")
+
+  // Verify SaveState was sent when OpenTo::Spaces was saved, and no incognito SaveState leaked.
+  t1.dispose()
+  let mut last_saved = ""
+  while pctx1.recv() is Some(cmd) {
+    if cmd is PersistCmd::SaveState(raw) { last_saved = raw }
+  }
+  debug_assert(last_saved == snap_spaces, "update_settings(OpenTo::Spaces) persisted MobileSpaceStore snapshot")
+
+  // 2. Cold start #1: OpenTo::Spaces with existing normal tab -> routes to Spaces/Tabs (shell_tab == 1, surface == TabGrid), lazy BrowserSlot.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pctx2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "cold start #1 load")
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(last_saved))))
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 1, "OpenTo::Spaces cold-start routes to Spaces/Tabs shell_tab=1 even with normal tabs")
+  debug_assert(s2.surface() == mobile_core::MobileSurface::TabGrid, "OpenTo::Spaces cold-start sets space_store.surface == TabGrid")
+  debug_assert(s2.browser_for(norm.id) is None, "OpenTo::Spaces keeps normal tab BrowserSlot lazy until selected")
+  // Tapping the restored tab mounts its BrowserSlot and switches to browse surface.
+  s2.select_tab(norm.id)
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 0 && s2.surface() == mobile_core::MobileSurface::Reading, "selecting tab enters Reading")
+  debug_assert(s2.browser_for(norm.id) is Some(_), "selecting restored tab lazily mounts BrowserSlot")
+  t2.dispose()
+
+  // 3. Cold start #2: Legacy top-level TabManager snapshot with OpenTo::Spaces -> migrates and routes to Spaces!
+  let legacy_tm = mobile_core::TabManager::new(settings=mobile_core::MobileSettings::{ ..mobile_core::MobileSettings::default(), open_to: mobile_core::OpenTo::Spaces })
+  let legacy_tab = legacy_tm.open_tab("https://example.com/legacy", "Legacy", 1500L)
+  let legacy_raw = legacy_tm.snapshot_json()
+  let s3 = MobileAppState::new(clock=fn() { 3000L })
+  let (pw3, _pctx3) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s3.attach_persist_worker(pw3)
+  let t3 = make_tester(s3)
+  debug_assert(s3.request_persisted_load(), "legacy load")
+  s3.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(legacy_raw))))
+  t3.frame()
+  debug_assert(s3.shell_tab.get() == 1 && s3.surface() == mobile_core::MobileSurface::TabGrid, "legacy snapshot with OpenTo::Spaces routes to Spaces")
+  debug_assert(s3.manager.v.tabs.length() == 1 && s3.manager.v.tabs[0].id == legacy_tab.id, "legacy tab restored")
+  t3.dispose()
+
+  // 4. Cold start #3: OpenTo::Search with no normal tabs -> StartupSurface::Search (shell_tab == 0, SearchEmpty).
+  let empty_snap = MobileAppState::new(clock=fn() { 4000L }).snapshot_json()
+  let s4 = MobileAppState::new(clock=fn() { 4000L })
+  let (pw4, _pctx4) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s4.attach_persist_worker(pw4)
+  s4.shell_tab.set(1)
+  let t4 = make_tester(s4)
+  debug_assert(s4.request_persisted_load(), "search load")
+  s4.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(empty_snap))))
+  t4.frame()
+  debug_assert(s4.shell_tab.get() == 0 && s4.surface() == mobile_core::MobileSurface::SearchEmpty && s4.active_tab_id() is None, "OpenTo::Search with 0 tabs routes to SearchEmpty")
+  t4.dispose()
+
+  // 5. Cold start #4: OpenTo::Search with active normal tab -> StartupSurface::ActiveTab (DoD #2 cold-kill restore intact).
+  let s5_src = MobileAppState::new(clock=fn() { 5000L })
+  let tab_last = s5_src.open_url("https://example.com/last-tab", title="Last Tab")
+  let snap_last = s5_src.snapshot_json()
+  s5_src.dispose()
+  let s5 = MobileAppState::new(clock=fn() { 5500L })
+  let (pw5, _pctx5) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s5.attach_persist_worker(pw5)
+  s5.shell_tab.set(1)
+  let t5 = make_tester(s5)
+  debug_assert(s5.request_persisted_load(), "active tab load")
+  s5.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(snap_last))))
+  t5.frame()
+  debug_assert(s5.shell_tab.get() == 0 && s5.surface() == mobile_core::MobileSurface::Reading, "StartupSurface::ActiveTab routes to Reading")
+  debug_assert(s5.active_tab_id() == Some(tab_last.id) && s5.browser_for(tab_last.id) is Some(_), "StartupSurface::ActiveTab mounts active tab BrowserSlot")
+  t5.dispose()
+}
+
+test "D7 #1: Android Play Auth and iOS WebAuth surface Rejected errors to sync_auth_notice, clear on Cancelled/AuthorizedDirectly, and preserve on IgnoredStale" {
+  // 1. Android Play Auth async Rejected / IgnoredStale / Cancelled / AuthorizedDirectly
+  let now_a = signals::ref_new(1000L)
+  let st_a = MobileAppState::new(clock=fn() { now_a.v })
+  let ctrl_a = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-d7", mobile_core::Platform::Android)
+  st_a.attach_sync_controller(ctrl_a)
+  st_a.set_sync_feature_enabled(true)
+  let seen_rid = signals::ref_new(0)
+  st_a.set_android_play_auth_starter(fn(rid, _cid, _scopes) { seen_rid.v = rid; Ok(()) })
+
+  let rid1 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  let dec_rej = st_a.complete_android_play_result(rid1, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="play_services_unavailable")
+  debug_assert(dec_rej is mobile_core::AuthCallbackDecision::Rejected(_, _), "Android host_error is Rejected")
+  let notice_after_rej = st_a.sync_auth_notice()
+  debug_assert(notice_after_rej != "", "Android Rejected must populate non-empty sync_auth_notice")
+
+  // Stale callback must NOT clear or overwrite existing sync_auth_notice.
+  let dec_stale = st_a.complete_android_play_result(rid1 + 99, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec_stale is mobile_core::AuthCallbackDecision::IgnoredStale(_), "stale rid is IgnoredStale")
+  debug_assert(st_a.sync_auth_notice() == notice_after_rej, "Android IgnoredStale must preserve existing sync_auth_notice")
+
+  // Missing required scope also Rejected -> populates non-empty notice, then Cancelled clears it.
+  let rid2 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  let dec_scope = st_a.complete_android_play_result(rid2, mobile_core::AndroidPlayResult::DirectAuthorized("tok-no-scope", ["openid"]))
+  debug_assert(dec_scope is mobile_core::AuthCallbackDecision::Rejected(_, _), "missing scope is Rejected")
+  debug_assert(st_a.sync_auth_notice() != "", "Android missing scope populates sync_auth_notice")
+
+  let rid3 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  st_a.sync_auth_notice.v = "prior notice"
+  let dec_can = st_a.complete_android_play_result(rid3, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec_can == mobile_core::AuthCallbackDecision::Cancelled, "Android cancelled")
+  debug_assert(st_a.sync_auth_notice() == "", "Android Cancelled clears sync_auth_notice")
+
+  let rid4 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  st_a.sync_auth_notice.v = "prior notice"
+  let dec_ok = st_a.complete_android_play_result(rid4, mobile_core::AndroidPlayResult::DirectAuthorized("tok-ok", ["https://www.googleapis.com/auth/drive.appdata"]), account_key=Some("android@example.com"))
+  debug_assert(dec_ok is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _), "Android authorized")
+  debug_assert(st_a.sync_auth_notice() == "", "Android AuthorizedDirectly clears sync_auth_notice")
+
+  // 2. iOS WebAuth poll_ios_web_auth Rejected / IgnoredStale / Cancelled
+  let saved_host = hostapi::host()
+  let h = hostapi::Host::noop()
+  let web_result = ["", ""]
+  let cold_url = [""]
+  h.web_auth_start = fn(_, _scheme) { 1 }
+  h.web_auth_take = fn(i) {
+    let v = web_result[i]
+    web_result[i] = ""
+    v
+  }
+  h.web_auth_pending = fn() {
+    let v = cold_url[0]
+    cold_url[0] = ""
+    v
+  }
+  hostapi::set_host(h)
+
+  let st_i = MobileAppState::new(clock=fn() { 2000L })
+  let ios_cfg = mobile_core::MobileAuthConfig::ios("ios-d7.apps.googleusercontent.com", "com.googleusercontent.apps.ios-d7")
+  let ctrl_i = MobileAuthSyncController::new(ios_cfg, "ios-dev-d7", mobile_core::Platform::IOS)
+  st_i.attach_sync_controller(ctrl_i)
+  st_i.set_auth_entropy_provider(fn() {
+    let b = Bytes::new(32)
+    for i in 0..<32 { b[i] = (i + 1).to_byte() }
+    Ok(("ios-state-1", b))
+  })
+  st_i.set_sync_feature_enabled(true)
+
+  debug_assert(st_i.start_sign_in().is_ok(), "iOS WebAuth started")
+  web_result[1] = "network_error"
+  let ios_rej = st_i.poll_ios_web_auth()
+  debug_assert(ios_rej is Some(mobile_core::AuthCallbackDecision::Rejected(_, _)), "iOS WebAuth host_error is Rejected")
+  let ios_notice = st_i.sync_auth_notice()
+  debug_assert(ios_notice != "", "iOS WebAuth Rejected populates non-empty sync_auth_notice")
+
+  // Cold-launch stale callback -> IgnoredStale must NOT overwrite sync_auth_notice.
+  cold_url[0] = "com.googleusercontent.apps.ios-d7:/oauth2redirect?code=stale&state=wrong"
+  let ios_stale = st_i.poll_ios_web_auth()
+  debug_assert(ios_stale is Some(mobile_core::AuthCallbackDecision::IgnoredStale(_)), "iOS stale callback is IgnoredStale")
+  debug_assert(st_i.sync_auth_notice() == ios_notice, "iOS IgnoredStale preserves existing sync_auth_notice")
+
+  // Next session cancelled -> clears sync_auth_notice.
+  debug_assert(st_i.start_sign_in().is_ok(), "iOS WebAuth restarted")
+  st_i.sync_auth_notice.v = "stale error"
+  web_result[1] = "cancelled"
+  let ios_can = st_i.poll_ios_web_auth()
+  debug_assert(ios_can == Some(mobile_core::AuthCallbackDecision::Cancelled), "iOS WebAuth cancelled")
+  debug_assert(st_i.sync_auth_notice() == "", "iOS WebAuth Cancelled clears sync_auth_notice")
+
+  hostapi::set_host(saved_host)
+}
+
+test "D7 #2: 3-state sync worker lifecycle (never-on=0 workers, off=close_worker & 0 dispatch, re-on=rebuild fresh worker & dispatch)" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-d7w.apps.googleusercontent.com", "com.googleusercontent.apps.ios-d7w")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-d7w", mobile_core::Platform::IOS)
+  state.attach_sync_controller(ctrl)
+
+  let spawn_count = signals::ref_new(0)
+  let latest_ctx : signals::Ref[Option[ui::WorkerCtx[SyncCmd, SyncEv]]] = signals::ref_new(None)
+  state.set_sync_worker_factory(fn() {
+    spawn_count.v += 1
+    let (w, ctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    latest_ctx.v = Some(ctx)
+    Some(w)
+  })
+
+  // State 1: Never enabled -> 0 workers created, 0 dispatch, 0 wakes.
+  debug_assert(spawn_count.v == 0 && !ctrl.has_worker(), "State 1: 0 sync workers before Sync is ever enabled")
+  debug_assert(!state.request_sync() && state.next_sync_wake_delay_ms() is None, "State 1: 0 dispatch & 0 wakes")
+
+  // Enable -> spawns exactly 1 worker; repeated ensure_sync_worker never double-spawns.
+  state.set_sync_feature_enabled(true)
+  debug_assert(spawn_count.v == 1 && ctrl.has_worker(), "Enabled: spawned exactly 1 sync worker")
+  debug_assert(state.ensure_sync_worker() && spawn_count.v == 1, "ensure_sync_worker is idempotent (no double worker)")
+  let ctx1 = match latest_ctx.v { Some(c) => c; None => panic("missing ctx1") }
+
+  let ep1 = ctrl.activate_session("tok-d7w", Some("d7@example.com"), now_ms=now.v)
+  let _ = state.open_url("https://example.com/dirty-tab", title="Dirty")
+  debug_assert(state.request_sync(), "Enabled: initial RunSync dispatched")
+  let r1 = recv_run_sync(ctx1, "first worker RunSync")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep1, r1.sync_seq, now.v))
+  let _ = state.open_url("https://example.com/dirty-before-off", title="DirtyOff")
+
+  // State 2: Disabled -> closes & detaches worker, blocks dispatch/wakes, preserves device_id/session/dirty state.
+  state.set_sync_feature_enabled(false)
+  debug_assert(!ctrl.has_worker() && !ctrl.can_dispatch_sync(), "State 2: worker closed and detached")
+  debug_assert(!state.request_sync() && state.next_sync_wake_delay_ms() is None, "State 2: dispatch returns false & 0 wakes")
+  debug_assert(ctx1.recv() is None, "State 2: old worker channel truly closed (0 zombie thread)")
+  debug_assert(ctrl.store.device_id == "ios-dev-d7w" && ctrl.is_signed_in(), "State 2: preserved device_id & signed-in session")
+  debug_assert(ctrl.scheduler.next_due_ms().is_some(), "State 2: preserved dirty schedule across disable")
+
+  // State 3: Re-enabled -> spawns 1 fresh worker, dispatches & completes sync cleanly.
+  state.set_sync_feature_enabled(true)
+  debug_assert(spawn_count.v == 2 && ctrl.has_worker(), "State 3: rebuilt fresh sync worker on re-enable")
+  let ctx2 = match latest_ctx.v { Some(c) => c; None => panic("missing ctx2") }
+  debug_assert(state.request_sync(), "State 3: fresh worker dispatches RunSync")
+  let r2 = recv_run_sync(ctx2, "rebuilt worker RunSync")
+  now.v = 3000L
+  state.handle_sync_event(make_sync_done_ev(ctrl.session_epoch(), r2.sync_seq, now.v))
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Synced(3000L), "State 3: rebuilt worker completed SyncDone")
+
+  state.dispose()
+  debug_assert(!ctrl.has_worker() && ctx2.recv() is None, "dispose closes rebuilt worker cleanly")
+}
+
+fn load_snapshot_for_test(raw : String) -> (MobileAppState, ui::Tester) {
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw))))
+  t.frame()
+  (s, t)
+}
+
+test "P1-3: opening the restored tab after OpenTo::Spaces cold-start mounts its BrowserSlot without false error" {
+  let seed = mobile_core::TabManager::new()
+  seed.settings = mobile_core::MobileSettings::{ ..seed.settings, open_to: mobile_core::OpenTo::Spaces }
+  let a = seed.open_tab("https://example.com/a", "A", 100L)
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.shell_tab.get() == 1 && s.browser_for(a.id) is None, "lazy on Spaces cold-start")
+  let drive = t.drive("timeout 3000\ntap Tab 1, A\nwait 400", max=12000)
+  debug_assert(drive.contains("DRIVE PASS") && s.shell_tab.get() == 0, drive.join("\n"))
+  debug_assert(s.browser_for(a.id) is Some(_), "opening it mounts active tab BrowserSlot")
+  debug_assert(t.rect_of("Retry") is None && t.rect_of("Could not open page.") is None, "no false error UI")
+  debug_assert(s.surface() == mobile_core::MobileSurface::Reading, "surface transitioned to Reading")
+  t.dispose()
+}
+
+test "P1-4: multi-space open_url, StartupOp replay, and snapshot roundtrip preserve active Space and active tab" {
+  // 1. Opening a new tab in Design assigns space-design and survives next cold launch as active.
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = match seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L) { Some(v) => v; None => panic("seed") }
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.space_store.v.active_space_id == "space-design", "starting space")
+  let b = s.open_url("https://example.com/b")
+  debug_assert(b.space_id == Some("space-design"), "new tab inherits active Space")
+  let back = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(back.tabs.tabs.length() == 2 && back.active_space_id == "space-design", "both tabs in space-design")
+  debug_assert(back.tabs.active_tab_id == Some(b.id), "new tab B survives reload as active")
+  t.dispose()
+
+  // 2. StartupOp::OpenUrl replayed during Loading inherits restored Space and survives next restore as active.
+  let seed2 = mobile_core::MobileSpaceStore::new()
+  let _ = seed2.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let _ = s2.open_url("https://example.com/b")
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed2.snapshot_json()))))
+  let back2 = match mobile_core::MobileSpaceStore::from_snapshot_json(s2.snapshot_json()) { Ok(x) => x; Err(e) => panic(e) }
+  debug_assert(s2.manager.v.active_tab_id == Some("tab-2") && back2.tabs.active_tab_id == Some("tab-2"), "replayed tab-2 survives reload as active")
+  t2.dispose()
+}
+
+test "P2-1: incognito roundtrip preserves Design space, explicit private tab guards background, and late LoadedState preserves background state" {
+  // 1. Privacy roundtrip in Design restores Design (not Work).
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  s.set_incognito(true)
+  s.set_incognito(false)
+  debug_assert(s.space_store.v.active_space_id == "space-design", "returns to space-design after private on/off")
+  let disk = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(disk.active_space_id == "space-design", "disk space stays space-design")
+  t.dispose()
+
+  // 2. Explicit private tab enters INCOGNITO_SPACE_ID so backgrounding arms privacy guard.
+  let s_priv = MobileAppState::new(clock=fn() { 2000L })
+  let t_priv = make_tester(s_priv)
+  let before = s_priv.snapshot_json()
+  let _ = s_priv.open_url("https://example.com/private", incognito=true)
+  s_priv.on_app_visibility_change(false)
+  debug_assert(s_priv.is_incognito() && s_priv.space_store.v.active_space_id == mobile_core::INCOGNITO_SPACE_ID, "explicit private tab in incognito space")
+  debug_assert(!s_priv.space_store.v.can_shrink_or_snapshot_card(), "explicit private tab blocks unshielded background snapshot")
+  debug_assert(before == s_priv.snapshot_json(), "disk isolation")
+  t_priv.dispose()
+
+  // 3. Incognito backgrounded before late LoadedState retains app_in_background and privacy guard.
+  let s_bg = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s_bg.attach_persist_worker(pw)
+  let t_bg = make_tester(s_bg)
+  debug_assert(s_bg.request_persisted_load(), "load")
+  s_bg.set_incognito(true)
+  let _ = s_bg.open_url("https://example.com/private")
+  s_bg.on_app_visibility_change(false)
+  debug_assert(!s_bg.space_store.v.can_shrink_or_snapshot_card(), "guarded before LoadedState")
+  s_bg.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(mobile_core::MobileSpaceStore::new().snapshot_json()))))
+  debug_assert(s_bg.is_incognito() && s_bg.space_store.v.app_in_background && !s_bg.space_store.v.can_shrink_or_snapshot_card(), "late LoadedState preserves incognito background privacy guard")
+  t_bg.dispose()
+}
+
+test "P1-2 + P1-1: update_settings disable closes worker & rejects late Android callback, and retiring worker defers reopen without double-spawning" {
+  // 1. update_settings(sync_feature_enabled: false) closes worker, cancels pending auth, and blocks late Android callback.
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let c = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-d7", mobile_core::Platform::Android)
+  s.attach_sync_controller(c)
+  s.set_sync_worker_factory(fn() {
+    let (sw, _sc) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    Some(sw)
+  })
+  s.set_sync_feature_enabled(true)
+  s.set_android_play_auth_starter(fn(_rid, _cid, _scopes) { Ok(()) })
+  let id = match s.start_sign_in() { Ok(v) => v; Err(e) => panic(e) }
+  s.update_settings(mobile_core::MobileSettings::{ ..s.manager.v.settings, sync_feature_enabled: false })
+  debug_assert(!s.sync_feature_enabled() && !c.has_worker(), "update_settings disable closed worker")
+  let d = s.complete_android_play_result(id, mobile_core::AndroidPlayResult::DirectAuthorized("tok-ok", ["https://www.googleapis.com/auth/drive.appdata"]))
+  debug_assert(d is mobile_core::AuthCallbackDecision::IgnoredStale(_) && !c.is_signed_in(), "late Android callback rejected after update_settings disable")
+  s.dispose()
+
+  // 2. Non-blocking retire + coalesced reopen: while old worker is still exiting, factory returns None (0 parallel workers); once retired, ensure_sync_worker spawns single fresh worker.
+  let s2 = MobileAppState::new(clock=fn() { 3000L })
+  let c2 = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::ios("ios-reap.apps.googleusercontent.com", "com.googleusercontent.apps.ios-reap"), "ios-dev-reap", mobile_core::Platform::IOS)
+  s2.attach_sync_controller(c2)
+  let retiring = signals::ref_new(false)
+  let spawned = signals::ref_new(0)
+  s2.set_sync_worker_factory(fn() {
+    if retiring.v { return None }
+    spawned.v += 1
+    let (sw, _sc) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    Some(sw)
+  })
+  s2.set_sync_feature_enabled(true)
+  debug_assert(spawned.v == 1 && c2.has_worker(), "initial single worker")
+  retiring.v = true
+  s2.set_sync_feature_enabled(false)
+  debug_assert(!c2.has_worker(), "worker closed on disable")
+  s2.set_sync_feature_enabled(true)
+  debug_assert(spawned.v == 1 && !c2.has_worker(), "reopen while retiring does not spawn second parallel worker")
+  retiring.v = false
+  debug_assert(s2.ensure_sync_worker() && spawned.v == 2 && c2.has_worker(), "once retired, ensure_sync_worker spawns single replacement worker")
+  s2.dispose()
+}
+
+test "R3 P1-1: archiving in Design stays in Design (live and Loading replay) without jumping to Work" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  let _ = seed.open_tab_in_space("space-design", "https://example.com/b", "B", 101L)
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/w", "W", 102L)
+  debug_assert(seed.select_tab("tab-2", 110L), "select B")
+  let seed_raw = seed.snapshot_json()
+
+  // 1. Live archive of B in Design keeps active Space = Design and activates A (tab-1), not Work (tab-3).
+  let (s, t) = load_snapshot_for_test(seed_raw)
+  s.select_tab("tab-2")
+  debug_assert(s.space_store.v.active_space_id == "space-design", "seed in space-design")
+  debug_assert(s.archive_tab("tab-2"), "archive B")
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some("tab-1"), "stays in space-design on tab-1")
+  let disk = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(disk.active_space_id == "space-design" && disk.tabs.active_tab_id == Some("tab-1"), "persisted snapshot stays in space-design on tab-1")
+  debug_assert(s.undo_archive("tab-2") && s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some("tab-2"), "undo B stays in Design")
+  t.dispose()
+
+  // 2. Loading replay: open B2 -> archive B2 -> open C must keep C in space-design.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let b2 = s2.open_url("https://example.com/b2")
+  debug_assert(s2.archive_tab(b2.id), "archive B2")
+  let _ = s2.open_url("https://example.com/c")
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+  let disk2 = match mobile_core::MobileSpaceStore::from_snapshot_json(s2.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  let c = match disk2.tabs.active_tab() { Some(v) => v; None => panic("missing C") }
+  debug_assert(c.space_id == Some("space-design") && disk2.active_space_id == "space-design", "replayed C stays in space-design")
+  t2.dispose()
+}
+
+test "R3 P1-2: late LoadedState preserves user Settings tab tap and selected early incognito tab" {
+  // 1. Tapping Settings during Loading is NOT overwritten by late LoadedState.
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  let drive = t.drive("timeout 3000\ntap 0 tabs\nwait 600\ntap Settings\nwait 300", max=12000)
+  debug_assert(drive.contains("DRIVE PASS") && s.shell_tab.get() == 2, drive.join("\n"))
+  let seed = mobile_core::TabManager::new()
+  let _ = seed.open_tab("https://example.com/a", "A", 100L)
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t.frame()
+  debug_assert(s.shell_tab.get() == 2, "Settings tab preserved across late LoadedState")
+  t.dispose()
+
+  // 2. Selecting incog-1 among two incognito tabs during Loading survives late LoadedState.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let x = s2.open_url("https://example.com/one", incognito=true)
+  let _ = s2.open_url("https://example.com/two", incognito=true)
+  s2.select_tab(x.id)
+  debug_assert(s2.active_tab_id() == Some(x.id), "incog-1 selected before load")
+  s2.on_app_visibility_change(false)
+  let seed2 = mobile_core::MobileSpaceStore::new()
+  let _ = seed2.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed2.snapshot_json()))))
+  t2.frame()
+  debug_assert(s2.active_tab_id() == Some(x.id), "incog-1 preserved after late LoadedState")
+  debug_assert(s2.is_incognito() && !s2.space_store.v.can_shrink_or_snapshot_card(), "incognito background guard preserved")
+  t2.dispose()
+}
+
+test "R3 P2-1: enabling then disabling Sync within a single signals::batch triggers sync_worker_retirer immediately" {
+  let s = MobileAppState::new(clock=fn() { 1000L })
+  let c = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::ios("ios-b.apps.googleusercontent.com", "com.googleusercontent.apps.ios-b"), "ios-dev-batch", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  let slot_started = signals::ref_new(false)
+  let retired_calls = signals::ref_new(0)
+  s.set_sync_worker_factory(fn() {
+    slot_started.v = true
+    let (sw, _sc) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    Some(sw)
+  })
+  s.set_sync_worker_retirer(fn() {
+    slot_started.v = false
+    retired_calls.v += 1
+  })
+  signals::batch(fn() {
+    s.set_sync_feature_enabled(true)
+    s.set_sync_feature_enabled(false)
+  })
+  debug_assert(!s.sync_feature_enabled() && !c.has_worker(), "sync disabled and controller worker closed")
+  debug_assert(!slot_started.v && retired_calls.v == 1, "host retirer ran synchronously inside same batch")
+  s.dispose()
+}
+
+test "R3.1 Bug A & B: archiving non-active tab keeps active tab, and archiving last tab in Design clears active_tab_id without jumping to Work" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let d1 = match seed.open_tab_in_space("space-design", "https://example.com/d1", "D1", 100L) { Some(t) => t; None => panic("d1") }
+  let d2 = match seed.open_tab_in_space("space-design", "https://example.com/d2", "D2", 200L) { Some(t) => t; None => panic("d2") }
+  let d3 = match seed.open_tab_in_space("space-design", "https://example.com/d3", "D3", 300L) { Some(t) => t; None => panic("d3") }
+  let _w1 = match seed.open_tab_in_space("space-work", "https://example.com/w1", "W1", 400L) { Some(t) => t; None => panic("w1") }
+  let _ = seed.select_tab(d1.id, 500L)
+  let seed_raw = seed.snapshot_json()
+
+  // Bug A: active tab is d1 in space-design; archiving non-active d2 must NOT hijack active tab to d3.
+  let (s, t) = load_snapshot_for_test(seed_raw)
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(d1.id), "loaded on d1 in space-design")
+  debug_assert(s.archive_tab(d2.id), "archive non-active d2")
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(d1.id), "archiving d2 preserves active d1")
+
+  // Archiving active d1 chooses remaining tab in space-design with max last_active_ms (d3).
+  debug_assert(s.archive_tab(d1.id), "archive active d1")
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(d3.id), "archiving d1 activates d3 in Design")
+
+  // Bug B: archiving the last tab (d3) in space-design must stay in space-design with active_tab_id = None (never cross-mount w1 from space-work).
+  debug_assert(s.archive_tab(d3.id), "archive last tab d3 in space-design")
+  debug_assert(s.space_store.v.active_space_id == "space-design", "active_space_id stays space-design")
+  debug_assert(s.active_tab_id() is None, "active_tab_id cleared when active Space becomes empty")
+  debug_assert(s.space_store.v.surface == mobile_core::MobileSurface::SearchEmpty, "Reading -> SearchEmpty when Space emptied")
+  debug_assert(s.slots.length() == 0, "must not mount space-work tab slot when space-design is emptied")
+  let disk = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(disk.active_space_id == "space-design" && disk.tabs.active_tab_id is None, "persisted snapshot has no split-brain across spaces")
+  t.dispose()
+}
+
+test "R3.1 LoadedState user_chose_tab(1): tapping Spaces during Loading preserves shell_tab=1 and TabGrid surface" {
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  s.select_shell_tab(1)
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "Spaces selected during Loading")
+
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/a", "A", 100L)
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t.frame()
+  debug_assert(s.shell_tab.get() == 1, "shell_tab=1 preserved after late LoadedState")
+  debug_assert(s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "surface synced to TabGrid after late LoadedState")
+  debug_assert(s.slots.length() == 0, "BrowserSlot stays lazy while on TabGrid")
+  t.dispose()
+}
+
+test "R4 P1: archiving active tab C after selecting A over newer-order B returns to most-recently-active A" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _w = match seed.open_tab_in_space("space-work", "https://example.com/w", "W", 100L) { Some(t) => t; None => panic("w") }
+  let a = match seed.open_tab_in_space("space-design", "https://example.com/a", "A", 200L) { Some(t) => t; None => panic("a") }
+  let _b = match seed.open_tab_in_space("space-design", "https://example.com/b", "B", 300L) { Some(t) => t; None => panic("b") }
+  let _ = seed.select_tab(a.id, 500L)
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(a.id), "started on A")
+  let c = s.open_url("https://example.com/c", title="C")
+  debug_assert(s.active_tab_id() == Some(c.id), "C active in Design")
+  debug_assert(s.archive_tab(c.id), "archive C")
+  debug_assert(s.space_store.v.active_space_id == "space-design", "stays in Design")
+  debug_assert(s.active_tab_id() == Some(a.id), "falls back to most-recently-active A (500ms) rather than tail B (300ms)")
+  t.dispose()
+}
+
+test "R4 P2-2: emptying Design clears active_normal_tab_id so raw snapshot active_tab_id is null and startup does not target Work" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let w = match seed.open_tab_in_space("space-work", "https://example.com/w", "W", 100L) { Some(t) => t; None => panic("w") }
+  let d = match seed.open_tab_in_space("space-design", "https://example.com/d", "D", 200L) { Some(t) => t; None => panic("d") }
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.archive_tab(d.id), "archive last Design tab")
+  let raw = s.snapshot_json()
+  debug_assert(raw.contains("\"active_tab_id\":null"), "raw tab_snapshot.active_tab_id must be null, got: " + raw)
+  debug_assert(s.manager.v.initial_startup_surface() != mobile_core::StartupSurface::ActiveTab(w.id), "initial_startup_surface must not target Work tab")
+  t.dispose()
+}
+
+test "R4 P2-1: opening normal or incognito tab during Loading then tapping Tabs preserves shell_tab=1 and TabGrid across LoadedState" {
+  // 1. Normal tab opened during Loading, then user taps Spaces (1) before LoadedState arrives.
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  let _ = s.open_url("https://example.com/early")
+  s.select_shell_tab(1)
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/a", "A", 100L)
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t.frame()
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "normal Loading open + Tabs keeps TabGrid")
+  t.dispose()
+
+  // 2. Incognito tab opened during Loading, then user taps Spaces (1) before LoadedState arrives.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let _ = s2.open_url("https://example.com/inc", incognito=true)
+  s2.select_shell_tab(1)
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 1 && s2.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "incognito Loading open + Tabs keeps TabGrid")
+  t2.dispose()
+}
+
+test "R5 P2: run_auto_archive while on TabGrid preserves shell_tab=1 and TabGrid surface (live and post-Loading)" {
+  // 1. Live: Design has A(100ms), B(600ms, active); advance clock past 24h, switch to Tabs, run_auto_archive.
+  let now = signals::ref_new(600L)
+  let seed = mobile_core::MobileSpaceStore::new()
+  let a = match seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L) { Some(t) => t; None => panic("a") }
+  let b = match seed.open_tab_in_space("space-design", "https://example.com/b", "B", 600L) { Some(t) => t; None => panic("b") }
+  let _ = seed.select_tab(b.id, 600L)
+  let seed_raw = seed.snapshot_json()
+
+  let s = MobileAppState::new(clock=fn() { now.v })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+  t.frame()
+  now.v = 86400200L
+  s.select_shell_tab(1)
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "on TabGrid before auto-archive")
+  let archived = s.run_auto_archive()
+  debug_assert(archived.length() == 1 && archived[0] == a.id, "only stale A archived")
+  debug_assert(s.active_tab_id() == Some(b.id), "B remains active")
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "stays on shell_tab=1 and TabGrid")
+  t.dispose()
+
+  // 2. Loading open C + select_shell_tab(1), then LoadedState arrives, then run_auto_archive.
+  let now2 = signals::ref_new(600L)
+  let s2 = MobileAppState::new(clock=fn() { now2.v })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load 2")
+  let _c = s2.open_url("https://example.com/c", title="C")
+  s2.select_shell_tab(1)
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 1 && s2.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "post-LoadedState on TabGrid")
+  now2.v = 86400200L
+  let archived2 = s2.run_auto_archive()
+  debug_assert(archived2.length() == 1 && archived2[0] == a.id, "only stale A archived post-Loading")
+  debug_assert(s2.shell_tab.get() == 1 && s2.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "post-Loading run_auto_archive keeps TabGrid")
+  t2.dispose()
+}
+
+fn exclude_capture_events(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for ev in t.window_lifecycle() {
+    if ev.starts_with("window_exclude_capture:") {
+      out.push(ev)
+    }
+  }
+  out
+}
+
+fn make_tester_with_shield(
+  state : MobileAppState,
+  set_exclude_capture : (Int, Bool) -> Bool,
+  android~ : Bool = false,
+) -> ui::Tester {
+  let t = ui::Tester::tree(
+    fn(root) {
+      app_root_with_state(
+        root,
+        state,
+        dark=fn() { false },
+        set_exclude_capture=set_exclude_capture,
+      )
+    },
+    w=390.0, h=844.0, platform=if android { 2 } else { 1 },
+  )
+  t.frame()
+  t
+}
+
+test "DoD #4: window_set_exclude_from_capture normal path regression on iOS and Android" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/home", "Home", 100L)
+  let seed_raw = seed.snapshot_json()
+
+  for android in [false, true] {
+    let tag = if android { "android" } else { "ios" }
+    let now = signals::ref_new(1000L)
+    let state = MobileAppState::new(clock=fn() { now.v })
+    let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    state.attach_persist_worker(pw)
+    let t = make_tester(state, android=android)
+
+    // 1. Cold start normal mode -> false and zero unnecessary host calls.
+    debug_assert(!state.should_exclude_from_capture(), tag + ": normal cold start false")
+    debug_assert(exclude_capture_events(t).length() == 0, tag + ": normal cold start emits 0 host calls")
+
+    // 5. Loading phase -> must not erroneously enable; normal restore keeps 0 host calls.
+    debug_assert(state.request_persisted_load(), tag + ": request persisted load")
+    debug_assert(state.state_load_phase() is StateLoadPhase::Loading(_), tag + ": in Loading phase")
+    t.frame()
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture(), tag + ": Loading stays false")
+    debug_assert(exclude_capture_events(t).length() == 0, tag + ": Loading emits no host call")
+
+    state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+    t.frame()
+    debug_assert(state.state_load_phase() == StateLoadPhase::Ready, tag + ": Ready after load")
+    debug_assert(!state.should_exclude_from_capture(), tag + ": Ready normal stays false")
+    debug_assert(exclude_capture_events(t).length() == 0, tag + ": Ready normal emits no host call")
+
+    // 2. Empty incognito enter & exit -> single true then single false.
+    state.set_incognito(true)
+    t.frame()
+    debug_assert(state.should_exclude_from_capture(), tag + ": empty incognito true")
+    let ev1 = exclude_capture_events(t)
+    debug_assert(ev1.length() == 1 && ev1[0] == "window_exclude_capture:0:1", tag + ": enter empty incognito emits single true")
+
+    // 3. Inside incognito: open tabs, switch tabs, type/submit, multiple frames -> stays true with 0 duplicate calls.
+    let p1 = state.open_url("https://private.example.com/1", title="P1")
+    let p2 = state.open_url("https://private.example.com/2", title="P2")
+    t.frame()
+    let p1_nv = match state.browser_for(p1.id) { Some(v) => v; None => panic(tag + ": p1 view") }
+    state.select_tab(p1.id)
+    t.frame()
+    debug_assert(t.view_stands(p1_nv) is Some(_), tag + ": confirmed shield mounts incognito browser immediately")
+    state.active_search_field().set("private query")
+    let _ = state.submit_input("private.example.com/next")
+    t.frame()
+    t.frame()
+    t.frame()
+    debug_assert(state.should_exclude_from_capture(), tag + ": stays true across incognito activity")
+    debug_assert(exclude_capture_events(t).length() == 1, tag + ": no duplicate host calls while staying true")
+
+    // 4a. Return to normal Space -> immediately false.
+    state.set_incognito(false)
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture(), tag + ": normal space restores false")
+    let ev2 = exclude_capture_events(t)
+    debug_assert(ev2.length() == 2 && ev2[1] == "window_exclude_capture:0:0", tag + ": return to normal emits false")
+
+    // 4b. Re-enter incognito -> true; closing non-last incognito tab stays true; closing last incognito tab -> immediately false.
+    state.select_tab(p1.id)
+    t.frame()
+    let ev3 = exclude_capture_events(t)
+    debug_assert(ev3.length() == 3 && ev3[2] == "window_exclude_capture:0:1", tag + ": re-enter incognito emits true")
+
+    debug_assert(state.swipe_right(p2.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p2.id), tag + ": close p2")
+    t.frame()
+    debug_assert(state.should_exclude_from_capture(), tag + ": still true while p1 remains")
+    debug_assert(exclude_capture_events(t).length() == 3, tag + ": closing non-last incognito tab does not flicker")
+
+    let _ = state.manager.v.clear_can_go_back(p1.id)
+    debug_assert(state.swipe_right(p1.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p1.id), tag + ": close last incognito tab p1")
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture() && !state.is_incognito(), tag + ": closing last incognito tab restores false")
+    let ev4 = exclude_capture_events(t)
+    debug_assert(ev4.length() == 4 && ev4[3] == "window_exclude_capture:0:0", tag + ": closing last incognito tab emits false")
+
+    // 4c. Destroy all incognito tabs via close_incognito_space -> immediately false.
+    let _p3 = state.open_url("https://private.example.com/3", title="P3", incognito=true)
+    t.frame()
+    let ev5 = exclude_capture_events(t)
+    debug_assert(ev5.length() == 5 && ev5[4] == "window_exclude_capture:0:1", tag + ": open incognito tab emits true")
+    state.close_incognito_space()
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture(), tag + ": close_incognito_space restores false")
+    let ev6 = exclude_capture_events(t)
+    debug_assert(ev6.length() == 6 && ev6[5] == "window_exclude_capture:0:0", tag + ": close_incognito_space emits false")
+
+    // Unmounting while in incognito clears capture exclusion.
+    state.set_incognito(true)
+    t.frame()
+    debug_assert(exclude_capture_events(t).length() == 7, tag + ": re-armed before dispose")
+    t.dispose()
+    let ev8 = exclude_capture_events(t)
+    debug_assert(ev8.length() == 8 && ev8[7] == "window_exclude_capture:0:0", tag + ": dispose clears capture exclusion")
+    assert_all_views_closed(t, tag + "-privacy-shield")
+  }
+}
+
+test "DoD #4 R2: forward failure stays fail-closed on browse and tabs pages until retry or app_visible confirms" {
+  // Case A: recovery via 200ms bounded retry.
+  let allow_true = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { allow_true.v } else { true }
+    },
+    android=true,
+  )
+  debug_assert(calls.length() == 0, "cold start makes 0 shield calls")
+
+  let p1 = s1.open_url("https://private.example.com/secret-a", title="Secret Tab A", incognito=true)
+  t1.frame()
+  let nv1 = match s1.browser_for(p1.id) { Some(v) => v; None => panic("expected p1 slot") }
+  debug_assert(calls.length() == 1 && calls[0] == true, "initial forward attempt issued")
+  debug_assert(t1.view_stands(nv1) is None, "P0 fail-closed: incognito WebView must NOT mount when shield fails")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is Some(_), "browse shield placeholder visible")
+
+  // Switch to Tabs page while shield is still unconfirmed -> private tab title/URL must NOT leak.
+  s1.select_shell_tab(1)
+  t1.frame()
+  debug_assert(t1.rect_of("Secret Tab A") is None && t1.rect_of("private.example.com") is None && t1.rect_of("https://private.example.com/secret-a") is None, "P0 fail-closed: Tabs page must NOT show private tab title/URL while unconfirmed")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is Some(_), "tabs shield placeholder visible")
+  debug_assert(t1.rect_of("Back to Spaces") is Some(_), "escape hatch button visible while shield pending")
+
+  // Host recovers: 200ms bounded retry confirms shield and reveals content on both Tabs and Browse pages.
+  allow_true.v = true
+  t1.frame(ms=200.0)
+  t1.frame()
+  debug_assert(calls.length() == 2 && calls[1] == true, "200ms retry confirmed shield")
+  debug_assert(t1.rect_of("Secret Tab A") is Some(_) && t1.rect_of("private.example.com") is Some(_), "Tabs page reveals private tab after confirmation")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is None, "tabs placeholder cleared after confirmation")
+  s1.select_shell_tab(0)
+  t1.frame()
+  debug_assert(t1.view_stands(nv1) is Some(_), "Browse page mounts incognito WebView after confirmation")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is None, "placeholder cleared after confirmation")
+  // No further retry polling once confirmed.
+  t1.frame(ms=1000.0)
+  debug_assert(calls.length() == 2, "no extra calls after forward confirmation")
+  t1.dispose()
+  debug_assert(calls.length() == 3 && calls[2] == false, "dispose clears confirmed shield")
+  assert_all_views_closed(t1, "dod4-r2-forward-timer")
+
+  // Case B: recovery immediately on app_visible(true) without waiting for 200ms timer (also covers Duo two-pane 951x669).
+  let allow_true_b = signals::ref_new(false)
+  let calls_b : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = ui::Tester::tree(
+    fn(root) {
+      app_root_with_state(
+        root,
+        s2,
+        dark=fn() { false },
+        set_exclude_capture=fn(_wid, exclude) {
+          calls_b.push(exclude)
+          if exclude { allow_true_b.v } else { true }
+        },
+      )
+    },
+    w=951.0, h=669.0, platform=2,
+  )
+  t2.frame()
+  let p2 = s2.open_url("https://private.example.com/secret-b", title="Secret Tab B", incognito=true)
+  t2.frame()
+  let nv2 = match s2.browser_for(p2.id) { Some(v) => v; None => panic("expected p2 slot") }
+  debug_assert(calls_b.length() == 1 && calls_b[0] == true, "case B initial attempt")
+  debug_assert(t2.view_stands(nv2) is None, "case B fail-closed Duo browser before app_visible")
+  debug_assert(t2.rect_of("Secret Tab B") is None && t2.rect_of("private.example.com") is None, "case B fail-closed Duo Spaces pane before app_visible")
+  debug_assert(t2.rect_of("Enabling privacy protection...") is Some(_) && t2.rect_of("Back to Spaces") is Some(_), "case B Duo shield wait screen")
+
+  t2.set_window_state(0, false, false)
+  t2.frame()
+  allow_true_b.v = true
+  t2.set_window_state(0, true, true)
+  t2.frame()
+  debug_assert(calls_b.length() == 2 && calls_b[1] == true, "app_visible(true) immediately retried forward shield")
+  debug_assert(t2.view_stands(nv2) is Some(_) && t2.rect_of("Secret Tab B") is Some(_), "case B mounts Duo browser and Spaces pane immediately after app_visible recovery")
+  t2.dispose()
+  debug_assert(calls_b.length() == 3 && calls_b[2] == false, "case B dispose clears shield")
+  assert_all_views_closed(t2, "dod4-r2-forward-visible")
+}
+
+test "DoD #4 R2: reverse failure retries automatically via timer and app_visible to clear FLAG_SECURE" {
+  // Case A: reverse failure recovered via 200ms retry.
+  let allow_false = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { true } else { allow_false.v }
+    },
+    android=true,
+  )
+  s1.set_incognito(true)
+  t1.frame()
+  debug_assert(calls.length() == 1 && calls[0] == true, "entered incognito")
+
+  s1.set_incognito(false)
+  t1.frame()
+  debug_assert(calls.length() == 2 && calls[1] == false, "attempted false on leaving incognito")
+
+  // Host recovers: 200ms retry automatically clears FLAG_SECURE and stops polling.
+  allow_false.v = true
+  t1.frame(ms=200.0)
+  debug_assert(calls.length() == 3 && calls[2] == false, "200ms retry cleared FLAG_SECURE")
+  t1.frame(ms=1000.0)
+  debug_assert(calls.length() == 3, "no extra calls after reverse recovery")
+  t1.dispose()
+  debug_assert(calls.length() == 3, "dispose does not re-send false once already cleared")
+  assert_all_views_closed(t1, "dod4-r2-reverse-timer")
+
+  // Case B: reverse failure recovered immediately on app_visible(true).
+  let allow_false_b = signals::ref_new(false)
+  let calls_b : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = make_tester_with_shield(
+    s2,
+    fn(_wid, exclude) {
+      calls_b.push(exclude)
+      if exclude { true } else { allow_false_b.v }
+    },
+    android=true,
+  )
+  s2.set_incognito(true)
+  t2.frame()
+  s2.set_incognito(false)
+  t2.frame()
+  debug_assert(calls_b.length() == 2 && calls_b[1] == false, "case B initial false failed")
+
+  t2.set_window_state(0, false, false)
+  t2.frame()
+  allow_false_b.v = true
+  t2.set_window_state(0, true, true)
+  t2.frame()
+  debug_assert(calls_b.length() == 3 && calls_b[2] == false, "app_visible(true) immediately retried and cleared FLAG_SECURE")
+  t2.dispose()
+  debug_assert(calls_b.length() == 3, "case B dispose makes no extra false call")
+  assert_all_views_closed(t2, "dod4-r2-reverse-visible")
+}
+
+test "DoD #4 R2: failed/timed-out forward shield still revokes with explicit false on exit and unmount" {
+  // Case A: enter incognito fails (simulating Android 150ms timeout with queued desired=true), then exit incognito.
+  let calls_a : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls_a.push(exclude)
+      !exclude
+    },
+    android=true,
+  )
+  s1.set_incognito(true)
+  t1.frame()
+  debug_assert(calls_a.length() == 1 && calls_a[0] == true, "forward timeout call attempted")
+  s1.set_incognito(false)
+  t1.frame()
+  debug_assert(calls_a.length() == 2 && calls_a[1] == false, "exiting after forward timeout MUST emit explicit false")
+  t1.frame(ms=1000.0)
+  debug_assert(calls_a.length() == 2, "no further calls after revocation succeeded")
+  t1.dispose()
+  debug_assert(calls_a.length() == 2, "already revoked before dispose")
+  assert_all_views_closed(t1, "dod4-r2-timeout-exit")
+
+  // Case B: enter incognito fails (timeout), then immediately unmount root.
+  let calls_b : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = make_tester_with_shield(
+    s2,
+    fn(_wid, exclude) {
+      calls_b.push(exclude)
+      !exclude
+    },
+    android=true,
+  )
+  s2.set_incognito(true)
+  t2.frame()
+  debug_assert(calls_b.length() == 1 && calls_b[0] == true, "case B forward timeout attempted")
+  t2.dispose()
+  debug_assert(calls_b.length() == 2 && calls_b[1] == false, "unmount after forward timeout MUST emit explicit false")
+  assert_all_views_closed(t2, "dod4-r2-timeout-dispose")
+}
+
+test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until confirmed" {
+  pending_capture_clear.v = false
+  let allow_true = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = make_tester_with_shield(
+    state,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { allow_true.v } else { true }
+    },
+    android=true,
+  )
+  debug_assert(t.rect_of("Search or enter website") is Some(_), "normal search field mounted")
+
+  // Enter incognito while host rejects capture exclusion -> incognito SearchField must NOT mount or accept focus/input.
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(calls.length() == 1 && calls[0] == true, "forward shield attempted")
+  debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Search or enter website") is None, "P0: incognito SearchField absent while unconfirmed")
+  debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "protection placeholder shown")
+  debug_assert(t.rect_of("Back to Spaces") is Some(_), "escape hatch shown while blocked")
+
+  // Tapping "Back to Spaces" exits incognito so the user is never trapped.
+  let escape = t.drive("timeout 3000\ntap Back to Spaces\nwait 100", max=12000)
+  debug_assert(escape.contains("DRIVE PASS"), escape.join("\n"))
+  debug_assert(!state.is_incognito(), "Back to Spaces exits incognito")
+  debug_assert(t.rect_of("Search or enter website") is Some(_), "normal search restored after Back to Spaces")
+
+  // Re-enter incognito while still rejected, then confirm via 200ms retry.
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Enabling privacy protection...") is Some(_), "fail-closed again on re-entry")
+
+  // Once host confirms via 200ms retry, incognito SearchField mounts and accepts focus/input.
+  allow_true.v = true
+  t.frame(ms=200.0)
+  t.frame()
+  debug_assert(calls.length() == 4 && calls[3] == true, "retry confirmed shield")
+  debug_assert(t.rect_of("Enabling privacy protection...") is None, "placeholder cleared after confirm")
+  debug_assert(t.rect_of("Private search or website") is Some(_), "incognito SearchField mounted after confirm")
+  let typed = t.drive("timeout 3000\ntap Private search or website\ntype private query\nwait 100", max=12000)
+  debug_assert(typed.contains("DRIVE PASS"), typed.join("\n"))
+  debug_assert(state.active_search_field().text() == "private query", "incognito SearchField accepts input after confirm")
+
+  t.dispose()
+  pending_capture_clear.v = false
+  assert_all_views_closed(t, "dod4-r3-p0-search-field")
+}
+
+test "DoD #4 R3 P1-1: failed exit clears shield_confirmed so rapid re-entry re-confirms and stays fail-closed" {
+  pending_capture_clear.v = false
+  let allow_true = signals::ref_new(true)
+  let allow_false = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = make_tester_with_shield(
+    state,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { allow_true.v } else { allow_false.v }
+    },
+    android=true,
+  )
+
+  // Enter incognito (confirmed), then exit while host returns false.
+  let p = state.open_url("https://private.example.com/reenter", title="Reenter", incognito=true)
+  t.frame()
+  let nv = match state.browser_for(p.id) { Some(v) => v; None => panic("expected slot") }
+  debug_assert(calls.length() == 1 && calls[0] == true, "initial enter confirmed")
+  debug_assert(t.view_stands(nv) is Some(_), "initial incognito mounted")
+
+  state.set_incognito(false)
+  t.frame()
+  debug_assert(calls.length() == 2 && calls[1] == false, "exit attempted false and failed")
+
+  // Immediately re-enter incognito while host now rejects true -> must re-request true and stay fail-closed.
+  allow_true.v = false
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(calls.length() == 3 && calls[2] == true, "P1-1: rapid re-entry MUST re-issue set_exclude_capture(0, true)")
+  debug_assert(t.native_nodes().length() == 0, "P1-1: incognito WebView stays unmounted from tree until re-confirmed")
+  debug_assert(t.rect_of("Private search or website") is None, "P1-1: incognito SearchField stays unmounted until re-confirmed")
+  debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "P1-1: protection placeholder visible")
+
+  // Host recovers on retry -> re-confirmed and content mounts again.
+  allow_true.v = true
+  t.frame(ms=200.0)
+  t.frame()
+  debug_assert(calls.length() == 4 && calls[3] == true, "re-entry retry confirmed")
+  debug_assert(t.native_nodes().length() == 1 && t.view_stands(nv) is Some(_), "incognito WebView mounted after re-confirm")
+
+  allow_false.v = true
+  t.dispose()
+  debug_assert(calls.length() == 5 && calls[4] == false, "dispose cleared")
+  pending_capture_clear.v = false
+  assert_all_views_closed(t, "dod4-r3-p1-1-rapid-reentry")
+}
+
+test "DoD #4 R3 P1-2: failed unmount clear carries pending_capture_clear to next normal root while clean cold start stays 0 calls" {
+  pending_capture_clear.v = false
+
+  // 1. Enter incognito (confirmed), then unmount while host fails false -> sets pending_capture_clear.
+  let calls1 : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls1.push(exclude)
+      exclude
+    },
+    android=true,
+  )
+  s1.set_incognito(true)
+  t1.frame()
+  debug_assert(calls1.length() == 1 && calls1[0] == true, "root1 entered incognito")
+  t1.dispose()
+  debug_assert(calls1.length() == 2 && calls1[1] == false, "root1 unmount attempted false and failed")
+  debug_assert(pending_capture_clear.v == true, "P1-2: failed unmount recorded pending_capture_clear")
+  assert_all_views_closed(t1, "dod4-r3-p1-2-root1")
+
+  // 2. Mount a fresh normal root: first clear attempt fails, then 200ms retry succeeds and clears pending_capture_clear.
+  let allow_false2 = signals::ref_new(false)
+  let calls2 : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = make_tester_with_shield(
+    s2,
+    fn(_wid, exclude) {
+      calls2.push(exclude)
+      if exclude { true } else { allow_false2.v }
+    },
+    android=true,
+  )
+  debug_assert(calls2.length() == 1 && calls2[0] == false, "P1-2: new normal root immediately attempted false")
+  allow_false2.v = true
+  t2.frame(ms=200.0)
+  debug_assert(calls2.length() == 2 && calls2[1] == false, "P1-2: new normal root retry cleared FLAG_SECURE")
+  debug_assert(!pending_capture_clear.v, "P1-2: pending_capture_clear cleared once false succeeded")
+  t2.frame(ms=1000.0)
+  debug_assert(calls2.length() == 2, "no further retries after clear succeeded")
+  t2.dispose()
+  debug_assert(calls2.length() == 2, "dispose makes 0 extra calls after clear")
+  assert_all_views_closed(t2, "dod4-r3-p1-2-root2")
+
+  // 3. Subsequent clean normal cold start still makes 0 host calls.
+  let calls3 : Array[Bool] = []
+  let s3 = MobileAppState::new(clock=fn() { 3000L })
+  let t3 = make_tester_with_shield(
+    s3,
+    fn(_wid, exclude) {
+      calls3.push(exclude)
+      true
+    },
+    android=true,
+  )
+  debug_assert(calls3.length() == 0, "P1-2: clean normal cold start still emits 0 host calls")
+  t3.dispose()
+  debug_assert(calls3.length() == 0, "clean dispose emits 0 host calls")
+  pending_capture_clear.v = false
+  assert_all_views_closed(t3, "dod4-r3-p1-2-clean-cold-start")
+}

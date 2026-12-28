@@ -1,0 +1,134 @@
+import "headless"
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// How many pinned extensions the top row holds after Reload: what `width` leaves beside the caption inset, the
+/// app menu, the sidebar toggle and Back/Forward/Reload, in 32pt buttons (one of them Site Controls' own while the
+/// address lives in the native toolbar). The others stay in Site Controls; none goes into the address field.
+fn extension_toolbar_capacity(store : SidebarStore, width : Double) -> Int {
+  if store.top_toolbar_visible.get() { return 0 }
+  let w = if width > 0.0 { width } else { 240.0 }
+  let lead = store.leading_inset.get().to_double()
+  let seam = store.effective_trailing_seam()
+  let menu = if !proto::keys_are_macos(ui::platform()) && zan_app_menu_fits(w - seam, 0.0) { zan_app_menu_btn_side() } else { 0.0 }
+  let trail = if store.sidebar_pinned.get() { shell_ui::SHELL_DOCKED_TRAILING_INSET + seam } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET }
+  let free = w - (if lead > 8.0 { lead } else { 8.0 }) - menu - 32.0 - 96.0 - trail
+  if free < 32.0 { 0 } else { (free / 32.0).to_int() }
+}
+
+fn extension_toolbar_pins(store : SidebarStore, width : Double) -> Array[ExtensionItem] {
+  let pins : Array[ExtensionItem] = []
+  let room = extension_toolbar_capacity(store, width)
+  for item in store.extensions.get() {
+    if pins.length() >= room { break }
+    if item.pinned { pins.push(item) }
+  }
+  pins
+}
+
+/// The top row's width after Reload: its pinned extensions, and Site Controls where the address is not in the sidebar.
+fn extension_toolbar_reserved(store : SidebarStore, width : Double) -> Double {
+  extension_toolbar_pins(store, width).length().to_double() * 32.0
+}
+
+fn zan_extension_active_icon_color(dark_by~ : () -> Bool) -> Int64 {
+  if dark_by() { shell_ui::shell_frame_ink(true) } else { lg::prominent_accent_fill(lg::surface_for(false).accent, high_contrast=true, dark=false) }
+}
+
+fn zan_extension_icon_face(parent : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, icon_radius : Double, dark_by~ : () -> Bool) -> Unit {
+  shell_ui::shell_site_icons_ensure_registered()
+  let icon_key_by = fn() -> Option[String] { shell_ui::shell_site_icon_raw_scoped(store.favicon_scope.get(), ext_by().icon_key) }
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    slot.show(fn() { icon_key_by().is_some() }, at_once=true, fn(img_wrap : view::View) -> Unit {
+      let _ = img_wrap.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(icon_radius)).clips(view::Live::Is(true)).rigid().image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        match icon_key_by() {
+          Some(k) => Some((k, "", 0))
+          None => None
+        }
+      })).image_contains(view::Live::Is(true))
+    })
+    slot.show(fn() { icon_key_by().is_none() }, at_once=true, fn(mono : view::View) -> Unit {
+      let _ = mono.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { shell_ui::shell_wash(dark_by()) }))
+      let _ = <ui::Text in={mono} size={10.0} weight={600} color_by=>{if ext_by().enabled { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }} text_by=>{
+        let n = ext_by().name.trim()
+        if n.length() > 0 { n.slice(0, 1) } else { "E" }
+      } />
+    })
+  })
+}
+
+/// An extension's 16pt icon with its badge hung on the icon's lower trailing corner, as Chromium's toolbar draws it.
+fn zan_extension_mark(parent : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, dark_by~ : () -> Bool) -> Unit {
+  let _ = parent.box(fn(mark : view::View) -> Unit {
+    let _ = mark.width(16.0).height(16.0).rigid().points(false)
+    zan_extension_icon_face(mark, store, ext_by, 2.0, dark_by=dark_by)
+    mark.show(fn() { ext_by().badge_text != "" }, at_once=true, fn(badge : view::View) -> Unit {
+      let _ = badge.over(true, edges=(None, None, Some(-5.0), Some(-3.0))).height(10.0).padding((2.0, 0.0, 2.0, 0.0)).radius(2.0).center()
+      .ground(fn() {
+        let d = dark_by()
+        lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d)
+      })
+      let _ = <ui::Text in={badge} size={7.5} weight={700} color_by=>{0xFFFFFFFFL} text_by=>{ext_by().badge_text} />
+    })
+  })
+}
+
+/// A secondary press (or the menu key, Shift+F10) on an extension's button pins it to the top row or takes it off.
+fn zan_extension_pin_menu(button : view::View, store : SidebarStore, ext_by : () -> ExtensionItem) -> Unit {
+  let toggle = fn() -> Unit {
+    let e = signals::untracked(ext_by)
+    if !e.can_pin || store.is_off_the_record.untracked() { return }
+    (store.invoke)("setExtensionPinned", json_obj_extension_pin(e.id, !e.pinned))
+  }
+  let _ = button.on_menu(fn(_m) { toggle() })
+  let _ = button.on_focused_key(fn(k) {
+    if !((k.code == ui::key_code_context_menu && k.mods == 0) || (k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key)) { return false }
+    toggle()
+    true
+  })
+}
+
+fn extension_toolbar_btn(slot : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, dark_by~ : () -> Bool) -> Unit {
+  let _ = slot.rigid()
+  let button = headless::button(
+    slot,
+    fn() {
+      let e = ext_by()
+      if e.tooltip != "" { e.tooltip } else { e.name }
+    },
+    fn(v : view::View) -> Unit {
+      let e = signals::untracked(ext_by)
+      if !e.enabled { return }
+      store.extensions_menu_open.set(false)
+      boost_close(store)
+      let (x, y, w, h) = v.rect()
+      (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, x.to_int(), y.to_int(), w.to_int(), h.to_int()))
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+      let _ = b.width(32.0).height(40.0).rigid().center()
+      let _ = b.box(fn(face : view::View) -> Unit {
+        let _ = face.width(28.0).height(28.0).radius(6.0).points(false).center()
+        .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
+        shell_ui::shell_press(face, fn() { btn.pressed() && !btn.disabled() })
+        shell_ui::shell_focus_ring(face, fn() { btn.focus_shown() }, 6.0, dark_by=dark_by)
+        zan_extension_mark(face, store, ext_by, dark_by=dark_by)
+      })
+    },
+    disabled=fn() { !ext_by().enabled },
+  )
+  zan_extension_pin_menu(button, store, ext_by)
+}
+
+/// Zen's top row after Reload: the pinned extensions that fit, at the navigation buttons' size and rhythm.
+fn extension_toolbar(top : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+  let pins = signals::computed(fn(_) { extension_toolbar_pins(store, store.sidebar_content_w(top)) })
+  top.each(fn() { pins.get() }, fn(ext) { ext.id }, fn(slot, ext) {
+    extension_toolbar_btn(slot, store, fn() { ext.get() }, dark_by=dark_by)
+  }, at_once=true)
+}

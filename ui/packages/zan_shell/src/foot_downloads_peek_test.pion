@@ -1,0 +1,480 @@
+// The Library button's hover preview of the downloads: the pointer resting on the button lifts the recent downloads over the
+// sidebar, the newest nearest the button, each saying when it came (or, from a host that does not say, its size); the
+// pointer may cross onto the rows and press one; leaving closes it, a press on the button opens the Library instead,
+// and nothing downloaded opens nothing. At rest, open or closed, it asks for no frames.
+
+import "lg"
+import "ui"
+import "view"
+
+fn dp_item(id : Int, name : String, state : String, bytes : Int64, percent : Int, ago_ms : Double, can_open~ : Bool = true) -> String {
+  let upd = if ago_ms < 0.0 { "" } else { ",\"updatedMs\":" + (ui::tester_wall - ago_ms).to_string() }
+  "{\"id\":\{id},\"filename\":\"\{name}\",\"url\":\"https://dl.example/x\",\"state\":\"\{state}\",\"receivedBytes\":\{bytes},\"totalBytes\":164887776,\"percent\":\{percent},\"canOpen\":\{can_open},\"isPaused\":false" + upd + "}"
+}
+
+/// Six finished downloads, the newest first as the host sends them (`timed`: with `updatedMs`), `running` one before them.
+fn dp_downloads(timed~ : Bool = true, running~ : Bool = false) -> String {
+  let h = 3600000.0
+  let t = fn(ms : Double) { if timed { ms } else { -1.0 } }
+  let items : Array[String] = []
+  if running { items.push(dp_item(60, "Zan-0.5.2-arm64.dmg", "in_progress", 68000000L, 41, t(0.0), can_open=false)) }
+  items.push(dp_item(59, "Comma-Staging-247-arm64-mac.dmg", "complete", 164887776L, 100, t(23.0 * h)))
+  items.push(dp_item(58, "Zan-0.3.5-darwin-arm64.dmg", "complete", 164887776L, 100, t(98.0 * h), can_open=false))
+  items.push(dp_item(57, "sky-preview.mp4", "complete", 164887776L, 100, t(100.0 * h)))
+  items.push(dp_item(56, "通话录音.m4a", "complete", 164887776L, 100, t(340.0 * h)))
+  items.push(dp_item(55, "Q4 Planning.pdf", "complete", 164887776L, 100, t(360.0 * h)))
+  items.push(dp_item(54, "notes.txt", "complete", 164887776L, 100, t(400.0 * h)))
+  "{\"activeCount\":\{if running { 1 } else { 0 }},\"aggregatePercent\":\{if running { 41 } else { -1 }},\"items\":[" + items.join(",") + "]}"
+}
+
+fn dp_rest_on(t : ui::Tester, label : String) -> Unit {
+  let (x, y, w, h) = t.get(view::Role::Button, label=label).rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+}
+
+test "downloads peek: when each came, said as a person says it, and the glyph of its kind" {
+  for c in [(0.0, "Just now"), (59000.0, "Just now"), (60000.0, "1 minute ago"), (5.0 * 60000.0, "5 minutes ago"), (3600000.0, "1 hour ago"),
+    (23.0 * 3600000.0, "23 hours ago"), (4.0 * 86400000.0, "4 days ago"), (15.0 * 86400000.0, "2 weeks ago"), (90.0 * 86400000.0, "3 months ago"),
+    (400.0 * 86400000.0, "1 year ago"), (-5000.0, "Just now")] {
+    let (ms, want) = c
+    debug_assert(zan_dl_ago(ms) == want, "\{ms}: '\{zan_dl_ago(ms)}' != '\{want}'")
+  }
+  let s = fd_snapshot(downloads=dp_downloads(running=true))
+  let it = s.downloads.items[1]
+  debug_assert(it.updated_ms == (ui::tester_wall - 23.0 * 3600000.0).to_int64(), "updatedMs parsed: \{it.updated_ms}")
+  debug_assert(zan_dl_peek_line(it, ui::tester_wall) == "23 hours ago", zan_dl_peek_line(it, ui::tester_wall))
+  // (a 0.5.1 host says no time: the size, never a made-up time)
+  let old = fd_snapshot(downloads=dp_downloads(timed=false)).downloads.items[0]
+  debug_assert(old.updated_ms == 0L && zan_dl_peek_line(old, ui::tester_wall) == "157.2 MB", zan_dl_peek_line(old, ui::tester_wall))
+  debug_assert(zan_dl_peek_line(s.downloads.items[0], ui::tester_wall) == "41% · 64.8/157.2 MB", "running: its progress")
+  debug_assert(zan_dl_peek_line(DownloadItem::{ ..it, state: "cancelled" }, ui::tester_wall) == "Cancelled", "cancelled")
+  debug_assert(zan_dl_peek_line(DownloadItem::{ ..it, state: "interrupted" }, ui::tester_wall) == "Interrupted", "interrupted")
+  for c in [("a.dmg", "download"), ("SETUP.EXE", "download"), ("b.tar.gz", "archive"), ("c.MP4", "video"), ("d.m4a", "volume"), ("e.heic", "image"),
+    ("f.pdf", "file-text"), ("g.xlsx", "layout-grid"), ("h.rs", "file-code"), ("README", "file"), ("x.verylongext", "file"), (".bashrc", "file")] {
+    let (name, glyph) = c
+    debug_assert(zan_dl_kind(name).0 == glyph, "\{name}: \{zan_dl_kind(name).0}")
+  }
+}
+
+test "downloads peek: resting on the Library lifts the five newest over the sidebar, the newest nearest the button, and holds still" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5311, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot(downloads=dp_downloads()))
+    let t = fd_tester(store, 280.0)
+    t.draw()
+    t.run_for(500.0)
+    let rows = ["Q4 Planning.pdf, 2 weeks ago", "通话录音.m4a, 2 weeks ago", "sky-preview.mp4, 4 days ago", "Zan-0.3.5-darwin-arm64.dmg, 4 days ago", "Comma-Staging-247-arm64-mac.dmg, 23 hours ago"]
+    let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
+    dp_rest_on(t, "Library")
+    t.run_for(60.0)
+    debug_assert(t.query(view::Role::Button, label=rows[4]) is None, "not before its 150ms")
+    t.run_for(600.0)
+    let mut last = -1.0
+    for r in rows {
+      let (x, y, w, h) = t.get(view::Role::Button, label=r).rect
+      debug_assert(y > last && x >= 8.0 && x + w <= 272.0 && h == 56.0, "'\{r}' in order, inside the sidebar (\{x},\{y} \{w}x\{h})")
+      last = y
+    }
+    let (_, ny, _, nh) = t.get(view::Role::Button, label=rows[4]).rect
+    debug_assert(ny + nh <= foot_y - 4.0 && ny + nh >= foot_y - 20.0, "the newest ends just above the button (\{ny + nh} vs \{foot_y})")
+    debug_assert(t.query(view::Role::Button, label="notes.txt, 2 weeks ago") is None, "five at most")
+    debug_assert(t.query(view::Role::Group, label="Recent Downloads") is Some(_), "read out as Recent Downloads")
+    fd_audit(t, "peek open")
+    ifg_assert_strict_zero_hz(t, "peek open, at rest")
+
+    // Onto the rows across the gap: it stays; a press opens the file and the preview goes.
+    dp_rest_on(t, rows[2])
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Button, label=rows[0]) is Some(_), "crossing onto the rows keeps it open")
+    calls.clear()
+    t.click(view::Role::Button, label=rows[2])
+    t.run_for(300.0)
+    debug_assert(calls == ["openDownloadItem:{\"id\":57}"], "a press opens the file: " + calls.join(","))
+    debug_assert(t.query(view::Role::Button, label=rows[2]) is None, "and the preview goes")
+
+    // Back on the button, then away: it waits its 240ms, then goes, and the sidebar rests.
+    t.move_to(140.0, 100.0)
+    t.run_for(300.0)
+    dp_rest_on(t, "Library")
+    t.run_for(400.0)
+    calls.clear()
+    t.click(view::Role::Button, label=rows[3])
+    debug_assert(calls == ["showDownloadInFolder:{\"id\":58}"], "one that cannot be opened is shown in its folder: " + calls.join(","))
+    dp_rest_on(t, "Library")
+    t.run_for(400.0)
+    t.move_to(140.0, 100.0)
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Button, label=rows[4]) is Some(_), "leaving: still there within its grace")
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=rows[4]) is None, "leaving: gone after it")
+    ifg_assert_strict_zero_hz(t, "peek closed, at rest")
+
+    // A press on the button opens the Library, the preview gone (never both).
+    dp_rest_on(t, "Library")
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=rows[4]) is Some(_), "open again")
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    debug_assert(store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "the Library, not the preview")
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "a second press closes it, the preview not back till the pointer comes again")
+    t.move_to(140.0, 100.0)
+    t.run_for(300.0)
+    dp_rest_on(t, "Library")
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=rows[4]) is Some(_), "the pointer back on it: the preview again")
+    // A menu another button opened, closed with the pointer away, leaves the preview as it was.
+    t.move_to(140.0, 100.0)
+    t.run_for(400.0)
+    t.click(view::Role::Button, label="Create New")
+    t.click(view::Role::Button, label="Create New")
+    t.run_for(200.0)
+    dp_rest_on(t, "Library")
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=rows[4]) is Some(_), "after another button's menu: the preview as ever")
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
+}
+
+test "downloads peek: nothing downloaded opens nothing; a running one says its progress; an old host's rows say their sizes" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5312, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot())
+    let t = fd_tester(store, 240.0)
+    t.draw()
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Group, label="Recent Downloads") is None, "none downloaded: no preview")
+    t.move_to(120.0, 100.0)
+    t.run_for(300.0)
+    store.apply_snapshot(fd_snapshot(downloads=dp_downloads(timed=false, running=true)))
+    t.draw()
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    let words = fd_words(t)
+    debug_assert(words.contains("|41% · 64.8/157.2 MB|") && words.contains("|157.2 MB|") && !words.contains("ago|"), "progress and sizes: " + words)
+    debug_assert(t.query(view::Role::ProgressBar, label="Downloading") is Some(_), "the progress line")
+    fd_audit(t, "peek running")
+    calls.clear()
+    t.click(view::Role::Button, label="Zan-0.5.2-arm64.dmg, 41% · 64.8/157.2 MB")
+    debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "a running one opens All Downloads: " + calls.join(","))
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
+}
+
+test "downloads peek: never over the Library or a menu, nor back as the Library closes" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5313, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot(downloads=dp_downloads()))
+    let t = fd_tester(store, 280.0)
+    t.draw()
+    let newest = "Comma-Staging-247-arm64-mac.dmg, 23 hours ago"
+    // The Library, then the Library again (closed, the pointer on the button): no preview, open or closed.
+    t.click(view::Role::Button, label="Library")
+    t.run_for(500.0)
+    debug_assert(store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "the Library, no preview")
+    t.click(view::Role::Button, label="Library")
+    t.run_for(500.0)
+    debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "closed by the Library: no preview")
+    // Create New's menu open: resting on the Library lifts nothing.
+    t.move_to(140.0, 100.0)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Create New")
+    t.run_for(200.0)
+    dp_rest_on(t, "Library")
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Button, label=newest) is None, "with a menu open: no preview")
+    store.close_context_menu(at_once=true)
+    t.move_to(140.0, 100.0)
+    t.run_for(300.0)
+    dp_rest_on(t, "Library")
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Button, label=newest) is Some(_), "the menu closed: the preview again")
+    t.dispose()
+  })
+}
+
+/// A Space whose own appearance is `mode` ("dark", "light"), in a window whose system appearance is `sys_dark`.
+fn dp_forced(sys_dark : Bool, mode : String) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-b\",\"activeTabId\":1,\"darkMode\":\{sys_dark},\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3a6fd8\"}],\"mode\":\"\{mode}\",\"grain\":0,\"intensity\":0.8}}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"sp-b\"}],\"downloads\":" + dp_downloads(running=true) + "}",
+  )
+}
+
+test "downloads peek: a Space of its own appearance, the other way from the system's, reads whole in it" {
+  with_zan_test_globals(fn() {
+    for c in [(false, "dark"), (true, "light")] {
+      let (sys_dark, mode) = c
+      let store = SidebarStore::new(5314, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.has_host_dark_mode.set(true)
+      store.dark_mode.set(sys_dark)
+      store.apply_snapshot(dp_forced(sys_dark, mode))
+      let t = fd_tester(store, 280.0)
+      t.draw()
+      t.run_for(300.0)
+      dp_rest_on(t, "Library")
+      t.run_for(600.0)
+      debug_assert(t.query(view::Role::Button, label="Comma-Staging-247-arm64-mac.dmg, 23 hours ago") is Some(_), "\{mode} Space: open")
+      let label = "system \{if sys_dark { "dark" } else { "light" }}, Space \{mode}"
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, label + ": " + cf.join("; "))
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+      lg::assert_apple_ui(t, label=label)
+      t.dispose()
+    }
+  })
+}
+
+test "downloads peek: height adapts to 1 vs 5 items, reaches flush to the foot, and 3-stop Space theme has no nested top fade" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let day = 86400000.0
+    let ago = fn(d : Double) -> Int64 { (ui::tester_wall - d).to_int64() }
+    let one_dl = "{\"items\":[{\"id\":91,\"filename\":\"Zan-0.5.3-darwin-arm64.dmg\",\"url\":\"https://dl.example/91\",\"state\":\"complete\",\"receivedBytes\":164887776,\"totalBytes\":164887776,\"percent\":100,\"canOpen\":true,\"isPaused\":false,\"updatedMs\":\{ago(3.0 * day)}}],\"activeCount\":0,\"aggregatePercent\":-1}"
+    let tabs_parts : Array[String] = []
+    let mut i = 1
+    while i <= 16 {
+      tabs_parts.push("{\"id\":\{i},\"title\":\"Tab \{i} - Example\",\"url\":\"https://example.com/\{i}\",\"spaceId\":\"sp-a\"}")
+      i += 1
+    }
+    let three_stop_snap = fn(dl : String) -> SidebarSnapshot {
+      parse_snapshot_json(
+        "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"darkMode\":true,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\",\"theme\":{\"points\":[{\"x\":0.2,\"y\":0.2,\"color\":\"#6e4a32\"},{\"x\":0.8,\"y\":0.5,\"color\":\"#3a2518\"},{\"x\":0.5,\"y\":0.9,\"color\":\"#241810\"}],\"mode\":\"dark\",\"grain\":0.35,\"intensity\":0.85}},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs_parts.join(",") + "],\"downloads\":" + dl + "}"
+      )
+    }
+    let store = SidebarStore::new(5315, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.has_host_dark_mode.set(true)
+    store.dark_mode.set(true)
+    store.apply_snapshot(three_stop_snap(one_dl))
+    let t = fd_tester(store, 260.0)
+    t.draw()
+    t.run_for(300.0)
+    let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    let (_, gy1, _, gh1) = t.get(view::Role::Group, label="Recent Downloads").rect
+    debug_assert(gh1 == 64.0, "1-item card height should be 64pt (56 row + 8 bottom), got \{gh1}")
+    debug_assert((gy1 + gh1 - foot_y).abs() < 0.5, "card must reach flush to foot_y (got \{gy1 + gh1} vs \{foot_y})")
+    debug_assert(t.words_over_faults().length() == 0, "no words over words on 3-stop full sidebar: " + t.words_over_faults().join("; "))
+    debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="3-stop 1-item peek")
+    lg::assert_apple_ui(t, label="3-stop 1-item peek")
+    // Switch to 5 items: card height adapts to 5 rows (280 + 12 = 292pt).
+    store.apply_snapshot(three_stop_snap(dp_downloads()))
+    t.draw()
+    t.run_for(400.0)
+    let (_, gy5, _, gh5) = t.get(view::Role::Group, label="Recent Downloads").rect
+    debug_assert(gh5 == 288.0, "5-item card height should be 288pt (5*56 + 8), got \{gh5}")
+    debug_assert((gy5 + gh5 - foot_y).abs() < 0.5, "5-item card must still reach flush to foot_y (got \{gy5 + gh5} vs \{foot_y})")
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "preserve appearance override")
+}
+
+test "downloads peek: a held download says why, with no progress, and a press on it opens the Library, where it is settled" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5316, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot(downloads="{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + lib_held(71, "one.pkg", "keep", "Unverified download blocked") + "]}"))
+    store.library_section.set("spaces")
+    let t = fd_tester(store, 280.0)
+    t.draw()
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::ProgressBar, label="Downloading") is None, "no progress")
+    fd_audit(t, "peek held")
+    calls.clear()
+    t.click(view::Role::Button, label="one.pkg, Unverified download blocked")
+    t.run_for(400.0)
+    debug_assert(store.library_open.get() && store.library_section.get() == "downloads", "the Library's Downloads: " + calls.join(","))
+    debug_assert(!calls.join(",").contains("openDownloads") && t.query(view::Role::Button, label="Keep one.pkg") is Some(_), "its Keep is there: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "the Library button is marked while a download waits to be kept, reviewed or discarded, and not once it is settled or in the open Library" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5317, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let push = fn(items : Array[String]) { store.apply_snapshot(fd_snapshot(downloads="{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + items.join(",") + "]}")) }
+    push([])
+    store.library_section.set("spaces")
+    let t = fd_tester(store, 280.0)
+    let marked = fn(label : String, want : Bool) {
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Status, label="A blocked download is waiting for you") is Some(_) == want, label)
+    }
+    marked("nothing there", false)
+    for hold in ["keep", "review"] {
+      push([lib_held(71, "one.pkg", hold, "Unverified download blocked")])
+      marked(hold, true)
+      fd_audit(t, "marked " + hold)
+    }
+    push([lib_held(72, "policy.zip", "blocked", "Blocked by your organization")])
+    marked("a block there is nothing to do about", false)
+    push([lib_held(71, "one.pkg", "keep", "Unverified download blocked")])
+    marked("held again", true)
+    t.click(view::Role::Button, label="Library")
+    marked("the Library open", false)
+    t.click(view::Role::Button, label="Library")
+    marked("closed, and still held", true)
+    push([dp_item(71, "one.pkg", "complete", 1024L, 100, 1000.0)])
+    marked("kept", false)
+    t.dispose()
+  })
+}
+
+test "downloads thumbnail preview: completed file renders real image cover in peek and Library, falling back on eviction or non-complete state" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let ns = "p:dl-thumb-test"
+    let h = 3600000.0
+    let dl_json = fn(mp4_state : String) -> String {
+      let items = [
+        dp_item(91, "clip.mp4", mp4_state, 42000000L, if mp4_state == "complete" { 100 } else { 50 }, 2.0 * h, can_open=mp4_state == "complete"),
+        dp_item(92, "object (1).zip", "complete", 18000000L, 100, 5.0 * h, can_open=true),
+      ]
+      "{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + items.join(",") + "]}"
+    }
+    let snap = fn(mp4_state : String) -> SidebarSnapshot {
+      parse_snapshot_json(
+        "{\"windowId\":\"win-7\",\"activeProfileId\":\"Default\",\"faviconScope\":\"" + ns + "\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"sp-a\"}],\"downloads\":" + dl_json(mp4_state) + "}",
+      )
+    }
+    let store = SidebarStore::new(5318, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(snap("complete"))
+    let t = fd_tester(store, 280.0)
+    t.draw()
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    // Before host pushes a thumbnail: both MP4 and ZIP show their extension badges.
+    let before_words = fd_words(t)
+    debug_assert(before_words.contains("|MP4|") && before_words.contains("|ZIP|"), "fallback badges before thumb: " + before_words)
+
+    // Valid PNG magic header bytes (0x89 'P' 'N' 'G' '\r' '\n' 0x1A '\n' + stub payload).
+    let raw_png : Array[Int] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]
+    let fake_png = Bytes::new(raw_png.length())
+    let mut i = 0
+    while i < raw_png.length() {
+      fake_png[i] = raw_png[i].to_byte()
+      i += 1
+    }
+
+    // Another window's thumbnail key (`zan-dl:win-8:91`) must NOT affect `win-7`.
+    shell_ui::shell_site_icon_put_scoped(ns, "zan-dl:win-8:91", "thumb-w8", fake_png)
+    t.draw()
+    debug_assert(fd_words(t).contains("|MP4|"), "other window thumb must not match win-7")
+
+    // Push a real thumbnail for win-7 (`zan-dl:win-7:91`): MP4 badge gives way to real image, ZIP stays badge.
+    shell_ui::shell_site_icon_put_scoped(ns, "zan-dl:win-7:91", "thumb-h91", fake_png)
+    t.draw()
+    t.run_for(100.0)
+    let after_words = fd_words(t)
+    debug_assert(!after_words.contains("|MP4|") && after_words.contains("|ZIP|"), "MP4 shows real preview, ZIP keeps badge: " + after_words)
+    fd_audit(t, "peek with real thumb")
+    ifg_assert_strict_zero_hz(t, "peek with real thumb at rest")
+
+    // Open Library Downloads: same real preview for MP4, badge for ZIP.
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    let lib_words = fd_words(t)
+    debug_assert(!lib_words.contains("|MP4|") && lib_words.contains("|ZIP|"), "Library MP4 shows real preview, ZIP keeps badge: " + lib_words)
+    fd_audit(t, "library with real thumb")
+
+    // Non-complete state (e.g. cancelled) never shows thumbnail even if cache still holds key.
+    store.apply_snapshot(snap("cancelled"))
+    t.draw()
+    t.run_for(100.0)
+    debug_assert(fd_words(t).contains("|MP4|"), "cancelled item falls back to badge")
+
+    // Back to complete, then evicting win-8 leaves win-7 intact; evicting win-7 falls back cleanly to MP4 badge.
+    store.apply_snapshot(snap("complete"))
+    t.draw()
+    debug_assert(!fd_words(t).contains("|MP4|"), "complete item restores preview")
+    shell_ui::shell_site_icon_put_scoped(ns, "zan-dl:win-8:91", "", "".to_bytes())
+    t.draw()
+    debug_assert(!fd_words(t).contains("|MP4|"), "evicting win-8 keeps win-7 preview")
+    shell_ui::shell_site_icon_put_scoped(ns, "zan-dl:win-7:91", "", "".to_bytes())
+    t.draw()
+    debug_assert(fd_words(t).contains("|MP4|"), "evicted thumbnail falls back to badge")
+
+    shell_ui::shell_site_icons_clear_scope(ns)
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "preserve appearance override")
+}
+
+test "downloads peek: dragging a completed row past threshold initiates startDownloadFileDrag without clicking, while click and non-complete rows stay intact" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5319, fn(m : String, p : String) {
+      if m != "setFrameColor" { calls.push(m + ":" + p) }
+    }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot(downloads=dp_downloads(running=true)))
+    let t = fd_tester(store, 280.0)
+    t.draw()
+    t.run_for(500.0)
+
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+
+    // Exact threshold boundary: 4.9 DIP does not trigger; 5.0 DIP triggers once without click.
+    let done_label = "Comma-Staging-247-arm64-mac.dmg, 23 hours ago"
+    let (dx, dy, dw, dh) = t.get(view::Role::Button, label=done_label).rect
+    let cx = dx + dw / 2.0
+    let cy = dy + dh / 2.0
+    calls.clear()
+    t.move_to(cx, cy)
+    t.press_at(cx, cy)
+    t.move_to(cx + 4.9, cy)
+    debug_assert(calls.length() == 0, "4.9 DIP below threshold must not start drag: " + calls.join(","))
+    t.move_to(cx + 5.0, cy)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "exact 5.0 DIP must immediately fire startDownloadFileDrag once: " + calls.join(","))
+    t.move_to(cx + 24.0, cy + 4.0)
+    t.release(cx + 24.0, cy + 4.0)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "further drag and release must not re-fire or click: " + calls.join(","))
+
+    // Swallowed-release recovery: if native OS drag swallows mouse-up, a second drag still fires cleanly.
+    calls.clear()
+    t.move_to(cx, cy)
+    t.press_at(cx, cy)
+    t.move_to(cx + 12.0, cy)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "first drag without release fires once: " + calls.join(","))
+    calls.clear()
+    t.move_to(cx, cy)
+    t.press_at(cx, cy)
+    t.move_to(cx + 12.0, cy)
+    t.release(cx + 12.0, cy)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "second drag after swallowed release still fires cleanly: " + calls.join(","))
+
+    // Dragging an in-progress row past threshold never fires startDownloadFileDrag.
+    let run_label = "Zan-0.5.2-arm64.dmg, 41% · 64.8/157.2 MB"
+    let (rx, ry, rw, rh) = t.get(view::Role::Button, label=run_label).rect
+    let rcx = rx + rw / 2.0
+    let rcy = ry + rh / 2.0
+    calls.clear()
+    t.move_to(rcx, rcy)
+    t.press_at(rcx, rcy)
+    t.move_to(rcx + 18.0, rcy)
+    t.release(rcx + 18.0, rcy)
+    for c in calls {
+      debug_assert(!c.starts_with("startDownloadFileDrag:"), "in-progress row must not start file drag: " + c)
+    }
+
+    // Subsequent ordinary click on the completed row still opens cleanly (including mixed-version old host fallback).
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    calls.clear()
+    t.click(view::Role::Button, label=done_label)
+    debug_assert(calls == ["openDownloadItem:{\"id\":59}"], "ordinary click still opens after drag: " + calls.join(","))
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "preserve appearance override")
+}

@@ -1,0 +1,363 @@
+///| Unit tests for mobile OAuth platform separation:
+///| - iOS: `ASWebAuthenticationSession` (`WebAuth`) + PKCE S256 + `client_secret = None` + local `/token` POST
+///| - Android: Google Play Services `AuthorizationClient.authorize()` delivering on-device `access_token`
+///|   + `granted_scopes` directly (or via `PendingIntent` resolution) with ZERO local `/token` POSTs
+///| Plus pre-flight config/PKCE validation, cold-launch guard, strict percent/UTF-8/duplicate-param decoding,
+///| standard Google `/token` response without `account_email`, and parameterized callback matrix.
+
+import "zan_sync_core"
+
+fn test_verifier_bytes(seed : Int, len~ : Int = 32) -> Bytes {
+  let b = Bytes::new(len)
+  for i in 0..<len { b[i] = ((seed * 31 + i * 17 + 7) & 0xFF).to_byte() }
+  b
+}
+
+test "Android Play Services AuthorizationClient: direct auth, resolution flow, scope/token guards, expiry re-auth, and 0 token exchanges" {
+  let android_cfg = MobileAuthConfig::android_play("android-client-456.apps.googleusercontent.com")
+  let android = MobileOAuthMachine::new(android_cfg)
+
+  // Generic WebAuth MUST be rejected on Android.
+  debug_assert(android.start_ios_web_auth("st-a", test_verifier_bytes(2), 1000L).is_err(), "Android rejects generic WebAuth")
+
+  // 1. Direct authorized silently (on-device access_token + drive.appdata scope) -> SignedIn(None), 0 token exchanges.
+  let rid1 = match android.start_android_play_auth(1000L) { Ok(id) => id; Err(e) => panic(e) }
+  let dec1 = android.handle_callback(AuthCallbackInput::{
+    source: CallbackSource::LiveSession(rid1),
+    callback_url: "",
+    host_error: "",
+    play_result: Some(AndroidPlayResult::DirectAuthorized("ya29.direct-token", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE])),
+  })
+  debug_assert(dec1 == AuthCallbackDecision::AuthorizedDirectly(rid1, "ya29.direct-token"), "direct authorized")
+  debug_assert(android.phase == MobileAuthPhase::SignedIn(None), "SignedIn(None) after Play Services auth")
+  debug_assert(android.token_exchange_count() == 0, "Android MUST perform 0 local /token POST exchanges")
+
+  // Duplicate delivery for rid1 ignored.
+  debug_assert(
+    android.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid1),
+      callback_url: "",
+      host_error: "",
+      play_result: Some(AndroidPlayResult::DirectAuthorized("ya29.dup", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE])),
+    }) == AuthCallbackDecision::IgnoredStale("duplicate_callback"),
+    "Android duplicate callback ignored",
+  )
+
+  // 2. Token expired -> re-call authorize() -> out-of-order ResolutionCompleted ignored in AwaitingCallback
+  //    -> ResolutionRequired -> duplicate ResolutionRequired & out-of-order DirectAuthorized ignored in AwaitingResolution
+  //    -> ResolutionCompleted succeeds, still 0 exchanges.
+  let rid2 = match android.start_android_play_auth(2000L) { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(
+    android.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid2),
+      callback_url: "",
+      host_error: "",
+      play_result: Some(AndroidPlayResult::ResolutionCompleted("ya29.early", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE])),
+    }) == AuthCallbackDecision::IgnoredStale("unexpected_resolution_completed"),
+    "out-of-order ResolutionCompleted ignored in AwaitingCallback",
+  )
+  debug_assert(android.phase == MobileAuthPhase::AwaitingCallback(rid2), "stays in AwaitingCallback")
+
+  let dec_res = android.handle_callback(AuthCallbackInput::{
+    source: CallbackSource::LiveSession(rid2),
+    callback_url: "",
+    host_error: "",
+    play_result: Some(AndroidPlayResult::ResolutionRequired),
+  })
+  debug_assert(dec_res == AuthCallbackDecision::AwaitPlayResolution(rid2), "enters resolution")
+  debug_assert(android.phase == MobileAuthPhase::AwaitingResolution(rid2), "phase is AwaitingResolution")
+
+  debug_assert(
+    android.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid2),
+      callback_url: "",
+      host_error: "",
+      play_result: Some(AndroidPlayResult::ResolutionRequired),
+    }) == AuthCallbackDecision::IgnoredStale("duplicate_resolution_required"),
+    "duplicate ResolutionRequired must not emit second AwaitPlayResolution",
+  )
+  debug_assert(android.phase == MobileAuthPhase::AwaitingResolution(rid2), "stays in AwaitingResolution after dup ResolutionRequired")
+
+  debug_assert(
+    android.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid2),
+      callback_url: "",
+      host_error: "",
+      play_result: Some(AndroidPlayResult::DirectAuthorized("ya29.out-of-order", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE])),
+    }) == AuthCallbackDecision::IgnoredStale("unexpected_direct_authorized"),
+    "out-of-order DirectAuthorized ignored in AwaitingResolution",
+  )
+  debug_assert(android.phase == MobileAuthPhase::AwaitingResolution(rid2), "stays in AwaitingResolution after out-of-order DirectAuthorized")
+
+  let dec_done = android.handle_callback(AuthCallbackInput::{
+    source: CallbackSource::LiveSession(rid2),
+    callback_url: "",
+    host_error: "",
+    play_result: Some(AndroidPlayResult::ResolutionCompleted("ya29.resolved-token", ["openid", zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE])),
+  })
+  debug_assert(dec_done == AuthCallbackDecision::AuthorizedDirectly(rid2, "ya29.resolved-token"), "resolution completed")
+  debug_assert(android.phase == MobileAuthPhase::SignedIn(None) && android.token_exchange_count() == 0, "still 0 exchanges")
+
+  // 3. Missing drive.appdata scope rejected; empty/whitespace access_token rejected.
+  let rid3 = match android.start_android_play_auth(3000L) { Ok(id) => id; Err(e) => panic(e) }
+  match android.handle_callback(AuthCallbackInput::{
+    source: CallbackSource::LiveSession(rid3),
+    callback_url: "",
+    host_error: "",
+    play_result: Some(AndroidPlayResult::DirectAuthorized("ya29.no-scope", ["openid", "email"])),
+  }) {
+    Rejected(reason, ui_st) => debug_assert(reason == "missing_required_scope" && ui_st == SyncUiState::PausedReauth, "missing scope rejected")
+    _ => panic("expected Rejected for missing drive.appdata scope")
+  }
+
+  let rid4 = match android.start_android_play_auth(4000L) { Ok(id) => id; Err(e) => panic(e) }
+  match android.handle_callback(AuthCallbackInput::{
+    source: CallbackSource::LiveSession(rid4),
+    callback_url: "",
+    host_error: "",
+    play_result: Some(AndroidPlayResult::DirectAuthorized("   ", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE])),
+  }) {
+    Rejected(reason, _) => debug_assert(reason == "empty_access_token", "blank access_token rejected")
+    _ => panic("expected Rejected for blank access_token")
+  }
+
+  // 4. Replace (supersede) + late callback + cancel.
+  let rid5 = match android.start_android_play_auth(5000L) { Ok(id) => id; Err(e) => panic(e) }
+  let rid6 = match android.start_android_play_auth(6000L) { Ok(id) => id; Err(e) => panic(e) }
+  debug_assert(
+    android.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid5),
+      callback_url: "",
+      host_error: "",
+      play_result: Some(AndroidPlayResult::DirectAuthorized("ya29.late", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE])),
+    }) == AuthCallbackDecision::IgnoredStale("duplicate_callback"),
+    "superseded Android request ignored",
+  )
+  debug_assert(
+    android.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid6),
+      callback_url: "",
+      host_error: "cancelled",
+      play_result: None,
+    }) == AuthCallbackDecision::Cancelled && android.phase == MobileAuthPhase::Idle,
+    "Android cancel returns Idle",
+  )
+  debug_assert(android.token_exchange_count() == 0, "total Android /token POST exchanges strictly 0")
+}
+
+test "iOS pre-flight config & PKCE verifier validation never overwrites active pending session" {
+  // Invalid client_id, empty scheme, mismatched scheme all fail before mutating state.
+  let bad_client = MobileOAuthMachine::new(MobileAuthConfig::ios("not-a-google-id", "com.googleusercontent.apps.not-a-google-id"))
+  debug_assert(bad_client.start_ios_web_auth("st", test_verifier_bytes(1), 1000L).is_err(), "bad client_id suffix rejected")
+  debug_assert(bad_client.phase == MobileAuthPhase::Idle, "failed start leaves phase Idle")
+
+  let empty_scheme = MobileOAuthMachine::new(MobileAuthConfig::ios("ios-123.apps.googleusercontent.com", ""))
+  debug_assert(empty_scheme.start_ios_web_auth("st", test_verifier_bytes(1), 1000L).is_err(), "empty scheme rejected")
+
+  let mismatch_scheme = MobileOAuthMachine::new(MobileAuthConfig::ios("ios-123.apps.googleusercontent.com", "com.googleusercontent.apps.other-999"))
+  debug_assert(mismatch_scheme.start_ios_web_auth("st", test_verifier_bytes(1), 1000L).is_err(), "mismatched scheme rejected")
+
+  // Valid iOS machine: start rid1, then attempt invalid second starts (short verifier < 43 chars, too long > 128 chars, empty state)
+  // -> must fail WITHOUT overwriting or invalidating rid1!
+  let ios_cfg = MobileAuthConfig::ios("ios-123.apps.googleusercontent.com", "com.googleusercontent.apps.ios-123")
+  let ios = MobileOAuthMachine::new(ios_cfg)
+  debug_assert(ios.start_android_play_auth(1000L).is_err(), "iOS rejects Android Play channel")
+  let (rid1, auth_url) = match ios.start_ios_web_auth("state-active", test_verifier_bytes(1), 1000L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(auth_url.contains("code_challenge_method=S256"), "PKCE S256 required")
+
+  debug_assert(ios.start_ios_web_auth("state-bad-short", test_verifier_bytes(2, len=16), 1100L).is_err(), "verifier < 43 chars rejected")
+  debug_assert(ios.start_ios_web_auth("state-bad-long", test_verifier_bytes(2, len=120), 1200L).is_err(), "verifier > 128 chars rejected")
+  debug_assert(ios.start_ios_web_auth("   ", test_verifier_bytes(2), 1300L).is_err(), "blank state rejected")
+  debug_assert(ios.active_request_id() == Some(rid1) && ios.phase == MobileAuthPhase::AwaitingCallback(rid1), "failed starts preserve active pending session")
+}
+
+test "cold-launch restore refuses to overwrite active request, cancelled state, or mismatched platform/client_id" {
+  let ios_cfg = MobileAuthConfig::ios("zan-ios.apps.googleusercontent.com", "com.googleusercontent.apps.zan-ios")
+  let origin = MobileOAuthMachine::new(ios_cfg)
+  let _ = origin.start_ios_web_auth("state-cold", test_verifier_bytes(30), 1000L)
+  let saved = match origin.pending_snapshot() { Some(p) => p; None => panic("pending missing") }
+
+  // 1. Late disk read when a new request is already in-flight -> refused, active request untouched.
+  let m_active = MobileOAuthMachine::new(ios_cfg)
+  let (live_rid, _) = match m_active.start_ios_web_auth("state-live", test_verifier_bytes(31), 2000L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(m_active.restore_pending_for_cold_launch(saved).is_err(), "must not overwrite in-flight request")
+  debug_assert(m_active.active_request_id() == Some(live_rid), "in-flight request preserved")
+
+  // 2. Late disk read after user already cancelled -> refused.
+  let m_cancel = MobileOAuthMachine::new(ios_cfg)
+  let (c_rid, _) = match m_cancel.start_ios_web_auth("state-c", test_verifier_bytes(32), 2000L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(
+    m_cancel.handle_callback(AuthCallbackInput::{ source: CallbackSource::LiveSession(c_rid), callback_url: "", host_error: "cancelled", play_result: None }) == AuthCallbackDecision::Cancelled,
+    "cancelled",
+  )
+  debug_assert(m_cancel.restore_pending_for_cold_launch(saved).is_err(), "must not restore after user cancel")
+  debug_assert(m_cancel.phase == MobileAuthPhase::Idle, "stays Idle after rejected late restore")
+
+  // 3. Mismatched transport, client_id, or redirect_uri (same client_id) -> refused.
+  let m_android = MobileOAuthMachine::new(MobileAuthConfig::android_play("zan-ios.apps.googleusercontent.com"))
+  debug_assert(m_android.restore_pending_for_cold_launch(saved).is_err(), "platform mismatch rejected")
+  let m_other_client = MobileOAuthMachine::new(MobileAuthConfig::ios("other-ios.apps.googleusercontent.com", "com.googleusercontent.apps.other-ios"))
+  debug_assert(m_other_client.restore_pending_for_cold_launch(saved).is_err(), "client_id mismatch rejected")
+  let m_other_redirect = MobileOAuthMachine::new(MobileAuthConfig::{ ..ios_cfg, redirect_uri: "com.googleusercontent.apps.zan-ios:/other_cb" })
+  debug_assert(m_other_redirect.restore_pending_for_cold_launch(saved).is_err(), "same client_id with different redirect_uri rejected")
+
+  // 4. ColdLaunch callback is restricted to cold-restored iOS sessions and never disrupts a live started session.
+  let m_live_only = MobileOAuthMachine::new(ios_cfg)
+  let (live_id, _) = match m_live_only.start_ios_web_auth("state-live-only", test_verifier_bytes(33), 3000L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(
+    m_live_only.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::ColdLaunch,
+      callback_url: "com.googleusercontent.apps.zan-ios:/oauth2redirect?code=cold&state=state-live-only",
+      host_error: "",
+      play_result: None,
+    }) == AuthCallbackDecision::IgnoredStale("no_pending_session"),
+    "ColdLaunch callback ignored for non-restored live session",
+  )
+  debug_assert(m_live_only.phase == MobileAuthPhase::AwaitingCallback(live_id), "live session remains intact")
+}
+
+test "iOS callback matrix: replace, cold-launch, cancel, late, duplicate, malformed percent/UTF-8/dup-params, and email-less /token response" {
+  let scheme = "com.googleusercontent.apps.zan-ios"
+  let redirect = scheme + ":/oauth2redirect"
+  let ios_cfg = MobileAuthConfig::ios("zan-ios.apps.googleusercontent.com", scheme)
+
+  // 1. Replace + late + duplicate + standard Google /token response WITHOUT account_email -> SignedIn(None).
+  let m_rep = MobileOAuthMachine::new(ios_cfg)
+  let (rid1, _) = match m_rep.start_ios_web_auth("state-1", test_verifier_bytes(10), 1000L) { Ok(v) => v; Err(e) => panic(e) }
+  let (rid2, _) = match m_rep.start_ios_web_auth("state-2", test_verifier_bytes(20), 2000L) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(
+    m_rep.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid1),
+      callback_url: redirect + "?code=old-code&state=state-1",
+      host_error: "",
+      play_result: None,
+    }) == AuthCallbackDecision::IgnoredStale("duplicate_callback"),
+    "superseded request_id ignored",
+  )
+  debug_assert(
+    m_rep.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid2),
+      callback_url: redirect + "?code=wrong-state&state=state-1",
+      host_error: "",
+      play_result: None,
+    }) == AuthCallbackDecision::IgnoredStale("state_mismatch"),
+    "old state on new request ignored",
+  )
+  match m_rep.handle_callback(AuthCallbackInput::{
+    source: CallbackSource::LiveSession(rid2),
+    callback_url: redirect + "?code=fresh-code-2&state=state-2",
+    host_error: "",
+    play_result: None,
+  }) {
+    StartTokenExchange(ex_id, body) => {
+      debug_assert(ex_id == rid2 && body.contains("code=fresh-code-2") && !body.contains("client_secret"), "valid exchange")
+    }
+    _ => panic("expected StartTokenExchange for rid2")
+  }
+  debug_assert(
+    m_rep.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid2),
+      callback_url: redirect + "?code=fresh-code-2&state=state-2",
+      host_error: "",
+      play_result: None,
+    }) == AuthCallbackDecision::IgnoredStale("duplicate_callback"),
+    "duplicate callback ignored",
+  )
+  debug_assert(m_rep.token_exchange_count() == 1, "zero duplicate exchanges")
+
+  // Standard Google /token JSON response omits account_email -> SignedIn(None) safely.
+  debug_assert(m_rep.finish_token_exchange(rid1, Ok("{\"access_token\":\"stale\"}"), 2500L).is_err(), "stale exchange ignored")
+  let tok = match m_rep.finish_token_exchange(
+    rid2,
+    Ok("{\"access_token\":\"at-live\",\"refresh_token\":\"rt-live\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"),
+    3000L,
+  ) {
+    Ok(t) => t
+    Err(_) => panic("expected standard Google /token parse success")
+  }
+  debug_assert(tok.access_token == "at-live" && tok.account_email.is_none(), "no account_email in standard /token")
+  debug_assert(m_rep.phase == MobileAuthPhase::SignedIn(None), "SignedIn(None) handled safely")
+
+  // 2. Cold launch valid restore + duplicate cold callback ignored.
+  let m_before = MobileOAuthMachine::new(ios_cfg)
+  let _ = m_before.start_ios_web_auth("state-cold", test_verifier_bytes(30), 4000L)
+  let saved_pending = match m_before.pending_snapshot() { Some(p) => p; None => panic("pending missing") }
+  let m_cold = MobileOAuthMachine::new(ios_cfg)
+  debug_assert(m_cold.restore_pending_for_cold_launch(saved_pending).is_ok(), "fresh cold restore succeeds")
+  match m_cold.handle_callback(AuthCallbackInput::{
+    source: CallbackSource::ColdLaunch,
+    callback_url: redirect + "?code=cold-code-9&state=state-cold",
+    host_error: "",
+    play_result: None,
+  }) {
+    StartTokenExchange(ex_id, body) => debug_assert(ex_id == saved_pending.request_id && body.contains("code=cold-code-9"), "cold exchange")
+    _ => panic("expected cold StartTokenExchange")
+  }
+  debug_assert(
+    m_cold.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::ColdLaunch,
+      callback_url: redirect + "?code=cold-code-9&state=state-cold",
+      host_error: "",
+      play_result: None,
+    }) == AuthCallbackDecision::IgnoredStale("no_pending_session"),
+    "duplicate cold callback ignored",
+  )
+
+  // 3. Strict percent-decoding, UTF-8 validation, duplicate code/state params, cancel, missing/empty callback matrix.
+  debug_assert(url_decode_component_strict("bad%2").is_err(), "truncated percent rejected")
+  debug_assert(url_decode_component_strict("bad%ZZ").is_err(), "non-hex percent rejected")
+  debug_assert(url_decode_component_strict("%FF%FE").is_err(), "invalid UTF-8 rejected")
+  debug_assert(url_decode_component_strict("ok%20value") == Ok("ok value"), "valid percent decoded")
+
+  let guard_cases = [
+    ("cancel_host_error", "", "cancelled", "cancelled"),
+    ("cancel_access_denied", redirect + "?error=access_denied&state=st-mat", "", "cancelled"),
+    ("empty_callback", "", "", "rejected"),
+    ("missing_code", redirect + "?state=st-mat", "", "rejected"),
+    ("blank_code", redirect + "?code=%20%20&state=st-mat", "", "rejected"),
+    ("bad_percent", redirect + "?code=abc%2G&state=st-mat", "", "rejected"),
+    ("bad_utf8", redirect + "?code=%FF%FE&state=st-mat", "", "rejected"),
+    ("dup_code", redirect + "?code=one&code=two&state=st-mat", "", "rejected"),
+    ("dup_state", redirect + "?code=one&state=st-mat&state=evil", "", "rejected"),
+    ("redirect_mismatch", "evil://callback?code=abc&state=st-mat", "", "ignored"),
+    ("state_mismatch", redirect + "?code=abc&state=wrong-state", "", "ignored"),
+  ]
+  for tc in guard_cases {
+    let (label, cb_url, h_err, expected_kind) = tc
+    let m = MobileOAuthMachine::new(ios_cfg)
+    let (rid, _) = match m.start_ios_web_auth("st-mat", test_verifier_bytes(40), 5000L) { Ok(v) => v; Err(e) => panic(e) }
+    let dec = m.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(rid),
+      callback_url: cb_url,
+      host_error: h_err,
+      play_result: None,
+    })
+    if expected_kind == "cancelled" {
+      debug_assert(dec == AuthCallbackDecision::Cancelled && m.phase == MobileAuthPhase::Idle, label + ": Cancelled & Idle")
+    } else if expected_kind == "rejected" {
+      match dec {
+        Rejected(_, ui_st) => {
+          debug_assert(!zan_sync_core::contains_ascii_ci(ui_st.message(), "OAuth"), label + ": zero-jargon error")
+          debug_assert(m.phase == MobileAuthPhase::Failed(ui_st), label + ": exited awaiting state")
+        }
+        _ => panic(label + ": expected Rejected")
+      }
+    } else {
+      match dec {
+        IgnoredStale(_) => debug_assert(m.phase == MobileAuthPhase::AwaitingCallback(rid), label + ": ignored without poisoning"),
+        _ => panic(label + ": expected IgnoredStale")
+      }
+    }
+    debug_assert(m.token_exchange_count() == 0, label + ": 0 exchanges")
+    let (retry_rid, _) = match m.start_ios_web_auth("st-retry", test_verifier_bytes(41), 6000L) { Ok(v) => v; Err(e) => panic(label + " retry: " + e) }
+    match m.handle_callback(AuthCallbackInput::{
+      source: CallbackSource::LiveSession(retry_rid),
+      callback_url: redirect + "?code=retry-ok&state=st-retry",
+      host_error: "",
+      play_result: None,
+    }) {
+      StartTokenExchange(id, _) => debug_assert(id == retry_rid && m.token_exchange_count() == 1, label + ": retry succeeded"),
+      _ => panic(label + ": retry wedged")
+    }
+  }
+}

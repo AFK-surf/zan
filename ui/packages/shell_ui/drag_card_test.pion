@@ -1,0 +1,739 @@
+import "codec"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+import "test_state"
+
+// The host's popup: the largest card's width and height with DRAG_CARD_ROOM round them.
+let CARD_SURFACE_W : Double = 246.0
+let CARD_SURFACE_H : Double = 211.0
+
+fn card_case(state : signals::Signal[DragCardState]) -> ui::Tester {
+  ui::Tester::tree(fn(r : view::View) -> Unit { build_drag_card(r, state) }, w=CARD_SURFACE_W, h=CARD_SURFACE_H, theme=lg::ui_theme)
+}
+
+// The plate as drawn (x, y, w, h, fill): the one filled rect of a card's size.
+fn card_plate(t : ui::Tester) -> (Double, Double, Double, Double, Int64) {
+  for r in t.drawn_rects() {
+    if r.2 >= 130.0 && r.3 >= 130.0 && r.4 != 0L {
+      return r
+    }
+  }
+  panic("no card plate drawn")
+}
+
+fn check_card(t : ui::Tester, w : Double, h : Double, fill : Int64, label : String) -> Unit {
+  let p = card_plate(t)
+  if (p.2 - w).abs() > 0.5 || (p.3 - h).abs() > 0.5 {
+    panic("\{label}: a \{w} x \{h} card expected, got \{p.2} x \{p.3}")
+  }
+  // In the middle of the popup, so the pointer the host centres it on is in its middle too.
+  if (p.0 - (CARD_SURFACE_W - w) / 2.0).abs() > 0.5 || (p.1 - (CARD_SURFACE_H - h) / 2.0).abs() > 0.5 {
+    panic("\{label}: card off centre at \{p.0},\{p.1}")
+  }
+  if p.4 != fill {
+    panic("\{label}: plate \{fill} expected, got \{p.4}")
+  }
+  lg::assert_apple_ui(t, label=label)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+  let faults = t.contrast_faults()
+  if faults.length() != 0 {
+    panic(label + ": " + faults.join(" | "))
+  }
+}
+
+test "Drag card: upright 135 x 175 over the window, white on light and #0D0D0F on dark, shadow inside the popup" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "MDN Web Docs", url: "https://developer.mozilla.org/" })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_LIGHT, "drag card upright light")
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_DARK, "drag card upright dark")
+    t.dispose()
+  })
+}
+
+test "Drag card: out past the window it eases onto its side, 210 x 140, and back" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "Hacker News", url: "https://news.ycombinator.com/" })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    state.set({ ..state.get(), sideways: true })
+    t.frames(2, ms=16.0)
+    let mid = card_plate(t)
+    if !(mid.2 > DRAG_CARD_UPRIGHT_W && mid.2 < DRAG_CARD_SIDEWAYS_W) {
+      panic("the card turns over time, not at once: \{mid.2} wide two frames in")
+    }
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card sideways light")
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_DARK, "drag card sideways dark")
+    state.set({ ..state.get(), sideways: false })
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_DARK, "drag card back upright dark")
+    t.dispose()
+  })
+}
+
+test "Drag card: a title past two lines and a site name past the card end in an ellipsis inside it, light and dark" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "The Extraordinarily Long Title Of A Page That Goes On And On Well Past Any Two Lines Of A Card",
+      url: "https://a-very-long-subdomain-name.of-a-very-long-registered-domain-name.example.com/path",
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_LIGHT, "drag card long upright light")
+    state.set({ ..state.get(), sideways: true })
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card long sideways light")
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_DARK, "drag card long sideways dark")
+    // Every word drawn stays inside the card (cut with an ellipsis, never past its edge).
+    let p = card_plate(t)
+    for w in t.words() {
+      if w.1 < p.0 - 0.5 || w.1 + w.3 > p.0 + p.2 + 0.5 || w.2 < p.1 - 0.5 || w.2 + w.4 > p.1 + p.3 + 0.5 {
+        panic("words \"\{w.0}\" at \{w.1},\{w.2} \{w.3}x\{w.4} leave the card \{p.0},\{p.1} \{p.2}x\{p.3}")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card: neutral ink that reads on its plate, never hint words" {
+  let light = DragCardState::empty()
+  let dark = { ..light, dark: true }
+  if drag_card_ink(light) != DRAG_CARD_LIGHT_INK || drag_card_ink(dark) != DRAG_CARD_DARK_INK {
+    panic("near-black ink on white, near-white on #0D0D0F")
+  }
+  if drag_card_fill(light) != 0xFFFFFFFFL || drag_card_fill(dark) != 0x0D0D0FFFL {
+    panic("Arc's plates: pure white, matte #0D0D0F")
+  }
+}
+
+// A 24 x 16 JPEG (an orange bar over a pale page), as the host sends a page's still.
+let STILL_JPEG_B64 : String = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBAQExATFhYWFhYWGhgaGxsbGhoaGhsbGx0dHSIiIh0dHRsbHR0gICIiJSYlIyMiIyYmKCgoMDAuLjg4OkVFU//EAFsAAQEBAAAAAAAAAAAAAAAAAAAGBwEBAQAAAAAAAAAAAAAAAAAAAAUQAAIDAQEAAAAAAAAAAAAAAAADAhXSUpERAAEEAwEAAAAAAAAAAAAAAACiAhQEUtLRU//AABEIABAAGAMBIgACEQADEQD/2gAMAwEAAhEDEQA/ANIqkdN9jkVSOm+xyUwJ8Kvgp3SlOs+iW6kzVI6b7HIqkdN9jkpgIVfBTuidZ9Et1P/Z"
+
+// That JPEG with its header (the 4 bytes from 204 on, 272 characters in) saying `w` x `h`, as the still of a page that size.
+fn still_url(w : Int, h : Int) -> String {
+  let said = Bytes::new(6)
+  for i in 0..<6 { said[i] = [h >> 8, h & 0xFF, w >> 8, w & 0xFF, 3, 1][i].to_byte() }
+  DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64.slice(0, 272) + codec::base64(said) + STILL_JPEG_B64.slice(280, STILL_JPEG_B64.length())
+}
+
+fn with_still(s : DragCardState, w : Int, h : Int) -> DragCardState {
+  { ..s, thumbnail_url: still_url(w, h), thumbnail_w: w, thumbnail_h: h }
+}
+
+// The still as drawn (x, y, w, h, fill): the matte under it, the one filled rect the plate's inset leaves.
+fn still_rect(t : ui::Tester, plate : (Double, Double, Double, Double, Int64)) -> Option[(Double, Double, Double, Double, Int64)] {
+  for r in t.drawn_rects() {
+    if (r.2 - (plate.2 - 2.0 * DRAG_CARD_INSET)).abs() <= 0.5 && (r.3 - (plate.3 - 2.0 * DRAG_CARD_INSET)).abs() <= 0.5 {
+      return Some(r)
+    }
+  }
+  None
+}
+
+// How opaque the words drawn as  are (-1 none drawn).
+fn word_alpha(t : ui::Tester, s : String) -> Double {
+  for w in t.words() {
+    if w.0 == s {
+      return w.5
+    }
+  }
+  -1.0
+}
+
+fn has_words_starting(t : ui::Tester, s : String) -> Bool {
+  for w in t.words() {
+    if w.0.starts_with(s) && w.5 > 0.01 {
+      return true
+    }
+  }
+  false
+}
+
+fn still_key_ready() -> Bool {
+  for i in 1..<4097 {
+    if ui::image_bytes_for("mem:dragcard-still:\{i}") is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+test "Drag card still: only a JPEG data URL of a size the host sends is taken, anything else is no still" {
+  let url = still_url(420, 280)
+  match drag_card_thumbnail_bytes(url, 420, 280) {
+    Some(b) => if b.length() != 282 || b[0] != 0xFF.to_byte() || b[1] != 0xD8.to_byte() { panic("the JPEG's own bytes") }
+    None => panic("a JPEG data URL of 420 x 280 is a still")
+  }
+  if drag_card_thumbnail_bytes(DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64, 24, 16) is None { panic("a small one is a still") }
+  let none = fn(u : String, w : Int, h : Int, why : String) {
+    if drag_card_thumbnail_bytes(u, w, h) is Some(_) {
+      panic("no still: " + why)
+    }
+  }
+  none("", 0, 0, "none sent")
+  none(url, 0, 0, "no size")
+  none(url, 420, 0, "no height")
+  none(still_url(421, 280), 421, 280, "wider than the host sends")
+  none(still_url(420, 281), 420, 281, "taller than the host sends")
+  none(still_url(4096, 4096), 420, 280, "a picture far larger than it is said to be")
+  none(url, 210, 140, "a picture of another size than it is said to be")
+  none(DRAG_CARD_THUMB_PREFIX + "/9j/4AAQ", 420, 280, "a JPEG cut off before its size")
+  none(url, -3, 120, "a negative size")
+  none(DRAG_CARD_THUMB_PREFIX, 200, 120, "a prefix with nothing after it")
+  none("data:image/png;base64," + STILL_JPEG_B64, 200, 120, "not the host's JPEG")
+  none("https://example.com/still.jpg", 200, 120, "not a data URL")
+  none(DRAG_CARD_THUMB_PREFIX + "%%%not*base64%%%", 200, 120, "broken base64")
+  none(DRAG_CARD_THUMB_PREFIX + "iVBORw0KGgoAAAANSUhEUg==", 200, 120, "a PNG's bytes under a JPEG's name")
+  let mut long = DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64
+  while long.length() <= DRAG_CARD_THUMB_URL_MAX {
+    long = long + "AAAA"
+  }
+  none(long, 200, 120, "longer than the host ever makes")
+}
+
+test "Drag card still: on its side the page's still fills the plate 8pt in and fades in over icon and title, light and dark" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "Hacker News", url: "https://news.ycombinator.com/", sideways: true })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    let plate = card_plate(t)
+    if still_rect(t, plate) is Some(_) || word_alpha(t, "Hacker News") < 0.99 {
+      panic("no still yet: icon and title, at full strength")
+    }
+    // The still comes (the host's first move): it fades in over 180ms, not at once.
+    state.set(with_still(state.get(), 420, 280))
+    t.frames(3, ms=16.0)
+    let a = word_alpha(t, "Hacker News")
+    if !(a > 0.05 && a < 0.95) {
+      panic("the title fades as the still comes in: \{a} three frames in")
+    }
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card still light")
+    let p = card_plate(t)
+    match still_rect(t, p) {
+      Some(r) => {
+        if (r.0 - (p.0 + DRAG_CARD_INSET)).abs() > 0.5 || (r.1 - (p.1 + DRAG_CARD_INSET)).abs() > 0.5 {
+          panic("the still lies 8pt in from the plate: \{r.0},\{r.1} in \{p.0},\{p.1}")
+        }
+        if r.4 != drag_card_thumb_matte(state.get()) {
+          panic("a matte under the still till it is decoded")
+        }
+        // Concentric with the plate: the still's corners are the plate's less the inset.
+        let mut seen = 0
+        for c in t.drawn_rect_corners() {
+          if (c.2 - r.2).abs() <= 0.5 && (c.3 - r.3).abs() <= 0.5 {
+            seen = seen + 1
+            let k = c.5
+            if (k.0 - (DRAG_CARD_RADIUS - DRAG_CARD_INSET)).abs() > 0.01 || k.0 != k.1 || k.1 != k.2 || k.2 != k.3 {
+              panic("the still's corners follow the plate's: \{k.0},\{k.1},\{k.2},\{k.3}")
+            }
+          }
+          if (c.2 - p.2).abs() <= 0.5 && (c.3 - p.3).abs() <= 0.5 {
+            seen = seen + 1
+            if (c.5.0 - DRAG_CARD_RADIUS).abs() > 0.01 {
+              panic("the plate is \{DRAG_CARD_RADIUS} round: \{c.5.0}")
+            }
+          }
+        }
+        if seen < 2 {
+          panic("the plate and the still drawn rounded: \{seen}")
+        }
+      }
+      None => panic("the still is drawn on its side")
+    }
+    if word_alpha(t, "Hacker News") > 0.01 {
+      panic("the still covers the title once in")
+    }
+    if !still_key_ready() {
+      panic("the still's JPEG handed over to be drawn")
+    }
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_DARK, "drag card still dark")
+    t.dispose()
+  })
+}
+
+test "Drag card still: wide, 3:2 and narrow (split) stills all fill the same room, upright shows none, as Arc's" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "MDN Web Docs", url: "https://developer.mozilla.org/" })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    // Upright over this window: icon and title, the still kept for when it turns.
+    state.set(with_still(state.get(), 420, 280))
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_LIGHT, "drag card still upright")
+    if word_alpha(t, "MDN Web Docs") < 0.99 {
+      panic("upright the card is icon and title")
+    }
+    for size in [(420, 280), (420, 236), (186, 280), (397, 219)] {
+      state.set({ ..with_still(state.get(), size.0, size.1), sideways: true })
+      t.frames(20, ms=16.0)
+      let label = "drag card still \{size.0}x\{size.1}"
+      check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, label)
+      match still_rect(t, card_plate(t)) {
+        Some(_) => ()
+        None => panic(label + ": the still covers the room 8pt in, whatever its proportions")
+      }
+      state.set({ ..state.get(), sideways: false })
+      t.frames(20, ms=16.0)
+      if word_alpha(t, "MDN Web Docs") < 0.99 {
+        panic(label + ": back upright, icon and title again")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card still: a broken still is no still, and a still let go of is forgotten" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Example Domain",
+      url: "https://example.com/",
+      sideways: true,
+      thumbnail_url: DRAG_CARD_THUMB_PREFIX + "%%%",
+      thumbnail_w: 200,
+      thumbnail_h: 120,
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card broken still")
+    if still_rect(t, card_plate(t)) is Some(_) || word_alpha(t, "Example Domain") < 0.99 || still_key_ready() {
+      panic("a broken still: icon, title and site, nothing handed over")
+    }
+    state.set(with_still(state.get(), 200, 120))
+    t.frames(20, ms=16.0)
+    if !still_key_ready() {
+      panic("a good one after it is taken")
+    }
+    // The drag over: the host's next card has no still, and the last one's JPEG is let go of.
+    state.set({ ..state.get(), thumbnail_url: "", thumbnail_w: 0, thumbnail_h: 0 })
+    t.frames(20, ms=16.0)
+    if still_key_ready() || word_alpha(t, "Example Domain") < 0.99 {
+      panic("no still: forgotten, icon and title back")
+    }
+    state.set(with_still(state.get(), 200, 120))
+    t.frames(2, ms=16.0)
+    t.dispose()
+    if still_key_ready() {
+      panic("the card gone: its still forgotten")
+    }
+  })
+}
+
+test "Drag card over another window: a capsule at its foot names the window, cut inside the card, light and dark" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Hacker News",
+      url: "https://news.ycombinator.com/",
+      sideways: true,
+      zone: DRAG_CARD_ZONE_OTHER_WINDOW,
+      target_window_title: "Research",
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card joins light")
+    if word_alpha(t, "Move to \u{201C}Research\u{201D}") < 0.99 {
+      panic("the capsule names the window the tab joins")
+    }
+    if word_alpha(t, "news.ycombinator.com") > 0.0 {
+      panic("the capsule takes the site name's place")
+    }
+    // With the page's still, and with a title far past the card.
+    state.set({
+      ..with_still(state.get(), 420, 236),
+      target_window_title: "A Window Whose Title Runs On Well Past Anything A Card This Size Could Hold",
+    })
+    t.frames(20, ms=16.0)
+    for dark in [false, true] {
+      state.set({ ..state.get(), dark: dark })
+      t.frames(2, ms=16.0)
+      let label = if dark { "drag card joins long dark" } else { "drag card joins long light" }
+      check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, if dark { DRAG_CARD_DARK } else { DRAG_CARD_LIGHT }, label)
+      let p = card_plate(t)
+      let mut found = false
+      for w in t.words() {
+        if w.5 > 0.01 && w.0.starts_with("Move to") {
+          found = true
+          if w.1 < p.0 + DRAG_CARD_INSET - 0.5 || w.1 + w.3 > p.0 + p.2 - DRAG_CARD_INSET + 0.5 || w.2 + w.4 > p.1 + p.3 - DRAG_CARD_INSET + 0.5 {
+            panic(label + ": \"\{w.0}\" at \{w.1},\{w.2} \{w.3}x\{w.4} leaves the card \{p.0},\{p.1} \{p.2}x\{p.3}")
+          }
+        }
+      }
+      if !found {
+        panic(label + ": the capsule drawn over the still")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card out over the desktop: on its side and nothing more, no hint words, no badge (as Arc's)" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Hacker News",
+      url: "https://news.ycombinator.com/",
+      sideways: true,
+      zone: DRAG_CARD_ZONE_NEW_WINDOW,
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card new window")
+    for w in t.words() {
+      // (the site's letter tile while it has no icon: one letter)
+      if w.5 > 0.01 && w.0 != "Hacker News" && w.0 != "news.ycombinator.com" && w.0.length() > 1 {
+        panic("only the title and the site out over the desktop, not \"\{w.0}\"")
+      }
+    }
+    // A window with no title: named for what it is, no quotes round nothing.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_OTHER_WINDOW, target_window_title: "  " })
+    t.frames(2, ms=16.0)
+    if word_alpha(t, "Move to Other Window") < 0.99 {
+      panic("an untitled window: Move to Other Window")
+    }
+    // Back over a window that takes it: the capsule comes; out again: it goes.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_OTHER_WINDOW, target_window_title: "Inbox" })
+    t.frames(2, ms=16.0)
+    if !has_words_starting(t, "Move to") {
+      panic("over another window the capsule says so")
+    }
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_NEW_WINDOW, target_window_title: "" })
+    t.frames(2, ms=16.0)
+    if has_words_starting(t, "Move to") {
+      panic("out over the desktop the capsule is gone")
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card: as it turns no word slides or wraps again, so none stops dead where the turn ends" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Show HN: A logic puzzle game where you guide lasers with mirrors and portals",
+      url: "https://news.ycombinator.com/",
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    for side in [true, false] {
+      state.set({ ..state.get(), sideways: side })
+      t.frame()
+      let first : Map[String, (Double, Double)] = Map::new()
+      for w in t.words() {
+        first[w.0] = (w.1, w.3)
+      }
+      for _ in 0..<14 {
+        t.frames(1, ms=16.0)
+        for w in t.words() {
+          match first.get(w.0) {
+            Some(at) =>
+            if (at.0 - w.1).abs() > 0.5 || (at.1 - w.3).abs() > 0.5 {
+              panic("\"\{w.0}\" moved from \{at.0} (\{at.1} wide) to \{w.1} (\{w.3} wide) as the card turned")
+            }
+            None => panic("\"\{w.0}\" came in the middle of the turn")
+          }
+        }
+      }
+    }
+    t.dispose()
+  })
+}
+
+
+fn try_card_plate(t : ui::Tester) -> Option[(Double, Double, Double, Double, Int64)] {
+  for r in t.drawn_rects() {
+    if r.2 >= 100.0 && r.3 >= 24.0 && (r.4 & 0xFFL) != 0L {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn any_card_plate(t : ui::Tester) -> (Double, Double, Double, Double, Int64) {
+  match try_card_plate(t) {
+    Some(r) => r
+    None => panic("no drag card plate drawn")
+  }
+}
+
+test "Drag card row handover: starts at exact grab-anchored row rect, morphs smoothly at 120Hz into split card and back" {
+  test_state::isolated(fn() {
+    let row_w = 244.0
+    let row_h = 36.0
+    let grab_x = 40.0
+    let grab_y = 18.0
+    // Popup sized by PlanDragCardPopupBounds: half_w = ceil(max(40, 204, 105)) + 18 = 222 -> 444x212 (even).
+    let pop_w = 444.0
+    let pop_h = 212.0
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "MDN Web Docs",
+      url: "https://developer.mozilla.org/",
+      zone: DRAG_CARD_ZONE_SIDEBAR,
+      row_w,
+      row_h,
+      grab_x,
+      grab_y,
+      row_active: true,
+      row_bg: 0xFFFFFFFFL,
+    })
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_drag_card(r, state) }, w=pop_w, h=pop_h, theme=lg::ui_theme)
+    t.draw()
+    t.frames(2, ms=16.0)
+    // 1. Handover frame in Row shape (active tab): exact size (244x36), grab-anchored, keeps active card fill.
+    let p0 = any_card_plate(t)
+    if (p0.2 - row_w).abs() > 0.5 || (p0.3 - row_h).abs() > 0.5 {
+      panic("handover row expected \{row_w}x\{row_h}, got \{p0.2}x\{p0.3}")
+    }
+    let exp_x = pop_w / 2.0 - grab_x
+    let exp_y = pop_h / 2.0 - grab_y
+    if (p0.0 - exp_x).abs() > 0.5 || (p0.1 - exp_y).abs() > 0.5 {
+      panic("handover row off anchor: expected (\{exp_x}, \{exp_y}), got (\{p0.0}, \{p0.1})")
+    }
+    if p0.4 != 0xFFFFFFFFL {
+      panic("active handover row must keep active card fill, got \{p0.4}")
+    }
+    lg::assert_apple_ui(t, label="drag card handover row light")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="drag card handover row light")
+    if t.contrast_faults().length() != 0 {
+      panic("handover row light contrast faults: " + t.contrast_faults().join(" | "))
+    }
+
+    // 2. Enter split-triggerable zone (webview_left): height grows continuously at 120Hz to 175pt.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SPLIT_LEFT })
+    let dt120 = 1000.0 / 120.0
+    let mut prev_h = p0.3
+    let mut prev_x = p0.0
+    let mut grew_steps = 0
+    for _ in 0..<28 {
+      t.frames(1, ms=dt120)
+      let p = any_card_plate(t)
+      if p.3 < prev_h - 0.1 {
+        panic("split morph height regressed: \{prev_h} -> \{p.3}")
+      }
+      if p.3 > prev_h + 0.2 {
+        grew_steps += 1
+      }
+      if (p.3 - prev_h).abs() > 42.0 || (p.0 - prev_x).abs() > 42.0 {
+        panic("120Hz morph jumped: h \{prev_h}->\{p.3}, x \{prev_x}->\{p.0}")
+      }
+      prev_h = p.3
+      prev_x = p.0
+    }
+    if grew_steps < 6 {
+      panic("expected smooth multi-frame height growth, got only \{grew_steps} steps")
+    }
+    let p_up = any_card_plate(t)
+    if (p_up.2 - DRAG_CARD_UPRIGHT_W).abs() > 0.5 || (p_up.3 - DRAG_CARD_UPRIGHT_H).abs() > 0.5 {
+      panic("split upright target expected \{DRAG_CARD_UPRIGHT_W}x\{DRAG_CARD_UPRIGHT_H}, got \{p_up.2}x\{p_up.3}")
+    }
+    if (p_up.0 - (pop_w - DRAG_CARD_UPRIGHT_W) / 2.0).abs() > 0.5 ||
+      (p_up.1 - (pop_h - DRAG_CARD_UPRIGHT_H) / 2.0).abs() > 0.5 {
+      panic("upright split card must settle centred on cursor, got (\{p_up.0}, \{p_up.1})")
+    }
+    if p_up.4 != DRAG_CARD_LIGHT {
+      panic("upright split card fill must be DRAG_CARD_LIGHT")
+    }
+
+    // 3. Leave split zone back to webview_center -> smoothly returns to Row shape.
+    state.set({ ..state.get(), zone: "webview_center" })
+    t.frames(3, ms=16.0)
+    let p_mid = any_card_plate(t)
+    if !(p_mid.3 > row_h + 5.0 && p_mid.3 < DRAG_CARD_UPRIGHT_H - 5.0) {
+      panic("returning from split zone must ease back smoothly, got h=\{p_mid.3}")
+    }
+    t.frames(20, ms=16.0)
+    let p_back = any_card_plate(t)
+    if (p_back.2 - row_w).abs() > 0.5 || (p_back.3 - row_h).abs() > 0.5 {
+      panic("back in webview_center expected Row \{row_w}x\{row_h}, got \{p_back.2}x\{p_back.3}")
+    }
+
+    // 4. Direct Row -> Sideways (tear-off): morphs directly to 210x140 without overshooting height past 140.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_NEW_WINDOW, sideways: true })
+    for _ in 0..<18 {
+      t.frames(1, ms=16.0)
+      let p = any_card_plate(t)
+      if p.3 > DRAG_CARD_SIDEWAYS_H + 1.0 {
+        panic("direct Row -> Sideways must not overshoot sideways height 140: got \{p.3}")
+      }
+    }
+    let p_side = any_card_plate(t)
+    if (p_side.2 - DRAG_CARD_SIDEWAYS_W).abs() > 0.5 || (p_side.3 - DRAG_CARD_SIDEWAYS_H).abs() > 0.5 {
+      panic("sideways target expected \{DRAG_CARD_SIDEWAYS_W}x\{DRAG_CARD_SIDEWAYS_H}, got \{p_side.2}x\{p_side.3}")
+    }
+
+    // 5. Reduced motion: snaps directly between Row and Upright with zero intermediate frames.
+    ui::set_reduced_motion(Some(true))
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SIDEBAR, sideways: false })
+    t.frame()
+    let p_rm_row = any_card_plate(t)
+    if (p_rm_row.2 - row_w).abs() > 0.5 || (p_rm_row.3 - row_h).abs() > 0.5 {
+      panic("reduced motion must snap straight to Row, got \{p_rm_row.2}x\{p_rm_row.3}")
+    }
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SPLIT_RIGHT })
+    t.frame()
+    let p_rm_up = any_card_plate(t)
+    if (p_rm_up.2 - DRAG_CARD_UPRIGHT_W).abs() > 0.5 || (p_rm_up.3 - DRAG_CARD_UPRIGHT_H).abs() > 0.5 {
+      panic("reduced motion must snap straight to Upright, got \{p_rm_up.2}x\{p_rm_up.3}")
+    }
+    ui::set_reduced_motion(None)
+    t.dispose()
+  })
+}
+
+test "Drag card prewarm empty -> first row snapshot lands directly at row height with zero upright flash" {
+  test_state::isolated(fn() {
+    let row_w = 225.0
+    let row_h = 36.0
+    let pop_w = 262.0
+    let pop_h = 212.0
+    let state = signals::signal(DragCardState::empty())
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_drag_card(r, state) }, w=pop_w, h=pop_h, theme=lg::ui_theme)
+    t.draw()
+    t.frames(2, ms=16.0)
+    // Prewarm empty state must draw zero visible plate.
+    if try_card_plate(t) is Some(p) {
+      panic("prewarm empty state must not draw any visible plate, got \{p.2}x\{p.3} fill=\{p.4}")
+    }
+    // Push the first real snapshot in Row shape (inactive, opaque hover ground over sidebar surface):
+    // must land straight at exact row size (225x36) with opaque hover-ground fill and ZERO upright flash.
+    let hover_bg = 0x2E2B2AFFL
+    state.set({
+      ..DragCardState::empty(),
+      title: "Beta Two",
+      url: "https://beta.test/",
+      dark: true,
+      zone: "webview_center",
+      row_w,
+      row_h,
+      grab_x: 112.0,
+      grab_y: 18.0,
+      row_active: false,
+      row_bg: hover_bg,
+    })
+    for step in 0..<15 {
+      t.frames(1, ms=16.0)
+      let p = any_card_plate(t)
+      if (p.2 - row_w).abs() > 0.5 || (p.3 - row_h).abs() > 0.5 {
+        panic("inactive row snapshot must stay at row size \{row_w}x\{row_h} with zero upright flash at step \{step}, got \{p.2}x\{p.3}")
+      }
+      if p.4 != hover_bg {
+        panic("inactive row snapshot must paint opaque hover ground \{hover_bg} at step \{step}, got \{p.4}")
+      }
+      let mut saw_title = false
+      for w in t.words() {
+        if w.0 == "Beta Two" && w.5 > 0.5 {
+          saw_title = true
+          // Row is centred vertically at pop_h/2 = 106; upright title would sit below y=115.
+          if w.2 < 90.0 || w.2 > 114.0 {
+            panic("prewarm -> row title shifted off row center at step \{step}: y=\{w.2}")
+          }
+        }
+      }
+      if !saw_title {
+        panic("row title must be visible on first frame after prewarm at step \{step}")
+      }
+    }
+    // Entering split zone morphs smoothly from the hover-ground row fill to the upright 135x175 card.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_SPLIT_RIGHT })
+    t.frames(2, ms=16.0)
+    let p_mid = any_card_plate(t)
+    if p_mid.3 <= row_h + 10.0 || p_mid.3 >= DRAG_CARD_UPRIGHT_H - 10.0 {
+      panic("mid-morph height must be strictly between row_h and upright_h, got \{p_mid.3}")
+    }
+    if (p_mid.4 & 0xFFL) != 0xFFL {
+      panic("hover-ground -> upright morph must stay opaque with no hard-cut transparency, got fill=\{p_mid.4}")
+    }
+    t.frames(20, ms=16.0)
+    let p_up = any_card_plate(t)
+    if (p_up.2 - DRAG_CARD_UPRIGHT_W).abs() > 0.5 || (p_up.3 - DRAG_CARD_UPRIGHT_H).abs() > 0.5 {
+      panic("split zone after prewarm+row must morph to upright 135x175, got \{p_up.2}x\{p_up.3}")
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card: decorative drag card exposes zero accessibility text nodes while keeping visual words" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "MDN Web Docs",
+      url: "https://developer.mozilla.org/",
+      sideways: true,
+      zone: DRAG_CARD_ZONE_OTHER_WINDOW,
+      target_window_title: "Work",
+      row_w: 225.0,
+      row_h: 36.0,
+      grab_x: 112.0,
+      grab_y: 18.0,
+    })
+    let t = card_case(state)
+    t.set_a11y(true)
+    t.draw()
+    t.frames(20, ms=16.0)
+    // Visual rendering still draws the title and target-window capsule.
+    let mut saw_title = false
+    let mut saw_capsule = false
+    for w in t.words() {
+      if w.0.contains("MDN") && w.5 > 0.5 { saw_title = true }
+      if w.0.contains("Move to") && w.5 > 0.5 { saw_capsule = true }
+    }
+    if !saw_title || !saw_capsule {
+      panic("drag card visual words must remain rendered: title=\{saw_title} capsule=\{saw_capsule}")
+    }
+    // Accessibility tree must expose zero Text or title/capsule nodes.
+    let mut leaked : Array[String] = []
+    for line in t.a11y_said().split("\n") {
+      if line == "" { continue }
+      let parts = line.split("\u{1f}")
+      if parts.length() > 9 {
+        let role = parts[3]
+        let label = parts[9]
+        if role == "Text" || label.contains("MDN") || label.contains("Move to") || label.contains("developer.mozilla.org") {
+          leaked.push("\{role}[\{label}]")
+        }
+      }
+    }
+    if leaked.length() != 0 {
+      panic("decorative drag card leaked accessibility nodes: " + leaked.join(", "))
+    }
+    // Also verify sideways without other-window capsule (where site host text mounts).
+    state.set({ ..state.get(), zone: "" })
+    t.frames(4, ms=16.0)
+    for line in t.a11y_said().split("\n") {
+      if line == "" { continue }
+      let parts = line.split("\u{1f}")
+      if parts.length() > 9 {
+        let role = parts[3]
+        let label = parts[9]
+        if role == "Text" || label.contains("MDN") || label.contains("developer.mozilla.org") {
+          panic("decorative drag card (site host state) leaked accessibility node: \{role}[\{label}]")
+        }
+      }
+    }
+    t.dispose()
+  })
+}

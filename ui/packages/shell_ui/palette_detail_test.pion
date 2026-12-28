@@ -1,0 +1,54 @@
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+///| The unified Cmd+T palette over a 560pt window, with `items`.
+fn pd_omnibox_palette(items : Array[proto::OmniSuggestItem]) -> ui::Tester {
+  lg::set_dark(Some(false))
+  let f = ui::Field::new()
+  let s = signals::signal_by(
+    proto::OmniSuggestState::{ open: true, query: "space", items, selected: -1, touched: false },
+    same=fn(_a, _b) { false },
+  )
+  let ex = ExclusiveState::empty().open(ExclusiveKind::OmniboxSuggest, tag="shell_omnibox")
+  let m = ShellModel::{ ..ntp_test_model(f, s), dark: fn() { false }, omnibox_editing: fn() { true }, exclusive: fn() { ex } }
+  let wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_omnibox_palette(root, m, fn(_i) { () }, wrap_ref, panel_ref, fn() { 0.0 }, fn() { 560.0 }, fn() { () }, None)
+    },
+    w=560.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t.run_for(250.0)
+  t
+}
+
+test "Unified palette: a Space row with a very long name keeps its \"Switch Space\" hint readable beside it" {
+  let long = "Zz research reading list for the quarterly planning offsite and everything after it, kept"
+  let t = pd_omnibox_palette([proto::OmniSuggestItem::{
+    category: proto::OmniSuggestCategory::Action,
+    title: long,
+    url: "space:sp-long",
+    subtitle: "Switch Space · Default",
+    badge_label: "Switch Space",
+    section_title: "Spaces",
+    tab_id: "",
+    visits: 0,
+    score: 90.0,
+  }])
+  let mut hint_w = 0.0
+  let mut title_w = 0.0
+  for r in t.text_runs() {
+    if r.text.starts_with("Switch Space") { hint_w = r.x1 - r.x0 }
+    if r.text.starts_with("Zz") { title_w = r.x1 - r.x0 }
+  }
+  debug_assert(hint_w > 0.0, "\"Switch Space\" hint drawn \{hint_w}pt wide")
+  debug_assert(title_w > 0.0, "the long name drawn \{title_w}pt wide")
+  lg::set_dark(None)
+  t.dispose()
+}

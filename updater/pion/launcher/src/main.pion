@@ -1,0 +1,6 @@
+///| ZanLauncher.exe: the GUI-subsystem entry point for the launcher in zan_updater_core.
+import "zan_updater_core"
+
+pub fn main(w : World) -> Int {
+  zan_updater_core::launcher_main(w)
+}

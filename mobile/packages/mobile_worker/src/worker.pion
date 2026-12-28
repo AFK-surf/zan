@@ -1,0 +1,355 @@
+///| Off-render-thread persistence & Google Drive sync IO worker for Zan Mobile.
+///| Owns all `World` / `std/fs` / `std/fetch` calls and wires `ui::Worker::pair()` to `MobileAppState`.
+
+import "dal"
+import "fetch"
+import "fs"
+import "ioerr"
+import "mobile_core"
+import "os"
+import "rand"
+import "seep_webdav"
+import "ui"
+import "view"
+import "zan_mobile_app"
+import "zan_sync_core"
+
+fn path_join(a : String, b : String) -> String {
+  if a == "" { return b }
+  if b == "" { return a }
+  let c = a.code_unit_at(a.length() - 1).to_int()
+  if c == 47 || c == 92 { a + b } else { a + (if os::os_name() == "windows" { "\\" } else { "/" }) + b }
+}
+
+fn path_parent(path : String) -> String {
+  let mut end = path.length()
+  while end > 1 && (path.code_unit_at(end - 1).to_int() == 47 || path.code_unit_at(end - 1).to_int() == 92) { end -= 1 }
+  let mut i = end - 1
+  while i >= 0 {
+    let c = path.code_unit_at(i).to_int()
+    if c == 47 || c == 92 { return if i == 0 { path.slice(0, 1) } else { path.slice(0, i) } }
+    i -= 1
+  }
+  ""
+}
+
+fn is_valid_file_key(fk : String) -> Bool {
+  if fk.length() < 1 || fk.length() > 64 { return false }
+  let bs = fk.to_bytes()
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int() & 0xFF
+    if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+  }
+  true
+}
+
+pub fn mobile_state_path(data_dir : String) -> String { path_join(data_dir, "mobile_state.json") }
+
+pub fn pending_pins_path(data_dir : String, file_key : String) -> Result[String, String] {
+  if !is_valid_file_key(file_key) { return Err("invalid pending_pins file_key") }
+  Ok(path_join(data_dir, "pending_pins_" + file_key + ".json"))
+}
+
+fn ensure_dir_all(w : World, dir : String) -> Result[Unit, String] {
+  if dir == "" { return Ok(()) }
+  if fs::stat(w, dir) is Ok(m) { return if m.kind is fs::FileKind::Dir { Ok(()) } else { Err("not a directory: " + dir) } }
+  let parent = path_parent(dir)
+  if parent != "" && parent != dir { ensure_dir_all(w, parent)? }
+  match fs::create_dir(w, dir) {
+    Ok(_) => Ok(())
+    Err(e) if e.kind is ioerr::ErrorKind::AlreadyExists => Ok(())
+    Err(e) => Err("mkdir " + dir + ": " + e.message)
+  }
+}
+
+fn read_optional_text(w : World, path : String) -> Result[Option[String], String] {
+  match fs::read_to_string(w, path) {
+    Ok(s) => Ok(Some(s))
+    Err(e) if ioerr::is_not_found(e) => Ok(None)
+    Err(e) => Err("read " + path + ": " + e.message)
+  }
+}
+
+fn remove_optional_file(w : World, path : String) -> Result[Unit, String] {
+  match fs::remove_file(w, path) {
+    Ok(_) => Ok(())
+    Err(e) if ioerr::is_not_found(e) => Ok(())
+    Err(e) => Err("remove " + path + ": " + e.message)
+  }
+}
+
+fn atomic_write_text(w : World, path : String, content : String) -> Result[Unit, String] {
+  let parent = path_parent(path)
+  if parent != "" { ensure_dir_all(w, parent)? }
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h; Err(_) => os::pid(w).to_string() }
+  let tmp = path + ".tmp." + suffix
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, create_new: true, mode: 384 }
+  let f = match fs::open(w, tmp, opts) { Ok(file) => file; Err(e) => return Err("create " + tmp + ": " + e.message) }
+  let wrote = match fs::write_str(w, f, content) { Ok(_) => fs::sync(w, f); Err(e) => Err(e) }
+  let closed = fs::close(w, f)
+  if wrote is Err(e) { let _ = fs::remove_file(w, tmp); return Err("write " + tmp + ": " + e.message) }
+  if closed is Err(e) { let _ = fs::remove_file(w, tmp); return Err("close " + tmp + ": " + e.message) }
+  match fs::rename(w, tmp, path) {
+    Ok(_) => Ok(())
+    Err(e) => { let _ = fs::remove_file(w, tmp); Err("rename " + tmp + ": " + e.message) }
+  }
+}
+
+fn clear_verified_pins_file(w : World, data_dir : String, fk : String, expected_acc : String, expected_dev : String) -> Result[Unit, String] {
+  let p = pending_pins_path(data_dir, fk)?
+  match read_optional_text(w, p)? {
+    None => Ok(())
+    Some(raw) => {
+      let fs = zan_sync_core::parse_obj(raw, "pending pins envelope")?
+      if zan_sync_core::j_get_str(fs, "account_key") != Some(expected_acc) || zan_sync_core::j_get_str(fs, "device_id") != Some(expected_dev) {
+        return Err("pending pins owner mismatch")
+      }
+      remove_optional_file(w, p)
+    }
+  }
+}
+
+fn merge_save_pins_file(w : World, data_dir : String, fk : String, acc : String, dev : String, delta_raw : String) -> Result[Unit, String] {
+  let p = pending_pins_path(data_dir, fk)?
+  let tmp = mobile_core::MobileSyncStore::signed_out(device_id=dev)
+  let _ = tmp.restore_pending_pins_envelope(delta_raw, acc)?
+  if read_optional_text(w, p)? is Some(existing) { let _ = tmp.merge_pending_pins_envelope(existing, acc)? }
+  atomic_write_text(w, p, tmp.encode_pending_pins_envelope(acc))
+}
+
+pub fn handle_persist_cmd(w : World, data_dir : String, cmd : zan_mobile_app::PersistCmd, emit : (zan_mobile_app::PersistEv) -> Unit) -> Unit {
+  match cmd {
+    LoadState(gen) => emit(zan_mobile_app::PersistEv::LoadedState(gen, read_optional_text(w, mobile_state_path(data_dir))))
+    SaveState(raw) => emit(zan_mobile_app::PersistEv::SavedState(atomic_write_text(w, mobile_state_path(data_dir), raw)))
+    LoadDeviceId(prefix) => emit(zan_mobile_app::PersistEv::LoadedDeviceId(load_or_create_device_id(w, data_dir, prefix)))
+    LoadPendingPins(cg, ep, gen, fk, acc) => emit(zan_mobile_app::PersistEv::LoadedPendingPins(cg, ep, gen, acc, match pending_pins_path(data_dir, fk) { Ok(p) => read_optional_text(w, p); Err(e) => Err(e) }))
+    SavePendingPins(cg, ep, fk, raw) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, match pending_pins_path(data_dir, fk) { Ok(p) => atomic_write_text(w, p, raw); Err(e) => Err(e) }))
+    MergePendingPins(cg, ep, fk, acc, dev, delta) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, merge_save_pins_file(w, data_dir, fk, acc, dev, delta)))
+    ClearPendingPins(cg, ep, fk, acc, dev) => emit(zan_mobile_app::PersistEv::ClearedPins(cg, ep, clear_verified_pins_file(w, data_dir, fk, acc, dev)))
+  }
+}
+
+///| Runs the persistence worker loop on a dedicated background OS thread until closed.
+pub fn run_persist_worker(w : World, ctx : ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], data_dir : String) -> Unit {
+  ctx.run_loop(fn(cmd, emit) { handle_persist_cmd(w, data_dir, cmd, emit) })
+}
+
+///| Executes a `seep_webdav::HttpRequestSpec` over `std/fetch` with no-redirects, safe timeouts, and pre-send cancel check.
+pub fn execute_http_request(w : World, spec : seep_webdav::HttpRequestSpec, should_cancel~ : () -> Bool = fn() { false }) -> Result[seep_webdav::HttpResponseView, String] {
+  let is_lb = zan_sync_core::validate_endpoint_url(spec.url)?
+  let req = fetch::minimal(spec.method, spec.url)
+  let tp = dal::TimeoutPolicy::default()
+  req.connect_timeout_ms = tp.connect_ms.to_int()
+  req.read_timeout_ms = tp.request_ms.to_int()
+  fetch::no_redirects(req)
+  if is_lb { fetch::allow_http(req); fetch::no_proxy(req) } else { fetch::use_system_proxy(req) }
+  let _ = fetch::set_header(req, "Accept-Encoding", "identity")
+  for h in spec.headers {
+    let lk = zan_sync_core::ascii_lower(h.name)
+    if lk != "host" && lk != "content-length" && fetch::set_header(req, h.name, h.value) is Err(e) { return Err(e.to_string()) }
+  }
+  if spec.body.length() > 0 { fetch::set_body(req, spec.body) }
+  if should_cancel() { return Err("cancelled") }
+  let resp = match fetch::send(w, req) { Ok(r) => r; Err(e) => return Err(e.to_string()) }
+  if resp.status >= 300 && resp.status < 400 { return Err("HTTP redirect refused") }
+  let hdrs : Array[seep_webdav::HttpHeader] = []
+  for i in 0..<fetch::headers_len(resp.headers) {
+    hdrs.push(seep_webdav::HttpHeader::new(fetch::headers_name_at(resp.headers, i), fetch::headers_value_at(resp.headers, i)))
+  }
+  Ok(seep_webdav::HttpResponseView::{ status: resp.status, headers: hdrs, body: resp.body })
+}
+
+///| Handles one `SyncCmd` with pre-read & final pre-send atomic epoch cancellation (`epoch_atom`)
+///| and immediate same-epoch blocking after a 401 `AuthExpired` response (`blocked_epoch`).
+pub fn handle_sync_cmd(
+  cmd : zan_mobile_app::SyncCmd,
+  epoch_atom : AtomicInt,
+  http_exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
+  emit : (zan_mobile_app::SyncEv) -> Unit,
+  blocked_epoch~ : AtomicInt = AtomicInt::new(-1),
+) -> Unit {
+  match cmd {
+    ExchangeToken(ep, rid, token_url, form_body) => {
+      let cancelled = fn() { epoch_atom.load() != ep || blocked_epoch.load() == ep }
+      if cancelled() { return }
+      let spec = seep_webdav::HttpRequestSpec::{
+        method: "POST", url: token_url, path: "",
+        headers: [seep_webdav::HttpHeader::new("Content-Type", "application/x-www-form-urlencoded")],
+        body: form_body.to_bytes(), allow_redirects: false,
+      }
+      if cancelled() { return }
+      let res = match http_exec(spec) {
+        Ok(r) if r.status >= 200 && r.status < 300 => Ok(r.body.to_string())
+        Ok(r) => Err("token HTTP " + r.status.to_string())
+        Err(e) => Err(e)
+      }
+      if !cancelled() { emit(zan_mobile_app::SyncEv::TokenExchanged(ep, rid, res)) }
+    }
+    RunSync(req) => {
+      let cancelled = fn() { epoch_atom.load() != req.session_epoch || blocked_epoch.load() == req.session_epoch }
+      if cancelled() { return }
+      let fail = fn(e : String) { emit(zan_mobile_app::SyncEv::SyncFailed(req.session_epoch, req.sync_seq, mobile_core::SyncFailureKind::TransportError(e))) }
+      let normal_tabs = match zan_mobile_app::decode_mobile_tabs_json(req.tabs_json) { Ok(t) => t; Err(e) => { fail(e); return } }
+      let pending_pins = if zan_sync_core::trim_ws(req.pending_pins_json) == "" { [] } else {
+        match zan_sync_core::parse_spaces_doc(req.pending_pins_json) { Ok(d) => d.pinned_tabs; Err(e) => { fail(e); return } }
+      }
+      let cursors = match zan_mobile_app::decode_cursors_json(req.history_cursors_json) { Ok(c) => c; Err(e) => { fail(e); return } }
+      let input = mobile_core::DriveSyncInput::{
+        config: dal::GdriveConfig::{ access_token: req.access_token, api_base: req.api_base, upload_base: req.upload_base },
+        self_device_id: req.self_device_id, platform: mobile_core::Platform::from_wire(req.platform_wire),
+        normal_tabs, pending_pins, history_cursors: cursors, now_ms: req.now_ms,
+      }
+      let checked_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err("cancelled") } else { http_exec(spec) } }
+      let res = mobile_core::run_drive_sync_cycle(input, checked_exec, should_cancel=cancelled)
+      if cancelled() { return }
+      match res {
+        Ok(out) => emit(zan_mobile_app::SyncEv::SyncDone(zan_mobile_app::encode_sync_done_payload(req.session_epoch, req.sync_seq, out)))
+        Err(kind) => {
+          if kind == mobile_core::SyncFailureKind::AuthExpired { blocked_epoch.store(req.session_epoch) }
+          emit(zan_mobile_app::SyncEv::SyncFailed(req.session_epoch, req.sync_seq, kind))
+        }
+      }
+    }
+  }
+}
+
+///| Runs the Drive sync & token exchange worker loop on a dedicated background OS thread until closed.
+pub fn run_sync_worker(w : World, ctx : ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], epoch_atom : AtomicInt) -> Unit {
+  let blocked_epoch = AtomicInt::new(-1)
+  ctx.run_loop(fn(cmd, emit) {
+    let ep = match cmd { ExchangeToken(e, _, _, _) => e; RunSync(r) => r.session_epoch }
+    let cancel = fn() { epoch_atom.load() != ep || blocked_epoch.load() == ep }
+    handle_sync_cmd(cmd, epoch_atom, fn(spec) { execute_http_request(w, spec, should_cancel=cancel) }, emit, blocked_epoch=blocked_epoch)
+  })
+}
+
+///| Wires a new sync `ui::Worker::pair()` bound to `state`'s current `ctrl_gen` (safe across controller swaps).
+pub fn attach_sync_worker_pair(
+  root : view::View,
+  state : zan_mobile_app::MobileAppState,
+) -> ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv] {
+  let (sw, sctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  let gen = state.ctrl_gen()
+  sw.bind_in(root, fn(ev : zan_mobile_app::SyncEv) { state.handle_sync_event_for(gen, ev) }, close_on_unmount=true)
+  if state.sync_controller() is Some(c) { c.attach_worker(sw) }
+  sctx
+}
+
+///| Wires `ui::Worker::pair()` endpoints for both persistence and Drive sync into `state` and `root`,
+///| returning `(persist_ctx, sync_ctx)` to be driven on background OS threads by the native host entry.
+pub fn attach_worker_pairs(
+  root : view::View,
+  state : zan_mobile_app::MobileAppState,
+) -> (ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) {
+  let (pw, pctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  pw.bind_in(root, fn(ev : zan_mobile_app::PersistEv) { state.handle_persist_event(ev) }, close_on_unmount=true)
+  state.attach_persist_worker(pw)
+  (pctx, attach_sync_worker_pair(root, state))
+}
+
+fn env_lookup(vars : Array[(String, String)], key : String) -> String {
+  for pair in vars {
+    if pair.0 == key { return zan_sync_core::trim_ws(pair.1) }
+  }
+  ""
+}
+
+fn make_random_device_id(w : World, prefix : String) -> String {
+  let clean_prefix = if prefix == "android-" { "android-" } else { "ios-" }
+  clean_prefix + match rand::random_hex(w, 8) { Ok(h) => h; Err(_) => os::pid(w).to_string() }
+}
+
+///| Runs on the background `persist_worker` thread: ensures `data_dir` exists, reuses an existing
+///| valid `mobile_device_id.txt`, or atomically creates and persists one. Returns `Err` when
+///| `data_dir` is empty or on any disk IO failure instead of fabricating an unpersisted drifting ID.
+pub fn load_or_create_device_id(w : World, data_dir : String, prefix : String) -> Result[String, String] {
+  if data_dir == "" { return Err("data_dir is empty; persistent device_id unavailable") }
+  ensure_dir_all(w, data_dir)?
+  let p = path_join(data_dir, "mobile_device_id.txt")
+  match read_optional_text(w, p) {
+    Ok(Some(raw)) => {
+      let clean = zan_sync_core::trim_ws(raw)
+      if mobile_core::validate_mobile_device_id(clean).is_ok() { return Ok(clean) }
+    }
+    Ok(None) => ()
+    Err(e) => return Err(e)
+  }
+  let fresh = make_random_device_id(w, prefix)
+  atomic_write_text(w, p, fresh)?
+  Ok(fresh)
+}
+
+///| Pure resolution of a platform-separated `MobileAuthSyncController` from environment variables
+///| and build-time defaults. Runtime `os::environ` overrides always take precedence; when runtime
+///| `ZAN_IOS_OAUTH_CLIENT_ID` overrides a build-time client ID without an explicit runtime
+///| `ZAN_IOS_OAUTH_REVERSED_SCHEME`, the reversed scheme is derived from the runtime client ID
+///| instead of reusing a stale build-time scheme.
+pub fn resolve_host_sync_controller(
+  vars : Array[(String, String)],
+  platform_id : Int,
+  default_ios_client_id~ : String = "",
+  default_ios_reversed_scheme~ : String = "",
+  default_android_client_id~ : String = "",
+) -> zan_mobile_app::MobileAuthSyncController {
+  let def_ios_cid = zan_sync_core::trim_ws(default_ios_client_id)
+  let def_ios_scheme = zan_sync_core::trim_ws(default_ios_reversed_scheme)
+  let def_android_cid = zan_sync_core::trim_ws(default_android_client_id)
+  let (platform, cfg) = if platform_id == 2 {
+    let env_cid = env_lookup(vars, "ZAN_ANDROID_OAUTH_CLIENT_ID")
+    let cid = if env_cid != "" { env_cid } else { def_android_cid }
+    (mobile_core::Platform::Android, mobile_core::MobileAuthConfig::android_play(cid))
+  } else {
+    let env_cid = env_lookup(vars, "ZAN_IOS_OAUTH_CLIENT_ID")
+    let env_scheme = env_lookup(vars, "ZAN_IOS_OAUTH_REVERSED_SCHEME")
+    let cid = if env_cid != "" { env_cid } else { def_ios_cid }
+    let scheme = if env_scheme != "" {
+      env_scheme
+    } else if env_cid != "" {
+      match mobile_core::derive_ios_reversed_scheme(cid) {
+        Ok(s) => s
+        Err(_) => ""
+      }
+    } else if def_ios_scheme != "" {
+      def_ios_scheme
+    } else {
+      match mobile_core::derive_ios_reversed_scheme(cid) {
+        Ok(s) => s
+        Err(_) => ""
+      }
+    }
+    (mobile_core::Platform::IOS, mobile_core::MobileAuthConfig::ios(cid, scheme))
+  }
+  zan_mobile_app::MobileAuthSyncController::new(cfg, "", platform)
+}
+
+///| Builds a platform-separated `MobileAuthSyncController` with zero disk IO (reads `os::environ` only).
+///| Always starts with `device_id = ""` until `persist_worker` delivers a persisted ID via
+///| `PersistEv::LoadedDeviceId`, preventing premature sync under a drifting ephemeral ID.
+pub fn create_host_sync_controller(
+  w : World,
+  platform_id : Int,
+  default_ios_client_id~ : String = "",
+  default_ios_reversed_scheme~ : String = "",
+  default_android_client_id~ : String = "",
+) -> zan_mobile_app::MobileAuthSyncController {
+  resolve_host_sync_controller(
+    os::environ(w),
+    platform_id,
+    default_ios_client_id=default_ios_client_id,
+    default_ios_reversed_scheme=default_ios_reversed_scheme,
+    default_android_client_id=default_android_client_id,
+  )
+}
+
+///| Generates OS CSPRNG `(state, pkce_verifier_entropy)` for iOS `ASWebAuthenticationSession` PKCE sign-in.
+pub fn generate_auth_entropy(w : World) -> Result[(String, Bytes), String] {
+  let state = match rand::random_hex(w, 16) {
+    Ok(s) => s
+    Err(e) => return Err("failed to generate OAuth state: " + e.message)
+  }
+  let verifier = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err("failed to generate PKCE verifier: " + e.message)
+  }
+  Ok((state, verifier))
+}

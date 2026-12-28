@@ -1,0 +1,1350 @@
+name: Release Zan
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (semver, e.g. 0.3.4; defaults to engine-manifest.json appVersion)"
+        type: string
+        default: ""
+      publish_release:
+        description: "Publish release artifacts to R2 & create/verify Git tag v<version>"
+        type: boolean
+        default: false
+      reuse_run_id:
+        description: "Optional prior Release Zan run ID whose signed macOS and packaged Windows artifacts to reuse for R2 publish (dispatch from --ref main; tag is placed on the reused run's SHA—avoid workflow edits between dry-run and publish)"
+        type: string
+        default: ""
+      require_win_signing:
+        description: "Require Authenticode-signed Windows artifacts even when not publishing (a publishing run always requires them)"
+        type: boolean
+        default: false
+      allow_size_growth:
+        description: 'Let named artifacts exceed the size gate: "<platform>/<role>[,...]: <reason>" (e.g. "win32-x64/installer: Chromium 161 adds X")'
+        type: string
+        default: ""
+      rollout_percent:
+        description: "Share of installs offered this release, 1-100 (default 100: everyone). Only read by a publishing run."
+        type: string
+        default: "100"
+      allow_channel_mismatch:
+        description: "Allow releasing a Chromium milestone ahead of Chromium Dash Stable or as a Dash outage emergency override under --strict-network (single-line reason; must be re-supplied when publishing with reuse_run_id)"
+        type: string
+        default: ""
+      expected_sha:
+        description: "Optional 40-char lowercase commit SHA that a non-reuse workflow_dispatch must run on (prevents main drift between arming ZAN_RELEASE_PUBLISH_LOCK and dispatch)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # Jsign's CERTUMCLOUD keystore (Certum SimplySign) is only in the unreleased 8.0, so every signing run builds
+  # Jsign from this commit of ebourg/jsign (a cached jar would not be checked against it); once 8.0 is out,
+  # download its release jar and pin its SHA-256.
+  JSIGN_REV: 60d95025dcafe1e7450c66d3128992951cac93d5
+
+jobs:
+  resolve-version:
+    name: Resolve Release Version & Patch Budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      reuse_run_id: ${{ steps.ver.outputs.reuse_run_id }}
+      win_signing_required: ${{ steps.winsign.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve & validate version
+        id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+          INPUT_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          INPUT_ROLLOUT_PERCENT: ${{ inputs.rollout_percent || '100' }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Refused here, before anything is built, signed, uploaded or tagged: publish-r2-release.mjs applies the same
+          # rule (parseRolloutPercent), but only as the last step of the publishing job.
+          if [[ ! "${INPUT_ROLLOUT_PERCENT}" =~ ^([1-9][0-9]?|100)$ ]]; then
+            echo "ERROR: invalid rollout_percent '${INPUT_ROLLOUT_PERCENT}' (expected an integer from 1 to 100)" >&2
+            exit 1
+          fi
+          REUSE_ID=""
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_REUSE_RUN_ID}" ]]; then
+            if [[ ! "${INPUT_REUSE_RUN_ID}" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: invalid reuse_run_id '${INPUT_REUSE_RUN_ID}' (expected numeric workflow run ID)" >&2
+              exit 1
+            fi
+            if [[ "${INPUT_PUBLISH}" != "true" ]]; then
+              echo "ERROR: reuse_run_id requires publish_release=true" >&2
+              exit 1
+            fi
+            REUSE_ID="${INPUT_REUSE_RUN_ID}"
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_EXPECTED_SHA}" && -z "${REUSE_ID}" ]]; then
+            if [[ ! "${INPUT_EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: invalid expected_sha '${INPUT_EXPECTED_SHA}' (expected 40-char lowercase hex commit SHA)" >&2
+              exit 1
+            fi
+            if [[ "${CURRENT_SHA}" != "${INPUT_EXPECTED_SHA}" ]]; then
+              echo "ERROR: workflow ran on commit ${CURRENT_SHA}, expected_sha is ${INPUT_EXPECTED_SHA} (main advanced after arming ZAN_RELEASE_PUBLISH_LOCK; re-run release-cut.mjs prepare --dispatch-dry-run to advance the lock and retry)" >&2
+              exit 1
+            fi
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            RAW="${INPUT_VERSION}"
+          elif [[ -n "${REUSE_ID}" ]]; then
+            REUSE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_ID}" --jq '.head_sha // ""')"
+            if [[ ! "${REUSE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: run ${REUSE_ID} has invalid head_sha '${REUSE_SHA}'" >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${REUSE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${REUSE_SHA}"
+            fi
+            RAW="$(git show "${REUSE_SHA}:engine-manifest.json" | node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(0,'utf8')).appVersion || '0.3.3')")"
+          else
+            RAW="$(node -p "require('./engine-manifest.json').appVersion || '0.3.3'")"
+          fi
+          VER="${RAW#v}"
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release version '${VER}' (expected semver)" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "reuse_run_id=${REUSE_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether the Windows artifacts must be signed
+        id: winsign
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
+        run: node scripts/release/win-signing-gate.mjs required
+
+      - name: Run release script & patch unit tests
+        run: |
+          node --test engine/scripts/patch-manifest.test.mjs engine/scripts/verify-host-artifacts.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs scripts/release/check-chromium-channel.test.mjs scripts/release/check-changelog-drift.test.mjs scripts/release/release-cut.test.mjs
+          bash .github/scripts/test-verify-reuse-run-sha.sh
+
+      - name: Verify Chromium Stable channel
+        if: ${{ steps.ver.outputs.reuse_run_id == '' }}
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_ALLOW_CHANNEL_MISMATCH: ${{ inputs.allow_channel_mismatch }}
+        run: |
+          set -euo pipefail
+          STRICT_ARGS=()
+          if [[ "${GITHUB_EVENT_NAME}" == "push" || "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
+            STRICT_ARGS=(--strict-network)
+          fi
+          node scripts/release/check-chromium-channel.mjs "${STRICT_ARGS[@]}"
+
+      # The release ships the hosts engine-manifest.json names; list the engine sources at this commit they were not
+      # built from (job summary and warnings). Fails only on an unsound record. A reused run shipped the hosts of its
+      # own commit's manifest: publish-release checks those instead, once verify-reuse-run-sha.sh has exported it.
+      - name: Engine host provenance and drift
+        if: ${{ steps.ver.outputs.reuse_run_id == '' }}
+        run: node engine/scripts/engine-drift.mjs --fetch
+
+      - name: Verify changelog matches built hosts
+        if: ${{ steps.ver.outputs.reuse_run_id == '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release/check-changelog-drift.mjs --fetch --strict-github --version "${{ steps.ver.outputs.version }}"
+
+  test-updater:
+    name: Test Pion Updater & R2 Proxy
+    needs: [resolve-version]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Linux pionc
+        uses: ./.github/actions/setup-linux-pion
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run Pion updater tests
+        run: |
+          set -euo pipefail
+          "$PIONC" check --locked --json updater/pion
+          "$PIONC" check --locked --json updater/pion/updater
+          "$PIONC" test --locked --json updater/pion
+
+      - name: Run R2 proxy tests
+        if: hashFiles('site/test/r2-proxy.test.mjs') != ''
+        run: node --test site/test/r2-proxy.test.mjs
+
+  native-ui-offline:
+    name: Native UI Offline Tests (C++20 Sanitizers & Python)
+    needs: [resolve-version]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup pinned Invar and Pion std
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          cache_version: v1
+          include_icons: 'false'
+          zan_icons: invar
+          save_cache: 'false'
+
+      - name: Ensure the clang sanitizer runtime
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d)"
+          trap 'rm -rf "$probe"' EXIT
+          printf 'int main() { return 0; }\n' > "$probe/probe.cc"
+          if ! clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe" 2>/dev/null; then
+            major="$(clang++ -dumpversion | cut -d. -f1)"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "libclang-rt-${major}-dev"
+            clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe"
+          fi
+          "$probe/probe"
+
+      - name: Identify clang for the C++ test CAS
+        run: echo "CLANG_ID=$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+
+      - name: Restore Linux C++ test CAS
+        if: github.ref == 'refs/heads/main'
+        timeout-minutes: 2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+          restore-keys: |
+            zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-
+
+      - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
+        env:
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
+        run: bash ui/scripts/verify-native-ui.sh --offline-only
+
+  macos-arm64:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
+    name: macOS arm64 (Native GPU UI + DMG + AFK Signing)
+    needs: [resolve-version]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
+    runs-on: macos-15
+    # Every run of this workflow (a v* tag or a dispatch) signs and notarizes with the AFK Developer ID: the org CI
+    # policy (AFK-surf/pion docs/ci-template.md, --allow-notarize-timeout) lets only a step that is a bare
+    # `xcrun notarytool submit ... --wait` run past the usual 25-minute limit, and only under the same tag/dispatch
+    # condition that gives the job its 45, so notarization cannot be skipped by an input. Each other step has its own
+    # limit. 45: Apple's two notarizations (0.4.3 took 9:21 + 5:29; 98% of submissions finish in 15 minutes each),
+    # about 3.5 for the rest of the job (3:36 and 3:29 in the 0.4.2 and 0.4.3 runs) and 7:20 for stapler at its
+    # worst (twice four tries of 30 s with 100 s of pauses).
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 45 || 25 }}
+    env:
+      ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
+      ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
+    steps:
+      - name: Disable Spotlight
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          # mdutil can block for tens of seconds. Let it finish during checkout.
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+
+      - uses: actions/setup-node@v4
+        timeout-minutes: 3
+        with:
+          node-version: 24
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
+          echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
+
+      # Limit reuse of CI's compiled objects to main. Keep both pins and
+      # the native toolchain in the fallback key, and never save from release.
+      - name: Restore macOS UI Pion CAS from main CI
+        if: github.ref == 'refs/heads/main'
+        timeout-minutes: 2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'sync/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**', 'ui/scripts/build-mac-gpu.sh') }}
+          restore-keys: |
+            zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+
+      - name: Setup macOS Pion toolchain
+        timeout-minutes: 10
+        uses: ./.github/actions/setup-macos-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          save_cache: 'false'
+
+      - name: Setup pinned Invar, Pion std, and icon pack source
+        timeout-minutes: 5
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v2
+          save_cache: 'false'
+
+      - name: Build the pinned macOS UI and GPU libraries
+        timeout-minutes: 10
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          ZAN_DSYM_OUT_DIR: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && format('{0}/zan-dsyms', runner.temp) || '' }}
+        run: |
+          set -euo pipefail
+          chmod +x "$PIONC" "$PION_QBE"
+          # A release draws invar-icons (the shell's and the update window's), never the empty invar pack (ZAN_ICONS=invar)
+          for pack in ui/deps/icon_pack installer/deps/icon_pack; do
+            grep -q '"invar-icons"' "$pack/src/pack.pion" || { echo "$pack is not invar-icons" >&2; exit 1; }
+          done
+          # The offline runner has no PIONC, so keep the real updater CLI check here.
+          PION_SRC="$PWD/ui/deps/pion" python3 ui/scripts/updater_wire_parity_test.py
+          bash ui/scripts/verify-native-ui.sh --macos-only
+
+      - name: Import AFK Developer ID signing keychain
+        timeout-minutes: 3
+        env:
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_2 }}
+          KEYCHAIN_PASSWORD_AFK: ${{ secrets.KEYCHAIN_PASSWORD_AFK }}
+          ZAN_REQUIRE_SIGNING: "1"
+          ZAN_REQUIRE_NOTARIZATION: "1"
+        run: bash scripts/release/configure-afk-signing.sh import
+
+      # package-mac.mjs in three stages around the two notarizations; each stage checks the signing setup again.
+      - name: Build and sign Zan.app
+        timeout-minutes: 15
+        env:
+          MACOS_PROVISION_PROFILE_B64: ${{ secrets.MACOS_PROVISION_PROFILE_B64 }}
+          ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
+          ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
+          ZAN_GOOGLE_API_KEY_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_API_KEY || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_ID || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
+          ZAN_DSYM_OUT_DIR: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && format('{0}/zan-dsyms', runner.temp) || '' }}
+          ZAN_MAC_STAGE: ${{ runner.temp }}/zan-mac-stage
+          # package-mac.mjs builds zan-updater, zan-sync, and the release tool with the pinned pionc and std.
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_SRC: ${{ github.workspace }}/ui/deps/pion
+        run: |
+          set -euo pipefail
+          PROFILE_ARGS=()
+          if [[ -n "${MACOS_PROVISION_PROFILE_B64:-}" ]]; then
+            PROFILE_PATH="${RUNNER_TEMP}/zan-devid.provisionprofile"
+            printf '%s' "${MACOS_PROVISION_PROFILE_B64}" | base64 --decode > "${PROFILE_PATH}"
+            chmod 600 "${PROFILE_PATH}"
+            PROFILE_ARGS=(--provision-profile "${PROFILE_PATH}")
+          fi
+          unset ZAN_SENTRY_MINIDUMP_URL ZAN_CRASH_ENVIRONMENT
+          if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" ]]; then
+            export ZAN_SENTRY_MINIDUMP_URL="${ZAN_SENTRY_MINIDUMP_URL_SECRET}"
+            export ZAN_CRASH_ENVIRONMENT="release"
+          fi
+          # A release candidate must ship the crash upload URL, Google API key, and Desktop OAuth client credentials:
+          # package-mac.mjs fails without any of them (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
+          unset ZAN_GOOGLE_API_KEY ZAN_GOOGLE_OAUTH_CLIENT_ID ZAN_GOOGLE_OAUTH_CLIENT_SECRET ZAN_REQUIRE_RELEASE_CONFIG
+          if [[ "${ZAN_CRASH_CONFIG_ENABLED:-}" == "1" ]]; then
+            export ZAN_REQUIRE_RELEASE_CONFIG=1
+            export ZAN_GOOGLE_API_KEY="${ZAN_GOOGLE_API_KEY_SECRET}"
+            export ZAN_GOOGLE_OAUTH_CLIENT_ID="${ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET}"
+            export ZAN_GOOGLE_OAUTH_CLIENT_SECRET="${ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET}"
+          fi
+          DSYM_ARGS=()
+          if [[ -n "${ZAN_DSYM_OUT_DIR:-}" ]]; then
+            DSYM_ARGS=(--dsym-dir "${ZAN_DSYM_OUT_DIR}")
+          fi
+          node scripts/release/package-mac.mjs \
+            --stage build-app \
+            --stage-dir "${ZAN_MAC_STAGE}" \
+            --version "${ZAN_VERSION}" \
+            --out-dir dist/darwin-arm64 \
+            --remote-lib ui/out/libzan_remote.dylib \
+            --invar-gpu-lib ui/out/libzan_invar_gpu.dylib \
+            --skip-build \
+            --require-signing \
+            --require-notarization \
+            --require-touchid \
+            ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} \
+            ${DSYM_ARGS[@]+"${DSYM_ARGS[@]}"}
+
+      - name: Notarize Zan.app
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        env:
+          ZAN_APP_NOTARIZE_ZIP: ${{ runner.temp }}/zan-mac-stage/Zan-notarize.zip
+        run: >-
+          xcrun notarytool submit "$ZAN_APP_NOTARIZE_ZIP"
+          --keychain-profile "$ZAN_MACOS_NOTARY_PROFILE" --keychain "$ZAN_MACOS_KEYCHAIN" --wait
+
+      - name: Staple Zan.app and build Zan.dmg
+        timeout-minutes: 10
+        env:
+          ZAN_MAC_STAGE: ${{ runner.temp }}/zan-mac-stage
+        run: >-
+          node scripts/release/package-mac.mjs --stage build-dmg --stage-dir "${ZAN_MAC_STAGE}"
+          --version "${ZAN_VERSION}" --out-dir dist/darwin-arm64 --require-signing --require-notarization
+
+      - name: Notarize Zan.dmg
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        env:
+          ZAN_DMG_PATH: dist/darwin-arm64/Zan-${{ needs.resolve-version.outputs.version }}-darwin-arm64.dmg
+        run: >-
+          xcrun notarytool submit "$ZAN_DMG_PATH"
+          --keychain-profile "$ZAN_MACOS_NOTARY_PROFILE" --keychain "$ZAN_MACOS_KEYCHAIN" --wait
+
+      - name: Staple and verify Zan.dmg
+        timeout-minutes: 10
+        env:
+          ZAN_MAC_STAGE: ${{ runner.temp }}/zan-mac-stage
+        run: >-
+          node scripts/release/package-mac.mjs --stage finalize-dmg --stage-dir "${ZAN_MAC_STAGE}"
+          --version "${ZAN_VERSION}" --out-dir dist/darwin-arm64 --require-signing --require-notarization
+
+      - name: Cleanup AFK signing keychain
+        if: always()
+        timeout-minutes: 2
+        run: |
+          rm -f "${RUNNER_TEMP}/zan-devid.provisionprofile"
+          bash scripts/release/configure-afk-signing.sh cleanup
+
+      - name: Upload macOS release artifacts
+        id: candidate
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: error
+          name: zan-release-darwin-arm64-attempt-${{ github.run_attempt }}
+          path: dist/darwin-arm64
+          retention-days: 14
+
+      - name: Upload macOS debug symbols artifact
+        if: ${{ inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/') }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: error
+          name: zan-debug-symbols-darwin-arm64-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zan-dsyms
+          retention-days: 14
+
+  windows-x64:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
+      signed: ${{ steps.winsign.outputs.enabled }}
+    name: Windows x64 (Native GPU UI + Installer + Portable Zip)
+    needs: [resolve-version]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    # The Certum SimplySign credentials are secrets of the release environment, which may be limited to main
+    # and v* tags. A build that need not be signed stays out of it, so a smoke build still runs from any branch.
+    environment: ${{ needs.resolve-version.outputs.win_signing_required == 'true' && 'release' || '' }}
+    env:
+      ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
+      ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
+    steps:
+      - name: Configure Git LF
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve Windows code signing
+        id: winsign
+        shell: bash
+        env:
+          CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
+          CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
+        run: node scripts/release/win-signing-gate.mjs build
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          CLANG_ID="$("/c/Program Files/LLVM/bin/clang.exe" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      # Limit reuse of CI's compiled objects to main. Keep both pins and
+      # the native toolchain in the fallback key, and never save from release.
+      - name: Restore Windows UI Pion CAS from main CI
+        if: github.ref == 'refs/heads/main'
+        timeout-minutes: 2
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'sync/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**') }}
+          restore-keys: |
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          save_cache: 'false'
+
+      - name: Setup pinned Invar, Pion std, icon pack, and WebView2
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v3
+          fetch_webview2: 'true'
+          save_cache: 'false'
+
+      - name: Verify release icon packs use invar-icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A release draws invar-icons (the shell's and the Setup's), never the empty invar pack (ZAN_ICONS=invar)
+          for pack in ui/deps/icon_pack installer/deps/icon_pack; do
+            grep -q '"invar-icons"' "$pack/src/pack.pion" || { echo "$pack is not invar-icons" >&2; exit 1; }
+          done
+
+      - name: Compile Windows Remote GPU DLLs
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "CC=C:\Program Files\LLVM\bin\clang.exe"
+          set "CXX=C:\Program Files\LLVM\bin\clang++.exe"
+          set "PION_WIN_ABI=msvc"
+          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
+          set "PION_QBE=%CD%\.pion\out\qbe.exe"
+          set "PION_RT_LIB="
+          if not exist "%CD%\.pion\runtime\pion_rt.c" (
+            xcopy /E /I /Y "%CD%\.pion-rt\runtime" "%CD%\.pion\runtime" >nul
+            if errorlevel 1 exit /b 1
+          )
+          set "CPATH=%CD%\.pion\runtime"
+          set "PION_SRC=%CD%\ui\deps\pion"
+          set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
+          mkdir ui\out 2>nul
+          "%PIONC%" test ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          python -B -X utf8 ui/scripts/build-win-remote.py --out ui\out\zan_remote.dll
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan_remote.dll
+          python -B -X utf8 ui/scripts/build-win-gpu.py --out ui\out\zan_invar_gpu.dll
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan_invar_gpu.dll
+          rem The Setup's own native GPU interface (installer/ui), on the same pinned Invar as the shell
+          rem (installer/deps.env and ui/deps.env name one revision, held together by verify-native-ui.sh).
+          if not exist installer\deps mkdir installer\deps
+          if not exist installer\deps\invar mklink /J installer\deps\invar "%CD%\ui\deps\invar"
+          if errorlevel 1 exit /b 1
+          "%PIONC%" test installer/ui
+          if errorlevel 1 exit /b 1
+          "%PIONC%" build -o ui\out\zan-setup-ui.exe installer/ui
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan-setup-ui.exe
+
+      - name: Setup Java for Jsign
+        if: steps.winsign.outputs.enabled == '1'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build pinned Jsign (CERTUMCLOUD keystore)
+        if: steps.winsign.outputs.enabled == '1'
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/jsign-src"
+          rm -rf "$SRC"
+          git init -q "$SRC"
+          git -C "$SRC" fetch -q --depth 1 https://github.com/ebourg/jsign.git "$JSIGN_REV"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$JSIGN_REV"
+          (cd "$SRC" && mvn -B -q -DskipTests -pl jsign -am package)
+          mkdir -p "$RUNNER_TEMP/jsign"
+          cp "$SRC"/jsign/target/jsign-*-SNAPSHOT.jar "$RUNNER_TEMP/jsign/jsign.jar"
+          java -jar "$RUNNER_TEMP/jsign/jsign.jar" --version
+
+      - name: Package Windows one-click Setup.exe & portable zip
+        shell: pwsh
+        env:
+          CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
+          CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
+          CERTUM_SIMPLYSIGN_CARD: ${{ secrets.CERTUM_SIMPLYSIGN_CARD }}
+          CERTUM_SIMPLYSIGN_ALIAS: ${{ secrets.CERTUM_SIMPLYSIGN_ALIAS }}
+          ZAN_CRASH_CONFIG_ENABLED: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && '1' || '' }}
+          ZAN_SENTRY_MINIDUMP_URL_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_SENTRY_MINIDUMP_URL || '' }}
+          ZAN_GOOGLE_API_KEY_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_API_KEY || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_ID || '' }}
+          ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET: ${{ (inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/')) && secrets.ZAN_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
+          ZAN_JSIGN_JAR: ${{ runner.temp }}\jsign\jsign.jar
+          WIN_SIGNING: ${{ steps.winsign.outputs.enabled }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Capture OAuth secrets into locals and scrub Env: before Use-PionToolchain runs
+          # `cmd.exe /c vcvars64.bat >nul && set`, so the toolchain probe never sees them.
+          $oauthClientId = $env:ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET
+          $oauthClientSecret = $env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_ID_SECRET -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET_SECRET -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_ID -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET -ErrorAction SilentlyContinue
+          # package-win-sfx.mjs builds the Setup stub and the packer with pionc: this step's own MSVC, clang
+          # and Pion environment, as the cmd step above sets it. package-win.mjs takes the Certum credentials
+          # out of its environment before it starts pionc or the packer.
+          . scripts/release/win-pion-env.ps1
+          Use-PionToolchain $PWD.Path
+          $signing = if ($env:WIN_SIGNING -eq "1") { "--require-signing" } else { "--skip-signing" }
+          Remove-Item Env:ZAN_SENTRY_MINIDUMP_URL -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_CRASH_ENVIRONMENT -ErrorAction SilentlyContinue
+          if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1") {
+            $env:ZAN_SENTRY_MINIDUMP_URL = $env:ZAN_SENTRY_MINIDUMP_URL_SECRET
+            $env:ZAN_CRASH_ENVIRONMENT = "release"
+          }
+          # A release candidate must ship the crash upload URL, Google API key, and Desktop OAuth client credentials:
+          # package-win.mjs fails without any of them (ZAN_REQUIRE_RELEASE_CONFIG), before it builds and again on the zan-version.json it wrote.
+          Remove-Item Env:ZAN_GOOGLE_API_KEY -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_REQUIRE_RELEASE_CONFIG -ErrorAction SilentlyContinue
+          if ($env:ZAN_CRASH_CONFIG_ENABLED -eq "1") {
+            $env:ZAN_REQUIRE_RELEASE_CONFIG = "1"
+            $env:ZAN_GOOGLE_API_KEY = $env:ZAN_GOOGLE_API_KEY_SECRET
+            $env:ZAN_GOOGLE_OAUTH_CLIENT_ID = $oauthClientId
+            $env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET = $oauthClientSecret
+          }
+          try {
+            node scripts/release/package-win.mjs `
+              --version $env:ZAN_VERSION `
+              --out-dir dist/win32-x64 `
+              --remote-lib ui/out/zan_remote.dll `
+              --invar-gpu-lib ui/out/zan_invar_gpu.dll `
+              --sfx-ui ui/out/zan-setup-ui.exe `
+              --skip-build `
+              $signing
+            if ($LASTEXITCODE -ne 0) { throw "package-win.mjs failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_ID -ErrorAction SilentlyContinue
+            Remove-Item Env:ZAN_GOOGLE_OAUTH_CLIENT_SECRET -ErrorAction SilentlyContinue
+          }
+
+      - name: Smoke test Windows Setup.exe PF64 silent install
+        shell: pwsh
+        env:
+          ZAN_DISABLE_CRASH_UPLOAD: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pf64 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+          $installDir = Join-Path $pf64 "Zan"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          $setup = (Resolve-Path "dist/win32-x64/Zan-Setup-$($env:ZAN_VERSION)-win32-x64.exe").Path
+          Write-Host "Installing $setup silently to $installDir ..."
+          $p = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Setup.exe failed with exit code $($p.ExitCode)" }
+          # Machine installs use the fixed Application\ path (ADR-011); current.json is absent.
+          foreach ($rel in @("Application\chrome.exe", "Application\zan_remote.dll", "Application\zan_invar_gpu.dll", "Application\zan-version.json", "Application\zan-updater.exe", "Application\zan-sync.exe", "ZanLauncher.exe", "zan-updater.exe", ".zan-installed", "Uninstall.exe")) {
+            $full = Join-Path $installDir $rel
+            if (-not (Test-Path $full)) { throw "Missing expected installed file: $full" }
+          }
+          if (Test-Path (Join-Path $installDir "current.json")) {
+            throw "Unexpected current.json in fixed Application layout"
+          }
+          foreach ($legacy in @("Application\zan-shell", "Application\zan_invar_shell.dll")) {
+            if (Test-Path (Join-Path $installDir $legacy)) {
+              throw "Unexpected legacy artifact found in Remote GPU package: $legacy"
+            }
+          }
+          $dispVer = Get-ItemPropertyValue "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan" "DisplayVersion"
+          if ($dispVer -ne $env:ZAN_VERSION) {
+            throw "HKLM DisplayVersion mismatch: got '$dispVer', want '$($env:ZAN_VERSION)'"
+          }
+
+      # Uninstall.exe is the separately signed copy the ZANSFX02 Setup carries in its payload and only installs,
+      # so this is where its signature is seen on disk. The reuse_run_id path asks for this step by name.
+      - name: Verify Authenticode signatures of Setup.exe and the installed files
+        if: steps.winsign.outputs.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          INSTALL_DIR="C:/Program Files/Zan"
+          node scripts/release/sign-win.mjs --verify \
+            "dist/win32-x64/Zan-Setup-${ZAN_VERSION}-win32-x64.exe" \
+            "${INSTALL_DIR}" \
+            "${INSTALL_DIR}/Uninstall.exe" \
+            "${INSTALL_DIR}/ZanLauncher.exe" \
+            "${INSTALL_DIR}/zan-updater.exe" \
+            "${INSTALL_DIR}/Application/chrome.exe" \
+            "${INSTALL_DIR}/Application/chrome.dll" \
+            "${INSTALL_DIR}/Application/zan_remote.dll" \
+            "${INSTALL_DIR}/Application/zan_invar_gpu.dll" \
+            "${INSTALL_DIR}/Application/zan-updater.exe" \
+            "${INSTALL_DIR}/Application/zan-sync.exe"
+
+      - name: Verify silent PF64 uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pf64 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+          $installDir = Join-Path $pf64 "Zan"
+          Write-Host "Uninstalling silently from $installDir ..."
+          Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -NoNewWindow | Out-Null
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path $installDir) {
+            throw "Uninstall left $installDir behind"
+          }
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan") {
+            throw "Uninstall left HKLM Uninstall key behind"
+          }
+          Write-Host "Windows ZANSFX02 Setup.exe PF64 silent install & uninstall smoke test PASSED."
+
+      - name: Upload Windows release artifacts
+        id: candidate
+        uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: error
+          name: zan-release-win32-x64-attempt-${{ github.run_attempt }}
+          path: dist/win32-x64
+          retention-days: 14
+
+      - name: Stage Windows debug symbols
+        if: ${{ inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PDB_STAGE="${RUNNER_TEMP}/zan-pdbs"
+          rm -rf "${PDB_STAGE}"
+          mkdir -p "${PDB_STAGE}"
+          FOUND=0
+          while IFS= read -r -d '' f; do
+            cp "$f" "${PDB_STAGE}/"
+            FOUND=$((FOUND + 1))
+          done < <(find ui/out -maxdepth 2 -type f -name '*.pdb' -print0 2>/dev/null || true)
+          if [[ "${FOUND}" -eq 0 ]]; then
+            echo "INFO: no Windows UI .pdb files produced under ui/out; skipping Windows symbol staging."
+            rm -rf "${PDB_STAGE}"
+          else
+            echo "Staged ${FOUND} Windows .pdb file(s) in ${PDB_STAGE}."
+          fi
+
+      - name: Upload Windows debug symbols artifact
+        if: ${{ inputs.publish_release == true || inputs.require_win_signing == true || startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: ignore
+          name: zan-debug-symbols-win32-x64-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zan-pdbs
+          retention-days: 14
+
+  browser-mac:
+    name: Browser darwin-arm64
+    needs: [resolve-version, macos-arm64]
+    if: needs.resolve-version.outputs.reuse_run_id == ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: darwin-arm64
+      artifact_id: ${{ needs.macos-arm64.outputs.artifact_id }}
+      digest: ${{ needs.macos-arm64.outputs.digest }}
+      version: ${{ needs.resolve-version.outputs.version }}
+
+  browser-win:
+    name: Browser win32-x64
+    needs: [resolve-version, windows-x64]
+    if: needs.resolve-version.outputs.reuse_run_id == ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: win32-x64
+      artifact_id: ${{ needs.windows-x64.outputs.artifact_id }}
+      digest: ${{ needs.windows-x64.outputs.digest }}
+      version: ${{ needs.resolve-version.outputs.version }}
+      signed_windows: ${{ needs.windows-x64.outputs.signed == '1' }}
+
+  publish-release:
+    name: Tag & Publish R2 Incremental Feed
+    needs: [resolve-version, test-updater, native-ui-offline, macos-arm64, windows-x64, browser-mac, browser-win]
+    if: >-
+      ${{ !failure() && !cancelled() &&
+      needs.resolve-version.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)) &&
+      ((needs.resolve-version.outputs.reuse_run_id != '') ||
+       (needs.test-updater.result == 'success' && needs.native-ui-offline.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success' &&
+        needs.browser-mac.result == 'success' && needs.browser-win.result == 'success')) }}
+    concurrency:
+      group: zan-r2-release-feed
+      cancel-in-progress: false
+    environment: release
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Linux pionc
+        uses: ./.github/actions/setup-linux-pion
+
+      - name: Verify R2 & signing credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [[ -z "${CLOUDFLARE_API_TOKEN}" ]] && MISSING+=("CLOUDFLARE_API_TOKEN")
+          [[ -z "${CLOUDFLARE_ACCOUNT_ID}" ]] && MISSING+=("CLOUDFLARE_ACCOUNT_ID")
+          [[ -z "${ZAN_UPDATE_SIGNING_KEY}" ]] && MISSING+=("ZAN_UPDATE_SIGNING_KEY")
+          if (( ${#MISSING[@]} > 0 )); then
+            echo "ERROR: missing required 'release' environment secret(s): ${MISSING[*]}" >&2
+            exit 1
+          fi
+
+      - name: Verify prior release run
+        id: reuse
+        if: ${{ needs.resolve-version.outputs.reuse_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REUSE_RUN_ID: ${{ needs.resolve-version.outputs.reuse_run_id }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
+          INPUT_ALLOW_CHANNEL_MISMATCH: ${{ inputs.allow_channel_mismatch }}
+        run: |
+          set -euo pipefail
+          RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}")"
+          WF_PATH="$(printf '%s' "$RUN_JSON" | jq -r '.path // ""')"
+          RUN_EVENT="$(printf '%s' "$RUN_JSON" | jq -r '.event // ""')"
+          HEAD_REPO="$(printf '%s' "$RUN_JSON" | jq -r '.head_repository.full_name // ""')"
+          RUN_SHA="$(printf '%s' "$RUN_JSON" | jq -r '.head_sha // ""')"
+          RUN_ATTEMPT="$(jq -er 'select(.status == "completed" and .conclusion == "success") | .run_attempt' <<< "$RUN_JSON")"
+          [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          if [[ "${WF_PATH}" != ".github/workflows/release.yml" ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} workflow path is '${WF_PATH}', expected '.github/workflows/release.yml'" >&2
+            exit 1
+          fi
+          if [[ "${RUN_EVENT}" != "push" && "${RUN_EVENT}" != "workflow_dispatch" ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} event '${RUN_EVENT}' is not a trusted release trigger" >&2
+            exit 1
+          fi
+          if [[ "${HEAD_REPO}" != "${GITHUB_REPOSITORY}" ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} head_repository '${HEAD_REPO}' != '${GITHUB_REPOSITORY}'" >&2
+            exit 1
+          fi
+          if [[ ! "${RUN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} has invalid head_sha '${RUN_SHA}'" >&2
+            exit 1
+          fi
+
+          # Verify required jobs AND macOS signing/notarization steps on this exact run attempt.
+          JOBS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100")"
+          for REQ_JOB in \
+            "Test Pion Updater & R2 Proxy" \
+            "Native UI Offline Tests (C++20 Sanitizers & Python)" \
+            "macOS arm64 (Native GPU UI + DMG + AFK Signing)" \
+            "Windows x64 (Native GPU UI + Installer + Portable Zip)"; do
+            CONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg n "$REQ_JOB" '[.jobs[] | select(.name == $n) | .conclusion] | if length == 1 then .[0] else "" end')"
+            if [[ "${CONC}" != "success" ]]; then
+              echo "ERROR: run ${REUSE_RUN_ID} attempt ${RUN_ATTEMPT} job '${REQ_JOB}' conclusion is '${CONC}', expected 'success'" >&2
+              exit 1
+            fi
+          done
+          for REQ_STEP in \
+            "Import AFK Developer ID signing keychain" \
+            "Build and sign Zan.app" \
+            "Notarize Zan.app" \
+            "Staple Zan.app and build Zan.dmg" \
+            "Notarize Zan.dmg" \
+            "Staple and verify Zan.dmg"; do
+            SCONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg s "$REQ_STEP" '[.jobs[] | select(.name == "macOS arm64 (Native GPU UI + DMG + AFK Signing)") | .steps[] | select(.name == $s) | .conclusion] | if length == 1 then .[0] else "" end')"
+            if [[ "${SCONC}" != "success" ]]; then
+              echo "ERROR: run ${REUSE_RUN_ID} macOS signing step '${REQ_STEP}' conclusion is '${SCONC}', refusing unsigned/skipped build" >&2
+              exit 1
+            fi
+          done
+          printf '%s' "$JOBS_JSON" > "${RUNNER_TEMP}/reused-run-jobs.json"
+          node scripts/release/win-signing-gate.mjs reuse "${RUNNER_TEMP}/reused-run-jobs.json"
+
+          RUN_SHA="${RUN_SHA}" \
+          TARGET_SHA="${TARGET_SHA}" \
+          TAG="${TAG}" \
+          WORKFLOW_REF="${GITHUB_REF}" \
+          TRUSTED_MAIN_REF="refs/remotes/origin/main" \
+          REUSE_RUN_ID="${REUSE_RUN_ID}" \
+          MANIFEST_OUT="${RUNNER_TEMP}/reused-engine-manifest.json" \
+            bash .github/scripts/verify-reuse-run-sha.sh
+
+          # The reused artifacts carry the hosts RUN_SHA's manifest names: report their provenance against that commit.
+          node engine/scripts/engine-drift.mjs --fetch --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" --head "${RUN_SHA}"
+          git show "${RUN_SHA}:CHANGELOG.md" > "${RUNNER_TEMP}/reused-CHANGELOG.md"
+          node scripts/release/check-changelog-drift.mjs --fetch --strict-github \
+            --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" \
+            --head "${RUN_SHA}" \
+            --version "${VERSION}" \
+            --changelog "${RUNNER_TEMP}/reused-CHANGELOG.md"
+          git show "${RUN_SHA}:engine/VERSION" > "${RUNNER_TEMP}/reused-engine-VERSION"
+          node scripts/release/check-chromium-channel.mjs --strict-network \
+            --version-file "${RUNNER_TEMP}/reused-engine-VERSION" \
+            --manifest "${RUNNER_TEMP}/reused-engine-manifest.json"
+
+          echo "attempt=$RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Stage the exact artifacts verified on both desktops
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}
+          SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}
+        run: python3 .github/scripts/browser_desktops.py stage "$SOURCE_RUN" "$SOURCE_ATTEMPT"
+
+      - name: Verify release artifacts, version & SHA-256 sidecars
+        env:
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          verify_stage() {
+            local dir="$1"
+            local opt_tree="$2"
+            shift 2
+            local bins=("$@")
+            if [[ ! -d "$dir" ]]; then
+              echo "ERROR: missing artifact directory ${dir}" >&2
+              exit 1
+            fi
+            # Reject subdirectories or symlinks inside staged platform directory.
+            if find "$dir" -mindepth 1 \( -type d -o -type l \) | grep -q .; then
+              echo "ERROR: unexpected subdirectory or symlink in ${dir}" >&2
+              exit 1
+            fi
+            declare -A allowed=()
+            for f in "${bins[@]}"; do
+              allowed["$f"]=1
+              allowed["${f}.sha256"]=1
+              if [[ ! -f "${dir}/${f}" || ! -f "${dir}/${f}.sha256" ]]; then
+                echo "ERROR: missing required file or sidecar in ${dir}: ${f}" >&2
+                exit 1
+              fi
+              local line hex
+              line="$(cat "${dir}/${f}.sha256")"
+              hex="${line%%  *}"
+              if [[ ! "$hex" =~ ^[0-9a-f]{64}$ || "$line" != "${hex}  ${f}" ]]; then
+                echo "ERROR: invalid sidecar format in ${dir}/${f}.sha256: ${line}" >&2
+                exit 1
+              fi
+              (cd "$dir" && sha256sum -c "${f}.sha256")
+            done
+            if [[ -n "$opt_tree" && -f "${dir}/${opt_tree}" ]]; then
+              allowed["$opt_tree"]=1
+              local tree_hex
+              tree_hex="$(tr -d '\r\n' < "${dir}/${opt_tree}")"
+              if [[ ! "$tree_hex" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "ERROR: invalid tree-sha256 in ${dir}/${opt_tree}" >&2
+                exit 1
+              fi
+            fi
+            while IFS= read -r -d '' entry; do
+              local bn
+              bn="$(basename "$entry")"
+              if [[ -z "${allowed[$bn]:-}" ]]; then
+                echo "ERROR: unexpected file '${bn}' in ${dir} (version mismatch or extra artifact)" >&2
+                exit 1
+              fi
+            done < <(find "$dir" -maxdepth 1 -mindepth 1 -print0)
+          }
+
+          verify_stage "stage-mac" "Zan-${VER}-darwin-arm64.tree-sha256" \
+            "Zan-${VER}-darwin-arm64.dmg" \
+            "Zan-${VER}-darwin-arm64.tar.gz"
+          verify_stage "stage-win" "Zan-${VER}-win32-x64.tree-sha256" \
+            "Zan-Setup-${VER}-win32-x64.exe" \
+            "Zan-${VER}-win32-x64.zip"
+
+          rm -rf release-assets
+          mkdir -p release-assets
+          for src in stage-mac/* stage-win/*; do
+            bn="$(basename "$src")"
+            if [[ -e "release-assets/${bn}" ]]; then
+              echo "ERROR: duplicate artifact basename '${bn}'" >&2
+              exit 1
+            fi
+            cp "$src" "release-assets/${bn}"
+          done
+          (
+            cd release-assets
+            cat \
+              "Zan-${VER}-darwin-arm64.dmg.sha256" \
+              "Zan-${VER}-darwin-arm64.tar.gz.sha256" \
+              "Zan-Setup-${VER}-win32-x64.exe.sha256" \
+              "Zan-${VER}-win32-x64.zip.sha256" \
+              > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            ls -lh
+          )
+
+      # These may be packages an earlier run built (reuse_run_id): what they carry is read from inside them.
+      - name: Verify the packaged release config (crash upload URL, Google API key, OAuth client)
+        env:
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/release/version-metadata.mjs --check-archives \
+            "release-assets/Zan-${VER}-darwin-arm64.tar.gz" \
+            "release-assets/Zan-${VER}-win32-x64.zip"
+
+      - name: Size gate against the live release
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+          ALLOW_SIZE_GROWTH: ${{ inputs.allow_size_growth }}
+        run: |
+          set -euo pipefail
+          node scripts/release/size-gate.mjs --version "${VER}" --assets-dir release-assets --allow "${ALLOW_SIZE_GROWTH}"
+
+      # Before this run writes anything a release consists of (the tag, the GitHub Release, R2): a published version
+      # whose symbols never reached Sentry has crashes nobody can read, and the run's artifacts are the only copy of
+      # them. A failure here leaves nothing behind, so the same run can be dispatched again. (A run started by a
+      # pushed tag has its tag already; that is the pusher's doing, not this step's.)
+      - name: Upload debug symbols to Sentry
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}
+          SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for name in SENTRY_AUTH_TOKEN SENTRY_ORG SENTRY_PROJECT; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::${name} is not configured: a release's crashes could not be read without its symbols"
+              exit 1
+            fi
+          done
+          SYM_DIR="${RUNNER_TEMP}/zan-sentry-symbols"
+          rm -rf "${SYM_DIR}"
+          mkdir -p "${SYM_DIR}"
+          ARTIFACT_NAMES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/artifacts" --jq '.artifacts[] | select(.expired | not) | .name')"
+          for PLAT in darwin-arm64 win32-x64; do
+            ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"
+            if ! printf '%s\n' "${ARTIFACT_NAMES}" | grep -Fxq "${ART}"; then
+              # The Windows build makes no .pdb for Zan's own binaries yet, so its artifact does not exist.
+              if [[ "${PLAT}" == win32-x64 ]]; then
+                echo "::warning::no symbol artifact ${ART} in run ${SOURCE_RUN}: Zan's own Windows binaries have no symbols"
+                continue
+              fi
+              echo "::error::symbol artifact ${ART} is missing from run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT})"
+              exit 1
+            fi
+            mkdir -p "${SYM_DIR}/${PLAT}"
+            gh run download "${SOURCE_RUN}" --name "${ART}" --dir "${SYM_DIR}/${PLAT}"
+          done
+          SENTRY_CLI_VERSION="4.9.0"
+          SENTRY_CLI_BIN=""
+          if command -v sentry-cli >/dev/null 2>&1 && sentry-cli --version 2>/dev/null | grep -Fq "${SENTRY_CLI_VERSION}"; then
+            SENTRY_CLI_BIN="$(command -v sentry-cli)"
+          else
+            SENTRY_CLI_PREFIX="${RUNNER_TEMP}/sentry-cli-${SENTRY_CLI_VERSION}"
+            rm -rf "${SENTRY_CLI_PREFIX}"
+            mkdir -p "${SENTRY_CLI_PREFIX}"
+            npm install --prefix "${SENTRY_CLI_PREFIX}" --no-save "@sentry/cli@${SENTRY_CLI_VERSION}" >/dev/null
+            SENTRY_CLI_BIN="${SENTRY_CLI_PREFIX}/node_modules/.bin/sentry-cli"
+          fi
+          # Each platform's symbols must end up assembled on the server (upload-symbols.mjs), not merely be sent.
+          for PLAT in darwin-arm64 win32-x64; do
+            if [[ -d "${SYM_DIR}/${PLAT}" ]]; then
+              node scripts/release/upload-symbols.mjs --cli "${SENTRY_CLI_BIN}" --platform "${PLAT}" --dir "${SYM_DIR}/${PLAT}"
+            fi
+          done
+          "${SENTRY_CLI_BIN}" releases new "zan@${VER}"
+          "${SENTRY_CLI_BIN}" releases finalize "zan@${VER}"
+
+      - name: Ensure Git tag v<version>
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          verify_tag_commit() {
+            local tag_sha
+            tag_sha="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [[ "${tag_sha}" != "${ARTIFACT_SHA}" ]]; then
+              echo "ERROR: tag ${TAG} already points to ${tag_sha}, refusing to publish artifacts built from ${ARTIFACT_SHA}" >&2
+              exit 1
+            fi
+            echo "Verified tag ${TAG} -> ${tag_sha}"
+          }
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            verify_tag_commit
+          else
+            if TAG_CREATE_OUT="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${TAG}" \
+              -f "sha=${ARTIFACT_SHA}" 2>&1)"; then
+              echo "Created tag ${TAG} -> ${ARTIFACT_SHA}"
+            else
+              echo "Tag ${TAG} creation failed; checking remote ref in case creation raced..."
+              if git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"; then
+                echo "Tag ${TAG} already exists remotely (POST returned: ${TAG_CREATE_OUT}); verifying commit..."
+                verify_tag_commit
+              else
+                echo "ERROR: failed to create tag ${TAG} (${ARTIFACT_SHA}): ${TAG_CREATE_OUT}" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: Publish R2 release artifacts, .zdelta patches & signed latest.json
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # Optional R2 S3 key pair for objects over 300 MiB; when unset it is derived from the API token.
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+          ROLLOUT_PERCENT: ${{ inputs.rollout_percent || '100' }}
+        run: |
+          set -euo pipefail
+          MANIFEST_PATH="${RUNNER_TEMP}/release-engine-manifest.json"
+          git show "${ARTIFACT_SHA}:engine-manifest.json" > "${MANIFEST_PATH}"
+          node scripts/release/publish-r2-release.mjs \
+            --version "${VER}" \
+            --assets-dir release-assets \
+            --engine-manifest "${MANIFEST_PATH}" \
+            --rollout-percent "${ROLLOUT_PERCENT}" \
+            --summary-file "${RUNNER_TEMP}/r2-publish-summary.json"
+
+      # GITHUB_TOKEN cannot delete Actions repository variables (GitHub returns HTTP 403 even with actions: write).
+      # When secrets.ZAN_VARIABLES_TOKEN (fine-grained PAT with repository Variables: Read and write) is configured,
+      # serialize with release-cut.mjs via ZAN_RELEASE_CUT_LOCK and clear ZAN_RELEASE_PUBLISH_LOCK if and only if
+      # it still matches this published v<ver>@<sha>. Otherwise degrade safely with a warning and manual clear command
+      # instead of failing a completed release.
+      - name: Clear ZAN_RELEASE_PUBLISH_LOCK after publish
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          VARIABLES_TOKEN: ${{ secrets.ZAN_VARIABLES_TOKEN }}
+          CURRENT_LOCK_SNAPSHOT: ${{ vars.ZAN_RELEASE_PUBLISH_LOCK }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+          PUBLISHED_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          EXPECTED_LOCK="v${VER}@${PUBLISHED_SHA}"
+          TRIMMED_SNAPSHOT="${CURRENT_LOCK_SNAPSHOT#"${CURRENT_LOCK_SNAPSHOT%%[![:space:]]*}"}"
+          TRIMMED_SNAPSHOT="${TRIMMED_SNAPSHOT%"${TRIMMED_SNAPSHOT##*[![:space:]]}"}"
+          if [[ -z "${TRIMMED_SNAPSHOT}" ]]; then
+            echo "INFO: ZAN_RELEASE_PUBLISH_LOCK is not set; nothing to clear."
+            exit 0
+          fi
+          if [[ "${TRIMMED_SNAPSHOT}" != "${EXPECTED_LOCK}" ]]; then
+            echo "INFO: ZAN_RELEASE_PUBLISH_LOCK is '${TRIMMED_SNAPSHOT}' (expected '${EXPECTED_LOCK}'); preserving lock."
+            exit 0
+          fi
+          if [[ -z "${VARIABLES_TOKEN}" ]]; then
+            echo "::warning::ZAN_RELEASE_PUBLISH_LOCK matches ${EXPECTED_LOCK}, but secrets.ZAN_VARIABLES_TOKEN is not configured (GITHUB_TOKEN cannot write/delete Actions variables: HTTP 403). Clear manually: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            exit 0
+          fi
+          CUT_LOCK_VALUE="publish-clear:${VER}:${RUN_ID}:${RUN_ATTEMPT}"
+          CUT_LOCK_ACQUIRED=0
+          cleanup_cut_lock() {
+            if [[ "${CUT_LOCK_ACQUIRED}" -eq 1 ]]; then
+              if ! GH_TOKEN="${VARIABLES_TOKEN}" gh variable delete ZAN_RELEASE_CUT_LOCK -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+                echo "::warning::Failed to release ZAN_RELEASE_CUT_LOCK (${CUT_LOCK_VALUE}); delete manually if still present: gh variable delete ZAN_RELEASE_CUT_LOCK -R ${GITHUB_REPOSITORY}"
+              fi
+            fi
+          }
+          trap cleanup_cut_lock EXIT
+          CREATE_OUT=""
+          if ! CREATE_OUT="$(GH_TOKEN="${VARIABLES_TOKEN}" gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/variables" \
+            -f "name=ZAN_RELEASE_CUT_LOCK" \
+            -f "value=${CUT_LOCK_VALUE}" 2>&1)"; then
+            if printf '%s' "${CREATE_OUT}" | grep -Eiq '409|already exists'; then
+              echo "::warning::ZAN_RELEASE_CUT_LOCK is currently held by another release operation; preserving ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK}) and leaving ZAN_RELEASE_CUT_LOCK untouched. Clear manually once idle: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            else
+              echo "::warning::Failed to acquire ZAN_RELEASE_CUT_LOCK (${CREATE_OUT}); preserving ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK}). Clear manually: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            fi
+            exit 0
+          fi
+          CUT_LOCK_ACQUIRED=1
+          LIVE_LOCK=""
+          if ! LIVE_LOCK="$(GH_TOKEN="${VARIABLES_TOKEN}" gh variable get ZAN_RELEASE_PUBLISH_LOCK -R "${GITHUB_REPOSITORY}" 2>/dev/null)"; then
+            echo "::warning::Failed to re-read ZAN_RELEASE_PUBLISH_LOCK with ZAN_VARIABLES_TOKEN; clear manually if still set: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+            exit 0
+          fi
+          LIVE_LOCK="${LIVE_LOCK#"${LIVE_LOCK%%[![:space:]]*}"}"
+          LIVE_LOCK="${LIVE_LOCK%"${LIVE_LOCK##*[![:space:]]}"}"
+          if [[ "${LIVE_LOCK}" != "${EXPECTED_LOCK}" ]]; then
+            echo "INFO: ZAN_RELEASE_PUBLISH_LOCK changed to '${LIVE_LOCK}' (expected '${EXPECTED_LOCK}'); preserving lock."
+            exit 0
+          fi
+          if GH_TOKEN="${VARIABLES_TOKEN}" gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R "${GITHUB_REPOSITORY}"; then
+            echo "Cleared ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK})."
+          else
+            echo "::warning::Failed to delete ZAN_RELEASE_PUBLISH_LOCK (${EXPECTED_LOCK}) with ZAN_VARIABLES_TOKEN; clear manually: gh variable delete ZAN_RELEASE_PUBLISH_LOCK -R ${GITHUB_REPOSITORY}"
+          fi
+
+      - name: Trigger N-1 -> N dual-platform real upgrade drills
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+          SUMMARY_FILE: ${{ runner.temp }}/r2-publish-summary.json
+        run: |
+          set -euo pipefail
+          if [[ ! -f "${SUMMARY_FILE}" ]]; then
+            echo "INFO: publish summary ${SUMMARY_FILE} not found; skipping upgrade drill dispatch."
+            exit 0
+          fi
+          PREV_VER="$(jq -r '.previousVersion // ""' "${SUMMARY_FILE}")"
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ -z "${PREV_VER}" || "${PREV_VER}" == "${VER}" || ! "${PREV_VER}" =~ ${SEMVER_RE} || ! "${VER}" =~ ${SEMVER_RE} ]]; then
+            echo "INFO: skipping N-1 -> N upgrade drill dispatch (previousVersion='${PREV_VER}', version='${VER}')."
+            exit 0
+          fi
+          # A drill accepts the full package only where the publish summary says the PREV_VER delta was left out on
+          # purpose for the install the drill runs (deltaOutcomes in publish-r2-release.mjs). Where it could not be
+          # built, or the summary does not say, the drill still demands the delta.
+          drill_delta() {
+            jq -r --arg plat "$1" --arg prev "${PREV_VER}" \
+              '.deltaOutcomes[$plat][$prev]? | if type == "string" then . else "unknown" end' "${SUMMARY_FILE}" \
+              2>/dev/null || echo unknown
+          }
+          FAILED=0
+          MAC_ALLOW_FULL=false
+          WIN_ALLOW_FULL=false
+          for plat in darwin-arm64 win32-x64; do
+            outcome="$(drill_delta "${plat}")"
+            case "${outcome}" in
+              published) ;;
+              published-not-for-drill | too-large | layout-change)
+                echo "::warning::no ${plat} zdelta ${PREV_VER} -> ${VER} for the drill's install (${outcome}); its drill accepts the full package"
+                if [[ "${plat}" == darwin-arm64 ]]; then MAC_ALLOW_FULL=true; else WIN_ALLOW_FULL=true; fi
+                ;;
+              *)
+                echo "::error::${plat} zdelta ${PREV_VER} -> ${VER}: ${outcome}; its drill still demands the delta"
+                FAILED=1
+                ;;
+            esac
+          done
+          echo "Dispatching macOS real upgrade drill: ${PREV_VER} -> ${VER} ..."
+          if ! timeout 45 gh workflow run mac-real-upgrade-drill.yml \
+            --ref main \
+            -f base_version="${PREV_VER}" \
+            -f target_version="${VER}" \
+            -f feed_base_url="https://zan.bz/r" \
+            -f allow_full_fallback="${MAC_ALLOW_FULL}"; then
+            echo "::warning::failed to dispatch mac-real-upgrade-drill.yml (${PREV_VER} -> ${VER})"
+            FAILED=1
+          fi
+          echo "Dispatching Windows real upgrade drill: ${PREV_VER} -> ${VER} ..."
+          if ! timeout 45 gh workflow run win-adr010-upgrade-drill.yml \
+            --ref main \
+            -f base_version="${PREV_VER}" \
+            -f target_version="${VER}" \
+            -f feed_base_url="https://zan.bz/r" \
+            -f allow_full_fallback="${WIN_ALLOW_FULL}"; then
+            echo "::warning::failed to dispatch win-adr010-upgrade-drill.yml (${PREV_VER} -> ${VER})"
+            FAILED=1
+          fi
+          exit "${FAILED}"
+
+      # The site deploys once the feed names CHANGELOG.md's latest release (pages.yml's gate reads /r/latest.json), so
+      # the release's own preparation commit did not deploy it. Not continue-on-error: a deploy that could not be
+      # asked for shows as this run's failure. That is all this run knows: it does not wait for the Pages run, whose
+      # own failure (it fails when the feed stays behind expected_version) shows on that run, not here.
+      - name: Trigger website deploy
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: timeout 45 gh workflow run pages.yml --ref main -f expected_version="${VER}"

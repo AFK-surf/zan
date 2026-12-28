@@ -1,0 +1,468 @@
+///| Farview Desktop Shell 2.0 state, intent, four-layer overlay model,
+///| orthogonal PageLayout x PaneSurface model, Secondary Stage Peek<->Split handoff,
+///| active-pane routing, and Omnibox stale-response dropper contract.
+///|
+///| Pure UI contract: zero `host`, zero `film`, zero `stage`, zero `net`, zero `wire`,
+///| zero global singletons. Reuses `proto/*_ui.pion` reducers directly.
+
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+// ============================================================================
+// 1. Page Layout Model (Layer 2)
+// ============================================================================
+
+#derive(Eq)
+pub enum PageLayout {
+  Single
+  Split
+}
+
+///| Address bar security / mode indicator (strictly reactive).
+#derive(Eq)
+pub enum OmniboxSecurity {
+  SecureHttps
+  InsecureHttp
+  EditingSearch
+  InternalPage
+}
+
+///| Page layout state.
+pub struct PageLayoutState {
+  pub layout : PageLayout
+}
+
+pub fn PageLayoutState::default() -> PageLayoutState {
+  PageLayoutState::{
+    layout: PageLayout::Single,
+  }
+}
+
+// ============================================================================
+// 2. Overlay & Dock State Model
+// ============================================================================
+
+///| Layer 1: Docked chrome panels.
+pub struct DockState {
+  pub sidebar_open : Bool
+  pub sidebar_docking : Bool
+  pub sidebar_width : Double
+}
+
+pub fn DockState::default() -> DockState {
+  DockState::{
+    sidebar_open: true,
+    sidebar_docking: false,
+    sidebar_width: 0.0,
+  }
+}
+
+///| Layer 3: Exclusive transient overlay.
+#derive(Eq)
+pub enum ExclusiveKind {
+  None
+  OmniboxSuggest
+  MruSwitcher
+  TabSearch
+}
+
+///| Exclusive overlay state.
+pub struct ExclusiveState {
+  pub active : ExclusiveKind
+  pub tag : String
+}
+
+pub fn ExclusiveState::empty() -> ExclusiveState {
+  ExclusiveState::{
+    active: ExclusiveKind::None,
+    tag: "",
+  }
+}
+
+pub fn ExclusiveState::matches_tag(self : ExclusiveState, expected : String) -> Bool {
+  self.tag == "" || self.tag == expected
+}
+
+pub fn ExclusiveState::open(
+  self : ExclusiveState,
+  kind : ExclusiveKind,
+  tag~ : String = "",
+) -> ExclusiveState {
+  let _ = self
+  if kind is ExclusiveKind::None {
+    return ExclusiveState::empty()
+  }
+  ExclusiveState::{
+    active: kind,
+    tag,
+  }
+}
+
+// ============================================================================
+// 3. Reactive List Row Structs (`Eq` for keyed `View::each`)
+// ============================================================================
+
+pub struct ShellFavoriteItem {
+  pub id : String
+  pub title : String
+  pub url : String
+  pub monogram : String
+  pub accent_rgba : Int64
+  ///| The open tab is this favorite: its tile is raised like the selected tab row.
+  pub active : Bool
+  ///| Bound live tab ID (`""` when no tab is bound yet).
+  pub tab_id : String
+  pub loading : Bool
+  pub audible : Bool
+  pub muted : Bool
+  pub discarded : Bool
+}
+
+pub impl Eq for ShellFavoriteItem {
+  fn equal(self : ShellFavoriteItem, other : ShellFavoriteItem) -> Bool {
+    self.id == other.id &&
+    self.title == other.title &&
+    self.url == other.url &&
+    self.monogram == other.monogram &&
+    self.accent_rgba == other.accent_rgba &&
+    self.active == other.active &&
+    self.tab_id == other.tab_id &&
+    self.loading == other.loading &&
+    self.audible == other.audible &&
+    self.muted == other.muted &&
+    self.discarded == other.discarded
+  }
+}
+
+pub struct ShellTabItem {
+  pub id : String
+  pub title : String
+  pub url : String
+  pub folder_id : String
+  pub space_id : String
+  pub pinned : Bool
+  ///| A Favorites tile: drawn in the grid, never as a row in Pinned or Today.
+  pub favorite : Bool
+  pub active : Bool
+  pub playing_audio : Bool
+  pub muted : Bool
+  ///| The page is loading: the site tile turns into its breathing skeleton.
+  pub loading : Bool
+  ///| Non-empty identifier shared by tabs in the same Chromium Split View group.
+  pub split_id : String
+  ///| Its page is not loaded (a closed Pinned or Favorite tab keeps its entry): the row is drawn dimmed, and
+  ///| pressing it loads the page again.
+  pub unloaded : Bool
+  ///| Live Chromium tab discarded from memory (e.g. unloaded pinned tab): favicon dimmed at 0.55 opacity and title
+  ///| drawn in accessible dimmed ink while keeping controls and focus rings crisp.
+  pub discarded : Bool
+}
+
+pub impl Eq for ShellTabItem {
+  fn equal(self : ShellTabItem, other : ShellTabItem) -> Bool {
+    self.id == other.id &&
+    self.title == other.title &&
+    self.url == other.url &&
+    self.folder_id == other.folder_id &&
+    self.space_id == other.space_id &&
+    self.pinned == other.pinned &&
+    self.favorite == other.favorite &&
+    self.active == other.active &&
+    self.playing_audio == other.playing_audio &&
+    self.muted == other.muted &&
+    self.loading == other.loading &&
+    self.split_id == other.split_id &&
+    self.unloaded == other.unloaded &&
+    self.discarded == other.discarded
+  }
+}
+
+pub struct ShellFolderItem {
+  pub id : String
+  pub name : String
+  pub collapsed : Bool
+  pub parent_id : String
+}
+
+pub impl Eq for ShellFolderItem {
+  fn equal(self : ShellFolderItem, other : ShellFolderItem) -> Bool {
+    self.id == other.id && self.name == other.name && self.collapsed == other.collapsed && self.parent_id == other.parent_id
+  }
+}
+
+pub struct ShellSpaceItem {
+  pub id : String
+  pub name : String
+  pub accent_rgba : Int64
+  ///| The Space's theme; unset draws one point of `accent_rgba` (`shell_space_theme`).
+  pub theme : proto::SpaceTheme
+  ///| The Space's icon beside its name: "icon:<name>" (one of `SHELL_SPACE_ICONS`) or an emoji; "" for none.
+  pub icon : String
+  ///| Its Profile's name, as its tip says it; "" where it is not known.
+  pub profile : String
+  ///| The keys that go to it, as the host binds them (`⌃4`, `Ctrl+4`); "" where it has none.
+  pub shortcut : String
+}
+
+pub impl Eq for ShellSpaceItem {
+  fn equal(self : ShellSpaceItem, other : ShellSpaceItem) -> Bool {
+    self.id == other.id && self.name == other.name && self.accent_rgba == other.accent_rgba && self.theme.same(other.theme) &&
+    self.icon == other.icon && self.profile == other.profile && self.shortcut == other.shortcut
+  }
+}
+
+///| Keyed reactive row for Omnibox suggestions (`View::each`).
+pub struct ShellOmniboxRow {
+  pub key : String
+  pub idx : Int
+  pub section_header : String
+  pub title : String
+  pub subtitle : String
+  pub badge_label : String
+  pub icon_name : String
+  pub url : String
+  pub tab_id : String
+  ///| What the row is (an open tab, a command, a web search…): its trailing action and its leading tile go by
+  ///| this, never by `icon_name`.
+  pub kind : proto::OmniSuggestCategory
+  pub tab_divider_before : Bool
+}
+
+///| A stable code per suggestion kind (for row equality).
+fn omni_kind_code(k : proto::OmniSuggestCategory) -> Int {
+  match k {
+    proto::OmniSuggestCategory::Calc => 0
+    proto::OmniSuggestCategory::SiteSearch => 1
+    proto::OmniSuggestCategory::SwitchTab => 2
+    proto::OmniSuggestCategory::Bookmark => 3
+    proto::OmniSuggestCategory::History => 4
+    proto::OmniSuggestCategory::DirectUrl => 5
+    proto::OmniSuggestCategory::Search => 6
+    proto::OmniSuggestCategory::Action => 7
+    proto::OmniSuggestCategory::SearchSuggest => 8
+  }
+}
+
+pub impl Eq for ShellOmniboxRow {
+  fn equal(self : ShellOmniboxRow, other : ShellOmniboxRow) -> Bool {
+    self.key == other.key &&
+    self.idx == other.idx &&
+    self.section_header == other.section_header &&
+    self.title == other.title &&
+    self.subtitle == other.subtitle &&
+    self.badge_label == other.badge_label &&
+    self.icon_name == other.icon_name &&
+    self.url == other.url &&
+    self.tab_id == other.tab_id &&
+    omni_kind_code(self.kind) == omni_kind_code(other.kind) &&
+    self.tab_divider_before == other.tab_divider_before
+  }
+}
+
+///| A built-in command's glyph in the address panel's rows (`action:<id>`), the one its menu row or button carries:
+///| the one place that says it, for the address panel and the blank page alike; an unknown command, `⌘`.
+pub fn shell_omnibox_action_icon(url : String) -> String {
+  if url.starts_with("space:") {
+    return ICON_LAYERS
+  }
+  let id = if url.starts_with("action:") { url.slice(7, url.length()) } else { url }
+  match id {
+    "new_tab" => ICON_PLUS
+    "new_window" => ICON_TAB
+    "new_incognito_window" => ICON_EYE_OFF
+    "reload" | "check_for_updates" | "restart_to_update" => ICON_RELOAD
+    "toggle_sidebar" => ICON_SIDEBAR
+    "open_settings" | "open_chromium_settings" => ICON_SETTINGS
+    "open_extensions" | "boost_zap" => ICON_ZAP
+    "open_history" => ICON_CLOCK
+    "reopen_tab" => ICON_UNDO
+    "pin_tab" => ICON_PIN
+    "duplicate_tab" => ICON_COPY
+    "toggle_mute_audio" => ICON_VOLUME_MUTE
+    "toggle_split_view" => ICON_SPLIT
+    "swap_split_panes" => "chevrons-up-down"
+    "today_clear" => ICON_ARCHIVE
+    "favorite_tab" => ICON_STAR
+    "boost_edit" | "boost_toggle" | "manage_boosts" => ICON_DRAWER
+    "space_theme" => ICON_THEME
+    "save_page" => ICON_ARROW_DOWN
+    "import_arc" => ICON_DOWNLOAD
+    _ => ICON_COMMAND
+  }
+}
+
+pub fn build_omnibox_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellOmniboxRow] {
+  let out : Array[ShellOmniboxRow] = []
+  let mut i = 0
+  while i < items.length() {
+    let it = items[i]
+    let sec = match proto::omni_suggest_section_header(items, i) {
+      Some(s) => s
+      None => ""
+    }
+    let icon_name = match it.category {
+      proto::OmniSuggestCategory::SwitchTab => ICON_LAYERS
+      proto::OmniSuggestCategory::Bookmark => ICON_STAR_FILLED
+      proto::OmniSuggestCategory::History => ICON_CLOCK
+      proto::OmniSuggestCategory::Calc => ICON_ZAP
+      proto::OmniSuggestCategory::SiteSearch => ICON_SEARCH
+      proto::OmniSuggestCategory::DirectUrl => ICON_GLOBE
+      proto::OmniSuggestCategory::Search => ICON_SEARCH
+      proto::OmniSuggestCategory::SearchSuggest => ICON_SEARCH
+      proto::OmniSuggestCategory::Action => shell_omnibox_action_icon(it.url)
+    }
+    let key = if it.tab_id != "" { "tab:" + it.tab_id } else { "url:" + it.url + ":" + i.to_string() }
+    let tab_divider_before =
+      i > 0 &&
+      !(it.category is proto::OmniSuggestCategory::SwitchTab) &&
+      (items[i - 1].category is proto::OmniSuggestCategory::SwitchTab)
+    out.push(ShellOmniboxRow::{
+      key,
+      idx: i,
+      section_header: sec,
+      title: it.title,
+      subtitle: it.subtitle,
+      badge_label: it.badge_label,
+      icon_name,
+      url: it.url,
+      tab_id: it.tab_id,
+      kind: it.category,
+      tab_divider_before,
+    })
+    i += 1
+  }
+  out
+}
+
+///| Pure UI intent emitted from `ShellFrame` to its host/controller.
+pub enum ShellIntent {
+  GoBack
+  GoForward
+  Reload
+  StopLoading
+  OmniboxEdit(String)
+  OmniboxFocus
+  OmniboxBlur
+  OmniboxSubmit(String)
+  OmniboxMoveSelection(Int)
+  OmniboxSelectIndex(Int)
+  ///| The pointer moved onto suggestion `idx`: select it (never commit), so the one lit row is what Enter runs.
+  OmniboxHoverIndex(Int)
+  OmniboxEscape
+  ToggleSidebar
+  SelectFavorite(String)
+  SelectTab(String)
+  CloseTab(String)
+  ///| A tab dragged in the sidebar: (tab id, where it goes, the tab it lands before; "" is the end of that list).
+  ///| Where: `TAB_DROP_TODAY`, `TAB_DROP_PINNED`, `TAB_DROP_FAVORITES`, or `TAB_DROP_FOLDER` + the folder id. A
+  ///| Favorite held is "fav:" + its id, and what it lands before among the Favorites a Favorite's id (`favorites_drag`).
+  MoveTab(String, String, String)
+  ///| A tab dropped on the middle of a row not in a Split View: (tab id, the row's tab id, the side it takes: "left" or
+  ///| "right"). The two open side by side.
+  PairSplitTabs(String, String, String)
+  ///| A Split View half dropped on its partner: the pair trades sides (the half's tab id).
+  SwapSplitTab(String)
+  ///| A sidebar tab drag crossed or approached outside the sidebar bounds (host-driven native split drop target / tear-off):
+  ///| (tab id, phase: "start" | "move" | "drop" | "cancel", row handover geometry). Only emitted when `external_tab_drag` is enabled.
+  TabDragExternal(String, String, TabDragExtGeometry)
+  ///| How the Split View pane the host carries over the sidebar (`ShellPaneDrag`) was let go there: whether it leaves
+  ///| its Split View for where it was let go (the `MoveTab` that does it follows), or goes back to its place.
+  PaneDragDropped(Bool)
+  ///| The sidebar's rows are covered (the Library, Create a Space): the pane stays the host's to carry.
+  PaneDragRefused
+  NewTab
+  ///| The Today divider's Clear: every Today tab but the one shown closes at once, one Undo brings them back.
+  ClearToday
+  ///| The speaker on a tab row pressed: that tab's sound muted, or let play again.
+  ToggleTabMute(String)
+  ToggleFolder(String)
+  SelectSpace(String)
+}
+
+///| Classifies URL security/edit state reactively.
+pub fn classify_omnibox_security(url : String, editing : Bool) -> OmniboxSecurity {
+  if editing {
+    return OmniboxSecurity::EditingSearch
+  }
+  let u = url.trim()
+  if u.starts_with("https://") {
+    OmniboxSecurity::SecureHttps
+  } else if u.starts_with("http://") {
+    OmniboxSecurity::InsecureHttp
+  } else {
+    OmniboxSecurity::InternalPage
+  }
+}
+
+///| A Split View pane the host drags, as it is over the sidebar: its tab, where the pointer is (the sidebar's window
+///| terms), and what became of it: "move" (over it), "leave" (out over the page again, or called off), "drop" (let go).
+#derive(Eq)
+pub struct ShellPaneDrag {
+  pub id : String
+  pub phase : String
+  pub x : Double
+  pub y : Double
+  ///| Which telling this is: two the same are still two (a new drag may come in just where the last one ended).
+  pub seq : Int
+}
+
+///| Sidebar row geometry passed along `TabDragExternal` so `ZanDragCardWidget` opens at the exact
+///| screen rect of the sidebar ghost (0pt jump) and morphs smoothly from Row -> Upright / Sideways.
+#derive(Eq)
+pub struct TabDragExtGeometry {
+  pub row_w : Double
+  pub row_h : Double
+  pub grab_x : Double
+  pub grab_y : Double
+  pub active : Bool
+  pub half : Bool
+  pub discarded : Bool
+  pub row_bg : Int64
+}
+
+pub fn TabDragExtGeometry::none() -> TabDragExtGeometry {
+  TabDragExtGeometry::{
+    row_w: 0.0,
+    row_h: 0.0,
+    grab_x: 0.0,
+    grab_y: 0.0,
+    active: false,
+    half: false,
+    discarded: false,
+    row_bg: 0L,
+  }
+}
+
+///| Read-only reactive view model consumed by `ShellFrame`.
+///| Zero global singletons: every instance owns its own signals.
+pub struct ShellModel {
+  pub url : () -> String
+  pub title : () -> String
+  pub active_url : () -> String
+  pub loading : () -> Bool
+  pub can_back : () -> Bool
+  pub can_forward : () -> Bool
+  pub omnibox_security : () -> OmniboxSecurity
+  pub omnibox_editing : () -> Bool
+  pub dark : () -> Bool
+  pub dock : () -> DockState
+  pub page : () -> PageLayoutState
+  pub exclusive : () -> ExclusiveState
+  pub omnibox_field : ui::Field
+  pub omnibox_suggest : () -> proto::OmniSuggestState
+  pub favorites : () -> Array[ShellFavoriteItem]
+  pub folders : () -> Array[ShellFolderItem]
+  pub folder_by_id : (String) -> Option[ShellFolderItem]
+  pub tabs : () -> Array[ShellTabItem]
+  pub active_tab_id : () -> String
+  pub pinned_tabs : () -> Array[ShellTabItem]
+  pub folder_tabs : (String) -> Array[ShellTabItem]
+  pub today_tab_ids : () -> Array[String]
+  pub tab_by_id : (String) -> Option[ShellTabItem]
+  pub spaces : () -> Array[ShellSpaceItem]
+  pub active_space_id : () -> String
+  pub favicon_scope : () -> String
+  pub window_translucent : () -> Bool
+}

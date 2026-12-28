@@ -1,0 +1,1342 @@
+///| End-to-end regression tests for `mobile_worker` + `zan_mobile_app` persistence & Drive sync runtime:
+///| 1. No-email ephemeral session isolation (never falls back to client_id, never touches disk pins).
+///| 2. Multi-account per-(account_key, device_id) disk isolation + true pre-write cloud cancellation on sign_out.
+///| 3. Cold-start late load + startup_ops replay + incognito zero interference + lazy BrowserSlot attach.
+///| 4. Pending-pins restore merge (never clobbers new pins) + unpin persist + AuthExpired disk preservation + error isolation.
+///| 5. Dual-platform OAuth (iOS WebAuth + Android Play Services) + bucketed history sync + ExchangeToken rollback + on_url persist.
+
+import "fs"
+import "json"
+import "mobile_core"
+import "os"
+import "rand"
+import "seep_webdav"
+import "signals"
+import "ui"
+import "zan_mobile_app"
+import "zan_sync_core"
+
+fn must_ok[T](r : Result[T, String]) -> T { match r { Ok(v) => v; Err(e) => panic("unexpected Err: " + e) } }
+
+fn make_tmp_dir(w : World, tag : String) -> String {
+  let suf = match rand::random_hex(w, 6) { Ok(h) => h; Err(_) => os::pid(w).to_string() }
+  let mut base = "/tmp"
+  for pair in os::environ(w) { if pair.0 == "TMPDIR" && pair.1 != "" { base = pair.1; break } }
+  let dir = path_join(base, "zan-mob-worker-" + tag + "-" + suf)
+  let _ = ensure_dir_all(w, dir)
+  dir
+}
+
+fn cleanup_tmp_dir(w : World, dir : String) -> Unit {
+  if fs::read_dir(w, dir) is Ok(entries) {
+    for e in entries { let _ = fs::remove_file(w, path_join(dir, e.name)) }
+  }
+  let _ = fs::remove_dir(w, dir)
+}
+
+fn file_exists(w : World, path : String) -> Bool { fs::stat(w, path).is_ok() }
+
+fn pump_persist_once(w : World, data_dir : String, pctx : ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) -> Bool {
+  match pctx.recv() {
+    Some(cmd) => { handle_persist_cmd(w, data_dir, cmd, fn(ev) { pctx.emit(ev) }); true }
+    None => false
+  }
+}
+
+fn drain_closed_persist(w : World, data_dir : String, pctx : ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) -> Int {
+  let mut n = 0
+  while pctx.recv() is Some(cmd) {
+    n += 1
+    handle_persist_cmd(w, data_dir, cmd, fn(ev) { pctx.emit(ev) })
+  }
+  n
+}
+
+fn drain_persist_until_fence(
+  w : World,
+  data_dir : String,
+  pw : ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv],
+  pctx : ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv],
+) -> Int {
+  debug_assert(pw.send(zan_mobile_app::PersistCmd::LoadState(-999)), "fence send")
+  let mut n = 0
+  while pctx.recv() is Some(cmd) {
+    if cmd is zan_mobile_app::PersistCmd::LoadState(-999) { break }
+    n += 1
+    handle_persist_cmd(w, data_dir, cmd, fn(ev) { pctx.emit(ev) })
+  }
+  n
+}
+
+fn pump_sync_once(
+  sctx : ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
+  epoch_atom : AtomicInt,
+  http_exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
+  blocked_epoch~ : AtomicInt = AtomicInt::new(-1),
+) -> Bool {
+  match sctx.recv() {
+    Some(cmd) => { handle_sync_cmd(cmd, epoch_atom, http_exec, fn(ev) { sctx.emit(ev) }, blocked_epoch=blocked_epoch); true }
+    None => false
+  }
+}
+
+struct FakeEntry {
+  mut file_id : String
+  path : String
+  mut body : String
+}
+
+struct MockServer {
+  entries : Map[String, FakeEntry]
+  mut next_fid : Int
+  mut http_calls : Int
+  mut get_count : Int
+  mut post_count : Int
+  mut patch_count : Int
+  mut token_post_count : Int
+  mut token_response : String
+  mut force_drive_status : Int
+  mut on_list_hook : Option[() -> Unit]
+}
+
+fn MockServer::new() -> MockServer {
+  MockServer::{
+    entries: Map::new(), next_fid: 1, http_calls: 0, get_count: 0, post_count: 0, patch_count: 0, token_post_count: 0,
+    token_response: "{\"access_token\":\"tok-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+    force_drive_status: 0, on_list_hook: None,
+  }
+}
+
+fn MockServer::seed(self : MockServer, path : String, body : String) -> String {
+  let fid = "fid-" + self.next_fid.to_string()
+  self.next_fid += 1
+  self.entries.set(path, FakeEntry::{ file_id: fid, path, body })
+  fid
+}
+
+fn MockServer::find_by_id(self : MockServer, fid : String) -> Option[FakeEntry] {
+  for p in self.entries.keys() {
+    if self.entries.get(p) is Some(e) && e.file_id == fid { return Some(e) }
+  }
+  None
+}
+
+fn MockServer::handle(self : MockServer, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String] {
+  self.http_calls += 1
+  if spec.method == "POST" && spec.url.contains("/token") {
+    self.token_post_count += 1
+    return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: self.token_response.to_bytes() })
+  }
+  if self.force_drive_status > 0 {
+    return Ok(seep_webdav::HttpResponseView::{ status: self.force_drive_status, headers: [], body: "{\"error\":\"forced\"}".to_bytes() })
+  }
+  if spec.method == "GET" && spec.url.contains("/files?") {
+    self.get_count += 1
+    if self.on_list_hook is Some(hook) { self.on_list_hook = None; hook() }
+    let files : Array[json::JsonValue] = []
+    for p in self.entries.keys() {
+      if self.entries.get(p) is Some(e) {
+        files.push(json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr(e.file_id)),
+          json::field("name", json::JsonValue::JStr(e.path)),
+          json::field("size", json::JsonValue::JStr(e.body.to_bytes().length().to_string())),
+          json::field("version", json::JsonValue::JStr("1")),
+        ]))
+      }
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: json::stringify(json::JsonValue::JObj([json::field("files", json::JsonValue::JArr(files))])).to_bytes() })
+  }
+  if spec.method == "GET" && spec.url.contains("alt=media") {
+    self.get_count += 1
+    let idx = spec.url.index_of("/files/")
+    let rest = spec.url.slice(idx + 7, spec.url.length())
+    let q = rest.index_of("?")
+    let fid = if q >= 0 { rest.slice(0, q) } else { rest }
+    let entry = match self.find_by_id(fid) {
+      Some(e) => e
+      None => return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
+    }
+    let full = entry.body.to_bytes()
+    let mut start = 0
+    let mut has_range = false
+    for h in spec.headers {
+      if zan_sync_core::ascii_lower(h.name) == "range" && h.value.starts_with("bytes=") {
+        has_range = true
+        let tail = h.value.slice(6, h.value.length())
+        let dash = tail.index_of("-")
+        if dash > 0 { if tail.slice(0, dash).to_int() is Some(v) { start = v } }
+      }
+    }
+    if has_range && start >= full.length() {
+      return Ok(seep_webdav::HttpResponseView::{ status: 416, headers: [], body: Bytes::new(0) })
+    }
+    let slice = Bytes::new(full.length() - start)
+    for i in start..<full.length() { slice[i - start] = full[i] }
+    if has_range {
+      let cr = "bytes " + start.to_string() + "-" + (full.length() - 1).to_string() + "/" + full.length().to_string()
+      return Ok(seep_webdav::HttpResponseView::{ status: 206, headers: [seep_webdav::HttpHeader::new("Content-Range", cr)], body: slice })
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [seep_webdav::HttpHeader::new("Content-Length", slice.length().to_string())], body: slice })
+  }
+  if spec.method == "POST" && spec.url.contains("uploadType=multipart") {
+    self.post_count += 1
+    let raw = spec.body.to_string()
+    let n_idx = raw.index_of("\"name\":\"")
+    let after_n = raw.slice(n_idx + 8, raw.length())
+    let path = after_n.slice(0, after_n.index_of("\""))
+    let marker = "application/octet-stream\r\n\r\n"
+    let b_idx = raw.index_of(marker)
+    let after_b = raw.slice(b_idx + marker.length(), raw.length())
+    let payload = after_b.slice(0, after_b.index_of("\r\n--"))
+    let fid = self.seed(path, payload)
+    return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: json::stringify(json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(fid))])).to_bytes() })
+  }
+  if spec.method == "PATCH" && spec.url.contains("/files/") {
+    self.patch_count += 1
+    let idx = spec.url.index_of("/files/")
+    let rest = spec.url.slice(idx + 7, spec.url.length())
+    let q = rest.index_of("?")
+    let fid = if q >= 0 { rest.slice(0, q) } else { rest }
+    if self.find_by_id(fid) is Some(e) {
+      e.body = spec.body.to_string()
+      return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: json::stringify(json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(fid))])).to_bytes() })
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
+  }
+  Err("unexpected request: " + spec.method + " " + spec.url)
+}
+
+fn ios_cfg() -> mobile_core::MobileAuthConfig {
+  let cid = "123456-iosclient.apps.googleusercontent.com"
+  let rev = must_ok(mobile_core::derive_ios_reversed_scheme(cid))
+  mobile_core::MobileAuthConfig::{
+    ..mobile_core::MobileAuthConfig::ios(cid, rev),
+    token_url: "http://127.0.0.1:9/token",
+  }
+}
+
+fn test_entropy() -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 { b[i] = (i + 17).to_byte() }
+  b
+}
+
+test "1. no-email iOS ephemeral sessions never share client_id key, advance epoch, clear store, and never touch disk pins" (w : World) {
+  let dir = make_tmp_dir(w, "ephem")
+  let now = signals::ref_new(1000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-1", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  // Seed a real user's disk pin file to prove ephemeral sessions never touch it.
+  let real_key = zan_mobile_app::pending_pins_file_key("real@example.com", "ios-dev-1")
+  let real_path = must_ok(pending_pins_path(dir, real_key))
+  let _ = must_ok(atomic_write_text(w, real_path, "{\"sentinel\":true}"))
+
+  let pctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, state)
+    pctx_ref.v = Some(pc)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("missing sctx") }
+  let srv = MockServer::new()
+
+  // Session 1: iOS OAuth token response with NO account_email.
+  let (rid1, _) = must_ok(ctrl.begin_ios_sign_in("st-1", test_entropy(), now.v, allow_headless=true))
+  let redir = ctrl.oauth.config.redirect_uri + "?code=c1&state=st-1"
+  let _ = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid1), callback_url: redir, host_error: "", play_result: None }, now.v)
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "exchange 1 pumped")
+  t.frame()
+  let ep1 = ctrl.session_epoch()
+  debug_assert(ctrl.is_signed_in() && ctrl.persistent_account_key() is None && ctrl.pins_file_key() is None, "ephemeral session 1 has no persistent key")
+  let _ = must_ok(state.pin_url_to_space("https://zan.bz/ephem-1", "E1", "sp-1"))
+  debug_assert(ctrl.store.pending_pin_count() == 1, "in-memory pin works in ephemeral session")
+
+  // Session 2: second no-email iOS auth with SAME client_id must advance epoch and clear session 1's store.
+  srv.token_response = "{\"access_token\":\"tok-2\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+  let (rid2, _) = must_ok(ctrl.begin_ios_sign_in("st-2", test_entropy(), now.v + 100L, allow_headless=true))
+  let redir2 = ctrl.oauth.config.redirect_uri + "?code=c2&state=st-2"
+  let _ = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid2), callback_url: redir2, host_error: "", play_result: None }, now.v + 100L)
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "exchange 2 pumped")
+  t.frame()
+  debug_assert(ctrl.session_epoch() > ep1, "second auth unconditionally advanced epoch")
+  debug_assert(ctrl.persistent_account_key() is None && ctrl.store.pending_pin_count() == 0, "ephemeral switch cleared prior store")
+
+  state.sign_out_sync()
+  t.frame()
+  let pctx = match pctx_ref.v { Some(x) => x; None => panic("missing pctx") }
+  t.dispose()
+  debug_assert(drain_closed_persist(w, dir, pctx) == 0, "ephemeral session enqueued 0 persist commands")
+  debug_assert(file_exists(w, real_path), "ephemeral sign-out never deletes other account disk pins")
+  // Verify no extra pending_pins_*.json files were created in dir.
+  let mut pin_files = 0
+  if fs::read_dir(w, dir) is Ok(entries) {
+    for e in entries { if e.name.starts_with("pending_pins_") { pin_files += 1 } }
+  }
+  debug_assert(pin_files == 1, "ephemeral sessions created 0 pending_pins files on disk")
+  cleanup_tmp_dir(w, dir)
+}
+
+test "2. multi-account disk isolation and true pre-write cloud cancellation on sign_out_sync" (w : World) {
+  let dir = make_tmp_dir(w, "iso-cancel")
+  let now = signals::ref_new(2000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-2", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let pctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, state)
+    pctx_ref.v = Some(pc)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let pctx = match pctx_ref.v { Some(x) => x; None => panic("missing pctx") }
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("missing sctx") }
+
+  let alice_key = zan_mobile_app::pending_pins_file_key("alice@example.com", "ios-dev-2")
+  let bob_key = zan_mobile_app::pending_pins_file_key("bob@example.com", "ios-dev-2")
+  debug_assert(alice_key != bob_key, "distinct accounts produce distinct file keys")
+  let alice_path = must_ok(pending_pins_path(dir, alice_key))
+  let bob_path = must_ok(pending_pins_path(dir, bob_key))
+
+  // Alice signs in, loads empty pins -> Ready, adds Pin A -> persisted to Alice's file.
+  let _ = ctrl.activate_session("tok-alice", Some("Alice@Example.com"))
+  debug_assert(state.request_pending_pins_load(), "alice load requested")
+  debug_assert(pump_persist_once(w, dir, pctx), "alice load pumped")
+  t.frame()
+  let _ = must_ok(state.pin_url_to_space("https://zan.bz/alice-pin", "Alice Pin", "sp-work"))
+  debug_assert(pump_persist_once(w, dir, pctx), "alice save pumped")
+  t.frame()
+  debug_assert(file_exists(w, alice_path), "alice pin file persisted")
+
+  // Bob signs in on same device: cannot read Alice's pin; Bob saves & clears without affecting Alice.
+  let _ = ctrl.activate_session("tok-bob", Some("bob@example.com"))
+  debug_assert(state.request_pending_pins_load(), "bob load requested")
+  debug_assert(pump_persist_once(w, dir, pctx), "bob load pumped")
+  t.frame()
+  debug_assert(ctrl.store.pending_pin_count() == 0, "bob sees 0 of alice's pins")
+  let _ = must_ok(state.pin_url_to_space("https://zan.bz/bob-pin", "Bob Pin", "sp-work"))
+  debug_assert(pump_persist_once(w, dir, pctx), "bob save pumped")
+  t.frame()
+  debug_assert(file_exists(w, bob_path), "bob pin file created")
+  state.sign_out_sync()
+  debug_assert(pump_persist_once(w, dir, pctx), "bob clear pumped")
+  t.frame()
+  debug_assert(!file_exists(w, bob_path) && file_exists(w, alice_path), "bob sign_out deleted only bob's file")
+
+  // Alice returns, recovers her pin, enqueues sync A, then immediately calls sign_out_sync().
+  let _ = ctrl.activate_session("tok-alice-2", Some("alice@example.com"))
+  debug_assert(state.request_pending_pins_load(), "alice reload requested")
+  debug_assert(pump_persist_once(w, dir, pctx), "alice reload pumped")
+  t.frame()
+  debug_assert(ctrl.store.pending_pin_count() == 1, "alice recovered her pin from disk")
+
+  let srv = MockServer::new()
+  debug_assert(state.request_sync(), "sync A enqueued")
+  state.sign_out_sync()
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "queued sync A consumed after sign_out")
+  debug_assert(srv.get_count == 0 && srv.post_count == 0 && srv.patch_count == 0, "queued sync A aborted with 0 GET/POST/PATCH")
+  debug_assert(pump_persist_once(w, dir, pctx), "alice clear pumped")
+  t.frame()
+  debug_assert(!file_exists(w, alice_path), "sign_out_sync deleted alice's disk pin file")
+
+  // Mid-flight cancellation: sign_out_sync called during Drive GET /files -> 0 POST / 0 PATCH!
+  let _ = ctrl.activate_session("tok-alice-3", Some("alice@example.com"))
+  debug_assert(state.request_pending_pins_load(), "alice load 3")
+  debug_assert(pump_persist_once(w, dir, pctx), "alice load 3 pumped")
+  t.frame()
+  let _ = must_ok(state.pin_url_to_space("https://zan.bz/midflight", "Mid", "sp-work"))
+  debug_assert(pump_persist_once(w, dir, pctx), "midflight pin saved")
+  t.frame()
+  srv.on_list_hook = Some(fn() { state.sign_out_sync() })
+  debug_assert(state.request_sync(), "sync B enqueued")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "sync B pumped")
+  debug_assert(srv.get_count == 1 && srv.post_count == 0 && srv.patch_count == 0, "mid-flight sign_out aborted before any POST/PATCH")
+  debug_assert(pump_persist_once(w, dir, pctx), "midflight clear pumped")
+  t.frame()
+  debug_assert(!file_exists(w, alice_path), "mid-flight sign_out deleted alice's disk pin file")
+
+  t.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "3. cold-start late load replays startup_ops, preserves incognito, honors OpenTo::Spaces honestly, and lazily attaches BrowserSlot" (w : World) {
+  let dir = make_tmp_dir(w, "cold-late")
+  let now = signals::ref_new(3000L)
+
+  // Generation 1: save normal tab A + OpenTo::Spaces, then dispose() (must preserve disk files).
+  let s1 = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let p1_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let t1 = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s1, dark=fn() { false })
+    let (pc, _) = attach_worker_pairs(root, s1)
+    p1_ref.v = Some(pc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t1.frame()
+  let p1 = match p1_ref.v { Some(x) => x; None => panic("missing p1") }
+  let tab_a = s1.open_url("https://example.com/a", title="Tab A")
+  debug_assert(pump_persist_once(w, dir, p1), "save A")
+  s1.update_settings(mobile_core::MobileSettings::{ ..s1.manager.v.settings, open_to: mobile_core::OpenTo::Spaces })
+  debug_assert(pump_persist_once(w, dir, p1), "save settings")
+  t1.frame()
+  t1.dispose()
+  debug_assert(file_exists(w, mobile_state_path(dir)), "dispose() preserves mobile_state.json")
+
+  // Generation 2: request_persisted_load(), then open incognito I and normal B BEFORE LoadedState arrives!
+  let s2 = zan_mobile_app::MobileAppState::new(clock=fn() { now.v + 500L })
+  let p2_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let t2 = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s2, dark=fn() { false })
+    let (pc, _) = attach_worker_pairs(root, s2)
+    p2_ref.v = Some(pc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t2.frame()
+  let p2 = match p2_ref.v { Some(x) => x; None => panic("missing p2") }
+
+  debug_assert(s2.request_persisted_load(), "load requested")
+  debug_assert(s2.state_load_phase() is zan_mobile_app::StateLoadPhase::Loading(_), "in Loading phase")
+  let incog_i = s2.open_url("https://private.example.com/secret-i", title="Secret I", incognito=true)
+  let _ = s2.open_url("https://example.com/b", title="Tab B", incognito=false)
+  t2.frame()
+
+  // Disk must STILL have only Tab A (no premature overwrite during Loading!).
+  let mid_raw = match must_ok(read_optional_text(w, mobile_state_path(dir))) { Some(s) => s; None => panic("missing state file") }
+  debug_assert(mid_raw.contains("https://example.com/a") && !mid_raw.contains("https://example.com/b") && !mid_raw.contains("secret-i"), "disk untouched during Loading")
+
+  // Now deliver late LoadedState(1)!
+  debug_assert(pump_persist_once(w, dir, p2), "pump LoadState")
+  t2.frame()
+  debug_assert(s2.state_load_phase() == zan_mobile_app::StateLoadPhase::Ready, "transitioned to Ready")
+  debug_assert(s2.manager.v.tabs.length() == 2, "merged normal tabs A + B retained")
+  debug_assert(s2.manager.v.tabs[0].id == tab_a.id && s2.manager.v.tabs[0].url == "https://example.com/a", "Tab A restored")
+  let tab_b_id = s2.manager.v.tabs[1].id
+  debug_assert(s2.manager.v.tabs[1].url == "https://example.com/b", "Tab B replayed")
+  debug_assert(s2.manager.v.incognito_tabs.length() == 1 && s2.manager.v.incognito_tabs[0].id == incog_i.id, "Incognito I preserved untouched")
+  debug_assert(s2.browser_for(incog_i.id) is Some(_), "Incognito I live BrowserSlot preserved")
+  debug_assert(s2.manager.v.settings.open_to == mobile_core::OpenTo::Spaces, "OpenTo::Spaces restored")
+  debug_assert(s2.shell_tab.get() == 0, "OpenTo::Spaces must NOT falsely map to Tabs shell_tab=1")
+  debug_assert(s2.active_tab_id() == Some(tab_b_id) && s2.browser_for(tab_b_id) is Some(_), "active Tab B has BrowserSlot")
+
+  // Drain merged SaveState to disk -> verify A + B present and zero incognito leak!
+  debug_assert(pump_persist_once(w, dir, p2), "pump merged SaveState")
+  t2.frame()
+  let merged_raw = match must_ok(read_optional_text(w, mobile_state_path(dir))) { Some(s) => s; None => panic("missing merged state") }
+  debug_assert(merged_raw.contains("https://example.com/a") && merged_raw.contains("https://example.com/b"), "merged disk snapshot has A + B")
+  debug_assert(!merged_raw.contains("secret-i") && !merged_raw.contains("private.example.com"), "disk snapshot has zero incognito data")
+
+  // Archiving Tab B auto-selects restored Tab A and lazily attaches a BrowserSlot for A!
+  debug_assert(s2.browser_for(tab_a.id) is None, "Tab A initially lazy before selection")
+  debug_assert(s2.archive_tab(tab_b_id), "archive Tab B")
+  t2.frame()
+  debug_assert(s2.active_tab_id() == Some(tab_a.id), "auto-selected Tab A")
+  debug_assert(s2.browser_for(tab_a.id) is Some(_), "Tab A lazily attached BrowserSlot on auto-select")
+
+  t2.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "4. pending pins merge during load, unpin persists, AuthExpired preserves disk pins, and error channels stay isolated" (w : World) {
+  let dir = make_tmp_dir(w, "pin-merge-401")
+  let now = signals::ref_new(4000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-4", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  // Pre-seed disk with Alice's Pin A.
+  let seed_store = mobile_core::MobileSyncStore::signed_out(device_id="ios-dev-4")
+  let pin_a_id = must_ok(seed_store.pin_url_to_space("https://zan.bz/disk-a", "Disk A", "sp-work", 3500L))
+  let alice_key = zan_mobile_app::pending_pins_file_key("alice@example.com", "ios-dev-4")
+  let alice_path = must_ok(pending_pins_path(dir, alice_key))
+  let _ = must_ok(atomic_write_text(w, alice_path, seed_store.encode_pending_pins_envelope("alice@example.com")))
+
+  let pctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, state)
+    pctx_ref.v = Some(pc)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let pctx = match pctx_ref.v { Some(x) => x; None => panic("missing pctx") }
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("missing sctx") }
+
+  // Before login, disk pin file is untouched.
+  debug_assert(file_exists(w, alice_path), "pre-login disk pins preserved")
+
+  // Alice logs in -> LoadPendingPins queued; BEFORE it returns, user adds Pin B in memory!
+  let _ = ctrl.activate_session("tok-alice", Some("alice@example.com"))
+  debug_assert(state.request_pending_pins_load(), "pins load requested")
+  let pin_b_id = must_ok(state.pin_url_to_space("https://zan.bz/mem-b", "Mem B", "sp-work"))
+  debug_assert(ctrl.store.pending_pin_count() == 1, "Pin B buffered in memory during Loading")
+
+  // Now deliver LoadedPendingPins -> MUST merge Pin A + Pin B without clobbering Pin B!
+  debug_assert(pump_persist_once(w, dir, pctx), "pump LoadPendingPins")
+  t.frame()
+  debug_assert(ctrl.store.pending_pin_count() == 2, "merged Pin A + Pin B both present")
+  debug_assert(pump_persist_once(w, dir, pctx), "pump Loading MergePendingPins")
+  debug_assert(pump_persist_once(w, dir, pctx), "pump Ready SavePendingPins")
+  t.frame()
+
+  // unpin_synced_pin records tombstone and persists immediately.
+  let _ = must_ok(state.unpin_synced_pin(pin_b_id))
+  debug_assert(pump_persist_once(w, dir, pctx), "pump unpin SavePendingPins")
+  t.frame()
+  let on_disk = match must_ok(read_optional_text(w, alice_path)) { Some(s) => s; None => panic("missing alice pins") }
+  debug_assert(on_disk.contains(pin_a_id) && on_disk.contains("\"deleted_at_ms\""), "unpin tombstone persisted alongside Pin A")
+
+  // 401 AuthExpired must pause reauth, clear token, reset oauth phase, and KEEP disk pending pins intact!
+  let srv = MockServer::new()
+  srv.force_drive_status = 401
+  debug_assert(state.request_sync(), "sync requested")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "401 pumped")
+  t.frame()
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::PausedReauth, "UI state is PausedReauth")
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::PausedReauth, "oauth phase reset to PausedReauth")
+  debug_assert(!ctrl.is_signed_in() && ctrl.persistent_account_key() == Some("alice@example.com"), "account key preserved on AuthExpired")
+  debug_assert(file_exists(w, alice_path), "AuthExpired MUST preserve disk pending_pins file")
+
+  // Separate error channels & epoch isolation: SavedPins(Ok) must NOT mask an active state persist error.
+  state.handle_persist_event(zan_mobile_app::PersistEv::SavedState(Err("disk full state")))
+  state.handle_persist_event(zan_mobile_app::PersistEv::SavedPins(state.ctrl_gen(), ctrl.session_epoch(), Ok(())))
+  debug_assert(state.state_persist_error() == "disk full state" && state.last_persist_error() == "disk full state", "SavedPins(Ok) must not clear state persist error")
+  // Stale epoch SavedPins(Err) must be ignored.
+  state.handle_persist_event(zan_mobile_app::PersistEv::SavedPins(state.ctrl_gen(), ctrl.session_epoch() - 1, Err("stale pin err")))
+  debug_assert(state.pins_persist_error() == "", "stale epoch pin error ignored")
+
+  t.dispose()
+  debug_assert(drain_closed_persist(w, dir, pctx) == 0, "AuthExpired enqueued 0 ClearPendingPins")
+  debug_assert(file_exists(w, alice_path), "AuthExpired preserved disk file even after draining persist queue")
+  cleanup_tmp_dir(w, dir)
+}
+
+test "5. iOS+Android OAuth, bucketed history sync + deletes.jsonl, ExchangeToken send=false rollback, and on_url persist" (w : World) {
+  let dir = make_tmp_dir(w, "oauth-hist-nav")
+  let now = signals::ref_new(5000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-5", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let pctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, state)
+    pctx_ref.v = Some(pc)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let pctx = match pctx_ref.v { Some(x) => x; None => panic("missing pctx") }
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("missing sctx") }
+
+  // 5a. Committed navigation on_url/on_title triggers persist for normal tab, NEVER for incognito tab.
+  let norm = state.open_url("https://example.com/start", title="Start")
+  debug_assert(pump_persist_once(w, dir, pctx), "save start")
+  let incog = state.open_url("https://private.example.com/p0", title="P0", incognito=true)
+  state.select_tab(norm.id)
+  debug_assert(pump_persist_once(w, dir, pctx), "save select")
+  // (the page says the address it was opened with: no change, so nothing is saved)
+  t.frame()
+  let norm_nv = match state.browser_for(norm.id) { Some(v) => v; None => panic("norm nv") }
+  let incog_nv = match state.browser_for(incog.id) { Some(v) => v; None => panic("incog nv") }
+  t.browser_follows(norm_nv.id(), "https://example.com/redirected")
+  t.browser_page(norm_nv.id(), title="Redirected")
+  t.frame()
+  debug_assert(pump_persist_once(w, dir, pctx), "on_url triggered SaveState")
+  let nav_raw = match must_ok(read_optional_text(w, mobile_state_path(dir))) { Some(s) => s; None => panic("missing nav state") }
+  debug_assert(nav_raw.contains("https://example.com/redirected") && nav_raw.contains("Redirected"), "committed navigation persisted")
+  t.browser_follows(incog_nv.id(), "https://private.example.com/p1-secret")
+  t.frame()
+  // Title-only change on normal tab MUST also persist.
+  t.browser_page(norm_nv.id(), title="Title Only")
+  t.frame()
+  debug_assert(pump_persist_once(w, dir, pctx), "title-only on_title triggered SaveState")
+  let after_incog_raw = match must_ok(read_optional_text(w, mobile_state_path(dir))) { Some(s) => s; None => panic("missing state") }
+  debug_assert(after_incog_raw.contains("Title Only") && !after_incog_raw.contains("p1-secret"), "title-only persisted and incognito nav never persisted")
+
+  // 5b. iOS WebAuth + desktop object-theme spaces.json + bucketed history + root deletes.jsonl + incremental round 2.
+  let srv = MockServer::new()
+  srv.token_response = "{\"access_token\":\"tok-ios\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"account_email\":\"ios@example.com\"}"
+  let _ = srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"theme\":{\"mode\":\"dark\"},\"updated_at_ms\":4000}],\"favorites\":[],\"pinnedTabs\":[]}")
+  let h_path = "v1/devices/mac-1/history/2026-12-27T10.jsonl"
+  let d_path = "v1/devices/mac-1/deletes.jsonl"
+  let _ = srv.seed(h_path, "{\"url\":\"https://zan.bz/h1\",\"title\":\"H1\",\"visited_at_ms\":100,\"visit_id\":\"v1\"}\n{\"url\":\"https://zan.bz/h2\",\"title\":\"H2\",\"visited_at_ms\":200,\"visit_id\":\"v2\"}\n")
+  let _ = srv.seed(d_path, "{\"url\":\"https://zan.bz/h2\",\"deleted_at_ms\":250}\n")
+
+  let (rid, _) = must_ok(ctrl.begin_ios_sign_in("ios-st", test_entropy(), now.v, allow_headless=true))
+  let _ = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid), callback_url: ctrl.oauth.config.redirect_uri + "?code=ok&state=ios-st", host_error: "", play_result: None }, now.v)
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "ios token exchange")
+  t.frame()
+  debug_assert(srv.token_post_count == 1 && ctrl.persistent_account_key() == Some("ios@example.com"), "iOS token exchanged")
+  debug_assert(pump_persist_once(w, dir, pctx), "ios pins load")
+  t.frame()
+
+  debug_assert(state.request_sync(), "round 1 sync")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "round 1 pumped")
+  t.frame()
+  debug_assert(ctrl.store.view.spaces.length() == 1 && ctrl.store.view.recent_history.length() == 1 && ctrl.store.view.recent_history[0].visit_id == "v1", "round 1 spaces + filtered history")
+  debug_assert(ctrl.last_history_count() == 1, "last_history_count updated on accepted SyncDone")
+
+  // Round 2: incremental append to same hour bucket -> accumulates v1 + v3 (h2 still deleted).
+  if srv.entries.get(h_path) is Some(he) {
+    he.body = he.body + "{\"url\":\"https://zan.bz/h3\",\"title\":\"H3\",\"visited_at_ms\":300,\"visit_id\":\"v3\"}\n"
+  }
+  debug_assert(state.request_sync(), "round 2 sync")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "round 2 pumped")
+  t.frame()
+  debug_assert(ctrl.store.view.recent_history.length() == 2 && ctrl.last_history_count() == 2, "round 2 incremental history accumulated")
+
+  // Round 3: file_id replaced (bucket reset) -> replaces old bucket cleanly with only v4.
+  let _ = srv.seed(h_path, "{\"url\":\"https://zan.bz/h4\",\"title\":\"H4\",\"visited_at_ms\":400,\"visit_id\":\"v4\"}\n")
+  debug_assert(state.request_sync(), "round 3 sync")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "round 3 pumped")
+  t.frame()
+  debug_assert(ctrl.store.view.recent_history.length() == 1 && ctrl.store.view.recent_history[0].visit_id == "v4", "round 3 bucket reset replaced history")
+
+  // 5c. ExchangeToken send=false rollback: close sync worker, handle callback -> phase rolls back (never stuck in ExchangingCode).
+  ctrl.close_worker()
+  let (rid_fail, _) = must_ok(ctrl.begin_ios_sign_in("st-closed", test_entropy(), now.v + 50L, allow_headless=true))
+  let _ = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid_fail), callback_url: ctrl.oauth.config.redirect_uri + "?code=c&state=st-closed", host_error: "", play_result: None }, now.v + 50L)
+  debug_assert(ctrl.oauth.phase != mobile_core::MobileAuthPhase::ExchangingCode(rid_fail), "send=false rolled back oauth.phase")
+
+  // 5d. Android AuthorizationClient: 0 web_auth_start, 0 /token POST!
+  let actrl = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "and-dev-1", mobile_core::Platform::Android)
+  state.attach_sync_controller(actrl)
+  state.manager.v.settings.sync_feature_enabled = true
+  let arid = must_ok(actrl.begin_android_sign_in(now.v + 100L))
+  let dec_res = state.complete_android_play_result(arid, mobile_core::AndroidPlayResult::ResolutionRequired)
+  debug_assert(dec_res == mobile_core::AuthCallbackDecision::AwaitPlayResolution(arid), "android awaits resolution")
+  let dec_ok = state.complete_android_play_result(arid, mobile_core::AndroidPlayResult::ResolutionCompleted("and-tok", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("android@example.com"))
+  debug_assert(dec_ok == mobile_core::AuthCallbackDecision::AuthorizedDirectly(arid, "and-tok"), "android authorized directly")
+  debug_assert(actrl.is_signed_in() && actrl.persistent_account_key() == Some("android@example.com"), "android session active")
+  debug_assert(srv.token_post_count == 1, "Android AuthorizationClient performed 0 /token POSTs")
+
+  t.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "6. P0 controller replacement blocks stale same-epoch SyncDone, AuthExpired, and SavedPins while accepting active controller" (w : World) {
+  let dir = make_tmp_dir(w, "ctrl-swap")
+  let now = signals::ref_new(6000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl_a = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-6", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl_a)
+  state.manager.v.settings.sync_feature_enabled = true
+  let gen_a = state.ctrl_gen()
+
+  let root_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let sctx_b_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let ctrl_b = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-6", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (_, sc_a) = attach_worker_pairs(root, state)
+    root_ref.v = Some(sc_a)
+    let ep_a = ctrl_a.activate_session("tok-a", Some("alice@example.com"))
+    debug_assert(ep_a == 1 && ctrl_a.store.ui_state == mobile_core::SyncUiState::Syncing, "A epoch=1 & Syncing")
+    debug_assert(state.request_sync(), "sync A enqueued")
+    state.attach_sync_controller(ctrl_b)
+    sctx_b_ref.v = Some(attach_sync_worker_pair(root, state))
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let gen_b = state.ctrl_gen()
+  let sctx_a = match root_ref.v { Some(x) => x; None => panic("missing sctx_a") }
+  let sctx_b = match sctx_b_ref.v { Some(x) => x; None => panic("missing sctx_b") }
+  debug_assert(gen_b > gen_a && ctrl_a.epoch_atom.load() > 1, "attach_sync_controller advanced gen & old epoch_atom")
+
+  let ep_b = ctrl_b.activate_session("tok-b", Some("bob@example.com"))
+  debug_assert(ep_b == 1, "B also starts at epoch=1")
+  let fake_done = zan_mobile_app::SyncDonePayload::{
+    session_epoch: 1, sync_seq: 1, synced_at_ms: 6100L,
+    remote_spaces_json: "[[\"mac-a\",{\"updated_at_ms\":6000,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"AliceSpace\",\"updated_at_ms\":6000}],\"favorites\":[],\"pinnedTabs\":[]}]]",
+    other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
+    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+  }
+  // Direct handle_sync_event_for(gen_a, ...) AND old worker emit MUST both be rejected!
+  state.handle_sync_event_for(gen_a, zan_mobile_app::SyncEv::SyncDone(fake_done))
+  state.handle_sync_event_for(gen_a, zan_mobile_app::SyncEv::SyncFailed(1, 1, mobile_core::SyncFailureKind::AuthExpired))
+  sctx_a.emit(zan_mobile_app::SyncEv::SyncDone(fake_done))
+  sctx_a.emit(zan_mobile_app::SyncEv::SyncFailed(1, 1, mobile_core::SyncFailureKind::AuthExpired))
+  t.frame()
+  debug_assert(ctrl_b.is_signed_in() && ctrl_b.store.view.spaces.length() == 0, "B isolated from A same-epoch SyncDone & AuthExpired")
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Syncing, "B ui_state untouched")
+
+  // Cross-controller same-epoch SavedPins(gen_a, 1, Err) rejected; SavedPins(gen_b, 1, Err) accepted.
+  state.handle_persist_event(zan_mobile_app::PersistEv::SavedPins(gen_a, 1, Err("stale ctrl A")))
+  debug_assert(state.pins_persist_error() == "", "stale controller SavedPins error rejected")
+  state.handle_persist_event(zan_mobile_app::PersistEv::SavedPins(gen_b, 1, Err("real ctrl B")))
+  debug_assert(state.pins_persist_error() == "real ctrl B", "active controller SavedPins error accepted")
+
+  // Positive control: valid SyncDone on sctx_b IS applied to B!
+  let bob_done = zan_mobile_app::SyncDonePayload::{
+    session_epoch: 1, sync_seq: 1, synced_at_ms: 6200L,
+    remote_spaces_json: "[[\"mac-b\",{\"updated_at_ms\":6100,\"spaces\":[{\"id\":\"sp-b\",\"name\":\"BobSpace\",\"updated_at_ms\":6100}],\"favorites\":[],\"pinnedTabs\":[]}]]",
+    other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
+    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+  }
+  sctx_b.emit(zan_mobile_app::SyncEv::SyncDone(bob_done))
+  t.frame()
+  debug_assert(ctrl_b.store.view.spaces.length() == 1 && ctrl_b.store.view.spaces[0].name == "BobSpace", "positive control: B received its own SyncDone")
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Synced(6200L), "B transitioned to Synced")
+
+  t.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "7. P1#2 Loading pin B + 401 merges/persists A+B across switch-before-drain, dispose-before-drain, and blocks cross-account Ok(None)" (w : World) {
+  let dir = make_tmp_dir(w, "reauth-pins")
+  let now = signals::ref_new(7000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-7", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let seed_store = mobile_core::MobileSyncStore::signed_out(device_id="ios-dev-7")
+  let pin_a = must_ok(seed_store.pin_url_to_space("https://zan.bz/disk-a", "Disk A", "sp-1", 6500L))
+  let alice_key = zan_mobile_app::pending_pins_file_key("alice@example.com", "ios-dev-7")
+  let alice_path = must_ok(pending_pins_path(dir, alice_key))
+  let _ = must_ok(atomic_write_text(w, alice_path, seed_store.encode_pending_pins_envelope("alice@example.com")))
+
+  let (pw, pctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    pw.bind_in(root, fn(ev : zan_mobile_app::PersistEv) { state.handle_persist_event(ev) }, close_on_unmount=true)
+    state.attach_persist_worker(pw)
+    sctx_ref.v = Some(attach_sync_worker_pair(root, state))
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("missing sctx") }
+
+  // 7a. Switch-before-drain + same-ms live->unpin: Alice Loading + Pin B + same-ms unpin(B) -> 401 -> switch to Bob BEFORE draining -> Alice disk has live A + tombstone B!
+  let _ = ctrl.activate_session("tok-1", Some("alice@example.com"))
+  debug_assert(state.request_pending_pins_load(), "load 1 queued")
+  let pin_b = must_ok(state.pin_url_to_space("https://zan.bz/mem-b", "Mem B", "sp-1"))
+  let _ = must_ok(state.unpin_synced_pin(pin_b))
+  let srv = MockServer::new()
+  srv.force_drive_status = 401
+  debug_assert(state.request_sync(), "sync queued")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "401 pumped")
+  t.frame()
+  let _ = ctrl.activate_session("tok-bob", Some("bob@example.com"))
+  debug_assert(drain_persist_until_fence(w, dir, pw, pctx) == 3, "drained LoadPendingPins + Merge(live B) + Merge(tomb B)")
+  t.frame()
+  let disk_after_7a = match must_ok(read_optional_text(w, alice_path)) { Some(s) => s; None => panic("missing alice file") }
+  let env_7a = must_ok(zan_sync_core::parse_obj(disk_after_7a, "alice env"))
+  let sdoc_7a = must_ok(zan_sync_core::parse_spaces_doc(json::stringify(match zan_sync_core::j_get(env_7a, "spaces_doc") { Some(v) => v; None => panic("missing spaces_doc") })))
+  let mut found_a_live = false
+  let mut found_b_tomb = false
+  for pe in sdoc_7a.pinned_tabs {
+    if pe.id == pin_a && pe.deleted_at_ms is None { found_a_live = true }
+    if pe.id == pin_b && pe.deleted_at_ms == Some(7000L) { found_b_tomb = true }
+  }
+  debug_assert(found_a_live && found_b_tomb, "Alice disk retains live Pin A + same-ms tombstone Pin B after switch-before-drain")
+
+  // 7b. Alice Ok(None) MUST NOT unlock Bob as Ready or allow SnapshotSynced to delete Bob's disk Pin X!
+  let _ = fs::remove_file(w, alice_path)
+  let bob_seed = mobile_core::MobileSyncStore::signed_out(device_id="ios-dev-7")
+  let pin_x = must_ok(bob_seed.pin_url_to_space("https://zan.bz/bob-x", "Bob X", "sp-1", 6600L))
+  let bob_key = zan_mobile_app::pending_pins_file_key("bob@example.com", "ios-dev-7")
+  let bob_path = must_ok(pending_pins_path(dir, bob_key))
+  let _ = must_ok(atomic_write_text(w, bob_path, bob_seed.encode_pending_pins_envelope("bob@example.com")))
+  let _ = ctrl.activate_session("tok-a-empty", Some("alice@example.com"))
+  debug_assert(state.request_pending_pins_load(), "alice empty load queued")
+  let ep_bob = ctrl.activate_session("tok-bob-2", Some("bob@example.com"))
+  debug_assert(drain_persist_until_fence(w, dir, pw, pctx) == 1, "alice empty LoadPendingPins pumped")
+  t.frame()
+  debug_assert(state.pins_load_phase() != zan_mobile_app::PinsLoadPhase::Ready(ep_bob), "Alice Ok(None) MUST NOT mark Bob Ready")
+  let bob_empty_sync = zan_mobile_app::SyncDonePayload::{
+    session_epoch: ep_bob, sync_seq: 1, synced_at_ms: 7200L,
+    remote_spaces_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
+    history_delete_buckets_json: "[]", active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+  }
+  state.handle_sync_event(zan_mobile_app::SyncEv::SyncDone(bob_empty_sync))
+  debug_assert(drain_persist_until_fence(w, dir, pw, pctx) == 0, "0 ClearPendingPins enqueued for unready Bob")
+  let bob_disk = match must_ok(read_optional_text(w, bob_path)) { Some(s) => s; None => panic("missing bob file") }
+  debug_assert(bob_disk.contains(pin_x), "Bob disk Pin X intact")
+
+  // 7c. Verified ClearPendingPins: wrong account AND wrong device_id MUST both be refused!
+  let _ = must_ok(atomic_write_text(w, alice_path, seed_store.encode_pending_pins_envelope("alice@example.com")))
+  let mut err_acc = ""
+  handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(state.ctrl_gen(), ctrl.session_epoch(), alice_key, "bob@example.com", "ios-dev-7"), fn(ev) {
+    if ev is zan_mobile_app::PersistEv::ClearedPins(_, _, Err(e)) { err_acc = e }
+  })
+  let mut err_dev = ""
+  handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(state.ctrl_gen(), ctrl.session_epoch(), alice_key, "alice@example.com", "other-dev"), fn(ev) {
+    if ev is zan_mobile_app::PersistEv::ClearedPins(_, _, Err(e)) { err_dev = e }
+  })
+  debug_assert(err_acc != "" && err_dev != "" && file_exists(w, alice_path), "ClearPendingPins refused both wrong account and wrong device_id")
+  t.dispose()
+
+  // 7d. Dispose-before-drain: Alice Loading + Pin C -> 401 -> t.dispose() -> drain_closed_persist -> Alice disk has A+C!
+  let s_disp = zan_mobile_app::MobileAppState::new(clock=fn() { now.v + 500L })
+  let c_disp = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-7", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s_disp.attach_sync_controller(c_disp)
+  s_disp.manager.v.settings.sync_feature_enabled = true
+  let p_disp_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let s_disp_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let td = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s_disp, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s_disp)
+    p_disp_ref.v = Some(pc)
+    s_disp_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  td.frame()
+  let p_disp = match p_disp_ref.v { Some(x) => x; None => panic("missing p_disp") }
+  let sc_disp = match s_disp_ref.v { Some(x) => x; None => panic("missing sc_disp") }
+  let _ = c_disp.activate_session("tok-disp", Some("alice@example.com"))
+  debug_assert(s_disp.request_pending_pins_load(), "disp load queued")
+  let pin_c = must_ok(s_disp.pin_url_to_space("https://zan.bz/mem-c", "Mem C", "sp-1"))
+  debug_assert(s_disp.request_sync(), "disp sync queued")
+  debug_assert(pump_sync_once(sc_disp, c_disp.epoch_atom, fn(r) { srv.handle(r) }), "disp 401 pumped")
+  td.frame()
+  td.dispose()
+  debug_assert(drain_closed_persist(w, dir, p_disp) == 2, "drained LoadPendingPins + MergePendingPins after dispose")
+  let disk_after_7d = match must_ok(read_optional_text(w, alice_path)) { Some(s) => s; None => panic("missing alice file 7d") }
+  debug_assert(disk_after_7d.contains(pin_a) && disk_after_7d.contains(pin_c), "Alice disk has A+C even after immediate dispose()")
+
+  cleanup_tmp_dir(w, dir)
+}
+
+test "8. P1#3 reentrant load guard, Loading Archive/Undo/Select replay, Failed structural JSON blocks sync/overwrite, and retry preserves pre+post-fail ops" (w : World) {
+  let dir = make_tmp_dir(w, "load-guard")
+  let now = signals::ref_new(8000L)
+
+  // Seed disk with Tab A (sync feature enabled so Ready positive control exercises live request_sync).
+  let seed_tm = mobile_core::TabManager::new()
+  seed_tm.settings.sync_feature_enabled = true
+  let tab_a = seed_tm.open_tab("https://example.com/a", "Tab A", 7500L)
+  let valid_snap = seed_tm.snapshot_json()
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), valid_snap))
+
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-8", mobile_core::Platform::IOS)
+  let _ = ctrl.activate_session("tok-8", Some("alice@example.com"))
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let (pw, pctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    pw.bind_in(root, fn(ev : zan_mobile_app::PersistEv) { state.handle_persist_event(ev) }, close_on_unmount=true)
+    state.attach_persist_worker(pw)
+    let _ = attach_sync_worker_pair(root, state)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+
+  // Part A: Loading + reentrant guard + open B,C -> archive B -> undo_archive B (activates B) -> select_tab C (non-default!) + real sync_worker blocked!
+  debug_assert(state.request_persisted_load(), "load 1 started")
+  let tab_b = state.open_url("https://example.com/b", title="Tab B")
+  let tab_c = state.open_url("https://example.com/c", title="Tab C")
+  debug_assert(!state.request_persisted_load(), "reentrant load rejected while Loading")
+  debug_assert(state.archive_tab(tab_b.id), "archived B during Loading")
+  debug_assert(state.undo_archive(tab_b.id), "undo_archive B keeps B open and activates B")
+  state.select_tab(tab_c.id)
+  debug_assert(!state.request_sync(), "request_sync blocked while Loading (with real sync_worker attached)")
+  debug_assert(drain_persist_until_fence(w, dir, pw, pctx) == 1, "only LoadState enqueued during Loading")
+  t.frame()
+  debug_assert(state.state_load_phase() == zan_mobile_app::StateLoadPhase::Ready, "Ready after LoadState")
+  debug_assert(state.manager.v.tabs.length() == 3 && state.manager.v.tabs[0].id == tab_a.id && state.archived_count() == 0, "A/B/C all open after UndoArchive replay")
+  let mut c_restored_id = ""
+  for tb in state.manager.v.tabs { if tb.url == "https://example.com/c" { c_restored_id = tb.id } }
+  debug_assert(c_restored_id != "" && state.active_tab_id() == Some(c_restored_id), "SelectTab replayed non-default Tab C as active")
+  debug_assert(state.request_sync(), "positive control: request_sync succeeds once Ready")
+  t.dispose()
+
+  // Part B: structurally broken JSON -> open C BEFORE corrupt LoadedState arrives -> Failed -> open D during Failed -> repair disk -> retry preserves A + C + D!
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), "{\"tabs\":\"broken\"}"))
+  let s2 = zan_mobile_app::MobileAppState::new(clock=fn() { now.v + 100L })
+  let ctrl2 = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-8b", mobile_core::Platform::IOS)
+  let _ = ctrl2.activate_session("tok-8b", Some("alice@example.com"))
+  s2.attach_sync_controller(ctrl2)
+  s2.manager.v.settings.sync_feature_enabled = true
+  let (pw2, pctx2) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  let t2 = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s2, dark=fn() { false })
+    pw2.bind_in(root, fn(ev : zan_mobile_app::PersistEv) { s2.handle_persist_event(ev) }, close_on_unmount=true)
+    s2.attach_persist_worker(pw2)
+    let _ = attach_sync_worker_pair(root, s2)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t2.frame()
+  debug_assert(s2.request_persisted_load(), "corrupt load started")
+  let _ = s2.open_url("https://example.com/c", title="Tab C")
+  debug_assert(drain_persist_until_fence(w, dir, pw2, pctx2) == 1, "LoadState pumped (0 SaveState for C)")
+  t2.frame()
+  debug_assert(s2.state_load_phase() == zan_mobile_app::StateLoadPhase::Failed && s2.state_persist_error() != "", "structurally broken JSON enters Failed")
+  debug_assert(!s2.request_sync(), "request_sync blocked in Failed phase (with real sync_worker)")
+  let _ = s2.open_url("https://example.com/d", title="Tab D")
+  debug_assert(drain_persist_until_fence(w, dir, pw2, pctx2) == 0, "Failed phase enqueues 0 SaveState")
+  let still_broken = match must_ok(read_optional_text(w, mobile_state_path(dir))) { Some(s) => s; None => "" }
+  debug_assert(still_broken == "{\"tabs\":\"broken\"}", "broken disk file never overwritten")
+
+  // Restore valid disk snapshot and retry load from Failed -> preserves BOTH pre-fail C and post-fail D alongside A!
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), valid_snap))
+  debug_assert(s2.request_persisted_load(), "retry load from Failed started")
+  debug_assert(drain_persist_until_fence(w, dir, pw2, pctx2) == 1, "retry LoadState pumped")
+  t2.frame()
+  debug_assert(s2.state_load_phase() == zan_mobile_app::StateLoadPhase::Ready, "retry reached Ready")
+  debug_assert(s2.manager.v.tabs.length() == 3 && s2.manager.v.tabs[0].url == "https://example.com/a" && s2.manager.v.tabs[1].url == "https://example.com/c" && s2.manager.v.tabs[2].url == "https://example.com/d", "retry from Failed preserved A + pre-fail C + post-fail D")
+  debug_assert(s2.request_sync(), "positive control: request_sync succeeds after retry Ready")
+
+  t2.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes AuthExpired, real closed worker rollback, Android live sync, and execute_http_request cancel" (w : World) {
+  let dir = make_tmp_dir(w, "p1-4-5")
+  let now = signals::ref_new(9000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-9", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (_, sc) = attach_worker_pairs(root, state)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("missing sctx") }
+
+  // 9a. Two queued RunSync commands in same epoch: #1 hits 401 (http_calls==1), clear force_drive_status=0 -> #2 skipped with http_calls still 1!
+  let ep1 = ctrl.activate_session("tok-9", Some("alice@example.com"))
+  let srv = MockServer::new()
+  srv.force_drive_status = 401
+  let blocked = AtomicInt::new(-1)
+  debug_assert(state.request_sync() && state.request_sync(), "2 syncs queued")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }, blocked_epoch=blocked), "sync 1 pumped (401)")
+  debug_assert(srv.http_calls == 1 && blocked.load() == ep1, "sync 1 made 1 HTTP call and latched blocked_epoch")
+  srv.force_drive_status = 0
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }, blocked_epoch=blocked), "sync 2 dequeued pre-drain")
+  debug_assert(srv.http_calls == 1, "queued sync 2 skipped with 0 HTTP calls even after clearing 401")
+  t.frame()
+
+  // 9b. Stale SyncFailed(seq=1, AuthExpired) after SyncDone(seq=2) rejected; stale SyncFailed(seq=3) after SyncFailed(seq=4) rejected!
+  let ep2 = ctrl.activate_session("tok-9b", Some("alice@example.com"))
+  let done2 = zan_mobile_app::SyncDonePayload::{
+    session_epoch: ep2, sync_seq: 2, synced_at_ms: 9200L,
+    remote_spaces_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
+    history_delete_buckets_json: "[]", active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+  }
+  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncDone(done2), 9200L) == zan_mobile_app::SyncApplyOutcome::SnapshotSynced, "seq=2 applied")
+  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(ep2, 1, mobile_core::SyncFailureKind::AuthExpired), 9201L) == zan_mobile_app::SyncApplyOutcome::Ignored, "stale seq=1 AuthExpired rejected")
+  debug_assert(ctrl.is_signed_in() && ctrl.store.ui_state == mobile_core::SyncUiState::Synced(9200L), "signed_in & Synced preserved against stale AuthExpired")
+  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(ep2, 4, mobile_core::SyncFailureKind::TransportError("err4")), 9202L) == zan_mobile_app::SyncApplyOutcome::ErrorUpdated, "seq=4 failure applied")
+  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(ep2, 3, mobile_core::SyncFailureKind::TransportError("err3")), 9203L) == zan_mobile_app::SyncApplyOutcome::Ignored, "stale seq=3 (> last_sync_seq=2) rejected by last_event_seq=4")
+
+  // 9c. Real Some(closed_worker).send == false triggers ExchangeToken oauth.phase rollback + exact sync_worker_closed Error ui_state.
+  let (sw_closed, _) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  sw_closed.close()
+  ctrl.attach_worker(sw_closed)
+  let (rid_c, _) = must_ok(ctrl.begin_ios_sign_in("st-real-closed", test_entropy(), now.v + 50L, allow_headless=true))
+  let _ = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid_c), callback_url: ctrl.oauth.config.redirect_uri + "?code=x&state=st-real-closed", host_error: "", play_result: None }, now.v + 50L)
+  debug_assert(ctrl.oauth.phase != mobile_core::MobileAuthPhase::ExchangingCode(rid_c), "real closed worker send=false rolled back oauth.phase")
+  debug_assert(ctrl.store.ui_state == mobile_core::SyncUiState::from_failure(mobile_core::SyncFailureKind::TransportError("sync_worker_closed")), "send=false sets exact sync_worker_closed Error")
+  t.dispose()
+
+  // 9d. Android AuthorizationClient wired to live MockServer worker: 0 /token POSTs, real Drive GET+POST, and Synced!
+  let astate = zan_mobile_app::MobileAppState::new(clock=fn() { now.v + 200L })
+  let actrl = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("and-client.apps.googleusercontent.com"), "and-dev-9", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  astate.attach_sync_controller(actrl)
+  astate.manager.v.settings.sync_feature_enabled = true
+  let asctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let ta = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, astate, dark=fn() { false })
+    let (_, sc) = attach_worker_pairs(root, astate)
+    asctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  ta.frame()
+  let asctx = match asctx_ref.v { Some(x) => x; None => panic("missing asctx") }
+  let asrv = MockServer::new()
+  let arid = must_ok(actrl.begin_android_sign_in(now.v + 200L))
+  let _ = astate.complete_android_play_result(arid, mobile_core::AndroidPlayResult::ResolutionRequired)
+  let _ = astate.complete_android_play_result(arid, mobile_core::AndroidPlayResult::ResolutionCompleted("and-live-tok", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("android@example.com"))
+  debug_assert(astate.request_sync(), "android live sync queued")
+  debug_assert(pump_sync_once(asctx, actrl.epoch_atom, fn(r) { asrv.handle(r) }), "android live sync pumped")
+  ta.frame()
+  debug_assert(asrv.token_post_count == 0 && asrv.get_count >= 1 && asrv.post_count >= 1, "Android live sync: 0 /token POST, real Drive GET+POST")
+  debug_assert(astate.sync_ui_state() is mobile_core::SyncUiState::Synced(_), "Android live sync reached Synced")
+
+  // 9e. Production execute_http_request pre-send should_cancel aborts before fetch::send.
+  let cancel_spec = seep_webdav::HttpRequestSpec::{ method: "GET", url: "http://127.0.0.1:9/drive/v3/files", path: "", headers: [], body: Bytes::new(0), allow_redirects: false }
+  debug_assert(execute_http_request(w, cancel_spec, should_cancel=fn() { true }) is Err("cancelled"), "execute_http_request honors pre-send should_cancel")
+
+  ta.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "10. async persist_worker device_id load blocks premature sync, refuses empty/unwritable data_dir, and stays stable across restarts" (w : World) {
+  let root_dir = make_tmp_dir(w, "devid")
+  let cold_dir = path_join(root_dir, "nested-cold-start")
+  let ctrl = create_host_sync_controller(w, 1)
+  debug_assert(ctrl.store.device_id == "", "create_host_sync_controller performs zero disk IO and starts with empty device_id")
+  debug_assert(fs::stat(w, cold_dir).is_err(), "cold_dir not created on render thread")
+
+  let now = signals::ref_new(1000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+  let (pw, pctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  let (sw, sctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  ctrl.attach_worker(sw)
+
+  // Signed in before LoadedDeviceId: request_sync MUST be blocked cleanly until valid device_id arrives.
+  let _ = ctrl.activate_session("tok-devid", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(!state.request_sync(), "sync blocked while device_id is empty")
+
+  // Persist worker creates missing cold_dir, persists mobile_device_id.txt, and emits LoadedDeviceId.
+  debug_assert(state.request_device_id_load(), "LoadDeviceId sent to persist_worker")
+  match pctx.recv() {
+    Some(cmd) => handle_persist_cmd(w, cold_dir, cmd, fn(ev) { state.handle_persist_event(ev) })
+    None => panic("expected LoadDeviceId command")
+  }
+  let id1 = ctrl.store.device_id
+  debug_assert(id1.starts_with("ios-") && mobile_core::validate_mobile_device_id(id1).is_ok(), "valid iOS device_id delivered asynchronously")
+  debug_assert(state.request_sync(), "sync unblocked after LoadedDeviceId")
+  debug_assert(sctx.recv() is Some(zan_mobile_app::SyncCmd::RunSync(_)), "RunSync dispatched with persisted device_id")
+
+  // Second cold load on the same directory reuses the exact same persisted device_id (zero drift).
+  let id2 = must_ok(load_or_create_device_id(w, cold_dir, "ios-"))
+  debug_assert(id2 == id1, "reloaded device_id must match persisted mobile_device_id.txt: " + id2 + " != " + id1)
+
+  // Disk IO failure (regular file occupying data_dir) returns Err, keeps device_id == "", 0 sync, 0 wake, and recovers once writable.
+  let blocked_dir = path_join(root_dir, "not-a-dir-file")
+  let _ = must_ok(atomic_write_text(w, blocked_dir, "blocker"))
+  debug_assert(load_or_create_device_id(w, blocked_dir, "ios-") is Err(_), "blocked data_dir must return Err, never fabricate ephemeral ID")
+  let err_ctrl = create_host_sync_controller(w, 1)
+  let err_state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  err_state.attach_sync_controller(err_ctrl)
+  err_state.manager.v.settings.sync_feature_enabled = true
+  let (epw, epctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  let (esw, esctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  err_state.attach_persist_worker(epw)
+  err_state.attach_sync_worker(esw)
+  let _ = err_ctrl.activate_session("tok-err-devid", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(err_state.request_device_id_load(), "send LoadDeviceId to blocked_dir")
+  match epctx.recv() {
+    Some(cmd) => handle_persist_cmd(w, blocked_dir, cmd, fn(ev) { err_state.handle_persist_event(ev) })
+    None => panic("expected LoadDeviceId cmd")
+  }
+  debug_assert(err_ctrl.store.device_id == "", "disk error leaves device_id empty")
+  debug_assert(err_state.state_persist_error() != "", "disk error recorded in state_persist_error")
+  debug_assert(err_state.next_sync_wake_delay_ms() is None, "empty device_id arms 0 timers")
+  // Manual request_sync when device_id == "" returns false and re-requests LoadDeviceId for recovery.
+  debug_assert(!err_state.request_sync(), "request_sync blocked while device_id empty")
+  match epctx.recv() {
+    Some(cmd) => handle_persist_cmd(w, cold_dir, cmd, fn(ev) { err_state.handle_persist_event(ev) })
+    None => panic("expected retry LoadDeviceId cmd on manual request_sync")
+  }
+  debug_assert(err_ctrl.store.device_id == id1, "recovered exact persisted device_id from writable dir")
+  debug_assert(err_state.request_sync(), "sync succeeds after recovery")
+  debug_assert(esctx.recv() is Some(zan_mobile_app::SyncCmd::RunSync(_)), "RunSync dispatched after device_id recovery")
+  epw.close()
+  esw.close()
+
+  // Empty data_dir refuses ephemeral device_id fabrication and blocks syncing.
+  let no_dir_ctrl = create_host_sync_controller(w, 2)
+  debug_assert(no_dir_ctrl.store.device_id == "", "create_host_sync_controller always starts with empty device_id")
+  debug_assert(load_or_create_device_id(w, "", "android-") is Err(_), "empty data_dir returns Err instead of ephemeral device_id")
+  let no_dir_state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  no_dir_state.attach_sync_controller(no_dir_ctrl)
+  no_dir_state.manager.v.settings.sync_feature_enabled = true
+  let (nsw, _nsctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  no_dir_state.attach_sync_worker(nsw)
+  let _ = no_dir_ctrl.activate_session("tok-nodir", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(!no_dir_state.request_sync() && no_dir_state.next_sync_wake_delay_ms() is None, "missing data_dir blocks sync and timers")
+  nsw.close()
+
+  pw.close()
+  sw.close()
+  cleanup_tmp_dir(w, root_dir)
+}
+
+test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, preserves session, releases in_flight, and keeps pending pins consistent" (w : World) {
+  let now = signals::ref_new(1000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-11", mobile_core::Platform::IOS)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let sw_ref : signals::Ref[Option[ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_worker_factory(fn() {
+    let (w2, c2) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    sw_ref.v = Some(w2)
+    sctx_ref.v = Some(c2)
+    Some(w2)
+  })
+  debug_assert(!ctrl.has_worker(), "sync worker not created while sync feature is OFF")
+  state.set_sync_feature_enabled(true)
+  debug_assert(ctrl.has_worker(), "sync worker created when sync feature enabled")
+  let sctx1 = match sctx_ref.v { Some(x) => x; None => panic("missing sctx1") }
+
+  let ep1 = ctrl.activate_session("tok-11", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "queued RunSync #1")
+  debug_assert(state.request_sync(), "queued RunSync #2")
+  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler is in_flight")
+
+  // Toggle Sync OFF: advances epoch_atom, closes worker, releases in_flight, keeps session & store intact.
+  state.set_sync_feature_enabled(false)
+  debug_assert(!ctrl.has_worker(), "disable closed and detached sync_worker")
+  debug_assert(ctrl.session_epoch() > ep1 && ctrl.epoch_atom.load() == ctrl.session_epoch(), "disable advanced epoch_atom")
+  debug_assert(!ctrl.scheduler.is_in_flight(), "disable released scheduler in_flight")
+  debug_assert(ctrl.is_signed_in() && ctrl.persistent_account_key() == Some("alice@example.com"), "disable preserved signed-in session")
+
+  let srv = MockServer::new()
+  debug_assert(pump_sync_once(sctx1, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped queued RunSync #1")
+  debug_assert(pump_sync_once(sctx1, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped queued RunSync #2")
+  debug_assert(!pump_sync_once(sctx1, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "old sync worker channel closed after drain")
+  debug_assert(srv.http_calls == 0, "queued RunSync commands executed 0 HTTP calls after Sync disabled")
+
+  // Re-enabling Sync spawns a fresh worker and allows immediate new RunSync (proving in_flight was released).
+  state.set_sync_feature_enabled(true)
+  debug_assert(ctrl.has_worker(), "re-enabling Sync created fresh sync_worker")
+  let sctx2 = match sctx_ref.v { Some(x) => x; None => panic("missing sctx2") }
+  debug_assert(state.request_sync(), "new RunSync dispatched after re-enabling Sync")
+  debug_assert(pump_sync_once(sctx2, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped fresh RunSync")
+  debug_assert(srv.http_calls > 0, "fresh RunSync executed HTTP after re-enabling")
+
+  // Part B: Enter ExchangingCode -> disable Sync -> queued ExchangeToken does 0 HTTP & late TokenExchanged is ignored.
+  state.sign_out_sync()
+  let (rid, _) = must_ok(ctrl.oauth.start_ios_web_auth("st-11", test_entropy(), now.v + 50L))
+  let redir = ctrl.oauth.config.redirect_uri + "?code=code-11&state=st-11"
+  let ep_before_off = ctrl.session_epoch()
+  let dec = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid), callback_url: redir, host_error: "", play_result: None }, now.v + 60L)
+  debug_assert(dec is mobile_core::AuthCallbackDecision::StartTokenExchange(_, _), "entered ExchangingCode")
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::ExchangingCode(rid), "oauth in ExchangingCode")
+
+  let calls_before = srv.token_post_count
+  state.set_sync_feature_enabled(false)
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "disable cancelled ExchangingCode back to Idle")
+  debug_assert(pump_sync_once(sctx2, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped cancelled ExchangeToken")
+  debug_assert(srv.token_post_count == calls_before, "cancelled ExchangeToken performed 0 /token POSTs")
+  state.handle_sync_event(zan_mobile_app::SyncEv::TokenExchanged(ep_before_off, rid, Ok(srv.token_response)))
+  debug_assert(!ctrl.is_signed_in() && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "late TokenExchanged ignored without activating session")
+  if sw_ref.v is Some(w_last) { w_last.close() }
+
+  // Part C: Pre-seeded disk pending pin + real persist_worker -> toggle Sync off/on before LoadPendingPins returns -> re-enable re-requests LoadPendingPins, merges, and uploads.
+  let dir = make_tmp_dir(w, "toggle-pins")
+  let dev_c = "ios-dev-11c"
+  let fk_c = zan_mobile_app::pending_pins_file_key("alice@example.com", dev_c)
+  let pins_path_c = must_ok(pending_pins_path(dir, fk_c))
+  let seed_store = mobile_core::MobileSyncStore::signed_out(device_id=dev_c)
+  let seed_pin = must_ok(seed_store.pin_url_to_space("https://zan.bz/disk-pin", "DiskPin", "sp-1", 500L))
+  let _ = must_ok(atomic_write_text(w, pins_path_c, seed_store.encode_pending_pins_envelope("alice@example.com")))
+
+  let st_c = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl_c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), dev_c, mobile_core::Platform::IOS)
+  st_c.attach_sync_controller(ctrl_c)
+  let sctx_c_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let sw_c_ref : signals::Ref[Option[ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  st_c.set_sync_worker_factory(fn() {
+    let (wc, cc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    sw_c_ref.v = Some(wc)
+    sctx_c_ref.v = Some(cc)
+    Some(wc)
+  })
+  st_c.set_sync_feature_enabled(true)
+  let (pw_c, pctx_c) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  st_c.attach_persist_worker(pw_c)
+  let _ = ctrl_c.activate_session("tok-11c", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(st_c.request_pending_pins_load(), "started initial LoadPendingPins")
+  // Toggle OFF before initial LoadPendingPins finishes, then toggle back ON -> old load discarded, fresh LoadPendingPins dispatched.
+  st_c.set_sync_feature_enabled(false)
+  st_c.set_sync_feature_enabled(true)
+  let mut drained_c = 0
+  while drained_c < 8 {
+    match pctx_c.recv() {
+      Some(cmd) => {
+        drained_c += 1
+        handle_persist_cmd(w, dir, cmd, fn(ev) { st_c.handle_persist_event(ev) })
+        if st_c.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(ctrl_c.session_epoch()) { break }
+      }
+      None => break
+    }
+  }
+  debug_assert(st_c.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(ctrl_c.session_epoch()), "re-enabled Sync completed LoadPendingPins to Ready(new_epoch)")
+  debug_assert(ctrl_c.store.pending_pin_count() == 1, "disk pending pin merged after toggle-off/on interruption: " + seed_pin)
+
+  // Part D: Ready(E) -> toggle Sync off/on (advances to E+1) -> RunSync succeeds -> disk pending pin file is cleared!
+  st_c.set_sync_feature_enabled(false)
+  st_c.set_sync_feature_enabled(true)
+  let sctx_c = match sctx_c_ref.v { Some(x) => x; None => panic("missing sctx_c") }
+  debug_assert(st_c.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(ctrl_c.session_epoch()), "Ready(E) tracked new session_epoch across off/on toggle")
+  debug_assert(st_c.request_sync(), "RunSync dispatched after Ready off/on toggle")
+  let srv_c = MockServer::new()
+  debug_assert(pump_sync_once(sctx_c, ctrl_c.epoch_atom, fn(r) { srv_c.handle(r) }), "pumped RunSync to upload disk pin")
+  // Deliver SyncDone event from worker to state and drain ClearPendingPins on persist_worker.
+  pw_c.close()
+  if sw_c_ref.v is Some(wc) { wc.close() }
+  // Re-run with Tester binding so SyncEv::SyncDone reaches st_c automatically:
+  let st_d = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl_d = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), dev_c, mobile_core::Platform::IOS)
+  st_d.attach_sync_controller(ctrl_d)
+  let pctx_d_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sctx_d_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let td = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, st_d, dark=fn() { false })
+    let (pw_d, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+    pw_d.bind_in(root, fn(ev : zan_mobile_app::PersistEv) { st_d.handle_persist_event(ev) }, close_on_unmount=true)
+    st_d.attach_persist_worker(pw_d)
+    pctx_d_ref.v = Some(pc)
+    st_d.set_sync_worker_factory(fn() {
+      let (sw_d, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+      sw_d.bind_in(root, fn(ev : zan_mobile_app::SyncEv) { st_d.handle_sync_event(ev) }, close_on_unmount=true)
+      sctx_d_ref.v = Some(sc)
+      Some(sw_d)
+    })
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  st_d.set_sync_feature_enabled(true)
+  td.frame()
+  let pctx_d = match pctx_d_ref.v { Some(x) => x; None => panic("pctx_d") }
+  debug_assert(pump_persist_once(w, dir, pctx_d), "pumped Part D SaveState")
+  let _ = ctrl_d.activate_session("tok-11d", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(st_d.request_pending_pins_load(), "Part D LoadPendingPins")
+  debug_assert(pump_persist_once(w, dir, pctx_d), "pumped Part D LoadPendingPins")
+  td.frame()
+  debug_assert(st_d.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(ctrl_d.session_epoch()), "Part D Ready(E)")
+  debug_assert(ctrl_d.store.pending_pin_count() == 1, "Part D loaded disk pin")
+  st_d.set_sync_feature_enabled(false)
+  st_d.set_sync_feature_enabled(true)
+  td.frame()
+  let sctx_d = match sctx_d_ref.v { Some(x) => x; None => panic("sctx_d") }
+  debug_assert(st_d.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(ctrl_d.session_epoch()), "Part D Ready(E+1) preserved")
+  debug_assert(st_d.request_sync(), "Part D RunSync dispatched")
+  let srv_d = MockServer::new()
+  debug_assert(pump_sync_once(sctx_d, ctrl_d.epoch_atom, fn(r) { srv_d.handle(r) }), "Part D RunSync pumped")
+  td.frame()
+  debug_assert(ctrl_d.store.pending_pin_count() == 0, "Part D uploaded & cleared in-memory pending pin")
+  td.dispose()
+  let _ = drain_closed_persist(w, dir, pctx_d)
+  debug_assert(!file_exists(w, pins_path_c), "Part D cleared disk pending pins file after Ready off/on toggle + sync")
+
+  cleanup_tmp_dir(w, dir)
+}
+
+test "12. resolve_host_sync_controller OAuth env vs build-time default precedence matrix (iOS & Android)" {
+  let empty_vars : Array[(String, String)] = []
+
+  // Cell 1: iOS empty env + empty build -> unconfigured
+  let ios_c1 = resolve_host_sync_controller(empty_vars, 1)
+  debug_assert(!ios_c1.is_auth_configured(), "cell 1: iOS empty env + empty build must be unconfigured")
+
+  // Cell 2: iOS empty env + build CID (empty build scheme) -> derives scheme & configured
+  let build_ios_cid = "12345-build.apps.googleusercontent.com"
+  let ios_c2 = resolve_host_sync_controller(empty_vars, 1, default_ios_client_id=build_ios_cid)
+  debug_assert(ios_c2.is_auth_configured(), "cell 2: iOS build CID with empty build scheme must auto-derive and configure")
+  debug_assert(ios_c2.oauth.config.client_id == build_ios_cid, "cell 2: iOS client_id matches build default")
+  debug_assert(
+    ios_c2.oauth.config.redirect_uri == "com.googleusercontent.apps.12345-build:/oauth2redirect",
+    "cell 2: iOS redirect_uri derived from build CID",
+  )
+
+  // Cell 3: iOS empty env + build CID + mismatched build scheme -> fail-closed unconfigured
+  let ios_c3 = resolve_host_sync_controller(
+    empty_vars,
+    1,
+    default_ios_client_id=build_ios_cid,
+    default_ios_reversed_scheme="com.googleusercontent.apps.99999-mismatch",
+  )
+  debug_assert(!ios_c3.is_auth_configured(), "cell 3: iOS mismatched build scheme must fail closed")
+
+  // Cell 4: iOS env CID overrides build CID (even with stale build scheme) -> derives scheme from env CID
+  let env_ios_cid = "77777-env.apps.googleusercontent.com"
+  let ios_c4 = resolve_host_sync_controller(
+    [("ZAN_IOS_OAUTH_CLIENT_ID", env_ios_cid)],
+    1,
+    default_ios_client_id=build_ios_cid,
+    default_ios_reversed_scheme="com.googleusercontent.apps.12345-build",
+  )
+  debug_assert(ios_c4.is_auth_configured(), "cell 4: iOS env CID override must ignore stale build scheme and derive matching scheme")
+  debug_assert(ios_c4.oauth.config.client_id == env_ios_cid, "cell 4: iOS client_id uses env override")
+  debug_assert(
+    ios_c4.oauth.config.redirect_uri == "com.googleusercontent.apps.77777-env:/oauth2redirect",
+    "cell 4: iOS redirect_uri derived from env CID, not stale build scheme",
+  )
+
+  // Cell 5: iOS env CID + matching env scheme -> configured
+  let ios_c5 = resolve_host_sync_controller(
+    [
+      ("ZAN_IOS_OAUTH_CLIENT_ID", env_ios_cid),
+      ("ZAN_IOS_OAUTH_REVERSED_SCHEME", "com.googleusercontent.apps.77777-env"),
+    ],
+    1,
+    default_ios_client_id=build_ios_cid,
+    default_ios_reversed_scheme="com.googleusercontent.apps.12345-build",
+  )
+  debug_assert(ios_c5.is_auth_configured(), "cell 5: iOS env CID + matching env scheme must be configured")
+  debug_assert(ios_c5.oauth.config.client_id == env_ios_cid, "cell 5: iOS client_id uses env value")
+  debug_assert(
+    ios_c5.oauth.config.redirect_uri == "com.googleusercontent.apps.77777-env:/oauth2redirect",
+    "cell 5: iOS redirect_uri uses matching env scheme",
+  )
+
+  // Cell 6: Android empty env + empty build -> unconfigured
+  let and_c6 = resolve_host_sync_controller(empty_vars, 2)
+  debug_assert(!and_c6.is_auth_configured(), "cell 6: Android empty env + empty build must be unconfigured")
+
+  // Cell 7: Android empty env + build CID -> configured with build value
+  let build_and_cid = "12345-android-build.apps.googleusercontent.com"
+  let and_c7 = resolve_host_sync_controller(empty_vars, 2, default_android_client_id=build_and_cid)
+  debug_assert(and_c7.is_auth_configured(), "cell 7: Android build CID must be configured")
+  debug_assert(and_c7.oauth.config.client_id == build_and_cid, "cell 7: Android client_id matches build default")
+
+  // Cell 8: Android env CID overrides build CID -> configured with env value
+  let env_and_cid = "77777-android-env.apps.googleusercontent.com"
+  let and_c8 = resolve_host_sync_controller(
+    [("ZAN_ANDROID_OAUTH_CLIENT_ID", env_and_cid)],
+    2,
+    default_android_client_id=build_and_cid,
+  )
+  debug_assert(and_c8.is_auth_configured(), "cell 8: Android env CID override must be configured")
+  debug_assert(and_c8.oauth.config.client_id == env_and_cid, "cell 8: Android client_id uses env override")
+}
+
+test "13. P1-2: update_settings bulk disable advances epoch, blocks queued HTTP, and allows clean re-enable + direct disable blocks late Android result" {
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 1000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-13", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let starts = signals::ref_new(0)
+  s.set_sync_worker_factory(fn() {
+    starts.v += 1
+    let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    sctx_ref.v = Some(sc)
+    Some(sw)
+  })
+  s.set_sync_feature_enabled(true)
+  let sc1 = match sctx_ref.v { Some(x) => x; None => panic("sc1") }
+  let ep = c.activate_session("tok-test", Some("alice@example.com"), now_ms=1000L)
+  debug_assert(s.request_sync(), "dispatch")
+  s.update_settings(mobile_core::MobileSettings::{ ..s.manager.v.settings, sync_feature_enabled: false })
+  debug_assert(!s.sync_feature_enabled() && !c.has_worker() && c.session_epoch() > ep, "bulk disable closed worker and advanced epoch")
+  let srv = MockServer::new()
+  debug_assert(pump_sync_once(sc1, c.epoch_atom, fn(r) { srv.handle(r) }), "drain")
+  debug_assert(srv.http_calls == 0, "queued RunSync executed 0 HTTP calls after bulk disable")
+  s.set_sync_feature_enabled(true)
+  debug_assert(starts.v == 2 && s.request_sync(), "re-enable spawned fresh worker and dispatched RunSync")
+  let sc2 = match sctx_ref.v { Some(x) => x; None => panic("sc2") }
+  debug_assert(pump_sync_once(sc2, c.epoch_atom, fn(r) { srv.handle(r) }) && srv.http_calls > 0, "fresh worker executed HTTP")
+  s.dispose()
+
+  let s2 = zan_mobile_app::MobileAppState::new(clock=fn() { 1000L })
+  let c2 = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-13", mobile_core::Platform::Android)
+  s2.attach_sync_controller(c2)
+  s2.set_sync_feature_enabled(true)
+  s2.set_android_play_auth_starter(fn(_rid, _cid, _scopes) { Ok(()) })
+  let id = must_ok(s2.start_sign_in())
+  s2.set_sync_feature_enabled(false)
+  let d = s2.complete_android_play_result(id, mobile_core::AndroidPlayResult::DirectAuthorized("tok-ok", ["https://www.googleapis.com/auth/drive.appdata"]))
+  debug_assert(d is mobile_core::AuthCallbackDecision::IgnoredStale(_) && !c2.is_signed_in() && s2.sync_auth_notice() == "", "direct disable blocks late Android result")
+  s2.dispose()
+}

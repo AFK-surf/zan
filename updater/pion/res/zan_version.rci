@@ -1,0 +1,4 @@
+// The version linked into Zan's Pion executables. A release build overwrites
+// this file in a temporary copy (scripts/release/win-pion-build.mjs).
+#define ZAN_VERSION_BIN 0,0,0,0
+#define ZAN_VERSION_STR "0.0.0"

@@ -1,0 +1,62 @@
+diff --git a/chrome/browser/resources/downloads/downloads.html b/chrome/browser/resources/downloads/downloads.html
+index 9129a9e46d831c481c2905054b7c000119761e7d..190ee15a5534c556c2e3dc75c22db3b95ce967f1 100644
+--- a/chrome/browser/resources/downloads/downloads.html
++++ b/chrome/browser/resources/downloads/downloads.html
+@@ -33,10 +33,10 @@
+       background: var(--color-webui-page-background);
+     }
+   </style>
++  <script type="module" blocking="render" src="downloads.js"></script>
+ </head>
+ <body>
+   <downloads-manager></downloads-manager>
+   <link rel="stylesheet" href="chrome://resources/css/text_defaults_md.css">
+-  <script type="module" src="downloads.js"></script>
+ </body>
+ </html>
+diff --git a/chrome/browser/resources/extensions/extensions.html b/chrome/browser/resources/extensions/extensions.html
+index ac398cfc332d7965ff19bc0a2353bfbaf1180ad9..0b1d6e582c01adaf4060d18604139766ed97218e 100644
+--- a/chrome/browser/resources/extensions/extensions.html
++++ b/chrome/browser/resources/extensions/extensions.html
+@@ -42,7 +42,7 @@
+       background: var(--color-webui-page-background);
+     }
+   </style>
+-  <script type="module" src="extensions.js"></script>
++  <script type="module" blocking="render" src="extensions.js"></script>
+ </head>
+ <body>
+   <extensions-manager></extensions-manager>
+diff --git a/chrome/browser/resources/history/history.html b/chrome/browser/resources/history/history.html
+index a8bed1117af7092175cad99c60afbabd3fe0ff32..28c40ffec70d0f70a728f74027317568feee8359 100644
+--- a/chrome/browser/resources/history/history.html
++++ b/chrome/browser/resources/history/history.html
+@@ -62,11 +62,11 @@
+       text-align: center;
+     }
+   </style>
++  <script type="module" blocking="render" src="history.js"></script>
+ </head>
+ <body class="loading">
+   <history-app id="history-app"></history-app>
+   <div id="app-shim">$i18n{loading}</div>
+   <link rel="stylesheet" href="chrome://resources/css/text_defaults_md.css">
+-  <script type="module" src="history.js"></script>
+ </body>
+ </html>
+diff --git a/chrome/browser/resources/settings/settings.html b/chrome/browser/resources/settings/settings.html
+index 333ca8a1bdf7f774f8eda3bd6fa1ed909de6a0a9..4bb12f21a0f9a55ba6ca0f10f0989c22fc1d9e7e 100644
+--- a/chrome/browser/resources/settings/settings.html
++++ b/chrome/browser/resources/settings/settings.html
+@@ -40,10 +40,10 @@
+     }
+ </if>
+   </style>
++  <script type="module" blocking="render" src="settings.js"></script>
+ </head>
+ <body>
+   <link rel="stylesheet" href="chrome://resources/css/text_defaults_md.css">
+-  <script type="module" src="settings.js"></script>
+   <settings-ui></settings-ui>
+ </body>
+ </html>

@@ -1,0 +1,54 @@
+[package]
+name = "zan_shell"
+version = "0.1.0"
+license = "MIT"
+
+[native]
+allow_deps = ["gpu"]
+
+[link]
+c_sources = ["src/zan_invar_bridge.c"]
+cc_flags = ["-O2", "-DZAN_SHELL_EXPORT_DIAG=1", "-I../../../engine/overlay/chrome/browser/ui/zan"]
+
+[dependencies]
+frame_log = { path = "../frame_log" }
+json = { std = true }
+strs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1af28bd711c633ba11795def5af1c72439", subdir = "packages/strs" }
+codec = { path = "../../deps/invar/packages/codec" }
+collections = { path = "../../deps/invar/packages/collections" }
+headless = { path = "../../deps/invar/packages/headless" }
+headless_core = { path = "../../deps/invar/packages/headless_core" }
+host = { path = "../../deps/invar/packages/host" }
+host_gpu3d = { path = "../../deps/invar/packages/host_gpu3d" }
+hostapi = { path = "../../deps/invar/packages/hostapi" }
+icons = { path = "../../deps/invar/packages/icons" }
+signals = { path = "../../deps/invar/packages/signals" }
+view = { path = "../../deps/invar/packages/view" }
+ui = { path = "../../deps/invar/packages/ui" }
+utf16 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "utf16-v0.1.2", subdir = "packages/utf16" }
+lg = { path = "../../deps/invar/packages/lg" }
+motion = { path = "../../deps/invar/packages/motion" }
+paint = { path = "../../deps/invar/packages/paint" }
+pixels = { path = "../../deps/invar/packages/pixels" }
+dmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dmath-v0.1.1", subdir = "packages/dmath" }
+text = { path = "../../deps/invar/packages/text" }
+proto = { path = "../proto" }
+shell_ui = { path = "../shell_ui" }
+
+[dev-dependencies]
+test_state = { path = "../test_state" }
+
+[link.macos]
+frameworks = [
+  "Foundation",
+  "Cocoa",
+  "Metal",
+  "QuartzCore",
+  "CoreText",
+  "CoreGraphics",
+  "ImageIO",
+  "AVFoundation",
+  "CoreMedia",
+  "CoreVideo",
+  "WebKit",
+]

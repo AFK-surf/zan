@@ -1,0 +1,510 @@
+///| Non-elevated machine checks never publish a per-user app directory.
+import "crypto"
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "os"
+import "proc"
+import "rand"
+import "win_ops"
+
+fn machine_bundle_in(w : World, install : String, version_file : String) -> Result[BundleVersion, String] {
+  let state = machine_state(w, install)
+  if state.committed != "" { validate_installer_version(state.committed)? }
+  match read_bundle_version(w, version_file) {
+    Ok(bundle) => Ok(bundle)
+    Err(e) => {
+      if state.committed == "" { return Err(e) }
+      Ok(BundleVersion::{ version: state.committed, engine_version: "", platform: "win32-x64" })
+    }
+  }
+}
+
+fn machine_bundle(w : World, install : String, version_file : String) -> Result[BundleVersion, String] {
+  if !eq_ignore_ascii_case(clean_path(install), machine_root()?) { return Err("machine installation outside PF64") }
+  machine_bundle_in(w, install, version_file)
+}
+
+fn machine_paths(user_data : String, version : String, from : String = "") -> Result[(String, String), String] {
+  validate_installer_version(version)?
+  if from != "" {
+    validate_installer_version(from)?
+    let base = path_join(mac_staging_root(user_data), "Zan-Delta-" + version)
+    return Ok((base + "-from-" + from + "-win32-x64.zdelta", base + "-latest.json"))
+  }
+  let prefix = path_join(mac_staging_root(user_data), "Zan-Setup-" + version)
+  Ok((prefix + "-win32-x64.exe", prefix + "-latest.json"))
+}
+
+fn machine_verify_file(w : World, path : String, size : Int64, sha : String) -> Result[Unit, String] {
+  let file = machine_open_input(w, path)?
+  let result = machine_transfer(w, file, None, size, sha)
+  let _ = fs::close(w, file)
+  result
+}
+
+fn machine_store_setup(w : World, source : String, dest : String, payload : FileArtifact) -> Result[Unit, String] {
+  let src = io_result(fs::open_read_nofollow(w, source))?
+  let tmp = fs::create_temp(w, path_dir(dest), ".setup-*.tmp")
+  let result = match tmp {
+    Err(e) => Err(e.message)
+    Ok(file) => {
+      let copied = machine_transfer(w, src, Some(file), payload.size, payload.sha256)
+      let closed = io_result(fs::close(w, file))
+      let publish = fn() -> Result[Unit, String] {
+        copied?
+        closed?
+        io_result(fs::rename(w, file.path, dest))
+      }
+      let committed = publish()
+      if committed.is_err() { let _ = fs::remove_file(w, file.path) }
+      committed
+    }
+  }
+  let _ = fs::close(w, src)
+  result
+}
+
+fn machine_drop_pending(w : World, data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
+  let (exe, env) = machine_paths(data, pending.version, from=pending.delta_from_version)?
+  io_result(fs::remove_file(w, mac_pending_path(data)))?
+  if eq_ignore_ascii_case(exe, pending.staged_path) { let _ = fs::remove_file(w, exe) }
+  if eq_ignore_ascii_case(env, pending.envelope_path) { let _ = fs::remove_file(w, env) }
+  Ok(())
+}
+
+fn machine_delta_for(artifact : PlatformArtifact, version : String) -> Result[DeltaArtifact, String] {
+  let size = if artifact.installer.size > 0L { artifact.installer.size } else { artifact.archive.size }
+  let d = match eligible_delta(artifact, version, size) {
+    Some(d) => d
+    None => return Err("no eligible machine delta")
+  }
+  validate_installer_version(d.from_version)?
+  validate_sha256(d.from_tree_sha256)?
+  validate_sha256(artifact.tree_sha256)?
+  validate_machine_payload(d.size, d.sha256)?
+  if d.url == "" { return Err("missing delta URL") }
+  Ok(d)
+}
+
+fn machine_delta_base(w : World, app : String, d : DeltaArtifact) -> Result[BundleTree, String] {
+  let base = scan_bundle_tree(w, app, "win32-x64", installed=true)?
+  if base.sha256 != d.from_tree_sha256 { return Err("machine delta base hash mismatch") }
+  Ok(base)
+}
+
+fn machine_delta_payload(d : DeltaArtifact) -> FileArtifact {
+  FileArtifact::{ url: d.url, size: d.size, sha256: d.sha256, label: "" }
+}
+
+fn machine_stage_payload(
+  w : World, ctx : UpdateContext, envelope : FetchedEnvelope, release : Manifest, artifact : PlatformArtifact,
+  effective : String, installed : String, resume : Bool, delta : Option[DeltaArtifact],
+) -> Result[Option[PendingAppUpdate], String] {
+  let (payload, from, layer) = match delta {
+    None => (artifact.installer, "", "full")
+    Some(d) => (machine_delta_payload(d), d.from_version, "delta")
+  }
+  let full = if artifact.installer.size > 0L { artifact.installer.size } else { artifact.archive.size }
+  validate_machine_payload(payload.size, payload.sha256)?
+  let (exe, env) = machine_paths(ctx.user_data, release.version, from=from)?
+  let dir = path_dir(exe)
+  fs_result(fs_ops::mkdir_p(dir, mode=448))?
+  if !machine_local_path(exe) || !(fs::lstat(w, dir) is Ok(info) && info.kind is fs::FileKind::Dir) {
+    return Err("invalid machine staging directory")
+  }
+  let reuse = mac_read_pending(w, ctx.user_data) is Ok(Some(old)) && old.method == "installer" &&
+  old.version == release.version && old.delta_from_version == from && old.installer_sha256 == payload.sha256 &&
+  eq_ignore_ascii_case(old.staged_path, exe) && machine_verify_file(w, exe, payload.size, payload.sha256).is_ok()
+  if !reuse {
+    write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=release.version, layer=layer, total=payload.size)?
+    let fallback = artifact_fallback_bases(ctx.base_urls, envelope.base_url)
+    let progress = download_progress_reporter(w, ctx, effective, release.version, layer)
+    let tmp = download_verified_artifact(w, envelope.base_url, payload.url, payload.sha256, payload.size,
+      on_progress=Some(progress), fallback_bases=fallback)?
+    let result = machine_store_setup(w, tmp, exe, payload)
+    let _ = fs::remove_file(w, tmp)
+    result?
+  }
+  if from != "" && machine_delta_failed(w, ctx.user_data, payload.sha256) {
+    return Err("machine delta failed activation")
+  }
+  fs_result(fs_ops::write_file_atomic(env, envelope.body.to_bytes(), mode=384))?
+  let pending = PendingAppUpdate::{
+    version: release.version, from_version: installed, delta_from_version: from,
+    engine_version: release.engine_version, tree_sha256: artifact.tree_sha256,
+    staged_path: exe, install_path: ctx.install, running_bundle_path: "",
+    method: "installer", installer_sha256: payload.sha256, envelope_path: env,
+    downloaded_bytes: payload.size, full_archive_bytes: full, ready_at: format_updater_time(ctx.now)?,
+    swapped: false, resume,
+  }
+  mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(pending))?
+  if fs::read_dir(w, dir) is Ok(entries) {
+    for entry in entries {
+      if entry.kind is fs::FileKind::File && (entry.name.starts_with("Zan-Setup-") || entry.name.starts_with("Zan-Delta-")) &&
+      !eq_ignore_ascii_case(entry.name, path_base(exe)) && !eq_ignore_ascii_case(entry.name, path_base(env)) {
+        let _ = fs::remove_file(w, path_join(dir, entry.name))
+      }
+    }
+  }
+  write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=release.version, layer=layer,
+    downloaded=payload.size, full_archive_bytes=full, message="Update " + release.version + " ready · Click Update to install")?
+  Ok(Some(pending))
+}
+
+fn machine_delta_failed(w : World, data : String, sha : String) -> Bool {
+  sha != "" && read_optional_updater_file(w, path_join(data, "updates/failed-delta")) is Ok(Some(failed)) && failed == sha
+}
+
+fn machine_record_delta_result(data : String, sha : String, code : Int) -> Unit {
+  // Do not continually select a patch whose reconstructed binaries failed
+  // verification. Busy and cancelled operations can be retried.
+  if code == 15 {
+    let _ = fs_ops::write_file_atomic(path_join(data, "updates/failed-delta"), sha.to_bytes(), mode=384)
+  }
+}
+
+fn machine_stage_update(
+  w : World, ctx : UpdateContext, envelope : FetchedEnvelope, release : Manifest, artifact : PlatformArtifact,
+  effective : String, installed : String, resume : Bool, state : MachineState,
+) -> Result[Option[PendingAppUpdate], String] {
+  let attempt = fn() -> Result[Option[PendingAppUpdate], String] {
+    if resume || !machine_complete(state, installed) { return Err("machine installation incomplete") }
+    let d = machine_delta_for(artifact, installed)?
+    if machine_delta_failed(w, ctx.user_data, d.sha256) {
+      return Err("machine delta failed activation")
+    }
+    let _ = machine_delta_base(w, path_join(ctx.install, state.app_dir), d)?
+    machine_stage_payload(w, ctx, envelope, release, artifact, effective, installed, false, Some(d))
+  }
+  match attempt() {
+    Ok(pending) => Ok(pending)
+    Err(reason) => {
+      let line = format_updater_time(ctx.now)? + " win32-x64 " + installed + " -> " + release.version + ": " + reason
+      let _ = fs_ops::write_file_atomic(path_join(ctx.user_data, "updates/last-delta-fallback.log"), (line + "\n").to_bytes(), mode=384)
+      machine_stage_payload(w, ctx, envelope, release, artifact, effective, installed, resume, None)
+    }
+  }
+}
+
+fn machine_check(
+  w : World, ctx : UpdateContext, envelope : FetchedEnvelope, release : Manifest, effective : String, bucket : Int64,
+) -> Result[Option[PendingAppUpdate], String] {
+  let state = machine_state(w, ctx.install)
+  let active = !release.paused && bucket < release.rollout_percent
+  launch_apply_hold(w, ctx.user_data, !active)
+  let installed = if state.committed != "" {
+    validate_installer_version(state.committed)?
+    if compare_semver(state.committed, effective)? > 0 { state.committed } else { effective }
+  } else {
+    effective
+  }
+  let cmp = compare_semver(release.version, installed)?
+  if active && cmp >= 0 {
+    if release.platforms.get("win32-x64") is Some(artifact) {
+      let plan = machine_plan(state, release.version, artifact.installer.sha256, "")
+      if plan is MachinePlan::Conflict {
+        if mac_read_pending(w, ctx.user_data) is Ok(Some(p)) && p.method == "installer" && p.version == release.version {
+          machine_drop_pending(w, ctx.user_data, p)?
+        }
+        write_workflow_status(w, ctx, effective, UpdateState::Error, version=release.version,
+          message="Machine installation conflict. Run Zan Setup to repair it.")?
+        return Ok(None)
+      }
+      let resume = plan is MachinePlan::Resume
+      if cmp > 0 || resume { return machine_stage_update(w, ctx, envelope, release, artifact, effective, installed, resume, state) }
+    } else if cmp > 0 { return Err("manifest missing win32-x64") }
+  }
+  if machine_complete(state, installed) && mac_read_pending(w, ctx.user_data) is Ok(Some(p)) &&
+  p.method == "installer" && p.resume && machine_same(p.version, installed) {
+    mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(PendingAppUpdate::{ ..p, resume: false }))?
+  }
+  if state.tree == "" || !state.intact {
+    write_workflow_status(w, ctx, effective, UpdateState::Error, message="Incomplete machine installation. Run Zan Setup to repair it.")?
+  } else if state.committed != "" && machine_complete(state, state.committed) && compare_semver(state.committed, effective)? > 0 {
+    write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=state.committed,
+      message="Update " + state.committed + " ready · Restart Zan to update")?
+  } else {
+    write_workflow_status(w, ctx, effective, UpdateState::UpToDate,
+      message=if active { "Zan " + effective + " is up to date." } else { "No update active for this channel." })?
+  }
+  Ok(None)
+}
+
+// A check may replace pending.json during UAC. Only retire the exact offer
+// that was installed, while holding the same lock used to publish it.
+fn machine_settle(w : World, data : String, applied : PendingAppUpdate) -> Result[Unit, String] {
+  with_update_lock(w, path_join(data, "updates/check.lock"), fn() -> Result[Unit, String] {
+    if mac_read_pending(w, data)? is Some(p) && marshal_pending_app_update(p) == marshal_pending_app_update(applied) {
+      machine_drop_pending(w, data, p)?
+      let version = p.version
+      write_update_status(data, marshal_update_status(UpdateStatus::{
+        state: "up_to_date", current_version: version, bundle_version: version, available_version: "",
+        layer: "", downloaded_bytes: 0L, full_archive_bytes: 0L, total_bytes: 0L,
+        checked_at: format_updater_time(clock_now_ms(w) / 1000L)?, message: "Zan " + version + " is up to date.",
+        source: "",
+      }))?
+    }
+    Ok(())
+  }, retries=80)
+}
+
+fn clear_last_check_at(w : World, data : String) -> Unit {
+  match read_optional_updater_file(w, update_state_file(data)) {
+    Ok(Some(raw)) => match parse_client_state(raw) {
+      Ok(state) => {
+        if state.last_check_at == "" { return }
+        let next = ClientState::{ ..state, last_check_at: "" }
+        let _ = mac_write_json(update_state_file(data), marshal_client_state(next))
+      }
+      Err(_) => ()
+    }
+    _ => ()
+  }
+}
+
+fn machine_same_offer(a : PendingAppUpdate, b : PendingAppUpdate) -> Bool {
+  a.method == b.method && a.version == b.version && a.delta_from_version == b.delta_from_version &&
+  a.installer_sha256 == b.installer_sha256 &&
+  eq_ignore_ascii_case(a.staged_path, b.staged_path) &&
+  eq_ignore_ascii_case(a.envelope_path, b.envelope_path)
+}
+
+fn machine_should_retire_pending_on_exit(code : Int) -> Bool {
+  code != 0 && code != 3 && code != 4 && code != 5 && code != 1223
+}
+
+fn machine_retire_failed_pending(w : World, data : String, failed : PendingAppUpdate) -> Unit {
+  let _ = with_update_lock(w, path_join(data, "updates/check.lock"), fn() -> Result[Unit, String] {
+    if mac_read_pending(w, data)? is Some(p) && machine_same_offer(p, failed) {
+      machine_drop_pending(w, data, p)?
+      clear_last_check_at(w, data)
+    }
+    Ok(())
+  }, retries=200)
+}
+
+// What the handoff verifies the staged envelope with: the production keys, and the E2E entry point's test key.
+fn machine_handoff_keys(trust : UpdaterTrust) -> Result[Array[UpdateKey], String] {
+  let keys = production_update_keys()?
+  if trust.test_key is Some(key) { keys.push(key) }
+  Ok(keys)
+}
+
+fn machine_service_unavailable(error : win_ops::WinOpsError) -> Bool {
+  match error {
+    win_ops::WinOpsError::NotFound(_)
+    | win_ops::WinOpsError::OsError(5L, _)
+    | win_ops::WinOpsError::OsError(1058L, _)
+    | win_ops::WinOpsError::OsError(1072L, _) => true
+    _ => false
+  }
+}
+
+fn machine_service_exit(win32 : Int, code : Int) -> Int {
+  if win32 == 0 { return 0 }
+  if win32 == 1066 && code > 0 { return code }
+  1
+}
+
+// Names in the shared inbox are enumerable. Derive the public name from a
+// private random journal token so copying another user's directory name cannot
+// direct cleanup at their request.
+fn machine_request_name(token : String) -> String {
+  let hash = crypto::Sha256::new()
+  hash.update(token.to_bytes())
+  MACHINE_REQUEST_PREFIX + hash.finalize_hex().slice(0, 32)
+}
+
+fn machine_remove_request(w : World, dir : String, journal : String) -> Result[Unit, String] {
+  match fs::lstat(w, dir) {
+    Ok(m) => if m.reparse_tag == 0 && m.kind is fs::FileKind::Dir { io_result(fs::remove_all(w, dir))? }
+    Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  setup_remove(w, journal)
+}
+
+fn machine_clear_request(w : World, inbox : String, journal : String) -> Result[Unit, String] {
+  if read_optional_updater_file(w, journal)? is Some(token) && validate_sha256(token).is_ok() {
+    machine_remove_request(w, path_join(inbox, machine_request_name(token)), journal)?
+  }
+  Ok(())
+}
+
+fn machine_copy_to_inbox(w : World, src_path : String, dst_path : String, payload : FileArtifact) -> Result[Unit, String] {
+  let src = machine_open_input(w, src_path)?
+  let dst = fs::open(w, dst_path, fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: true, nofollow: true })
+  let result = match dst {
+    Err(e) => Err(e.message)
+    Ok(out) => {
+      let copied = machine_transfer(w, src, Some(out), payload.size, payload.sha256)
+      let closed = io_result(fs::close(w, out))
+      match copied {
+        Err(e) => Err(e)
+        Ok(_) => closed
+      }
+    }
+  }
+  let _ = fs::close(w, src)
+  result
+}
+
+fn machine_wait_service(w : World) -> Result[Option[Int], String] {
+  let deadline = proc::monotonic_ms(w) + 600000L
+  let mut res = match win_ops::service_start_and_wait(MACHINE_SERVICE_NAME, 400L) {
+    Err(e) => if machine_service_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
+    Ok(result) => result
+  }
+  while !res.completed {
+    if proc::monotonic_ms(w) >= deadline { return Err("machine update service timed out") }
+    sleep_ms(w, 200)
+    res = match win_ops::service_query_status(MACHINE_SERVICE_NAME) {
+      Err(e) => if machine_service_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
+      Ok(result) => result
+    }
+  }
+  Ok(Some(machine_service_exit(res.win32_exit_code, res.service_exit_code)))
+}
+
+fn machine_is_local_conflict(state : MachineState, version : String, sha : String = "") -> Bool {
+  match machine_plan(state, version, sha, "") {
+    MachinePlan::Conflict | MachinePlan::Replay => true
+    _ => false
+  }
+}
+
+fn machine_service_wait_commit(
+  w : World, root : String, version : String, wait_service : () -> Result[Option[Int], String],
+  sha : String = "",
+) -> Result[Option[Int], String] {
+  let mut result = wait_service()?
+  // If we attached to a service instance that was already winding down before
+  // our request landed, start it once more while our request is in place.
+  if result is Some(0) && !machine_complete(machine_state(w, root), version) {
+    result = wait_service()?
+  }
+  let state = machine_state(w, root)
+  // If the service still exited 0 without committing (e.g. inbox saturated with
+  // 32 decoy req-* dirs), return None so machine_handoff falls back to UAC.
+  if result is Some(0) && !machine_complete(state, version) {
+    return Ok(None)
+  }
+  // Exit 17 from the shared inbox may come from another user's conflicting
+  // request. Only propagate it when local install state actually conflicts with
+  // this target version; otherwise fall back to UAC without retiring pending.
+  if result is Some(17) && !machine_complete(state, version) && !machine_is_local_conflict(state, version, sha) {
+    return Ok(None)
+  }
+  Ok(result)
+}
+
+// Publishes a verified request to the randomized ProgramData inbox and starts
+// the demand-start LocalSystem service without UAC. Returns Ok(None) when the
+// service or inbox is unavailable so machine_handoff falls back to runas UAC.
+fn machine_service_handoff(
+  w : World, root : String, data : String, env_path : String, payload_path : String,
+  payload : FileArtifact, version : String, installer_sha : String,
+) -> Result[Option[Int], String] {
+  match win_ops::service_query_status(MACHINE_SERVICE_NAME) {
+    Err(e) => if machine_service_unavailable(e) { return Ok(None) } else { return Err(e.message()) }
+    Ok(_) => ()
+  }
+  let inbox = match machine_inbox() {
+    Ok(dir) => dir
+    Err(_) => return Ok(None)
+  }
+  let journal = path_join(data, "updates/inbox-request")
+  let _ = machine_clear_request(w, inbox, journal)
+  let token = io_result(rand::random_hex(w, 32))?
+  let dir = path_join(inbox, machine_request_name(token))
+  if !(fs::create_dir(w, dir) is Ok(true)) { return Ok(None) }
+  if setup_atomic(journal, token) is Err(_) {
+    let _ = fs::remove_dir(w, dir)
+    return Ok(None)
+  }
+  let submit = fn() -> Result[Option[Int], String] {
+    let raw_env = machine_read(w, env_path, MAX_RELEASE_MANIFEST_BYTES.to_int())?
+    machine_copy_to_inbox(w, payload_path, path_join(dir, "payload.bin"), payload)?
+    setup_atomic(path_join(dir, "envelope.json"), raw_env)?
+    machine_service_wait_commit(w, root, version, fn() -> Result[Option[Int], String] {
+      machine_wait_service(w)
+    }, sha=installer_sha)
+  }
+  let result = submit()
+  let _ = machine_remove_request(w, dir, journal)
+  result
+}
+
+// `trust` is release_trust() in every release build (updater_main: fixed by the entry point, nothing read at run time);
+// updater_e2e's also admits its test key, as machine-apply does.
+fn machine_handoff(w : World, data : String, pending : PendingAppUpdate, trust : UpdaterTrust) -> Result[Int, String] {
+  let delta = pending.delta_from_version != ""
+  let root = machine_root()?
+  if !eq_ignore_ascii_case(pending.install_path, root) { return Err("machine update targets another installation") }
+  let (updater, publisher) = machine_updater_for_client(w, root, trust)?
+  let keys = machine_handoff_keys(trust)?
+  let (exe, env) = machine_paths(data, pending.version, from=pending.delta_from_version)?
+  if !eq_ignore_ascii_case(pending.staged_path, exe) || !eq_ignore_ascii_case(pending.envelope_path, env) {
+    return Err("pending machine files outside staging")
+  }
+  let validate = fn() -> Result[(FileArtifact, String), String] {
+    let signed = verify_update_envelope(machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?,
+      keys, empty_machine_watermark(), clock_now_ms(w) / 1000L, false)?
+    let release = signed.manifest
+    if release.paused || release.version != pending.version { return Err("pending release no longer active") }
+    let artifact = match release.platforms.get("win32-x64") {
+      Some(a) => a
+      None => return Err("missing Windows release")
+    }
+    let payload = if delta {
+      let d = machine_delta_for(artifact, pending.delta_from_version)?
+      if d.from_version != pending.delta_from_version || pending.tree_sha256 != artifact.tree_sha256 {
+        return Err("pending delta metadata mismatch")
+      }
+      machine_delta_payload(d)
+    } else { artifact.installer }
+    if payload.sha256 != pending.installer_sha256 || payload.size != pending.downloaded_bytes {
+      return Err("pending payload does not match signed release")
+    }
+    if delta && machine_delta_failed(w, data, payload.sha256) {
+      return Err("machine delta already failed activation")
+    }
+    machine_verify_file(w, exe, payload.size, payload.sha256)?
+    if !delta { machine_trusts(publisher, exe)? }
+    Ok((payload, artifact.installer.sha256))
+  }
+  let (payload, installer_sha) = match validate() {
+    Ok(pair) => pair
+    Err(err) => {
+      machine_retire_failed_pending(w, data, pending)
+      return Err(err)
+    }
+  }
+  io_result(os::chdir(w, root))?
+  let code = match machine_service_handoff(w, root, data, env, exe, payload, pending.version, installer_sha)? {
+    Some(code) => code
+    None => {
+      let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]
+      let options = win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: root }
+      match win_ops::run_elevated_with_options(updater, args, options) {
+        Err(win_ops::WinOpsError::Cancelled) => return machine_exit(w, 1223, "administrator approval cancelled")
+        Err(error) => return Err(error.message())
+        Ok(code) => code
+      }
+    }
+  }
+  if delta { machine_record_delta_result(data, payload.sha256, code) }
+  if code == 17 && machine_complete(machine_state(w, root), pending.version) {
+    let _ = machine_settle(w, data, pending)
+    return Ok(0)
+  }
+  if code != 0 {
+    if machine_should_retire_pending_on_exit(code) {
+      machine_retire_failed_pending(w, data, pending)
+    }
+    return machine_exit(w, code, "elevated updater failed")
+  }
+  if !machine_complete(machine_state(w, root), pending.version) { return Err("machine update did not commit") }
+  let _ = machine_settle(w, data, pending)
+  Ok(0)
+}

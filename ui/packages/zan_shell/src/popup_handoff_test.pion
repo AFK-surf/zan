@@ -1,0 +1,613 @@
+import "signals"
+import "ui"
+import "view"
+import "lg"
+
+fn r2_drop() -> String {
+  review_snapshot(false,"").replace("{\"id\":1,\"title\":\"Opener\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}", "")
+}
+fn r2_snapshot(extra : String, step : String) -> String {
+  let raw = if step == "removed" { r2_drop() } else if step == "kept" {review_snapshot(false,"")}
+  else if step == "moved" {review_snapshot(false,"").replace("\"tabs\":[","\"tabs\":[{\"id\":2,\"title\":\"Another\",\"url\":\"https://example.net\",\"spaceId\":\"w\"},")}
+  else {review_snapshot(true,"")}
+  raw.slice(0,raw.length()-1)+extra+"}"
+}
+
+fn r2_focus_check(step : String) -> Unit {
+  let calls : Array[(String,String)] = []
+  let store = SidebarStore::new(611,fn(m,p){calls.push((m,p))},fn(_,_,_,_) {()})
+  store.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+  let t = ui::Tester::tree(fn(root){
+    build_sidebar_view(root,store)
+    root.says(view::Live::Is(Some(view::said(view::Role::Region,label="R2 sidebar root")))) |> ignore
+  },w=180.0,h=600.0,theme=lg::ui_theme)
+  t.run_for(150.0)
+  review_open(store,t,calls)
+  if step == "removed_first" {
+    store.apply_snapshot(parse_snapshot_json(r2_snapshot("", "removed")))
+    t.run_for(100.0)
+  }
+  let at_receipt = if step == "later" {"kept"} else if step == "removed_first" {"removed"} else {step}
+  store.apply_snapshot(parse_snapshot_json(r2_snapshot(review_receipt("escape"), at_receipt)))
+  t.run_for(100.0)
+  let expect_row = step == "moved" || step == "later"
+  let correct = if expect_row { t.get(view::Role::Tab,label="Opener").focused } else {t.get(view::Role::Region,label="R2 sidebar root").focused}
+  debug_assert(correct,step+" initial focus="+t.focus_said())
+  if step == "later" {
+    store.apply_snapshot(parse_snapshot_json(review_snapshot(true,"")))
+    t.run_for(100.0)
+    let safe = t.get(view::Role::Region,label="R2 sidebar root").focused || (t.query(view::Role::Tab,label="Opener") is Some(node) && node.focused)
+    debug_assert(safe,"late reorder moved focus to "+t.focus_said())
+  }
+  t.dispose()
+}
+
+test "R2independent two native menus require close and geometry in separate generations" {
+  for reply_first in [false,true] {
+    let calls : Array[(String,String)] = []
+    let st = SidebarStore::new(604,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+    let snap = r2_snapshot("","moved")
+    st.apply_snapshot(parse_snapshot_json(snap))
+    let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+    t.run_for(150.0)
+    review_open(st,t,calls)
+    calls.clear()
+    let (x,y,w,h) = t.get(view::Role::Tab,label="Another").rect
+    t.right_click(x+w/2.0,y+h/2.0)
+    t.run_for(100.0)
+    debug_assert(calls.length()==1 && calls[0].0=="popupClose","B must wait for A to relinquish the native root")
+    st.track_invoke(3L,"popupClose")
+    if reply_first { st.handle_invoke_reply(3L,true,"true") }
+    st.apply_snapshot(parse_snapshot_json(r2_snapshot(review_receipt("outside"),"moved")))
+    if !reply_first { st.handle_invoke_reply(3L,true,"true") }
+    debug_assert(calls.length()==2 && calls[1].0=="popupGeometry","new host revision queried once")
+    st.track_invoke(4L,"popupGeometry")
+    st.handle_invoke_reply(4L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+    t.run_for(100.0)
+    debug_assert(calls.length()==3 && calls[2].0=="popupOpen","B opens on the native surface")
+    st.track_invoke(5L,"popupOpen")
+    st.handle_invoke_reply(5L,true,"15")
+    t.run_for(100.0)
+    debug_assert(st.context_menu_target_id.untracked()=="2" && st.popup.presented.untracked() &&
+      t.query(view::Role::Region,label="Sidebar Context Menu") is None,"B moved beyond the sidebar")
+    t.dispose()
+  }
+}
+
+test "R2independent focus removed" {r2_focus_check("removed")}
+
+test "R2independent focus moved" {r2_focus_check("moved")}
+
+test "R2independent focus recycled" {r2_focus_check("recycled")}
+
+test "R2independent focus later" {r2_focus_check("later")}
+
+test "R2independent deletion preceded the delayed Escape receipt" {r2_focus_check("removed_first")}
+
+/// The most opaque the sidebar's own menu card is drawn over `ms` of 120 Hz frames (0 when it is never drawn): its own
+/// opacity and its group's (the reveal fades the card as one layer, View::group_alpha).
+fn r2_card_alpha(t : ui::Tester, tree : Option[view::Tree], ms : Double) -> Double {
+  guard tree is Some(tree) else { return -1.0 }
+  let ground = sidebar_menu_ground_for(false)
+  let mut most = 0.0
+  let mut at = 0.0
+  while at < ms {
+    t.frame(ms=1000.0 / 120.0)
+    for d in t.drawn() {
+      if d.radius == CTX_CARD_R && d.ground == ground {
+        let seen = d.alpha * tree.group_alpha_of(d.id)
+        if seen > most { most = seen }
+      }
+    }
+    at += 1000.0 / 120.0
+  }
+  most
+}
+
+test "R2independent a menu asked of the host's popup paints no frame of the sidebar's own card on its way there" {
+  let calls : Array[(String,String)] = []
+  let st = SidebarStore::new(612,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+  st.apply_snapshot(parse_snapshot_json(r2_snapshot("","moved")))
+  let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+  t.run_for(150.0)
+  // The first menu: asked, placed, shown by the host.
+  let (ox,oy,ow,oh) = t.get(view::Role::Tab,label="Opener").rect
+  t.right_click(ox+ow/2.0,oy+oh/2.0)
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"first menu: unpainted while the host is asked where it may lie")
+  st.track_invoke(1L,"popupGeometry")
+  st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"first menu: unpainted while the host opens its popup")
+  debug_assert(calls[calls.length()-1].0 == "popupOpen","the card is still measured for the popup")
+  st.track_invoke(2L,"popupOpen")
+  st.handle_invoke_reply(2L,true,"14")
+  debug_assert(r2_card_alpha(t,tree.v,120.0) == 0.0,"first menu: the host's popup alone shows it")
+  // Another row's over it: the host closes the first, is asked again, opens the second (three round trips).
+  let (x,y,w,h) = t.get(view::Role::Tab,label="Another").rect
+  t.right_click(x+w/2.0,y+h/2.0)
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"second menu: unpainted while the host closes the first")
+  st.track_invoke(3L,"popupClose")
+  st.handle_invoke_reply(3L,true,"true")
+  st.apply_snapshot(parse_snapshot_json(r2_snapshot(review_receipt("outside"),"moved")))
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"second menu: unpainted while the host is asked where it may lie")
+  st.track_invoke(4L,"popupGeometry")
+  st.handle_invoke_reply(4L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"second menu: unpainted while the host opens its popup")
+  st.track_invoke(5L,"popupOpen")
+  st.handle_invoke_reply(5L,true,"15")
+  debug_assert(r2_card_alpha(t,tree.v,120.0) == 0.0 && st.popup.presented.untracked(),"second menu: the host's popup alone shows it")
+  t.dispose()
+}
+
+test "R2independent a host that never answers or refuses still leaves the sidebar's own menu on screen" {
+  for refused in [false,true] {
+    let calls : Array[(String,String)] = []
+    let st = SidebarStore::new(613,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+    st.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+    let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+    t.run_for(150.0)
+    let (x,y,w,h) = t.get(view::Role::Tab,label="Opener").rect
+    t.right_click(x+w/2.0,y+h/2.0)
+    debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"unpainted while the host may yet take it")
+    if refused {
+      st.track_invoke(1L,"popupGeometry")
+      st.handle_invoke_reply(1L,false,"\"unsupported\"")
+      debug_assert(r2_card_alpha(t,tree.v,200.0) > 0.99,"refused: the sidebar's own menu shows at once")
+    } else {
+      debug_assert(r2_card_alpha(t,tree.v,POPUP_HOLD_MS + 200.0) > 0.99,"no answer: the sidebar's own menu shows after the wait")
+    }
+    debug_assert(st.context_menu_kind.untracked() == "tab","the menu stays open")
+    t.dispose()
+  }
+}
+
+/// What of the sidebar's own menu is read out: `card` (its own name), and whether any "Dismiss" button is.
+fn r2_menu_said(t : ui::Tester, card : (view::Role, String)) -> (Bool, Bool) {
+  let scrim = t.query(view::Role::Button,label="Dismiss Context Menu") is Some(_) ||
+  t.query(view::Role::Button,label="Dismiss Site Controls") is Some(_)
+  (t.query(card.0,label=card.1) is Some(_), scrim)
+}
+
+test "R2independent the sidebar's own card is not read out, focused or pressed until it is seen" {
+  let caps = ",\"hostCaps\":{\"popupV1\":true,\"siteInfoV2\":true},\"activeUrl\":\"https://example.org/\",\"activeSecurityLevel\":\"secure\""
+  for kind in ["tab", "tabKeys", "siteControls", "app", "appKeys"] {
+    let card = if kind != "siteControls" { (view::Role::Region,"Sidebar Context Menu") } else { (view::Role::Dialog,"Site Controls") }
+    let is_app = kind == "app" || kind == "appKeys"
+    for refused in [false,true] {
+      let calls : Array[String] = []
+      let st = SidebarStore::new(614,fn(m,_){calls.push(m)},fn(_,_,_,_){()})
+      st.apply_snapshot(parse_snapshot_json(r2_snapshot(caps,"kept")))
+      let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+      let t = if is_app {
+        ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,platform=3,keys=3,theme=lg::ui_theme)
+      } else {
+        ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,theme=lg::ui_theme)
+      }
+      guard tree.v is Some(tree) else { panic("no tree") }
+      t.run_for(150.0)
+      let open = fn() {
+        if kind == "tab" {
+          let (x,y,w,h) = t.get(view::Role::Tab,label="Opener").rect
+          t.right_click(x+w/2.0,y+h/2.0)
+        } else if kind == "tabKeys" {
+          for _ in 0..60 { if !t.get(view::Role::Tab,label="Opener").focused { t.tab() } }
+          t.key(ui::key_code_f10,mods=ui::mod_shift_key)
+        } else if kind == "app" {
+          t.click(view::Role::Button,label="Zan Menu")
+        } else if kind == "appKeys" {
+          for _ in 0..60 { if !t.get(view::Role::Button,label="Zan Menu").focused { t.tab() } }
+          t.key(ui::key_code_enter)
+        } else {
+          let (x,y,w,h) = t.get(view::Role::Region,label="Address Bar Host").rect
+          t.move_to(x+w/2.0,y+h/2.0)
+          t.run_for(250.0)
+          t.click(view::Role::Button,label="Site Controls")
+        }
+      }
+      // While it waits: neither it nor its scrim is there for a screen reader, and the keys stay where they were.
+      open()
+      debug_assert(st.popup_holds_menu(),kind+": asked of the host's popup")
+      for _ in 0..12 {
+        t.frame(ms=1000.0/120.0)
+        debug_assert(r2_menu_said(t,card) == (false,false),kind+": read out before it is seen")
+        if is_app {
+          debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,kind+": Settings exposed before it is seen")
+        }
+        debug_assert(tree.focused_now().0 is None,kind+": the unseen card took the keys: "+t.focus_said())
+      }
+      // It is there, whole and with the keys, from the first frame it is held no more.
+      if refused {
+        st.track_invoke(1L,"popupGeometry")
+        st.handle_invoke_reply(1L,false,"\"unsupported\"")
+      }
+      let mut frames = 0
+      while st.popup_holds_menu() && frames < 60 { t.frame(ms=1000.0/120.0); frames += 1 }
+      debug_assert(!st.popup_holds_menu(),kind+": the wait has an end")
+      t.frame(ms=1000.0/120.0)
+      debug_assert(r2_menu_said(t,card) == (true,true),kind+": read out as soon as it shows")
+      if is_app {
+        debug_assert(t.query(view::Role::MenuItem,label="Settings") is Some(_),kind+": Settings read out as soon as it shows")
+      }
+      t.key(ui::key_code_down)
+      t.run_for(300.0)
+      let (cx,cy,cw,ch) = t.get(card.0,label=card.1).rect
+      guard t.focused() is Some(row) else { panic(kind+": it has the keys as it shows") }
+      let (fx,fy,fw,fh) = row.rect
+      debug_assert(fx >= cx && fy >= cy && fx+fw <= cx+cw && fy+fh <= cy+ch,kind+": the arrows walk its rows: "+t.focus_said())
+      // A press where the unseen card lies is one outside it: it runs no row, and closes the menu.
+      st.close_context_menu()
+      t.run_for(300.0)
+      open()
+      debug_assert(st.popup_holds_menu(),kind+": asked again")
+      t.frame(ms=1000.0/120.0)
+      calls.clear()
+      t.key(ui::key_code_down)
+      debug_assert(tree.focused_now().0 is None,kind+": the arrows reach no row of the unseen card: "+t.focus_said())
+      t.press_at(cx+cw/2.0,cy+ch/2.0)
+      t.release(cx+cw/2.0,cy+ch/2.0)
+      debug_assert(st.context_menu_kind.untracked() == "",kind+": a press there closes the menu")
+      for m in calls { debug_assert(m == "setSidebarTransientOpen",kind+": a press there runs a row: "+m) }
+      // Escape closes it while it waits, as once it is seen.
+      t.run_for(300.0)
+      open()
+      debug_assert(st.popup_holds_menu(),kind+": asked a third time")
+      t.frame(ms=1000.0/120.0)
+      t.key(ui::key_escape)
+      debug_assert(st.context_menu_kind.untracked() == "",kind+": Escape closes the unseen menu")
+      t.dispose()
+    }
+  }
+}
+
+test "R2independent Escape or a press outside gives the keys back while the menu waits, as once it is seen" {
+  let caps = ",\"hostCaps\":{\"popupV1\":true}"
+  for by_keys in [false,true] {
+    for held in [true,false] {
+      for escape in [true,false] {
+        let at = (if by_keys { "by keys" } else { "by pointer" }) + (if held { ", waiting" } else { ", seen" }) + (if escape { ", Escape" } else { ", a press outside" })
+        let st = SidebarStore::new(617,fn(_,_){()},fn(_,_,_,_){()})
+        st.apply_snapshot(parse_snapshot_json(r2_snapshot(caps,"kept")))
+        let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=240.0,h=600.0,theme=lg::ui_theme)
+        t.run_for(150.0)
+        if by_keys {
+          for _ in 0..60 { if !t.get(view::Role::Tab,label="Opener").focused { t.tab() } }
+          t.key(ui::key_code_f10,mods=ui::mod_shift_key)
+        } else {
+          let (x,y,w,h) = t.get(view::Role::Tab,label="Opener").rect
+          t.right_click(x+w/2.0,y+h/2.0)
+        }
+        t.run_for(if held { 30.0 } else { POPUP_HOLD_MS + 200.0 })
+        debug_assert(st.popup_holds_menu() == held,at+": the wait")
+        if escape { t.key(ui::key_escape) } else { t.press_at(120.0,560.0); t.release(120.0,560.0) }
+        debug_assert(st.context_menu_kind.untracked() == "",at+": closed")
+        for _ in 0..50 {
+          t.frame(ms=1000.0/120.0)
+          debug_assert(!held || r2_menu_said(t,(view::Role::Region,"Sidebar Context Menu")) == (false,false),at+": read out though it never showed")
+          debug_assert(t.get(view::Role::Tab,label="Opener").focused == escape,at+": the row has the keys again: "+t.focus_said())
+          debug_assert(escape || t.focused() is None,at+": the menu on its way out took the keys: "+t.focus_said())
+        }
+        t.dispose()
+      }
+    }
+  }
+}
+
+/// Two Spaces, the second's tab "Docs" to be found in the Library's own column of it.
+fn r2_columns_snapshot() -> String {
+  "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12,\"sidebarWidth\":240,\"sidebarPushDocked\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720,\"hostCaps\":{\"sidebarPushV1\":true,\"popupV1\":true}," +
+  "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]," +
+  "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+  "\"tabs\":[{\"id\":12,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"},{\"id\":22,\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"pinned\":false,\"spaceId\":\"sp-b\"}]}"
+}
+
+test "R2independent a card on screen keeps its rows, its keys and its presses as its own menu is asked for again" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(618,fn(_,_){()},fn(_,_,_,_){()})
+    store.apply_snapshot(parse_snapshot_json(r2_columns_snapshot()))
+    let t = lib_tester(store,960.0)
+    t.draw()
+    lib_cols_open(t)
+    let work = t.get(view::Role::Group,label="Space Work Column")
+    let (x,y,w,h) = t.get(view::Role::Button,label="Docs",within=work).rect
+    let ask = fn() { t.right_click(x+w/2.0,y+h/2.0) }
+    let card = (view::Role::Region,"Sidebar Context Menu")
+    ask()
+    t.run_for(POPUP_HOLD_MS + 200.0)
+    debug_assert(r2_menu_said(t,card) == (true,true),"the sidebar's own card shows after the wait")
+    t.key(ui::key_code_down)
+    let row = t.focus_said()
+    debug_assert(t.focused() is Some(_),"its first row has the keys")
+    // Asked for again with no close between: it waits for the host anew, the card still on screen.
+    ask()
+    debug_assert(store.popup_holds_menu(),"it waits again")
+    for _ in 0..12 {
+      t.frame(ms=1000.0/120.0)
+      debug_assert(r2_menu_said(t,card) == (true,true),"still read out")
+      debug_assert(t.focus_said() == row,"the same row has the keys: "+t.focus_said()+", was "+row)
+    }
+    t.key(ui::key_code_down)
+    debug_assert(store.popup_holds_menu() && t.focused() is Some(_) && t.focus_said() != row,"the arrows walk on while it waits: "+t.focus_said())
+    // A press on the card is the card's: not one outside it, which would close the menu.
+    let (cx,cy,cw,_) = t.get(card.0,label=card.1).rect
+    t.press_at(cx+cw/2.0,cy+1.0)
+    t.release(cx+cw/2.0,cy+1.0)
+    debug_assert(store.popup_holds_menu() && store.context_menu_kind.untracked() == "tab","a press on it stays its own")
+    t.dispose()
+  })
+}
+
+test "R2independent app menu asked of the host's popup measures for popupOpen while staying unpainted and out of a11y" {
+  let calls : Array[(String,String)] = []
+  let st = SidebarStore::new(619,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+  st.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+  let tree : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root){tree.v = Some(root.tree); build_sidebar_view(root,st)}, w=240.0,h=600.0,platform=3,keys=3,theme=lg::ui_theme)
+  t.run_for(150.0)
+  t.click(view::Role::Button,label="Zan Menu")
+  debug_assert(st.popup_holds_menu(),"app menu waits for host popup")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"app menu unpainted while waiting for popupGeometry")
+  debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,"Settings hidden from a11y while waiting for popupGeometry")
+  st.track_invoke(1L,"popupGeometry")
+  st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  debug_assert(r2_card_alpha(t,tree.v,60.0) == 0.0,"app menu unpainted while waiting for popupOpen")
+  debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,"Settings hidden from a11y while waiting for popupOpen")
+  debug_assert(calls.length() > 0 && calls[calls.length()-1].0 == "popupOpen","measured(h) still fires while held so popupOpen is sent")
+  st.track_invoke(2L,"popupOpen")
+  st.handle_invoke_reply(2L,true,"16")
+  debug_assert(r2_card_alpha(t,tree.v,120.0) == 0.0 && st.popup.presented.untracked(),"host popup alone shows app menu")
+  debug_assert(t.query(view::Role::MenuItem,label="Settings") is None,"Settings stays absent from sidebar a11y once presented")
+  t.dispose()
+}
+
+/// A sidebar with one of each that opens a menu.
+fn r2_openers_snapshot(more : String) -> String {
+  msel_snapshot("w",false,1,0,",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"favorites\":[{\"id\":\"fa\",\"title\":\"Fav\",\"url\":\"https://fa.test/\"}]," +
+    "\"hostCaps\":{\"popupV1\":true,\"siteInfoV2\":true,\"updateSpaceV1\":true},\"activeUrl\":\"https://example.org/\",\"activeSecurityLevel\":\"secure\",\"downloads\":" + dm_list([dm_item("complete",can_open=true)]) + more)
+}
+
+/// Every way to a menu asked of the host's popup (`begin_popup`): the menu's kind, where what opens it lies, its name.
+/// Escape gives the keys back to it, by the pointer and by the keys, while the menu waits, once the sidebar shows its own, and
+/// once the host shows it in its popup (which takes the Escape and says so).
+fn r2_escape_gives_back(openers : Array[(String, String, String)]) -> Unit {
+  with_zan_test_globals(fn() {
+    for c in openers {
+      let (kind,place,name) = c
+      for by_keys in [false,true] {
+        for how in ["waiting","seen","in the host's popup"] {
+          let at = kind + " of " + place + " " + name + (if by_keys { ", by keys" } else { ", by pointer" }) + ", " + how
+          let calls : Array[(String, String)] = []
+          let st = SidebarStore::new(619,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+          st.apply_snapshot(parse_snapshot_json(r2_openers_snapshot("")))
+          // (the app menu's button is the sidebar's where the system has no menu bar)
+          let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=if place == "column" { 960.0 } else { 260.0 },h=760.0,platform=if kind == "app" { 3 } else { 0 },theme=lg::ui_theme)
+          t.run_for(250.0)
+          let rest = fn(role : view::Role, label : String) {
+            let (x,y,w,h) = t.get(role,label~).rect
+            t.move_to(x+w/2.0,y+h/2.0)
+            t.run_for(500.0)
+          }
+          if kind == "tabs" { msel_click(t,"Beta",ui::mod_cmd) }
+          if kind == "siteControls" { rest(view::Role::Region,"Address Bar Host") }
+          if place == "head" { rest(view::Role::Button,"Hide Pinned Tabs of Work") }
+          if place == "peek" { rest(view::Role::Button,"Library") }
+          if place == "library" { lib_open(t,section="Downloads") }
+          if place == "column" { lib_cols_open(t) }
+          let opener = fn() -> ui::SemNode {
+            if place == "column" { t.get(view::Role::Button,label=name,within=t.get(view::Role::Group,label="Space Work Column")) }
+            else if t.all(view::Role::Tab,has=name).length() > 0 { t.all(view::Role::Tab,has=name)[0] }
+            else { t.all(view::Role::Button,has=name)[0] }
+          }
+          let (x,y,w,h) = opener().rect
+          let presses = place == "button" || place == "head"
+          if by_keys {
+            if t.all(view::Role::Tab,has=name).length() == 1 { t.act(view::Role::Tab,view::Action::Focus,has=name) }
+            else if t.all(view::Role::Button,has=name).length() == 1 { t.act(view::Role::Button,view::Action::Focus,has=name) }
+            else { for _ in 0..200 { if !opener().focused { t.tab() } } }
+            debug_assert(opener().focused,at+": has the keys: "+t.focus_said())
+            if presses { t.key(ui::key_enter) } else { t.key(ui::key_code_f10,mods=ui::mod_shift_key) }
+          } else if presses {
+            t.move_to(x+w/2.0,y+h/2.0)
+            t.press_at(x+w/2.0,y+h/2.0)
+            t.release(x+w/2.0,y+h/2.0)
+          } else {
+            t.move_to(x+w*0.4,y+h/2.0)
+            t.right_click(x+w*0.4,y+h/2.0)
+            // (off the row: under a pointer at rest its close button would go and come within the few frames)
+            if place == "row" { t.move_to(x+w*0.4,20.0) }
+          }
+          t.run_for(if how == "seen" { POPUP_HOLD_MS + 200.0 } else { 30.0 })
+          debug_assert(st.context_menu_kind.untracked() == kind && st.popup_holds_menu() == (how != "seen"),at+": open: "+st.context_menu_kind.untracked())
+          // (a page renamed meanwhile, before the Escape or with its answer: its column's rows are made anew)
+          let renamed = fn(more : String) { st.apply_snapshot(parse_snapshot_json(r2_openers_snapshot(more).replace("Gamma","Renamed"))) }
+          if how == "in the host's popup" {
+            let id = popup_id(st.popup.epoch.v)
+            st.track_invoke(1L,"popupGeometry")
+            st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080}")
+            t.run_for(100.0)
+            if place == "column" {
+              let want_src = "\"inputSource\":\"" + (if by_keys { "keyboard" } else { "pointer" }) + "\""
+              let mut saw_src = false
+              for call in calls {
+                if call.0 == "popupOpen" && call.1.contains(want_src) { saw_src = true }
+              }
+              debug_assert(saw_src, at + ": popupOpen inputSource matches " + want_src)
+            }
+            st.track_invoke(2L,"popupOpen")
+            st.handle_invoke_reply(2L,true,"14")
+            t.run_for(200.0)
+            debug_assert(st.popup.presented.untracked(),at+": the host's popup has the menu")
+            renamed(",\"popupClosed\":{\"popupId\":\"" + id + "\",\"openerToken\":\"" + id + "\",\"generation\":14,\"reason\":\"escape\",\"restoreFocus\":true}")
+          } else {
+            renamed("")
+            t.run_for(20.0)
+            t.key(ui::key_escape)
+          }
+          debug_assert(st.context_menu_kind.untracked() == "",at+": closed")
+          for i in 0..40 {
+            t.frame(ms=1000.0/120.0)
+            debug_assert(opener().focused,at+": has the keys again: "+t.focus_said())
+            // (the host's next word, nothing the sidebar draws changed by it)
+            if i == 20 && how == "in the host's popup" { renamed("") }
+          }
+          t.dispose()
+        }
+      }
+    }
+  })
+}
+
+test "R2independent Escape gives the keys back to what opened a menu: a row's" {
+  r2_escape_gives_back([("tab","row","Notes"),("tabs","row","Beta"),("fitem","row","Saved link"),("folder","row","Reading"),("favorite","row","Fav")])
+}
+
+test "R2independent Escape gives the keys back to what opened a menu: a button's and a Space's" {
+  r2_escape_gives_back([("siteControls","button","Site Controls"),("create","button","Create New"),("app","button","Zan Menu"),("space","title","Pinned Tabs of Work"),("space","foot","Space Home")])
+}
+
+test "R2independent Escape gives the keys back to what opened a menu: the Library's" {
+  r2_escape_gives_back([("download","library","report.pdf"),("tab","column","Notes"),("folder","column","Reading"),("fitem","column","Saved link")])
+}
+
+test "R2independent Escape in the host popup of Space header ... returns keyboard focus to ... instead of sidebar root" {
+  with_zan_test_globals(fn() {
+    for by_keys in [false, true] {
+      let at = if by_keys { "by keys" } else { "by pointer" }
+      let st = SidebarStore::new(620, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st.apply_snapshot(parse_snapshot_json(r2_openers_snapshot("")))
+      let t = ui::Tester::tree(fn(root) {
+        build_sidebar_view(root, st)
+        root.says(view::Live::Is(Some(view::said(view::Role::Region, label="Space More Root")))) |> ignore
+      }, w=260.0, h=760.0, platform=0, theme=lg::ui_theme)
+      t.run_for(250.0)
+      let (hx, hy, _, hh) = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+      if by_keys {
+        t.act(view::Role::Button, view::Action::Focus, label="Hide Pinned Tabs of Work")
+        t.run_for(250.0)
+        t.act(view::Role::Button, view::Action::Focus, label="Space Options for Work")
+        t.run_for(50.0)
+        debug_assert(t.get(view::Role::Button, label="Space Options for Work").focused, at + ": focused ...")
+        t.key(ui::key_enter)
+      } else {
+        t.move_to(hx + 60.0, hy + hh / 2.0)
+        t.run_for(300.0)
+        t.click(view::Role::Button, label="Space Options for Work")
+      }
+      t.run_for(30.0)
+      debug_assert(st.context_menu_kind.untracked() == "space" && st.popup_holds_menu(), at + ": waiting for host popup")
+      let id = popup_id(st.popup.epoch.v)
+      st.track_invoke(1L, "popupGeometry")
+      st.handle_invoke_reply(1L, true, "{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080}")
+      t.run_for(100.0)
+      st.track_invoke(2L, "popupOpen")
+      st.handle_invoke_reply(2L, true, "21")
+      t.run_for(200.0)
+      debug_assert(st.popup.presented.untracked(), at + ": host popup presented")
+      // Move pointer away so ... would hide if focus were not restored before close.
+      t.move_to(120.0, 480.0)
+      t.run_for(300.0)
+      st.apply_snapshot(parse_snapshot_json(r2_openers_snapshot(",\"popupClosed\":{\"popupId\":\"" + id + "\",\"openerToken\":\"" + id + "\",\"generation\":21,\"reason\":\"escape\",\"restoreFocus\":true}")))
+      debug_assert(st.context_menu_kind.untracked() == "", at + ": menu closed")
+      for _ in 0..40 {
+        t.frame(ms=1000.0 / 120.0)
+        let more = t.query(view::Role::Button, label="Space Options for Work", disabled=false)
+        debug_assert(more is Some(n) && n.focused, at + ": focus returned to ..., got " + t.focus_said())
+        debug_assert(!t.get(view::Role::Region, label="Space More Root").focused, at + ": not on sidebar root")
+      }
+      // Outside dismiss (restoreFocus=false) must not keep ... focused or mounted when pointer is away.
+      t.dispose()
+      let st2 = SidebarStore::new(621, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st2.apply_snapshot(parse_snapshot_json(r2_openers_snapshot("")))
+      let t2 = ui::Tester::tree(fn(root) {
+        build_sidebar_view(root, st2)
+        root.says(view::Live::Is(Some(view::said(view::Role::Region, label="Space More Root")))) |> ignore
+      }, w=240.0, h=760.0, platform=0, theme=lg::ui_theme)
+      t2.run_for(250.0)
+      let (hx2, hy2, _, hh2) = t2.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+      t2.move_to(hx2 + 60.0, hy2 + hh2 / 2.0)
+      t2.run_for(300.0)
+      t2.click(view::Role::Button, label="Space Options for Work")
+      t2.run_for(30.0)
+      let id2 = popup_id(st2.popup.epoch.v)
+      st2.track_invoke(1L, "popupGeometry")
+      st2.handle_invoke_reply(1L, true, "{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080}")
+      t2.run_for(100.0)
+      st2.track_invoke(2L, "popupOpen")
+      st2.handle_invoke_reply(2L, true, "22")
+      t2.run_for(200.0)
+      t2.move_to(120.0, 480.0)
+      t2.run_for(300.0)
+      st2.apply_snapshot(parse_snapshot_json(r2_openers_snapshot(",\"popupClosed\":{\"popupId\":\"" + id2 + "\",\"openerToken\":\"" + id2 + "\",\"generation\":22,\"reason\":\"outside\",\"restoreFocus\":false}")))
+      t2.run_for(300.0)
+      debug_assert(t2.query(view::Role::Button, label="Space Options for Work") is None, at + ": outside close hides ...")
+      t2.dispose()
+    }
+  })
+}
+
+test "R2independent Escape in the host popup of Space header ... never misfocuses another Space's ... when the opened Space is deleted or switched" {
+  with_zan_test_globals(fn() {
+    for deleted in [true, false] {
+      let mode = if deleted { "deleted" } else { "switched" }
+      let st = SidebarStore::new(622, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st.apply_snapshot(parse_snapshot_json(r2_openers_snapshot("")))
+      let t = ui::Tester::tree(fn(root) {
+        build_sidebar_view(root, st)
+        root.says(view::Live::Is(Some(view::said(view::Role::Region, label="Space More Root")))) |> ignore
+      }, w=240.0, h=760.0, platform=0, theme=lg::ui_theme)
+      t.run_for(250.0)
+      let (hx, hy, _, hh) = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+      t.move_to(hx + 60.0, hy + hh / 2.0)
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Space Options for Work")
+      t.run_for(30.0)
+      let id = popup_id(st.popup.epoch.v)
+      st.track_invoke(1L, "popupGeometry")
+      st.handle_invoke_reply(1L, true, "{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080}")
+      t.run_for(100.0)
+      st.track_invoke(2L, "popupOpen")
+      st.handle_invoke_reply(2L, true, "25")
+      t.run_for(200.0)
+      debug_assert(st.popup.presented.untracked(), mode + ": host popup presented")
+      t.move_to(120.0, 480.0)
+      t.run_for(300.0)
+      let closed = ",\"popupClosed\":{\"popupId\":\"" + id + "\",\"openerToken\":\"" + id + "\",\"generation\":25,\"reason\":\"escape\",\"restoreFocus\":true}"
+      let mut next_raw = r2_openers_snapshot(closed).replace("\"activeSpaceId\":\"w\"", "\"activeSpaceId\":\"h\"")
+      if deleted {
+        next_raw = next_raw.replace("{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},", "")
+      }
+      st.apply_snapshot(parse_snapshot_json(next_raw))
+      debug_assert(st.context_menu_kind.untracked() == "", mode + ": menu closed")
+      for _ in 0..40 {
+        t.frame(ms=1000.0 / 120.0)
+        let focused_label = match t.focused() { Some(n) => n.label; None => "" }
+        debug_assert(focused_label != "Space Options for Home", mode + ": must not focus Home's ..., got " + t.focus_said())
+        debug_assert(t.get(view::Role::Region, label="Space More Root").focused, mode + ": safe fallback to sidebar root, got " + t.focus_said())
+      }
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Space Options for Home") is None, mode + ": Home's ... stays hidden when pointer is away")
+      t.dispose()
+    }
+  })
+}
+
+test "R2independent a Library column's row made anew under its name is the one found, once the one before it is gone" {
+  let menu = LibSpaceMenu::new(signals::ref_new(None),signals::ref_new(None))
+  let (before,after) = (signals::signal(true),signals::signal(false))
+  let row = fn(root : view::View, on : signals::Signal[Bool], label : String) {
+    root.show(fn() { on.get() },at_once=true,fn(b : view::View) {
+      headless::button(b,fn() { label },fn(_) { () },fn(v : view::View, _btn : headless::Button) { menu.has_row("w:1",v) }) |> ignore
+    })
+  }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { row(root,before,"Before"); row(root,after,"After") },w=200.0,h=100.0,theme=lg::ui_theme)
+  t.run_for(50.0)
+  after.set(true)
+  t.run_for(50.0)
+  before.set(false)
+  t.run_for(50.0)
+  debug_assert(menu.focus_row("w:1",true) && t.get(view::Role::Button,label="After").focused,"the new row: "+t.focus_said())
+  after.set(false)
+  t.run_for(50.0)
+  debug_assert(!menu.focus_row("w:1",true) && menu.rows.v.get("w:1") is None,"none left")
+  t.dispose()
+}

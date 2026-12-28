@@ -1,0 +1,428 @@
+// Native GPU Toast surface (`kind = "toast"`) rendered 100% by Pion + Invar.
+// Hosted inside ZanToastWidget's translucent, non-activating, click-through popup.
+
+import "headless"
+import "json"
+import "lg"
+import "motion"
+import "paint"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct ToastState {
+  pub message : String
+  pub fill_rgba : Int64
+  pub ink_rgba : Int64
+  pub badge_rgba : Int64
+  pub border_rgba : Int64
+  pub rtl : Bool
+  pub pad : Double
+  pub dark_mode : Option[Bool]
+  pub action_kind : String
+  pub action_tab_id : Int
+  /// It tells of something that did not go through: an info mark where another has its check.
+  pub notice : Bool
+  /// How many times the toast up now was asked for again (`ToastState::said_after`): each one plays its beat.
+  pub repeats : Int
+}
+
+pub fn ToastState::empty() -> ToastState {
+  ToastState::{
+    message: "",
+    fill_rgba: 0xE87A14FFL,
+    ink_rgba: 0x141414FFL,
+    badge_rgba: 0xFFFFFF26L,
+    border_rgba: 0x00000028L,
+    rtl: false,
+    pad: 8.0,
+    dark_mode: None,
+    action_kind: "",
+    action_tab_id: 0,
+    notice: false,
+    repeats: 0,
+  }
+}
+
+/// This state as the host pushes it over `up`, the one showing. The host pushes once per ask (`ZanToastWidget::Show`,
+/// the same words included) and once more only when a resize changes the shadow room (`Reposition`): a push that
+/// differs in `pad` alone is that resize, every other one over a toast still up is a repeat.
+pub fn ToastState::said_after(self : ToastState, up : ToastState) -> ToastState {
+  if self.message == "" || up.message == "" {
+    return self
+  }
+  let resized = self.pad != up.pad && ToastState::{ ..self, pad: up.pad, repeats: up.repeats } == up
+  ToastState::{ ..self, repeats: if resized { up.repeats } else { up.repeats + 1 } }
+}
+
+/// Fast-path decoder for `{"toastOnly":true,"toast":{...}}` payloads pushed by
+/// `ZanToastWidget::PushToastSnapshot`.
+pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
+  if !raw.contains("\"toastOnly\"") {
+    return None
+  }
+  match json::parse(raw) {
+    Ok(root) if root is json::JsonValue::JObj(_) => {
+      if !jv_bool(root, "toastOnly", false) {
+        return None
+      }
+      match json::obj_get(root, "toast") {
+        Some(tm) if tm is json::JsonValue::JObj(_) => {
+          let pad_i = jv_int(tm, "pad", 8)
+          let pad_d = if pad_i < 0 { 0.0 } else if pad_i > 32 { 32.0 } else { pad_i.to_double() }
+          let dark_mode = match json::obj_get(tm, "darkMode") {
+            Some(json::JsonValue::JBool(b)) => Some(b)
+            _ => match json::obj_get(root, "darkMode") {
+              Some(json::JsonValue::JBool(b)) => Some(b)
+              _ => None
+            }
+          }
+          Some(ToastState::{
+            message: jv_str(tm, "message", ""),
+            fill_rgba: jv_int64(tm, "fill", 0xE87A14FFL),
+            ink_rgba: jv_int64(tm, "ink", 0x141414FFL),
+            badge_rgba: jv_int64(tm, "badge", 0xFFFFFF26L),
+            border_rgba: jv_int64(tm, "border", 0x00000028L),
+            rtl: jv_bool(tm, "rtl", false),
+            pad: pad_d,
+            dark_mode,
+            action_kind: jv_str(tm, "actionKind", ""),
+            action_tab_id: jv_int(tm, "actionTabId", 0),
+            notice: jv_bool(tm, "notice", false),
+            repeats: 0,
+          })
+        }
+        _ => Some(ToastState::empty())
+      }
+    }
+    _ => None
+  }
+}
+
+/// Zen's toast button (`.zen-toast button`): a 28pt capsule at the pill's trailing end, 8pt in from top, bottom, and
+/// trailing edges inside the 44pt pill, on the badge wash with its 14pt glyph in the ink.
+fn build_toast_badge(parent : view::View, state : signals::Signal[ToastState]) -> Unit {
+  let _ = parent.box(fn(badge : view::View) -> Unit {
+    let _ = badge
+    .width(view::Live::Is(Some(28.0)))
+    .height(view::Live::Is(Some(28.0)))
+    .radius(view::Live::Is(14.0))
+    .rigid()
+    .center()
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() {
+      let s = state.get()
+      lg::over(s.fill_rgba, s.badge_rgba)
+    }))
+    let _ = shell_ui::shell_icon_by(
+      badge,
+      fn() { if state.get().notice { shell_ui::ICON_INFO } else { shell_ui::ICON_CHECK } },
+      size=shell_ui::IC_COMPACT,
+      color_by=fn() { lg::alpha(state.get().ink_rgba, 0.85) },
+    )
+  })
+}
+
+fn build_toast_label(parent : view::View, state : signals::Signal[ToastState]) -> Unit {
+  let _ = parent.box(fn(tw : view::View) -> Unit {
+    let _ = tw
+    .grow(view::Live::Is(1.0))
+    .basis(view::Live::Is(Some(0.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .clips(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    let _ = <ui::Text
+      in={tw}
+      size={14.0}
+      weight={600}
+      lines={1}
+      color_by=>{state.get().ink_rgba}
+      text_by=>{state.get().message}
+    />.allow_ellipsis(view::Live::Is(true))
+  })
+}
+
+fn toast_effective_dark(st : ToastState, surface_dark : Bool) -> Bool {
+  let ov = zan_theme_override.get()
+  if ov == "dark" {
+    return true
+  }
+  if ov == "light" {
+    return false
+  }
+  match st.dark_mode {
+    Some(d) => d
+    None => surface_dark
+  }
+}
+
+/// The toast's soft shadow (sigma, dy, ink): deeper than Zen's `--zen-toast-shadow` and set a little low, so a pale
+/// Space's pill lifts off a white page. Held within the host window's shadow room `pad` (2.5 * sigma + dy <= pad), so
+/// no edge clips it.
+pub fn toast_shadow(pad : Double, dark~ : Bool = false) -> (Double, Double, Int64) {
+  let dy = if pad >= 28.0 { 4.0 } else { pad / 7.0 }
+  let sigma = (pad - dy - 0.5) / 2.5
+  let s = if sigma > 9.0 { 9.0 } else if sigma > 0.0 { sigma } else { 0.0 }
+  (s, dy, if dark { 0x00000080L } else { 0x00000047L })
+}
+
+/// The tight shadow right under the pill's rim, which draws its outline where the soft one has none.
+fn toast_contact_shadow(dark : Bool) -> paint::DropShadow {
+  paint::drop_shadow(color=if dark { 0x00000066L } else { 0x00000024L }, dy=1.0, blur=1.5)
+}
+
+// The toast's motion, Zen's (`ZenToasts.mjs`: scale 0 -> 1 on a spring of bounce 0.2; asked for again while up, it
+// shrinks for 0.1s and springs back), quicker, never from nothing, and only slightly smaller at a repeat.
+
+///| Where the entrance's scale starts.
+let TOAST_FROM_SCALE : Double = 0.6
+///| How small a repeat presses the pill, and for how long (ms) before it springs back.
+let TOAST_DIP_SCALE : Double = 0.94
+let TOAST_DIP_MS : Double = 90.0
+
+fn toast_spring() -> motion::Spec {
+  motion::spring(ratio=0.7, stiffness=420.0, threshold=0.001)
+}
+
+/// Grows and fades `pill` in as it is built, and dips it at each repeat. One scale way carries both, retargeted from
+/// where and as fast as it goes, so a repeat during the entrance never jumps and a run of them holds the pill pressed
+/// till the last. With motion reduced it only fades in.
+fn toast_moves(pill : view::View, state : signals::Signal[ToastState]) -> Unit {
+  let fade = motion::NodeWay::new(0.0)
+  let grow = motion::NodeWay::new(TOAST_FROM_SCALE)
+  let release : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  shell_ui::shell_go(fade, pill, 1.0, shell_ui::MO_POP_MS)
+  grow.go(pill, 1.0, toast_spring())
+  pill.reacts(fn() { state.get().repeats }, fn(_n : Int) -> Unit {
+    if ui::reduced_motion() {
+      return
+    }
+    (release.v)()
+    grow.go(pill, TOAST_DIP_SCALE, motion::spring(ratio=1.0, stiffness=1500.0, threshold=0.001), marks_turn=true)
+    release.v = pill.at_moment(pill.cause_at() + TOAST_DIP_MS, fn() {
+      grow.go(pill, 1.0, toast_spring(), marks_turn=true)
+    })
+  }, at_start=false)
+  let _ = pill
+  .carries_until(fn() -> Double { grow.ends_at() })
+  .alpha(view::Live::By(fn() { fade.shown(pill) }))
+  .scale(view::Live::By(fn() { grow.shown(pill) }), about=view::Pivot::At(0.5, 0.5))
+}
+
+fn toast_uses_dark_ink(s : ToastState) -> Bool {
+  // Dark ink (0x141414FF) has low red channel (< 128); light ink (0xFFFFFFFF) has high red.
+  ((s.ink_rgba >> 24) & 0xFFL) < 128L
+}
+
+fn toast_action_btn_fill(s : ToastState, hovered : Bool, pressed : Bool) -> Int64 {
+  if toast_uses_dark_ink(s) {
+    // Warm/light pill with dark ink: crisp elevated light button (Zen style),
+    // strictly increasing contrast with dark ink across every Space color.
+    if pressed {
+      lg::over(s.fill_rgba, 0xFFFFFFB8L)
+    } else if hovered {
+      0xFFFFFFFFL
+    } else {
+      lg::over(s.fill_rgba, 0xFFFFFFDCL)
+    }
+  } else {
+    // Dark pill with white ink: crisp recessed dark button with light rim,
+    // strictly increasing contrast with white ink across every Space color.
+    if pressed {
+      lg::over(s.fill_rgba, 0x0000006BL)
+    } else if hovered {
+      lg::over(s.fill_rgba, 0x00000052L)
+    } else {
+      lg::over(s.fill_rgba, 0x00000038L)
+    }
+  }
+}
+
+fn toast_action_btn_border(s : ToastState) -> Int64 {
+  if toast_uses_dark_ink(s) {
+    0x00000024L
+  } else {
+    0xFFFFFF38L
+  }
+}
+
+///| The action of a toast that says how to undo what was done (`kZanToastUndoAction`),
+///| or retry System Playback (`kZanToastDrmRetryAction`); any other goes to a tab.
+let TOAST_UNDO : String = "undo"
+let TOAST_DRM_RETRY : String = "drmRetry"
+
+fn toast_is_word_action(kind : String) -> Bool {
+  kind == TOAST_UNDO || kind == TOAST_DRM_RETRY
+}
+
+fn toast_word_action_label(kind : String) -> String {
+  if kind == TOAST_DRM_RETRY { "Retry" } else { "Undo" }
+}
+
+///| How wide the Undo button is: the host makes a toast that has one as much wider than a plain one's 28pt check
+///| (`kZanToastUndoButtonWidthDip`).
+let TOAST_UNDO_W : Double = 54.0
+
+///| Its corners: a little rounder than the 6pt that would run exactly 8pt inside the toast's 14pt ones (a design choice).
+let TOAST_UNDO_R : Double = 8.0
+
+///| The Undo button's pale ground: a light wash of the pill's ink, more of it hovered or pressed; on a fill where that
+///| would leave the word under 4.5:1, a wash away from the ink.
+fn toast_undo_btn_fill(s : ToastState, hovered : Bool, pressed : Bool) -> Int64 {
+  let ink = s.ink_rgba & 0xFFFFFF00L
+  if shell_ui::top_toolbar_eff_contrast(s.ink_rgba, lg::over(s.fill_rgba, ink | 0x3DL)) >= 4.5 {
+    return lg::over(s.fill_rgba, ink | (if pressed { 0x3DL } else if hovered { 0x2EL } else { 0x1FL }))
+  }
+  if toast_uses_dark_ink(s) {
+    lg::over(s.fill_rgba, if pressed { 0xFFFFFF80L } else if hovered { 0xFFFFFF66L } else { 0xFFFFFF4DL })
+  } else {
+    lg::over(s.fill_rgba, if pressed { 0x0000004DL } else if hovered { 0x0000003DL } else { 0x00000029L })
+  }
+}
+
+fn build_toast_action_button(
+  parent : view::View,
+  state : signals::Signal[ToastState],
+  on_action : (String, Int) -> Unit,
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    fn() {
+      let k = state.get().action_kind
+      if toast_is_word_action(k) { toast_word_action_label(k) } else { "Switch to tab" }
+    },
+    fn(_v) {
+      let s = state.get()
+      if s.action_kind != "" {
+        on_action(s.action_kind, s.action_tab_id)
+      }
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let _ = b
+      .width(view::Live::By(fn() { Some(if toast_is_word_action(state.get().action_kind) { TOAST_UNDO_W } else { 28.0 }) }))
+      .height(view::Live::Is(Some(28.0)))
+      .radius(view::Live::By(fn() { if toast_is_word_action(state.get().action_kind) { TOAST_UNDO_R } else { 14.0 } }))
+      .rigid()
+      .center()
+      .ground(view::Live::By(fn() {
+        let s = state.get()
+        if toast_is_word_action(s.action_kind) {
+          toast_undo_btn_fill(s, btn.hovered(), btn.pressed())
+        } else {
+          toast_action_btn_fill(s, btn.hovered(), btn.pressed())
+        }
+      }))
+      .edge(view::Live::By(fn() {
+        let s = state.get()
+        if toast_is_word_action(s.action_kind) { (0.0, 0L) } else { (1.0, toast_action_btn_border(s)) }
+      }))
+      .focus_ring(view::Live::By(fn() {
+        Some((2.0, 0.0, state.get().ink_rgba))
+      }))
+      .ring_inset(true)
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      b.show(fn() { toast_is_word_action(state.get().action_kind) }, at_once=true, fn(w : view::View) -> Unit {
+        let _ = <ui::Text in={w} size={13.0} weight={600} lines={1} color_by=>{state.get().ink_rgba} text_by=>{toast_word_action_label(state.get().action_kind)} />
+      })
+      b.show(fn() { !toast_is_word_action(state.get().action_kind) }, at_once=true, fn(w : view::View) -> Unit {
+        let _ = shell_ui::shell_icon_by(
+          w,
+          fn() { shell_ui::ICON_TAB },
+          size=shell_ui::IC_COMPACT,
+          color_by=fn() { state.get().ink_rgba },
+        )
+      })
+    },
+  )
+}
+
+fn build_toast_trailing(
+  parent : view::View,
+  state : signals::Signal[ToastState],
+  on_action : (String, Int) -> Unit,
+) -> Unit {
+  parent.show(fn() { state.get().action_kind == "" }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.rigid().points(view::Live::Is(false))
+    build_toast_badge(slot, state)
+  })
+  parent.show(fn() { state.get().action_kind != "" }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.rigid().points(view::Live::Is(false))
+    build_toast_action_button(slot, state, on_action)
+  })
+}
+
+/// Mounts the Zan non-activating toast pill in Pion + Invar.
+/// Plain notifications stay click-through with a check badge; action toasts
+/// (`action_kind` "switch_tab", or "undo" after a deletion) expose a crisp interactive trailing button.
+pub fn build_toast_view(
+  root : view::View,
+  state : signals::Signal[ToastState],
+  on_action~ : (String, Int) -> Unit = fn(_kind, _tab_id) { () },
+) -> Unit {
+  let _ = root
+  .fill()
+  .ground(view::Live::Is(0L))
+  .points(view::Live::Is(false))
+
+  root.show(fn() { state.get().message != "" }, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap
+    .fill()
+    .padding(view::Live::By(fn() {
+      let p = state.get().pad
+      (p, p, p, p)
+    }))
+    .points(view::Live::Is(false))
+
+    // Zen's toast (`#zen-toast-container .zen-toast`): a 44pt pill with 14pt corners on the host's Space-colored
+    // fill, laid under what it holds; 14pt semibold words 12pt in, 28pt trailing badge/action capsule 8pt in from
+    // top/bottom/trailing edges. Unlike Zen's it has a 1pt rim in the host's border ink and a deeper shadow: a pale
+    // Space's fill is nearly a white page's own color.
+    let _ = wrap.box(fn(pill : view::View) -> Unit {
+      let _ = pill
+      .fill()
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::By(fn() {
+        if state.get().rtl { (8.0, 0.0, 12.0, 0.0) } else { (12.0, 0.0, 8.0, 0.0) }
+      }))
+      .gap(view::Live::Is(8.0))
+      .points(view::Live::Is(false))
+      .says(view::Live::By(fn() {
+        Some(view::said(view::Role::Region, label=state.get().message))
+      }))
+      toast_moves(pill, state)
+      let _ = pill.box(fn(bg : view::View) -> Unit {
+        let _ = bg
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .radius(view::Live::Is(14.0))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { state.get().fill_rgba }))
+        .edge(view::Live::By(fn() {
+          // (over the fill: an edge is drawn in place of the ground under it, so its own ink alone would show the page)
+          let s = state.get()
+          (1.0, lg::over(s.fill_rgba, s.border_rgba))
+        }))
+        .shadow(view::Live::By(fn() {
+          let st = state.get()
+          toast_shadow(st.pad, dark=toast_effective_dark(st, lg::is_dark_in(bg)))
+        }))
+        .shadow_outside(view::Live::Is(true))
+        .shadows(view::Live::By(fn() { [toast_contact_shadow(toast_effective_dark(state.get(), lg::is_dark_in(bg)))] }))
+      })
+
+      // Explicit LTR ([label, button]) vs RTL ([button, label]) child order so
+      // button and label never overlap on any platform.
+      pill.show(fn() { state.get().rtl }, at_once=true, fn(rtl_badge : view::View) -> Unit {
+        let _ = rtl_badge.rigid().points(view::Live::Is(false))
+        build_toast_trailing(rtl_badge, state, on_action)
+      })
+      build_toast_label(pill, state)
+      pill.show(fn() { !state.get().rtl }, at_once=true, fn(ltr_badge : view::View) -> Unit {
+        let _ = ltr_badge.rigid().points(view::Live::Is(false))
+        build_toast_trailing(ltr_badge, state, on_action)
+      })
+    })
+  })
+}

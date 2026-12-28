@@ -1,0 +1,618 @@
+///| Site icons in the shell: the one tile every row that names a site draws (sidebar tabs, favorites, the command
+///| bar and palette, tab search, Ctrl+Tab, history, bookmarks, downloads, site controls, Peek, the start page,
+///| closed tabs, All Boosts).
+///|
+///| The host sends a site's icon once (`wire::Message::SiteIcon`, see `proto/favicon.pion`); the app hands it to
+///| `shell_site_icon_put`, which keeps it by `proto::favicon_host_key` of the site. `shell_favicon_tile` draws the
+///| icon as the site made it when the site has one and the letter tile otherwise, in the same box: the first paint
+///| without an icon is the letter tile, and the icon takes its place when it comes, at once (it is news, not a
+///| motion) and without moving anything.
+///|
+///| Icons are monochrome by default in the shell; a site's own icon is the exception (it is the site's identity),
+///| so it is drawn bare over the row, with no plate of the shell's under it and only the tile's corners rounding
+///| it (as Arc draws it): an icon that brings its own tile (X's black square) must not sit inside a second one.
+
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+///| The quiet plate a tile shows while its site's icon is still on its way (at half strength, under a tertiary
+///| letter): white on light, a dimmed gray (#C7C7CC) on dark. An icon that has come is drawn with no plate.
+pub fn shell_favicon_plate(dark : Bool) -> Int64 {
+  if dark { 0xC7C7CCFFL } else { 0xFFFFFFFFL }
+}
+
+///| Image key of an icon (by its content hash).
+fn fav_image_key(hash : String) -> String {
+  "fvicon:" + hash
+}
+
+// bounded site cache: scoped key -> hash, hash -> PNG + refcount, FIFO insertion order
+let FAV_MAX_ENTRIES : Int = 512
+let FAV_SCOPE_SEP : String = "\u{1f}"
+
+let fav_by_site : Map[String, String] = Map::new()
+let fav_order : Array[String] = []
+let fav_hash_refs : Map[String, Int] = Map::new()
+
+// sites the host said have no icon (`SHELL_SITE_ICON_MISS`)
+let fav_missed : Map[String, Bool] = Map::new()
+
+///| The hash the host sends, with no PNG, for a site it tried every candidate of and found no icon for: the row
+///| draws the site's letter on its color from then on instead of waiting for an icon. (An empty PNG under any other
+///| hash still forgets the site's icon; an old client reads this as that, which is right: there is none.)
+pub let SHELL_SITE_ICON_MISS : String = "-" // proto::FAVICON_MISS_HASH
+
+// whether a host that answers every site (an icon or a miss) is on: only then does a live tab's tile wait
+let fav_host_answers : signals::Ref[Bool] = ui::ref_new(false)
+
+///| How long a live tab's tile waits for a host that says nothing either way (an old host; a page whose head never
+///| comes in) before it gives the letter tile its color: ms.
+let FAV_AWAIT_MS : Double = 4000.0
+
+///| How long after the first tile is drawn with a host on the host's icons of the sites it knows are still coming in
+///| (it sends the most recently used as the client comes on): a row naming a site with no live tab (the palette,
+///| history) waits for its cached icon only this long from then: ms. Later, what the host knew has come.
+let FAV_BATCH_MS : Double = 1500.0
+
+// when the first tile was drawn with a host that answers on (the tree's clock), -1 before
+let fav_batch_from : signals::Ref[Double] = ui::ref_new(-1.0)
+
+let fav_png : Map[String, Bytes] = Map::new()
+
+// Per-(scope, host) bounded notification shards keyed by `active_sub().id / FAV_GROUP_CAP`.
+// Because every live ReactiveNode has a unique `id`, each shard signal can hold at most
+// `FAV_GROUP_CAP` direct subscribers across tiles, direct getters, and raw icon readers,
+// keeping every single-write flush well below Invar's 64 fanout budget while unrelated-site
+// updates wake 0 readers. Untracked reads (`active_sub() == None`) skip registration entirely,
+// and `Signal::on_unwatched` reclaims empty shards synchronously when the last reader detaches.
+let FAV_GROUP_CAP : Int = 16
+
+let fav_site_groups : Map[String, Map[Int, signals::Signal[Int]]] = Map::new()
+
+let fav_hook : signals::Ref[Int] = ui::ref_new(-1)
+
+fn fav_prune_site_groups(sk : String) -> Unit {
+  match fav_site_groups.get(sk) {
+    Some(shards) => {
+      let dead : Array[Int] = []
+      for bucket in shards.keys() {
+        match shards.get(bucket) {
+          Some(sig) => if !sig.watched() { dead.push(bucket) }
+          None => ()
+        }
+      }
+      for bucket in dead {
+        shards.remove(bucket)
+      }
+      if shards.length() == 0 {
+        fav_site_groups.remove(sk)
+      }
+    }
+    None => ()
+  }
+}
+
+fn fav_watch_site(sk : String) -> Unit {
+  match signals::active_sub() {
+    None => ()
+    Some(sub) => {
+      let bucket = if sub.id >= 0 { sub.id / FAV_GROUP_CAP } else { 0 }
+      let shards = match fav_site_groups.get(sk) {
+        Some(m) => m
+        None => {
+          let m : Map[Int, signals::Signal[Int]] = Map::new()
+          fav_site_groups[sk] = m
+          m
+        }
+      }
+      let sig = match shards.get(bucket) {
+        Some(s) => s
+        None => {
+          let s = signals::signal(0)
+          // Never capture `s` here: `SignalState.on_unwatched_cb` retains this closure,
+          // so capturing `s` would form an uncollected ARC cycle in Pion.
+          s.on_unwatched(fn() -> Unit {
+            match fav_site_groups.get(sk) {
+              Some(cur) => {
+                match cur.get(bucket) {
+                  Some(existing) if !existing.watched() => {
+                    cur.remove(bucket)
+                    if cur.length() == 0 {
+                      fav_site_groups.remove(sk)
+                    }
+                  }
+                  _ => ()
+                }
+              }
+              None => ()
+            }
+          })
+          shards[bucket] = s
+          s
+        }
+      }
+      let _ = sig.get()
+    }
+  }
+}
+
+fn fav_notify_site(sk : String) -> Unit {
+  fav_prune_site_groups(sk)
+  match fav_site_groups.get(sk) {
+    Some(shards) => {
+      let sigs : Array[signals::Signal[Int]] = []
+      for bucket in shards.keys() {
+        match shards.get(bucket) {
+          Some(s) if s.watched() => sigs.push(s)
+          _ => ()
+        }
+      }
+      // Notify each bounded shard outside a single `batch` so each signal flush stays <= FAV_GROUP_CAP (< 64).
+      for s in sigs {
+        if s.watched() {
+          s.set(s.untracked() + 1)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn fav_scoped_key(ns : String, host_key : String) -> String {
+  if ns == "" { host_key } else { ns + FAV_SCOPE_SEP + host_key }
+}
+
+fn fav_release_hash(h : String) -> Unit {
+  match fav_hash_refs.get(h) {
+    Some(n) => {
+      if n <= 1 {
+        fav_hash_refs.remove(h)
+        fav_png.remove(h)
+        ui::forget_image(fav_image_key(h))
+      } else {
+        fav_hash_refs[h] = n - 1
+      }
+    }
+    None => ()
+  }
+}
+
+fn fav_retain_hash(h : String, png : Bytes) -> Unit {
+  let prev = match fav_hash_refs.get(h) {
+    Some(n) => n
+    None => 0
+  }
+  fav_hash_refs[h] = prev + 1
+  if !fav_png.contains(h) {
+    fav_png[h] = png
+    ui::add_image(fav_image_key(h), png)
+  }
+}
+
+fn fav_remove_order_key(k : String) -> Unit {
+  let mut i = 0
+  while i < fav_order.length() {
+    if fav_order[i] == k {
+      let _ = fav_order.remove(i)
+      return
+    }
+    i = i + 1
+  }
+}
+
+fn fav_evict_key(k : String) -> Bool {
+  match fav_by_site.get(k) {
+    Some(old_h) => {
+      fav_by_site.remove(k)
+      fav_remove_order_key(k)
+      fav_release_hash(old_h)
+      true
+    }
+    None => false
+  }
+}
+
+fn fav_put_internal(sk : String, hash : String, png : Bytes) -> Unit {
+  if png.length() == 0 {
+    let miss = hash == SHELL_SITE_ICON_MISS
+    if miss && fav_by_site.contains(sk) {
+      return
+    }
+    let removed = fav_evict_key(sk)
+    let changed = removed || (miss && !fav_missed.contains(sk))
+    if miss {
+      fav_missed[sk] = true
+    }
+    if changed {
+      fav_notify_site(sk)
+    }
+    return
+  }
+  if fav_missed.contains(sk) {
+    fav_missed.remove(sk)
+  }
+  let h = if hash == "" { proto::favicon_hash(png) } else { hash }
+  match fav_by_site.get(sk) {
+    Some(old_h) if old_h == h && fav_png.contains(h) => return
+    Some(old_h) => {
+      fav_retain_hash(h, png)
+      fav_by_site[sk] = h
+      fav_release_hash(old_h)
+      fav_notify_site(sk)
+      return
+    }
+    None => ()
+  }
+  let evicted : Array[String] = []
+  while fav_order.length() >= FAV_MAX_ENTRIES {
+    let oldest = fav_order[0]
+    if fav_evict_key(oldest) {
+      evicted.push(oldest)
+    }
+  }
+  fav_retain_hash(h, png)
+  fav_by_site[sk] = h
+  fav_order.push(sk)
+  for ek in evicted {
+    fav_notify_site(ek)
+  }
+  fav_notify_site(sk)
+}
+
+///| Keeps a site's icon (`key`: host or URL normalized once via `proto::favicon_host_key`).
+pub fn shell_site_icon_put(key : String, hash : String, png : Bytes) -> Unit {
+  let k = proto::favicon_host_key(key)
+  if k == "" {
+    return
+  }
+  fav_put_internal(k, hash, png)
+}
+
+///| Keeps a site's icon under an isolated profile/OTR `ns` using an already-normalized `host_key`
+///| (never strips `www.` a second time).
+pub fn shell_site_icon_put_scoped(ns : String, host_key : String, hash : String, png : Bytes) -> Unit {
+  if host_key == "" {
+    return
+  }
+  fav_put_internal(fav_scoped_key(ns, host_key), hash, png)
+}
+
+///| Forgets every icon belonging to `ns` (e.g. when an OTR window closes) and releases unreferenced PNGs.
+pub fn shell_site_icons_clear_scope(ns : String) -> Unit {
+  if ns == "" {
+    return
+  }
+  let prefix = ns + FAV_SCOPE_SEP
+  let to_remove : Array[String] = []
+  for k in fav_by_site.keys() {
+    if k.starts_with(prefix) {
+      to_remove.push(k)
+    }
+  }
+  let missed_remove : Array[String] = []
+  for k in fav_missed.keys() {
+    if k.starts_with(prefix) {
+      missed_remove.push(k)
+    }
+  }
+  let notify_keys : Array[String] = []
+  for k in to_remove {
+    if fav_evict_key(k) {
+      notify_keys.push(k)
+    }
+  }
+  for k in missed_remove {
+    fav_missed.remove(k)
+    notify_keys.push(k)
+  }
+  // Reclaim any zero-subscriber revision entries belonging to `ns` (including zero-PNG hosts),
+  // while keeping mounted readers alive so they still receive future icons.
+  let scope_group_keys : Array[String] = []
+  for k in fav_site_groups.keys() {
+    if k.starts_with(prefix) {
+      scope_group_keys.push(k)
+    }
+  }
+  for k in scope_group_keys {
+    fav_prune_site_groups(k)
+  }
+  for k in notify_keys {
+    fav_notify_site(k)
+  }
+}
+
+///| Whether `host` names a site or iconable internal/extension page whose icon the host may provide.
+pub fn shell_site_host_is_web(host : String) -> Bool {
+  let h = host.trim()
+  if h == "" {
+    return false
+  }
+  let k = proto::favicon_host_key(h)
+  if k == "" {
+    return false
+  }
+  if k.starts_with("chrome-extension:") || k.starts_with("chrome:") {
+    return true
+  }
+  if h.starts_with("https://") || h.starts_with("http://") || h.starts_with("HTTPS://") || h.starts_with("HTTP://") {
+    return true
+  }
+  k.contains(".") || k == "localhost" || k.starts_with("localhost:") || k.starts_with("[")
+}
+
+///| The image key of a site's icon within `ns`, if the shell has one (tracked).
+pub fn shell_site_icon_scoped(ns : String, host : String) -> Option[String] {
+  let k = proto::favicon_host_key(host)
+  if k == "" {
+    return None
+  }
+  let sk = fav_scoped_key(ns, k)
+  fav_watch_site(sk)
+  match fav_by_site.get(sk) {
+    Some(h) => Some(fav_image_key(h))
+    None => None
+  }
+}
+
+///| Ensures cached site/extension icon PNGs are re-registered if the renderer resets its image registry.
+pub fn shell_site_icons_ensure_registered() -> Unit {
+  fav_register()
+}
+
+///| The image key for an already-normalized non-URL icon key (e.g. `ext:<id>`)
+///| within `ns`, without running URL/host normalization (tracked).
+pub fn shell_site_icon_raw_scoped(ns : String, raw_key : String) -> Option[String] {
+  if raw_key == "" {
+    return None
+  }
+  let sk = fav_scoped_key(ns, raw_key)
+  fav_watch_site(sk)
+  match fav_by_site.get(sk) {
+    Some(h) => Some(fav_image_key(h))
+    None => None
+  }
+}
+
+///| Whether the shell knows the site's answer within `ns`: its icon or an explicit miss (tracked).
+pub fn shell_site_icon_known_scoped(ns : String, host : String) -> Bool {
+  let k = proto::favicon_host_key(host)
+  if k == "" {
+    return true
+  }
+  let sk = fav_scoped_key(ns, k)
+  fav_watch_site(sk)
+  fav_by_site.contains(sk) || fav_missed.contains(sk)
+}
+
+///| Stale-While-Revalidate (SWR) loading predicate for sidebar site tiles: show the breathing
+///| skeleton only while `loading()` is true AND no cached icon exists yet for `(scope_by(), host_by())`.
+///| Short-circuits on `!loading()` so idle rows add zero icon-cache subscriptions.
+pub fn shell_favicon_needs_skeleton(
+  loading : () -> Bool,
+  scope_by : () -> String,
+  host_by : () -> String,
+) -> Bool {
+  loading() && shell_site_icon_scoped(scope_by(), host_by()).is_none()
+}
+
+///| Registers the icons again before a frame that finds them gone (a host or the offscreen renderer resets its
+///| pictures after the tree is built). One hook for every tile, put anew as a tile mounts (a test that cleared the
+///| hooks leaves a stale id; removing it is a no-op).
+fn fav_register() -> Unit {
+  if fav_hook.v >= 0 {
+    ui::remove_before_frame(fav_hook.v)
+  }
+  fav_hook.v = ui::on_before_frame(fn() {
+    for h in fav_png.keys() {
+      let key = fav_image_key(h)
+      if ui::image_bytes_for(key).is_none() {
+        match fav_png.get(h) {
+          Some(png) => ui::add_image(key, png)
+          None => ()
+        }
+      }
+    }
+  })
+}
+
+///| The icon's edge inside a tile of edge `size`: the whole tile (the icon is the tile, nothing is drawn around
+///| it), up to 32pt, the largest a site's icon stays sharp at (the host sends at most 64px).
+pub fn shell_favicon_edge(size : Double) -> Double {
+  if size >= SP_32 { SP_32 } else { size }
+}
+
+let fav_letter_grounds : Array[Int64] = []
+
+fn fav_ensure_letter_grounds() -> Unit {
+  if fav_letter_grounds.length() > 0 {
+    return
+  }
+  for c in SHELL_TILE_PALETTE_RAW {
+    fav_letter_grounds.push(lg::prominent_accent_fill(c, high_contrast=true, dark=false))
+  }
+}
+
+///| The letter tile's ground for a host: its `shell_site_color`, deepened (the lg rule) until the white letter reads
+///| at 4.5:1. One rule for every surface, so a site's tile is the same color in the sidebar, the palette, Site
+///| controls and Boosts.
+pub fn shell_site_letter_ground(host : String) -> Int64 {
+  fav_ensure_letter_grounds()
+  fav_letter_grounds[shell_site_color_index(host)]
+}
+
+///| A site's tile: its icon on a neutral rounded plate when the shell has one, else its letter on its color
+///| (`letter_by` / `ground_by`, by default the host's monogram and `shell_site_letter_ground`; `letter_size` by default
+///| `shell_tile_letter(size)`). Same edge, radius and alignment either way, so an icon coming swaps in place.
+pub fn shell_favicon_tile(
+  parent : view::View,
+  host_by : () -> String,
+  size~ : Double = SP_16,
+  letter_by? : () -> String,
+  ground_by? : () -> Int64,
+  letter_ink_by? : () -> Int64,
+  letter_size? : Double,
+  awaits_icon~ : () -> Bool = fn() { false },
+  awaits_cached~ : Bool = false,
+  scope_by~ : () -> String = fn() { "" },
+  alone~ : Bool = true,
+  dark_by? : () -> Bool,
+) -> view::View {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
+  fav_register()
+  let compute_icon_state = fn() -> (Option[String], Bool, String) {
+    let ns = scope_by()
+    let raw = host_by()
+    let k = proto::favicon_host_key(raw)
+    let dh = if k != "" { k } else { raw }
+    if k == "" {
+      return (None, true, dh)
+    }
+    let sk = fav_scoped_key(ns, k)
+    fav_watch_site(sk)
+    if fav_by_site.length() == 0 && fav_missed.length() == 0 {
+      return (None, false, dh)
+    }
+    match fav_by_site.get(sk) {
+      Some(h) => (Some(fav_image_key(h)), true, dh)
+      None => (None, fav_missed.contains(sk), dh)
+    }
+  }
+  let icon_state_same = fn(a : (Option[String], Bool, String), b : (Option[String], Bool, String)) -> Bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+  }
+  let init_st = signals::untracked(compute_icon_state)
+  let icon_state : signals::Signal[(Option[String], Bool, String)] = signals::signal_by(
+    init_st,
+    same=icon_state_same,
+  )
+  let has_icon_sig = signals::signal(init_st.0.is_some())
+  let icon = fn() -> Option[String] { icon_state.get().0 }
+  let has_icon = fn() -> Bool { has_icon_sig.get() }
+  let icon_known = fn() -> Bool { icon_state.get().1 }
+  let display_host = fn() -> String { icon_state.get().2 }
+  let letter = match letter_by {
+    Some(f) => f
+    None => fn() { shell_site_monogram(display_host()) }
+  }
+  let ground = match ground_by {
+    Some(f) => f
+    None => fn() { shell_site_letter_ground(display_host()) }
+  }
+  let edge = shell_favicon_edge(size)
+  let letter_pt = match letter_size {
+    Some(s) => s
+    None => shell_tile_letter(size)
+  }
+  parent.box(fn(tile : view::View) -> Unit {
+    // A live tab on a site whose answer has not come yet (most sites have an icon): a quiet neutral plate with a
+    // tertiary letter in the same box, so the frequent case goes plate -> icon with no saturated letter tile flashing
+    // first; the colored letter comes once the host says there is no icon (or after FAV_AWAIT_MS of silence).
+    // A row naming a web site with no live tab (`awaits_cached`: the palette, history) waits the same way only while
+    // the host's icons of the sites it knows are coming in (FAV_BATCH_MS after the first tile with a host on), so a
+    // cached icon arrives with no letter flashing first; after that it draws at once (no icon is on its way).
+    let host_answers = fav_host_answers.v
+    let pending = if host_answers {
+      if fav_batch_from.v < 0.0 {
+        fav_batch_from.v = tile.cause_at()
+      }
+      let batch_left = if awaits_cached { fav_batch_from.v + FAV_BATCH_MS - tile.cause_at() } else { 0.0 }
+      let awaits = if batch_left > 0.0 {
+        fn() -> Bool { shell_site_host_is_web(display_host()) }
+      } else {
+        awaits_icon
+      }
+      let wait_ms = if batch_left > 0.0 { batch_left } else { FAV_AWAIT_MS }
+      let waited = signals::signal(false)
+      let wait_off : signals::Ref[() -> Unit] = ui::ref_new(fn() { })
+      let wait = fn() -> Unit {
+        (wait_off.v)()
+        waited.set(false)
+        wait_off.v = tile.at_moment(tile.cause_at() + wait_ms, later=true, fn() { waited.set(true) })
+      }
+      let last_host : signals::Ref[String] = ui::ref_new(init_st.2)
+      tile.reacts(compute_icon_state, fn(st : (Option[String], Bool, String)) -> Unit {
+        icon_state.set(st)
+        has_icon_sig.set(st.0.is_some())
+        if st.2 != last_host.v {
+          last_host.v = st.2
+          if fav_host_answers.v {
+            wait()
+          }
+        }
+      }, at_start=false)
+      if signals::untracked(awaits) && !init_st.1 {
+        wait()
+      }
+      fn() -> Bool {
+        fav_host_answers.v && awaits() && !has_icon() && !waited.get() && !icon_known()
+      }
+    } else {
+      tile.reacts(compute_icon_state, fn(st : (Option[String], Bool, String)) -> Unit {
+        icon_state.set(st)
+        has_icon_sig.set(st.0.is_some())
+      }, at_start=false)
+      fn() -> Bool { false }
+    }
+    let _ = tile
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    if alone {
+      let _ = tile.lays_out_alone()
+    }
+    let _ = tile
+    .radius(view::Live::Is(shell_tile_radius(size)))
+    .ground(view::Live::By(fn() {
+      if has_icon() {
+        0x00000000L
+      } else if pending() {
+        lg::alpha(shell_favicon_plate(eff_dark()), 0.5)
+      } else {
+        ground()
+      }
+    }))
+    .points(view::Live::Is(false))
+    .center()
+    // The tile's corners round the icon itself (an opaque square one, as X's, gets Arc's soft corners).
+    .clips(view::Live::Is(true))
+    tile.show(has_icon, at_once=true, fn(img : view::View) -> Unit {
+      let _ = img
+      .width(view::Live::Is(Some(edge)))
+      .height(view::Live::Is(Some(edge)))
+      .shrink(view::Live::Is(0.0))
+      .points(view::Live::Is(false))
+      .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        match icon() {
+          Some(k) => Some((k, "", 0))
+          None => None
+        }
+      }))
+      .image_contains(view::Live::Is(true))
+    })
+    tile.show(fn() { !has_icon() }, at_once=true, fn(t : view::View) -> Unit {
+      let _ = t.rigid()
+      <ui::Text
+        in={t}
+        size={letter_pt}
+        weight={600}
+        color_by=>{
+          if pending() {
+            shell_frame_ink_tertiary(eff_dark())
+          } else {
+            match letter_ink_by {
+              Some(f) => f()
+              None => 0xFFFFFFFFL
+            }
+          }
+        }
+        text_by=>{letter()}
+      />
+    })
+  })
+}

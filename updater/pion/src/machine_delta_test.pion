@@ -1,0 +1,497 @@
+import "base64"
+import "crypto"
+import "fs"
+import "os"
+import "proc"
+import "rand"
+import "win_ops"
+
+test "machine delta selects below 80 percent of Setup, binds both versions and checks the installed tree" (w : World) {
+  let root = mk_tmp(w, "machine-base")
+  write_fake(w, path_join(root, "chrome.exe"), "base")
+  let base = must_ok(scan_bundle_tree(w, root, "win32-x64"))
+  let a = test_update_manifest().platforms["win32-x64"]
+  let d = DeltaArtifact::{ ..a.deltas[0], from_version: "0.5.4", from_tree_sha256: base.sha256, size: 79L }
+  let candidate = PlatformArtifact::{ ..a, installer: FileArtifact::{ ..a.installer, size: 100L }, deltas: [d] }
+  let selected = must_ok(machine_delta_for(candidate, "0.5.4"))
+  let _ = must_ok(machine_delta_base(w, root, selected))
+  debug_assert(machine_delta_for(candidate, "0.5.3").is_err(), "from version")
+  let large = PlatformArtifact::{ ..candidate, deltas: [DeltaArtifact::{ ..d, size: 80L }] }
+  debug_assert(machine_delta_for(large, "0.5.4").is_err(), "80 percent uses Setup")
+  let (patch, envelope) = must_ok(machine_paths(root, "0.5.5", from="0.5.4"))
+  debug_assert(path_base(patch) == "Zan-Delta-0.5.5-from-0.5.4-win32-x64.zdelta", "Go patch path")
+  debug_assert(path_base(envelope) == "Zan-Delta-0.5.5-latest.json", "Go envelope path")
+  debug_assert(machine_paths(root, "0.5.5", from="../bad").is_err(), "unsafe from version")
+  write_fake(w, path_join(root, "chrome.exe"), "changed")
+  debug_assert(machine_delta_base(w, root, d).is_err(), "reject changed base")
+  let _ = fs::remove_all(w, root)
+}
+
+test "machine rotation undoes every completed rename in reverse on each install or registry failure" (w : World) {
+  let root = mk_tmp(w, "machine-rollback")
+  let names = machine_delta_names()
+  write_fake(w, path_join(root, "Application.old/keep"), "prior backup")
+  write_fake(w, path_join(root, "Application/chrome.exe"), "old")
+  write_fake(w, path_join(root, "Application.staging/chrome.exe"), "new")
+  for name in names {
+    if name != MACHINE_APP_DIR_NAME {
+      write_fake(w, path_join(root, name), "old")
+      write_fake(w, path_join(root, name + ".new"), "new")
+    }
+  }
+  let before = must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256
+  for fail_at in 0..<(2 * names.length() + 1) {
+    let calls : Array[(String, String)] = []
+    let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
+      calls.push((src, dst))
+      if fail_at < 2 * names.length() && calls.length() == fail_at + 1 { return Err("injected rename failure") }
+      io_result(fs::rename_noreplace(w, src, dst))
+    }
+    let commit = fn() -> Result[Unit, String] { Err("injected registry failure") }
+    let outcome = machine_swap_files(w, root, names, commit, rename_file)
+    match outcome {
+      Err((restored, reason)) => debug_assert(restored, "failure at " + fail_at.to_string() + ": " + reason)
+      Ok(_) => panic("unexpected success at " + fail_at.to_string())
+    }
+    let count = calls.length()
+    debug_assert(count == fail_at * 2 + (if fail_at == 2 * names.length() { 0 } else { 1 }), "all moves undone")
+    for i in 0..<fail_at {
+      let (src, dst) = calls[i]
+      let (undo_src, undo_dst) = calls[count - i - 1]
+      debug_assert(src == undo_dst && dst == undo_src, "inverse order")
+    }
+    debug_assert(must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256 == before, "installation and backup restored")
+  }
+  let fail_undo = fn(src : String, dst : String) -> Result[Unit, String] {
+    if path_base(dst) == "Application" { return Err("cannot activate or restore") }
+    io_result(fs::rename_noreplace(w, src, dst))
+  }
+  let commit = fn() -> Result[Unit, String] { Ok(()) }
+  debug_assert(machine_swap_files(w, root, names, commit, fail_undo) is Err((false, _)), "rollback failure requires repair")
+  debug_assert(must_ok(read_text(w, path_join(root, "Application.old1/chrome.exe"))) == "old", "retain repair backup")
+  let _ = fs::remove_all(w, root)
+}
+
+fn test_delta_apply(
+  w : World, cfg : MachineApply, raw : String, patch : String, reg : MachineRegistration,
+) -> Result[Int, String] {
+  let file = machine_open_input(w, patch)?
+  let status = machine_apply_file(w, cfg, raw, file, delta=Some(reg))
+  let _ = fs::close(w, file)
+  status
+}
+
+test "Windows signed machine delta checks the private patch and publisher, rotates a live updater and writes isolated HKCU" (w : World) {
+  if !os::is_windows() { return }
+  let id = must_ok(io_result(rand::random_hex(w, 12)))
+  let parent = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  must_ok(machine_parents(parent))
+  let dir = path_join(parent, "Zan-Delta-Test-" + id)
+  let root = path_join(dir, "Zan")
+  let data = path_join(dir, "Updater")
+  let target = path_join(dir, "Target")
+  let app = path_join(root, MACHINE_APP_DIR_NAME)
+  for d in [dir, root, data, target] { must_ok(win_result(win_ops::ensure_admin_only_dir(d))) }
+  let signed = env_get(w, "ZAN_SIGNED_PE").unwrap_or("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+  let old = "0.5.4"
+  let m = test_update_manifest()
+  test_machine_install(w, root, old)
+  write_fake(w, path_join(target, "chrome.exe"), "new browser")
+  write_fake(w, path_join(target, "zan-version.json"), "{\"version\":\"0.5.5\"}")
+  write_fake(w, path_join(target, "zan.ico"), "new icon")
+  for name in ["ZanLauncher.exe", "zan-updater.exe"] {
+    must_ok(machine_install_root_file(w, signed, path_join(target, name)))
+  }
+  let patch = path_join(dir, "input.zdelta")
+  let base = must_ok(scan_bundle_tree(w, app, "win32-x64")).sha256
+  let tree = must_ok(build_release_delta(w, app, target, "win32-x64", old, m.version, patch)).to_tree
+  let digest = must_ok(hash_bundle_file(w, patch))
+  let a = m.platforms["win32-x64"]
+  let d = DeltaArtifact::{ ..a.deltas[0], from_version: old, from_tree_sha256: base, size: digest.size, sha256: digest.sha256 }
+  m.platforms["win32-x64"] = PlatformArtifact::{ ..a, deltas: [d], tree_sha256: tree }
+  let seed = Bytes::new(32)
+  let key = match crypto::ed25519_public_key(seed) {
+    Ok(k) => UpdateKey::{ id: "delta-test", root: true, public_key: k }
+    Err(_) => panic("test root")
+  }
+  let raw = marshal_envelope(must_ok(sign_update_with_base64_key(m, key.id, base64::encode(seed))))
+  let signer = must_ok(machine_signer(signed))
+  let cfg = MachineApply::{
+    idle_wait_ms: SETUP_IDLE_WAIT_MS,
+    root, data, publisher: MachineTrustAnchor::Signed(signer), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
+    setup: fn(_w : World, _exe : String) -> Result[Int, String] { panic("delta must not run Setup") },
+    mutex: "Global\\ZanDeltaTest-" + id,
+  }
+  let mut notifications = 0
+  let reg = MachineRegistration::{
+    hive: win_ops::RegHive::CurrentUser, key: "Software\\ZanDeltaTest-" + id,
+    notify: fn() -> Result[Unit, String] {
+      debug_assert(machine_complete(machine_state(w, root), m.version), "notification after commit")
+      let mark = must_ok(machine_load_mark(w, path_join(data, "watermark.json")))
+      debug_assert(mark.high_water_version == m.version, "notification after watermark receipt")
+      notifications += 1
+      Err("injected notification error")
+    },
+  }
+  let tampered = path_join(dir, "bad.zdelta")
+  write_fake(w, tampered, "bad")
+  debug_assert(test_delta_apply(w, cfg, raw, tampered, reg).is_err(), "reject unsigned patch bytes")
+  write_fake(w, path_join(app, "chrome.exe"), "changed")
+  debug_assert(must_ok(test_delta_apply(w, cfg, raw, patch, reg)) == 15, "wrong base")
+  write_fake(w, path_join(app, "chrome.exe"), "fixture")
+  let other = MachineApply::{ ..cfg, publisher: MachineTrustAnchor::Signed(MachineSigner::{ ..signer, issuer: sha_repeat("0") }) }
+  debug_assert(must_ok(test_delta_apply(w, other, raw, patch, reg)) == 15, "wrong issuing CA")
+  debug_assert(machine_complete(machine_state(w, root), old), "old version preserved")
+  debug_assert(fs::lstat(w, path_join(data, "watermark.json")).is_err(), "no false receipt")
+  debug_assert(win_ops::reg_get_string(reg.hive, reg.key, "DisplayVersion").is_err(), "no premature registry change")
+  let profile = test_update_context(dir)
+  let ctx = UpdateContext::{ ..profile, install: root, bundle_dir: app, now: cfg.now,
+    bundle: BundleVersion::{ ..profile.bundle, platform: "win32-x64" } }
+  let (cached_patch, cached_env) = must_ok(machine_paths(ctx.user_data, m.version, from=old))
+  must_ok(io_result(fs::create_dir_all(w, path_dir(cached_patch))))
+  must_ok(machine_store_setup(w, patch, cached_patch, machine_delta_payload(d)))
+  let ready = PendingAppUpdate::{ ..must_ok(parse_pending_app_update("{}")), version: m.version,
+    method: "installer", installer_sha256: d.sha256, staged_path: cached_patch, delta_from_version: old }
+  must_ok(mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(ready)))
+  let feed = FetchedEnvelope::{ body: raw, base_url: "" }
+  let selected = must_ok(machine_check(w, ctx, feed, m, old, 0L))
+  debug_assert(selected is Some(p) && p.staged_path == cached_patch && p.delta_from_version == old &&
+    p.tree_sha256 == tree && p.downloaded_bytes == d.size, "reuse verified delta")
+  debug_assert(must_ok(read_text(w, cached_env)) == raw, "refresh signed envelope")
+  // Exercise both next-check fallback routes with a verified, cached full PE.
+  let full = must_ok(hash_bundle_file(w, signed))
+  let (installer, _) = must_ok(machine_paths(ctx.user_data, m.version))
+  let full_artifact = FileArtifact::{ ..a.installer, sha256: full.sha256, size: full.size }
+  must_ok(machine_store_setup(w, signed, installer, full_artifact))
+  let cached = PendingAppUpdate::{ ..must_ok(parse_pending_app_update("{}")), version: m.version,
+    method: "installer", installer_sha256: full.sha256, staged_path: installer }
+  must_ok(mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(cached)))
+  let offer = Manifest::{ ..m, platforms: Map() }
+  let small = DeltaArtifact::{ ..d, size: 10L }
+  offer.platforms["win32-x64"] = PlatformArtifact::{ ..a, installer: full_artifact, deltas: [small], tree_sha256: tree }
+  let envelope = FetchedEnvelope::{ body: marshal_envelope(must_ok(sign_update_with_base64_key(offer, key.id, base64::encode(seed)))), base_url: "" }
+  for mismatch in [true, false] {
+    if mismatch {
+      write_fake(w, path_join(app, "chrome.exe"), "changed base")
+    } else {
+      write_fake(w, path_join(app, "chrome.exe"), "fixture")
+      machine_record_delta_result(ctx.user_data, d.sha256, 15)
+    }
+    let fallback = must_ok(machine_check(w, ctx, envelope, offer, old, 0L))
+    debug_assert(fallback is Some(p) && p.staged_path == installer && p.delta_from_version == "", "fallback to Setup")
+    let log = must_ok(read_text(w, path_join(ctx.user_data, "updates/last-delta-fallback.log")))
+    debug_assert(log.contains(if mismatch { "base hash mismatch" } else { "failed activation" }), "fallback reason")
+  }
+  let source = path_join(dir, "running.c")
+  // In binary mode even a Ctrl-Z byte must keep the helper alive until the pipe closes.
+  write_fake(w, source, "#include <fcntl.h>\n#include <io.h>\n" +
+    "int main(void) {\n" +
+    "  char buf[4096];\n" +
+    "  if (_setmode(0, _O_BINARY) == -1) return 1;\n" +
+    "  while (_read(0, buf, sizeof buf) > 0) {}\n" +
+    "  return 0;\n}\n")
+  let exe = path_join(root, "zan-updater.exe")
+  let helper = path_join(dir, "running.exe")
+  let _ = must_ok(run_updater_tool(w, [env_get(w, "CC").unwrap_or("clang"), source, "-o", helper]))
+  must_ok(io_result(fs::remove_file(w, exe)))
+  must_ok(machine_install_root_file(w, helper, exe))
+  let child = must_ok(io_result(proc::start(w, [exe], proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Pipe })))
+  let applied = test_delta_apply(w, cfg, raw, patch, reg)
+  let live = win_ops::wait_pid_exit_code(proc::child_pid(child), 1L)
+  proc::child_close_stdin(w, child)
+  let exited = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  debug_assert(must_ok(io_result(exited)).success() && live is Ok(None), "updater remained running")
+  debug_assert(must_ok(applied) == 0 && notifications == 1, "activate delta despite notification failure")
+  debug_assert(machine_complete(machine_state(w, root), m.version), "complete")
+  debug_assert(must_ok(scan_bundle_tree(w, path_join(root, MACHINE_APP_DIR_NAME), "win32-x64")).sha256 == tree, "new application")
+  debug_assert(must_ok(read_text(w, path_join(root, "Uninstall.exe"))) == "fixture", "preserve uninstaller")
+  debug_assert(must_ok(read_text(w, path_join(root, "zan.ico"))) == "new icon", "publish optional icon")
+  for name in ["ZanLauncher.exe", "zan-updater.exe"] {
+    must_ok(machine_trusts(cfg.publisher, path_join(root, name)))
+  }
+  debug_assert(must_ok(win_result(win_ops::reg_get_string(reg.hive, reg.key, "DisplayVersion"))) == m.version, "version")
+  debug_assert(must_ok(win_result(win_ops::reg_get_dword(reg.hive, reg.key, "EstimatedSize"))) > 0L, "size")
+  debug_assert(must_ok(test_delta_apply(w, cfg, raw, patch, reg)) == 17, "protected receipt rejects replay")
+  debug_assert(notifications == 1, "no notification on replay")
+  must_ok(win_result(win_ops::reg_delete_tree(reg.hive, reg.key)))
+  must_ok(io_result(fs::remove_all(w, dir)))
+}
+
+test "machine exit classification, busy move errors and failed pending retirement" (w : World) {
+  for code in [0, 3, 4, 5, 1223] {
+    debug_assert(!machine_should_retire_pending_on_exit(code), "keep pending for exit " + code.to_string())
+  }
+  for code in [1, 2, 12, 13, 14, 15, 16, 17, 23] {
+    debug_assert(machine_should_retire_pending_on_exit(code), "retire pending for exit " + code.to_string())
+  }
+  for code in [5L, 32L, 33L] {
+    debug_assert(win_is_retryable_move_error(win_ops::WinOpsError::OsError(code, "retry")), "retryable code " + code.to_string())
+  }
+  debug_assert(!win_is_sharing_move_error(win_ops::WinOpsError::OsError(5L, "denied")), "access denied is not sharing conflict")
+  for code in [32L, 33L] {
+    debug_assert(win_is_sharing_move_error(win_ops::WinOpsError::OsError(code, "sharing")), "sharing code " + code.to_string())
+  }
+  for err in [
+    win_ops::WinOpsError::OsError(2L, "missing"),
+    win_ops::WinOpsError::OsError(80L, "exists"),
+    win_ops::WinOpsError::OsError(183L, "already exists"),
+    win_ops::WinOpsError::Unsupported,
+    win_ops::WinOpsError::UnsafeAcl("acl"),
+  ] {
+    debug_assert(!win_is_retryable_move_error(err), "non-retryable error: " + err.message())
+    debug_assert(!win_is_sharing_move_error(err), "non-sharing error: " + err.message())
+  }
+  let mut transient_tries = 0
+  let transient_ok = win_move_file_retry_with(w, 2000, fn() { false }, fn() {
+    transient_tries = transient_tries + 1
+    if transient_tries == 1 { Err(win_ops::WinOpsError::OsError(5L, "transient denied")) } else { Ok(()) }
+  })
+  debug_assert(transient_ok is Ok(()) && transient_tries == 2, "transient access denied retries and succeeds")
+  let mut denied_tries = 0
+  let persistent_denied = win_move_file_retry_with(w, 100, fn() { false }, fn() {
+    denied_tries = denied_tries + 1
+    Err(win_ops::WinOpsError::OsError(5L, "persistent denied"))
+  })
+  debug_assert(persistent_denied is Err((false, _)) && denied_tries >= 1, "persistent access denied is not misclassified as sharing busy")
+  let persistent_sharing = win_move_file_retry_with(w, 100, fn() { false }, fn() {
+    Err(win_ops::WinOpsError::OsError(32L, "sharing violation"))
+  })
+  debug_assert(persistent_sharing is Err((true, _)), "persistent sharing violation remains busy=true")
+  let root = mk_tmp(w, "machine-retire")
+  let data = path_join(root, "profile")
+  let (patch, env) = must_ok(machine_paths(data, "0.5.9", from="0.5.8"))
+  must_ok(io_result(fs::create_dir_all(w, path_dir(patch))))
+  write_fake(w, patch, "delta-bytes")
+  write_fake(w, env, "{}")
+  let state = ClientState::{
+    high_water_version: "0.5.9", high_water_published_at: "2026-12-19T00:00:00Z",
+    revoked_key_ids: ["old-key"], device_bucket: 42L, last_check_at: "2026-12-19T01:00:00Z",
+  }
+  must_ok(mac_write_json(update_state_file(data), marshal_client_state(state)))
+  let pending = PendingAppUpdate::{
+    version: "0.5.9", from_version: "0.5.8", delta_from_version: "0.5.8", engine_version: "m160",
+    tree_sha256: sha_repeat("a"), staged_path: patch, install_path: root, running_bundle_path: "",
+    method: "installer", installer_sha256: sha_repeat("b"), envelope_path: env,
+    downloaded_bytes: 11L, full_archive_bytes: 100L, ready_at: "2026-12-19T01:00:00Z",
+    swapped: false, resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(data), marshal_pending_app_update(pending)))
+  let other = PendingAppUpdate::{ ..pending, installer_sha256: sha_repeat("c") }
+  machine_retire_failed_pending(w, data, other)
+  debug_assert(fs::lstat(w, mac_pending_path(data)).is_ok() && fs::lstat(w, patch).is_ok() && fs::lstat(w, env).is_ok(),
+    "do not retire concurrently replaced pending offer")
+  let untouched = must_ok(parse_client_state(must_ok(read_text(w, update_state_file(data)))))
+  debug_assert(untouched.last_check_at == state.last_check_at, "keep lastCheckAt when offer changed")
+  let refreshed = PendingAppUpdate::{ ..pending, ready_at: "2026-12-19T02:00:00Z" }
+  must_ok(mac_write_json(mac_pending_path(data), marshal_pending_app_update(refreshed)))
+  machine_retire_failed_pending(w, data, pending)
+  debug_assert(fs::lstat(w, mac_pending_path(data)).is_err() && fs::lstat(w, patch).is_err() && fs::lstat(w, env).is_err(),
+    "retire matching failed pending offer even after ready_at refresh")
+  machine_record_delta_result(data, pending.installer_sha256, 15)
+  debug_assert(machine_delta_failed(w, data, pending.installer_sha256), "failed-delta recorded and detected")
+  debug_assert(!machine_delta_failed(w, data, other.installer_sha256), "different delta hash unaffected")
+  let cleared = must_ok(parse_client_state(must_ok(read_text(w, update_state_file(data)))))
+  debug_assert(cleared.last_check_at == "", "clear lastCheckAt so background check retries")
+  debug_assert(cleared.high_water_version == state.high_water_version &&
+    cleared.high_water_published_at == state.high_water_published_at &&
+    cleared.revoked_key_ids == state.revoked_key_ids &&
+    cleared.device_bucket == state.device_bucket, "preserve watermark, revocations and rollout bucket")
+  let _ = fs::remove_all(w, root)
+}
+
+test "machine_swap_files uses dedicated undo_file so rollback retries ignore forward cancellation" (w : World) {
+  let root = mk_tmp(w, "swap-undo-retry")
+  let names = [MACHINE_APP_DIR_NAME, "ZanLauncher.exe"]
+  write_fake(w, path_join(root, "Application/chrome.exe"), "old-app")
+  write_fake(w, path_join(root, "Application.staging/chrome.exe"), "new-app")
+  write_fake(w, path_join(root, "ZanLauncher.exe"), "old-launcher")
+  write_fake(w, path_join(root, "ZanLauncher.exe.new"), "new-launcher")
+  let before = must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256
+  let mut fwd_calls = 0
+  let mut undo_calls = 0
+  let mut cancelled = false
+  let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
+    fwd_calls = fwd_calls + 1
+    if fwd_calls == 2 {
+      cancelled = true
+      return Err("cancelled")
+    }
+    io_result(fs::rename_noreplace(w, src, dst))
+  }
+  let undo_file = fn(src : String, dst : String) -> Result[Unit, String] {
+    debug_assert(cancelled, "undo runs after cancellation")
+    undo_calls = undo_calls + 1
+    let mut tries = 0
+    match win_move_file_retry_with(w, 2000, fn() { false }, fn() {
+      tries = tries + 1
+      if undo_calls == 1 && tries == 1 { return Err(win_ops::WinOpsError::OsError(32L, "transient rollback busy")) }
+      match fs::rename_noreplace(w, src, dst) {
+        Ok(_) => Ok(())
+        Err(e) => Err(win_ops::WinOpsError::OsError(2L, e.message))
+      }
+    }) {
+      Ok(_) => Ok(())
+      Err((_, msg)) => Err(msg)
+    }
+  }
+  let outcome = machine_swap_files(w, root, names, fn() { Ok(()) }, rename_file, undo_file=Some(undo_file))
+  debug_assert(outcome is Err((true, "cancelled")), "rollback succeeded cleanly despite transient busy")
+  debug_assert(undo_calls == 1, "undo callback used for reverse move")
+  debug_assert(must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256 == before, "tree fully restored")
+  let _ = fs::remove_all(w, root)
+}
+
+fn build_win_lock_holder(w : World, dir : String) -> String {
+  let source = path_join(dir, "lock_holder.c")
+  let helper = path_join(dir, "lock_holder.exe")
+  write_fake(w, source, "#define WIN32_LEAN_AND_MEAN\n" +
+    "#include <windows.h>\n" +
+    "#include <string.h>\n" +
+    "int main(int argc, char **argv) {\n" +
+    "  if (argc != 4) return 2;\n" +
+    "  int is_mutex = strcmp(argv[1], \"mutex\") == 0;\n" +
+    "  int is_file = strcmp(argv[1], \"file\") == 0;\n" +
+    "  if (!is_mutex && !is_file) return 3;\n" +
+    "  HANDLE h = INVALID_HANDLE_VALUE;\n" +
+    "  if (is_file) {\n" +
+    "    h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);\n" +
+    "    if (h == INVALID_HANDLE_VALUE) return 4;\n" +
+    "  } else {\n" +
+    "    h = CreateMutexA(NULL, FALSE, argv[2]);\n" +
+    "    if (!h) return 5;\n" +
+    "    DWORD wr = WaitForSingleObject(h, 0);\n" +
+    "    if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) { CloseHandle(h); return 6; }\n" +
+    "  }\n" +
+    "  HANDLE ready = CreateFileA(argv[3], GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n" +
+    "  if (ready == INVALID_HANDLE_VALUE) {\n" +
+    "    if (is_mutex) ReleaseMutex(h);\n" +
+    "    CloseHandle(h);\n" +
+    "    return 7;\n" +
+    "  }\n" +
+    "  CloseHandle(ready);\n" +
+    "  HANDLE in = GetStdHandle(STD_INPUT_HANDLE);\n" +
+    "  char buf[64];\n" +
+    "  DWORD n = 0;\n" +
+    "  while (ReadFile(in, buf, (DWORD)sizeof(buf), &n, NULL) && n > 0) {}\n" +
+    "  if (is_mutex) ReleaseMutex(h);\n" +
+    "  CloseHandle(h);\n" +
+    "  return 0;\n" +
+    "}\n")
+  let _ = must_ok(run_updater_tool(w, [env_get(w, "CC").unwrap_or("clang"), source, "-o", helper]))
+  helper
+}
+
+fn start_win_lock_holder(
+  w : World, helper : String, mode : String, target : String, ready : String,
+) -> proc::Child {
+  let child = must_ok(io_result(proc::start(w, [helper, mode, target, ready],
+    proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Pipe })))
+  let deadline = proc::monotonic_ms(w) + 30000L
+  while fs::lstat(w, ready).is_err() {
+    match proc::child_wait_timeout(w, child, 10) {
+      Ok(Some(status)) => {
+        proc::child_close(w, child)
+        panic("lock holder exited before ready (" + mode + "): code=" + status.code().unwrap_or(-1).to_string())
+      }
+      _ => ()
+    }
+    if proc::monotonic_ms(w) >= deadline {
+      let _ = proc::child_terminate(w, child, 500)
+      proc::child_close(w, child)
+      panic("timed out waiting for lock holder ready (" + mode + ")")
+    }
+  }
+  child
+}
+
+fn release_win_lock_holder(w : World, child : proc::Child) -> Unit {
+  proc::child_close_stdin(w, child)
+  let ok = match proc::child_wait_timeout(w, child, 15000) {
+    Ok(Some(status)) => status.success()
+    _ => {
+      let _ = proc::child_terminate(w, child, 500)
+      false
+    }
+  }
+  proc::child_close(w, child)
+  debug_assert(ok, "lock holder exited cleanly on release")
+}
+
+test "Windows retries transient busy file, app idle and mutex locks" (w : World) {
+  if !os::is_windows() { return }
+  let root = mk_tmp(w, "win-retry")
+  let helper = build_win_lock_holder(w, root)
+
+  let locked_app = path_join(root, "chrome.exe")
+  write_fake(w, locked_app, "app")
+  let holder = start_win_lock_holder(w, helper, "file", locked_app, path_join(root, "app.ready"))
+  let app_busy = !win_wait_app_idle(w, root, timeout_ms=0)
+  let mut app_released = false
+  let app_idle = win_wait_app_idle(w, root, timeout_ms=30000, cancelled=fn() -> Bool {
+    if !app_released {
+      app_released = true
+      release_win_lock_holder(w, holder)
+    }
+    false
+  })
+  if !app_released { release_win_lock_holder(w, holder) }
+  debug_assert(app_busy, "busy app wait reports busy while handle held")
+  debug_assert(app_idle, "wait succeeds once handle closes")
+
+  let src = path_join(root, "src.txt")
+  let dst = path_join(root, "dst.txt")
+  write_fake(w, src, "payload")
+  let mholder = start_win_lock_holder(w, helper, "file", src, path_join(root, "move.ready"))
+  let busy_move = win_move_file_retry(w, src, dst, timeout_ms=0)
+  let mut move_released = false
+  let moved = win_move_file_retry(w, src, dst, timeout_ms=30000, cancelled=fn() -> Bool {
+    if !move_released {
+      move_released = true
+      release_win_lock_holder(w, mholder)
+    }
+    false
+  })
+  if !move_released { release_win_lock_holder(w, mholder) }
+  debug_assert(busy_move is Err((true, _)), "busy move reports busy=true")
+  must_ok(match moved {
+    Ok(_) => Ok(())
+    Err((_, msg)) => Err(msg)
+  })
+  debug_assert(must_ok(read_text(w, dst)) == "payload", "retried move succeeded")
+
+  let id = must_ok(io_result(rand::random_hex(w, 12)))
+  let mutex = "Local\\ZanRetryTest-" + id
+  let xholder = start_win_lock_holder(w, helper, "mutex", mutex, path_join(root, "mx.ready"))
+  let busy_mx = machine_with_mutex_wait(w, mutex, 0, fn() { Ok(1) })
+  let mut mx_released = false
+  let acquired = machine_with_mutex_wait(w, mutex, 30000, fn() { Ok(42) }, cancelled=fn() -> Bool {
+    if !mx_released {
+      mx_released = true
+      release_win_lock_holder(w, xholder)
+    }
+    false
+  })
+  if !mx_released { release_win_lock_holder(w, xholder) }
+  debug_assert(must_ok(busy_mx) is None, "busy mutex wait returns None")
+  debug_assert(must_ok(acquired) == Some(42), "mutex wait acquires after release")
+
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows machine_delta_guard covers Application/zan-sync.exe" (w : World) {
+  if !os::is_windows() { return }
+  let parent = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  let tmp = path_join(parent, "Zan-Sync-Guard-" + must_ok(io_result(rand::random_hex(w, 12))))
+  let root = path_join(tmp, "Zan")
+  let app = path_join(root, MACHINE_APP_DIR_NAME)
+  for dir in [tmp, root, app] { must_ok(win_result(win_ops::ensure_admin_only_dir(dir))) }
+  debug_assert(must_ok(machine_delta_guard(w, root)) == 0, "missing Application/zan-sync.exe allowed")
+  let sync_bin = path_join(app, "zan-sync.exe")
+  write_fake(w, sync_bin, "sync-helper")
+  debug_assert(must_ok(machine_delta_guard(w, root)) == 0, "safe Application/zan-sync.exe ACL passes")
+  let icacls = must_ok(machine_system_tool("icacls.exe"))
+  let _ = must_ok(run_updater_tool(w, [icacls, sync_bin, "/grant", "*S-1-5-32-545:(M)", "/Q"]))
+  debug_assert(must_ok(machine_delta_guard(w, root)) == 13, "unsafe Application/zan-sync.exe ACL returns rc=13")
+  let _ = fs::remove_all(w, tmp)
+}

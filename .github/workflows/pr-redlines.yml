@@ -1,0 +1,178 @@
+name: PR Red-Line & Patch Budget Gate
+
+# Unconditional on every PR and push to main (intentionally no path filter)
+# so changes anywhere in the repository (e.g. stray `.tsx`/`.jsx`, `shell/`, or
+# workflow edits) can never bypass zero-React/WebUI and patch-manifest checks.
+# In the merge queue it checks the queued group as it would land on main (merge_group.base_sha..head_sha); the
+# per-PR rules (the single-domain diff cap) stay with the pull request itself, and so does a push to main that lands
+# more than one commit (a batch the queue merged at once).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: pr-redlines-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  pr-redlines:
+    name: PR Red-Line & Patch Budget Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Self-test engine PR approval gate
+        shell: bash
+        run: |
+          node --check engine/scripts/verify-engine-pr-approval.mjs
+          node --test engine/scripts/verify-engine-pr-approval.test.mjs
+
+      - name: Self-test release publish window lock
+        shell: bash
+        run: bash .github/scripts/test-verify-reuse-run-sha.sh --merge-window-only
+
+      # Keep syntax manifests separate from the native test binaries. Each input still
+      # goes through cas_syntax_check, which validates its command, headers and search paths.
+      - name: Identify the syntax cache slot
+        run: |
+          clang_id="$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          echo "SYNTAX_PREFIX=zan-pr-redlines-v1-${RUNNER_ARCH}-${clang_id}-" >> "$GITHUB_ENV"
+
+      # Only readers fall back to older snapshots. A new main snapshot starts empty
+      # so it cannot accumulate obsolete translation units.
+      - name: Restore unsafe-buffer syntax checks
+        id: syntax
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-redline-syntax
+          key: ${{ env.SYNTAX_PREFIX }}${{ hashFiles('engine/overlay/**', 'ui/scripts/check-pr-budget.sh', 'ui/scripts/cpp_host_harness.py') }}
+          restore-keys: ${{ github.event_name != 'push' && env.SYNTAX_PREFIX || '' }}
+
+      # test-classify-ci-changes.sh runs here on every pull request, merge group and push to main, whatever changed: what
+      # the classifier leaves off is held to what the jobs it switches really read, and a change to the reader (a real
+      # browser script, the native bridge) starts no other job that would say. packaging.test.mjs holds this step to it.
+      - name: Enforce zero-React/WebUI red lines & patch manifest, hold the CI classifier to the repository
+        env:
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-redline-syntax
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          RUN_PREBUILT_PION_TEST: "1"
+          ZAN_ENGINE_FREEZE: ${{ vars.ZAN_ENGINE_FREEZE }}
+          ZAN_RELEASE_PUBLISH_LOCK: ${{ vars.ZAN_RELEASE_PUBLISH_LOCK }}
+          ZAN_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          MODE_ARGS=()
+          case "${EVENT_NAME}" in
+            pull_request)
+              BASE_REF="${PR_BASE_SHA}"
+              ;;
+            merge_group)
+              BASE_REF="${MERGE_GROUP_BASE_SHA}"
+              if [ -z "${BASE_REF}" ] || [ "$(git rev-parse HEAD)" != "${MERGE_GROUP_HEAD_SHA}" ]; then
+                echo "ERROR: merge_group base '${BASE_REF}' missing, or HEAD is not merge_group.head_sha '${MERGE_GROUP_HEAD_SHA}'" >&2
+                exit 1
+              fi
+              MODE_ARGS=(--merge-group)
+              if [ -n "${ZAN_RELEASE_PUBLISH_LOCK:-}" ]; then
+                LOCK_CHECK_SCRIPT="$(mktemp)"
+                if ! git show "${BASE_REF}:.github/scripts/verify-reuse-run-sha.sh" > "${LOCK_CHECK_SCRIPT}" 2>/dev/null; then
+                  rm -f "${LOCK_CHECK_SCRIPT}"
+                  echo "ERROR: ZAN_RELEASE_PUBLISH_LOCK is active, but failed to extract .github/scripts/verify-reuse-run-sha.sh from trusted base ${BASE_REF} (fail-closed)" >&2
+                  exit 1
+                fi
+                if ! grep -q -- '--check-merge-window' "${LOCK_CHECK_SCRIPT}"; then
+                  rm -f "${LOCK_CHECK_SCRIPT}"
+                  echo "ERROR: ZAN_RELEASE_PUBLISH_LOCK is active, but trusted base ${BASE_REF} .github/scripts/verify-reuse-run-sha.sh lacks --check-merge-window support (fail-closed)" >&2
+                  exit 1
+                fi
+                LOCK_CHECK_RC=0
+                bash "${LOCK_CHECK_SCRIPT}" --check-merge-window "${ZAN_RELEASE_PUBLISH_LOCK}" "${MERGE_GROUP_HEAD_SHA}" || LOCK_CHECK_RC=$?
+                rm -f "${LOCK_CHECK_SCRIPT}"
+                if [ "${LOCK_CHECK_RC}" -ne 0 ]; then
+                  exit "${LOCK_CHECK_RC}"
+                fi
+              fi
+              ;;
+            push)
+              if [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+                BASE_REF="${PUSH_BEFORE_SHA}"
+                LANDED="$(git rev-list --count "${BASE_REF}..HEAD")"
+                if [ "${LANDED}" -gt 1 ]; then
+                  MODE_ARGS=(--merge-group)
+                fi
+              else
+                BASE_REF="HEAD~1"
+              fi
+              ;;
+            *)
+              echo "ERROR: no diff base for event '${EVENT_NAME}'" >&2
+              exit 1
+              ;;
+          esac
+          CLASSIFY_TEST_LOG="$(mktemp)"
+          PION_TEST_PID=""
+          PION_TEST_LOG=""
+          trap 'rm -f "$CLASSIFY_TEST_LOG" ${PION_TEST_LOG:+"$PION_TEST_LOG"}' EXIT
+          bash .github/scripts/test-classify-ci-changes.sh > "$CLASSIFY_TEST_LOG" 2>&1 &
+          CLASSIFY_TEST_PID=$!
+          if [ "${RUN_PREBUILT_PION_TEST:-0}" = "1" ]; then
+            PION_TEST_LOG="$(mktemp)"
+            python3 -B ui/scripts/run_prebuilt_pion_tests.py > "$PION_TEST_LOG" 2>&1 &
+            PION_TEST_PID=$!
+          fi
+          BUDGET_RC=0
+          bash ui/scripts/check-pr-budget.sh --require-base ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} "${BASE_REF}" || BUDGET_RC=$?
+          PION_TEST_RC=0
+          if [ -n "$PION_TEST_PID" ]; then
+            wait "$PION_TEST_PID" || PION_TEST_RC=$?
+            cat "$PION_TEST_LOG"
+          fi
+          CLASSIFY_TEST_RC=0
+          wait "$CLASSIFY_TEST_PID" || CLASSIFY_TEST_RC=$?
+          cat "$CLASSIFY_TEST_LOG"
+          if [ "$CLASSIFY_TEST_RC" -ne 0 ]; then
+            echo "::error::test-classify-ci-changes.sh failed (exit ${CLASSIFY_TEST_RC})"
+          fi
+          if [ "$BUDGET_RC" -ne 0 ] || [ "$PION_TEST_RC" -ne 0 ] || [ "$CLASSIFY_TEST_RC" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Enforce APPROVE <sha> on engine and deps PRs
+        if: github.event_name == 'merge_group'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          node engine/scripts/verify-engine-pr-approval.mjs \
+            --repo . \
+            --base "${MERGE_GROUP_BASE_SHA}" \
+            --head "${MERGE_GROUP_HEAD_SHA}" \
+            --ref "${GITHUB_REF}" \
+            --github-repo "${GITHUB_REPOSITORY}"
+
+      - name: Save unsafe-buffer syntax checks on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.syntax.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-redline-syntax
+          key: ${{ steps.syntax.outputs.cache-primary-key }}

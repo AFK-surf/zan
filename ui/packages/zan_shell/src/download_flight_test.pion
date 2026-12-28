@@ -1,0 +1,176 @@
+// A started download: the Library turns to its Downloads, the Library button tells the host where it is, and the
+// host's popup throws the badge from the click along a parabola into it.
+
+import "shell_ui"
+import "signals"
+import "lg"
+import "ui"
+import "view"
+
+fn df_state() -> DownloadFlightState {
+  match parse_download_flight_json(
+    "{\"downloadFlight\":{\"fromX\":800,\"fromY\":200.5,\"viaX\":420,\"viaY\":-140,\"toX\":40,\"toY\":640,\"ms\":860,\"fill\":3900314879,\"ink\":336860415}}",
+  ) {
+    Some(s) => s
+    None => panic("the host's flight decodes")
+  }
+}
+
+/// The badge as seen: its middle and its width.
+fn df_badge(t : ui::Tester) -> Option[(Double, Double, Double)] {
+  for d in t.drawn() {
+    if d.ground == 0xE87A14FFL && d.alpha > 0.001 { return Some((d.x + d.w / 2.0, d.y + d.h / 2.0, d.w)) }
+  }
+  None
+}
+
+test "download flight: only the host's own payload is one" {
+  let s = df_state()
+  debug_assert(s.from == (800.0, 200.5) && s.via == (420.0, -140.0) && s.to == (40.0, 640.0) && s.ms == 860.0, "its three points and its time")
+  debug_assert(s.fill_rgba == 0xE87A14FFL && s.ink_rgba == 0x141414FFL, "the toast's colors")
+  debug_assert(parse_download_flight_json("{\"toast\":{}}") is None, "another payload")
+  debug_assert(parse_download_flight_json("{\"downloadFlight\":7}") is None && parse_download_flight_json("nope") is None, "a broken one")
+}
+
+test "download flight: thrown up from the click, it falls into the button, ever smaller, and is gone as it lands" {
+  with_zan_test_globals(fn() {
+    let s = df_state()
+    let state : signals::Signal[Option[DownloadFlightState]] = signals::signal(Option::None)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_download_flight(root, state) }, w=840.0, h=700.0, theme=lg::ui_theme)
+    t.draw()
+    debug_assert(df_badge(t) is None, "nothing before its path is known")
+    state.set(Some(s))
+    let mut seen = 0
+    let ys : Array[Double] = []
+    let mut last_x = 801.0
+    let mut last_w = 1000.0
+    let mut top = 1000.0
+    let mut end = (0.0, 0.0, 0.0)
+    for i in 0..<70 {
+      t.run_for(16.0)
+      match df_badge(t) {
+        Some((x, y, w)) => {
+          seen = seen + 1
+          ys.push(y)
+          debug_assert(x <= last_x + 0.6, "never back to the right: \{x} after \{last_x}")
+          last_x = x
+          if y < top { top = y }
+          // (past the pop it leaves with)
+          if i > 10 {
+            debug_assert(w <= last_w + 0.6, "never bigger again: \{w} after \{last_w}")
+            last_w = w
+          }
+          end = (x, y, w)
+        }
+        None => ()
+      }
+    }
+    debug_assert(seen > 35, "drawn all along its way: \{seen} frames")
+    debug_assert(top < 110.0 && top > 90.0, "popped well up first: \{top}")
+    // (the middle of a frame's steps, its last ones left out: they fade)
+    let n = ys.length()
+    debug_assert(ys[4] - ys[6] > ys[10] - ys[12] + 6.0, "slowing as it climbs")
+    debug_assert(ys[n - 4] - ys[n - 6] > ys[n - 20] - ys[n - 22] + 10.0, "ever faster as it falls")
+    debug_assert((end.0 - 40.0).abs() < 12.0 && (end.1 - 640.0).abs() < 24.0, "it ends on the button: \{end.0}, \{end.1}")
+    debug_assert(end.2 < DOWNLOAD_FLIGHT_BADGE * 0.45, "about the button's glyph: \{end.2}")
+    debug_assert(df_badge(t) is None, "nothing left once it has landed")
+    t.dispose()
+  })
+}
+
+test "download flight surface: attached as download_flight, its push reaches it and nothing else's" {
+  with_zan_test_globals(fn() {
+    install_surface_hooks()
+    let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit { () }, w=400.0, h=300.0, windows_beside=true)
+    ui::set_window_tree(fn(wid : Int, what : String) { resolve_surface_builder(wid, what) })
+    let wid = ui::window_open_here("download_flight")
+    register_attached_surface(wid, "download_flight")
+    route_snapshot(wid, "{\"toast\":{}}")
+    route_snapshot(wid, "{\"downloadFlight\":{\"fromX\":80,\"fromY\":20,\"viaX\":42,\"viaY\":6,\"toX\":4,\"toY\":64,\"ms\":600}}")
+    match download_flights_by_wid.get(wid) {
+      Some(s) => debug_assert(s.flight.untracked() is Some(f) && f.from == (80.0, 20.0), "the flight took it")
+      None => debug_assert(false, "flight registered")
+    }
+    route_snapshot(wid, "{\"downloadDock\":{\"out\":true,\"hover\":false,\"atRight\":false,\"fill\":336860415,\"ink\":4294967295}}")
+    debug_assert(download_flights_by_wid.get(wid) is Some(s) && s.dock.untracked() is Some(d) && d.out, "and the tile's its own")
+    debug_assert(!stores_by_wid.contains(wid), "a flight is never a sidebar store")
+    t.close_window_beside(wid)
+    t.frame()
+    debug_assert(!download_flights_by_wid.contains(wid), "closed: forgotten")
+    t.dispose()
+  })
+}
+
+test "download dock: the Library's tile slides out of the window's edge, lights under the pointer, and slides back" {
+  with_zan_test_globals(fn() {
+    let state : signals::Signal[Option[DownloadDockState]] = signals::signal(Option::None)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_download_dock(root, state) }, w=68.0, h=68.0, theme=lg::ui_theme)
+    let tile = fn() -> (Double, Double, Int64) {
+      for d in t.drawn() { if d.w == DOWNLOAD_DOCK_TILE && d.h == DOWNLOAD_DOCK_TILE { return (d.x, d.y, d.ground) } }
+      (-999.0, -999.0, 0L)
+    }
+    let s = DownloadDockState::{ out: true, hover: false, at_right: false, fill_rgba: 0x141414FFL, ink_rgba: 0xFFFFFFFFL }
+    t.draw()
+    debug_assert(tile().0 == -999.0, "nothing before it is told")
+    state.set(Some(s))
+    t.run_for(16.0)
+    debug_assert(tile().0 < -20.0, "it starts past the edge: \{tile().0}")
+    t.run_for(DOWNLOAD_DOCK_SLIDE_MS + 50.0)
+    debug_assert(tile().0 == DOWNLOAD_DOCK_GAP && tile().1 == DOWNLOAD_DOCK_ROOM, "out, where the badge lands: \{tile().0}, \{tile().1}")
+    let rest = tile().2
+    state.set(Some(DownloadDockState::{ ..s, hover: true }))
+    t.run_for(50.0)
+    debug_assert(tile().2 != rest && tile().0 == DOWNLOAD_DOCK_GAP, "lit under the pointer, in place")
+    state.set(Some(DownloadDockState::{ ..s, out: false }))
+    t.run_for(DOWNLOAD_DOCK_SLIDE_MS + 50.0)
+    debug_assert(tile().0 <= 0.0 - DOWNLOAD_DOCK_TILE, "back past the edge: \{tile().0}")
+    t.dispose()
+  })
+}
+
+test "a download starts: the Library turns to Downloads unless it is open, and its button says once where it is" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5650, calls)
+    zan_library_show(store, "boosts")
+    let t = lib_tester(store, 280.0)
+    t.draw()
+    let flights = fn() -> Array[String] {
+      let out : Array[String] = []
+      for c in calls { if c.starts_with("downloadFlight:") { out.push(c) } }
+      out
+    }
+    debug_assert(flights().length() == 0, "nothing asked by itself")
+    store.apply_snapshot(lib_snapshot(extra=",\"hostUiActionSeq\":1,\"hostUiAction\":\"downloadStarted\""))
+    t.run_for(50.0)
+    debug_assert(store.library_section.get() == "downloads" && !store.library_open.get(), "Downloads next, the Library still shut")
+    let r = t.get(view::Role::Button, label="Library").rect
+    let sent = flights()
+    debug_assert(sent.length() == 1, "one answer: " + sent.join(","))
+    let said = StringBuilder()
+    jw_field(said, "x", r.0)
+    jw_field(said, "y", r.1)
+    jw_field(said, "w", r.2)
+    jw_field(said, "h", r.3)
+    debug_assert(sent[0] == "downloadFlight:" + jw_end(said), "the Library button's own place: " + sent[0])
+    // (the same ask in a later snapshot is not another download)
+    store.apply_snapshot(lib_snapshot(extra=",\"hostUiActionSeq\":1,\"hostUiAction\":\"downloadStarted\",\"zoomPercent\":110"))
+    t.run_for(50.0)
+    debug_assert(flights().length() == 1, "said once")
+    // Open on another section: it stays there, and the badge still flies.
+    lib_open(t, section="Archived Tabs")
+    store.apply_snapshot(lib_snapshot(extra=",\"hostUiActionSeq\":2,\"hostUiAction\":\"downloadStarted\""))
+    t.run_for(50.0)
+    debug_assert(store.library_section.get() == "archive" && flights().length() == 2, "open: never turned under the pointer")
+    t.dispose()
+    // A private window has no kept section: it turns by itself.
+    let store2 = lib_store(5651, [])
+    store2.is_off_the_record.set(true)
+    zan_library_show(store2, "spaces")
+    zan_run_host_ui_action(store2, "downloadStarted")
+    debug_assert(store2.library_section.get() == "downloads", "private: Downloads too")
+    zan_library_show(store2, "spaces")
+    zan_run_host_ui_action(store2, "library:downloads")
+    debug_assert(store2.library_open.get() && store2.library_section.get() == "downloads", "the tile's press opens it there")
+  })
+}

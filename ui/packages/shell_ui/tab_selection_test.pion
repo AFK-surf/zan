@@ -1,0 +1,61 @@
+import "ui"
+
+test "row press keys: Cmd on Apple's, Ctrl elsewhere, Shift a range, anything else a plain click" {
+  let cmd = ui::mod_cmd
+  let ctrl = ui::mod_ctrl
+  let shift = ui::mod_shift_key
+  debug_assert(shell_row_press_of(cmd, true) is ShellRowPress::Toggle, "Cmd toggles on a Mac")
+  debug_assert(shell_row_press_of(ctrl, false) is ShellRowPress::Toggle, "Ctrl toggles on Windows")
+  debug_assert(shell_row_press_of(ctrl, true) is ShellRowPress::Show, "Ctrl alone is a plain click on a Mac (its Ctrl-click is the secondary click)")
+  debug_assert(shell_row_press_of(cmd, false) is ShellRowPress::Show, "the Windows key is no selection key")
+  debug_assert(shell_row_press_of(shift, true) is ShellRowPress::Range && shell_row_press_of(shift, false) is ShellRowPress::Range, "Shift selects a range")
+  debug_assert(shell_row_press_of(cmd | shift, true) is ShellRowPress::AddRange && shell_row_press_of(ctrl | shift, false) is ShellRowPress::AddRange, "both add a range")
+  debug_assert(shell_row_press_of(ui::mod_alt, true) is ShellRowPress::Show && shell_row_press_of(0, false) is ShellRowPress::Show, "Option/Alt or no key: plain")
+  debug_assert(shell_row_press_of(cmd | ui::mod_alt, true) is ShellRowPress::Toggle, "Option held besides Cmd does not change it")
+  debug_assert(shell_row_press_of(cmd | ctrl, true) is ShellRowPress::Show, "Cmd+Ctrl is no selection chord")
+}
+
+test "selection after a press: toggle takes the tab shown along, ranges go by the drawn order, hidden rows never come in" {
+  let order = ["p1", "f2", "t3", "t4", "t5", "t6"]
+  // A first Cmd click takes the tab shown along; a second adds; on one selected it takes it out.
+  let (a, anchor_a) = shell_selection_after(ShellRowPress::Toggle, [], order, "", "t3", "t5")
+  debug_assert(a == ["t3", "t5"] && anchor_a == "t5", "first toggle: shown + clicked, in order: " + a.join(","))
+  let (b, _) = shell_selection_after(ShellRowPress::Toggle, a, order, anchor_a, "t3", "p1")
+  debug_assert(b == ["p1", "t3", "t5"], "kept in the drawn order: " + b.join(","))
+  let (c, _) = shell_selection_after(ShellRowPress::Toggle, b, order, "p1", "t3", "t3")
+  debug_assert(c == ["p1", "t5"], "toggling the shown tab takes it out (it stays shown): " + c.join(","))
+  let (d, _) = shell_selection_after(ShellRowPress::Toggle, [], order, "", "t3", "t3")
+  debug_assert(d == ["t3"], "Cmd on the shown tab alone selects it once: " + d.join(","))
+  let (e, _) = shell_selection_after(ShellRowPress::Toggle, [], order, "", "", "t4")
+  debug_assert(e == ["t4"], "no shown row (a Favorite shown): the clicked one alone")
+  // Shift: from the anchor, else from the tab shown; it replaces; Cmd+Shift adds; the anchor stays.
+  let (r, ra) = shell_selection_after(ShellRowPress::Range, ["p1"], order, "", "t3", "t5")
+  debug_assert(r == ["t3", "t4", "t5"] && ra == "t3", "Shift from the shown tab, replacing: " + r.join(","))
+  let (r2, _) = shell_selection_after(ShellRowPress::Range, r, order, ra, "t3", "f2")
+  debug_assert(r2 == ["f2", "t3"], "the next Shift moves the other end, upwards too: " + r2.join(","))
+  let (r3, _) = shell_selection_after(ShellRowPress::AddRange, ["p1"], order, "t5", "t3", "t6")
+  debug_assert(r3 == ["p1", "t5", "t6"], "Cmd+Shift adds the range: " + r3.join(","))
+  let (r4, _) = shell_selection_after(ShellRowPress::Range, [], order, "gone", "", "t4")
+  debug_assert(r4 == ["t4"], "an anchor no longer drawn and no shown row: the row alone: " + r4.join(","))
+  // A row that cannot be selected (a saved link, a hidden tab) changes nothing.
+  let (n, na) = shell_selection_after(ShellRowPress::Toggle, ["t3", "t4"], order, "t3", "t3", "fitem:1:f:x")
+  debug_assert(n == ["t3", "t4"] && na == "t3", "a saved link never joins")
+  let (n2, _) = shell_selection_after(ShellRowPress::Range, ["t4"], order, "t3", "t3", "hidden")
+  debug_assert(n2 == ["t4"], "a tab not drawn never joins")
+  // A plain press ends it.
+  let (p, pa) = shell_selection_after(ShellRowPress::Show, ["t3", "t4"], order, "t3", "t3", "t6")
+  debug_assert(p.length() == 0 && pa == "t6", "plain click ends the selection and anchors there")
+}
+
+test "selection store: keyed rows follow it and it keeps only the rows drawn" {
+  let sel = ShellTabSelection::new()
+  let order = ["a", "b", "c", "d"]
+  sel.press(ShellRowPress::Toggle, order, "a", "c")
+  debug_assert(sel.ids.untracked() == ["a", "c"] && sel.keyed.peek("a") && sel.keyed.peek("c") && !sel.keyed.peek("b"), "keyed mirrors the ids")
+  debug_assert(sel.holds_many("c") && !sel.holds_many("b"), "a right-click on c acts on the selection, on b on b alone")
+  sel.keep_only(["a", "b", "d"])
+  debug_assert(sel.ids.untracked() == ["a"] && !sel.keyed.peek("c") && sel.anchor.v == "", "c gone (closed, moved, folded away): it leaves, and the anchor with it")
+  debug_assert(!sel.holds_many("a"), "one left: a right-click acts on it alone")
+  debug_assert(sel.clear() && !sel.clear(), "clear says whether there was a selection")
+  debug_assert(!sel.keyed.peek("a"), "cleared rows lose their mark")
+}

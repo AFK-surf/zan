@@ -1,0 +1,72 @@
+import "shell_ui"
+import "ui"
+
+test "Drag card wire JSON decodes the host's card; other payloads are not its" {
+  with_zan_test_signal_checks(fn() {
+    let raw = "{\"dragCardOnly\":true,\"dragCard\":{\"title\":\"MDN Web Docs\",\"url\":\"https://developer.mozilla.org/\",\"iconScope\":\"p1\",\"dark\":true,\"sideways\":true}}"
+    match parse_drag_card_json(raw) {
+      Some(s) =>
+        if s.title != "MDN Web Docs" || s.url != "https://developer.mozilla.org/" || s.icon_scope != "p1" || !s.dark ||
+          !s.sideways {
+          panic("drag card JSON fields mismatch")
+        }
+      None => panic("parse_drag_card_json must decode the host's payload")
+    }
+    match parse_drag_card_json("{\"title\":\"dragCardOnly\"}") {
+      Some(_) => panic("a payload merely saying the word is not the card's")
+      None => ()
+    }
+    match parse_drag_card_json("{\"dragCardOnly\":true}") {
+      Some(s) => if s != shell_ui::DragCardState::empty() { panic("a bare card payload is the empty card") }
+      None => panic("a bare card payload resets it")
+    }
+  })
+}
+
+test "Drag card wire JSON: a tear-off V2 host's zone, target window and page still; an older host's card has none" {
+  with_zan_test_signal_checks(fn() {
+    let raw = "{\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Hacker News\",\"url\":\"https://news.ycombinator.com/\",\"sideways\":true,\"zone\":\"other_window\",\"targetWindowId\":\"w7\",\"targetWindowTitle\":\"Research\",\"thumbnailDataUrl\":\"data:image/jpeg;base64,/9j/4AAQ\",\"thumbnailWidth\":397,\"thumbnailHeight\":219}}"
+    match parse_drag_card_json(raw) {
+      Some(s) =>
+        if s.zone != shell_ui::DRAG_CARD_ZONE_OTHER_WINDOW || s.target_window_title != "Research" ||
+          s.thumbnail_url != "data:image/jpeg;base64,/9j/4AAQ" || s.thumbnail_w != 397 || s.thumbnail_h != 219 {
+          panic("tear-off V2 fields mismatch")
+        }
+      None => panic("parse_drag_card_json must decode the V2 host's payload")
+    }
+    let old = "{\"dragCardOnly\":true,\"dragCard\":{\"title\":\"MDN Web Docs\",\"sideways\":true}}"
+    match parse_drag_card_json(old) {
+      Some(s) =>
+        if s.zone != "" || s.target_window_title != "" || s.thumbnail_url != "" || s.thumbnail_w != 0 || s.thumbnail_h != 0 {
+          panic("an older host's card: no zone, no target, no still")
+        }
+      None => panic("an older host's card still decodes")
+    }
+    // Wrong types are none of them (a host's bug never shows as a broken card).
+    let odd = "{\"dragCardOnly\":true,\"dragCard\":{\"zone\":7,\"targetWindowTitle\":null,\"thumbnailDataUrl\":false,\"thumbnailWidth\":\"420\"}}"
+    match parse_drag_card_json(odd) {
+      Some(s) => if s != shell_ui::DragCardState::empty() { panic("mistyped fields fall back to none") }
+      None => panic("a card payload with mistyped fields is still the card's")
+    }
+  })
+}
+
+test "Drag card surface: attached as drag_card, its pushes reach its card and nothing else's" {
+  with_zan_test_globals(fn() {
+    install_surface_hooks()
+    let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit { () }, w=400.0, h=300.0, windows_beside=true)
+    ui::set_window_tree(fn(wid : Int, what : String) { resolve_surface_builder(wid, what) })
+    let wid = ui::window_open_here("drag_card")
+    register_attached_surface(wid, "drag_card")
+    route_snapshot(wid, "{\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Hacker News\",\"sideways\":true}}")
+    match drag_cards_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked().title == "Hacker News" && s.untracked().sideways, "the card took it")
+      None => debug_assert(false, "card registered")
+    }
+    debug_assert(!stores_by_wid.contains(wid), "a card is never a sidebar store")
+    t.close_window_beside(wid)
+    t.frame()
+    debug_assert(!drag_cards_by_wid.contains(wid), "closed: forgotten")
+    t.dispose()
+  })
+}

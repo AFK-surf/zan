@@ -1,0 +1,71 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+test "diagnostic frame budgets follow refresh rate and exclude exact-budget frames" {
+  debug_assert(!diagnostic_late(8.332, diagnostic_budget(120.0)), "under 120 Hz budget")
+  debug_assert(!diagnostic_late(8.333, diagnostic_budget(120.0)), "equal to budget")
+  debug_assert(diagnostic_late(9.0, diagnostic_budget(120.0)) && diagnostic_budget(120.0) == 8333, "a missed 120 Hz frame")
+  debug_assert(!diagnostic_late(9.0, diagnostic_budget(60.0)), "same work fits the 60 Hz monitor")
+  debug_assert(diagnostic_late(17.0, diagnostic_budget(0.0)) && diagnostic_budget(0.0) == 16667, "unknown refresh uses nominal 60 Hz")
+}
+
+test "diagnostic preview text follows the Zan surface when it differs from the system" {
+  with_zan_test_globals(fn() {
+    for system_dark in [false, true] {
+      lg::set_dark(Some(system_dark))
+      let t = ui::Tester::tree(fn(root : view::View) {
+        lg::provide_dark_by(root, fn() { Some(!system_dark) })
+        let _ = root.ground(view::Live::By(fn() { lg::surface_in(root).card }))
+        diagnostic_summary(root, fn() { "Diagnostic preview" })
+      }, w=320.0, h=80.0, theme=lg::ui_theme)
+      t.draw()
+      debug_assert(t.drawn_words_found().length() > 0, "preview text is visible")
+      t.assert_contrast(label="diagnostic preview opposite system theme")
+    }
+    lg::set_dark(None)
+  })
+}
+
+test "diagnostic preview pages respond to narrow-window clicks in both directions" {
+  with_zan_test_globals(fn() {
+    let pages = ["First record", "Middle record", "Last record"]
+    let t = ui::Tester::tree(fn(root : view::View) {
+      diagnostic_pages(root, signals::signal(0), pages.length(), fn(n) { pages[n] })
+    }, w=320.0, h=180.0, theme=lg::ui_theme)
+    let check = fn(n : Int) -> Unit {
+      t.draw()
+      let title = "Export contents · " + (n + 1).to_string() + " / 3"
+      debug_assert(t.rect_of(title) is Some(_), "visible page number: " + title)
+      debug_assert(t.rect_of(pages[n]) is Some(_), "visible record: " + pages[n])
+      let prev = t.query(view::Role::Button, label="Previous page")
+      let next = t.query(view::Role::Button, label="Next page")
+      debug_assert((prev is Some(_)) == (n > 0), "previous button visibility: " + title)
+      debug_assert((next is Some(_)) == (n < 2), "next button visibility: " + title)
+      if n == 1 {
+        let (px, py, pw, ph) = t.get(view::Role::Button, label="Previous page").rect
+        let (nx, ny, nw, nh) = t.get(view::Role::Button, label="Next page").rect
+        debug_assert(py == ny && ph == nh && ph > 0.0, "buttons share one row")
+        debug_assert(px >= 0.0 && pw > 0.0 && nw > 0.0 && nx + nw <= 320.0 && nx - px - pw == 8.0,
+          "both buttons fit with an 8pt gap")
+      }
+      lg::assert_apple_ui(t, label=title)
+    }
+    let click = fn(label : String) -> Unit {
+      let (x, y, w, h) = t.get(view::Role::Button, label=label).rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+      t.run_for(100.0)
+    }
+    check(0)
+    click("Next page")
+    check(1)
+    click("Next page")
+    check(2)
+    click("Previous page")
+    check(1)
+    click("Previous page")
+    check(0)
+    t.dispose()
+  })
+}

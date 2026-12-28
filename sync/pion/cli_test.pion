@@ -1,0 +1,100 @@
+///| Unit tests for zan-sync CLI helpers (flag parsing, keyring slot naming, path helpers, diag log).
+
+import "fetch"
+import "fs"
+import "rand"
+import "zan_sync_core"
+
+test "keyring_service_is_scoped_by_backend" {
+  let cfg = default_cli_config()
+  assert(keyring_service(cfg) == "com.zan.sync.gdrive", "backend-scoped keyring service")
+  assert(cfg.profile == "default", "default profile")
+  let n1 = normalize_data_dir_key("/tmp/zan-a/")
+  let n2 = normalize_data_dir_key("/tmp/zan-a")
+  assert(n1 == n2 && n1 == "/tmp/zan-a", "trailing-slash normalization")
+  let n3 = normalize_data_dir_key("/tmp/Zan-A")
+  assert(n1 != n3, "preserves filesystem case from canonicalize")
+}
+
+test "path_helpers_cross_platform" {
+  assert(path_parent("/tmp/zan/sync/status.json") == "/tmp/zan/sync", "unix parent")
+  assert(path_parent("C:\\Users\\lin\\Zan\\status.json") == "C:\\Users\\lin\\Zan", "windows parent")
+  assert(path_join("/tmp/zan", "sync") == "/tmp/zan" + path_sep() + "sync", "path_join")
+}
+
+test "parse_cli_flags_and_scopes" {
+  let scopes = match zan_sync_core::parse_scopes("tabs,history") {
+    Ok(s) => s
+    Err(_) => {
+      assert(false, "parse_scopes failed")
+      zan_sync_core::default_scopes()
+    }
+  }
+  assert(scopes.tabs && scopes.history && !scopes.spaces && !scopes.bookmarks && !scopes.extensions, "scope filter")
+  assert(validate_expected_email("  Lin@Example.com \n") == Ok("Lin@Example.com"), "trim valid expected email")
+  assert(validate_expected_email("").is_err() && validate_expected_email("   ").is_err(), "reject blank expected email")
+  assert(validate_expected_email("not-an-email").is_err() && validate_expected_email("@a.com").is_err() && validate_expected_email("a@").is_err() && validate_expected_email("a@@b").is_err() && validate_expected_email("a@b@c.com").is_err() && validate_expected_email("a b@c.com").is_err(), "reject malformed expected email")
+}
+
+test "diag_log_format_and_offline_classification" {
+  let line = format_diag_log_line(1700000000000L, "sync", "upload", DiagOutcome::Ok, 200, 3, 45L, 0)
+  assert(line == "1700000000000 cmd=sync stage=upload outcome=ok http=200 count=3 dur_ms=45 failures=0", "exact structured diag line")
+  let off_line = format_diag_log_line(1700000001000L, "sync", "drive", DiagOutcome::Offline, 0, 0, 12L, 1)
+  assert(off_line.contains("outcome=offline") && off_line.contains("failures=1"), "offline outcome formatted")
+  let clamped = format_diag_log_line(-5L, "SYNC https://x", "bad stage", DiagOutcome::Error, 9999, -2, -3L, -1)
+  assert(clamped.starts_with("0 cmd=") && !clamped.contains("https://") && clamped.contains("http=0 count=0 dur_ms=0 failures=0"), "sanitizes tokens and clamps numbers")
+  assert(is_offline_fetch_error(fetch::FetchError::{ kind: fetch::ErrorKind::Connect, message: "", cause: None }), "Connect is offline")
+  assert(is_offline_fetch_error(fetch::FetchError::{ kind: fetch::ErrorKind::ConnectTimeout, message: "", cause: None }), "ConnectTimeout is offline")
+  assert(!is_offline_fetch_error(fetch::FetchError::{ kind: fetch::ErrorKind::Protocol, message: "", cause: None }), "Protocol is not offline")
+  assert(!is_offline_fetch_error(fetch::FetchError::{ kind: fetch::ErrorKind::Tls, message: "", cause: None }), "Tls is not offline")
+}
+
+test "diag_log_rotation_and_best_effort_fail_open" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-diag-test-" + suffix)
+  let log_path = path_join(base, "sync.log")
+  let bak_path = log_path + ".1"
+  let l1 = format_diag_log_line(1000L, "sync", "done", DiagOutcome::Ok, 200, 1, 10L, 0)
+  let l2 = format_diag_log_line(2000L, "sync", "done", DiagOutcome::Ok, 200, 2, 11L, 0)
+  let l3 = format_diag_log_line(3000L, "sync", "done", DiagOutcome::Error, 500, 0, 12L, 1)
+  // Cap so 2 lines exceed max_bytes and trigger rotation to sync.log.1
+  let cap = (l1.to_bytes().length() + 10).to_int64()
+  append_diag_log_at(w, log_path, cap, l1)
+  append_diag_log_at(w, log_path, cap, l2)
+  append_diag_log_at(w, log_path, cap, l3)
+  let cur_raw = match read_optional_text(w, log_path) { Ok(Some(s)) => s, _ => "" }
+  let bak_raw = match read_optional_text(w, bak_path) { Ok(Some(s)) => s, _ => "" }
+  assert(cur_raw == l3 + "\n", "current sync.log holds only post-rotation line")
+  assert(bak_raw == l2 + "\n", "sync.log.1 holds single rotated backup")
+  assert(cur_raw.to_bytes().length().to_int64() <= cap, "active sync.log bounded by max_bytes")
+
+  // Rotation failure when sync.log.1 is a directory: must abort append and preserve sync.log verbatim
+  let _ = remove_optional_file(w, bak_path)
+  let _ = fs::create_dir(w, bak_path)
+  append_diag_log_at(w, log_path, cap, l1)
+  let after_dir_bak = match read_optional_text(w, log_path) { Ok(Some(s)) => s, _ => "" }
+  assert(after_dir_bak == l3 + "\n", "rotation blocked by dir sync.log.1 must preserve sync.log verbatim")
+  let _ = fs::remove_dir(w, bak_path)
+
+  // Loose POSIX permissions (0644) must be skipped without appending
+  if !fs::is_windows() {
+    let loose_opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: false }
+    if fs::open(w, log_path, loose_opts) is Ok(lf) {
+      let _ = fs::file_set_permissions(w, lf, 420)
+      let _ = fs::close(w, lf)
+    }
+    append_diag_log_at(w, log_path, cap * 10L, l1)
+    let after_loose = match read_optional_text(w, log_path) { Ok(Some(s)) => s, _ => "" }
+    assert(after_loose == l3 + "\n", "loose-permission sync.log must be skipped without appending")
+  }
+
+  // Non-regular target (directory at log_path) and unstatable child path fail open safely
+  let dir_log = path_join(base, "dir-as-log")
+  let _ = fs::create_dir(w, dir_log)
+  append_diag_log_at(w, dir_log, cap, l1)
+  let _ = fs::remove_dir(w, dir_log)
+  append_diag_log_at(w, path_join(log_path, "impossible.log"), cap, l1)
+  let _ = remove_optional_file(w, log_path)
+  let _ = remove_optional_file(w, bak_path)
+  let _ = fs::remove_dir(w, base)
+}

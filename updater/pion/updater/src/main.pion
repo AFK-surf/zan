@@ -1,0 +1,6 @@
+///| The release zan-updater.exe: production keys only, and only Setups signed like itself.
+import "zan_updater_core"
+
+pub fn main(w : World) -> Int {
+  zan_updater_core::updater_main(w, false)
+}

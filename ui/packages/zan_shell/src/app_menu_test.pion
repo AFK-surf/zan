@@ -1,0 +1,1395 @@
+// Zen's `...` app menu at the start of the sidebar's top row (Windows / Linux): what it lists,
+// what each row tells the host, and that macOS (which has a menu bar) does not get the button.
+
+import "lg"
+import "ui"
+import "view"
+
+fn am_snapshot() -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  )
+}
+
+fn am_snapshot_with_extension() -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}],\"extensions\":[{\"id\":\"onepassword\",\"name\":\"1Password\",\"tooltip\":\"1Password\",\"badgeText\":\"\",\"pinned\":true,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:onepassword\"}]}",
+  )
+}
+
+test "app menu: Windows top row opens it below the button, every row reaches the host, Escape and the scrim close it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let drag : Array[(Double, Double, Double, Double)] = []
+    let store = SidebarStore::new(5101, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(x, y, w, h) { drag.push((x, y, w, h)) })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(am_snapshot())
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Zan Menu") is Some(_), "Windows top row has the app menu button")
+
+    // The window drag strip the host is told starts after the sidebar toggle the new button pushes
+    // along (never over it) and ends before Back/Forward/Reload.
+    debug_assert(drag.length() > 0, "drag strip reported")
+    let (dx, _, dw, _) = drag[drag.length() - 1]
+    let toggle_right = match t.query(view::Role::Button, label="Toggle Sidebar") {
+      Some(n) => n.rect.0 + n.rect.2
+      None => -1.0
+    }
+    let back_left = match t.query(view::Role::Button, label="Back") {
+      Some(n) => n.rect.0
+      None => -1.0
+    }
+    debug_assert(toggle_right > 0.0 && back_left > toggle_right, "top row has Toggle Sidebar before Back (\{toggle_right}, \{back_left})")
+    debug_assert(dx >= toggle_right, "drag strip starts at or after Toggle Sidebar's right edge (drag x=\{dx}, toggle right=\{toggle_right})")
+    debug_assert(dx + dw <= back_left, "drag strip ends at or before Back (drag right=\{dx + dw}, back left=\{back_left})")
+    debug_assert(dw > 0.0, "a 240pt sidebar keeps a drag strip (w=\{dw})")
+
+    // (each row of the menu, and of its More Tools page: `true` where More Tools is pressed first)
+    let rows = [
+      ("Open a New Tab", false, "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"),
+      ("Reopen Closed Tab", false, "executeCommand:{\"command\":\"restoreTab\"}"),
+      ("Find in Page", false, "executeCommand:{\"command\":\"find\"}"),
+      ("History", false, "executeCommand:{\"command\":\"openHistory\"}"),
+      ("Downloads", false, "executeCommand:{\"command\":\"openDownloads\"}"),
+      ("Extensions", false, "executeCommand:{\"command\":\"openExtensions\"}"),
+      ("Settings", false, "openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"),
+      ("Show Top Toolbar", true, "setTopToolbarVisible:{\"visible\":true}"),
+      ("Save Page As…", true, "executeCommand:{\"command\":\"savePage\"}"),
+      ("Bookmarks", true, "executeCommand:{\"command\":\"openBookmarks\"}"),
+      ("Import Browser Data…", true, "openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"import\"}"),
+      ("Developer Tools", true, "executeCommand:{\"command\":\"toggleDevTools\"}"),
+      ("Keyboard Shortcuts", true, "openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"shortcuts\"}"),
+      ("About Zan", true, "openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"about\"}"),
+      ("Check for Updates", true, "checkForUpdates:{}"),
+    ]
+    for row in rows {
+      let (label, sub, want) = row
+      t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+      t.draw()
+      t.run_for(500.0)
+      debug_assert(store.context_menu_kind.get() == "app", "button opens the app menu (" + label + ")")
+      if sub {
+        // (More Tools opens its cascading submenu card beside the main menu: no host call, main menu stays visible)
+        calls.clear()
+        t.click(view::Role::MenuItem, label="More Tools")
+        t.draw()
+        debug_assert(calls.length() == 0, "More Tools tells the host nothing: " + calls.join(","))
+        debug_assert(store.context_menu_kind.get() == "app" && t.query(view::Role::MenuItem, label="Open a New Tab") is Some(_) && t.query(view::Role::Region, label="More Tools Menu") is Some(_), "More Tools cascades beside the main menu")
+      }
+      debug_assert(t.query(view::Role::MenuItem, label=label) is Some(_), "app menu lists " + label)
+      calls.clear()
+      // A real pointer press and release on the row (not the accessibility action).
+      t.click(view::Role::MenuItem, label=label)
+      t.draw()
+      debug_assert(calls.contains(want), label + " clicked must invoke " + want + ", got " + calls.join(","))
+      debug_assert(store.context_menu_kind.get() == "", label + " closes the menu")
+    }
+    // (Check for Updates, the last, asks and then opens Settings at About, where its answer shows)
+    debug_assert(calls.join(",") == "checkForUpdates:{},openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"about\"}", "Check for Updates: " + calls.join(","))
+
+    // Shown below the button, inside the window, with its shortcuts; and it passes the UI gates.
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(500.0)
+    let mut saw_new_tab_keys = false
+    let mut menu_top = -1.0
+    for w in t.drawn_words_found() {
+      let (d, _, _, txt, _) = w
+      // (as keycaps, a cap a key: `Ctrl` `T`)
+      if txt == "T" { saw_new_tab_keys = true }
+      if txt == "Reopen Closed Tab" && menu_top < 0.0 { menu_top = d.y }
+      // No row's label is cut to an ellipsis beside its shortcut at 240pt.
+      for name in ["New Tab", "Reopen Closed Tab", "Find in Page", "History", "Downloads", "Extensions", "More Tools", "Settings"] {
+        if txt == name {
+          let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+          debug_assert(d.w >= ink_w, "'" + name + "' is cut at 240pt: allotted=\{d.w} full=\{ink_w}")
+        }
+      }
+    }
+    debug_assert(saw_new_tab_keys, "rows show the shortcuts the host really has")
+    debug_assert(menu_top > 36.0, "menu opens below the top row, not over the button (second row y=\{menu_top})")
+    debug_assert(t.contrast_faults().length() == 0, "app menu light contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu light")
+    lg::assert_apple_ui(t, label="app menu light")
+    store.has_host_dark_mode.set(true)
+    store.dark_mode.set(true)
+    t.draw()
+    t.run_for(500.0)
+    debug_assert(t.contrast_faults().length() == 0, "app menu dark contrast: " + t.contrast_faults().join("; "))
+    lg::assert_apple_ui(t, label="app menu dark")
+
+    // Each row also answers the accessibility action (the menu is open from the checks above).
+    calls.clear()
+    t.act(view::Role::MenuItem, view::Action::Activate, label="History")
+    t.draw()
+    debug_assert(calls.contains("executeCommand:{\"command\":\"openHistory\"}"), "History by its action: " + calls.join(","))
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(500.0)
+
+    // Clicking the button again (a real pointer click), Escape, and the scrim each close it.
+    t.click(view::Role::Button, label="Zan Menu")
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "second click closes and does not reopen")
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "Escape closes")
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(500.0)
+    t.act(view::Role::Button, view::Action::Activate, label="Dismiss Context Menu")
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "scrim closes")
+
+    // A short window scrolls the menu inside the viewport without cutting its shadow.
+    t.resize(240.0, 300.0)
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(500.0)
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu 240x300")
+    debug_assert(t.scroll_faults().length() == 0, "short window: " + t.scroll_faults().join("; "))
+    // Even there the menu hangs under its button: a second click on the button closes it and runs nothing.
+    calls.clear()
+    t.click(view::Role::Button, label="Zan Menu")
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "short window: second click on the button closes the menu")
+    debug_assert(calls.length() == 0, "short window: second click runs no row, got " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Escape and Tab close it), and it opens over nothing else" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5103, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(am_snapshot())
+    t.draw()
+
+    // Arrow Down three times from the first row (New Tab -> Reopen Closed Tab -> Zoom -> Find in Page), Enter: the action runs, not what lies under the menu.
+    t.key(ui::key_tab)
+    t.key(ui::key_code_enter)
+    t.draw()
+    t.run_for(500.0)
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.draw()
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "Down ×2, Enter runs Find in Page, got " + calls.join(","))
+    debug_assert(!calls.contains("toggleSidebar:{}"), "keys in the menu never reach the sidebar toggle under it")
+    debug_assert(store.context_menu_kind.get() == "", "running a row closes the menu")
+
+    // Tab leaves the menu closed behind it: Enter after it cannot act with the menu still open.
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(500.0)
+    t.key(ui::key_code_down)
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "Tab closes the menu as the focus leaves it")
+
+    // Escape from inside closes it.
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(500.0)
+    t.key(ui::key_code_down)
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "Escape closes the menu")
+    // The focus is back on the button that opened it: Enter opens it again.
+    t.key(ui::key_code_enter)
+    t.draw()
+    t.run_for(500.0)
+    debug_assert(store.context_menu_kind.get() == "app", "after Escape the focus is on the menu button again (Enter reopens)")
+    debug_assert(!calls.contains("toggleSidebar:{}"), "and on nothing else")
+    t.key(ui::key_escape)
+    t.draw()
+
+    // Opening it closes the inline New Folder creator; typing goes nowhere behind it. (Under the Library the top row
+    // is gone, this button with it: library_test.pion.)
+    store.new_folder_open.set(true)
+    t.draw()
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(500.0)
+    debug_assert(!store.new_folder_open.get(), "the New Folder creator closes under the menu")
+    t.type_text("abc")
+    t.draw()
+    debug_assert(store.new_folder_field.text() == "", "typing with the menu open writes no folder name: " + store.new_folder_field.text())
+    t.dispose()
+  })
+}
+
+test "app menu: opened from cold by the keyboard alone (Tab to its button, Enter), the arrows and Enter are the menu's, and Tab or Shift+Tab out closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5105, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+    let fresh = fn() -> ui::Tester {
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      store.apply_snapshot(am_snapshot())
+      t.draw()
+      // The app menu button is the first stop of Tab in the sidebar.
+      t.key(ui::key_tab)
+      t.draw()
+      calls.clear()
+      t.key(ui::key_code_enter)
+      t.draw()
+      t.run_for(500.0)
+      debug_assert(store.context_menu_kind.get() == "app", "Tab, Enter opens the app menu")
+      debug_assert(!calls.contains("toggleSidebar:{}"), "Tab landed on the app menu button, not the toggle: " + calls.join(","))
+      t
+    }
+
+    // Down ×2, Enter: Find in Page.
+    let t1 = fresh()
+    t1.key(ui::key_code_down)
+    t1.key(ui::key_code_down)
+    t1.draw()
+    t1.key(ui::key_code_enter)
+    t1.draw()
+    debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "cold keyboard: Down ×2, Enter runs Find in Page, got " + calls.join(","))
+    debug_assert(store.context_menu_kind.get() == "", "and closes the menu")
+    t1.dispose()
+
+    // Enter at once: the first row, never a second toggle of the button.
+    let t2 = fresh()
+    t2.key(ui::key_code_enter)
+    t2.draw()
+    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"), "cold keyboard: Enter runs the first row (Open a New Tab), got " + calls.join(","))
+    t2.dispose()
+
+    // Tab out: closed, and Enter after it acts on nothing under an open menu.
+    let t3 = fresh()
+    t3.key(ui::key_tab)
+    t3.draw()
+    debug_assert(store.context_menu_kind.get() == "", "cold keyboard: Tab out closes the menu")
+    t3.dispose()
+
+    // Shift+Tab out: closed too.
+    let t4 = fresh()
+    t4.key(ui::key_tab, mods=ui::mod_shift_key)
+    t4.draw()
+    debug_assert(store.context_menu_kind.get() == "", "cold keyboard: Shift+Tab out closes the menu")
+    t4.dispose()
+
+    // Escape: closed, the focus back on the button (Enter opens it again).
+    let t5 = fresh()
+    t5.key(ui::key_escape)
+    t5.draw()
+    debug_assert(store.context_menu_kind.get() == "", "cold keyboard: Escape closes the menu")
+    t5.key(ui::key_code_enter)
+    t5.draw()
+    t5.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() == "app", "cold keyboard: after Escape, Enter on the button reopens it")
+    t5.dispose()
+  })
+}
+
+test "app menu: the button keeps its place when extensions wrap at narrow widths and the drag strip follows" {
+  with_zan_test_globals(fn() {
+    let drag : Array[(Double, Double, Double, Double)] = []
+    let store = SidebarStore::new(5104, fn(_, _) { () }, fn(x, y, w, h) { drag.push((x, y, w, h)) })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=180.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    let right_of = fn(label : String) -> Double {
+      match t.query(view::Role::Button, label=label) {
+        Some(n) => n.rect.0 + n.rect.2
+        None => -1.0
+      }
+    }
+    let check_row = fn(what : String, w : Double, want_button : Bool) -> Unit {
+      debug_assert((t.query(view::Role::Button, label="Zan Menu") is Some(_)) == want_button, what + ": app menu button shown=" + want_button.to_string())
+      let toggle_right = right_of("Toggle Sidebar")
+      let reload_right = right_of("Reload")
+      debug_assert(drag.length() > 0 && toggle_right > 0.0, what + ": top row and its drag strip are there")
+      let (dx, _, _, _) = drag[drag.length() - 1]
+      debug_assert(dx >= toggle_right, what + ": drag strip starts after the toggle (x=\{dx}, toggle right=\{toggle_right})")
+      debug_assert(reload_right > 0.0 && reload_right <= w, what + ": Back/Forward/Reload stay inside the window (Reload right=\{reload_right})")
+      for row in t.all(view::Role::Button) {
+        debug_assert(row.rect.0 + row.rect.2 <= w + 0.5 || row.rect.1 > 40.0, what + ": top-row button '" + row.label + "' runs past the window (right=\{row.rect.0 + row.rect.2})")
+      }
+    }
+
+    // 180pt, no extensions: 42pt between the toggle and Back is room enough.
+    store.apply_snapshot(am_snapshot())
+    t.draw()
+    check_row("180pt bare", 180.0, true)
+
+    // At 180pt the extension controls wrap, leaving the app menu and drag strip in place.
+    store.apply_snapshot(am_snapshot_with_extension())
+    t.draw()
+    check_row("180pt with an extension", 180.0, true)
+
+    // 219pt with the extension: room again.
+    t.resize(219.0, 720.0)
+    t.draw()
+    check_row("219pt with an extension", 219.0, true)
+
+    // Widening point by point, the button once shown never gives its place up to a pinned
+    // extension coming inline (that one waits in the tray until both fit).
+    let mut shown_from = -1.0
+    let mut w = 190.0
+    while w <= 280.0 {
+      t.resize(w, 720.0)
+      t.draw()
+      let shown = t.query(view::Role::Button, label="Zan Menu") is Some(_)
+      if shown && shown_from < 0.0 {
+        shown_from = w
+      }
+      debug_assert(shown || shown_from < 0.0, "app menu button gone at \{w}pt after showing from \{shown_from}pt")
+      if shown {
+        check_row("\{w}pt with an extension", w, true)
+      }
+      w = w + 1.0
+    }
+    debug_assert(shown_from > 0.0 && shown_from <= 210.0, "the button shows from about 202pt with one extension (from \{shown_from})")
+    t.dispose()
+  })
+}
+
+test "app menu: macOS keeps its menu bar, no button in the top row" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5102, fn(_, _) { () }, fn(_x, _y, _w, _h) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    store.apply_snapshot(am_snapshot())
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Zan Menu") is None, "no app menu button on macOS")
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "top row still has its toggle")
+    t.dispose()
+  })
+}
+
+test "app menu: rows keep their inset, group rules run edge to edge, and keyboard focus stays inside the scroll clip" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5106, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=232.0, h=452.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(am_snapshot())
+    store.has_host_dark_mode.set(true)
+    store.dark_mode.set(false)
+    t.draw()
+    t.key(ui::key_tab)
+    t.key(ui::key_code_enter)
+    t.draw()
+    t.run_for(500.0)
+    let item = fn(label : String) { t.get(view::Role::MenuItem, label=label).rect }
+    let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let (x, y, w, _) = item("Open a New Tab")
+    let (_, last_y, _, last_h) = item("Settings")
+    debug_assert(y - cy == CTX_CARD_PAD && cy + ch - last_y - last_h == CTX_CARD_PAD, "vertical menu padding")
+    debug_assert(x - cx == CTX_CARD_PAD && cx + cw - x - w == CTX_CARD_PAD, "horizontal menu padding")
+
+    for pair in [("Reopen Closed Tab", "Find in Page"), ("Find in Page", "History"), ("Extensions", "More Tools")] {
+      let (_, above, _, height) = item(pair.0)
+      let (_, below, _, _) = item(pair.1)
+      let mut rules = 0
+      let inset = CTX_CARD_PAD + CTX_ROW_PAD_X
+      for d in t.drawn() {
+        if d.y >= above + height && d.y + d.h <= below && d.h == 1.0 && d.ground == zan_menu_divider(false) {
+          rules += 1
+          debug_assert(d.x == cx + inset && d.w == cw - 2.0 * inset, "divider inset symmetrically across the card above " + pair.1 + ": \{d.x} \{d.w} vs \{cx} \{cw}")
+          debug_assert(d.y - above - height == CTX_DIVIDER_SPACE + CTX_ROW_GAP && below - d.y - d.h == CTX_DIVIDER_SPACE + CTX_ROW_GAP, "divider has equal breathing room above " + pair.1)
+        }
+      }
+      debug_assert(rules == 1, "one divider above " + pair.1)
+    }
+
+    for dark in [false, true] {
+      store.has_host_dark_mode.set(true)
+      store.dark_mode.set(dark)
+      t.draw()
+      t.run_for(500.0)
+      for label in ["Open a New Tab", "Reopen Closed Tab"] {
+        if label == "Reopen Closed Tab" { t.key(ui::key_code_down); t.draw() }
+        let (fx, fy, fw, fh) = item(label)
+        guard t.drawn_by_name(label, role=view::Role::MenuItem) is Some(row) else {
+          debug_assert(false, "missing drawn row " + label)
+          return
+        }
+        debug_assert(row.ring == (2.0, 0.0, lg::surface_for(dark).accent), "focused row carries its accent outline: " + label)
+        let mut saw_stroke = false
+        for a in t.drawn_instances() {
+          // Rounded-rect GPU instance: bounds [0..3], kind [5], stroke [6], clip [16..19].
+          if a[5] == 0.0 && a[6] == 2.0 && a[0] == fx && a[1] == fy && a[2] == fw && a[3] == fh {
+            saw_stroke = true
+            debug_assert(a[16] <= fx && a[17] <= fy && a[18] >= fx + fw && a[19] >= fy + fh, "focus outline fits its scroll clip: " + label)
+          }
+        }
+        debug_assert(saw_stroke, "focus outline reaches all four row edges: " + label)
+      }
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="focused app menu")
+      t.key(ui::key_code_up)
+      t.draw()
+    }
+    t.dispose()
+  })
+}
+
+fn sidebar_menu_test_snapshot() -> SidebarSnapshot {
+  let spaces : Array[String] = []
+  for i in 0..<12 { spaces.push("{\"id\":\"s\{i}\",\"name\":\"S\{i}\",\"profileId\":\"Default\"}") }
+  parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"spaces\":[" + spaces.join(",") + "],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"s0\"}]}")
+}
+
+test "sidebar menus: pointer opens with no selection, keyboard navigation shows the active row" {
+  with_zan_test_globals(fn() {
+    let snap = sidebar_menu_test_snapshot()
+    for kind in ["app", "tab"] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(5107, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      store.apply_snapshot(snap)
+      t.draw()
+      let button = "Zan Menu"
+      let open_pointer = fn() {
+        if kind == "tab" {
+          let (x,y,_,h) = t.get(view::Role::Tab, label="Alpha").rect
+          t.right_click(x + 4.0, y + h/2.0)
+          t.run_for(500.0)
+        } else {
+          t.click(view::Role::Button, label=button)
+        }
+        t.run_for(500.0)
+        debug_assert(store.context_menu_kind.get() == kind, "pointer opens " + kind)
+      }
+      let role = if kind == "app" { view::Role::MenuItem } else { view::Role::Button }
+      let first = if kind == "app" { "Open a New Tab" } else if kind == "tab" { "New Tab" } else { "Space S0" }
+      let row = fn() {
+        t.get(role, label=first, within=t.get(view::Role::Region, label="Sidebar Context Menu"))
+      }
+      let check = fn(lit : Bool, ring : Bool, stage : String) {
+        let n = row()
+        debug_assert(n.focused == ring, "\{kind} \{stage} \{first}: focused=\{n.focused}, wanted \{ring}")
+        let (x,y,w,h) = n.rect
+        let mut found = false
+        for d in t.drawn() {
+          if d.x == x && d.y == y && d.w == w && d.h == h && d.radius == CTX_ROW_R {
+            found = true
+            debug_assert((d.ground != 0L) == lit, "\{kind} \{first}: highlight=\{lit}")
+            debug_assert((d.ring.0 > 0.0) == ring, "\{kind} \{first}: outline=\{ring}")
+          }
+        }
+        debug_assert(found, "painted first row in " + kind)
+      }
+      // Baseline local-menu case: the initiating control already has focus.
+      let opener = if kind == "tab" { "Alpha" } else { button }
+      for _ in 0..<64 {
+        if (match t.query(view::Role::Tab, label=opener) { Some(n) => n; None => t.get(view::Role::Button, label=opener) }).focused { break }
+        t.key(ui::key_tab)
+      }
+      debug_assert((match t.query(view::Role::Tab, label=opener) { Some(n) => n; None => t.get(view::Role::Button, label=opener) }).focused, "sidebar owns focus before pointer menu")
+      open_pointer()
+      check(false, false, "open")
+      let (x,y,w,h) = row().rect
+      t.move_to(x + w/2.0, y + h/2.0)
+      t.run_for(500.0)
+      check(true, false, "hover")
+      t.move_to(0.0, 0.0)
+      t.run_for(500.0)
+      check(false, false, "leave")
+      t.key(ui::key_code_down)
+      t.run_for(500.0)
+      check(true, true, "Down")
+      t.key(ui::key_escape)
+      t.draw()
+      debug_assert(store.context_menu_kind.get() == "", "Escape closes " + kind)
+      let trigger = if kind == "tab" { "Alpha" } else { button }
+      debug_assert((match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused, "pointer Escape returns to " + trigger)
+      guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+      debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
+      open_pointer()
+      t.key(ui::key_code_up)
+      t.run_for(500.0)
+      let last = if kind == "app" { "Settings" } else if kind == "tab" { "Reopen Closed Tab" } else { "Space S11" }
+      debug_assert(t.get(role, label=last, within=t.get(view::Role::Region, label="Sidebar Context Menu")).focused, "Up reaches " + last)
+      calls.clear()
+      t.key(ui::key_enter)
+      t.draw()
+      let last_command = if kind == "app" { "openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}" } else if kind == "tab" { "executeCommand:{\"command\":\"restoreTab\"}" } else { "showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s11\"}" }
+      debug_assert(calls.contains(last_command) && store.context_menu_kind.get() == "", "Enter runs " + last)
+      open_pointer()
+      t.key(ui::key_tab)
+      t.run_for(500.0)
+      check(true, true, "Tab")
+      calls.clear()
+      t.key(ui::key_code_enter)
+      t.draw()
+      let want = if kind == "app" { "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}" } else if kind == "tab" { "createTab:{}" } else { "showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s0\"}" }
+      debug_assert(calls.contains(want) && store.context_menu_kind.get() == "", "Enter runs " + first + ": " + calls.join(","))
+      for _i in 0..<40 {
+        if (match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused { break }
+        t.key(ui::key_tab)
+        t.draw()
+      }
+      debug_assert((match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused, "Tab reaches " + trigger)
+      if kind == "tab" {
+        for navigate in [false, true] {
+          t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+          t.run_for(500.0)
+          check(false, false, "Shift+F10")
+          if navigate { t.key(ui::key_code_down); t.draw() }
+          t.key(ui::key_escape)
+          t.draw()
+          debug_assert(store.context_menu_kind.get() == "" && (match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).focused, "Shift+F10 then Escape returns to Alpha")
+        }
+        t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        t.run_for(500.0)
+        check(false, false, "Shift+F10")
+        t.key(ui::key_code_down)
+      } else {
+        t.key(ui::key_code_enter)
+      }
+      t.run_for(500.0)
+      check(true, true, "keyboard open or first arrow")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar menus: exit destinations and the next Enter match the baseline" {
+  with_zan_test_globals(fn() {
+    for kind in ["app", "tab"] {
+      let (trigger, first, first_command) = match kind {
+        "app" => ("Zan Menu", "Open a New Tab", "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}")
+        "tab" => ("Alpha", "New Tab", "createTab:{}")
+        _ => ("Alpha", "New Tab", "createTab:{}")
+      }
+      // 095695d closes the app menu on focus handoff. Tab and Space menus stay
+      // mounted until another command dismisses or replaces them.
+      let handoff_menu = if kind == "app" { "" } else { kind }
+      let escape_menu = if kind == "tab" { "" } else { kind }
+      let escape_command = if kind == "tab" { "activateTab:{\"id\":1}" } else { "" }
+      // Baseline columns: focus after the input, open menu, menu after Enter, host call from Enter.
+      for expected in [
+        ("Shift+Tab", "Create New", handoff_menu, "create", ""),
+        ("Tab", "Zan Menu", handoff_menu, "app", ""),
+        ("transfer", "Create New", handoff_menu, "create", ""),
+        ("scrim", "<none>", "", "", ""),
+        ("pointer scrim", "<none>", "", "", ""),
+        ("select", "<none>", "", "", ""),
+        ("pointer select", "<none>", "", "", ""),
+        ("deactivate", first, kind, "", first_command),
+        ("Escape", trigger, "", escape_menu, escape_command),
+      ] {
+        let (path, expected_focus, expected_menu, after_enter, expected_call) = expected
+        let stage = kind + " " + path
+        let calls : Array[String] = []
+        let store = SidebarStore::new(5107, fn(m, p) { if m != "popupGeometry" && m != "popupOpen" && m != "popupClose" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+        store.apply_snapshot(sidebar_menu_test_snapshot())
+        t.draw()
+        guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+        let focused = fn() {
+          match tree.focused_now().0 {
+            Some(id) => tree.said_label(id)
+            None => "<none>"
+          }
+        }
+        // Drive the actual keyboard opener, including Tab -> Enter on the app-menu button.
+        if path.starts_with("pointer") {
+          if kind == "tab" {
+            let (x, y, _, h) = (match t.query(view::Role::Tab, label=trigger) { Some(n) => n; None => t.get(view::Role::Button, label=trigger) }).rect
+            t.right_click(x + 4.0, y + h/2.0)
+            t.run_for(500.0)
+          } else { t.click(view::Role::Button, label=trigger) }
+        } else {
+          for _i in 0..<40 {
+            if focused() == trigger { break }
+            t.key(ui::key_tab)
+            t.draw()
+          }
+          debug_assert(focused() == trigger, "Tab reaches " + trigger)
+          if kind == "tab" { t.key(ui::key_code_f10, mods=ui::mod_shift_key) } else { t.key(ui::key_enter) }
+        }
+        t.run_for(500.0)
+        debug_assert(store.context_menu_kind.get() == kind, "opens " + kind)
+        let node = fn(parent : view::View, label : String) -> view::View {
+          for n in tree.said_order() {
+            if tree.holds(parent.id(), n.id) && n.said is Some(s) && s.label == label && tree.view_of(n.id) is Some(v) { return v }
+          }
+          panic("missing node " + label)
+        }
+        let panel = node(tree.root(), "Sidebar Context Menu")
+        // For navigation and handoff compare the same focused command on both revisions.
+        if !path.starts_with("pointer") && path != "scrim" && path != "Escape" {
+          if kind != "app" {
+            node(panel, first).ask_focus(visible=true) |> ignore
+            t.draw()
+          }
+          debug_assert(panel.has_focus_within() && focused() == first, "starts on " + first)
+        }
+        calls.clear()
+        if path == "Shift+Tab" || path == "Tab" {
+          for _i in 0..<40 {
+            t.key(ui::key_tab, mods=if path == "Tab" { 0 } else { ui::mod_shift_key })
+            t.draw()
+            if !panel.has_focus_within() { break }
+          }
+        } else if path == "transfer" {
+          node(tree.root(), "Create New").ask_focus(visible=true) |> ignore
+        } else if path == "scrim" || path == "pointer scrim" {
+          t.tap(237.0, 710.0)
+        } else if path == "pointer select" {
+          let region = t.get(view::Role::Region, label="Sidebar Context Menu")
+          t.click(if kind == "app" { view::Role::MenuItem } else { view::Role::Button }, label=first, within=region)
+        } else if path == "select" {
+          t.key(ui::key_enter)
+        } else if path == "deactivate" {
+          t.app_state(true, false)
+          t.app_state(true, true)
+        } else {
+          t.key(ui::key_escape)
+        }
+        t.run_for(500.0)
+        debug_assert(focused() == expected_focus, stage + ": focus should be " + expected_focus + ", got " + focused())
+        debug_assert(store.context_menu_kind.get() == expected_menu, stage + ": open menu should be " + expected_menu)
+        if path == "select" || path == "pointer select" {
+          debug_assert(calls.contains(first_command), stage + ": selected command runs")
+        }
+        calls.clear()
+        t.key(ui::key_enter)
+        t.run_for(500.0)
+        debug_assert(store.context_menu_kind.get() == after_enter && calls.join("|") == expected_call, stage + ": Enter menu/command mismatch")
+        t.dispose()
+      }
+    }
+  })
+}
+
+fn am_snapshot_with(extra : String) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{" + extra + "\"hostCaps\":{\"privateWindowV1\":true},\"canOpenWindow\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  )
+}
+
+let am_ready : String = "\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.5.7\",\"availableVersion\":\"0.5.8\"},"
+
+/// The open card's rows and rules top to bottom ("|" a rule): none first or last, never two together.
+fn am_rules_sequence(t : ui::Tester, region~ : String = "Sidebar Context Menu") -> String {
+  let reg = t.get(view::Role::Region, label=region)
+  let (cx, cy, cw, ch) = reg.rect
+  let marks : Array[(Double, String)] = []
+  for n in t.all(view::Role::MenuItem, within=reg) {
+    if n.rect.1 >= cy && n.rect.1 + n.rect.3 <= cy + ch { marks.push((n.rect.1, n.label)) }
+  }
+  let inset = CTX_CARD_PAD + CTX_ROW_PAD_X
+  // Separate this card's own painted dividers from any overlapping sibling card in narrow fallback widths.
+  let mut in_card = false
+  for d in t.drawn() {
+    if d.radius == CTX_CARD_R && d.w >= 100.0 && d.h >= 40.0 && d.ground != 0L {
+      if (d.x - cx).abs() < 0.5 && (d.y - cy).abs() < 0.5 && (d.w - cw).abs() < 0.5 && (d.h - ch).abs() < 0.5 {
+        in_card = true
+      } else if in_card {
+        in_card = false
+      }
+      continue
+    }
+    if in_card && d.h == 1.0 && (d.x - (cx + inset)).abs() < 0.5 && (d.w - (cw - 2.0 * inset)).abs() < 0.5 && d.y > cy && d.y < cy + ch && d.ground != 0L {
+      marks.push((d.y, "|"))
+    }
+  }
+  // (in order down the card: an insertion sort, a card holds a score of marks)
+  let out : Array[String] = []
+  let ys : Array[Double] = []
+  for m in marks {
+    let mut at = ys.length()
+    while at > 0 && ys[at - 1] > m.0 { at -= 1 }
+    ys.insert(at, m.0)
+    out.insert(at, m.1)
+  }
+  out.join(" / ")
+}
+
+fn am_assert_rules(t : ui::Tester, what : String, region~ : String = "Sidebar Context Menu") -> Unit {
+  let seq = am_rules_sequence(t, region~)
+  debug_assert(!seq.starts_with("|") && !seq.ends_with("|"), what + ": no rule at the card's top or foot: " + seq)
+  debug_assert(!seq.contains("| / |"), what + ": never two rules together: " + seq)
+}
+
+/// No row label is cut to an ellipsis at this width.
+fn am_assert_whole(t : ui::Tester, what : String) -> Unit {
+  for w in t.drawn_words_found() {
+    let (d, _, _, txt, _) = w
+    if txt.length() > 1 && txt != "Ctrl" && txt != "Shift" {
+      for n in t.all(view::Role::MenuItem) {
+        if n.label == txt || (txt == "New Tab" && n.label == "Open a New Tab") || (txt == "More Tools" && n.label == "Back to Zan Menu") {
+          let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+          debug_assert(d.w >= ink_w, what + ": '" + txt + "' is cut: allotted=\{d.w} full=\{ink_w}")
+        }
+      }
+    }
+  }
+}
+
+test "app menu: More Tools cascades beside main menu (no back row); ← and Escape close only submenu onto More Tools, Escape again closes" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5121, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(am_snapshot_with(""))
+    t.draw()
+    guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+    let focused = fn() -> (String, Bool) {
+      match tree.focused_now() {
+        (Some(id), shown) => (tree.said_label(id), shown)
+        _ => ("<none>", false)
+      }
+    }
+    let main_only = fn() {
+      t.query(view::Role::MenuItem, label="Open a New Tab") is Some(_) &&
+        t.query(view::Role::Region, label="More Tools Menu") is None &&
+        t.query(view::Role::MenuItem, label="Back to Zan Menu") is None
+    }
+    let cascaded = fn() {
+      t.query(view::Role::MenuItem, label="Open a New Tab") is Some(_) &&
+        t.query(view::Role::Region, label="More Tools Menu") is Some(_) &&
+        t.query(view::Role::MenuItem, label="Back to Zan Menu") is None
+    }
+
+    // 1. By the pointer: clicking More Tools opens the cascading submenu beside main menu with no back row.
+    t.click(view::Role::Button, label="Zan Menu")
+    t.run_for(500.0)
+    calls.clear()
+    t.click(view::Role::MenuItem, label="More Tools")
+    t.run_for(500.0)
+    debug_assert(cascaded() && store.context_menu_kind.get() == "app", "pointer: More Tools cascades beside main menu")
+    debug_assert(calls.length() == 0, "More Tools is the menu's own: no host call (" + calls.join(",") + ")")
+    debug_assert(!focused().1, "pointer: no focus shown on submenu (" + focused().0 + ")")
+    for label in ["Show Top Toolbar", "Save Page As…", "Bookmarks", "Import Browser Data…", "Developer Tools", "Keyboard Shortcuts", "Check for Updates", "About Zan"] {
+      debug_assert(t.query(view::Role::MenuItem, label=label) is Some(_), "More Tools lists " + label)
+    }
+    debug_assert(t.query(view::Role::MenuItem, label="Chromium Settings") is None && t.query(view::Role::Button, label="Open Chromium Settings") is None, "no Chromium Settings in More Tools")
+    am_assert_rules(t, "More Tools", region="More Tools Menu")
+    // First Escape closes only More Tools and focuses More Tools row; Down then reaches Settings.
+    t.key(ui::key_escape)
+    t.run_for(500.0)
+    debug_assert(main_only() && store.context_menu_kind.get() == "app", "Escape closes only More Tools submenu")
+    debug_assert(focused() == ("More Tools", true), "Escape from More Tools focuses More Tools (" + focused().0 + ")")
+    t.key(ui::key_code_down)
+    t.run_for(100.0)
+    debug_assert(focused() == ("Settings", true), "Down from More Tools reaches Settings (" + focused().0 + ")")
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "Escape on main menu closes it")
+
+    // 2. By the keys: Tab, Enter; Up twice to More Tools; → opens cascading submenu and focuses its first tool.
+    for _ in 0..<40 {
+      if focused().0 == "Zan Menu" { break }
+      t.key(ui::key_tab)
+      t.draw()
+    }
+    t.key(ui::key_code_enter)
+    t.run_for(500.0)
+    t.key(ui::key_code_up)
+    t.key(ui::key_code_up)
+    t.draw()
+    debug_assert(focused() == ("More Tools", true), "Up, Up reaches More Tools (" + focused().0 + ")")
+    t.key(ui::key_code_right)
+    t.run_for(500.0)
+    debug_assert(cascaded() && focused() == ("Show Top Toolbar", true), "→ opens More Tools beside main menu, focus shown on its first tool (" + focused().0 + ")")
+    t.key(ui::key_code_left)
+    t.run_for(500.0)
+    debug_assert(main_only() && focused() == ("More Tools", true), "← closes submenu onto More Tools, shown (" + focused().0 + ")")
+    t.key(ui::key_code_enter)
+    t.run_for(500.0)
+    debug_assert(cascaded() && focused() == ("Show Top Toolbar", true), "Enter opens More Tools too (" + focused().0 + ")")
+    t.key(ui::key_code_down)
+    t.key(ui::key_escape)
+    t.run_for(500.0)
+    debug_assert(main_only() && store.context_menu_kind.get() == "app" && focused() == ("More Tools", true), "Escape closes submenu only (" + focused().0 + ")")
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "" && focused().0 == "Zan Menu", "Escape again closes menu, focus back on its button (" + focused().0 + ")")
+
+    // 3. Opened again it starts with submenu closed.
+    t.key(ui::key_code_enter)
+    t.run_for(500.0)
+    t.key(ui::key_code_up)
+    t.key(ui::key_code_up)
+    t.key(ui::key_code_right)
+    t.run_for(500.0)
+    debug_assert(cascaded(), "More Tools open before closing")
+    t.click(view::Role::Button, label="Zan Menu")
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "the button closes it from More Tools")
+    t.click(view::Role::Button, label="Zan Menu")
+    t.run_for(500.0)
+    debug_assert(main_only(), "opened again: submenu closed")
+    // (Tab out of More Tools closes the menu)
+    t.click(view::Role::MenuItem, label="More Tools")
+    t.run_for(500.0)
+    t.key(ui::key_code_down)
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "Tab out of More Tools closes the menu")
+
+    // 4. Its toolbar row says what pressing it does, and does that.
+    store.apply_snapshot(am_snapshot_with("\"topToolbarVisible\":true,"))
+    t.draw()
+    t.click(view::Role::Button, label="Zan Menu")
+    t.run_for(500.0)
+    t.click(view::Role::MenuItem, label="More Tools")
+    t.run_for(500.0)
+    calls.clear()
+    t.click(view::Role::MenuItem, label="Hide Top Toolbar")
+    t.draw()
+    debug_assert(calls.join(",") == "setTopToolbarVisible:{\"visible\":false}" && store.context_menu_kind.get() == "", "Hide Top Toolbar hides it and closes the menu: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "app menu: a private window's More Tools has no Bookmarks or Import, and no rule left over; a ready update leads the menu, marks the button and drops Check for Updates" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for w in [240.0, 300.0, 320.0] {
+        for state in ["plain", "private", "ready", "private-ready"] {
+          let tag = state + " \{w}pt " + (if dark { "dark" } else { "light" })
+          let calls : Array[String] = []
+          let store = SidebarStore::new(5123, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+          let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+          let otr = state.starts_with("private")
+          let ready = state.ends_with("ready")
+          store.apply_snapshot(am_snapshot_with(
+            (if otr { "\"isOffTheRecord\":true," } else { "\"canOpenIncognito\":true," }) + (if ready { am_ready } else { "" }) + "\"darkMode\":\{dark},",
+          ))
+          store.has_host_dark_mode.set(true)
+          store.dark_mode.set(dark)
+          t.draw()
+          t.run_for(500.0)
+          // (the button's dot: 6pt, in its top right corner, only while an update is ready)
+          let (bx, by, bw, bh) = t.get(view::Role::Button, label="Zan Menu").rect
+          let mut dots = 0
+          for d in t.drawn() {
+            if d.w == 6.0 && d.h == 6.0 && d.radius == 3.0 && d.x >= bx && d.x + d.w <= bx + bw && d.y >= by && d.y + d.h <= by + bh {
+              dots += 1
+              debug_assert(d.x + d.w == bx + bw - 3.0 && d.y == by + 3.0, tag + ": the dot sits 3pt in from the top right")
+            }
+          }
+          debug_assert(dots == (if ready { 1 } else { 0 }), tag + ": one dot exactly while ready (\{dots})")
+          // (the sidebar's own foot, menu closed: the Update pill's glass there already reaches past a 240pt window's
+          // edge (main's own, not this menu's); the menu, open on either page, adds no fault of its own)
+          let base = t.shadow_clip_faults(sigma=2.5, include_viewport=true)
+          let menu_shadow_clip = fn(what : String) {
+            let now = t.shadow_clip_faults(sigma=2.5, include_viewport=true)
+            debug_assert(now.join("; ") == base.join("; "), what + ": the menu adds shadow clip faults: " + now.join("; ") + " (closed: " + base.join("; ") + ")")
+          }
+          if !ready { debug_assert(base.length() == 0, tag + ": no shadow clip fault with the menu closed: " + base.join("; ")) }
+          // (so too the Update pill drawn into the tab list's room by 2pt: main's own; the menu adds no audit fault)
+          let base_audit = t.audit_with(lg::apple_audit_policy())
+          if !ready { debug_assert(base_audit.length() == 0, tag + ": no audit fault with the menu closed: " + base_audit.join("; ")) }
+          let menu_apple_ui = fn(what : String) {
+            if base_audit.length() == 0 {
+              lg::assert_no_nested_glass(t, label=what, allow_large_overlay=true)
+              t.assert_scrollable(label=what)
+              t.assert_audit_with(lg::apple_audit_policy(), label=what)
+            } else {
+              lg::assert_no_nested_glass(t, label=what, allow_large_overlay=true)
+              t.assert_scrollable(label=what)
+              for f in t.audit_with(lg::apple_audit_policy()) {
+                debug_assert(base_audit.contains(f), what + ": the menu adds an audit fault: " + f)
+              }
+            }
+          }
+          t.click(view::Role::Button, label="Zan Menu")
+          t.run_for(500.0)
+          debug_assert(store.context_menu_kind.get() == "app", tag + ": the dot takes no press from its button")
+          let seq = am_rules_sequence(t)
+          debug_assert(seq.starts_with(if ready { "Restart to Update / | / Open a New Tab" } else { "Open a New Tab" }), tag + ": the menu's top: " + seq)
+          am_assert_rules(t, tag + " menu")
+          let menu_rules = fn() { let mut n = 0; for part in am_rules_sequence(t).split(" / ") { if part == "|" { n += 1 } }; n }
+          debug_assert(menu_rules() == (if ready { 4 } else { 3 }), tag + ": the menu's rules: " + am_rules_sequence(t))
+          am_assert_whole(t, tag + " menu")
+          debug_assert(t.contrast_faults().length() == 0, tag + " menu contrast: " + t.contrast_faults().join("; "))
+          menu_shadow_clip(tag + " menu")
+          menu_apple_ui(tag + " menu")
+          debug_assert(t.scroll_faults().length() == 0, tag + " menu: " + t.scroll_faults().join("; "))
+          t.click(view::Role::MenuItem, label="More Tools")
+          t.run_for(500.0)
+          for label in ["Bookmarks", "Import Browser Data…"] {
+            debug_assert((t.query(view::Role::MenuItem, label=label) is Some(_)) == !otr, tag + ": " + label + " shown=\{!otr}")
+          }
+          debug_assert((t.query(view::Role::MenuItem, label="Check for Updates") is Some(_)) == !ready, tag + ": Check for Updates shown=\{!ready}")
+          am_assert_rules(t, tag + " More Tools", region="More Tools Menu")
+          let rules = fn() { let mut n = 0; for part in am_rules_sequence(t, region="More Tools Menu").split(" / ") { if part == "|" { n += 1 } }; n }
+          debug_assert(rules() == (if otr { 1 } else { 2 }), tag + ": More Tools has \{if otr { 1 } else { 2 }} rules: " + am_rules_sequence(t, region="More Tools Menu"))
+          am_assert_whole(t, tag + " More Tools")
+          debug_assert(t.contrast_faults().length() == 0, tag + " More Tools contrast: " + t.contrast_faults().join("; "))
+          menu_shadow_clip(tag + " More Tools")
+          menu_apple_ui(tag + " More Tools")
+          debug_assert(t.scroll_faults().length() == 0, tag + " More Tools: " + t.scroll_faults().join("; "))
+          // (720pt tall holds both cards whole: nothing to scroll)
+          let (_, cy, _, ch) = t.get(view::Role::Region, label="More Tools Menu").rect
+          let (_, ly, _, lh) = t.get(view::Role::MenuItem, label="About Zan").rect
+          debug_assert(ly + lh <= cy + ch, tag + ": More Tools' last row inside the submenu card")
+          if ready {
+            t.key(ui::key_escape)
+            t.run_for(500.0)
+            calls.clear()
+            t.click(view::Role::MenuItem, label="Restart to Update")
+            t.draw()
+            debug_assert(calls.join(",") == "restartToUpdate:{}" && store.context_menu_kind.get() == "", tag + ": Restart to Update restarts: " + calls.join(","))
+          }
+          t.dispose()
+        }
+      }
+    }
+  })
+}
+
+test "app menu: cascading popup hover, aim triangle, adjacent-row close, right-edge left flip, keyboard and 0px popupUpdate drift" {
+  with_zan_test_globals(fn() {
+    // 1. Wide popup surface: hover opens More Tools after delay, diagonal move across Settings stays open via aim
+    // triangle, entering submenu keeps it open, straight move to Extensions closes it, and popupUpdate has 0px drift.
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(5131, fn(m : String, p : String) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
+    let anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
+    let init_bounds = PopupRect::{ x: 0, y: 32, w: APP_MENU_CARD_W + 2 * APP_MENU_SHADOW, h: 480 }
+    let make_snap = fn(bounds : PopupRect, dark : Bool) -> SidebarSnapshot {
+      let raw = popup_open_json("app-1", "app-1", "app", "app", false, anchor, bounds)
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":7,\"workAreaLocalDip\":{\"x\":\{area.x},\"y\":\{area.y},\"w\":\{area.w},\"h\":\{area.h}}}"
+      let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":7,\"popup\":" + packet + "}"
+      parse_snapshot_json(
+        "{\"windowId\":\"A\",\"darkMode\":\{dark},\"hostCaps\":{\"popupV1\":true,\"appMenuV2\":true,\"privateWindowV1\":true},\"canOpenWindow\":true,\"canOpenIncognito\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]," + overlay + "}",
+      )
+    }
+    let last_update_bounds = fn() -> Option[PopupRect] {
+      let mut i = calls.length() - 1
+      while i >= 0 {
+        if calls[i].0 == "popupUpdate" {
+          let j = SnapJson::new(calls[i].1)
+          if sj_begin_object(j) {
+            while sj_next_key(j) {
+              if sj_key_eq(j, "boundsLocalDip") { return Some(sj_popup_rect(j)) }
+              else { sj_skip(j) }
+            }
+          }
+        }
+        i -= 1
+      }
+      None
+    }
+    let cur_bounds : signals::Ref[PopupRect] = signals::ref_new(init_bounds)
+    store.apply_snapshot(make_snap(init_bounds, false))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=init_bounds.w.to_double(), h=init_bounds.h.to_double(), platform=3, keys=3, theme=lg::ui_theme)
+    // Windows acrylic safety: dual-card cascading app popup must never request a window-level backdrop rect.
+    let backdrop_asks : Array[(Double, Double, Double, Double, Double)] = []
+    let accept_backdrop = signals::ref_new(true)
+    ma_host(accept_backdrop, backdrop_asks)
+    let sync_host = fn(dark : Bool) {
+      t.run_for(50.0)
+      if last_update_bounds() is Some(nb) && nb != cur_bounds.v {
+        cur_bounds.v = nb
+        t.resize(nb.w.to_double(), nb.h.to_double())
+        store.apply_snapshot(make_snap(nb, dark))
+        t.run_for(50.0)
+      }
+    }
+    t.run_for(500.0)
+    sync_host(false)
+    let main_before = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let screen_main_x0 = cur_bounds.v.x.to_double() + main_before.0
+    let screen_main_y0 = cur_bounds.v.y.to_double() + main_before.1
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is None, "submenu starts closed")
+
+    // Hover More Tools: not open at 80ms, opens by 180ms.
+    let (mx, my, mw, mh) = t.get(view::Role::MenuItem, label="More Tools").rect
+    t.move_to(mx + mw * 0.5, my + mh * 0.5)
+    t.run_for(80.0)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is None, "hover does not open before delay")
+    t.run_for(120.0)
+    sync_host(false)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover opens More Tools submenu")
+    debug_assert(t.query(view::Role::MenuItem, label="Open a New Tab") is Some(_), "main menu stays visible")
+    let main_after = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let sub_rect = t.get(view::Role::Region, label="More Tools Menu").rect
+    debug_assert((cur_bounds.v.x.to_double() + main_after.0 - screen_main_x0).abs() < 0.01, "0px x drift on right expand")
+    debug_assert((cur_bounds.v.y.to_double() + main_after.1 - screen_main_y0).abs() < 0.01, "0px y drift on right expand")
+    debug_assert((sub_rect.0 - (main_after.0 + main_after.2 - PAGE_MENU_SUB_OVERLAP)).abs() < 1.0, "submenu overlaps main right edge by 4pt")
+    debug_assert(t.contrast_faults().length() == 0, "cascading light contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="cascading light")
+
+    // Diagonal move across Settings toward submenu (inside aim triangle): stays open!
+    let (sx, sy, sw, sh) = t.get(view::Role::MenuItem, label="Settings").rect
+    t.move_to(mx + mw * 0.65, my + mh * 0.5)
+    t.frame(ms=16.0)
+    t.move_to(sx + sw * 0.85, sy + sh * 0.5)
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "diagonal aim move keeps submenu open")
+    // Entering submenu cancels the aim close timer: stays open even after > PAGE_MENU_AIM_MS.
+    t.move_to(sub_rect.0 + 24.0, sub_rect.1 + 24.0)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "entering submenu keeps it open")
+
+    // Move straight up to Extensions (outside aim triangle): closes submenu immediately and main card stays at 0px drift.
+    let (ex, ey, ew, eh) = t.get(view::Role::MenuItem, label="Extensions").rect
+    t.move_to(mx + mw * 0.3, my + mh * 0.5)
+    t.frame(ms=16.0)
+    t.move_to(ex + ew * 0.3, ey + eh * 0.5)
+    t.run_for(40.0)
+    sync_host(false)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is None, "moving outside aim triangle closes submenu")
+    let main_collapsed = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    debug_assert((cur_bounds.v.x.to_double() + main_collapsed.0 - screen_main_x0).abs() < 0.01, "0px x drift on collapse")
+    debug_assert((cur_bounds.v.y.to_double() + main_collapsed.1 - screen_main_y0).abs() < 0.01, "0px y drift on collapse")
+    debug_assert(backdrop_asks.length() == 0, "Windows app menu popup must never request window acrylic backdrop (L-gap safety)")
+    t.dispose()
+
+    // 2. Right-edge left flip: anchor near right edge of work area -> submenu flips left, main card 0px drift!
+    let calls2 : Array[(String, String)] = []
+    let store2 = SidebarStore::new(5132, fn(m : String, p : String) { calls2.push((m, p)) }, fn(_, _, _, _) { () })
+    let right_anchor = PopupRect::{ x: 680, y: 40, w: 0, h: 0 }
+    let right_init = PopupRect::{ x: 672, y: 32, w: 240, h: 360 }
+    let make_right = fn(bounds : PopupRect) -> SidebarSnapshot {
+      let raw = popup_open_json("app-2", "app-2", "app", "app", false, right_anchor, bounds)
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+      let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"
+      parse_snapshot_json(
+        "{\"windowId\":\"A\",\"darkMode\":true,\"hostCaps\":{\"popupV1\":true,\"appMenuV2\":true,\"privateWindowV1\":true},\"canOpenWindow\":true,\"canOpenIncognito\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]," + overlay + "}",
+      )
+    }
+    let last_upd2 = fn() -> Option[PopupRect] {
+      let mut i = calls2.length() - 1
+      while i >= 0 {
+        if calls2[i].0 == "popupUpdate" {
+          let j = SnapJson::new(calls2[i].1)
+          if sj_begin_object(j) {
+            while sj_next_key(j) {
+              if sj_key_eq(j, "boundsLocalDip") { return Some(sj_popup_rect(j)) }
+              else { sj_skip(j) }
+            }
+          }
+        }
+        i -= 1
+      }
+      None
+    }
+    let cur2 : signals::Ref[PopupRect] = signals::ref_new(right_init)
+    store2.apply_snapshot(make_right(right_init))
+    let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store2) }, w=right_init.w.to_double(), h=right_init.h.to_double(), platform=3, keys=3, theme=lg::ui_theme)
+    let sync2 = fn() {
+      t2.run_for(50.0)
+      if last_upd2() is Some(nb) && nb != cur2.v {
+        cur2.v = nb
+        t2.resize(nb.w.to_double(), nb.h.to_double())
+        store2.apply_snapshot(make_right(nb))
+        t2.run_for(50.0)
+      }
+    }
+    t2.run_for(200.0)
+    sync2()
+    let m2_before = t2.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let sx2 = cur2.v.x.to_double() + m2_before.0
+    let sy2 = cur2.v.y.to_double() + m2_before.1
+    t2.click(view::Role::MenuItem, label="More Tools")
+    t2.run_for(50.0)
+    sync2()
+    let m2_after = t2.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let sub2 = t2.get(view::Role::Region, label="More Tools Menu").rect
+    debug_assert(sub2.0 + sub2.2 <= m2_after.0 + PAGE_MENU_SUB_OVERLAP + 1.0, "near right edge: submenu flips to the left of main card")
+    debug_assert((cur2.v.x.to_double() + m2_after.0 - sx2).abs() < 0.01, "left flip: 0px x drift on main card")
+    debug_assert((cur2.v.y.to_double() + m2_after.1 - sy2).abs() < 0.01, "left flip: 0px y drift on main card")
+    debug_assert(t2.contrast_faults().length() == 0, "left flip dark contrast: " + t2.contrast_faults().join("; "))
+    t2.assert_shadow_clip(sigma=2.5, include_viewport=true, label="left flip dark")
+
+    // Left-flip diagonal aim in work-area coordinates: hover More Tools before flip, flip left, then move
+    // diagonally left-down across Settings toward the left submenu — must NOT falsely close on the bounds.x jump.
+    t2.key(ui::key_escape)
+    t2.run_for(50.0)
+    sync2()
+    debug_assert(t2.query(view::Role::Region, label="More Tools Menu") is None, "left flip closed before hover re-open")
+    let (m2x, m2y, m2w, m2h) = t2.get(view::Role::MenuItem, label="More Tools").rect
+    t2.move_to(m2x + m2w * 0.5 + 4.0, m2y + m2h * 0.5)
+    t2.run_for(200.0)
+    sync2()
+    debug_assert(t2.query(view::Role::Region, label="More Tools Menu") is Some(_), "left flip re-opened via hover")
+    let (s2x, s2y, s2w, s2h) = t2.get(view::Role::MenuItem, label="Settings").rect
+    t2.move_to(s2x + s2w * 0.15, s2y + s2h * 0.5)
+    t2.run_for(120.0)
+    debug_assert(t2.query(view::Role::Region, label="More Tools Menu") is Some(_), "left-flip diagonal aim stays open across bounds.x jump")
+    t2.dispose()
+  })
+}
+
+test "app menu native popup: Escape closes submenu first, Tab/Shift+Tab dismiss, delayed popupUpdate recovers, hover+Right/Enter focuses submenu, divider cancels hover timer" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(5134, fn(m : String, p : String) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
+    let anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
+    let init_bounds = PopupRect::{ x: 0, y: 32, w: APP_MENU_CARD_W + 2 * APP_MENU_SHADOW, h: 480 }
+    let make_snap = fn(bounds : PopupRect) -> SidebarSnapshot {
+      let raw = popup_open_json("app-k", "app-k", "app", "app", true, anchor, bounds)
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":11,\"workAreaLocalDip\":{\"x\":\{area.x},\"y\":\{area.y},\"w\":\{area.w},\"h\":\{area.h}}}"
+      let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":11,\"popup\":" + packet + "}"
+      parse_snapshot_json(
+        "{\"windowId\":\"A\",\"darkMode\":false,\"hostCaps\":{\"popupV1\":true,\"appMenuV2\":true,\"privateWindowV1\":true},\"canOpenWindow\":true,\"canOpenIncognito\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]," + overlay + "}",
+      )
+    }
+    let last_update_bounds = fn() -> Option[PopupRect] {
+      let mut i = calls.length() - 1
+      while i >= 0 {
+        if calls[i].0 == "popupUpdate" {
+          let j = SnapJson::new(calls[i].1)
+          if sj_begin_object(j) {
+            while sj_next_key(j) {
+              if sj_key_eq(j, "boundsLocalDip") { return Some(sj_popup_rect(j)) }
+              else { sj_skip(j) }
+            }
+          }
+        }
+        i -= 1
+      }
+      None
+    }
+    let cur_bounds : signals::Ref[PopupRect] = signals::ref_new(init_bounds)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=init_bounds.w.to_double(), h=init_bounds.h.to_double(), platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(make_snap(init_bounds))
+    let sync_host = fn() {
+      t.run_for(50.0)
+      if last_update_bounds() is Some(nb) && nb != cur_bounds.v {
+        cur_bounds.v = nb
+        t.resize(nb.w.to_double(), nb.h.to_double())
+        store.apply_snapshot(make_snap(nb))
+        t.run_for(50.0)
+      }
+    }
+    t.run_for(500.0)
+    sync_host()
+    let bounds_a = cur_bounds.v
+
+    // 1. P2-2: Hovering More Tools then moving onto the adjacent divider cancels the 150ms open timer.
+    let (mx, my, mw, mh) = t.get(view::Role::MenuItem, label="More Tools").rect
+    let (_, ey, _, eh) = t.get(view::Role::MenuItem, label="Extensions").rect
+    t.move_to(mx + mw * 0.5, my + mh * 0.5)
+    t.run_for(80.0)
+    // Move onto the divider gap between Extensions and More Tools (no MenuItem pointer handler there).
+    t.move_to(mx + mw * 0.5, (ey + eh + my) * 0.5)
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is None, "moving onto divider cancels 150ms open timer")
+
+    // 2. P2-1: Hover opens More Tools, then moving keyboard focus onto More Tools and pressing Right (and Enter)
+    // immediately focuses first submenu item ("Show Top Toolbar"), and Down moves to "Save Page As…".
+    // Also verify P2-2: the very first popupUpdate on submenu open (using est_sub_h before sync_host) already
+    // covers the full natural More Tools card height without clipping.
+    let first_update_bounds = fn() -> Option[PopupRect] {
+      for c in calls {
+        if c.0 == "popupUpdate" {
+          let j = SnapJson::new(c.1)
+          if sj_begin_object(j) {
+            while sj_next_key(j) {
+              if sj_key_eq(j, "boundsLocalDip") { return Some(sj_popup_rect(j)) }
+              else { sj_skip(j) }
+            }
+          }
+        }
+      }
+      None
+    }
+    calls.clear()
+    t.move_to(mx + mw * 0.5, my + mh * 0.5)
+    t.run_for(500.0)
+    guard first_update_bounds() is Some(first_sub_bounds) else { panic("expected first popupUpdate on More Tools open") }
+    sync_host()
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover opened More Tools")
+    let (_, sub_y, _, sub_h) = t.get(view::Role::Region, label="More Tools Menu").rect
+    let (_, about_y, _, about_h) = t.get(view::Role::MenuItem, label="About Zan", within=t.get(view::Role::Region, label="More Tools Menu")).rect
+    let est_h = app_menu_sub_est_h(false, true, false)
+    debug_assert(sub_h.ceil().to_int() == est_h, "More Tools v2 natural height matches its estimate (got \{sub_h}, est=\{est_h})")
+    let sub_bottom_screen = cur_bounds.v.y.to_double() + sub_y + sub_h + APP_MENU_SHADOW.to_double()
+    debug_assert((first_sub_bounds.y + first_sub_bounds.h).to_double() >= sub_bottom_screen - 0.5, "first-open popupUpdate bottom \{first_sub_bounds.y + first_sub_bounds.h} covers More Tools screen bottom + shadow (\{sub_bottom_screen})")
+    debug_assert(about_y + about_h <= sub_y + sub_h - CTX_CARD_PAD + 0.5, "About Zan fits unclipped inside More Tools card")
+    // Move keyboard focus in main menu to More Tools.
+    for _ in 0..<20 {
+      if t.get(view::Role::MenuItem, label="More Tools").focused { break }
+      t.key(ui::key_code_down)
+    }
+    debug_assert(t.get(view::Role::MenuItem, label="More Tools").focused, "focused More Tools while submenu already open via hover: " + t.focus_said())
+    t.key(ui::key_code_right)
+    t.run_for(50.0)
+    guard ui::view_tree() is Some(tree) else { panic("missing popup tree") }
+    debug_assert(t.get(view::Role::MenuItem, label="Show Top Toolbar").focused && tree.focused_now().1, "Right on hover-opened More Tools focuses first submenu item: " + t.focus_said())
+    t.key(ui::key_code_down)
+    debug_assert(t.get(view::Role::MenuItem, label="Save Page As…").focused && tree.focused_now().1, "Down moves inside submenu: " + t.focus_said())
+
+    // 3. P1-1: Native popup Escape closes ONLY More Tools first (no popupClose) and returns focus to More Tools;
+    // then Enter on hover-opened More Tools also focuses first submenu item; 2nd Escape sends popupClose("escape").
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is None, "native popup 1st Escape closes submenu only")
+    debug_assert(t.get(view::Role::MenuItem, label="More Tools").focused && tree.focused_now().1, "native popup 1st Escape returns focus to More Tools: " + t.focus_said())
+    for c in calls { debug_assert(c.0 != "popupClose", "1st Escape must not send popupClose") }
+    sync_host()
+
+    // Re-open via hover, then press Enter on focused More Tools -> focuses Show Top Toolbar.
+    t.move_to(mx + mw * 0.5 + 4.0, my + mh * 0.5)
+    t.run_for(500.0)
+    sync_host()
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover re-opened More Tools")
+    debug_assert(t.get(view::Role::MenuItem, label="More Tools").focused, "focus still on More Tools: " + t.focus_said())
+    t.key(ui::key_code_enter)
+    t.run_for(50.0)
+    debug_assert(t.get(view::Role::MenuItem, label="Show Top Toolbar").focused && tree.focused_now().1, "Enter on hover-opened More Tools focuses first submenu item: " + t.focus_said())
+
+    // 1st Escape collapses submenu, 2nd Escape closes whole popup with reason=escape.
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(50.0)
+    for c in calls { debug_assert(c.0 != "popupClose", "1st Escape keeps root popup") }
+    sync_host()
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(50.0)
+    debug_assert(calls.length() == 1 && calls[0].0 == "popupClose" && calls[0].1.contains("\"reason\":\"escape\""), "2nd Escape closes native popup: " + calls.length().to_string())
+
+    // 4. P1-2: Tab and Shift+Tab inside native popup dismiss menu (emit popupClose) instead of looping.
+    calls.clear()
+    t.key(ui::key_tab)
+    debug_assert(calls.length() == 1 && calls[0].0 == "popupClose", "Tab in native app popup closes menu")
+    calls.clear()
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    debug_assert(calls.length() == 1 && calls[0].0 == "popupClose", "Shift+Tab in native app popup closes menu")
+
+    // 5. P1-3: Delayed popupUpdate receipt race: acked=A -> open (req B) -> fast collapse (desired=A) ->
+    // host delivers delayed ack B -> shell must automatically emit popupUpdate(A) so expanded window never lingers!
+    calls.clear()
+    t.key(ui::key_code_right)
+    t.run_for(50.0)
+    guard last_update_bounds() is Some(bounds_b) && bounds_b.w > bounds_a.w else { panic("expected expanded popupUpdate(B)") }
+    // Collapse BEFORE host applies bounds_b (host is still at bounds_a).
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is None, "fast collapse closed submenu before host ack")
+    // Now host delivers delayed snapshot with bounds_b!
+    calls.clear()
+    cur_bounds.v = bounds_b
+    t.resize(bounds_b.w.to_double(), bounds_b.h.to_double())
+    store.apply_snapshot(make_snap(bounds_b))
+    t.run_for(50.0)
+    debug_assert(last_update_bounds() == Some(bounds_a), "delayed popupUpdate(B) ack triggers automatic popupUpdate(A) recovery")
+    // Sync host back to bounds_a before P2 hidden-focus Enter check.
+    cur_bounds.v = bounds_a
+    t.resize(bounds_a.w.to_double(), bounds_a.h.to_double())
+    store.apply_snapshot(make_snap(bounds_a))
+    t.run_for(50.0)
+
+    // 6. P2: More Tools already open while More Tools row holds hidden focus (visible=false):
+    // pressing Enter still uses press_by_now()==MenuBy::Keys and immediately moves visible focus to Show Top Toolbar.
+    guard tree.focused_now().0 is Some(more_nid) && tree.view_of(more_nid) is Some(more_v) else { panic("expected More Tools focused") }
+    t.move_to(mx + mw * 0.5 + 8.0, my + mh * 0.5)
+    t.run_for(500.0)
+    sync_host()
+    debug_assert(t.query(view::Role::Region, label="More Tools Menu") is Some(_), "hover opened More Tools for hidden-focus Enter check")
+    more_v.ask_focus(visible=false) |> ignore
+    t.draw()
+    debug_assert(t.get(view::Role::MenuItem, label="More Tools").focused && !tree.focused_now().1, "More Tools holds hidden focus (visible=false): " + t.focus_said())
+    t.key(ui::key_code_enter)
+    t.run_for(50.0)
+    debug_assert(t.get(view::Role::MenuItem, label="Show Top Toolbar").focused && tree.focused_now().1, "Enter from hidden-focus More Tools focuses Show Top Toolbar visibly: " + t.focus_said())
+    t.dispose()
+  })
+}
+
+test "app menu native popup: reused overlay root preserves Tab/Shift+Tab across Omnibox -> App Menu -> Omnibox transitions" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(5135, fn(m : String, p : String) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let base_prefix = "{\"windowId\":\"A\",\"darkMode\":false,\"hostCaps\":{\"popupV1\":true,\"appMenuV2\":true,\"privateWindowV1\":true},\"canOpenWindow\":true,\"canOpenIncognito\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}],"
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=920.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+
+    // 1. Open Omnibox on this overlay root and verify Tab / Shift+Tab cycle suggestions.
+    store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
+    t.run_for(500.0)
+    let req1 = store.omnibox_req_seq.v
+    store.omnibox_result_seq.set(req1)
+    store.omnibox_result_query.set("")
+    store.omnibox_matches.set([
+      OmniMatchItem::{ category: "history", title: "Top Site A", url: "https://top-a.example/", subtitle: "https://top-a.example/", fill_into_edit: "https://top-a.example/", relevance: 1200 },
+      OmniMatchItem::{ category: "bookmark", title: "Top Site B", url: "https://top-b.example/", subtitle: "https://top-b.example/", fill_into_edit: "https://top-b.example/", relevance: 1100 },
+    ])
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0, "omnibox starts on row 0")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 1, "omnibox Tab steps 0 -> 1")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0, "omnibox Shift+Tab steps 1 -> 0")
+
+    // 2. Close Omnibox on the same reused overlay root.
+    store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"open\":false,\"seq\":2}}"))
+    t.run_for(100.0)
+
+    // 3. Open native app menu popup on the SAME overlay root: Tab and Shift+Tab must each emit 1 popupClose("outside").
+    let anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
+    let bounds = PopupRect::{ x: 0, y: 32, w: 240, h: 460 }
+    let raw = popup_open_json("app-reuse", "app-reuse", "app", "app", true, anchor, bounds)
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":12,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+    t.resize(bounds.w.to_double(), bounds.h.to_double())
+    store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":12,\"popup\":" + packet + "}}"))
+    t.run_for(500.0)
+    calls.clear()
+    t.key(ui::key_tab)
+    debug_assert(calls.length() == 1 && calls[0].0 == "popupClose" && calls[0].1.contains("\"reason\":\"outside\""),
+      "after Omnibox, Tab in app menu emits 1 popupClose(outside): calls=" + calls.length().to_string() +
+      " surface=" + (store.popup.surface.untracked() is Some(_)).to_string() +
+      " menu=" + (t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_)).to_string() +
+      " focus=" + t.focus_said())
+    calls.clear()
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    debug_assert(calls.length() == 1 && calls[0].0 == "popupClose" && calls[0].1.contains("\"reason\":\"outside\""), "after Omnibox, Shift+Tab in app menu emits 1 popupClose(outside): " + calls.length().to_string())
+
+    // 4. Close app menu and switch back to Omnibox on the SAME overlay root: Omnibox Tab / Shift+Tab still work.
+    store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"open\":false,\"seq\":13}}"))
+    t.resize(920.0, 720.0)
+    t.run_for(100.0)
+    store.apply_snapshot(parse_snapshot_json(base_prefix + "\"overlay\":{\"open\":true,\"seq\":14,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"))
+    t.run_for(500.0)
+    let req2 = store.omnibox_req_seq.v
+    store.omnibox_result_seq.set(req2)
+    store.omnibox_result_query.set("")
+    store.omnibox_matches.set([
+      OmniMatchItem::{ category: "history", title: "Top Site A", url: "https://top-a.example/", subtitle: "https://top-a.example/", fill_into_edit: "https://top-a.example/", relevance: 1200 },
+      OmniMatchItem::{ category: "bookmark", title: "Top Site B", url: "https://top-b.example/", subtitle: "https://top-b.example/", fill_into_edit: "https://top-b.example/", relevance: 1100 },
+    ])
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0, "reopened omnibox starts on row 0")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 1, "reopened omnibox Tab still steps 0 -> 1")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.draw()
+    debug_assert(store.overlay_selected_index.get() == 0, "reopened omnibox Shift+Tab still steps 1 -> 0")
+    t.dispose()
+  })
+}
+
+test "app menu: the update dot follows the Space's own appearance (a dark Space in a light system), not the system's" {
+  with_zan_test_globals(fn() {
+    for mode in ["dark", "light"] {
+      let store = SidebarStore::new(5133, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      let sys_dark = mode == "light"
+      store.apply_snapshot(parse_snapshot_json(
+        "{" + am_ready + "\"darkMode\":\{sys_dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3a6fd8\"}],\"mode\":\"" + mode + "\",\"grain\":0.0,\"intensity\":0.8}}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+      ))
+      store.has_host_dark_mode.set(true)
+      store.dark_mode.set(sys_dark)
+      t.draw()
+      t.run_for(500.0)
+      let space_dark = mode == "dark"
+      let (bx, by, bw, _) = t.get(view::Role::Button, label="Zan Menu").rect
+      let mut ink = 0L
+      for d in t.drawn() {
+        if d.w == 6.0 && d.h == 6.0 && d.radius == 3.0 && d.x >= bx && d.x + d.w <= bx + bw && d.y >= by { ink = d.ground }
+      }
+      debug_assert(ink == zan_menu_mark_ink(zan_menu_hue(store), space_dark), "Space \{mode} in a system \{if sys_dark { "dark" } else { "light" }}: the dot takes the Space's appearance")
+      debug_assert(ink != zan_menu_mark_ink(zan_menu_hue(store), sys_dark), "Space \{mode}: never the system's")
+      t.dispose()
+    }
+  })
+}

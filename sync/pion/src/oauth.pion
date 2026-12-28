@@ -1,0 +1,425 @@
+///| OAuth2 PKCE Desktop login (loopback 127.0.0.1:0 callback with monotonic timed accept), refresh, and logout.
+
+import "fs"
+import "http"
+import "ioerr"
+import "json"
+import "net"
+import "os"
+import "proc"
+import "rand"
+import "zan_sync_core"
+
+let LOGIN_HTML_STYLE : String = "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;background:#fff;color:#1f1f1f;padding:24px;box-sizing:border-box}main{max-width:420px;text-align:center}h1{margin:0 0 8px;font-size:18px;font-weight:600;line-height:1.4}p{margin:0;font-size:14px;color:#5f6368;line-height:1.5}@media(prefers-color-scheme:dark){body{background:#131314;color:#e3e3e3}p{color:#9aa0a6}}</style>"
+let LOGIN_FINISHING_HTML : String = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Zan</title>" + LOGIN_HTML_STYLE + "</head><body><main><p>You're signed in. You can close this tab.</p></main></body></html>"
+let LOGIN_ERR_HTML : String = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Zan</title>" + LOGIN_HTML_STYLE + "</head><body><main><h1>Sign-in couldn't be completed</h1><p>Return to Zan and try again.</p></main></body></html>"
+let LOGIN_CALLBACK_DEADLINE_MS : Int64 = 120000L
+
+fn send_html(w : World, fd : Int, status : Int, text : String, body : String) -> Unit {
+  let _ = http::write_http_response(
+    w,
+    fd,
+    http::HttpResponse::{ status, status_text: text, content_type: "text/html; charset=utf-8", body },
+  )
+}
+
+fn close_launcher(w : World, launcher : Option[proc::Child]) -> Unit {
+  if launcher is Some(ch) { proc::child_close(w, ch) }
+}
+
+fn accept_with_deadline(
+  w : World,
+  listen_fd : Int,
+  poller : net::Poller,
+  deadline_ms : Int64,
+  launcher : Option[proc::Child],
+) -> Result[Int, String] {
+  while true {
+    let rem = deadline_ms - proc::monotonic_ms(w)
+    if rem <= 0L { return Err("timed out waiting for sign-in callback") }
+    if launcher is Some(ch) {
+      if proc::child_try_wait(w, ch) is Ok(Some(st)) && !st.success() {
+        return Err("browser launcher failed (exit " + st.shell_code().to_string() + ")")
+      }
+    }
+    match net::tcp_accept_nb_result(w, listen_fd) {
+      net::AcceptResult::Accepted(cfd) => {
+        if net::tcp_set_nonblock_result(w, cfd, false) is Err(code) {
+          tcp_close(w, cfd)
+          return Err("failed to configure accepted callback socket (" + code.to_string() + ")")
+        }
+        return Ok(cfd)
+      }
+      net::AcceptResult::Error => return Err("failed to accept loopback callback")
+      net::AcceptResult::WouldBlock => {
+        let cap = if launcher.is_some() { 250L } else { 5000L }
+        let wait_ms = if rem > cap { cap.to_int() } else { rem.to_int() }
+        if net::poller_wait_result(w, poller, wait_ms) is net::WaitResult::Error {
+          return Err("poller error waiting for callback")
+        }
+      }
+    }
+  }
+  Err("unreachable")
+}
+
+pub fn run_login(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  with_sync_lock(w, cfg, fn() { run_login_locked(w, cfg) })
+}
+
+fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  let start_mono = proc::monotonic_ms(w)
+  reconcile_pending_switch(w, cfg)?
+  let mut state_doc = match load_or_init_state(w, cfg, true) {
+    Ok(d) => d
+    Err(e) => {
+      write_error_preserving_status(w, cfg, zan_sync_core::empty_sync_state_doc(""), None, zan_sync_core::status_message_error())
+      log_sync_event(w, cfg, "login", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono))
+      return Err(e)
+    }
+  }
+  if cfg.client_id.length() == 0 || cfg.client_secret.length() == 0 {
+    write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_missing_config())
+    log_sync_event(w, cfg, "login", "config", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+    return Err("missing Google OAuth client_id or client_secret")
+  }
+  let _ = zan_sync_core::validate_endpoint_url(cfg.auth_url)?
+  let _ = zan_sync_core::validate_endpoint_url(cfg.token_url)?
+  let verifier = zan_sync_core::pkce_code_verifier_from_bytes(
+    match rand::random_bytes(w, 32) {
+      Ok(b) => b
+      Err(e) => return Err("CSPRNG: " + e.message)
+    },
+  )
+  let challenge = zan_sync_core::pkce_code_challenge_s256(verifier)
+  let expected_state = match rand::random_hex(w, 16) {
+    Ok(s) => s
+    Err(e) => return Err("CSPRNG: " + e.message)
+  }
+
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  if listen_fd < 0 { return Err("failed to bind loopback listener on 127.0.0.1:0") }
+  let port = tcp_local_port(w, listen_fd)
+  if port <= 0 { tcp_close(w, listen_fd); return Err("failed to read loopback port") }
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => { tcp_close(w, listen_fd); return Err("poller init failed: " + e) }
+  }
+  if net::tcp_set_nonblock_result(w, listen_fd, true) is Err(code) {
+    net::poller_close(w, poller)
+    tcp_close(w, listen_fd)
+    return Err("failed to set non-blocking mode on loopback listener (" + code.to_string() + ")")
+  }
+  if !net::poller_add(w, poller, listen_fd, net::interest(true, false)) {
+    net::poller_close(w, poller)
+    tcp_close(w, listen_fd)
+    return Err("failed to watch loopback listener")
+  }
+
+  let redirect_uri = "http://127.0.0.1:" + port.to_string() + "/callback"
+  let auth_url = zan_sync_core::build_google_auth_url(cfg.auth_url, cfg.client_id, redirect_uri, expected_state, challenge)
+  let _ = os::stdout_write_str(w, "AUTH_URL=" + auth_url + "\n")
+  let mut launcher : Option[proc::Child] = None
+  if !cfg.no_browser {
+    match open_browser_url(w, auth_url) {
+      Ok(ch) => launcher = Some(ch)
+      Err(e) => {
+        net::poller_close(w, poller)
+        tcp_close(w, listen_fd)
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        return Err(e)
+      }
+    }
+  }
+
+  let deadline = proc::monotonic_ms(w) + LOGIN_CALLBACK_DEADLINE_MS
+  let mut auth_code = ""
+  let mut cb_err = ""
+  let mut cb_fd = -1
+  let mut handled = false
+  let mut tries = 0
+  while !handled && tries < 16 {
+    tries = tries + 1
+    let cfd = match accept_with_deadline(w, listen_fd, poller, deadline, launcher) {
+      Ok(fd) => fd
+      Err(e) => { cb_err = e; break }
+    }
+    let rem_read = deadline - proc::monotonic_ms(w)
+    if rem_read <= 0L {
+      tcp_close(w, cfd)
+      cb_err = "timed out waiting for sign-in callback"
+      break
+    }
+    let read_timeout = if rem_read > 30000L { 30000 } else { rem_read.to_int() }
+    match http::conn_read_request_timeout(w, http::new_conn(cfd), read_timeout) {
+      Ok(Some(req)) => {
+        if req.path != "/callback" {
+          let _ = http::write_http_response(
+            w,
+            cfd,
+            http::HttpResponse::{ status: 404, status_text: "Not Found", content_type: "text/plain", body: "Not Found" },
+          )
+          tcp_close(w, cfd)
+          continue
+        }
+        handled = true
+        let params = http::parse_query(req.query)
+        let got_state = params.get("state").unwrap_or("")
+        let got_err = params.get("error").unwrap_or("")
+        let got_code = params.get("code").unwrap_or("")
+        if got_err.length() > 0 {
+          cb_err = "sign-in denied"
+          send_html(w, cfd, 400, "Bad Request", LOGIN_ERR_HTML)
+          tcp_close(w, cfd)
+        } else if got_state != expected_state || got_code.length() == 0 {
+          cb_err = "state verification failed"
+          send_html(w, cfd, 400, "Bad Request", LOGIN_ERR_HTML)
+          tcp_close(w, cfd)
+        } else {
+          auth_code = got_code
+          cb_fd = cfd
+        }
+      }
+      _ => { tcp_close(w, cfd); cb_err = "timed out reading callback request"; break }
+    }
+  }
+  close_launcher(w, launcher)
+  net::poller_close(w, poller)
+  tcp_close(w, listen_fd)
+
+  if cb_err.length() > 0 || auth_code.length() == 0 || cb_fd < 0 {
+    if cb_fd >= 0 {
+      send_html(w, cb_fd, 400, "Bad Request", LOGIN_ERR_HTML)
+      tcp_close(w, cb_fd)
+    }
+    write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+    log_sync_event(w, cfg, "login", "oauth_callback", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+    return Err(if cb_err.length() > 0 { cb_err } else { "no authorization code" })
+  }
+
+  let res = finish_login_exchange_and_commit(w, cfg, state_doc, auth_code, verifier, redirect_uri, start_mono)
+  match res {
+    Ok(out) => {
+      send_html(w, cb_fd, 200, "OK", LOGIN_FINISHING_HTML)
+      tcp_close(w, cb_fd)
+      Ok(out)
+    }
+    Err((http_status, http_text, err_msg)) => {
+      send_html(w, cb_fd, http_status, http_text, LOGIN_ERR_HTML)
+      tcp_close(w, cb_fd)
+      Err(err_msg)
+    }
+  }
+}
+
+fn finish_login_exchange_and_commit(
+  w : World,
+  cfg : SyncCliConfig,
+  initial_state_doc : zan_sync_core::SyncStateDoc,
+  auth_code : String,
+  verifier : String,
+  redirect_uri : String,
+  start_mono : Int64,
+) -> Result[String, (Int, String, String)] {
+  let mut state_doc = initial_state_doc
+  let body = zan_sync_core::build_token_exchange_body(auth_code, verifier, cfg.client_id, Some(cfg.client_secret), redirect_uri)
+  let (code, resp_text) = match post_oauth_form(w, cfg.token_url, body) {
+    Ok(v) => v
+    Err(OAuthFormErr::Offline(e)) => {
+      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), last_error_offline=true)
+      log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Offline, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+      return Err((500, "Internal Server Error", e))
+    }
+    Err(OAuthFormErr::Other(http_code, e)) => {
+      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+      log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, http=http_code, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+      return Err((500, "Internal Server Error", e))
+    }
+  }
+  if code != 200 {
+    write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+    log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, http=code, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+    return Err((500, "Internal Server Error", "token exchange failed: HTTP " + code.to_string()))
+  }
+  let parsed_tok = match zan_sync_core::parse_oauth_token_response(resp_text, clock_now_ms(w)) {
+    Ok(t) => t
+    Err(e) => {
+      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+      log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, http=200, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+      return Err((500, "Internal Server Error", e))
+    }
+  }
+  let email = match parsed_tok.account_email {
+    Some(e) if e.length() > 0 => Some(e)
+    _ => fetch_drive_about_email(w, cfg.api_base, parsed_tok.access_token)
+  }
+  let tokens = zan_sync_core::OAuthTokens::{ ..parsed_tok, account_email: email }
+
+  // Account binding & crash-safe commit order: write keyring BEFORE mutating state.json / inbox.json.
+  let inbox_path = sync_path(cfg, "inbox.json")
+  let inbox_exists = match fs::stat(w, inbox_path) {
+    Ok(_) => true
+    Err(e) if ioerr::is_not_found(e) => false
+    Err(e) => {
+      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+      return Err((500, "Internal Server Error", "stat inbox.json: " + e.message))
+    }
+  }
+  let has_existing_data = zan_sync_core::has_sync_state(state_doc) || inbox_exists
+
+  match (state_doc.account_email, tokens.account_email) {
+    (None, _) if has_existing_data => {
+      write_error_preserving_status(w, cfg, state_doc, None, zan_sync_core::status_message_error())
+      log_sync_event(w, cfg, "login", "account_bind", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+      return Err((400, "Bad Request", "existing local sync data has unknown account identity; clear local cache or use a separate --profile"))
+    }
+    (_, None) if state_doc.account_email.is_some() || has_existing_data => {
+      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+      log_sync_event(w, cfg, "login", "account_bind", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+      return Err((400, "Bad Request", "cannot confirm signed-in Google account identity for existing profile sync state"))
+    }
+    (Some(prev), Some(cur)) if !emails_equal_ci(prev, cur) => {
+      // A -> B switch: stage state.json.pending -> save keyring -> remove old inbox -> rename pending to state.json.
+      let new_id = match rand::random_hex(w, 16) {
+        Ok(h) => h
+        Err(e) => { write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error()); return Err((500, "Internal Server Error", "device_id CSPRNG: " + e.message)) }
+      }
+      let next_state = zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(new_id), account_email: Some(cur) }
+      let next_j = zan_sync_core::sync_state_doc_to_json(next_state)
+      if zan_sync_core::json_contains_secret_keys(next_j) {
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        return Err((500, "Internal Server Error", "refusing to write state.json with secret fields"))
+      }
+      let pending_path = sync_path(cfg, "state.json.pending")
+      if atomic_write_text(w, pending_path, json::stringify(next_j) + "\n") is Err(e) {
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        return Err((500, "Internal Server Error", e))
+      }
+      if save_keyring_tokens(w, cfg, tokens) is Err(e) {
+        let _ = remove_optional_file(w, pending_path)
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        return Err((500, "Internal Server Error", e))
+      }
+      if isolate_previous_account_files(w, cfg, state_doc.account_email, state_doc.device_id) is Err(e) {
+        // Keep state.json.pending so the next locked operation reconciles the committed switch.
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        return Err((500, "Internal Server Error", e))
+      }
+      if fs::rename(w, pending_path, sync_path(cfg, "state.json")) is Err(e) {
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        return Err((500, "Internal Server Error", "commit switched state.json: " + e.message))
+      }
+      state_doc = next_state
+    }
+    _ => {
+      // Same account (A -> A) or fresh profile: save keyring first, then persist state.json.
+      if save_keyring_tokens(w, cfg, tokens) is Err(e) {
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        log_sync_event(w, cfg, "login", "keyring", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+        return Err((500, "Internal Server Error", e))
+      }
+      let bound = match state_doc.account_email { Some(e) => Some(e), None => tokens.account_email }
+      let next_state = zan_sync_core::SyncStateDoc::{ ..state_doc, account_email: bound, consecutive_failures: 0 }
+      if save_state_file(w, cfg, next_state) is Err(e) {
+        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        log_sync_event(w, cfg, "login", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+        return Err((500, "Internal Server Error", e))
+      }
+      state_doc = next_state
+    }
+  }
+
+  let st = match write_status(w, cfg, state_doc, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_signed_in(), tokens.account_email, 0L) {
+    Ok(s) => s
+    Err(e) => return Err((500, "Internal Server Error", e))
+  }
+  log_sync_event(w, cfg, "login", "done", DiagOutcome::Ok, http=200, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+  Ok(zan_sync_core::stringify_status(st) + "\n")
+}
+
+pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  with_sync_lock(w, cfg, fn() {
+    let start_mono = proc::monotonic_ms(w)
+    delete_keyring_checked(w, cfg)?
+    let pending_err = match remove_optional_file(w, sync_path(cfg, "state.json.pending")) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
+    let state_res = load_or_init_state(w, cfg, false)
+    let mut state_save_err : Option[String] = None
+    let st_doc = match state_res {
+      Ok(d) =>
+      if d.consecutive_failures != 0 {
+        let cleared = zan_sync_core::SyncStateDoc::{ ..d, consecutive_failures: 0 }
+        match save_state_file(w, cfg, cleared) {
+          Ok(_) => cleared
+          Err(se) => { state_save_err = Some(se); d }
+        }
+      } else { d }
+      Err(_) => zan_sync_core::empty_sync_state_doc("")
+    }
+    let st_write = write_status(w, cfg, st_doc, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
+    if pending_err is Some(pe) {
+      log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but failed to clean state.json.pending: " + pe)
+    }
+    if state_res is Err(se) {
+      log_sync_event(w, cfg, "logout", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but state.json is corrupt: " + se)
+    }
+    if state_save_err is Some(sse) {
+      log_sync_event(w, cfg, "logout", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but failed to update state.json: " + sse)
+    }
+    let st = st_write?
+    log_sync_event(w, cfg, "logout", "done", DiagOutcome::Ok, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+    Ok(zan_sync_core::stringify_status(st) + "\n")
+  })
+}
+
+pub enum RefreshTokenErr {
+  Reauth(Int, String)
+  Offline(String)
+  Other(Int, String)
+}
+
+pub fn refresh_access_token(
+  w : World,
+  cfg : SyncCliConfig,
+  tokens : zan_sync_core::OAuthTokens,
+  cmd : String = "sync",
+) -> Result[zan_sync_core::OAuthTokens, RefreshTokenErr] {
+  let start_mono = proc::monotonic_ms(w)
+  if tokens.refresh_token.length() == 0 {
+    return Err(RefreshTokenErr::Reauth(0, "missing refresh token"))
+  }
+  if cfg.client_id.length() == 0 || cfg.client_secret.length() == 0 {
+    return Err(RefreshTokenErr::Other(0, "missing OAuth client credentials"))
+  }
+  let body = zan_sync_core::build_token_refresh_body(tokens.refresh_token, cfg.client_id, Some(cfg.client_secret))
+  let (code, text) = match post_oauth_form(w, cfg.token_url, body) {
+    Ok(v) => v
+    Err(OAuthFormErr::Offline(e)) => return Err(RefreshTokenErr::Offline(e))
+    Err(OAuthFormErr::Other(http_code, e)) => return Err(RefreshTokenErr::Other(http_code, e))
+  }
+  if code == 400 || code == 401 {
+    return Err(RefreshTokenErr::Reauth(code, "sign-in expired (" + code.to_string() + ")"))
+  }
+  if code != 200 {
+    return Err(RefreshTokenErr::Other(code, "token refresh failed (" + code.to_string() + ")"))
+  }
+  let next = match zan_sync_core::parse_oauth_token_response(
+    text,
+    clock_now_ms(w),
+    existing_refresh_token=tokens.refresh_token,
+    existing_email=tokens.account_email,
+  ) {
+    Ok(t) => t
+    Err(e) => return Err(RefreshTokenErr::Other(200, e))
+  }
+  if save_keyring_tokens(w, cfg, next) is Err(e) {
+    return Err(RefreshTokenErr::Other(200, "after token refresh: " + e))
+  }
+  log_sync_event(w, cfg, cmd, "token_refresh", DiagOutcome::Ok, http=200, dur_ms=elapsed_dur_ms(w, start_mono))
+  Ok(next)
+}

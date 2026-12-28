@@ -1,0 +1,202 @@
+// Settings → General → Auto-Archive Tabs (`autoArchiveTabsAfter` / `setPref` `zan.auto_archive_tabs_after`).
+// Single-row dropdown trigger + floating menu; OTR windows and unavailable prefs hide the entire group.
+
+import "lg"
+import "ui"
+import "view"
+
+fn aa_wire(dark : Bool, field : String, otr~ : Bool = false, open~ : Bool = true, ov_scope~ : String = "all", seq~ : Int = 1) -> String {
+  "{\"windowId\":\"w-aa\",\"darkMode\":\{dark},\"isOffTheRecord\":\{otr},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false\{field},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+}
+
+fn aa_mount(dark : Bool, field : String, calls : Array[String], otr~ : Bool = false) -> (ui::Tester, SidebarStore) {
+  let store = SidebarStore::new(19613, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(aa_wire(dark, field, otr=otr)))
+  t.run_for(300.0)
+  t.draw()
+  (t, store)
+}
+
+fn aa_filter(t : ui::Tester, q : String) -> Unit {
+  t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
+  t.run_for(250.0)
+  t.draw()
+}
+
+test "auto archive tabs: snapshot decodes all 5 presets and rejects unknown/mistyped values" {
+  debug_assert(parse_snapshot_json(aa_wire(false, "")).auto_archive_tabs_after is None, "unavailable pref: None")
+  debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"off\"")).auto_archive_tabs_after == Some("off"), "off")
+  debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"12h\"")).auto_archive_tabs_after == Some("12h"), "12h")
+  debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"24h\"")).auto_archive_tabs_after == Some("24h"), "24h")
+  debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"7d\"")).auto_archive_tabs_after == Some("7d"), "7d")
+  debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"30d\"")).auto_archive_tabs_after == Some("30d"), "30d")
+  debug_assert(SidebarSnapshot::empty().auto_archive_tabs_after is None, "empty snapshot: None")
+  for v in ["null", "true", "false", "0", "\"\"", "\"1h\"", "\"never\"", "{}", "[]"] {
+    let snap = parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":" + v))
+    debug_assert(snap.auto_archive_tabs_after is None, "`\{v}`: None")
+    debug_assert(snap.active_profile_id == "Default" && snap.profiles.length() == 1 && snap.tabs.length() == 1, "`\{v}`: rest decodes")
+  }
+}
+
+test "auto archive tabs: OTR window hides group and search hits" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let otr_calls : Array[String] = []
+      let (t_otr, store_otr) = aa_mount(dark, ",\"autoArchiveTabsAfter\":\"off\"", otr_calls, otr=true)
+      debug_assert(t_otr.find("Auto-Archive Tabs") is None, "\{tone}: OTR hides Auto-Archive Tabs")
+      debug_assert(t_otr.query(view::Role::Button, label="Archive Inactive Tabs: Off") is None, "\{tone}: OTR hides dropdown")
+      for q in ["auto-archive", "auto archive", "inactive tabs", "after 12 hours"] {
+        debug_assert(!ov_general_has_match(store_otr, q), "\{tone}: OTR `\{q}` matches nothing")
+        aa_filter(t_otr, q)
+        debug_assert(t_otr.find("Auto-Archive Tabs") is None, "\{tone}: OTR `\{q}` shows no group")
+        debug_assert(t_otr.find("No matching settings in this section") is Some(_), "\{tone}: OTR `\{q}` empty state")
+      }
+      t_otr.dispose()
+    }
+  })
+}
+
+test "auto archive tabs: dropdown selects all 5 presets, Light+Dark shadow/contrast/Apple UI clean" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let (t, store) = aa_mount(dark, ",\"autoArchiveTabsAfter\":\"off\"", calls)
+      aa_filter(t, "auto-archive")
+      debug_assert(t.find("Auto-Archive Tabs") is Some(_), "\{tone}: group visible")
+      debug_assert(t.query(view::Role::Button, label="Archive Inactive Tabs: Off") is Some(_), "\{tone}: compact trigger shows Off")
+      debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is None, "\{tone}: dropdown closed initially")
+
+      // Closed state: contrast, Apple UI, and shadow clip gates.
+      let cf0 = t.contrast_faults()
+      debug_assert(cf0.length() == 0, "\{tone} closed contrast faults: \{cf0.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-auto-archive-closed-" + tone)
+      t.assert_shadow_clip(include_viewport=true, label="zan-settings-auto-archive-closed-" + tone)
+
+      let steps = [
+        ("12h", "After 12 hours", "Off"),
+        ("24h", "After 24 hours", "After 12 hours"),
+        ("7d", "After 7 days", "After 24 hours"),
+        ("30d", "After 30 days", "After 7 days"),
+        ("off", "Off", "After 30 days"),
+      ]
+      for step in steps {
+        let key = step.0
+        let lbl = step.1
+        let prev_lbl = step.2
+        calls.clear()
+        // Open dropdown via trigger button.
+        t.click(view::Role::Button, label="Archive Inactive Tabs: " + prev_lbl)
+        t.run_for(250.0)
+        t.draw()
+        debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is Some(_), "\{tone}: dropdown opens")
+        debug_assert(t.query(view::Role::Button, label=prev_lbl + ": Selected") is Some(_), "\{tone}: current option checked")
+        debug_assert(t.query(view::Role::Button, label=lbl) is Some(_), "\{tone}: target option visible")
+        // Expanded state: contrast, Apple UI, and unclipped shadow gates.
+        let cf_open = t.contrast_faults()
+        debug_assert(cf_open.length() == 0, "\{tone} expanded (\{prev_lbl}) contrast faults: \{cf_open.join("; ")}")
+        lg::assert_apple_ui(t, label="zan-settings-auto-archive-open-" + key + "-" + tone)
+        t.assert_shadow_clip(include_viewport=true, label="zan-settings-auto-archive-open-" + key + "-" + tone)
+
+        // Pick option -> dispatches setPref and closes dropdown.
+        t.click(view::Role::Button, label=lbl)
+        t.run_for(250.0)
+        t.draw()
+        debug_assert(
+          calls.contains("setPref:{\"key\":\"zan.auto_archive_tabs_after\",\"value\":\"\{key}\"}"),
+          "\{tone}: pick \{lbl} dispatches setPref \{key}, got: \{calls.join(", ")}",
+        )
+        debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is None, "\{tone}: picking closes dropdown")
+        store.apply_snapshot(parse_snapshot_json(aa_wire(dark, ",\"autoArchiveTabsAfter\":\"\{key}\"")))
+        t.run_for(300.0)
+        t.draw()
+        debug_assert(t.query(view::Role::Button, label="Archive Inactive Tabs: " + lbl) is Some(_), "\{tone}: trigger updates to \{lbl}")
+      }
+
+      // Pref unavailable hides group again.
+      store.apply_snapshot(parse_snapshot_json(aa_wire(dark, ",\"autoArchiveTabsAfter\":null")))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.find("Auto-Archive Tabs") is None, "\{tone}: unavailable pref hides group")
+      t.dispose()
+    }
+  })
+}
+
+test "auto archive tabs: Escape, outside click, tab switch, and Settings close dismiss dropdown" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = aa_mount(false, ",\"autoArchiveTabsAfter\":\"off\"", calls)
+    aa_filter(t, "auto-archive")
+
+    // 1. Escape closes only the dropdown, keeping Settings open.
+    t.click(view::Role::Button, label="Archive Inactive Tabs: Off")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is Some(_), "open before Escape")
+    t.key(ui::key_escape)
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is None, "Escape closes dropdown")
+    debug_assert(store.overlay_open.get(), "Escape keeps Settings open")
+    debug_assert(t.query(view::Role::Button, label="Archive Inactive Tabs: Off") is Some(_), "trigger still visible")
+
+    // 2. Clicking outside scrim closes only the dropdown.
+    t.click(view::Role::Button, label="Archive Inactive Tabs: Off")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is Some(_), "open before outside click")
+    t.tap(12.0, 12.0)
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is None, "outside click closes dropdown")
+    debug_assert(store.overlay_open.get(), "outside click keeps Settings open")
+
+    // 3. Switching Settings tab auto-closes dropdown.
+    t.click(view::Role::Button, label="Archive Inactive Tabs: Off")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is Some(_), "open before tab switch")
+    store.apply_snapshot(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"off\"", ov_scope="about", seq=2)))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.auto_archive_menu_open.get(), "tab switch resets dropdown state")
+    debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is None, "tab switch hides dropdown")
+
+    // 4. Closing Settings via snapshot auto-closes dropdown.
+    store.apply_snapshot(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"off\"", ov_scope="general", seq=3)))
+    t.run_for(250.0)
+    t.draw()
+    aa_filter(t, "auto-archive")
+    t.click(view::Role::Button, label="Archive Inactive Tabs: Off")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(store.auto_archive_menu_open.get(), "dropdown state open before Settings close")
+    store.apply_snapshot(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"off\"", open=false, seq=4)))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.auto_archive_menu_open.get(), "Settings close resets dropdown state")
+    debug_assert(t.query(view::Role::Menu, label="Auto-Archive Tabs") is None, "Settings close hides dropdown")
+    t.dispose()
+  })
+}
+
+test "auto archive tabs: search keywords hit accurately without polluting other filters" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = aa_mount(false, ",\"autoArchiveTabsAfter\":\"off\"", calls)
+    for q in ["auto-archive", "auto archive", "inactive tabs", "12 hours", "7 days", "30 days", "general"] {
+      debug_assert(ov_general_has_match(store, q), "`\{q}` matches General")
+      aa_filter(t, q)
+      debug_assert(t.find("Auto-Archive Tabs") is Some(_), "`\{q}` finds group")
+    }
+    for q in ["theme", "Chromium", "Folders", "Spaces", "Profiles", "Little Zan", "crash", "window close"] {
+      aa_filter(t, q)
+      debug_assert(t.find("Auto-Archive Tabs") is None, "`\{q}` excludes auto-archive group")
+    }
+    t.dispose()
+  })
+}

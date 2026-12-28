@@ -1,0 +1,59 @@
+// Settings' Shortcuts page over the host: read-only until a snapshot says the host keeps shortcuts (`shortcuts`), then
+// a chord recorded is told to it (`setShortcutRecording`, `setShortcut`, `resetShortcuts`) and shown as it tells it back.
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn keys_snapshot(shortcuts : String) -> String {
+  "{\"windowId\":\"w-keys\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp\"}]\{shortcuts},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+test "Settings Shortcuts: read-only without the host's `shortcuts`; with it a chord is recorded, told to the host and shown as told back" {
+  with_zan_test_globals(fn() {
+    let mac = proto::keys_are_macos(ui::platform())
+    let m = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let said = fn(c : String) { shell_ui::sk_chord_caps(shell_ui::sk_chord_of(c), mac).join(" ") }
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19801, fn(method, args) { calls.push(method + ":" + args) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    // an older host: nothing to press
+    store.apply_snapshot(parse_snapshot_json(keys_snapshot("")))
+    t.run_for(400.0)
+    t.click(view::Role::Button, label="Shortcuts")
+    t.run_for(400.0)
+    t.draw()
+    let new_tab = "New Tab: " + said(proto::shortcut_mod_label(mac, "T"))
+    debug_assert(t.query(view::Role::Button, label=new_tab) is None, "an older host: New Tab's chord is no button")
+    debug_assert(t.query(view::Role::Button, label="Reset All to Defaults") is None, "an older host: no Reset")
+    // a host that keeps shortcuts, none changed yet
+    store.apply_snapshot(parse_snapshot_json(keys_snapshot(",\"shortcuts\":[]")))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(t.get(view::Role::Button, label="Reset All to Defaults").disabled, "nothing to reset yet")
+    calls.clear()
+    t.click(view::Role::Button, label=new_tab)
+    t.key(ui::key_of_char('y'), mods=m | ui::mod_shift_key)
+    t.key_release(ui::key_of_char('y'), mods=m | ui::mod_shift_key)
+    t.run_for(100.0)
+    let wire = if mac { "Shift+Cmd+Y" } else { "Ctrl+Shift+Y" }
+    debug_assert(
+      calls == ["setShortcutRecording:{\"active\":true}", "setShortcutRecording:{\"active\":false}", "setShortcut:{\"id\":\"newTab\",\"keys\":\"" + wire + "\"}"],
+      "the host is told, got " + calls.join(" | "),
+    )
+    // the host tells it back, with another it keeps cleared
+    store.apply_snapshot(parse_snapshot_json(keys_snapshot(",\"shortcuts\":[{\"id\":\"newTab\",\"keys\":\"" + wire + "\"},{\"id\":\"closeTab\",\"keys\":\"\"}]")))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="New Tab: " + said(wire)) is Some(_), "New Tab shows what the host keeps")
+    debug_assert(t.query(view::Role::Button, label="Close Tab: Not set") is Some(_), "Close Tab shows it has none")
+    debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+    calls.clear()
+    t.click(view::Role::Button, label="Reset All to Defaults")
+    debug_assert(calls == ["resetShortcuts:{}"], "Reset tells the host, got " + calls.join(" | "))
+    t.dispose()
+  })
+}

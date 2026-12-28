@@ -1,0 +1,662 @@
+///| Pure mobile OAuth state machine with strict iOS / Android transport separation.
+///|
+///| Platform separation (non-negotiable):
+///| - iOS (`MobileAuthTransport::IosWebAuth`): uses `invar@5cfe1d4b` `hostapi::web_auth_start` /
+///|   `hostapi::web_auth_take_pending` / `WebAuth::back` (`ASWebAuthenticationSession`), PKCE S256,
+///|   reversed Google Client ID custom URL scheme, and `client_secret = None` -> local `/token` POST.
+///| - Android (`MobileAuthTransport::AndroidPlayAuth`): MUST use native Google Play Services
+///|   `AuthorizationClient.authorize()` bound to package name + signing SHA-1. `AuthorizationClient`
+///|   delivers an on-device `access_token` + `granted_scopes` directly (or via `PendingIntent`
+///|   resolution) with **zero** local `/token` POST exchanges. Generic `WebAuth` custom URL schemes
+///|   are explicitly rejected for Android Google OAuth.
+
+import "zan_sync_core"
+
+#derive(Eq)
+pub enum MobileAuthTransport {
+  IosWebAuth
+  AndroidPlayAuth
+}
+
+pub struct MobileAuthConfig {
+  pub transport : MobileAuthTransport
+  pub client_id : String
+  pub redirect_uri : String
+  pub auth_base_url : String
+  pub token_url : String
+}
+
+let GOOGLE_CLIENT_ID_SUFFIX : String = ".apps.googleusercontent.com"
+let GOOGLE_REVERSED_PREFIX : String = "com.googleusercontent.apps."
+
+fn is_valid_client_prefix_byte(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95
+}
+
+///| Validates a Google OAuth iOS client ID (`<prefix>.apps.googleusercontent.com`) and derives
+///| its expected reversed-client-ID scheme (`com.googleusercontent.apps.<prefix>`).
+pub fn derive_ios_reversed_scheme(client_id : String) -> Result[String, String] {
+  if !client_id.ends_with(GOOGLE_CLIENT_ID_SUFFIX) {
+    return Err("iOS client_id must end with .apps.googleusercontent.com")
+  }
+  let prefix_len = client_id.length() - GOOGLE_CLIENT_ID_SUFFIX.length()
+  if prefix_len <= 0 { return Err("iOS client_id prefix must be non-empty") }
+  let prefix = client_id.slice(0, prefix_len)
+  let bytes = prefix.to_bytes()
+  for i in 0..<bytes.length() {
+    if !is_valid_client_prefix_byte(bytes[i].to_int() & 0xFF) {
+      return Err("iOS client_id contains invalid characters")
+    }
+  }
+  Ok(GOOGLE_REVERSED_PREFIX + prefix)
+}
+
+///| Validates an RFC 7636 PKCE `code_verifier` (length 43..=128, unreserved `[A-Za-z0-9\-._~]`).
+pub fn is_valid_pkce_verifier(verifier : String) -> Bool {
+  let bytes = verifier.to_bytes()
+  if bytes.length() < 43 || bytes.length() > 128 { return false }
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int() & 0xFF
+    let ok = (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 ||
+    b == 46 ||
+    b == 95 ||
+    b == 126
+    if !ok { return false }
+  }
+  true
+}
+
+fn validate_ios_config(cfg : MobileAuthConfig) -> Result[Unit, String] {
+  let expected_scheme = derive_ios_reversed_scheme(cfg.client_id)?
+  if cfg.redirect_uri == "" { return Err("iOS redirect_uri must be non-empty") }
+  let expected_prefix = expected_scheme + ":/"
+  if !cfg.redirect_uri.starts_with(expected_prefix) {
+    return Err("iOS redirect_uri scheme does not match client_id reversed scheme")
+  }
+  if cfg.redirect_uri.contains("?") || cfg.redirect_uri.contains("#") || cfg.redirect_uri.contains(" ") {
+    return Err("iOS redirect_uri must not contain query, fragment, or whitespace")
+  }
+  Ok(())
+}
+
+///| Single source of truth for validating platform-specific `MobileAuthConfig` readiness.
+pub fn validate_mobile_auth_config(cfg : MobileAuthConfig) -> Result[Unit, String] {
+  match cfg.transport {
+    MobileAuthTransport::IosWebAuth => validate_ios_config(cfg)
+    MobileAuthTransport::AndroidPlayAuth => {
+      if zan_sync_core::trim_ws(cfg.client_id) == "" {
+        Err("missing Android OAuth client_id")
+      } else {
+        Ok(())
+      }
+    }
+  }
+}
+
+pub fn MobileAuthConfig::ios(client_id : String, reversed_scheme : String) -> MobileAuthConfig {
+  let redirect = if reversed_scheme == "" { "" } else { reversed_scheme + ":/oauth2redirect" }
+  MobileAuthConfig::{
+    transport: MobileAuthTransport::IosWebAuth,
+    client_id,
+    redirect_uri: redirect,
+    auth_base_url: zan_sync_core::GOOGLE_AUTH_URL,
+    token_url: zan_sync_core::GOOGLE_TOKEN_URL,
+  }
+}
+
+pub fn MobileAuthConfig::android_play(client_id : String) -> MobileAuthConfig {
+  MobileAuthConfig::{
+    transport: MobileAuthTransport::AndroidPlayAuth,
+    client_id,
+    redirect_uri: "",
+    auth_base_url: zan_sync_core::GOOGLE_AUTH_URL,
+    token_url: zan_sync_core::GOOGLE_TOKEN_URL,
+  }
+}
+
+pub struct PendingAuthSession {
+  pub request_id : Int
+  pub transport : MobileAuthTransport
+  pub state : String
+  pub code_verifier : String
+  pub redirect_uri : String
+  pub client_id : String
+  pub started_at_ms : Int64
+}
+
+#derive(Eq)
+pub enum CallbackSource {
+  ///| Callback delivered to a live `WebAuth` or `AuthorizationClient` handle for `request_id`.
+  LiveSession(Int)
+  ///| Callback recovered on cold start via `hostapi::web_auth_take_pending()`.
+  ColdLaunch
+}
+
+///| Result delivered by Android Google Play Services `AuthorizationClient.authorize()`.
+///| Never carries an OAuth authorization code for local `/token` POST exchange.
+#derive(Eq)
+pub enum AndroidPlayResult {
+  ///| Already authorized silently: Play Services returned `(access_token, granted_scopes)`.
+  DirectAuthorized(String, Array[String])
+  ///| Interactive consent needed (`hasResolution() == true`); UI must launch the `PendingIntent`.
+  ResolutionRequired
+  ///| Interactive consent completed: Play Services returned `(access_token, granted_scopes)`.
+  ResolutionCompleted(String, Array[String])
+}
+
+pub struct AuthCallbackInput {
+  pub source : CallbackSource
+  pub callback_url : String
+  pub host_error : String
+  pub play_result : Option[AndroidPlayResult]
+}
+
+#derive(Eq)
+pub enum AuthCallbackDecision {
+  ///| iOS WebAuth authorized: caller must perform exactly one `/token` POST for `(request_id, form_body)`.
+  StartTokenExchange(Int, String)
+  ///| Android Play Services requires interactive `PendingIntent` resolution for `request_id`.
+  AwaitPlayResolution(Int)
+  ///| Android Play Services authorized directly on-device with `(request_id, access_token)` (0 `/token` POSTs).
+  AuthorizedDirectly(Int, String)
+  ///| User dismissed/cancelled the active auth session; machine returned safely to `Idle`.
+  Cancelled
+  ///| Stale, superseded, duplicate, or state-mismatched callback ignored with zero side effects.
+  IgnoredStale(String)
+  ///| Active session failed validation (missing code/scope/token, empty/malformed callback, OAuth error).
+  Rejected(String, SyncUiState)
+}
+
+#derive(Eq)
+pub enum MobileAuthPhase {
+  Idle
+  AwaitingCallback(Int)
+  AwaitingResolution(Int)
+  ExchangingCode(Int)
+  SignedIn(Option[String])
+  PausedReauth
+  Failed(SyncUiState)
+}
+
+pub struct MobileOAuthMachine {
+  pub config : MobileAuthConfig
+  pub mut phase : MobileAuthPhase
+  priv mut next_request_id : Int
+  priv mut pending : Option[PendingAuthSession]
+  priv consumed_requests : Array[Int]
+  priv mut exchange_count : Int
+  priv mut ever_started : Bool
+  priv mut pending_is_cold_restored : Bool
+}
+
+pub fn MobileOAuthMachine::new(config : MobileAuthConfig) -> MobileOAuthMachine {
+  MobileOAuthMachine::{
+    config,
+    phase: MobileAuthPhase::Idle,
+    next_request_id: 1,
+    pending: None,
+    consumed_requests: [],
+    exchange_count: 0,
+    ever_started: false,
+    pending_is_cold_restored: false,
+  }
+}
+
+pub fn MobileOAuthMachine::active_request_id(self : MobileOAuthMachine) -> Option[Int] {
+  match self.pending {
+    Some(p) => Some(p.request_id)
+    None => None
+  }
+}
+
+pub fn MobileOAuthMachine::pending_snapshot(self : MobileOAuthMachine) -> Option[PendingAuthSession] {
+  self.pending
+}
+
+pub fn MobileOAuthMachine::token_exchange_count(self : MobileOAuthMachine) -> Int {
+  self.exchange_count
+}
+
+fn MobileOAuthMachine::mark_consumed(self : MobileOAuthMachine, rid : Int) -> Unit {
+  if !self.consumed_requests.contains(rid) { self.consumed_requests.push(rid) }
+}
+
+fn MobileOAuthMachine::is_consumed(self : MobileOAuthMachine, rid : Int) -> Bool {
+  self.consumed_requests.contains(rid)
+}
+
+///| Starts an iOS `ASWebAuthenticationSession` (`hostapi::web_auth_start`) PKCE flow.
+///| Pre-flight validation errors never overwrite or disturb an existing pending request.
+///| Refuses Android configs so generic WebAuth custom schemes can never be misrouted.
+pub fn MobileOAuthMachine::start_ios_web_auth(
+  self : MobileOAuthMachine,
+  state : String,
+  verifier_entropy : Bytes,
+  now_ms : Int64,
+) -> Result[(Int, String), String] {
+  if self.config.transport != MobileAuthTransport::IosWebAuth {
+    return Err("Android Google OAuth must use Google Play Services AuthorizationClient, not generic WebAuth")
+  }
+  validate_ios_config(self.config)?
+  if zan_sync_core::trim_ws(state) == "" { return Err("OAuth state must be non-empty") }
+  let verifier = zan_sync_core::pkce_code_verifier_from_bytes(verifier_entropy)
+  if !is_valid_pkce_verifier(verifier) {
+    return Err("PKCE code_verifier must be 43..=128 RFC 7636 unreserved characters")
+  }
+  if self.pending is Some(prev) { self.mark_consumed(prev.request_id) }
+  self.ever_started = true
+  let rid = self.next_request_id
+  self.next_request_id += 1
+  let challenge = zan_sync_core::pkce_code_challenge_s256(verifier)
+  let auth_url = zan_sync_core::build_google_auth_url(
+    self.config.auth_base_url, self.config.client_id, self.config.redirect_uri, state, challenge,
+  )
+  self.pending = Some(PendingAuthSession::{
+    request_id: rid,
+    transport: MobileAuthTransport::IosWebAuth,
+    state,
+    code_verifier: verifier,
+    redirect_uri: self.config.redirect_uri,
+    client_id: self.config.client_id,
+    started_at_ms: now_ms,
+  })
+  self.pending_is_cold_restored = false
+  self.phase = MobileAuthPhase::AwaitingCallback(rid)
+  Ok((rid, auth_url))
+}
+
+///| Starts an Android Google Play Services `AuthorizationClient.authorize()` flow.
+///| Pre-flight validation errors never disturb an existing pending request.
+///| Can be called again after token expiry (`SignedIn` / `PausedReauth`) to refresh on-device.
+pub fn MobileOAuthMachine::start_android_play_auth(
+  self : MobileOAuthMachine,
+  now_ms : Int64,
+) -> Result[Int, String] {
+  if self.config.transport != MobileAuthTransport::AndroidPlayAuth {
+    return Err("iOS OAuth must use WebAuth (ASWebAuthenticationSession), not Android Play Services")
+  }
+  validate_mobile_auth_config(self.config)?
+  if self.pending is Some(prev) { self.mark_consumed(prev.request_id) }
+  self.ever_started = true
+  let rid = self.next_request_id
+  self.next_request_id += 1
+  self.pending = Some(PendingAuthSession::{
+    request_id: rid,
+    transport: MobileAuthTransport::AndroidPlayAuth,
+    state: "",
+    code_verifier: "",
+    redirect_uri: "",
+    client_id: self.config.client_id,
+    started_at_ms: now_ms,
+  })
+  self.pending_is_cold_restored = false
+  self.phase = MobileAuthPhase::AwaitingCallback(rid)
+  Ok(rid)
+}
+
+///| Restores a persisted pending session ONLY on fresh cold launch (initial `Idle` before any
+///| auth attempt, cancellation, or sign-out) and only when transport/client_id match.
+pub fn MobileOAuthMachine::restore_pending_for_cold_launch(
+  self : MobileOAuthMachine,
+  session : PendingAuthSession,
+) -> Result[Unit, String] {
+  if self.ever_started || self.phase != MobileAuthPhase::Idle || self.pending.is_some() || !self.consumed_requests.is_empty() {
+    return Err("cannot restore cold-launch pending session after auth activity has started")
+  }
+  if session.transport != self.config.transport {
+    return Err("cold-launch pending transport does not match machine config")
+  }
+  if session.client_id != self.config.client_id {
+    return Err("cold-launch pending client_id does not match machine config")
+  }
+  if session.transport == MobileAuthTransport::IosWebAuth {
+    validate_ios_config(self.config)?
+    if session.redirect_uri != self.config.redirect_uri {
+      return Err("cold-launch pending redirect_uri does not match machine config")
+    }
+    if zan_sync_core::trim_ws(session.state) == "" || !is_valid_pkce_verifier(session.code_verifier) {
+      return Err("cold-launch pending session has invalid state or PKCE verifier")
+    }
+  }
+  if session.request_id >= self.next_request_id {
+    self.next_request_id = session.request_id + 1
+  }
+  self.ever_started = true
+  self.pending = Some(session)
+  self.pending_is_cold_restored = true
+  self.phase = MobileAuthPhase::AwaitingCallback(session.request_id)
+  Ok(())
+}
+
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else { -1 }
+}
+
+fn is_valid_utf8(bytes : Array[Byte]) -> Bool {
+  let n = bytes.length()
+  let mut i = 0
+  while i < n {
+    let b0 = bytes[i].to_int() & 0xFF
+    if b0 <= 0x7F {
+      i += 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n { return false }
+      let b1 = bytes[i + 1].to_int() & 0xFF
+      if (b1 & 0xC0) != 0x80 { return false }
+      i += 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= n { return false }
+      let b1 = bytes[i + 1].to_int() & 0xFF
+      let b2 = bytes[i + 2].to_int() & 0xFF
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+      if b0 == 0xE0 && b1 < 0xA0 { return false }
+      if b0 == 0xED && b1 >= 0xA0 { return false }
+      i += 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= n { return false }
+      let b1 = bytes[i + 1].to_int() & 0xFF
+      let b2 = bytes[i + 2].to_int() & 0xFF
+      let b3 = bytes[i + 3].to_int() & 0xFF
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
+      if b0 == 0xF0 && b1 < 0x90 { return false }
+      if b0 == 0xF4 && b1 >= 0x90 { return false }
+      i += 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+///| Strict percent-decoder: rejects malformed `%` escapes and invalid UTF-8 byte sequences.
+pub fn url_decode_component_strict(s : String) -> Result[String, String] {
+  let bytes = s.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < bytes.length() {
+    let b = bytes[i].to_int() & 0xFF
+    if b == 43 {
+      out.push(b' ')
+      i += 1
+    } else if b == 37 {
+      if i + 2 >= bytes.length() { return Err("invalid_percent_encoding") }
+      let hi = hex_val(bytes[i + 1].to_int() & 0xFF)
+      let lo = hex_val(bytes[i + 2].to_int() & 0xFF)
+      if hi < 0 || lo < 0 { return Err("invalid_percent_encoding") }
+      out.push(((hi << 4) | lo).to_byte())
+      i += 3
+    } else {
+      out.push(b.to_byte())
+      i += 1
+    }
+  }
+  if !is_valid_utf8(out) { return Err("invalid_utf8_in_query") }
+  let res = Bytes::new(out.length())
+  for k in 0..<out.length() { res[k] = out[k] }
+  Ok(res.to_string())
+}
+
+fn parse_query_params_strict(raw_url : String) -> Result[Map[String, String], String] {
+  let params : Map[String, String] = Map::new()
+  let q_idx = raw_url.index_of("?")
+  if q_idx < 0 { return Ok(params) }
+  let after_q = raw_url.slice(q_idx + 1, raw_url.length())
+  let h_idx = after_q.index_of("#")
+  let query = if h_idx >= 0 { after_q.slice(0, h_idx) } else { after_q }
+  for pair in query.split("&") {
+    if pair == "" { continue }
+    let eq = pair.index_of("=")
+    let k = url_decode_component_strict(if eq >= 0 { pair.slice(0, eq) } else { pair })?
+    let v = url_decode_component_strict(if eq >= 0 { pair.slice(eq + 1, pair.length()) } else { "" })?
+    if (k == "code" || k == "state" || k == "error") && params.get(k).is_some() {
+      return Err("duplicate_query_param:" + k)
+    }
+    params.set(k, v)
+  }
+  Ok(params)
+}
+
+fn url_matches_redirect(callback_url : String, redirect_uri : String) -> Bool {
+  if redirect_uri == "" { return false }
+  if callback_url == redirect_uri { return true }
+  callback_url.starts_with(redirect_uri + "?") || callback_url.starts_with(redirect_uri + "#")
+}
+
+fn scopes_include_appdata(scopes : Array[String]) -> Bool {
+  for s in scopes {
+    if zan_sync_core::trim_ws(s) == zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE { return true }
+  }
+  false
+}
+
+fn MobileOAuthMachine::awaiting_request(self : MobileOAuthMachine, rid : Int) -> Bool {
+  self.phase == MobileAuthPhase::AwaitingCallback(rid) || self.phase == MobileAuthPhase::AwaitingResolution(rid)
+}
+
+fn MobileOAuthMachine::finish_android_authorized(
+  self : MobileOAuthMachine,
+  rid : Int,
+  token : String,
+  scopes : Array[String],
+) -> AuthCallbackDecision {
+  let clean_tok = zan_sync_core::trim_ws(token)
+  if clean_tok == "" {
+    self.mark_consumed(rid)
+    self.pending = None
+    self.pending_is_cold_restored = false
+    let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError("empty_access_token"))
+    self.phase = MobileAuthPhase::Failed(ui_err)
+    return AuthCallbackDecision::Rejected("empty_access_token", ui_err)
+  }
+  if !scopes_include_appdata(scopes) {
+    self.mark_consumed(rid)
+    self.pending = None
+    self.pending_is_cold_restored = false
+    let ui_err = SyncUiState::from_failure(SyncFailureKind::AuthExpired)
+    self.phase = MobileAuthPhase::Failed(ui_err)
+    return AuthCallbackDecision::Rejected("missing_required_scope", ui_err)
+  }
+  self.mark_consumed(rid)
+  self.pending = None
+  self.pending_is_cold_restored = false
+  self.phase = MobileAuthPhase::SignedIn(None)
+  AuthCallbackDecision::AuthorizedDirectly(rid, clean_tok)
+}
+
+///| Processes an auth callback (iOS live `WebAuth::back()`, iOS cold-start `web_auth_take_pending()`,
+///| or Android `AuthorizationClient.authorize()` / `PendingIntent` resolution).
+pub fn MobileOAuthMachine::handle_callback(
+  self : MobileOAuthMachine,
+  input : AuthCallbackInput,
+) -> AuthCallbackDecision {
+  match input.source {
+    LiveSession(rid) => {
+      if self.is_consumed(rid) {
+        return AuthCallbackDecision::IgnoredStale("duplicate_callback")
+      }
+      match self.pending {
+        Some(p) if self.awaiting_request(p.request_id) && p.request_id == rid => ()
+        _ => return AuthCallbackDecision::IgnoredStale("stale_request_id")
+      }
+    }
+    ColdLaunch => {
+      match self.pending {
+        Some(p)
+        if self.pending_is_cold_restored &&
+        p.transport == MobileAuthTransport::IosWebAuth &&
+        self.phase == MobileAuthPhase::AwaitingCallback(p.request_id) => {
+          if self.is_consumed(p.request_id) {
+            return AuthCallbackDecision::IgnoredStale("duplicate_callback")
+          }
+        }
+        _ => return AuthCallbackDecision::IgnoredStale("no_pending_session")
+      }
+    }
+  }
+
+  let p = match self.pending {
+    Some(sess) => sess
+    None => return AuthCallbackDecision::IgnoredStale("no_pending_session")
+  }
+
+  let err_lower = zan_sync_core::ascii_lower(zan_sync_core::trim_ws(input.host_error))
+  if err_lower == "cancelled" || err_lower == "canceled" || err_lower == "access_denied" {
+    self.mark_consumed(p.request_id)
+    self.pending = None
+    self.pending_is_cold_restored = false
+    self.phase = MobileAuthPhase::Idle
+    return AuthCallbackDecision::Cancelled
+  }
+  if err_lower != "" {
+    self.mark_consumed(p.request_id)
+    self.pending = None
+    self.pending_is_cold_restored = false
+    let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError(input.host_error))
+    self.phase = MobileAuthPhase::Failed(ui_err)
+    return AuthCallbackDecision::Rejected("host_error", ui_err)
+  }
+
+  match p.transport {
+    AndroidPlayAuth => {
+      match (self.phase, input.play_result) {
+        (MobileAuthPhase::AwaitingCallback(rid), Some(DirectAuthorized(token, scopes))) =>
+        self.finish_android_authorized(rid, token, scopes)
+        (MobileAuthPhase::AwaitingCallback(rid), Some(ResolutionRequired)) => {
+          self.phase = MobileAuthPhase::AwaitingResolution(rid)
+          AuthCallbackDecision::AwaitPlayResolution(rid)
+        }
+        (MobileAuthPhase::AwaitingCallback(_), Some(ResolutionCompleted(_, _))) =>
+        AuthCallbackDecision::IgnoredStale("unexpected_resolution_completed")
+        (MobileAuthPhase::AwaitingResolution(rid), Some(ResolutionCompleted(token, scopes))) =>
+        self.finish_android_authorized(rid, token, scopes)
+        (MobileAuthPhase::AwaitingResolution(_), Some(ResolutionRequired)) =>
+        AuthCallbackDecision::IgnoredStale("duplicate_resolution_required")
+        (MobileAuthPhase::AwaitingResolution(_), Some(DirectAuthorized(_, _))) =>
+        AuthCallbackDecision::IgnoredStale("unexpected_direct_authorized")
+        (_, None) => {
+          self.mark_consumed(p.request_id)
+          self.pending = None
+          self.pending_is_cold_restored = false
+          let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError("missing_play_result"))
+          self.phase = MobileAuthPhase::Failed(ui_err)
+          AuthCallbackDecision::Rejected("missing_play_result", ui_err)
+        }
+        _ => AuthCallbackDecision::IgnoredStale("stale_request_id")
+      }
+    }
+    IosWebAuth => {
+      let raw_url = zan_sync_core::trim_ws(input.callback_url)
+      if raw_url == "" {
+        self.mark_consumed(p.request_id)
+        self.pending = None
+        let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError("empty_callback"))
+        self.phase = MobileAuthPhase::Failed(ui_err)
+        return AuthCallbackDecision::Rejected("empty_callback", ui_err)
+      }
+      if !url_matches_redirect(raw_url, p.redirect_uri) {
+        return AuthCallbackDecision::IgnoredStale("redirect_mismatch")
+      }
+      let params = match parse_query_params_strict(raw_url) {
+        Ok(m) => m
+        Err(reason) => {
+          self.mark_consumed(p.request_id)
+          self.pending = None
+          let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError(reason))
+          self.phase = MobileAuthPhase::Failed(ui_err)
+          return AuthCallbackDecision::Rejected(reason, ui_err)
+        }
+      }
+      match params.get("state") {
+        Some(got) if got == p.state => ()
+        _ => return AuthCallbackDecision::IgnoredStale("state_mismatch")
+      }
+      if params.get("error") is Some(oauth_err) && oauth_err != "" {
+        self.mark_consumed(p.request_id)
+        self.pending = None
+        let low = zan_sync_core::ascii_lower(oauth_err)
+        if low == "access_denied" || low == "cancelled" || low == "canceled" {
+          self.phase = MobileAuthPhase::Idle
+          return AuthCallbackDecision::Cancelled
+        }
+        let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError(oauth_err))
+        self.phase = MobileAuthPhase::Failed(ui_err)
+        return AuthCallbackDecision::Rejected("oauth_error", ui_err)
+      }
+      let code = match params.get("code") {
+        Some(c) if zan_sync_core::trim_ws(c) != "" => zan_sync_core::trim_ws(c)
+        _ => {
+          self.mark_consumed(p.request_id)
+          self.pending = None
+          let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError("missing_code"))
+          self.phase = MobileAuthPhase::Failed(ui_err)
+          return AuthCallbackDecision::Rejected("missing_code", ui_err)
+        }
+      }
+      self.mark_consumed(p.request_id)
+      self.pending = None
+      self.exchange_count += 1
+      self.phase = MobileAuthPhase::ExchangingCode(p.request_id)
+      let body = zan_sync_core::build_token_exchange_body(code, p.code_verifier, p.client_id, None, p.redirect_uri)
+      AuthCallbackDecision::StartTokenExchange(p.request_id, body)
+    }
+  }
+}
+
+///| Completes an in-flight iOS `/token` exchange. Stale responses from superseded requests are ignored.
+///| Handles standard Google `/token` responses both with and without `account_email` (`SignedIn(None)`).
+pub fn MobileOAuthMachine::finish_token_exchange(
+  self : MobileOAuthMachine,
+  request_id : Int,
+  response_body : Result[String, String],
+  now_ms : Int64,
+) -> Result[zan_sync_core::OAuthTokens, SyncUiState] {
+  if self.phase != MobileAuthPhase::ExchangingCode(request_id) {
+    return Err(SyncUiState::from_failure(SyncFailureKind::TransportError("stale_exchange")))
+  }
+  match response_body {
+    Ok(body) => match zan_sync_core::parse_oauth_token_response(body, now_ms) {
+      Ok(tokens) => {
+        self.phase = MobileAuthPhase::SignedIn(tokens.account_email)
+        Ok(tokens)
+      }
+      Err(e) => {
+        let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError(e))
+        self.phase = MobileAuthPhase::Failed(ui_err)
+        Err(ui_err)
+      }
+    }
+    Err(e) => {
+      let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError(e))
+      self.phase = MobileAuthPhase::Failed(ui_err)
+      Err(ui_err)
+    }
+  }
+}
+
+///| Cancels any in-progress auth attempt (`AwaitingCallback`, `AwaitingResolution`, `ExchangingCode`)
+///| without disturbing an already `SignedIn` session.
+pub fn MobileOAuthMachine::cancel_pending(self : MobileOAuthMachine) -> Unit {
+  if self.phase is MobileAuthPhase::SignedIn(_) { return }
+  if self.pending is Some(prev) { self.mark_consumed(prev.request_id) }
+  self.pending = None
+  self.pending_is_cold_restored = false
+  self.ever_started = true
+  self.next_request_id += 1
+  self.phase = MobileAuthPhase::Idle
+}
+
+///| Signs out and invalidates any in-flight auth request.
+pub fn MobileOAuthMachine::sign_out(self : MobileOAuthMachine) -> Unit {
+  if self.pending is Some(prev) { self.mark_consumed(prev.request_id) }
+  self.pending = None
+  self.pending_is_cold_restored = false
+  self.ever_started = true
+  self.next_request_id += 1
+  self.phase = MobileAuthPhase::Idle
+}

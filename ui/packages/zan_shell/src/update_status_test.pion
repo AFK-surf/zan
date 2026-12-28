@@ -1,0 +1,231 @@
+// Settings → About "Software Update": what the person reads while an update is checked,
+// downloaded, prepared, and ready, and that no storage or signing internals show.
+
+import "lg"
+import "ui"
+import "view"
+
+fn us_snapshot(status : String) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":" + status + ",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+  )
+}
+
+fn us_words(t : ui::Tester) -> String {
+  let sb = StringBuilder::new()
+  for w in t.drawn_words_found() {
+    let (_, _, _, txt, _) = w
+    sb.write_string(txt)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+test "update status label: download percent, version, and plain fallbacks" {
+  let st = fn(state : String, ver : String, done : Int64, total : Int64) -> UpdateStatusState {
+    UpdateStatusState::{
+      state, current_version: "0.3.7", chromium_version: "", available_version: ver, layer: "delta", downloaded_bytes: done,
+      full_archive_bytes: 0L, total_bytes: total, savings_percent: 0, checked_at: "", message: "", source: "",
+    }
+  }
+  debug_assert(ov_update_status_label(st("checking", "", 0L, 0L)) == "Checking…", "checking")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 0L, 2387324L)) == "0%", "0%")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 1002676L, 2387324L)) == "41%", "41% rounds down")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 2387324L, 2387324L)) == "100%", "100%")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 9999999L, 2387324L)) == "100%", "never past 100%")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 500L, 0L)) == "Downloading…", "no total from an older host: no percent")
+  debug_assert(ov_update_status_label(st("downloading", "", 0L, 0L)) == "Downloading…", "no version, no total")
+  debug_assert(ov_update_status_label(st("installing", "0.4.0", 0L, 0L)) == "Preparing update…", "installing")
+  debug_assert(ov_update_status_label(st("up-to-date", "", 0L, 0L)) == "Up to date", "up to date")
+}
+
+test "Settings About update card: progress from the host snapshot, no Check button mid-update, and no storage internals in its words" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    let states = [
+      ("{\"state\":\"up-to-date\",\"currentVersion\":\"0.3.7\"}", "Up to date", true),
+      ("{\"state\":\"checking\",\"currentVersion\":\"0.3.7\"}", "Checking…", false),
+      ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"delta\",\"downloadedBytes\":1002676,\"totalBytes\":2387324}", "41%", false),
+      ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"full\",\"downloadedBytes\":1002676}", "Downloading…", false),
+      ("{\"state\":\"installing\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\"}", "Preparing update…", false),
+      ("{\"state\":\"unsupported\",\"currentVersion\":\"\"}", "Dev build", false),
+    ]
+    for row in states {
+      let (json, label, can_check) = row
+      store.apply_snapshot(us_snapshot(json))
+      t.draw()
+      t.run_for(200.0)
+      let words = us_words(t)
+      debug_assert(words.contains(label), "About shows '" + label + "' for " + json + ": " + words)
+      for jargon in ["R2", "signed", "incremental", "Pion", "Invar", "GPU", "M159"] {
+        debug_assert(!words.contains(jargon), "no build or storage internals in About ('" + jargon + "'): " + words)
+      }
+      if json.contains("totalBytes") {
+        debug_assert(words.contains("Downloading Zan v0.4.0 (2.2 MB)."), "footnote names the version and size: " + words)
+      }
+      if label == "Preparing update…" {
+        debug_assert(words.contains("Preparing Zan v0.4.0. You can keep browsing."), "footnote while preparing: " + words)
+      }
+      debug_assert((t.query(view::Role::Button, label="Check for Updates") is Some(_)) == can_check, "Check button shown only when idle (" + label + ")")
+      lg::assert_apple_ui(t, label="Settings About " + label)
+    }
+    debug_assert(store.update_status.get().total_bytes == 0L, "totalBytes absent parses as 0")
+    t.dispose()
+  })
+}
+
+fn us_exact_word_rect(t : ui::Tester, target : String) -> Option[(Double, Double, Double, Double)] {
+  for w in t.drawn_words_found() {
+    let (d, _, _, txt, _) = w
+    if txt == target {
+      return Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  None
+}
+
+test "Settings About Chromium row: shown below Version when present, hidden without stray rule when absent, unclipped at 360pt/400pt/1280pt" {
+  with_zan_test_globals(fn() {
+    let snap_with_cr = us_snapshot("{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.8\",\"chromiumVersion\":\"160.0.8195.19\"}")
+    debug_assert(snap_with_cr.update_status.chromium_version == "160.0.8195.19", "parses chromiumVersion")
+    let snap_without_cr = us_snapshot("{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.8\"}")
+    debug_assert(snap_without_cr.update_status.chromium_version == "", "defaults chromiumVersion to empty")
+
+    // Absent chromiumVersion (older host): Version row renders normally, Chromium row is omitted cleanly.
+    {
+      let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=360.0, h=640.0, theme=lg::ui_theme)
+      store.apply_snapshot(snap_without_cr)
+      t.draw()
+      t.run_for(200.0)
+      let words = us_words(t)
+      debug_assert(words.contains("v0.4.8"), "absent chromiumVersion keeps v0.4.8: " + words)
+      debug_assert(!words.contains("160.0.8195.19"), "absent chromiumVersion hides Chromium version: " + words)
+      debug_assert(us_exact_word_rect(t, "Chromium") is None, "absent chromiumVersion hides Chromium row")
+      lg::assert_apple_ui(t, label="Settings About absent chromiumVersion 360", allow_large_overlay=true)
+      t.dispose()
+    }
+
+    for cfg in [(1280.0, 800.0, false, false, false, "light-1280"), (1280.0, 800.0, true, false, false, "dark-1280"), (700.0, 640.0, false, true, false, "light-700"), (640.0, 640.0, false, true, true, "light-640"), (400.0, 640.0, false, true, true, "light-400"), (360.0, 640.0, false, true, true, "light-360"), (360.0, 640.0, true, true, true, "dark-360")] {
+      let (w, h, dark, allow_large, narrow, tag) = cfg
+      for ver in [("0.4.8", "v0.4.8"), ("", "Development")] {
+        let (cur_ver, want_zan) = ver
+        let store = SidebarStore::new(4302, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
+        let dark_str = if dark { "true" } else { "false" }
+        let snap = parse_snapshot_json(
+          "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"darkMode\":" + dark_str + ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"" + cur_ver + "\",\"chromiumVersion\":\"160.0.8195.19\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+        )
+        store.apply_snapshot(snap)
+        t.draw()
+        t.run_for(200.0)
+        let words = us_words(t)
+        let (vx, _, vw, _) = us_exact_word_rect(t, "Version").unwrap_or((0.0, 0.0, 0.0, 0.0))
+        debug_assert(vw >= 42.0, "Version title must stay whole (" + tag + "): width=" + vw.to_string())
+        if narrow {
+          debug_assert(words.contains(want_zan) && words.contains("160.0.8195.19"), "rendered versions (" + tag + "): " + words)
+          let (zx, _, zw, _) = us_exact_word_rect(t, want_zan).unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(zw >= 35.0 && zx >= vx + vw && zx + zw <= w, "Zan version must fit cleanly (" + tag + "): zx=" + zx.to_string() + " zw=" + zw.to_string())
+          let (cx, _, cw, _) = us_exact_word_rect(t, "Chromium").unwrap_or((0.0, 0.0, 0.0, 0.0))
+          let (crx, _, crw, _) = us_exact_word_rect(t, "160.0.8195.19").unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(cw >= 55.0, "Chromium title must stay whole (" + tag + "): width=" + cw.to_string())
+          debug_assert(crw >= 70.0 && crx >= cx + cw && crx + crw <= w, "Chromium version must fit cleanly (" + tag + "): crx=" + crx.to_string() + " crw=" + crw.to_string())
+        } else {
+          let want_inline = want_zan + " (Chromium 160.0.8195.19)"
+          debug_assert(words.contains(want_inline), "wide inline version (" + tag + "): " + words)
+          debug_assert(us_exact_word_rect(t, "Chromium") is None, "wide desktop keeps single row height (" + tag + ")")
+          let (ix, _, iw, _) = us_exact_word_rect(t, want_inline).unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(iw >= 140.0 && ix >= vx + vw && ix + iw <= w, "inline version fits cleanly (" + tag + "): ix=" + ix.to_string() + " iw=" + iw.to_string())
+        }
+        lg::assert_apple_ui(t, label="Settings About Chromium version " + tag + " " + want_zan, allow_large_overlay=allow_large)
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Settings About download progress: bar stays steady across 0%..100% in tabular digits (Light+Dark, 320pt..1280pt)" {
+  with_zan_test_globals(fn() {
+    let mut id = 4350
+    for dark in [false, true] {
+      let theme_tag = if dark { "dark" } else { "light" }
+      for cfg in [(320.0, 640.0, true), (360.0, 640.0, true), (640.0, 640.0, true), (1280.0, 800.0, false)] {
+        let (w, h, allow_large) = cfg
+        id += 1
+        let dark_s = if dark { "true" } else { "false" }
+        let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+          w=w,
+          h=h,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        let mut base_x = -1.0
+        let mut base_y = -1.0
+        let mut base_pct_right = -1.0
+        for pct in [0L, 1L, 9L, 10L, 15L, 21L, 49L, 83L, 99L, 100L] {
+          let tag = "\{theme_tag} w=\{w} pct=\{pct}%"
+          let done = pct * 1000000L
+          store.apply_snapshot(parse_snapshot_json(
+            "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"darkMode\":" + dark_s +
+            ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{" +
+            "\"state\":\"downloading\",\"currentVersion\":\"0.5.27\",\"chromiumVersion\":\"159.0.8154.113\"," +
+            "\"availableVersion\":\"0.5.29\",\"layer\":\"delta\",\"downloadedBytes\":" + done.to_string() +
+            ",\"totalBytes\":100000000},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+          ))
+          t.draw()
+          t.run_for(250.0)
+          let pb = match t.query(view::Role::ProgressBar) {
+            Some(node) => node
+            None => {
+              debug_assert(false, "\{tag}: missing ProgressBar")
+              continue
+            }
+          }
+          if base_x < 0.0 {
+            base_x = pb.rect.0
+            base_y = pb.rect.1
+          }
+          debug_assert(
+            (pb.rect.0 - base_x).abs() < 0.01 && (pb.rect.1 - base_y).abs() < 0.01 && (pb.rect.2 - 88.0).abs() < 0.01,
+            "\{tag}: progress bar moved from (\{base_x}, \{base_y}) to (\{pb.rect.0}, \{pb.rect.1}, w=\{pb.rect.2})",
+          )
+          let (ux, _, uw, _) = us_exact_word_rect(t, "Updates").unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(uw > 0.0 && pb.rect.0 >= ux + uw, "\{tag}: progress bar overlaps Updates label")
+          let want = pct.to_string() + "%"
+          let mut found_pct = false
+          for word in t.drawn_words_found() {
+            let (d, _, _, txt, _) = word
+            if txt == want {
+              found_pct = true
+              debug_assert(d.words_look.tabular == Some(true), "\{tag}: percentage must use tabular digits")
+              debug_assert(d.x >= pb.rect.0 + pb.rect.2 && d.x + d.w <= w, "\{tag}: percentage out of bounds or overlapping bar")
+              let right = d.x + d.w
+              if base_pct_right < 0.0 {
+                base_pct_right = right
+              }
+              debug_assert((right - base_pct_right).abs() <= 0.5, "\{tag}: percentage right edge drifted (\{right} vs \{base_pct_right})")
+            }
+          }
+          debug_assert(found_pct, "\{tag}: missing rendered percentage text '\{want}'")
+        }
+        lg::assert_apple_ui(t, label="Settings About download steady " + theme_tag + " " + w.to_string(), allow_large_overlay=allow_large)
+
+        // Negative downloadedBytes matches ov_update_status_label fallback ("Downloading…") without a bar.
+        store.apply_snapshot(parse_snapshot_json(
+          "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"darkMode\":" + dark_s +
+          ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{" +
+          "\"state\":\"downloading\",\"currentVersion\":\"0.5.27\",\"availableVersion\":\"0.5.29\"," +
+          "\"downloadedBytes\":-1,\"totalBytes\":100000000},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+        ))
+        t.draw()
+        t.run_for(200.0)
+        debug_assert(t.query(view::Role::ProgressBar) is None, "\{theme_tag} w=\{w}: negative downloadedBytes hides progress bar")
+        debug_assert(us_words(t).contains("Downloading…"), "\{theme_tag} w=\{w}: negative downloadedBytes falls back to Downloading…")
+        t.dispose()
+      }
+    }
+  })
+}

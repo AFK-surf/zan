@@ -1,0 +1,160 @@
+// Arc-style Blank Page / New Tab Page host view (`kind == "ntp"`), reusing `SidebarStore`
+// and `shell_ui::build_ntp_surface` (100% pure Pion + Invar GPU, zero Chrome NTP / zero WebUI).
+// As Arc's empty window it is the canvas alone: the New Tab palette (the overlay's, centered on the
+// whole window) is opened by hand over it (Cmd+T, Cmd+L, the sidebar's New Tab).
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// Matches internal blank/new-tab URLs with exact C++ `zan_toast_policy.h:212-246` parity:
+/// - case-sensitive `"about:blank"` with optional `'/'` followed by end, `'?'`, or `'#'`;
+/// - case-sensitive `"chrome://"` or `"chrome-native://"` with host (scanned up to `'/'`, `'?'`,
+///   `'#'` ONLY — never `':'`, so `"chrome://newtab:123/"` is NOT a blank URL) matching
+///   `"newtab"`, `"new-tab-page"`, or `"new-tab-page-third-party"`.
+fn ntp_is_blank_url(url : String) -> Bool {
+  if url == "" {
+    return true
+  }
+  if url == "about:blank" ||
+     url == "about:blank/" ||
+     url.starts_with("about:blank?") ||
+     url.starts_with("about:blank#") ||
+     url.starts_with("about:blank/?") ||
+     url.starts_with("about:blank/#") {
+    return true
+  }
+  let rest = if url.starts_with("chrome://") {
+    url.slice(9, url.length())
+  } else if url.starts_with("chrome-native://") {
+    url.slice(16, url.length())
+  } else {
+    return false
+  }
+  let mut end = rest.length()
+  let mut i = 0
+  while i < rest.length() {
+    let ch = rest.code_unit_at(i).to_int() & 0xFF
+    if ch == 47 || ch == 63 || ch == 35 { // '/', '?', '#'
+      end = i
+      break
+    }
+    i += 1
+  }
+  let host = rest.slice(0, end)
+  host == "newtab" || host == "new-tab-page" || host == "new-tab-page-third-party"
+}
+
+/// True when the host is on an empty-window placeholder (`is_placeholder == true`, even when
+/// `activeTabId == -1`) OR has an active tab (`tab_id >= 0`) on a blank/internal-NTP URL.
+/// When there is no active WebContents and NOT a placeholder (`tab_id == -1, is_placeholder == false`),
+/// the surface stays unmounted/inactive.
+fn ntp_target_is_blank(tab_id : Int, url : String, is_placeholder~ : Bool = false) -> Bool {
+  is_placeholder || (tab_id >= 0 && ntp_is_blank_url(url))
+}
+
+/// Where the blank page's canvas of laid size `(w, h)` sits in the window, and the window's size (left, top, width,
+/// height: `shell_ui::build_space_theme_ground`'s `window_frame`), so the frame's full-window ground runs on under it
+/// whatever the sidebar does. The page card is 8pt in from the frame on every side: with the window's size from the
+/// host, its right and foot edges place it (the sidebar on the right: its left); without (an older host), it is placed
+/// after a sidebar pinned on the left and the window taken to end 8pt past it.
+fn ntp_canvas_frame(store : SidebarStore, w : Double, h : Double) -> (Double, Double, Double, Double) {
+  let sw = store.sidebar_width.get().to_double()
+  let occupied = sw > 0.0 && (store.sidebar_pinned.get() || store.sidebar_rail_active.get())
+  let ww = store.window_width.get().to_double()
+  let wh = store.window_height.get().to_double()
+  if ww > 0.0 && wh > 0.0 {
+    let ox = ww - 8.0 - w
+    let oy = wh - 8.0 - h
+    (if ox > 0.0 { ox } else { 0.0 }, if oy > 0.0 { oy } else { 0.0 }, ww, wh)
+  } else {
+    let ox = if occupied { sw + 8.0 } else { 8.0 }
+    (ox, 8.0, ox + w + 8.0, h + 16.0)
+  }
+}
+
+pub fn build_ntp_view(
+  root : view::View,
+  store : SidebarStore,
+  on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double, Double, Double, Double, Double) -> Unit] = None,
+) -> Unit {
+  // Bind this blank/NTP surface to its browser window so Create a Space drafts and Space swipe transitions
+  // from the sidebar paint across the right-hand canvas in lockstep.
+  root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
+
+  // Per-surface dark mode is derived directly inside `zan_store_to_shell_model` from
+  // `(store.theme_override, store.has_host_dark_mode, store.dark_mode)` so multiple NTP
+  // hosts in the same process never clobber each other via process-global `lg::set_dark`.
+
+  // A private window's canvas takes no live Space theme preview from another window's editor (as its sidebar).
+  zan_follow_private(root, store)
+
+  // Cmd+T or Cmd+L on the empty tab (the host counts them up in `ntpFocusSeq`): the New Tab palette over it, as the
+  // sidebar's New Tab opens it. Nothing while another overlay is already open in this window.
+  let last_focus_seq : signals::Ref[Int] = ui::ref_new(store.ntp_focus_seq.untracked())
+  root.reacts(
+    fn() { store.ntp_focus_seq.get() },
+    fn(seq : Int) -> Unit {
+      if seq == last_focus_seq.v {
+        return
+      }
+      last_focus_seq.v = seq
+      signals::untracked(fn() -> Unit {
+        let blank = ntp_target_is_blank(
+          store.active_tab_id.untracked(),
+          store.active_url.untracked(),
+          is_placeholder=store.active_is_placeholder.untracked(),
+        )
+        if blank && !zan_window_has_open_overlay(store) {
+          (store.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
+        }
+      })
+    },
+  )
+
+  let ex_empty = shell_ui::ExclusiveState::empty()
+  let no_field = ui::Field::new()
+  let model = zan_store_to_shell_model(
+    store,
+    fn() { false },
+    fn() { ex_empty },
+    no_field,
+    fn() { proto::OmniSuggestState::empty() },
+  )
+  // Scope Invar's broadcast dark_ctx to this NTP surface so every descendant
+  // control and text inherits this host's effective theme without mutating global lg::set_dark().
+  lg::provide_dark_by(root, fn() { Some((model.dark)()) })
+
+  // Mount the canvas ONLY while the host has an active tab (`activeTabId >= 0`) on a blank/internal-NTP URL or an
+  // empty-window placeholder.
+  root.show(
+    fn() {
+      ntp_target_is_blank(
+        store.active_tab_id.get(),
+        store.active_url.get(),
+        is_placeholder=store.active_is_placeholder.get(),
+      )
+    },
+    at_once=true,
+    fn(host : view::View) -> Unit {
+    let _ = host.fill()
+    // The host keeps out of the window drag only the Arc import card while it shows (no field of its own here).
+    let import_rect = signals::signal((0.0, 0.0, 0.0, 0.0))
+    if on_drag_around is Some(report) {
+      host.reacts(fn() { (host.laid_size_told().unwrap_or((0.0, 0.0)), import_rect.get()) }, fn(state) {
+        let (vw, vh) = state.0
+        let (ix, iy, iw, ih) = state.1
+        report(vw, vh, 0.0, 0.0, 0.0, 0.0, ix, iy, iw, ih)
+      })
+    }
+    shell_ui::build_ntp_surface(
+      host,
+      model,
+      window_frame=fn(w, h) { ntp_canvas_frame(store, w, h) },
+    )
+    build_arc_import_card(host, store, on_card_rect=Some(fn(rect) { import_rect.set(rect) }))
+  })
+}

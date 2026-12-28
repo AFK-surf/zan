@@ -1,0 +1,572 @@
+// Unit and UI tests for the sidebar footer sync recovery strip (Step 3c-2 / Plan B):
+//   - Truth table (`sync_strip_kind`) across all branches including `!feature_enabled`,
+//     `!sync_supported`, `is_off_the_record`, `!configured`, `!enabled`, `paused_reauth`,
+//     and `consecutiveFailures` 0/1/2/3 across `error`/`syncing`/`synced`
+//   - Real text-width calibration for `SYNC_STRIP_FULL_MIN_W` / `SYNC_STRIP_COMPACT_MIN_W`
+//   - Narrow-sidebar 3 tiers + 8pt hysteresis + 52pt icon rail hidden
+//   - `Reauth <-> Failing` swap updates copy in place without rebuilding the strip node
+//   - Clicks: `Sign in again` (`syncSignIn`), `Retry` (`syncNow`, disabled + constant width
+//     while `syncing`), leading region (`Settings -> Sync`)
+//   - Stacking order with Update pill / status notice / Now Playing bar
+//   - Zero jargon / host `message` isolation, `contrast_faults == 0`, `assert_shadow_clip`,
+//     `lg::assert_apple_ui`, single-signal fanout <= 64, and reduced-motion immediate transitions
+
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn ss_snapshot_json(
+  dark~ : Bool = false,
+  include_sync~ : Bool = true,
+  configured~ : Bool = true,
+  feature_enabled~ : Bool = true,
+  enabled~ : Bool = true,
+  state~ : String = "synced",
+  consecutive_failures~ : Int = 0,
+  message~ : String = "",
+  email~ : String = "lin@example.com",
+  is_private~ : Bool = false,
+  sidebar_w~ : Int = 240,
+  presentation~ : String = "pinned",
+  update_ready~ : Bool = false,
+  audible_bg~ : Bool = false,
+  space_theme_json~ : String = "",
+  translucent~ : Bool = true,
+) -> String {
+  let sync_part = if include_sync {
+    ",\"syncStatus\":{\"configured\":\{configured},\"featureEnabled\":\{feature_enabled},\"enabled\":\{enabled},\"state\":\"\{state}\",\"message\":\"\{message}\",\"accountEmail\":\"\{email}\",\"lastSyncMs\":0,\"nextRetryMs\":0,\"consecutiveFailures\":\{consecutive_failures},\"deviceId\":\"dev-self\",\"pendingChanges\":false,\"syncedScopes\":[\"tabs\"],\"scopes\":{\"tabs\":true,\"history\":true,\"spaces\":true,\"bookmarks\":true,\"extensions\":false}}"
+  } else {
+    ""
+  }
+  let upd_part = if update_ready {
+    ",\"updateStatus\":{\"state\":\"ready\",\"availableVersion\":\"0.6.4\",\"source\":\"auto\",\"message\":\"\"}"
+  } else {
+    ""
+  }
+  let bg_tab = if audible_bg {
+    ",{\"id\":7,\"title\":\"Design Systems Podcast\",\"url\":\"https://podcasts.example.com/ep12\",\"spaceId\":\"sp-a\",\"audible\":true,\"muted\":false}"
+  } else {
+    ""
+  }
+  let sp_extra = if space_theme_json != "" { "," + space_theme_json } else { "" }
+  let rail_extra = if presentation == "rail" { ",\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52" } else { "" }
+  "{\"windowId\":\"w-strip\",\"darkMode\":\{dark},\"windowTranslucent\":\{translucent},\"isOffTheRecord\":\{is_private},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"sidebarWidth\":\{sidebar_w},\"sidebarPresentation\":\"\{presentation}\",\"windowWidth\":1280,\"windowHeight\":800,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"\{sp_extra}}],\"tabs\":[{\"id\":1,\"title\":\"Quarterly planning notes\",\"url\":\"https://docs.example.com/plan\",\"spaceId\":\"sp-a\"}\{bg_tab}]" +
+  sync_part + upd_part + rail_extra + "}"
+}
+
+fn ss_tester(store : SidebarStore, w : Double) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+}
+
+fn ss_audit(store : SidebarStore, t : ui::Tester, label : String, apple_ui~ : Bool = true, include_viewport~ : Bool = true) -> Unit {
+  for dark in [false, true] {
+    store.dark_mode.set(dark)
+    lg::set_dark(Some(dark))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(t.contrast_faults().length() == 0, label + " dark=\{dark} contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport~, label=label + " dark=\{dark}")
+    if apple_ui {
+      lg::assert_apple_ui(t, label=label + " dark=\{dark}")
+    }
+  }
+  store.dark_mode.set(false)
+  lg::set_dark(Some(false))
+  t.draw()
+  debug_assert(t.fanout_faults().length() == 0, label + ": fanout <= 64: " + t.fanout_faults().join("; "))
+}
+
+test "sync strip: truth table covers all branches" {
+  let base = SyncStatusState::{
+    ..SyncStatusState::empty(),
+    configured: true,
+    feature_enabled: true,
+    enabled: true,
+    state: "synced",
+    account_email: "lin@example.com",
+    consecutive_failures: 0,
+  }
+  // 1. Top-level short-circuits: !supported, !feature_enabled, private
+  let reauth = SyncStatusState::{ ..base, state: "paused_reauth" }
+  let failing = SyncStatusState::{ ..base, state: "error", consecutive_failures: 2 }
+  debug_assert(sync_strip_kind(reauth, false, false) == SyncStripKind::None, "!sync_supported => None")
+  debug_assert(sync_strip_kind(failing, false, false) == SyncStripKind::None, "!sync_supported failing => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..reauth, feature_enabled: false }, true, false) == SyncStripKind::None, "!feature_enabled => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..failing, feature_enabled: false }, true, false) == SyncStripKind::None, "!feature_enabled failing => None")
+  debug_assert(sync_strip_kind(reauth, true, true) == SyncStripKind::None, "private reauth => None")
+  debug_assert(sync_strip_kind(failing, true, true) == SyncStripKind::None, "private failing => None")
+
+  // 2. !configured or !enabled (signed_out, sign-in error)
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..reauth, configured: false }, true, false) == SyncStripKind::None, "!configured => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..reauth, enabled: false }, true, false) == SyncStripKind::None, "!enabled reauth => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..failing, enabled: false }, true, false) == SyncStripKind::None, "!enabled failing (signed-out error) => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, enabled: false, state: "signed_out" }, true, false) == SyncStripKind::None, "signed_out => None")
+
+  // 3. paused_reauth (independent of consecutiveFailures)
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..reauth, consecutive_failures: 0 }, true, false) == SyncStripKind::Reauth, "paused_reauth 0 => Reauth")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..reauth, consecutive_failures: 5 }, true, false) == SyncStripKind::Reauth, "paused_reauth 5 => Reauth")
+
+  // 4. consecutiveFailures 0/1/2/3 across error, syncing, synced (offline from 0 keeps 0)
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "error", consecutive_failures: 0 }, true, false) == SyncStripKind::None, "error 0 (e.g. offline from 0) => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "error", consecutive_failures: 1 }, true, false) == SyncStripKind::None, "error 1 => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "error", consecutive_failures: 2 }, true, false) == SyncStripKind::Failing, "error 2 => Failing")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "error", consecutive_failures: 3 }, true, false) == SyncStripKind::Failing, "error 3 => Failing")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "syncing", consecutive_failures: 0 }, true, false) == SyncStripKind::None, "syncing 0 => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "syncing", consecutive_failures: 1 }, true, false) == SyncStripKind::None, "syncing 1 => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "syncing", consecutive_failures: 2 }, true, false) == SyncStripKind::Failing, "syncing 2 (retrying) => Failing")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "synced", consecutive_failures: 0 }, true, false) == SyncStripKind::None, "synced 0 => None")
+  debug_assert(sync_strip_kind(SyncStatusState::{ ..base, state: "synced", consecutive_failures: 3 }, true, false) == SyncStripKind::None, "synced 3 => None")
+
+  // 5. JSON decoding of consecutiveFailures (missing defaults 0, negative clamps to 0)
+  let s_def = parse_snapshot_json(sync_test_snapshot_json(state="error"))
+  debug_assert(s_def.sync_status.consecutive_failures == 0, "missing consecutiveFailures defaults 0")
+  let s_two = parse_snapshot_json(ss_snapshot_json(state="error", consecutive_failures=2))
+  debug_assert(s_two.sync_status.consecutive_failures == 2, "consecutiveFailures=2 decodes to 2")
+  let s_neg = parse_snapshot_json(ss_snapshot_json(state="error", consecutive_failures=-3))
+  debug_assert(s_neg.sync_status.consecutive_failures == 0, "negative consecutiveFailures clamps to 0")
+}
+
+test "sync strip: narrow-width threshold calibration and 8pt hysteresis" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    // Measure actual rendered button + label widths at 260pt in Reauth (longest action "Sign in again")
+    // and Failing (longest status "Couldn't sync") to verify SYNC_STRIP_FULL_MIN_W / SYNC_STRIP_COMPACT_MIN_W.
+    let store = SidebarStore::new(19201, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=260)))
+    let t = ss_tester(store, 260.0)
+    t.run_for(300.0)
+    t.draw()
+    let act_reauth_w = t.get(view::Role::Button, label="Sign in again").rect.2
+    let mut lbl_reauth_w = 0.0
+    for w in t.words() {
+      if w.0 == "Sync paused" { lbl_reauth_w = w.3 }
+    }
+    // Compact minimum: 32 (lead icon btn) + 2 (min gap) + act_reauth_w + 4 (right pad)
+    // + 16 (floating sidebar 8+8 pad) + 4 (half hysteresis) must fit <= SYNC_STRIP_COMPACT_MIN_W.
+    let compact_bar_needed = 32.0 + 2.0 + act_reauth_w + 4.0
+    let compact_floating_floor = compact_bar_needed + 16.0
+    debug_assert(
+      compact_floating_floor <= SYNC_STRIP_COMPACT_MIN_W - SYNC_STRIP_HYSTERESIS * 0.5,
+      "Compact hysteresis floor (\{SYNC_STRIP_COMPACT_MIN_W - SYNC_STRIP_HYSTERESIS * 0.5}) must fit floating sidebar 16 + bar \{compact_bar_needed} = \{compact_floating_floor} (btn=\{act_reauth_w})",
+    )
+    // Full minimum: 12 (pad_l) + 14 (icon) + 8 (gap) + lbl_reauth_w + 6 (pad_r) + 2 (gap) + act_reauth_w + 4 (right pad)
+    let full_needed_reauth = 12.0 + 14.0 + 8.0 + lbl_reauth_w + 6.0 + 2.0 + act_reauth_w + 4.0
+    debug_assert(
+      full_needed_reauth <= SYNC_STRIP_FULL_MIN_W + 24.0,
+      "Full threshold \{SYNC_STRIP_FULL_MIN_W} calibrated against measured full width \{full_needed_reauth} (label=\{lbl_reauth_w}, btn=\{act_reauth_w})",
+    )
+    // Also verify Failing ("Couldn't sync" + "Retry") fits comfortably at SYNC_STRIP_FULL_MIN_W
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="error", consecutive_failures=2, sidebar_w=260)))
+    t.run_for(100.0)
+    t.draw()
+    let act_fail_w = t.get(view::Role::Button, label="Retry").rect.2
+    let mut lbl_fail_w = 0.0
+    for w in t.words() {
+      if w.0 == "Couldn't sync" { lbl_fail_w = w.3 }
+    }
+    let full_needed_fail = 12.0 + 14.0 + 8.0 + lbl_fail_w + 6.0 + 2.0 + act_fail_w + 4.0
+    debug_assert(
+      full_needed_fail <= SYNC_STRIP_FULL_MIN_W,
+      "Full threshold \{SYNC_STRIP_FULL_MIN_W} must fit Failing full width \{full_needed_fail} (label=\{lbl_fail_w}, btn=\{act_fail_w})",
+    )
+    t.dispose()
+
+    // Continuously shrink 190 -> 156 -> 152 (hysteresis floor) -> 151 (IconOnly) in BOTH pinned and floating layouts.
+    for pres in ["pinned", "floating"] {
+      let s = SidebarStore::new(19210, fn(_, _) { () }, fn(_, _, _, _) { () })
+      s.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=190, presentation=pres)))
+      let tw = ss_tester(s, 190.0)
+      tw.run_for(250.0)
+      tw.draw()
+      for cw in [156.0, 152.0] {
+        tw.resize(cw, 720.0)
+        tw.run_for(50.0)
+        tw.draw()
+        let grp_r = tw.get(view::Role::Group, label="Sync").rect
+        let lead_r = tw.get(view::Role::Button, label="Sync paused. Open Sync settings").rect
+        let btn_r = tw.get(view::Role::Button, label="Sign in again").rect
+        debug_assert(lead_r.2 == 32.0, "\{pres} \{cw}pt: lead icon button 32pt")
+        debug_assert(lead_r.0 + lead_r.2 <= btn_r.0, "\{pres} \{cw}pt: lead and action must not overlap (\{lead_r.0 + lead_r.2} vs \{btn_r.0})")
+        debug_assert(btn_r.0 + btn_r.2 <= grp_r.0 + grp_r.2 - 3.5, "\{pres} \{cw}pt: Sign in again right edge (\{btn_r.0 + btn_r.2}) inside bar (\{grp_r.0 + grp_r.2})")
+        let mut saw_full_btn_text = false
+        for w in tw.words() {
+          if w.0 == "Sign in again" {
+            saw_full_btn_text = w.1 >= btn_r.0 && w.1 + w.3 <= btn_r.0 + btn_r.2
+          }
+        }
+        debug_assert(saw_full_btn_text, "\{pres} \{cw}pt: Sign in again text must render unclipped inside button")
+      }
+      // Below hysteresis floor (151pt < 152pt): transitions to IconOnly
+      tw.resize(151.0, 720.0)
+      tw.run_for(50.0)
+      tw.draw()
+      debug_assert(tw.query(view::Role::Button, label="Sync paused. Open Sync settings") is None, "\{pres} 151pt drops to IconOnly")
+      debug_assert(tw.query(view::Role::Button, label="Sign in again") is Some(_), "\{pres} 151pt keeps single primary button")
+      tw.dispose()
+    }
+
+    // Pure hysteresis deadband check (8pt around both boundaries)
+    debug_assert(sync_strip_tier(SYNC_STRIP_FULL_MIN_W, -1) == 0, "at FULL_MIN_W => Full")
+    debug_assert(sync_strip_tier(SYNC_STRIP_FULL_MIN_W - 1.0, 0) == 0, "1pt below FULL_MIN_W stays Full (hysteresis)")
+    debug_assert(sync_strip_tier(SYNC_STRIP_FULL_MIN_W - 4.0, 0) == 0, "at half-band stays Full")
+    debug_assert(sync_strip_tier(SYNC_STRIP_FULL_MIN_W - 5.0, 0) == 1, "past half-band drops to Compact")
+    debug_assert(sync_strip_tier(SYNC_STRIP_FULL_MIN_W + 3.0, 1) == 1, "inside upper half-band stays Compact")
+    debug_assert(sync_strip_tier(SYNC_STRIP_FULL_MIN_W + 4.0, 1) == 0, "at upper half-band returns to Full")
+
+    debug_assert(sync_strip_tier(SYNC_STRIP_COMPACT_MIN_W - 1.0, 1) == 1, "1pt below COMPACT_MIN_W stays Compact")
+    debug_assert(sync_strip_tier(SYNC_STRIP_COMPACT_MIN_W - 5.0, 1) == 2, "past half-band drops to IconOnly")
+    debug_assert(sync_strip_tier(SYNC_STRIP_COMPACT_MIN_W + 3.0, 2) == 2, "inside upper half-band stays IconOnly")
+    debug_assert(sync_strip_tier(SYNC_STRIP_COMPACT_MIN_W + 4.0, 2) == 1, "at upper half-band returns to Compact")
+  })
+  lg::set_dark(appearance)
+}
+
+test "sync strip: interactions, Reauth<->Failing in-place swap, Retry disabled constant width, zero jargon, audits" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(
+      19202,
+      fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } },
+      fn(_, _, _, _) { () },
+    )
+    // Normal synced state: 0 pixels, 0 group
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="synced", sidebar_w=260)))
+    let t = ss_tester(store, 260.0)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Group, label="Sync") is None, "normal synced hides strip completely")
+
+    // Transition to Reauth (with jargon in host message — must never leak)
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(
+      state="paused_reauth",
+      message="PKCE refresh_token appDataFolder ETag 401",
+      sidebar_w=260,
+    )))
+    t.run_for(350.0)
+    t.draw()
+    let grp_reauth = t.get(view::Role::Group, label="Sync")
+    debug_assert(grp_reauth.rect.3 == shell_ui::SHELL_ROW_H, "strip height == SHELL_ROW_H (36)")
+    debug_assert(t.rect_of("Sync paused") is Some(_), "Reauth label shown")
+    debug_assert(t.query(view::Role::Button, label="Sign in again") is Some(_), "Sign in again button shown")
+    sync_assert_no_jargon(t, "strip_reauth")
+    ss_audit(store, t, "strip_reauth_260")
+
+    // Click Sign in again -> syncSignIn, strip stays visible
+    calls.clear()
+    t.click(view::Role::Button, label="Sign in again")
+    debug_assert(calls.contains("syncSignIn:{}"), "Sign in again invokes syncSignIn")
+    debug_assert(t.query(view::Role::Group, label="Sync") is Some(_), "strip stays after clicking Sign in again")
+
+    // Click leading area -> opens Settings -> Sync
+    calls.clear()
+    t.click(view::Role::Button, label="Sync paused. Open Sync settings")
+    let mut opened_sync = false
+    for c in calls {
+      if c.starts_with("openCommandOverlay:") && c.contains("\"settings\"") && c.contains("\"sync\"") {
+        opened_sync = true
+      }
+    }
+    debug_assert(opened_sync, "leading click opens Settings -> Sync, got: " + calls.join(", "))
+
+    // Swap Reauth -> Failing: MUST NOT rebuild the strip Group node (same NodeId)
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(
+      state="error",
+      consecutive_failures=2,
+      message="appDataFolder JSON ETag failure",
+      sidebar_w=260,
+    )))
+    t.run_for(100.0)
+    t.draw()
+    let grp_failing = t.get(view::Role::Group, label="Sync")
+    debug_assert(grp_failing.id == grp_reauth.id, "Reauth -> Failing must NOT rebuild strip node")
+    debug_assert(t.rect_of("Couldn't sync") is Some(_), "Failing label shown")
+    let retry_rect_idle = t.get(view::Role::Button, label="Retry").rect
+    sync_assert_no_jargon(t, "strip_failing")
+    ss_audit(store, t, "strip_failing_260")
+
+    // Click Retry -> syncNow
+    calls.clear()
+    t.click(view::Role::Button, label="Retry")
+    debug_assert(calls.contains("syncNow:{}"), "Retry invokes syncNow")
+
+    // Host enters retrying (`state=="syncing"`, `consecutiveFailures==2`): Retry stays same width & disabled
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(
+      state="syncing",
+      consecutive_failures=2,
+      sidebar_w=260,
+    )))
+    t.run_for(100.0)
+    t.draw()
+    let retry_btn_busy = t.get(view::Role::Button, label="Retry")
+    debug_assert(retry_btn_busy.disabled, "Retry must be disabled while state==syncing")
+    debug_assert(retry_btn_busy.rect.2 == retry_rect_idle.2, "Retry width must not jump while syncing (\{retry_btn_busy.rect.2} vs \{retry_rect_idle.2})")
+    calls.clear()
+    t.click(view::Role::Button, label="Retry")
+    debug_assert(!calls.contains("syncNow:{}"), "disabled Retry must not emit syncNow")
+    ss_audit(store, t, "strip_retrying_260")
+
+    // Recovery (`synced`, 0 failures): preserves last text mid-exit (50ms into 150ms leave), then disappears
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="synced", consecutive_failures=0, sidebar_w=260)))
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(t.rect_of("Couldn't sync") is Some(_), "mid-exit preserves previous copy")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Group, label="Sync") is None, "recovery hides strip")
+    t.dispose()
+  })
+  lg::set_dark(appearance)
+}
+
+test "sync strip: narrow tiers (190pt Compact, 120/80pt IconOnly), 52pt rail hidden, coexistence order, reduced motion" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    // Compact tier (190pt): 32pt settings icon button + Sign in again, no "Sync paused" text
+    let s190 = SidebarStore::new(19203, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s190.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=190)))
+    let t190 = ss_tester(s190, 190.0)
+    t190.run_for(250.0)
+    t190.draw()
+    debug_assert(t190.rect_of("Sync paused") is None, "190pt Compact hides status label")
+    let lead190 = t190.get(view::Role::Button, label="Sync paused. Open Sync settings").rect
+    debug_assert(lead190.2 == 32.0, "190pt Compact lead button is 32pt wide, got \{lead190.2}")
+    debug_assert(t190.query(view::Role::Button, label="Sign in again") is Some(_), "190pt Compact keeps action button")
+    ss_audit(s190, t190, "strip_compact_190")
+    t190.dispose()
+
+    // IconOnly tier (120pt and 80pt): single centered icon button executing primary action
+    for nw in [120.0, 80.0] {
+      let calls : Array[String] = []
+      let sn = SidebarStore::new(19204, fn(m, p) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      sn.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=nw.to_int())))
+      let tn = ss_tester(sn, nw)
+      tn.run_for(250.0)
+      tn.draw()
+      debug_assert(tn.query(view::Role::Button, label="Sync paused. Open Sync settings") is None, "\{nw}pt IconOnly has no separate settings button")
+      debug_assert(tn.query(view::Role::Button, label="Sign in again") is Some(_), "\{nw}pt IconOnly single button has primary action label")
+      tn.click(view::Role::Button, label="Sign in again")
+      debug_assert(calls.contains("syncSignIn:{}"), "\{nw}pt IconOnly press invokes syncSignIn")
+      let btn_r = tn.get(view::Role::Button, label="Sign in again").rect
+      debug_assert(btn_r.2 >= 44.0 && btn_r.3 == shell_ui::SHELL_ROW_H, "\{nw}pt IconOnly button size \{btn_r.2}x\{btn_r.3}")
+      // At 80pt the pre-existing Space carousel dot is narrower than 36pt; verify our strip contrast/shadow/fanout.
+      ss_audit(sn, tn, "strip_icon_only_\{nw}", apple_ui=nw >= 120.0)
+      tn.dispose()
+    }
+
+    // Collapsed 52pt icon rail: strip hidden
+    let s52 = SidebarStore::new(19205, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s52.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=52, presentation="rail")))
+    let t52 = ss_tester(s52, 52.0)
+    t52.run_for(250.0)
+    t52.draw()
+    debug_assert(t52.query(view::Role::Group, label="Sync") is None, "52pt collapsed icon rail hides sync strip")
+    t52.dispose()
+
+    // Coexistence order: Sync strip above Update pill above Now Playing bar
+    let sc = SidebarStore::new(19206, fn(_, _) { () }, fn(_, _, _, _) { () })
+    sc.apply_snapshot(parse_snapshot_json(ss_snapshot_json(
+      state="paused_reauth",
+      sidebar_w=260,
+      update_ready=true,
+      audible_bg=true,
+    )))
+    let tc = ss_tester(sc, 260.0)
+    tc.run_for(300.0)
+    tc.draw()
+    let sync_y = tc.get(view::Role::Group, label="Sync").rect.1
+    let upd_y = tc.get(view::Role::Button, label="Update v0.6.4 · Restart").rect.1
+    let media_y = tc.get(view::Role::Group, label="Now Playing").rect.1
+    debug_assert(sync_y < upd_y && upd_y < media_y, "stacking order: sync (\{sync_y}) < update (\{upd_y}) < media (\{media_y})")
+    // Pre-existing Update pill uses Liquid Glass outer shadow near viewport edge; check internal clips & contrast.
+    ss_audit(sc, tc, "strip_coexist_260", include_viewport=false)
+    tc.dispose()
+
+    // First-frame untracked mount: already in Reauth at mount time -> visible on frame 0 without waiting
+    let sf = SidebarStore::new(19209, fn(_, _) { () }, fn(_, _, _, _) { () })
+    sf.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=260)))
+    let tf = ss_tester(sf, 260.0)
+    tf.draw()
+    debug_assert(tf.query(view::Role::Group, label="Sync") is Some(_), "first-frame mount already in Reauth is immediately visible")
+    tf.dispose()
+
+    // Reduced motion: immediate enter & exit without waiting 260ms/150ms
+    let sr = SidebarStore::new(19207, fn(_, _) { () }, fn(_, _, _, _) { () })
+    sr.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="synced", sidebar_w=260)))
+    let tr = ss_tester(sr, 260.0)
+    tr.set_reduce_motion(true)
+    tr.draw()
+    sr.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="error", consecutive_failures=2, sidebar_w=260)))
+    tr.draw()
+    debug_assert(tr.query(view::Role::Group, label="Sync") is Some(_), "reduced motion enters immediately")
+    sr.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="synced", consecutive_failures=0, sidebar_w=260)))
+    tr.draw()
+    debug_assert(tr.query(view::Role::Group, label="Sync") is None, "reduced motion exits immediately")
+    tr.dispose()
+
+    // Colored Space & Paper Space contrast + shadow audit (light & dark)
+    for theme in [
+      ("colored", "\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3a6fd8\"},{\"x\":0.92,\"y\":0.22,\"color\":\"#E58FC0\"}],\"mode\":\"auto\",\"grain\":0.2,\"intensity\":0.8}"),
+      ("paper", "\"theme\":{\"points\":[{\"x\":0.5,\"y\":0.5,\"color\":\"#F5EFE6\"}],\"mode\":\"auto\",\"grain\":0.2,\"intensity\":0.5}"),
+    ] {
+      let st_sp = SidebarStore::new(19208, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st_sp.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=260, space_theme_json=theme.1, translucent=false)))
+      let tsp = ss_tester(st_sp, 260.0)
+      tsp.run_for(250.0)
+      tsp.draw()
+      ss_audit(st_sp, tsp, "strip_space_" + theme.0)
+      tsp.dispose()
+    }
+  })
+  lg::set_dark(appearance)
+}
+
+test "sync strip: invoke failure replies sanitize syncNow and syncSignIn errors and ignore sync_busy" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19211, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="error", consecutive_failures=2, sidebar_w=260)))
+    let t = ss_tester(store, 260.0)
+    t.run_for(250.0)
+    t.draw()
+
+    let assert_clean = fn(ctx : String) -> Unit {
+      let mut all = ""
+      for w in t.words() {
+        all = all + " " + w.0
+      }
+      for bad in ["syncNow", "syncSignIn", "sync_offline", "sync_busy", "failed:", "internal_db_err"] {
+        debug_assert(!all.contains(bad), "\{ctx}: leaked '\{bad}' in visible sidebar text: \{all}")
+      }
+    }
+
+    let cases : Array[(String, String, String)] = [
+      ("syncNow", "\"sync_busy\"", ""),
+      ("syncSignIn", "\"sync_busy\"", ""),
+      ("syncNow", "\"sync_offline\"", "Offline. Sync will resume automatically."),
+      ("syncSignIn", "\"sync_offline\"", "Offline. Sync will resume automatically."),
+      ("syncNow", "\"internal_db_err\"", "Couldn't sync right now."),
+      ("syncNow", "", "Couldn't sync right now."),
+      ("syncNow", "null", "Couldn't sync right now."),
+      ("syncNow", "{bad", "Couldn't sync right now."),
+      ("syncSignIn", "\"internal_db_err\"", "Couldn't start sign-in."),
+      ("syncSignIn", "", "Couldn't start sign-in."),
+      ("syncSignIn", "null", "Couldn't start sign-in."),
+    ]
+    let mut req_id = 100L
+    for c in cases {
+      let (meth, payload, expected) = c
+      store.sync_action_notice.set("")
+      t.draw()
+      store.track_invoke(req_id, meth)
+      store.handle_invoke_reply(req_id, false, payload)
+      t.run_for(50.0)
+      t.draw()
+      debug_assert(store.sync_action_notice.untracked() == expected, "\{meth}/\{payload}: expected '\{expected}', got '\{store.sync_action_notice.untracked()}'")
+      if expected != "" {
+        debug_assert(t.rect_of(expected) is Some(_), "\{meth}/\{payload}: expected notice '\{expected}' rendered")
+      }
+      assert_clean(meth + "/" + payload)
+      req_id += 1L
+    }
+
+    // Snapshot recovery clears sync_action_notice without needing a success RPC reply:
+    // sync_offline notice -> syncing snapshot -> cleared, and synced snapshot -> cleared.
+    for rec_state in [("syncing", 2), ("synced", 0)] {
+      store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="error", consecutive_failures=2, sidebar_w=260)))
+      store.track_invoke(req_id, "syncNow")
+      store.handle_invoke_reply(req_id, false, "\"sync_offline\"")
+      req_id += 1L
+      t.run_for(50.0)
+      t.draw()
+      debug_assert(t.rect_of("Offline. Sync will resume automatically.") is Some(_), "offline notice shown before \{rec_state.0}")
+      store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state=rec_state.0, consecutive_failures=rec_state.1, sidebar_w=260)))
+      t.run_for(50.0)
+      t.draw()
+      debug_assert(store.sync_action_notice.untracked() == "", "\{rec_state.0} snapshot clears sync_action_notice")
+      debug_assert(t.rect_of("Offline. Sync will resume automatically.") is None, "\{rec_state.0} snapshot removes offline notice from sidebar")
+    }
+
+    // Unrelated status_notice takes priority over an active sync_action_notice and survives sync_busy / late ok replies.
+    let unrelated = "Could not copy the current URL"
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="error", consecutive_failures=2, sidebar_w=260)))
+    store.track_invoke(req_id, "syncNow")
+    store.handle_invoke_reply(req_id, false, "\"sync_offline\"")
+    req_id += 1L
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(t.rect_of("Offline. Sync will resume automatically.") is Some(_), "offline notice visible before unrelated error")
+    store.track_invoke(req_id, "copyCurrentUrl")
+    store.handle_invoke_reply(req_id, false, "\"copy_failed\"")
+    req_id += 1L
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(store.sync_action_notice.untracked() != "" && store.status_notice.untracked() == unrelated, "both notices active simultaneously")
+    debug_assert(t.rect_of(unrelated) is Some(_), "status_notice must take priority over sync_action_notice in sidebar footer")
+    store.track_invoke(req_id, "syncNow")
+    store.handle_invoke_reply(req_id, false, "\"sync_busy\"")
+    req_id += 1L
+    debug_assert(store.status_notice.untracked() == unrelated, "sync_busy must not clear unrelated status_notice")
+    for meth in ["syncNow", "syncSignIn"] {
+      store.track_invoke(req_id, meth)
+      store.handle_invoke_reply(req_id, true, "{}")
+      req_id += 1L
+      debug_assert(store.status_notice.untracked() == unrelated, "late \{meth} ok reply must not clear unrelated status_notice")
+    }
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(t.rect_of(unrelated) is Some(_), "unrelated status_notice remains visible")
+
+    // Late syncSignIn failure after featureEnabled=false snapshot is silently dropped (both sync_cancelled and generic).
+    store.status_notice.set("")
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=260)))
+    for late_payload in ["\"sync_cancelled\"", "\"internal_db_err\""] {
+      store.track_invoke(req_id, "syncSignIn")
+      store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(feature_enabled=false, state="paused_reauth", sidebar_w=260)))
+      store.handle_invoke_reply(req_id, false, late_payload)
+      req_id += 1L
+      t.run_for(50.0)
+      t.draw()
+      debug_assert(store.sync_action_notice.untracked() == "", "late syncSignIn \{late_payload} after featureEnabled=false must be dropped")
+      debug_assert(t.rect_of("Couldn't start sign-in.") is None, "no stale sign-in notice after featureEnabled=false")
+      store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(feature_enabled=true, state="paused_reauth", sidebar_w=260)))
+    }
+    t.dispose()
+  })
+  lg::set_dark(appearance)
+}
+
+test "sync strip: narrow tooltip inherits sidebar Escape cancellation before 500ms delay" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19212, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=190)))
+    let t = ss_tester(store, 190.0)
+    t.run_for(250.0)
+    t.draw()
+
+    let lead = t.get(view::Role::Button, label="Sync paused. Open Sync settings").rect
+    t.move_to(lead.0 + lead.2 * 0.5, lead.1 + lead.3 * 0.5)
+    t.run_for(400.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "tooltip still pending at 400ms")
+
+    // Press Escape without moving the mouse: cancels pending sidebar_tips timer.
+    t.key(ui::key_escape, mods=0)
+    t.draw()
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is None, "Escape before 500ms must cancel narrow sync strip tooltip")
+
+    // Leaving and re-entering after >500ms actually shows the tooltip (rules out unregistered false-pass).
+    t.move_to(2.0, 2.0)
+    t.run_for(50.0)
+    t.move_to(lead.0 + lead.2 * 0.5, lead.1 + lead.3 * 0.5)
+    t.run_for(600.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip) is Some(_), "narrow sync strip tooltip must appear after >500ms hover when not cancelled")
+    t.dispose()
+  })
+  lg::set_dark(appearance)
+}

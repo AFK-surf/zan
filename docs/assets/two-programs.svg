@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="352" viewBox="0 0 920 352" role="img" aria-labelledby="t d">
+  <title id="t">Two programs, one window</title>
+  <desc id="d">The Zan interface, written in Pion and drawn by Invar on Metal and Direct3D, meets Chromium's own browser (//chrome) at a small, versioned C ABI.</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#170a6c"/>
+      <stop offset=".62" stop-color="#3a0f62"/>
+      <stop offset="1" stop-color="#7a2470"/>
+    </linearGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ff7a1a"/>
+      <stop offset=".04" stop-color="#ff5a00"/>
+    </linearGradient>
+    <clipPath id="card"><rect width="920" height="352" rx="20"/></clipPath>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect width="920" height="352" fill="url(#sky)"/>
+    <ellipse cx="460" cy="1162" rx="1340" ry="840" fill="#ff7a1a" fill-opacity=".22"/>
+    <ellipse cx="460" cy="1168" rx="1300" ry="836" fill="url(#sun)"/>
+  </g>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+    <!-- Zan interface -->
+    <rect x="40" y="40" width="840" height="96" rx="14" fill="#fff2be"/>
+    <text x="68" y="80" font-size="24" font-weight="700" fill="#260c67">Zan interface</text>
+    <text x="68" y="110" font-size="16" fill="#4a2a6e">Sidebar, Spaces, split view, command palette. Written in Pion, drawn by Invar on Metal and Direct3D.</text>
+
+    <!-- seam -->
+    <path d="M460 136V200" stroke="#fff2be" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="4 5"/>
+    <rect x="372" y="152" width="176" height="32" rx="16" fill="#170a6c" stroke="#fff2be" stroke-opacity=".6"/>
+    <text x="460" y="173" font-size="14" font-weight="600" fill="#fff2be" text-anchor="middle" letter-spacing=".3">versioned C ABI</text>
+
+    <!-- Chromium -->
+    <rect x="40.75" y="200.75" width="838.5" height="94.5" rx="13.25" fill="#ffffff" fill-opacity=".06" stroke="#fff2be" stroke-opacity=".5" stroke-width="1.5"/>
+    <text x="68" y="240" font-size="24" font-weight="700" fill="#fff2be">Chromium</text>
+    <text x="68" y="270" font-size="16" fill="#fff2be" fill-opacity=".78">The real <tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">//chrome</tspan>: pages, extensions, passkeys and the multi-process sandbox.</text>
+  </g>
+</svg>

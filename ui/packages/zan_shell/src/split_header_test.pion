@@ -1,0 +1,524 @@
+// Unit tests for the Arc-style 32pt per-pane Split View Header (`kind = "split_header"`).
+// Covers JSON decoding, active vs inactive control visibility, all RPC intents,
+// narrow/wide non-overlap craft gates, and light/dark/private contrast == 0.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn sh_must_parse(raw : String) -> shell_ui::SplitHeaderState {
+  match parse_split_header_json(raw) {
+    Some(st) => st
+    None => {
+      debug_assert(false, "expected valid split_header JSON: " + raw)
+      shell_ui::SplitHeaderState::empty()
+    }
+  }
+}
+
+fn sh_sample_json(active : Bool, dark : Bool, url : String, host : String) -> String {
+  let a = if active { "true" } else { "false" }
+  let d = if dark { "true" } else { "false" }
+  "{\"tabId\":42,\"url\":\"\{url}\",\"host\":\"\{host}\",\"title\":\"Example\",\"canGoBack\":true,\"canGoForward\":false,\"loading\":false,\"isSecure\":true,\"active\":\{a},\"darkMode\":\{d},\"isPrivate\":false}"
+}
+
+fn sh_has_btn(t : ui::Tester, label : String) -> Bool {
+  for b in t.all(view::Role::Button) {
+    if b.label == label { return true }
+  }
+  false
+}
+
+fn sh_rects_overlap(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5 && a.1 < b.1 + b.3 - 0.5 && b.1 < a.1 + a.3 - 0.5
+}
+
+fn sh_assert_no_overlap(t : ui::Tester, w : Double, h : Double, label : String) -> Unit {
+  let buttons = t.all(view::Role::Button)
+  debug_assert(buttons.length() >= 4, "\{label}: expected >= 4 buttons, got \{buttons.length()}")
+  for i in 0..<buttons.length() {
+    let r = buttons[i].rect
+    debug_assert(r.2 > 0.0 && r.3 > 0.0, "\{label}: zero-size button \{buttons[i].label}")
+    debug_assert(
+      r.0 >= -0.5 && r.1 >= -0.5 && r.0 + r.2 <= w + 0.5 && r.1 + r.3 <= h + 0.5,
+      "\{label}: button \{buttons[i].label} out of viewport (\{r.0},\{r.1},\{r.2},\{r.3}) vs \{w}x\{h}",
+    )
+    for j in (i + 1)..<buttons.length() {
+      let o = buttons[j].rect
+      debug_assert(
+        !sh_rects_overlap(r, o),
+        "\{label}: buttons \{buttons[i].label} and \{buttons[j].label} overlap",
+      )
+    }
+  }
+}
+
+test "split_header JSON parsing and URL display" {
+  let st = sh_must_parse(sh_sample_json(true, false, "https://oooo.so/work", "oooo.so"))
+  debug_assert(st.tab_id == "42", "tabId parsed")
+  debug_assert(st.host == "oooo.so", "host parsed")
+  debug_assert(st.can_go_back && !st.can_go_forward, "nav flags parsed")
+  debug_assert(st.active && !st.dark, "active & dark parsed")
+  let (disp, is_ph) = shell_ui::split_header_url_display(st)
+  debug_assert(disp == "oooo.so" && !is_ph, "host display")
+
+  let blank = sh_must_parse("{\"url\":\"chrome://newtab/\",\"title\":\"New Tab\",\"active\":false,\"darkMode\":true}")
+  let (bdisp, bph) = shell_ui::split_header_url_display(blank)
+  debug_assert(bdisp == "New Tab" && bph, "new tab placeholder")
+  debug_assert(!shell_ui::split_header_url_copyable(blank), "new tab not copyable")
+  debug_assert(parse_split_header_json("{invalid") is None, "malformed rejected")
+  debug_assert(parse_split_header_json("[]") is None, "non-object rejected")
+}
+
+test "split_header active vs inactive buttons and RPC dispatch" {
+  with_zan_test_globals(fn() {
+    let sig = signals::signal(sh_must_parse(sh_sample_json(true, false, "https://oooo.so/", "oooo.so")))
+    let calls : Array[(String, String)] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(m : String, p : String) -> Unit {
+          calls.push((m, p))
+        })
+      },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+
+    debug_assert(sh_has_btn(t, "Reload"), "active pane shows Reload")
+    debug_assert(sh_has_btn(t, "Site Controls"), "active pane shows Site Controls")
+    debug_assert(sh_has_btn(t, "Split View"), "active pane shows Split View")
+    debug_assert(sh_has_btn(t, "Close Split Pane"), "active pane shows Close")
+    let close = t.get(view::Role::Button, label="Close Split Pane").rect
+    let right_gap = 640.0 - (close.0 + close.2) + (shell_ui::SPLIT_HEADER_BTN_W - shell_ui::SPLIT_HEADER_BTN_FACE) / 2.0
+    let top_gap = close.1 + (close.3 - shell_ui::SPLIT_HEADER_BTN_FACE) / 2.0
+    debug_assert((right_gap - top_gap).abs() < 0.01, "Close is as far from the right edge (\{right_gap}) as from the top (\{top_gap})")
+
+    t.act(view::Role::Button, view::Action::Activate, label="Back")
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+    t.act(view::Role::Button, view::Action::Activate, label="Address Bar")
+    t.act(view::Role::Button, view::Action::Activate, label="Site Controls")
+    t.act(view::Role::Button, view::Action::Activate, label="Split View")
+    t.act(view::Role::Button, view::Action::Activate, label="Close Split Pane")
+    t.draw()
+
+    let names : Array[String] = []
+    for c in calls { names.push(c.0) }
+    debug_assert(names.contains("goBack"), "goBack emitted")
+    debug_assert(names.contains("reload"), "reload emitted")
+    debug_assert(names.contains("copyUrl"), "copyUrl emitted")
+    debug_assert(names.contains("focusAddressBar"), "focusAddressBar emitted")
+    debug_assert(names.contains("openSiteControls"), "openSiteControls emitted")
+    debug_assert(names.contains("toggleSplitView"), "toggleSplitView emitted")
+    debug_assert(names.contains("closePane"), "closePane emitted")
+
+    // Switch to inactive pane: Reload, Site Controls, Split View must be unmounted (not alpha=0)
+    sig.set(sh_must_parse(sh_sample_json(false, false, "https://github.com/AFK-surf/zan", "github.com")))
+    t.draw()
+    debug_assert(!sh_has_btn(t, "Reload"), "inactive pane hides Reload")
+    debug_assert(!sh_has_btn(t, "Site Controls"), "inactive pane hides Site Controls")
+    debug_assert(!sh_has_btn(t, "Split View"), "inactive pane hides Split View")
+    debug_assert(sh_has_btn(t, "Close Split Pane"), "inactive pane keeps Close")
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "inactive-640")
+
+    // Pointed at anywhere on its header, an unfocused pane shows and runs all of them; the address does not move.
+    let rest = t.get(view::Role::Button, label="Address Bar").rect
+    calls.clear()
+    t.move_to(rest.0 - 60.0, 16.0)
+    t.draw()
+    t.advance(400.0)
+    for label in ["Reload", "Site Controls", "Split View", "Close Split Pane"] {
+      debug_assert(sh_has_btn(t, label), "pointed-at pane shows \{label}")
+    }
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "pointed-640")
+    debug_assert(t.contrast_faults().length() == 0, "pointed-at contrast == 0")
+    debug_assert(t.get(view::Role::Button, label="Address Bar").rect == rest, "the address stays where it is")
+    let site = t.get(view::Role::Button, label="Site Controls").rect
+    t.move_to(site.0 + site.2 / 2.0, site.1 + site.3 / 2.0)
+    t.press_at(site.0 + site.2 / 2.0, site.1 + site.3 / 2.0)
+    t.release(site.0 + site.2 / 2.0, site.1 + site.3 / 2.0)
+    t.draw()
+    debug_assert(calls.length() == 1 && calls[0].0 == "openSiteControls", "the unfocused pane's Site Controls works in one click")
+    // On the address itself, its text is at full strength on the wash.
+    t.move_to(rest.0 + rest.2 / 2.0, 16.0)
+    t.advance(400.0)
+    debug_assert(t.contrast_faults().length() == 0, "pointed-at address contrast == 0")
+    // All the way along the bar, between the buttons and above them too, they stay.
+    for y in [1.0, 16.0, shell_ui::SPLIT_HEADER_H - 1.0] {
+      for i in 0..<320 {
+        t.move_to((i * 2 + 1).to_double(), y)
+        t.advance(16.0)
+        debug_assert(sh_has_btn(t, "Reload") && sh_has_btn(t, "Site Controls") && sh_has_btn(t, "Split View"), "shown with the pointer at \{i * 2 + 1}, \{y}")
+      }
+    }
+    t.move_to(320.0, 400.0)
+    t.draw()
+    t.advance(400.0)
+    debug_assert(!sh_has_btn(t, "Reload") && !sh_has_btn(t, "Site Controls") && !sh_has_btn(t, "Split View"), "held back again once the pointer leaves")
+    let idle = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == idle, "0Hz idle after the pointer left")
+  })
+}
+
+test "split_header unfocused address is lighter than the focused one and still readable" {
+  for page in [None, Some(0xFFFFFFFFL), Some(0xF3EFE7FFL), Some(0x0D1117FFL)] {
+    for dark in [false, true] {
+      let on = shell_ui::SplitHeaderState::{ ..shell_ui::SplitHeaderState::empty(), dark, page_bg: page }
+      let off = shell_ui::SplitHeaderState::{ ..on, active: false }
+      let strong = shell_ui::top_toolbar_eff_contrast(shell_ui::split_header_primary_ink(on), shell_ui::split_header_bg(on))
+      let light = shell_ui::top_toolbar_eff_contrast(shell_ui::split_header_address_rest_ink(off), shell_ui::split_header_bg(off))
+      debug_assert(light >= 4.5 && light * 2.0 <= strong, "unfocused \{light} vs focused \{strong}")
+    }
+  }
+}
+
+test "split_header contrast == 0 and zero overlap across themes and widths" {
+  with_zan_test_globals(fn() {
+    let cases : Array[(String, shell_ui::SplitHeaderState)] = [
+      ("light-active", sh_must_parse(sh_sample_json(true, false, "https://oooo.so", "oooo.so"))),
+      ("light-inactive", sh_must_parse(sh_sample_json(false, false, "https://github.com", "github.com"))),
+      ("dark-active", sh_must_parse(sh_sample_json(true, true, "https://oooo.so", "oooo.so"))),
+      ("dark-inactive", sh_must_parse(sh_sample_json(false, true, "https://github.com", "github.com"))),
+      ("private-active", sh_must_parse("{\"url\":\"https://example.com\",\"host\":\"example.com\",\"active\":true,\"darkMode\":true,\"isPrivate\":true}")),
+    ]
+    let widths : Array[Double] = [180.0, 240.0, 260.0, 480.0, 720.0]
+    let gripped : Array[(String, shell_ui::SplitHeaderState)] = []
+    for pair in cases { gripped.push((pair.0 + "-grip", shell_ui::SplitHeaderState::{ ..pair.1, pane_drag: true })) }
+    cases.extend(gripped)
+    for pair in cases {
+      let (tag, st) = pair
+      for w in widths {
+        let sig = signals::signal(st)
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            build_split_header_surface(root, sig, fn(_, _) { () })
+          },
+          w=w,
+          h=shell_ui::SPLIT_HEADER_H,
+          theme=lg::ui_theme,
+          dark=shell_ui::split_header_effective_dark(st),
+          fanout_limit=64,
+        )
+        t.draw()
+        let cf = t.contrast_faults()
+        debug_assert(cf.length() == 0, "\{tag} @ \{w}: contrast_faults=\{cf.length()}")
+        sh_assert_no_overlap(t, w, shell_ui::SPLIT_HEADER_H, "\{tag}@\{w}")
+        if st.pane_drag {
+          let grip = t.get(view::Role::Group, label="Move Split Pane").rect
+          for b in t.all(view::Role::Button) {
+            debug_assert(!sh_rects_overlap(grip, b.rect), "\{tag}@\{w}: the grip is clear of \{b.label}")
+          }
+          // (it takes no room from the address: what does not fit beside it goes instead)
+          let bare = shell_ui::split_header_layout(w - shell_ui::SPLIT_HEADER_GRIP_W - 2.0)
+          let with_grip = shell_ui::split_header_layout(w, grip=true)
+          debug_assert(with_grip.show_grip && with_grip.show_reload == bare.show_reload && with_grip.show_site_controls == bare.show_site_controls &&
+            with_grip.show_split_toggle == bare.show_split_toggle && with_grip.show_copy_icon == bare.show_copy_icon, "\{tag}@\{w}: laid out in what is left")
+        }
+      }
+    }
+  })
+}
+
+test "split_header entry.pion attach, snapshot route, and detach lifecycle" {
+  with_zan_test_globals(fn() {
+    let wid = ui::window_open_here("split_header")
+    register_attached_surface(wid, "split_header")
+    debug_assert(split_headers_by_wid.contains(wid), "split_header registered")
+    match split_headers_by_wid.get(wid) {
+      Some(sig) => {
+        sig.set(sh_must_parse(sh_sample_json(true, true, "https://zan.bz", "zan.bz")))
+        debug_assert(sig.untracked().host == "zan.bz", "snapshot stored")
+      }
+      None => debug_assert(false, "missing split_header signal")
+    }
+    forget_surface(wid)
+    debug_assert(!split_headers_by_wid.contains(wid), "split_header forgotten on detach")
+  })
+}
+
+test "split_header grip: drawn only for a host that drags panes, tells where it is held and how it is let go" {
+  with_zan_test_globals(fn() {
+    let plain = sh_sample_json(true, false, "https://oooo.so/", "oooo.so")
+    let able = plain.slice(0, plain.length() - 1) + ",\"paneDragV1\":true}"
+    let sig = signals::signal(sh_must_parse(plain))
+    let calls : Array[String] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(m : String, p : String) -> Unit { calls.push(m + ":" + p) })
+      },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    let grips = fn() -> Int {
+      let mut n = 0
+      for g in t.all(view::Role::Group) { if g.label == "Move Split Pane" { n += 1 } }
+      n
+    }
+    debug_assert(grips() == 0, "an older host drags no pane: no grip")
+    sig.set(sh_must_parse(able))
+    t.draw()
+    debug_assert(grips() == 1, "a grip once the host can")
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "grip-640")
+    let (x, y, w, h) = t.get(view::Role::Group, label="Move Split Pane").rect
+    let (gx, gy) = (x + w / 2.0, y + h / 2.0)
+    let back = t.get(view::Role::Button, label="Back").rect
+    debug_assert(x + w <= back.0 + 0.5, "the grip comes before Back")
+    // (a press that goes nowhere lifts nothing)
+    t.move_to(gx, gy)
+    t.press_at(gx, gy)
+    t.release(gx, gy)
+    t.draw()
+    debug_assert(calls.length() == 0, "a click lifts nothing: " + calls.join(","))
+    t.press_at(gx, gy)
+    t.hold_move(gx + 30.0, gy + 60.0)
+    t.hold_move(gx + 90.0, gy + 160.0)
+    let begin = "beginPaneDrag:{\"x\":\{gx.to_int()},\"y\":\{gy.to_int()}}"
+    debug_assert(calls == [begin], "lifted once, where it was pressed: " + calls.join(","))
+    t.release(gx + 90.0, gy + 160.0)
+    t.draw()
+    debug_assert(calls == [begin, "endPaneDrag:{}"], "and let go: " + calls.join(","))
+    calls.clear()
+    // (Escape calls it off, and the let go after it says nothing)
+    t.press_at(gx, gy)
+    t.hold_move(gx + 30.0, gy + 60.0)
+    let _ = t.key(ui::key_escape)
+    t.release(gx + 30.0, gy + 60.0)
+    t.draw()
+    debug_assert(calls == [begin, "cancelPaneDrag:{}"], "Escape calls it off: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "split_header adaptive pageBg parses, falls back cleanly, and keeps contrast == 0" {
+  with_zan_test_globals(fn() {
+    // Mixed-version old host without pageBg keeps None & static background.
+    let old_host = sh_must_parse(sh_sample_json(true, false, "https://example.com", "example.com"))
+    debug_assert(old_host.page_bg == None, "missing pageBg yields None")
+
+    // Out-of-range pageBg is ignored safely.
+    let bad_bg = sh_must_parse("{\"tabId\":1,\"url\":\"https://a.test\",\"host\":\"a.test\",\"pageBg\":-1}")
+    debug_assert(bad_bg.page_bg == None, "negative pageBg ignored")
+
+    // Adaptive backgrounds across dark, light, vibrant, and mid-tone colors (both active and inactive).
+    let palette : Array[(String, Int, Bool)] = [
+      ("github-dark-active", 0x0D1117, true),
+      ("github-dark-inactive", 0x0D1117, false),
+      ("pixabay-slate-active", 0x4F637C, true),
+      ("pixabay-slate-inactive", 0x7E888F, false),
+      ("warm-brown-active", 0x675543, true),
+      ("pure-white-active", 0xFFFFFF, true),
+      ("pure-white-inactive", 0xFFFFFF, false),
+      ("vibrant-green-active", 0x2EA043, true),
+      ("vibrant-orange-inactive", 0xE67E22, false),
+    ]
+    for item in palette {
+      let (tag, rgb, act) = item
+      let a = if act { "true" } else { "false" }
+      let raw = "{\"tabId\":7,\"url\":\"https://pixabay.com\",\"host\":\"pixabay.com\",\"canGoBack\":true,\"active\":\{a},\"darkMode\":false,\"pageBg\":\{rgb}}"
+      let st = sh_must_parse(raw)
+      debug_assert(st.page_bg == Some((rgb.to_int64() << 8) | 0xFFL), "\{tag}: page_bg decoded")
+      let sig = signals::signal(st)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          build_split_header_surface(root, sig, fn(_, _) { () })
+        },
+        w=520.0,
+        h=shell_ui::SPLIT_HEADER_H,
+        theme=lg::ui_theme,
+        dark=shell_ui::split_header_bg_is_dark(st),
+        fanout_limit=64,
+      )
+      t.draw()
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "\{tag}: contrast_faults=\{cf.length()}")
+    }
+    // Exhaustive mid-tone + grayscale + RGB grid sweep (active and inactive) must have 0 contrast faults.
+    for gray in [0x00, 0x20, 0x40, 0x60, 0x74, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x80, 0xA0, 0xC0, 0xE0, 0xFF] {
+      let rgb = (gray << 16) | (gray << 8) | gray
+      for act in [true, false] {
+        let a = if act { "true" } else { "false" }
+        let raw = "{\"tabId\":8,\"url\":\"https://example.com\",\"host\":\"example.com\",\"canGoBack\":true,\"active\":\{a},\"darkMode\":false,\"pageBg\":\{rgb}}"
+        let st = sh_must_parse(raw)
+        let sig = signals::signal(st)
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_split_header_surface(root, sig, fn(_, _) { () }) },
+          w=520.0, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme,
+          dark=shell_ui::split_header_bg_is_dark(st), fanout_limit=64,
+        )
+        t.draw()
+        let cf = t.contrast_faults()
+        debug_assert(cf.length() == 0, "gray=\{gray} active=\{a}: contrast_faults=\{cf.length()}")
+      }
+    }
+    let steps = [0x00, 0x33, 0x66, 0x78, 0x99, 0xCC, 0xFF]
+    for r in steps {
+      for g in steps {
+        for b in steps {
+          let rgb = (r << 16) | (g << 8) | b
+          let st = sh_must_parse("{\"tabId\":8,\"url\":\"https://example.com\",\"host\":\"example.com\",\"active\":true,\"pageBg\":\{rgb}}")
+          let bg = shell_ui::split_header_bg(st)
+          let primary = shell_ui::split_header_primary_ink(st)
+          let icon = shell_ui::split_header_icon_ink(st)
+          debug_assert(shell_ui::top_toolbar_eff_contrast(primary, bg) >= 4.5, "rgb=\{rgb} primary contrast < 4.5")
+          debug_assert(shell_ui::top_toolbar_eff_contrast(icon, bg) >= 4.5, "rgb=\{rgb} icon contrast < 4.5")
+        }
+      }
+    }
+  })
+}
+
+test "split_header adaptive bg transitions on same tab and settles idle == 0" {
+  with_zan_test_globals(fn() {
+    let s1 = sh_must_parse("{\"tabId\":9,\"url\":\"https://pixabay.com\",\"host\":\"pixabay.com\",\"active\":true,\"pageBg\":5202812}")
+    let s2 = sh_must_parse("{\"tabId\":9,\"url\":\"https://pixabay.com\",\"host\":\"pixabay.com\",\"active\":true,\"pageBg\":16777215}")
+    let s3 = sh_must_parse("{\"tabId\":10,\"url\":\"https://github.com\",\"host\":\"github.com\",\"active\":true,\"pageBg\":856343}")
+    let sig = signals::signal(s1)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(_, _) { () })
+      },
+      w=520.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      dark=true,
+      fanout_limit=64,
+    )
+    t.draw()
+    // Same tab color change smoothly transitions and settles with zero idle redraws.
+    sig.set(s2)
+    t.draw()
+    t.advance(75.0)
+    t.advance(120.0)
+    t.advance(50.0)
+    let f0 = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == f0, "0Hz idle after adaptive bg transition: \{f0} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "idle_said None after adaptive bg transition")
+    // Tab switch updates instantaneously without stalling or leaving idle timers.
+    sig.set(s3)
+    t.draw()
+    let f1 = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == f1, "0Hz idle after instant tab switch: \{f1} -> \{t.frames_on()}")
+    debug_assert(t.contrast_faults().length() == 0, "tab switch contrast == 0")
+  })
+}
+
+test "split_header on the Peek card takes its page's first color at once, a later one in a moment" {
+  with_zan_test_globals(fn() {
+    let peek = fn(more : String) -> shell_ui::SplitHeaderState {
+      sh_must_parse("{\"url\":\"https://a.test\",\"host\":\"a.test\",\"active\":true,\"darkMode\":true,\"peek\":true" + more + "}")
+    }
+    let sig = signals::signal(peek(""))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_split_header_surface(root, sig, fn(_, _) { () }) },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      dark=true,
+      fanout_limit=64,
+    )
+    t.draw()
+    sig.set(peek(",\"pageBg\":16777215"))
+    t.draw()
+    let first = t.frames(8)
+    debug_assert(first[0] == first[7] && t.idle_said() is None, "the first color is whole in its first frame")
+    sig.set(peek(",\"pageBg\":5202812"))
+    t.draw()
+    let later = t.frames(8)
+    debug_assert(later[0] != later[7], "a later color is mixed in")
+  })
+}
+
+test "split_header on the Peek card: its own controls, and a pane's once the page is split" {
+  with_zan_test_globals(fn() {
+    let with = fn(more : String) -> String {
+      let pane = sh_sample_json(true, false, "https://oooo.so/", "oooo.so")
+      pane.slice(0, pane.length() - 1) + ",\"paneDragV1\":true" + more + "}"
+    }
+    let sig = signals::signal(sh_must_parse(with(",\"peek\":true,\"canSplit\":false")))
+    let calls : Array[String] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(m : String, p : String) -> Unit { calls.push(m + ":" + p) })
+      },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    let grip = fn() -> Bool {
+      for g in t.all(view::Role::Group) { if g.label == "Move Split Pane" { return true } }
+      false
+    }
+    for label in ["Back", "Forward", "Reload", "Copy Link", "Address Bar", "Open as Tab", "Open in Split View", "Close Peek"] {
+      debug_assert(sh_has_btn(t, label), "Peek shows " + label)
+    }
+    debug_assert(!sh_has_btn(t, "Site Controls") && !sh_has_btn(t, "Open in Peek") && !grip(), "nothing of a pane's")
+    debug_assert(t.find("/ Example") is Some(_), "the title after the site")
+    debug_assert(t.contrast_faults().length() == 0, "contrast in Peek")
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "peek-640")
+    t.act(view::Role::Button, view::Action::Activate, label="Open as Tab")
+    t.act(view::Role::Button, view::Action::Activate, label="Close Peek")
+    debug_assert(calls == ["openAsTab:{}", "closePane:{}"], "Peek's calls: " + calls.join(","))
+    calls.clear()
+
+    // Becoming a pane: Close stays where it is throughout, the others move without a jump.
+    let close = t.get(view::Role::Button, label="Close Peek").rect
+    let mut back = t.get(view::Role::Button, label="Back").rect.0
+    sig.set(sh_must_parse(with(",\"canPeek\":true")))
+    for _ in 0..<40 {
+      t.advance(8.0)
+      let now = t.get(view::Role::Button, label="Back").rect.0
+      debug_assert(now >= back - 0.01 && now - back < 6.0, "Back slides: \{back} -> \{now}")
+      back = now
+      debug_assert(t.get(view::Role::Button, label="Close Split Pane").rect == close, "Close stays")
+    }
+    t.draw()
+    for label in ["Site Controls", "Open in Peek", "Split View", "Close Split Pane"] {
+      debug_assert(sh_has_btn(t, label), "a pane shows " + label)
+    }
+    debug_assert(grip(), "a pane has its grip")
+    debug_assert(!sh_has_btn(t, "Open as Tab"), "Open as Tab is gone")
+    debug_assert(t.find("/ Example") is None, "the title is gone")
+    let rested = t.get(view::Role::Button, label="Back").rect
+    sh_assert_no_overlap(t, 640.0, shell_ui::SPLIT_HEADER_H, "from-peek-640")
+    let f0 = t.frames_on()
+    t.advance(2000.0)
+    debug_assert(t.frames_on() == f0, "nothing drawn at rest")
+    t.act(view::Role::Button, view::Action::Activate, label="Open in Peek")
+    debug_assert(calls == ["returnToPeek:{}"], "a pane goes back into Peek: " + calls.join(","))
+    t.dispose()
+
+    // Drawn just as a pane that never was in Peek: the host swaps one for the other.
+    let pane = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_split_header_surface(root, sig, fn(_, _) { () }) },
+      w=640.0, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme, fanout_limit=64,
+    )
+    pane.draw()
+    debug_assert(pane.get(view::Role::Button, label="Back").rect == rested, "as a pane built as one")
+
+    // Without the focus it holds Open in Peek back like the rest, its room kept, and shows it when pointed at.
+    let swap = pane.get(view::Role::Button, label="Open in Peek").rect
+    let rest = pane.get(view::Role::Button, label="Address Bar").rect
+    sig.set(shell_ui::SplitHeaderState::{ ..sig.untracked(), active: false })
+    pane.draw()
+    debug_assert(!sh_has_btn(pane, "Open in Peek"), "an unfocused pane holds Open in Peek back")
+    pane.move_to(rest.0 - 60.0, 16.0)
+    pane.draw()
+    pane.advance(400.0)
+    debug_assert(pane.get(view::Role::Button, label="Open in Peek").rect == swap, "pointed at, it is where it was")
+    debug_assert(pane.get(view::Role::Button, label="Address Bar").rect == rest, "the address does not move")
+    pane.dispose()
+  })
+}

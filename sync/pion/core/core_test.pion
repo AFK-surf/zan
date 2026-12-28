@@ -1,0 +1,560 @@
+///| Unit tests for zan_sync_core (pure World-free sync protocol, LWW, PKCE, safety).
+
+import "dal"
+import "json"
+
+fn ok_or_fail[T](res : Result[T, String], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, label + ": " + e)
+      panic(label + ": " + e)
+    }
+  }
+}
+
+test "pkce_s256_rfc7636_vector" {
+  let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  assert(pkce_code_challenge_s256(verifier) == expected, "PKCE S256 RFC 7636 vector mismatch")
+  let with_sec = build_token_exchange_body("c", verifier, "cid", Some("csec"), "http://127.0.0.1:9/cb")
+  assert(with_sec.contains("client_secret=csec"), "desktop exchange includes client_secret")
+  let no_sec = build_token_exchange_body("c", verifier, "cid", None, "zan://cb")
+  assert(!no_sec.contains("client_secret"), "mobile exchange omits client_secret")
+  let ref_no_sec = build_token_refresh_body("rt", "cid", None)
+  assert(!ref_no_sec.contains("client_secret"), "mobile refresh omits client_secret")
+}
+
+test "loopback_and_https_url_validation" {
+  assert(validate_endpoint_url("https://www.googleapis.com/drive/v3") == Ok(false), "https allowed")
+  assert(validate_endpoint_url("http://127.0.0.1:8080/token") == Ok(true), "127.0.0.1 allowed")
+  assert(validate_endpoint_url("http://localhost:9000/auth") == Ok(true), "localhost allowed")
+  assert(validate_endpoint_url("http://[::1]:9000/drive/v3") == Ok(true), "[::1] allowed")
+  assert(validate_endpoint_url("http://example.com/token").is_err(), "non-loopback http rejected")
+  assert(validate_endpoint_url("http://127.0.0.2:8080/token").is_err(), "non-127.0.0.1 rejected")
+  assert(validate_endpoint_url("ftp://example.com/file").is_err(), "ftp rejected")
+  assert(validate_endpoint_url("https://user:pass@example.com/drive").is_err(), "userinfo rejected")
+}
+
+test "status_messages_have_zero_technical_jargon" {
+  let forbidden = [
+    "appDataFolder",
+    "ETag",
+    "PKCE",
+    "refresh_token",
+    "access_token",
+    "client_secret",
+    "WebDAV",
+    "OAuth",
+    "Bearer",
+    "LWW",
+    "HTTP",
+  ]
+  let msgs = all_user_status_messages()
+  assert(msgs.length() >= 6, "expected >= 6 status messages")
+  for msg in msgs {
+    for term in forbidden {
+      assert(!contains_ascii_ci(msg, term), "status message contained jargon: " + term)
+    }
+  }
+}
+
+fn check_lww_spaces_order(sources : Array[(String, SpacesDoc)]) -> Unit {
+  let merged = merge_spaces_docs(sources)
+  assert(merged.spaces.length() == 3, "expected 3 merged spaces")
+  let parsed = ok_or_fail(parse_spaces_doc(stringify_spaces_doc(merged)), "reparse merged spaces")
+  let mut s1_name = ""
+  let mut s1_boost = ""
+  let mut s1_mobile = false
+  let mut s2_name = ""
+  let mut s3_deleted : Option[Int64] = None
+  for entry in parsed.spaces {
+    if entry.id == "s1" {
+      for f in entry.raw_fields {
+        if f.key == "name" && f.value is json::JsonValue::JStr(v) { s1_name = v }
+        if f.key == "desktop_boost" && f.value is json::JsonValue::JStr(v) { s1_boost = v }
+        if f.key == "mobile_hint" && f.value is json::JsonValue::JBool(v) { s1_mobile = v }
+      }
+    } else if entry.id == "s2" {
+      for f in entry.raw_fields {
+        if f.key == "name" && f.value is json::JsonValue::JStr(v) { s2_name = v }
+      }
+    } else if entry.id == "s3" {
+      s3_deleted = entry.deleted_at_ms
+    }
+  }
+  assert(s1_name == "Work Mobile", "newer timestamp must win")
+  assert(s1_boost == "css-v1", "older unknown field desktop_boost must survive same-ID LWW merge")
+  assert(s1_mobile, "newer unknown field mobile_hint must survive")
+  assert(s2_name == "TieB", "lexicographically larger device_id must win on equal timestamp")
+  assert(s3_deleted == Some(120L), "tombstone must win")
+}
+
+test "lww_merge_preserves_older_unknown_fields_both_orders_and_tombstone_boundary" {
+  let a_json = "{\"updated_at_ms\":200,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"updated_at_ms\":100,\"desktop_boost\":\"css-v1\"},{\"id\":\"s2\",\"name\":\"TieA\",\"updated_at_ms\":150},{\"id\":\"s3\",\"name\":\"Old\",\"updated_at_ms\":100}]}"
+  let b_json = "{\"updated_at_ms\":250,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work Mobile\",\"updated_at_ms\":200,\"mobile_hint\":true},{\"id\":\"s2\",\"name\":\"TieB\",\"updated_at_ms\":150},{\"id\":\"s3\",\"name\":\"Old\",\"updated_at_ms\":100,\"deleted_at_ms\":120}]}"
+  let doc_a = ok_or_fail(parse_spaces_doc(a_json), "parse doc_a")
+  let doc_b = ok_or_fail(parse_spaces_doc(b_json), "parse doc_b")
+  check_lww_spaces_order([("dev-a", doc_a), ("dev-b", doc_b)])
+  check_lww_spaces_order([("dev-b", doc_b), ("dev-a", doc_a)])
+
+  // Tombstone boundary: t=100 live (desktop_boost) -> t=150 tombstone -> t=200 live (mobile_hint)
+  // must NOT resurrect desktop_boost; t=250 tombstone wins.
+  let t100 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":100,\"spaces\":[{\"id\":\"x\",\"name\":\"V1\",\"updated_at_ms\":100,\"desktop_boost\":\"old\"}]}"), "t100")
+  let t150 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":150,\"spaces\":[{\"id\":\"x\",\"updated_at_ms\":150,\"deleted_at_ms\":150}]}"), "t150")
+  let t200 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":200,\"spaces\":[{\"id\":\"x\",\"name\":\"V2\",\"updated_at_ms\":200,\"mobile_hint\":true}]}"), "t200")
+  let t250 = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":250,\"spaces\":[{\"id\":\"x\",\"updated_at_ms\":250,\"deleted_at_ms\":250}]}"), "t250")
+  let recreated = stringify_spaces_doc(merge_spaces_docs([("d3", t200), ("d1", t100), ("d2", t150)]))
+  assert(!recreated.contains("desktop_boost"), "tombstone at t=150 must drop prior desktop_boost")
+  assert(recreated.contains("\"mobile_hint\":true"), "recreated live entry keeps mobile_hint")
+  let deleted_again = merge_spaces_docs([("d4", t250), ("d3", t200), ("d1", t100), ("d2", t150)])
+  assert(deleted_again.spaces[0].deleted_at_ms == Some(250L), "t=250 tombstone wins")
+}
+
+test "ignore_unknown_passthrough_all_v1_schemas_and_four_platforms" {
+  for plat in ["macos", "windows", "ios", "android", "visionos"] {
+    let raw = "{\"schema_version\":1,\"device_id\":\"d1\",\"device_name\":\"Phone\",\"platform\":\"" + plat + "\",\"app_version\":\"0.6.2\",\"updated_at_ms\":1000,\"future_flag\":42}"
+    let meta = ok_or_fail(parse_device_meta(raw), "parse meta")
+    assert(meta.platform == plat, "platform must be preserved verbatim")
+    let roundtrip = stringify_device_meta(meta)
+    assert(roundtrip.contains("\"future_flag\":42"), "meta unknown field must survive")
+  }
+
+  let tabs_raw = "{\"platform\":\"ios\",\"updated_at_ms\":500,\"top_unknown\":\"keep-me\",\"tabs\":[{\"title\":\"Zan\",\"url\":\"https://zan.bz\",\"space_id\":\"sp1\",\"favicon_url\":\"https://zan.bz/ico\",\"updated_at_ms\":500,\"pinned\":true,\"last_active_ms\":490,\"split_ratio\":0.5}]}"
+  let tabs = ok_or_fail(parse_tabs_doc(tabs_raw), "parse tabs")
+  assert(tabs.platform == "ios", "tabs platform")
+  assert(tabs.tabs[0].favicon_url == Some("https://zan.bz/ico"), "favicon_url")
+  let tabs_out = stringify_tabs_doc(tabs)
+  assert(tabs_out.contains("\"top_unknown\":\"keep-me\""), "tabs top-level unknown field")
+  assert(tabs_out.contains("\"split_ratio\":0.5"), "tab item unknown field")
+
+  let sp_raw = "{\"updated_at_ms\":300,\"desktop_top\":1,\"spaces\":[{\"id\":\"sp1\",\"updated_at_ms\":300,\"desktop_split_layout\":{\"pane\":2}}],\"boosts\":[{\"id\":\"b1\",\"updated_at_ms\":300,\"css\":\"body{}\",\"custom_shader\":\"glass\"}]}"
+  let sp_mobile_raw = "{\"updated_at_ms\":400,\"mobile_top\":2,\"pinnedTabs\":[{\"id\":\"pt1\",\"space_id\":\"sp1\",\"url\":\"https://zan.bz\",\"updated_at_ms\":400}]}"
+  let sp_merged = merge_spaces_docs([("dev-mac", ok_or_fail(parse_spaces_doc(sp_raw), "sp")), ("dev-ios", ok_or_fail(parse_spaces_doc(sp_mobile_raw), "sp_m"))])
+  let sp_out = stringify_spaces_doc(sp_merged)
+  assert(sp_out.contains("\"desktop_top\":1"), "older device top-level unknown field must survive")
+  assert(sp_out.contains("\"mobile_top\":2"), "newer device top-level unknown field must survive")
+  assert(sp_out.contains("\"pt1\""), "mobile pinnedTabs item-level LWW add must merge")
+  assert(ascii_lower("书签/Work") == "书签/work", "ascii_lower must preserve non-ASCII UTF-8 bytes")
+
+  let bm_raw = "{\"updated_at_ms\":400,\"bm_meta\":1,\"bookmarks\":[{\"id\":\"bm1\",\"url\":\"https://zan.bz\",\"updated_at_ms\":400,\"folder_color\":\"amber\"}]}"
+  let bm_out = stringify_bookmarks_doc(merge_bookmarks_docs([("dev-win", ok_or_fail(parse_bookmarks_doc(bm_raw), "parse bm"))]))
+  assert(bm_out.contains("\"bm_meta\":1") && bm_out.contains("\"folder_color\":\"amber\""), "bookmarks unknown")
+
+  let ext_raw = "{\"updated_at_ms\":400,\"extensions\":[{\"id\":\"ext1\",\"enabled\":true,\"updated_at_ms\":400,\"pin_order\":3,\"storage\":\"secret-drop\"}]}"
+  let ext_out = stringify_extensions_doc(merge_extensions_docs([("dev-win", ok_or_fail(parse_extensions_doc(ext_raw), "parse ext"))]))
+  assert(ext_out.contains("\"pin_order\":3") && !ext_out.contains("secret-drop"), "ext unknown + secret strip")
+}
+
+test "history_deletes_tombstone_filtering_and_append_only_jsonl" {
+  let v1 = HistoryVisit::{ url: "https://a.example", title: "A1", visited_at_ms: 100L, visit_id: "v1", extra: [] }
+  let v2 = HistoryVisit::{ url: "https://a.example", title: "A2", visited_at_ms: 200L, visit_id: "v2", extra: [] }
+  let v3 = HistoryVisit::{ url: "https://a.example", title: "A3", visited_at_ms: 300L, visit_id: "v3", extra: [] }
+  let v4 = HistoryVisit::{ url: "https://b.example", title: "B1", visited_at_ms: 150L, visit_id: "v4", extra: [] }
+  let deletes = [HistoryDelete::{ url: "https://a.example", deleted_at_ms: 200L, extra: [] }]
+  let kept = filter_history_visits([v1, v2, v3, v4], deletes)
+  assert(kept.length() == 2 && kept[0].visit_id == "v4" && kept[1].visit_id == "v3", "tombstone filter")
+
+  let initial = match ok_or_fail(append_jsonl_visits(Bytes::new(0), [v1]), "initial append") {
+    Some(b) => b
+    None => { assert(false, "expected initial bytes"); Bytes::new(0) }
+  }
+  assert(ok_or_fail(append_jsonl_visits(initial, [v1]), "dup check").is_none(), "duplicate visit must not append")
+  let appended = match ok_or_fail(append_jsonl_visits(initial, [v1, v4]), "append v4") {
+    Some(b) => b
+    None => { assert(false, "expected appended bytes"); Bytes::new(0) }
+  }
+  assert(appended.to_string().starts_with(initial.to_string()), "existing byte prefix must be preserved")
+  let (lns, cur) = parse_jsonl_incremental(appended, 0L)
+  assert(lns.length() == 2 && cur == appended.length().to_int64(), "2 complete lines")
+
+  // Trailing valid record without '\n': same-ID heal appends exactly one '\n' so incremental readers can consume it;
+  // repeating on healed returns Ok(None); appending a new record inserts '\n' and deduplicates.
+  let no_nl = json::stringify(history_visit_to_json(v1)).to_bytes()
+  let healed_v = match ok_or_fail(append_jsonl_visits(no_nl, [v1]), "heal no-nl visit") {
+    Some(b) => b
+    None => { assert(false, "expected healed visit bytes with trailing LF"); Bytes::new(0) }
+  }
+  assert(healed_v.length() == no_nl.length() + 1 && healed_v[healed_v.length() - 1] == b'\n', "heal adds exactly one LF")
+  let (hv_lns, hv_cur) = parse_jsonl_incremental(healed_v, 0L)
+  assert(hv_lns.length() == 1 && hv_cur == healed_v.length().to_int64(), "healed visit yields 1 complete line")
+  assert(ok_or_fail(append_jsonl_visits(healed_v, [v1]), "re-append healed visit").is_none(), "re-appending to healed visit returns Ok(None)")
+  let no_nl_appended = match ok_or_fail(append_jsonl_visits(no_nl, [v1, v4]), "no-nl append") {
+    Some(b) => b
+    None => { assert(false, "expected appended bytes after no-nl tail"); Bytes::new(0) }
+  }
+  let (nl_lns, nl_cur) = parse_jsonl_incremental(no_nl_appended, 0L)
+  assert(nl_lns.length() == 2 && nl_cur == no_nl_appended.length().to_int64(), "no-nl tail + appended visit = 2 complete lines")
+
+  // Same no-LF healing & dedup coverage for deletes.jsonl.
+  let d1 = deletes[0]
+  let d2 = HistoryDelete::{ url: "https://c.example", deleted_at_ms: 250L, extra: [] }
+  let no_nl_d = json::stringify(history_delete_to_json(d1)).to_bytes()
+  let healed_d = match ok_or_fail(append_jsonl_deletes(no_nl_d, [d1]), "heal no-nl delete") {
+    Some(b) => b
+    None => { assert(false, "expected healed delete bytes with trailing LF"); Bytes::new(0) }
+  }
+  assert(healed_d.length() == no_nl_d.length() + 1 && healed_d[healed_d.length() - 1] == b'\n', "heal delete adds exactly one LF")
+  let (hd_lns, hd_cur) = parse_jsonl_incremental(healed_d, 0L)
+  assert(hd_lns.length() == 1 && hd_cur == healed_d.length().to_int64(), "healed delete yields 1 complete line")
+  assert(ok_or_fail(append_jsonl_deletes(healed_d, [d1]), "re-append healed delete").is_none(), "re-appending to healed delete returns Ok(None)")
+  let no_nl_d_appended = match ok_or_fail(append_jsonl_deletes(no_nl_d, [d1, d2]), "no-nl delete append") {
+    Some(b) => b
+    None => { assert(false, "expected appended delete bytes after no-nl tail"); Bytes::new(0) }
+  }
+  let (nld_lns, nld_cur) = parse_jsonl_incremental(no_nl_d_appended, 0L)
+  assert(nld_lns.length() == 2 && nld_cur == no_nl_d_appended.length().to_int64(), "no-nl delete tail + appended = 2 complete lines")
+
+  // Truncated/malformed trailing JSON without '\n' must fail instead of cementing corrupt record.
+  assert(append_jsonl_visits("{\"url\":\"https://a.example\"".to_bytes(), [v4]).is_err(), "truncated visit tail must error")
+  assert(append_jsonl_deletes("{\"url\":\"https://a.example\"".to_bytes(), deletes).is_err(), "truncated delete tail must error")
+}
+
+test "duplicate_gdrive_file_id_resolution_and_inbox_roundtrip" {
+  let e1 = dal::GdrivePathEntry::{ file_id: "id-a", version: Some("1"), size: Some(10L), modified_time: Some("2026-12-27T01:00:00.000Z") }
+  let e2 = dal::GdrivePathEntry::{ file_id: "id-c", version: Some("2"), size: Some(12L), modified_time: Some("2026-12-27T02:00:00.000Z") }
+  let e3 = dal::GdrivePathEntry::{ file_id: "id-b", version: Some("2"), size: Some(12L), modified_time: Some("2026-12-27T02:00:00.000Z") }
+  match resolve_duplicate_gdrive_entries([e1, e2, e3]) {
+    Some((winner, obsolete)) => assert(winner.file_id == "id-c" && obsolete.length() == 2, "dup winner")
+    None => assert(false, "expected winner")
+  }
+  let inbox = InboxDoc::{
+    updated_at_ms: 999L,
+    synced_scopes: ["tabs", "spaces"],
+    other_devices: [],
+    history_visits: [],
+    history_deletes: [],
+    spaces: empty_spaces_doc(),
+    bookmarks: empty_bookmarks_doc(),
+    extensions: empty_extensions_doc(),
+  }
+  let rt = ok_or_fail(parse_inbox_doc(json::stringify(inbox_doc_to_json(inbox))), "parse inbox")
+  assert(rt.synced_scopes.length() == 2 && rt.synced_scopes[0] == "tabs", "synced_scopes roundtrip")
+
+  // Strict parse_inbox_doc rejections (top-level & nested required fields)
+  let ok_sp = "{\"updated_at_ms\":0,\"spaces\":[],\"favorites\":[],\"folders\":[],\"pinnedTabs\":[],\"archivedTabs\":[],\"boosts\":[]}"
+  let ok_bm = "{\"updated_at_ms\":0,\"bookmarks\":[]}"
+  let ok_ex = "{\"updated_at_ms\":0,\"extensions\":[]}"
+  assert(parse_inbox_doc("{}").is_err(), "empty object must fail parse_inbox_doc")
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":null,\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "null history_visits must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "missing spaces must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[123],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "non-string synced_scopes element must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[{}],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "empty history_visit object must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[{}],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "empty history_delete object must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[{\"device_id\":\"d\",\"device_name\":\"n\",\"platform\":\"macos\",\"updated_at_ms\":1,\"tabs\":false}],\"history_visits\":[],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "other_devices[0].tabs:false must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"spaces\":" + ok_sp + ",\"bookmarks\":{\"updated_at_ms\":0,\"bookmarks\":null},\"extensions\":" + ok_ex + "}").is_err(),
+    "bookmarks.bookmarks:null must fail",
+  )
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"spaces\":{\"updated_at_ms\":1},\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "spaces missing inner arrays must fail",
+  )
+
+  // Profile ID validation (lowercase-only, no leading/trailing dot or Windows reserved names)
+  assert(ok_or_fail(validate_profile_id("default"), "default") == "default", "valid default")
+  assert(ok_or_fail(validate_profile_id("work_1-a.b"), "work") == "work_1-a.b", "valid profile")
+  assert(validate_profile_id("").is_err() && validate_profile_id(".").is_err() && validate_profile_id("..").is_err(), "reject empty/dot")
+  assert(validate_profile_id("Work").is_err() && validate_profile_id(".hidden").is_err() && validate_profile_id("trail.").is_err() && validate_profile_id("a..b").is_err(), "reject uppercase/dots")
+  assert(validate_profile_id("con").is_err() && validate_profile_id("nul.txt").is_err() && validate_profile_id("com1").is_err() && validate_profile_id("lpt9.bak").is_err(), "reject win reserved")
+  assert(validate_profile_id("../etc").is_err() && validate_profile_id("a/b").is_err() && validate_profile_id("a\\b").is_err(), "reject slash")
+  assert(validate_profile_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err(), "reject >64 chars")
+  let st = SyncStateDoc::{ ..empty_sync_state_doc("dev-1"), account_email: Some("lin@example.com") }
+  let st_rt = ok_or_fail(parse_sync_state_doc(json::stringify(sync_state_doc_to_json(st))), "state rt")
+  assert(st_rt.account_email == Some("lin@example.com"), "account_email roundtrip")
+  let st_none_s = json::stringify(sync_state_doc_to_json(empty_sync_state_doc("dev-1")))
+  assert(!st_none_s.contains("account_email"), "None account_email omitted")
+  assert(check_jsonl_size_limit(64, 64).is_ok() && check_jsonl_size_limit(65, 64).is_err(), "jsonl size limit")
+}
+
+test "secret_redaction_and_json_guard" {
+  let clean = status_to_json(default_sync_status("dev-1"))
+  assert(!json_contains_secret_keys(clean), "status.json must not contain secrets")
+  let leaky = ok_or_fail(json::parse("{\"access_token\":\"secret-123\"}"), "parse leaky")
+  assert(json_contains_secret_keys(leaky), "must detect access_token")
+}
+
+test "strict_history_jsonl_incremental_and_outbox_validation" {
+  // Complete LF multi-line + CRLF + blank lines + unknown field passthrough
+  let l1 = "{\"url\":\"https://a.example\",\"title\":\"A\",\"visited_at_ms\":100,\"visit_id\":\"v1\",\"mobile_tag\":\"ios\"}\n"
+  let l2 = "\r\n   \n{\"url\":\"https://b.example\",\"visited_at_ms\":200,\"visit_id\":\"v2\"}\r\n"
+  let no_lf_tail = "{\"url\":\"https://c.example\",\"title\":\"C\",\"visited_at_ms\":300,\"visit_id\":\"v3\"}"
+  let chunk = (l1 + l2 + no_lf_tail).to_bytes()
+  let (visits, cur) = ok_or_fail(parse_strict_jsonl_visits_incremental(chunk, 10L), "strict visits inc")
+  let expected_cur = 10L + (l1 + l2).to_bytes().length().to_int64()
+  assert(visits.length() == 2 && cur == expected_cur, "LF-only cursor must stop before non-LF trailing line")
+  assert(visits[0].visit_id == "v1" && visits[0].extra.length() == 1 && visits[1].visit_id == "v2", "values + extra")
+
+  // Truncated non-LF tail does not advance cursor beyond previous LF
+  let trunc_chunk = (l1 + "{\"url\":\"https://cut").to_bytes()
+  let (v_trunc, cur_trunc) = ok_or_fail(parse_strict_jsonl_visits_incremental(trunc_chunk, 0L), "trunc tail")
+  assert(v_trunc.length() == 1 && cur_trunc == l1.to_bytes().length().to_int64(), "cursor stops at last LF")
+
+  // Strict visit rejections (missing/empty url, missing visit_id, missing/wrong visited_at_ms, wrong title type, bad JSON)
+  assert(parse_strict_jsonl_visits_incremental("{\"visit_id\":\"v1\",\"visited_at_ms\":100}\n".to_bytes(), 0L).is_err(), "missing url")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"\",\"visit_id\":\"v1\",\"visited_at_ms\":100}\n".to_bytes(), 0L).is_err(), "empty url")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visited_at_ms\":100}\n".to_bytes(), 0L).is_err(), "missing visit_id")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visit_id\":\"v1\"}\n".to_bytes(), 0L).is_err(), "missing visited_at_ms")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visit_id\":\"v1\",\"visited_at_ms\":\"100\"}\n".to_bytes(), 0L).is_err(), "string visited_at_ms")
+  assert(parse_strict_jsonl_visits_incremental("{\"url\":\"https://a.example\",\"visit_id\":\"v1\",\"visited_at_ms\":100,\"title\":123}\n".to_bytes(), 0L).is_err(), "non-string title")
+  assert(parse_strict_jsonl_visits_incremental("{not json}\n".to_bytes(), 0L).is_err(), "bad JSON visit")
+
+  // Strict deletes incremental + rejections
+  let d1 = "{\"url\":\"https://a.example\",\"deleted_at_ms\":500}\r\n\n"
+  let d_tail = "{\"url\":\"https://b.example\",\"deleted_at_ms\":600}"
+  let (dels, dcur) = ok_or_fail(parse_strict_jsonl_deletes_incremental((d1 + d_tail).to_bytes(), 5L), "strict dels inc")
+  assert(dels.length() == 1 && dcur == 5L + d1.to_bytes().length().to_int64(), "deletes LF-only cursor")
+  assert(parse_strict_jsonl_deletes_incremental("{}\n".to_bytes(), 0L).is_err(), "empty delete obj")
+  assert(parse_strict_jsonl_deletes_incremental("{\"url\":\"https://a.example\",\"deleted_at_ms\":null}\n".to_bytes(), 0L).is_err(), "null deleted_at_ms")
+  assert(parse_strict_jsonl_deletes_incremental("{broken\n".to_bytes(), 0L).is_err(), "bad JSON delete")
+
+  // Shared validate_outbox_history_raw
+  assert(validate_outbox_history_raw("{\"history_visits\":[{\"url\":\"https://a.example\",\"title\":\"A\",\"visited_at_ms\":1,\"visit_id\":\"v1\"}],\"history_deletes\":[{\"url\":\"https://a.example\",\"deleted_at_ms\":2}]}").is_ok(), "valid outbox")
+  assert(validate_outbox_history_raw("{\"history_deletes\":[{}]}").is_err(), "bad outbox delete")
+  assert(validate_outbox_history_raw("{\"history_visits\":[{\"url\":\"https://a.example\",\"title\":123,\"visited_at_ms\":1,\"visit_id\":\"v1\"}]}").is_err(), "bad outbox title")
+}
+
+test "strict_schema_rejects_mistyped_known_fields_while_preserving_absent_and_null_options" {
+  // parse_spaces_doc
+  assert(parse_spaces_doc("{\"pinnedTabs\":{}}").is_err(), "spaces pinnedTabs object must fail")
+  assert(parse_spaces_doc("{\"spaces\":null}").is_err(), "spaces null must fail")
+  assert(parse_spaces_doc("{\"favorites\":\"bad\"}").is_err(), "spaces favorites string must fail")
+  assert(parse_spaces_doc("{\"updated_at_ms\":\"123\"}").is_err(), "spaces updated_at_ms string must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":\"100\"}]}").is_err(), "lww updated_at_ms string must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":100,\"deleted_at_ms\":true}]}").is_err(), "lww deleted_at_ms bool must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":100,\"deleted_at_ms\":\"120\"}]}").is_err(), "lww deleted_at_ms string must fail")
+  let sp_min = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":5,\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":5,\"deleted_at_ms\":null,\"custom\":\"ok\"}],\"top_x\":9}"), "spaces absent + null deleted_at_ms")
+  assert(sp_min.pinned_tabs.is_empty() && sp_min.favorites.is_empty() && sp_min.folders.is_empty(), "absent optional collections stay empty")
+  assert(sp_min.spaces.length() == 1 && sp_min.spaces[0].deleted_at_ms.is_none(), "deleted_at_ms null yields None")
+  assert(stringify_spaces_doc(sp_min).contains("\"top_x\":9") && stringify_spaces_doc(sp_min).contains("\"custom\":\"ok\""), "unknown fields still pass through")
+
+  // parse_tabs_doc
+  assert(parse_tabs_doc("{\"tabs\":{}}").is_err(), "tabs object must fail")
+  assert(parse_tabs_doc("{\"platform\":1}").is_err(), "tabs platform int must fail")
+  assert(parse_tabs_doc("{\"updated_at_ms\":\"1\"}").is_err(), "tabs updated_at_ms string must fail")
+  assert(parse_tabs_doc("{\"tabs\":[{\"title\":2,\"url\":\"https://zan.bz\"}]}").is_err(), "tab title int must fail")
+  assert(parse_tabs_doc("{\"tabs\":[{\"title\":\"T\",\"url\":\"https://zan.bz\",\"pinned\":\"yes\"}]}").is_err(), "tab pinned string must fail")
+  assert(parse_tabs_doc("{\"tabs\":[{\"title\":\"T\",\"url\":\"https://zan.bz\",\"last_active_ms\":\"9\"}]}").is_err(), "tab last_active_ms string must fail")
+  let tb_null = ok_or_fail(parse_tabs_doc("{\"tabs\":[{\"title\":\"T\",\"url\":\"https://zan.bz\",\"space_id\":null,\"favicon_url\":null,\"pinned\":null,\"last_active_ms\":null}]}"), "tab nullable fields")
+  assert(tb_null.tabs.length() == 1, "tab parsed")
+  assert(tb_null.tabs[0].space_id.is_none() && tb_null.tabs[0].favicon_url.is_none() && tb_null.tabs[0].pinned.is_none() && tb_null.tabs[0].last_active_ms.is_none(), "nullable tab fields yield None")
+
+  // parse_device_meta
+  assert(parse_device_meta("{\"schema_version\":\"1\"}").is_err(), "meta schema_version string must fail")
+  assert(parse_device_meta("{\"device_id\":123}").is_err(), "meta device_id int must fail")
+  assert(parse_device_meta("{\"updated_at_ms\":true}").is_err(), "meta updated_at_ms bool must fail")
+
+  // parse_bookmarks_doc / parse_extensions_doc
+  assert(parse_bookmarks_doc("{\"bookmarks\":{}}").is_err(), "bookmarks object must fail")
+  assert(parse_extensions_doc("{\"extensions\":\"x\"}").is_err(), "extensions string must fail")
+  assert(parse_bookmarks_doc("{\"updated_at_ms\":null}").is_err(), "bookmarks updated_at_ms null must fail")
+  assert(parse_extensions_doc("{\"updated_at_ms\":null}").is_err(), "extensions updated_at_ms null must fail")
+
+  // parse_sync_state_doc
+  assert(parse_sync_state_doc("{\"file_ids\":[]}").is_err(), "state file_ids array must fail")
+  assert(parse_sync_state_doc("{\"file_ids\":{\"a\":1}}").is_err(), "state file_ids int value must fail")
+  assert(parse_sync_state_doc("{\"history_cursors\":{\"a\":\"1\"}}").is_err(), "state history_cursors string value must fail")
+  assert(parse_sync_state_doc("{\"last_sync_ms\":\"0\"}").is_err(), "state last_sync_ms string must fail")
+
+  // parse_outbox_doc / parse_other_device_tabs_value
+  assert(parse_outbox_doc("{\"history_visits\":{}}").is_err(), "outbox history_visits object must fail")
+  let bad_other = ok_or_fail(json::parse("{\"tabs\":false}"), "parse bad other_device")
+  assert(parse_other_device_tabs_value(bad_other).is_err(), "other_device tabs bool must fail")
+
+  // parse_status / parse_stored_tokens / parse_oauth_token_response
+  assert(parse_status("{\"pending_changes\":\"true\"}").is_err(), "status pending_changes string must fail")
+  assert(parse_status("{\"next_retry_ms\":\"5\"}").is_err(), "status next_retry_ms string must fail")
+  assert(parse_stored_tokens("{\"access_token\":\"a\",\"expires_at_ms\":\"10\"}").is_err(), "stored tokens expires_at_ms string must fail")
+  assert(parse_oauth_token_response("{\"access_token\":\"a\",\"expires_in\":\"3600\"}", 1000L).is_err(), "oauth expires_in string must fail")
+  let tok_null_rt = ok_or_fail(parse_oauth_token_response("{\"access_token\":\"a\",\"refresh_token\":null}", 1000L, existing_refresh_token="keep-rt"), "oauth null refresh_token")
+  assert(tok_null_rt.refresh_token == "keep-rt", "null refresh_token falls back to existing_refresh_token")
+
+  // parse_history_visit / parse_history_delete
+  assert(parse_history_visit("{\"visited_at_ms\":\"10\"}").is_err(), "visit visited_at_ms string must fail")
+  assert(parse_history_delete("{\"deleted_at_ms\":false}").is_err(), "delete deleted_at_ms bool must fail")
+  assert(parse_history_visit("{\"url\":1}").is_err(), "visit url int must fail")
+  assert(parse_history_delete("{\"url\":1}").is_err(), "delete url int must fail")
+
+  // P1 #1: LWW collection known business field type checks (outbox / inbox / standalone)
+  assert(parse_outbox_doc("{\"spaces\":{\"pinnedTabs\":[{\"id\":\"p\",\"space_id\":\"s\",\"updated_at_ms\":10,\"url\":7}]}}").is_err(), "outbox pinnedTabs url int must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":10,\"theme\":123}]}").is_err(), "spaces theme int must fail")
+  assert(parse_spaces_doc("{\"favorites\":[{\"id\":\"f1\",\"updated_at_ms\":10,\"url\":7}]}").is_err(), "favorites url int must fail")
+  assert(parse_spaces_doc("{\"folders\":[{\"id\":\"fl1\",\"updated_at_ms\":10,\"collapsed\":\"true\"}]}").is_err(), "folders collapsed string must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://zan.bz\",\"space_id\":\"sp1\",\"updated_at_ms\":10,\"order\":\"1\"}]}").is_err(), "pinnedTabs order string must fail")
+  assert(parse_spaces_doc("{\"archivedTabs\":[{\"id\":\"a1\",\"updated_at_ms\":10,\"archived_at_ms\":\"99\"}]}").is_err(), "archivedTabs archived_at_ms string must fail")
+  assert(parse_spaces_doc("{\"boosts\":[{\"id\":\"b1\",\"updated_at_ms\":10,\"enabled\":1}]}").is_err(), "boosts enabled int must fail")
+  assert(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bm1\",\"updated_at_ms\":10,\"url\":7}]}").is_err(), "bookmarks url int must fail")
+  assert(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bm1\",\"updated_at_ms\":10,\"order\":\"1\"}]}").is_err(), "bookmarks order string must fail")
+  assert(parse_extensions_doc("{\"extensions\":[{\"id\":\"e1\",\"updated_at_ms\":10,\"enabled\":1}]}").is_err(), "extensions enabled int must fail")
+  let ok_bm = "{\"updated_at_ms\":0,\"bookmarks\":[]}"
+  let ok_ex = "{\"updated_at_ms\":0,\"extensions\":[]}"
+  assert(
+    parse_inbox_doc("{\"updated_at_ms\":1,\"synced_scopes\":[],\"other_devices\":[],\"history_visits\":[],\"history_deletes\":[],\"spaces\":{\"updated_at_ms\":1,\"spaces\":[],\"favorites\":[],\"folders\":[{\"id\":\"fl1\",\"updated_at_ms\":10,\"collapsed\":\"true\"}],\"pinnedTabs\":[],\"archivedTabs\":[],\"boosts\":[]},\"bookmarks\":" + ok_bm + ",\"extensions\":" + ok_ex + "}").is_err(),
+    "inbox folders collapsed string must fail",
+  )
+  let sp_ok = ok_or_fail(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\",\"theme\":{\"mode\":\"dark\"},\"icon\":null,\"order\":null,\"updated_at_ms\":10,\"extra_k\":true}],\"pinnedTabs\":[{\"id\":\"p1\",\"title\":\"T\",\"url\":\"https://zan.bz\",\"space_id\":\"sp1\",\"folder_id\":null,\"favicon_url\":null,\"order\":1,\"updated_at_ms\":10}]}"), "valid lww known fields + nulls + extra")
+  assert(sp_ok.spaces.length() == 1 && sp_ok.pinned_tabs.length() == 1, "valid lww doc parsed")
+  let pin_tomb = ok_or_fail(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p-del\",\"url\":null,\"space_id\":null,\"updated_at_ms\":10,\"deleted_at_ms\":20}]}"), "pinnedTabs tombstone null url/space_id")
+  let pin_tomb_rt = ok_or_fail(parse_spaces_doc(stringify_spaces_doc(pin_tomb)), "pinnedTabs tombstone roundtrip")
+  assert(pin_tomb_rt.pinned_tabs.length() == 1 && pin_tomb_rt.pinned_tabs[0].deleted_at_ms == Some(20L), "pinnedTabs tombstone roundtrips")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p-del\",\"url\":7,\"updated_at_ms\":10,\"deleted_at_ms\":20}]}").is_err(), "pinnedTabs tombstone url int must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p-del\",\"space_id\":7,\"updated_at_ms\":10,\"deleted_at_ms\":20}]}").is_err(), "pinnedTabs tombstone space_id int must fail")
+  // LWW deleted_at_ms must be absent/null (live) or positive integer > 0 (tombstone); 0 and negative fail closed.
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-zero\",\"updated_at_ms\":10,\"deleted_at_ms\":0}]}").is_err(), "deleted_at_ms == 0 must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-neg\",\"updated_at_ms\":10,\"deleted_at_ms\":-1}]}").is_err(), "deleted_at_ms == -1 must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-str\",\"updated_at_ms\":10,\"deleted_at_ms\":\"1\"}]}").is_err(), "deleted_at_ms string must fail")
+  let del_live = ok_or_fail(parse_spaces_doc("{\"spaces\":[{\"id\":\"s-null\",\"updated_at_ms\":10,\"deleted_at_ms\":null},{\"id\":\"s-abs\",\"updated_at_ms\":10},{\"id\":\"s-one\",\"updated_at_ms\":10,\"deleted_at_ms\":1}]}"), "deleted_at_ms null/absent live + 1 tombstone")
+  assert(del_live.spaces.length() == 3 && del_live.spaces[0].deleted_at_ms.is_none() && del_live.spaces[1].deleted_at_ms.is_none() && del_live.spaces[2].deleted_at_ms == Some(1L), "deleted_at_ms live/tombstone semantics")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://zan.bz\",\"space_id\":null,\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs space_id null must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://zan.bz\",\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs missing space_id must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://zan.bz\",\"space_id\":\"   \",\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs blank space_id must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":null,\"space_id\":\"sp1\",\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs url null must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"space_id\":\"sp1\",\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs missing url must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\" \\t \",\"space_id\":\"sp1\",\"updated_at_ms\":10}]}").is_err(), "live pinnedTabs blank url must fail")
+  let bm_folder = ok_or_fail(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bmf\",\"title\":\"Folder\",\"url\":null,\"parent_id\":null,\"order\":0,\"updated_at_ms\":10}]}"), "bookmark folder null url")
+  assert(bm_folder.bookmarks.length() == 1, "bookmark folder parsed")
+
+  // P1 #2: inbox_doc_to_json filters colliding other_devices extra keys
+  let colliding_tabs = ok_or_fail(parse_tabs_doc("{\"platform\":\"macos\",\"updated_at_ms\":100,\"tabs\":[],\"device_id\":7,\"device_name\":9,\"future_x\":\"keep\"}"), "parse tabs with colliding extras")
+  let inbox_with_colliding = InboxDoc::{
+    updated_at_ms: 100L,
+    synced_scopes: ["tabs"],
+    other_devices: [OtherDeviceTabs::{
+      device_id: "dev-real",
+      device_name: "Mac",
+      platform: colliding_tabs.platform,
+      updated_at_ms: colliding_tabs.updated_at_ms,
+      tabs: colliding_tabs.tabs,
+      extra: colliding_tabs.extra,
+    }],
+    history_visits: [],
+    history_deletes: [],
+    spaces: empty_spaces_doc(),
+    bookmarks: empty_bookmarks_doc(),
+    extensions: empty_extensions_doc(),
+  }
+  let inbox_wire = json::stringify(inbox_doc_to_json(inbox_with_colliding))
+  let inbox_rt = ok_or_fail(parse_inbox_doc(inbox_wire), "reparse inbox after filtering colliding extras")
+  assert(inbox_rt.other_devices.length() == 1 && inbox_rt.other_devices[0].device_id == "dev-real" && inbox_rt.other_devices[0].device_name == "Mac", "real device_id and device_name preserved")
+  assert(inbox_wire.contains("\"future_x\":\"keep\""), "non-colliding unknown field preserved")
+
+  // P2 #1: duplicate known keys rejected in both orders (and duplicate map keys)
+  assert(parse_spaces_doc("{\"pinnedTabs\":{},\"pinnedTabs\":[]}").is_err(), "duplicate pinnedTabs bad-then-good must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[],\"pinnedTabs\":{}}").is_err(), "duplicate pinnedTabs good-then-bad must fail")
+  assert(parse_spaces_doc("{\"pinnedTabs\":[],\"pinnedTabs\":[]}").is_err(), "duplicate pinnedTabs good-then-good must fail")
+  assert(parse_sync_state_doc("{\"file_ids\":{\"a\":\"1\",\"a\":\"2\"}}").is_err(), "duplicate map key in file_ids must fail")
+  assert(parse_sync_state_doc("{\"history_cursors\":{\"a\":1,\"a\":2}}").is_err(), "duplicate map key in history_cursors must fail")
+
+  // P2 #2: parse_outbox_doc accepts explicit null for optional object fields
+  let ob_null = ok_or_fail(parse_outbox_doc("{\"meta\":null,\"tabs\":null,\"spaces\":null,\"bookmarks\":{\"bookmarks\":[]},\"extensions\":null}"), "outbox explicit null objects")
+  assert(ob_null.meta.is_none() && ob_null.tabs.is_none() && ob_null.spaces.is_none() && ob_null.extensions.is_none(), "null optional objects yield None")
+  assert(ob_null.bookmarks.is_some(), "present bookmarks object parsed")
+  assert(parse_outbox_doc("{\"history_visits\":null}").is_err(), "outbox null history_visits still fails")
+
+  // P2 #3: append_jsonl_visits / append_jsonl_deletes reject corrupt/mistyped complete LF lines
+  let v_ok = HistoryVisit::{ url: "https://ok.example", title: "OK", visited_at_ms: 10L, visit_id: "v-ok", extra: [] }
+  let d_ok = HistoryDelete::{ url: "https://ok.example", deleted_at_ms: 10L, extra: [] }
+  assert(append_jsonl_deletes("{\"url\":\"https://a\",\"deleted_at_ms\":true}\n".to_bytes(), [d_ok]).is_err(), "mistyped LF delete line must error")
+  assert(append_jsonl_visits("{\"url\":\"https://a\",\"visited_at_ms\":10}\n".to_bytes(), [v_ok]).is_err(), "missing visit_id LF visit line must error")
+  assert(append_jsonl_visits("{\"url\":\"https://a\",\"visit_id\":\"v1\",\"visited_at_ms\":\"10\"}\n".to_bytes(), [v_ok]).is_err(), "mistyped LF visit line must error")
+}
+
+test "consecutive_failures_status_and_state_codec_and_cap" {
+  let def_st = default_sync_status("dev-1")
+  assert(def_st.consecutive_failures == 0, "default status consecutive_failures == 0")
+  let def_doc = empty_sync_state_doc("dev-1")
+  assert(def_doc.consecutive_failures == 0, "default state consecutive_failures == 0")
+
+  // Backwards-compatible default 0 when field is absent
+  let st_missing = ok_or_fail(parse_status("{\"state\":\"synced\",\"message\":\"Synced\"}"), "status missing consecutive_failures")
+  assert(st_missing.consecutive_failures == 0, "absent status consecutive_failures defaults to 0")
+  let doc_missing = ok_or_fail(parse_sync_state_doc("{\"device_id\":\"dev-1\"}"), "state missing consecutive_failures")
+  assert(doc_missing.consecutive_failures == 0, "absent state consecutive_failures defaults to 0")
+
+  // Round-trip non-zero values
+  let st_two = SyncStatus::{ ..def_st, state: SyncState::Error, message: status_message_error(), consecutive_failures: 2 }
+  let st_two_json = stringify_status(st_two)
+  assert(st_two_json.contains("\"consecutive_failures\":2"), "status json includes consecutive_failures")
+  let st_two_rt = ok_or_fail(parse_status(st_two_json), "status roundtrip 2")
+  assert(st_two_rt.consecutive_failures == 2, "status roundtrip preserves 2")
+
+  let st_reauth = SyncStatus::{ ..def_st, state: SyncState::PausedReauth, message: status_message_paused_reauth(), consecutive_failures: 2 }
+  let st_reauth_rt = ok_or_fail(parse_status(stringify_status(st_reauth)), "paused_reauth roundtrip")
+  assert(st_reauth_rt.state == SyncState::PausedReauth && st_reauth_rt.consecutive_failures == 2, "paused_reauth preserves state and count")
+
+  let doc_two = SyncStateDoc::{ ..def_doc, consecutive_failures: 2 }
+  let doc_two_json = json::stringify(sync_state_doc_to_json(doc_two))
+  assert(doc_two_json.contains("\"consecutive_failures\":2"), "state json includes consecutive_failures")
+  let doc_two_rt = ok_or_fail(parse_sync_state_doc(doc_two_json), "state roundtrip 2")
+  assert(doc_two_rt.consecutive_failures == 2, "state roundtrip preserves 2")
+
+  // Strict rejection of negative, mistyped, or null consecutive_failures
+  assert(parse_status("{\"consecutive_failures\":-1}").is_err(), "status negative consecutive_failures must fail")
+  assert(parse_status("{\"consecutive_failures\":\"2\"}").is_err(), "status string consecutive_failures must fail")
+  assert(parse_status("{\"consecutive_failures\":null}").is_err(), "status null consecutive_failures must fail")
+  assert(parse_status("{\"consecutive_failures\":true}").is_err(), "status bool consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":-1}").is_err(), "state negative consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":\"2\"}").is_err(), "state string consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":null}").is_err(), "state null consecutive_failures must fail")
+  assert(parse_sync_state_doc("{\"consecutive_failures\":false}").is_err(), "state bool consecutive_failures must fail")
+
+  // Increment helper and cap
+  assert(next_consecutive_failures(0) == 1, "0 -> 1")
+  assert(next_consecutive_failures(1) == 2, "1 -> 2")
+  assert(next_consecutive_failures(-5) == 1, "negative -> 1")
+  assert(next_consecutive_failures(MAX_CONSECUTIVE_FAILURES) == MAX_CONSECUTIVE_FAILURES, "capped at MAX_CONSECUTIVE_FAILURES")
+  assert(next_consecutive_failures(MAX_CONSECUTIVE_FAILURES - 1) == MAX_CONSECUTIVE_FAILURES, "reaches cap cleanly")
+
+  // last_error_offline default, backwards-compatible absence, round-trip, and strict type check
+  assert(!def_st.last_error_offline, "default status last_error_offline == false")
+  assert(!st_missing.last_error_offline, "absent status last_error_offline defaults to false")
+  let st_off = SyncStatus::{ ..def_st, state: SyncState::Error, message: status_message_error(), last_error_offline: true }
+  let st_off_json = stringify_status(st_off)
+  assert(st_off_json.contains("\"last_error_offline\":true"), "status json includes last_error_offline:true")
+  let st_off_rt = ok_or_fail(parse_status(st_off_json), "status roundtrip last_error_offline=true")
+  assert(st_off_rt.last_error_offline, "status roundtrip preserves last_error_offline=true")
+  assert(parse_status("{\"last_error_offline\":\"true\"}").is_err(), "status string last_error_offline must fail")
+  assert(parse_status("{\"last_error_offline\":null}").is_err(), "status null last_error_offline must fail")
+  assert(parse_status("{\"last_error_offline\":1}").is_err(), "status int last_error_offline must fail")
+}
+
+test "parse_lww_entry_rejects_blank_id_and_handles_updated_at_ms" {
+  // Reject whitespace-only ids across all LWW collections
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"   \",\"updated_at_ms\":10}]}").is_err(), "whitespace-only id must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"\\t\\n\",\"updated_at_ms\":10}]}").is_err(), "tab/newline-only id must fail")
+  assert(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\" \",\"updated_at_ms\":10}]}").is_err(), "bookmark blank id must fail")
+  assert(parse_extensions_doc("{\"extensions\":[{\"id\":\"\\t\",\"updated_at_ms\":10}]}").is_err(), "extension blank id must fail")
+
+  // Legacy entries missing updated_at_ms default to 0L for upgrade self-healing
+  let sp_legacy = ok_or_fail(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"name\":\"Legacy\"}]}"), "legacy space missing updated_at_ms")
+  assert(sp_legacy.spaces.length() == 1 && sp_legacy.spaces[0].updated_at_ms == 0L, "missing space updated_at_ms defaults to 0L")
+  let bm_legacy = ok_or_fail(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bm1\",\"url\":\"https://zan.bz\"}]}"), "legacy bookmark missing updated_at_ms")
+  assert(bm_legacy.bookmarks.length() == 1 && bm_legacy.bookmarks[0].updated_at_ms == 0L, "missing bookmark updated_at_ms defaults to 0L")
+  let ex_legacy = ok_or_fail(parse_extensions_doc("{\"extensions\":[{\"id\":\"ext1\",\"enabled\":true}]}"), "legacy extension missing updated_at_ms")
+  assert(ex_legacy.extensions.length() == 1 && ex_legacy.extensions[0].updated_at_ms == 0L, "missing extension updated_at_ms defaults to 0L")
+
+  // Explicit null or mistyped updated_at_ms still rejected
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":null}]}").is_err(), "null updated_at_ms must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":\"10\"}]}").is_err(), "string updated_at_ms must fail")
+  assert(parse_spaces_doc("{\"spaces\":[{\"id\":\"s1\",\"updated_at_ms\":true}]}").is_err(), "bool updated_at_ms must fail")
+  assert(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bm1\",\"updated_at_ms\":null}]}").is_err(), "bookmark null updated_at_ms must fail")
+  assert(parse_extensions_doc("{\"extensions\":[{\"id\":\"ext1\",\"updated_at_ms\":false}]}").is_err(), "extension bool updated_at_ms must fail")
+}

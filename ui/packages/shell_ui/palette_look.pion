@@ -1,0 +1,469 @@
+///| The one command palette look (Arc's Cmd+T bar), shared by the address palette (Cmd+L / Cmd+T,
+///| `shell_frame.pion`) and the Command Bar (Cmd+K, `command_search_panel.pion`):
+///| - a large frameless field (`TX_TITLE3`, "Search or Enter URL…") with the search glyph leading and an info
+///|   button at the trailing edge that shows the keyboard hints;
+///| - no section captions: rows arrive ranked, one list;
+///| - single-line 48pt rows: the site's own icon (`shell_favicon_tile`) or a monochrome command glyph, the title,
+///|   and a trailing action ("Switch to Tab" + an arrow pill) in tertiary ink;
+///| - exactly one highlighted row, the selected one, filled with the active Space's color (deepened until white
+///|   text reads on it) with white text and a white arrow pill. The pointer moves the selection (no second hover
+///|   wash), so what is lit is what Enter runs.
+
+import "headless"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+///| The palette's quiet ink (trailing actions, a site's host, shortcuts): the surface ink at 66%, which reads as
+///| Arc's quiet trailing text and still reaches 4.5:1 on the palette's solid card in both appearances (the ink
+///| itself flips with the appearance, so one alpha serves both).
+pub fn shell_palette_ink_quiet_for(dark : Bool) -> Int64 {
+  lg::alpha(lg::surface_for(dark).ink, 0.66)
+}
+
+///| The one palette placeholder (Arc's Cmd+T and Cmd+K bars read the same).
+pub let PALETTE_PLACEHOLDER : String = "Search or Enter URL…"
+
+///| Whether a palette is the address popover (`shell_palette_panel(halo=true)` provides it on its card): its field
+///| then runs straight into its rows with no hairline between, as Arc's.
+let palette_in_popover : ui::Context[Bool] = ui::Context::new(fn() { false })
+
+///| Row height of the palette: Zen's `--urlbarview-row-min-height` (45px), 4pt apart (its rows' 2px borders).
+pub let PALETTE_ROW_H : Double = 45.0
+
+///| Selected-row fill: the active Space's theme color, deepened toward black until white text on it reaches 4.5:1
+///| (Arc fills the selected row with the Space theme color). Private windows use an elevated neutral obsidian fill.
+pub fn shell_palette_selected(model : ShellModel) -> Int64 {
+  if shell_private_on() {
+    return 0x3C3E43FFL
+  }
+  shell_palette_fill_for(shell_space_accent(model), dark=model.dark())
+}
+
+///| The selected-row fill for an accent (see `shell_palette_selected`): preserves the Space's actual theme hue
+///| (never overriding neutral/warm Space colors with hardcoded blue), mixed over the dark card in dark mode and
+///| deepened toward black until white text reaches 4.5:1.
+pub fn shell_palette_fill_for(accent : Int64, dark~ : Bool) -> Int64 {
+  let raw = (accent & 0xFFFFFF00L) | 0xFFL
+  let base = if dark {
+    let mixed = shell_mix(0x1E1E1EFFL, raw, 0.52)
+    if ui::contrast_ratio(mixed, 0x1E1E1EFFL) < 1.35 {
+      shell_mix(mixed, 0xFFFFFFFFL, 0.16)
+    } else {
+      mixed
+    }
+  } else {
+    raw
+  }
+  let mut c = base
+  let mut i = 0
+  while i < 16 && ui::contrast_ratio(c, 0xFFFFFFFFL) < 4.5 {
+    i += 1
+    c = shell_mix(base, 0x000000FFL, 0.055 * i.to_double())
+  }
+  c
+}
+
+///| The palette's field row: leading site icon (when editing a URL) or search glyph aligned on the exact
+///| 24pt rail of the suggestion rows below, a clean single-line field, and the floating circular info button.
+///| `info_open` / `on_info` drive the keyboard-hints footer; the field keeps the focus when it is pressed.
+///| `compact`: the address popover's row (ADDRESS_POPOVER_FIELD_H, its words a size down), laid over the sidebar's
+///| capsule, its icon on the popover's own rail (ADDRESS_POPOVER_RAIL), its info button Arc's 24pt circle (as round as
+///| the popover's 12pt corner, which it stands in).
+///| Input text weight for the palette field row: Semibold (600) in the floating New Tab / Command Bar
+///| to match Arc's 17pt command bar; Regular (400) in the compact sidebar address popover.
+pub fn shell_palette_field_weight(compact : Bool) -> Int {
+  if compact { 400 } else { 600 }
+}
+
+pub fn shell_palette_field_row(
+  parent : view::View,
+  field : ui::Field,
+  placeholder : String,
+  label : String,
+  info_open : () -> Bool,
+  on_info : () -> Unit,
+  submitted~ : (String) -> Unit = fn(_s) { () },
+  edited? : (String) -> Unit,
+  edit? : (ui::FieldEdit) -> Unit,
+  on_paste? : (String) -> String,
+  setup~ : (view::View) -> Unit = fn(_v) { () },
+  leading_host~ : () -> String = fn() { "" },
+  scope_by~ : () -> String = fn() { "" },
+  switch_pill~ : () -> Bool = fn() { false },
+  pill_bg? : () -> Int64,
+  dark_by? : () -> Bool,
+  compact~ : Bool = false,
+  show_info~ : Bool = false,
+) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
+  let pal_surface = fn() -> lg::SurfacePalette { lg::surface_for(eff_dark()) }
+  let eff_pill_bg = match pill_bg {
+    Some(f) => f
+    None => fn() { shell_palette_fill_for(0x3B82F6FFL, dark=eff_dark()) }
+  }
+  let _ = parent.box(fn(in_row : view::View) -> Unit {
+    let _ = in_row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(if compact { ADDRESS_POPOVER_FIELD_H } else { 62.0 })
+    .rigid()
+    .gap(if compact { SP_10 } else { SP_12 })
+    // Leading 24pt matches `rows` (16) + `row` (8) so the input icon sits on the rows' 24pt icon rail.
+    .padding(if compact {
+      (ADDRESS_POPOVER_RAIL, SP_0, if show_info { SP_4 } else { ADDRESS_POPOVER_RAIL }, SP_0)
+    } else {
+      (SP_24, SP_0, if show_info { SP_12 } else { SP_24 }, SP_0)
+    })
+    setup(in_row)
+    let has_site = fn() -> Bool {
+      let h = leading_host()
+      h != "" && shell_site_icon_scoped(scope_by(), h).is_some()
+    }
+    let _ = in_row.box(fn(lead : view::View) -> Unit {
+      let _ = lead.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).rigid().center()
+      lead.show(has_site, at_once=true, fn(s : view::View) -> Unit {
+        let _ = shell_favicon_tile(s, leading_host, size=SP_20, scope_by=scope_by, dark_by=eff_dark)
+      })
+      lead.show(fn() { !has_site() }, at_once=true, fn(g : view::View) -> Unit {
+        let _ = shell_icon(g, ICON_SEARCH, size=IC_LG, color_by=fn() { pal_surface().ink_secondary })
+      })
+    })
+    // Zen's "Switch to tab:" Accent pill (shown in the input bar when arrowing onto an open tab).
+    in_row.show(switch_pill, at_once=true, fn(pill_wrap : view::View) -> Unit {
+      let _ = pill_wrap
+      .rigid()
+      .height(view::Live::Is(Some(24.0)))
+      .padding(view::Live::Is((SP_8, SP_0, SP_8, SP_0)))
+      .radius(view::Live::Is(SP_6))
+      .center()
+      .ground(view::Live::By(eff_pill_bg))
+      .says(view::Live::Is(Some(view::said(view::Role::Text, label="Switch to tab:"))))
+      let _ = <ui::Text
+        in={pill_wrap}
+        size={12.0}
+        weight={600}
+        color_by=>{0xFFFFFFFFL}
+        text_by=>{"Switch to tab:"}
+      />
+    })
+    let _ = in_row.box(fn(fw : view::View) -> Unit {
+      let _ = fw
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(SP_0)))
+      .min_width(view::Live::Is(Some(SP_0)))
+      .height(view::Live::Is(Some(SP_32 + SP_4)))
+      // The field keeps its words' own line (no `line=`): its caret and the caret rect the host's input method
+      // is told are as tall as the 17pt words, middled in the 36pt box, not the box's whole height.
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .clips(view::Live::Is(true))
+      let _ = ui::field(
+        fw,
+        field,
+        placeholder=placeholder,
+        font_size=if compact { TX_CALLOUT } else { TX_HEADLINE },
+        weight=shell_palette_field_weight(compact),
+        max_lines=1,
+        enter_sends=true,
+        label=label,
+        colors_by=fn() {
+          let d = eff_dark()
+          let s = lg::surface_for(d)
+          (s.ink, shell_palette_ink_quiet_for(d), s.accent)
+        },
+        submitted=submitted,
+        edited?=edited,
+        edit?=edit,
+        on_paste?=on_paste,
+      )
+    })
+    if show_info {
+      let _ = headless::button(
+        in_row,
+        fn() { if info_open() { "Hide Keyboard Hints" } else { "Keyboard Hints" } },
+        fn(_e) -> Unit {
+          on_info()
+          field.focus()
+        },
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+          let _ = b.width(view::Live::Is(Some(SP_40))).height(view::Live::Is(Some(SP_40))).rigid().center()
+          // (in the popover a 24pt circle, Arc's: no rounder than the card's 12pt corner it stands in)
+          let face_d = if compact { SP_24 } else { SP_32 }
+          let _ = b.box(fn(face : view::View) -> Unit {
+            let _ = face
+            .width(view::Live::Is(Some(face_d)))
+            .height(view::Live::Is(Some(face_d)))
+            .radius(view::Live::Is(face_d / 2.0))
+            .points(view::Live::Is(false))
+            .center()
+            .ground(view::Live::By(fn() {
+              let s = pal_surface()
+              if info_open() {
+                s.card_secondary
+              } else {
+                lg::over(s.card, lg::alpha(s.row_hover, hover_t()))
+              }
+            }))
+            .edge(view::Live::By(fn() {
+              (lg::hairline_w, if eff_dark() { 0xFFFFFF18L } else { 0x00000010L })
+            }))
+            .shadow(view::Live::By(fn() {
+              if eff_dark() { (2.0, 1.0, 0x00000030L) } else { (2.0, 1.0, 0x00000012L) }
+            }))
+            .shadow_outside(view::Live::Is(true))
+            shell_press(face, fn() { btn.pressed() })
+            shell_focus_ring(face, fn() { btn.focus_shown() }, face_d / 2.0, dark_by=eff_dark)
+            let _ = shell_icon(face, ICON_INFO, size=if compact { IC_COMPACT } else { IC_MD }, color_by=fn() { pal_surface().ink_secondary })
+          })
+        },
+      )
+    }
+  })
+}
+
+///| Hairline under the field aligned left/right with the 16pt list inset; none in the address popover, whose rows
+///| follow its field at once (Arc's).
+pub fn shell_palette_rule(parent : view::View, dark_by? : () -> Bool) -> Unit {
+  if palette_in_popover.untracked(parent) {
+    return
+  }
+  palette_hairline(parent, inset=SP_16, dark_by?=dark_by)
+}
+
+fn palette_hairline(parent : view::View, inset~ : Double = SP_16, dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
+  let _ = parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule
+    .height(view::Live::Is(Some(1.0)))
+    .rigid()
+    .margin(view::Live::Is((inset, SP_0, inset, SP_10)))
+    .ground(view::Live::By(fn() { if eff_dark() { 0xFFFFFF14L } else { 0x00000012L } }))
+  })
+}
+
+///| The leading 24pt glyph for a row that is not a site: a monochrome glyph on a quiet plate (white over the
+///| selected fill).
+pub fn shell_palette_glyph(
+  parent : view::View,
+  icon_by : () -> String,
+  selected : () -> Bool,
+  dark_by? : () -> Bool,
+) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
+  let _ = parent.box(fn(tile : view::View) -> Unit {
+    let _ = tile
+    .width(view::Live::Is(Some(SP_24)))
+    .height(view::Live::Is(Some(SP_24)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(shell_tile_radius(SP_24)))
+    .ground(view::Live::By(fn() { if selected() { 0x00000024L } else { lg::surface_for(eff_dark()).card_secondary } }))
+    .points(view::Live::Is(false))
+    .center()
+    let _ = shell_icon_by(tile, icon_by, size=IC_MD, color_by=fn() {
+      if selected() { 0xFFFFFFFFL } else { lg::surface_for(eff_dark()).ink_secondary }
+    })
+  })
+}
+
+///| Below this window width a palette row drops its trailing action text and keeps only the arrow pill, so the
+///| title is not cut down to make room for "Switch to Tab".
+pub let PALETTE_COMPACT_W : Double = 640.0
+
+///| Whether the palette is in a window narrow enough to drop the trailing action text.
+fn shell_palette_compact(v : view::View) -> Bool {
+  let w = v.window_w()
+  w > 0.0 && w < PALETTE_COMPACT_W
+}
+
+///| The least room a row's quiet text after its title (a site, "Current Space") keeps in the address popover, where
+///| the title is otherwise given the room first: "— github…" still reads.
+pub let PALETTE_DETAIL_LEAST : Double = 64.0
+
+///| What a palette row shows.
+pub struct PaletteRowSpec {
+  ///| Accessible name (usually the title).
+  label : () -> String
+  title : () -> String
+  ///| Quiet text after the title (a site's host); "" for none.
+  detail : () -> String
+  ///| The trailing action ("Switch to Tab", "Open", "Search"); "" for none (then `hint` shows, if any).
+  action : () -> String
+  ///| A keyboard shortcut shown at the trailing edge of a row without an action ("⌘D").
+  hint : () -> String
+  ///| Draws the 24pt leading tile; told whether the row is selected.
+  leading : (view::View, () -> Bool) -> Unit
+}
+
+///| One palette row: a 48pt single-line button whose whole box is the press target and the only highlight.
+///| `selected` lights it; `on_point` is told when the pointer really moves over it (not when results slide under
+///| a still pointer), so the host moves the selection there without committing.
+pub fn shell_palette_row(
+  parent : view::View,
+  model : ShellModel,
+  spec : PaletteRowSpec,
+  selected : () -> Bool,
+  on_press : () -> Unit,
+  on_point : () -> Unit,
+  radius~ : Double = SP_6,
+) -> view::View {
+  let white = 0xFFFFFFFFL
+  let in_popover = palette_in_popover.untracked(parent)
+  let row_v = headless::button(
+    parent,
+    spec.label,
+    fn(_e) -> Unit { on_press() },
+    fn(row : view::View, btn : headless::Button) -> Unit {
+      // Instant selection ground so white selected ink NEVER flashes over a transparent/faded
+      // background (guaranteed >= 4.5:1 on Frame 0 and every settled frame).
+      // Mouse hover renders Zen's subtle neutral wash independently of keyboard selection.
+      let hover_t = shell_fade_asym(row, fn() { btn.hovered() && !selected() })
+      let press_t = shell_fade(row, fn() { btn.pressed() }, duration_ms=MO_PRESS_MS)
+      let _ = row
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(PALETTE_ROW_H)))
+      .rigid()
+      .lays_out_alone()
+      // (Zen: `--urlbarview-row-padding-inline` 8pt, the 24pt icon box, the title 12pt on; the arrow badge 16pt in)
+      .padding(view::Live::Is((SP_8, SP_0, SP_16, SP_0)))
+      .gap(view::Live::Is(SP_12))
+      .radius(view::Live::Is(radius))
+      .ground(view::Live::By(fn() {
+        if selected() {
+          shell_palette_selected(model)
+        } else {
+          lg::alpha(lg::surface_for(model.dark()).row_hover, hover_t())
+        }
+      }))
+      .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - 0.012 * press_t() } }))
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if model.dark() { lg::dark.accent } else { lg::light.accent }))
+      }))
+      let _ = row.box(fn(lead : view::View) -> Unit {
+        let _ = lead.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).rigid().center()
+        (spec.leading)(lead, selected)
+      })
+      let _ = row.box(fn(tw : view::View) -> Unit {
+        let _ = tw
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(SP_0)))
+        .min_width(view::Live::Is(Some(SP_0)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(SP_8))
+        .cut()
+        let _ = tw.box(fn(t1 : view::View) -> Unit {
+          let _ = t1.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(1.0)).cut()
+          let _ = <ui::Text
+            in={t1}
+            size={14.0}
+            weight={500}
+            color_by=>{if selected() { white } else { lg::surface_for(model.dark()).ink }}
+            text_by=>{(spec.title)()}
+          />.allow_ellipsis(view::Live::Is(true))
+        })
+        tw.show(fn() { (spec.detail)() != "" }, fn(t2 : view::View) -> Unit {
+          if in_popover {
+            // (in the 360pt address popover the site takes the room the title leaves, at least PALETTE_DETAIL_LEAST:
+            // "Contact the Team — zan-surf…", not "Contact the T… — zan-surf.pages.dev/c…", and a long title never
+            // squeezes it out. Said after `cut`, which says how it gives way again)
+            let _ = t2.cut().min_width(view::Live::Is(Some(PALETTE_DETAIL_LEAST))).basis(view::Live::Is(Some(SP_0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+          } else {
+            let _ = t2.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(10.0)).cut()
+          }
+          let _ = <ui::Text
+            in={t2}
+            size={14.0}
+            weight={500}
+            color_by=>{if selected() { white } else if model.dark() { 0xAAAAAAFFL } else { 0x4A4A4AFFL }}
+            text_by=>{(spec.detail)()}
+          />.allow_ellipsis(view::Live::Is(true))
+        })
+      })
+      row.show(fn() { (spec.action)() != "" }, fn(act : view::View) -> Unit {
+        // Zen's switch-tab action: 13pt semibold (its 0.93 of 14) in the quiet ink, white when selected, then its
+        // `urlbar-arrow`: a 19.5pt rounded square of that ink with the arrow cut out of it.
+        let _ = act.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(9.5)).rigid()
+        // In a narrow window the title keeps the room: the arrow badge alone says there is an action.
+        act.show(fn() { !shell_palette_compact(act) }, fn(at : view::View) -> Unit {
+          let _ = at.rigid()
+          let _ = <ui::Text
+            in={at}
+            size={13.0}
+            weight={600}
+            color_by=>{if selected() { white } else { shell_palette_ink_quiet_for(model.dark()) }}
+            text_by=>{(spec.action)()}
+          />
+        })
+        let _ = act.box(fn(pill : view::View) -> Unit {
+          let _ = pill
+          .width(view::Live::Is(Some(SP_20)))
+          .height(view::Live::Is(Some(SP_20)))
+          .rigid()
+          .center()
+          .radius(view::Live::Is(SP_4))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            if selected() {
+              white
+            } else if model.dark() {
+              0xFFFFFF1EL
+            } else {
+              0x00000012L
+            }
+          }))
+          let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=IC_SM, color_by=fn() {
+            if selected() { shell_palette_selected(model) } else { shell_palette_ink_quiet_for(model.dark()) }
+          })
+        })
+      })
+      row.show(fn() { (spec.action)() == "" && (spec.hint)() != "" }, fn(h : view::View) -> Unit {
+        let _ = h.rigid()
+        let _ = <ui::Text
+          in={h}
+          size={TX_BODY}
+          weight={500}
+          color_by=>{if selected() { white } else { shell_palette_ink_quiet_for(model.dark()) }}
+          text_by=>{(spec.hint)()}
+        />
+      })
+    },
+  )
+  let _ = row_v.on_pointer_moved(fn() {
+    if !signals::untracked(selected) {
+      on_point()
+    }
+  })
+  row_v
+}
+
+///| The keyboard-hints footer the info button shows (arrow keys, Enter, Escape).
+pub fn shell_palette_hints(
+  parent : view::View,
+  run_label : String,
+  dark_by? : () -> Bool,
+) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
+  let _ = parent.box(fn(ft : view::View) -> Unit {
+    let _ = ft.rigid().padding(view::Live::Is((SP_6, SP_4, SP_6, SP_0)))
+    // (the hints keep their hairline, aligned with the 16pt list inset: SP_6 container padding + SP_10 margin)
+    palette_hairline(ft, inset=SP_10, dark_by=eff_dark)
+    cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"), dark_by=eff_dark)
+  })
+}

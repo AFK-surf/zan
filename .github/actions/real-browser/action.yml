@@ -1,0 +1,50 @@
+name: Prepare a real Zan browser
+description: Prepare one desktop for the requested candidate and any suites on it
+inputs:
+  platform:
+    description: Engine platform
+    required: true
+  version:
+    description: Release version, empty for CI
+    required: false
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        install_requirements() {
+          python -m pip install --disable-pip-version-check --no-compile --no-warn-script-location -r ui/scripts/real_browser/requirements.txt
+        }
+        if [[ -n "$VERSION" ]]; then
+          install_requirements
+          flag=--exe
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            candidate="C:/Program Files/Zan/Application/chrome.exe"
+          else
+            candidate="$RUNNER_TEMP/Zan.app"
+          fi
+        else
+          if [[ "${ZAN_PREFETCHED:-}" != "1" ]]; then
+            install_requirements & pip_pid=$!
+            node engine/scripts/sync-engine.mjs --platform "$PLATFORM" --no-delta & sync_pid=$!
+
+            # Reap both children even if one fails under errexit.
+            status=0
+            wait "$pip_pid" || status=$?
+            wait "$sync_pid" || status=$?
+            if (( status )); then exit "$status"; fi
+          fi
+
+          flag=--ui
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            candidate="ui/out/$(python ui/scripts/real_browser/win_candidate.py)"
+          else
+            candidate="ui/out/$(python ui/scripts/real_browser/mac_candidate.py)"
+          fi
+        fi
+        echo "CANDIDATE_FLAG=$flag" >> "$GITHUB_ENV"
+        echo "CANDIDATE=$candidate" >> "$GITHUB_ENV"

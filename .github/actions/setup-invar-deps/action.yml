@@ -1,0 +1,94 @@
+name: Setup Pinned Invar & Pion Std
+description: Restores, checks out, and (on main) caches pinned ui/deps/invar, ui/deps/pion, and optional icon pack / WebView2 SDK.
+inputs:
+  invar_rev:
+    description: Pinned AFK-surf/invar commit SHA (defaults to INVAR_REV from ui/deps.env)
+    default: ''
+  pion_rev:
+    description: Pinned AFK-surf/pion commit SHA (defaults to PION_REV from ui/deps.env)
+    default: ''
+  cache_version:
+    description: Cache key version prefix (v1 for Linux offline, v2 for macOS, v3 for Windows)
+    default: 'v2'
+  include_icons:
+    description: Include ui/deps/icon_pack_src and ui/scripts/deps-icons.sh hash in the cache key
+    default: 'true'
+  zan_icons:
+    description: Optional ZAN_ICONS override passed to ui/scripts/fetch-deps.sh (e.g. invar for empty icon pack)
+    default: ''
+  fetch_webview2:
+    description: Fetch Windows WebView2 SDK headers into ui/deps/invar before saving the cache
+    default: 'false'
+  save_cache:
+    description: Allow main CI to warm the native-deps cache
+    default: 'true'
+outputs:
+  cache-hit:
+    description: Whether the native-deps cache restore hit
+    value: ${{ steps.native-deps.outputs.cache-hit }}
+  cache-saved:
+    description: Whether the native-deps cache was saved on this run
+    value: ${{ steps.native-deps-save.outcome == 'success' && 'true' || 'false' }}
+runs:
+  using: composite
+  steps:
+    - name: Resolve pinned Invar & Pion revisions
+      id: cfg
+      shell: bash
+      env:
+        INPUT_INVAR_REV: ${{ inputs.invar_rev }}
+        INPUT_PION_REV: ${{ inputs.pion_rev }}
+      run: |
+        set -euo pipefail
+        if [ -z "$INPUT_INVAR_REV" ] || [ -z "$INPUT_PION_REV" ]; then
+          source ui/deps.env
+        fi
+        echo "invar_rev=${INPUT_INVAR_REV:-$INVAR_REV}" >> "$GITHUB_OUTPUT"
+        echo "pion_rev=${INPUT_PION_REV:-$PION_REV}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore pinned Invar and Pion std
+      id: native-deps
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ui/deps/invar
+          ui/deps/pion
+          ${{ inputs.include_icons == 'true' && 'ui/deps/icon_pack_src' || '' }}
+        key: zan-native-deps-${{ inputs.cache_version }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cfg.outputs.invar_rev }}-${{ steps.cfg.outputs.pion_rev }}${{ inputs.include_icons == 'true' && format('-{0}', hashFiles('ui/scripts/deps-icons.sh')) || '' }}
+
+    - name: Checkout pinned Invar
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.native-deps.outputs.cache-hit }}
+        INPUT_ZAN_ICONS: ${{ inputs.zan_icons }}
+      run: |
+        set -euo pipefail
+        if [ "$CACHE_HIT" != "true" ] && [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
+          echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
+          git -C ui/deps/invar reset --hard -q
+          git -C ui/deps/invar clean -fdq
+        fi
+        if [ -n "$INPUT_ZAN_ICONS" ]; then
+          ZAN_ICONS="$INPUT_ZAN_ICONS" bash ui/scripts/fetch-deps.sh
+        else
+          bash ui/scripts/fetch-deps.sh
+        fi
+
+    - name: Fetch WebView2
+      if: inputs.fetch_webview2 == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        . .github/scripts/ensure-win-unzip.sh
+        (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+
+    - name: Save pinned Invar and Pion std (main only)
+      id: native-deps-save
+      if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true' && inputs.save_cache == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ui/deps/invar
+          ui/deps/pion
+          ${{ inputs.include_icons == 'true' && 'ui/deps/icon_pack_src' || '' }}
+        key: ${{ steps.native-deps.outputs.cache-primary-key }}

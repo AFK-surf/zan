@@ -1,0 +1,585 @@
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "os"
+import "proc"
+
+test "wait_startup_delay aborts quickly when relaunch.lock is held" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "startup-delay-lock")
+  let user_data = path_join(tmp, "profile")
+  let lock_path = path_join(user_data, "updates/relaunch.lock")
+  let ready_path = path_join(tmp, "locked.ready")
+  must_ok(fs_result(fs_ops::mkdir_p(path_dir(lock_path), mode=448)))
+  let script = "import fcntl, os, sys\nf = open(sys.argv[1], 'wb')\nfcntl.flock(f, fcntl.LOCK_EX)\ntry:\n    fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept OSError:\n    pass\nf.write((str(os.getpid()) + '\\n').encode())\nf.flush()\nopen(sys.argv[2], 'w').write('1')\nsys.stdin.read()\n"
+  let child = must_ok(io_result(proc::start(w, ["python3", "-c", script, lock_path, ready_path], proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe,
+  })))
+  let deadline = proc::monotonic_ms(w) + 5000L
+  while fs::stat(w, ready_path).is_err() && proc::monotonic_ms(w) < deadline {
+    sleep_ms(w, 20)
+  }
+  debug_assert(fs::stat(w, ready_path).is_ok(), "lock holder became ready")
+  debug_assert(wait_startup_delay(w, user_data, 0, 0), "zero delay still proceeds even when relaunch.lock is held")
+  let proceed = wait_startup_delay(w, user_data, 30000, 0)
+  proc::child_close_stdin(w, child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  debug_assert(!proceed, "wait_startup_delay must abort when relaunch.lock is held")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "wait_startup_delay aborts quickly when watched pid exits" (w : World) {
+  let tmp = mk_tmp(w, "startup-delay-watch")
+  let user_data = path_join(tmp, "profile")
+  let argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "exit", "0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let child = must_ok(io_result(proc::start(w, argv, proc::spawn_options())))
+  let pid = proc::child_pid(child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  let proceed = wait_startup_delay(w, user_data, 30000, pid)
+  debug_assert(!proceed, "wait_startup_delay must abort when watched pid exits")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "relaunch_updater writes last-relaunch.json on success and wait_pid timeout" (w : World) {
+  let tmp = mk_tmp(w, "relaunch-diag")
+  let user_data = path_join(tmp, "profile")
+  let target = if os::is_windows() {
+    "C:\\Windows\\System32\\where.exe"
+  } else {
+    let script = path_join(tmp, "fake-zan.sh")
+    write_fake(w, script, "#!/bin/sh\nexit 0\n")
+    must_ok(fs_result(fs_ops::chmod(script, 493)))
+    script
+  }
+
+  // 1. Success path with a quickly-exiting wait_pid.
+  let quick_argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "exit", "0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let quick = must_ok(io_result(proc::start(w, quick_argv, proc::spawn_options())))
+  let quick_pid = proc::child_pid(quick)
+  let _ = proc::child_wait(w, quick)
+  proc::child_close(w, quick)
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data, wait_pid: quick_pid, target, running_bundle_dir: "", timeout_ms: 5000, ui_program: "",
+  }))
+  let diag_path = path_join(user_data, "updates/last-relaunch.json")
+  let ok_fields = must_ok(parse_json_obj(must_ok(read_text(w, diag_path))))
+  debug_assert(must_ok(obj_bool(ok_fields, "ok")), "success diag ok=true")
+  debug_assert(must_ok(obj_str(ok_fields, "error")) == "", "success diag no error")
+  debug_assert(must_ok(obj_str(ok_fields, "target")) == target, "success diag target")
+  debug_assert(must_ok(obj_str(ok_fields, "appliedTarget")) == target, "success diag appliedTarget")
+  debug_assert(must_ok(obj_i64(ok_fields, "waitPid")) == quick_pid.to_int64(), "success diag waitPid")
+  debug_assert(must_ok(obj_i64(ok_fields, "waitPidMs")) >= 0L, "success diag waitPidMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "applyMs")) >= 0L, "success diag applyMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "launchMs")) >= 0L, "success diag launchMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "totalMs")) >= 0L, "success diag totalMs")
+  debug_assert(must_ok(obj_i64(ok_fields, "completedAtUnix")) > 0L, "success diag completedAtUnix")
+  let done_path = path_join(user_data, "updates/relaunch-done.json")
+  let done_fields = must_ok(parse_json_obj(must_ok(read_text(w, done_path))))
+  debug_assert(must_ok(obj_i64(done_fields, "waitPid")) == quick_pid.to_int64(), "relaunch-done.json preserved")
+
+  // 2. Timeout path with a live wait_pid.
+  let hold_argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "more >nul"] } else { ["/bin/sh", "-c", "cat >/dev/null"] }
+  let holder = must_ok(io_result(proc::start(w, hold_argv, proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe,
+  })))
+  let hold_pid = proc::child_pid(holder)
+  let timed_out = relaunch_updater(w, RelaunchOptions::{
+    user_data, wait_pid: hold_pid, target, running_bundle_dir: "", timeout_ms: 150, ui_program: "",
+  })
+  proc::child_close_stdin(w, holder)
+  let _ = proc::child_wait(w, holder)
+  proc::child_close(w, holder)
+  debug_assert(timed_out.is_err(), "timeout path returns Err")
+  let err_fields = must_ok(parse_json_obj(must_ok(read_text(w, diag_path))))
+  debug_assert(!must_ok(obj_bool(err_fields, "ok")), "timeout diag ok=false")
+  debug_assert(must_ok(obj_str(err_fields, "error")).contains("timed out"), "timeout diag error message")
+  debug_assert(must_ok(obj_i64(err_fields, "waitPid")) == hold_pid.to_int64(), "timeout diag waitPid")
+  debug_assert(must_ok(obj_i64(err_fields, "waitPidMs")) >= 0L, "timeout diag waitPidMs")
+  debug_assert(must_ok(obj_i64(err_fields, "applyMs")) == 0L, "timeout diag applyMs=0")
+  debug_assert(must_ok(obj_i64(err_fields, "launchMs")) == 0L, "timeout diag launchMs=0")
+  debug_assert(must_ok(obj_i64(err_fields, "totalMs")) >= 0L, "timeout diag totalMs")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "win_apply_error reports non-zero machine-apply exit codes and errors" {
+  debug_assert(win_apply_error(Ok(0)) == "", "exit 0 has no error")
+  debug_assert(win_apply_error(Ok(1223)) == "machine-apply exit 1223", "UAC cancel exit 1223")
+  debug_assert(win_apply_error(Ok(15)) == "machine-apply exit 15", "delta failure exit 15")
+  debug_assert(win_apply_error(Err("pending payload mismatch")) == "pending payload mismatch", "Err propagates message")
+  debug_assert(win_relaunch_status_message("machine-apply exit 1223", false).contains("cancelled"), "1223 msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 3", false).contains("still open"), "3 msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 4", false).contains("busy"), "4 msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 15", true).contains("delta update"), "15 delta msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 15", false).contains("replace its files"), "15 full msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 17", false).contains("conflicts"), "17 msg")
+  for code in ["12", "13", "14", "16"] {
+    debug_assert(win_relaunch_status_message("machine-apply exit " + code, false).contains("installation folder"), code + " msg")
+  }
+  debug_assert(win_relaunch_status_message("boom", false) == "Update failed: boom", "fallback msg")
+}
+
+test "record_win_relaunch_failure_status writes status.json and ignores foreign-target errors" (w : World) {
+  let tmp = mk_tmp(w, "relaunch-status")
+  let user_data = path_join(tmp, "profile")
+  let app_dir = path_join(tmp, "Application")
+  let target = path_join(app_dir, "chrome.exe")
+  must_ok(fs_result(fs_ops::mkdir_p(app_dir, mode=493)))
+  let pending = PendingAppUpdate::{
+    version: "0.5.9", from_version: "0.5.8", delta_from_version: "0.5.8", engine_version: "m160",
+    tree_sha256: "", staged_path: "", install_path: tmp, running_bundle_path: "",
+    method: "installer", installer_sha256: "", envelope_path: "",
+    downloaded_bytes: 10L, full_archive_bytes: 100L, ready_at: "", swapped: false, resume: false,
+  }
+  record_win_relaunch_failure_status(w, user_data, target, pending, "")
+  record_win_relaunch_failure_status(w, user_data, target, pending, "pending update targets another installation")
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine update targets another installation")
+  debug_assert(fs::stat(w, update_status_file(user_data)).is_err(), "no status written for empty or foreign-target errors")
+
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
+  let fallback_status = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(fallback_status.state == "error" && fallback_status.source == "relaunch", "error state and relaunch source")
+  debug_assert(fallback_status.current_version == "0.5.8" && fallback_status.bundle_version == "0.5.8", "fallback from_version")
+  debug_assert(fallback_status.available_version == "0.5.9" && fallback_status.layer == "delta", "delta metadata")
+  debug_assert(fallback_status.full_archive_bytes == 100L, "full archive bytes kept")
+  debug_assert(fallback_status.message.contains("delta update"), "delta failure message")
+
+  write_fake(w, path_join(app_dir, "zan-version.json"), "{\"version\":\"0.5.7\"}")
+  let full_pending = PendingAppUpdate::{ ..pending, delta_from_version: "" }
+  record_win_relaunch_failure_status(w, user_data, target, full_pending, "machine-apply exit 17")
+  let file_status = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(file_status.current_version == "0.5.7" && file_status.layer == "full", "version read from zan-version.json")
+  debug_assert(file_status.message.contains("conflicts"), "conflict message")
+
+  // If a newer offer B replaced pending.json while A was failing, keep B's status.
+  let offer_b = PendingAppUpdate::{ ..pending, version: "0.5.10", installer_sha256: "b" }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(offer_b)))
+  must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
+    ..file_status, state: "staged_app", available_version: "0.5.10", message: "offer B ready", source: "",
+  })))
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
+  let preserved = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(preserved.state == "staged_app" && preserved.available_version == "0.5.10", "keep offer B status")
+
+  // When pending.json still matches offer A, write A's failure status.
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
+  let overwritten = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(overwritten.state == "error" && overwritten.available_version == "0.5.9", "write matching offer A error")
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn relaunch_ui_pending(w : World, user_data : String, install : String, staged : String, swapped : Bool, method : String) -> Unit {
+  let pending = PendingAppUpdate::{
+    version: "0.5.8", from_version: "0.5.7", delta_from_version: "", engine_version: "", tree_sha256: "",
+    staged_path: staged, install_path: install, running_bundle_path: "", method, installer_sha256: "",
+    envelope_path: "", downloaded_bytes: 0L, full_archive_bytes: 0L, ready_at: "", swapped, resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+}
+
+fn relaunch_ui_exited_pid(w : World) -> Int {
+  let argv = if os::is_windows() { ["cmd.exe", "/d", "/c", "exit", "0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let child = must_ok(io_result(proc::start(w, argv, proc::spawn_options())))
+  let pid = proc::child_pid(child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  pid
+}
+
+test "relaunch tells the update window each step and its version, then ends its pipe" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "relaunch-ui")
+  let target = path_join(tmp, "fake-zan.sh")
+  write_fake(w, target, "#!/bin/sh\nexit 0\n")
+  must_ok(fs_result(fs_ops::chmod(target, 493)))
+  // The window: what it is started with, then every line it is told, to its pipe's end.
+  let log = path_join(tmp, "ui.log")
+  let ui = path_join(tmp, "zan-setup-ui")
+  write_fake(w, ui, "#!/bin/sh\nprintf '%s %s\\n' \"$ZAN_UPDATE_UI\" \"$ZAN_UPDATE_VERSION\" > '" + log + "'\ncat >> '" + log + "'\n")
+  must_ok(fs_result(fs_ops::chmod(ui, 493)))
+
+  // 1. An apply that fails: the window is told why, and the Zan that was there reopens.
+  let failing = path_join(tmp, "failing")
+  relaunch_ui_pending(w, failing, target, "", false, "")
+  let started = proc::monotonic_ms(w)
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: failing, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: ui,
+  }))
+  debug_assert(proc::monotonic_ms(w) - started < 5000L, "relaunch never waits long on a window that ends with its pipe")
+  let failed = must_ok(read_text(w, log)).split("\n")
+  let want_failed = ["1 0.5.8", "PROGRESS\t-1\tWaiting for Zan to quit\t", "PROGRESS\t-1\tInstalling update\t",
+    "ERROR\tZan couldn’t replace its files. Zan reopens on the version you had.", ""]
+  debug_assert(failed.length() == want_failed.length(), "failed lines: " + failed.join(" | "))
+  for i in 0..<want_failed.length() { debug_assert(failed[i] == want_failed[i], "failed line " + i.to_string() + ": " + failed[i]) }
+
+  // 2. An apply that succeeds: the new Zan starting, then DONE.
+  let good = path_join(tmp, "good")
+  relaunch_ui_pending(w, good, target, path_join(tmp, "staged/Zan.app"), true, "")
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: good, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: ui,
+  }))
+  let ok_lines = must_ok(read_text(w, log)).split("\n")
+  let want_ok = ["1 0.5.8", "PROGRESS\t-1\tWaiting for Zan to quit\t", "PROGRESS\t-1\tInstalling update\t",
+    "PROGRESS\t100\tStarting Zan\t", "DONE\t" + target, ""]
+  debug_assert(ok_lines.length() == want_ok.length(), "good lines: " + ok_lines.join(" | "))
+  for i in 0..<want_ok.length() { debug_assert(ok_lines[i] == want_ok[i], "good line " + i.to_string() + ": " + ok_lines[i]) }
+  let diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(good, "updates/last-relaunch.json")))))
+  debug_assert(must_ok(obj_bool(diag, "ok")), "last-relaunch.json still says ok")
+  debug_assert(fs::stat(w, path_join(good, "updates/relaunch-done.json")).is_ok(), "relaunch-done.json still written")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "relaunch goes on without its window: none there, none starting, or one gone at once" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "relaunch-ui-open")
+  let target = path_join(tmp, "fake-zan.sh")
+  write_fake(w, target, "#!/bin/sh\nexit 0\n")
+  must_ok(fs_result(fs_ops::chmod(target, 493)))
+  let gone = path_join(tmp, "gone-ui")
+  write_fake(w, gone, "#!/bin/sh\nexit 0\n")
+  must_ok(fs_result(fs_ops::chmod(gone, 493)))
+  let not_runnable = path_join(tmp, "not-runnable-ui")
+  write_fake(w, not_runnable, "not a program\n")
+  for program in [path_join(tmp, "missing-ui"), not_runnable, gone] {
+    let user_data = path_join(tmp, "profile-" + path_base(program))
+    relaunch_ui_pending(w, user_data, target, path_join(tmp, "staged/Zan.app"), true, "")
+    must_ok(relaunch_updater(w, RelaunchOptions::{
+      user_data, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: program,
+    }))
+    let diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(user_data, "updates/last-relaunch.json")))))
+    debug_assert(must_ok(obj_bool(diag, "ok")), path_base(program) + ": the update went on")
+    debug_assert(fs::stat(w, mac_pending_path(user_data)).is_err(), path_base(program) + ": the pending update was applied")
+  }
+  // No pending update: a plain restart starts no window at all.
+  let log = path_join(tmp, "plain.log")
+  let ui = path_join(tmp, "zan-setup-ui")
+  write_fake(w, ui, "#!/bin/sh\ncat > '" + log + "'\n")
+  must_ok(fs_result(fs_ops::chmod(ui, 493)))
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: path_join(tmp, "plain"), wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: ui,
+  }))
+  debug_assert(fs::stat(w, log).is_err(), "no window for a restart without an update")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Windows runs a copy of the window outside Application and removes it after" (w : World) {
+  if !os::is_windows() { return }
+  let tmp = mk_tmp(w, "relaunch-ui-win")
+  let user_data = path_join(tmp, "profile")
+  // more.com reads its stdin to the end, as the window does.
+  let ui = path_join(tmp, "zan-setup-ui.exe")
+  must_ok(io_result(fs::copy_file(w, "C:\\Windows\\System32\\more.com", ui)))
+  must_ok(fs_result(fs_ops::mkdir_p(path_join(user_data, "updates/.relaunch-ui-stale"), mode=448)))
+  relaunch_ui_pending(w, user_data, path_join(tmp, "elsewhere"), "", false, "installer")
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data, wait_pid: relaunch_ui_exited_pid(w), target: "C:\\Windows\\System32\\where.exe", running_bundle_dir: "",
+    timeout_ms: 5000, ui_program: ui,
+  }))
+  let diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(user_data, "updates/last-relaunch.json")))))
+  debug_assert(must_ok(obj_str(diag, "applyError")) == "pending update targets another installation", "apply error kept")
+  for entry in must_ok(io_result(fs::read_dir(w, path_join(user_data, "updates")))) {
+    debug_assert(!entry.name.starts_with(".relaunch-ui-"), "window copy left behind: " + entry.name)
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "the update window's failure messages and the machine Setup's stages" {
+  debug_assert(relaunch_ui_failure("machine-apply exit 1223") == "Administrator approval was cancelled. Zan reopens on the version you had.", "UAC")
+  debug_assert(relaunch_ui_failure("machine-apply exit 3") == "Another Zan window is still open. Zan reopens on the version you had.", "running")
+  debug_assert(relaunch_ui_failure("other processes are still running inside target app bundle").starts_with("Another Zan window"), "mac busy")
+  debug_assert(relaunch_ui_failure("machine-apply exit 15") == "Zan couldn’t replace its files. Zan reopens on the version you had.", "other")
+  debug_assert(relaunch_ui_failure("machine-apply exit 4") == "Another Zan installer is busy. Zan reopens on the version you had.", "installer busy")
+  debug_assert(relaunch_ui_failure("machine-apply exit 17") == "This update conflicts with the installed version. Zan reopens on the version you had.", "conflict")
+  // Waiting for approval, claimed, writing, moved into place; never back.
+  debug_assert(relaunch_machine_level(0, false, false, false) == 0, "nothing yet")
+  debug_assert(relaunch_machine_level(0, true, false, false) == 1, "claimed")
+  debug_assert(relaunch_machine_level(1, true, true, true) == 2, "writing")
+  debug_assert(relaunch_machine_level(0, false, false, true) == 0, "an old Application.staging is not progress")
+  debug_assert(relaunch_machine_level(2, true, true, false) == 3, "moved into place")
+  debug_assert(relaunch_machine_level(3, true, true, true) == 3, "never back")
+  debug_assert(relaunch_machine_step(0) == "PROGRESS\t-1\tWaiting for administrator approval\t", "approval")
+  debug_assert(relaunch_machine_step(2) == "PROGRESS\t45\tInstalling update\t", "writing")
+}
+
+test "macOS apply does not take the update window running inside the bundle for Zan" (w : World) {
+  if os::os_name() != "macos" { return }
+  // (as ps names it: the canonical path, not /var through its link)
+  let tmp = mac_path(w, mk_tmp(w, "relaunch-ui-busy"))
+  let user_data = path_join(tmp, "profile")
+  let install = path_join(tmp, "Zan.app")
+  let macos = path_join(install, "Contents/MacOS")
+  must_ok(fs_result(fs_ops::mkdir_p(macos, mode=493)))
+  // A program of its own (a copy of a system one is not allowed to run), reading its stdin to the end as the window.
+  let ui = path_join(macos, "zan-setup-ui")
+  let src = path_join(tmp, "ui.c")
+  write_fake(w, src, "#include <unistd.h>\nint main(void) { char b[64]; while (read(0, b, sizeof b) > 0) {} return 0; }\n")
+  if run_updater_tool(w, ["/usr/bin/cc", "-x", "c", src, "-o", ui]).is_err() {
+    let _ = fs::remove_all(w, tmp)
+    return
+  }
+  let staged = path_join(tmp, "staged/Zan.app")
+  must_ok(fs_result(fs_ops::mkdir_p(staged, mode=493)))
+  relaunch_ui_pending(w, user_data, install, staged, false, "")
+  let child = must_ok(io_result(proc::start(w, [ui], proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe, stdout: proc::Stdio::Null,
+  })))
+  // (seen by ps once it has started)
+  let deadline = proc::monotonic_ms(w) + 3000L
+  while proc::monotonic_ms(w) < deadline &&
+  !must_ok(run_updater_tool(w, ["/bin/ps", "-axo", "pid=,comm="])).stdout.to_string().contains(ui) {
+    sleep_ms(w, 20)
+  }
+  // Running from inside the bundle, it is Zan still running unless it is the caller's own window.
+  let busy = apply_mac_update(w, user_data, install, 0, "")
+  let past = apply_mac_update(w, user_data, install, proc::child_pid(child), "")
+  proc::child_close_stdin(w, child)
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  debug_assert(busy is Err(MacApplyError::Busy), "a stranger inside the bundle keeps it busy")
+  match past {
+    Err(MacApplyError::Busy) => debug_assert(false, "the update window must not keep its own bundle busy")
+    _ => ()
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "mac_relaunch_failure_info classifies retryable busy vs unrecoverable failures" {
+  let (st_busy, msg_busy, drop_busy) = mac_relaunch_failure_info(MacApplyError::Busy)
+  debug_assert(st_busy == "error" && msg_busy.contains("still open") && !drop_busy, "Busy keeps pending for retry")
+  let (st_run, msg_run, drop_run) = mac_relaunch_failure_info(MacApplyError::Failed(
+    "other processes are still running inside target app bundle",
+  ))
+  debug_assert(st_run == "error" && msg_run.contains("still open") && !drop_run, "still running keeps pending for retry")
+  let (st_ro, msg_ro, drop_ro) = mac_relaunch_failure_info(MacApplyError::Failed(
+    "Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update.",
+  ))
+  debug_assert(st_ro == "readonly_install" && msg_ro.contains("Applications") && drop_ro, "read-only drops pending")
+  let (st_perm, msg_perm, drop_perm) = mac_relaunch_failure_info(MacApplyError::Failed(
+    "parent directory is not writable by current user: /Applications",
+  ))
+  debug_assert(st_perm == "permission_required" && msg_perm.contains("permission") && drop_perm, "unwritable drops pending")
+  for perm_reason in [
+    "rename_exchange failed: Operation not permitted",
+    "rename_exchange failed: Permission denied",
+    "ditto failed: operation not permitted",
+    "ditto failed: permission denied",
+  ] {
+    let (st_eperm, msg_eperm, drop_eperm) = mac_relaunch_failure_info(MacApplyError::Failed(perm_reason))
+    debug_assert(
+      st_eperm == "permission_required" && msg_eperm.contains("App Management") && !drop_eperm,
+      "rename_exchange/ditto EPERM/EACCES maps to permission_required and keeps pending: " + perm_reason,
+    )
+  }
+  let (st_cs_perm, msg_cs_perm, drop_cs_perm) = mac_relaunch_failure_info(MacApplyError::Failed("codesign failed: Permission denied"))
+  debug_assert(st_cs_perm == "error" && msg_cs_perm.contains("couldn’t be verified") && drop_cs_perm, "codesign permission error stays verify failure")
+  let (st_ps_perm, msg_ps_perm, drop_ps_perm) = mac_relaunch_failure_info(MacApplyError::Failed("ps failed: Operation not permitted"))
+  debug_assert(st_ps_perm == "error" && msg_ps_perm.starts_with("Update failed:") && !drop_ps_perm, "non-swap permission error is not misclassified as App Management")
+  for reason in [
+    "staged treeSha256 mismatch: got a want b",
+    "codesign failed: invalid signature",
+    "staged app has an unexpected TeamIdentifier or Identifier",
+    "invalid staged or installed bundle path",
+    "invalid sha256",
+  ] {
+    let (st_v, msg_v, drop_v) = mac_relaunch_failure_info(MacApplyError::Failed(reason))
+    debug_assert(st_v == "error" && msg_v.contains("couldn’t be verified") && drop_v, "unrecoverable verify drops pending: " + reason)
+  }
+  let (st_io, msg_io, drop_io) = mac_relaunch_failure_info(MacApplyError::Failed("ditto failed: No space left on device"))
+  debug_assert(st_io == "error" && msg_io == "Update failed: ditto failed: No space left on device" && !drop_io, "transient I/O/ENOSPC keeps pending for retry")
+  // mac_write_probe_error preserves underlying error kind so ENOSPC is not misclassified as not writable:
+  let probe_ro = mac_write_probe_error("/Applications", ioerr::new(ioerr::ErrorKind::ReadOnlyFilesystem, "Read-only file system"))
+  let (st_pro, _, drop_pro) = mac_relaunch_failure_info(MacApplyError::Failed(probe_ro))
+  debug_assert(st_pro == "readonly_install" && drop_pro, "ReadOnlyFilesystem probe -> readonly_install + drop_pending")
+  let probe_perm = mac_write_probe_error("/Applications", ioerr::new(ioerr::ErrorKind::PermissionDenied, "Permission denied"))
+  let (st_pperm, _, drop_pperm) = mac_relaunch_failure_info(MacApplyError::Failed(probe_perm))
+  debug_assert(st_pperm == "permission_required" && drop_pperm, "PermissionDenied probe -> permission_required + drop_pending")
+  let probe_full = mac_write_probe_error("/Applications", ioerr::new(ioerr::ErrorKind::StorageFull, "No space left on device"))
+  let (st_pfull, msg_pfull, drop_pfull) = mac_relaunch_failure_info(MacApplyError::Failed(probe_full))
+  debug_assert(st_pfull == "error" && msg_pfull.contains("No space left on device") && !drop_pfull, "StorageFull probe keeps pending.json")
+  let probe_path_tricky = mac_write_probe_error("/Users/lin/not writable", ioerr::new(ioerr::ErrorKind::StorageFull, "No space left on device"))
+  let (st_ptricky, msg_ptricky, drop_ptricky) = mac_relaunch_failure_info(MacApplyError::Failed(probe_path_tricky))
+  debug_assert(st_ptricky == "error" && msg_ptricky.contains("No space left on device") && !drop_ptricky, "StorageFull under path containing 'not writable' stays error and keeps pending.json")
+}
+
+test "record_mac_relaunch_failure_status persists status.json, drops unrecoverable pending, and preserves retryable or newer offers" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "mac-relaunch-status")
+  let user_data = path_join(tmp, "profile")
+  let install = path_join(tmp, "Zan.app")
+  must_ok(fs_result(fs_ops::mkdir_p(path_join(install, "Contents/Resources"), mode=493)))
+  let staged = path_join(user_data, "updates/staged/.zan-release-1/Zan.app")
+  let pending = PendingAppUpdate::{
+    version: "0.5.9", from_version: "0.5.8", delta_from_version: "0.5.8", engine_version: "m160",
+    tree_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    staged_path: staged, install_path: install, running_bundle_path: install,
+    method: "delta", installer_sha256: "", envelope_path: "",
+    downloaded_bytes: 10L, full_archive_bytes: 100L, ready_at: "", swapped: false, resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+
+  // Foreign-target errors are ignored without touching status.json or pending.json.
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("pending update targets another installation"))
+  debug_assert(fs::stat(w, update_status_file(user_data)).is_err(), "foreign target writes no status")
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "foreign target keeps pending")
+
+  // Retryable Busy writes error status with guidance and keeps pending.json for retry.
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Busy)
+  let busy_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(busy_st.state == "error" && busy_st.available_version == "0.5.9" && busy_st.layer == "delta", "busy status fields")
+  debug_assert(busy_st.current_version == "0.5.8" && busy_st.message.contains("still open"), "busy fallback version and message")
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "busy keeps pending.json")
+
+  // Transient I/O / ENOSPC writes error status and keeps pending.json for retry.
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("ditto failed: No space left on device"))
+  let io_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(io_st.state == "error" && io_st.message.contains("No space left on device"), "transient IO status")
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "transient IO keeps pending.json")
+
+  // Bundle version file overrides pending.from_version; unrecoverable tree mismatch drops pending.json.
+  write_fake(w, path_join(install, "Contents/Resources/zan-version.json"), "{\"version\":\"0.5.7\"}")
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("staged treeSha256 mismatch: got a want b"))
+  let verify_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(verify_st.state == "error" && verify_st.current_version == "0.5.7", "reads bundle zan-version.json")
+  debug_assert(verify_st.message.contains("couldn’t be verified"), "verify failure message")
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_err(), "unrecoverable verify failure drops pending.json")
+
+  // If pending.json was already consumed (removed) on disk, a stale failure does not overwrite completed status.json.
+  must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
+    ..verify_st, state: "up_to_date", current_version: "0.5.9", bundle_version: "0.5.9", available_version: "", message: "Updated to Zan 0.5.9.", source: "",
+  })))
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("codesign failed: stale"))
+  let completed = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(completed.state == "up_to_date" && completed.current_version == "0.5.9", "consumed pending never overwrites completed status")
+
+  // Read-only install writes readonly_install and drops pending.json.
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed(
+    "Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update.",
+  ))
+  let ro_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(ro_st.state == "readonly_install" && ro_st.message.contains("Applications"), "readonly_install status")
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_err(), "readonly_install drops pending.json")
+
+  // Non-writable install writes permission_required and drops pending.json.
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed(
+    "parent directory is not writable by current user: /Applications",
+  ))
+  let perm_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(perm_st.state == "permission_required" && perm_st.message.contains("permission"), "permission_required status")
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_err(), "permission_required drops pending.json")
+
+  // rename_exchange EPERM/EACCES writes permission_required with source="relaunch" and preserves pending.json for retry.
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(pending)))
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed(
+    "rename_exchange failed: Operation not permitted",
+  ))
+  let eperm_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(
+    eperm_st.state == "permission_required" && eperm_st.source == "relaunch" && eperm_st.message.contains("App Management"),
+    "EPERM permission_required status with relaunch source",
+  )
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "EPERM keeps pending.json for retry after granting permission")
+
+  // Real swapped=false -> swapped=true transition on disk: caller passed pre-swap pending (swapped=false),
+  // but disk pending.json already flipped to swapped=true before post-swap finish failed. Must keep pending.json!
+  let disk_swapped = PendingAppUpdate::{ ..pending, swapped: true }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(disk_swapped)))
+  must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
+    ..verify_st, state: "staged_app", available_version: "0.5.9", message: "pre-swap status", source: "",
+  })))
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("codesign failed: post-swap"))
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "disk swapped=true pending.json is preserved even when caller snapshot had swapped=false")
+  let after_swapped = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(after_swapped.state == "staged_app", "disk swapped=true does not overwrite status")
+
+  // If writing status.json fails, pending.json is NOT removed (write-first ordering).
+  let blocked_data = path_join(tmp, "blocked-status")
+  must_ok(mac_write_json(mac_pending_path(blocked_data), marshal_pending_app_update(pending)))
+  must_ok(io_result(fs::create_dir(w, update_status_file(blocked_data))))
+  record_mac_relaunch_failure_status(w, blocked_data, install, pending, MacApplyError::Failed("staged treeSha256 mismatch: got a want b"))
+  debug_assert(fs::stat(w, mac_pending_path(blocked_data)).is_ok(), "failed status.json write preserves pending.json")
+
+  // If a newer offer B replaced pending.json while A was failing, keep B's status and pending.json.
+  let offer_b = PendingAppUpdate::{ ..pending, version: "0.5.10", tree_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+  must_ok(mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(offer_b)))
+  must_ok(write_update_status(user_data, marshal_update_status(UpdateStatus::{
+    ..verify_st, state: "staged_app", available_version: "0.5.10", message: "offer B ready", source: "",
+  })))
+  record_mac_relaunch_failure_status(w, user_data, install, pending, MacApplyError::Failed("codesign failed: bad"))
+  let preserved = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
+  debug_assert(preserved.state == "staged_app" && preserved.available_version == "0.5.10", "keep offer B status")
+  debug_assert(fs::stat(w, mac_pending_path(user_data)).is_ok(), "keep offer B pending.json")
+
+  // End-to-end relaunch_updater on a failing macOS apply writes status.json and clears invalid pending.json.
+  let e2e_data = path_join(tmp, "e2e-fail")
+  let target = path_join(tmp, "fake-zan.sh")
+  write_fake(w, target, "#!/bin/sh\nexit 0\n")
+  must_ok(fs_result(fs_ops::chmod(target, 493)))
+  relaunch_ui_pending(w, e2e_data, target, "", false, "")
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: e2e_data, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: "",
+  }))
+  let e2e_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(e2e_data)))))
+  debug_assert(e2e_st.state == "error" && e2e_st.message.contains("couldn’t be verified"), "relaunch_updater persists mac failure status")
+  debug_assert(fs::stat(w, mac_pending_path(e2e_data)).is_err(), "relaunch_updater clears invalid pending.json")
+
+  // Wait-pid timeout (e.g. user cancelled quit) writes error status and keeps pending.json for retry.
+  let to_data = path_join(tmp, "wait-timeout")
+  relaunch_ui_pending(w, to_data, target, path_join(tmp, "staged/Zan.app"), false, "")
+  let holder = must_ok(io_result(proc::start(w, ["/bin/sh", "-c", "cat >/dev/null"], proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe,
+  })))
+  let hold_pid = proc::child_pid(holder)
+  let timed_out = relaunch_updater(w, RelaunchOptions::{
+    user_data: to_data, wait_pid: hold_pid, target, running_bundle_dir: "", timeout_ms: 150, ui_program: "",
+  })
+  proc::child_close_stdin(w, holder)
+  let _ = proc::child_wait(w, holder)
+  proc::child_close(w, holder)
+  debug_assert(timed_out.is_err(), "wait_pid timeout returns Err")
+  let to_st = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(to_data)))))
+  debug_assert(to_st.state == "error" && to_st.message.contains("didn’t quit in time"), "wait_pid timeout persists readable status.json")
+  debug_assert(fs::stat(w, mac_pending_path(to_data)).is_ok(), "wait_pid timeout preserves pending.json for retry")
+
+  // Contention with apply.lock: if another apply_mac_update holds apply.lock, failure persistence skips without overwriting status or pending.
+  let lock_data = path_join(tmp, "apply-lock-held")
+  must_ok(mac_write_json(mac_pending_path(lock_data), marshal_pending_app_update(pending)))
+  let apply_lock_path = path_join(lock_data, "updates/apply.lock")
+  let ready_path = path_join(tmp, "apply-locked.ready")
+  let lock_script = "import fcntl, sys\nf = open(sys.argv[1], 'wb')\nfcntl.flock(f, fcntl.LOCK_EX)\ntry:\n    fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept OSError:\n    pass\nopen(sys.argv[2], 'w').write('1')\nsys.stdin.read()\n"
+  let lock_holder = must_ok(io_result(proc::start(w, ["python3", "-c", lock_script, apply_lock_path, ready_path], proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Pipe,
+  })))
+  let lock_deadline = proc::monotonic_ms(w) + 5000L
+  while fs::stat(w, ready_path).is_err() && proc::monotonic_ms(w) < lock_deadline {
+    sleep_ms(w, 20)
+  }
+  debug_assert(fs::stat(w, ready_path).is_ok(), "apply.lock holder became ready")
+  record_mac_relaunch_failure_status(w, lock_data, install, pending, MacApplyError::Failed("staged treeSha256 mismatch: got a want b"))
+  proc::child_close_stdin(w, lock_holder)
+  let _ = proc::child_wait(w, lock_holder)
+  proc::child_close(w, lock_holder)
+  debug_assert(fs::stat(w, update_status_file(lock_data)).is_err(), "held apply.lock skips writing error status.json")
+  debug_assert(fs::stat(w, mac_pending_path(lock_data)).is_ok(), "held apply.lock skips removing pending.json")
+
+  // Mismatched pending.installPath: relaunch_updater records non-empty applyError in last-relaunch.json
+  // without silently succeeding or deleting the other installation's pending.json.
+  let foreign_data = path_join(tmp, "foreign-install")
+  let foreign_install = path_join(tmp, "Other/Zan.app")
+  relaunch_ui_pending(w, foreign_data, foreign_install, path_join(tmp, "staged/Zan.app"), false, "")
+  must_ok(relaunch_updater(w, RelaunchOptions::{
+    user_data: foreign_data, wait_pid: relaunch_ui_exited_pid(w), target, running_bundle_dir: "", timeout_ms: 5000, ui_program: "",
+  }))
+  let foreign_diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(foreign_data, "updates/last-relaunch.json")))))
+  let foreign_err = must_ok(obj_str(foreign_diag, "applyError"))
+  debug_assert(
+    foreign_err.contains("pending update targets another installation") && foreign_err.contains(foreign_install) && foreign_err.contains(target),
+    "mismatched installPath writes diagnostic applyError: " + foreign_err,
+  )
+  debug_assert(fs::stat(w, mac_pending_path(foreign_data)).is_ok(), "mismatched installPath preserves foreign pending.json")
+  debug_assert(fs::stat(w, update_status_file(foreign_data)).is_err(), "mismatched installPath does not overwrite status.json")
+  let _ = fs::remove_all(w, tmp)
+}

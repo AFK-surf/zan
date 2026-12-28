@@ -1,0 +1,7 @@
+///| zan-updater.exe for the Windows E2E tests only, never packaged: it also trusts
+///| ZAN_TEST_PINNED_KEY_B64 and, while unsigned itself, unsigned Setups (Go's zan_test_keys build).
+import "zan_updater_core"
+
+pub fn main(w : World) -> Int {
+  zan_updater_core::updater_main(w, true)
+}

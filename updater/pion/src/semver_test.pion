@@ -1,0 +1,54 @@
+///| Unit tests for `semver.pion` (`parse_semver`, `compare_semver`, `validate_installer_version`).
+
+fn must_ok[T](r : Result[T, String]) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("expected Ok, got Err: " + e)
+  }
+}
+
+test "parse_semver valid and edge forms including Unicode spaces" {
+  let a = must_ok(parse_semver("0.3.1"))
+  debug_assert(a.major == 0L && a.minor == 3L && a.patch == 1L && a.prerelease == "", "basic")
+  let b = must_ok(parse_semver("  v1.2.3-rc.1+build.99  "))
+  debug_assert(b.major == 1L && b.minor == 2L && b.patch == 3L && b.prerelease == "rc.1", "v+pre+build")
+  let nbsp = must_ok(parse_semver("\u{00a0}v1.2.3\u{3000}"))
+  debug_assert(nbsp.major == 1L && nbsp.minor == 2L && nbsp.patch == 3L, "Unicode NBSP + ideographic space")
+  let c = must_ok(parse_semver("1.0.0+meta-ignored"))
+  debug_assert(c.major == 1L && c.prerelease == "", "plus before dash strips build meta")
+  let d = must_ok(parse_semver("0.0.0-alpha.beta.1"))
+  debug_assert(d.prerelease == "alpha.beta.1", "multi-dot prerelease")
+}
+
+test "parse_semver rejects invalid versions" {
+  let bad = ["", "   ", "\u{00a0}", "v", "1.2", "1.2.3.4", "1.2.", "a.b.c", "-1.0.0", "1.-2.0", "1.2.-3", "1.2.3-", "V1.2.3", "vv1.2.3", "1.2.999999999999999999999"]
+  for s in bad {
+    debug_assert(parse_semver(s) is Err(_), "expected Err for: " + s)
+  }
+}
+
+test "compare_semver ordering parity" {
+  debug_assert(compare_semver("0.3.1", "0.3.0") == Ok(1), "patch")
+  debug_assert(compare_semver("0.3.0", "0.3.0") == Ok(0), "equal")
+  debug_assert(compare_semver("\u{00a0}1.2.3", "1.2.3") == Ok(0), "NBSP trimmed")
+  debug_assert(compare_semver("v0.3.0+abc", "0.3.0+xyz") == Ok(0), "v and build ignored")
+  debug_assert(compare_semver("0.3.1-rc.1", "0.3.1") == Ok(-1), "pre < release")
+  debug_assert(compare_semver("0.3.1", "0.3.1-rc.1") == Ok(1), "release > pre")
+  debug_assert(compare_semver("0.3.1-rc.2", "0.3.1-rc.1") == Ok(1), "numeric pre")
+  debug_assert(compare_semver("0.3.1-rc.10", "0.3.1-rc.2") == Ok(1), "numeric 10 > 2")
+  debug_assert(compare_semver("0.3.4-preview.99999999999999", "0.3.4-preview.100000000000000") == Ok(-1), "int64 numeric pre")
+  debug_assert(compare_semver("0.3.1-1", "0.3.1-alpha") == Ok(-1), "num < alpha")
+  debug_assert(compare_semver("0.3.1-alpha", "0.3.1-1") == Ok(1), "alpha > num")
+  debug_assert(compare_semver("0.3.1-alpha", "0.3.1-alpha.1") == Ok(-1), "shorter pre < longer")
+  debug_assert(compare_semver("0.10.0", "0.3.9") == Ok(1), "minor numeric")
+  debug_assert(compare_semver("bad", "0.3.0") is Err(_), "err propagated")
+}
+
+test "validate_installer_version parity" {
+  for good in ["0.4.6", "2026.12.08_1", "0.3.4-preview.2", "A1", "12345678901234567890123456789012"] {
+    debug_assert(validate_installer_version(good) is Ok(_), "expected valid: " + good)
+  }
+  for bad in ["", "123456789012345678901234567890123", "../0.4.6", "0.4..6", "0.4.6.", "0.4.6 ", "-0.4.6", ".0.4.6", "0.4/6", "0.4\\6", "CON", "nul.1", "com1.0", "LPT9"] {
+    debug_assert(validate_installer_version(bad) is Err(_), "expected invalid: " + bad)
+  }
+}

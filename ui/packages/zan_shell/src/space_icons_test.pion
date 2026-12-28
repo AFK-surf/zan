@@ -1,0 +1,1130 @@
+// The Spaces' icons at the sidebar's foot, as Arc's Space bar: every Space a button with its icon (a glyph, an emoji,
+// or a dot for none), the active one in its color, the others gray (an emoji grayed and faded), few spread about 34pt apart and
+// more packed closer down to 23pt; beyond that the strip scrolls horizontally (and the Icon Rail vertically) with soft
+// edge fades, always keeping the active Space's icon in view.
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "ui"
+import "view"
+
+/// The `k`-th Space's icon: a glyph, an emoji, or none, in turn.
+fn spi_icon(k : Int) -> String {
+  match k % 3 {
+    0 => "icon:flask"
+    1 => "🚀"
+    _ => ""
+  }
+}
+
+/// `n` Spaces ("s0" ... named "Space k"), icons in turn (spi_icon), Space 0 on Paper and the others in a color each,
+/// the `active`-th active.
+/// (`keys`: the keys the host binds to each of the first nine Spaces, its place after them, as `⌃` gives `⌃1`; ""
+/// binds none. `profile`: the one Profile's name. `long`: rather long names.)
+/// `extra`: more of the snapshot's own keys, each led by its comma (how the host shows the sidebar, the gap it keeps
+/// beside the page).
+fn spi_snapshot(n : Int, active : Int, dark~ : Bool = false, width~ : Int = 240, keys~ : String = "", profile~ : String = "Default", long~ : Bool = false, extra~ : String = "") -> String {
+  let colors = ["#D11149", "#1A8FE3", "#2E9E5B", "#8E44AD", "#E67E22", "#16A085", "#C0392B", "#2C3E50"]
+  let sps : Array[String] = []
+  for k in 0..<n {
+    let theme = if k == 0 { "" } else { ",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.4,\"color\":\"\{colors[k % colors.length()]}\"}]}" }
+    let name = if long { "A Space with a rather long name \{k}" } else { "Space \{k}" }
+    let bound = if keys != "" && k < 9 { ",\"shortcut\":\"\{keys}\{k + 1}\"" } else { "" }
+    sps.push("{\"id\":\"s\{k}\",\"name\":\"\{name}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"\{bound}\{theme}}")
+  }
+  "{\"windowId\":\"w-icons\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarWidth\":\{width}\{extra},\"profiles\":[{\"id\":\"Default\",\"name\":\"\{profile}\",\"active\":true}],\"spaces\":[" +
+  sps.join(",") +
+  "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
+}
+
+fn spi_tester(store : SidebarStore, w : Double) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64, transitions_only=true, platform=3, keys=3)
+}
+
+/// The Space buttons shown, left to right: (index, x, y, w, h).
+fn spi_buttons(t : ui::Tester) -> Array[(Int, Double, Double, Double, Double)] {
+  let out : Array[(Int, Double, Double, Double, Double)] = []
+  for k in 0..<40 {
+    match t.query(view::Role::Button, label="Space Space \{k}") {
+      Some(b) => {
+        let (x, y, w, h) = b.rect
+        let mut i = out.length()
+        out.push((k, x, y, w, h))
+        while i > 0 && out[i - 1].1 > x {
+          out[i] = out[i - 1]
+          i -= 1
+        }
+        out[i] = (k, x, y, w, h)
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+/// What holds node `id`, from it up to the window's root.
+fn spi_holders(id : view::NodeId) -> Array[view::View] {
+  let out : Array[view::View] = []
+  match ui::view_tree() {
+    Some(tr) => {
+      let mut at = tr.view_of(id)
+      while at is Some(v) {
+        out.push(v)
+        at = v.parent()
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+/// A glyph or words drawn in the rectangle `r` (its middle in it, shown or not), if any is: what a button there holds.
+fn spi_drawn_in(t : ui::Tester, r : (Double, Double, Double, Double)) -> Option[view::NodeId] {
+  for d in t.drawn() {
+    if d.shapes.length() == 0 && d.words == "" { continue }
+    let cx = d.x + d.w / 2.0
+    let cy = d.y + d.h / 2.0
+    if cx >= r.0 && cx <= r.0 + r.2 && cy >= r.1 && cy <= r.1 + r.3 { return Some(d.id) }
+  }
+  None
+}
+
+/// The strip the foot gives its Spaces, as the layout left it: where the part of the foot's bar that holds them starts
+/// and how wide it is (x, width). Found in the tree alone, as what the bar holds on the way down to a Space's button
+/// (the bar: the first thing that holds both a Space's button and the Library's): nothing here says how many buttons
+/// the foot has, how wide they are or what is between them.
+fn spi_strip(t : ui::Tester) -> (Double, Double) {
+  guard spi_drawn_in(t, t.get(view::Role::Button, label="Space Space 0").rect) is Some(in_space) &&
+    spi_drawn_in(t, t.get(view::Role::Button, label="Library").rect) is Some(in_library) else {
+    debug_assert(false, "a Space's button and the Library's each draw something")
+    return (0.0, 0.0)
+  }
+  let space = spi_holders(in_space)
+  let library = spi_holders(in_library)
+  for i in 1..<space.length() {
+    let id = space[i].id()
+    for h in library {
+      if h.id().at == id.at && h.id().gen == id.gen {
+        let (x, _, w, _) = space[i - 1].laid_window_now()
+        return (x, w)
+      }
+    }
+  }
+  debug_assert(false, "the foot's bar holds both the Spaces and the Library's button")
+  (0.0, 0.0)
+}
+
+/// The room the Spaces are laid out in (x, width): the strip but a focus ring's reach at each of its ends, kept clear
+/// so the ring round the first Space's face and the last's is drawn whole in what scrolls the row.
+fn spi_room(t : ui::Tester) -> (Double, Double) {
+  let (x, w) = spi_strip(t)
+  (x + shell_ui::SHELL_FOCUS_RING_REACH, w - 2.0 * shell_ui::SHELL_FOCUS_RING_REACH)
+}
+
+/// The saturation node `id` is drawn at: its own times every node's above it (View::saturation composes down).
+fn spi_saturation(id : view::NodeId) -> Double {
+  match ui::view_tree() {
+    Some(tr) => {
+      let mut s = 1.0
+      let mut at = tr.view_of(id)
+      while at is Some(v) {
+        s = s * tr.saturation_of(v.id())
+        at = v.parent()
+      }
+      s
+    }
+    None => 1.0
+  }
+}
+
+/// Whether node `id` says it is a muted icon (View::muted_icon on it or on a node above it).
+fn spi_muted(id : view::NodeId) -> Bool {
+  match ui::view_tree() {
+    Some(tr) => tr.node_in_muted_icon(id)
+    None => false
+  }
+}
+
+/// The mark drawn in each Space button: (index, what ("glyph", "emoji" or "dot"), its color, its opacity, its centre
+/// x, y, its saturation, whether it says it is a muted icon).
+fn spi_marks(t : ui::Tester) -> Array[(Int, String, Int64, Double, Double, Double, Double, Bool)] {
+  let bs = spi_buttons(t)
+  let out : Array[(Int, String, Int64, Double, Double, Double, Double, Bool)] = []
+  for d in t.drawn() {
+    let cx = d.x + d.w / 2.0
+    let cy = d.y + d.h / 2.0
+    let what = if d.alpha <= 0.001 {
+      ""
+    } else if d.shapes.length() > 0 && (d.tint & 0xFFL) > 0L {
+      "glyph"
+    } else if d.words != "" {
+      "emoji"
+    } else if d.w >= shell_ui::SPACE_ICON_COMPACT_DOT - 0.1 && d.w <= shell_ui::SPACE_ICON_DOT + 0.1 && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
+      "dot"
+    } else {
+      ""
+    }
+    if what == "" { continue }
+    for b in bs {
+      if cx >= b.1 && cx <= b.1 + b.3 && cy >= b.2 && cy <= b.2 + b.4 {
+        let color = if what == "glyph" { d.tint } else if what == "dot" { d.ground } else { d.ink }
+        out.push((b.0, what, color, d.alpha, cx, cy, spi_saturation(d.id), spi_muted(d.id)))
+      }
+    }
+  }
+  out
+}
+
+/// The Spaces whose mark (a glyph, an emoji or a dot) says it is a muted icon, by index.
+fn spi_muted_marks(t : ui::Tester) -> Array[Int] {
+  let out : Array[Int] = []
+  for m in spi_marks(t) { if m.7 { out.push(m.0) } }
+  out
+}
+
+/// Whether anything a Space button holds, shown or not (the glyph a compact strip keeps hidden under its dot too),
+/// says it is a muted icon.
+fn spi_any_muted(t : ui::Tester) -> Bool {
+  let bs = spi_buttons(t)
+  let mut any = false
+  for d in t.drawn() {
+    let cx = d.x + d.w / 2.0
+    let cy = d.y + d.h / 2.0
+    for b in bs {
+      if cx >= b.1 && cx <= b.1 + b.3 && cy >= b.2 && cy <= b.2 + b.4 && spi_muted(d.id) { any = true }
+    }
+  }
+  any
+}
+
+/// `xs` as words ("0, 3").
+fn spi_ints(xs : Array[Int]) -> String {
+  let out : Array[String] = []
+  for x in xs { out.push("\{x}") }
+  out.join(", ")
+}
+
+fn spi_fmt(ms : Array[(Int, String, Int64, Double, Double, Double, Double, Bool)]) -> String {
+  let out : Array[String] = []
+  for m in ms { out.push("\{m.0}:\{m.1} \{m.2} a\{m.3} s\{m.6} m\{m.7}") }
+  out.join(" | ")
+}
+
+/// Asserts what the foot shows of `n` Spaces with the `active`-th active, at rest, `w` wide.
+fn spi_assert_rest(t : ui::Tester, n : Int, active : Int, dark : Bool, w : Double, tag : String) -> Unit {
+  let bs = spi_buttons(t)
+  debug_assert(bs.length() == n, "\{tag}: every Space a button (\{bs.length()})")
+  let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+  let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+  let pitch = bs[0].3
+  debug_assert(pitch >= shell_ui::SPACE_ICON_PITCH_MIN && pitch <= shell_ui::SPACE_ICON_PITCH_MAX, "\{tag}: 23 to 34pt apart (\{pitch})")
+  for i, b in bs {
+    debug_assert(b.0 == i, "\{tag}: slot \{i} is Space \{i} (got \{b.0})")
+    debug_assert(b.3 == pitch && b.4 == 32.0, "\{tag}: Space \{i} a \{pitch} x 32 button (\{b.3} x \{b.4})")
+    debug_assert(b.1 >= lx + lw - 0.01 && b.1 + b.3 <= rx + 0.01, "\{tag}: Space \{i} between Library and Create New")
+    if i > 0 {
+      debug_assert((b.1 - bs[i - 1].1 - pitch).abs() < 0.01, "\{tag}: Space \{i} right after Space \{i - 1}")
+    }
+  }
+  // (the row in the middle between the foot's buttons)
+  let mid = (bs[0].1 + bs[n - 1].1 + pitch) / 2.0
+  debug_assert((mid - (lx + lw + rx) / 2.0).abs() <= 1.0, "\{tag}: the icons centred between Library and Create New (\{mid} vs \{(lx + lw + rx) / 2.0})")
+  let ms = spi_marks(t)
+  debug_assert(ms.length() == n, "\{tag}: one mark in each button (\{spi_fmt(ms)})")
+  let rest = shell_ui::space_icon_rest_ink(dark, 0.0)
+  for m in ms {
+    let want = if spi_icon(m.0) == "" { "dot" } else if spi_icon(m.0).starts_with("icon:") { "glyph" } else { "emoji" }
+    debug_assert(m.1 == want, "\{tag}: Space \{m.0} drawn as its \{want} (\{m.1})")
+    let b = bs[m.0]
+    debug_assert((m.4 - (b.1 + b.3 / 2.0)).abs() < 0.6 && (m.5 - (b.2 + b.4 / 2.0)).abs() < 0.6, "\{tag}: Space \{m.0}'s mark centred in its button")
+    // (only an emoji not active gives up its colors: a glyph and a dot are inked gray, never desaturated)
+    if m.1 == "emoji" && m.0 != active {
+      debug_assert(m.6 <= 0.001, "\{tag}: Space \{m.0}'s emoji in grays (saturation \{m.6})")
+    } else {
+      debug_assert(m.6 >= 0.999, "\{tag}: Space \{m.0}'s \{m.1} in full color (saturation \{m.6})")
+    }
+    if m.0 == active {
+      if m.1 != "emoji" {
+        debug_assert(m.2 != rest && (m.2 & 0xFFL) == 0xFFL, "\{tag}: the active Space's \{m.1} in its color (\{m.2})")
+        // (on Paper the frame's ink, else the Space's own color)
+        if m.0 == 0 {
+          debug_assert(m.2 == ((shell_ui::shell_frame_ink(dark) & 0xFFFFFF00L) | 0xFFL), "\{tag}: on Paper the frame's ink (\{m.2})")
+        }
+      } else {
+        debug_assert(m.3 >= 0.99, "\{tag}: the active Space's emoji whole (\{m.3})")
+      }
+    } else if m.1 == "emoji" {
+      let faded = shell_ui::space_icon_emoji_rest(dark)
+      debug_assert((m.3 - faded).abs() <= 0.01, "\{tag}: Space \{m.0}'s emoji faded to \{faded} (\{m.3})")
+    } else {
+      debug_assert(m.2 == rest, "\{tag}: Space \{m.0}'s \{m.1} gray (\{m.2} vs \{rest})")
+    }
+  }
+  // (in dark, on a Space's own color, the active glyph as drawn stands Arc's 3:1 off a glyph not active as drawn, laid
+  // on the frame's gray and on the Space's tint of it: told apart by its lightness, never its hue alone)
+  if dark && active != 0 && spi_icon(active).starts_with("icon:") {
+    let colors = ["#D11149", "#1A8FE3", "#2E9E5B", "#8E44AD", "#E67E22", "#16A085", "#C0392B", "#2C3E50"]
+    let clean = proto::space_theme_parse_hex(colors[active % colors.length()]).unwrap_or(0L)
+    let mut lit = 0L
+    let resting : Array[Int64] = []
+    for m in ms {
+      if m.1 == "glyph" { if m.0 == active { lit = m.2 } else { resting.push(m.2) } }
+    }
+    debug_assert(resting.length() > 0, "\{tag}: a glyph not active beside the active one")
+    for r in resting {
+      for ground in [0x2C2C2EFFL, shell_ui::shell_mix(0x2C2C2EFFL, (clean & 0xFFFFFF00L) | 0xFFL, 0.30)] {
+        let apart = ui::contrast_ratio(lit, lg::over(ground, r))
+        debug_assert(apart >= shell_ui::SPACE_ICON_ACTIVE_APART, "\{tag}: the active glyph \{lit} stands \{shell_ui::SPACE_ICON_ACTIVE_APART}:1 off a resting one \{r} on \{ground} (\{apart})")
+      }
+    }
+  }
+  // (a glyph not active is drawn fainter than an icon is asked to be, light and dark, and says so (View::muted_icon);
+  // the active one, an emoji and a dot say nothing, and are held as ever)
+  for m in ms {
+    let want = m.1 == "glyph" && m.0 != active
+    debug_assert(m.7 == want, "\{tag}: Space \{m.0}'s \{m.1} says it is muted: \{want} (\{m.7})")
+  }
+  let faults = t.contrast_faults()
+  debug_assert(faults.length() == 0, "\{tag} contrast faults: \{faults.join(" | ")}")
+  debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
+  match t.idle_said() {
+    Some(why) => debug_assert(false, "\{tag}: at rest nothing asks for a frame (\{why})")
+    None => ()
+  }
+  let _ = w
+}
+
+test "Space icons: 1, 3, 5 and 6 Spaces at 240pt, 6 at the 235pt a sidebar is by default, 8 at 320pt, glyph, emoji and none, first, middle and last active, light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      // (six in a sidebar as wide as it comes, and in 240pt: 24 and 25pt apart between the foot's two buttons, where
+      // they were dots while the foot still kept the room of a button it no longer has)
+      for nw in [(1, 240), (3, 240), (5, 240), (6, 240), (6, 235), (8, 320)] {
+        let (n, w) = nw
+        let calls : Array[String] = []
+        let store = SidebarStore::new(7801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, 0, dark=dark, width=w)))
+        let t = spi_tester(store, w.to_double())
+        t.run_for(400.0)
+        for active in [0, n / 2, n - 1, 0] {
+          store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, active, dark=dark, width=w)))
+          t.run_for(400.0)
+          spi_assert_rest(t, n, active, dark, w.to_double(), "\{if dark { "dark" } else { "light" }} \{n} Spaces at \{w}pt, Space \{active} active")
+        }
+        if n > 1 {
+          t.click(view::Role::Button, label="Space Space \{n - 1}")
+          debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "s\{n - 1}")), "\{n} Spaces: an icon switches to its Space")
+        }
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Space icons: 8 Spaces at 240pt use Arc compact dot-icon bar (no scroll, hover reveals icon, 200ms crossfade on switch & swipe) and 15 Spaces fall back to 12pt scroll in light and dark" {
+  with_zan_test_globals(fn() {
+    let p3 = {
+      let store = SidebarStore::new(7802, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let p = spi_buttons(t)[0].3
+      t.dispose()
+      p
+    }
+    debug_assert(p3 == shell_ui::SPACE_ICON_PITCH_MAX, "three Spaces 34pt apart (\{p3})")
+    // 1) 8 Spaces @240pt: compact mode, ALL 8 fit without scrolling, active shows colored icon, rest uniform 4.5pt gray dots
+    for dark in [false, true] {
+      let store = SidebarStore::new(7810 + (if dark { 50 } else { 0 }), fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 0, dark=dark, width=240)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+      let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+      let rest_ink = shell_ui::space_icon_dot_ink(dark)
+      let mut first_dot_cx = -1.0
+      let mut last_dot_cx = -1.0
+      // (the strip is all there is between the foot's two buttons, 4pt off each: 160pt of a 240pt sidebar; the
+      // Spaces' room in it, a focus ring's 3pt clear at each end, 154pt)
+      let (strip_x, strip_w) = spi_strip(t)
+      debug_assert((strip_x - (lx + lw + 4.0)).abs() < 0.01 && (strip_x + strip_w - (rx - 4.0)).abs() < 0.01 && strip_w == 160.0, "8 Spaces: the Spaces' strip is all there is between Library and Create New (\{strip_x}+\{strip_w} in \{lx + lw}..\{rx})")
+      let (room_x, room) = spi_room(t)
+      debug_assert(room == 154.0, "8 Spaces: 154pt of room (\{room})")
+      let g8 = shell_ui::space_icons_compact_gap(8, room)
+      let want_dot_w = shell_ui::SPACE_ICON_COMPACT_DOT + g8
+      let want_icon_w = shell_ui::SPACE_ICON_COMPACT_ICON + g8
+      for active in [0, 3, 4, 7] {
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, active, dark=dark, width=240)))
+        t.run_for(400.0)
+        let bs = spi_buttons(t)
+        debug_assert(bs.length() == 8, "8 Spaces (dark=\{dark}): all 8 slots present (\{bs.length()})")
+        // Elastic-width compact cells: dot cells are W_dot+gap, active icon cell is W_icon+gap; the first and the last
+        // have no gap past the row's ends (half a gap less), their marks at the room's two edges
+        for k in 0..<8 {
+          let want_w = (if k == active { want_icon_w } else { want_dot_w }) - (if k == 0 || k == 7 { g8 / 2.0 } else { 0.0 })
+          debug_assert((bs[k].3 - want_w).abs() < 0.25, "8 Spaces active=\{active}: slot \{k} width=\{bs[k].3} vs \{want_w}")
+        }
+        debug_assert((bs[0].1 - room_x).abs() < 0.01 && (bs[7].1 + bs[7].3 - (room_x + room)).abs() < 0.01, "8 Spaces active=\{active}: the row is the room's width, edge to edge (\{bs[0].1}..\{bs[7].1 + bs[7].3} in \{room_x}..\{room_x + room})")
+        // Equal edge-to-edge gaps, and dot-icon center dist = dot-dot center dist + (W_icon - W_dot)/2
+        if active == 4 {
+          let dd = (bs[2].1 + bs[2].3 / 2.0) - (bs[1].1 + bs[1].3 / 2.0)
+          let di = (bs[4].1 + bs[4].3 / 2.0) - (bs[3].1 + bs[3].3 / 2.0)
+          let diff = (shell_ui::SPACE_ICON_COMPACT_ICON - shell_ui::SPACE_ICON_COMPACT_DOT) / 2.0
+          debug_assert((di - dd - diff).abs() < 0.25, "8 Spaces: icon-dot center dist (\{di}) = dot-dot (\{dd}) + \{diff}")
+          first_dot_cx = bs[0].1 + bs[0].3 / 2.0
+          last_dot_cx = bs[7].1 + bs[7].3 / 2.0
+        }
+        // All 8 fit cleanly between Library and Create New (no scroll overflow)
+        debug_assert(bs[0].1 >= lx + lw - 0.5 && bs[7].1 + bs[7].3 <= rx + 0.5, "8 Spaces: all 8 fit in strip without scrolling")
+        let ms = spi_marks(t)
+        for k in 0..<8 {
+          let mut found_dot = false
+          let mut found_icon = false
+          for m in ms {
+            if m.0 == k {
+              if m.1 == "dot" { found_dot = true }
+              if m.1 == "glyph" || m.1 == "emoji" { found_icon = true }
+            }
+          }
+          if k == active {
+            let want_icon = spi_icon(k) != ""
+            debug_assert(found_icon == want_icon && found_dot == !want_icon, "8 Spaces active \{active} (dark=\{dark}): active Space \{k} shows its icon (icon=\{found_icon}, dot=\{found_dot})")
+          } else {
+            debug_assert(found_dot && !found_icon, "8 Spaces active \{active} (dark=\{dark}): inactive Space \{k} is a dot only (dot=\{found_dot}, icon=\{found_icon})")
+          }
+        }
+        // Uniform gray dot ink for inactive Spaces; a revealed emoji keeps its colors in compact mode
+        for m in ms {
+          if m.0 == active && m.1 == "emoji" {
+            debug_assert(m.6 >= 0.999, "8 Spaces: active Space \{m.0}'s emoji in full color (saturation \{m.6})")
+          }
+          if m.0 != active && m.1 == "dot" {
+            debug_assert(m.2 == rest_ink, "8 Spaces: inactive dot \{m.0} uses uniform rest gray (\{m.2} vs \{rest_ink})")
+          }
+          // (a glyph shown in its Space's color at 3:1 on the frame, no further: its neighbours are dots, not rest ink)
+          if m.0 == active && m.1 == "glyph" && m.0 == 3 {
+            let paper = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)
+            let theme = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: 0x8E44ADFFL }] }
+            let want = shell_ui::space_icon_active_ink(theme, dark, beside_rest=false)
+            debug_assert(m.2 == want, "8 Spaces active 3 (dark=\{dark}): the glyph in its Space's 3:1 color (\{m.2} vs \{want})")
+          }
+        }
+        // (the compact strip mutes nothing: the glyph it shows is in its Space's color, the others are hidden under dots)
+        debug_assert(!spi_any_muted(t), "8 Spaces active \{active} (dark=\{dark}): nothing in the compact strip says it is a muted icon")
+        debug_assert(t.scroll_faults().length() == 0, "8 Spaces: 0 scroll faults")
+        debug_assert(t.fanout_faults().length() == 0, "8 Spaces: fanout <= 64")
+        match t.idle_said() {
+          Some(why) => debug_assert(false, "8 Spaces active \{active}: idle at rest (\{why})")
+          None => ()
+        }
+      }
+      // Hovering inside the strip on Space 3 (with Space 4 active):
+      // First & last dot centers stay fixed; Space 3 expands (4.5 -> 16pt) & Space 4 collapses (16 -> 4.5pt) over 190ms ease-out!
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 4, dark=dark, width=240)))
+      t.run_for(400.0)
+      let bs_before = spi_buttons(t)
+      let b3 = bs_before[3]
+      let b4_cx_before = bs_before[4].1 + bs_before[4].3 / 2.0
+      let strip_cy = b3.2 + b3.4 / 2.0
+      t.move_to(b3.1 + b3.3 / 2.0, strip_cy)
+      // Mid-transition (~96ms): both Space 3 and Space 4 are mid-width and partially visible; first & last dots stay fixed!
+      t.run_for(96.0)
+      let bs_mid = spi_buttons(t)
+      debug_assert((bs_mid[0].1 + bs_mid[0].3 / 2.0 - first_dot_cx).abs() < 0.25, "8 Spaces: first dot stays fixed mid-transition")
+      debug_assert((bs_mid[7].1 + bs_mid[7].3 / 2.0 - last_dot_cx).abs() < 0.25, "8 Spaces: last dot stays fixed mid-transition")
+      debug_assert(bs_mid[3].3 > want_dot_w + 2.0 && bs_mid[3].3 < want_icon_w - 1.0, "8 Spaces: Space 3 expands mid-190ms (\{bs_mid[3].3})")
+      debug_assert(bs_mid[4].3 > want_dot_w + 1.0 && bs_mid[4].3 < want_icon_w - 2.0, "8 Spaces: Space 4 collapses mid-190ms (\{bs_mid[4].3})")
+      // Settle after 250ms: Space 3 is full-color glyph at W_icon+gap, Space 4 is W_dot+gap, NO tooltip!
+      t.run_for(250.0)
+      debug_assert(t.query(view::Role::Tooltip, label="Space 3") is None, "8 Spaces compact (dark=\{dark}): no tooltip in compact mode")
+      let bs_after = spi_buttons(t)
+      debug_assert((bs_after[0].1 + bs_after[0].3 / 2.0 - first_dot_cx).abs() < 0.25, "8 Spaces: first dot stays fixed after hover")
+      debug_assert((bs_after[7].1 + bs_after[7].3 / 2.0 - last_dot_cx).abs() < 0.25, "8 Spaces: last dot stays fixed after hover")
+      debug_assert((bs_after[3].3 - want_icon_w).abs() < 0.25, "8 Spaces: hovered Space 3 expanded to W_icon+gap")
+      debug_assert((bs_after[4].3 - want_dot_w).abs() < 0.25, "8 Spaces: former active Space 4 collapsed to W_dot+gap")
+      let b4_cx_after = bs_after[4].1 + bs_after[4].3 / 2.0
+      debug_assert((b4_cx_after - b4_cx_before).abs() > 4.0, "8 Spaces: Space 4 center shifted smoothly as Space 3 expanded")
+      let mut s3_glyph = false
+      let mut s3_color = 0L
+      let mut s4_dot = false
+      for m in spi_marks(t) {
+        if m.0 == 3 && m.1 == "glyph" { s3_glyph = true; s3_color = m.2 }
+        if m.0 == 4 && m.1 == "dot" { s4_dot = true }
+      }
+      debug_assert(s3_glyph && s3_color != rest_ink && s4_dot, "8 Spaces (dark=\{dark}): hovered Space 3 full-color glyph, Space 4 dot")
+      // Click-switch (Space 4 -> Space 3): Space 3 stays full immediately; old active Space 4 snaps to 2x dot (no icon fade) and shrinks over ~110ms
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 3, dark=dark, width=240)))
+      t.frame(ms=16.0)
+      let bs_click = spi_buttons(t)
+      let b4_click_cx = bs_click[4].1 + bs_click[4].3 / 2.0
+      let mut s4_emoji_on_click = false
+      let mut s4_dot_w_16 = 0.0
+      for d in t.drawn() {
+        let cx = d.x + d.w / 2.0
+        let cy = d.y + d.h / 2.0
+        if (cy - strip_cy).abs() > 16.0 { continue }
+        if d.words != "" && d.alpha > 0.05 && (cx - b4_click_cx).abs() < 6.0 { s4_emoji_on_click = true }
+        if d.w >= shell_ui::SPACE_ICON_COMPACT_DOT - 0.2 && d.w <= shell_ui::SPACE_ICON_COMPACT_DOT * 2.1 && (d.h - d.w).abs() < 0.2 && d.radius > 0.0 && (cx - b4_click_cx).abs() < 2.0 {
+          s4_dot_w_16 = d.w
+        }
+      }
+      debug_assert(!s4_emoji_on_click, "8 Spaces (dark=\{dark}): old active Space 4 has zero icon fade-out on click")
+      debug_assert(s4_dot_w_16 > shell_ui::SPACE_ICON_COMPACT_DOT * 1.4, "8 Spaces (dark=\{dark}): old active Space 4 pops to ~2x dot on click (w@16ms=\{s4_dot_w_16})")
+      t.run_for(300.0)
+      // Leaving the strip keeps active Space 3 expanded and Space 4 as normal 4.5pt dot
+      t.move_to(4.0, 4.0)
+      t.run_for(300.0)
+      let mut s3_glyph_after = false
+      let mut s4_dot_after = false
+      for m in spi_marks(t) {
+        if m.0 == 3 && m.1 == "glyph" { s3_glyph_after = true }
+        if m.0 == 4 && m.1 == "dot" { s4_dot_after = true }
+      }
+      debug_assert(s3_glyph_after && s4_dot_after, "8 Spaces (dark=\{dark}): leaving strip keeps active Space 3 icon and Space 4 dot")
+      // Hovering Space 1 (an emoji, not active) reveals it in its own colors, as a revealed glyph takes its vivid ink
+      let b1 = spi_buttons(t)[1]
+      t.move_to(b1.1 + b1.3 / 2.0, strip_cy)
+      t.run_for(350.0)
+      let mut s1_sat = -1.0
+      for m in spi_marks(t) { if m.0 == 1 && m.1 == "emoji" { s1_sat = m.6 } }
+      debug_assert(s1_sat >= 0.999, "8 Spaces (dark=\{dark}): hovered Space 1's emoji revealed in full color (saturation \{s1_sat})")
+      t.dispose()
+    }
+    // 2) 15 Spaces @240pt: extreme fallback (room/15 < 12pt -> 12pt pitch + horizontal scroll)
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(7825 + (if dark { 50 } else { 0 }), fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(15, 0, dark=dark, width=240)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
+      let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+      let strip_l = lx + lw
+      let strip_r = rx
+      let bs0 = spi_buttons(t)
+      debug_assert(bs0.length() == 15, "15 Spaces at 240pt: all 15 slots exist (\{bs0.length()})")
+      debug_assert((bs0[1].3 - (shell_ui::SPACE_ICON_COMPACT_DOT + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "15 Spaces at 240pt: inactive dot 12pt cell (\{bs0[1].3})")
+      debug_assert((bs0[0].3 - (shell_ui::SPACE_ICON_COMPACT_ICON + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "15 Spaces at 240pt: active icon cell (\{bs0[0].3})")
+      debug_assert(bs0[14].1 + bs0[14].3 > strip_r + 1.0, "15 Spaces: overflows right before scroll")
+      // Horizontal wheel over strip scrolls strip WITHOUT switching Space
+      calls.clear()
+      let x0_before = bs0[0].1
+      t.wheel_with((strip_l + strip_r) / 2.0, ly + lh / 2.0, 60.0, 0.0, 0)
+      t.run_for(400.0)
+      debug_assert(spi_buttons(t)[0].1 < x0_before - 5.0, "15 Spaces: horizontal wheel scrolls strip")
+      debug_assert(calls.length() == 0, "15 Spaces: scrolling strip never switches Space (\{calls.join(", ")})")
+      for active in [14, 7, 0] {
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(15, active, dark=dark, width=240)))
+        t.run_for(600.0)
+        let b = t.get(view::Role::Button, label="Space Space \{active}").rect
+        debug_assert(b.0 >= strip_l - 0.5 && b.0 + b.2 <= strip_r + 0.5, "15 Spaces (dark=\{dark}): Space \{active} scrolled into strip (\{b.0}..\{b.0 + b.2} in \{strip_l}..\{strip_r})")
+        debug_assert(t.fanout_faults().length() == 0, "15 Spaces: fanout <= 64")
+        match t.idle_said() {
+          Some(why) => debug_assert(false, "15 Spaces active \{active}: idle at rest (\{why})")
+          None => ()
+        }
+      }
+      t.dispose()
+    }
+    // 3) Two-finger horizontal swipe on the page area still switches Spaces and crossfades dot <-> icon
+    let sw_calls : Array[String] = []
+    let sw_store = SidebarStore::new(7890, fn(m, p) { sw_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    sw_store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 0, width=240)))
+    let tw = spi_tester(sw_store, 240.0)
+    tw.run_for(400.0)
+    tw.advance(8.0)
+    tw.wheel_phase(120.0, 300.0, 0.0, 5, dx=0.0)
+    for _ in 0..<8 {
+      tw.advance(8.0)
+      tw.wheel_phase(120.0, 300.0, 0.0, 1, dx=14.0)
+    }
+    tw.frame(ms=16.0)
+    // Mid-swipe: Space 1 (emoji) is partially crossfaded in as an icon!
+    let mut mid_s1_emoji = false
+    for m in spi_marks(tw) {
+      if m.0 == 1 && m.1 == "emoji" && m.3 > 0.05 && m.3 < 0.95 { mid_s1_emoji = true }
+    }
+    debug_assert(mid_s1_emoji, "8 Spaces compact swipe: mid-swipe reveals Space 1 emoji partially")
+    for _ in 0..<4 {
+      tw.advance(8.0)
+      tw.wheel_phase(120.0, 300.0, 0.0, 1, dx=14.0)
+    }
+    tw.advance(8.0)
+    tw.wheel_phase(120.0, 300.0, 0.0, 2, dx=0.0)
+    tw.run_for(500.0)
+    debug_assert(sw_calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "s1")), "page swipe still switches Space in compact mode (\{sw_calls.join(", ")})")
+    tw.dispose()
+    // 4) Initial mount with active Space 14 (last) immediately places Space 14 inside the visible strip
+    let last_store = SidebarStore::new(7891, fn(_, _) { () }, fn(_, _, _, _) { () })
+    last_store.apply_snapshot(parse_snapshot_json(spi_snapshot(15, 14, width=240)))
+    let tl = spi_tester(last_store, 240.0)
+    tl.run_for(200.0)
+    let (llx, _, llw, _) = tl.get(view::Role::Button, label="Library").rect
+    let (lrx, _, _, _) = tl.get(view::Role::Button, label="Create New").rect
+    let b14 = tl.get(view::Role::Button, label="Space Space 14").rect
+    debug_assert(b14.0 >= llx + llw - 0.5 && b14.0 + b14.2 <= lrx + 0.5, "initial mount with Space 14 active places it in view (\{b14.0}..\{b14.0 + b14.2} in \{llx + llw}..\{lrx})")
+    tl.dispose()
+    // 5) Collapsed 52 DIP Icon Rail with 15 Spaces caps height at 140pt (5 * 28), uses 12pt compact scroll, and keeps active icon in view
+    let rail_store = SidebarStore::new(7892, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let rail_snap = fn(active : Int) -> String {
+      let sps : Array[String] = []
+      for k in 0..<15 {
+        sps.push("{\"id\":\"s\{k}\",\"name\":\"Space \{k}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"}")
+      }
+      "{\"windowId\":\"w-rail\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"topToolbarVisible\":true,\"sidebarPresentation\":\"rail\",\"sidebarWidth\":52,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"hostCaps\":{\"collapsedIconRailV1\":true},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[" +
+      sps.join(",") +
+      "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
+    }
+    rail_store.apply_snapshot(parse_snapshot_json(rail_snap(0)))
+    let tr = spi_tester(rail_store, 52.0)
+    tr.run_for(400.0)
+    let (_, nty, _, nth) = tr.get(view::Role::Button, label="New Tab").rect
+    let r0 = tr.get(view::Role::Button, label="Space Space 0").rect
+    debug_assert(r0.2 == 32.0 && (r0.3 - (shell_ui::SPACE_ICON_COMPACT_ICON + shell_ui::SPACE_ICON_COMPACT_GAP_MIN)).abs() < 0.1, "rail 15 Spaces: active compact button (\{r0.2}x\{r0.3})")
+    debug_assert(r0.1 >= nty + nth - 0.5, "rail: Space 0 below New Tab")
+    debug_assert(tr.scroll_faults().length() == 0, "rail: 0 scroll faults")
+    rail_store.apply_snapshot(parse_snapshot_json(rail_snap(14)))
+    tr.run_for(600.0)
+    let r14 = tr.get(view::Role::Button, label="Space Space 14").rect
+    debug_assert(r14.1 >= nty + nth - 0.5 && r14.1 + r14.3 <= 720.0 + 0.5, "rail: Space 14 scrolled into view")
+    tr.dispose()
+  })
+}
+
+test "Space icons: the Spaces are laid out by all the room the foot's buttons leave them, never dots while their icons fit: docked, beside the scrollbar's gap and floating, 200 to 300pt, 1 to 14 Spaces" {
+  with_zan_test_globals(fn() {
+    let mut icons = 0
+    let mut dots = 0
+    let mut scrolled = 0
+    for mode in ["pinned", "seam", "floating"] {
+      let extra = if mode == "seam" {
+        ",\"sidebarPresentation\":\"pinned\",\"trailingSeamInset\":9"
+      } else {
+        ",\"sidebarPresentation\":\"\{mode}\""
+      }
+      for w in [200, 219, 235, 240, 300] {
+        let store = SidebarStore::new(7830, fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(1, 0, width=w, extra=extra)))
+        debug_assert(store.sidebar_pinned.get() == (mode != "floating") && store.effective_trailing_seam() == (if mode == "seam" { 2.0 } else { 0.0 }), "\{mode}: shown as the host says (pinned \{store.sidebar_pinned.get()}, seam \{store.effective_trailing_seam()})")
+        let t = spi_tester(store, w.to_double())
+        for n in [1, 4, 5, 6, 7, 9, 13, 14] {
+          let active = n / 2
+          store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, active, width=w, extra=extra)))
+          t.run_for(400.0)
+          let tag = "\{mode} \{w}pt, \{n} Spaces"
+          let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+          let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+          // (the Spaces' strip is what the two buttons leave: nothing of it kept back beside them, but the bar's own
+          // 4pt from each and the 2pt a floating sidebar moves its + out by; their room in it, a focus ring's reach
+          // clear at each end)
+          let (strip_x, strip_w) = spi_strip(t)
+          debug_assert(strip_x - (lx + lw) >= 0.0 && strip_x - (lx + lw) <= 4.01 && rx - (strip_x + strip_w) >= 0.0 && rx - (strip_x + strip_w) <= 6.01, "\{tag}: all between the foot's buttons is the Spaces' strip (\{strip_x}+\{strip_w} in \{lx + lw}..\{rx})")
+          let (sx, room) = spi_room(t)
+          let bs = spi_buttons(t)
+          debug_assert(bs.length() == n, "\{tag}: every Space a button (\{bs.length()})")
+          let first = bs[0].1
+          let last = bs[n - 1].1 + bs[n - 1].3
+          if (room / n.to_double()).floor() >= shell_ui::SPACE_ICON_PITCH_MIN {
+            // (23pt each at least: their icons, as far apart as the room lets them up to 34pt, in its middle)
+            icons += 1
+            let pitch = shell_ui::space_icons_pitch(n, room)
+            for b in bs {
+              debug_assert(b.3 == pitch, "\{tag}: icons \{pitch}pt apart with \{room}pt of room, not dots (Space \{b.0}: \{b.3})")
+            }
+            debug_assert(first >= sx - 0.01 && last <= sx + room + 0.01 && ((first + last) / 2.0 - (sx + room / 2.0)).abs() <= 0.5, "\{tag}: in the middle of their room (\{first}..\{last} in \{sx}+\{room})")
+            for m in spi_marks(t) {
+              let want = if spi_icon(m.0) == "" { "dot" } else if spi_icon(m.0).starts_with("icon:") { "glyph" } else { "emoji" }
+              debug_assert(m.1 == want, "\{tag}: Space \{m.0} shows its \{want} (\{m.1})")
+            }
+          } else if shell_ui::space_icons_compact_min_span(n) <= room {
+            // (too many for that: Arc's dots, all of the room from the first one's edge to the last one's)
+            dots += 1
+            debug_assert((first - sx).abs() < 0.01 && (last - (sx + room)).abs() < 0.01, "\{tag}: the dots' row is the room's, edge to edge (\{first}..\{last} in \{sx}+\{room})")
+            debug_assert(t.scroll_faults().length() == 0, "\{tag}: nothing to scroll (\{t.scroll_faults().join(" | ")})")
+          } else {
+            // (too many for dots 12pt apart: the row scrolls, the active Space's icon in what shows of it)
+            scrolled += 1
+            let b = bs[active]
+            debug_assert(b.1 >= sx - 0.5 && b.1 + b.3 <= sx + room + 0.5, "\{tag}: the active Space in view (\{b.1}..\{b.1 + b.3} in \{sx}+\{room})")
+          }
+          debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
+          match t.idle_said() {
+            Some(why) => debug_assert(false, "\{tag}: at rest nothing asks for a frame (\{why})")
+            None => ()
+          }
+        }
+        t.dispose()
+      }
+    }
+    debug_assert(icons > 0 && dots > 0 && scrolled > 0, "icons, dots and a scrolled row each seen (\{icons}, \{dots}, \{scrolled})")
+  })
+}
+
+/// What is drawn of the foot's Spaces and its trailing button, right of `x0` in the row whose middle is `cy`, left to
+/// right: each mark's kind (a glyph "g", an emoji "e", a dot "d") and where it starts, as "g@44.5"; none once they
+/// are not shown.
+fn spi_foot_drawn(t : ui::Tester, x0 : Double, cy : Double) -> Array[String] {
+  let found : Array[(Double, String)] = []
+  for d in t.drawn() {
+    let mx = d.x + d.w / 2.0
+    let my = d.y + d.h / 2.0
+    if (my - cy).abs() > 14.0 || mx < x0 || d.alpha <= 0.001 { continue }
+    let what = if d.shapes.length() > 0 && (d.tint & 0xFFL) > 0L {
+      "g"
+    } else if d.words != "" {
+      "e"
+    } else if d.w >= shell_ui::SPACE_ICON_COMPACT_DOT - 0.1 && d.w <= shell_ui::SPACE_ICON_DOT + 0.1 && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
+      "d"
+    } else {
+      ""
+    }
+    if what == "" { continue }
+    let mut i = found.length()
+    found.push((d.x, what))
+    while i > 0 && found[i - 1].0 > d.x {
+      found[i] = found[i - 1]
+      i -= 1
+    }
+    found[i] = (d.x, what)
+  }
+  let out : Array[String] = []
+  for f in found { out.push("\{f.1}@\{(f.0 * 100.0 + 0.5).floor() / 100.0}") }
+  out
+}
+
+test "Space icons: as the Library opens on its Spaces the foot's Spaces go where they stand, its second button comes once they are gone; closed again, the icons are back where they were from the first frame" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7831, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(6, 2)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    let at_rest = spi_buttons(t)
+    debug_assert(at_rest.length() == 6 && at_rest[0].3 == 25.0, "six in 240pt: their icons, 25pt apart (\{at_rest[0].3})")
+    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
+    let drawn_at_rest = spi_foot_drawn(t, lx + lw + 1.0, ly + lh / 2.0)
+    debug_assert(drawn_at_rest.length() == 7, "six Spaces' marks and the + drawn at the foot (\{drawn_at_rest.join(" ")})")
+    store.library_section.set("spaces")
+    zan_library_open(store)
+    // (frame by frame as they go: drawn where they stood, the button that takes of their room not there yet; the
+    // frame it comes, its glyph is all the foot draws past the Library's)
+    let mut fading = 0
+    let mut came = false
+    for f in 0..<12 {
+      if came { break }
+      t.frame(ms=16.0)
+      let now = spi_foot_drawn(t, lx + lw + 1.0, ly + lh / 2.0)
+      if t.query(view::Role::Button, label="Settings") is Some(_) {
+        came = true
+        debug_assert(now.length() == 1, "frame \{f} of the Library opening: the second button come, nothing of the foot's Spaces shows beside its glyph (\{now.join(" ")})")
+      } else {
+        fading += 1
+        for m in now {
+          debug_assert(drawn_at_rest.contains(m), "frame \{f} of the Library opening: what still shows of the foot's Spaces is where it stood (\{now.join(" ")} vs \{drawn_at_rest.join(" ")})")
+        }
+      }
+    }
+    debug_assert(came && fading >= 3, "the Spaces go over several frames, then the second button comes (\{fading} frames, come \{came})")
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is Some(_), "the Library's second button at the foot while it shows its Spaces")
+    view::transition(fn() { store.library_open.set(false) })
+    t.frame(ms=16.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is None, "gone with the Library")
+    let back = spi_buttons(t)
+    debug_assert(back.length() == 6, "the six back at the foot (\{back.length()})")
+    for i, b in back {
+      debug_assert(b.1 == at_rest[i].1 && b.3 == at_rest[i].3, "first frame after the Library: Space \{i} where it was, its icon's room back with the button gone (\{b.1}+\{b.3} vs \{at_rest[i].1}+\{at_rest[i].3})")
+    }
+    t.run_for(400.0)
+    spi_assert_rest(t, 6, 2, false, 240.0, "back from the Library")
+    t.dispose()
+  })
+}
+
+/// The keyboard brought to Space `k`'s button, Tab by Tab; whether it came there.
+fn spi_tab_to(t : ui::Tester, k : Int) -> Bool {
+  for _ in 0..<80 {
+    t.tab()
+    match t.focused() {
+      Some(f) => if f.label == "Space Space \{k}" { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+/// How many keyboard rings are drawn round Space `k`'s face (a 2pt line its reach past the face, round corners that
+/// much wider than the face's 6pt); each asserted not cut at the two ends of the row that scrolls the Spaces.
+fn spi_rings(t : ui::Tester, k : Int, tag : String) -> Int {
+  let b = t.get(view::Role::Button, label="Space Space \{k}")
+  let (bx, by, bw, bh) = b.rect
+  let (x0, _, x1, _) = t.seen_bounds_of(b)
+  let mut rings = 0
+  for d in t.drawn() {
+    if d.edge.0 == 2.0 && d.radius == shell_ui::SP_6 + shell_ui::SHELL_FOCUS_RING_REACH && d.alpha > 0.0 &&
+      d.x >= bx - 8.0 && d.x + d.w <= bx + bw + 8.0 && d.y >= by - 8.0 && d.y + d.h <= by + bh + 8.0 {
+      rings += 1
+      debug_assert(d.x >= x0 - 0.01 && d.x + d.w <= x1 + 0.01, "\{tag}: its ring's two sides in what shows of the row (\{d.x}..\{d.x + d.w} in \{x0}..\{x1})")
+    }
+  }
+  rings
+}
+
+test "Space icons: the keyboard's ring round the first Space's face and the last's is not cut at the row's two ends by what scrolls it: icons, dots and a scrolled row, 235 and 240pt" {
+  with_zan_test_globals(fn() {
+    for nw in [(1, 240), (4, 240), (5, 240), (6, 240), (6, 235), (7, 240), (8, 240), (12, 235), (15, 240)] {
+      let (n, w) = nw
+      for k in [0, n - 1] {
+        // (the Space the keyboard is on the active one: of a row of dots its icon alone is shown)
+        let store = SidebarStore::new(7832, fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, k, width=w)))
+        let t = spi_tester(store, w.to_double())
+        t.run_for(400.0)
+        let tag = "\{n} Spaces at \{w}pt, the keyboard on Space \{k}"
+        debug_assert(spi_tab_to(t, k), "\{tag}: Tab reaches it")
+        t.run_for(400.0)
+        let rings = spi_rings(t, k, tag)
+        debug_assert(rings == 1, "\{tag}: one ring drawn (\{rings})")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Space icons: in a row of dots the keyboard on a Space shows that Space's icon alone, the active one's a dot till it leaves, as the pointer does; the row keeps its length, nothing of it cut" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7833, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 4)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    let (room_x, room) = spi_room(t)
+    let g8 = shell_ui::space_icons_compact_gap(8, room)
+    // (the eight cells with Space `lit`'s icon the one shown: that cell an icon's, the others a dot's, the first and
+    // the last half a gap less; the row from one end of the room to the other)
+    let assert_row = fn(lit : Int, tag : String) -> Unit {
+      let bs = spi_buttons(t)
+      debug_assert(bs.length() == 8, "\{tag}: eight Spaces (\{bs.length()})")
+      for k in 0..<8 {
+        let core = if k == lit { shell_ui::SPACE_ICON_COMPACT_ICON } else { shell_ui::SPACE_ICON_COMPACT_DOT }
+        let want = core + (if k == 0 || k == 7 { g8 / 2.0 } else { g8 })
+        debug_assert((bs[k].3 - want).abs() < 0.25, "\{tag}: Space \{k}'s cell \{want}pt wide (\{bs[k].3})")
+      }
+      debug_assert((bs[0].1 - room_x).abs() < 0.01 && (bs[7].1 + bs[7].3 - (room_x + room)).abs() < 0.01, "\{tag}: the row the room's length, nothing past its ends (\{bs[0].1}..\{bs[7].1 + bs[7].3} in \{room_x}..\{room_x + room})")
+      debug_assert(t.scroll_faults().length() == 0, "\{tag}: nothing to scroll (\{t.scroll_faults().join(" | ")})")
+    }
+    assert_row(4, "at rest")
+    // (the keyboard on the first, one in the middle and the last: each in turn the one icon, its ring whole)
+    for k in [0, 2, 7] {
+      debug_assert(spi_tab_to(t, k), "Tab reaches Space \{k}")
+      t.run_for(400.0)
+      assert_row(k, "the keyboard on Space \{k}")
+      let rings = spi_rings(t, k, "the keyboard on Space \{k}")
+      debug_assert(rings == 1, "the keyboard on Space \{k}: one ring drawn (\{rings})")
+    }
+    // (the pointer over another dot while the keyboard is on the last: the pointer's icon alone, and no ring round
+    // the dot the keyboard's Space is meanwhile)
+    let bs = spi_buttons(t)
+    let cy = bs[0].2 + bs[0].4 / 2.0
+    t.move_to(room_x + 2.5 * room / 8.0, cy)
+    t.run_for(400.0)
+    assert_row(2, "the pointer over Space 2, the keyboard on Space 7")
+    debug_assert(spi_rings(t, 7, "the pointer over Space 2") == 0, "no ring round a dot while the pointer picks the icon")
+    t.move_to(4.0, 4.0)
+    t.run_for(400.0)
+    assert_row(7, "the pointer gone, the keyboard still on Space 7")
+    debug_assert(spi_rings(t, 7, "the pointer gone") == 1, "the keyboard's ring back with its icon")
+    // (the keyboard gone on to the foot's next button: the active Space's icon again)
+    t.tab()
+    t.run_for(400.0)
+    let left = match t.focused() {
+      Some(f) => !f.label.starts_with("Space Space ")
+      None => true
+    }
+    debug_assert(left, "Tab leaves the Spaces")
+    assert_row(4, "the keyboard gone from the Spaces")
+    t.dispose()
+  })
+}
+
+test "Space icons: switching among five, the icons stay put, the new active one takes its color and the old one gives it up over several frames" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(7805, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 1, dark=dark)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let at_rest = spi_buttons(t)
+      // (Space 3 a glyph, Space 1 an emoji: one takes its color, the other fades)
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 3, dark=dark)))
+      let rest = shell_ui::space_icon_rest_ink(dark, 0.0)
+      let seen3 : Array[Int64] = []
+      let mut last_a = 1.0
+      let mut last_s = 1.0
+      let mut s_between = 0
+      for f in 0..<20 {
+        t.frame(ms=16.0)
+        let bs = spi_buttons(t)
+        debug_assert(bs.length() == 5, "frame \{f}: five buttons (\{bs.length()})")
+        for i, b in bs {
+          debug_assert(b.1 == at_rest[i].1 && b.3 == at_rest[i].3, "frame \{f}: Space \{b.0} stays put")
+        }
+        for m in spi_marks(t) {
+          if m.0 == 3 { seen3.push(m.2) }
+          if m.0 == 1 {
+            debug_assert(m.3 <= last_a + 0.001, "frame \{f}: Space 1's emoji only fades (\{last_a} -> \{m.3})")
+            debug_assert(m.6 <= last_s + 0.001, "frame \{f}: Space 1's emoji only grays (\{last_s} -> \{m.6})")
+            if m.6 > 0.001 && m.6 < 0.999 { s_between += 1 }
+            last_a = m.3
+            last_s = m.6
+          }
+        }
+      }
+      t.run_for(300.0)
+      let mut lit = rest
+      for m in spi_marks(t) { if m.0 == 3 { lit = m.2 } }
+      let mut between = 0
+      for c in seen3 { if c != rest && c != lit { between += 1 } }
+      debug_assert(between >= 3, "Space 3 takes its color over several frames (\{between} of \{seen3.length()})")
+      debug_assert(s_between >= 3, "Space 1's emoji gives up its colors over several frames (\{s_between})")
+      spi_assert_rest(t, 5, 3, dark, 240.0, "\{if dark { "dark" } else { "light" }} switched to Space 3")
+      t.dispose()
+    }
+  })
+}
+
+test "Space icons: in dark a glyph not active is muted at rest, and neither under the pointer nor with the keyboard on it" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7816, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 0, dark=true)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    // (Space 3's glyph at rest, not active: the one muted icon; the emoji of Spaces 1 and 4, Space 2's dot and the
+    // active Space 0's glyph are none)
+    debug_assert(spi_muted_marks(t) == [3], "dark at rest Space 3's glyph alone says it is muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "dark at rest nothing too faint: \{t.contrast_faults().join(" | ")}")
+    let (x, y, w, h) = t.get(view::Role::Button, label="Space Space 3").rect
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_for(700.0)
+    // (under the pointer the frame's secondary ink: no longer muted, and it reads as any icon is asked to)
+    debug_assert(spi_muted_marks(t).length() == 0, "dark under the pointer Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "dark under the pointer nothing too faint: \{t.contrast_faults().join(" | ")}")
+    let mut lit = 0L
+    for m in spi_marks(t) { if m.0 == 3 { lit = m.2 } }
+    debug_assert(lit == shell_ui::shell_frame_ink_secondary(true), "dark under the pointer Space 3's glyph in the frame's secondary (\{lit})")
+    t.move_to(4.0, 4.0)
+    t.run_for(400.0)
+    debug_assert(spi_muted_marks(t) == [3], "dark, the pointer gone, Space 3's glyph is muted again (\{spi_ints(spi_muted_marks(t))})")
+    for _ in 0..<80 {
+      if t.get(view::Role::Button, label="Space Space 3").focused { break }
+      t.tab()
+    }
+    t.run_for(700.0)
+    debug_assert(t.get(view::Role::Button, label="Space Space 3").focused, "dark: the keyboard reaches Space 3")
+    debug_assert(spi_muted_marks(t).length() == 0, "dark with the keyboard on it Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "dark with the keyboard on it nothing too faint: \{t.contrast_faults().join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "Space icons: the keyboard reaches every icon, Enter switches, a resting pointer or the focus shows the name and Escape closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7806, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 0)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    // (Space 3's glyph at rest, not active: the one muted icon; the emoji of Spaces 1 and 4 and Space 2's dot are none)
+    debug_assert(spi_muted_marks(t) == [3], "at rest Space 3's glyph alone says it is muted (\{spi_ints(spi_muted_marks(t))})")
+    let (x, y, w, h) = t.get(view::Role::Button, label="Space Space 3").rect
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_for(700.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Space 3") is Some(_), "a resting pointer shows the Space's name")
+    // (under the pointer it is the frame's secondary ink: no longer muted, and it reads as any icon is asked to)
+    debug_assert(spi_muted_marks(t).length() == 0, "under the pointer Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "under the pointer nothing too faint: \{t.contrast_faults().join(" | ")}")
+    // (the hovered Space's wash: a 28pt-or-narrower rounded face in its button)
+    let mut washed = false
+    for d in t.drawn() {
+      if d.radius == 6.0 && d.w == d.h && d.w <= 28.0 && d.w >= 24.0 && d.x >= x && d.x + d.w <= x + w + 0.01 && (d.ground & 0xFFL) > 0L {
+        washed = true
+      }
+    }
+    if !washed {
+      let near : Array[String] = []
+      for d in t.drawn() { if d.x >= x - 2.0 && d.x <= x + w && d.y >= y - 2.0 && d.y <= y + h { near.push("\{d.x},\{d.y} \{d.w}x\{d.h} r\{d.radius} g\{d.ground}") } }
+      debug_assert(false, "the hovered Space shows its wash: \{near.join(" | ")} in \{x},\{y} \{w}x\{h}")
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space icon tip")
+    lg::assert_apple_ui(t, label="space icon tip")
+    t.move_to(4.0, 4.0)
+    t.run_for(400.0)
+    debug_assert(spi_muted_marks(t) == [3], "the pointer gone, Space 3's glyph is muted again (\{spi_ints(spi_muted_marks(t))})")
+    let seen : Array[String] = []
+    for _ in 0..<80 {
+      t.tab()
+      match t.focused() {
+        Some(f) => if f.label.starts_with("Space Space ") && !seen.contains(f.label) { seen.push(f.label) }
+        None => ()
+      }
+    }
+    debug_assert(seen.length() == 5, "Tab reaches all five Spaces (\{seen.join(", ")})")
+    // (the keyboard on Space 3's glyph deepens it as the pointer does: not muted, nothing too faint)
+    for _ in 0..<80 {
+      if t.get(view::Role::Button, label="Space Space 3").focused { break }
+      t.tab()
+    }
+    t.run_for(700.0)
+    debug_assert(t.get(view::Role::Button, label="Space Space 3").focused, "the keyboard reaches Space 3")
+    debug_assert(spi_muted_marks(t).length() == 0, "with the keyboard on it Space 3's glyph is not muted (\{spi_ints(spi_muted_marks(t))})")
+    debug_assert(t.contrast_faults().length() == 0, "with the keyboard on it nothing too faint: \{t.contrast_faults().join(" | ")}")
+    for _ in 0..<80 {
+      if t.get(view::Role::Button, label="Space Space 4").focused { break }
+      t.tab()
+    }
+    t.run_for(700.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Space 4") is Some(_), "the focus shows the Space's name")
+    debug_assert(spi_muted_marks(t) == [3], "the keyboard gone on to Space 4, Space 3's glyph is muted again (\{spi_ints(spi_muted_marks(t))})")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Space 4") is None, "Escape closes it")
+    calls.clear()
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "s4")), "Enter switches to the focused Space: \{calls.join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "Space tips: a tip stays whole in the sidebar, its shadow uncut, light and dark, long names, with and without keys, 160 and 240pt" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for w in [160.0, 240.0] {
+        for long in [false, true] {
+          for keys in ["", "⌃", "Alt+", "Ctrl+Shift+"] {
+          let store = SidebarStore::new(7807, fn(_, _) { () }, fn(_, _, _, _) { () })
+          store.apply_snapshot(parse_snapshot_json(spi_snapshot(if w < 200.0 { 1 } else { 3 }, 0, dark=dark, width=w.to_int(), long=long, keys=keys, profile=if long { "A Profile with a rather long name" } else { "Default" })))
+          let t = spi_tester(store, w)
+          t.run_for(400.0)
+          let tag = "\{if dark { "dark" } else { "light" }} \{w}pt\{if long { " long" } else { "" }} \{keys}"
+          // (one Space at 160pt: two already pack into the dot strip there, which shows no tips)
+          let name = if long { "A Space with a rather long name 0" } else { "Space 0" }
+          let (x, y, bw, bh) = t.get(view::Role::Button, label="Space " + name).rect
+          t.move_to(x + bw / 2.0, y + bh / 2.0)
+          t.run_for(700.0)
+          match t.query(view::Role::Tooltip, label=name) {
+            Some(tip) => {
+              let (tx, ty, tw, th) = tip.rect
+              debug_assert(tx >= 0.0 && tx + tw <= w && ty >= 0.0 && ty + th <= y, "\{tag}: the tip inside the sidebar, above its icon (\{tx},\{ty} \{tw}x\{th})")
+            }
+            None => debug_assert(false, "\{tag}: the tip shows")
+          }
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space tip " + tag)
+          lg::assert_apple_ui(t, label="space tip " + tag)
+          t.dispose()
+          }
+        }
+      }
+    }
+  })
+}
+
+/// The words drawn in the tip named `name`, left to right; none where it is not shown.
+fn spi_tip_words(t : ui::Tester, name : String) -> Array[String] {
+  guard t.query(view::Role::Tooltip, label=name) is Some(tip) else { return [] }
+  let (tx, ty, tw, th) = tip.rect
+  let found : Array[(Double, String)] = []
+  for w in t.words() {
+    let (s, x, y, _, _, _) = w
+    if s != "" && x >= tx - 0.5 && x <= tx + tw + 0.5 && y >= ty - 0.5 && y <= ty + th + 0.5 {
+      let mut at = found.length()
+      while at > 0 && found[at - 1].0 > x {
+        at -= 1
+      }
+      found.insert(at, (x, s))
+    }
+  }
+  let out : Array[String] = []
+  for f in found { out.push(f.1) }
+  out
+}
+
+test "Space tips: the name, the keys the host binds, a cap each, and the Space's Profile; no keys where it binds none, no Profile in a sidebar too narrow" {
+  with_zan_test_globals(fn() {
+    let tip_of = fn(w : Double, keys : String) -> Array[String] {
+      let store = SidebarStore::new(7808, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(if w < 200.0 { 1 } else { 3 }, 0, width=w.to_int(), keys=keys, profile="Work")))
+      let t = spi_tester(store, w)
+      t.run_for(400.0)
+      let (x, y, bw, bh) = t.get(view::Role::Button, label="Space Space 0").rect
+      t.move_to(x + bw / 2.0, y + bh / 2.0)
+      t.run_for(700.0)
+      let out = spi_tip_words(t, "Space 0")
+      lg::assert_apple_ui(t, label="space tip \{w}pt \{keys}")
+      t.dispose()
+      out
+    }
+    let mac = tip_of(280.0, "⌃")
+    debug_assert(mac == ["Space 0", "⌃", "1", "Work"], "the name, a cap for each key, then the Profile: \{mac.join(" | ")}")
+    let win = tip_of(280.0, "Alt+")
+    debug_assert(win == ["Space 0", "Alt", "1", "Work"], "Alt+1 a cap each: \{win.join(" | ")}")
+    let none = tip_of(280.0, "")
+    debug_assert(none == ["Space 0", "Work"], "no caps where the host binds no keys: \{none.join(" | ")}")
+    let narrow = tip_of(160.0, "⌃")
+    debug_assert(narrow == ["Space 0", "⌃", "1"], "a 160pt sidebar: the name and the keys: \{narrow.join(" | ")}")
+  })
+}
+
+test "Space tips: a Profile renamed is drawn renamed in the tip that is open" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7809, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, width=280, profile="Work")))
+    let t = spi_tester(store, 280.0)
+    t.run_for(400.0)
+    let (x, y, bw, bh) = t.get(view::Role::Button, label="Space Space 1").rect
+    t.move_to(x + bw / 2.0, y + bh / 2.0)
+    t.run_for(700.0)
+    debug_assert(spi_tip_words(t, "Space 1") == ["Space 1", "Work"], "the Profile as given")
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, width=280, profile="Home")))
+    t.run_for(100.0)
+    let now = spi_tip_words(t, "Space 1")
+    debug_assert(now == ["Space 1", "Home"], "the Profile renamed: \{now.join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "Space tips: opaque capsule ground with no Liquid Glass on translucent sidebar (light & dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for translucent in [false, true] {
+        let tag = "\{if dark { "dark" } else { "light" }}\{if translucent { " translucent" } else { "" }}"
+        let extra = if translucent { ",\"windowTranslucent\":true" } else { "" }
+        let store = SidebarStore::new(7810 + (if dark { 2 } else { 0 }) + (if translucent { 1 } else { 0 }), fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, dark=dark, width=280, keys="⌃", profile="Your Zan", extra=extra)))
+        let t = spi_tester(store, 280.0)
+        t.run_for(400.0)
+        let (x, y, bw, bh) = t.get(view::Role::Button, label="Space Space 1").rect
+        t.move_to(x + bw / 2.0, y + bh / 2.0)
+        t.run_for(700.0)
+        let (tx, ty, tw, th) = t.get(view::Role::Tooltip, label="Space 1").rect
+        let want = shell_ui::space_tip_ground(dark)
+        let mut found = 0
+        for d in t.drawn() {
+          if (d.x - tx).abs() < 1.0 && (d.y - ty).abs() < 1.0 && (d.w - tw).abs() < 1.0 && (d.h - th).abs() < 1.0 && d.radius == 16.0 {
+            found += 1
+            debug_assert(d.glass is None, "\{tag}: Space tip must not use Liquid Glass on transparent sidebar")
+            debug_assert(d.ground == want && d.alpha == 1.0, "\{tag}: Space tip ground must be opaque \{want} (got \{d.ground}, alpha=\{d.alpha})")
+          }
+        }
+        debug_assert(found == 1, "\{tag}: expected 1 Space tip capsule card, got \{found}")
+        // (In dark translucent mode the docked sidebar paints no ground of its own, so Tester's default white canvas
+        // shows behind sidebar rows; full-sidebar contrast is checked on the opaque sidebar pass above.)
+        if !translucent {
+          debug_assert(t.contrast_faults().length() == 0, "\{tag}: contrast faults: \{t.contrast_faults().join(" | ")}")
+        }
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space tip opaque " + tag)
+        lg::assert_apple_ui(t, label="space tip opaque " + tag)
+        t.dispose()
+      }
+    }
+  })
+}

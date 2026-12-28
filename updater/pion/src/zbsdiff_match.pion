@@ -1,0 +1,125 @@
+///| Find matching regions across shifted release binaries using bounded SA-IS windows.
+import "fs_ops"
+import "updater"
+
+let PATCH_MATCH_WINDOW : Int = 4194304
+let PATCH_MATCH_MARGIN : Int64 = 131072L
+let PATCH_MATCH_MIN : Int = 4096
+let PATCH_MATCH_STEP : Int = 1024
+
+struct DeltaSpan {
+  old_at : Int64
+  length : Int64
+}
+
+struct DeltaAnchor {
+  at : Int
+  length : Int
+}
+
+fn delta_match_prefix(old : Bytes, old_at : Int, target : Bytes, new_at : Int) -> Int {
+  let old_left = old.length() - old_at
+  let new_left = target.length() - new_at
+  let limit = if old_left < new_left { old_left } else { new_left }
+  let mut length = 0
+  while length < limit && old[old_at + length] == target[new_at + length] {
+    length = length + 1
+  }
+  length
+}
+
+fn find_delta_anchor(old : Bytes, target : Bytes, at : Int, suffixes : FixedArray[Int]) -> DeltaAnchor {
+  let mut low = 0
+  let mut high = suffixes.length()
+  let mut best = DeltaAnchor::{ at: 0, length: 0 }
+  while low < high {
+    let mid = low + (high - low) / 2
+    let start = suffixes[mid]
+    let length = delta_match_prefix(old, start, target, at)
+    if length > best.length { best = DeltaAnchor::{ at: start, length } }
+    if at + length == target.length() { break }
+    if start + length == old.length() || old[start + length] < target[at + length] {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  best
+}
+
+fn append_delta_span(spans : Array[DeltaSpan], old_at : Int64, length : Int64) -> Unit {
+  if length == 0L { return }
+  let last = spans.length() - 1
+  if last >= 0 {
+    let previous = spans[last]
+    if previous.old_at + previous.length == old_at {
+      spans[last] = DeltaSpan::{ ..previous, length: previous.length + length }
+      return
+    }
+  }
+  spans.push(DeltaSpan::{ old_at, length })
+}
+
+fn match_delta_window(
+  spans : Array[DeltaSpan], old : Bytes, old_start : Int64, target : Bytes, predicted : Int64,
+) -> Result[Int64, String] {
+  let relative = predicted - old_start
+  let size = target.length()
+  if relative >= 0L && relative < old.length().to_int64() &&
+  delta_match_prefix(old, relative.to_int(), target, 0) == size {
+    append_delta_span(spans, predicted, size.to_int64())
+    return Ok(predicted + size.to_int64())
+  }
+  let suffixes = match updater::suffix_array(old) {
+    Ok(array) => array
+    Err(e) => return Err(e.to_string())
+  }
+  let mut old_at = predicted
+  let mut start = 0
+  let mut scan = 0
+  while scan + PATCH_MATCH_MIN <= size {
+    let anchor = find_delta_anchor(old, target, scan, suffixes)
+    if anchor.length < PATCH_MATCH_MIN {
+      scan = scan + PATCH_MATCH_STEP
+      continue
+    }
+    append_delta_span(spans, old_at, (scan - start).to_int64())
+    let anchor_at = old_start + anchor.at.to_int64()
+    append_delta_span(spans, anchor_at, anchor.length.to_int64())
+    old_at = anchor_at + anchor.length.to_int64()
+    start = scan + anchor.length
+    scan = start
+  }
+  let remaining = (size - start).to_int64()
+  append_delta_span(spans, old_at, remaining)
+  Ok(old_at + remaining)
+}
+
+fn plan_delta_spans(old : fs_ops::File, target : fs_ops::File) -> Result[Array[DeltaSpan], String] {
+  let spans : Array[DeltaSpan] = []
+  let old_size = old.size_at_open()
+  let new_size = target.size_at_open()
+  if old_size < 0L || new_size < 0L || old_size > MAX_BUNDLE_BYTES || new_size > MAX_BUNDLE_BYTES {
+    return Err("ZBSDIFF1 source or target exceeds the bundle limit")
+  }
+  let mut at = 0L
+  let mut predicted = 0L
+  while at < new_size {
+    let remaining = new_size - at
+    let capacity = PATCH_MATCH_WINDOW.to_int64()
+    let count = if remaining < capacity { remaining } else { capacity }
+    let center = if predicted < old_size { predicted } else { old_size }
+    let start = if center > PATCH_MATCH_MARGIN { center - PATCH_MATCH_MARGIN } else { 0L }
+    let available = old_size - start
+    let window_limit = count + 2L * PATCH_MATCH_MARGIN
+    let old_count = if available < window_limit { available } else { window_limit }
+    let source = fs_result(old.read_at(start, old_count.to_int()))?
+    let data = fs_result(target.read_at(at, count.to_int()))?
+    if source.length().to_int64() != old_count || data.length().to_int64() != count {
+      return Err("delta build input changed during matching")
+    }
+    predicted = match_delta_window(spans, source, start, data, predicted)?
+    at = at + count
+  }
+  Ok(spans)
+}

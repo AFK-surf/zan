@@ -1,0 +1,648 @@
+///| Arc-style per-page header (`kind = "split_header"`): the compact 32pt bar on top of each split pane's card, and on
+///| top of the Peek card (PDR-013). One component: a page going from one to the other keeps its bar, and only the
+///| controls that differ come and go (`peek`).
+
+import "dmath"
+import "headless"
+import "lg"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+pub let SPLIT_HEADER_H : Double = 32.0
+pub let SPLIT_HEADER_DEFAULT_R : Double = 8.0
+pub let SPLIT_HEADER_BTN_W : Double = 26.0
+pub let SPLIT_HEADER_BTN_FACE : Double = 24.0
+pub let SPLIT_HEADER_BTN_R : Double = 6.0
+///| The pane drag grip: its width, and how far a press moves before the pane is lifted.
+pub let SPLIT_HEADER_GRIP_W : Double = 18.0
+let SPLIT_HEADER_GRIP_SLOP : Double = 4.0
+let SPLIT_HEADER_GRIP_DOT : Double = 2.5
+pub let SPLIT_HEADER_COPY_FEEDBACK_MS : Double = 1400.0
+pub let SPLIT_HEADER_BG_TRANSITION_MS : Double = 150.0
+///| The controls only the focused or pointed-at pane shows, and the address going between its two strengths.
+pub let SPLIT_HEADER_FOCUS_MS : Double = 150.0
+let SPLIT_HEADER_DIVIDER_H : Double = 1.0
+///| Right of the last button: its face is as far from the pane's right edge as from the bar's top and bottom.
+let SPLIT_HEADER_PAD_RIGHT : Double = (SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H - SPLIT_HEADER_BTN_W) / 2.0
+///| Between two controls.
+let SPLIT_HEADER_GAP : Double = 2.0
+///| Peek turning into a pane, or back: the controls that differ, with the card's own way.
+pub let SPLIT_HEADER_MODE_MS : Double = 240.0
+let SPLIT_HEADER_TITLE_W : Double = 240.0
+
+let SH_BG_LIGHT_ACTIVE : Int64 = 0xF7F7F5FFL
+let SH_BG_LIGHT_INACTIVE : Int64 = 0xF3F4F6FFL
+let SH_BG_DARK_ACTIVE : Int64 = 0x242529FFL
+let SH_BG_DARK_INACTIVE : Int64 = 0x1D1E22FFL
+let SH_BG_PRIVATE_ACTIVE : Int64 = 0x26222EFFL
+let SH_BG_PRIVATE_INACTIVE : Int64 = 0x1F1C26FFL
+let SH_INK_LIGHT_ACTIVE : Int64 = 0x1C1E21FFL
+let SH_INK_LIGHT_SECONDARY : Int64 = 0x4E5259FFL
+let SH_INK_LIGHT_INACTIVE : Int64 = 0x5E636BFFL
+let SH_INK_DARK_ACTIVE : Int64 = 0xECEDF0FFL
+let SH_INK_DARK_SECONDARY : Int64 = 0xB4B8C2FFL
+let SH_INK_DARK_INACTIVE : Int64 = 0x9A9FA8FFL
+let SH_COPIED_LIGHT : Int64 = 0x0F6B32FFL
+let SH_COPIED_DARK : Int64 = 0x5CE08CFFL
+let SH_DIVIDER_LIGHT : Int64 = 0x00000014L
+let SH_DIVIDER_DARK : Int64 = 0xFFFFFF17L
+
+#derive(Eq)
+pub struct SplitHeaderState {
+  pub tab_id : String
+  pub url : String
+  pub host : String
+  pub title : String
+  pub can_go_back : Bool
+  pub can_go_forward : Bool
+  pub loading : Bool
+  pub is_secure : Bool
+  pub active : Bool
+  pub dark : Bool
+  pub is_private : Bool
+  pub corner_radius : Double
+  ///| The host drags the pane by the header's grip (`paneDragV1`; an older host does not, and no grip is drawn).
+  pub pane_drag : Bool
+  pub page_bg : Option[Int64]
+  pub drm : DrmBadgeState
+  ///| On top of the Peek card (else of a split pane).
+  pub peek : Bool
+  ///| A pane whose host can take it back into Peek (an older host does not say so, and no button is drawn).
+  pub can_peek : Bool
+  ///| Peek's Split View can be pressed (not where the tab behind is in one already).
+  pub can_split : Bool
+}
+
+pub fn SplitHeaderState::empty() -> SplitHeaderState {
+  SplitHeaderState::{
+    tab_id: "", url: "", host: "", title: "",
+    can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
+    active: true, dark: false, is_private: false, corner_radius: SPLIT_HEADER_DEFAULT_R, pane_drag: false,
+    page_bg: None,
+    drm: DrmBadgeState::empty(),
+    peek: false, can_peek: false, can_split: true,
+  }
+}
+
+pub enum SplitHeaderIntent {
+  ActivatePane; GoBack; GoForward; Reload; StopLoading; CopyUrl
+  FocusAddressBar(Double, Double, Double, Double)
+  OpenSiteControls(Double, Double, Double, Double)
+  OpenDrmCard(Double, Double, Double, Double)
+  ToggleSplitView; ClosePane
+  ///| Peek's page becomes a tab; a pane's page goes back into Peek.
+  OpenAsTab; ReturnToPeek
+  ///| The pane is lifted by its grip, held where the pointer went down (header terms). The host follows the pointer
+  ///| itself from there; it is only told how the drag ends.
+  BeginPaneDrag(Double, Double); EndPaneDrag; CancelPaneDrag
+}
+
+#derive(Eq)
+pub struct SplitHeaderLayout {
+  pub show_reload : Bool
+  pub show_site_controls : Bool
+  pub show_split_toggle : Bool
+  pub show_copy_icon : Bool
+  pub show_grip : Bool
+  pub allow_drm_pill : Bool
+  ///| Open as Tab (Peek) or Open in Peek (a pane).
+  pub show_swap : Bool
+}
+
+///| What fits at `width`, the same in both panes: an unfocused one keeps the room of the controls it holds back, so
+///| the address stays where it is when they come.
+pub fn split_header_layout(width : Double, grip~ : Bool = false, peek~ : Bool = false) -> SplitHeaderLayout {
+  let full = if width > 0.0 { width } else { 600.0 }
+  let show_grip = grip && full >= 160.0
+  // (the rest is laid out in what the grip leaves it, so the address keeps its room)
+  let w = if show_grip { full - SPLIT_HEADER_GRIP_W - SPLIT_HEADER_GAP } else { full }
+  SplitHeaderLayout::{
+    show_reload: w >= 200.0,
+    show_site_controls: w >= 240.0,
+    show_split_toggle: w >= 210.0,
+    show_copy_icon: w >= 180.0,
+    show_grip,
+    allow_drm_pill: w >= 440.0,
+    show_swap: w >= (if peek { 180.0 } else { 270.0 }),
+  }
+}
+
+pub fn split_header_effective_dark(s : SplitHeaderState) -> Bool { s.dark || s.is_private }
+
+pub fn split_header_bg(s : SplitHeaderState) -> Int64 {
+  match s.page_bg {
+    Some(bg) => bg | 0xFFL
+    None =>
+      if s.is_private { if s.active { SH_BG_PRIVATE_ACTIVE } else { SH_BG_PRIVATE_INACTIVE } }
+      else if s.dark { if s.active { SH_BG_DARK_ACTIVE } else { SH_BG_DARK_INACTIVE } }
+      else { if s.active { SH_BG_LIGHT_ACTIVE } else { SH_BG_LIGHT_INACTIVE } }
+  }
+}
+
+pub fn split_header_bg_is_dark(s : SplitHeaderState) -> Bool {
+  match s.page_bg {
+    Some(bg) => {
+      let opaque = bg | 0xFFL
+      ui::contrast_ratio(0xFFFFFFFFL, opaque) >= ui::contrast_ratio(0x000000FFL, opaque)
+    }
+    None => split_header_effective_dark(s)
+  }
+}
+
+fn split_header_pick_ink(cands : Array[Int64], bg : Int64) -> Int64 {
+  let mut best_c = cands[0]
+  let mut best_r = -1.0
+  for c in cands {
+    let r = top_toolbar_eff_contrast(c, bg)
+    if r >= 4.65 { return c }
+    if r > best_r { best_c = c; best_r = r }
+  }
+  best_c
+}
+
+pub fn split_header_primary_ink(s : SplitHeaderState) -> Int64 {
+  match s.page_bg {
+    Some(_) => {
+      let bg = split_header_bg(s)
+      let dark = split_header_bg_is_dark(s)
+      let cands = if s.active {
+        if dark { [0xF4F5F7FFL, 0xFFFFFFFFL] } else { [0x181A1EFFL, 0x000000FFL] }
+      } else {
+        if dark { [0xFFFFFFB8L, 0xFFFFFFD0L, 0xFFFFFFE6L, 0xFFFFFFFFL] }
+        else { [0x181A1EB8L, 0x181A1ED0L, 0x181A1EE6L, 0x000000FFL] }
+      }
+      split_header_pick_ink(cands, bg)
+    }
+    None => {
+      let dark = split_header_effective_dark(s)
+      if s.active { if dark { SH_INK_DARK_ACTIVE } else { SH_INK_LIGHT_ACTIVE } }
+      else { if dark { SH_INK_DARK_INACTIVE } else { SH_INK_LIGHT_INACTIVE } }
+    }
+  }
+}
+
+///| The address of the pane without the focus: as light as text may go on its ground.
+pub fn split_header_address_rest_ink(s : SplitHeaderState) -> Int64 {
+  let cands = if split_header_bg_is_dark(s) { [0xFFFFFF80L, 0xFFFFFF99L, 0xFFFFFFB8L, 0xFFFFFFD0L, 0xFFFFFFE6L, 0xFFFFFFFFL] }
+    else { [0x181A1E99L, 0x181A1EA0L, 0x181A1EA8L, 0x181A1EB8L, 0x181A1ED0L, 0x181A1EE6L, 0x000000FFL] }
+  split_header_pick_ink(cands, split_header_bg(s))
+}
+
+pub fn split_header_icon_ink(s : SplitHeaderState) -> Int64 {
+  match s.page_bg {
+    Some(_) => {
+      let bg = split_header_bg(s)
+      let dark = split_header_bg_is_dark(s)
+      let cands = if s.active {
+        if dark { [0xFFFFFFCCL, 0xFFFFFFE6L, 0xFFFFFFFFL] }
+        else { [0x181A1ECCL, 0x181A1EE6L, 0x000000FFL] }
+      } else {
+        if dark { [0xFFFFFFB0L, 0xFFFFFFCCL, 0xFFFFFFE6L, 0xFFFFFFFFL] }
+        else { [0x181A1EB0L, 0x181A1ECCL, 0x181A1EE6L, 0x000000FFL] }
+      }
+      split_header_pick_ink(cands, bg)
+    }
+    None => {
+      let dark = split_header_effective_dark(s)
+      if s.active { if dark { SH_INK_DARK_SECONDARY } else { SH_INK_LIGHT_SECONDARY } }
+      else { if dark { SH_INK_DARK_INACTIVE } else { SH_INK_LIGHT_INACTIVE } }
+    }
+  }
+}
+
+fn split_header_copied_ink(s : SplitHeaderState) -> Int64 {
+  match s.page_bg {
+    Some(_) => {
+      let bg = split_header_bg(s)
+      let dark = split_header_bg_is_dark(s)
+      let cands = if dark {
+        [SH_COPIED_DARK, SH_COPIED_LIGHT, split_header_primary_ink(s)]
+      } else {
+        [SH_COPIED_LIGHT, SH_COPIED_DARK, split_header_primary_ink(s)]
+      }
+      split_header_pick_ink(cands, bg)
+    }
+    None => if split_header_effective_dark(s) { SH_COPIED_DARK } else { SH_COPIED_LIGHT }
+  }
+}
+
+pub fn split_header_url_display(s : SplitHeaderState) -> (String, Bool) {
+  let host_in = s.host.trim()
+  if host_in != "" { return (host_in, false) }
+  let raw = s.url.trim()
+  if raw == "" || raw == "about:blank" || raw == "chrome://newtab/" || raw == "chrome://newtab" {
+    let t = s.title.trim()
+    return (if t != "" && t != "New Tab" { t } else { "New Tab" }, true)
+  }
+  let (h, p) = shell_url_parts(raw)
+  if h != "" { (h, false) } else if p != "" { (p, false) } else { (raw, false) }
+}
+
+fn split_header_title(s : SplitHeaderState) -> String {
+  let t = s.title.trim()
+  if t == s.host.trim() || split_header_url_display(s).1 { "" } else { t }
+}
+
+pub fn split_header_url_copyable(s : SplitHeaderState) -> Bool {
+  let u = s.url.trim()
+  u != "" && u != "about:blank" && u != "chrome://newtab/" && u != "chrome://newtab"
+}
+
+fn split_header_url_insecure(s : SplitHeaderState) -> Bool {
+  !s.is_secure && s.url.trim().starts_with("http://")
+}
+
+fn split_header_tab_key(s : SplitHeaderState) -> String {
+  let tid = s.tab_id.trim()
+  if tid != "" { "tab:" + tid } else { "url:" + s.url }
+}
+
+fn split_header_btn_wash(s : SplitHeaderState, hover : Double) -> Int64 {
+  match s.page_bg {
+    Some(_) => lg::alpha(if split_header_bg_is_dark(s) { 0xFFFFFF22L } else { 0x00000012L }, hover)
+    None => lg::alpha(if s.is_private { SHELL_PRIVATE_HOVER } else { shell_wash_hover(split_header_effective_dark(s)) }, hover)
+  }
+}
+
+///| Only what colors depend on.
+fn split_header_look(s : SplitHeaderState) -> SplitHeaderState {
+  SplitHeaderState::{ ..SplitHeaderState::empty(), active: s.active, dark: s.dark, is_private: s.is_private, page_bg: s.page_bg }
+}
+
+fn split_header_icon_btn(
+  parent : view::View,
+  look : signals::Computed[SplitHeaderState],
+  label_by : () -> String,
+  icon_by : () -> String,
+  on_press : (view::View) -> Unit,
+  disabled~ : () -> Bool = fn() { false },
+  spin? : ShellSpin,
+  icon_size~ : Double = IC_COMPACT,
+  other? : (String, (view::View) -> Double),
+) -> view::View {
+  let dark_by = fn() { split_header_bg_is_dark(look.get()) }
+  headless::button(parent, label_by, fn(v : view::View) { if !disabled() { on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) {
+    let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
+    let _ = b.width(SPLIT_HEADER_BTN_W).height(SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H).rigid().center()
+    let _ = b.box(fn(face : view::View) {
+      let _ = face.width(SPLIT_HEADER_BTN_FACE).height(SPLIT_HEADER_BTN_FACE).radius(SPLIT_HEADER_BTN_R).points(false).center()
+        .ground(fn() { split_header_btn_wash(look.get(), hover_t()) })
+      shell_press(face, fn() { btn.pressed() && !disabled() })
+      shell_focus_ring(face, fn() { btn.focus_shown() }, SPLIT_HEADER_BTN_R, dark_by=dark_by)
+      let glyph = shell_icon_by(face, icon_by, size=icon_size, color_by=fn() {
+        let ink = split_header_icon_ink(look.get())
+        if disabled() { lg::alpha(ink, 0.36) } else { ink }
+      })
+      match spin { Some(sp) => sp.on(glyph); None => () }
+      match other {
+        Some((icon, shown)) => {
+          glyph.alpha(view::Live::By(fn() { 1.0 - shown(glyph) }))
+          face.box(fn(over : view::View) {
+            over.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).center().points(false)
+              .alpha(view::Live::By(fn() { shown(over) }))
+            shell_icon(over, icon, size=icon_size, color_by=fn() { split_header_icon_ink(look.get()) })
+          })
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+///| A control at the head of a row, the gap after it its own: once no longer `on` it fades and closes up with `shown`, and is gone when `goes` ends.
+fn split_header_slot(
+  parent : view::View,
+  when : () -> Bool,
+  on : () -> Bool,
+  width : Double,
+  goes : (view::View) -> Bool,
+  shown : (view::View) -> Double,
+  build : (view::View) -> Unit,
+) -> Unit {
+  parent.show(fn() { when() && (on() || goes(parent)) }, at_once=true, fn(slot : view::View) {
+    slot.rigid().row(true).clips(true)
+      .width(view::Live::By(fn() { Some((width + SPLIT_HEADER_GAP) * shown(slot)) }))
+      .alpha(view::Live::By(fn() { shown(slot) }))
+    build(slot)
+  })
+}
+
+///| The six-dot grip a pane is dragged by. Mouse only: the sidebar's rows and menus do the same from the keyboard.
+fn split_header_grip(
+  parent : view::View,
+  look : signals::Computed[SplitHeaderState],
+  emit : (SplitHeaderIntent) -> Unit,
+) -> Unit {
+  let held = signals::signal(false)
+  let down_at = signals::ref_new((0.0, 0.0))
+  let _ = parent.box(fn(grip : view::View) {
+    let hover_t = shell_fade_asym(grip, fn() { grip.pointed() || held.get() })
+    let finish = fn(intent : SplitHeaderIntent) -> Unit {
+      if held.untracked() {
+        held.set(false)
+        emit(intent)
+      }
+    }
+    let _ = grip.width(SPLIT_HEADER_GRIP_W).height(SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H).rigid().center()
+      .says(Some(view::said(view::Role::Group, label="Move Split Pane")))
+      .cursor(view::Live::By(fn() { Some(if held.get() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+      .gesture(
+        SPLIT_HEADER_GRIP_SLOP,
+        press=fn(d : view::Drag) { down_at.v = (d.wx, d.wy) },
+        drag=fn(d : view::Drag) {
+          match d.kind {
+            Down => {
+              held.set(true)
+              emit(SplitHeaderIntent::BeginPaneDrag(down_at.v.0, down_at.v.1))
+            }
+            Moved => ()
+            Up => finish(SplitHeaderIntent::EndPaneDrag)
+            Off => finish(SplitHeaderIntent::CancelPaneDrag)
+          }
+        },
+      )
+      .on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_escape && held.untracked() {
+          finish(SplitHeaderIntent::CancelPaneDrag)
+          true
+        } else {
+          false
+        }
+      })
+    let _ = grip.box(fn(face : view::View) {
+      let _ = face.width(SPLIT_HEADER_GRIP_W - 4.0).height(SPLIT_HEADER_BTN_FACE).radius(SPLIT_HEADER_BTN_R).points(false).center().gap(2.5)
+        .ground(fn() { split_header_btn_wash(look.get(), hover_t()) })
+      for _ in 0..<3 {
+        let _ = face.box(fn(line : view::View) {
+          let _ = line.row(true).rigid().gap(2.5)
+          for _ in 0..<2 {
+            let _ = line.box(fn(dot : view::View) {
+              let _ = dot.width(SPLIT_HEADER_GRIP_DOT).height(SPLIT_HEADER_GRIP_DOT).radius(SPLIT_HEADER_GRIP_DOT / 2.0).rigid()
+                .ground(fn() { split_header_icon_ink(look.get()) })
+            })
+          }
+        })
+      }
+    })
+  })
+}
+
+///| Builds the Arc-style 32pt per-pane Split View Header surface.
+pub fn build_split_header(
+  root : view::View,
+  state : signals::Signal[SplitHeaderState],
+  emit : (SplitHeaderIntent) -> Unit,
+) -> Unit {
+  let init_s = state.untracked()
+  // What the bar's parts are colored by, apart from all else in the state: its own theme, for many readers.
+  let look_c = signals::computed(fn(_prev) { split_header_look(state.get()) })
+  look_c.set_broadcast(true)
+  let dark_by = fn() { split_header_bg_is_dark(look_c.get()) }
+  let layout_c = signals::computed(fn(_prev) { let s = state.get(); split_header_layout(root.window_w(), grip=s.pane_drag, peek=s.peek) })
+  // (`pointed` too: what is between the buttons takes no press, and is the bar all the same)
+  let full = fn() { let s = state.get(); s.active || s.peek || root.pointed() || root.pointed_in() }
+  let full_way = motion::NodeWay::new(if init_s.active || init_s.peek { 1.0 } else { 0.0 })
+  root.reacts(full, fn(on : Bool) { shell_go(full_way, root, if on { 1.0 } else { 0.0 }, SPLIT_HEADER_FOCUS_MS) }, at_start=false)
+  // A control only a focused or pointed-at pane has: its room is always kept, the button itself is there only while it can be pressed.
+  let held_back = fn(slot : view::View, build : (view::View) -> Unit) {
+    let _ = slot.box(fn(room : view::View) {
+      let _ = room.width(SPLIT_HEADER_BTN_W).rigid()
+      room.show(full, at_once=true, fn(b : view::View) {
+        let _ = b.rigid().alpha(view::Live::By(fn() { full_way.shown(b) }))
+        build(b)
+      })
+    })
+  }
+  let reload_spin = ShellSpin::new()
+  let stops_loading = fn() { state.get().loading && !reload_spin.turning() }
+  let copied = signals::signal(false)
+  let copy_seq = signals::ref_new(0)
+  let copy_disposed = signals::ref_new(false)
+  let _ = root.owns(fn() { copy_disposed.v = true })
+  let bg_from = signals::ref_new(split_header_bg(init_s))
+  let bg_to = signals::ref_new(split_header_bg(init_s))
+  let bg_tab = signals::ref_new(split_header_tab_key(init_s))
+  let bg_way = motion::NodeWay::new(1.0)
+  let bg_known = signals::ref_new(init_s.page_bg is Some(_))
+  // 1 as Peek's bar, 0 as a pane's.
+  let mode_way = motion::NodeWay::new(if init_s.peek { 1.0 } else { 0.0 })
+  let as_peek = fn(v : view::View) -> Double { mode_way.shown(v) }
+  let as_pane = fn(v : view::View) -> Double { 1.0 - mode_way.shown(v) }
+  let mode_goes = fn(v : view::View) -> Bool { mode_way.goes(v) }
+  let is_pane = fn() { !state.get().peek }
+  let always = fn(_v : view::View) -> Double { 1.0 }
+  root.reacts(fn() { state.get().peek }, fn(peek : Bool) {
+    shell_go(mode_way, root, if peek { 1.0 } else { 0.0 }, SPLIT_HEADER_MODE_MS)
+  }, at_start=false)
+  root.reacts(fn() { let s = state.get(); (split_header_tab_key(s), s.url) }, fn(_k) {
+    reload_spin.cancel()
+    copy_seq.v += 1
+    if copied.untracked() { copied.set(false) }
+  }, at_start=false)
+  root.reacts(fn() { let s = state.get(); (split_header_tab_key(s), split_header_bg(s), s.page_bg is Some(_)) }, fn(triple) {
+    let (tab_k, next_bg, adaptive) = triple
+    // Peek opens before its page is drawn: the page's first color is no change to show.
+    let first = adaptive && !bg_known.v && state.untracked().peek
+    bg_known.v = adaptive
+    if next_bg == bg_to.v {
+      bg_tab.v = tab_k
+      return
+    }
+    if tab_k != bg_tab.v || !adaptive || first {
+      bg_tab.v = tab_k
+      bg_from.v = next_bg
+      bg_to.v = next_bg
+      bg_way.put(1.0)
+    } else {
+      let cur = shell_mix(bg_from.v, bg_to.v, bg_way.shown(root))
+      bg_from.v = cur
+      bg_to.v = next_bg
+      bg_way.put(0.0)
+      shell_go(bg_way, root, 1.0, SPLIT_HEADER_BG_TRANSITION_MS)
+    }
+  }, at_start=false)
+
+  lg::provide_dark_by(root, fn() { Some(dark_by()) })
+  let _ = root.fill().height(SPLIT_HEADER_H).ground(0x00000000L).clips(true)
+    .says(view::Live::By(fn() {
+      Some(view::said(view::Role::Toolbar, label=if state.get().peek { "Peek Header" } else { "Split View Header" }))
+    }))
+
+  // Top-only rounded header surface: extends `r` below root so root's clip cuts bottom corners square.
+  let _ = root.box(fn(bg : view::View) -> Unit {
+    let _ = bg.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .height(fn() { Some(SPLIT_HEADER_H + dmath::max(0.0, state.get().corner_radius)) })
+      .radius(fn() { dmath::max(0.0, state.get().corner_radius) })
+      .points(false)
+      .ground(fn() {
+        let _ = state.get()
+        shell_mix(bg_from.v, bg_to.v, bg_way.shown(bg))
+      })
+  })
+
+  let bar_h = SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H
+  let _ = root.box(fn(bar : view::View) {
+    let _ = bar.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(SPLIT_HEADER_DIVIDER_H)))
+      .row(true).padding((SP_6, SP_0, SPLIT_HEADER_PAD_RIGHT, SP_0)).lines_up(Some(view::Along::Middle))
+
+    let _ = bar.box(fn(left : view::View) {
+      let _ = left.row(true).rigid().lines_up(Some(view::Along::Middle))
+      split_header_slot(left, fn() { layout_c.get().show_grip }, is_pane, SPLIT_HEADER_GRIP_W, mode_goes, as_pane, fn(slot : view::View) {
+        split_header_grip(slot, look_c, emit)
+      })
+      let _ = split_header_icon_btn(left, look_c, fn() { "Back" }, fn() { ICON_BACK }, fn(_) { emit(SplitHeaderIntent::GoBack) }, disabled=fn() { !state.get().can_go_back })
+      let _ = left.box(fn(sp : view::View) { sp.width(SPLIT_HEADER_GAP).rigid().points(false) })
+      let _ = split_header_icon_btn(left, look_c, fn() { "Forward" }, fn() { ICON_FORWARD }, fn(_) { emit(SplitHeaderIntent::GoForward) }, disabled=fn() { !state.get().can_go_forward })
+      left.show(fn() { layout_c.get().show_reload }, at_once=true, fn(slot : view::View) {
+        let _ = slot.rigid().padding((SPLIT_HEADER_GAP, 0.0, 0.0, 0.0))
+        held_back(slot, fn(b : view::View) {
+          let _ = split_header_icon_btn(b, look_c,
+            fn() { if stops_loading() { "Stop Loading" } else { "Reload" } },
+            fn() { if stops_loading() { ICON_CLOSE } else { ICON_RELOAD } },
+            fn(_) { if stops_loading() { emit(SplitHeaderIntent::StopLoading) } else { reload_spin.spin(); emit(SplitHeaderIntent::Reload) } },
+            spin=reload_spin)
+        })
+      })
+    })
+
+    let _ = bar.box(fn(mid : view::View) {
+      let _ = mid.grow(1.0).shrink(1.0).min_width(0.0).height(bar_h).row(true).lines_up(Some(view::Along::Middle)).gap(0.0).padding((SP_6, SP_0, SP_6, SP_0)).clips(true)
+      let add_spacer = fn() {
+        let _ = mid.box(fn(sp : view::View) {
+          let _ = sp.grow(1.0).min_width(0.0).height(bar_h)
+            .presses(fn() { !state.get().active })
+            .says(view::Live::By(fn() { if state.get().active { None } else { Some(view::said(view::Role::Group, label="Activate Split Pane")) } }))
+            .on_press(fn() { if !state.get().active { emit(SplitHeaderIntent::ActivatePane) } })
+        })
+      }
+      add_spacer()
+
+      mid.show(fn() { layout_c.get().show_copy_icon }, at_once=true, fn(copy_slot : view::View) {
+        let _ = copy_slot.rigid()
+        let copy_disabled = fn() { !split_header_url_copyable(state.get()) }
+        let _ = headless::button(copy_slot, fn() { if copied.get() { "Copied" } else { "Copy Link" } }, fn(_) {
+          if !copy_disabled() {
+            emit(SplitHeaderIntent::CopyUrl)
+            copy_seq.v += 1
+            let my_seq = copy_seq.v
+            copied.set(true)
+            let _ = ui::after(root, SPLIT_HEADER_COPY_FEEDBACK_MS, fn() {
+              if !copy_disposed.v && copy_seq.v == my_seq { copied.set(false) }
+            })
+          }
+        }, disabled=copy_disabled, fn(b : view::View, btn : headless::Button) {
+          let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !copy_disabled() })
+          let _ = b.width(22.0).height(22.0).rigid().radius(5.0).center()
+            .ground(fn() { split_header_btn_wash(look_c.get(), hover_t()) })
+          shell_press(b, fn() { btn.pressed() && !copy_disabled() })
+          shell_focus_ring(b, fn() { btn.focus_shown() }, 5.0, dark_by=dark_by)
+          let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=12.5, color_by=fn() {
+            let s = state.get()
+            if copied.get() { split_header_copied_ink(s) }
+            else { let ink = split_header_icon_ink(s); if copy_disabled() { lg::alpha(ink, 0.36) } else { ink } }
+          })
+        })
+      })
+
+      mid.show(fn() { drm_badge_visible(state.get().drm) }, at_once=true, fn(drm_slot : view::View) {
+        let _ = drm_slot.row(true).rigid().lines_up(Some(view::Along::Middle))
+        let _ = build_drm_badge(
+          drm_slot,
+          fn() { state.get().drm },
+          Some(fn(v : view::View, _by_keys : Bool) {
+            let (x, y, w, h) = v.placed_window_now()
+            emit(SplitHeaderIntent::OpenDrmCard(x, y, w, h))
+          }),
+          dark_by=dark_by,
+          ink_by=fn() {
+            let s = state.get()
+            if s.active { split_header_primary_ink(s) } else { split_header_icon_ink(s) }
+          },
+          halo_by=fn() { split_header_bg(state.get()) },
+          hover_wash_by=fn() { split_header_btn_wash(state.get(), 1.0) },
+          say_wash_by=fn() { split_header_btn_wash(state.get(), 0.7) },
+          variant=DrmBadgeVariant::Compact,
+          tab_key_by=fn() { state.get().tab_id },
+          allow_pill_by=fn() { layout_c.get().allow_drm_pill },
+        )
+      })
+
+      let _ = headless::button(mid, fn() { "Address Bar" }, fn(v : view::View) {
+        let (x, y, w, h) = v.placed_window_now()
+        emit(SplitHeaderIntent::FocusAddressBar(x, y, w, h))
+      }, fn(b : view::View, btn : headless::Button) {
+        let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+        let focus_t = shell_fade(b, fn() { state.get().active }, duration_ms=SPLIT_HEADER_FOCUS_MS)
+        let _ = b.height(SPLIT_HEADER_BTN_FACE).shrink(1.0).min_width(0.0).max_width(view::Live::By(fn() { Some(360.0 + SPLIT_HEADER_TITLE_W * as_peek(b)) }))
+          .row(true).lines_up(Some(view::Along::Middle)).gap(4.0).padding((SP_4, SP_0, SP_6, SP_0)).radius(SPLIT_HEADER_BTN_R).clips(true)
+          .ground(fn() { split_header_btn_wash(look_c.get(), hover_t()) })
+        shell_press(b, fn() { btn.pressed() }, sink=0.015)
+        shell_focus_ring(b, fn() { btn.focus_shown() }, SPLIT_HEADER_BTN_R, dark_by=dark_by)
+        b.show(fn() { split_header_url_insecure(state.get()) }, at_once=true, fn(warn : view::View) {
+          let _ = warn.rigid().center().points(false)
+          let _ = shell_icon(warn, ICON_SHIELD, size=12.0, color_by=fn() { split_header_icon_ink(state.get()) })
+        })
+        let _ = b.box(fn(tw : view::View) {
+          let _ = tw.shrink(1.0).min_width(0.0).points(false)
+            .words(fn() { if copied.get() { "Copied" } else { split_header_url_display(state.get()).0 } }, look=view::WordsLook::of(12.5, weight=500, wrap=true, max_lines=1))
+            .ink(fn() {
+              let s = state.get()
+              if copied.get() { return split_header_copied_ink(s) }
+              // (pointed at, it is read at full strength on its wash)
+              let t = dmath::max(focus_t(), hover_t())
+              shell_mix_rgba(split_header_address_rest_ink(s), split_header_primary_ink(SplitHeaderState::{ ..s, active: true }), t)
+            })
+            .allow_ellipsis(true)
+        })
+        // Peek: the page's title after its site, the first to give way.
+        b.show(fn() { !copied.get() && split_header_title(state.get()) != "" && (state.get().peek || mode_goes(b)) }, at_once=true, fn(tw : view::View) {
+          tw.shrink(1000.0).min_width(0.0).points(false).clips(true)
+            .max_width(view::Live::By(fn() { Some(SPLIT_HEADER_TITLE_W * as_peek(tw)) }))
+            .alpha(view::Live::By(fn() { as_peek(tw) }))
+          tw.box(fn(words : view::View) {
+            words.min_width(0.0).points(false)
+              .words(fn() { "/ " + split_header_title(state.get()) }, look=view::WordsLook::of(12.5, weight=400, wrap=true, max_lines=1))
+              .ink(fn() { split_header_icon_ink(state.get()) })
+              .allow_ellipsis(true)
+          })
+        })
+      })
+      add_spacer()
+    })
+
+    let _ = bar.box(fn(right : view::View) {
+      let _ = right.row(true).rigid().lines_up(Some(view::Along::Middle))
+      split_header_slot(right, fn() { layout_c.get().show_site_controls }, is_pane, SPLIT_HEADER_BTN_W, mode_goes, as_pane, fn(slot : view::View) {
+        held_back(slot, fn(b : view::View) {
+          let _ = split_header_icon_btn(b, look_c, fn() { "Site Controls" }, fn() { ICON_DRAWER }, fn(v) {
+            let (x, y, w, h) = v.placed_window_now()
+            emit(SplitHeaderIntent::OpenSiteControls(x, y, w, h))
+          })
+        })
+      })
+      split_header_slot(right, fn() { let s = state.get(); (s.peek || s.can_peek) && layout_c.get().show_swap }, fn() { true }, SPLIT_HEADER_BTN_W, mode_goes, always, fn(slot : view::View) {
+        held_back(slot, fn(b : view::View) {
+          let _ = split_header_icon_btn(b, look_c,
+            fn() { if state.get().peek { "Open as Tab" } else { "Open in Peek" } }, fn() { ICON_PIP },
+            fn(_) { emit(if state.get().peek { SplitHeaderIntent::OpenAsTab } else { SplitHeaderIntent::ReturnToPeek }) },
+            other=(ICON_FULLSCREEN, as_peek))
+        })
+      })
+      split_header_slot(right, fn() { layout_c.get().show_split_toggle }, fn() { true }, SPLIT_HEADER_BTN_W, mode_goes, always, fn(slot : view::View) {
+        held_back(slot, fn(b : view::View) {
+          let _ = split_header_icon_btn(b, look_c,
+            fn() { if state.get().peek { "Open in Split View" } else { "Split View" } }, fn() { ICON_SPLIT },
+            fn(_) { emit(SplitHeaderIntent::ToggleSplitView) }, disabled=fn() { let s = state.get(); s.peek && !s.can_split })
+        })
+      })
+      let _ = split_header_icon_btn(right, look_c, fn() { if state.get().peek { "Close Peek" } else { "Close Split Pane" } }, fn() { ICON_CLOSE }, fn(_) { emit(SplitHeaderIntent::ClosePane) })
+    })
+  })
+
+  let _ = root.box(fn(div : view::View) {
+    let _ = div.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(SPLIT_HEADER_DIVIDER_H).points(false)
+      .ground(fn() { if dark_by() { SH_DIVIDER_DARK } else { SH_DIVIDER_LIGHT } })
+  })
+}

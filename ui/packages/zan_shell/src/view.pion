@@ -1,0 +1,3201 @@
+// Thin Chromium <-> Farview `shell_ui` adapter for Zan's embedded sidebar.
+// Directly reuses `AFK-surf/farview/pion/packages/shell_ui` (`build_embedded_sidebar`,
+// `build_address_capsule`, Space theme ground, Favorites grid, Folders, Today divider,
+// tab rows, Space carousel bar) with ZERO hand-rolled sidebar controls and ZERO glass.
+
+import "headless"
+import "icons"
+import "lg"
+import "motion"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn zan_parse_int_opt(raw : String) -> Option[Int] {
+  let s = raw.trim()
+  if s == "" {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  if s.code_unit_at(0).to_int() == 0x2D {
+    neg = true
+    i = 1
+  }
+  if i >= s.length() {
+    return None
+  }
+  let mut acc = 0
+  while i < s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    acc = acc * 10 + (cu - 0x30)
+    i = i + 1
+  }
+  Some(if neg { 0 - acc } else { acc })
+}
+
+fn zan_monogram(title : String, url : String) -> String {
+  let trimmed_title = title.trim()
+  if trimmed_title != "" {
+    let m = shell_ui::shell_first_monogram(trimmed_title)
+    if m != "" && m != "·" {
+      return m
+    }
+  }
+  let trimmed_url = url.trim()
+  if trimmed_url != "" {
+    let hk = proto::favicon_host_key(trimmed_url)
+    let m = shell_ui::shell_site_monogram(if hk != "" { hk } else { trimmed_url })
+    if m != "" && m != "·" {
+      return m
+    }
+  }
+  "Z"
+}
+
+let zan_space_presets_cache : signals::Ref[Array[proto::SpaceThemePreset]] = signals::ref_new([])
+let zan_space_preset_order : Array[Int] = [0, 7, 6, 1, 4, 2, 3, 8, 5, 9, 10]
+
+pub fn zan_space_accent_at(idx : Int) -> Int64 {
+  if zan_space_presets_cache.v.length() == 0 {
+    zan_space_presets_cache.v = proto::space_theme_presets()
+  }
+  let presets = zan_space_presets_cache.v
+  if presets.length() == 0 {
+    return 0x007AFFFFL
+  }
+  let pick_idx = zan_space_preset_order[idx % zan_space_preset_order.length()] % presets.length()
+  let pr = presets[pick_idx]
+  if pr.theme.points.length() > 0 {
+    pr.theme.points[0].rgba
+  } else {
+    0x007AFFFFL
+  }
+}
+
+///| A Space's one color: its kept theme's first, else the preset its place in the list gives.
+pub fn zan_space_accent_of(sp : SpaceItem, idx : Int) -> Int64 {
+  if sp.theme.is_unset() { zan_space_accent_at(idx) } else { sp.theme.points[0].rgba }
+}
+
+///| The theme the editor starts from for the Space `sid`: its kept one, else the preset its place in the list gives.
+pub fn zan_space_theme_of(store : SidebarStore, sid : String) -> proto::SpaceTheme {
+  for idx, id in store.space_ids.get() {
+    if id == sid {
+      let sp = store.space_signal(id).get()
+      return if sp.theme.is_unset() { zan_space_preset_at(idx).1 } else { sp.theme }
+    }
+  }
+  zan_space_preset_at(0).1
+}
+
+///| Opens the theme editor on the window's Space (the host's overlay, intent `spaceTheme`).
+pub fn zan_open_space_theme(store : SidebarStore) -> Unit {
+  if !store.is_off_the_record.untracked() {
+    (store.invoke)("openCommandOverlay", json_obj_overlay("spaceTheme", "all"))
+  }
+}
+
+pub fn zan_space_preset_at(idx : Int) -> (Int64, proto::SpaceTheme) {
+  if zan_space_presets_cache.v.length() == 0 {
+    zan_space_presets_cache.v = proto::space_theme_presets()
+  }
+  let presets = zan_space_presets_cache.v
+  if presets.length() == 0 {
+    return (0x007AFFFFL, proto::space_theme_unset())
+  }
+  // Pick Paper for Space 0, then Sky, Mint, Blossom, Tangerine, Plum, Coral, Dusk...
+  let pick_idx = zan_space_preset_order[idx % zan_space_preset_order.length()] % presets.length()
+  let pr = presets[pick_idx]
+  let points : Array[proto::SpaceThemePoint] = []
+  for pt in pr.theme.points {
+    points.push(pt)
+  }
+  let accent = if points.length() > 0 {
+    points[0].rgba
+  } else {
+    0x007AFFFFL
+  }
+  (accent, proto::SpaceTheme::{ points, mode: pr.theme.mode, grain: pr.theme.grain, intensity: pr.theme.intensity })
+}
+
+pub fn zan_effective_space_id(snap : SidebarSnapshot) -> String {
+  if snap.active_space_id != "" {
+    return snap.active_space_id
+  }
+  for sp in snap.spaces {
+    if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+      return sp.id
+    }
+  }
+  if snap.spaces.length() > 0 {
+    snap.spaces[0].id
+  } else {
+    "default"
+  }
+}
+
+///| Merges a folder's live tabs and saved bookmark items (`fl.items`) in place so activating an
+///| unloaded saved item replaces its slot instead of jumping to the front of the folder.
+pub fn zan_merge_folder_tabs(
+  fid : String,
+  space_id : String,
+  live_tabs : Array[TabItem],
+  saved_items : Array[FolderChildItem],
+  active_tid : Int,
+  show_loading : Bool,
+  force_pinned~ : Bool = true,
+) -> Array[shell_ui::ShellTabItem] {
+  let make_live = fn(t : TabItem) -> shell_ui::ShellTabItem {
+    shell_ui::ShellTabItem::{
+      id: t.id.to_string(),
+      title: tab_display_title(t),
+      url: t.url,
+      folder_id: fid,
+      space_id,
+      pinned: if force_pinned { true } else { t.pinned },
+      favorite: false,
+      active: active_tid >= 0 && t.id == active_tid,
+      playing_audio: t.audible,
+      muted: t.muted,
+      loading: if show_loading { t.loading } else { false },
+      split_id: t.split_id,
+      unloaded: false,
+      discarded: t.discarded,
+    }
+  }
+  if saved_items.length() == 0 {
+    let out : Array[shell_ui::ShellTabItem] = []
+    for t in live_tabs {
+      out.push(make_live(t))
+    }
+    return out
+  }
+  // 1. Group consecutive live tabs sharing a non-empty `split_id` into atomic units
+  //    so split pairs stay adjacent and never break `push_grouped_tab_keys` / `sidebar_split_partner`.
+  let units : Array[Array[TabItem]] = []
+  let live_n = live_tabs.length()
+  let mut li = 0
+  while li < live_n {
+    let a = live_tabs[li]
+    if a.split_id != "" && li + 1 < live_n && live_tabs[li + 1].split_id == a.split_id {
+      units.push([a, live_tabs[li + 1]])
+      li += 2
+    } else {
+      units.push([a])
+      li += 1
+    }
+  }
+  // 2. Precompute normalized saved URLs and per-slot binding tables.
+  let saved_n = saved_items.length()
+  let saved_norms : Array[String] = []
+  let slot_claimed : Array[Bool] = []
+  let slot_units : Array[Array[Int]] = []
+  for ci in saved_items {
+    saved_norms.push(zan_norm_url_for_dedup(ci.url))
+    slot_claimed.push(false)
+    slot_units.push([])
+  }
+  let unit_bound : Array[Bool] = []
+  for _ in units {
+    unit_bound.push(false)
+  }
+  let find_slot = fn(norm : String) -> Int {
+    if norm == "" {
+      return -1
+    }
+    let mut first_match = -1
+    for j in 0..<saved_n {
+      if saved_norms[j] == norm {
+        if !slot_claimed[j] {
+          return j
+        }
+        if first_match < 0 {
+          first_match = j
+        }
+      }
+    }
+    first_match
+  }
+  let claim_partner_slot = fn(norm : String) -> Unit {
+    if norm == "" {
+      return
+    }
+    for j in 0..<saved_n {
+      if saved_norms[j] == norm && !slot_claimed[j] {
+        slot_claimed[j] = true
+        return
+      }
+    }
+  }
+  // Pass 1: Bind units by `pinned_url` first so a tab that navigated away to another saved item's
+  // URL stays in its own `pinned_url` slot and never steals or hides the navigated target's slot.
+  // For a split pair, pick the smallest matched slot index across all members so `swapSplitPanes`
+  // keeps the pair anchored at the same slot.
+  for ui_idx, unit in units {
+    let mut bound_slot = -1
+    let mut matched_member = -1
+    for mi, t in unit {
+      if t.pinned_url != "" {
+        let s = find_slot(zan_norm_url_for_dedup(t.pinned_url))
+        if s >= 0 && (bound_slot < 0 || s < bound_slot) {
+          bound_slot = s
+          matched_member = mi
+        }
+      }
+    }
+    if bound_slot >= 0 {
+      slot_claimed[bound_slot] = true
+      slot_units[bound_slot].push(ui_idx)
+      unit_bound[ui_idx] = true
+      for mi, t in unit {
+        if mi != matched_member {
+          if t.pinned_url != "" {
+            claim_partner_slot(zan_norm_url_for_dedup(t.pinned_url))
+          } else if t.url != "" {
+            claim_partner_slot(zan_norm_url_for_dedup(t.url))
+          }
+        }
+      }
+    }
+  }
+  // Pass 2: Bind remaining units by live `url` (also picking the smallest slot index for split pairs).
+  for ui_idx, unit in units {
+    if unit_bound[ui_idx] {
+      continue
+    }
+    let mut bound_slot = -1
+    let mut matched_member = -1
+    for mi, t in unit {
+      if t.url != "" {
+        let s = find_slot(zan_norm_url_for_dedup(t.url))
+        if s >= 0 && (bound_slot < 0 || s < bound_slot) {
+          bound_slot = s
+          matched_member = mi
+        }
+      }
+    }
+    if bound_slot >= 0 {
+      slot_claimed[bound_slot] = true
+      slot_units[bound_slot].push(ui_idx)
+      unit_bound[ui_idx] = true
+      for mi, t in unit {
+        if mi != matched_member && t.url != "" {
+          claim_partner_slot(zan_norm_url_for_dedup(t.url))
+        }
+      }
+    }
+  }
+  // 3. Collect covered URLs from claimed slots so duplicate saved entries for an already-open URL
+  //    do not emit extra unloaded `fitem:` rows.
+  let covered_urls : Map[String, Bool] = Map::new()
+  for j in 0..<saved_n {
+    if slot_claimed[j] && saved_norms[j] != "" {
+      covered_urls[saved_norms[j]] = true
+    }
+  }
+  // 4. Emit slots in saved order, then append any unbound live units at the end.
+  let out : Array[shell_ui::ShellTabItem] = []
+  for j in 0..<saved_n {
+    let bound = slot_units[j]
+    if bound.length() > 0 {
+      for ui_idx in bound {
+        for t in units[ui_idx] {
+          out.push(make_live(t))
+        }
+      }
+    } else if !slot_claimed[j] && !covered_urls.contains(saved_norms[j]) {
+      let ci = saved_items[j]
+      out.push(shell_ui::ShellTabItem::{
+        id: zan_folder_item_id(fid, ci.id),
+        title: if ci.title != "" { ci.title } else { ci.url },
+        url: ci.url,
+        folder_id: fid,
+        space_id,
+        pinned: true,
+        favorite: false,
+        active: false,
+        playing_audio: false,
+        muted: false,
+        loading: false,
+        split_id: "",
+        unloaded: true,
+        discarded: false,
+      })
+    }
+  }
+  for ui_idx, unit in units {
+    if !unit_bound[ui_idx] {
+      for t in unit {
+        out.push(make_live(t))
+      }
+    }
+  }
+  out
+}
+
+///| What Space `sid`'s page holds in the snapshot as the sidebar would draw it were it shown (scoped as
+///| SidebarStore::apply_snapshot scopes the Space shown): its folders with the tabs and saved links in each, its Pinned
+///| and its Today tabs. Drawn beside the page as two fingers sweep it toward that Space (shell_ui's space_swipe.pion).
+pub fn zan_space_page(store : SidebarStore, sid : String) -> shell_ui::ShellSpacePage {
+  let snap = store.snapshot.untracked()
+  let valid : Map[String, Bool] = Map::new()
+  for sp in snap.spaces {
+    if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+      valid[sp.id] = true
+    }
+  }
+  let mine = fn(space_id : String) { space_id == "" || !valid.contains(space_id) || space_id == sid }
+  let item = fn(t : TabItem, folder_id : String) -> shell_ui::ShellTabItem {
+    shell_ui::ShellTabItem::{
+      id: t.id.to_string(), title: tab_display_title(t), url: t.url, folder_id, space_id: sid, pinned: t.pinned,
+      favorite: false, active: false, playing_audio: t.audible, muted: t.muted, loading: false, split_id: t.split_id,
+      unloaded: false, discarded: t.discarded,
+    }
+  }
+  let held_live : Map[String, Array[TabItem]] = Map::new()
+  for fl in snap.folders {
+    if mine(fl.space_id) {
+      held_live[fl.id] = []
+    }
+  }
+  let pinned : Array[shell_ui::ShellTabItem] = []
+  let today : Array[shell_ui::ShellTabItem] = []
+  for t in snap.tabs {
+    if t.essential_id != "" || !mine(t.space_id) { continue }
+    match held_live.get(t.folder_id) {
+      Some(live) if t.folder_id != "" => live.push(t)
+      _ => if t.pinned { pinned.push(item(t, "")) } else { today.push(item(t, "")) }
+    }
+  }
+  let folders : Array[(shell_ui::ShellFolderItem, Array[shell_ui::ShellTabItem])] = []
+  for fl in snap.folders {
+    if mine(fl.space_id) {
+      let live = match held_live.get(fl.id) {
+        Some(xs) => xs
+        None => []
+      }
+      let tabs = zan_merge_folder_tabs(fl.id, sid, live, fl.items, -1, false, force_pinned=false)
+      folders.push((shell_ui::ShellFolderItem::{ id: fl.id, name: fl.name, collapsed: fl.collapsed, parent_id: fl.parent_id }, tabs))
+    }
+  }
+  shell_ui::ShellSpacePage::{ folders, pinned, today }
+}
+
+///| Maps Chromium's live `activeSecurityLevel` snapshot field (`secure` / `warning` / `dangerous` /
+///| `internal` / `none`) to `OmniboxSecurity`, falling back to URL-scheme classification only when
+///| the host omits `activeSecurityLevel`.
+pub fn classify_active_security(
+  url : String,
+  level : String,
+  editing : Bool,
+) -> shell_ui::OmniboxSecurity {
+  if editing {
+    return shell_ui::OmniboxSecurity::EditingSearch
+  }
+  let l = level.trim()
+  if l == "" {
+    shell_ui::classify_omnibox_security(url, false)
+  } else if l == "secure" {
+    shell_ui::OmniboxSecurity::SecureHttps
+  } else if l == "warning" || l == "dangerous" {
+    shell_ui::OmniboxSecurity::InsecureHttp
+  } else {
+    shell_ui::OmniboxSecurity::InternalPage
+  }
+}
+
+pub fn zan_store_to_shell_model(
+  store : SidebarStore,
+  omnibox_editing : () -> Bool,
+  exclusive : () -> shell_ui::ExclusiveState,
+  omnibox_field : ui::Field,
+  omnibox_suggest : () -> proto::OmniSuggestState,
+) -> shell_ui::ShellModel {
+  let active_url_fn = fn() -> String {
+    let u = store.active_url.get()
+    if u == "chrome://newtab/" || u == "about:blank" { "" } else { u }
+  }
+  let active_title_fn = fn() -> String {
+    let tid = store.active_tab_id.get()
+    if tid >= 0 && store.live_tab_ids.has(tid) {
+      let t = store.tab_signal(tid).get()
+      if t.id == tid {
+        return tab_display_title(t)
+      }
+    }
+    "New Tab"
+  }
+  let active_loading_fn = fn() -> Bool {
+    let tid = store.active_tab_id.get()
+    if tid >= 0 && store.live_tab_ids.has(tid) {
+      let t = store.tab_signal(tid).get()
+      if t.id == tid {
+        return t.loading
+      }
+    }
+    false
+  }
+  let eff_space_fn = fn() -> String {
+    let cur = store.active_space_id.get()
+    if cur != "" {
+      return cur
+    }
+    let pid = store.active_profile_id.get()
+    let sids = store.space_ids.get()
+    for sid in sids {
+      let sp = store.space_signal(sid).get()
+      if pid == "" || sp.profile_id == "" || sp.profile_id == pid {
+        return sp.id
+      }
+    }
+    if sids.length() > 0 { sids[0] } else { "default" }
+  }
+  let spaces_fn = fn() -> Array[shell_ui::ShellSpaceItem] {
+    let out : Array[shell_ui::ShellSpaceItem] = []
+    let mut idx = 0
+    for sid in store.space_ids.get() {
+      let sp = store.space_signal(sid).get()
+      let (_, theme) = zan_space_preset_at(idx)
+      out.push(shell_ui::ShellSpaceItem::{
+        id: sp.id,
+        name: sp.name,
+        accent_rgba: zan_space_accent_of(sp, idx),
+        // A theme a person kept wins; else an empty set of points marks the automatic Paper appearance.
+        theme: if !sp.theme.is_unset() { sp.theme } else if idx == 0 { proto::SpaceTheme::{ ..theme, points: [] } } else { theme },
+        icon: sp.icon,
+        profile: store.profile_name_of(sp.profile_id),
+        shortcut: sp.shortcut,
+      })
+      idx = idx + 1
+    }
+    if out.length() == 0 {
+      let (accent, theme) = zan_space_preset_at(0)
+      out.push(shell_ui::ShellSpaceItem::{
+        id: "default",
+        name: "Default",
+        accent_rgba: accent,
+        theme: proto::SpaceTheme::{ ..theme, points: [] },
+        icon: "",
+        profile: "",
+        shortcut: "",
+      })
+    }
+    out
+  }
+  let favorites_fn = fn() -> Array[shell_ui::ShellFavoriteItem] {
+    let cur_url = store.active_favorite_url.get()
+    let out : Array[shell_ui::ShellFavoriteItem] = []
+    let mut idx = 0
+    for fid in store.favorite_ids.get() {
+      let fav = store.favorite_signal(fid).get()
+      let (accent, _) = zan_space_preset_at(idx + 1)
+      let is_active = if fav.tab_id >= 0 { fav.active } else { cur_url != "" && cur_url == fav.url }
+      out.push(shell_ui::ShellFavoriteItem::{
+        id: fav.id,
+        title: favorite_chip_title(fav),
+        url: fav.url,
+        monogram: zan_monogram(fav.title, fav.url),
+        accent_rgba: accent,
+        active: is_active,
+        tab_id: if fav.tab_id >= 0 { fav.tab_id.to_string() } else { "" },
+        loading: fav.loading,
+        audible: fav.audible,
+        muted: fav.muted,
+        discarded: fav.discarded,
+      })
+      idx = idx + 1
+    }
+    out
+  }
+  let folders_fn = fn() -> Array[shell_ui::ShellFolderItem] {
+    let out : Array[shell_ui::ShellFolderItem] = []
+    for fid in store.folder_ids.get() {
+      let fl = store.folder_signal(fid).get()
+      out.push(shell_ui::ShellFolderItem::{
+        id: fl.id,
+        name: fl.name,
+        collapsed: fl.collapsed,
+        parent_id: fl.parent_id,
+      })
+    }
+    out
+  }
+  let folder_by_id_fn = fn(fid : String) -> Option[shell_ui::ShellFolderItem] {
+    if fid == "" {
+      return None
+    }
+    match store.folder_signals.get(fid) {
+      Some(sig) => {
+        let fl = sig.get()
+        if fl.id != fid {
+          return None
+        }
+        Some(shell_ui::ShellFolderItem::{
+          id: fl.id,
+          name: fl.name,
+          collapsed: fl.collapsed,
+          parent_id: fl.parent_id,
+        })
+      }
+      None => None
+    }
+  }
+  let active_tab_id_fn = fn() -> String {
+    let tid = store.active_tab_id.get()
+    if tid >= 0 { tid.to_string() } else { "" }
+  }
+  let pinned_tabs_fn = fn() -> Array[shell_ui::ShellTabItem] {
+    let eff_space = eff_space_fn()
+    let out : Array[shell_ui::ShellTabItem] = []
+    for tid in store.pinned_ids.get() {
+      let t = store.tab_signal(tid).get()
+      out.push(shell_ui::ShellTabItem::{
+        id: t.id.to_string(),
+        title: tab_display_title(t),
+        url: t.url,
+        folder_id: "",
+        space_id: eff_space,
+        pinned: true,
+        favorite: false,
+        active: false,
+        playing_audio: t.audible,
+        muted: t.muted,
+        loading: t.loading,
+        split_id: t.split_id,
+        unloaded: false,
+        discarded: t.discarded,
+      })
+    }
+    out
+  }
+  let folder_tabs_fn = fn(fid : String) -> Array[shell_ui::ShellTabItem] {
+    let eff_space = eff_space_fn()
+    let fl = match store.folder_signals.get(fid) {
+      Some(sig) => sig.get()
+      None => return []
+    }
+    let live_tabs : Array[TabItem] = []
+    for tid in store.folder_tabs_signal(fid).get() {
+      live_tabs.push(store.tab_signal(tid).get())
+    }
+    zan_merge_folder_tabs(fid, eff_space, live_tabs, fl.items, -1, true)
+  }
+  let today_tab_ids_fn = fn() -> Array[String] {
+    let tids = store.unpinned_ids.get()
+    let out : Array[String] = []
+    for tid in tids {
+      out.push(tid.to_string())
+    }
+    out
+  }
+  let tab_by_id_fn = fn(id_str : String) -> Option[shell_ui::ShellTabItem] {
+    if id_str.starts_with("fitem:") {
+      match zan_parse_folder_item_id(id_str) {
+        Some((fid, _cid)) =>
+          match store.folder_item_signals.get(id_str) {
+            Some(sig) => {
+              let ci = sig.get()
+              return Some(shell_ui::ShellTabItem::{
+                id: id_str,
+                title: if ci.title != "" { ci.title } else { ci.url },
+                url: ci.url,
+                folder_id: fid,
+                space_id: "",
+                pinned: true,
+                favorite: false,
+                active: false,
+                playing_audio: false,
+                muted: false,
+                loading: false,
+                split_id: "",
+                unloaded: true,
+                discarded: false,
+              })
+            }
+            None => return None
+          }
+        None => return None
+      }
+    }
+    match zan_parse_int_opt(id_str) {
+      Some(tid) => {
+        if !store.visible_tab_ids.has(tid) {
+          return None
+        }
+        let t = store.tab_signal(tid).get()
+        if t.id != tid {
+          return None
+        }
+        // visible_tab_ids already enforces active-Profile & active-Space
+        // visibility (including deleted-Space and cross-Profile-Space orphan
+        // fallback tabs). Returning space_id="" avoids subscribing every
+        // mounted Today row to active_space_id (zero Space-switch fanout).
+        Some(shell_ui::ShellTabItem::{
+          id: id_str,
+          title: tab_display_title(t),
+          url: t.url,
+          folder_id: t.folder_id,
+          space_id: "",
+          pinned: t.pinned,
+          favorite: false,
+          active: false,
+          playing_audio: t.audible,
+          muted: t.muted,
+          loading: t.loading,
+          split_id: t.split_id,
+          unloaded: false,
+          discarded: t.discarded,
+        })
+      }
+      None => None
+    }
+  }
+  let tabs_fn = fn() -> Array[shell_ui::ShellTabItem] {
+    let eff_space = eff_space_fn()
+    let active_tid = store.active_tab_id.get()
+    let out : Array[shell_ui::ShellTabItem] = []
+    // 1. Live pinned tabs (outside folders).
+    for tid in store.pinned_ids.get() {
+      let t = store.tab_signal(tid).get()
+      out.push(shell_ui::ShellTabItem::{
+        id: t.id.to_string(),
+        title: tab_display_title(t),
+        url: t.url,
+        folder_id: "",
+        space_id: eff_space,
+        pinned: true,
+        favorite: false,
+        active: t.id == active_tid,
+        playing_audio: t.audible,
+        muted: t.muted,
+        loading: t.loading,
+        split_id: t.split_id,
+        unloaded: false,
+        discarded: t.discarded,
+      })
+    }
+    // 2. Folder live tabs + saved folder bookmark children (unloaded pinned entries).
+    for fid in store.folder_ids.get() {
+      let fl = store.folder_signal(fid).get()
+      let live_tabs : Array[TabItem] = []
+      for tid in store.folder_tabs_signal(fid).get() {
+        live_tabs.push(store.tab_signal(tid).get())
+      }
+      for it in zan_merge_folder_tabs(fid, eff_space, live_tabs, fl.items, active_tid, true) {
+        out.push(it)
+      }
+    }
+    // 3. Today (unpinned) live tabs.
+    for tid in store.unpinned_ids.get() {
+      let t = store.tab_signal(tid).get()
+      out.push(shell_ui::ShellTabItem::{
+        id: t.id.to_string(),
+        title: tab_display_title(t),
+        url: t.url,
+        folder_id: "",
+        space_id: eff_space,
+        pinned: false,
+        favorite: false,
+        active: t.id == active_tid,
+        playing_audio: t.audible,
+        muted: t.muted,
+        loading: t.loading,
+        split_id: t.split_id,
+        unloaded: false,
+        discarded: t.discarded,
+      })
+    }
+    out
+  }
+  let dark_c = signals::computed(fn(_prev) -> Bool {
+    let ov = store.theme_override.get()
+    // (a private window is always dark, whatever the system or the person's Theme: Arc's Incognito)
+    if store.is_off_the_record.get() || ov == "dark" {
+      true
+    } else if ov == "light" {
+      false
+    } else if store.has_host_dark_mode.get() {
+      store.dark_mode.get()
+    } else {
+      lg::is_dark()  // theme-global-ok: fallback when the host reports no darkMode
+    }
+  })
+  dark_c.set_broadcast(true)
+  shell_ui::ShellModel::{
+    url: active_url_fn,
+    title: active_title_fn,
+    active_url: active_url_fn,
+    loading: active_loading_fn,
+    can_back: fn() { store.can_go_back.get() },
+    can_forward: fn() { store.can_go_forward.get() },
+    omnibox_security: fn() { classify_active_security(active_url_fn(), store.active_security_level.get(), omnibox_editing()) },
+    omnibox_editing,
+    dark: fn() { dark_c.get() },
+    dock: fn() {
+      let d = shell_ui::DockState::default()
+      let sw = store.sidebar_width.get()
+      shell_ui::DockState::{ ..d, sidebar_open: store.sidebar_pinned.get(), sidebar_docking: store.sidebar_docking.get(), sidebar_width: sw.to_double() }
+    },
+    page: fn() {
+      let base = shell_ui::PageLayoutState::default()
+      if store.split_active.get() {
+        shell_ui::PageLayoutState::{ ..base, layout: shell_ui::PageLayout::Split }
+      } else {
+        base
+      }
+    },
+    exclusive,
+    omnibox_field,
+    omnibox_suggest,
+    favorites: favorites_fn,
+    folders: folders_fn,
+    folder_by_id: folder_by_id_fn,
+    tabs: tabs_fn,
+    active_tab_id: active_tab_id_fn,
+    pinned_tabs: pinned_tabs_fn,
+    folder_tabs: folder_tabs_fn,
+    today_tab_ids: today_tab_ids_fn,
+    tab_by_id: tab_by_id_fn,
+    spaces: spaces_fn,
+    active_space_id: eff_space_fn,
+    favicon_scope: fn() { store.favicon_scope.get() },
+    window_translucent: fn() { store.window_translucent.get() && store.composed.get().unwrap_or(true) },
+  }
+}
+
+fn find_folder_item_url(store : SidebarStore, composite_id : String) -> String {
+  match store.folder_item_signals.get(composite_id) {
+    Some(sig) => sig.untracked().url
+    None => ""
+  }
+}
+
+fn zan_invoke_open_folder_item(
+  store : SidebarStore,
+  fid : String,
+  url : String,
+  space_id : String,
+) -> Unit {
+  if url == "" {
+    return
+  }
+  let mut sp = space_id
+  if sp == "" && fid != "" {
+    match store.folder_signals.get(fid) {
+      Some(sig) => sp = sig.untracked().space_id
+      None => ()
+    }
+  }
+  if sp == "" {
+    sp = zan_effective_space_id(store.snapshot.untracked())
+  }
+  (store.invoke)("createTab", json_obj_create_pinned_tab(url, fid, sp))
+}
+
+///| The address capsule `cap` told to the host as each frame leaves it (x, y, w, h in the sidebar; 0 wide once it is
+///| let go or not wholly seen, as while the sidebar slides), told again only as that changes: Cmd+L and the capsule's
+///| press open the address popover from it.
+fn report_address_anchor(store : SidebarStore, cap : view::View) -> Unit {
+  let told : signals::Ref[(Int, Int, Int, Int)] = ui::ref_new((-1, -1, -1, -1))
+  let tell = fn(r : (Int, Int, Int, Int)) -> Unit {
+    if r != told.v {
+      told.v = r
+      let (x, y, w, h) = r
+      (store.invoke)("setAddressAnchor", "{\"x\":\{x},\"y\":\{y},\"w\":\{w},\"h\":\{h}}")
+    }
+  }
+  let check = fn() -> Unit {
+    match cap.seen_place() {
+      Some(p) if p.seen == Some(p.box) => {
+        let (x, y, w, h) = p.box
+        tell((x.round().to_int(), y.round().to_int(), w.round().to_int(), h.round().to_int()))
+      }
+      _ => tell((0, 0, 0, 0))
+    }
+  }
+  let hook = ui::on_before_frame(fn() { ui::after_frame(check) })
+  let _ = cap.owns(fn() {
+    ui::remove_before_frame(hook)
+    tell((0, 0, 0, 0))
+  })
+}
+
+fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -> Unit {
+  match intent {
+    shell_ui::ShellIntent::GoBack =>
+      (store.invoke)("executeCommand", json_obj_str("command", "back"))
+    shell_ui::ShellIntent::GoForward =>
+      (store.invoke)("executeCommand", json_obj_str("command", "forward"))
+    shell_ui::ShellIntent::Reload =>
+      (store.invoke)("executeCommand", json_obj_str("command", "reload"))
+    shell_ui::ShellIntent::StopLoading =>
+      (store.invoke)("executeCommand", json_obj_str("command", "stop"))
+    shell_ui::ShellIntent::ToggleSidebar =>
+      (store.invoke)("toggleSidebar", "{}")
+    shell_ui::ShellIntent::OmniboxFocus => {
+      let raw = store.snapshot.untracked().active_url
+      let q = if raw == "chrome://newtab/" || raw == "about:blank" { "" } else { raw }
+      (store.invoke)("openCommandOverlay", json_obj_overlay_query("navigate", "all", q))
+    }
+    shell_ui::ShellIntent::NewTab =>
+      (store.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
+    shell_ui::ShellIntent::SelectTab(id_str) => {
+      if id_str.starts_with("fitem:") {
+        let u = find_folder_item_url(store, id_str)
+        let fid = match zan_parse_folder_item_id(id_str) {
+          Some((f, _)) => f
+          None => ""
+        }
+        zan_invoke_open_folder_item(store, fid, u, "")
+      } else {
+        match zan_parse_int_opt(id_str) {
+          Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
+          None => ()
+        }
+      }
+    }
+    shell_ui::ShellIntent::CloseTab(id_str) => {
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => (store.invoke)("closeTab", json_obj_int("id", tid))
+        None => ()
+      }
+    }
+    shell_ui::ShellIntent::ToggleTabMute(id_str) => {
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => {
+          let cur_muted = match store.tab_by_id(tid) {
+            Some(t) => t.muted
+            None => false
+          }
+          (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", !cur_muted))
+        }
+        None => ()
+      }
+    }
+    shell_ui::ShellIntent::SelectFavorite(fid) => {
+      if fid != "" {
+        store.pending_select_fav_fid.v = fid
+        (store.invoke)("selectFavorite", json_obj_str("id", fid))
+        store.pending_select_fav_fid.v = ""
+      }
+    }
+    shell_ui::ShellIntent::ToggleFolder(fid) => {
+      let fl = store.folder_signal(fid).untracked()
+      (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(fid, "collapsed", !fl.collapsed))
+    }
+    shell_ui::ShellIntent::SelectSpace(sid) => {
+      // (a Space picked while one lands: that one goes where the person asked, not to the one made)
+      zan_create_space_abort(store)
+      let sp = store.space_signal(sid).untracked()
+      let target_pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+      (store.invoke)("showProfileInWindow", json_obj_space_switch(target_pid, sid))
+    }
+    shell_ui::ShellIntent::ClearToday => {
+      let active_tid = store.active_tab_id.untracked()
+      let mut id_parts : Array[String] = []
+      for tid in store.unpinned_ids.untracked() {
+        if tid != active_tid {
+          id_parts.push(tid.to_string())
+        }
+      }
+      if id_parts.length() > 0 {
+        (store.invoke)("clearToday", "{\"ids\":[" + id_parts.join(",") + "]}")
+      }
+    }
+    shell_ui::ShellIntent::MoveTab(id_str, container, before) if id_str.starts_with("fav:") =>
+      zan_move_favorite(store, id_str.slice(4, id_str.length()), container, before)
+    shell_ui::ShellIntent::MoveTab(id_str, container, before) => {
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => {
+          let snap = store.snapshot.untracked()
+          let eff_sp = zan_effective_space_id(snap)
+          let (cur_folder_id, was_pinned) = match store.tab_by_id(tid) {
+            Some(t) => (t.folder_id, t.pinned)
+            None => ("", false)
+          }
+          let in_folder = cur_folder_id != ""
+          let before_tid = zan_parse_int_opt(before)
+          if container != proto::TAB_DROP_FAVORITES && zan_tab_in_pair(snap, tid) {
+            let to_folder = container.starts_with(proto::TAB_DROP_FOLDER) && container.length() > proto::TAB_DROP_FOLDER.length()
+            if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY || to_folder {
+              store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=true))
+              store.call_ahead("unsplitTab", zan_unsplit_args(snap, tid, container, before_tid, in_folder, eff_sp))
+            }
+          } else if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY {
+            let to_pinned = container == proto::TAB_DROP_PINNED
+            // (where it goes in the strip: before a tab, else the end of Pinned or of the strip)
+            let place = match before_tid {
+              Some(bid) if bid != tid => Some(json_obj_move_tab_before(tid, bid))
+              _ => {
+                let (end, after) = zan_strip_end(snap, eff_sp, to_pinned)
+                if end >= 0 { Some(json_obj_move_tab_index(tid, end, after~)) } else { None }
+              }
+            }
+            // A move within its own list is one call, drawn ahead of the host; one across lists (out of a folder, into
+            // or out of Pinned) is several, each answered by a snapshot of its own, so it is drawn as they come.
+            if !in_folder && was_pinned == to_pinned {
+              if place is Some(args) {
+                store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=false))
+                store.call_ahead("moveTab", args)
+              }
+            } else {
+              if in_folder {
+                (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
+              }
+              if was_pinned != to_pinned || in_folder {
+                (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", to_pinned))
+              }
+              if place is Some(args) {
+                (store.invoke)("moveTab", args)
+              }
+            }
+          } else if container == proto::TAB_DROP_FAVORITES {
+            match store.tab_by_id(tid) {
+              Some(t) if t.url != "" =>
+                (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id, before~))
+              _ => ()
+            }
+          } else if container.starts_with(proto::TAB_DROP_FOLDER) {
+            let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
+            if fid != "" && cur_folder_id != fid {
+              store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=false))
+              if !was_pinned {
+                store.pending_folder_pin_call.v = Some((fid, [tid]))
+              }
+              store.call_ahead("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
+              store.pending_folder_pin_call.v = None
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    shell_ui::ShellIntent::PairSplitTabs(src, dst, side) =>
+      match (zan_parse_int_opt(src), zan_parse_int_opt(dst)) {
+        (Some(a), Some(b)) if a != b =>
+          match zan_tabs_paired(store.snapshot.untracked().tabs, a, b, side == "left") {
+            Some(tabs) => {
+              store.draw_ahead(tabs)
+              store.call_ahead("pairSplitTabs", json_obj_pair_split(a, b, side))
+            }
+            None => ()
+          }
+        _ => ()
+      }
+    shell_ui::ShellIntent::SwapSplitTab(id_str) =>
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => {
+          store.draw_ahead(zan_tabs_swapped(store.snapshot.untracked().tabs, tid))
+          store.call_ahead("swapSplitPanes", json_obj_int("id", tid))
+        }
+        None => ()
+      }
+    shell_ui::ShellIntent::PaneDragDropped(leaves) =>
+      (store.invoke)("paneDragDropped", "{\"leaves\":" + leaves.to_string() + "}")
+    shell_ui::ShellIntent::PaneDragRefused =>
+      (store.invoke)("paneDragDropped", "{\"leaves\":false,\"refused\":true}")
+    shell_ui::ShellIntent::TabDragExternal(id_str, phase, geom) => {
+      if phase == "cancel" {
+        store.external_drag_epoch.v += 1
+        store.external_drag_zone.v = ""
+        store.external_card_shown.set(false)
+        (store.invoke)("tabDragUpdate", json_obj_tab_drag_cancel())
+      } else {
+        let wire_phase = if phase == "prepare" {
+          store.external_drag_epoch.v += 1
+          store.external_drag_zone.v = ""
+          store.external_card_shown.set(false)
+          "prepare"
+        } else if phase == "start" {
+          store.external_drag_epoch.v += 1
+          store.external_drag_zone.v = ""
+          store.external_card_shown.set(false)
+          "move"
+        } else {
+          if phase == "drop" {
+            store.external_drag_epoch.v += 1
+            store.external_drag_zone.v = ""
+            store.external_card_shown.set(false)
+          }
+          phase
+        }
+        let fav = if id_str.starts_with("fav:") { store.favorite_by_id(id_str.slice(4, id_str.length())) } else { None }
+        // (a Favorite goes as its tab, open here; else by its own id)
+        let drag_tid = match fav {
+          Some(f) => if f.tab_id >= 0 { Some(f.tab_id) } else { None }
+          None => zan_parse_int_opt(id_str)
+        }
+        if fav is Some(f) && drag_tid is None {
+          (store.invoke)("tabDragUpdate", json_obj_tab_drag_favorite(wire_phase, f.id, geom))
+        }
+        match drag_tid {
+          Some(tid) => {
+            let payload = if (wire_phase == "prepare" || wire_phase == "move") && geom.row_w > 0.0 && geom.row_h > 0.0 {
+              json_obj_tab_drag_geometry(wire_phase, tid, geom)
+            } else {
+              json_obj_tab_drag_phase(wire_phase, tid)
+            }
+            (store.invoke)("tabDragUpdate", payload)
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+///| Favorite `id` let go in the sidebar: before Favorite `before` in the grid ("" its end), drawn ahead of the host; or
+///| before tab `before` in `container`, which it leaves the Favorites for, its tab the host's to tell.
+fn zan_move_favorite(store : SidebarStore, id : String, container : String, before : String) -> Unit {
+  let snap = store.snapshot.untracked()
+  if container == proto::TAB_DROP_FAVORITES {
+    guard store.favorite_by_id(id) is Some(held) else { return }
+    let favorites : Array[FavoriteItem] = []
+    for f in snap.favorites {
+      if f.id == before { favorites.push(held) }
+      if f.id != id { favorites.push(f) }
+    }
+    if before == "" { favorites.push(held) }
+    if favorites == snap.favorites || favorites.length() != snap.favorites.length() { return }
+    let ids : Array[String] = []
+    for f in favorites { ids.push(f.id) }
+    store.draw_snapshot_ahead(SidebarSnapshot::{ ..snap, favorites })
+    store.call_ahead("reorderFavorites", json_obj_reorder_spaces(ids))
+    return
+  }
+  let folder = if container.starts_with(proto::TAB_DROP_FOLDER) { container.slice(proto::TAB_DROP_FOLDER.length(), container.length()) } else { "" }
+  let pinned = folder != "" || container == proto::TAB_DROP_PINNED
+  let space = zan_effective_space_id(snap)
+  let before_id = zan_parse_int_opt(before).unwrap_or(-1)
+  let after = if before_id < 0 && folder == "" { zan_strip_end(snap, space, pinned).1 } else { -1 }
+  (store.invoke)("releaseFavorite", json_obj_release_favorite(id, pinned, folder, space, before_id, after))
+}
+
+///| The Spaces put in the order `ids`, drawn ahead of the host; the keys that go to one stay with its place, its color
+///| with it: one of no theme kept, drawn in its place's preset, keeps that one as it leaves the place.
+fn zan_reorder_spaces(store : SidebarStore, ids : Array[String]) -> Unit {
+  let spaces = store.snapshot.untracked().spaces
+  if ids.length() != spaces.length() || !signals::untracked(fn() { zan_lib_spaces_reorder_on(store) }) { return }
+  let themes : Array[(String, proto::SpaceTheme)] = []
+  let own : Array[String] = []
+  for i, sp in spaces {
+    if ids[i] != sp.id {
+      // (another Profile's now, the Profile in use having changed: not moved, nothing asked)
+      if !zan_space_can_edit(store, sp.id) { return }
+      if sp.theme.is_unset() { themes.push((sp.id, zan_space_preset_at(i).1)) }
+    }
+    if zan_space_can_edit(store, ids[i]) { own.push(ids[i]) }
+  }
+  store.draw_spaces_ahead(ids, themes, fn() {
+    // (before the order: the host does them one after another, so no order it tells of has a color to lose)
+    for t in themes { (store.invoke)("updateSpaceTheme", json_obj_space_theme(t.0, t.1)) }
+    (store.invoke)("reorderSpaces", json_obj_reorder_spaces(own))
+  })
+}
+
+///| Whether tab `tid` is one of a Split View pair (another tab shares its split id).
+fn zan_tab_in_pair(snap : SidebarSnapshot, tid : Int) -> Bool {
+  let mut sid = ""
+  for t in snap.tabs {
+    if t.id == tid { sid = t.split_id }
+  }
+  if sid == "" { return false }
+  let mut n = 0
+  for t in snap.tabs {
+    if t.split_id == sid { n += 1 }
+  }
+  n >= 2
+}
+
+///| `tabs` with `src` paired with `dst` as `pairSplitTabs` pairs them: beside it (on its left when `left`), in its list.
+///| None when either is missing or already in a Split View (the host pairs neither: nothing is asked).
+fn zan_tabs_paired(tabs : Array[TabItem], src : Int, dst : Int, left : Bool) -> Option[Array[TabItem]] {
+  let sid = "ahead:\{src}:\{dst}"
+  let mut moved : Option[TabItem] = None
+  let mut target : Option[TabItem] = None
+  for t in tabs {
+    if t.id == src { moved = Some(t) }
+    if t.id == dst { target = Some(t) }
+  }
+  guard moved is Some(m) && target is Some(d) else { return None }
+  if m.split_id != "" || m.in_split || d.split_id != "" || d.in_split {
+    return None
+  }
+  let m2 = TabItem::{ ..m, split_id: sid, in_split: true, pinned: d.pinned, folder_id: d.folder_id, space_id: d.space_id }
+  let out : Array[TabItem] = []
+  for t in tabs {
+    if t.id == src {
+      continue
+    }
+    if t.id == dst {
+      let d2 = TabItem::{ ..t, split_id: sid, in_split: true }
+      if left { out.push(m2); out.push(d2) } else { out.push(d2); out.push(m2) }
+    } else {
+      out.push(t)
+    }
+  }
+  Some(out)
+}
+
+///| `tabs` with the pair of `id` trading sides.
+fn zan_tabs_swapped(tabs : Array[TabItem], id : Int) -> Array[TabItem] {
+  let out = tabs.copy()
+  for i in 0..<out.length() {
+    if out[i].id == id && out[i].split_id != "" {
+      let j = if i + 1 < out.length() && out[i + 1].split_id == out[i].split_id { i + 1 } else if i > 0 && out[i - 1].split_id == out[i].split_id { i - 1 } else { -1 }
+      if j >= 0 {
+        let a = out[i]
+        out[i] = out[j]
+        out[j] = a
+      }
+      return out
+    }
+  }
+  out
+}
+
+///| `tabs` with `tid` dropped in `container` as the host moves it (`unsplit`: out of its pair, its partner left alone):
+///| into a folder where it stands, else before `before_tid` or at the end of `container` (Pinned or Today).
+fn zan_tabs_moved(tabs : Array[TabItem], tid : Int, container : String, before_tid : Option[Int], unsplit~ : Bool) -> Array[TabItem] {
+  let mut sid = ""
+  let mut moved : Option[TabItem] = None
+  for t in tabs {
+    if t.id == tid { sid = if unsplit { t.split_id } else { "" }; moved = Some(t) }
+  }
+  guard moved is Some(m) else { return tabs }
+  let folder = container.starts_with(proto::TAB_DROP_FOLDER)
+  let m2 = TabItem::{
+    ..m,
+    // (out of its pair only when it is split from it; a tab paired with a Favorite keeps that)
+    split_id: if unsplit { "" } else { m.split_id },
+    in_split: if unsplit { false } else { m.in_split },
+    pinned: if folder { true } else { container == proto::TAB_DROP_PINNED },
+    folder_id: if folder { container.slice(proto::TAB_DROP_FOLDER.length(), container.length()) } else { "" },
+  }
+  let before = match before_tid { Some(b) if b != tid => b; _ => -1 }
+  // (a pinned tab moved into a folder stays in place; an unpinned tab moved into a folder is pinned and lands at the
+  // end of the pinned partition, matching Chromium's SetTabPinned)
+  let in_place = folder && before < 0 && m.pinned
+  let to_pin_end = folder && before < 0 && !m.pinned
+  let out : Array[TabItem] = []
+  let mut placed = false
+  for t in tabs {
+    if t.id == tid {
+      if in_place {
+        out.push(m2)
+        placed = true
+      }
+      continue
+    }
+    if to_pin_end && !placed && !t.pinned {
+      out.push(m2)
+      placed = true
+    }
+    if t.id == before {
+      out.push(m2)
+      placed = true
+    }
+    out.push(if sid != "" && t.split_id == sid { TabItem::{ ..t, split_id: "", in_split: false } } else { t })
+  }
+  if !placed {
+    // (the end of Pinned is after its last tab; of Today or a folder, the end of the strip)
+    let mut at = out.length()
+    if m2.pinned && !folder {
+      at = 0
+      for k in 0..<out.length() {
+        if out[k].pinned { at = k + 1 }
+      }
+    }
+    out.insert(at, m2)
+  }
+  out
+}
+
+///| Moves a tab into a folder (`fid != ""`) or out of its folder (`fid == ""`).
+///| When filing an unpinned tab into a folder, binds a reply-triggered `setTabPinned(true)`
+///| fallback so older hosts that do not pin inside `moveTabToFolder` still pin it once the
+///| host accepts the move (and never pin a rejected move or double-send on newer hosts).
+fn zan_move_tab_to_folder(store : SidebarStore, tid : Int, fid : String, space_id : String) -> Unit {
+  if fid != "" {
+    let already_pinned = match store.tab_by_id(tid) {
+      Some(t) => t.pinned
+      None => false
+    }
+    if !already_pinned {
+      store.pending_folder_pin_call.v = Some((fid, [tid]))
+    }
+  }
+  (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, space_id))
+  store.pending_folder_pin_call.v = None
+}
+
+///| `unsplitTab`'s arguments for a Split View half dropped in `container` (before `before_tid`, else at its end): what
+///| `MoveTab` does for a lone tab, said to the host as one call so the pair is split and the tab moved together.
+fn zan_unsplit_args(snap : SidebarSnapshot, tid : Int, container : String, before_tid : Option[Int], in_folder : Bool,
+    eff_sp : String) -> String {
+  if container.starts_with(proto::TAB_DROP_FOLDER) {
+    let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
+    return json_obj_unsplit_tab(tid, -1, -1, Some(true), Some(fid), eff_sp)
+  }
+  let pinned = container == proto::TAB_DROP_PINNED
+  let folder = if in_folder { Some("") } else { None }
+  match before_tid {
+    Some(bid) if bid != tid => return json_obj_unsplit_tab(tid, bid, -1, Some(pinned), folder, eff_sp)
+    _ => ()
+  }
+  let (end, after) = zan_strip_end(snap, eff_sp, pinned)
+  json_obj_unsplit_tab(tid, -1, if end >= 0 { end } else { 0 }, Some(pinned), folder, eff_sp, after~)
+}
+
+fn zan_active_favorite_id(store : SidebarStore) -> String {
+  store.active_favorite_id.get()
+}
+
+fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    store.status_notice.set("Enter a folder name")
+    store.new_folder_field.focus()
+    return
+  }
+  store.status_notice.set("")
+  let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+  let parent_id = store.new_folder_parent_id.untracked()
+  store.settings_create_folder_pending.v = store.settings_create_folder_pending.v + 1
+  (store.invoke)("createFolder", json_obj_create_folder(trimmed, eff_sp, parent_id))
+}
+
+///| The inline New Folder field at the top of the tabs, its keys given to it; the Library and the other creators shut.
+/// What the macOS menu bar asked the sidebar for (`hostUiAction`, zan_mac_menu_policy.h HostUiActionFor), or that a
+/// download has started.
+pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
+  if action == "theme:system" || action == "theme:light" || action == "theme:dark" {
+    zan_apply_theme_override(store, if action == "theme:dark" { "dark" } else if action == "theme:light" { "light" } else { "system" })
+    return
+  }
+  // (a private window's too, which keeps no section of its Profile's; an open Library is never turned under the pointer)
+  if action == "downloadStarted" {
+    if !store.library_open.untracked() { store.library_section.set("downloads") }
+    return
+  }
+  // (a press on the Library button that came out for a download while the sidebar was away; a private window's too)
+  if action == "library:downloads" {
+    zan_library_show(store, "downloads")
+    zan_library_open(store)
+    return
+  }
+  // (the rest belong to a window with Spaces: never a private one)
+  if store.is_off_the_record.untracked() { return }
+  if action == "library:spaces" || action == "library:archive" || action == "library:boosts" {
+    zan_library_show(store, if action == "library:archive" { "archive" } else if action == "library:boosts" { "boosts" } else { "spaces" })
+    zan_library_open(store)
+  } else if action == "newSpace" {
+    zan_open_create_space(store)
+  } else if action == "newFolder" {
+    zan_open_new_folder(store)
+  } else if action == "clearToday" {
+    handle_sidebar_intent(store, shell_ui::ShellIntent::ClearToday)
+  }
+}
+
+fn zan_open_new_folder(store : SidebarStore, live~ : Bool = false) -> Unit {
+  store.library_open.set(false)
+  new_folder_open_row(store, "", live~)
+}
+
+///| Opens the inline folder placeholder targeting `parent_fid` as the new subfolder's parent.
+fn zan_open_new_subfolder(store : SidebarStore, parent_fid : String) -> Unit {
+  store.library_open.set(false)
+  if parent_fid != "" && store.folder_signal(parent_fid).untracked().collapsed {
+    (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(parent_fid, "collapsed", false))
+  }
+  new_folder_open_row(store, parent_fid)
+}
+
+fn zan_close_inline_creators(store : SidebarStore) -> Unit {
+  zan_space_edit_drop(store, "sidebar")
+  pin_rename_close(store, keep=false) |> ignore
+  folder_rename_close(store, keep=false) |> ignore
+  zan_new_folder_close(store, commit=false) |> ignore
+  if store.new_space_open.untracked() { zan_close_new_space(store) }
+  zan_create_space_abort(store)
+}
+
+fn sidebar_url_is_copyable(url : String) -> Bool {
+  shell_ui::shell_url_copyable(url)
+}
+
+fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, String)] {
+  match store.folder_item_signals.get(raw_id) {
+    Some(sig) => {
+      let ci = sig.get()
+      Some((if ci.title != "" { ci.title } else { ci.url }, ci.url))
+    }
+    None => None
+  }
+}
+
+/// One rhythm for every menu (sidebar, Zan Menu, page): 24pt rows 2pt apart in a card 4pt round them, so what lies between
+/// two rows, a row and a divider, and a row and the card's edge comes from the same 2 / 4 steps.
+let CTX_ROW_H : Double = 24.0
+
+/// The space between a menu's rows (0pt: 24pt row pitch matching macOS NSMenu).
+let CTX_ROW_GAP : Double = 0.0
+
+/// A row's inset, left and right (a divider's too, so its ends stand over the glyphs and the last keycap).
+let CTX_ROW_PAD_X : Double = 8.0
+
+/// From a row's glyph to its words.
+let CTX_ROW_ICON_GAP : Double = 6.0
+
+/// What a row's shortcut, chevron or controls keep from its words on top of `CTX_ROW_ICON_GAP` (12pt in all).
+let CTX_ROW_TRAILING_GAP : Double = 6.0
+
+/// The space above and below a menu's dividers: with `CTX_ROW_GAP`, 5pt from the line to the row (11pt total divider
+/// pitch, matching macOS NSMenu separator height).
+let CTX_DIVIDER_SPACE : Double = 5.0
+
+/// The menu card's inset round its rows (5pt macOS NSMenu padding; 12 - 5 = 7 concentric with row corners).
+let CTX_CARD_PAD : Double = 5.0
+
+/// The menu card's outer corner radius (12pt: matches system NSMenu corners and the lg corner ladder [28, 20, 12]).
+let CTX_CARD_R : Double = 12.0
+
+/// The menu row's inner corner radius (exact concentricity: CTX_CARD_R - CTX_CARD_PAD = 7pt, linked via CornerOf::Follow).
+let CTX_ROW_R : Double = 7.0
+
+/// System-aligned menu item font size: 13pt (`shell_ui::TX_BODY`, matching macOS `NSFont.menuFont` and desktop
+/// browser context menus while keeping every menu label untruncated down to the 180pt inline fallback sidebar).
+fn zan_menu_font_size() -> Double {
+  shell_ui::TX_BODY
+}
+
+/// System-aligned menu item font weight: 500 (Medium) on macOS so CoreText without AppKit's menu font-smoothing
+/// boost matches the rendered stroke weight of system NSMenu over macOS 26+ Liquid Glass; 400 (Regular) elsewhere.
+fn zan_menu_font_weight() -> Int {
+  if proto::keys_are_macos(ui::platform()) { 500 } else { 400 }
+}
+
+/// System-aligned menu item ink: macOS light menus use 85% black (`NSColor.labelColor`, RGB 39/39/39 over white)
+/// instead of `#1C1C1E` (89% black) so 13pt Regular reads at the same visual weight as AppKit NSMenu.
+fn zan_menu_ink(dark : Bool) -> Int64 {
+  if !dark && proto::keys_are_macos(ui::platform()) { 0x000000D9L } else { lg::surface_for(dark).ink }
+}
+
+/// The active Space's own color for the menus it opens (the lit row's wash and the shortcuts; the dividers stay neutral), None for Paper (no color of its own: the menus keep the neutral ink) or before a Space is known. The
+/// same color the frame takes (`zan_space_preset_at`: the n-th Space of the Profile, the first on Paper).
+fn zan_menu_hue(store : SidebarStore) -> Option[Int64] {
+  let sid = store.active_space_id.get()
+  if sid == "" { return None }
+  for i, id in store.space_ids.get() {
+    if id == sid {
+      // (every Space whose preset is Paper: the first, and each that comes round to it again)
+      if i % zan_space_preset_order.length() == 0 { return None }
+      let (accent, _) = zan_space_preset_at(i)
+      return Some((accent & 0xFFFFFF00L) | 0xFFL)
+    }
+  }
+  None
+}
+
+/// The Space color a menu's rows take, provided once per menu card (a single reader of the Space for all its rows).
+let zan_menu_hue_ctx : ui::Context[Option[Int64]] = ui::Context::new(fn() { None }, same=fn(a, b) { a == b }, broadcast=true)
+
+/// `hue` as it reads on a dark menu (lifted toward white: a deep Space color stays a color there).
+fn zan_menu_hue_on(hue : Int64, dark : Bool) -> Int64 {
+  if dark { shell_ui::shell_mix(hue, 0xFFFFFFFFL, 0.25) } else { hue }
+}
+
+/// Whether the current UI surface runs on Windows (`platform == 3`, native Win11 Acrylic).
+fn zan_menu_is_win() -> Bool { ui::platform() == 3 }
+
+/// A lit row's ground over the glass/acrylic card: clear at rest so the backdrop shows through, and a soft
+/// translucent wash while hovered or focused (Space tint when colored, neutral ink wash on Paper).
+/// On Windows dark translucent acrylic, aligns with Fluent 2 `SubtleFillColorSecondary` (6% neutral / 14% Space)
+/// so hovered rows over bright white pages keep every ink >= 4.5:1; macOS and other platforms stay unchanged.
+fn zan_menu_row_ground(hue : Option[Int64], dark : Bool, lit : Double) -> Int64 {
+  if lit <= 0.001 { return 0L }
+  let win_dark = dark && zan_menu_is_win()
+  match hue {
+    Some(h) => lg::alpha(zan_menu_hue_on(h, dark), (if win_dark { 0.14 } else if dark { 0.26 } else { 0.18 }) * lit)
+    None => lg::alpha(lg::surface_for(dark).ink, (if win_dark { 0.06 } else if dark { 0.12 } else { 0.09 }) * lit)
+  }
+}
+
+/// What marks a ready update in a menu (its row's glyph, the `...` button's dot): the Space's color as its shortcuts
+/// read it, or on Paper (no color of its own) the ink itself.
+fn zan_menu_mark_ink(hue : Option[Int64], dark : Bool) -> Int64 {
+  match hue {
+    Some(_) => zan_menu_key_ink(hue, dark)
+    None => lg::surface_for(dark).ink
+  }
+}
+
+/// A divider's line: the neutral separator of the light or dark surface (8% ink / 10% white), never the Space's color,
+/// as quiet as the system's own menus draw theirs.
+fn zan_menu_divider(dark : Bool) -> Int64 {
+  lg::surface_for(dark).separator
+}
+
+/// A shortcut's words in the Space color, taken toward the ink until they read (4.5:1) on the row at rest and lit;
+/// the secondary ink where the Space has no color. Windows (`zan_menu_is_win`) tightens neutral ink and includes
+/// the worst-case translucent acrylic ground (rest and hovered) so contrast holds >= 4.5:1 over pure black/white
+/// while keeping macOS and other platforms bit-for-bit unchanged.
+fn zan_menu_key_ink(hue : Option[Int64], dark : Bool) -> Int64 {
+  let win = zan_menu_is_win()
+  match hue {
+    None =>
+      if win {
+        if dark { 0xE0E0E5FFL } else { 0x48484DFFL }
+      } else {
+        if dark { 0xC7C7CCFFL } else { lg::surface_for(false).ink_secondary }
+      }
+    Some(h) => {
+      let start = zan_menu_hue_on(h, dark)
+      let toward = if dark { 0xFFFFFFFFL } else { 0x000000FFL }
+      let base = sidebar_menu_ground_for(dark)
+      let glass_worst = if dark { 0x6E5862FFL } else { 0xDFDCD8FFL }
+      let rest = lg::over(base, zan_menu_row_ground(hue, dark, 0.0))
+      let lit = lg::over(base, zan_menu_row_ground(hue, dark, 1.0))
+      let lit_glass = lg::over(glass_worst, zan_menu_row_ground(hue, dark, 1.0))
+      let acrylic_worst = lg::over(if dark { 0xFFFFFFFFL } else { 0x000000FFL }, zan_menu_acrylic_tint(dark))
+      let lit_acrylic = lg::over(acrylic_worst, zan_menu_row_ground(hue, dark, 1.0))
+      let mut k = 0
+      while k <= 20 {
+        let c = shell_ui::shell_mix(start, toward, k.to_double() * 0.05)
+        let ok_base = ui::contrast_ratio(c, rest) >= 4.6 && ui::contrast_ratio(c, lit) >= 4.6 && ui::contrast_ratio(c, glass_worst) >= 4.6 && ui::contrast_ratio(c, lit_glass) >= 4.6
+        if ok_base && (!win || (ui::contrast_ratio(c, acrylic_worst) >= 4.6 && ui::contrast_ratio(c, lit_acrylic) >= 4.6)) { return c }
+        k += 1
+      }
+      toward
+    }
+  }
+}
+
+/// A row's words and glyph while it takes no press (Zoom and Print on the empty tab, and disabled page-menu rows):
+/// tightened neutral ink on Windows so both rest rows and disabled shortcut keycaps hold >= 4.5:1 on translucent
+/// acrylic over pure black or pure white; macOS and other platforms keep `surface_for(dark).ink_secondary`.
+fn zan_menu_off_ink(dark : Bool) -> Int64 {
+  if zan_menu_is_win() {
+    if dark { 0xC8C8CEFFL } else { 0x4C4C52FFL }
+  } else {
+    lg::surface_for(dark).ink_secondary
+  }
+}
+
+fn sidebar_ctx_divider(parent : view::View) -> Unit {
+  let _ = parent.box(fn(sep : view::View) -> Unit {
+    let _ = sep
+    .height(view::Live::Is(Some(1.0)))
+    .rigid()
+    // (inset horizontally like system NSMenu dividers so the glass rim stays unbroken)
+    .margin(view::Live::Is((CTX_ROW_PAD_X, CTX_DIVIDER_SPACE, CTX_ROW_PAD_X, CTX_DIVIDER_SPACE)))
+    .ground(view::Live::By(fn() { zan_menu_divider(lg::is_dark_in(sep)) }))
+  })
+}
+
+/// Zen's opaque panel ground (`--arrowpanel-background`): #F4F4F4 / #1F1F1F.
+fn sidebar_menu_ground_for(dark : Bool) -> Int64 {
+  if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
+}
+
+/// Subtle translucent veil over `lg::liquid_panel_glass` (as Settings' `sp_nav_veil_for`): keeps
+/// macOS NSMenu-grade frosting and >= 4.5:1 text contrast over bright white pages or colored cards.
+fn zan_menu_glass_veil(dark : Bool) -> Int64 {
+  if dark { 0x1A1A1E88L } else { 0xF7F7FA78L }
+}
+
+/// How a row of the sidebar's menus looks: `lit` while a pointer is on it or it is pressed (or,
+/// in a keyboard menu, the keys are on it).
+/// The ink of a menu row that destroys something: the danger red, deep enough in light and light enough in dark to
+/// read at >= 4.5:1 on every menu ground (Windows tightened for translucent acrylic rest + hover; others unchanged).
+fn zan_menu_danger_ink(dark : Bool) -> Int64 {
+  if zan_menu_is_win() {
+    if dark { 0xFFD4CCFFL } else { 0x850B0BFFL }
+  } else {
+    if dark { 0xFF9A92FFL } else { 0xB91C1CFFL }
+  }
+}
+
+/// The start of every row, the Zoom row's too: its glyph in a 15pt cell and its words after it, which take what is left
+/// and are cut short. The one place they are set, so all rows' glyphs and words stand in one column.
+fn zan_menu_row_lead(
+  b : view::View,
+  icon_by : () -> String,
+  label_by : () -> String,
+  icon_ink : (view::View) -> Int64,
+  words_ink : (view::View) -> Int64,
+  show_icon~ : Bool = true,
+) -> Unit {
+  if show_icon {
+    let _ = b.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(view::Live::Is(Some(15.0))).height(view::Live::Is(Some(15.0))).rigid().center().points(view::Live::Is(false))
+      let _ = shell_ui::shell_icon_by(ic, icon_by, size=13.0, color_by=fn() { icon_ink(ic) })
+    })
+  }
+  let _ = b.box(fn(lbl : view::View) -> Unit {
+    let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = <ui::Text
+      in={lbl}
+      size={zan_menu_font_size()}
+      weight={zan_menu_font_weight()}
+      lines={1}
+      color_by=>{words_ink(lbl)}
+      text_by=>{label_by()}
+    />.allow_ellipsis(view::Live::Is(true))
+  })
+}
+
+// (at the end of a row that opens a card beside its menu, or turns the card to a page of its own: a quiet chevron, as
+// Settings' rows that open one)
+fn sidebar_ctx_row_chevron(ch : view::View) -> Unit {
+  let _ = ch.width(view::Live::Is(Some(12.0))).height(view::Live::Is(Some(12.0))).rigid().center().points(view::Live::Is(false))
+    .margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 2.0, 0.0)))
+  let _ = shell_ui::shell_icon(ch, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_SM, color_by=fn() { zan_menu_key_ink(zan_menu_hue_ctx.get(ch), lg::is_dark_in(ch)) })
+}
+
+fn sidebar_ctx_row_look(
+  b : view::View,
+  lit : () -> Bool,
+  label_by : () -> String,
+  icon_by : () -> String,
+  trailing_by : Option[() -> String],
+  keys_by~ : Option[() -> String] = None,
+  icon_ink~ : Option[(view::View) -> Int64] = None,
+  opens~ : Bool = false,
+  off_by~ : () -> Bool = fn() { false },
+  danger~ : Bool = false,
+  show_icon~ : Bool = true,
+) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { lit() && !off_by() })
+    // (a row that destroys something: its glyph and words in the danger ink, as macOS's and Arc's menus have it)
+    let own_ink = fn(v : view::View) -> Int64 { if danger { zan_menu_danger_ink(lg::is_dark_in(v)) } else { zan_menu_ink(lg::is_dark_in(v)) } }
+    let row_pad_x = if show_icon { CTX_ROW_PAD_X } else { 11.0 }
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(CTX_ROW_H)))
+    .padding(view::Live::Is((row_pad_x, 0.0, row_pad_x, 0.0)))
+    .gap(view::Live::Is(CTX_ROW_ICON_GAP))
+    .rigid()
+    .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))
+    // The scroller clips at the row edges. Paint keyboard focus inside the row's own rounded face.
+    .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+    .ring_inset(true)
+    shell_ui::shell_link_concentric(b, CTX_CARD_R, CTX_CARD_PAD)
+    zan_menu_row_lead(b, icon_by, label_by,
+      fn(v) {
+        if off_by() { return zan_menu_off_ink(lg::is_dark_in(v)) }
+        match icon_ink { Some(f) => f(v), None => own_ink(v) }
+      },
+      fn(v) { if off_by() { zan_menu_off_ink(lg::is_dark_in(v)) } else { own_ink(v) } },
+      show_icon~)
+    match trailing_by {
+      Some(tr_fn) => {
+        b.show(fn() { tr_fn() != "" }, at_once=true, fn(tr : view::View) -> Unit {
+          let _ = tr.rigid().points(view::Live::Is(false)).margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 0.0, 0.0)))
+          let _ = <ui::Text
+            in={tr}
+            size={11.0}
+            weight={500}
+            lines={1}
+            color_by=>{zan_menu_key_ink(zan_menu_hue_ctx.get(tr), lg::is_dark_in(tr))}
+            text_by=>{tr_fn()}
+          />
+        })
+      }
+      None => ()
+    }
+    // (a shortcut as quiet keycaps, a cap a key: `Ctrl` `Shift` `N`, `⇧` `⌘` `N`)
+    match keys_by {
+      Some(k_fn) => {
+        b.show(fn() { k_fn() != "" }, at_once=true, fn(kr : view::View) -> Unit {
+          let _ = kr.rigid().points(view::Live::Is(false)).margin(view::Live::Is((CTX_ROW_TRAILING_GAP, 0.0, 0.0, 0.0)))
+          shell_ui::sk_keys(kr, shell_ui::shell_shortcut_caps(signals::untracked(k_fn)), compact=true,
+            ink_by=Some(fn(d) { if off_by() { zan_menu_off_ink(d) } else { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) } }),
+            disabled_by=off_by)
+        })
+      }
+      None => ()
+    }
+    if opens { b.box(sidebar_ctx_row_chevron) |> ignore }
+}
+
+// Whether the menu a panel lies in has yet to show its card (build_context_menu_surface): until it does, no keys go there.
+let sidebar_menu_unseen : ui::Context[() -> Bool] = ui::Context::new(fn() { fn() { false } })
+
+// The tab context menu keeps its existing button roles and registers rows as submenus open.
+let sidebar_menu_arrows : ui::Context[headless::RovingFocus] = ui::Context::new(fn() { headless::RovingFocus::new() })
+
+fn sidebar_button_menu(panel : view::View) -> headless::RovingFocus {
+  let arrows = headless::RovingFocus::new(roving=false, wraps=true)
+  sidebar_menu_arrows.provide_is(panel, arrows)
+  panel.on_focused_key(fn(k) {
+    if k.mods != 0 { return false }
+    if panel.focused() && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
+      return if k.code == ui::key_code_down { arrows.focus_first() } else { arrows.focus_last() }
+    }
+    arrows.step(k.code) is Some(_)
+  }) |> ignore
+  arrows
+}
+
+// Give a pointer-opened menu's keys to the panel until the user navigates. Tab enters the
+// first row from the panel. Once a row has focus, the panel leaves the Tab order.
+fn sidebar_enter_menu(
+  panel : view::View,
+  root : view::View,
+  store : SidebarStore,
+  by_keys : Bool,
+  first : () -> Bool,
+) -> Unit {
+  panel.focusable(true, keys=0).tab_stop(fn() { panel.focused() }) |> ignore
+  let was_inside = ui::ref_new(false)
+  let let_go = ui::ref_new(false)
+  let unseen = sidebar_menu_unseen.untracked(panel)
+  panel.reacts(fn() { (unseen(), panel.focus_within(), root.focus_within()) }, fn(state) {
+    let (waits, inside, somewhere) = state
+    if waits {
+      // (the keys leave the opener as the menu opens, but do not come to a card not seen yet)
+      if somewhere && !inside && !let_go.v { root.tree.focus_to(None) |> ignore }
+      let_go.v = true
+      return
+    }
+    if inside {
+      was_inside.v = true
+    } else if !was_inside.v {
+      // (once all that changed with it has: a menu closed as it waited is on its way out by then, its opener's the keys)
+      let enter = fn() {
+        if was_inside.v || !panel.alive() || !panel.tree.takes_keys(panel.id()) { return }
+        if by_keys { first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
+      }
+      if let_go.v { ui::after(panel, 0.0, enter) |> ignore } else { signals::after_flush(enter) }
+    } else if somewhere && store.context_menu_kind.untracked() == "app" {
+      store.close_context_menu()
+    }
+  }, at_start=true)
+}
+
+fn sidebar_ctx_row(
+  parent : view::View,
+  label_by : () -> String,
+  icon_by : () -> String,
+  on_press : () -> Unit,
+  trailing_by~ : Option[() -> String] = None,
+  a11y_by~ : Option[() -> String] = None,
+  danger~ : Bool = false,
+  opens_by~ : Option[() -> String] = None,
+) -> Unit {
+  let a11y_fn = match a11y_by {
+    Some(f) => f
+    None => label_by
+  }
+  let opened = match (sidebar_menu_cascade.untracked(parent), opens_by) {
+    (Some(cas), Some(key)) => fn() { cas.open.get() != "" && cas.open.get() == key() }
+    _ => fn() { false }
+  }
+  let row = headless::button(
+    parent,
+    a11y_fn,
+    fn(_e) -> Unit { on_press() },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || opened() }, label_by, icon_by, trailing_by, danger=danger, show_icon=false)
+      if opens_by is Some(key) { b.show(fn() { key() != "" }, at_once=true, sidebar_ctx_row_chevron) }
+    },
+  )
+  if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
+  match (sidebar_menu_cascade.untracked(parent), opens_by) {
+    (Some(cas), Some(key)) => cas.opens_by(row, key)
+    (Some(cas), None) => row.on_pointer_moved(fn() { (cas.over_other)(row) }) |> ignore
+    _ => ()
+  }
+}
+
+/// A row named `label` that opens the card of that name beside its menu (menu_cascade.pion; the card's rows:
+/// `MenuSubs`), a chevron at its end: it stays lit while the card is open.
+fn sidebar_ctx_opener(parent : view::View, label : String) -> Unit {
+  guard sidebar_menu_cascade.untracked(parent) is Some(cas) else { return }
+  let row = headless::button(
+    parent,
+    fn() { label },
+    fn(_e) -> Unit { (cas.show)(label, parent.tree.press_by_now() == Some(view::MenuBy::Keys)) },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || cas.open.get() == label }, fn() { label }, fn() { "" }, None, opens=true, show_icon=false)
+    },
+  )
+  cas.opens_by(row, fn() { label })
+  if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
+}
+
+/// The Zoom row's wells: 20pt in a 24pt row, 8 - 2 = 6pt round, concentric with the row's own corner.
+let ZAN_ZOOM_WELL_H : Double = 20.0
+let ZAN_ZOOM_WELL_R : Double = 5.0
+
+/// The Zan Menu's Zoom row (Zen's and Chrome's own): the page's zoom with − and + either side of its percent (pressed: back
+/// to 100%), and at its end Full Screen in or out. − % + leave the menu open, the percent following the page as each
+/// one lands (`zoomPercent`); Full Screen closes it. Each of the four is an item of the menu: ↓ comes onto the first
+/// that takes the keys, ← and → move along the row (no wrap), and ↑ / ↓ from any of them leave it for the rows
+/// `above` and `below`, never stepping through the rest of the row. `off_by`: no page to zoom (the empty tab): − % +
+/// take no press and read as such, Full Screen still does. `narrow_by`: the card is one too narrow for keycaps (the menu
+/// drawn inside a narrow sidebar): with none to end under, the wells close up and end 2pt from the row's end, as they
+/// stand from its top, which leaves the name 35pt in a 180pt sidebar.
+fn zan_menu_zoom_row(
+  menu : headless::Menu,
+  parent : view::View,
+  store : SidebarStore,
+  stay : (String) -> Unit,
+  close : (String) -> () -> Unit,
+  above~ : () -> Option[view::NodeId],
+  below~ : () -> Option[view::NodeId],
+  off_by~ : () -> Bool,
+  narrow_by~ : () -> Bool,
+) -> Unit {
+  let fit = fn(wide : Double, narrow : Double) -> () -> Double { fn() { if narrow_by() { narrow } else { wide } } }
+  // (the row's cells, in order, each with when it takes no keys)
+  let cells : Array[(view::NodeId, () -> Bool)] = []
+  let full = fn() { store.is_fullscreen.get() }
+  let to = fn(v : view::View, id : Option[view::NodeId]) -> Bool {
+    match id { Some(n) => match v.tree.view_of(n) { Some(r) => r.ask_focus(visible=true), None => false }, None => false }
+  }
+  let along = fn(v : view::View, step : Int) -> Bool {
+    let mut at = -1
+    for i, c in cells { if c.0 == v.id() { at = i } }
+    if at < 0 { return true }
+    let mut i = at + step
+    while i >= 0 && i < cells.length() {
+      let (id, off) = cells[i]
+      if !off() { return to(v, Some(id)) }
+      i += step
+    }
+    // (at the row's end: the focus stays)
+    true
+  }
+  // (a cell is pressed over its whole width; what lights is a face 2pt inside the well, 6 - 2 = 4pt round, so it never
+  // touches the well's edge or its neighbour, and it deepens while held)
+  let cell = fn(well : view::View, label_by : () -> String, w_by : () -> Double, off : () -> Bool, act : () -> Unit, draw : (view::View) -> Unit) -> Unit {
+    let v = menu.item(well, label_by, fn(_v) { act() }, fn(b : view::View, it : headless::MenuItem) -> Unit {
+      let lit_t = shell_ui::shell_fade(b, fn() { (it.hovered() || it.pressed() || it.focus_shown()) && !off() })
+      let held_t = shell_ui::shell_fade(b, fn() { it.pressed() && !off() })
+      let _ = b
+      .width(view::Live::By(fn() { Some(w_by()) }))
+      .height(view::Live::Is(Some(ZAN_ZOOM_WELL_H)))
+      .radius(view::Live::Is(ZAN_ZOOM_WELL_R))
+      .rigid()
+      .center()
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+      .ring_inset(true)
+      let _ = b.box(fn(face : view::View) -> Unit {
+        let _ = face
+        .over(view::Live::Is(true), edges=(Some(2.0), Some(2.0), Some(2.0), Some(2.0)))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(face), lg::is_dark_in(face), lit_t() + 0.6 * held_t()) }))
+        shell_ui::shell_link_concentric(face, ZAN_ZOOM_WELL_R, 2.0)
+      })
+      draw(b)
+    }, disabled=off)
+    cells.push((v.id(), off))
+    v.on_focused_key(fn(k) {
+      if k.mods != 0 { return false }
+      if k.code == ui::key_code_left { along(v, -1) }
+      else if k.code == ui::key_code_right { along(v, 1) }
+      else if k.code == ui::key_code_up { to(v, above()) }
+      else if k.code == ui::key_code_down { to(v, below()) }
+      else { false }
+    }) |> ignore
+  }
+  let ink_of = fn(v : view::View, off : () -> Bool) -> Int64 {
+    if off() { zan_menu_off_ink(lg::is_dark_in(v)) } else { lg::surface_in(v).ink }
+  }
+  let glyph = fn(name_by : () -> String, off : () -> Bool) -> (view::View) -> Unit {
+    fn(b : view::View) { shell_ui::shell_icon_by(b, name_by, size=shell_ui::IC_SM, color_by=fn() { ink_of(b, off) }) |> ignore }
+  }
+  // (a recessed track, one step off the card's ground; with nothing in it to press it is hardly there, as an off keycap)
+  let well = fn(parent : view::View, off : () -> Bool, fill : (view::View) -> Unit) -> Unit {
+    let _ = parent.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(ZAN_ZOOM_WELL_H)))
+      .radius(view::Live::Is(ZAN_ZOOM_WELL_R))
+      .rigid()
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() {
+        let c = shell_ui::sk_fill(lg::is_dark_in(w))
+        if off() { lg::alpha(c, 0.5) } else { c }
+      }))
+      fill(w)
+    })
+  }
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(CTX_ROW_H)))
+    .padding(view::Live::By(fn() { (CTX_ROW_PAD_X, 0.0, if narrow_by() { (CTX_ROW_H - ZAN_ZOOM_WELL_H) / 2.0 } else { CTX_ROW_PAD_X }, 0.0) }))
+    .gap(view::Live::Is(CTX_ROW_ICON_GAP))
+    .rigid()
+    .points(view::Live::Is(false))
+    let ink = fn(v : view::View) -> Int64 { ink_of(v, off_by) }
+    zan_menu_row_lead(row, fn() { shell_ui::ICON_ZOOM }, fn() { "Zoom" }, ink, ink)
+    // (two wells: the page's zoom, and the window's full screen, whose end is where the keycaps of the rows below end)
+    let _ = row.box(fn(ends : view::View) -> Unit {
+      let _ = ends.row(view::Live::Is(true)).gap(view::Live::By(fit(4.0, 2.0))).rigid().points(view::Live::Is(false))
+        .margin(view::Live::By(fn() { (if narrow_by() { 0.0 } else { CTX_ROW_TRAILING_GAP }, 0.0, 0.0, 0.0) }))
+      // (the percent's cell holds "500%" in digits all one width, so nothing moves as it changes)
+      well(ends, off_by, fn(w) {
+        cell(w, fn() { "Zoom Out" }, fit(20.0, 16.0), off_by, fn() { stay("zoomOut") }, glyph(fn() { shell_ui::ICON_MINUS }, off_by))
+        cell(w, fn() { "Reset Zoom to 100%" }, fit(40.0, 34.0), off_by, fn() { stay("zoomReset") }, fn(b) {
+          let _ = <ui::Text
+            in={b}
+            size={shell_ui::TX_FOOTNOTE}
+            weight={400}
+            tabular={true}
+            lines={1}
+            color_by=>{ink_of(b, off_by)}
+            text_by=>{store.zoom_percent.get().to_string() + "%"}
+          />
+        })
+        cell(w, fn() { "Zoom In" }, fit(20.0, 16.0), off_by, fn() { stay("zoomIn") }, glyph(fn() { shell_ui::ICON_PLUS }, off_by))
+      })
+      let on = fn() { false }
+      well(ends, on, fn(w) {
+        cell(w, fn() { if full() { "Exit Full Screen" } else { "Enter Full Screen" } }, fit(20.0, 16.0), on, close("fullscreen"),
+          glyph(fn() { if full() { shell_ui::ICON_FULLSCREEN_EXIT } else { shell_ui::ICON_FULLSCREEN } }, on))
+      })
+    })
+  })
+}
+
+/// A row of a keyboard menu (`headless::menu`): the arrows move the focus along its rows, so the
+/// row the keys are on is lit as a hovered one is.
+fn sidebar_menu_item(
+  menu : headless::Menu,
+  parent : view::View,
+  label_by : () -> String,
+  icon_by : () -> String,
+  on_press : () -> Unit,
+  trailing_by~ : Option[() -> String] = None,
+  keys_by~ : Option[() -> String] = None,
+  a11y_by~ : Option[() -> String] = None,
+  icon_ink~ : Option[(view::View) -> Int64] = None,
+  opens~ : Bool = false,
+  // (while true the row stays lit, e.g. a parent row whose cascading submenu is open)
+  active_by~ : () -> Bool = fn() { false },
+  // (while true the row takes no press and no focus, and reads as such: Print on the empty tab)
+  off_by~ : () -> Bool = fn() { false },
+) -> view::View {
+  let a11y_fn = match a11y_by {
+    Some(f) => f
+    None => label_by
+  }
+  menu.item(
+    parent,
+    a11y_fn,
+    fn(_v) -> Unit { on_press() },
+    fn(b : view::View, it : headless::MenuItem) -> Unit {
+      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() || active_by() }, label_by, icon_by, trailing_by, keys_by~, icon_ink~, opens~, off_by~)
+    },
+    disabled=off_by,
+  )
+}
+
+fn build_create_menu_rows(
+  body : view::View,
+  store : SidebarStore,
+  kind_by : () -> String,
+  close : () -> Unit,
+  action_store~ : () -> SidebarStore = fn() { store },
+  field_close~ : Option[() -> Unit] = None,
+) -> Unit {
+  let close_to_field = match field_close {
+    Some(f) => f
+    None => close
+  }
+  // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
+  body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
+    let _ = cm.gap(view::Live::Is(CTX_ROW_GAP))
+    cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
+      sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
+        let sb = action_store()
+        close_to_field(); sb.library_open.set(false); zan_close_inline_creators(sb)
+        zan_open_create_space(sb)
+      })
+    })
+    sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+      let sb = action_store()
+      close_to_field()
+      zan_open_new_folder(sb)
+    })
+    sidebar_ctx_divider(cm)
+    sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
+      let sb = action_store()
+      close()
+      (sb.invoke)("createTab", "{}")
+    })
+    // (a private window beside it, where the host opens one)
+    cm.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(pw : view::View) -> Unit {
+      sidebar_ctx_row(pw, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, fn() {
+        let sb = action_store()
+        close()
+        zan_open_window(sb, true)
+      })
+    })
+  })
+}
+
+fn build_sidebar_context_menu(
+  root : view::View,
+  store : SidebarStore,
+  menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  dismiss : (Bool) -> Unit,
+  library_opener : signals::Ref[Option[(view::NodeId, Bool)]],
+) -> Unit {
+  build_context_menu_surface(root, store,
+    fn() { if store.popup.presented.get() { "" } else { store.context_menu_kind.get() } }, fn() { store.context_menu_target_id.get() },
+    fn() { (store.context_menu_anchor_x.get(), store.context_menu_anchor_y.get()) },
+    fn() {
+      let w = store.sidebar_content_w(root)
+      let h = root.window_h()
+      (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
+    }, dismiss, keys_by=fn() { let k = store.context_menu_kind.untracked(); (k == "app" || k == "siteControls" || k == "drmCard") && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, subs=Some(zan_sidebar_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
+    // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
+    build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
+
+    // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
+    build_create_menu_rows(body, store, kind_by, fn() { store.close_context_menu() })
+
+    // 5a. The Space's menu, from the list's empty end, the header's `...` or a Space's icon in the foot (space_menu.pion).
+    build_space_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() {
+      // (opened by the pointer: the Library takes the keys itself, its search no ring, Escape gives them back to no button)
+      library_opener.v = None
+      zan_library_show(store, "spaces")
+      zan_library_open(store)
+    })
+
+    // 5c. A download's menu, from its row in the foot's preview or the Library (downloads_menu.pion).
+    build_download_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() { store.close_context_menu() })
+
+    // 5b. App menu (`kind == "app"`) is mounted by `build_app_menu_cards` in `app_menu.pion`
+    // (both in the host's floating popup and in the sidebar fallback).
+
+    // 6. All-Spaces Overflow Picker (virtualized via scrolls_reused so 16/32+ Spaces stay bounded < 64 fan-out).
+    body.show(fn() { kind_by() == "spaces" }, at_once=true, fn(sm : view::View) -> Unit {
+      let sp_scroll = view::Scroll::new()
+      let active_sp_keyed : signals::Keyed[String] = signals::keyed()
+      sm.reacts(fn() { store.active_space_id.get() }, fn(cur_sp : String) -> Unit {
+        if cur_sp != "" {
+          active_sp_keyed.set([cur_sp])
+        } else {
+          active_sp_keyed.set([])
+        }
+      })
+      let sp_list_h = fn() -> Double {
+        let n = store.space_ids.get().length()
+        // (rows `CTX_ROW_GAP` apart: no gap after the last)
+        let raw = n.to_double() * (CTX_ROW_H + CTX_ROW_GAP) - CTX_ROW_GAP
+        let cap = list_max_h()
+        if raw > cap { cap } else if raw < CTX_ROW_H { CTX_ROW_H } else { raw }
+      }
+      // Move by Space ID, including rows the virtual list has not mounted yet.
+      let requested : signals::Keyed[String] = signals::keyed()
+      let focus_space = fn(index : Int) -> Bool {
+        let ids = store.space_ids.untracked()
+        if index < 0 || index >= ids.length() { return false }
+        let y = index.to_double() * (CTX_ROW_H + CTX_ROW_GAP)
+        let top = sp_scroll.drawn_now()
+        let height = sp_list_h()
+        if y < top {
+          sp_scroll.put(y)
+        } else if y + CTX_ROW_H > top + height {
+          sp_scroll.put(y + CTX_ROW_H - height)
+        }
+        requested.set([ids[index]])
+        true
+      }
+      sm.on_focused_key(fn(k) {
+        if !sm.focused() || k.mods != 0 { return false }
+        if k.code == ui::key_code_up { return focus_space(store.space_ids.untracked().length() - 1) }
+        k.code == ui::key_code_down && focus_space(0)
+      }) |> ignore
+      let _ = sm
+      .height(view::Live::By(fn() { Some(sp_list_h()) }))
+      .clips(view::Live::Is(true))
+      .rigid()
+      let _ = sm.box(fn(vp : view::View) -> Unit {
+        let _ = vp
+        .scrolls_reused(
+          sp_scroll,
+          fn() { store.space_ids.get() },
+          fn(row_host : view::View, sid_by : () -> String) -> Unit {
+            sidebar_ctx_row(
+              row_host,
+              fn() {
+                let sid = sid_by()
+                if sid == "" { "" } else { store.space_signal(sid).get().name }
+              },
+              fn() { shell_ui::ICON_LAYERS },
+              fn() {
+                let sid = signals::untracked(sid_by)
+                store.close_context_menu()
+                if sid != "" {
+                  handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
+                }
+              },
+              trailing_by=Some(fn() {
+                let sid = sid_by()
+                if sid != "" && active_sp_keyed.has(sid) { "✓" } else { "" }
+              }),
+              a11y_by=Some(fn() {
+                let sid = sid_by()
+                if sid == "" { "Space" } else { "Space " + store.space_signal(sid).get().name }
+              }),
+            )
+            row_host.reacts(fn() { requested.has(sid_by()) }, fn(wanted) {
+              if wanted && row_host.tree.first_focusable_in(row_host.id()) is Some(id) &&
+                  row_host.tree.view_of(id) is Some(button) && button.ask_focus(visible=true) {
+                requested.remove(sid_by())
+              }
+            }, at_start=true)
+            row_host.on_focused_key(fn(k) {
+              if k.mods != 0 || (k.code != ui::key_code_down && k.code != ui::key_code_up) { return false }
+              let ids = store.space_ids.untracked()
+              let current = sid_by()
+              for i, id in ids {
+                if id == current {
+                  let step = if k.code == ui::key_code_down { 1 } else { -1 }
+                  return focus_space((i + step + ids.length()) % ids.length())
+                }
+              }
+              false
+            }) |> ignore
+          },
+          est=CTX_ROW_H,
+          gap=CTX_ROW_GAP,
+          slop=ui::touch_slop(),
+        )
+        .fill()
+      })
+      sidebar_enter_menu(sm, root, store, menu_opener.v is Some((_, true)), fn() { focus_space(0) })
+    })
+    body.show(fn() { kind_by() == "spaces" && !store.is_off_the_record.get() }, at_once=true, fn(tm : view::View) -> Unit {
+      sidebar_ctx_divider(tm)
+      sidebar_ctx_row(tm, fn() { "Edit Theme…" }, fn() { shell_ui::ICON_THEME }, fn() {
+        store.close_context_menu()
+        zan_open_space_theme(store)
+      })
+    })
+
+  }))
+}
+
+///| The active Space's own color, or None on Paper (no color of its own), as `shell_ui`'s `shell_space_tint`.
+fn zan_active_space_tint(store : SidebarStore) -> Option[Int64] {
+  let cur = store.active_space_id.get()
+  let sids = store.space_ids.get()
+  for idx, sid in sids {
+    if sid == cur || (cur == "" && idx == 0) {
+      let sp = store.space_signal(sid).get()
+      if sp.theme.is_unset() {
+        return if idx == 0 { None } else { Some(zan_space_accent_at(idx)) }
+      }
+      let color = sp.theme.points[0].rgba
+      return if proto::space_theme_is_paper_rgba(color) { None } else { Some(color) }
+    }
+  }
+  None
+}
+
+fn build_sidebar_footer(sb : view::View, store : SidebarStore, root : view::View, tips : shell_ui::SidebarTips) -> Unit {
+  build_sync_strip(sb, store, root, tips)
+  zan_bind_update_restart_timeout(sb, store)
+  // Arc-style compact Update Ready pill in the sidebar footer when a staged
+  // incremental update is ready to apply on restart.
+  sb.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap.padding(view::Live::Is((4.0, 4.0, 4.0, 4.0))).rigid()
+    let label_by = fn() -> String {
+      if store.update_restarting.get() {
+        "Restarting…"
+      } else {
+        let u = store.update_status.get()
+        if u.available_version != "" {
+          "Update v" + u.available_version + " · Restart"
+        } else {
+          "Restart to Update"
+        }
+      }
+    }
+    // Liquid Glass capsule tinted with the active Space's color: a pale color keeps its tone under a near-black
+    // label, any other is darkened as far as a white label needs. Paper has no color: clear glass, body ink.
+    let pill_space = fn() -> Option[Int64] {
+      match zan_active_space_tint(store) {
+        Some(c) => Some((c & 0xFFFFFF00L) | 0xFFL)
+        None => None
+      }
+    }
+    let pill_pale = fn(c : Int64) -> Bool { ui::contrast_ratio(0x1C1C1EFFL, c) >= 7.0 }
+    let pill_tint = fn() -> Int64 {
+      match pill_space() {
+        Some(c) => if pill_pale(c) { c } else { lg::prominent_accent_fill(c, high_contrast=true, dark=lg::is_dark_in(wrap)) }
+        None => 0L
+      }
+    }
+    let _ = lg::liquid_button_node(
+      wrap,
+      label_by,
+      fn() { store.request_restart_to_update() },
+      flat=false,
+      height=28.0,
+      px=10.0,
+      tint_by=fn() { pill_tint() },
+      content=fn(c : view::View) -> Unit {
+        let _ = <ui::Text
+          in={c}
+          size={11.0}
+          weight={600}
+          lines={1}
+          color_by=>{
+            match pill_space() {
+              Some(sc) => if pill_pale(sc) { 0x1C1C1EFFL } else { 0xFFFFFFFFL }
+              None => lg::surface_in(c).ink
+            }
+          }
+          text_by=>{label_by()}
+        />.allow_ellipsis(view::Live::Is(true))
+      },
+    )
+  })
+
+  // Status notice line (transient error feedback or persisted relaunch failure, flat text only).
+  let footer_notice = fn() -> String {
+    let u = store.update_action_notice.get()
+    if u != "" { return u }
+    let s = store.status_notice.get()
+    if s != "" { return s }
+    let sy = store.sync_action_notice.get()
+    if sy != "" { return sy }
+    if store.update_restarting.get() { return "" }
+    let st = store.update_status.get()
+    if st.source == "relaunch" && st.message != "" {
+      st.message
+    } else {
+      ""
+    }
+  }
+  sb.show(fn() { footer_notice() != "" }, at_once=true, fn(notice : view::View) -> Unit {
+    let _ = notice.padding(view::Live::Is((6.0, 2.0, 6.0, 2.0))).rigid()
+    let _ = <ui::Text
+      in={notice}
+      size={11.0}
+      lines={3}
+      wrap
+      color_by=>{lg::surface_in(notice).warning}
+      text_by=>{footer_notice()}
+    />.allow_ellipsis(view::Live::Is(true))
+  })
+
+  // What plays in the background, right above the foot.
+  build_media_bar(sb, store)
+}
+
+/// A ready update's quiet mark on the `...` button.
+fn zan_update_dot(b : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
+  zan_btn_dot(b, store, dark_by, fn() { store.update_status.get().state == "ready" }, "")
+}
+
+/// The Library button's mark while a download in there waits to be kept, reviewed or discarded, where that button does
+/// not lead back out of it.
+fn zan_held_dot(b : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
+  zan_btn_dot(b, store, dark_by, fn() {
+    if store.library_open.get() { return false }
+    for it in store.downloads.get().items {
+      if it.held() { return true }
+    }
+    false
+  }, "A blocked download is waiting for you")
+}
+
+/// A button's quiet mark while `shown`: a 6pt dot in its top right corner, in the Space's color (the ink on Paper),
+/// over the glyph and taking no press (the button's whole face stays its own). It says `label`, if any.
+fn zan_btn_dot(b : view::View, store : SidebarStore, dark_by : () -> Bool, shown : () -> Bool, label : String) -> Unit {
+  b.show(shown, at_once=true, fn(dot : view::View) -> Unit {
+    if label != "" { dot.says(view::Live::Is(Some(view::said(view::Role::Status, label~)))) |> ignore }
+    let _ = dot
+    .over(view::Live::Is(true), edges=(None, Some(3.0), Some(3.0), None))
+    .width(view::Live::Is(Some(6.0)))
+    .height(view::Live::Is(Some(6.0)))
+    .radius(view::Live::Is(3.0))
+    .rigid()
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { zan_menu_mark_ink(zan_menu_hue(store), dark_by()) }))
+  })
+}
+
+/// The side of the `...` app menu button in the sidebar's top row.
+fn zan_app_menu_btn_side() -> Double {
+  28.0
+}
+
+/// Whether a sidebar `w` wide has room for the app menu button in its top row, beside the 8pt
+/// lead, the toggle (32), Back/Forward/Reload (98) and `ext` of inline extension buttons, with
+/// at least 8pt of drag strip left between them.
+fn zan_app_menu_fits(w : Double, ext : Double, show_nav~ : Bool = true) -> Bool {
+  let nav = if show_nav { 98.0 } else { 0.0 }
+  w <= 0.0 || w - (8.0 + 32.0 + nav + ext) >= zan_app_menu_btn_side() + 8.0
+}
+
+/// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
+/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) ending just above
+/// itself (the button's top kept as its distance from the window's foot, so a resize moves the menu with the button;
+/// `below`: under it, for a top button), or with `run` does that at once instead (told whether the keys pressed it);
+/// `held`: what it opened is open (lit, its glyph filled); `adorn` adds to its face; `turns`: its glyph turns an eighth
+/// while its menu is out (`shell_turns_open`: Create New's `+` to an `x`); `weight`: its open glyph's stroke.
+///| Where the app menu's New Window and New Private Window show their keycaps (together): from where "New Private
+///| Window" keeps its whole label beside `Ctrl` `Shift` `N` as CoreText draws it (cut at 300pt, ~20pt to spare at
+///| 320pt for Segoe UI).
+let ZAN_WINDOW_KEYS_W : Double = 320.0
+
+///| The floating sidebar card's corners where the host rounds it itself (macOS): `kZanFlyoutMinCornerRadiusDip`, the
+///| radius `FlyoutCardRadii` gives a floating card (zan_win_layout_policy.h).
+let ZAN_FLYOUT_CARD_R : Double = 12.0
+
+fn zan_foot_btn(
+  parent : view::View,
+  store : SidebarStore,
+  label : String,
+  icon : String,
+  kind : String,
+  dark_by~ : () -> Bool,
+  side~ : Double = 32.0,
+  radius~ : Double = 12.0,
+  icon_size~ : Double = shell_ui::IC_MD,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+  below~ : Bool = false,
+  opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
+  run~ : Option[(view::View, Bool) -> Unit] = None,
+  held~ : () -> Bool = fn() { false },
+  adorn~ : Option[(view::View) -> Unit] = None,
+  turns~ : Bool = false,
+  // (the glyph it shows while `held`, where that is not its own filled: the Library's button is the arrow back out of
+  // the Library, its name the same)
+  held_icon~ : Option[String] = None,
+  // (the host's asks to toggle its menu from the keys, Alt+F / F10: each one after the button is made opens it as Enter
+  // on it would, or closes it)
+  toggles_by~ : Option[() -> Int] = None,
+  popup_root~ : Option[view::View] = None,
+  width_by? : () -> Double,
+) -> Unit {
+  let press = fn(v : view::View, by_keys : Bool) -> Unit {
+      if run is Some(act) {
+        act(v, by_keys)
+        return
+      }
+      if store.context_menu_kind.untracked() == kind {
+        store.close_context_menu()
+        return
+      }
+      store.extensions_menu_open.set(false)
+      // (as a tab's right-click does: no inline creator or the Library stays open under the menu)
+      zan_close_inline_creators(store)
+      store.library_open.set(false)
+      let (x, y, w, h) = v.placed_window_now()
+      // (a top button's menu opens below it; a foot button's ends just above it, hung from the button's top measured up
+      // from the window's foot, so the card follows the foot as the window is resized: context_menu.pion; it unfolds
+      // from the button's middle)
+      store.context_menu_anchor_x.set(x + w / 2.0)
+      store.context_menu_anchor_y.set(if below { y + h + 4.0 } else { y - v.window_h() })
+      match opener {
+        Some(r) => r.v = Some((v.id(), by_keys))
+        None => ()
+      }
+      let target = if kind == "app" || kind == "create" { kind } else { "" }
+      store.select_context_menu(kind, target)
+      if (kind == "app" || kind == "create") && popup_root is Some(pr) {
+        let ay = if below { y + h + 4.0 } else { y }
+        store.begin_popup(kind, target, v, pr, x, ay, by_keys)
+      }
+  }
+  shell_ui::shell_menu_button(
+    parent,
+    fn() { label },
+    press,
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      match toggles_by {
+        Some(seq) => b.reacts(seq, fn(_n : Int) {
+          let closing = store.context_menu_kind.untracked() == kind
+          press(b, true)
+          // (closed from the keys, as Escape does: the focus back on the button, shown)
+          if closing { b.ask_focus(visible=true) |> ignore }
+        }, at_start=false)
+        None => ()
+      }
+      // (lit while held, but not as the way out of what it holds: an arrow back is plain till the pointer is on it)
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind || (held() && held_icon is None) })
+      let _ = b
+      .width(match width_by {
+        Some(f) => view::Live::By(fn() { Some(f()) })
+        None => view::Live::Is(Some(side))
+      })
+      .height(view::Live::Is(Some(side)))
+      .radius(view::Live::Is(radius))
+      .rigid()
+      .center()
+      .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) }))
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius, dark_by=dark_by)
+      let glyph = shell_ui::shell_icon_by(b, fn() {
+        if !held() { icon } else if held_icon is Some(i) { i } else { shell_ui::shell_icon_filled(icon) }
+      }, size=icon_size, color_by=fn() {
+        if held() { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
+      }, weight=weight)
+      // (Arc's Create New: its `+` turns to an `x` while its menu is out, and back)
+      if turns { shell_ui::shell_turns_open(glyph, fn() { store.context_menu_kind.get() == kind }) }
+      match adorn { Some(f) => f(b), None => () }
+    },
+  )
+}
+
+/// The site of an http(s) `url` as (scheme, host, port): the host in lower case without the userinfo a page's
+/// visible URL may carry (an IPv6 literal keeps its brackets), the port "" when the URL has none or the scheme's own.
+fn zan_site_of(url : String) -> Option[(String, String, String)] {
+  let scheme = if url.starts_with("https://") { "https" } else if url.starts_with("http://") { "http" } else { return None }
+  let start = scheme.length() + 3
+  let mut end = url.length()
+  let mut from = start
+  let mut i = start
+  while i < url.length() {
+    let c = url.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x5C { end = i; break }
+    if c == 0x40 { from = i + 1 }
+    i += 1
+  }
+  let mut host_end = end
+  let mut j = end - 1
+  while j >= from {
+    let c = url.code_unit_at(j).to_int()
+    if c == 0x5D { break }
+    if c == 0x3A { host_end = j; break }
+    if c < 0x30 || c > 0x39 { break }
+    j -= 1
+  }
+  if host_end <= from { return None }
+  let lower = "abcdefghijklmnopqrstuvwxyz"
+  let host = StringBuilder()
+  for k in from..<host_end {
+    let c = url.code_unit_at(k).to_int()
+    host.write_string(if c >= 0x41 && c <= 0x5A { lower.slice(c - 0x41, c - 0x40) } else { url.slice(k, k + 1) })
+  }
+  let port = if host_end < end { url.slice(host_end + 1, end) } else { "" }
+  Some((scheme, host.to_string(), if port == (if scheme == "https" { "443" } else { "80" }) { "" } else { port }))
+}
+
+/// `s` as one query value: everything but unreserved characters as its UTF-8 bytes in `%XX`.
+fn zan_query_value(s : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let out = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i).to_int()
+    let n = if c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length() { 2 } else { 1 }
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D || c == 0x2E || c == 0x5F || c == 0x7E {
+      out.write_string(s.slice(i, i + 1))
+    } else {
+      let bytes = s.slice(i, i + n).to_bytes()
+      for k in 0..<bytes.length() {
+        let b = bytes[k].to_int()
+        out.write_string("%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1))
+      }
+    }
+    i += n
+  }
+  out.to_string()
+}
+
+/// Chromium's Site Settings page for the site of `url` (`chrome://settings/content/siteDetails?site=<origin>`).
+fn zan_site_settings_url(url : String) -> String {
+  match zan_site_of(url) {
+    Some((scheme, host, port)) =>
+      "chrome://settings/content/siteDetails?site=" + zan_query_value(scheme + "://" + host + (if port == "" { "" } else { ":" + port }))
+    None => "chrome://settings/content"
+  }
+}
+
+/// Chromium's stored data and permissions for the site of `url` (its All Sites page, searched for the host name).
+fn zan_site_data_url(url : String) -> String {
+  match zan_site_of(url) {
+    Some((_, host, _)) => "chrome://settings/content/all?searchSubpage=" + zan_query_value(host)
+    None => "chrome://settings/content/all"
+  }
+}
+
+/// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
+pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
+  // Escape returns to the live trigger, with the focus visibility of its opening input.
+  let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  // (no `menu_opener`: a menu opened from a row of a Library column, which is found again by what it holds)
+  let menu_back : signals::Ref[Option[() -> Bool]] = ui::ref_new(None)
+  let space_menu_from_header : signals::Signal[Bool] = signals::signal(false)
+  // Only a composed Windows surface clips its children to host-supplied radii.
+  let card_radii = fn() -> (Double, Double) {
+    if store.composed.get().unwrap_or(false) { store.flyout_radii.get() } else { (0.0, 0.0) }
+  }
+  root.corners(fn() {
+    let (top, bottom) = card_radii()
+    if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
+  }).clips(fn() {
+    let (top, bottom) = card_radii()
+    top > 0.0 || bottom > 0.0
+  })
+  let model = zan_store_to_shell_model(
+    store,
+    fn() { false },
+    fn() { shell_ui::ExclusiveState::empty() },
+    store.url_field,
+    fn() { proto::OmniSuggestState::empty() },
+  )
+  // A private window keeps no Space theme and takes its own look (shell_ui::shell_private_window).
+  zan_follow_private(root, store)
+  root.reacts(fn() {
+    (store.context_menu_kind.get() != "" && !store.popup.presented.get() && !store.popup.pending.get() && !store.popup.closing_open.get()) ||
+      store.extensions_menu_open.get()
+  }, fn(open : Bool) {
+    (store.invoke)("setSidebarTransientOpen", "{\"open\":" + (if open { "true" } else { "false" }) + "}")
+  }, at_start=false)
+  // (whose Create a Space draft this surface paints: its browser window's, dropped as the surface goes)
+  root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
+  root.owns(fn() { shell_ui::space_theme_draft_put(store.snapshot.untracked().window_id, None) }) |> ignore
+  // The macOS menu bar asking for a panel of the sidebar's own (each ask once, never one made before this surface).
+  root.reacts(fn() { store.host_ui_action.get() }, fn(ask) {
+    let (n, action) = ask
+    if n > 0 { zan_run_host_ui_action(store, action) }
+  }, at_start=false)
+  // The active Space's appearance (Light / Dark forced by its theme, Auto: the app's) for this surface and the host
+  // frame, as the embedded sidebar draws it.
+  let spaced = shell_ui::shell_model_with_space_mode(model)
+  // Scope Invar's broadcast dark_ctx to this sidebar surface so all nested
+  // slots (Extensions tray, the Library, inline creators, context menu)
+  // inherit this surface's effective theme without mutating global lg::set_dark().
+  lg::provide_dark_by(root, fn() { Some((spaced.dark)()) })
+  let controls_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let drm_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let address_cap : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let space_icon_view : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
+  let base_hooks = shell_ui::ShellHostHooks::empty()
+  let hooks = shell_ui::ShellHostHooks::{
+    ..base_hooks,
+    space_page: Some(fn(sid) { zan_space_page(store, sid) }),
+    // (what the host lays over the sidebar or opens from it holds it still: two fingers sweep no Space under it)
+    space_swipe_held: Some(fn() {
+      store.library_open.get() || store.context_menu_kind.get() != "" || store.extensions_menu_open.get() ||
+      store.drm_card_open.get() || store.space_edit.place.get() == "sidebar"
+    }),
+    menu_open: Some(fn() { store.context_menu_kind.get() != "" }),
+    active_drm: Some(fn() { store.active_drm.get() }),
+    tab_drm: Some(fn(raw_id : String) {
+      match parse_tab_id_str(raw_id) {
+        Some(tid) => match store.tab_signals.get(tid) {
+          Some(sig) => sig.get().drm
+          None => shell_ui::DrmBadgeState::empty()
+        }
+        None => shell_ui::DrmBadgeState::empty()
+      }
+    }),
+    drm_card_open: Some(fn() {
+      store.drm_card_open.get() || store.context_menu_kind.get() == "drmCard" ||
+      (store.overlay_open.get() && store.overlay_intent.get() == "drmCard")
+    }),
+    on_drm_badge: Some(fn(tab_id : String, button : view::View, by_keys : Bool) -> Unit {
+      menu_opener.v = Some((button.id(), by_keys))
+      drm_card_toggle(root, store, drm_opener, if tab_id == "" { "active" } else { tab_id }, button, by_keys)
+    }),
+    tab_selection: Some(store.tab_selection),
+    row_session: Some(fn(key) {
+      if zan_parse_int_opt(key) is Some(n) && n < -1 && store.row_sessions.get(-1 - n) is Some(sig) {
+        return sig.get().to_string()
+      }
+      key
+    }),
+    tab_row_info: Some(fn(id) {
+      if zan_parse_int_opt(id) is Some(tid) && store.tab_signals.get(tid) is Some(sig) {
+        let t = sig.get()
+        return (t.row_id().to_string(), t.pinned, tab_pin_home(t) != "")
+      }
+      (id, false, false)
+    }),
+    pinned_row: Some(zan_pinned_row(store)),
+    folder_row: Some(zan_folder_row(store)),
+    active_tab_snap_id: Some(fn() {
+      let id = store.snap_active_tab_id.v
+      if id >= 0 { id.to_string() } else { "" }
+    }),
+    on_copy_url: Some(fn() {
+      let u = store.active_url.untracked()
+      if sidebar_url_is_copyable(u) {
+        (store.invoke)("copyCurrentUrl", "{}")
+      }
+    }),
+    on_site_info: Some(fn(button : view::View, keys : Bool) -> Unit {
+      menu_opener.v = Some((button.id(), keys))
+      site_controls_toggle(root, store, controls_opener, button, keys)
+    }),
+    on_address_bar_view: Some(fn(cap : view::View) -> Unit {
+      address_cap.v = Some((cap.id(), false))
+      report_address_anchor(store, cap)
+    }),
+    site_info_open: Some(fn() { store.extensions_menu_open.get() || store.context_menu_kind.get() == "siteControls" }),
+    sidebar_takeover: Some(shell_ui::ShellSidebarTakeover::{
+      on: fn() { zan_create_space_on(store) },
+      over_cover: fn() { store.create_space.over_library.v },
+      body: fn(layer : view::View) -> Unit { build_create_space(layer, store) },
+    }),
+    on_tab_context: Some(fn(raw_id : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      let mut next_kind = if raw_id.starts_with("fitem:") {
+        "fitem"
+      } else if raw_id.starts_with(shell_ui::SHELL_RAIL_FAVORITE_PREFIX) {
+        "favorite"
+      } else {
+        match parse_tab_id_str(raw_id) {
+          Some(tid) if store.live_tab_ids.has(tid) => "tab"
+          _ => ""
+        }
+      }
+      if next_kind == "" {
+        return
+      }
+      // (a right-click on a row of the selection acts on all of it; on any other row, on that row alone, the
+      // selection left as it is)
+      let mut target = if next_kind == "favorite" { raw_id.slice(shell_ui::SHELL_RAIL_FAVORITE_PREFIX.length(), raw_id.length()) } else { raw_id }
+      if next_kind == "tab" && store.tab_selection.holds_many(raw_id) {
+        next_kind = "tabs"
+        target = batch_target_of(store.snapshot.untracked(), store.tab_selection.ids.untracked())
+      }
+      // (the keys asking again for the menu that is open close it; a right click opens it anew where it was made,
+      // the host's popup of it closed and opened again there: zan_menu_toggles)
+      if zan_menu_toggles(store, next_kind, target, by_keys) {
+        store.close_context_menu()
+        return
+      }
+      store.extensions_menu_open.set(false)
+      store.library_open.set(false)
+      zan_close_inline_creators(store)
+      // (all tab, batch, Essential and saved-link menus go to the host's popup so they clear any sidebar width)
+      let row_menu = next_kind == "tab" || next_kind == "tabs" || next_kind == "favorite" || next_kind == "fitem"
+      if row_menu { menu_opener.v = Some((button.id(), by_keys)) }
+      let (_, row_y, _, _) = button.placed_window_now()
+      store.context_menu_anchor_x.set(m.wx)
+      store.context_menu_anchor_y.set(if row_menu { m.wy } else { row_y })
+      store.select_context_menu(next_kind, target)
+      if row_menu { store.begin_popup(next_kind, target, button, root, m.wx, m.wy, by_keys, refocus_id=raw_id) }
+    }),
+    context_holds_button: Some(fn(id) {
+      let kind = store.context_menu_kind.get()
+      menu_opener.v is Some((opener, true)) && opener == id && (kind == "tab" || kind == "tabs")
+    }),
+    on_favorite_context: Some(fn(fid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      if fid == "" {
+        return
+      }
+      if zan_menu_toggles(store, "favorite", fid, by_keys) {
+        store.close_context_menu()
+        return
+      }
+      store.extensions_menu_open.set(false)
+      store.library_open.set(false)
+      zan_close_inline_creators(store)
+      menu_opener.v = Some((button.id(), by_keys))
+      store.context_menu_anchor_x.set(m.wx)
+      store.context_menu_anchor_y.set(m.wy)
+      store.select_context_menu("favorite", fid)
+      store.begin_popup("favorite", fid, button, root, m.wx, m.wy, by_keys,
+        back=Some(fn() { button.alive() && button.ask_focus(visible=true) }))
+    }),
+    on_folder_context: Some(fn(fid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      if zan_menu_toggles(store, "folder", fid, by_keys) {
+        store.close_context_menu()
+        return
+      }
+      zan_close_inline_creators(store)
+      store.extensions_menu_open.set(false)
+      store.library_open.set(false)
+      menu_opener.v = Some((button.id(), by_keys))
+      store.context_menu_anchor_x.set(m.wx)
+      store.context_menu_anchor_y.set(m.wy)
+      store.select_context_menu("folder", fid)
+      store.begin_popup("folder", fid, button, root, m.wx, m.wy, by_keys)
+    }),
+    on_list_blank_menu: Some(fn(list : view::View, m : view::Menu) -> Unit {
+      space_menu_from_header.set(false)
+      if zan_open_space_menu(store, m.wx, m.wy) {
+        menu_opener.v = Some((list.id(), false))
+        store.begin_popup("space", store.context_menu_target_id.untracked(), list, root, m.wx, m.wy, false)
+      }
+    }),
+    // The Space header asked for its menu, by a secondary press or by the keys on it (the Menu key, Shift+F10): hung
+    // where it was asked (the keys asking again for the one that is open close it: zan_menu_toggles). Escape gives
+    // the keys back to the header, seen on it only where the keys opened the menu.
+    on_space_header_menu: Some(fn(head : view::View, m : view::Menu) -> Unit {
+      let by_keys = m.by == view::MenuBy::Keys
+      space_menu_from_header.set(false)
+      if zan_menu_toggles(store, "space", zan_effective_space_id(store.snapshot.untracked()), by_keys) {
+        store.close_context_menu()
+        return
+      }
+      if zan_open_space_menu(store, m.wx, m.wy) {
+        let opened_space_id = store.context_menu_target_id.untracked()
+        menu_opener.v = Some((head.id(), by_keys))
+        store.begin_popup("space", opened_space_id, head, root, m.wx, m.wy, by_keys,
+          back=Some(fn() { head.alive() && head.ask_focus(visible=by_keys) }),
+          require_space=Some(opened_space_id))
+      }
+    }),
+    on_space_menu: Some(fn(button : view::View, by_keys : Bool) -> Unit {
+      // (its own menu open, pressed again: closed. Another Space's, opened from that one's icon in the foot, gives
+      // way to it)
+      if store.context_menu_kind.untracked() == "space" &&
+          store.context_menu_target_id.untracked() == zan_effective_space_id(store.snapshot.untracked()) {
+        space_menu_from_header.set(false)
+        store.close_context_menu()
+        return
+      }
+      let (x, y, w, h) = button.placed_window_now()
+      if zan_open_space_menu(store, x + w / 2.0, y + h + 4.0) {
+        let opened_space_id = store.context_menu_target_id.untracked()
+        space_menu_from_header.set(true)
+        menu_opener.v = Some((button.id(), by_keys))
+        store.begin_popup("space", opened_space_id, button, root, x + w / 2.0, y + h + 4.0, by_keys,
+          back=Some(fn() { button.alive() && button.ask_focus(visible=true) }),
+          before_close=true,
+          require_space=Some(opened_space_id))
+      }
+    }),
+    // Only keep the header / `...` button lit when the Space menu was opened from that `...` button itself.
+    space_menu_open: Some(fn() {
+      space_menu_from_header.get() && store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == (model.active_space_id)()
+    }),
+    // A Space's icon in the foot asked for its menu: that Space's, hung where it was asked (the keys asking again
+    // for the one that is open close it: zan_menu_toggles). Escape gives the keys back to the icon.
+    on_space_icon_menu: Some(fn(sid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      space_menu_from_header.set(false)
+      if zan_menu_toggles(store, "space", sid, by_keys) {
+        store.close_context_menu()
+        return
+      }
+      if zan_open_space_menu(store, m.wx, m.wy, sid~) {
+        menu_opener.v = Some((button.id(), by_keys))
+        store.begin_popup("space", sid, button, root, m.wx, m.wy, by_keys,
+          back=Some(fn() { button.alive() && button.ask_focus(visible=by_keys) }))
+      }
+    }),
+    space_reorder: Some(shell_ui::ShellSpaceReorder::{
+      can: fn(sid) { zan_lib_spaces_reorder_on(store) && zan_space_can_edit(store, sid) },
+      moved: fn(ids, sid, by) { zan_lib_space_moved(ids, fn(id) { zan_space_can_edit(store, id) }, sid, by) },
+      drop: fn(ids) { zan_reorder_spaces(store, ids) },
+    }),
+    space_header_rename: Some(shell_ui::ShellSpaceHeaderRename::{
+      on: fn() { store.space_edit.place.get() == "sidebar" && store.space_edit.mode.get() == SPACE_EDIT_ROW },
+      body: fn(edit_row : view::View) -> Unit {
+        let se = store.space_edit
+        let _ = edit_row.box(fn(fw : view::View) -> Unit {
+          let _ = fw
+          .grow(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .height(view::Live::Is(Some(28.0)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .clips(view::Live::Is(true))
+          let f = ui::field(
+            fw,
+            se.name,
+            placeholder="Space name…",
+            font_size=shell_ui::TX_BODY,
+            max_lines=1,
+            enter_sends=true,
+            label="Rename Space",
+            colors_by=fn() {
+              let d = lg::is_dark_in(fw)
+              (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_in(fw).accent)
+            },
+            submitted=fn(_v : String) -> Unit { zan_space_edit_submit(store) },
+          )
+          f.on_focused_key_first(fn(k : view::Key) -> Bool {
+            k.mods == 0 && k.code == ui::key_escape && zan_space_edit_escape(store, "sidebar")
+          }) |> ignore
+        })
+        let _ = headless::button(
+          edit_row,
+          fn() { "Done" },
+          fn(_v) { zan_space_edit_submit(store) },
+          disabled=fn() { se.busy.get() },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+            let _ = b
+            .height(view::Live::Is(Some(26.0)))
+            .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+            .radius(view::Live::Is(6.0))
+            .rigid()
+            .center()
+            .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+            shell_ui::shell_press(b, fn() { btn.pressed() })
+            shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 6.0)
+            let _ = <ui::Text
+              in={b}
+              size={12.0}
+              weight={600}
+              lines={1}
+              color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(b))}
+              text={"Done"}
+            />
+          },
+        )
+      },
+      below: Some(fn(slot : view::View) -> Unit {
+        let se = store.space_edit
+        slot.show(fn() { se.place.get() == "sidebar" && se.error.get() != "" }, at_once=true, fn(ew : view::View) -> Unit {
+          let _ = ew
+          .padding(view::Live::Is((34.0, 0.0, 8.0, 4.0)))
+          .says(view::Live::Is(Some(view::said(view::Role::Status, label="Edit Space"))))
+          let _ = <ui::Text
+            in={ew}
+            size={11.0}
+            lines={2}
+            wrap
+            color_by=>{zan_menu_danger_ink(lg::is_dark_in(ew))}
+            text_by=>{se.error.get()}
+          />
+        })
+      }),
+    }),
+    on_space_icon_view: Some(fn(icon : view::View) -> Unit {
+      space_icon_view.v = Some(icon.id())
+    }),
+    space_icon_picker_open: Some(fn() {
+      store.space_edit.place.get() == "sidebar" && store.space_edit.picker.get() != 0
+    }),
+  }
+  // (the recent downloads lifted over the sidebar while the pointer rests on the foot's Library: downloads_view.pion; in
+  // the Space's own appearance, as the foot it lies over)
+  // (the sidebar's place in the window and the window's size, while it is pinned: its ground runs on across the window)
+  let sidebar_frame = fn() -> (Double, Double, Double, Double) {
+    if !store.sidebar_pinned.get() && !store.sidebar_rail_active.get() {
+      return (0.0, 0.0, 0.0, 0.0)
+    }
+    let ww = store.window_width.get()
+    let wh = store.window_height.get()
+    if ww > 0 && wh > 0 {
+      (store.sidebar_origin_x.get().to_double(), store.sidebar_origin_y.get().to_double(), ww.to_double(), wh.to_double())
+    } else {
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  // (and what a panel pushes the page aside by: the sidebar keeps its docked width under the panel)
+  let trailing_seam = fn() -> Double { store.effective_trailing_seam() + store.push_extra(root) }
+  let dl_body = root.box(fn(b : view::View) -> Unit {
+    let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(48))
+  })
+  let dl_menu = zan_download_menu(root, store, menu_opener)
+  let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store, dl_menu)
+  // (the Library laid over the sidebar by its button, the button kept to take the focus back: library_view.pion; how
+  // far the sidebar has given way to it, the Library's own way in and out, read by the sidebar it covers)
+  let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let library_gone = motion::NodeWay::new(0.0)
+  let trailing = fn() {
+    if store.sidebar_pinned.get() {
+      shell_ui::SHELL_DOCKED_TRAILING_INSET
+    } else {
+      shell_ui::SHELL_FLYOUT_TRAILING_INSET
+    }
+  }
+  shell_ui::build_embedded_sidebar(
+    root,
+    model,
+    fn(intent : shell_ui::ShellIntent) -> Unit { handle_sidebar_intent(store, intent) },
+    hooks=Some(hooks),
+    window_id=fn() { store.snapshot.untracked().window_id },
+    leading_inset=Some(fn() { store.leading_inset.get().to_double() }),
+    top_inset=Some(fn() { store.top_inset.get().to_double() }),
+    trailing_inset=Some(trailing),
+    trailing_seam=Some(trailing_seam),
+    show_address=Some(fn() { !store.top_toolbar_visible.get() }),
+    show_nav=Some(fn() { !store.top_toolbar_visible.get() }),
+    // (Chromium centers the traffic lights in the top toolbar while it is shown, in its own caption otherwise)
+    lights_caption=Some(fn() { if store.top_toolbar_visible.get() { shell_ui::TOP_TOOLBAR_H } else { shell_ui::SHELL_MAC_CAPTION_H } }),
+    on_drag_rect=Some(store.set_drag_rect),
+    body_veil=Some(dl_veil),
+    top_trailing_slot=Some(fn(top : view::View) -> Unit {
+      extension_toolbar(top, store, dark_by=model.dark)
+    }),
+    top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, store.sidebar_content_w(root)) }),
+    footer_slot=Some(fn(sb : view::View, tips : shell_ui::SidebarTips) -> Unit { build_sidebar_footer(sb, store, root, tips) }),
+    // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
+    // Zen's `...` app menu at the very start of the top row, where the system gives the window no
+    // menu bar of its own (Windows, Linux): macOS keeps its menu bar and traffic lights there.
+    top_leading_slot=if proto::keys_are_macos(ui::platform()) {
+      None
+    } else {
+      Some(fn(top : view::View) -> Unit {
+        top.show(fn() { zan_app_menu_fits(store.sidebar_content_w(root), 0.0, show_nav=!store.top_toolbar_visible.get()) }, at_once=true, fn(slot : view::View) -> Unit {
+          let _ = slot.rigid()
+          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=spaced.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener),
+            toggles_by=Some(fn() { store.app_menu_toggle_seq.get() }),
+            popup_root=Some(root),
+            adorn=Some(fn(b) { zan_update_dot(b, store, spaced.dark) }))
+        })
+      })
+    },
+    // (the window's drag strip starts after the button, never under the sidebar toggle it pushes along)
+    top_leading_reserved=if proto::keys_are_macos(ui::platform()) {
+      None
+    } else {
+      Some(fn() { if zan_app_menu_fits(store.sidebar_content_w(root), 0.0, show_nav=!store.top_toolbar_visible.get()) { zan_app_menu_btn_side() } else { 0.0 } })
+    },
+    // (the Library at the foot's start, as one button: a press lays the Library over the sidebar (library_view.pion),
+    // where it is the one thing of the sidebar left, Arc's arrow back out of the Library; the
+    // pointer resting on it lifts the recent downloads over it (downloads_view.pion), and while anything downloads it
+    // carries the progress)
+    bar_leading_slot=Some(fn(bar : view::View) -> Unit {
+      let foot_btn_w = fn() -> Double {
+        let cw = store.sidebar_content_w(root)
+        if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
+      }
+      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
+        run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
+        held_icon=Some(shell_ui::ICON_BACK),
+        width_by=foot_btn_w,
+        adorn=Some(fn(b) { zan_dl_foot_progress(b, store); zan_held_dot(b, store, spaced.dark); zan_dl_foot_catches(b, store); dl_peek(b) }))
+      // (beside it while the Library is open, as Arc's second foot button: what leads on from the section shown, its
+      // glyph alone. It comes once the foot's Spaces have gone under the Library, never while they still fade: the
+      // room it takes in the foot is theirs, and they would be seen laid out again by what is left as they go. As
+      // the Library closes it is gone at once, the Spaces back where they stood from their first frame)
+      let spaces_gone = shell_ui::shell_fade(bar, fn() { store.library_open.get() }, duration_ms=shell_ui::SHELL_FOOT_GIVE_UP_MS)
+      for sec in ["spaces", "boosts"] {
+        if zan_lib_leads_on(sec) is Some(label) {
+          bar.show(fn() { store.library_open.get() && spaces_gone() >= 1.0 && store.library_section.get() == sec && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
+            let _ = slot.rigid()
+            zan_foot_btn(slot, store, label, shell_ui::ICON_SETTINGS, "library_" + sec, dark_by=spaced.dark, weight=icons::IconWeight::Medium,
+              run=Some(fn(_v, _keys) { zan_lib_lead_on(store, sec) }))
+          })
+        }
+      }
+    }),
+    // (a private window has no Spaces or folders to make: its `+` opens a New Tab, as Arc's Incognito)
+    bar_trailing_slot=Some(fn(right : view::View) -> Unit {
+      // Mirror the leading button's 6pt clearance without moving the Space dots.
+      let _ = right.margin(fn() {
+        if store.sidebar_pinned.get() { (0.0, 0.0, 0.0, 0.0) } else { (2.0, 0.0, -2.0, 0.0) }
+      })
+      let foot_btn_w = fn() -> Double {
+        let cw = store.sidebar_content_w(root)
+        if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
+      }
+      right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true, popup_root=Some(root), width_by=foot_btn_w)
+      })
+      right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
+        zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark, weight=icons::IconWeight::Semibold,
+          width_by=foot_btn_w,
+          run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
+      })
+    }),
+    external_tab_drag=fn() { true },
+    external_tab_drag_commits=fn() {
+      let z = store.external_drag_zone.v
+      z == "webview_left" || z == "webview_right" || z == "webview_center" || z == "other_window" || z == "detach_new_window"
+    },
+    external_card_shown=fn() { store.external_card_shown.get() },
+    pane_drag=fn() { store.pane_drag.get() },
+    favorites_drag=fn() { true },
+    space_tip_external=Some(shell_ui::SpaceTipExternal::{
+      enabled: fn() { store.snapshot.get().space_tip_popup_capable },
+      on_show: fn(name, profile, caps, rect, dark, key) {
+        let sb = StringBuilder()
+        jw_field(sb, "name", name)
+        jw_field(sb, "profile", profile)
+        jw_key(sb, "caps")
+        sb.write_char('[')
+        for i in 0..<caps.length() {
+          if i > 0 { sb.write_char(',') }
+          json::write(sb, caps[i])
+        }
+        sb.write_char(']')
+        jw_field(sb, "x", rect.0)
+        jw_field(sb, "y", rect.1)
+        jw_field(sb, "w", rect.2)
+        jw_field(sb, "h", rect.3)
+        jw_field(sb, "dark", dark)
+        jw_field(sb, "preferTop", true)
+        jw_field(sb, "maxCardW", shell_ui::SPACE_TIP_MAX_W.to_int())
+        jw_field(sb, "key", key)
+        (store.invoke)("spaceTipShow", jw_end(sb))
+      },
+      on_hide: fn() {
+        (store.invoke)("spaceTipHide", "{}")
+      },
+    }),
+    rail=Some(shell_ui::ShellRail::{
+      on: fn() { store.sidebar_rail_active.get() },
+      expand: fn() { (store.invoke)("toggleSidebar", "{}") },
+      app_menu: if proto::keys_are_macos(ui::platform()) {
+        None
+      } else {
+        Some(fn(slot : view::View) -> Unit {
+          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=spaced.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener),
+            toggles_by=Some(fn() { store.app_menu_toggle_seq.get() }),
+            popup_root=Some(root),
+            adorn=Some(fn(b) { zan_update_dot(b, store, spaced.dark) }))
+        })
+      },
+    }),
+    window_frame=Some(sidebar_frame),
+    on_frame_theme=Some(fn(payload : String) -> Unit {
+      (store.invoke)("setFrameColor", payload)
+    }),
+    cover=Some(shell_ui::ShellCover::{
+      on: fn() { store.library_open.get() },
+      build: fn(slot, top_row) { build_zan_library(slot, root, store, spaced, top_row, trailing, library_gone, library_opener, dl_menu, menu_opener, menu_back) },
+      gone: fn(v) { library_gone.shown(v) },
+    }),
+  )
+  build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
+  build_drm_card_panel(root, store, drm_opener, dark_by=model.dark)
+  boost_watch_external_zap(root, store)
+  // Auto-open System Playback prompt card once per `(tab_id, prompt_id)` when the
+  // sidebar address capsule owns the badge and no other sidebar surface/editor is open.
+  root.reacts(fn() {
+    let drm = store.active_drm.get()
+    let tid = store.active_tab_id.get()
+    let busy = store.split_active.get()
+      || store.top_toolbar_visible.get()
+      || store.sidebar_rail_active.get()
+      || store.overlay_open.get()
+      || store.library_open.get()
+      || store.context_menu_kind.get() != ""
+      || store.extensions_menu_open.get()
+      || store.new_folder_open.get()
+      || zan_create_space_on(store)
+      || store.space_edit.place.get() == "sidebar"
+      || store.folder_rename.at.count() > 0
+      || store.pin_rename.at.count() > 0
+    (tid, drm.prompt_id, !busy)
+  }, fn(state : (Int, Int, Bool)) -> Unit {
+    let (tid, pid, can_auto) = state
+    if pid <= 0 || !can_auto { return }
+    if store.drm_prompt_auto_shown.get(tid) == Some(pid) { return }
+    if address_cap.v is Some((aid, _)) && root.tree.view_of(aid) is Some(cap_view) {
+      store.drm_prompt_auto_shown[tid] = pid
+      drm_card_open_prompt(root, store, drm_opener, "active", cap_view)
+    }
+  }, at_start=false)
+  // (the address and its Site Controls / System Playback buttons move between the sidebar and the native toolbar)
+  root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) {
+    store.extensions_menu_open.set(false)
+    store.drm_card_open.set(false)
+    let cur = store.context_menu_kind.untracked()
+    if cur == "siteControls" || cur == "drmCard" { store.close_context_menu(at_once=true) }
+  }, at_start=false)
+  // (the Arc sidebar's panels, menus, selection and a drag in hand belong to the sidebar that goes: none crosses
+  // between it and the Icon Rail)
+  root.reacts(fn() { store.sidebar_rail_active.get() }, fn(_) {
+    store.extensions_menu_open.set(false)
+    store.drm_card_open.set(false)
+    store.library_open.set(false)
+    zan_close_inline_creators(store)
+    store.close_context_menu(at_once=true)
+    boost_close(store)
+    store.tab_selection.clear() |> ignore
+    shell_ui::shell_tab_drag_cancel() |> ignore
+  }, at_start=false)
+  let dismiss_context_menu = fn(escape : Bool) -> Unit {
+    let kind = store.context_menu_kind.untracked()
+    // Restore focus to a hover-revealed opener (e.g. Space header `...`) before
+    // closing the menu so its focusability stays on across the close transition.
+    if escape && kind == "space" &&
+        menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=visible) |> ignore
+    }
+    store.close_context_menu()
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create" || kind == "favorite" || kind == "fitem") {
+      match menu_opener.v {
+        Some((id, visible)) => if root.tree.view_of(id) is Some(button) { button.ask_focus(visible=visible) |> ignore }
+        None => if menu_back.v is Some(back) { back() |> ignore }
+      }
+    }
+    if escape && kind == "siteControls" &&
+        controls_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=visible) |> ignore
+    }
+    if escape && kind == "drmCard" &&
+        drm_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=visible) |> ignore
+    }
+    // (a download's row may have moved on to another under its menu: only its own takes the keys back)
+    if escape && kind == "download" { (dl_menu.back)() |> ignore }
+  }
+  // Sidebar Space icon picker popover (opened from Space menu "Change Icon…"), anchored below the Space header icon.
+  let icon_picker_layer = root.box(fn(b : view::View) -> Unit {
+    let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(49))
+  })
+  let icon_picker_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let se = store.space_edit
+  let drop_sidebar_icon_picker = fn() -> Unit {
+    icon_picker_opener.v = None
+    zan_space_edit_drop(store, "sidebar")
+  }
+  cs_icon_picker(icon_picker_layer, se.menu_at, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) {
+    icon_picker_opener.v = None
+    zan_space_edit_pick(store, icon)
+  }, fn() {
+    icon_picker_opener.v = None
+    zan_space_edit_picker_close(store)
+  }, on=fn() { se.place.get() == "sidebar" }, on_escape=Some(fn() {
+    let opener = icon_picker_opener.v
+    icon_picker_opener.v = None
+    if opener is Some((id, _)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=true) |> ignore
+    }
+    zan_space_edit_picker_close(store)
+  }))
+  root.reacts(fn() { zan_effective_space_id(store.snapshot.get()) }, fn(_) { drop_sidebar_icon_picker() }, at_start=false)
+  root.reacts(fn() { store.library_open.get() }, fn(open) { if open { drop_sidebar_icon_picker() } }, at_start=false)
+  root.owns(fn() { drop_sidebar_icon_picker() }) |> ignore
+  let open_space_icon_picker = fn(sid : String) -> Unit {
+    if sid == "" || !zan_space_can_edit(store, sid) { return }
+    icon_picker_opener.v = menu_opener.v
+    menu_opener.v = None
+    match space_icon_view.v {
+      Some(id) => match root.tree.view_of(id) {
+        Some(anchor) => {
+          let (lx, ly, _, lh) = icon_picker_layer.placed_window_now()
+          let (bx, by, bw, bh) = anchor.placed_window_now()
+          // 16pt icon sits centered in the 36pt Space header pill (10pt above and below);
+          // reserve 12pt outside the pill so the 10pt Liquid Glass arrow tip keeps >= 2pt clearance.
+          let pill_top = by - 10.0 - ly
+          let pill_bot = by + bh + 10.0 - ly
+          let below = pill_bot + 12.0
+          let below_room = lh - 4.0 - below
+          let above_room = pill_top - 16.0
+          let up = below_room < CS_PICKER_H && (above_room >= CS_PICKER_H || above_room > below_room)
+          let ay = if up { lh - pill_top + 12.0 } else { below }
+          se.menu_at.set((bx - lx, ay, up, bx - lx + bw * 0.5))
+          zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ICON)
+        }
+        None => { se.menu_at.set((16.0, 120.0, false, 24.0)); zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ICON) }
+      }
+      None => { se.menu_at.set((16.0, 120.0, false, 24.0)); zan_space_edit_open(store, "sidebar", sid, SPACE_EDIT_ICON) }
+    }
+  }
+  let open_manage_spaces = fn() -> Unit {
+    library_opener.v = None
+    zan_library_show(store, "spaces")
+    zan_library_open(store)
+  }
+  sidebar_space_actions_by_wid[store.surface_id] = SidebarSpaceActions::{
+    store,
+    manage_spaces: open_manage_spaces,
+    change_icon: open_space_icon_picker,
+  }
+  store.sidebar_tree.v = Some(root.tree)
+  root.owns(fn() {
+    sidebar_space_actions_by_wid.remove(store.surface_id)
+    store.sidebar_tree.v = None
+  }) |> ignore
+  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
+  // Draw above the rows without changing their clipping or hit targets. On
+  // macOS the host rounds its own layer and sends no radii to the sidebar.
+  let rim_radii = fn() -> (Double, Double) {
+    if store.sidebar_pinned.get() || store.sidebar_rail_active.get() { (0.0, 0.0) }
+    else if store.composed.get().unwrap_or(false) { store.flyout_radii.get() }
+    else { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) }
+  }
+  let _ = root.box(fn(rim : view::View) -> Unit {
+    let _ = rim.over(true).points(false).corners(fn() {
+      let (top, bottom) = rim_radii()
+      if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
+    }).edge(fn() {
+      let (top, bottom) = rim_radii()
+      if top <= 0.0 && bottom <= 0.0 { (0.0, 0L) }
+      else if store.is_off_the_record.get() { (1.0, 0x56575AFFL) }
+      else if (spaced.dark)() { (1.0, 0xFFFFFF4DL) }
+      else { (1.0, 0xFFFFFF73L) }
+    })
+  })
+  // A batch menu is for the selection it was opened on: when that changes (a click, a tab gone), it closes.
+  root.reacts(fn() { store.tab_selection.ids().join(",") }, fn(now : String) -> Unit {
+    if store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) != now {
+      store.close_context_menu(at_once=true)
+    }
+  }, at_start=false)
+  // Root Escape dismissal hierarchy for floating context menu and inline
+  // sidebar sub-panels so pressing Escape closes them in LIFO order even when
+  // focus is not inside a text input (while respecting IME preedit inside New
+  // Folder).
+  let _ = root.on_key(fn(k : view::Key) -> Bool {
+    if k.mods == 0 && k.code == ui::key_escape {
+      let kind = store.context_menu_kind.untracked()
+      if kind != "" {
+        if kind == "siteControls" && site_info_escape(store, root.tree) { return true }
+        if kind == "drmCard" {
+          drm_card_escape(store, store.context_menu_target_id.untracked(), dismiss_context_menu)
+          return true
+        }
+        context_menu_escape(store, kind, dismiss_context_menu)
+        return true
+      }
+      if store.drm_card_open.untracked() {
+        drm_card_escape(store, store.drm_card_target.untracked(), fn(_) {
+          view::transition(fn() { store.drm_card_open.set(false) })
+        })
+        if drm_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
+          button.ask_focus(visible=keys) |> ignore
+        }
+        return true
+      }
+      if store.extensions_menu_open.untracked() {
+        // (a confirmation open in the panel is put away first, and the panel stays)
+        if site_info_escape(store, root.tree) { return true }
+        view::transition(fn() { store.extensions_menu_open.set(false) })
+        if controls_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
+          button.ask_focus(visible=keys) |> ignore
+        }
+        return true
+      }
+      if store.library_open.untracked() {
+        zan_library_close(store, root, library_opener)
+        return true
+      }
+      if zan_create_space_escape(store) {
+        return true
+      }
+      if zan_space_edit_escape(store, "sidebar") {
+        return true
+      }
+      if store.folder_rename.id.v != "" {
+        if store.folder_rename.name.composing() {
+          let caret = store.folder_rename.name.caret()
+          store.folder_rename.name.set(store.folder_rename.name.text())
+          store.folder_rename.name.set_selection(caret, caret)
+          return true
+        }
+        return folder_rename_close(store, keep=false)
+      }
+      if store.new_folder_open.untracked() {
+        if store.new_folder_field.composing() {
+          let caret = store.new_folder_field.caret()
+          store.new_folder_field.set(store.new_folder_field.text())
+          store.new_folder_field.set_selection(caret, caret)
+          return true
+        }
+        return zan_new_folder_close(store, commit=false)
+      }
+      // (last: whatever is open over the sidebar closes before the selection ends)
+      if store.tab_selection.clear() {
+        return true
+      }
+    }
+    false
+  })
+}

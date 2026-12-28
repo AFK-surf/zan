@@ -1,0 +1,1035 @@
+import "lg"
+import "proto"
+import "ui"
+import "view"
+
+fn popup_fixture(window : String, dark : Bool, extra : String) -> String {
+  "{\"windowId\":\"" + window + "\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":" +
+    (if dark { "true" } else { "false" }) + ",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\"}]," +
+    "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+}
+
+test "Popup sidebar negotiates with the host from real tab and folder controls" {
+  let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+  let caps = ",\"hostCaps\":{\"popupV1\":true}"
+  for dark in [false, true] {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(601, fn(m,p) { calls.push((m,p)) }, fn(_,_,_,_) { () })
+    let snapshot = fn(extra : String) { parse_snapshot_json(popup_fixture("A", dark, extra)) }
+    store.apply_snapshot(snapshot(caps))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root,store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    for label in ["Notes", "Reading"] {
+      for keyboard in [false, true] {
+        for reason in ["escape", "escapeFromPage", "page", "sidebar", "deactivate"] {
+          if keyboard && reason == "escapeFromPage" { continue }
+          calls.clear()
+          let (x,y,w,h) = (match t.query(view::Role::Tab,label=label) { Some(n) => n; None => t.get(view::Role::Button,label=label) }).rect
+          if keyboard {
+            for _ in 0..<60 {
+              if (match t.query(view::Role::Tab,label=label) { Some(n) => n; None => t.get(view::Role::Button,label=label) }).focused { break }
+              t.key(ui::key_tab)
+            }
+            t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+          } else { t.right_click(x+w-34.0,y+h/2.0) }
+          t.run_for(100.0)
+          debug_assert(calls.length() > 0 && calls[calls.length()-1].0 == "popupGeometry", label + " requests signed work area")
+          store.track_invoke(1L, "popupGeometry")
+          store.handle_invoke_reply(1L, true, area)
+          t.run_for(100.0)
+          let (method, raw) = calls[calls.length()-1]
+          debug_assert(method == "popupOpen", label + " measures and opens native menu: " + method)
+          let packet = raw.slice(0, raw.length()-1) + ",\"windowId\":\"A\",\"generation\":12,\"workAreaLocalDip\":" + area + "}"
+          guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid emitted menu") }
+          debug_assert(menu.keyboard == keyboard && menu.target == (if label == "Notes" { "1" } else { "f" }), "retains input source and row")
+          debug_assert(menu.bounds.x+menu.bounds.w > 240 && menu.bounds.w == 196 + 2 * POPUP_MENU_SHADOW && menu.bounds.h < 720, "crosses the sidebar with bounded shadow")
+          store.track_invoke(2L, "popupOpen")
+          store.handle_invoke_reply(2L,true,"12")
+          t.run_for(120.0)
+          debug_assert(t.query(view::Role::Region,label="Sidebar Context Menu") is None, "local copy hidden after acceptance")
+          let restore = if reason == "escapeFromPage" { "false" } else { "true" }
+          let close = fn(id : String, native_reason : String) {
+            ",\"popupClosed\":{\"popupId\":\"" + id + "\",\"openerToken\":\"" + id +
+              "\",\"generation\":12,\"reason\":\"" + native_reason + "\",\"restoreFocus\":" + restore + "}"
+          }
+          store.apply_snapshot(snapshot(caps + close("stale","escape")))
+          debug_assert(store.popup.presented.untracked(), "unrelated close cannot affect active menu")
+          store.apply_snapshot(snapshot(caps + close(menu.id, if reason == "page" || reason == "sidebar" { "outside" } else if reason == "escapeFromPage" { "escape" } else { reason })))
+          t.run_for(100.0)
+          debug_assert(!store.popup.presented.untracked() && store.context_menu_kind.untracked() == "", "matching receipt closes")
+          if reason == "escapeFromPage" {
+            debug_assert(store.popup.focused.v is None, "pointer Escape from a web field leaves keyboard restoration to the browser")
+          }
+          if reason == "escape" {
+            guard ui::view_tree() is Some(tree) else { panic("missing tree") }
+            debug_assert((match t.query(view::Role::Tab,label=label) { Some(n) => n; None => t.get(view::Role::Button,label=label) }).focused && tree.focused_now().1, "Escape restores visible opener")
+          }
+        }
+      }
+    }
+    t.dispose()
+  }
+}
+
+test "Popup overlay uses the same menu body, dismisses one level, and preserves the next command composition" {
+  let calls : Array[(String,String)] = []
+  let store = SidebarStore::new(602, fn(m,p) { calls.push((m,p)) }, fn(_,_,_,_) { () })
+  let anchor = PopupRect::{x:218,y:130,w:0,h:0}
+  let pop_w = 196 + 2 * POPUP_MENU_SHADOW
+  let bounds = PopupRect::{x:218 - POPUP_MENU_SHADOW,y:130 - POPUP_MENU_SHADOW,w:pop_w,h:500}
+  for dark in [false,true] {
+    for keys in [false,true] {
+      for kind in ["tab","folder"] {
+        let target = if kind == "tab" { "1" } else { "f" }
+        let raw = popup_open_json("item","opener",kind,target,keys,anchor,bounds)
+        let packet = raw.slice(0,raw.length()-1) + ",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+        let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"
+        store.apply_snapshot(parse_snapshot_json(popup_fixture("A",dark,"")))
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root,store) }, w=pop_w.to_double(),h=500.0,theme=lg::ui_theme)
+        store.apply_snapshot(parse_snapshot_json(popup_fixture("A",dark,"," + overlay)))
+        t.run_for(200.0)
+        let (x,y,w,h) = t.get(view::Role::Region,label="Sidebar Context Menu").rect
+        debug_assert(x == POPUP_MENU_SHADOW_D && y == POPUP_MENU_SHADOW_D && w == 196.0 && h < 500.0 - 2.0 * POPUP_MENU_SHADOW_D, "compact overlay card")
+        t.assert_shadow_clip(sigma=2.5,include_viewport=true,label=kind)
+        lg::assert_no_nested_glass(t,label=kind,allow_large_overlay=true)
+        debug_assert(t.contrast_faults().length() == 0, "menu contrast")
+        if keys {
+          guard ui::view_tree() is Some(tree) else { panic("missing popup tree") }
+          debug_assert(tree.focused_now().1, "keyboard-opened " + kind + " ring; focus=" + t.focus_said())
+        }
+        if kind == "tab" {
+          t.click(view::Role::Button,label="Move to Folder")
+          t.run_for(80.0)
+          debug_assert(t.query(view::Role::Region, label="Move to Folder Menu") is Some(_), "nested folder list opens")
+          calls.clear()
+          t.key(ui::key_escape)
+          t.run_for(80.0)
+          debug_assert(t.query(view::Role::Region, label="Move to Folder Menu") is None, "first Escape collapses only nested list")
+          for call in calls { debug_assert(call.0 != "popupClose", "first Escape keeps root") }
+        }
+        calls.clear()
+        t.key(ui::key_escape)
+        debug_assert(calls.length() == 1 && calls[0].0 == "popupClose" && calls[0].1.contains("\"reason\":\"escape\""), "root Escape asks host to restore")
+        calls.clear()
+        t.tap(2.0,2.0)
+        debug_assert(calls.length() == 1 && calls[0].1.contains("\"reason\":\"outside\""), "transparent margin counts as an outside click")
+        calls.clear()
+        t.click(view::Role::Button,label=if kind == "tab" { "Mute Tab" } else { "Add Tab to Reading" })
+        debug_assert(calls.length() == 2 && calls[0].0 == (if kind == "tab" { "setTabMuted" } else { "moveTabToFolder" }) &&
+          calls[1].1.contains("\"reason\":\"action\""), "exact row action and close")
+        calls.clear()
+        let mod = if proto::keys_are_macos(ui::platform()) { ui::mod_cmd } else { ui::mod_ctrl }
+        t.key(ui::key_of_char('t'), mods=mod)
+        debug_assert(calls.length() == 1 && calls[0].0 == "openCommandOverlay" && calls[0].1.contains("newTab"), "command shortcut replaces popup")
+        t.resize(920.0,720.0)
+        store.apply_overlay_only(OverlayState::{open:true,seq:9,intent:"newTab",ov_scope:"all",initial_query:"draft", anchor: PopupRect::empty()})
+        t.run_for(100.0)
+        t.type_text("draft")
+        t.compose("に")
+        t.draw()
+        debug_assert(store.overlay_query_field.composing(), "marked text before old close, field=" + store.overlay_query_field.text() + ", focus=" + t.focus_said())
+        let draft = store.overlay_query_field.text()
+        store.apply_overlay_only(OverlayState::{open:false,seq:8,intent:"command",ov_scope:"all",initial_query:"", anchor: PopupRect::empty()})
+        debug_assert(store.overlay_open.untracked() && store.overlay_query_field.composing() && store.overlay_query_field.text() == draft, "late popup close preserves draft and IME")
+        store.apply_snapshot(parse_snapshot_json(popup_fixture("A",dark,",\"overlay\":{\"open\":false,\"seq\":8}")))
+        debug_assert(store.overlay_open.untracked() && store.overlay_query_field.composing() && store.overlay_query_field.text() == draft, "old full close preserves composition")
+        t.dispose()
+      }
+    }
+  }
+}
+
+test "Popup windows with the same generation keep independent owners, fallback and opener focus" {
+  let calls_a : Array[(String,String)] = []
+  let calls_b : Array[(String,String)] = []
+  let a = SidebarStore::new(604, fn(m,p) { calls_a.push((m,p)) }, fn(_,_,_,_) { () })
+  let b = SidebarStore::new(605, fn(m,p) { calls_b.push((m,p)) }, fn(_,_,_,_) { () })
+  let caps = ",\"hostCaps\":{\"popupV1\":true}"
+  let open = fn(root : view::View, st : SidebarStore, window : String) {
+    st.apply_snapshot(parse_snapshot_json(popup_fixture(window,false,caps)))
+    let row = root.box(fn(v) { v.focusable(true) |> ignore })
+    st.context_menu_target_id.set("f")
+    st.context_menu_kind.set("folder")
+    st.begin_popup("folder","f",row,root,218.0,115.0,false)
+    st.measure_popup_opener(75)
+    st.track_invoke(1L,"popupGeometry")
+    st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+    st.track_invoke(2L,"popupOpen")
+  }
+  let t = ui::Tester::tree(fn(root) { open(root,a,"A"); open(root,b,"B") },w=240.0,h=720.0,theme=lg::ui_theme)
+  a.handle_invoke_reply(2L,true,"18")
+  b.handle_invoke_reply(2L,true,"18")
+  let receipt = ",\"popupClosed\":{\"generation\":18,\"popupId\":\"sidebar-1\",\"openerToken\":\"sidebar-1\",\"reason\":\"outside\"}"
+  a.apply_snapshot(parse_snapshot_json(popup_fixture("A",false,caps+receipt)))
+  debug_assert(!a.popup.presented.untracked() && b.popup.presented.untracked(), "closing A leaves B open")
+  b.apply_snapshot(parse_snapshot_json(popup_fixture("B",false,caps+receipt)))
+  debug_assert(!b.popup.presented.untracked(), "B closes with its own receipt")
+  t.dispose()
+  let t2 = ui::Tester::tree(fn(root) { open(root,a,"A") },w=240.0,h=720.0,theme=lg::ui_theme)
+  let failed = ",\"popupClosed\":{\"generation\":21,\"popupId\":\"sidebar-2\",\"openerToken\":\"sidebar-2\",\"reason\":\"failed\"}"
+  a.apply_snapshot(parse_snapshot_json(popup_fixture("A",false,caps+failed)))
+  a.handle_invoke_reply(2L,false,"null")
+  debug_assert(a.context_menu_kind.untracked() == "folder" && !a.popup.presented.untracked(), "failure before open reply leaves fallback")
+  t2.dispose()
+  let t3 = ui::Tester::tree(fn(root) {
+    root.says(view::Live::Is(Some(view::said(view::Role::Region,label="Living sidebar")))) |> ignore
+    open(root,a,"A")
+  },w=240.0,h=720.0,theme=lg::ui_theme)
+  a.handle_invoke_reply(2L,true,"22")
+  a.apply_snapshot(parse_snapshot_json("{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"popupClosed\":{\"popupId\":\"sidebar-3\",\"openerToken\":\"sidebar-3\",\"reason\":\"escape\",\"generation\":22,\"restoreFocus\":true}}"))
+  t3.run_for(80.0)
+  debug_assert(t3.get(view::Role::Region,label="Living sidebar").focused, "removed opener restores the live sidebar")
+  t3.dispose()
+}
+
+test "Context menus (sidebar popup and web page) paint an opaque ground with no glass so transparent windows never turn #DADADA" {
+  with_zan_test_globals(fn() {
+    let anchor = PopupRect::{ x: 218, y: 130, w: 0, h: 0 }
+    let pop_w = 196 + 2 * POPUP_MENU_SHADOW
+    let bounds = PopupRect::{ x: 218 - POPUP_MENU_SHADOW, y: 130 - POPUP_MENU_SHADOW, w: pop_w, h: 320 }
+    for dark in [false, true] {
+      let want = sidebar_menu_ground_for(dark)
+      // 1. Sidebar popup context menus (tab & space)
+      for kind in ["tab", "space"] {
+        let target = if kind == "tab" { "1" } else { "w" }
+        let store = SidebarStore::new(611, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let raw = popup_open_json("item", "opener", kind, target, false, anchor, bounds)
+        let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":9,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+        let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":9,\"popup\":" + packet + "}"
+        store.apply_snapshot(parse_snapshot_json(popup_fixture("A", dark, "," + overlay)))
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=pop_w.to_double(), h=320.0, theme=lg::ui_theme)
+        t.run_for(200.0)
+        t.draw()
+        let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+        let mut cards = 0
+        for d in t.drawn() {
+          if d.radius == CTX_CARD_R && (d.x - cx).abs() < 0.5 && (d.y - cy).abs() < 0.5 && (d.w - cw).abs() < 0.5 && (d.h - ch).abs() < 0.5 {
+            cards += 1
+            debug_assert(
+              d.glass is None && d.ground == want && d.alpha == 1.0,
+              "\{kind} dark=\{dark}: context menu card must be opaque with no glass (ground=\{d.ground} alpha=\{d.alpha})",
+            )
+          }
+          debug_assert(!(d.glass is Some(_) && d.w > 100.0), "\{kind} dark=\{dark}: no glass surface in transparent popup")
+        }
+        debug_assert(cards == 1, "\{kind} dark=\{dark}: expected 1 opaque menu card, got \{cards}")
+        t.dispose()
+      }
+      // 2. Web page context menu
+      let state = signals::signal(PageMenuState::{ epoch: 1, level: 0, items: pm_test_items(), path: [], sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: Some(dark), pivot_x: 0.0, pivot_y: 0.0 })
+      let tp = ui::Tester::tree(fn(root) { build_page_menu_level(root, state, fn(_, _) { () }) }, w=240.0, h=200.0, theme=lg::ui_theme)
+      tp.run_for(200.0)
+      tp.draw()
+      let (px, py, pw, ph) = tp.get(view::Role::Menu, label="Page Context Menu").rect
+      let mut pcards = 0
+      for d in tp.drawn() {
+        if d.radius == 12.0 && (d.x - px).abs() < 0.5 && (d.y - py).abs() < 0.5 && (d.w - pw).abs() < 0.5 && (d.h - ph).abs() < 0.5 {
+          pcards += 1
+          debug_assert(
+            d.glass is None && d.ground == want && d.alpha == 1.0,
+            "page_menu dark=\{dark}: card must be opaque with no glass (ground=\{d.ground} alpha=\{d.alpha})",
+          )
+        }
+        debug_assert(!(d.glass is Some(_) && d.w > 100.0), "page_menu dark=\{dark}: no glass surface in transparent context menu")
+      }
+      debug_assert(pcards == 1, "page_menu dark=\{dark}: expected 1 opaque menu card, got \{pcards}")
+      tp.dispose()
+    }
+  })
+}
+
+test "Space context menu negotiates popupOpen across the sidebar edge and routes actions to its originating sidebar" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let caps = ",\"hostCaps\":{\"popupV1\":true}"
+    let spaces = "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"p\",\"name\":\"Personal\",\"profileId\":\"Default\"}]"
+    let snap = fn(extra : String) {
+      "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":false," +
+      spaces + ",\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+    }
+    let sb_calls : Array[(String, String)] = []
+    let sb_store = SidebarStore::new(621, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    sb_store.apply_snapshot(parse_snapshot_json(snap(caps)))
+    let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t_sb.run_for(120.0)
+    // Right-click near the right edge of the sidebar's empty tab list.
+    let (lx, ly, lw, lh) = t_sb.get(view::Role::Group, label="Tabs").rect
+    t_sb.right_click(lx + lw - 12.0, ly + lh - 40.0)
+    t_sb.run_for(100.0)
+    debug_assert(sb_calls.length() > 0 && sb_calls[sb_calls.length() - 1].0 == "popupGeometry", "space menu requests popupGeometry")
+    sb_store.track_invoke(1L, "popupGeometry")
+    sb_store.handle_invoke_reply(1L, true, area)
+    t_sb.run_for(100.0)
+    let (method, raw) = sb_calls[sb_calls.length() - 1]
+    debug_assert(method == "popupOpen", "space menu opens native popup: " + method)
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":621,\"generation\":14,\"workAreaLocalDip\":" + area + "}"
+    guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid space popup packet") }
+    debug_assert(menu.kind == "space" && menu.target == "w" && menu.origin_surface == 621, "space popup carries kind, target, and originSurface")
+    debug_assert(menu.bounds.x + menu.bounds.w > 240, "space popup crosses past the 240pt sidebar edge")
+
+    // Verify sidebar registration is live while t_sb is mounted, then dispose t_sb before creating t_ov
+    // (Tester::tree owns a single active tree at a time; in real Chromium both surfaces live concurrently).
+    debug_assert(sidebar_space_actions_by_wid.contains(621), "sidebar registers space popup actions")
+    t_sb.dispose()
+    debug_assert(!sidebar_space_actions_by_wid.contains(621), "sidebar detaching clears space popup actions")
+
+    // Mount the floating popup overlay with the originating sidebar registered and verify cross-surface routing.
+    let ov_calls : Array[(String, String)] = []
+    let ov_store = SidebarStore::new(622, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":14,\"popup\":" + packet + "}"
+    ov_store.apply_snapshot(parse_snapshot_json(snap("," + overlay)))
+    let t_ov = ui::Tester::tree(fn(root) {
+      sidebar_space_actions_by_wid[621] = SidebarSpaceActions::{
+        store: sb_store,
+        manage_spaces: fn() { sb_store.library_section.set("spaces"); zan_library_open(sb_store) },
+        change_icon: fn(sid : String) { zan_space_edit_open(sb_store, "sidebar", sid, SPACE_EDIT_ICON) },
+      }
+      root.owns(fn() { sidebar_space_actions_by_wid.remove(621) }) |> ignore
+      build_overlay_view(root, ov_store)
+    }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
+    t_ov.run_for(200.0)
+    t_ov.draw()
+    debug_assert(t_ov.contrast_faults().length() == 0, "space popup contrast faults == 0")
+
+    // New Folder in popup opens inline creator on the originating sidebar store, not the overlay store.
+    t_ov.click(view::Role::Button, label="New Folder")
+    debug_assert(sb_store.new_folder_open.untracked() && !ov_store.new_folder_open.untracked(), "New Folder routes to originating sidebar")
+    debug_assert(ov_calls.length() == 1 && ov_calls[0].0 == "popupClose", "New Folder closes popup")
+
+    // Manage Spaces… in popup opens Library on Spaces on the originating sidebar store.
+    ov_calls.clear()
+    t_ov.click(view::Role::Button, label="Manage Spaces…")
+    debug_assert(sb_store.library_open.untracked() && sb_store.library_section.untracked() == "spaces", "Manage Spaces routes to originating sidebar")
+    debug_assert(ov_calls.length() == 1 && ov_calls[0].0 == "popupClose", "Manage Spaces closes popup")
+
+    // Delete Space in popup closes popup and asks host for the delete dialog.
+    ov_calls.clear()
+    t_ov.click(view::Role::Button, label="Delete Space")
+    debug_assert(ov_calls.length() == 2 && ov_calls[0].0 == "popupClose" && ov_calls[1].0 == "openCommandOverlay", "Delete Space closes popup and opens dialog")
+
+    t_ov.dispose()
+  })
+}
+
+test "Create New, expanded Essentials and folder saved-link menus negotiate 196pt native popups in a 120pt sidebar, route RPCs via originating sidebar, and fall back cleanly" {
+  with_zan_test_globals(fn() {
+    // Tall work area (1440x1000) with a 120x600 sidebar in the upper half: space exists below the `+` button,
+    // proving `create` prefers upward placement above its button rather than dropping below it.
+    let area = "{\"x\":0,\"y\":0,\"w\":1440,\"h\":1000}"
+    let caps = ",\"hostCaps\":{\"popupV1\":true,\"privateWindowV1\":true}"
+    let snap = fn(dark : Bool, extra : String) {
+      "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":" +
+      (if dark { "true" } else { "false" }) + ",\"canOpenIncognito\":true," +
+      "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"p\",\"name\":\"Personal\",\"profileId\":\"Default\"}]," +
+      "\"favorites\":[{\"id\":\"fav1\",\"title\":\"Docs\",\"url\":\"https://docs.example.org\",\"tabId\":-1}]," +
+      "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\",\"collapsed\":false,\"items\":[{\"id\":\"ci1\",\"title\":\"Saved Guide\",\"url\":\"https://saved.example.org\"}]}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+    }
+    let pop_w = 196 + 2 * POPUP_MENU_SHADOW
+    let fitem_id = zan_folder_item_id("f", "ci1")
+
+    // Helper: open a real sidebar menu in a 120pt expanded sidebar, negotiate popupGeometry -> popupOpen,
+    // verify 196pt width past 120pt and upward placement for `create`, and return the real popupOpen packet.
+    let open_from_sidebar = fn(dark : Bool, kind : String, want_target : String, opener_label : String, gen : Int) -> (SidebarStore, Array[(String, String)], String, PopupMenuState) {
+      let sb_calls : Array[(String, String)] = []
+      let sb_store = SidebarStore::new(631, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+      sb_store.apply_snapshot(parse_snapshot_json(snap(dark, caps)))
+      let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=120.0, h=600.0, theme=lg::ui_theme)
+      t_sb.run_for(120.0)
+      sb_calls.clear()
+      let (bx, by, bw, bh) = (match t_sb.query(view::Role::Tab, label=opener_label) { Some(n) => n; None => t_sb.get(view::Role::Button, label=opener_label) }).rect
+      if kind == "create" {
+        t_sb.click(view::Role::Button, label=opener_label)
+      } else {
+        t_sb.right_click(bx + bw / 2.0, by + bh / 2.0)
+      }
+      t_sb.run_for(100.0)
+      let mut saw_geo = false
+      for c in sb_calls { if c.0 == "popupGeometry" { saw_geo = true } }
+      debug_assert(saw_geo, kind + " requests popupGeometry")
+      sb_store.track_invoke(1L, "popupGeometry")
+      sb_store.handle_invoke_reply(1L, true, area)
+      t_sb.run_for(100.0)
+      let mut open_raw = ""
+      for c in sb_calls { if c.0 == "popupOpen" { open_raw = c.1 } }
+      debug_assert(open_raw != "", kind + " emits popupOpen")
+      let packet = open_raw.slice(0, open_raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":631,\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid popupOpen packet for " + kind) }
+      debug_assert(menu.kind == kind && menu.target == want_target, kind + " preserves kind/target")
+      debug_assert(menu.bounds.w == pop_w && menu.bounds.x + menu.bounds.w > 120, kind + " renders at 196pt past 120pt sidebar: w=\{menu.bounds.w}")
+      if kind == "create" {
+        debug_assert(menu.bounds.y + menu.bounds.h - POPUP_MENU_SHADOW <= by.ceil().to_int(),
+          "create prefers upward placement above button even on 1000pt tall work area")
+      }
+      sb_store.track_invoke(2L, "popupOpen")
+      sb_store.handle_invoke_reply(2L, true, gen.to_string())
+      t_sb.run_for(100.0)
+      debug_assert(t_sb.query(view::Role::Region, label="Sidebar Context Menu") is None, kind + " hides local card once native popup accepted")
+      t_sb.dispose()
+      (sb_store, sb_calls, packet, menu)
+    }
+
+    // 1. End-to-end chained overlay tests: each action opens its own fresh menu from the real emitted popupOpen packet,
+    //    verifies overlay card geometry/contrast/shadow, routes business RPCs through originating `sb_store` (not `ov_store`),
+    //    emits `popupClose("action")` on `ov_store`, and replays `popupClosed` onto `sb_store`.
+    let mut gen = 30
+    for dark in [false, true] {
+      for action_case in [
+        ("create", "create", "Create New", "New Space", ""),
+        ("create", "create", "Create New", "New Folder", ""),
+        ("create", "create", "Create New", "New Tab", "createTab"),
+        ("create", "create", "Create New", "New Private Window", "executeCommand"),
+        ("favorite", "fav1", "Docs", "Split View", "splitFavorite"),
+        ("fitem", fitem_id, "Saved Guide", "Open Tab", "createTab"),
+      ] {
+        let (kind, want_target, opener_label, row_label, want_rpc) = action_case
+        let (sb_store, sb_calls, packet, menu) = open_from_sidebar(dark, kind, want_target, opener_label, gen)
+        let ov_calls : Array[(String, String)] = []
+        let ov_store = SidebarStore::new(632, fn(m, p) { ov_calls.push((m, p)) }, fn(_, _, _, _) { () })
+        let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":\{gen},\"popup\":" + packet + "}"
+        ov_store.apply_snapshot(parse_snapshot_json(snap(dark, caps + "," + overlay)))
+        let t_ov = ui::Tester::tree(fn(root) {
+          sidebar_space_actions_by_wid[631] = SidebarSpaceActions::{
+            store: sb_store,
+            manage_spaces: fn() { () },
+            change_icon: fn(_) { () },
+          }
+          root.owns(fn() { sidebar_space_actions_by_wid.remove(631) }) |> ignore
+          build_overlay_view(root, ov_store)
+        }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
+        t_ov.run_for(200.0)
+        t_ov.draw()
+        let (cx, cy, cw, ch) = t_ov.get(view::Role::Region, label="Sidebar Context Menu").rect
+        debug_assert(cx == POPUP_MENU_SHADOW_D && cy == POPUP_MENU_SHADOW_D && cw == 196.0 && ch > 0.0,
+          "\{kind} dark=\{dark}: popup card sits at (24,24) x 196pt (got \{cx},\{cy} \{cw}x\{ch})")
+        t_ov.assert_shadow_clip(sigma=2.5, include_viewport=true, label="\{kind}/\{row_label} dark=\{dark}")
+        lg::assert_no_nested_glass(t_ov, label="\{kind}/\{row_label} dark=\{dark}", allow_large_overlay=true)
+        debug_assert(t_ov.contrast_faults().length() == 0, "\{kind}/\{row_label} dark=\{dark}: contrast faults == 0")
+
+        sb_calls.clear()
+        ov_calls.clear()
+        t_ov.click(view::Role::Button, label=row_label)
+        debug_assert(ov_calls.length() == 1 && ov_calls[0].0 == "popupClose" && ov_calls[0].1.contains("\"reason\":\"action\""),
+          "\{kind}/\{row_label}: overlay only sends popupClose(action), got \{ov_calls.length()}")
+        if row_label == "New Space" {
+          debug_assert(zan_create_space_on(sb_store) && !zan_create_space_on(ov_store), "New Space opens on originating sidebar")
+        } else if row_label == "New Folder" {
+          debug_assert(sb_store.new_folder_open.untracked() && !ov_store.new_folder_open.untracked(), "New Folder opens on originating sidebar")
+        } else {
+          debug_assert(sb_calls.length() == 1 && sb_calls[0].0 == want_rpc,
+            "\{kind}/\{row_label}: business RPC \{want_rpc} sent via originating sidebar (got \{sb_calls.length()})")
+          if row_label == "New Private Window" {
+            debug_assert(sb_calls[0].1.contains("\"newIncognitoWindow\""), "New Private Window sends newIncognitoWindow")
+          }
+          // Simulate host rejecting the business RPC on the originating sidebar: notice surfaces on `sb_store`.
+          if row_label == "Split View" {
+            sb_store.track_invoke(99L, "splitFavorite")
+            sb_store.handle_invoke_reply(99L, false, "\"cannot_split\"")
+            debug_assert(sb_store.status_notice.untracked() != "", "host rejection reply surfaces status_notice on originating sidebar")
+          }
+        }
+        // Replay popupClosed receipt onto originating sidebar.
+        let closed = ",\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id +
+          "\",\"generation\":\{gen},\"reason\":\"action\",\"restoreFocus\":false}"
+        sb_store.apply_snapshot(parse_snapshot_json(snap(dark, caps + closed)))
+        debug_assert(!sb_store.popup.presented.untracked() && sb_store.context_menu_kind.untracked() == "",
+          "\{kind}/\{row_label}: popupClosed(action) clears originating sidebar popup state")
+        t_ov.dispose()
+        gen += 1
+      }
+    }
+
+    // 2. Escape close receipt restores visible focus to each opener in the 120pt sidebar,
+    //    and popupV1=false falls back to local sidebar rendering for all 3 menus.
+    let sb_calls : Array[(String, String)] = []
+    let sb_store = SidebarStore::new(633, fn(m, p) { if m.starts_with("popup") { sb_calls.push((m, p)) } }, fn(_, _, _, _) { () })
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, caps)))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=120.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    let mut seq = 1L
+    for spec in [("create", "Create New"), ("favorite", "Docs"), ("fitem", "Saved Guide")] {
+      let (kind, label) = spec
+      sb_calls.clear()
+      let (bx, by, bw, bh) = (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }) }).rect
+      if kind == "create" { t.click(view::Role::Button, label=label) } else { t.right_click(bx + bw / 2.0, by + bh / 2.0) }
+      t.run_for(100.0)
+      sb_store.track_invoke(seq, "popupGeometry")
+      sb_store.handle_invoke_reply(seq, true, area)
+      seq += 1L
+      t.run_for(100.0)
+      let open_raw = sb_calls[sb_calls.length() - 1].1
+      let packet = open_raw.slice(0, open_raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":633,\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid escape test packet for " + kind) }
+      sb_store.track_invoke(seq, "popupOpen")
+      sb_store.handle_invoke_reply(seq, true, gen.to_string())
+      seq += 1L
+      t.run_for(100.0)
+      let esc_close = ",\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id +
+        "\",\"generation\":\{gen},\"reason\":\"escape\",\"restoreFocus\":true}"
+      sb_store.apply_snapshot(parse_snapshot_json(snap(false, caps + esc_close)))
+      t.run_for(100.0)
+      guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+      debug_assert((match t.query(view::Role::Tab, label=label) { Some(n) => n; None => (match t.query(view::Role::Tab, label=label) { Some(n) => n; None => t.get(view::Role::Button, label=label) }) }).focused && tree.focused_now().1, kind + " Escape restores visible focus to " + label)
+      gen += 1
+    }
+    t.dispose()
+  })
+}
+
+test "Site Controls negotiates 220pt popupV1 in 80px and 164px sidebars, converts extension coords, routes RPCs, handles Escape/tab lifecycle, and falls back when popupV1=false" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let caps = ",\"hostCaps\":{\"popupV1\":true,\"siteInfoV2\":true}"
+    let pop_w = 220 + 2 * POPUP_MENU_SHADOW
+    let snap = fn(dark : Bool, tab_id : Int, url : String, extra : String) {
+      "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":\{tab_id},\"activeUrl\":\"" + url + "\"," +
+      "\"activeSecurityLevel\":\"secure\",\"darkMode\":" + (if dark { "true" } else { "false" }) + "," +
+      "\"activeSiteSecurity\":{\"state\":\"secure\",\"summary\":\"Connection is secure\",\"hasCertificate\":false}," +
+      "\"extensions\":[{\"id\":\"ext-0\",\"name\":\"Tool 0\",\"tooltip\":\"Launch 0\",\"pinned\":false,\"canPin\":true,\"enabled\":true,\"hasPopup\":true}]," +
+      "\"activeSitePermissions\":[{\"key\":\"camera\",\"state\":\"allow\",\"inUse\":false,\"isNonDefault\":true}]," +
+      "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+      "\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"" + url + "\",\"spaceId\":\"w\"}," +
+      "{\"id\":2,\"title\":\"Beta\",\"url\":\"https://other.example/\",\"spaceId\":\"w\"}]" + extra + "}"
+    }
+    let hover_and_click_site_controls = fn(t : ui::Tester) {
+      let (ax, ay, aw, ah) = t.get(view::Role::Region, label="Address Bar Host").rect
+      t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+      t.run_for(250.0)
+      t.click(view::Role::Button, label="Site Controls")
+      t.run_for(120.0)
+    }
+
+    let mut gen = 50
+    for width in [80.0, 164.0] {
+      for dark in [false, true] {
+        let log : Array[(String, String, String)] = []
+        let sb_store = SidebarStore::new(641, fn(m, p) { log.push(("sb", m, p)) }, fn(_, _, _, _) { () })
+        sb_store.apply_snapshot(parse_snapshot_json(snap(dark, 1, "https://example.org/", caps)))
+        let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=width, h=640.0, theme=lg::ui_theme)
+        t_sb.run_for(120.0)
+
+        log.clear()
+        hover_and_click_site_controls(t_sb)
+        debug_assert(sb_store.context_menu_kind.untracked() == "siteControls", "w=\{width}: siteControls opens via popupV1")
+        let mut saw_geo = false
+        let mut saw_data = false
+        for entry in log {
+          if entry.0 == "sb" && entry.1 == "popupGeometry" { saw_geo = true }
+          if entry.0 == "sb" && entry.1 == "getSiteDataSummary" { saw_data = true }
+        }
+        debug_assert(saw_geo, "w=\{width}: requests popupGeometry")
+        debug_assert(saw_data, "w=\{width}: site_data_follow asks getSiteDataSummary on originating sidebar")
+
+        // Feed site data summary so Clear Site Data confirmation can be tested in popup too.
+        sb_store.track_invoke(10L, "getSiteDataSummary")
+        sb_store.handle_invoke_reply(10L, true, "{\"ok\":true,\"origin\":\"https://example.org\",\"host\":\"example.org\",\"cookieCount\":3,\"hasSiteData\":true}")
+
+        sb_store.track_invoke(1L, "popupGeometry")
+        sb_store.handle_invoke_reply(1L, true, area)
+        t_sb.run_for(100.0)
+        let mut open_raw = ""
+        for entry in log { if entry.0 == "sb" && entry.1 == "popupOpen" { open_raw = entry.2 } }
+        debug_assert(open_raw != "", "w=\{width}: emits popupOpen")
+        let packet = open_raw.slice(0, open_raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":641,\"generation\":\{gen},\"workAreaLocalDip\":" + area + "}"
+        guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid siteControls popup packet") }
+        debug_assert(menu.kind == "siteControls" && menu.target == "siteControls" && menu.origin_surface == 641, "packet carries kind/target/origin")
+        debug_assert(menu.bounds.w == pop_w && menu.bounds.x + menu.bounds.w > width.to_int(),
+          "w=\{width}: popup width is full 220pt + shadow (got \{menu.bounds.w}) past narrow sidebar")
+
+        sb_store.track_invoke(2L, "popupOpen")
+        sb_store.handle_invoke_reply(2L, true, gen.to_string())
+        t_sb.run_for(100.0)
+        debug_assert(t_sb.query(view::Role::Dialog, label="Site Controls") is None, "local card hidden once popup accepted")
+        t_sb.dispose()
+
+        // Render the real popupOpen packet into an independent popup overlay surface.
+        let ov_store = SidebarStore::new(642, fn(m, p) { log.push(("ov", m, p)) }, fn(_, _, _, _) { () })
+        let overlay = "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":\{gen},\"popup\":" + packet + "}"
+        ov_store.apply_snapshot(parse_snapshot_json(snap(dark, 1, "https://example.org/", caps + "," + overlay)))
+        let t_ov = ui::Tester::tree(fn(root) {
+          sidebar_space_actions_by_wid[641] = SidebarSpaceActions::{
+            store: sb_store,
+            manage_spaces: fn() { () },
+            change_icon: fn(_) { () },
+          }
+          root.owns(fn() { sidebar_space_actions_by_wid.remove(641) }) |> ignore
+          build_overlay_view(root, ov_store)
+        }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
+        t_ov.run_for(200.0)
+        t_ov.draw()
+
+        let card = t_ov.get(view::Role::Dialog, label="Site Controls").rect
+        debug_assert(card.0 == POPUP_MENU_SHADOW_D && card.1 == POPUP_MENU_SHADOW_D && card.2 == 220.0,
+          "w=\{width} dark=\{dark}: popup card is full 220pt at (24,24), got (\{card.0},\{card.1}) \{card.2}x\{card.3}")
+        debug_assert(t_ov.query(view::Role::Button, label="Dismiss Site Controls") is Some(_) &&
+          t_ov.query(view::Role::Button, label="Dismiss Context Menu") is None,
+          "w=\{width} dark=\{dark}: siteControls scrim says Dismiss Site Controls")
+        log.clear()
+        t_ov.act(view::Role::Button, view::Action::Activate, label="Dismiss Site Controls")
+        debug_assert(log.length() == 1 && log[0].0 == "ov" && log[0].1 == "popupClose" && log[0].2.contains("\"reason\":\"outside\""),
+          "w=\{width} dark=\{dark}: AXPress on Dismiss Site Controls sends popupClose(outside)")
+        t_ov.assert_shadow_clip(sigma=2.5, include_viewport=true, label="siteControls_\{width}_\{dark}")
+        lg::assert_no_nested_glass(t_ov, label="siteControls_\{width}_\{dark}", allow_large_overlay=true)
+        debug_assert(t_ov.contrast_faults().length() == 0, "w=\{width} dark=\{dark}: contrast faults == 0")
+
+        // Click extension tile: popupClose("action") on ov_store FIRST, then triggerExtensionAction on sb_store with m.bounds offset!
+        let tile = t_ov.get(view::Role::Button, label="Tool 0").rect
+        log.clear()
+        t_ov.click(view::Role::Button, label="Tool 0")
+        let want_ext = json_obj_extension_trigger("ext-0", tile.0.to_int() + menu.bounds.x, tile.1.to_int() + menu.bounds.y, tile.2.to_int(), tile.3.to_int())
+        debug_assert(log.length() == 2 && log[0].0 == "ov" && log[0].1 == "popupClose" && log[0].2.contains("\"reason\":\"action\"") &&
+          log[1].0 == "sb" && log[1].1 == "triggerExtensionAction" && log[1].2 == want_ext,
+          "extension tile sends popupClose(action) on ov then translated triggerExtensionAction on sb")
+
+        // Manage Extensions routes executeCommand to sb_store and closes popup on ov_store.
+        log.clear()
+        t_ov.click(view::Role::Button, label="Manage Extensions")
+        debug_assert(log.length() == 2 && log[0].0 == "ov" && log[0].1 == "popupClose" &&
+          log[1].0 == "sb" && log[1].1 == "executeCommand" && log[1].2.contains("\"openExtensions\""),
+          "Manage Extensions closes popup and runs openExtensions on sb")
+
+        // Permission toggle routes to sb_store and keeps popup open (0 popupClose).
+        log.clear()
+        t_ov.click(view::Role::Button, label="Camera: Allow")
+        debug_assert(log.length() == 1 && log[0].0 == "sb" && log[0].1 == "setSitePermission",
+          "permission toggle routes to originating sidebar without closing popup")
+
+        // Opening Clear Site Data confirmation expands card -> popupUpdate; first Escape cancels confirm, second closes popup.
+        log.clear()
+        t_ov.click(view::Role::Button, label="Clear Site Data…")
+        t_ov.run_for(120.0)
+        debug_assert(t_ov.query(view::Role::Group, label="Clear Site Data") is Some(_), "Clear Site Data confirmation opens")
+        let mut saw_update = false
+        for entry in log {
+          if entry.0 == "ov" && entry.1 == "popupUpdate" && entry.2.contains("\"w\":\{pop_w}") { saw_update = true }
+        }
+        debug_assert(saw_update, "expanding confirmation emits popupUpdate with 220pt width")
+        log.clear()
+        t_ov.key(ui::key_escape)
+        t_ov.run_for(80.0)
+        debug_assert(t_ov.query(view::Role::Group, label="Clear Site Data") is None, "first Escape closes confirmation")
+        for entry in log { debug_assert(entry.1 != "popupClose", "first Escape keeps popup open: " + entry.1) }
+        log.clear()
+        t_ov.key(ui::key_escape)
+        debug_assert(log.length() == 1 && log[0].0 == "ov" && log[0].1 == "popupClose" && log[0].2.contains("\"reason\":\"escape\""),
+          "second Escape closes popup with reason=escape")
+
+        t_ov.dispose()
+        gen += 1
+      }
+    }
+
+    // Lifecycle on 164px sidebar: Escape focus restore, same-tab navigation keep-alive, tab switch close, toggle close, and popupV1=false fallback.
+    let sb_calls : Array[(String, String)] = []
+    let sb_store = SidebarStore::new(643, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, 1, "https://example.org/", caps)))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=164.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+
+    let open_presented = fn(seq_base : Int64, g : Int) -> PopupMenuState {
+      sb_calls.clear()
+      hover_and_click_site_controls(t)
+      sb_store.track_invoke(seq_base, "popupGeometry")
+      sb_store.handle_invoke_reply(seq_base, true, area)
+      t.run_for(100.0)
+      let mut raw = ""
+      for c in sb_calls { if c.0 == "popupOpen" { raw = c.1 } }
+      let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":643,\"generation\":\{g},\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(m) else { panic("lifecycle packet") }
+      sb_store.track_invoke(seq_base + 1L, "popupOpen")
+      sb_store.handle_invoke_reply(seq_base + 1L, true, g.to_string())
+      t.run_for(80.0)
+      m
+    }
+
+    // 1. Escape receipt restores visible focus to Site Controls button.
+    let m1 = open_presented(1L, 70)
+    let esc = ",\"popupClosed\":{\"popupId\":\"" + m1.id + "\",\"openerToken\":\"" + m1.id + "\",\"generation\":70,\"reason\":\"escape\",\"restoreFocus\":true}"
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, 1, "https://example.org/", caps + esc)))
+    t.run_for(100.0)
+    guard ui::view_tree() is Some(tree) else { panic("missing tree") }
+    debug_assert(t.get(view::Role::Button, label="Site Controls").focused && tree.focused_now().1, "Escape restores visible focus to Site Controls")
+
+    // 2. Same-tab navigation keeps popup open and refreshes site data; switching active tab closes popup.
+    let m2 = open_presented(10L, 71)
+    sb_calls.clear()
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, 1, "https://moved.example/", caps)))
+    t.run_for(80.0)
+    debug_assert(sb_store.context_menu_kind.untracked() == "siteControls" && sb_store.popup.presented.untracked(),
+      "same-tab navigation keeps siteControls popup open")
+    let mut refreshed = false
+    for c in sb_calls { if c.0 == "getSiteDataSummary" { refreshed = true } }
+    debug_assert(refreshed, "same-tab navigation refreshes site data summary")
+
+    sb_calls.clear()
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, 2, "https://other.example/", caps)))
+    t.run_for(80.0)
+    debug_assert(sb_store.context_menu_kind.untracked() == "" && !sb_store.popup.presented.untracked(),
+      "switching active tab closes siteControls popup")
+    let mut sent_close = false
+    for c in sb_calls { if c.0 == "popupClose" { sent_close = true } }
+    debug_assert(sent_close, "switching active tab sends popupClose")
+    // Host delivers popupClosed receipt for m2 before the next popup opens.
+    let closed2 = ",\"popupClosed\":{\"popupId\":\"" + m2.id + "\",\"openerToken\":\"" + m2.id + "\",\"generation\":71,\"reason\":\"outside\",\"restoreFocus\":false}"
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, 2, "https://other.example/", caps + closed2)))
+    t.run_for(40.0)
+
+    // 3. Re-clicking Site Controls while open toggles it closed via popupClose.
+    let m3 = open_presented(20L, 72)
+    sb_calls.clear()
+    hover_and_click_site_controls(t)
+    debug_assert(sb_store.context_menu_kind.untracked() == "", "re-clicking Site Controls closes it")
+    let mut toggle_close = false
+    for c in sb_calls { if c.0 == "popupClose" { toggle_close = true } }
+    debug_assert(toggle_close, "re-clicking Site Controls sends popupClose")
+    let closed3 = ",\"popupClosed\":{\"popupId\":\"" + m3.id + "\",\"openerToken\":\"" + m3.id + "\",\"generation\":72,\"reason\":\"outside\",\"restoreFocus\":false}"
+    sb_store.apply_snapshot(parse_snapshot_json(snap(false, 2, "https://other.example/", caps + closed3)))
+    t.run_for(40.0)
+    t.dispose()
+  })
+}
+
+test "Site Controls popupV1 R2: 240ms timeout fallback clamps narrow sidebar & arms dismiss, A->B->A late popupUpdate realigns, Boost sends single popupClose, clear/rail/toolbar close" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let caps = ",\"hostCaps\":{\"popupV1\":true,\"siteInfoV2\":true,\"sidebarTransientDismissV1\":true,\"collapsedIconRailV1\":true}"
+    let pop_w = 220 + 2 * POPUP_MENU_SHADOW
+    let snap = fn(extra : String) {
+      "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"activeUrl\":\"https://example.org/\"," +
+      "\"activeSecurityLevel\":\"secure\",\"darkMode\":false," +
+      "\"activeSiteSecurity\":{\"state\":\"secure\",\"summary\":\"Connection is secure\",\"hasCertificate\":false}," +
+      "\"extensions\":[{\"id\":\"ext-0\",\"name\":\"Tool 0\",\"tooltip\":\"Launch 0\",\"pinned\":false,\"canPin\":true,\"enabled\":true,\"hasPopup\":true}]," +
+      "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+      "\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.org/\",\"spaceId\":\"w\"}]" + extra + "}"
+    }
+    let click_sc = fn(t : ui::Tester) {
+      let (ax, ay, aw, ah) = t.get(view::Role::Region, label="Address Bar Host").rect
+      t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+      t.run_for(250.0)
+      t.click(view::Role::Button, label="Site Controls")
+    }
+
+    // 1. P1-1: 240ms timeout fallback in 80pt and 164pt sidebars shrinks card to site_panel_width and arms outside dismiss.
+    for width in [80.0, 164.0] {
+      let calls : Array[(String, String)] = []
+      let store = SidebarStore::new(651, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(snap(caps + ",\"sidebarDismissSeq\":1")))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width, h=640.0, theme=lg::ui_theme)
+      t.run_for(120.0)
+      calls.clear()
+      click_sc(t)
+      t.run_for(80.0)
+      let mut saw_geo = false
+      for c in calls { if c.0 == "popupGeometry" { saw_geo = true } }
+      debug_assert(saw_geo && store.popup_holds_menu(), "w=\{width}: popupGeometry emitted and held before 240ms")
+      // No reply past 240ms -> overdue fallback reveals local card clamped to sidebar width (not 220pt) and arms transient dismiss.
+      t.run_for(400.0)
+      debug_assert(store.popup.overdue.untracked() && !store.popup_holds_menu(), "w=\{width}: overdue after 240ms")
+      let card = t.get(view::Role::Dialog, label="Site Controls").rect
+      let want_w = width - 16.0
+      debug_assert((card.2 - want_w).abs() < 0.5 && card.0 >= 8.0 - 0.5 && card.0 + card.2 <= width - 8.0 + 0.5,
+        "w=\{width}: overdue fallback width=\{card.2} must fit \{want_w}, not overflow at 220pt")
+      let mut armed = false
+      for c in calls { if c.0 == "setSidebarTransientOpen" && c.1 == "{\"open\":true}" { armed = true } }
+      debug_assert(armed, "w=\{width}: overdue local fallback arms setSidebarTransientOpen(true)")
+      // Late popupGeometry arrives with NO outside click: must be ignored (no popupOpen) and local card stays open!
+      calls.clear()
+      store.track_invoke(1L, "popupGeometry")
+      store.handle_invoke_reply(1L, true, area)
+      t.run_for(80.0)
+      let mut late_open = false
+      for c in calls { if c.0 == "popupOpen" { late_open = true } }
+      debug_assert(!late_open && store.context_menu_kind.untracked() == "siteControls" && t.query(view::Role::Dialog, label="Site Controls") is Some(_),
+        "w=\{width}: late popupGeometry after 240ms timeout never sends popupOpen and keeps local card")
+      // Outside click dismisses the overdue fallback cleanly.
+      calls.clear()
+      store.apply_snapshot(parse_snapshot_json(snap(caps + ",\"sidebarDismissSeq\":2")))
+      t.run_for(120.0)
+      debug_assert(store.context_menu_kind.untracked() == "" && t.query(view::Role::Dialog, label="Site Controls") is None,
+        "w=\{width}: outside click dismisses overdue fallback")
+      t.dispose()
+    }
+
+    // 1b. P1-R3: popupOpen already in flight when 240ms timeout fires -> local card reveals, activation sidebarDismissSeq
+    //     does not kill local card, late popupOpen ok=true immediately sends popupClose("outside") while local card stays open!
+    let late_calls : Array[(String, String)] = []
+    let late_store = SidebarStore::new(655, fn(m, p) { late_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    late_store.apply_snapshot(parse_snapshot_json(snap(caps + ",\"sidebarDismissSeq\":1")))
+    let t_late = ui::Tester::tree(fn(root) { build_sidebar_view(root, late_store) }, w=164.0, h=640.0, theme=lg::ui_theme)
+    t_late.run_for(120.0)
+    late_calls.clear()
+    click_sc(t_late)
+    t_late.run_for(80.0)
+    let mut late_saw_geo = false
+    for c in late_calls { if c.0 == "popupGeometry" { late_saw_geo = true } }
+    debug_assert(late_saw_geo, "in-flight timeout: popupGeometry emitted")
+    late_store.track_invoke(1L, "popupGeometry")
+    late_store.handle_invoke_reply(1L, true, area)
+    t_late.run_for(60.0)
+    let mut late_saw_open = false
+    for c in late_calls { if c.0 == "popupOpen" { late_saw_open = true } }
+    debug_assert(late_saw_open, "in-flight timeout: popupOpen submitted before 240ms")
+    late_store.track_invoke(2L, "popupOpen")
+    // Cross 240ms timeout while popupOpen is still in flight -> local fallback reveals, closing_open stays true.
+    late_calls.clear()
+    t_late.run_for(360.0)
+    debug_assert(late_store.popup.overdue.untracked() && late_store.popup.closing_open.untracked() &&
+      late_store.context_menu_kind.untracked() == "siteControls" && t_late.query(view::Role::Dialog, label="Site Controls") is Some(_),
+      "in-flight timeout reveals local fallback with closing_open guard")
+    for c in late_calls { debug_assert(c.0 != "setSidebarTransientOpen", "transient dismiss waits while abandoned popupOpen is in flight") }
+    // Late native popup activates and pushes sidebarDismissSeq -> must NOT kill the visible local card!
+    late_store.apply_snapshot(parse_snapshot_json(snap(caps + ",\"sidebarDismissSeq\":2")))
+    t_late.run_for(60.0)
+    debug_assert(late_store.context_menu_kind.untracked() == "siteControls" && t_late.query(view::Role::Dialog, label="Site Controls") is Some(_),
+      "activation sidebarDismissSeq from late popup never kills visible local card")
+    // Late popupOpen reply ok=true arrives -> immediately sends popupClose("outside") for gen=88 and keeps local card!
+    late_calls.clear()
+    late_store.handle_invoke_reply(2L, true, "88")
+    t_late.run_for(60.0)
+    let mut closed_late = false
+    for c in late_calls { if c.0 == "popupClose" && c.1.contains("\"generation\":88") { closed_late = true } }
+    debug_assert(closed_late && late_store.context_menu_kind.untracked() == "siteControls" && t_late.query(view::Role::Dialog, label="Site Controls") is Some(_),
+      "late popupOpen ok=true closes stale native popup and keeps local card open")
+    // Host acknowledges popupClose -> closing_open clears, setSidebarTransientOpen(true) arms, next outside click dismisses local card.
+    late_store.track_invoke(3L, "popupClose")
+    late_store.handle_invoke_reply(3L, true, "true")
+    t_late.run_for(60.0)
+    let mut armed_after = false
+    for c in late_calls { if c.0 == "setSidebarTransientOpen" && c.1 == "{\"open\":true}" { armed_after = true } }
+    debug_assert(!late_store.popup.closing_open.untracked() && armed_after && late_store.context_menu_kind.untracked() == "siteControls",
+      "clearing abandoned close arms transient dismiss while keeping local card")
+    late_store.apply_snapshot(parse_snapshot_json(snap(caps + ",\"sidebarDismissSeq\":3")))
+    t_late.run_for(120.0)
+    debug_assert(late_store.context_menu_kind.untracked() == "", "subsequent outside click dismisses local card")
+    t_late.dispose()
+
+    // 2. P1-2 + P2-3 + P2-4: A->B->A out-of-order popupUpdate realigns, Clear Site Data executes, Boost emits single popupClose.
+    let log : Array[(String, String, String)] = []
+    let sb_store = SidebarStore::new(652, fn(m, p) { log.push(("sb", m, p)) }, fn(_, _, _, _) { () })
+    sb_store.apply_snapshot(parse_snapshot_json(snap(caps)))
+    let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=164.0, h=640.0, theme=lg::ui_theme)
+    t_sb.run_for(120.0)
+    log.clear()
+    click_sc(t_sb)
+    t_sb.run_for(100.0)
+    let mut got_geo = false
+    for e in log { if e.0 == "sb" && e.1 == "popupGeometry" { got_geo = true } }
+    debug_assert(got_geo, "R2: popupGeometry emitted")
+    sb_store.track_invoke(10L, "getSiteDataSummary")
+    sb_store.handle_invoke_reply(10L, true, "{\"ok\":true,\"origin\":\"https://example.org\",\"host\":\"example.org\",\"cookieCount\":4,\"hasSiteData\":true}")
+    sb_store.track_invoke(1L, "popupGeometry")
+    sb_store.handle_invoke_reply(1L, true, area)
+    t_sb.run_for(100.0)
+    let mut open_raw = ""
+    for e in log { if e.0 == "sb" && e.1 == "popupOpen" { open_raw = e.2 } }
+    debug_assert(open_raw != "", "R2: popupOpen emitted")
+    let packet = open_raw.slice(0, open_raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":652,\"generation\":80,\"workAreaLocalDip\":" + area + "}"
+    guard sj_popup_menu(SnapJson::new(packet)) is Some(menu0) else { panic("R2 packet") }
+    sb_store.track_invoke(2L, "popupOpen")
+    sb_store.handle_invoke_reply(2L, true, "80")
+    t_sb.run_for(80.0)
+    t_sb.dispose()
+
+    let ov_store = SidebarStore::new(653, fn(m, p) { log.push(("ov", m, p)) }, fn(_, _, _, _) { () })
+    let make_ov = fn(bounds : PopupRect) {
+      let raw = popup_open_json(menu0.id, menu0.id, "siteControls", "siteControls", false, menu0.anchor, bounds)
+      let pkt = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":652,\"generation\":80,\"workAreaLocalDip\":" + area + "}"
+      snap(caps + ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":80,\"popup\":" + pkt + "}")
+    }
+    ov_store.apply_snapshot(parse_snapshot_json(make_ov(menu0.bounds)))
+    let t_ov = ui::Tester::tree(fn(root) {
+      sidebar_space_actions_by_wid[652] = SidebarSpaceActions::{
+        store: sb_store, manage_spaces: fn() { () }, change_icon: fn(_) { () },
+      }
+      root.owns(fn() { sidebar_space_actions_by_wid.remove(652) }) |> ignore
+      build_overlay_view(root, ov_store)
+    }, w=menu0.bounds.w.to_double(), h=menu0.bounds.h.to_double(), theme=lg::ui_theme)
+    t_ov.run_for(150.0)
+
+    // Expand to height A (Clear Site Data confirmation open) and feed host bounds A.
+    log.clear()
+    t_ov.click(view::Role::Button, label="Clear Site Data…")
+    t_ov.run_for(120.0)
+    let mut bounds_a = PopupRect::empty()
+    for e in log {
+      if e.0 == "ov" && e.1 == "popupUpdate" {
+        if json::parse(e.2) is Ok(v) && json::obj_get(v, "boundsLocalDip") is Some(b) {
+          if sj_popup_rect(SnapJson::new(json::to_string(b))) is r && r.h > 0 { bounds_a = r }
+        }
+      }
+    }
+    debug_assert(bounds_a.h > menu0.bounds.h && bounds_a.w == pop_w, "A: expanded bounds_a.h=\{bounds_a.h} > initial \{menu0.bounds.h}")
+    t_ov.resize(bounds_a.w.to_double(), bounds_a.h.to_double())
+    ov_store.apply_snapshot(parse_snapshot_json(make_ov(bounds_a)))
+    t_ov.run_for(80.0)
+
+    // Collapse to height B via Escape -> emits popupUpdate(B), do NOT apply B yet!
+    log.clear()
+    t_ov.key(ui::key_escape)
+    t_ov.run_for(100.0)
+    let mut bounds_b = PopupRect::empty()
+    for e in log {
+      if e.0 == "ov" && e.1 == "popupUpdate" {
+        if json::parse(e.2) is Ok(v) && json::obj_get(v, "boundsLocalDip") is Some(b) {
+          if sj_popup_rect(SnapJson::new(json::to_string(b))) is r && r.h > 0 { bounds_b = r }
+        }
+      }
+    }
+    debug_assert(bounds_b.h > 0 && bounds_b.h < bounds_a.h, "B: collapsed bounds_b.h=\{bounds_b.h} < bounds_a.h=\{bounds_a.h}")
+
+    // Before host delivers B, re-expand back to A (m.bounds is still A, so sent_bounds clears without emitting yet).
+    log.clear()
+    t_ov.click(view::Role::Button, label="Clear Site Data…")
+    t_ov.run_for(100.0)
+    // Now late host reply B arrives -> UI must immediately re-emit popupUpdate(A)!
+    log.clear()
+    ov_store.apply_snapshot(parse_snapshot_json(make_ov(bounds_b)))
+    t_ov.run_for(80.0)
+    let mut realigned_h = 0
+    for e in log {
+      if e.0 == "ov" && e.1 == "popupUpdate" {
+        if json::parse(e.2) is Ok(v) && json::obj_get(v, "boundsLocalDip") is Some(b) {
+          realigned_h = sj_popup_rect(SnapJson::new(json::to_string(b))).h
+        }
+      }
+    }
+    debug_assert(realigned_h == bounds_a.h, "A->B->A late B reply must re-emit popupUpdate(A): got \{realigned_h}, want \{bounds_a.h}")
+    // Feed final A back and assert quiescence (0 further popupUpdates).
+    log.clear()
+    ov_store.apply_snapshot(parse_snapshot_json(make_ov(bounds_a)))
+    t_ov.run_for(80.0)
+    for e in log { debug_assert(e.1 != "popupUpdate", "realigned A must be quiescent, got extra popupUpdate") }
+
+    // Execute Clear Site Data -> clearSiteData on sb_store, reply ok -> refreshes getSiteDataSummary on sb_store.
+    log.clear()
+    t_ov.click(view::Role::Button, label="Clear Site Data for example.org")
+    t_ov.run_for(80.0)
+    let mut saw_clear = false
+    for e in log { if e.0 == "sb" && e.1 == "clearSiteData" { saw_clear = true } }
+    debug_assert(saw_clear, "Clear executes clearSiteData on originating sidebar")
+    sb_store.track_invoke(11L, "clearSiteData")
+    log.clear()
+    sb_store.handle_invoke_reply(11L, true, "{\"ok\":true}")
+    let mut saw_refetch = false
+    for e in log { if e.0 == "sb" && e.1 == "getSiteDataSummary" { saw_refetch = true } }
+    debug_assert(saw_refetch, "clearSiteData ok re-fetches getSiteDataSummary on originating sidebar")
+
+    // P2-3: Boost This Site emits ONLY ONE popupClose("action") on ov_store and ZERO duplicate popupClose on sb_store.
+    log.clear()
+    t_ov.click(view::Role::Button, label="Boost This Site")
+    let mut ov_closes = 0
+    let mut sb_closes = 0
+    let mut sb_boost_overlay = false
+    for e in log {
+      if e.1 == "popupClose" {
+        if e.0 == "ov" { ov_closes += 1 } else { sb_closes += 1 }
+      }
+      if e.0 == "sb" && e.1 == "openCommandOverlay" { sb_boost_overlay = true }
+    }
+    debug_assert(ov_closes == 1 && sb_closes == 0 && sb_boost_overlay,
+      "Boost from Site Controls popup emits 1 popupClose on ov (got \{ov_closes}), 0 on sb (got \{sb_closes}), opens boost overlay on sb")
+    t_ov.dispose()
+
+    // 3. P2-4: Switching top_toolbar_visible or collapsed icon rail closes open siteControls popup.
+    let sb_calls : Array[(String, String)] = []
+    let sb2 = SidebarStore::new(654, fn(m, p) { sb_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    sb2.apply_snapshot(parse_snapshot_json(snap(caps)))
+    let t2 = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb2) }, w=164.0, h=640.0, theme=lg::ui_theme)
+    t2.run_for(120.0)
+    let open_sb2 = fn(seq_base : Int64, g : Int) -> PopupMenuState {
+      sb_calls.clear()
+      click_sc(t2)
+      t2.run_for(100.0)
+      let mut saw_g = false
+      for c in sb_calls { if c.0 == "popupGeometry" { saw_g = true } }
+      debug_assert(saw_g, "sb2 emitted popupGeometry")
+      sb2.track_invoke(seq_base, "popupGeometry")
+      sb2.handle_invoke_reply(seq_base, true, area)
+      t2.run_for(100.0)
+      let mut raw = ""
+      for c in sb_calls { if c.0 == "popupOpen" { raw = c.1 } }
+      debug_assert(raw != "", "sb2 emitted popupOpen")
+      let pkt = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"originSurface\":654,\"generation\":\{g},\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(pkt)) is Some(m) else { panic("sb2 packet") }
+      sb2.track_invoke(seq_base + 1L, "popupOpen")
+      sb2.handle_invoke_reply(seq_base + 1L, true, g.to_string())
+      t2.run_for(80.0)
+      debug_assert(sb2.context_menu_kind.untracked() == "siteControls" && sb2.popup.presented.untracked(), "sb2 presented")
+      m
+    }
+    let ms1 = open_sb2(1L, 81)
+    sb_calls.clear()
+    sb2.apply_snapshot(parse_snapshot_json(snap(caps + ",\"topToolbarVisible\":true")))
+    t2.run_for(80.0)
+    let mut tb_close = false
+    for c in sb_calls { if c.0 == "popupClose" { tb_close = true } }
+    debug_assert(sb2.context_menu_kind.untracked() == "" && tb_close, "top_toolbar_visible toggle closes siteControls popup")
+    let ms1_closed = ",\"popupClosed\":{\"popupId\":\"" + ms1.id + "\",\"openerToken\":\"" + ms1.id + "\",\"generation\":81,\"reason\":\"outside\",\"restoreFocus\":false}"
+    sb2.apply_snapshot(parse_snapshot_json(snap(caps + ",\"topToolbarVisible\":false" + ms1_closed)))
+    t2.run_for(80.0)
+    let _ = open_sb2(10L, 82)
+    sb_calls.clear()
+    sb2.sidebar_rail_active.set(true)
+    t2.run_for(80.0)
+    let mut rail_close = false
+    for c in sb_calls { if c.0 == "popupClose" { rail_close = true } }
+    debug_assert(sb2.context_menu_kind.untracked() == "" && rail_close, "switching to collapsed icon rail closes siteControls popup")
+    t2.dispose()
+
+    // 4. R4 regression: switching Profile while an abandoned siteControls popupOpen is in `closing` clears `closing_open`,
+    //    ignores the stale popupOpen reply, and keeps setSidebarTransientOpen / sidebarDismissSeq working for the next Profile's fallback menu.
+    let p_calls : Array[(String, String)] = []
+    let p_store = SidebarStore::new(656, fn(m, p) { p_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let p_snap = fn(prof : String, seq : Int) {
+      "{\"windowId\":\"A\",\"activeProfileId\":\"" + prof + "\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"activeUrl\":\"https://example.org/\"," +
+      "\"activeSecurityLevel\":\"secure\",\"darkMode\":false,\"sidebarDismissSeq\":\{seq}," +
+      "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"" + prof + "\"}]," +
+      "\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.org/\",\"spaceId\":\"w\"}]" + caps + "}"
+    }
+    p_store.apply_snapshot(parse_snapshot_json(p_snap("Default", 1)))
+    let tp = ui::Tester::tree(fn(root) { build_sidebar_view(root, p_store) }, w=164.0, h=640.0, theme=lg::ui_theme)
+    tp.run_for(120.0)
+    p_calls.clear()
+    click_sc(tp)
+    tp.run_for(80.0)
+    p_store.track_invoke(1L, "popupGeometry")
+    p_store.handle_invoke_reply(1L, true, area)
+    tp.run_for(60.0)
+    p_store.track_invoke(2L, "popupOpen")
+    // Cross 240ms timeout while popupOpen is in flight -> enters closing with closing_open == true.
+    tp.run_for(360.0)
+    debug_assert(p_store.popup.closing.v is Some(_) && p_store.popup.closing_open.untracked(),
+      "R4: abandoned siteControls popupOpen enters closing with closing_open=true")
+    // Switch Profile -> must clear both closing.v and closing_open!
+    p_calls.clear()
+    p_store.apply_snapshot(parse_snapshot_json(p_snap("WorkProfile", 1)))
+    tp.run_for(80.0)
+    debug_assert(p_store.popup.closing.v is None && !p_store.popup.closing_open.untracked(),
+      "R4: switching Profile clears closing.v and closing_open")
+    // Late reply for old Profile's popupOpen is ignored cleanly (no popupClose, no crash).
+    p_calls.clear()
+    p_store.handle_invoke_reply(2L, true, "91")
+    tp.run_for(60.0)
+    for c in p_calls { debug_assert(c.0 != "popupClose", "R4: stale popupOpen reply after Profile switch is ignored") }
+    // Open a tab context menu in the new Profile and reject popupGeometry -> local fallback arms setSidebarTransientOpen(true) and dismisses on sidebarDismissSeq!
+    p_calls.clear()
+    let (tx, ty, tw, th) = tp.get(view::Role::Tab, label="Alpha").rect
+    tp.right_click(tx + tw / 2.0, ty + th / 2.0)
+    tp.run_for(80.0)
+    let mut tab_geo = false
+    for c in p_calls { if c.0 == "popupGeometry" { tab_geo = true } }
+    debug_assert(tab_geo, "R4: new Profile tab menu requests popupGeometry")
+    p_store.track_invoke(3L, "popupGeometry")
+    p_store.handle_invoke_reply(3L, false, "false")
+    tp.run_for(80.0)
+    let mut rearmed = false
+    for c in p_calls { if c.0 == "setSidebarTransientOpen" && c.1 == "{\"open\":true}" { rearmed = true } }
+    debug_assert(rearmed && p_store.context_menu_kind.untracked() == "tab",
+      "R4: new Profile fallback menu arms setSidebarTransientOpen(true)")
+    p_store.apply_snapshot(parse_snapshot_json(p_snap("WorkProfile", 2)))
+    tp.run_for(100.0)
+    debug_assert(p_store.context_menu_kind.untracked() == "", "R4: incrementing sidebarDismissSeq dismisses new Profile local fallback menu")
+    tp.dispose()
+  })
+}

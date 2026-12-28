@@ -1,0 +1,662 @@
+test "space icons: Arc's spacing, 23..34pt full icons, 12..22pt compact dot-icon mode, 12pt scroll floor" {
+  debug_assert(space_icons_pitch(1, 160.0) == SPACE_ICON_PITCH_MAX && !space_icons_compact(1, 160.0), "one Space: 34pt full")
+  debug_assert(space_icons_pitch(3, 160.0) == SPACE_ICON_PITCH_MAX && !space_icons_compact(3, 160.0), "three Spaces in 160pt: 34pt full")
+  debug_assert(space_icons_pitch(5, 160.0) == 32.0 && !space_icons_compact(5, 160.0), "five in 160pt: 32pt full")
+  debug_assert(space_icons_pitch(6, 160.0) == 26.0 && !space_icons_compact(6, 160.0), "six in 160pt: 26pt full")
+  debug_assert(space_icons_pitch(7, 160.0) == 22.0 && space_icons_compact(7, 160.0), "seven in 160pt: 22pt compact")
+  debug_assert(space_icons_pitch(8, 160.0) == 20.0 && space_icons_compact(8, 160.0), "eight in 160pt: 20pt compact")
+  debug_assert(space_icons_pitch(8, 124.0) == 15.0 && space_icons_compact(8, 124.0), "eight in 124pt: 15pt compact")
+  debug_assert(space_icons_pitch(15, 124.0) == SPACE_ICON_COMPACT_PITCH_MIN && space_icons_compact(15, 124.0), "fifteen in 124pt: 12pt scroll floor")
+  debug_assert(space_icons_pitch(8, 192.0) == 24.0 && !space_icons_compact(8, 192.0), "eight in 192pt: 24pt full")
+  for n in 1..<40 {
+    for r in [32.0, 80.0, 124.0, 160.0, 240.0, 400.0] {
+      let p = space_icons_pitch(n, r)
+      let c = space_icons_compact(n, r)
+      debug_assert(p >= SPACE_ICON_COMPACT_PITCH_MIN && p <= SPACE_ICON_PITCH_MAX, "\{n} in \{r}: \{p}")
+      if !c {
+        debug_assert(p >= SPACE_ICON_PITCH_MIN && p * n.to_double() <= r, "\{n} in \{r}: full icons fit (\{p})")
+      } else if n.to_double() * SPACE_ICON_COMPACT_PITCH_MIN <= r {
+        debug_assert(p < SPACE_ICON_PITCH_MIN && p * n.to_double() <= r, "\{n} in \{r}: compact fits without scroll (\{p})")
+      } else {
+        debug_assert(p == SPACE_ICON_COMPACT_PITCH_MIN, "\{n} in \{r}: clamped to 12pt scroll floor (\{p})")
+      }
+    }
+  }
+  debug_assert(space_icons_rail_height(0) == 0.0 && !space_icons_rail_compact(0), "rail: 0 Spaces")
+  debug_assert(space_icons_rail_height(3) == 3.0 * SPACE_ICON_RAIL_PITCH && !space_icons_rail_compact(3) && space_icons_rail_pitch(3) == SPACE_ICON_RAIL_PITCH, "rail: 3 Spaces full")
+  debug_assert(space_icons_rail_height(5) == 5.0 * SPACE_ICON_RAIL_PITCH && !space_icons_rail_compact(5) && space_icons_rail_pitch(5) == SPACE_ICON_RAIL_PITCH, "rail: 5 Spaces full")
+  debug_assert(space_icons_rail_height(8) == 5.0 * SPACE_ICON_RAIL_PITCH && space_icons_rail_compact(8) && space_icons_rail_pitch(8) == 17.0, "rail: 8 Spaces compact 17pt")
+  debug_assert(space_icons_rail_height(15) == 5.0 * SPACE_ICON_RAIL_PITCH && space_icons_rail_compact(15) && space_icons_rail_pitch(15) == SPACE_ICON_COMPACT_PITCH_MIN, "rail: 15 Spaces 12pt scroll floor")
+  // Hover slot along a 156pt strip with 8 compact slots spanning 124pt (centered, margin 16pt, step 15.5pt)
+  debug_assert(space_icons_hover_slot(0.0, 8, 124.0, 156.0, 0.0, scrolls=false) == 0, "left margin clamps to slot 0")
+  debug_assert(space_icons_hover_slot(16.0 + 4.0 * 15.5 + 7.0, 8, 124.0, 156.0, 0.0, scrolls=false) == 4, "slot 4")
+  debug_assert(space_icons_hover_slot(155.0, 8, 124.0, 156.0, 0.0, scrolls=false) == 7, "right margin clamps to slot 7")
+  // Scrolled 15 slots (min span 184pt, step ~12.27pt, scroll=24pt)
+  debug_assert(space_icons_hover_slot(6.0, 15, 124.0, 156.0, 24.0, scrolls=true) == 2, "scrolled offset maps to slot 2")
+}
+
+test "space icons: Arc elastic-width compact layout gap, center distances, and scroll floor" {
+  // 8 Spaces in 124pt: W_icon=16, W_dot=4.5 -> gap = (124 - 16 - 7*4.5) / 7 = 76.5/7 = 10.92857pt
+  debug_assert(!space_icons_compact_scrolls(8, 124.0), "8 Spaces in 124pt fit without scrolling")
+  let g8 = space_icons_compact_gap(8, 124.0)
+  debug_assert((g8 - 76.5 / 7.0).abs() < 0.001, "8 Spaces gap=(room-W_icon-(n-1)*W_dot)/(n-1) (got \{g8})")
+  let dd = SPACE_ICON_COMPACT_DOT + g8
+  let di = (SPACE_ICON_COMPACT_DOT + SPACE_ICON_COMPACT_ICON) / 2.0 + g8
+  debug_assert((di - dd - (SPACE_ICON_COMPACT_ICON - SPACE_ICON_COMPACT_DOT) / 2.0).abs() < 0.001, "icon-dot center dist = dot-dot + (W_icon - W_dot)/2")
+  // 15 Spaces in 124pt: min span = 16 + 14*12 = 184 > 124 -> scrolls with gap floored at 7.5pt
+  debug_assert(space_icons_compact_scrolls(15, 124.0), "15 Spaces in 124pt scroll")
+  debug_assert(space_icons_compact_gap(15, 124.0) == SPACE_ICON_COMPACT_GAP_MIN, "15 Spaces gap floored at 7.5pt")
+  debug_assert(!space_icons_rail_compact_scrolls(8) && space_icons_rail_compact_scrolls(15), "rail: 8 compact fits, 15 scrolls")
+}
+
+test "space icons: scroll target brings active icon into view with edge-fade margin and stays put when visible" {
+  // 15 Spaces at 12pt in 156pt viewport: total 180pt, max scroll 24pt
+  debug_assert(space_icons_scroll_target(0, 15, 12.0, 156.0, 0.0) == 0.0, "first at start stays 0")
+  debug_assert(space_icons_scroll_target(14, 15, 12.0, 156.0, 0.0) == 24.0, "last scrolls to max")
+  debug_assert(space_icons_scroll_target(0, 15, 12.0, 156.0, 24.0) == 0.0, "first scrolls back to 0")
+  // 30 Spaces at 12pt in 156pt viewport: total 360pt, max scroll 204pt
+  let mid = space_icons_scroll_target(15, 30, 12.0, 156.0, 0.0)
+  debug_assert(mid == 48.0, "Space 15 scrolled into view with 12pt margin (got \{mid})")
+  let back = space_icons_scroll_target(3, 30, 12.0, 156.0, 204.0)
+  debug_assert(back == 24.0, "Space 3 scrolled back into view with 12pt margin (got \{back})")
+  // Fits without scrolling: always 0
+  debug_assert(space_icons_scroll_target(7, 8, 15.0, 156.0, 0.0) == 0.0, "8 compact Spaces: 0 scroll")
+}
+
+test "space icons: the active Space's ink is its color reading at 3:1 on the frame, Paper's the frame's ink" {
+  let paper = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)
+  for dark in [false, true] {
+    let ground = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
+    let on_paper = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [paper] }, dark)
+    debug_assert(on_paper == ((shell_frame_ink(dark) & 0xFFFFFF00L) | 0xFFL), "Paper: the frame's ink (dark \{dark})")
+    for c in [0xD11149FFL, 0xFFE066FFL, 0x6CC4FFFFL, 0x1A1A6EFFL, 0x7BD389FFL, 0xFFFFFFFFL, 0x000000FFL] {
+      let pt = proto::SpaceThemePoint::{ ..paper, rgba: c }
+      let ink = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [pt] }, dark)
+      debug_assert((ink & 0xFFL) == 0xFFL && ui::contrast_ratio(ink, ground) >= 3.0, "\{c} (dark \{dark}): 3:1 at least (\{ui::contrast_ratio(ink, ground)})")
+    }
+    // (a deep color keeps its hue: a red still red, lifted toward white in dark as far as it must stand off the others)
+    let red = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: 0xD11149FFL }] }, dark)
+    let (r, g, b) = ((red >> 24) & 0xFFL, (red >> 16) & 0xFFL, (red >> 8) & 0xFFL)
+    debug_assert(r >= g + 0x30L && r >= b + 0x30L && r >= 0x90L, "a deep red still red (\{red}, dark \{dark})")
+  }
+}
+
+test "space icons: the active Space's icon stands off one not active on the frame, its own tint of it included, by its lightness and never its hue alone" {
+  let paper = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)
+  // (Paper, the colors round the hue circle, a deep one, white and black, and grays from deep to pale)
+  let colors = [0xD11149FFL, 0xFFE066FFL, 0x6CC4FFFFL, 0x1A1A6EFFL, 0x7BD389FFL, 0x2E9E5BFFL, 0x8E44ADFFL, 0x1A8FE3FFL, 0xFFFFFFFFL,
+    0x000000FFL, 0x3A3A3CFFL, 0x5A5A5EFFL, 0x808080FFL, 0x8A8A8EFFL, 0xB0B0B4FFL, paper.rgba]
+  for dark in [false, true] {
+    let gray = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
+    let rest = space_icon_rest_ink(dark, 0.0)
+    // (in dark Arc's 3:1; in light as drawn since #864, a fifth of the frame's ink beside the 3.3:1 color, which is less: 2.2:1 for a white theme)
+    let least = if dark { SPACE_ICON_ACTIVE_APART } else { 2.15 }
+    debug_assert(SPACE_ICON_ACTIVE_APART >= 3.0, "Arc's 3:1 at least")
+    for c in colors {
+      let theme = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: c }] }
+      let ink = space_icon_active_ink(theme, dark)
+      for ground in [gray, shell_mix(gray, c, if dark { 0.30 } else { 0.25 })] {
+        let apart = ui::contrast_ratio(ink, lg::over(ground, rest))
+        debug_assert(apart >= least, "\{c} on \{ground} (dark \{dark}): the active icon stands \{least}:1 off the others (\{apart})")
+      }
+    }
+  }
+  // (compact mode's revealed icon is no rest ink's neighbour: its ink is the theme's at 3:1 alone, as it was)
+  for c in [0xD11149FFL, 0x8A8A8EFFL, 0x1A8FE3FFL] {
+    let theme = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: c }] }
+    let compact = space_icon_active_ink(theme, true, beside_rest=false)
+    let full = space_icon_active_ink(theme, true)
+    debug_assert(ui::contrast_ratio(compact, 0x2C2C2EFFL) >= 3.0 && ui::contrast_ratio(compact, 0x2C2C2EFFL) < ui::contrast_ratio(full, 0x2C2C2EFFL), "\{c}: compact keeps the 3:1 ink (\{compact} vs \{full})")
+  }
+}
+
+test "space icons: an icon not active weighs what a faded emoji does: a share of the frame's ink, a fifth in light, a quarter in dark, the secondary under the pointer" {
+  // (a share of the frame's own ink, so it takes the frame's tint; a quiet gray on it, still seen)
+  for dark in [false, true] {
+    let rest = space_icon_rest_ink(dark, 0.0)
+    let share = if dark { SPACE_ICON_REST_INK_DARK } else { SPACE_ICON_REST_INK }
+    debug_assert((rest & 0xFFFFFF00L) == (shell_frame_ink(dark) & 0xFFFFFF00L), "the frame's ink (dark \{dark}: \{rest})")
+    debug_assert(((rest & 0xFFL).to_double() / 255.0 - share).abs() < 0.005, "its share of it (dark \{dark}: \{rest & 0xFFL})")
+    let grounds = if dark { [0x2C2C2EFFL, 0x1E1E20FFL, 0x3A3A3CFFL] } else { [0xF4F4F4FFL, 0xE1E3E5FFL, 0xDBE5ECFFL] }
+    for ground in grounds {
+      let seen = ui::contrast_ratio(lg::over(ground, rest), ground)
+      debug_assert(seen >= 1.4 && seen < 2.1, "on \{ground} (dark \{dark}): quiet, and seen (\{seen})")
+    }
+  }
+  // (a faded emoji fainter in dark, where in grays it is bright: as heavy as the glyphs beside it, Mock host measured)
+  debug_assert(space_icon_emoji_rest(false) == SPACE_ICON_EMOJI_REST && space_icon_emoji_rest(true) == SPACE_ICON_EMOJI_REST_DARK, "the emoji's share")
+  debug_assert(SPACE_ICON_EMOJI_REST_DARK < SPACE_ICON_EMOJI_REST, "an emoji in grays fainter in dark")
+  for dark in [false, true] {
+    let ground = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
+    let rest = space_icon_rest_ink(dark, 0.0)
+    let over = space_icon_rest_ink(dark, 1.0)
+    debug_assert(over == shell_frame_ink_secondary(dark), "under the pointer the frame's secondary (dark \{dark}: \{over})")
+    debug_assert(ui::contrast_ratio(over, ground) >= 3.0, "under the pointer it reads at 3:1 (dark \{dark}: \{ui::contrast_ratio(over, ground)})")
+    // (easing between them it only deepens, as drawn on the frame)
+    let mut last = ui::contrast_ratio(lg::over(ground, rest), ground)
+    for i in 1..<11 {
+      let now = ui::contrast_ratio(lg::over(ground, space_icon_rest_ink(dark, i.to_double() / 10.0)), ground)
+      debug_assert(now >= last - 0.001, "hover \{i}/10 only deepens (dark \{dark}: \{last} -> \{now})")
+      last = now
+    }
+    // (compact mode's dots keep the tertiary gray)
+    debug_assert(space_icon_dot_ink(dark) == shell_frame_ink_tertiary(dark), "a compact dot: the tertiary gray (dark \{dark})")
+  }
+}
+
+/// `n` Spaces ("s0" ... named "Space k", a glyph each), the `active`-th active, on an otherwise empty light sidebar.
+fn spi_bar_model(n : Int, active~ : Int = 0) -> ShellModel {
+  let spaces : Array[ShellSpaceItem] = []
+  for k in 0..<n {
+    spaces.push(ShellSpaceItem::{ id: "s\{k}", name: "Space \{k}", accent_rgba: 0xB58A70FFL, theme: proto::space_theme_unset(), icon: "icon:flask", profile: "", shortcut: "" })
+  }
+  let suggest = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  ShellModel::{
+    ..ntp_test_model(ui::Field::new(), suggest),
+    omnibox_editing: fn() { false },
+    dark: fn() { false },
+    spaces: fn() { spaces },
+    active_space_id: fn() { "s\{active}" },
+  }
+}
+
+/// One of a host's foot buttons, as the foot sees it: 32pt square, named `label`.
+fn spi_bar_button(parent : view::View, label : String) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .width(view::Live::Is(Some(SP_32)))
+    .height(view::Live::Is(Some(SP_32)))
+    .rigid()
+    .says(view::Live::Is(Some(view::said(view::Role::Button, label=label))))
+  })
+}
+
+/// The Space buttons shown, by index: (x, y, w, h).
+fn spi_bar_cells(t : ui::Tester, n : Int) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for k in 0..<n {
+    out.push(t.get(view::Role::Button, label="Space Space \{k}").rect)
+  }
+  out
+}
+
+test "space bar: laid out by the room the foot's layout leaves between the host's buttons; a button leaving the foot gives its room to the Spaces, six dots become six icons" {
+  test_state::isolated(fn() {
+    let model = spi_bar_model(6)
+    // (the foot as the sidebar holds it: 8pt in from its start, 2pt from the page's side)
+    let downloads = signals::signal(true)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.box(fn(sb : view::View) -> Unit {
+          let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+          build_space_carousel_bar(
+            sb,
+            model,
+            fn(_i) { () },
+            leading_slot=Some(fn(bar : view::View) -> Unit {
+              spi_bar_button(bar, "Library")
+              bar.show(fn() { downloads.get() }, at_once=true, fn(slot : view::View) -> Unit {
+                let _ = slot.rigid()
+                spi_bar_button(slot, "Downloads")
+              })
+            }),
+            trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+          )
+        })
+      },
+      w=240.0,
+      h=80.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    // (a focus ring's reach kept clear at each end of what the buttons leave: the Spaces' room)
+    let ring = SHELL_FOCUS_RING_REACH
+    // (two buttons at its start, as the foot was: 124pt between Downloads and Create New, 118pt of room, 19pt a
+    // Space, dots)
+    let (dx, _, dw, _) = t.get(view::Role::Button, label="Downloads").rect
+    let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+    debug_assert(rx - 4.0 - (dx + dw + 4.0) == 124.0, "two buttons: 124pt between them (\{dx + dw + 4.0}..\{rx - 4.0})")
+    let dots = spi_bar_cells(t, 6)
+    debug_assert(space_icons_compact(6, 118.0) && (dots[1].2 - (SPACE_ICON_COMPACT_DOT + space_icons_compact_gap(6, 118.0))).abs() < 0.01, "six in 118pt: dots (\{dots[1].2})")
+    debug_assert((dots[0].0 - (dx + dw + 4.0 + ring)).abs() < 0.01 && (dots[5].0 + dots[5].2 - (rx - 4.0 - ring)).abs() < 0.01, "the dots' row from Downloads to Create New, 4pt and a ring's reach off each (\{dots[0].0}..\{dots[5].0 + dots[5].2})")
+    // (Downloads gone, as it went into the Library's button: its 36pt are the Spaces', 160pt between the buttons,
+    // 154pt of room, 25pt a Space, icons)
+    downloads.set(false)
+    t.frame(ms=16.0)
+    let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+    debug_assert(t.query(view::Role::Button, label="Downloads") is None && rx - 4.0 - (lx + lw + 4.0) == 160.0, "one button: 160pt between Library and Create New")
+    let icons = spi_bar_cells(t, 6)
+    for k in 0..<6 {
+      debug_assert(icons[k].2 == 25.0 && icons[k].0 == lx + lw + 4.0 + 5.0 + 25.0 * k.to_double(), "one button, first frame: Space \{k} an icon's 25pt cell in the middle of the 160pt (\{icons[k].0}+\{icons[k].2})")
+    }
+    // (and back: the room follows whatever the host puts there)
+    downloads.set(true)
+    t.frame(ms=16.0)
+    let again = spi_bar_cells(t, 6)
+    for k in 0..<6 {
+      debug_assert(again[k].0 == dots[k].0 && again[k].2 == dots[k].2, "two buttons again, first frame: Space \{k} the dot it was (\{again[k].0}+\{again[k].2} vs \{dots[k].0}+\{dots[k].2})")
+    }
+    debug_assert(t.scroll_faults().length() == 0, "nothing to scroll: \{t.scroll_faults().join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "space rail: six to eleven Spaces are dots down the rail's five-icon height, the first mark at its top and the last at its foot, none cut off" {
+  test_state::isolated(fn() {
+    for n in [6, 8, 11] {
+      for active in [0, n / 2, n - 1] {
+        let model = spi_bar_model(n, active=active)
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            let _ = root.box(fn(foot : view::View) -> Unit {
+              let _ = foot.rigid().lines_up(view::Live::Is(Some(view::Along::Middle)))
+              space_rail(foot, model, fn(_i) { () })
+            })
+          },
+          w=48.0,
+          h=400.0,
+          theme=lg::ui_theme,
+        )
+        t.run_for(300.0)
+        let tag = "rail, \{n} Spaces, Space \{active} active"
+        let h = space_icons_rail_height(n)
+        debug_assert(space_icons_rail_compact(n) && !space_icons_rail_compact_scrolls(n) && h == 140.0, "\{tag}: dots that fit in 140pt")
+        let cells = spi_bar_cells(t, n)
+        let gap = space_icons_compact_gap(n, h)
+        debug_assert(cells[0].1 == 0.0 && (cells[n - 1].1 + cells[n - 1].3 - h).abs() < 0.01, "\{tag}: the column is the rail's height, top to foot (\{cells[0].1}..\{cells[n - 1].1 + cells[n - 1].3})")
+        for k in 0..<n {
+          let core = if k == active { SPACE_ICON_COMPACT_ICON } else { SPACE_ICON_COMPACT_DOT }
+          let want = core + (if k == 0 || k == n - 1 { gap / 2.0 } else { gap })
+          debug_assert((cells[k].3 - want).abs() < 0.01, "\{tag}: Space \{k}'s cell \{want}pt tall (\{cells[k].3})")
+        }
+        // (every dot drawn whole inside the rail: n - 1 of them, 4.5pt, the first and the last at its two ends
+        // where the active Space is not)
+        let mut seen = 0
+        let mut top = 1.0e9
+        let mut foot = -1.0e9
+        for d in t.drawn() {
+          if d.alpha > 0.5 && d.w == SPACE_ICON_COMPACT_DOT && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
+            seen += 1
+            if d.y < top { top = d.y }
+            if d.y + d.h > foot { foot = d.y + d.h }
+          }
+        }
+        debug_assert(seen == n - 1 && top >= -0.01 && foot <= h + 0.01, "\{tag}: \{n - 1} dots, all inside the rail (\{seen} from \{top} to \{foot})")
+        if active != 0 { debug_assert(top.abs() < 0.01, "\{tag}: the first dot at the rail's top (\{top})") }
+        if active != n - 1 { debug_assert((foot - h).abs() < 0.01, "\{tag}: the last dot at the rail's foot (\{foot})") }
+        debug_assert(t.scroll_faults().length() == 0, "\{tag}: nothing to scroll: \{t.scroll_faults().join(" | ")}")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "space bar: a Space's icon asks for its menu, by a secondary press on it or the keys on it, as an icon and as a dot; it picks no Space, and nothing is asked where no menu is hung" {
+  test_state::isolated(fn() {
+    // (three Spaces between the foot's buttons: full icons; nine: dots)
+    for n in [3, 9] {
+      for hung in [true, false] {
+        let model = spi_bar_model(n)
+        let asked : Array[String] = []
+        let picked : Array[String] = []
+        let tips = space_tips_new()
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            let _ = root.box(fn(sb : view::View) -> Unit {
+              let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+              build_space_carousel_bar(
+                sb,
+                model,
+                fn(i) { if i is ShellIntent::SelectSpace(id) { picked.push(id) } },
+                leading_slot=Some(fn(bar : view::View) -> Unit { spi_bar_button(bar, "Library") }),
+                trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+                space_tips=Some(tips),
+                on_icon_menu=if hung {
+                  Some(fn(id : String, icon : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+                    let (ix, iy, iw, ih) = icon.placed_window_now()
+                    let inside = m.wx >= ix && m.wx <= ix + iw && m.wy >= iy && m.wy <= iy + ih
+                    asked.push("\{id} \{if by_keys { "keys" } else { "pointer" }} \{if inside { "on its icon" } else { "off its icon" }} at \{m.wx},\{m.wy}")
+                  })
+                } else {
+                  None
+                },
+              )
+            })
+          },
+          w=240.0,
+          h=80.0,
+          theme=lg::ui_theme,
+        )
+        t.run_for(300.0)
+        let tag = "\{n} Spaces\{if hung { "" } else { ", no menu hung" }}"
+        debug_assert(space_icons_compact(n, 154.0) == (n == 9), "\{tag}: \{if n == 9 { "dots" } else { "icons" }}")
+        // A secondary press on a Space that is not the active one, then on the active one: each asks for its own.
+        let want : Array[String] = []
+        for k in [1, 0] {
+          let (x, y, w, h) = t.get(view::Role::Button, label="Space Space \{k}").rect
+          let (px, py) = (x + w / 2.0, y + h / 2.0)
+          t.right_click(px, py)
+          t.run_for(100.0)
+          if hung { want.push("s\{k} pointer on its icon at \{px},\{py}") }
+        }
+        debug_assert(asked == want, "\{tag}: a secondary press asks for that Space's menu where it was made: " + asked.join(" | "))
+        // The keys on an icon: Shift+F10 and the Menu key ask for its menu at its middle.
+        asked.clear()
+        want.clear()
+        t.act(view::Role::Button, view::Action::Focus, label="Space Space 2")
+        t.run_for(100.0)
+        let (x, y, w, h) = t.get(view::Role::Button, label="Space Space 2").rect
+        t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        t.run_for(100.0)
+        t.key(ui::key_code_context_menu)
+        t.run_for(100.0)
+        if hung {
+          want.push("s2 keys on its icon at \{x + w / 2.0},\{y + h / 2.0}")
+          want.push("s2 keys on its icon at \{x + w / 2.0},\{y + h / 2.0}")
+        }
+        debug_assert(asked == want, "\{tag}: the keys ask for the focused Space's menu at its icon: " + asked.join(" | "))
+        // The keys moving to an icon show its tip, and Escape closes it: the icon's own keys, which the menu's stand
+        // beside (hung on the slot the icon lies in). Asked for while its tip shows, the menu takes the tip's place.
+        let tip_now = fn() -> String { match tips.shown.get() { Some(k) => k, None => "-" } }
+        let keys_on = fn() -> String {
+          match t.focused() {
+            Some(f) => if f.label.starts_with("Space Space ") { "s" + f.label.slice(12, f.label.length()) } else { "-" }
+            None => "-"
+          }
+        }
+        t.key(ui::key_tab)
+        t.run_for(1500.0)
+        let first = keys_on()
+        debug_assert(first != "-" && tip_now() == first, "\{tag}: the keys moving to an icon show its tip (on \{first}, tip \{tip_now()})")
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+        debug_assert(keys_on() == first && tip_now() == "-", "\{tag}: Escape closes the tip the keys opened, the keys staying on its icon (on \{keys_on()}, tip \{tip_now()})")
+        t.key(ui::key_tab)
+        t.run_for(1500.0)
+        let second = keys_on()
+        debug_assert(second != "-" && second != first && tip_now() == second, "\{tag}: the next icon's tip (on \{second}, tip \{tip_now()})")
+        asked.clear()
+        t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+        t.run_for(300.0)
+        if hung {
+          debug_assert(
+            asked.length() == 1 && asked[0].starts_with("\{second} keys on its icon") && tip_now() == "-",
+            "\{tag}: asked for while its tip shows, the menu takes the tip's place (tip \{tip_now()}): " + asked.join(" | "),
+          )
+        } else {
+          debug_assert(asked.length() == 0 && tip_now() == second, "\{tag}: nothing to ask, the tip stays (tip \{tip_now()}): " + asked.join(" | "))
+        }
+        // (none of it is a press: no Space was picked)
+        debug_assert(picked.length() == 0, "\{tag}: asking for a menu picks no Space: " + picked.join(","))
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "space bar: while a menu is up no Space's tip opens beside it and the one that shows closes; a tip opens again as the pointer comes back" {
+  test_state::isolated(fn() {
+    let model = spi_bar_model(3)
+    let tips = space_tips_new()
+    let menu_up = signals::signal(false)
+    tips.held = fn() { menu_up.get() }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.box(fn(sb : view::View) -> Unit {
+          let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+          build_space_carousel_bar(
+            sb,
+            model,
+            fn(_i) { () },
+            leading_slot=Some(fn(bar : view::View) -> Unit { spi_bar_button(bar, "Library") }),
+            trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+            space_tips=Some(tips),
+          )
+        })
+      },
+      w=240.0,
+      h=80.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    let tip_now = fn() -> String { match tips.shown.get() { Some(k) => k, None => "-" } }
+    let over = fn(k : Int) -> Unit {
+      let (x, y, w, h) = t.get(view::Role::Button, label="Space Space \{k}").rect
+      t.move_to(x + w / 2.0, y + h / 2.0)
+    }
+    over(1)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "s1", "the pointer at rest on an icon shows its tip (tip \{tip_now()})")
+    menu_up.set(true)
+    t.run_for(100.0)
+    debug_assert(tip_now() == "-", "a menu comes up: the tip that shows closes (tip \{tip_now()})")
+    over(0)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "-", "a menu is up: the pointer at rest on another icon opens no tip (tip \{tip_now()})")
+    t.key(ui::key_tab)
+    t.run_for(900.0)
+    debug_assert(t.focused() is Some(f) && f.label.starts_with("Space Space ") && tip_now() == "-", "a menu is up: the keys on an icon open no tip (tip \{tip_now()})")
+    menu_up.set(false)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "-", "the menu gone: none opens of itself (tip \{tip_now()})")
+    t.move_to(120.0, 6.0)
+    t.run_for(100.0)
+    over(2)
+    t.run_for(900.0)
+    debug_assert(tip_now() == "s2", "the pointer come back to an icon: its tip (tip \{tip_now()})")
+    t.dispose()
+  })
+}
+
+/// The foot (`rail`: the Icon Rail's) with `n` Spaces that can be put in another order, all but those in `fixed`:
+/// the tester, the orders let go of (each the Spaces' own from then on) and the Spaces picked.
+fn spi_sort_foot(n : Int, active~ : Int = 0, fixed~ : Array[String] = [], rail~ : Bool = false, spaces~ : Option[signals::Signal[Array[ShellSpaceItem]]] = None) -> (ui::Tester, Array[String], Array[String]) {
+  let base = spi_bar_model(n, active~)
+  let items = match spaces { Some(s) => s; None => signals::signal((base.spaces)()) }
+  let model = ShellModel::{ ..base, spaces: fn() { items.get() } }
+  let dropped : Array[String] = []
+  let picked : Array[String] = []
+  let can = fn(id : String) -> Bool { !fixed.contains(id) }
+  let reorder = ShellSpaceReorder::{
+    can,
+    moved: fn(ids, id, by) {
+      let seq : Array[String] = []
+      for x in ids { if can(x) && x != id { seq.push(x) } }
+      let mut at = 0
+      for x in ids {
+        if x == id { break }
+        if can(x) { at += 1 }
+      }
+      seq.insert(at + by, id)
+      let out : Array[String] = []
+      let mut k = 0
+      for x in ids {
+        if can(x) {
+          out.push(seq[k])
+          k += 1
+        } else {
+          out.push(x)
+        }
+      }
+      out
+    },
+    drop: fn(ids) {
+      dropped.push(ids.join(","))
+      items.set(space_items_in(items.untracked(), ids))
+    },
+  }
+  let emit = fn(i : ShellIntent) -> Unit { if i is ShellIntent::SelectSpace(id) { picked.push(id) } }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(sb : view::View) -> Unit {
+        if rail {
+          let _ = sb.rigid().lines_up(view::Live::Is(Some(view::Along::Middle)))
+          space_rail(sb, model, emit, reorder=Some(reorder))
+        } else {
+          let _ = sb.fill().padding(view::Live::Is((SP_8, SP_0, SP_2, SP_6)))
+          build_space_carousel_bar(
+            sb,
+            model,
+            emit,
+            leading_slot=Some(fn(bar : view::View) -> Unit { spi_bar_button(bar, "Library") }),
+            trailing_slot=Some(fn(right : view::View) -> Unit { spi_bar_button(right, "Create New") }),
+            reorder=Some(reorder),
+          )
+        }
+      })
+    },
+    w=if rail { 48.0 } else { 240.0 },
+    h=if rail { 400.0 } else { 80.0 },
+    theme=lg::ui_theme,
+  )
+  t.run_for(300.0)
+  (t, dropped, picked)
+}
+
+/// The middle of Space `k`'s icon as drawn.
+fn spi_mid(t : ui::Tester, k : Int) -> (Double, Double) {
+  let (x, y, w, h) = t.get(view::Role::Button, label="Space Space \{k}").rect
+  (x + w / 2.0, y + h / 2.0)
+}
+
+fn spi_close(a : (Double, Double), b : (Double, Double)) -> Bool {
+  (a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6
+}
+
+/// Takes Space `k`'s icon to `(x, y)` in 8 moves, a frame each.
+fn spi_carry(t : ui::Tester, k : Int, x : Double, y : Double) -> Unit {
+  let (sx, sy) = spi_mid(t, k)
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  t.motion_unjudged(true)
+  for i in 1..=8 {
+    let f = i.to_double() / 8.0
+    t.hold_move(sx + (x - sx) * f, sy + (y - sy) * f)
+  }
+  t.motion_unjudged(false)
+}
+
+test "space bar drag: an icon goes with the pointer, the others make way, and let go nothing jumps; told once, no Space picked, a click still picks one" {
+  test_state::isolated(fn() {
+    let (t, dropped, picked) = spi_sort_foot(4)
+    let rest = [spi_mid(t, 0), spi_mid(t, 1), spi_mid(t, 2), spi_mid(t, 3)]
+    let (tx, ty) = rest[2]
+    spi_carry(t, 0, tx + 3.0, ty - 9.0)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 0), (tx + 3.0, rest[0].1)), "under the pointer along the strip, on the strip's line across it (\{spi_mid(t, 0).0},\{spi_mid(t, 0).1})")
+    debug_assert(spi_close(spi_mid(t, 1), rest[0]) && spi_close(spi_mid(t, 2), rest[1]) && spi_close(spi_mid(t, 3), rest[3]), "the two it passed close up")
+    debug_assert(dropped.length() == 0, "nothing told while it is in hand")
+    // (within one place nothing is laid out)
+    guard ui::view_tree() is Some(tree) else { panic("no tree") }
+    let laid = tree.work().laid
+    for i in 0..<6 { t.hold_move(tx - 3.0 + i.to_double(), ty) }
+    debug_assert(tree.work().laid == laid, "moves within one place lay out nothing (\{tree.work().laid - laid})")
+    // (past the strip's end it stays inside it)
+    t.hold_move(400.0, ty)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 0), rest[3]), "no further than the last place (\{spi_mid(t, 0).0} vs \{rest[3].0})")
+    t.hold_move(tx + 3.0, ty)
+    t.run_for(200.0)
+    t.release(tx + 3.0, ty)
+    let mut last = spi_mid(t, 0).0
+    debug_assert((last - tx - 3.0).abs() < 0.6, "let go, it sets out from where it was (\{last})")
+    for i in 0..<20 {
+      t.run_for(1000.0 / 60.0)
+      let now = spi_mid(t, 0).0
+      debug_assert(now <= last + 0.01 && now >= tx - 0.01, "frame \{i}: straight to its place (\{last} -> \{now})")
+      last = now
+      debug_assert(spi_close(spi_mid(t, 1), rest[0]) && spi_close(spi_mid(t, 2), rest[1]) && spi_close(spi_mid(t, 3), rest[3]), "frame \{i}: letting go moves no other")
+    }
+    debug_assert(spi_close(spi_mid(t, 0), rest[2]), "on its place")
+    debug_assert(dropped == ["s1,s2,s0,s3"] && picked.length() == 0, "told once, no Space picked: \{dropped.join(" | ")} / \{picked.join(",")}")
+    debug_assert(!shell_tab_drag_active(), "nothing left held")
+    t.move_to(rest[3].0, rest[3].1)
+    t.press_at(rest[3].0, rest[3].1)
+    t.release(rest[3].0, rest[3].1)
+    t.run_for(200.0)
+    debug_assert(picked == ["s3"] && dropped.length() == 1, "a click picks its Space (\{picked.join(",")})")
+    t.dispose()
+  })
+}
+
+test "space bar drag: let go where it was, or called off by Escape or by a Space going meanwhile, the Spaces are as they were and nothing is told" {
+  test_state::isolated(fn() {
+    let items = signals::signal((spi_bar_model(4).spaces)())
+    let (t, dropped, picked) = spi_sort_foot(4, spaces=Some(items))
+    let rest = [spi_mid(t, 0), spi_mid(t, 1), spi_mid(t, 2), spi_mid(t, 3)]
+    let same = fn(why : String) -> Unit {
+      t.run_for(400.0)
+      for k in 0..<4 { debug_assert(spi_close(spi_mid(t, k), rest[k]), "\{why}: \{k} at rest (\{spi_mid(t, k).0} vs \{rest[k].0})") }
+      debug_assert(dropped.length() == 0 && picked.length() == 0 && !shell_tab_drag_active(), "\{why}: nothing told, picked or held")
+    }
+    spi_carry(t, 1, rest[1].0 + 9.0, rest[1].1)
+    t.release(rest[1].0 + 9.0, rest[1].1)
+    same("let go on its own place")
+    spi_carry(t, 3, rest[0].0, rest[0].1)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 0), rest[1]), "the others made way")
+    t.key(ui::key_escape)
+    t.release(rest[0].0, rest[0].1)
+    same("Escape")
+    spi_carry(t, 0, rest[2].0, rest[2].1)
+    let all = items.get()
+    items.set([all[0], all[1], all[2]])
+    t.run_for(300.0)
+    debug_assert(!shell_tab_drag_active(), "a Space gone: called off")
+    t.release(rest[2].0, rest[2].1)
+    debug_assert(dropped.length() == 0 && picked.length() == 0, "and nothing told")
+    t.dispose()
+  })
+}
+
+test "space bar drag: another Profile's Spaces keep their places, and are not taken up" {
+  test_state::isolated(fn() {
+    let (t, dropped, picked) = spi_sort_foot(4, fixed=["s1"])
+    let rest = [spi_mid(t, 0), spi_mid(t, 1), spi_mid(t, 2), spi_mid(t, 3)]
+    spi_carry(t, 1, rest[3].0, rest[3].1)
+    t.run_for(200.0)
+    for k in 0..<4 { debug_assert(spi_close(spi_mid(t, k), rest[k]), "held back: \{k} where it was") }
+    t.release(rest[3].0, rest[3].1)
+    t.run_for(200.0)
+    spi_carry(t, 0, rest[2].0, rest[2].1)
+    t.run_for(200.0)
+    debug_assert(spi_close(spi_mid(t, 1), rest[1]) && spi_close(spi_mid(t, 2), rest[0]), "passed over: it stays, the next one takes the free place")
+    t.release(rest[2].0, rest[2].1)
+    t.run_for(200.0)
+    debug_assert(dropped == ["s2,s1,s0,s3"] && picked.length() == 0, "\{dropped.join(" | ")} / \{picked.join(",")}")
+    t.dispose()
+  })
+}
+
+test "space bar drag: a row of dots, one that scrolls and the rail's column are put in order the same way, the one in hand its icon" {
+  test_state::isolated(fn() {
+    for rail in [false, true] {
+      let (t, dropped, _) = spi_sort_foot(9, active=4, rail~)
+      let tag = if rail { "rail" } else { "dots" }
+      let a = spi_mid(t, 1)
+      let b = spi_mid(t, 6)
+      spi_carry(t, 1, b.0, b.1)
+      t.run_for(300.0)
+      let at = spi_mid(t, 1)
+      let off = if rail { at.1 - b.1 } else { at.0 - b.0 }
+      debug_assert(off.abs() < 12.0, "\{tag}: it is at the pointer (\{off})")
+      let (_, _, w, h) = t.get(view::Role::Button, label="Space Space 1").rect
+      let (_, _, w4, h4) = t.get(view::Role::Button, label="Space Space 4").rect
+      debug_assert((if rail { h - h4 } else { w - w4 } - (SPACE_ICON_COMPACT_ICON - SPACE_ICON_COMPACT_DOT)).abs() < 0.1, "\{tag}: the one in hand its icon, the active one a dot")
+      t.release(b.0, b.1)
+      t.run_for(400.0)
+      debug_assert(dropped.length() == 1 && dropped[0].starts_with("s0,s2,s3,s4,s5") && dropped[0] != "s0,s2,s3,s4,s5,s6,s7,s8,s1", "\{tag}: \{dropped.join(" | ")} (from \{a.0},\{a.1})")
+      debug_assert(t.scroll_faults().length() == 0, "\{tag}: \{t.scroll_faults().join(" | ")}")
+      t.dispose()
+    }
+    // (24 in the foot scroll: held at its far edge, the strip goes on under the pointer to its end)
+    let (t, dropped, _) = spi_sort_foot(24)
+    let (x, y) = spi_mid(t, 1)
+    spi_carry(t, 1, x + 130.0, y)
+    t.run_for(3000.0)
+    t.release(x + 130.0, y)
+    t.run_for(400.0)
+    debug_assert(dropped.length() == 1 && dropped[0].ends_with("s23,s1"), "scrolls to its end: \{dropped.join(" | ")}")
+    t.dispose()
+  })
+}

@@ -1,0 +1,144 @@
+import "lg"
+
+/// One channel of `c` laid over the opaque `bg`.
+fn mixt_over(c : Int64, bg : Int64, shift : Int) -> Double {
+  let a = (c & 0xFFL).to_double() / 255.0
+  ((c >> shift) & 0xFFL).to_double() * a + ((bg >> shift) & 0xFFL).to_double() * (1.0 - a)
+}
+
+test "shell_mix_rgba mixes premultiplied, as CSS transitions do: a wash easing into a lighter one never passes through gray" {
+  // Clear black into the white card keeps white all the way (channel by channel this was 0x80808073 half-way).
+  debug_assert(shell_mix_rgba(0x00000000L, 0xFFFFFFE6L, 0.25) == 0xFFFFFF3AL, "clear to white at 0.25")
+  debug_assert(shell_mix_rgba(0x00000000L, 0xFFFFFFE6L, 0.5) == 0xFFFFFF73L, "clear to white at 0.5")
+  debug_assert(shell_mix_rgba(0x00000000L, 0xFFFFFFE6L, 0.75) == 0xFFFFFFADL, "clear to white at 0.75")
+  // The tab row's own colors: the hover wash into the selected card, light and dark.
+  debug_assert(shell_wash_hover(false) == 0x10101012L && shell_wash_strong(false) == 0xF9FCFFCDL, "the light row's washes")
+  debug_assert(shell_wash_hover(true) == 0xE2E2E212L && shell_wash_strong(true) == 0xC6CFD838L, "the dark row's washes")
+  debug_assert(shell_mix_rgba(0x10101012L, 0xF9FCFFCDL, 0.25) == 0xC8CBCD41L, "light hover to selected at 0.25")
+  debug_assert(shell_mix_rgba(0x10101012L, 0xF9FCFFCDL, 0.5) == 0xE6E9EC70L, "light hover to selected at 0.5 (was 0x85868870)")
+  debug_assert(shell_mix_rgba(0x10101012L, 0xF9FCFFCDL, 0.75) == 0xF2F5F89EL, "light hover to selected at 0.75")
+  debug_assert(shell_mix_rgba(0xE2E2E212L, 0xC6CFD838L, 0.5) == 0xCDD4DA25L, "dark hover to selected at 0.5")
+  for dark in [false, true] {
+    let idle = lg::alpha(shell_wash_hover(dark), 0.0)
+    let sel = shell_wash_strong(dark)
+    debug_assert(shell_mix_rgba(idle, sel, 0.0) == 0x00000000L, "a clear end is clear")
+    for i in 1..<21 {
+      let t = i.to_double() / 20.0
+      let m = shell_mix_rgba(idle, sel, t)
+      debug_assert(
+        (m & 0xFFFFFF00L) == (sel & 0xFFFFFF00L) && (m & 0xFFL) == ((sel & 0xFFL).to_double() * t + 0.5).to_int64(),
+        "an idle row easing into the selected card is the card's color at its share of alpha (dark=\{dark} t=\{t} got \{m})",
+      )
+    }
+  }
+  // Two opaque colors mix as `shell_mix` does; one color at two alphas keeps its color.
+  for i in 0..<21 {
+    let t = i.to_double() / 20.0
+    debug_assert(shell_mix_rgba(0x1C1C1EFFL, 0xF2F2F4FFL, t) == shell_mix(0x1C1C1EFFL, 0xF2F2F4FFL, t), "opaque ends at \{t}")
+    debug_assert((shell_mix_rgba(0x0E161E0DL, 0x0E161E26L, t) & 0xFFFFFF00L) == 0x0E161E00L, "one color at two alphas at \{t}")
+    debug_assert(shell_mix_rgba(0x10101000L, 0xFFFFFF00L, t) == 0x00000000L, "two clear ends at \{t}")
+  }
+  debug_assert(shell_mix_rgba(0x0000000DL, 0x00000026L, 0.5) == 0x0000001AL, "alpha alone eases")
+  // Each end is given back as it is, and laid over any backdrop the mix is the plain blend of the two ends laid
+  // over it: never outside them, whatever the two alphas.
+  let pairs : Array[(Int64, Int64)] = [
+    (0x10101012L, 0xF9FCFFCDL),
+    (0xE2E2E212L, 0xC6CFD838L),
+    (0x0E161E12L, 0xFFFFFFF2L),
+    (0x78788038L, 0x34C759FFL),
+    (0x63636688L, 0x30D158FFL),
+    (0xFFFFFFFFL, 0xFF3B301AL),
+    (0xC41E1EFFL, 0xFFFFFF0AL),
+    (0xFFFFFF1AL, 0xFF453A26L),
+  ]
+  for pair in pairs {
+    let (a, b) = pair
+    debug_assert(shell_mix_rgba(a, b, 0.0) == a && shell_mix_rgba(a, b, 1.0) == b, "the ends of \{a} and \{b} as they are")
+    debug_assert(shell_mix_rgba(b, a, 0.0) == b && shell_mix_rgba(b, a, 1.0) == a, "the ends of \{b} and \{a} as they are")
+    for bg in [0xFFFFFFFFL, 0x000000FFL, 0xEDEAE5FFL, 0x1B1B1BFFL, 0x3478F6FFL] {
+      for i in 0..<21 {
+        let t = i.to_double() / 20.0
+        let m = shell_mix_rgba(a, b, t)
+        for shift in [24, 16, 8] {
+          let from = mixt_over(a, bg, shift)
+          let to = mixt_over(b, bg, shift)
+          let got = mixt_over(m, bg, shift)
+          debug_assert(
+            (got - (from + (to - from) * t)).abs() <= 1.5,
+            "\{a} to \{b} at \{t} over \{bg}, channel \{shift}: \{got} is not between \{from} and \{to} by \{t}",
+          )
+        }
+      }
+    }
+  }
+}
+
+test "unified shadows: shell_popover_shadow and shell_float_shadow scale sigma, dy, and alpha together at tight room=4pt without dark bars" {
+  let near = fn(a : Double, b : Double) -> Bool { (a - b).abs() < 0.001 }
+  // 1. Full room baselines (airy light, crisp dark; dark float preserves 0x8C).
+  let (ps_l, pdy_l, pc_l) = shell_popover_shadow(false)
+  let (ps_d, pdy_d, pc_d) = shell_popover_shadow(true)
+  debug_assert(near(ps_l, 4.0) && near(pdy_l, 1.5) && pc_l == 0x0000001AL, "light popover full: (\{ps_l}, \{pdy_l}, \{pc_l})")
+  debug_assert(near(ps_d, 4.0) && near(pdy_d, 1.5) && pc_d == 0x00000055L, "dark popover full: (\{ps_d}, \{pdy_d}, \{pc_d})")
+  let (fs_l, fdy_l, fc_l) = shell_float_shadow(false)
+  let (fs_d, fdy_d, fc_d) = shell_float_shadow(true)
+  debug_assert(near(fs_l, 12.0) && near(fdy_l, 4.0) && fc_l == 0x00000026L, "light float full: (\{fs_l}, \{fdy_l}, \{fc_l})")
+  debug_assert(near(fs_d, 12.0) && near(fdy_d, 4.0) && fc_d == 0x0000008CL, "dark float full: (\{fs_d}, \{fdy_d}, \{fc_d})")
+
+  // 2. Tight room=4pt (edge-hugging Space Icon Picker): dy <= 1.0 and light alpha <= 0x18, never a hard dark bar.
+  let (p4_s, p4_dy, p4_c) = shell_popover_shadow(false, room=4.0)
+  debug_assert(p4_dy <= 1.0 && (p4_c & 0xFFL) <= 0x18L && 2.5 * p4_s + p4_dy <= 4.0,
+    "popover at room=4pt must stay delicate: sigma=\{p4_s}, dy=\{p4_dy}, alpha=\{p4_c & 0xFFL}")
+  let (f4_s, f4_dy, f4_c) = shell_float_shadow(false, room=4.0)
+  debug_assert(f4_dy <= 1.0 && (f4_c & 0xFFL) <= 0x18L && 2.5 * f4_s + f4_dy <= 4.0,
+    "float at room=4pt must stay delicate: sigma=\{f4_s}, dy=\{f4_dy}, alpha=\{f4_c & 0xFFL}")
+
+  // 3. Standard 8pt popover margin clears 2.5*sigma + dy <= 8pt with 0.5pt safety margin.
+  for dark in [false, true] {
+    let (p8_s, p8_dy, _) = shell_popover_shadow(dark, room=8.0)
+    debug_assert(2.5 * p8_s + p8_dy <= 7.51 && p8_s > 2.0 && p8_dy < 1.5,
+      "popover at room=8pt (dark=\{dark}): sigma=\{p8_s}, dy=\{p8_dy}")
+  }
+
+  // 4. Every room >= 0 satisfies strict non-clipping envelope `2.5 * sigma + dy <= room` (and zero at <= 0.5).
+  for dark in [false, true] {
+    for r in [0.0, 0.5, 2.0, 4.0, 8.0, 12.0, 20.0, 40.0] {
+      let (ps, pdy, _) = shell_popover_shadow(dark, room=r)
+      let (fs, fdy, _) = shell_float_shadow(dark, room=r)
+      if r <= 0.5 {
+        debug_assert(ps == 0.0 && pdy == 0.0 && fs == 0.0 && fdy == 0.0, "room=\{r} zeros shadow")
+      } else {
+        debug_assert(2.5 * ps + pdy <= r - 0.49, "popover clips at room=\{r}: \{2.5 * ps + pdy}")
+        debug_assert(2.5 * fs + fdy <= r - 0.49, "float clips at room=\{r}: \{2.5 * fs + fdy}")
+      }
+    }
+  }
+}
+
+test "shell_shadow_outset covers 3*sigma+2 plus dy and lift for every floating card shadow configuration" {
+  let near = fn(a : Double, b : Double) -> Bool { (a - b).abs() < 0.001 }
+  let eq4 = fn(got : (Double, Double, Double, Double), want : (Double, Double, Double, Double)) -> Bool {
+    near(got.0, want.0) && near(got.1, want.1) && near(got.2, want.2) && near(got.3, want.3)
+  }
+  // Standard float without and with 4pt opening lift (Command Bar / Tab Search).
+  debug_assert(eq4(shell_shadow_outset(SP_12, SP_4), (38.0, 34.0, 38.0, 42.0)), "standard float without lift")
+  debug_assert(eq4(shell_shadow_outset(SP_12, SP_4, lift_up=4.0), (38.0, 38.0, 38.0, 42.0)), "standard float with 4pt lift_up")
+  // Settings dialog (SK_OPEN_LIFT downward opening offset).
+  debug_assert(eq4(shell_shadow_outset(SP_12, SP_4, lift_down=SK_OPEN_LIFT), (38.0, 34.0, 38.0, 50.0)), "settings float with SK_OPEN_LIFT")
+  // Anchored Address Popover halo (left/top/right inset=4pt, bottom flush=0pt, sigma=18pt, dy=14pt).
+  debug_assert(
+    eq4(
+      shell_shadow_outset(
+        ADDRESS_POPOVER_HALO_SIGMA,
+        ADDRESS_POPOVER_HALO_DY,
+        inset=ADDRESS_POPOVER_HALO_SIDE,
+        bottom_inset=SP_0,
+      ),
+      (52.0, 38.0, 52.0, 70.0),
+    ),
+    "address popover halo outset",
+  )
+  // Centered deep palette (New Tab / Address, sigma=32pt, dy=12pt, with and without 4pt lift_up).
+  debug_assert(eq4(shell_shadow_outset(SP_32, SP_12), (98.0, 86.0, 98.0, 110.0)), "deep palette without lift")
+  debug_assert(eq4(shell_shadow_outset(SP_32, SP_12, lift_up=4.0), (98.0, 90.0, 98.0, 110.0)), "deep palette with 4pt lift_up")
+}

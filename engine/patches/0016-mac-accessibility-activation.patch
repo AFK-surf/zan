@@ -1,0 +1,440 @@
+diff --git a/chrome/app_shim/app_shim_application.mm b/chrome/app_shim/app_shim_application.mm
+index 99b4f7fe615ded771740812da84bc30b269fef4c..c59d3a18ee2da05afe8c33311ce2e991e003a245 100644
+--- a/chrome/app_shim/app_shim_application.mm
++++ b/chrome/app_shim/app_shim_application.mm
+@@ -7,52 +7,56 @@
+ #include "base/apple/foundation_util.h"
+ #include "chrome/app_shim/app_shim_delegate.h"
+ #include "chrome/common/mac/app_shim.mojom.h"
+ 
+-@implementation AppShimApplication
+-
+-- (void)enableScreenReaderCompleteModeAfterDelay:(BOOL)enable {
+-  [NSObject cancelPreviousPerformRequestsWithTarget:self
+-                                           selector:@selector
+-                                           (enableScreenReaderCompleteMode)
+-                                             object:nil];
+-  if (enable) {
+-    const float kTwoSecondDelay = 2.0;
+-    [self performSelector:@selector(enableScreenReaderCompleteMode)
+-               withObject:nil
+-               afterDelay:kTwoSecondDelay];
+-  }
++@implementation AppShimApplication {
++  BOOL _assistiveTechnologySeen;
++  BOOL _webContentsAccessibilityRequested;
++}
++
++// ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: an assistive client touching this
++// app's application element, whether it reads the role or sets
++// AXEnhancedUserInterface (input methods and launchers set it on whichever
++// application is frontmost), gets from the browser what it gets for touching
++// the browser's own. The mode names predate that: kPartial is "the application
++// element was touched", kComplete "a web contents container was reached".
++// VoiceOver is observed by the browser itself.
++- (void)enableAccessibilityForAssistiveTechnology {
++  _assistiveTechnologySeen = YES;
++  AppShimDelegate* delegate =
++      base::apple::ObjCCastStrict<AppShimDelegate>(NSApp.delegate);
++  [delegate enableAccessibilitySupport:
++                chrome::mojom::AppShimScreenReaderSupportMode::kPartial];
+ }
+ 
+-- (void)enableScreenReaderCompleteMode {
++// Sent by RenderWidgetHostViewCocoa, which cannot turn a mode on from this
++// process. A walk that arrived at the container counts once a client has
++// touched the application element, as in the browser.
++- (void)webContentsAccessibilityRequested:(NSNumber*)walking {
++  if (_webContentsAccessibilityRequested ||
++      (walking.boolValue && !_assistiveTechnologySeen)) {
++    return;
++  }
++  _webContentsAccessibilityRequested = YES;
+   AppShimDelegate* delegate =
+       base::apple::ObjCCastStrict<AppShimDelegate>(NSApp.delegate);
+   [delegate enableAccessibilitySupport:
+                 chrome::mojom::AppShimScreenReaderSupportMode::kComplete];
+ }
+ 
+ - (void)accessibilitySetValue:(id)value forAttribute:(NSString*)attribute {
+-  // This is an undocumented attribute that's set when VoiceOver is turned
+-  // on/off. We track VoiceOver state changes using KVO, but monitor this
+-  // attribute in case other ATs use it to request accessibility activation.
+-  if ([attribute isEqualToString:@"AXEnhancedUserInterface"]) {
+-    // When there are ATs that want to access this PWA's accessibility, we
+-    // need to notify the browser process to enable accessibility. When ATs no
+-    // longer need access to this PWA's accessibility, we don't want it to
+-    // affect the browser in case other PWA apps or the browser itself still
+-    // need to use accessbility.
+-    if ([value boolValue]) {
+-      [self enableScreenReaderCompleteModeAfterDelay:YES];
+-    }
++  // When ATs no longer need access to this PWA's accessibility, we don't want
++  // it to affect the browser in case other PWA apps or the browser itself
++  // still need to use accessibility.
++  if ([attribute isEqualToString:@"AXEnhancedUserInterface"] &&
++      [value boolValue]) {
++    [self enableAccessibilityForAssistiveTechnology];
+   }
+   return [super accessibilitySetValue:value forAttribute:attribute];
+ }
+ 
+ - (NSAccessibilityRole)accessibilityRole {
+-  AppShimDelegate* delegate =
+-      base::apple::ObjCCastStrict<AppShimDelegate>(NSApp.delegate);
+-  [delegate enableAccessibilitySupport:
+-                chrome::mojom::AppShimScreenReaderSupportMode::kPartial];
++  [self enableAccessibilityForAssistiveTechnology];
+   return [super accessibilityRole];
+ }
+ 
+ @end
+diff --git a/chrome/browser/apps/app_shim/app_shim_host_mac.cc b/chrome/browser/apps/app_shim/app_shim_host_mac.cc
+index 71272946d74b18f6302058c0f6b51db67186ed4a..08fae1aa8b1ffe8fe8ec844bdb9e6a2676961326 100644
+--- a/chrome/browser/apps/app_shim/app_shim_host_mac.cc
++++ b/chrome/browser/apps/app_shim/app_shim_host_mac.cc
+@@ -16,8 +16,9 @@
+ #include "base/metrics/histogram_shared_memory.h"
+ #include "base/metrics/persistent_histogram_allocator.h"
+ #include "base/strings/strcat.h"
+ #include "chrome/browser/apps/app_shim/app_shim_host_bootstrap_mac.h"
++#include "chrome/browser/chrome_browser_application_mac.h"
+ #include "chrome/browser/web_applications/os_integration/mac/web_app_shortcut_mac.h"
+ #include "chrome/common/chrome_features.h"
+ #include "components/metrics/content/subprocess_metrics_provider.h"
+ #include "components/metrics/histogram_controller.h"
+@@ -298,21 +299,25 @@ void AppShimHost::OpenAppWithOverrideUrl(const GURL& override_url) {
+ }
+ 
+ void AppShimHost::EnableAccessibilitySupport(
+     chrome::mojom::AppShimScreenReaderSupportMode mode) {
+-  content::BrowserAccessibilityState* accessibility_state =
+-      content::BrowserAccessibilityState::GetInstance();
++  // ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: the shell's application element
++  // gets what the browser's own gets, and its web contents container, when a
++  // client reaches one, what the browser's gets: the basic tree. The screen
++  // reader mode is VoiceOver's, which the browser observes itself.
+   switch (mode) {
+     case chrome::mojom::AppShimScreenReaderSupportMode::kComplete: {
+-      process_accessibility_mode_ =
+-          accessibility_state->CreateScopedModeForProcess(
+-              ui::kAXModeComplete | ui::AXMode::kFromPlatform);
++      if (!process_accessibility_mode_) {
++        process_accessibility_mode_ =
++            content::BrowserAccessibilityState::GetInstance()
++                ->CreateScopedModeForProcess(ui::kAXModeBasic |
++                                             ui::AXMode::kFromPlatform);
++      }
+       break;
+     }
+     case chrome::mojom::AppShimScreenReaderSupportMode::kPartial: {
+-      process_accessibility_mode_ =
+-          accessibility_state->CreateScopedModeForProcess(
+-              ui::kAXModeBasic | ui::AXMode::kFromPlatform);
++      chrome_browser_application_mac::
++          EnableAccessibilityForAssistiveTechnology();
+       break;
+     }
+   }
+ }
+diff --git a/chrome/browser/chrome_browser_application_mac.h b/chrome/browser/chrome_browser_application_mac.h
+index fb60107b75790e48f0faf41f449083f75807e910..1f790fc623dcf6cbd9fecf8cb3fb62ac6a8ea86b 100644
+--- a/chrome/browser/chrome_browser_application_mac.h
++++ b/chrome/browser/chrome_browser_application_mac.h
+@@ -22,8 +22,12 @@
+ - (void)cancelTerminate:(id)sender;
+ 
+ - (BOOL)voiceOverStateForTesting;
+ 
++// ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: what an assistive client that is
++// not VoiceOver gets for touching an application element.
++- (void)enableAccessibilityForAssistiveTechnology;
++
+ @end
+ 
+ #endif  // __OBJC__
+ 
+@@ -37,7 +41,11 @@ void Terminate();
+ 
+ // Cancels a termination started by |Terminate()|.
+ void CancelTerminate();
+ 
++// ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: for an installed web app's shell,
++// whose application element is touched in another process.
++void EnableAccessibilityForAssistiveTechnology();
++
+ }  // namespace chrome_browser_application_mac
+ 
+ #endif  // CHROME_BROWSER_CHROME_BROWSER_APPLICATION_MAC_H_
+diff --git a/chrome/browser/chrome_browser_application_mac.mm b/chrome/browser/chrome_browser_application_mac.mm
+index bf09ca8ff0b9488ba53b698d6ba8aef340259050..4b31b0077f99ada702400c16ec07eb9bbea13d21 100644
+--- a/chrome/browser/chrome_browser_application_mac.mm
++++ b/chrome/browser/chrome_browser_application_mac.mm
+@@ -13,8 +13,9 @@
+ #import "base/mac/mac_util.h"
+ #include "base/observer_list.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #import "chrome/browser/app_controller_mac.h"
+ #import "chrome/browser/mac/exception_processor.h"
+ #include "chrome/browser/ui/cocoa/l10n_util.h"
+@@ -52,8 +53,13 @@ void Terminate() {
+ void CancelTerminate() {
+   [NSApp cancelTerminate:nil];
+ }
+ 
++void EnableAccessibilityForAssistiveTechnology() {
++  [base::apple::ObjCCast<BrowserCrApplication>(NSApp)
++      enableAccessibilityForAssistiveTechnology];
++}
++
+ }  // namespace chrome_browser_application_mac
+ 
+ namespace {
+ 
+@@ -121,11 +127,13 @@ void CancelTerminate() {
+ 
+ }  // namespace
+ 
+ @interface BrowserCrApplication () <NativeEventProcessor> {
+-  // A counter for enhanced user interface enable (+1) and disable (-1)
+-  // requests.
+-  int _AXEnhancedUserInterfaceRequests;
++  // ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: what Switch Control or Voice
++  // Control being on gets, and when macOS was last asked whether one is.
++  std::unique_ptr<content::ScopedAccessibilityMode>
++      _scoped_accessibility_mode_system;
++  base::TimeTicks _systemAssistiveTechnologyAskedAt;
+   BOOL _voiceOverEnabled;
+   BOOL _sonomaAccessibilityRefinementsAreActive;
+ }
+ 
+@@ -402,16 +410,8 @@ - (void)enableScreenReaderCompleteMode:(BOOL)enable {
+     _scoped_accessibility_mode_voiceover.reset();
+   }
+ }
+ 
+-// We need to call enableScreenReaderCompleteMode:YES from performSelector:...
+-// but there's no way to supply a BOOL as a parameter, so we have this
+-// explicit enable... helper method.
+-- (void)enableScreenReaderCompleteMode {
+-  _AXEnhancedUserInterfaceRequests = 0;
+-  [self enableScreenReaderCompleteMode:YES];
+-}
+-
+ - (void)voiceOverStateChanged:(BOOL)voiceOverEnabled {
+   _voiceOverEnabled = voiceOverEnabled;
+ 
+   [self enableScreenReaderCompleteMode:voiceOverEnabled];
+@@ -420,62 +420,62 @@ - (void)voiceOverStateChanged:(BOOL)voiceOverEnabled {
+ - (BOOL)voiceOverStateForTesting {
+   return _voiceOverEnabled;
+ }
+ 
+-// Enables or disables screen reader support for non-VoiceOver assistive
+-// technology (AT), possibly after a delay.
+-//
+-// Now that we directly monitor VoiceOver status, we no longer watch for
+-// changes to AXEnhancedUserInterface for that signal from VO. However, other
+-// AT can set a value for AXEnhancedUserInterface, so we can't ignore it.
+-// Unfortunately, as of macOS Sonoma, we sometimes see spurious changes to
+-// AXEnhancedUserInterface (quick on and off). We debounce by waiting for these
+-// changes to settle down before updating the screen reader state.
+-- (void)enableScreenReaderCompleteModeAfterDelay:(BOOL)enable {
+-  // If VoiceOver is already explicitly enabled, ignore requests from other AT.
+-  if (_voiceOverEnabled) {
+-    return;
++// ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: what an assistive client that is
++// not VoiceOver gets for touching the application element, whether it reads
++// the role or sets AXEnhancedUserInterface. Input methods, input source
++// switchers and launchers set that attribute on whichever application is
++// frontmost, so it says a client is there, not that it is a screen reader:
++// it gets the native APIs. Web contents join when the client reaches a web
++// contents container (RenderWidgetHostViewCocoa). When macOS says Switch
++// Control or Voice Control is on, the client gets everything VoiceOver gets
++// but the screen reader mode, which is VoiceOver's alone (NSWorkspace reports
++// it). The three hold a mode each, so that one of them ending, as VoiceOver
++// does when it quits, leaves what the others asked for; these two never end.
++- (void)enableAccessibilityForAssistiveTechnology {
++  content::BrowserAccessibilityState* state =
++      content::BrowserAccessibilityState::GetInstance();
++  if (!_scoped_accessibility_mode_general) {
++    ui::AXMode mode = _sonomaAccessibilityRefinementsAreActive
++                          ? ui::AXMode(ui::AXMode::kNativeAPIs)
++                          : ui::kAXModeBasic;
++    _scoped_accessibility_mode_general =
++        state->CreateScopedModeForProcess(mode | ui::AXMode::kFromPlatform);
+   }
+-
+-  // If this is a request to disable screen reader support, and we haven't seen
+-  // a corresponding enable request, go ahead and disable.
+-  if (!enable && _AXEnhancedUserInterfaceRequests == 0) {
+-    [self enableScreenReaderCompleteMode:NO];
+-    return;
++  if (!_scoped_accessibility_mode_system &&
++      [self systemAssistiveTechnologyIsOn]) {
++    _scoped_accessibility_mode_system = state->CreateScopedModeForProcess(
++        ui::kAXModeComplete | ui::AXMode::kFromPlatform);
+   }
++}
+ 
+-  // Use a counter to track requests for changes to the screen reader state.
+-  if (enable) {
+-    _AXEnhancedUserInterfaceRequests++;
+-  } else {
+-    _AXEnhancedUserInterfaceRequests--;
++// Switch Control (public), and Voice Control, which has no API: its switch is
++// this preference (checked on macOS 27.4). A key that is missing or cannot be
++// read counts as off. The application's role is read often, so macOS is asked
++// once a second at most: a client that is there keeps asking.
++- (BOOL)systemAssistiveTechnologyIsOn {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (!_systemAssistiveTechnologyAskedAt.is_null() &&
++      now - _systemAssistiveTechnologyAskedAt < base::Seconds(1)) {
++    return NO;
+   }
+-
+-  CHECK(_AXEnhancedUserInterfaceRequests >= 0, base::NotFatalUntil::M162);
+-
+-  // _AXEnhancedUserInterfaceRequests > 0 means we want to enable screen
+-  // reader support, but we'll delay that action until there are no more state
+-  // change requests within a two-second window. Cancel any pending
+-  // performSelector:..., and schedule a new one to restart the countdown.
+-  [NSObject cancelPreviousPerformRequestsWithTarget:self
+-                                           selector:@selector
+-                                           (enableScreenReaderCompleteMode)
+-                                             object:nil];
+-
+-  if (_AXEnhancedUserInterfaceRequests > 0) {
+-    const float kTwoSecondDelay = 2.0;
+-    [self performSelector:@selector(enableScreenReaderCompleteMode)
+-               withObject:nil
+-               afterDelay:kTwoSecondDelay];
++  _systemAssistiveTechnologyAskedAt = now;
++  if (NSWorkspace.sharedWorkspace.switchControlEnabled) {
++    return YES;
+   }
++  CFStringRef domain = CFSTR("com.apple.Accessibility");
++  CFPreferencesAppSynchronize(domain);
++  Boolean valid = false;
++  return CFPreferencesGetAppBooleanValue(CFSTR("CommandAndControlEnabled"),
++                                         domain, &valid) &&
++         valid;
+ }
+ 
+ - (void)accessibilitySetValue:(id)value forAttribute:(NSString*)attribute {
+-  // This is an undocumented attribute that's set when VoiceOver is turned
+-  // on/off. We track VoiceOver state changes using KVO, but monitor this
+-  // attribute in case other ATs use it to request accessibility activation.
+-  if ([attribute isEqualToString:@"AXEnhancedUserInterface"]) {
+-    [self enableScreenReaderCompleteModeAfterDelay:[value boolValue]];
++  if ([attribute isEqualToString:@"AXEnhancedUserInterface"] &&
++      [value boolValue]) {
++    [self enableAccessibilityForAssistiveTechnology];
+   }
+   return [super accessibilitySetValue:value forAttribute:attribute];
+ }
+ 
+@@ -489,18 +489,9 @@ - (NSAccessibilityRole)accessibilityRole {
+   // For non-VoiceOver assistive technology (AT), such as Voice Control, Apple
+   // recommends turning on a11y when an AT accesses the 'accessibilityRole'
+   // property. This function is accessed frequently, so we only change the
+   // accessibility state when accessibility is already disabled.
+-  if (!_scoped_accessibility_mode_general &&
+-      !_scoped_accessibility_mode_voiceover) {
+-    ui::AXMode target_mode = _sonomaAccessibilityRefinementsAreActive
+-                                 ? ui::AXMode::kNativeAPIs
+-                                 : ui::kAXModeBasic;
+-    _scoped_accessibility_mode_general =
+-        content::BrowserAccessibilityState::GetInstance()
+-            ->CreateScopedModeForProcess(target_mode |
+-                                         ui::AXMode::kFromPlatform);
+-  }
++  [self enableAccessibilityForAssistiveTechnology];
+ 
+   return [super accessibilityRole];
+ }
+ 
+diff --git a/content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm b/content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm
+index 30860e09d2840d71fd4c60962c2167ec164e73f3..3206c74980d625150e9fe18c997c86870cdacc71 100644
+--- a/content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm
++++ b/content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm
+@@ -24,8 +24,9 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/trace_event/trace_event.h"
+ #include "components/input/web_input_event_builders_mac.h"
++#include "components/remote_cocoa/app_shim/application_bridge.h"
+ #import "components/remote_cocoa/app_shim/bridged_content_view.h"
+ #include "components/remote_cocoa/app_shim/immersive_mode_controller_cocoa.h"
+ #include "components/remote_cocoa/app_shim/ns_view_ids.h"
+ #import "content/browser/cocoa/system_hotkey_helper_mac.h"
+@@ -2469,11 +2470,50 @@ - (id)accessibilityFocusedUIElement {
+ - (NSArray*)accessibilityChildren {
+   id root = _hostHelper->GetRootBrowserAccessibilityElement();
+   if (root)
+     return @[ root ];
++  // ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: a client walking down from the
++  // window never reads this container's role: with no tree it is not an
++  // accessibility element, so AppKit skips it and asks for what is below
++  // (NSAccessibilityUnignoredChildren). That is where the walk asks for web
++  // content. The tree arrives later; the client's next walk finds it.
++  if (_sonomaAccessibilityRefinementsAreActive) {
++    [self webContentsReachedByAssistiveTechnology:YES];
++  }
+   return nil;
+ }
+ 
++// ZAN_AX_ENHANCED_UI_IS_NOT_A_SCREEN_READER: turns the basic tree on for all
++// web content in the process, so that the client can descend into it. A walk
++// counts once a client has touched the application element (the native APIs
++// are on): nothing but a client's request may turn web content on. Asking the
++// application for its focused element never arrives here.
++- (void)webContentsReachedByAssistiveTechnology:(BOOL)walking {
++  // An installed web app's shell has no BrowserAccessibilityState
++  // (GetInstance() would CHECK): its application object asks the browser, and
++  // is the one that knows whether a client has touched it.
++  if (remote_cocoa::ApplicationBridge::IsOutOfProcessAppShim()) {
++    static BOOL requested = NO;
++    SEL request = NSSelectorFromString(@"webContentsAccessibilityRequested:");
++    if (!requested && [NSApp respondsToSelector:request]) {
++      requested = !walking;
++      [NSApp performSelector:request withObject:@(walking) afterDelay:0];
++    }
++    return;
++  }
++  if (_basic_accessibility_mode) {
++    return;
++  }
++  content::BrowserAccessibilityState* state =
++      content::BrowserAccessibilityState::GetInstance();
++  if (walking &&
++      !state->GetAccessibilityMode().has_mode(ui::AXMode::kNativeAPIs)) {
++    return;
++  }
++  _basic_accessibility_mode = state->CreateScopedModeForProcess(
++      ui::kAXModeBasic | ui::AXMode::kFromPlatform);
++}
++
+ - (NSArray*)accessibilityContents {
+   return self.accessibilityChildren;
+ }
+ 
+@@ -2493,14 +2533,9 @@ - (NSAccessibilityRole)accessibilityRole {
+     // nativeAPI accessibility support. If the AT descends into the AX tree
+     // and arrives here (the web contents container), activate basic support for
+     // all web content in the process so that the AT can descend further into
+     // any web content it needs.
+-    if (!_basic_accessibility_mode) {
+-      _basic_accessibility_mode =
+-          content::BrowserAccessibilityState::GetInstance()
+-              ->CreateScopedModeForProcess(ui::kAXModeBasic |
+-                                           ui::AXMode::kFromPlatform);
+-    }
++    [self webContentsReachedByAssistiveTechnology:NO];
+   }
+ 
+   return NSAccessibilityScrollAreaRole;
+ }

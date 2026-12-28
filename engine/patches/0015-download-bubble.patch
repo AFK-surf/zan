@@ -1,0 +1,42 @@
+diff --git a/chrome/browser/download/bubble/download_bubble_ui_controller.cc b/chrome/browser/download/bubble/download_bubble_ui_controller.cc
+index 1594c55744cc7276cbb969cc5d1e0594ef75a14d..3a65bfa319c8250f1bb921c94acab5a442d7215f 100644
+--- a/chrome/browser/download/bubble/download_bubble_ui_controller.cc
++++ b/chrome/browser/download/bubble/download_bubble_ui_controller.cc
+@@ -54,6 +54,11 @@
+ #include "chrome/browser/safe_browsing/download_protection/download_protection_service.h"
+ #endif
+ 
++// ZAN_DOWNLOAD_BUBBLE_V1: defined in chrome/browser/ui/zan/zan_invar_sidebar.cc.
++namespace zan {
++bool AnnouncesDownloads(BrowserWindowInterface* browser);
++}  // namespace zan
++
+ namespace {
+ 
+ using DownloadCreationType = ::download::DownloadItem::DownloadCreationType;
+@@ -157,6 +162,7 @@ void DownloadBubbleUIController::OnDownloadItemAdded(
+     model.SetActionedOn(false);
+   }
+   display_controller_->OnNewItem(may_show_animation &&
++                                 !zan::AnnouncesDownloads(browser_) &&
+                                  model.ShouldShowDownloadStartedAnimation());
+ }
+ 
+@@ -178,7 +184,7 @@ void DownloadBubbleUIController::OnDownloadItemRemoved(
+ void DownloadBubbleUIController::OnOfflineItemUpdated(const OfflineItem& item) {
+   OfflineItemModel model(offline_manager_, item);
+   bool may_show_details =
+-      model.ShouldShowInBubble() &&
++      !zan::AnnouncesDownloads(browser_) && model.ShouldShowInBubble() &&
+       (browser_ == ProfileBrowserCollection::GetForProfile(profile_.get())
+                        ->GetLastActiveBrowser());
+   // Consider dangerous in-progress downloads to be completed.
+@@ -196,7 +202,7 @@ void DownloadBubbleUIController::OnDownloadItemUpdated(
+     download::DownloadItem* item) {
+   DownloadItemModel model(item);
+   bool may_show_details =
+-      model.ShouldShowInBubble() &&
++      !zan::AnnouncesDownloads(browser_) && model.ShouldShowInBubble() &&
+       (browser_ == ProfileBrowserCollection::GetForProfile(profile_.get())
+                        ->GetLastActiveBrowser());
+   // Consider dangerous in-progress downloads to be completed.

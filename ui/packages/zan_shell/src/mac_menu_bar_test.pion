@@ -1,0 +1,125 @@
+// The macOS menu bar's asks for the sidebar's own panels (`hostUiAction`, counted up in `hostUiActionSeq`;
+// zan_mac_menu_policy.h HostUiActionFor): Window › Library / Boosts and History › View Archive open the Library on
+// their section, Spaces › New Space… opens Create a Space, Tabs › New Folder the folder creator, Tabs › Clear Unpinned
+// Tabs clears, View › Appearance sets the Theme (and tells the host, as Settings does). An ask counted before the
+// surface's first snapshot is never replayed; a private window takes only the Theme; an older host sends none.
+
+import "lg"
+import "ui"
+import "view"
+
+fn mmb_snapshot(extra : String) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{" + extra + "\"hostCaps\":{\"privateWindowV1\":true},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"sp-1\"},{\"id\":3,\"title\":\"Gamma\",\"url\":\"https://gamma.test/\",\"spaceId\":\"sp-1\"}]}",
+  )
+}
+
+fn mmb_ask(seq : Int, action : String, private~ : Bool = false) -> SidebarSnapshot {
+  mmb_snapshot("\"hostUiActionSeq\":\{seq},\"hostUiAction\":\"" + action + "\"," + (if private { "\"isOffTheRecord\":true," } else { "" }))
+}
+
+fn mmb_tester(store : SidebarStore) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=1, keys=1, theme=lg::ui_theme)
+}
+
+test "mac menu bar: the Library opens on the section the menu bar asks for; an old count replays nothing" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5401, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = mmb_tester(store)
+    // (a sidebar made anew finds the host's count already at 3: nothing opens)
+    store.apply_snapshot(mmb_ask(3, "library:archive"))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(!store.library_open.get(), "an ask made before this surface opens nothing")
+    store.apply_snapshot(mmb_ask(3, "library:archive"))
+    t.draw()
+    debug_assert(!store.library_open.get(), "the same count again opens nothing")
+    store.apply_snapshot(mmb_ask(4, "library:archive"))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.library_open.get() && store.library_section.get() == "archive", "History › View Archive: the Library on Archived Tabs")
+    store.apply_snapshot(mmb_ask(5, "library:boosts"))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.library_open.get() && store.library_section.get() == "boosts", "Window › Boosts: the Library on Boosts")
+    store.apply_snapshot(mmb_ask(6, "library:spaces"))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.library_open.get() && store.library_section.get() == "spaces", "Window › Library: the Library on Spaces")
+    t.dispose()
+  })
+}
+
+test "mac menu bar: New Space, New Folder and Clear Unpinned Tabs run the sidebar's own" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5402, fn(m : String, p : String) { if m == "clearToday" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let t = mmb_tester(store)
+    store.apply_snapshot(mmb_snapshot(""))
+    t.draw()
+    store.apply_snapshot(mmb_ask(1, "newSpace"))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.new_space_open.get(), "Spaces › New Space…: Create a Space opens")
+    zan_create_space_abort(store)
+    t.draw()
+    store.apply_snapshot(mmb_ask(2, "newFolder"))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.new_folder_open.get(), "Tabs › New Folder: the folder creator opens")
+    store.apply_snapshot(mmb_ask(3, "clearToday"))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(calls.length() == 1 && calls[0] == "clearToday:{\"ids\":[2,3]}", "Tabs › Clear Unpinned Tabs clears all but the active tab (" + calls.join(" | ") + ")")
+    // (an unknown ask does nothing)
+    store.apply_snapshot(mmb_ask(4, "bogus"))
+    t.draw()
+    debug_assert(calls.length() == 1, "an unknown ask does nothing")
+    t.dispose()
+  })
+}
+
+test "mac menu bar: View › Appearance sets the Theme and tells the host; a private window takes only that" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5403, fn(m : String, p : String) { if m == "setThemeOverride" || m == "clearToday" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let t = mmb_tester(store)
+    store.apply_snapshot(mmb_snapshot("\"isOffTheRecord\":true,"))
+    t.draw()
+    store.apply_snapshot(mmb_ask(1, "theme:dark", private=true))
+    t.draw()
+    debug_assert(store.theme_override.get() == "dark" && zan_theme_override.get() == "dark", "Dark, in every window")
+    debug_assert(calls.length() == 1 && calls[0] == "setThemeOverride:{\"theme\":\"dark\"}", "the host is told (" + calls.join(" | ") + ")")
+    store.apply_snapshot(mmb_ask(2, "theme:light", private=true))
+    t.draw()
+    debug_assert(store.theme_override.get() == "light", "Light")
+    store.apply_snapshot(mmb_ask(3, "theme:system", private=true))
+    t.draw()
+    debug_assert(store.theme_override.get() == "system", "back to System")
+    // A private window has no Library, Spaces or Clear.
+    store.apply_snapshot(mmb_ask(4, "library:spaces", private=true))
+    t.draw()
+    store.apply_snapshot(mmb_ask(5, "newSpace", private=true))
+    t.draw()
+    store.apply_snapshot(mmb_ask(6, "clearToday", private=true))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(!store.library_open.get() && !store.new_space_open.get(), "a private window opens no Library or Create a Space")
+    debug_assert(calls.length() == 3, "nor clears (" + calls.join(" | ") + ")")
+    t.dispose()
+  })
+}
+
+test "mac menu bar: Settings' Theme tells the host too, and an older host's snapshot asks nothing" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5404, fn(m : String, p : String) { if m == "setThemeOverride" { calls.push(p) } }, fn(_, _, _, _) { () })
+    zan_apply_theme_override(store, "dark")
+    zan_apply_theme_override(store, "bogus")
+    debug_assert(calls.length() == 1 && calls[0] == "{\"theme\":\"dark\"}" && store.theme_override.get() == "dark", "one call, for a real Theme")
+    let old = mmb_snapshot("")
+    debug_assert(old.host_ui_action_seq == 0 && old.host_ui_action == "", "a 0.5.9 host's snapshot carries no ask")
+    let asked = mmb_ask(7, "newFolder")
+    debug_assert(asked.host_ui_action_seq == 7 && asked.host_ui_action == "newFolder", "the ask is read")
+  })
+}

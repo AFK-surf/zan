@@ -1,0 +1,226 @@
+// Pure-value unit tests for `OmniDraftHistory` (PR #180 split Part 1).
+
+fn odh_plain(t : String) -> OmniDraft {
+  OmniDraft::{ text: t, accepted_url: None }
+}
+
+fn odh_accepted(t : String, u : String) -> OmniDraft {
+  OmniDraft::{ text: t, accepted_url: Some(u) }
+}
+
+fn odh_expect(opt : Option[OmniDraftEntry], label : String) -> OmniDraftEntry {
+  match opt {
+    Some(e) => e
+    None => {
+      debug_assert(false, "expected Some(OmniDraftEntry) for " + label)
+      OmniDraftEntry::{ draft: odh_plain(""), anchor: 0, caret: 0 }
+    }
+  }
+}
+
+test "OmniDraftHistory: preserves accepted_url across Undo and Redo" {
+  let h = OmniDraftHistory::new()
+  let d0 = odh_plain("")
+  let d1 = odh_plain("wid")
+  let d2 = odh_accepted("www.widget.example/", "http://www.widget.example/")
+  let d3 = odh_plain("www.widget.example/x")
+
+  h.record_edit(d0, 0, 0, d1, 3, 3, true, 100.0)
+  // Accepting inline autocomplete (`www.widget.example/` with hidden http://) is its own step.
+  h.record_edit(d1, 3, 3, d2, 19, 19, false, 150.0)
+  // Typing 'x' after accepted URL clears accepted_url on the new draft.
+  h.record_edit(d2, 19, 19, d3, 20, 20, true, 200.0)
+
+  // Undo 'x' MUST restore full OmniDraft including Some("http://www.widget.example/").
+  let u1 = odh_expect(h.undo(d3, 20, 20), "u1")
+  debug_assert(
+    u1.draft.text == "www.widget.example/" &&
+    u1.draft.accepted_url == Some("http://www.widget.example/") &&
+    u1.anchor == 19 && u1.caret == 19,
+    "Undo after accepted URL edit must restore accepted_url",
+  )
+
+  // Undo again restores plain "wid" (None).
+  let u2 = odh_expect(h.undo(u1.draft, u1.anchor, u1.caret), "u2")
+  debug_assert(
+    u2.draft.text == "wid" && u2.draft.accepted_url is None && u2.anchor == 3 && u2.caret == 3,
+    "Second Undo restores plain 'wid'",
+  )
+
+  // Redo restores full accepted OmniDraft (including http://).
+  let r1 = odh_expect(h.redo(u2.draft, u2.anchor, u2.caret), "r1")
+  debug_assert(
+    r1.draft.text == "www.widget.example/" &&
+    r1.draft.accepted_url == Some("http://www.widget.example/") &&
+    r1.anchor == 19 && r1.caret == 19,
+    "Redo after Undo must restore accepted_url",
+  )
+
+  // Redo again restores "www.widget.example/x".
+  let r2 = odh_expect(h.redo(r1.draft, r1.anchor, r1.caret), "r2")
+  debug_assert(r2.draft.text == "www.widget.example/x" && r2.draft.accepted_url is None, "Second Redo restores 'x'")
+  debug_assert(h.redo(r2.draft, r2.anchor, r2.caret) is None, "Redo exhausted")
+}
+
+test "OmniDraftHistory: exact UTF-16 span word-boundary splitting on mid-string insert & delete" {
+  let h = OmniDraftHistory::new()
+  // Type "ac", move caret to (1,1), insert " ", then immediately insert "b" (same timestamp).
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("ac"), 2, 2, true, 100.0)
+  h.record_edit(odh_plain("ac"), 1, 1, odh_plain("a c"), 2, 2, true, 110.0)
+  h.record_edit(odh_plain("a c"), 2, 2, odh_plain("a bc"), 3, 3, true, 120.0)
+
+  // Undo MUST revert only "b" -> "a c" (preserving the space separator), matching Invar editor_undo.pion!
+  let u1 = odh_expect(h.undo(odh_plain("a bc"), 3, 3), "mid-u1")
+  debug_assert(u1.draft.text == "a c" && u1.anchor == 2 && u1.caret == 2, "mid-string word boundary undo got '\{u1.draft.text}'")
+
+  let u2 = odh_expect(h.undo(u1.draft, u1.anchor, u1.caret), "mid-u2")
+  debug_assert(u2.draft.text == "ac" && u2.anchor == 1 && u2.caret == 1, "second undo restores 'ac' (1,1)")
+
+  let u3 = odh_expect(h.undo(u2.draft, u2.anchor, u2.caret), "mid-u3")
+  debug_assert(u3.draft.text == "" && u3.anchor == 0 && u3.caret == 0, "third undo restores empty")
+
+  // Contiguous word typing + punctuation split at trailing end: "foo" + "." + "bar" -> Undo removes "bar" first.
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("foo"), 3, 3, true, 100.0)
+  h.record_edit(odh_plain("foo"), 3, 3, odh_plain("foo."), 4, 4, true, 110.0)
+  h.record_edit(odh_plain("foo."), 4, 4, odh_plain("foo.bar"), 7, 7, true, 120.0)
+  let p1 = odh_expect(h.undo(odh_plain("foo.bar"), 7, 7), "punct-p1")
+  debug_assert(p1.draft.text == "foo.", "punctuation separator splits 'bar' from 'foo.': got '\{p1.draft.text}'")
+
+  // Inserting -> Deleting switch starts a new undo step even within < 1000ms.
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("abcd"), 4, 4, true, 100.0)
+  h.record_edit(odh_plain("abcd"), 4, 4, odh_plain("abc"), 3, 3, true, 120.0)
+  let d1 = odh_expect(h.undo(odh_plain("abc"), 3, 3), "del-d1")
+  debug_assert(d1.draft.text == "abcd" && d1.caret == 4, "delete creates separate step from insert")
+}
+
+test "OmniDraftHistory: IME composition commit boundary, 1000ms pause, run cap, UTF-16 surrogates, and clear" {
+  let h = OmniDraftHistory::new()
+  // Rapid "q" followed immediately by IME composition ("ni" -> commit "你", typing=true, composing=true)
+  // + break_run() at composition end -> Undo restores "q" (never empties field!).
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("q"), 1, 1, true, 100.0)
+  h.break_run()
+  h.record_edit(odh_plain("q"), 1, 1, odh_plain("q你"), 2, 2, true, 105.0, composing=true)
+  h.break_run()
+  let u_ime = odh_expect(h.undo(odh_plain("q你"), 2, 2), "u_ime")
+  debug_assert(u_ime.draft.text == "q" && u_ime.anchor == 1 && u_ime.caret == 1, "IME commit undo must restore 'q', got '\{u_ime.draft.text}'")
+
+  // Subsequent rapid typing after an IME commit must NOT coalesce into the IME step.
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("你"), 1, 1, true, 100.0, composing=true)
+  h.break_run()
+  h.record_edit(odh_plain("你"), 1, 1, odh_plain("你a"), 2, 2, true, 105.0)
+  let u_after_ime = odh_expect(h.undo(odh_plain("你a"), 2, 2), "u_after_ime")
+  debug_assert(u_after_ime.draft.text == "你", "typing after IME commit is its own step")
+
+  // Pause boundary matrix matching Invar editor_undo.pion (`now - last.at <= 1000.0`):
+  // 999ms and exact 1000ms coalesce; 1001ms splits.
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("a"), 1, 1, true, 250.0)
+  h.record_edit(odh_plain("a"), 1, 1, odh_plain("ab"), 2, 2, true, 1249.0)
+  debug_assert(odh_expect(h.undo(odh_plain("ab"), 2, 2), "u_999").draft.text == "", "999ms coalesces")
+
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("a"), 1, 1, true, 250.0)
+  h.record_edit(odh_plain("a"), 1, 1, odh_plain("ab"), 2, 2, true, 1250.0)
+  debug_assert(odh_expect(h.undo(odh_plain("ab"), 2, 2), "u_1000").draft.text == "", "exact 1000ms coalesces")
+
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("wid"), 3, 3, true, 250.0)
+  h.record_edit(odh_plain("wid"), 3, 3, odh_plain("widg"), 4, 4, true, 1251.0)
+  let u_pause = odh_expect(h.undo(odh_plain("widg"), 4, 4), "u_pause")
+  debug_assert(u_pause.draft.text == "wid" && u_pause.caret == 3, "1001ms pause splits undo step")
+
+  // Sub-1000ms contiguous word chars coalesce into one step ("w" + "i" + "d" -> Undo -> "").
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("w"), 1, 1, true, 100.0)
+  h.record_edit(odh_plain("w"), 1, 1, odh_plain("wi"), 2, 2, true, 150.0)
+  h.record_edit(odh_plain("wi"), 2, 2, odh_plain("wid"), 3, 3, true, 200.0)
+  let u_burst = odh_expect(h.undo(odh_plain("wid"), 3, 3), "u_burst")
+  debug_assert(u_burst.draft.text == "", "sub-1000ms burst coalesces cleanly")
+
+  // Non-BMP UTF-16 surrogate pair mid-string insert ("😀c" -> "😀 c" -> "😀 bc").
+  h.clear()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("😀c"), 3, 3, true, 100.0)
+  h.record_edit(odh_plain("😀c"), 2, 2, odh_plain("😀 c"), 3, 3, true, 110.0)
+  h.record_edit(odh_plain("😀 c"), 3, 3, odh_plain("😀 bc"), 4, 4, true, 120.0)
+  let u_emoji = odh_expect(h.undo(odh_plain("😀 bc"), 4, 4), "u_emoji")
+  debug_assert(u_emoji.draft.text == "😀 c" && u_emoji.caret == 3, "UTF-16 surrogate mid-insert splits on space")
+
+  // Depth cap (<= 1000) & clear() for Profile/session reset.
+  h.clear()
+  let mut k = 0
+  while k < 1005 {
+    let prev = odh_plain("s" + k.to_string())
+    let next = odh_plain("s" + (k + 1).to_string())
+    h.record_edit(prev, 0, 0, next, 0, 0, false, (k * 10).to_double())
+    k += 1
+  }
+  debug_assert(h.undo_len() == 1000, "undo stack capped at 1000, got \{h.undo_len()}")
+  h.clear()
+  debug_assert(h.undo_len() == 0 && h.redo_len() == 0 && h.undo(odh_plain("x"), 1, 1) is None, "clear empties history")
+}
+
+test "OmniDraftHistory: IME selection replacement (plain + accepted_url), adjacent candidates, and cancel" {
+  // 1) Reversed mid-string selection "旧" (2,1) in "a旧b" replaced via IME preedit + commit >1000ms later
+  //    MUST undo in a single step back to "a旧b" (2,1), matching Invar editor_undo.pion.
+  let h = OmniDraftHistory::new()
+  h.break_run()
+  h.record_edit(odh_plain("a旧b"), 2, 1, odh_plain("ab"), 1, 1, true, 16.0, composing=true)
+  h.record_edit(odh_plain("ab"), 1, 1, odh_plain("a你b"), 2, 2, true, 1116.0, composing=true)
+  h.break_run()
+  let u1 = odh_expect(h.undo(odh_plain("a你b"), 2, 2), "ime-sel-u1")
+  debug_assert(
+    u1.draft.text == "a旧b" && u1.anchor == 2 && u1.caret == 1,
+    "single undo restores reversed selection replaced by IME, got '\{u1.draft.text}' (\{u1.anchor},\{u1.caret})",
+  )
+  debug_assert(h.undo(u1.draft, u1.anchor, u1.caret) is None, "no intermediate preedit step on stack")
+
+  // 2) IME replacing selection inside an accepted URL ("old.example/" with hidden "http://old.example/"):
+  //    preedit deletes "old" (clearing accepted_url) -> commit "新" -> single undo restores whole accepted draft + (3,0).
+  h.clear()
+  let accepted = odh_accepted("old.example/", "http://old.example/")
+  h.break_run()
+  h.record_edit(accepted, 3, 0, odh_plain(".example/"), 0, 0, true, 1.0, composing=true)
+  h.record_edit(odh_plain(".example/"), 0, 0, odh_plain("新.example/"), 1, 1, true, 1200.0, composing=true)
+  h.break_run()
+  let u_acc = odh_expect(h.undo(odh_plain("新.example/"), 1, 1), "ime-acc-u1")
+  debug_assert(
+    u_acc.draft.text == "old.example/" &&
+    u_acc.draft.accepted_url == Some("http://old.example/") &&
+    u_acc.anchor == 3 && u_acc.caret == 0,
+    "single undo restores accepted_url + selection before IME replacement",
+  )
+
+  // 3) Adjacent independent IME candidates remain separate undo steps when bracketed by break_run().
+  h.clear()
+  h.break_run()
+  h.record_edit(odh_plain(""), 0, 0, odh_plain("你"), 1, 1, true, 10.0, composing=true)
+  h.break_run()
+  h.break_run()
+  h.record_edit(odh_plain("你"), 1, 1, odh_plain("你好"), 2, 2, true, 20.0, composing=true)
+  h.break_run()
+  let u_c2 = odh_expect(h.undo(odh_plain("你好"), 2, 2), "ime-adj-c2")
+  debug_assert(u_c2.draft.text == "你" && u_c2.caret == 1, "first undo reverts only second IME candidate")
+  let u_c1 = odh_expect(h.undo(u_c2.draft, u_c2.anchor, u_c2.caret), "ime-adj-c1")
+  debug_assert(u_c1.draft.text == "" && u_c1.caret == 0, "second undo reverts first IME candidate")
+
+  // 4) IME cancel after selection delete + subsequent plain typing remain separate steps,
+  //    and second undo still recovers the original accepted URL + selection.
+  h.clear()
+  h.break_run()
+  h.record_edit(accepted, 3, 0, odh_plain(".example/"), 0, 0, true, 10.0, composing=true)
+  // User cancels composition (no commit), then types "x".
+  h.break_run()
+  h.record_edit(odh_plain(".example/"), 0, 0, odh_plain("x.example/"), 1, 1, true, 15.0)
+  let u_cancel_type = odh_expect(h.undo(odh_plain("x.example/"), 1, 1), "ime-cancel-type")
+  debug_assert(u_cancel_type.draft.text == ".example/" && u_cancel_type.draft.accepted_url is None, "undo plain typing after cancelled IME")
+  let u_cancel_sel = odh_expect(h.undo(u_cancel_type.draft, u_cancel_type.anchor, u_cancel_type.caret), "ime-cancel-sel")
+  debug_assert(
+    u_cancel_sel.draft.text == "old.example/" &&
+    u_cancel_sel.draft.accepted_url == Some("http://old.example/") &&
+    u_cancel_sel.anchor == 3 && u_cancel_sel.caret == 0,
+    "second undo restores pre-IME accepted draft & selection",
+  )
+}

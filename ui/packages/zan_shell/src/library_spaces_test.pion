@@ -1,0 +1,725 @@
+// The Library's Spaces as columns: where the Library is wide enough for one beside its rail each Space is a column on
+// its own ground listing what it holds, the page moved aside for as many as the window has room for; a press on one
+// goes to it; its pen, its icon, its … and a secondary press edit it where it is (name, icon, theme, Delete Space asked
+// again). A sidebar the host cannot move the page for keeps the list.
+
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+/// The Library's three Spaces (two of the Profile in use, one of another) on a host that edits Spaces and moves the
+/// page aside, in a window `window` wide, the surface `docked` wide without the push it shows (0: none).
+fn lib_cols_store(id : Int, calls : Array[String], window~ : Int = 1280, docked~ : Int = 240, active~ : String = "") -> SidebarStore {
+  let store = SidebarStore::new(id, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(lib_cols_snapshot(window, docked, active))
+  store
+}
+
+fn lib_cols_snapshot(window : Int, docked : Int, active : String) -> SidebarSnapshot {
+  let push = if docked > 0 { ",\"sidebarPushDocked\":\{docked}" } else { "" }
+  let snap = lib_snapshot(extra=",\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true}" + push + ",\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":\{window},\"windowHeight\":720")
+  if active != "" { SidebarSnapshot::{ ..snap, active_space_id: active } } else { snap }
+}
+
+fn lib_cols_open(t : ui::Tester) -> Unit {
+  lib_open(t, section="Spaces")
+}
+
+test "Library Spaces columns: a 240pt sidebar asks for three columns' width; each Space a 240pt column in order, 24pt apart, on its own ground, listing its tabs" {
+  with_zan_test_globals(fn() {
+    debug_assert(zan_lib_cols_w(1, add=false) == 372.0 && zan_lib_cols_w(3, add=false) == 900.0 && zan_lib_cols_w(7, add=false) == 1956.0, "the widths of 1, 3 and 7 columns without +")
+    debug_assert(zan_lib_cols_w(1) == 432.0 && zan_lib_cols_w(3) == 960.0 && zan_lib_cols_w(7) == 2016.0, "the widths of 1, 3 and 7 columns with +")
+    debug_assert(!zan_lib_cols_on(320.0) && zan_lib_cols_on(372.0) && zan_lib_cols_on(ZAN_LIB_MIN_W), "columns from where one fits")
+    // (asked for as the section is shown: 960 - 240)
+    let asks : Array[String] = []
+    let narrow = lib_cols_store(5801, asks, docked=0)
+    let tn = lib_tester(narrow, 240.0)
+    tn.draw()
+    lib_cols_open(tn)
+    debug_assert(lib_push_calls(asks) == ["setSidebarPush:{\"extra\":176}", "setSidebarPush:{\"extra\":720}"], "the Library's width, then the columns': " + asks.join(" "))
+    tn.dispose()
+    // (a window with room for less: all it can give, the columns scrolled across)
+    let small : Array[String] = []
+    let tight = lib_cols_store(5802, small, window=800, docked=0)
+    let ts = lib_tester(tight, 240.0)
+    ts.draw()
+    lib_cols_open(ts)
+    debug_assert(lib_push_calls(small).length() == 2 && lib_push_calls(small)[1] == "setSidebarPush:{\"extra\":504}", "held to the window: " + small.join(" "))
+    ts.dispose()
+
+    let calls : Array[String] = []
+    let store = lib_cols_store(5803, calls)
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let mut last = 88.0
+    for name in ["Home", "Work", "Reading"] {
+      let col = t.get(view::Role::Group, label="Space " + name + " Column")
+      let (cx, _, cw, ch) = col.rect
+      debug_assert(cw == ZAN_LIB_COL_W && ch > 400.0, "'\{name}': a column 240pt wide, as tall as the Library has (\{cw}x\{ch})")
+      debug_assert(if last == 88.0 { cx >= last + 12.0 } else { cx == last + ZAN_LIB_COL_GAP }, "'\{name}': after the one before, 24pt apart (\{cx} after \{last})")
+      last = cx + cw
+      debug_assert(t.query(view::Role::Button, label="Space " + name, within=col) is Some(_) && t.query(view::Role::Button, label="Open Space " + name, within=col) is Some(_), "'\{name}': its name and what it holds, each a press to it")
+    }
+    debug_assert(last <= 960.0, "all three inside the Library (\{last})")
+    let add_btn = t.get(view::Role::Button, label="New Space")
+    let (ax, ay, aw, ah) = add_btn.rect
+    let (_, ry, _, rh) = t.get(view::Role::Group, label="Space Reading Column").rect
+    debug_assert(aw == ZAN_LIB_ADD_W && ah == ZAN_LIB_ADD_W && ax == last + ZAN_LIB_COL_GAP && ax + aw <= 960.0, "+ button 36x36, 24pt after last column (\{ax}, \{aw} after \{last})")
+    let mid_diff = (ay + ah / 2.0) - (ry + rh / 2.0)
+    debug_assert(mid_diff >= -1.0 && mid_diff <= 1.0, "+ button vertically centred beside columns (diff=\{mid_diff})")
+    let ground = fn(sid : String) { shell_ui::shell_space_stops_of(zan_space_theme_of(store, sid), false)[0] }
+    debug_assert(ground("sp-a") != ground("sp-b") && ground("sp-b") != ground("sp-c"), "each on its own Space's ground")
+    // (the Space shown lists its two tabs; one of another Profile says where its tabs are)
+    for txt in ["Alpha", "Beta", "Current", "Studio", "Its tabs are in another Profile"] {
+      debug_assert(t.find(txt) is Some(_), "'\{txt}' in its column")
+    }
+    debug_assert(lib_rows(t, "Space ") == ["Space Home", "Space Work", "Space Reading"] || lib_rows(t, "Space ").length() == 3, "one press to each Space, its column's (no list beside them): " + lib_rows(t, "Space ").join(","))
+    fd_audit(t, "library spaces columns 900")
+    // (found by name: the others' columns go)
+    t.act(view::Role::TextField, view::Action::SetText("wor"), label="Search Library")
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Space Work Column") is Some(_) && t.query(view::Role::Group, label="Space Home Column") is None, "the search leaves the Spaces it finds")
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: a press goes to the Space and closes the Library; only the Profile in use's Spaces are edited; the pen renames in the column" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_cols_store(5804, calls)
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    for name in ["Home", "Work"] {
+      for lbl in ["Edit Space " + name, "Change Icon of Space " + name, "More for Space " + name] {
+        debug_assert(t.query(view::Role::Button, label=lbl) is Some(_), "'\{lbl}' on its column")
+      }
+    }
+    for lbl in ["Edit Space Reading", "Change Icon of Space Reading", "More for Space Reading"] {
+      debug_assert(t.query(view::Role::Button, label=lbl) is None, "'\{lbl}': another Profile's Space is not edited here")
+    }
+    calls.clear()
+    t.click(view::Role::Button, label="Edit Space Work")
+    t.run_for(200.0)
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    debug_assert(t.query(view::Role::Group, label="Edit Space Work", within=work) is Some(_), "the editor in its column")
+    t.act(view::Role::TextField, view::Action::SetText("Office"), label="Space Name")
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls == ["updateSpace:" + json_obj_update_space("sp-b", Some("Office"), None)], "the name sent once: " + calls.join(","))
+    // (left: Escape closes the editor, the column's head back)
+    zan_space_edit_close(store)
+    t.run_for(100.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Open Space Work")
+    t.run_for(400.0)
+    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")) && !store.library_open.get(), "gone to, the Library closed: " + calls.join(","))
+    debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"], "the page back as it closes: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: … and a secondary press open the Space's menu; its theme (another Space gone to first), Delete Space asked in the window's dialog, never the last one" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_cols_store(5805, calls)
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    calls.clear()
+    // The Space shown: its theme editor at once.
+    t.click(view::Role::Button, label="More for Space Home")
+    t.run_for(300.0)
+    let menu = t.get(view::Role::Menu, label="Space")
+    for lbl in ["Rename…", "Edit Theme Color…", "Delete Space"] {
+      debug_assert(t.query(view::Role::Button, label=lbl, within=menu) is Some(_), "'\{lbl}' in the menu")
+    }
+    fd_audit(t, "library spaces column menu")
+    msp_assert_rows(t, "Space", ["Delete Space"])
+    t.click(view::Role::Button, label="Edit Theme Color…")
+    t.run_for(300.0)
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("spaceTheme", "all")] && t.query(view::Role::Menu, label="Space") is None, "the shown Space's theme, the menu closed: " + calls.join(","))
+    // Another Space: gone to, its theme editor once the window shows it.
+    calls.clear()
+    let (wx, wy, ww, wh) = t.get(view::Role::Group, label="Space Work Column").rect
+    t.right_click(wx + ww / 2.0, wy + wh - 80.0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Menu, label="Space") is Some(_), "a secondary press on the column opens its menu")
+    t.click(view::Role::Button, label="Edit Theme Color…")
+    t.run_for(300.0)
+    debug_assert(calls == ["showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")], "the Space gone to first: " + calls.join(","))
+    store.apply_snapshot(lib_cols_snapshot(1280, 240, "sp-b"))
+    t.run_for(100.0)
+    debug_assert(calls.length() == 2 && calls[1] == "openCommandOverlay:" + json_obj_overlay("spaceTheme", "all"), "its theme once it is shown: " + calls.join(","))
+    // Delete Space: the menu closes and the window's dialog is asked for, nothing deleted by the menu itself.
+    calls.clear()
+    t.click(view::Role::Button, label="More for Space Home")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Delete Space")
+    t.run_for(300.0)
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_SPACE_DELETE_INTENT, "all")], "the dialog asked for: " + calls.join(","))
+    debug_assert(t.query(view::Role::Menu, label="Space") is None && zan_delete_asked(store) == Some(ZanDeleteAsk::Space("sp-a")), "the menu closed, the ask waiting on the Space")
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: a Space is put in a new place among the Profile in use's by its handle or its menu's Move rows, shown at once and asked of the host once" {
+  with_zan_test_globals(fn() {
+    // (among the movable ones alone: another Profile's keeps its place, the ends stop)
+    let movable = fn(id : String) { id != "x" }
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "a", 1) == ["b", "x", "a", "c"], "one place on, past another Profile's")
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "c", -2) == ["c", "x", "a", "b"], "two places back")
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "a", 9) == ["b", "x", "c", "a"], "past the end: at the end")
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "a", -1) == ["a", "x", "b", "c"] && zan_lib_space_moved(["a", "x", "b"], movable, "x", 1) == ["a", "x", "b"], "the first goes no further back, another Profile's not at all")
+
+    let caps = ",\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true,\"reorderSpacesV1\":true},\"sidebarPushDocked\":240,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720"
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5806, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_snapshot(extra=caps))
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    let x_of = fn(name : String) { t.get(view::Role::Group, label="Space " + name + " Column").rect.0 }
+    debug_assert(x_of("Home") < x_of("Work") && x_of("Work") < x_of("Reading"), "as the host lists them")
+    debug_assert(t.query(view::Role::Button, label="Move Space Home") is Some(_) && t.query(view::Role::Button, label="Move Space Reading") is None, "a handle on the Profile in use's Spaces alone")
+    // The menu: Home, the first, only goes right.
+    calls.clear()
+    t.click(view::Role::Button, label="More for Space Home")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Move Right") is Some(_) && t.query(view::Role::Button, label="Move Left") is None, "the first Space moves right alone")
+    t.click(view::Role::Button, label="Move Right")
+    t.run_for(300.0)
+    debug_assert(calls == ["reorderSpaces:{\"ids\":[\"sp-b\",\"sp-a\"]}"], "asked once, the movable Spaces in their new order: " + calls.join(","))
+    debug_assert(x_of("Work") < x_of("Home") && x_of("Home") < x_of("Reading"), "shown at once, another Profile's in its place")
+    // The handle: Home dragged back before Work.
+    calls.clear()
+    let (hx, hy, hw, hh) = t.get(view::Role::Button, label="Move Space Home").rect
+    t.drag(hx + hw / 2.0, hy + hh / 2.0, hx + hw / 2.0 - 250.0, hy + hh / 2.0, steps=12)
+    t.run_for(300.0)
+    debug_assert(calls == ["reorderSpaces:{\"ids\":[\"sp-a\",\"sp-b\"]}"], "dragged one place back: " + calls.join(","))
+    debug_assert(x_of("Home") < x_of("Work"), "and shown so")
+    // (a short drag puts it back where it was, nothing asked)
+    calls.clear()
+    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="Move Space Home").rect
+    t.drag(gx + gw / 2.0, gy + gh / 2.0, gx + gw / 2.0 + 60.0, gy + gh / 2.0, steps=6)
+    t.run_for(300.0)
+    debug_assert(calls.length() == 0 && x_of("Home") < x_of("Work"), "a short drag: nothing asked: " + calls.join(","))
+    fd_audit(t, "library spaces columns reorder")
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: the trailing glass + closes the Library to Create a Space in the sidebar, and is hidden in private windows" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = lib_cols_store(if dark { 5809 } else { 5808 }, calls)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        lg::provide_dark(root, Some(dark))
+        build_sidebar_view(root, store)
+      }, w=1200.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      lib_cols_open(t)
+      let tag = if dark { "dark" } else { "light" }
+      fd_audit(t, "library spaces add " + tag)
+      lg::assert_no_nested_glass(t, label="library spaces add glass " + tag)
+      calls.clear()
+      t.click(view::Role::Button, label="New Space")
+      // (one into the other: what the Library covered, the tabs at the sidebar's start, is never seen on the way)
+      let mut tabs = 0.0
+      let mut library = 0
+      for _i in 0..<30 {
+        t.run_for(16.0)
+        for d in t.drawn() {
+          if d.words == "Beta" && d.x < 88.0 && d.alpha > tabs { tabs = d.alpha }
+          if d.words == "Archived Tabs" && d.alpha > 0.0 && d.alpha < 1.0 { library += 1 }
+        }
+      }
+      debug_assert(tabs < 0.01, "\{tag}: no flash of the tabs between the two (\{tabs})")
+      debug_assert(library > 2, "\{tag}: the Library fades out, never cut off (\{library})")
+      debug_assert(!store.library_open.get() && zan_create_space_on(store), "\{tag}: the Library goes, Create a Space is up")
+      debug_assert(t.query(view::Role::Group, label="Library") is None && t.query(view::Role::Region, label="Create a Space") is Some(_), "\{tag}: only the form is left in the sidebar")
+      debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"], "\{tag}: the page comes back: " + calls.join(","))
+      // (the keys are its name field's at once, never back on the button that opened the Library)
+      t.type_text("Garden")
+      debug_assert(store.sidebar_new_space_field.text() == "Garden", "\{tag}: typing names the Space (" + store.sidebar_new_space_field.text() + ")")
+      t.key(ui::key_escape)
+      t.run_for(400.0)
+      debug_assert(!store.library_open.get() && !zan_create_space_on(store), "\{tag}: Escape goes back to the tabs, not to the Library")
+      t.dispose()
+    }
+    // Private window: no + button, and width push excludes it.
+    let otr_calls : Array[String] = []
+    let otr = SidebarStore::new(5810, fn(m : String, p : String) { if m != "setFrameColor" { otr_calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    otr.apply_snapshot(lib_snapshot(extra=",\"isOffTheRecord\":true,\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true},\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720"))
+    let to = lib_tester(otr, 900.0)
+    to.draw()
+    lib_cols_open(to)
+    debug_assert(to.query(view::Role::Button, label="New Space") is None, "no + button in a private window")
+    to.dispose()
+  })
+}
+
+/// The card `inner` (a menu's or a picker's own box) stands in: what is drawn round it with a card's corners, the
+/// smallest such.
+fn lib_card_drawn(t : ui::Tester, inner : (Double, Double, Double, Double)) -> Option[view::Drawn] {
+  let (x, y, w, h) = inner
+  let mut best : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.radius == CTX_CARD_R && d.alpha > 0.5 && d.x <= x + 0.5 && d.y <= y + 0.5 && d.x + d.w >= x + w - 0.5 && d.y + d.h >= y + h - 0.5 {
+      match best {
+        Some(b) if b.w * b.h <= d.w * d.h => ()
+        _ => best = Some(d)
+      }
+    }
+  }
+  best
+}
+
+/// How many of `glass` (Tester::drawn_glass) are liquid (kind 6) and lie over the middle of `rect`: a control's own
+/// glass, or the card's round a menu or a picker.
+fn lib_liquid_over(glass : Array[(Double, Double, Double, Double, Int, Int)], rect : (Double, Double, Double, Double)) -> Int {
+  let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0)
+  let mut n = 0
+  for g in glass {
+    let (x, y, w, h, kind, _) = g
+    if kind == 6 && x <= cx && cx <= x + w && y <= cy && cy <= y + h { n += 1 }
+  }
+  n
+}
+
+test "Library Spaces columns: the + is Liquid Glass and a column's menu is a glass card, over the sidebar's own ground and over the host's (a translucent window) alike, kept as the ground changes hands; on macOS and on Windows, light and dark" {
+  with_zan_test_globals(fn() {
+    let mut id = 5830
+    for c in [(false, false), (true, false), (false, true), (true, true)] {
+      let (translucent, windows) = c
+      for dark in [false, true] {
+        id += 1
+        let tag = (if translucent { "translucent" } else { "opaque" }) + (if windows { ", Windows" } else { ", macOS" }) + (if dark { ", dark" } else { ", light" })
+        let snap = SidebarSnapshot::{ ..lib_cols_snapshot(1280, 240, ""), dark_mode: dark, has_dark_mode: true, window_translucent: translucent }
+        let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(snap)
+        if windows { store.composed.set(Some(true)) }
+        let t = if windows {
+          ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=1200.0, h=720.0, platform=3, theme=lg::ui_theme, fanout_limit=64)
+        } else {
+          lib_tester(store, 1200.0)
+        }
+        t.draw()
+        lib_cols_open(t)
+        debug_assert((lib_slabs(t, 1200.0) == 0) == translucent, "\{tag}: the ground under the Library is the host's only where the window is translucent (\{lib_slabs(t, 1200.0)})")
+
+        // The + after the last column: the Library's one glass at rest, a 36pt round of liquid glass on either ground.
+        let add = t.get(view::Role::Button, label="New Space").rect
+        let rest = t.drawn_glass()
+        debug_assert(rest.length() == 1 && lib_liquid_over(rest, add) == 1, "\{tag}: the + is the Library's one glass at rest, liquid (\{rest.length()}, \{lib_liquid_over(rest, add)})")
+        let mut lenses = 0
+        for d in t.drawn() {
+          if d.w == ZAN_LIB_ADD_W && d.h == ZAN_LIB_ADD_W && d.x >= add.0 - 0.5 && d.x + d.w <= add.0 + add.2 + 0.5 {
+            if d.glass is Some(g) && g.liquid && !g.ground_only { lenses += 1 }
+          }
+        }
+        debug_assert(lenses == 1, "\{tag}: the + is drawn as liquid glass, never as a ground of its own (\{lenses})")
+
+        // A column's menu: a glass card on either ground.
+        t.click(view::Role::Button, label="More for Space Home")
+        t.run_for(300.0)
+        let menu = t.get(view::Role::Menu, label="Space").rect
+        let open = t.drawn_glass()
+        debug_assert(open.length() == 2 && lib_liquid_over(open, menu) == 1, "\{tag}: the menu's card is liquid glass beside the + (\{open.length()}, \{lib_liquid_over(open, menu)})")
+        debug_assert(lib_card_drawn(t, menu) is Some(d) && d.glass is Some(g) && g.liquid && !g.ground_only, "\{tag}: the menu's card is glass, not its ground alone")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="library space menu " + tag)
+        lg::assert_no_nested_glass(t, label="library space menu " + tag)
+
+        // The ground changing hands under the open menu (the window made translucent, or no longer): the card stays
+        // as it is, glass, still open.
+        store.apply_snapshot(SidebarSnapshot::{ ..snap, window_translucent: !translucent })
+        t.run_for(300.0)
+        let turned = t.drawn_glass()
+        debug_assert(t.query(view::Role::Menu, label="Space") is Some(_) && turned.length() == 2 && lib_liquid_over(turned, menu) == 1, "\{tag}: the ground changed hands under the open menu, its card glass still (\{turned.length()})")
+        store.apply_snapshot(snap)
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Menu, label="Space") is Some(_) && t.drawn_glass().length() == 2, "\{tag}: and back (\{t.drawn_glass().length()})")
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+        debug_assert(t.query(view::Role::Menu, label="Space") is None, "\{tag}: Escape closes the menu")
+        t.dispose()
+      }
+    }
+  })
+}
+
+/// What is drawn at `rect` (a button's own node, a column's): the first drawn there.
+fn lib_drawn_at(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if (d.x - rect.0).abs() < 0.01 && (d.y - rect.1).abs() < 0.01 && (d.w - rect.2).abs() < 0.01 && (d.h - rect.3).abs() < 0.01 { return Some(d) }
+  }
+  None
+}
+
+fn lib_spaces_rich_snapshot(projects_collapsed~ : Bool = false) -> SidebarSnapshot {
+  let col_s = if projects_collapsed { "true" } else { "false" }
+  let raw = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12,\"sidebarWidth\":240,\"sidebarPushDocked\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720,\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true,\"reorderSpacesV1\":true}," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"},{\"id\":\"Studio\",\"name\":\"Studio\"}]," +
+    "\"spaces\":[" +
+      "{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\",\"icon\":\"icon:home\",\"theme\":{\"points\":[{\"x\":0.2,\"y\":0.2,\"color\":\"#4F46E5\"},{\"x\":0.8,\"y\":0.8,\"color\":\"#EC4899\"}],\"mode\":\"auto\",\"grain\":0.7,\"intensity\":0.8}}," +
+      "{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\",\"icon\":\"icon:briefcase\",\"theme\":{\"points\":[{\"x\":0.3,\"y\":0.3,\"color\":\"#059669\"},{\"x\":0.7,\"y\":0.7,\"color\":\"#0EA5E9\"}],\"mode\":\"light\",\"grain\":0.5,\"intensity\":0.7}}," +
+      "{\"id\":\"sp-c\",\"name\":\"Reading\",\"profileId\":\"Studio\",\"icon\":\"icon:book\",\"theme\":{\"points\":[{\"x\":0.5,\"y\":0.5,\"color\":\"#D97706\"}],\"mode\":\"dark\",\"grain\":0.4,\"intensity\":0.7}}" +
+    "]," +
+    "\"folders\":[" +
+      "{\"id\":\"f-proj\",\"name\":\"Projects\",\"spaceId\":\"sp-a\",\"parentId\":\"\",\"collapsed\":" + col_s + ",\"items\":[{\"id\":\"fi-1\",\"title\":\"Saved Ref\",\"url\":\"https://ref.example.com/\"}]}," +
+      "{\"id\":\"f-spec\",\"name\":\"Specs\",\"spaceId\":\"sp-a\",\"parentId\":\"f-proj\",\"collapsed\":false,\"items\":[]}," +
+      "{\"id\":\"f-design\",\"name\":\"Design\",\"spaceId\":\"sp-b\",\"parentId\":\"\",\"collapsed\":false,\"items\":[]}" +
+    "]," +
+    "\"tabs\":[" +
+      "{\"id\":10,\"title\":\"Spec Doc\",\"url\":\"https://spec.example.com/\",\"pinned\":true,\"spaceId\":\"sp-a\",\"folderId\":\"f-spec\"}," +
+      "{\"id\":11,\"title\":\"Dashboard\",\"url\":\"https://dash.example.com/\",\"pinned\":true,\"spaceId\":\"sp-a\"}," +
+      "{\"id\":12,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"}," +
+      "{\"id\":13,\"title\":\"Beta\",\"url\":\"https://beta.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"}," +
+      "{\"id\":14,\"title\":\"Split Left\",\"url\":\"https://left.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\",\"splitId\":\"sp-pair-1\"}," +
+      "{\"id\":15,\"title\":\"Split Right\",\"url\":\"https://right.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\",\"splitId\":\"sp-pair-1\"}," +
+      "{\"id\":20,\"title\":\"Figma\",\"url\":\"https://figma.example.com/\",\"pinned\":true,\"spaceId\":\"sp-b\",\"folderId\":\"f-design\"}," +
+      "{\"id\":21,\"title\":\"Inbox\",\"url\":\"https://inbox.example.com/\",\"pinned\":true,\"spaceId\":\"sp-b\"}," +
+      "{\"id\":22,\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"pinned\":false,\"spaceId\":\"sp-b\"}" +
+    "]}"
+  parse_snapshot_json(raw)
+}
+
+test "Library Spaces columns: real Space ground (gradient+grain), interactive folders, Split View, New Tab, hover close, and tab click across Spaces" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(if dark { 5821 } else { 5820 }, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      store.apply_snapshot(lib_spaces_rich_snapshot())
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        lg::provide_dark(root, Some(dark))
+        build_sidebar_view(root, store)
+      }, w=960.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      lib_cols_open(t)
+      fd_audit(t, if dark { "library spaces rich dark" } else { "library spaces rich light" })
+      // Real folders, nested children, saved folder link, pinned, Split View pair, and non-active Space tabs are all visible.
+      let home = t.get(view::Role::Group, label="Space Home Column")
+      let work = t.get(view::Role::Group, label="Space Work Column")
+      for lbl in ["Projects", "Specs", "Spec Doc", "Saved Ref", "Dashboard", "Alpha", "Beta", "Split Left", "Split Right", "New Tab in Home"] {
+        debug_assert(t.query(view::Role::Button, label=lbl, within=home) is Some(_), "'\{lbl}' interactive in Home column")
+      }
+      for lbl in ["Design", "Figma", "Inbox", "Docs", "New Tab in Work"] {
+        debug_assert(t.query(view::Role::Button, label=lbl, within=work) is Some(_), "'\{lbl}' interactive in Work column")
+      }
+      // Split View pair sits side-by-side on the same row.
+      let (_, ly, _, _) = t.get(view::Role::Button, label="Split Left", within=home).rect
+      let (_, ry, _, _) = t.get(view::Role::Button, label="Split Right", within=home).rect
+      debug_assert((ly - ry).abs() < 1.0, "Split Left and Split Right share one row (\{ly} vs \{ry})")
+      // Clicking a folder toggles collapse without closing the Library.
+      calls.clear()
+      t.click(view::Role::Button, label="Projects", within=home)
+      t.run_for(200.0)
+      debug_assert(store.library_open.get(), "clicking folder keeps Library open")
+      debug_assert(calls == ["toggleFolderCollapsed:{\"id\":\"f-proj\",\"collapsed\":true}"], "folder toggle RPC: " + calls.join(","))
+      store.apply_snapshot(lib_spaces_rich_snapshot(projects_collapsed=true))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Specs", within=home) is None && t.query(view::Role::Button, label="Spec Doc", within=home) is None, "collapsed folder hides nested folder and child tabs")
+      // Hovering a live tab mounts its close button; clicking close does not close Library.
+      debug_assert(t.query(view::Role::Button, label="Close Docs", within=work) is None, "close button unmounted until hover")
+      let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs", within=work).rect
+      t.move_to(dx + dw * 0.5, dy + dh * 0.5)
+      t.run_for(120.0)
+      debug_assert(t.query(view::Role::Button, label="Close Docs", within=work) is Some(_), "close button mounts on hover")
+      calls.clear()
+      t.click(view::Role::Button, label="Close Docs", within=work)
+      t.run_for(120.0)
+      debug_assert(store.library_open.get() && calls == ["closeTab:{\"id\":22}"], "hover close closes tab without closing Library: " + calls.join(","))
+      // Clicking a live tab in a non-active Space closes Library and activates that tab.
+      calls.clear()
+      t.click(view::Role::Button, label="Inbox", within=work)
+      t.run_for(200.0)
+      debug_assert(!store.library_open.get() && calls.contains("activateTab:{\"id\":21}"), "clicking non-active Space tab closes Library and activates it: " + calls.join(","))
+      t.dispose()
+    }
+    // Clicking a saved folder link opens its URL; clicking + New Tab in a non-active Space switches Space and creates a tab.
+    let calls2 : Array[String] = []
+    let store2 = SidebarStore::new(5822, fn(m : String, p : String) { if m != "setFrameColor" { calls2.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store2.apply_snapshot(lib_spaces_rich_snapshot())
+    let t2 = lib_tester(store2, 960.0)
+    t2.draw()
+    lib_cols_open(t2)
+    calls2.clear()
+    t2.click(view::Role::Button, label="Saved Ref")
+    t2.run_for(200.0)
+    debug_assert(!store2.library_open.get() && calls2.contains("createTab:{\"url\":\"https://ref.example.com/\",\"pinned\":true,\"folderId\":\"f-proj\",\"spaceId\":\"sp-a\"}"), "saved folder link opens in-place pinned tab: " + calls2.join(","))
+    lib_cols_open(t2)
+    calls2.clear()
+    t2.click(view::Role::Button, label="New Tab in Work")
+    t2.run_for(200.0)
+    debug_assert(!store2.library_open.get() && calls2.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")) && calls2.contains("openCommandOverlay:" + json_obj_overlay("newTab", "all")), "New Tab in Work switches Space and opens New Tab command bar: " + calls2.join(","))
+    t2.dispose()
+  })
+}
+
+/// The size and weight of the words `txt` as drawn: the first drawn anywhere, or with `within` (the place of a node
+/// that is drawn, a column's) the first drawn inside that node. None where there are none.
+fn lib_words_look(t : ui::Tester, txt : String, within? : (Double, Double, Double, Double)) -> Option[(Double, Int)] {
+  let found = t.drawn_words_found()
+  let mut holder = -1
+  match within {
+    Some(r) => {
+      for i, e in found {
+        let d = e.0
+        if holder < 0 && (d.x - r.0).abs() < 0.01 && (d.y - r.1).abs() < 0.01 && (d.w - r.2).abs() < 0.01 && (d.h - r.3).abs() < 0.01 { holder = i }
+      }
+      if holder < 0 { return None }
+    }
+    None => ()
+  }
+  for e in found {
+    if e.3 != txt { continue }
+    if holder >= 0 {
+      // (held by that node, however deep: up through what holds it as drawn)
+      let mut h = e.1
+      while h >= 0 && h != holder { h = found[h].1 }
+      if h != holder { continue }
+    }
+    return Some((e.0.words_look.size, e.0.words_look.weight))
+  }
+  None
+}
+
+test "Library Spaces columns: a column's rows are set as the sidebar's own are (a tab's size and weight whichever tab is shown, a pinned one's, a folder's, a Split View half's, New Tab's)" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5835, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_spaces_rich_snapshot())
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    t.run_for(300.0)
+    // The sidebar's own words, before the Library lies over them.
+    let names = ["Alpha", "Beta", "Dashboard", "Projects", "Split Left", "New Tab"]
+    let sizes : Array[Double] = []
+    let weights : Array[Int] = []
+    for txt in names {
+      match lib_words_look(t, txt) {
+        Some(l) => { sizes.push(l.0); weights.push(l.1) }
+        None => debug_assert(false, "'\{txt}' among the sidebar's rows")
+      }
+    }
+    debug_assert(sizes[0] == shell_ui::TX_ROW && weights[0] == shell_ui::TX_ROW_WEIGHT && sizes[1] == sizes[0] && weights[1] == weights[0], "a tab's words in the sidebar, shown or not: \{sizes[0]}/\{weights[0]}, \{sizes[1]}/\{weights[1]}")
+    lib_cols_open(t)
+    let home = t.get(view::Role::Group, label="Space Home Column").rect
+    for i, txt in names {
+      match lib_words_look(t, txt, within=home) {
+        Some(l) => debug_assert(l.0 == sizes[i] && l.1 == weights[i], "'\{txt}' in its column as in the sidebar: \{l.0}/\{l.1} for \{sizes[i]}/\{weights[i]}")
+        None => debug_assert(false, "'\{txt}' in the Home column")
+      }
+    }
+    // (the tabs of a Space the window does not show: a tab's words all the same)
+    let work = t.get(view::Role::Group, label="Space Work Column").rect
+    for txt in ["Docs", "Inbox"] {
+      match lib_words_look(t, txt, within=work) {
+        Some(l) => debug_assert(l.0 == sizes[1] && l.1 == weights[1], "'\{txt}' in Work's column as a tab in the sidebar: \{l.0}/\{l.1} for \{sizes[1]}/\{weights[1]}")
+        None => debug_assert(false, "'\{txt}' in the Work column")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: right-click context menus on tabs, folders, and saved links work across all Spaces without closing Library" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5823, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_spaces_rich_snapshot())
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    // 1. Right-click a tab in non-active Space Work: opens Tab context menu with Move to Folder scoped to Work's folders.
+    let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs", within=work).rect
+    t.right_click(dx + dw * 0.5, dy + dh * 0.5)
+    t.run_for(500.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "tab" && store.context_menu_target_id.get() == "22", "tab right-click opens tab menu without closing Library")
+    t.click(view::Role::Button, label="Move to Folder")
+    t.run_for(150.0)
+    // Work's folder "Design" is shown; Home's "Projects" is not mixed into Work's folder picker.
+    let ctx_menu = t.get(view::Role::Region, label="Move to Folder Menu")
+    debug_assert(t.query(view::Role::Button, label="Move to Folder Design", within=ctx_menu) is Some(_), "Move to Folder lists Work's folder Design")
+    debug_assert(t.query(view::Role::Button, label="Move to Folder Projects", within=ctx_menu) is None, "Move to Folder does not list Home's folder Projects")
+    calls.clear()
+    t.click(view::Role::Button, label="Move to Folder Design", within=ctx_menu)
+    t.run_for(150.0)
+    debug_assert(calls == ["moveTabToFolder:{\"id\":22,\"folderId\":\"f-design\",\"spaceId\":\"sp-b\"}"], "Move to Folder targets Work's spaceId: " + calls.join(","))
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "context menu closes after action while Library stays open")
+    // 2. Right-click a folder in Work: opens Folder context menu without closing Library; Escape closes menu first, keeping Library open.
+    let (fx, fy, fw, fh) = t.get(view::Role::Button, label="Design", within=work).rect
+    t.right_click(fx + fw * 0.5, fy + fh * 0.5)
+    t.run_for(500.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "folder" && store.context_menu_target_id.get() == "f-design", "folder right-click opens folder menu")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "first Escape closes context menu without closing Library")
+    // The same menu deletes the folder it opened on, in a Space the window is not showing too, and asks about it again
+    // in the window's dialog (delete_dialog.pion) whatever it holds: Design, holding only an open tab, as Projects,
+    // holding a saved link and a subfolder. The menu deletes nothing itself, and the Library stays open through both.
+    let asks_about = fn(name : String, fid : String, x : Double, y : Double) -> Unit {
+      t.right_click(x, y)
+      t.run_for(500.0)
+      debug_assert(t.query(view::Role::Button, label="Unpack " + name) is None && t.query(view::Role::Button, label="Remove " + name) is None, "one row deletes " + name + ", by one name")
+      calls.clear()
+      t.click(view::Role::Button, label="Delete Folder " + name)
+      t.run_for(150.0)
+      debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")] && zan_delete_asked(store) == Some(ZanDeleteAsk::Folder(fid)), "Delete Folder asks the window's dialog about " + name + ", nothing deleted: " + calls.join(","))
+      debug_assert(store.library_open.get() && store.context_menu_kind.get() == "", "the menu closed, the Library still open")
+      // (no overlay opens for it here: called off)
+      zan_delete_ask_drop(store)
+    }
+    asks_about("Design", "f-design", fx + fw * 0.5, fy + fh * 0.5)
+    let (px, py, pw, ph) = t.get(view::Role::Button, label="Projects", within=home).rect
+    asks_about("Projects", "f-proj", px + pw * 0.5, py + ph * 0.5)
+    // 3. Right-click a saved folder link in Home: opens fitem context menu.
+    let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Saved Ref", within=home).rect
+    t.right_click(sx + sw * 0.5, sy + sh * 0.5)
+    t.run_for(500.0)
+    debug_assert(store.library_open.get() && store.context_menu_kind.get() == "fitem", "saved link right-click opens fitem menu")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(!store.library_open.get(), "second Escape closes Library")
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: tab drag-and-drop supports intra-Space reorder, drop into folder, cross-Space move, and ignores other Profile Spaces" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5824, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_spaces_rich_snapshot())
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    let reading = t.get(view::Role::Group, label="Space Reading Column")
+    // 1. Intra-Space reorder: drag Beta above Alpha in Home.
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Beta", within=home).rect
+    let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha", within=home).rect
+    calls.clear()
+    t.drag(bx + bw * 0.5, by + bh * 0.5, ax + aw * 0.5, ay + 4.0, steps=10)
+    t.run_for(200.0)
+    debug_assert(calls == ["moveTab:{\"id\":13,\"beforeId\":12}"], "intra-Space drag reorders Beta before Alpha: " + calls.join(","))
+    // 2. Cross-Space drag into a folder: drag Docs from Work onto Projects folder in Home.
+    let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs", within=work).rect
+    let (px, py, pw, ph) = t.get(view::Role::Button, label="Projects", within=home).rect
+    calls.clear()
+    t.drag(dx + dw * 0.5, dy + dh * 0.5, px + pw * 0.5, py + ph * 0.5, steps=12)
+    t.run_for(200.0)
+    debug_assert(calls == ["moveTabToFolder:{\"id\":22,\"folderId\":\"f-proj\",\"spaceId\":\"sp-a\"}"], "cross-Space drag onto folder moves tab into that Space's folder: " + calls.join(","))
+    // 3. Cross-Space drag with Pin state change: drag pinned Inbox from Work above unpinned Alpha in Home.
+    let (ix, iy, iw, ih) = t.get(view::Role::Button, label="Inbox", within=work).rect
+    calls.clear()
+    t.drag(ix + iw * 0.5, iy + ih * 0.5, ax + aw * 0.5, ay + 4.0, steps=12)
+    t.run_for(200.0)
+    debug_assert(calls.contains("moveTabToFolder:{\"id\":21,\"folderId\":\"\",\"spaceId\":\"sp-a\"}") && calls.contains("setTabPinned:{\"id\":21,\"pinned\":false}") && calls.contains("moveTab:{\"id\":21,\"beforeId\":12}"), "cross-Space pinned->today drag moves Space, unpins, and positions: " + calls.join(","))
+    // To the end of Today: pinned Dashboard from its own Space, Inbox and Docs from another.
+    let (hx, hy, hw, hh) = home.rect
+    for c in [
+      ("Dashboard", home, "setTabPinned:{\"id\":11,\"pinned\":false},moveTab:{\"id\":11,\"toIndex\":8}"),
+      ("Inbox", work, "moveTabToFolder:{\"id\":21,\"folderId\":\"\",\"spaceId\":\"sp-a\"},setTabPinned:{\"id\":21,\"pinned\":false},moveTab:{\"id\":21,\"toIndex\":8}"),
+      ("Docs", work, "moveTabToFolder:{\"id\":22,\"folderId\":\"\",\"spaceId\":\"sp-a\"},moveTab:{\"id\":22,\"toIndex\":8}"),
+    ] {
+      let (x, y, w, h) = t.get(view::Role::Button, label=c.0, within=c.1).rect
+      calls.clear()
+      t.drag(x + w * 0.5, y + h * 0.5, hx + hw * 0.5, hy + hh - 60.0, steps=12)
+      t.run_for(200.0)
+      debug_assert(calls.join(",") == c.2, "\{c.0} to the end of Today: " + calls.join(","))
+    }
+    // 4. Dragging onto another Profile's Space (Reading) is a no-op.
+    let (rx, ry, rw, rh) = reading.rect
+    calls.clear()
+    t.drag(dx + dw * 0.5, dy + dh * 0.5, rx + rw * 0.5, ry + rh * 0.5, steps=10)
+    t.run_for(200.0)
+    debug_assert(calls.length() == 0, "dragging onto another Profile's Space does nothing: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: cross-Space fitem opens in place with target folderId/spaceId and dedups by pinnedUrl" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5829, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let snap = parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":12," +
+      "\"spaces\":[" +
+        "{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"}," +
+        "{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}" +
+      "]," +
+      "\"folders\":[" +
+        "{\"id\":\"f-proj\",\"name\":\"Projects\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"fi-1\",\"title\":\"Saved Ref\",\"url\":\"https://ref.example.com/\"}]}," +
+        "{\"id\":\"f-design\",\"name\":\"Design\",\"spaceId\":\"sp-b\",\"collapsed\":false,\"items\":[{\"id\":\"fi-2\",\"title\":\"Work Spec\",\"url\":\"https://work.example.com/spec\"}]}" +
+      "]," +
+      "\"tabs\":[" +
+        "{\"id\":10,\"title\":\"Ref Subpage\",\"url\":\"https://ref.example.com/sub\",\"pinnedUrl\":\"https://ref.example.com/\",\"pinned\":true,\"spaceId\":\"sp-a\",\"folderId\":\"f-proj\"}," +
+        "{\"id\":12,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com/\",\"pinned\":false,\"spaceId\":\"sp-a\"}" +
+      "]}"
+    )
+    store.apply_snapshot(snap)
+    let t = lib_tester(store, 960.0)
+    t.draw()
+    lib_cols_open(t)
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    let work = t.get(view::Role::Group, label="Space Work Column")
+    // 1. In Home column, live tab navigated away from pinnedUrl deduplicates Saved Ref.
+    debug_assert(t.query(view::Role::Button, label="Ref Subpage", within=home) is Some(_), "navigated live folder tab shown in Library")
+    debug_assert(t.query(view::Role::Button, label="Saved Ref", within=home) is None, "Library deduplicates saved folder item by pinnedUrl")
+    // 2. Clicking Work Spec in non-active Space Work switches Space and opens pinned in f-design / sp-b.
+    calls.clear()
+    t.click(view::Role::Button, label="Work Spec", within=work)
+    t.run_for(200.0)
+    debug_assert(!store.library_open.get(), "clicking cross-Space fitem closes Library")
+    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-b")), "cross-Space fitem switches Space: " + calls.join(","))
+    debug_assert(calls.contains("createTab:{\"url\":\"https://work.example.com/spec\",\"pinned\":true,\"folderId\":\"f-design\",\"spaceId\":\"sp-b\"}"), "cross-Space fitem dispatches in-place pinned createTab: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Library Spaces columns: tab drag overlay ghost is hidden from accessibility tree during drag" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5830, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_spaces_rich_snapshot())
+    let t = lib_tester(store, 960.0)
+    t.set_a11y(true)
+    t.draw()
+    lib_cols_open(t)
+    t.frame(ms=16.0)
+    let home = t.get(view::Role::Group, label="Space Home Column")
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Beta", within=home).rect
+    let (ax, ay, aw, _) = t.get(view::Role::Button, label="Alpha", within=home).rect
+    let count_beta_text = fn() -> Int {
+      let mut texts = 0
+      for line in t.a11y_said().split("\n") {
+        if line == "" { continue }
+        let parts = line.split("\u{1f}")
+        if parts.length() > 9 && parts[3] == "Text" && parts[9] == "Beta" {
+          texts += 1
+        }
+      }
+      texts
+    }
+    debug_assert(count_beta_text() == 0, "before drag: expected 0 Beta Text nodes, got \{count_beta_text()}")
+    // Start dragging Beta upward toward Alpha so zan_lib_tab_drag_overlay mounts its ghost pill.
+    t.move_to(bx + bw * 0.5, by + bh * 0.5)
+    t.press_at(bx + bw * 0.5, by + bh * 0.5)
+    t.hold_move(ax + aw * 0.5, ay + 4.0)
+    t.frames(2, ms=16.0)
+    let during_texts = count_beta_text()
+    debug_assert(during_texts == 0, "during library tab drag: expected 0 Beta Text ghost nodes, got \{during_texts}")
+    t.release(ax + aw * 0.5, ay + 4.0)
+    t.run_for(200.0)
+    debug_assert(count_beta_text() == 0, "after library tab drag: expected 0 Beta Text nodes, got \{count_beta_text()}")
+    t.dispose()
+  })
+}

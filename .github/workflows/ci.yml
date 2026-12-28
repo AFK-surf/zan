@@ -1,0 +1,2568 @@
+name: CI (Native UI & Updater)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      extended_smoke:
+        description: 'Run extended real-browser checks on desktop jobs (one repeat, all suites)'
+        type: boolean
+        default: false
+      browser_repeats:
+        description: 'Repeat count per browser suite (1-8; soak gate uses 8)'
+        required: false
+        type: choice
+        default: '1'
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+          - '7'
+          - '8'
+      browser_suites:
+        description: 'Browser suites to run (all or profiles only for soak)'
+        required: false
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - 'profiles'
+      browser_tier:
+        description: 'Browser suite tier on desktop (full or smoke)'
+        required: false
+        type: choice
+        default: 'full'
+        options:
+          - 'full'
+          - 'smoke'
+      only_job:
+        description: 'Optional single job id to run on workflow_dispatch (empty or all = full matrix; e.g. updater-win-sfx, native-ui-win, native-ui, native-ui-offline, updater, updater-win, win-installer-smoke, browser-mac, browser-win, patch-cold-check, mobile)'
+        required: false
+        type: string
+        default: ''
+  schedule:
+    - cron: '17 */4 * * *'
+    - cron: '47 */4 * * *'
+  # The merge queue builds each queued group on the main it would land on; Integration Required judges that result.
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      updater: ${{ steps.filter.outputs.updater }}
+      updater_win: ${{ steps.filter.outputs.updater_win }}
+      updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}
+      updater_win_sfx_pr: ${{ steps.filter.outputs.updater_win_sfx_pr }}
+      updater_mac: ${{ steps.filter.outputs.updater_mac }}
+      installer: ${{ steps.filter.outputs.installer }}
+      ui_mac: ${{ steps.filter.outputs.ui_mac }}
+      ui_mac_pr: ${{ steps.filter.outputs.ui_mac_pr }}
+      ui_offline: ${{ steps.filter.outputs.ui_offline }}
+      ui_win: ${{ steps.filter.outputs.ui_win }}
+      ui_win_pr: ${{ steps.filter.outputs.ui_win_pr }}
+      browser: ${{ steps.filter.outputs.browser }}
+      browser_full: ${{ steps.filter.outputs.browser_full }}
+      run_extended_smoke: ${{ steps.filter.outputs.run_extended_smoke }}
+      leak_long: ${{ steps.filter.outputs.leak_long }}
+      patch_cold: ${{ steps.filter.outputs.patch_cold }}
+      mobile: ${{ steps.filter.outputs.mobile }}
+      browser_repeats: ${{ steps.soak.outputs.repeats }}
+      browser_suites: ${{ steps.soak.outputs.suites }}
+      browser_tier: ${{ steps.browser_tier.outputs.tier }}
+      only_job: ${{ steps.only_job.outputs.only_job }}
+      pion_rev: ${{ steps.cache_keys.outputs.pion_rev }}
+      invar_rev: ${{ steps.cache_keys.outputs.invar_rev }}
+      reach_hash: ${{ steps.cache_keys.outputs.reach_hash }}
+      win_pion_cas_hash: ${{ steps.cache_keys.outputs.win_pion_cas_hash }}
+      cpp_cas_hash: ${{ steps.cache_keys.outputs.cpp_cas_hash }}
+      seed_browser_pip_win: ${{ steps.browser_pip_seed.outputs.seed_browser_pip_win }}
+      prune_prefixes: ${{ steps.mq-reach.outputs.prefixes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Compute deterministic inputs before any script runs so native-ui and native-ui-win can overlap
+      # $RUNNER_TEMP cache restores with background git checkout without reading an in-flight workspace.
+      - name: Compute deterministic cache key inputs
+        id: cache_keys
+        env:
+          REACH_HASH: ${{ hashFiles('ui/deps.env', 'ui/packages/shell_ui/pion.lock', 'ui/packages/zan_shell/pion.lock') }}
+          WIN_PION_CAS_HASH: ${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**') }}
+          CPP_CAS_HASH: ${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          test -n "${PION_REV}" && test -n "${INVAR_REV}"
+          test -n "${REACH_HASH}" && test -n "${WIN_PION_CAS_HASH}" && test -n "${CPP_CAS_HASH}"
+          {
+            echo "pion_rev=${PION_REV}"
+            echo "invar_rev=${INVAR_REV}"
+            echo "reach_hash=${REACH_HASH}"
+            echo "win_pion_cas_hash=${WIN_PION_CAS_HASH}"
+            echo "cpp_cas_hash=${CPP_CAS_HASH}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check reviewed native action gaps and exemptions
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          python3 -B ui/scripts/real_browser/runtime_inventory.py --base "$BASE"
+          python3 -B ui/scripts/real_browser/runtime_inventory_test.py
+
+      # pr-redlines.yml runs this on every pull request, merge group and push to main, whatever changed, and does not
+      # run on the two events left.
+      - name: Hold the classifier to the repository
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: bash .github/scripts/test-classify-ci-changes.sh
+      - name: Classify changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && github.token || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
+        run: bash .github/scripts/classify-ci-changes.sh
+      # The merge queue tested this very commit but may not write caches: main saves the snapshots it uploaded, so the
+      # next run skips the tests that did not change. Each OS has its own directory. The path is the same literal text
+      # in every job (it is hashed into the cache version), so what Linux saves here macOS and Windows restore.
+      # Off a main push the script does nothing.
+      - name: Fetch the merge queue's test reach snapshots of this commit
+        id: mq-reach
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          REACH_REVS: ${{ steps.cache_keys.outputs.pion_rev }}-${{ steps.cache_keys.outputs.invar_rev }}-${{ steps.cache_keys.outputs.reach_hash }}
+        run: python3 -I -B .github/scripts/mq-reach-snapshots.py
+      - name: Save the merge queue's macOS test reach snapshot (main only)
+        if: github.ref == 'refs/heads/main' && steps.mq-reach.outputs.macos_key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/zan-reach-macos
+          key: ${{ steps.mq-reach.outputs.macos_key }}
+          enableCrossOsArchive: true
+      - name: Save the merge queue's Windows test reach snapshot (main only)
+        if: github.ref == 'refs/heads/main' && steps.mq-reach.outputs.win_key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/zan-reach-win
+          key: ${{ steps.mq-reach.outputs.win_key }}
+          enableCrossOsArchive: true
+      - name: Check Windows browser pip site-packages cache
+        id: browser_pip_seed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          REQ_HASH: ${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+        run: |
+          set -euo pipefail
+          seed=false
+          if [[ "${EVENT_NAME}" == "push" && "${REF_NAME}" == "refs/heads/main" && -n "${REQ_HASH}" && -n "${GH_TOKEN}" ]]; then
+            key="zan-browser-site-v1-Windows-X64-py312-${REQ_HASH}"
+            if count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?key=${key}&ref=refs/heads/main" --jq '.total_count' 2>/dev/null)" && [[ "${count}" =~ ^[0-9]+$ ]]; then
+              if [[ "${count}" -eq 0 ]]; then
+                seed=true
+              fi
+              echo "browser pip site cache ${key}: total_count=${count} -> seed=${seed}"
+            else
+              echo "::warning title=Browser pip site cache check::gh api lookup failed; skipping seed (fail-open)"
+            fi
+          fi
+          echo "seed_browser_pip_win=${seed}" >> "$GITHUB_OUTPUT"
+      - name: Resolve browser soak inputs
+        id: soak
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REPEATS: ${{ inputs.browser_repeats }}
+          INPUT_SUITES: ${{ inputs.browser_suites }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "workflow_dispatch" ]]; then
+            printf 'repeats=1\nsuites=all\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          repeats="${INPUT_REPEATS:-1}"
+          suites="${INPUT_SUITES:-all}"
+          if [[ ! "${repeats}" =~ ^[1-8]$ ]]; then
+            echo "::error::Invalid browser_repeats='${repeats}' (expected integer 1..8)" >&2
+            exit 1
+          fi
+          if [[ "${suites}" != "all" && "${suites}" != "profiles" ]]; then
+            echo "::error::Invalid browser_suites='${suites}' (expected 'all' or 'profiles')" >&2
+            exit 1
+          fi
+          printf 'repeats=%s\nsuites=%s\n' "${repeats}" "${suites}" >> "$GITHUB_OUTPUT"
+      - name: Resolve browser tier
+        id: browser_tier
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TIER: ${{ inputs.browser_tier }}
+          BROWSER_FULL: ${{ steps.filter.outputs.browser_full }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            merge_group)
+              if [[ "${BROWSER_FULL:-false}" == "true" ]]; then
+                tier=full
+              else
+                tier=smoke
+              fi
+              ;;
+            pull_request|push)
+              tier=smoke
+              ;;
+            schedule)
+              tier=full
+              ;;
+            workflow_dispatch)
+              tier="${INPUT_TIER:-full}"
+              if [[ "${tier}" != "full" && "${tier}" != "smoke" ]]; then
+                echo "::error::Invalid browser_tier (expected 'full' or 'smoke')" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              tier=full
+              ;;
+          esac
+          printf 'tier=%s\n' "${tier}" >> "$GITHUB_OUTPUT"
+      - name: Resolve workflow_dispatch only_job input
+        id: only_job
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ONLY_JOB: ${{ inputs.only_job }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "workflow_dispatch" ]]; then
+            printf 'only_job=\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          only_job="${INPUT_ONLY_JOB:-}"
+          case "${only_job}" in
+            ""|all) only_job="" ;;
+            updater|updater-win|updater-win-sfx|win-installer-smoke|native-ui|native-ui-offline|native-ui-win|browser-mac|browser-win|patch-cold-check|mobile) ;;
+            *)
+              echo "::error::Invalid only_job input (expected empty, 'all', or one of: updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check, mobile)" >&2
+              exit 1
+              ;;
+          esac
+          printf 'only_job=%s\n' "${only_job}" >> "$GITHUB_OUTPUT"
+      # On every run, whatever changed: which engine sources the published hosts in engine-manifest.json were not
+      # built from (the real browser cases run those hosts, so a change listed here is C++ no case has compiled), and
+      # that no published artifact's build record was changed, dropped or rebound since the base. Fails only on an
+      # unsound or rebound record; drift is reported, never blocking.
+      - name: Engine host provenance and drift
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
+        run: |
+          baseline=()
+          if [[ -n "${BASE_SHA}" && "${BASE_SHA}" != 0000000000000000000000000000000000000000 ]]; then
+            baseline=(--baseline "${BASE_SHA}")
+            node engine/scripts/verify-host-pins.mjs "${BASE_SHA}"
+          fi
+          node engine/scripts/engine-drift.mjs --fetch --head "${HEAD_SHA}" "${baseline[@]}"
+
+  updater:
+    # PRs run Linux and Windows updater checks. The merge queue tests affected desktops and installers before landing.
+    # Scheduled runs warm main's caches. Manual runs exercise the full matrix.
+    name: Pion Updater Tests
+    needs: changes
+    if: needs.changes.outputs.updater == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # ci-prune-caches.sh removes superseded main Pion CAS caches
+    steps:
+      - uses: actions/checkout@v4
+
+      # The CAS slot is named by the C compiler pionc builds stubs with, not the runner image, so a weekly image roll
+      # that keeps the compiler reuses the snapshot.
+      - name: Load pinned Pion revision and Linux C toolchain id
+        id: deps
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "LINUX_TC_ID=$(cc --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # Pull requests and merge groups restore only; main runs save.
+      - name: Restore Linux updater Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**', 'sync/pion/**') }}
+          restore-keys: |
+            zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      - name: Check Pion updater protocol, wire parity and scripts
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          # Prefer Linux /dev/shm tmpfs when >= 1 GiB is available and executable
+          # to avoid ext4 fsync overhead across Pion/Node/Shell temporary fixtures.
+          SHM_TMP=""
+          if [ "$(uname -s)" = "Linux" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+            SHM_AVAIL_KB="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 { print $4 }')"
+            if [ "${SHM_AVAIL_KB:-0}" -ge 1048576 ] 2>/dev/null; then
+              CANDIDATE_TMP="$(mktemp -d /dev/shm/zan-updater-tmp-XXXXXX)"
+              printf '#!/bin/sh\nexit 0\n' > "$CANDIDATE_TMP/.exec_probe"
+              chmod +x "$CANDIDATE_TMP/.exec_probe"
+              if "$CANDIDATE_TMP/.exec_probe" 2>/dev/null; then
+                rm -f "$CANDIDATE_TMP/.exec_probe"
+                SHM_TMP="$CANDIDATE_TMP"
+                export TMPDIR="$SHM_TMP"
+              else
+                rm -rf "$CANDIDATE_TMP"
+              fi
+            fi
+          fi
+          work="$(mktemp -d "${SHM_TMP:-$RUNNER_TEMP}/updater-XXXXXX")"
+          trap 'rm -rf "${SHM_TMP:-$work}"' EXIT
+
+          # Each group owns its children. Drain every child before reporting failure or packing the CAS.
+          start_suite() {
+            local name="$1"
+            shift
+            (
+              export TMPDIR="$work/$name"
+              mkdir -p "$TMPDIR"
+              SECONDS=0
+              "$@"
+              echo "[timing] $name: ${SECONDS}s"
+            ) > "$work/$name.log" 2>&1 &
+            names+=("$name")
+            pids+=("$!")
+          }
+
+          wait_suites() {
+            local i rc=0
+            for i in "${!pids[@]}"; do
+              if ! wait "${pids[i]}"; then
+                echo "::error::${names[i]} failed"
+                rc=1
+              fi
+              cat "$work/${names[i]}.log" || rc=1
+            done
+            return "$rc"
+          }
+
+          pion_tests() {
+            local -a names=() pids=()
+            source ui/deps.env
+            export PION_REV
+            bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
+            export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+            export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+            # The release script tests below build the release tool and zan-updater with the same toolchain.
+            printf '%s\n' "PION_SRC=$PION_SRC" "PIONC=$PIONC" "PION_QBE=$PION_QBE" "PION_RT_LIB=$PION_RT_LIB" >> "$GITHUB_ENV"
+            "$PIONC" fmt --check updater/pion
+            "$PIONC" check --locked --json updater/pion
+            "$PIONC" check --locked --json updater/pion/launcher
+            "$PIONC" check --locked --json updater/pion/setup
+            "$PIONC" check --locked --json updater/pion/setup/machine
+            "$PIONC" check --locked --json updater/pion/setup/machine_e2e
+            "$PIONC" check --locked --json updater/pion/updater
+            "$PIONC" check --locked --json updater/pion/updater_e2e
+            "$PIONC" test --locked --json updater/pion
+            "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
+            python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
+            "$PIONC" fmt --check sync/pion/core
+            "$PIONC" fmt --check sync/pion
+            "$PIONC" check --locked --json sync/pion/core
+            "$PIONC" test --locked --json sync/pion/core
+            "$PIONC" check --locked --json sync/pion
+            "$PIONC" test --locked --json sync/pion
+            "$PIONC" build --locked sync/pion -o "$RUNNER_TEMP/zan-sync"
+            python3 sync/pion/e2e_test.py --bin "$RUNNER_TEMP/zan-sync"
+
+            # Both tests build Pion binaries. Keep them behind the locked checks and protocol tests.
+            export CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}"
+            start_suite wire-parity python3 ui/scripts/updater_wire_parity_test.py
+            start_suite sync-engine nice -n 5 node --test engine/scripts/sync-engine.test.mjs
+            wait_suites
+          }
+
+          node_tests() {
+            local -a names=() pids=()
+            local sign_pid syntax_rc=0
+            nice -n 5 node --check scripts/release/sign-win.mjs &
+            sign_pid=$!
+            printf '%s\n' \
+              engine/scripts/sync-engine.mjs \
+              engine/scripts/build-engine-delta.mjs \
+              engine/scripts/patch-manifest.mjs \
+              engine/scripts/roll-chromium.mjs \
+              engine/scripts/verify-m159-headers.mjs \
+              engine/scripts/verify-m159-patches.mjs \
+              engine/scripts/e2e-cdp-client.mjs \
+              engine/scripts/e2e-ax-helper.mjs \
+              engine/scripts/e2e-real-engine.mjs \
+              engine/scripts/engine-build-id.mjs \
+              engine/scripts/engine-drift.mjs \
+              engine/scripts/ensure-mac-host.mjs \
+              engine/scripts/gcp-win-release.mjs \
+              scripts/release/native-host-check.mjs \
+              scripts/release/provision-profile-mac.mjs \
+              scripts/release/notary-mac.mjs \
+              scripts/release/package-mac.mjs \
+              scripts/release/package-win.mjs \
+              scripts/release/package-win-sfx.mjs \
+              scripts/release/win-signing-gate.mjs \
+              scripts/release/win-pion-build.mjs \
+              scripts/release/check-chromium-channel.mjs \
+              scripts/release/check-changelog-drift.mjs \
+              scripts/release/release-cut.mjs \
+              scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check || syntax_rc=1
+            wait "$sign_pid" || syntax_rc=1
+            if (( syntax_rc )); then return 1; fi
+            # The test runner sorts paths. Start the two longest files explicitly.
+            start_suite notary-mac nice -n 5 node --test scripts/release/notary-mac.test.mjs
+            start_suite packaging nice -n 5 node --test scripts/release/packaging.test.mjs
+            start_suite remaining-node nice -n 5 node --test --test-concurrency=2 \
+              scripts/release/win-pion-build.test.mjs \
+              engine/scripts/ensure-pgo-profile.test.mjs \
+              engine/scripts/gcp-win-release.test.mjs \
+              engine/scripts/e2e-cdp-client.test.mjs \
+              engine/scripts/patch-manifest.test.mjs \
+              engine/scripts/verify-m159-headers.test.mjs \
+              engine/scripts/verify-host-artifacts.test.mjs \
+              engine/scripts/verify-host-pins.test.mjs \
+              engine/scripts/build-mac-host.test.mjs \
+              engine/scripts/ensure-mac-host.test.mjs \
+              engine/scripts/upload-engine-r2.test.mjs \
+              engine/scripts/roll-chromium.test.mjs \
+              engine/scripts/patch-contracts.test.mjs \
+              engine/scripts/engine-gn.test.mjs \
+              engine/scripts/engine-build-id.test.mjs \
+              scripts/release/provision-profile-mac.test.mjs \
+              scripts/release/sign-win.test.mjs \
+              scripts/release/r2-state.test.mjs \
+              scripts/release/r2-s3.test.mjs \
+              scripts/release/publish-r2-release.test.mjs \
+              scripts/release/size-gate.test.mjs \
+              scripts/release/check-chromium-channel.test.mjs \
+              scripts/release/check-changelog-drift.test.mjs \
+              scripts/release/release-cut.test.mjs
+            wait_suites
+          }
+
+          names=() pids=()
+          start_suite pion pion_tests
+          start_suite node-scripts node_tests
+          start_suite release-py nice -n 5 python3 -B -m unittest discover -s scripts/release -p 'test_*.py' -v
+          start_suite prune nice -n 5 sh .github/scripts/test-ci-prune-caches.sh
+          start_suite reuse nice -n 5 bash .github/scripts/test-verify-reuse-run-sha.sh
+          start_suite unzip nice -n 5 sh .github/scripts/test-ensure-win-unzip.sh
+          wait_suites
+
+      - name: Installer UI Static Glass Gate (0 Glass::liquid)
+        run: |
+          if grep -rn "Glass::liquid" installer/ui/src installer/shots/src; then
+            echo "FAIL: forbidden Glass::liquid reference found in installer UI"
+            exit 1
+          fi
+          echo "STATIC_GLASS_GATE_PASS"
+
+      # Keeps only the git checkouts updater/pion locks and what this run used (~35 MB), then main saves it.
+      # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
+      - name: Pack updater Pion CAS
+        id: pion-cas-pack
+        if: steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml,sync/pion/pion.lock,sync/pion/core/pion.lock --used-since "$PION_CAS_SINCE" --json
+
+      - name: Save updater Pion CAS (main only)
+        id: pion-cas-save
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Prune superseded updater Pion CAS caches (main keeps 2)
+        if: steps.pion-cas-save.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-linux-updater-pion-cas-v2-${LINUX_TC_ID}-"
+
+  updater-win:
+    outputs:
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
+    name: Pion Updater Tests (Windows)
+    needs: changes
+    if: needs.changes.outputs.updater_win == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Turn off Defender real-time scan
+        uses: ./.github/actions/win-disable-defender
+        with:
+          include_toolchain_paths: 'true'
+
+      # WIN_TC_ID names the clang, MSVC and Windows SDK the Pion step below builds with (as win-installer-smoke and
+      # native-ui-win name theirs), so CAS objects of another toolchain never land in this slot.
+      - name: Record pinned Pion revision and CAS toolchain id
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          CLANG="/c/Program Files/LLVM/bin/clang.exe"
+          [ -x "$CLANG" ] || CLANG="$(command -v clang.exe)"
+          CLANG_ID="$("$CLANG" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          VSINSTALL="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          MSVC_ID="$(ls "$(cygpath -u "$VSINSTALL")/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+
+      # Pull requests and merge groups restore only; main runs save. A new toolchain or Pion pin starts from the
+      # installer's or the shell's snapshot of the same toolchain and pin; the pack below drops what this run did not use.
+      - name: Restore Windows updater Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**', 'sync/pion/**') }}
+          restore-keys: |
+            zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      - name: Record the Windows Authenticode leaf and issuer digests
+        shell: pwsh
+        run: |
+          $candidates = @("$PSHOME\pwsh.exe", (Get-Command node.exe).Source, "$env:SystemRoot\System32\notepad.exe")
+          foreach ($file in $candidates) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            if ($sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode') {
+              $hash = $sig.SignerCertificate.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256).ToLowerInvariant()
+              $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+              $chain.ChainPolicy.RevocationMode = 'NoCheck'
+              $null = $chain.Build($sig.SignerCertificate)
+              if ($chain.ChainElements.Count -lt 2) { throw "Missing issuer for $file" }
+              $issuer = $chain.ChainElements[1].Certificate.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256).ToLowerInvariant()
+              "ZAN_SIGNED_PE_ISSUER=$issuer" >> $env:GITHUB_ENV
+              "ZAN_SIGNED_PE=$file" >> $env:GITHUB_ENV
+              "ZAN_SIGNED_PE_SHA256=$hash" >> $env:GITHUB_ENV
+              Write-Host "Authenticode fixture $file, leaf SHA256 $hash"
+              break
+            }
+          }
+          if (!$hash) { throw "Missing embedded Authenticode test fixture" }
+
+      - name: Test Pion updater, WinVerifyTrust and command parity with recorded reference results on Windows
+        shell: pwsh
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}\pion-cas
+        run: |
+          . scripts/release/win-pion-env.ps1
+          Use-PionToolchain (Resolve-Path ".").Path -Direct
+          & $env:PIONC check --locked --json updater/pion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Let Windows PowerShell 5.1 children of Python and Pion discover their own modules, as under cmd. pwsh adds incompatible PS7 paths.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          & python -X utf8 .github/scripts/test-updater-win.py --run-parity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC fmt --check sync/pion/core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC fmt --check sync/pion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC check --locked --json sync/pion/core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC test --locked --json sync/pion/core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC check --locked --json sync/pion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC test --locked --json sync/pion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:PIONC build --locked sync/pion -o "$env:RUNNER_TEMP\zan-sync.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & python -X utf8 sync/pion/e2e_test.py --bin "$env:RUNNER_TEMP\zan-sync.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Keeps only the git checkouts updater/pion locks and what this run used, then main saves it.
+      # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
+      - name: Pack updater Pion CAS
+        id: pion-cas-pack
+        if: steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        shell: cmd
+        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml,sync/pion/pion.lock,sync/pion/core/pion.lock --used-since %PION_CAS_SINCE% --json'
+
+      - name: Save updater Pion CAS (main only)
+        id: pion-cas-save
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Record updater cache prefixes for Linux prune job
+        id: prune-out
+        if: steps.pion-cas-save.outcome == 'success'
+        shell: bash
+        run: echo "prefixes=zan-win-updater-pion-cas-v2-${WIN_TC_ID}-" >> "$GITHUB_OUTPUT"
+
+  updater-win-sfx:
+    # Full PF64 machine-scope ZANSFX02 acceptance suite (T1-T17 including the v0.5.14 service handoff), including signtool-signed SFX.
+    name: Windows PF64 Machine Installer Acceptance (ZANSFX02)
+    needs: changes
+    if: needs.changes.outputs.updater_win_sfx == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.updater_win_sfx_pr == 'true') && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'updater-win-sfx')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # T15a builds the v0.5.14 service with that release's own compiler. Its prebuilt package is pruned upstream in
+      # time; this action then restores it from the cache or bootstraps it from source.
+      - name: Install v0.5.14's Pion for the T15a service handoff
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: 77c3b899d52682198875f598501f08eeb0683ef9
+
+      # Out of .pion, where today's pinned toolchain goes next.
+      - name: Set v0.5.14's Pion aside
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "v0514-pion"
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Move-Item -LiteralPath .pion -Destination $dir
+          "ZAN_V0514_PION_ROOT=$dir" >> $env:GITHUB_ENV
+
+      # The suite builds every Zan binary with this Pion (scripts/release/win-pion-env.ps1).
+      - name: Record pinned Pion revision and CAS toolchain id
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          CLANG="/c/Program Files/LLVM/bin/clang.exe"
+          CLANG_ID="$("$CLANG" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          VSINSTALL="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          MSVC_ID="$(ls "$(cygpath -u "$VSINSTALL")/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+
+      - name: Restore Windows updater Pion CAS
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**', 'sync/pion/**') }}
+          restore-keys: |
+            zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      - name: Run Windows PF64 Machine Installer Acceptance Tests (ZANSFX02)
+        shell: pwsh
+        run: |
+          & "$PWD\scripts\release\test-win-machine-installer.ps1"
+
+  win-installer-smoke:
+    outputs:
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
+    name: Windows Single-File Pion+Invar SFX E2E Smoke
+    needs: changes
+    if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'win-installer-smoke')
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Configure Git LF
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - name: Load pinned Pion & Invar revisions (SSOT ui/deps.env)
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+
+      # native-ui-win saves this pinned Invar checkout (WebView2 SDK fetched into it) on main: restore only, never
+      # save here, and use it only at the pinned revision with a clean tree; anything else checks Invar out as before.
+      - name: Restore pinned Invar, Pion std, and icon pack source (native-ui-win cache)
+        id: native-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+            ui/deps/icon_pack_src
+          key: zan-native-deps-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
+
+      - name: Use the cached Invar checkout
+        id: cached-invar
+        if: steps.native-deps.outputs.cache-hit == 'true'
+        shell: bash
+        env:
+          INVAR_REV: ${{ steps.deps.outputs.invar_rev }}
+        run: |
+          set -euo pipefail
+          head="$(git -C ui/deps/invar rev-parse HEAD 2>/dev/null || true)"
+          # Untracked files count too: the WebView2 SDK is the one thing fetched into it, and packages/host/.gitignore ignores it.
+          dirty="$(git -C ui/deps/invar status --porcelain 2>/dev/null || echo unreadable)"
+          if [ "$head" != "$INVAR_REV" ] || [ -n "$dirty" ] || [ -e installer/deps/invar ]; then
+            echo "::warning title=Invar cache::cached ui/deps/invar is at ${head:-nothing} (dirty: ${dirty:-no}), not a clean $INVAR_REV; checking out instead"
+            exit 0
+          fi
+          mkdir -p installer/deps
+          mv ui/deps/invar installer/deps/invar
+          echo "used=true" >> "$GITHUB_OUTPUT"
+          echo "installer/deps/invar <- cached ui/deps/invar at $head"
+
+      - name: Checkout pinned AFK-surf/invar
+        if: steps.cached-invar.outputs.used != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/invar
+          ref: ${{ steps.deps.outputs.invar_rev }}
+          path: installer/deps/invar
+          persist-credentials: false
+
+      - name: Fetch WebView2 SDK header for Invar Windows host
+        shell: bash
+        env:
+          CACHED_INVAR: ${{ steps.cached-invar.outputs.used }}
+        run: |
+          set -euo pipefail
+          # The cached checkout already holds the SDK (fetch-webview2.sh keeps it): the unzip shim and its smoke
+          # test only matter to a download, and the smoke test still runs on every merge group.
+          if [ "${GITHUB_EVENT_NAME}" = "merge_group" ] || [ "${CACHED_INVAR:-}" != "true" ]; then
+            . .github/scripts/ensure-win-unzip.sh
+          else
+            ENSURE_WIN_UNZIP_INSTALLED=0
+          fi
+          if [ "${GITHUB_EVENT_NAME}" = "merge_group" ] || [ "$ENSURE_WIN_UNZIP_INSTALLED" = "1" ]; then
+            _smoke="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/unzip-smoke.XXXXXX")"
+            trap 'rm -rf "$_smoke"' EXIT
+            mkdir -p "$_smoke/src/build/native/include" "$_smoke/out"
+            printf '/* smoke */\n' > "$_smoke/src/build/native/include/WebView2.h"
+            (cd "$_smoke/src" && python -m zipfile -c "$(cygpath -w "$_smoke/t.nupkg")" build)
+            ENSURE_WIN_UNZIP_FORCE=1 ENSURE_WIN_UNZIP_DIR="$_smoke/shim" ENSURE_WIN_UNZIP_NO_GITHUB_PATH=1 . .github/scripts/ensure-win-unzip.sh
+            (cd "$_smoke/out" && "$_smoke/shim/unzip" -q ../t.nupkg)
+            grep -q 'smoke' "$_smoke/out/build/native/include/WebView2.h"
+            echo "ensure-win-unzip windows smoke ok (installed=$ENSURE_WIN_UNZIP_INSTALLED)"
+          fi
+          (cd installer/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+          # Stable Windows toolchain ABI id (clang + MSVC + Windows SDK) instead of the runner ImageVersion,
+          # which rotates weekly and forced cold CAS writes on every image roll.
+          CLANG_ID="$("/c/Program Files/LLVM/bin/clang.exe" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      # The Setup draws its icons from installer/deps/icon_pack (cached inside zan-native-deps-v3 above).
+      - name: Write the icon pack (Central Icons)
+        shell: bash
+        run: bash ui/scripts/deps-icons.sh
+
+      # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      - name: Restore Windows Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('installer/ui/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**') }}
+          restore-keys: |
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      - name: Test & Build Real Windows Pion+Invar zan-setup-ui.exe (MSVC D3D11)
+        shell: cmd
+        run: |
+          rem What vcvars64.bat adds or changes, as JSON for the next step only (not GITHUB_ENV): there Use-PionToolchain would
+          rem otherwise run vswhere and vcvars64.bat again to set exactly these variables. Runner and step variables never go in.
+          node -e "require('fs').writeFileSync(require('path').join(process.env.RUNNER_TEMP,'zan-env-before.json'),JSON.stringify(process.env))"
+          if errorlevel 1 exit /b 1
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          node -e "const fs=require('fs'),path=require('path'),t=process.env.RUNNER_TEMP,b=path.join(t,'zan-env-before.json'),before=JSON.parse(fs.readFileSync(b,'utf8'));fs.rmSync(b);const skip=(k)=>k.startsWith('=')||/^(GITHUB_|ACTIONS_|RUNNER_)/i.test(k)||k.toUpperCase()==='PROMPT';const delta=Object.fromEntries(Object.entries(process.env).filter(([k,v])=>!skip(k)&&before[k]!==v));if(!delta.VSCMD_VER)throw new Error('vcvars64.bat set no VSCMD_VER');fs.writeFileSync(path.join(t,'zan-msvc-env.json'),JSON.stringify(delta))"
+          if errorlevel 1 exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "CC=C:\Program Files\LLVM\bin\clang.exe"
+          set "CXX=C:\Program Files\LLVM\bin\clang++.exe"
+          set "PION_WIN_ABI=msvc"
+          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
+          set "PION_QBE=%CD%\.pion\out\qbe.exe"
+          set "PION_RT_LIB="
+          if not exist "%CD%\.pion\runtime\pion_rt.c" (
+            xcopy /E /I /Y "%CD%\.pion-rt\runtime" "%CD%\.pion\runtime" >nul
+            if errorlevel 1 exit /b 1
+          )
+          set "CPATH=%CD%\.pion\runtime"
+          set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
+          mkdir out 2>nul
+          "%PIONC%" test installer/ui
+          if errorlevel 1 exit /b 1
+          "%PIONC%" build -o out\zan-setup-ui.exe installer/ui
+          if errorlevel 1 exit /b 1
+          dir out\zan-setup-ui.exe
+          "C:\Program Files\LLVM\bin\clang.exe" -std=c11 -O2 -Wall -Wextra -Werror installer/ui/src/pipe_bridge.c installer/ui/tests/pipe_bridge_win_test.c -o out\pipe_bridge_win_test.exe
+          if errorlevel 1 exit /b 1
+
+      - name: Run Real Single-File SFX (Embedded D3D11 UI + Real ZanLauncher) E2E
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP "zan-sfx-e2e"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+          $uiExe = (Resolve-Path "out\zan-setup-ui.exe").Path
+          if ((Get-Item $uiExe).Length -lt 100000) { throw "zan-setup-ui.exe unexpectedly small" }
+
+          function Invoke-ParallelSteps([array]$tasks, [int]$maxParallel = 4) {
+            $running = @()
+            $failed = @()
+            $idx = 0
+            while ($idx -lt $tasks.Count -or $running.Count -gt 0) {
+              while ($idx -lt $tasks.Count -and $running.Count -lt $maxParallel) {
+                $t = $tasks[$idx++]
+                $psi = [System.Diagnostics.ProcessStartInfo]::new()
+                $psi.FileName = [string]$t.Exe
+                foreach ($arg in $t.Args) { [void]$psi.ArgumentList.Add([string]$arg) }
+                if ($t.Cwd) { $psi.WorkingDirectory = [string]$t.Cwd }
+                $psi.UseShellExecute = $false
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.CreateNoWindow = $true
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                if ($t.Priority) { try { $proc.PriorityClass = $t.Priority } catch {} }
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $running += [pscustomobject]@{ Task = $t; Proc = $proc; OutTask = $outTask; ErrTask = $errTask; Clock = [Diagnostics.Stopwatch]::StartNew() }
+              }
+              $still = @()
+              $progressed = $false
+              foreach ($r in $running) {
+                if ($r.Proc.HasExited) {
+                  $progressed = $true
+                  $r.Proc.WaitForExit()
+                  $rc = $r.Proc.ExitCode
+                  $outText = $r.OutTask.GetAwaiter().GetResult()
+                  $errText = $r.ErrTask.GetAwaiter().GetResult()
+                  $r.Proc.Dispose()
+                  Write-Host ("  {0}: exit {1}, {2:N1}s" -f $r.Task.Name, $rc, $r.Clock.Elapsed.TotalSeconds)
+                  if ($r.Task.PrintOutput -or $rc -ne 0) {
+                    if ($outText) { Write-Host $outText.TrimEnd("`r", "`n") }
+                    if ($errText) { Write-Host $errText.TrimEnd("`r", "`n") }
+                  }
+                  foreach ($test in $r.Task.RequiredTests) {
+                    if ($outText -cnotmatch "(?m)^--- PASS: $test ") {
+                      $failed += "Missing passing test: $test"
+                    }
+                  }
+                  if ($rc -ne 0) { $failed += "$($r.Task.Name) exited with $rc" }
+                } else {
+                  $still += $r
+                }
+              }
+              $running = $still
+              if (-not $progressed -and $running.Count -gt 0) { Start-Sleep -Milliseconds 50 }
+            }
+            if ($failed.Count -gt 0) { throw ("Parallel step failure: " + ($failed -join "; ")) }
+          }
+
+          # What the previous step's vcvars64.bat added or changed (the step's own GITHUB_* files never in it):
+          # Use-PionToolchain then has nothing left to set up. PATH keeps this step's own entries too.
+          $toolchainClock = [Diagnostics.Stopwatch]::StartNew()
+          $msvcEnvFile = Join-Path $env:RUNNER_TEMP "zan-msvc-env.json"
+          $msvcEnv = $null
+          try {
+            if (-not $env:VSCMD_VER -and (Test-Path -LiteralPath $msvcEnvFile)) {
+              $msvcEnv = Get-Content -Raw -LiteralPath $msvcEnvFile | ConvertFrom-Json -AsHashtable
+              foreach ($k in @($msvcEnv.Keys)) {
+                if ($k -eq "PATH") {
+                  $own = @($env:PATH -split ";" | Where-Object { $_ -and ($msvcEnv[$k] -split ";") -notcontains $_ })
+                  $env:PATH = (@($msvcEnv[$k]) + $own) -join ";"
+                } else {
+                  [Environment]::SetEnvironmentVariable($k, [string]$msvcEnv[$k])
+                }
+              }
+            }
+          } finally {
+            Remove-Item -LiteralPath $msvcEnvFile -Force -ErrorAction SilentlyContinue
+          }
+          . scripts/release/win-pion-env.ps1
+          Use-PionToolchain (Resolve-Path ".").Path
+          Write-Host ("Use-PionToolchain {0} ms (vcvars64.bat environment from the previous step: {1})" -f $toolchainClock.ElapsedMilliseconds, [bool]$msvcEnv)
+          $realLauncher = Join-Path $work "ZanLauncher.exe"
+          # chrome.exe stand-in: writes its arguments, space-joined, to chrome-launched.ok beside itself.
+          $probeSrc = Join-Path $work "chrome_probe.c"
+          @'
+          #include <windows.h>
+          #include <stdio.h>
+          int wmain(int argc, wchar_t **argv) {
+            static wchar_t path[32768];
+            static char arg[32768];
+            GetModuleFileNameW(NULL, path, 32768);
+            wchar_t *slash = wcsrchr(path, L'\\');
+            wcscpy(slash ? slash + 1 : path, L"chrome-launched.ok");
+            FILE *f = _wfopen(path, L"wb");
+            if (!f) return 1;
+            for (int i = 1; i < argc; i++) {
+              WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, arg, sizeof arg, NULL, NULL);
+              fprintf(f, i > 1 ? " %s" : "%s", arg);
+            }
+            fclose(f);
+            return 0;
+          }
+          '@ | Set-Content -Path $probeSrc -Encoding UTF8
+          $chromeProbe = Join-Path $work "chrome.exe"
+
+          $crashSrc = Join-Path $work "chrome_crash.c"
+          "int main(void) { return 42; }" | Set-Content -Path $crashSrc -Encoding UTF8
+          $chromeCrash = Join-Path $work "chrome_crash.exe"
+
+          # The pipe_bridge.c matrix helpers of step 9, built with everything else below.
+          $pbWork = Join-Path $work "pb-matrix"
+          New-Item -ItemType Directory -Force -Path $pbWork | Out-Null
+          $cnt1 = Join-Path $pbWork "cnt1.txt"
+          $cnt2 = Join-Path $pbWork "cnt2.txt"
+          $pbBuildTasks = @()
+          function Queue-PbHelper($name, $code, [string[]]$libs = @()) {
+            $src = Join-Path $pbWork "$name.c"
+            $bin = Join-Path $pbWork "$name.exe"
+            $code | Set-Content -Path $src -Encoding UTF8
+            $script:pbBuildTasks += @{ Name = "pb-$name"; Exe = $env:CC; Args = (@("-O1", "-D_CRT_SECURE_NO_WARNINGS", $src, "-o", $bin) + $libs); Cwd = $pbWork; PrintOutput = $false }
+            return $bin
+          }
+          $hOk = Queue-PbHelper "h_ok" "int main(void) { return 0; }"
+          $h126 = Queue-PbHelper "h_126" "int main(void) { return 126; }"
+          $h127 = Queue-PbHelper "h_127" "int main(void) { return 127; }"
+          $hNt = Queue-PbHelper "h_nt" "#include <windows.h>`nint main(void) { ExitProcess(0xC0000135); }"
+          $hSlowOk = Queue-PbHelper "h_slow_ok" @'
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+            FILE *f = fopen("cnt1.txt", "ab");
+            if (f) { fputs("1\n", f); fclose(f); }
+            Sleep(600);
+            return 0;
+          }
+          '@
+          $hSlowFail = Queue-PbHelper "h_slow_fail" @'
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+            FILE *f = fopen("cnt2.txt", "ab");
+            if (f) { fputs("1\n", f); fclose(f); }
+            Sleep(500);
+            return 126;
+          }
+          '@
+          # Exits 0 only when ZAN_LAUNCHER_STRICT_CURRENT=1 sits in the case-insensitively sorted environment block.
+          $hEnv = Queue-PbHelper "h_env" @'
+          #include <windows.h>
+          #include <wchar.h>
+          #include <wctype.h>
+          static const wchar_t *target = L"ZAN_LAUNCHER_STRICT_CURRENT";
+          static int cmp_upper(const wchar_t *name, size_t len) {
+            for (size_t i = 0;; i++) {
+              wchar_t a = i < len ? towupper(name[i]) : 0, b = target[i];
+              if (a != b || !a) return (int)a - (int)b;
+            }
+          }
+          int main(void) {
+            wchar_t value[8];
+            if (GetEnvironmentVariableW(target, value, 8) != 1 || value[0] != L'1') return 9;
+            wchar_t *block = GetEnvironmentStringsW();
+            int strict = -1, i = 0;
+            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
+              wchar_t *eq = wcschr(p, L'=');
+              if (p[0] != L'=' && eq && cmp_upper(p, (size_t)(eq - p)) == 0) { strict = i; break; }
+            }
+            if (strict < 0) return 10;
+            i = 0;
+            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
+              wchar_t *eq = p[0] == L'=' ? NULL : wcschr(p, L'=');
+              if (!eq || eq == p) continue;
+              int c = cmp_upper(p, (size_t)(eq - p));
+              if ((c < 0 && i > strict) || (c > 0 && i < strict)) return 10;
+            }
+            return 0;
+          }
+          '@
+          # Exits 0 only without administrator rights and at medium integrity or below.
+          $adminSrc = @'
+          #include <windows.h>
+          #include <shlobj.h>
+          int main(void) {
+            if (IsUserAnAdmin()) return 7;
+            HANDLE token;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 9;
+            BYTE buf[256];
+            DWORD n;
+            if (!GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof buf, &n)) return 9;
+            PSID sid = ((TOKEN_MANDATORY_LABEL *)buf)->Label.Sid;
+            return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) > 0x2000 ? 8 : 0;
+          }
+          '@
+          $hAdmin = Queue-PbHelper "h_admin" $adminSrc @("-lshell32", "-ladvapi32")
+
+          # Every binary once, Pion first (the long builds): the launcher, the release tool (the packer) and the
+          # user Setup stub per version, which the three package-win-sfx.mjs runs below share (--packer, --stub).
+          $repoDir = (Resolve-Path ".").Path
+          $releaseTool = Join-Path $work "zan-release-tool.exe"
+          $stub34 = Join-Path $work "zan-setup-0.3.4.exe"
+          $stub35 = Join-Path $work "zan-setup-0.3.5.exe"
+          $buildClock = [Diagnostics.Stopwatch]::StartNew()
+          # Run the D3D11 pipe test in the same four slots as the builds. Drain it and
+          # propagate failures before packing or launching any installer UI.
+          Invoke-ParallelSteps (@(
+            @{ Name = "update-window"; Exe = (Get-Process -Id $PID).Path; Args = @("-NoProfile", "-File", "scripts/release/test-win-update-window.ps1"); Cwd = $repoDir; PrintOutput = $true; Priority = "AboveNormal" },
+            @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
+            @{ Name = "pion-release-tool"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "--tool", ".", $releaseTool); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
+            @{ Name = "pion-setup-034"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.4", $stub34); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
+            @{ Name = "pion-setup-035"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "setup", "0.3.5", $stub35); Cwd = $repoDir; PrintOutput = $false; Priority = "BelowNormal" },
+            @{ Name = "c-chrome-probe"; Exe = $env:CC; Args = @("-O1", "-D_CRT_SECURE_NO_WARNINGS", $probeSrc, "-o", $chromeProbe); Cwd = $work; PrintOutput = $false },
+            @{ Name = "c-chrome-crash"; Exe = $env:CC; Args = @("-O1", $crashSrc, "-o", $chromeCrash); Cwd = $work; PrintOutput = $false }
+          ) + $pbBuildTasks) 4
+          Write-Host ("built 4 Pion executables and $(2 + $pbBuildTasks.Count) C helpers in {0:N1}s" -f $buildClock.Elapsed.TotalSeconds)
+
+          function Make-Stage($ver, $chromeBin = $chromeProbe, $dirName = "stage-$ver") {
+            $d = Join-Path $work $dirName
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+            Copy-Item $chromeBin (Join-Path $d "chrome.exe")
+            Copy-Item $realLauncher (Join-Path $d "ZanLauncher.exe")
+            Set-Content -Path (Join-Path $d "zan-version.json") -Value "{`"version`":`"$ver`"}" -Encoding UTF8
+            return $d
+          }
+
+          $stage34 = Make-Stage "0.3.4"
+          $stage35 = Make-Stage "0.3.5"
+          $stageBroken = Make-Stage "0.3.4" $chromeCrash "stage-broken"
+          $sfx34 = Join-Path $work "Zan-Setup-0.3.4-win32-x64.exe"
+          $sfx35 = Join-Path $work "Zan-Setup-0.3.5-win32-x64.exe"
+          $sfxBroken = Join-Path $work "Zan-Setup-0.3.4-broken.exe"
+
+          # Pack all three single-file self-contained SFX installers in parallel, through package-win-sfx.mjs and its
+          # --verify read-back, with the packer and stubs built above
+          $packClock = [Diagnostics.Stopwatch]::StartNew()
+          Invoke-ParallelSteps @(
+            @{ Name = "pack-sfx-034"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage34, "--version", "0.3.4", "--ui", $uiExe, "--packer", $releaseTool, "--stub", $stub34, "--out", $sfx34); Cwd = $repoDir; PrintOutput = $true },
+            @{ Name = "pack-sfx-035"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage35, "--version", "0.3.5", "--ui", $uiExe, "--packer", $releaseTool, "--stub", $stub35, "--out", $sfx35); Cwd = $repoDir; PrintOutput = $true },
+            @{ Name = "pack-sfx-broken"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stageBroken, "--version", "0.3.4", "--ui", $uiExe, "--packer", $releaseTool, "--stub", $stub34, "--out", $sfxBroken); Cwd = $repoDir; PrintOutput = $true }
+          ) 3
+          Write-Host ("packed 3 SFX installers in {0:N1}s" -f $packClock.Elapsed.TotalSeconds)
+
+          # Copy ONLY the single candidate EXE into an isolated Downloads folder (zero sidecars)
+          $dlDir = Join-Path $work "downloads"
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $cand34 = Join-Path $dlDir "Zan-Setup-0.3.4-win32-x64.exe"
+          Copy-Item $sfx34 $cand34
+
+          $instDir = Join-Path $work "ZanInstall"
+          $userData = Join-Path $work "ZanUserData"
+          New-Item -ItemType Directory -Force -Path $userData | Out-Null
+          Set-Content -Path (Join-Path $userData "profile.json") -Value '{"keep":true}' -Encoding UTF8
+
+          function Encode-Drive([string]$script) {
+            return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
+          }
+          function Set-Switch([string]$name, [string]$value) {
+            Set-Item -Path "Env:INVAR_$name" -Value $value
+          }
+          function Clear-Switch([string]$name) {
+            Remove-Item -Path "Env:INVAR_$name" -ErrorAction SilentlyContinue
+          }
+
+          # Share one deadline across all paths. The assertions below report any timeout.
+          function Wait-Paths([string[]]$paths, [bool]$present, [int]$timeoutMs) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+              $ready = $true
+              foreach ($path in $paths) {
+                if ((Test-Path -LiteralPath $path) -ne $present) { $ready = $false; break }
+              }
+              $left = $timeoutMs - $timer.ElapsedMilliseconds
+              if ($ready -or $left -le 0) { return }
+              Start-Sleep -Milliseconds ([Math]::Min(50L, $left))
+            }
+          }
+
+          # 1. REAL Interactive D3D11 GUI Cancel test (zero /S flag!): must close itself & NOT create instDir
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Cancel`nends`n")
+          $pCancel = Start-Process -FilePath $cand34 -ArgumentList "/D=$instDir" -Wait -PassThru
+          Clear-Switch DRIVE_B64
+          if ($pCancel.ExitCode -ne 0) { throw "Interactive GUI cancel exited with $($pCancel.ExitCode)" }
+          if (Test-Path $instDir) { throw "Interactive GUI cancel unexpectedly created $instDir" }
+          Write-Host "GUI_INTERACTIVE_CANCEL_PASS"
+
+          # 2. REAL Interactive D3D11 GUI Install -> Launch test (zero /S flag!)
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`nends`n")
+          $pGui = Start-Process -FilePath $cand34 -ArgumentList "/D=$instDir" -Wait -PassThru
+          Clear-Switch DRIVE_B64
+          if ($pGui.ExitCode -ne 0) { throw "Interactive GUI install+launch exited with $($pGui.ExitCode)" }
+          Wait-Paths (Join-Path $instDir "app-0.3.4\chrome-launched.ok") $true 2000
+          if (-not (Test-Path (Join-Path $instDir "app-0.3.4\chrome-launched.ok"))) {
+            throw "Real ZanLauncher.exe did not launch app-0.3.4\chrome.exe after GUI Launch Zan click"
+          }
+          Write-Host "GUI_INTERACTIVE_INSTALL_AND_LAUNCH_PASS"
+
+          # Verify AppContainer ACL on app-0.3.4
+          $aclOut = icacls (Join-Path $instDir "app-0.3.4")
+          if (-not (($aclOut -join "`n") -match "S-1-15-2-1|ALL APPLICATION PACKAGES")) {
+            throw "AppContainer ACL missing: $aclOut"
+          }
+
+          # Verify HKCU Uninstall + ProgID + Capabilities + RegisteredApplications + Shortcuts
+          $regUninst = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
+          if ($regUninst.DisplayVersion -ne "0.3.4") { throw "HKCU DisplayVersion mismatch: $($regUninst.DisplayVersion)" }
+          if ($regUninst.InstallLocation -ne $instDir) { throw "HKCU InstallLocation mismatch: $($regUninst.InstallLocation)" }
+          $progCmd = (Get-ItemProperty "HKCU:\Software\Classes\ZanHTML\shell\open\command").'(default)'
+          if ($progCmd -notlike "*--single-argument %1*") { throw "ProgID command mismatch: $progCmd" }
+          $capUrl = (Get-ItemProperty "HKCU:\Software\Clients\StartMenuInternet\Zan\Capabilities\URLAssociations").https
+          if ($capUrl -ne "ZanHTML") { throw "Capabilities URLAssociations mismatch: $capUrl" }
+          $regApp = (Get-ItemProperty "HKCU:\Software\RegisteredApplications").Zan
+          if ($regApp -notlike "*Capabilities") { throw "RegisteredApplications mismatch: $regApp" }
+          $desktopLnk = Join-Path $env:USERPROFILE "Desktop\Zan.lnk"
+          $startLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Zan\Zan.lnk"
+          $uninstLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Zan\Uninstall Zan.lnk"
+          if (-not (Test-Path $desktopLnk)) { throw "Desktop shortcut missing" }
+          if (-not (Test-Path $startLnk)) { throw "Start Menu shortcut missing" }
+          if (-not (Test-Path $uninstLnk)) { throw "Uninstall Start Menu shortcut missing" }
+          $wsh = New-Object -ComObject WScript.Shell
+          $deskSc = $wsh.CreateShortcut($desktopLnk)
+          if ($deskSc.TargetPath -ne (Join-Path $instDir "ZanLauncher.exe")) { throw "Desktop shortcut TargetPath mismatch: $($deskSc.TargetPath)" }
+          if ($deskSc.WorkingDirectory -ne $instDir) { throw "Desktop shortcut WorkingDirectory mismatch: $($deskSc.WorkingDirectory)" }
+          $startSc = $wsh.CreateShortcut($startLnk)
+          if ($startSc.TargetPath -ne (Join-Path $instDir "ZanLauncher.exe")) { throw "Start Menu shortcut TargetPath mismatch: $($startSc.TargetPath)" }
+          $uninstSc = $wsh.CreateShortcut($uninstLnk)
+          if ($uninstSc.TargetPath -ne (Join-Path $instDir "Uninstall.exe") -or $uninstSc.Arguments -ne "--uninstall") {
+            throw "Uninstall shortcut mismatch: target=$($uninstSc.TargetPath) args=$($uninstSc.Arguments)"
+          }
+          Write-Host "WIN_COM_SHORTCUT_VERIFICATION_PASS"
+
+          # 3. Create user-owned `app-user-notes` BEFORE running REAL ZanLauncher.exe -> MUST survive!
+          $userKeepDir = Join-Path $instDir "app-user-notes"
+          New-Item -ItemType Directory -Force -Path $userKeepDir | Out-Null
+          Set-Content -Path (Join-Path $userKeepDir "note.txt") -Value "keep" -Encoding UTF8
+          Remove-Item (Join-Path $instDir "app-0.3.4\chrome-launched.ok") -Force
+          $pLaunch = Start-Process -FilePath (Join-Path $instDir "ZanLauncher.exe") -ArgumentList "--user-data-dir=$userData" -WorkingDirectory $instDir -Wait -PassThru
+          Wait-Paths (Join-Path $instDir "app-0.3.4\chrome-launched.ok") $true 1000
+          if (-not (Test-Path (Join-Path $instDir "app-0.3.4\chrome-launched.ok"))) { throw "Real ZanLauncher.exe direct launch failed" }
+          if (-not (Test-Path (Join-Path $userKeepDir "note.txt"))) { throw "Real ZanLauncher.exe deleted user-owned app-user-notes!" }
+          Write-Host "REAL_LAUNCHER_PRESERVES_USER_DIR_PASS"
+
+          # 4. Cross-version upgrade 0.3.4 -> 0.3.5 + Uninstall preserving app-user-notes & userData
+          $p2 = Start-Process -FilePath $sfx35 -ArgumentList "/S", "/D=$instDir" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "0.3.5 upgrade failed with exit $($p2.ExitCode)" }
+          $ptr = Get-Content (Join-Path $instDir "current.json") -Raw | ConvertFrom-Json
+          if ($ptr.version -ne "0.3.5" -or $ptr.appDir -ne "app-0.3.5") { throw "current.json mismatch: $ptr" }
+          $regUninst2 = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
+          if ($regUninst2.DisplayVersion -ne "0.3.5") { throw "HKCU DisplayVersion after upgrade mismatch" }
+
+          $uninstExe = Join-Path $instDir "Uninstall.exe"
+          $p3 = Start-Process -FilePath $uninstExe -ArgumentList "--uninstall", "/S" -Wait -PassThru
+          if ($p3.ExitCode -ne 0) { throw "Uninstall failed with exit $($p3.ExitCode)" }
+          Wait-Paths @(
+            (Join-Path $instDir "app-0.3.4")
+            (Join-Path $instDir "app-0.3.5")
+            (Join-Path $instDir "ZanLauncher.exe")
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
+          ) $false 2000
+          if (Test-Path (Join-Path $instDir "app-0.3.4")) { throw "app-0.3.4 remained after uninstall" }
+          if (Test-Path (Join-Path $instDir "app-0.3.5")) { throw "app-0.3.5 remained after uninstall" }
+          if (Test-Path (Join-Path $instDir "ZanLauncher.exe")) { throw "ZanLauncher.exe remained after uninstall" }
+          if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan") { throw "HKCU Uninstall key remained" }
+          if (-not (Test-Path (Join-Path $userKeepDir "note.txt"))) { throw "Unowned app-user-notes was wrongly deleted" }
+          if (-not (Test-Path (Join-Path $userData "profile.json"))) { throw "User data was wrongly touched" }
+
+          # 5. Legacy NSIS 0.3.3 layout -> SFX 0.3.4 upgrade -> direct uninstall removes BOTH app-0.3.3 and app-0.3.4
+          $nsisDir = Join-Path $work "ZanLegacyNSIS"
+          New-Item -ItemType Directory -Force -Path (Join-Path $nsisDir "app-0.3.3") | Out-Null
+          Copy-Item $chromeProbe (Join-Path $nsisDir "app-0.3.3\chrome.exe")
+          Set-Content -Path (Join-Path $nsisDir "current.json") -Value '{"version":"0.3.3","appDir":"app-0.3.3"}' -Encoding UTF8
+          Set-Content -Path (Join-Path $nsisDir ".zan-installed") -Value "zan=0.3.3`r`n" -Encoding UTF8
+          $p4 = Start-Process -FilePath $cand34 -ArgumentList "/S", "/D=$nsisDir" -Wait -PassThru
+          if ($p4.ExitCode -ne 0) { throw "Legacy NSIS upgrade failed" }
+          $p5 = Start-Process -FilePath (Join-Path $nsisDir "Uninstall.exe") -ArgumentList "--uninstall", "/S" -Wait -PassThru
+          if ($p5.ExitCode -ne 0) { throw "Legacy NSIS post-upgrade uninstall failed" }
+          Wait-Paths @(
+            (Join-Path $nsisDir "app-0.3.3")
+            (Join-Path $nsisDir "app-0.3.4")
+          ) $false 2000
+          if (Test-Path (Join-Path $nsisDir "app-0.3.3")) { throw "Legacy app-0.3.3 remained after uninstall" }
+          if (Test-Path (Join-Path $nsisDir "app-0.3.4")) { throw "Upgraded app-0.3.4 remained after uninstall" }
+
+          # 6. U09: Install path with spaces -> GUI Launch Zan must quote argv[0] (no stray URL args)
+          $spaceDir = Join-Path $work "Zan Space Install"
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`nends`n")
+          $pSpace = Start-Process -FilePath $cand34 -ArgumentList "`"/D=$spaceDir`"" -Wait -PassThru
+          Clear-Switch DRIVE_B64
+          if ($pSpace.ExitCode -ne 0) { throw "Space-dir interactive install+launch exited with $($pSpace.ExitCode)" }
+          $spaceMarker = Join-Path $spaceDir "app-0.3.4\chrome-launched.ok"
+          if (-not (Test-Path $spaceMarker)) { throw "Space-dir ZanLauncher.exe did not launch chrome.exe" }
+          $spaceArgs = Get-Content $spaceMarker -Raw
+          if ($spaceArgs -match "Space|ZanLauncher") { throw "Unquoted argv[0] leaked install path into chrome.exe args: $spaceArgs" }
+          $pSpaceUninst = Start-Process -FilePath (Join-Path $spaceDir "Uninstall.exe") -ArgumentList "--uninstall", "/S" -Wait -PassThru
+          if ($pSpaceUninst.ExitCode -ne 0) { throw "Space-dir uninstall failed with $($pSpaceUninst.ExitCode)" }
+          Write-Host "GUI_SPACE_DIR_LAUNCH_QUOTING_PASS"
+
+          # 7. U09: Broken engine (immediate crash -> exit 126, missing chrome.exe -> exit 127)
+          # GUI Launch Zan MUST stay open with "Could not launch Zan" + "exit code 126" AND write a
+          # per-run INVAR_SHOT_DIR marker PNG before Close (proving early window close cannot pass).
+          $brokenDir = Join-Path $work "ZanBrokenEngine"
+          $brokenShotDir = Join-Path $work "u09-broken-shots"
+          New-Item -ItemType Directory -Force -Path $brokenShotDir | Out-Null
+          $shotNonce = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+          $shotName = "u09-broken-err-$shotNonce"
+          Set-Switch SHOT_DIR $brokenShotDir
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`ntimeout 15000`nuntil Could not launch Zan`nuntil exit code 126`nshot $shotName`ntap Close`nends`n")
+          $pBroken = Start-Process -FilePath $sfxBroken -ArgumentList "/D=$brokenDir" -Wait -PassThru
+          Clear-Switch DRIVE_B64
+          Clear-Switch SHOT_DIR
+          if ($pBroken.ExitCode -ne 0) { throw "Broken-engine U09 GUI test exited with $($pBroken.ExitCode)" }
+          $shotFile = Join-Path $brokenShotDir "$shotName.png"
+          if (-not (Test-Path $shotFile) -or (Get-Item $shotFile).Length -lt 1000) {
+            throw "U09 broken-engine GUI failed to render error screen marker $shotFile (possible premature window close)"
+          }
+          # Direct launcher check: immediate crash -> 126; missing chrome.exe -> 127
+          $pCrashLaunch = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          if ($pCrashLaunch.ExitCode -ne 126) { throw "Expected ZanLauncher exit 126 on immediate chrome crash, got $($pCrashLaunch.ExitCode)" }
+          Remove-Item (Join-Path $brokenDir "app-0.3.4\chrome.exe") -Force
+          $pMissLaunch = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          if ($pMissLaunch.ExitCode -ne 127) { throw "Expected ZanLauncher exit 127 on missing chrome.exe, got $($pMissLaunch.ExitCode)" }
+
+          # 8. P1-2: Strict current launch MUST NOT fall back to older app-0.3.3 when app-0.3.4\chrome.exe is missing,
+          # while normal daily launch retains fallback resilience to app-0.3.3.
+          New-Item -ItemType Directory -Force -Path (Join-Path $brokenDir "app-0.3.3") | Out-Null
+          Copy-Item $chromeProbe (Join-Path $brokenDir "app-0.3.3\chrome.exe")
+          $env:ZAN_LAUNCHER_STRICT_CURRENT = "1"
+          $pStrict = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          Remove-Item Env:ZAN_LAUNCHER_STRICT_CURRENT -ErrorAction SilentlyContinue
+          if ($pStrict.ExitCode -ne 127) { throw "Strict launcher wrongly fell back to app-0.3.3 (exit=$($pStrict.ExitCode))" }
+          if (Test-Path (Join-Path $brokenDir "app-0.3.3\chrome-launched.ok")) { throw "Strict launcher launched old app-0.3.3!" }
+          $pDaily = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          if ($pDaily.ExitCode -ne 0) { throw "Daily launcher fallback to app-0.3.3 failed (exit=$($pDaily.ExitCode))" }
+          if (-not (Test-Path (Join-Path $brokenDir "app-0.3.3\chrome-launched.ok"))) { throw "Daily launcher did not run app-0.3.3 fallback" }
+
+          $pBrokenUninst = Start-Process -FilePath (Join-Path $brokenDir "Uninstall.exe") -ArgumentList "--uninstall", "/S" -Wait -PassThru
+          if ($pBrokenUninst.ExitCode -ne 0) { throw "Broken-engine uninstall failed with $($pBrokenUninst.ExitCode)" }
+
+          # 9. Native Windows pipe_bridge.c launch exit-code & in-flight timeout-retry matrix (helpers built up front)
+          $strictDir = Join-Path $pbWork "strict-inst"
+          New-Item -ItemType Directory -Force -Path $strictDir | Out-Null
+          Copy-Item $hEnv (Join-Path $strictDir "ZanLauncher.exe")
+          # The runner is elevated: the de-elevation and fail-closed cases must run against an elevated parent.
+          $env:ZAN_PB_REQUIRE_ELEVATED = "1"
+          & "out\pipe_bridge_win_test.exe" $hOk $h126 $h127 $hNt $hSlowOk $hSlowFail $hEnv $pbWork $strictDir $cnt1 $cnt2 $hAdmin
+          $pbRc = $LASTEXITCODE
+          Remove-Item Env:ZAN_PB_REQUIRE_ELEVATED -ErrorAction SilentlyContinue
+          if ($pbRc -ne 0) { throw "pipe_bridge_win_test.exe failed with exit $pbRc" }
+          Write-Host "U09_BROKEN_ENGINE_LAUNCH_ERROR_PASS"
+          Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
+
+      # Shrinks the Windows installer Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms,
+      # transient staging, bare git mirrors, and entries unused in this run; on pion@b6a0dfb7+, --drop-testbin
+      # only drops linked test executables while keeping testbin/*.o, testbin/*.reach, testmeta/, and testres/).
+      - name: Pack Windows installer Pion CAS (main only)
+        id: pion-cas-pack
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: cmd
+        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks installer/ui/pion.lock,updater/pion/pion.toml --used-since %PION_CAS_SINCE% --json'
+
+      - name: Save Windows Pion CAS (main only)
+        id: pion-cas-save
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
+      - name: Record installer cache prefixes for Linux prune job
+        id: prune-out
+        if: steps.pion-cas-save.outcome == 'success'
+        shell: bash
+        env:
+          PION_SAVED: ${{ steps.pion-cas-save.outcome }}
+        run: |
+          prefixes=()
+          [ "$PION_SAVED" = success ] && prefixes+=("zan-win-pion-cas-v2-${WIN_TC_ID}-")
+          echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
+
+  native-ui:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
+      trace_id: ${{ steps.trace.outputs.artifact-id }}
+      trace_digest: ${{ steps.trace.outputs.artifact-digest }}
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
+    name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
+    needs: changes
+    if: needs.changes.outputs.ui_mac == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_mac_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
+    runs-on: macos-15
+    # 8m20s has been seen with the long leak gate and the real browser cases both due: 15 leaves a slow runner room.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Disable Spotlight
+        shell: bash
+        run: |
+          # mdutil can block for tens of seconds. Let it finish during checkout.
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
+          echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
+
+      # AFK-surf/zan is public: replaces actions/checkout@v4 so $RUNNER_TEMP cache restores overlap
+      # fetch/checkout. Joined fail-closed (exit code + HEAD == GITHUB_SHA) before workspace steps run.
+      - name: Start background checkout
+        id: checkout-bg
+        shell: bash
+        env:
+          ZAN_BG_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          bg="$RUNNER_TEMP/checkout-bg.sh"
+          log="$RUNNER_TEMP/checkout.log"
+          rc_file="$RUNNER_TEMP/checkout.rc"
+          rc_tmp="$RUNNER_TEMP/checkout.rc.tmp"
+          pid_file="$RUNNER_TEMP/checkout.pid"
+          rm -f -- "$rc_file" "$rc_tmp" "$log" "$pid_file"
+          cat > "$bg" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          export GCM_INTERACTIVE=never
+          t="$RUNNER_TEMP"
+          ws="$GITHUB_WORKSPACE"
+          sha="$(printf '%s' "$GITHUB_SHA" | tr 'A-F' 'a-f')"
+          ref="${GITHUB_REF:-}"
+          event="${ZAN_BG_EVENT:-}"
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          rc_tmp="$t/checkout.rc.tmp"
+          rc_file="$t/checkout.rc"
+          rc=1
+          now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+          t0="$(now_ms)"
+          write_rc() {
+            printf '%s' "$rc" > "$rc_tmp"
+            mv -f "$rc_tmp" "$rc_file"
+          }
+          trap write_rc EXIT
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "checkout-bg FAILED: invalid GITHUB_SHA: $sha"
+            exit 1
+          fi
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          t_fetch="$(now_ms)"
+          targets=()
+          # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
+          case "$event" in
+            pull_request|merge_group)
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              targets+=("$sha")
+              ;;
+            *)
+              targets+=("$sha")
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              ;;
+          esac
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in "${targets[@]}"; do
+              if git -c protocol.version=2 -C "$ws" fetch --no-tags --prune --no-recurse-submodules --depth=1 origin "$tgt"; then
+                cand="$(git -C "$ws" rev-parse FETCH_HEAD | tr 'A-F' 'a-f')"
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                last_err="git fetch $tgt failed ($?)"
+              fi
+            done
+            if [ "$fetched" = "$sha" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout-bg retry ${attempt}/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          if [ "$fetched" != "$sha" ]; then
+            echo "checkout-bg FAILED after 3 attempts: $last_err"
+            exit 1
+          fi
+          t_co="$(now_ms)"
+          git -C "$ws" checkout --detach --force "$sha"
+          head="$(git -C "$ws" rev-parse HEAD | tr 'A-F' 'a-f')"
+          if [ "$head" != "$sha" ]; then
+            echo "checkout-bg FAILED: HEAD $head != GITHUB_SHA $sha"
+            exit 1
+          fi
+          t_end="$(now_ms)"
+          echo "checkout-bg ok: head=$head init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms"
+          rc=0
+          EOF
+          chmod +x "$bg"
+          nohup env RUNNER_TRACKING_ID= bash "$bg" </dev/null >"$log" 2>&1 &
+          pid=$!
+          disown "$pid" 2>/dev/null || true
+          printf '%s' "$pid" > "$pid_file"
+          echo "checkout started in the background (PID $pid)"
+
+      # Both caches use digests precomputed by changes. The C++ CAS unpacks under $RUNNER_TEMP; the reach snapshots under
+      # the git-ignored .cache/, which the background checkout (git init, fetch, checkout --force) leaves alone.
+      - name: Restore macOS test reach snapshots
+        id: reach
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/zan-reach-macos
+          enableCrossOsArchive: true
+          key: zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-${{ github.sha }}
+          restore-keys: |
+            zan-macos-reach-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-
+
+      # Compiled binaries for the auto-discovered macOS arc_import_*_test.cc and Darwin *_test.py harnesses, content-addressed by
+      # cpp_host_harness.py (every binary still runs; a build is reused only when all its inputs are unchanged).
+      - name: Restore macOS C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-${{ needs.changes.outputs.cpp_cas_hash }}
+          restore-keys: |
+            zan-macos-cpp-cas-v1-${{ env.MACOS_TC_ID }}-
+
+      - name: Join background checkout
+        id: checkout-join
+        shell: bash
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/checkout.rc"
+          rc_tmp="$t/checkout.rc.tmp"
+          pid_file="$t/checkout.pid"
+          log="$t/checkout.log"
+          bg="$t/checkout-bg.sh"
+          pid="$(cat "$pid_file" 2>/dev/null || echo "")"
+          waited=0
+          t0="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          while [ ! -f "$rc_file" ]; do
+            if [ "$waited" -ge 1200 ]; then
+              [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+              sleep 1
+              [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+              [ ! -f "$log" ] || cat "$log"
+              echo "::error title=background checkout::timed out after 120s"
+              exit 1
+            fi
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+              sleep 0.1
+              if [ ! -f "$rc_file" ]; then
+                [ ! -f "$log" ] || cat "$log"
+                echo "::error title=background checkout::exited without writing checkout.rc"
+                exit 1
+              fi
+              break
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+          done
+          t1="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          [ ! -f "$log" ] || cat "$log"
+          rc="$(cat "$rc_file" | tr -d '[:space:]')"
+          rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+          if [ "$rc" != "0" ]; then
+            echo "::error title=background checkout::failed with exit code ${rc:-missing}"
+            exit 1
+          fi
+          want="$(printf '%s' "$GITHUB_SHA" | tr 'A-F' 'a-f')"
+          head="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD | tr 'A-F' 'a-f')"
+          if [ "$head" != "$want" ]; then
+            echo "::error title=background checkout::HEAD $head != GITHUB_SHA $want"
+            exit 1
+          fi
+          echo "Join background checkout ok in $((t1 - t0))ms (head=$head)"
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
+
+      # Merge groups restore only; main runs save.
+      - name: Setup macOS Pion toolchain
+        uses: ./.github/actions/setup-macos-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+
+      # Merge groups restore only; main runs save (includes ui/deps/icon_pack_src to avoid a separate cache restore RTT).
+      - name: Setup pinned Invar, Pion std, and icon pack source
+        id: native-deps
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v2
+
+      # Merge groups restore only; main runs save (keeps PR runs from writing per-PR CAS snapshots).
+      # Kept after Join checkout with the exact hashFiles key shared with release.yml (native_ci_test.py).
+      - name: Restore macOS Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**', 'ui/scripts/build-mac-gpu.sh') }}
+          restore-keys: |
+            zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      # Cache the compiled update window by exact toolchain, dependency pins, installer/ui sources, and icon pack inputs
+      # (no restore-keys so a stale binary can never be reused).
+      - name: Restore update window binary (macOS)
+        id: setup-ui-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-setup-ui
+          key: zan-macos-setup-ui-v1-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('installer/ui/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**', 'ui/scripts/icon_pack_invar_icons/**') }}
+
+      # Build the update window zan-updater relaunch starts (keeps PION_CACHE_DIR single-writer). Its bundle smoke
+      # (which lingers ~8s on ERROR) overlaps with verify-native-ui.sh's build/test phase and drains before leak gate.
+      - name: Build update window (macOS)
+        if: steps.setup-ui-cache.outputs.cache-hit != 'true'
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          chmod +x "$PIONC" "$PION_QBE"
+          mkdir -p installer/deps
+          [ -e installer/deps/invar ] || ln -s ../../ui/deps/invar installer/deps/invar
+          "$PIONC" build -o "$RUNNER_TEMP/zan-setup-ui" installer/ui
+
+      # Runs Pion+Invar tests, updater/pion macOS-only tests (rename_exchange swap, quarantine xattr -drs,
+      # AppTranslocation — overlapped in run_pion_tests so PION_CACHE_DIR stays single-writer), cdylib build,
+      # AppKit/remote smoke, and leak gate.
+      - name: Run Pion+Invar tests, build cdylib, and run AppKit smoke
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_SRC: ${{ github.workspace }}/ui/deps/pion
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
+          ZAN_REACH_DIR: ${{ github.workspace }}/.cache/zan-reach-macos
+          ZAN_REACH_SEED_INVENTORY: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) && '1' || '0' }}
+          ZAN_REACH_MARK_RAN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
+          ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
+          ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
+          ZAN_RUN_UPDATER_TESTS: ${{ needs.changes.outputs.updater_mac == 'true' && '1' || '0' }}
+          ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui
+        run: |
+          chmod +x "$PIONC" "$PION_QBE" "$ZAN_UPDATE_WINDOW_SMOKE_BIN"
+          bash ui/scripts/verify-native-ui.sh --macos-only
+          if [[ "$ZAN_BUILD_TRACE" == 1 ]]; then
+            python3 ui/scripts/real_browser/mac_candidate.py --stage
+          fi
+
+      - name: Upload browser candidate
+        id: candidate
+        if: needs.changes.outputs.browser == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-browser-darwin-arm64-attempt-${{ github.run_attempt }}
+          path: ui/out/browser-mac/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload trace library
+        id: trace
+        if: needs.changes.outputs.browser == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-trace-darwin-arm64-attempt-${{ github.run_attempt }}
+          path: ui/out/trace-mac/
+          if-no-files-found: error
+          retention-days: 1
+
+      # Shrinks the macOS Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms, transient staging,
+      # and bare git mirrors; on pion@b6a0dfb7+, --drop-testbin only drops linked test executables while keeping
+      # testbin/*.o, testbin/*.reach, testmeta/, and testres/).
+      # Only pass --used-since when browser=true so browser=false main runs do not evict trace objects.
+      - name: Pack macOS Pion CAS (main only)
+        id: pion-cas-pack
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
+        run: |
+          set -euo pipefail
+          pack_args=(cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/pion.lock,ui/deps/invar/pion.lock --json)
+          if [ "$ZAN_BROWSER_CHANGED" = "true" ]; then
+            pack_args+=(--used-since "$PION_CAS_SINCE")
+          fi
+          .pion/out/pionc2 "${pack_args[@]}"
+
+      - name: Save macOS Pion CAS (main only)
+        id: pion-cas-save
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Save macOS C++ test CAS (main only)
+        id: cpp-cas-save
+        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
+
+      # A merge group writes no cache: it hands the snapshot of a run that ran tests to main's changes job.
+      - name: Upload macOS test reach snapshots for main (merge queue only)
+        if: github.event_name == 'merge_group' && hashFiles('.cache/zan-reach-macos/*.ran') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-reach-macos-${{ env.MACOS_TC_ID }}
+          path: .cache/zan-reach-macos/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Save macOS test reach snapshots after both suites pass
+        id: reach-save
+        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/zan-reach-macos
+          enableCrossOsArchive: true
+          key: ${{ steps.reach.outputs.cache-primary-key }}
+
+      - name: Save update window binary (macOS, main only)
+        id: setup-ui-save
+        if: github.ref == 'refs/heads/main' && steps.setup-ui-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-setup-ui
+          key: ${{ steps.setup-ui-cache.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
+      - name: Record macOS UI cache prefixes for Linux prune job
+        id: prune-out
+        if: steps.native-deps.outputs.cache-saved == 'true' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success' || steps.setup-ui-save.outcome == 'success'
+        shell: bash
+        env:
+          DEPS_SAVED: ${{ steps.native-deps.outputs.cache-saved }}
+          PION_SAVED: ${{ steps.pion-cas-save.outcome }}
+          CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
+          REACH_SAVED: ${{ steps.reach-save.outcome }}
+          SETUP_UI_SAVED: ${{ steps.setup-ui-save.outcome }}
+        run: |
+          prefixes=()
+          [ "$PION_SAVED" = success ] && prefixes+=("zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-")
+          [ "$DEPS_SAVED" = true ] && prefixes+=("zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-")
+          [ "$CPP_SAVED" = success ] && prefixes+=("zan-macos-cpp-cas-v1-${MACOS_TC_ID}-")
+          [ "$REACH_SAVED" = success ] && prefixes+=("zan-macos-reach-v1-${MACOS_TC_ID}-")
+          [ "$SETUP_UI_SAVED" = success ] && prefixes+=("zan-macos-setup-ui-v1-${MACOS_TC_ID}-")
+          echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
+
+  native-ui-offline:
+    # verify-native-ui.sh's steps that need neither the Pion toolchain nor a Mac (the material greps, the surface theme
+    # audit, check-pr-budget.sh, the deps.env lockstep, and every ui/scripts/*_test.cc under ASan/UBSan and
+    # *_test.py), beside native-ui on Linux, which runs the rest (--macos-only). Unlike native-ui it also runs on pull
+    # requests: one cheap Linux runner catches deterministic offline failures before they reach the merge queue. On
+    # main it saves the Linux pinned Invar + Pion std cache so pull requests and merge groups skip cloning them.
+    name: Native UI Offline Tests (C++20 Sanitizers & Python)
+    needs: changes
+    if: needs.changes.outputs.ui_offline == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-offline')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: write # ci-prune-caches.sh deletes superseded main native-deps caches
+    steps:
+      - uses: actions/checkout@v4
+
+      # Overlap libclang-rt installation with setup-node, cache restores, and Clang ID.
+      # Joined fail-closed before verify-native-ui.sh --offline-only runs.
+      - name: Start background clang sanitizer runtime check
+        id: clang-rt-bg
+        shell: bash
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          bg="$t/clang-rt-bg.sh"
+          log="$t/clang-rt.log"
+          rc_file="$t/clang-rt.rc"
+          rc_tmp="$t/clang-rt.rc.tmp"
+          pid_file="$t/clang-rt.pid"
+          rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log"
+          cat > "$bg" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/clang-rt.rc"
+          rc_tmp="$t/clang-rt.rc.tmp"
+          rc=1
+          write_rc() {
+            printf '%s\n' "$rc" > "$rc_tmp"
+            mv -f -- "$rc_tmp" "$rc_file"
+          }
+          trap write_rc EXIT
+          probe="$(mktemp -d)"
+          trap 'rm -rf -- "$probe"; write_rc' EXIT
+          printf 'int main() { return 0; }\n' > "$probe/probe.cc"
+          if ! clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe" 2>/dev/null; then
+            major="$(clang++ -dumpversion | cut -d. -f1)"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "libclang-rt-${major}-dev"
+            clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe"
+          fi
+          "$probe/probe"
+          rc=0
+          EOF
+          chmod +x "$bg"
+          nohup env RUNNER_TRACKING_ID= bash "$bg" </dev/null >"$log" 2>&1 &
+          pid=$!
+          disown "$pid" 2>/dev/null || true
+          printf '%s' "$pid" > "$pid_file"
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+
+      # Kept even when ZAN_SKIP_PR_BUDGET=1 because check_pr_budget_test.py invokes check-pr-budget.sh (node).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # Pull requests and merge groups restore only; main runs save.
+      # Several offline tests read pinned Invar's host sources (win_ime.h and others), and check-pr-budget.sh holds
+      # ui/deps/invar to INVAR_REV: the same checkout as native-ui's.
+      - name: Setup pinned Invar and Pion std
+        id: native-deps
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v1
+          include_icons: 'false'
+          zan_icons: invar
+
+      # The host tests' compiled binaries (cpp_host_harness.py; every binary still runs), per clang: pull requests and
+      # merge groups restore only, main saves what its run used when these inputs changed.
+      - name: Identify clang for the C++ test CAS
+        run: echo "CLANG_ID=$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+
+      - name: Restore Linux C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+          restore-keys: |
+            zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-
+
+      - name: Join background clang sanitizer runtime check
+        if: always() && steps.clang-rt-bg.outcome == 'success'
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/clang-rt.rc"
+          rc_tmp="$t/clang-rt.rc.tmp"
+          pid_file="$t/clang-rt.pid"
+          log="$t/clang-rt.log"
+          bg="$t/clang-rt-bg.sh"
+          pid="$(cat "$pid_file" 2>/dev/null || echo "")"
+          if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            pid=""
+          fi
+          if [ "$JOB_STATUS" != "success" ]; then
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              kill -TERM "$pid" 2>/dev/null || true
+              sleep 1
+              kill -KILL "$pid" 2>/dev/null || true
+            fi
+            rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+            exit 0
+          fi
+          waited=0
+          t0="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          while [ ! -f "$rc_file" ]; do
+            if [ "$waited" -ge 1200 ]; then
+              [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+              sleep 1
+              [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+              [ ! -f "$log" ] || cat "$log"
+              rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+              echo "::error title=clang sanitizer runtime::timed out after 120s"
+              exit 1
+            fi
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+              sleep 0.1
+              if [ ! -f "$rc_file" ]; then
+                [ ! -f "$log" ] || cat "$log"
+                rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+                echo "::error title=clang sanitizer runtime::exited without writing clang-rt.rc"
+                exit 1
+              fi
+              break
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+          done
+          t1="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          [ ! -f "$log" ] || cat "$log"
+          rc="$(cat "$rc_file" | tr -d '[:space:]')"
+          rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+          if [ "$rc" != "0" ]; then
+            echo "::error title=clang sanitizer runtime::failed with exit code ${rc:-missing}"
+            exit 1
+          fi
+          echo "Join clang sanitizer runtime ok in $((t1 - t0))ms"
+
+      - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
+        env:
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
+          ZAN_CPP_CAS_PRUNE_UNUSED: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
+          # pr-redlines.yml already runs check-pr-budget.sh on pull_request, merge_group, and main pushes.
+          # Keep it enabled here on schedule, workflow_dispatch, and non-main pushes.
+          ZAN_SKIP_PR_BUDGET: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '' }}
+        run: bash ui/scripts/verify-native-ui.sh --offline-only
+
+      - name: Save Linux C++ test CAS (main only)
+        id: cpp-cas-save
+        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 snapshots of each; it runs only after main saved a fresh one.
+      - name: Prune superseded Linux native-deps, C++ test and red-line caches (main keeps 2)
+        if: steps.native-deps.outputs.cache-saved == 'true' || steps.cpp-cas-save.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-linux-cpp-cas-v1-${RUNNER_ARCH}-${CLANG_ID}-" "zan-pr-redlines-v1-${RUNNER_ARCH}-${CLANG_ID}-"
+
+  native-ui-win:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
+      trace_id: ${{ steps.trace.outputs.artifact-id }}
+      trace_digest: ${{ steps.trace.outputs.artifact-digest }}
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
+    name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
+    needs: changes
+    if: needs.changes.outputs.ui_win == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_win_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-win' || needs.changes.outputs.only_job == 'browser-win')
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # pwsh, not bash: a cold Git Bash start is slow. Compute WIN_TC_ID before background checkout and cache restores.
+      - name: Prepare Windows toolchain ID and git LF
+        shell: pwsh
+        run: |
+          # pwsh equivalent of PION_CAS_SINCE=$(date +%s) (avoids cold bash start before Restore Windows Pion CAS).
+          "PION_CAS_SINCE=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $clangLine = (& 'C:\Program Files\LLVM\bin\clang.exe' --version | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0 -or -not $clangLine) { throw "clang.exe --version failed ($LASTEXITCODE)" }
+          $clangId = ([regex]::Replace("$clangLine`n", '[^A-Za-z0-9._-]+', '-')) -replace '-$', ''
+          function Get-LatestVerDir([string]$dir) {
+            if (-not (Test-Path $dir)) { return '' }
+            Get-ChildItem -Directory -LiteralPath $dir -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^[0-9][0-9.]*$' } |
+              Sort-Object { ($_.Name.Split('.') | ForEach-Object { $_.PadLeft(10, '0') }) -join '.' } |
+              Select-Object -Last 1 -ExpandProperty Name
+          }
+          $msvcId = Get-LatestVerDir 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC'
+          $sdkId = Get-LatestVerDir 'C:\Program Files (x86)\Windows Kits\10\Include'
+          "WIN_TC_ID=$clangId-msvc$(if ($msvcId) { $msvcId } else { 'unknown' })-sdk$(if ($sdkId) { $sdkId } else { 'unknown' })" >> $env:GITHUB_ENV
+
+      # AFK-surf/zan is public: replaces actions/checkout@v4 so $RUNNER_TEMP cache restores overlap
+      # fetch/checkout. Joined fail-closed (exit code + HEAD == GITHUB_SHA) before workspace steps run.
+      - name: Start background checkout
+        id: checkout-bg
+        shell: pwsh
+        env:
+          ZAN_BG_EVENT: ${{ github.event_name }}
+        run: |
+          $t = $env:RUNNER_TEMP
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $code = @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'never'
+          $t = $env:RUNNER_TEMP
+          $ws = $env:GITHUB_WORKSPACE
+          $sha = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $ref = ($env:GITHUB_REF).Trim()
+          $eventName = "$($env:ZAN_BG_EVENT)".Trim()
+          $url = "https://github.com/$($env:GITHUB_REPOSITORY).git"
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $rc = 0
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            & $git init -q $ws
+            if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
+            & $git -C $ws config --local gc.auto 0
+            $remotes = @(& $git -C $ws remote)
+            if ($remotes -contains 'origin') {
+              & $git -C $ws remote set-url origin $url
+            } else {
+              & $git -C $ws remote add origin $url
+            }
+            if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+            $tFetch = $sw.ElapsedMilliseconds
+            $targets = @()
+            # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
+            if ($eventName -eq 'pull_request' -or $eventName -eq 'merge_group') {
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+              $targets += $sha
+            } else {
+              $targets += $sha
+              if ($ref) { $targets += "+${ref}:refs/remotes/origin/ci-head" }
+            }
+            $fetched = ''
+            $lastErr = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              foreach ($tgt in $targets) {
+                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
+                if ($LASTEXITCODE -eq 0) {
+                  $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
+                  if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
+                    $fetched = $cand
+                    break
+                  }
+                  $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } else {
+                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                }
+              }
+              if ($fetched -eq $sha) { break }
+              if ($attempt -lt 3) {
+                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Start-Sleep -Seconds 2
+              }
+            }
+            if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
+            $tCo = $sw.ElapsedMilliseconds
+            & $git -C $ws checkout --detach --force $sha
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
+            $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
+            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+          } catch {
+            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            $rc = 1
+          } finally {
+            $rcTmp = Join-Path $t 'checkout.rc.tmp'
+            [IO.File]::WriteAllText($rcTmp, "$rc")
+            [IO.File]::Move($rcTmp, (Join-Path $t 'checkout.rc'), $true)
+          }
+          '@
+          [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          $log = Join-Path $t 'checkout.log'
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), (Join-Path $t 'checkout.pid'), $log
+          $env:RUNNER_TRACKING_ID = ''
+          # Launch via cmd.exe /d /c redirection: PowerShell's -RedirectStandardOutput holds inherited
+          # runner pipes and can hit the 5s step-exit kill.
+          $p = Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -PassThru `
+            -ArgumentList '/d', '/c', "`"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ps1`" > `"$log`" 2>&1`""
+          "$($p.Id)" | Set-Content -NoNewline -Encoding ascii (Join-Path $t 'checkout.pid')
+          "checkout started in the background (Windows PID $($p.Id))"
+
+      # All three caches use digests precomputed by changes. The CASes unpack under $RUNNER_TEMP; the reach snapshots under
+      # the git-ignored .cache/, which the background checkout (git init, fetch, checkout --force) leaves alone.
+      - name: Restore Windows test reach snapshots
+        id: reach
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/zan-reach-win
+          enableCrossOsArchive: true
+          key: zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-${{ github.sha }}
+          restore-keys: |
+            zan-win-reach-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.reach_hash }}-
+
+      # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      - name: Restore Windows Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-${{ needs.changes.outputs.win_pion_cas_hash }}
+          restore-keys: |
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-${{ needs.changes.outputs.invar_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.pion_rev }}-
+
+      # The ui/scripts host tests' compiled binaries, content-addressed by cpp_host_harness.py (every binary still
+      # runs; a build is reused only when all it read is unchanged). Merge groups restore only; main saves what its
+      # run used (ZAN_CPP_CAS_PRUNE_UNUSED drops the rest) when these inputs changed.
+      - name: Restore Windows C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\zan-cpp-cas
+          key: zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-${{ needs.changes.outputs.cpp_cas_hash }}
+          restore-keys: |
+            zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-
+
+      - name: Join background checkout
+        id: checkout-join
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          $rcFile = Join-Path $t 'checkout.rc'
+          $rcTmp = Join-Path $t 'checkout.rc.tmp'
+          $pidFile = Join-Path $t 'checkout.pid'
+          $log = Join-Path $t 'checkout.log'
+          $ps1 = Join-Path $t 'checkout-bg.ps1'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
+          while (-not (Test-Path $rcFile)) {
+            if ($sw.Elapsed.TotalSeconds -ge 120) {
+              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if (Test-Path $log) { Get-Content $log }
+              throw "background checkout timed out after 120s"
+            }
+            if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
+              Start-Sleep -Milliseconds 100
+              if (-not (Test-Path $rcFile)) {
+                if (Test-Path $log) { Get-Content $log }
+                throw "background checkout exited without writing checkout.rc"
+              }
+              break
+            }
+            Start-Sleep -Milliseconds 100
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $rc = (Get-Content -Raw $rcFile).Trim()
+          Remove-Item -Force -ErrorAction SilentlyContinue $rcFile, $rcTmp, $pidFile, $log, $ps1
+          if ($rc -ne '0') { throw "background checkout failed with exit code $rc" }
+          $git = 'C:\Program Files\Git\bin\git.exe'
+          if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
+          $want = ($env:GITHUB_SHA).Trim().ToLowerInvariant()
+          $head = (& $git -C $env:GITHUB_WORKSPACE rev-parse HEAD).Trim().ToLowerInvariant()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $want) { throw "HEAD $head != GITHUB_SHA $want" }
+          "Join background checkout ok in $($sw.ElapsedMilliseconds)ms (head=$head)"
+
+      # Only this build-and-unit-test job turns Defender off: jobs that run real installers keep the runner default.
+      - name: Turn off Defender real-time scan
+        uses: ./.github/actions/win-disable-defender
+        with:
+          include_toolchain_paths: 'true'
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+
+      - name: Setup pinned Invar, Pion std, icon pack, and WebView2
+        id: native-deps
+        uses: ./.github/actions/setup-invar-deps
+        with:
+          invar_rev: ${{ steps.deps.outputs.invar_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          cache_version: v3
+          fetch_webview2: 'true'
+
+      - name: Test, build Remote GPU DLLs, and run WARP E2E
+        env:
+          ZAN_REACH_DIR: ${{ github.workspace }}\.cache\zan-reach-win
+          ZAN_REACH_SEED_INVENTORY: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) && '1' || '0' }}
+          ZAN_REACH_MARK_RAN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "CC=C:\Program Files\LLVM\bin\clang.exe"
+          set "CXX=C:\Program Files\LLVM\bin\clang++.exe"
+          set "PION_WIN_ABI=msvc"
+          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
+          set "PION_QBE=%CD%\.pion\out\qbe.exe"
+          set "PION_RT_LIB="
+          if not exist "%CD%\.pion\runtime\pion_rt.c" (
+            xcopy /E /I /Y "%CD%\.pion-rt\runtime" "%CD%\.pion\runtime" >nul
+            if errorlevel 1 exit /b 1
+          )
+          set "CPATH=%CD%\.pion\runtime"
+          set "PION_SRC=%CD%\ui\deps\pion"
+          set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
+          set "ZAN_BROWSER_CHANGED=${{ needs.changes.outputs.browser }}"
+          set "INVENTORY=%RUNNER_TEMP%\zan-inventory-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%.tsv"
+          set "ZAN_CPP_CAS_DIR=%RUNNER_TEMP%\zan-cpp-cas"
+          if "${{ github.ref }}"=="refs/heads/main" set "ZAN_CPP_CAS_PRUNE_UNUSED=1"
+          mkdir ui\out 2>nul
+          REM native-ui-offline runs the full suite on every UI change, including pull requests.
+          python -X utf8 ui/scripts/run_win_ci.py --windows-only
+          if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
+          if "%ZAN_BROWSER_CHANGED%"=="true" (
+            python -X utf8 ui/scripts/real_browser/win_candidate.py --stage
+            if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
+          )
+
+      - name: Upload browser candidate
+        id: candidate
+        if: needs.changes.outputs.browser == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-browser-win32-x64-attempt-${{ github.run_attempt }}
+          path: ui/out/browser-win/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload trace library
+        id: trace
+        if: needs.changes.outputs.browser == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-trace-win32-x64-attempt-${{ github.run_attempt }}
+          path: ui/out/trace-win/
+          if-no-files-found: error
+          retention-days: 1
+
+      # Shrinks the Windows UI Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms, transient
+      # staging, and bare git mirrors; on pion@b6a0dfb7+, --drop-testbin only drops linked test executables while
+      # keeping testbin/*.o, testbin/*.reach, testmeta/, and testres/). Only pass --used-since when browser=true so
+      # browser=false main runs do not evict trace objects.
+      - name: Pack Windows UI Pion CAS (main only)
+        id: pion-cas-pack
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: cmd
+        env:
+          ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
+        run: |
+          if "%ZAN_BROWSER_CHANGED%"=="true" (
+            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --used-since %PION_CAS_SINCE% --json
+          ) else (
+            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks ui/packages/shell_ui/pion.lock,ui/packages/zan_shell/pion.lock,updater/pion/updater/pion.lock --json
+          )
+
+      - name: Save Windows Pion CAS (main only)
+        id: pion-cas-save
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Save Windows C++ test CAS (main only)
+        id: cpp-cas-save
+        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\zan-cpp-cas
+          key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
+
+      # A merge group writes no cache: it hands the snapshot of a run that ran tests to main's changes job.
+      - name: Upload Windows test reach snapshots for main (merge queue only)
+        if: github.event_name == 'merge_group' && hashFiles('.cache/zan-reach-win/*.ran') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-reach-win-${{ env.WIN_TC_ID }}
+          path: .cache/zan-reach-win/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Save Windows test reach snapshots
+        id: reach-save
+        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/zan-reach-win
+          enableCrossOsArchive: true
+          key: ${{ steps.reach.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 CAS snapshots of this toolchain; hand saved prefixes off to the 1x Linux prune job.
+      - name: Record Windows UI cache prefixes for Linux prune job
+        id: prune-out
+        if: steps.native-deps.outputs.cache-saved == 'true' || steps.pion-cas-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success' || steps.reach-save.outcome == 'success'
+        shell: bash
+        env:
+          DEPS_SAVED: ${{ steps.native-deps.outputs.cache-saved }}
+          PION_SAVED: ${{ steps.pion-cas-save.outcome }}
+          CPP_SAVED: ${{ steps.cpp-cas-save.outcome }}
+          REACH_SAVED: ${{ steps.reach-save.outcome }}
+        run: |
+          prefixes=()
+          [ "$PION_SAVED" = success ] && prefixes+=("zan-win-ui-pion-cas-v2-${WIN_TC_ID}-")
+          [ "$DEPS_SAVED" = true ] && prefixes+=("zan-native-deps-v3-${RUNNER_OS}-${RUNNER_ARCH}-")
+          [ "$CPP_SAVED" = success ] && prefixes+=("zan-win-cpp-cas-v1-${WIN_TC_ID}-")
+          [ "$REACH_SAVED" = success ] && prefixes+=("zan-win-reach-v1-${WIN_TC_ID}-")
+          echo "prefixes=${prefixes[*]}" >> "$GITHUB_OUTPUT"
+
+  browser-mac:
+    name: Browser darwin-arm64
+    needs: [changes, native-ui]
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-mac')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: darwin-arm64
+      artifact_id: ${{ needs.native-ui.outputs.artifact_id }}
+      digest: ${{ needs.native-ui.outputs.digest }}
+      trace_id: ${{ needs.native-ui.outputs.trace_id }}
+      trace_digest: ${{ needs.native-ui.outputs.trace_digest }}
+      repeats: ${{ needs.changes.outputs.browser_repeats }}
+      suites: ${{ needs.changes.outputs.browser_suites }}
+      tier: ${{ needs.changes.outputs.browser_tier }}
+      run_extended_smoke: ${{ needs.changes.outputs.run_extended_smoke == 'true' }}
+
+  browser-win:
+    name: Browser win32-x64
+    needs: [changes, native-ui-win]
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-win')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: win32-x64
+      artifact_id: ${{ needs.native-ui-win.outputs.artifact_id }}
+      digest: ${{ needs.native-ui-win.outputs.digest }}
+      trace_id: ${{ needs.native-ui-win.outputs.trace_id }}
+      trace_digest: ${{ needs.native-ui-win.outputs.trace_digest }}
+      repeats: ${{ needs.changes.outputs.browser_repeats }}
+      suites: ${{ needs.changes.outputs.browser_suites }}
+      tier: ${{ needs.changes.outputs.browser_tier }}
+      run_extended_smoke: ${{ needs.changes.outputs.run_extended_smoke == 'true' }}
+
+  patch-cold-check:
+    outputs:
+      prune_prefixes: ${{ steps.upstream-save.outcome == 'success' && 'zan-upstream-' || '' }}
+    # Cold-apply the patches to the pinned Chromium commit and hold the full write set and overlay claims to
+    # engine/patches/manifest.json.
+    name: Patch Manifest Cold Check
+    needs: changes
+    if: needs.changes.outputs.patch_cold == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'patch-cold-check')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+
+      # The pinned Chromium sources (<commit>/<path>, under 3 MB) are cached so runs avoid repeated gitiles fetches
+      # (which drew 429s in the merge queue). Merge groups restore only; main runs save.
+      - name: Point the cold check at one pinned-source cache
+        run: echo "ZAN_UPSTREAM_CACHE=${RUNNER_TEMP}/zan-upstream" >> "$GITHUB_ENV"
+
+      - name: Restore pinned Chromium sources
+        id: upstream-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-upstream
+          key: zan-upstream-${{ hashFiles('engine/VERSION', 'engine-manifest.json', 'engine/patches/manifest.json', 'engine/scripts/verify-m159-headers.mjs') }}
+          restore-keys: zan-upstream-
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Hold the cold-apply write set and overlay claims to the manifest on the pinned Chromium commit
+        run: node engine/scripts/patch-manifest.mjs cold-check
+
+      - name: Verify upstream Chromium headers in overlay and patches
+        run: node engine/scripts/verify-m159-headers.mjs
+
+      - name: Save pinned Chromium sources (main only)
+        id: upstream-save
+        if: github.ref == 'refs/heads/main' && steps.upstream-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-upstream
+          key: ${{ steps.upstream-cache.outputs.cache-primary-key }}
+
+  mobile:
+    outputs:
+      prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
+    name: Mobile Workspace (Pion+Invar Fast Check)
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'mobile')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load pinned mobile Pion revision and Linux C toolchain id
+        id: deps
+        run: |
+          set -euo pipefail
+          source mobile/deps.env
+          test -n "${PION_REV}"
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "LINUX_TC_ID=$(cc --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
+
+      # Pull requests and merge groups restore only; main runs save.
+      - name: Restore Linux mobile Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: zan-linux-mobile-pion-cas-v1-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('mobile/**') }}
+          restore-keys: |
+            zan-linux-mobile-pion-cas-v1-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      - name: Run mobile workspace fmt, check, and tests (including mobile_audit)
+        env:
+          PION_REV: ${{ steps.deps.outputs.pion_rev }}
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
+          export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+          export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+          "$PIONC" fmt --check mobile
+          "$PIONC" check --locked --json mobile
+          "$PIONC" test --locked --json mobile
+
+      - name: Verify mobile packaging static pins and scripts
+        run: |
+          set -euo pipefail
+          PIONC="$PWD/.pion/out/pionc2" bash mobile/scripts/build-mobile-hosts.sh --check-only
+
+      - name: Run mobile simulator smoke harness self-tests
+        run: |
+          set -euo pipefail
+          bash mobile/scripts/sim-smoke.sh --self-test
+
+      - name: Type-check mobile host_entry wrapper
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+          export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+          "$PIONC" check --locked --json mobile/packaging/host_entry
+
+      # Keeps only the git checkouts mobile/pion.lock and mobile/packaging/host_entry/pion.lock lock and what this run used, then main saves it.
+      # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
+      - name: Pack mobile Pion CAS
+        id: pion-cas-pack
+        if: steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        run: .pion/out/pionc2 cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --drop-testbin --locks mobile/pion.lock,mobile/packaging/host_entry/pion.lock --used-since "$PION_CAS_SINCE" --json
+
+      - name: Save mobile Pion CAS (main only)
+        id: pion-cas-save
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Record mobile cache prefix for Linux prune job
+        id: prune-out
+        if: steps.pion-cas-save.outcome == 'success'
+        run: echo "prefixes=zan-linux-mobile-pion-cas-v1-${LINUX_TC_ID}-" >> "$GITHUB_OUTPUT"
+
+  integration-required:
+    # The one check the main ruleset requires of this workflow. It always runs: it passes only when the classification
+    # succeeded, every job it switched on succeeded, and every other job was skipped as planned
+    # (.github/scripts/integration-required.py, held to this file by test-classify-ci-changes.sh).
+    name: Integration Required
+    needs: [changes, updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check, mobile]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Judge the jobs against the classification
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+        run: python3 -I -B .github/scripts/integration-required.py
+
+  seed-browser-pip-win:
+    # Runs only on push to main when the exact Windows-X64 preinstalled browser pip site-packages cache is missing
+    # (99.9% of runs skip it at zero Windows cost). Keeps browser-desktops.yml strictly main-only cache.
+    name: Seed Browser Pip Site-Packages (Windows)
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.seed_browser_pip_win == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            ui/scripts/real_browser
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and verify browser pip site-packages
+        id: install
+        shell: bash
+        run: |
+          set -euo pipefail
+          site_dir="$RUNNER_TEMP/zan-browser-site"
+          python .github/scripts/browser_desktops.py seed-site "$site_dir"
+      - name: Save preinstalled pip site-packages (main only)
+        if: github.ref == 'refs/heads/main' && steps.install.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+
+  prune-caches:
+    # Prune superseded main-branch caches written by macOS (10x), Windows (2x), patch-cold-check, and mobile on one 1x Linux job
+    # so expensive desktop runners do not wait on GitHub Actions cache DELETE API calls.
+    name: Prune Superseded Main Caches
+    needs: [changes, updater-win, win-installer-smoke, native-ui, native-ui-win, patch-cold-check, mobile]
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (needs.changes.outputs.prune_prefixes != '' || needs.updater-win.outputs.prune_prefixes != '' || needs.win-installer-smoke.outputs.prune_prefixes != '' || needs.native-ui.outputs.prune_prefixes != '' || needs.native-ui-win.outputs.prune_prefixes != '' || needs.patch-cold-check.outputs.prune_prefixes != '' || needs.mobile.outputs.prune_prefixes != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Prune superseded main caches (keeps 2 per prefix)
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_PREFIXES: >-
+            ${{ needs.changes.outputs.prune_prefixes }}
+            ${{ needs.updater-win.outputs.prune_prefixes }}
+            ${{ needs.win-installer-smoke.outputs.prune_prefixes }}
+            ${{ needs.native-ui.outputs.prune_prefixes }}
+            ${{ needs.native-ui-win.outputs.prune_prefixes }}
+            ${{ needs.patch-cold-check.outputs.prune_prefixes }}
+            ${{ needs.mobile.outputs.prune_prefixes }}
+        run: |
+          set -euo pipefail
+          read -r -a prefixes <<< "${PRUNE_PREFIXES:-}"
+          if [ "${#prefixes[@]}" -eq 0 ]; then
+            echo "No saved cache prefixes to prune"
+            exit 0
+          fi
+          sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "${prefixes[@]}"

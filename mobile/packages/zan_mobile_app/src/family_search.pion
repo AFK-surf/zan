@@ -1,0 +1,190 @@
+///| The page's search: the Space over it, its sites, and one field at the thumb. What is typed is answered right over the
+///| field, the best match nearest to it.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+struct FamilyHit {
+  title : String
+  url : String
+  // (an open tab's id; "" for a site to open; "search" the words themselves)
+  tab_id : String
+}
+
+///| The hits for what is typed, best last. The words themselves always go first, farthest from the field.
+fn FamilyState::hits(self : FamilyState, typed : String) -> Array[FamilyHit] {
+  if typed.trim() == "" || typed == self.prefill.v { return [] }
+  let space = self.space()
+  let items : Array[mobile_core::SuggestionItem] = []
+  // (one hit an address, where `places` says: of the tabs on it the one last used, before a site; `owners` has their ids)
+  let places : Map[String, Int] = Map::new()
+  let owners : Array[String] = []
+  for t in self.tabs_here() {
+    if Some(t.id) == self.app.manager.v.active_tab_id && !self.new_tab.v { continue }
+    let item = mobile_core::SuggestionItem::{ title: t.title, url: t.url, source: .DesktopTab, last_visited_ms: t.last_active_ms }
+    match places.get(t.url) {
+      Some(i) => if t.last_active_ms > items[i].last_visited_ms { items[i] = item; owners[i] = t.id }
+      None => { places.set(t.url, items.length()); items.push(item); owners.push(t.id) }
+    }
+  }
+  let site = fn(title : String, url : String, source : mobile_core::SuggestionSource, at : Int64) {
+    if places.get(url) is None {
+      places.set(url, items.length())
+      owners.push("")
+      items.push(mobile_core::SuggestionItem::{ title, url, source, last_visited_ms: at })
+    }
+  }
+  for p in space.pinned_sites { site(p.title, p.url, .Favorite, 0L) }
+  if !space.is_incognito() { for t in self.app.manager.v.archived_tabs { site(t.title, t.url, .History, t.last_active_ms) } }
+  let words = match mobile_core::resolve_input(typed, engine=self.app.manager.v.settings.search_engine) { Url(u) => u; _ => typed.trim() }
+  let out = [FamilyHit::{ title: words, url: "", tab_id: "search" }]
+  let ranked = mobile_core::rank_suggestions(typed, items, limit=4)
+  for i in 0..<ranked.length() {
+    let hit = ranked[ranked.length() - 1 - i]
+    out.push(FamilyHit::{ title: hit.title, url: hit.url, tab_id: match places.get(hit.url) { Some(k) => owners[k]; None => "" } })
+  }
+  out
+}
+
+///| The Space's own sites first, then those of its open tabs, each once, two rows at most.
+fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
+  let out : Array[mobile_core::PinnedSite] = []
+  let seen : Array[String] = []
+  let add = fn(url : String, title : String) {
+    let host = family_host(url)
+    if out.length() < 8 && url.starts_with("http") && !seen.contains(host) {
+      seen.push(host)
+      out.push(mobile_core::PinnedSite::{ url, title })
+    }
+  }
+  for p in self.space().pinned_sites { add(p.url, p.title) }
+  for t in self.tabs_here() { add(t.url, family_host(t.url)) }
+  out
+}
+
+///| Where a scroll is put to stand at its foot and stay there as what it holds grows.
+let family_foot_of_scroll : Double = Double::from_bits(0x7ff0000000000000L)
+
+#render_thread
+fn family_search(v : view::View, s : FamilyState) -> Unit {
+  let col = v.fill().padding(view::Live::By(fn() {
+    let foot = if v.keyboard_inset() > 0.0 { mobile_tokens::sp_16 } else { family_foot(v) }
+    (mobile_tokens::safe_left(v), mobile_tokens::safe_top(v) + mobile_tokens::sp_8, mobile_tokens::safe_right(v), foot)
+  }))
+  family_search_head(col, s)
+  family_sync_banner(col, s.app)
+  let field = s.app.active_search_field()
+  // (on its way out it stands as it did: its field is empty already)
+  let was = signals::ref_new(false)
+  let typing = fn() { let t = field.text(); if s.on_search() { was.v = t.trim() != "" && t != s.prefill.v }; was.v }
+  let _ = col.box(fn(mid) {
+    let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+    mid.switch_by(typing, fn(room, typing) {
+      // (more than there is room for over the keyboard scrolls: what is out of sight takes no finger and no focus)
+      let scroll = view::Scroll::new()
+      let _ = ui::scroll_box(room.fill(), scroll~, fn(col) {
+        let _ = col.min_height_share(view::Live::Is(Some(1.0)))
+        if typing { family_hits(col, s) } else { family_sites(col, s) }
+      })
+      // (the best match stands at the field, so at the foot, again with each letter)
+      if typing { room.reacts(fn() { field.text() }, fn(_t) { scroll.put(family_foot_of_scroll) }) }
+    })
+  })
+  col.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
+    let _ = note.shrink(view::Live::Is(0.0))
+    if wrong {
+      let _ = note.padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, mobile_tokens::sp_12)))
+      let _ = mobile_ui::Footnote(note, text=fn() { s.app.input_error() }, ink=.Danger)
+    }
+  })
+  let _ = col.box(fn(foot) {
+    let _ = foot.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = family_bar_side(v); (x, 0.0, x, 0.0) }))
+    let incognito = s.app.space_store.v.active_space().is_incognito()
+    let words = fn() { if incognito { "Private search or website" } else { "Search or enter website" } }
+    let _ = mobile_ui::SearchField(foot, field~, placeholder=words, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
+  })
+  // (the keyboard once the page has come: a page on its way takes no focus)
+  v.reacts(fn() { s.app.shell_tab.get() == 0 && v.takes_input() }, fn(here) { if here { signals::after_flush(fn() { field.focus() }) } })
+}
+
+///| How far over the screen's foot its bar stands: as the tray does, which so covers it edge to edge.
+fn family_foot(v : view::View) -> Double { mobile_tokens::safe_bottom(v).max(mobile_tokens::dialog_side) }
+
+///| How far in the foot's bar stands: as the tray does, a phone's width and centred on a wider page.
+fn family_bar_side(v : view::View) -> Double {
+  let wide = match v.laid_size_told() { Some((w, _)) => w; None => v.window_w() }
+  mobile_tokens::tray_side_in(wide - mobile_tokens::safe_left(v) - mobile_tokens::safe_right(v))
+}
+
+#render_thread
+fn family_search_head(col : view::View, s : FamilyState) -> Unit {
+  let _ = col.box(fn(head) {
+    let _ = head.row(view::Live::Is(true)).align_items(view::Along::Middle).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(mobile_tokens::bar_h)))
+    .padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::chrome_x, 0.0)))
+    let _ = head.box(fn(side) {
+      let _ = side.grow(view::Live::Is(1.0)).row(view::Live::Is(true))
+      let _ = mobile_ui::Pressable(side, label=fn() { s.space().title }, description=fn() { "Shows all Spaces" }, on_press=fn() { s.app.select_shell_tab(1) }, disabled=fn() { mobile_ui::stack_paned(side) }, children=fn(name) {
+        let _ = name.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_8)).min_height(view::Live::Is(Some(mobile_tokens::round_btn)))
+        let _ = mobile_ui::Surface(name, kind=.Canvas, radius=.Half(mobile_tokens::sp_12), fill_by=fn() { mobile_tokens::theme(name).accent }, children=fn(dot) {
+          let _ = dot.fixed(mobile_tokens::sp_12, mobile_tokens::sp_12)
+        })
+        let _ = mobile_ui::Title(name, text=fn() { s.space().title }, level=2)
+      })
+    })
+    family_tab_count(head, s, .Quiet)
+  })
+}
+
+///| Four to a row, each in a quarter of the page: a 56pt mark so stands in as far as the page's words.
+#render_thread
+fn family_sites(room : view::View, s : FamilyState) -> Unit {
+  let _ = room.padding(view::Live::Is((0.0, mobile_tokens::sp_24, 0.0, 0.0))).gap(view::Live::Is(mobile_tokens::sp_24))
+  room.each(fn() { let n = s.sites().length(); if n == 0 { [] } else if n <= 4 { [0] } else { [0, 1] } }, fn(r) { r }, fn(line, r) {
+    let _ = line.row(view::Live::Is(true))
+    let from = r.untracked() * 4
+    for i in 0..<4 {
+      let at = from + i
+      let _ = line.box(fn(cell) {
+        let _ = cell.grow(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
+        cell.switch_by(fn() { let all = s.sites(); if at < all.length() { Some(all[at]) } else { None } }, fn(slot, site) {
+          let p = match site { Some(x) => x; None => return }
+          let _ = mobile_ui::Pressable(slot, label=fn() { p.title }, on_press=fn() { s.submit(p.url) }, children=fn(tile) {
+            let _ = tile.gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
+            let _ = tile.box(fn(mark) { family_site_mark(mark.align_items(view::Along::Middle), p.url, 56.0) })
+            let _ = family_text(tile, fn() { p.title }, .Caption1, ink=.Secondary, centered=true)
+          })
+        })
+      })
+    }
+  })
+}
+
+#render_thread
+fn family_hits(room : view::View, s : FamilyState) -> Unit {
+  let field = s.app.active_search_field()
+  let was : signals::Ref[Array[FamilyHit]] = signals::ref_new([])
+  let _ = room.justify(view::Lies::End).padding(view::Live::Is((0.0, 0.0, 0.0, mobile_tokens::sp_12)))
+  let _ = mobile_ui::Surface(room, kind=.Well, radius=.R(mobile_tokens::r_m), clips=true, children=fn(well) {
+    let _ = well.margin(view::Live::By(fn() { let x = family_bar_side(room); (x, 0.0, x, 0.0) }))
+    well.each(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v }, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
+      let first = hit.untracked()
+      let words = first.tab_id == "search"
+      let icon = if words { invar_icons::search() } else if first.tab_id != "" { invar_icons::layers() } else { invar_icons::globe() }
+      let _ = mobile_ui::Row(
+        line, title=fn() { hit.get().title }, leading=.Glyph(icon, .Secondary), density=.Compact,
+        subtitle=fn() {
+          if words { if hit.get().title.contains("://") { "Open website" } else { "Search with " + s.app.manager.v.settings.search_engine.label() } } else if first.tab_id != "" { "Open tab, " + family_host(first.url) } else { family_host(first.url) }
+        },
+        on_press=fn() {
+          if words { s.submit(field.text()) } else if first.tab_id != "" { s.turn(fn() { s.search_done(); s.app.select_tab(first.tab_id) }) } else { s.submit(first.url) }
+        },
+      )
+    })
+  })
+}

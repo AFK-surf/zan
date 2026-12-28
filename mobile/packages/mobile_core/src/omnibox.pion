@@ -1,0 +1,569 @@
+///| Omnibox URL/search classification, tracking parameter stripping, and suggestion ranking.
+
+#derive(Eq)
+pub enum SearchEngine { Google; DuckDuckGo; Kagi; Bing }
+
+pub fn SearchEngine::default() -> SearchEngine { SearchEngine::Google }
+pub fn SearchEngine::label(self : SearchEngine) -> String { match self { Google => "Google"; DuckDuckGo => "DuckDuckGo"; Kagi => "Kagi"; Bing => "Bing" } }
+pub fn SearchEngine::key(self : SearchEngine) -> String { match self { Google => "google"; DuckDuckGo => "duckduckgo"; Kagi => "kagi"; Bing => "bing" } }
+pub fn SearchEngine::from_key(k : String) -> SearchEngine { match k { "duckduckgo" => SearchEngine::DuckDuckGo; "kagi" => SearchEngine::Kagi; "bing" => SearchEngine::Bing; _ => SearchEngine::Google } }
+
+fn omni_ascii_lower_cu(cu : Int) -> Int {
+  if cu >= 0x41 && cu <= 0x5A { cu + 32 } else { cu }
+}
+
+fn omni_to_lower(s : String) -> String {
+  let n = s.length()
+  let mut first_upper = -1
+  for i in 0..<n {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 0x41 && cu <= 0x5A { first_upper = i; break }
+  }
+  if first_upper < 0 { return s }
+  let sb = StringBuilder::new()
+  let lo = "abcdefghijklmnopqrstuvwxyz"
+  if first_upper > 0 { sb.write_string(s.slice(0, first_upper)) }
+  let mut run = first_upper
+  for i in first_upper..<n {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 0x41 && cu <= 0x5A {
+      if i > run { sb.write_string(s.slice(run, i)) }
+      sb.write_string(lo.slice(cu - 0x41, cu - 0x40))
+      run = i + 1
+    }
+  }
+  if run < n { sb.write_string(s.slice(run, n)) }
+  sb.to_string()
+}
+
+fn omni_is_safe_uri_byte(b : Int) -> Bool {
+  (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x2E || b == 0x5F || b == 0x7E
+}
+
+fn omni_percent_encode(s : String) -> String {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let mut first_unsafe = -1
+  for i in 0..<n {
+    if !omni_is_safe_uri_byte(bytes[i].to_int() & 0xFF) { first_unsafe = i; break }
+  }
+  if first_unsafe < 0 { return s }
+  let sb = StringBuilder::new()
+  let hex = "0123456789ABCDEF"
+  if first_unsafe > 0 { sb.write_string(s.slice(0, first_unsafe)) }
+  let mut run = first_unsafe
+  let mut ascii_only = true
+  for i in first_unsafe..<n {
+    let b = bytes[i].to_int() & 0xFF
+    if b >= 0x80 && ascii_only {
+      if i > run { sb.write_string(s.slice(run, i)) }
+      run = i
+      ascii_only = false
+    }
+    if !omni_is_safe_uri_byte(b) {
+      if ascii_only && i > run { sb.write_string(s.slice(run, i)) }
+      sb.write_string("%")
+      let hi = (b >> 4) & 0xF
+      let lo = b & 0xF
+      sb.write_string(hex.slice(hi, hi + 1))
+      sb.write_string(hex.slice(lo, lo + 1))
+      run = i + 1
+    } else if !ascii_only {
+      let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+      sb.write_string(ascii.slice(b - 0x20, b - 0x1F))
+      run = i + 1
+    }
+  }
+  if ascii_only && run < n { sb.write_string(s.slice(run, n)) }
+  sb.to_string()
+}
+
+fn omni_hex_val(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x41 && c <= 0x46 { c - 0x41 + 10 } else if c >= 0x61 && c <= 0x66 { c - 0x61 + 10 } else { -1 }
+}
+
+fn omni_percent_decode_ascii(s : String) -> String {
+  let pct = s.index_of("%")
+  if pct < 0 { return s }
+  let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  let sb = StringBuilder::new()
+  let n = s.length()
+  if pct > 0 { sb.write_string(s.slice(0, pct)) }
+  let mut i = pct
+  let mut run = pct
+  while i < n {
+    if s.code_unit_at(i).to_int() == 0x25 && i + 2 < n {
+      let (hi, lo) = (omni_hex_val(s.code_unit_at(i + 1).to_int()), omni_hex_val(s.code_unit_at(i + 2).to_int()))
+      let v = if hi >= 0 && lo >= 0 { (hi << 4) | lo } else { -1 }
+      if v >= 0x20 && v <= 0x7E {
+        if i > run { sb.write_string(s.slice(run, i)) }
+        sb.write_string(ascii.slice(v - 0x20, v - 0x1F))
+        i += 3
+        run = i
+        continue
+      }
+    }
+    i += 1
+  }
+  if run < n { sb.write_string(s.slice(run, n)) }
+  sb.to_string()
+}
+
+pub fn SearchEngine::search_url(self : SearchEngine, query : String) -> String {
+  let q = omni_percent_encode(query)
+  match self {
+    Google => "https://www.google.com/search?q=" + q
+    DuckDuckGo => "https://duckduckgo.com/?q=" + q
+    Kagi => "https://kagi.com/search?q=" + q
+    Bing => "https://www.bing.com/search?q=" + q
+  }
+}
+
+#derive(Eq)
+pub enum OmniboxTarget {
+  Url(String)
+  Search(String, String)
+  InvalidUrl(String)
+}
+
+pub fn OmniboxTarget::url(self : OmniboxTarget) -> String {
+  match self {
+    Url(u) => u
+    Search(u, _) => u
+    InvalidUrl(_) => ""
+  }
+}
+
+fn omni_has_forbidden_url_char(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c <= 0x20 || c == 0x7F || c == 0x5C { return true }
+  }
+  false
+}
+
+fn omni_authority_end(s : String, start : Int, end : Int) -> Int {
+  for i in start..<end {
+    let c = s.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 { return i }
+  }
+  end
+}
+
+fn omni_parse_port_range(s : String, start : Int, end : Int) -> Int {
+  let len = end - start
+  if len == 0 || len > 5 { return -1 }
+  let mut acc = 0
+  for i in start..<end {
+    let c = s.code_unit_at(i).to_int()
+    if c < 0x30 || c > 0x39 { return -1 }
+    acc = acc * 10 + (c - 0x30)
+  }
+  if acc >= 1 && acc <= 65535 { acc } else { -1 }
+}
+
+fn omni_is_ipv4_range(s : String, start : Int, end : Int) -> Bool {
+  let mut parts = 0
+  let mut i = start
+  while i <= end {
+    let mut dot = end
+    for j in i..<end {
+      if s.code_unit_at(j).to_int() == 0x2E { dot = j; break }
+    }
+    let plen = dot - i
+    if plen == 0 || plen > 3 { return false }
+    if plen > 1 && s.code_unit_at(i).to_int() == 0x30 { return false }
+    let mut acc = 0
+    for j in i..<dot {
+      let c = s.code_unit_at(j).to_int()
+      if c < 0x30 || c > 0x39 { return false }
+      acc = acc * 10 + (c - 0x30)
+    }
+    if acc > 255 { return false }
+    parts += 1
+    if dot == end { break }
+    i = dot + 1
+  }
+  parts == 4
+}
+
+fn omni_count_ipv6_groups_range(s : String, start : Int, end : Int, allow_ipv4_tail : Bool) -> Option[Int] {
+  if start >= end { return Some(0) }
+  let mut count = 0
+  let mut i = start
+  while i < end {
+    let mut colon = end
+    let mut has_dot = false
+    for j in i..<end {
+      let c = s.code_unit_at(j).to_int()
+      if c == 0x3A { colon = j; break }
+      if c == 0x2E { has_dot = true }
+    }
+    let seg_len = colon - i
+    if seg_len == 0 { return None }
+    let is_last = colon == end
+    if allow_ipv4_tail && is_last && has_dot {
+      if !omni_is_ipv4_range(s, i, colon) { return None }
+      count += 2
+    } else {
+      if seg_len > 4 { return None }
+      for j in i..<colon { if omni_hex_val(s.code_unit_at(j).to_int()) < 0 { return None } }
+      count += 1
+    }
+    if is_last { break }
+    i = colon + 1
+    if i == end { return None }
+  }
+  Some(count)
+}
+
+fn omni_is_ipv6_bracket_range(s : String, start : Int, end : Int) -> Bool {
+  if end - start < 4 || s.code_unit_at(start).to_int() != 0x5B || s.code_unit_at(end - 1).to_int() != 0x5D { return false }
+  let in_start = start + 1
+  let in_end = end - 1
+  let mut dc = -1
+  for i in in_start..<(in_end - 1) {
+    if s.code_unit_at(i).to_int() == 0x3A && s.code_unit_at(i + 1).to_int() == 0x3A {
+      dc = i
+      break
+    }
+  }
+  if dc >= 0 {
+    let r_start = dc + 2
+    for i in r_start..<(in_end - 1) {
+      if s.code_unit_at(i).to_int() == 0x3A && s.code_unit_at(i + 1).to_int() == 0x3A { return false }
+    }
+    match (omni_count_ipv6_groups_range(s, in_start, dc, false), omni_count_ipv6_groups_range(s, r_start, in_end, true)) {
+      (Some(l), Some(r)) => l + r < 8
+      _ => false
+    }
+  } else {
+    omni_count_ipv6_groups_range(s, in_start, in_end, true) == Some(8)
+  }
+}
+
+fn omni_is_dns_label_range(s : String, start : Int, end : Int) -> Bool {
+  let len = end - start
+  if len == 0 || len > 63 { return false }
+  if s.code_unit_at(start).to_int() == 0x2D || s.code_unit_at(end - 1).to_int() == 0x2D { return false }
+  for i in start..<end {
+    let c = s.code_unit_at(i).to_int()
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D) { return false }
+  }
+  true
+}
+
+fn omni_is_domain_range(s : String, start : Int, end : Int) -> Bool {
+  let len = end - start
+  if len < 3 || len > 253 { return false }
+  if s.code_unit_at(start).to_int() == 0x2E || s.code_unit_at(end - 1).to_int() == 0x2E { return false }
+  let mut labels = 0
+  let mut last_start = start
+  let mut i = start
+  while i < end {
+    let mut dot = end
+    for j in i..<end {
+      if s.code_unit_at(j).to_int() == 0x2E { dot = j; break }
+    }
+    if !omni_is_dns_label_range(s, i, dot) { return false }
+    last_start = i
+    labels += 1
+    if dot == end { break }
+    i = dot + 1
+  }
+  if labels < 2 { return false }
+  let tld_len = end - last_start
+  if tld_len < 2 { return false }
+  for j in last_start..<end {
+    let c = s.code_unit_at(j).to_int()
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)) { return false }
+  }
+  true
+}
+
+fn omni_valid_explicit_host_range(s : String, start : Int, end : Int) -> Bool {
+  if start >= end || s.code_unit_at(start).to_int() == 0x2E { return false }
+  if omni_is_ipv6_bracket_range(s, start, end) { return true }
+  let host_end = if s.code_unit_at(end - 1).to_int() == 0x2E { end - 1 } else { end }
+  if host_end <= start || host_end - start > 253 || s.code_unit_at(host_end - 1).to_int() == 0x2E { return false }
+  if omni_is_ipv4_range(s, start, host_end) { return true }
+  let mut labels = 0
+  let mut all_numeric = true
+  let mut i = start
+  while i < host_end {
+    let mut dot = host_end
+    for j in i..<host_end {
+      if s.code_unit_at(j).to_int() == 0x2E { dot = j; break }
+    }
+    if !omni_is_dns_label_range(s, i, dot) { return false }
+    if all_numeric {
+      for j in i..<dot {
+        let c = s.code_unit_at(j).to_int()
+        if c < 0x30 || c > 0x39 { all_numeric = false; break }
+      }
+    }
+    labels += 1
+    if dot == host_end { break }
+    i = dot + 1
+  }
+  if labels >= 2 && all_numeric { return false }
+  true
+}
+
+///| Zero-allocation host bounds extractor: returns `(host_start, host_end)` or `(-1, -1)` if invalid.
+fn omni_split_host_bounds(s : String, start : Int, end : Int) -> (Int, Int) {
+  let auth_end = omni_authority_end(s, start, end)
+  if auth_end <= start { return (-1, -1) }
+  for i in start..<auth_end {
+    if s.code_unit_at(i).to_int() == 0x40 { return (-1, -1) }
+  }
+  if s.code_unit_at(start).to_int() == 0x5B {
+    let mut rb = -1
+    for i in start..<auth_end {
+      if s.code_unit_at(i).to_int() == 0x5D { rb = i; break }
+    }
+    if rb < 0 || !omni_is_ipv6_bracket_range(s, start, rb + 1) { return (-1, -1) }
+    if rb + 1 == auth_end { return (start, rb + 1) }
+    if s.code_unit_at(rb + 1).to_int() != 0x3A { return (-1, -1) }
+    if omni_parse_port_range(s, rb + 2, auth_end) >= 0 { return (start, rb + 1) }
+    return (-1, -1)
+  }
+  let mut colon = -1
+  for i in start..<auth_end {
+    if s.code_unit_at(i).to_int() == 0x3A { colon = i; break }
+  }
+  if colon < 0 { return (start, auth_end) }
+  for i in (colon + 1)..<auth_end {
+    if s.code_unit_at(i).to_int() == 0x3A { return (-1, -1) }
+  }
+  if omni_parse_port_range(s, colon + 1, auth_end) >= 0 { (start, colon) } else { (-1, -1) }
+}
+
+fn omni_eq_ci_range(s : String, start : Int, end : Int, lower_lit : String) -> Bool {
+  let n = lower_lit.length()
+  if end - start != n { return false }
+  for i in 0..<n {
+    if omni_ascii_lower_cu(s.code_unit_at(start + i).to_int()) != lower_lit.code_unit_at(i).to_int() { return false }
+  }
+  true
+}
+
+fn omni_starts_with_ci_range(s : String, start : Int, end : Int, lower_q : String) -> Bool {
+  let qlen = lower_q.length()
+  if end - start < qlen { return false }
+  for i in 0..<qlen {
+    if omni_ascii_lower_cu(s.code_unit_at(start + i).to_int()) != lower_q.code_unit_at(i).to_int() { return false }
+  }
+  true
+}
+
+fn omni_contains_ci_range(s : String, start : Int, end : Int, lower_q : String) -> Bool {
+  let qlen = lower_q.length()
+  if qlen == 0 { return true }
+  let limit = end - qlen
+  if limit < start { return false }
+  let q0 = lower_q.code_unit_at(0).to_int()
+  for i in start..<(limit + 1) {
+    if omni_ascii_lower_cu(s.code_unit_at(i).to_int()) == q0 {
+      let mut ok = true
+      for j in 1..<qlen {
+        if omni_ascii_lower_cu(s.code_unit_at(i + j).to_int()) != lower_q.code_unit_at(j).to_int() {
+          ok = false
+          break
+        }
+      }
+      if ok { return true }
+    }
+  }
+  false
+}
+
+pub fn resolve_input(input : String, engine~ : SearchEngine = SearchEngine::Google) -> OmniboxTarget {
+  let trimmed = input.trim()
+  let tlen = trimmed.length()
+  if tlen == 0 { return OmniboxTarget::Search(engine.search_url(trimmed), trimmed) }
+  let is_https = omni_starts_with_ci_range(trimmed, 0, tlen, "https://")
+  let is_http = !is_https && omni_starts_with_ci_range(trimmed, 0, tlen, "http://")
+  if is_https || is_http {
+    if omni_has_forbidden_url_char(trimmed) { return OmniboxTarget::InvalidUrl("Enter a valid web address.") }
+    let rest_start = if is_https { 8 } else { 7 }
+    let (hs, he) = omni_split_host_bounds(trimmed, rest_start, tlen)
+    if hs >= 0 && omni_valid_explicit_host_range(trimmed, hs, he) {
+      return OmniboxTarget::Url(trimmed)
+    }
+    return OmniboxTarget::InvalidUrl("Enter a valid web address.")
+  }
+  if omni_has_forbidden_url_char(trimmed) { return OmniboxTarget::Search(engine.search_url(trimmed), trimmed) }
+  let (hs, he) = omni_split_host_bounds(trimmed, 0, tlen)
+  if hs >= 0 {
+    if omni_eq_ci_range(trimmed, hs, he, "localhost") || omni_is_ipv4_range(trimmed, hs, he) || omni_is_ipv6_bracket_range(trimmed, hs, he) {
+      return OmniboxTarget::Url("http://" + trimmed)
+    }
+    if omni_is_domain_range(trimmed, hs, he) {
+      return OmniboxTarget::Url("https://" + trimmed)
+    }
+  }
+  OmniboxTarget::Search(engine.search_url(trimmed), trimmed)
+}
+
+fn omni_is_tracking_key_fast(s : String, start : Int, end : Int) -> Bool {
+  for i in start..<end {
+    if s.code_unit_at(i).to_int() == 0x25 {
+      let k = omni_to_lower(omni_percent_decode_ascii(s.slice(start, end)))
+      return k.starts_with("utm_") || k == "fbclid" || k == "gclid" || k == "dclid" || k == "igshid" || k == "mc_cid" || k == "mc_eid" || k == "ref_src" || k == "si"
+    }
+  }
+  let len = end - start
+  if len >= 4 && omni_starts_with_ci_range(s, start, end, "utm_") { return true }
+  match len {
+    2 => omni_eq_ci_range(s, start, end, "si")
+    5 => omni_eq_ci_range(s, start, end, "gclid") || omni_eq_ci_range(s, start, end, "dclid")
+    6 => omni_eq_ci_range(s, start, end, "fbclid") || omni_eq_ci_range(s, start, end, "igshid") || omni_eq_ci_range(s, start, end, "mc_cid") || omni_eq_ci_range(s, start, end, "mc_eid")
+    7 => omni_eq_ci_range(s, start, end, "ref_src")
+    _ => false
+  }
+}
+
+pub fn strip_tracking_params(url : String) -> String {
+  let n = url.length()
+  let mut qi = -1
+  let mut hi = n
+  for i in 0..<n {
+    let c = url.code_unit_at(i).to_int()
+    if c == 0x23 { hi = i; break }
+    if c == 0x3F && qi < 0 { qi = i }
+  }
+  if qi < 0 { return url }
+  if qi + 1 == hi {
+    return if hi < n { url.slice(0, qi) + url.slice(hi, n) } else { url.slice(0, qi) }
+  }
+  // Zero-alloc fast check: only allocate StringBuilder if a tracking key or empty segment exists.
+  let mut needs_rewrite = url.code_unit_at(hi - 1).to_int() == 0x26
+  let mut scan = qi + 1
+  while !needs_rewrite && scan < hi {
+    let mut amp = hi
+    let mut eq = -1
+    for j in scan..<hi {
+      let c = url.code_unit_at(j).to_int()
+      if c == 0x26 { amp = j; break }
+      if c == 0x3D && eq < 0 { eq = j }
+    }
+    if amp == scan {
+      needs_rewrite = true
+      break
+    }
+    let k_end = if eq >= 0 { eq } else { amp }
+    if omni_is_tracking_key_fast(url, scan, k_end) {
+      needs_rewrite = true
+      break
+    }
+    scan = amp + 1
+  }
+  if !needs_rewrite { return url }
+  let sb = StringBuilder::new()
+  let mut kept_count = 0
+  let mut i = qi + 1
+  while i < hi {
+    let mut amp = hi
+    let mut eq = -1
+    for j in i..<hi {
+      let c = url.code_unit_at(j).to_int()
+      if c == 0x26 { amp = j; break }
+      if c == 0x3D && eq < 0 { eq = j }
+    }
+    if amp > i {
+      let k_end = if eq >= 0 { eq } else { amp }
+      if !omni_is_tracking_key_fast(url, i, k_end) {
+        if kept_count == 0 {
+          sb.write_string(url.slice(0, qi))
+          sb.write_string("?")
+        } else {
+          sb.write_string("&")
+        }
+        sb.write_string(url.slice(i, amp))
+        kept_count += 1
+      }
+    }
+    i = amp + 1
+  }
+  if kept_count == 0 {
+    if hi < n { url.slice(0, qi) + url.slice(hi, n) } else { url.slice(0, qi) }
+  } else {
+    if hi < n { sb.write_string(url.slice(hi, n)) }
+    sb.to_string()
+  }
+}
+
+#derive(Eq)
+pub enum SuggestionSource { History; Favorite; DesktopTab }
+
+pub struct SuggestionItem {
+  pub title : String
+  pub url : String
+  pub source : SuggestionSource
+  pub last_visited_ms : Int64
+}
+
+fn omni_score_item_ci(q : String, item : SuggestionItem) -> Int {
+  let url = item.url
+  let ulen = url.length()
+  let si = url.index_of("://")
+  let rest_start = if si >= 0 { si + 3 } else { 0 }
+  let (hs0, he0) = omni_split_host_bounds(url, rest_start, ulen)
+  let (hs, he) = if hs0 >= 0 { (hs0, he0) } else { (rest_start, omni_authority_end(url, rest_start, ulen)) }
+  let tlen = item.title.length()
+  let base = if omni_starts_with_ci_range(url, hs, he, q) {
+    120
+  } else if omni_starts_with_ci_range(item.title, 0, tlen, q) {
+    100
+  } else if omni_contains_ci_range(url, hs, he, q) {
+    80
+  } else if omni_contains_ci_range(item.title, 0, tlen, q) {
+    60
+  } else if omni_contains_ci_range(url, 0, ulen, q) {
+    30
+  } else {
+    0
+  }
+  if base == 0 { return 0 }
+  base + match item.source { Favorite => 40; DesktopTab => 10; History => 0 }
+}
+
+pub fn rank_suggestions(query : String, items : Array[SuggestionItem], limit~ : Int = 8) -> Array[SuggestionItem] {
+  if limit <= 0 { return [] }
+  let q = omni_to_lower(query.trim())
+  let empty_q = q.length() == 0
+  let top_scores : Array[Int] = []
+  let top_items : Array[SuggestionItem] = []
+  for item in items {
+    let s = if empty_q { 1 } else { omni_score_item_ci(q, item) }
+    if s <= 0 { continue }
+    let len = top_items.length()
+    if len == limit {
+      let last_s = top_scores[len - 1]
+      if s < last_s || (s == last_s && item.last_visited_ms <= top_items[len - 1].last_visited_ms) {
+        continue
+      }
+      let mut j = len - 1
+      while j > 0 && (s > top_scores[j - 1] || (s == top_scores[j - 1] && item.last_visited_ms > top_items[j - 1].last_visited_ms)) {
+        top_scores[j] = top_scores[j - 1]
+        top_items[j] = top_items[j - 1]
+        j -= 1
+      }
+      top_scores[j] = s
+      top_items[j] = item
+    } else {
+      top_scores.push(s)
+      top_items.push(item)
+      let mut j = len
+      while j > 0 && (s > top_scores[j - 1] || (s == top_scores[j - 1] && item.last_visited_ms > top_items[j - 1].last_visited_ms)) {
+        top_scores[j] = top_scores[j - 1]
+        top_items[j] = top_items[j - 1]
+        j -= 1
+      }
+      top_scores[j] = s
+      top_items[j] = item
+    }
+  }
+  top_items
+}

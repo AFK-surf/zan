@@ -1,0 +1,93 @@
+import "icon_pack"
+import "icons"
+
+test "every icon Zan draws comes from this build's icon pack and has outlines" {
+  let pack = icon_pack::pack_names()
+  for name in shell_icon_names() {
+    debug_assert(shell_icon_shapes(name, 16.0, 0x01010100L).length() > 0, "no outlines for \{name}")
+    if shell_icon_pack() == "central" {
+      let mut found = false
+      for p in pack {
+        if p == name {
+          found = true
+        }
+      }
+      debug_assert(found, "\{name} is missing from ui/scripts/icon_map.txt: a Central build would draw invar's glyph")
+    } else if shell_icon_pack() == "invar-icons" {
+      let scale = 16.0 / 24.0
+      let stroke = 1.75 * icon_pack::pack_stroke_ratio() * scale
+      debug_assert(
+        icon_pack::pack_shapes(name, scale, 0x01010100L, stroke) is Some(_),
+        "\{name} is missing from invar-icons adapter: an invar-icons build would fall back to invar's old glyph",
+      )
+    }
+  }
+  debug_assert(shell_icon_filled("star") == "star-filled" && shell_icon_filled("star-filled") == "star-filled", "filled")
+}
+
+test "a filled variant the pack lacks draws its outlined glyph" {
+  let outlined = shell_icon_shapes("undo", 16.0, 0x01010100L)
+  let filled = shell_icon_shapes("undo-filled", 16.0, 0x01010100L)
+  debug_assert(outlined.length() > 0 && filled.length() == outlined.length(), "undo-filled falls back to undo")
+}
+
+test "a Space's glyphs: 72 to 96 of them, each once, each found by its name and words, each with a stand-in invar draws" {
+  debug_assert(SHELL_SPACE_ICONS.length() >= 72 && SHELL_SPACE_ICONS.length() <= 96, "\{SHELL_SPACE_ICONS.length()} glyphs")
+  let seen : Array[String] = []
+  for g in SHELL_SPACE_ICONS {
+    debug_assert(!seen.contains(g.0) && g.1 != "", "\{g.0}: once, with words")
+    seen.push(g.0)
+    debug_assert(shell_space_icon_glyph("icon:" + g.0) == Some(g.0 + "-filled"), "\{g.0}: its glyph")
+    // (where invar has no glyph of the name, the one it draws in its place is its own)
+    let own = icons::icon_shapes(g.0, 16.0, 0x01010100L).length() > 0
+    debug_assert(own || g.2 != "" && icons::icon_shapes(g.2, 16.0, 0x01010100L).length() > 0, "\{g.0}: invar draws it or its stand-in \{g.2}")
+  }
+}
+
+test "icon optical alignment: token ladder and central pack inked bounds stay inside safe 24pt optical frame" {
+  debug_assert(
+    IC_XS < IC_SM && IC_SM < IC_COMPACT && IC_COMPACT < IC_MD && IC_MD < IC_LG && IC_LG < IC_XL,
+    "icon size token ladder must be strictly increasing",
+  )
+  if shell_icon_pack() != "central" {
+    return
+  }
+  for name in shell_icon_names() {
+    let shapes = shell_icon_shapes(name, 24.0, 0x01010100L)
+    debug_assert(shapes.length() > 0, "no shapes for \{name}")
+    let mut min_x = 1.0e9
+    let mut min_y = 1.0e9
+    let mut max_x = -1.0e9
+    let mut max_y = -1.0e9
+    let mut point_pairs = 0
+    for sh in shapes {
+      let pad = if sh.stroke != 0L { sh.width * 0.5 } else { 0.0 }
+      for ol in sh.outlines {
+        let pts = ol.0
+        let mut i = 0
+        while i + 1 < pts.length() {
+          let x = pts[i]
+          let y = pts[i + 1]
+          if x - pad < min_x { min_x = x - pad }
+          if y - pad < min_y { min_y = y - pad }
+          if x + pad > max_x { max_x = x + pad }
+          if y + pad > max_y { max_y = y + pad }
+          point_pairs += 1
+          i += 2
+        }
+      }
+    }
+    debug_assert(point_pairs > 0, "\{name} produced no coordinate pairs")
+    let w = max_x - min_x
+    let h = max_y - min_y
+    let max_dim = if w > h { w } else { h }
+    debug_assert(
+      min_x >= 2.0 && max_x <= 22.0 && min_y >= 2.0 && max_y <= 22.0,
+      "\{name} inked bounds (\{min_x}..\{max_x}, \{min_y}..\{max_y}) exceed [2.0, 22.0] optical frame",
+    )
+    debug_assert(
+      max_dim <= 20.0,
+      "\{name} max inked extent \{max_dim} exceeds 20.0 optical frame cap",
+    )
+  }
+}

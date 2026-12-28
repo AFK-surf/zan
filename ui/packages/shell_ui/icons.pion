@@ -1,0 +1,353 @@
+///| Vector icon catalog for Zan's native GPU shell UI (adapted from Farview shell_ui, MIT).
+///| Every icon is drawn through `shell_icon_shapes`: from the icon pack `ui/deps/icon_pack` (Central Icons by
+///| Iconists in Zan's own builds, `bash ui/scripts/deps-icons.sh`), else from invar's open `packages/icons` by the
+///| same name. Outlined is the default; a `<name>-filled` marks a state or a selection (ui/scripts/icon_map.txt).
+///| Never call `icons::icon_node` / `icons::Icon` / `icons::icon_shapes` directly in shell_ui.
+
+import "dmath"
+import "icon_pack"
+import "icons"
+import "ui"
+import "paint"
+import "view"
+
+pub let ICON_SIDEBAR : String = "panel-left"
+pub let ICON_BACK : String = "chevron-left"
+pub let ICON_FORWARD : String = "chevron-right"
+pub let ICON_RELOAD : String = "refresh"
+pub let ICON_LOCK : String = "lock"
+pub let ICON_SHIELD : String = "shield"
+pub let ICON_SEARCH : String = "search"
+pub let ICON_BOOKMARK : String = "bookmark"
+pub let ICON_STAR : String = "star"
+pub let ICON_STAR_FILLED : String = "star-filled"
+pub let ICON_SPLIT : String = "split"
+pub let ICON_DOWNLOAD : String = "download"
+pub let ICON_DRAWER : String = "sliders"
+pub let ICON_SETTINGS : String = "settings"
+pub let ICON_MORE : String = "more-horizontal"
+pub let ICON_EXTENSIONS : String = "puzzle"
+pub let ICON_CLOSE : String = "close"
+pub let ICON_PLUS : String = "plus"
+pub let ICON_FOLDER : String = "folder"
+pub let ICON_CHEVRON_DOWN : String = "chevron-down"
+pub let ICON_CHEVRON_RIGHT : String = "chevron-right"
+pub let ICON_PLAY : String = "play"
+pub let ICON_PAUSE : String = "pause"
+pub let ICON_VOLUME : String = "volume"
+pub let ICON_VOLUME_MUTE : String = "volume-mute"
+pub let ICON_GLOBE : String = "globe"
+pub let ICON_COPY : String = "copy"
+pub let ICON_EXTERNAL : String = "external-link"
+pub let ICON_COMMAND : String = "command"
+pub let ICON_PIN : String = "pin"
+pub let ICON_CHECK : String = "check"
+pub let ICON_ZAP : String = "zap"
+pub let ICON_LAYERS : String = "layers"
+pub let ICON_CLOCK : String = "clock"
+pub let ICON_INFO : String = "info"
+pub let ICON_UNDO : String = "undo"
+pub let ICON_ARROW_RIGHT : String = "arrow-right"
+pub let ICON_CHEVRON_UP : String = "chevron-up"
+pub let ICON_TERMINAL : String = "terminal"
+pub let ICON_ARROW_DOWN : String = "arrow-down"
+pub let ICON_LINK : String = "link"
+pub let ICON_ARCHIVE : String = "archive"
+///| A Profile, and a Space's theme.
+pub let ICON_PROFILE : String = "face"
+pub let ICON_THEME : String = "paintbrush-round"
+pub let ICON_ADDRESS : String = "map-pin"
+pub let ICON_TAB : String = "tab"
+///| A private window (New Private Window, and the badge a private window's sidebar carries).
+pub let ICON_EYE_OFF : String = "eye-off"
+///| A downloaded file's kind (its tile in the sidebar's downloads).
+pub let ICON_FILE : String = "file"
+pub let ICON_FILE_TEXT : String = "file-text"
+pub let ICON_FILE_CODE : String = "file-code"
+pub let ICON_IMAGE : String = "image"
+pub let ICON_VIDEO : String = "video"
+///| Automatic Picture-in-Picture (Settings and Site Controls).
+pub let ICON_PIP : String = "picture-in-picture"
+pub let ICON_GRID : String = "layout-grid"
+///| The Zan Menu's page and window rows: Zoom's minus, Print, Full Screen (in and out), Task Manager, Exit.
+pub let ICON_ZOOM : String = "zoom-in"
+pub let ICON_TRASH : String = "trash"
+pub let ICON_MINUS : String = "minus"
+pub let ICON_PRINTER : String = "printer"
+pub let ICON_FULLSCREEN : String = "fullscreen"
+pub let ICON_FULLSCREEN_EXIT : String = "fullscreen-exit"
+pub let ICON_ACTIVITY : String = "activity"
+pub let ICON_DOOR : String = "door"
+
+///| States and selections, drawn filled (beside each one's outlined action glyph above).
+pub let ICON_LOCK_FILLED : String = "lock-filled"
+pub let ICON_SHIELD_FILLED : String = "shield-filled"
+pub let ICON_PIN_FILLED : String = "pin-filled"
+pub let ICON_VOLUME_FILLED : String = "volume-filled"
+pub let ICON_VOLUME_MUTE_FILLED : String = "volume-mute-filled"
+
+///| The filled variant of icon `name` (`star` -> `star-filled`), for a selection drawn solid.
+pub fn shell_icon_filled(name : String) -> String {
+  if name.ends_with("-filled") { name } else { name + "-filled" }
+}
+
+///| Every icon name Zan draws, its host's page-menu glyphs (`GlyphForContextMenuCommand`) and the Setup's included:
+///| each one is in ui/scripts/icon_map.txt, so a Central build never falls back to an invar glyph (icons_test.pion).
+pub fn shell_icon_names() -> Array[String] {
+  let names = [
+    "alert-circle", "alert-circle-filled", "archive", "archive-filled", "arrow-down", "arrow-left", "arrow-right", "bell", "bookmark",
+    "bookmark-filled", "bug", "camera", "camera-filled", "check", "check-circle", "check-circle-filled",
+    "chevron-down", "chevron-left", "chevron-right", "chevron-up", "chevrons-up-down", "clipboard-filled", "clock",
+    "clock-filled", "close", "code", "code-filled", "command", "command-filled", "copy", "download", "download-filled", "external-link",
+    "eye", "eye-off", "face", "face-filled", "file", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
+    "globe-filled", "image", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
+    "layout-grid", "link", "list", "lock", "lock-filled", "menu", "map-pin", "mic", "moon", "moon-filled", "more-horizontal",
+    "paintbrush-round", "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen",
+    "picture-in-picture", "pin", "pin-filled", "play", "plus", "puzzle",
+    "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
+    "sidebar-filled", "sliders", "split", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
+    "trash", "undo", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
+    "zap-filled", "heart-filled", "bell-filled", "home-filled", "sun-filled", "mail-filled", "chat-filled",
+    "calendar-filled", "server-filled", "key-filled", "tag-filled", "users-filled", "video-filled", "image-filled",
+    "mic-filled", "terminal-filled", "send-filled",
+    "zoom-in", "minus", "printer", "fullscreen", "fullscreen-exit", "activity", "door",
+  ]
+  // (and every Space's glyph)
+  for g in SHELL_SPACE_ICONS {
+    let f = shell_icon_filled(g.0)
+    if !names.contains(f) { names.push(f) }
+  }
+  names
+}
+
+///| The name of the icon pack this build draws: "invar-icons", "central", or "invar".
+pub fn shell_icon_pack() -> String {
+  icon_pack::pack_name()
+}
+
+///| The outlines of icon `name` in a `size`-point square: the icon pack's when it has the name, else invar's.
+pub fn shell_icon_shapes(
+  name : String,
+  size : Double,
+  ink : Int64,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+) -> Array[paint::Shape] {
+  if !(size > 0.0) {
+    return []
+  }
+  let w = match weight {
+    Thin => 1.35
+    Regular => 1.75
+    Medium => 2.0
+    Semibold => 2.25
+  }
+  let scale = size / 24.0
+  match icon_pack::pack_shapes(name, scale, ink, ui::dmax(1.0, w * icon_pack::pack_stroke_ratio() * scale)) {
+    Some(shapes) => return shapes
+    None => ()
+  }
+  match shell_filled_icon_shapes(name, scale, ink) {
+    Some(shapes) => return shapes
+    None => ()
+  }
+  let shapes = icons::icon_shapes(name, size, ink, weight=weight)
+  // (a `<name>-filled` neither has, invar's few filled glyphs among them, draws as its outlined `<name>`; a Space's
+  // glyph invar has not at all, as the open one standing in for it)
+  if shapes.length() > 0 {
+    shapes
+  } else if name.ends_with("-filled") {
+    shell_icon_shapes(name.slice(0, name.length() - 7), size, ink, weight=weight)
+  } else if name == ICON_PIP {
+    // (invar has no Picture-in-Picture glyph: its video camera stands in for it)
+    icons::icon_shapes(ICON_VIDEO, size, ink, weight=weight)
+  } else if shell_icon_stand_in(name) is Some(open) {
+    icons::icon_shapes(open, size, ink, weight=weight)
+  } else {
+    for g in SHELL_SPACE_ICONS {
+      if g.0 == name && g.2 != "" { return shell_icon_shapes(g.2, size, ink, weight=weight) }
+    }
+    shapes
+  }
+}
+
+///| The open invar glyph a build without Central Icons draws for one of the Zan Menu's that invar has not.
+fn shell_icon_stand_in(name : String) -> Option[String] {
+  if name == ICON_ZOOM { Some("search") }
+  else if name == ICON_PRINTER { Some("file") }
+  else if name == ICON_FULLSCREEN || name == ICON_FULLSCREEN_EXIT { Some("square") }
+  else if name == ICON_ACTIVITY { Some("zap") }
+  else if name == ICON_DOOR { Some("arrow-right") }
+  else if name == ICON_SPLIT { Some("panel-right") }
+  else if name == ICON_ADDRESS { Some("globe") }
+  else if name == ICON_PROFILE { Some("user") }
+  else if name == ICON_THEME { Some("palette") }
+  else { None }
+}
+
+///| Renders a crisp vector icon with reactive color.
+pub fn shell_icon(
+  parent : view::View,
+  name : String,
+  size~ : Double = IC_MD,
+  color_by~ : () -> Int64,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(node : view::View) -> Unit {
+    let _ = node
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::Is(shell_icon_shapes(name, size, 0x01010100L, weight=weight)))
+    .tint(view::Live::By(color_by), loc=loc)
+  })
+}
+
+///| Renders a crisp vector icon with both reactive name and reactive color.
+pub fn shell_icon_by(
+  parent : view::View,
+  name_by : () -> String,
+  size~ : Double = IC_MD,
+  color_by~ : () -> Int64,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(node : view::View) -> Unit {
+    let _ = node
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::By(fn() { shell_icon_shapes(name_by(), size, 0x01010100L, weight=weight) }))
+    .tint(view::Live::By(color_by), loc=loc)
+  })
+}
+
+///| The glyphs a Space can carry as its icon ("icon:<name>"), in the order its Icon page shows them (Create a Space's
+///| and a Space's editor's), grouped as a person looks for them: each one's name (drawn filled, `<name>-filled`:
+///| ui/scripts/icon_map.txt), the words its search finds it by, and the open glyph a build without Central Icons
+///| draws in its place where invar has none of that name ("" its own).
+pub let SHELL_SPACE_ICONS : Array[(String, String, String)] = [
+  ("heart", "love favorite like", ""),
+  ("star", "favorite star important", ""),
+  ("sparkles", "magic new ai", ""),
+  ("zap", "fast energy power", ""),
+  ("fire", "fire hot trending", "zap"),
+  ("lightbulb", "idea think inspiration", "sparkles"),
+  ("rocket", "launch startup ship", "send"),
+  ("target", "goal focus aim", "circle"),
+  ("flag", "flag milestone mark", "bookmark"),
+  ("trophy", "award win prize", "star"),
+  ("crown", "crown vip king", "star"),
+  ("bell", "alerts notifications reminder", ""),
+  ("briefcase", "work job office business", "folder"),
+  ("clipboard", "tasks clipboard project", "file-text"),
+  ("checklist", "todo tasks list check", "list"),
+  ("calendar", "calendar schedule plan", ""),
+  ("clock", "time schedule hours", ""),
+  ("note", "notes memo writing", "file-text"),
+  ("pencil", "write draft edit", "pen"),
+  ("chart", "stats analytics data report", "layout-grid"),
+  ("inbox", "inbox mail todo", ""),
+  ("mail", "mail email letters", ""),
+  ("folder", "files folder documents", ""),
+  ("bookmark", "saved bookmark read later", ""),
+  ("tag", "label tag category", ""),
+  ("layers", "layers stack projects", ""),
+  ("code", "code dev programming", ""),
+  ("terminal", "terminal shell console", ""),
+  ("bug", "bug debug issue qa", ""),
+  ("server", "server hosting backend", ""),
+  ("database", "database storage data", ""),
+  ("cpu", "chip hardware processor", "server"),
+  ("cloud", "cloud online sync", "globe"),
+  ("git", "git branch version", "git-branch"),
+  ("robot", "ai bot robot automation", "sparkles"),
+  ("laptop", "laptop computer mac", "terminal"),
+  ("phone", "phone call mobile", ""),
+  ("puzzle", "puzzle extension plugin", "layout-grid"),
+  ("key", "key password access", ""),
+  ("lock", "private lock secret", ""),
+  ("shield", "security privacy shield", ""),
+  ("fingerprint", "identity fingerprint login", "lock"),
+  ("vault", "vault safe secure", "lock"),
+  ("palette", "design color art", ""),
+  ("brush", "paint art brush design", "palette"),
+  ("camera", "photo camera pictures", ""),
+  ("image", "images gallery pictures", ""),
+  ("video", "video clips recording", ""),
+  ("film", "film movie cinema", "video"),
+  ("mic", "podcast voice microphone", ""),
+  ("headphones", "music audio listen", "volume"),
+  ("megaphone", "announce marketing news", "volume"),
+  ("gamepad", "games play controller", "command"),
+  ("chat", "chat messages talk", ""),
+  ("users", "team people family", ""),
+  ("handshake", "deal partners clients", "users"),
+  ("send", "send share outreach", ""),
+  ("wallet", "wallet money finance", "tag"),
+  ("card", "card credit payments", "square"),
+  ("bank", "bank finance savings", "home"),
+  ("bag", "shopping bag store", "tag"),
+  ("gift", "gift present birthday", "heart"),
+  ("globe", "world web internet", ""),
+  ("plane", "travel flight trip", "send"),
+  ("car", "car drive commute", "arrow-right"),
+  ("map", "map route places", "globe"),
+  ("location", "place location pin", "pin"),
+  ("suitcase", "travel luggage vacation", "archive"),
+  ("bike", "bike cycling ride", "arrow-right"),
+  ("home", "home house family", ""),
+  ("bed", "sleep bed rest", "moon"),
+  ("coffee", "coffee cafe tea", "circle"),
+  ("food", "food dinner recipes eat", "circle"),
+  ("cake", "cake birthday party", "heart"),
+  ("pets", "pets dog cat paw", "heart"),
+  ("tree", "tree nature outdoors", "sparkles"),
+  ("flower", "flower garden blossom", "sun"),
+  ("umbrella", "beach umbrella summer", "shield"),
+  ("dumbbell", "gym fitness workout", "zap"),
+  ("soccer", "soccer football sport", "circle"),
+  ("sun", "sun day summer weather", ""),
+  ("moon", "night moon evening", ""),
+  ("book", "book reading study", "bookmark"),
+  ("books", "library books study", "bookmark"),
+  ("graduation", "school graduation education", "star"),
+  ("school", "school class campus", "home"),
+  ("flask", "lab science experiment", "sparkles"),
+  ("brain", "brain think learn", "sparkles"),
+  ("newspaper", "news newspaper articles", "file-text"),
+]
+
+///| The filled glyph of a Space's icon "icon:<name>" when `<name>` is one of SHELL_SPACE_ICONS, else None (an emoji,
+///| none, or a name this build does not know: drawn as no icon).
+pub fn shell_space_icon_glyph(icon : String) -> Option[String] {
+  if !icon.starts_with("icon:") { return None }
+  let name = icon.slice(5, icon.length())
+  for g in SHELL_SPACE_ICONS {
+    if g.0 == name { return Some(shell_icon_filled(name)) }
+  }
+  None
+}
+
+///| A Space's icon in a `size` square: its glyph in `color_by`, or its emoji; nothing at all (no room taken) for none.
+pub fn shell_space_icon_mark(parent : view::View, icon_by : () -> String, size~ : Double, color_by~ : () -> Int64) -> Unit {
+  let shown = fn(icon : String) { shell_space_icon_glyph(icon) is Some(_) || icon != "" && !icon.starts_with("icon:") }
+  parent.show(fn() { shown(icon_by()) }, at_once=true, fn(slot : view::View) -> Unit {
+    // (an emoji's words never drawn past its square)
+    let _ = slot.width(size).height(size).shrink(0.0).center().points(false).clips(true)
+    slot.pick(icon_by, fn(face : view::View, icon : String) -> Unit {
+      match shell_space_icon_glyph(icon) {
+        Some(g) => {
+          let _ = shell_icon(face, g, size=size, color_by=color_by)
+        }
+        None => {
+          // (an emoji draws its own colors: Apple Color Emoji's advance is ~1.25x font size, so 0.72x keeps every
+          // emoji's inked bounds optically aligned with 16pt Central Icons and strictly inside `size` with zero clipping)
+          let _ = <ui::Text in={face} size={size * 0.72} lines={1} center rigid color_by=>{color_by()} text={icon} />
+        }
+      }
+    }, at_once=true, contents=true)
+  })
+}

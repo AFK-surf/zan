@@ -1,0 +1,78 @@
+// Search Engine in the Space's menu (space_menu.pion): its card of engines, the Space's own checked, and what the host
+// is told. On the mock host; where a search goes is the host's (space_search_policy_test.cc).
+
+import "ui"
+import "view"
+
+/// The sim's snapshot with Work's engine `engine`.
+fn sen_snapshot(engine : String) -> SidebarSnapshot {
+  parse_snapshot_json(sim_json().replace("\"name\":\"Work\",", "\"name\":\"Work\",\"searchEngine\":\"\{engine}\","))
+}
+
+test "space menu: Search Engine lists the Profile's engines beside it, the Space's own checked; a pick is told to the host" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    // (room for a card beside the menu)
+    let t = sim_tree(store, w=640.0)
+    // (what the Space has, its row as it is said, the row picked and what the host is told)
+    for of in [
+      ("", "Default (Google), in use", "DuckDuckGo", "d"),
+      ("d", "DuckDuckGo, in use", "Default (Google)", ""),
+      ("d", "DuckDuckGo, in use", "Google", "g"),
+      ("gone", "Default (Google), in use", "Google", "g"),
+    ] {
+      let (engine, on, pick, told) = of
+      store.apply_snapshot(sen_snapshot(engine))
+      calls.clear()
+      let _ = sim_open(t, store, "Work", "s0")
+      debug_assert(t.query(view::Role::Button, label="Search Engine " + on) is None, "no card at first")
+      t.click(view::Role::Button, label="Search Engine")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Search Engine " + on) is Some(_), engine + ": " + on)
+      debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+      // One card at a time; Escape closes the card, then the menu.
+      t.click(view::Role::Button, label="Set Profile")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Search Engine " + on) is None && t.query(view::Role::Button, label="Set Profile Studio") is Some(_), "Set Profile's card in its place")
+      t.click(view::Role::Button, label="Search Engine")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Set Profile Studio") is None, "and the other way")
+      t.key(ui::key_escape)
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "space" && t.query(view::Role::Button, label="Search Engine " + on) is None, "Escape: the card alone closed")
+      t.click(view::Role::Button, label="Search Engine")
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Search Engine " + pick)
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "" && calls == ["setSpaceSearchEngine:{\"id\":\"s0\",\"searchEngine\":\"\{told}\"}"], pick + ": " + calls.join(","))
+    }
+    // The one it has already: the menu closes, nothing told.
+    store.apply_snapshot(sen_snapshot("d"))
+    calls.clear()
+    let _ = sim_open(t, store, "Work", "s0")
+    t.click(view::Role::Button, label="Search Engine")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Search Engine DuckDuckGo, in use")
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "" && calls.length() == 0, "nothing to change: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "space menu: Search Engine for another Space of the Profile in use; none for another Profile's, or on a host that tells no engines" {
+  with_zan_test_globals(fn() {
+    let has = fn(snap : SidebarSnapshot, name : String, sid : String) -> Bool {
+      let store = sim_store([])
+      store.apply_snapshot(snap)
+      let t = sim_tree(store)
+      let _ = sim_open(t, store, name, sid)
+      let there = t.query(view::Role::Button, label="Search Engine") is Some(_)
+      t.dispose()
+      there
+    }
+    debug_assert(has(sim_snapshot(), "Home", "s1"), "Home, not shown")
+    debug_assert(!has(sim_snapshot(play_of="Other"), "Play", "s2"), "Play, of a Profile not in use")
+    debug_assert(!has(sim_snapshot(caps=false), "Work", "s0"), "a host that cannot")
+  })
+}

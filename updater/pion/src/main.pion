@@ -1,0 +1,134 @@
+///| Standalone pure-Pion CLI for Zan updater Phase 1 core protocol, state
+///| codecs (RFC 8259 `std/json`), and launcher directory resolution.
+
+import "fs"
+import "json"
+import "os"
+
+fn read_text(w : World, path : String) -> Result[String, String] {
+  match fs::read_to_string(w, path) {
+    Ok(s) => Ok(s)
+    Err(e) => Err("read " + path + ": " + e.message)
+  }
+}
+
+fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
+  if args.length() < 2 {
+    return Err("usage: zan-updater-core <command> ...")
+  }
+  let sub = args[1]
+  let n = args.length()
+  if sub == "verify-envelope" && n == 8 {
+    let now_s = match parse_go_atoi(args[3]) {
+      Some(v) => v
+      None => return Err("invalid now_secs")
+    }
+    let wm = Watermark::{
+      high_water_version: args[4],
+      high_water_published_at: args[5],
+      revoked_key_ids: if args[6] == "" { [] } else { args[6].split(",") },
+    }
+    let verified = verify_update_envelope(read_text(w, args[2])?, production_update_keys()?, wm, now_s, args[7] == "1")?
+    let role = if verified.root { "root" } else { "release" }
+    Ok("OK|" + verified.manifest.version + "|" + verified.key_id + "|" + role + "|" + verified.revoked_key_ids.join(",") + "\n")
+  } else if sub == "build-delta" && n == 8 {
+    Ok(build_release_delta(w, args[2], args[3], args[4], args[5], args[6], args[7])?.to_tree + "\n")
+  } else if sub == "apply-delta" && n == 6 {
+    Ok(apply_release_delta(w, args[2], args[3], args[4], args[5])? + "\n")
+  } else if sub == "extract-archive" && n == 5 {
+    let format = match args[2] {
+      "tar.gz" => BundleArchive::TarGz
+      "zip" => BundleArchive::Zip
+      _ => return Err("unknown bundle archive format")
+    }
+    unpack_bundle_archive(w, args[3], args[4], format)?
+    Ok("")
+  } else if sub == "pack-archive" && n == 5 {
+    let format = match args[2] {
+      "tar.gz" => BundleArchive::TarGz
+      "zip" => BundleArchive::Zip
+      _ => return Err("unknown bundle archive format")
+    }
+    pack_bundle_archive(w, args[3], args[4], format)?
+    Ok("")
+  } else if sub == "legacy-cleanup" && n == 7 {
+    // The cleanup itself with real registry and shortcuts, minus the
+    // standard-user and Program Files gates the launcher applies first.
+    let local = args[2]
+    cleanup_legacy_with(w, LegacyPaths::{
+      profile: "", local_app_data: local, legacy: path_join(path_join(local, "Programs"), "Zan"),
+      desktop: args[3], programs: args[4], user_data: args[5], machine_root: args[6],
+    }, win_legacy_backend(w))
+    Ok("")
+  } else if sub == "fetch-latest" && n >= 3 {
+    let bases : Array[String] = []
+    for i = 3; i < n; i = i + 1 { bases.push(args[i]) }
+    let envelope = fetch_latest_envelope(w, base_urls=bases, allow_http=args[2] == "1")?
+    Ok(envelope.base_url + "\n" + envelope.body)
+  } else if sub == "fetch-artifact" && n == 7 {
+    let size = match parse_go_atoi(args[5]) { Some(size) => size, None => return Err("invalid download size") }
+    let path = download_verified_artifact(w, args[2], args[3], args[4], size, allow_http=args[6] == "1")?
+    Ok(path + "\n")
+  } else if sub == "inspect-delta" && n == 3 {
+    Ok(marshal_delta_manifest(read_delta_manifest(args[2])?))
+  } else if sub == "sfx-extract" && n == 4 {
+    // What the installer stub does with a packed payload.
+    let file = fs_result(fs_ops::open_ro(args[2]))?
+    let quiet = SetupPipe::{ emit: fn(_line : String) -> Result[Unit, String] { Ok(()) }, cancelled: fn() -> Bool { false } }
+    let result = match read_sfx_trailer(file) {
+      Ok(t) => setup_extract_payload(w, file, t, args[3], quiet, false)
+      Err(e) => Err(e)
+    }
+    let _ = file.close()
+    result?
+    Ok("")
+  } else if sub == "hash-file" && n == 3 {
+    let digest = hash_bundle_file(w, args[2])?
+    Ok(digest.sha256 + " " + digest.size.to_string() + "\n")
+  } else if sub == "tree-hash" && n == 4 {
+    Ok(scan_bundle_tree(w, args[2], args[3])?.sha256 + "\n")
+  } else if sub == "tree-hash-installed" && n == 4 {
+    Ok(scan_bundle_tree(w, args[2], args[3], installed=true)?.sha256 + "\n")
+  } else if sub == "lock-owner" && n == 3 {
+    match updater_lock_owner(w, args[2])? {
+      Some(pid) => Ok(pid.to_string() + "\n")
+      None => Ok("unlocked\n")
+    }
+  } else if (sub == "lock-hold" || sub == "lock-try") && n == 3 {
+    match try_updater_lock(w, args[2], publish_pid=true)? {
+      None => Ok("busy\n")
+      Some(lock) => {
+        let outcome = if sub == "lock-hold" { wait_for_lock_fixture(w) } else { Ok("free\n") }
+        let _ = fs::close(w, lock)
+        outcome
+      }
+    }
+  } else if sub == "setup-owned" && n == 3 {
+    let fields : Array[json::JsonField] = []
+    if setup_user_owned(w, args[2])? is Some(owned) {
+      jf_b_opt(fields, "strict", owned.strict)
+      jf_arr_opt(fields, "apps", owned.marker.owned)
+      jf_arr_opt(fields, "staging", owned.marker.staging)
+      jf_s_opt(fields, "active", setup_active_stage(w, args[2], owned)?.unwrap_or(""))
+    }
+    Ok(json::stringify(json::JsonValue::JObj(fields)))
+  } else {
+    Err("unknown or invalid arguments for subcommand: " + sub)
+  }
+}
+
+fn wait_for_lock_fixture(w : World) -> Result[String, String] {
+  io_result(os::stdout_write_str(w, os::pid(w).to_string() + "\n"))?
+  let _ = io_result(os::stdin_read(w, 1))?
+  Ok("")
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if maybe_release_command(w, args) is Some(code) { return code }
+  if maybe_updater_command(w, args, release_trust()) is Some(code) { return code }
+  match dispatch(w, args) {
+    Ok(out) => { let _ = os::stdout_write_str(w, out); 0 }
+    Err(e) => { let _ = os::stderr_write_str(w, e + "\n"); 1 }
+  }
+}

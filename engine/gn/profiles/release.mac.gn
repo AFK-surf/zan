@@ -1,0 +1,3 @@
+# dSYMs are off unless is_official_build (build/config/apple/symbols.gni); enable_stripping stays on, so the bundle
+# keeps shipping stripped binaries and the symbols live only in the .dSYM.
+enable_dsyms = true

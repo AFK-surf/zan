@@ -1,0 +1,271 @@
+// App menu (Zen's `...` / Zan Menu): desktop native cascading hover submenu.
+// Main menu stays visible while `More Tools` floats out to its right (or flips left near the right display edge)
+// inside the host's transparent popup window (`popupOpen` / `popupUpdate`, 0 C++ changes), with 0px drift on the
+// main card and opaque rounded cards (`own_window=false` for Windows acrylic safety): menu_cascade.pion.
+
+import "headless"
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// The key of `More Tools`'s card in the menu's cascade.
+let APP_MENU_MORE : String = "more"
+
+/// Exact natural height estimate of the `More Tools` cascading submenu card before its first layout,
+/// matching the rows and dividers mounted in `More Tools` for (off_the_record, app_menu_v2, update_ready).
+fn app_menu_sub_est_h(otr : Bool, v2 : Bool, update_ready : Bool) -> Int {
+  let rows = 5 + (if !otr { 2 + (if v2 { 1 } else { 0 }) } else { 0 }) + (if v2 { 1 } else { 0 }) + (if !update_ready { 1 } else { 0 })
+  let divs = if otr { 1 } else { 2 }
+  let items = rows + divs
+  let sep_h = 2.0 * CTX_DIVIDER_SPACE + 1.0
+  let total = rows.to_double() * CTX_ROW_H + divs.to_double() * sep_h + (items - 1).to_double() * CTX_ROW_GAP + 2.0 * CTX_CARD_PAD
+  total.ceil().to_int()
+}
+
+fn build_app_menu_cards(
+  layer : view::View,
+  root : view::View,
+  store : SidebarStore,
+  kind_by : () -> String,
+  anchor_by : () -> (Double, Double),
+  area_by : () -> (Double, Double),
+  top_pad : () -> Double,
+  list_max_h : () -> Double,
+  dismiss : (Bool) -> Unit,
+  keys_by : () -> Bool,
+  measured : Option[(Int) -> Unit],
+  pivot_by : Option[() -> (Double, Double)],
+  popup_state : Option[() -> Option[PopupMenuState]],
+  update_popup_bounds : Option[(PopupRect) -> Unit],
+  action_store : () -> SidebarStore,
+  held_by : () -> Bool,
+  unseen : () -> Bool,
+) -> Unit {
+  let _ = layer.box(fn(am : view::View) -> Unit {
+    let _ = am
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .points(view::Live::Is(false))
+
+    let mac = proto::keys_are_macos(ui::platform())
+    let close_action = fn() -> Unit { dismiss(false) }
+    let call = fn(method : String, params : String) -> () -> Unit {
+      fn() {
+        close_action()
+        (store.invoke)(method, params)
+      }
+    }
+    let run = fn(command : String) -> () -> Unit { call("executeCommand", json_obj_str("command", command)) }
+    let open_overlay = fn(intent : String) -> () -> Unit { call("openCommandOverlay", json_obj_overlay(intent, "all")) }
+    let open_settings_at = fn(section : String) -> () -> Unit { call("openCommandOverlay", json_obj_overlay("settings", section)) }
+    let open_window = fn(incognito : Bool) -> () -> Unit { fn() { close_action(); zan_open_window(store, incognito) } }
+    let ready = fn() { store.update_status.get().state == "ready" }
+
+    let cas = menu_cascade(am, popup_state)
+    // Native popup Escape hook: first Escape collapses only `More Tools` and restores focus to its trigger row.
+    if popup_state is Some(_) { store.popup.escape_by(am, fn() { (cas.shut)(true) }) }
+    let places = cas.places(am, popup_state, update_popup_bounds, APP_MENU_CARD_W, APP_MENU_SUB_W, APP_MENU_SHADOW,
+      fn(_) { app_menu_sub_est_h(store.is_off_the_record.get(), store.app_menu_v2.get(), ready()).to_double() }, area_by,
+      fn() { (area_by().0 - 16.0).max(0.0).min(304.0) }, fn() { (8.0, top_pad()) })
+    let (main_w_by, main_pos_by, sub_w_by) = (places.main_w, places.main_at, places.sub_w)
+    // Card-width-aware shortcut thresholds: each card checks its OWN width (+ 16pt margins) so shortcuts never clip
+    // labels when a 208pt card sits in a wider sidebar or a two-card cascading popup window.
+    let main_keys_from = fn(k : String, least : Double) -> Option[() -> String] {
+      Some(fn() { if main_w_by() + 16.0 >= least { k } else { "" } })
+    }
+    let main_keys = fn(k : String) -> Option[() -> String] { main_keys_from(k, 220.0) }
+    let sub_keys_from = fn(k : String, least : Double) -> Option[() -> String] {
+      Some(fn() { if sub_w_by() + 16.0 >= least { k } else { "" } })
+    }
+    let sub_keys = fn(k : String) -> Option[() -> String] { sub_keys_from(k, 220.0) }
+
+    // 1. Main menu card (`Zan Menu`)
+    let _ = am.box(fn(main_pos : view::View) -> Unit {
+      let _ = main_pos
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::By(fn() { Some(main_w_by()) }))
+      .margin(view::Live::By(fn() {
+        let (x, y) = main_pos_by()
+        (x, y, 0.0, 0.0)
+      }))
+      .points(view::Live::Is(false))
+      // (a press where the unseen card lies is one outside it: the scrim's)
+      .presses(fn() { !unseen() })
+
+      let _ = main_pos.box(fn(card : view::View) -> Unit {
+        cas.main_card(card)
+        let _ = card
+        .padding(view::Live::Is((CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD)))
+        .rigid()
+        .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        .on_press(fn() -> Unit { () })
+        .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
+        // Windows acrylic safety: `own_window=false` so a two-card cascading popup never leaks a backdrop rect in L-gaps.
+        zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window=false)
+        zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
+
+        let card_h = fn() -> Double { match card.laid_size_told() { Some(size) => size.1, None => 0.0 } }
+        card.reacts(fn() { card.laid_size_told() }, fn(size) {
+          if size is Some((_, h)) && h > 0.0 && measured is Some(report) { report(h.ceil().to_int()) }
+        }, at_start=true)
+
+        let _ = card.box(fn(sc_wrap : view::View) -> Unit {
+          let _ = sc_wrap
+          .max_height(view::Live::By(fn() { Some(list_max_h()) }))
+          .clips(view::Live::Is(true))
+          .rigid()
+          shell_ui::shell_menu_reveal(card, body=sc_wrap, fn() -> (Double, Double) {
+            if pivot_by is Some(f) { return f() }
+            let (ax, ay) = anchor_by()
+            let (mx, my) = main_pos_by()
+            shell_ui::shell_menu_pivot(ax, ay, mx, my, main_w_by(), card_h())
+          }, ready_by=fn() { card_h() > 0.0 && !held_by() })
+
+          let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
+            let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
+            let _ = headless::menu(
+              body,
+              fn(panel : view::View, menu : headless::Menu) -> Unit {
+                let _ = panel.gap(view::Live::Is(CTX_ROW_GAP))
+                let watch_other = fn(r : view::View) -> view::View {
+                  let _ = r.on_pointer_moved(fn() { (cas.over_other)(r) })
+                  r
+                }
+
+                panel.show(ready, at_once=true, fn(u : view::View) -> Unit {
+                  let _ = u.gap(view::Live::Is(CTX_ROW_GAP))
+                  watch_other(sidebar_menu_item(menu, u, fn() { if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" } }, fn() { shell_ui::ICON_RELOAD }, fn() { close_action(); store.request_restart_to_update() },
+                    icon_ink=Some(fn(ic) { zan_menu_mark_ink(zan_menu_hue_ctx.get(ic), lg::is_dark_in(ic)) }))) |> ignore
+                  sidebar_ctx_divider(u)
+                })
+                watch_other(sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), keys_by=main_keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))) |> ignore
+                panel.show(fn() { store.can_open_window.get() }, at_once=true, fn(w : view::View) -> Unit {
+                  watch_other(sidebar_menu_item(menu, w, fn() { "New Window" }, fn() { shell_ui::ICON_TAB }, open_window(false), keys_by=main_keys_from(proto::shortcut_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))) |> ignore
+                })
+                panel.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(w : view::View) -> Unit {
+                  watch_other(sidebar_menu_item(menu, w, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, open_window(true), keys_by=main_keys_from(proto::shortcut_shift_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))) |> ignore
+                })
+                let reopen = watch_other(sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"), keys_by=main_keys_from(proto::shortcut_shift_mod_label(mac, "T"), ZAN_WINDOW_KEYS_W)))
+                let reopen_id = reopen.id()
+                let find_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+                sidebar_ctx_divider(panel)
+                let no_page = fn() { store.active_is_placeholder.get() }
+                panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(z : view::View) -> Unit {
+                  let _ = z.on_pointer_moved(fn() { (cas.over_other)(z) })
+                  zan_menu_zoom_row(menu, z, store, fn(command) { (store.invoke)("executeCommand", json_obj_str("command", command)) }, run,
+                    above=fn() { Some(reopen_id) }, below=fn() { find_id.v }, off_by=no_page, narrow_by=fn() { main_w_by() + 16.0 < 220.0 })
+                })
+                let find = watch_other(sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=main_keys(proto::shortcut_mod_label(mac, "F"))))
+                find_id.v = Some(find.id())
+                panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(pr : view::View) -> Unit {
+                  watch_other(sidebar_menu_item(menu, pr, fn() { "Print…" }, fn() { shell_ui::ICON_PRINTER }, run("print"), keys_by=main_keys(proto::shortcut_mod_label(mac, "P")),
+                    a11y_by=Some(fn() { "Print" }), off_by=no_page)) |> ignore
+                })
+                sidebar_ctx_divider(panel)
+                watch_other(sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"), keys_by=main_keys(proto::shortcut_mod_label(mac, "H")))) |> ignore
+                watch_other(sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"), keys_by=main_keys(proto::shortcut_mod_label(mac, "J")))) |> ignore
+                watch_other(sidebar_menu_item(menu, panel, fn() { "Extensions" }, fn() { shell_ui::ICON_ZAP }, run("openExtensions"))) |> ignore
+                sidebar_ctx_divider(panel)
+
+                // `More Tools >` stays highlighted while its submenu is open; clicking or hovering opens the cascading card.
+                let more_row = sidebar_menu_item(menu, panel, fn() { "More Tools" }, fn() { shell_ui::ICON_MORE }, fn() {
+                  (cas.show)(APP_MENU_MORE, panel.tree.press_by_now() == Some(view::MenuBy::Keys))
+                }, opens=true, active_by=fn() { cas.open.get() == APP_MENU_MORE })
+                cas.opens_by(more_row, fn() { APP_MENU_MORE })
+
+                watch_other(sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"), keys_by=main_keys(proto::shortcut_mod_label(mac, ",")))) |> ignore
+                panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(x : view::View) -> Unit {
+                  let _ = x.gap(CTX_ROW_GAP)
+                  sidebar_ctx_divider(x)
+                  watch_other(sidebar_menu_item(menu, x, fn() { "Exit Zan" }, fn() { shell_ui::ICON_DOOR }, run("exit"))) |> ignore
+                })
+
+                // Keep focus inside `am` (main + submenu combined): Tab moving out of `am` closes the menu.
+                panel.focusable(true, keys=0).tab_stop(fn() { panel.focused() }) |> ignore
+                let was_inside = ui::ref_new(false)
+                let let_go = ui::ref_new(false)
+                panel.reacts(fn() { (unseen(), am.focus_within(), root.focus_within()) }, fn(state) {
+                  let (waits, inside, somewhere) = state
+                  if waits {
+                    // (the keys leave the opener as the menu opens, but do not come to a card not seen yet)
+                    if somewhere && !inside && !let_go.v { root.tree.focus_to(None) |> ignore }
+                    let_go.v = true
+                    return
+                  }
+                  if inside {
+                    was_inside.v = true
+                  } else if !was_inside.v {
+                    // (once all that changed with it has: a menu closed as it waited is on its way out by then, its opener's the keys)
+                    let enter = fn() {
+                      if was_inside.v || !panel.alive() || !panel.tree.takes_keys(panel.id()) { return }
+                      if signals::untracked(keys_by) { menu.focus_first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
+                    }
+                    if let_go.v { ui::after(panel, 0.0, enter) |> ignore } else { signals::after_flush(enter) }
+                  } else if somewhere && kind_by() == "app" {
+                    dismiss(false)
+                  }
+                }, at_start=true)
+              },
+              label=fn() { "Zan Menu" },
+              roving=true,
+              on_close=fn() { if !(cas.shut)(true) { dismiss(true) } },
+            )
+          })
+        })
+      })
+    })
+
+    // 2. Cascading `More Tools` submenu card (no `< More Tools` return row; main menu stays visible).
+    cas.sub_card(am, store, places, list_max_h, 8.0, fn(_) { "More Tools Menu" }, fn(sub_body : view::View, _ : String) -> Unit {
+      let _ = headless::menu(
+        sub_body,
+        fn(panel : view::View, menu : headless::Menu) -> Unit {
+          let _ = panel.gap(view::Live::Is(CTX_ROW_GAP))
+          let first = sidebar_menu_item(menu, panel,
+            fn() { if store.top_toolbar_preferred_visible.get() { "Hide Top Toolbar" } else { "Show Top Toolbar" } },
+            fn() { shell_ui::ICON_GRID }, fn() {
+              let next = !store.top_toolbar_preferred_visible.get()
+              call("setTopToolbarVisible", json_obj_bool("visible", next))()
+            })
+          let first_id = first.id()
+          cas.sub_enter.v = Some(fn() { if panel.tree.view_of(first_id) is Some(r) { r.ask_focus(visible=true) |> ignore } })
+          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=sub_keys(proto::shortcut_save_page(mac))) |> ignore
+          sidebar_ctx_divider(panel)
+          panel.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(g : view::View) -> Unit {
+            let _ = g.gap(view::Live::Is(CTX_ROW_GAP))
+            sidebar_menu_item(menu, g, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"), keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "O"), ZAN_WINDOW_KEYS_W)) |> ignore
+            sidebar_menu_item(menu, g, fn() { "Import Browser Data…" }, fn() { shell_ui::ICON_DOWNLOAD }, open_settings_at("import")) |> ignore
+            g.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(d : view::View) -> Unit {
+              sidebar_menu_item(menu, d, fn() { "Delete Browsing Data…" }, fn() { shell_ui::ICON_TRASH }, run("clearBrowsingData"),
+                keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "Del"), ZAN_WINDOW_KEYS_W), a11y_by=Some(fn() { "Delete Browsing Data" })) |> ignore
+            })
+            sidebar_ctx_divider(g)
+          })
+          sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "I"), ZAN_WINDOW_KEYS_W)) |> ignore
+          panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(tm : view::View) -> Unit {
+            sidebar_menu_item(menu, tm, fn() { "Task Manager" }, fn() { shell_ui::ICON_ACTIVITY }, run("taskManager"),
+              keys_by=if mac { None } else { sub_keys_from("Shift+Esc", ZAN_WINDOW_KEYS_W) }) |> ignore
+          })
+          sidebar_menu_item(menu, panel, fn() { "Keyboard Shortcuts" }, fn() { shell_ui::ICON_COMMAND }, fn() {
+            close_action()
+            settings_page_open(action_store(), shell_ui::SETTINGS_TAB_SHORTCUTS, ov_scope="shortcuts")
+          }) |> ignore
+          panel.show(fn() { !ready() }, at_once=true, fn(c : view::View) -> Unit {
+            sidebar_menu_item(menu, c, fn() { "Check for Updates" }, fn() { shell_ui::ICON_RELOAD }, fn() {
+              close_action()
+              (store.invoke)("checkForUpdates", "{}")
+              (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))
+            }) |> ignore
+          })
+          sidebar_menu_item(menu, panel, fn() { "About Zan" }, fn() { shell_ui::ICON_INFO }, open_settings_at("about")) |> ignore
+        },
+        label=fn() { "More Tools" },
+        roving=true,
+        on_close=fn() { (cas.shut)(true) |> ignore },
+        close_key=ui::key_code_left,
+      )
+    })
+  })
+}

@@ -1,0 +1,36 @@
+// Toggle Split View from the command panel: with one tab the host answers by opening a New Tab panel for the split's
+// other side before `toggleSplit` returns. That new panel stays open; with a split partner already there (no panel
+// reopened), the command panel closes as before.
+
+fn so_snapshot(seq : Int, intent : String) -> String {
+  "{\"windowId\":\"w-split\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":\{seq},\"intent\":\"\{intent}\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+fn so_run(reopens : Bool) -> (SidebarStore, Array[String]) {
+  let calls : Array[String] = []
+  let holder : Array[SidebarStore] = []
+  let store = SidebarStore::new(7701, fn(m, p) {
+    calls.push(m + ":" + p)
+    // (the host's synchronous answer, through the C ABI, before `invoke` returns)
+    if m == "toggleSplit" && reopens && holder.length() > 0 {
+      holder[0].apply_snapshot(parse_snapshot_json(so_snapshot(8, "newTab")))
+    }
+  }, fn(_, _, _, _) { () })
+  holder.push(store)
+  store.apply_snapshot(parse_snapshot_json(so_snapshot(7, "command")))
+  calls.clear()
+  ov_execute_action_id(store, "toggle_split_view")
+  (store, calls)
+}
+
+test "Toggle Split View: the New Tab panel the host opens for the other side stays open" {
+  let (store, calls) = so_run(true)
+  debug_assert(calls == ["toggleSplit:{}"], "no close after the host reopened: " + calls.join(","))
+  debug_assert(store.overlay_open.untracked() && store.overlay_intent.untracked() == "newTab" && store.last_overlay_seq.v == 8, "the New Tab panel (seq 8) is open")
+}
+
+test "Toggle Split View: with no panel reopened, the command panel closes" {
+  let (store, calls) = so_run(false)
+  debug_assert(calls == ["toggleSplit:{}", "overlayClose:{}"], "closes seq 7's panel: " + calls.join(","))
+  debug_assert(store.last_overlay_seq.v == 7, "still seq 7 when closing")
+}

@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""Production C++20 host test of Tab Tear-off RPCs (`detachTabToNewWindow`,
+`moveTabToWindow`) and lifecycle safety.
+
+Extracts and compiles the real production `ZanTabBatchStripWatch`,
+`ZanSnapshotBatchGuard`, `HandleDetachTabToNewWindow`,
+`HandleMoveTabToWindow`, and dispatch
+from `zan_invar_sidebar.cc` under -Wall -Wextra -Werror -Wunsafe-buffer-usage
+(and ASan/UBSan on macOS/Linux).
+Evidence tier: Mock host (production sidebar methods; no Chromium).
+"""
+
+import sys
+
+import chromium_test_stubs as stubs
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+
+SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
+
+
+GUARD_IMPL = take(
+    SIDEBAR_CC,
+    "// Whether the strip a batch runs on still stands",
+    "zan::SplitDragTabState ZanInvarSidebar::ReadSplitDragTabState",
+)
+HANDOFF_IMPL = take(
+    SIDEBAR_CC,
+    "void ZanInvarSidebar::HandOffPlacement(",
+    "void ZanInvarSidebar::ApplyTransferredPlacementOrDefault(",
+)
+TEAROFF_IMPL = take(
+    SIDEBAR_CC,
+    "// Tab Tear-off (`detachTabToNewWindow`",
+    "\n}  // namespace zan",
+)
+
+HARNESS = (
+    stubs.STD_INCLUDES + r"""#include <tuple>
+
+#include "chrome/browser/ui/zan/zan_profile_gate.h"
+#include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
+
+namespace {
+""" + stubs.checker("TAB_TEAROFF_HOST_FAIL") + r"""}  // namespace
+
+namespace base {
+""" + stubs.BASE_VALUES + r"""
+
+""" + stubs.BASE_TAB_LIFETIME + r"""
+
+}  // namespace base
+
+struct GURL {
+  std::string s;
+  GURL() = default;
+  explicit GURL(std::string v) : s(std::move(v)) {}
+};
+
+namespace content {
+struct WebContents {
+  int id = 0;
+  std::u16string title;
+  bool placeholder = false;
+  const std::u16string& GetTitle() const { return title; }
+};
+}  // namespace content
+
+""" + stubs.TAB_STRIP_TYPES + r"""
+
+struct Profile {
+  std::string id = "Default";
+  bool otr = false;
+  bool guest = false;
+  bool allow_window_creation = true;
+};
+
+class TabStripModel {
+ public:
+""" + stubs.TAB_STRIP_MEMBERS + r"""
+  std::function<void(const std::string&)> on_remove_split;
+  std::vector<std::string> removed_splits;
+  void RemoveSplit(const split_tabs::SplitTabId& sid) {
+    removed_splits.push_back(sid.s);
+    for (auto& e : tabs) {
+      if (e.split == sid.s) e.split.clear();
+    }
+    if (auto cb = on_change) cb();
+    if (auto cb = on_remove_split) cb(sid.s);
+  }
+};
+
+TabStripModelObserver::~TabStripModelObserver() {
+  if (watched_) watched_->RemoveObserver(this);
+}
+
+struct MockBaseWindow {
+  int shows = 0;
+  int activates = 0;
+  int closes = 0;
+  void Show() { ++shows; }
+  void Activate() { ++activates; }
+  void Close() { ++closes; }
+};
+
+struct BrowserWindowInterface {
+  enum Type { TYPE_NORMAL = 0, TYPE_POPUP = 1 };
+  enum class CreationStatus { kOk = 0, kErrorProfileUnsuitable = 1 };
+
+  Type type = TYPE_NORMAL;
+  Profile* profile = nullptr;
+  TabStripModel* model = nullptr;
+  MockBaseWindow window;
+  bool has_window = true;
+  bool is_member = false;
+  bool closing = false;
+  bool delete_scheduled = false;
+  base::WeakPtrFactory<BrowserWindowInterface> weak_factory{this};
+
+  Type GetType() const { return type; }
+  Profile* GetProfile() const { return profile; }
+  TabStripModel* GetTabStripModel() const { return model; }
+  MockBaseWindow* GetWindow() { return has_window ? &window : nullptr; }
+  base::WeakPtr<BrowserWindowInterface> GetWeakPtr() {
+    return weak_factory.GetWeakPtr();
+  }
+};
+
+struct UnloadController {
+  bool closing = false;
+  bool delete_scheduled = false;
+  bool is_attempting_to_close_browser() const { return closing; }
+  bool is_delete_scheduled() const { return delete_scheduled; }
+  static const UnloadController* From(BrowserWindowInterface* b) {
+    static thread_local UnloadController uc;
+    if (!b) return nullptr;
+    uc.closing = b->closing;
+    uc.delete_scheduled = b->delete_scheduled;
+    return &uc;
+  }
+};
+
+struct BrowserCollection {
+  enum class Order { kActivation };
+};
+
+struct GlobalBrowserCollection {
+  std::vector<BrowserWindowInterface*> browsers;
+  static GlobalBrowserCollection* GetInstance() {
+    static GlobalBrowserCollection inst;
+    return &inst;
+  }
+  template <class Fn>
+  void ForEach(Fn&& fn, BrowserCollection::Order) {
+    for (auto* b : browsers) {
+      if (!fn(b)) break;
+    }
+  }
+};
+
+struct BrowserWindowCreateParams {
+  Profile* profile = nullptr;
+  bool from_user_gesture = false;
+  int placed_at_x = -1;  // what PlaceTornOffWindow put (its own unit tests the geometry)
+  BrowserWindowCreateParams(Profile* p, bool g)
+      : profile(p), from_user_gesture(g) {}
+};
+
+BrowserWindowInterface::CreationStatus GetBrowserWindowCreationStatusForProfile(
+    Profile& p) {
+  return p.allow_window_creation
+             ? BrowserWindowInterface::CreationStatus::kOk
+             : BrowserWindowInterface::CreationStatus::kErrorProfileUnsuitable;
+}
+
+std::function<BrowserWindowInterface*(BrowserWindowCreateParams)>
+    g_create_browser_window;
+BrowserWindowInterface* CreateBrowserWindow(BrowserWindowCreateParams p) {
+  return g_create_browser_window ? g_create_browser_window(std::move(p))
+                                 : nullptr;
+}
+
+namespace chrome {
+std::function<void(BrowserWindowInterface*, BrowserWindowInterface*,
+                   const std::vector<int>&)>
+    g_on_move_tabs;
+
+void MoveTabsToExistingWindow(BrowserWindowInterface* src,
+                              BrowserWindowInterface* dst,
+                              const std::vector<int>& indices) {
+  if (g_on_move_tabs) {
+    g_on_move_tabs(src, dst, indices);
+    return;
+  }
+  TabStripModel* sm = src->GetTabStripModel();
+  TabStripModel* dm = dst->GetTabStripModel();
+  // Verify no partial split is being detached!
+  std::set<int> idx_set(indices.begin(), indices.end());
+  for (int idx : indices) {
+    const std::string& sp = sm->tabs[static_cast<size_t>(idx)].split;
+    if (!sp.empty()) {
+      for (int k = 0; k < sm->count(); ++k) {
+        if (sm->tabs[static_cast<size_t>(k)].split == sp) {
+          Check(idx_set.contains(k),
+                "MoveTabsToExistingWindow received partial split!");
+        }
+      }
+    }
+  }
+  // Extract in reverse order so indices stay valid, then append in order.
+  std::vector<TabStripModel::Entry> moved;
+  for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
+    moved.insert(moved.begin(), std::move(sm->tabs[static_cast<size_t>(*it)]));
+    sm->tabs.erase(sm->tabs.begin() + *it);
+  }
+  for (auto& e : moved) {
+    dm->tabs.push_back(std::move(e));
+  }
+  if (!dm->tabs.empty()) dm->active = dm->count() - 1;
+  if (sm->active >= sm->count()) sm->active = std::max(0, sm->count() - 1);
+  if (dst->GetWindow()) dst->GetWindow()->Show();
+  if (sm->on_change) sm->on_change();
+  if (dm->on_change) dm->on_change();
+}
+}  // namespace chrome
+
+namespace zan {
+
+bool IsEmptyPlaceholderTab(content::WebContents* wc) {
+  return wc && wc->placeholder;
+}
+
+bool IsMemberBrowser(BrowserWindowInterface* b) { return b && b->is_member; }
+
+std::map<BrowserWindowInterface*, std::string>& SavedWindowSpaces() {
+  static std::map<BrowserWindowInterface*, std::string> m;
+  return m;
+}
+void SaveWindowSpace(BrowserWindowInterface* b, const std::string& space_id) {
+  if (b) SavedWindowSpaces()[b] = space_id;
+}
+
+struct TabPlacement {
+  std::string space_id;
+  std::string folder_id;
+  std::string pinned_url;
+  std::string essential_id;
+};
+
+class ZanWindowGroup {
+ public:
+  BrowserWindowInterface* host_ = nullptr;
+  Profile* active_profile_ = nullptr;
+  std::map<Profile*, BrowserWindowInterface*> members_;
+  std::function<bool(Profile*)> on_show_profile;
+  int show_profile_calls = 0;
+
+  Profile* active_profile() const { return active_profile_; }
+  BrowserWindowInterface* active_member() const {
+    if (!active_profile_ || (host_ && active_profile_ == host_->GetProfile())) {
+      return nullptr;
+    }
+    auto it = members_.find(active_profile_);
+    return it == members_.end() ? nullptr : it->second;
+  }
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>>
+  GetSurvivingMembers() const {
+    std::vector<std::pair<Profile*, BrowserWindowInterface*>> out;
+    for (const auto& [p, m] : members_) {
+      if (p && m) out.emplace_back(p, m);
+    }
+    return out;
+  }
+  bool ShowProfile(Profile* p, const GURL&) {
+    ++show_profile_calls;
+    if (on_show_profile && !on_show_profile(p)) return false;
+    active_profile_ = p;
+    return true;
+  }
+};
+
+class ZanWindowGroupManager {
+ public:
+  std::map<BrowserWindowInterface*, ZanWindowGroup*> groups;
+  static ZanWindowGroupManager* GetInstance() {
+    static ZanWindowGroupManager mgr;
+    return &mgr;
+  }
+  ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const {
+    auto it = groups.find(host);
+    return it == groups.end() ? nullptr : it->second;
+  }
+};
+
+class ZanInvarSidebar;
+
+std::map<BrowserWindowInterface*, ZanInvarSidebar*>& LiveSidebarsByHost() {
+  static std::map<BrowserWindowInterface*, ZanInvarSidebar*> m;
+  return m;
+}
+
+ZanInvarSidebar* FindSidebarForBrowser(BrowserWindowInterface* browser);
+
+class ZanInvarSidebar {
+ public:
+  friend class ZanSnapshotBatchGuard;
+  BrowserWindowInterface* browser_ = nullptr;
+  std::string window_id_;
+  std::string active_space_id_ = "s1";
+  std::map<std::string, std::map<int, TabPlacement>> tab_placements_by_profile_;
+  zan::SnapshotBatch snapshot_batch_;
+  base::OneShotTimer snapshot_coalesce_timer_;
+  int pushes = 0;
+  bool replied = false;
+  bool last_ok = false;
+  base::Value last_val;
+  base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
+
+  ZanInvarSidebar(BrowserWindowInterface* b, std::string wid)
+      : browser_(b), window_id_(std::move(wid)) {
+    if (browser_) {
+      LiveSidebarsByHost()[browser_] = this;
+    }
+  }
+  ~ZanInvarSidebar() {
+    if (browser_) {
+      LiveSidebarsByHost().erase(browser_);
+    }
+  }
+
+  const std::string& window_id() const { return window_id_; }
+  BrowserWindowInterface* GetActiveBrowser() const {
+    if (!browser_) return nullptr;
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      if (ZanWindowGroup* g = mgr->GetGroupForHost(browser_)) {
+        if (BrowserWindowInterface* m = g->active_member()) return m;
+      }
+    }
+    return browser_;
+  }
+  std::string GetActiveProfileId() const {
+    auto* a = GetActiveBrowser();
+    return (a && a->GetProfile()) ? a->GetProfile()->id : std::string();
+  }
+  std::optional<int> FindTabIndexById(TabStripModel* m, int id) const {
+    if (!m || id <= 0) return std::nullopt;
+    for (int i = 0; i < m->count(); ++i) {
+      if (m->GetWebContentsAt(i) && m->GetWebContentsAt(i)->id == id) return i;
+    }
+    return std::nullopt;
+  }
+  void PushSnapshot() {
+    if (snapshot_batch_.Hold()) return;
+    snapshot_coalesce_timer_.Stop();
+    ++pushes;
+  }
+  void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
+    replied = true;
+    last_ok = ok;
+    last_val = v;
+  }
+
+  const TabPlacement* FindTabPlacement(const std::string& pid, int id) const {
+    const auto p = tab_placements_by_profile_.find(pid);
+    if (p == tab_placements_by_profile_.end()) return nullptr;
+    const auto t = p->second.find(id);
+    return t == p->second.end() ? nullptr : &t->second;
+  }
+  bool IsTabBoundToEssential(const std::string& pid, int id) const {
+    const TabPlacement* pl = FindTabPlacement(pid, id);
+    return pl && !pl->essential_id.empty();
+  }
+  void HandOffPlacement(const std::string& profile_id,
+                        int tab_id,
+                        const std::string& space_id);
+  bool TakeHandedPlacement(const std::string& profile_id, int tab_id);
+  void HandleDetachTabToNewWindow(TabStripModel* model,
+                                  const base::DictValue& params,
+                                  int32_t reply_surface_id,
+                                  uint64_t req_id);
+  void HandleMoveTabToWindow(TabStripModel* model,
+                             const base::DictValue& params,
+                             int32_t reply_surface_id,
+                             uint64_t req_id);
+  void PlaceTornOffWindow(const base::DictValue& params,
+                          BrowserWindowCreateParams* create_params) const {
+    create_params->placed_at_x = params.FindInt("dropX").value_or(-1);
+  }
+
+  void Dispatch(TabStripModel* model,
+                const std::string& method,
+                const base::DictValue& params) {
+    replied = false;
+    last_ok = false;
+    last_val = base::Value();
+    if (method == "detachTabToNewWindow") {
+      HandleDetachTabToNewWindow(model, params, 1, 1);
+    } else if (method == "moveTabToWindow") {
+      HandleMoveTabToWindow(model, params, 1, 1);
+    }
+  }
+};
+
+ZanInvarSidebar* FindSidebarForBrowser(BrowserWindowInterface* browser) {
+  if (!browser) return nullptr;
+  auto& map = LiveSidebarsByHost();
+  if (auto it = map.find(browser); it != map.end()) return it->second;
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    for (const auto& [host, sb] : map) {
+      if (ZanWindowGroup* g = mgr->GetGroupForHost(host);
+          g && g->active_member() == browser) {
+        return sb;
+      }
+    }
+  }
+  return nullptr;
+}
+
+"""
+    + GUARD_IMPL
+    + "\n"
+    + HANDOFF_IMPL
+    + TEAROFF_IMPL
+    + r"""
+
+}  // namespace zan
+
+struct MockWindow {
+  std::unique_ptr<TabStripModel> model = std::make_unique<TabStripModel>();
+  std::unique_ptr<BrowserWindowInterface> browser =
+      std::make_unique<BrowserWindowInterface>();
+  std::unique_ptr<zan::ZanInvarSidebar> sidebar;
+
+  MockWindow(Profile* profile, std::string wid, bool register_global = true) {
+    browser->profile = profile;
+    browser->model = model.get();
+    sidebar = std::make_unique<zan::ZanInvarSidebar>(browser.get(),
+                                                     std::move(wid));
+    model->on_change = [this]() {
+      if (sidebar) sidebar->PushSnapshot();
+    };
+    if (register_global) {
+      GlobalBrowserCollection::GetInstance()->browsers.push_back(browser.get());
+    }
+  }
+
+  ~MockWindow() {
+    auto& bs = GlobalBrowserCollection::GetInstance()->browsers;
+    bs.erase(std::remove(bs.begin(), bs.end(), browser.get()), bs.end());
+  }
+
+  void AddTab(int id, std::u16string title, bool placeholder = false,
+              bool pinned = false, std::string split = "",
+              std::string space_id = "s1", std::string folder_id = "",
+              std::string essential_id = "") {
+    auto wc = std::make_unique<content::WebContents>();
+    wc->id = id;
+    wc->title = std::move(title);
+    wc->placeholder = placeholder;
+    model->tabs.push_back(
+        TabStripModel::Entry{std::move(wc), pinned, std::move(split)});
+    if (sidebar && browser->profile) {
+      sidebar->tab_placements_by_profile_[browser->profile->id][id] =
+          zan::TabPlacement{std::move(space_id), std::move(folder_id), "",
+                            std::move(essential_id)};
+    }
+  }
+};
+
+void ResetGlobals() {
+  GlobalBrowserCollection::GetInstance()->browsers.clear();
+  zan::LiveSidebarsByHost().clear();
+  zan::ZanWindowGroupManager::GetInstance()->groups.clear();
+  zan::GlobalTabPlacementHandoff().ClearAll();
+  zan::SavedWindowSpaces().clear();
+  g_create_browser_window = nullptr;
+  chrome::g_on_move_tabs = nullptr;
+}
+
+int main() {
+  // 1. detachTabToNewWindow: only_tab, creation blocked/failed, partial split
+  //    pre-break, full split preserved, placement handoff normalization.
+  {
+    ResetGlobals();
+    Profile p1{"Default", false, false, true};
+    MockWindow w1(&p1, "w1");
+
+    w1.AddTab(10, u"A", false, true, "sp-1", "s2", "folder-1", "ess-1");
+    w1.AddTab(20, u"B", false, true, "sp-1", "s2", "folder-1", "");
+    w1.AddTab(30, u"C", false, false, "", "s1", "", "");
+
+    // Malformed params rejected.
+    base::DictValue bad;
+    bad.Set("ids", 42);
+    w1.sidebar->Dispatch(w1.model.get(), "detachTabToNewWindow", bad);
+    Check(!w1.sidebar->last_ok &&
+              *w1.sidebar->last_val.GetIfDict()->FindString("reason") == "invalid_ids",
+          "non-list ids rejected");
+
+    // Window creation blocked -> window_creation_blocked.
+    p1.allow_window_creation = false;
+    base::DictValue req1;
+    req1.Set("id", 10);
+    w1.sidebar->Dispatch(w1.model.get(), "detachTabToNewWindow", req1);
+    Check(!w1.sidebar->last_ok &&
+              *w1.sidebar->last_val.GetIfDict()->FindString("reason") ==
+                  "window_creation_blocked",
+          "creation blocked rejected");
+    p1.allow_window_creation = true;
+
+    // CreateBrowserWindow returning nullptr -> window_creation_failed, 0 leaked
+    // handoff, AND source split sp-1 remains 100% intact (P1-3)!
+    g_create_browser_window = [](BrowserWindowCreateParams) { return nullptr; };
+    w1.sidebar->Dispatch(w1.model.get(), "detachTabToNewWindow", req1);
+    Check(!w1.sidebar->last_ok &&
+              *w1.sidebar->last_val.GetIfDict()->FindString("reason") ==
+                  "window_creation_failed",
+          "null target returns window_creation_failed");
+    Check(zan::GlobalTabPlacementHandoff().size() == 0,
+          "failed window creation leaks zero handoff entries");
+    Check(w1.model->removed_splits.empty() &&
+              w1.model->tabs[0].split == "sp-1" &&
+              w1.model->tabs[1].split == "sp-1",
+          "P1-3: failed CreateBrowserWindow leaves source split intact");
+
+    // P1-1: CreateBrowserWindow succeeds, but source strip mutates to only_tab
+    // mid-creation -> newly created 0-tab target window MUST be Close()d!
+    {
+      std::unique_ptr<MockWindow> zombie_win;
+      g_create_browser_window = [&](BrowserWindowCreateParams params) {
+        zombie_win = std::make_unique<MockWindow>(params.profile, "w-zombie");
+        // Remove tabs 20 & 30 mid-creation so tab 10 becomes only_tab!
+        w1.model->tabs.erase(w1.model->tabs.begin() + 2);
+        w1.model->tabs.erase(w1.model->tabs.begin() + 1);
+        return zombie_win->browser.get();
+      };
+      w1.sidebar->Dispatch(w1.model.get(), "detachTabToNewWindow", req1);
+      Check(!w1.sidebar->last_ok &&
+                *w1.sidebar->last_val.GetIfDict()->FindString("reason") ==
+                    "only_tab",
+            "P1-1: mid-creation shrink rejects as only_tab");
+      Check(zombie_win && zombie_win->browser->window.closes == 1,
+            "P1-1: empty zombie target window explicitly closed on early exit");
+      // Restore tabs 20 & 30 for subsequent checks.
+      w1.AddTab(20, u"B", false, true, "sp-1", "space-work", "folder-1", "");
+      w1.AddTab(30, u"C", false, false, "", "s1", "", "");
+      w1.model->tabs[0].split = "sp-1";
+      w1.sidebar->tab_placements_by_profile_["Default"][10].space_id =
+          "space-work";
+    }
+
+    // Detach partial split (tab 10 in non-default "space-work") -> breaks sp-1,
+    // creates new window (starts with empty active_space_id_), inherits
+    // "space-work" into active_space_id_ & SaveWindowSpace (P1-4), clears
+    // folder_id, erases source placement, notifies w_other.
+    std::unique_ptr<MockWindow> created_win;
+    g_create_browser_window = [&](BrowserWindowCreateParams params) {
+      Check(params.profile == &p1 && params.from_user_gesture,
+            "CreateBrowserWindow receives src_profile and from_user_gesture=true");
+      created_win = std::make_unique<MockWindow>(params.profile, "w-new-1");
+      created_win->sidebar->active_space_id_.clear();
+      return created_win->browser.get();
+    };
+    w1.sidebar->Dispatch(w1.model.get(), "detachTabToNewWindow", req1);
+    Check(w1.sidebar->last_ok, "detach single partial-split tab succeeds");
+    Check((w1.model->removed_splits == std::vector<std::string>{"sp-1"}),
+          "partial split pre-broken before MoveTabsToExistingWindow");
+    Check(created_win && created_win->model->count() == 1 &&
+              created_win->model->GetWebContentsAt(0)->id == 10,
+          "tab 10 moved to new window");
+    Check(created_win->browser->window.shows >= 1 &&
+              created_win->browser->window.activates == 1,
+          "new window shown and activated");
+    Check(created_win->sidebar->active_space_id_ == "space-work" &&
+              zan::SavedWindowSpaces()[created_win->browser.get()] ==
+                  "space-work",
+          "P1-4: new window inherits detached tab's Space and calls SaveWindowSpace");
+    // Verify placement handoff normalized: space preserved, folder_id cleared!
+    std::string hs, hf;
+    Check(zan::GlobalTabPlacementHandoff().Take("Default", 10, &hs, &hf) &&
+              hs == "space-work" && hf.empty(),
+          "handoff preserves space_id and clears folder_id");
+    Check(!w1.sidebar->tab_placements_by_profile_["Default"].contains(10),
+          "source placement erased for moved tab 10");
+
+    // Full split pair detached together (no RemoveSplit).
+    w1.AddTab(40, u"D", false, false, "sp-2", "s1", "", "");
+    w1.AddTab(50, u"E", false, false, "sp-2", "s1", "", "");
+    w1.model->removed_splits.clear();
+    std::unique_ptr<MockWindow> created_win2;
+    g_create_browser_window = [&](BrowserWindowCreateParams params) {
+      created_win2 = std::make_unique<MockWindow>(params.profile, "w-new-2");
+      return created_win2->browser.get();
+    };
+    base::DictValue req_full;
+    base::ListValue ids;
+    ids.Append(50);
+    ids.Append(40);
+    ids.Append(50);  // duplicate
+    req_full.Set("ids", std::move(ids));
+    w1.sidebar->Dispatch(w1.model.get(), "detachTabToNewWindow", req_full);
+    Check(w1.sidebar->last_ok &&
+              *w1.sidebar->last_val.GetIfDict()->FindInt("movedCount") == 2,
+          "full split pair detach succeeds with movedCount == 2");
+    Check(w1.model->removed_splits.empty(),
+          "full split pair NOT broken before move");
+    Check(created_win2->model->count() == 2 &&
+              created_win2->model->tabs[0].split == "sp-2" &&
+              created_win2->model->tabs[1].split == "sp-2",
+          "full split pair moved intact in strip order");
+  }
+
+  // 3. moveTabToWindow: ZanWindowGroup ShowProfile switch + last real tab allowed.
+  {
+    ResetGlobals();
+    Profile p1{"Default", false, false, true};
+    Profile p2{"Profile 2", false, false, true};
+
+    MockWindow src(&p1, "w-src");
+    src.AddTab(100, u"Last Tab", false, false, "sp-move", "s1", "f1", "");
+    src.AddTab(101, u"Partner", false, false, "sp-move", "s1", "", "");
+
+    // Destination host is p2, currently showing p2, with surviving p1 member!
+    MockWindow dst_host(&p2, "w-dst");
+    dst_host.sidebar->active_space_id_ = "dst-space";
+    dst_host.AddTab(200, u"P2 Tab");
+    TabStripModel p1_member_model;
+    auto mwc = std::make_unique<content::WebContents>();
+    mwc->id = 201;
+    mwc->title = u"P1 Existing";
+    p1_member_model.tabs.push_back(
+        TabStripModel::Entry{std::move(mwc), false, ""});
+    BrowserWindowInterface p1_member;
+    p1_member.profile = &p1;
+    p1_member.model = &p1_member_model;
+    p1_member.is_member = true;
+    zan::ZanWindowGroup grp;
+    grp.host_ = dst_host.browser.get();
+    grp.active_profile_ = &p2;
+    grp.members_[&p1] = &p1_member;
+    zan::ZanWindowGroupManager::GetInstance()->groups[dst_host.browser.get()] =
+        &grp;
+
+    // P1-2: member closing / delete_scheduled -> rejected by moveTabToWindow!
+    p1_member.closing = true;
+    base::DictValue move_req;
+    move_req.Set("id", 100);
+    move_req.Set("targetWindowId", "w-dst");
+    src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_req);
+    Check(!src.sidebar->last_ok &&
+              *src.sidebar->last_val.GetIfDict()->FindString("reason") ==
+                  "target_window_closing",
+          "P1-2: closing member rejected by moveTabToWindow");
+    p1_member.closing = false;
+    p1_member.delete_scheduled = true;
+    src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_req);
+    Check(!src.sidebar->last_ok &&
+              *src.sidebar->last_val.GetIfDict()->FindString("reason") ==
+                  "target_window_closing",
+          "P1-2: delete_scheduled member rejected by moveTabToWindow");
+    p1_member.delete_scheduled = false;
+
+    // P1-3: ShowProfile failure -> target_window_unavailable AND source split
+    // sp-move remains 100% intact!
+    grp.on_show_profile = [](Profile*) { return false; };
+    src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_req);
+    Check(!src.sidebar->last_ok &&
+              *src.sidebar->last_val.GetIfDict()->FindString("reason") ==
+                  "target_window_unavailable",
+          "ShowProfile failure returns target_window_unavailable");
+    Check(src.model->removed_splits.empty() &&
+              src.model->tabs[0].split == "sp-move" &&
+              src.model->tabs[1].split == "sp-move",
+          "P1-3: failed ShowProfile leaves source split intact");
+
+    // ShowProfile succeeds -> switches group to p1, pre-breaks sp-move, moves tab 100!
+    grp.on_show_profile = nullptr;
+    src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_req);
+    Check(src.sidebar->last_ok &&
+              *src.sidebar->last_val.GetIfDict()->FindInt("movedCount") == 1 &&
+              *src.sidebar->last_val.GetIfDict()->FindString("targetWindowId") ==
+                  "w-dst",
+          "moveTabToWindow into ZanWindowGroup member succeeds");
+    Check(grp.active_profile() == &p1, "target group switched to p1");
+    Check((src.model->removed_splits == std::vector<std::string>{"sp-move"}),
+          "partial split broken after ShowProfile succeeded");
+    Check(p1_member_model.count() == 2 &&
+              p1_member_model.GetWebContentsAt(1)->id == 100,
+          "tab 100 landed in p1 member TabStripModel");
+    Check(dst_host.browser->window.activates == 1 &&
+              p1_member.window.shows >= 1,
+          "target host activated and member shown");
+    std::string hs, hf;
+    Check(zan::GlobalTabPlacementHandoff().Take("Default", 100, &hs, &hf) &&
+              hs == "dst-space" && hf.empty(),
+          "moved tab adopts destination active space with empty folder_id");
+
+    // A Favorite's tab is still that Favorite's in the window it moves to,
+    // unless that window has one: then it is a pinned tab of its own.
+    auto& landed = dst_host.sidebar->tab_placements_by_profile_["Default"];
+    for (int id : {102, 103}) {
+      src.AddTab(id, u"Fav", false, true, "", "s1", "", "fav-1");
+      src.sidebar->tab_placements_by_profile_["Default"][id].pinned_url =
+          "https://example.com/";
+      base::DictValue move_fav;
+      move_fav.Set("id", id);
+      move_fav.Set("targetWindowId", "w-dst");
+      src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_fav);
+      Check(src.sidebar->last_ok &&
+                dst_host.sidebar->TakeHandedPlacement("Default", id) &&
+                landed[id].space_id == "dst-space" &&
+                landed[id].pinned_url == "https://example.com/" &&
+                landed[id].essential_id == (id == 102 ? "fav-1" : ""),
+            "a moved Favorite's tab is that Favorite's, one a window");
+    }
+    Check(!dst_host.sidebar->TakeHandedPlacement("Default", 102),
+          "a placement is handed over once");
+    // The same in a Profile with no Spaces of its own, whose one has no id.
+    src.sidebar->active_space_id_.clear();
+    dst_host.sidebar->active_space_id_.clear();
+    landed.clear();
+    src.AddTab(104, u"Fav", false, true, "", "", "", "fav-1");
+    src.AddTab(105, u"Plain", false, false, "", "", "", "");
+    for (int id : {104, 105}) {
+      base::DictValue move_plain;
+      move_plain.Set("id", id);
+      move_plain.Set("targetWindowId", "w-dst");
+      src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_plain);
+      Check(src.sidebar->last_ok &&
+                dst_host.sidebar->TakeHandedPlacement("Default", id) ==
+                    (id == 104),
+            "with no Space only a Favorite's tab has anything to hand over");
+    }
+    Check(landed[104].essential_id == "fav-1",
+          "a Favorite's tab moves as that Favorite's with no Space");
+
+    // Moving the last remaining real tab (101) to existing window is allowed!
+    base::DictValue move_last;
+    move_last.Set("id", 101);
+    move_last.Set("targetWindowId", "w-dst");
+    src.sidebar->Dispatch(src.model.get(), "moveTabToWindow", move_last);
+    Check(src.sidebar->last_ok && src.model->empty(),
+          "source strip allowed to move last real tab");
+  }
+
+  // 3. Re-entrant destruction under ASan/UBSan.
+  {
+    ResetGlobals();
+    Profile p1{"Default", false, false, true};
+    MockWindow w1(&p1, "w1");
+    MockWindow w2(&p1, "w2");
+
+    // P1-1: re-entrant destruction of source sidebar inside CreateBrowserWindow
+    // closes the newly created 0-tab zombie window cleanly under ASan/UBSan.
+    {
+      MockWindow w_src(&p1, "w-src-reent");
+      w_src.AddTab(11, u"A");
+      w_src.AddTab(12, u"B");
+      std::unique_ptr<MockWindow> orphan_win;
+      g_create_browser_window = [&](BrowserWindowCreateParams params) {
+        orphan_win = std::make_unique<MockWindow>(params.profile, "w-orphan");
+        w_src.sidebar.reset();  // destroy source sidebar inside CreateBrowserWindow!
+        return orphan_win->browser.get();
+      };
+      base::DictValue dreq;
+      dreq.Set("id", 11);
+      w_src.sidebar->Dispatch(w_src.model.get(), "detachTabToNewWindow", dreq);
+      Check(!w_src.sidebar && orphan_win &&
+                orphan_win->browser->window.closes == 1,
+            "P1-1: !weak after CreateBrowserWindow closes empty target window");
+    }
+
+    // Re-entrant destruction of source sidebar inside MoveTabsToExistingWindow.
+    w1.AddTab(1, u"One");
+    chrome::g_on_move_tabs = [&](BrowserWindowInterface*, BrowserWindowInterface*,
+                                 const std::vector<int>&) {
+      w1.sidebar.reset();  // destroy source sidebar mid-move!
+    };
+    base::DictValue req;
+    req.Set("id", 1);
+    req.Set("targetWindowId", "w2");
+    w1.sidebar->Dispatch(w1.model.get(), "moveTabToWindow", req);
+    Check(!w1.sidebar, "re-entrant destroy inside MoveTabsToExistingWindow exited cleanly");
+  }
+
+  std::cout << "TAB_TEAROFF_HOST_TEST_OK: " << g_checks << " checks passed\n";
+  return 0;
+}
+"""
+)
+
+
+def main() -> int:
+    compile_and_run(
+        HARNESS,
+        "tab_tearoff_host_test",
+        prefix="zan_tab_tearoff_host_",
+        unsafe_buffer_usage=True,
+        extra_sources=[ZAN_DIR / "zan_profile_gate.cc"],
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

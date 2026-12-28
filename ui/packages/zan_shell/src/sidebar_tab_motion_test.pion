@@ -1,0 +1,894 @@
+import "lg"
+import "ui"
+import "view"
+
+// A tab opened or closed in the Space shown makes its way (SidebarStore::apply_snapshot tells it as a transition; the
+// list's TAB_OPEN_MS / TAB_CLOSE_MS ease-out way, the row drawn whole over the room it opens or closes, fading as it
+// goes: long enough that the closed row is seen going, even when the host answers a frame late, and short enough that
+// the row under it is there for a pointer left on the X). Its words meet the next row's for a frame or two, faded:
+// Invar's list motion allowance (`list_motion_overlap_allowed`), as Zen's own curve has them.
+
+fn tm_snapshot(tabs : Array[TabItem], active~ : Int = 1, space~ : String = "work", dark~ : Bool = false) -> SidebarSnapshot {
+  SidebarSnapshot::{
+    ..parse_snapshot_json("{\"windowId\":\"motion-test\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{space}\",\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}]}"),
+    tabs,
+    active_tab_id: active,
+  }
+}
+
+fn tm_tab(id : Int, title : String) -> TabItem {
+  TabItem::{ ..TabItem::empty(id), id, title, space_id: "work", url: "https://example.com/\{id}" }
+}
+
+fn tm_tree(store : SidebarStore) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=520.0, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+  t.check_looks(false)
+  t.run_for(200.0)
+  t
+}
+
+/// `ms` of frames at 60 Hz.
+fn tm_frames(t : ui::Tester, ms : Double) -> Unit {
+  let n = (ms * 60.0 / 1000.0).ceil().to_int()
+  for _ in 0..<n {
+    t.frame(ms=1000.0 / 60.0)
+  }
+}
+
+fn tm_y(t : ui::Tester, words : String) -> Double {
+  match t.drawn_of(words) {
+    Some(p) => p.1
+    None => -1.0
+  }
+}
+
+/// The ground of the tab wash box containing `words`'s drawn text in the last frame.
+fn tm_wash_of(t : ui::Tester, words : String) -> Int64 {
+  match t.drawn_of(words) {
+    Some(p) => {
+      for d in t.drawn() {
+        if d.radius == shell_ui::SHELL_ROW_R && (d.h - 36.0).abs() < 1.0 && d.w > 200.0 && p.1 >= d.y && p.1 <= d.y + d.h {
+          return d.ground
+        }
+      }
+      -1L
+    }
+    None => -1L
+  }
+}
+
+test "sidebar tab motion: a closed tab fades as its room closes and the row under it moves up the way, 170ms ease-out" {
+  with_zan_test_globals(fn() {
+    for selected in [1, 2] {
+      let store = SidebarStore::new(31, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let (a, b, c) = (tm_tab(1, "Alpha row"), tm_tab(2, "Bravo closing"), tm_tab(3, "Charlie follows"))
+      store.apply_snapshot(tm_snapshot([a, b, c], active=selected))
+      let t = tm_tree(store)
+      let (from, row) = (tm_y(t, "Charlie follows"), tm_y(t, "Charlie follows") - tm_y(t, "Bravo closing"))
+      debug_assert(row > 20.0, "rows a row apart: \{row}")
+      store.apply_snapshot(tm_snapshot([a, c], active=if selected == 2 { 3 } else { 1 }))
+      t.frame(ms=1000.0 / 60.0)
+      let first = from - tm_y(t, "Charlie follows")
+      debug_assert(first > 0.0 && first < row, "selected \{selected}: first frame moved part of the way: \{first} of \{row}")
+      debug_assert(t.drawn_of("Bravo closing") is Some(_), "selected \{selected}: the closing row is still drawn, fading")
+      debug_assert(t.query(view::Role::Tab, label="Bravo closing") is None, "selected \{selected}: a closing row takes no press")
+      t.frame(ms=1000.0 / 60.0)
+      let second = from - tm_y(t, "Charlie follows")
+      debug_assert(second > first && second < row, "selected \{selected}: second frame further, still on its way: \{second}")
+      // (ease-out: the first frame goes further than the second)
+      debug_assert(first > second - first, "selected \{selected}: eases out: \{first} then \{second - first}")
+      t.run_for(300.0)
+      debug_assert((from - tm_y(t, "Charlie follows") - row).abs() < 0.5, "selected \{selected}: ends a row up")
+      debug_assert(t.drawn_of("Bravo closing") is None, "selected \{selected}: the closed row is let go")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: closing the active tab snaps the successor's selected card to full on frame 1 (light and dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let store = SidebarStore::new(35, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let (a, b, c) = (tm_tab(1, "Alpha active"), tm_tab(2, "Bravo successor"), tm_tab(3, "Charlie tail"))
+      store.apply_snapshot(tm_snapshot([a, b, c], active=1, dark=dark))
+      let t = tm_tree(store)
+      let selected_card = tm_wash_of(t, "Alpha active")
+      debug_assert(selected_card != -1L && (selected_card & 0xFFL) > 0L, "\{tone}: active tab has solid selected card: \{selected_card}")
+      debug_assert(tm_wash_of(t, "Bravo successor") == 0L, "\{tone}: successor starts unselected")
+      let from = tm_y(t, "Bravo successor")
+      let row = from - tm_y(t, "Alpha active")
+      // Close the active tab; Bravo becomes the new active tab and slides up.
+      store.apply_snapshot(tm_snapshot([b, c], active=2, dark=dark))
+      t.frame(ms=1000.0 / 60.0)
+      let moved = from - tm_y(t, "Bravo successor")
+      debug_assert(moved > 0.0 && moved < row, "\{tone}: frame 1 successor is mid-slide (\{moved} of \{row})")
+      let frame1_wash = tm_wash_of(t, "Bravo successor")
+      debug_assert(
+        frame1_wash == selected_card,
+        "\{tone}: frame 1 successor must already have full selected card \{selected_card}, got \{frame1_wash}",
+      )
+      t.run_for(300.0)
+      debug_assert((from - tm_y(t, "Bravo successor") - row).abs() < 0.5, "\{tone}: successor settled a row up")
+      debug_assert(tm_wash_of(t, "Bravo successor") == selected_card, "\{tone}: successor keeps full selected card at rest")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: real pointer click on active tab close button snaps successor card on frame 1, and later live switches still ease (light and dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let (a, b, c) = (tm_tab(1, "Alpha active"), tm_tab(2, "Bravo successor"), tm_tab(3, "Charlie tail"))
+      let answer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+      let called = signals::ref_new(false)
+      let st = SidebarStore::new(39, fn(m, _) { if m == "closeTab" { called.v = true; (answer.v)() } }, fn(_, _, _, _) { () })
+      answer.v = fn() { st.apply_snapshot(tm_snapshot([b, c], active=2, dark=dark)) }
+      st.apply_snapshot(tm_snapshot([a, b, c], active=1, dark=dark))
+      let t = tm_tree(st)
+      let rect = t.get(view::Role::Tab, label="Alpha active").rect
+      let x = rect.0 + rect.2 - 14.0
+      let y = rect.1 + rect.3 * 0.5
+      let expected = tm_wash_of(t, "Alpha active")
+      let start = tm_y(t, "Bravo successor")
+      t.move_to(x, y)
+      t.frame(ms=16.0)
+      t.tap_once(x, y)
+      t.frame(ms=16.0)
+      let observed = tm_wash_of(t, "Bravo successor")
+      let dy = start - tm_y(t, "Bravo successor")
+      debug_assert(called.v, "\{tone}: closeTab callback fired")
+      debug_assert(dy > 0.0, "\{tone}: successor moved up on frame 1, dy=\{dy}")
+      debug_assert(observed == expected, "\{tone}: pointer close frame 1 wash=\{observed} expected=\{expected} dy=\{dy}")
+      t.run_for(300.0)
+      debug_assert(tm_wash_of(t, "Bravo successor") == expected, "\{tone}: settled at selected card")
+      // Now switch to another live tab (Charlie) and back to Bravo: both must ease (not snap on frame 1).
+      t.move_to(0.0, 0.0)
+      t.run_for(120.0)
+      st.apply_snapshot(tm_snapshot([b, c], active=3, dark=dark))
+      t.frame(ms=8.0)
+      let charlie_f1 = tm_wash_of(t, "Charlie tail")
+      debug_assert(charlie_f1 != expected, "\{tone}: switching to live Charlie must ease, not snap: \{charlie_f1}")
+      t.run_for(200.0)
+      debug_assert(tm_wash_of(t, "Charlie tail") == expected, "\{tone}: Charlie settled selected")
+      st.apply_snapshot(tm_snapshot([b, c], active=2, dark=dark))
+      t.frame(ms=8.0)
+      let bravo_back_f1 = tm_wash_of(t, "Bravo successor")
+      debug_assert(bravo_back_f1 != expected, "\{tone}: switching back to live Bravo must ease, not snap: \{bravo_back_f1}")
+      t.run_for(200.0)
+      debug_assert(tm_wash_of(t, "Bravo successor") == expected, "\{tone}: Bravo settled selected again")
+      answer.v = fn() { () }
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: an opened tab grows in and the rows under it move down over 180ms, and closing it on its way goes back from where it is" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(32, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let (a, b) = (tm_tab(1, "Alpha row"), tm_tab(2, "Bravo stays"))
+    store.apply_snapshot(tm_snapshot([a, b]))
+    let t = tm_tree(store)
+    let from = tm_y(t, "Bravo stays")
+    let row = from - tm_y(t, "Alpha row")
+    let n = tm_tab(9, "New tab opening")
+    store.apply_snapshot(tm_snapshot([n, a, b], active=9))
+    t.frame(ms=1000.0 / 60.0)
+    let first = tm_y(t, "Bravo stays") - from
+    debug_assert(first > 0.0 && first < row, "first frame moved part of a row: \{first} of \{row}")
+    t.frame(ms=1000.0 / 60.0)
+    t.frame(ms=1000.0 / 60.0)
+    let third = tm_y(t, "Bravo stays") - from
+    debug_assert(third > first && third < row, "third frame further, still on its way: \{third}")
+    // (closed on its way: back from where it is, never jumping to where it would have ended)
+    store.apply_snapshot(tm_snapshot([a, b]))
+    t.frame(ms=1000.0 / 60.0)
+    let back = tm_y(t, "Bravo stays") - from
+    debug_assert(back >= 0.0 && back <= third + 0.5, "goes back from \{third}, at \{back}")
+    t.run_for(320.0)
+    debug_assert((tm_y(t, "Bravo stays") - from).abs() < 0.5, "back where it was")
+    debug_assert(t.drawn_of("New tab opening") is None, "the row closed on its way is let go")
+    t.dispose()
+  })
+}
+
+test "sidebar tab motion: five tabs opened 70ms apart, then closed 70ms apart, end where they would at once" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(33, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let a = tm_tab(1, "Alpha row")
+    store.apply_snapshot(tm_snapshot([a]))
+    let t = tm_tree(store)
+    let from = tm_y(t, "Alpha row")
+    let tabs : Array[TabItem] = [a]
+    for i in 0..<5 {
+      tabs.insert(0, tm_tab(10 + i, "Opened \{i}"))
+      store.apply_snapshot(tm_snapshot(tabs.copy(), active=10 + i))
+      tm_frames(t, 70.0)
+    }
+    tm_frames(t, 320.0)
+    let row = tm_y(t, "Opened 0") - tm_y(t, "Opened 1")
+    debug_assert((tm_y(t, "Alpha row") - from - 5.0 * row).abs() < 0.5, "five rows down: \{tm_y(t, "Alpha row") - from} for \{row}")
+    for _ in 0..<5 {
+      let _ = tabs.remove(0)
+      store.apply_snapshot(tm_snapshot(tabs.copy()))
+      tm_frames(t, 70.0)
+    }
+    tm_frames(t, 320.0)
+    debug_assert((tm_y(t, "Alpha row") - from).abs() < 0.5, "back where it was: \{tm_y(t, "Alpha row") - from}")
+    for i in 0..<5 {
+      debug_assert(t.drawn_of("Opened \{i}") is None, "Opened \{i} let go")
+    }
+    lg::assert_apple_ui(t, label="Zan sidebar tab motion")
+    t.dispose()
+  })
+}
+
+test "sidebar tab motion: a Space switched or many tabs at once are there at once" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(34, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let a = tm_tab(1, "Alpha row")
+    store.apply_snapshot(tm_snapshot([a]))
+    let t = tm_tree(store)
+    let from = tm_y(t, "Alpha row")
+    let many : Array[TabItem] = []
+    for i in 0..<5 {
+      many.push(tm_tab(20 + i, "Restored \{i}"))
+    }
+    many.push(a)
+    store.apply_snapshot(tm_snapshot(many))
+    t.frame(ms=1000.0 / 60.0)
+    let row = tm_y(t, "Restored 1") - tm_y(t, "Restored 0")
+    debug_assert((tm_y(t, "Alpha row") - from - 5.0 * row).abs() < 0.5, "five restored at once: \{tm_y(t, "Alpha row") - from}")
+    store.apply_snapshot(tm_snapshot([TabItem::{ ..tm_tab(40, "Home tab"), space_id: "home" }], active=40, space="home"))
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(t.drawn_of("Alpha row") is None, "a Space switched: the last Space's rows gone at once")
+    t.dispose()
+  })
+}
+
+fn tm_card_y_side(t : ui::Tester, color : Int64, right : Bool) -> Double {
+  let mut bottom = -1.0
+  for d in t.drawn() {
+    if d.ground == color && d.radius == shell_ui::SHELL_ROW_R && (d.h - 36.0).abs() < 1.0 && d.w > 200.0 && (d.x > 300.0) == right && d.y > bottom {
+      bottom = d.y
+    }
+  }
+  bottom
+}
+
+test "sidebar tab motion: two mounted sidebar lists sharing one store both animate in sync on close" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(981, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let (a, b, c) = (tm_tab(1, "Alpha"), tm_tab(2, "Bravo"), tm_tab(3, "Charlie"))
+    st.apply_snapshot(tm_snapshot([a, b, c]))
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.row(true)
+      for _ in 0..<2 {
+        let _ = root.box(fn(half : view::View) {
+          let _ = half.grow(1.0).basis(0.0)
+          build_sidebar_view(half, st)
+        })
+      }
+    }, w=600.0, h=520.0, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+    t.check_looks(false)
+    t.run_for(200.0)
+    let color = tm_wash_of(t, "Alpha")
+    let row = tm_y(t, "Bravo") - tm_y(t, "Alpha")
+    let (l, r) = (tm_card_y_side(t, color, false), tm_card_y_side(t, color, true))
+    st.apply_snapshot(tm_snapshot([b, c], active=2))
+    t.frame(ms=16.0)
+    let (ll, rr) = (tm_card_y_side(t, color, false), tm_card_y_side(t, color, true))
+    t.run_for(300.0)
+    let (lf, rf) = (tm_card_y_side(t, color, false), tm_card_y_side(t, color, true))
+    t.dispose()
+    debug_assert(
+      l >= 0.0 && r >= 0.0 && ll > l && rr > r && ll < l + row && rr < r + row && (lf - l).abs() < 0.5 && (rf - r).abs() < 0.5,
+      "color=\{color} row=\{row} before=\{l}/\{r} first=\{ll}/\{rr} end=\{lf}/\{rf}",
+    )
+  })
+}
+
+/// The words' alpha as last drawn (-1: not drawn).
+fn tm_alpha(t : ui::Tester, words : String) -> Double {
+  for d in t.drawn() {
+    if d.words == words {
+      return d.alpha
+    }
+  }
+  -1.0
+}
+
+fn tm_list(xs : Array[Double]) -> String {
+  let parts : Array[String] = []
+  for x in xs {
+    parts.push(((x * 100.0).round() / 100.0).to_string())
+  }
+  parts.join(" ")
+}
+
+fn tm_close_store(id : Int, n~ : Int = 8) -> (SidebarStore, Array[TabItem]) {
+  let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let tabs : Array[TabItem] = []
+  for i in 0..<n {
+    tabs.push(tm_tab(i + 1, "Tab number \{i + 1}"))
+  }
+  store.apply_snapshot(tm_snapshot(tabs.copy(), active=1))
+  (store, tabs)
+}
+
+fn tm_without(tabs : Array[TabItem], id : Int) -> Array[TabItem] {
+  let out : Array[TabItem] = []
+  for x in tabs {
+    if x.id != id {
+      out.push(x)
+    }
+  }
+  out
+}
+
+test "sidebar tab motion: the closed row is seen fading for 3 frames at 60 Hz, the rows under it four fifths of the way in 7, and settles within 184ms at 0Hz idle" {
+  with_zan_test_globals(fn() {
+    let (store, tabs) = tm_close_store(41)
+    let t = tm_tree(store)
+    let from = tm_y(t, "Tab number 5")
+    let row = from - tm_y(t, "Tab number 4")
+    store.apply_snapshot(tm_snapshot(tm_without(tabs, 4), active=1))
+    let seen : Array[Double] = []
+    for _ in 0..<3 {
+      t.frame(ms=1000.0 / 60.0)
+      seen.push(tm_alpha(t, "Tab number 4"))
+    }
+    for i in 0..<3 {
+      debug_assert(seen[i] > 0.0 && seen[i] < 1.0, "frame \{i + 1}: the closed row drawn fading: \{tm_list(seen)}")
+      if i > 0 {
+        debug_assert(seen[i] < seen[i - 1], "frame \{i + 1}: fainter than the frame before: \{tm_list(seen)}")
+      }
+    }
+    debug_assert(seen[2] > 0.1, "the closed row still seen on the 3rd frame: \{tm_list(seen)}")
+    // 8 more frames = 11 frames total (183.3ms >= TAB_CLOSE_MS = 170ms): fully settled and closed row released.
+    let mut prev_y = tm_y(t, "Tab number 5")
+    for i in 0..<8 {
+      t.frame(ms=1000.0 / 60.0)
+      let y = tm_y(t, "Tab number 5")
+      debug_assert(y <= prev_y + 0.01, "monotonic convergence: \{prev_y} -> \{y}")
+      prev_y = y
+      if i == 3 {
+        // Frame 7 (117ms): sibling is >= 80% of the way under a stationary pointer on X.
+        debug_assert(from - y >= 0.8 * row, "four fifths of the way within 7 frames: \{from - y} of \{row}")
+      }
+    }
+    debug_assert((from - prev_y - row).abs() < 0.5, "settled within 184ms: \{from - prev_y} vs \{row}")
+    debug_assert(t.drawn_of("Tab number 4") is None, "the closed row let go: \{tm_list(seen)}")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f0 = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f0, "zero frames requested during 2000ms idle after close: \{f0} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle after close settle")
+    t.dispose()
+  })
+}
+
+test "sidebar tab motion: a host answering late still shows the row going a frame late, the rows under it on their way 50ms late, and settles within 184ms" {
+  with_zan_test_globals(fn() {
+    for pair in [(1000.0 / 60.0, 9), (50.0, 7)] {
+      let (late, more) = pair
+      let (store, tabs) = tm_close_store(42)
+      let t = tm_tree(store)
+      let from = tm_y(t, "Tab number 5")
+      let row = from - tm_y(t, "Tab number 4")
+      store.apply_snapshot(tm_snapshot(tm_without(tabs, 4), active=1))
+      t.advance(late)
+      t.frame(ms=1000.0 / 60.0)
+      let alpha = tm_alpha(t, "Tab number 4")
+      let moved = (from - tm_y(t, "Tab number 5")) / row
+      if late < 20.0 {
+        debug_assert(alpha > 0.1, "a frame late, the closed row still seen on the first frame drawn: alpha \{alpha}")
+      }
+      debug_assert(moved > 0.0 && moved < 0.8, "\{late}ms late, the rows under it still on their way: \{moved} of a row")
+      // late + 16.7ms + more*16.7ms >= TAB_CLOSE_MS (170ms): fully settled.
+      let mut prev_y = tm_y(t, "Tab number 5")
+      for _ in 0..<more {
+        t.frame(ms=1000.0 / 60.0)
+        let y = tm_y(t, "Tab number 5")
+        debug_assert(y <= prev_y + 0.01, "\{late}ms late, never back: \{prev_y} -> \{y}")
+        prev_y = y
+      }
+      debug_assert((from - prev_y - row).abs() < 0.5, "\{late}ms late, ends a row up within 184ms")
+      debug_assert(t.drawn_of("Tab number 4") is None, "\{late}ms late, closed row let go")
+      t.run_as_host(50.0, skip_unasked=true)
+      let f0 = t.frames_on()
+      t.run_as_host(2000.0, skip_unasked=true)
+      debug_assert(t.frames_on() == f0, "zero frames requested during 2000ms idle after a \{late}ms-late close: \{f0} -> \{t.frames_on()}")
+      debug_assert(t.idle_said() is None, "0Hz idle after a \{late}ms-late close settle")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: tab open shows progressive CSS ease-out growth at 60Hz and 120Hz (no front-loaded jump)" {
+  with_zan_test_globals(fn() {
+    for pair in [(1000.0 / 60.0, 6), (1000.0 / 120.0, 12)] {
+      let (period, min_mid) = pair
+      let store = SidebarStore::new(63, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let (a, b) = (tm_tab(1, "Alpha row"), tm_tab(2, "Bravo stays"))
+      store.apply_snapshot(tm_snapshot([a, b], active=1))
+      let t = tm_tree(store)
+      t.set_frame_period(period)
+      t.frame(ms=period)
+      let from = tm_y(t, "Bravo stays")
+      let row = from - tm_y(t, "Alpha row")
+      let n = tm_tab(9, "Fresh tab")
+      store.apply_snapshot(tm_snapshot([n, a, b], active=9))
+      t.frame(ms=period)
+      let moved1 = (tm_y(t, "Bravo stays") - from) / row
+      debug_assert(moved1 > 0.05 && moved1 < 0.35, "open period=\{period}: Frame 1 moved=\{moved1} must stay early (<35%)")
+      let mut prev_y = tm_y(t, "Bravo stays")
+      let mut mid = 1
+      let steps = (260.0 / period).ceil().to_int()
+      for _ in 0..<steps {
+        t.frame(ms=period)
+        let y = tm_y(t, "Bravo stays")
+        debug_assert(y >= prev_y - 0.05, "open sibling monotonic: \{prev_y} -> \{y}")
+        let frac = (y - from) / row
+        if frac > 0.05 && frac < 0.95 { mid = mid + 1 }
+        prev_y = y
+      }
+      debug_assert(mid >= min_mid, "open period=\{period}: mid_frames=\{mid} < \{min_mid}")
+      debug_assert((prev_y - from - row).abs() < 0.5, "open period=\{period}: settled 1 row down")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: inserting a pinned tab at index 0 (empty, first pin, existing pin, multi-prepend, prepend+tail-delete) animates smoothly" {
+  with_zan_test_globals(fn() {
+    for mode in [0, 1, 2, 3, 4] {
+      let store = SidebarStore::new(64, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let p1 = TabItem::{ ..tm_tab(1, "Pin One"), pinned: true }
+      let t1 = tm_tab(2, "Today One")
+      let p0 = TabItem::{ ..tm_tab(99, "Pin Zero"), pinned: true }
+      let p2 = TabItem::{ ..tm_tab(100, "Pin Extra"), pinned: true }
+      let before = match mode { 0 => []; 1 => [t1]; _ => [p1, t1] }
+      let after = match mode { 0 => [p0]; 1 => [p0, t1]; 2 => [p0, p1, t1]; 3 => [p0, p2, p1, t1]; _ => [p0, p1] }
+      store.apply_snapshot(tm_snapshot(before, active=if mode == 0 { -1 } else if mode == 1 { 2 } else { 1 }))
+      let t = tm_tree(store)
+      let watch = match mode { 0 => "New Tab"; 1 => "Today One"; _ => "Pin One" }
+      let from = tm_y(t, watch)
+      let target = match mode { 0 => 62.0; 3 => 80.0; _ => 40.0 }
+      store.apply_snapshot(tm_snapshot(after, active=99))
+      let mut prev_dy = -1.0
+      let mut dy1 = 0.0
+      let mut a1 = 0.0
+      let mut a_end = 0.0
+      for i in 0..<13 {
+        t.frame(ms=1000.0 / 60.0)
+        let dy = tm_y(t, watch) - from
+        let a = tm_alpha(t, "Pin Zero")
+        if i == 0 {
+          dy1 = dy
+          a1 = a
+        } else {
+          debug_assert(dy >= prev_dy - 0.05, "mode=\{mode} frame \{i}: monotonic \{prev_dy} -> \{dy}")
+        }
+        prev_dy = dy
+        a_end = a
+      }
+      debug_assert(a1 < 0.5 && a_end >= 0.99, "mode=\{mode}: alpha a1=\{a1} a_end=\{a_end}")
+      debug_assert(dy1 > 2.0 && dy1 < target - 10.0 && (prev_dy - target).abs() <= 0.5, "mode=\{mode}: dy1=\{dy1} end=\{prev_dy} target=\{target}")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: real button-3 middle click closes normal and split tab rows (focused and web-focused), cancels on drag-off, blur, hide, and rename" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(65, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let p = TabItem::{ ..tm_tab(10, "Pin Edit"), pinned: true }
+    let a = tm_tab(1, "Plain Tab")
+    let sl = TabItem::{ ..tm_tab(2, "Split Left"), in_split: true, split_id: "sp1" }
+    let sr = TabItem::{ ..tm_tab(3, "Split Right"), in_split: true, split_id: "sp1" }
+    store.apply_snapshot(tm_snapshot([p, a, sl, sr], active=1))
+    let t = tm_tree(store)
+
+    // Middle-clicking inside inline Rename Pinned Tab TextField must not close the tab.
+    pin_rename_open(store, p)
+    t.run_for(200.0)
+    t.type_text("Draft")
+    let (fx, fy, fw, fh) = t.get(view::Role::TextField, label="Rename Pinned Tab").rect
+    calls.clear()
+    t.button_down(fx + fw * 0.5, fy + fh * 0.5, 3)
+    t.button_up(fx + fw * 0.5, fy + fh * 0.5, 3)
+    debug_assert(!calls.join(",").contains("closeTab"), "rename field middle-click must not close: " + calls.join(","))
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+
+    // Holding middle button while focused and blurring the app (synthetic ButtonUp) must not close normal or split rows.
+    let (ax, ay, aw, ah) = t.get(view::Role::Tab, label="Plain Tab").rect
+    t.move_to(ax + aw * 0.4, ay + ah * 0.5)
+    calls.clear()
+    t.button_down(ax + aw * 0.4, ay + ah * 0.5, 3)
+    t.app_state(true, false)
+    t.app_state(true, true)
+    debug_assert(calls.is_empty(), "normal row middle-down + blur must not close: " + calls.join(","))
+
+    let (rx, ry, rw, rh) = t.get(view::Role::Tab, label="Split Right").rect
+    t.move_to(rx + rw * 0.4, ry + rh * 0.5)
+    calls.clear()
+    t.button_down(rx + rw * 0.4, ry + rh * 0.5, 3)
+    t.app_state(true, false)
+    t.app_state(true, true)
+    debug_assert(calls.is_empty(), "split row middle-down + blur must not close: " + calls.join(","))
+
+    // Windows web-page-focused state (visible=true, focused=false): normal & split middle-click MUST close,
+    // while hiding/reshowing mid-press OR gaining temporary drag focus then blurring (with or without move) MUST cancel.
+    t.set_window_state(0, true, false)
+    t.draw()
+    calls.clear()
+    t.button_down(ax + aw * 0.4, ay + ah * 0.5, 3)
+    t.set_window_state(0, false, false)
+    t.set_window_state(0, true, false)
+    t.button_up(ax + aw * 0.4, ay + ah * 0.5, 3)
+    debug_assert(calls.is_empty(), "web-focused middle-down + hide/reshow must not close: " + calls.join(","))
+    // Web-focused press -> temporary drag focus (2pt move) -> blur before physical release: must cancel on normal & split.
+    calls.clear()
+    t.button_down(ax + aw * 0.4, ay + ah * 0.5, 3)
+    t.set_window_state(0, true, true)
+    t.move_to(ax + aw * 0.4 + 2.0, ay + ah * 0.5)
+    t.set_window_state(0, true, false)
+    debug_assert(calls.is_empty(), "web-focused normal temp-focus + blur must not close: " + calls.join(","))
+    calls.clear()
+    t.button_down(rx + rw * 0.4, ry + rh * 0.5, 3)
+    t.set_window_state(0, true, true)
+    t.move_to(rx + rw * 0.4 + 2.0, ry + rh * 0.5)
+    t.set_window_state(0, true, false)
+    debug_assert(calls.is_empty(), "web-focused split temp-focus + blur must not close: " + calls.join(","))
+    // Genuine web-focused normal & split middle-clicks close once.
+    calls.clear()
+    t.button_down(ax + aw * 0.4, ay + ah * 0.5, 3)
+    t.button_up(ax + aw * 0.4, ay + ah * 0.5, 3)
+    debug_assert(calls == ["closeTab:{\"id\":1}"], "web-focused normal middle-click closes tab 1: " + calls.join(","))
+    calls.clear()
+    t.button_down(rx + rw * 0.4, ry + rh * 0.5, 3)
+    t.button_up(rx + rw * 0.4, ry + rh * 0.5, 3)
+    debug_assert(calls == ["closeTab:{\"id\":3}"], "web-focused split right middle-click closes tab 3: " + calls.join(","))
+    t.set_window_state(0, true, true)
+    t.draw()
+
+    // Drag-off cancels middle-click without closing.
+    calls.clear()
+    t.button_down(ax + aw * 0.4, ay + ah * 0.5, 3)
+    t.move_to(ax + aw * 0.4, ay + ah + 100.0)
+    t.button_up(ax + aw * 0.4, ay + ah + 100.0, 3)
+    debug_assert(calls.is_empty(), "drag-off middle-click must not close: " + calls.join(","))
+
+    // Focused normal tab row real button-3 click closes tab 1.
+    calls.clear()
+    t.button_down(ax + aw * 0.4, ay + ah * 0.5, 3)
+    t.button_up(ax + aw * 0.4, ay + ah * 0.5, 3)
+    debug_assert(calls == ["closeTab:{\"id\":1}"], "normal row middle-click closes tab 1: " + calls.join(","))
+
+    // Focused split right half real button-3 click closes tab 3 (not tab 2).
+    calls.clear()
+    t.button_down(rx + rw * 0.4, ry + rh * 0.5, 3)
+    t.button_up(rx + rw * 0.4, ry + rh * 0.5, 3)
+    debug_assert(calls == ["closeTab:{\"id\":3}"], "split right middle-click closes tab 3: " + calls.join(","))
+
+    // Focused split left half real button-3 click closes tab 2 (not tab 3).
+    let (lx, ly, lw, lh) = t.get(view::Role::Tab, label="Split Left").rect
+    calls.clear()
+    t.button_down(lx + lw * 0.4, ly + lh * 0.5, 3)
+    t.button_up(lx + lw * 0.4, ly + lh * 0.5, 3)
+    debug_assert(calls == ["closeTab:{\"id\":2}"], "split left middle-click closes tab 2: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "sidebar tab motion: three tabs closed 80ms apart at 60 Hz carry the rows under them on, never stopping them dead" {
+  with_zan_test_globals(fn() {
+    let (store, tabs) = tm_close_store(43)
+    let t = tm_tree(store)
+    let from = tm_y(t, "Tab number 8")
+    let row = from - tm_y(t, "Tab number 7")
+    let mut now = tabs
+    let ys : Array[Double] = []
+    for id in [5, 6, 7] {
+      now = tm_without(now, id)
+      store.apply_snapshot(tm_snapshot(now.copy(), active=1))
+      for _ in 0..<5 {
+        t.frame(ms=1000.0 / 60.0)
+        ys.push(tm_y(t, "Tab number 8"))
+      }
+    }
+    tm_frames(t, 400.0)
+    // (each frame on the way moves on, the same way: never back, never held still till it is there)
+    let mut last = from
+    for y in ys {
+      debug_assert(y < last, "moves up every frame on its way: \{tm_list(ys)}")
+      last = y
+    }
+    debug_assert((from - tm_y(t, "Tab number 8") - 3.0 * row).abs() < 0.5, "ends three rows up: \{from - tm_y(t, "Tab number 8")}")
+    for id in [5, 6, 7] {
+      debug_assert(t.drawn_of("Tab number \{id}") is None, "Tab number \{id} let go")
+    }
+    t.dispose()
+  })
+}
+
+test "sidebar tab motion: with motion reduced a closed tab and an opened one are there at once" {
+  with_zan_test_globals(fn() {
+    // (few enough that the list never scrolls)
+    let (store, tabs) = tm_close_store(44, n=5)
+    let t = tm_tree(store)
+    t.set_reduce_motion(true)
+    t.run_for(50.0)
+    let from = tm_y(t, "Tab number 5")
+    let row = from - tm_y(t, "Tab number 4")
+    let now = tm_without(tabs, 4)
+    store.apply_snapshot(tm_snapshot(now.copy(), active=1))
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(t.drawn_of("Tab number 4") is None, "closed: gone on the first frame")
+    debug_assert((from - tm_y(t, "Tab number 5") - row).abs() < 0.5, "closed: the row under it a row up on the first frame")
+    now.insert(0, tm_tab(30, "Opened now"))
+    store.apply_snapshot(tm_snapshot(now.copy(), active=30))
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(tm_alpha(t, "Opened now") == 1.0, "opened: whole on the first frame: \{tm_alpha(t, "Opened now")}")
+    debug_assert((tm_y(t, "Tab number 5") - from).abs() < 0.5, "opened: the rows under it a row down on the first frame: \{tm_y(t, "Tab number 5")} vs \{from} (row \{row})")
+    t.set_reduce_motion(false)
+    t.dispose()
+  })
+}
+
+test "sidebar motion responsiveness: drag drop lands within 9 frames (150ms at 60Hz) with zero ease-in hesitation and 0Hz idle" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=1, host_back=false)
+    let t = sd_tree(st)
+    let dt60 = 1000.0 / 60.0
+    let a_y0 = t.get(view::Role::Tab, label="Alpha").rect.1
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ax, ay)
+    t.run_for(200.0)
+    // Release slightly below a_y0 so the landing card visibly travels up toward a_y0.
+    let drop_y = a_y0 + 30.0
+    t.hold_move(ax, drop_y)
+    t.frame(ms=dt60)
+    let find_land_ghost_y = fn() -> Double {
+      let mut best = -1.0
+      for d in t.drawn() {
+        if d.alpha > 0.5 && d.h >= 28.0 && d.h <= 38.0 && d.w >= 50.0 && d.w <= 260.0 && (d.ground & 0xFFL) > 0L &&
+          (d.radius - shell_ui::SHELL_ROW_R).abs() < 0.5 && d.y >= a_y0 - 4.0 && d.y < a_y0 + 35.0 {
+          best = d.y
+        }
+      }
+      best
+    }
+    let g0 = find_land_ghost_y()
+    debug_assert(g0 > a_y0 + 10.0, "ghost starts offset below target slot: \{g0} vs \{a_y0}")
+    t.release(ax, drop_y)
+    t.frame(ms=dt60)
+    debug_assert(shell_ui::shell_tab_landing(), "frame 1 after release must still be in landing flight")
+    let g1 = find_land_ghost_y()
+    debug_assert(g1 >= 0.0, "frame 1 landing ghost rect must be found (no -1.0 sentinel): \{g1}")
+    // Signed directed progress toward target a_y0 (no .abs()): must move toward target faster than linear average (12.3%) and not overshoot.
+    let dir_progress = (g1 - g0) / (a_y0 - g0)
+    debug_assert(
+      dir_progress > 0.25 && dir_progress < 1.0,
+      "frame 1 directed landing progress must be in (0.25, 1.0) with zero ease-in hesitation: g0=\{g0} g1=\{g1} target=\{a_y0} prog=\{dir_progress}",
+    )
+    // 8 more frames = 9 frames total (150ms at 60Hz >= MO_LAND_MS = 135ms): landing fully complete.
+    for _ in 0..<8 {
+      t.frame(ms=dt60)
+    }
+    debug_assert(!shell_ui::shell_tab_landing(), "drag landing must finish within <= 9 frames (150ms at 60Hz)")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f0 = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f0, "zero frames requested during 2000ms idle after drag drop: \{f0} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle after drag drop settle")
+    t.dispose()
+  })
+}
+
+test "shell motion responsiveness: pure-transform press (65ms) and release (120ms) settle with laid == 0 and 0Hz idle" {
+  with_zan_test_globals(fn() {
+    let pressed = signals::signal(false)
+    let btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.box(fn(b : view::View) {
+        let _ = b.width(Some(120.0)).height(Some(36.0))
+        shell_ui::shell_press(b, fn() { pressed.get() })
+        btn_ref.v = Some(b)
+      })
+    }, w=200.0, h=100.0, theme=lg::ui_theme)
+    t.run_for(100.0)
+    let tree = match ui::view_tree() {
+      Some(vt) => vt
+      None => {
+        debug_assert(false, "view_tree must be active")
+        return
+      }
+    }
+    let dt60 = 1000.0 / 60.0
+    // Stage 1: press-down (65ms strong ease-out). `laid == 0` applies specifically to this pure-transform scale motion.
+    let laid0 = tree.work().laid
+    pressed.set(true)
+    t.frame(ms=dt60)
+    let sc1 = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    let f1_pct = (1.0 - sc1) / shell_ui::MO_PRESS_SINK
+    debug_assert(f1_pct > 0.60, "press feedback frame 1 must sink > 60% on 65ms strong ease-out: \{f1_pct}")
+    // 3 more frames = 4 frames total (66.7ms >= MO_PRESS_MS = 65ms): fully sunk.
+    for _ in 0..<3 {
+      t.frame(ms=dt60)
+    }
+    let sc_down = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    debug_assert(((1.0 - sc_down) - shell_ui::MO_PRESS_SINK).abs() < 0.0005, "press settled within 65ms: scale=\{sc_down}")
+    debug_assert(tree.work().laid - laid0 == 0, "pure-transform press-down must cause laid == 0, got \{tree.work().laid - laid0}")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f_down = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f_down, "zero frames requested during 2000ms idle while pressed: \{f_down} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle while held down")
+
+    // Stage 2: release recovery (120ms strong ease-out). Pure-transform scale return must also keep laid == 0.
+    let laid1 = tree.work().laid
+    pressed.set(false)
+    t.frame(ms=dt60)
+    let sc_rel1 = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    let rel_f1_pct = (sc_rel1 - sc_down) / shell_ui::MO_PRESS_SINK
+    debug_assert(rel_f1_pct > 0.35 && rel_f1_pct < 1.0, "release frame 1 recovery must beat linear average on 120ms strong ease-out: \{rel_f1_pct}")
+    // 7 more frames = 8 frames total (133.3ms >= MO_RELEASE_MS = 120ms): fully restored to 1.0.
+    for _ in 0..<7 {
+      t.frame(ms=dt60)
+    }
+    let sc_up = match btn_ref.v { Some(n) => n.tree.scale_own(n.id()); None => 1.0 }
+    debug_assert((sc_up - 1.0).abs() < 0.0005, "release settled within 120ms: scale=\{sc_up}")
+    debug_assert(tree.work().laid - laid1 == 0, "pure-transform release must cause laid == 0, got \{tree.work().laid - laid1}")
+    t.run_as_host(50.0, skip_unasked=true)
+    let f_up = t.frames_on()
+    t.run_as_host(2000.0, skip_unasked=true)
+    debug_assert(t.frames_on() == f_up, "zero frames requested during 2000ms idle after release: \{f_up} -> \{t.frames_on()}")
+    debug_assert(t.idle_said() is None, "0Hz idle after release settle")
+    t.dispose()
+  })
+}
+
+fn tm_pin(id : Int, away~ : Bool = false, asleep~ : Bool = false) -> TabItem {
+  let page = if away { "child" } else { "" }
+  parse_snapshot_json("{\"tabs\":[{\"id\":\{id},\"rowKey\":81,\"spaceId\":\"work\",\"title\":\"Mail\",\"pinned\":true,\"pinnedUrl\":\"https://mail.test/\",\"url\":\"https://mail.test/\{page}\",\"discarded\":\{asleep}}]}").tabs[0]
+}
+
+fn tm_close_span(t : ui::Tester, y : Double) -> Double {
+  for d in t.drawn() {
+    if d.w == 24.0 && d.x > 220.0 && (d.y + 12.0 - y).abs() < 1.0 && (d.lines.length() == 1 || d.lines.length() == 2) {
+      let p = d.lines[0].points
+      return (p[1].1 - p[0].1).abs()
+    }
+  }
+  -1.0
+}
+
+test "Arc pinned row: active and background child use minus, home and discarded use cross" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(51, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let other = tm_tab(3, "Other")
+    let first = TabItem::{ ..tm_pin(1), row_key: 1 }
+    debug_assert(first.row_id() != TabItem::empty(-1).row_id(), "first handle is not an empty row")
+    store.apply_snapshot(tm_snapshot([tm_pin(1), other]))
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Tab, label="Mail").rect
+    let y = r.1 + r.3 * 0.5
+    t.move_to(r.0 + r.2 - 14.0, y)
+    debug_assert(tm_close_span(t, y) == 0.0, "active minus \{tm_close_span(t, y)}")
+    for pin in [tm_pin(1), tm_pin(1, away=true), tm_pin(1, away=true, asleep=true)] {
+      store.apply_snapshot(tm_snapshot([pin, other], active=3))
+      t.run_for(250.0)
+      let span = tm_close_span(t, y)
+      debug_assert(if pin.discarded || pin.url == pin.pinned_url { span > 10.0 } else { span == 0.0 }, "background glyph \{span}")
+    }
+    t.dispose()
+  })
+}
+
+test "Arc pinned row: replacement keeps hover and geometry through recoil and scissors, second tap archives current id" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(52, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let next = TabItem::{ ..tm_tab(2, "Next pin"), pinned: true }
+    let today = tm_tab(3, "Today row")
+    let before = tm_snapshot([tm_pin(1), next, today])
+    let after = tm_snapshot([tm_pin(9, asleep=true), next, today], active=3)
+    debug_assert(!snapshot_tabs_come_or_go(true, before, after), "replacement is neither open nor close")
+    store.apply_snapshot(before)
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Tab, label="Mail").rect
+    let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+    t.move_to(x, y)
+    let button = t.get(view::Role::Button, label="Close Mail").id
+    let start = t.drawn_of("Mail").unwrap_or((-1.0, -1.0))
+    let below = tm_y(t, "Next pin")
+    let foot = tm_y(t, "Today row")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":1}"), "minus RPC")
+    store.apply_snapshot(after)
+    let mut last = 20.0
+    let mut scissors = false
+    for i in 0..<15 {
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(t.get(view::Role::Button, label="Close Mail").id == button, "same button frame \{i}")
+      let at = t.drawn_of("Mail").unwrap_or((-1.0, -1.0))
+      debug_assert(tm_alpha(t, "Mail") == 1.0, "no fade on discard")
+      let dx = at.0 - start.0
+      debug_assert(at.1 == start.1 && tm_y(t, "Next pin") == below && tm_y(t, "Today row") == foot, "no vertical motion")
+      debug_assert(dx <= last + 0.1 && dx >= -0.1 && (i > 0 || dx > 8.0), "recoil frame \{i} dx \{dx}")
+      last = dx
+      let span = tm_close_span(t, y)
+      if span > 0.1 && span < 10.0 { scissors = true }
+    }
+    debug_assert(last < 0.5 && scissors && tm_close_span(t, y) > 10.0, "returns to cross")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":9}"), "cross uses replacement id")
+    t.dispose()
+  })
+}
+
+test "Arc pinned row: archive brings next pin and Today up together under stationary pointer" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(53, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let next = TabItem::{ ..tm_tab(2, "Next pin"), pinned: true }
+    let today = tm_tab(3, "Today row")
+    store.apply_snapshot(tm_snapshot([tm_pin(1), next, today], active=3))
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Tab, label="Mail").rect
+    let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+    t.move_to(x, y)
+    let below = tm_y(t, "Next pin")
+    let row = below - tm_y(t, "Mail")
+    let foot = tm_y(t, "Today row")
+    t.tap_once(x, y)
+    store.apply_snapshot(tm_snapshot([next, today], active=3))
+    let mut last = 0.0
+    for i in 0..<11 {
+      t.frame(ms=16.0)
+      let dy = below - tm_y(t, "Next pin")
+      debug_assert(dy >= last && dy <= row + 0.5 && (foot - tm_y(t, "Today row") - dy).abs() < 1.0, "together frame \{i}: \{dy}")
+      if i == 0 { debug_assert(dy > 0.0 && dy < row && t.drawn_of("Mail") is Some(_), "first frame") }
+      last = dy
+    }
+    debug_assert((last - row).abs() < 0.5, "settled after 176ms \{last} of \{row}")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":2}"), "stationary consecutive archive")
+    t.dispose()
+  })
+}
+
+test "Arc pinned row: background child survives discard and wake under a stationary pointer" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(54, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let today = tm_tab(3, "Today row")
+    store.apply_snapshot(tm_snapshot([tm_pin(1, away=true), today], active=3))
+    let t = tm_tree(store)
+    let r = t.get(view::Role::Tab, label="Mail").rect
+    let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+    t.move_to(x, y)
+    let button = t.get(view::Role::Button, label="Close Mail").id
+    let foot = tm_y(t, "Today row")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":1}"), "background close")
+    store.apply_snapshot(tm_snapshot([tm_pin(11, asleep=true), today], active=3))
+    t.run_for(250.0)
+    debug_assert(tm_close_span(t, y) > 10.0 && tm_y(t, "Today row") == foot, "asleep, no shift")
+    store.apply_snapshot(tm_snapshot([tm_pin(12), today], active=12))
+    t.run_for(250.0)
+    debug_assert(t.get(view::Role::Button, label="Close Mail").id == button && tm_close_span(t, y) == 0.0, "wake in place")
+    t.tap_once(x, y)
+    debug_assert(calls.contains("closeTab:{\"id\":12}"), "wake uses newest id")
+    t.dispose()
+  })
+}

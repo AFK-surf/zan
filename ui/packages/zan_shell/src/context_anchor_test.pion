@@ -1,0 +1,203 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+test "Folder and tab menus follow the target and restore focus on Escape" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = SidebarStore::new(507, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    let saved = "{\"id\":\"saved\",\"title\":\"Saved article\",\"url\":\"https://reading.example/\"}"
+    let snapshot = fn(url : String, items : String) { parse_snapshot_json("{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\",\"items\":[\{items}]}],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"\{url}\",\"spaceId\":\"w\"},{\"id\":2,\"title\":\"Open article\",\"folderId\":\"f\",\"spaceId\":\"w\",\"url\":\"https://open.example/\"}]}") }
+    st.apply_snapshot(snapshot("https://example.org", saved))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+    for target in ["Notes", "Reading"] {
+      let (x,y,_,h) = (match t.query(view::Role::Tab, label=target) { Some(n) => n; None => t.get(view::Role::Button, label=target) }).rect
+      t.right_click(x + 42.0,y + h/2.0)
+      t.run_for(500.0)
+      let (px,py,pw,_) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      debug_assert(px == x + 42.0 && py == y + h/2.0 && pw == 196.0, target + " at pointer: x=\{px} y=\{py} w=\{pw}")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=target)
+      debug_assert(t.contrast_faults().length() == 0, "context menu text contrast")
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert((match t.query(view::Role::Tab, label=target) { Some(n) => n; None => t.get(view::Role::Button, label=target) }).focused, "Escape returns focus to " + target)
+      guard ui::view_tree() is Some(tree) else { panic("missing menu tree") }
+      debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
+      t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+      t.run_for(500.0)
+      let _ = t.get(view::Role::Region, label="Sidebar Context Menu")
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert((match t.query(view::Role::Tab, label=target) { Some(n) => n; None => t.get(view::Role::Button, label=target) }).focused && tree.focused_now().1, "keyboard Escape restores visible focus to " + target)
+
+    }
+    // Delete Folder, on a folder that holds saved links: one press closes the menu and asks the window's dialog
+    // (delete_dialog.pion); the menu deletes nothing itself and never turns into a confirmation.
+    let (x,y,_,h) = t.get(view::Role::Button, label="Reading").rect
+    t.right_click(x + 42.0, y + h / 2.0)
+    t.run_for(500.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Delete Folder Reading")
+    t.run_for(200.0)
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")], "the dialog asked for, nothing deleted: " + calls.join(","))
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None && zan_delete_asked(st) == Some(ZanDeleteAsk::Folder("f")), "the menu closed, the ask waiting on the folder")
+    debug_assert(t.query(view::Role::Button, label="Cancel") is None && t.query(view::Role::Button, label="Delete Folder") is None, "no confirmation left in the sidebar")
+    let (fx,fy,_,fh) = t.get(view::Role::Button, label="Reading").rect
+    t.right_click(fx + 42.0, fy + fh / 2.0)
+    t.run_for(500.0)
+    for url in ["about:blank", "chrome://newtab/", "chrome://newtab", "", "https://example.org"] {
+      st.apply_snapshot(snapshot(url, saved))
+      t.run_for(200.0)
+      let available = t.query(view::Role::Button, label="Add Tab to Reading") is Some(_)
+      debug_assert(available == (url == "https://example.org"), "Add Active Tab tracks the active URL: " + url)
+    }
+    // The row that deletes the folder is a group of its own under a divider and in the danger ink, as the Space
+    // menu's Delete Space, in both appearances.
+    let gap_above = fn(row : String, above : String) -> Double {
+      let (_, ry, _, _) = t.get(view::Role::Button, label=row).rect
+      let (_, ay, _, ah) = t.get(view::Role::Button, label=above).rect
+      ry - (ay + ah)
+    }
+    // (a row's own words, by what they say: the sidebar under the menu draws its words in the same places)
+    let words_in = fn(words : String, dark : Bool) -> (Int, Int) {
+      let red = zan_menu_danger_ink(dark)
+      let mut reds = 0
+      let mut others = 0
+      for d in t.drawn() {
+        if d.words == words {
+          if d.ink == red { reds += 1 } else { others += 1 }
+        }
+      }
+      (reds, others)
+    }
+    // (the lines drawn between a row and the one above it inside the menu's card: the menu's divider, 1pt in its ink,
+    // inset as far on both sides and as far from both rows)
+    let rules_above = fn(row : String, above : String, dark : Bool) -> Int {
+      let (cx, _, cw, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      let (_, ry, _, _) = t.get(view::Role::Button, label=row).rect
+      let (_, ay, _, ah) = t.get(view::Role::Button, label=above).rect
+      let inset = CTX_CARD_PAD + CTX_ROW_PAD_X
+      let mut rules = 0
+      for d in t.drawn() {
+        if d.h == 1.0 && d.ground == zan_menu_divider(dark) && d.y >= ay + ah && d.y + d.h <= ry && d.x >= cx && d.x + d.w <= cx + cw {
+          rules += 1
+          debug_assert((d.x - cx - inset).abs() < 0.01 && (d.w - (cw - 2.0 * inset)).abs() < 0.01, "the divider above " + row + " inset alike on both sides: \{d.x} \{d.w} in \{cx} \{cw}")
+          debug_assert((d.y - ay - ah - CTX_DIVIDER_SPACE - CTX_ROW_GAP).abs() < 0.01 && (ry - d.y - d.h - CTX_DIVIDER_SPACE - CTX_ROW_GAP).abs() < 0.01, "the divider above " + row + " as far from both rows: \{d.y} between \{ay + ah} and \{ry}")
+        }
+      }
+      rules
+    }
+    let own_group = 2.0 * CTX_ROW_GAP + 2.0 * CTX_DIVIDER_SPACE + 1.0
+    let rows_gap = gap_above("Add Tab to Reading", "New Subfolder in Reading")
+    let delete_gap = gap_above("Delete Folder Reading", "Add Tab to Reading")
+    debug_assert((rows_gap - CTX_ROW_GAP).abs() < 0.01, "the rows above it a row gap apart: \{rows_gap}")
+    debug_assert((delete_gap - own_group).abs() < 0.01, "Delete Folder under a divider of its own: \{delete_gap} of \{own_group}")
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      t.draw()
+      let (reds, others) = words_in("Delete Folder", dark)
+      debug_assert(reds >= 1 && others == 0, "Delete Folder in the danger ink (dark \{dark}): \{reds}, \{others}")
+      let (reds, others) = words_in("New Subfolder", dark)
+      debug_assert(reds == 0 && others >= 1, "New Subfolder keeps the menu's ink (dark \{dark}): \{reds}, \{others}")
+      debug_assert(rules_above("Delete Folder Reading", "Add Tab to Reading", dark) == 1 && rules_above("Add Tab to Reading", "New Subfolder in Reading", dark) == 0, "one divider, above Delete Folder alone (dark \{dark})")
+      debug_assert(t.contrast_faults().length() == 0, "folder menu contrast (dark \{dark}): " + t.contrast_faults().join("; "))
+    }
+    lg::set_dark(Some(false))
+    // A folder with nothing saved in it, its open tab alone: the same row by the same name, and asked about the same
+    // way. Nothing goes unasked, whatever the folder holds, and no deletion is left to the host to refuse.
+    st.apply_snapshot(snapshot("https://example.org", ""))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Unpack Reading") is None && t.query(view::Role::Button, label="Remove Reading") is None, "one name for the row, whatever the folder holds")
+    let bare_gap = gap_above("Delete Folder Reading", "Add Tab to Reading")
+    debug_assert((bare_gap - own_group).abs() < 0.01, "Delete Folder under the same divider with nothing saved: \{bare_gap} of \{own_group}")
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      t.draw()
+      let (reds, others) = words_in("Delete Folder", dark)
+      debug_assert(reds >= 1 && others == 0, "Delete Folder in the danger ink with nothing saved (dark \{dark}): \{reds}, \{others}")
+      debug_assert(rules_above("Delete Folder Reading", "Add Tab to Reading", dark) == 1, "one divider above Delete Folder with nothing saved (dark \{dark})")
+      debug_assert(t.contrast_faults().length() == 0, "menu contrast with nothing saved (dark \{dark}): " + t.contrast_faults().join("; "))
+    }
+    lg::set_dark(Some(false))
+    zan_delete_ask_drop(st)
+    debug_assert(zan_delete_asked(st) is None, "nothing asked before the press")
+    calls.clear()
+    t.click(view::Role::Button, label="Delete Folder Reading")
+    t.run_for(200.0)
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay(ZAN_FOLDER_DELETE_INTENT, "all")], "a folder of open tabs alone is asked about too, nothing deleted: " + calls.join(","))
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None && zan_delete_asked(st) == Some(ZanDeleteAsk::Folder("f")), "the menu closed, the ask waiting on the folder")
+    t.dispose()
+  })
+}
+
+test "A caller mounts the tab menu at its own anchor and supplies the close destination" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let closes : Array[Bool] = []
+    let st = SidebarStore::new(512, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    st.apply_snapshot(parse_snapshot_json("{\"activeTabId\":2,\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\"},{\"id\":2,\"title\":\"Active\",\"url\":\"https://active.example\"}]}"))
+    let kind = signals::signal("tab")
+    let anchor_x = signals::signal(430.0)
+    let t = ui::Tester::tree(fn(root) {
+      build_context_menu_surface(root, st, fn() { kind.get() }, fn() { "1" },
+        fn() { (anchor_x.get(), 76.0) }, fn() { (840.0, 650.0) },
+        fn(restore) { closes.push(restore); kind.set("") })
+    }, w=1000.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+    let role = view::Role::Region
+    let label = "Sidebar Context Menu"
+    let (x,y,w,_) = t.get(role, label=label).rect
+    debug_assert(x == 430.0 && y == 76.0 && w == 196.0, "caller-provided window anchor")
+    anchor_x.set(830.0)
+    t.run_for(200.0)
+    debug_assert(t.get(role, label=label).rect.0 == 636.0, "clamp to the supplied 840 DIP area")
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(closes.length() == 1 && closes[0], "Escape requests focus restoration from the caller")
+    kind.set("tab")
+    t.run_for(200.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Mute Tab")
+    debug_assert(calls.join(",") == "setTabMuted:{\"id\":1,\"muted\":true}", "action uses caller target")
+    debug_assert(closes.length() == 2 && !closes[1], "running a command closes without requesting focus")
+    t.dispose()
+  })
+}
+
+test "Nested tab buttons regain visible keyboard focus after Escape" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(518, fn(_,_) { () }, fn(_,_,_,_) { () })
+    st.apply_snapshot(parse_snapshot_json("{\"activeTabId\":2,\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":1,\"title\":\"Music\",\"url\":\"https://music.example/\",\"audible\":true},{\"id\":2,\"title\":\"Active\",\"url\":\"https://active.example/\"}]}"))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+    let (x,y,w,h) = t.get(view::Role::Tab, label="Music").rect
+    t.move_to(x + w/2.0, y + h/2.0)
+    t.run_for(200.0)
+    guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+    for label in ["Mute Music", "Close Music"] {
+      for _ in 0..<50 {
+        if t.get(view::Role::Button, label=label).focused { break }
+        t.key(ui::key_tab)
+        t.draw()
+      }
+      debug_assert(t.get(view::Role::Button, label=label).focused, "Tab reaches " + label)
+      let opener = tree.focused_now().0
+      t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+      t.run_for(200.0)
+      debug_assert(st.context_menu_kind.untracked() == "tab" && st.context_menu_target_id.untracked() == "1", "opens the Music tab menu from " + label)
+      if label == "Close Music" { t.move_to(0.0, 0.0); t.run_for(200.0) }
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      let (focus, ring) = tree.focused_now()
+      debug_assert(focus == opener && ring, "Escape returns visible focus to " + label + ", ring=\{ring}")
+      if label == "Close Music" {
+        t.key(ui::key_tab)
+        t.run_for(200.0)
+        debug_assert(t.query(view::Role::Button, label=label) is None, "Close hides after focus leaves the unhovered row")
+      }
+    }
+    t.dispose()
+  })
+}

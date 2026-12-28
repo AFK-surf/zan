@@ -1,0 +1,872 @@
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// How far above its button a menu of the sidebar's foot ends (Arc and Zen hang theirs 6-8pt above the button).
+let CTX_FOOT_GAP : Double = 6.0
+
+/// Mount the menu in the caller's surface. The anchor is in DIP relative to
+/// the available area's origin. An empty kind hides the surface. Only Escape
+/// requests focus restoration; the caller owns the originating node or surface. `own_window`: the surface is the
+/// menu's own transparent window (the host's popup), nothing of the sidebar under the card. `held_by`: the card is
+/// laid out but not yet revealed (the host's popup may take the menu over before a frame of this one is seen): till
+/// then it is not read out, and takes no press and no keyboard focus.
+/// `field_close`: how the menu goes for a row that opens a field in the sidebar, where that is not as for any row.
+/// `subs`: the cards the rows of a menu open beside it (`menu_has_cards`).
+pub fn build_context_menu_surface(
+  root : view::View,
+  store : SidebarStore,
+  kind_by : () -> String,
+  target_id_by : () -> String,
+  anchor_by : () -> (Double, Double),
+  area_by : () -> (Double, Double),
+  dismiss : (Bool) -> Unit,
+  measured~ : Option[(Int) -> Unit] = None,
+  outside~ : Option[() -> Unit] = None,
+  keys_by~ : () -> Bool = fn() { false },
+  height_limit~ : Option[() -> Double] = None,
+  extra_rows~ : Option[(view::View, () -> Double, () -> String, () -> String) -> Unit] = None,
+  anchors_all~ : Bool = false,
+  pivot_by~ : Option[() -> (Double, Double)] = None,
+  own_window~ : Bool = false,
+  action_store~ : () -> SidebarStore = fn() { store },
+  popup_state~ : Option[() -> Option[PopupMenuState]] = None,
+  update_popup_bounds~ : Option[(PopupRect) -> Unit] = None,
+  held_by~ : () -> Bool = fn() { false },
+  field_close~ : Option[() -> Unit] = None,
+  subs~ : Option[MenuSubs] = None,
+) -> Unit {
+  let is_open = fn() -> Bool { kind_by() != "" }
+  // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
+  let held_kind = signals::ref_new("")
+  let held_target = signals::ref_new("")
+  let open_kind = kind_by
+  let kind_by = fn() -> String {
+    let k = open_kind()
+    if k != "" { held_kind.v = k }
+    held_kind.v
+  }
+  let open_target = target_id_by
+  let target_id_by = fn() -> String {
+    if open_kind() != "" { held_target.v = open_target() }
+    held_target.v
+  }
+  let _ = root.box(fn(ctx_host : view::View) -> Unit {
+    let _ = ctx_host
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .stacked(view::Live::Is(50))
+    .presses(view::Live::By(is_open))
+    // (each opening, or another menu, made anew in the layer: shell_menu_show)
+    shell_ui::shell_menu_show(ctx_host, is_open, key_by=fn() { kind_by() + "|" + target_id_by() }, fn(layer : view::View) -> Unit {
+      let _ = layer
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::By(fn() {
+        Some(area_by().0)
+      }))
+      .height(view::Live::By(fn() {
+        Some(area_by().1)
+      }))
+      .on_key(fn(k) {
+        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs" && kind_by() != "space" && kind_by() != "download") { return false }
+        context_menu_escape(store, kind_by(), dismiss)
+        true
+      })
+    }, fn(layer : view::View) -> Unit {
+      // Of this opening: once its card was let show it stays there to be read, pressed and typed into, also while the
+      // same menu, asked for again, waits for the host anew; one closed as it waits never shows.
+      let let_show = fn() -> Bool { is_open() && !held_by() }
+      let was_let = signals::signal(signals::untracked(let_show))
+      layer.reacts(let_show, fn(on) { if on { was_let.set(true) } }, at_start=true)
+      let unseen = fn() -> Bool { !was_let.get() && !let_show() }
+      sidebar_menu_unseen.provide_is(layer, unseen)
+      let _ = layer.hides(unseen)
+      let dismiss_label = if signals::untracked(kind_by) == "siteControls" { "Dismiss Site Controls" } else if signals::untracked(kind_by) == "drmCard" { "Dismiss System Playback" } else { "Dismiss Context Menu" }
+      let _ = layer.box(fn(scrim : view::View) -> Unit {
+        let _ = scrim
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        // In a transparent native popup window (`own_window=true`), keep the outside-click scrim
+        // fully transparent (`0L`): a 1/255 alpha tint (`0x00000001L`) darkens white web pages by
+        // Δ=-1 across the entire popup bounds, creating a visible rectangular box around the shadow.
+        .ground(view::Live::Is(if own_window { 0L } else { 0x00000001L }))
+        .says(view::Live::Is(Some(view::said(view::Role::Button, label=dismiss_label))))
+        .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        .on_press(fn() -> Unit { match outside { Some(f) => f(); None => dismiss(false) } })
+        // (a secondary press on it closes the menu and, in the sidebar, asks what lies under it for its own: a right
+        // click on another row, or the same one elsewhere, opens that menu at once; the host's popup has nothing under
+        // it of the sidebar's, it closes alone)
+        .on_menu(fn(m : view::Menu) -> Unit {
+          match outside {
+            Some(f) => f()
+            None => { dismiss(false); scrim.menu_behind(m) }
+          }
+        })
+      })
+
+      let anchored = fn() -> Bool {
+        let kind = kind_by()
+        // (the host's popup hangs every menu it shows on its anchor: an Essential's or a saved link's too)
+        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "space" || kind == "download"
+      }
+      // The menus of the sidebar's foot (Create New, More Spaces) hang from their button: the card ends `CTX_FOOT_GAP`
+      // above the button's top, which the anchor holds as its distance up from the window's foot, so the card follows
+      // the foot through a resize and is as tall as what it holds.
+      let hung = fn(kind : String) -> Bool { !anchors_all && (kind == "create" || kind == "spaces") }
+      let hung_bottom = fn() -> Double { area_by().1 + anchor_by().1 - CTX_FOOT_GAP }
+      let top_pad = fn() -> Double {
+        let h = area_by().1
+        let kind = kind_by()
+        // (a foot menu's box runs from the window's top margin down to its card's foot: the card lies at its end)
+        if hung(kind) { return 8.0 }
+        let est_h = if kind == "tab" || kind == "tabs" { 416.0 } else if kind == "app" { 388.0 } else { 128.0 }
+        let raw_y = anchor_by().1
+        // (the app menu hangs under its button and scrolls in a short window: moved up it would
+        // lie over the button, a second click on which must close it, not run its first row)
+        if kind == "app" {
+          return if raw_y < 8.0 { 8.0 } else { raw_y }
+        }
+        let max_top = if h - est_h - 8.0 > 8.0 { h - est_h - 8.0 } else { 8.0 }
+        if raw_y < 8.0 { 8.0 } else if raw_y > max_top { max_top } else { raw_y }
+      }
+      let shadow_pad = if own_window { POPUP_MENU_SHADOW_D } else { 8.0 }
+      let list_max_h = fn() -> Double {
+        let h = area_by().1
+        let pad_v = 2.0 * CTX_CARD_PAD
+        // Card uses symmetric CTX_CARD_PAD padding + shadow_pad room on top and bottom.
+        if height_limit is Some(limit) { return (limit() - 2.0 * shadow_pad - pad_v).max(0.0) }
+        // (a foot menu's list takes what lies between the window's top margin and its card's foot)
+        if hung(kind_by()) { return (hung_bottom() - 8.0 - pad_v).max(64.0) }
+        let avail = if anchored() { h - 2.0 * shadow_pad - pad_v } else { h - top_pad() - 8.0 - pad_v }
+        if avail > 64.0 { avail } else { 64.0 }
+      }
+      if signals::untracked(kind_by) == "app" {
+        build_app_menu_cards(layer, root, store, kind_by, anchor_by, area_by, top_pad, list_max_h, dismiss, keys_by, measured, pivot_by, popup_state, update_popup_bounds, action_store, held_by, unseen)
+        return
+      }
+      if signals::untracked(kind_by) == "siteControls" {
+        build_site_controls_popup_card(layer, root, store, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, height_limit, held_by, unseen)
+        return
+      }
+      if signals::untracked(kind_by) == "drmCard" {
+        build_drm_card_popup(layer, root, store, target_id_by, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, held_by, unseen)
+        return
+      }
+      let menu_w_by = fn() -> Double { (area_by().0 - 2.0 * shadow_pad).max(0.0).min(196.0) }
+      let hung_at = fn(menu_h : Double) -> (Double, Double) {
+        let (w, h) = area_by()
+        (anchor_by().0.min(w - menu_w_by() - shadow_pad).max(shadow_pad), anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad))
+      }
+      // (the layer is made anew for another target: its cards need not follow what the host tells of its popup for it)
+      let target = signals::untracked(target_id_by)
+      // Such a menu's rows open cards beside it (menu_cascade.pion): where the menu stands is the cascade's then,
+      // since the host's window that holds both grows round it.
+      let cascade = match subs {
+        Some(of) if menu_has_cards(signals::untracked(kind_by)) => {
+          let cas = menu_cascade(layer, popup_state)
+          let est = fn(key : String) -> Double { menu_rows_h((of.count)(key, target)) }
+          let kind = signals::untracked(kind_by)
+          let levels = signals::computed(fn(_prev) -> Int { menu_cards_levels(store, kind, fn() { target }) })
+          Some((cas, of, cas.places(layer, popup_state, update_popup_bounds, 196, 196, shadow_pad.to_int(), est, area_by, menu_w_by, fn() { hung_at(cas.main_h.get()) }, roomy=true, levels=fn() { levels.get() })))
+        }
+        _ => None
+      }
+      if cascade is Some((cas, _, _)) {
+        store.popup.escape_by(layer, fn() { cas.back() })
+        // (the host's popup asked for anew for the same menu: one with nothing open)
+        layer.reacts(fn() { match popup_state { Some(cur) => match cur() { Some(m) => m.generation, None => 0 }, None => 0 } }, fn(_) {
+          (cas.shut)(false) |> ignore
+          store.popup.escape_by(layer, fn() { cas.back() })
+        }, at_start=false)
+      }
+      let _ = layer.box(fn(pos : view::View) -> Unit {
+        sidebar_menu_cascade.provide_is(pos, match cascade { Some((cas, _, _)) => Some(cas), None => None })
+        let _ = pos
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .margin(view::Live::By(fn() {
+          if !anchored() { return (8.0, top_pad(), 8.0, 0.0) }
+          let (x, y) = match cascade {
+            Some((_, _, places)) => (places.main_at)()
+            None => hung_at(match pos.laid_size_told() { Some(size) => size.1, None => 0.0 })
+          }
+          (x, y, (area_by().0 - x - menu_w_by()).max(shadow_pad), 0.0)
+        }))
+        .points(view::Live::Is(false))
+        // (a press where the unseen card lies is one outside it: the scrim's)
+        .presses(fn() { !unseen() })
+        // (a foot menu's card lies at the end of a box that ends where the card must: no frame of it waits for the
+        // card's own height to be known)
+        .height(view::Live::By(fn() { if hung(kind_by()) { Some((hung_bottom() - 8.0).max(0.0)) } else { None } }))
+        .lies_along(view::Live::By(fn() { if hung(kind_by()) { view::Lies::End } else { view::Lies::Start } }))
+
+        // Compact system-style menu card: 4pt padding around 8pt-radius rows inside a 12pt card (12 - 4 = 8 concentric).
+        let _ = pos.box(fn(card : view::View) -> Unit {
+          let _ = card
+          .padding(view::Live::Is((CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD, CTX_CARD_PAD)))
+          .rigid()
+          .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+          .on_press(fn() -> Unit { () })
+          .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
+          if cascade is Some((cas, _, _)) { cas.main_card(card) }
+          // (in the host's popup, a window of its own: on Windows the system's acrylic, on macOS native Liquid Glass, elsewhere opaque; menu_card_surface.pion)
+          zan_menu_card_surface(card, fn() { lg::is_dark_in(card) }, own_window~, shadow_room=shadow_pad)
+          // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
+          zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
+          // It unfolds from what opened it: a foot button (the card's foot), the app menu's button (its top), the
+          // pointer or a row (where the card hangs on it), else the host's popup's own anchor (`pivot_by`).
+          let card_h = fn() -> Double { match card.laid_size_told() { Some(size) => size.1, None => 0.0 } }
+          let reveal = fn(words : view::View) { shell_ui::shell_menu_reveal(card, body=words, fn() -> (Double, Double) {
+            if cascade is Some((cas, _, places)) && popup_state is Some(cur) && cur() is Some(m) {
+              let (x, y) = (places.main_at)()
+              let (a, b) = (m.anchor, m.bounds)
+              return shell_ui::shell_menu_pivot(a.x.to_double() + a.w.to_double() / 2.0 - b.x.to_double(), a.y.to_double() + a.h.to_double() / 2.0 - b.y.to_double(),
+                x, y, (places.main_w)(), cas.main_h.get())
+            }
+            if pivot_by is Some(f) { return f() }
+            let (w, h) = area_by()
+            let kind = kind_by()
+            let (ax, ay) = anchor_by()
+            if hung(kind) { return shell_ui::shell_menu_pivot(ax, h, 8.0, 0.0, w - 16.0, h) }
+            if !anchored() {
+              let x = if kind == "app" || kind == "fitem" { ax } else { w / 2.0 }
+              return shell_ui::shell_menu_pivot(x, ay, 8.0, top_pad(), w - 16.0, card_h())
+            }
+            let (x, y) = hung_at(card_h())
+            shell_ui::shell_menu_pivot(ax, ay, x, y, menu_w_by(), card_h())
+          }, ready_by=fn() { card_h() > 0.0 && !held_by() }) }
+
+          if measured is Some(report) {
+            card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
+              let (kind, _, size) = state
+              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space" || kind == "download" || kind == "create") && size is Some((_, h)) && h > 0.0 {
+                report(h.ceil().to_int())
+              }
+            }, at_start=true)
+          }
+          let _ = card.box(fn(sc_wrap : view::View) -> Unit {
+            let _ = sc_wrap
+            .max_height(view::Live::By(fn() { Some(list_max_h()) }))
+            .clips(view::Live::Is(true))
+            .rigid()
+            reveal(sc_wrap)
+            let scroll = view::Scroll::new()
+            if cascade is Some((cas, _, _)) { cas.follows_scroll(sc_wrap, scroll) }
+            let _ = shell_ui::shell_scroll_box(sc_wrap, scroll=scroll, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
+              let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
+
+              build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by, action_store~, field_close~)
+              match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }
+            })
+          })
+        })
+      })
+      if cascade is Some((cas, of, places)) { cas.sub_menu(layer, store, places, list_max_h, shadow_pad, of, fn() { target }, own_window) }
+    })
+  })
+}
+
+/// The menus with rows that open a card beside them: a Space's, a tab's, a selection's.
+fn menu_has_cards(kind : String) -> Bool { kind == "space" || kind == "tab" || kind == "tabs" }
+
+fn context_menu_escape(store : SidebarStore, kind : String, dismiss : (Bool) -> Unit) -> Unit {
+  // (a card the menu's row opened beside it closes first)
+  if menu_has_cards(kind) && store.popup.app_menu_escape.v is Some((_, h)) && h() { return }
+  dismiss(true)
+}
+
+///| Returns `Some("")` when `t` is already shown in `sb`'s active Space, `Some(sid)` when it belongs to another
+///| known Space that can be switched to first, or `None` when it has no resolvable Space.
+fn zan_tab_target_space(sb : SidebarStore, t : TabItem) -> Option[String] {
+  if sb.visible_tab_ids.has(t.id) {
+    Some("")
+  } else if t.space_id != "" && sb.space_ids.untracked().contains(t.space_id) {
+    Some(t.space_id)
+  } else {
+    None
+  }
+}
+
+///| Returns `Some("")` when folder `fid` is already shown in `sb`'s active Space, `Some(sid)` when it belongs to
+///| another known Space that can be switched to first, or `None` when it has no resolvable Space.
+fn zan_folder_target_space(sb : SidebarStore, fid : String) -> Option[String] {
+  if fid == "" {
+    None
+  } else if has_str_id(sb.folder_ids.untracked(), fid) {
+    Some("")
+  } else {
+    match sb.folder_signals.get(fid) {
+      Some(sig) => {
+        let fl = sig.untracked()
+        if fl.id != "" && fl.space_id != "" && sb.space_ids.untracked().contains(fl.space_id) {
+          Some(fl.space_id)
+        } else {
+          None
+        }
+      }
+      None => None
+    }
+  }
+}
+
+fn build_tab_folder_menu_body(
+  body : view::View, root : view::View, store : SidebarStore,
+  kind_by : () -> String, target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
+  action_store~ : () -> SidebarStore = fn() { store },
+  field_close~ : Option[() -> Unit] = None,
+) -> Unit {
+  // (a row's field is its row's in the sidebar the menu was asked from, which has rows for the Space in use alone: the
+  // Library's columns ask this menu for another Space's folder or pin too, which has no field there to take the keys)
+  let close_to_row = fn(has_row : Bool) -> Unit {
+    match field_close {
+      Some(f) if has_row => f()
+      _ => close()
+    }
+  }
+  // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
+  body.show(fn() { kind_by() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
+    let arrows = sidebar_button_menu(tm)
+    let _ = tm.gap(view::Live::Is(CTX_ROW_GAP))
+    let get_tab = fn() -> Option[TabItem] { menu_tab(store, target_id_by()) }
+    let tab_fav_id = fn() -> String {
+      match get_tab() {
+        Some(t) if t.url != "" => {
+          for fid in store.favorite_ids.get() {
+            if store.favorite_signal(fid).get().url == t.url {
+              return fid
+            }
+          }
+          ""
+        }
+        _ => ""
+      }
+    }
+
+    // Group 1: New Tab, Move to Folder, Split View
+    sidebar_ctx_row(
+      tm,
+      fn() { "New Tab" },
+      fn() { shell_ui::ICON_PLUS },
+      fn() {
+        close()
+        (store.invoke)("createTab", "{}")
+      },
+    )
+    tm.show(
+      fn() { menu_tab_can_file(store, target_id_by) },
+      at_once=true,
+      fn(fw : view::View) -> Unit { sidebar_ctx_opener(fw, MOVE_SUB_FOLDER) },
+    )
+    sidebar_ctx_row(
+      tm,
+      fn() {
+        let in_split = match get_tab() {
+          Some(t) => t.in_split
+          None => false
+        }
+        if in_split { "Exit Split View" } else { "Add Split View" }
+      },
+      fn() { shell_ui::ICON_SPLIT },
+      fn() {
+        match parse_tab_id_str(signals::untracked(target_id_by)) {
+          Some(tid) => (store.invoke)("toggleSplit", json_obj_int("id", tid))
+          None => ()
+        }
+        close()
+      },
+    )
+
+    sidebar_ctx_divider(tm)
+
+    // Group 2: Reload, Mute/Unmute, Add/Remove Favorites
+    sidebar_ctx_row(
+      tm,
+      fn() { "Reload Tab" },
+      fn() { shell_ui::ICON_RELOAD },
+      fn() {
+        match parse_tab_id_str(signals::untracked(target_id_by)) {
+          Some(tid) => {
+            if store.active_tab_id.untracked() != tid {
+              (store.invoke)("activateTab", json_obj_int("id", tid))
+            }
+            (store.invoke)("executeCommand", json_obj_str("command", "reload"))
+          }
+          None => ()
+        }
+        close()
+      },
+    )
+    sidebar_ctx_row(
+      tm,
+      fn() {
+        match get_tab() {
+          Some(t) if t.muted => "Unmute Tab"
+          _ => "Mute Tab"
+        }
+      },
+      fn() {
+        match get_tab() {
+          Some(t) if t.muted => shell_ui::ICON_VOLUME
+          _ => shell_ui::ICON_VOLUME_MUTE
+        }
+      },
+      fn() {
+        match parse_tab_id_str(signals::untracked(target_id_by)) {
+          Some(tid) => {
+            let next_muted = match store.tab_by_id(tid) {
+              Some(t) => !t.muted
+              None => true
+            }
+            (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", next_muted))
+          }
+          None => ()
+        }
+        close()
+      },
+    )
+    tm.show(
+      fn() {
+        if store.is_off_the_record.get() {
+          return false
+        }
+        if tab_fav_id() != "" {
+          true
+        } else {
+          let ok_url = match get_tab() {
+            Some(t) => sidebar_url_is_copyable(t.url)
+            None => false
+          }
+          ok_url && store.favorite_ids.get().length() < 12
+        }
+      },
+      at_once=true,
+      fn(fav_w : view::View) -> Unit {
+        sidebar_ctx_row(
+          fav_w,
+          fn() { if tab_fav_id() != "" { "Remove from Favorites" } else { "Add to Favorites" } },
+          fn() { if tab_fav_id() != "" { shell_ui::ICON_STAR_FILLED } else { shell_ui::ICON_STAR } },
+          fn() {
+            let existing = signals::untracked(tab_fav_id)
+            if existing != "" {
+              (store.invoke)("removeFavorite", json_obj_str("id", existing))
+            } else {
+              match parse_tab_id_str(signals::untracked(target_id_by)) {
+                Some(tid) =>
+                  match store.tab_by_id(tid) {
+                    Some(t) if sidebar_url_is_copyable(t.url) =>
+                      (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id))
+                    _ => ()
+                  }
+                None => ()
+              }
+            }
+            close()
+          },
+          trailing_by=Some(fn() {
+            if tab_fav_id() != "" {
+              ""
+            } else {
+              store.favorite_ids.get().length().to_string() + "/12"
+            }
+          }),
+        )
+      },
+    )
+
+    sidebar_ctx_divider(tm)
+
+    // Group 3: Pin/Unpin, Reset Pinned Tab, Unload Tab, Duplicate, Copy URL
+    // (a private window pins nothing: Unpin only for a tab the host still has pinned there)
+    tm.show(fn() { !store.is_off_the_record.get() || (get_tab() is Some(t) && t.pinned) }, at_once=true, fn(pr : view::View) -> Unit {
+      sidebar_ctx_row(
+        pr,
+        fn() {
+          match get_tab() {
+            Some(t) if t.pinned => "Unpin Tab"
+            _ => "Pin Tab"
+          }
+        },
+        fn() { shell_ui::ICON_PIN },
+        fn() {
+          match parse_tab_id_str(signals::untracked(target_id_by)) {
+            Some(tid) => {
+              let next_pinned = match store.tab_by_id(tid) {
+                Some(t) => !t.pinned
+                None => true
+              }
+              (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", next_pinned))
+            }
+            None => ()
+          }
+          close()
+        },
+      )
+    })
+    let pin_row_closing = fn(shut : () -> Unit, shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+      tm.show(fn() { get_tab() is Some(t) && t.pinned && shown(t) }, at_once=true, fn(w : view::View) -> Unit {
+        sidebar_ctx_row(w, fn() { label }, fn() { icon }, fn() {
+          let tab = signals::untracked(get_tab)
+          shut()
+          if tab is Some(t) { run(t) }
+        })
+      })
+    }
+    let pin_row = fn(shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+      pin_row_closing(close, shown, label, icon, run)
+    }
+    let edits = fn(t : TabItem) -> Bool { store.snapshot.get().pin_edit_capable && t.essential_id == "" }
+    pin_row(fn(t) { tab_pin_home(t) != "" }, "Reset Pinned Tab", shell_ui::ICON_UNDO, fn(t) { (store.invoke)("resetPinnedTab", json_obj_int("id", t.id)) })
+    // (a pin stands for a page of the web alone)
+    pin_row(
+      fn(t) { edits(t) && tab_pin_home(t) != "" && (t.url.starts_with("https://") || t.url.starts_with("http://")) },
+      "Replace Pinned URL", shell_ui::ICON_LINK, fn(t) { (store.invoke)("replacePinnedUrl", json_obj_int("id", t.id)) },
+    )
+    // (a pin with no page yet has no record to name; its field is the row's: a split's half and the Icon Rail have none)
+    pin_row_closing(
+      fn() {
+        let sb = action_store()
+        close_to_row(signals::untracked(get_tab) is Some(t) && zan_tab_target_space(sb, t) is Some(_))
+      },
+      fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && !action_store().sidebar_rail_active.get() },
+      "Rename…", "pen", fn(t) {
+        let sb = action_store()
+        match zan_tab_target_space(sb, t) {
+          Some("") => pin_rename_open(sb, t)
+          Some(sid) => {
+            sb.library_open.set(false)
+            zan_space_menu_go(sb, sid, SpaceMenuAct::PinRename(t.id))
+          }
+          None => ()
+        }
+      },
+    )
+    pin_row(fn(t) { !t.discarded }, "Unload Tab", shell_ui::ICON_CLOCK, fn(t) { (store.invoke)("unloadTab", json_obj_int("id", t.id)) })
+    sidebar_ctx_row(
+      tm,
+      fn() { "Duplicate Tab" },
+      fn() { shell_ui::ICON_LAYERS },
+      fn() {
+        match parse_tab_id_str(signals::untracked(target_id_by)) {
+          Some(tid) => (store.invoke)("duplicateTab", json_obj_int("id", tid))
+          None => ()
+        }
+        close()
+      },
+    )
+    tm.show(
+      fn() {
+        match get_tab() {
+          Some(t) => sidebar_url_is_copyable(t.url)
+          None => false
+        }
+      },
+      at_once=true,
+      fn(cp_w : view::View) -> Unit {
+        sidebar_ctx_row(
+          cp_w,
+          fn() { "Copy URL" },
+          fn() { shell_ui::ICON_COPY },
+          fn() {
+            match parse_tab_id_str(signals::untracked(target_id_by)) {
+              Some(tid) =>
+                match store.tab_by_id(tid) {
+                  Some(t) if sidebar_url_is_copyable(t.url) =>
+                    (store.invoke)("copyText", json_obj_copy_url(t.url, "Copied current URL!"))
+                  _ => ()
+                }
+              None => ()
+            }
+            close()
+          },
+        )
+      },
+    )
+
+    sidebar_ctx_divider(tm)
+
+    // Group 4: Archive (hidden in OTR/Guest), Close, Reopen Closed Tab
+    tm.show(
+      fn() { !store.is_off_the_record.get() },
+      at_once=true,
+      fn(ar_w : view::View) -> Unit {
+        sidebar_ctx_row(
+          ar_w,
+          fn() { "Archive Tab" },
+          fn() { shell_ui::ICON_CLOCK },
+          fn() {
+            match parse_tab_id_str(signals::untracked(target_id_by)) {
+              Some(tid) => (store.invoke)("archiveTab", json_obj_int("id", tid))
+              None => ()
+            }
+            close()
+          },
+        )
+      },
+    )
+    sidebar_ctx_row(
+      tm,
+      fn() { "Close Tab" },
+      fn() { shell_ui::ICON_CLOSE },
+      fn() {
+        match parse_tab_id_str(signals::untracked(target_id_by)) {
+          Some(tid) => {
+            let is_pinned = match store.tab_by_id(tid) {
+              Some(t) => t.pinned
+              None => false
+            }
+            let payload = if is_pinned { json_obj_int_bool(tid, "force", true) } else { json_obj_int("id", tid) }
+            (store.invoke)("closeTab", payload)
+          }
+          None => ()
+        }
+        close()
+      },
+    )
+    sidebar_ctx_row(
+      tm,
+      fn() { "Reopen Closed Tab" },
+      fn() { shell_ui::ICON_UNDO },
+      fn() {
+        close()
+        (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
+      },
+    )
+    sidebar_enter_menu(tm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
+  })
+
+  body.show(fn() { kind_by() == "tabs" }, at_once=true, fn(bm : view::View) -> Unit {
+    build_batch_menu_body(bm, root, store, target_id_by, close, keys_by)
+  })
+
+  body.show(fn() { kind_by() == "folder" }, at_once=true, fn(fm : view::View) -> Unit {
+    let arrows = sidebar_button_menu(fm)
+    let name = fn() { store.folder_signal(target_id_by()).get().name }
+    let _ = fm.gap(view::Live::Is(CTX_ROW_GAP))
+    let can_add_active = fn() -> Bool {
+      let tid = store.active_tab_id.get()
+      tid > 0 && store.live_tab_ids.has(tid) && sidebar_url_is_copyable(store.tab_signal(tid).get().url)
+    }
+    fm.show(fn() { store.snapshot.get().folder_rename_capable && !action_store().sidebar_rail_active.get() }, at_once=true, fn(rn : view::View) -> Unit {
+      sidebar_ctx_row(rn, fn() { "Rename…" }, fn() { "pen" }, fn() {
+        let (fid, sb) = (signals::untracked(target_id_by), action_store())
+        let target = zan_folder_target_space(sb, fid)
+        close_to_row(target is Some(_))
+        match target {
+          Some("") => folder_rename_open(sb, fid)
+          Some(sid) => {
+            sb.library_open.set(false)
+            zan_space_menu_go(sb, sid, SpaceMenuAct::FolderRename(fid))
+          }
+          None => ()
+        }
+      }, a11y_by=Some(fn() { "Rename " + name() }))
+    })
+    sidebar_ctx_row(fm, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+      let (fid, sb) = (signals::untracked(target_id_by), action_store())
+      let target = zan_folder_target_space(sb, fid)
+      close_to_row(target is Some(_))
+      match target {
+        Some("") => zan_open_new_subfolder(sb, fid)
+        Some(sid) => {
+          sb.library_open.set(false)
+          zan_space_menu_go(sb, sid, SpaceMenuAct::FolderNewSubfolder(fid))
+        }
+        None => ()
+      }
+    }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
+    fm.show(can_add_active, at_once=true, fn(add : view::View) {
+      sidebar_ctx_row(add, fn() { "Add Active Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
+        let tid = store.active_tab_id.untracked()
+        let fid = signals::untracked(target_id_by)
+        if tid >= 0 && fid != "" {
+          let fsp = store.folder_signal(fid).untracked().space_id
+          let target_sp = if fsp != "" { fsp } else { zan_effective_space_id(store.snapshot.untracked()) }
+          zan_move_tab_to_folder(store, tid, fid, target_sp)
+        }
+        close()
+      }, a11y_by=Some(fn() { "Add Tab to " + name() }))
+    })
+    // (a live folder's: fetched again now, and said where the last fetch failed, which leaves the entries it had)
+    fm.show(fn() { store.folder_signal(target_id_by()).get().live != "" }, at_once=true, fn(lr : view::View) -> Unit {
+      let label = fn() -> String {
+        if store.folder_signal(target_id_by()).get().live == "failed" { "Couldn’t Refresh, Try Again" } else { "Refresh" }
+      }
+      sidebar_ctx_row(lr, label, fn() { shell_ui::ICON_RELOAD }, fn() {
+        let (fid, sb) = (signals::untracked(target_id_by), action_store())
+        close()
+        (sb.invoke)("refreshLiveFolder", json_obj_str("id", fid))
+      }, a11y_by=Some(fn() { label() + " " + name() }))
+    })
+    // (a group of its own in the danger ink, as the Space menu's Delete Space, and asked about again as that is, in
+    // the window's dialog, delete_dialog.pion, whatever the folder holds: the menu closes and deletes nothing itself)
+    sidebar_ctx_divider(fm)
+    sidebar_ctx_row(fm, fn() { "Delete Folder" }, fn() { "trash" }, fn() {
+      let fid = signals::untracked(target_id_by)
+      close()
+      zan_ask_delete_folder(store, fid)
+    }, a11y_by=Some(fn() { "Delete Folder " + name() }), danger=true)
+    sidebar_enter_menu(fm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
+  })
+
+}
+
+/// An Essential's menu (`favorite`) and a folder's saved link's (`fitem`), in the sidebar's own surface and in the
+/// host's popup alike: `kind_by` / `target_id_by` what it is open for, `close` how it goes, `action_store` the
+/// originating sidebar store that owns business RPCs and rejection notices.
+fn build_essential_menu_rows(
+  body : view::View, store : SidebarStore, kind_by : () -> String, target_id_by : () -> String, close : () -> Unit,
+  action_store~ : () -> SidebarStore = fn() { store },
+) -> Unit {
+  // 2. Essential Tile Context Menu
+  body.show(fn() { kind_by() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
+    let _ = fm.gap(view::Live::Is(CTX_ROW_GAP))
+    let get_fav = fn() -> FavoriteItem {
+      store.favorite_signal(target_id_by()).get()
+    }
+    fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && !f.discarded }, at_once=true, fn(uw : view::View) -> Unit {
+      sidebar_ctx_row(
+        uw,
+        fn() { "Unload Tab" },
+        fn() { shell_ui::ICON_CLOCK },
+        fn() {
+          let sb = action_store()
+          let fid = signals::untracked(target_id_by)
+          close()
+          if fid != "" {
+            (sb.invoke)("unloadFavorite", json_obj_str("id", fid))
+          }
+        },
+      )
+    })
+    fm.show(fn() { get_fav().tab_id >= 0 }, at_once=true, fn(rw : view::View) -> Unit {
+      sidebar_ctx_row(
+        rw,
+        fn() { "Reset Favorite" },
+        fn() { shell_ui::ICON_UNDO },
+        fn() {
+          let sb = action_store()
+          let fid = signals::untracked(target_id_by)
+          close()
+          if fid != "" {
+            (sb.invoke)("resetFavorite", json_obj_str("id", fid))
+          }
+        },
+      )
+    })
+    fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && (f.audible || f.muted) }, at_once=true, fn(mw : view::View) -> Unit {
+      sidebar_ctx_row(
+        mw,
+        fn() { if get_fav().muted { "Unmute" } else { "Mute" } },
+        fn() { if get_fav().muted { shell_ui::ICON_VOLUME } else { shell_ui::ICON_VOLUME_MUTE } },
+        fn() {
+          let sb = action_store()
+          let fid = signals::untracked(target_id_by)
+          close()
+          if fid != "" {
+            (sb.invoke)("toggleFavoriteMute", json_obj_str("id", fid))
+          }
+        },
+      )
+    })
+    sidebar_ctx_row(
+      fm,
+      fn() { "Split View" },
+      fn() { shell_ui::ICON_SPLIT },
+      fn() {
+        let sb = action_store()
+        let fid = signals::untracked(target_id_by)
+        close()
+        if fid != "" {
+          (sb.invoke)("splitFavorite", json_obj_str("id", fid))
+        }
+      },
+    )
+    fm.show(fn() { sidebar_url_is_copyable(get_fav().url) }, at_once=true, fn(cp_w : view::View) -> Unit {
+      sidebar_ctx_row(
+        cp_w,
+        fn() { "Copy URL" },
+        fn() { shell_ui::ICON_COPY },
+        fn() {
+          let sb = action_store()
+          let f = store.favorite_signal(signals::untracked(target_id_by)).untracked()
+          close()
+          if sidebar_url_is_copyable(f.url) {
+            (sb.invoke)("copyText", json_obj_copy_url(f.url, "Copied current URL!"))
+          }
+        },
+      )
+    })
+    sidebar_ctx_divider(fm)
+    sidebar_ctx_row(
+      fm,
+      fn() { "Remove from Favorites" },
+      fn() { shell_ui::ICON_STAR_FILLED },
+      fn() {
+        let sb = action_store()
+        let fid = signals::untracked(target_id_by)
+        close()
+        if fid != "" {
+          (sb.invoke)("removeFavorite", json_obj_str("id", fid))
+        }
+      },
+    )
+  })
+
+  // 3. Unloaded Saved Folder Bookmark Context Menu
+  body.show(fn() { kind_by() == "fitem" }, at_once=true, fn(im : view::View) -> Unit {
+    let _ = im.gap(view::Live::Is(CTX_ROW_GAP))
+    let get_url = fn() -> String {
+      match sidebar_find_fitem(store, target_id_by()) {
+        Some((_, u)) => u
+        None => ""
+      }
+    }
+    sidebar_ctx_row(
+      im,
+      fn() { "Open Tab" },
+      fn() { shell_ui::ICON_EXTERNAL },
+      fn() {
+        let sb = action_store()
+        let raw_id = signals::untracked(target_id_by)
+        let u = signals::untracked(get_url)
+        close()
+        let fid = match zan_parse_folder_item_id(raw_id) {
+          Some((f, _)) => f
+          None => ""
+        }
+        zan_invoke_open_folder_item(sb, fid, u, "")
+      },
+    )
+    im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {
+      sidebar_ctx_row(
+        cp_w,
+        fn() { "Copy URL" },
+        fn() { shell_ui::ICON_COPY },
+        fn() {
+          let sb = action_store()
+          let u = signals::untracked(get_url)
+          close()
+          if sidebar_url_is_copyable(u) {
+            (sb.invoke)("copyText", json_obj_copy_url(u, "Copied current URL!"))
+          }
+        },
+      )
+    })
+    // (an entry of a live folder: taken out of it until its feed no longer has it)
+    let entry_of = fn() -> Option[(String, String)] {
+      match zan_parse_folder_item_id(target_id_by()) {
+        Some((fid, cid)) if store.folder_signal(fid).get().live != "" => Some((fid, cid))
+        _ => None
+      }
+    }
+    im.show(fn() { entry_of() is Some(_) }, at_once=true, fn(rm_w : view::View) -> Unit {
+      sidebar_ctx_row(rm_w, fn() { "Remove from Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
+        let sb = action_store()
+        let entry = signals::untracked(entry_of)
+        close()
+        if entry is Some((fid, cid)) {
+          (sb.invoke)("dismissLiveItem", json_obj_str2("id", fid, "itemId", cid))
+        }
+      })
+    })
+  })
+}

@@ -1,0 +1,975 @@
+// Drag-to-split in the sidebar: a tab let go on the middle of a lone tab pairs them (`pairSplitTabs`), a Split View
+// half on its partner swaps the pair (`swapSplitPanes`), a half let go between rows or on a folder leaves its pair
+// for there (`unsplitTab`); row edges still reorder (`moveTab`).
+
+fn sd_tab(id : Int, title : String, split~ : String = "", pinned~ : Bool = false, folder~ : String = "") -> String {
+  let sp = if split != "" { ",\"inSplit\":true,\"splitId\":\"\{split}\"" } else { "" }
+  let fl = if folder != "" { ",\"folderId\":\"\{folder}\"" } else { "" }
+  "{\"id\":\{id},\"title\":\"\{title}\",\"url\":\"https://t\{id}.example\",\"spaceId\":\"sp-work\",\"pinned\":\{pinned}\{sp}\{fl}}"
+}
+
+///| A store over `tabs` whose host records its calls; `host_back`: the host answers each move with the snapshot it had
+///| (so every drag starts from the same list), else the change drawn ahead stays as it was drawn.
+fn sd_store(calls : Array[String], tabs : Array[String], dark~ : Bool = false, width~ : Int = 260, active~ : Int = 1,
+    folders~ : String = "[]", host_back~ : Bool = true, include_drag~ : Bool = false) -> SidebarStore {
+  let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let st = SidebarStore::new(4201, fn(m, p) {
+    if m != "setFrameColor" && m != "setAddressAnchor" && (include_drag || m != "tabDragUpdate") { calls.push("\{m}:\{p}") }
+    if host_back && (m == "pairSplitTabs" || m == "swapSplitPanes" || m == "unsplitTab" || m == "moveTab" || m == "moveTabToFolder" || m == "setTabPinned") {
+      if me.v is Some(s) && s.split_ahead_of.v is Some(base) { s.apply_snapshot(base) }
+    }
+  }, fn(_, _, _, _) { () })
+  me.v = Some(st)
+  st.apply_snapshot(split_test_snapshot(dark, active, width, tabs.join(","), folders_json=folders))
+  st
+}
+
+fn sd_tree(st : SidebarStore, w~ : Double = 260.0, corners~ : Bool = true) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=w, h=640.0, theme=lg::ui_theme, fanout_limit=64, corners_held=corners)
+  t.run_for(200.0)
+  t
+}
+
+///| How long a test lingers on a lone row's middle before a drop there pairs it (TAB_SPLIT_DWELL_MS, 160ms, and a
+///| frame's slack): the Split View preview arms only then.
+let SD_DWELL_MS : Double = 170.0
+
+///| A point `fx`, `fy` of the way across and down the button labelled `label`.
+fn sd_at(t : ui::Tester, label : String, fx : Double, fy : Double) -> (Double, Double) {
+  let (x, y, w, h) = (match t.query(view::Role::Tab, label~) { Some(n) => n; None => t.get(view::Role::Button, label~) }).rect
+  (x + w * fx, y + h * fy)
+}
+
+///| Drags `from` (pressed 40% across its middle) to `to` in 12 moves, lingering there SD_DWELL_MS (a row's middle
+///| pairs only after a linger) before letting go.
+fn sd_drag(t : ui::Tester, from : String, to : (Double, Double)) -> Unit {
+  let (sx, sy) = sd_at(t, from, 0.4, 0.5)
+  let (ex, ey) = to
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  for i in 1..=12 {
+    let f = i.to_double() / 12.0
+    t.hold_move(sx + (ex - sx) * f, sy + (ey - sy) * f)
+  }
+  t.run_for(SD_DWELL_MS)
+  t.release(ex, ey)
+  // (its copy landed and the list's rows settled)
+  t.run_for(450.0)
+}
+
+test "Split drag: a row's edges still reorder, its middle pairs on the side the pointer is on" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")])
+    let t = sd_tree(st)
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.5, 0.1))
+    debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":1}"], "top edge reorders: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.5, 0.95))
+    debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":2}"], "foot edge reorders: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.25, 0.5))
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"left\"}"], "middle left pairs left: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.8, 0.5))
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"right\"}"], "middle right pairs right: " + calls.join(","))
+    calls.clear()
+    // (carried on past the sidebar's edge and let go there: nothing is paired)
+    let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha", 0.25, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.draw()
+    t.hold_move(270.0, ey)
+    t.release(270.0, ey)
+    t.run_for(220.0)
+    debug_assert(calls.length() == 0, "let go outside pairs nothing: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: a half on its partner swaps the pair, elsewhere on its own row does nothing" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma")])
+    let t = sd_tree(st)
+    sd_drag(t, "Left", sd_at(t, "Right", 0.6, 0.5))
+    debug_assert(calls == ["swapSplitPanes:{\"id\":1}"], "left onto right swaps: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Right", sd_at(t, "Left", 0.4, 0.5))
+    debug_assert(calls == ["swapSplitPanes:{\"id\":2}"], "right onto left swaps: " + calls.join(","))
+    calls.clear()
+    let (lx, ly, _, lh) = t.get(view::Role::Tab, label="Left").rect
+    sd_drag(t, "Left", (lx + 6.0, ly + lh * 0.5 + 6.0))
+    debug_assert(calls.length() == 0, "let go on its own place does nothing: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: a half let go between rows, on Pinned or on a folder leaves its pair for there" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let folders = "[{\"id\":\"fld\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+    let st = sd_store(calls, [
+      sd_tab(5, "Pinned One", pinned=true),
+      sd_tab(6, "Inside", pinned=true, folder="fld"),
+      sd_tab(1, "Left", split="p"),
+      sd_tab(2, "Right", split="p"),
+      sd_tab(3, "Gamma"),
+      sd_tab(4, "Delta"),
+    ], folders~, active=3)
+    let t = sd_tree(st)
+    let (rsx, rsy) = sd_at(t, "Right", 0.4, 0.5)
+    let (rdx, rdy) = sd_at(t, "Delta", 0.5, 0.1)
+    t.move_to(rsx, rsy)
+    t.press_at(rsx, rsy)
+    t.hold_move(rdx, rdy)
+    t.run_for(250.0)
+    t.release(rdx, rdy)
+    t.run_for(450.0)
+    debug_assert(calls == ["unsplitTab:{\"id\":2,\"beforeId\":4,\"pinned\":false}"], "between Today rows: " + calls.join(","))
+    calls.clear()
+    // (the middle of a lone row takes no half: it drops between rows, by the row's halves)
+    sd_drag(t, "Left", sd_at(t, "Gamma", 0.5, 0.45))
+    debug_assert(calls == ["unsplitTab:{\"id\":1,\"beforeId\":3,\"pinned\":false}"], "a half never pairs again: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Right", sd_at(t, "Pinned One", 0.5, 0.1))
+    debug_assert(calls == ["unsplitTab:{\"id\":2,\"beforeId\":5,\"pinned\":true}"], "onto Pinned: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Left", sd_at(t, "Inside", 0.5, 0.5))
+    debug_assert(calls == ["unsplitTab:{\"id\":1,\"pinned\":true,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"], "onto a folder: " + calls.join(","))
+    calls.clear()
+    // A lone tab moves as before (setTabPinned fallback is reply-bound).
+    sd_drag(t, "Delta", sd_at(t, "Inside", 0.5, 0.5))
+    debug_assert(calls == ["moveTabToFolder:{\"id\":4,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"], "lone tab into a folder: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: a row already in a Split View only reorders, never pairs a third tab" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [
+      sd_tab(1, "A Left", split="a"),
+      sd_tab(2, "A Right", split="a"),
+      sd_tab(3, "B Left", split="b"),
+      sd_tab(4, "B Right", split="b"),
+      sd_tab(5, "Solo"),
+    ], active=5)
+    let t = sd_tree(st)
+    sd_drag(t, "Solo", sd_at(t, "B Left", 0.5, 0.4))
+    debug_assert(calls == ["moveTab:{\"id\":5,\"beforeId\":3}"], "lone tab on a pair's upper middle: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Solo", sd_at(t, "A Right", 0.5, 0.6))
+    debug_assert(calls == ["moveTab:{\"id\":5,\"beforeId\":3}"], "lone tab on a pair's lower middle: " + calls.join(","))
+    calls.clear()
+    // A half of one pair over the other pair's halves leaves its pair beside it (no third in a pair, no swap).
+    sd_drag(t, "A Left", sd_at(t, "B Right", 0.5, 0.4))
+    debug_assert(calls == ["unsplitTab:{\"id\":1,\"beforeId\":3,\"pinned\":false}"], "half over another pair: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: a host before drag-to-split answers unknown_method and no notice shows" {
+  with_zan_test_globals(fn() {
+    let next_req = signals::ref_new(900L)
+    let rids : Map[String, Int64] = Map::new()
+    let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+    let st = SidebarStore::new(4202, fn(m, _p) {
+      let rid = next_req.v
+      next_req.v = rid + 1L
+      if store_ref.v is Some(s) { s.track_invoke(rid, m) }
+      rids.set(m, rid)
+    }, fn(_, _, _, _) { () })
+    store_ref.v = Some(st)
+    st.apply_snapshot(split_test_snapshot(false, 1, 260, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")].join(",")))
+    handle_sidebar_intent(st, shell_ui::ShellIntent::PairSplitTabs("3", "4", "left"))
+    debug_assert(rids.get("pairSplitTabs") is Some(_), "two lone tabs are paired by pairSplitTabs")
+    st.handle_invoke_reply(rids.get("pairSplitTabs").unwrap_or(-1L), false, "\"unknown_method\"")
+    debug_assert(st.status_notice.untracked() == "", "pairSplitTabs unknown_method is silent")
+    handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("2", proto::TAB_DROP_TODAY, "3"))
+    debug_assert(rids.get("unsplitTab") is Some(_), "a half leaves its pair by unsplitTab")
+    st.handle_invoke_reply(rids.get("unsplitTab").unwrap_or(-1L), false, "\"unknown_method\"")
+    debug_assert(st.status_notice.untracked() == "", "unsplitTab unknown_method is silent")
+    handle_sidebar_intent(st, shell_ui::ShellIntent::SwapSplitTab("1"))
+    debug_assert(rids.get("swapSplitPanes") is Some(_), "swap goes to swapSplitPanes")
+    st.handle_invoke_reply(rids.get("swapSplitPanes").unwrap_or(-1L), true, "true")
+    // (any other failure still tells)
+    handle_sidebar_intent(st, shell_ui::ShellIntent::PairSplitTabs("3", "4", "right"))
+    st.handle_invoke_reply(rids.get("pairSplitTabs").unwrap_or(-1L), false, "\"no_tab\"")
+    debug_assert(st.status_notice.untracked() != "", "another pairSplitTabs failure shows its notice")
+  })
+}
+
+test "Split drag previews pass Apple UI, contrast, shadow clip and fanout in light and dark at 200pt and 260pt" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for width in [200, 260] {
+        lg::set_dark(Some(dark))
+        let calls : Array[String] = []
+        let st = sd_store(calls, [
+          sd_tab(1, "Left", split="p"),
+          sd_tab(2, "Right", split="p"),
+          sd_tab(3, "Gamma"),
+          sd_tab(4, "Delta"),
+        ], dark~, width~, active=3)
+        let t = sd_tree(st, w=width.to_double())
+        // (held over: the pair-left and pair-right previews, the swap preview, and a half leaving its pair)
+        let holds : Array[(String, String, Double, Double)] = [
+          ("pair-left", "Gamma", 0.25, 0.5),
+          ("pair-right", "Gamma", 0.8, 0.5),
+          ("swap", "Right", 0.6, 0.5),
+          ("unsplit", "Delta", 0.5, 0.1),
+        ]
+        for h in holds {
+          let (label, over, fx, fy) = h
+          let from = if label == "swap" || label == "unsplit" { "Left" } else { "Delta" }
+          let (sx, sy) = sd_at(t, from, 0.4, 0.5)
+          let (ex, ey) = sd_at(t, over, fx, fy)
+          t.move_to(sx, sy)
+          t.press_at(sx, sy)
+          t.hold_move(ex, ey)
+          t.run_for(SD_DWELL_MS + 200.0)
+          let tag = "split-drag-\{label}-\{if dark { "dark" } else { "light" }}-\{width}"
+          lg::assert_apple_ui(t, label=tag)
+          t.assert_shadow_clip(sigma=2.5, label=tag)
+          let cf = t.contrast_faults()
+          debug_assert(cf.length() == 0, tag + ": contrast_faults == 0, got: " + cf.join("; "))
+          t.hold_move(width.to_double() + 10.0, ey)
+          t.release(width.to_double() + 10.0, ey)
+          t.run_for(220.0)
+        }
+        debug_assert(calls.length() == 0, "every hold was called off: " + calls.join(","))
+        debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Split drag: the left half held leaves its row to its partner, so drops beside the row land by the partner" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(3, "Alpha"), sd_tab(4, "Beta"), sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p")], active=3)
+    let t = sd_tree(st)
+    // (Beta's lower edge: before the pair's row, which the partner now stands for)
+    sd_drag(t, "Left", sd_at(t, "Beta", 0.5, 0.92))
+    debug_assert(calls == ["unsplitTab:{\"id\":1,\"beforeId\":2,\"pinned\":false}"], "below Beta lands before Right: " + calls.join(","))
+    calls.clear()
+    // (2pt above its own row is still its own row, as for any row: nothing)
+    let (_, ly, _, _) = t.get(view::Role::Tab, label="Left").rect
+    let (lx, _) = sd_at(t, "Left", 0.4, 0.5)
+    sd_drag(t, "Left", (lx, ly - 4.0))
+    debug_assert(calls.length() == 0, "just above its own row does nothing: " + calls.join(","))
+    // (the empty Today room below the pair: the end of Today, after Right)
+    let (_, ry, _, rh) = t.get(view::Role::Tab, label="Right").rect
+    sd_drag(t, "Left", (lx, ry + rh + 40.0))
+    debug_assert(calls.length() == 1 && calls[0].starts_with("unsplitTab:{\"id\":1,\"toIndex\":3"), "below the pair lands at the end: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: a tab paired with a Favorite (its partner not drawn) never pairs again" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "With Favorite", split="fav")], active=1)
+    let t = sd_tree(st)
+    sd_drag(t, "With Favorite", sd_at(t, "Alpha", 0.25, 0.5))
+    debug_assert(calls.length() == 1 && calls[0].starts_with("moveTab:"), "drops between rows, never pairs: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Split drag: a half held while a long list scrolls keeps its drag and lets go where it is" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let tabs = [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p")]
+    for i in 10..<70 {
+      tabs.push(sd_tab(i, "Row \{i}"))
+    }
+    let st = sd_store(calls, tabs, active=10)
+    let t = sd_tree(st)
+    let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Row 12", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx, sy + 60.0)
+    t.draw()
+    for _ in 0..<6 {
+      t.wheel(sx, sy + 200.0, 400.0)
+      t.run_for(120.0)
+    }
+    debug_assert(shell_ui::shell_tab_drag_active(), "the drag outlives its row scrolled away")
+    for _ in 0..<6 {
+      t.wheel(sx, sy + 200.0, -400.0)
+      t.run_for(120.0)
+    }
+    // (rows are hit where they are drawn: Row 12 made way 40pt down for the drop before Row 11 the half was first
+    // carried to, so its top edge is 40pt under where it stood)
+    t.hold_move(ex, ey + 40.0)
+    t.draw()
+    t.release(ex, ey + 40.0)
+    t.run_for(220.0)
+    debug_assert(calls == ["unsplitTab:{\"id\":2,\"beforeId\":12,\"pinned\":false}"], "let go after scrolling: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: a half's copy carried to either side of a 200pt sidebar keeps its shadow inside" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let calls : Array[String] = []
+      let st = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
+        dark~, width=200, active=3)
+      let t = sd_tree(st, w=200.0)
+      for c in [("Left", 0.1), ("Right", 0.85), ("Left", 0.85), ("Right", 0.1)] {
+        let (from, fx) = c
+        let (sx, sy) = sd_at(t, from, 0.4, 0.5)
+        let (ex, ey) = sd_at(t, "Delta", fx, 0.1)
+        t.move_to(sx, sy)
+        t.press_at(sx, sy)
+        t.hold_move(ex, ey)
+        t.run_for(200.0)
+        t.assert_shadow_clip(sigma=2.5, label="split-drag-copy-\{from}-\{fx}")
+        lg::assert_apple_ui(t, label="split-drag-copy-\{from}-\{fx}")
+        t.hold_move(210.0, ey)
+        t.release(210.0, ey)
+        t.run_for(220.0)
+      }
+      debug_assert(calls.length() == 0, "every carry called off: " + calls.join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "Split drag: a half moved to no known place (an unknown container, a folder without id) asks the host nothing" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p")])
+    handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("1", "nowhere", ""))
+    handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("1", proto::TAB_DROP_FOLDER, ""))
+    debug_assert(calls.length() == 0, "no call: " + calls.join(","))
+  })
+}
+
+///| Presses `from`, carries it to `to` and lets go there, then draws one frame: the frame the let go is answered on,
+///| before any host snapshot could come.
+fn sd_drop_frame(t : ui::Tester, from : String, to : (Double, Double)) -> Unit {
+  let (sx, sy) = sd_at(t, from, 0.4, 0.5)
+  let (ex, ey) = to
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  t.hold_move((sx + ex) / 2.0, (sy + ey) / 2.0)
+  t.draw()
+  t.hold_move(ex, ey)
+  t.run_for(SD_DWELL_MS + 120.0)
+  t.release(ex, ey)
+  t.draw()
+}
+
+test "Split drag: the frame a drop lets go on already shows the pair made, swapped or split, never the rows before" {
+  with_zan_test_globals(fn() {
+    // Pair: Gamma onto Alpha's right half.
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], host_back=false)
+    let t = sd_tree(st)
+    sd_drop_frame(t, "Gamma", sd_at(t, "Alpha", 0.8, 0.5))
+    let (ax, ay, aw, _) = t.get(view::Role::Tab, label="Alpha").rect
+    let (gx, gy, _, _) = t.get(view::Role::Tab, label="Gamma").rect
+    // Mid-flight release preserves the ghost's live position (< 1pt jump) and tightens smoothly into the row;
+    // both halves are already in the paired split row (never 80pt apart as separate rows before).
+    debug_assert((ay - gy).abs() < 8.0 && gx >= ax + aw - 4.0, "drop frame: Alpha | Gamma side by side (\{ax},\{ay}) (\{gx},\{gy})")
+    debug_assert(calls.contains("pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"right\"}"), calls.join(","))
+    t.run_for(200.0)
+    for _ in 0..<12 {
+      t.draw()
+      let (_, ay2, _, _) = t.get(view::Role::Tab, label="Alpha").rect
+      let (_, gy2, _, _) = t.get(view::Role::Tab, label="Gamma").rect
+      debug_assert((ay2 - gy2).abs() < 1.0, "every frame after: still one row")
+    }
+    t.dispose()
+    // Swap: Left onto Right.
+    calls.clear()
+    let st2 = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma")], active=3, host_back=false)
+    let t2 = sd_tree(st2)
+    sd_drop_frame(t2, "Left", sd_at(t2, "Right", 0.6, 0.5))
+    let (lx, ly, _, _) = t2.get(view::Role::Tab, label="Left").rect
+    let (rx, ry, _, _) = t2.get(view::Role::Tab, label="Right").rect
+    debug_assert((ly - ry).abs() < 1.0 && rx < lx, "drop frame: Right | Left")
+    t2.dispose()
+    // Split: Right out to Delta's top edge.
+    calls.clear()
+    let st3 = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
+      active=3, host_back=false)
+    let t3 = sd_tree(st3)
+    let (_, ly0, lw0, lh0) = t3.get(view::Role::Tab, label="Left").rect
+    // (Delta's top edge where it is drawn: made way 40pt down for the drop before Gamma the half passes first)
+    let (dex, dey) = sd_at(t3, "Delta", 0.5, 0.1)
+    sd_drop_frame(t3, "Right", (dex, dey + 40.0))
+    let (_, ly3, lw3, lh3) = t3.get(view::Role::Tab, label="Left").rect
+    let (_, ry3, _, _) = t3.get(view::Role::Tab, label="Right").rect
+    let (_, gy3, _, _) = t3.get(view::Role::Tab, label="Gamma").rect
+    let (_, dy3, _, _) = t3.get(view::Role::Tab, label="Delta").rect
+    debug_assert((ly3 + lh3 / 2.0 - ly0 - lh0 / 2.0).abs() < 1.0 && lw3 > lw0 + 40.0, "drop frame: Left alone on its row: y \{ly0}->\{ly3} w \{lw0}->\{lw3}")
+    debug_assert(gy3 < ry3 && ry3 < dy3, "drop frame: Right between Gamma and Delta")
+    debug_assert(calls.contains("unsplitTab:{\"id\":2,\"beforeId\":4,\"pinned\":false}"), calls.join(","))
+    t3.dispose()
+  })
+}
+
+test "Split drag: a change drawn ahead goes back to the host's snapshot when refused, and stays once the host tells its own" {
+  with_zan_test_globals(fn() {
+    let next_req = signals::ref_new(700L)
+    let rids : Map[String, Int64] = Map::new()
+    let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+    let st = SidebarStore::new(4203, fn(m, _p) {
+      let rid = next_req.v
+      next_req.v = rid + 1L
+      if store_ref.v is Some(s) { s.track_invoke(rid, m) }
+      rids.set(m, rid)
+    }, fn(_, _, _, _) { () })
+    store_ref.v = Some(st)
+    let tabs = [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")].join(",")
+    let host = split_test_snapshot(false, 3, 260, tabs)
+    st.apply_snapshot(host)
+    let order = fn() -> String {
+      let out : Array[String] = []
+      for t in st.snapshot.untracked().tabs {
+        out.push("\{t.id}\{if t.split_id != "" { "*" } else { "" }}")
+      }
+      out.join(",")
+    }
+    debug_assert(order() == "1*,2*,3,4", order())
+    // (each refused: by a host before drag-to-split, then by another error)
+    for refusal in ["\"unknown_method\"", "\"no_tab\""] {
+      handle_sidebar_intent(st, shell_ui::ShellIntent::PairSplitTabs("4", "3", "left"))
+      debug_assert(order() == "1*,2*,4*,3*", "pair drawn ahead: " + order())
+      st.handle_invoke_reply(rids.get("pairSplitTabs").unwrap_or(-1L), false, refusal)
+      debug_assert(order() == "1*,2*,3,4", "pair refused \{refusal}: " + order())
+      handle_sidebar_intent(st, shell_ui::ShellIntent::SwapSplitTab("1"))
+      debug_assert(order() == "2*,1*,3,4", "swap drawn ahead: " + order())
+      st.handle_invoke_reply(rids.get("swapSplitPanes").unwrap_or(-1L), false, refusal)
+      debug_assert(order() == "1*,2*,3,4", "swap refused \{refusal}: " + order())
+      handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("2", proto::TAB_DROP_TODAY, "4"))
+      debug_assert(order() == "1,3,2,4", "split drawn ahead: " + order())
+      st.handle_invoke_reply(rids.get("unsplitTab").unwrap_or(-1L), false, refusal)
+      debug_assert(order() == "1*,2*,3,4", "split refused \{refusal}: " + order())
+    }
+    debug_assert(st.status_notice.untracked() != "", "the other error still tells")
+    // (the host's own snapshot once it comes is the truth: a later refusal of that call puts nothing back)
+    handle_sidebar_intent(st, shell_ui::ShellIntent::SwapSplitTab("1"))
+    let swapped = [sd_tab(2, "Right", split="p"), sd_tab(1, "Left", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")].join(",")
+    st.apply_snapshot(split_test_snapshot(false, 3, 260, swapped))
+    st.handle_invoke_reply(rids.get("swapSplitPanes").unwrap_or(-1L), false, "\"no_tab\"")
+    debug_assert(order() == "2*,1*,3,4", "host's snapshot stays: " + order())
+  })
+}
+
+test "Split drag: only the call a change was drawn ahead of answers for it; a yes keeps it, a pair already made is not asked" {
+  with_zan_test_globals(fn() {
+    let next_req = signals::ref_new(800L)
+    let rids : Map[String, Int64] = Map::new()
+    let calls : Array[String] = []
+    let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+    let st = SidebarStore::new(4204, fn(m, p) {
+      let rid = next_req.v
+      next_req.v = rid + 1L
+      if store_ref.v is Some(s) { s.track_invoke(rid, m) }
+      rids.set(m, rid)
+      calls.push("\{m}:\{p}")
+    }, fn(_, _, _, _) { () })
+    store_ref.v = Some(st)
+    let folders = "[{\"id\":\"fld\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}]"
+    let tabs = [
+      sd_tab(5, "Pinned One", pinned=true),
+      sd_tab(6, "Inside", pinned=true, folder="fld"),
+      sd_tab(1, "Left", split="p"),
+      sd_tab(2, "Right", split="p"),
+      sd_tab(3, "Gamma"),
+      sd_tab(4, "Delta"),
+    ].join(",")
+    st.apply_snapshot(split_test_snapshot(false, 3, 260, tabs, folders_json=folders))
+    let order = fn() -> String {
+      let out : Array[String] = []
+      for t in st.snapshot.untracked().tabs {
+        out.push("\{t.id}\{if t.split_id != "" { "*" } else { "" }}\{if t.pinned { "p" } else { "" }}\{if t.folder_id != "" { "f" } else { "" }}")
+      }
+      out.join(",")
+    }
+    // A yes with no snapshot (the host had nothing to tell): the change drawn ahead stands, and nothing is kept to put back.
+    handle_sidebar_intent(st, shell_ui::ShellIntent::PairSplitTabs("4", "3", "left"))
+    debug_assert(order() == "5p,6pf,1*,2*,4*,3*", order())
+    st.handle_invoke_reply(rids.get("pairSplitTabs").unwrap_or(-1L), true, "true")
+    debug_assert(st.split_ahead_of.v is None, "a yes keeps nothing to put back")
+    // Another call failing (the command bar's swap of the pair shown) never puts back a change it was not.
+    handle_sidebar_intent(st, shell_ui::ShellIntent::SwapSplitTab("1"))
+    debug_assert(order() == "5p,6pf,2*,1*,4*,3*", order())
+    (st.invoke)("swapSplitPanes", "{}")
+    st.handle_invoke_reply(rids.get("swapSplitPanes").unwrap_or(-1L), false, "\"no_split\"")
+    debug_assert(order() == "5p,6pf,2*,1*,4*,3*", "an unrelated refusal changes nothing: " + order())
+    // A tab already in a Split View is never paired: nothing asked, nothing drawn.
+    calls.clear()
+    handle_sidebar_intent(st, shell_ui::ShellIntent::PairSplitTabs("2", "4", "right"))
+    debug_assert(calls.length() == 0 && order() == "5p,6pf,2*,1*,4*,3*", calls.join(","))
+    // Into a folder an unpinned half is pinned and lands at the end of the pinned partition.
+    st.apply_snapshot(split_test_snapshot(false, 3, 260, tabs, folders_json=folders))
+    handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("2", proto::TAB_DROP_FOLDER + "fld", ""))
+    debug_assert(order() == "5p,6pf,2pf,1,3,4", "into a folder at pinned end: " + order())
+    debug_assert(calls.contains("unsplitTab:{\"id\":2,\"pinned\":true,\"folderId\":\"fld\",\"spaceId\":\"sp-work\"}"), calls.join(","))
+  })
+}
+
+test "Split drag: a tab let go between rows lands on its place while the rows it moves ease to theirs, and settles with nothing left over" {
+  with_zan_test_globals(fn() {
+    for reduced in [false, true] {
+      ui::set_reduced_motion(Some(reduced))
+      let calls : Array[String] = []
+      let st = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
+        active=3, host_back=false)
+      let t = sd_tree(st)
+      let (_, gy0, _, _) = t.get(view::Role::Tab, label="Gamma").rect
+      let (_, dy0, _, _) = t.get(view::Role::Tab, label="Delta").rect
+      // Right out of its pair to Delta's top edge: Right goes between Gamma and Delta; Delta eases down one row
+      // during drag and finishes monotonically through release with zero jump.
+      let (sx, sy) = sd_at(t, "Right", 0.4, 0.5)
+      let (ex, ey) = sd_at(t, "Delta", 0.5, 0.1)
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      t.hold_move(ex, ey)
+      t.run_for(16.0)
+      t.release(ex, ey)
+      t.run_for(1000.0 / 60.0)
+      debug_assert(shell_ui::shell_tab_landing() == !reduced, "landing only with motion (reduced=\{reduced})")
+      // (each frame: Delta only ever goes down, never past its new place: no spring back, no overshoot)
+      let ys : Array[Double] = []
+      for _ in 0..<24 {
+        t.run_for(1000.0 / 60.0)
+        ys.push(t.get(view::Role::Tab, label="Delta").rect.1)
+      }
+      let dy1 = ys[ys.length() - 1]
+      debug_assert((dy1 - dy0 - 40.0).abs() < 1.0, "Delta ends one row down: \{dy0} -> \{dy1}")
+      for i in 1..<ys.length() {
+        debug_assert(ys[i] >= ys[i - 1] - 0.01 && ys[i] <= dy1 + 0.01, "Delta eases down monotonically: ")
+      }
+      if !reduced {
+        debug_assert(ys[0] < dy1 - 1.0, "Delta is eased, not moved at once: \{ys[0]} vs \{dy1}")
+      }
+      debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(), "landed: nothing left over")
+      let (_, gy1, _, _) = t.get(view::Role::Tab, label="Gamma").rect
+      let (_, ry1, _, _) = t.get(view::Role::Tab, label="Right").rect
+      debug_assert(gy1 > gy0 - 50.0 && gy1 < ry1 && ry1 < dy1, "Gamma, Right, Delta in order: \{gy1} \{ry1} \{dy1}")
+      debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+      t.dispose()
+    }
+    ui::set_reduced_motion(None)
+  })
+}
+
+test "Split drag: a tab pressed again while its copy still lands on it is grabbed again" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], host_back=false)
+    let t = sd_tree(st)
+    let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.run_for(120.0)
+    t.release(ex, ey)
+    t.run_for(50.0)
+    debug_assert(shell_ui::shell_tab_landing(), "still landing")
+    let (gx, gy) = sd_at(t, "Gamma", 0.4, 0.5)
+    t.move_to(gx, gy)
+    t.press_at(gx, gy)
+    debug_assert(!shell_ui::shell_tab_landing(), "a press lands it at once")
+    t.hold_move(gx, gy + 60.0)
+    t.run_for(50.0)
+    debug_assert(shell_ui::shell_tab_drag_active(), "and grabs it again")
+    t.release(gx, gy + 60.0)
+    t.run_for(400.0)
+    t.dispose()
+  })
+}
+
+test "Split drag R6: a tab paired with one below it: the card rises from where that tab stood as it is previewed, never jumps" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")], active=4, host_back=false)
+    let t = sd_tree(st)
+    let (_, gy0, _, gh) = t.get(view::Role::Tab, label="Gamma").rect
+    let (sx, sy) = sd_at(t, "Alpha", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Gamma", 0.8, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.set_frame_period(1000.0 / 60.0)
+    t.run_for(SD_DWELL_MS - 10.0)
+    // (the preview closes Alpha's place: Gamma rises a row while it is still held, then letting go moves it no more)
+    let mids : Array[Double] = []
+    for _ in 0..<20 {
+      t.run_for(1000.0 / 60.0)
+      let (_, y, _, h) = t.get(view::Role::Tab, label="Gamma").rect
+      mids.push(y + h / 2.0)
+    }
+    t.release(ex, ey)
+    for _ in 0..<20 {
+      t.run_for(1000.0 / 60.0)
+      let (_, y, _, h) = t.get(view::Role::Tab, label="Gamma").rect
+      mids.push(y + h / 2.0)
+    }
+    let first = mids[0]
+    let last = mids[mids.length() - 1]
+    debug_assert((last - (gy0 + gh / 2.0) + 40.0).abs() < 1.0, "the pair ends a row up: \{gy0 + gh / 2.0} -> \{last}")
+    debug_assert(first > last + 10.0, "and rises there, not at once: \{first} -> \{last}")
+    for i in 1..<mids.length() {
+      debug_assert(mids[i] <= mids[i - 1] + 0.01 && mids[i] >= last - 0.01, "rising only, never past its place")
+    }
+    for i in 20..<mids.length() {
+      debug_assert((mids[i] - last).abs() < 0.5, "let go: no more moving, frame \{i - 20}: \{mids[i]} vs \{last}")
+    }
+    debug_assert(calls.contains("pairSplitTabs:{\"sourceId\":1,\"targetId\":3,\"side\":\"right\"}"), calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Split drag R6: while a tab lands its row shows no close button; Escape or a Space switch lands it at once" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")], host_back=false)
+    let t = sd_tree(st)
+    let drop = fn() {
+      let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+      let (ex, ey) = sd_at(t, "Alpha", 0.92, 0.1)
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      t.hold_move(ex, ey)
+      t.run_for(120.0)
+      t.release(ex, ey)
+      t.run_for(1000.0 / 60.0)
+    }
+    drop()
+    debug_assert(shell_ui::shell_tab_landing(), "landing")
+    // (the pointer over its row's trailing edge, where its X would be: nothing mounted, nothing closes)
+    let (gx, gy, gw, gh) = t.get(view::Role::Tab, label="Gamma").rect
+    t.move_to(gx + gw - 14.0, gy + gh / 2.0)
+    t.run_for(1000.0 / 60.0)
+    debug_assert(t.query(view::Role::Button, label="Close Gamma") is None, "no close button on a landing row")
+    t.tap_once(gx + gw - 14.0, gy + gh / 2.0)
+    debug_assert(!calls.contains("closeTab:{\"id\":3}"), "a press there never closes it: " + calls.join(","))
+    t.run_for(400.0)
+    // Escape (the app's key handler asks the drag first) lands it at once.
+    st.apply_snapshot(split_test_snapshot(false, 1, 260, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")].join(",")))
+    t.run_for(300.0)
+    drop()
+    debug_assert(shell_ui::shell_tab_landing(), "landing again")
+    let _ = shell_ui::shell_tab_drag_cancel()
+    debug_assert(!shell_ui::shell_tab_landing(), "Escape lands it at once")
+    t.run_for(400.0)
+    // A Space switch lands it at once.
+    st.apply_snapshot(split_test_snapshot(false, 1, 260, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")].join(",")))
+    t.run_for(300.0)
+    drop()
+    debug_assert(shell_ui::shell_tab_landing(), "landing a third time")
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), active_space_id: "sp-other" })
+    t.run_for(1000.0 / 60.0)
+    debug_assert(!shell_ui::shell_tab_landing(), "a Space switch lands it at once")
+    t.run_for(400.0)
+    t.dispose()
+  })
+}
+
+test "Split drag R6: rows let go of (a pair split, a sidebar closed) leave nothing behind, and a closed sidebar is never landing" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Left", split="p"), sd_tab(2, "Right", split="p"), sd_tab(3, "Gamma"), sd_tab(4, "Delta")],
+      active=3, host_back=false)
+    // (a second window's sidebar beside it: its own store and rows)
+    let calls2 : Array[String] = []
+    let st2 = sd_store(calls2, [sd_tab(11, "Other A"), sd_tab(12, "Other B")], active=11, host_back=false)
+    let open2 = signals::signal(true)
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.row(view::Live::Is(true))
+      let _ = root.box(fn(a) {
+        let _ = a.width(view::Live::Is(Some(260.0))).rigid()
+        build_sidebar_view(a, st)
+      })
+      root.show(fn() { open2.get() }, fn(b) {
+        let _ = b.width(view::Live::Is(Some(260.0))).rigid()
+        build_sidebar_view(b, st2)
+      })
+    }, w=520.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+    // (a pair's row eases for both its tabs, a lone row for its one)
+    debug_assert(shell_ui::shell_tab_rows_easable() == 6, "6 tabs laid out: \{shell_ui::shell_tab_rows_easable()}")
+    sd_drag(t, "Right", sd_at(t, "Delta", 0.5, 0.1))
+    debug_assert(shell_ui::shell_tab_rows_easable() == 6, "after the pair is split: still 6, none stale: \{shell_ui::shell_tab_rows_easable()}")
+    // A drop in the first sidebar never moves the second's rows.
+    let (_, oy0, _, _) = t.get(view::Role::Tab, label="Other B").rect
+    let (sx, sy) = sd_at(t, "Delta", 0.4, 0.5)
+    let (ex, ey) = sd_at(t, "Left", 0.5, 0.1)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    t.run_for(120.0)
+    t.release(ex, ey)
+    t.run_for(50.0)
+    debug_assert(t.get(view::Role::Tab, label="Other B").rect.1 == oy0, "the other sidebar's rows stay")
+    t.run_for(400.0)
+    // A sidebar closed: its rows let go of, and a landing in it never stays.
+    open2.set(false)
+    t.run_for(300.0)
+    debug_assert(shell_ui::shell_tab_rows_easable() == 4, "only the open sidebar's rows: \{shell_ui::shell_tab_rows_easable()}")
+    t.dispose()
+    debug_assert(!shell_ui::shell_tab_landing(), "nothing landing once closed")
+  })
+}
+
+test "Split drag R6: only a move within its own list is drawn ahead; a Favorite's pair is kept by a move" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(5, "Pinned One", pinned=true), sd_tab(1, "Alpha"), sd_tab(2, "With Favorite", split="fav"), sd_tab(3, "Gamma")],
+      active=1, host_back=false)
+    let order = fn() -> String {
+      let out : Array[String] = []
+      for t in st.snapshot.untracked().tabs {
+        out.push("\{t.id}\{if t.split_id != "" { "*" } else { "" }}\{if t.pinned { "p" } else { "" }}")
+      }
+      out.join(",")
+    }
+    // Today to Pinned: several calls, each answered by the host: nothing drawn ahead.
+    handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("3", proto::TAB_DROP_PINNED, ""))
+    debug_assert(order() == "5p,1,2*,3", "across lists the host's order stands: " + order())
+    debug_assert(calls.contains("setTabPinned:{\"id\":3,\"pinned\":true}") && calls.length() == 2, calls.join(","))
+    debug_assert(st.split_ahead_of.v is None, "nothing kept to put back")
+    // Within Today: one call, drawn ahead; the tab paired with a Favorite keeps its pair.
+    calls.clear()
+    handle_sidebar_intent(st, shell_ui::ShellIntent::MoveTab("2", proto::TAB_DROP_TODAY, "1"))
+    debug_assert(order() == "5p,2*,1,3", "within Today drawn ahead, pair kept: " + order())
+    debug_assert(calls == ["moveTab:{\"id\":2,\"beforeId\":1}"], calls.join(","))
+  })
+}
+
+test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Space/dispose" {
+  with_zan_test_globals(fn() {
+    // Move throttling (<=8ms), re-entry cancel, drop without fly-back.
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false, include_drag=true)
+    let base_snap = st.snapshot.untracked()
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    let drag_calls = fn() -> Array[String] {
+      let out : Array[String] = []
+      for c in calls {
+        if c.starts_with("tabDragUpdate:") { out.push(c) }
+      }
+      out
+    }
+    let (sx, sy) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    debug_assert(calls.length() == 0, "press must leave the active page in place: " + calls.join(","))
+    // Stay purely vertical inside sidebar first -> 0 external calls.
+    t.hold_move(sx, sy + 10.0)
+    debug_assert(drag_calls().length() == 0,
+      "pure vertical in-sidebar drag emits 0 tabDragUpdate calls: " + drag_calls().join(","))
+    // Throttle predicate checks (<= 8ms throttle window).
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(false, 100.0, 99.0), "first exit always sends")
+    debug_assert(!shell_ui::shell_tab_drag_ext_should_send(true, 107.9, 100.0), "delta < 8ms is throttled")
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 108.0, 100.0), "delta == 8ms sends")
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 120.0, 100.0), "delta > 8ms sends")
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 5.0, 100.0), "clock reset sends")
+
+    // Cross outside sidebar -> immediate first move carrying row geometry.
+    t.hold_move(300.0, sy)
+    debug_assert(drag_calls().length() == 1 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":"),
+      "first exit emits move with row geometry immediately: " + drag_calls().join(","))
+    // Subsequent move after >=8ms (Tester::hold_move advances 16ms) -> lightweight move emitted.
+    t.hold_move(340.0, sy)
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}",
+      "subsequent move after >=8ms is lightweight: " + drag_calls().join(","))
+    // Re-enter sidebar -> cancel emitted.
+    t.hold_move(sx, sy)
+    debug_assert(drag_calls().length() == 3 && drag_calls()[2] == "tabDragUpdate:{\"phase\":\"cancel\"}",
+      "re-entering sidebar emits cancel: " + drag_calls().join(","))
+    // Exit again with host replying neutral center 50% ("cancel") -> release outside flies ghost back!
+    t.hold_move(310.0, sy)
+    st.track_invoke(901L, "tabDragUpdate")
+    st.handle_invoke_reply(901L, true, "{\"ok\":true,\"zone\":\"cancel\"}")
+    t.release(310.0, sy)
+    debug_assert(shell_ui::shell_tab_landing(),
+      "drop over neutral center 50% (zone=cancel) must fly ghost back home")
+    t.run_for(400.0)
+    debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(),
+      "fly-back settles cleanly after center 50% release")
+
+    // Exit with host replying valid outer-25% hotzone ("webview_left") -> drop emits, NO ghost fly-back!
+    calls.clear()
+    let (sx_hot, sy_hot) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx_hot, sy_hot)
+    t.press_at(sx_hot, sy_hot)
+    t.hold_move(310.0, sy_hot)
+    st.track_invoke(902L, "tabDragUpdate")
+    st.handle_invoke_reply(902L, true, "{\"ok\":true,\"zone\":\"webview_left\"}")
+    t.release(310.0, sy_hot)
+    debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(),
+      "drop over valid outer-25% hotzone (zone=webview_left) must NOT fly ghost back")
+    debug_assert(calls == drag_calls(), "drag must not activate the source: " + calls.join(","))
+    let dc = drag_calls()
+    debug_assert(dc.length() == 2 && dc[1] == "tabDragUpdate:{\"phase\":\"drop\",\"tabId\":2}",
+      "release outside emits drop: " + dc.join(","))
+
+    // 3. Escape while dragged outside emits cancel.
+    calls.clear()
+    let (sx2, sy2) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx2, sy2)
+    t.press_at(sx2, sy2)
+    t.hold_move(310.0, sy2)
+    let _ = shell_ui::shell_tab_drag_cancel()
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":") &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
+      "Escape emits cancel: " + drag_calls().join(","))
+    t.release(310.0, sy2)
+    t.run_for(50.0)
+
+    // 4. Space switch mid-drag outside emits cancel.
+    calls.clear()
+    let (sx3, sy3) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx3, sy3)
+    t.press_at(sx3, sy3)
+    t.hold_move(310.0, sy3)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), active_space_id: "sp-other" })
+    t.run_for(1000.0 / 60.0)
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":") &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
+      "Space switch emits cancel: " + drag_calls().join(","))
+    t.release(310.0, sy3)
+    t.run_for(50.0)
+
+    // 5. Sidebar dispose mid-drag outside emits cancel.
+    st.apply_snapshot(base_snap)
+    t.run_for(50.0)
+    calls.clear()
+    let (sx4, sy4) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx4, sy4)
+    t.press_at(sx4, sy4)
+    t.hold_move(310.0, sy4)
+    t.dispose()
+    debug_assert(drag_calls().length() == 2 &&
+      drag_calls()[0].starts_with("tabDragUpdate:{\"phase\":\"move\",\"tabId\":2,\"rowW\":") &&
+      drag_calls()[1] == "tabDragUpdate:{\"phase\":\"cancel\"}",
+      "dispose mid-drag emits cancel: " + drag_calls().join(","))
+  })
+}
+
+test "WebView drag_out: out over the page the host's card is the one copy, the sidebar's own hides and comes back" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    // (the words "Beta" drawn and seen: while held, the row's own are hidden and only its copy's can be)
+    let beta_seen = fn() -> Bool {
+      let mut seen = false
+      for w in t.words() {
+        if w.0 == "Beta" && w.5 > 0.01 { seen = true }
+      }
+      seen
+    }
+    let (sx, sy) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx, sy + 30.0)
+    t.run_for(200.0)
+    debug_assert(beta_seen(), "held inside the sidebar its copy shows")
+    t.hold_move(300.0, sy)
+    t.run_for(16.0)
+    debug_assert(beta_seen(), "before host cardShown ack, sidebar ghost stays visible (zero blank frame)")
+    st.track_invoke(904L, "tabDragUpdate")
+    st.handle_invoke_reply(904L, true, "{\"ok\":true,\"zone\":\"webview_left\",\"cardShown\":true}")
+    t.run_for(50.0)
+    debug_assert(!beta_seen(), "after host cardShown ack, sidebar ghost hides (host card is the one copy)")
+    t.hold_move(sx, sy + 30.0)
+    t.run_for(50.0)
+    debug_assert(beta_seen(), "back in the sidebar the copy shows again")
+    // Out again and let go where nothing happens: the copy shows to fly home.
+    t.hold_move(310.0, sy)
+    st.track_invoke(903L, "tabDragUpdate")
+    st.handle_invoke_reply(903L, true, "{\"ok\":true,\"zone\":\"cancel\",\"cardShown\":true}")
+    t.run_for(50.0)
+    debug_assert(!beta_seen(), "out again after ack: hidden again")
+    t.release(310.0, sy)
+    t.run_for(16.0)
+    debug_assert(shell_ui::shell_tab_landing() && beta_seen(), "a drop that does nothing flies the copy home, seen")
+    t.run_for(400.0)
+    t.dispose()
+  })
+}
+
+
+test "Split drag: horizontal overhang inside sidebar still arms Split View and cancels host card" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false, include_drag=true)
+    let t = sd_tree(st)
+    // Grab Beta near its middle, then move onto Alpha's right side (horizontal shift > 8pt makes the dragged card
+    // overhang the sidebar right edge so the host floating card activates while the pointer is still inside sidebar).
+    let (sx, sy) = sd_at(t, "Beta", 0.5, 0.5)
+    let (ex, ey) = sd_at(t, "Alpha", 0.8, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(ex, ey)
+    // Before dwell completes, external floating card was activated because the card overhung the sidebar edge.
+    let mut saw_ext_move = false
+    for c in calls {
+      if c.starts_with("tabDragUpdate:{\"phase\":\"move\"") { saw_ext_move = true }
+    }
+    debug_assert(saw_ext_move, "horizontal overhang should activate host floating card before split arms: " + calls.join(","))
+    // Linger past TAB_SPLIT_DWELL_MS: Split View must still arm and cancel the host floating card.
+    t.run_for(SD_DWELL_MS)
+    let mut saw_ext_cancel = false
+    for c in calls {
+      if c == "tabDragUpdate:{\"phase\":\"cancel\"}" { saw_ext_cancel = true }
+    }
+    debug_assert(saw_ext_cancel, "arming Split View must cancel host floating card: " + calls.join(","))
+    t.release(ex, ey)
+    t.run_for(450.0)
+    debug_assert(calls.contains("pairSplitTabs:{\"sourceId\":2,\"targetId\":1,\"side\":\"right\"}"),
+      "release after overhang dwell must pair Split View: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split drag: widened middle band (25%..75%) pairs while outer 25% edges still reorder" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")])
+    let t = sd_tree(st)
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.5, 0.15))
+    debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":1}"], "top 25% edge reorders: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.5, 0.85))
+    debug_assert(calls == ["moveTab:{\"id\":3,\"beforeId\":2}"], "bottom 25% edge reorders: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.25, 0.30))
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"left\"}"], "30% height pairs left: " + calls.join(","))
+    calls.clear()
+    sd_drag(t, "Gamma", sd_at(t, "Alpha", 0.75, 0.70))
+    debug_assert(calls == ["pairSplitTabs:{\"sourceId\":3,\"targetId\":1,\"side\":\"right\"}"], "70% height pairs right: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}

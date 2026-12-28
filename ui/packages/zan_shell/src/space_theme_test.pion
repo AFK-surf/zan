@@ -1,0 +1,585 @@
+// The Space theme editor end to end on the mock host: the theme the host keeps (`zan_space_theme_policy.h`) read from a
+// snapshot, drawn on the frame and its `setFrameColor`, previewed live, opened from the sidebar, the Command Bar and
+// Settings, and kept through `updateSpaceTheme`.
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "ui"
+import "view"
+
+let ste_theme_json : String = "{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3a6fd8\"},{\"x\":0.92,\"y\":0.22,\"color\":\"#E58FC0\"}],\"mode\":\"dark\",\"grain\":0.4,\"intensity\":0.8}"
+
+fn ste_snapshot(theme~ : String = "", overlay~ : String = "", otr~ : Bool = false) -> String {
+  let t = if theme == "" { "" } else { ",\"theme\":" + theme }
+  let ov = if overlay == "" { "" } else { ",\"overlay\":" + overlay }
+  "{\"windowId\":\"w1\",\"isOffTheRecord\":\{otr},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":1,\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\"" + t + "}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"spB\"}]" + ov + "}"
+}
+
+fn ste_space(snap : SidebarSnapshot, id : String) -> SpaceItem {
+  for sp in snap.spaces {
+    if sp.id == id { return sp }
+  }
+  panic("no Space " + id)
+}
+
+test "space theme: a snapshot's kept theme is read as the host keeps it, and a bad one never breaks the snapshot" {
+  with_zan_test_globals(fn() {
+    let snap = parse_snapshot_json(ste_snapshot(theme=ste_theme_json))
+    let t = ste_space(snap, "spB").theme
+    debug_assert(t.points.length() == 2, "two points")
+    debug_assert(t.points[0].rgba == 0x3A6FD8FFL && t.points[1].rgba == 0xE58FC0FFL, "colors kept exactly, either case")
+    debug_assert((t.points[0].x - 0.6).abs() < 0.0005 && (t.points[1].y - 0.22).abs() < 0.0005, "places kept")
+    debug_assert(t.mode.same(proto::SpaceThemeMode::Dark) && (t.grain - 0.4).abs() < 0.0005 && (t.intensity - 0.8).abs() < 0.0005, "settings kept")
+    debug_assert(ste_space(snap, "spA").theme.is_unset(), "a Space without one stays unset")
+    // A color it cannot read leaves that point out; more than three are cut; a theme that is no object is unset;
+    // and the rest of the snapshot is read either way.
+    let bad = "{\"points\":[{\"x\":0.1,\"y\":0.1,\"color\":\"red\"},{\"x\":0.2,\"y\":0.2,\"color\":\"#010203\"},{\"x\":0.3,\"y\":0.3,\"color\":\"#040506\"},{\"x\":0.4,\"y\":0.4,\"color\":\"#070809\"},{\"x\":0.5,\"y\":0.5,\"color\":\"#0A0B0C\"}],\"mode\":\"sepia\",\"grain\":7}"
+    let b = ste_space(parse_snapshot_json(ste_snapshot(theme=bad)), "spB").theme
+    debug_assert(b.points.length() == 3 && b.points[0].rgba == 0x010203FFL, "unreadable color dropped, three at most")
+    debug_assert(b.mode.same(proto::SpaceThemeMode::Auto) && b.grain == 1.0, "unknown mode is auto, grain held to 0..1")
+    let odd = parse_snapshot_json(ste_snapshot(theme="\"#123456\""))
+    debug_assert(ste_space(odd, "spB").theme.is_unset() && odd.active_tab_id == 1, "a string theme is unset, the snapshot whole")
+  })
+}
+
+test "space theme: updateSpaceTheme's payload is what the snapshot reads back" {
+  with_zan_test_globals(fn() {
+    let t = ste_space(parse_snapshot_json(ste_snapshot(theme=ste_theme_json)), "spB").theme
+    let payload = json_obj_space_theme("spB", t)
+    debug_assert(payload.starts_with("{\"id\":\"spB\",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3A6FD8\"}"), "payload: " + payload)
+    let head = "{\"id\":\"spB\",\"theme\":"
+    let theme_json = payload.slice(head.length(), payload.length() - 1)
+    let back = ste_space(parse_snapshot_json(ste_snapshot(theme=theme_json)), "spB").theme
+    debug_assert(back.same(t), "round trip: " + theme_json)
+  })
+}
+
+test "space theme: the frame and setFrameColor follow the kept theme, and a live preview at once" {
+  with_zan_test_globals(fn() {
+    let frames : Array[String] = []
+    let store = SidebarStore::new(7301, fn(m, p) { if m == "setFrameColor" { frames.push(p) } }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme)
+    lg::set_dark(Some(false))
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot()))
+    t.run_for(300.0)
+    let before = frames[frames.length() - 1]
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json.replace("\"dark\"", "\"auto\""))))
+    t.run_for(300.0)
+    let kept = frames[frames.length() - 1]
+    let want = shell_ui::shell_theme_tint(0x3A6FD8FFL, false, 0.8)
+    let rgb = "{\"r\":\{(want >> 24) & 0xFFL},\"g\":\{(want >> 16) & 0xFFL},\"b\":\{(want >> 8) & 0xFFL},"
+    debug_assert(kept != before && kept.starts_with(rgb) && kept.contains("\"grain\":0.4") && kept.contains("\"stops\":["), "frame color follows the kept theme: \{kept}, wanted prefix \{rgb}")
+    // A preview (the editor's drag) paints at once, with no ease.
+    let live = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(0.33, 0.5)], intensity: 0.8 }
+    shell_ui::space_theme_preview.set(Some(shell_ui::SpaceThemePreview::{ owner: -1, space_id: "spB", theme: live }))
+    t.frames(1, ms=16.0)
+    let w2 = shell_ui::shell_theme_tint(live.points[0].rgba, false, 0.8)
+    let w2_prefix = "{\"r\":\{(w2 >> 24) & 0xFFL},\"g\":\{(w2 >> 16) & 0xFFL},\"b\":\{(w2 >> 8) & 0xFFL},"
+    debug_assert(frames[frames.length() - 1].starts_with(w2_prefix), "preview paints the frame at once")
+    shell_ui::space_theme_preview.set(None)
+    t.dispose()
+  })
+}
+
+test "space theme: Edit Theme… in the Spaces menu, the Command Bar and Settings open the editor; none in a private window" {
+  with_zan_test_globals(fn() {
+    for otr in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(7302, fn(m, p) { if m != "setFrameColor" && m != "setSidebarTransientOpen" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(otr~)))
+      t.draw()
+      store.select_context_menu("spaces", "")
+      t.run_for(200.0)
+      let row = t.query(view::Role::Button, label="Edit Theme…")
+      if otr {
+        debug_assert(row is None, "no theme in a private window")
+      } else {
+        calls.clear()
+        t.click(view::Role::Button, label="Edit Theme…")
+        t.run_for(200.0)
+        debug_assert(calls == ["openCommandOverlay:{\"intent\":\"spaceTheme\",\"scope\":\"all\"}"], "Edit Theme…: \{calls.join(" | ")}")
+        debug_assert(store.context_menu_kind.get() == "", "the menu closes")
+      }
+      t.dispose()
+    }
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7303, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot()))
+    let mut listed = false
+    for a in ov_builtin_actions(store) {
+      if a.0 == "space_theme" && a.1 == "Edit Space Theme…" { listed = true }
+    }
+    debug_assert(listed, "the Command Bar lists Edit Space Theme…")
+    ov_execute_action_id(store, "space_theme")
+    debug_assert(calls == ["openCommandOverlay:{\"intent\":\"spaceTheme\",\"scope\":\"all\"}"], "Command Bar: \{calls.join(" | ")}")
+    // Settings: on the Space in use only.
+    let set_calls : Array[String] = []
+    let settings = SidebarStore::new(7305, fn(m, p) { set_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let st = ui::Tester::tree(fn(root) { build_overlay_view(root, settings) }, w=1200.0, h=800.0, theme=lg::ui_theme)
+    st.draw()
+    settings.apply_snapshot(parse_snapshot_json(ste_snapshot(overlay="{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\"}")))
+    st.run_for(400.0)
+    st.act(view::Role::TextField, view::Action::SetText("Spaces"), label="Filter Settings")
+    st.run_for(300.0)
+    debug_assert(st.query(view::Role::Button, label="Edit Theme of Space Home") is None, "not on another Space")
+    set_calls.clear()
+    st.click(view::Role::Button, label="Edit Theme of Space Work")
+    st.run_for(100.0)
+    debug_assert(set_calls.contains("openCommandOverlay:{\"intent\":\"spaceTheme\",\"scope\":\"all\"}"), "Settings: \{set_calls.join(" | ")}")
+    st.dispose()
+  })
+}
+
+test "space theme: the overlay's editor keeps each change through updateSpaceTheme, beside the sidebar, and closes with Escape" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let calls : Array[String] = []
+      let store = SidebarStore::new(7304, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1200.0, h=800.0, theme=lg::ui_theme)
+      t.draw()
+      let overlay = "{\"open\":true,\"seq\":1,\"intent\":\"spaceTheme\",\"scope\":\"all\",\"anchor\":{\"x\":10,\"y\":60,\"w\":220,\"h\":36}}"
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json, overlay~)))
+      t.run_for(400.0)
+      let panel = t.get(view::Role::Dialog, label="Space Theme")
+      debug_assert(panel.rect.0 == 242.0 && panel.rect.1 == 60.0, "beside the sidebar's capsule: \{panel.rect.0},\{panel.rect.1}")
+      debug_assert(t.get(view::Role::Radio, label="Dark Appearance", selected=true).rect.2 == 32.0, "opens on the kept theme")
+      debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join(" | "))
+      calls.clear()
+      t.click(view::Role::Radio, label="Light Appearance")
+      t.run_for(100.0)
+      debug_assert(calls.length() == 1 && calls[0].starts_with("updateSpaceTheme:{\"id\":\"spB\",\"theme\":{\"points\":[") && calls[0].contains("\"mode\":\"light\""), "kept: \{calls.join(" | ")}")
+      calls.clear()
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert(calls.contains("overlayClose:{}"), "Escape closes the overlay: \{calls.join(" | ")}")
+      // The host closes it: the preview of a change it has not sent back yet goes with the panel.
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json, overlay="{\"open\":false,\"seq\":1,\"intent\":\"spaceTheme\"}")))
+      t.run_for(300.0)
+      debug_assert(shell_ui::space_theme_preview.get() is None, "no preview outlives the panel")
+      debug_assert(t.query(view::Role::Dialog, label="Space Theme") is None, "closed")
+      t.dispose()
+    }
+  })
+}
+
+test "space theme: a Space forced dark paints the host frame dark under a light system, and a private window takes no preview" {
+  with_zan_test_globals(fn() {
+    lg::set_dark(Some(false))
+    let tint_prefix = fn(c : Int64) -> String { "{\"r\":\{(c >> 24) & 0xFFL},\"g\":\{(c >> 16) & 0xFFL},\"b\":\{(c >> 8) & 0xFFL}," }
+    for otr in [false, true] {
+      let frames : Array[String] = []
+      let store = SidebarStore::new(7310, fn(m, p) { if m == "setFrameColor" { frames.push(p) } }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme)
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json, otr~)))
+      t.run_for(300.0)
+      // The kept theme is forced dark: the frame takes the dark tint though the system is light.
+      let kept = frames[frames.length() - 1]
+      // (a private window: Arc's Incognito obsidian, whatever the Space's theme)
+      let want = if otr { tint_prefix(shell_ui::SHELL_PRIVATE_FRAME) } else { tint_prefix(shell_ui::shell_theme_tint(0x3A6FD8FFL, true, 0.8)) }
+      debug_assert(kept.starts_with(want) && kept.contains("\"dark\":true"), "forced dark frame: \{kept}")
+      // Another window's editor previews this Space: a regular window follows it, a private one keeps its own.
+      let live = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(0.33, 0.5)], intensity: 0.8 }
+      shell_ui::space_theme_preview.set(Some(shell_ui::SpaceThemePreview::{ owner: -1, space_id: "spB", theme: live }))
+      t.frames(1, ms=16.0)
+      let now = frames[frames.length() - 1]
+      let previewed = tint_prefix(shell_ui::shell_theme_tint(live.points[0].rgba, false, 0.8))
+      if otr {
+        debug_assert(now == kept, "private window ignores the preview: \{now}")
+      } else {
+        debug_assert(now.starts_with(previewed) && now.contains("\"dark\":false"), "regular window follows the preview (auto: the light system): \{now}")
+      }
+      shell_ui::space_theme_preview.set(None)
+      t.dispose()
+    }
+  })
+}
+
+test "space theme: a private window's Command Bar offers no Space theme, and the action only closes there" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7311, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot(otr=true)))
+    for a in ov_builtin_actions(store) {
+      debug_assert(a.0 != "space_theme", "no Edit Space Theme… in a private window")
+    }
+    ov_execute_action_id(store, "space_theme")
+    debug_assert(calls == ["overlayClose:{}"], "only closes: \{calls.join(" | ")}")
+  })
+}
+
+test "space theme: Blossom sidebar Search... (light 50%) and Library Space Name editor (dark 85%) keep zero contrast faults" {
+  with_zan_test_globals(fn() {
+    let blossom_hex = proto::space_theme_hex(proto::space_theme_color_at(0.93, 0.34))
+    // 1. Light mode intensity=0.5, grain=0.0, empty active tab -> Search... placeholder visible on address wash.
+    let light_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"" + blossom_hex + "\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.5}"
+    let light_snap = "{\"windowId\":\"w-bl-l\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":-1," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":" + light_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"tabs\":[]}"
+    lg::set_dark(Some(false))
+    let store_l = SidebarStore::new(7312, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let tl = ui::Tester::tree(fn(root) { build_sidebar_view(root, store_l) }, w=260.0, h=720.0, theme=lg::ui_theme)
+    store_l.apply_snapshot(parse_snapshot_json(light_snap))
+    tl.run_for(350.0)
+    debug_assert(tl.find("Search...") is Some(_), "Search... placeholder visible in empty light Blossom sidebar")
+    debug_assert(tl.contrast_faults().length() == 0, "light Blossom 50% Search... contrast: " + tl.contrast_faults().join(" | "))
+    tl.dispose()
+
+    // 2. Dark mode intensity=0.85, grain=0.0, Library open on Spaces editing empty Space Name -> placeholder on strong wash.
+    let dark_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"" + blossom_hex + "\"}],\"mode\":\"dark\",\"grain\":0.0,\"intensity\":0.85}"
+    let dark_snap = "{\"windowId\":\"w-bl-d\",\"darkMode\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":1," +
+      "\"hostCaps\":{\"popupV1\":true,\"updateSpaceV1\":true}," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":" + dark_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"spB\"}]}"
+    lg::set_dark(Some(true))
+    let store_d = SidebarStore::new(7313, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let td = ui::Tester::tree(fn(root) { build_sidebar_view(root, store_d) }, w=320.0, h=720.0, theme=lg::ui_theme)
+    store_d.apply_snapshot(parse_snapshot_json(dark_snap))
+    td.run_for(350.0)
+    td.click(view::Role::Button, label="Library")
+    td.run_for(400.0)
+    td.click(view::Role::Button, label="Spaces")
+    td.run_for(300.0)
+    td.click(view::Role::Button, label="Edit Space Work")
+    td.run_for(200.0)
+    td.act(view::Role::TextField, view::Action::SetText(""), label="Space Name")
+    td.run_for(200.0)
+    debug_assert(td.query(view::Role::TextField, label="Space Name") is Some(_), "Library Space Name editor open with empty placeholder")
+    debug_assert(td.contrast_faults().length() == 0, "dark Blossom 85% Library Space Name contrast: " + td.contrast_faults().join(" | "))
+    td.dispose()
+
+    // 3. Light mode intensity=0.20, grain=0.0, Library open with focused empty Search Library field (0x0000001AL wash + sk_ink_soft).
+    let light20_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"" + blossom_hex + "\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.2}"
+    let light20_snap = "{\"windowId\":\"w-bl-l20\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":1," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":" + light20_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"spB\"}]}"
+    lg::set_dark(Some(false))
+    let store_l20 = SidebarStore::new(7314, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let tl20 = ui::Tester::tree(fn(root) { build_sidebar_view(root, store_l20) }, w=320.0, h=720.0, theme=lg::ui_theme)
+    store_l20.apply_snapshot(parse_snapshot_json(light20_snap))
+    tl20.run_for(350.0)
+    tl20.click(view::Role::Button, label="Library")
+    tl20.run_for(400.0)
+    tl20.act(view::Role::TextField, view::Action::Focus, label="Search Library")
+    tl20.run_for(200.0)
+    debug_assert(tl20.get(view::Role::TextField, label="Search Library").focused, "Search Library focused in light Blossom 20%")
+    debug_assert(tl20.contrast_faults().length() == 0, "light Blossom 20% focused Search Library contrast: " + tl20.contrast_faults().join(" | "))
+    tl20.dispose()
+  })
+}
+
+
+test "space swipe: mid-swipe syncs host setFrameColor, sibling NTP canvas, cancel snap-back, commit, and multi-window isolation" {
+  with_zan_test_globals(fn() {
+    let pink_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"#EA9AB2\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.7}"
+    let blue_theme = "{\"points\":[{\"x\":0.55,\"y\":0.35,\"color\":\"#3A6FD8\"}],\"mode\":\"light\",\"grain\":0.6,\"intensity\":0.7}"
+    let mk_snap = fn(wid : String, active : String) -> String {
+      "{\"windowId\":\"" + wid + "\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"" + active + "\",\"activeTabId\":1," +
+      "\"activeIsPlaceholder\":true,\"activeUrl\":\"about:blank\"," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Pink\",\"profileId\":\"Default\",\"theme\":" + pink_theme + "}," +
+      "{\"id\":\"spB\",\"name\":\"Blue\",\"profileId\":\"Default\",\"theme\":" + blue_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"" + active + "\",\"isPlaceholder\":true}]}"
+    }
+    lg::set_dark(Some(false))
+
+    let frames : Array[String] = []
+    let selected : Array[String] = []
+    let store_sb = SidebarStore::new(7330, fn(m, payload) {
+      if m == "setFrameColor" { frames.push(payload) }
+      if m == "showProfileInWindow" { selected.push(payload) }
+    }, fn(_, _, _, _) { () })
+    let store_ntp = SidebarStore::new(7331, fn(_, _) { () }, fn(_, _, _, _) { () })
+
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.row(true).fill()
+      let _ = root.box(fn(sb) {
+        let _ = sb.width(Some(240.0)).height(Some(720.0)).rigid()
+        build_sidebar_view(sb, store_sb)
+      })
+      let _ = root.box(fn(ntp) {
+        let _ = ntp.width(Some(720.0)).height(Some(720.0)).rigid()
+        build_ntp_view(ntp, store_ntp)
+      })
+    }, w=960.0, h=720.0, theme=lg::ui_theme)
+
+    store_sb.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spA")))
+    store_ntp.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spA")))
+    t.run_for(300.0)
+
+    let box_ground = fn(w : Double) -> Int64 {
+      for d in t.drawn() {
+        if d.w == w && d.h == 720.0 && (d.ground & 0xFFL) == 0xFFL { return d.ground }
+      }
+      0L
+    }
+    let sweep_steps = fn(dxs : Array[Double]) -> Unit {
+      t.advance(8.0)
+      t.wheel_phase(120.0, 300.0, 0.0, 5, dx=0.0)
+      for d in dxs {
+        t.advance(8.0)
+        t.wheel_phase(120.0, 300.0, 0.0, 1, dx=d)
+      }
+    }
+    let rest_frame = frames[frames.length() - 1]
+    let rest_sb_bg = box_ground(240.0)
+    let rest_ntp_bg = box_ground(720.0)
+    debug_assert(rest_sb_bg != 0L && rest_sb_bg == rest_ntp_bg,
+      "sidebar and NTP start on identical spA ground: sb=\{rest_sb_bg} ntp=\{rest_ntp_bg}")
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-1") is None, "no active swipe at rest")
+
+    // 1. Two-finger drag halfway (~120pt of 240pt) from spA toward spB (fingers still down).
+    sweep_steps([20.0, 20.0, 20.0, 20.0, 20.0, 20.0])
+    t.frames(2, ms=16.0)
+
+    guard shell_ui::space_swipe_theme_of("w-swipe-1") is Some(sw) else {
+      panic("expected active space_swipe_theme mid-swipe")
+    }
+    debug_assert(sw.from_id == "spA" && sw.to_id == "spB" && sw.progress > 0.35 && sw.progress < 0.65,
+      "mid-swipe state: from=\{sw.from_id} to=\{sw.to_id} p=\{sw.progress}")
+    let mid_frame = frames[frames.length() - 1]
+    debug_assert(mid_frame != rest_frame, "setFrameColor must update mid-swipe: still \{mid_frame}")
+    debug_assert(!mid_frame.contains("\"grain\":0,"), "mid-swipe grain should interpolate above 0: \{mid_frame}")
+
+    let mid_sb_bg = box_ground(240.0)
+    let mid_ntp_bg = box_ground(720.0)
+    debug_assert(mid_sb_bg != rest_sb_bg && mid_ntp_bg == mid_sb_bg,
+      "same-window NTP canvas must match sidebar ground mid-swipe: sb=\{mid_sb_bg} ntp=\{mid_ntp_bg}")
+
+    // 2. Pull back below commit threshold and lift still -> springs back to spA.
+    for _ in 0..<5 {
+      t.advance(8.0)
+      t.wheel_phase(120.0, 300.0, 0.0, 1, dx=-18.0)
+    }
+    t.advance(80.0)
+    t.wheel_phase(120.0, 300.0, 0.0, 2, dx=0.0)
+    t.run_for(800.0)
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-1") is None, "swipe state cleared after cancel")
+    debug_assert(frames[frames.length() - 1] == rest_frame, "setFrameColor returns to spA after cancel")
+    debug_assert(box_ground(720.0) == rest_ntp_bg, "NTP returns to spA ground after cancel")
+
+    // 3. Swipe past commit threshold and lift -> commits to spB, both host frame and NTP settle on spB.
+    sweep_steps([24.0, 24.0, 24.0, 24.0, 24.0])
+    t.advance(80.0)
+    t.wheel_phase(120.0, 300.0, 0.0, 2, dx=0.0)
+    t.frames(1, ms=16.0)
+    debug_assert(selected.length() >= 1, "commit emits showProfileInWindow")
+    store_sb.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spB")))
+    store_ntp.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-1", "spB")))
+    t.run_for(800.0)
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-1") is None, "swipe state cleared after commit settle")
+    let end_frame = frames[frames.length() - 1]
+    debug_assert(end_frame != rest_frame && end_frame != mid_frame && end_frame.contains("\"grain\":0.6"),
+      "setFrameColor settles on spB: \{end_frame}")
+    let end_ntp_bg = box_ground(720.0)
+    debug_assert(end_ntp_bg != rest_ntp_bg && end_ntp_bg != mid_ntp_bg && end_ntp_bg == box_ground(240.0),
+      "NTP settles on spB ground matching sidebar")
+    t.dispose()
+
+    // 4. Multi-window isolation: another window's active swipe does not affect w-swipe-2's NTP canvas.
+    let store_other = SidebarStore::new(7332, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_other = ui::Tester::tree(fn(root) { build_ntp_view(root, store_other) }, w=720.0, h=720.0, theme=lg::ui_theme)
+    store_other.apply_snapshot(parse_snapshot_json(mk_snap("w-swipe-2", "spA")))
+    t_other.run_for(300.0)
+    let other_ground = fn() -> Int64 {
+      for d in t_other.drawn() {
+        if d.w == 720.0 && d.h == 720.0 && (d.ground & 0xFFL) == 0xFFL { return d.ground }
+      }
+      0L
+    }
+    let before_other = other_ground()
+    shell_ui::space_swipe_theme_put("w-swipe-1", Some(shell_ui::SpaceSwipeTheme::{
+      window: "w-swipe-1", from_id: "spA", to_id: "spB", progress: 0.5,
+    }))
+    t_other.frames(2, ms=16.0)
+    debug_assert(other_ground() == before_other, "other window NTP stays untouched during w-swipe-1 swipe")
+    shell_ui::space_swipe_theme_put("w-swipe-1", None)
+    t_other.dispose()
+  })
+}
+
+test "space swipe: Paper <-> Tinted blends host setFrameColor stops and cleans up on sidebar dispose" {
+  with_zan_test_globals(fn() {
+    let pink_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"#EA9AB2\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.7}"
+    let paper_rgba = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1).rgba
+    let r = ((paper_rgba >> 24) & 0xFFL).to_int()
+    let g = ((paper_rgba >> 16) & 0xFFL).to_int()
+    let b = ((paper_rgba >> 8) & 0xFFL).to_int()
+    let hex2 = fn(v : Int) -> String {
+      let digits = "0123456789ABCDEF"
+      let hi = (v >> 4) & 15
+      let lo = v & 15
+      digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1)
+    }
+    let paper_color = "#" + hex2(r) + hex2(g) + hex2(b)
+    let paper_theme = "{\"points\":[{\"x\":0.5,\"y\":0.5,\"color\":\"" + paper_color + "\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.5}"
+    let snap = "{\"windowId\":\"w-swipe-paper\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spPaper\",\"activeTabId\":1," +
+      "\"activeIsPlaceholder\":true,\"activeUrl\":\"about:blank\"," +
+      "\"spaces\":[{\"id\":\"spPaper\",\"name\":\"Paper\",\"profileId\":\"Default\",\"theme\":" + paper_theme + "}," +
+      "{\"id\":\"spPink\",\"name\":\"Pink\",\"profileId\":\"Default\",\"theme\":" + pink_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"spPaper\",\"isPlaceholder\":true}]}"
+    lg::set_dark(Some(false))
+
+    let frames : Array[String] = []
+    let store = SidebarStore::new(7333, fn(m, payload) {
+      if m == "setFrameColor" { frames.push(payload) }
+    }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json(snap))
+    t.run_for(300.0)
+    debug_assert(frames[frames.length() - 1].contains("\"paper\":true"),
+      "resting Paper emits paper:true: \{frames[frames.length() - 1]}")
+
+    // Mid-swipe from Paper toward Pink: host frame switches to blended 2-stop gradient (paper:false).
+    t.advance(8.0)
+    t.wheel_phase(120.0, 300.0, 0.0, 5, dx=0.0)
+    for _ in 0..<6 {
+      t.advance(8.0)
+      t.wheel_phase(120.0, 300.0, 0.0, 1, dx=20.0)
+    }
+    t.frames(2, ms=16.0)
+    let mid = frames[frames.length() - 1]
+    debug_assert(mid.contains("\"paper\":false"), "mid-swipe Paper->Tinted blends stops with paper:false: \{mid}")
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-paper") is Some(_), "active swipe published for w-swipe-paper")
+
+    // Disposing the sidebar mid-swipe must clear the window's shared swipe state.
+    t.dispose()
+    debug_assert(shell_ui::space_swipe_theme_of("w-swipe-paper") is None, "dispose clears active swipe state")
+  })
+}
+
+test "windowTranslucent: docked sidebar/NTP/TopToolbar stay clear, flyout and Private stay opaque, setFrameColor emits alpha" {
+  with_zan_test_globals(fn() {
+    // 1. Alpha curve matches Zen: 0.35 + 0.65 * i^2.
+    debug_assert((shell_ui::shell_theme_window_alpha(0.0) - 0.35).abs() < 0.001, "alpha(0.0) == 0.35")
+    debug_assert((shell_ui::shell_theme_window_alpha(0.25) - 0.390625).abs() < 0.001, "alpha(0.25) ~= 0.391")
+    debug_assert((shell_ui::shell_theme_window_alpha(0.40) - 0.454).abs() < 0.001, "alpha(0.40) ~= 0.454")
+    debug_assert((shell_ui::shell_theme_window_alpha(1.0) - 1.0).abs() < 0.001, "alpha(1.0) == 1.0")
+
+    // 2. Docked sidebar with windowTranslucent=true emits translucent:true + alpha and paints transparent root ground.
+    let blue_theme = "{\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#3B82F6\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.4}"
+    let mk_snap = fn(translucent : Bool, pres : String, otr : Bool) -> String {
+      let tr_s = if translucent { "true" } else { "false" }
+      let otr_s = if otr { "true" } else { "false" }
+      "{\"windowId\":\"w-tr\",\"darkMode\":false,\"windowTranslucent\":" + tr_s +
+        ",\"isOffTheRecord\":" + otr_s + ",\"sidebarPresentation\":\"" + pres + "\"" +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spBlue\",\"activeTabId\":1" +
+        ",\"activeIsPlaceholder\":false,\"activeUrl\":\"https://example.com\"" +
+        ",\"spaces\":[{\"id\":\"spBlue\",\"name\":\"Blue\",\"profileId\":\"Default\",\"theme\":" + blue_theme + "}]" +
+        ",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]" +
+        ",\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://example.com\",\"spaceId\":\"spBlue\"}]}"
+    }
+    let has_opaque_bg = fn(tester : ui::Tester, w : Double, h : Double) -> Bool {
+      for d in tester.drawn() {
+        if d.w == w && d.h == h && (d.ground & 0xFFL) == 0xFFL { return true }
+      }
+      false
+    }
+    lg::set_dark(Some(false))
+    for initial in [true, false] {
+      let win = SidebarStore::new(7398, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let first = ui::Tester::tree(fn(root) { build_sidebar_view(root, win) },
+        w=240.0, h=720.0, platform=3, theme=lg::ui_theme)
+      win.apply_snapshot(parse_snapshot_json(mk_snap(true, "pinned", false)))
+      for composed in [initial, !initial, initial] {
+        let hook = ui::on_before_frame(fn() { win.composed.set(Some(composed)) })
+        first.frame()
+        ui::remove_before_frame(hook)
+        debug_assert(has_opaque_bg(first, 240.0, 720.0) == !composed,
+          "Windows ground follows this frame's composition before another snapshot")
+      }
+      first.dispose()
+    }
+    let frames : Array[String] = []
+    let store = SidebarStore::new(7399, fn(m, payload) {
+      if m == "setFrameColor" { frames.push(payload) }
+    }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json(mk_snap(true, "pinned", false)))
+    t.run_for(100.0)
+    let f_tr = frames[frames.length() - 1]
+    debug_assert(f_tr.contains("\"translucent\":true") && f_tr.contains("\"alpha\":0.454"),
+      "docked translucent sidebar emits translucent:true and alpha:0.454: \{f_tr}")
+    debug_assert(!has_opaque_bg(t, 240.0, 720.0), "docked translucent sidebar root ground must be transparent")
+
+    // 3. Floating flyout (sidebar_open=false) keeps opaque card ground so page underneath never bleeds through.
+    store.apply_snapshot(parse_snapshot_json(mk_snap(true, "floating", false)))
+    t.run_for(100.0)
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "floating flyout sidebar must remain opaque")
+
+    // 3b. Docking transition (sidebarPresentation=pinned + sidebarDocking=true) keeps
+    //     docked layout geometry (sidebar_open=true) while holding opaque card ground
+    //     until sidebarDocking clears.
+    let docking_snap = mk_snap(true, "pinned", false).replace("\"sidebarPresentation\":\"pinned\"", "\"sidebarPresentation\":\"pinned\",\"sidebarDocking\":true")
+    store.apply_snapshot(parse_snapshot_json(docking_snap))
+    t.run_for(100.0)
+    debug_assert(store.sidebar_pinned.untracked() && store.sidebar_docking.untracked(), "docking keeps pinned layout + docking flag")
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "docking flyout sidebar must remain opaque while over web page")
+    store.apply_snapshot(parse_snapshot_json(mk_snap(true, "pinned", false)))
+    t.run_for(100.0)
+    debug_assert(!store.sidebar_docking.untracked(), "settled docked snapshot clears sidebar_docking")
+    debug_assert(!has_opaque_bg(t, 240.0, 720.0), "settled docked sidebar restores translucent root ground")
+
+    // 4. Private window receives windowTranslucent=false from host single source of truth.
+    store.apply_snapshot(parse_snapshot_json(mk_snap(false, "pinned", true)))
+    t.run_for(100.0)
+    let f_priv = frames[frames.length() - 1]
+    debug_assert(!f_priv.contains("\"translucent\":true"), "private window must not emit translucent:true: \{f_priv}")
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "private window sidebar must remain opaque")
+
+    // 5. Disabling windowTranslucent falls back cleanly to solid material without translucent field.
+    store.apply_snapshot(parse_snapshot_json(mk_snap(false, "pinned", false)))
+    t.run_for(100.0)
+    let f_op = frames[frames.length() - 1]
+    debug_assert(!f_op.contains("\"translucent\":true"), "opaque fallback must omit translucent:true: \{f_op}")
+    debug_assert(has_opaque_bg(t, 240.0, 720.0), "opaque fallback sidebar must be opaque")
+    t.dispose()
+
+    // 6. TopToolbar decodes windowTranslucent and keeps Private opaque.
+    let tt_tr = parse_top_toolbar_json("{\"url\":\"https://example.com\",\"windowTranslucent\":true,\"isOffTheRecord\":false}").unwrap_or(shell_ui::TopToolbarState::empty())
+    debug_assert(tt_tr.window_translucent, "top toolbar decodes windowTranslucent=true")
+    let tb_sig = signals::signal(tt_tr)
+    let tb_t = ui::Tester::tree(fn(root) { build_top_toolbar_surface(root, tb_sig, fn(_, _) { () }) }, w=960.0, h=40.0, theme=lg::ui_theme)
+    tb_t.draw()
+    debug_assert(!has_opaque_bg(tb_t, 960.0, 40.0), "translucent top toolbar root ground must be transparent")
+    tb_sig.set(shell_ui::TopToolbarState::{ ..tt_tr, is_private: true, window_translucent: false })
+    tb_t.draw()
+    debug_assert(has_opaque_bg(tb_t, 960.0, 40.0), "private top toolbar stays opaque")
+    tb_t.dispose()
+
+    // 7. Dark Paper <-> Tinted Space translucent transition keeps alpha >= 0.40 (no brightness dip at midpoint).
+    let dark_mid = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.5, true, 0.0, translucent=true, alpha=0.45)
+    debug_assert(dark_mid.contains("\"translucent\":true"), "dark blended payload stays translucent: \{dark_mid}")
+    debug_assert(dark_mid.contains("\"alpha\":0.425"), "dark Paper<->Tinted midpoint alpha interpolates toward 0.40 scrim: \{dark_mid}")
+    let light_mid = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.5, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(light_mid.contains("\"alpha\":0.225"), "light Paper<->Tinted midpoint alpha fades toward 0.0: \{light_mid}")
+    debug_assert(light_mid.contains("\"paperAlpha\":0.5"), "light Paper<->Tinted midpoint emits paperAlpha: \{light_mid}")
+
+    // 8. Light Paper <-> Tinted bidirectional cross-threshold paperAlpha contract:
+    //    intermediate (0.002 / 0.5 / 0.998) emits paperAlpha; endpoints (<=0.001 / >=0.999),
+    //    dark translucent, and opaque payloads omit paperAlpha byte-identically.
+    let light_lo = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.002, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(light_lo.contains("\"paperAlpha\":0.002"), "0.002 emits paperAlpha: \{light_lo}")
+    let light_hi = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.998, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(light_hi.contains("\"paperAlpha\":0.998"), "0.998 emits paperAlpha: \{light_hi}")
+    let light_at_tinted = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.001, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(!light_at_tinted.contains("paperAlpha"), "<=0.001 omits paperAlpha: \{light_at_tinted}")
+    let light_at_paper = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.999, false, 0.0, translucent=true, alpha=0.45)
+    debug_assert(!light_at_paper.contains("paperAlpha"), ">=0.999 omits paperAlpha: \{light_at_paper}")
+    debug_assert(!dark_mid.contains("paperAlpha"), "dark translucent omits paperAlpha: \{dark_mid}")
+    let opaque_mid = shell_ui::shell_frame_theme_payload_blended(
+      [0x3A58C8FFL], 0.5, false, 0.0, translucent=false, alpha=1.0)
+    debug_assert(!opaque_mid.contains("paperAlpha"), "opaque omits paperAlpha: \{opaque_mid}")
+  })
+}

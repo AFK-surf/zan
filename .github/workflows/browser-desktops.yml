@@ -1,0 +1,704 @@
+name: Browser desktops
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+      artifact_id:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+      trace_id:
+        type: string
+        default: ''
+      trace_digest:
+        type: string
+        default: ''
+      version:
+        type: string
+        default: ''
+      signed_windows:
+        type: boolean
+        default: false
+      repeats:
+        type: string
+        default: '1'
+      suites:
+        type: string
+        default: 'all'
+      tier:
+        type: string
+        default: 'full'
+      run_extended_smoke:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  desktop:
+    name: desktop
+    if: inputs.repeats == '1' && inputs.suites == 'all'
+    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
+    timeout-minutes: 8
+    env:
+      ZAN_VERSION: ${{ inputs.version }}
+      ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
+    steps:
+      - name: Disable Spotlight
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # mdutil can block for tens of seconds. Let it finish during checkout.
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZAN_CO_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws="$GITHUB_WORKSPACE"
+          sha="$(printf '%s' "$GITHUB_SHA" | tr 'A-F' 'a-f')"
+          ref="${GITHUB_REF:-}"
+          event="${ZAN_CO_EVENT:-}"
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid GITHUB_SHA: $sha" >&2
+            exit 1
+          fi
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          unset GH_TOKEN
+          t0="$(now_ms)"
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          t_fetch="$(now_ms)"
+          targets=()
+          # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
+          case "$event" in
+            pull_request|merge_group)
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              targets+=("$sha")
+              ;;
+            *)
+              targets+=("$sha")
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              ;;
+          esac
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in ${targets[@]+"${targets[@]}"}; do
+              if GIT_CONFIG_COUNT=1 \
+                 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+                 GIT_TERMINAL_PROMPT=0 \
+                 GCM_INTERACTIVE=never \
+                 git -c protocol.version=2 -C "$ws" fetch --no-tags --no-recurse-submodules --depth=1 origin "$tgt"; then
+                cand="$(git -C "$ws" rev-parse FETCH_HEAD | tr 'A-F' 'a-f')"
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                last_err="git fetch $tgt failed ($?)"
+              fi
+            done
+            if [ "$fetched" = "$sha" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout retry ${attempt}/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          unset auth
+          if [ "$fetched" != "$sha" ]; then
+            echo "::error::Checkout failed after 3 attempts: $last_err" >&2
+            exit 1
+          fi
+          t_co="$(now_ms)"
+          git -C "$ws" checkout --force FETCH_HEAD
+          head="$(git -C "$ws" rev-parse HEAD | tr 'A-F' 'a-f')"
+          if [ "$head" != "$sha" ]; then
+            echo "::error::Checkout HEAD $head != GITHUB_SHA $sha" >&2
+            exit 1
+          fi
+          t_end="$(now_ms)"
+          echo "[timing] checkout init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms head=$head"
+
+      # Only CI DLL runs turn Defender off; release installer runs keep the runner default.
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows' && inputs.version == ''
+        uses: ./.github/actions/win-disable-defender
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore preinstalled pip site-packages
+        id: pip_cache
+        if: inputs.version == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+      - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
+        id: verify_artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+          TRACE_ID: ${{ inputs.version == '' && inputs.trace_id || '' }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
+          PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}
+          PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
+            export ZAN_GIT_BASH
+            if [[ -z "$ZAN_VERSION" ]]; then
+              printf 'ZAN_GIT_BASH=%s\n' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          if [[ -n "$ZAN_VERSION" ]]; then
+            python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST"
+          else
+            set -euo pipefail
+            trace_args=()
+            if [[ -n "$TRACE_ID" ]]; then
+              trace_args=("$TRACE_ID" "$TRACE_DIGEST")
+            fi
+            python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" ${trace_args[@]+"${trace_args[@]}"}
+          fi
+      - name: Save preinstalled pip site-packages (main only)
+        if: inputs.version == '' && github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_site == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-browser-site
+          key: ${{ steps.pip_cache.outputs.cache-primary-key }}
+
+      - name: Unpack candidate app
+        if: inputs.version != '' && runner.os == 'macOS'
+        shell: bash
+        run: tar -xzf "dist/darwin-arm64/Zan-${ZAN_VERSION}-darwin-arm64.tar.gz" -C "$RUNNER_TEMP"
+
+      - name: Install candidate Setup
+        if: inputs.version != '' && runner.os == 'Windows'
+        id: install
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "dist/win32-x64/Zan-Setup-$($env:ZAN_VERSION)-win32-x64.exe").Path
+          if (Test-Path "$env:ProgramFiles\Zan") { throw "Expected a clean desktop" }
+          $p = Start-Process $setup -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Setup failed with $($p.ExitCode)" }
+          if (!(Test-Path "$env:ProgramFiles\Zan\Application\chrome.exe")) { throw "Missing installed Application\chrome.exe" }
+          if (Test-Path "$env:ProgramFiles\Zan\current.json") { throw "Unexpected current.json in fixed Application layout" }
+      - name: Verify installed signatures
+        if: inputs.signed_windows
+        shell: bash
+        run: |
+          node scripts/release/sign-win.mjs --verify "dist/win32-x64/Zan-Setup-${ZAN_VERSION}-win32-x64.exe" \
+            "C:/Program Files/Zan" "C:/Program Files/Zan/Application/chrome.exe" \
+            "C:/Program Files/Zan/Application/zan_remote.dll" \
+            "C:/Program Files/Zan/Application/zan_invar_gpu.dll"
+
+      - name: Prepare browser
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          platform: ${{ inputs.platform }}
+          version: ${{ inputs.version }}
+
+      - name: Verify trace ${{ inputs.trace_id }} sha256:${{ inputs.trace_digest }}
+        if: inputs.version == '' && inputs.trace_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}
+          TRACE_ID: ${{ inputs.trace_id }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
+        run: |
+          set -euo pipefail
+          expected="${TRACE_ID} sha256:${TRACE_DIGEST}"
+          receipt="$RUNNER_TEMP/zan-verified-trace"
+          if [[ -f "$receipt" ]] && [[ "$(cat "$receipt")" == "$expected" ]]; then
+            python .github/scripts/browser_desktops.py verify-trace "$PLATFORM"
+          elif [[ "${ZAN_PREFETCHED:-}" == "1" ]]; then
+            echo "ERROR: trace artifact was not prefetched and verified for ${expected}" >&2
+            exit 1
+          else
+            python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+          fi
+
+      - name: Run browser suites
+        id: suites
+        if: inputs.version == ''
+        timeout-minutes: 5
+        shell: bash
+        env:
+          ZAN_ENGINE_STAGE_ROOT: ${{ runner.temp }}/zan-engine-stage
+          BROWSER_TIER: ${{ inputs.tier }}
+          TRACE_ID: ${{ inputs.trace_id }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_FLAG" = --ui
+          if [[ "${BROWSER_TIER}" != "smoke" && "${BROWSER_TIER}" != "full" ]]; then
+            echo "::error::Invalid tier='${BROWSER_TIER}' (expected 'smoke' or 'full')" >&2
+            exit 1
+          fi
+          if [[ -z "${TRACE_ID}" ]]; then
+            echo "::error::Missing required trace_id for CI browser suites" >&2
+            exit 1
+          fi
+          python ui/scripts/real_browser/profiles.py --suite ci --tier "${BROWSER_TIER}" --ui "${CANDIDATE:?}" --trace-ui "ui/out/trace/${CANDIDATE##*/}"
+
+      - name: Clean staged browser app
+        if: always() && inputs.version == ''
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/zan-engine-stage"
+
+      - name: Run profiles
+        id: suite
+        if: inputs.version != ''
+        timeout-minutes: 3
+        shell: bash
+        run: python ui/scripts/real_browser/profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"
+
+      - name: Run sidebar
+        if: success() && inputs.version != '' && steps.suite.outcome == 'success'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_FLAG" = --exe
+          python ui/scripts/real_browser/profiles.py --suite sidebar --exe "${CANDIDATE:?}"
+
+      - name: Run layout
+        if: success() && inputs.version != ''
+        timeout-minutes: 2
+        shell: bash
+        run: python ui/scripts/real_browser/profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"
+
+      - name: Summarize Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        env:
+          SUITE: desktop
+        run: python ui/scripts/real_browser/crash_artifacts.py
+
+      - name: Upload Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-crashes-win32-x64-desktop-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/zan-crashes/**/*.dmp
+            ${{ runner.temp }}/zan-crashes/**/*.json
+          retention-days: 3
+
+      - name: Uninstall candidate
+        if: always() && steps.install.outcome == 'success'
+        shell: pwsh
+        run: |
+          $dir = "$env:ProgramFiles\Zan"
+          $p = Start-Process "$dir\Uninstall.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path $dir) -or (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan")) {
+            throw "Silent uninstall failed"
+          }
+
+  soak:
+    name: soak
+    if: inputs.version == '' && (inputs.repeats != '1' || inputs.suites != 'all')
+    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
+    timeout-minutes: 25
+    env:
+      ZAN_VERSION: ${{ inputs.version }}
+      ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
+    steps:
+      - name: Disable Spotlight
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows' && inputs.version == ''
+        uses: ./.github/actions/win-disable-defender
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore preinstalled pip site-packages
+        id: pip_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+      - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
+        id: verify_artifact
+        shell: bash
+        env:
+          SUITES: ${{ inputs.suites }}
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+          TRACE_ID: ${{ inputs.suites == 'all' && inputs.trace_id || '' }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
+          PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}
+          PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
+            export ZAN_GIT_BASH
+            if [[ "$SUITES" == all ]]; then
+              printf 'ZAN_GIT_BASH=%s\n' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          set -euo pipefail
+          trace_args=()
+          if [[ -n "$TRACE_ID" ]]; then
+            trace_args=("$TRACE_ID" "$TRACE_DIGEST")
+          fi
+          python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST" ${trace_args[@]+"${trace_args[@]}"}
+      - name: Save preinstalled pip site-packages (main only)
+        if: github.ref == 'refs/heads/main' && steps.pip_cache.outputs.cache-hit != 'true' && steps.verify_artifact.outputs.save_pip_site == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-browser-site
+          key: ${{ steps.pip_cache.outputs.cache-primary-key }}
+
+      - name: Prepare browser
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          platform: ${{ inputs.platform }}
+          version: ${{ inputs.version }}
+
+      - name: Run profiles
+        id: suite
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REPEATS}" =~ ^[1-8]$ ]]; then
+            echo "::error::Invalid repeats='${REPEATS}' (expected integer 1..8)" >&2
+            exit 1
+          fi
+          for iter in $(seq 1 "${REPEATS}"); do
+            echo "=== [soak] suite=profiles repeat=${iter}/${REPEATS} ==="
+            if [[ "${iter}" -eq 1 ]]; then
+              python ui/scripts/real_browser/profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"
+            else
+              GITHUB_OUTPUT="" python ui/scripts/real_browser/profiles.py --suite profiles "$CANDIDATE_FLAG" "$CANDIDATE"
+            fi
+          done
+
+      - name: Run multiselect
+        id: multiselect
+        if: success()
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ENGINE_EXE: ${{ steps.suite.outputs.engine_exe }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_FLAG" = --ui
+          python ui/scripts/real_browser/multiselect.py --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
+
+      - name: Run sidebar
+        if: success() && steps.suite.outcome == 'success' && steps.multiselect.outcome == 'success'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ENGINE_EXE: ${{ steps.suite.outputs.engine_exe }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_FLAG" = --ui
+          python ui/scripts/real_browser/profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
+
+      - name: Run layout
+        if: inputs.suites == 'all'
+        timeout-minutes: 20
+        shell: bash
+        env:
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REPEATS}" =~ ^[1-8]$ ]]; then
+            echo "::error::Invalid repeats='${REPEATS}' (expected integer 1..8)" >&2
+            exit 1
+          fi
+          for iter in $(seq 1 "${REPEATS}"); do
+            echo "=== [soak] suite=layout repeat=${iter}/${REPEATS} ==="
+            GITHUB_OUTPUT="" python ui/scripts/real_browser/profiles.py --suite layout "$CANDIDATE_FLAG" "$CANDIDATE"
+          done
+
+      - name: Verify trace ${{ inputs.trace_id }} sha256:${{ inputs.trace_digest }}
+        if: inputs.suites == 'all' && inputs.trace_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}
+          TRACE_ID: ${{ inputs.trace_id }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
+        run: |
+          set -euo pipefail
+          expected="${TRACE_ID} sha256:${TRACE_DIGEST}"
+          receipt="$RUNNER_TEMP/zan-verified-trace"
+          if [[ -f "$receipt" ]] && [[ "$(cat "$receipt")" == "$expected" ]]; then
+            python .github/scripts/browser_desktops.py verify-trace "$PLATFORM"
+          elif [[ "${ZAN_PREFETCHED:-}" == "1" ]]; then
+            echo "ERROR: trace artifact was not prefetched and verified for ${expected}" >&2
+            exit 1
+          else
+            python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+          fi
+
+      - name: Run trace
+        if: inputs.suites == 'all' && inputs.trace_id != ''
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ZAN_REQUIRE_ACTION_TRACE: '1'
+        run: python ui/scripts/real_browser/profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"
+
+      - name: Summarize Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        env:
+          SUITE: soak
+        run: python ui/scripts/real_browser/crash_artifacts.py
+
+      - name: Upload Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-crashes-win32-x64-soak-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/zan-crashes/**/*.dmp
+            ${{ runner.temp }}/zan-crashes/**/*.json
+          retention-days: 3
+
+  budget:
+    name: Wall clock
+    needs: [desktop, soak]
+    if: always() && (inputs.version != '' || inputs.repeats != '1' || inputs.suites != 'all')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check both desktops
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+          ZAN_VERSION: ${{ inputs.version }}
+          TRACE_ID: ${{ inputs.trace_id }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
+          SOAK_REPEATS: ${{ inputs.repeats }}
+          SOAK_SUITES: ${{ inputs.suites }}
+        run: |
+          if [[ "${SOAK_REPEATS}" == "1" && "${SOAK_SUITES}" == "all" ]]; then
+            test "${{ needs.desktop.result }}" = success
+            test "${{ needs.soak.result }}" = skipped
+          else
+            test "${{ needs.soak.result }}" = success
+            test "${{ needs.desktop.result }}" = skipped
+          fi
+          python3 .github/scripts/browser_desktops.py check "$PLATFORM" "$ART_ID" "$DIGEST"
+
+  extended_smoke:
+    name: extended_smoke
+    if: inputs.version == '' && inputs.repeats == '1' && inputs.suites == 'all' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.extended_smoke == 'true') || (github.event_name == 'merge_group' && inputs.run_extended_smoke))
+    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
+    timeout-minutes: 8
+    env:
+      ZAN_VERSION: ${{ inputs.version }}
+      ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
+    steps:
+      - name: Disable Spotlight
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # mdutil can block for tens of seconds. Let it finish during checkout.
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZAN_CO_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ws="$GITHUB_WORKSPACE"
+          sha="$(printf '%s' "$GITHUB_SHA" | tr 'A-F' 'a-f')"
+          ref="${GITHUB_REF:-}"
+          event="${ZAN_CO_EVENT:-}"
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid GITHUB_SHA: $sha" >&2
+            exit 1
+          fi
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          unset GH_TOKEN
+          t0="$(now_ms)"
+          git init -q "$ws"
+          git -C "$ws" config --local gc.auto 0
+          if git -C "$ws" remote | grep -qx origin; then
+            git -C "$ws" remote set-url origin "$url"
+          else
+            git -C "$ws" remote add origin "$url"
+          fi
+          t_fetch="$(now_ms)"
+          targets=()
+          case "$event" in
+            pull_request|merge_group)
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              targets+=("$sha")
+              ;;
+            *)
+              targets+=("$sha")
+              [ -z "$ref" ] || targets+=("+${ref}:refs/remotes/origin/ci-head")
+              ;;
+          esac
+          fetched=""
+          last_err=""
+          for attempt in 1 2 3; do
+            for tgt in ${targets[@]+"${targets[@]}"}; do
+              if GIT_CONFIG_COUNT=1 \
+                 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+                 GIT_TERMINAL_PROMPT=0 \
+                 GCM_INTERACTIVE=never \
+                 git -c protocol.version=2 -C "$ws" fetch --no-tags --no-recurse-submodules --depth=1 origin "$tgt"; then
+                cand="$(git -C "$ws" rev-parse FETCH_HEAD | tr 'A-F' 'a-f')"
+                if [ "$cand" = "$sha" ]; then
+                  fetched="$cand"
+                  break
+                fi
+                last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              else
+                last_err="git fetch $tgt failed ($?)"
+              fi
+            done
+            if [ "$fetched" = "$sha" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "checkout retry ${attempt}/3 after: $last_err"
+              sleep 2
+            fi
+          done
+          unset auth
+          if [ "$fetched" != "$sha" ]; then
+            echo "::error::Checkout failed after 3 attempts: $last_err" >&2
+            exit 1
+          fi
+          t_co="$(now_ms)"
+          git -C "$ws" checkout --force FETCH_HEAD
+          head="$(git -C "$ws" rev-parse HEAD | tr 'A-F' 'a-f')"
+          if [ "$head" != "$sha" ]; then
+            echo "::error::Checkout HEAD $head != GITHUB_SHA $sha" >&2
+            exit 1
+          fi
+          t_end="$(now_ms)"
+          echo "[timing] checkout init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms head=$head"
+
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows' && inputs.version == ''
+        uses: ./.github/actions/win-disable-defender
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore preinstalled pip site-packages
+        id: pip_cache
+        if: inputs.version == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+      - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
+        id: verify_artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+          PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}
+          PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
+            export ZAN_GIT_BASH
+          fi
+          python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST"
+
+      - name: Prepare browser
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          platform: ${{ inputs.platform }}
+          version: ${{ inputs.version }}
+
+      - name: Extended desktop smoke
+        timeout-minutes: 3
+        shell: bash
+        env:
+          ZAN_ENGINE_STAGE_ROOT: ${{ runner.temp }}/zan-engine-stage
+        run: python ui/scripts/real_browser/profiles.py --suite extended_smoke --ui "$CANDIDATE"
+
+      - name: Clean staged browser app
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/zan-engine-stage"
+
+      - name: Summarize Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        env:
+          SUITE: extended_smoke
+        run: python ui/scripts/real_browser/crash_artifacts.py
+
+      - name: Upload Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-crashes-win32-x64-extended-smoke-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/zan-crashes/**/*.dmp
+            ${{ runner.temp }}/zan-crashes/**/*.json
+          retention-days: 3

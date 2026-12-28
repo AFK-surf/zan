@@ -1,0 +1,203 @@
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 8efc130eb69255aa36fa0ba4aa317ab60b539d81..79ba93ff5823ea80a41ad1bc55df9ee4496ba48a 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -478,6 +478,7 @@ if (!is_android) {
+   source_set("browser_tabrestore") {
+     public = [ "browser_tabrestore.h" ]
+     public_deps = [
++      "//chrome/browser/ui/zan:session_placement",
+       "//base",
+       "//components/sessions",
+     ]
+@@ -547,6 +548,7 @@ if (!is_android) {
+     sources = [ "browser_live_tab_context.cc" ]
+     public_deps = [ ":browser_live_tab_context" ]
+     deps = [
++      "//chrome/browser/ui/zan:session_placement",
+       ":browser_commands",
+       ":browser_init_state",
+       ":browser_tab_strip",
+@@ -676,6 +678,7 @@ if (!is_android) {
+     sources = [ "browser_command_controller.cc" ]
+     public_deps = [ ":browser_command_controller" ]
+     deps = [
++      "//chrome/browser/ui/zan:zan_hooks",
+       ":accelerator_table",
+       ":browser_actions",
+       ":browser_commands",
+@@ -822,10 +825,12 @@ if (!is_android) {
+     ]
+   }
+ 
++  # ZAN_UI_BUILD_GN_V2
+   source_set("browser_commands_impl") {
+     sources = [ "browser_commands.cc" ]
+     public_deps = [ ":browser_commands" ]
+     deps = [
++      "//chrome/browser/ui/zan:zan_hooks",
+       ":accelerator_utils_headers",
+       ":browser_command_controller",
+       ":browser_init_state",
+@@ -1569,6 +1574,7 @@ source_set("ui_features") {
+     "//extensions/buildflags",
+   ]
+   deps = [
++    "//chrome/browser/ui/zan:zan_switches",
+     "//chrome/common:chrome_features",
+     "//components/search",
+     "//components/webui/flags",
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index 9c46985bfe3665eca7790d4a3113e947ddeb2e66..1ecd404e6688a953a01d634031877b9274be71bd 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_command_controller.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
+ 
+ #include <stddef.h>
+ 
+@@ -678,6 +679,13 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+ 
+   DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+ 
++  // ZAN_SHORTCUT_INTERCEPT_V2: Intercept BEFORE CommandActionUpdater
++  // dispatches M159 BrowserActions (which bypass HandleCommandWithDisposition
++  // for IDC_NEW_TAB, IDC_FOCUS_LOCATION, IDC_FOCUS_SEARCH, IDC_OPTIONS, etc.).
++  if (zan::TryHandleBrowserShortcut(browser_, id)) {
++    return true;
++  }
++
+   return command_updater_->ExecuteCommandWithDisposition(
+       id, disposition, std::move(context), time_stamp);
+ }
+diff --git a/chrome/browser/ui/cocoa/BUILD.gn b/chrome/browser/ui/cocoa/BUILD.gn
+index 67df703c0202239ab9e459600f05f60d70de7562..957f6a7df5653431283337b962aa82ba954c0c46 100644
+--- a/chrome/browser/ui/cocoa/BUILD.gn
++++ b/chrome/browser/ui/cocoa/BUILD.gn
+@@ -127,7 +127,10 @@ source_set("cocoa") {
+     "//chrome/browser:command_updater_impl",
+     "//chrome/browser:global_keyboard_shortcuts_mac",
+     "//chrome/browser:primitives",
++    "//chrome/browser/app_mode",
+     "//chrome/browser/apps/platform_apps",
++    "//chrome/browser/ui/zan:zan_custom_shortcuts",
++    "//chrome/browser/ui/zan:zan_switches",
+     "//chrome/browser/bookmarks",
+     "//chrome/browser/devtools",
+     "//chrome/browser/favicon",
+diff --git a/chrome/browser/ui/cocoa/accelerators_cocoa.mm b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
+index 7182077016dc6e932a039a6f0fd75f939dca50a9..557a4a1be5379f72b2a69ce46b5a9a13ce144c2e 100644
+--- a/chrome/browser/ui/cocoa/accelerators_cocoa.mm
++++ b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
+@@ -15,6 +15,8 @@
+ #include "base/memory/singleton.h"
+ #include "build/branding_buildflags.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/app_mode/app_mode_utils.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "printing/buildflags/buildflags.h"
+ #import "ui/base/accelerators/platform_accelerator_cocoa.h"
+ #import "ui/events/cocoa/cocoa_event_utils.h"
+@@ -46,7 +48,6 @@
+     {IDC_PASTE, ui::EF_COMMAND_DOWN, ui::VKEY_V},
+     {IDC_PRINT, ui::EF_COMMAND_DOWN, ui::VKEY_P},
+     {IDC_RESTORE_TAB, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_T},
+-    {IDC_SAVE_PAGE, ui::EF_COMMAND_DOWN, ui::VKEY_S},
+     {IDC_SHOW_BOOKMARK_BAR, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
+      ui::VKEY_B},
+     {IDC_SHOW_BOOKMARK_MANAGER, ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN,
+@@ -119,6 +120,22 @@
+     {IDC_NEW_SPLIT_TAB, ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN, ui::VKEY_N},
+ };
+ 
++// Both the File/View menu builder and GetDefaultMacAcceleratorForCommandId
++// read this map. Do not also register these as hidden shortcuts.
++void UpdateSidebarAccelerators(AcceleratorsCocoa::AcceleratorMap& map) {
++  const bool sidebar =
++      !is_for_pwa && zan::IsShellEnabled() && !IsRunningInForcedAppMode();
++  if (sidebar) {
++    map[IDC_TOGGLE_VERTICAL_TABS] =
++        ui::Accelerator(ui::VKEY_S, ui::EF_COMMAND_DOWN);
++    map[IDC_SAVE_PAGE] =
++        ui::Accelerator(ui::VKEY_S, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN);
++  } else {
++    map.erase(IDC_TOGGLE_VERTICAL_TABS);
++    map[IDC_SAVE_PAGE] = ui::Accelerator(ui::VKEY_S, ui::EF_COMMAND_DOWN);
++  }
++}
++
+ ui::Accelerator AcceleratorForCloseWindow() {
+   int modifiers = ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN;
+ 
+@@ -145,6 +162,7 @@
+     CHECK(result.second, base::NotFatalUntil::M162);
+   }
+ 
++  UpdateSidebarAccelerators(accelerators_);
+   accelerators_[IDC_CLOSE_WINDOW] = AcceleratorForCloseWindow();
+ 
+   auto result = accelerators_.insert(
+@@ -171,6 +189,7 @@
+   is_for_pwa = flag;
+ 
+   if (singleton_exists) {
++    UpdateSidebarAccelerators(GetInstance()->accelerators_);
+     GetInstance()->accelerators_[IDC_CLOSE_WINDOW] =
+         AcceleratorForCloseWindow();
+   }
+diff --git a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
+index d60c0876abe85e1b05d350b942cf10560ec68891..6c7ddc7801d2c00a917725f052595dbbff9cce62 100644
+--- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
++++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
+@@ -8,6 +8,9 @@
+ #include "base/check.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/global_keyboard_shortcuts_mac.h"
++#include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
++#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window_host.mojom.h"
+@@ -99,6 +102,13 @@ - (BOOL)eventHandledByViewsFocusManager:(NSEvent*)event
++  if (zan::IsShellEnabled() &&
++      (zan::IsShortcutRecordingActive() ||
++       (!result.from_main_menu &&
++        zan::IsCustomShortcutDisplacedCommand(result.chrome_command)))) {
++    return ui::PerformKeyEquivalentResult::kUnhandled;
++  }
+   // Ignore new tab/window events if |event| is a key repeat to prevent
+   // users from accidentally opening too many empty tabs or windows.
+   if (event.isARepeat && (result.chrome_command == IDC_NEW_TAB ||
++                          result.chrome_command == IDC_TOGGLE_VERTICAL_TABS ||
+                           result.chrome_command == IDC_NEW_WINDOW ||
+                           result.chrome_command == IDC_NEW_INCOGNITO_WINDOW)) {
+     return ui::PerformKeyEquivalentResult::kDrop;
+@@ -166,7 +176,23 @@ - (ui::PerformKeyEquivalentResult)postPerformKeyEquivalent:(NSEvent*)event
+       // reserved. As such, we let all events with main menu keyEquivalents be
+       // handled by the main menu.
+       if (result.from_main_menu) {
+-        return ui::PerformKeyEquivalentResult::kPassToMainMenu;
++        if (!zan::IsShellEnabled() ||
++            !zan::ShouldBypassMainMenuThrottleInPostKeyEquivalent(
++                result.chrome_command)) {
++          return ui::PerformKeyEquivalentResult::kPassToMainMenu;
++        }
++        bool was_executed = false;
++        bridge->host()->ExecuteCommand(
++            result.chrome_command,
++            ui::mojom::WindowOpenDisposition::kCurrentTab,
++            /*is_before_first_responder=*/false, &was_executed);
++        return was_executed ? ui::PerformKeyEquivalentResult::kHandled
++                            : ui::PerformKeyEquivalentResult::kPassToMainMenu;
++      }
++      if (zan::IsShellEnabled() &&
++          (zan::IsShortcutRecordingActive() ||
++           zan::IsCustomShortcutDisplacedCommand(result.chrome_command))) {
++        return ui::PerformKeyEquivalentResult::kUnhandled;
+       }
+ 
+       bool was_executed = false;

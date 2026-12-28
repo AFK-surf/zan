@@ -1,0 +1,75 @@
+// Settings' pages: Profiles and Spaces are pages of their own beside General (General, Profiles, Spaces, Boosts,
+// Shortcuts, About), each showing its own list alone; the search goes to them, and a narrow window's strip reaches them.
+
+import "lg"
+import "ui"
+import "view"
+
+test "Settings pages: Profiles and Spaces are their own pages after General, each with its list alone; the search and a narrow strip reach them (Light+Dark)" {
+  with_zan_test_globals(fn() {
+    let mut id = 19600
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      id += 1
+      let calls : Array[String] = []
+      let (t, store) = rows_open(id, "all", calls=calls)
+      if dark {
+        store.apply_snapshot(parse_snapshot_json(look_snapshot(true, "up-to-date", "all").replace("\"windowId\":\"w-look\"", "\"windowId\":\"w-look-\{id}\"")))
+        t.run_for(400.0)
+        t.draw()
+      }
+      // The pages down the list, a row (36pt) apart, in their order.
+      let names = ["General", "Profiles", "Spaces", "Boosts", "Shortcuts", "About"]
+      let (x0, y0, _, _) = t.get(view::Role::Button, label="General").rect
+      for i, name in names {
+        let (x, y, _, _) = t.get(view::Role::Button, label=name).rect
+        debug_assert(x == x0 && y == y0 + 36.0 * i.to_double(), "\{tone}: \{name} is row \{i} of the pages (\{x},\{y} from \{x0},\{y0})")
+      }
+      let on_profiles = fn() { t.query(view::Role::TextField, label="New Profile Name") is Some(_) && t.query(view::Role::Button, label="Rename Profile Work") is Some(_) }
+      let on_spaces = fn() { t.query(view::Role::TextField, label="New Space Name") is Some(_) && t.query(view::Role::Button, label="Switch to Space Reading") is Some(_) }
+      let on_general = fn() { t.query(view::Role::Radio, label="Light") is Some(_) && t.query(view::Role::TextField, label="New Folder Name") is Some(_) }
+      // General keeps neither list.
+      debug_assert(on_general() && !on_profiles() && !on_spaces(), "\{tone}: General has no Profiles or Spaces list")
+      settings_page(t, "Profiles")
+      debug_assert(on_profiles() && !on_spaces() && !on_general() && t.find_last("Profiles") is Some(_), "\{tone}: the Profiles page, its list alone")
+      lg::assert_apple_ui(t, label="zan-settings-page-profiles-" + tone, allow_large_overlay=true)
+      settings_page(t, "Spaces")
+      debug_assert(on_spaces() && !on_profiles() && !on_general(), "\{tone}: the Spaces page, its list alone")
+      lg::assert_apple_ui(t, label="zan-settings-page-spaces-" + tone, allow_large_overlay=true)
+      calls.clear()
+      t.click(view::Role::Button, label="Switch to Space Reading")
+      debug_assert(calls.length() == 1, "\{tone}: a Space switched to from its page: \{calls.join(",")}")
+      // The search, from General: a word of Profiles or Spaces goes to that page, and cleared comes back.
+      settings_page(t, "General")
+      let search = fn(q : String) {
+        t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
+        t.run_for(300.0)
+        t.draw()
+      }
+      search("rename")
+      debug_assert(on_profiles() && !on_general(), "\{tone}: `rename` goes to Profiles")
+      search("workspace")
+      debug_assert(on_spaces() && !on_general(), "\{tone}: `workspace` goes to Spaces")
+      search("general")
+      debug_assert(t.query(view::Role::Radio, label="Light") is Some(_) && !on_profiles() && !on_spaces(), "\{tone}: `general` is General alone")
+      search("")
+      debug_assert(on_general(), "\{tone}: cleared, back on General")
+      t.dispose()
+      // Under 640pt the six names lie along one strip, and it reaches both pages.
+      id += 1
+      let (n, _) = rows_open(id, "all", w=560.0, h=760.0)
+      let (_, sy, _, _) = n.get(view::Role::Button, label="General").rect
+      let mut last_x = -1.0
+      for name in names {
+        let (x, y, w, _) = n.get(view::Role::Button, label=name).rect
+        debug_assert(y == sy && x > last_x && w >= 64.0, "\{tone}: \{name} in the strip, room for its name (\{x},\{y} \{w} wide)")
+        last_x = x
+      }
+      settings_page(n, "Spaces")
+      debug_assert(n.query(view::Role::TextField, label="New Space Name") is Some(_), "\{tone}: Spaces from the strip")
+      settings_page(n, "Profiles")
+      debug_assert(n.query(view::Role::TextField, label="New Profile Name") is Some(_), "\{tone}: Profiles from the strip")
+      n.dispose()
+    }
+  })
+}

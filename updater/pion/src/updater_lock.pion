@@ -1,0 +1,101 @@
+///| Lock files shared with the Go updater. Querying a relaunch holder never
+///| tries to acquire a lock, so the watcher cannot race with the owner.
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "os"
+
+fn initialize_updater_lock(w : World, file : fs::File, publish_pid : Bool) -> Result[Bool, ioerr::IoError] {
+  let metadata = fs::file_metadata(w, file)?
+  if !(metadata.kind is fs::FileKind::File) {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "updater lock must be a regular file"))
+  }
+  if !fs::try_lock(w, file)? { return Ok(false) }
+  if publish_pid {
+    match fs::mark_lock_owner(w, file) {
+      Ok(_) => ()
+      // Darwin's own BSD flock can conflict with F_SETLK. Its F_GETLK
+      // still detects the flock; readers obtain the PID from this file.
+      Err(e) => if !ioerr::is_would_block(e) { return Err(e) }
+    }
+    fs::set_len(w, file, 0L)?
+    fs::write_str(w, file, os::pid(w).to_string() + "\n")?
+  }
+  Ok(true)
+}
+
+pub fn try_updater_lock(
+  w : World, path : String, publish_pid : Bool = false, inherit_acl : Bool = false,
+) -> Result[Option[fs::File], String] {
+  // Windows machine-level admin directories (e.g. ProgramData\Zan\Updater) are
+  // protected by an AdminOnly DACL; passing a 0077-clear mode on Windows would
+  // replace inheritance with a per-user TokenUser DACL and fail win_ops checks.
+  let dir_mode = if inherit_acl && os::is_windows() { 493 } else { 448 } // 0755 vs 0700
+  let file_mode = if inherit_acl && os::is_windows() { 420 } else { 384 } // 0644 vs 0600
+  fs_result(fs_ops::mkdir_p(path_dir(path), mode=dir_mode))?
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, nonblock: true, mode: file_mode }
+  let file = io_result(fs::open(w, path, opts))?
+  match initialize_updater_lock(w, file, publish_pid) {
+    Ok(true) => Ok(Some(file))
+    Ok(false) => {
+      let _ = fs::close(w, file)
+      Ok(None)
+    }
+    Err(e) => {
+      let _ = fs::close(w, file)
+      Err(e.message)
+    }
+  }
+}
+
+// Some(0) means a holder exists even though its PID is not available.
+pub fn updater_lock_owner(w : World, path : String) -> Result[Option[Int], String] {
+  let file = match fs::open_read_nofollow(w, path) {
+    Ok(f) => f
+    Err(e) => if ioerr::is_not_found(e) { return Ok(None) } else { return Err(e.message) }
+  }
+  let result = match fs::lock_owner(w, file) {
+    Ok(fs::LockOwner::Unlocked) => Ok(None)
+    Ok(fs::LockOwner::Locked(pid)) => Ok(Some(pid))
+    Ok(fs::LockOwner::LockedUnknownPid) => {
+      let buffer = Bytes::new(32)
+      let pid = match fs::read_into(w, file, buffer, 0, buffer.length()) {
+        Ok(n) => match parse_go_atoi(trim_go_space(buffer.slice(0, n).to_string())) {
+          Some(p) => if p > 0L && p <= 2147483647L { p.to_int() } else { 0 }
+          None => 0
+        }
+        Err(_) => 0
+      }
+      Ok(Some(pid))
+    }
+    Err(e) => Err(e.message)
+  }
+  let _ = fs::close(w, file)
+  result
+}
+
+// A failed close must never turn a committed publication into an error that
+// causes the caller to delete the directory now referenced by pending.json.
+fn with_update_lock[T](
+  w : World, path : String, action : () -> Result[T, String], retries : Int = 0, busy : Option[T] = None,
+  inherit_acl : Bool = false,
+) -> Result[T, String] {
+  for attempt in 0..<(retries + 1) {
+    if try_updater_lock(w, path, inherit_acl=inherit_acl)? is Some(lock) {
+      let result = action()
+      let _ = fs::close(w, lock)
+      return result
+    }
+    if attempt < retries { sleep_ms(w, 25) }
+  }
+  match busy {
+    Some(value) => Ok(value)
+    None => Err("another update operation is in progress")
+  }
+}
+
+fn with_apply_lock[T](
+  w : World, user_data : String, action : () -> Result[T, String], retries : Int = 0, busy : Option[T] = None,
+) -> Result[T, String] {
+  with_update_lock(w, path_join(user_data, "updates/apply.lock"), action, retries=retries, busy=busy)
+}

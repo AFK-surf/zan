@@ -1,0 +1,44 @@
+///| Archive writers refuse sources changed after the scan and invalid outputs.
+import "crypto"
+import "fs"
+import "fs_ops"
+
+fn pack_entry(path : String, content : String) -> BundleEntry {
+  let hash = crypto::Sha256::new()
+  hash.update(content.to_bytes())
+  BundleEntry::{
+    path, kind: fs_ops::FileKind::File, executable: false, size: content.length().to_int64(),
+    sha256: hash.finalize_hex(), link_target: "",
+  }
+}
+
+test "packing refuses files that grew or were rewritten after the scan" (w : World) {
+  let root = mk_tmp(w, "pack-changed")
+  let sink = fn(_ : Bytes) -> Result[Unit, String] { Ok(()) }
+  write_fake(w, path_join(root, "same"), "abc")
+  must_ok(pack_file_chunks(root, pack_entry("same", "abc"), sink))
+  write_fake(w, path_join(root, "grown"), "abcde")
+  debug_assert(pack_file_chunks(root, pack_entry("grown", "abc"), sink) is Err("file changed during packing: grown"), "grown file")
+  write_fake(w, path_join(root, "shrunk"), "ab")
+  debug_assert(pack_file_chunks(root, pack_entry("shrunk", "abc"), sink) is Err("file changed during packing: shrunk"), "shrunk file")
+  write_fake(w, path_join(root, "rewritten"), "xyz")
+  debug_assert(pack_file_chunks(root, pack_entry("rewritten", "abc"), sink) is Err("file changed during packing: rewritten"), "same size, new bytes")
+  write_fake(w, path_join(root, "empty"), "")
+  must_ok(pack_file_chunks(root, pack_entry("empty", ""), sink))
+  let _ = fs::remove_all(w, root)
+}
+
+test "packing needs a file destination and leaves no partial archive" (w : World) {
+  let root = mk_tmp(w, "pack-destination")
+  let source = path_join(root, "Zan")
+  write_fake(w, path_join(source, "index"), "x")
+  for destination in ["", path_join(root, "out") + "/", path_join(root, "out") + "\\"] {
+    debug_assert(pack_bundle_archive(w, source, destination, BundleArchive::TarGz) is Err("archive destination must name a file"), "directory destination")
+  }
+  debug_assert(fs::stat(w, path_join(root, "out")).is_err(), "nothing created")
+  must_ok(fs_result(fs_ops::symlink("index", path_join(source, "alias"))))
+  let refused = path_join(root, "linked.zip")
+  debug_assert(pack_bundle_archive(w, source, refused, BundleArchive::Zip) is Err(_), "ZIP refuses links")
+  debug_assert(fs::stat(w, refused).is_err(), "partial archive removed")
+  let _ = fs::remove_all(w, root)
+}

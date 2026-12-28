@@ -1,0 +1,214 @@
+import "ui"
+import "lg"
+
+// The three small filled bands on the folder face, in paint order.
+fn folder_drawn_dots(t : ui::Tester) -> Array[(Double, Double, Double)] {
+  guard t.find("Design System") is Some((_, cy)) else { panic("missing folder heading") }
+  let dots : Array[(Double, Double, Double)] = []
+  for band in t.drawn_shapes() {
+    let (x,y,w,h,half,ink) = band
+    if half == 0.0 && x < 40.0 && (y+h/2.0-cy).abs() < 6.0 &&
+      w > 2.5 && w < 5.0 && h > 2.5 && h < 5.0 && (ink & 255L) > 0L {
+      dots.push((x+w/2.0, y+h/2.0, (ink & 255L).to_double()/255.0))
+    }
+  }
+  dots
+}
+
+test "Folder hierarchy: the active child and three dots survive collapse with the Zen indent" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(1831, fn(_,_) { () }, fn(_,_,_,_) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=230.0, h=560.0, theme=lg::ui_theme, scale=4.0)
+      let snapshot = fn(active : Int, closed : Bool) {
+        let json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":" + active.to_string() +
+          ",\"darkMode\":" + dark.to_string() + ",\"spaces\":[{\"id\":\"work\",\"profileId\":\"Default\"}]," +
+          "\"folders\":[{\"id\":\"design\",\"name\":\"Design System\",\"spaceId\":\"work\",\"collapsed\":" + closed.to_string() + "}]," +
+          "\"tabs\":[{\"id\":1,\"title\":\"Peer tab\",\"pinned\":true,\"spaceId\":\"work\"},{\"id\":2,\"title\":\"Child tab\",\"folderId\":\"design\",\"spaceId\":\"work\"},{\"id\":3,\"title\":\"Sibling tab\",\"folderId\":\"design\",\"spaceId\":\"work\"}]}"
+        store.apply_snapshot(parse_snapshot_json(json))
+      }
+      for closed in [false,true] {
+        for active in [1,2,3,1] {
+          snapshot(active,closed)
+          t.run_for(400.0)
+          let marked = closed && active != 1
+          debug_assert(folder_drawn_dots(t).length() == (if marked { 3 } else { 0 }), "folded folder marks its active child with three dots")
+          for child in [2,3] {
+            let name = if child == 2 { "Child tab" } else { "Sibling tab" }
+            let visible = !closed || active == child
+            debug_assert((t.query(.Tab,label=name) is Some(_)) == visible, "only the selected child remains in a closed folder")
+            if visible {
+              guard t.find(name) is Some((_, row_y)) else { panic("visible child has no title") }
+              debug_assert((zen_tile_x(t,row_y)-31.5).abs()<0.1, "child icon starts at 2x-aligned 31.5 DIP")
+              for bounds in t.words() {
+                let (word,x,_,_,_,_) = bounds
+                if word == name { debug_assert((x-57.5).abs()<0.1, "child title starts at 2x-aligned 57.5 DIP") }
+              }
+            }
+          }
+        }
+      }
+      // The two filled vector faces share a stroke. Its width changes with the same
+      // transform as the face, giving a geometric clock independent of item layout.
+      let has_colored_face = fn() -> Bool {
+        guard t.find("Design System") is Some((_, cy)) else { return false }
+        for band in t.drawn_shapes() {
+          let (x,y,w,h,half,color) = band
+          if x < 32.0 && w > 10.0 && y < cy && y+h > cy && half == 0.0 {
+            // The 8-bit compositor and Pion round intermediate color mixes differently.
+            let expected = if dark { 0x00001FFFL } else { 0xC7F1FFFFL }
+            let channel = fn(c : Int64, shift : Int) -> Int { ((c >> shift) & 255L).to_int() }
+            if (channel(color,24)-channel(expected,24)).abs() <= 2 &&
+              (channel(color,16)-channel(expected,16)).abs() <= 2 &&
+              (channel(color,8)-channel(expected,8)).abs() <= 2 { return true }
+          }
+        }
+        false
+      }
+      debug_assert(has_colored_face(), "the default Space uses a colored folder face in both themes")
+      let stroke = fn() -> Double {
+        guard t.find("Design System") is Some((_, cy)) else { panic("missing folder heading") }
+        for band in t.drawn_shapes() {
+          let (x,y,w,h,half,_) = band
+          if x < 32.0 && w > 10.0 && y < cy && y+h > cy && half > 0.0 { return half }
+        }
+        panic("missing painted folder stroke")
+      }
+      snapshot(2,true)
+      t.run_for(400.0)
+      let shut = stroke()
+      let origin = folder_drawn_dots(t)[0]
+      snapshot(2,false)
+      t.run_for(300.0)
+      let open = stroke()
+      // Zen 1.25.1b, 28pt icon. Each sample is opacity, first dot displacement from
+      // its closed center, and center-to-center pitch, from the front SVG's matrix.
+      let sample = fn(alpha : Double, dx : Double, dy : Double, pitch : Double) {
+        let progress = (shut-stroke())/(shut-open)
+        debug_assert((progress-(1.0-alpha)).abs()<0.018, "folder face progress: " + progress.to_string() + ", expected " + (1.0-alpha).to_string())
+        let dots = folder_drawn_dots(t)
+        debug_assert(dots.length()==3, "all three dots are painted during the turn")
+        for i in 0..<3 {
+          let (x,y,opacity) = dots[i]
+          debug_assert((opacity-alpha).abs()<0.018, "dot opacity follows the turn: " + opacity.to_string())
+          debug_assert((x-origin.0-dx-pitch*i.to_double()).abs()<0.15 && (y-origin.1-dy).abs()<0.15,
+            "dot center follows the front face: " + x.to_string() + ", " + y.to_string())
+        }
+      }
+      snapshot(2,true)
+      t.run_for(15.0)
+      sample(0.0055, 2.091, -0.413, 3.529)
+      t.run_for(35.0)
+      sample(0.0993, 1.904, -0.374, 3.588)
+      t.run_for(50.0)
+      sample(0.6402, 0.768, -0.149, 3.924)
+      t.run_for(50.0)
+      sample(0.8595, 0.298, -0.058, 4.061)
+      t.run_for(150.0)
+      snapshot(2,false)
+      t.run_for(15.0)
+      sample(0.9945, 0.012, -0.002, 4.145)
+      t.run_for(35.0)
+      sample(0.9007, 0.210, -0.041, 4.086)
+      t.run_for(50.0)
+      sample(0.3598, 1.365, -0.266, 3.750)
+      t.run_for(50.0)
+      sample(0.1405, 1.820, -0.357, 3.613)
+      snapshot(2,true)
+      t.run_for(300.0)
+      snapshot(2,false)
+      t.run_for(100.0)
+      sample(0.3598, 1.365, -0.266, 3.750)
+      snapshot(2,true)
+      t.run_for(100.0)
+      sample(0.9290, 0.150, -0.030, 4.104)
+      t.run_for(93.0)
+      debug_assert((shut-stroke()).abs()<0.000001, "a turn reversed at 100 ms returns to rest within 193 ms")
+      t.dispose()
+    }
+  })
+}
+
+test "Nested folders: tree order, per-level Zen indent, collapsed ancestor active child, and New Subfolder" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(1832, fn(m, p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme, scale=2.0)
+    let snap = fn(active : Int, root_closed : Bool, sub_closed : Bool) {
+      let json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":" + active.to_string() +
+        ",\"darkMode\":false,\"spaces\":[{\"id\":\"work\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[" +
+        "{\"id\":\"f-root\",\"name\":\"Swift Refs\",\"spaceId\":\"work\",\"collapsed\":" + root_closed.to_string() + "}," +
+        "{\"id\":\"f-blogs\",\"name\":\"blogs\",\"spaceId\":\"work\",\"parentId\":\"f-root\",\"collapsed\":" + sub_closed.to_string() + "}," +
+        "{\"id\":\"f-repos\",\"name\":\"Reference Repos\",\"spaceId\":\"work\",\"parentId\":\"f-root\",\"collapsed\":false}" +
+        "]," +
+        "\"tabs\":[" +
+        "{\"id\":1,\"title\":\"Loose\",\"pinned\":true,\"spaceId\":\"work\"}," +
+        "{\"id\":2,\"title\":\"Blog Post\",\"folderId\":\"f-blogs\",\"spaceId\":\"work\"}," +
+        "{\"id\":3,\"title\":\"Blog Sibling\",\"folderId\":\"f-blogs\",\"spaceId\":\"work\"}," +
+        "{\"id\":4,\"title\":\"Swift Repo\",\"folderId\":\"f-repos\",\"spaceId\":\"work\"}" +
+        "]}"
+      store.apply_snapshot(parse_snapshot_json(json))
+      t.run_for(400.0)
+    }
+    // 1. All expanded: tree order & per-level 14pt indent.
+    snap(1, false, false)
+    guard t.find("Swift Refs") is Some((_, ry)) else { panic("missing Swift Refs") }
+    guard t.find("blogs") is Some((_, by)) else { panic("missing blogs") }
+    guard t.find("Blog Post") is Some((_, bty)) else { panic("missing Blog Post") }
+    guard t.find("Reference Repos") is Some((_, rry)) else { panic("missing Reference Repos") }
+    debug_assert(ry < by && by < bty && bty < rry, "DFS tree order: root -> subfolder -> subfolder tab -> sibling subfolder")
+    let mut rx_left = -1.0
+    let mut bx_left = -1.0
+    for bounds in t.words() {
+      let (word, x, _, _, _, _) = bounds
+      if word == "Swift Refs" { rx_left = x }
+      if word == "blogs" { bx_left = x }
+    }
+    debug_assert(rx_left > 0.0 && bx_left > 0.0 && (bx_left - rx_left - 14.0).abs() < 0.2,
+      "depth-1 subfolder indents by 14pt: dx=" + (bx_left - rx_left).to_string())
+    debug_assert((zen_tile_x(t, bty) - (31.5 + 14.0)).abs() < 0.1, "depth-2 tab icon starts at 2x-aligned 45.5 DIP")
+
+    // 2. Root expanded, subfolder collapsed, active tab inside subfolder:
+    //    only the active tab stays visible at depth-2 indent; sibling hidden.
+    snap(2, false, true)
+    debug_assert(t.query(.Tab, label="Blog Post") is Some(_), "active tab survives collapsed subfolder")
+    debug_assert(t.query(.Tab, label="Blog Sibling") is None, "inactive sibling hidden in collapsed subfolder")
+    debug_assert(t.query(.Button, label="Reference Repos") is Some(_), "sibling subfolder still visible")
+
+    // 3. Root collapsed, subfolder expanded, active tab inside subfolder:
+    //    subfolders hidden, active tab shown directly beneath root at depth-1 indent.
+    snap(2, true, false)
+    debug_assert(t.query(.Button, label="blogs") is None, "collapsed root hides child subfolders")
+    debug_assert(t.query(.Button, label="Reference Repos") is None, "collapsed root hides sibling subfolders")
+    debug_assert(t.query(.Tab, label="Blog Post") is Some(_), "active descendant tab survives collapsed root")
+    guard t.find("Blog Post") is Some((_, col_y)) else { panic("missing active descendant tab") }
+    debug_assert((zen_tile_x(t, col_y) - 31.5).abs() < 0.1, "active tab under collapsed root indents to depth 1 (31.5 DIP)")
+
+    // 4. Right-click folder -> New Subfolder -> submits createFolder with parentId.
+    snap(1, false, false)
+    guard t.find("Swift Refs") is Some((fx, fy)) else { panic("missing Swift Refs for context menu") }
+    t.right_click(fx, fy)
+    t.run_for(500.0)
+    t.act(.Button, .Activate, label="New Subfolder in Swift Refs")
+    t.draw()
+    debug_assert(store.new_folder_open.get() && store.new_folder_parent_id.get() == "f-root", "New Subfolder opens inline creator targeting parent")
+    t.type_text("Tutorials")
+    t.key(ui::key_enter)
+    t.draw()
+    debug_assert(
+      calls.contains("createFolder:{\"name\":\"Tutorials\",\"spaceId\":\"work\",\"parentId\":\"f-root\"}"),
+      "New Subfolder emits createFolder with parentId: " + calls.join(","),
+    )
+
+    // 5. Cycle & orphan safety in shell_folder_tree_order.
+    let cyclic : Array[shell_ui::ShellFolderItem] = [
+      shell_ui::ShellFolderItem::{ id: "a", name: "A", collapsed: false, parent_id: "b" },
+      shell_ui::ShellFolderItem::{ id: "b", name: "B", collapsed: false, parent_id: "a" },
+      shell_ui::ShellFolderItem::{ id: "c", name: "Orphan", collapsed: false, parent_id: "missing" },
+    ]
+    let ordered = shell_ui::shell_folder_tree_order(cyclic)
+    debug_assert(ordered.length() == 3, "cyclic and orphan folders are preserved without hanging")
+    t.dispose()
+  })
+}

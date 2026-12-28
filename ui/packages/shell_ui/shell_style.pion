@@ -1,0 +1,1707 @@
+///| Farview Shell 3 design tokens and small shared pieces.
+///|
+///| The window frame takes the active Space's color (a quiet tint of it, never the raw accent), the sidebar
+///| sits directly on that frame with no box of its own, and the page is the one solid card in the window.
+///| Everything on the frame (tab rows, the address field, favorites) is a translucent white wash over the tint,
+///| so a Space change recolors the whole frame at once.
+
+import "dmath"
+import "headless"
+import "lg"
+import "motion"
+import "paint"
+import "proto"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///| Spacing scale (pt). Every padding, margin, gap, size and corner radius in the shell is one of these.
+pub let SP_0 : Double = 0.0
+pub let SP_2 : Double = 2.0
+pub let SP_4 : Double = 4.0
+pub let SP_6 : Double = 6.0
+pub let SP_8 : Double = 8.0
+pub let SP_10 : Double = 10.0
+pub let SP_12 : Double = 12.0
+pub let SP_16 : Double = 16.0
+pub let SP_20 : Double = 20.0
+pub let SP_24 : Double = 24.0
+pub let SP_32 : Double = 32.0
+pub let SP_40 : Double = 40.0
+pub let SP_48 : Double = 48.0
+pub let SP_64 : Double = 64.0
+pub let SP_96 : Double = 96.0
+pub let SP_128 : Double = 128.0
+pub let SP_160 : Double = 160.0
+
+///| Type scale (pt): caption, footnote, body, callout, headline, title 3, title 1.
+pub let TX_CAPTION : Double = 11.0
+pub let TX_FOOTNOTE : Double = 12.0
+pub let TX_BODY : Double = 13.0
+pub let TX_CALLOUT : Double = 15.0
+pub let TX_HEADLINE : Double = 17.0
+pub let TX_TITLE3 : Double = 22.0
+///| A sidebar row's words (tab titles, the address, folders, New Tab): Zen's 13.75px tab font on macOS.
+pub let TX_ROW : Double = 13.75
+///| Their weight (tab titles, New Tab; a folder's name is heavier).
+pub let TX_ROW_WEIGHT : Int = 500
+
+///| Icon glyph sizes (pt): micro badges, small indicators, compact controls, standard chrome, empty states, hero marks.
+pub let IC_XS : Double = 10.0
+pub let IC_SM : Double = 12.0
+pub let IC_COMPACT : Double = 14.0
+pub let IC_MD : Double = 16.0
+pub let IC_LG : Double = 20.0
+pub let IC_XL : Double = 24.0
+
+///| Height of the sidebar's top row (traffic lights + navigation buttons) and of the compact toolbar.
+pub let SHELL_TOP_ROW_H : Double = SP_40
+///| Address field height (sidebar and compact toolbar): Zen's `--urlbar-height` (36px).
+pub let SHELL_ADDRESS_H : Double = 36.0
+///| Sidebar row wash height (tabs, folders, New Tab): Zen's `--tab-min-height` (36px).
+pub let SHELL_ROW_H : Double = 36.0
+///| A sidebar row's slot: its 36pt wash and Zen's 2pt `--tab-margin-block` above and below it (40pt step).
+pub let SHELL_ROW_SLOT_H : Double = 40.0
+///| Zen's sidebar corner (`--border-radius-medium`: 14px under macOS's `superellipse(1.3)`): tab rows, the address
+///| field, Essentials, folders. Invar draws a corner smooth 1.25 of its radius out (superellipse 1.5), so its 12 (the
+///| ladder's block corner) is the drawn match for Zen's.
+pub let SHELL_ROW_R : Double = 12.0
+///| Split-tab group outer corner radius (`SHELL_ROW_R`), inner padding (3pt), and the half-slot radius concentric with
+///| it (12 - 3 = 9), so the gap between card and half keeps one width round the corner.
+pub let SHELL_SPLIT_GROUP_R : Double = SHELL_ROW_R
+pub let SHELL_SPLIT_GROUP_PAD : Double = 3.0
+pub let SHELL_SPLIT_SLOT_R : Double = SHELL_SPLIT_GROUP_R - SHELL_SPLIT_GROUP_PAD
+///| Centered vertical hairline height between two halves of an inactive split-tab row.
+pub let SHELL_SPLIT_DIVIDER_H : Double = 16.0
+///| Minimum half-slot width to reveal the compact close button on hover (matches Zen's `min-width: 70px`).
+pub let SHELL_SPLIT_CLOSE_MIN_W : Double = 70.0
+///| Trailing title room reserved inside a hovered split-tab half while its compact close button is mounted.
+pub let SHELL_SPLIT_CLOSE_ROOM : Double = 22.0
+///| How far a folder's rows sit in under its name (Zen's `--zen-folder-indent`).
+pub let SHELL_FOLDER_INDENT : Double = 14.0
+///| Visual nesting depth cap so deeply nested folders keep readable titles.
+pub let SHELL_FOLDER_MAX_DEPTH : Int = 8
+///| The room a hovered tab keeps clear at its trailing edge for the close button (its 32pt less the row's own 6pt
+///| trailing padding, plus the button's 2pt inset): the title's box ends at the button's leading edge.
+pub let SHELL_TAB_CLOSE_ROOM : Double = SP_32 - SP_6 + SP_2
+///| Command palette width (Address Bar while editing): 4 x 160.
+pub let SHELL_PALETTE_W : Double = SP_160 * 4.0
+
+fn mix_channel(a : Int64, b : Int64, shift : Int, t : Double) -> Int64 {
+  let ca = ((a >> shift) & 0xFFL).to_double()
+  let cb = ((b >> shift) & 0xFFL).to_double()
+  let v = ca + (cb - ca) * t
+  let r = (v + 0.5).to_int64()
+  (if r < 0L { 0L } else if r > 255L { 255L } else { r }) << shift
+}
+
+///| Mixes two opaque `0xRRGGBBAA` colors (`t = 0` gives `a`), keeping `a`'s alpha.
+pub fn shell_mix(a : Int64, b : Int64, t : Double) -> Int64 {
+  mix_channel(a, b, 24, t) | mix_channel(a, b, 16, t) | mix_channel(a, b, 8, t) | (a & 0xFFL)
+}
+
+///| Mixes two `0xRRGGBBAA` colors alpha and all (a translucent wash easing into another), as CSS transitions them:
+///| on premultiplied channels, so each end weighs in by its own alpha and, laid over any backdrop, the mix is the
+///| plain blend of the two ends laid over it. (Mixed channel by channel, a clear or faint dark wash easing into
+///| the white selected card passed through a half-opaque gray: both rows of a tab switch flashed dark.)
+pub fn shell_mix_rgba(a : Int64, b : Int64, t : Double) -> Int64 {
+  let aa = (a & 0xFFL).to_double()
+  let ba = (b & 0xFFL).to_double()
+  let oa = aa + (ba - aa) * t
+  let alpha = (oa + 0.5).to_int64()
+  if alpha <= 0L {
+    return 0x00000000L
+  }
+  let ch = fn(shift : Int) -> Int64 {
+    let pa = ((a >> shift) & 0xFFL).to_double() * aa
+    let pb = ((b >> shift) & 0xFFL).to_double() * ba
+    let r = ((pa + (pb - pa) * t) / oa + 0.5).to_int64()
+    (if r < 0L { 0L } else if r > 255L { 255L } else { r }) << shift
+  }
+  ch(24) | ch(16) | ch(8) | (if alpha > 255L { 255L } else { alpha })
+}
+
+///| Active Space accent: its theme's first color (falls back to system blue).
+pub fn shell_space_accent(model : ShellModel) -> Int64 {
+  shell_space_theme(model).points[0].rgba
+}
+
+///| The active Space's own color, or None on Paper (which supplies the frame's ground only and has no color of its own).
+fn shell_space_tint(model : ShellModel) -> Option[Int64] {
+  let color = shell_space_accent(model)
+  if proto::space_theme_is_paper_rgba(color) { None } else { Some(color) }
+}
+
+///| The folders' color: the Space's own, or on Paper the browser accent, else the resolved AccentColor of the default
+///| Zen 1.25.1b profile (before face mixing and the SVG contrast filter).
+fn shell_sidebar_accent(model : ShellModel) -> Int64 {
+  shell_space_tint(model).unwrap_or(
+    lg::accent_override_now().unwrap_or(if model.dark() { 0x022954FFL } else { 0x1683FFFFL }),
+  )
+}
+
+///| The color a selection of rows is marked with: the Space's own, or on Paper the system's selection accent
+///| (`lg::surface_for().accent`, the browser accent over it); lifted toward white in dark so a deep Space color still
+///| reads on the dark frame.
+fn shell_selection_hue(model : ShellModel) -> Int64 {
+  let d = model.dark()
+  let base = shell_space_tint(model).unwrap_or(lg::accent_override_now().unwrap_or(lg::surface_for(d).accent))
+  let clean = (base & 0xFFFFFF00L) | 0xFFL
+  if d { shell_mix(clean, 0xFFFFFFFFL, 0.20) } else { clean }
+}
+
+///| A selected row's tint (Cmd/Ctrl and Shift clicks): 12% / 22% of the selection color, under the hover wash.
+pub fn shell_selection_tint(model : ShellModel) -> Int64 {
+  lg::alpha(shell_selection_hue(model), if model.dark() { 0.22 } else { 0.12 })
+}
+
+///| A selected row's 1pt ring, kept by the tab shown too while it is in the selection: what the selection takes in,
+///| apart from the card that says which tab is shown.
+pub fn shell_selection_ring(model : ShellModel) -> Int64 {
+  lg::alpha(shell_selection_hue(model), if model.dark() { 0.70 } else { 0.55 })
+}
+
+///| A private window's washes over its obsidian frame (Arc's Incognito, measured): the address field #313337, a
+///| hovered row #25272B, the selected tab and the raised New Tab #3C3E43; translucent white so they hold over any
+///| ground the window lays them on.
+pub let SHELL_PRIVATE_CONTROL : Int64 = 0xFFFFFF26L
+pub let SHELL_PRIVATE_HOVER : Int64 = 0xFFFFFF19L
+pub let SHELL_PRIVATE_SELECTED : Int64 = 0xFFFFFF3DL
+
+///| Wash for the selected sidebar row and raised surfaces: Zen's `--tab-background-color-selected` (measured on
+///| Zen 1.25.1b: rgba(249, 252, 255, 0.80) light, rgba(198, 207, 216, 0.22) dark).
+pub fn shell_wash_strong(dark : Bool) -> Int64 {
+  if dark { 0xC6CFD838L } else { 0xF9FCFFCDL }
+}
+
+///| The selected tab's card: a crisp high-luminance white card in light (95% white, 2% Space tint) and a lifted
+///| translucent plate in dark (25% white, 6% Space tint) so the active row stays unmistakable across Paper, neutral,
+///| pastel, saturated, and multi-stop gradient themes while keeping >= 5.8:1 title contrast.
+pub fn shell_tab_selected(model : ShellModel) -> Int64 {
+  if shell_private_on() { return SHELL_PRIVATE_SELECTED }
+  let d = model.dark()
+  let base = if d { 0xFFFFFF40L } else { 0xFFFFFFF2L }
+  (shell_mix(base, shell_space_accent(model), if d { 0.06 } else { 0.02 }) & 0xFFFFFF00L) | (base & 0xFFL)
+}
+
+///| Crisp hairline rim for the selected tab card: a subtle dark ink border in light so the white card separates
+///| cleanly from Paper / neutral / pale themes, and a luminous highlight rim in dark to elevate the floating plate.
+pub fn shell_tab_selected_edge(dark : Bool) -> (Double, Int64) {
+  if dark { (lg::hairline_w, 0xFFFFFF38L) } else { (lg::hairline_w, 0x0E161E24L) }
+}
+
+///| Title ink for a sidebar tab row: full-contrast ink on the active tab, dimmed ink on unloaded/discarded tabs,
+///| and a softer resting ink on inactive live tabs (rising to frame ink on hover) so the active row reads at a glance
+///| while every state keeps >= 4.5:1 WCAG contrast across all Space themes.
+pub fn shell_tab_title_ink(dark : Bool, paper : Bool, active : Bool, hovered : Bool, dimmed : Bool) -> Int64 {
+  if active {
+    if dark { 0xFFFFFFFFL } else { 0x0B0F14FFL }
+  } else if dimmed {
+    sidebar_dimmed_ink(dark, paper)
+  } else if hovered {
+    shell_frame_ink(dark)
+  } else if dark {
+    0xE1E5EABDL
+  } else {
+    0x0E161EB8L
+  }
+}
+
+///| Wash for resting surfaces on the sidebar frame (Essentials, the address field at rest): Zen's
+///| `--zen-toolbar-element-bg`, 8% / 15% of the 0.9 toolbar ink (rgba(14, 22, 30, 0.07) / rgba(225, 229, 234, 0.135)).
+pub fn shell_wash(dark : Bool) -> Int64 {
+  if dark { 0xE1E5EA22L } else { 0x0E161E12L }
+}
+
+///| The default Paper sidebar's 7% tinted ink wash leaves the paper texture visible.
+fn sidebar_control_wash(dark : Bool, paper : Bool) -> Int64 {
+  if shell_private_on() { return SHELL_PRIVATE_CONTROL }
+  if paper && !dark { 0x221D1712L } else { shell_wash(dark) }
+}
+
+///| Zen uses 63% effective toolbar ink for the workspace and New Tab labels.
+///| Paper's dimmed ink uses 70% to retain 4.5:1 over the darkest grain and wash.
+fn sidebar_dimmed_ink(dark : Bool, paper : Bool) -> Int64 {
+  if !paper { return shell_frame_ink_secondary(dark) }
+  if dark { 0xF5EDE4B3L } else { 0x241B12B3L }
+}
+
+///| Ink of words on the frame (tab titles, the address, folder names): Zen's toolbar ink, 0.9 of its color.
+pub fn shell_frame_ink(dark : Bool) -> Int64 {
+  if dark { 0xE1E5EAE6L } else { 0x0E161EE6L }
+}
+
+///| Hover wash for rows and icon buttons on the frame: Zen's `--toolbarbutton-background-color-hover`, 7% of
+///| #101010 (light) or #E2E2E2 (dark).
+pub fn shell_wash_hover(dark : Bool) -> Int64 {
+  if shell_private_on() { return SHELL_PRIVATE_HOVER }
+  if dark { 0xE2E2E212L } else { 0x10101012L }
+}
+
+///| The held tab's dragged copy: the selected card (`shell_tab_selected`) laid whole over the sidebar's ground, so it
+///| reads as the active row on bare sidebar and hides the rows it passes over (never their words through it).
+pub fn shell_drag_ghost_ground(model : ShellModel) -> Int64 {
+  shell_over_sidebar_ground(model, shell_tab_selected(model))
+}
+
+///| Focused half-slot inset wash inside an active split-tab group card.
+pub fn shell_split_slot_active_wash(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF20L } else { 0x0E161E18L }
+}
+
+///| Subtle partner half-slot hover wash inside an active split-tab group card.
+pub fn shell_split_slot_hover_wash(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF0CL } else { 0x0E161E0CL }
+}
+
+///| How much of a Split View half is left to see while its pane is held over the sidebar, about to leave the pair.
+pub let SHELL_SPLIT_LEAVING_ALPHA : Double = 0.5
+
+///| A rounded frame `w` by `h` in 1pt dashes, for `tint` to color. (Spaced as a 1.8pt line's: as a 1pt line's own,
+///| their round ends nearly touch.)
+pub fn shell_dashed_frame(w : Double, h : Double, r : Double) -> Array[paint::Shape] {
+  if w <= 0.0 || h <= 0.0 { return [] }
+  [paint::shape_of(paint::dashed_outlines(w, h, r, 1.8), stroke=0x01010100L, width=1.0)]
+}
+
+///| Centered vertical divider ink between two halves of an inactive split-tab group row.
+pub fn shell_frame_divider(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF29L } else { 0x00000024L }
+}
+
+///| How many Essentials a row holds: Zen's grid (`repeat(auto-fit, minmax(max(23.7%, 50px), 1fr))`, with the tracks
+///| its `data-hack-type` sets for 2, 4, 5, 6 and 9 tiles) for `n` tiles in `w` (the sidebar less its 6pt sides);
+///| tracks left empty fold away, so fewer tiles than fit share the row.
+pub fn shell_essentials_cols(n : Int, w : Double) -> Int {
+  let (share, least, pairs) = if n == 6 || n == 9 {
+    (0.30, 50.0, false)
+  } else if n % 2 == 0 && n < 8 {
+    (0.23, 50.0, true)
+  } else if n == 5 {
+    (0.25, 48.0, false)
+  } else if n >= 8 {
+    (0.22, 48.0, false)
+  } else {
+    (0.237, 50.0, false)
+  }
+  let track = if share * w > least { share * w } else { least }
+  let fit = ((w + SP_4) / (track + SP_4)).to_int()
+  let cols = if pairs { fit - fit % 2 } else { fit }
+  if n < 1 { 1 } else if n < cols { n } else if cols < 1 { 1 } else { cols }
+}
+
+///| The soft halo tint for an active Essential tile (Zen's blurred favicon under a crisp light/dark card):
+///| derived from the monogram/site accent without opaque dark outlines, or a soft neutral tint for PNG favicons.
+pub fn shell_essential_glow(model : ShellModel, fav : ShellFavoriteItem) -> Int64 {
+  if shell_site_icon_scoped((model.favicon_scope)(), fav.url) is Some(_) {
+    if model.dark() { 0xE1E5EAFFL } else { 0x8E96A0FFL }
+  } else {
+    lg::prominent_accent_fill(fav.accent_rgba, high_contrast=false, dark=model.dark())
+  }
+}
+
+///| Lift shadow for the selected row (one soft layer, never on hover): keeps blur <= 0.75pt to stay within the
+///| 2pt sidebar edge envelope (`assert_shadow_clip`) while clearly separating the card in both light and dark.
+pub fn shell_row_lift(dark : Bool) -> (Double, Double, Int64) {
+  if dark { (0.75, 0.8, 0x00000055L) } else { (0.75, 0.8, 0x0000002EL) }
+}
+
+///| Ink on the frame (secondary labels, idle icons): a touch more contrast than `ink_secondary` over the tint.
+pub fn shell_frame_ink_secondary(dark : Bool) -> Int64 {
+  if dark { 0xC7C7CCFFL } else { 0x55565BFFL }
+}
+
+///| Tertiary ink on the frame (section labels, path tails).
+pub fn shell_frame_ink_tertiary(dark : Bool) -> Int64 {
+  if dark { 0x8E8E93FFL } else { 0x7C7D82FFL }
+}
+
+///| The accent as the color of words (a text button, a progress line, a link): deeper than `lg::surface().accent`
+///| in light so 12-13pt text reads at 4.5:1 on the card and the canvas (0x0066CC is 5.6:1 on white; 0x007AFF only
+///| 4.0:1). Fills, toggles, selection, icons and focus rings keep `lg::surface().accent`.
+pub fn shell_accent_text_for(dark : Bool) -> Int64 {
+  if dark { 0x4DA3FFFFL } else { 0x0066CCFFL }
+}
+
+let SHELL_TILE_PALETTE_RAW : Array[Int64] = [
+  0x007AFFFFL, // blue
+  0x5856D6FFL, // indigo
+  0xAF52DEFFL, // purple
+  0xFF2D55FFL, // pink
+  0xFF3B30FFL, // red
+  0xFF9500FFL, // orange
+  0x34C759FFL, // green
+  0x30B0C7FFL, // teal
+  0x8E8E93FFL, // gray
+]
+
+let SHELL_MONOGRAM_UPPER : Array[String] = [
+  "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+  "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+]
+
+///| The fixed set of system colors behind site monograms (`shell_site_color`) and the few tiles whose color means
+///| something (`shell_tint_tile`); glyph tiles themselves are monochrome.
+pub fn shell_tile_palette() -> Array[Int64] {
+  let out : Array[Int64] = []
+  for c in SHELL_TILE_PALETTE_RAW {
+    out.push(c)
+  }
+  out
+}
+
+///| Palette index for a site host (internal zero-alloc helper shared by `shell_site_color` and
+///| `shell_site_letter_ground`).
+fn shell_site_color_index(host : String) -> Int {
+  let n = SHELL_TILE_PALETTE_RAW.length()
+  if host == "" {
+    return n - 1
+  }
+  let mut h = 5381
+  let mut i = 0
+  while i < host.length() {
+    h = ((h * 33) + host.code_unit_at(i).to_int()) & 0x7FFFFFFF
+    i += 1
+  }
+  h % (n - 1)
+}
+
+///| Stable tile color for a site host (same host, same color, every launch).
+pub fn shell_site_color(host : String) -> Int64 {
+  SHELL_TILE_PALETTE_RAW[shell_site_color_index(host)]
+}
+
+fn shell_utf8_step(s : String, i : Int) -> (Int, Int) {
+  let n = s.length(); let b0 = s.code_unit_at(i).to_int()
+  if b0 < 0x80 { return (b0, 1) }
+  if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+    let b1 = s.code_unit_at(i + 1).to_int()
+    if (b1 & 0xC0) == 0x80 { return (((b0 & 0x1F) << 6) | (b1 & 0x3F), 2) }
+  } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+    let b1 = s.code_unit_at(i + 1).to_int(); let b2 = s.code_unit_at(i + 2).to_int()
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp >= 0x0800 && !(cp >= 0xD800 && cp <= 0xDFFF) { return (cp, 3) }
+    }
+  } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+    let b1 = s.code_unit_at(i + 1).to_int(); let b2 = s.code_unit_at(i + 2).to_int(); let b3 = s.code_unit_at(i + 3).to_int()
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if cp >= 0x10000 && cp <= 0x10FFFF { return (cp, 4) }
+    }
+  }
+  (-1, 1)
+}
+
+fn shell_monogram_is_skip_punct(cp : Int) -> Bool {
+  cp == 0x5B || cp == 0x5D || cp == 0x28 || cp == 0x29 || cp == 0x7B || cp == 0x7D || cp == 0x3C || cp == 0x3E ||
+  cp == 0x22 || cp == 0x27 || cp == 0x60 || cp == 0x2D || cp == 0x5F || cp == 0x2E || cp == 0x3A || cp == 0x2F ||
+  cp == 0x7C || cp == 0x7E || cp == 0x2A || cp == 0x23 || cp == 0x40 || cp == 0x21 || cp == 0x3F ||
+  cp == 0x2022 || cp == 0x00B7 || cp == 0x2013 || cp == 0x2014 || cp == 0x201C || cp == 0x201D || cp == 0x2018 || cp == 0x2019 ||
+  cp == 0x3010 || cp == 0x3011 || cp == 0x300C || cp == 0x300D || cp == 0x300E || cp == 0x300F ||
+  cp == 0xFF08 || cp == 0xFF09 || cp == 0xFF3B || cp == 0xFF3D || cp == 0x300A || cp == 0x300B || cp == 0x3008 || cp == 0x3009
+}
+
+fn shell_is_vs_at(s : String, pos : Int) -> Bool {
+  pos + 3 <= s.length() && s.code_unit_at(pos).to_int() == 0xEF && s.code_unit_at(pos + 1).to_int() == 0xB8 &&
+    (s.code_unit_at(pos + 2).to_int() == 0x8E || s.code_unit_at(pos + 2).to_int() == 0x8F)
+}
+
+///| First meaningful UTF-8 code point for a monogram (skips leading space/FFFD/VS/wrapping punct, uppercases ASCII).
+pub fn shell_first_monogram(raw : String) -> String {
+  let n = raw.length(); let mut first_valid = ""; let mut i = 0
+  while i < n {
+    let (cp, step) = shell_utf8_step(raw, i)
+    let mut next_i = i + step
+    if cp >= 0 && !(cp <= 0x20 || cp == 0xA0 || cp == 0x3000 || cp == 0xFFFD || cp == 0xFE0E || cp == 0xFE0F) {
+      let end = next_i; let has_vs = shell_is_vs_at(raw, end)
+      if has_vs { next_i = end + 3 }
+      let skip = shell_monogram_is_skip_punct(cp)
+      let glyph = if cp >= 0x61 && cp <= 0x7A { SHELL_MONOGRAM_UPPER[cp - 0x61] }
+        else if cp >= 0x41 && cp <= 0x5A { SHELL_MONOGRAM_UPPER[cp - 0x41] }
+        else if !skip && has_vs { raw.slice(i, end + 3) } else { raw.slice(i, end) }
+      if first_valid == "" { first_valid = glyph }
+      if !skip { return glyph }
+    }
+    i = next_i
+  }
+  if first_valid != "" { first_valid } else { "·" }
+}
+
+fn shell_strip_prefix_ci(s : String, p : String) -> Option[String] {
+  let pn = p.length()
+  if s.length() < pn { return None }
+  let mut i = 0
+  while i < pn {
+    let mut c = s.code_unit_at(i).to_int()
+    if c >= 0x41 && c <= 0x5A { c = c + 32 }
+    if c != p.code_unit_at(i).to_int() { return None }
+    i = i + 1
+  }
+  Some(s.slice(pn, s.length()))
+}
+
+///| One-character UTF-8-safe monogram for a host or URL (`www.` / scheme prefixes dropped).
+pub fn shell_site_monogram(host : String) -> String {
+  let mut h = host.trim()
+  if h == "" { return "·" }
+  for p in ["https://", "http://", "chrome-extension://", "chrome-extension:", "chrome://", "chrome:"] {
+    match shell_strip_prefix_ci(h, p) { Some(r) => { h = r; break }; None => () }
+  }
+  if h.length() > 4 {
+    match shell_strip_prefix_ci(h, "www.") { Some(r) => h = r; None => () }
+  }
+  shell_first_monogram(h)
+}
+
+///| Corner radius of a tile of edge `size` (a quarter of the edge, snapped to the spacing scale).
+pub fn shell_tile_radius(size : Double) -> Double {
+  if size <= SP_16 { SP_4 } else if size <= SP_24 { SP_6 } else if size <= SP_32 { SP_8 } else { SP_12 }
+}
+
+///| Monogram letter size inside a tile of edge `size`.
+pub fn shell_tile_letter(size : Double) -> Double {
+  if size <= SP_16 { TX_CAPTION } else if size <= SP_24 { TX_FOOTNOTE } else { TX_CALLOUT }
+}
+
+///| A site tile: the site's icon when the host sent one, else its monogram in a stable per-host color
+///| (`shell_favicon_tile`, `favicon_tile.pion`).
+///| `awaits_cached`: a row naming a site with no live tab (the palette, history) waits for the host's cached icon on a
+///| neutral plate while those are still coming in (`shell_favicon_tile`).
+pub fn shell_site_tile(
+  parent : view::View,
+  host_by : () -> String,
+  size~ : Double = SP_16,
+  awaits_cached~ : Bool = false,
+  scope_by~ : () -> String = fn() { "" },
+  alone~ : Bool = true,
+  dark_by? : () -> Bool,
+) -> view::View {
+  match dark_by {
+    Some(f) => shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached, scope_by=scope_by, alone=alone, dark_by=f)
+    None => shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached, scope_by=scope_by, alone=alone)
+  }
+}
+
+///| A flat icon button on the frame (sidebar top row, compact toolbar): no capsule at rest, a soft wash on hover,
+///| eased in and out. 32pt square face inside a 32 x 40 hit target.
+pub fn shell_frame_icon_btn(
+  parent : view::View,
+  model : ShellModel,
+  label : String,
+  icon_name : String,
+  on_press : () -> Unit,
+  active~ : () -> Bool = fn() { false },
+  disabled~ : () -> Bool = fn() { false },
+  on_menu~ : Option[(Double) -> Unit] = None,
+  capture_ref? : signals::Ref[Option[view::View]],
+  label_by? : () -> String,
+  icon_by? : () -> String,
+  spin? : ShellSpin,
+  width_by? : () -> Double,
+  height_by? : () -> Double,
+) -> view::View {
+  // (a button that changes what it does in place, Reload / Stop: the same hit target, its glyph swapped at once;
+  // `spin`: its glyph turns once on a press, ShellSpin)
+  let label_now : () -> String = match label_by {
+    Some(f) => f
+    None => fn() { label }
+  }
+  let icon_now : () -> String = match icon_by {
+    Some(f) => f
+    None => fn() { icon_name }
+  }
+  // `disabled` goes to headless: a disabled button takes no press and no focus and is read out as disabled.
+  let v = headless::button(
+    parent,
+    label_now,
+    fn(_e) -> Unit { on_press() },
+    disabled=disabled,
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
+      let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
+      let _ = b
+      .width(match width_by {
+        Some(f) => view::Live::By(fn() { Some(f()) })
+        None => view::Live::Is(Some(SP_32))
+      })
+      .height(match height_by {
+        Some(f) => view::Live::By(fn() { Some(f()) })
+        None => view::Live::Is(Some(SP_40))
+      })
+      .shrink(view::Live::Is(0.0))
+      .center()
+      // (Zen's toolbar button: a 28pt face, `--toolbarbutton-border-radius` 6px)
+      let _ = b.box(fn(face : view::View) -> Unit {
+        let _ = face
+        .width(match width_by {
+          Some(f) => view::Live::By(fn() { Some(dmath::min(28.0, f())) })
+          None => view::Live::Is(Some(28.0))
+        })
+        .height(match height_by {
+          Some(f) => view::Live::By(fn() { Some(dmath::min(28.0, f())) })
+          None => view::Live::Is(Some(28.0))
+        })
+        .radius(view::Live::Is(SP_6))
+        .points(view::Live::Is(false))
+        .center()
+        .ground(view::Live::By(fn() { shell_state_wash(model.dark(), hover_t(), act_t()) }))
+        shell_press(face, fn() { btn.pressed() && !disabled() })
+        shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
+        let glyph = shell_icon_by(
+          face,
+          icon_now,
+          size=IC_MD,
+          color_by=fn() {
+            let d = model.dark()
+            if disabled() {
+              lg::alpha(shell_frame_ink_tertiary(d), 0.40)
+            } else {
+              shell_mix(shell_frame_ink_secondary(d), lg::surface_for(d).ink, act_t())
+            }
+          },
+        )
+        match spin {
+          Some(sp) => sp.on(glyph)
+          None => ()
+        }
+      })
+    },
+  )
+  match on_menu {
+    Some(cb) => {
+      let _ = v.on_menu(fn(_m : view::Menu) -> Unit {
+        let (bx, _, _, _) = v.placed_window_now()
+        cb(bx)
+      })
+    }
+    None => ()
+  }
+  match capture_ref {
+    Some(r) => r.v = Some(v)
+    None => ()
+  }
+  v
+}
+
+///| The one flat icon button of a panel's content and header (close, back, copy, reveal, clear): a 32pt square face,
+///| no fill at rest, `row_hover` washed in on hover (`shell_fade`), 0.97 press (`shell_press`), the theme's focus ring
+///| while the keyboard is on it, an `IC_MD` glyph in ink_secondary that turns ink on hover (`danger`: the danger ink,
+///| over the danger ground). `icon_by` swaps the glyph live (a toggle), `ink_by` fixes its ink (a state that carries
+///| meaning, such as a toggle that is on), `disabled` dims it and drops the press, `glyph` draws a custom mark.
+pub fn shell_panel_icon_btn(
+  parent : view::View,
+  label_fn : () -> String,
+  icon_name : String,
+  on_press : () -> Unit,
+  danger~ : Bool = false,
+  icon_by? : () -> String,
+  ink_by? : () -> Int64,
+  disabled~ : () -> Bool = fn() { false },
+  glyph? : (view::View, () -> Int64) -> Unit,
+) -> view::View {
+  headless::button(
+    parent,
+    label_fn,
+    fn(_v : view::View) -> Unit {
+      if !disabled() {
+        on_press()
+      }
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let lit = fn() -> Bool { (btn.hovered() || btn.pressed()) && !disabled() }
+      let hover_t = shell_fade(b, lit)
+      shell_press(b, fn() { btn.pressed() && !disabled() })
+      let _ = b
+      .width(view::Live::Is(Some(SP_32)))
+      .height(view::Live::Is(Some(SP_32)))
+      .shrink(view::Live::Is(0.0))
+      .center()
+      .radius(view::Live::Is(SP_8))
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
+      .ground(view::Live::By(fn() {
+        let s = lg::surface_in(b)
+        if danger { lg::alpha(s.danger_bg, hover_t()) } else { lg::alpha(s.row_hover, hover_t()) }
+      }))
+      let ink = fn() -> Int64 {
+        let c = match ink_by {
+          Some(f) => f()
+          None => {
+            let s = lg::surface_in(b)
+            // (the glyph turns ink, or red, with the same progress as its wash, never in one frame half-way)
+            shell_mix(s.ink_secondary, if danger { s.danger } else { s.ink }, hover_t())
+          }
+        }
+        if disabled() { lg::alpha(c, 0.4) } else { c }
+      }
+      match glyph {
+        Some(g) => g(b, ink)
+        None =>
+        match icon_by {
+          Some(f) => {
+            let _ = shell_icon_by(b, f, size=IC_MD, color_by=ink)
+          }
+          None => {
+            let _ = shell_icon(b, icon_name, size=IC_MD, color_by=ink)
+          }
+        }
+      }
+    },
+  )
+}
+
+///| The one close button of every panel header (dialogs, popovers, drawers built in the shell).
+pub fn shell_panel_close_btn(parent : view::View, label : String, on_close : () -> Unit) -> view::View {
+  shell_panel_icon_btn(parent, fn() { label }, ICON_CLOSE, on_close)
+}
+
+///| The one panel header: the title (`TX_HEADLINE` 600 for dialogs and sheets, `size=TX_CALLOUT` for popovers),
+///| an optional one-line footnote under it (a description, never a counter), `trailing` controls, and the close
+///| button. No decorative leading tile: the title names the panel. `leading` is only for what identifies the
+///| subject (the site's tile in a site popover, the color a person chose for a Space or folder).
+pub fn shell_panel_header(
+  parent : view::View,
+  title_by : () -> String,
+  close_label : String,
+  on_close : () -> Unit,
+  size~ : Double = TX_HEADLINE,
+  subtitle_by~ : () -> String = fn() { "" },
+  leading~ : Option[(view::View) -> Unit] = None,
+  trailing~ : (view::View) -> Unit = fn(_v) { () },
+  close_ref? : signals::Ref[Option[view::View]],
+) -> view::View {
+  parent.box(fn(hdr : view::View) -> Unit {
+    let _ = hdr
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .gap(view::Live::Is(SP_8))
+    .rigid()
+    match leading {
+      Some(lead) => {
+        let _ = hdr.box(fn(lw : view::View) -> Unit {
+          let _ = lw.height(view::Live::Is(Some(SP_32))).rigid().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6))
+          lead(lw)
+        })
+      }
+      None => ()
+    }
+    let _ = hdr.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
+      // The title sits on a 32pt band so it centers on the close button.
+      let _ = col.box(fn(band : view::View) -> Unit {
+        let _ = band.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(SP_32))).min_width(view::Live::Is(Some(SP_0))).cut()
+        let _ = <ui::Text in={band} size={size} weight={600} lines={1} color_by=>{lg::surface_in(band).ink} text_by=>{title_by()} />.allow_ellipsis(
+          view::Live::Is(true),
+        )
+      })
+      col.show(fn() { subtitle_by() != "" }, fn(st : view::View) -> Unit {
+        let _ = st.min_width(view::Live::Is(Some(SP_0))).cut()
+        let _ = <ui::Text in={st} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(st).ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
+          view::Live::Is(true),
+        )
+      })
+    })
+    trailing(hdr)
+    let close = shell_panel_close_btn(hdr, close_label, on_close)
+    match close_ref {
+      Some(r) => r.v = Some(close)
+      None => ()
+    }
+  })
+}
+
+///| Splits a display URL into its host and the rest (`webkit.org`, `/blog/post`), scheme dropped.
+pub fn shell_url_parts(url : String) -> (String, String) {
+  let shown = proto::omnibox_safe_display_url(url)
+  let mut s = shown
+  if s.starts_with("https://") {
+    s = s.slice(8, s.length())
+  } else if s.starts_with("http://") {
+    s = s.slice(7, s.length())
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      break
+    }
+    i += 1
+  }
+  let host = s.slice(0, i)
+  let rest = s.slice(i, s.length())
+  if host.starts_with("www.") {
+    (host.slice(4, host.length()), if rest == "/" { "" } else { rest })
+  } else {
+    (host, if rest == "/" { "" } else { rest })
+  }
+}
+
+// ============================================================================
+// Motion (DESIGN.md section 4)
+// ============================================================================
+//
+// Judged from the browser: what a person does a hundred times a day (switching tabs, Cmd+L / Cmd+T, the
+// address palette, the command bar, sidebar hover, closing a tab) may move, but only by opacity or a tiny
+// scale, within MO_KEY_MS when the keyboard starts it and 160ms when the pointer does, and never holds back
+// input or content. Occasional surfaces (dialogs, popovers, menus, Peek, toasts, the capture sheet) get standard
+// motion. Enter and exit both ease out (`shell_ease_out`); hover and color changes use `shell_ease`. Anything
+// already true when the view is built appears at once. Exits are faster than enters.
+
+///| Durations (ms). Literals: package lets in other files read these only inside functions.
+///| Keyboard-initiated, high-frequency (address palette, command bar, tab switch, focus washes): <= 120.
+pub let MO_KEY_MS : Double = 100.0
+///| Active-tab card selection cross-fade: front-loaded frame-0 onset + crisp ease-out so the newly active row
+///| lights up on the commit frame (<= 16.7ms) and overtakes the previous row within 1 frame (< 33ms @ 60Hz)
+///| while retaining a smooth multi-frame tail rather than a harsh snap.
+pub let MO_TAB_ACTIVATE_MS : Double = 75.0
+pub let MO_TAB_ACTIVATE_ONSET : Double = 0.25
+///| The one hover / focus wash speed across the shell (sidebar rows, icon buttons, rows, chips): <= 160.
+pub let MO_HOVER_MS : Double = 120.0
+///| Asymmetric hover timings (emil-design-eng): crisp 75ms enter, silky 120ms release.
+pub let MO_HOVER_IN_MS : Double = 75.0
+pub let MO_HOVER_OUT_MS : Double = 120.0
+///| Press feedback: instant 65ms tactile sink on pointer-down (visible even on quick clicks) and crisp 120ms release.
+pub let MO_PRESS_MS : Double = 65.0
+pub let MO_RELEASE_MS : Double = 120.0
+///| How far a pressed face sinks (scale 0.97).
+pub let MO_PRESS_SINK : Double = 0.03
+///| How far a pressed sidebar row sinks: Zen's `--zen-active-tab-scale` on macOS (0.985, `scale 0.1s ease`).
+pub let MO_ROW_PRESS_SINK : Double = 0.015
+///| How long after a hover card closes the next one still opens at once (no fade: "instant after the first").
+pub let MO_TIP_WARM_MS : Double = 400.0
+///| Anchored popovers, menus (the More menu, bookmarks overflow, context menus), toasts and the capture sheet.
+pub let MO_POP_MS : Double = 125.0
+pub let MO_POP_OUT_MS : Double = 90.0
+///| Modal dialogs (centered).
+pub let MO_DIALOG_MS : Double = 160.0
+pub let MO_DIALOG_OUT_MS : Double = 100.0
+///| Reduced motion: opacity keeps easing (gentler, not zero), capped at this; scale and offset are dropped.
+pub let MO_REDUCED_MS : Double = 150.0
+///| Start scales (never 0): popovers / sheets, dialogs, Peek.
+pub let MO_POP_SCALE : Double = 0.97
+pub let MO_DIALOG_SCALE : Double = 0.98
+///| Progress past which a growing scale is drawn at exactly 1.
+pub let MO_SCALE_LANDS : Double = 0.98
+///| Strong ease-out for every enter and exit: cubic-bezier(0.23, 1, 0.32, 1).
+pub fn shell_ease_out() -> (Double) -> Double {
+  motion::cubic_bezier(0.23, 1.0, 0.32, 1.0)
+}
+
+///| Crisp exponential ease-out for floating sheets and overlays: cubic-bezier(0.22, 1, 0.36, 1).
+pub fn shell_ease_emil() -> (Double) -> Double {
+  motion::cubic_bezier(0.22, 1.0, 0.36, 1.0)
+}
+
+///| Snappy micro-damped Apple spring for popovers, menus, and dialogs: peaks near ~115ms with a whisper-subtle
+///| micro-overshoot and settles cleanly to exact 1.0 before 200ms so resting geometry never drifts.
+pub fn shell_spring_popover() -> motion::Spec {
+  motion::spring(ratio=0.82, stiffness=960.0, threshold=0.005)
+}
+
+///| CSS `ease` for hover and color changes (washes, rings, inks): cubic-bezier(0.25, 0.1, 0.25, 1).
+pub fn shell_ease() -> (Double) -> Double {
+  motion::cubic_bezier(0.25, 0.1, 0.25, 1.0)
+}
+
+///| A tween of `ms` on `ease` (the shell's strong ease-out when not given).
+pub fn shell_spec(ms : Double, ease? : (Double) -> Double) -> motion::Spec {
+  let e = match ease {
+    Some(f) => f
+    None => shell_ease_out()
+  }
+  motion::tween_to(duration=ms, ease=e)
+}
+
+///| `way.go` toward `to` over `ms` with the shell's reduced-motion policy (opacity ways only: under reduced
+///| motion the tween is kept, capped at MO_REDUCED_MS, via Invar's native `reduced_fade_ms`).
+pub fn shell_go(
+  way : motion::NodeWay,
+  n : view::View,
+  to : Double,
+  ms : Double,
+  ease? : (Double) -> Double,
+) -> Unit {
+  let reduced_ms = if ms > MO_REDUCED_MS { MO_REDUCED_MS } else { ms }
+  way.go(n, to, shell_spec(ms, ease?=ease), reduced_fade_ms=reduced_ms)
+}
+
+///| Asymmetric hover wash: fast `in_ms` enter (90ms) + silky `out_ms` exit (140ms) for tactile Arc feel.
+pub fn shell_fade_asym(
+  v : view::View,
+  active : () -> Bool,
+  in_ms~ : Double = MO_HOVER_IN_MS,
+  out_ms~ : Double = MO_HOVER_OUT_MS,
+) -> () -> Double {
+  let way = motion::NodeWay::new(if signals::untracked(active) { 1.0 } else { 0.0 })
+  v.reacts(active, fn(on : Bool) -> Unit {
+    if on {
+      shell_go(way, v, 1.0, in_ms, ease=shell_ease_emil())
+    } else {
+      shell_go(way, v, 0.0, out_ms, ease=shell_ease())
+    }
+  }, at_start=false)
+  fn() -> Double { way.shown(v) }
+}
+
+///| The shell's hover / focus / state wash: 0 -> 1 while `active` holds, over `duration_ms` on `ease` (a color
+///| change, not an entrance), at its resting value at once when built. Same contract as `motion::hover_fade`, plus the reduced-motion policy
+///| (the wash still eases; it is color, not movement).
+pub fn shell_fade(
+  v : view::View,
+  active : () -> Bool,
+  duration_ms~ : Double = MO_HOVER_MS,
+  ease? : (Double) -> Double,
+  instant_on~ : () -> Bool = fn() -> Bool { false },
+  instant_off~ : () -> Bool = fn() -> Bool { false },
+  onset_on~ : Double = 0.0,
+) -> () -> Double {
+  let e = match ease {
+    Some(f) => f
+    None => shell_ease()
+  }
+  let way = motion::NodeWay::new(if signals::untracked(active) { 1.0 } else { 0.0 })
+  v.reacts(active, fn(on : Bool) -> Unit {
+    if on {
+      if signals::untracked(instant_on) {
+        way.put(1.0)
+      } else {
+        if onset_on > 0.0 && way.shown(v) < onset_on {
+          way.put(onset_on)
+        }
+        shell_go(way, v, 1.0, duration_ms, ease=e)
+      }
+    } else if signals::untracked(instant_off) {
+      way.put(0.0)
+    } else {
+      shell_go(way, v, 0.0, duration_ms, ease=e)
+    }
+  }, at_start=false)
+  fn() -> Double { way.shown(v) }
+}
+
+///| Active-tab selection highlight fade: front-loaded onset on frame 0 + strong ease-out over `MO_TAB_ACTIVATE_MS`
+///| so rapid tab switching highlights the new row immediately while keeping a smooth cross-fade tail.
+pub fn shell_tab_active_fade(
+  v : view::View,
+  active : () -> Bool,
+  instant_on~ : () -> Bool = fn() -> Bool { false },
+) -> () -> Double {
+  shell_fade(
+    v,
+    active,
+    duration_ms=MO_TAB_ACTIVATE_MS,
+    ease=shell_ease_out(),
+    instant_on=instant_on,
+    onset_on=MO_TAB_ACTIVATE_ONSET,
+  )
+}
+
+///| An enter / exit presence for a view mounted by `show(..., leave=exit_ms)`: 0 -> 1 over `enter_ms` when
+///| mounted with `animate` (a person opened it), 1 at once otherwise (already open when built); back to 0 over
+///| `exit_ms` while it leaves, and toward 1 again if it is opened while still leaving (retargeted from where it
+///| is, never restarted). `from_scale` is where the scale starts (never 0); reduced motion keeps it at 1.
+///| `fade_ms` (when given) front-loads the opacity: it reaches 1 over `fade_ms` while the scale (and anything
+///| reading `progress_on`, such as a scrim) keeps `enter_ms`.
+pub struct ShellReveal {
+  way : motion::NodeWay
+  fade : Option[motion::NodeWay]
+  node : view::View
+  from_scale : Double
+  enter_ms : Double
+  fade_ms : Double
+  spring : Bool
+}
+
+pub fn shell_reveal(
+  v : view::View,
+  animate : Bool,
+  enter_ms~ : Double = MO_POP_MS,
+  exit_ms~ : Double = MO_POP_OUT_MS,
+  from_scale~ : Double = 1.0,
+  fade_ms? : Double,
+  spring~ : Bool = false,
+) -> ShellReveal {
+  let start = if animate { 0.0 } else { 1.0 }
+  let way = motion::NodeWay::new(start)
+  let fade : Option[motion::NodeWay] = match fade_ms {
+    Some(_) => Some(motion::NodeWay::new(start))
+    None => None
+  }
+  let f_ms = match fade_ms {
+    Some(ms) => ms
+    None => enter_ms
+  }
+  // (run at start too: that is the enter, a no-op when it is already shown; the read also ties it to leaving)
+  v.reacts(fn() { v.leaving() }, fn(going : Bool) -> Unit {
+    if going {
+      shell_go(way, v, 0.0, exit_ms)
+      match fade {
+        Some(fw) => shell_go(fw, v, 0.0, exit_ms)
+        None => ()
+      }
+    } else {
+      if spring && !ui::reduced_motion() {
+        way.go(v, 1.0, shell_spring_popover())
+      } else {
+        shell_go(way, v, 1.0, enter_ms)
+      }
+      match fade {
+        Some(fw) => shell_go(fw, v, 1.0, f_ms)
+        None => ()
+      }
+    }
+  })
+  if from_scale != 1.0 {
+    let _ = v.carries_until(fn() -> Double { way.ends_at() })
+  }
+  ShellReveal::{ way, fade, node: v, from_scale, enter_ms, fade_ms: f_ms, spring }
+}
+
+///| Provided as `true` by a host-owned transient overlay window that hides and parks immediately on close.
+///| Inside such a surface, `shell_closes` and keep-alive panels settle immediately instead of starting an unseen
+///| exit animation that would stay frozen while parked and flash over the next overlay (e.g. `Cmd+T`).
+pub let shell_instant_close : ui::Context[Bool] =
+  ui::Context::new(fn() -> Bool { false })
+
+///| `close` told as a person's act within `v` (`view::transition`): the app's views move only for a cause, so a
+///| `show(..., leave=)` plays its way out only when what closes it is told inside one. Wrap the closes a person
+///| makes from inside a surface (Cancel, the scrim, Escape) so the exit plays; closes from elsewhere stay instant.
+pub fn shell_closes(v : view::View, close : () -> Unit) -> () -> Unit {
+  fn() {
+    if shell_instant_close.untracked(v) {
+      close()
+    } else {
+      view::transition(close, within=v)
+    }
+  }
+}
+
+///| Opacity 0 -> 1 as drawn on `n` (front-loaded when the reveal has a `fade_ms`).
+pub fn ShellReveal::shown_on(self : ShellReveal, n : view::View) -> Double {
+  match self.fade {
+    Some(fw) => fw.shown(n)
+    None => self.way.shown(n)
+  }
+}
+
+///| Progress 0 -> 1 over the whole enter as drawn on `n` (what a scrim under the surface follows).
+pub fn ShellReveal::progress_on(self : ShellReveal, n : view::View) -> Double {
+  self.way.shown(n)
+}
+
+///| Scale as drawn on `n`: `from_scale` -> 1 with the progress, 1 under reduced motion.
+pub fn ShellReveal::scale_on(self : ShellReveal, n : view::View) -> Double {
+  if ui::reduced_motion() || self.from_scale == 1.0 {
+    1.0
+  } else {
+    let p = self.way.shown(n)
+    if self.spring {
+      if (1.0 - p).abs() < 0.006 && !self.way.goes(n) {
+        1.0
+      } else {
+        self.from_scale + (1.0 - self.from_scale) * p
+      }
+    } else if p >= MO_SCALE_LANDS {
+      // The last stretch lands on exactly 1 (a 0.0004 step nobody sees), so the frame that settles it draws the
+      // resting geometry and what the accessibility mirror last read is where everything rests.
+      1.0
+    } else {
+      self.from_scale + (1.0 - self.from_scale) * p
+    }
+  }
+}
+
+///| Fades `n` with the reveal.
+pub fn ShellReveal::fades(self : ShellReveal, n : view::View) -> Unit {
+  let _ = n.alpha(view::Live::By(fn() { self.shown_on(n) }))
+}
+
+///| Fades `n` and grows it from `from_scale` about `(ox, oy)` (fractions of its own box).
+pub fn ShellReveal::grows(self : ShellReveal, n : view::View, ox~ : Double = 0.5, oy~ : Double = 0.5) -> Unit {
+  let _ = n
+  .alpha(view::Live::By(fn() { self.shown_on(n) }))
+  .scale(view::Live::By(fn() { self.scale_on(n) }), about=view::Pivot::At(ox, oy))
+}
+
+///| The presence every modal dialog uses: crisp ease-out scale 0.98 -> 1 over MO_KEY_MS (100ms) with
+///| front-loaded opacity (65ms), out over MO_DIALOG_OUT_MS, so in-place Command -> Settings transitions
+///| settle cleanly well inside the 250ms B02 visual latency budget.
+pub fn shell_dialog_reveal(v : view::View, animate : Bool) -> ShellReveal {
+  shell_reveal(v, animate, enter_ms=MO_KEY_MS, exit_ms=MO_DIALOG_OUT_MS, from_scale=MO_DIALOG_SCALE, fade_ms=65.0, spring=false)
+}
+
+///| The presence every anchored popover uses: micro-damped Apple spring 0.97 -> 1 from the trigger side with
+///| front-loaded opacity (100ms), out over MO_POP_OUT_MS. Mount with `show(open, leave=MO_POP_OUT_MS)`.
+pub fn shell_popover_reveal(v : view::View, animate : Bool) -> ShellReveal {
+  shell_reveal(v, animate, enter_ms=MO_POP_MS, exit_ms=MO_POP_OUT_MS, from_scale=MO_POP_SCALE, fade_ms=100.0, spring=true)
+}
+
+///| Every menu of the shell (the sidebar's, its foot's, the app menu, the host's popup, the page's right-click menu and
+///| its submenus, Site Controls, Boosts) comes and goes one way: Arc's, as its Create New menu is filmed at 60fps (in
+///| ~110-120ms from 0.95, out ~85ms back to 0.95, both on an ease-out cubic, no overshoot, about the corner that hangs on
+///| its button). It unfolds from MO_MENU_SCALE about the point it was opened from (`pivot_by`: shares of the card's own
+///| box, the button's or the pointer's point of it, told as the card is placed) over MO_MENU_IN_MS on `shell_ease_menu`,
+///| its opacity there first (MO_MENU_FADE_MS), and folds back to that point over MO_MENU_OUT_MS on the same curve as it
+///| (or what holds it) leaves, faster than it came. It fades as one (`View::group_alpha`), its ground first: where its
+///| words lie in `body` (a node of the card's), they come in once the ground is whole and go before it thins, so they
+///| are never seen over what lies under the card. `key_by`: which menu a card kept between menus shows (the page menu's
+///| warm window); another comes in anew from its own point. `ready_by`: the card's size is laid out (its point of it
+///| known); its way in waits for it, drawn clear till then, so no frame shows it grown about another point or at
+///| another's size. Reduced motion: no scale, the fade kept (MO_REDUCED_MS at most). Mount it with `shell_menu_show`, or close what holds it within `view::transition` for
+///| its way out; what goes as an answer or a handoff goes at once.
+pub let MO_MENU_IN_MS : Double = 120.0
+pub let MO_MENU_FADE_MS : Double = 70.0
+pub let MO_MENU_OUT_MS : Double = 90.0
+pub let MO_MENU_SCALE : Double = 0.95
+
+///| The ease-out cubic (cubic-bezier(0.33, 1, 0.68, 1)) Arc's menus come and go on: the bulk in the first frames, no
+///| overshoot, for a menu's ways in and out.
+pub fn shell_ease_menu() -> (Double) -> Double {
+  motion::cubic_bezier(0.33, 1.0, 0.68, 1.0)
+}
+
+pub fn shell_menu_reveal(
+  card : view::View,
+  pivot_by : () -> (Double, Double),
+  body? : view::View,
+  key_by~ : () -> String = fn() { "" },
+  ready_by~ : () -> Bool = fn() { true },
+) -> Unit {
+  let way = motion::NodeWay::new(0.0)
+  let fade = motion::NodeWay::new(0.0)
+  let key_was = signals::ref_new(signals::untracked(key_by))
+  card.reacts(fn() { (card.leaving(), key_by(), ready_by()) }, fn(state : (Bool, String, Bool)) -> Unit {
+    let (going, key, ready) = state
+    if going {
+      way.go(card, 0.0, shell_spec(MO_MENU_OUT_MS, ease=shell_ease_menu()))
+      shell_go(fade, card, 0.0, MO_MENU_OUT_MS, ease=shell_ease_menu())
+      return
+    }
+    // (another menu in the same card: from its own point, anew)
+    if key != key_was.v {
+      key_was.v = key
+      way.put(0.0)
+      fade.put(0.0)
+    }
+    if !ready { return }
+    if ui::reduced_motion() { way.put(1.0) } else { way.go(card, 1.0, shell_spec(MO_MENU_IN_MS, ease=shell_ease_menu())) }
+    shell_go(fade, card, 1.0, MO_MENU_FADE_MS, ease=shell_ease_menu())
+  })
+  card.carries_until(fn() { way.ends_at() }) |> ignore
+  let scale = fn() -> Double {
+    let p = way.shown(card)
+    if ui::reduced_motion() || p >= MO_SCALE_LANDS { 1.0 } else { MO_MENU_SCALE + (1.0 - MO_MENU_SCALE) * p }
+  }
+  match body {
+    Some(words) => {
+      card.group_alpha(view::Live::By(fn() { (2.0 * fade.shown(card)).min(1.0) })) |> ignore
+      words.alpha(view::Live::By(fn() { (2.0 * fade.shown(words) - 1.0).max(0.0) })) |> ignore
+    }
+    None => card.group_alpha(view::Live::By(fn() { fade.shown(card) })) |> ignore
+  }
+  // (the pivot is the scale's binding's own: said anew as the card's point of what opened it moves)
+  card.reacts(pivot_by, fn(p : (Double, Double)) -> Unit {
+    card.scale(view::Live::By(scale), about=view::Pivot::At(p.0.max(0.0).min(1.0), p.1.max(0.0).min(1.0))) |> ignore
+  })
+}
+
+///| A menu's layer over `parent` while `open` holds: `layer` says the layer's own (its place, its stacking, its keys),
+///| `make` what it shows, in a node over the whole layer made anew for each opening, so every opening starts clean (where
+///| the keys went, what was entered, what opened it, the card's size): another menu (`key_by`, held while it leaves) or
+///| the same one opened again as it leaves lets the one before go at once. It leaves over MO_MENU_OUT_MS where it is
+///| closed within `view::transition` (`shell_closes`, a person's act), at once where an answer or a handoff closes it,
+///| and takes no press from its first frame out.
+pub fn shell_menu_show(
+  parent : view::View,
+  open : () -> Bool,
+  layer : (view::View) -> Unit,
+  make : (view::View) -> Unit,
+  key_by~ : () -> String = fn() { "" },
+) -> Unit {
+  let again = signals::signal(0)
+  let made = signals::ref_new(0)
+  parent.show(open, leave=MO_MENU_OUT_MS, at_once=true, fn(l : view::View) -> Unit {
+    made.v += 1
+    layer(l)
+    l.pick(fn() { (key_by(), again.get()) }, at_once=true, fn(fresh : view::View, _ : (String, Int)) -> Unit {
+      let _ = fresh.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      make(fresh)
+    })
+  })
+  // (told after the show: an opening that found the same menu still leaving, its layer come back rather than made,
+  // makes what it shows anew; another menu is made anew by its key)
+  let seen = signals::ref_new(-1)
+  let seen_key = signals::ref_new("")
+  parent.reacts(open, fn(on : Bool) -> Unit {
+    if !on { return }
+    let key = key_by()
+    if made.v == seen.v && key == seen_key.v { again.set(again.untracked() + 1) }
+    seen.v = made.v
+    seen_key.v = key
+  })
+}
+
+///| `close` told as a person's act within a menu (`view::transition`): it folds away (shell_menu_show).
+pub fn shell_menu_closes(close : () -> Unit) -> () -> Unit {
+  fn() { view::transition(close) }
+}
+
+///| The point of a card (`cx, cy, cw, ch`) nearest `(px, py)` as shares of its box (0.5 where it has no size yet).
+pub fn shell_menu_pivot(px : Double, py : Double, cx : Double, cy : Double, cw : Double, ch : Double) -> (Double, Double) {
+  let share = fn(p : Double, at : Double, len : Double) -> Double {
+    if len <= 0.0 { 0.5 } else { ((p - at) / len).max(0.0).min(1.0) }
+  }
+  (share(px, cx, cw), share(py, cy, ch))
+}
+
+///| How far a menu button's glyph turns while its menu is out (an eighth, clockwise): Arc's Create New `+` reads as `x`.
+pub let MO_TURN_OPEN : Double = 0.7853981633974483
+
+///| The spring a menu button's glyph turns on, as Arc's `+` is filmed at 60fps: there in ~85ms, a whisker past (~4 deg
+///| of 45) and settled by ~200ms, both ways.
+pub fn shell_spring_turn() -> motion::Spec {
+  motion::spring(ratio=0.6, stiffness=1300.0, threshold=0.004)
+}
+
+///| Turns `glyph` MO_TURN_OPEN clockwise about its middle while `open` holds (its menu is out) and back as it closes,
+///| on `shell_spring_turn`, from where it is if told again mid-way; already open when built, turned at once. Reduced
+///| motion: turned at once, and a turn on its way lands at once as motion is reduced (nothing played again as it is
+///| not). Its own node's turn: never the face's scale (`shell_press`) or the menu's.
+pub fn shell_turns_open(glyph : view::View, open : () -> Bool) -> Unit {
+  let way = motion::NodeWay::new(if signals::untracked(open) { 1.0 } else { 0.0 })
+  glyph.reacts(open, fn(on : Bool) -> Unit {
+    let to = if on { 1.0 } else { 0.0 }
+    if ui::reduced_motion() { way.put(to) } else { way.go(glyph, to, shell_spring_turn()) }
+  }, at_start=false)
+  glyph.reacts(ui::reduced_motion, fn(reduced : Bool) -> Unit {
+    if reduced { way.put(if signals::untracked(open) { 1.0 } else { 0.0 }) }
+  }, at_start=false)
+  glyph.turn(view::Live::By(fn() { MO_TURN_OPEN * way.shown(glyph) })) |> ignore
+}
+
+///| How long a pressed Reload's glyph takes for its one turn, and the curve it turns on (under way within a frame or two
+///| of the press, the bulk in the middle, a long settle: cubic-bezier(0.3, 0, 0.2, 1)).
+pub let MO_SPIN_MS : Double = 450.0
+
+pub fn shell_ease_spin() -> (Double) -> Double {
+  motion::cubic_bezier(0.3, 0.0, 0.2, 1.0)
+}
+
+///| A glyph that turns once clockwise as its button is pressed (Reload), still once it lands: the frame asks for nothing
+///| at rest. A press mid-way sets it on to the next whole turn at least half a turn on (at most a turn and a half), over
+///| MO_SPIN_MS a turn: presses as fast as a person makes them never turn it faster than one press does, nor keep it
+///| going more than a turn and a half past the last. `turning` (followed): it is on its way, so a button that changes
+///| what it does in place (Reload / Stop) can keep what it showed till the turn lands; `cancel`: upright and still at
+///| once (what it turned for is no longer shown: another tab). Reduced motion: no turn, and one on its way lands at once.
+pub struct ShellSpin {
+  priv way : motion::NodeWay
+  priv mut glyph : Option[view::View]
+}
+
+pub fn ShellSpin::new() -> ShellSpin {
+  ShellSpin::{ way: motion::NodeWay::new(0.0), glyph: None }
+}
+
+///| Turns `glyph` with it (by what is left of its last whole turn: upright, exactly, at rest).
+pub fn ShellSpin::on(self : ShellSpin, glyph : view::View) -> Unit {
+  self.glyph = Some(glyph)
+  glyph.reacts(ui::reduced_motion, fn(reduced : Bool) -> Unit { if reduced { self.cancel() } }, at_start=false)
+  glyph.turn(view::Live::By(fn() {
+    let v = self.way.shown(glyph)
+    6.283185307179586 * (v - v.floor())
+  })) |> ignore
+}
+
+///| On to the next whole turn at least half a turn from where it is.
+pub fn ShellSpin::spin(self : ShellSpin) -> Unit {
+  match self.glyph {
+    Some(g) if g.alive() && !ui::reduced_motion() => {
+      let now = self.way.value_at(g.cause_at())
+      let to = (now + 0.5).floor() + 1.0
+      self.way.go(g, to, shell_spec(MO_SPIN_MS * (to - now), ease=shell_ease_spin()))
+    }
+    _ => ()
+  }
+}
+
+///| Upright and still at once.
+pub fn ShellSpin::cancel(self : ShellSpin) -> Unit {
+  self.way.put(0.0)
+}
+
+///| Whether its glyph is on its way round (followed: told as a turn is said and as it lands).
+pub fn ShellSpin::turning(self : ShellSpin) -> Bool {
+  match self.glyph {
+    Some(g) => self.way.goes(g)
+    None => false
+  }
+}
+
+///| How far a focus ring reaches past the face it is drawn round (shell_focus_ring): what cuts what it holds (a row
+///| that scrolls) keeps that much clear between its edge and a face that can take the keyboard.
+pub let SHELL_FOCUS_RING_REACH : Double = 3.0
+
+///| Keyboard focus ring on a button's visible face (the rounded rect a person sees, not its larger hit box):
+///| a 2pt accent ring 3pt outside the face (SHELL_FOCUS_RING_REACH), concentric with its `radius`, while `shown`
+///| holds. Reading
+///| `Button::focus_shown` inside `shown` also tells the tree that this stop shows its focus (`Tree::focus_blind`).
+///| Rows whose focusable node is the visible rect itself use `.focus_ring_theme()` on that node instead.
+pub fn shell_focus_ring(
+  face : view::View,
+  shown : () -> Bool,
+  radius : Double,
+  dark_by? : () -> Bool,
+) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(face) }
+  }
+  let out = SP_0 - SHELL_FOCUS_RING_REACH
+  face.show(shown, at_once=true, fn(ring : view::View) -> Unit {
+    let _ = ring
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .margin(view::Live::Is((out, out, out, out)))
+    .radius(view::Live::Is(radius + SHELL_FOCUS_RING_REACH))
+    .edge(view::Live::By(fn() { (2.0, lg::surface_for(eff_dark()).accent) }))
+  })
+}
+
+///| Scrollable container whose overlay scrollbar thumb follows this surface's
+///| `dark_by` ink instead of process-global `ui::tree_theme().fg`.
+pub fn shell_scroll_box(
+  parent : view::View,
+  body : (view::View) -> Unit,
+  scroll? : view::Scroll,
+  fill~ : Bool = true,
+  dark_by? : () -> Bool,
+) -> view::View {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
+  let s = match scroll {
+    Some(sc) => sc
+    None => view::Scroll::new()
+  }
+  let at = fn(share : Double) {
+    fn() {
+      let fg = lg::surface_for(eff_dark()).ink
+      (fg & 0xFFFFFF00L) | ((fg & 0xFFL).to_double() * share).round().to_int64()
+    }
+  }
+  let bar = view::ScrollBar::{ ..ui::tree_scroll_bar(), ink: at(0.26), ink_held: at(0.45) }
+  parent.box(fn(vp : view::View) {
+    if dark_by is Some(_) {
+      lg::provide_dark_by(vp, fn() { Some(eff_dark()) })
+    }
+    let _ = vp.scrolls(s, body, slop=ui::touch_slop(), bar=bar, fill=false)
+    if fill {
+      let _ = vp.fill()
+    }
+  })
+}
+
+///| Press feedback on a pressable face: it sinks to scale 0.97 over MO_PRESS_MS (65ms) while `pressed` holds and
+///| rebounds over MO_RELEASE_MS (120ms), both on `shell_ease_out` (never delays the press itself). Reduced motion: no scale.
+///| `sink` other than MO_PRESS_SINK (a sidebar row's Zen 0.985) sinks over MO_PRESS_MS (65ms) and releases over 110ms on `shell_ease_out`.
+pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_PRESS_SINK) -> Unit {
+  let way = motion::NodeWay::new(0.0)
+  let zen = sink != MO_PRESS_SINK
+  face.reacts(pressed, fn(on : Bool) -> Unit {
+    if zen {
+      let ms = if on { MO_PRESS_MS } else { 110.0 }
+      way.go(face, if on { 1.0 } else { 0.0 }, shell_spec(ms, ease=shell_ease_out()))
+    } else if on {
+      way.go(face, 1.0, shell_spec(MO_PRESS_MS, ease=shell_ease_out()))
+    } else {
+      way.go(face, 0.0, shell_spec(MO_RELEASE_MS, ease=shell_ease_out()))
+    }
+  }, at_start=false)
+  let _ = face.scale(view::Live::By(fn() {
+    if ui::reduced_motion() { 1.0 } else { 1.0 - sink * way.shown(face) }
+  }))
+}
+
+///| Soft 0.5pt hairline border for all floating popovers, menus, pickers, and small overlays.
+pub fn shell_popover_edge_color(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF22L } else { 0x0000001CL }
+}
+
+///| Minimum clear distance from a box at (`x`, `y`), `w` by `h`, to any edge of its `ww` by `wh` window.
+fn shell_window_room(x : Double, y : Double, w : Double, h : Double, ww : Double, wh : Double) -> Double {
+  dmath::min(dmath::min(x, ww - x - w), dmath::min(y, wh - y - h))
+}
+
+///| Airy, unified shadow for all popovers, menus, pickers, and small floating cards.
+///| At full room: (sigma=4.0, dy=1.5, light=0x0000001A / dark=0x00000055).
+///| When `room` is tighter than `2.5 * sigma + dy + 0.5` (12pt), `sigma`, `dy`, and alpha scale down
+///| together by `t` so edge-hugging popovers keep a delicate contact shadow and never collapse into a dark bar.
+pub fn shell_popover_shadow(dark : Bool, room~ : Double = 100.0) -> (Double, Double, Int64) {
+  let target_sigma = SP_4
+  let target_dy = 1.5
+  let t = dmath::clamp((room - 0.5) / (2.5 * target_sigma + target_dy), 0.0, 1.0)
+  let base_alpha = if dark { 0x55 } else { 0x1A }
+  let a = if t >= 0.999 {
+    base_alpha
+  } else {
+    (base_alpha.to_double() * (0.45 + 0.55 * t) + 0.5).floor().to_int()
+  }
+  let clamped_a = if a < 0 { 0 } else if a > 255 { 255 } else { a }
+  (target_sigma * t, target_dy * t, clamped_a.to_int64())
+}
+
+///| Unified shadow for large centered floating dialogs/palettes (`shell_float_rim`, Arc Import).
+///| At full room: (sigma=12.0, dy=4.0, light=0x00000026 / dark=0x0000008C).
+///| When `room` constrains `sigma < SP_12`, `dy` scales proportionally with `sigma / SP_12` and alpha softens
+///| so narrow windows never render a hard dark bar along the bottom edge.
+///| `deep`: the centered New Tab / Address palette's wider, softer cast (sigma 32, 12pt down, light 0x2E / dark
+///| 0x99), held to its room the same way.
+pub fn shell_float_shadow(dark : Bool, room~ : Double = 100.0, deep~ : Bool = false) -> (Double, Double, Int64) {
+  let target_sigma = if deep { SP_32 } else { SP_12 }
+  let target_dy = if deep { SP_12 } else { SP_4 }
+  let base_alpha = if deep { if dark { 0x99 } else { 0x2E } } else if dark { 0x8C } else { 0x26 }
+  shell_shadow_in_room(target_sigma, target_dy, base_alpha, room)
+}
+
+///| The black shadow `(target_sigma, target_dy, base_alpha)` held to `room` points clear of every edge: whole where it
+///| fits, else its reach, its drop and its ink scaled down together.
+pub fn shell_shadow_in_room(target_sigma : Double, target_dy : Double, base_alpha : Int, room : Double) -> (Double, Double, Int64) {
+  let t = dmath::clamp((room - 0.5) / (2.5 * target_sigma + target_dy), 0.0, 1.0)
+  let a = if t >= 0.999 {
+    base_alpha
+  } else {
+    (base_alpha.to_double() * (0.45 + 0.55 * t) + 0.5).floor().to_int()
+  }
+  let clamped_a = if a < 0 { 0 } else if a > 255 { 255 } else { a }
+  (target_sigma * t, target_dy * t, clamped_a.to_int64())
+}
+
+///| How far a floating card's GPU shadow quad (`3 * sigma + 2` in Invar's shader) plus opening lift reaches
+///| outside its resting bounds: `(left, top, right, bottom)`.
+pub fn shell_shadow_outset(
+  sigma : Double,
+  dy : Double,
+  lift_up~ : Double = 0.0,
+  lift_down~ : Double = 0.0,
+  inset~ : Double = 0.0,
+  bottom_inset? : Double,
+) -> (Double, Double, Double, Double) {
+  let raw_grow = dmath::max(0.0, 3.0 * sigma + 2.0)
+  let side_grow = dmath::max(0.0, raw_grow - inset)
+  let b_inset = match bottom_inset {
+    Some(v) => v
+    None => inset
+  }
+  let top = dmath::max(0.0, side_grow - dy) + dmath::max(0.0, lift_up)
+  let bottom = dmath::max(0.0, raw_grow - b_inset + dy) + dmath::max(0.0, lift_down)
+  (side_grow, top, side_grow, bottom)
+}
+
+///| The rim every large floating dialog/palette draws (Settings, Command Bar, Tab Search, Space Theme):
+///| 0.5pt outline and a deep soft shadow (`shell_float_shadow`, sigma up to 12, 4pt down), held proportionally
+///| to the room the surface has in its window where it rests (2.5 sigma + dy clear of every edge).
+///| `rests`: its top left in the window, said by the figures that put it there, so its shadow follows whatever moves
+///| it (the window, the sidebar's width) in the frame that does. Never read back from where it was last placed: that
+///| counts the way it comes in by, is a layout behind as the window changes, and is told to nothing when it moves.
+///| `enters`: how far it is drawn off (dx, dy) and how big about its middle on its way in or out; where it has less
+///| room there than at rest its shadow is held to that, for as long as it is on its way.
+///| `cast`: a shadow of its own in place of that one (the address popover's contact shadow, under its halo).
+///| `deep`: `shell_float_shadow`'s wider cast (the centered New Tab / Address palette).
+pub fn shell_float_rim(
+  v : view::View,
+  rests : () -> (Double, Double),
+  dark_by? : () -> Bool,
+  enters? : () -> (Double, Double, Double),
+  cast? : (Bool) -> (Double, Double, Int64),
+  deep~ : Bool = false,
+) -> view::View {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(v) }
+  }
+  v
+  .edge(view::Live::By(fn() { (0.5, if eff_dark() { 0x4A4A4AFFL } else { 0x00000033L }) }))
+  .shadow(view::Live::By(fn() {
+    if cast is Some(f) {
+      return f(eff_dark())
+    }
+    let room = match v.laid_size_told() {
+      Some((w, h)) => {
+        let (x, y) = rests()
+        let (ww, wh) = (v.window_w(), v.window_h())
+        let rest = shell_window_room(x, y, w, h, ww, wh)
+        match enters {
+          Some(f) => {
+            let (dx, dy, s) = f()
+            let drawn = shell_window_room(x + dx + (1.0 - s) * w / 2.0, y + dy + (1.0 - s) * h / 2.0, w * s, h * s, ww, wh)
+            dmath::min(rest, drawn)
+          }
+          None => rest
+        }
+      }
+      None => 0.0
+    }
+    shell_float_shadow(eff_dark(), room=room, deep=deep)
+  }))
+  .shadow_outside(view::Live::Is(true))
+}
+
+///| Crisp 1pt border for grouped content cards sitting inside popovers/panels so white cards stay sharp.
+pub fn shell_card_rim(v : view::View) -> view::View {
+  v.edge(view::Live::By(fn() { (1.0, if lg::is_dark_in(v) { 0xFFFFFF22L } else { 0x00000020L }) }))
+}
+
+///| Edge-to-edge full-bleed 1pt divider (zero horizontal gap at either end).
+pub fn shell_full_divider(parent : view::View, pad_top~ : Double = SP_0, pad_bottom~ : Double = SP_0) -> Unit {
+  let _ = parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule
+    .height(view::Live::Is(Some(1.0)))
+    .rigid()
+    .margin(view::Live::Is((SP_0, pad_top, SP_0, pad_bottom)))
+    .ground(view::Live::By(fn() { if lg::is_dark_in(rule) { 0xFFFFFF22L } else { 0x0000001CL } }))
+    .says(view::Live::Is(Some(view::said(view::Role::Separator))))
+  })
+}
+
+///| The ground of a face on the frame with a hover and an active (selected) state, both eased: the hover wash
+///| under the strong wash, the hover giving way as the active one comes, so nothing dips between them (tab rows,
+///| icon buttons, Space dots).
+pub fn shell_state_wash(dark : Bool, hover : Double, active : Double) -> Int64 {
+  lg::over(lg::alpha(shell_wash_hover(dark), hover * (1.0 - active)), lg::alpha(shell_wash_strong(dark), active))
+}
+
+///| A flat accent text button for dialogs and sheets (Cancel, Done): 32pt tall, 12pt side padding, the row hover
+///| wash eased over MO_HOVER_MS and the 0.97 press, on the same timings as every shell face.
+pub fn shell_text_btn(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  text_by? : () -> String,
+  ink? : () -> Int64,
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  let shown = match text_by {
+    Some(f) => f
+    None => label
+  }
+  headless::button(
+    parent,
+    label,
+    fn(_e) -> Unit {
+      if !disabled() {
+        on_press()
+      }
+    },
+    disabled=disabled,
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
+      let dis_t = shell_fade(b, disabled)
+      let _ = b
+      .height(view::Live::Is(Some(SP_32)))
+      .min_width(view::Live::Is(Some(SP_32)))
+      .padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0)))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(SP_8))
+      .center()
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
+      .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(b).row_hover, hover_t()) }))
+      shell_press(b, fn() { btn.pressed() && !disabled() })
+      let eff_ink = match ink {
+        Some(f) => f
+        None => fn() { shell_accent_text_for(lg::is_dark_in(b)) }
+      }
+      let _ = <ui::Text
+        in={b}
+        size={TX_BODY}
+        weight={500}
+        color_by=>{shell_mix(eff_ink(), lg::surface_in(b).ink_tertiary, dis_t())}
+        text_by=>{shown()}
+      />
+    },
+  )
+}
+
+///| A solid destructive action button (e.g. Confirm Delete): identical geometry and tactile
+///| motion to `shell_primary_btn`, filled with WCAG AA semantic danger red (light `#B91C1C` / dark `#C41E1E`).
+pub fn shell_danger_btn(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  text_by? : () -> String,
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  let shown = match text_by {
+    Some(f) => f
+    None => label
+  }
+  headless::button(
+    parent,
+    label,
+    fn(_e) -> Unit {
+      if !disabled() {
+        on_press()
+      }
+    },
+    disabled=disabled,
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade(b, fn() { btn.hovered() && !btn.pressed() && !disabled() })
+      let press_t = shell_fade(b, fn() { btn.pressed() && !disabled() }, duration_ms=MO_PRESS_MS)
+      let dis_t = shell_fade(b, disabled)
+      let _ = b
+      .height(view::Live::Is(Some(SP_32)))
+      .min_width(view::Live::Is(Some(SP_32)))
+      .padding(view::Live::Is((SP_16, SP_0, SP_16, SP_0)))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(SP_8))
+      .center()
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
+      .ground(view::Live::By(fn() {
+        let d = lg::is_dark_in(b)
+        let s = lg::surface_for(d)
+        // WCAG AA >= 4.5:1 for #FFFFFF text in BOTH light and dark themes across
+        // normal, +12% white hover, and +14% black pressed states:
+        //   Light #B91C1C: normal 6.47:1, hover 5.43:1, press 8.02:1
+        //   Dark  #C41E1E: normal 5.91:1, hover 5.02:1, press 7.37:1
+        let danger = if d { 0xC41E1EFFL } else { 0xB91C1CFFL }
+        let base = shell_mix(danger, s.separator_strong, dis_t())
+        let lit = shell_mix(base, 0xFFFFFFFFL, 0.12 * hover_t())
+        shell_mix(lit, 0x000000FFL, 0.14 * press_t())
+      }))
+      shell_press(b, fn() { btn.pressed() && !disabled() })
+      let _ = <ui::Text in={b} size={TX_BODY} weight={500} color_by=>{0xFFFFFFFFL} text_by=>{shown()} />
+    },
+  )
+}
+
+///| A number as drawn on `v` that eases from what is shown to `value` whenever it changes, over `ms` on
+///| `shell_ease` (a color or strength following the frame tint); at once when built and while `instant` holds
+///| (a live edit). Retargeted from where it is, never restarted.
+pub fn shell_follow(
+  v : view::View,
+  value : () -> Double,
+  ms~ : Double = MO_KEY_MS,
+  instant~ : () -> Bool = fn() -> Bool { false },
+) -> () -> Double {
+  let start = signals::untracked(value)
+  let from = ui::ref_new(start)
+  let to = ui::ref_new(start)
+  let way = motion::NodeWay::new(1.0)
+  v.reacts(value, fn(now : Double) -> Unit {
+    let p = way.shown(v)
+    if signals::untracked(instant) {
+      from.v = now
+      to.v = now
+      way.put(1.0)
+      return
+    }
+    from.v = if p >= 1.0 { to.v } else { from.v + (to.v - from.v) * p }
+    to.v = now
+    way.put(0.0)
+    shell_go(way, v, 1.0, ms, ease=shell_ease())
+  }, at_start=false)
+  fn() -> Double {
+    let p = way.shown(v)
+    if p >= 1.0 { value() } else { from.v + (to.v - from.v) * p }
+  }
+}
+
+///| A box's ground as a linear gradient from `from` to `to` (RRGGBBAA) at `angle` degrees (CSS's: 90 left to right,
+///| 180 top to bottom), as they change.
+pub fn shell_gradient(v : view::View, from : () -> Int64, to : () -> Int64, angle~ : Double = 180.0) -> view::View {
+  v.gradient(view::Live::By(fn() { Some(paint::linear_gradient(from=from(), to=to(), angle=angle)) }))
+}
+
+///| A type specimen ("Aa") in a face of the system's: serif, mono, or the shell's own at `weight`, as it changes ink.
+pub fn shell_specimen(v : view::View, words : String, size~ : Double, weight~ : Int = 400, serif~ : Bool = false, mono~ : Bool = false, ink : () -> Int64) -> view::View {
+  let _ = v.words_runs(view::Live::Is([text::span(words, weight=weight, serif=serif, mono=mono)]), look=view::WordsLook::of(size, weight=weight))
+  v.ink(view::Live::By(ink))
+}
+
+///| The "none" mark (a circle struck through, ⊘) at `size`, stroked in its tint.
+pub fn shell_none_icon(parent : view::View, size~ : Double = IC_MD, color_by~ : () -> Int64) -> view::View {
+  parent.box(fn(node : view::View) -> Unit {
+    // 20/24 outer circular optical keyline (r = 9/24 = 0.375, stroke = 2/24 = 1/12).
+    let r = size * 0.375
+    let c = size / 2.0
+    let ring : Array[Double] = []
+    for i in 0..<32 {
+      let a = i.to_double() * 3.141592653589793 / 16.0
+      ring.push(c + r * dmath::cos(a))
+      ring.push(c + r * dmath::sin(a))
+    }
+    let k = r * 0.7071
+    let bar = [c - k, c + k, c + k, c - k]
+    let w = ui::dmax(1.0, size / 12.0)
+    let _ = node.width(view::Live::Is(Some(size))).height(view::Live::Is(Some(size))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    .shapes(view::Live::Is([paint::shape_of([(ring, true)], stroke=0x01010100L, width=w), paint::shape_of([(bar, false)], stroke=0x01010100L, width=w)]))
+    .tint(view::Live::By(color_by))
+  })
+}
+
+///| A quiet grid of dots `step` apart over a `size_by()` box (a canvas's ground, as Arc's color pad), in its tint.
+pub fn shell_dot_grid(parent : view::View, size_by : () -> (Double, Double), step~ : Double = 9.0, dot~ : Double = 1.2, color_by~ : () -> Int64) -> view::View {
+  parent.box(fn(node : view::View) -> Unit {
+    let _ = node.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+    .shapes(view::Live::By(fn() {
+      let (w, h) = size_by()
+      if w <= 0.0 || h <= 0.0 || step <= 0.0 || dot <= 0.0 { return [] }
+      let outlines : Array[(Array[Double], Bool)] = []
+      let mut y = step
+      while y < h - step / 2.0 {
+        let mut x = step
+        while x < w - step / 2.0 {
+          outlines.push(([x, y, x + dot, y, x + dot, y + dot, x, y + dot], true))
+          x += step
+        }
+        y += step
+      }
+      [paint::shape_of(outlines, fill=0x01010100L)]
+    }))
+    .tint(view::Live::By(color_by))
+  })
+}
+
+///| Links `node`'s four corners concentrically to an outer container corner `outer_r` at `inset`
+///| (`outer_r - inset`, e.g. 12pt card - 4pt pad = 8pt row) via Invar's first-class `CornerOf::Follow`.
+pub fn shell_link_concentric(node : view::View, outer_r : Double, inset : Double) -> Unit {
+  let inner = paint::concentric(outer_r, inset)
+  let _ = node.radius(view::Live::Is(inner))
+  ui::tree_corners_linked(node, fn() {
+    if outer_r > inset {
+      Some(FixedArray::make(4, paint::CornerOf::Follow(paint::CornerOf::Own(outer_r), inset, inner)))
+    } else {
+      None
+    }
+  })
+}
+
+///| `shell_link_concentric` for an inset that moves (a card's padding opening as a pair merges).
+pub fn shell_link_concentric_by(node : view::View, outer_r : Double, inset_by : () -> Double) -> Unit {
+  let _ = node.radius(view::Live::By(fn() { paint::concentric(outer_r, inset_by()) }))
+  ui::tree_corners_linked(node, fn() {
+    let inset = inset_by()
+    Some(FixedArray::make(4, paint::CornerOf::Follow(paint::CornerOf::Own(outer_r), inset, paint::concentric(outer_r, inset))))
+  })
+}
+
+///| (dx, dy) as a turn in degrees from +x (y down: clockwise) and a length.
+pub fn shell_polar(dx : Double, dy : Double) -> (Double, Double) {
+  (dmath::atan2(dy, dx) * 180.0 / 3.141592653589793, (dx * dx + dy * dy).sqrt())
+}
+
+///| A turn in degrees and a length as (dx, dy): `shell_polar` the other way.
+pub fn shell_unpolar(turn : Double, r : Double) -> (Double, Double) {
+  let a = turn * 3.141592653589793 / 180.0
+  (r * dmath::cos(a), r * dmath::sin(a))
+}

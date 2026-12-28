@@ -1,0 +1,153 @@
+// Regression tests for pasting URLs and text containing line breaks into the main window Command Bar omnibox.
+
+import "lg"
+import "ui"
+import "view"
+
+fn op_snapshot(intent~ : String = "newTab", initial_query~ : String = "") -> String {
+  "{\"windowId\":\"w-op\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://a.example/\",\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"" +
+  intent +
+  "\",\"scope\":\"all\",\"initialQuery\":\"" +
+  initial_query +
+  "\"}}"
+}
+
+fn op_visible_glyphs_in_rect(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Int {
+  let (rx, ry, rw, rh) = rect
+  let rx1 = rx + rw
+  let ry1 = ry + rh
+  let mut count = 0
+  for g in t.glyphs_shown() {
+    let (x0, y0, x1, y1) = g
+    if x1 > rx && x0 < rx1 && y1 > ry && y0 < ry1 {
+      count += 1
+    }
+  }
+  count
+}
+
+test "main omnibox: pasting URL with trailing newline keeps field single-line, visible inside clip rect, and sends clean omniboxQuery" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let queries : Array[String] = []
+    let store = SidebarStore::new(
+      17101,
+      fn(method_name : String, payload : String) -> Unit {
+        if method_name == "omniboxQuery" {
+          queries.push(payload)
+        }
+      },
+      fn(_, _, _, _) { () },
+    )
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(op_snapshot()))
+    t.run_for(250.0)
+    t.draw()
+
+    queries.clear()
+    store.overlay_query_field.focus()
+    t.paste("https://example.com/random-play/\n")
+    t.draw()
+
+    let url = "https://example.com/random-play/"
+    let got = store.overlay_query_field.text()
+    let field_node = match t.query(view::Role::TextField) {
+      Some(n) => n
+      None => {
+        debug_assert(false, "main omnibox TextField must be mounted")
+        return
+      }
+    }
+    let visible_glyphs = op_visible_glyphs_in_rect(t, field_node.rect)
+    debug_assert(
+      got == url,
+      "main omnibox field text must strip trailing newline: got=\{got} visible_glyphs=\{visible_glyphs}",
+    )
+    debug_assert(
+      visible_glyphs >= 10,
+      "main omnibox pasted URL must be visibly drawn inside TextField clip rect (visible_glyphs=\{visible_glyphs})",
+    )
+    debug_assert(
+      store.overlay_query_field.selection() == (url.length(), url.length()),
+      "caret must sit at end of sanitized URL, got=\{store.overlay_query_field.selection().0}:\{store.overlay_query_field.selection().1}",
+    )
+    debug_assert(queries.length() > 0, "expected omniboxQuery after paste")
+    for q in queries {
+      debug_assert(!q.contains("\\n") && !q.contains("\\r") && !q.contains("\n") && !q.contains("\r"), "omniboxQuery must not contain line breaks: \{q}")
+    }
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "preserve appearance override")
+}
+
+test "main omnibox: wrapped URL, pure newline rollback, CJK/emoji UTF-16 caret, and Undo after paste" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(17102, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(op_snapshot(intent="navigate", initial_query="https://a.example/")))
+    t.run_for(250.0)
+    t.draw()
+
+    store.overlay_query_field.focus()
+    store.overlay_query_field.pick(0, utf16_code_unit_len("https://a.example/"))
+    t.draw()
+
+    // 1. Pure newline paste over selected URL is a no-op (keeps selection and text).
+    t.paste("\n")
+    t.draw()
+    debug_assert(
+      store.overlay_query_field.text() == "https://a.example/",
+      "pure LF paste must preserve selected URL, got=\{store.overlay_query_field.text()}",
+    )
+    debug_assert(
+      store.overlay_query_field.selection() == (0, 18),
+      "pure LF paste must preserve selection (0,18), got=\{store.overlay_query_field.selection().0}:\{store.overlay_query_field.selection().1}",
+    )
+
+    // 2. Wrapped URL joins without spaces and stays visibly drawn.
+    t.paste("https://example.com/\nrandom-play/")
+    t.draw()
+    let joined = "https://example.com/random-play/"
+    debug_assert(
+      store.overlay_query_field.text() == joined,
+      "wrapped URL must join cleanly, got=\{store.overlay_query_field.text()}",
+    )
+    let field_node = match t.query(view::Role::TextField) {
+      Some(n) => n
+      None => {
+        debug_assert(false, "main omnibox TextField must be mounted")
+        return
+      }
+    }
+    debug_assert(op_visible_glyphs_in_rect(t, field_node.rect) >= 10, "wrapped URL must remain visible in field")
+
+    // 3. Undo after paste restores the previous draft cleanly.
+    let cmd = if proto::keys_are_macos(ui::platform()) { ui::mod_cmd } else { ui::mod_ctrl }
+    t.key(ui::key_of_char('z'), mods=cmd)
+    t.draw()
+    debug_assert(
+      store.overlay_query_field.text() == "https://a.example/",
+      "Undo after paste must restore previous draft, got=\{store.overlay_query_field.text()}",
+    )
+
+    // 4. Multi-line CJK + emoji query paste keeps accurate UTF-16 caret.
+    store.overlay_query_field.pick(0, utf16_code_unit_len("https://a.example/"))
+    t.paste("你好\n🚀世界\r\n")
+    t.draw()
+    let expected_u16 = "你好 🚀世界"
+    debug_assert(
+      store.overlay_query_field.text() == expected_u16,
+      "multi-line CJK/emoji paste must collapse to single space, got=\{store.overlay_query_field.text()}",
+    )
+    let want_caret = utf16_code_unit_len(expected_u16)
+    debug_assert(
+      store.overlay_query_field.selection() == (want_caret, want_caret),
+      "CJK/emoji caret must match UTF-16 length \{want_caret}, got=\{store.overlay_query_field.selection().0}:\{store.overlay_query_field.selection().1}",
+    )
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "preserve appearance override")
+}

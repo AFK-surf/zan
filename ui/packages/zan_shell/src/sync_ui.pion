@@ -1,0 +1,854 @@
+// Optional Google Drive sync UI (PDR-012):
+//   - Snapshot state & streaming JSON decoders (`syncStatus`, `otherDevices`)
+//   - Settings → About (`Early Access` toggle + `Sync settings` link)
+//   - Settings → Sync (`build_zan_settings_sync`, `build_zan_sync_delete_dialog`)
+//   - Library → Other Devices (`zan_lib_device_*`)
+// Strictly reuses `shell_ui` / `settings_kit` / `confirm_dialog` primitives and theme tokens;
+// zero nested glass, zero technical jargon, and hidden completely on older hosts (`!sync_supported`).
+
+import "headless"
+import "lg"
+import "paint"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct SyncScopesState {
+  pub tabs : Bool
+  pub history : Bool
+  pub spaces : Bool
+  pub bookmarks : Bool
+  pub extensions : Bool
+}
+
+pub fn SyncScopesState::empty() -> SyncScopesState {
+  SyncScopesState::{ tabs: false, history: false, spaces: false, bookmarks: false, extensions: false }
+}
+
+#derive(Eq)
+pub struct SyncStatusState {
+  pub configured : Bool
+  pub feature_enabled : Bool
+  pub enabled : Bool
+  pub state : String
+  pub message : String
+  pub account_email : String
+  pub last_sync_ms : Int64
+  pub next_retry_ms : Int64
+  pub consecutive_failures : Int
+  pub device_id : String
+  pub pending_changes : Bool
+  pub synced_scopes : Array[String]
+  pub scopes : SyncScopesState
+}
+
+pub fn SyncStatusState::empty() -> SyncStatusState {
+  SyncStatusState::{ configured: false, feature_enabled: false, enabled: false, state: "signed_out", message: "", account_email: "", last_sync_ms: 0L, next_retry_ms: 0L, consecutive_failures: 0, device_id: "", pending_changes: false, synced_scopes: [], scopes: SyncScopesState::empty() }
+}
+
+#derive(Eq)
+pub struct OtherDeviceTabItem {
+  pub title : String
+  pub url : String
+  pub space_id : String
+  pub favicon_url : String
+  pub updated_at_ms : Int64
+  pub pinned : Bool
+  pub last_active_ms : Int64
+}
+
+#derive(Eq)
+pub struct OtherDeviceItem {
+  pub device_id : String
+  pub device_name : String
+  pub platform : String
+  pub updated_at_ms : Int64
+  pub tabs : Array[OtherDeviceTabItem]
+}
+
+pub let SYNC_PRIVACY_NOTE : String = "Zan can only see its own folder in your Drive. Passwords and passkeys are never synced."
+let SYNC_DEVICE_TAB_CAP : Int = 8
+let sync_expanded_devices : signals::Signal[Array[String]] = signals::signal([])
+
+pub fn sync_normalize_state(raw : String) -> String {
+  if raw == "signed_out" || raw == "syncing" || raw == "synced" || raw == "paused_reauth" || raw == "error" { raw } else { "error" }
+}
+
+pub fn sync_is_http_url(raw : String) -> Bool {
+  let n = raw.length()
+  if n == 0 { return false }
+  let mut i = 0
+  while i < n {
+    let c = raw.code_unit_at(i).to_int()
+    if c <= 0x20 || c == 0x7F { return false }
+    i += 1
+  }
+  let lo = ov_ascii_lower(raw)
+  let auth_start = if lo.starts_with("https://") { 8 } else if lo.starts_with("http://") { 7 } else { return false }
+  let mut auth_end = auth_start
+  while auth_end < n {
+    let c = raw.code_unit_at(auth_end).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 { break }
+    if c == 0x40 { return false }
+    auth_end += 1
+  }
+  auth_end > auth_start && raw.code_unit_at(auth_start).to_int() != 0x3A
+}
+
+pub fn sync_platform_label(raw : String) -> String {
+  let trimmed = raw.trim()
+  let lo = ov_ascii_lower(trimmed)
+  if lo == "macos" { "macOS" } else if lo == "windows" { "Windows" } else if lo == "ios" { "iOS" } else if lo == "android" { "Android" } else { trimmed }
+}
+
+pub fn sync_is_signing_in(s : SyncStatusState) -> Bool {
+  s.configured && s.state == "syncing" && s.account_email.trim() == ""
+}
+
+pub fn sync_is_signed_out_error(s : SyncStatusState) -> Bool {
+  s.configured && s.state == "error" && !s.enabled
+}
+
+pub fn sync_is_signed_in(s : SyncStatusState) -> Bool {
+  s.configured && s.state != "signed_out" && !sync_is_signing_in(s) && !sync_is_signed_out_error(s)
+}
+
+pub fn sync_can_delete_cloud(s : SyncStatusState) -> Bool {
+  s.configured && s.feature_enabled && s.enabled && s.state == "synced" && s.account_email.trim() != ""
+}
+
+pub fn sync_ui_visible(store : SidebarStore) -> Bool {
+  store.sync_supported.get() && store.sync_status.get().feature_enabled
+}
+
+pub fn sync_ui_visible_untracked(store : SidebarStore) -> Bool {
+  store.sync_supported.untracked() && store.sync_status.untracked().feature_enabled
+}
+
+pub fn sync_snap_ui_visible(snap : SidebarSnapshot) -> Bool {
+  snap.sync_supported && snap.sync_status.feature_enabled
+}
+
+fn sync_status_allows_other_devices(s : SyncStatusState) -> Bool {
+  s.feature_enabled && s.configured && s.enabled && s.state != "signed_out" && !(s.state == "syncing" && s.account_email.trim() == "")
+}
+
+pub fn sync_other_devices_visible(store : SidebarStore) -> Bool {
+  store.sync_supported.get() && sync_status_allows_other_devices(store.sync_status.get())
+}
+
+pub fn sync_snap_other_devices_visible(snap : SidebarSnapshot) -> Bool {
+  snap.sync_supported && sync_status_allows_other_devices(snap.sync_status)
+}
+
+pub fn sync_format_month_day(ms : Int64) -> String {
+  let z = ms / 86400000L + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let day = (doy - (153L * mp + 2L) / 5L + 1L).to_int()
+  let month = (mp + (if mp < 10L { 3L } else { -9L })).to_int()
+  let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  let mon = if month >= 1 && month <= 12 { names[month - 1] } else { "Jan" }
+  mon + " " + day.to_string()
+}
+
+pub fn sync_format_synced_ago(last_sync_ms : Int64, now_ms : Double) -> String {
+  if last_sync_ms <= 0L { return "Synced just now" }
+  let diff = now_ms - last_sync_ms.to_double()
+  if diff < 60000.0 { "Synced just now" }
+  else if diff < 3600000.0 { "Synced " + (diff / 60000.0).to_int().to_string() + " min ago" }
+  else if diff < 86400000.0 { "Synced " + (diff / 3600000.0).to_int().to_string() + " hr ago" }
+  else if diff < 172800000.0 { "Synced yesterday" }
+  else { "Synced " + sync_format_month_day(last_sync_ms) }
+}
+
+pub fn sync_format_device_ago(updated_at_ms : Int64, now_ms : Double) -> String {
+  if updated_at_ms <= 0L { return "" }
+  let diff = now_ms - updated_at_ms.to_double()
+  if diff < 3600000.0 { "" }
+  else if diff < 86400000.0 { (diff / 3600000.0).to_int().to_string() + " hr ago" }
+  else if diff < 172800000.0 { "Yesterday" }
+  else { sync_format_month_day(updated_at_ms) }
+}
+
+pub fn sync_status_summary(s : SyncStatusState, now_ms~ : Double = ui::wall_ms(), reauth_waiting~ : Bool = false) -> String {
+  if reauth_waiting && (s.state == "paused_reauth" || s.state == "syncing") { "Waiting for Google…" }
+  else if !s.configured { "Google sign-in is unavailable in this version." }
+  else if s.state == "syncing" { "Syncing…" }
+  else if s.state == "synced" { sync_format_synced_ago(s.last_sync_ms, now_ms) }
+  else if s.state == "paused_reauth" { "Sign in again to keep syncing." }
+  else if s.state == "error" { "Couldn't sync just now. Zan will try again." }
+  else { "Signed out" }
+}
+
+fn sj_parse_sync_scopes(j : SnapJson) -> SyncScopesState {
+  if !sj_begin_object(j) {
+    return SyncScopesState::empty()
+  }
+  let mut tabs = false
+  let mut history = false
+  let mut spaces = false
+  let mut bookmarks = false
+  let mut extensions = false
+  while sj_next_key(j) {
+    if sj_key_eq(j, "tabs") { tabs = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "history") { history = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "spaces") { spaces = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "bookmarks") { bookmarks = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "extensions") { extensions = sj_read_bool(j, false) }
+    else { sj_skip(j) }
+  }
+  SyncScopesState::{ tabs, history, spaces, bookmarks, extensions }
+}
+
+fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
+  if !sj_begin_object(j) {
+    return (false, SyncStatusState::empty())
+  }
+  let mut configured = false
+  let mut feature_enabled = false
+  let mut enabled = false
+  let mut state = "signed_out"
+  let mut message = ""
+  let mut account_email = ""
+  let mut last_sync_ms = 0L
+  let mut next_retry_ms = 0L
+  let mut consecutive_failures = 0
+  let mut device_id = ""
+  let mut pending_changes = false
+  let synced_scopes : Array[String] = []
+  let mut scopes = SyncScopesState::empty()
+  while sj_next_key(j) {
+    if sj_key_eq(j, "configured") { configured = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "featureEnabled") { feature_enabled = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "enabled") { enabled = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "state") { state = sync_normalize_state(sj_read_str(j, "error")) }
+    else if sj_key_eq(j, "message") { message = sj_read_str(j, "") }
+    else if sj_key_eq(j, "accountEmail") { account_email = sj_read_str(j, "") }
+    else if sj_key_eq(j, "lastSyncMs") { last_sync_ms = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "nextRetryMs") { next_retry_ms = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "consecutiveFailures") {
+      let n = sj_read_int(j, 0)
+      consecutive_failures = if n < 0 { 0 } else { n }
+    }
+    else if sj_key_eq(j, "deviceId") { device_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "pendingChanges") { pending_changes = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "syncedScopes") {
+      if sj_begin_array(j) {
+        while sj_next_elem(j) {
+          let sc = sj_read_str(j, "")
+          if sc != "" { synced_scopes.push(sc) }
+        }
+      }
+    }
+    else if sj_key_eq(j, "scopes") { scopes = sj_parse_sync_scopes(j) }
+    else { sj_skip(j) }
+  }
+  (true, SyncStatusState::{ configured, feature_enabled, enabled, state, message, account_email, last_sync_ms, next_retry_ms, consecutive_failures, device_id, pending_changes, synced_scopes, scopes })
+}
+
+fn sj_parse_other_devices(j : SnapJson) -> Array[OtherDeviceItem] {
+  let out : Array[OtherDeviceItem] = []
+  if !sj_begin_array(j) {
+    return out
+  }
+  while sj_next_elem(j) {
+    if sj_begin_object(j) {
+      let mut device_id = ""
+      let mut device_name = ""
+      let mut platform = ""
+      let mut updated_at_ms = 0L
+      let tabs : Array[OtherDeviceTabItem] = []
+      while sj_next_key(j) {
+        if sj_key_eq(j, "deviceId") { device_id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "deviceName") { device_name = sj_read_str(j, "") }
+        else if sj_key_eq(j, "platform") { platform = sj_read_str(j, "") }
+        else if sj_key_eq(j, "updatedAtMs") { updated_at_ms = sj_read_int64(j, 0L) }
+        else if sj_key_eq(j, "tabs") {
+          if sj_begin_array(j) {
+            while sj_next_elem(j) {
+              if sj_begin_object(j) {
+                let mut title = ""
+                let mut url = ""
+                let mut space_id = ""
+                let mut favicon_url = ""
+                let mut tab_updated_ms = 0L
+                let mut pinned = false
+                let mut last_active_ms = 0L
+                while sj_next_key(j) {
+                  if sj_key_eq(j, "title") { title = sj_read_str(j, "") }
+                  else if sj_key_eq(j, "url") { url = sj_read_str(j, "") }
+                  else if sj_key_eq(j, "spaceId") { space_id = sj_read_str(j, "") }
+                  else if sj_key_eq(j, "faviconUrl") { favicon_url = sj_read_str(j, "") }
+                  else if sj_key_eq(j, "updatedAtMs") { tab_updated_ms = sj_read_int64(j, 0L) }
+                  else if sj_key_eq(j, "pinned") { pinned = sj_read_bool(j, false) }
+                  else if sj_key_eq(j, "lastActiveMs") { last_active_ms = sj_read_int64(j, 0L) }
+                  else { sj_skip(j) }
+                }
+                if sync_is_http_url(url) {
+                  tabs.push(OtherDeviceTabItem::{ title, url, space_id, favicon_url: if sync_is_http_url(favicon_url) { favicon_url } else { "" }, updated_at_ms: tab_updated_ms, pinned, last_active_ms })
+                }
+              }
+            }
+          }
+        }
+        else { sj_skip(j) }
+      }
+      if device_id != "" || device_name != "" || tabs.length() > 0 {
+        out.push(OtherDeviceItem::{ device_id, device_name, platform, updated_at_ms, tabs: sync_sorted_device_tabs(tabs) })
+      }
+    }
+  }
+  out
+}
+
+fn json_obj_sync_set_scope(scope_name : String, enabled : Bool) -> String {
+  let sb = StringBuilder()
+  jw_field(sb, "scope", scope_name)
+  jw_field(sb, "enabled", enabled)
+  jw_end(sb)
+}
+
+let ov_kw_sync : String = "sync google account drive sign in out open tabs history spaces folders bookmarks extension list devices delete data"
+let ov_kw_about_sync : String = "early access sync google drive other devices settings"
+
+fn ov_sync_has_match(q : String) -> Bool {
+  shell_ui::shell_settings_matches_filter(q, ov_kw_sync)
+}
+
+pub fn ov_about_sync_matches(store : SidebarStore, q : String) -> Bool {
+  store.sync_supported.get() && shell_ui::shell_settings_matches_filter(q, ov_kw_about_sync)
+}
+
+///| Official 4-color Google "G" mark (`#4285F4`, `#34A853`, `#FBBC05`, `#EA4335`) rendered via Invar `paint::Pen`.
+fn sync_google_g_shapes(size : Double) -> Array[paint::Shape] {
+  let s = size / 24.0
+  let p = paint::Pen::new()
+  p.scale(s, s)
+  p.begin()
+  p.move_to(22.56, 12.25)
+  p.cubic_to(22.56, 11.47, 22.49, 10.72, 22.36, 10.0)
+  p.line_to(12.0, 10.0)
+  p.line_to(12.0, 14.26)
+  p.line_to(17.92, 14.26)
+  p.cubic_to(17.66, 15.63, 16.88, 16.79, 15.71, 17.57)
+  p.line_to(15.71, 20.34)
+  p.line_to(19.28, 20.34)
+  p.cubic_to(21.36, 18.42, 22.56, 15.6, 22.56, 12.25)
+  p.close()
+  p.fill(0x4285F4FFL)
+  p.begin()
+  p.move_to(12.0, 23.0)
+  p.cubic_to(14.97, 23.0, 17.46, 22.02, 19.28, 20.34)
+  p.line_to(15.71, 17.57)
+  p.cubic_to(14.73, 18.23, 13.48, 18.63, 12.0, 18.63)
+  p.cubic_to(9.14, 18.63, 6.71, 16.7, 5.84, 14.1)
+  p.line_to(2.18, 14.1)
+  p.line_to(2.18, 16.94)
+  p.cubic_to(3.99, 20.53, 7.7, 23.0, 12.0, 23.0)
+  p.close()
+  p.fill(0x34A853FFL)
+  p.begin()
+  p.move_to(5.84, 14.09)
+  p.cubic_to(5.62, 13.43, 5.49, 12.73, 5.49, 12.0)
+  p.cubic_to(5.49, 11.27, 5.62, 10.57, 5.84, 9.91)
+  p.line_to(5.84, 7.07)
+  p.line_to(2.18, 7.07)
+  p.cubic_to(1.43, 8.55, 1.0, 10.22, 1.0, 12.0)
+  p.cubic_to(1.0, 13.78, 1.43, 15.45, 2.18, 16.93)
+  p.line_to(5.84, 14.09)
+  p.close()
+  p.fill(0xFBBC05FFL)
+  p.begin()
+  p.move_to(12.0, 5.38)
+  p.cubic_to(13.62, 5.38, 15.06, 5.94, 16.21, 7.02)
+  p.line_to(19.36, 3.87)
+  p.cubic_to(17.45, 2.09, 14.97, 1.0, 12.0, 1.0)
+  p.cubic_to(7.7, 1.0, 3.99, 3.47, 2.18, 7.07)
+  p.line_to(5.84, 9.91)
+  p.cubic_to(6.71, 7.31, 9.14, 5.38, 12.0, 5.38)
+  p.close()
+  p.fill(0xEA4335FFL)
+  p.shapes()
+}
+
+///| Official Google Sign-In button (light `#FFFFFF`/`#747775`/`#1F1F1F`, dark `#131314`/`#8E918F`/`#E3E3E3`,
+///| 12pt leading, 10pt gap, 28pt Zan button height & 7pt radius).
+fn sync_sign_in_button(parent : view::View, on_press : () -> Unit) -> Unit {
+  let _ = headless::button(parent, fn() { "Sign in with Google" }, fn(_v) { on_press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(shell_ui::SK_CTRL_H))).padding(view::Live::Is((shell_ui::SP_12, shell_ui::SP_0, shell_ui::SP_12, shell_ui::SP_0))).gap(view::Live::Is(shell_ui::SP_10)).radius(view::Live::Is(shell_ui::SP_8 - 1.0)).ground(view::Live::By(fn() {
+      let d = lg::is_dark_in(b)
+      if btn.pressed() { if d { 0x28292AFFL } else { 0xEFEFEFFFL } }
+      else if btn.hovered() { if d { 0x1E1F20FFL } else { 0xF7F8F9FFL } }
+      else { if d { 0x131314FFL } else { 0xFFFFFFFFL } }
+    })).edge(view::Live::By(fn() {
+      // 1pt logical (= 1px CSS per Google Identity Branding Guidelines).
+      (1.0, if lg::is_dark_in(b) { 0x8E918FFFL } else { 0x747775FFL })
+    })).focus_ring(view::Live::By(fn() {
+      let t = ui::tree_theme()
+      Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
+    }))
+    let _ = b.box(fn(g : view::View) -> Unit {
+      let _ = g.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).shapes(view::Live::Is(sync_google_g_shapes(16.0)))
+    })
+    let _ = <ui::Text in={b} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{if lg::is_dark_in(b) { 0xE3E3E3FFL } else { 0x1F1F1FFFL }} text="Sign in with Google" />
+  })
+}
+
+pub fn build_zan_about_sync_group(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
+  let footnote = fn() -> String {
+    let st = store.sync_status.get()
+    if !st.feature_enabled && st.state != "signed_out" && !(st.state == "syncing" && st.account_email.trim() == "") {
+      "Sync is paused on this device. Turn it back on to manage your account."
+    } else {
+      "Adds Sync to Settings and Other Devices to Library."
+    }
+  }
+  shell_ui::shell_settings_group_dyn(parent, "Early Access", footnote, fn() { ov_about_sync_matches(store, q()) }, fn(g : view::View) -> Unit {
+    sync_scope_row(g, "cloud", "Sync with Google Drive", fn() { store.sync_status.get().feature_enabled }, fn(on) {
+      (store.invoke)("syncSetFeatureEnabled", json_obj_bool("enabled", on))
+    })
+    g.show(fn() { store.sync_status.get().feature_enabled }, at_once=true, fn(slot : view::View) -> Unit {
+      shell_ui::shell_settings_rule(slot)
+      shell_ui::shell_settings_press_row(slot, "Sync settings", "", "Sync settings", fn() { "" }, fn() { zan_open_sync_settings(store) })
+    })
+  })
+}
+
+fn sync_scope_row(g : view::View, icon_name : String, label : String, on : () -> Bool, on_change : (Bool) -> Unit) -> Unit {
+  shell_ui::shell_settings_row(g, icon_name, label, fn(tr : view::View) -> Unit {
+    let _ = shell_ui::shell_settings_toggle(tr, on, on_change, fn() { label })
+  })
+}
+
+///| Builds `Settings → Sync` (`PDR-012`): single Google sign-in entry, plain-language privacy note,
+///| 5 uniform scope switches, and Sign Out / Delete actions.
+pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
+  let shown = fn() -> Bool { ov_sync_has_match(q()) }
+  let stacked = fn() -> Bool {
+    let _ = parent.laid_size_told()
+    let ww = parent.window_w()
+    ww > 96.0 && ww < 560.0
+  }
+  let status = fn() -> SyncStatusState { store.sync_status.get() }
+  let is_configured = fn() -> Bool { status().configured }
+  let is_signing_in = fn() -> Bool { sync_is_signing_in(status()) }
+  let is_signed_out = fn() -> Bool { status().configured && !sync_is_signed_in(status()) }
+  let is_signed_in = fn() -> Bool { sync_is_signed_in(status()) }
+  let sign_in_clicked = signals::signal(false)
+  let reauth_waiting = signals::signal(false)
+  let reauth_saw_syncing = signals::signal(false)
+  let reauth_click_msg : signals::Ref[String] = ui::ref_new("")
+  parent.reacts(status, fn(st : SyncStatusState) -> Unit {
+    sign_in_clicked.set(false)
+    if reauth_waiting.untracked() {
+      if st.state == "syncing" {
+        reauth_saw_syncing.set(true)
+      } else if st.state != "paused_reauth" || reauth_saw_syncing.untracked() || st.message != reauth_click_msg.v {
+        reauth_waiting.set(false)
+        reauth_saw_syncing.set(false)
+      }
+    }
+  }, at_start=false)
+  let account_label = fn() -> String {
+    let e = status().account_email.trim()
+    if e != "" { e } else { "Google Account" }
+  }
+
+  // 1. Unconfigured build: calm notice with no dead sign-in button.
+  parent.show(fn() { shown() && !is_configured() }, at_once=true, fn(wrap : view::View) -> Unit {
+    shell_ui::shell_settings_group(wrap, "", "", fn() { true }, fn(g : view::View) -> Unit {
+      let _ = g.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(shell_ui::SP_48))).padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_12, shell_ui::SP_16, shell_ui::SP_12))).gap(view::Live::Is(shell_ui::SP_12))
+        let _ = row.box(fn(ic : view::View) -> Unit {
+          let _ = ic.width(view::Live::Is(Some(shell_ui::SP_24))).height(view::Live::Is(Some(shell_ui::SP_24))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).center()
+          let _ = shell_ui::shell_icon(ic, shell_ui::ICON_INFO, size=shell_ui::IC_MD, color_by=fn() { shell_ui::sk_ink_soft(lg::is_dark_in(ic)) })
+        })
+        let _ = row.box(fn(tw : view::View) -> Unit {
+          let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0)))
+          let _ = <ui::Text in={tw} size={shell_ui::TX_BODY} wrap color_by=>{lg::surface_in(tw).ink_secondary} text="Google sign-in is unavailable in this version." />
+        })
+      })
+    })
+  })
+
+  // 2. Configured & signed out (including sign-in waiting and failed/cancelled sign-in): single card + privacy footnote.
+  parent.show(fn() { shown() && is_signed_out() }, at_once=true, fn(wrap : view::View) -> Unit {
+    shell_ui::shell_settings_group(wrap, "", SYNC_PRIVACY_NOTE, fn() { true }, fn(g : view::View) -> Unit {
+      let _ = g.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::By(fn() { !stacked() })).lines_up(view::Live::By(fn() { if stacked() { None } else { Some(view::Along::Middle) } })).min_height(view::Live::Is(Some(shell_ui::SP_48 + shell_ui::SP_4))).padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_12, shell_ui::SP_16, shell_ui::SP_12))).gap(view::Live::By(fn() { if stacked() { shell_ui::SP_8 } else { shell_ui::SP_12 } }))
+        let _ = row.box(fn(col : view::View) -> Unit {
+          let _ = col.grow(view::Live::By(fn() { if stacked() { 0.0 } else { 1.0 } })).basis(view::Live::By(fn() { if stacked() { None } else { Some(shell_ui::SP_0) } })).min_width(view::Live::Is(Some(shell_ui::SP_0))).gap(view::Live::Is(shell_ui::SP_2))
+          let _ = <ui::Text in={col} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(col).ink} text="Sync across your devices" />.allow_ellipsis(view::Live::Is(true))
+          let _ = <ui::Text in={col} size={shell_ui::TX_FOOTNOTE} wrap color_by=>{lg::surface_in(col).ink_secondary} text_by=>{
+            if is_signing_in() || sign_in_clicked.get() { "Finish signing in with Google in your browser." }
+            else if sync_is_signed_out_error(status()) { "Sign-in wasn't completed. Try again when you're ready." }
+            else { "Tabs, history, Spaces, and bookmarks stay in step, stored in your own Google Drive." }
+          } />
+        })
+        let _ = row.box(fn(act_wrap : view::View) -> Unit {
+          let _ = act_wrap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+          act_wrap.pick(fn() { is_signing_in() || sign_in_clicked.get() }, at_once=true, fn(slot : view::View, waiting : Bool) -> Unit {
+            if waiting {
+              let _ = shell_ui::sk_button(slot, fn() { "Waiting…" }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
+            } else {
+              sync_sign_in_button(slot, fn() {
+                sign_in_clicked.set(true)
+                (store.invoke)("syncSignIn", "{}")
+              })
+            }
+          })
+        })
+      })
+    })
+  })
+
+  // 3. Signed in (syncing / synced / paused_reauth / error): 3 cards (Account, What to sync, Sign Out / Delete).
+  parent.show(fn() { shown() && is_signed_in() }, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap.gap(view::Live::Is(shell_ui::SP_24))
+
+    shell_ui::shell_settings_group(wrap, "", "", fn() { true }, fn(g : view::View) -> Unit {
+      let _ = g.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::By(fn() { !stacked() })).lines_up(view::Live::By(fn() { if stacked() { None } else { Some(view::Along::Middle) } })).min_height(view::Live::Is(Some(shell_ui::SP_48 + shell_ui::SP_8))).padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_12, shell_ui::SP_16, shell_ui::SP_12))).gap(view::Live::By(fn() { if stacked() { shell_ui::SP_10 } else { shell_ui::SP_12 } }))
+        let _ = row.box(fn(head : view::View) -> Unit {
+          // 16pt card pad + 28pt avatar + 8pt gap = 52pt left edge, aligning with settings rows below.
+          let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(shell_ui::SP_8)).grow(view::Live::By(fn() { if stacked() { 0.0 } else { 1.0 } })).basis(view::Live::By(fn() { if stacked() { None } else { Some(shell_ui::SP_0) } })).min_width(view::Live::Is(Some(shell_ui::SP_0)))
+          let _ = shell_ui::sk_avatar(head, account_label, fn() { shell_ui::sk_avatar_ground(account_label()) }, size=28.0)
+          let _ = head.box(fn(info : view::View) -> Unit {
+            let _ = info.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0))).gap(view::Live::Is(shell_ui::SP_2))
+            let _ = <ui::Text in={info} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(info).ink} text_by=>{account_label()} />.allow_ellipsis(view::Live::Is(true))
+            let _ = <ui::Text in={info} size={shell_ui::TX_FOOTNOTE} wrap color_by=>{
+              let sf = lg::surface_in(info)
+              if status().state == "paused_reauth" && !reauth_waiting.get() { sf.warning } else { sf.ink_secondary }
+            } text_by=>{sync_status_summary(status(), reauth_waiting=reauth_waiting.get())} />
+          })
+        })
+        let _ = row.box(fn(act : view::View) -> Unit {
+          let _ = act.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+          act.pick(fn() {
+            let st = status().state
+            if reauth_waiting.get() && (st == "paused_reauth" || st == "syncing") { "waiting" }
+            else if st == "paused_reauth" { "reauth" }
+            else { "now" }
+          }, at_once=true, fn(slot : view::View, mode : String) -> Unit {
+            if mode == "waiting" {
+              let _ = shell_ui::sk_button(slot, fn() { "Waiting…" }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
+            } else if mode == "reauth" {
+              let _ = shell_ui::sk_button(slot, fn() { "Sign In Again" }, fn() {
+                reauth_click_msg.v = signals::untracked(status).message
+                reauth_saw_syncing.set(false)
+                reauth_waiting.set(true)
+                (store.invoke)("syncSignIn", "{}")
+              }, kind=shell_ui::SkButton::Primary)
+            } else {
+              let _ = shell_ui::sk_button(slot, fn() { "Sync Now" }, fn() { (store.invoke)("syncNow", "{}") }, kind=shell_ui::SkButton::Secondary, disabled=fn() { status().state == "syncing" })
+            }
+          })
+        })
+      })
+    })
+
+    let set_scope = fn(scope_name : String, on : Bool) -> Unit {
+      (store.invoke)("syncSetScope", json_obj_sync_set_scope(scope_name, on))
+    }
+    shell_ui::shell_settings_group(wrap, "What to sync", "", fn() { true }, fn(g : view::View) -> Unit {
+      sync_scope_row(g, shell_ui::ICON_TAB, "Open tabs", fn() { status().scopes.tabs }, fn(on) { set_scope("tabs", on) })
+      shell_ui::shell_settings_rule(g)
+      sync_scope_row(g, shell_ui::ICON_CLOCK, "History", fn() { status().scopes.history }, fn(on) { set_scope("history", on) })
+      shell_ui::shell_settings_rule(g)
+      sync_scope_row(g, shell_ui::ICON_LAYERS, "Spaces & folders", fn() { status().scopes.spaces }, fn(on) { set_scope("spaces", on) })
+      shell_ui::shell_settings_rule(g)
+      sync_scope_row(g, shell_ui::ICON_BOOKMARK, "Bookmarks", fn() { status().scopes.bookmarks }, fn(on) { set_scope("bookmarks", on) })
+      shell_ui::shell_settings_rule(g)
+      sync_scope_row(g, shell_ui::ICON_EXTENSIONS, "Extension list", fn() { status().scopes.extensions }, fn(on) { set_scope("extensions", on) })
+    })
+
+    shell_ui::shell_settings_group(wrap, "", "Signing out or deleting keeps everything on this device.", fn() { true }, fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(g, "laptop", "This device", fn(tr : view::View) -> Unit {
+        let _ = shell_ui::sk_button(tr, fn() { "Sign Out" }, fn() { (store.invoke)("syncDisconnect", "{}") }, kind=shell_ui::SkButton::Secondary)
+      })
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(g, "cloud", "Data in Google Drive", fn(tr : view::View) -> Unit {
+        let _ = shell_ui::sk_button(tr, fn() { "Delete…" }, fn() { sync_open_delete_confirm(store) }, kind=shell_ui::SkButton::Secondary, disabled=fn() { !sync_can_delete_cloud(status()) })
+      })
+    })
+  })
+}
+
+pub fn sync_open_delete_confirm(store : SidebarStore) -> Unit {
+  let st = store.sync_status.untracked()
+  if !store.sync_supported.untracked() || !sync_can_delete_cloud(st) { return }
+  store.sync_confirm_delete_target.v = (store.snapshot.untracked().active_profile_id, st.account_email, store.sync_session_gen.v)
+  store.sync_confirm_delete_open.set(true)
+}
+
+pub fn sync_close_delete_confirm(store : SidebarStore) -> Unit {
+  store.sync_confirm_delete_target.v = ("", "", -1)
+  if store.sync_confirm_delete_open.untracked() { store.sync_confirm_delete_open.set(false) }
+}
+
+pub fn sync_invalidate_delete_confirm(store : SidebarStore) -> Unit {
+  store.sync_session_gen.v = store.sync_session_gen.v + 1
+  sync_close_delete_confirm(store)
+}
+
+pub fn sync_confirm_delete_now(store : SidebarStore) -> Unit {
+  let (tp, te, tg) = store.sync_confirm_delete_target.v
+  let cur_p = store.snapshot.untracked().active_profile_id
+  let cur_st = store.sync_status.untracked()
+  let cur_g = store.sync_session_gen.v
+  let valid = store.sync_confirm_delete_open.untracked() && store.sync_supported.untracked() && sync_can_delete_cloud(cur_st) && tp == cur_p && te == cur_st.account_email && tg == cur_g
+  sync_close_delete_confirm(store)
+  if valid {
+    let sb = StringBuilder()
+    jw_field(sb, "confirm", true)
+    jw_field(sb, "expectedEmail", te)
+    (store.invoke)("syncDeleteCloudData", jw_end(sb))
+  }
+}
+
+///| Confirmation dialog for `Delete…`, mounted above Settings in the overlay surface.
+pub fn build_zan_sync_delete_dialog(root : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
+  let is_open = fn() { store.sync_confirm_delete_open.get() && store.sync_supported.get() && ov_is_settings(store) && sync_can_delete_cloud(store.sync_status.get()) }
+  shell_ui::shell_confirm_dialog(
+    root, is_open, fn() { "Delete synced data?" },
+    fn() { "Zan's data in the Google Drive of " + store.sync_status.get().account_email.trim() + " will be removed, and this device will sign out. Everything on this device stays." },
+    fn() { "Delete synced data" }, fn() { sync_confirm_delete_now(store) }, fn() { sync_close_delete_confirm(store) },
+    dark_by=dark_by, act_words=fn() { "Delete" }, danger=fn() { true }, cancel_label=fn() { "Cancel" },
+  )
+}
+
+///| Opens `Settings → Sync` (e.g. from Settings → About `Sync settings`).
+pub fn zan_open_sync_settings(store : SidebarStore) -> Unit {
+  settings_page_open(store, shell_ui::SETTINGS_TAB_SYNC, ov_scope="sync")
+}
+
+fn sync_sorted_device_tabs(tabs : Array[OtherDeviceTabItem]) -> Array[OtherDeviceTabItem] {
+  let out = tabs.copy()
+  let n = out.length()
+  let mut i = 1
+  while i < n {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 {
+      let prev = out[j - 1]
+      let newer = cur.last_active_ms > prev.last_active_ms || (cur.last_active_ms == prev.last_active_ms && cur.updated_at_ms > prev.updated_at_ms)
+      if newer {
+        out[j] = prev
+        j -= 1
+      } else {
+        break
+      }
+    }
+    out[j] = cur
+    i += 1
+  }
+  out
+}
+
+fn sync_toggle_device_expanded(dev_id : String) -> Unit {
+  let cur = sync_expanded_devices.untracked()
+  let next : Array[String] = []
+  let mut found = false
+  for id in cur {
+    if id == dev_id {
+      found = true
+    } else {
+      next.push(id)
+    }
+  }
+  if !found {
+    next.push(dev_id)
+  }
+  sync_expanded_devices.set(next)
+}
+
+pub fn sync_reset_expanded_devices() -> Unit {
+  sync_expanded_devices.set([])
+}
+
+///| Flattened row keys for `Library → Other Devices`:
+///|   - `"dev:<di>"` for each device group header with >= 1 matching tab
+///|   - `"tab:<deviceId>\n<url>[\n<occ>]"` for each matching tab under that device
+///|   - `"more:<deviceId>"` / `"less:<deviceId>"` for >8-tab collapse toggle when not searching
+pub fn sync_build_device_tab_index(devs : Array[OtherDeviceItem]) -> Map[String, OtherDeviceTabItem] {
+  let idx : Map[String, OtherDeviceTabItem] = Map::new()
+  for d in devs {
+    let seen : Map[String, Int] = Map::new()
+    for t in d.tabs {
+      let occ = match seen.get(t.url) { Some(n) => n; None => 0 }
+      seen.set(t.url, occ + 1)
+      idx.set(sync_tab_key(d.device_id, t.url, occ), t)
+    }
+  }
+  idx
+}
+
+pub fn zan_lib_device_keys(store : SidebarStore, q : String) -> Array[String] {
+  if !sync_other_devices_visible(store) {
+    return []
+  }
+  let hit = fn(s : String) { q == "" || shell_ui::shell_settings_matches_filter(q, s) }
+  let expanded = sync_expanded_devices.get()
+  let devs = store.other_devices.get()
+  let out : Array[String] = []
+  let mut di = 0
+  while di < devs.length() {
+    let d = devs[di]
+    let dev_match = hit(d.device_name) || hit(sync_platform_label(d.platform)) || hit(d.platform)
+    let matched_keys : Array[String] = []
+    let seen : Map[String, Int] = Map::new()
+    for t in d.tabs {
+      let occ = match seen.get(t.url) { Some(n) => n; None => 0 }
+      seen.set(t.url, occ + 1)
+      if dev_match || hit(t.title) || hit(t.url) {
+        matched_keys.push(sync_tab_key(d.device_id, t.url, occ))
+      }
+    }
+    if matched_keys.length() > 0 {
+      out.push("dev:" + di.to_string())
+      let is_exp = expanded.contains(d.device_id)
+      let capped = q == "" && matched_keys.length() > SYNC_DEVICE_TAB_CAP
+      let limit = if capped && !is_exp { SYNC_DEVICE_TAB_CAP } else { matched_keys.length() }
+      let mut i = 0
+      while i < limit {
+        out.push(matched_keys[i])
+        i += 1
+      }
+      if capped {
+        out.push((if is_exp { "less:" } else { "more:" }) + d.device_id)
+      }
+    }
+    di += 1
+  }
+  out
+}
+
+fn sync_tab_key(dev_id : String, url : String, occ : Int) -> String {
+  if occ == 0 { "tab:" + dev_id + "\n" + url } else { "tab:" + dev_id + "\n" + url + "\n" + occ.to_string() }
+}
+
+fn sync_parse_dev_key(key : String) -> Option[Int] {
+  if !key.starts_with("dev:") {
+    return None
+  }
+  zan_parse_int_opt(key.slice(4, key.length()))
+}
+
+fn sync_lookup_device(store : SidebarStore, di : Int) -> Option[OtherDeviceItem] {
+  let devs = store.other_devices.get()
+  if di >= 0 && di < devs.length() { Some(devs[di]) } else { None }
+}
+
+fn sync_lookup_device_by_id(store : SidebarStore, dev_id : String) -> Option[OtherDeviceItem] {
+  for d in store.other_devices.get() {
+    if d.device_id == dev_id { return Some(d) }
+  }
+  None
+}
+
+pub fn sync_reconcile_device_tab_signals(store : SidebarStore, next_idx : Map[String, OtherDeviceTabItem]) -> Unit {
+  let stale : Array[String] = []
+  for k in store.other_device_tab_signals.keys() {
+    let next = next_idx.get(k)
+    match store.other_device_tab_signals.get(k) {
+      Some(sig) => if sig.untracked() != next { sig.set(next) }
+      None => ()
+    }
+    if next is None { stale.push(k) }
+  }
+  for k in stale { store.other_device_tab_signals.remove(k) }
+}
+
+fn sync_device_tab_signal(store : SidebarStore, key : String) -> signals::Signal[Option[OtherDeviceTabItem]] {
+  match store.other_device_tab_signals.get(key) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(store.other_device_tabs.v.get(key))
+      store.other_device_tab_signals[key] = sig
+      sig
+    }
+  }
+}
+
+fn sync_lookup_device_tab(store : SidebarStore, key : String) -> Option[OtherDeviceTabItem] {
+  store.other_device_tabs.v.get(key)
+}
+
+pub fn zan_lib_device_act(store : SidebarStore, key : String) -> Unit {
+  if key.starts_with("more:") {
+    sync_toggle_device_expanded(key.slice(5, key.length()))
+    return
+  }
+  if key.starts_with("less:") {
+    sync_toggle_device_expanded(key.slice(5, key.length()))
+    return
+  }
+  if sync_lookup_device_tab(store, key) is Some(t) && sync_is_http_url(t.url) {
+    (store.invoke)("createTab", json_obj_str("url", t.url))
+  }
+}
+
+pub fn zan_lib_device_empty(page : view::View, _store : SidebarStore, q : () -> String) -> Unit {
+  let _ = page.fill().center().gap(view::Live::Is(shell_ui::SP_8)).padding(view::Live::Is((shell_ui::SP_12, shell_ui::SP_0, shell_ui::SP_12, shell_ui::SP_48)))
+  let _ = shell_ui::shell_icon(page, "laptop", size=shell_ui::IC_LG, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page)) })
+  let _ = <ui::Text in={page} size={12.0} lines={2} wrap color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page))} text_by=>{
+    let s = q()
+    if s != "" { "No results for “" + s + "”" } else { "Sign in to Zan on another device to see its tabs here." }
+  } />
+}
+
+pub fn zan_lib_device_row_for(host : view::View, store : SidebarStore, key_by : () -> String, lit : signals::Keyed[String]) -> Unit {
+  let row_kind = fn() {
+    let k = key_by()
+    if k.starts_with("dev:") { "dev" } else if k.starts_with("more:") || k.starts_with("less:") { "toggle" } else { "tab" }
+  }
+  host.pick(row_kind, at_once=true, fn(h : view::View, kind : String) -> Unit {
+    if kind == "dev" {
+      let dev = fn() { match sync_parse_dev_key(key_by()) { Some(di) => sync_lookup_device(store, di); None => None } }
+      let ago_by = fn() { match dev() { Some(d) => sync_format_device_ago(d.updated_at_ms, ui::wall_ms()); None => "" } }
+      let _ = h.box(fn(hdr : view::View) -> Unit {
+        let _ = hdr.height(view::Live::Is(Some(ZAN_LIB_ROW_H))).rigid().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((12.0, 10.0, 12.0, 4.0))).gap(view::Live::Is(8.0)).points(view::Live::Is(false))
+        let _ = hdr.box(fn(nw : view::View) -> Unit {
+          let _ = nw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+          let _ = <ui::Text in={nw} size={12.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(nw))} text_by=>{
+            match dev() { Some(d) => if d.device_name.trim() != "" { d.device_name.trim() } else { "Other Device" }; None => "" }
+          } />.allow_ellipsis(view::Live::Is(true))
+        })
+        hdr.show(fn() { ago_by() != "" }, at_once=true, fn(ts : view::View) -> Unit {
+          let _ = ts.shrink(view::Live::Is(0.0))
+          let _ = <ui::Text in={ts} size={11.0} weight={400} lines={1} color_by=>{shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(ts))} text_by=>{ago_by()} />
+        })
+      })
+    } else if kind == "toggle" {
+      let label_by = fn() {
+        let k = key_by()
+        if k.starts_with("less:") { "Show less" }
+        else {
+          let n = match sync_lookup_device_by_id(store, k.slice(5, k.length())) { Some(d) => d.tabs.length(); None => 0 }
+          "Show all (" + n.to_string() + ")"
+        }
+      }
+      let _ = h.box(fn(row : view::View) -> Unit {
+        let _ = row.height(view::Live::Is(Some(ZAN_LIB_ROW_H))).rigid().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+        let _ = shell_ui::sk_button(row, label_by, fn() { zan_lib_device_act(store, signals::untracked(key_by)) }, kind=shell_ui::SkButton::Secondary, small=true)
+      })
+    } else {
+      let tab_by = fn() { sync_device_tab_signal(store, key_by()).get() }
+      let title_by = fn() { match tab_by() { Some(t) => tab_title_words(t.title, t.url); None => "" } }
+      let url_by = fn() { match tab_by() { Some(t) => t.url; None => "" } }
+      zan_lib_row(
+        h, store, key_by, lit, fn() { "Open " + title_by() }, fn() { zan_lib_device_act(store, signals::untracked(key_by)) },
+        fn(b) {
+          let _ = shell_ui::shell_favicon_tile(b, url_by, size=ZAN_LIB_TILE, ground_by=fn() { shell_ui::shell_wash(lg::is_dark_in(b)) }, letter_ink_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) }, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() })
+        },
+        title_by, fn() { shell_ui::shell_url_parts(url_by()).0 },
+      )
+    }
+  })
+}

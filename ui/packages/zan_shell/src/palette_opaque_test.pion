@@ -1,0 +1,118 @@
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+test "Address, New Tab, legacy command and Tab Search cards are opaque in the transparent overlay window, with aligned divider, Space-theme selection and cross-Space labels" {
+  with_zan_test_globals(fn() {
+    debug_assert(
+      shell_ui::shell_palette_ground(false) == 0xFFFFFFFFL && shell_ui::shell_palette_ground(true) == 0x1A1A1AFFL,
+      "the palette ground is opaque white, opaque #1A1A1A in dark",
+    )
+    for dark in [false, true] {
+      for mode in ["navigate", "newTab", "command", "tabs"] {
+        let address = mode == "navigate" || mode == "newTab" || mode == "command"
+        let intent = if mode == "tabs" { "command" } else { mode }
+        let search_scope = if mode == "tabs" { "tabs" } else { "all" }
+        let store = SidebarStore::new(93, fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(
+          "{\"windowId\":\"opaque\",\"sidebarWidth\":240,\"darkMode\":\{dark}}",
+        ))
+        store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: search_scope, initial_query: "", anchor: PopupRect::empty() })
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=840.0, theme=lg::ui_theme)
+        t.run_for(400.0)
+        t.draw()
+        let want_w = if address { ag_palette_w(1280.0) } else { 640.0 }
+        let want_r = if address { 15.0 } else { 12.0 }
+        let tone = if dark { "dark" } else { "light" }
+        let mut cards = 0
+        for card in t.drawn() {
+          if card.radius == want_r && card.w > want_w - 0.1 && card.w < want_w + 0.1 && card.h > 40.0 {
+            cards += 1
+            // The overlay window's canvas clears to transparent: glass there blurs nothing and its 85% white veil
+            // paints a flat #DADADA card over light pages. Every palette card is the opaque ground, no glass.
+            debug_assert(
+              card.glass is None && card.ground == shell_ui::shell_palette_ground(dark) && card.alpha == 1.0,
+              "\{mode} \{tone}: the palette card must be opaque with no glass (ground=\{card.ground} alpha=\{card.alpha})",
+            )
+          }
+        }
+        debug_assert(cards == 1, "\{mode} \{tone}: one palette card drawn (got \{cards})")
+        for d in t.drawn() {
+          let big_glass = d.glass is Some(_) && d.w > 100.0
+          debug_assert(!big_glass, "\{mode} \{tone}: no glass surface in the transparent overlay window (x=\{d.x} w=\{d.w})")
+        }
+        lg::assert_no_nested_glass(t, label="\{mode}-\{tone}")
+        t.dispose()
+      }
+    }
+
+    // Verify the New Tab palette's geometry (centered on the whole window), aligned divider,
+    // warm Space theme selected-row fill (not hardcoded blue), and cross-Space tab labels.
+    let snap_for = fn(dark : Bool) -> String {
+      let d = if dark { "true" } else { "false" }
+      let atab = "10"
+      let aurl = "https://example.com/"
+      let ph = "false"
+      "{\"windowId\":\"unified\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":" + d +
+      ",\"activeTabId\":" + atab + ",\"activeUrl\":\"" + aurl + "\",\"activeIsPlaceholder\":" + ph +
+      ",\"sidebarWidth\":240,\"windowWidth\":1280,\"windowHeight\":800" +
+      ",\"spaces\":[" +
+        "{\"id\":\"sp-work\",\"name\":\"Work\",\"accent\":\"#B3A294\",\"theme\":{\"points\":[{\"x\":0.08,\"y\":0.35,\"rgba\":\"#B3A294\"}],\"mode\":\"auto\",\"grain\":0.0,\"intensity\":0.5},\"profileId\":\"Default\"}," +
+        "{\"id\":\"sp-personal\",\"name\":\"Personal\",\"accent\":\"#5B8DEF\",\"profileId\":\"Default\"}" +
+      "]" +
+      ",\"tabs\":[" +
+        "{\"id\":1,\"title\":\"Work Repo\",\"url\":\"https://github.com/work\",\"spaceId\":\"sp-work\"}," +
+        "{\"id\":2,\"title\":\"Personal Video\",\"url\":\"https://bilibili.com/\",\"spaceId\":\"sp-personal\"}," +
+        "{\"id\":10,\"title\":\"Active Page\",\"url\":\"https://example.com/\",\"spaceId\":\"sp-work\"}" +
+      "]}"
+    }
+
+    let check_align = fn(t : ui::Tester, tag : String) -> Unit {
+      let mut rule_x = -1.0
+      let mut rule_w = -1.0
+      for d in t.drawn() {
+        if d.h == 1.0 && d.w > 400.0 {
+          rule_x = d.x
+          rule_w = d.w
+        }
+      }
+      let row_rect = t.get(view::Role::Button, label="Work Repo").rect
+      debug_assert(rule_x >= 0.0 && (rule_x - row_rect.0).abs() < 0.5 && (rule_w - row_rect.2).abs() < 0.5,
+        "\{tag}: divider (\{rule_x}, w=\{rule_w}) must align with row (\{row_rect.0}, w=\{row_rect.2})")
+    }
+
+    for dark in [false, true] {
+      let want_w = ag_palette_w(1280.0)
+
+      // Open-window New Tab overlay
+      let s_ov = SidebarStore::new(9402, fn(_, _) { () }, fn(_, _, _, _) { () })
+      s_ov.apply_snapshot(parse_snapshot_json(snap_for(dark)))
+      s_ov.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+      let t_ov = ui::Tester::tree(fn(root) { build_overlay_view(root, s_ov) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+      t_ov.run_for(250.0)
+      t_ov.key(6) // Down: select first row
+      t_ov.draw()
+      let mut ov_card = (0.0, 0.0, 0.0, 0.0)
+      for d in t_ov.drawn() {
+        if d.glass is None && d.ground == shell_ui::shell_palette_ground(dark) && d.w > 100.0 && d.h > 40.0 { ov_card = (d.y, d.w, d.radius, d.x) }
+      }
+      check_align(t_ov, "overlay")
+      debug_assert(t_ov.contrast_faults().length() == 0, "Overlay contrast_faults == 0")
+      debug_assert(t_ov.find("Switch to Tab") is Some(_) && t_ov.find("Personal") is Some(_), "Overlay must show Switch to Tab for current Space and Personal for other Space")
+      debug_assert(t_ov.query(view::Role::Button, label="Keyboard Hints") is None, "Overlay field must not show trailing info button")
+      t_ov.dispose()
+
+      // 1. Width, corner radius and horizontal center: the whole 1280pt window's, sidebar and all (Arc's).
+      debug_assert((ov_card.1 - want_w).abs() < 0.1, "overlay width must equal \{want_w} (ov=\{ov_card.1})")
+      debug_assert(ov_card.2 == 15.0, "overlay radius must be 15pt")
+      debug_assert((ov_card.3 + ov_card.1 / 2.0 - 640.0).abs() < 0.1, "overlay centered on the window (x=\{ov_card.3})")
+
+      // 2. Selected row uses warm Space theme color (#B3A294 derived, R > B), never hardcoded blue (B > R).
+      let fill = shell_ui::shell_palette_fill_for(0xB3A294FFL, dark=dark)
+      let r_ch = (fill >> 24) & 0xFFL
+      let b_ch = (fill >> 8) & 0xFFL
+      debug_assert(r_ch > b_ch, "warm taupe Space selection must preserve warm hue (R=\{r_ch} > B=\{b_ch}), not hardcoded blue")
+    }
+  })
+}

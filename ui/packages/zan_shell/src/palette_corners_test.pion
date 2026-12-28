@@ -1,0 +1,145 @@
+import "lg"
+import "ui"
+import "view"
+
+// The palettes' rows at rest are held to the corner rule (a fade-in must never be what keeps a frame from being
+// checked): Tab Search and the Command Bar, a selected row and the rest, light and dark.
+fn palette_corners_at_rest(which : String, dark : Bool) -> Unit {
+  let store = SidebarStore::new(31, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let tabs = "[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true},{\"id\":102,\"title\":\"Private budget\",\"url\":\"https://docs.example.com/budget\"},{\"id\":103,\"title\":\"Alpha 1001\",\"url\":\"https://one.example.com\"}]"
+  let dk = if dark { "true" } else { "false" }
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"darkMode\":\{dk},\"activeUrl\":\"https://docs.example.com/budget\",\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"\{which}\",\"initialQuery\":\"\"},\"tabs\":\{tabs}}"))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=640.0, dark=dark, theme=lg::ui_theme)
+  t.run_for(600.0)
+  lg::assert_apple_ui(t, label="palette \{which} at rest dark=\{dk}", allow_large_overlay=true)
+  t.dispose()
+}
+
+test "palette rows at rest keep the corner rule: Tab Search and Command Bar, light and dark" {
+  palette_corners_at_rest("tabs", false)
+  palette_corners_at_rest("tabs", true)
+  palette_corners_at_rest("all", false)
+  palette_corners_at_rest("all", true)
+}
+
+fn find_pill_rect_for_word(t : ui::Tester, needle : String, pill_bg : Int64) -> (Double, Double, Double, Double) {
+  guard t.rect_of(needle) is Some((wx, wy, ww, wh)) else { panic("missing word: " + needle) }
+  let wcx = wx + ww / 2.0
+  let wcy = wy + wh / 2.0
+  for d in t.drawn() {
+    if d.ground == pill_bg && d.radius == 6.0 && d.x <= wcx && wcx <= d.x + d.w && d.y <= wcy && wcy <= d.y + d.h {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  panic("missing pill rect for word: " + needle)
+}
+
+test "Tab Search trailing controls align cleanly in single-Space and multi-Space (Light+Dark, 0.0pt hover shift, fan-out <= 64)" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let mut id = 310
+      for dark in [false, true] {
+        let dk = if dark { "true" } else { "false" }
+        let pill_bg = lg::surface_for(dark).card_secondary
+
+        // 1. Single-Space: no dead Space column; Pinned icon sits right next to Close slot,
+        //    Current tab pill right edge aligns with Pinned icon right edge (<= 1pt),
+        //    and hovering row 2 to reveal its Close button shifts Current tab by exactly 0.0pt.
+        id += 1
+        let s1 = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let tabs_single = "[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true},{\"id\":102,\"title\":\"Private budget\",\"url\":\"https://docs.example.com/budget\"},{\"id\":103,\"title\":\"Alpha 1001\",\"url\":\"https://one.example.com\"}]"
+        s1.apply_snapshot(parse_snapshot_json(
+          "{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"darkMode\":\{dk},\"activeUrl\":\"https://docs.example.com/budget\",\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{tabs_single}}",
+        ))
+        let t1 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, s1) }, w=720.0, h=440.0, dark=dark, theme=lg::ui_theme)
+        t1.run_for(600.0)
+        t1.draw()
+        lg::assert_apple_ui(t1, label="tab search single-space dark=\{dk}", allow_large_overlay=true)
+
+        let (px, _, pw, _) = t1.get(view::Role::Image, label="Pinned").rect
+        let (cx, _, _, _) = t1.get(view::Role::Button, label="Close Tab").rect
+        let pin_right = px + pw
+        let gap_pin_close = cx - pin_right
+        debug_assert(
+          gap_pin_close >= 4.0 && gap_pin_close <= 16.0,
+          "single-space dark=\{dk}: Pinned icon must sit directly beside Close slot (gap=\{gap_pin_close})",
+        )
+        let (pill_x0, pill_y0, pill_w0, _) = find_pill_rect_for_word(t1, "Current tab", pill_bg)
+        let pill_right0 = pill_x0 + pill_w0
+        debug_assert(
+          (pill_right0 - pin_right).abs() <= 1.0,
+          "single-space dark=\{dk}: Current tab right (\{pill_right0}) must align with Pinned right (\{pin_right})",
+        )
+
+        // Hover row 2 ("Private budget") so its Close Tab button mounts: Current tab must stay at 0.0pt shift.
+        guard t1.find("Private budget") is Some((hx, hy)) else { panic("missing Private budget") }
+        t1.move_to(hx, hy)
+        t1.run_for(120.0)
+        t1.draw()
+        let (pill_x1, pill_y1, _, _) = find_pill_rect_for_word(t1, "Current tab", pill_bg)
+        debug_assert(
+          pill_x1 == pill_x0 && pill_y1 == pill_y0,
+          "single-space dark=\{dk}: hovering row 2 shifted Current tab ((\{pill_x0},\{pill_y0}) -> (\{pill_x1},\{pill_y1}))",
+        )
+
+        // Adding Recently closed (archivedTabs) in single-Space must NOT open a dead Space column on Open tabs:
+        // Pinned & Current tab stay at the exact same right edge (0.0pt shift, 10pt gap to Close).
+        let single_archived = "[{\"id\":\"ar-s1\",\"title\":\"Quarterly Notes\",\"url\":\"https://notes.example.com/q4\"}]"
+        s1.apply_snapshot(parse_snapshot_json(
+          "{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"darkMode\":\{dk},\"activeUrl\":\"https://docs.example.com/budget\",\"sidebarWidth\":240,\"archivedTabs\":\{single_archived},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{tabs_single}}",
+        ))
+        t1.run_for(300.0)
+        t1.draw()
+        lg::assert_apple_ui(t1, label="tab search single-space with archived dark=\{dk}", allow_large_overlay=true)
+        let (px_ar, _, pw_ar, _) = t1.get(view::Role::Image, label="Pinned").rect
+        let pin_right_ar = px_ar + pw_ar
+        let (pill_x_ar, _, pill_w_ar, _) = find_pill_rect_for_word(t1, "Current tab", pill_bg)
+        debug_assert(
+          pin_right_ar == pin_right && pill_x_ar + pill_w_ar == pin_right,
+          "single-space + archived dark=\{dk}: Open tabs shifted (pin=\{pin_right_ar} vs \{pin_right}, pill_right=\{pill_x_ar + pill_w_ar})",
+        )
+        debug_assert(t1.find("Archived") is None, "single-space + archived dark=\{dk}: redundant Archived label must be omitted")
+        t1.dispose()
+
+        // 2. Multi-Space + Recently closed: Space labels align vertically across Open and Recently closed,
+        //    and Pinned / Current tab right edges align tightly to the left of the Space column.
+        id += 1
+        let s2 = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let spaces_multi = "[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\",\"accent\":\"#3B82F6\"},{\"id\":\"sp-pers\",\"name\":\"Personal\",\"profileId\":\"Default\",\"accent\":\"#10B981\"}]"
+        let tabs_multi = "[{\"id\":201,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true},{\"id\":202,\"title\":\"Private budget\",\"url\":\"https://docs.example.com/budget\",\"spaceId\":\"sp-pers\"},{\"id\":203,\"title\":\"Alpha 1001\",\"url\":\"https://one.example.com\",\"spaceId\":\"sp-work\"}]"
+        let archived = "[{\"id\":\"ar-1\",\"title\":\"Quarterly Notes\",\"url\":\"https://notes.example.com/q4\"}]"
+        s2.apply_snapshot(parse_snapshot_json(
+          "{\"windowId\":\"win-2\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":202,\"darkMode\":\{dk},\"activeUrl\":\"https://docs.example.com/budget\",\"sidebarWidth\":240,\"spaces\":\{spaces_multi},\"archivedTabs\":\{archived},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{tabs_multi}}",
+        ))
+        let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, s2) }, w=720.0, h=480.0, dark=dark, theme=lg::ui_theme)
+        t2.run_for(600.0)
+        t2.draw()
+        lg::assert_apple_ui(t2, label="tab search multi-space dark=\{dk}", allow_large_overlay=true)
+
+        let (mpx, _, mpw, _) = t2.get(view::Role::Image, label="Pinned").rect
+        let mpin_right = mpx + mpw
+        let (mpill_x, _, mpill_w, _) = find_pill_rect_for_word(t2, "Current tab", pill_bg)
+        let mpill_right = mpill_x + mpill_w
+        debug_assert(
+          (mpill_right - mpin_right).abs() <= 1.0,
+          "multi-space dark=\{dk}: Current tab right (\{mpill_right}) must align with Pinned right (\{mpin_right})",
+        )
+        guard t2.rect_of("Work") is Some((wx_sp, _, _, _)) else { panic("missing Work space label") }
+        guard t2.rect_of("Personal") is Some((px_sp, _, _, _)) else { panic("missing Personal space label") }
+        guard t2.rect_of("Archived") is Some((ax_sp, _, _, _)) else { panic("missing Archived space label") }
+        debug_assert(
+          (wx_sp - px_sp).abs() <= 0.5 && (wx_sp - ax_sp).abs() <= 0.5,
+          "multi-space dark=\{dk}: Space labels must align vertically (Work=\{wx_sp}, Personal=\{px_sp}, Archived=\{ax_sp})",
+        )
+        // Space dot (8pt) + gap (6pt) sits 14pt left of the Space label text; Pinned right edge sits 10pt left of the dot.
+        let space_col_left = wx_sp - 14.0
+        let gap_pin_space = space_col_left - mpin_right
+        debug_assert(
+          gap_pin_space >= 6.0 && gap_pin_space <= 14.0,
+          "multi-space dark=\{dk}: Pinned right must sit directly left of Space column (gap=\{gap_pin_space})",
+        )
+        t2.dispose()
+      }
+    })
+  })
+}

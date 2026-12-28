@@ -1,0 +1,7 @@
+///| zan-setup machine stub for the Windows E2E tests only, never packaged.
+import "win_ops"
+import "zan_updater_core"
+
+pub fn main(w : World) -> Int {
+  zan_updater_core::setup_main(w, Some(win_ops::run_elevated_raw_with_options), idle_wait_ms=450, mutex_wait_ms=450)
+}

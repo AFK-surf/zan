@@ -1,0 +1,457 @@
+///| Relaunch helper used after the browser has committed to quit.
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "win_ops"
+
+pub struct RelaunchOptions {
+  pub user_data : String
+  pub wait_pid : Int
+  pub target : String
+  pub running_bundle_dir : String
+  pub timeout_ms : Int
+  /// The update window's program (relaunch_ui_program; "" none).
+  pub ui_program : String
+}
+
+fn mac_relaunch_install(w : World, target : String, pending : PendingAppUpdate) -> Option[String] {
+  if target.contains("/AppTranslocation/") {
+    if !mac_same_path(w, pending.running_bundle_path, target) ||
+    !pending.install_path.starts_with("/") || mac_nonwritable_location(pending.install_path) {
+      return None
+    }
+    return match fs::stat(w, pending.install_path) {
+      Ok(info) => if info.kind is fs::FileKind::Dir { Some(pending.install_path) } else { None }
+      Err(_) => None
+    }
+  }
+  if mac_same_path(w, pending.install_path, target) { Some(target) } else { None }
+}
+
+// `launch_args` (Windows, "" none): the target's whole argument line, passed on as written in place of --user-data-dir.
+fn launch_target(w : World, target : String, user_data : String, launch_args : String = "") -> Result[Unit, String] {
+  let user_arg = "--user-data-dir=" + user_data
+  if os::is_windows() {
+    // The launcher this starts has just had its update attempted: it must not ask for it again (launcher_apply.pion).
+    let _ = os::env_set(w, LAUNCH_APPLY_SKIP_ENV, "1")
+    if launch_args != "" && win_ops::spawn_raw_cmdline(target, quote_windows_arg(target) + " " + launch_args, 0L) is Ok(_) {
+      return Ok(())
+    }
+  }
+  if !os::is_windows() && target.ends_with(".app") {
+    let args = ["/usr/bin/open", "-n", target]
+    if user_data != "" { args.push("--args"); args.push(user_arg) }
+    let _ = run_updater_tool(w, args)?
+  } else {
+    let args = [target]
+    if user_data != "" { args.push(user_arg) }
+    if proc::spawn_detached(w, args, proc::spawn_options()) is Err(e) {
+      // A Windows Job may forbid breakaway. Launch inside it and release
+      // our handles without terminating the new process group.
+      if !os::is_windows() || !ioerr::is_unsupported(e) { return Err(e.message) }
+      let child = io_result(proc::start(w, args, proc::SpawnOptions::{
+        ..proc::spawn_options(), new_process_group: true, keep_tree_on_close: true,
+        stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
+      }))?
+      proc::child_close(w, child)
+    }
+  }
+  Ok(())
+}
+
+fn completed_relaunch(w : World, path : String, pid : Int) -> Bool {
+  if pid <= 0 || proc::pid_alive(w, pid) { return false }
+  match read_text(w, path) {
+    Ok(text) => match parse_json_obj(text) {
+      Ok(fields) => {
+        let age = clock_now_ms(w) / 1000L - obj_i64(fields, "completedAtUnix").unwrap_or(0L)
+        obj_i64(fields, "waitPid").unwrap_or(0L) == pid.to_int64() && age >= -5L && age <= 3600L
+      }
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+fn write_completed_relaunch(w : World, path : String, pid : Int) -> Result[Unit, String] {
+  let fields : Array[json::JsonField] = []
+  jf_i(fields, "waitPid", pid.to_int64())
+  jf_i(fields, "completedAtUnix", clock_now_ms(w) / 1000L)
+  mac_write_json(path, json::stringify(json::JsonValue::JObj(fields)))
+}
+
+fn write_relaunch_diagnostics(
+  w : World, user_data : String, opts : RelaunchOptions, applied_target : String,
+  wait_pid_ms : Int64, apply_ms : Int64, launch_ms : Int64, total_ms : Int64,
+  ok : Bool, error : String, apply_error : String,
+) -> Unit {
+  if user_data == "" { return }
+  let fields : Array[json::JsonField] = []
+  fields.push(json::field("ok", json::JsonValue::JBool(ok)))
+  jf_s_opt(fields, "error", error)
+  jf_s_opt(fields, "applyError", apply_error)
+  jf_s(fields, "target", opts.target)
+  jf_s(fields, "appliedTarget", applied_target)
+  jf_i(fields, "waitPid", opts.wait_pid.to_int64())
+  jf_i(fields, "waitPidMs", wait_pid_ms)
+  jf_i(fields, "applyMs", apply_ms)
+  jf_i(fields, "launchMs", launch_ms)
+  jf_i(fields, "totalMs", total_ms)
+  jf_i(fields, "completedAtUnix", clock_now_ms(w) / 1000L)
+  let path = path_join(user_data, "updates/last-relaunch.json")
+  let _ = mac_write_json(path, json::stringify(json::JsonValue::JObj(fields)))
+}
+
+fn win_apply_error(result : Result[Int, String]) -> String {
+  match result {
+    Ok(0) => ""
+    Ok(code) => "machine-apply exit " + code.to_string()
+    Err(err) => err
+  }
+}
+
+fn win_apply_exit_is(apply_error : String, code : Int) -> Bool {
+  apply_error == "machine-apply exit " + code.to_string()
+}
+
+fn win_relaunch_status_message(apply_error : String, is_delta : Bool) -> String {
+  if win_apply_exit_is(apply_error, 1223) || apply_error.contains("cancelled") {
+    "Administrator approval was cancelled. Click Restart to Update to try again."
+  } else if win_apply_exit_is(apply_error, 3) || apply_error.contains("still running") {
+    "Another Zan window is still open. Close it and click Restart to Update to try again."
+  } else if win_apply_exit_is(apply_error, 4) {
+    "Another Zan installer is busy. Wait a moment and click Restart to Update to try again."
+  } else if win_apply_exit_is(apply_error, 15) && is_delta {
+    "The delta update couldn’t be applied. Check for updates to download the full installer."
+  } else if win_apply_exit_is(apply_error, 15) {
+    "Zan couldn’t replace its files. Run Zan Setup to repair if this keeps happening."
+  } else if win_apply_exit_is(apply_error, 17) {
+    "Update conflicts with the installed version. Check for updates or run Zan Setup to repair."
+  } else if win_apply_exit_is(apply_error, 12) || win_apply_exit_is(apply_error, 13) ||
+  win_apply_exit_is(apply_error, 14) || win_apply_exit_is(apply_error, 16) {
+    "Zan couldn’t verify or update the installation folder. Run Zan Setup to repair."
+  } else {
+    "Update failed: " + apply_error
+  }
+}
+
+fn record_win_relaunch_failure_status(
+  w : World, user_data : String, target : String, pending : PendingAppUpdate, apply_error : String,
+) -> Unit {
+  if user_data == "" || apply_error == "" { return }
+  if apply_error == "pending update targets another installation" ||
+  apply_error == "machine update targets another installation" { return }
+  let dir = match resolve_active_app_dir(w, path_dir(target), false) {
+    Ok(active) => active.dir
+    Err(_) => path_dir(target)
+  }
+  let current = match read_bundle_version_file(w, path_join(dir, "zan-version.json")) {
+    Ok(bundle) => bundle.version
+    Err(_) => pending.from_version
+  }
+  let is_delta = pending.delta_from_version != ""
+  let checked_at = format_updater_time(clock_now_ms(w) / 1000L).unwrap_or("")
+  let write_status = fn() -> Result[Unit, String] {
+    if pending.method == "installer" &&
+    mac_read_pending(w, user_data)? is Some(cur) &&
+    !machine_same_offer(cur, pending) {
+      return Ok(())
+    }
+    write_update_status(user_data, marshal_update_status(UpdateStatus::{
+      state: UpdateState::Error.wire_name(),
+      current_version: current,
+      bundle_version: current,
+      available_version: pending.version,
+      layer: if is_delta { "delta" } else { "full" },
+      downloaded_bytes: 0L,
+      full_archive_bytes: pending.full_archive_bytes,
+      total_bytes: 0L,
+      checked_at,
+      message: win_relaunch_status_message(apply_error, is_delta),
+      source: "relaunch",
+    }))
+  }
+  if pending.method == "installer" {
+    let _ = with_update_lock(w, path_join(user_data, "updates/check.lock"), write_status, retries=80)
+  } else {
+    let _ = write_status()
+  }
+}
+
+fn mac_relaunch_failure_info(e : MacApplyError) -> (String, String, Bool) {
+  match e {
+    Busy => (
+      UpdateState::Error.wire_name(),
+      "Another Zan window is still open. Close it and click Restart to Update to try again.",
+      false,
+    )
+    Failed(reason) =>
+    if reason.starts_with("other processes are still running") || reason.starts_with("Zan is still running") {
+      (
+        UpdateState::Error.wire_name(),
+        "Another Zan window is still open. Close it and click Restart to Update to try again.",
+        false,
+      )
+    } else if reason.starts_with("Zan is running from a disk image or read-only location") {
+      (
+        UpdateState::ReadonlyInstall.wire_name(),
+        "Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update.",
+        true,
+      )
+    } else if reason.starts_with("parent directory is not writable by current user:") {
+      (
+        UpdateState::PermissionRequired.wire_name(),
+        "No permission to update Zan’s folder. Move Zan.app to a writable Applications folder and reopen.",
+        true,
+      )
+    } else if reason.starts_with("refusing to downgrade") {
+      (
+        UpdateState::Error.wire_name(),
+        "A newer or equal version of Zan is already installed.",
+        true,
+      )
+    } else if reason.starts_with("staged treeSha256 mismatch:") || reason.starts_with("codesign failed:") ||
+    reason.starts_with("staged app has an unexpected TeamIdentifier") ||
+    reason == "invalid staged or installed bundle path" || reason == "invalid sha256" {
+      (
+        UpdateState::Error.wire_name(),
+        "The downloaded update couldn’t be verified. Check for updates to download it again.",
+        true,
+      )
+    } else if (reason.starts_with("rename_exchange failed:") || reason.starts_with("ditto failed:")) &&
+    (reason.contains("Operation not permitted") || reason.contains("operation not permitted") ||
+      reason.contains("Permission denied") || reason.contains("permission denied")) {
+      (
+        UpdateState::PermissionRequired.wire_name(),
+        "Permission denied updating Zan.app. Enable App Management in System Settings or reinstall from zan.bz.",
+        false,
+      )
+    } else {
+      (UpdateState::Error.wire_name(), "Update failed: " + reason, false)
+    }
+  }
+}
+
+fn mac_same_offer(left : PendingAppUpdate, right : PendingAppUpdate) -> Bool {
+  left.version == right.version && left.tree_sha256 == right.tree_sha256 && left.staged_path == right.staged_path
+}
+
+fn record_mac_relaunch_status_locked(
+  w : World, user_data : String, install : String, pending : PendingAppUpdate,
+  state : String, status_message : String, drop_pending : Bool,
+) -> Unit {
+  if user_data == "" || status_message == "" { return }
+  let current = match read_bundle_version_file(w, path_join(install, "Contents/Resources/zan-version.json")) {
+    Ok(bundle) => bundle.version
+    Err(_) => pending.from_version
+  }
+  let is_delta = pending.method == "delta" || pending.delta_from_version != ""
+  let checked_at = format_updater_time(clock_now_ms(w) / 1000L).unwrap_or("")
+  let write_status = fn() -> Result[Unit, String] {
+    let apply_lock = match try_updater_lock(w, path_join(user_data, "updates/apply.lock"))? {
+      Some(lock) => lock
+      None => return Ok(())
+    }
+    let res = fn() -> Result[Unit, String] {
+      let cur = match mac_read_pending(w, user_data)? {
+        Some(cur) => cur
+        None => return Ok(())
+      }
+      if !mac_same_offer(cur, pending) || cur.swapped {
+        return Ok(())
+      }
+      write_update_status(user_data, marshal_update_status(UpdateStatus::{
+        state,
+        current_version: current,
+        bundle_version: current,
+        available_version: pending.version,
+        layer: if is_delta { "delta" } else { "full" },
+        downloaded_bytes: 0L,
+        full_archive_bytes: pending.full_archive_bytes,
+        total_bytes: 0L,
+        checked_at,
+        message: status_message,
+        source: "relaunch",
+      }))?
+      if drop_pending {
+        if fs::remove_file(w, mac_pending_path(user_data)) is Err(err) && !ioerr::is_not_found(err) {
+          let _ = os::stderr_write_str(w, "zan-updater relaunch: failed to remove invalid pending.json: " + err.message + "\n")
+        }
+      }
+      Ok(())
+    }()
+    let _ = fs::close(w, apply_lock)
+    res
+  }
+  if with_update_lock(w, path_join(user_data, "updates/check.lock"), write_status, retries=80) is Err(err) {
+    let _ = os::stderr_write_str(w, "zan-updater relaunch: failed to persist failure status: " + err + "\n")
+  }
+}
+
+fn record_mac_relaunch_failure_status(
+  w : World, user_data : String, install : String, pending : PendingAppUpdate, e : MacApplyError,
+) -> Unit {
+  let raw = e.message()
+  if user_data == "" || raw == "" || raw == "pending update targets another installation" { return }
+  let (state, status_message, drop_pending) = mac_relaunch_failure_info(e)
+  record_mac_relaunch_status_locked(w, user_data, install, pending, state, status_message, drop_pending)
+}
+
+fn record_relaunch_wait_timeout_status(w : World, opts : RelaunchOptions) -> Unit {
+  if opts.user_data == "" { return }
+  let pending = match mac_read_pending(w, opts.user_data) {
+    Ok(Some(pending)) => pending
+    _ => return
+  }
+  if os::is_windows() {
+    record_win_relaunch_failure_status(w, opts.user_data, opts.target, pending, "Zan is still running")
+    return
+  }
+  if mac_relaunch_install(w, opts.target, pending) is Some(install) {
+    record_mac_relaunch_status_locked(
+      w,
+      opts.user_data,
+      install,
+      pending,
+      UpdateState::Error.wire_name(),
+      "Zan didn’t quit in time. Close any open prompts and click Restart to Update to try again.",
+      false,
+    )
+  }
+}
+
+// The version an update about to be applied brings ("" none): only then is there an update window.
+fn relaunch_ui_version(w : World, opts : RelaunchOptions) -> String {
+  match mac_read_pending(w, opts.user_data) {
+    Ok(Some(pending)) => {
+      let applies = if os::is_windows() { pending.method == "installer" } else { mac_relaunch_install(w, opts.target, pending) is Some(_) }
+      if applies { pending.version } else { "" }
+    }
+    _ => ""
+  }
+}
+
+fn relaunch_apply(w : World, opts : RelaunchOptions, ui : RelaunchUi, trust : UpdaterTrust) -> (String, String) {
+  let deadline = proc::monotonic_ms(w) + 10000L
+  while true {
+    let pending = match mac_read_pending(w, opts.user_data) {
+      Ok(Some(pending)) => pending
+      _ => return (opts.target, "")
+    }
+    if os::is_windows() {
+      let apply = fn() -> Result[Int, String] { win_apply_pending(w, opts.user_data, pending, path_dir(opts.target), trust) }
+      let err = win_apply_error(if pending.method == "installer" { ui.follow_machine(w, pending.install_path, apply) } else { apply() })
+      if err != "" {
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: " + err + "\n")
+        record_win_relaunch_failure_status(w, opts.user_data, opts.target, pending, err)
+        if launch_apply_forgets(err) { launch_apply_forget(w, opts.user_data) }
+      }
+      return (opts.target, err)
+    }
+    let install = match mac_relaunch_install(w, opts.target, pending) {
+      Some(install) => install
+      None => {
+        let msg = "pending update targets another installation (" + pending.install_path + " != " + opts.target + ")"
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: " + msg + "\n")
+        return (opts.target, msg)
+      }
+    }
+    ui.step(w, -1, "Installing update")
+    match apply_mac_update(w, opts.user_data, install, ui.pid(), opts.running_bundle_dir) {
+      Ok(_) => return (install, "")
+      Err(e) => {
+        if e is MacApplyError::Busy && proc::monotonic_ms(w) < deadline {
+          sleep_ms(w, 100)
+          continue
+        }
+        let message = e.message()
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: apply pending failed: " + message + "\n")
+        record_mac_relaunch_failure_status(w, opts.user_data, install, pending, e)
+        // Go also launches the current installation if application fails.
+        return (opts.target, message)
+      }
+    }
+  }
+  (opts.target, "")
+}
+
+fn relaunch_locked(w : World, opts : RelaunchOptions, ui : RelaunchUi, launch_args : String, trust : UpdaterTrust) -> Result[Unit, String] {
+  let done = path_join(opts.user_data, "updates/relaunch-done.json")
+  if opts.user_data != "" && completed_relaunch(w, done, opts.wait_pid) { return Ok(()) }
+  let started = proc::monotonic_ms(w)
+  if opts.user_data != "" && opts.ui_program != "" {
+    let version = relaunch_ui_version(w, opts)
+    if version != "" { ui.open(w, opts.user_data, opts.ui_program, version) }
+  }
+  let mut wait_pid_ms = 0L
+  if opts.wait_pid > 0 {
+    ui.step(w, -1, "Waiting for Zan to quit")
+    let wait_started = proc::monotonic_ms(w)
+    let timeout = if opts.timeout_ms > 0 { opts.timeout_ms } else { 30000 }
+    let exited = io_result(proc::pid_wait_exit(w, opts.wait_pid, timeout))
+    wait_pid_ms = proc::monotonic_ms(w) - wait_started
+    match exited {
+      Ok(true) => ()
+      Ok(false) => {
+        let err = "timed out waiting for pid " + opts.wait_pid.to_string() + " to exit"
+        ui.fail(w, RELAUNCH_UI_NO_QUIT)
+        record_relaunch_wait_timeout_status(w, opts)
+        write_relaunch_diagnostics(w, opts.user_data, opts, opts.target, wait_pid_ms, 0L, 0L, proc::monotonic_ms(w) - started, false, err, "")
+        return Err(err)
+      }
+      Err(err) => {
+        ui.fail(w, RELAUNCH_UI_NO_QUIT)
+        record_relaunch_wait_timeout_status(w, opts)
+        write_relaunch_diagnostics(w, opts.user_data, opts, opts.target, wait_pid_ms, 0L, 0L, proc::monotonic_ms(w) - started, false, err, "")
+        return Err(err)
+      }
+    }
+  }
+  let apply_started = proc::monotonic_ms(w)
+  let (target, apply_error) = if opts.user_data == "" { (opts.target, "") } else { relaunch_apply(w, opts, ui, trust) }
+  let apply_ms = proc::monotonic_ms(w) - apply_started
+  if apply_error != "" { ui.fail(w, relaunch_ui_failure(apply_error)) } else { ui.step(w, 100, "Starting Zan") }
+  let launch_started = proc::monotonic_ms(w)
+  let launched = launch_target(w, target, opts.user_data, launch_args=launch_args)
+  let launch_ms = proc::monotonic_ms(w) - launch_started
+  let total_ms = proc::monotonic_ms(w) - started
+  if launched is Err(err) {
+    if apply_error == "" { ui.fail(w, "Zan didn’t start after the update. Open Zan again.") }
+    write_relaunch_diagnostics(w, opts.user_data, opts, target, wait_pid_ms, apply_ms, launch_ms, total_ms, false, err, apply_error)
+    return Err(err)
+  }
+  if apply_error == "" { ui.done(w, target) }
+  write_relaunch_diagnostics(w, opts.user_data, opts, target, wait_pid_ms, apply_ms, launch_ms, total_ms, true, "", apply_error)
+  if opts.user_data != "" && opts.wait_pid > 0 {
+    let _ = write_completed_relaunch(w, done, opts.wait_pid)
+  }
+  Ok(())
+}
+
+pub fn relaunch_updater(w : World, opts : RelaunchOptions) -> Result[Unit, String] {
+  relaunch_updater_with(w, opts, "", release_trust())
+}
+
+// `trust`: what the Windows machine handoff trusts; only the E2E entry point admits a test key.
+fn relaunch_updater_with(w : World, opts : RelaunchOptions, launch_args : String, trust : UpdaterTrust) -> Result[Unit, String] {
+  let absolute = if os::is_windows() { win_absolute(opts.target) } else { opts.target.starts_with("/") }
+  if !absolute {
+    return Err("relaunch requires an absolute --target path")
+  }
+  let _ = io_result(fs::stat(w, opts.target))?
+  let ui = RelaunchUi::new()
+  if opts.user_data == "" { return relaunch_locked(w, opts, ui, launch_args, trust) }
+  let lock_path = path_join(opts.user_data, "updates/relaunch.lock")
+  match try_updater_lock(w, lock_path, publish_pid=!os::is_windows())? {
+    None => Ok(())
+    Some(lock) => {
+      let result = relaunch_locked(w, opts, ui, launch_args, trust)
+      let _ = fs::close(w, lock)
+      // The new Zan is started: the window goes (a failure stays a moment to be read) after the lock is let go.
+      ui.close(w)
+      result
+    }
+  }
+}

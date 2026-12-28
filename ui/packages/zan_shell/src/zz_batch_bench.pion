@@ -1,0 +1,61 @@
+// Sidebar batch benchmarks (`pionc bench ui/packages/zan_shell --filter batch`): what the sidebar spends taking in a
+// batch of closes from a host that pushes a snapshot per tab (an older host, or the single calls) against one that
+// pushes once (`batchTabs`), on a window of N + 40 tabs. One iteration takes the whole window back (the same in both:
+// "reset" is that alone), then the closes' snapshots, each followed by its 16 ms frame. Mock host.
+
+import "lg"
+import "ui"
+import "view"
+
+fn bb_snapshot(total : Int, gone : Int) -> String {
+  let tabs : Array[String] = []
+  for i in gone..<total {
+    tabs.push("{\"id\":" + (i + 1).to_string() + ",\"title\":\"A page with a title of some length " + i.to_string() +
+      "\",\"url\":\"https://example.com/a/path/" + i.to_string() + "\",\"spaceId\":\"w\"}")
+  }
+  "{\"windowId\":\"A\",\"activeTabId\":" + total.to_string() + ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\"," +
+    "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs.join(",") + "]}"
+}
+
+struct BbRun {
+  t : ui::Tester
+  store : SidebarStore
+  full : String
+  steps : Array[String]
+}
+
+fn bb_setup(n : Int, mode : Int) -> BbRun {
+  let total = n + 40
+  let full = bb_snapshot(total, 0)
+  let steps : Array[String] = []
+  if mode == 1 {
+    for k in 1..=n { steps.push(bb_snapshot(total, k)) }
+  } else if mode == 2 {
+    steps.push(bb_snapshot(total, n))
+  }
+  let store = SidebarStore::new(19200 + n + mode, fn(_, _) { () }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(full))
+  // (fan-out not gated here: one snapshot per close of 120 or more trips the Tester's 64 limit on main as well)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme, fanout_limit=0)
+  t.run_for(100.0)
+  BbRun::{ t, store, full, steps }
+}
+
+fn bb_step(r : BbRun) -> Unit {
+  r.store.apply_snapshot(parse_snapshot_json(r.full))
+  r.t.frame(ms=16.0)
+  for s in r.steps {
+    r.store.apply_snapshot(parse_snapshot_json(s))
+    r.t.frame(ms=16.0)
+  }
+}
+
+bench "batch 30: reset" { let r = bb_setup(30, 0); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 30: one snapshot per close" { let r = bb_setup(30, 1); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 30: one snapshot for the batch" { let r = bb_setup(30, 2); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 120: reset" { let r = bb_setup(120, 0); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 120: one snapshot per close" { let r = bb_setup(120, 1); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 120: one snapshot for the batch" { let r = bb_setup(120, 2); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 800: reset" { let r = bb_setup(800, 0); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 800: one snapshot per close" { let r = bb_setup(800, 1); bench_loop { bb_step(r) }; r.t.dispose() }
+bench "batch 800: one snapshot for the batch" { let r = bb_setup(800, 2); bench_loop { bb_step(r) }; r.t.dispose() }

@@ -1,0 +1,616 @@
+///| Zen's collapsed sidebar (`:root:not([zen-sidebar-expanded="true"])` in `vertical-tabs.css`), the optional
+///| Icon Rail sidebar style: one column of centred site icons in a 60pt rail (`--tab-min-width` 48px between two 6px
+///| `--zen-toolbox-padding`). What it draws, and what it leaves out, as Zen's collapsed toolbox does:
+///| - no titles, no close or reset buttons, no Essentials or Pinned headers (`.tab-label-container`, the separator's
+///|   label button: `display: none`); a tab's title is its button's name;
+///| - Essentials one to a row (`grid-template-columns: 1fr`) on their resting wash, the open one raised;
+///| - the Pinned / Today separator a 1px hairline (`rgba(0,0,0,.1)` / `rgba(255,255,255,.1)`) inset `--zen-space-4`
+///|   from both sides;
+///| - the selected tab Zen's selected card (`--tab-border-radius` 8px, one soft lift), a hovered one washed;
+///| - a playing tab keeps its speaker as a small badge on the icon's corner; a Split View's two tabs stacked in one
+///|   rounded card (Zen's collapsed `split-view-group`), lit as the selected card while either of them is shown, the
+///|   pane in focus washed inside it; a folder its own tile, its tabs under it while it is open (the one shown while it
+///|   is closed);
+///| - the foot's buttons stacked in one column (`#zen-sidebar-foot-buttons` `flex-direction: column`): New Tab, then
+///|   the Spaces.
+
+///| A tile's face: 36pt square centred in the 52pt collapsed icon rail (8pt side margins).
+pub let SHELL_RAIL_TILE_W : Double = 36.0
+pub let SHELL_RAIL_TILE_H : Double = 36.0
+
+///| A Split View's card on the rail: its two 36x36 tiles 4pt apart inside a 2pt rim (40 x 80 on the 52pt rail).
+pub let SHELL_RAIL_SPLIT_PAD : Double = 2.0
+pub let SHELL_RAIL_SPLIT_R : Double = 10.0
+
+///| What an Essential's id is told to `ShellHostHooks::on_tab_context` with from the rail.
+pub let SHELL_RAIL_FAVORITE_PREFIX : String = "fav:"
+
+///| What the host gives the sidebar for its collapsed 52 DIP icon rail (PDR-008): whether it is active now,
+///| the action for its fixed top Expand button (`toggleSidebar`), and an optional fixed `...` app menu button
+///| immediately below Expand on Windows/Linux (matching engine `CollapsedRailTopExclusionDip`: 44 DIP macOS / 80 DIP Win).
+pub struct ShellRail {
+  pub on : () -> Bool
+  pub expand : () -> Unit
+  pub app_menu : Option[(view::View) -> Unit]
+}
+
+///| A run of the rail's tabs drawn as one: a folder's tile (`folder` its id), a tab alone, or the two tabs of a Split
+///| View. Only ids: what each tab shows is read by its own tile (`ShellModel::tab_by_id`), so a tab's title, sound or
+///| loading changing wakes that tile alone and never this list.
+struct RailGroup {
+  key : String
+  folder : String
+  ids : Array[String]
+}
+
+impl Eq for RailGroup {
+  fn equal(self : RailGroup, other : RailGroup) -> Bool {
+    if self.key != other.key || self.folder != other.folder || self.ids.length() != other.ids.length() {
+      return false
+    }
+    for i, id in self.ids {
+      if id != other.ids[i] {
+        return false
+      }
+    }
+    true
+  }
+}
+
+///| `tabs` into the rail's groups: each Split View's tabs (side by side in the list) in one.
+fn rail_push_tabs(out : Array[RailGroup], tabs : Array[ShellTabItem]) -> Unit {
+  let mut split = ""
+  for t in tabs {
+    let n = out.length()
+    if t.split_id != "" && t.split_id == split && n > 0 {
+      out[n - 1].ids.push(t.id)
+    } else {
+      out.push(RailGroup::{ key: t.id, folder: "", ids: [t.id] })
+    }
+    split = t.split_id
+  }
+}
+
+///| Each folder (its tile, then its tabs while it is open, or the tab shown while it is closed), then the Pinned
+///| tabs, in the sidebar's order.
+fn rail_pinned_groups(model : ShellModel) -> Array[RailGroup] {
+  let out : Array[RailGroup] = []
+  let active = model.active_tab_id()
+  let active_folder = match model.tab_by_id(active) {
+    Some(t) => t.folder_id
+    None => ""
+  }
+  let folders = model.folders()
+  let by_id : Map[String, ShellFolderItem] = Map::new()
+  let children : Map[String, Array[ShellFolderItem]] = Map::new()
+  for f in folders {
+    by_id.set(f.id, f)
+  }
+  let roots : Array[ShellFolderItem] = []
+  for f in folders {
+    if f.parent_id != "" && f.parent_id != f.id && by_id.get(f.parent_id) is Some(_) {
+      match children.get(f.parent_id) {
+        Some(list) => list.push(f)
+        None => children.set(f.parent_id, [f])
+      }
+    } else {
+      roots.push(f)
+    }
+  }
+  let collapsed_active_root = if active_folder != "" {
+    shell_root_most_collapsed_ancestor(fn(fid) { by_id.get(fid) }, active_folder)
+  } else {
+    ""
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let stack : Array[(ShellFolderItem, Int, Int)] = []
+  let mut ri = roots.length()
+  while ri > 0 {
+    ri -= 1
+    stack.push((roots[ri], 0, 0))
+  }
+  let drain = fn() {
+    while stack.length() > 0 {
+      match stack.pop() {
+        Some((f, depth, phase)) => {
+          if phase == 1 {
+            rail_push_tabs(out, (model.folder_tabs)(f.id))
+          } else if seen.get(f.id) is None && depth <= 16 {
+            seen.set(f.id, true)
+            out.push(RailGroup::{ key: "folder:" + f.id, folder: f.id, ids: [] })
+            if f.collapsed {
+              let hide_stack : Array[String] = [f.id]
+              while hide_stack.length() > 0 {
+                match hide_stack.pop() {
+                  Some(hid) => match children.get(hid) {
+                    Some(kids) => {
+                      for k in kids {
+                        if seen.get(k.id) is None {
+                          seen.set(k.id, true)
+                          hide_stack.push(k.id)
+                        }
+                      }
+                    }
+                    None => ()
+                  }
+                  None => ()
+                }
+              }
+              if collapsed_active_root == f.id && active != "" {
+                let kept : Array[ShellTabItem] = []
+                for t in (model.folder_tabs)(active_folder) {
+                  if t.id == active {
+                    kept.push(t)
+                  }
+                }
+                rail_push_tabs(out, kept)
+              }
+            } else {
+              stack.push((f, depth, 1))
+              match children.get(f.id) {
+                Some(kids) => {
+                  let mut ki = kids.length()
+                  while ki > 0 {
+                    ki -= 1
+                    stack.push((kids[ki], depth + 1, 0))
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  drain()
+  for f in folders {
+    if seen.get(f.id) is None {
+      stack.push((f, 0, 0))
+      drain()
+    }
+  }
+  rail_push_tabs(out, (model.pinned_tabs)())
+  out
+}
+
+///| Today's tabs, in the sidebar's order.
+fn rail_today_groups(model : ShellModel) -> Array[RailGroup] {
+  let tabs : Array[ShellTabItem] = []
+  for id in (model.today_tab_ids)() {
+    match model.tab_by_id(id) {
+      Some(t) => tabs.push(t)
+      None => ()
+    }
+  }
+  let out : Array[RailGroup] = []
+  rail_push_tabs(out, tabs)
+  out
+}
+
+///| The tab `id` now, or an empty one while the host has none by that id.
+fn rail_tab_of(model : ShellModel, id : String) -> ShellTabItem {
+  match model.tab_by_id(id) {
+    Some(t) => t
+    None => ShellTabItem::{
+      id,
+      title: "",
+      url: "",
+      folder_id: "",
+      space_id: "",
+      pinned: false,
+      favorite: false,
+      active: false,
+      playing_audio: false,
+      muted: false,
+      loading: false,
+      split_id: "",
+      unloaded: false,
+      discarded: false,
+    }
+  }
+}
+
+///| One site tile of the rail: the 16pt icon (its skeleton while it loads) centred on a 40 × 36 face. `rest` is its wash at
+///| rest (an Essential's), the selected card while `active`, `hover` washed in over either. In a Split View's card
+///| (`paired`) the card is the selected one: the tile in focus takes the focused pane's wash instead, with no lift, and
+///| the card's corner (its 2pt rim is too thin for a smaller concentric one).
+fn rail_tile(
+  parent : view::View,
+  model : ShellModel,
+  label : () -> String,
+  url : () -> String,
+  active : () -> Bool,
+  loading : () -> Bool,
+  dimmed : () -> Bool,
+  audio : () -> (String, Bool, Bool, Bool),
+  on_press : () -> Unit,
+  on_menu : (view::View, view::Menu, Bool) -> Unit,
+  ns : String,
+  rest~ : (Bool) -> Int64 = fn(_d) { 0x00000000L },
+  paired~ : () -> Bool = fn() { false },
+  letter_by? : () -> String,
+  ground_by? : () -> Int64,
+  drm_by? : () -> DrmBadgeState,
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    label,
+    fn(_e) -> Unit { on_press() },
+    fn(tile : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
+      let act_t = shell_tab_active_fade(tile, active)
+      let _ = tile
+      .width(view::Live::Is(Some(SHELL_RAIL_TILE_W)))
+      .height(view::Live::Is(Some(SHELL_RAIL_TILE_H)))
+      .rigid()
+      .center()
+      .radius(view::Live::By(fn() { if paired() { SHELL_RAIL_SPLIT_R } else { SP_8 } }))
+      .ground(view::Live::By(fn() {
+        let d = model.dark()
+        let base = shell_mix_rgba(rest(d), shell_wash_hover(d), hover_t())
+        let a = act_t()
+        let lit = if paired() { shell_split_slot_active_wash(d) } else { shell_tab_selected(model) }
+        if a <= 0.0 { base } else { shell_mix_rgba(base, lit, a) }
+      }))
+      .edge(view::Live::By(fn() {
+        let a = act_t()
+        if a <= 0.0 || paired() {
+          (0.0, 0x00000000L)
+        } else {
+          let (w, c) = shell_tab_selected_edge(model.dark())
+          (w, lg::alpha(c, a))
+        }
+      }))
+      .shadow(view::Live::By(fn() {
+        let a = act_t()
+        if a <= 0.0 || paired() {
+          (0.0, 0.0, 0x00000000L)
+        } else {
+          let (blur, dy, c) = shell_row_lift(model.dark())
+          (blur, dy, lg::alpha(c, a))
+        }
+      }))
+      .shadow_outside(view::Live::Is(true))
+      let _ = tile.says_over(fn(s : view::Said) -> view::Said { view::Said::{ ..s, role: view::Role::Tab, selected: Some(active()) } })
+      // (the ring follows the face's corner: the card's inside a Split View)
+      shell_focus_ring(tile, fn() { btn.focus_shown() && !paired() }, SP_8)
+      shell_focus_ring(tile, fn() { btn.focus_shown() && paired() }, SHELL_RAIL_SPLIT_R)
+      shell_press(tile, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
+      // (a secondary press, or Shift+F10 / the menu key on the focused tile: `by_keys`, so the menu hangs on the tile
+      // and Escape gives the focus back to it)
+      shell_context_trigger(tile, tile, on_menu)
+      let _ = tile.box(fn(icon : view::View) -> Unit {
+        let _ = icon
+        .width(view::Live::Is(Some(SP_16)))
+        .height(view::Live::Is(Some(SP_16)))
+        .center()
+        .alpha(view::Live::By(fn() { if dimmed() { 0.55 } else { 1.0 } }))
+        icon.pick(
+          fn() { shell_favicon_needs_skeleton(loading, fn() { ns }, url) },
+          fn(slot : view::View, is_loading : Bool) -> Unit {
+            if is_loading {
+              shell_favicon_skeleton(slot, model, SP_16)
+            } else {
+              let _ = shell_favicon_tile(
+                slot,
+                url,
+                size=SP_16,
+                letter_by?=letter_by,
+                ground_by?=ground_by,
+                scope_by=fn() { ns },
+                alone=false,
+                dark_by=model.dark,
+              )
+            }
+          },
+          at_once=true,
+        )
+      })
+      // (a playing or muted tab's speaker: a 14pt badge on the icon's corner, held through a pause as a row's is)
+      let audio_c = shell_audio_shown(tile, audio)
+      tile.show(fn() { audio_c.get() }, at_once=true, fn(ab : view::View) -> Unit {
+        let _ = ab
+        .over_at(view::Live::Is((None, None, Some(SP_2), Some(SP_2))))
+        .width(view::Live::Is(Some(14.0)))
+        .height(view::Live::Is(Some(14.0)))
+        .radius(view::Live::Is(7.0))
+        .center()
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { if model.dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL } }))
+        .edge(view::Live::By(fn() { (lg::hairline_w, if model.dark() { 0xFFFFFF30L } else { 0x0000001CL }) }))
+        ab.pick(fn() { let (_, _, muted, _) = audio(); muted }, fn(slot : view::View, is_muted : Bool) -> Unit {
+          let _ = shell_icon(
+            slot,
+            if is_muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED },
+            size=IC_XS,
+            color_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
+          )
+        }, at_once=true)
+      })
+      if drm_by is Some(get_drm) {
+        tile.show(fn() { drm_badge_visible(get_drm()) }, at_once=true, fn(db : view::View) -> Unit {
+          let _ = db.over_at((Some(SP_2), None, None, Some(SP_2))).points(false)
+          let _ = build_drm_badge(
+            db,
+            get_drm,
+            None,
+            dark_by=model.dark,
+            ink_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
+            halo_by=fn() { if model.dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL } },
+            hover_wash_by=fn() { shell_wash_hover(model.dark()) },
+            variant=DrmBadgeVariant::RailMini,
+          )
+        })
+      }
+    },
+  )
+}
+
+///| A tab's tile on the rail, reading its own tab (`id`) and nothing of the others'.
+fn rail_tab_tile(
+  parent : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  id : String,
+  shown : signals::Keyed[String],
+  ns : String,
+  paired : () -> Bool,
+) -> Unit {
+  let tab = signals::computed(fn(_) -> ShellTabItem { rail_tab_of(model, id) })
+  rail_tile(
+    parent,
+    model,
+    fn() { let t = tab.get(); if t.title != "" { t.title } else { t.url } },
+    fn() { tab.get().url },
+    fn() { shown.has(id) },
+    fn() { tab.get().loading },
+    fn() { let t = tab.get(); t.discarded || t.unloaded },
+    fn() { let t = tab.get(); (t.id, t.playing_audio, t.muted, t.discarded) },
+    fn() { emit(ShellIntent::SelectTab(id)) },
+    fn(tile : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      if hooks is Some(h) && h.on_tab_context is Some(open) {
+        open(id, tile, m, by_keys)
+      }
+    },
+    ns,
+    paired~,
+    drm_by?=match hooks {
+      Some(h) => match h.tab_drm {
+        Some(f) => Some(fn() { f(id) })
+        None => None
+      }
+      None => None
+    },
+  )
+}
+
+///| A folder's tile: Zen's folder icon on a bare face, pressed it opens or closes, its menu the folder's.
+fn rail_folder_tile(
+  parent : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  fid : String,
+) -> Unit {
+  let folder = signals::computed(fn(_) -> Option[ShellFolderItem] { model.folder_by_id(fid) })
+  let open = fn() { match folder.get() { Some(f) => !f.collapsed; None => false } }
+  let _ = headless::button(
+    parent,
+    fn() { match folder.get() { Some(f) => "Folder " + f.name; None => "Folder" } },
+    fn(_e) -> Unit { emit(ShellIntent::ToggleFolder(fid)) },
+    fn(tile : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
+      let open_t = shell_fade(tile, open, duration_ms=150.0)
+      let _ = tile
+      .width(view::Live::Is(Some(SHELL_RAIL_TILE_W)))
+      .height(view::Live::Is(Some(SHELL_RAIL_TILE_H)))
+      .rigid()
+      .center()
+      .radius(view::Live::Is(SP_8))
+      .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+      shell_focus_ring(tile, fn() { btn.focus_shown() }, SP_8)
+      shell_press(tile, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
+      shell_context_trigger(tile, tile, fn(b : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+        if hooks is Some(h) && h.on_folder_context is Some(cb) {
+          cb(fid, b, m, by_keys)
+        }
+      })
+      let _ = shell_folder_icon(tile, fn() { shell_sidebar_accent(model) }, model.dark, fn(_n) { open_t() })
+    },
+  )
+}
+
+///| A list of the rail's groups: a folder's tile, a tab, or a Split View's two tabs stacked in one card. `rest` is the
+///| card's wash while neither of its tabs is shown (an Essential's resting wash).
+fn rail_tab_list(
+  parent : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  groups : () -> Array[RailGroup],
+  shown : signals::Keyed[String],
+  ns : String,
+  rest : (Bool) -> Int64,
+) -> Unit {
+  parent.each(
+    groups,
+    fn(g : RailGroup) -> String { g.key },
+    fn(row : view::View, g : signals::Signal[RailGroup]) -> Unit {
+      let fid = g.untracked().folder
+      if fid != "" {
+        rail_folder_tile(row, model, emit, hooks, fid)
+        return
+      }
+      let _ = row.center()
+      let split = fn() { g.get().ids.length() > 1 }
+      // (a Split View: one card around both tabs, Zen's selected card while either is shown; each tab reads its own
+      // key, so a switch inside the pair or away from it wakes this card and the two tiles, no other row)
+      let lit_t = shell_fade(row, fn() {
+        let ids = g.get().ids
+        let mut any = false
+        if ids.length() > 1 {
+          for id in ids {
+            if shown.has(id) { any = true }
+          }
+        }
+        any
+      }, duration_ms=MO_KEY_MS)
+      let _ = row
+      .width(view::Live::By(fn() { if split() { Some(SHELL_RAIL_TILE_W + 2.0 * SHELL_RAIL_SPLIT_PAD) } else { None } }))
+      .padding(view::Live::By(fn() {
+        let p = if split() { SHELL_RAIL_SPLIT_PAD } else { SP_0 }
+        (p, p, p, p)
+      }))
+      .gap(view::Live::Is(SP_4))
+      .radius(view::Live::By(fn() { if split() { SHELL_RAIL_SPLIT_R } else { SP_0 } }))
+      .ground(view::Live::By(fn() {
+        if !split() { return 0x00000000L }
+        let d = model.dark()
+        shell_mix_rgba(rest(d), shell_tab_selected(model), lit_t())
+      }))
+      .edge(view::Live::By(fn() {
+        let a = lit_t()
+        if !split() || a <= 0.0 {
+          (0.0, 0x00000000L)
+        } else {
+          let (w, c) = shell_tab_selected_edge(model.dark())
+          (w, lg::alpha(c, a))
+        }
+      }))
+      .shadow(view::Live::By(fn() {
+        let a = lit_t()
+        if !split() || a <= 0.0 {
+          (0.0, 0.0, 0x00000000L)
+        } else {
+          let (blur, dy, c) = shell_row_lift(model.dark())
+          (blur, dy, lg::alpha(c, a))
+        }
+      }))
+      .shadow_outside(view::Live::Is(true))
+      .says(view::Live::By(fn() { if split() { Some(view::said(view::Role::Group, label="Split View")) } else { None } }))
+      row.each_of(
+        fn() { g.get().ids },
+        fn(slot : view::View, id : String) -> Unit {
+          rail_tab_tile(slot, model, emit, hooks, id, shown, ns, split)
+        },
+        at_once=true,
+      )
+    },
+    at_once=true,
+  )
+}
+
+///| Zen's collapsed separator: a 1px hairline, `--zen-space-4` in from both sides, in a 12pt band.
+fn rail_separator(parent : view::View, model : ShellModel, shown : () -> Bool) -> Unit {
+  parent.show(shown, at_once=true, fn(band : view::View) -> Unit {
+    let _ = band.height(view::Live::Is(Some(SP_12))).rigid().center().padding(view::Live::Is((SP_4, SP_0, SP_4, SP_0)))
+    let _ = band.box(fn(line : view::View) -> Unit {
+      let _ = line
+      .height(view::Live::Is(Some(1.0)))
+      .width(view::Live::Is(Some(SHELL_RAIL_TILE_W - SP_8)))
+      .ground(view::Live::By(fn() { if model.dark() { 0xFFFFFF1AL } else { 0x0000001AL } }))
+    })
+  })
+}
+
+///| The collapsed 52 DIP Icon Rail in `root` (PDR-008): sits below the full-width native Top Address Toolbar,
+///| with a fixed non-scrolling top button group (44 DIP on macOS: Expand; 80 DIP on Windows: Expand + `...` menu),
+///| scrollable site-icon tiles (Favorites, folders, Pinned, Split pairs, Today), and New Tab + Spaces at the foot.
+pub fn build_icon_rail(
+  root : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  rail : ShellRail,
+  top : () -> Double,
+  sidebar_paper : () -> Bool,
+  report_drag : Option[(Double, Double, Double, Double) -> Unit],
+) -> Unit {
+  let _ = root.box(fn(rb : view::View) -> Unit {
+    // (no side padding: every part spans the rail and centres what it holds, so the column sits on its middle and
+    // a selected tile's lift is never cut by a narrower scroller)
+    let _ = rb
+    .fill()
+    .padding(view::Live::By(fn() { (SP_0, top(), SP_0, SP_6) }))
+    .gap(view::Live::Is(SP_0))
+    .min_height(view::Live::Is(Some(0.0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
+    match report_drag {
+      // Clear any previous Arc top-row drag strip: the full-width Top Address Toolbar owns window dragging above the rail.
+      Some(report) => rb.reacts(fn() { (root.window_w(), top()) }, fn(_s : (Double, Double)) -> Unit {
+        report(SP_0, SP_0, SP_0, SP_0)
+      })
+      None => ()
+    }
+    let _ = rb.box(fn(head : view::View) -> Unit {
+      let _ = head.rigid().gap(view::Live::Is(SP_0)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((SP_0, SP_2, SP_0, SP_2)))
+      let _ = shell_frame_icon_btn(head, model, "Expand Sidebar", ICON_SIDEBAR, fn() { (rail.expand)() })
+      match rail.app_menu {
+        Some(build_menu) => {
+          let _ = head.box(fn(slot : view::View) -> Unit {
+            let _ = slot.width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SHELL_RAIL_TILE_H))).rigid().center()
+            build_menu(slot)
+          })
+        }
+        None => ()
+      }
+    })
+    let _ = shell_scroll_box(rb, fn(col : view::View) -> Unit {
+      let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_0, SP_4, SP_0, SP_4)))
+      // (the profile's favicons: read once here, the list made anew when it changes, so no tile reads it)
+      col.pick(model.favicon_scope, fn(list : view::View, ns : String) -> Unit {
+        let _ = list.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4))
+        list.each(
+          model.favorites,
+          fn(f : ShellFavoriteItem) -> String { f.id },
+          fn(slot : view::View, fav : signals::Signal[ShellFavoriteItem]) -> Unit {
+            rail_tile(
+              slot,
+              model,
+              fn() { fav.get().title },
+              fn() { fav.get().url },
+              fn() { fav.get().active },
+              fn() { fav.get().loading },
+              fn() { fav.get().discarded },
+              fn() { let f = fav.get(); (f.tab_id, f.audible, f.muted, f.discarded) },
+              fn() { emit(ShellIntent::SelectFavorite(fav.untracked().id)) },
+              // (an Essential's menu goes the way a tab's does: the host opens it beside the rail, never inside it)
+              fn(tile : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+                if hooks is Some(h) && h.on_tab_context is Some(open) {
+                  open(SHELL_RAIL_FAVORITE_PREFIX + fav.untracked().id, tile, m, by_keys)
+                }
+              },
+              ns,
+              rest=fn(d) { sidebar_control_wash(d, sidebar_paper()) },
+              letter_by=fn() { fav.get().monogram },
+              ground_by=fn() { lg::prominent_accent_fill(fav.get().accent_rgba, high_contrast=true, dark=false) },
+            )
+          },
+          at_once=true,
+        )
+        let has_favs = signals::computed(fn(_) -> Bool { model.favorites().length() > 0 })
+        let pinned = signals::computed(fn(_) -> Array[RailGroup] { rail_pinned_groups(model) })
+        let today = signals::computed(fn(_) -> Array[RailGroup] { rail_today_groups(model) })
+        // (the tab shown: one key, so a switch wakes the two tiles it moves between and no other)
+        let shown : signals::Keyed[String] = signals::keyed()
+        list.reacts(model.active_tab_id, fn(id : String) -> Unit { shown.set(if id != "" { [id] } else { [] }) })
+        rail_separator(list, model, fn() { has_favs.get() && (pinned.get().length() > 0 || today.get().length() > 0) })
+        let rest = fn(d : Bool) -> Int64 { sidebar_control_wash(d, sidebar_paper()) }
+        rail_tab_list(list, model, emit, hooks, fn() { pinned.get() }, shown, ns, rest)
+        rail_separator(list, model, fn() { pinned.get().length() > 0 && today.get().length() > 0 })
+        rail_tab_list(list, model, emit, hooks, fn() { today.get() }, shown, ns, rest)
+      }, at_once=true)
+    }, dark_by=model.dark)
+    // Zen's collapsed foot: its buttons in one column, New Tab first, then the Spaces.
+    let _ = rb.box(fn(foot : view::View) -> Unit {
+      let _ = foot.rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((SP_0, SP_4, SP_0, SP_0)))
+      let _ = shell_frame_icon_btn(foot, model, "New Tab", ICON_PLUS, fn() { emit(ShellIntent::NewTab) })
+      // (the Spaces' icons, a column of 32 x SPACE_ICON_RAIL_PITCH buttons scrolling past five; no tips,
+      // as the rail has none: the page is beside it, where the sidebar draws nothing)
+      space_rail(foot, model, emit, reorder=match hooks { Some(h) => h.space_reorder; None => None })
+    })
+  })
+}

@@ -1,0 +1,833 @@
+// C ABI guest entry points exported into `libzan_invar_shell.dylib`
+// (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
+
+import "hostapi"
+import "json"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+extern "C" fn c_zan_bridge_invoke_json(
+  surface_id : Int,
+  req_id : Int64,
+  method_ptr : Ptr,
+  method_len : Int,
+  params_ptr : Ptr,
+  params_len : Int,
+) -> Unit = "zan_bridge_invoke_json"
+
+extern "C" fn c_zan_bridge_surface_closed(
+  surface_id : Int,
+  method_ptr : Ptr,
+  method_len : Int,
+  params_ptr : Ptr,
+  params_len : Int,
+) -> Unit = "zan_bridge_surface_closed"
+
+extern "C" fn c_zan_bridge_set_drag_rect(
+  surface_id : Int,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+) -> Unit = "zan_bridge_set_drag_rect"
+
+extern "C" fn c_zan_bridge_set_drag_rects2(
+  surface_id : Int,
+  x0 : Double,
+  y0 : Double,
+  w0 : Double,
+  h0 : Double,
+  x1 : Double,
+  y1 : Double,
+  w1 : Double,
+  h1 : Double,
+) -> Unit = "zan_bridge_set_drag_rects2"
+
+extern "C" fn c_zan_bridge_set_drag_around_rects(
+  surface_id : Int,
+  vw : Double,
+  vh : Double,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  ix : Double,
+  iy : Double,
+  iw : Double,
+  ih : Double,
+) -> Unit = "zan_bridge_set_drag_around_rects"
+
+extern "C" fn c_zan_bridge_discard_ime(surface_id : Int) -> Unit = "zan_bridge_discard_ime"
+
+extern "C" fn c_zan_bridge_composed(surface_id : Int, composed : Int) -> Unit = "zan_bridge_composed"
+
+pub fn zan_discard_surface_ime(surface_id : Int) -> Unit {
+  unsafe { c_zan_bridge_discard_ime(surface_id) }
+}
+
+let embed_started : signals::Ref[Bool] = signals::ref_new(false)
+let next_req_id : signals::Ref[Int64] = signals::ref_new(1L)
+let stores_by_wid : Map[Int, SidebarStore] = Map::new()
+let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
+let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
+let peek_rails_by_wid : Map[Int, signals::Signal[shell_ui::PeekRailState]] = Map::new()
+let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map::new()
+let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
+let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
+let split_headers_by_wid : Map[Int, signals::Signal[shell_ui::SplitHeaderState]] = Map::new()
+let drm_containers_by_wid : Map[Int, DrmContainer] = Map::new()
+let space_tips_by_wid : Map[Int, signals::Signal[SpaceTipState]] = Map::new()
+let download_flights_by_wid : Map[Int, DownloadFlightSurface] = Map::new()
+let composed_hooks_by_wid : Map[Int, Int] = Map::new()
+// A Peek rail's lease, per id: its host's token (1 to 2147483647), bound as it is attached (every push must carry
+// it). Its first frame its host learns from Invar itself (zan_invar_request_presented).
+let rail_leases_by_wid : Map[Int, Int] = Map::new()
+let surface_hooks_installed : signals::Ref[Bool] = signals::ref_new(false)
+
+///| Everything routed to id `wid` let go of: on its detach, when Invar closes it, and before an attach takes the id.
+fn forget_surface(wid : Int) -> Unit {
+  match composed_hooks_by_wid.get(wid) {
+    Some(hook) => {
+      ui::remove_before_frame(hook)
+      composed_hooks_by_wid.remove(wid)
+    }
+    None => ()
+  }
+  stores_by_wid.remove(wid)
+  toasts_by_wid.remove(wid)
+  page_menus_by_wid.remove(wid)
+  peek_rails_by_wid.remove(wid)
+  drag_cards_by_wid.remove(wid)
+  little_zan_bars_by_wid.remove(wid)
+  top_toolbars_by_wid.remove(wid)
+  split_headers_by_wid.remove(wid)
+  // (forgotten before it is dropped: closes any live open and seals pre-open cookie ops so
+  // nothing in flight can ever invoke a reused window id)
+  match drm_containers_by_wid.get(wid) {
+    Some(c) => c.forget()
+    None => ()
+  }
+  drm_containers_by_wid.remove(wid)
+  space_tips_by_wid.remove(wid)
+  download_flights_by_wid.remove(wid)
+  rail_leases_by_wid.remove(wid)
+  forget_menu_backdrop(wid)
+}
+
+///| Invar closed window `wid` (its native view gone, or the app's own close): its routes forgotten first, then a rail's
+///| host told once with the lease it had bound (none bound: nothing told), so that whatever the host does in the call
+///| (attach again, taking the id) is not forgotten after it. An explicit detach forgets the id first: nothing told.
+fn surface_closed(wid : Int) -> Unit {
+  let was_rail = peek_rails_by_wid.contains(wid)
+  let lease = rail_leases_by_wid.get(wid).unwrap_or(0)
+  forget_surface(wid)
+  diagnostic_detach(wid)
+  // Last: the bridge lets go of the id's host entry, then tells that host (a rail's, with its lease) through the
+  // callback it kept; whatever the host does in the call (attach again, taking the id) is left as it made it.
+  if was_rail && lease != 0 {
+    surface_closed_tell.v(wid, "peekRailGone", "{\"lease\":" + lease.to_string() + "}")
+  } else {
+    surface_closed_tell.v(wid, "", "")
+  }
+}
+
+// The bridge's close of an id (its host entry let go of, then that host told): the tests' to read.
+let surface_closed_tell : signals::Ref[(Int, String, String) -> Unit] = signals::ref_new(fn(
+  wid : Int,
+  method : String,
+  params : String,
+) -> Unit {
+  let m_bytes = method.to_bytes()
+  let p_bytes = params.to_bytes()
+  unsafe { c_zan_bridge_surface_closed(wid, bytes_data_ptr(m_bytes), m_bytes.length(), bytes_data_ptr(p_bytes), p_bytes.length()) }
+})
+
+fn route_rail(
+  wid : Int,
+  rail_sig : signals::Signal[shell_ui::PeekRailState],
+  root : json::JsonValue,
+) -> Unit {
+  // Only the lease bound at attach writes.
+  let bound = rail_leases_by_wid.get(wid).unwrap_or(0)
+  if bound == 0 || peek_rail_lease(root) != bound {
+    return
+  }
+  let rs = peek_rail_from_root(root)
+  ui::in_window(wid, fn() -> Unit {
+    rail_sig.set(rs)
+  })
+}
+
+fn install_surface_hooks() -> Unit {
+  if surface_hooks_installed.v {
+    return
+  }
+  surface_hooks_installed.v = true
+  ui::when_window_closed(surface_closed)
+}
+
+fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
+  let req = next_req_id.v
+  next_req_id.v = req + 1L
+  match stores_by_wid.get(surface_id) {
+    Some(store) => store.track_invoke(req, method)
+    None => ()
+  }
+  let m_bytes = method.to_bytes()
+  let p_bytes = params_json.to_bytes()
+  unsafe { c_zan_bridge_invoke_json(
+    surface_id,
+    req,
+    bytes_data_ptr(m_bytes),
+    m_bytes.length(),
+    bytes_data_ptr(p_bytes),
+    p_bytes.length(),
+  ) }
+}
+
+pub fn zan_apply_desktop_press_rules() -> Unit {
+  // Desktop pointer hitbox matches rendered control bounds (0px mouse slop)
+  // while preserving 44pt minimum touch targets for touch pointers.
+  ui::set_press_rules(ui::PressRules::{
+    finger: 44.0,
+    mouse: 0.0,
+    large_from: None,
+  })
+}
+
+///| Desktop surfaces disable mouse left-button drag scrolling so dragging tabs or
+///| controls never hijacks scroll containers, while preserving wheel/trackpad and touch scrolling.
+pub fn zan_configure_desktop_tree(root : view::View) -> Unit {
+  root.tree.pointer_drags_scroll(fn() { !(ui::pointing() is ui::Pointing::Mouse) })
+}
+
+fn build_host_toast(root : view::View, state : signals::Signal[ToastState], send : (String, String) -> Unit) -> Unit {
+  build_toast_view(root, state, on_action=fn(kind, id) {
+    send("toastAction", "{\"kind\":\"" + kind + "\",\"tabId\":" + id.to_string() + "}")
+  })
+}
+
+fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
+  if kind == "toast" {
+    let toast_sig = match toasts_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(ToastState::empty())
+        toasts_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_host_toast(root, toast_sig, fn(method, params) {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
+  if kind == "space_tip" {
+    let tip_sig = match space_tips_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(SpaceTipState::empty())
+        space_tips_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_space_tip_surface(root, tip_sig)
+    }
+  }
+  if kind == "download_flight" {
+    let flight = match download_flights_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = DownloadFlightSurface::new()
+        download_flights_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_download_flight_surface(root, flight)
+    }
+  }
+  if kind == "peek_rail" {
+    let rail_sig = match peek_rails_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::PeekRailState::empty())
+        peek_rails_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      shell_ui::build_peek_rail(root, rail_sig)
+    }
+  }
+  if kind == "drag_card" {
+    let card_sig = match drag_cards_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::DragCardState::empty())
+        drag_cards_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      shell_ui::build_drag_card(root, card_sig)
+    }
+  }
+  if kind == "little_zan_bar" {
+    let lz_sig = match little_zan_bars_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::LittleZanState::empty())
+        little_zan_bars_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_host_little_zan_bar(root, lz_sig, fn(method, params) {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
+  if kind == "top_toolbar" {
+    let tb_sig = match top_toolbars_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::TopToolbarState::empty())
+        top_toolbars_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_top_toolbar_surface(
+        root,
+        tb_sig,
+        fn(method : String, params : String) -> Unit {
+          invoke_host(wid, method, params)
+        },
+        on_drag_rects=Some(fn(rects : Array[(Double, Double, Double, Double)]) -> Unit {
+          let r0 = if rects.length() > 0 { rects[0] } else { (0.0, 0.0, 0.0, 0.0) }
+          let r1 = if rects.length() > 1 { rects[1] } else { (0.0, 0.0, 0.0, 0.0) }
+          unsafe { c_zan_bridge_set_drag_rects2(wid, r0.0, r0.1, r0.2, r0.3, r1.0, r1.1, r1.2, r1.3) }
+        }),
+      )
+    }
+  }
+  if kind == "drm_container" {
+    let container = match drm_containers_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = DrmContainer::new()
+        drm_containers_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      build_drm_container_surface(root, container, fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
+  if kind == "split_header" {
+    let sh_sig = match split_headers_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::SplitHeaderState::empty())
+        split_headers_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_split_header_surface(root, sh_sig, fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
+  if kind == "context_menu" {
+    let menu_sig = match page_menus_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(PageMenuState::empty())
+        page_menus_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      // The host pushes a level's first snapshot before it shows the window; a level built before that (or a model
+      // rebuilt to another level) is built again for its own level.
+      root.pick(fn() { menu_sig.get().level }, at_once=true, fn(lv_root : view::View, _lv : Int) -> Unit {
+        let _ = lv_root.fill()
+        build_page_menu_level(lv_root, menu_sig, fn(method : String, params : String) -> Unit {
+          invoke_host(wid, method, params)
+        })
+      })
+    }
+  }
+  let store = match stores_by_wid.get(wid) {
+    Some(existing) => existing
+    None => {
+      let created = SidebarStore::new(
+        wid,
+        fn(method : String, params : String) -> Unit {
+          invoke_host(wid, method, params)
+        },
+        fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
+          unsafe { c_zan_bridge_set_drag_rect(wid, x, y, w, h) }
+        },
+      )
+      stores_by_wid[wid] = created
+      created
+    }
+  }
+  if kind == "overlay" {
+    fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      watch_overlay_card(wid, root, store)
+      build_overlay_view(root, store)
+    }
+  } else if kind == "ntp" {
+    fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h, ix, iy, iw, ih) {
+        unsafe { c_zan_bridge_set_drag_around_rects(wid, vw, vh, x, y, w, h, ix, iy, iw, ih) }
+      }))
+    }
+  } else {
+    fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_sidebar_view(root, store)
+    }
+  }
+}
+
+fn ensure_embed_started() -> Unit {
+  if embed_started.v {
+    return
+  }
+  embed_started.v = true
+  install_shell_host()
+  zan_apply_desktop_press_rules()
+  ui::embed_start(resolve_surface_builder, theme=lg::ui_theme)
+  install_surface_hooks()
+  diagnostic_begin()
+}
+
+pub extern "C" fn zan_pion_init() -> Int {
+  ensure_embed_started()
+  1
+}
+
+fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit {
+  // (before its tree is made: Invar makes it lazily, at the id's first frame or in_window)
+  forget_surface(wid)
+  diagnostic_attach(wid, kind)
+  if kind == "toast" {
+    if !toasts_by_wid.contains(wid) {
+      toasts_by_wid[wid] = signals::signal(ToastState::empty())
+    }
+    return
+  }
+  if kind == "peek_rail" {
+    if !peek_rails_by_wid.contains(wid) {
+      peek_rails_by_wid[wid] = signals::signal(shell_ui::PeekRailState::empty())
+    }
+    // Bound as it is attached, so a push of another lease is never taken, whichever comes first, and a close before
+    // any push still tells the right host. None given: no push is ever taken.
+    if peek_rail_lease_valid(lease) {
+      rail_leases_by_wid[wid] = lease
+    }
+    return
+  }
+  if kind == "drag_card" {
+    if !drag_cards_by_wid.contains(wid) {
+      drag_cards_by_wid[wid] = signals::signal(shell_ui::DragCardState::empty())
+    }
+    return
+  }
+  if kind == "space_tip" {
+    if !space_tips_by_wid.contains(wid) {
+      space_tips_by_wid[wid] = signals::signal(SpaceTipState::empty())
+    }
+    return
+  }
+  if kind == "download_flight" {
+    if !download_flights_by_wid.contains(wid) {
+      download_flights_by_wid[wid] = DownloadFlightSurface::new()
+    }
+    return
+  }
+  if kind == "little_zan_bar" {
+    if !little_zan_bars_by_wid.contains(wid) {
+      little_zan_bars_by_wid[wid] = signals::signal(shell_ui::LittleZanState::empty())
+    }
+    return
+  }
+  if kind == "top_toolbar" {
+    if !top_toolbars_by_wid.contains(wid) {
+      top_toolbars_by_wid[wid] = signals::signal(shell_ui::TopToolbarState::empty())
+    }
+    return
+  }
+  if kind == "drm_container" {
+    if !drm_containers_by_wid.contains(wid) {
+      drm_containers_by_wid[wid] = DrmContainer::new()
+    }
+    return
+  }
+  if kind == "split_header" {
+    if !split_headers_by_wid.contains(wid) {
+      split_headers_by_wid[wid] = signals::signal(shell_ui::SplitHeaderState::empty())
+    }
+    return
+  }
+  if kind == "context_menu" {
+    if !page_menus_by_wid.contains(wid) {
+      page_menus_by_wid[wid] = signals::signal(PageMenuState::empty())
+    }
+    return
+  }
+  if !stores_by_wid.contains(wid) {
+    stores_by_wid[wid] = SidebarStore::new(
+      wid,
+      fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      },
+      fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
+        unsafe { c_zan_bridge_set_drag_rect(wid, x, y, w, h) }
+      },
+    )
+  }
+}
+
+/// A surface attached transparent with an opaque fallback (`clear_bg` 2) says, in its own frame's `on_before_frame`
+/// and before that frame is drawn, whether it is composed: the host's window region and the store's corners follow.
+fn watch_composed(wid : Int) -> Unit {
+  guard stores_by_wid.get(wid) is Some(store) else { return }
+  let said : signals::Ref[Int] = signals::ref_new(-1)
+  composed_hooks_by_wid[wid] = ui::on_before_frame(fn() -> Unit {
+    if ui::current_window_id() != wid {
+      return
+    }
+    let now = if hostapi::render_composed(wid) { 1 } else { 0 }
+    if now == said.v {
+      return
+    }
+    said.v = now
+    unsafe { c_zan_bridge_composed(wid, now) }
+    store.composed.set(Some(now == 1))
+  })
+}
+
+///| `lease`: a Peek rail's host token, as the bridge hands it from the host's context (1 to 2147483647; 0 for any other
+///| kind).
+pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int, lease : Int) -> Int {
+  ensure_embed_started()
+  let kind = unsafe { cstr_to_str(kind_cstr) }
+  let wid = ui::embed_attach(shell_parent(), kind, clear_bg=clear_bg != 0, opaque_fallback=clear_bg == 2)
+  if wid <= 0 {
+    return -1
+  }
+  register_attached_surface(wid, kind, lease=lease)
+  if clear_bg == 2 {
+    watch_composed(wid)
+  }
+  wid
+}
+
+///| A rail only ever comes with its lease, which a texture attach has none of.
+fn texture_kind_allowed(kind : String) -> Bool {
+  kind != "peek_rail"
+}
+
+pub extern "C" fn zan_pion_attach_texture(
+  kind_cstr : Ptr,
+  pw : Int,
+  ph : Int,
+  scale : Double,
+  clear_bg : Int,
+) -> Int {
+  ensure_embed_started()
+  let kind = unsafe { cstr_to_str(kind_cstr) }
+  if !texture_kind_allowed(kind) {
+    return -1
+  }
+  let wid = ui::embed_attach_texture(pw, ph, scale, kind, clear_bg=clear_bg != 0)
+  if wid <= 0 {
+    return -1
+  }
+  register_attached_surface(wid, kind)
+  wid
+}
+
+pub extern "C" fn zan_pion_container(surface_id : Int) -> Ptr {
+  ui::embed_container(surface_id)
+}
+
+pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> Unit {
+  route_snapshot(surface_id, unsafe { cstr_to_str(json_cstr) })
+}
+
+fn route_snapshot(surface_id : Int, raw : String) -> Unit {
+  // A rail's payload (parsed once, its top-level flag true) is only ever a rail's: never routed to whatever else
+  // holds the id now (a menu would empty), and on a rail only its lease's.
+  match peek_rail_root(raw) {
+    Some(root) => {
+      match peek_rails_by_wid.get(surface_id) {
+        Some(rail_sig) => route_rail(surface_id, rail_sig, root)
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match toasts_by_wid.get(surface_id) {
+    Some(toast_sig) => {
+      match parse_toast_only_json(raw) {
+        Some(ts) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            toast_sig.set(ts.said_after(toast_sig.untracked()))
+          })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match space_tips_by_wid.get(surface_id) {
+    Some(tip_sig) => {
+      match parse_space_tip_json(raw) {
+        Some(ts) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            tip_sig.set(ts)
+          })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match download_flights_by_wid.get(surface_id) {
+    Some(flight) => {
+      ui::in_window(surface_id, fn() -> Unit {
+        if parse_download_flight_json(raw) is Some(fs) { flight.flight.set(Some(fs)) }
+        if parse_download_dock_json(raw) is Some(ds) { flight.dock.set(Some(ds)) }
+      })
+      return
+    }
+    None => ()
+  }
+  if peek_rails_by_wid.contains(surface_id) {
+    return  // not a rail's payload
+  }
+  match drag_cards_by_wid.get(surface_id) {
+    Some(card_sig) => {
+      match parse_drag_card_json(raw) {
+        Some(cs) => ui::in_window(surface_id, fn() -> Unit { card_sig.set(cs) })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match little_zan_bars_by_wid.get(surface_id) {
+    Some(lz_sig) => {
+      match parse_little_zan_json(raw) {
+        Some(ls) => ui::in_window(surface_id, fn() -> Unit { lz_sig.set(ls) })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match top_toolbars_by_wid.get(surface_id) {
+    Some(tb_sig) => {
+      match parse_top_toolbar_json_preserving(raw, tb_sig.untracked()) {
+        Some(ts) => ui::in_window(surface_id, fn() -> Unit { tb_sig.set(ts) })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match drm_containers_by_wid.get(surface_id) {
+    Some(container) => {
+      ui::in_window(surface_id, fn() -> Unit { drm_container_command(container, raw) })
+      return
+    }
+    None => ()
+  }
+  match split_headers_by_wid.get(surface_id) {
+    Some(sh_sig) => {
+      match parse_split_header_json(raw) {
+        Some(ss) => ui::in_window(surface_id, fn() -> Unit { sh_sig.set(ss) })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match page_menus_by_wid.get(surface_id) {
+    Some(menu_sig) => {
+      // Anything else pushed to a menu's surface empties it: nothing of the menu it showed stays clickable.
+      let ms = parse_page_menu_json(raw).unwrap_or(PageMenuState::empty())
+      ui::in_window(surface_id, fn() -> Unit {
+        menu_sig.set(ms)
+      })
+      return
+    }
+    None => ()
+  }
+  match stores_by_wid.get(surface_id) {
+    Some(store) => {
+      match parse_snapshot_packet(raw) {
+        SnapshotPacket::PopupDelta(menu) =>
+          ui::in_window(surface_id, fn() -> Unit { store.set_popup_surface(Some(menu)) })
+        SnapshotPacket::OverlayDelta(ov) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            store.apply_overlay_only(ov)
+          })
+        SnapshotPacket::MruSwitcherDelta(ov, mru) =>
+          ui::in_window(surface_id, fn() -> Unit { store.apply_overlay_only(ov, mru=mru) })
+        SnapshotPacket::OmniboxDelta(seq, query, matches) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            store.apply_omnibox_only(seq, query, matches)
+          })
+        SnapshotPacket::PaneDragDelta(told) =>
+          ui::in_window(surface_id, fn() -> Unit { store.tell_pane_drag(told) })
+        SnapshotPacket::FullSnapshot(snap) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            store.apply_snapshot(snap)
+          })
+        SnapshotPacket::Invalid => ()
+      }
+    }
+    None => ()
+  }
+}
+
+pub extern "C" fn zan_pion_invoke_reply(
+  surface_id : Int,
+  req_id : Int64,
+  ok : Int,
+  json_cstr : Ptr,
+) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) => {
+      let raw = unsafe { cstr_to_str(json_cstr) }
+      ui::in_window(surface_id, fn() -> Unit {
+        store.handle_invoke_reply(req_id, ok != 0, raw)
+      })
+    }
+    None => ()
+  }
+}
+
+pub extern "C" fn zan_pion_set_insets(
+  surface_id : Int,
+  top_inset : Int,
+  leading_inset : Int,
+) -> Unit {
+  match top_toolbars_by_wid.get(surface_id) {
+    Some(tb_sig) => {
+      let lead = if leading_inset > 0 { leading_inset.to_double() } else { 0.0 }
+      ui::in_window(surface_id, fn() -> Unit {
+        let cur = tb_sig.untracked()
+        tb_sig.set(shell_ui::TopToolbarState::{ ..cur, leading_caption_inset: lead })
+      })
+      return
+    }
+    None => ()
+  }
+  match stores_by_wid.get(surface_id) {
+    Some(store) =>
+      ui::in_window(surface_id, fn() -> Unit {
+        store.apply_insets(top_inset, leading_inset)
+      })
+    None => ()
+  }
+}
+
+pub extern "C" fn zan_pion_set_sidebar_corners(surface_id : Int, top_dip : Int, bottom_dip : Int) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) =>
+      ui::in_window(surface_id, fn() -> Unit {
+        store.flyout_radii.set((top_dip.to_double(), bottom_dip.to_double()))
+      })
+    None => ()
+  }
+}
+
+pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
+  diagnostic_detach(surface_id)
+  forget_surface(surface_id)
+  ui::embed_detach(surface_id)
+}
+
+pub extern "C" fn zan_pion_tick() -> Unit {
+  ui::embed_tick()
+}
+
+pub extern "C" fn zan_pion_set_host_pump(active : Int) -> Unit {
+  ui::embed_set_host_pump(active != 0)
+}
+
+pub extern "C" fn zan_pion_put_site_icon(
+  key_cstr : Ptr,
+  hash_cstr : Ptr,
+  png_ptr : Ptr,
+  png_len : Int,
+) -> Unit {
+  if !embed_started.v {
+    return
+  }
+  let key = unsafe { cstr_to_str(key_cstr) }
+  let hash = unsafe { cstr_to_str(hash_cstr) }
+  let png = if png_len > 0 { unsafe { bytes_from_ptr(png_ptr, png_len) } } else { "".to_bytes() }
+  let sep = "\u{1f}"
+  let mut sep_idx = -1
+  let mut i = 0
+  while i < key.length() {
+    if key.slice(i, i + 1) == sep {
+      sep_idx = i
+      break
+    }
+    i = i + 1
+  }
+  if sep_idx >= 0 {
+    let icon_ns = key.slice(0, sep_idx)
+    let host_key = key.slice(sep_idx + 1, key.length())
+    if host_key == "*" && png_len == 0 {
+      shell_ui::shell_site_icons_clear_scope(icon_ns)
+    } else {
+      shell_ui::shell_site_icon_put_scoped(icon_ns, host_key, hash, png)
+    }
+  } else {
+    shell_ui::shell_site_icon_put(key, hash, png)
+  }
+}

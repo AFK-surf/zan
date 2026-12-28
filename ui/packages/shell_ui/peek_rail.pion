@@ -1,0 +1,332 @@
+///| Peek's floating right action rail (Arc style): Close, Open as Tab and Split View as 34pt dark translucent circles
+///| stacked vertically outside the top-right edge of the headerless Peek card. High-contrast white glyphs on dark
+///| translucent discs (`#1A1A1ED6` light frame / `#28282CE0` dark frame) with a 1pt light hairline rim and soft drop
+///| shadow (`sigma=4.0, dy=1.5`). Esc in a focused field turns Close into a red pill (`#DC3545`) whose white "Confirm"
+///| label slides out. Display only: the host's native buttons laid over these take the pointer, the keyboard and
+///| accessibility and push button states and exact surface insets here.
+
+import "lg"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+pub let PEEK_HOVER : Int = 1
+pub let PEEK_PRESS : Int = 2
+pub let PEEK_FOCUS : Int = 4
+pub let PEEK_OFF : Int = 8
+
+pub let PEEK_RAIL_BUTTON : Double = 34.0
+pub let PEEK_RAIL_PAD : Double = 12.0
+pub let PEEK_RAIL_GAP : Double = 10.0
+///| Room round the rail for its shadow: 2.5 * sigma(4.0) + dy(1.5) + 0.5 = 12.0 <= 12.0.
+pub let PEEK_RAIL_ROOM : Double = 12.0
+pub let PEEK_CONFIRM_RED : Int64 = 0xDC3545FFL
+///| The Confirm pill hovered and pressed: the same red, deeper (white words on it only gain contrast).
+pub let PEEK_CONFIRM_RED_HOVER : Int64 = 0xC82D3CFFL
+pub let PEEK_CONFIRM_RED_PRESS : Int64 = 0xB52634FFL
+///| Arc-style dark translucent floating discs at rest, hovered and pressed, and crisp white glyphs (> 10:1 contrast).
+pub let PEEK_RAIL_LIGHT : Int64 = 0x1A1A1ED6L
+pub let PEEK_RAIL_LIGHT_HOVER : Int64 = 0x121216E8L
+pub let PEEK_RAIL_LIGHT_PRESS : Int64 = 0x0B0B0FF2L
+pub let PEEK_RAIL_LIGHT_INK : Int64 = 0xFFFFFFF5L
+pub let PEEK_RAIL_LIGHT_EDGE : Int64 = 0xFFFFFF1AL
+pub let PEEK_RAIL_DARK : Int64 = 0x28282CE0L
+pub let PEEK_RAIL_DARK_HOVER : Int64 = 0x36363CEBL
+pub let PEEK_RAIL_DARK_PRESS : Int64 = 0x44444BF2L
+pub let PEEK_RAIL_DARK_INK : Int64 = 0xF5F5F7FFL
+pub let PEEK_RAIL_DARK_EDGE : Int64 = 0xFFFFFF24L
+
+#derive(Eq)
+pub struct PeekRailState {
+  /// PEEK_* flags of Close, Open as Tab and Split View.
+  pub close : Int
+  pub expand : Int
+  pub split : Int
+  pub confirming : Bool
+  pub dark : Bool
+  pub accent : Int64
+  pub label : String
+  /// The Close pill's gap after its glyph and width of words, as the host lays them out.
+  pub pill_gap : Double
+  pub pill_label : Double
+  /// The width the host measured the words at in its own font (at most 64pt): the words are drawn no wider, so the
+  /// last letter shows whole in the pill however the two fonts' widths differ.
+  pub pill_words : Double
+  /// Floating circular button diameter (defaults to 34pt).
+  pub button_size : Double
+  /// Where the first button's corner is in the rail surface, how far apart the buttons are, and how many are shown.
+  pub inset_left : Double
+  pub inset_top : Double
+  pub spacing : Double
+  pub shown : Int
+}
+
+pub fn PeekRailState::empty() -> PeekRailState {
+  PeekRailState::{
+    close: 0,
+    expand: 0,
+    split: 0,
+    confirming: false,
+    dark: false,
+    accent: 0x0A84FFFFL,
+    label: "Confirm",
+    pill_gap: 0.0,
+    pill_label: 0.0,
+    pill_words: 0.0,
+    button_size: PEEK_RAIL_BUTTON,
+    inset_left: PEEK_RAIL_ROOM,
+    inset_top: PEEK_RAIL_ROOM,
+    spacing: PEEK_RAIL_GAP,
+    shown: 3,
+  }
+}
+
+///| Resolved rail button diameter (`button_size` when positive, else 34pt).
+pub fn peek_rail_button_size(s : PeekRailState) -> Double {
+  if s.button_size > 0.0 {
+    s.button_size
+  } else {
+    PEEK_RAIL_BUTTON
+  }
+}
+
+fn peek_flag(flags : Int, bit : Int) -> Bool {
+  (flags & bit) != 0
+}
+
+///| The fill of a button with `flags`: neutral, a shade deeper hovered and deeper still pressed (a disabled one
+///| neither), red while it is the Confirm pill.
+pub fn peek_rail_fill(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
+  let live = !peek_flag(flags, PEEK_OFF)
+  let press = live && peek_flag(flags, PEEK_PRESS)
+  let hover = live && peek_flag(flags, PEEK_HOVER)
+  if confirm {
+    if press { PEEK_CONFIRM_RED_PRESS } else if hover { PEEK_CONFIRM_RED_HOVER } else { PEEK_CONFIRM_RED }
+  } else if s.dark {
+    if press { PEEK_RAIL_DARK_PRESS } else if hover { PEEK_RAIL_DARK_HOVER } else { PEEK_RAIL_DARK }
+  } else {
+    if press { PEEK_RAIL_LIGHT_PRESS } else if hover { PEEK_RAIL_LIGHT_HOVER } else { PEEK_RAIL_LIGHT }
+  }
+}
+
+///| The hairline round a disc (none on the red pill), or the host's keyboard focus ring in the accent in its place.
+pub fn peek_rail_edge(s : PeekRailState, flags : Int, confirm : Bool) -> (Double, Int64) {
+  if peek_flag(flags, PEEK_FOCUS) {
+    peek_rail_ring(s, flags)
+  } else if confirm {
+    (0.0, 0L)
+  } else if s.dark {
+    (1.0, PEEK_RAIL_DARK_EDGE)
+  } else {
+    (1.0, PEEK_RAIL_LIGHT_EDGE)
+  }
+}
+
+///| The shadow under the discs (sigma, drop, colour): clears `kRailRoom = 12` (`2.5 * 4.0 + 1.5 + 0.5 = 12.0`).
+pub fn peek_rail_shadow(s : PeekRailState) -> (Double, Double, Int64) {
+  if s.dark { (4.0, 1.5, 0x00000059L) } else { (4.0, 1.5, 0x0000003DL) }
+}
+
+///| The scale a button with `flags` is drawn at.
+pub fn peek_rail_scale(flags : Int) -> Double {
+  if peek_flag(flags, PEEK_OFF) {
+    1.0
+  } else if peek_flag(flags, PEEK_PRESS) {
+    0.98
+  } else if peek_flag(flags, PEEK_HOVER) {
+    1.02
+  } else {
+    1.0
+  }
+}
+
+///| The ring a button with `flags` shows (the host's keyboard focus).
+pub fn peek_rail_ring(s : PeekRailState, flags : Int) -> (Double, Int64) {
+  if peek_flag(flags, PEEK_FOCUS) { (2.0, s.accent | 0xFFL) } else { (0.0, 0L) }
+}
+
+///| The size the words are drawn at: 12pt, or less by as much as the host measured them narrower (by at most a tenth;
+///| past that they are cut at the pill's edge as Zen cuts them).
+pub fn peek_rail_word_size(s : PeekRailState, measured : Double) -> Double {
+  if s.pill_words <= 0.0 || measured <= s.pill_words {
+    12.0
+  } else {
+    let k = s.pill_words / measured
+    12.0 * (if k < 0.9 { 0.9 } else { k })
+  }
+}
+
+///| The ink of a glyph (and of the Confirm words): neutral on the discs, white on the red pill, at 40% disabled.
+pub fn peek_rail_ink(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
+  let ink = if confirm { 0xFFFFFFFFL } else if s.dark { PEEK_RAIL_DARK_INK } else { PEEK_RAIL_LIGHT_INK }
+  if peek_flag(flags, PEEK_OFF) { lg::alpha(ink, 0.4) } else { ink }
+}
+
+fn peek_line(pts : Array[Double], scale : Double) -> (Array[Double], Bool) {
+  let out : Array[Double] = []
+  for p in pts {
+    out.push(p * scale)
+  }
+  (out, false)
+}
+
+fn peek_closed(pts : Array[Double], scale : Double) -> (Array[Double], Bool) {
+  let out : Array[Double] = []
+  for p in pts {
+    out.push(p * scale)
+  }
+  (out, true)
+}
+
+///| Glyphs on a 24-unit grid: diagonal expand arrows (Open as Tab) and Arc's clean rounded two-pane split rectangle
+///| (Split View); standard navigation and close icons delegate to the active icon pack (Central Icons or invar fallback).
+pub fn peek_rail_glyph(name : String, size : Double, ink : Int64) -> Array[paint::Shape] {
+  let k = size / 24.0
+  let w = if 1.75 * k > 1.0 { 1.75 * k } else { 1.0 }
+  match name {
+    "expand" => [
+      paint::shape_of([
+        peek_line([4.5, 19.5, 19.5, 4.5], k),
+        peek_line([13.5, 4.5, 19.5, 4.5, 19.5, 10.5], k),
+        peek_line([4.5, 13.5, 4.5, 19.5, 10.5, 19.5], k),
+      ], stroke=ink, width=w),
+    ]
+    "split" => [
+      paint::shape_of([
+        // Rounded two-pane rectangle centered at (12, 12): [3.5, 20.5] x [4.75, 19.25], r=2.5.
+        peek_closed([
+          6.0, 4.75, 18.0, 4.75, 19.25, 5.085, 20.165, 6.0, 20.5, 7.25,
+          20.5, 16.75, 20.165, 18.0, 19.25, 18.915, 18.0, 19.25,
+          6.0, 19.25, 4.75, 18.915, 3.835, 18.0, 3.5, 16.75,
+          3.5, 7.25, 3.835, 6.0, 4.75, 5.085,
+        ], k),
+        peek_line([12.0, 4.75, 12.0, 19.25], k),
+      ], stroke=ink, width=w),
+    ]
+    _ => shell_icon_shapes(name, size, ink)
+  }
+}
+
+fn build_peek_rail_button(
+  column : view::View,
+  state : signals::Signal[PeekRailState],
+  index : Int,
+  glyph : String,
+) -> Unit {
+  let flags = fn() -> Int {
+    let s = state.get()
+    if index == 0 { s.close } else if index == 1 { s.expand } else { s.split }
+  }
+  let confirm = fn() -> Bool { index == 0 && state.get().confirming }
+  let size_way = motion::NodeWay::new(1.0)
+  let fill_way = motion::NodeWay::new(1.0)
+  let fill_from = signals::ref_new(0L)
+  let fill_to = signals::ref_new(0L)
+  let fill_set = signals::ref_new(false)
+  let _ = column.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::By(fn() { Some(peek_rail_button_size(state.get())) }))
+    .min_width(view::Live::By(fn() { Some(peek_rail_button_size(state.get())) }))
+    .padding(view::Live::By(fn() {
+      let pad = ui::dmax(0.0, (peek_rail_button_size(state.get()) - 16.0) / 2.0)
+      (pad, 0.0, pad, 0.0)
+    }))
+    .gap(view::Live::By(fn() { if index == 0 { state.get().pill_gap } else { 0.0 } }))
+    .radius(view::Live::By(fn() { peek_rail_button_size(state.get()) / 2.0 }))
+    .rigid()
+    .points(view::Live::Is(false))
+    .laid_nowhere(view::Live::By(fn() { index >= state.get().shown }))
+    .ground(view::Live::By(fn() { shell_mix_rgba(fill_from.v, fill_to.v, fill_way.shown(b)) }))
+    .edge(view::Live::By(fn() { peek_rail_edge(state.get(), flags(), confirm()) }))
+    .shadow(view::Live::By(fn() { peek_rail_shadow(state.get()) }))
+    .shadow_outside(view::Live::Is(true))
+    // From what shows now to the new fill, over 120ms of CSS `ease` (none under reduced motion: Way::go's).
+    b.reacts(fn() { peek_rail_fill(state.get(), flags(), confirm()) }, fn(to : Int64) -> Unit {
+      // (the first fill is shown at once)
+      fill_from.v = if fill_set.v { shell_mix_rgba(fill_from.v, fill_to.v, fill_way.shown(b)) } else { to }
+      fill_to.v = to
+      fill_set.v = true
+      fill_way.put(0.0)
+      fill_way.go(b, 1.0, shell_spec(100.0, ease=shell_ease()))
+    }, at_start=true)
+    b.reacts(fn() { peek_rail_scale(flags()) }, fn(to : Double) -> Unit {
+      size_way.go(b, to, shell_spec(90.0, ease=shell_ease_out()))
+    }, at_start=true)
+    let _ = b.scale(view::Live::By(fn() {
+      if ui::reduced_motion() { 1.0 } else { size_way.shown(b) }
+    }))
+    let _ = b.box(fn(g : view::View) -> Unit {
+      let _ = g
+      .width(view::Live::Is(Some(16.0)))
+      .height(view::Live::Is(Some(16.0)))
+      .shrink(view::Live::Is(0.0))
+      .points(view::Live::Is(false))
+      .shapes(view::Live::Is(peek_rail_glyph(glyph, 16.0, 0x01010100L)))
+      .tint(view::Live::By(fn() { peek_rail_ink(state.get(), flags(), confirm()) }))
+    })
+    if index == 0 {
+      let _ = b.box(fn(lw : view::View) -> Unit {
+        let _ = lw
+        .shrink(view::Live::Is(0.0))
+        .laid_nowhere(view::Live::By(fn() {
+          let s = state.get()
+          !(s.pill_gap > 0.0 || s.pill_label > 0.0)
+        }))
+        .width(view::Live::By(fn() { Some(state.get().pill_label) }))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        let _ = lw.box(fn(tw : view::View) -> Unit {
+          // Its words at their full width, cut (not ellipsized) by the pill as it slides.
+          let _ = tw
+          .rigid()
+          .width(view::Live::By(fn() {
+            let s = state.get()
+            let measured = ui::measure_text_width(s.label, 12.0, weight=500)
+            Some(ui::measure_text_width(s.label, peek_rail_word_size(s, measured), weight=500))
+          }))
+          .points(view::Live::Is(false))
+          let _ = <ui::Text
+            in={tw}
+            size={12.0}
+            weight={500}
+            lines={1}
+            color_by=>{peek_rail_ink(state.get(), flags(), confirm())}
+            text_by=>{state.get().label}
+          />
+          .allow_ellipsis(view::Live::Is(false))
+          .words_look(view::Live::By(fn() {
+            let s = state.get()
+            let size = peek_rail_word_size(s, ui::measure_text_width(s.label, 12.0, weight=500))
+            view::WordsLook::of(size, weight=500, wrap=true, max_lines=1)
+          }))
+        })
+      })
+    }
+  })
+}
+
+///| Mounts Peek's native GPU floating action rail for `kind = "peek_rail"`.
+pub fn build_peek_rail(root : view::View, state : signals::Signal[PeekRailState]) -> Unit {
+  let _ = root
+  .fill()
+  .ground(view::Live::Is(0L))
+  .points(view::Live::Is(false))
+  let _ = root.box(fn(col : view::View) -> Unit {
+    let _ = col
+    .fill()
+    .padding(view::Live::By(fn() {
+      let s = state.get()
+      (s.inset_left, s.inset_top, 0.0, 0.0)
+    }))
+    .gap(view::Live::By(fn() { state.get().spacing }))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .points(view::Live::Is(false))
+    build_peek_rail_button(col, state, 0, "close")
+    build_peek_rail_button(col, state, 1, "expand")
+    build_peek_rail_button(col, state, 2, "split")
+  })
+}

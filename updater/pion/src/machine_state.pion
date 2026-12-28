@@ -1,0 +1,152 @@
+///| PF64 state shared by the offer, elevated transaction and post-Setup check.
+import "fs"
+import "json"
+import "strs"
+
+struct MachineState {
+  layout : String
+  app_dir : String
+  owned : Array[String]
+  committed : String
+  tree : String
+  staging : Bool
+  staged : String
+  sha : String
+  intact : Bool
+}
+
+enum MachinePlan {
+  Conflict
+  Missing
+  Receipt
+  Replay
+  Candidate
+  Resume
+}
+
+struct MachineMarker {
+  layout : String
+  version : String
+  sha : String
+  app : String
+  owned : Array[String]
+}
+
+fn machine_marker(raw : String) -> MachineMarker {
+  let mut layout = ""
+  let mut version = ""
+  let mut sha = ""
+  let mut app = ""
+  let owned : Array[String] = []
+  for line in strip_utf8_bom(raw).split("\n") {
+    let field = trim_go_space(line)
+    if is_machine_layout_line(field) { layout = field }
+    if field.starts_with("zan=") { version = field.slice(4, field.length()) }
+    if field.starts_with("sha256=") { sha = strs::to_lower(field.slice(7, field.length())) }
+    if field.starts_with("app=") { app = field.slice(4, field.length()) }
+    if field.starts_with("owned=") {
+      for name in field.slice(6, field.length()).split(",") {
+        if (name == MACHINE_APP_DIR_NAME || machine_version_dir(name)) && !owned.contains(name) { owned.push(name) }
+      }
+    }
+  }
+  if layout == "" { return MachineMarker::{ layout, version: "", sha: "", app: "", owned: [] } }
+  if layout == MACHINE_LAYOUT_MARKER_LINE {
+    let list : Array[String] = [MACHINE_APP_DIR_NAME]
+    for name in owned {
+      if machine_version_dir(name) && !list.contains(name) { list.push(name) }
+    }
+    return MachineMarker::{ layout, version, sha, app: MACHINE_APP_DIR_NAME, owned: list }
+  }
+  if !machine_version_dir(app) || app != "app-" + version { app = "" }
+  if app != "" && !owned.contains(app) { owned.push(app) }
+  MachineMarker::{ layout, version, sha, app, owned }
+}
+
+fn machine_read_marker(w : World, root : String, name : String) -> MachineMarker {
+  let path = path_join(root, name)
+  machine_marker(if win_regular(w, path) { read_text(w, path).unwrap_or("") } else { "" })
+}
+
+fn machine_state(w : World, root : String) -> MachineState {
+  let installed = machine_read_marker(w, root, ".zan-installed")
+  let pending = machine_read_marker(w, root, ".zan-staging")
+  let staging = fs::lstat(w, path_join(root, ".zan-staging")).is_ok()
+  let v2 = installed.layout == MACHINE_LAYOUT_V2_MARKER_LINE || pending.layout == MACHINE_LAYOUT_V2_MARKER_LINE
+  let pointer = if v2 { machine_pointer(w, root) } else { "" }
+  let app_dir = if pointer != "" { pointer } else if installed.app != "" &&
+  setup_root_exists(w, path_join(root, installed.app)) is Ok(true) { installed.app } else { MACHINE_APP_DIR_NAME }
+  let dir = path_join(root, app_dir)
+  let file = path_join(dir, "zan-version.json")
+  let tree = if setup_root_exists(w, dir) is Ok(true) && win_regular(w, file) && read_bundle_version(w, file) is Ok(bundle) {
+    bundle.version
+  } else { "" }
+  let mut intact = !v2 || (pointer == app_dir && pointer == "app-" + tree &&
+    (staging || installed.app == pointer))
+  for name in [app_dir + "/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    if !win_regular(w, path_join(root, name)) { intact = false }
+  }
+  MachineState::{ layout: if v2 { MACHINE_LAYOUT_V2_MARKER_LINE } else { installed.layout }, app_dir, owned: installed.owned, committed: installed.version,
+    tree, staging, staged: pending.version, sha: pending.sha, intact }
+}
+
+fn machine_same(a : String, b : String) -> Bool {
+  a == b || compare_semver(a, b) is Ok(0)
+}
+
+fn machine_complete(state : MachineState, version : String) -> Bool {
+  version != "" && state.intact && !state.staging &&
+  machine_same(state.tree, version) && machine_same(state.committed, version)
+}
+
+fn machine_plan(state : MachineState, version : String, sha : String, high : String) -> MachinePlan {
+  for previous in [state.committed, state.tree, if state.staging { state.staged } else { "" }] {
+    if previous != "" && compare_semver(version, previous).unwrap_or(-1) < 0 { return MachinePlan::Conflict }
+  }
+  let claimed = state.staging && machine_same(state.staged, version)
+  if claimed && state.sha != "" && state.sha != sha { return MachinePlan::Conflict }
+  let tree = machine_same(state.tree, version)
+  let committed = machine_same(state.committed, version)
+  if tree && !committed && !claimed { return MachinePlan::Conflict }
+  let above = high == "" || compare_semver(version, high) is Ok(1)
+  if state.tree == "" || !state.intact {
+    return if above { MachinePlan::Missing } else { MachinePlan::Conflict }
+  }
+  if machine_complete(state, version) {
+    return if above { MachinePlan::Receipt } else { MachinePlan::Replay }
+  }
+  if !tree && !committed { return MachinePlan::Candidate }
+  if claimed { MachinePlan::Resume } else { MachinePlan::Conflict }
+}
+
+fn empty_machine_watermark() -> Watermark {
+  Watermark::{ high_water_version: "", high_water_published_at: "", revoked_key_ids: [] }
+}
+
+fn parse_machine_watermark(raw : String) -> Result[Watermark, String] {
+  let fields = parse_json_obj(raw)?
+  let seen : Map[String, Bool] = Map()
+  for field in fields {
+    if !["highWaterVersion", "highWaterPublishedAt", "revokedKeyIds"].contains(field.key) || seen.contains(field.key) {
+      return Err("invalid machine watermark field")
+    }
+    seen[field.key] = true
+  }
+  let version = obj_str(fields, "highWaterVersion")?
+  let published = obj_str(fields, "highWaterPublishedAt")?
+  let revoked = obj_str_arr(fields, "revokedKeyIds")?
+  if version != "" {
+    let _ = parse_semver(version)?
+    let _ = parse_rfc3339(published)?
+  } else if published != "" || revoked.is_empty() { return Err("invalid machine watermark") }
+  for id in revoked { if trim_go_space(id) == "" { return Err("empty revoked key id") } }
+  Ok(Watermark::{ high_water_version: version, high_water_published_at: published, revoked_key_ids: revoked })
+}
+
+fn machine_watermark_json(mark : Watermark) -> String {
+  let fields : Array[json::JsonField] = []
+  jf_s_opt(fields, "highWaterVersion", mark.high_water_version)
+  jf_s_opt(fields, "highWaterPublishedAt", mark.high_water_published_at)
+  jf_arr_opt(fields, "revokedKeyIds", mark.revoked_key_ids)
+  json::stringify(json::JsonValue::JObj(fields))
+}

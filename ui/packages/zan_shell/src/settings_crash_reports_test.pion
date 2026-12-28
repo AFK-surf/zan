@@ -1,0 +1,171 @@
+// Settings → General → Crash Reports (`crashReportingEnabled` / `setPref` `zan.crash_reporting_enabled`).
+// A host without crash reporting (the pinned prebuilt one) sends no field: no group, no switch, no search hit.
+
+import "lg"
+import "ui"
+import "view"
+
+fn crash_wire(dark : Bool, field : String) -> String {
+  "{\"windowId\":\"w-crash\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false\{field},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+fn crash_mount(dark : Bool, field : String, calls : Array[String]) -> (ui::Tester, SidebarStore) {
+  let store = SidebarStore::new(19611, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(crash_wire(dark, field)))
+  t.run_for(300.0)
+  t.draw()
+  (t, store)
+}
+
+fn crash_filter(t : ui::Tester, q : String) -> Unit {
+  t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
+  t.run_for(250.0)
+  t.draw()
+}
+
+test "crash reports: snapshot decodes crashReportingEnabled as absent, on or off" {
+  debug_assert(parse_snapshot_json(crash_wire(false, "")).crash_reporting_enabled is None, "older host: None")
+  debug_assert(parse_snapshot_json(crash_wire(false, ",\"crashReportingEnabled\":true")).crash_reporting_enabled == Some(true), "on")
+  debug_assert(parse_snapshot_json(crash_wire(false, ",\"crashReportingEnabled\":false")).crash_reporting_enabled == Some(false), "off")
+  debug_assert(SidebarSnapshot::empty().crash_reporting_enabled is None, "empty snapshot: None")
+}
+
+test "crash reports: anything but a JSON true or false reads as absent, and the fields after it still decode" {
+  for v in ["null", "\"false\"", "\"true\"", "0", "1", "{}", "[]", "{\"on\":true}", "[true]"] {
+    let snap = parse_snapshot_json(crash_wire(false, ",\"crashReportingEnabled\":" + v))
+    debug_assert(snap.crash_reporting_enabled is None, "`\{v}`: None, not a switch")
+    debug_assert(snap.active_profile_id == "Default" && snap.profiles.length() == 1 && snap.tabs.length() == 1, "`\{v}`: the rest decodes")
+  }
+}
+
+test "crash reports: a host sending a mistyped value shows no switch" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = crash_mount(false, ",\"crashReportingEnabled\":null", calls)
+    debug_assert(store.crash_reporting_enabled.untracked() is None, "null: None")
+    crash_filter(t, "crash")
+    debug_assert(t.find("Crash Reports") is None && t.find("Send Crash Reports") is None, "null: no group")
+    t.dispose()
+  })
+}
+
+test "crash reports: an older host without the field shows no group, no switch and no search hit" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let (t, store) = crash_mount(dark, "", calls)
+      debug_assert(t.query(view::Role::Radio, label="Light") is Some(_), "\{tone}: General is open")
+      debug_assert(t.find("Crash Reports") is None && t.find("Send Crash Reports") is None, "\{tone}: no Crash Reports group")
+      for q in ["crash", "Crash Reports", "send crash"] {
+        debug_assert(!ov_general_has_match(store, q), "\{tone}: `\{q}` matches nothing in General")
+        crash_filter(t, q)
+        debug_assert(t.query(view::Role::Switch, label="Send Crash Reports: On") is None, "\{tone}: `\{q}` shows no switch")
+        debug_assert(t.query(view::Role::Switch, label="Send Crash Reports: Off") is None, "\{tone}: `\{q}` shows no Off switch")
+        debug_assert(t.find("Crash Reports") is None, "\{tone}: `\{q}` shows no empty caption")
+        debug_assert(t.find("No matching settings in this section") is Some(_), "\{tone}: `\{q}` says nothing matched")
+      }
+      // (privacy still finds Chromium's own pages, alone)
+      crash_filter(t, "privacy")
+      debug_assert(t.find("Browsing Data & Privacy") is Some(_) && t.find("Crash Reports") is None, "\{tone}: privacy without crash reports")
+      for c in calls {
+        debug_assert(!c.starts_with("setPref"), "\{tone}: nothing sent, got \{c}")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "crash reports: on by default, turned off and on with setPref, Light+Dark contrast clean" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let (t, store) = crash_mount(dark, ",\"crashReportingEnabled\":true", calls)
+      debug_assert(t.query(view::Role::Switch, label="Send Crash Reports: On") is Some(_), "\{tone}: unfiltered General has the switch, On")
+      crash_filter(t, "crash")
+      debug_assert(t.find("Crash Reports") is Some(_), "\{tone}: group caption shown")
+      debug_assert(t.find("Appearance") is None, "\{tone}: crash filters other groups out")
+      let cf_on = t.contrast_faults()
+      debug_assert(cf_on.length() == 0, "\{tone} crash reports on contrast faults: \{cf_on.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-crash-reports-on-" + tone)
+
+      calls.clear()
+      t.click(view::Role::Switch, label="Send Crash Reports: On")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("setPref:{\"key\":\"zan.crash_reporting_enabled\",\"value\":false}"),
+        "\{tone}: turning off sends setPref false, got: \{calls.join(", ")}",
+      )
+      // A second click before the host answers asks for the same thing again, never the opposite.
+      let sw = t.query(view::Role::Switch, label="Send Crash Reports: On")
+      debug_assert(sw is Some(_), "\{tone}: the switch follows the host, still On until it answers")
+      t.click(view::Role::Switch, label="Send Crash Reports: On")
+      t.run_for(100.0)
+      for c in calls {
+        debug_assert(c == "setPref:{\"key\":\"zan.crash_reporting_enabled\",\"value\":false}", "\{tone}: double click sends false only, got \{c}")
+      }
+      debug_assert(calls.length() == 2, "\{tone}: one setPref a click, got: \{calls.join(", ")}")
+
+      // The host's next snapshot says off: the switch follows, and turning it on sends true.
+      store.apply_snapshot(parse_snapshot_json(crash_wire(dark, ",\"crashReportingEnabled\":false")))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Switch, label="Send Crash Reports: Off") is Some(_), "\{tone}: reflects snapshot Off")
+      let cf_off = t.contrast_faults()
+      debug_assert(cf_off.length() == 0, "\{tone} crash reports off contrast faults: \{cf_off.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-crash-reports-off-" + tone)
+
+      calls.clear()
+      t.click(view::Role::Switch, label="Send Crash Reports: Off")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("setPref:{\"key\":\"zan.crash_reporting_enabled\",\"value\":true}"),
+        "\{tone}: turning on sends setPref true, got: \{calls.join(", ")}",
+      )
+
+      // A host that stops saying it (an older one after a downgrade) takes the group away again.
+      store.apply_snapshot(parse_snapshot_json(crash_wire(dark, "")))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.find("Crash Reports") is None && t.find("Send Crash Reports") is None, "\{tone}: field gone, group gone")
+      t.dispose()
+    }
+  })
+}
+
+test "crash reports: off on a new host shows Off and turning it on sends true" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, _) = crash_mount(false, ",\"crashReportingEnabled\":false", calls)
+    crash_filter(t, "crash")
+    debug_assert(t.query(view::Role::Switch, label="Send Crash Reports: Off") is Some(_), "Off from the snapshot")
+    calls.clear()
+    t.click(view::Role::Switch, label="Send Crash Reports: Off")
+    t.run_for(100.0)
+    debug_assert(calls.contains("setPref:{\"key\":\"zan.crash_reporting_enabled\",\"value\":true}"), "setPref true, got: \{calls.join(", ")}")
+    t.dispose()
+  })
+}
+
+test "crash reports: search finds the switch by what people call it, and real-browser filters never do" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = crash_mount(false, ",\"crashReportingEnabled\":true", calls)
+    for q in ["crash", "CRASH REPORTS", "send crash", "crashes", "crash reporting", "diagnostics", "privacy", "bug", "unexpectedly", "general"] {
+      debug_assert(ov_general_has_match(store, q), "`\{q}` matches General")
+      crash_filter(t, q)
+      debug_assert(t.query(view::Role::Switch, label="Send Crash Reports: On") is Some(_), "`\{q}` finds Send Crash Reports")
+    }
+    crash_filter(t, "privacy")
+    debug_assert(t.find("Browsing Data & Privacy") is Some(_), "privacy keeps Chromium's pages beside it")
+    // (the real-browser fixtures filter by these words; the switch must not join their reviewed control sets)
+    for q in ["theme", "Chromium", "Folders", "Spaces", "Profiles", "Little Zan"] {
+      crash_filter(t, q)
+      debug_assert(t.query(view::Role::Switch, label="Send Crash Reports: On") is None, "`\{q}` leaves Send Crash Reports out")
+    }
+    t.dispose()
+  })
+}

@@ -1,0 +1,220 @@
+// Pure keyword matching, URL normalization, and Zen/VS Code-style fuzzy scoring
+// helpers for the unified Cmd+T / Cmd+L omnibox palette.
+
+pub let OMNI_FUZZY_MIN_SCORE : Int = 92
+pub let OMNI_FUZZY_PREFIXED_MIN_SCORE : Int = 30
+
+/// Strips leading `https://` or `http://` (case-insensitive) and leading `www.`
+/// so typing `h`, `ht`, `http`, `https`, or `www` does not match every open tab.
+pub fn omni_strip_url_prefix(url : String) -> String {
+  let lo = ov_ascii_lower(url)
+  let mut start = 0
+  if lo.starts_with("https://") {
+    start = 8
+  } else if lo.starts_with("http://") {
+    start = 7
+  }
+  if start > 0 {
+    let rest_lo = lo.slice(start, lo.length())
+    if rest_lo.starts_with("www.") {
+      start = start + 4
+    }
+    url.slice(start, url.length())
+  } else {
+    url
+  }
+}
+
+/// Splits a query on Unicode whitespace (`strs::fields`) and returns case-folded non-empty tokens.
+pub fn omni_split_tokens(query : String) -> Array[String] {
+  strs::fields(ov_fold_case(query))
+}
+
+fn omni_is_word_sep_byte(c : Int) -> Bool {
+  c == 0x20 || c == 0x2D || c == 0x5F || c == 0x2F || c == 0x2E || c == 0x3A
+}
+
+fn omni_is_fuzzy_word_sep(cp : Char) -> Bool {
+  cp == ' ' || cp == '-' || cp == '_'
+}
+
+/// Returns true if `needle` appears in `haystack` starting at index 0 or right after
+/// a word separator (`' '`, `'-'`, `'_'`, `'/'`, `'.'`, `':'`). Both strings are already folded.
+fn omni_has_word_start_folded(haystack : String, needle : String) -> Bool {
+  let m = needle.length()
+  let n = haystack.length()
+  if m == 0 || m > n {
+    return false
+  }
+  let limit = n - m
+  let mut i = 0
+  while i <= limit {
+    if i == 0 || omni_is_word_sep_byte(haystack.code_unit_at(i - 1).to_int() & 0xFF) {
+      let mut j = 0
+      while j < m && haystack.code_unit_at(i + j) == needle.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == m {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn omni_host_part_folded(stripped_folded : String) -> String {
+  let n = stripped_folded.length()
+  let mut i = 0
+  while i < n {
+    let c = stripped_folded.code_unit_at(i).to_int() & 0xFF
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      return stripped_folded.slice(0, i)
+    }
+    i = i + 1
+  }
+  stripped_folded
+}
+
+fn omni_normalize_url_token(tok : String) -> String {
+  let mut s = tok
+  if s.starts_with("https://") && s.length() > 8 {
+    s = s.slice(8, s.length())
+  } else if s.starts_with("http://") && s.length() > 7 {
+    s = s.slice(7, s.length())
+  }
+  if s.starts_with("www.") && s.length() > 4 {
+    s = s.slice(4, s.length())
+  }
+  s
+}
+
+/// Scores an open tab against space-separated case-folded `query_tokens` (AND semantics,
+/// any order) over `title` and scheme/www-stripped `url`. Returns `0` when not all tokens match.
+pub fn omni_score_open_tab(
+  title : String,
+  url : String,
+  query_tokens : Array[String],
+  same_space : Bool,
+) -> Int {
+  if query_tokens.length() == 0 {
+    return 0
+  }
+  let title_f = ov_fold_case(title)
+  let url_f = ov_fold_case(omni_strip_url_prefix(url))
+  let host_f = omni_host_part_folded(url_f)
+  let mut score = 100
+  let mut all_in_title = true
+  let mut tok_bytes = 0
+  for tok in query_tokens {
+    let url_tok = omni_normalize_url_token(tok)
+    let in_title = title_f.contains(tok)
+    let in_url = url_f.contains(url_tok)
+    if !in_title && !in_url {
+      return 0
+    }
+    tok_bytes = tok_bytes + tok.length()
+    if !in_title {
+      all_in_title = false
+    }
+    if in_title {
+      if omni_has_word_start_folded(title_f, tok) {
+        score = score + 500
+      } else {
+        score = score + 250
+      }
+    }
+    if in_url {
+      let in_host = host_f.contains(url_tok)
+      if in_host {
+        if omni_has_word_start_folded(host_f, url_tok) {
+          score = score + 450
+        } else {
+          score = score + 200
+        }
+      } else if omni_has_word_start_folded(url_f, url_tok) {
+        score = score + 150
+      } else {
+        score = score + 80
+      }
+    }
+  }
+  let full_q = query_tokens.join(" ")
+  if title_f == full_q || host_f == full_q {
+    score = score + 10000
+  } else if title_f.starts_with(full_q) || host_f.starts_with(full_q) {
+    score = score + 4000
+  }
+  let denom = if all_in_title && title_f.length() > 0 {
+    title_f.length()
+  } else if url_f.length() > 0 {
+    url_f.length()
+  } else {
+    1
+  }
+  let cov = (tok_bytes * 200) / denom
+  score = score + (if cov > 200 { 200 } else { cov })
+  if same_space {
+    score = score + 30
+  }
+  score
+}
+
+/// Zen `ZenUBActionsProvider` / VS Code-style fuzzy score over Unicode case-folded strings.
+/// - Exact equality: `1_000_000`
+/// - Prefix match: `100_000 + query_char_len`
+/// - Ordered subsequence: `+10` per char, `+15` at word start, `+20 * k` for k-th consecutive
+///   match, `-min(gap - 1, 10)` for gaps between matches. Returns `0` if not all chars match in order.
+pub fn omni_fuzzy_score(target : String, query : String) -> Int {
+  let t_f = ov_fold_case(strs::trim_space(target))
+  let q_f = ov_fold_case(strs::trim_space(query))
+  if q_f == "" || t_f == "" {
+    return 0
+  }
+  if t_f == q_f {
+    return 1000000
+  }
+  let q_cps = strs::scalars(q_f)
+  let q_len = q_cps.length()
+  if t_f.starts_with(q_f) {
+    return 100000 + q_len
+  }
+  let t_cps = strs::scalars(t_f)
+  let t_len = t_cps.length()
+  if q_len > t_len {
+    return 0
+  }
+  let mut score = 0
+  let mut ti = 0
+  let mut last_match = -1
+  let mut consec = 0
+  let mut qi = 0
+  while qi < q_len {
+    let qc = q_cps[qi]
+    while ti < t_len && t_cps[ti] != qc {
+      ti = ti + 1
+    }
+    if ti >= t_len {
+      return 0
+    }
+    score = score + 10
+    if ti == 0 || omni_is_fuzzy_word_sep(t_cps[ti - 1]) {
+      score = score + 15
+    }
+    if last_match == ti - 1 {
+      consec = consec + 1
+      score = score + 20 * consec
+    } else {
+      consec = 0
+      if last_match >= 0 {
+        let gap = ti - last_match - 1
+        let pen = if gap > 10 { 10 } else { gap }
+        score = score - pen
+      }
+    }
+    last_match = ti
+    ti = ti + 1
+    qi = qi + 1
+  }
+  score
+}

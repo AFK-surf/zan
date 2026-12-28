@@ -1,0 +1,935 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Changelog — Zan Browser</title>
+  <meta name="description" content="Release notes and changelog for Zan Browser on macOS and Windows.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fdf8ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c0a1f" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="preload" href="/assets/fonts/anton-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/poster.css">
+  <link rel="stylesheet" href="/browser.css">
+</head>
+<body>
+  <header class="top page-top">
+    <a class="brand" href="/"><img src="/assets/zan-logo-96.webp" width="28" height="28" alt=""><span>Zan</span></a>
+    <nav class="top-nav" aria-label="Site">
+      <a href="/#download">Download</a>
+      <a href="/about">About</a>
+      <a href="https://github.com/AFK-surf/zan">GitHub</a>
+    </nav>
+  </header>
+  <header class="cl-head">
+    <h1 class="cl-title">Changelog</h1>
+    <p class="cl-lead">Every release of Zan — a Chromium browser with a GPU-rendered interface.</p>
+  </header>
+
+  <main class="cl-list">
+    <article class="cl-entry" id="v0.6.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.5</span>
+        <time class="cl-date" datetime="2026-12-28">December 28, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Custom keyboard shortcuts, Auto-Archive Tabs, drag downloads out of Zan, and Peek &amp; Split View polish</h2>
+      <ul class="cl-items">
+        <li><strong>Custom keyboard shortcuts</strong>: Custom keyboard shortcuts configured in Settings now persist and take effect across both macOS and Windows.</li>
+        <li><strong>Auto-archive inactive tabs</strong>: Adds an opt-in <strong>Auto-Archive Tabs</strong> selector in <strong>Settings → General</strong> (off by default, with <code>12h</code>, <code>24h</code>, <code>7d</code>, and <code>30d</code> options) to automatically archive inactive unpinned tabs while skipping active and pinned tabs, tabs playing media, and pages that ask for confirmation before closing.</li>
+        <li><strong>Drag completed downloads out of Zan</strong>: Drag completed files directly from the sidebar Downloads popover or Library into Finder, Explorer, or other desktop apps on macOS and Windows.</li>
+        <li><strong>Clean URLs on Super Copy &amp; Mini Player play/pause</strong>: Automatically strips tracking query parameters on Super Copy and sidebar Copy URL/Links, and adds a play/pause button directly to the sidebar mini player card.</li>
+        <li><strong>Peek &amp; Split View polish</strong>: Unifies the Peek and Split View header, plays the opening transition in reverse on close, moves smoothly between Peek and Split View without a cut, and removes first-frame and close-frame visual glitches.</li>
+        <li><strong>Crisper fractional-DPI menus, smoother sidebar &amp; memory fix</strong>: Aligns fractional-DPI (125% / 150% / 175%) remote GPU layers to exact texture pixels for sharp context menus and overlays on Windows and macOS, widens the sidebar resize hit target to 8 DIP, restores smooth tab open/close transitions and middle-click close, and eliminates an overlay attach/detach memory retention cycle.</li>
+        <li><strong>Optional Sync backend foundations</strong>: Adds sync metadata/tombstone persistence, fail-closed inbox validation, and <code>archivedTabs</code> LWW merge (Sync remains off by default).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.6.4">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.4</span>
+        <time class="cl-date" datetime="2026-12-28">December 28, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Clean Windows software-rendering fallback, optional Google Drive Sync UI, and Split View &amp; Windows polish</h2>
+      <ul class="cl-items">
+        <li><strong>Windows software-rendering / <code>--disable-gpu</code> fallback</strong>: Launching Zan on Windows without GPU acceleration now cleanly restores Chromium's native vertical tab strip and native top toolbar and address bar without dead sidebar space.</li>
+        <li><strong>Optional Google Drive Sync (off by default)</strong>: Adds the early-access Sync UI and desktop sync helper — <strong>Settings → Sync</strong>, an <strong>About → Early Access</strong> opt-in toggle, <strong>Library → Other Devices</strong>, a sidebar footer recovery strip for sync errors or re-sign-in prompts, and a polished light/dark OAuth callback page. Sync remains off by default.</li>
+        <li><strong>Windows &amp; macOS visual, layout &amp; stability refinements</strong>: Aligns Windows 11 menu Acrylic translucency with system menus, removes a 1–2px fractional-DPI sidebar shadow seam on Windows, casts the page-card shadow from both Split View panes with clearer hover controls, vertically centers the Little Zan top bar strip, opens opener-retaining Little Zan popups in real popup windows, and updates documentation.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.6.1">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.1</span>
+        <time class="cl-date" datetime="2026-12-27">December 27, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Real download previews, hover-flyout Split View drag, and Windows 11 Acrylic popups</h2>
+      <ul class="cl-items">
+        <li><strong>Real file previews in Downloads</strong>: The Downloads popover and Library now show real previews for system-supported images, videos, and PDFs, falling back to file-type icons when unavailable.</li>
+        <li><strong>Hover-flyout Split View &amp; smoother sidebar</strong>: Dragging a tab out of a collapsed hover-flyout sidebar to open Split View keeps following the pointer after the sidebar closes; fixed macOS sidebar drag-reorder after closing a tab, removed the sidebar resize dead-zone, and kept pinned tabs synced with live page titles.</li>
+        <li><strong>Windows visuals, VSync stability &amp; accessibility</strong>: Fixed a main-thread VSync observer re-entrancy hang on macOS and Windows, improved System Playback rounded corners and fractional-DPI seams, enabled native rounded Acrylic backdrops with solid fallback on supported Windows 11 popups, and exposed sidebar tab selection state to accessibility tools.</li>
+        <li><strong>macOS launch, import &amp; installer polish</strong>: Improved cold-start external links and Dock reopen on macOS, explained privacy permissions when browser import is blocked, refreshed the import window artwork, and gave the macOS installer DMG a custom branded layout.</li>
+        <li><strong>Standalone windows &amp; updater window focus</strong>: Expanded extension query support in Little Zan and Peek, and raised the Windows update progress window above normal windows for future updates initiated from this release.</li>
+        <li><strong>Refreshed Invar icon set</strong>: Upgraded desktop and installer icons to the latest Invar icon set with native glyphs for Space icons.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.6.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.0</span>
+        <time class="cl-date" datetime="2026-12-26">December 26, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">System Playback for protected video, site controls and Windows update fixes</h2>
+      <ul class="cl-items">
+        <li><strong>System Playback for protected video</strong>: System Playback is on by default. On supported streaming sites, Zan can play protected video in the same tab using WKWebView with FairPlay on macOS or WebView2 with PlayReady or Widevine on Windows. Playback depends on the service, device and available system runtime. Windows video players can enter fullscreen directly from the tab.</li>
+        <li><strong>Playback controls by site (#1424, #1427, #1439)</strong>: If protected playback fails on an unlisted site, a prompt lets you choose whether to switch and remember your choice. Click the sidebar badge to open the System Playback status card. From the card or Site Controls, you can choose “Switch Back to Normal”, retry playback or forget a saved choice.</li>
+        <li><strong>Windows installation and updates</strong>: For all-users installs, the uninstaller and update files now inherit the correct folder permissions. The progress bar in Settings → About stays in place as the percentage changes.</li>
+        <li><strong>Sidebar and menus</strong>: Switching tabs in a large sidebar highlights the new selection faster. Pressing Escape returns focus to the control that opened a sidebar menu. Submenus stay open under the pointer as the parent list scrolls.</li>
+        <li><strong>Spaces and Live Folders</strong>: Live Folders catch up when you reconnect. Moving a Space to another Profile keeps archived tabs in order. Editing a folder or pin from the Library now opens the right Space and closes the Library before editing.</li>
+        <li><strong>Engine</strong>: Rebuilt both darwin-arm64 and win32-x64 hosts at 6dde02da on Chromium Stable 159.0.8154.113 (0.6.0-m159.0.8154.113). For upgrades from 0.5.29, the macOS delta is 121.67 MiB versus 160.02 MiB for the full download (-24.0%). The Windows delta is 77.34 MiB versus 210.18 MiB for the full download (-63.2%).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.29">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.29</span>
+        <time class="cl-date" datetime="2026-12-25">December 25, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Live Folders in Spaces (RSS/Atom &amp; GitHub PRs), per-Space search engine &amp; Set Profile, Split View pane drag &amp; adaptive header, Windows download flight &amp; UAC-free ZanUpdateService, cascading Move cards, instant macOS Cmd+L, Pion/Invar upgrades, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Live Folders in Spaces (#1292, #1294, #1358)</strong>: <strong>New Live Folder…</strong> in a Space's menu can now create a folder backed by an RSS or Atom feed (refreshed every 30 minutes or on demand, fetched without cookies and parsed in an isolated process) or by your ten most recently updated open <strong>GitHub Pull Requests</strong> (using the active Profile's GitHub session). Cross-origin redirects, item links, and favicon fetches in RSS live folders are hardened against SSRF.</li>
+        <li><strong>Spaces: per-Space search engine, Set Profile, Export into Folder &amp; menu actions (#1284, #1289, #1290, #1291, #1359, #1364)</strong>: A Space's menu now lets you pick a dedicated <strong>Search Engine</strong> for that Space without changing the Profile default, reassign a Space to another <strong>Profile</strong> (after confirmation, reopening its tabs in the target Profile), and <strong>Export into Folder</strong> to move a Space and its folders, pins, and rules into another Space with <strong>Undo</strong> (<code>Cmd/Ctrl+Z</code>) that preserves subsequent edits and restores moved subfolders cleanly. Right-clicking any inactive Space's icon now also offers <strong>Rename…</strong>, <strong>Change Icon…</strong>, and <strong>New Folder</strong>, switching to that Space and focusing the inline field automatically.</li>
+        <li><strong>Split View: drag panes to swap or undock &amp; adaptive header color (#1305, #1324, #1353)</strong>: Dragging a Split View pane by its header now swaps sides with its sibling or drags the pane back out into the sidebar, and the Split View header tints itself to match the top edge of the page beneath it.</li>
+        <li><strong>Downloads fly into the Library on Windows &amp; settle in the Library (#1269, #1356, #1365, #1366, #1399)</strong>: Downloads now fly into the Library on Windows by default too (removing the <code>--zan-win-download-flight</code> opt-in flag). Downloads held for confirmation or blocked by a scan or policy now explain why directly on their row in <strong>Library → Downloads</strong> with <strong>Keep</strong>, <strong>Discard</strong>, or <strong>Review</strong> actions (only offering <strong>Keep</strong> where Chromium supports keeping the file), and Chromium's native download bubble no longer opens on its own. While a download is waiting for a decision, the Library button shows an indicator dot, and a blocked download's toast displays an info icon instead of a checkmark.</li>
+        <li><strong>Cascading side cards for Move to Folder and Move to Space (#1330, #1331, #1367, #1375)</strong>: <strong>Move to Folder</strong> and <strong>Move to Space</strong> in tab and multi-selection menus now open as cascading cards beside the menu (sharing the Zan Menu's side-card layout), supporting nested folder levels, keyboard navigation (<code>→</code>, <code>←</code>, <code>Esc</code>), scrolling on long lists, sizing the side-card window to the actual folder count while keeping open cards level with their row, and reliable native glass material even when a pending frame is canceled.</li>
+        <li><strong>Sidebar transitions, folder sheet animation, docked shadow &amp; Library alignment (#1272, #1282, #1283, #1352)</strong>: Keeps tab rows at a steady width while the docked sidebar slides open or closed, expands and collapses sidebar folder rows smoothly as one sheet instead of jumping, smooths the docked sidebar's left page-card shadow fade and removes the seam flash when pinning a floating sidebar on macOS and Windows, and aligns the Library search box and Boost switches with the rows below them.</li>
+        <li><strong>Settings → General: Default Browser entry (#1400)</strong>: Adds a <strong>Default Browser</strong> entry in <strong>Settings → General</strong> (included in the <code>0.5.29</code> hosts) with platform-accurate status and prompts (macOS system prompt and Windows Default Apps) and live refresh on window activation.</li>
+        <li><strong>Page-first undo/redo &amp; URL paste sanitization (#1392, #1387)</strong>: Offers <code>Cmd/Ctrl+Z</code>, <code>Cmd/Ctrl+Shift+Z</code>, and <code>Ctrl+Y</code> to the active web page first (fixing canvas editors) before falling back to Zan's tab undo/redo, and sanitizes pasted line breaks in both the main Command Bar and Little Zan URL bar so URLs with trailing or wrapped newlines no longer appear blank.</li>
+        <li><strong>macOS: instant rapid <code>Cmd+L</code> address bar focus (#1385)</strong>: Eliminates rapid <code>Cmd+L</code> focus delay on macOS by routing <code>Cmd+L</code>, <code>Cmd+T</code>, <code>Cmd+K</code>, <code>Cmd+W</code>, and <code>Cmd+Shift+T</code> straight to <code>BrowserCommandController</code> without re-entering AppKit's menu key-equivalent scan.</li>
+        <li><strong>Windows: startup first paint after uncloak &amp; remote UIA focus preservation (#1383, #1384, #1406)</strong>: Prevents Windows startup from staying hidden with zero first paint after the pre-show cloak lifts by waking Chromium's native window occlusion tracker after uncloak, preserves webpage keyboard focus on the Windows remote GPU host when opening <strong>Zan Menu</strong> via UI Automation and pressing <code>Esc</code>, and re-establishes active descendant focus when Chromium clears it upon removing sibling virtual nodes (such as Omnibox suggestions).</li>
+        <li><strong>Windows: UAC-free machine updates via <code>ZanUpdateService</code> (#1351, #1360, #1374)</strong>: Restores the minimal on-demand <code>ZanUpdateService</code> for machine-wide Windows installs (<code>C:\Program Files\Zan</code>), falls back to an elevated UAC prompt if the service exits without committing the update, and hardens the service's request inbox against exit-17 poisoning and write amplification. Fresh <code>0.5.29</code> Setup installs register <code>ZanUpdateService</code> and receive UAC-free updates starting with <code>0.5.29 → 0.5.30</code>; existing <code>0.5.27</code> installs upgrading to <code>0.5.29</code> take at most two more UAC prompts on the delta path (<code>0.5.27 → 0.5.29</code> via <code>0.5.27</code>'s updater, then <code>0.5.29 → 0.5.30</code> to install the service, becoming UAC-free from <code>0.5.30 → 0.5.31</code>), while a full-installer fallback registers the service immediately.</li>
+        <li><strong>Windows: remote GPU accessibility hardening &amp; multi-select recovery (#1333)</strong>: Hardens UI Automation hit-testing, accessibility tree synchronization gating, and keyed virtual-child diffing on the Windows remote GPU host, and restores multi-select re-resolution.</li>
+        <li><strong>Little Zan &amp; Peek shortcuts (#1337, #1347)</strong>: Adds missing keyboard shortcuts and a Copy URL toast to Little Zan and Peek, and fixes Windows remote <code>Alt+Right</code> and <code>Ctrl+F5</code> handling in standalone windows.</li>
+        <li><strong>Suppress unanchored automatic Translate bubble (#1350)</strong>: Stops Chromium's automatic Translate bubble from floating unanchored over web pages while keeping manual right-click <strong>Translate to…</strong> and follow-up updates to an already-open Translate bubble working as before.</li>
+        <li><strong>First-run onboarding waits for GPU readiness (#1321)</strong>: Delays the opening desktop warp until the GPU finishes compiling the 3D cat shaders so both appear together instead of the cat popping in late (falling back to Welcome if readiness takes more than 3 seconds).</li>
+        <li><strong>Pion &amp; Invar upgrades (<code>b50e8585</code> / <code>f239e912</code>) (#1234, #1354)</strong>: Upgrades Pion to <code>b50e8585</code> and Invar to <code>f239e912</code> (building on <code>04aea662</code>), delivering pixel-snapped crisp 1px borders on 1× displays, retiring the previous Windows remote GPU workaround, and gating Windows warp and scrim rendering cleanly.</li>
+        <li><strong>Groundwork, off by default — Mixed DRM Tab (#1257, #1295, #1301, #1306, #1309, #1318, #1362, #1363, #1368, #1380, #1382, #1389, #1390, #1393)</strong>: Adds the platform-neutral Mixed DRM Tab controller, navigation/keyboard/geometry/prompt handling, cookie handoff and CHIPS partition reconciliation, private Windows container store cleanup, fallback-off-site rules, a shared <code>DrmInvarContainerHost</code> (macOS WKWebView and Windows WebView2) with C++-to-Pion JSON wire codec and Windows <code>ZanDrmInvarSurface</code>, and the <code>ZanDrmTabHelper</code> wiring policy layer. Chromium lifecycle hooks and the Invar DRM container surface are wired in behind the default-off preference <code>zan.mixed_drm_tab.enabled</code> (<code>false</code> by default) / <code>--zan-mixed-drm-tab</code> flag and are not enabled or user-visible by default in <code>0.5.29</code>.</li>
+        <li><strong>Release, CI &amp; security gates (#1340, #1341, #1344, #1345, #1346, #1348, #1349, #1355, #1357, #1361, #1373, #1391)</strong>: Extends the PR approval gate to <code>updater/</code>, <code>installer/</code>, and <code>ui/native/</code>, enforces the <code>astra</code>/<code>neon</code>/<code>fable</code> review seat allowlist, and ignores non-PR 404 issue suffixes from commit subjects in the merge-queue approval gate; adds bidirectional <code>BUILD.gn</code> coverage checks for <code>engine/overlay/</code>, automatic re-runs of freeze-blocked PR redline checks on unfreeze, Windows executable version resource verification, a symmetric browser smoke tier with per-case timing and 4-hour patrol, debrittled real-browser tests, and an updated Windows release warm snapshot.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>159.95 MiB</code>, <code>0.5.27 → 0.5.29</code> <code>.zdelta</code> <code>113.42 MiB</code>, <code>-29.1%</code>, built at <code>fbd8ff59</code>) and <code>win32-x64</code> (<code>210.10 MiB</code>, <code>0.5.27 → 0.5.29</code> <code>.zdelta</code> <code>75.93 MiB</code>, <code>-63.9%</code>, built at <code>fbd8ff59</code>) <code>0.5.29-m159.0.8154.113</code> hosts with the <code>release</code> GN profile (official PGO + ThinLTO) on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>b50e8585</code> and Invar <code>f239e912</code> (1 post-cut engine commit on main: <code>0a2360e8</code> — #1394, default-off Windows DRM <code>prepare_show</code> behind <code>zan.mixed_drm_tab.enabled=false</code>; ABI-compatible with <code>fbd8ff59</code> hosts, C++ changes ship in <code>0.5.30</code> hosts). Version 0.5.28 was not released.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.27">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.27</span>
+        <time class="cl-date" datetime="2026-12-25">December 25, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Windows sidebar and toolbar on the remote GPU host by default, keyboard focus stays on the page on Windows, a downloaded Windows update installs at the next start, Undo on toasts, Settings glass fixes, smoother New Folder, drag to reorder Spaces, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Windows: the sidebar and toolbar now run on the remote GPU host by default (#1173, #1300, #1307)</strong>: On Windows the sidebar, toolbar and pop-ups are now drawn by the split remote GPU host by default (it was opt-in in 0.5.24). Where GPU compositing is unavailable or is lost while running, Zan falls back to the previous host; the address bar reports its text to screen readers through UI Automation's ValuePattern.</li>
+        <li><strong>Windows: keyboard focus stays on the page, and Ctrl+N works from the sidebar (#1322)</strong>: Clicking blank space, a tab row, a folder or the toolbar buttons no longer takes keyboard focus away from the web page; after going to an address from the Address Bar, typing and Space go to the page again; and Ctrl+N opens a new window while the sidebar or the Address Bar has focus.</li>
+        <li><strong>Windows: a downloaded update installs the next time Zan is started (#1316)</strong>: On a machine install (<code>C:\Program Files\Zan</code>), an update that was downloaded but never applied is now installed when Zan is next started, after a Windows administrator prompt; declining it starts Zan as usual and it is not asked again for that update. Before, it was installed only from <strong>Restart to Update</strong> inside the browser.</li>
+        <li><strong>Undo on toasts (#1277)</strong>: A toast that says something can be undone now ends in an <strong>Undo</strong> button: it restores the folder or Space just deleted, or reopens every tab closed by <strong>Clear Today</strong>.</li>
+        <li><strong>Sidebar: drag a Space's icon to reorder Spaces (#1323)</strong>: Dragging a Space's icon in the row at the foot of the sidebar now moves that Space to another place in the order.</li>
+        <li><strong>Welcome animation renders faster (#1327, #1328)</strong>: The 3D welcome animation shown the first time Zan starts does less work each frame on macOS and Windows.</li>
+        <li><strong>Settings glass (#1279, #1278, #1302)</strong>: On macOS the page behind Settings is blurred from the first frame instead of showing sharp text as the dialog fades in, a second sheet of glass keeps large bold text from showing through once it has settled, and opening <strong>Import from Another Browser…</strong> over Settings no longer leaves a Settings-shaped pane of glass behind.</li>
+        <li><strong>Settings no longer flashes after closing (#1230)</strong>: Pressing Cmd/Ctrl+T right after closing Settings could show the closed dialog and its dimmed backdrop for one frame; it no longer does, on macOS and Windows.</li>
+        <li><strong>Sidebar: New Folder eases in (#1280)</strong>: The New Folder and New Subfolder rows now open and close smoothly instead of jumping the list, and the list scrolls to the row only when it is out of sight.</li>
+        <li><strong>Sidebar menus &amp; screen readers (#1308, #1325, #1326)</strong>: A sidebar menu card that is not on screen yet can no longer be reached by screen readers, the keyboard or clicks; this includes the Zan Menu, whose items could appear twice to screen readers for a moment while it opened on Windows, and the picture that follows the pointer while a tab or folder is dragged, which is now hidden from screen readers.</li>
+        <li><strong>Groundwork, not visible yet (#1304, #1299)</strong>: Adds the interface side of dragging a Split View pane by a grip in its header, which shows once a later host supports it, and corrects one rule of the Mixed DRM Tab state machine, which is not connected to the browser yet.</li>
+        <li><strong>Release &amp; build tooling (#1312, #1317, #1310, #1314, #1311, #1298, #1303, #1281, #1319, #1320, #1329, #1332, #1338)</strong>: A release can now be published to a percentage of installs, and that percentage changed or the release paused afterwards; the Windows host build stops when <code>gn check</code> fails and prints all of it; a hung <code>git</code> can no longer hold the Chromium build lock; and the Windows browser suites stage and verify all three remote host libraries; on the remote GPU host the multi-select check is skipped until a follow-up.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>159.84 MiB</code>, <code>0.5.25 → 0.5.27</code> <code>.zdelta</code> <code>93.42 MiB</code>, <code>-41.6%</code>, built at <code>b62b6e81</code>) and <code>win32-x64</code> (<code>209.94 MiB</code>, <code>0.5.25 → 0.5.27</code> <code>.zdelta</code> <code>74.15 MiB</code>, <code>-64.7%</code>, built at <code>b62b6e81</code>) <code>0.5.27-m159.0.8154.113</code> hosts with the <code>release</code> GN profile (official PGO + ThinLTO) on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>322fddc5</code> and Invar <code>a3241d66</code> (0 post-cut engine commits). Version 0.5.26 was not released.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.25">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.25</span>
+        <time class="cl-date" datetime="2026-12-25">December 25, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Downloads fly into the Library on macOS, Peek opens from its link, Space menu from the Space title, type right away after New Folder or Rename, a macOS Site Controls fix and a macOS slowdown fix, less background work, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Downloads fly into the Library on macOS (#1231)</strong>: Clicking a download link now sends a small badge from the click into the Library button, and the Library opens on Downloads next; Chromium's own download panel still appears for a file that needs a keep-or-discard decision or was blocked. On Windows this is off by default for now (<code>--zan-win-download-flight</code>) and Chromium's panel stays.</li>
+        <li><strong>Peek opens from its link (#1239)</strong>: The Peek card now grows out of the link you clicked and moves to the centre, and the pages behind turn see-through and shrink slightly instead of being covered by a veil, on macOS and Windows.</li>
+        <li><strong>Space menu from the Space title (#1232)</strong>: Right-clicking a Space title in the sidebar, or pressing the Menu key or Shift+F10 on it, now opens that Space's menu instead of Settings, and the menu no longer keeps the title lit while it is open.</li>
+        <li><strong>Sidebar: type right away after New Folder or Rename (#1263)</strong>: After choosing <strong>New Folder</strong>, <strong>Rename…</strong>, or <strong>New Subfolder</strong> from a sidebar menu, the inline field now takes typing at once; in 0.5.24 on Windows it had to be clicked again first.</li>
+        <li><strong>macOS: Site Controls no longer opens invisible (#1266)</strong>: Site Controls opened again within about 10 seconds of its last opening could come up invisible while still taking clicks; it now shows every time.</li>
+        <li><strong>macOS: input-source and launcher tools no longer slow the browser (#1265)</strong>: A helper app that only sets <code>AXEnhancedUserInterface</code> on the frontmost app (input-source switchers, input methods, launchers) no longer makes Zan turn on its complete accessibility mode and slow down.</li>
+        <li><strong>Less background work (#1261)</strong>: Zan no longer runs Chromium's stack sampling profiler, which sampled its own threads for a metrics upload Zan does not have; crash reporting is not affected.</li>
+        <li><strong>Settings close button (#1275)</strong>: The Settings close button now sits the same 16pt from the pane's top and side edges.</li>
+        <li><strong>Packaged Google API key, crash upload address &amp; debug symbols (#1264, #1273, #1267, #1270, #1274)</strong>: Release packages now carry a Google API key that the engine reads at startup and the address crash reports are sent to, and macOS debug symbols are uploaded with each release.</li>
+        <li><strong>Release &amp; website tooling (#1262, #1255, #1256, #1258, #1268, #1250)</strong>: The website now deploys from the live release feed with no manual step after a release and refuses a stale feed; the upgrade drill accepts the full package only where a delta was left out on purpose; and a Mac host build restores what the previous build left on record in the shared tree instead of refusing.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>159.82 MiB</code>, <code>0.5.24 → 0.5.25</code> <code>.zdelta</code> <code>103.20 MiB</code>, <code>-35.4%</code>, built at <code>5519163c</code>) and <code>win32-x64</code> (<code>209.93 MiB</code>, <code>0.5.24 → 0.5.25</code> <code>.zdelta</code> <code>68.38 MiB</code>, <code>-67.4%</code>, built at <code>5519163c</code>) <code>0.5.25-m159.0.8154.113</code> hosts with the <code>release</code> GN profile (official PGO + ThinLTO) on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>322fddc5</code> and Invar <code>a3241d66</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.24">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.24</span>
+        <time class="cl-date" datetime="2026-12-24">December 24, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Windows typing-after-click fix, Windows 3D first-run onboarding on by default, Windows sidebar menus, native pop-ups for sidebar menus &amp; Site Controls, Settings on native glass, inline New Folder &amp; Rename, rebuilt M159 hosts with official PGO + ThinLTO</h2>
+      <ul class="cl-items">
+        <li><strong>Windows: typing in web pages after a click (#1242)</strong>: Fixes web page text fields on Windows that could not be typed into after being clicked; a click on the page now takes keyboard focus back from the toolbar, Split View header, or sidebar, and switching tabs from the sidebar hands focus back to the page.</li>
+        <li><strong>Windows: 3D first-run onboarding on by default (#1241)</strong>: First run on Windows now opens with the 3D onboarding by default (previously behind <code>--zan-win-onboarding</code>), keeps the browser window hidden until the opening is ready (with a fail-open watchdog), and puts keyboard focus on the Welcome card when it settles.</li>
+        <li><strong>Windows: sidebar menus &amp; Space tooltip (#1211)</strong>: Opens sidebar pop-up menus and the Space switcher tooltip from the sidebar surface that is actually on screen on Windows, and closes them cleanly when that surface changes.</li>
+        <li><strong>Native pop-ups for sidebar menus &amp; Site Controls (#1210, #1215, #1218, #1219, #1207)</strong>: Moves the sidebar's New (+), Favorite, and folder-item menus and the Site Controls panel into native pop-up windows, widens the pop-up shadow margin to 52pt so macOS Liquid Glass shadows are no longer cut off, removes the faint tint a pop-up left over the page, aligns context menu type and spacing with the system menu, and brings glass back to the Library's + button and menus.</li>
+        <li><strong>Settings on native glass (#1217)</strong>: Draws Settings on native macOS Liquid Glass and Windows 11 Acrylic, with an opaque Solid fallback.</li>
+        <li><strong>Create a Space &amp; toast polish (#1226, #1222)</strong>: Sizes Create a Space after Arc's, fills its button with the theme color, redraws the Profile and theme icons, and opens it from the Library's +; the toast now fades and springs in, dips when the same message repeats, and has a clear edge on pale pages.</li>
+        <li><strong>Folders: inline New Folder &amp; Rename, pinned on move, one Delete Folder (#1221, #1220, #1233)</strong>: New Folder appears in place where it will land and is named inline, and folders gain an inline <strong>Rename…</strong>; tabs moved into a folder are pinned, so closing one unloads it instead of deleting it; and the folder menu's last row is always <strong>Delete Folder</strong> and always asks first, as does the folder row in Settings.</li>
+        <li><strong>Startup infobars, extension pop-ups &amp; hover card flash (#1224, #1225, #1227)</strong>: Suppresses Chromium's promotional startup infobars, keeps extension pop-ups anchored inside the browser window, and stops a native tab hover card from flashing over the address bar when closing a tab with macOS Keyboard navigation turned on.</li>
+        <li><strong>Windows remote GPU host (opt-in, off by default) (#1212, #1214, #1228)</strong>: Exposes the Zan Menu, routes the Space tooltip to the remote host, prewarms <code>zan_remote.dll</code>, and keeps a reused window hidden until a fresh frame is presented.</li>
+        <li><strong>Release builds with official PGO + ThinLTO &amp; release tooling (#1237, #1243, #1240, #1229, #1213, #1244, #1223)</strong>: Release hosts are now built with Chromium's official PGO profile and ThinLTO; release tooling gains staggered single-platform host releases (<code>prepare --defer-host</code>), cross-profile host pin verification, a configurable cross-engine <code>.zdelta</code> base limit (default 3), and <code>pionc</code> preflight before host cuts; and Invar is upgraded to <code>a3241d66</code>.</li>
+        <li><strong>Download fly-in animation groundwork (not visible yet) (#1245, #1246)</strong>: Adds the badge drawing and pop-up plumbing for an upcoming download fly-in animation; nothing triggers it in this release.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>159.82 MiB</code>, <code>0.5.23 → 0.5.24</code> <code>.zdelta</code> <code>115.20 MiB</code>, <code>-27.9%</code>, built at <code>52f3e8ac</code>) and <code>win32-x64</code> (<code>209.91 MiB</code>, <code>0.5.23 → 0.5.24</code> <code>.zdelta</code> <code>177.71 MiB</code>, <code>-15.3%</code>, built at <code>52f3e8ac</code>) <code>0.5.24-m159.0.8154.113</code> hosts with the <code>release</code> GN profile (official PGO + ThinLTO) on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>322fddc5</code> and Invar <code>a3241d66</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.23">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.23</span>
+        <time class="cl-date" datetime="2026-12-24">December 24, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">macOS Widevine L3 signing &amp; helper verification fix, pinned folder tab ordering, narrow 80 DIP sidebar &amp; Space interactions, invar-icons &amp; overlay polish, Windows remote GPU host hardening &amp; uninstall retry, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>macOS Widevine L3 signing &amp; helper verification fix (#1196, #1197, #1202)</strong>: Grants <code>disable-library-validation</code> to macOS utility helpers for dynamic Widevine L3 CDM loading and enforces fail-closed exact 11-item <code>Helpers/</code> entitlements and Team ID verification.</li>
+        <li><strong>Pinned folder tab ordering, narrow 80 DIP sidebar &amp; Space interactions (#1198, #1177, #1178, #1188, #1171, #1145, #1181)</strong>: Keeps activated saved folder tabs in place without Library drag snap-back and anchors Split View slots; lowers the minimum uncollapsed sidebar width to 80 DIP with smooth 1-column top-row wrapping; adds Space icon right-click menus and sliding transitions when switching Spaces; and adds undo/redo for folder deletion with a toast while keeping remaining undone actions redoable after redoing a Space deletion.</li>
+        <li><strong>UI &amp; overlay polish (#1170, #1200, #1199, #1167, #1148, #1201, #1204)</strong>: Switches the default icon pack to <code>invar-icons</code>, expands popup menu shadow margins to 24pt while removing double shadows on macOS Liquid Glass, prevents closed Settings from ghost-flashing on the next <code>Cmd+T</code>, shows deletion confirmation dialogs only in the overlay opened for them, matches Library text weights and window ground to the sidebar while restyling the new Space column, and upgrades Pion to <code>322fddc5</code> and Invar to <code>9e92aa16</code> (including the Liquid Glass transparent-surface fix).</li>
+        <li><strong>Windows remote GPU host hardening (opt-in, off by default) &amp; updater reliability (#1163, #1195, #1180, #1187, #1189, #1179, #1192, #1193, #1194, #1166)</strong>: Builds, bundles, and signs the three Windows remote GPU DLLs while keeping remote GPU UI opt-in (<code>--zan-win-remote-gpu</code>, off by default), exposes the remote UIA accessibility tree with per-window root discovery, reattaches local surfaces cleanly on remote fallback, preserves IME state across focus/attach with encode-failure backoff and initial onboarding surface epoch synchronization, and retries transient file locks during Windows uninstall.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.21 MiB</code>, <code>0.5.22 → 0.5.23</code> <code>.zdelta</code> <code>79.13 MiB</code>, <code>-50.9%</code>, built at <code>bc71a63e</code>) and <code>win32-x64</code> (<code>211.58 MiB</code>, <code>0.5.22 → 0.5.23</code> <code>.zdelta</code> <code>41.80 MiB</code>, <code>-80.2%</code>, built at <code>bc71a63e</code>) <code>0.5.23-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>322fddc5</code> and Invar <code>9e92aa16</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.22">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.22</span>
+        <time class="cl-date" datetime="2026-12-23">December 23, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Widevine L3 DRM via Component Updater, collapsed 52 DIP icon-rail sidebar, Windows Zen-style dynamic curtain compact topbar, drag-and-drop Favorites &amp; Arc-style pinned tabs, downloads menu &amp; crash fix, native glass Space tooltip, faster tab close &amp; undo fix, shared Little Zan/Peek host, Windows Ctrl+Tab &amp; Remote Host v2, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Basic Widevine L3 DRM via Component Updater (#1126)</strong>: Enables dynamic Widevine L3 CDM downloads on demand (<code>enable_widevine = true</code>, PDR-009; no bundled CDM).</li>
+        <li><strong>Collapsed 52 DIP icon-rail sidebar (#1134, #1139, #1143, #1129)</strong>: Adds an optional collapsed 52 DIP icon rail (PDR-008) with a <strong>Keep Tab Icons When Collapsed</strong> toggle under Top Address Toolbar (off by default).</li>
+        <li><strong>Windows Zen-style dynamic curtain compact topbar (#1135, #1142, #1147, #1157)</strong>: Replaces the compact header with a hover-revealed dynamic curtain topbar and native shadow on Windows.</li>
+        <li><strong>Drag Favorites anywhere (#1114)</strong>: Sorts Favorites by dragging within the grid, moves them out to Pinned, folders, or Today, and drops them at either edge of the page for Split View or outside the window to open a new one; tabs dragged into the grid now land in the slot where they are released.</li>
+        <li><strong>Arc-style pinned tabs that keep their page and Profile (#1102)</strong>: Pinned tabs show when they have navigated away and return with one click on <strong>Back to Pinned URL</strong>, add <strong>Replace Pinned URL</strong> and inline <strong>Rename…</strong>, reopen on their pinned page after unload or restart, and are saved with the Profile instead of the window.</li>
+        <li><strong>Open saved folder items in place &amp; download ID guard (#1108)</strong>: Opens a saved folder item as a pinned tab inside its own folder without duplicating the row, and prevents download commands from being mistaken for pinned rows with the same ID.</li>
+        <li><strong>Downloads right-click menu &amp; Windows download crash fix (#1123, #1153)</strong>: Adds right-click menus on recent downloads and Library rows, and upgrades Invar to <code>4654a6ed</code> to fix the Windows download-row right-click crash.</li>
+        <li><strong>Native glass Space switcher tooltip &amp; folder delete dialog (#1133, #1138, #1132)</strong>: Hosts the Space switcher tooltip in a native glass popup and moves folder removal confirmation to the window dialog (matching Delete Space).</li>
+        <li><strong>Tab close focus, faster close motion &amp; closed-tab undo fix (#1124, #1136, #1137)</strong>: Selects the adjacent upper tab on close, tunes tab close motion to 120 ms, and fixes <code>ShouldRecordClosedTabUndo</code> so closed tabs restore reliably.</li>
+        <li><strong>Little Zan &amp; Peek shared page host &amp; direct-download auto-close (#1099, #1127)</strong>: Gives Little Zan and Peek one shared standalone host aligned with Chromium <code>TabFeatures</code> (enabling external app links, web-modal dialogs, zoom, downloads, password autofill, and find in page), groups Little Zan with the main Zan icon on the Windows taskbar (<code>AFKSurf.Zan</code> AUMID), and auto-closes empty Little Zan/Peek windows on initial direct download.</li>
+        <li><strong>Windows <code>Ctrl+Tab</code> MRU fix, Crashpad panic capture &amp; Remote Host v2 (<code>SHADER|LAYER|MESH|GPU3D</code>) (#1125, #1151, #1111, #1130, #1144, #1149)</strong>: Keeps <code>Ctrl+Tab</code> / <code>Ctrl+Shift+Tab</code> cycling smoothly after HUD focus, traps Pion panics via <code>__debugbreak</code> for Crashpad capture, guards Win32 HWND ops against remote handles, and extends opt-in Windows Remote Host v2 to <code>SHADER|LAYER|MESH|GPU3D</code> (off by default).</li>
+        <li><strong>macOS system glass pop-up menus, Space theme color wheel, background update checks, steady favicons &amp; faster onboarding 3D (#1096, #1098, #1107, #1101, #1112)</strong>: Restores behind-window system glass (<code>NSGlassEffectView</code>, with an <code>NSVisualEffectView</code> fallback before macOS 26) under sidebar row, Space, and folder menus; links Space theme dots around a color wheel; adds periodic background update checks with retry backoff; keeps cached favicons visible while reloading (stale-while-revalidate); and cuts macOS onboarding startup wave build from 78.6 ms to 12.0 ms.</li>
+        <li><strong>Reproducible macOS builds, R2 conflict preflight &amp; toolchain upgrades (#1103, #1113, #1155, #1153)</strong>: Makes macOS UI builds, bundle archives, and <code>libzan_remote.dylib</code> reproducible, adds pre-build R2 HEAD conflict preflight, and upgrades Pion to <code>9ca6e447</code> and Invar to <code>4654a6ed</code>.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.21 MiB</code>, <code>0.5.19 → 0.5.22</code> <code>.zdelta</code> <code>98.86 MiB</code>, <code>-38.7%</code>, built at <code>ebec1fcf</code>) and <code>win32-x64</code> (<code>211.55 MiB</code>, <code>0.5.19 → 0.5.22</code> <code>.zdelta</code> <code>89.89 MiB</code>, <code>-57.5%</code>, built at <code>ebec1fcf</code>) <code>0.5.22-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>9ca6e447</code> and Invar <code>4654a6ed</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.19">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.19</span>
+        <time class="cl-date" datetime="2026-12-22">December 22, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Windows Compact Header clipping &amp; shadow fix, translucent theme corners &amp; macOS empty-canvas shadow fix, Arc-style Ctrl+Tab narrow-window overflow, Windows onboarding watchdog &amp; release automation, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Windows Compact Header clipping, corner rounding &amp; side shadow (#1093)</strong>: Fixes compact-mode webpage clipping, top-corner alignment, and side shadow clipping on Windows via native M159 <code>ui::Layer::SetClipRect</code> and shadow layer bounds.</li>
+        <li><strong>Translucent theme corners &amp; macOS empty-canvas shadow fix (#1087)</strong>: Eliminates translucent 10 DIP corner artifacts on Aura, smooths macOS 4× MSAA corner edges, and prevents opaque macOS blank-page backdrops from covering inset corner shadows.</li>
+        <li><strong>Arc-style <code>Ctrl+Tab</code> narrow-window overflow (#1090)</strong>: Keeps all 5 full-size <code>Ctrl+Tab</code> cards cleanly overflowing narrow browser windows.</li>
+        <li><strong>Windows onboarding watchdog &amp; release automation (#1095, #1094, #1089)</strong>: Hardens Windows 3D onboarding watchdog/timer recovery (opt-in, off by default), automatically triggers non-blocking <code>N-1→N</code> macOS/Windows upgrade drills after release publish, and adds CI regression guards.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> (<code>161.16 MiB</code>, <code>0.5.18→0.5.19</code> <code>.zdelta</code> <code>58.01 MiB</code>, <code>-64.0%</code>) and <code>win32-x64</code> (<code>211.47 MiB</code>, <code>0.5.18→0.5.19</code> <code>.zdelta</code> <code>47.07 MiB</code>, <code>-77.7%</code>) hosts for <code>0.5.19-m159.0.8154.113</code> at <code>12db678c</code> (<code>Chromium 159.0.8154.113</code>, <code>Pion e9451f7b</code>, <code>Invar 719a3cee</code>).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.18">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.18</span>
+        <time class="cl-date" datetime="2026-12-22">December 22, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Arc-style Ctrl+Tab MRU tab switcher, Little Zan &amp; Peek media and file controls, menu rhythm &amp; sidebar handoff polish, secondary window slot leak fix, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Arc-style <code>Ctrl+Tab</code> MRU tab switcher (#1083, #1084, #1088)</strong>: Adds an Arc-style recent-tabs switcher (<code>Ctrl+Tab</code> / <code>Ctrl+Shift+Tab</code>) with quick-tap instant toggle, hold-to-browse 5-card live webpage thumbnails, keyboard/mouse selection, native macOS Liquid Glass (<code>NSGlassEffectView</code> on <code>platform=0</code>) and Windows 11 Acrylic backing, and fixed full-size Arc cards across window widths.</li>
+        <li><strong>Little Zan &amp; Peek media and file controls (#1080)</strong>: Adds HTML5 fullscreen, file chooser dialogs, and Picture-in-Picture support to Little Zan and Peek windows.</li>
+        <li><strong>Menu rhythm, Zoom row &amp; sidebar handoff polish (#1078, #1082)</strong>: Tightens menu spacing and rebuilds the Zoom row in one consistent rhythm, and prevents the sidebar card from flashing while the host popup takes over a context or app menu.</li>
+        <li><strong>Secondary window slot leak fix (#1085)</strong>: Upgrades Invar to <code>719a3cee</code> so closing secondary windows preserves active window slots cleanly without leaking.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.16 MiB</code>, <code>0.5.17 → 0.5.18</code> <code>.zdelta</code> <code>68.47 MiB</code>, <code>-57.5%</code>, built at <code>f45670c2</code>) and <code>win32-x64</code> (<code>211.45 MiB</code>, <code>0.5.17 → 0.5.18</code> <code>.zdelta</code> <code>23.81 MiB</code>, <code>-88.7%</code>, built at <code>f45670c2</code>) <code>0.5.18-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>e9451f7b</code> and Invar <code>719a3cee</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.17">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.17</span>
+        <time class="cl-date" datetime="2026-12-22">December 22, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">macOS first-run onboarding &amp; multi-browser import, Space-adaptive sidebar hover tooltips, cascading More Tools submenu, Arc tab-close focus &amp; hover sidebar persistence, Windows menu/icon/Little Zan polish, passkey &amp; updater hardening, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>macOS first-run onboarding &amp; multi-browser import (#1023, #1024, #1025, #1026, #1027, #1044, #1045, #1048, #1050)</strong>: Launches first run on macOS with a fullscreen Metal 3D sunset cat and opening light animation that transitions into Welcome and sequential multi-browser import in one window, serializes multi-source extension and scan transitions with state cleanup on Space switch, decouples welcome auto-show from <code>--no-first-run</code>, and gates Replay UI and About search by host capabilities.</li>
+        <li><strong>Space-adaptive sidebar hover tooltips (#1072)</strong>: Adds Direction C hover tooltips for sidebar tabs and controls that adapt their surface and contrast to the active Space theme.</li>
+        <li><strong>App Menu cascading More Tools submenu (#1065)</strong>: Replaces the inline page swap in the App Menu popup with a native hover-activated cascading <strong>More Tools</strong> submenu.</li>
+        <li><strong>Tab close focus &amp; hover sidebar persistence (#1049, #1062)</strong>: Aligns post-close tab focus selection with Arc’s sibling-chain and spatial fallback rules, and keeps the hover-expanded sidebar open while context or transient pop-up menus are active.</li>
+        <li><strong>Windows context menus, icon &amp; Little Zan polish (#1074, #1058, #1067, #1046)</strong>: Improves visual distinction of disabled rows and keycaps in Windows page context menus, replaces the cropped Windows app icon with the full sunset cat head asset, enables resizing Little Zan from its top edge, and handles Win32 virtual-key shortcuts in Little Zan’s unhandled-key callback.</li>
+        <li><strong>Passkey &amp; updater hardening (#1055, #1064, #1047, #1037)</strong>: Declares macOS Bluetooth (<code>caBLE</code>) usage for passkeys, reuses the existing Windows machine-wide install root, stops the macOS <strong>Restart to Update</strong> loop while surfacing relaunch failure notices, enforces the Apple codesign anchor and downgrade guard on macOS updates, and takes ADR-011 busy-refusal revocations from verified updater state.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.14 MiB</code>, <code>0.5.16 → 0.5.17</code> <code>.zdelta</code> <code>69.87 MiB</code>, <code>-56.6%</code>, built at <code>7d0e8e7a</code>) and <code>win32-x64</code> (<code>211.43 MiB</code>, <code>0.5.16 → 0.5.17</code> <code>.zdelta</code> <code>122.52 MiB</code>, <code>-42.1%</code>, built at <code>7d0e8e7a</code>) <code>0.5.17-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>e9451f7b</code> and Invar <code>2f860c18</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.16">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.16</span>
+        <time class="cl-date" datetime="2026-12-21">December 21, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Pinned tab discard stability &amp; Arc close motion, Win11 empty compact header backdrop, macOS content fullscreen exit fix, Windows machine updater status &amp; icon refresh, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Pinned tab discard stability &amp; Arc close motion (#1022)</strong>: Keeps pinned tab rows and hover state stable across Chromium tab discard without visual jumps, adds Arc-style symmetric 9% squeeze-and-bounce (245 ms) with a 140 ms <code>−</code> to <code>×</code> scissor morph when unloading an active pinned tab, smoothly archives unloaded/at-home pins in 125 ms, and restores the pinned URL on wake.</li>
+        <li><strong>Windows 11 empty compact header backdrop (#1020)</strong>: Exposes the Space backdrop transparently under the empty-page compact header and keeps card corner mask and docked sidebar shadow geometry synchronized across resize transitions.</li>
+        <li><strong>macOS content fullscreen exit stability (#1013)</strong>: Prevents <code>CHECK(tabstrip_bounds)</code> crashes when exiting video or webpage fullscreen with <code>Esc</code> by avoiding vertical tab strip reparenting in content fullscreen.</li>
+        <li><strong>Windows machine updater status &amp; icon refresh (#1018, #1019)</strong>: Fixes already-running pre-ADR-011 <code>app-*</code> processes falsely reporting <code>up_to_date</code> after a machine-wide upgrade commits to <code>Application\</code>, and refreshes the Windows Explorer icon cache on machine install/upgrade commits and first per-user launch.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.13 MiB</code>, <code>0.5.15 → 0.5.16</code> <code>.zdelta</code> <code>8.82 MiB</code>, <code>-94.5%</code>, built at <code>9d88c22f</code>) and <code>win32-x64</code> (<code>211.38 MiB</code>, <code>0.5.15 → 0.5.16</code> <code>.zdelta</code> <code>42.19 MiB</code>, <code>-80.0%</code>, built at <code>9d88c22f</code>) <code>0.5.16-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>77c3b899</code> and Invar <code>2484f030</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.15">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.15</span>
+        <time class="cl-date" datetime="2026-12-21">December 21, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Boosts 2.0 right-side floating overlay, macOS last-window tab preservation &amp; favicon cache, Windows 11 polish &amp; reliable exit, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Boosts 2.0 right-side floating overlay (#989, #991, #992)</strong>: Redesigned Boosts panel and Site Controls section as a non-modal right-side floating overlay modeled after Arc Boosts 2.0, adding custom Boost renaming, 20 font stacks, saturation and color controls, and an in-page Zap element picker.</li>
+        <li><strong>macOS last-window tab preservation &amp; favicon startup speed (#998, #996, #997)</strong>: Preserves tabs and pins when closing the last macOS window with a configurable window-close tab policy in Settings, adds a persistent per-profile favicon disk cache with fast startup prefetch, and persists macOS updater relaunch failures with restart UI feedback.</li>
+        <li><strong>Windows 11 polish, shortcuts &amp; reliable exit (#1005, #1006, #1004, #1003, #1002, #1001, #1000, #999, #995, #993)</strong>: Fixes an 8-second Windows exit hang by upgrading Invar to <code>2484f030</code>; dismisses sidebar popups cleanly before forwarding browser shortcuts (<code>Ctrl+Shift+S</code>, <code>Ctrl+W</code>, <code>Ctrl+T</code>, <code>Ctrl+L</code>, <code>Ctrl+,</code>); brings native Windows 11 Acrylic to Little Zan; returns Windows machine installs to the standard <code>Application\chrome.exe</code> layout; eliminates first-frame sidebar backdrop flash and coarse compact header grain; aligns Windows caption buttons and removes duplicate top toolbar insets and icons; adds a standard Windows taskbar Jump List; and updates the Windows app and taskbar icon to a transparent tight-cropped cat head.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.13 MiB</code>, <code>0.5.14 → 0.5.15</code> <code>.zdelta</code> <code>90.95 MiB</code>, <code>-43.6%</code>, built at <code>d6404e38</code>) and <code>win32-x64</code> (<code>211.37 MiB</code>, <code>0.5.14 → 0.5.15</code> <code>.zdelta</code> <code>77.74 MiB</code>, <code>-63.2%</code>, built at <code>d6404e38</code>) <code>0.5.15-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>77c3b899</code> and Invar <code>2484f030</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.14">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.14</span>
+        <time class="cl-date" datetime="2026-12-21">December 21, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Crisper shell motion &amp; sidebar interaction, closed-tab undo/redo &amp; Retina favicons, Library upgrades, Win11 frame &amp; popup fixes, macOS Restart to Update fix, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Shell motion &amp; sidebar interaction (#986, #985, #984, #981, #977, #971)</strong>: Tightens shell motion curves and durations for a crisper, non-sticky feel across drag, expand, and collapse; fixes clicking the tab close <code>×</code> button after an idle hover frame; disables desktop mouse drag-scrolling in the sidebar; aligns 2× favicon padding; paints an opaque Space switcher tooltip on translucent sidebars; keeps Split View drag dwell armed on horizontal card overhang with a wider middle hotzone; and lays the recent downloads peek directly on the sidebar’s own ground with no opaque backing block or hard edge.</li>
+        <li><strong>Closed-tab undo/redo &amp; Retina favicons (#983, #982)</strong>: Records closed tabs in the per-window undo stack with <code>Cmd/Ctrl+Z</code> undo and redo support, and materializes lazy 2× <code>PNGImageSource</code> representations with Lanczos3 downscaling for sharp Retina/HiDPI favicons.</li>
+        <li><strong>Library upgrades (#974, #970, #958)</strong>: Renders real Space background effects in Library columns with full tab and folder interactions, adds a Liquid Glass <code>+</code> button with an inline placeholder column for creating a new Space, and remembers the last shown Library section per Profile.</li>
+        <li><strong>Windows 11 frame, popups &amp; shortcuts (#975, #976, #978, #980)</strong>: Restores empty-page card corners, shadows, and compact bar cutouts; keeps DWM captions out of the compact frame and aligns compact header reveal on empty pages; suppresses the DWM frame around overlay popup shadows; and forwards modified clipboard shortcuts to Views in texture views.</li>
+        <li><strong>macOS updater reliability (#959)</strong>: Prevents <code>chrome_crashpad_handler</code> from blocking <strong>Restart to Update</strong> on macOS.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.07 MiB</code>, <code>0.5.13 → 0.5.14</code> <code>.zdelta</code> <code>62.38 MiB</code>, <code>-61.3%</code>, built at <code>f9999834</code>) and <code>win32-x64</code> (<code>211.30 MiB</code>, <code>0.5.13 → 0.5.14</code> <code>.zdelta</code> <code>42.21 MiB</code>, <code>-80.0%</code>, built at <code>f9999834</code>) <code>0.5.14-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>77c3b899</code> and Invar <code>de9c9031</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.13">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.13</span>
+        <time class="cl-date" datetime="2026-12-20">December 20, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Windows compact top bar, sidebar retract &amp; Peek input fixes, sidebar and command bar polish, opt-out crash reporting, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Windows interaction &amp; sidebar fixes (#944, #945, #946, #955)</strong>: Restores full-width hover reveal and keep-open for the Windows compact top bar (including mixed-DPI cross-monitor coordinates and a top-edge fling-out fallback), lets the hover-expanded Windows sidebar retract after clicking a passive area while keeping it open for inputs and transient menus, fixes Peek <code>Shift+Click</code> (<code>&lt;a target="_blank"&gt;</code>), CJK IME <code>Shift</code>, and <code>kKeyDown</code> <code>Esc</code> handling, and fixes Windows close buttons that intermittently stopped working and lost the close-tab animation when several sidebar trees were mounted.</li>
+        <li><strong>Sidebar, command bar &amp; Little Zan polish (#915, #949, #950, #951, #952, #953, #954, #956)</strong>: Tunes tab close/open motion to 280ms/240ms, matches Arc Semibold (600) input weight in the floating New Tab command bar, raises active Space contrast in dark mode, draws site icons without a backing plate, paints opaque context menus and routes the Space menu through a work-area-bounded popup overlay, draws the footer <code>+</code> button in the Semibold stroke, and makes Little Zan forward unhandled keys and reload on <code>Cmd/Ctrl+R</code>.</li>
+        <li><strong>Crash reporting privacy &amp; pipeline (#938, #942, #948)</strong>: Adds a default-on "Send Crash Reports" switch to Settings (hidden on older hosts without crash reporting), wires Sentry Crashpad crash upload with command-line PII scrubbing and uploads disabled in headless/CI runs, and adds attempt-bound symbol upload to the release pipeline.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.07 MiB</code>, <code>0.5.12-r2 → 0.5.13</code> <code>.zdelta</code> <code>70.24 MiB</code>, <code>-56.4%</code>, built at <code>6c589588</code>) and <code>win32-x64</code> (<code>211.28 MiB</code>, <code>0.5.12-r2 → 0.5.13</code> <code>.zdelta</code> <code>47.74 MiB</code>, <code>-77.4%</code>, built at <code>6c589588</code>) <code>0.5.13-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>edc8d48b</code> and Invar <code>df9364eb</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.12">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.12</span>
+        <time class="cl-date" datetime="2026-12-20">December 20, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Background D3D11 prewarm for Windows cold start, system Acrylic pop-up menus on Windows, Win11 compact top bar &amp; Paper Acrylic parity, Peek &amp; Cmd+T refinements, machine-wide Windows updates, rebuilt M159 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Windows cold-start D3D11 prewarm (#931 / <code>invar#2161</code>)</strong>: Starts a joinable background thread after <code>AcquireProcessSingleton</code> to preload <code>zan_invar_shell.dll</code> and warm up the D3D11 device/pipeline off the browser UI thread, gracefully joins on <code>ProcessExiting</code>, and ensures deferred first-window attach registers UI heartbeat monitoring.</li>
+        <li><strong>Windows pop-up menus with system Acrylic (#925, #922 / <code>invar#2152</code>)</strong>: Switches Windows independent page and sidebar/host pop-up context menus from Liquid Glass to native DWM Acrylic with flash-free solid fallback when unsupported; macOS unchanged.</li>
+        <li><strong>Win11 compact top bar, light Paper Acrylic &amp; frame backdrop parity (#920, #927, #929)</strong>: Scopes Windows compact top bar hover reveal/keep-open to the caption corner, enforces opaque compact header fill and caption-button layer alignment, blends Win11 light Paper Acrylic smoothly across Space swipes (including corner cutouts), and unifies <code>MultiContentsView</code> empty-tab and fullscreen split backdrop visibility between layout and sync.</li>
+        <li><strong>Sidebar stability &amp; Windows flyout docking (#921)</strong>: Fixes a crash (<code>CHECK(current_motion_)</code>) when collapsing the sidebar on an empty tab and removes the 250ms translucent dock flash when pinning the Windows flyout sidebar.</li>
+        <li><strong>Peek &amp; <code>Cmd+T</code> palette (#919, #923, #930)</strong>: Auto-opens cross-site links from Pinned/Favorite tabs in Peek, hardens <code>Shift+Click</code> and <code>Esc</code> handling, adds <code>Cmd/Ctrl+O</code> to promote Peek to a full tab, and aligns <code>Cmd+T</code> keyword matching, ranking, and Row 0 selection with Zen.</li>
+        <li><strong>Windows machine-wide updater (#926, #928)</strong>: Activates versioned Windows machine installs side by side and supports signed on-demand machine updates without UAC prompts.</li>
+        <li><strong>M159 software-compositing crash fix (#936)</strong>: Guards <code>VizProcessTransportFactory::SharedMainThreadRasterContextProvider()</code> against synchronous re-entrancy into <code>DisableGpuCompositing()</code> during <code>EstablishGpuChannelSync()</code> and returns the retried GPU channel host to callers on M159.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.06 MiB</code>, <code>0.5.11 → 0.5.12</code> <code>.zdelta</code> <code>80.30 MiB</code>, <code>-50.1%</code>, built at <code>09256bd9</code>) and <code>win32-x64</code> (<code>211.26 MiB</code>, <code>0.5.11 → 0.5.12</code> <code>.zdelta</code> <code>64.63 MiB</code>, <code>-69.4%</code>, built at <code>09256bd9</code>) <code>0.5.12-r2-m159.0.8154.113</code> hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>edc8d48b</code> and Invar <code>99188b55</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.11">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.11</span>
+        <time class="cl-date" datetime="2026-12-20">December 20, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Unified Cmd+T palette &amp; freed Cmd/Ctrl+K, Windows Little Zan bar &amp; dragging, drag-to-split linger &amp; Change Icon…, rebuilt M159 hosts with all post-0.5.10 fixes</h2>
+      <ul class="cl-items">
+        <li><strong>Unified <code>Cmd+T</code> / <code>Ctrl+T</code> palette &amp; freed <code>Cmd/Ctrl+K</code> (#912)</strong>: Consolidates the legacy <code>Cmd+K</code> Command Bar into the unified <code>Cmd+T</code> palette (adding word-prefix Space switching alongside all 24+ built-in commands) and removes <code>Cmd/Ctrl+K</code> shortcut interception and menu entries so web apps (Slack, Linear, Notion, GitHub, etc.) receive <code>Cmd/Ctrl+K</code> cleanly; retains <code>Cmd/Ctrl+Shift+A</code> Tab Search.</li>
+        <li><strong>Windows Little Zan top bar &amp; window dragging (#913, #914 / <code>invar#2138</code>)</strong>: Mirrors the Windows Little Zan top bar around the native window controls—moving <code>Open in &lt;Space&gt;</code> and Copy URL to the left and placing the Profile tag beside Minimize/Maximize/Close with a left-aligned Space dropdown—and fixes Windows embedded child-window drag handoff so Little Zan, top bar, sidebar, and empty tab surfaces drag smoothly.</li>
+        <li><strong>Sidebar drag-to-split &amp; Space icon menu (#866, #886)</strong>: Requires a 160ms linger in the middle band before arming drag-to-split (keeping quick drag-to-reorder crisp), collapses vacated slots during Split View previews with zero empty gap, renders opaque dragged cards over the sidebar ground in light and dark modes, and adds <strong>Change Icon…</strong> to the Space menu with an icon-anchored Liquid Glass picker.</li>
+        <li><strong>Spaces, Split View, Little Zan &amp; macOS overlay reliability (<code>b4b1fb13</code>, <code>a1772d1e</code>, <code>83667009</code>, <code>ef891b67</code>, <code>d2c7839d</code>, <code>80548865</code> / #896, <code>0f3d26ed</code>, <code>0f0b39a6</code>)</strong>: Ships all post-<code>0.5.10</code> engine fixes—bidirectional active-tab and active-Space sync with per-Space active-tab memory, undo/redo when deleting a Space with a toast hint, split-undo neighbor tab anchor, keeping existing Zan windows behind the source app when opening links into Little Zan on macOS, auto-dismissing overlays before browser commands, discarding pre-hide stale frames on rapid macOS overlay reopen, steady Space header vertical position during collapse, and docked scrollbar gap alignment on empty placeholder tabs.</li>
+        <li><strong>Chromium downgrade snapshot guard (#916)</strong>: Disables Chromium’s enterprise downgrade user-data snapshot restore (<code>DowngradeManagerDelegateImpl::UserDataSnapshotEnabled() = false</code>) so cross-milestone switches never roll back user data to an older snapshot.</li>
+        <li><strong>Engine</strong>: Rebuilt both <code>darwin-arm64</code> (<code>161.05 MiB</code>, <code>0.5.10 → 0.5.11</code> <code>.zdelta</code> <code>89.42 MiB</code>, <code>-44.5%</code>, built at <code>e42557e1</code>) and <code>win32-x64</code> (<code>211.25 MiB</code>, <code>0.5.10 → 0.5.11</code> <code>.zdelta</code> <code>41.70 MiB</code>, <code>-80.3%</code>, built at <code>e42557e1</code>) hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code>, paired with Pion <code>edc8d48b</code> and Invar <code>4c36ec6a</code> (0 post-cut engine commits).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.10">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.10</span>
+        <time class="cl-date" datetime="2026-12-19">December 19, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Chromium Stable 159.0.8154.113 hosts, macOS vibrancy &amp; Win11 Acrylic backdrop, drag-to-split &amp; Arc 32pt split header, native macOS/Win menus, Updating Zan window</h2>
+      <ul class="cl-items">
+        <li><strong>Chromium Stable <code>159.0.8154.113</code></strong>: Switches Zan from pre-release Chromium <code>160.0.8195.45</code> to Stable 159. <strong>Upgrade note</strong>: existing <code>0.5.9</code> users upgrading to <code>0.5.10</code> will have Chromium’s <code>Web Data</code> (form autofill, saved cards, custom search engines) reset; bookmarks, history, cookies, saved passwords, localStorage, extensions, and Spaces stay intact.</li>
+        <li><strong>Translucent window backdrop</strong>: Adds native macOS vibrancy and Windows 11 Acrylic translucent window backdrops with automatic fallbacks.</li>
+        <li><strong>macOS UI responsiveness &amp; anti-flash</strong>: Keeps remote overlay GPU bindings and buffer pools warm while hidden, pre-shows frames with a fail-open compositor lock, adds an incremental Omnibox delta channel, routes overlay menu commands directly to the browser, and fixes VSync wake loss during settling.</li>
+        <li><strong>Sidebar drag-to-split &amp; Split View</strong>: Horizontal tab drag follow with live row displacement, zero-reflow Split View preview layers, Arc-style 32pt split header, per-window <code>Cmd+Z</code> / <code>Ctrl+Z</code> split undo stack, and reduced drag main-thread overhead.</li>
+        <li><strong>Menus, Spaces &amp; Library</strong>: Rebuilt 9-menu macOS menu bar and Windows/Linux Zan Menu with More Tools, Zoom, Full Screen, Print, and Exit; clean Space deletion with red confirmation dialog, Space Rename, Library <code>+</code> Space creation, Liquid Glass icon picker and context menus, and quieter inactive Space icons in Light mode.</li>
+        <li><strong>Updater &amp; reliability (#871)</strong>: Native <code>Updating Zan</code> progress window during relaunch, faster delta/SFX apply, and hardened Windows updater retries, failed-offer recovery, and download stability.</li>
+        <li><strong>Import, Omnibox, Downloads &amp; Little Zan</strong>: Import crash and Safari probe fixes, Omnibox TopSites seeding and live fresh-history queries, stable concurrent download row ordering, and Windows Little Zan window controls.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> (<code>161.0 MiB</code>, <code>0.5.9 → 0.5.10</code> <code>.zdelta</code> <code>145.6 MiB</code>, <code>-9.6%</code>, built at <code>3a9a2240</code>) and <code>win32-x64</code> (<code>211.2 MiB</code>, <code>0.5.9 → 0.5.10</code> <code>.zdelta</code> <code>185.1 MiB</code>, <code>-12.4%</code>, built at <code>cb40f0f4</code>) hosts on Chromium Stable <code>159.0.8154.113</code> (<code>d5259508</code>) hosted on <code>https://engine.zan.bz</code> (UI pins at both host cuts were Pion <code>b6a0dfb7</code> and Invar <code>930e3ac0</code>; shipped release UI libraries built at <code>3f6587e7</code> with Pion <code>d0e3fea1</code> and Invar <code>76c14e8f</code>). Post-cut engine commits (<code>b4b1fb13</code> split-undo anchor, <code>a1772d1e</code> Little Zan window order, <code>83667009</code> Space delete undo/redo, <code>ef891b67</code> collapse header position, <code>d2c7839d</code> empty-tab scrollbar gap, <code>80548865</code> / <code>#896</code> bidirectional active tab and active Space sync) are not in the <code>0.5.10</code> hosts and will ship in the next host rebuild.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.9">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.9</span>
+        <time class="cl-date" datetime="2026-12-19">December 19, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Expanded browser import (Firefox, Safari, Zen, sessions &amp; extensions), crisp macOS UI response, Automatic Picture-in-Picture, rebuilt 0.5.9 Chromium 160.0.8195.45 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Browser import (#781, #788, #790, #793, #794, #796, #797, #798, #800, #802, #814, #825, #826)</strong>: Adds Firefox-family cookies, localStorage, and saved passwords; Safari bookmarks, history, cookies, localStorage, and Full Disk Access guidance; Chromium and Firefox form input history; Zen Browser workspaces, essentials, and pinned tabs; open and pinned tabs from Chromium and Firefox sessions; Chromium site permissions, custom search engines, autofill addresses, and pre-install extension storage copy; checks Chromium IndexedDB version for Arc, Dia, Vivaldi, and Opera; fixes Arc <code>%s</code> keyword searches hijacking their keyword.</li>
+        <li><strong>macOS UI &amp; performance (#823, #827)</strong>: Eliminates the macOS remote UI 8ms wake delay, aligns continuous settling to compositor VSync, and overlaps SyncToken verification for crisp key and overlay response; fixes macOS remote overlay shadow clipping using each card’s explicit shadow outset.</li>
+        <li><strong>Little Zan (#829)</strong>: Opens new-tab and new-window links inside the Little Zan window itself.</li>
+        <li><strong>Automatic Picture-in-Picture (#803)</strong>: Enables Automatic Picture-in-Picture by default, with a Settings switch and a per-site permission row in Site Controls.</li>
+        <li><strong>Window frame, tabs &amp; sidebar (#786, #789, #804)</strong>: Cuts the macOS web card with the window’s continuous corner curve, keeps the closing last tab active until it leaves the strip to avoid white flashes, and stops the sidebar resize bar where the web card’s corners begin.</li>
+        <li><strong>Settings (#801, #811)</strong>: Records keyboard shortcuts on raised keycaps and aligns Settings row buttons and single-line input fields.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> (<code>163.9 MiB</code>, <code>0.5.8 → 0.5.9</code> <code>.zdelta</code> <code>109.1 MiB</code>, <code>-33.4%</code>, built at <code>a463a02a</code>) and <code>win32-x64</code> (<code>212.1 MiB</code>, <code>0.5.8 → 0.5.9</code> <code>.zdelta</code> <code>115.9 MiB</code>, <code>-45.4%</code>, built at <code>2d0360af</code>) hosts on Chromium <code>160.0.8195.45</code> hosted on <code>https://engine.zan.bz</code> with Pion <code>b6a0dfb7</code> and Invar <code>04af5791</code> (#807, #810, #813, #819). Post-cut engine commits (Windows Microsoft Store Firefox import #824 and Little Zan window zoom/history #828, #831) will ship in the next host rebuild.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.8">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.8</span>
+        <time class="cl-date" datetime="2026-12-18">December 18, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Browser import from Chromium and Firefox families, a Space-column Library, on-demand New Tab palette, Chromium 160.0.8195.45 hosts</h2>
+      <ul class="cl-items">
+        <li><strong>Browser import (#750, #761, #766, #772, #779, #780)</strong>: Extended browser import to Chromium-family browsers (bookmarks, history, cookies, localStorage, and IndexedDB) and Firefox-family browsers (bookmarks and history), with official browser icons for each import source.</li>
+        <li><strong>Library (#769, #770, #771, #776, #777, #778)</strong>: Shows each Space as an editable column inside a 416pt Library that replaces the sidebar and pushes the web page aside instead of resizing it, with drag-and-drop and column-menu Space reordering.</li>
+        <li><strong>New Tab &amp; empty canvas (#747, #783)</strong>: Empty tabs no longer show an inline input field; the New Tab palette opens on demand centered on the whole window with a deeper shadow and an opaque light/dark ground over web pages.</li>
+        <li><strong>Sidebar, menus &amp; Spaces (#748, #751, #752, #756, #757, #760, #787)</strong>: Right-clicking an open sidebar, Library, Site Controls, or Little Zan menu scrim dismisses it and opens the menu under the pointer at once; adds <code>Ctrl+1..9</code> (macOS) / <code>Alt+1..9</code> (Windows) Space shortcuts and Space tooltips showing Profile and shortcut; elastic-width overflow Space bar; synchronized Space swipe backgrounds; muted inactive emoji Space icons; breathing favicon loading skeleton; Liquid Glass Update pill.</li>
+        <li><strong>Window frame, extensions &amp; Little Zan (#723, #742, #749, #754, #759, #768, #774)</strong>: Supports Arc-style window drag from top blank web content; draws the web card’s shadow on macOS and beside the docked sidebar; gives extension popups the Zan 12pt rounded frame, soft shadow, and hairline stroke; ships Little Zan permission prompts, editable top-bar domain, and open/close zoom animation; owns Windows shell dialogs by the root of member-profile windows.</li>
+        <li><strong>Settings (#791, #792, #795)</strong>: Gives Profiles and Spaces their own pages beside General, raises the light Settings window’s contrast for the pane, filter field, and selected page, and drops the outline from an off switch’s thumb in Light.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.45</code> (<code>113c1465</code>) with Pion <code>ccda76fd</code>, Invar <code>85603db2</code>, and a <code>0.5.6 → 0.5.8</code> macOS <code>.zdelta</code> patch (<code>142.3 MiB</code>; Windows uses the full <code>212.0 MiB</code> package). Post-cut engine fixes (Firefox cookies/localStorage #781, background last-tab close placeholder #786, Firefox saved passwords #788, sidebar resize bar corner inset #789, and Arc <code>%s</code> keyword search #790) will ship in the next host rebuild.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.7">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.7</span>
+        <time class="cl-date" datetime="2026-12-18">December 18, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">New Tab palette and sidebar polish, Space switching on the mouse wheel, pure Pion updater</h2>
+      <ul class="cl-items">
+        <li><strong>New Tab palette (#739)</strong>: Unified the New Tab palette geometry and frosted glass, added Space selection, and labels results that live in another Space.</li>
+        <li><strong>Sidebar (#725, #730, #732, #733, #738)</strong>: Switches Spaces on a horizontal mouse wheel, shows the tab close button without an enter animation, sharpens the active tab card’s contrast across themes, and sets tab titles, New Tab, Library and Create New at weight 500.</li>
+        <li><strong>Space theme editor (#728)</strong>: Added trackpad scrolling and haptic feedback to the Space theme editor and the Space swipe.</li>
+        <li><strong>Address field (#737)</strong>: Page actions take the field’s corner instead of a circle.</li>
+        <li><strong>Little Zan (#724)</strong>: Breathes a load pill under the domain in place of the full-width loading line and quiets the Profile tag.</li>
+        <li><strong>Settings (#731)</strong>: Names the Chromium Settings entry and adds it to the Command Bar.</li>
+        <li><strong>Updater &amp; installer (#706, #710, #712, #713, #729)</strong>: Moved the release scripts and CI to the Pion updater and deleted the Go updater, retired the NSIS installer and the WebUI update paths, packs the Windows SFX with zstd <code>v0.3.0</code> at level 19, and clears <code>com.apple.quarantine</code> after a verified macOS bundle swap.</li>
+        <li><strong>Website (#736, #740)</strong>: Added the <code>/about</code> page and restored the Boost popover layout, font card padding and disabled key states.</li>
+        <li><strong>Engine</strong>: Reuses the <code>0.5.6</code> <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>b67c1d17</code>) with Pion <code>ccda76fd</code> and Invar <code>8854b58d</code>; the Little Zan permission prompts (#723) and editable domain (#742) need the next host rebuild.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.6">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.6</span>
+        <time class="cl-date" datetime="2026-12-17">December 17, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">macOS text field clipboard fixes, pure Pion Windows installer, Little Zan and Settings polish</h2>
+      <ul class="cl-items">
+        <li><strong>macOS clipboard &amp; text fields (#696)</strong>: Fixed <code>Cmd+V</code> paste and <code>Cmd+C</code>/<code>Cmd+X</code> copy from text fields on the macOS remote GPU host (Invar <code>fbd9b024</code>).</li>
+        <li><strong>Window &amp; sidebar polish (#643, #675, #695, #701)</strong>: Stopped laying out replaced native tabs, pruned them from the accessibility tree, and guarded pinned-tab collapse math; kept the empty page seamless with the Space background; placed the docked sidebar scrollbar in the gap beside the page card.</li>
+        <li><strong>Little Zan (#645, #698)</strong>: Draws on its Space’s frame, zooms out from the clicked link, and stays in front of a starting Zan window.</li>
+        <li><strong>Boosts (#649)</strong>: Loads custom CSS lazily only when needed.</li>
+        <li><strong>Settings (#658, #670, #678, #681)</strong>: Unified Settings switches, Theme picker, buttons, icon buttons, and download progress bar onto native <code>invar/lg</code> controls, and shows update errors directly beneath Updates.</li>
+        <li><strong>Windows installer &amp; updater (#671–#694)</strong>: Ported Zan’s Windows one-click <code>Zan-Setup.exe</code> installer, <code>ZanLauncher.exe</code>, <code>zan-updater</code>, and single-file SFX packaging to pure Pion, verified end-to-end on Windows PF64 acceptance and SFX smoke tests.</li>
+        <li><strong>Website (#669)</strong>: Shows the mobile homepage browser tour as a scaled desktop window.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>b67c1d17</code>) with Pion <code>cc110ccf</code>, Invar <code>fbd9b024</code> and <code>0.5.5 → 0.5.6</code> <code>.zdelta</code> patches (<code>10.4 MiB</code> macOS / <code>16.2 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.5</span>
+        <time class="cl-date" datetime="2026-12-17">December 17, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Nested folders, Space icons and smoother scrolling on macOS</h2>
+      <ul class="cl-items">
+        <li><strong>macOS responsiveness (#640)</strong>: Fixed a freeze that could last 1–2 seconds while scrolling or clicking. Remote GPU frames no longer hold on to the buffers Chromium uses to display the window.</li>
+        <li><strong>Window corners on macOS (#641)</strong>: The dimmed backdrops behind Settings and other dialogs now follow the rounded corners of the browser window.</li>
+        <li><strong>Nested folders (#644)</strong>: Organize sidebar folders inside other folders. Importing from Arc now keeps your folder hierarchy intact.</li>
+        <li><strong>Settings (#647)</strong>: The Folders and Extensions lists in General now render only the rows in and around the viewport, keeping scrolling smooth even with large collections.</li>
+        <li><strong>Favicons (#646)</strong>: At startup, Zan fetches icons for Favorites and expanded folders first and defers remote requests for collapsed folders.</li>
+        <li><strong>Spaces (#642)</strong>: The bottom of the sidebar now shows each Space’s icon. If the icons don’t all fit, Zan switches to dots.</li>
+        <li><strong>Updater (#648, #650)</strong>: The pure Pion implementation of the v1 update protocol now verifies Ed25519 signatures and hashes bundle trees. CI checks that its results match the Go implementation.</li>
+        <li><strong>Website (<code>5be26f80</code>)</strong>: The interactive browser tour now fits phone screens in both portrait and landscape.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>691145d1</code>) with Pion <code>434a5cd2</code>, Invar <code>c89e6f55</code> and <code>0.5.4 → 0.5.5</code> <code>.zdelta</code> patches (<code>9.9 MiB</code> macOS / <code>15.8 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.4">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.4</span>
+        <time class="cl-date" datetime="2026-12-16">December 16, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Little Zan, a native top address bar and smoother resizing on macOS</h2>
+      <ul class="cl-items">
+        <li><strong>Shared GPU on macOS (#613, #615, #617, #626, #631)</strong>: All seven native UI surfaces now share Chromium’s GPU process by default. Zan uses zero-copy CALayer compositing where available and keeps the last frame visible during resizing to prevent blank flashes. Removed the temporary GPU switches.</li>
+        <li><strong>Little Zan (#581, #583, #600)</strong>: Right-click a link and choose <code>Open with Little Zan</code> to open it in a separate small window. Choose a Space from the GPU-rendered top bar. To open links from other apps this way, turn on Little Zan in Settings. It’s off by default.</li>
+        <li><strong>Top Address Toolbar (#589, #601, #605)</strong>: The Arc-style address bar now sits in a frameless, GPU-rendered toolbar built into the browser window.</li>
+        <li><strong>Peek (#597, #620)</strong>: Peek opens without a header again. The card has 12pt corners and three round buttons floating along its right edge. Close it without a second confirmation.</li>
+        <li><strong>Spaces &amp; sidebar (#572, #575, #576, #580, #593, #609, #614)</strong>: Adjust saturation and grain against a background that follows light and dark mode. The icon grid gives emoji more room, and popovers share a consistent shadow. Hover over a Space heading to reveal its menu button or click outside a popover to dismiss it. Removed the right-hand Web App Sidebar and the collapsed icon rail.</li>
+        <li><strong>Windows &amp; shortcuts (#610, #612, #618, #619, #622)</strong>: Windows can shrink to 360 DIP with the sidebar hidden or 380 DIP with it visible, where content permits. On macOS, the traffic lights slide with the sidebar and return to position when you turn off the top toolbar. Fixed a crash when closing a window with the sidebar collapsed. Web pages now receive <code>F1</code> without opening Chrome Help.</li>
+        <li><strong>Windows compositing &amp; input (#565, #579, #584, #585, #595)</strong>: Chromium now composites sidebar and empty-page textures by default. Clicks reach the page as the compact header slides away, and clicking the Arc import card no longer drags the window. Updated Pion and Invar and retired the Win32 texture input workaround for IMEs.</li>
+        <li><strong>Favicons &amp; Chromium experiments (#582, #596, #633)</strong>: Zan can fetch icons by origin and display icons for <code>chrome://</code> pages and extensions. Disabled Chromium’s Canary field trial configuration at build time, along with <code>OmniboxEverywhere</code> and AIM.</li>
+        <li><strong>Updater (#578, #632)</strong>: Fixed update checks when macOS App Translocation launches Zan from a temporary location. Added the first pure Pion updater protocol package and tests against the Go implementation.</li>
+        <li><strong>3D cat &amp; website (#571, #588, #629)</strong>: The new 3D cat icon supports native macOS appearances. Try Peek, Boosts, Library, Space themes and Arc import in the interactive homepage tour. Download links now load from R2 before the page appears.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>00a6dc52</code>) with Pion <code>434a5cd2</code>, Invar <code>c89e6f55</code> (#637) and <code>0.5.3 → 0.5.4</code> <code>.zdelta</code> patches (<code>12.0 MiB</code> macOS / <code>21.0 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.3">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.3</span>
+        <time class="cl-date" datetime="2026-12-16">December 16, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">One-click import from Arc, private windows, editable Spaces and a new look for Peek</h2>
+      <ul class="cl-items">
+        <li><strong>One-click Import from Arc (#505, #518, #524, #531, #532)</strong>: Start from a new tab to bring over Spaces and their icons, pinned tabs, Favorites, bookmarks, settings, Boosts, routing rules, custom search engines and saved passwords. You can opt in to history, preview extensions and follow the import progress.</li>
+        <li><strong>Private windows &amp; Site Controls (#521, #529, #533, #537)</strong>: Open a regular window or a dark Private (Incognito) window from the sidebar when policy allows. Open Site Controls to inspect the connection and TLS certificate, clear data for just that site or uninstall its web app (PWA).</li>
+        <li><strong>Space editing &amp; navigation (#522, #523, #528, #556)</strong>: Rename a Space and choose from 89 icons in the sidebar, Library or Settings. Right-click below the tabs to edit the theme, create a folder, manage Spaces or delete the current Space. Hover over the Space header icon to reveal the collapse arrow, or use Scroll to Bottom to jump to the end of a long tab list.</li>
+        <li><strong>Peek &amp; cross-window dragging (#520, #526, #544, #549)</strong>: Shift-click a link to open Peek at the pointer with its controls in a single 41pt header. Drag a tab out to see a page thumbnail and the destination window’s name, then drop it into another window or back into the original one.</li>
+        <li><strong>Address bar, Library &amp; menus (#527, #530, #558, #561, #566)</strong>: Narrowed the address popover to 360pt and softened its shadow. Added Back beside Library search and removed All Downloads. Menus now follow Arc’s opening and closing timing, with page menus unfolding from the click point. Create New turns from + to × while open, and Reload spins once per press.</li>
+        <li><strong>Toolbar &amp; macOS shortcuts (#562, #564)</strong>: Aligned the sidebar with the Top Address Toolbar and extended the Space theme behind it. On macOS, the traffic lights hide and return with the sidebar. Press <code>⌘S</code> to toggle the sidebar and <code>⇧⌘S</code> to save the page.</li>
+        <li><strong>Page loading &amp; empty windows (#534, #535, #540, #545, #563)</strong>: Built-in pages wait for their modules before drawing to avoid a blank flash on refresh. The empty-window sidebar stays open and the search card hides under overlays. The address bar creates its suggestion popup on demand, and loading animations run only when a native tab or window icon needs them.</li>
+        <li><strong>Windows input &amp; compact header (#536, #541, #548, #555, #557, #559)</strong>: Move the pointer anywhere along the top edge to reveal the compact header. It keeps its theme on empty pages, and closing the last tab leaves the floating sidebar in front. Shared texture views now receive focus, keyboard events and IME input.</li>
+        <li><strong>Updater (#519, #552)</strong>: Added a Pion updater core with signature verification and delta support. Updates now respect system proxies, resume interrupted downloads with HTTP Range requests and report network failures more clearly.</li>
+        <li><strong>Sunset cat &amp; website (#539, #543, #546, #547)</strong>: Introduced the sunset cat logo on macOS, Windows and the web. The new homepage offers an interactive browser tour and explains that Zan requires no account and includes no AI.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>6f4c77c9</code>) with Pion <code>7c524510</code>, Invar <code>0c10e05c</code> and <code>0.5.2 → 0.5.3</code> <code>.zdelta</code> patches (<code>11.7 MiB</code> macOS / <code>20.9 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.2">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.2</span>
+        <time class="cl-date" datetime="2026-12-15">December 15, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Full-sidebar Space creation, two-column Library drawer, trackpad Space swipe, interactive Space theme editor, full-window continuous paper grain and border dragging, persistent empty-tab command bar with default suggestions, Central Icons refresh, unified menu motion, Windows/macOS idle GPU &amp; CPU cuts, and a macOS shutdown crash fix</h2>
+      <ul class="cl-items">
+        <li><strong>Full-sidebar Space creation, two-column Library drawer &amp; trackpad Space swipe (#510, #513, #516)</strong>: Added a full-sidebar Create a Space flow with an Emoji and Central Icon picker, Profile selector, live theme preview, and landing transition; introduced a two-column Library drawer (<code>Downloads</code>, <code>Spaces</code>, <code>Boosts</code>, <code>Archived Tabs</code>) with live search; added two-finger horizontal trackpad swipe across the sidebar to switch Spaces with live adjacent Space preview, gradient and dot interpolation, and edge rubber-band rebound.</li>
+        <li><strong>Interactive Space theme editor &amp; full-window paper grain (#498, #502, #508)</strong>: Added an interactive Space theme palette editor (1–3 draggable color stops, auto/light/dark mode, preset pages, grain and intensity controls with persistence) and extended Space gradients and refined paper grain continuously across the sidebar, 8 DIP frame border, and empty-tab canvas with zero seam.</li>
+        <li><strong>Full frame border drag &amp; persistent empty-tab command bar (#500, #508, #511, #514)</strong>: Enabled window dragging across the entire 8 DIP frame border (preserving resize grips), kept the command bar centered on empty pages, added zero-query default recommendations (open tabs, Favorites, and Most Visited sites, with incognito-safe filtering), and fixed a macOS shutdown crash when unmounting an empty-tab surface.</li>
+        <li><strong>Unified icon system, footer polish &amp; menu motion (#497, #501, #503, #504, #507, #509)</strong>: Switched all 94 app icons to Central Icons with contextual filled states; aligned top-bar controls with macOS traffic lights; consolidated bottom-left Downloads into the Library button with a hover recent-downloads stack, active progress bar, and relative timestamps (<code>updatedMs</code>); replaced the Space indicator with a centered 5-dot stepped sliding carousel; kept footer menus anchored to their buttons across snapshots with Space-tinted rows and unified anchor-unfolding open/close motion across all menus.</li>
+        <li><strong>Idle CPU, GPU, and VRAM reduction (#499, #506)</strong>: Backed off idle watchdog and child responsiveness timers (<code>-79%</code> idle wakeups on macOS, eliminating Windows <code>4.8/s</code> idle wakeups) and released the Windows Invar VSync compositor on demand when no frames are due (<code>invar@03dd56db</code>, bringing hidden-overlay GPU VRAM reclamation to macOS and Windows).</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>a6aee1a5</code>) with Invar <code>03dd56db</code> and <code>0.5.1 → 0.5.2</code> <code>.zdelta</code> patches (<code>10.1 MiB</code> macOS / <code>16.3 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.1">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.1</span>
+        <time class="cl-date" datetime="2026-12-15">December 15, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Idle CPU/GPU/VRAM cuts, in-place Peek dismissal with link-anchored motion, deferred split-drag activation, and Pion/Invar runtime upgrades</h2>
+      <ul class="cl-items">
+        <li><strong>Idle CPU, GPU, and memory reduction (#488, #492, #494)</strong>: Switched tab and Peek loading indicators to <code>ShouldShowLoadingUI()</code> so idle tabs stay at 0 Hz instead of continuously repainting; disabled speculative background renderer preloading by default and backed off idle watchdog/process probes with immediate action wake-ups; enabled on-demand Windows D3D11 glyph atlas growth (<code>-60 MiB</code> startup VRAM), hidden-surface GPU memory reclamation (<code>clear_visual</code>) on macOS/Windows, per-window macOS frame pacing, and bounded Apple font caches.</li>
+        <li><strong>Peek dismissal, motion, and Windows rail sync (#491)</strong>: Dismiss Peek pages with <code>beforeunload</code> prompts in place without promoting to a full tab; added an opaque themed rounded card backing on the first frame, link-anchored <code>0.40×</code> open/close motion with softer <code>0.68</code> backdrop dimming, zero-jump closing from the Confirm pill, deferred <code>beforeunload</code> promotion guards, and Windows VSync-pumped Peek rail rendering.</li>
+        <li><strong>Split View drag activation (#490)</strong>: Deferred sidebar tab activation until a pointer press resolves to a click so dragging an inactive tab into Split View keeps the current active page undisturbed.</li>
+        <li><strong>Native JSON &amp; infrastructure cleanup (#484, #485, #486, #487, #489, #493)</strong>: Migrated all native UI JSON serialization and snapshot parsing to Pion <code>std/json</code> (removing the hand-written <code>SnapJson</code> parser and <code>invar/codec</code> dependency) and retired Windows flyout <code>SetWindowPos</code> and <code>ReleaseCapture</code> host workarounds onto first-class Invar embed primitives.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>7e302bb1</code>) with Pion <code>c5b127c0</code> (<code>pion_rt_trim</code>, SIMD <code>std/json</code> scan, inline <code>Bytes</code>, parallel compile speedups) and Invar <code>9130fe4d</code> (compact 192B/128B node slabs, interned <code>Look</code>/<code>flex::Style</code>, off-thread text shaping across macOS/Windows/Linux, and deferred reveal snapshot release), with <code>0.5.0 → 0.5.1</code> <code>.zdelta</code> patches (<code>9.3 MiB</code> macOS / <code>17.9 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.5.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.0</span>
+        <time class="cl-date" datetime="2026-12-14">December 14, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Site Boosts, native Split View drag &amp; tab tear-off, collapsible left/right Icon Rail, and optional right Web-App sidebar</h2>
+      <ul class="cl-items">
+        <li><strong>Site Boosts &amp; Settings manager (#443, #459)</strong>: Customize any website with live color palette, typography, element Zap picker, and custom CSS, plus a dedicated Boosts management page in Settings with a wide CSS editor.</li>
+        <li><strong>Native Split View drag-and-drop &amp; tab tear-off (#456, #470, #476)</strong>: Drag sidebar tabs onto page edges to open Split View via Chromium's native multi-contents drop target, with a floating upright/sideways drag preview card, center highlight to activate, drag-to-swap/unsplit, and drop outside the window to tear off into a new window at the drop point.</li>
+        <li><strong>Collapsed Icon Rail on left or right (#471, #474, #475)</strong>: Switch Sidebar Style between <code>Expanded</code> and <code>Collapsed</code>, place the 60pt Collapsed rail on the <code>Left</code> or <code>Right</code> edge, and view paired Split View tabs in a unified vertical pill card (with macOS traffic lights tucked into a top strip when the toolbar is hidden).</li>
+        <li><strong>Optional right-edge Web-App sidebar (#469, #473)</strong>: Enable a native 46pt right-edge Web-App icon rail and keep-alive side panel from Settings (off by default; coexists cleanly with Left or Right Collapsed rails).</li>
+        <li><strong>Sidebar &amp; Settings polish (#447, #457, #458, #472)</strong>: Smooth landing transitions when dropping tabs into groups, flicker-free Now Playing &amp; tab audio badges across brief audio pauses, aligned Settings add rows with Enter-to-create (no trailing Add buttons) and whole-row clickable Favorites, and warm-mounted Settings for faster reopen.</li>
+        <li><strong>Platform identity &amp; Peek reliability</strong>: Native macOS <code>zan.icns</code> app icon, Windows taskbar <code>AppUserModelID</code> / relaunch / <code>Sec-CH-UA</code> brand identity, Windows Peek rail click-through &amp; flash-free open/close with refined light/dark neutral surfaces, and Windows webpage context-menu child-HWND sync.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>62dc39f8</code>) with Pion <code>12911f56</code> and Invar <code>491d5c26</code> (retiring Win32 subclassing &amp; <code>DWMWA_CLOAK</code> host workarounds via first-class embed flags and cross-platform pre-show presentation), with <code>0.4.13 → 0.5.0</code> <code>.zdelta</code> patches (<code>11.5 MB</code> macOS / <code>23.7 MB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.13">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.13</span>
+        <time class="cl-date" datetime="2026-12-13">December 13, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Sidebar Now Playing mini-player, expanding address popover, Windows .zdelta updates, and 0-VBlank atomic popups</h2>
+      <ul class="cl-items">
+        <li><strong>Sidebar Now Playing mini-player (#436)</strong>: Compact background audio card above the sidebar footer showing which background tab and Space are playing, with inline mute/unmute, jump-to-tab, and multi-tab stepping; hides automatically with zero height when silent or viewing the active/Split View tab.</li>
+        <li><strong>Expanding address bar popover (#431)</strong>: Clicking the sidebar URL capsule opens a wider expanding address popover over the page edge for easier reading and editing of long URLs.</li>
+        <li><strong>Windows per-machine <code>.zdelta</code> incremental updates (#438)</strong>: Added <code>zdelta-v1</code> delta patching for per-machine Program Files installs on Windows (<code>0.4.12 → 0.4.13</code> downloads <code>15.7 MB</code> instead of <code>216 MB</code>, <code>-92.7%</code>).</li>
+        <li><strong>Windows 0-VBlank atomic popup reveal (#440)</strong>: Upgraded Invar to <code>e24d441b</code> and wired <code>mb_embed_clear_visual</code> + <code>mb_embed_present_now_ex(..., NO_DWM_FLUSH)</code> across overlays, webpage context menus, and hover flyouts — eliminating <code>DwmFlush()</code> stalls (<code>-100%</code>) and cutting warm Command Bar/Omnibox open latency by <code>40–49%</code> on RTX 5080 240Hz.</li>
+        <li><strong>Warm webpage context menu &amp; Omnibox delta sync (#432, #435)</strong>: Added Level-0 warm pooling and pre-estimated bounds for webpage right-click menus (<code>-32.5%</code> warm e2e, zero re-attach), kept Omnibox (<code>Ctrl/Cmd+L</code>) on delta sync instead of 15 KB full snapshots, and extended warm overlay idle reclaim from 30s to 120s (<code>-57%</code> 30s reopen).</li>
+        <li><strong>Settings &amp; popover polish (#437, #439)</strong>: Fixed unintended pointer/hand cursor over blank areas and scrims in Settings, Site Controls, and sidebar context menus; kept Settings open on outside scrim clicks (close via <code>×</code> or <code>Esc</code>).</li>
+        <li><strong>Windows session recovery test reliability (#434)</strong>: Waited for encrypted session journal flush before crash-recovery test kills.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>71034213</code>) with Pion <code>075b10fa</code> and Invar <code>e24d441b</code>, with <code>0.4.12 → 0.4.13</code> <code>.zdelta</code> patches (<code>8.9 MB</code> macOS / <code>15.7 MB</code> Windows).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.12">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.12</span>
+        <time class="cl-date" datetime="2026-12-13">December 13, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Essentials, live site controls, smooth Peek motion, and cleaner overlays</h2>
+      <ul class="cl-items">
+        <li><strong>Essentials (12 cross-Space persistent tabs)</strong>: Upgraded top Favorites into 12 persistent cross-Space Essential tabs with active glow, audio/mute badges, unloaded dimming, and unload, reset, and split actions.</li>
+        <li><strong>Site Controls live permissions &amp; native PWA actions</strong>: Toggle per-site permissions (Camera, Microphone, Location, Notifications, Clipboard) and Install/Open PWAs directly from the Site Controls popover.</li>
+        <li><strong>Pinned Tab unload &amp; reset (<code>Ctrl/Cmd+W</code>)</strong>: Unload active Pinned Tabs on close instead of deleting them, with one-click reset back to the pinned URL.</li>
+        <li><strong>Full Peek motion &amp; native GPU side buttons</strong>: Peek opens and closes with a smooth card-and-backdrop transition from the clicked link, paired with native GPU side buttons to close (with Escape confirmation while typing), expand into a full tab, or drop into Split View.</li>
+        <li><strong>Sidebar multi-selection</strong>: Select multiple tabs in the sidebar with <code>Cmd/Ctrl</code>-click or <code>Shift</code>-click to close, mute, move to another Space, or pair two tabs into Split View in one action.</li>
+        <li><strong>Native GPU Toast alignment &amp; Chromium toast routing</strong>: Routed non-actionable Chromium native toasts (e.g. "Image copied", "Link copied") to Zan's native GPU toast widget with updated dimensions, glow shadow, and durations.</li>
+        <li><strong>Windows right-click &amp; compositor reliability</strong>: Fixed consecutive right-clicks outside the webpage context menu on Windows, fixed loading spinner stalls after hidden surfaces detach and reattach, and eliminated overlay/flyout first-frame flashes with synchronous <code>present_now</code> presentation and updated Invar (<code>2cc98003</code>).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.10">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.10</span>
+        <time class="cl-date" datetime="2026-12-12">December 12, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Preview links in Peek and pick up where you left off</h2>
+      <ul class="cl-items">
+        <li>Right-click a web link and choose <strong>Open link in Peek</strong> to preview it over the current page. You can also Alt-click on Windows or Option-click on macOS.</li>
+        <li>Zan reopens your last session by default and keeps your existing startup preferences. Other profiles restore their tabs when you switch to them.</li>
+        <li>Drag the floating sidebar’s edge to resize it without pinning it. Your chosen width carries over when you pin or unpin the sidebar.</li>
+        <li>Split View now shows paired tabs side by side. Nearby tabs slide into place as you open and close tabs.</li>
+        <li>On Windows, web pages use Zan’s native context menu, and the redesigned installer adjusts its height to fit each step.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.9">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.9</span>
+        <time class="cl-date" datetime="2026-12-12">December 12, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">New Chromium 160 Engine: Smooth Anti-Aliased Web Corners &amp; Soft Shadow, Compact Header Cutout, Live Downloads, Empty Window on Last Tab Close &amp; Opaque Palettes</h2>
+      <ul class="cl-items">
+        <li><strong>Engine</strong>: Chromium <code>160.0.8195.19</code> Stable (<code>31/31</code> minimal patches), rebuilt (<code>0.4.9-m160.0.8195.19</code>); Invar updated to <code>bd068994</code> and Pion to <code>6e7ad618</code>.</li>
+        <li><strong>Smooth Web Card Rounded Corners &amp; Soft Shadow on Windows</strong>: Replaced concave path clipping (which quantized to three grey levels under Skia Graphite 4× MSAA) with analytic rounded-rect clipping (<code>clipRRect</code>) for smooth anti-aliased corners, and added a soft outer card shadow without tinting page edge pixels or drawing on empty windows. Verified in offline Skia pixel tests at <code>100%</code>, <code>125%</code>, <code>150%</code>, <code>175%</code>, and <code>200%</code> display scaling; physical 150% Windows 11 display verification pending on <code>0.4.9</code>.</li>
+        <li><strong>Windows Compact Header Concave Cutout &amp; Seamless Shadow</strong>: Sliding the compact top header down on Windows now preserves the web card's rounded top corners and continuous shadow under its bottom edge instead of cutting the page square. Verified in offline Skia pixel checks at <code>100%</code>, <code>125%</code>, <code>150%</code>, <code>175%</code>, and <code>200%</code> display scaling and automated tests; physical Windows 11 verification pending on <code>0.4.9</code>.</li>
+        <li><strong>Keep Window Open on Last Tab Close, <code>F11</code> Fullscreen Reveal &amp; Tab Lifecycle</strong>: The rebuilt engine ships keeping an empty Zan window open when closing the last tab, edge-hover floating sidebar reveal in <code>F11</code> browser fullscreen (distinguished from HTML5 page fullscreen), updated tab insertion/close-selection/back-without-history behavior, and hiding the host toolbar while displaying a member Profile window. Verified in automated engine tests; interactive Windows 11 verification pending on <code>0.4.9</code>.</li>
+        <li><strong>Opt-In Windows Floating Sidebar Shared-Texture Compositing (<code>--zan-win-texture-embed</code>)</strong>: Behind the opt-in <code>--zan-win-texture-embed</code> flag (disabled by default; pinned sidebars and fallback remain on HWND), floating sidebar rendering on Windows uses DXGI shared-texture compositing with fast rounded corners, full pointer/wheel/cursor/sidebar action forwarding, and startup DXGI adapter LUID binding to Chromium's active GPU. Verified in C++20/Pion automated tests and Windows CI embed smoke; physical Windows 11 GPU memory and visual checks under <code>--zan-win-texture-embed</code> will be measured on <code>0.4.9</code>.</li>
+        <li><strong>Live Downloads Progress, Popover &amp; Toast Notifications</strong>: Zan now observes Chromium downloads to show live progress directly on the sidebar foot Downloads button, open a recent downloads popover above it (supporting pause, resume, cancel, open, and reveal in folder), and display start and completion toasts. Verified in automated engine/UI unit tests and 2× Metal offscreen renders on macOS; interactive Windows verification pending on <code>0.4.9</code>.</li>
+        <li><strong>Opaque Palettes &amp; Empty-Query TopSites</strong>: The address/new-tab panel, Command Bar, and Tab Search palettes now render with 100% opaque solid surfaces so underlying pages do not bleed through. On an empty query in the address/new-tab suggestion panel (<code>Ctrl/Cmd+L</code>, <code>Ctrl/Cmd+T</code>), Zan lists visited TopSites instead of past searches or redundant Switch-to-Tab rows (Command Bar <code>Cmd/Ctrl+K</code> continues to list tabs/Spaces/commands, and Tab Search continues to list open and recently closed tabs). Verified in automated UI tests and 2× Metal offscreen renders.</li>
+        <li><strong>Windows <code>Program Files</code> Update Bridge, Safe Legacy Cleanup &amp; <code>ZANSFX02</code> Signing Support</strong>: Wired the <code>Program Files</code> About update bridge (<code>MachineInstallerMode</code>, root updater selection) and non-elevated cleanup of leftover per-user install shortcuts/entries on <code>Program Files</code> launch, and added Authenticode signing compatibility for <code>ZANSFX02</code> installers. Verified in Go, Node, and C++20 automated tests; interactive Windows 11 upgrade and cleanup will be checked on <code>0.4.9</code>.</li>
+        <li><strong>No Dark-Grey Flash on Tab Switch, Floating Shadows, Presentation Sync &amp; Settings Resize</strong>: Fixed <code>shell_mix_rgba</code> to interpolate in premultiplied alpha so tab switches no longer flash dark grey, fixed floating surface shadow sizing on first open and sidebar-width translation (<code>shell_float_rim</code>), published floating/docked sidebar presentation in the same layout frame to eliminate first-frame margin jitter, and unified Settings' narrow/wide search box into one <code>Field</code> across <code>640pt</code>. Verified in automated UI/engine tests and 2× Metal renders.</li>
+        <li><strong>Profile-Scoped Top Address Toolbar, Settings → About Chromium Version &amp; No Residual Google New Tab Pages</strong>: Stored the top address toolbar preference per regular profile (private/incognito windows still toggle only the current window), displayed the underlying Chromium version in Settings → About, used a hidden empty placeholder on cold startup and new windows while preserving explicitly configured startup URLs (including user-configured <code>chrome://newtab/</code>), and opened Zan's New Tab overlay on single-tab <code>toggleSplit</code>. Verified in automated engine/UI tests and offscreen renders.</li>
+        <li><strong>Known issues</strong>: Floating sidebar width still does not follow the pinned sidebar's width and cannot yet be resized by dragging while floating (follow-up stack ready for the next release). Windows floating sidebar shared-texture compositing remains opt-in behind <code>--zan-win-texture-embed</code> (disabled by default; default floating sidebar still uses HWND). Interactive physical Windows 11 checks for the new <code>0.4.9-m160.0.8195.19</code> engine (150% DPI corners/shadows, compact header cutout, opt-in <code>--zan-win-texture-embed</code> shared-texture floating sidebar and RTX 5080 VRAM baseline, live downloads, <code>F11</code> fullscreen reveal, keep-window-open on last tab close, and <code>Program Files</code> upgrade/cleanup) will be run on the published <code>0.4.9</code> build.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.8">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.8</span>
+        <time class="cl-date" datetime="2026-12-11">December 11, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Signed Windows Program Files Installer, Sidebar &amp; Site Controls, Address Panel Ranking &amp; Sidebar Downloads Button</h2>
+      <ul class="cl-items">
+        <li><strong>Engine</strong>: Reuses Chromium <code>160.0.8195.19</code> Stable (<code>0.4.7-m160.0.8195.19</code>); UI, Windows per-machine installer, and Authenticode code signing release.</li>
+        <li><strong>Windows Per-Machine <code>Program Files</code> Installer &amp; Certum Authenticode Code Signing</strong>: <code>Zan-Setup-0.4.8-win32-x64.exe</code> now installs per-machine into <code>C:\Program Files\Zan\Application</code> (fixed layout instead of <code>%LOCALAPPDATA%\Programs\Zan</code>) with UAC elevation. All Zan Windows binaries (<code>chrome.exe</code>, <code>chrome.dll</code>, <code>zan_invar_shell.dll</code>, <code>zan-updater.exe</code>, <code>ZanLauncher.exe</code>, <code>Uninstall.exe</code>, and <code>Zan-Setup-0.4.8-win32-x64.exe</code>) use SHA-256 Certum Authenticode signing with an RFC 3161 timestamp, while keeping Microsoft's signature on <code>d3dcompiler_47.dll</code>. Verified in automated NSIS/updater/signing tests (<code>node --test scripts/release/*.test.mjs</code>) and on a GitHub Actions Windows runner test build of the signing pipeline; physical Windows 11 UAC prompt and 1Password passkey handshake have not yet been verified interactively and will be checked on the published <code>0.4.8</code> installer.</li>
+        <li><strong>Sidebar Top Row, Two-Action Address Bar &amp; Unified Site Controls Panel</strong>: Removed the bookmark star and pinned extension icons from inside the address bar—leaving only Copy Link and Site Controls so domains remain readable in narrow sidebars—moved pinned extension shortcuts to the top toolbar beside Reload (removing the redundant Extensions layers button), and replaced the Site Settings link with a unified Site Controls popover containing four quick actions (Bookmark, Copy URL, Find in Page, Developer Tools), an Extensions icon grid with <code>+</code> to open extension management, a Site Settings row, and a <code>Secure</code> / <code>Not Secure</code> / <code>Site Info</code> / <code>Internal</code> status footer. Verified in automated UI tests (<code>zan_shell 124/124</code>, surface leak gate <code>8/8</code>) and offscreen Metal 2× renders across 240pt and 260pt Light and Dark layouts; live extension-popup anchor placement in Chromium has not yet been tested interactively.</li>
+        <li><strong>Sidebar Foot Downloads Button</strong>: Added a one-click Downloads icon button beside Library in the sidebar foot that opens <code>chrome://downloads</code>. Verified in automated UI tests and offscreen Metal 2× renders on macOS; not yet tested interactively on Windows.</li>
+        <li><strong>Address Panel Ranking, Case-Insensitive Search Deduplication &amp; URL Preview</strong>: Visited sites, bookmarks, and open tabs now rank ahead of generic search suggestions in the address panel, search suggestions that differ only by case (including Unicode case folding) are collapsed to one row, and stepping onto a long URL places the caret at the start so the domain stays visible instead of scrolling to the query tail. Verified in automated UI tests and offscreen Metal 2× renders on macOS; not yet tested interactively on Windows.</li>
+        <li><strong>Settings Browsing Data &amp; Privacy Card &amp; Search Contrast</strong>: Added a Browsing Data &amp; Privacy card under Settings → General with direct rows for History, Downloads, Bookmarks, and Chromium Privacy Settings, and fixed no-match search contrast. Verified in automated UI tests and offscreen renders.</li>
+        <li><strong>Known issues</strong>: Upgrading from <code>0.4.7</code> (installed in <code>%LOCALAPPDATA%\Programs\Zan</code>) to <code>0.4.8</code> (<code>C:\Program Files\Zan</code>) requires running <code>Zan-Setup-0.4.8-win32-x64.exe</code>; automatic in-app UAC elevation for per-machine Windows updates is still in progress. Engine-dependent fixes already merged on <code>main</code> (keeping windows open on last tab close, <code>F11</code> browser fullscreen floating sidebar reveal, and Windows DXGI shared-texture compositing) are not active on the reused <code>0.4.7-m160.0.8195.19</code> engine and will ship in the next engine build. Existing <code>0.4.7</code> known issues remain unchanged in this release.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.7">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.7</span>
+        <time class="cl-date" datetime="2026-12-11">December 11, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Floating Sidebar &amp; Page Frame Alignment on Windows, Top Separator Fix, Immediate Tab Sound State &amp; Space/Folder Crash Recovery</h2>
+      <ul class="cl-items">
+        <li><strong>Engine</strong>: Chromium <code>160.0.8195.19</code> Stable (<code>26/26</code> minimal patches), rebuilt; Invar updated to <code>574cc00b</code>.</li>
+        <li><strong>Floating Sidebar &amp; Page Frame Padding on Windows</strong>: The floating sidebar now anchors directly to the window frame (4 DIP from the left, top, and bottom edges; 5 DIP in browser fullscreen) while the page card keeps 8 DIP padding on all four sides (0 DIP in browser fullscreen), so the floating sidebar cleanly overlaps the page card instead of sitting inside it. Hovering inside the leftmost 8 DIP of the page no longer falsely opens the floating sidebar. Verified on a physical Windows 11 PC at 150% display scaling (144 DPI) at even and odd window positions (<code>X=210</code> and <code>211</code>), maximized, and with DevTools docked left, bottom, and right: floating sidebar margins <code>6/6/6 px</code> (<code>4.0 DIP</code>), zero pixels of page-color bleed along left, top, and bottom edges (checked on 8× corner crops), and <code>3/3</code> in-page leftmost-8-DIP probes staying quiet; 100%, 125%, and 175% physical displays were not measured, and macOS was not re-measured.</li>
+        <li><strong>Extra 1 DIP Top Content Separator in Empty Page Frame</strong>: When the top toolbar is hidden and no auxiliary bar is open, Chromium no longer reserves or draws the 1 DIP content separator line above the page frame. Verified on a physical Windows 11 PC at 150% display scaling: in a maximized window the top 12 rows (<code>y=0..11</code>) are uniform frame background with no gray separator line and the page card begins at <code>y=12</code> (<code>12/12/12/12 px</code>, exact <code>8.0 DIP</code> on all four sides).</li>
+        <li><strong>Tab Sound Shown Immediately</strong>: Zan now subscribes to Chromium 160's tab audio state change notifications so muting, unmuting, or starting/stopping sound refreshes the sidebar's speaker button and Mute Tab menu item right away instead of waiting for the next unrelated tab change. Verified in automated engine tests (<code>v036_engine_batch_test.py</code>) and macOS M160 Gate 0; not yet tried interactively with live audio playback in the running browser on macOS or Windows.</li>
+        <li><strong>Restored Tabs Keep Their Space and Folder</strong>: Each tab's Space and folder membership is recorded in Chromium's native session journal so tabs recovered after an unexpected quit return to the Space and folder they belonged to. Verified in real-browser unexpected-quit recovery on macOS (clean first-write <code>SIGKILL</code> followed by relaunch) and automated unit tests; not tried on Windows.</li>
+        <li><strong>Settings Profile Rename Handoff</strong>: Clicking Rename on one profile in Settings while another profile's name is already being edited moves the single rename editor to the newly chosen profile instead of binding one text field to two rows. Verified in automated interface unit tests (<code>settings_rows_test.pion</code>); not tried in the running browser.</li>
+        <li><strong>Known issues</strong>: On Windows, while page-color bleed along the straight edges is gone, all four rounded corners of the floating sidebar window are still region-clipped without a soft transparent edge (shared-texture compositing is on a separate track). In <code>F11</code> browser fullscreen on Windows, moving the pointer to the left screen edge (<code>x=0..3</code>) does not open the floating sidebar (reproduced at 150% scaling on both <code>v0.4.6</code> and <code>v0.4.7</code> whether entering fullscreen docked or collapsed; maximized and ordinary windows work normally). The floating sidebar's width still does not follow the pinned sidebar's and cannot be resized by dragging while floating. For automatic recovery after an unexpected quit, only the first profile opened on a cold start is eligible, command-line launches with URLs are not restored automatically, and a quit before the initial session write completes (~10 seconds) may not recover. Keys pressed after <code>Cmd+T</code> before the Command Bar becomes active can still miss it, and the <code>v0.4.3</code> first-key fix on Windows remains covered by automated tests only.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.6">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.6</span>
+        <time class="cl-date" datetime="2026-12-11">December 11, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Tabs Restored After an Unexpected Quit, Local Diagnostics, Settings, Floating Sidebar Margins, Extensions Panel, Folders &amp; Context Menus</h2>
+      <ul class="cl-items">
+        <li><strong>Engine</strong>: Chromium <code>160.0.8195.19</code> Stable (<code>23/24</code> minimal patches), rebuilt.</li>
+        <li><strong>Local Diagnostics</strong>: Zan records the interface's slow frames on your computer: a frame of the sidebar, a menu, the address panel, the Command Bar, tab search, Settings, the new tab page or a toast whose work took longer than one refresh of the display it is on (60 Hz is assumed when the rate is not known). A record is numbers only: the time, the surface, which of a few fixed actions came just before it (switching tabs, opening a menu, resizing and the like), how long the frame took and how long it had. Records are kept for up to seven days and take at most 4 MiB. Settings → About → Local diagnostics previews an export (how many frames, from which dates, how large) and saves it as one JSON file where you choose. Zan does not upload or send the records or the file, and neither holds addresses, page titles, anything typed or profile names; the file adds the Zan version, the system's version and the display's scale and refresh rate. This release records interface frames only: stalls of the browser's main thread, a GPU or page process that stops responding and crash reports are not recorded yet, and the preview says they are unavailable; they are to come in later releases. What recording costs: three interleaved rounds of scrolling a sidebar of 100 tabs measured −2.6%, −2.8% and +3.9%, no consistent slowdown. Verified in the interface's own tests and offscreen renders on macOS, and in tests of the storage and the export on macOS and on the Windows CI machine; an export has not been made in the running browser on either system.</li>
+        <li><strong>Tabs After an Unexpected Quit</strong>: Opening Zan again after it quit unexpectedly restores the windows and tabs it had, pinned tabs included. After two unexpected quits in a row the second start does not restore by itself and opens a new tab; <code>Cmd/Ctrl+Shift+T</code> brings the tabs back. Private windows are not restored. This covers opening Zan again directly; the starts it does not cover are under Known Issues. Tried in the app on macOS, started as a user starts it: the restore, two unexpected quits in a row, and the cold start (median of five on one machine: 376 ms before, 370 ms now). Not tried on Windows.</li>
+        <li><strong>Floating Sidebar Margins</strong>: While the sidebar floats, its content keeps 8 on both sides; it had 8 on the left and 2 on the right, against the edge. The top row's window-drag area no longer reaches over the Back button (measured in offscreen layout). Compared pixel by pixel in offscreen renders on macOS, where the pinned sidebar is unchanged from <code>v0.4.5</code>; measured as 8 and 8 in real pixels on the Windows CI machine at 100% display scaling, with a candidate build of the interface on an earlier engine. Not verified on a physical Windows display.</li>
+        <li><strong>Tab Audio Button</strong>: An ordinary or pinned tab's row shows its speaker button beside the favicon while the tab is playing or muted, and a muted tab keeps it once its sound has stopped, so that it can be unmuted; the button sat at the end of the row and went away when a muted tab fell silent. Essentials, which are icons only, have no such button. Muting a tab does not select or drag it. Verified in the interface's own tests and offscreen renders on macOS. In the running browser the button shows a change late (see Known Issues).</li>
+        <li><strong>Patch Updates While Zan Is Running, on a Mac</strong>: The updater takes the small patch again when it checks for an update while Zan is running. It was turning the patch down and downloading the full package: a running Chromium on macOS keeps a second link to its own executable, for verifying its code signature, and the updater took the installed app for altered. The fix is in the updater that <code>v0.4.6</code> installs, so the first update to gain from it is the one after <code>v0.4.6</code>. Measured in the app on a Mac, with the signed <code>v0.4.3</code> running and the production update manifest: the updater as shipped fetched the full package, 185,734,160 bytes; the fixed one fetched the patch, 7,559,058 bytes, for the same signed result (downloaded and verified, not installed). Updates after <code>v0.4.6</code> have not been measured in use. Windows has no such second link; no download was measured there.</li>
+        <li><strong>Settings</strong>: Settings keeps its layout (the sidebar with search and three pages, the content pane, the cards of rows) and is redone inside it. Icons are one kind, a line glyph, and the accent color marks state only: a switch that is on, focus, download progress, the profile or Space in use. In the cards of Profiles, Spaces, Folders, Favorites and Extensions a row leads with an avatar or an icon; the profile or Space in use carries a check badge where the word "Active" was; a row's actions (switch, rename, delete, remove, add the current tab) are icon buttons that say what they do in a tip; adding is one band at the foot of the card. Theme is one segmented control. Settings fades in (120 ms) and rises (200 ms) as it opens, and the mark of the selected page slides to the page picked (120 ms); under reduced motion only opacity changes. General has a new Extensions card: a row for each enabled extension that has a toolbar button, with a switch for showing it in the sidebar, and Manage Extensions. In About, Source opens the repository, Open-Source Notices and Report an Issue are new, a download shows a progress bar and a failed check offers Retry. The panel is up to 624 tall where the window leaves it the room (it was 560), and in a narrow window the pages are a strip across the top with the same sliding mark. Rendered offscreen on macOS, with a mock host. The interface's automated tests and the Win32 embed smoke passed on the Windows CI machine. Not verified in the running browser on either system.</li>
+        <li><strong>Extensions Panel and Pinned Extensions</strong>: The Extensions button opens a panel anchored to the button; opening and closing it leaves the address bar and the tab list where they are. When the address bar is in the sidebar, pinned extensions sit in the address row, and when they no longer fit the whole group moves to rows below the address, above the tabs, with the address staying in place; when the native toolbar holds the address bar, they are always in the rows below. Each extension has a pin control, where the browser allows pinning, and a More options button that opens its details page. Verified in the interface's own tests and offscreen renders on macOS; not tested on Windows hardware.</li>
+        <li><strong>Folders</strong>: In the default look a folder's face takes the browser's accent color; tinted Spaces keep theirs. A closed folder that holds the current tab shows three dots on its face, and the current tab stays visible and clickable under it, at the indentation it has in the open folder. Opening and closing a folder takes 300 ms with standard motion (reduced motion is respected), and reversing midway shortens the way back. Verified in the interface's own tests and offscreen renders on macOS, measured against a reference browser there; not tested on Windows hardware.</li>
+        <li><strong>Tab and Folder Context Menus</strong>: A tab's or a folder's context menu opens where it was asked for, at the pointer or, from the keyboard, at the row. A folder has a menu of its own: Add Active Tab (not offered while the current page is blank or the new tab page), and Unpack Folder or Remove Folder; removing a folder that holds saved links says which links will be deleted and can be cancelled. The menus stay inside the sidebar for now. Verified in the interface's own tests and offscreen renders on macOS; not run in the Windows browser.</li>
+        <li><strong>Known Issues</strong>: After an unexpected quit, only the first profile opened on a cold start is eligible for automatic recovery: a window of another profile opened while Zan is already running is not restored. Tabs are not restored automatically either when Zan is started with addresses on the command line, which is how a link clicked in another app starts it on Windows; if Zan quits before the mark of the unexpected quit has been written to disk, usually within about the first ten seconds after starting, it may not be able to restore automatically; on macOS a link clicked in another app may restore the earlier tabs and open the link in front, which has not been verified on a Mac; restored tabs do not go back to the Space or folder they were in yet (that fix is approved and waiting to be verified). The floating sidebar's width does not follow the pinned sidebar's, and it cannot be resized by dragging while it floats (still in the works). On Windows, while the sidebar floats, a strip of the page shows along its left and bottom edges, in the page's own color (a dark edge over a dark page): about 4 and 3 physical pixels at 150% display scaling, on a Windows 11 PC, and 2 and 2 at 100%, on the Windows CI machine, measured on the released <code>v0.4.5</code>; 125% and 175% were not measured. All four of its rounded corners are jagged there: the window's outline is cut to its shape, with no soft edge. The pinned sidebar shows no strip. The fixes for both need the next engine build and are in the works; the corner pairing of <code>v0.4.5</code> is still to be confirmed on Windows. When a tab is muted or unmuted, or starts or stops playing, the change takes effect at once, but the tab's speaker button and the Mute Tab item of its menu show it only after the next other change to a tab, such as switching tabs: Chromium 160 reports a tab's sound changes in a notification of their own, and Zan does not take it yet (reproduced in the real browser on Windows, for the menu item and for the speaker button; expected to be the same on macOS, going by the cause, and not measured there; it comes with Chromium 160, which Zan has been on since <code>v0.4.0</code>, and is not new in this release); the fix needs the next engine build. On a Mac, the update to <code>v0.4.6</code> from a <code>v0.4.5</code> that is running is expected to download the full package, not a patch: this download is chosen by the updater installed with <code>v0.4.5</code>, which turns the patch down while the browser runs; the update itself installs as usual, and this download has not been measured. From <code>v0.4.6</code> on, a check while Zan is running uses the patch again. Keys pressed after <code>Cmd+T</code> but before the Command Bar is the active window can still miss it. The <code>v0.4.3</code> fix for the first key on Windows is still covered by automated tests only.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.5</span>
+        <time class="cl-date" datetime="2026-12-11">December 11, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Add Profile Crash Fix, Floating Sidebar Corners &amp; Sidebar Menus</h2>
+      <ul class="cl-items">
+        <li><strong>Engine</strong>: Chromium <code>160.0.8195.19</code> Stable (<code>22/24</code> minimal patches), rebuilt.</li>
+        <li><strong>Add Profile Crash</strong>: Adding a profile in Settings no longer makes the browser quit (<code>v0.4.0</code> through <code>v0.4.3</code>). Tried in the app on macOS on this release's engine; not verified on a Windows machine.</li>
+        <li><strong>Internal Checks</strong>: When certain internal checks of Chromium fail, the ones Chromium itself does not yet treat as fatal in release builds, the whole browser no longer quits.</li>
+        <li><strong>Floating Sidebar Corners on Windows</strong>: The floating sidebar's panel and its shadow are given the same corner radius, 12, so that the page does not show through outside the rounded corners. What was tried, on a Windows test machine at 100% display scaling, was the old panel cut to the old shadow's radius of 8; the pairing at 12 that ships is still to be confirmed there, and on a physical display at 150%.</li>
+        <li><strong>Sidebar Menus</strong>: The keyboard focus ring is drawn whole (it was cut down to four corner arcs); separators line up with the menu rows; a menu opened with the mouse no longer highlights its first row, and shows the focus once you move with the keyboard; the tab's context menu can be walked with the arrow keys; in More Spaces the keyboard reaches the Spaces below the visible ones; Escape returns the focus to where the menu was opened from. Checked in the interface's own tests and offscreen renders; not yet exercised in the running Windows browser.</li>
+        <li><strong>Address Panel</strong>: The floating address panel (address-bar focus, <code>Cmd+L</code>, <code>Cmd+T</code>) is centered in the browser window and follows its width: about 90% of a narrow window, and at most 750 wide, where it stopped at 640. Its corners are rounder (15, were 12) and its results have a wider margin (16, was 12).</li>
+        <li><strong>Return in an Empty New Tab Panel</strong>: Return with nothing typed, or only spaces (full-width ones too), keeps the new tab address panel open with its field focused; it opened an empty tab and closed the panel.</li>
+        <li><strong>New Tab Row</strong>: The New Tab row in the sidebar opens the address panel first and adds the tab once a new address is confirmed; it added an empty tab at once.</li>
+        <li><strong>Settings</strong>: A switch that is on is drawn in its full color, not a pale wash. The project card in About lists the License and the Source.</li>
+        <li><strong>Known Issues</strong>: After an unexpected quit the next start does not restore the tabs by itself (a fix is in review). The floating sidebar's right margin is too small, its width does not follow the pinned sidebar's, and it cannot be resized by dragging while it floats (a fix is in the works for the next release). The floating sidebar's rounded corners on Windows are still jagged. Keys pressed after <code>Cmd+T</code> but before the Command Bar is the active window can still miss it. The <code>v0.4.3</code> fix for the first key on Windows is still covered by automated tests only.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.3">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.3</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Reduced Memory Growth After Closing Windows &amp; First Key on Windows</h2>
+      <ul class="cl-items">
+        <li><strong>Reduced Memory Growth</strong>: In <code>v0.4.2</code> memory grew each time a window was closed and each time the Command Bar (<code>Cmd+T</code>) was reclaimed after being hidden for about 30 seconds, adding up over a long session. Measured in the released macOS apps, on one machine with one script: opening and closing a window 50 times added about 27 MB in <code>v0.4.2</code> and about 0.01 MB in <code>v0.4.3</code>; over 6 reclaims of the idle Command Bar, <code>v0.4.2</code> grew each time and <code>v0.4.3</code> showed no continued growth. Not measured on Windows.</li>
+        <li><strong>First Key on Windows</strong>: A key pressed as soon as the Command Bar becomes active is no longer dropped. Covered by automated tests only; not yet confirmed by hand on a Windows PC.</li>
+        <li><strong>Known Issues</strong>: Keys pressed after <code>Cmd+T</code> but before the Command Bar is the active window can still miss it.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.2">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.2</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Smaller Downloads, Update Progress &amp; Hover Sidebar Fixes</h2>
+      <ul class="cl-items">
+        <li><strong>Download Size</strong>: The Windows installer is 164.6 MB (240.3 MB in <code>v0.4.1</code>) and the macOS DMG 189.5 MB (219.4 MB). From <code>v0.4.1</code>, the updater normally downloads a 16.8 MB patch on Windows or an 11.0 MB patch on macOS.</li>
+        <li><strong>Update Progress</strong>: Settings → About shows the download's percent with its version and size (or "Downloading…" when the size is not known), then "Preparing update…", in place of a long "Checking…". It takes effect for the update after <code>v0.4.2</code>, not the update to it.</li>
+        <li><strong>Hover Sidebar on Windows</strong>: The floating sidebar no longer collapses when the pointer is thrown to the screen edge beside it, no longer shifts its content off the window edge at the moment it is pinned, and can be revealed again after it is collapsed from its own button.</li>
+        <li><strong>Windows Identity of the Browser Process</strong>: The browser's own executable carries Zan's product name and icon in its file properties.</li>
+        <li><strong>Known Issues</strong>: Keys pressed after <code>Cmd+T</code> but before the Command Bar is the active window can still miss it; on Windows a key that arrives before the bar's first frame can still be lost.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.1">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.1</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">First Key After Cmd+T</h2>
+      <ul class="cl-items">
+        <li><strong>Command Bar on macOS</strong>: Once the bar opened by <code>Cmd+T</code> / <code>Cmd+L</code> is active, the first character reaches the field even before its first frame.</li>
+        <li><strong>Known Issues</strong>: Keys pressed within a fraction of a second of <code>Cmd+T</code>, before the Command Bar is the active window, can still miss it; on Windows a key that arrives before the bar's first frame can still be lost. The update-status, Windows browser-executable and Windows installer-size issues of <code>v0.4.0</code> remain.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.0</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Chromium 160, Working Copy URL Button &amp; Site Security State</h2>
+      <ul class="cl-items">
+        <li><strong>Chromium 160</strong>: Engine updated to <code>160.0.8195.19</code> Stable.</li>
+        <li><strong>Address Bar</strong>: The hover copy button copies the current URL, and the address-bar icon reflects the site's live security state.</li>
+        <li><strong>Toasts</strong>: Full soft shadow, and the light/dark theme of the window they belong to.</li>
+        <li><strong>Command Bar &amp; Settings</strong>: The caret in <code>Cmd+T</code> / <code>Cmd+L</code> is as tall as the text; opening Settings at a section no longer lights the search field.</li>
+        <li><strong>Windows File Identity</strong>: The launcher, updater, and installers carry Zan's name, version, and icon in their file properties.</li>
+        <li><strong>Input Methods on Windows</strong>: Windows input methods can position their candidate list below the line being composed.</li>
+        <li><strong>Known Issues</strong>: While an update downloads, Settings → About shows "Checking…" until it finishes; the first character typed right after <code>Cmd+T</code> can be lost; the browser's own executable still shows Chromium's name and icon in its file properties. The Windows installer is 240 MB (161 MB in <code>v0.3.8</code>).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.8">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.8</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">App Menu &amp; Plain About Page</h2>
+      <ul class="cl-items">
+        <li><strong>App Menu</strong>: A <code>...</code> button at the start of the sidebar's top row on Windows opens the browser's main menu, with arrow-key navigation. It shows wherever the top row has room for it.</li>
+        <li><strong>About Page</strong>: Plain descriptions of Zan and of automatic updates; the page fits its dialog, with its last row no longer cut off.</li>
+        <li><strong>Known Issues</strong>: The first character typed right after <code>Cmd+T</code> can be lost; the address-bar hover copy button does not copy on this engine build (use <code>Cmd/Ctrl+Shift+C</code>), and a toast may not match its window's theme.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.7">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.7</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Inline URL Autocomplete in the Command Bar</h2>
+      <ul class="cl-items">
+        <li><strong>Inline URL Autocomplete</strong>: In <code>Cmd+T</code> / <code>Cmd+L</code>, typed prefixes complete to the best matching URL, arrow keys preview a suggestion in the field, a "Switch to tab" pill marks open tabs, and Undo/Redo steps through the typed draft.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.6">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.6</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Sidebar Layout, Centered Command Bar &amp; Sidebar Scale</h2>
+      <ul class="cl-items">
+        <li><strong>Sidebar Entry Points</strong>: Library button at the bottom of the sidebar, a <code>+</code> menu to create a Space, Folder, or Tab, and site settings from the address bar.</li>
+        <li><strong>Sidebar Layout and Controls</strong>: Adaptive Essentials grid, folder indentation, title fade, hover-revealed Clear controls, all-Space bottom switcher, collapsible pinned section, and wider shadow clearance around rows and menus.</li>
+        <li><strong>Window-Centered Command Bar</strong>: <code>Cmd+T</code> / <code>Cmd+L</code> open a floating bar centered in the window, with pointer hover kept apart from keyboard selection.</li>
+        <li><strong>Profile Isolation</strong>: After switching Profile, Undo no longer brings back the previous Profile's draft, and the Settings filter resets.</li>
+        <li><strong>Sidebar Scale</strong>: Pinned tabs, folders, and saved bookmarks are virtualized together with Today tabs, so mounted rows follow the viewport height.</li>
+        <li><strong>Per-Window Theming &amp; IME Isolation</strong>: The sidebar and overlays follow their own window's light/dark theme, and in-progress IME text is discarded at once across Profile switches and overlay sessions.</li>
+        <li><strong>Release Notes</strong>: This page, plus a What's New link in Settings → About.</li>
+        <li><strong>Known Issues</strong>: The address-bar hover copy button is visible but does not copy on this engine build (use <code>Cmd/Ctrl+Shift+C</code>); with windows in different themes, a toast may not match its window.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.5</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Cloudflare R2 Distribution &amp; Hardened Release Pipeline</h2>
+      <ul class="cl-items">
+        <li><strong><code>zan-surf.pages.dev</code> Distribution</strong>: Migrated direct downloads and automatic update feeds to Cloudflare Pages and R2 with tag-only GitHub releases.</li>
+        <li><strong>Verified Downloads &amp; Updates</strong>: Signed and notarized macOS Apple Silicon DMGs, SHA-256 verified Windows x64 NSIS installers (<code>SHA256SUMS.txt</code>), and Ed25519-signed update manifests (<code>latest.json</code>) whose SHA-256 and byte-size metadata verify archives and incremental <code>.zdelta</code> updates.</li>
+        <li><strong>Release Pipeline Reliability</strong>: GET-only R2 state probing with idempotent retries, CI build artifact reuse, and retried artifact downloads.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.4">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.4</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Pure Pion + Invar Native GPU Shell, Extensions &amp; 240Hz Windows</h2>
+      <ul class="cl-items">
+        <li><strong>Native GPU Shell (Default)</strong>: Replaced the legacy WebUI/React shell with Metal (macOS) and D3D11 (Windows) GPU rendering across the sidebar, Command Bar (<code>Cmd+T</code> / <code>Cmd+L</code> with live Chromium <code>AutocompleteController</code>, and <code>Cmd+K</code> for commands), Tab Search, Settings, Space-tinted Toasts, and right-click context menus.</li>
+        <li><strong>Extensions &amp; In-App Updater UI</strong>: Pinned MV3 extension toolbar with live badges and overflow tray, Settings → About Software Update card, sidebar Restart pill, and <code>Ctrl/Cmd+Shift+C</code> quick copy current URL.</li>
+        <li><strong>100+ Tab Performance &amp; Windows 11 Polish</strong>: Virtualized Today tab list, bounded per-site favicon shards, streaming JSON snapshot decoder, warm-parked overlays, 240Hz VSync frame pump, and 150% DPI corner-seam and Compact Mode flyout fixes.</li>
+        <li><strong>Removed</strong>: The drag-out-of-sidebar tab tear-off and the menu's Install App from v0.3.3's WebUI shell; Zan's native shell has no entry point for them yet.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.3">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.3</span>
+        <time class="cl-date" datetime="2026-12-07">December 7, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Inset Frame, Auto-Archive &amp; 31× Faster Patch Application</h2>
+      <ul class="cl-items">
+        <li><strong>Workspace Controls</strong>: Inset rounded frame, Split View swap/ratio, configurable global shortcuts, tab tear-off, PWA install, 12h idle Today auto-archive, and two-column Zan Settings.</li>
+        <li><strong>Updater &amp; Stability</strong>: 31× faster <code>.zdelta</code> patch application via block caching, buffered writes, and parallel copy/hash; smaller patch generation with Gear CDC anchors; macOS Passkey provisioning support; and crash-restart stability fixes.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.1">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.1</span>
+        <time class="cl-date" datetime="2026-12-07">December 7, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Ed25519 Delta Updater, Compact Chrome &amp; Rebranding</h2>
+      <ul class="cl-items">
+        <li><strong>Incremental Auto-Updater</strong>: Cross-platform <code>zan-updater</code> verifying Ed25519 manifests and applying compact <code>.zdelta</code> binary patches from Cloudflare R2.</li>
+        <li><strong>Compact Chrome</strong>: Default compact mode, Windows auto-reveal topbar, smooth tab pointer dragging, and Zan UI branding across locales.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.0</span>
+        <time class="cl-date" datetime="2026-12-07">December 7, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Initial Chromium 159 Desktop Shell</h2>
+      <ul class="cl-items">
+        <li><strong>Browser Workspace Foundation</strong>: Vertical sidebar, Spaces, Favorites, Folders, pinned tabs, Split View, native Peek widget, window-level <code>Cmd+K</code> overlay, macOS hardware entitlements, and Windows default-browser registration.</li>
+      </ul>
+    </article>
+  </main>
+
+  <footer class="foot">
+    <span class="foot-note">Zan is open source under the MIT license.</span>
+    <nav class="foot-nav" aria-label="More">
+      <a href="/about">About</a>
+      <a href="https://github.com/AFK-surf/zan/blob/main/CHANGELOG.md">Full changelog</a>
+      <a href="https://github.com/AFK-surf/zan">GitHub</a>
+    </nav>
+  </footer>
+</body>
+</html>

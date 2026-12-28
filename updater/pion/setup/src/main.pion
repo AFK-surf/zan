@@ -1,0 +1,6 @@
+///| The install scope is fixed at build time, including the extracted Uninstall.exe.
+import "zan_updater_core"
+
+pub fn main(w : World) -> Int {
+  zan_updater_core::setup_main(w, None)
+}

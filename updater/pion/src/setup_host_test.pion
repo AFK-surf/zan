@@ -1,0 +1,121 @@
+import "fs"
+import "os"
+import "term"
+import "win_ops"
+
+test "Setup host preserves raw UAC parameters and refuses an elevation loop" {
+  let exe = "C:\\Setup Folder\\安装.exe"
+  let system = "C:\\Windows\\System32"
+  for tail in ["", "/S  /D=C:\\Two   Spaces\\Zan", "--uninstall _?=C:\\A  B", "--dir \"a b\"\t--no-desktop"] {
+    let raw = "\"" + exe + "\"\t" + tail
+    let opts = setup_args([], raw)
+    let mut calls = 0
+    let run = fn(path : String, params : String, flags : win_ops::ElevateOptions) -> Result[Int, win_ops::WinOpsError] {
+      calls += 1
+      debug_assert(path == exe && flags.working_dir == system && flags.timeout_ms < 0L, "system working directory")
+      debug_assert(params == (if tail == "" { "--zan-elevated" } else { "--zan-elevated " + tail }), "verbatim tail")
+      Ok(1223)
+    }
+    debug_assert(must_ok(setup_elevate(exe, raw, opts, system, run)) == 1223, "full exit code")
+    opts.elevated = true
+    debug_assert(setup_elevate(exe, raw, opts, system, run).is_err() && calls == 1, "never retry UAC")
+  }
+}
+
+test "Setup host cancellation survives fragmented pipe lines, idle polls and EOF" {
+  let inputs = [term::InputChunk::Data("ignore\r\nCAN".to_bytes()), term::InputChunk::Timeout,
+    term::InputChunk::Data("CEL\r".to_bytes()), term::InputChunk::Timeout,
+    term::InputChunk::Data("\n".to_bytes())]
+  let mut i = 0
+  let poll = setup_cancellation(fn() -> Result[term::InputChunk, String] {
+    let item = inputs[i]
+    i += 1
+    Ok(item)
+  })
+  debug_assert(!poll() && !poll() && poll() && poll(), "cancel only on complete line, then sticky")
+  for tail in ["", "cancel", "CANCELLED", "CANCEL"] {
+    let mut eof = false
+    let read = setup_cancellation(fn() -> Result[term::InputChunk, String] {
+      if eof { return Ok(term::InputChunk::Eof) }
+      eof = true
+      Ok(term::InputChunk::Data(tail.to_bytes()))
+    })
+    debug_assert(read() == (tail == "CANCEL"), "final line")
+  }
+}
+
+test "Setup host routes the uninstaller, silent worker and interactive UI separately" {
+  let u = setup_options("UnInStaLL.exe", ["exe", "/S"], "")
+  debug_assert(u.uninstall && u.silent && !setup_interactive(u), "self uninstall")
+  let worker = setup_options("Uninstall.exe", ["exe", "--install-pipe"], "")
+  debug_assert(!worker.uninstall && !setup_interactive(worker), "pipe takes precedence over basename")
+  let opts = setup_options("Setup.exe", ["exe", "--no-launch", "--no-desktop", "--default-browser"], "")
+  debug_assert(opts.no_launch && setup_interactive(opts), "interactive")
+  let env = setup_ui_options("engine", "1.2.3", "target", opts, true).env_set
+  debug_assert(env.get("ZAN_INSTALL_DESKTOP") == Some("0") && env.get("ZAN_INSTALL_DEFAULT_BROWSER") == Some("1") &&
+    env.get("ZAN_INSTALL_SCOPE") == Some("machine") && env.get("ZAN_INSTALL_ENGINE") == Some("engine"), "UI options")
+  for switch in ["/S", "--silent", "--install-pipe", "--uninstall"] {
+    debug_assert(!setup_interactive(setup_args([switch], "")), switch)
+  }
+}
+
+test "Setup host Windows hardens DLL lookup and reads back real Shell shortcuts" (w : World) {
+  if !os::is_windows() { return }
+  let host = bind_windows_host()
+  must_ok(win_result(host.set_default_dll_directories_system32()))
+  let system = must_ok(win_result(host.system_directory()))
+  debug_assert(win_regular(w, path_join(system, "icacls.exe")), "absolute ACL tool")
+  // Match Go's longTempDir. Shell links can expand an 8.3 TEMP path.
+  let raw = mk_tmp(w, "shortcut")
+  let resolved = fs::canonicalize_existing(w, raw).unwrap_or(raw)
+  let tmp = if resolved.starts_with("\\\\?\\") && resolved.length() >= 7 &&
+  is_ascii_alpha(resolved.code_unit_at(4)) && resolved.slice(5, 7) == ":\\" {
+    resolved.slice(4, resolved.length())
+  } else { resolved }
+  let root = path_join(tmp, "Zan 安装")
+  let menu = path_join(tmp, "Menu")
+  for name in ["ZanLauncher.exe", SFX_UNINSTALLER, "zan.ico"] { write_fake(w, path_join(root, name), "test") }
+  let links = setup_links(w, root, menu, Some(path_join(tmp, "Desktop")))
+  must_ok(setup_write_links(w, links, host.create_shortcut))
+  for link in links {
+    let actual = must_ok(win_result(host.read_shortcut(link.path)))
+    debug_assert(eq_ignore_ascii_case(actual.target, link.target),
+      "shortcut target actual=[" + actual.target + "] expected=[" + link.target + "]")
+    debug_assert(actual.args == link.args, "shortcut args actual=[" + actual.args + "] expected=[" + link.args + "]")
+    debug_assert(actual.app_user_model_id == link.app_user_model_id,
+      "shortcut app_user_model_id actual=[" + actual.app_user_model_id + "] expected=[" + link.app_user_model_id + "]")
+    debug_assert(eq_ignore_ascii_case(actual.work_dir, root),
+      "shortcut work_dir actual=[" + actual.work_dir + "] expected=[" + root + "]")
+    debug_assert(eq_ignore_ascii_case(actual.icon_path, link.icon_path),
+      "shortcut icon_path actual=[" + actual.icon_path + "] expected=[" + link.icon_path + "]")
+  }
+  must_ok(setup_remove_links(w, links, menu))
+  must_ok(io_result(fs::remove_all(w, tmp)))
+}
+
+test "Setup host opens default app settings only after success and before DONE" (w : World) {
+  let dir = mk_tmp(w, "setup-default")
+  let root = path_join(dir, "Zan")
+  let src = path_join(dir, "src")
+  let stub = path_join(dir, "stub")
+  let exe = path_join(dir, "Setup.exe")
+  must_ok(io_result(fs::write_file(w, stub, sfx_test_pe(4096))))
+  for name in ["chrome.exe", "ZanLauncher.exe"] { write_fake(w, path_join(src, name), "app") }
+  let _ = must_ok(pack_sfx(w, stub, "", "", src, "1.0.0", exe))
+  for mode in ["fail", "install", "silent", "uninstall"] {
+    let log : Array[String] = []
+    let engine = setup_fixture(w, root, false, mode, log)
+    let opts = setup_args(["--default-browser"], "")
+    opts.silent = mode == "silent"
+    opts.uninstall = mode == "uninstall"
+    let open = fn() -> Unit { log.push("settings") }
+    let result = setup_transaction(w, engine, exe, opts, path_join(dir, "data"), defaults=Some(open))
+    debug_assert(result.is_err() == (mode == "fail"), mode)
+    debug_assert(log.contains("settings") == (mode == "install"), mode)
+    if mode == "install" {
+      let n = log.length()
+      debug_assert(log[n - 4] == "notify" && log[n - 3] == "settings" && log[n - 1].starts_with("DONE\t"), "order")
+    }
+  }
+  must_ok(io_result(fs::remove_all(w, dir)))
+}

@@ -1,0 +1,33 @@
+name: CI policy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Required on main, so the merge queue must get it too. The reusable workflow reads no event payload: it checks
+  # out github.sha (the queued group's head) and lints its .github/workflows.
+  merge_group:
+    types: [checks_requested]
+
+concurrency:
+  group: ci-policy-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci-policy:
+    # Org-wide CI policy gate: explicit job timeouts, no shards, main-branch cache warm-up, main runs never
+    # cancelled, and no heavy cache saves from pull requests.
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@3ce68b25c38f0c548c39889f92d0801c31f6e098
+    with:
+      policy-ref: 3ce68b25c38f0c548c39889f92d0801c31f6e098
+      # Release-only jobs (tag / workflow_dispatch) package, sign and notarize for 6-8 minutes and publish to R2
+      # for up to 15; PR and main CI jobs keep their own tighter caps (3-20).
+      max-timeout: 25
+      # The one job that waits on Apple may run to 45 (release.yml says why); every step of it that is not the
+      # notarization keeps an explicit limit of its own.
+      allow-notarize-timeouts: release.yml:macos-arm64
+      require-timing: false
+      forbid-pr-cache-save: true

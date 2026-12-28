@@ -1,0 +1,217 @@
+// Renders 2x Retina Apple Metal offscreen PNG snapshots of all 4 installer phases
+// (Ready Light/Dark, Installing Light, Done Dark, Error Light) at exact 480x344, and of the update window's phases.
+
+import "film"
+import "host"
+import "lg"
+import "ui"
+import "view"
+import "zan_installer_ui"
+
+pub fn main(_world : World) -> Int {
+  host::install()
+  let out_dir = "shots"
+
+  let worker = ui::Worker::inline(zan_installer_ui::handle_cmd_test_sim)
+
+  let ready_cfg = zan_installer_ui::InstallerConfig::default()
+  let ok1 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(false))
+      zan_installer_ui::build_installer_view(root, ready_cfg, worker)
+    },
+    path="\{out_dir}/installer-ready-light.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=false,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let ok2 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(true))
+      zan_installer_ui::build_installer_view(root, ready_cfg, worker)
+    },
+    path="\{out_dir}/installer-ready-dark.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=true,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let installing_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Installing,
+    initial_progress: 0.64,
+    initial_stage: "Unpacking Zan engine",
+    initial_detail: "Extracting Chromium M159 & verifying SHA-256",
+  }
+  let ok3 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(false))
+      zan_installer_ui::build_installer_view(root, installing_cfg, worker)
+    },
+    path="\{out_dir}/installer-installing-light.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=false,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let done_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Done,
+    initial_progress: 1.0,
+  }
+  let ok4 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(true))
+      zan_installer_ui::build_installer_view(root, done_cfg, worker)
+    },
+    path="\{out_dir}/installer-done-dark.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=true,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let error_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Failed,
+    initial_error: "Destination folder is read-only. Close running Zan windows or choose Options.",
+  }
+  let ok5 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(false))
+      zan_installer_ui::build_installer_view(root, error_cfg, worker)
+    },
+    path="\{out_dir}/installer-error-light.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=false,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  // The per-machine Setup (zan-setup linked with -X main.installScope=machine).
+  let machine_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    version: "0.5.0",
+    default_dir: "C:\\Program Files\\Zan",
+    machine_scope: true,
+  }
+  let machine_installing = zan_installer_ui::InstallerConfig::{
+    ..machine_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Installing,
+    initial_progress: 0.64,
+    initial_stage: "Unpacking Zan engine",
+    initial_detail: "Verifying payload",
+  }
+  let machine_done = zan_installer_ui::InstallerConfig::{
+    ..machine_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Done,
+    initial_progress: 1.0,
+  }
+  // Each page at the height it asks the window for (build_installer_view's on_height).
+  let height_of = fn(cfg : zan_installer_ui::InstallerConfig, dark : Bool) -> Double {
+    lg::set_dark(Some(dark))
+    let mut asked = 344.0
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        zan_installer_ui::build_installer_view(root, cfg, worker, on_height=fn(h : Double) -> Unit { asked = h })
+      },
+      w=480.0,
+      h=600.0,
+      theme=lg::ui_theme,
+    )
+    t.frame(ms=16.0)
+    t.dispose()
+    asked
+  }
+  let mut ok_machine = true
+  for shot in [
+    ("installer-machine-ready-light.png", machine_cfg, false),
+    ("installer-machine-ready-dark.png", machine_cfg, true),
+    ("installer-machine-installing-light.png", machine_installing, false),
+    ("installer-machine-done-dark.png", machine_done, true),
+  ] {
+    let (name, cfg, dark) = shot
+    let h = height_of(cfg, dark)
+    let ok = film::picture(
+      fn(root : view::View) -> Unit {
+        lg::set_dark(Some(dark))
+        zan_installer_ui::build_installer_view(root, cfg, worker)
+      },
+      path="\{out_dir}/\{name}",
+      w=480.0,
+      h=h,
+      scale=2.0,
+      dark=dark,
+      window_corner=16.0,
+      theme=lg::ui_theme,
+    )
+    ok_machine = ok_machine && ok
+  }
+
+  worker.close()
+
+  // The update window (`zan-updater relaunch`, ZAN_UPDATE_UI=1) in each phase it shows: macOS (platform 0, its own
+  // window buttons in the top row) and Windows (3, the window's close ours).
+  let quiet = ui::Worker::inline(fn(_cmd : zan_installer_ui::UpdateCmd, _emit : (zan_installer_ui::UpdateEv) -> Unit) -> Unit { () })
+  let update_base = zan_installer_ui::UpdateConfig::{ ..zan_installer_ui::UpdateConfig::default(), version: "0.5.8" }
+  let mut ok_update = true
+  for shot in [
+    ("update-waiting-light.png", 0, false, zan_installer_ui::UpdatePhase::Working, -1.0, "Waiting for Zan to quit", ""),
+    ("update-waiting-dark.png", 0, true, zan_installer_ui::UpdatePhase::Working, -1.0, "Waiting for Zan to quit", ""),
+    ("update-installing-light.png", 0, false, zan_installer_ui::UpdatePhase::Working, -1.0, "Installing update", ""),
+    ("update-win-installing-light.png", 3, false, zan_installer_ui::UpdatePhase::Working, 0.45, "Installing update", ""),
+    ("update-win-installing-dark.png", 3, true, zan_installer_ui::UpdatePhase::Working, 0.45, "Installing update", ""),
+    ("update-win-finishing-light.png", 3, false, zan_installer_ui::UpdatePhase::Working, 0.85, "Finishing update", ""),
+    ("update-starting-light.png", 0, false, zan_installer_ui::UpdatePhase::Done, 1.0, "Starting Zan", ""),
+    ("update-starting-dark.png", 0, true, zan_installer_ui::UpdatePhase::Done, 1.0, "Starting Zan", ""),
+    ("update-failed-light.png", 0, false, zan_installer_ui::UpdatePhase::Failed, -1.0, "", "Another Zan window is still open. Zan reopens on the version you had."),
+    ("update-win-failed-dark.png", 3, true, zan_installer_ui::UpdatePhase::Failed, -1.0, "", "Administrator approval was cancelled. Zan reopens on the version you had."),
+  ] {
+    let (name, platform, dark, phase, part, stage, error) = shot
+    let cfg = zan_installer_ui::UpdateConfig::{
+      ..update_base,
+      initial_phase: phase,
+      initial_progress: part,
+      initial_stage: stage,
+      initial_error: error,
+    }
+    let ok = film::picture(
+      fn(root : view::View) -> Unit {
+        lg::set_dark(Some(dark))
+        zan_installer_ui::build_update_view(root, cfg, quiet, on_show=fn() -> Unit { () }, on_close=fn() -> Unit { () })
+      },
+      path="\{out_dir}/\{name}",
+      w=zan_installer_ui::update_window_w,
+      h=zan_installer_ui::update_window_h,
+      scale=2.0,
+      platform=platform,
+      inset=true,
+      dark=dark,
+      at=1200.0,
+      window_corner=16.0,
+      theme=lg::ui_theme,
+    )
+    ok_update = ok_update && ok
+  }
+  quiet.close()
+
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok_machine && ok_update {
+    0
+  } else {
+    1
+  }
+}

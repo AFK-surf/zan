@@ -1,0 +1,1555 @@
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+fn lz_sample_spaces() -> Array[LittleZanSpace] {
+  [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-work", name: "Work", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false, theme: proto::space_theme_unset() },
+  ]
+}
+
+fn lz_many_spaces(count : Int) -> Array[LittleZanSpace] {
+  let accents : Array[Int64] = [0xD94A38FFL, 0x2563EBFFL, 0x059669FFL, 0xD97706FFL, 0x7C3AEDFFL]
+  let out : Array[LittleZanSpace] = []
+  let mut i = 1
+  while i <= count {
+    out.push(LittleZanSpace::{
+      id: "sp-\{i}",
+      name: "Space \{i}",
+      icon: if i % 2 == 0 { "icon:briefcase" } else { "icon:heart" },
+      accent_rgba: accents[(i - 1) % accents.length()],
+      active: i == 1,
+      theme: proto::space_theme_unset(),
+    })
+    i += 1
+  }
+  out
+}
+
+fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, trail~ : Double = 0.0, back~ : Bool = false, forward~ : Bool = false) -> LittleZanState {
+  LittleZanState::{
+    url: "https://github.com/AFK-surf/zan",
+    host: "github.com",
+    title: "AFK-surf/zan",
+    loading: false,
+    dark,
+    is_mac,
+    window_translucent: false,
+    leading_caption_inset: lead,
+    trailing_caption_inset: trail,
+    profile_name: "Default",
+    target_space_id: "sp-personal",
+    menu_close_seq: 0,
+    url_edit_open_seq: 0,
+    spaces: lz_sample_spaces(),
+    window_h: 0.0,
+    can_edit_url: false,
+    omnibox_seq: 0,
+    omnibox_query: "",
+    omnibox_matches: [],
+    can_go_back: back,
+    can_go_forward: forward,
+    win_caption_buttons: false,
+    maximized: false,
+    window_active: true,
+  }
+}
+
+fn lz_assert_zero_hz(t : ui::Tester, label : String) -> Unit {
+  debug_assert(
+    !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected 0 Hz idle, got wanted_after=\{t.wanted_after()} paced=\{t.frames_paced()} why=\{t.wanted_why()}",
+  )
+}
+
+fn lz_mount(
+  initial : LittleZanState,
+  w~ : Double = 860.0,
+  h~ : Double = 320.0,
+  calls~ : Array[String] = [],
+  frames~ : Array[String] = [],
+) -> (ui::Tester, signals::Signal[LittleZanState], signals::Signal[Bool]) {
+  let state = signals::signal(initial)
+  let menu_open = signals::signal(false)
+  let cb = LittleZanCallbacks::{
+    on_open_in_space: fn(sid : String) { calls.push("openInSpace:" + sid) },
+    on_copy_url: fn() { calls.push("copyUrl") },
+    on_close: fn() { calls.push("close") },
+    on_menu_open: fn(open : Bool, mh : Int, keep_focus : Bool) {
+      if open {
+        calls.push("menu:open:" + mh.to_string())
+      } else if keep_focus {
+        calls.push("menu:close:0:keepFocus")
+      } else {
+        calls.push("menu:close:0")
+      }
+    },
+    on_frame: fn(payload : String) { frames.push(payload) },
+    on_url_edit_open: fn(open : Bool) { calls.push(if open { "urlEdit:open" } else { "urlEdit:close" }) },
+    on_omnibox_query: fn(q : String, seq : Int) { calls.push("omniboxQuery:\{seq}:\{q}") },
+    on_omnibox_stop: fn() { calls.push("omniboxStop") },
+    on_navigate: fn(text : String) { calls.push("navigate:" + text) },
+    on_go_back: fn() { calls.push("goBack") },
+    on_go_forward: fn() { calls.push("goForward") },
+    on_minimize: fn() { calls.push("minimize") },
+    on_toggle_maximize: fn(by_keys : Bool) { calls.push(if by_keys { "toggleMaximize:keys" } else { "toggleMaximize" }) },
+  }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_little_zan_bar(root, state, cb, menu_open_out=Some(menu_open))
+    },
+    w=w,
+    h=h,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  (t, state, menu_open)
+}
+
+fn lz_focused_label(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(n) => n.label
+    None => ""
+  }
+}
+
+fn lz_node_rect(t : ui::Tester, role : view::Role, label : String) -> (Double, Double, Double, Double) {
+  match t.query(role, label=label) {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "expected node \{label} to exist")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+fn lz_assert_rect_within(rect : (Double, Double, Double, Double), min_x : Double, max_x : Double, label : String) -> Unit {
+  let (x, y, w, h) = rect
+  debug_assert(w >= 16.0 && h >= 20.0, "\{label}: degenerate rect (\{x},\{y},\{w},\{h})")
+  debug_assert(x >= min_x - 0.5 && x + w <= max_x + 0.5, "\{label}: rect [\{x}, \{x + w}] exceeds safe [\{min_x}, \{max_x}]")
+}
+
+test "little_zan_bar: Light & Dark default + expanded Space dropdown pass contrast, shadow clip, craft, hover/press contrast, and 0Hz idle" {
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let calls : Array[String] = []
+    let (t, _st, _mo) = lz_mount(lz_sample_state(dark), calls=calls)
+    t.run_for(200.0)
+    t.draw()
+
+    debug_assert(t.find("Default") is Some(_), "\{tone}: Profile badge visible")
+    debug_assert(t.find("github.com") is Some(_), "\{tone}: domain visible")
+    debug_assert(t.find("Open in ") is Some(_), "\{tone}: Open in label visible")
+    debug_assert(t.find("Personal") is Some(_), "\{tone}: target Space name visible")
+    debug_assert(t.find("⌘O") is Some(_), "\{tone}: macOS shortcut visible")
+
+    // Optical centering on wide bar (860pt): center of github.com sits near 430pt.
+    let (dx, _, dw, _) = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let mid = dx + dw / 2.0
+    debug_assert((mid - 430.0).abs() <= 16.0, "\{tone}: github.com should be optically centered near 430pt, got \{mid}")
+
+    // Rest contrast, shadow clip, craft, 0Hz idle.
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "\{tone} default contrast faults: \{cf.join("; ")}")
+    t.assert_shadow_clip()
+    t.assert_ui_craft()
+    lg::assert_no_nested_glass(t, label="little-zan-default-" + tone)
+    lz_assert_zero_hz(t, "\{tone} default")
+
+    // Dynamic hover & sustained press contrast on main split button.
+    let (mx, my, mw, mh) = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    let (cx, cy) = (mx + mw * 0.5, my + mh * 0.5)
+    t.move_to(cx, cy)
+    t.run_for(220.0)
+    t.draw()
+    let cf_hover = t.contrast_faults()
+    debug_assert(cf_hover.length() == 0, "\{tone} main button hover contrast faults: \{cf_hover.join("; ")}")
+    t.press_at(cx, cy)
+    t.run_for(220.0)
+    t.draw()
+    let cf_press = t.contrast_faults()
+    debug_assert(cf_press.length() == 0, "\{tone} main button press contrast faults: \{cf_press.join("; ")}")
+    t.release(10.0, 200.0)
+    t.run_for(220.0)
+    t.draw()
+
+    // Window drag hit-testing (`drags_window_at`): blank bar + static profile capsule drag; interactive controls do not.
+    let copy_rect = lz_node_rect(t, view::Role::Button, "Copy URL")
+    let chev_rect = lz_node_rect(t, view::Role::Button, "Choose Space")
+    let (px, py, pw, ph) = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(t.drags_window_at(240.0, 20.0), "\{tone}: blank bar drags window")
+    debug_assert(t.drags_window_at(px + pw * 0.5, py + ph * 0.5), "\{tone}: static profile pill drags window")
+    debug_assert(!t.drags_window_at(copy_rect.0 + copy_rect.2 * 0.5, copy_rect.1 + copy_rect.3 * 0.5), "\{tone}: Copy button never drags window")
+    debug_assert(!t.drags_window_at(cx, cy), "\{tone}: Main split button never drags window")
+    debug_assert(!t.drags_window_at(chev_rect.0 + chev_rect.2 * 0.5, chev_rect.1 + chev_rect.3 * 0.5), "\{tone}: Chevron never drags window")
+
+    // Open Space dropdown via chevron button; exact height for 4 items = 159.
+    calls.clear()
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(220.0)
+    t.draw()
+    debug_assert(calls.length() == 1 && calls[0] == "menu:open:159", "\{tone}: 4-space menu height must be 159, got \{calls.join(", ")}")
+    debug_assert(t.find("Work") is Some(_), "\{tone}: Work Space visible in dropdown")
+    debug_assert(t.find("Research") is Some(_), "\{tone}: Research Space visible in dropdown")
+    debug_assert(t.find("Reading") is Some(_), "\{tone}: Reading Space visible in dropdown")
+    debug_assert(!t.drags_window_at(700.0, 110.0), "\{tone}: open menu area never drags window")
+    debug_assert(!t.drags_window_at(200.0, 150.0), "\{tone}: open menu scrim never drags window")
+
+    let cf_open = t.contrast_faults()
+    debug_assert(cf_open.length() == 0, "\{tone} dropdown contrast faults: \{cf_open.join("; ")}")
+    t.assert_shadow_clip()
+    t.assert_ui_craft()
+    lg::assert_no_nested_glass(t, label="little-zan-menu-" + tone)
+    lz_assert_zero_hz(t, "\{tone} open dropdown")
+
+    // Click another Space -> invokes openInSpace(sp-work) and notifies menu close immediately.
+    calls.clear()
+    t.click(view::Role::Button, label="Open in Work")
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(calls.contains("openInSpace:sp-work"), "\{tone}: clicking Work invokes openInSpace: \{calls.join(", ")}")
+    debug_assert(calls.contains("menu:close:0"), "\{tone}: selecting Space notifies host menu closed")
+    debug_assert(t.find("Research") is None, "\{tone}: menu closes after picking Space")
+
+    t.dispose()
+  }
+}
+
+test "little_zan_bar: keyboard focus entry, Arrow/Home/End nav, single-fire Enter & Space, Escape focus restore vs menuCloseSeq" {
+  let calls : Array[String] = []
+  let init = LittleZanState::{ ..lz_sample_state(false), target_space_id: "sp-work" }
+  let (t, st, menu_open) = lz_mount(init, calls=calls)
+  t.run_for(120.0)
+
+  // Open via pointer click -> focus lands immediately on target Space ("Open in Work").
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(menu_open.untracked(), "menu open")
+  let f0 = lz_focused_label(t)
+  debug_assert(f0 == "Open in Work", "opening menu focuses target Space 'Open in Work', got '\{f0}'")
+
+  // ArrowDown -> Research; End -> Reading; Home -> Personal; ArrowUp wraps -> Reading.
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Research", "ArrowDown moves to Research")
+  t.key(ui::key_code_end)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "End jumps to last Space Reading")
+  t.key(ui::key_code_home)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Personal", "Home jumps to first Space Personal")
+  t.key(ui::key_code_up)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "ArrowUp wraps to Reading")
+
+  // Local Escape closes menu, restores focus to Choose Space chevron, and notifies host with keepFocus.
+  calls.clear()
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(!menu_open.untracked(), "Escape closes menu")
+  debug_assert(lz_focused_label(t) == "Choose Space", "Escape restores focus to Choose Space chevron")
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0:keepFocus", "Escape close carries keepFocus once: \{calls.join(", ")}")
+
+  // With focus on Choose Space chevron, ArrowDown opens menu by keyboard and focuses target Space.
+  calls.clear()
+  t.key(ui::key_code_down)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(menu_open.untracked(), "ArrowDown on chevron opens menu")
+  debug_assert(lz_focused_label(t) == "Open in Work", "keyboard open focuses target Space Work")
+
+  // Enter activates focused Space exactly ONCE.
+  calls.clear()
+  t.key(ui::key_code_down) // -> Research
+  t.key(ui::key_code_enter)
+  t.run_for(80.0)
+  t.draw()
+  let mut enter_hits = 0
+  for c in calls { if c == "openInSpace:sp-research" { enter_hits += 1 } }
+  debug_assert(enter_hits == 1, "Enter must trigger openInSpace:sp-research exactly once, got \{calls.join(", ")}")
+  debug_assert(!menu_open.untracked(), "Enter closes menu")
+
+  // Reopen via chevron click, press Space on focused item -> activates exactly ONCE.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_space)
+  t.run_for(80.0)
+  t.draw()
+  let mut space_hits = 0
+  for c in calls { if c == "openInSpace:sp-work" { space_hits += 1 } }
+  debug_assert(space_hits == 1, "Space must trigger openInSpace:sp-work exactly once, got \{calls.join(", ")}")
+
+  // Host menuCloseSeq closes immediately WITHOUT stealing focus back to chevron or sending keepFocus.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: 1 })
+  t.draw()
+  debug_assert(!menu_open.untracked(), "menuCloseSeq closes menu")
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "menuCloseSeq sends menu:close:0 without keepFocus: \{calls.join(", ")}")
+  debug_assert(lz_focused_label(t) != "Choose Space", "menuCloseSeq must not steal focus onto chevron")
+
+  t.dispose()
+}
+
+test "little_zan_bar: focus recovery after clicking card top padding or deleting focused Space row" {
+  // 1) Click card's 8pt top padding (losing row focus while menu stays open) -> ↓ / End + Enter / Space recover selection cleanly.
+  let calls : Array[String] = []
+  let init = LittleZanState::{ ..lz_sample_state(false), target_space_id: "sp-work" }
+  let (t, st, menu_open) = lz_mount(init, calls=calls)
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  let card = lz_node_rect(t, view::Role::Menu, "Open in Space")
+  let pad_x = card.0 + card.2 * 0.5
+  let pad_y = card.1 + 4.0
+  t.tap(pad_x, pad_y)
+  t.draw()
+  debug_assert(menu_open.untracked(), "clicking card top padding keeps menu open")
+  debug_assert(lz_focused_label(t) == "", "clicking card top padding clears row focus")
+
+  // ↓ restores focus to target Space ("Open in Work"), then Enter fires openInSpace:sp-work exactly once.
+  calls.clear()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Work", "ArrowDown after padding click restores focus to Work, got '\{lz_focused_label(t)}'")
+  t.key(ui::key_code_enter)
+  t.run_for(60.0)
+  t.draw()
+  let mut hits = 0
+  for c in calls { if c == "openInSpace:sp-work" { hits += 1 } }
+  debug_assert(hits == 1, "Enter after padding click + ArrowDown fires sp-work once: \{calls.join(", ")}")
+
+  // Reopen, click top padding again -> End jumps to last Space ("Open in Reading"), Space fires sp-reading exactly once.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  let card2 = lz_node_rect(t, view::Role::Menu, "Open in Space")
+  t.tap(card2.0 + card2.2 * 0.5, card2.1 + 4.0)
+  t.draw()
+  debug_assert(menu_open.untracked() && lz_focused_label(t) == "", "padding click clears focus again")
+  calls.clear()
+  t.key(ui::key_code_end)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "End after padding click focuses Reading, got '\{lz_focused_label(t)}'")
+  t.key(ui::key_space)
+  t.run_for(60.0)
+  t.draw()
+  hits = 0
+  for c in calls { if c == "openInSpace:sp-reading" { hits += 1 } }
+  debug_assert(hits == 1, "Space after padding click + End fires sp-reading once: \{calls.join(", ")}")
+
+  // 2) Delete currently focused Space ("sp-work") while menu is open -> focus recovers to adjacent row ("Open in Research").
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Work", "focused on Work before deletion")
+  let without_work = [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false, theme: proto::space_theme_unset() },
+  ]
+  st.set(LittleZanState::{ ..st.untracked(), target_space_id: "sp-personal", spaces: without_work })
+  t.run_for(60.0)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Research", "deleting focused Work moves focus to adjacent Research, got '\{lz_focused_label(t)}'")
+
+  // Verify ↓ -> Reading, Home -> Personal, End -> Reading, Space activates sp-reading once.
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "ArrowDown after deletion moves to Reading")
+  t.key(ui::key_code_home)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Personal", "Home after deletion moves to Personal")
+  t.key(ui::key_code_end)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "End after deletion moves to Reading")
+  calls.clear()
+  t.key(ui::key_space)
+  t.run_for(60.0)
+  t.draw()
+  hits = 0
+  for c in calls { if c == "openInSpace:sp-reading" { hits += 1 } }
+  debug_assert(hits == 1, "Space after focused-row deletion fires sp-reading once: \{calls.join(", ")}")
+
+  // 3) After padding click, Escape still restores focus to chevron; external menuCloseSeq still does NOT steal focus.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  let card3 = lz_node_rect(t, view::Role::Menu, "Open in Space")
+  t.tap(card3.0 + card3.2 * 0.5, card3.1 + 4.0)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Choose Space", "Escape after padding click still restores focus to chevron")
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0:keepFocus", "Escape emits keepFocus once")
+
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: 1 })
+  t.draw()
+  debug_assert(!menu_open.untracked() && calls.length() == 1 && calls[0] == "menu:close:0", "external menuCloseSeq closes without keepFocus")
+  debug_assert(lz_focused_label(t) != "Choose Space", "external menuCloseSeq never steals focus")
+  // Pressing arrows while closed/exiting must never steal focus into menu.
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(!menu_open.untracked() && lz_focused_label(t) == "", "ArrowDown after external close does not steal focus")
+
+  t.dispose()
+}
+
+test "little_zan_bar: narrow 420pt & 320pt with long fields and bidirectional insets keep right controls reachable; 240pt short window scrolls 10 spaces to bottom" {
+  // 1) 420pt macOS narrow window with leading inset 80 and long Profile/domain/Space.
+  let calls : Array[String] = []
+  let long_spaces = [
+    LittleZanSpace::{ id: "sp-eng", name: "Engineering Architecture & Infra", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-pers", name: "Personal Reading List", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false, theme: proto::space_theme_unset() },
+  ]
+  let narrow420 = LittleZanState::{
+    ..lz_sample_state(false, is_mac=true, lead=80.0, trail=0.0),
+    profile_name: "Enterprise Workspace Profile",
+    host: "very-long-enterprise-subdomain.documentation.example.org",
+    target_space_id: "sp-eng",
+    spaces: long_spaces,
+  }
+  let (t420, _, _) = lz_mount(narrow420, w=420.0, h=240.0, calls=calls)
+  t420.run_for(120.0)
+  t420.draw()
+  let c420 = lz_node_rect(t420, view::Role::Button, "Copy URL")
+  let m420 = lz_node_rect(t420, view::Role::Button, "Open in Engineering Architecture & Infra")
+  let v420 = lz_node_rect(t420, view::Role::Button, "Choose Space")
+  lz_assert_rect_within(c420, 90.0, 410.0, "420pt Copy URL")
+  lz_assert_rect_within(m420, 90.0, 410.0, "420pt Main")
+  lz_assert_rect_within(v420, 90.0, 410.0, "420pt Chevron")
+  debug_assert(t420.contrast_faults().length() == 0, "420pt narrow contrast faults")
+  t420.assert_ui_craft()
+  // Coordinate tap on chevron opens dropdown cleanly inside 420pt.
+  t420.tap(v420.0 + v420.2 * 0.5, v420.1 + v420.3 * 0.5)
+  t420.run_for(200.0)
+  t420.draw()
+  t420.assert_shadow_clip()
+  t420.dispose()
+
+  // 2) 320pt Windows narrow window with trailing caption inset 138 (and bidirectional inset update).
+  let calls320 : Array[String] = []
+  let narrow320 = LittleZanState::{
+    ..narrow420,
+    is_mac: false,
+    leading_caption_inset: 0.0,
+    trailing_caption_inset: 138.0,
+  }
+  let (t320, st320, _) = lz_mount(narrow320, w=320.0, h=240.0, calls=calls320)
+  t320.run_for(120.0)
+  t320.draw()
+  let c320 = lz_node_rect(t320, view::Role::Button, "Copy URL")
+  let m320 = lz_node_rect(t320, view::Role::Button, "Open in Engineering Architecture & Infra")
+  let v320 = lz_node_rect(t320, view::Role::Button, "Choose Space")
+  lz_assert_rect_within(c320, 10.0, 172.0, "320pt trail=138 Copy URL")
+  lz_assert_rect_within(m320, 10.0, 172.0, "320pt trail=138 Main")
+  lz_assert_rect_within(v320, 10.0, 172.0, "320pt trail=138 Chevron")
+  // Tap by real coordinates to prove controls are clickable without overlap.
+  calls320.clear()
+  t320.tap(c320.0 + c320.2 * 0.5, c320.1 + c320.3 * 0.5)
+  debug_assert(calls320.contains("copyUrl"), "320pt coordinate tap triggers copyUrl")
+  // Open menu on 320pt + trail=138: card stays clamped inside viewport with unclipped shadow.
+  t320.tap(v320.0 + v320.2 * 0.5, v320.1 + v320.3 * 0.5)
+  t320.run_for(200.0)
+  t320.draw()
+  t320.assert_shadow_clip()
+  let menu_rect = lz_node_rect(t320, view::Role::Menu, "Open in Space")
+  // (the actions lead on Windows: the card hangs from the capsule's leading edge, whole inside the window)
+  debug_assert((menu_rect.0 - m320.0).abs() <= 1.0 && menu_rect.0 + menu_rect.2 <= 320.0 - 4.0,
+    "320pt menu card hangs from the capsule and stays inside viewport: x=\{menu_rect.0} w=\{menu_rect.2} capsule x=\{m320.0}")
+  // Bidirectional insets (lead=74 + trail=138 on 320pt): still keeps all 3 controls inside [84, 172].
+  st320.set(LittleZanState::{ ..st320.untracked(), menu_close_seq: 1, leading_caption_inset: 74.0, trailing_caption_inset: 138.0 })
+  t320.run_for(1500.0)
+  t320.draw()
+  lz_assert_rect_within(lz_node_rect(t320, view::Role::Button, "Copy URL"), 84.0, 172.0, "320pt bidir Copy URL")
+  lz_assert_rect_within(lz_node_rect(t320, view::Role::Button, "Open in Engineering Architecture & Infra"), 84.0, 172.0, "320pt bidir Main")
+  lz_assert_rect_within(lz_node_rect(t320, view::Role::Button, "Choose Space"), 84.0, 172.0, "320pt bidir Chevron")
+  t320.dispose()
+
+  // 3) 240pt short window with 10 Spaces: dropdown clamps below 240pt and scrolls to click 10th Space.
+  let calls240 : Array[String] = []
+  let short_state = LittleZanState::{ ..lz_sample_state(false), target_space_id: "sp-1", spaces: lz_many_spaces(10) }
+  let (t240, _, _) = lz_mount(short_state, w=640.0, h=240.0, calls=calls240)
+  t240.run_for(100.0)
+  calls240.clear()
+  t240.click(view::Role::Button, label="Choose Space")
+  t240.run_for(220.0)
+  t240.draw()
+  debug_assert(calls240.contains("menu:open:284"), "10-space menu requests capped height 284: \{calls240.join(", ")}")
+  let m240 = lz_node_rect(t240, view::Role::Menu, "Open in Space")
+  debug_assert(m240.1 + m240.3 <= 240.0 - 8.0, "240pt menu card bottom fits inside viewport: y=\{m240.1} h=\{m240.3}")
+  t240.assert_shadow_clip()
+  // Scroll down inside the dropdown card and click the 10th Space by coordinates.
+  let sx = m240.0 + m240.2 * 0.5
+  let sy = m240.1 + m240.3 * 0.5
+  t240.wheel(sx, sy, 400.0)
+  t240.run_for(300.0)
+  t240.draw()
+  let last_row = lz_node_rect(t240, view::Role::Button, "Open in Space 10")
+  debug_assert(last_row.1 + last_row.3 <= m240.1 + m240.3 + 1.0, "Space 10 scrolled into view: y=\{last_row.1} h=\{last_row.3}")
+  calls240.clear()
+  t240.tap(last_row.0 + last_row.2 * 0.5, last_row.1 + last_row.3 * 0.5)
+  t240.run_for(60.0)
+  debug_assert(calls240.contains("openInSpace:sp-10"), "clicking scrolled 10th Space fires openInSpace:sp-10, got \{calls240.join(", ")}")
+  t240.dispose()
+}
+
+test "little_zan_bar: reactive open Space list (rename/retarget/delete/empty) and 32/70-Space fanout_limit=64 stress" {
+  // 1) Reactive open menu: rename, retarget, delete, then empty auto-close.
+  let calls : Array[String] = []
+  let (t, st, menu_open) = lz_mount(lz_sample_state(false), calls=calls)
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Open in Work") is Some(_), "Work initially present")
+
+  // Rename Work -> Studio and switch target to sp-work, delete Reading (now 3 spaces -> height 128).
+  let updated_spaces = [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-work", name: "Studio", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false, theme: proto::space_theme_unset() },
+  ]
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), target_space_id: "sp-work", spaces: updated_spaces })
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Open in Studio") is Some(_), "renamed Space visible while open")
+  debug_assert(t.query(view::Role::Button, label="Open in Reading") is None, "deleted Space removed while open")
+  debug_assert(calls.contains("menu:open:128"), "3-space update adjusts requested host height to 128: \{calls.join(", ")}")
+
+  // Empty spaces while open -> closes immediately and disables chevron.
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), target_space_id: "", spaces: [] })
+  t.draw()
+  debug_assert(!menu_open.untracked(), "empty spaces closes open menu immediately")
+  debug_assert(calls.contains("menu:close:0"), "empty spaces notifies host menu closed")
+  debug_assert(t.query(view::Role::Button, label="Choose Space", disabled=true) is Some(_), "chevron disabled when spaces empty")
+  t.dispose()
+
+  // 2) 32 and 70 Spaces open: push loading/title/url/target/dark snapshots with default fanout_limit=64 intact.
+  for count in [32, 70] {
+    let stress_state = LittleZanState::{
+      ..lz_sample_state(false),
+      target_space_id: "sp-1",
+      spaces: lz_many_spaces(count),
+    }
+    let (ts, sts, _) = lz_mount(stress_state, w=860.0, h=400.0)
+    ts.click(view::Role::Button, label="Choose Space")
+    ts.run_for(200.0)
+    ts.draw()
+    // Routine navigation/loading snapshots must wake zero menu rows.
+    sts.set(LittleZanState::{ ..sts.untracked(), loading: true, title: "Loading...", url: "https://example.com/1" })
+    ts.draw()
+    sts.set(LittleZanState::{ ..sts.untracked(), loading: false, title: "Done", url: "https://example.com/2", target_space_id: "sp-2" })
+    ts.draw()
+    // Theme flip uses broadcast dark_c and stays clean under fanout_limit=64.
+    sts.set(LittleZanState::{ ..sts.untracked(), dark: true })
+    ts.draw()
+    sts.set(LittleZanState::{ ..sts.untracked(), dark: false })
+    ts.draw()
+    debug_assert(ts.contrast_faults().length() == 0, "\{count}-space stress contrast faults")
+    // On 70-Space virtualized list, End jumps to the last off-screen Space and focuses it.
+    if count == 70 {
+      ts.key(ui::key_code_end)
+      ts.run_for(60.0)
+      ts.draw()
+      debug_assert(lz_focused_label(ts) == "Open in Space 70", "End focuses virtualized Space 70, got '\{lz_focused_label(ts)}'")
+    }
+    ts.dispose()
+  }
+
+  // 3) Single-Space bar: exact height 66, chevron enabled, picking sole Space fires openInSpace.
+  let calls1 : Array[String] = []
+  let one_sp = LittleZanState::{
+    ..lz_sample_state(false),
+    target_space_id: "sp-only",
+    spaces: [LittleZanSpace::{ id: "sp-only", name: "Solo", icon: "icon:star", accent_rgba: 0x059669FFL, active: true, theme: proto::space_theme_unset() }],
+  }
+  let (t1, _, _) = lz_mount(one_sp, calls=calls1)
+  t1.click(view::Role::Button, label="Choose Space")
+  t1.run_for(200.0)
+  t1.draw()
+  debug_assert(calls1.contains("menu:open:66"), "1-space menu height must be 66: \{calls1.join(", ")}")
+  t1.key(ui::key_code_enter)
+  t1.run_for(60.0)
+  debug_assert(calls1.contains("openInSpace:sp-only"), "Enter on sole Space fires openInSpace:sp-only")
+  t1.dispose()
+}
+
+test "little_zan_bar: Ctrl+O/Ctrl+W non-mac, copy feedback + early dispose, mid-exit reduced_motion, menuCloseSeq & rapid reopen" {
+  let calls : Array[String] = []
+  let (t, st, menu_open) = lz_mount(lz_sample_state(false, is_mac=false, lead=0.0, trail=138.0), w=600.0, h=300.0, calls=calls)
+  t.run_for(120.0)
+  t.draw()
+
+  debug_assert(t.find("Ctrl+O") is Some(_), "non-mac displays Ctrl+O")
+  debug_assert(t.find("⌘O") is None, "non-mac hides ⌘O")
+
+  // Real Ctrl+O and Ctrl+W keyboard shortcuts when is_mac=false.
+  calls.clear()
+  t.key(ui::key_of_char('o'), mods=ui::mod_ctrl)
+  debug_assert(calls.contains("openInSpace:sp-personal"), "Ctrl+O opens target Space on non-mac")
+  calls.clear()
+  t.key(ui::key_of_char('w'), mods=ui::mod_ctrl)
+  debug_assert(calls.contains("close"), "Ctrl+W closes Little Zan on non-mac")
+
+  // Copy URL feedback + 0Hz settle.
+  calls.clear()
+  t.click(view::Role::Button, label="Copy URL")
+  t.draw()
+  debug_assert(calls.contains("copyUrl") && t.query(view::Role::Button, label="Copied URL") is Some(_), "Copy URL feedback shown")
+  t.run_for(1600.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Copy URL") is Some(_), "Copy URL feedback resets")
+  lz_assert_zero_hz(t, "copy feedback")
+
+  // Scrim close settles on real layer unmount (NOT immediately at 16ms, YES after exit animation finishes).
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  calls.clear()
+  t.tap_once(20.0, 200.0)
+  t.frame(ms=16.0)
+  debug_assert(!calls.contains("menu:close:0"), "mid-exit should not prematurely collapse host surface: \{calls.join(", ")}")
+  t.run_for(180.0)
+  t.draw()
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "real layer unmount notifies host exactly once: \{calls.join(", ")}")
+  lz_assert_zero_hz(t, "scrim unmount")
+
+  // Rapid close-then-reopen mid-exit must NEVER emit a stale close notification!
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  calls.clear()
+  t.tap_once(20.0, 200.0)
+  t.frame(ms=30.0)
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(220.0)
+  t.draw()
+  debug_assert(menu_open.untracked(), "rapid reopen keeps menu open")
+  debug_assert(!calls.contains("menu:close:0"), "rapid reopen must not emit stale menu:close:0: \{calls.join(", ")}")
+
+  // Mid-exit reduced_motion toggle immediately settles host close once.
+  calls.clear()
+  t.tap_once(20.0, 200.0)
+  t.frame(ms=20.0)
+  debug_assert(!calls.contains("menu:close:0"), "still mid-exit before reduced_motion flips")
+  ui::set_reduced_motion(Some(true))
+  t.draw()
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "mid-exit reduced_motion settles host close immediately: \{calls.join(", ")}")
+  t.run_for(180.0)
+  t.draw()
+  debug_assert(calls.length() == 1, "no duplicate close after reduced_motion settle: \{calls.join(", ")}")
+  ui::set_reduced_motion(None)
+
+  // Mid-exit menuCloseSeq settles immediately (canceling pending keepFocus) without double-emitting.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  calls.clear()
+  t.key(ui::key_escape)
+  t.frame(ms=20.0)
+  debug_assert(calls.length() == 0, "Escape exit still animating before menuCloseSeq")
+  st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: 2 })
+  t.draw()
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "mid-exit menuCloseSeq settles without keepFocus: \{calls.join(", ")}")
+  t.run_for(180.0)
+  t.draw()
+  debug_assert(calls.length() == 1, "no duplicate close after mid-exit menuCloseSeq: \{calls.join(", ")}")
+
+  // Repeated copy clicks followed by immediate dispose must clean up timers without crash.
+  t.click(view::Role::Button, label="Copy URL")
+  t.click(view::Role::Button, label="Copied URL")
+  t.dispose()
+}
+
+test "little_zan_bar: WCAG AA space accent ink holds >= 4.8:1 across rest, hover, and press grounds in Light & Dark" {
+  let accents : Array[Int64] = [0xFFEE00FFL, 0x66EEFFFFL, 0x112244FFL, 0xD94A38FFL, 0x34C759FFL, 0xFF9500FFL, 0x000000FFL, 0xFFFFFFFFL]
+  for dark in [false, true] {
+    let pill = little_zan_pill_bg(dark)
+    let pill_h = lg::over(pill, little_zan_pill_wash(dark, false))
+    let pill_p = lg::over(pill, little_zan_pill_wash(dark, true))
+    let menu = little_zan_menu_bg(dark)
+    let menu_h = lg::over(menu, lg::alpha(lg::surface_for(dark).ink, 0.09))
+    for acc in accents {
+      let ink = little_zan_space_ink(acc, dark)
+      for g in [pill, pill_h, pill_p, menu, menu_h] {
+        let r = lz_contrast_ratio(ink, g)
+        debug_assert(r >= 4.8, "dark=\{dark} acc=\{acc} ground=\{g}: ink ratio must be >= 4.8, got \{r}")
+      }
+    }
+  }
+}
+
+test "little_zan_bar: the bar lies on the target Space's frame and tells the host that frame" {
+  let dusk = proto::SpaceTheme::{
+    points: [proto::space_theme_point_at(0.72, 0.4), proto::space_theme_point_at(0.08, 0.55)],
+    mode: proto::SpaceThemeMode::Dark, grain: 0.3, intensity: 0.6,
+  }
+  let spaces = [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "", accent_rgba: 0xD94A38FFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-dusk", name: "Dusk", icon: "", accent_rgba: 0x7C3AEDFFL, active: false, theme: dusk },
+  ]
+  let plain = LittleZanState::{ ..lz_sample_state(false), spaces }
+  let themed = LittleZanState::{ ..plain, target_space_id: "sp-dusk" }
+  // An accent-only Space: one stop, the app's appearance. A themed one: its stops, its own appearance and grain.
+  let f_plain = little_zan_frame(plain)
+  debug_assert(f_plain.stops.length() == 1 && !f_plain.dark && f_plain.grain == 0.0, "accent-only frame")
+  debug_assert(f_plain.stops[0] == shell_theme_tint(0xD94A38FFL, false, proto::SPACE_THEME_DEFAULT_INTENSITY), "accent frame is the browser window's tint")
+  debug_assert(little_zan_frame(LittleZanState::{ ..plain, dark: true }).dark, "auto follows the app")
+  let f_dusk = little_zan_frame(themed)
+  debug_assert(f_dusk.stops.length() == 2 && f_dusk.dark && (f_dusk.grain - 0.3).abs() < 0.001, "themed frame: \{f_dusk.stops.length()} stops dark=\{f_dusk.dark}")
+
+  let frames : Array[String] = []
+  let (t, st, _open) = lz_mount(plain, frames=frames)
+  t.run_for(50.0)
+  debug_assert(frames.length() == 1 && frames[0] == shell_frame_theme_payload(f_plain.stops, false, false, 0.0), "told once at mount: \{frames.join(" | ")}")
+  debug_assert(t.contrast_faults().length() == 0, "accent frame contrast: \{t.contrast_faults().join("; ")}")
+  // Page progress is not a frame change.
+  st.set(LittleZanState::{ ..st.untracked(), loading: true, title: "Loading" })
+  t.run_for(50.0)
+  debug_assert(frames.length() == 1, "loading tells no frame")
+  st.set(LittleZanState::{ ..st.untracked(), loading: false, target_space_id: "sp-dusk", window_h: 760.0 })
+  // (long enough for the load pill to go: the bar is at rest after)
+  t.run_for(LITTLE_ZAN_LOAD_OUT_MS + 50.0)
+  debug_assert(frames.length() == 2 && frames[1] == shell_frame_theme_payload(f_dusk.stops, false, true, 0.3), "told the new target's frame: \{frames.join(" | ")}")
+  debug_assert(frames[1].contains("\"dark\":true") && frames[1].contains("\"grain\":0.3"), "payload carries appearance and grain: \{frames[1]}")
+  debug_assert(t.contrast_faults().length() == 0, "themed dark frame contrast: \{t.contrast_faults().join("; ")}")
+  lz_assert_zero_hz(t, "themed frame at rest")
+
+  // Translucent window: setFrameColor includes translucent:true + alpha and bar ground turns transparent.
+  st.set(LittleZanState::{ ..st.untracked(), window_translucent: true })
+  t.draw()
+  let f_tr = little_zan_frame(st.untracked())
+  debug_assert(f_tr.translucent, "translucent frame flag set")
+  debug_assert(frames.length() == 3 && frames[2].contains("\"translucent\":true") && frames[2].contains("\"alpha\":"), "emits translucent payload: \{frames[2]}")
+  lz_assert_zero_hz(t, "translucent themed frame at rest")
+}
+
+test "little_zan_bar: a pill breathes under the domain while the page loads, the domain rising for it, and the bar idles at 0 Hz after" {
+  debug_assert((little_zan_load_alpha(0.0) - 0.12).abs() < 0.000001, "a breath starts at 12% ink")
+  debug_assert((little_zan_load_alpha(0.5) - 0.30).abs() < 0.000001, "a breath peaks at 30% ink")
+  debug_assert((little_zan_load_alpha(1.0) - 0.12).abs() < 0.000001, "a breath ends where the next begins")
+  debug_assert((little_zan_load_scale(0.0) - 0.72).abs() < 0.000001 && (little_zan_load_scale(0.5) - 1.0).abs() < 0.000001, "a breath is of the pill's size too")
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let (t, st, _mo) = lz_mount(lz_sample_state(dark))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "\{tone}: no pill at rest")
+    lz_assert_zero_hz(t, "\{tone} at rest")
+    let open0 = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    let dom0 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+
+    st.set(LittleZanState::{ ..st.untracked(), loading: true })
+    t.run_for(LITTLE_ZAN_LOAD_IN_MS + 80.0)
+    t.draw()
+    let (px, py, pw, ph) = lz_node_rect(t, view::Role::Status, "Loading")
+    // (as drawn: somewhere in its breath, between 0.72 of its size and all of it)
+    debug_assert(pw >= LITTLE_ZAN_LOAD_W * 0.72 - 0.5 && pw <= LITTLE_ZAN_LOAD_W + 0.5 && (ph / pw - LITTLE_ZAN_LOAD_H / LITTLE_ZAN_LOAD_W).abs() <= 0.005, "\{tone}: pill is \{pw} x \{ph}")
+    let dom1 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(((px + pw / 2.0) - (dom1.0 + dom1.2 / 2.0)).abs() <= 1.0, "\{tone}: pill sits under the middle of the domain")
+    debug_assert(py + ph <= LITTLE_ZAN_BAR_H - LITTLE_ZAN_LOAD_BOTTOM && py >= dom1.1 + dom1.3 - 6.0, "\{tone}: pill at y=\{py} lies under the domain inside the bar")
+    debug_assert((dom1.0 - dom0.0).abs() <= 0.5 && (dom1.2 - dom0.2).abs() <= 0.5, "\{tone}: the domain keeps its place across the bar")
+    debug_assert(lz_node_rect(t, view::Role::Button, "Open in Personal") == open0, "\{tone}: loading reflows nothing beside the domain")
+    debug_assert(t.wanted_after() == 0.0, "\{tone}: the pill breathes while the page loads (a frame wanted: \{t.wanted_why()})")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "\{tone} loading contrast faults: \{cf.join("; ")}")
+
+    st.set(LittleZanState::{ ..st.untracked(), loading: false })
+    t.run_for(LITTLE_ZAN_LOAD_OUT_MS + 80.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Status, label="Loading") is None, "\{tone}: the pill is gone once the page has loaded")
+    lz_assert_zero_hz(t, "\{tone} after loading")
+  }
+}
+
+test "little_zan_bar: canEditUrl=false hides Address Bar button; canEditUrl=true enables hover/press contrast, modal open, stale seq drop, arrow/Enter navigate, Esc/outside dismiss, Space menu exclusion, and 0Hz idle" {
+  // 1. Old host (can_edit_url=false): plain domain text, no Address Bar button.
+  let (t_old, _st_old, _mo_old) = lz_mount(lz_sample_state(false))
+  t_old.run_for(120.0)
+  t_old.draw()
+  debug_assert(t_old.query(view::Role::Button, label="Address Bar") is None, "canEditUrl=false must not render Address Bar button")
+  debug_assert(t_old.find("github.com") is Some(_), "canEditUrl=false still renders domain")
+  t_old.dispose()
+
+  let sample_matches : Array[LittleZanOmniMatch] = [
+    LittleZanOmniMatch::{ category: "url", title: "Example Docs", url: "https://docs.example.com/guide", subtitle: "docs.example.com" },
+    LittleZanOmniMatch::{ category: "history", title: "Example Pricing", url: "https://example.com/pricing", subtitle: "example.com" },
+    LittleZanOmniMatch::{ category: "search", title: "example search", url: "https://www.google.com/search?q=example", subtitle: "" },
+  ]
+
+  // 2. New host (can_edit_url=true) in Light & Dark: hover/press contrast, modal, shadow clip, suggestions, 0Hz idle.
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let calls : Array[String] = []
+    let init = LittleZanState::{
+      ..lz_sample_state(dark),
+      url: "https://example.com/start",
+      host: "example.com",
+      can_edit_url: true,
+      window_h: 560.0,
+    }
+    let (t, st, _mo) = lz_mount(init, w=860.0, h=560.0, calls=calls)
+    t.run_for(200.0)
+    t.draw()
+
+    let addr_rect = lz_node_rect(t, view::Role::Button, "Address Bar")
+    let (ax, ay) = (addr_rect.0 + addr_rect.2 * 0.5, addr_rect.1 + addr_rect.3 * 0.5)
+    debug_assert(!t.drags_window_at(ax, ay), "\{tone}: Address Bar button must not drag window")
+
+    // Hover & press contrast faults == 0.
+    t.move_to(ax, ay)
+    t.run_for(200.0)
+    t.draw()
+    let cf_h = t.contrast_faults()
+    debug_assert(cf_h.length() == 0, "\{tone} domain hover contrast faults: \{cf_h.join("; ")}")
+    t.press_at(ax, ay)
+    t.run_for(120.0)
+    t.draw()
+    let cf_p = t.contrast_faults()
+    debug_assert(cf_p.length() == 0, "\{tone} domain press contrast faults: \{cf_p.join("; ")}")
+    t.release(10.0, 200.0)
+    t.run_for(200.0)
+    t.draw()
+
+    // Click Address Bar -> opens modal, emits setUrlEditOpen(true) and initial omniboxQuery(seq=1).
+    calls.clear()
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(220.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:open"), "\{tone}: click Address Bar emits urlEdit:open: \{calls.join(", ")}")
+    debug_assert(calls.contains("omniboxQuery:1:https://example.com/start"), "\{tone}: click emits initial omniboxQuery seq=1: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: URL edit field visible")
+
+    // Edit text -> emits omniboxQuery seq=2.
+    calls.clear()
+    t.act(view::Role::TextField, view::Action::SetText("example"), label="Search or Enter URL")
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(calls.contains("omniboxQuery:2:example"), "\{tone}: editing emits omniboxQuery seq=2: \{calls.join(", ")}")
+
+    // Stale seq=1 result must be discarded.
+    st.set(LittleZanState::{
+      ..st.untracked(),
+      omnibox_seq: 1,
+      omnibox_query: "https://example.com/start",
+      omnibox_matches: [LittleZanOmniMatch::{ category: "url", title: "Stale Result", url: "https://stale.example.com", subtitle: "stale.example.com" }],
+    })
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(t.find("Stale Result") is None, "\{tone}: stale omnibox seq=1 must be dropped")
+
+    // Matching seq=2 results render cleanly with 0 contrast faults and shadow clip.
+    st.set(LittleZanState::{
+      ..st.untracked(),
+      omnibox_seq: 2,
+      omnibox_query: "example",
+      omnibox_matches: sample_matches,
+    })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Example Docs") is Some(_), "\{tone}: fresh suggestion visible")
+    debug_assert(t.find("Example Pricing") is Some(_), "\{tone}: second suggestion visible")
+    let cf_modal = t.contrast_faults()
+    debug_assert(cf_modal.length() == 0, "\{tone} modal contrast faults: \{cf_modal.join("; ")}")
+    t.assert_shadow_clip()
+    t.assert_ui_craft()
+
+    // Down arrow selects row 0, Down again selects row 1, Up returns to row 0, Enter sends navigate for row 0 URL.
+    calls.clear()
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_up)
+    t.run_for(50.0)
+    t.draw()
+    let cf_sel = t.contrast_faults()
+    debug_assert(cf_sel.length() == 0, "\{tone} modal selected row contrast faults: \{cf_sel.join("; ")}")
+    t.key(ui::key_enter)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("navigate:https://docs.example.com/guide"), "\{tone}: Enter submits selected row URL: \{calls.join(", ")}")
+    // Before host confirms navigate (e.g. if host rejects), modal stays open and preserves input.
+    debug_assert(!calls.contains("urlEdit:close"), "\{tone}: navigate must wait for host confirmation before closing")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: modal stays open when host has not confirmed navigate")
+
+    // Host confirms navigate by bumping menuCloseSeq -> modal closes and idles at 0 Hz.
+    st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: st.untracked().menu_close_seq + 1 })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:close"), "\{tone}: host confirmation closes modal: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "\{tone}: modal unmounted after host confirms navigate")
+    lz_assert_zero_hz(t, "\{tone} after navigate close")
+
+    // Reopen, type raw text without selecting a row, Enter submits raw text; host rejects -> stays open.
+    calls.clear()
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(200.0)
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("rust lang"), label="Search or Enter URL")
+    calls.clear()
+    t.key(ui::key_enter)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("navigate:rust lang"), "\{tone}: Enter with no row selected submits raw text: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: rejected navigate keeps modal open")
+
+    // Escape closes modal (not the whole Little Zan window) and idles at 0Hz.
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:close"), "\{tone}: Escape closes modal: \{calls.join(", ")}")
+    debug_assert(calls.contains("omniboxStop"), "\{tone}: Escape stops omnibox: \{calls.join(", ")}")
+    debug_assert(!calls.contains("close"), "\{tone}: Escape must not close window while modal is open")
+    lz_assert_zero_hz(t, "\{tone} after Escape close")
+
+    // Reopen, click outside scrim closes modal and idles at 0Hz.
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(200.0)
+    t.draw()
+    calls.clear()
+    t.press_at(16.0, 520.0)
+    t.release(16.0, 520.0)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(calls.contains("urlEdit:close"), "\{tone}: outside click closes modal: \{calls.join(", ")}")
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "\{tone}: modal gone after outside click")
+    lz_assert_zero_hz(t, "\{tone} after outside click")
+
+    // Mutual exclusion with Space menu: open Space menu -> click Address Bar closes Space menu.
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.find("Work") is Some(_), "\{tone}: Space menu open")
+    calls.clear()
+    // Dismissing Space menu via Address Bar or reopening Space menu while URL edit open:
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(200.0)
+    t.draw()
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "\{tone}: URL edit open")
+    // Now click Choose Space while URL edit is open -> closes URL edit, opens Space menu.
+    calls.clear()
+    st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: st.untracked().menu_close_seq + 1 })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "\{tone}: menuCloseSeq dismisses URL edit modal")
+    lz_assert_zero_hz(t, "\{tone} after menuCloseSeq")
+
+    t.dispose()
+  }
+}
+
+test "little_zan_bar: a right click outside the open Space menu closes it, as a left click does, never swallowed" {
+  let calls : Array[String] = []
+  let (t, _, menu_open) = lz_mount(lz_sample_state(false), calls=calls)
+  t.run_for(120.0)
+  for _ in 0..<2 {
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(200.0)
+    debug_assert(menu_open.untracked(), "menu open")
+    calls.clear()
+    // (the scrim's own corner, far from the card that hangs under the chevron)
+    t.right_click(4.0, 300.0)
+    t.run_for(250.0)
+    debug_assert(!menu_open.untracked(), "a right click on the scrim closes the Space menu")
+    debug_assert(calls.contains("menu:close:0"), "the host told it closed: " + calls.join(","))
+    lz_assert_zero_hz(t, "after a right click closed the Space menu")
+  }
+  t.dispose()
+}
+
+test "little_zan_bar: Back makes its way in left of the Profile capsule once there is history, pushing it right without a jump; Cmd/Ctrl+[ and ] go back and forward, forward with no button" {
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let calls : Array[String] = []
+    let (t, st, _mo) = lz_mount(lz_sample_state(dark, lead=80.0), calls=calls)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Back") is None, "\{tone}: no Back with no history")
+    debug_assert(t.query(view::Role::Button, label="Forward") is None, "\{tone}: never a Forward button")
+    let p0 = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let dom0 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    // (the keys do nothing with nowhere to go, and are not let through to the page's window)
+    t.key(ui::key_of_char('['), mods=ui::mod_cmd)
+    t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+    debug_assert(calls.length() == 0, "\{tone}: no history, no navigation: \{calls.join(", ")}")
+
+    // History behind the page: Back comes in over frames, the capsule moving right a little each frame.
+    st.set(LittleZanState::{ ..st.untracked(), can_go_back: true })
+    let mut last = p0.0
+    let mut steps = 0
+    let mut widest = 0.0
+    for _i in 0..<40 {
+      t.frame(ms=1000.0 / 60.0)
+      let x = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0)).0
+      debug_assert(x >= last - 0.01, "\{tone}: the capsule only moves right as Back comes (\{last} -> \{x})")
+      if x - last > 0.01 { steps += 1 }
+      if x - last > widest { widest = x - last }
+      last = x
+    }
+    t.run_for(200.0)
+    t.draw()
+    let p1 = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let (bx, by, bw, bh) = lz_node_rect(t, view::Role::Button, "Back")
+    debug_assert((p1.0 - p0.0 - (LITTLE_ZAN_CTRL_H + SP_8 - 12.0)).abs() <= 0.5, "\{tone}: the capsule rests Back's width and a gap, less its pull toward the window's controls, further right (\{p0.0} -> \{p1.0})")
+    debug_assert(steps >= 5 && widest <= 12.0, "\{tone}: pushed over frames, not at once (\{steps} steps, widest \{widest})")
+    debug_assert((bx - (80.0 + LITTLE_ZAN_EDGE_PAD - 12.0)).abs() <= 0.5 && bw == LITTLE_ZAN_CTRL_H && bh == LITTLE_ZAN_CTRL_H, "\{tone}: Back is a \{bw} x \{bh} square at \{bx}")
+    debug_assert(bx + bw + SP_8 <= p1.0 + 0.5, "\{tone}: Back lies left of the capsule")
+    let dom1 = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert((dom1.0 - dom0.0).abs() <= 0.5, "\{tone}: the domain keeps the middle of the bar (\{dom0.0} -> \{dom1.0})")
+    debug_assert(!t.drags_window_at(bx + bw / 2.0, by + bh / 2.0), "\{tone}: Back never drags the window")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "\{tone} Back contrast faults: \{cf.join("; ")}")
+    t.assert_ui_craft()
+    lz_assert_zero_hz(t, "\{tone} with Back")
+
+    // Ghost: no face at rest, one under the pointer.
+    t.move_to(bx + bw / 2.0, by + bh / 2.0)
+    t.run_for(220.0)
+    t.draw()
+    let cf_hover = t.contrast_faults()
+    debug_assert(cf_hover.length() == 0, "\{tone} Back hover contrast faults: \{cf_hover.join("; ")}")
+    t.click(view::Role::Button, label="Back")
+    debug_assert(calls.length() == 1 && calls[0] == "goBack", "\{tone}: Back goes back: \{calls.join(", ")}")
+    calls.clear()
+    t.key(ui::key_of_char('['), mods=ui::mod_cmd)
+    t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+    debug_assert(calls.length() == 1 && calls[0] == "goBack", "\{tone}: Cmd+[ goes back, Cmd+] nowhere with nothing ahead: \{calls.join(", ")}")
+    calls.clear()
+    st.set(LittleZanState::{ ..st.untracked(), can_go_forward: true })
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Forward") is None, "\{tone}: forward has no button")
+    t.key(ui::key_of_char(']'), mods=ui::mod_cmd)
+    debug_assert(calls.length() == 1 && calls[0] == "goForward", "\{tone}: Cmd+] goes forward: \{calls.join(", ")}")
+    t.key(ui::key_of_char('['), mods=ui::mod_ctrl)
+    debug_assert(calls.length() == 1, "\{tone}: Ctrl+[ is not the mac's key")
+
+    // Back at the first page: Back goes out the way it came, the capsule back where it was.
+    t.move_to(400.0, 200.0)
+    st.set(LittleZanState::{ ..st.untracked(), can_go_back: false })
+    let mut back_last = p1.0
+    for _i in 0..<40 {
+      t.frame(ms=1000.0 / 60.0)
+      let x = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0)).0
+      debug_assert(x <= back_last + 0.01, "\{tone}: the capsule only moves left as Back goes (\{back_last} -> \{x})")
+      back_last = x
+    }
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Back") is None, "\{tone}: Back is gone at the first page")
+    debug_assert((t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0)).0 - p0.0).abs() <= 0.5, "\{tone}: the capsule is back where it was")
+    lz_assert_zero_hz(t, "\{tone} after Back left")
+    t.dispose()
+  }
+
+  // Windows keys, and a bar too narrow for the domain draws no Back (its keys still go).
+  let calls : Array[String] = []
+  let (t, _st, _mo) = lz_mount(lz_sample_state(false, is_mac=false, trail=138.0, back=true, forward=true), w=300.0, h=300.0, calls=calls)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Back") is None, "narrow: no Back")
+  t.key(ui::key_of_char('['), mods=ui::mod_ctrl)
+  t.key(ui::key_of_char(']'), mods=ui::mod_ctrl)
+  debug_assert(calls.length() == 2 && calls[0] == "goBack" && calls[1] == "goForward", "Ctrl+[ and Ctrl+] on non-mac: \{calls.join(", ")}")
+  t.dispose()
+}
+
+fn lz_win_state(dark : Bool, maximized~ : Bool = false, active~ : Bool = true) -> LittleZanState {
+  LittleZanState::{
+    ..lz_sample_state(dark, is_mac=false),
+    win_caption_buttons: true, maximized, window_active: active,
+    host: "www.xiaohongshu.com", url: "https://www.xiaohongshu.com/explore", profile_name: "Work",
+  }
+}
+
+fn lz_with_target(spaces : Array[LittleZanSpace], f : (LittleZanSpace) -> LittleZanSpace) -> Array[LittleZanSpace] {
+  let out : Array[LittleZanSpace] = []
+  for sp in spaces { out.push(if sp.id == "sp-personal" { f(sp) } else { sp }) }
+  out
+}
+
+fn lz_rect_right(r : (Double, Double, Double, Double)) -> Double { r.0 + r.2 }
+
+// The window's buttons and whatever else of the bar may be shown: never one over another.
+fn lz_assert_caption_clear(t : ui::Tester, w : Double, label : String) -> Unit {
+  let min_r = lz_node_rect(t, view::Role::Button, "Minimize")
+  let max_label = if t.query(view::Role::Button, label="Restore") is Some(_) { "Restore" } else { "Maximize" }
+  let max_r = lz_node_rect(t, view::Role::Button, max_label)
+  let close_r = lz_node_rect(t, view::Role::Button, "Close")
+  for pair in [(min_r, w - 138.0), (max_r, w - 92.0), (close_r, w - 46.0)] {
+    let (r, x) = pair
+    debug_assert((r.0 - x).abs() <= 0.5 && (r.2 - 46.0).abs() <= 0.5 && r.1.abs() <= 0.5 && (r.3 - 41.0).abs() <= 0.5,
+      "\{label}: a window button at (\{r.0}, \{r.1}) \{r.2}x\{r.3}, expected x=\{x} 46x41")
+  }
+  for other in ["Copy URL", "Choose Space", "Address Bar"] {
+    match t.query(view::Role::Button, label=other) {
+      Some(n) => if n.rect.2 > 0.5 {
+        debug_assert(lz_rect_right(n.rect) <= w - 138.0 + 0.5, "\{label}: \{other} ends at \{lz_rect_right(n.rect)}, over the window buttons at \{w - 138.0}")
+      }
+      None => ()
+    }
+  }
+  match t.query(view::Role::Button, has="Open in") {
+    Some(n) => debug_assert(lz_rect_right(n.rect) <= w - 138.0 + 0.5, "\{label}: Open in ends at \{lz_rect_right(n.rect)}")
+    None => ()
+  }
+}
+
+test "little_zan_bar: an older host or a Mac (no winCaptionButtons) keeps its insets and draws no window buttons" {
+  for trail in [0.0, 138.0] {
+    let calls : Array[String] = []
+    let (t, _st, _mo) = lz_mount(lz_sample_state(false, is_mac=false, trail=trail), w=1080.0, calls=calls)
+    t.run_for(200.0)
+    t.draw()
+    for key in ["Minimize", "Maximize", "Restore", "Close"] {
+      debug_assert(t.query(view::Role::Button, label=key) is None, "trail \{trail}: no \{key} button without winCaptionButtons")
+    }
+    // (Windows: the capsule leads, an edge pad in; the Profile tag trails, short of the host's inset and the edge pad)
+    let main = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    debug_assert((main.0 - LITTLE_ZAN_EDGE_PAD).abs() <= 1.0, "trail \{trail}: capsule starts an edge pad in: \{main.0}")
+    let (px, _, pw, _) = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(pw > 0.0 && px > 540.0 && px + pw <= 1080.0 - trail - LITTLE_ZAN_EDGE_PAD,
+      "trail \{trail}: the Profile tag trails, clear of the inset: [\{px}, \{px + pw}]")
+    debug_assert(little_zan_trailing_inset(lz_sample_state(false, trail=trail)) == trail, "the host's inset as said")
+    t.dispose()
+  }
+}
+
+test "little_zan_bar: Windows window buttons sit flush top-right, act through the host, never drag, and say Restore once maximized" {
+  let calls : Array[String] = []
+  let (t, st, _mo) = lz_mount(lz_win_state(false), w=1080.0, h=200.0, calls=calls)
+  t.run_for(200.0)
+  t.draw()
+  lz_assert_caption_clear(t, 1080.0, "wide")
+  debug_assert(little_zan_trailing_inset(st.untracked()) == 138.0, "the bar keeps the three buttons' room")
+  // The actions lead, across from the buttons: the capsule an edge pad in from the window's left, Copy URL after it;
+  // the Profile tag trails, an edge pad short of Minimize (its name inside the tag's own padding).
+  let main = lz_node_rect(t, view::Role::Button, "Open in Personal")
+  let chev = lz_node_rect(t, view::Role::Button, "Choose Space")
+  let copy = lz_node_rect(t, view::Role::Button, "Copy URL")
+  debug_assert((main.0 - LITTLE_ZAN_EDGE_PAD).abs() <= 1.0, "capsule starts 10pt in from the left: \{main.0}")
+  debug_assert(copy.0 >= lz_rect_right(chev) && copy.0 < 540.0, "Copy URL follows the capsule: \{copy.0} after \{lz_rect_right(chev)}")
+  let (px, _, pw, _) = t.rect_of("Work").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(pw > 0.0 && px > 540.0 && (px + pw + SP_10 - (1080.0 - 138.0 - LITTLE_ZAN_EDGE_PAD)).abs() <= 1.0,
+    "the Profile tag ends 10pt before Minimize: [\{px}, \{px + pw}]")
+  // The domain is centered on the window, the buttons counted in the right side.
+  let (dx, _, dw, _) = t.rect_of("www.xiaohongshu.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert((dx + dw / 2.0 - 540.0).abs() <= 16.0, "domain optically centered near 540: \{dx + dw / 2.0}")
+  // Never a handle to move the window by; the bar beside them still is one.
+  for key in ["Minimize", "Maximize", "Close"] {
+    let r = lz_node_rect(t, view::Role::Button, key)
+    debug_assert(!t.drags_window_at(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0), "\{key} never drags the window")
+    debug_assert(!t.drags_window_at(r.0 + 2.0, r.1 + 2.0), "\{key}'s corner never drags the window")
+  }
+  debug_assert(t.drags_window_at(300.0, 20.0), "the blank bar drags the window")
+  calls.clear()
+  t.click(view::Role::Button, label="Minimize")
+  t.click(view::Role::Button, label="Maximize")
+  t.click(view::Role::Button, label="Close")
+  debug_assert(calls.join(",") == "minimize,toggleMaximize,close", "each button asks the host once: \{calls.join(",")}")
+  // Maximized: the middle button is Restore, its glyph the two windows.
+  st.set(LittleZanState::{ ..st.untracked(), maximized: true })
+  t.run_for(50.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Maximize") is None, "no Maximize once maximized")
+  lz_assert_caption_clear(t, 1080.0, "maximized")
+  calls.clear()
+  t.click(view::Role::Button, label="Restore")
+  debug_assert(calls.join(",") == "toggleMaximize", "Restore asks the same toggle: \{calls.join(",")}")
+  // From the keys: the focused button says so, so the host leaves focus on it.
+  calls.clear()
+  let mut tabs = 0
+  while lz_focused_label(t) != "Restore" && tabs < 16 {
+    t.tab()
+    tabs += 1
+  }
+  debug_assert(lz_focused_label(t) == "Restore", "Restore is a stop in the keys' order")
+  t.key(ui::key_enter)
+  debug_assert(calls.join(",") == "toggleMaximize:keys", "Enter on Restore keeps bar focus: \{calls.join(",")}")
+  t.run_for(200.0)
+  t.draw()
+  t.assert_ui_craft()
+  lz_assert_zero_hz(t, "window buttons at rest")
+  debug_assert(little_zan_caption_glyph(LittleZanCaptionKey::Restore).length() == 1 &&
+    little_zan_caption_glyph(LittleZanCaptionKey::Restore)[0].outlines.length() == 2, "Restore draws two windows")
+  debug_assert(little_zan_caption_glyph(LittleZanCaptionKey::Close, more_contrast=true)[0].width == 1.5, "more contrast draws a heavier pen")
+  t.dispose()
+}
+
+test "little_zan_bar: window buttons hold contrast at rest, hovered, pressed, inactive and under more contrast on light, dark, Paper and gradient Spaces" {
+  let paper = proto::SpaceTheme::{ points: [proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)], mode: proto::SpaceThemeMode::Light, grain: 0.0, intensity: proto::SPACE_THEME_DEFAULT_INTENSITY }
+  let dusk = proto::SpaceTheme::{ points: [proto::space_theme_point_at(0.72, 0.4), proto::space_theme_point_at(0.08, 0.55)], mode: proto::SpaceThemeMode::Dark, grain: 0.3, intensity: 0.6 }
+  let sunrise = proto::SpaceTheme::{ points: [proto::space_theme_point_at(0.05, 0.25), proto::space_theme_point_at(0.55, 0.3), proto::space_theme_point_at(0.85, 0.2)], mode: proto::SpaceThemeMode::Light, grain: 0.25, intensity: 0.7 }
+  let looks : Array[(String, Bool, proto::SpaceTheme)] = [
+    ("light", false, proto::space_theme_unset()), ("dark", true, proto::space_theme_unset()),
+    ("paper", false, paper), ("dusk", false, dusk), ("sunrise", false, sunrise),
+  ]
+  for look in looks {
+    let (name, dark, theme) = look
+    for active in [true, false] {
+      let base = lz_win_state(dark, active=active)
+      let spaces = lz_with_target(base.spaces, fn(sp) { LittleZanSpace::{ ..sp, theme } })
+      let (t, _st, _mo) = lz_mount(LittleZanState::{ ..base, spaces }, w=1080.0, h=200.0)
+      t.run_for(200.0)
+      t.draw()
+      let tag = "\{name} active=\{active}"
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "\{tag} rest: \{cf.join("; ")}")
+      for key in ["Minimize", "Maximize", "Close"] {
+        let r = lz_node_rect(t, view::Role::Button, key)
+        let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+        t.move_to(cx, cy)
+        t.run_for(220.0)
+        t.draw()
+        let ch = t.contrast_faults()
+        debug_assert(ch.length() == 0, "\{tag} \{key} hovered: \{ch.join("; ")}")
+        t.press_at(cx, cy)
+        t.run_for(220.0)
+        t.draw()
+        let cp = t.contrast_faults()
+        debug_assert(cp.length() == 0, "\{tag} \{key} pressed: \{cp.join("; ")}")
+        // (let go off the button: nothing asked of the host)
+        t.release(300.0, 150.0)
+        t.run_for(220.0)
+      }
+      t.set_increase_contrast(true)
+      t.run_for(50.0)
+      t.draw()
+      let cm = t.contrast_faults()
+      debug_assert(cm.length() == 0, "\{tag} more contrast: \{cm.join("; ")}")
+      t.set_increase_contrast(false)
+      t.assert_shadow_clip()
+      t.assert_ui_craft()
+      t.dispose()
+    }
+  }
+}
+
+test "little_zan_bar: window buttons stay whole and clear of Copy and Open in at every width; Copy steps aside first" {
+  for w in [1080.0, 640.0, 420.0, 360.0, 300.0, 260.0, 240.0, 200.0, 170.0] {
+    for long in [false, true] {
+      let s0 = lz_win_state(false)
+      let s = if long {
+        LittleZanState::{ ..s0, profile_name: "Enterprise Workspace Profile", host: "very-long-enterprise-subdomain.documentation.example.org",
+          spaces: lz_with_target(s0.spaces, fn(sp) { LittleZanSpace::{ ..sp, name: "Extraordinarily Long Space Name" } }) }
+      } else { s0 }
+      let (t, _st, _mo) = lz_mount(s, w=w, h=200.0)
+      t.run_for(200.0)
+      t.draw()
+      let tag = "w=\{w} long=\{long}"
+      lz_assert_caption_clear(t, w, tag)
+      let avail = w - LITTLE_ZAN_EDGE_PAD - 138.0 - LITTLE_ZAN_EDGE_PAD
+      let copy_shown = t.query(view::Role::Button, label="Copy URL") is Some(_)
+      debug_assert(copy_shown == (avail >= 88.0), "\{tag}: Copy URL shown=\{copy_shown} with \{avail}pt of room")
+      match t.query(view::Role::Button, label="Choose Space") {
+        Some(n) => debug_assert(avail >= 48.0 && n.rect.0 >= LITTLE_ZAN_EDGE_PAD - 0.5, "\{tag}: the capsule's chevron stays in the bar: \{n.rect.0}")
+        None => debug_assert(avail < 48.0, "\{tag}: the capsule stays while there is room for it (\{avail}pt)")
+      }
+      t.assert_ui_craft()
+      t.dispose()
+    }
+  }
+}
+
+test "little_zan_bar: with window buttons the Space menu hangs from the leading split capsule's leading edge" {
+  for case in [(1080.0, false), (1080.0, true), (360.0, false)] {
+    let (w, back) = case
+    let calls : Array[String] = []
+    let (t, _st, menu_open) = lz_mount(LittleZanState::{ ..lz_win_state(false), can_go_back: back }, w=w, h=360.0, calls=calls)
+    t.run_for(200.0)
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(260.0)
+    t.draw()
+    debug_assert(menu_open.untracked(), "w=\{w}: menu open")
+    let chev = lz_node_rect(t, view::Role::Button, "Choose Space")
+    let card = match t.query(view::Role::Menu, label="Open in Space") {
+      Some(n) => n.rect
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    let main = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    // (Back, where there is history, leads the bar and pushes the capsule in; the card follows it)
+    if back {
+      let b = lz_node_rect(t, view::Role::Button, "Back")
+      debug_assert(b.0 < main.0 && lz_rect_right(b) <= main.0, "w=\{w}: Back leads the capsule: \{b.0} before \{main.0}")
+    }
+    debug_assert((card.0 - main.0).abs() <= 1.0 && lz_rect_right(card) >= lz_rect_right(chev) - 1.0,
+      "w=\{w}: menu [\{card.0}, \{lz_rect_right(card)}] hangs from the capsule [\{main.0}, \{lz_rect_right(chev)}]")
+    debug_assert(lz_rect_right(card) <= w - 4.0, "w=\{w}: menu whole inside the window")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "w=\{w} open menu contrast: \{cf.join("; ")}")
+    t.assert_shadow_clip()
+    t.dispose()
+  }
+}
+
+test "little_zan_bar: with Back and an editable address the domain keeps its own room, never over Copy URL; a press on Copy copies" {
+  for case in [(368.0, false, false), (640.0, true, false), (420.0, false, false), (1080.0, true, false), (368.0, false, true), (640.0, true, true)] {
+    let (w, long, mac) = case
+    for loading in [false, true] {
+      let s0 = lz_win_state(false)
+      let s1 = if long {
+        LittleZanState::{ ..s0, profile_name: "Enterprise Workspace Profile", host: "very-long-enterprise-subdomain.documentation.example.org",
+          spaces: lz_with_target(s0.spaces, fn(sp) { LittleZanSpace::{ ..sp, name: "Extraordinarily Long Space Name" } }) }
+      } else { s0 }
+      let s2 = LittleZanState::{ ..s1, can_go_back: true, can_edit_url: true, loading }
+      let s = if mac { LittleZanState::{ ..s2, is_mac: true, win_caption_buttons: false, leading_caption_inset: 78.0 } } else { s2 }
+      let calls : Array[String] = []
+      let (t, _st, _mo) = lz_mount(s, w=w, h=360.0, calls=calls)
+      t.run_for(400.0)
+      t.draw()
+      let tag = "w=\{w} long=\{long} mac=\{mac} loading=\{loading}"
+      match (t.query(view::Role::Button, label="Copy URL"), t.query(view::Role::Button, label="Address Bar")) {
+        // (a Mac's actions trail, mounted after the domain: pressed first, whatever lies under them)
+        (Some(c), Some(a)) => if !mac {
+          debug_assert(lz_rect_right(c.rect) <= a.rect.0 + 0.5 || lz_rect_right(a.rect) <= c.rect.0 + 0.5,
+            "\{tag}: Copy URL [\{c.rect.0}, \{lz_rect_right(c.rect)}) and Address Bar [\{a.rect.0}, \{lz_rect_right(a.rect)}) overlap")
+          debug_assert(a.rect.2 >= LITTLE_ZAN_LOAD_W - 0.5, "\{tag}: Address Bar keeps its least width: \{a.rect.2}")
+        }
+        _ => ()
+      }
+      match t.query(view::Role::Button, label="Copy URL") {
+        Some(c) => {
+          calls.clear()
+          t.tap(c.rect.0 + 20.0, c.rect.1 + c.rect.3 / 2.0)
+          t.run_for(60.0)
+          debug_assert(calls.contains("copyUrl") && !calls.contains("urlEdit:open"), "\{tag}: a press on Copy's right half copies: \{calls.join(", ")}")
+        }
+        None => ()
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "little_zan_bar: on a Mac, Back coming in at 332pt keeps the domain's Address Bar and Back both, each pressing its own" {
+  let calls : Array[String] = []
+  let s0 = LittleZanState::{ ..lz_sample_state(false, is_mac=true, lead=80.0), can_edit_url: true }
+  let (t, st, _mo) = lz_mount(s0, w=332.0, h=360.0, calls=calls)
+  t.run_for(200.0)
+  st.set(LittleZanState::{ ..st.untracked(), can_go_back: true })
+  t.run_for(400.0)
+  t.draw()
+  let back = match t.query(view::Role::Button, label="Back") {
+    Some(n) => n.rect
+    None => { debug_assert(false, "332pt Mac: Back is there once there is history"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  let addr = match t.query(view::Role::Button, label="Address Bar") {
+    Some(n) => n.rect
+    None => { debug_assert(false, "332pt Mac: the Address Bar stays with Back"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  calls.clear()
+  t.tap(back.0 + back.2 / 2.0, back.1 + back.3 / 2.0)
+  t.run_for(60.0)
+  debug_assert(calls.contains("goBack"), "332pt Mac: a press on Back goes back: \{calls.join(", ")}")
+  calls.clear()
+  t.tap(addr.0 + addr.2 / 2.0, addr.1 + addr.3 / 2.0)
+  t.run_for(60.0)
+  debug_assert(calls.contains("urlEdit:open"), "332pt Mac: a press on the domain edits the address: \{calls.join(", ")}")
+  t.dispose()
+}
+
+test "little_zan_bar: Cmd/Ctrl+L, Windows Alt+D, host urlEditOpenSeq, Windows Alt+Left/Right, and blank-URL Copy feedback" {
+  // little_zan_can_copy_url matches C++ ShouldCopyTabUrl.
+  debug_assert(little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "https://example.com" }), "https copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "" }), "empty not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "about:blank" }), "about:blank not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "about:blank?q=1" }), "about:blank?q=1 not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "chrome://newtab/" }), "chrome://newtab not copyable")
+  debug_assert(!little_zan_can_copy_url(LittleZanState::{ ..LittleZanState::empty(), url: "chrome-native://newtab" }), "chrome-native://newtab not copyable")
+
+  // macOS: Cmd+L opens URL edit; host urlEditOpenSeq bump also opens/refocuses; blank URL copy does not show green check.
+  let calls : Array[String] = []
+  let init_mac = LittleZanState::{ ..lz_sample_state(false, is_mac=true), can_edit_url: true, window_h: 560.0 }
+  let (t, st, _mo) = lz_mount(init_mac, w=860.0, h=560.0, calls=calls)
+  t.run_for(120.0)
+  t.draw()
+
+  calls.clear()
+  t.key(ui::key_of_char('l'), mods=ui::mod_cmd)
+  t.run_for(120.0)
+  t.draw()
+  debug_assert(calls.contains("urlEdit:open"), "macOS Cmd+L opens URL edit: \{calls.join(", ")}")
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "macOS Cmd+L shows URL field")
+
+  // Close modal, then trigger via host urlEditOpenSeq bump.
+  t.key(ui::key_escape)
+  t.run_for(120.0)
+  t.draw()
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "Esc closes URL edit")
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), url_edit_open_seq: 1 })
+  t.run_for(120.0)
+  t.draw()
+  debug_assert(calls.contains("urlEdit:open"), "host urlEditOpenSeq opens URL edit: \{calls.join(", ")}")
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "host urlEditOpenSeq shows URL field")
+  t.key(ui::key_escape)
+  t.run_for(120.0)
+  t.draw()
+
+  // Blank URL: clicking Copy URL still invokes callback, but button label does NOT flip to "Copied URL".
+  st.set(LittleZanState::{ ..st.untracked(), url: "about:blank", host: "" })
+  t.run_for(60.0)
+  t.draw()
+  calls.clear()
+  t.click(view::Role::Button, label="Copy URL")
+  t.run_for(60.0)
+  t.draw()
+  debug_assert(calls.contains("copyUrl"), "blank URL still calls on_copy_url")
+  debug_assert(t.query(view::Role::Button, label="Copied URL") is None, "blank URL must not flash Copied URL check")
+  t.dispose()
+
+  // Windows: Ctrl+L, Alt+D, Alt+Left, Alt+Right.
+  let win_calls : Array[String] = []
+  let init_win = LittleZanState::{
+    ..lz_win_state(false),
+    can_edit_url: true,
+    can_go_back: true,
+    can_go_forward: true,
+    window_h: 560.0,
+  }
+  let (tw, _stw, _mow) = lz_mount(init_win, w=960.0, h=560.0, calls=win_calls)
+  tw.run_for(120.0)
+  tw.draw()
+
+  win_calls.clear()
+  tw.key(ui::key_of_char('d'), mods=ui::mod_alt)
+  tw.run_for(120.0)
+  tw.draw()
+  debug_assert(win_calls.contains("urlEdit:open"), "Windows Alt+D opens URL edit: \{win_calls.join(", ")}")
+  tw.key(ui::key_escape)
+  tw.run_for(120.0)
+  tw.draw()
+
+  win_calls.clear()
+  tw.key(ui::key_of_char('l'), mods=ui::mod_ctrl)
+  tw.run_for(120.0)
+  tw.draw()
+  debug_assert(win_calls.contains("urlEdit:open"), "Windows Ctrl+L opens URL edit: \{win_calls.join(", ")}")
+  tw.key(ui::key_escape)
+  tw.run_for(120.0)
+  tw.draw()
+
+  win_calls.clear()
+  tw.key(ui::key_code_left, mods=ui::mod_alt)
+  tw.key(ui::key_code_right, mods=ui::mod_alt)
+  debug_assert(win_calls.length() == 2 && win_calls[0] == "goBack" && win_calls[1] == "goForward",
+    "Windows Alt+Left/Right emit goBack/goForward: \{win_calls.join(", ")}")
+
+  // Windows remote GPU mode maps Alt+Right to ui::key_forward (code 40) with mods=0.
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  debug_assert(win_calls.length() == 1 && win_calls[0] == "goForward",
+    "Windows ui::key_forward emits goForward: \{win_calls.join(", ")}")
+
+  // Closes open Space menu before navigating forward.
+  tw.click(view::Role::Button, label="Choose Space")
+  tw.run_for(200.0)
+  tw.draw()
+  debug_assert(_mow.untracked(), "Space menu open before ui::key_forward")
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  tw.run_for(60.0)
+  tw.draw()
+  debug_assert(!_mow.untracked(), "ui::key_forward closes Space menu")
+  debug_assert(win_calls.contains("menu:close:0") && win_calls.contains("goForward"),
+    "ui::key_forward closes Space menu and fires goForward: \{win_calls.join(", ")}")
+
+  // Closes open URL edit modal before navigating forward.
+  tw.key(ui::key_of_char('l'), mods=ui::mod_ctrl)
+  tw.run_for(120.0)
+  tw.draw()
+  debug_assert(tw.query(view::Role::TextField, label="Search or Enter URL") is Some(_),
+    "URL edit modal open before ui::key_forward")
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  tw.run_for(60.0)
+  tw.draw()
+  debug_assert(tw.query(view::Role::TextField, label="Search or Enter URL") is None,
+    "ui::key_forward closes URL edit modal")
+  debug_assert(win_calls.contains("urlEdit:close") && win_calls.contains("goForward"),
+    "ui::key_forward closes URL edit modal and fires goForward: \{win_calls.join(", ")}")
+
+  // With no forward history, ui::key_forward does not fire goForward (still consumed).
+  _stw.set(LittleZanState::{ .._stw.untracked(), can_go_forward: false })
+  tw.draw()
+  win_calls.clear()
+  tw.key(ui::key_forward)
+  debug_assert(win_calls.length() == 0,
+    "Windows ui::key_forward without forward history does not fire goForward: \{win_calls.join(", ")}")
+  tw.dispose()
+
+  // macOS: ui::key_forward must NOT trigger goForward even when can_go_forward=true.
+  let mac_fwd_calls : Array[String] = []
+  let (tmf, _stmf, _momf) = lz_mount(
+    LittleZanState::{ ..lz_sample_state(false, is_mac=true, forward=true), can_edit_url: true },
+    w=860.0, h=560.0, calls=mac_fwd_calls,
+  )
+  tmf.run_for(120.0)
+  tmf.draw()
+  mac_fwd_calls.clear()
+  tmf.key(ui::key_forward)
+  debug_assert(mac_fwd_calls.length() == 0,
+    "macOS ui::key_forward must not fire goForward: \{mac_fwd_calls.join(", ")}")
+  tmf.dispose()
+}
+
+test "little_zan_bar: macOS and Windows controls sit vertically centered in LITTLE_ZAN_BAR_H alongside caption buttons" {
+  let bar_mid = LITTLE_ZAN_BAR_H / 2.0
+  let cases : Array[(String, LittleZanState)] = [
+    ("macos", LittleZanState::{
+      ..lz_sample_state(false, is_mac=true, lead=80.0, back=true),
+      can_edit_url: true,
+    }),
+    ("windows", LittleZanState::{
+      ..lz_win_state(false),
+      can_go_back: true,
+      can_edit_url: true,
+    }),
+  ]
+  for item in cases {
+    let (tag, init) = item
+    let (t, _st, _mo) = lz_mount(init, w=1080.0, h=200.0)
+    t.run_for(300.0)
+    t.draw()
+    for lbl in ["Back", "Open in Personal", "Choose Space", "Copy URL", "Address Bar"] {
+      let r = lz_node_rect(t, view::Role::Button, lbl)
+      let top = r.1
+      let bottom = LITTLE_ZAN_BAR_H - (r.1 + r.3)
+      let mid = r.1 + r.3 / 2.0
+      debug_assert((top - bottom).abs() <= 0.1 && (mid - bar_mid).abs() <= 0.1,
+        "\{tag} \{lbl}: expected centered in \{LITTLE_ZAN_BAR_H}dp (mid=\{bar_mid}), got y=\{r.1} h=\{r.3} top=\{top} bottom=\{bottom}")
+    }
+    let prof_label = if init.is_mac { "Default" } else { "Work" }
+    let prof = t.rect_of(prof_label).unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(prof.2 > 0.0 && prof.3 > 0.0, "\{tag}: profile text visible")
+    let prof_mid = prof.1 + prof.3 / 2.0
+    debug_assert((prof_mid - bar_mid).abs() <= 0.5,
+      "\{tag} profile \{prof_label}: expected vertical center near \{bar_mid}, got \{prof_mid} (y=\{prof.1} h=\{prof.3})")
+    if init.win_caption_buttons {
+      for key in ["Minimize", "Maximize", "Close"] {
+        let r = lz_node_rect(t, view::Role::Button, key)
+        let mid = r.1 + r.3 / 2.0
+        debug_assert((mid - bar_mid).abs() <= 0.1 && (r.3 - LITTLE_ZAN_BAR_H).abs() <= 0.1,
+          "\{tag} \{key}: expected centered in \{LITTLE_ZAN_BAR_H}dp, got y=\{r.1} h=\{r.3}")
+      }
+    }
+    t.dispose()
+  }
+}

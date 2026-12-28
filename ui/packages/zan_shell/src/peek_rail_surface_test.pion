@@ -1,0 +1,76 @@
+import "shell_ui"
+
+test "Peek rail wire JSON decodes the host's button states, pill side, theme and accent; other payloads are not its" {
+  with_zan_test_signal_checks(fn() {
+    let raw = "{\"peekRailOnly\":true,\"peekRail\":{\"close\":5,\"expand\":1,\"split\":8,\"confirming\":true,\"dark\":true,\"accent\":4288217855,\"label\":\"Confirm\",\"pillGap\":8,\"pillLabel\":49.5,\"pillWords\":46,\"left\":16,\"top\":6,\"gap\":6,\"shown\":2}}"
+    match parse_peek_rail_json(raw) {
+      Some(s) =>
+        if s.close != shell_ui::PEEK_HOVER + shell_ui::PEEK_FOCUS || s.expand != shell_ui::PEEK_HOVER ||
+          s.split != shell_ui::PEEK_OFF || !s.confirming || !s.dark ||
+          s.accent != 4288217855L || s.label != "Confirm" || s.pill_gap != 8.0 || s.pill_label != 49.5 ||
+          s.pill_words != 46.0 || s.inset_left != 16.0 || s.inset_top != 6.0 || s.spacing != 6.0 || s.shown != 2 {
+          panic("peek rail JSON fields mismatch")
+        }
+      None => panic("parse_peek_rail_json must decode the host's payload")
+    }
+    match parse_peek_rail_json("{\"toastOnly\":true,\"toast\":{\"message\":\"x\"}}") {
+      Some(_) => panic("a toast payload is not the rail's")
+      None => ()
+    }
+    match parse_peek_rail_json("{\"peekRailOnly\":true}") {
+      Some(s) => if s != shell_ui::PeekRailState::empty() { panic("missing state reads as the resting rail") }
+      None => panic("a bare rail payload resets it")
+    }
+  })
+}
+
+test "Peek rail wire JSON decodes Arc rail payload, lease, and 34pt defaults (ignoring retired header fields)" {
+  with_zan_test_signal_checks(fn() {
+    let rail_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":7,\"mode\":\"rail\",\"buttonSize\":34,\"left\":12,\"top\":12,\"gap\":10,\"shown\":3,\"close\":1,\"expand\":0,\"split\":8,\"confirming\":false,\"dark\":true,\"accent\":4288217855}}"
+    match peek_rail_root(rail_raw) {
+      Some(root) => {
+        if peek_rail_lease(root) != 7 {
+          panic("Arc rail payload must preserve lease 7")
+        }
+        let s = peek_rail_from_root(root)
+        if s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 ||
+          s.spacing != 10.0 || s.shown != 3 || s.close != shell_ui::PEEK_HOVER || s.split != shell_ui::PEEK_OFF ||
+          s.confirming || !s.dark || s.accent != 4288217855L ||
+          s.pill_gap != 0.0 || s.pill_label != 0.0 || s.pill_words != 0.0 {
+          panic("Arc rail wire JSON fields mismatch")
+        }
+      }
+      None => panic("Arc rail payload must decode")
+    }
+    match parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"mode\":\"rail\"}}") {
+      Some(s) =>
+        if s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 || s.spacing != 10.0 {
+          panic("mode=rail defaults must resolve to 34pt buttonSize, 12pt room, 10pt gap")
+        }
+      None => panic("minimal Arc rail payload must decode")
+    }
+    match parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"shown\":3}}") {
+      Some(s) =>
+        if s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 || s.spacing != 10.0 {
+          panic("minimal rail payload defaults must resolve to 34pt buttonSize, 12pt room, 10pt gap")
+        }
+      None => panic("minimal rail payload must decode")
+    }
+    // Retired header keys in wire JSON are ignored cleanly while rail fields and lease remain intact.
+    let retired_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":42,\"mode\":\"header\",\"dark\":true,\"url\":\"https://example.com/a\",\"host\":\"example.com\",\"path\":\"/a\",\"loading\":true,\"back\":8,\"forward\":1,\"reload\":2,\"expand\":4,\"split\":0,\"close\":3,\"showSplit\":false,\"barHeight\":41,\"width\":1014}}"
+    match peek_rail_root(retired_raw) {
+      Some(root) => {
+        if peek_rail_lease(root) != 42 {
+          panic("payload with retired header fields must preserve lease 42")
+        }
+        let s = peek_rail_from_root(root)
+        if !s.dark || s.expand != shell_ui::PEEK_FOCUS || s.split != 0 ||
+          s.close != (shell_ui::PEEK_HOVER | shell_ui::PEEK_PRESS) ||
+          s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 || s.spacing != 10.0 {
+          panic("retired header keys must be ignored without corrupting rail fields")
+        }
+      }
+      None => panic("payload with retired header keys must still decode")
+    }
+  })
+}

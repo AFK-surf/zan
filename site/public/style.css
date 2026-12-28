@@ -1,0 +1,169 @@
+/* Zan site. One palette, measured from the logo master (zan-logo-master.png):
+   sky #0f0587 → #320a7e → #7c1f83 → #cb3866 → #f98144, horizon #fb9719, ground #dc2d01,
+   eye cream #fce8b9, star #fcf5c1, cat #1b1119. Light is dusk on paper; dark is the night sky. */
+
+@font-face {
+  font-family: "Anton";
+  src: url("/assets/fonts/anton-latin.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+/* Inter for the words of the five scenes (the titles keep Anton, the products in them their own faces) */
+@font-face {
+  font-family: "Inter";
+  src: url("/assets/fonts/inter-latin-var.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  --paper: #fff7e0;
+  --ink: #251144;
+  --ink-2: #5b4f5c;
+  --ink-3: #776b78;
+  --line: rgba(27, 17, 25, 0.12);
+  --accent-text: #c22800;
+  --focus: #7c1f83;
+
+  --violet: #320a7e;
+  --plum: #7c1f83;
+  --rose: #cb3866;
+  --amber: #fb9719;
+
+  --word-fill: #fce8b9;
+  --word-edge: #251144;
+  --word-depth-1: #251144;
+  --word-depth-2: #251144;
+
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --text: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --display: "Anton", Impact, -apple-system, "Segoe UI", sans-serif;
+
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-ui: cubic-bezier(0.23, 1, 0.32, 1);
+  --gutter: 48px;
+  --maxw: 1280px;
+
+  /* Zan shell tokens (ui/packages/shell_ui/shell_style.pion, space_theme.pion), light appearance */
+  --zw-ink: rgba(14, 22, 30, 0.9);
+  --zw-ink-2: #55565b;
+  --zw-wash: rgba(14, 22, 30, 0.07);
+  --zw-sel: rgba(249, 252, 255, 0.8);
+  --zw-lift: 0 0.8px 1.5px rgba(0, 0, 0, 0.15);
+  --aw-half: rgba(14, 22, 30, 0.086);
+  --zw-div: rgba(0, 0, 0, 0.1);
+  --zw-card: #ffffff;
+  --zw-card-ink: #1c1c1e;
+  --zw-card-ink-2: #6e6e73;
+  --zw-card-rule: rgba(0, 0, 0, 0.08);
+  --zw-dot: #000;
+  --zw-pal: rgba(255, 255, 255, 0.88);
+  --zw-pal-ink: #1c1c1e;
+  --zw-pal-quiet: rgba(28, 28, 30, 0.66);
+  --zw-pal-rule: rgba(0, 0, 0, 0.07);
+  --zw-pal-sel: #7c1f83;
+  --zw-plate: #f2f2f7;
+  --zw-ess-on: #ffffff;
+  --zw-t0a: #d7c6d8; --zw-t0b: #f1cda1; --zw-t0c: #f0c6b0;
+  --zw-t1a: #f9ddc1; --zw-t1b: #d5eaff;
+  --zw-t2a: #cccbdd; --zw-t2b: #d1c8d9;
+  --cc: 1;
+}
+
+/* Corners are continuous, as the system's and Zan's are: the curve eases in from 1.528 radii out and passes where the
+   circle of that radius would, so a corner still reads as the size it is written at and nested ones stay concentric.
+   Write a corner as calc(size * var(--cc)); circles and capsules say corner-shape: round. A browser without
+   corner-shape keeps the plain arcs. */
+@supports (corner-shape: superellipse(1.7)) {
+  :root { --cc: 1.528; }
+  *, *::before, *::after { corner-shape: superellipse(1.7); }
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #180e31;
+    --ink: #fbf3e2;
+    --ink-2: #bdb2c9;
+    --ink-3: #8a80a0;
+    --line: rgba(251, 243, 226, 0.12);
+    --accent-text: #fb9719;
+    --focus: #fb9719;
+
+    --word-fill: #fce8b9;
+    --word-edge: #180e31;
+    --word-depth-1: #dc2d01;
+    --word-depth-2: #7c1f83;
+
+    --zw-ink: rgba(225, 229, 234, 0.9);
+    --zw-ink-2: #c7c7cc;
+    --zw-wash: rgba(225, 229, 234, 0.135);
+    --zw-sel: rgba(198, 207, 216, 0.22);
+    --zw-lift: 0 0.8px 1.5px rgba(0, 0, 0, 0.05);
+    --aw-half: rgba(255, 255, 255, 0.086);
+    --zw-div: rgba(255, 255, 255, 0.1);
+    --zw-card: #1d1c22;
+    --zw-card-ink: #f2f2f7;
+    --zw-card-ink-2: #a1a1a8;
+    --zw-card-rule: rgba(255, 255, 255, 0.09);
+    --zw-dot: #fff;
+    --zw-pal: rgba(26, 26, 26, 0.9);
+    --zw-pal-ink: #f5f5f7;
+    --zw-pal-quiet: rgba(245, 245, 247, 0.66);
+    --zw-pal-rule: rgba(255, 255, 255, 0.08);
+    --zw-pal-sel: #47193f;
+    --zw-plate: #2c2c32;
+    --zw-ess-on: #3e3e46;
+    --zw-t0a: #3b253d; --zw-t0b: #44331e; --zw-t0c: #432b1f;
+    --zw-t1a: #392f2b; --zw-t1b: #191919;
+    --zw-t2a: #1f1d3c; --zw-t2b: #2d1f39;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  background: var(--paper);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 16px/1.5 var(--font);
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+a { color: inherit; }
+img { max-width: 100%; height: auto; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: calc(8px * var(--cc)); }
+
+.skip {
+  position: absolute;
+  left: 16px;
+  top: -64px;
+  z-index: 20;
+  padding: 8px 14px;
+  border-radius: calc(10px * var(--cc));
+  background: var(--ink);
+  color: var(--paper);
+  text-decoration: none;
+  font-size: 14px;
+}
+.skip:focus-visible { top: 12px; }
+
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  .cat:not(.is-ready) img { display: none; }
+}

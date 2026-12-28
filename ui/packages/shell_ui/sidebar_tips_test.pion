@@ -1,0 +1,175 @@
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+test "Direction C sidebar_tip_palette holds WCAG contrast across all 14 Space presets and custom extremes in Light and Dark" {
+  let presets = proto::space_theme_presets()
+  debug_assert(presets.length() >= 14, "expected 9 monochrome + 5 multi-stop Space presets")
+  for dark in [false, true] {
+    for p in presets {
+      let is_paper = space_theme_is_paper(p.theme)
+      let stops = shell_space_stops_of(p.theme, dark)
+      let side = stops[0]
+      let accent = p.theme.points[0].rgba
+      let pal = sidebar_tip_palette(accent, side, is_paper, dark)
+      let tag = "\{p.key} dark=\{dark}"
+      debug_assert((pal.card_bg & 0xFFL) == 0xFFL, "\{tag}: card_bg must be opaque")
+      debug_assert((pal.cap_bg & 0xFFL) == 0xFFL, "\{tag}: cap_bg must be opaque")
+      let r_ink = ui::contrast_ratio(pal.ink, pal.card_bg)
+      let r_ink2 = ui::contrast_ratio(pal.ink2, pal.card_bg)
+      let r_cap = ui::contrast_ratio(pal.cap_ink, pal.cap_bg)
+      debug_assert(r_ink >= 7.0, "\{tag}: primary title contrast \{r_ink} < 7.0")
+      debug_assert(r_ink2 >= 4.5, "\{tag}: subtitle contrast \{r_ink2} < 4.5")
+      debug_assert(r_cap >= 4.5, "\{tag}: keycap text contrast \{r_cap} < 4.5")
+      let edge_a = pal.edge & 0xFFL
+      let want_a = if dark { 0x33L } else { 0x66L }
+      debug_assert((edge_a - want_a).abs() <= 1L, "\{tag}: edge alpha \{edge_a} != \{want_a}")
+    }
+    // Custom extreme accents (pure white, pure black, neon yellow, deep navy, bright cyan).
+    for ext in [0xFFFFFFFFL, 0x000000FFL, 0xFFFF00FFL, 0x000B33FFL, 0x00FFFFFFL] {
+      let side = shell_theme_tint(ext, dark, 0.5)
+      let pal = sidebar_tip_palette(ext, side, false, dark)
+      debug_assert((pal.card_bg & 0xFFL) == 0xFFL, "extreme accent dark=\{dark}: opaque card_bg")
+      debug_assert(ui::contrast_ratio(pal.ink, pal.card_bg) >= 7.0, "extreme accent dark=\{dark}: ink >= 7.0")
+      debug_assert(ui::contrast_ratio(pal.ink2, pal.card_bg) >= 4.5, "extreme accent dark=\{dark}: ink2 >= 4.5")
+      debug_assert(ui::contrast_ratio(pal.cap_ink, pal.cap_bg) >= 4.5, "extreme accent dark=\{dark}: cap_ink >= 4.5")
+    }
+  }
+}
+
+test "SidebarTips 100x mount and unmount leaves zero dangling anchors" {
+  let mounted : signals::Signal[Bool] = signals::signal(false)
+  let tips = sidebar_tips_new()
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.width(240.0).height(300.0)
+    root.show(fn() { mounted.get() }, at_once=true, fn(wrap) {
+      let _ = wrap.width(200.0).height(36.0)
+      tips.add(wrap, fn() { SidebarTipSpec::{ title: "Ephemeral tab", subtitle: "", caps: [] } })
+    })
+  }, w=240.0, h=300.0, theme=lg::ui_theme)
+  t.draw()
+  debug_assert(tips.anchor_count() == 0, "starts with 0 anchors")
+  for i in 0..<100 {
+    mounted.set(true)
+    t.draw()
+    debug_assert(tips.anchor_count() == 1, "cycle \{i}: mounted anchor_count == 1")
+    mounted.set(false)
+    t.draw()
+    debug_assert(tips.anchor_count() == 0, "cycle \{i}: unmounted anchor_count == 0")
+  }
+  debug_assert(tips.shown.get() is None, "no dangling shown tooltip after 100 cycles")
+  t.dispose()
+}
+
+test "SidebarTips + SpaceTips mutual exclusion rebuild leaves anchor_count == 0 and resets state cleanly" {
+  let mounted : signals::Signal[Bool] = signals::signal(false)
+  let live_sidebar : signals::Ref[Option[SidebarTips]] = signals::ref_new(None)
+  let live_space : signals::Ref[Option[SpaceTips]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.width(240.0).height(300.0)
+    root.show(fn() { mounted.get() }, at_once=true, fn(outer) {
+      let _ = outer.width(240.0).height(300.0)
+      let stips = sidebar_tips_new()
+      let sptips = space_tips_new()
+      stips.on_open.v = fn() { sptips.group.dismiss() }
+      sptips.on_open.v = fn() { stips.dismiss() }
+      let bsig = stips.blocked
+      stips.enabled = fn() { !bsig.get() }
+      let stop_ptr = outer.on_window_pointer(fn(_) { () })
+      let _ = outer.owns(fn() {
+        stop_ptr()
+        stips.on_open.v = fn() { () }
+        sptips.on_open.v = fn() { () }
+        stips.enabled = fn() { false }
+        sptips.enabled = fn() { false }
+        stips.entries.clear()
+        sptips.anchors.v = []
+      })
+      live_sidebar.v = Some(stips)
+      live_space.v = Some(sptips)
+      let _ = outer.box(fn(row) {
+        let _ = row.width(200.0).height(36.0)
+        stips.add(row, fn() { SidebarTipSpec::{ title: "Row tip", subtitle: "", caps: [] } }, delay_ms=50.0)
+      })
+      let _ = outer.box(fn(sp) {
+        let _ = sp.width(28.0).height(28.0)
+        sptips.add(sp, "sp-1")
+      })
+    })
+  }, w=240.0, h=300.0, theme=lg::ui_theme)
+  t.draw()
+  for i in 0..<25 {
+    mounted.set(true)
+    t.draw()
+    t.move_to(40.0, 18.0)
+    t.run_for(80.0)
+    match (live_sidebar.v, live_space.v) {
+      (Some(st), Some(sp)) => {
+        debug_assert(st.anchor_count() == 1, "cycle \{i}: sidebar anchor_count == 1")
+        debug_assert(sp.anchors.v.length() == 1, "cycle \{i}: space anchors == 1")
+        debug_assert(st.shown.get() is Some(_), "cycle \{i}: sidebar tip opened")
+      }
+      _ => debug_assert(false, "expected live controllers")
+    }
+    mounted.set(false)
+    t.draw()
+    match (live_sidebar.v, live_space.v) {
+      (Some(st), Some(sp)) => {
+        debug_assert(st.anchor_count() == 0, "cycle \{i}: sidebar anchors cleared")
+        debug_assert(sp.anchors.v.length() == 0, "cycle \{i}: space anchors cleared")
+        debug_assert(st.shown.get() is None, "cycle \{i}: sidebar tip dismissed on unmount")
+      }
+      _ => debug_assert(false, "expected controllers")
+    }
+  }
+  t.dispose()
+}
+
+test "Direction C sidebar_tip_card renders 1-line, keycap, and 2-line cards within 240pt sidebar with 0 shadow_clip and 0 contrast faults" {
+  for dark in [false, true] {
+    let presets = proto::space_theme_presets()
+    let plum = presets[2]
+    let side = shell_space_stops_of(plum.theme, dark)[0]
+    let pal = sidebar_tip_palette(plum.theme.points[0].rgba, side, false, dark)
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.width(240.0).height(260.0).padding((12.0, 12.0, 12.0, 12.0)).gap(14.0).ground(side)
+      let room = fn() { 216.0 }
+      sidebar_tip_card(
+        root,
+        fn() { SidebarTipSpec::{ title: "Archive this tab", subtitle: "", caps: [] } },
+        fn() { pal },
+        fn() { dark },
+        room,
+      )
+      sidebar_tip_card(
+        root,
+        fn() { SidebarTipSpec::{ title: "Close and Keep Pinned", subtitle: "", caps: ["⌘", "W"] } },
+        fn() { pal },
+        fn() { dark },
+        room,
+      )
+      sidebar_tip_card(
+        root,
+        fn() {
+          SidebarTipSpec::{
+            title: "Zan Native GPU Browser Architecture and Performance Design Document 2026",
+            subtitle: "Double-click to rename",
+            caps: [],
+          }
+        },
+        fn() { pal },
+        fn() { dark },
+        room,
+      )
+    }, w=240.0, h=260.0, dark=dark, theme=lg::ui_theme)
+    t.draw()
+    t.assert_shadow_clip(label="sidebar_tip_card dark=\{dark}")
+    debug_assert(t.contrast_faults().length() == 0, "sidebar_tip_card dark=\{dark}: contrast faults: " + t.contrast_faults().join("; "))
+    for w in t.words() {
+      debug_assert(w.1 + w.3 <= 240.0, "sidebar_tip_card dark=\{dark}: text '\{w.0}' overflows 240pt sidebar")
+    }
+    t.dispose()
+  }
+}

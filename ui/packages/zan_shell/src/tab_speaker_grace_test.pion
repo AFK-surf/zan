@@ -1,0 +1,237 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+// A tab row's speaker through a call's pauses: held ZAN_MEDIA_GRACE_MS, then let go for good; muted, discarded,
+// closed or another profile at once. Fictitious titles and hosts only.
+
+let tsg_title : String = "Design Team Stand-up Meeting"
+
+fn tsg_snapshot(
+  active : Int,
+  audible : Bool,
+  muted~ : Bool = false,
+  pinned~ : Bool = false,
+  discarded~ : Bool = false,
+  closed~ : Bool = false,
+  profile~ : String = "Default",
+  fav_audible~ : Bool = false,
+) -> SidebarSnapshot {
+  let tabs = StringBuilder::new()
+  // (another profile: the window lists that profile's tabs, not this one)
+  if !closed && profile == "Default" {
+    tabs.write_string("{\"id\":1,\"title\":\"\{tsg_title}\",\"url\":\"https://meet.example.com/standup\",\"spaceId\":\"sp-a\",\"pinned\":\{pinned},\"audible\":\{audible},\"muted\":\{muted},\"discarded\":\{discarded}},")
+  }
+  tabs.write_string("{\"id\":50,\"title\":\"Calendar\",\"url\":\"https://calendar.example.com/\",\"spaceId\":\"sp-a\",\"audible\":\{fav_audible}}")
+  for i in 2..<100 {
+    tabs.write_string(",{\"id\":\{i + 100},\"title\":\"Page \{i}\",\"url\":\"https://notes.example.com/\{i}\",\"spaceId\":\"sp-a\"}")
+  }
+  let space = if profile == "Default" { "sp-a" } else { "sp-h" }
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"\{profile}\",\"activeSpaceId\":\"\{space}\",\"activeTabId\":\{active},\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Home\",\"active\":false}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-h\",\"name\":\"Home\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-cal\",\"title\":\"Calendar\",\"url\":\"https://calendar.example.com/\",\"tabId\":50,\"audible\":\{fav_audible}}],\"tabs\":[" + tabs.to_string() + "]}",
+  )
+}
+
+///| A sidebar under test, and how many timers its tree holds (`later` ones too: Tree::wake_waited skips those).
+fn tsg_tester(st : SidebarStore) -> (ui::Tester, () -> Int) {
+  let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let t = ui::Tester::tree(fn(root) { root_ref.v = Some(root); build_sidebar_view(root, st) }, w=240.0, h=840.0, theme=lg::ui_theme, fanout_limit=64)
+  (t, fn() { match root_ref.v { Some(r) => t.subtree_timeline_count(r); None => -1 } })
+}
+
+fn tsg_speaker(t : ui::Tester) -> Bool {
+  t.query(view::Role::Button, label="Mute " + tsg_title) is Some(_)
+}
+
+test "tab speaker: held through short pauses, let go after 5s for good, back with sound" {
+  with_zan_test_globals(fn() {
+    for active in [1, 103] {
+      for pinned in [false, true] {
+        let st = SidebarStore::new(7301, fn(_, _) { () }, fn(_, _, _, _) { () })
+        st.apply_snapshot(tsg_snapshot(active, true, pinned=pinned))
+        let (t, timers) = tsg_tester(st)
+        t.run_for(200.0)
+        let base = timers()
+        // (in the background the Now Playing bar holds it too, on a timer of its own)
+        let held = if active == 1 { 1 } else { 2 }
+        let case = "active=\{active} pinned=\{pinned}"
+        debug_assert(tsg_speaker(t), "\{case}: playing, speaker")
+        let ax = t.get(view::Role::Button, label="Mute " + tsg_title).rect.0
+        // Pauses of 350ms, 1s, 2s, 3s, 4.5s, each ended by sound: the speaker never leaves, never moves.
+        for pause in [350.0, 1000.0, 2000.0, 3000.0, 4500.0] {
+          st.apply_snapshot(tsg_snapshot(active, false, pinned=pinned))
+          let mut left = pause
+          while left > 0.0 {
+            let step = if left > 250.0 { 250.0 } else { left }
+            t.run_for(step)
+            left = left - step
+            debug_assert(tsg_speaker(t), "\{case}: \{pause}ms pause, \{pause - left}ms in: speaker held")
+            debug_assert(t.get(view::Role::Button, label="Mute " + tsg_title).rect.0 == ax, "\{case}: held in place")
+          }
+          st.apply_snapshot(tsg_snapshot(active, true, pinned=pinned))
+          t.run_for(100.0)
+          debug_assert(tsg_speaker(t), "\{case}: sound back after \{pause}ms")
+        }
+        // Quiet 5s: held to the end, then gone, and it stays gone (nothing left waiting).
+        st.apply_snapshot(tsg_snapshot(active, false, pinned=pinned))
+        t.run_for(4900.0)
+        debug_assert(tsg_speaker(t) && timers() == base + held, "\{case}: 4.9s quiet: held on its timer (\{timers()} vs \{base})")
+        t.run_for(400.0)
+        debug_assert(!tsg_speaker(t) && timers() == base, "\{case}: 5.3s quiet: gone, its timer too (\{timers()} vs \{base})")
+        t.run_for(10000.0)
+        debug_assert(!tsg_speaker(t), "\{case}: does not come back by itself")
+        debug_assert(t.next_wake() is None, "\{case}: no timer left: " + (match t.next_wake() { Some((at, who)) => "\{at} \{who}"; None => "" }))
+        // Sound again: a whole new grace.
+        st.apply_snapshot(tsg_snapshot(active, true, pinned=pinned))
+        t.run_for(200.0)
+        st.apply_snapshot(tsg_snapshot(active, false, pinned=pinned))
+        t.run_for(4800.0)
+        debug_assert(tsg_speaker(t), "\{case}: playing again: a new 5s grace")
+        t.run_for(500.0)
+        debug_assert(!tsg_speaker(t), "\{case}: and it ends")
+        debug_assert(t.fanout_faults().length() == 0, "\{case}: 100 tabs within 64 subscribers")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "tab speaker: muted shows at once; discarded, closed or another profile end the grace at once" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7302, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(tsg_snapshot(1, true))
+    let (t, timers) = tsg_tester(st)
+    t.run_for(200.0)
+    // (the tab shown, so the Now Playing bar, with a grace timer of its own, stays away: the row's timer alone)
+    let base = timers()
+    let unmute = fn() { t.query(view::Role::Button, label="Unmute " + tsg_title) is Some(_) }
+    let paused = fn(what : String) {
+      st.apply_snapshot(tsg_snapshot(1, true))
+      t.run_for(200.0)
+      st.apply_snapshot(tsg_snapshot(1, false))
+      t.run_for(1000.0)
+      debug_assert(tsg_speaker(t) && timers() == base + 1, "\{what}: 1s into a pause, held on one timer (\{timers()} vs \{base})")
+    }
+    // Muted in a pause: the muted speaker at once, the grace over; unmuted still quiet: none, no flash of one.
+    paused("muted")
+    st.apply_snapshot(tsg_snapshot(1, false, muted=true))
+    t.draw()
+    debug_assert(unmute() && timers() == base, "muted: at once, the grace over (\{timers()} vs \{base})")
+    t.run_for(1000.0)
+    st.apply_snapshot(tsg_snapshot(1, false))
+    t.draw()
+    debug_assert(!tsg_speaker(t) && !unmute() && timers() == base, "unmuted 1s on, quiet: none at once")
+    t.run_for(6000.0)
+    debug_assert(!tsg_speaker(t) && timers() == base && t.next_wake() is None, "unmuted: none comes, no timer")
+    // Discarded in a pause: gone at once, its timer too.
+    paused("discarded")
+    st.apply_snapshot(tsg_snapshot(1, false, discarded=true))
+    t.draw()
+    debug_assert(!tsg_speaker(t) && timers() == base, "discarded: gone at once, no timer (\{timers()} vs \{base})")
+    t.run_for(6000.0)
+    debug_assert(!tsg_speaker(t) && t.next_wake() is None, "discarded: stays gone")
+    // Closed in a pause: its row and its timer go with it.
+    paused("closed")
+    st.apply_snapshot(tsg_snapshot(1, false, closed=true))
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=tsg_title) is None && timers() == base, "closed: no row, no timer (\{timers()} vs \{base})")
+    t.run_for(6000.0)
+    debug_assert(t.next_wake() is None, "closed: no wake left")
+    // Another profile in a pause, and back with the tab quiet: no speaker carried over.
+    paused("another profile")
+    st.apply_snapshot(tsg_snapshot(1, false, profile="Profile 1"))
+    t.run_for(400.0)
+    debug_assert(!tsg_speaker(t) && timers() == base, "another profile: none, no timer (\{timers()} vs \{base})")
+    st.apply_snapshot(tsg_snapshot(1, false))
+    t.run_for(400.0)
+    debug_assert(!tsg_speaker(t) && timers() == base, "back, quiet: none carried over")
+    t.run_for(6000.0)
+    debug_assert(!tsg_speaker(t) && t.next_wake() is None, "back: no wake left")
+    debug_assert(t.fanout_faults().length() == 0, "100 tabs within 64 subscribers")
+    t.dispose()
+  })
+}
+
+test "tab speaker: muted playback (Chromium's audible muted tab) starts no grace; unmuted playing, a whole one" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7304, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(tsg_snapshot(1, true, muted=true))
+    let (t, timers) = tsg_tester(st)
+    t.run_for(200.0)
+    // (the tab shown, so the Now Playing bar, with a grace timer of its own, stays away: the row's timer alone)
+    let base = timers()
+    let unmute = fn() { t.query(view::Role::Button, label="Unmute " + tsg_title) is Some(_) }
+    debug_assert(unmute(), "playing muted: the muted speaker")
+    // Its sound stops while muted: no grace; unmuted a second on, quiet: none at once.
+    st.apply_snapshot(tsg_snapshot(1, false, muted=true))
+    t.draw()
+    debug_assert(unmute() && timers() == base, "stopped muted: still muted, no timer (\{timers()} vs \{base})")
+    t.run_for(1000.0)
+    st.apply_snapshot(tsg_snapshot(1, false))
+    t.draw()
+    debug_assert(!tsg_speaker(t) && !unmute() && timers() == base, "unmuted quiet: none")
+    // Muted while playing, then unmuted still playing: a pause after gets the whole 5s.
+    st.apply_snapshot(tsg_snapshot(1, true, muted=true))
+    t.run_for(200.0)
+    st.apply_snapshot(tsg_snapshot(1, true))
+    t.run_for(200.0)
+    debug_assert(tsg_speaker(t), "unmuted playing: speaker")
+    st.apply_snapshot(tsg_snapshot(1, false))
+    t.run_for(4800.0)
+    debug_assert(tsg_speaker(t) && timers() == base + 1, "4.8s into the pause: held")
+    t.run_for(400.0)
+    debug_assert(!tsg_speaker(t) && timers() == base, "5.2s: gone, no timer")
+    t.dispose()
+  })
+}
+
+test "tab speaker: a row in its grace reused for another tab as the list scrolls carries nothing over" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7305, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(tsg_snapshot(1, true))
+    let (t, timers) = tsg_tester(st)
+    t.run_for(200.0)
+    // (the tab shown, so the Now Playing bar, with a grace timer of its own, stays away: the row's timer alone)
+    let base = timers()
+    st.apply_snapshot(tsg_snapshot(1, false))
+    t.run_for(1000.0)
+    debug_assert(tsg_speaker(t) && timers() == base + 1, "in its grace (\{timers()} vs \{base})")
+    // Far down: the rows up top are let go or bound to quiet tabs; none shows a speaker, no timer is left.
+    t.scroll_to(90)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=tsg_title) is None, "scrolled away from it")
+    for i in 2..<100 {
+      debug_assert(t.query(view::Role::Button, label="Mute Page \{i}") is None, "Page \{i}: no speaker carried over")
+    }
+    debug_assert(timers() == base, "its timer let go with it (\{timers()} vs \{base})")
+    t.scroll_to(0)
+    t.run_for(6000.0)
+    debug_assert(!tsg_speaker(t) && timers() == base && t.next_wake() is None, "back up, long quiet: none, no timer")
+    t.dispose()
+  })
+}
+
+test "tab speaker: an Essential's badge is held through a pause too" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(7303, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(tsg_snapshot(103, false, fav_audible=true))
+    let (t, _) = tsg_tester(st)
+    t.run_for(200.0)
+    let badges = fn() -> Int {
+      let mut n = 0
+      for r in t.drawn_rects() {
+        if (r.2 - 14.0).abs() < 0.01 && (r.3 - 14.0).abs() < 0.01 { n = n + 1 }
+      }
+      n
+    }
+    let playing = badges()
+    debug_assert(playing > 0, "playing: a badge (\{playing})")
+    st.apply_snapshot(tsg_snapshot(103, false, fav_audible=false))
+    t.run_for(3000.0)
+    debug_assert(badges() == playing, "3s pause: the badge held")
+    t.run_for(2500.0)
+    debug_assert(badges() < playing, "5.5s quiet: the badge gone")
+    t.dispose()
+  })
+}

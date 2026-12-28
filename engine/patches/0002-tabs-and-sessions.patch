@@ -1,0 +1,1196 @@
+diff --git a/chrome/browser/sessions/session_restore.cc b/chrome/browser/sessions/session_restore.cc
+index 88f54cfd369176835ea10296e6dc25e1e02436d7..24f7e8d4a6d766a5a4368472ab075b883db78936 100644
+--- a/chrome/browser/sessions/session_restore.cc
++++ b/chrome/browser/sessions/session_restore.cc
+@@ -3,6 +3,14 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/sessions/session_restore.h"
++#include "base/containers/flat_set.h"
++#include "chrome/browser/sessions/exit_type_service.h"
++#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_READ_SESSION_PLACEMENT
++#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_member_restore.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
++#include "chrome/browser/ui/zan/zan_window_close_policy.h"
++#include "components/prefs/pref_service.h"
+ 
+ #include <stddef.h>
+ 
+@@ -365,6 +373,7 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+                                 }) == active_restorers.end());
+ 
+     active_restorers.insert(this);
++    zan_member_restore_ = zan::IsMemberRestorePending(browser_);
+ 
+     keep_alive_ = std::make_unique<ScopedKeepAlive>(
+         KeepAliveOrigin::SESSION_RESTORE, KeepAliveRestartOption::DISABLED);
+@@ -488,12 +497,14 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+     CHECK(browser);
+     RecordAppLaunchForTab(browser, tab, selected_index);
+ 
++    auto foreign_extra = tab.extra_data;
++    foreign_extra.erase(zan::kTabPlacement);
+     WebContents* web_contents;
+     if (disposition == ui::mojom::WindowOpenDisposition::kCurrentTab) {
+       CHECK(!use_new_window, base::NotFatalUntil::M163);
+       web_contents = chrome::ReplaceRestoredTab(
+           browser, tab.navigations, selected_index, tab.extension_app_id,
+-          nullptr, tab.user_agent_override, tab.extra_data,
++          nullptr, tab.user_agent_override, foreign_extra,
+           true /* from_session_restore */);
+     } else {
+       int tab_index =
+@@ -504,7 +515,7 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+           disposition ==
+               ui::mojom::WindowOpenDisposition::kNewForegroundTab,  // selected
+           tab.pinned, base::TimeTicks(), base::Time(), nullptr,
+-          tab.user_agent_override, tab.extra_data,
++          tab.user_agent_override, foreign_extra,
+           true /* from_session_restore */, std::nullopt);
+       // Start loading the tab immediately.
+       web_contents->GetController().LoadIfNecessary();
+@@ -560,6 +571,11 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+   // BrowserCollectionObserver:
+   void OnBrowserClosed(BrowserWindowInterface* browser) override {
+     if (browser == browser_) {
++      // A member closed before its session was read.
++      if (zan_member_restore_) {
++        CancelZanMemberRestore();
++        return;
++      }
+       if (log_event_) {
+         LogSessionServiceRestoreCanceledEvent(profile_);
+       }
+@@ -569,6 +585,16 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+ 
+   Profile* profile() { return profile_; }
+ 
++  void CancelZanMemberRestore() {
++    browser_collection_observation_.Reset();
++    weak_factory_.InvalidateWeakPtrs();
++    if (log_event_) {
++      LogSessionServiceRestoreCanceledEvent(profile_);
++    }
++    SessionRestore::on_session_restored_callbacks()->Notify(profile_, 0);
++    delete this;
++  }
++
+  private:
+   // Invoked when done with creating all the tabs/browsers.
+   //
+@@ -588,15 +614,28 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+       browser = waap::CreateBrowserWindowAndRecordCreationSource(
+           BrowserWindowCreateParams(profile_, false),
+           waap::NewWindowCreationSource::kSessionRestoreFallback);
++      // ZAN_SESSION_RESTORE_EMPTY_PLACEHOLDER_V1: suppress synthetic default
++      // NTP on empty session restore (including What's New-only startup) and
++      // seed the invisible empty-window placeholder before Show().
+       if (startup_tabs_.empty() ||
+           (startup_tabs_.size() == 1 && whats_new::IsEnabled() &&
+            startup_tabs_[0].url == whats_new::GetWebUIStartupURL())) {
+         // No tab browsers were created and no URLs were supplied on the command
+         // line, or only the What's New page is specified at startup and may or
+         // may not add a tab. Open the new tab page.
+-        startup_tabs_.emplace_back(chrome::ChromeUINewTabURLAsGURL());
++        if (!zan::ShouldSuppressSyntheticStartupNtp()) {
++          startup_tabs_.emplace_back(chrome::ChromeUINewTabURLAsGURL());
++        }
+       }
+       AppendURLsToBrowser(browser, startup_tabs_);
++      if (!browser->GetTabStripModel()->count() &&
++          zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)) {
++        std::unique_ptr<content::WebContents> wc = content::WebContents::Create(
++            content::WebContents::CreateParams(profile_));
++        zan::MarkAsEmptyPlaceholderTab(wc.get());
++        browser->GetTabStripModel()->AppendWebContents(std::move(wc),
++                                                       /*foreground=*/true);
++      }
+       browser->GetWindow()->Show();
+     }
+ 
+@@ -727,6 +766,26 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+       return;
+     }
+ 
++    // Holds the crash lock for the rest of the restore.
++    std::unique_ptr<zan::MemberRestore> zan_member =
++        zan::TakeMemberRestore(browser_);
++    if (zan_member_restore_ && (!ShouldRestoreToExistingBrowser() ||
++                                !zan::IsLiveMemberBrowser(browser_))) {
++      CancelZanMemberRestore();
++      return;
++    }
++    if (zan_member_restore_) {
++      // The last active normal window leads the merge: its selected tab is the
++      // one selected and its Space the member's.
++      std::ranges::stable_sort(
++          windows_, {},
++          [this](const std::unique_ptr<sessions::SessionWindow>& window) {
++            if (window->type != sessions::SessionWindow::TYPE_NORMAL) {
++              return 2;
++            }
++            return window->window_id == active_window_id_ ? 0 : 1;
++          });
++    }
+     ProcessSessionWindowsAndNotify(&windows_, active_window_id_);
+   }
+ 
+@@ -810,6 +869,99 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+ 
+     PruneWindows(windows);
+ 
++    // ZAN_WINDOW_CLOSE_TAB_POLICY_FILTER: filter restored windows/tabs by
++    // zan.window_close_tab_policy (per-boot one-shot update preserve and
++    // per-profile first-restore crash exemption).
++    if (!is_foreign_session_restore_ && zan::IsShellEnabled() &&
++        profile_->IsRegularProfile() && !profile_->IsOffTheRecord()) {
++      PrefService* local_state =
++          g_browser_process ? g_browser_process->local_state() : nullptr;
++      const zan::WindowCloseTabPolicy policy =
++          (local_state &&
++           local_state->FindPreference(zan::kWindowCloseTabPolicyPref))
++              ? zan::ParseWindowCloseTabPolicy(
++                    local_state->GetString(zan::kWindowCloseTabPolicyPref))
++              : zan::WindowCloseTabPolicy::kKeepAll;
++      auto& tracker = zan::GlobalBootSessionRestoreTracker();
++      if (local_state &&
++          local_state->FindPreference(zan::kPreserveSessionNextRestorePref)) {
++        if (tracker.LatchBootUpdatePreserve(local_state->GetBoolean(
++                zan::kPreserveSessionNextRestorePref))) {
++          local_state->SetBoolean(zan::kPreserveSessionNextRestorePref, false);
++        }
++      } else {
++        tracker.LatchBootUpdatePreserve(false);
++      }
++      const bool raw_crashed =
++          ExitTypeService::GetLastSessionExitType(profile_) ==
++          ExitType::kCrashed;
++      bool is_crash_recovery = false;
++      bool preserve_once = false;
++      tracker.ConsumeProfileBootRestore(profile_->GetPath().AsUTF8Unsafe(),
++                                        raw_crashed, is_crash_recovery,
++                                        preserve_once);
++      if (zan::ShouldSuppressStartupSessionRestore(policy, is_crash_recovery,
++                                                   preserve_once)) {
++        std::erase_if(*windows, [](const auto& win) {
++          return win->type == sessions::SessionWindow::TYPE_NORMAL ||
++                 win->type == sessions::SessionWindow::TYPE_POPUP;
++        });
++      } else if (policy == zan::WindowCloseTabPolicy::kKeepPinned &&
++                 !is_crash_recovery && !preserve_once) {
++        bool any_normal_has_tabs = false;
++        for (auto& win : *windows) {
++          if (win->type != sessions::SessionWindow::TYPE_NORMAL) {
++            continue;
++          }
++          std::erase_if(win->tabs, [&](const auto& tab) {
++            return !zan::ShouldRestoreSessionTab(
++                policy, tab->pinned, is_crash_recovery, preserve_once);
++          });
++          base::flat_set<tab_groups::TabGroupId> surviving_groups;
++          for (const auto& tab : win->tabs) {
++            if (tab->group.has_value()) {
++              surviving_groups.insert(*tab->group);
++            }
++          }
++          std::erase_if(win->tab_groups, [&](const auto& group) {
++            return !group || !surviving_groups.contains(group->id);
++          });
++          if (!win->tabs.empty()) {
++            any_normal_has_tabs = true;
++            win->selected_tab_index = std::clamp(
++                win->selected_tab_index, 0,
++                static_cast<int>(win->tabs.size()) - 1);
++          } else {
++            win->selected_tab_index = 0;
++          }
++        }
++        if (any_normal_has_tabs) {
++          std::erase_if(*windows, [](const auto& win) {
++            return win->type == sessions::SessionWindow::TYPE_NORMAL &&
++                   win->tabs.empty();
++          });
++        } else {
++          const bool has_active_normal = std::ranges::any_of(
++              *windows, [&](const auto& other) {
++                return other->type == sessions::SessionWindow::TYPE_NORMAL &&
++                       other->window_id == active_window_id;
++              });
++          bool kept_one = false;
++          std::erase_if(*windows, [&](const auto& win) {
++            if (win->type != sessions::SessionWindow::TYPE_NORMAL) {
++              return false;
++            }
++            if (!kept_one &&
++                (!has_active_normal || win->window_id == active_window_id)) {
++              kept_one = true;
++              return false;
++            }
++            return true;
++          });
++        }
++      }
++    }
++
+     if (windows->empty()) {
+       // Restore was unsuccessful. The cookie/storage systems can also delete
+       // their data, since no session restore will happen at a later point.
+@@ -880,7 +1032,12 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+         counts->app_windows++;
+       }
+ 
+-      if (is_first_window && is_normal_window &&
++      if (zan_member_restore_ &&
++          (!is_normal_window || !ShouldRestoreToExistingBrowser() ||
++           !zan::IsLiveMemberBrowser(browser_))) {
++        continue;
++      }
++      if ((is_first_window || zan_member_restore_) && is_normal_window &&
+           ShouldRestoreToExistingBrowser()) {
+         // The first set of tabs is added to the existing browser.
+         browser = browser_;
+@@ -918,6 +1075,10 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+ #endif
+       }
+ 
++      if (is_normal_window && !is_foreign_session_restore_ &&
++          (!zan_member_restore_ || is_first_window)) {
++        zan::RestoreWindowSpace(browser, window->extra_data);
++      }
+       // 2. Track TYPE_NORMAL browsers.
+       if (is_normal_window) {
+         has_normal_browser = true;
+@@ -935,9 +1096,14 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+       WebContents* active_tab =
+           browser->GetTabStripModel()->GetActiveWebContents();
+       int initial_tab_count = browser->GetTabStripModel()->count();
+-      bool close_active_tab = clobber_existing_tab_ && is_first_window &&
++      bool close_active_tab = (clobber_existing_tab_ ||
++                               (active_tab &&
++                                zan::IsEmptyPlaceholderTab(active_tab))) &&
++                              (is_first_window || zan_member_restore_) &&
+                               is_normal_window && active_tab &&
+-                              browser == browser_ && !window->tabs.empty();
++                              browser == browser_ && !window->tabs.empty() &&
++                              (!zan_member_restore_ ||
++                               zan::IsEmptyPlaceholderTab(active_tab));
+       if (close_active_tab) {
+         --initial_tab_count;
+       }
+@@ -955,9 +1121,26 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+           new_group_ids;
+ 
+       bool did_show_browser = false;
+-      RestoreTabsToBrowser(*window, browser, initial_tab_count,
+-                           browser == browser_to_activate, restored_tabs,
+-                           &new_group_ids, did_show_browser);
++      if (window->tabs.empty()) {
++        if (!browser->GetTabStripModel()->count() &&
++            zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)) {
++          std::unique_ptr<content::WebContents> wc =
++              content::WebContents::Create(
++                  content::WebContents::CreateParams(profile_));
++          zan::MarkAsEmptyPlaceholderTab(wc.get());
++          browser->GetTabStripModel()->AppendWebContents(std::move(wc),
++                                                         /*foreground=*/true);
++        }
++        if (browser != browser_) {
++          browser->GetWindow()->Show();
++          BrowserInitState::From(browser)->set_is_session_restore(false);
++          did_show_browser = true;
++        }
++      } else {
++        RestoreTabsToBrowser(*window, browser, initial_tab_count,
++                             browser == browser_to_activate, restored_tabs,
++                             &new_group_ids, did_show_browser);
++      }
+       // Newly created browsers should be shown by RestoreTabsToBrowser. If they
+       // aren't shown, they are likely to be never shown.
+       if (browser != browser_) {
+@@ -1018,7 +1201,8 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+     ash::BootTimesRecorder::Get()->AddLoginTimeMarker(
+         "SessionRestore-CreatingTabs-End", false);
+ #endif
+-    if (browser_to_activate) {
++    if (browser_to_activate && !zan_member_restore_ &&
++        !zan::IsHiddenLiveMemberBrowser(browser_to_activate)) {
+       browser_to_activate->GetWindow()->Activate();
+     }
+ 
+@@ -1195,13 +1379,19 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+       new_group = it->second;
+     }
+ 
++    std::map<std::string, std::string> foreign_extra;
++    if (is_foreign_session_restore_) {
++      foreign_extra = tab.extra_data;
++      foreign_extra.erase(zan::kTabPlacement);
++    }
+     // Apply the stored group.
+     WebContents* web_contents = chrome::AddRestoredTab(
+         browser, tab.navigations, tab_index, selected_index,
+         tab.extension_app_id, new_group, is_selected_tab, tab.pinned,
+         last_active_time_ticks, last_active_time,
+         session_storage_namespace.get(), tab.user_agent_override,
+-        tab.extra_data, true /* from_session_restore */, is_active_browser);
++        is_foreign_session_restore_ ? foreign_extra : tab.extra_data,
++        true /* from_session_restore */, is_active_browser);
+     CHECK(web_contents, base::NotFatalUntil::M163);
+ 
+     // `AddRestoredTab()` assigns a fresh `SessionID` to `web_contents`, so
+@@ -1533,7 +1723,10 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+     return browser_ &&
+            browser_->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
+            !browser_->GetProfile()->IsOffTheRecord() &&
+-           browser_->GetWindow()->IsVisible();
++           // ZAN_RESTORE_INTO_HIDDEN_MEMBER: a Route D member hidden behind
++           // another profile is alive, not about to be deleted.
++           (browser_->GetWindow()->IsVisible() ||
++            zan::IsHiddenLiveMemberBrowser(browser_));
+   }
+ 
+   // The profile to create the sessions for.
+@@ -1542,6 +1735,9 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+   // The first browser to restore to, may be null.
+   raw_ptr<BrowserWindowInterface, DanglingUntriaged> browser_;
+ 
++  // ZAN_MEMBER_SESSION_RESTORE
++  bool zan_member_restore_ = false;
++
+   // Whether or not restore is synchronous.
+   const bool synchronous_;
+ 
+diff --git a/chrome/browser/sessions/session_service.cc b/chrome/browser/sessions/session_service.cc
+index 79486349538ed02ce3204fab86c3542e3cfca89a..bfdd9fd46e1154f27e8f10aba97d5b425926e816 100644
+--- a/chrome/browser/sessions/session_service.cc
++++ b/chrome/browser/sessions/session_service.cc
+@@ -3,6 +3,10 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/sessions/session_service.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
++#include "chrome/browser/ui/zan/zan_window_close_policy.h"
++#include "components/prefs/pref_service.h"
+ 
+ #include <stddef.h>
+ 
+@@ -119,7 +123,64 @@ class InstanceTracker : public base::SupportsUserData::Data {
+   int session_service_count_ = 0;
+ };
+ 
++zan::WindowCloseTabPolicy GetZanWindowCloseTabPolicyForService() {
++  const PrefService* local_state =
++      g_browser_process ? g_browser_process->local_state() : nullptr;
++  if (!local_state ||
++      !local_state->FindPreference(zan::kWindowCloseTabPolicyPref)) {
++    return zan::WindowCloseTabPolicy::kKeepAll;
++  }
++  return zan::ParseWindowCloseTabPolicy(
++      local_state->GetString(zan::kWindowCloseTabPolicyPref));
++}
++
++bool ShouldCommitZanLastWindowCloseImmediately() {
++  const PrefService* local_state =
++      g_browser_process ? g_browser_process->local_state() : nullptr;
++  const bool preserve_once =
++      zan::IsUpdateRestartPreserveArmed() ||
++      (local_state &&
++       local_state->FindPreference(zan::kPreserveSessionNextRestorePref) &&
++       local_state->GetBoolean(zan::kPreserveSessionNextRestorePref));
++  const bool is_quitting = browser_shutdown::IsTryingToQuit() ||
++                           browser_shutdown::HasShutdownStarted();
++  return zan::ShouldCommitLastWindowCloseImmediately(
++      GetZanWindowCloseTabPolicyForService(), zan::IsShellEnabled(),
++      is_quitting, preserve_once);
++}
++
++bool ShouldZanBypassStartupPref(Profile* profile) {
++  if (!zan::IsShellEnabled() || !profile || profile->IsOffTheRecord() ||
++      !profile->IsRegularProfile()) {
++    return false;
++  }
++  PrefService* local_state =
++      g_browser_process ? g_browser_process->local_state() : nullptr;
++  auto& tracker = zan::GlobalBootSessionRestoreTracker();
++  if (local_state &&
++      local_state->FindPreference(zan::kPreserveSessionNextRestorePref)) {
++    if (tracker.LatchBootUpdatePreserve(
++            local_state->GetBoolean(zan::kPreserveSessionNextRestorePref))) {
++      local_state->SetBoolean(zan::kPreserveSessionNextRestorePref, false);
++    }
++  } else {
++    tracker.LatchBootUpdatePreserve(false);
++  }
++  bool ignored_crash = false;
++  bool preserve_once = false;
++  tracker.PeekProfileBootRestore(profile->GetPath().AsUTF8Unsafe(),
++                                 /*last_exit_crashed=*/false, ignored_crash,
++                                 preserve_once);
++  return zan::ShouldBypassStartupPrefForRestore(
++      GetZanWindowCloseTabPolicyForService(), /*shell_enabled=*/true,
++      preserve_once);
++}
++
+ bool ShouldTriggerSessionRestoreForBrowser(BrowserWindowInterface* browser) {
++  // ZAN_MEMBER_RESTORE_OWNED_BY_GROUP
++  if (zan::IsMemberBrowser(browser)) {
++    return false;
++  }
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
+   if (base::FeatureList::IsEnabled(
+           features::kRespectShouldTriggerSessionRestoreOnDesktop) &&
+@@ -458,7 +519,8 @@ void SessionService::WindowClosing(SessionID window_id) {
+     // false to true, so only update it if already true.
+     has_open_trackable_browsers_ = HasOpenTrackableBrowsers(window_id);
+   }
+-  bool use_pending_close = !has_open_trackable_browsers_;
++  bool use_pending_close = !has_open_trackable_browsers_ &&
++                           !ShouldCommitZanLastWindowCloseImmediately();
+   if (!use_pending_close) {
+     // Somewhat outside of "normal behavior" is profile locking.  In this case
+     // (when IsSiginRequired has already been set True), we're closing all
+@@ -497,7 +559,8 @@ void SessionService::WindowClosed(SessionID window_id) {
+   } else if (!pending_window_close_ids_.contains(window_id)) {
+     // We'll hit this if user closed the last tab in a window.
+     has_open_trackable_browsers_ = HasOpenTrackableBrowsers(window_id);
+-    if (!has_open_trackable_browsers_) {
++    if (!has_open_trackable_browsers_ &&
++        !ShouldCommitZanLastWindowCloseImmediately()) {
+       LogExitEvent();
+       pending_window_close_ids_.insert(window_id);
+     } else {
+@@ -608,7 +671,8 @@ bool SessionService::RestoreIfNecessary(const StartupTabs& startup_tabs,
+         TabRestoreServiceFactory::GetForProfileIfExisting(profile());
+ 
+     if (ShouldTriggerSessionRestoreForBrowser(browser) &&
+-        pref.ShouldRestoreLastSession() &&
++        (pref.ShouldRestoreLastSession() ||
++         ShouldZanBypassStartupPref(profile())) &&
+         (!tab_restore_service || !tab_restore_service->IsRestoring())) {
+       SessionRestore::RestoreSession(
+           profile(), browser,
+diff --git a/chrome/browser/sessions/session_service_base.cc b/chrome/browser/sessions/session_service_base.cc
+index 59f610ada3ad5ee08f0766cf05af435f2ca3b214..3121d465abfecf4bbd26fefb6f475f9488536dc8 100644
+--- a/chrome/browser/sessions/session_service_base.cc
++++ b/chrome/browser/sessions/session_service_base.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/sessions/session_service_base.h"
++#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_REBUILD_SESSION_PLACEMENT
+ 
+ #include <stddef.h>
+ 
+@@ -619,6 +620,10 @@ void SessionServiceBase::BuildCommandsForTab(
+   const SessionID session_id(session_tab_helper->session_id());
+   command_storage_manager()->AppendRebuildCommand(
+       sessions::CreateSetTabWindowCommand(window_id, session_id));
++  if (auto data = zan::SerializedTabPlacement(tab); !data.empty()) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddTabExtraDataCommand(session_id, zan::kTabPlacement, data));
++  }
+ 
+   const int current_index = tab->GetController().GetCurrentEntryIndex();
+   const int min_index =
+@@ -809,6 +814,11 @@ void SessionServiceBase::BuildCommandsForBrowser(
+     index++;
+   }
+ 
++  if (auto space = zan::SerializedWindowSpace(browser); !space.empty()) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddWindowExtraDataCommand(
++            browser->GetSessionID(), zan::kWindowSpace, space));
++  }
+   windows_to_track->insert(browser->GetSessionID());
+ }
+ 
+diff --git a/chrome/browser/ui/browser_commands.cc b/chrome/browser/ui/browser_commands.cc
+index 99a8ccd83b4f7da993daafa2d8776d6dc91e122a..16316a3692b9edc54d4af50e079d83114e62904b 100644
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -1,11 +1,12 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
+ 
+ #include <algorithm>
+ #include <memory>
+ #include <numeric>
+ #include <optional>
+ #include <ranges>
+@@ -763,12 +764,19 @@ void ReloadInternal(BrowserWindowInterface* browser,
+     tabs::TabInterface* const new_tab_interface =
+         GetTabAndRevertIfNecessaryHelper(browser, disposition, tab);
+     CHECK(new_tab_interface);
+     WebContents* const new_tab = new_tab_interface->GetContents();
+     CHECK(new_tab);
+ 
++    if (zan::DrmTabReload(new_tab, bypass_cache)) {
++      if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {
++        zan::DrmTabFocusPage(new_tab);
++      }
++      continue;
++    }
++
+     // If the `tab` is the activated page, give the focus to it, as this is
+     // caused by a user action
+     if (tab == active_tab && !new_tab->FocusLocationBarByDefault()) {
+       new_tab->Focus();
+     }
+ 
+@@ -978,14 +986,24 @@ BrowserWindowInterface* OpenEmptyWindow(Profile* profile,
+   BrowserWindowInterface* browser =
+       waap::CreateBrowserWindowAndRecordCreationSource(
+           std::move(params), waap::NewWindowCreationSource::kNewEmptyWindow);
+ 
+   // Startup tabs could be created during browser creation. Add an empty tab
+   // only if no tabs are created.
++  // ZAN_OPEN_EMPTY_WINDOW_PLACEHOLDER_V1: seed fresh normal Zan windows with
++  // the invisible empty placeholder instead of loading chrome://newtab/.
+   if (browser->GetTabStripModel()->empty()) {
+-    AddTabAt(browser, GURL(), -1, true);
++    if (zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)) {
++      std::unique_ptr<content::WebContents> wc = content::WebContents::Create(
++          content::WebContents::CreateParams(profile));
++      zan::MarkAsEmptyPlaceholderTab(wc.get());
++      browser->GetTabStripModel()->AppendWebContents(std::move(wc),
++                                                     /*foreground=*/true);
++    } else {
++      AddTabAt(browser, GURL(), -1, true);
++    }
+   }
+ 
+   browser->GetWindow()->Show();
+   return browser;
+ }
+ 
+@@ -1006,12 +1024,18 @@ void OpenURLOffTheRecord(Profile* profile, const GURL& url) {
+ 
+ bool CanGoBack(const BrowserWindowInterface* browser) {
+   return CanGoBack(browser->GetTabStripModel()->GetActiveWebContents());
+ }
+ 
+ bool CanGoBack(content::WebContents* web_contents) {
++  if (zan::DrmTabCanGoBack(web_contents).value_or(false)) {
++    return true;
++  }
++  if (auto available = zan::TabLifecycle::BackWithoutHistory(web_contents, false)) {
++    return *available || (web_contents && web_contents->GetController().CanGoBack());
++  }  // ZAN_BACK_WITHOUT_HISTORY
+   return web_contents &&
+          (web_contents->GetController().CanGoBack() ||
+           back_to_opener::BackToOpenerController::CanGoBackToOpener(
+               web_contents));
+ }
+ 
+@@ -1019,17 +1043,24 @@ bool ShouldEnableBackButton(const BrowserWindowInterface* browser) {
+   content::WebContents* web_contents =
+       browser->GetTabStripModel()->GetActiveWebContents();
+   if (!web_contents) {
+     return false;
+   }
+ 
++  if (zan::DrmTabCanGoBack(web_contents).value_or(false)) {
++    return true;
++  }
++
+   // Check for regular back navigation first.
+   if (web_contents->GetController().ShouldEnableBackButton()) {
+     return true;
+   }
+ 
++  if (auto available = zan::TabLifecycle::BackWithoutHistory(web_contents, false)) {
++    return *available;
++  }
+   // If no regular back navigation, check for back-to-opener.
+   return back_to_opener::BackToOpenerController::CanGoBackToOpener(
+       web_contents);
+ }
+ 
+ enum class BackNavigationMenuIPHTrigger : int {
+@@ -1076,71 +1107,114 @@ void MaybeShowFeatureBackNavigationMenuPromo(BrowserWindowInterface* browser,
+         feature_engagement::kIPHBackNavigationMenuFeature);
+   }
+ }
+ 
+ void GoBack(BrowserWindowInterface* browser,
+             ui::mojom::WindowOpenDisposition disposition) {
++  auto* current = browser->GetTabStripModel()->GetActiveWebContents();
++  if (current &&
++      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
++      (zan::DrmTabCanGoBack(current).value_or(false) ||
++       (!current->GetController().CanGoBack() &&
++        zan::TabLifecycle::BackWithoutHistory(current, false).has_value()))) {
++    return;
++  }
+   tabs::TabInterface* tab = GetTabAndRevertIfNecessary(browser, disposition);
+   CHECK(tab);
+   GoBack(tab->GetContents());
+ }
+ 
+ void GoBack(content::WebContents* web_contents) {
+   base::RecordAction(UserMetricsAction("Back"));
+ 
+   if (!web_contents) {
+     return;
+   }
+ 
++  if (zan::DrmTabGoBack(web_contents)) {
++    return;
++  }
++
+   // Try regular back navigation first.
+   if (web_contents->GetController().CanGoBack()) {
+     web_contents->GetController().GoBack();
+     BrowserWindowInterface* browser =
+         GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(
+             web_contents);
+     if (browser) {
+       MaybeShowFeatureBackNavigationMenuPromo(browser, web_contents);
+     }
+     return;
+   }
+ 
++  if (zan::TabLifecycle::BackWithoutHistory(web_contents, true).has_value()) {
++    return;
++  }
+   // If no regular back navigation, try back-to-opener.
+   back_to_opener::BackToOpenerController::GoBackToOpener(web_contents);
+ }
+ 
+ bool CanGoForward(const BrowserWindowInterface* browser) {
+-  return browser->GetTabStripModel()
+-      ->GetActiveWebContents()
+-      ->GetController()
+-      .CanGoForward();
++  content::WebContents* web_contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!web_contents) {
++    return false;
++  }
++  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {
++    return *can_forward;
++  }
++  return web_contents->GetController().CanGoForward();
+ }
+ 
+ bool CanGoForward(content::WebContents* web_contents) {
++  if (!web_contents) {
++    return false;
++  }
++  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {
++    return *can_forward;
++  }
+   return web_contents->GetController().CanGoForward();
+ }
+ 
+ bool ShouldEnableForwardButton(const BrowserWindowInterface* browser) {
+-  return browser->GetTabStripModel()
+-      ->GetActiveWebContents()
+-      ->GetController()
+-      .ShouldEnableForwardButton();
++  content::WebContents* web_contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!web_contents) {
++    return false;
++  }
++  if (auto can_forward = zan::DrmTabCanGoForward(web_contents)) {
++    return *can_forward;
++  }
++  return web_contents->GetController().ShouldEnableForwardButton();
+ }
+ 
+ void GoForward(BrowserWindowInterface* browser,
+                ui::mojom::WindowOpenDisposition disposition) {
+   base::RecordAction(UserMetricsAction("Forward"));
++  auto* current = browser->GetTabStripModel()->GetActiveWebContents();
++  if (current &&
++      disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
++      zan::DrmTabCanGoForward(current).value_or(false)) {
++    return;
++  }
+   if (CanGoForward(browser)) {
+     tabs::TabInterface* tab = GetTabAndRevertIfNecessary(browser, disposition);
+     CHECK(tab);
++    if (zan::DrmTabGoForward(tab->GetContents())) {
++      return;
++    }
+     tab->GetContents()->GetController().GoForward();
+   }
+ }
+ 
+ void GoForward(content::WebContents* web_contents) {
+   base::RecordAction(UserMetricsAction("Forward"));
+   if (CanGoForward(web_contents)) {
++    if (zan::DrmTabGoForward(web_contents)) {
++      return;
++    }
+     web_contents->GetController().GoForward();
+   }
+ }
+ 
+ void NavigateToIndexWithDisposition(
+     BrowserWindowInterface* browser,
+@@ -1289,12 +1363,16 @@ base::WeakPtr<content::NavigationHandle> OpenCurrentURL(
+ #endif
+   return result;
+ }
+ 
+ void Stop(BrowserWindowInterface* browser) {
+   base::RecordAction(UserMetricsAction("Stop"));
++  if (auto* wc = browser->GetTabStripModel()->GetActiveWebContents();
++      zan::DrmTabStop(wc)) {
++    return;
++  }
+   browser->GetTabStripModel()->GetActiveWebContents()->Stop();
+ }
+ 
+ void NewWindow(BrowserWindowInterface* browser) {
+   Profile* const profile = browser->GetProfile();
+ #if BUILDFLAG(IS_MAC)
+diff --git a/chrome/browser/ui/browser_tabrestore.cc b/chrome/browser/ui/browser_tabrestore.cc
+index f2a9542aea8d31977a7918886c41d5d9a49617af..24019c559189f8853c1023604148ee0372da6d50 100644
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_tabrestore.h"
++#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_BIND_RESTORED_TAB
+ 
+ #include <map>
+ #include <memory>
+@@ -83,6 +84,9 @@ std::unique_ptr<WebContents> CreateRestoredTab(
+   apps::SetAppIdForWebContents(browser->GetProfile(), web_contents.get(),
+                                extension_app_id);
+ 
++  if (browser->GetProfile()->IsRegularProfile()) {
++    zan::RestoreTabPlacement(web_contents.get(), extra_data);
++  }
+   glic::RestoreGlicStateFromExtraData(web_contents.get(), extra_data);
+   contextual_tasks::ContextualTasksTabRestoreData::RestoreFromExtraData(
+       web_contents.get(), extra_data);
+@@ -92,6 +96,10 @@ std::unique_ptr<WebContents> CreateRestoredTab(
+   std::vector<std::unique_ptr<NavigationEntry>> entries =
+       ContentSerializedNavigationBuilder::ToNavigationEntries(
+           navigations, browser->GetProfile());
++  if (from_session_restore) {  // ZAN_RESTORE_AT_PIN
++    selected_navigation = zan::RestoreAtPin(web_contents.get(), entries,
++                                            selected_navigation);
++  }
+ 
+   blink::UserAgentOverride ua_override;
+   ua_override.ua_string_override = user_agent_override.ua_string_override;
+diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
+index 3dd21b8a25d8f5153d21d6cfe3bfbb9968b258f5..46e5133af2d68ca4c30dddae0f98d14c0d14777e 100644
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -111,6 +111,10 @@
+ #include "components/captive_portal/content/captive_portal_tab_helper.h"
+ #endif
+ 
++namespace zan {
++bool MaybeOpenLinkInPeek(const NavigateParams& params);
++}  // namespace zan
++
+ using content::GlobalRequestID;
+ using content::NavigationController;
+ using content::WebContents;
+@@ -810,10 +814,20 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+     }
+   }
+ 
++  // Check the actual source before falling back to the selected tab or
++  // creating a window. Script-created contents follow the insertion path.
++  if ((params->disposition == ui::mojom::WindowOpenDisposition::kNewWindow ||
++       params->disposition ==
++           ui::mojom::WindowOpenDisposition::kNewForegroundTab) &&
++      zan::MaybeOpenLinkInPeek(*params)) {
++    return nullptr;
++  }
++
+   // If no source WebContents was specified, we use the selected one from the
+   // target browser. This must happen before GetBrowserAndTabForDisposition()
+   // has a chance to replace |params->browser| with another one, but after the
+   // above check that relies on the original source_contents value.
++  const bool zan_has_link_source = params->source_contents != nullptr;  // ZAN_RELATED_TAB
+   if (!params->source_contents && params->browser) {
+     params->source_contents =
+         params->browser->GetTabStripModel()->GetActiveWebContents();
+@@ -1141,6 +1155,28 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+           group = params->browser->GetTabStripModel()->GetFocusedGroup();
+         }
+       }
++      if (zan_has_link_source && params->source_contents && params->tabstrip_index == -1 &&
++          !(params->tabstrip_add_types & AddTabTypes::ADD_FORCE_INDEX) &&
++          ui::PageTransitionCoreTypeIs(params->transition, ui::PAGE_TRANSITION_LINK) &&
++          (params->disposition == ui::mojom::WindowOpenDisposition::kNewForegroundTab ||
++           params->disposition == ui::mojom::WindowOpenDisposition::kNewBackgroundTab)) {
++        auto* strip = params->browser->GetTabStripModel();
++        auto* source = strip->zan_lifecycle().LinkSource(*strip, params->source_contents);
++        const int index = strip->zan_lifecycle().OpenRelated(
++            *strip, source, tab_to_insert.get(),
++            params->disposition == ui::mojom::WindowOpenDisposition::kNewForegroundTab);
++        if (index != TabStripModel::kNoTab) {
++          params->tabstrip_index = index;
++          params->tabstrip_add_types |= AddTabTypes::ADD_FORCE_INDEX;
++          if (ui::PageTransitionTypeIncludingQualifiersIs(params->transition,
++                                                         ui::PAGE_TRANSITION_LINK)) {
++            params->tabstrip_add_types |= AddTabTypes::ADD_INHERIT_OPENER;
++          }
++          if (!group) {
++            group = strip->GetTabGroupForTab(strip->GetIndexOfWebContents(source));
++          }
++        }
++      }
+       // The navigation should insert a new tab into the target Browser.
+       params->browser->GetTabStripModel()->AddTab(
+           std::move(tab_to_insert), params->tabstrip_index, params->transition,
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index ef685bab09e4f8d58a5fba3470a1a72184e38689..fe86e1c8ca143ab7967e3908bb56fe3d43e9a6a6 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -354,6 +354,7 @@ if (!is_android) {
+       "tab_strip_model_delegate.h",
+       "tab_strip_model_selection_state.h",
+       "tab_strip_model_stats_recorder.h",
++      "zan_tab_lifecycle.h",
+       "tab_strip_prefs.h",
+       "tab_strip_scrubbing_metrics.h",
+       "tab_strip_user_gesture_details.h",
+@@ -379,11 +380,16 @@ if (!is_android) {
+       "tab_strip_model_delegate.cc",
+       "tab_strip_model_selection_state.cc",
+       "tab_strip_model_stats_recorder.cc",
++      "zan_tab_lifecycle.cc",
+       "tab_strip_prefs.cc",
+       "tab_strip_scrubbing_metrics.cc",
+     ]
+ 
+     deps = [
++      "//chrome/browser/ui/performance_controls",
++      "//chrome/browser/ui/zan:session_placement",
++      # ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1
++      "//chrome/browser/ui/zan:zan_hooks",
+       ":tab_group",
+       ":tab_model",
+       ":tab_strip",
+diff --git a/chrome/browser/ui/tabs/tab_strip_model.cc b/chrome/browser/ui/tabs/tab_strip_model.cc
+index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697dffa5ee5f1 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "content/public/browser/web_contents.h"
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -796,6 +798,7 @@ tabs::TabModel* TabStripModel::GetActiveTabModel() const {
+ void TabStripModel::OnChange(const TabStripModelChange& change,
+                              const TabStripSelectionChange& selection) {
+   CompleteModelUpdateTransaction();
++  zan_lifecycle_.OnChange(change, selection);
+   OnActiveTabChanged(selection);
+ 
+   for (auto& observer : observers_) {
+@@ -3765,21 +3768,74 @@ TabStripModel::GetGroupsDestroyedFromRemovingTabs(
+ void TabStripModel::ExecuteCloseTabs(
+     base::RepeatingCallback<std::vector<tabs::TabHandle>()> get_tabs_to_close,
+     uint32_t close_types) {
+-  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
++  // ZAN_KEEP_WINDOW_ON_LAST_TAB_CLOSE_V1: Prepare invisible placeholder
++  // OUTSIDE reentrancy_guard_ (same precedent as CloseAllTabsInGroup:1548-1563),
++  // re-verify TabHandles after synchronous insertion observers run, then
++  // acquire ReentrancyCheck for the close.
++  ReentrancyCheck::ValidateNotReentrant(&reentrancy_guard_);
+   const std::vector<tabs::TabHandle> tab_handles_to_close =
+       std::move(get_tabs_to_close).Run();
+-
+-  std::vector<tabs::TabInterface*> tabs_to_close;
+-  std::vector<content::WebContents*> web_contents_to_close;
+-  for (tabs::TabHandle handle : tab_handles_to_close) {
+-    if (tabs::TabInterface* t = handle.Get()) {
+-      tabs_to_close.push_back(t);
+-      web_contents_to_close.push_back(t->GetContents());
++  base::WeakPtr<TabStripModel> zan_ref = weak_factory_.GetWeakPtr();
++  content::WebContents* zan_placeholder = nullptr;
++  {
++    int closable_count = 0;
++    bool has_real = false;
++    for (tabs::TabHandle handle : tab_handles_to_close) {
++      if (tabs::TabInterface* t = handle.Get();
++          t && GetIndexOfWebContents(t->GetContents()) != kNoTab &&
++          IsTabClosable(t)) {
++        ++closable_count;
++        if (!zan::IsEmptyPlaceholderTab(t->GetContents())) {
++          has_real = true;
++        }
++      }
++    }
++    if (zan::ShouldKeepEmptyWindowOnLastTabClose(
++            delegate_->GetBrowserWindowInterface(), closing_all_,
++            closable_count == count(), has_real)) {
++      std::unique_ptr<content::WebContents> wc =
++          content::WebContents::Create(
++              content::WebContents::CreateParams(profile_));
++      zan::MarkAsEmptyPlaceholderTab(wc.get());
++      zan_placeholder = wc.get();
++      AppendWebContents(std::move(wc), /*foreground=*/false);
++      if (!zan_ref) {
++        return;
++      }
++    }
++  }
++  {
++    ReentrancyCheck reentrancy_check(&reentrancy_guard_);
++    std::vector<tabs::TabInterface*> tabs_to_close;
++    std::vector<content::WebContents*> web_contents_to_close;
++    for (tabs::TabHandle handle : tab_handles_to_close) {
++      if (tabs::TabInterface* t = handle.Get();
++          t && t->GetContents() != zan_placeholder &&
++          GetIndexOfWebContents(t->GetContents()) != kNoTab) {
++        tabs_to_close.push_back(t);
++        web_contents_to_close.push_back(t->GetContents());
++      }
++    }
++    if (!web_contents_to_close.empty()) {
++      CreateHistoricalSplitIfClosing(tabs_to_close, close_types);
++      CloseTabs(web_contents_to_close, close_types);
++    }
++  }
++  if (zan_ref && zan_placeholder) {
++    int remaining_real = 0;
++    for (int i = 0; i < count(); ++i) {
++      if (!zan::IsEmptyPlaceholderTab(GetWebContentsAt(i))) {
++        ++remaining_real;
++      }
++    }
++    if (zan::ShouldCleanupPlaceholderAfterClose(true, remaining_real)) {
++      const int ph_idx = GetIndexOfWebContents(zan_placeholder);
++      if (ph_idx != kNoTab &&
++          zan::IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))) {
++        CloseWebContentsAt(ph_idx, TabCloseTypes::CLOSE_NONE);
++      }
+     }
+   }
+-
+-  CreateHistoricalSplitIfClosing(tabs_to_close, close_types);
+-  CloseTabs(web_contents_to_close, close_types);
+ }
+ 
+ void TabStripModel::MarkTabGroupsForClosing(
+@@ -4386,6 +4442,63 @@ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
+     return;
+   }
+ 
++  base::WeakPtr<TabStripModel> zan_ref = weak_factory_.GetWeakPtr();
++  content::WebContents* zan_placeholder = nullptr;
++  if (!reentrancy_guard_ && !closing_all_) {
++    bool has_real = false;
++    for (content::WebContents* c : filtered_items) {
++      if (!zan::IsEmptyPlaceholderTab(c)) {
++        has_real = true;
++        break;
++      }
++    }
++    if (zan::ShouldKeepEmptyWindowOnLastTabClose(
++            delegate_->GetBrowserWindowInterface(), closing_all_,
++            static_cast<int>(filtered_items.size()) == count(), has_real)) {
++      std::vector<tabs::TabHandle> target_handles;
++      target_handles.reserve(filtered_items.size());
++      for (content::WebContents* c : filtered_items) {
++        if (tabs::TabInterface* t = GetTabForWebContents(c)) {
++          target_handles.push_back(t->GetHandle());
++        }
++      }
++      std::unique_ptr<content::WebContents> wc =
++          content::WebContents::Create(
++              content::WebContents::CreateParams(profile_));
++      zan::MarkAsEmptyPlaceholderTab(wc.get());
++      zan_placeholder = wc.get();
++      AppendWebContents(std::move(wc), /*foreground=*/false);
++      if (!zan_ref) {
++        return;
++      }
++      filtered_items.clear();
++      for (tabs::TabHandle h : target_handles) {
++        if (tabs::TabInterface* t = h.Get();
++            t && t->GetContents() != zan_placeholder &&
++            GetIndexOfWebContents(t->GetContents()) != kNoTab &&
++            IsTabClosable(t)) {
++          filtered_items.push_back(t->GetContents());
++        }
++      }
++      if (filtered_items.empty()) {
++        int remaining_real = 0;
++        for (int i = 0; i < count(); ++i) {
++          if (!zan::IsEmptyPlaceholderTab(GetWebContentsAt(i))) {
++            ++remaining_real;
++          }
++        }
++        if (zan::ShouldCleanupPlaceholderAfterClose(true, remaining_real)) {
++          const int ph_idx = GetIndexOfWebContents(zan_placeholder);
++          if (ph_idx != kNoTab &&
++              zan::IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))) {
++            CloseWebContentsAt(ph_idx, TabCloseTypes::CLOSE_NONE);
++          }
++        }
++        return;
++      }
++    }
++  }
++
+   const bool closing_all = static_cast<int>(filtered_items.size()) == count();
+   base::WeakPtr<TabStripModel> ref = weak_factory_.GetWeakPtr();
+   if (closing_all) {
+@@ -4421,6 +4534,22 @@ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
+                            : TabStripModelObserver::kCloseAllCanceled);
+     }
+   }
++
++  if (zan_ref && zan_placeholder) {
++    int remaining_real = 0;
++    for (int i = 0; i < count(); ++i) {
++      if (!zan::IsEmptyPlaceholderTab(GetWebContentsAt(i))) {
++        ++remaining_real;
++      }
++    }
++    if (zan::ShouldCleanupPlaceholderAfterClose(true, remaining_real)) {
++      const int ph_idx = GetIndexOfWebContents(zan_placeholder);
++      if (ph_idx != kNoTab &&
++          zan::IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))) {
++        CloseWebContentsAt(ph_idx, TabCloseTypes::CLOSE_NONE);
++      }
++    }
++  }
+ }
+ 
+ std::vector<tabs::TabInterface*> TabStripModel::GetTabRange(
+@@ -4483,6 +4612,7 @@ bool TabStripModel::CloseWebContentses(
+     return true;
+   }
+ 
++  auto closing_batch = zan_lifecycle_.ClosingBatch(items);
+   for (WebContents* contents : items) {
+     const int index = GetIndexOfWebContents(contents);
+     tabs::TabModel* tab_model = GetTabModelAtIndex(index);
+@@ -5359,6 +5489,13 @@ std::unique_ptr<tabs::TabModel> TabStripModel::RemoveTabFromIndexImpl(
+       tab_to_remove->GetGroup();
+   std::optional<int> next_selected_index =
+       DetermineNewSelectedIndex(tab_to_remove);
++  // ZAN_CLOSE_SELECTION: explicit selection and native split handling below take precedence.
++  if (tab_detach_reason == tabs::TabInterface::DetachReason::kDelete &&
++      !tab_to_remove->IsSplit() && selection_model_.size() == 1) {
++    if (auto next = zan_lifecycle_.AfterClosing(*this, index)) {
++      next_selected_index = *next;
++    }
++  }
+   const bool removed_tab_is_split = tab_to_remove->IsSplit();
+   if (removed_tab_is_split) {
+     next_selected_index = GetIndexOfTab(
+diff --git a/chrome/browser/ui/tabs/tab_strip_model.h b/chrome/browser/ui/tabs/tab_strip_model.h
+index 773ec66181b77defa96318d964dbb8743838fe1c..20584c11e4f7bb8d31e5b786d0e27c57fbf77bb3 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model.h
++++ b/chrome/browser/ui/tabs/tab_strip_model.h
+@@ -32,6 +32,7 @@
+ #include "chrome/browser/tab_list/tab_removed_reason.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_model.h"
++#include "chrome/browser/ui/tabs/zan_tab_lifecycle.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_selection_state.h"
+ #include "chrome/browser/ui/tabs/tab_strip_scrubbing_metrics.h"
+@@ -241,6 +242,7 @@ class TabStripModel {
+   bool empty() const;
+ 
+   // Retrieve the Profile associated with this TabStripModel.
++  zan::TabLifecycle& zan_lifecycle() { return zan_lifecycle_; }
+   Profile* profile() const { return profile_; }
+ 
+   // Retrieve the index of the currently active WebContents. The only time this
+@@ -1541,6 +1543,7 @@ class TabStripModel {
+ 
+   // The WebContents data currently hosted within this TabStripModel. This must
+   // be kept in sync with `selection_model_`.
++  zan::TabLifecycle zan_lifecycle_;  // ZAN_TAB_LIFECYCLE
+   std::unique_ptr<tabs::TabStripCollection> contents_data_;
+ 
+   // The model for tab groups hosted within this TabStripModel.
+diff --git a/chrome/browser/ui/tabs/tab_strip_prefs.cc b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+index 9a855747c23c7f62e34b71004df2cb68850cd7d0..d5213b6d5b352599efcab6c5d3bd3adf5d786fc6 100644
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -25,7 +25,15 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterBooleanPref(prefs::kOrganizerPanelPinnedToTabstrip, true);
+   registry->RegisterBooleanPref(prefs::kEverythingMenuPinnedToTabstrip, true);
+   registry->RegisterBooleanPref(prefs::kTabScrollButtonsPinnedToTabstrip, true);
+-  registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, false);
++  registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, true);  // ZAN_DEFAULT_VERTICAL_TABS
++  registry->RegisterBooleanPref("zan.top_toolbar_visible", false);
++  registry->RegisterBooleanPref("zan.little_zan_external_links", false);
++  registry->RegisterBooleanPref("zan.auto_pip_default_applied", false);
++  registry->RegisterStringPref("zan.sidebar_mode", "arc");
++  registry->RegisterBooleanPref("zan.collapsed_icon_rail", false);
++  registry->RegisterStringPref("zan.sidebar_side", "left");
++  registry->RegisterStringPref("zan.library_section", "downloads");
++  registry->RegisterStringPref("zan.auto_archive_tabs_after", "off");
+   registry->RegisterBooleanPref(prefs::kVerticalTabsExpandOnHoverEnabled, true);
+   registry->RegisterBooleanPref(prefs::kVerticalTabsEnabledFirstTime, false);
+   registry->RegisterBooleanPref(prefs::kVerticalTabsCollapsedState, false);
+diff --git a/chrome/browser/ui/browser_live_tab_context.cc b/chrome/browser/ui/browser_live_tab_context.cc
+index cfca5cf1286a82bb4411006bb921009473833fd8..95f53052d918dcd47dfad72babcceb729f63a442 100644
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_live_tab_context.h"
++#include "chrome/browser/ui/zan/zan_session_placement.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -200,6 +201,12 @@ std::map<std::string, std::string> BrowserLiveTabContext::GetExtraDataForTab(
+   std::map<std::string, std::string> extra_data;
+   tabs::TabInterface* const tab = tab_strip_model_->GetTabAtIndex(index);
+ 
++  if (tab && browser_->GetProfile()->IsRegularProfile()) {
++    if (auto placement = zan::SerializedTabPlacement(tab->GetContents());
++        !placement.empty()) {
++      extra_data[zan::kTabPlacement] = std::move(placement);
++    }
++  }
+   glic::PopulateGlicExtraData(tab, &extra_data);
+   if (auto* contextual_tasks_controller =
+           contextual_tasks::ContextualTasksPanelController::From(
+@@ -214,6 +221,12 @@ std::map<std::string, std::string>
+ BrowserLiveTabContext::GetExtraDataForWindow() const {
+   std::map<std::string, std::string> data;
+ 
++  if (browser_->GetProfile()->IsRegularProfile()) {
++    if (auto space = zan::SerializedWindowSpace(&browser_.get());
++        !space.empty()) {
++      data[zan::kWindowSpace] = std::move(space);
++    }
++  }
+   auto* controller =
+       tabs::VerticalTabStripStateController::From(&browser_.get());
+   if (controller) {
+@@ -581,6 +594,10 @@ sessions::LiveTabContext* BrowserLiveTabContext::Create(
+   BrowserWindowInterface* browser =
+       CreateBrowserWindow(std::move(*create_params));
+ 
++  if (browser && browser->GetProfile()->IsRegularProfile()) {
++    zan::RestoreWindowSpace(browser, extra_data);
++  }
++
+   return BrowserLiveTabContext::From(browser);
+ }
+ 

@@ -1,0 +1,196 @@
+///| The sidebar's multi-selection of tab rows (Zen's / Firefox's `multiselected` tabs), kept apart from the tab shown.
+///|
+///| One per window's sidebar store (the docked sidebar and its drawer share it), by the tabs' stable ids, always in
+///| the order the sidebar draws them. Only a live tab drawn as a row now can be in it: a tab that closes, moves to
+///| another Space or Profile, or is folded away (a collapsed folder, folded Pinned) leaves it as the rows change
+///| (`ShellTabSelection::keep_only`), so nothing done to the selection reaches a tab out of sight.
+import "signals"
+import "ui"
+
+pub struct ShellTabSelection {
+  ///| the selected ids, in the sidebar's order
+  ids : signals::Signal[Array[String]]
+  ///| the same ids, for each row to follow its own with O(1) fan-out
+  keyed : signals::Keyed[String]
+  ///| where a Shift range starts: the row last clicked plainly or with Cmd/Ctrl ("" none: the tab shown)
+  anchor : signals::Ref[String]
+}
+
+pub fn ShellTabSelection::new() -> ShellTabSelection {
+  ShellTabSelection::{ ids: signals::signal([]), keyed: signals::keyed(), anchor: signals::ref_new("") }
+}
+
+///| The selected ids in the sidebar's order (followed).
+pub fn ShellTabSelection::ids(self : ShellTabSelection) -> Array[String] {
+  self.ids.get()
+}
+
+///| Whether row `id` is selected (followed, O(1) per row).
+pub fn ShellTabSelection::has(self : ShellTabSelection, id : String) -> Bool {
+  id != "" && self.keyed.has(id)
+}
+
+///| Whether `id` is selected along with at least one other tab, now (not followed): what a right-click on it acts on
+///| is the whole selection.
+pub fn ShellTabSelection::holds_many(self : ShellTabSelection, id : String) -> Bool {
+  self.ids.untracked().length() > 1 && self.keyed.peek(id)
+}
+
+///| Nothing selected; true when something was.
+pub fn ShellTabSelection::clear(self : ShellTabSelection) -> Bool {
+  if self.ids.untracked().length() == 0 {
+    return false
+  }
+  self.put([])
+  true
+}
+
+fn ShellTabSelection::put(self : ShellTabSelection, ids : Array[String]) -> Unit {
+  if ids == self.ids.untracked() {
+    return
+  }
+  signals::start_batch()
+  self.ids.set(ids)
+  self.keyed.set(ids)
+  signals::end_batch_in_turn()
+}
+
+///| Keeps only the selected ids among `order` (the selectable rows drawn now), in its order.
+pub fn ShellTabSelection::keep_only(self : ShellTabSelection, order : Array[String]) -> Unit {
+  let cur = self.ids.untracked()
+  if cur.length() == 0 {
+    return
+  }
+  self.put(shell_selection_in_order(cur, order))
+  let a = self.anchor.v
+  if a != "" && !order.contains(a) {
+    self.anchor.v = ""
+  }
+}
+
+///| What a press on a tab row does, by the keys held as it went down.
+pub enum ShellRowPress {
+  ///| select the tab (show it) and end any selection
+  Show
+  ///| add the row to the selection, or take it out
+  Toggle
+  ///| select the rows from the anchor to it, in place of the selection
+  Range
+  ///| add the rows from the anchor to it to the selection
+  AddRange
+}
+
+///| Cmd on Apple's keys, Ctrl elsewhere, toggles; Shift selects a range; both add a range. Option/Alt alone, or any
+///| other mix, shows the tab as a plain click does.
+pub fn shell_row_press_of(mods : Int, apple : Bool) -> ShellRowPress {
+  let primary = if apple { ui::mod_cmd } else { ui::mod_ctrl }
+  let m = mods & (ui::mod_cmd | ui::mod_ctrl | ui::mod_shift_key)
+  if m == primary {
+    ShellRowPress::Toggle
+  } else if m == ui::mod_shift_key {
+    ShellRowPress::Range
+  } else if m == (primary | ui::mod_shift_key) {
+    ShellRowPress::AddRange
+  } else {
+    ShellRowPress::Show
+  }
+}
+
+///| `ids` that are in `order`, in its order (each once): one pass over each, so a selection of every tab of a long
+///| list is kept up as the list changes in linear time.
+pub fn shell_selection_in_order(ids : Array[String], order : Array[String]) -> Array[String] {
+  let wanted : Map[String, Bool] = Map::new()
+  for id in ids {
+    wanted.set(id, true)
+  }
+  let out : Array[String] = []
+  for id in order {
+    if wanted.contains(id) {
+      out.push(id)
+      // (an id twice in `order` is taken once)
+      wanted.remove(id)
+    }
+  }
+  out
+}
+
+///| The selection after a `press` on row `id`: `cur` selected now, `order` the selectable rows in the sidebar's
+///| order, `anchor` where a range starts and `shown` the tab shown ("" when it is not a selectable row). A press on a
+///| row not in `order` changes nothing. Returns the new selection and the new anchor.
+pub fn shell_selection_after(
+  press : ShellRowPress,
+  cur : Array[String],
+  order : Array[String],
+  anchor : String,
+  shown : String,
+  id : String,
+) -> (Array[String], String) {
+  if !order.contains(id) {
+    return (cur, anchor)
+  }
+  match press {
+    ShellRowPress::Show => ([], id)
+    ShellRowPress::Toggle => {
+      if cur.contains(id) {
+        let left : Array[String] = []
+        for x in cur {
+          if x != id {
+            left.push(x)
+          }
+        }
+        return (shell_selection_in_order(left, order), id)
+      }
+      let next = cur.copy()
+      // (the first Cmd/Ctrl click takes the tab shown along, as Zen and Firefox do: the two are what was meant)
+      if next.length() == 0 && shown != "" && shown != id && order.contains(shown) {
+        next.push(shown)
+      }
+      next.push(id)
+      (shell_selection_in_order(next, order), id)
+    }
+    ShellRowPress::Range | ShellRowPress::AddRange => {
+      let from = if anchor != "" && order.contains(anchor) {
+        anchor
+      } else if shown != "" && order.contains(shown) {
+        shown
+      } else {
+        id
+      }
+      let mut i = 0
+      let mut a = -1
+      let mut b = -1
+      for x in order {
+        if x == from {
+          a = i
+        }
+        if x == id {
+          b = i
+        }
+        i += 1
+      }
+      let lo = if a < b { a } else { b }
+      let hi = if a < b { b } else { a }
+      let next = if press is ShellRowPress::AddRange { cur.copy() } else { [] }
+      let mut k = lo
+      while k <= hi {
+        next.push(order[k])
+        k += 1
+      }
+      // (a range keeps its anchor, so the next Shift click moves its other end)
+      (shell_selection_in_order(next, order), from)
+    }
+  }
+}
+
+///| Applies a press on row `id` to the selection (see `shell_selection_after`).
+pub fn ShellTabSelection::press(
+  self : ShellTabSelection,
+  press : ShellRowPress,
+  order : Array[String],
+  shown : String,
+  id : String,
+) -> Unit {
+  let (next, anchor) = shell_selection_after(press, self.ids.untracked(), order, self.anchor.v, shown, id)
+  self.anchor.v = anchor
+  self.put(next)
+}

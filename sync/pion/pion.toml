@@ -1,0 +1,26 @@
+[package]
+name = "zan_sync"
+version = "0.1.0"
+license = "MIT"
+
+[native]
+allow_deps = ["keyring"]
+
+[dependencies]
+zan_sync_core = { path = "./core" }
+dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/dal" }
+seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/seep_webdav" }
+keyring = { git = "https://github.com/AFK-surf/pion-native.git", tag = "keyring-v0.3.2", subdir = "packages/keyring" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/crypto" }
+time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/time" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/url" }
+fetch = { std = true }
+json = { std = true }
+fs = { std = true }
+ioerr = { std = true }
+os = { std = true }
+proc = { std = true }
+net = { std = true }
+http = { std = true }
+rand = { std = true }

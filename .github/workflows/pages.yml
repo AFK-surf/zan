@@ -1,0 +1,170 @@
+name: Site (Cloudflare Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "CHANGELOG.md"
+      - "site/**"
+      - "scripts/site/**"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "CHANGELOG.md"
+      - "site/**"
+      - "scripts/site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: 'Emergency override: deploy even when CHANGELOG.md is ahead of the live release (/r/latest.json)'
+        required: false
+        type: boolean
+        default: false
+      expected_version:
+        description: 'Set by release.yml: the release just published. A feed still behind it fails the run instead of skipping the deploy.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  site:
+    name: Check & deploy site
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'zan-surf' }}
+      LATEST_URL: https://zan.bz/r/latest.json
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # The static checks read the pages with a pinned HTML5 parser (scripts/site/package-lock.json; no install scripts).
+      - name: Install the site checks' parser
+        run: npm ci --prefix scripts/site --ignore-scripts
+
+      - name: Static checks
+        run: node scripts/site/check.mjs site/public
+
+      - name: Site & R2 proxy unit tests
+        run: node --test site/test/r2-proxy.test.mjs scripts/site/html-dom.test.mjs scripts/site/check.test.mjs scripts/site/should-deploy.test.mjs
+
+      # The Cloudflare credentials are given to the three steps that deploy and to no other: the checks and tests
+      # above run code of the pull request. This step is told only whether they are set.
+      - name: Decide whether to deploy
+        id: gate
+        env:
+          CLOUDFLARE_SET: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+          FORCE_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && inputs.force_deploy == true }}
+          EXPECTED_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_version || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Pull request: static checks only." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          gate_args=(--changelog CHANGELOG.md --latest "${LATEST_URL}" --release-out "${RUNNER_TEMP}/live-release.json")
+          if [[ "${FORCE_DEPLOY}" == "true" ]]; then
+            gate_args+=(--force-deploy)
+          fi
+          if [[ -n "${EXPECTED_VERSION}" ]]; then
+            gate_args+=(--expected-version "${EXPECTED_VERSION}")
+          fi
+
+          gate_out="$(mktemp)"
+          trap 'rm -f "${gate_out}"' EXIT
+          node scripts/site/should-deploy.mjs "${gate_args[@]}" --github-output "${gate_out}"
+
+          gate_deploy="$(awk -F= '$1 == "deploy" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
+          gate_reason="$(awk -F= '$1 == "reason" { print substr($0, index($0, "=") + 1) }' "${gate_out}")"
+
+          if [[ "${CLOUDFLARE_SET}" != "true" && "${gate_deploy}" == "true" ]]; then
+            gate_deploy=false
+            gate_reason="CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping the Cloudflare Pages deploy."
+          fi
+
+          if [[ "${gate_deploy}" != "true" ]]; then
+            # (a release that asked for this deploy is published: a run that leaves the site as it was has failed)
+            if [[ -n "${EXPECTED_VERSION}" ]]; then
+              echo "::error::release ${EXPECTED_VERSION} asked for this deploy: ${gate_reason}"
+              exit 1
+            fi
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${gate_reason}"
+            echo "${gate_reason}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+          echo "${gate_reason}" >> "$GITHUB_STEP_SUMMARY"
+
+      # What the page links to before any script runs, and the fallback it reads when /r/latest.json cannot be had
+      # (downloads.json), are the release the gate read, written into this checkout: the repository keeps neither.
+      # The feed is not read a second time, and the placeholder the repository's page carries is refused as a release.
+      - name: Write the live release's download links
+        if: steps.gate.outputs.deploy == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/site/render-downloads.mjs site/public --release "${RUNNER_TEMP}/live-release.json"
+          if grep -nE 'releases/0\.0\.0/|Version 0\.0\.0' site/public/index.html site/public/downloads.json; then
+            echo "::error::the page or its fallback still carries the placeholder release 0.0.0"
+            exit 1
+          fi
+          echo "Static download links: $(sha256sum site/public/downloads.json | cut -c1-12) $(grep -o '"version": "[^"]*"' site/public/downloads.json)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Ensure R2 releases bucket exists
+        if: steps.gate.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if ! npx --yes wrangler@4.176.2 r2 bucket info zan-releases >/dev/null 2>&1; then
+            if ! npx --yes wrangler@4.176.2 r2 bucket create zan-releases; then
+              npx --yes wrangler@4.176.2 r2 bucket info zan-releases >/dev/null
+            fi
+          fi
+
+      - name: Ensure Pages project exists
+        if: steps.gate.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        shell: bash
+        run: |
+          # (the list into a file, not a pipe: under pipefail a grep that stops at its first match can fail the pipe)
+          npx --yes wrangler@4.176.2 pages project list > "${RUNNER_TEMP}/pages-projects.txt" 2>/dev/null || true
+          if ! grep -qw "${CF_PAGES_PROJECT}" "${RUNNER_TEMP}/pages-projects.txt"; then
+            npx --yes wrangler@4.176.2 pages project create "${CF_PAGES_PROJECT}" --production-branch=main
+          fi
+
+      - name: Deploy to Cloudflare Pages
+        if: steps.gate.outputs.deploy == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        working-directory: site
+        # (said outright: `shell: bash` runs with pipefail, the default shell does not, and a deploy that fails must
+        # not pass because `tee` after it did)
+        shell: bash
+        run: |
+          npx --yes wrangler@4.176.2 pages deploy public \
+            --project-name="${CF_PAGES_PROJECT}" \
+            --branch="${GITHUB_REF_NAME}" \
+            --commit-hash="${GITHUB_SHA}" \
+            --commit-dirty=true | tee deploy.log
+          url="$(grep -Eo 'https://[A-Za-z0-9.-]+\.pages\.dev' deploy.log | tail -1 || true)"
+          if [[ -n "${url}" ]]; then echo "Deployed: ${url}" >> "$GITHUB_STEP_SUMMARY"; fi

@@ -1,0 +1,130 @@
+test "Popup menu placement retains the painted shadow across the sidebar edge and flips inside the client" {
+  let area = PopupRect::{x: -12, y: -30, w: 1000, h: 640}
+  let point = PopupRect::{x: 223, y: 116, w: 0, h: 0}
+  debug_assert(popup_placement(area, point, 196, 90, 8) == Some(PopupRect::{x:215, y:108, w:212, h:106}), "cross sidebar edge")
+  let edge = PopupRect::{x:980, y:598, w:0, h:0}
+  debug_assert(popup_placement(area, edge, 196, 90, 8) == Some(PopupRect::{x:776, y:500, w:212, h:106}), "flip left and up")
+  debug_assert(popup_placement(area, point, 1800, 900, 8) == Some(area), "scroll within work area")
+  debug_assert(popup_placement(area, point, 196, 0, 8) == None, "empty content")
+  debug_assert(popup_work_area("{\"x\":-12,\"y\":-30,\"w\":1000,\"h\":640}") == Some(area), "sidebar-relative origin")
+  debug_assert(popup_work_area("{\"w\":20,\"h\":20}") == None, "missing origin")
+  debug_assert(popup_work_area("{\"x\":0,\"y\":0,\"w\":0,\"h\":20}") == None && popup_work_area("{\"x\":65537,\"y\":0,\"w\":20,\"h\":20}") == None, "empty or out of range")
+  debug_assert(popup_work_area("{\"x\":0,\"y\":0,\"w\":20,\"h\":20,\"dpr\":2}") == Some(PopupRect::{x:0, y:0, w:20, h:20}) && popup_work_area("[1]") == None, "unknown keys skipped, non-objects refused")
+}
+
+test "Popup codec validates bounded envelopes and quotes target identities" {
+  let rect = PopupRect::{x: 3, y: 9, w: 40, h: 20}
+  let raw = popup_open_json("req", "r12", "folder", "f:1\"q", true, rect, rect)
+  debug_assert(raw.contains("\"inputSource\":\"keyboard\""), "keyboard origin")
+  let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w\",\"generation\":27,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":600,\"h\":400}}"
+  guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { debug_assert(false, "decode"); return }
+  debug_assert(menu.target == "f:1\"q" && menu.generation == 27 && menu.keyboard && menu.bounds == rect, "round trip")
+  let close = menu.message("escape", None)
+  debug_assert(close.contains("\"generation\":27") && close.contains("\"reason\":\"escape\"") && close.contains("\"windowId\":\"w\""), "close identity")
+  debug_assert(sj_popup_menu(SnapJson::new(raw)) == None, "open request without signed generation")
+  debug_assert(raw == "{\"popupId\":\"req\",\"openerToken\":\"r12\",\"inputSource\":\"keyboard\",\"payload\":\"{\\\"kind\\\":\\\"folder\\\",\\\"target\\\":\\\"f:1\\\\\\\"q\\\"}\"," +
+    "\"anchorLocalDip\":{\"x\":3,\"y\":9,\"w\":40,\"h\":20},\"boundsLocalDip\":{\"x\":3,\"y\":9,\"w\":40,\"h\":20}}", "popupOpen wire keys: " + raw)
+  debug_assert(menu.message("", Some(rect)) == "{\"windowId\":\"w\",\"popupId\":\"req\",\"generation\":27,\"boundsLocalDip\":{\"x\":3,\"y\":9,\"w\":40,\"h\":20}}", "popupUpdate wire keys")
+  debug_assert(close == "{\"windowId\":\"w\",\"popupId\":\"req\",\"generation\":27,\"reason\":\"escape\"}", "popupClose wire keys: " + close)
+}
+
+test "Popup close receipts keep keyboard restoration specific to Escape and its opener" {
+  let root = "{\"popupId\":\"menu\",\"generation\":9,\"openerToken\":\"row-7\","
+  let escape = root + "\"reason\":\"escape\",\"restoreFocus\":true}"
+  debug_assert(sj_popup_close(SnapJson::new(escape)) == Some(PopupCloseReceipt::{
+    id:"menu", generation:9, opener:"row-7", failed:false, restore:true
+  }), "restore the keyboard opener")
+  for reason in ["action", "outside", "deactivate", "geometry"] {
+    let closed = root + "\"reason\":\"" + reason + "\",\"restoreFocus\":true}"
+    guard sj_popup_close(SnapJson::new(closed)) is Some(receipt) else { debug_assert(false, "receipt"); return }
+    debug_assert(!receipt.restore, "closing elsewhere leaves its new target focused")
+  }
+  debug_assert(sj_popup_close(SnapJson::new(root + "\"reason\":\"escape\"}")) ==
+    Some(PopupCloseReceipt::{ id:"menu", generation:9, opener:"row-7", failed:false, restore:false }),
+    "absent native ownership never grants focus")
+  debug_assert(sj_popup_close(SnapJson::new("{\"popupId\":\"menu\"}")) == None, "incomplete receipt")
+}
+
+test "Popup placement flips each axis independently for keyboard rows and pointer anchors" {
+  let area = PopupRect::{ x:-260, y:-20, w:1000, h:640 }
+  for keys in [false, true] {
+    for right in [false, true] {
+      for bottom in [false, true] {
+        let anchor = PopupRect::{
+          x:if right { 715 } else { -259 }, y:if bottom { 591 } else { -19 },
+          w:if keys { 24 } else { 0 }, h:if keys { 28 } else { 0 },
+        }
+        let expected = PopupRect::{
+          x:if right { 511 } else if keys { -243 } else { -260 },
+          y:if bottom { 493 } else if keys { 1 } else { -20 },
+          w:212, h:106,
+        }
+        debug_assert(popup_placement(area, anchor, 196, 90, 8) == Some(expected),
+          "card and painted shadow fit the signed work area at every corner")
+      }
+    }
+  }
+}
+
+test "App menu cascading layout keeps main card at 0px drift across right expand, left flip, and collapse" {
+  let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
+  // 1. Left side of display: expands right, bounds.x unchanged, main card screen coords unchanged.
+  let left_anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
+  guard menu_cascade_layout(area, left_anchor, APP_MENU_CARD_W, 320, false, APP_MENU_SUB_W, 0, 0, APP_MENU_SHADOW) is Some(closed) else { panic("closed layout") }
+  guard menu_cascade_layout(area, left_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(expanded) else { panic("expanded layout") }
+  debug_assert(!expanded.flipped_left, "fits on the right")
+  debug_assert(expanded.main_card_x == closed.main_card_x && expanded.main_card_y == closed.main_card_y, "0px drift on right expand")
+  debug_assert(expanded.bounds.x == closed.bounds.x, "right expand keeps bounds.x unchanged")
+  debug_assert(expanded.sub_card_x == closed.main_card_x + APP_MENU_CARD_W - PAGE_MENU_SUB_OVERLAP.to_int(), "4pt overlap on right")
+  debug_assert(expanded.bounds.w > closed.bounds.w, "popup widens to hold submenu")
+
+  // 2. Near right edge: flips left, bounds.x shifts left while main_card_x stays identical (0px screen drift).
+  let right_anchor = PopupRect::{ x: 680, y: 40, w: 0, h: 0 }
+  guard menu_cascade_layout(area, right_anchor, APP_MENU_CARD_W, 320, false, APP_MENU_SUB_W, 0, 0, APP_MENU_SHADOW) is Some(r_closed) else { panic("right closed") }
+  guard menu_cascade_layout(area, right_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(r_flipped) else { panic("right flipped") }
+  debug_assert(r_flipped.flipped_left, "flips left near right edge")
+  debug_assert(r_flipped.main_card_x == r_closed.main_card_x && r_flipped.main_card_y == r_closed.main_card_y, "0px drift on left flip")
+  debug_assert(r_flipped.sub_card_x == r_closed.main_card_x - APP_MENU_SUB_W + PAGE_MENU_SUB_OVERLAP.to_int(), "4pt overlap on left")
+  debug_assert(r_flipped.bounds.x < r_closed.bounds.x, "bounds.x shifts left for flipped submenu")
+  let main_in_win_x = r_flipped.main_card_x - r_flipped.bounds.x
+  debug_assert(r_flipped.bounds.x + main_in_win_x == r_closed.main_card_x, "screen x of main card is invariant")
+
+  // 3. Narrow work_area where neither side fits without overlap: pick the side with smaller horizontal overlap.
+  let narrow = PopupRect::{ x: 0, y: 0, w: 2 * APP_MENU_CARD_W + 2, h: 720 }
+  let narrow_left_anchor = PopupRect::{ x: 8, y: 40, w: 0, h: 0 }
+  guard menu_cascade_layout(narrow, narrow_left_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(nl) else { panic("narrow left") }
+  debug_assert(!nl.flipped_left && nl.main_card_x == 8 && nl.sub_card_x == 202,
+    "narrow area (main x=8): right clamped x=202 (14pt overlap) beats left x=8 (208pt overlap)")
+  let narrow_right_anchor = PopupRect::{ x: 202, y: 40, w: 0, h: 0 }
+  guard menu_cascade_layout(narrow, narrow_right_anchor, APP_MENU_CARD_W, 320, true, APP_MENU_SUB_W, 240, 220, APP_MENU_SHADOW) is Some(nr) else { panic("narrow right") }
+  debug_assert(nr.flipped_left && nr.main_card_x == 202 && nr.sub_card_x == 8,
+    "narrow area (main x=202): left clamped x=8 (14pt overlap) beats right x=202 (208pt overlap)")
+}
+
+test "Popup placement with prefer_above opens upward on tall screens and flips downward when space above is insufficient" {
+  let tall_area = PopupRect::{ x: 0, y: 0, w: 1440, h: 1000 }
+  // Window in upper half of a tall monitor: plenty of space below (540 + 32 + 120 < 1000),
+  // yet a foot button (`create`) still prefers opening upward above its top edge.
+  let mid_btn = PopupRect::{ x: 96, y: 540, w: 32, h: 32 }
+  guard popup_placement(tall_area, mid_btn, 196, 120, POPUP_MENU_SHADOW, prefer_above=true) is Some(up) else { panic("upward placement") }
+  debug_assert(up.w == 196 + 2 * POPUP_MENU_SHADOW && up.h == 120 + 2 * POPUP_MENU_SHADOW, "card + shadow size preserved")
+  debug_assert(up.y + up.h - POPUP_MENU_SHADOW == mid_btn.y, "card bottom aligns with button top: y=\{up.y} h=\{up.h}")
+  // Insufficient space above the button (y=60 < 120 + 24): flips downward below the button's bottom edge.
+  let top_btn = PopupRect::{ x: 96, y: 60, w: 32, h: 32 }
+  guard popup_placement(tall_area, top_btn, 196, 120, POPUP_MENU_SHADOW, prefer_above=true) is Some(down) else { panic("downward flip") }
+  debug_assert(down.y + POPUP_MENU_SHADOW == top_btn.y + top_btn.h, "card top aligns with button bottom: y=\{down.y}")
+}
+
+test "Popup codec accepts siteControls with non-empty target and 220pt placement" {
+  let area = PopupRect::{ x: 0, y: 0, w: 920, h: 720 }
+  let btn = PopupRect::{ x: 48, y: 44, w: 28, h: 28 }
+  guard popup_placement(area, btn, site_panel_w.to_int(), 260, POPUP_MENU_SHADOW) is Some(bounds) else { panic("siteControls placement") }
+  debug_assert(bounds.w == 220 + 2 * POPUP_MENU_SHADOW && bounds.h == 260 + 2 * POPUP_MENU_SHADOW, "220pt card + shadow")
+  let raw = popup_open_json("sc-1", "sc-1", "siteControls", "siteControls", false, btn, bounds)
+  let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w\",\"generation\":5,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("siteControls packet must decode") }
+  debug_assert(menu.kind == "siteControls" && menu.target == "siteControls" && menu.bounds == bounds, "siteControls round trip")
+  let bad_raw = popup_open_json("sc-2", "sc-2", "siteControls", "", false, btn, bounds)
+  let bad_packet = bad_raw.slice(0, bad_raw.length() - 1) + ",\"windowId\":\"w\",\"generation\":5,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  debug_assert(sj_popup_menu(SnapJson::new(bad_packet)) is None, "empty target rejected for siteControls")
+}

@@ -1,0 +1,877 @@
+///| Mobile UI sync presentation models and thin adapter over `zan_sync_core` (`sync/pion/core/`).
+///| Single source of truth for `v1/` wire codecs, `ignore-unknown` preservation, LWW merge, and
+///| append-only JSONL lives in `zan_sync_core`.
+///|
+///| Hard security boundary: zero passwords or passkeys are ever parsed, stored, projected, or uploaded.
+
+import "json"
+import "zan_sync_core"
+
+#derive(Eq)
+pub enum Platform {
+  MacOS
+  Windows
+  IOS
+  Android
+  Unknown(String)
+}
+
+pub fn Platform::to_wire(self : Platform) -> String {
+  match self {
+    MacOS => "macos"
+    Windows => "windows"
+    IOS => "ios"
+    Android => "android"
+    Unknown(raw) => raw
+  }
+}
+
+pub fn Platform::from_wire(s : String) -> Platform {
+  match s {
+    "macos" => Platform::MacOS
+    "windows" => Platform::Windows
+    "ios" => Platform::IOS
+    "android" => Platform::Android
+    other => Platform::Unknown(other)
+  }
+}
+
+pub struct DeviceInfo {
+  pub device_id : String
+  pub name : String
+  pub platform : Platform
+  pub updated_at_ms : Int64
+}
+
+pub struct SyncedTab {
+  pub url : String
+  pub title : String
+  pub space_id : Option[String]
+  pub favicon_url : Option[String]
+  pub pinned : Bool
+  pub last_active_ms : Option[Int64]
+  pub updated_at_ms : Int64
+}
+
+pub struct PinnedTabEntry {
+  pub id : String
+  pub url : String
+  pub title : String
+  pub space_id : String
+  pub folder_id : Option[String]
+  pub favicon_url : Option[String]
+  pub order : Option[Int64]
+  pub updated_at_ms : Int64
+}
+
+pub struct SyncedSpace {
+  pub id : String
+  pub name : String
+  pub pinned_tabs : Array[PinnedTabEntry]
+  pub updated_at_ms : Int64
+}
+
+pub struct SyncedFavorite {
+  pub id : String
+  pub url : String
+  pub title : String
+  pub favicon_url : Option[String]
+  pub updated_at_ms : Int64
+}
+
+pub struct SyncedHistoryItem {
+  pub url : String
+  pub title : String
+  pub visited_at_ms : Int64
+  pub visit_id : String
+}
+
+pub struct DesktopSyncView {
+  pub spaces : Array[SyncedSpace]
+  pub favorites : Array[SyncedFavorite]
+  pub other_devices : Array[(DeviceInfo, Array[SyncedTab])]
+  pub recent_history : Array[SyncedHistoryItem]
+}
+
+pub fn DesktopSyncView::empty() -> DesktopSyncView {
+  DesktopSyncView::{ spaces: [], favorites: [], other_devices: [], recent_history: [] }
+}
+
+#derive(Eq)
+pub enum SyncFailureKind {
+  Offline
+  AuthExpired
+  RateLimited
+  MissingConfig
+  CloudDataDeleted
+  TransportError(String)
+}
+
+#derive(Eq)
+pub enum SyncUiState {
+  SignedOut
+  Syncing
+  Synced(Int64)
+  PausedReauth
+  Offline
+  Error(String)
+}
+
+///| User-facing sync status copy; never leaks raw technical error details into the UI.
+pub fn SyncUiState::message(self : SyncUiState) -> String {
+  match self {
+    SignedOut => "Sign in to keep your Spaces and tabs in sync."
+    Syncing => "Updating your Spaces and tabs..."
+    Synced(_) => "Up to date"
+    PausedReauth => "Sign in again to resume syncing."
+    Offline => "You are offline. Changes will sync when you reconnect."
+    Error(_) => "Could not update right now."
+  }
+}
+
+///| Projects `zan_sync_core::SyncStatus` into mobile's jargon-free `SyncUiState`.
+pub fn SyncUiState::from_core_status(st : zan_sync_core::SyncStatus) -> SyncUiState {
+  match st.state {
+    SignedOut => SyncUiState::SignedOut
+    Syncing => SyncUiState::Syncing
+    Synced => SyncUiState::Synced(st.last_sync_ms)
+    PausedReauth => SyncUiState::PausedReauth
+    Error => SyncUiState::Error(st.message)
+  }
+}
+
+///| Maps sync failure causes into mobile's jargon-free `SyncUiState`.
+pub fn SyncUiState::from_failure(kind : SyncFailureKind) -> SyncUiState {
+  match kind {
+    Offline => SyncUiState::Offline
+    AuthExpired => SyncUiState::PausedReauth
+    RateLimited => SyncUiState::Error("rate_limited")
+    MissingConfig => SyncUiState::Error("missing_config")
+    CloudDataDeleted => SyncUiState::SignedOut
+    TransportError(raw) => SyncUiState::Error(raw)
+  }
+}
+
+///| Clears local mobile sync view and transitions state to `SignedOut` on sign-out or local wipe.
+///| Note: this clears local projection state only; cloud Drive file deletion is performed by the IO layer.
+pub fn clear_sync_session(_current : DesktopSyncView) -> (SyncUiState, DesktopSyncView) {
+  (SyncUiState::SignedOut, DesktopSyncView::empty())
+}
+
+///| Projects `zan_sync_core` documents into a read-only mobile `DesktopSyncView`.
+///| Drops tombstones, applies history delete filters via `zan_sync_core::filter_history_visits`,
+///| preserves unknown platforms via `Platform::from_wire`, and never reads password/passkey fields.
+pub fn project_desktop_sync_view(
+  spaces_doc : zan_sync_core::SpacesDoc,
+  other_devices : Array[zan_sync_core::OtherDeviceTabs],
+  history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
+  history_deletes~ : Array[zan_sync_core::HistoryDelete] = [],
+) -> DesktopSyncView {
+  let pins_by_space : Map[String, Array[PinnedTabEntry]] = Map::new()
+  for entry in spaces_doc.pinned_tabs {
+    if entry.deleted_at_ms.is_some() { continue }
+    let space_id = zan_sync_core::j_get_str(entry.raw_fields, "space_id").unwrap_or("")
+    let url = zan_sync_core::j_get_str(entry.raw_fields, "url").unwrap_or("")
+    if space_id == "" || url == "" { continue }
+    let pin = PinnedTabEntry::{
+      id: entry.id,
+      url,
+      title: zan_sync_core::j_get_str(entry.raw_fields, "title").unwrap_or(url),
+      space_id,
+      folder_id: zan_sync_core::j_get_str(entry.raw_fields, "folder_id"),
+      favicon_url: zan_sync_core::j_get_str(entry.raw_fields, "favicon_url"),
+      order: zan_sync_core::j_get_i64(entry.raw_fields, "order"),
+      updated_at_ms: entry.updated_at_ms,
+    }
+    match pins_by_space.get(space_id) {
+      Some(list) => list.push(pin)
+      None => pins_by_space.set(space_id, [pin])
+    }
+  }
+
+  let spaces : Array[SyncedSpace] = []
+  for entry in spaces_doc.spaces {
+    if entry.deleted_at_ms.is_some() { continue }
+    let name = zan_sync_core::j_get_str(entry.raw_fields, "name").unwrap_or("Space")
+    let pinned_tabs = match pins_by_space.get(entry.id) { Some(list) => list; None => [] }
+    spaces.push(SyncedSpace::{ id: entry.id, name, pinned_tabs, updated_at_ms: entry.updated_at_ms })
+  }
+
+  let favorites : Array[SyncedFavorite] = []
+  for entry in spaces_doc.favorites {
+    if entry.deleted_at_ms.is_some() { continue }
+    let url = zan_sync_core::j_get_str(entry.raw_fields, "url").unwrap_or("")
+    if url == "" { continue }
+    favorites.push(SyncedFavorite::{
+      id: entry.id,
+      url,
+      title: zan_sync_core::j_get_str(entry.raw_fields, "title").unwrap_or(url),
+      favicon_url: zan_sync_core::j_get_str(entry.raw_fields, "favicon_url"),
+      updated_at_ms: entry.updated_at_ms,
+    })
+  }
+
+  let devices : Array[(DeviceInfo, Array[SyncedTab])] = []
+  for dev in other_devices {
+    let info = DeviceInfo::{
+      device_id: dev.device_id,
+      name: dev.device_name,
+      platform: Platform::from_wire(dev.platform),
+      updated_at_ms: dev.updated_at_ms,
+    }
+    let tabs : Array[SyncedTab] = []
+    for t in dev.tabs {
+      tabs.push(SyncedTab::{
+        url: t.url,
+        title: if t.title == "" { t.url } else { t.title },
+        space_id: t.space_id,
+        favicon_url: t.favicon_url,
+        pinned: t.pinned.unwrap_or(false),
+        last_active_ms: t.last_active_ms,
+        updated_at_ms: t.updated_at_ms,
+      })
+    }
+    devices.push((info, tabs))
+  }
+
+  let filtered = zan_sync_core::filter_history_visits(history_visits, history_deletes)
+  let recent_history : Array[SyncedHistoryItem] = []
+  for v in filtered {
+    recent_history.push(SyncedHistoryItem::{
+      url: v.url,
+      title: if v.title == "" { v.url } else { v.title },
+      visited_at_ms: v.visited_at_ms,
+      visit_id: v.visit_id,
+    })
+  }
+
+  DesktopSyncView::{ spaces, favorites, other_devices: devices, recent_history }
+}
+
+///| Delegates to `zan_sync_core` single source of truth (`#1528`) for strict history visit parsing.
+pub fn parse_history_visit_strict(line : String) -> Result[zan_sync_core::HistoryVisit, String] { zan_sync_core::parse_strict_history_visit(line) }
+
+///| Delegates to `zan_sync_core` single source of truth (`#1528`) for strict history delete parsing.
+pub fn parse_history_delete_strict(line : String) -> Result[zan_sync_core::HistoryDelete, String] { zan_sync_core::parse_strict_history_delete(line) }
+
+///| Strict `#1528` append-only history visits reader: rejects bad lines and never advances cursor on error.
+pub fn decode_history_jsonl_appendable(chunk : Bytes, cursor : Int64) -> Result[(Array[zan_sync_core::HistoryVisit], Int64), String] {
+  zan_sync_core::parse_strict_jsonl_visits_incremental(chunk, cursor)
+}
+
+///| Strict `#1528` append-only history deletes reader: rejects bad lines and never advances cursor on error.
+pub fn decode_history_deletes_jsonl_appendable(chunk : Bytes, cursor : Int64) -> Result[(Array[zan_sync_core::HistoryDelete], Int64), String] {
+  zan_sync_core::parse_strict_jsonl_deletes_incremental(chunk, cursor)
+}
+
+///| Incrementally decodes a `history/*.jsonl` byte chunk via `zan_sync_core::parse_jsonl_incremental`.
+///| - When `eof == false`: returns `(visits, consumed_bytes, skipped_count)` leaving any incomplete
+///|   non-newline-terminated tail unconsumed so the caller can prepend it to the next chunk.
+///| - When `eof == true`: attempts to parse a valid final line without a trailing newline;
+///|   corrupt or truncated trailing fragments are skipped and counted in `skipped_count`.
+pub fn decode_history_jsonl_chunk(chunk : Bytes, eof~ : Bool = false) -> (Array[zan_sync_core::HistoryVisit], Int, Int) {
+  let (lines, consumed_i64) = zan_sync_core::parse_jsonl_incremental(chunk, 0L)
+  let visits : Array[zan_sync_core::HistoryVisit] = []
+  let mut skipped = 0
+  for line in lines {
+    match parse_history_visit_strict(line) { Ok(v) => visits.push(v); Err(_) => skipped += 1 }
+  }
+  let mut consumed = consumed_i64.to_int()
+  if eof && consumed < chunk.length() {
+    let rem_len = chunk.length() - consumed
+    let tail_bytes = Bytes::new(rem_len)
+    for k in 0..<rem_len { tail_bytes[k] = chunk[consumed + k] }
+    let tail = zan_sync_core::trim_ws(tail_bytes.to_string())
+    if tail != "" {
+      match parse_history_visit_strict(tail) { Ok(v) => visits.push(v); Err(_) => skipped += 1 }
+    }
+    consumed = chunk.length()
+  }
+  (visits, consumed, skipped)
+}
+
+///| Convenience wrapper for full-buffer (`eof=true`) safe JSONL decoding.
+pub fn decode_history_jsonl_safe(chunk : Bytes, eof~ : Bool = true) -> (Array[zan_sync_core::HistoryVisit], Int) {
+  let (visits, _, skipped) = decode_history_jsonl_chunk(chunk, eof~)
+  (visits, skipped)
+}
+
+///| Builds a NEW entry-level LWW `pinnedTabs` entry (`zan_sync_core::LwwEntry`) for single-writer
+///| mobile uploads to `v1/devices/<mobile_id>/spaces.json`.
+pub fn pin_to_space(
+  id : String,
+  url : String,
+  title : String,
+  space_id : String,
+  updated_at_ms : Int64,
+  favicon_url? : String,
+  folder_id? : String,
+  order? : Int64,
+) -> zan_sync_core::LwwEntry {
+  let fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fields, "id", id)
+  zan_sync_core::jf_s(fields, "title", title)
+  zan_sync_core::jf_s(fields, "url", url)
+  zan_sync_core::jf_s(fields, "space_id", space_id)
+  if folder_id is Some(fid) && fid != "" { zan_sync_core::jf_s(fields, "folder_id", fid) }
+  if favicon_url is Some(fav) && fav != "" { zan_sync_core::jf_s(fields, "favicon_url", fav) }
+  if order is Some(ord) { zan_sync_core::jf_i(fields, "order", ord) }
+  zan_sync_core::jf_i(fields, "updated_at_ms", updated_at_ms)
+  zan_sync_core::LwwEntry::{ id, updated_at_ms, deleted_at_ms: None, raw_fields: fields }
+}
+
+///| Updates an EXISTING pinned tab in `spaces_doc` by ID while preserving all unmodified known
+///| desktop fields (`folder_id`, `order`, `favicon_url`, `space_id`, `url`, `title`) and all
+///| extra/unknown fields (e.g. `created_at`). Pass `Some(None)` to explicitly clear an optional field.
+pub fn update_pinned_tab_in_doc(
+  spaces_doc : zan_sync_core::SpacesDoc,
+  id : String,
+  updated_at_ms : Int64,
+  title? : String,
+  url? : String,
+  space_id? : String,
+  folder_id? : Option[String],
+  favicon_url? : Option[String],
+  order? : Int64,
+) -> Result[zan_sync_core::LwwEntry, String] {
+  let mut found : Option[zan_sync_core::LwwEntry] = None
+  for entry in spaces_doc.pinned_tabs {
+    if entry.id == id && entry.deleted_at_ms.is_none() {
+      found = Some(entry)
+      break
+    }
+  }
+  let existing = match found {
+    Some(e) => e
+    None => return Err("pinned tab not found: " + id)
+  }
+  let next_title = match title {
+    Some(v) => v
+    None => zan_sync_core::j_get_str(existing.raw_fields, "title").unwrap_or("")
+  }
+  let next_url = match url {
+    Some(v) => v
+    None => zan_sync_core::j_get_str(existing.raw_fields, "url").unwrap_or("")
+  }
+  let next_space = match space_id {
+    Some(v) => v
+    None => zan_sync_core::j_get_str(existing.raw_fields, "space_id").unwrap_or("")
+  }
+  let next_folder = match folder_id {
+    Some(opt) => opt
+    None => zan_sync_core::j_get_str(existing.raw_fields, "folder_id")
+  }
+  let next_fav = match favicon_url {
+    Some(opt) => opt
+    None => zan_sync_core::j_get_str(existing.raw_fields, "favicon_url")
+  }
+  let next_order = match order {
+    Some(v) => Some(v)
+    None => zan_sync_core::j_get_i64(existing.raw_fields, "order")
+  }
+  let known = ["id", "title", "url", "space_id", "folder_id", "favicon_url", "order", "updated_at_ms", "deleted_at_ms"]
+  let fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fields, "id", id)
+  zan_sync_core::jf_s(fields, "title", next_title)
+  zan_sync_core::jf_s(fields, "url", next_url)
+  zan_sync_core::jf_s(fields, "space_id", next_space)
+  if next_folder is Some(fid) && fid != "" { zan_sync_core::jf_s(fields, "folder_id", fid) }
+  if next_fav is Some(fav) && fav != "" { zan_sync_core::jf_s(fields, "favicon_url", fav) }
+  if next_order is Some(ord) { zan_sync_core::jf_i(fields, "order", ord) }
+  zan_sync_core::jf_i(fields, "updated_at_ms", updated_at_ms)
+  zan_sync_core::j_append_extra(fields, zan_sync_core::j_collect_extra(existing.raw_fields, known))
+  Ok(zan_sync_core::LwwEntry::{ id, updated_at_ms, deleted_at_ms: None, raw_fields: fields })
+}
+
+///| Wraps mobile single-writer pinned tab entries into a `zan_sync_core::SpacesDoc` delta
+///| ready to merge with desktop `SpacesDoc` via `zan_sync_core::merge_spaces_docs`.
+pub fn build_mobile_spaces_delta(
+  pinned_tabs : Array[zan_sync_core::LwwEntry],
+  updated_at_ms : Int64,
+) -> zan_sync_core::SpacesDoc {
+  zan_sync_core::SpacesDoc::{
+    ..zan_sync_core::empty_spaces_doc(),
+    updated_at_ms,
+    pinned_tabs,
+  }
+}
+
+///| Builds a single-writer `v1/devices/<mobile_id>/tabs.json` (`zan_sync_core::TabsDoc`) from
+///| mobile tabs, strictly excluding incognito and archived tabs.
+pub fn build_mobile_device_tabs(
+  tabs : Array[MobileTab],
+  platform : Platform,
+  updated_at_ms : Int64,
+) -> zan_sync_core::TabsDoc {
+  let out : Array[zan_sync_core::TabRecord] = []
+  for t in tabs {
+    if t.incognito || t.archived_at_ms.is_some() { continue }
+    out.push(zan_sync_core::TabRecord::{
+      title: t.title,
+      url: t.url,
+      space_id: t.space_id,
+      favicon_url: None,
+      updated_at_ms: t.last_active_ms,
+      pinned: Some(false),
+      last_active_ms: Some(t.last_active_ms),
+      extra: [],
+    })
+  }
+  zan_sync_core::TabsDoc::{
+    platform: platform.to_wire(),
+    updated_at_ms,
+    tabs: out,
+    extra: [],
+  }
+}
+
+fn json_has_credential_key(jval : json::JsonValue) -> Bool {
+  match jval {
+    json::JsonValue::JObj(fields) => {
+      for f in fields {
+        let k = zan_sync_core::ascii_lower(f.key)
+        if k == "password" ||
+        k == "passwords" ||
+        k == "passkey" ||
+        k == "passkeys" ||
+        k == "webauthn" ||
+        k == "credential" ||
+        k == "credentials" {
+          return true
+        }
+        if json_has_credential_key(f.value) { return true }
+      }
+      false
+    }
+    json::JsonValue::JArr(items) => {
+      for item in items { if json_has_credential_key(item) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+///| Fail-closed outbound upload guard: rejects malformed/truncated JSON and any payload containing
+///| OAuth secrets, passwords, passkeys, or WebAuthn credential keys.
+pub fn validate_outbound_sync_payload(raw_json : String) -> Result[Unit, String] {
+  let parsed = match json::parse(raw_json) {
+    Ok(v) => v
+    Err(e) => return Err("outbound payload rejected (invalid JSON): " + e)
+  }
+  if zan_sync_core::json_contains_secret_keys(parsed) || json_has_credential_key(parsed) {
+    return Err("outbound payload rejected (forbidden secret or credential field)")
+  }
+  Ok(())
+}
+
+///| Fail-closed boolean predicate for the zero-passwords / zero-passkeys / zero-token-leakage boundary.
+///| Returns `true` (blocked) on malformed JSON as well as forbidden keys.
+pub fn payload_contains_forbidden_secrets(raw_json : String) -> Bool {
+  validate_outbound_sync_payload(raw_json).is_err()
+}
+
+pub fn validate_mobile_device_id(id : String) -> Result[String, String] { zan_sync_core::validate_profile_id(id) }
+pub fn lww_effective_ts(e : zan_sync_core::LwwEntry) -> Int64 { let d = e.deleted_at_ms.unwrap_or(0L); if d > e.updated_at_ms { d } else { e.updated_at_ms } }
+
+///| Canonical field-order-independent LWW signature for exact pending-pin settlement.
+pub fn lww_entry_signature(e : zan_sync_core::LwwEntry) -> String {
+  let by_key : Map[String, json::JsonValue] = Map::new()
+  for f in e.raw_fields { by_key.set(f.key, f.value) }
+  let keys : Array[String] = []
+  for k in by_key.keys() { keys.push(k) }
+  zan_sync_core::sort_strings(keys)
+  let sorted : Array[json::JsonField] = []
+  for k in keys { if by_key.get(k) is Some(v) { sorted.push(json::field(k, v)) } }
+  let del = match e.deleted_at_ms { Some(v) => v.to_string(); None => "none" }
+  e.id + "|" + e.updated_at_ms.to_string() + "|" + del + "|" + json::stringify(json::JsonValue::JObj(sorted))
+}
+
+///| Enforces mobile LWW invariants stricter than `zan_sync_core::parse_lww_entry_value`:
+///| non-blank trimmed `id` and explicit integer `updated_at_ms` across all 6 `SpacesDoc` collections.
+pub fn validate_spaces_doc_lww_invariants(doc : zan_sync_core::SpacesDoc) -> Result[Unit, String] {
+  for list in [doc.spaces, doc.favorites, doc.folders, doc.pinned_tabs, doc.archived_tabs, doc.boosts] {
+    for e in list {
+      if zan_sync_core::trim_ws(e.id) == "" { return Err("LWW entry has blank id") }
+      match zan_sync_core::j_get_unique(e.raw_fields, "updated_at_ms", "LWW entry")? {
+        Some(json::JsonValue::JInt(_)) => ()
+        _ => return Err("LWW entry missing explicit integer 'updated_at_ms'")
+      }
+    }
+  }
+  Ok(())
+}
+
+///| Validates pending `LwwEntry` list: requires exact `(id, updated_at_ms, deleted_at_ms)` presence & equality
+///| in `raw_fields`, plus `zan_sync_core::parse_spaces_doc` schema validation before restore or upload.
+pub fn validate_pending_pin_entries(pins : Array[zan_sync_core::LwwEntry]) -> Result[Unit, String] {
+  for p in pins {
+    if zan_sync_core::trim_ws(p.id) == "" { return Err("pending pin has empty id") }
+    match zan_sync_core::j_get_unique(p.raw_fields, "id", "pending pin")? {
+      Some(json::JsonValue::JStr(s)) if s == p.id => ()
+      _ => return Err("pending pin raw_fields missing or mismatched 'id'")
+    }
+    match zan_sync_core::j_get_unique(p.raw_fields, "updated_at_ms", "pending pin")? {
+      Some(json::JsonValue::JInt(n)) if n == p.updated_at_ms => ()
+      _ => return Err("pending pin raw_fields missing or mismatched 'updated_at_ms'")
+    }
+    match (p.deleted_at_ms, zan_sync_core::j_get_unique(p.raw_fields, "deleted_at_ms", "pending pin")?) {
+      (Some(d), Some(json::JsonValue::JInt(n))) if d == n => ()
+      (None, None) | (None, Some(json::JsonValue::JNull)) => ()
+      _ => return Err("pending pin raw_fields missing or mismatched 'deleted_at_ms'")
+    }
+  }
+  let _ = zan_sync_core::parse_spaces_doc(zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(pins, 0L)))?
+  Ok(())
+}
+
+fn remote_entry_settles_pending(remote : zan_sync_core::LwwEntry, pend : zan_sync_core::LwwEntry) -> Bool {
+  if remote.id != pend.id { return false }
+  let (r_ts, p_ts) = (lww_effective_ts(remote), lww_effective_ts(pend))
+  if r_ts > p_ts { true } else if r_ts < p_ts { false } else if remote.deleted_at_ms.is_some() && pend.deleted_at_ms.is_none() { true } else { lww_entry_signature(remote) == lww_entry_signature(pend) }
+}
+
+pub struct MobileSyncStore {
+  pub mut device_id : String
+  pub mut ui_state : SyncUiState
+  pub mut view : DesktopSyncView
+  priv mut remote_spaces : Map[String, zan_sync_core::SpacesDoc]
+  priv mut local_pending_pins : Array[zan_sync_core::LwwEntry]
+  priv mut other_devices : Array[zan_sync_core::OtherDeviceTabs]
+  priv mut visit_buckets : Map[String, Array[zan_sync_core::HistoryVisit]]
+  priv mut delete_buckets : Map[String, Array[zan_sync_core::HistoryDelete]]
+  priv mut next_pin_seq : Int
+  priv mut last_synced_ms : Int64
+  priv mut last_sync_seq : Int
+}
+
+pub fn MobileSyncStore::signed_out(device_id~ : String = "") -> MobileSyncStore {
+  MobileSyncStore::{ device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(), remote_spaces: Map::new(), local_pending_pins: [], other_devices: [], visit_buckets: Map::new(), delete_buckets: Map::new(), next_pin_seq: 1, last_synced_ms: 0L, last_sync_seq: 0 }
+}
+
+pub fn MobileSyncStore::pending_pin_count(self : MobileSyncStore) -> Int { self.local_pending_pins.length() }
+pub fn MobileSyncStore::pending_pins(self : MobileSyncStore) -> Array[zan_sync_core::LwwEntry] {
+  let out : Array[zan_sync_core::LwwEntry] = []
+  for p in self.local_pending_pins { out.push(p) }
+  out
+}
+
+fn MobileSyncStore::self_combined_spaces_doc(self : MobileSyncStore, now_ms : Int64) -> Option[zan_sync_core::SpacesDoc] {
+  if validate_mobile_device_id(self.device_id).is_err() { return None }
+  let base_opt = self.remote_spaces.get(self.device_id)
+  if self.local_pending_pins.is_empty() { return base_opt }
+  let mut max_ts = now_ms
+  for p in self.local_pending_pins { if lww_effective_ts(p) > max_ts { max_ts = lww_effective_ts(p) } }
+  let delta = build_mobile_spaces_delta(self.local_pending_pins, max_ts)
+  match base_opt {
+    Some(base) => Some(zan_sync_core::merge_spaces_docs([(self.device_id, base), (self.device_id, delta)]))
+    None => Some(delta)
+  }
+}
+
+///| Merges all remote per-device `SpacesDoc` maps plus local pending pins under real `device_id` keys.
+pub fn MobileSyncStore::merged_spaces_doc(self : MobileSyncStore) -> zan_sync_core::SpacesDoc {
+  let keys : Array[String] = []
+  for k in self.remote_spaces.keys() { keys.push(k) }
+  zan_sync_core::sort_strings(keys)
+  let sources : Array[(String, zan_sync_core::SpacesDoc)] = []
+  for k in keys {
+    if k != self.device_id && self.remote_spaces.get(k) is Some(doc) { sources.push((k, doc)) }
+  }
+  if self.self_combined_spaces_doc(0L) is Some(self_doc) { sources.push((self.device_id, self_doc)) }
+  if sources.is_empty() { zan_sync_core::empty_spaces_doc() } else { zan_sync_core::merge_spaces_docs(sources) }
+}
+
+fn MobileSyncStore::has_pin_id(self : MobileSyncStore, id : String) -> Bool {
+  for p in self.local_pending_pins { if p.id == id { return true } }
+  for p in self.merged_spaces_doc().pinned_tabs { if p.id == id { return true } }
+  false
+}
+
+fn MobileSyncStore::advance_seq_past_pins(self : MobileSyncStore, pins : Array[zan_sync_core::LwwEntry]) -> Unit {
+  let mut max_seq = self.next_pin_seq - 1
+  for p in pins {
+    let mut dash = -1
+    for i in 0..<p.id.length() { if p.id.code_unit_at(i).to_int() == 0x2D { dash = i } }
+    if dash >= 0 && dash + 1 < p.id.length() {
+      if p.id.slice(dash + 1, p.id.length()).to_int() is Some(n) && n > max_seq { max_seq = n }
+    }
+  }
+  if max_seq + 1 > self.next_pin_seq { self.next_pin_seq = max_seq + 1 }
+}
+
+fn MobileSyncStore::reproject(self : MobileSyncStore) -> Unit {
+  let merged = self.merged_spaces_doc()
+  self.advance_seq_past_pins(merged.pinned_tabs)
+  let vkeys : Array[String] = []
+  for k in self.visit_buckets.keys() { vkeys.push(k) }
+  zan_sync_core::sort_strings(vkeys)
+  let seen_v : Map[String, Bool] = Map::new()
+  let all_visits : Array[zan_sync_core::HistoryVisit] = []
+  for k in vkeys {
+    if self.visit_buckets.get(k) is Some(list) {
+      for v in list {
+        let key = if v.visit_id != "" { "id:" + v.visit_id } else { "u:" + v.url + "@" + v.visited_at_ms.to_string() }
+        if seen_v.get(key) is None { seen_v.set(key, true); all_visits.push(v) }
+      }
+    }
+  }
+  let dkeys : Array[String] = []
+  for k in self.delete_buckets.keys() { dkeys.push(k) }
+  zan_sync_core::sort_strings(dkeys)
+  let seen_d : Map[String, Bool] = Map::new()
+  let all_deletes : Array[zan_sync_core::HistoryDelete] = []
+  for k in dkeys {
+    if self.delete_buckets.get(k) is Some(list) {
+      for d in list {
+        let key = d.url + "@" + d.deleted_at_ms.to_string()
+        if seen_d.get(key) is None { seen_d.set(key, true); all_deletes.push(d) }
+      }
+    }
+  }
+  self.view = project_desktop_sync_view(merged, self.other_devices, history_visits=all_visits, history_deletes=all_deletes)
+}
+
+fn merge_history_visits_dedup(existing : Array[zan_sync_core::HistoryVisit], incoming : Array[zan_sync_core::HistoryVisit]) -> Array[zan_sync_core::HistoryVisit] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[zan_sync_core::HistoryVisit] = []
+  for list in [existing, incoming] {
+    for v in list {
+      let key = if v.visit_id != "" { "id:" + v.visit_id } else { "u:" + v.url + "@" + v.visited_at_ms.to_string() }
+      if seen.get(key) is None { seen.set(key, true); out.push(v) }
+    }
+  }
+  out
+}
+
+fn merge_history_deletes_dedup(existing : Array[zan_sync_core::HistoryDelete], incoming : Array[zan_sync_core::HistoryDelete]) -> Array[zan_sync_core::HistoryDelete] {
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[zan_sync_core::HistoryDelete] = []
+  for list in [existing, incoming] {
+    for d in list {
+      let key = d.url + "@" + d.deleted_at_ms.to_string()
+      if seen.get(key) is None { seen.set(key, true); out.push(d) }
+    }
+  }
+  out
+}
+
+fn prune_missing_buckets[T](buckets : Map[String, T], active_paths : Array[String]) -> Unit {
+  let active : Map[String, Bool] = Map::new()
+  for p in active_paths { active.set(p, true) }
+  let stale : Array[String] = []
+  for k in buckets.keys() { if active.get(k) is None { stale.push(k) } }
+  for k in stale { let _ = buckets.remove(k) }
+}
+
+pub fn MobileSyncStore::load_remote_snapshot(
+  self : MobileSyncStore,
+  ui_state : SyncUiState,
+  remote_spaces : Array[(String, zan_sync_core::SpacesDoc)],
+  other_devices : Array[zan_sync_core::OtherDeviceTabs],
+  history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
+  history_deletes~ : Array[zan_sync_core::HistoryDelete] = [],
+  history_visit_buckets~ : Array[(String, Bool, Array[zan_sync_core::HistoryVisit])] = [],
+  history_delete_buckets~ : Array[(String, Bool, Array[zan_sync_core::HistoryDelete])] = [],
+  active_history_paths~ : Option[Array[String]] = None,
+  uploaded_pin_sigs~ : Array[(String, String)] = [],
+  synced_at_ms~ : Int64 = 0L,
+  sync_seq~ : Int = 0,
+) -> Bool {
+  if self.last_sync_seq > 0 {
+    if sync_seq <= 0 || sync_seq <= self.last_sync_seq { return false }
+  } else if sync_seq == 0 && synced_at_ms > 0L && synced_at_ms < self.last_synced_ms {
+    return false
+  }
+  if sync_seq > self.last_sync_seq { self.last_sync_seq = sync_seq }
+  if synced_at_ms > self.last_synced_ms { self.last_synced_ms = synced_at_ms }
+  self.ui_state = ui_state
+  if !uploaded_pin_sigs.is_empty() {
+    let kept : Array[zan_sync_core::LwwEntry] = []
+    for pend in self.local_pending_pins {
+      let sig = lww_entry_signature(pend)
+      let mut acked = false
+      for u in uploaded_pin_sigs { if u.0 == pend.id && u.1 == sig { acked = true; break } }
+      if !acked { kept.push(pend) }
+    }
+    self.local_pending_pins = kept
+  }
+  let next_map : Map[String, zan_sync_core::SpacesDoc] = Map::new()
+  for pair in remote_spaces { if validate_mobile_device_id(pair.0).is_ok() { next_map.set(pair.0, pair.1) } }
+  self.remote_spaces = next_map
+  if validate_mobile_device_id(self.device_id).is_ok() && next_map.get(self.device_id) is Some(self_remote) {
+    let kept : Array[zan_sync_core::LwwEntry] = []
+    for pend in self.local_pending_pins {
+      let mut settled = false
+      for r in self_remote.pinned_tabs { if remote_entry_settles_pending(r, pend) { settled = true; break } }
+      if !settled { kept.push(pend) }
+    }
+    self.local_pending_pins = kept
+  }
+  self.other_devices = other_devices
+  if active_history_paths is Some(active) {
+    prune_missing_buckets(self.visit_buckets, active)
+    prune_missing_buckets(self.delete_buckets, active)
+  }
+  if !history_visit_buckets.is_empty() || !history_delete_buckets.is_empty() || active_history_paths.is_some() {
+    for b in history_visit_buckets {
+      let prev = if b.1 { [] } else { self.visit_buckets.get(b.0).unwrap_or([]) }
+      self.visit_buckets.set(b.0, merge_history_visits_dedup(prev, b.2))
+    }
+    for b in history_delete_buckets {
+      let prev = if b.1 { [] } else { self.delete_buckets.get(b.0).unwrap_or([]) }
+      self.delete_buckets.set(b.0, merge_history_deletes_dedup(prev, b.2))
+    }
+  } else {
+    if !history_visits.is_empty() {
+      let prev = self.visit_buckets.get("__flat__").unwrap_or([])
+      self.visit_buckets.set("__flat__", merge_history_visits_dedup(prev, history_visits))
+    }
+    if !history_deletes.is_empty() {
+      let prev = self.delete_buckets.get("__flat__").unwrap_or([])
+      self.delete_buckets.set("__flat__", merge_history_deletes_dedup(prev, history_deletes))
+    }
+  }
+  self.reproject()
+  true
+}
+
+///| Marks previously uploaded local pending pins as acknowledged ONLY when exact `(id, signature)` matches.
+pub fn MobileSyncStore::mark_local_pins_uploaded(self : MobileSyncStore, uploaded : Array[(String, String)]) -> Unit {
+  let kept : Array[zan_sync_core::LwwEntry] = []
+  for pend in self.local_pending_pins {
+    let sig = lww_entry_signature(pend)
+    let mut acked = false
+    for u in uploaded { if u.0 == pend.id && u.1 == sig { acked = true; break } }
+    if !acked { kept.push(pend) }
+  }
+  self.local_pending_pins = kept
+  self.reproject()
+}
+
+fn MobileSyncStore::upsert_pending_pin(self : MobileSyncStore, entry : zan_sync_core::LwwEntry) -> Unit {
+  let next : Array[zan_sync_core::LwwEntry] = []
+  let mut replaced = false
+  for p in self.local_pending_pins {
+    if p.id == entry.id { next.push(entry); replaced = true } else { next.push(p) }
+  }
+  if !replaced { next.push(entry) }
+  self.local_pending_pins = next
+  self.reproject()
+}
+
+///| Records a local pin to `space_id` into `local_pending_pins` and re-projects using real `device_id`.
+pub fn MobileSyncStore::pin_url_to_space(self : MobileSyncStore, url : String, title : String, space_id : String, now_ms : Int64) -> Result[String, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  if url == "" || space_id == "" { return Err("missing url or space") }
+  let merged_now = self.merged_spaces_doc()
+  let mut existing_id : Option[String] = None
+  for sp in self.view.spaces {
+    if sp.id == space_id {
+      for p in sp.pinned_tabs { if p.url == url { existing_id = Some(p.id); break } }
+    }
+  }
+  let entry = match existing_id {
+    Some(pid) => update_pinned_tab_in_doc(merged_now, pid, now_ms, title=title, url=url, space_id=space_id)?
+    None => {
+      let mut pid = "pin-" + self.device_id + "-\{now_ms}-\{self.next_pin_seq}"
+      self.next_pin_seq += 1
+      while self.has_pin_id(pid) { pid = "pin-" + self.device_id + "-\{now_ms}-\{self.next_pin_seq}"; self.next_pin_seq += 1 }
+      pin_to_space(pid, url, title, space_id, now_ms)
+    }
+  }
+  self.upsert_pending_pin(entry)
+  Ok(entry.id)
+}
+
+///| Records a local unpin tombstone (`deleted_at_ms: Some(now_ms)`) into `local_pending_pins`.
+pub fn MobileSyncStore::unpin_from_space(self : MobileSyncStore, pin_id : String, now_ms : Int64) -> Result[String, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  if zan_sync_core::trim_ws(pin_id) == "" { return Err("missing pin_id") }
+  if now_ms <= 0L { return Err("unpin timestamp must be a positive integer") }
+  let fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fields, "id", pin_id)
+  zan_sync_core::jf_i(fields, "updated_at_ms", now_ms)
+  zan_sync_core::jf_i(fields, "deleted_at_ms", now_ms)
+  self.upsert_pending_pin(zan_sync_core::LwwEntry::{ id: pin_id, updated_at_ms: now_ms, deleted_at_ms: Some(now_ms), raw_fields: fields })
+  Ok(pin_id)
+}
+
+///| Serializes unuploaded `local_pending_pins` (raw `SpacesDoc` delta for Worker transport).
+pub fn MobileSyncStore::encode_pending_pins_json(self : MobileSyncStore) -> String {
+  zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(self.local_pending_pins, 0L))
+}
+
+///| Serializes unuploaded `local_pending_pins` bound to `(account_key, device_id)` for disk persistence.
+pub fn MobileSyncStore::encode_pending_pins_envelope(self : MobileSyncStore, account_key : String) -> String {
+  json::stringify(json::JsonValue::JObj([
+    json::field("account_key", json::JsonValue::JStr(account_key)),
+    json::field("device_id", json::JsonValue::JStr(self.device_id)),
+    json::field("spaces_doc", zan_sync_core::spaces_doc_to_json(build_mobile_spaces_delta(self.local_pending_pins, 0L))),
+  ]))
+}
+
+///| Restores raw pending pins JSON (validates `device_id`).
+pub fn MobileSyncStore::restore_pending_pins_json(self : MobileSyncStore, raw : String) -> Result[Int, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  if zan_sync_core::trim_ws(raw) == "" { return Ok(0) }
+  let doc = zan_sync_core::parse_spaces_doc(raw)?
+  validate_spaces_doc_lww_invariants(doc)?
+  validate_pending_pin_entries(doc.pinned_tabs)?
+  self.local_pending_pins = doc.pinned_tabs
+  self.advance_seq_past_pins(self.local_pending_pins)
+  self.reproject()
+  Ok(self.local_pending_pins.length())
+}
+
+///| Restores disk-persisted pending pins ONLY when both `account_key` and `device_id` match strictly.
+pub fn MobileSyncStore::restore_pending_pins_envelope(self : MobileSyncStore, raw : String, expected_account_key : String) -> Result[Int, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  if zan_sync_core::trim_ws(expected_account_key) == "" { return Err("missing expected account_key") }
+  let fields = zan_sync_core::parse_obj(raw, "pending pins envelope")?
+  let acc = zan_sync_core::j_get_str(fields, "account_key").unwrap_or("")
+  let dev = zan_sync_core::j_get_str(fields, "device_id").unwrap_or("")
+  if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
+  let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
+  self.restore_pending_pins_json(json::stringify(sdoc_val))
+}
+
+///| Merges disk-persisted pending pins with any in-memory pending pins added during async load.
+///| When the same `id` exists in both, the newer in-memory entry wins (never clobbers new pins).
+pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw : String, expected_account_key : String) -> Result[Int, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  if zan_sync_core::trim_ws(expected_account_key) == "" { return Err("missing expected account_key") }
+  let fields = zan_sync_core::parse_obj(raw, "pending pins envelope")?
+  let acc = zan_sync_core::j_get_str(fields, "account_key").unwrap_or("")
+  let dev = zan_sync_core::j_get_str(fields, "device_id").unwrap_or("")
+  if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
+  let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
+  let sdoc_raw = json::stringify(sdoc_val)
+  let doc = zan_sync_core::parse_spaces_doc(sdoc_raw)?
+  validate_spaces_doc_lww_invariants(doc)?
+  validate_pending_pin_entries(doc.pinned_tabs)?
+  let mem_doc = zan_sync_core::SpacesDoc::{ ..zan_sync_core::empty_spaces_doc(), pinned_tabs: self.local_pending_pins }
+  let merged = zan_sync_core::merge_spaces_docs([(self.device_id, doc), (self.device_id, mem_doc)])
+  self.local_pending_pins = merged.pinned_tabs
+  self.advance_seq_past_pins(self.local_pending_pins)
+  self.reproject()
+  Ok(self.local_pending_pins.length())
+}
+
+///| Last applied `sync_seq` watermark for out-of-order rejection.
+pub fn MobileSyncStore::last_sync_seq(self : MobileSyncStore) -> Int { self.last_sync_seq }
+
+///| Resets remote projections & sync watermark for same-account reauth while preserving `local_pending_pins`.
+pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {
+  self.remote_spaces = Map::new(); self.other_devices = []
+  self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
+  self.last_synced_ms = 0L; self.last_sync_seq = 0
+  self.reproject()
+}
+
+///| Signs out and clears all local synced projections, pending pins, and sync watermark.
+pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
+  let (st, empty_view) = clear_sync_session(self.view)
+  self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new()
+  self.local_pending_pins = []; self.other_devices = []; self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
+  self.last_synced_ms = 0L; self.last_sync_seq = 0
+}

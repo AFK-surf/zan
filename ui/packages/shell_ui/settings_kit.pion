@@ -1,0 +1,564 @@
+///| Settings controls and motion: the pieces the Settings rows are made of, so pages never carry their own styles.
+///|
+///| - Ink: neutral; the accent marks state (a switch on, a focus ring, progress). Icons: a line glyph alone.
+///| - A row's one primary action is filled, plain actions outlined, actions among several icons with tips.
+///| - Motion (`SK_*` below): every move has a cause, one ease-out curve, exits faster than enters, retargeted from
+///|   where it is when interrupted, transforms dropped under reduced motion (opacity kept, capped at MO_REDUCED_MS).
+
+import "headless"
+import "icons"
+import "dmath"
+import "lg"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///| Settings opening: opacity over SK_FADE_MS, scale SK_OPEN_SCALE -> 1 and a SK_OPEN_LIFT rise over SK_OPEN_MS.
+pub let SK_OPEN_MS : Double = 200.0
+pub let SK_FADE_MS : Double = 120.0
+///| How far into the fade the system glass under the dialog is whole. Glass still fading lets the sharp page through
+///| it, so it is whole well before what is drawn over it (Windows' acrylic is whole from the first frame).
+pub let SK_GLASS_WHOLE_AT : Double = 0.2
+pub let SK_CLOSE_MS : Double = 120.0
+pub let SK_OPEN_SCALE : Double = 0.97
+pub let SK_OPEN_LIFT : Double = 8.0
+///| A page picked in the rail: the selection slides over SK_SLIDE_MS, the page comes in over SK_PAGE_MS from
+///| SK_PAGE_SHIFT pt on the side the selection moved to.
+pub let SK_SLIDE_MS : Double = 120.0
+pub let SK_PAGE_MS : Double = 120.0
+pub let SK_PAGE_SHIFT : Double = 8.0
+///| Heights: a control (button, segmented, field), a keycap.
+pub let SK_CTRL_H : Double = 28.0
+pub let SK_KEY_H : Double = 20.0
+
+///| Ink a notch above `ink_secondary` for row values and quiet buttons on the panel (4.5:1 on both grounds).
+pub fn sk_ink_soft(dark : Bool) -> Int64 {
+  if dark { 0xC2C2C7FFL } else { 0x56565CFFL }
+}
+
+///| A neutral fill for tracks and keycaps.
+pub fn sk_fill(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF14L } else { 0x0000000DL }
+}
+
+///| The selected rail row and the segmented thumb: a raised face of the panel.
+pub fn sk_raised(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF1FL } else { 0xFFFFFFFFL }
+}
+
+pub fn sk_raised_shadow(dark : Bool) -> (Double, Double, Int64) {
+  if dark { (0.0, 0.0, 0x00000000L) } else { (1.0, 0.5, 0x0000002EL) }
+}
+
+///| A number that eases on the one ease-out from what is drawn to `value` when it changes (retargeted, never
+///| restarted); at once when built and while `instant` holds.
+pub fn sk_follow(
+  v : view::View,
+  value : () -> Double,
+  ms~ : Double = SK_SLIDE_MS,
+  instant~ : () -> Bool = fn() -> Bool { false },
+) -> () -> Double {
+  let start = signals::untracked(value)
+  let from = ui::ref_new(start)
+  // (a signal, so a jump made at once redraws what reads it even when the way itself does not move)
+  let to = signals::signal(start)
+  let way = motion::NodeWay::new(1.0)
+  v.reacts(value, fn(now : Double) -> Unit {
+    let p = way.shown(v)
+    let was = to.untracked()
+    let drawn = if p >= 1.0 { was } else { from.v + (was - from.v) * p }
+    to.set(now)
+    if signals::untracked(instant) || ui::reduced_motion() {
+      from.v = now
+      way.put(1.0)
+      return
+    }
+    from.v = drawn
+    way.put(0.0)
+    // (a place sliding to another: `shell_ease`, soft at the start, so its first frame is no jump)
+    way.go(v, 1.0, shell_spec(ms, ease=shell_ease()))
+  }, at_start=false)
+  fn() -> Double {
+    let p = way.shown(v)
+    let t = to.get()
+    if p >= 1.0 { t } else { from.v + (t - from.v) * p }
+  }
+}
+
+///| A pressable face's one state, hover and press on one way (0 at rest, 0.5 hovered, 1 pressed): its hover as shown.
+pub fn sk_face(b : view::View, hovered : () -> Bool, pressed : () -> Bool, sink~ : Double = MO_PRESS_SINK) -> () -> Double {
+  let way = motion::NodeWay::new(0.0)
+  b.reacts(fn() { if pressed() { 2 } else if hovered() { 1 } else { 0 } }, fn(k : Int) -> Unit {
+    let from = way.target()
+    let to = k.to_double() / 2.0
+    let ms = if to > from {
+      if to >= 1.0 { MO_PRESS_MS } else { MO_HOVER_IN_MS }
+    } else if from >= 1.0 {
+      MO_RELEASE_MS
+    } else {
+      MO_HOVER_OUT_MS
+    }
+    let ease = if to >= 1.0 || from >= 1.0 { shell_ease_out() } else { shell_ease() }
+    shell_go(way, b, to, ms, ease=ease)
+  }, at_start=false)
+  let _ = b.scale(view::Live::By(fn() {
+    if ui::reduced_motion() { 1.0 } else { 1.0 - sink * dmath::clamp(way.shown(b) * 2.0 - 1.0, 0.0, 1.0) }
+  }))
+  fn() -> Double { dmath::clamp(way.shown(b) * 2.0, 0.0, 1.0) }
+}
+
+pub enum SkButton {
+  Primary
+  Secondary
+  Danger
+}
+
+///| A row's action as lg's flat push button, 28pt (24pt `small`) with 7pt corners: Primary filled in ink (the panel's
+///| one accent stays the selection's), Danger filled red, Secondary lg's raised paper `secondary`. `label` is what
+///| assistive tech and tests call it, `text_by` the words shown (the label where not given).
+pub fn sk_button(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  kind~ : SkButton = SkButton::Secondary,
+  text_by? : () -> String,
+  disabled~ : () -> Bool = fn() { false },
+  small~ : Bool = false,
+  min_w~ : Double = 0.0,
+) -> view::View {
+  let ctrl_h = if small { SK_CTRL_H - SP_4 } else { SK_CTRL_H }
+  let shown = match text_by {
+    Some(f) => f
+    None => label
+  }
+  let fill : Option[() -> Int64] = match kind {
+    SkButton::Primary => Some(fn() { if lg::is_dark_in(parent) { 0xF5F5F7FFL } else { 0x1C1C1EFFL } })
+    SkButton::Danger => Some(fn() { if lg::is_dark_in(parent) { 0xC41E1EFFL } else { 0xB91C1CFFL } })
+    SkButton::Secondary => None
+  }
+  let b = lg::liquid_button_node(
+    parent,
+    label,
+    on_press,
+    flat=true,
+    secondary=kind is SkButton::Secondary,
+    tint_by?=fill,
+    disabled=disabled,
+    height=ctrl_h,
+    pad_x=if small { SP_10 } else { SP_12 },
+    radius=SP_8 - 1.0,
+    content=fn(c : view::View) -> Unit {
+      let _ = <ui::Text
+        in={c}
+        size={if small { TX_FOOTNOTE } else { TX_BODY }}
+        weight={500}
+        lines={1}
+        color_by=>{
+          let d = lg::is_dark_in(c)
+          match kind {
+            SkButton::Primary => if d { 0x1C1C1EFFL } else { 0xFFFFFFFFL }
+            SkButton::Danger => 0xFFFFFFFFL
+            SkButton::Secondary => lg::surface_in(c).ink
+          }
+        }
+        text_by=>{shown()}
+      />
+    },
+  )
+  b.min_width(view::Live::Is(Some(if min_w > ctrl_h { min_w } else { ctrl_h }))).shrink(view::Live::Is(0.0))
+}
+
+///| A segmented control of equal options: lg's flat segmented control (no lens), 28pt tall with 8pt corners, a radio
+///| group `said` names, each option `option_w` wide; the picked option's words in ink, the others a step quieter.
+pub fn sk_segmented(
+  parent : view::View,
+  options : Array[(String, String)],
+  value : () -> String,
+  pick : (String) -> Unit,
+  said : String,
+  option_w~ : Double = 58.0,
+) -> view::View {
+  let titles : Array[String] = []
+  for opt in options {
+    titles.push(opt.1)
+  }
+  lg::liquid_segmented_node(
+    parent,
+    fn() { titles },
+    fn() {
+      let v = value()
+      let mut i = 0
+      while i < options.length() {
+        if options[i].0 == v {
+          return i
+        }
+        i += 1
+      }
+      0
+    },
+    fn(i : Int) -> Unit {
+      if i >= 0 && i < options.length() {
+        pick(options[i].0)
+      }
+    },
+    width=option_w * options.length().to_double() + SP_2 * 2.0,
+    height=SK_CTRL_H,
+    pad=SP_2,
+    radius=SP_8,
+    flat=true,
+    lens=false,
+    kind=headless::GroupKind::Radio,
+    said=said,
+    render_item=fn(seg : view::View, i : Int, chosen : () -> Bool) -> Unit {
+      let _ = <ui::Text
+        in={seg}
+        size={TX_FOOTNOTE}
+        weight={500}
+        lines={1}
+        color_by=>{
+          let s = lg::surface_in(seg)
+          if chosen() { s.ink } else { s.ink_secondary }
+        }
+        text={titles[i]}
+      />
+    },
+  )
+}
+
+///| A switch: lg's toggle at the desktop size (38 by 22, an 18pt round thumb, no lens), the accent as its on color. Off,
+///| in Light, the white thumb on its pale track carries no outline: its shadow alone lifts it (an owner's choice over a
+///| 3:1 ring, which read too heavy); on, the on color tells it apart, and Dark's off track does.
+pub fn sk_switch(parent : view::View, on : () -> Bool, turn : (Bool) -> Unit, label : () -> String) -> view::View {
+  lg::liquid_toggle_node(
+    parent,
+    on,
+    turn,
+    label,
+    width=SP_32 + SP_6,
+    height=SP_20 + SP_2,
+    thumb_width=SP_20 - SP_2,
+    lens=false,
+    track_color=fn() { if lg::is_dark_in(parent) { 0x63636688L } else { 0x78788038L } },
+    on_color=fn() { lg::surface_in(parent).accent },
+    thumb_edge_by=fn(_ : Bool) { (0.0, 0L) },
+  )
+}
+
+///| One shortcut's keys, a cap each: `Ctrl+Shift+N` gives Ctrl, Shift, N; `⇧⌘N` gives ⇧, ⌘, N.
+pub fn shell_shortcut_caps(c : String) -> Array[String] {
+  let caps : Array[String] = []
+  if c.contains("+") && c.length() > 1 {
+    for part in c.split("+") {
+      if part != "" {
+        caps.push(part)
+      }
+    }
+    if c.ends_with("+") {
+      caps.push("+")
+    }
+  } else {
+    let mods = ["⌘", "⇧", "⌥", "⌃"]
+    let mut rest = c
+    let mut more = true
+    while more && rest != "" {
+      more = false
+      for m in mods {
+        if rest.starts_with(m) {
+          caps.push(m)
+          rest = rest.slice(m.length(), rest.length())
+          more = true
+          break
+        }
+      }
+    }
+    if rest != "" {
+      caps.push(rest)
+    }
+  }
+  caps
+}
+
+///| A key chord as raised 3D physical keycaps: one cap per key. `compact`: a menu row's, 17pt raised caps 3pt apart in
+///| 10.5pt words with top-lit bevel gradient, 0.5pt rim and crisp 1pt bottom keycap lip shadow; `ink_by`: their words' ink;
+///| `disabled_by`: when true, flattens the 3D bevel/shadow and dims the fill and rim so disabled menu rows read inactive.
+pub fn sk_keys(
+  parent : view::View,
+  caps : Array[String],
+  compact~ : Bool = false,
+  ink_by~ : Option[(Bool) -> Int64] = None,
+  disabled_by~ : () -> Bool = fn() { false },
+) -> Unit {
+  let ink = match ink_by { Some(f) => f; None => sk_ink_soft }
+  let _ = parent.box(fn(cb : view::View) -> Unit {
+    let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if compact { 3.0 } else { SP_4 })).shrink(view::Live::Is(0.0))
+    for cap in caps {
+      let _ = cb.box(fn(k : view::View) -> Unit {
+        let h = if compact { 17.0 } else { SK_KEY_H + SP_2 }
+        let _ = k
+        .height(view::Live::Is(Some(h)))
+        .min_width(view::Live::Is(Some(h)))
+        .shrink(view::Live::Is(0.0))
+        .padding(view::Live::Is(if compact { (4.0, SP_0, 4.0, SP_0) } else { (SP_6, SP_0, SP_6, SP_0) }))
+        .radius(view::Live::Is(if compact { 4.5 } else { SP_6 - 1.0 }))
+        .center()
+        .ground(view::Live::By(fn() {
+          let d = lg::is_dark_in(k)
+          let off = disabled_by()
+          if compact {
+            if off {
+              if d { 0xFFFFFF0CL } else { 0x00000007L }
+            } else if d { 0x3A3A40D8L } else { 0xFAFAFCEDL }
+          } else if off {
+            lg::alpha(sk_fill(d), 0.45)
+          } else {
+            sk_fill(d)
+          }
+        }))
+        .gradient(view::Live::By(fn() {
+          if !compact || disabled_by() { return None }
+          let d = lg::is_dark_in(k)
+          Some(paint::linear_gradient(
+            from=if d { 0x4A4A52E0L } else { 0xFFFFFFFFL },
+            to=if d { 0x2F2F35E0L } else { 0xE8E8EDF0L },
+            angle=180.0,
+          ))
+        }))
+        .edge(view::Live::By(fn() {
+          if compact {
+            let d = lg::is_dark_in(k)
+            if disabled_by() {
+              (0.5, if d { 0xFFFFFF16L } else { 0x00000012L })
+            } else {
+              (0.5, if d { 0xFFFFFF36L } else { 0x00000024L })
+            }
+          } else {
+            (0.0, 0L)
+          }
+        }))
+        .shadow(view::Live::By(fn() {
+          if compact && !disabled_by() {
+            if lg::is_dark_in(k) { (0.4, 1.0, 0x00000090L) } else { (0.4, 1.0, 0x0000002CL) }
+          } else {
+            (0.0, 0.0, 0L)
+          }
+        }))
+        .shadow_outside(view::Live::Is(true))
+        <ui::Text in={k} size={if compact { 10.0 } else { TX_FOOTNOTE }} weight={500} color_by=>{ink(lg::is_dark_in(k))} text={cap} />
+      })
+    }
+  })
+}
+
+///| Avatar grounds: deep enough that a white initial reads at 4.5:1 or more on each, in both appearances.
+let SK_AVATAR_GROUNDS : Array[Int64] = [
+  0x1565C0FFL, // blue
+  0x4338CAFFL, // indigo
+  0x7E22CEFFL, // purple
+  0xBE185DFFL, // pink
+  0xB91C1CFFL, // red
+  0xB45309FFL, // amber
+  0x15803DFFL, // green
+  0x0F766EFFL, // teal
+]
+
+///| The ground a person's or a Space's avatar has when nothing gives it one: one of SK_AVATAR_GROUNDS, picked from
+pub fn sk_avatar_ground(seed : String) -> Int64 {
+  let mut h = 5381
+  let mut i = 0
+  while i < seed.length() {
+    h = ((h * 33) + seed.code_unit_at(i).to_int()) & 0x7FFFFFFF
+    i += 1
+  }
+  SK_AVATAR_GROUNDS[h % SK_AVATAR_GROUNDS.length()]
+}
+
+fn sk_lum(c : Int64) -> Double {
+  let ch = fn(v : Int64) -> Double {
+    let x = v.to_double() / 255.0
+    if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+  }
+  0.2126 * ch((c >> 24) & 0xFFL) + 0.7152 * ch((c >> 16) & 0xFFL) + 0.0722 * ch((c >> 8) & 0xFFL)
+}
+
+///| White or near-black, whichever reads better on `ground` (an opaque color).
+pub fn sk_ink_on(ground : Int64) -> Int64 {
+  let l = sk_lum(ground)
+  if (1.05 / (l + 0.05)) >= ((l + 0.05) / 0.0675) { 0xFFFFFFFFL } else { 0x1C1C1EFFL }
+}
+
+///| A round avatar `size` across: the first letter of `name_by` (or the icon `mark_by` gives, a Space's, where it has one)
+///| on `ground_by`. While `active_by` holds, an accent ring
+pub fn sk_avatar(
+  parent : view::View,
+  name_by : () -> String,
+  ground_by : () -> Int64,
+  active_by~ : () -> Bool = fn() { false },
+  size~ : Double = SP_24 + SP_4,
+  mark_by? : () -> String,
+) -> view::View {
+  parent.box(fn(av : view::View) -> Unit {
+    let _ = av
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(size / 2.0))
+    .center()
+    .ground(view::Live::By(ground_by))
+    .says(view::Live::By(fn() {
+      Some(view::said(view::Role::Image, label=name_by() + (if active_by() { ", in use" } else { "" })))
+    }))
+    // (in use: a check badge on its lower right, cut out of the card by its rim; never a ring, the focus's mark)
+    av.show(active_by, at_once=true, fn(badge : view::View) -> Unit {
+      let d = SP_12 + SP_2
+      let _ = badge
+      .over(view::Live::Is(true), edges=(None, None, Some(-SP_4), Some(-SP_4)))
+      .width(view::Live::Is(Some(d)))
+      .height(view::Live::Is(Some(d)))
+      .radius(view::Live::Is(d / 2.0))
+      .points(view::Live::Is(false))
+      .center()
+      .ground(view::Live::By(fn() { lg::surface_in(badge).accent }))
+      .edge(view::Live::By(fn() { (1.5, lg::surface_in(badge).card) }))
+      let _ = shell_icon(badge, ICON_CHECK, size=IC_XS, color_by=fn() { 0xFFFFFFFFL }, weight=icons::IconWeight::Semibold)
+    })
+    let initial = fn(at : view::View) {
+      let _ = <ui::Text
+        in={at}
+        size={TX_FOOTNOTE + 1.0}
+        weight={600}
+        color_by=>{sk_ink_on(ground_by())}
+        text_by=>{
+          let n = name_by().trim()
+          sk_initial(n)
+        }
+      />
+    }
+    match mark_by {
+      None => initial(av)
+      Some(mark) => av.pick(fn() { shell_space_icon_glyph(mark()) is None && (mark() == "" || mark().starts_with("icon:")) }, at_once=true,
+        fn(face : view::View, plain : Bool) -> Unit {
+          if plain { initial(face) } else { shell_space_icon_mark(face, mark, size=size * 0.55, color_by=fn() { sk_ink_on(ground_by()) }) }
+        })
+    }
+  })
+}
+
+///| A row's action as an icon (rename, delete, switch): lg's flat ghost icon button, a 28pt square with 8pt corners,
+///| quiet at rest, its wash and full ink under the pointer (red, `danger`); `tip` its words in `tips`.
+pub fn sk_icon_button(
+  parent : view::View,
+  label : () -> String,
+  tip : String,
+  icon : String,
+  on_press : () -> Unit,
+  tips~ : Option[SkTips] = None,
+  danger~ : Bool = false,
+) -> view::View {
+  let red : Option[() -> Int64] = if danger { Some(fn() { lg::surface_in(parent).danger }) } else { None }
+  let b = lg::liquid_icon_button_node(
+    parent,
+    label,
+    fn(c : view::View, ink : () -> Int64) -> Unit { let _ = shell_icon(c, icon, size=IC_MD, color_by=ink) },
+    on_press,
+    side=SK_CTRL_H,
+    flat=true,
+    ghost=true,
+    radius=SP_8,
+    tint_by?=red,
+    ink_by=fn() { sk_ink_soft(lg::is_dark_in(parent)) },
+    hover_ink_by=fn() {
+      let s = lg::surface_in(parent)
+      if danger { s.danger } else { s.ink }
+    },
+  )
+  // (its tip, on the button itself so the pointer and the keyboard's focus both open it)
+  match tips {
+    Some(tt) => tt.add(b, tip)
+    None => ()
+  }
+  b
+}
+
+///| The tips of Settings' icon buttons: the window's tooltip group (one tip at a time, warm from one to the next) and
+pub struct SkTips {
+  group : headless::TooltipGroup[Int]
+  armed : signals::Ref[Bool]
+  waiting : signals::Ref[Array[(view::View, String)]]
+  anchors : signals::Ref[Array[(Int, view::View, String)]]
+  next : signals::Ref[Int]
+}
+
+pub fn sk_tips_new(window : view::View) -> SkTips {
+  SkTips::{ group: headless::window_tooltip_group(window), armed: ui::ref_new(false), waiting: ui::ref_new([]), anchors: ui::ref_new([]), next: ui::ref_new(0) }
+}
+
+///| Arms the tips (once): `zone` (the pane) told the pointer or the keyboard came into it. A tip is registered only
+///| then (one registered under the pointer misses it), all those waiting at once, not each button watching for it.
+pub fn SkTips::arm_by(self : SkTips, zone : view::View) -> Unit {
+  zone.reacts(fn() { zone.pointed_in() || zone.focus_within() }, fn(on : Bool) -> Unit {
+    if on && !self.armed.v {
+      self.armed.v = true
+      for w in self.waiting.v {
+        if w.0.alive() {
+          self.trigger(w.0, w.1)
+        }
+      }
+      self.waiting.v = []
+    }
+  }, at_start=false)
+}
+
+///| `node` shows `words` as its tip: now if the tips are armed, else once they are.
+pub fn SkTips::add(self : SkTips, node : view::View, words : String) -> Unit {
+  if self.armed.v { self.trigger(node, words) } else { self.waiting.v.push((node, words)) }
+}
+
+///| `node` shows `words` as its tip.
+pub fn SkTips::trigger(self : SkTips, node : view::View, words : String) -> Unit {
+  self.next.v = self.next.v + 1
+  let key = 1000000 + self.next.v
+  let kept : Array[(Int, view::View, String)] = []
+  for a in self.anchors.v {
+    if a.1.alive() && !signals::untracked(fn() { a.1.leaving() }) {
+      kept.push(a)
+    }
+  }
+  kept.push((key, node, words))
+  self.anchors.v = kept
+  self.group.trigger(node, key)
+}
+
+///| The layer the bubble shows in (`parent` all over), to the left of its button, in the button's own row.
+pub fn SkTips::layer(self : SkTips, layer : view::View) -> Unit {
+  layer.switch_by(fn() { self.group.shown() }, fn(v : view::View, k : Option[Int]) -> Unit {
+    match k {
+      Some(key) => {
+        for a in self.anchors.v {
+          if a.0 == key {
+            let words = a.2
+            let anchor = a.1.id()
+            let _ = headless::tooltip_bubble(v, fn() { words }, fn(b : view::View) -> Unit {
+              let _ = b.beside(anchor, side=view::Side::Left, along=view::Along::Middle, offset=SP_8, padding=SP_8).points(view::Live::Is(false))
+              let _ = lg::liquid_tooltip_bubble_node(b, fn() { words })
+            })
+          }
+        }
+      }
+      None => ()
+    }
+  })
+}
+
+///| The first letter of `name`, A-Z upper-cased (other scripts as written).
+fn sk_initial(name : String) -> String {
+  if name.length() == 0 {
+    return "?"
+  }
+  let c = name.code_unit_at(0).to_int()
+  if c >= 0x61 && c <= 0x7A {
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(c - 0x61, c - 0x60)
+  } else {
+    name.slice(0, 1)
+  }
+}

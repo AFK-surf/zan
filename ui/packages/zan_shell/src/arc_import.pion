@@ -1,0 +1,2561 @@
+// "Import from Arc": one window in Settings' place (`openCommandOverlay`, scope "import": the empty tab's card, the
+// Command Bar's "Import from Arc…", Settings > General's row) walks through it: what to bring over, the Mac's keychain
+// when passwords come, each kind as it comes over, Arc's extensions, and a last word. The host (`arcImportScan`,
+// `arcImportPick`, `arcImportRun`, `arcImportExtensions`, `setDefaultBrowser`) reads Arc and writes Zan; nothing of it
+// in private windows.
+
+import "dmath"
+import "headless"
+import "icons"
+import "json"
+import "lg"
+import "paint"
+import "shell_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+pub let ARC_IDLE : Int = 0
+pub let ARC_SCANNING : Int = 1
+pub let ARC_FOUND : Int = 2
+pub let ARC_IMPORTING : Int = 3
+pub let ARC_DONE : Int = 4
+pub let ARC_MISSING : Int = 5
+///| The empty tab's card put away (its × or the window's last word).
+pub let ARC_HIDDEN : Int = 6
+
+///| The window's steps (`ArcImport.step`; 0: not open).
+pub let ARC_STEP_PICK : Int = 1
+pub let ARC_STEP_KEYCHAIN : Int = 2
+pub let ARC_STEP_IMPORT : Int = 3
+pub let ARC_STEP_EXTENSIONS : Int = 4
+pub let ARC_STEP_DONE : Int = 5
+pub let ARC_STEP_SOURCE : Int = 6
+pub let ARC_STEP_FDA : Int = 7
+
+///| One profile belonging to a detected Chromium-family browser source.
+#derive(Eq)
+pub struct ImportSourceProfile {
+  pub id : String
+  pub name : String
+}
+
+///| One detected browser source returned by `arcImportScan`.
+#derive(Eq)
+pub struct ImportSource {
+  pub id : String
+  pub name : String
+  pub family : String
+  pub has_arc_data : Bool
+  pub keychain_service : String
+  pub profiles : Array[ImportSourceProfile]
+}
+
+///| Counts as the host gives them: what Arc holds (scan) or what came over (run).
+#derive(Eq)
+pub struct ArcCounts {
+  pub spaces : Int
+  pub pinned : Int
+  pub favorites : Int
+  pub archived : Int
+  pub bookmarks : Int
+  pub settings : Int
+  pub history : Int
+  pub open_tabs : Int
+  pub passwords : Int
+  pub addresses : Int
+  pub form_history : Int
+  pub cookies : Int
+  pub local_storage_sites : Int
+  pub indexed_db_sites : Int
+  pub site_data_sites : Int
+  pub site_permissions : Int
+  ///| Arc's own: Boosts, Air Traffic Control's rules, search engines (a host that reads them says).
+  pub boosts : Int
+  pub atc : Int
+  pub engines : Int
+}
+
+#derive(Eq)
+pub struct ArcImport {
+  pub phase : Int
+  ///| What Arc holds (the look's answer), and what came over (the import's; the look's till then).
+  pub held : ArcCounts
+  pub counts : ArcCounts
+  pub error : String
+  pub step : Int
+  ///| Arc's extensions (id, name).
+  pub extensions : Array[(String, String)]
+  pub platform : String
+  pub is_default : Bool
+  pub denied : Bool
+  ///| Passwords Arc holds that could not be read (Windows' app-bound ones).
+  pub pw_skipped : Int
+  pub pw_primary_password : Bool
+  pub pw_legacy : Bool
+  pub pw_error : String
+  ///| Cookies & site data status from scan/run (keychain denied/skipped, skipped/app-bound counts, honest error codes).
+  pub cookies_denied : Bool
+  pub cookies_skipped_keychain : Bool
+  pub cookies_skipped : Int
+  pub cookies_skipped_app_bound : Int
+  pub cookies_skipped_container : Int
+  pub cookies_error : String
+  pub local_storage_available : Bool
+  pub local_storage_entries : Int
+  pub local_storage_skipped : Int
+  pub local_storage_error : String
+  pub local_storage_limit_reached : Bool
+  pub local_storage_legacy : Bool
+  pub indexed_db_available : Bool
+  pub indexed_db_skipped : Int
+  pub indexed_db_non_default_skipped : Int
+  pub indexed_db_error : String
+  pub indexed_db_limit_reached : Bool
+  pub bookmarks_error : String
+  pub history_error : String
+  pub site_permissions_error : String
+  pub spaces_error : String
+  pub addresses_existing : Int
+  pub addresses_error : String
+  pub form_history_skipped : Int
+  pub form_history_error : String
+  pub search_engines_error : String
+  pub fda_required : Bool
+  pub access_status : String
+  ///| What System Settings calls the source's folder ("" where no switch there would help).
+  pub access_folder : String
+  ///| Arc's data comes from a file the person picked, which the host keeps until a source is asked for by name.
+  pub picked_file : Bool
+  pub access_settings_opened : Bool
+  pub access_settings_open_failed : Bool
+  pub access_recheck_pending : Bool
+  pub access_rechecked_blocked : Bool
+  pub ext_data_available : Bool
+  pub ext_data_error : String
+  pub ext_data_idb_error : String
+  pub ext_replied : Bool
+  pub ext_pending_count : Int
+  pub ext_queued : Int
+  pub ext_data_imported : Int
+  pub ext_data_skipped_installed : Int
+  pub ext_data_skipped_existing : Int
+  pub ext_data_skipped : Int
+  pub ext_data_failed : Int
+  pub ext_data_limit_reached : Bool
+  pub open_tabs_available : Bool
+  pub open_tabs_error : String
+  pub open_tabs_truncated : Int
+  ///| Set as the default browser: 0 not asked, 1 asking, 2 done, 3 Windows' settings opened for it, 4 not yet (a Mac's
+  ///| question said no to: it can be asked again).
+  pub made_default : Int
+  ///| Active source browser and profile (defaults to Arc for backwards compatibility with older hosts).
+  pub source_id : String
+  pub source_name : String
+  pub source_family : String
+  pub profile_id : String
+  pub profile_name : String
+  pub has_arc_data : Bool
+  pub keychain_service : String
+  ///| Detected sources on this machine and the user's current selection on `ARC_STEP_SOURCE`.
+  pub sources : Array[ImportSource]
+  pub picked_source_id : String
+  pub picked_profile_id : String
+  ///| Every source ticked on `ARC_STEP_SOURCE` (`picked_source_id` is the first of them), and those still to come
+  ///| after the one in hand: each gets its own steps, in turn.
+  pub picked_sources : Array[String]
+  pub queue : Array[String]
+  ///| The sources set out on (in turn), and of them those brought over and those passed by.
+  pub plan : Array[String]
+  pub brought : Array[String]
+  pub passed : Array[String]
+  ///| True while `arcImportExtensions` is in flight and must reply before advancing `queue`.
+  pub ext_advancing : Bool
+  ///| Monotonic request token of the active in-flight host request owned by this session (0 when none).
+  pub active_req_tok : Int
+  ///| Active Profile that initiated the in-flight `arcImportRun` ("" when none).
+  pub run_owner_profile : String
+  ///| The `(source, profile)` of the currently in-flight `arcImportScan` ("" when unfiltered or idle).
+  pub scan_req_source : String
+  pub scan_req_profile : String
+  ///| Queued scan to dispatch once the in-flight host request replies (avoids host `busy`).
+  pub pending_scan_queued : Bool
+  pub pending_scan_source : String
+  pub pending_scan_profile : String
+  pub pending_scan_quiet : Bool
+}
+
+let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, open_tabs: 0, passwords: 0, addresses: 0, form_history: 0, cookies: 0, local_storage_sites: 0, indexed_db_sites: 0, site_data_sites: 0, site_permissions: 0, boosts: 0, atc: 0, engines: 0 }
+
+pub fn arc_import_idle() -> ArcImport {
+  ArcImport::{
+    phase: ARC_IDLE, held: arc_none, counts: arc_none, error: "", step: 0, extensions: [], platform: "",
+    is_default: false, denied: false, pw_skipped: 0, pw_primary_password: false, pw_legacy: false, pw_error: "", cookies_denied: false, cookies_skipped_keychain: false,
+    cookies_skipped: 0, cookies_skipped_app_bound: 0, cookies_skipped_container: 0, cookies_error: "", local_storage_available: false,
+    local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "", local_storage_limit_reached: false,
+    local_storage_legacy: false, indexed_db_available: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0, indexed_db_error: "",
+    indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", form_history_skipped: 0, form_history_error: "", search_engines_error: "", fda_required: false,
+    access_status: "", access_folder: "", picked_file: false, access_settings_opened: false, access_settings_open_failed: false, access_recheck_pending: false, access_rechecked_blocked: false,
+    ext_data_available: false, ext_data_error: "", ext_data_idb_error: "", ext_replied: false, ext_pending_count: 0,
+    ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0, ext_data_skipped_existing: 0,
+    ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
+    open_tabs_available: false, open_tabs_error: "", open_tabs_truncated: 0, made_default: 0,
+    source_id: "arc", source_name: "Arc", source_family: "chromium", profile_id: "", profile_name: "", has_arc_data: true,
+    keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "", picked_sources: [], queue: [], plan: [], brought: [], passed: [],
+    ext_advancing: false, active_req_tok: 0, run_owner_profile: "", scan_req_source: "", scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+  }
+}
+
+let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox safari; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords addresses autofill form history search engines cookies site data localstorage indexeddb site permissions extensions archive preferences"
+
+pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
+  !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)
+}
+
+///| The kinds as the window shows them: key, name, icon.
+let arc_kinds : Array[(String, String, String)] = [
+  ("spaces", "Spaces & Tabs", shell_ui::ICON_LAYERS), ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
+  ("history", "History", shell_ui::ICON_CLOCK), ("openTabs", "Open Tabs", shell_ui::ICON_TAB), ("passwords", "Passwords", shell_ui::ICON_LOCK),
+  ("addresses", "Addresses", shell_ui::ICON_ADDRESS),
+  ("formHistory", "Form History", shell_ui::ICON_FILE_TEXT),
+  ("cookies", "Site Data", shell_ui::ICON_GLOBE), ("sitePermissions", "Site Permissions", shell_ui::ICON_SHIELD),
+  ("favorites", "Favorites", shell_ui::ICON_STAR),
+  ("archive", "Archive & Settings", shell_ui::ICON_ARCHIVE), ("extras", "Boosts & Rules", shell_ui::ICON_ZAP),
+]
+
+///| Each kind's word in an import, a signal of its own (the pill it is read by woken alone): "" waiting, "running",
+///| "done", "error", "skipped", "denied" (the keychain said no).
+pub fn arc_words_new() -> Map[String, signals::Signal[String]] {
+  let m : Map[String, signals::Signal[String]] = Map::new()
+  for k in arc_kinds { m.set(k.0, signals::signal("")) }
+  m
+}
+
+fn arc_word(store : SidebarStore, key : String) -> String {
+  match store.arc_words.get(key) { Some(w) => w.get(); None => "" }
+}
+
+fn arc_say(store : SidebarStore, key : String, word : String) -> Unit {
+  match store.arc_words.get(key) { Some(w) => if w.untracked() != word { w.set(word) }; None => () }
+}
+
+///| The kinds a look found worth a pill: Arc shows all six (+ extras when non-zero); Firefox-family shows Bookmarks,
+///| History, Passwords (when present or errored), and Site Data (when cookies/localStorage or a site-data error is
+///| present), with Zen adding Spaces & Tabs and Favorites when present; non-Arc Chromium shows Chromium-common kinds.
+fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
+  if a.source_family == "safari" {
+    let out : Array[(String, String, String)] = [
+      ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
+      ("history", "History", shell_ui::ICON_CLOCK),
+    ]
+    if a.held.cookies > 0 || a.local_storage_available || a.cookies_error != "" || a.local_storage_error != "" {
+      out.push(("cookies", "Site Data", shell_ui::ICON_GLOBE))
+    }
+    return out
+  }
+  if a.source_family == "firefox" {
+    let out : Array[(String, String, String)] = []
+    if a.source_id == "zen" && (a.held.spaces > 0 || a.held.pinned > 0 || a.spaces_error != "") {
+      out.push(("spaces", "Spaces & Tabs", shell_ui::ICON_LAYERS))
+    }
+    out.push(("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK))
+    out.push(("history", "History", shell_ui::ICON_CLOCK))
+    out.push(("openTabs", "Open Tabs", shell_ui::ICON_TAB))
+    if a.held.passwords > 0 || a.pw_error != "" {
+      out.push(("passwords", "Passwords", shell_ui::ICON_LOCK))
+    }
+    if a.held.form_history > 0 || a.form_history_error != "" {
+      out.push(("formHistory", "Form History", shell_ui::ICON_FILE_TEXT))
+    }
+    if a.held.cookies > 0 || a.local_storage_available || a.cookies_error != "" || a.local_storage_error != "" {
+      out.push(("cookies", "Site Data", shell_ui::ICON_GLOBE))
+    }
+    if a.source_id == "zen" && a.held.favorites > 0 {
+      out.push(("favorites", "Favorites", shell_ui::ICON_STAR))
+    }
+    return out
+  }
+  if !a.has_arc_data {
+    let out : Array[(String, String, String)] = [
+      ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
+      ("history", "History", shell_ui::ICON_CLOCK),
+      ("openTabs", "Open Tabs", shell_ui::ICON_TAB),
+      ("passwords", "Passwords", shell_ui::ICON_LOCK),
+    ]
+    if a.held.addresses > 0 || a.addresses_error != "" {
+      out.push(("addresses", "Addresses", shell_ui::ICON_ADDRESS))
+    }
+    if a.held.form_history > 0 || a.form_history_error != "" {
+      out.push(("formHistory", "Form History", shell_ui::ICON_FILE_TEXT))
+    }
+    out.push(("cookies", "Site Data", shell_ui::ICON_GLOBE))
+    if a.held.site_permissions > 0 || a.site_permissions_error != "" {
+      out.push(("sitePermissions", "Site Permissions", shell_ui::ICON_SHIELD))
+    }
+    out.push(("archive", "Settings", shell_ui::ICON_SETTINGS))
+    if a.held.engines > 0 || a.search_engines_error != "" {
+      out.push(("extras", "Search Engines", shell_ui::ICON_SEARCH))
+    }
+    return out
+  }
+  let out : Array[(String, String, String)] = []
+  for k in arc_kinds {
+    if k.0 == "addresses" && a.held.addresses == 0 && a.addresses_error == "" { continue }
+    if k.0 == "formHistory" && a.held.form_history == 0 && a.form_history_error == "" { continue }
+    if k.0 == "openTabs" { continue }
+    if k.0 == "sitePermissions" && a.held.site_permissions <= 0 && a.site_permissions_error == "" { continue }
+    if k.0 == "extras" && arc_kind_count(a.held, k.0) == 0 && a.search_engines_error == "" { continue }
+    out.push(k)
+  }
+  out
+}
+
+fn arc_kind_allowed(has_arc_data : Bool, family : String, source_id : String, key : String) -> Bool {
+  if has_arc_data { return key != "openTabs" }
+  if family == "safari" { return key == "bookmarks" || key == "history" || key == "cookies" }
+  if family == "firefox" {
+    if source_id == "zen" && (key == "spaces" || key == "favorites") { return true }
+    return key == "bookmarks" || key == "history" || key == "openTabs" || key == "passwords" || key == "formHistory" || key == "cookies"
+  }
+  key == "bookmarks" || key == "history" || key == "openTabs" || key == "passwords" || key == "addresses" ||
+    key == "formHistory" || key == "cookies" || key == "sitePermissions" || key == "archive" || key == "extras"
+}
+
+fn arc_has_multiple_choices(sources : Array[ImportSource]) -> Bool {
+  sources.length() > 1 || (sources.length() == 1 && sources[0].profiles.length() > 1)
+}
+
+fn arc_find_source(sources : Array[ImportSource], id : String) -> Option[ImportSource] {
+  for s in sources { if s.id == id { return Some(s) } }
+  None
+}
+
+fn arc_num(n : Int) -> String {
+  if n < 1000 { return n.to_string() }
+  let r = (n % 1000).to_string()
+  arc_num(n / 1000) + "," + "000".slice(0, 3 - r.length()) + r
+}
+
+fn arc_plural(n : Int, one : String) -> String {
+  arc_num(n) + " " + one + (if n == 1 { "" } else if one.ends_with("s") { "es" } else { "s" })
+}
+
+fn arc_site_count(c : ArcCounts) -> Int {
+  if c.site_data_sites > 0 { c.site_data_sites } else { c.local_storage_sites + c.indexed_db_sites }
+}
+
+fn arc_kind_count(c : ArcCounts, key : String) -> Int {
+  if key == "spaces" { c.spaces + c.pinned } else if key == "bookmarks" { c.bookmarks } else if key == "history" { c.history }
+  else if key == "openTabs" { c.open_tabs }
+  else if key == "passwords" { c.passwords } else if key == "addresses" { c.addresses } else if key == "formHistory" { c.form_history } else if key == "cookies" { c.cookies + arc_site_count(c) }
+  else if key == "sitePermissions" { c.site_permissions }
+  else if key == "favorites" { c.favorites } else if key == "archive" { c.archived + c.settings }
+  else { c.boosts + c.atc + c.engines }
+}
+
+fn arc_cookie_reason(code : String) -> String {
+  if code == "cookies_permission_denied" { "Permission denied" }
+  else if code == "cookies_unsupported_version" { "Unsupported version" }
+  else if code == "cookies_keychain_denied" { "Skipped (Keychain denied)" }
+  else if code == "cookies_key_not_found" || code == "cookies_key_unavailable" { "Key unavailable" }
+  else if code == "cookies_v20_locked" { "Locked by browser" }
+  else if code == "cookies_decrypt_failed" { "Could not decrypt" }
+  else { "Not brought over" }
+}
+
+fn arc_ls_reason(code : String) -> String {
+  if code == "local_storage_permission_denied" { "Permission denied" }
+  else if code == "local_storage_unsupported_version" { "Unsupported version" }
+  else if code == "local_storage_read_failed" { "Site data unreadable" }
+  else if code == "local_storage_write_failed" { "Site data not saved" }
+  else { "Not brought over" }
+}
+
+fn arc_cookie_short_reason(code : String) -> String {
+  if code == "cookies_permission_denied" { "cookies denied" }
+  else if code == "cookies_unsupported_version" { "cookies unsupported" }
+  else if code == "cookies_v20_locked" { "cookies locked" }
+  else if code == "cookies_key_not_found" || code == "cookies_key_unavailable" { "cookies key unavailable" }
+  else if code == "cookies_decrypt_failed" { "cookies unreadable" }
+  else { "cookies failed" }
+}
+
+fn arc_ls_short_reason(code : String) -> String {
+  if code == "local_storage_permission_denied" { "site data denied" }
+  else if code == "local_storage_unsupported_version" { "site data unsupported" }
+  else if code == "local_storage_read_failed" { "site data unreadable" }
+  else if code == "local_storage_write_failed" { "site data not saved" }
+  else { "site data failed" }
+}
+
+fn arc_is_idb_skipped(code : String) -> Bool {
+  code == "indexed_db_source_newer" || code == "indexed_db_source_version_unknown"
+}
+
+///| Reason codes that already have plain-language copy on their category pill / done summary (never appended raw).
+fn arc_has_category_reason_copy(code : String) -> Bool {
+  code.starts_with("indexed_db_") || code.starts_with("local_storage_") || code.starts_with("cookies_") ||
+    code.starts_with("bookmarks_") || code.starts_with("history_") || code.starts_with("passwords_") ||
+    code.starts_with("site_permissions_") || code.starts_with("spaces_") || code.starts_with("addresses_") || code.starts_with("form_history_") || code.starts_with("search_engines_") || code == "search_not_ready" || code.starts_with("open_tabs_")
+}
+
+fn arc_has_any_scan_error(a : ArcImport) -> Bool {
+  a.bookmarks_error != "" || a.history_error != "" || a.pw_error != "" || a.cookies_error != "" ||
+  a.local_storage_error != "" || a.indexed_db_error != "" || a.site_permissions_error != "" ||
+  a.spaces_error != "" || a.addresses_error != "" || a.form_history_error != "" ||
+  a.search_engines_error != "" || a.open_tabs_error != "" || a.ext_data_error != ""
+}
+
+// LEGACY-HOST: a host without `accessStatus` names no folder either. Goes with the fallback in `arc_import_reply` once
+// engine-manifest.json pins a host that sends it.
+fn arc_legacy_folder_name(source_id : String, source_name : String) -> String {
+  if source_id == "chrome" { "Google Chrome" }
+  else if source_id == "chrome-beta" { "Google Chrome Beta" }
+  else if source_id == "chrome-canary" { "Google Chrome Canary" }
+  else if source_id == "brave" { "Brave Browser" }
+  else { source_name }
+}
+
+fn arc_is_access_step_status(status : String) -> Bool {
+  status == "app_data_denied" || status == "fda_required"
+}
+
+fn arc_access_pane(status : String) -> String {
+  if status == "app_data_denied" { "files_and_folders" } else { "all_files" }
+}
+
+fn arc_open_access_settings(store : SidebarStore, a : ArcImport) -> Unit {
+  let pane = arc_access_pane(a.access_status)
+  store.arc_import.set(ArcImport::{ ..a, access_settings_open_failed: false })
+  (store.invoke)("arcImportOpenFullDiskAccess", "{\"pane\":\"" + pane + "\"}")
+}
+
+///| The source in hand looked through once more, the same Profile (or the same picked file) of it.
+fn arc_rescan(store : SidebarStore, a : ArcImport) -> Unit {
+  if a.phase == ARC_SCANNING { return }
+  // (a source named makes the host let go of the picked file)
+  let (source, profile) = if a.picked_file { ("", "") } else { (a.source_id, a.profile_id) }
+  arc_set(store, ArcImport::{
+    ..a, phase: ARC_SCANNING, error: "", scan_req_source: source, scan_req_profile: profile,
+    pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+  }, "arcImportScan", if a.picked_file { "{}" } else { json::to_string(ArcScanParams::{ source, profile }) })
+}
+
+///| Looked through, nothing kept from Zan, and nothing in it.
+fn arc_found_empty(a : ArcImport) -> Bool {
+  a.phase == ARC_MISSING && a.access_status == "" && !arc_has_any_scan_error(a) && a.error == "nothing to import"
+}
+
+fn arc_recheck_access(store : SidebarStore) -> Unit {
+  arc_rescan(store, ArcImport::{ ..store.arc_import.get(), access_recheck_pending: true, access_settings_open_failed: false })
+}
+
+///| The source in hand passed by: out, where none waits after it and none was brought over; else on.
+fn arc_leaves(a : ArcImport) -> Bool {
+  a.queue.length() == 0 && a.brought.length() == 0
+}
+
+fn arc_skip(store : SidebarStore, close : () -> Unit) -> Unit {
+  let a = store.arc_import.get()
+  if arc_leaves(a) { close() } else { arc_after_source(store, a, skipped=true) }
+}
+
+fn arc_passwords_reason(code : String) -> String {
+  if code == "passwords_primary_password" { "Primary Password set" }
+  else if code == "passwords_permission_denied" { "Permission denied" }
+  else if code == "passwords_unsupported_version" { "Unsupported version" }
+  else if code == "passwords_key_not_found" || code == "passwords_key_unavailable" { "Key unavailable" }
+  else if code == "passwords_decrypt_failed" { "Could not decrypt" }
+  else if code == "passwords_read_failed" { "Passwords unreadable" }
+  else { "Not brought over" }
+}
+
+fn arc_site_perms_reason(code : String) -> String {
+  if code == "site_permissions_permission_denied" { "Permission denied" }
+  else if code == "site_permissions_read_failed" { "Permissions unreadable" }
+  else if code == "site_permissions_unavailable" { "Permissions not saved" }
+  else { "Not brought over" }
+}
+
+fn arc_site_perms_sentence(code : String) -> String {
+  if code == "site_permissions_permission_denied" { "Site permissions were skipped because permission was denied." }
+  else { "Site permissions could not be imported." }
+}
+
+fn arc_spaces_reason(code : String) -> String {
+  if code == "spaces_permission_denied" { "Permission denied" }
+  else if code == "spaces_unsupported_format" { "Unrecognized format" }
+  else if code == "spaces_read_failed" { "Spaces unreadable" }
+  else { "Not brought over" }
+}
+
+fn arc_spaces_sentence(code : String) -> String {
+  if code == "spaces_permission_denied" { "Spaces were skipped because permission was denied." }
+  else if code == "spaces_unsupported_format" { "Spaces were skipped because Zan doesn’t recognize this Zen data format." }
+  else { "Spaces could not be imported." }
+}
+
+fn arc_addresses_reason(code : String) -> String {
+  if code == "addresses_permission_denied" { "Permission denied" }
+  else if code == "addresses_unsupported_version" { "Unsupported version" }
+  else if code == "addresses_read_failed" { "Addresses unreadable" }
+  else if code == "addresses_disabled" { "Addresses turned off in Zan" }
+  else if code == "addresses_unavailable" { "Not ready yet" }
+  else { "Not brought over" }
+}
+
+fn arc_search_engines_reason(code : String) -> String {
+  if code == "search_engines_permission_denied" { "Permission denied" }
+  else if code == "search_engines_unsupported_version" { "Unsupported version" }
+  else if code == "search_engines_read_failed" { "Search engines unreadable" }
+  else if code == "search_not_ready" { "Not ready yet" }
+  else { "Not brought over" }
+}
+
+fn arc_addresses_sentence(code : String) -> String {
+  if code == "addresses_permission_denied" { "Addresses were skipped because permission was denied." }
+  else if code == "addresses_unsupported_version" { "Addresses were skipped because Zan doesn’t recognize this browser’s data format." }
+  else if code == "addresses_disabled" { "Addresses were skipped because autofill is turned off in Zan." }
+  else { "Addresses could not be imported." }
+}
+
+fn arc_form_history_reason(code : String) -> String {
+  if code == "form_history_permission_denied" { "Permission denied" }
+  else if code == "form_history_unsupported_version" { "Unsupported version" }
+  else if code == "form_history_read_failed" { "Form history unreadable" }
+  else if code == "form_history_unavailable" { "Not ready yet" }
+  else { "Not brought over" }
+}
+
+fn arc_form_history_sentence(code : String) -> String {
+  if code == "form_history_permission_denied" { "Form history was skipped because permission was denied." }
+  else if code == "form_history_unsupported_version" { "Form history was skipped because Zan doesn’t recognize this browser’s data format." }
+  else { "Form history could not be imported." }
+}
+
+fn arc_search_engines_sentence(code : String) -> String {
+  if code == "search_engines_permission_denied" { "Search engines were skipped because permission was denied." }
+  else if code == "search_engines_unsupported_version" { "Search engines were skipped because Zan doesn’t recognize this browser’s data format." }
+  else { "Search engines could not be imported." }
+}
+
+fn arc_bookmarks_reason(code : String) -> String {
+  if code == "bookmarks_permission_denied" { "Permission denied" }
+  else if code == "bookmarks_unsupported_version" { "Unsupported version" }
+  else if code == "bookmarks_read_failed" { "Bookmarks unreadable" }
+  else if code == "bookmarks_not_ready" { "Not ready yet" }
+  else { "Not brought over" }
+}
+
+fn arc_history_reason(code : String) -> String {
+  if code == "history_permission_denied" { "Permission denied" }
+  else if code == "history_unsupported_version" { "Unsupported version" }
+  else if code == "history_read_failed" { "History unreadable" }
+  else if code == "history_unavailable" || code == "history_lookup_failed" || code == "history_write_failed" { "History not saved" }
+  else { "Not brought over" }
+}
+
+fn arc_bookmarks_sentence(code : String) -> String {
+  if code == "bookmarks_permission_denied" { "Bookmarks were skipped because permission was denied." }
+  else if code == "bookmarks_unsupported_version" { "Bookmarks skipped (unsupported format)." }
+  else { "Bookmarks could not be imported." }
+}
+
+fn arc_history_sentence(code : String) -> String {
+  if code == "history_permission_denied" { "History was skipped because permission was denied." }
+  else if code == "history_unsupported_version" { "History skipped (unsupported format)." }
+  else { "History could not be imported." }
+}
+
+fn arc_open_tabs_reason(code : String) -> String {
+  if code == "open_tabs_permission_denied" { "Permission denied" }
+  else if code == "open_tabs_encrypted" { "Encrypted by browser" }
+  else if code == "open_tabs_unsupported_version" { "Unsupported version" }
+  else if code == "open_tabs_source_running" { "Close browser and retry" }
+  else if code == "open_tabs_read_failed" { "Tabs unreadable" }
+  else if code == "open_tabs_unavailable" { "Not ready yet" }
+  else { "Not brought over" }
+}
+
+fn arc_open_tabs_sentence(code : String, source_name : String) -> String {
+  if code == "open_tabs_permission_denied" { "Open tabs were skipped because permission was denied." }
+  else if code == "open_tabs_encrypted" { "Open tabs were skipped because " + source_name + " encrypts its session file." }
+  else if code == "open_tabs_unsupported_version" { "Open tabs skipped (unsupported format)." }
+  else if code == "open_tabs_source_running" { "Close " + source_name + " and try again to import open tabs." }
+  else { "Open tabs could not be imported." }
+}
+
+fn arc_idb_sentence(code : String, source_name : String) -> String {
+  if code == "indexed_db_source_newer" { "Site databases were skipped because " + source_name + " is newer than Zan." }
+  else if code == "indexed_db_source_version_unknown" { "Site databases were skipped because Zan can’t tell which version of " + source_name + " saved them." }
+  else if code == "indexed_db_permission_denied" { "Site databases skipped (permission denied)." }
+  else { "Site databases could not be imported." }
+}
+
+fn arc_idb_reason(code : String) -> String {
+  if code == "indexed_db_permission_denied" { "Permission denied" }
+  else if code == "indexed_db_source_newer" { "Skipped (newer browser)" }
+  else if code == "indexed_db_source_version_unknown" { "Skipped (unknown version)" }
+  else if code == "indexed_db_read_failed" { "Databases unreadable" }
+  else if code == "indexed_db_copy_failed" { "Databases not copied" }
+  else { "Not brought over" }
+}
+
+fn arc_idb_short_reason(code : String) -> String {
+  if code == "indexed_db_permission_denied" { "databases denied" }
+  else if code == "indexed_db_source_newer" { "databases skipped (newer)" }
+  else if code == "indexed_db_source_version_unknown" { "databases skipped" }
+  else if code == "indexed_db_read_failed" { "databases unreadable" }
+  else if code == "indexed_db_copy_failed" { "databases not copied" }
+  else { "databases failed" }
+}
+
+fn arc_ext_data_partial(a : ArcImport) -> Bool {
+  a.ext_data_error != "" || a.ext_data_idb_error != "" || a.ext_data_failed > 0 || a.ext_data_limit_reached
+}
+
+fn arc_ext_done_sentence(a : ArcImport) -> String {
+  if !a.ext_replied {
+    if a.ext_pending_count > 0 && a.ext_data_available {
+      return " Installing " + arc_plural(a.ext_pending_count, "extension") + "…"
+    }
+    return ""
+  }
+  let partial = arc_ext_data_partial(a)
+  let poss = fn(n : Int) { if n == 1 { "its" } else { "their" } }
+  let poss_cap = fn(n : Int) { if n == 1 { "Its" } else { "Their" } }
+  if a.ext_queued > 0 && a.ext_data_imported > 0 {
+    let base = if a.ext_data_imported >= a.ext_queued {
+      " Installing " + arc_plural(a.ext_queued, "extension") + " with " + poss(a.ext_queued) + " saved data."
+    } else {
+      " Installing " + arc_plural(a.ext_queued, "extension") + ", " + arc_num(a.ext_data_imported) + " with " + poss(a.ext_data_imported) + " saved data."
+    }
+    if partial { base + " Some extension data couldn’t be copied." } else { base }
+  } else if a.ext_queued > 0 && a.ext_data_error == "extension_data_permission_denied" {
+    " Installing " + arc_plural(a.ext_queued, "extension") + ". " + poss_cap(a.ext_queued) + " saved data was skipped because permission was denied."
+  } else if a.ext_queued > 0 && (a.ext_data_error == "extension_data_source_newer" || a.ext_data_idb_error == "indexed_db_source_newer") {
+    " Installing " + arc_plural(a.ext_queued, "extension") + ". " + poss_cap(a.ext_queued) + " databases were skipped because " + a.source_name + " is newer than Zan."
+  } else if a.ext_queued > 0 && partial {
+    " Installing " + arc_plural(a.ext_queued, "extension") + ". Some extension data couldn’t be imported."
+  } else if a.ext_queued > 0 {
+    " Installing " + arc_plural(a.ext_queued, "extension") + "."
+  } else if a.ext_data_skipped_installed > 0 {
+    " Selected extensions are already installed in Zan."
+  } else if a.ext_data_error != "" {
+    " Extensions could not be installed."
+  } else {
+    ""
+  }
+}
+
+fn arc_kind_value(c : ArcCounts, key : String) -> String {
+  if key == "spaces" { arc_plural(c.spaces, "Space") + " · " + arc_plural(c.pinned, "tab") }
+  else if key == "cookies" {
+    let sites = arc_site_count(c)
+    if c.cookies > 0 && sites > 0 {
+      arc_plural(c.cookies, "cookie") + " · " + arc_plural(sites, "site")
+    } else if sites > 0 { arc_plural(sites, "site") }
+    else if c.cookies > 0 { arc_num(c.cookies) }
+    else { "" }
+  } else if key == "archive" {
+    if c.archived > 0 && c.settings > 0 { arc_plural(c.archived, "tab") + " · " + arc_plural(c.settings, "setting") }
+    else if c.archived > 0 { arc_plural(c.archived, "archived tab") } else { arc_plural(c.settings, "setting") }
+  } else if key == "extras" {
+    let parts : Array[String] = []
+    for p in [(c.boosts, "Boost"), (c.atc, "rule"), (c.engines, "search engine")] { if p.0 > 0 { parts.push(arc_plural(p.0, p.1)) } }
+    parts.join(" · ")
+  } else { arc_num(arc_kind_count(c, key)) }
+}
+
+///| Counts in a line: "4 Spaces · 37 tabs · 8 Favorites" (what comes to none left out; past `most`, "and more").
+pub fn arc_summary(c : ArcCounts, most~ : Int = 9) -> String {
+  let parts : Array[String] = []
+  let mut more = false
+  for p in [(c.spaces, "Space"), (c.pinned, "tab"), (c.favorites, "Favorite"), (c.bookmarks, "bookmark"), (c.history, "history item"),
+      (c.open_tabs, "open tab"),
+      (c.passwords, "password"), (c.addresses, "address"), (c.form_history, "form item"), (c.cookies, "cookie"), (arc_site_count(c), "site"), (c.site_permissions, "site permission"), (c.archived, "archived tab"), (c.settings, "setting"), (c.boosts, "Boost"), (c.atc, "Air Traffic Control rule"),
+      (c.engines, "search engine")] {
+    if p.0 > 0 && parts.length() == most { more = true }
+    if p.0 > 0 && parts.length() < most { parts.push(arc_plural(p.0, p.1)) }
+  }
+  parts.join(" · ") + (if more { " and more" } else { "" })
+}
+
+///| Whether a kind has data available to import from the scanned source.
+fn arc_kind_available(a : ArcImport, key : String) -> Bool {
+  if key == "cookies" { a.held.cookies > 0 || a.local_storage_available || a.indexed_db_available }
+  else if key == "openTabs" { a.open_tabs_available }
+  else { arc_kind_count(a.held, key) > 0 }
+}
+
+///| A kind the source holds, not switched off (`arc_off`: each kind's switch read alone).
+fn arc_on(store : SidebarStore, a : ArcImport, key : String) -> Bool {
+  arc_kind_allowed(a.has_arc_data, a.source_family, a.source_id, key) && arc_kind_available(a, key) && !store.arc_off.has(key)
+}
+
+///| Whether a kind Arc holds is still switched on (else there is nothing to import).
+fn arc_any_on(store : SidebarStore, a : ArcImport) -> Bool {
+  for k in arc_kinds { if arc_on(store, a, k.0) { return true } }
+  false
+}
+
+///| The Mac asks for its keychain before Chromium-family passwords or cookies come over (Firefox cookies & localStorage are plaintext; Safari uses Full Disk Access).
+fn arc_asks_keychain(store : SidebarStore, a : ArcImport) -> Bool {
+  a.platform == "macos" && a.source_family != "firefox" && a.source_family != "safari" && (arc_on(store, a, "passwords") || (arc_on(store, a, "cookies") && a.held.cookies > 0))
+}
+
+fn arc_keychain_copy(store : SidebarStore, a : ArcImport) -> (String, String, String) {
+  let pw = arc_on(store, a, "passwords")
+  let ck = arc_on(store, a, "cookies") && a.held.cookies > 0
+  if pw && ck { ("logins", "Passwords and cookies", "Skip both") }
+  else if ck { ("cookies", "Cookies", "Skip cookies") }
+  else { ("passwords", "Passwords", "Skip passwords") }
+}
+
+///| How an import ended: 0 all of it, 1 some of it (a kind refused or denied), 2 none of it.
+fn arc_outcome(store : SidebarStore, a : ArcImport) -> Int {
+  if arc_summary(a.counts) == "" { return 2 }
+  if a.error != "" || a.pw_primary_password || a.pw_legacy || a.pw_error != "" || a.cookies_denied || a.cookies_error != "" ||
+      a.local_storage_error != "" || a.indexed_db_error != "" || a.bookmarks_error != "" || a.history_error != "" ||
+      a.site_permissions_error != "" || a.spaces_error != "" || a.addresses_error != "" || a.form_history_error != "" || a.search_engines_error != "" || a.open_tabs_error != "" { return 1 }
+  for k in arc_kinds { let w = arc_word(store, k.0); if w == "error" || w == "denied" { return 1 } }
+  0
+}
+
+#derive(Json)
+struct ArcScanParams {
+  source : String
+  profile : String
+}
+
+#derive(Json)
+struct ArcRunParams {
+  spaces : Bool
+  favorites : Bool
+  bookmarks : Bool
+  history : Bool
+  passwords : Bool
+  addresses : Bool
+  #json(rename = "formHistory")
+  form_history : Bool
+  cookies : Bool
+  #json(rename = "localStorage")
+  local_storage : Bool
+  #json(rename = "indexedDb")
+  indexed_db : Bool
+  #json(rename = "sitePermissions")
+  site_permissions : Bool
+  #json(rename = "openTabs")
+  open_tabs : Bool
+  archive : Bool
+  settings : Bool
+  boosts : Bool
+  #json(rename = "atcRules")
+  atc_rules : Bool
+  #json(rename = "searchEngines")
+  search_engines : Bool
+}
+
+#derive(Json)
+struct ArcRunSourceParams {
+  source : String
+  profile : String
+  spaces : Bool
+  favorites : Bool
+  bookmarks : Bool
+  history : Bool
+  passwords : Bool
+  addresses : Bool
+  #json(rename = "formHistory")
+  form_history : Bool
+  cookies : Bool
+  #json(rename = "localStorage")
+  local_storage : Bool
+  #json(rename = "indexedDb")
+  indexed_db : Bool
+  #json(rename = "sitePermissions")
+  site_permissions : Bool
+  #json(rename = "openTabs")
+  open_tabs : Bool
+  archive : Bool
+  settings : Bool
+  boosts : Bool
+  #json(rename = "atcRules")
+  atc_rules : Bool
+  #json(rename = "searchEngines")
+  search_engines : Bool
+}
+
+#derive(Json)
+struct ArcExtensionParams {
+  ids : Array[String]
+}
+
+fn arc_count(v : json::JsonValue, key : String) -> Int {
+  json::as_int(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or(0L).to_int()
+}
+
+fn arc_set(store : SidebarStore, a : ArcImport, method : String, params : String) -> Unit {
+  store.arc_import_req_seq.v = store.arc_import_req_seq.v + 1
+  let tok = store.arc_import_req_seq.v
+  if method != "arcImportDismiss" && method != "arcImportOpenFullDiskAccess" {
+    store.arc_host_busy_req.v = tok
+  }
+  store.arc_import.set(ArcImport::{ ..a, active_req_tok: tok })
+  (store.invoke)(method, params)
+}
+
+///| Named for no browser yet: the first look finds out which there are (`source_id` "" until its answer).
+fn arc_discovering() -> ArcImport {
+  ArcImport::{ ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING, source_id: "", source_name: "" }
+}
+
+///| An answer that names no browser is about Arc, as before.
+fn arc_named(a : ArcImport) -> ArcImport {
+  if a.source_id != "" { a } else { ArcImport::{ ..a, source_id: "arc", source_name: "Arc" } }
+}
+
+///| The window's way in: a fresh look at Arc's data (or the import still under way for this Profile).
+pub fn arc_import_open(store : SidebarStore) -> Unit {
+  let a = store.arc_import.get()
+  let same_run_profile = a.run_owner_profile == "" || a.run_owner_profile == store.active_profile_id.untracked()
+  if a.phase == ARC_IMPORTING && same_run_profile {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_IMPORT })
+  } else {
+    store.arc_off.set(["openTabs"])
+    store.arc_ext_off.set([])
+    if store.arc_host_busy_req.v != 0 {
+      // Previous session's request is still in flight on the host: wait for its reply before scanning.
+      store.arc_import.set(ArcImport::{
+        ..arc_discovering(),
+        pending_scan_queued: true, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+      })
+    } else {
+      arc_set(store, arc_discovering(), "arcImportScan", "{}")
+    }
+  }
+}
+
+///| Arc's data from another folder (its StorableSidebar.json asked for).
+pub fn arc_import_pick(store : SidebarStore) -> Unit {
+  let a = store.arc_import.get()
+  if a.phase != ARC_SCANNING && a.phase != ARC_IMPORTING && store.arc_host_busy_req.v == 0 {
+    arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "", scan_req_source: "", scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false }, "arcImportPick", "{}")
+  }
+}
+
+///| Invalidate any non-running import state when the active Profile or Space changes so
+///| previously selected sources/categories can never be silently submitted to another Profile.
+pub fn arc_import_invalidate(store : SidebarStore) -> Unit {
+  let a = store.arc_import.untracked()
+  if a.phase == ARC_IMPORTING {
+    if a.step != 0 {
+      store.arc_import.set(ArcImport::{ ..a, step: 0 })
+    }
+    return
+  }
+  if a.step != 0 || a.phase != ARC_IDLE {
+    store.arc_off.set(["openTabs"])
+    store.arc_ext_off.set([])
+    store.arc_import.set(arc_import_idle())
+  }
+}
+
+///| The import of what stays on (passwords/cookies too, unless skipped); skipping Keychain still imports site data.
+fn arc_run(store : SidebarStore, skip_keychain : Bool) -> Unit {
+  let a = store.arc_import.get()
+  let mut ck_skipped_kc = false
+  if skip_keychain {
+    store.arc_off.add("passwords")
+    if (a.local_storage_available || a.indexed_db_available) && arc_on(store, a, "cookies") {
+      ck_skipped_kc = a.held.cookies > 0
+    } else {
+      store.arc_off.add("cookies")
+    }
+  }
+  if !arc_any_on(store, a) {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK })
+    return
+  }
+  let on = fn(k : String) { arc_on(store, a, k) }
+  let run_ck = !skip_keychain && on("cookies") && a.held.cookies > 0
+  let run_ls = on("cookies") && a.local_storage_available
+  let run_idb = on("cookies") && a.indexed_db_available
+  let run_sp = on("sitePermissions")
+  let run_ot = on("openTabs")
+  for k in arc_kinds { arc_say(store, k.0, "") }
+  let payload = if a.source_id == "arc" && a.profile_id == "" {
+    json::to_string(ArcRunParams::{
+      spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), history: on("history"),
+      passwords: on("passwords"), addresses: on("addresses"), form_history: on("formHistory"), cookies: run_ck, local_storage: run_ls, indexed_db: run_idb, site_permissions: run_sp, open_tabs: run_ot,
+      archive: on("archive") && a.held.archived > 0, settings: on("archive") && a.held.settings > 0,
+      boosts: on("extras") && a.held.boosts > 0, atc_rules: on("extras") && a.held.atc > 0,
+      search_engines: on("extras") && a.held.engines > 0,
+    })
+  } else {
+    json::to_string(ArcRunSourceParams::{
+      source: a.source_id, profile: a.profile_id,
+      spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), history: on("history"),
+      passwords: on("passwords"), addresses: on("addresses"), form_history: on("formHistory"), cookies: run_ck, local_storage: run_ls, indexed_db: run_idb, site_permissions: run_sp, open_tabs: run_ot,
+      archive: on("archive") && a.held.archived > 0, settings: on("archive") && a.held.settings > 0,
+      boosts: on("extras") && a.held.boosts > 0, atc_rules: on("extras") && a.held.atc > 0,
+      search_engines: on("extras") && a.held.engines > 0,
+    })
+  }
+  arc_set(store, ArcImport::{ ..a, phase: ARC_IMPORTING, step: ARC_STEP_IMPORT, run_owner_profile: store.active_profile_id.untracked(), error: "", denied: false, pw_skipped: 0,
+    pw_primary_password: false, pw_legacy: false, pw_error: "",
+    cookies_denied: false, cookies_skipped_keychain: ck_skipped_kc, cookies_skipped: 0, cookies_skipped_app_bound: 0,
+    cookies_skipped_container: 0, cookies_error: "", local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "",
+    local_storage_limit_reached: false, local_storage_legacy: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0,
+    indexed_db_error: "", indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", form_history_skipped: 0, form_history_error: "", search_engines_error: "",
+    open_tabs_error: "", open_tabs_truncated: 0 },
+
+    "arcImportRun", payload)
+}
+
+///| Arc's own: put away for good (the empty tab's card with it).
+fn arc_put_away(store : SidebarStore) -> Unit {
+  store.arc_import.set(ArcImport::{ ..arc_import_idle(), phase: ARC_HIDDEN })
+  (store.invoke)("arcImportDismiss", "{}")
+}
+
+///| The sources ticked on `ARC_STEP_SOURCE`, in the order they are listed.
+fn arc_picked_sources(a : ArcImport) -> Array[String] {
+  let picked = if a.picked_sources.length() > 0 { a.picked_sources } else if a.picked_source_id != "" { [a.picked_source_id] } else { [] }
+  let out : Array[String] = []
+  for s in a.sources { if picked.contains(s.id) { out.push(s.id) } }
+  out
+}
+
+///| One source's own steps begun: what it holds is looked for (`profile`: which of its profiles; "": its first), with
+/// `queue` still to come after it.
+fn arc_begin_source(store : SidebarStore, a : ArcImport, src : ImportSource, queue : Array[String], profile~ : String = "") -> Unit {
+  let prof_id = if src.has_arc_data { "" } else if profile != "" { profile }
+    else if src.profiles.length() > 0 { src.profiles[0].id } else { "Default" }
+  let mut prof_name = prof_id
+  for p in src.profiles { if p.id == prof_id { prof_name = p.name } }
+  if src.id == a.source_id && prof_id == a.profile_id && a.phase == ARC_FOUND {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK, queue, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false })
+  } else if src.id == a.source_id && prof_id == a.profile_id && (a.fda_required || arc_is_access_step_status(a.access_status)) {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_FDA, queue, pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false })
+  } else if a.phase == ARC_SCANNING || store.arc_host_busy_req.v != 0 {
+    // Another request is already in flight on the host: record the latest target and fire it
+    // once the in-flight request replies so we never collide with the host's single-flight `busy`.
+    let same_in_flight = a.phase == ARC_SCANNING && a.active_req_tok != 0 && a.scan_req_source == src.id && a.scan_req_profile == prof_id
+    store.arc_off.set(["openTabs"])
+    store.arc_import.set(ArcImport::{
+      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false,
+      access_status: "", access_settings_opened: false, access_settings_open_failed: false, access_recheck_pending: false, access_rechecked_blocked: false,
+      queue, extensions: [],
+      source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
+      picked_profile_id: prof_id, has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
+      pending_scan_queued: !same_in_flight,
+      pending_scan_source: if same_in_flight { "" } else { src.id },
+      pending_scan_profile: if same_in_flight { "" } else { prof_id },
+      pending_scan_quiet: false,
+    })
+  } else {
+    store.arc_off.set(["openTabs"])
+    arc_set(store, ArcImport::{
+      ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false,
+      access_status: "", access_settings_opened: false, access_settings_open_failed: false, access_recheck_pending: false, access_rechecked_blocked: false,
+      queue, extensions: [],
+      source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
+      picked_profile_id: prof_id, has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
+      scan_req_source: src.id, scan_req_profile: prof_id,
+      pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+    }, "arcImportScan", json::to_string(ArcScanParams::{ source: src.id, profile: prof_id }))
+  }
+}
+
+fn arc_flush_pending_scan(store : SidebarStore, cur : ArcImport, sources : Array[ImportSource]) -> Bool {
+  if !cur.pending_scan_queued { return false }
+  let target_src = cur.pending_scan_source
+  let target_prof = cur.pending_scan_profile
+  let quiet = cur.pending_scan_quiet
+  let cleared = ArcImport::{
+    ..cur, phase: ARC_IDLE, sources,
+    active_req_tok: 0,
+    scan_req_source: "", scan_req_profile: "",
+    pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+  }
+  if target_src == "" {
+    arc_set(store, if quiet { ArcImport::{ ..cleared, phase: ARC_SCANNING } } else { ArcImport::{ ..arc_discovering(), step: cur.step } }, "arcImportScan", if quiet { "{\"quiet\":true}" } else { "{}" })
+    return true
+  }
+  match arc_find_source(sources, target_src) {
+    Some(src) => arc_begin_source(store, cleared, src, cur.queue, profile=target_prof)
+    None => arc_set(store, ArcImport::{
+      ..cleared, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "",
+      source_id: target_src, profile_id: target_prof, picked_profile_id: target_prof,
+      scan_req_source: target_src, scan_req_profile: target_prof,
+    }, "arcImportScan", json::to_string(ArcScanParams::{ source: target_src, profile: target_prof }))
+  }
+  true
+}
+
+///| Whether the choice of browsers can be gone back to from where the import stands: at one browser's own step, with
+/// nothing of it being read or brought over just then.
+pub fn arc_can_rechoose(a : ArcImport) -> Bool {
+  (a.step == ARC_STEP_PICK || a.step == ARC_STEP_FDA) && a.phase != ARC_SCANNING && a.phase != ARC_IMPORTING && arc_has_multiple_choices(a.sources)
+}
+
+///| Back to the choice of browsers, those set out on still ticked.
+pub fn arc_rechoose(store : SidebarStore) -> Unit {
+  let a = store.arc_import.get()
+  if !arc_can_rechoose(a) { return }
+  let ticked = if a.plan.length() > 0 { a.plan } else if a.picked_sources.length() > 0 { a.picked_sources } else { [a.source_id] }
+  store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: ticked[0], picked_profile_id: "", picked_sources: ticked, queue: [], plan: [], brought: [], passed: [] })
+}
+
+///| `xs` with `x` in it.
+fn arc_with(xs : Array[String], x : String) -> Array[String] {
+  let out : Array[String] = []
+  for o in xs { out.push(o) }
+  if !out.contains(x) { out.push(x) }
+  out
+}
+
+///| One source is done with (brought over, or `skipped`: passed by): on to the next ticked one, or the last word.
+fn arc_after_source(store : SidebarStore, a0 : ArcImport, skipped~ : Bool = false) -> Unit {
+  let a = if a0.brought.contains(a0.source_id) || a0.passed.contains(a0.source_id) { a0 }
+    else if skipped { ArcImport::{ ..a0, passed: arc_with(a0.passed, a0.source_id) } }
+    else { ArcImport::{ ..a0, brought: arc_with(a0.brought, a0.source_id) } }
+  let rest : Array[String] = []
+  for i in 1..<a.queue.length() { rest.push(a.queue[i]) }
+  if a.queue.length() > 0 {
+    match arc_find_source(a.sources, a.queue[0]) {
+      Some(src) => { arc_begin_source(store, a, src, rest); return }
+      None => { arc_after_source(store, ArcImport::{ ..a, queue: rest, source_id: a.queue[0] }, skipped=true); return }
+    }
+  }
+  store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_DONE })
+}
+
+///| The window's main button (and Return): on to the next step.
+pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
+  let a = store.arc_import.get()
+  if a.step == ARC_STEP_SOURCE {
+    let picks = arc_picked_sources(a)
+    if picks.length() == 0 { return }
+    let rest : Array[String] = []
+    for i in 1..<picks.length() { rest.push(picks[i]) }
+    match arc_find_source(a.sources, picks[0]) {
+      Some(src) => arc_begin_source(store, ArcImport::{ ..a, plan: picks, brought: [], passed: [] }, src, rest)
+      None => ()
+    }
+  } else if a.step == ARC_STEP_PICK {
+    if a.phase == ARC_FOUND && arc_any_on(store, a) {
+      if arc_asks_keychain(store, a) { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_KEYCHAIN }) } else { arc_run(store, false) }
+    } else if a.phase == ARC_MISSING && a.has_arc_data && a.access_status == "" && !arc_has_any_scan_error(a) { arc_import_pick(store) }
+    else if !a.has_arc_data && arc_found_empty(a) { arc_skip(store, close) }
+    else if a.phase == ARC_MISSING {
+      // (another browser's data missing, locked, or blocked: looked for again, where it was)
+      arc_rescan(store, a)
+    }
+    else if a.phase == ARC_IDLE {
+      if a.queue.length() > 0 || a.plan.length() > 0 {
+        arc_rescan(store, a)
+      } else {
+        arc_import_open(store)
+      }
+    }
+  } else if a.step == ARC_STEP_FDA {
+    if a.access_settings_opened { arc_recheck_access(store) } else { arc_open_access_settings(store, a) }
+  } else if a.step == ARC_STEP_KEYCHAIN {
+    arc_run(store, false)
+  } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE && arc_outcome(store, a) == 2 {
+    arc_run(store, false)
+  } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE {
+    if a.extensions.length() > 0 { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_EXTENSIONS }) } else { arc_after_source(store, a) }
+  } else if a.step == ARC_STEP_EXTENSIONS {
+    if a.ext_advancing { return }
+    let ids : Array[String] = []
+    for e in a.extensions { if !store.arc_ext_off.peek(e.0) && ids.length() < 50 { ids.push(e.0) } }
+    if ids.length() > 0 {
+      // (more sources ticked: wait for `arcImportExtensions` to reply before scanning the next source so we never collide with host `busy`)
+      let has_more = a.queue.length() > 0
+      arc_set(store, ArcImport::{
+        ..a, step: if has_more { ARC_STEP_EXTENSIONS } else { ARC_STEP_DONE },
+        brought: arc_with(a.brought, a.source_id), ext_replied: false, ext_pending_count: ids.length(),
+        ext_advancing: has_more,
+        ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0, ext_data_skipped_existing: 0,
+        ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
+        ext_data_error: "", ext_data_idb_error: "",
+      }, "arcImportExtensions", json::to_string(ArcExtensionParams::{ ids, }))
+    }
+  } else if a.step == ARC_STEP_DONE {
+    arc_put_away(store)
+    close()
+  }
+}
+
+///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun` / `arcImportExtensions` / `setDefaultBrowser`.
+pub fn arc_import_reply(store : SidebarStore, method : String, origin_profile : String, origin_req_tok : Int, ok : Bool, payload : String) -> Unit {
+  let cur = arc_named(store.arc_import.get())
+  let is_single_flight = method != "arcImportDismiss" && method != "arcImportOpenFullDiskAccess"
+  let releases_host = is_single_flight && store.arc_host_busy_req.v != 0 &&
+    (origin_req_tok == 0 || origin_req_tok == store.arc_host_busy_req.v)
+  if releases_host {
+    store.arc_host_busy_req.v = 0
+  }
+  if method == "arcImportDismiss" || cur.phase == ARC_HIDDEN {
+    return
+  }
+  if method == "arcImportOpenFullDiskAccess" {
+    // (told late, after another Profile or browser came up: not about the one in hand)
+    let late = (origin_profile != "" && origin_profile != store.active_profile_id.untracked()) ||
+      (origin_req_tok != 0 && origin_req_tok != store.arc_import_req_seq.v)
+    if cur.step == ARC_STEP_FDA && !late {
+      let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
+      let opened = ok && json::as_bool(json::obj_get(v, "opened").unwrap_or(json::JsonValue::JNull)).unwrap_or(ok)
+      store.arc_import.set(ArcImport::{
+        ..cur,
+        access_settings_opened: opened,
+        access_settings_open_failed: !opened,
+      })
+    }
+    return
+  }
+  let stale_profile = origin_profile != "" && origin_profile != store.active_profile_id.untracked()
+  let stale_req = origin_req_tok != 0 && origin_req_tok != cur.active_req_tok
+  if stale_profile || stale_req {
+    // If the currently tracked in-flight `arcImportRun` finishes after a Profile switch,
+    // exit `ARC_IMPORTING` cleanly so the new Profile is never stuck in importing state.
+    if stale_profile && !stale_req && method == "arcImportRun" && cur.phase == ARC_IMPORTING {
+      store.arc_off.set(["openTabs"])
+      store.arc_ext_off.set([])
+      store.arc_import.set(arc_import_idle())
+      if releases_host && cur.pending_scan_queued {
+        let _ = arc_flush_pending_scan(store, ArcImport::{ ..cur, phase: ARC_IDLE, active_req_tok: 0 }, cur.sources)
+      }
+      return
+    }
+    // Late or cross-profile reply from an invalidated/superseded request: never overwrite or
+    // clear the current session; only release the host slot and dispatch any queued scan.
+    if releases_host && cur.pending_scan_queued {
+      let _ = arc_flush_pending_scan(store, cur, cur.sources)
+    }
+    return
+  }
+  if method == "arcImportExtensions" {
+    let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
+    let code = json::as_str(v).unwrap_or("")
+    let said = fn(key : String) { json::as_str(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or("") }
+    let ext_err = if !ok {
+      if code != "" { code } else if said("extensionDataError") != "" { said("extensionDataError") } else { "extension_data_copy_failed" }
+    } else { said("extensionDataError") }
+    let limit = json::as_bool(json::obj_get(v, "extensionDataLimitReached").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let updated = ArcImport::{
+      ..cur,
+      active_req_tok: 0,
+      ext_replied: true,
+      ext_pending_count: 0,
+      ext_advancing: false,
+      ext_queued: if ok { arc_count(v, "queued") } else { 0 },
+      ext_data_imported: if ok { arc_count(v, "extensionDataImported") } else { 0 },
+      ext_data_skipped_installed: if ok { arc_count(v, "extensionDataSkippedInstalled") } else { 0 },
+      ext_data_skipped_existing: if ok { arc_count(v, "extensionDataSkippedExisting") } else { 0 },
+      ext_data_skipped: if ok { arc_count(v, "extensionDataSkipped") } else { 0 },
+      ext_data_failed: if ok { arc_count(v, "extensionDataFailed") } else { 0 },
+      ext_data_limit_reached: ok && limit,
+      ext_data_error: ext_err,
+      ext_data_idb_error: if ok { said("extensionDataIdbError") } else { "" },
+    }
+    if cur.ext_advancing && cur.step == ARC_STEP_EXTENSIONS && cur.queue.length() > 0 {
+      arc_after_source(store, updated)
+    } else {
+      store.arc_import.set(updated)
+    }
+    return
+  }
+  if method == "setDefaultBrowser" {
+    let set = json::as_bool(json::obj_get(json::parse(payload).unwrap_or(json::JsonValue::JNull), "isDefault").unwrap_or(json::JsonValue::JNull)).unwrap_or(ok)
+    store.arc_import.set(ArcImport::{ ..cur, active_req_tok: 0, made_default: if !ok { 0 } else if set { 2 } else if cur.platform == "windows" { 3 } else { 4 } })
+    return
+  }
+  let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
+  let code = json::as_str(v).unwrap_or("")
+  let counts = ArcCounts::{
+    spaces: arc_count(v, "spaces"), pinned: arc_count(v, "pinned"), favorites: arc_count(v, "favorites"),
+    archived: arc_count(v, "archived"), bookmarks: arc_count(v, "bookmarks"), settings: arc_count(v, "settings"),
+    history: arc_count(v, "history"),
+    open_tabs: arc_count(v, "openTabs"),
+    // (a look's passwords/cookies that cannot come over, `*Available` false, count as none)
+    passwords: if method != "arcImportRun" && json::as_bool(json::obj_get(v, "passwordsAvailable").unwrap_or(json::JsonValue::JNull)) == Some(false) { 0 }
+      else { arc_count(v, "passwords") },
+    addresses: arc_count(v, "addresses"),
+    form_history: arc_count(v, "formHistory"),
+    cookies: if method != "arcImportRun" && json::as_bool(json::obj_get(v, "cookiesAvailable").unwrap_or(json::JsonValue::JNull)) == Some(false) { 0 }
+      else { arc_count(v, "cookies") },
+    local_storage_sites: arc_count(v, "localStorageSites"),
+    indexed_db_sites: arc_count(v, "indexedDbSites"),
+    site_data_sites: arc_count(v, "siteDataSites"),
+    site_permissions: arc_count(v, "sitePermissions"),
+    boosts: arc_count(v, "boosts"), atc: arc_count(v, "atcRules"), engines: arc_count(v, "searchEngines"),
+  }
+  let ls_available = json::as_bool(json::obj_get(v, "localStorageAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+  let idb_available = json::as_bool(json::obj_get(v, "indexedDbAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+  let ot_available = json::as_bool(json::obj_get(v, "openTabsAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+  let has_data = json::as_bool(json::obj_get(v, "hasData").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+  let found = ok && (arc_summary(counts) != "" || ls_available || idb_available || ot_available || has_data)
+  let said = fn(key : String) { json::as_str(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or("") }
+  if method == "arcImportRun" {
+    let error = if ok { "" } else if code != "" { code } else if said("error") != "" { said("error") } else { "import_failed" }
+    let denied = json::as_bool(json::obj_get(v, "passwordsDenied").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let pw_primary_password = json::as_bool(json::obj_get(v, "passwordsPrimaryPassword").unwrap_or(json::JsonValue::JNull)).unwrap_or(false) ||
+      said("passwordsError") == "passwords_primary_password"
+    let pw_legacy = json::as_bool(json::obj_get(v, "passwordsLegacy").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let pw_error = said("passwordsError")
+    let cookies_denied = json::as_bool(json::obj_get(v, "cookiesDenied").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let ck_container = arc_count(v, "cookiesSkippedContainer")
+    let cookies_error = said("cookiesError")
+    let ls_error = said("localStorageError")
+    let ls_limit = json::as_bool(json::obj_get(v, "localStorageLimitReached").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let ls_legacy = json::as_bool(json::obj_get(v, "localStorageLegacy").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let idb_error = said("indexedDbError")
+    let idb_limit = json::as_bool(json::obj_get(v, "indexedDbLimitReached").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let bm_error = said("bookmarksError")
+    let hist_error = said("historyError")
+    let sp_error = said("sitePermissionsError")
+    let spaces_error = said("spacesError")
+    let addr_error = said("addressesError")
+    let addr_existing = arc_count(v, "addressesExisting")
+    let fh_error = said("formHistoryError")
+    let fh_skipped = arc_count(v, "formHistorySkipped")
+    let se_error = said("searchEnginesError")
+    let ot_error = said("openTabsError")
+    let ot_truncated = arc_count(v, "openTabsTruncated")
+    let ck_partial_err = cookies_error != "" && !cookies_denied
+    let idb_skipped = arc_is_idb_skipped(idb_error)
+    let idb_hard_err = idb_error != "" && !idb_skipped
+    // (each kind's last word: what the host said, else as the answer says; partial cookies/site-data failure never gets a green tick)
+    for k in arc_kinds {
+      let w = arc_word(store, k.0)
+      if arc_on(store, cur, k.0) && (w == "" || w == "running") {
+        arc_say(store, k.0,
+          if k.0 == "passwords" && (denied || pw_primary_password || pw_legacy) { "denied" }
+          else if k.0 == "passwords" && pw_error != "" { "error" }
+          else if k.0 == "cookies" && (ck_partial_err || ls_error != "" || idb_hard_err) { "error" }
+          else if k.0 == "cookies" && (cookies_denied || cur.cookies_skipped_keychain || idb_skipped) { "denied" }
+          else if (k.0 == "spaces" || k.0 == "favorites") && spaces_error != "" { "error" }
+          else if k.0 == "bookmarks" && bm_error != "" { "error" }
+          else if k.0 == "history" && hist_error != "" { "error" }
+          else if k.0 == "sitePermissions" && sp_error != "" { "error" }
+          else if k.0 == "addresses" && addr_error != "" { "error" }
+          else if k.0 == "formHistory" && fh_error != "" { "error" }
+          else if k.0 == "extras" && se_error != "" { "error" }
+          else if k.0 == "openTabs" && ot_error != "" { "error" }
+          else if !ok && arc_kind_count(counts, k.0) == 0 { "error" }
+          else { "done" })
+      }
+    }
+    store.arc_import.set(ArcImport::{
+      ..cur, active_req_tok: 0, run_owner_profile: "", phase: ARC_DONE, counts, error, denied, pw_skipped: arc_count(v, "passwordsSkipped"),
+      pw_primary_password, pw_legacy, pw_error,
+      cookies_denied, cookies_skipped: arc_count(v, "cookiesSkipped"),
+      cookies_skipped_app_bound: arc_count(v, "cookiesSkippedAppBound"), cookies_skipped_container: ck_container, cookies_error,
+      local_storage_entries: arc_count(v, "localStorageEntries"),
+      local_storage_skipped: arc_count(v, "localStorageSkipped"),
+      local_storage_error: ls_error, local_storage_limit_reached: ls_limit, local_storage_legacy: ls_legacy,
+      indexed_db_skipped: arc_count(v, "indexedDbSkipped"),
+      indexed_db_non_default_skipped: arc_count(v, "indexedDbNonDefaultSkipped"),
+      indexed_db_error: idb_error, indexed_db_limit_reached: idb_limit,
+      bookmarks_error: bm_error, history_error: hist_error, site_permissions_error: sp_error, spaces_error,
+      addresses_existing: addr_existing, addresses_error: addr_error, form_history_skipped: fh_skipped, form_history_error: fh_error, search_engines_error: se_error,
+      open_tabs_error: ot_error, open_tabs_truncated: ot_truncated,
+    })
+  } else if !ok && code == "pick_cancelled" {
+    if arc_flush_pending_scan(store, cur, cur.sources) { return }
+    store.arc_import.set(ArcImport::{ ..cur, active_req_tok: 0, phase: if arc_summary(cur.held) != "" { ARC_FOUND } else { ARC_MISSING }, scan_req_source: "", scan_req_profile: "" })
+  } else if !ok && code != "arc_not_found" {
+    // (the picker already open, the Profile not ready: nothing held, the press can be made again)
+    if arc_flush_pending_scan(store, cur, cur.sources) { return }
+    store.arc_import.set(ArcImport::{ ..cur, active_req_tok: 0, phase: ARC_IDLE, error: if code == "busy" { "" } else { code }, scan_req_source: "", scan_req_profile: "" })
+  } else {
+    let exts : Array[(String, String)] = []
+    for e in json::as_arr(json::obj_get(v, "extensions").unwrap_or(json::JsonValue::JNull)).unwrap_or([]) {
+      let id = json::as_str(json::obj_get(e, "id").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+      let name = json::as_str(json::obj_get(e, "name").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+      if id != "" { exts.push((id, if name != "" { name } else { id })) }
+    }
+    let parsed_sources : Array[ImportSource] = []
+    for s in json::as_arr(json::obj_get(v, "sources").unwrap_or(json::JsonValue::JNull)).unwrap_or([]) {
+      let sid = json::as_str(json::obj_get(s, "id").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+      let sname = json::as_str(json::obj_get(s, "name").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+      if sid != "" && sname != "" {
+        let sfamily = json::as_str(json::obj_get(s, "family").unwrap_or(json::JsonValue::JNull)).unwrap_or("chromium")
+        let has_arc = json::as_bool(json::obj_get(s, "hasArcData").unwrap_or(json::JsonValue::JNull)).unwrap_or(sid == "arc")
+        let kc = json::as_str(json::obj_get(s, "keychainService").unwrap_or(json::JsonValue::JNull)).unwrap_or(if sfamily == "firefox" || sfamily == "safari" { "" } else { sname + " Safe Storage" })
+        let profs : Array[ImportSourceProfile] = []
+        for p in json::as_arr(json::obj_get(s, "profiles").unwrap_or(json::JsonValue::JNull)).unwrap_or([]) {
+          let pid = json::as_str(json::obj_get(p, "id").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+          let pname = json::as_str(json::obj_get(p, "name").unwrap_or(json::JsonValue::JNull)).unwrap_or(pid)
+          profs.push(ImportSourceProfile::{ id: pid, name: pname })
+        }
+        parsed_sources.push(ImportSource::{ id: sid, name: sname, family: sfamily, has_arc_data: has_arc, keychain_service: kc, profiles: profs })
+      }
+    }
+    let sources = if parsed_sources.length() > 0 { parsed_sources } else { cur.sources }
+    if arc_flush_pending_scan(store, cur, sources) { return }
+    let resp_src = said("sourceId")
+    let resp_prof_opt = match json::obj_get(v, "profile") {
+      Some(json::JsonValue::JStr(p)) => Some(p)
+      _ => None
+    }
+    let expected_src = if cur.scan_req_source != "" { cur.scan_req_source }
+      else if cur.phase != ARC_SCANNING { cur.source_id } else { "" }
+    let expected_prof = if cur.scan_req_source != "" { cur.scan_req_profile }
+      else if cur.phase != ARC_SCANNING { cur.profile_id } else { "" }
+    if expected_src != "" && resp_src != "" && resp_src != expected_src {
+      return
+    }
+    if expected_prof != "" {
+      match resp_prof_opt {
+        // (a Microsoft Store Firefox goes by "store-" until its list of profiles opens: the answer names the real one)
+        Some(p) => if p != expected_prof && !(expected_prof == "store-" && p.starts_with(expected_prof)) { return }
+        None => ()
+      }
+    }
+    let source_id = if resp_src != "" { resp_src } else { cur.source_id }
+    let source_name = if said("sourceName") != "" { said("sourceName") } else { cur.source_name }
+    let source_family = if said("family") != "" { said("family") } else { cur.source_family }
+    let profile_id = match resp_prof_opt {
+      Some(p) => p
+      None => cur.profile_id
+    }
+    let profile_name = match json::obj_get(v, "profileName") {
+      Some(json::JsonValue::JStr(p)) => p
+      _ => cur.profile_name
+    }
+    let has_arc_data = json::as_bool(json::obj_get(v, "hasArcData").unwrap_or(json::JsonValue::JNull)).unwrap_or(source_id == "arc")
+    let keychain_service = if said("keychainService") != "" { said("keychainService") }
+      else if source_family == "firefox" || source_family == "safari" { "" }
+      else if source_id == "arc" { "Arc Safe Storage" } else { source_name + " Safe Storage" }
+    let bm_err = said("bookmarksError")
+    let hist_err = said("historyError")
+    let pw_err = said("passwordsError")
+    let ck_err = said("cookiesError")
+    let ls_err = said("localStorageError")
+    let idb_err = said("indexedDbError")
+    let sp_err = said("spacesError")
+    let site_perms_err = said("sitePermissionsError")
+    let addr_err = said("addressesError")
+    let fh_err = said("formHistoryError")
+    let se_err = said("searchEnginesError")
+    let ot_err = said("openTabsError")
+    let ext_data_avail = json::as_bool(json::obj_get(v, "extensionDataAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let ext_data_err = said("extensionDataError")
+    let legacy_fda = json::as_bool(json::obj_get(v, "fullDiskAccessRequired").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let raw_access = said("accessStatus")
+    // LEGACY-HOST: a host without `accessStatus` is read by its `*Error` codes, and by `fullDiskAccessRequired` for
+    // Safari. Both go once engine-manifest.json pins a host that sends it.
+    let mut any_denied = false
+    for e in [bm_err, hist_err, pw_err, ck_err, ls_err, idb_err, site_perms_err, sp_err, addr_err, fh_err, se_err, ot_err, ext_data_err] {
+      if e.ends_with("_permission_denied") { any_denied = true }
+    }
+    let access_status = if !ok { "" }
+      else if raw_access != "" { raw_access }
+      else if legacy_fda { "fda_required" }
+      else if !found && any_denied { "permission_denied" }
+      else { "" }
+    let access_folder = if said("accessFolderName") != "" { said("accessFolderName") }
+      else if raw_access == "" && access_status == "permission_denied" && said("platform") == "macos" { arc_legacy_folder_name(source_id, source_name) }
+      else { "" }
+    let picked_file = method == "arcImportPick" || (cur.picked_file && cur.scan_req_source == "") ||
+      json::as_bool(json::obj_get(v, "pickedFile").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    let fda_required = access_status == "fda_required"
+    let ask_source = method == "arcImportScan" && cur.step == ARC_STEP_PICK && cur.picked_source_id == "" &&
+      arc_has_multiple_choices(sources)
+    let next_step = if ask_source { ARC_STEP_SOURCE }
+      else if cur.step != 0 && arc_is_access_step_status(access_status) { ARC_STEP_FDA }
+      else if cur.step == ARC_STEP_FDA && !arc_is_access_step_status(access_status) { ARC_STEP_PICK }
+      else { cur.step }
+    let picked_source_id = if ask_source { source_id } else { cur.picked_source_id }
+    let picked_profile_id = if ask_source || cur.picked_profile_id == "store-" { profile_id } else { cur.picked_profile_id }
+    let same_src_access = next_step == ARC_STEP_FDA && cur.source_id == source_id
+    let access_settings_opened = same_src_access && cur.access_settings_opened
+    let access_settings_open_failed = same_src_access && cur.access_settings_open_failed
+    let access_rechecked_blocked = same_src_access && (cur.access_recheck_pending || cur.access_rechecked_blocked)
+    store.arc_off.set(["openTabs"])
+    store.arc_ext_off.set([])
+    store.arc_import.set(ArcImport::{
+      ..cur,
+      step: next_step,
+      phase: if found { ARC_FOUND } else { ARC_MISSING }, held: counts, counts, error: if ok && !found { "nothing to import" } else { "" },
+      extensions: exts, platform: said("platform"),
+      is_default: json::as_bool(json::obj_get(v, "isDefaultBrowser").unwrap_or(json::JsonValue::JNull)).unwrap_or(false),
+      source_id, source_name, source_family, profile_id, profile_name, has_arc_data, keychain_service,
+      cookies_error: ck_err, local_storage_available: ls_available, local_storage_error: ls_err,
+      indexed_db_available: idb_available, indexed_db_error: idb_err,
+      bookmarks_error: bm_err, history_error: hist_err, pw_error: pw_err,
+      site_permissions_error: site_perms_err, spaces_error: sp_err,
+      addresses_existing: 0, addresses_error: addr_err, form_history_skipped: 0, form_history_error: fh_err, search_engines_error: se_err,
+      fda_required, access_status, access_folder, picked_file, access_settings_opened, access_settings_open_failed,
+      access_recheck_pending: false, access_rechecked_blocked,
+      ext_data_available: ext_data_avail, ext_data_error: ext_data_err, ext_data_idb_error: "",
+      ext_replied: false, ext_pending_count: 0, ext_queued: 0, ext_data_imported: 0, ext_data_skipped_installed: 0,
+      ext_data_skipped_existing: 0, ext_data_skipped: 0, ext_data_failed: 0, ext_data_limit_reached: false,
+      open_tabs_available: ot_available, open_tabs_error: ot_err, open_tabs_truncated: 0,
+      sources, picked_source_id, picked_profile_id,
+      active_req_tok: 0, scan_req_source: "", scan_req_profile: "", pending_scan_queued: false, pending_scan_source: "", pending_scan_profile: "", pending_scan_quiet: false,
+    })
+  }
+}
+
+///| The snapshot's `arcImportProgress` (the whole list each time, a kind missing from it still waiting), taken in
+///| while an import is under way: two of Arc's kinds share a pill ("pinned" Spaces', "settings" the archive's), a
+///| skipped one never hiding the other's word.
+pub fn arc_import_progress(store : SidebarStore, words : Array[(String, String, Int)]) -> Unit {
+  let a = store.arc_import.untracked()
+  if a.phase != ARC_IMPORTING && a.phase != ARC_DONE { return }
+  let next : Array[(String, String)] = []
+  for w in words {
+    let key = if w.0 == "pinned" { "spaces" } else if w.0 == "settings" { "archive" }
+      else if w.0 == "localStorage" || w.0 == "indexedDb" { "cookies" }
+      else if w.0 == "boosts" || w.0 == "atcRules" || w.0 == "searchEngines" { "extras" } else { w.0 }
+    let mut at = -1
+    for i in 0..<next.length() { if next[i].0 == key { at = i } }
+    if at < 0 { next.push((key, w.1)) } else if w.1 != "skipped" && (next[at].1 == "skipped" || next[at].1 == "done") { next[at] = (key, w.1) }
+  }
+  signals::batch(fn() { for w in next { arc_say(store, w.0, w.1) } })
+}
+
+// What the window is made of.
+
+fn arc_text(p : view::View, size : Double, s : () -> String, ink : (lg::SurfacePalette) -> Int64, weight~ : Int = 400, lines~ : Int = 1) -> Unit {
+  let _ = <ui::Text in={p} size={size} weight={weight} lines={lines} wrap={lines != 1} color_by=>{ink(lg::surface_in(p))} text_by=>{s()} />
+}
+
+///| A step's title: large, close, in the UI's own face.
+fn arc_title(p : view::View, s : () -> String) -> Unit {
+  let _ = p.box(fn(t : view::View) -> Unit {
+    let _ = t.words_runs(view::Live::By(fn() { [text::span(s(), weight=700)] }), look=view::WordsLook::of(24.0, weight=700, wrap=true))
+    let _ = t.ink(view::Live::By(fn() { lg::surface_in(t).ink }))
+  })
+}
+
+///| A box on, ink filled with a tick in the ground's colour; off, an outline.
+fn arc_check(p : view::View, on : () -> Bool) -> Unit {
+  let _ = p.box(fn(b : view::View) -> Unit {
+    // (first run: round, as the browsers' own ticks are)
+    let _ = b.width(18.0).height(18.0).radius(if arc_on_glass.v { 9.0 } else { 5.0 }).center().shrink(0.0).points(false)
+    .ground(view::Live::By(fn() { if on() { lg::surface_in(b).ink } else { 0L } }))
+    .edge(view::Live::By(fn() { if on() { (0.0, 0L) } else { (1.5, lg::surface_in(b).ink_tertiary) } }))
+    b.show(on, at_once=true, fn(k : view::View) -> Unit {
+      // (on glass a heavier tick than the icons have: drawn)
+      if arc_on_glass.v {
+        let _ = k.over(true).points(false).lines(fn() { [paint::line([(5.0, 9.4), (7.8, 12.2), (13.0, 6.2)], width=2.2, color=lg::surface_in(k).card)] })
+        return
+      }
+      let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_SM, color_by=fn() { lg::surface_in(k).card }, weight=icons::IconWeight::Semibold)
+    })
+  })
+}
+
+///| Whether the import's rows and buttons are glass: only in the onboarding window, whose own ground is the host's
+///| glass (none of Invar's under them); the import dialog is a glass surface itself and keeps them flat.
+let arc_on_glass : signals::Ref[Bool] = signals::ref_new(false)
+
+pub fn arc_glass_on(on : Bool) -> Unit {
+  arc_on_glass.v = on
+}
+
+///| Room a list's viewport leaves round its rows where it runs out to the window's edge: a glass row's rim and
+///| contour are drawn just outside it, and the viewport would cut them.
+let arc_rim_room : Double = 4.0
+
+///| A pane of the window's own glass: a wash of `tint` over what the window already frosts, light caught along its top
+///| edge and a trace along its foot. Not a glass of its own: Invar's glass frosts only what Invar drew under it, which
+///| here is nothing (the desktop behind is the host's to frost), so one laid here would hide the window's glass.
+pub fn arc_pane(v : view::View, tint : () -> Int64, strength~ : () -> Double = fn() { 1.0 }) -> Unit {
+  let _ = v.ground(view::Live::By(fn() { lg::alpha(tint(), strength()) }))
+  .inset_shadows(view::Live::By(fn() {
+    let k = strength() * (if lg::is_dark_in(v) { 0.3 } else { 1.0 })
+    [
+      paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.22 * k), blur=3.0, spread=0.5),
+      paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.75 * k), dy=1.0, blur=0.6),
+      paint::inset_shadow(color=lg::alpha(0xFFFFFFFFL, 0.35 * k), dy=-1.0, blur=0.6),
+    ]
+  }))
+}
+
+///| The controls' glass (the capsule material), `tint` over it.
+fn arc_glass(v : view::View, tint : Int64) -> paint::Glass {
+  paint::Glass::{ ..lg::liquid_capsule_glass(dark=lg::is_dark_in(v)), tint: tint }
+}
+
+///| A pill: rounded, a hairline round it (darker while it is the one that counts), muted while it does not.
+///| What it holds (`body`) in the middle of it, an icon or a box beside two lines on the first.
+///| Pressed, it gives: a little smaller for as long as it is held, back out on release.
+fn arc_gives(v : view::View, down : () -> Bool, by~ : Double = 0.03) -> Unit {
+  let sunk = shell_ui::sk_follow(v, fn() { if down() && !ui::reduced_motion() { 1.0 } else { 0.0 } }, ms=110.0)
+  let _ = v.scale(view::Live::By(fn() { 1.0 - by * sunk() }))
+}
+
+fn arc_pill_look(p : view::View, lit : () -> Bool, hovered : () -> Bool, h : Double, body : (view::View) -> Unit, down~ : () -> Bool = fn() { false }) -> Unit {
+  arc_gives(p, down, by=0.025)
+  let _ = p.box(fn(i : view::View) -> Unit {
+    // (in first run's window its marks sit at the row's middle, a logo's tile at one end and the tick at the other; in
+    // the dialog, on its words' first line)
+    let _ = i.fill().row(true).lines_up(Some(view::Along::Middle)).lines_up_first_line(!arc_on_glass.v).gap(if arc_on_glass.v { 12.0 } else { 10.0 })
+    body(i)
+  })
+  let _ = p.row(true).lines_up(Some(view::Along::Middle)).height(h).padding((14.0, 0.0, 14.0, 0.0)).radius(12.0)
+  if arc_on_glass.v {
+    // (the one that counts whiter, the rest clearer)
+    arc_pane(p, fn() {
+      let k = (if lg::is_dark_in(p) { if lit() { 0.2 } else { 0.07 } } else if lit() { 0.62 } else { 0.26 }) + (if hovered() { if lg::is_dark_in(p) { 0.05 } else { 0.12 } } else { 0.0 })
+      lg::alpha(0xFFFFFFFFL, k)
+    })
+    return
+  }
+  let _ = p
+  .ground(view::Live::By(fn() {
+    let s = lg::surface_in(p)
+    let g = if lit() { s.card } else { shell_ui::shell_mix(s.card, s.card_secondary, 0.6) }
+    if hovered() { shell_ui::shell_mix(g, s.card_secondary, 0.5) } else { g }
+  }))
+  .edge(view::Live::By(fn() { (1.0, if lit() { lg::alpha(lg::surface_in(p).ink, 0.22) } else { lg::surface_in(p).separator }) }))
+}
+
+fn arc_two_lines(p : view::View, top : () -> String, under : () -> String, under_ink : (lg::SurfacePalette) -> Int64, dim : () -> Bool) -> Unit {
+  let _ = p.box(fn(col : view::View) -> Unit {
+    let _ = col.fill().gap(2.0)
+    // (on glass the words are a step heavier: they have less of a ground to stand on)
+    let heavy = arc_on_glass.v
+    arc_text(col, 13.0, top, fn(s) { if dim() { s.ink_tertiary } else { s.ink } }, weight=if heavy { 600 } else { 500 })
+    col.show(fn() { under() != "" }, at_once=true, fn(u : view::View) -> Unit { arc_text(u, 12.0, under, under_ink, weight=if heavy { 500 } else { 400 }) })
+  })
+}
+
+///| A circular single-select indicator: filled ink with a tick when on, hairline ring when off.
+fn arc_radio(p : view::View, on : () -> Bool) -> Unit {
+  let _ = p.box(fn(b : view::View) -> Unit {
+    let _ = b.width(18.0).height(18.0).radius(9.0).center().shrink(0.0).points(false)
+    .ground(view::Live::By(fn() { if on() { lg::surface_in(b).ink } else { 0L } }))
+    .edge(view::Live::By(fn() { if on() { (0.0, 0L) } else { (1.5, lg::surface_in(b).ink_tertiary) } }))
+    b.show(on, at_once=true, fn(k : view::View) -> Unit {
+      // (on glass a heavier tick than the icons have: drawn)
+      if arc_on_glass.v {
+        let _ = k.over(true).points(false).lines(fn() { [paint::line([(5.0, 9.4), (7.8, 12.2), (13.0, 6.2)], width=2.2, color=lg::surface_in(k).card)] })
+        return
+      }
+      let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_SM, color_by=fn() { lg::surface_in(k).card }, weight=icons::IconWeight::Semibold)
+    })
+  })
+}
+
+///| A pill that is a radio-style choice (for browser and profile selection).
+fn arc_choice_pill(g : view::View, icon : String, label : String, under : () -> String, on : () -> Bool, pick : () -> Unit, h~ : Double = 52.0, source_id~ : String = "") -> Unit {
+  let _ = headless::toggle(g, headless::ToggleKind::Button, fn() { label }, on, fn(_) { pick() }, fn(p : view::View, tg : headless::Toggle) -> Unit {
+    let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
+    arc_pill_look(p, on, fn() { tg.hovered() }, h, fn(i : view::View) -> Unit {
+      if source_id != "" {
+        // (the browser's own icon, large, at the row's left; its name in the middle; the mark at the right)
+        let _ = i.box(fn(m : view::View) -> Unit {
+          let _ = m.width(32.0).height(32.0).center().shrink(0.0).points(false)
+          import_source_mark(m, fn() { source_id }, 32.0, 32.0 * 0.6, fn(s) { s.ink_secondary })
+        })
+      } else if icon != "" {
+        let _ = shell_ui::shell_icon(i, icon, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(i).ink })
+      }
+      arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, fn() { false })
+      arc_radio(i, on)
+    }, down=fn() { tg.pressed() })
+  })
+}
+
+///| A pill that is a checkbox: what it is (an icon, its name, how much) and the box.
+fn arc_check_pill(g : view::View, icon : String, label : String, under : () -> String, on : () -> Bool, turn : (Bool) -> Unit, disabled~ : () -> Bool = fn() { false }, h~ : Double = 54.0) -> Unit {
+  let _ = headless::toggle(g, headless::ToggleKind::Checkbox, fn() { label }, on, turn, disabled=disabled, fn(p : view::View, tg : headless::Toggle) -> Unit {
+    let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
+    arc_pill_look(p, on, fn() { tg.hovered() && !disabled() }, h, fn(i : view::View) -> Unit {
+      if icon == "" { arc_check(i, on) } else {
+        let _ = shell_ui::shell_icon(i, icon, size=shell_ui::IC_MD, color_by=fn() { if disabled() { lg::surface_in(i).ink_tertiary } else { lg::surface_in(i).ink } })
+      }
+      arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, disabled)
+      if icon != "" { arc_check(i, on) }
+    }, down=fn() { tg.pressed() && !disabled() })
+  })
+}
+
+///| Busy: the framework's own ring, an arc of it going round (it holds still under reduced motion by itself).
+fn arc_spinner(p : view::View) -> Unit {
+  let _ = lg::liquid_progress_ring_node(p, fn() { None }, size=16.0, stroke=2.0, tint=0x8E8E93FFL, label=fn() { "Importing" })
+}
+
+///| The window's buttons: the main one dark and wide with Return's mark, the other quiet.
+fn arc_button(p : view::View, label : () -> String, press : () -> Unit, main~ : Bool = true, disabled~ : () -> Bool = fn() { false }, w~ : Double = 0.0, keeps~ : Option[view::View] = None, h~ : Double = 42.0, radius~ : Double = 12.0) -> Unit {
+  let _ = headless::button(p, label, fn(_) { if !disabled() { press() } }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
+    let _ = b.row(true).center().lines_up(Some(view::Along::Middle)).gap(8.0).height(h).radius(radius).padding((18.0, 0.0, 18.0, 0.0))
+    .focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent)) }))
+    arc_gives(b, fn() { btn.pressed() && !disabled() }, by=if main { 0.03 } else { 0.0 })
+    let on_glass = arc_on_glass.v
+    if on_glass {
+      let _ = b.glass(view::Live::By(fn() {
+        let d = lg::is_dark_in(b)
+        let off = disabled()
+        let up = btn.hovered() && !off
+        let tint = if main {
+          // (no see-through: the glass's rim and bevel over a full ground)
+          let base = if d { 0xF5F5F7FFL } else { 0x1C1C1EFFL }
+          if off { lg::alpha(base, 0.28) } else if up { shell_ui::shell_mix(base, if d { 0x000000FFL } else { 0xFFFFFFFFL }, 0.12) } else { base }
+        } else {
+          lg::alpha(if d { 0x3A3A3CFFL } else { 0xFFFFFFFFL }, if up { 0.5 } else { 0.32 })
+        }
+        Some(arc_glass(b, tint))
+      }))
+    }
+    let _ = b.ground(view::Live::By(fn() {
+      if on_glass { return 0L }
+      let d = lg::is_dark_in(b)
+      let s = lg::surface_in(b)
+      let base = if main { if d { 0xF5F5F7FFL } else { 0x1C1C1EFFL } } else { shell_ui::shell_mix(s.card, s.card_secondary, 0.85) }
+      let lit = if btn.hovered() && !disabled() { shell_ui::shell_mix(base, if main { if d { 0x000000FFL } else { 0xFFFFFFFFL } } else { s.ink }, if main { 0.12 } else { 0.06 }) } else { base }
+      if disabled() { shell_ui::shell_mix(lit, s.card_secondary, 0.75) } else { lit }
+    }))
+    if w > 0.0 { let _ = b.width(w).shrink(0.0) } else { let _ = b.fill() }
+    let ink = fn(s : lg::SurfacePalette) -> Int64 {
+      // (dark: the glass under a pale button that waits comes out as light as the tertiary ink itself)
+      if disabled() { if on_glass && main && lg::is_dark_in(b) { 0x1C1C1E99L } else { s.ink_tertiary } } else if main { if lg::is_dark_in(b) { 0x1C1C1EFFL } else { 0xFFFFFFFFL } } else { s.ink_secondary }
+    }
+    arc_text(b, 14.0, label, ink, weight=600)
+    // (the step's way on takes the focus as it comes to be pressed, unless one of the step's own has it: Return
+    // presses it, Tab goes on from it)
+    if main {
+      b.reacts(fn() { (disabled(), label()) }, fn(now : (Bool, String)) {
+        if !now.0 { signals::after_flush(fn() { if b.alive() && !(match keeps { Some(k) => k.has_focus_within(); None => false }) { let _ = b.ask_focus() } }) }
+      })
+    }
+    // (Return presses it: the key as the menus draw theirs, in the button's own shade, the window's opposite)
+    if main {
+      let _ = b.box(fn(key : view::View) -> Unit {
+        lg::provide_dark_by(key, fn() { Some(!lg::is_dark_in(b)) })
+        let _ = key.points(false).alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
+        shell_ui::sk_keys(key, ["↵"], compact=true)
+      })
+    }
+  })
+}
+
+///| A quiet link under the buttons (`min_w`: as wide as the longest of its words, so what stands beside it holds still).
+fn arc_link(p : view::View, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, min_w~ : Double = 0.0) -> Unit {
+  let _ = headless::button(p, label, fn(_) { press() }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
+    let _ = b.padding((6.0, 3.0, 6.0, 3.0)).radius(6.0)
+    .focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent)) }))
+    if min_w > 0.0 { let _ = b.min_width(min_w).center() }
+    arc_text(b, 12.5, label, fn(s) { if disabled() { s.ink_tertiary } else if btn.hovered() { s.ink } else { s.ink_secondary } }, weight=500)
+  })
+}
+
+///| A step: its title, a line under it, what it holds (growing), its buttons along the foot.
+fn arc_page(left : view::View, when : () -> Bool, title : () -> String, line : () -> String, key~ : () -> String = fn() { "" }, body : (view::View) -> Unit, foot : (view::View) -> Unit) -> Unit {
+  left.show(when, at_once=true, fn(page : view::View) -> Unit {
+    let _ = page.fill()
+    // Each step comes in from the right as the one before it goes (and again when what it is about, `key`, changes).
+    let come = signals::signal(0.0)
+    let turn = signals::ref_new(0)
+    let enter = fn() {
+      turn.v = turn.v + 1
+      let mine = turn.v
+      ob_run(page, page.cause_at(), 380.0, fn(u) { if turn.v == mine { come.set(ob_spring(u, k=7.0)) } }, fn() { () })
+    }
+    if ui::reduced_motion() { come.set(1.0) } else { enter(); page.reacts(key, fn(_) { enter() }) }
+    let on_glass = arc_on_glass.v
+    let _ = page.alpha(view::Live::By(fn() { ob_smooth(0.0, 0.7, come.get()) }))
+    .offset(view::Live::By(fn() {
+      let d = 1.0 - come.get()
+      if on_glass { (0.0, 12.0 * d) } else { (28.0 * d, 0.0) }
+    }))
+    arc_title(page, title)
+    let _ = page.box(fn(l : view::View) -> Unit {
+      let _ = l.padding((0.0, 10.0, 0.0, 0.0)).row(true).gap(8.0).lines_up(Some(view::Along::Middle))
+      arc_text(l, 14.0, line, fn(s) { s.ink_secondary }, lines=3)
+    })
+    let _ = page.box(fn(b : view::View) -> Unit {
+      let _ = b.fill().padding((0.0, 20.0, 0.0, 14.0))
+      body(b)
+    })
+    let _ = page.box(fn(f : view::View) -> Unit {
+      let _ = f.row(true).gap(10.0).lines_up(Some(view::Along::Middle)).shrink(0.0)
+      foot(f)
+    })
+  })
+}
+
+let arc_card_w : Double = 256.0
+let arc_art_h : Double = 112.0
+let arc_card_h : Double = 236.0
+
+// What the step is about, drawn: the empty tab's card's blueprint, and the cards that stand on the window's picture
+// (import_art.pion).
+
+///| The blueprint's lines in one ink (faint lines mixed into the ground: an alpha line beads where its pieces meet): a
+///| grid, a dashed centre line, guide circles and chevrons.
+fn arc_art(ink : Int64, ground : Int64) -> Array[paint::Line] {
+  let pi = 3.141592653589793
+  let faint = fn(t : Double) { shell_ui::shell_mix(ground, ink, t) }
+  let out : Array[paint::Line] = []
+  for i in 1..<8 { out.push(paint::line([(i.to_double() * 32.0, 0.0), (i.to_double() * 32.0, arc_art_h)], width=0.5, color=faint(0.12))) }
+  for i in 1..<4 { out.push(paint::line([(0.0, i.to_double() * 28.0), (arc_card_w, i.to_double() * 28.0)], width=0.5, color=faint(0.12))) }
+  for i in 0..<32 { out.push(paint::line([(i.to_double() * 8.0, 56.0), (i.to_double() * 8.0 + 4.0, 56.0)], width=0.75, color=faint(0.3))) }
+  for cx in [60.0, 174.0] { out.push(paint::line(paint::arc(cx, 56.0, 36.0, from=0.0, sweep=2.0 * pi), width=0.75, color=faint(0.16))) }
+  for x in [105.0, 114.0, 123.0] { out.push(paint::line([(x, 48.0), (x + 6.0, 56.0), (x, 64.0)], width=1.5, color=faint((x - 93.0) / 30.0))) }
+  out
+}
+
+///| The blueprint: the source browser's mark, then Zan's icon, as large.
+fn arc_blueprint_for(p : view::View, source_id : () -> String) -> Unit {
+  let _ = p.height(arc_art_h).width(arc_card_w).lines(fn() { arc_art(lg::surface_in(p).ink_secondary, lg::surface_in(p).card) })
+  let _ = p.box(fn(m : view::View) -> Unit {
+    let _ = m.over(true, edges=(Some(38.0), Some(34.0), None, None)).width(44.0).height(44.0).center().points(false)
+    import_source_mark(m, source_id, 44.0, 28.0, fn(s) { s.ink_secondary })
+  })
+  let _ = p.box(fn(m : view::View) -> Unit {
+    let _ = m.over(true, edges=(Some(152.0), Some(34.0), None, None)).points(false)
+    let _ = zan_logo_view(m, 44.0)
+  })
+}
+
+///| A card standing on the window's picture (the step's own is drawn in it).
+fn arc_float(art : view::View, x_by : () -> Double, y_by : () -> Double, w : Double, h : Double, r : Double, aw : () -> Double, ah : () -> Double, body : (view::View) -> Unit) -> Unit {
+  let _ = art.box(fn(c : view::View) -> Unit {
+    let _ = c.over_at(fn() { (Some(x_by()), Some(y_by()), None, None) }).width(w).height(h).radius(r).clips(true)
+    .ground(view::Live::By(fn() { lg::surface_in(c).card }))
+    .edge(view::Live::By(fn() { (1.0, lg::surface_in(c).separator) }))
+    .shadow(view::Live::By(fn() {
+      let bx = x_by()
+      let by = y_by()
+      let room = bx.min(aw() - bx - w).min(by.min(ah() - by - h))
+      shell_ui::shell_float_shadow(lg::is_dark_in(c), room=room)
+    }))
+    body(c)
+  })
+}
+
+///| The keychain's question as the Mac asks it, its Always Allow marked.
+fn arc_keychain_sketch(c : view::View, service : () -> String) -> Unit {
+  let _ = c.padding((18.0, 16.0, 18.0, 16.0)).gap(8.0)
+  arc_text(c, 11.5, fn() { "Zan wants to use your confidential information stored in “" + service() + "” in your keychain." }, fn(s) { s.ink }, weight=600, lines=3)
+  arc_text(c, 10.5, fn() { "To allow this, enter the “login” keychain password." }, fn(s) { s.ink_secondary }, lines=2)
+  let _ = c.box(fn(f : view::View) -> Unit {
+    let _ = f.height(22.0).radius(5.0).ground(view::Live::By(fn() { lg::surface_in(f).card }))
+    .edge(view::Live::By(fn() { (2.0, lg::alpha(lg::surface_in(f).accent, 0.55)) }))
+  })
+  let _ = c.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).gap(6.0).padding((0.0, 6.0, 0.0, 0.0))
+    for k in [("Always Allow", true), ("Deny", false), ("Allow", false)] {
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.padding((10.0, 4.0, 10.0, 4.0)).radius(6.0)
+        .ground(view::Live::By(fn() { lg::surface_in(b).card_secondary }))
+        .edge(view::Live::By(fn() { if k.1 { (2.0, lg::surface_in(b).accent) } else { (0.0, 0L) } }))
+        arc_text(b, 10.5, fn() { k.0 }, fn(s) { s.ink }, weight=500)
+      })
+      if k.1 { let _ = row.box(fn(gap : view::View) -> Unit { let _ = gap.fill() }) }
+    }
+  })
+}
+
+///| macOS System Settings > Privacy & Security > Files & Folders > Zan detail sheet with the source browser toggled on.
+fn arc_app_data_sketch(c : view::View, source_id : () -> String, folder : () -> String) -> Unit {
+  let _ = c.padding((16.0, 16.0, 16.0, 16.0)).gap(8.0)
+  arc_text(c, 10.5, fn() { "Files & Folders" }, fn(s) { s.ink_secondary }, weight=500)
+  arc_text(c, 13.0, fn() { "Zan" }, fn(s) { s.ink }, weight=600)
+  arc_text(c, 10.5, fn() { "Access to Protected Folders" }, fn(s) { s.ink_secondary }, weight=500)
+  let _ = c.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).lines_up(Some(view::Along::Middle)).gap(8.0).padding((10.0, 10.0, 10.0, 10.0)).radius(10.0)
+    .ground(view::Live::By(fn() { lg::surface_in(row).card_secondary }))
+    .edge(view::Live::By(fn() { (1.5, lg::alpha(lg::surface_in(row).accent, 0.55)) }))
+    let _ = row.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(20.0).height(20.0).center().shrink(0.0).points(false)
+      source_icon_view(ic, source_id, 20.0, fallback_size=14.0, fallback_ink=fn(s) { s.ink_secondary })
+    })
+    let _ = row.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.fill()
+      arc_text(lbl, 12.0, folder, fn(s) { s.ink }, weight=600)
+    })
+    let _ = row.box(fn(sw : view::View) -> Unit {
+      let _ = sw.width(30.0).height(18.0).radius(9.0).row(true).lines_up(Some(view::Along::Middle)).padding((14.0, 2.0, 2.0, 2.0))
+      .ground(view::Live::By(fn() { lg::surface_in(sw).accent }))
+      let _ = sw.box(fn(knob : view::View) -> Unit {
+        let _ = knob.width(14.0).height(14.0).radius(7.0).ground(view::Live::By(fn() { 0xFFFFFFFFL }))
+      })
+    })
+  })
+}
+
+///| macOS System Settings > Privacy & Security > Full Disk Access sketch with Zan toggled on.
+fn arc_fda_sketch(c : view::View) -> Unit {
+  let _ = c.padding((18.0, 16.0, 18.0, 16.0)).gap(10.0)
+  arc_text(c, 10.5, fn() { "Privacy & Security" }, fn(s) { s.ink_secondary }, weight=500)
+  arc_text(c, 13.0, fn() { "Full Disk Access" }, fn(s) { s.ink }, weight=600)
+  let _ = c.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).lines_up(Some(view::Along::Middle)).gap(10.0).padding((12.0, 10.0, 12.0, 10.0)).radius(10.0)
+    .ground(view::Live::By(fn() { lg::surface_in(row).card_secondary }))
+    .edge(view::Live::By(fn() { (1.5, lg::alpha(lg::surface_in(row).accent, 0.55)) }))
+    let _ = row.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.fill()
+      arc_text(lbl, 12.0, fn() { "Zan" }, fn(s) { s.ink }, weight=600)
+    })
+    let _ = row.box(fn(sw : view::View) -> Unit {
+      let _ = sw.width(30.0).height(18.0).radius(9.0).row(true).lines_up(Some(view::Along::Middle)).padding((14.0, 2.0, 2.0, 2.0))
+      .ground(view::Live::By(fn() { lg::surface_in(sw).accent }))
+      let _ = sw.box(fn(knob : view::View) -> Unit {
+        let _ = knob.width(14.0).height(14.0).radius(7.0).ground(view::Live::By(fn() { 0xFFFFFFFFL }))
+      })
+    })
+  })
+  arc_text(c, 10.5, fn() { "Reopen Zan if macOS asks." }, fn(s) { s.ink_secondary }, lines=2)
+}
+
+///| A toolbar with the extensions' place in it.
+fn arc_toolbar_sketch(c : view::View) -> Unit {
+  let _ = c.padding((16.0, 16.0, 16.0, 16.0)).gap(14.0)
+  let _ = c.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(true).gap(8.0).lines_up(Some(view::Along::Middle))
+    let _ = bar.box(fn(a : view::View) -> Unit {
+      let _ = a.fill().height(26.0).radius(13.0).row(true).gap(6.0).padding((10.0, 0.0, 10.0, 0.0)).lines_up(Some(view::Along::Middle))
+      .ground(view::Live::By(fn() { lg::surface_in(a).card_secondary }))
+      let _ = shell_ui::shell_icon(a, shell_ui::ICON_GLOBE, size=shell_ui::IC_SM, color_by=fn() { lg::surface_in(a).ink_secondary })
+      arc_text(a, 11.0, fn() { "example.com" }, fn(s) { s.ink_secondary })
+    })
+    for k in [(shell_ui::ICON_LOCK, false), (shell_ui::ICON_GRID, true)] {
+      let _ = bar.box(fn(b : view::View) -> Unit {
+        let _ = b.width(26.0).height(26.0).radius(8.0).center()
+        .ground(view::Live::By(fn() { if k.1 { lg::surface_in(b).accent_tint } else { lg::surface_in(b).card_secondary } }))
+        let _ = shell_ui::shell_icon(b, k.0, size=shell_ui::IC_SM, color_by=fn() { if k.1 { lg::surface_in(b).accent } else { lg::surface_in(b).ink_secondary } })
+      })
+    }
+  })
+  for w in [0.82, 0.64, 0.74] {
+    let _ = c.box(fn(l : view::View) -> Unit {
+      let _ = l.height(8.0).width(220.0 * w).radius(4.0).ground(view::Live::By(fn() { lg::surface_in(l).card_secondary }))
+    })
+  }
+}
+
+///| The window's right side: the picture (`aw` wide, `h` high), and on it, for a step that asks something, what it asks.
+fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : () -> Double) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let step = fn() { st().step }
+  let cx = fn() { aw() / 2.0 }
+  let cy = fn() { h() * 0.5 }
+  let active_source_id = fn() -> String {
+    let a = st()
+    if a.step == ARC_STEP_SOURCE {
+      if a.picked_source_id != "" { a.picked_source_id } else { a.source_id }
+    } else {
+      a.source_id
+    }
+  }
+  import_dusk(art, aw, h, active_source_id,
+    fn() { step() == ARC_STEP_SOURCE || step() == ARC_STEP_PICK || step() == ARC_STEP_IMPORT || step() == ARC_STEP_DONE },
+    fn() { step() == ARC_STEP_IMPORT && st().phase == ARC_IMPORTING && !ui::reduced_motion() },
+    fn() { step() == ARC_STEP_DONE || (step() == ARC_STEP_IMPORT && st().phase == ARC_DONE) })
+  art.show(fn() { step() == ARC_STEP_KEYCHAIN }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 94.0 }, 264.0, 188.0, 14.0, aw, h, fn(c : view::View) -> Unit {
+      arc_keychain_sketch(c, fn() { st().keychain_service })
+    })
+  })
+  art.show(fn() { step() == ARC_STEP_FDA && st().access_status == "app_data_denied" }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 72.0 }, 264.0, 144.0, 14.0, aw, h, fn(c : view::View) -> Unit {
+      arc_app_data_sketch(c, fn() { st().source_id }, fn() { st().access_folder })
+    })
+  })
+  art.show(fn() { step() == ARC_STEP_FDA && st().access_status != "app_data_denied" }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 94.0 }, 264.0, 188.0, 14.0, aw, h, arc_fda_sketch)
+  })
+  art.show(fn() { step() == ARC_STEP_EXTENSIONS }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 72.0 }, 264.0, 144.0, 16.0, aw, h, arc_toolbar_sketch)
+  })
+}
+
+///| The window: in the middle of its own (Settings' place), 800 by 500 at most, the left for the step, the right its
+///| picture; ×, Escape or the scrim close it, Return goes on.
+pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : () -> Bool, dark : () -> Bool, close : () -> Unit) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let step = fn() { st().step }
+  root.show(open, leave=shell_ui::MO_DIALOG_OUT_MS, fn(wrap : view::View) -> Unit {
+    lg::provide_dark_by(wrap, fn() { Some(dark()) })
+    let rev = shell_ui::shell_dialog_reveal(wrap, true)
+    let close_now = shell_ui::shell_closes(wrap, close)
+    let _ = wrap.over(true).center()
+    let _ = wrap.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim.over(true).ground(view::Live::By(fn() { lg::alpha(if lg::is_dark_in(scrim) { 0x00000066L } else { 0x0000002EL }, rev.shown_on(scrim)) }))
+    })
+    let body = wrap.box(fn(b : view::View) -> Unit { let _ = b.over(true).center() })
+    let w = fn() { (root.window_w() - 48.0).min(800.0) }
+    let h = fn() { (root.window_h() - 48.0).min(500.0) }
+    let wide = fn() { w() >= 720.0 }
+    let lw = fn() { if wide() { (w() * 0.6).floor() } else { w() } }
+    // (while it writes, the scrim and Escape close nothing, and there is no ×: no slip taken for a cancel)
+    let busy = fn() { st().phase == ARC_IMPORTING }
+    let dlg_label = fn() {
+      let a = st()
+      if a.step == ARC_STEP_SOURCE { "Import from another browser" } else { arc_from_title(a) }
+    }
+    let _ = headless::dialog(body, dlg_label, open, fn() { if !signals::untracked(busy) { close_now() } }, fn(dlg : view::View, _d : headless::Dialog) -> Unit {
+      rev.grows(dlg)
+      let _ = dlg.width(view::Live::By(fn() { Some(w()) })).height(view::Live::By(fn() { Some(h()) }))
+      let card = lg::surface_card_node(dlg, fn(c : view::View) -> Unit {
+        c.show(wide, at_once=true, fn(art : view::View) -> Unit {
+          let _ = art.over_at(fn() { (Some(lw()), Some(dusk_inset), Some(dusk_inset), Some(dusk_inset)) }).radius(dusk_radius).clips(true).points(false)
+          arc_art_side(art, store, fn() { w() - lw() - dusk_inset }, fn() { h() - 2.0 * dusk_inset })
+        })
+        let _ = c.box(fn(left : view::View) -> Unit {
+          let _ = left.width(view::Live::By(fn() { Some(lw()) })).height(view::Live::By(fn() { Some(h()) })).min_height(0.0).shrink(0.0).padding((36.0, 44.0, 36.0, 26.0))
+          arc_glass_on(false)
+          arc_steps(left, store, close_now)
+        })
+        c.show(fn() { !busy() }, at_once=true, fn(x : view::View) -> Unit {
+          // (over the picture it is on the night sky, whichever way the window is)
+          lg::provide_dark_by(x, fn() { Some(wide() || dark()) })
+          let _ = x.over(true, edges=(None, Some(20.0), Some(20.0), None)).radius(shell_ui::SP_8)
+          .ground(fn() { if wide() { 0xFFFFFF1FL } else { 0L } })
+          let _ = shell_ui::sk_icon_button(x, fn() { "Close " + dlg_label() }, "", shell_ui::ICON_CLOSE, close_now)
+        })
+      }, radius=20.0, pad=0.0, elevated=true, label=dlg_label)
+      let _ = shell_ui::shell_card_rim(card).fill().row(true).clips(true)
+    })
+  })
+}
+
+let arc_choose_line : String = "Choose the browsers to bring your data from. Your files stay untouched."
+
+fn arc_from_title(a : ArcImport) -> String {
+  if a.source_id == "" { "Import from another browser" } else { "Import from " + a.source_name }
+}
+
+///| The steps (each shown only when it has something to say).
+///| `edge`: how much room there is between the steps and the window's right edge; their lists run out through it, so
+/// a list's scroll bar stands at the window's edge and not in among the rows.
+fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ : Double = 0.0) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let step = fn() { st().step }
+  let next = fn() { arc_import_next(store, close) }
+  // 0. Choose browser and profile (skipped when only one browser with one profile is detected).
+  arc_page(left, fn() { step() == ARC_STEP_SOURCE }, fn() { "Import from another browser" },
+    fn() { arc_choose_line }, fn(b : view::View) -> Unit {
+    let sources = signals::untracked(fn() { st().sources })
+    let is_mac = signals::untracked(fn() { st().platform }) == "macos"
+    // Isolate per-pill selection reads via Keyed so clicking a browser/profile does not fan out on `store.arc_import`.
+    let picked_s : signals::Keyed[String] = signals::keyed()
+    picked_s.set(signals::untracked(fn() { arc_picked_sources(st()) }))
+    let viewport_1 = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+      if edge > 0.0 { let _ = sc.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
+      let _ = sc.grid(fn() { sources.length() }, min_col_w=150.0, gap=8.0, max_cols=1, fn(cell : view::View, i : Int) -> Unit {
+        let s = sources[i]
+        let under = if s.has_arc_data { "All profiles" }
+          else if s.profiles.length() > 1 { arc_plural(s.profiles.length(), "profile") }
+          // (macOS lists a browser by its folder until it is looked through: that is no name to show)
+          else if is_mac && (s.profiles.length() == 0 || s.profiles[0].name == "Default" || s.profiles[0].name == s.profiles[0].id) { "" }
+          else if s.profiles.length() == 1 && s.profiles[0].name != "" { s.profiles[0].name }
+          else { "Default" }
+        // (any number of them: each ticked one gets its own steps, in the order listed)
+        arc_choice_pill(cell, "", s.name, fn() { under }, fn() { picked_s.has(s.id) }, fn() {
+          let a = store.arc_import.get()
+          let was = arc_picked_sources(a)
+          let now : Array[String] = []
+          for o in a.sources { if (o.id == s.id) != was.contains(o.id) { now.push(o.id) } }
+          picked_s.set(now)
+          store.arc_import.set(ArcImport::{ ..a, picked_sources: now, picked_source_id: if now.length() > 0 { now[0] } else { "" }, picked_profile_id: "" })
+        }, h=54.0, source_id=s.id)
+      })
+    })
+    if edge > 0.0 { let _ = viewport_1.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
+  }, fn(f : view::View) -> Unit {
+    // (first run: with none ticked there is nothing to bring, and the same button leaves without importing)
+    let skips = arc_on_glass.v
+    let none = fn() { st().picked_source_id == "" }
+    arc_button(f, fn() { if skips && none() { "Skip" } else { "Continue" } }, fn() { if skips && none() { close() } else { next() } }, keeps=Some(left), disabled=fn() { !skips && none() })
+  })
+  // 1. What to bring over.
+  arc_page(left, fn() { step() == ARC_STEP_PICK }, fn() { arc_from_title(st()) }, fn() {
+    let a = st()
+    let src = a.source_name
+    if a.phase == ARC_MISSING {
+      if a.access_status == "source_locked" { "Close " + src + " and try again." }
+      else if a.access_status == "permission_denied" {
+        if a.access_folder != "" {
+          "In System Settings →\u{a0}Privacy & Security →\u{a0}Files & Folders, click (i) next to Zan and turn on " + a.access_folder.replace(" ", "\u{a0}") + ", then try again."
+        } else {
+          "Zan can’t read " + src + "’s data right now."
+        }
+      } else if arc_has_any_scan_error(a) { "Zan couldn’t read some " + src + " data." }
+      else if a.error == "nothing to import" && !a.has_arc_data { "There’s nothing to bring over from " + src + "." }
+      else if a.has_arc_data { "Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder." }
+      else { src + "’s data wasn’t found here." }
+    } else if a.phase == ARC_IDLE && a.error != "" {
+      if arc_has_category_reason_copy(a.error) { "Zan can’t read " + src + "’s data right now." }
+      else { src + "’s data could not be read (" + a.error + ")." }
+    }
+    else if a.source_id == "" { arc_choose_line }
+    else { "Pick what to bring over. Your files in " + src + " stay untouched." }
+  }, key=fn() { st().source_id }, fn(b : view::View) -> Unit {
+    // Which of its profiles (reactive so newly unlocked multi-profile sources rebuild the picker automatically).
+    let active_profs = fn() -> Array[ImportSourceProfile] {
+      let a = st()
+      if a.has_arc_data { return [] }
+      match arc_find_source(a.sources, a.source_id) {
+        Some(s) => if s.profiles.length() > 1 { s.profiles } else { [] }
+        None => []
+      }
+    }
+    b.show(fn() { active_profs().length() > 1 }, at_once=true, fn(sec : view::View) -> Unit {
+      let _ = sec.padding((0.0, 0.0, 0.0, 14.0)).gap(6.0).shrink(0.0)
+      arc_text(sec, 12.0, fn() { "Profile" }, fn(p) { p.ink_secondary }, weight=500)
+      let _ = sec.grid(fn() { active_profs().length() }, min_col_w=96.0, gap=8.0, max_cols=3, fn(cell : view::View, j : Int) -> Unit {
+        let prof_at = fn() -> ImportSourceProfile {
+          let ps = active_profs()
+          if j < ps.length() { ps[j] } else { ImportSourceProfile::{ id: "", name: "" } }
+        }
+        let _ = headless::toggle(cell, headless::ToggleKind::Button, fn() { prof_at().name }, fn() { st().profile_id == prof_at().id }, fn(_) {
+          let a = store.arc_import.get()
+          let p = prof_at()
+          if p.id != "" && a.profile_id != p.id && a.phase != ARC_IMPORTING {
+            match arc_find_source(a.sources, a.source_id) {
+              Some(s) => arc_begin_source(store, a, s, a.queue, profile=p.id)
+              None => ()
+            }
+          }
+        }, fn(p : view::View, tg : headless::Toggle) -> Unit {
+          let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
+          arc_pill_look(p, fn() { st().profile_id == prof_at().id }, fn() { tg.hovered() }, 40.0, fn(i : view::View) -> Unit {
+            arc_two_lines(i, fn() { prof_at().name }, fn() { "" }, fn(s) { s.ink_secondary }, fn() { false })
+            arc_radio(i, fn() { st().profile_id == prof_at().id })
+          }, down=fn() { tg.pressed() })
+        })
+      })
+    })
+    b.show(fn() { st().phase == ARC_SCANNING }, at_once=true, fn(r : view::View) -> Unit {
+      let _ = r.row(true).gap(8.0).lines_up(Some(view::Along::Middle))
+      arc_spinner(r)
+      arc_text(r, 13.0, fn() { let a = st(); if a.source_id == "" { "Looking for your browsers…" } else { "Looking for " + a.source_name + "’s data…" } }, fn(s) { s.ink_secondary })
+    })
+    b.show(fn() { st().phase == ARC_FOUND }, at_once=true, fn(g0 : view::View) -> Unit {
+      let _ = g0.fill()
+      let kinds = signals::untracked(fn() { arc_kinds_for_source(st()) })
+      let viewport_2 = shell_ui::shell_scroll_box(g0, fn(g : view::View) -> Unit {
+      if edge > 0.0 { let _ = g.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
+      let _ = g.grid(fn() { kinds.length() }, min_col_w=170.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+        let k = kinds[i]
+        // (what the source holds stays as found while it shows; the pill reads its own switch alone)
+        let c = signals::untracked(fn() { st().held })
+        let none = signals::untracked(fn() { !arc_kind_available(st(), k.0) })
+        let scan_err = if k.0 == "cookies" { signals::untracked(fn() { st().cookies_error }) } else { "" }
+        let ls_scan_err = if k.0 == "cookies" { signals::untracked(fn() { st().local_storage_error }) } else { "" }
+        let idb_scan_err = if k.0 == "cookies" { signals::untracked(fn() { st().indexed_db_error }) } else { "" }
+        let bm_scan_err = if k.0 == "bookmarks" { signals::untracked(fn() { st().bookmarks_error }) } else { "" }
+        let hist_scan_err = if k.0 == "history" { signals::untracked(fn() { st().history_error }) } else { "" }
+        let pw_scan_err = if k.0 == "passwords" { signals::untracked(fn() { st().pw_error }) } else { "" }
+        let sp_scan_err = if k.0 == "sitePermissions" { signals::untracked(fn() { st().site_permissions_error }) } else { "" }
+        let spaces_scan_err = if k.0 == "spaces" { signals::untracked(fn() { st().spaces_error }) } else { "" }
+        let addr_scan_err = if k.0 == "addresses" { signals::untracked(fn() { st().addresses_error }) } else { "" }
+        let fh_scan_err = if k.0 == "formHistory" { signals::untracked(fn() { st().form_history_error }) } else { "" }
+        let se_scan_err = if k.0 == "extras" { signals::untracked(fn() { st().search_engines_error }) } else { "" }
+        let ot_scan_err = if k.0 == "openTabs" { signals::untracked(fn() { st().open_tabs_error }) } else { "" }
+        let under = if none {
+          if scan_err != "" { arc_cookie_reason(scan_err) }
+          else if ls_scan_err != "" { arc_ls_reason(ls_scan_err) }
+          else if idb_scan_err != "" { arc_idb_reason(idb_scan_err) }
+          else if bm_scan_err != "" { arc_bookmarks_reason(bm_scan_err) }
+          else if hist_scan_err != "" { arc_history_reason(hist_scan_err) }
+          else if pw_scan_err != "" { arc_passwords_reason(pw_scan_err) }
+          else if sp_scan_err != "" { arc_site_perms_reason(sp_scan_err) }
+          else if spaces_scan_err != "" { arc_spaces_reason(spaces_scan_err) }
+          else if addr_scan_err != "" { arc_addresses_reason(addr_scan_err) }
+          else if fh_scan_err != "" { arc_form_history_reason(fh_scan_err) }
+          else if se_scan_err != "" { arc_search_engines_reason(se_scan_err) }
+          else if ot_scan_err != "" { arc_open_tabs_reason(ot_scan_err) }
+          else { "None found" }
+        } else if k.0 == "cookies" { "Stay signed in" }
+        else if k.0 == "openTabs" { "From last session" }
+        else { arc_kind_value(c, k.0) }
+        arc_check_pill(cell, k.2, k.1, fn() { under }, fn() { !none && !store.arc_off.has(k.0) }, fn(on : Bool) -> Unit {
+            if on { store.arc_off.remove(k.0) } else { store.arc_off.add(k.0) }
+          }, disabled=fn() { none }, h=50.0)
+      })
+      })
+      if edge > 0.0 { let _ = viewport_2.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
+    })
+  }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() {
+      let a = st()
+      if a.phase == ARC_MISSING && a.has_arc_data && a.access_status == "" && !arc_has_any_scan_error(a) { "Choose StorableSidebar.json…" }
+      else if !a.has_arc_data && arc_found_empty(a) {
+        if arc_leaves(a) { "Done" } else { "Skip " + a.source_name }
+      }
+      else if a.phase == ARC_MISSING || a.phase == ARC_IDLE { "Try Again" }
+      else if a.phase == ARC_SCANNING { "Looking…" } else if arc_asks_keychain(store, a) { "Continue" } else { "Import" }
+    }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING || (st().phase == ARC_FOUND && !arc_any_on(store, st())) })
+  })
+  // Empty non-Arc profile: primary button advances, Try Again stays available below as a quiet link.
+  left.show(fn() {
+    let a = st()
+    a.step == ARC_STEP_PICK && !a.has_arc_data && arc_found_empty(a)
+  }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
+    arc_link(l, fn() { "Try Again" }, fn() { arc_rescan(store, store.arc_import.get()) })
+  })
+  // (more ticked sources wait their turn: this one can be passed by. So can the last of them where nothing was found
+  // of it: on to what the others brought, or out, where none brought anything. First run has no other way out)
+  left.show(fn() {
+    let a = st()
+    a.step == ARC_STEP_PICK && a.phase != ARC_SCANNING && (a.has_arc_data || !arc_found_empty(a)) && (a.queue.length() > 0 || (a.phase != ARC_FOUND && (a.plan.length() > 0 || arc_on_glass.v)))
+  }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
+    arc_link(l, fn() { "Skip " + st().source_name }, fn() { arc_skip(store, close) })
+  })
+  left.show(fn() { step() == ARC_STEP_PICK && st().phase == ARC_FOUND && st().queue.length() == 0 && (st().has_arc_data || arc_has_multiple_choices(st().sources)) }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
+    arc_link(l, fn() { if arc_has_multiple_choices(st().sources) { "Choose another browser" } else { "Choose another folder…" } }, fn() {
+      let a = store.arc_import.get()
+      if arc_has_multiple_choices(a.sources) {
+        store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: a.profile_id, picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
+      } else {
+        arc_import_pick(store)
+      }
+    })
+  })
+  // 2. The Mac's keychain (covers passwords, cookies, or both — macOS prompts at most once).
+  arc_page(left, fn() { step() == ARC_STEP_KEYCHAIN }, fn() {
+    let a = st()
+    "Allow access to " + a.source_name + " " + arc_keychain_copy(store, a).0
+  }, fn() {
+    "Your Mac asks next for the password you log in with. Enter it, then click Always Allow. " +
+      arc_keychain_copy(store, st()).1 + " stay on this Mac."
+  }, fn(_b) { () }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { arc_keychain_copy(store, st()).2 }, fn() { arc_run(store, true) }, main=false, w=150.0)
+    arc_button(f, fn() { "Continue" }, next, keeps=Some(left))
+  })
+  // 2b. macOS System Settings guidance: Files & Folders for non-Safari App Data, Full Disk Access for Safari.
+  // Uses a single full-width primary button (fits 324pt onboarding glass) that flips to Check Again after opening Settings.
+  arc_page(left, fn() { step() == ARC_STEP_FDA }, fn() {
+    let a = st()
+    if a.access_status == "app_data_denied" { "Import from " + a.source_name } else { "Let Zan read Safari data" }
+  }, fn() {
+    let a = st()
+    if a.access_status == "app_data_denied" {
+      // (its name kept on one line; an arrow with what it leads to)
+      let folder = a.access_folder.replace(" ", "\u{a0}")
+      if a.access_settings_open_failed {
+        "Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Files & Folders →\u{a0}Zan →\u{a0}" + folder + "."
+      } else if a.access_rechecked_blocked {
+        "Still blocked. In Files & Folders, click (i) next to Zan and turn on " + folder + ". If it’s already on, quit and reopen Zan."
+      } else {
+        "In Files & Folders, click (i) next to Zan and turn on " + folder + "."
+      }
+    } else if a.access_settings_open_failed {
+      "Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Full Disk Access and turn on Zan."
+    } else if a.access_rechecked_blocked {
+      "Still blocked. Turn on Zan in Full Disk Access, then check again."
+    } else {
+      "macOS protects Safari’s data. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again."
+    }
+  }, fn(_b) { () }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() {
+      let a = st()
+      if a.access_settings_opened {
+        if a.phase == ARC_SCANNING { "Checking…" } else { "Check Again" }
+      } else {
+        "Open System Settings"
+      }
+    }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING })
+  })
+  left.show(fn() { step() == ARC_STEP_FDA }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).gap(14.0).padding((0.0, 8.0, 0.0, 0.0)).center()
+    // (a check under way: each stays in its place, and waits for the answer)
+    let checking = fn() { st().phase == ARC_SCANNING }
+    arc_link(l, fn() {
+      let a = st()
+      if a.access_settings_opened { "Open System Settings" }
+      else if a.phase == ARC_SCANNING { "Checking…" }
+      else { "Check Again" }
+    }, fn() {
+      let a = store.arc_import.get()
+      if a.access_settings_opened { arc_open_access_settings(store, a) } else { arc_recheck_access(store) }
+    }, disabled=checking, min_w=148.0)
+    // (one way on beside it, never both: with three links the row outgrows the page at a longer browser's name)
+    let skips = fn() { let a = st(); arc_on_glass.v || a.queue.length() > 0 || a.plan.length() > 1 }
+    l.show(skips, at_once=true, fn(s : view::View) -> Unit {
+      arc_link(s, fn() { "Skip " + st().source_name }, fn() { arc_skip(store, close) }, disabled=checking)
+    })
+    l.show(fn() { !skips() && arc_has_multiple_choices(st().sources) }, at_once=true, fn(c : view::View) -> Unit {
+      arc_link(c, fn() { "Choose another browser" }, fn() {
+        let a = store.arc_import.get()
+        store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: "", picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
+      }, disabled=checking)
+    })
+  })
+  // 3. Each kind as it comes over.
+  // (how it ended, once it has: 0 all of it, 1 some of it, 2 none of it)
+  let ended = fn() { if st().phase == ARC_DONE { arc_outcome(store, st()) } else { -1 } }
+  arc_page(left, fn() { step() == ARC_STEP_IMPORT }, fn() {
+    let e = ended()
+    if e < 0 { "Importing from " + st().source_name } else if e == 0 { "Import complete" } else if e == 1 { "Some of it didn’t come over" } else { "Nothing came over" }
+  }, fn() {
+    let e = ended()
+    let a = st()
+    let why = if a.error != "" && !arc_has_category_reason_copy(a.error) { " (" + a.error + ")" } else { "" }
+    if e < 0 { "Hold on while your data comes over." } else if e == 0 { "Everything you picked is in Zan now." }
+    else if e == 1 && a.pw_primary_password && a.error == "" && !a.cookies_denied && a.cookies_error == "" && a.local_storage_error == "" && a.indexed_db_error == "" && a.bookmarks_error == "" && a.history_error == "" {
+      "Passwords skipped because " + a.source_name + " has a Primary Password. Export a CSV from " + a.source_name + " to import them."
+    } else if e == 1 && a.pw_legacy && a.error == "" && !a.cookies_denied && a.cookies_error == "" && a.local_storage_error == "" && a.indexed_db_error == "" && a.bookmarks_error == "" && a.history_error == "" {
+      "Older " + a.source_name + " password format could not be imported."
+    } else if e == 1 && arc_is_idb_skipped(a.indexed_db_error) && a.error == "" && !a.cookies_denied && a.cookies_error == "" && a.local_storage_error == "" {
+      arc_idb_sentence(a.indexed_db_error, a.source_name)
+    } else if e == 1 { "What came over is in Zan; the kinds marked were not brought over" + why + ". Importing again adds no copies." }
+    else { a.source_name + "’s data could not be brought over" + why + ". Nothing in Zan was changed." }
+  }, fn(b : view::View) -> Unit {
+    let picked : Array[(String, String, String)] = []
+    for k in signals::untracked(fn() { arc_kinds_for_source(st()) }) {
+      if signals::untracked(fn() { arc_on(store, st(), k.0) }) { picked.push(k) }
+    }
+    let viewport_3 = shell_ui::shell_scroll_box(b, fn(sc : view::View) -> Unit {
+      if edge > 0.0 { let _ = sc.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
+    let _ = sc.grid(fn() { picked.length() }, min_col_w=170.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+      let k = picked[i]
+      let status = fn() { arc_word(store, k.0) }
+      let value = fn() { arc_kind_value(st().counts, k.0) }
+      let _ = cell.box(fn(p : view::View) -> Unit {
+        let _ = p.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=k.1 + ": " + (if status() == "" { "waiting" } else { status() }))) }))
+        arc_pill_look(p, fn() { status() == "running" }, fn() { false }, 54.0, fn(p : view::View) -> Unit {
+        let _ = shell_ui::shell_icon(p, k.2, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(p).ink })
+        let under_by = fn() {
+          let s = status()
+          let a = st()
+          if k.0 == "cookies" && (s == "denied" || s == "error") {
+            let sites = arc_site_count(a.counts)
+            let has_some = a.counts.cookies > 0 || sites > 0
+            let idb_skipped = arc_is_idb_skipped(a.indexed_db_error)
+            if has_some && idb_skipped && !a.cookies_denied && !a.cookies_skipped_keychain &&
+                a.cookies_error == "" && a.local_storage_error == "" {
+              arc_kind_value(a.counts, "cookies")
+            } else if has_some {
+              let parts : Array[String] = []
+              if a.counts.cookies > 0 { parts.push(arc_plural(a.counts.cookies, "cookie")) }
+              if sites > 0 { parts.push(arc_plural(sites, "site")) }
+              if a.cookies_denied { parts.push("cookies denied") }
+              else if a.cookies_skipped_keychain { parts.push("cookies skipped") }
+              else if a.cookies_error != "" { parts.push(arc_cookie_short_reason(a.cookies_error)) }
+              if a.local_storage_error != "" { parts.push(arc_ls_short_reason(a.local_storage_error)) }
+              if a.indexed_db_error != "" && !idb_skipped { parts.push(arc_idb_short_reason(a.indexed_db_error)) }
+              parts.join(" · ")
+            } else if s == "denied" && idb_skipped && !a.cookies_denied && !a.cookies_skipped_keychain {
+              arc_idb_reason(a.indexed_db_error)
+            } else if s == "denied" { "Skipped (Keychain denied)" }
+            else {
+              let errs : Array[String] = []
+              if a.cookies_error != "" { errs.push(a.cookies_error) }
+              if a.local_storage_error != "" { errs.push(a.local_storage_error) }
+              if a.indexed_db_error != "" { errs.push(a.indexed_db_error) }
+              if errs.length() > 1 {
+                let parts : Array[String] = []
+                if a.cookies_error != "" { parts.push(arc_cookie_short_reason(a.cookies_error)) }
+                if a.local_storage_error != "" { parts.push(arc_ls_short_reason(a.local_storage_error)) }
+                if a.indexed_db_error != "" { parts.push(arc_idb_short_reason(a.indexed_db_error)) }
+                parts.join(" · ")
+              } else if a.cookies_error != "" { arc_cookie_reason(a.cookies_error) }
+              else if a.local_storage_error != "" { arc_ls_reason(a.local_storage_error) }
+              else if a.indexed_db_error != "" { arc_idb_reason(a.indexed_db_error) }
+              else { "Not brought over" }
+            }
+          } else if s == "denied" && k.0 == "passwords" && a.pw_primary_password { "Primary Password set" }
+          else if s == "denied" && k.0 == "passwords" && a.pw_legacy { "Old format" }
+          else if s == "denied" { "Skipped (Keychain denied)" } else if s == "skipped" { "Skipped" }
+          else if s == "error" && (k.0 == "spaces" || k.0 == "favorites") && a.spaces_error != "" { arc_spaces_reason(a.spaces_error) }
+          else if s == "error" && k.0 == "passwords" && a.pw_error != "" { arc_passwords_reason(a.pw_error) }
+          else if s == "error" && k.0 == "bookmarks" && a.bookmarks_error != "" { arc_bookmarks_reason(a.bookmarks_error) }
+          else if s == "error" && k.0 == "history" && a.history_error != "" { arc_history_reason(a.history_error) }
+          else if s == "error" && k.0 == "sitePermissions" && a.site_permissions_error != "" { arc_site_perms_reason(a.site_permissions_error) }
+          else if s == "error" && k.0 == "addresses" && a.addresses_error != "" { arc_addresses_reason(a.addresses_error) }
+          else if s == "error" && k.0 == "formHistory" && a.form_history_error != "" { arc_form_history_reason(a.form_history_error) }
+          else if s == "error" && k.0 == "extras" && a.search_engines_error != "" { arc_search_engines_reason(a.search_engines_error) }
+          else if s == "error" && k.0 == "openTabs" && a.open_tabs_error != "" { arc_open_tabs_reason(a.open_tabs_error) }
+          else if s == "error" { "Not brought over" }
+          else if s == "done" && k.0 == "passwords" && a.pw_skipped > 0 {
+            value() + " · " + arc_num(a.pw_skipped) + (if a.source_family == "firefox" { " could not be read" } else { " skipped" })
+          }
+          else if s == "done" && k.0 == "cookies" && a.cookies_skipped_app_bound > 0 { value() + " · " + arc_num(a.cookies_skipped_app_bound) + " locked" }
+          else if s == "done" && k.0 == "cookies" && a.cookies_skipped > 0 { value() + " · " + arc_num(a.cookies_skipped) + " skipped" }
+          else if s == "done" && k.0 == "cookies" && value() == "" && a.cookies_skipped_container > 0 { "None found" }
+          else if s == "done" && k.0 == "openTabs" && a.open_tabs_truncated > 0 { arc_plural(a.counts.open_tabs, "tab") + " · " + arc_num(a.open_tabs_truncated) + " skipped" }
+          else if s == "done" && k.0 == "openTabs" { arc_plural(a.counts.open_tabs, "tab") }
+          else if s == "done" && k.0 == "formHistory" && a.form_history_skipped > 0 { value() + " · " + arc_num(a.form_history_skipped) + " skipped" }
+          else if s == "done" { value() } else { "" }
+        }
+        let under_ink = fn(s : lg::SurfacePalette) { if status() == "denied" { s.warning } else if status() == "error" { s.danger } else { s.ink_secondary } }
+        let _ = p.box(fn(col : view::View) -> Unit {
+          let _ = col.fill().gap(2.0)
+          let _ = col.box(fn(top : view::View) -> Unit {
+            let _ = top.row(true).lines_up(Some(view::Along::Middle)).gap(6.0)
+            let _ = top.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.fill()
+              arc_text(lbl, 13.0, fn() { k.1 }, fn(s) { s.ink }, weight=500)
+            })
+            top.show(fn() { status() == "running" }, at_once=true, fn(r : view::View) -> Unit { arc_spinner(r) })
+            top.show(fn() { status() == "done" }, at_once=true, fn(r : view::View) -> Unit {
+              let _ = shell_ui::shell_icon(r, shell_ui::ICON_CHECK, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(r).positive }, weight=icons::IconWeight::Semibold)
+            })
+          })
+          col.show(fn() { under_by() != "" }, at_once=true, fn(u : view::View) -> Unit { arc_text(u, 12.0, under_by, under_ink) })
+        })
+        })
+      })
+    })
+    })
+    if edge > 0.0 { let _ = viewport_3.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
+  }, fn(f : view::View) -> Unit {
+    // (none of it: back to the pick, or again; never on to the last word, the card kept)
+    f.show(fn() { ended() == 2 }, at_once=true, fn(r : view::View) -> Unit {
+      let _ = r.fill().row(true).gap(10.0)
+      arc_button(r, fn() { "Back" }, fn() { arc_import_open(store) }, main=false, w=110.0)
+      arc_button(r, fn() { "Try Again" }, next, keeps=Some(left))
+    })
+    f.show(fn() { ended() == 0 || ended() == 1 }, at_once=true, fn(r : view::View) -> Unit {
+      let _ = r.fill().row(true)
+      arc_button(r, fn() { "Continue" }, next, keeps=Some(left))
+    })
+  })
+  // 4. Arc's extensions.
+  arc_page(left, fn() { step() == ARC_STEP_EXTENSIONS }, fn() { "Bring your extensions with you" },
+    fn() { "Pick your essentials. You can always add more extensions later." }, fn(b : view::View) -> Unit {
+    let exts = signals::untracked(fn() { st().extensions })
+    let all_on = fn() { store.arc_ext_off.count() == 0 }
+    let _ = b.box(fn(top : view::View) -> Unit {
+      let _ = top.row(true).padding((0.0, 0.0, 0.0, 6.0))
+      let _ = top.box(fn(sp : view::View) -> Unit { let _ = sp.fill() })
+      arc_link(top, fn() { if all_on() { "Clear" } else { "Select all" } }, fn() {
+        if st().ext_advancing { return }
+        let off : Array[String] = []
+        if all_on() { for e in exts { off.push(e.0) } }
+        store.arc_ext_off.set(off)
+      })
+    })
+    let viewport_4 = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+      if edge > 0.0 { let _ = sc.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
+      let _ = sc.grid(fn() { exts.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+        let e = exts[i]
+        arc_check_pill(cell, "", e.1, fn() { "" }, fn() { !store.arc_ext_off.has(e.0) }, fn(on : Bool) -> Unit {
+          if st().ext_advancing { return }
+          if on { store.arc_ext_off.remove(e.0) } else { store.arc_ext_off.add(e.0) }
+        }, disabled=fn() { st().ext_advancing }, h=44.0)
+      })
+    })
+    if edge > 0.0 { let _ = viewport_4.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
+  }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { "Skip" }, fn() { let a = st(); if !a.ext_advancing { arc_after_source(store, a) } }, main=false, w=110.0, disabled=fn() { st().ext_advancing })
+    arc_button(f, fn() { "Install extensions" }, next, keeps=Some(left), disabled=fn() { st().ext_advancing || store.arc_ext_off.count() >= st().extensions.length() })
+  })
+  // 5. The last word.
+  arc_page(left, fn() { step() == ARC_STEP_DONE }, fn() { "You’re all set" }, fn() {
+    let a = st()
+    let denied = arc_word(store, "passwords") == "denied" && !a.pw_primary_password && !a.pw_legacy
+    let pw_err = a.pw_error != "" && !a.pw_primary_password && !a.pw_legacy && !denied
+    let idb_skipped = arc_is_idb_skipped(a.indexed_db_error)
+    let ck_denied = (arc_word(store, "cookies") == "denied" && !a.cookies_skipped_keychain && !idb_skipped) || a.cookies_denied
+    let ck_err = a.cookies_error != "" || (arc_word(store, "cookies") == "error" && a.local_storage_error == "" && a.indexed_db_error == "")
+    let ck_locked = a.cookies_skipped_app_bound > 0
+    let ls_err = a.local_storage_error != ""
+    let idb_err = a.indexed_db_error != ""
+    // (passwords/cookies/site data said once: in the line, or on their own where skipped/locked/denied/errored)
+    let sites_ok = arc_site_count(a.counts)
+    let sum_counts = ArcCounts::{
+      ..a.counts,
+      passwords: if denied || a.pw_primary_password || a.pw_legacy || pw_err || a.pw_skipped > 0 { 0 } else { a.counts.passwords },
+      cookies: if ck_denied || a.cookies_skipped_keychain || ck_locked || ck_err { 0 } else { a.counts.cookies },
+      local_storage_sites: if sites_ok > 0 { a.counts.local_storage_sites } else { 0 },
+      indexed_db_sites: if sites_ok > 0 { a.counts.indexed_db_sites } else { 0 },
+      site_data_sites: sites_ok,
+    }
+    let s = arc_summary(sum_counts, most=5)
+    let pw = if a.pw_primary_password {
+        " Passwords skipped (" + a.source_name + " Primary Password). Export a CSV from " + a.source_name + " to import them into Zan."
+      } else if denied { " Passwords skipped (Keychain denied)." }
+      else if pw_err {
+        if a.pw_error == "passwords_permission_denied" { " Passwords were skipped because permission was denied." }
+        else if a.pw_error == "passwords_unsupported_version" { " Passwords skipped (unsupported format)." }
+        else { " Passwords could not be imported." }
+      } else if a.pw_legacy { " Older " + a.source_name + " password format could not be imported." }
+      else if a.pw_skipped > 0 {
+        " " + arc_plural(a.counts.passwords, "password") + " imported · " + arc_num(a.pw_skipped) +
+          (if a.source_family == "firefox" { " could not be read." } else { " skipped (system-protected)." })
+      } else { "" }
+    let ck = if ck_denied { " Cookies skipped (Keychain denied)." }
+      else if a.cookies_skipped_keychain { " Cookies skipped." }
+      else if ck_locked {
+        if a.counts.cookies > 0 { " " + arc_plural(a.counts.cookies, "cookie") + " imported. This browser locks some cookies on Windows, so they couldn’t be imported." }
+        else { " This browser locks cookies on Windows, so they couldn’t be imported." }
+      } else if ck_err {
+        if a.cookies_error == "cookies_permission_denied" { " Cookies skipped (permission denied)." }
+        else if a.cookies_error == "cookies_unsupported_version" { " Cookies skipped (unsupported format)." }
+        else if a.cookies_error == "cookies_key_not_found" || a.cookies_error == "cookies_key_unavailable" { " Cookies skipped (encryption key unavailable)." }
+        else { " Cookies could not be imported." }
+      } else { "" }
+    let ck_container = if a.cookies_skipped_container > 0 && !ck_denied && !a.cookies_skipped_keychain {
+        " Cookies in " + a.source_name + " containers were not imported."
+      } else { "" }
+    let ls = if ls_err {
+        if a.local_storage_error == "local_storage_permission_denied" { " Site data skipped (permission denied)." }
+        else if a.local_storage_error == "local_storage_unsupported_version" { " Site data skipped (unsupported format)." }
+        else { " Site data could not be imported." }
+      } else if a.local_storage_legacy { " Older " + a.source_name + " site data format could not be imported." }
+      else if a.local_storage_limit_reached { " Some site data was skipped (size limit reached)." }
+      else { "" }
+    let idb = if idb_err {
+        " " + arc_idb_sentence(a.indexed_db_error, a.source_name)
+      } else if a.indexed_db_limit_reached { " Some site databases were skipped (size limit reached)." }
+      else { "" }
+    let bm = if a.bookmarks_error != "" { " " + arc_bookmarks_sentence(a.bookmarks_error) } else { "" }
+    let hist = if a.history_error != "" { " " + arc_history_sentence(a.history_error) } else { "" }
+    let sp = if a.site_permissions_error != "" { " " + arc_site_perms_sentence(a.site_permissions_error) } else { "" }
+    let spaces_msg = if a.spaces_error != "" { " " + arc_spaces_sentence(a.spaces_error) } else { "" }
+    let addr = if a.addresses_error != "" { " " + arc_addresses_sentence(a.addresses_error) } else { "" }
+    let fh = if a.form_history_error != "" { " " + arc_form_history_sentence(a.form_history_error) } else { "" }
+    let se = if a.search_engines_error != "" { " " + arc_search_engines_sentence(a.search_engines_error) } else { "" }
+    let ext = arc_ext_done_sentence(a)
+    let ot = if a.open_tabs_error != "" { " " + arc_open_tabs_sentence(a.open_tabs_error, a.source_name) }
+      else if a.open_tabs_truncated > 0 { " Only the first " + arc_num(a.counts.open_tabs) + " open tabs were imported (" + arc_num(a.open_tabs_truncated) + " skipped)." }
+      else { "" }
+    let head = if s != "" { "Imported " + s + "." } else if spaces_msg == "" && pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" && sp == "" && addr == "" && fh == "" && se == "" && ext == "" && ot == "" { "Zan is ready when you are." } else { "" }
+    (head + spaces_msg + pw + addr + fh + ck + ls + idb + sp + bm + hist + se + ot + ck_container + ext).trim()
+  }, fn(b : view::View) -> Unit {
+    b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
+      let set = fn() { st().made_default == 2 }
+      let ext_busy = fn() {
+        let a = st()
+        (a.ext_pending_count > 0 && !a.ext_replied) || store.arc_host_busy_req.v != 0
+      }
+      let _ = headless::button(r, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } }, fn(_) {
+        let a = st()
+        if (a.made_default == 0 || a.made_default == 4) && !(a.ext_pending_count > 0 && !a.ext_replied) && store.arc_host_busy_req.v == 0 {
+          arc_set(store, ArcImport::{ ..a, made_default: 1 }, "setDefaultBrowser", "{}")
+        }
+      }, disabled=fn() { (st().made_default != 0 && st().made_default != 4) || ext_busy() }, fn(p : view::View, btn : headless::Button) -> Unit {
+        let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
+        let free = fn() { (st().made_default == 0 || st().made_default == 4) && !ext_busy() }
+        arc_pill_look(p, free, fn() { btn.hovered() && free() }, 60.0, fn(p : view::View) -> Unit {
+        let _ = shell_ui::shell_icon(p, shell_ui::ICON_GLOBE, size=shell_ui::IC_MD, color_by=fn() { if st().made_default == 3 { lg::surface_in(p).ink_tertiary } else { lg::surface_in(p).ink } })
+        arc_two_lines(p, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } },
+          fn() { let m = st().made_default; if m == 3 { "Opened System Settings: choose Zan there" } else if m == 4 { "Zan isn’t your default browser yet" } else { "Open links and web pages in Zan by default" } },
+          fn(s) { s.ink_secondary }, fn() { st().made_default == 3 })
+        p.show(set, at_once=true, fn(k : view::View) -> Unit {
+          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(k).positive }, weight=icons::IconWeight::Semibold)
+        })
+        p.show(free, at_once=true, fn(k : view::View) -> Unit {
+          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_COMPACT, color_by=fn() { lg::surface_in(k).ink_tertiary })
+        })
+        })
+      })
+    })
+  }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { "Get started" }, next, keeps=Some(left))
+  })
+}
+
+///| Settings > General: one row; its button opens the window in Settings' place.
+pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (String) -> Bool) -> Unit {
+  shell_ui::shell_settings_group_dyn(parent, "Import", fn() {
+    "Spaces, tabs, bookmarks, history, passwords, site data and extensions. The other browser’s files are not changed, and importing again adds no copies."
+  }, fn() { matches(arc_kw) && !store.is_off_the_record.get() }, fn(g : view::View) -> Unit {
+    shell_ui::shell_settings_row(g, shell_ui::ICON_DOWNLOAD, "Import from Another Browser", fn(tr : view::View) -> Unit {
+      let _ = shell_ui::sk_button(tr, fn() { "Import from Another Browser…" }, fn() { arc_import_open(store) }, kind=shell_ui::SkButton::Primary,
+        min_w=72.0, text_by=fn() { "Import…" })
+    })
+  })
+}
+
+///| At the empty tab's bottom right once a quiet look found a browser's data, until used or put away: its Import opens
+///| the window. Only where the window has room for it (24pt in from its edges); none while the New Tab palette or any
+///| other overlay is open over the empty tab.
+pub fn build_arc_import_card(
+  root : view::View,
+  store : SidebarStore,
+  on_card_rect~ : Option[((Double, Double, Double, Double)) -> Unit] = None,
+) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let profile : signals::Ref[String] = ui::ref_new("")
+  // A quiet look once this Profile's card is known to be open (its store read); a Profile switch starts over.
+  root.reacts(fn() { (store.active_profile_id.get(), store.arc_card.get() == 0 && !store.is_off_the_record.get()) }, fn(now : (String, Bool)) {
+    if now.0 != profile.v {
+      profile.v = now.0
+      store.arc_import.set(arc_import_idle())
+    }
+    if now.1 && store.arc_import.get().phase == ARC_IDLE {
+      if store.arc_host_busy_req.v != 0 {
+        store.arc_import.set(ArcImport::{ ..arc_import_idle(), phase: ARC_SCANNING, pending_scan_queued: true, pending_scan_quiet: true })
+      } else {
+        arc_set(store, ArcImport::{ ..arc_import_idle(), phase: ARC_SCANNING }, "arcImportScan", "{\"quiet\":true}")
+      }
+    }
+  })
+  let clear = fn() {
+    root.window_w() >= arc_card_w + 48.0 && root.window_h() >= arc_card_h + 48.0
+  }
+  let card_shown = fn() -> Bool {
+    !zan_window_has_open_overlay(store) && store.arc_card.get() == 0 &&
+      !store.is_off_the_record.get() && st().phase == ARC_FOUND && clear()
+  }
+  if on_card_rect is Some(report) {
+    root.reacts(card_shown, fn(shown : Bool) {
+      if !shown { report((0.0, 0.0, 0.0, 0.0)) }
+    }, at_start=true)
+  }
+  root.show(card_shown, at_once=true, fn(slot : view::View) -> Unit {
+    if on_card_rect is Some(report) {
+      let _ = slot.on_layout(fn(x, y, w, h) { report((x, y, w, h)) })
+    }
+    let card_title = fn() { "Import from " + st().source_name }
+    let _ = slot.over(true, edges=(None, None, Some(24.0), Some(24.0))).width(arc_card_w).moves_window(false)
+    let _ = shell_ui::shell_card_rim(lg::surface_card_node(slot, fn(c : view::View) -> Unit {
+      let _ = c.box(fn(art : view::View) -> Unit {
+        arc_blueprint_for(art, fn() { st().source_id })
+        let _ = art.box(fn(x : view::View) -> Unit {
+          let _ = x.over(true, edges=(None, Some(14.0), Some(14.0), None))
+          let _ = shell_ui::sk_icon_button(x, fn() { "Close " + card_title() }, "", shell_ui::ICON_CLOSE, fn() { arc_put_away(store) })
+        })
+      })
+      let _ = c.box(fn(body : view::View) -> Unit {
+        let _ = body.padding((20.0, 4.0, 20.0, 20.0)).gap(4.0)
+        arc_text(body, 13.0, card_title, fn(s) { s.ink }, weight=600)
+        arc_text(body, 12.0, fn() {
+          let summary = arc_summary(st().held, most=2)
+          if summary != "" { "Bring over " + summary + "." } else { "Bring over your bookmarks, history, and more." }
+        }, fn(s) { s.ink_secondary }, lines=2)
+        let _ = body.box(fn(bar : view::View) -> Unit {
+          let _ = bar.padding((0.0, 8.0, 0.0, 0.0)).row(true)
+          let _ = shell_ui::sk_button(bar, fn() { card_title() + " Now" }, fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "import")) },
+            kind=shell_ui::SkButton::Primary, small=true, min_w=72.0, text_by=fn() { "Import" })
+        })
+      })
+    }, radius=14.0, pad=0.0, elevated=true, label=card_title)).clips(true)
+  })
+}
+
+///| A smooth step from `a` to `b` (motion the import's steps share with first run, onboarding.pion).
+fn ob_smooth(a : Double, b : Double, x : Double) -> Double {
+  let t = if x <= a { 0.0 } else if x >= b { 1.0 } else { (x - a) / (b - a) }
+  t * t * (3.0 - 2.0 * t)
+}
+
+///| A spring let go at 0 and at rest at 1 (critically damped: fast away, easing in, no overshoot); `k`: how stiff.
+fn ob_spring(x : Double, k~ : Double = 9.0) -> Double {
+  if x <= 0.0 { return 0.0 }
+  if x >= 1.0 { return 1.0 }
+  (1.0 - (1.0 + k * x) * dmath::exp(-k * x)) / (1.0 - (1.0 + k) * dmath::exp(-k))
+}
+
+///| `step` with 0..1 every frame of `ms` from `from`, then `done` (a moment asked for sooner than the next frame runs
+/// with it, so this keeps the display's own rate).
+fn ob_run(v : view::View, from : Double, ms : Double, step : (Double) -> Unit, done : () -> Unit) -> Unit {
+  let now = dmath::max(v.cause_at(), ui::clock_now())
+  let u = dmath::max(0.0, dmath::min(1.0, (now - from) / ms))
+  step(u)
+  if u >= 1.0 { done() } else { let _ = v.at_moment(now + 4.0, fn() { ob_run(v, from, ms, step, done) }) }
+}

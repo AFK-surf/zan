@@ -1,0 +1,603 @@
+///| Space themes (Arc's / Zen's Space theme picker): one to three color points linked on a polar color wheel
+///| centered at `(0.5, 0.5)` (angle = hue, radius = pastel center to rich rim), an appearance per Space
+///| (auto / light / dark), grain and intensity. A Space saved before themes existed has only an accent: it reads
+///| as an unset theme, and `space_theme_effective` derives one point from the accent that keeps the accent's exact
+///| color, so the frame looks as it did.
+
+import "dmath"
+
+///| Intensity of a theme derived from an accent: the frame mixes ~11% of it into the paper, as before themes.
+pub let SPACE_THEME_DEFAULT_INTENSITY : Double = 0.25
+
+///| Most color points a theme has (the editor's + stops there).
+pub let SPACE_THEME_MAX_POINTS : Int = 3
+
+#derive(Eq)
+pub enum SpaceThemeMode {
+  Auto
+  Light
+  Dark
+}
+
+pub fn SpaceThemeMode::name(self : SpaceThemeMode) -> String {
+  match self {
+    SpaceThemeMode::Auto => "auto"
+    SpaceThemeMode::Light => "light"
+    SpaceThemeMode::Dark => "dark"
+  }
+}
+
+///| A mode as the host keeps it ("auto" / "light" / "dark"); anything else is Auto.
+pub fn space_theme_mode_parse(raw : String) -> SpaceThemeMode {
+  if raw == "light" {
+    SpaceThemeMode::Light
+  } else if raw == "dark" {
+    SpaceThemeMode::Dark
+  } else {
+    SpaceThemeMode::Auto
+  }
+}
+
+pub fn SpaceThemeMode::same(self : SpaceThemeMode, other : SpaceThemeMode) -> Bool {
+  self.name() == other.name()
+}
+
+///| One color point: where it sits on the canvas (0..1 each way) and the color it stands for. The color is kept
+///| with the point so an accent-derived point keeps the accent exactly.
+#derive(Eq)
+pub struct SpaceThemePoint {
+  pub x : Double
+  pub y : Double
+  pub rgba : Int64
+}
+
+pub struct SpaceTheme {
+  pub points : Array[SpaceThemePoint]
+  pub mode : SpaceThemeMode
+  pub grain : Double
+  pub intensity : Double
+}
+
+pub impl Eq for SpaceTheme {
+  fn equal(self : SpaceTheme, other : SpaceTheme) -> Bool {
+    self.same(other)
+  }
+}
+
+fn st_clamp01(v : Double) -> Double {
+  if v < 0.0 {
+    0.0
+  } else if v > 1.0 {
+    1.0
+  } else {
+    v
+  }
+}
+
+///| A theme with no points: the Space's accent decides its one color (what every Space saved before themes is).
+pub fn space_theme_unset() -> SpaceTheme {
+  SpaceTheme::{ points: [], mode: SpaceThemeMode::Auto, grain: 0.0, intensity: SPACE_THEME_DEFAULT_INTENSITY }
+}
+
+pub fn SpaceTheme::is_unset(self : SpaceTheme) -> Bool {
+  self.points.length() == 0
+}
+
+pub fn SpaceTheme::same(self : SpaceTheme, other : SpaceTheme) -> Bool {
+  if self.points.length() != other.points.length() || !self.mode.same(other.mode) {
+    return false
+  }
+  if (self.grain - other.grain).abs() > 0.0005 || (self.intensity - other.intensity).abs() > 0.0005 {
+    return false
+  }
+  let mut i = 0
+  while i < self.points.length() {
+    let a = self.points[i]
+    let b = other.points[i]
+    if a.rgba != b.rgba || (a.x - b.x).abs() > 0.0005 || (a.y - b.y).abs() > 0.0005 {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn st_hue_to_rgb(p : Double, q : Double, t0 : Double) -> Double {
+  let t = if t0 < 0.0 {
+    t0 + 1.0
+  } else if t0 > 1.0 {
+    t0 - 1.0
+  } else {
+    t0
+  }
+  if t < 1.0 / 6.0 {
+    p + (q - p) * 6.0 * t
+  } else if t < 0.5 {
+    q
+  } else if t < 2.0 / 3.0 {
+    p + (q - p) * (2.0 / 3.0 - t) * 6.0
+  } else {
+    p
+  }
+}
+
+fn st_byte(v : Double) -> Int64 {
+  let r = (st_clamp01(v) * 255.0 + 0.5).floor().to_int64()
+  if r < 0L {
+    0L
+  } else if r > 255L {
+    255L
+  } else {
+    r
+  }
+}
+
+///| HSL (each 0..1) as opaque `0xRRGGBBFF`.
+pub fn space_theme_hsl(h : Double, s : Double, l : Double) -> Int64 {
+  if s <= 0.0 {
+    let g = st_byte(l)
+    return (g << 24) | (g << 16) | (g << 8) | 0xFFL
+  }
+  let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+  let p = 2.0 * l - q
+  let r = st_byte(st_hue_to_rgb(p, q, h + 1.0 / 3.0))
+  let g = st_byte(st_hue_to_rgb(p, q, h))
+  let b = st_byte(st_hue_to_rgb(p, q, h - 1.0 / 3.0))
+  (r << 24) | (g << 16) | (b << 8) | 0xFFL
+}
+
+///| `0xRRGGBBAA` as HSL (each 0..1).
+pub fn space_theme_to_hsl(rgba : Int64) -> (Double, Double, Double) {
+  let r = ((rgba >> 24) & 0xFFL).to_double() / 255.0
+  let g = ((rgba >> 16) & 0xFFL).to_double() / 255.0
+  let b = ((rgba >> 8) & 0xFFL).to_double() / 255.0
+  let mx = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+  let mn = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+  let l = (mx + mn) / 2.0
+  let d = mx - mn
+  if d <= 0.0 {
+    return (0.0, 0.0, l)
+  }
+  let s = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) }
+  let h6 = if mx == r {
+    (g - b) / d + (if g < b { 6.0 } else { 0.0 })
+  } else if mx == g {
+    (b - r) / d + 2.0
+  } else {
+    (r - g) / d + 4.0
+  }
+  (h6 / 6.0, s, l)
+}
+
+let ST_PI : Double = 3.141592653589793
+let ST_TWO_PI : Double = 6.283185307179586
+let ST_DEG : Double = 0.017453292519943295
+let ST_SAT_MAX : Double = 0.74
+let ST_SAT_RAMP : Double = 0.22
+let ST_L_CENTER : Double = 0.92
+let ST_L_SPAN : Double = 0.48
+let ST_CENTER_EPS : Double = 0.0001
+
+///| Default harmony angle offset (radians) for point `idx` relative to primary point `0` in an `n`-point theme:
+///| 2 points = complementary (+180°), 3 points = split-complementary (+150° / +210°).
+fn st_default_harmony_offset(n : Int, idx : Int) -> Double {
+  if idx <= 0 {
+    0.0
+  } else if n == 2 {
+    ST_PI
+  } else if idx == 1 {
+    150.0 * ST_DEG
+  } else {
+    210.0 * ST_DEG
+  }
+}
+
+///| Clamps normalized canvas coordinates `(x, y)` into the unit disk centered at `(0.5, 0.5)` (radius `0.5`).
+pub fn space_theme_clamp_disk(x : Double, y : Double) -> (Double, Double) {
+  let dx = (x - 0.5) * 2.0
+  let dy = (y - 0.5) * 2.0
+  let r = (dx * dx + dy * dy).sqrt()
+  if r > 1.0 {
+    (0.5 + 0.5 * (dx / r), 0.5 + 0.5 * (dy / r))
+  } else {
+    (st_clamp01(x), st_clamp01(y))
+  }
+}
+
+///| Converts normalized canvas coordinates `(x, y)` to polar `(angle_rad, radius_01)` around `(0.5, 0.5)`.
+pub fn space_theme_to_polar(x : Double, y : Double) -> (Double, Double) {
+  let dx = (x - 0.5) * 2.0
+  let dy = (y - 0.5) * 2.0
+  let r = st_clamp01((dx * dx + dy * dy).sqrt())
+  let angle = if r < ST_CENTER_EPS { 0.0 } else { dmath::atan2(dy, dx) }
+  (angle, r)
+}
+
+///| Converts polar `(angle_rad, radius_01)` around `(0.5, 0.5)` back to normalized `(x, y)` inside the unit disk.
+pub fn space_theme_from_polar(angle : Double, r : Double) -> (Double, Double) {
+  let rc = st_clamp01(r)
+  (st_clamp01(0.5 + 0.5 * rc * dmath::cos(angle)), st_clamp01(0.5 + 0.5 * rc * dmath::sin(angle)))
+}
+
+///| The color at a canvas position on the polar color wheel: angle = hue, radius = pastel center to rich rim.
+pub fn space_theme_color_at(x : Double, y : Double) -> Int64 {
+  let (angle, r) = space_theme_to_polar(x, y)
+  let mut h = angle / ST_TWO_PI
+  if h < 0.0 { h = h + 1.0 }
+  let s = if r < ST_SAT_RAMP { ST_SAT_MAX * (r / ST_SAT_RAMP) } else { ST_SAT_MAX }
+  let l = ST_L_CENTER - ST_L_SPAN * r
+  space_theme_hsl(h, s, l)
+}
+
+///| Where a color sits on the polar color wheel (the inverse of `space_theme_color_at`, near enough for any color).
+pub fn space_theme_position_of(rgba : Int64) -> (Double, Double) {
+  let (h, s, l) = space_theme_to_hsl(rgba)
+  let r = if s < 0.01 { 0.0 } else { st_clamp01((ST_L_CENTER - l) / ST_L_SPAN) }
+  space_theme_from_polar(h * ST_TWO_PI, r)
+}
+
+pub fn space_theme_point_at(x : Double, y : Double) -> SpaceThemePoint {
+  let cx = st_clamp01(x)
+  let cy = st_clamp01(y)
+  SpaceThemePoint::{ x: cx, y: cy, rgba: space_theme_color_at(cx, cy) }
+}
+
+///| `0xRRGGBBAA` as `#RRGGBB` (how the host keeps a point's color).
+pub fn space_theme_hex(rgba : Int64) -> String {
+  let digits = "0123456789ABCDEF"
+  let sb = StringBuilder::new()
+  sb.write_string("#")
+  let mut shift = 28
+  while shift >= 8 {
+    let nib = ((rgba >> shift) & 0xFL).to_int()
+    sb.write_string(digits.slice(nib, nib + 1))
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+///| `#RRGGBB` (either case) as opaque `0xRRGGBBFF`; None for anything else.
+pub fn space_theme_parse_hex(hex : String) -> Option[Int64] {
+  if hex.length() != 7 || hex.code_unit_at(0).to_int() != 0x23 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 1
+  while i < 7 {
+    let c = hex.code_unit_at(i).to_int()
+    let d = if c >= 0x30 && c <= 0x39 {
+      c - 0x30
+    } else if c >= 0x41 && c <= 0x46 {
+      c - 0x41 + 10
+    } else if c >= 0x61 && c <= 0x66 {
+      c - 0x61 + 10
+    } else {
+      return None
+    }
+    v = (v << 4) | d.to_int64()
+    i += 1
+  }
+  Some((v << 8) | 0xFFL)
+}
+
+///| Legacy neutral Paper color produced by the pre-wheel rectangular canvas `(0.10, 0.04)`.
+pub let SPACE_THEME_LEGACY_PAPER_RGBA : Int64 = 0xF6E4C9FFL
+
+fn st_rgba_max_diff(a : Int64, b : Int64) -> Int64 {
+  let dr = (((a >> 24) & 0xFFL) - ((b >> 24) & 0xFFL)).abs()
+  let dg = (((a >> 16) & 0xFFL) - ((b >> 16) & 0xFFL)).abs()
+  let db = (((a >> 8) & 0xFFL) - ((b >> 8) & 0xFFL)).abs()
+  let m = if dr > dg { dr } else { dg }
+  if db > m { db } else { m }
+}
+
+///| Whether `rgba` is the neutral Paper color (either the current polar wheel Paper or the legacy `#F6E4C9` Paper).
+pub fn space_theme_is_paper_rgba(rgba : Int64) -> Bool {
+  let (px, py) = paper_theme_spot
+  rgba == space_theme_point_at(px, py).rgba || rgba == SPACE_THEME_LEGACY_PAPER_RGBA
+}
+
+///| Effective unit-disk coordinates of `p` on the polar color wheel: if `(p.x, p.y)` already matches `p.rgba`
+///| (within rounding tolerance), clamps `(p.x, p.y)` to the unit disk; otherwise (legacy rectangular coordinates or
+///| externally saved colors) projects `p.rgba` onto the polar wheel via `space_theme_position_of(p.rgba)`.
+pub fn space_theme_point_wheel_pos(p : SpaceThemePoint) -> (Double, Double) {
+  let (cx, cy) = space_theme_clamp_disk(p.x, p.y)
+  if st_rgba_max_diff(space_theme_color_at(cx, cy), p.rgba) <= 6L {
+    (cx, cy)
+  } else {
+    space_theme_position_of(p.rgba)
+  }
+}
+
+///| Relative polar harmony and live tracking state captured when a drag starts so moving any dot rotates & scales
+///| all dots together smoothly across `(0.5, 0.5)` with zero absolute radius thresholds and exact zero-displacement identity.
+pub struct SpaceThemeDragAnchor {
+  pub idx : Int
+  pub angle_offsets : Array[Double]
+  pub start_ref_r : Double
+  pub start_radii : Array[Double]
+  pub cur_angles : Array[Double]
+  pub prev_x : Double
+  pub prev_y : Double
+  pub fallback_angle : Double
+}
+
+fn st_wrap_pi(a : Double) -> Double {
+  let mut d = a
+  while d > ST_PI { d = d - ST_TWO_PI }
+  while d < -ST_PI { d = d + ST_TWO_PI }
+  d
+}
+
+///| Extracts persistent per-point harmony angle offsets relative to point 0 (`ho[0] = 0.0`).
+///| When point 0 is at the exact center (`r0 < ST_CENTER_EPS`), returns canonical harmony offsets (`+180°` or `+150°/+210°`).
+pub fn space_theme_harmony_for(theme : SpaceTheme) -> Array[Double] {
+  let n = theme.points.length()
+  let ho : Array[Double] = []
+  if n == 0 {
+    return ho
+  }
+  let (wx0, wy0) = space_theme_point_wheel_pos(theme.points[0])
+  let (a0, r0) = space_theme_to_polar(wx0, wy0)
+  if r0 < ST_CENTER_EPS {
+    for i in 0..<n {
+      ho.push(st_default_harmony_offset(n, i))
+    }
+    return ho
+  }
+  ho.push(0.0)
+  for i in 1..<n {
+    let (wxi, wyi) = space_theme_point_wheel_pos(theme.points[i])
+    let (ai, ri) = space_theme_to_polar(wxi, wyi)
+    if ri >= ST_CENTER_EPS {
+      ho.push(st_wrap_pi(ai - a0))
+    } else {
+      ho.push(st_default_harmony_offset(n, i))
+    }
+  }
+  ho
+}
+
+///| Captures a drag anchor for handle `idx` using caller-held persistent `harmony` offsets (falling back to
+///| `space_theme_harmony_for(theme)` when `harmony.length() != theme.points.length()`), keeping transient display
+///| angles separate from persistent harmony so releasing & re-grabbing never locks angular lag.
+pub fn space_theme_drag_anchor_with(theme : SpaceTheme, idx : Int, harmony : Array[Double]) -> SpaceThemeDragAnchor {
+  let n = theme.points.length()
+  if n == 0 || idx < 0 || idx >= n {
+    return SpaceThemeDragAnchor::{
+      idx: 0, angle_offsets: [], start_ref_r: 0.0, start_radii: [], cur_angles: [],
+      prev_x: 0.5, prev_y: 0.5, fallback_angle: 0.0,
+    }
+  }
+  let ho = if harmony.length() == n { harmony } else { space_theme_harmony_for(theme) }
+  let wxs : Array[Double] = []
+  let wys : Array[Double] = []
+  let angs : Array[Double] = []
+  let rs : Array[Double] = []
+  let rel : Array[Double] = []
+  let ho_idx = ho[idx]
+  for i, p in theme.points {
+    let (wxi, wyi) = space_theme_point_wheel_pos(p)
+    let (ai, ri) = space_theme_to_polar(wxi, wyi)
+    wxs.push(wxi)
+    wys.push(wyi)
+    angs.push(ai)
+    rs.push(ri)
+    rel.push(if i == idx { 0.0 } else { st_wrap_pi(ho[i] - ho_idx) })
+  }
+  let mut ref_a = 0.0
+  if rs[idx] >= ST_CENTER_EPS {
+    ref_a = angs[idx]
+  } else {
+    let mut best_r = ST_CENTER_EPS
+    let mut found = false
+    for j in 0..<n {
+      if rs[j] >= best_r {
+        best_r = rs[j]
+        ref_a = st_wrap_pi(angs[j] - rel[j])
+        found = true
+      }
+    }
+    if !found { ref_a = 0.0 }
+  }
+  let cur_angles : Array[Double] = []
+  for i in 0..<n {
+    if rs[i] >= ST_CENTER_EPS {
+      cur_angles.push(angs[i])
+    } else {
+      cur_angles.push(st_wrap_pi(ref_a + rel[i]))
+    }
+  }
+  SpaceThemeDragAnchor::{
+    idx, angle_offsets: rel, start_ref_r: rs[idx], start_radii: rs, cur_angles,
+    prev_x: wxs[idx], prev_y: wys[idx], fallback_angle: ref_a,
+  }
+}
+
+///| Captures polar angle offsets and starting radii of all points relative to `theme.points[idx]`.
+pub fn space_theme_drag_anchor(theme : SpaceTheme, idx : Int) -> SpaceThemeDragAnchor {
+  space_theme_drag_anchor_with(theme, idx, space_theme_harmony_for(theme))
+}
+
+///| Moves `anchor.idx` to `(x, y)` (clamped to the unit disk) and links every other point around `(0.5, 0.5)`
+///| using a single threshold-free global Lipschitz radial & arc-length map (`ri * |dtheta| <= c_arc * ds`),
+///| with exact lossless zero-displacement identity.
+pub fn space_theme_move_linked(
+  theme : SpaceTheme,
+  anchor : SpaceThemeDragAnchor,
+  x : Double,
+  y : Double,
+) -> (SpaceTheme, SpaceThemeDragAnchor) {
+  let n = theme.points.length()
+  if n == 0 || anchor.idx < 0 || anchor.idx >= n || anchor.angle_offsets.length() != n || anchor.start_radii.length() != n || anchor.cur_angles.length() != n {
+    return (theme, anchor)
+  }
+  let (cx, cy) = space_theme_clamp_disk(x, y)
+  let (wx_ref, wy_ref) = space_theme_point_wheel_pos(theme.points[anchor.idx])
+  if (cx - wx_ref).abs() < 1.0e-6 && (cy - wy_ref).abs() < 1.0e-6 {
+    return (theme, anchor)
+  }
+  let (a_new, r_new) = space_theme_to_polar(cx, cy)
+  let a_ref = if r_new >= ST_CENTER_EPS { a_new } else { anchor.fallback_angle }
+  let ddx = (cx - anchor.prev_x) * 2.0
+  let ddy = (cy - anchor.prev_y) * 2.0
+  let ds = (ddx * ddx + ddy * ddy).sqrt()
+  let c_arc = 2.0 + 8.0 * st_clamp01(r_new / 0.10)
+  let pts : Array[SpaceThemePoint] = []
+  let next_angles : Array[Double] = []
+  for i in 0..<n {
+    if i == anchor.idx {
+      pts.push(space_theme_point_at(cx, cy))
+      next_angles.push(a_ref)
+    } else {
+      let sr = anchor.start_radii[i]
+      let k_r = if anchor.start_ref_r < ST_CENTER_EPS {
+        1.0
+      } else {
+        let ratio = sr / anchor.start_ref_r
+        if ratio > 2.0 { 2.0 } else { ratio }
+      }
+      let ri = st_clamp01(sr + k_r * (r_new - anchor.start_ref_r))
+      let target_a = st_wrap_pi(a_ref + anchor.angle_offsets[i])
+      let ai = if ri < ST_CENTER_EPS {
+        target_a
+      } else {
+        let diff = st_wrap_pi(target_a - anchor.cur_angles[i])
+        let denom = if ri > 1.0e-4 { ri } else { 1.0e-4 }
+        let max_dtheta = (c_arc * ds) / denom
+        if diff.abs() <= max_dtheta {
+          target_a
+        } else {
+          st_wrap_pi(anchor.cur_angles[i] + (if diff >= 0.0 { max_dtheta } else { -max_dtheta }))
+        }
+      }
+      next_angles.push(ai)
+      let (px, py) = space_theme_from_polar(ai, ri)
+      pts.push(space_theme_point_at(px, py))
+    }
+  }
+  let next_anchor = SpaceThemeDragAnchor::{
+    ..anchor, cur_angles: next_angles, prev_x: cx, prev_y: cy, fallback_angle: a_ref,
+  }
+  (SpaceTheme::{ ..theme, points: pts }, next_anchor)
+}
+
+///| The theme with one more point (at most SPACE_THEME_MAX_POINTS), arranged in color-wheel harmony around `(0.5, 0.5)`:
+///| 1 -> 2 places point 1 at complementary +180°; 2 -> 3 places points 1 & 2 at split-complementary +150° / +210°.
+///| Preserves `points[0]`'s existing color verbatim (projecting legacy rectangular coordinates onto the wheel).
+pub fn space_theme_add_point(theme : SpaceTheme) -> SpaceTheme {
+  let n = theme.points.length()
+  if n >= SPACE_THEME_MAX_POINTS {
+    return theme
+  }
+  if n == 0 {
+    let (px, py) = space_theme_from_polar(0.60 * ST_TWO_PI, 0.55)
+    return SpaceTheme::{ ..theme, points: [space_theme_point_at(px, py)] }
+  }
+  let p0 = theme.points[0]
+  let (wx0, wy0) = space_theme_point_wheel_pos(p0)
+  let (a0, r0) = space_theme_to_polar(wx0, wy0)
+  let r_harm = if r0 < 0.12 { 0.45 } else { r0 }
+  let pts : Array[SpaceThemePoint] = [SpaceThemePoint::{ x: wx0, y: wy0, rgba: p0.rgba }]
+  if n == 1 {
+    let (x1, y1) = space_theme_from_polar(a0 + ST_PI, r_harm)
+    pts.push(space_theme_point_at(x1, y1))
+  } else {
+    let (x1, y1) = space_theme_from_polar(a0 + 150.0 * ST_DEG, r_harm)
+    let (x2, y2) = space_theme_from_polar(a0 + 210.0 * ST_DEG, r_harm)
+    pts.push(space_theme_point_at(x1, y1))
+    pts.push(space_theme_point_at(x2, y2))
+  }
+  SpaceTheme::{ ..theme, points: pts }
+}
+
+///| The theme without point `idx` (a theme always keeps at least one point; 3 -> 2 converges point 1 to +180°).
+pub fn space_theme_remove_point(theme : SpaceTheme, idx : Int) -> SpaceTheme {
+  let n = theme.points.length()
+  if n <= 1 || idx < 0 || idx >= n {
+    return theme
+  }
+  let kept : Array[SpaceThemePoint] = []
+  for i, p in theme.points {
+    if i != idx { kept.push(p) }
+  }
+  if kept.length() == 2 {
+    let (wx0, wy0) = space_theme_point_wheel_pos(kept[0])
+    let (a0, r0) = space_theme_to_polar(wx0, wy0)
+    let (wx1, wy1) = space_theme_point_wheel_pos(kept[1])
+    let (_, r1) = space_theme_to_polar(wx1, wy1)
+    let r_harm = if r0 >= 0.12 { r0 } else if r1 >= 0.12 { r1 } else { 0.45 }
+    let (x1, y1) = space_theme_from_polar(a0 + ST_PI, r_harm)
+    kept[1] = space_theme_point_at(x1, y1)
+  }
+  SpaceTheme::{ ..theme, points: kept }
+}
+
+///| The theme with point `idx` moved to `(x, y)` (clamped to the unit disk) and all other points linked in harmony.
+pub fn space_theme_move_point(theme : SpaceTheme, idx : Int, x : Double, y : Double) -> SpaceTheme {
+  if idx < 0 || idx >= theme.points.length() {
+    return theme
+  }
+  let anchor = space_theme_drag_anchor(theme, idx)
+  space_theme_move_linked(theme, anchor, x, y).0
+}
+
+pub fn space_theme_with_mode(theme : SpaceTheme, mode : SpaceThemeMode) -> SpaceTheme {
+  SpaceTheme::{ ..theme, mode }
+}
+
+pub fn space_theme_with_grain(theme : SpaceTheme, grain : Double) -> SpaceTheme {
+  SpaceTheme::{ ..theme, grain: st_clamp01(grain) }
+}
+
+pub fn space_theme_with_intensity(theme : SpaceTheme, intensity : Double) -> SpaceTheme {
+  SpaceTheme::{ ..theme, intensity: st_clamp01(intensity) }
+}
+
+// ============================================================================
+// Presets: curated themes for the swatch row
+// ============================================================================
+
+pub struct SpaceThemePreset {
+  pub key : String
+  pub label : String
+  pub theme : SpaceTheme
+}
+
+fn st_polar_preset(key : String, label : String, spots : Array[(Double, Double)]) -> SpaceThemePreset {
+  let pts : Array[SpaceThemePoint] = []
+  for s in spots {
+    let (px, py) = space_theme_from_polar(s.0 * ST_TWO_PI, s.1)
+    pts.push(space_theme_point_at(px, py))
+  }
+  SpaceThemePreset::{ key, label, theme: SpaceTheme::{ ..space_theme_unset(), points: pts, intensity: 0.4 } }
+}
+
+/// First Space's neutral Paper point (polar h=0.10, r=0.09 inside the unit disk), shared by the frame and its controls.
+pub let paper_theme_spot : (Double, Double) = (0.536405, 0.526450)
+
+///| The swatch row's themes, in the order shown: single colors round the hue circle, then blends. A preset is a
+///| choice of colors: applying one sets the points and keeps the Space's appearance, grain and intensity.
+pub fn space_theme_presets() -> Array[SpaceThemePreset] {
+  [
+    SpaceThemePreset::{
+      key: "paper",
+      label: "Paper",
+      theme: SpaceTheme::{ ..space_theme_unset(), points: [space_theme_point_at(paper_theme_spot.0, paper_theme_spot.1)], intensity: 0.4 },
+    },
+    st_polar_preset("blossom", "Blossom", [(0.93, 0.44)]),
+    st_polar_preset("plum", "Plum", [(0.83, 0.68)]),
+    st_polar_preset("coral", "Coral", [(0.99, 0.56)]),
+    st_polar_preset("tangerine", "Tangerine", [(0.06, 0.54)]),
+    st_polar_preset("sunlight", "Sunlight", [(0.13, 0.44)]),
+    st_polar_preset("mint", "Mint", [(0.42, 0.50)]),
+    st_polar_preset("sky", "Sky", [(0.55, 0.48)]),
+    st_polar_preset("dusk", "Dusk", [(0.66, 0.86)]),
+    st_polar_preset("sunset", "Sunset", [(0.06, 0.52), (0.94, 0.46), (0.78, 0.68)]),
+    st_polar_preset("aurora", "Aurora", [(0.40, 0.58), (0.50, 0.50), (0.75, 0.64)]),
+    st_polar_preset("lagoon", "Lagoon", [(0.50, 0.44), (0.60, 0.62)]),
+    st_polar_preset("peach", "Peach", [(0.05, 0.32), (0.95, 0.32)]),
+    st_polar_preset("midnight", "Midnight", [(0.62, 0.92), (0.72, 0.86)]),
+  ]
+}
+

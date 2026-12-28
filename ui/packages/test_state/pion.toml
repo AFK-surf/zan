@@ -1,0 +1,8 @@
+[package]
+name = "test_state"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+lg = { path = "../../deps/invar/packages/lg" }
+signals = { path = "../../deps/invar/packages/signals" }

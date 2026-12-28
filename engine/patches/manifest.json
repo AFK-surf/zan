@@ -1,0 +1,489 @@
+{
+  "schema": 1,
+  "apply": {
+    "kind": "git-apply",
+    "patches": [
+      "engine/patches/0001-startup-and-crash.patch",
+      "engine/patches/0002-tabs-and-sessions.patch",
+      "engine/patches/0003-commands.patch",
+      "engine/patches/0004-sidebar-and-frame.patch",
+      "engine/patches/0005-windows-compact-header.patch",
+      "engine/patches/0006-mac-identity-and-branding.patch",
+      "engine/patches/0007-peek-entry-points.patch",
+      "engine/patches/0008-page-context-menu.patch",
+      "engine/patches/0009-native-toast-routing.patch",
+      "engine/patches/0010-toolbar-webui.patch",
+      "engine/patches/0011-internal-page-first-paint.patch",
+      "engine/patches/0012-mac-gpu.patch",
+      "engine/patches/0013-mac-frame-receipt.patch",
+      "engine/patches/0014-mac-continuous-corners.patch",
+      "engine/patches/0015-download-bubble.patch",
+      "engine/patches/0016-mac-accessibility-activation.patch",
+      "engine/patches/0017-mac-window-reveal.patch",
+      "engine/patches/0018-drm-eme-signal.patch",
+      "engine/patches/0019-standalone-tabs-query.patch",
+      "engine/patches/0020-web-view-accessible-parent.patch"
+    ]
+  },
+  "upstreamPatches": [
+    "cc/trees/layer_tree_host_impl.cc",
+    "base/check.cc",
+    "chrome/browser/ui/tabs/tab_strip_prefs.cc",
+    "chrome/browser/ui/startup/BUILD.gn",
+    "chrome/browser/ui/startup/infobar_utils.cc",
+    "chrome/browser/app_controller_mac.h",
+    "chrome/browser/app_controller_mac.mm",
+    "chrome/browser/chrome_browser_main_mac.h",
+    "chrome/browser/chrome_browser_main_mac.mm",
+    "ui/shell_dialogs/base_shell_dialog_win.cc",
+    "ui/shell_dialogs/select_file_dialog_win.cc",
+    "chrome/browser/downgrade/downgrade_manager_delegate_impl.cc",
+    "content/browser/compositor/viz_process_transport_factory.cc",
+    "content/browser/compositor/viz_process_transport_factory.h",
+    "content/browser/gpu/gpu_data_manager_impl.h",
+    "content/public/browser/gpu_data_manager.h",
+    "chrome/app/chrome_crash_reporter_client.cc",
+    "chrome/app/chrome_crash_reporter_client.h",
+    "chrome/app/chrome_crash_reporter_client_mac.mm",
+    "chrome/app/chrome_crash_reporter_client_win.cc",
+    "chrome/app/chrome_crash_reporter_client_win.h",
+    "chrome/browser/metrics/chrome_metrics_services_manager_client.cc",
+    "chrome/browser/lifetime/browser_shutdown.cc",
+    "chrome/browser/prefs/browser_prefs.cc",
+    "chrome/common/chrome_content_client.cc",
+    "chrome/common/crash_keys.cc",
+    "chrome/common/profiler/thread_profiler_configuration.cc",
+    "google_apis/google_api_keys.cc",
+    "chrome/installer/util/google_update_settings_posix.cc",
+    "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
+    "chrome/browser/ui/views/frame/BUILD.gn",
+    "chrome/browser/ui/views/frame/browser_view.cc",
+    "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc",
+    "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h",
+    "chrome/browser/ui/views/frame/themed_background.cc",
+    "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h",
+    "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc",
+    "chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc",
+    "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc",
+    "chrome/browser/ui/tabs/tab_strip_model.h",
+    "chrome/browser/ui/navigator/browser_navigator.cc",
+    "chrome/browser/ui/browser_commands.cc",
+    "chrome/browser/ui/BUILD.gn",
+    "chrome/browser/sessions/session_service_base.cc",
+    "chrome/browser/sessions/session_restore.cc",
+    "chrome/browser/ui/browser_tabrestore.cc",
+    "chrome/browser/ui/browser_live_tab_context.cc",
+    "chrome/browser/ui/tabs/BUILD.gn",
+    "chrome/browser/ui/tabs/tab_strip_model.cc",
+    "chrome/browser/ui/browser_command_controller.cc",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.h",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
+    "chrome/browser/ui/views/frame/windows_caption_button.cc",
+    "chrome/browser/webauthn/chrome_web_authentication_delegate.cc",
+    "components/os_crypt/common/keychain_password_mac.mm",
+    "chrome/app/chrome_exe_main_mac.c",
+    "chrome/browser/extensions/BUILD.gn",
+    "chrome/browser/extensions/api/messaging/launch_context_posix.cc",
+    "chrome/browser/extensions/api/tabs/tabs_api.cc",
+    "chrome/browser/extensions/api/tabs/windows_api.cc",
+    "chrome/browser/extensions/window_controller.h",
+    "tools/grit/grit/node/message.py",
+    "chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc",
+    "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc",
+    "chrome/app/chrome_main_delegate.cc",
+    "chrome/browser/prefs/session_startup_pref.cc",
+    "chrome/browser/prefs/BUILD.gn",
+    "chrome/browser/ui/startup/startup_browser_creator.cc",
+    "chrome/browser/sessions/session_service.cc",
+    "chrome/browser/chrome_content_browser_client_navigation_throttles.cc",
+    "chrome/browser/renderer_context_menu/render_view_context_menu.cc",
+    "content/browser/web_contents/web_contents_impl.cc",
+    "content/browser/renderer_host/legacy_render_widget_host_win.cc",
+    "chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc",
+    "chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm",
+    "chrome/browser/ui/toasts/toast_controller.cc",
+    "chrome/browser/download/bubble/download_bubble_ui_controller.cc",
+    "chrome/install_static/chromium_install_modes.h",
+    "chrome/browser/ui/views/frame/browser_window_property_manager_win.cc",
+    "chrome/browser/win/BUILD.gn",
+    "chrome/browser/win/jumplist.h",
+    "chrome/browser/win/jumplist.cc",
+    "chrome/browser/win/jumplist_updater.h",
+    "chrome/browser/win/jumplist_updater.cc",
+    "components/embedder_support/user_agent_utils.cc",
+    "chrome/browser/ui/ui_features.cc",
+    "chrome/browser/ui/omnibox/BUILD.gn",
+    "chrome/browser/ui/omnibox/omnibox_next_features.cc",
+    "chrome/browser/ui/views/location_bar/BUILD.gn",
+    "chrome/browser/ui/views/location_bar/location_bar_view.cc",
+    "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h",
+    "chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc",
+    "chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc",
+    "chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc",
+    "chrome/browser/ui/omnibox/omnibox_popup_state_manager.h",
+    "chrome/browser/ui/omnibox/omnibox_popup_state_manager.cc",
+    "chrome/browser/ui/views/omnibox/omnibox_popup_full_presenter.cc",
+    "chrome/browser/ui/views/omnibox/BUILD.gn",
+    "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc",
+    "chrome/browser/resources/downloads/downloads.html",
+    "chrome/browser/resources/extensions/extensions.html",
+    "chrome/browser/resources/history/history.html",
+    "chrome/browser/resources/settings/settings.html",
+    "chrome/browser/ui/cocoa/BUILD.gn",
+    "chrome/browser/ui/cocoa/accelerators_cocoa.mm",
+    "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm",
+    "chrome/browser/ui/views/frame/browser_native_widget_mac.mm",
+    "chrome/browser/ui/views/frame/browser_frame_view_mac.mm",
+    "chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc",
+    "gpu/ipc/client/gpu_channel_host.cc",
+    "gpu/ipc/client/gpu_channel_host.h",
+    "gpu/ipc/client/shared_image_interface_proxy.cc",
+    "gpu/ipc/client/shared_image_interface_proxy.h",
+    "gpu/ipc/common/BUILD.gn",
+    "gpu/ipc/common/gpu_channel.mojom",
+    "gpu/command_buffer/service/BUILD.gn",
+    "gpu/command_buffer/service/shared_image/compound_image_backing.h",
+    "gpu/command_buffer/service/shared_image/d3d_image_backing.h",
+    "gpu/command_buffer/service/shared_image/iosurface_image_backing.h",
+    "gpu/command_buffer/service/shared_image/shared_image_factory.cc",
+    "gpu/command_buffer/service/shared_image/shared_image_factory.h",
+    "gpu/command_buffer/service/shared_image/shared_image_manager.cc",
+    "gpu/command_buffer/service/shared_image/shared_image_manager.h",
+    "gpu/ipc/service/BUILD.gn",
+    "gpu/ipc/service/gpu_init.cc",
+    "gpu/ipc/service/gpu_init_2.cc",
+    "gpu/ipc/service/shared_image_stub.cc",
+    "gpu/ipc/service/shared_image_stub.h",
+    "chrome/browser/ui/views/frame/contents_container_view.cc",
+    "components/viz/common/viz_utils.cc",
+    "components/viz/service/display/ca_layer_overlay.cc",
+    "components/viz/service/display/occlusion_culler.cc",
+    "components/viz/service/display/overlay_candidate.h",
+    "components/viz/service/display/overlay_candidate_factory.cc",
+    "components/viz/service/display/skia_renderer.cc",
+    "components/viz/service/display/surface_aggregator.cc",
+    "components/viz/service/display_embedder/output_presenter_gl.cc",
+    "ui/accelerated_widget_mac/ca_renderer_layer_tree.h",
+    "ui/accelerated_widget_mac/ca_renderer_layer_tree.mm",
+    "ui/compositor/layer_animation_element.cc",
+    "ui/gfx/geometry/mask_filter_info.cc",
+    "ui/gfx/geometry/mask_filter_info.h",
+    "ui/gfx/geometry/rounded_corners_f.cc",
+    "ui/gfx/geometry/rounded_corners_f.h",
+    "ui/gfx/mojom/mask_filter_info.mojom",
+    "ui/gfx/mojom/mask_filter_info_mojom_traits.cc",
+    "ui/gfx/mojom/mask_filter_info_mojom_traits.h",
+    "ui/gl/ca_renderer_layer_params.h",
+    "chrome/browser/chrome_browser_application_mac.mm",
+    "chrome/app_shim/app_shim_application.mm",
+    "chrome/browser/chrome_browser_application_mac.h",
+    "chrome/browser/apps/app_shim/app_shim_host_mac.cc",
+    "content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm",
+    "components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc",
+    "content/browser/browser_interface_binders.cc",
+    "content/browser/media/media_interface_proxy.cc",
+    "content/browser/media/media_interface_proxy.h",
+    "media/mojo/services/media_metrics_provider.cc",
+    "media/mojo/services/media_metrics_provider.h",
+    "ui/views/controls/webview/webview.cc"
+  ],
+  "upstreamReadOnly": [
+    "content/gpu/gpu_child_thread.cc",
+    "content/child/child_thread_impl.cc",
+    "content/child/browser_exposed_child_interfaces.cc",
+    "content/child/child_process_synthetic_trial_syncer.cc",
+    "content/renderer/browser_exposed_renderer_interfaces.cc",
+    "content/browser/renderer_host/render_frame_host_impl.cc"
+  ],
+  "legacyUnpatch": [
+    "chrome/browser/ui/webui/BUILD.gn",
+    "chrome/browser/ui/webui/chrome_web_ui_configs.cc"
+  ],
+  "overlay": {
+    "root": "engine/overlay",
+    "zanOwnedDirs": [
+      "chrome/app/theme/zan/",
+      "chrome/browser/ui/zan/",
+      "gpu/command_buffer/service/shared_image/zan/",
+      "gpu/ipc/common/zan/",
+      "gpu/ipc/service/zan/"
+    ],
+    "upstreamOverwrites": [
+      "chrome/app/theme/chromium/win/chromium.ico"
+    ],
+    "upstreamDirAdditions": [
+      "cc/trees/zan_frame_observer.h",
+      "chrome/browser/ui/tabs/zan_tab_lifecycle.cc",
+      "chrome/browser/ui/tabs/zan_tab_lifecycle.h",
+      "content/public/browser/zan_created_window_info.h",
+      "content/public/browser/zan_drm_eme_observer.h"
+    ]
+  },
+  "retiredZanOverlayFiles": [
+    "zan_compact_topbar_clip.cc",
+    "zan_compact_topbar_clip.h",
+    "zan_sidebar_api.h",
+    "zan_sidebar_gpu_mac.h",
+    "zan_sidebar_gpu_mac.mm",
+    "zan_data_bridge.cc",
+    "zan_data_bridge.h",
+    "zan_extensions_bridge.cc",
+    "zan_extensions_bridge.h",
+    "zan_host_handler.cc",
+    "zan_host_handler.h",
+    "zan_page_bridge.cc",
+    "zan_page_bridge.h",
+    "zan_invar_texture_view_win.cc",
+    "zan_invar_texture_view_win.h",
+    "zan_shell_data_source.cc",
+    "zan_shell_data_source.h",
+    "zan_shell_tag.cc",
+    "zan_shell_tag.h",
+    "zan_shell_ui.cc",
+    "zan_shell_ui.h",
+    "zan_vsync_pump.cc",
+    "zan_vsync_pump.h",
+    "zan_vsync_pump_policy.h",
+    "zan_peek_rail_lease.h",
+    "zan_peek_rail_policy.h",
+    "zan_peek_rail_widget.cc",
+    "zan_peek_rail_widget.h"
+  ],
+  "contracts": [
+    {
+      "id": "overlay-api-m160",
+      "sideEffect": "Compile the surviving sidebar overlay against Chromium headers with the View declaration and explicit opaque-pointer exclusion (62dc39f8).",
+      "guardSymbol": "ZanInvarSidebar",
+      "writes": {
+        "engine/overlay": [
+          "chrome/browser/ui/zan/zan_invar_sidebar.h"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#sidebar overlay declares its Chromium header dependencies"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#sidebar drag target remains an opaque registry key"
+      ]
+    },
+    {
+      "id": "window-layout",
+      "sideEffect": "Apply card geometry before layout for normal windows, retaining split radii and fullscreen policy (0a8ee92b).",
+      "guardSymbol": "MultiContentsView::BeforeApplyLayout",
+      "writes": {
+        "engine/patches/0004-sidebar-and-frame.patch": [
+          "chrome/browser/ui/views/frame/multi_contents_view.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#the M160 layout hook synchronizes normal window geometry"
+      ],
+      "negativeTestIds": [
+        "ui/scripts/inset_corner_masks_test.py"
+      ]
+    },
+    {
+      "id": "omnibox-zero-creation",
+      "sideEffect": "Create zero native Omnibox WebUI contents or popup widgets for a hidden toolbar, including delayed prewarm on .19 to .45 rolls (18b23a73, 00a6dc52).",
+      "guardSymbol": "ShouldSuppressZanPopup",
+      "writes": {
+        "engine/patches/0010-toolbar-webui.patch": [
+          "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc",
+          "chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc",
+          "chrome/browser/ui/views/location_bar/location_bar_view.cc"
+        ],
+        "engine/patches/0001-startup-and-crash.patch": [
+          "chrome/app/chrome_main_delegate.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "ui/scripts/startup_features_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Zan shuts off AIM and rejects suppressed WebUI before creation or display",
+        "engine/scripts/patch-contracts.test.mjs#the popup creation guard precedes the prewarm pool and its fast paths"
+      ]
+    },
+    {
+      "id": "win-shell-dialog-root-owner",
+      "sideEffect": "Resolve a WS_CHILD member-profile owner to its root before tracking, disabling or showing a Windows shell dialog, so base_shell_dialog_win.cc's top-level CHECK holds.",
+      "guardSymbol": "ResolveRootOwner",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "ui/shell_dialogs/base_shell_dialog_win.cc",
+          "ui/shell_dialogs/select_file_dialog_win.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "ui/scripts/win_shell_dialog_owner_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Windows shell dialogs never treat a WS_CHILD member window as their owner"
+      ]
+    },
+    {
+      "id": "viz-shared-context-reentrancy",
+      "sideEffect": "Prevent M159 FATAL CHECK(!is_gpu_compositing_disabled_) crash and duplicate DisableGpuCompositing() calls when EstablishGpuChannelSync() synchronously re-enters OnEstablishedGpuChannel() during software compositing fallback.",
+      "guardSymbol": "is_gpu_compositing_disabled_",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "content/browser/compositor/viz_process_transport_factory.cc",
+          "content/browser/compositor/viz_process_transport_factory.h"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#VizProcessTransportFactory guards software-compositing re-entrancy after EstablishGpuChannelSync",
+        "ui/scripts/viz_reentrancy_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing VizProcessTransportFactory re-entrancy guards fails the contract"
+      ]
+    },
+    {
+      "id": "sentry-crashpad-upload",
+      "sideEffect": "Route Crashpad uploads to zan-version.json or CHROME_CRASHPAD_SERVER_URL with Sentry annotations, opt-out sentinel/pref sync, CI immunity, and PII/URL scrubbing.",
+      "guardSymbol": "ResolveCrashUploadUrl",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "chrome/app/chrome_crash_reporter_client.cc",
+          "chrome/app/chrome_crash_reporter_client.h",
+          "chrome/app/chrome_crash_reporter_client_mac.mm",
+          "chrome/app/chrome_crash_reporter_client_win.cc",
+          "chrome/app/chrome_crash_reporter_client_win.h",
+          "chrome/browser/metrics/chrome_metrics_services_manager_client.cc",
+          "chrome/browser/prefs/browser_prefs.cc",
+          "chrome/common/chrome_content_client.cc",
+          "chrome/common/crash_keys.cc",
+          "chrome/installer/util/google_update_settings_posix.cc"
+        ],
+        "engine/overlay": [
+          "chrome/browser/ui/zan/zan_crash_config.h",
+          "chrome/browser/ui/zan/zan_invar_sidebar.cc",
+          "chrome/browser/ui/zan/zan_invar_sidebar.h"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Sentry Crashpad patches enforce URL resolution, opt-out consent, PII scrubbing, and Local State sync",
+        "ui/scripts/zan_crash_config_test.cc"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing Crashpad PII scrubbing, unattended guard, or opt-out sentinel fails the contract"
+      ]
+    },
+    {
+      "id": "promotional-startup-infobars-suppressed",
+      "sideEffect": "Suppress Chromium promotional startup infobars (StartupLaunch, SessionRestore, DefaultBrowser, Pin, and Pdf) whenever Zan Shell is enabled, even without --no-first-run.",
+      "guardSymbol": "IsShellEnabled",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "chrome/browser/ui/startup/infobar_utils.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Zan suppresses Chromium promotional startup infobars even without --no-first-run"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing startup infobar suppression guards fails the contract"
+      ]
+    },
+    {
+      "id": "download-bubble-never-by-itself",
+      "sideEffect": "In a window whose sidebar lists the downloads in place of the toolbar (with a UI library that draws the flight), Chromium's download bubble neither plays its started animation nor opens by itself, in use or behind another app. A download held for the user's Keep or Discard, or blocked by a policy or a scan, says so on its row in the Library.",
+      "guardSymbol": "AnnouncesDownloads",
+      "writes": {
+        "engine/patches/0015-download-bubble.patch": [
+          "chrome/browser/download/bubble/download_bubble_ui_controller.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Chromium's download bubble never opens by itself where Zan lists the downloads"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#a download bubble that opens by itself fails the contract"
+      ]
+    },
+    {
+      "id": "mac-window-reveal-after-resize",
+      "sideEffect": "On macOS, the first frame swapped after a display resize reports its CALayerParams to the browser even when they equal the last ones sent. A hidden window resized, shown at alpha 0 until a frame of its size is reported (kAlphaInsteadOfCATransaction), and resized back to the last reported size before a frame of the size in between was swapped (a popup whose content grows as it opens) is revealed by that frame instead of staying unseen until the 10s forced report.",
+      "guardSymbol": "next_forced_ca_layer_params_update_time_",
+      "writes": {
+        "engine/patches/0017-mac-window-reveal.patch": [
+          "components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#a display resize lets the next frame's CALayerParams through to the browser",
+        "ui/scripts/mac_window_reveal_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#a resize that leaves the CALayerParams dedupe armed fails the contract"
+      ]
+    },
+    {
+      "id": "packaged-google-api-key",
+      "sideEffect": "In the browser process only, read the packaged googleApiKey from zan-version.json once in CreateLeakyApiKeyCacheInstance(), validate ^AIza[0-9A-Za-z_-]{35}$, and override DefaultApiKeys::google_api_key without setting environment variables or logging the key; fall back to the compile-time default when missing or invalid.",
+      "guardSymbol": "ReadPackagedZanGoogleApiKey",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "google_apis/google_api_keys.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Chromium loads the packaged googleApiKey from zan-version.json once in the browser process"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing googleApiKey format validation, fallback, or browser-process-only guard fails the contract"
+      ]
+    },
+    {
+      "id": "gpu-compositing-disabled-public-api",
+      "sideEffect": "Expose GpuDataManagerImpl::IsGpuCompositingDisabled() on public content::GpuDataManager so Windows remote UI prewarm, startup, Tick(), and GpuDataManagerObserver::OnGpuInfoUpdate() share one single source of truth for GPU compositing availability, falling back to legacy host even if software compositing activates asynchronously after a raster context provider is already held.",
+      "guardSymbol": "IsGpuCompositingDisabled",
+      "writes": {
+        "engine/patches/0001-startup-and-crash.patch": [
+          "content/browser/gpu/gpu_data_manager_impl.h",
+          "content/public/browser/gpu_data_manager.h"
+        ],
+        "engine/overlay": [
+          "chrome/browser/ui/zan/zan_invar_loader.cc",
+          "chrome/browser/ui/zan/zan_remote_gpu_win.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#content::GpuDataManager exposes IsGpuCompositingDisabled for Windows remote UI fallback",
+        "ui/scripts/win_remote_host_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#removing GpuDataManager::IsGpuCompositingDisabled or OnGpuInfoUpdate fallback fails the contract"
+      ]
+    },
+    {
+      "id": "drm-eme-failure-signal",
+      "sideEffect": "Detect browser-side EME playback failures (CDM creation result, actionable EME pipeline error, waiting-for-key stall, and waiting-for-key teardown) on active live non-ad same-site frames and route them through DrmEmeObserverHost and ZanDrmTabHelper into DrmTabController::OnEmePlaybackFailure without patching Blink, mojom, or RenderFrameHostImpl (whose MediaMetricsProvider binder is pinned read-only via verify-child-probe-binding.mjs).",
+      "guardSymbol": "EligibleDrmEmeWebContents",
+      "writes": {
+        "engine/patches/0018-drm-eme-signal.patch": [
+          "content/browser/browser_interface_binders.cc",
+          "content/browser/media/media_interface_proxy.cc",
+          "content/browser/media/media_interface_proxy.h",
+          "media/mojo/services/media_metrics_provider.cc",
+          "media/mojo/services/media_metrics_provider.h"
+        ],
+        "engine/overlay": [
+          "content/public/browser/zan_drm_eme_observer.h",
+          "chrome/browser/ui/zan/zan_drm_eme_policy.h",
+          "chrome/browser/ui/zan/zan_drm_tab_helper.cc",
+          "chrome/browser/ui/zan/zan_drm_tab_helper.h"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#browser-side EME failure hooks wire MediaInterfaceProxy and MediaMetricsProvider into ZanDrmTabHelper",
+        "ui/scripts/drm_eme_policy_test.cc"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#weakening EME frame eligibility, binder parity, stall gates, or helper cancellation fails the contract"
+      ]
+    }
+  ]
+}

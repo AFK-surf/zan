@@ -1,0 +1,7 @@
+test "bundle symlink validates its own location before resolving the target" {
+  for rel in ["/bundle/link", "../link", "Contents/../link", "Contents//link"] {
+    debug_assert(validate_bundle_link(rel, "target") is Err(_), "invalid link path " + rel)
+  }
+  debug_assert(validate_bundle_link("Contents/link", ".") is Ok(_), "nested link can point at its directory")
+  debug_assert(validate_bundle_link("Contents/link", "Resources/file") is Ok(_), "relative target accepted")
+}

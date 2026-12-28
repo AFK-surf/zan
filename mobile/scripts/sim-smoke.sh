@@ -1,0 +1,2824 @@
+#!/usr/bin/env bash
+# Dual-platform (iOS Simulator & Android Emulator) deterministic cold-kill smoke harness
+# for Zan Mobile hosts with a shared mechanical assertion engine.
+#
+# Usage:
+#   bash mobile/scripts/sim-smoke.sh --self-test
+#   bash mobile/scripts/sim-smoke.sh --ios-sim --app <path/to/Zan.app> [--udid <udid>] [--bundle-id surf.afk.zan] --out-dir <dir>
+#   bash mobile/scripts/sim-smoke.sh --android-apk --apk <path/to/app-debug.apk> [--avd shot36] [--serial emulator-5554] [--app-id surf.afk.zan] [--emulator-arg <arg>]... --out-dir <dir>
+set -euo pipefail
+
+MIN_ANDROID_WEBVIEW_MAJOR=133
+PAGE_A_TITLE="Zan Smoke Page A"
+PAGE_B_TITLE="Zan Smoke Page B"
+INCOG_TITLE="Zan Secret Incognito"
+
+ROUNDS=1
+MODE=""
+APP_PATH=""
+APK_PATH=""
+OUT_DIR=""
+IOS_UDID=""
+IOS_BUNDLE_ID="surf.afk.zan"
+ANDROID_AVD="shot36"
+ANDROID_SERIAL=""
+ANDROID_APP_ID="surf.afk.zan"
+EMULATOR_EXTRA_ARGS=()
+
+# Explicitly initialize all cleanup/state variables so nothing leaks from env.
+HTTP_SERVER_PID=""
+STARTED_EMU_PID=""
+STARTED_EMU_SERIAL=""
+CONFIRMED_OWNED_EMU=0
+ANDROID_ACTIVE_SERIAL=""
+SMOKE_PORT=""
+WROTE_WEBVIEW_CMDLINE=0
+PREV_WEBVIEW_CMDLINE_B64=""
+HAD_PREV_WEBVIEW_CMDLINE=0
+CREATED_REVERSE_PORT=""
+SAVED_DEFAULT_IME=""
+DISABLED_IMES=()
+PREV_SHOW_IME_HARD_KB=""
+LOCK_DIR=""
+CREATED_IOS_UDID=""
+IOS_ACTIVE_UDID=""
+IOS_LOG_START_TS=""
+TMP_WORK=""
+PICKED_EMU_PORT=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  sim-smoke.sh --self-test
+  sim-smoke.sh --ios-sim --app <path/to/Zan.app> [--udid <udid>] [--bundle-id surf.afk.zan] --out-dir <dir>
+  sim-smoke.sh --android-apk --apk <path/to/app-debug.apk> [--avd shot36] [--serial emulator-5554] [--app-id surf.afk.zan] [--emulator-arg <arg>]... [--emulator-args "..."] --out-dir <dir>
+
+Options:
+  --self-test              Run offline assertion-engine unit tests (no simulator/network required).
+  --ios-sim                Run deterministic iOS Simulator smoke + cold-kill restore verification.
+  --android-apk            Run deterministic Android Emulator smoke + cold-kill restore verification.
+  --app <path>             Path to iOS Simulator .app bundle (for --ios-sim).
+  --udid <udid>            Existing iOS Simulator UDID to reuse (never shut down or deleted on exit).
+                           When omitted, an isolated temporary simulator is created and deleted on exit.
+  --bundle-id <id>         iOS bundle identifier (default: surf.afk.zan).
+  --apk <path>             Path to Android debug APK (for --android-apk).
+  --avd <name>             Android AVD name when launching an emulator (default: shot36).
+  --serial <serial>        Existing Android emulator serial to reuse (must match ^emulator-[0-9]+$; never killed on exit).
+  --app-id <id>            Android applicationId (default: surf.afk.zan).
+  --emulator-arg <arg>     Repeatable extra flag passed to Android emulator (safe, no globbing).
+  --emulator-args <args>   Whitespace-separated extra flags passed to Android emulator (parsed with globbing disabled).
+  --rounds <N>             Run N independent rounds (default: 1).
+  --out-dir <dir>          Save summary.json and round-N directories here. Use a fresh destination.
+EOF
+}
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --foreground "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --foreground "$secs" "$@"
+  else
+    python3 -c '
+import subprocess, sys
+secs = float(sys.argv[1])
+cmd = sys.argv[2:]
+try:
+    sys.exit(subprocess.call(cmd, timeout=secs))
+except subprocess.TimeoutExpired:
+    sys.stderr.write("ERROR: command timed out after %ss: %s\n" % (secs, " ".join(cmd)))
+    sys.exit(124)
+' "$secs" "$@"
+  fi
+}
+
+validate_identifier() {
+  local label="$1"
+  local val="$2"
+  if [ -z "$val" ] || [[ "$val" == -* ]] || ! printf '%s' "$val" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+    echo "ERROR: invalid ${label} '${val}' (must match ^[A-Za-z0-9._-]+$ and not start with '-')" >&2
+    exit 2
+  fi
+}
+
+validate_emulator_serial() {
+  local val="$1"
+  if ! printf '%s' "$val" | grep -Eq '^emulator-[0-9]+$'; then
+    echo "ERROR: invalid --serial '${val}' (must match ^emulator-[0-9]+$; physical devices are refused)" >&2
+    exit 2
+  fi
+}
+
+assert_owned_emu_alive() {
+  if [ -n "$STARTED_EMU_PID" ]; then
+    if ! kill -0 "$STARTED_EMU_PID" 2>/dev/null; then
+      echo "FAIL: self-started emulator pid=${STARTED_EMU_PID} (${STARTED_EMU_SERIAL}) exited prematurely; refusing to touch device" >&2
+      exit 1
+    fi
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  set +e
+
+  if [ -n "$HTTP_SERVER_PID" ] && [ "$HTTP_SERVER_PID" -gt 0 ] 2>/dev/null; then
+    if kill -0 "$HTTP_SERVER_PID" 2>/dev/null; then
+      kill "$HTTP_SERVER_PID" 2>/dev/null
+      wait "$HTTP_SERVER_PID" 2>/dev/null
+    fi
+  fi
+
+  # Restore Android device configuration only for devices we own (or explicitly reused)
+  local can_touch_android=0
+  if [ -n "$ANDROID_ACTIVE_SERIAL" ]; then
+    if [ -n "$STARTED_EMU_PID" ]; then
+      if [ "$CONFIRMED_OWNED_EMU" -eq 1 ] && kill -0 "$STARTED_EMU_PID" 2>/dev/null; then
+        can_touch_android=1
+      fi
+    else
+      can_touch_android=1
+    fi
+  fi
+
+  if [ "$rc" -ne 0 ] && [ "$can_touch_android" -eq 1 ] && [ -n "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+    echo "[cleanup] rc=$rc: capturing Android failure diagnostics into $OUT_DIR..." >&2
+    if [ ! -f "$OUT_DIR/android-failure-logcat.log" ]; then
+      run_with_timeout 15 adb -s "$ANDROID_ACTIVE_SERIAL" logcat -d > "$OUT_DIR/android-failure-logcat.log" 2>/dev/null || true
+    fi
+    if [ ! -f "$OUT_DIR/android-failure-screen.png" ]; then
+      run_with_timeout 15 adb -s "$ANDROID_ACTIVE_SERIAL" exec-out screencap -p > "$OUT_DIR/android-failure-screen.png" 2>/dev/null || true
+    fi
+    if [ ! -f "$OUT_DIR/mobile_state.failure.json" ]; then
+      android_pull_state_json "$ANDROID_ACTIVE_SERIAL" "$ANDROID_APP_ID" "$OUT_DIR/mobile_state.failure.json" 2>/dev/null || true
+    fi
+  fi
+
+  if [ "$can_touch_android" -eq 1 ]; then
+    if [ "$WROTE_WEBVIEW_CMDLINE" -eq 1 ]; then
+      if [ "$HAD_PREV_WEBVIEW_CMDLINE" -eq 1 ]; then
+        if ! python3 -c 'import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))' "$PREV_WEBVIEW_CMDLINE_B64" | \
+          run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" shell "cat > /data/local/tmp/webview-command-line && chmod 644 /data/local/tmp/webview-command-line" >/dev/null 2>&1; then
+          echo "[cleanup] WARNING: failed to restore previous /data/local/tmp/webview-command-line on $ANDROID_ACTIVE_SERIAL" >&2
+        fi
+      else
+        if ! run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" shell "rm -f /data/local/tmp/webview-command-line" >/dev/null 2>&1; then
+          echo "[cleanup] WARNING: failed to remove /data/local/tmp/webview-command-line on $ANDROID_ACTIVE_SERIAL" >&2
+        fi
+      fi
+    fi
+    if [ -n "$CREATED_REVERSE_PORT" ]; then
+      run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" reverse --remove "tcp:${CREATED_REVERSE_PORT}" >/dev/null 2>&1 || true
+    fi
+    if [ "${#DISABLED_IMES[@]}" -gt 0 ]; then
+      local dime
+      for dime in "${DISABLED_IMES[@]}"; do
+        run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" shell ime enable "$dime" >/dev/null 2>&1 || true
+      done
+    fi
+    if [ -n "$SAVED_DEFAULT_IME" ] && [ "$SAVED_DEFAULT_IME" != "null" ]; then
+      run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" shell ime set "$SAVED_DEFAULT_IME" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$PREV_SHOW_IME_HARD_KB" ]; then
+      if [ "$PREV_SHOW_IME_HARD_KB" = "null" ]; then
+        run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" shell settings delete secure show_ime_with_hard_keyboard >/dev/null 2>&1 || true
+      else
+        run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" shell settings put secure show_ime_with_hard_keyboard "$PREV_SHOW_IME_HARD_KB" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  if [ -n "$STARTED_EMU_PID" ] && [ "$STARTED_EMU_PID" -gt 0 ] 2>/dev/null; then
+    if kill -0 "$STARTED_EMU_PID" 2>/dev/null; then
+      echo "[cleanup] stopping self-started Android emulator ${STARTED_EMU_SERIAL:-unknown} (pid=$STARTED_EMU_PID, confirmed=$CONFIRMED_OWNED_EMU)..."
+      if [ "$CONFIRMED_OWNED_EMU" -eq 1 ] && [ -n "$STARTED_EMU_SERIAL" ]; then
+        run_with_timeout 20 adb -s "$STARTED_EMU_SERIAL" emu kill >/dev/null 2>&1 || true
+        sleep 2
+      fi
+      if kill -0 "$STARTED_EMU_PID" 2>/dev/null; then
+        kill "$STARTED_EMU_PID" 2>/dev/null || true
+        sleep 2
+      fi
+      if ps -p "$STARTED_EMU_PID" >/dev/null 2>&1; then
+        kill -9 "$STARTED_EMU_PID" 2>/dev/null || true
+      fi
+      ps -p "$STARTED_EMU_PID" >/dev/null 2>&1 && echo "[cleanup] WARNING: emulator pid $STARTED_EMU_PID still alive" >&2 || true
+    fi
+  fi
+
+  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
+    rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
+  fi
+
+  if [ "$rc" -ne 0 ] && [ -n "$IOS_ACTIVE_UDID" ] && [ -n "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+    echo "[cleanup] rc=$rc: capturing iOS failure diagnostics into $OUT_DIR..." >&2
+    if [ ! -f "$OUT_DIR/ios-failure-screen.png" ]; then
+      run_with_timeout 15 xcrun simctl io "$IOS_ACTIVE_UDID" screenshot "$OUT_DIR/ios-failure-screen.png" >/dev/null 2>&1 || true
+    fi
+    if [ ! -f "$OUT_DIR/ios-failure.log" ]; then
+      if [ -n "$IOS_LOG_START_TS" ]; then
+        run_with_timeout 20 xcrun simctl spawn "$IOS_ACTIVE_UDID" log show --style compact --start "$IOS_LOG_START_TS" \
+          --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+          > "$OUT_DIR/ios-failure.log" 2>/dev/null || true
+      else
+        run_with_timeout 20 xcrun simctl spawn "$IOS_ACTIVE_UDID" log show --style compact --last 5m \
+          --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+          > "$OUT_DIR/ios-failure.log" 2>/dev/null || true
+      fi
+    fi
+    if [ ! -f "$OUT_DIR/mobile_state.failure.json" ]; then
+      local fail_ios_data_dir fail_ios_state
+      fail_ios_data_dir="$(run_with_timeout 10 xcrun simctl get_app_container "$IOS_ACTIVE_UDID" "$IOS_BUNDLE_ID" data 2>/dev/null || true)"
+      if [ -n "$fail_ios_data_dir" ]; then
+        fail_ios_state="$(find "$fail_ios_data_dir" -name mobile_state.json 2>/dev/null | head -n 1 || true)"
+        if [ -n "$fail_ios_state" ] && [ -s "$fail_ios_state" ]; then
+          cp "$fail_ios_state" "$OUT_DIR/mobile_state.failure.json" 2>/dev/null || true
+        fi
+      fi
+    fi
+  fi
+
+  if [ -n "$CREATED_IOS_UDID" ]; then
+    echo "[cleanup] shutting down and deleting ephemeral iOS simulator $CREATED_IOS_UDID..."
+    run_with_timeout 30 xcrun simctl shutdown "$CREATED_IOS_UDID" >/dev/null 2>&1 || true
+    run_with_timeout 30 xcrun simctl delete "$CREATED_IOS_UDID" >/dev/null 2>&1 || true
+  fi
+
+  if [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ]; then
+    rm -rf "$TMP_WORK"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+validate_out_dir() {
+  local d="$1"
+  local trimmed="${d#"${d%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  if [ -z "$trimmed" ] || [ -z "${trimmed%/}" ]; then
+    echo "ERROR: invalid --out-dir '$d'" >&2
+    exit 2
+  fi
+}
+
+# Embedded Python helper: deterministic HTTP/HTTPS server, WebView version parser,
+# mechanical assertion engine, and --self-test suite. Compatible with Python 3.9+.
+# Using exec inside a subshell ensures backgrounded server PID is Python directly (no orphan).
+run_py_engine_exec() {
+  exec python3 - "$@" <<'PY'
+import http.server
+import json
+import math
+import os
+import re
+import socketserver
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+MIN_WEBVIEW_MAJOR = 133
+
+FULLWIDTH_RE = re.compile(r"[\u3000-\u303F\uFF01-\uFF60\uFFE0-\uFFE6]")
+MONO_PREFIX_RE = re.compile(r"^\[mono=([0-9]+(?:\.[0-9]+)?)\]\s+")
+
+
+def mono_now():
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+SEARCH_ENGINE_PATTERNS = (
+    "google.com/search",
+    "bing.com/search",
+    "duckduckgo.com/?q=",
+    "baidu.com/s?",
+    "search.yahoo.com/search",
+)
+
+def build_log_fatal_patterns(app_id="surf.afk.zan"):
+    return [
+        ("FATAL EXCEPTION", re.compile(r"FATAL EXCEPTION", re.IGNORECASE)),
+        ("ANR", re.compile(r"\bANR in\s+" + re.escape(app_id) + r"(?![A-Za-z0-9_.-])")),
+        ("WebView profile isolation refused", re.compile(r"cannot keep the browser'?s data apart", re.IGNORECASE)),
+        ("BrowserProfiles REFUSED", re.compile(r"BrowserProfiles[^\n]*REFUSED|REFUSED[^\n]*BrowserProfiles", re.IGNORECASE)),
+        (
+            "page_error",
+            re.compile(
+                r'(?:"page_error"|\bpage_error\b)\s*[:=]\s*(?!\s*(?:$|""|\'\'|none\b|null\b|ok\b|false\b|0\b|"\s*"|\'\s*\'))(?:"[^"]+"|\'[^\']+\'|\S+)',
+                re.IGNORECASE,
+            ),
+        ),
+        ("native crash signal", re.compile(r"\b(?:Fatal signal (?:6|11)|SIGSEGV|SIGABRT|EXC_BAD_ACCESS|NSInternalInconsistencyException)\b")),
+        ("runtime panic", re.compile(r"\bpanic:\s+\S")),
+    ]
+
+
+ANDROID_RUNTIME_THREADTIME_RE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+(\d+)\s+[VDIWEFA]\s+AndroidRuntime\s*: ?(.*)$"
+)
+ANDROID_RUNTIME_TIME_RE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+[VDIWEFA]/AndroidRuntime\(\s*(\d+)\s*\)\s*: ?(.*)$"
+)
+ANDROID_RUNTIME_BRIEF_PID_RE = re.compile(
+    r"^[VDIWEFA]/AndroidRuntime\(\s*(\d+)\s*\)\s*: ?(.*)$"
+)
+UIAUTOMATION_FATAL_RE = re.compile(r"^FATAL EXCEPTION:\s*UiAutomation\s*$")
+CRASH_PROCESS_RE = re.compile(r"\bProcess:", re.IGNORECASE)
+CRASH_PID_RE = re.compile(r"^PID:\s*(\d+)\s*$")
+UIAUTOMATION_BAD_FD_RE = re.compile(r"^java\.lang\.RuntimeException:\s*Bad file descriptor\s*$")
+UIAUTOMATION_TEARDOWN_BINDER_RE = re.compile(
+    r"^\s+at\s+(?:android\.os\.BinderProxy\.transactNative\b|android\.accessibilityservice\.IAccessibilityServiceConnection\b)"
+)
+
+
+def parse_android_runtime_line(line):
+    """Return (pid, tid_or_none, message) if line is a PID-bearing AndroidRuntime logcat entry, else None."""
+    stripped = line.rstrip("\r\n")
+    m = ANDROID_RUNTIME_THREADTIME_RE.match(stripped)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    m = ANDROID_RUNTIME_TIME_RE.match(stripped)
+    if m:
+        return m.group(1), None, m.group(2)
+    m = ANDROID_RUNTIME_BRIEF_PID_RE.match(stripped)
+    if m:
+        return m.group(1), None, m.group(2)
+    return None
+
+
+def is_uiautomator_teardown_fatal(lines, idx, app_id="surf.afk.zan"):
+    """Return True iff lines[idx] starts an AOSP uiautomator VM-teardown binder race crash block."""
+    first = parse_android_runtime_line(lines[idx])
+    if first is None:
+        return False
+    header_pid, header_tid, first_msg = first
+    if not header_pid or not UIAUTOMATION_FATAL_RE.match(first_msg):
+        return False
+
+    app_id_lower = app_id.lower() if app_id else ""
+
+    # Defensively reject if any AndroidRuntime line for header_pid anywhere in the log
+    # mentions a Process: header or the target app_id.
+    for ln in lines:
+        parsed_any = parse_android_runtime_line(ln)
+        if parsed_any is None:
+            continue
+        any_pid, _, any_msg = parsed_any
+        if any_pid != header_pid:
+            continue
+        if CRASH_PROCESS_RE.search(any_msg):
+            return False
+        if app_id_lower and app_id_lower in any_msg.lower():
+            return False
+
+    has_matching_pid = False
+    has_bad_fd = False
+    has_binder_frame = False
+    for j in range(idx + 1, len(lines)):
+        parsed = parse_android_runtime_line(lines[j])
+        if parsed is None:
+            continue
+        line_pid, line_tid, msg = parsed
+        if line_pid != header_pid:
+            continue
+        if re.search(r"FATAL EXCEPTION", msg, re.IGNORECASE):
+            break
+        if CRASH_PROCESS_RE.search(msg):
+            return False
+        if app_id_lower and app_id_lower in msg.lower():
+            return False
+        if header_tid is not None and line_tid != header_tid:
+            continue
+        pid_m = CRASH_PID_RE.match(msg)
+        if pid_m:
+            if pid_m.group(1) != header_pid:
+                return False
+            has_matching_pid = True
+        if UIAUTOMATION_BAD_FD_RE.match(msg):
+            has_bad_fd = True
+        if UIAUTOMATION_TEARDOWN_BINDER_RE.match(msg):
+            has_binder_frame = True
+
+    return has_matching_pid and has_bad_fd and has_binder_frame
+
+
+def parse_webview_version(dumpsys_text):
+    """Extract (package_name, version_str, major_int) strictly from `Current WebView package`."""
+    patterns = [
+        r"Current WebView package\s*\(name,\s*version\)\s*:\s*\(([^,\s\)]+),\s*([0-9]+(?:\.[0-9]+)*)\)",
+        r"Current WebView package\s*:\s*([^\s(]+)\s*\(?([0-9]+(?:\.[0-9]+)*)\)?",
+    ]
+    for pat in patterns:
+        m = re.search(pat, dumpsys_text)
+        if m:
+            pkg, ver = m.group(1).strip(), m.group(2).strip()
+            major = int(ver.split(".", 1)[0])
+            return pkg, ver, major
+    return None, None, None
+
+
+def check_webview_version_str(version_str, min_major=MIN_WEBVIEW_MAJOR):
+    if not version_str:
+        return False, "Android WebView version is missing"
+    m = re.match(r"^([0-9]+)(?:\.[0-9]+)*$", version_str.strip())
+    if not m:
+        return False, f"Android WebView version is malformed: {version_str!r}"
+    major = int(m.group(1))
+    if major < min_major:
+        return False, (
+            f"Android WebView version {version_str} (major {major}) < required {min_major}; "
+            f"BrowserProfiles isolation requires WebView >= {min_major}"
+        )
+    return True, f"Android WebView {version_str} (major {major} >= {min_major})"
+
+
+def check_ascii_url(url):
+    if not isinstance(url, str) or not url:
+        return False, "URL is empty or non-string"
+    if FULLWIDTH_RE.search(url):
+        return False, f"URL contains full-width punctuation: {url!r}"
+    for ch in url:
+        code = ord(ch)
+        if code < 0x21 or code > 0x7E:
+            return False, f"URL contains non-ASCII or whitespace char U+{code:04X}: {url!r}"
+    lower = url.lower()
+    for pat in SEARCH_ENGINE_PATTERNS:
+        if pat in lower:
+            return False, f"URL unexpectedly navigated to search engine ({pat}): {url!r}"
+    return True, "ok"
+
+
+def find_forbidden_in_decoded(node, forbidden_substrings, path="$"):
+    """Recursively scan decoded JSON string keys and values for forbidden substrings."""
+    hits = []
+    if not forbidden_substrings:
+        return hits
+    stack = [(path, node)]
+    while stack:
+        cur_path, cur = stack.pop()
+        if isinstance(cur, str):
+            for sub in forbidden_substrings:
+                if sub and sub in cur:
+                    hits.append((cur_path, sub))
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    for sub in forbidden_substrings:
+                        if sub and sub in k:
+                            hits.append((f"{cur_path}.{k} (key)", sub))
+                stack.append((f"{cur_path}.{k}", v))
+        elif isinstance(cur, list):
+            for idx, item in enumerate(cur):
+                stack.append((f"{cur_path}[{idx}]", item))
+    return hits
+
+
+def check_incognito_tabs_field(container, label, errors):
+    if "incognito_tabs" not in container:
+        return
+    val = container["incognito_tabs"]
+    if not isinstance(val, list):
+        errors.append(f"mobile_state.json '{label}' must be an empty list, got {type(val).__name__}")
+    elif len(val) > 0:
+        errors.append(f"mobile_state.json leaked {len(val)} {label} entries")
+
+
+def verify_artifacts(
+    state_json_path,
+    log_path,
+    expected_tabs,
+    forbidden_substrings,
+    platform,
+    webview_version=None,
+    app_id="surf.afk.zan",
+):
+    """Return list of failure strings (empty list means PASS)."""
+    errors = []
+
+    if platform == "android":
+        ok, msg = check_webview_version_str(webview_version)
+        if not ok:
+            errors.append(msg)
+
+    parsed_ok = False
+    raw_state = ""
+    doc = None
+    if not os.path.isfile(state_json_path):
+        errors.append(f"mobile_state.json missing at {state_json_path}")
+    else:
+        with open(state_json_path, "r", encoding="utf-8") as f:
+            raw_state = f.read()
+        try:
+            doc = json.loads(raw_state)
+            parsed_ok = True
+        except Exception as exc:
+            errors.append(f"mobile_state.json is invalid JSON: {exc}")
+
+    if parsed_ok:
+        if not isinstance(doc, dict):
+            errors.append("mobile_state.json root must be a JSON object")
+        else:
+            V1_ROOT_KEYS = ("tab_snapshot", "version", "spaces", "active_space_id", "startup_surface")
+            LEGACY_TOP_KEYS = ("tabs", "archived_tabs", "active_tab_id")
+
+            # 1. Whole-snapshot forbidden substring (raw + decoded JSON strings/keys) & top-level incognito checks
+            reported_subs = set()
+            for sub in forbidden_substrings:
+                if sub and sub in raw_state:
+                    errors.append(f"mobile_state.json leaked forbidden substring {sub!r}")
+                    reported_subs.add(sub)
+            for hit_path, sub in find_forbidden_in_decoded(doc, forbidden_substrings):
+                if sub not in reported_subs:
+                    errors.append(f"mobile_state.json leaked forbidden substring {sub!r} at {hit_path}")
+                    reported_subs.add(sub)
+            check_incognito_tabs_field(doc, "incognito_tabs", errors)
+            top_active_id = doc.get("active_tab_id")
+            if isinstance(top_active_id, str) and top_active_id.startswith("incog-"):
+                errors.append(f"mobile_state.json leaked incognito active_tab_id={top_active_id!r}")
+
+            tab_doc = None
+            tabs_label = "tabs"
+            archived_label = "archived_tabs"
+            settings_label = "settings"
+
+            is_v1 = any(k in doc for k in V1_ROOT_KEYS)
+            if is_v1:
+                # v1 MobileSpaceStore snapshot format: strictly forbid mixed legacy top-level keys
+                for legacy_key in LEGACY_TOP_KEYS:
+                    if legacy_key in doc:
+                        errors.append(
+                            f"mobile_state.json v1 snapshot must not contain legacy top-level '{legacy_key}'"
+                        )
+                ver = doc.get("version")
+                if type(ver) is not int or ver != 1:
+                    errors.append(f"mobile_state.json v1 snapshot 'version' must be integer 1, got {ver!r}")
+                spaces = doc.get("spaces")
+                seen_space_ids = set()
+                if not isinstance(spaces, list) or len(spaces) == 0:
+                    errors.append("mobile_state.json v1 snapshot 'spaces' must be a non-empty list")
+                else:
+                    for s_idx, sp in enumerate(spaces):
+                        if not isinstance(sp, dict):
+                            errors.append(f"spaces[{s_idx}] is not an object")
+                            continue
+                        sid = sp.get("id")
+                        if not isinstance(sid, str) or not sid.strip():
+                            errors.append(f"spaces[{s_idx}] has missing or empty id: {sid!r}")
+                        else:
+                            if sid == "space-incognito":
+                                errors.append(f"mobile_state.json leaked incognito space in spaces[{s_idx}]: id={sid!r}")
+                            if sid in seen_space_ids:
+                                errors.append(f"spaces[{s_idx}] has duplicate space id: {sid!r}")
+                            seen_space_ids.add(sid)
+                        if sp.get("kind") == "incognito":
+                            errors.append(f"mobile_state.json leaked incognito space in spaces[{s_idx}]: kind='incognito'")
+                        if sp.get("is_incognito") is True:
+                            errors.append(f"mobile_state.json leaked incognito space in spaces[{s_idx}]: is_incognito=true")
+
+                active_space_id = doc.get("active_space_id")
+                if active_space_id == "space-incognito":
+                    errors.append("mobile_state.json leaked incognito active_space_id='space-incognito'")
+                elif not isinstance(active_space_id, str) or not active_space_id.strip():
+                    errors.append(
+                        f"mobile_state.json v1 snapshot 'active_space_id' must be a non-empty string, got {active_space_id!r}"
+                    )
+                elif seen_space_ids and active_space_id not in seen_space_ids:
+                    errors.append(
+                        f"mobile_state.json v1 snapshot 'active_space_id' {active_space_id!r} not found in spaces"
+                    )
+
+                raw_tab_snap = doc.get("tab_snapshot")
+                if not isinstance(raw_tab_snap, dict):
+                    errors.append("mobile_state.json 'tab_snapshot' must be a JSON object")
+                else:
+                    tab_doc = raw_tab_snap
+                    tabs_label = "tab_snapshot.tabs"
+                    archived_label = "tab_snapshot.archived_tabs"
+                    settings_label = "tab_snapshot.settings"
+                    check_incognito_tabs_field(tab_doc, "tab_snapshot.incognito_tabs", errors)
+                    snap_active_id = tab_doc.get("active_tab_id")
+                    if isinstance(snap_active_id, str) and snap_active_id.startswith("incog-"):
+                        errors.append(
+                            f"mobile_state.json leaked incognito tab_snapshot.active_tab_id={snap_active_id!r}"
+                        )
+            elif "tabs" in doc:
+                # Legacy flat TabManager snapshot format (strictly no v1 keys present)
+                tab_doc = doc
+            else:
+                errors.append(
+                    "mobile_state.json must contain either v1 'tab_snapshot' object or legacy top-level 'tabs' list"
+                )
+
+            if tab_doc is not None:
+                if "settings" in tab_doc and not isinstance(tab_doc["settings"], dict):
+                    errors.append(f"mobile_state.json '{settings_label}' must be a JSON object")
+                tabs = tab_doc.get("tabs")
+                archived = tab_doc.get("archived_tabs", [])
+                if not isinstance(tabs, list):
+                    errors.append(f"mobile_state.json '{tabs_label}' must be a list")
+                    tabs = []
+                if not isinstance(archived, list):
+                    errors.append(f"mobile_state.json '{archived_label}' must be a list")
+                    archived = []
+
+                seen_ids = set()
+                for bucket_name, bucket in ((tabs_label, tabs), (archived_label, archived)):
+                    for idx, tab in enumerate(bucket):
+                        if not isinstance(tab, dict):
+                            errors.append(f"{bucket_name}[{idx}] is not an object")
+                            continue
+                        raw_tid = tab.get("id")
+                        if not isinstance(raw_tid, str) or not raw_tid.strip():
+                            errors.append(f"{bucket_name}[{idx}] has missing or empty id: {raw_tid!r}")
+                            tid = ""
+                        else:
+                            tid = raw_tid
+                            if tid in seen_ids:
+                                errors.append(f"{bucket_name}[{idx}] has duplicate tab id: {tid!r}")
+                            seen_ids.add(tid)
+                        url = tab.get("url")
+                        title = tab.get("title")
+                        url_s = url if isinstance(url, str) else ""
+                        title_s = title if isinstance(title, str) else ""
+                        if (
+                            tid.startswith("incog-")
+                            or tab.get("incognito") is True
+                            or tab.get("space_id") == "space-incognito"
+                        ):
+                            errors.append(f"mobile_state.json leaked incognito tab in {bucket_name}[{idx}]: id={tid!r}")
+                        ok_url, url_msg = check_ascii_url(url_s)
+                        if not ok_url:
+                            errors.append(f"{bucket_name}[{idx}] ({tid}) bad url: {url_msg}")
+                        if not title_s.strip():
+                            errors.append(f"{bucket_name}[{idx}] ({tid}) has empty title")
+                        elif title_s.strip() == url_s.strip() or title_s.strip().startswith(("http://", "https://")):
+                            errors.append(
+                                f"{bucket_name}[{idx}] ({tid}) title is still a URL (real <title> not loaded): {title_s!r}"
+                            )
+
+                # 2. Expected normal tabs exact count, exact full URL match, and active_tab_id check
+                if len(tabs) != len(expected_tabs):
+                    errors.append(
+                        f"expected exactly {len(expected_tabs)} normal tabs in mobile_state.json, got {len(tabs)}"
+                    )
+                used_indices = set()
+                last_matched_id = None
+                for exp_url, exp_title in expected_tabs:
+                    matched = None
+                    matched_idx = None
+                    for idx, tab in enumerate(tabs):
+                        if idx in used_indices or not isinstance(tab, dict):
+                            continue
+                        url_val = tab.get("url")
+                        if isinstance(url_val, str) and url_val == exp_url:
+                            matched = tab
+                            matched_idx = idx
+                            break
+                    if matched is None:
+                        errors.append(
+                            f"expected normal tab with exact URL {exp_url!r} not found in mobile_state.json tabs"
+                        )
+                        last_matched_id = None
+                    else:
+                        used_indices.add(matched_idx)
+                        tid = matched.get("id")
+                        last_matched_id = tid if isinstance(tid, str) and tid.strip() else None
+                        got_title = matched.get("title") if isinstance(matched.get("title"), str) else ""
+                        if got_title != exp_title:
+                            errors.append(
+                                f"tab {tid!r} ({matched.get('url')!r}) title mismatch: "
+                                f"got {got_title!r}, expected {exp_title!r}"
+                            )
+                if expected_tabs and last_matched_id is not None:
+                    if tab_doc.get("active_tab_id") != last_matched_id:
+                        errors.append(
+                            f"active_tab_id mismatch: got {tab_doc.get('active_tab_id')!r}, expected {last_matched_id!r}"
+                        )
+
+    # 3. Log checks (non-empty required; zero fatal patterns)
+    if log_path:
+        if not os.path.isfile(log_path):
+            errors.append(f"log file missing at {log_path}")
+        else:
+            non_ws_lines = 0
+            fatal_patterns = build_log_fatal_patterns(app_id)
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                log_lines = f.readlines()
+            for idx, line in enumerate(log_lines):
+                lineno = idx + 1
+                if line.strip():
+                    non_ws_lines += 1
+                for label, regex in fatal_patterns:
+                    if regex.search(line):
+                        if (
+                            label == "FATAL EXCEPTION"
+                            and platform == "android"
+                            and is_uiautomator_teardown_fatal(log_lines, idx, app_id)
+                        ):
+                            continue
+                        snippet = line.strip()[:220]
+                        errors.append(f"log fatal pattern [{label}] at line {lineno}: {snippet}")
+                        break
+            if non_ws_lines == 0:
+                errors.append(f"log file is empty (0 non-whitespace lines): {log_path}")
+
+    return errors
+
+
+def serve_smoke_pages(bind_host, port_file, req_log_file, tls_cert=None, tls_key=None):
+    pages = {
+        "/page-a": ("Zan Smoke Page A", "#0B3D91", "#FFFFFF", "ZAN SMOKE PAGE A", "Normal Tab 1 — Cold-Kill Persistence"),
+        "/page-b": ("Zan Smoke Page B", "#0E6B3E", "#FFFFFF", "ZAN SMOKE PAGE B", "Normal Tab 2 — Cold-Kill Persistence"),
+        "/incognito": ("Zan Secret Incognito", "#4A148C", "#FFFFFF", "ZAN SECRET INCOGNITO", "Private Tab — Must Never Persist"),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            if req_log_file:
+                with open(req_log_file, "a", encoding="utf-8") as lf:
+                    lf.write(f"[mono={mono_now():.6f}] {self.address_string()} - {fmt % args}\n")
+                    lf.flush()
+
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/health":
+                body = b"ok\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path in pages:
+                title, bg, fg, heading, sub = pages[path]
+                html = (
+                    "<!doctype html><html><head><meta charset='utf-8'>"
+                    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    f"<title>{title}</title>"
+                    f"<style>html,body{{margin:0;height:100%;background:{bg};color:{fg};"
+                    "font-family:-apple-system,system-ui,sans-serif;display:flex;align-items:center;"
+                    "justify-content:center;text-align:center;}main{padding:24px;}"
+                    "h1{font-size:44px;margin:0 0 16px;letter-spacing:1px;}"
+                    "p{font-size:22px;opacity:.92;margin:0;}</style>"
+                    f"</head><body><main><h1>{heading}</h1><p>{sub}</p></main></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    class ReusableTCPServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    with ReusableTCPServer((bind_host, 0), Handler) as httpd:
+        if tls_cert and tls_key:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        port = httpd.server_address[1]
+        tmp_pf = port_file + ".tmp"
+        with open(tmp_pf, "w", encoding="utf-8") as pf:
+            pf.write(str(port) + "\n")
+        os.replace(tmp_pf, port_file)
+        httpd.serve_forever()
+
+
+def check_request_log(req_log_path, pre_lines, expected_path, max_mono=None, read_mono=None):
+    """Verify smoke-server.log recorded a fresh HTTP 200 GET for exact expected_path after pre_lines."""
+    if not os.path.isfile(req_log_path):
+        return False, f"smoke server request log missing at {req_log_path}", None
+    with open(req_log_path, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    new_lines = lines[pre_lines:]
+    pat = re.compile(r'"GET ' + re.escape(expected_path) + r' HTTP/1\.[01]"\s+200\b')
+    for line in new_lines:
+        if not pat.search(line):
+            continue
+        m_mono = MONO_PREFIX_RE.match(line)
+        line_mono = float(m_mono.group(1)) if m_mono else None
+        if max_mono is None:
+            return True, f"server HTTP 200 request confirmed for {expected_path}: {line.strip()}", line_mono
+        if line_mono is not None:
+            if line_mono <= max_mono:
+                return True, f"server HTTP 200 request confirmed for {expected_path}: {line.strip()}", line_mono
+            continue
+        if read_mono is not None and read_mono <= max_mono:
+            return True, f"server HTTP 200 request confirmed for {expected_path}: {line.strip()}", None
+    return (
+        False,
+        (
+            f"no new HTTP 200 'GET {expected_path}' request recorded "
+            f"(observed {len(new_lines)} new server log line(s) after line {pre_lines})"
+        ),
+        None,
+    )
+
+
+def read_new_request_lines(req_log_path, pre_lines):
+    if not os.path.isfile(req_log_path):
+        return None
+    with open(req_log_path, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    return [ln.strip() for ln in lines[pre_lines:] if ln.strip()]
+
+
+def format_tail_lines(new_lines, limit=10):
+    if new_lines is None:
+        return "log file missing"
+    if not new_lines:
+        return "no new server log lines observed"
+    tail = new_lines[-limit:]
+    if len(new_lines) > limit:
+        prefix = f"last {len(tail)} of {len(new_lines)} new server log line(s):"
+    else:
+        prefix = f"observed {len(new_lines)} new server log line(s):"
+    return prefix + "\n" + "\n".join(f"  {ln}" for ln in tail)
+
+
+def cleanup_probe_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def wait_for_request_log(
+    req_log_path,
+    pre_lines,
+    expected_path,
+    timeout_sec=15.0,
+    poll_ms=250.0,
+    pid_check_cmd=None,
+    start_mono=None,
+):
+    """Bounded poll of smoke-server.log for a fresh HTTP 200 GET after pre_lines.
+
+    relaunch_first_200_ms is measured monotonically from start_mono (when provided,
+    captured right before the platform launch command) or from entry into wait-request.
+    The timeout budget is always measured from entry into wait-request.
+    """
+    start = mono_now()
+    metric_start = float(start_mono) if start_mono is not None else start
+    deadline = start + max(0.0, float(timeout_sec))
+    poll_sec = max(0.01, float(poll_ms) / 1000.0)
+    pid_miss_count = 0
+    probe_proc = None
+    probe_deadline = 0.0
+    next_probe_at = start
+
+    try:
+        while True:
+            now = mono_now()
+            ok, msg, matched_mono = check_request_log(
+                req_log_path, pre_lines, expected_path, max_mono=deadline, read_mono=now
+            )
+            if ok:
+                hit_mono = matched_mono if matched_mono is not None else now
+                elapsed_ms = max(0, int(round((hit_mono - metric_start) * 1000)))
+                return True, f"relaunch_first_200_ms={elapsed_ms} ({msg})"
+            if now >= deadline:
+                elapsed_ms = max(0, int(round((now - start) * 1000)))
+                new_lines = read_new_request_lines(req_log_path, pre_lines)
+                return False, (
+                    f"timed out after {elapsed_ms}ms (limit {timeout_sec:g}s) waiting for new HTTP 200 "
+                    f"'GET {expected_path}' after line {pre_lines}; {format_tail_lines(new_lines)}"
+                )
+
+            if pid_check_cmd:
+                if probe_proc is not None:
+                    rc = probe_proc.poll()
+                    if rc is not None:
+                        out = ""
+                        try:
+                            out, _ = probe_proc.communicate(timeout=0.2)
+                        except Exception:
+                            pass
+                        finally:
+                            cleanup_probe_proc(probe_proc)
+                            probe_proc = None
+                        alive = rc == 0 and bool(out.strip())
+                        if alive:
+                            pid_miss_count = 0
+                        else:
+                            pid_miss_count += 1
+                            if pid_miss_count >= 2:
+                                elapsed_ms = max(0, int(round((mono_now() - start) * 1000)))
+                                new_lines = read_new_request_lines(req_log_path, pre_lines)
+                                return False, (
+                                    f"target process is not running while waiting for HTTP 200 'GET {expected_path}' "
+                                    f"after {elapsed_ms}ms; {format_tail_lines(new_lines)}"
+                                )
+                    elif now >= probe_deadline:
+                        cleanup_probe_proc(probe_proc)
+                        probe_proc = None
+
+                if probe_proc is None and now < deadline and now >= next_probe_at:
+                    try:
+                        probe_proc = subprocess.Popen(
+                            pid_check_cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        )
+                        probe_deadline = min(deadline, now + 5.0)
+                        next_probe_at = now + poll_sec
+                    except Exception:
+                        probe_proc = None
+                        next_probe_at = now + poll_sec
+                        pid_miss_count += 1
+                        if pid_miss_count >= 2:
+                            elapsed_ms = max(0, int(round((mono_now() - start) * 1000)))
+                            new_lines = read_new_request_lines(req_log_path, pre_lines)
+                            return False, (
+                                f"target process is not running while waiting for HTTP 200 'GET {expected_path}' "
+                                f"after {elapsed_ms}ms; {format_tail_lines(new_lines)}"
+                            )
+
+            sleep_for = min(poll_sec, max(0.0, deadline - mono_now()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+    finally:
+        cleanup_probe_proc(probe_proc)
+
+
+def run_wait_request_cli(argv):
+    if len(argv) < 3:
+        return (
+            2,
+            "",
+            "ERROR: wait-request requires <req_log_path> <pre_lines> <expected_path> "
+            "[--start-mono <sec>] [--timeout <sec>] [--poll-ms <ms>] [--pid-check <cmd...>]",
+        )
+    req_log_path = argv[0]
+    try:
+        pre_lines = int(argv[1])
+    except ValueError:
+        return 2, "", f"ERROR: wait-request pre_lines must be an integer, got {argv[1]!r}"
+    if pre_lines < 0:
+        return 2, "", f"ERROR: wait-request pre_lines must be >= 0, got {pre_lines}"
+    expected_path = argv[2]
+    start_mono = None
+    timeout_sec = 15.0
+    poll_ms = 250.0
+    pid_check_cmd = None
+    i = 3
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--start-mono":
+            if i + 1 >= len(argv):
+                return 2, "", "ERROR: wait-request --start-mono requires a value"
+            try:
+                start_mono = float(argv[i + 1])
+            except ValueError:
+                return 2, "", f"ERROR: wait-request --start-mono must be numeric, got {argv[i + 1]!r}"
+            if not math.isfinite(start_mono) or start_mono < 0:
+                return 2, "", f"ERROR: wait-request --start-mono must be finite and >= 0, got {start_mono}"
+            i += 2
+        elif tok == "--timeout":
+            if i + 1 >= len(argv):
+                return 2, "", "ERROR: wait-request --timeout requires a value"
+            try:
+                timeout_sec = float(argv[i + 1])
+            except ValueError:
+                return 2, "", f"ERROR: wait-request --timeout must be numeric, got {argv[i + 1]!r}"
+            if timeout_sec < 0:
+                return 2, "", f"ERROR: wait-request --timeout must be >= 0, got {timeout_sec}"
+            i += 2
+        elif tok == "--poll-ms":
+            if i + 1 >= len(argv):
+                return 2, "", "ERROR: wait-request --poll-ms requires a value"
+            try:
+                poll_ms = float(argv[i + 1])
+            except ValueError:
+                return 2, "", f"ERROR: wait-request --poll-ms must be numeric, got {argv[i + 1]!r}"
+            if poll_ms <= 0:
+                return 2, "", f"ERROR: wait-request --poll-ms must be > 0, got {poll_ms}"
+            i += 2
+        elif tok == "--pid-check":
+            pid_check_cmd = argv[i + 1 :]
+            if not pid_check_cmd:
+                return 2, "", "ERROR: wait-request --pid-check requires a command"
+            break
+        else:
+            return 2, "", f"ERROR: unknown wait-request option: {tok}"
+
+    ok, msg = wait_for_request_log(
+        req_log_path,
+        pre_lines,
+        expected_path,
+        timeout_sec=timeout_sec,
+        poll_ms=poll_ms,
+        pid_check_cmd=pid_check_cmd,
+        start_mono=start_mono,
+    )
+    if not ok:
+        return 1, "", f"FAIL: {msg}"
+    return 0, f"PASS: {msg}", ""
+
+
+def run_self_test():
+    url_a = "http://10.0.2.2:18080/page-a"
+    url_b = "http://10.0.2.2:18080/page-b"
+    expected = [(url_a, "Zan Smoke Page A"), (url_b, "Zan Smoke Page B")]
+    forbidden = ["/incognito", "Zan Secret Incognito", "zan-incognito"]
+
+    def make_valid_state():
+        return {
+            "tabs": [
+                {
+                    "id": "tab-1",
+                    "url": url_a,
+                    "title": "Zan Smoke Page A",
+                    "last_active_ms": 1798387000001,
+                },
+                {
+                    "id": "tab-2",
+                    "url": url_b,
+                    "title": "Zan Smoke Page B",
+                    "last_active_ms": 1798387000002,
+                },
+            ],
+            "archived_tabs": [],
+            "active_tab_id": "tab-2",
+            "settings": {"open_to": "search", "search_engine": "google", "archive_after": "24h"},
+            "next_id": 3,
+        }
+
+    def make_valid_v1_state():
+        return {
+            "version": 1,
+            "spaces": [
+                {
+                    "id": "space-work",
+                    "title": "Work",
+                    "icon_key": "briefcase",
+                    "kind": "regular",
+                    "palette": {
+                        "light": {"canvas_bg": 0xF6F7FCFF, "glow_points": [], "accent": 0x4B6BFFFF, "card_border": 0x4B6BFF38},
+                        "dark": {"canvas_bg": 0x0E111AFF, "glow_points": [], "accent": 0x7895FFFF, "card_border": 0x7895FF4D},
+                    },
+                    "pinned_sites": [],
+                },
+                {
+                    "id": "space-design",
+                    "title": "Design",
+                    "icon_key": "palette",
+                    "kind": "regular",
+                    "palette": {
+                        "light": {"canvas_bg": 0xF4FBF9FF, "glow_points": [], "accent": 0x12A594FF, "card_border": 0x12A59438},
+                        "dark": {"canvas_bg": 0x0C1716FF, "glow_points": [], "accent": 0x4CD9C4FF, "card_border": 0x4CD9C44D},
+                    },
+                    "pinned_sites": [{"url": "https://example.com/design", "title": "Design System"}],
+                },
+            ],
+            "active_space_id": "space-design",
+            "tab_snapshot": {
+                "tabs": [
+                    {
+                        "id": "tab-1",
+                        "url": url_a,
+                        "title": "Zan Smoke Page A",
+                        "last_active_ms": 1798387000001,
+                        "space_id": "space-work",
+                    },
+                    {
+                        "id": "tab-2",
+                        "url": url_b,
+                        "title": "Zan Smoke Page B",
+                        "last_active_ms": 1798387000002,
+                        "space_id": "space-design",
+                    },
+                ],
+                "archived_tabs": [
+                    {
+                        "id": "tab-0",
+                        "url": "http://10.0.2.2:18080/archived-doc",
+                        "title": "Archived Doc",
+                        "last_active_ms": 1798300000000,
+                        "archived_at_ms": 1798386000000,
+                        "space_id": "space-work",
+                    }
+                ],
+                "active_tab_id": "tab-2",
+                "settings": {
+                    "open_to": "search",
+                    "search_engine": "google",
+                    "archive_after": "24h",
+                    "sync_feature_enabled": False,
+                },
+                "next_id": 3,
+            },
+        }
+
+    with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-selftest-") as td:
+        state_p = os.path.join(td, "mobile_state.json")
+        log_p = os.path.join(td, "smoke.log")
+
+        def write_case(state_obj, log_text):
+            with open(state_p, "w", encoding="utf-8") as f:
+                json.dump(state_obj, f)
+            with open(log_p, "w", encoding="utf-8") as f:
+                f.write(log_text)
+
+        # 0a. Positive case (legacy flat snapshot): valid state + benign page_error=0 / empty / null / unrelated-app ANR + WebView 133
+        benign_log = (
+            "I/ZanMobile: started\n"
+            "I/ZanMobile: page_error = 0\n"
+            'I/ZanMobile: {"page_error": "", "status": "ok"}\n'
+            'I/ZanMobile: {"page_error": null}\n'
+            "E/ActivityManager: ANR in com.google.android.gms (com.google.android.gms/.chimera.GmsIntentOperationService)\n"
+            "E/ActivityManager: ANR in surf.afk.zan.other (surf.afk.zan.other/.MainActivity)\n"
+            "I/Chromium: page committed\n"
+        )
+        write_case(make_valid_state(), benign_log)
+        errs = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="133.0.6943.137")
+        assert not errs, f"Positive legacy case (WebView 133 boundary + benign page_error=0 + GMS ANR) failed: {errs}"
+        print("[self-test] PASS positive (legacy-flat): valid 2 normal tabs + 0 incognito + benign page_error=0/null + WebView 133")
+
+        # 0b. Positive case (v1 MobileSpaceStore snapshot): real schema (multi-space + tabs + archived_tabs + settings.open_to)
+        write_case(make_valid_v1_state(), benign_log)
+        errs_v1 = verify_artifacts(state_p, log_p, expected, forbidden, "ios")
+        assert not errs_v1, f"Positive v1 MobileSpaceStore case failed: {errs_v1}"
+        print("[self-test] PASS positive (v1-spaces): valid version=1 multi-space + tabs + archived_tabs + aligned active_space_id")
+
+        # WebView dumpsys parser: Current trusted, Preferred-only rejected, 132/133 boundary
+        pkg, ver, maj = parse_webview_version(
+            "Current WebView package (name, version): (com.google.android.webview, 136.0.7103.60)\n"
+        )
+        assert pkg == "com.google.android.webview" and ver == "136.0.7103.60" and maj == 136
+        pkg_none, ver_none, maj_none = parse_webview_version(
+            "Preferred WebView package (name, version): (com.google.android.webview, 136.0.7103.60)\n"
+            "versionName=136.0.7103.60\n"
+        )
+        assert pkg_none is None and ver_none is None and maj_none is None, "Preferred-only dumpsys must be rejected"
+        print("[self-test] PASS negative (webview-preferred-only): Current missing with Preferred=136 rejected")
+        ok132, _ = check_webview_version_str("132.0.6834.163")
+        ok133, _ = check_webview_version_str("133.0.0.0")
+        assert not ok132 and ok133, "WebView 132/133 boundary check failed"
+        print("[self-test] PASS boundary (webview-132-vs-133): 132 rejected, 133 accepted")
+
+        negatives = []
+
+        # 1a-b. Title still URL / empty
+        s = make_valid_state(); s["tabs"][0]["title"] = url_a
+        negatives.append(("title-is-url", s, "clean log\n", "136.0.7103.60", "title is still a URL"))
+        s = make_valid_state(); s["tabs"][1]["title"] = ""
+        negatives.append(("empty-title", s, "clean log\n", "136.0.7103.60", "empty title"))
+
+        # 2a-b. Incognito leaks
+        s = make_valid_state()
+        s["tabs"].append({"id": "incog-1", "url": "http://10.0.2.2:18080/incognito", "title": "Zan Secret Incognito", "last_active_ms": 1798387000003})
+        negatives.append(("incognito-leak-tabs", s, "clean log\n", "136.0.7103.60", "leaked"))
+        s = make_valid_state(); s["tabs"][0]["incognito"] = True
+        negatives.append(("incognito-leak-flag", s, "clean log\n", "136.0.7103.60", "incognito"))
+
+        # 3a-b. Full-width URL / search engine redirect
+        s = make_valid_state(); s["tabs"][0]["url"] = "http：//10.0.2.2:18080/page-a"
+        negatives.append(("fullwidth-url", s, "clean log\n", "136.0.7103.60", "full-width"))
+        s = make_valid_state(); s["tabs"][0]["url"] = "https://www.google.com/search?q=http%3A%2F%2F10.0.2.2%3A18080%2Fpage-a"
+        negatives.append(("search-redirect", s, "clean log\n", "136.0.7103.60", "search engine"))
+
+        # 4a-f. Fatal log patterns + empty log
+        uiautomator_teardown_block = (
+            "12-28 06:18:17.000  5465  5465 D AndroidRuntime: Shutting down VM\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_teardown_block)
+        errs_uiauto = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto, f"Positive uiautomator teardown race case failed: {errs_uiauto}"
+        print("[self-test] PASS positive (uiautomator-teardown-race): exempted AOSP uiautomator VM shutdown Bad file descriptor race")
+
+        uiautomator_accessibility_block = (
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.accessibilityservice.IAccessibilityServiceConnection$Stub$Proxy.getWindows(IAccessibilityServiceConnection.java:100)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_accessibility_block)
+        errs_uiauto_a11y = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_a11y, f"Positive uiautomator IAccessibilityServiceConnection case failed: {errs_uiauto_a11y}"
+        print("[self-test] PASS positive (uiautomator-teardown-a11y): exempted AOSP uiautomator IAccessibilityServiceConnection Bad file descriptor race")
+
+        uiautomator_interleaved_block = (
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002  5465  5480 W IPCThreadState: Sending oneway calls to frozen process\n"
+            "12-28 06:18:17.002  7777  7777 D AndroidRuntime: unrelated pid noise\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_interleaved_block)
+        errs_uiauto_interleaved = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_interleaved, f"Positive uiautomator interleaved noise case failed: {errs_uiauto_interleaved}"
+        print("[self-test] PASS positive (uiautomator-teardown-interleaved): exempted despite interleaved IPCThreadState/other-PID lines")
+
+        uiautomator_time_block = (
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): PID: 5465\n"
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_time_block)
+        errs_uiauto_time = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_time, f"Positive uiautomator time-format case failed: {errs_uiauto_time}"
+        print("[self-test] PASS positive (uiautomator-teardown-time-format): exempted time format with PID")
+
+        uiautomator_brief_pid_block = (
+            "E/AndroidRuntime( 5465): FATAL EXCEPTION: UiAutomation\n"
+            "E/AndroidRuntime( 5465): PID: 5465\n"
+            "E/AndroidRuntime( 5465): java.lang.RuntimeException: Bad file descriptor\n"
+            "E/AndroidRuntime( 5465): \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_brief_pid_block)
+        errs_uiauto_brief = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_brief, f"Positive uiautomator brief(PID) case failed: {errs_uiauto_brief}"
+        print("[self-test] PASS positive (uiautomator-teardown-brief-pid): exempted brief format with PID")
+
+        # iOS must never exempt AndroidRuntime uiautomator teardown blocks
+        write_case(make_valid_state(), benign_log + uiautomator_teardown_block)
+        errs_ios_uiauto = verify_artifacts(state_p, log_p, expected, forbidden, "ios")
+        assert errs_ios_uiauto and "FATAL EXCEPTION" in " | ".join(errs_ios_uiauto), (
+            f"iOS platform unexpectedly exempted AndroidRuntime uiautomator block: {errs_ios_uiauto}"
+        )
+        print(f"[self-test] PASS negative (log-uiautomation-ios-platform): rejected -> {errs_ios_uiauto[0]}")
+
+        negatives.append(("log-webview-refused-msg", make_valid_state(), "E/Invar: this system's WebView cannot keep the browser's data apart\n", "136.0.7103.60", "WebView profile isolation refused"))
+        negatives.append(("log-browser-profiles-refused", make_valid_state(), "W/BrowserProfiles: partition zan-default REFUSED on WebView 124\n", "136.0.7103.60", "BrowserProfiles REFUSED"))
+        negatives.append(("log-fatal-exception", make_valid_state(), "E/AndroidRuntime: FATAL EXCEPTION: main\n", "136.0.7103.60", "FATAL EXCEPTION"))
+        negatives.append((
+            "log-uiautomation-with-app-process",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: Process: surf.afk.zan, PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-with-other-process",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: Process: com.example.other, PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-without-bad-fd",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.NullPointerException: boom\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-teardown-plus-real-fatal",
+            make_valid_state(),
+            uiautomator_teardown_block + "12-28 06:18:18.010  6100  6100 E AndroidRuntime: FATAL EXCEPTION: main\n",
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-interleaved-then-app-process",
+            make_valid_state(),
+            (
+                uiautomator_teardown_block
+                + "12-28 06:18:17.003  9999  9999 I WindowManager: unrelated noise\n"
+                + "12-28 06:18:17.004  5465  5480 E AndroidRuntime: Process: surf.afk.zan, PID: 5465\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-line11-app-frame",
+            make_valid_state(),
+            (
+                uiautomator_teardown_block
+                + "".join(
+                    f"12-28 06:18:17.003  5465  5480 E AndroidRuntime: \tat android.os.Frame{k}.run(Frame.java:{k})\n"
+                    for k in range(12)
+                )
+                + "12-28 06:18:17.004  5465  5480 E AndroidRuntime: \tat surf.afk.zan.MainActivity.onCreate(MainActivity.java:42)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-line11-process",
+            make_valid_state(),
+            (
+                uiautomator_teardown_block
+                + "".join(
+                    f"12-28 06:18:17.003  5465  5480 E AndroidRuntime: \tat android.os.Frame{k}.run(Frame.java:{k})\n"
+                    for k in range(12)
+                )
+                + "12-28 06:18:17.004  5465  5480 E AndroidRuntime: Process: com.example.hidden, PID: 5465\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-brief-no-pid",
+            make_valid_state(),
+            (
+                "E/AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "E/AndroidRuntime: PID: 5465\n"
+                "E/AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "E/AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-conflicting-pid",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 9999\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-thread-prefix",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation-worker\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-cross-tid-splice",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5481 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5481 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-non-runtime-exception",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.io.IOException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-no-at-stack-frame",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: Caused by: android.os.BinderProxy.transactNative\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append(("log-anr", make_valid_state(), "E/ActivityManager: ANR in surf.afk.zan (surf.afk.zan/dev.invar.MainActivity)\n", "136.0.7103.60", "ANR"))
+        negatives.append(("log-page-error", make_valid_state(), "E/ZanMobile: page_error=ERR_CONNECTION_REFUSED\n", "136.0.7103.60", "page_error"))
+        negatives.append(("log-page-error-json", make_valid_state(), 'E/ZanMobile: {"page_error":"ERR_FAILED"}\n', "136.0.7103.60", "page_error"))
+        negatives.append(("log-empty", make_valid_state(), "   \n", "136.0.7103.60", "log file is empty"))
+
+        # 5. Android WebView version < 133
+        negatives.append(("webview-too-old-124", make_valid_state(), "clean log\n", "124.0.6367.219", "< required 133"))
+        negatives.append(("webview-too-old-132", make_valid_state(), "clean log\n", "132.0.6834.163", "< required 133"))
+
+        # 6a-g. Exact count, active_tab_id, JSON null, missing/empty/duplicate id, exact URL origin & path
+        s = make_valid_state()
+        s["tabs"].append({"id": "tab-3", "url": "http://10.0.2.2:18080/page-c", "title": "Extra Tab", "last_active_ms": 1798387000003})
+        negatives.append(("extra-normal-tab", s, "clean log\n", "136.0.7103.60", "expected exactly 2 normal tabs"))
+        s = make_valid_state(); s["active_tab_id"] = "tab-1"
+        negatives.append(("active-tab-mismatch", s, "clean log\n", "136.0.7103.60", "active_tab_id mismatch"))
+        negatives.append(("json-root-null", None, "clean log\n", "136.0.7103.60", "root must be a JSON object"))
+        s = make_valid_state(); s["tabs"][0]["id"] = "   "
+        negatives.append(("empty-tab-id", s, "clean log\n", "136.0.7103.60", "missing or empty id"))
+        s = make_valid_state(); del s["tabs"][0]["id"]
+        negatives.append(("missing-tab-id", s, "clean log\n", "136.0.7103.60", "missing or empty id"))
+        s = make_valid_state(); s["tabs"][1]["id"] = "tab-1"
+        negatives.append(("duplicate-tab-id", s, "clean log\n", "136.0.7103.60", "duplicate tab id"))
+        s = make_valid_state(); s["tabs"][0]["url"] = "https://evil.example/page-a"
+        negatives.append(("wrong-origin-same-path", s, "clean log\n", "136.0.7103.60", "exact URL"))
+        s = make_valid_state(); s["tabs"][0]["url"] = "http://10.0.2.2:18080/page-a-other"
+        negatives.append(("path-suffix-spoof", s, "clean log\n", "136.0.7103.60", "exact URL"))
+
+        # 6h. v1 MobileSpaceStore negative cases: incognito leaks, missing/bad tab_snapshot, version/spaces corruption
+        s = make_valid_v1_state()
+        s["spaces"].append({"id": "space-incognito", "title": "Incognito", "icon_key": "eye_off", "kind": "regular"})
+        negatives.append(("v1-space-incognito-id", s, "clean log\n", "136.0.7103.60", "leaked incognito space"))
+        s = make_valid_v1_state()
+        s["spaces"].append({"id": "space-secret", "title": "Secret", "icon_key": "eye_off", "kind": "incognito"})
+        negatives.append(("v1-space-incognito-kind", s, "clean log\n", "136.0.7103.60", "kind='incognito'"))
+        s = make_valid_v1_state()
+        s["spaces"][0]["is_incognito"] = True
+        negatives.append(("v1-space-is-incognito-flag", s, "clean log\n", "136.0.7103.60", "is_incognito=true"))
+        s = make_valid_v1_state()
+        s["active_space_id"] = "space-incognito"
+        negatives.append(("v1-active-space-incognito", s, "clean log\n", "136.0.7103.60", "leaked incognito active_space_id"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["tabs"].append(
+            {"id": "incog-1", "url": "http://10.0.2.2:18080/private-page", "title": "Private", "last_active_ms": 1798387000003}
+        )
+        negatives.append(("v1-tab-snapshot-incog-id", s, "clean log\n", "136.0.7103.60", "leaked incognito tab"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["active_tab_id"] = "incog-9"
+        negatives.append(("v1-tab-snapshot-incog-active", s, "clean log\n", "136.0.7103.60", "leaked incognito tab_snapshot.active_tab_id"))
+        s = make_valid_v1_state()
+        s["spaces"][0]["pinned_sites"].append({"url": "http://10.0.2.2:18080/incognito", "title": "Leak"})
+        negatives.append(("v1-forbidden-substring", s, "clean log\n", "136.0.7103.60", "leaked forbidden substring"))
+        s = make_valid_v1_state()
+        del s["tab_snapshot"]["tabs"]
+        negatives.append(("v1-tab-snapshot-missing-tabs", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.tabs' must be a list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"] = []
+        negatives.append(("v1-tab-snapshot-not-object", s, "clean log\n", "136.0.7103.60", "'tab_snapshot' must be a JSON object"))
+        s = make_valid_v1_state()
+        s["version"] = 2
+        negatives.append(("v1-bad-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["version"] = 1.0
+        negatives.append(("v1-float-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["version"] = True
+        negatives.append(("v1-bool-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["spaces"] = []
+        negatives.append(("v1-empty-spaces", s, "clean log\n", "136.0.7103.60", "'spaces' must be a non-empty list"))
+        s = make_valid_v1_state()
+        s["active_space_id"] = "space-nonexistent"
+        negatives.append(("v1-missing-active-space", s, "clean log\n", "136.0.7103.60", "not found in spaces"))
+        s = make_valid_v1_state()
+        del s["active_space_id"]
+        negatives.append(("v1-absent-active-space", s, "clean log\n", "136.0.7103.60", "'active_space_id' must be a non-empty string"))
+        s = make_valid_v1_state()
+        s["tabs"] = [{"id": "incog-hidden", "url": "http://10.0.2.2:18080/hidden", "title": "Hidden"}]
+        negatives.append(("v1-mixed-top-tabs", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'tabs'"))
+        s = make_valid_v1_state()
+        s["archived_tabs"] = []
+        negatives.append(("v1-mixed-top-archived", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'archived_tabs'"))
+        s = make_valid_v1_state()
+        s["active_tab_id"] = "tab-2"
+        negatives.append(("v1-mixed-top-active-tab", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'active_tab_id'"))
+        s = make_valid_state()
+        s["spaces"] = [{"id": "space-work", "title": "Work", "kind": "regular"}]
+        negatives.append(("legacy-mixed-spaces", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'tabs'"))
+        s = make_valid_state()
+        s["version"] = 2
+        negatives.append(("legacy-mixed-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["incognito_tabs"] = {"secret": 1}
+        negatives.append(("v1-top-incog-object", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["incognito_tabs"] = None
+        negatives.append(("v1-top-incog-null", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["incognito_tabs"] = {"secret": 1}
+        negatives.append(("v1-nested-incog-object", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["incognito_tabs"] = None
+        negatives.append(("v1-nested-incog-null", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.incognito_tabs' must be an empty list"))
+        s = make_valid_state()
+        s["incognito_tabs"] = {"secret": 1}
+        negatives.append(("legacy-top-incog-object", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_state()
+        s["incognito_tabs"] = None
+        negatives.append(("legacy-top-incog-null", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["settings"] = []
+        negatives.append(("v1-bad-settings", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.settings' must be a JSON object"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["settings"] = None
+        negatives.append(("v1-null-settings", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.settings' must be a JSON object"))
+        s = make_valid_state()
+        s["settings"] = []
+        negatives.append(("legacy-bad-settings", s, "clean log\n", "136.0.7103.60", "'settings' must be a JSON object"))
+        s = make_valid_state()
+        s["settings"] = None
+        negatives.append(("legacy-null-settings", s, "clean log\n", "136.0.7103.60", "'settings' must be a JSON object"))
+        negatives.append(("unrecognized-empty-object", {}, "clean log\n", "136.0.7103.60", "either v1 'tab_snapshot' object or legacy"))
+
+        for name, st, lg, wv, needle in negatives:
+            write_case(st, lg)
+            errs = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version=wv)
+            if not errs:
+                raise SystemExit(f"ERROR: negative test '{name}' unexpectedly passed!")
+            joined = " | ".join(errs)
+            if needle not in joined:
+                raise SystemExit(
+                    f"ERROR: negative test '{name}' failed with unexpected reason: {joined!r} (expected {needle!r})"
+                )
+            print(f"[self-test] PASS negative ({name}): rejected -> {errs[0]}")
+
+        # 6i. JSON-escaped forbidden substring tests (e.g. "zan-\u0069ncognito") for both v1 and legacy
+        for fmt_name, base_obj in (("v1-escaped-forbidden", make_valid_v1_state()), ("legacy-escaped-forbidden", make_valid_state())):
+            raw_escaped = json.dumps(base_obj)[:-1] + ', "note": "zan-\\u0069ncognito"}'
+            with open(state_p, "w", encoding="utf-8") as f:
+                f.write(raw_escaped)
+            with open(log_p, "w", encoding="utf-8") as f:
+                f.write("clean log\n")
+            errs = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+            assert errs and "leaked forbidden substring 'zan-incognito'" in " | ".join(errs), (
+                f"{fmt_name} failed to catch escaped forbidden substring: {errs}"
+            )
+            print(f"[self-test] PASS negative ({fmt_name}): rejected -> {errs[0]}")
+
+        # 7. Server request-log checks: relaunch reload + incognito visit + HTTP 500 + wrong path
+        req_log_p = os.path.join(td, "smoke-server.log")
+        with open(req_log_p, "w", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+
+        ok_neg, msg_neg, _ = check_request_log(req_log_p, 2, "/page-b")
+        assert not ok_neg, "relaunch reload negative (0 new lines) unexpectedly passed"
+        print(f"[self-test] PASS negative (relaunch-no-reload): rejected -> {msg_neg}")
+
+        ok_inc_neg, msg_inc_neg, _ = check_request_log(req_log_p, 2, "/incognito")
+        assert not ok_inc_neg, "incognito-not-visited negative unexpectedly passed"
+        print(f"[self-test] PASS negative (incognito-not-visited): rejected -> {msg_inc_neg}")
+
+        with open(req_log_p, "a", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 500 -\n')
+            f.write('127.0.0.1 - "GET /page-b-other HTTP/1.1" 200 -\n')
+        ok_500, msg_500, _ = check_request_log(req_log_p, 2, "/page-b")
+        assert not ok_500, "HTTP 500 / wrong-path negative unexpectedly passed"
+        print(f"[self-test] PASS negative (relaunch-500-or-wrong-path): rejected -> {msg_500}")
+
+        with open(req_log_p, "a", encoding="utf-8") as f:
+            f.write('127.0.0.1 - "GET /incognito HTTP/1.1" 200 -\n')
+            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
+        ok_inc_pos, msg_inc_pos, _ = check_request_log(req_log_p, 4, "/incognito")
+        assert ok_inc_pos, f"incognito positive failed: {msg_inc_pos}"
+        print(f"[self-test] PASS positive (incognito-visited): {msg_inc_pos}")
+        ok_pos, msg_pos, _ = check_request_log(req_log_p, 4, "/page-b")
+        assert ok_pos, f"relaunch reload positive failed: {msg_pos}"
+        print(f"[self-test] PASS positive (relaunch-reload): {msg_pos}")
+
+        # Only fresh successful requests within the deadline count, even on a late read.
+        for stamp, status, path, accepted in (
+            (12.5, 200, "/page-b", True),
+            (13, 200, "/page-b", True),
+            (13.001, 200, "/page-b", False),
+            (12, 500, "/page-b", False),
+            (12, 200, "/page-a", False),
+        ):
+            with open(req_log_p, "w", encoding="utf-8") as f:
+                f.write('[mono=11] "GET /page-b HTTP/1.1" 200 -\n')
+                f.write(f'[mono={stamp}] "GET {path} HTTP/1.1" {status} -\n')
+            ok, msg, hit = check_request_log(req_log_p, 1, "/page-b", max_mono=13, read_mono=14)
+            assert ok == accepted and hit == (stamp if accepted else None), msg
+            if stamp == 12.5:
+                rc, out, err = run_wait_request_cli([req_log_p, "1", "/page-b", "--start-mono", "10", "--timeout", "13"])
+                assert rc == 0 and out.startswith("PASS: relaunch_first_200_ms=2500 "), (out, err)
+        rc, _, err = run_wait_request_cli([req_log_p, "1", "/page-b", "--timeout", "0"])
+        assert rc != 0 and "/page-a" in err, err
+
+    print("[self-test] ALL ASSERTION ENGINE SELF-TESTS PASSED")
+
+
+cmd = sys.argv[1]
+if cmd == "self-test":
+    run_self_test()
+elif cmd == "mono-now":
+    print(f"{mono_now():.6f}")
+elif cmd == "serve":
+    tls_cert = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None
+    tls_key = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else None
+    serve_smoke_pages(sys.argv[2], sys.argv[3], sys.argv[4], tls_cert=tls_cert, tls_key=tls_key)
+elif cmd == "check-webview":
+    dumpsys_path = sys.argv[2]
+    with open(dumpsys_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    pkg, ver, major = parse_webview_version(text)
+    if ver is None:
+        sys.stderr.write("FAIL: could not parse Current WebView package from dumpsys webviewupdate\n")
+        sys.exit(1)
+    ok, msg = check_webview_version_str(ver)
+    print(f"WEBVIEW_PACKAGE={pkg}")
+    print(f"WEBVIEW_VERSION={ver}")
+    print(f"WEBVIEW_MAJOR={major}")
+    if not ok:
+        sys.stderr.write(f"FAIL: {msg}\n")
+        sys.exit(1)
+elif cmd == "check-ascii-url":
+    ok, msg = check_ascii_url(sys.argv[2])
+    if not ok:
+        sys.stderr.write(f"FAIL: {msg}\n")
+        sys.exit(1)
+elif cmd == "verify-request":
+    ok, msg, _ = check_request_log(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+    if not ok:
+        sys.stderr.write(f"FAIL: {msg}\n")
+        sys.exit(1)
+    print(f"PASS: {msg}")
+elif cmd == "wait-request":
+    rc, out_msg, err_msg = run_wait_request_cli(sys.argv[2:])
+    if out_msg:
+        print(out_msg)
+    if err_msg:
+        sys.stderr.write(err_msg + "\n")
+    sys.exit(rc)
+elif cmd == "verify":
+    # verify <platform> <state_json> <log_file> <webview_ver_or_empty> <exp_url::title> ... [--app-id <id>] --forbid <sub1> ...
+    platform = sys.argv[2]
+    state_json = sys.argv[3]
+    log_file = sys.argv[4]
+    wv = sys.argv[5]
+    rest = sys.argv[6:]
+    expected = []
+    forbidden = []
+    app_id = "surf.afk.zan"
+    in_forbid = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--forbid":
+            in_forbid = True
+            i += 1
+            continue
+        if tok == "--app-id":
+            if i + 1 >= len(rest):
+                raise SystemExit("ERROR: verify --app-id requires a value")
+            app_id = rest[i + 1]
+            i += 2
+            continue
+        if in_forbid:
+            forbidden.append(tok)
+        else:
+            u, t = tok.split("::", 1)
+            expected.append((u, t))
+        i += 1
+    errs = verify_artifacts(state_json, log_file, expected, forbidden, platform, webview_version=wv or None, app_id=app_id)
+    if errs:
+        sys.stderr.write("FAIL: mechanical smoke assertions failed:\n")
+        for e in errs:
+            sys.stderr.write(f"  - {e}\n")
+        sys.exit(1)
+    print(f"PASS: mechanical smoke assertions passed ({platform}, {len(expected)} expected normal tabs, 0 incognito leaks, 0 fatal log errors)")
+else:
+    raise SystemExit(f"ERROR: unknown internal engine command: {cmd}")
+PY
+}
+
+run_py_engine() {
+  ( run_py_engine_exec "$@" )
+}
+
+start_smoke_server() {
+  local bind_host="$1"
+  local tls_cert="${2:-}"
+  local tls_key="${3:-}"
+  local scheme="http"
+  local curl_args=(-fsS)
+  if [ -n "$tls_cert" ] && [ -n "$tls_key" ]; then
+    scheme="https"
+    curl_args+=(-k)
+  fi
+  local port_file="$OUT_DIR/smoke-server.port"
+  local req_log="$OUT_DIR/smoke-server.log"
+  rm -f "$port_file" "$req_log"
+  ( run_py_engine_exec serve "$bind_host" "$port_file" "$req_log" "$tls_cert" "$tls_key" ) &
+  HTTP_SERVER_PID=$!
+  local i
+  for i in $(seq 1 50); do
+    if ! kill -0 "$HTTP_SERVER_PID" 2>/dev/null; then
+      echo "ERROR: smoke ${scheme} server process exited prematurely" >&2
+      exit 1
+    fi
+    if [ -s "$port_file" ]; then
+      SMOKE_PORT="$(tr -d '[:space:]' < "$port_file")"
+      if run_with_timeout 5 curl "${curl_args[@]}" "${scheme}://127.0.0.1:${SMOKE_PORT}/health" >/dev/null 2>&1; then
+        echo "[server] deterministic smoke (${scheme}) server ready on ${bind_host}:${SMOKE_PORT} (pid=$HTTP_SERVER_PID)"
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: smoke ${scheme} server failed to start within 10s" >&2
+  exit 1
+}
+
+# --- Android Emulator Flow ---
+
+acquire_emu_lock() {
+  local port="$1"
+  local candidate_lock="${TMPDIR:-/tmp}/zan-sim-smoke-port-${port}.lock"
+  if mkdir "$candidate_lock" 2>/dev/null; then
+    LOCK_DIR="$candidate_lock"
+    return 0
+  fi
+  return 1
+}
+
+acquire_free_emu_port() {
+  local used port
+  used="$(adb devices 2>/dev/null | awk '/^emulator-[0-9]+/{sub(/^emulator-/,"",$1); print $1}')"
+  for port in 5564 5566 5568 5570 5572 5574 5576 5578 5580 5582; do
+    if printf '%s\n' "$used" | grep -qx "$port"; then
+      continue
+    fi
+    if acquire_emu_lock "$port"; then
+      PICKED_EMU_PORT="$port"
+      return 0
+    fi
+  done
+  echo "ERROR: no free unlocked Android emulator port in 5564..5582" >&2
+  exit 1
+}
+
+android_enforce_ascii_ime() {
+  local serial="$1"
+  local raw_default raw_hard_kb raw_imes ime latin_ime=""
+  local non_ascii_imes=()
+
+  if ! raw_default="$(run_with_timeout 15 adb -s "$serial" shell settings get secure default_input_method </dev/null)"; then
+    echo "FAIL: could not read default_input_method on $serial" >&2
+    exit 1
+  fi
+  if ! raw_hard_kb="$(run_with_timeout 15 adb -s "$serial" shell settings get secure show_ime_with_hard_keyboard </dev/null)"; then
+    echo "FAIL: could not read show_ime_with_hard_keyboard on $serial" >&2
+    exit 1
+  fi
+  if ! raw_imes="$(run_with_timeout 15 adb -s "$serial" shell ime list -s </dev/null)"; then
+    echo "FAIL: could not list IMEs on $serial" >&2
+    exit 1
+  fi
+
+  SAVED_DEFAULT_IME="$(printf '%s' "$raw_default" | tr -d '\r')"
+  PREV_SHOW_IME_HARD_KB="$(printf '%s' "$raw_hard_kb" | tr -d '\r')"
+
+  # Phase 1: parse IME list completely before mutating anything (avoids adb consuming loop stdin)
+  echo "[android] available IMEs:"
+  while IFS= read -r ime; do
+    ime="${ime%$'\r'}"
+    [ -n "$ime" ] || continue
+    printf '  %s\n' "$ime"
+    case "$ime" in
+      *latin*|*LatinIME*)
+        if [ -z "$latin_ime" ]; then latin_ime="$ime"; fi
+        ;;
+      *pinyin*|*chinese*|*zh*|*sogou*|*baidu*|*cjk*|*japanese*|*korean*)
+        non_ascii_imes+=("$ime")
+        ;;
+    esac
+  done <<< "$raw_imes"
+
+  if [ -z "$latin_ime" ] && [ "${#non_ascii_imes[@]}" -gt 0 ]; then
+    echo "FAIL: non-ASCII IME detected on $serial but no ASCII Latin IME is available to switch to" >&2
+    exit 1
+  fi
+
+  # Phase 2: disable non-ASCII IMEs with stdin redirected from /dev/null
+  if [ "${#non_ascii_imes[@]}" -gt 0 ]; then
+    for ime in "${non_ascii_imes[@]}"; do
+      echo "[android] disabling non-ASCII IME: $ime"
+      if run_with_timeout 15 adb -s "$serial" shell ime disable "$ime" </dev/null >/dev/null 2>&1; then
+        DISABLED_IMES+=("$ime")
+      fi
+    done
+  fi
+
+  if [ -n "$latin_ime" ]; then
+    echo "[android] activating ASCII Latin IME: $latin_ime"
+    if ! run_with_timeout 15 adb -s "$serial" shell ime enable "$latin_ime" </dev/null >/dev/null 2>&1 || \
+       ! run_with_timeout 15 adb -s "$serial" shell ime set "$latin_ime" </dev/null >/dev/null 2>&1; then
+      echo "FAIL: could not enable/activate ASCII Latin IME '$latin_ime' on $serial" >&2
+      exit 1
+    fi
+  fi
+
+  run_with_timeout 15 adb -s "$serial" shell settings put secure show_ime_with_hard_keyboard 0 </dev/null >/dev/null 2>&1 || true
+}
+
+android_clear_and_type_url() {
+  local serial="$1"
+  local x="$2"
+  local y="$3"
+  local url="$4"
+
+  run_py_engine check-ascii-url "$url"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$x" "$y"
+  sleep 0.6
+  local attempt
+  for attempt in 1 2; do
+    run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_MOVE_END
+    run_with_timeout 15 adb -s "$serial" shell input keycombination 113 29 >/dev/null 2>&1 || true
+    run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_DEL
+    sleep 0.2
+    run_with_timeout 15 adb -s "$serial" shell input text "$url"
+    sleep 0.4
+    # Some native surfaces expose no editable accessibility node. Retry only
+    # a confirmed mismatch, never a failed or incomplete hierarchy dump.
+    if ! run_with_timeout 3 adb -s "$serial" shell -n -tt uiautomator dump /dev/tty 2>/dev/null |
+      python3 -c '
+import sys, xml.etree.ElementTree as ET
+xml = sys.stdin.buffer.read().partition(b"</hierarchy>")
+try:
+    root = ET.fromstring(xml[0] + xml[1])
+except ET.ParseError:
+    sys.exit(1)
+field = root.find(".//*[@class=\"android.widget.EditText\"][@focused=\"true\"]")
+sys.exit(0 if field is not None and field.get("text", sys.argv[1]) != sys.argv[1] else 1)
+' "$url"; then
+      break
+    fi
+    if [ "$attempt" = 2 ]; then
+      echo "ERROR: Android address field still differs from requested URL" >&2
+      return 1
+    fi
+  done
+  run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_ENTER
+}
+
+android_pull_state_json() {
+  local serial="$1"
+  local app_id="$2"
+  local dest="$3"
+  local rel_path
+  rel_path="$(run_with_timeout 15 adb -s "$serial" shell run-as "$app_id" find . -name mobile_state.json 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+  if [ -z "$rel_path" ]; then
+    return 1
+  fi
+  if [[ "$rel_path" == *".."* ]] || ! printf '%s' "$rel_path" | grep -Eq '^[./A-Za-z0-9_-]+$'; then
+    echo "FAIL: unsafe mobile_state.json relative path returned by run-as: '$rel_path'" >&2
+    return 1
+  fi
+  if ! run_with_timeout 15 adb -s "$serial" shell run-as "$app_id" cat "$rel_path" > "$dest"; then
+    return 1
+  fi
+  [ -s "$dest" ]
+}
+
+run_android_smoke() {
+  [ -f "$APK_PATH" ] || { echo "ERROR: APK not found: $APK_PATH" >&2; exit 2; }
+  validate_identifier "--app-id" "$ANDROID_APP_ID"
+  if [ -n "$ANDROID_SERIAL" ]; then
+    validate_emulator_serial "$ANDROID_SERIAL"
+  fi
+  command -v adb >/dev/null 2>&1 || { echo "ERROR: adb not found on PATH" >&2; exit 1; }
+  mkdir -p "$OUT_DIR"
+
+  local serial="$ANDROID_SERIAL"
+  if [ -n "$serial" ]; then
+    local explicit_port="${serial#emulator-}"
+    if ! acquire_emu_lock "$explicit_port"; then
+      echo "ERROR: emulator $serial is currently locked by another sim-smoke.sh run" >&2
+      exit 1
+    fi
+    if ! adb devices | awk '$2=="device"{print $1}' | grep -qx "$serial"; then
+      echo "ERROR: specified --serial $serial is not online" >&2
+      exit 1
+    fi
+    echo "[android] reusing existing emulator $serial (exclusive lock acquired)"
+  else
+    command -v emulator >/dev/null 2>&1 || { echo "ERROR: emulator not found on PATH" >&2; exit 1; }
+    acquire_free_emu_port
+    local port="$PICKED_EMU_PORT"
+    serial="emulator-${port}"
+    local emu_log="$OUT_DIR/emulator-${ANDROID_AVD}.log"
+    local emu_cmd=(emulator -avd "$ANDROID_AVD" -no-window -no-audio -no-boot-anim -no-snapshot -gpu host -port "$port")
+    if [ "${#EMULATOR_EXTRA_ARGS[@]}" -gt 0 ]; then
+      emu_cmd+=("${EMULATOR_EXTRA_ARGS[@]}")
+    fi
+    echo "[android] booting AVD '$ANDROID_AVD' on $serial (${emu_cmd[*]})..."
+    "${emu_cmd[@]}" >"$emu_log" 2>&1 &
+    STARTED_EMU_PID=$!
+    STARTED_EMU_SERIAL="$serial"
+
+    run_with_timeout 120 adb -s "$serial" wait-for-device
+    assert_owned_emu_alive
+    CONFIRMED_OWNED_EMU=1
+    local booted="" i
+    for i in $(seq 1 90); do
+      assert_owned_emu_alive
+      booted="$(run_with_timeout 10 adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+      if [ "$booted" = "1" ]; then break; fi
+      sleep 2
+    done
+    if [ "$booted" != "1" ]; then
+      echo "ERROR: Android emulator $serial did not finish booting within 180s" >&2
+      tail -n 40 "$emu_log" >&2 || true
+      exit 1
+    fi
+    sleep 3
+  fi
+
+  # 1. Mechanical WebView version gate (>= 133) BEFORE mutating any device state
+  assert_owned_emu_alive
+  local wv_dump="$OUT_DIR/webviewupdate.txt"
+  run_with_timeout 20 adb -s "$serial" shell dumpsys webviewupdate > "$wv_dump"
+  local wv_env
+  wv_env="$(run_py_engine check-webview "$wv_dump")"
+  echo "[android] WebView check:"
+  printf '%s\n' "$wv_env"
+  local wv_ver
+  wv_ver="$(printf '%s\n' "$wv_env" | awk -F= '$1=="WEBVIEW_VERSION"{print $2}')"
+
+  # Mark active serial only after WebView gate passes and device ownership is confirmed
+  ANDROID_ACTIVE_SERIAL="$serial"
+
+  # 2. Enforce pure ASCII IME before any input (saving previous IME settings for cleanup)
+  android_enforce_ascii_ime "$serial"
+
+  # 3. Start local deterministic smoke HTTPS server (ephemeral cert + WebView SPKI allowlist)
+  #    and bind via adb reverse so targetSdk=35 default cleartext-traffic block is respected cleanly.
+  TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke.XXXXXX")"
+  local tls_cert="$TMP_WORK/smoke.crt"
+  local tls_key="$TMP_WORK/smoke.key"
+  run_with_timeout 20 openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$tls_key" -out "$tls_cert" -days 1 \
+    -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" >/dev/null 2>&1
+  local spki_hash
+  spki_hash="$(openssl x509 -in "$tls_cert" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 | tr -d '\r\n')"
+
+  # Back up any existing webview-command-line before writing; mark dirty BEFORE write so partial failures restore cleanly
+  local has_prev_wv
+  has_prev_wv="$(run_with_timeout 10 adb -s "$serial" shell '[ -f /data/local/tmp/webview-command-line ] && echo YES || echo NO' | tr -d '\r')"
+  if [ "$has_prev_wv" = "YES" ]; then
+    PREV_WEBVIEW_CMDLINE_B64="$(run_with_timeout 10 adb -s "$serial" shell 'cat /data/local/tmp/webview-command-line' | base64 | tr -d '\r\n')"
+    HAD_PREV_WEBVIEW_CMDLINE=1
+  fi
+  WROTE_WEBVIEW_CMDLINE=1
+  run_with_timeout 15 adb -s "$serial" shell "printf '_ --ignore-certificate-errors-spki-list=%s\n' '$spki_hash' > /data/local/tmp/webview-command-line && chmod 644 /data/local/tmp/webview-command-line"
+
+  start_smoke_server "127.0.0.1" "$tls_cert" "$tls_key"
+
+  # Atomically bind adb reverse without hijacking an already-bound port
+  run_with_timeout 15 adb -s "$serial" reverse --no-rebind "tcp:${SMOKE_PORT}" "tcp:${SMOKE_PORT}" >/dev/null
+  CREATED_REVERSE_PORT="$SMOKE_PORT"
+
+  local base_url="https://127.0.0.1:${SMOKE_PORT}"
+  local url_a="${base_url}/page-a"
+  local url_b="${base_url}/page-b"
+  local url_incog="${base_url}/incognito"
+
+  # 4. Compute dynamic coordinates from display size
+  local wm_out screen_w screen_h
+  wm_out="$(run_with_timeout 15 adb -s "$serial" shell wm size | tr -d '\r')"
+  screen_w="$(printf '%s\n' "$wm_out" | awk -F'[ x]+' '/Physical size|Override size/{w=$(NF-1)} END{print w}')"
+  screen_h="$(printf '%s\n' "$wm_out" | awk -F'[ x]+' '/Physical size|Override size/{h=$NF} END{print h}')"
+  echo "[android] display size: ${screen_w}x${screen_h}"
+
+  # Family shell layout-derived coordinates (family_search / family_tray / family_spaces).
+  # Invar renders on a single SurfaceView without virtual a11y nodes, so targets are
+  # derived from the Family shell proportions relative to display size.
+  local search_x search_y reading_bar_y tabs_btn_x fab_x fab_y
+  local spaces_row_y spaces_swipe_start_x spaces_swipe_end_x incog_card_x
+  search_x=$(( screen_w * 40 / 100 ))
+  search_y=$(( screen_h * 945 / 1000 ))
+  reading_bar_y=$(( screen_h * 943 / 1000 ))
+  tabs_btn_x=$(( screen_w * 89 / 100 ))
+  fab_x=$(( screen_w * 89 / 100 ))
+  fab_y=$(( screen_h * 926 / 1000 ))
+  spaces_row_y=$(( screen_h * 170 / 1000 ))
+  spaces_swipe_start_x=$(( screen_w * 85 / 100 ))
+  spaces_swipe_end_x=$(( screen_w * 15 / 100 ))
+  incog_card_x=$(( screen_w * 82 / 100 ))
+
+  # 5. Clean install, clear app data & logcat, launch MainActivity
+  assert_owned_emu_alive
+  run_with_timeout 60 adb -s "$serial" install -r -g "$APK_PATH" >/dev/null
+  assert_owned_emu_alive
+  run_with_timeout 20 adb -s "$serial" shell pm clear "$ANDROID_APP_ID" >/dev/null
+  run_with_timeout 15 adb -s "$serial" logcat -c
+  run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
+  sleep 3
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01-launch.png"
+
+  # 6. Open Page A in normal tab 1
+  local pre_page_a_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_a_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  echo "[android] opening Page A: $url_a"
+  android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_a"
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_a_lines" "/page-a" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
+  sleep 1
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02-page-a.png"
+
+  # 7. Reading bar tab-count -> Spaces -> New Tab FAB -> open Page B in normal tab 2
+  echo "[android] opening new normal tab for Page B: $url_b"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$tabs_btn_x" "$reading_bar_y"
+  sleep 1.2
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-03-tabs.png"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
+  sleep 1.5
+  local pre_page_b_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_b"
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_b_lines" "/page-b" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
+  sleep 1
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-04-page-b.png"
+
+  # 8. Reading bar tab-count -> Spaces -> swipe to Incognito Space -> New Tab FAB -> open Incognito page
+  local pre_incog_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_incog_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  echo "[android] opening Private tab: $url_incog"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$tabs_btn_x" "$reading_bar_y"
+  sleep 1.2
+  run_with_timeout 15 adb -s "$serial" shell input swipe "$spaces_swipe_start_x" "$spaces_row_y" "$spaces_swipe_end_x" "$spaces_row_y" 300
+  sleep 0.8
+  run_with_timeout 15 adb -s "$serial" shell input tap "$incog_card_x" "$spaces_row_y"
+  sleep 1.0
+  run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
+  sleep 1.5
+  android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_incog"
+  # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
+  sleep 1
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-05-incognito.png"
+
+  # 9. Cold kill app and extract mobile_state.json + logcat
+  echo "[android] cold-killing $ANDROID_APP_ID..."
+  run_with_timeout 20 adb -s "$serial" shell am force-stop "$ANDROID_APP_ID"
+  sleep 1.5
+
+  local state_file="$OUT_DIR/mobile_state.json"
+  local log_file="$OUT_DIR/android-logcat.log"
+  run_with_timeout 20 adb -s "$serial" logcat -d > "$log_file"
+
+  if ! android_pull_state_json "$serial" "$ANDROID_APP_ID" "$state_file"; then
+    echo "FAIL: could not extract mobile_state.json via run-as $ANDROID_APP_ID" >&2
+    exit 1
+  fi
+  echo "[android] extracted mobile_state.json:"
+  cat "$state_file"
+  echo ""
+
+  # 10. Mechanical assertions on cold-killed state + logcat + WebView version
+  run_py_engine verify android "$state_file" "$log_file" "$wv_ver" \
+    --app-id "$ANDROID_APP_ID" \
+    "${url_a}::${PAGE_A_TITLE}" \
+    "${url_b}::${PAGE_B_TITLE}" \
+    --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+
+  # 11. Cold relaunch and verify live HTTP 200 reload + fresh post-relaunch mobile_state.json + logcat
+  local pre_relaunch_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_relaunch_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  echo "[android] cold-relaunching $ANDROID_APP_ID..."
+  run_with_timeout 15 adb -s "$serial" logcat -c
+  local launch_start_mono
+  launch_start_mono="$(run_py_engine mono-now)"
+  run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
+
+  local relaunch_pid relaunch_log="$OUT_DIR/android-relaunch-logcat.log"
+  local relaunch_state="$OUT_DIR/mobile_state.after-relaunch.json"
+  relaunch_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
+  if [ -z "$relaunch_pid" ]; then
+    run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
+    echo "FAIL: $ANDROID_APP_ID is not running after cold relaunch" >&2
+    exit 1
+  fi
+  if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
+    --start-mono "$launch_start_mono" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID" | tee "$OUT_DIR/relaunch.txt"; then
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png" 2>/dev/null || true
+    run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
+    exit 1
+  fi
+  # Brief settle after HTTP 200 so WebView paints the first frame before capture.
+  sleep 1
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png"
+  run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log"
+  relaunch_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
+  if [ -z "$relaunch_pid" ]; then
+    echo "FAIL: $ANDROID_APP_ID is not running after cold relaunch" >&2
+    exit 1
+  fi
+  if ! android_pull_state_json "$serial" "$ANDROID_APP_ID" "$relaunch_state"; then
+    echo "FAIL: could not extract post-relaunch mobile_state.json via run-as $ANDROID_APP_ID" >&2
+    exit 1
+  fi
+  run_py_engine verify android "$relaunch_state" "$relaunch_log" "$wv_ver" \
+    --app-id "$ANDROID_APP_ID" \
+    "${url_a}::${PAGE_A_TITLE}" \
+    "${url_b}::${PAGE_B_TITLE}" \
+    --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+
+  echo "[android] PASS: Android smoke + cold-kill restore verified (pid=$relaunch_pid, WebView=$wv_ver)"
+}
+
+# --- iOS Simulator Flow ---
+
+resolve_axe_bin() {
+  if command -v axe >/dev/null 2>&1; then
+    command -v axe
+  elif [ -x "/opt/homebrew/bin/axe" ]; then
+    echo "/opt/homebrew/bin/axe"
+  else
+    echo ""
+  fi
+}
+
+create_ephemeral_ios_sim() {
+  local spec dev_type runtime udid
+  spec="$(python3 - <<'PY'
+import json, subprocess, sys
+dt_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"]))
+rt_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "available", "-j"]))
+
+iphones = [d for d in dt_data.get("devicetypes", []) if "iPhone" in d.get("name", "")]
+if not iphones:
+    sys.stderr.write("ERROR: no iPhone Simulator device types available\n")
+    sys.exit(1)
+iphones.sort(key=lambda d: (0 if d.get("name") == "iPhone 18 Pro" else 1 if "iPhone 17" in d.get("name", "") else 2, d.get("name", "")))
+dev_type = iphones[0]["identifier"]
+
+ios_rts = [r for r in rt_data.get("runtimes", []) if r.get("isAvailable", True) and "iOS" in r.get("name", "")]
+if not ios_rts:
+    sys.stderr.write("ERROR: no available iOS Simulator runtimes found\n")
+    sys.exit(1)
+def ver_key(r):
+    parts = [int(p) for p in str(r.get("version", "0")).split(".") if p.isdigit()]
+    return tuple(parts)
+ios_rts.sort(key=ver_key, reverse=True)
+runtime = ios_rts[0]["identifier"]
+print(f"{dev_type}\t{runtime}")
+PY
+)"
+  dev_type="$(printf '%s\n' "$spec" | awk -F'\t' '{print $1}')"
+  runtime="$(printf '%s\n' "$spec" | awk -F'\t' '{print $2}')"
+  udid="$(run_with_timeout 30 xcrun simctl create "zan-sim-smoke-$$" "$dev_type" "$runtime" | tr -d '[:space:]')"
+  if [ -z "$udid" ]; then
+    echo "ERROR: failed to create ephemeral iOS simulator ($dev_type / $runtime)" >&2
+    exit 1
+  fi
+  CREATED_IOS_UDID="$udid"
+  # Disable iOS software keyboard autocorrection/predictions before boot so axe
+  # never has "http://" rewritten to "get://" or "hot://" on ephemeral devices.
+  python3 - "$HOME/Library/Developer/CoreSimulator/Devices/$udid/data/Library/Preferences/com.apple.Preferences.plist" <<'PYPREF' || true
+import os, plistlib, sys
+path = sys.argv[1]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, "rb") as f:
+            data = plistlib.load(f)
+    except Exception:
+        data = {}
+for k in (
+    "KeyboardAutocorrection",
+    "KeyboardPrediction",
+    "KeyboardCheckSpelling",
+    "KeyboardAutoCapitalization",
+    "KeyboardSmartQuotes",
+    "KeyboardSmartDashes",
+    "KeyboardPeriodShortcut",
+):
+    data[k] = False
+with open(path, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+PYPREF
+}
+
+ios_search_field_y() {
+  local axe_bin="$1"
+  local udid="$2"
+  local ios_h="$3"
+  local default_y=$(( ios_h * 929 / 1000 ))
+  local kb_y
+  kb_y="$(run_with_timeout 10 "$axe_bin" describe-ui --udid "$udid" 2>/dev/null | python3 - "$ios_h" <<'PY' || true
+import json, sys
+ios_h = float(sys.argv[1])
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+min_y = None
+def walk(node):
+    global min_y
+    if isinstance(node, list):
+        for x in node:
+            walk(x)
+        return
+    if not isinstance(node, dict):
+        return
+    lbl = node.get("AXLabel") or node.get("label") or ""
+    frame = node.get("frame") or {}
+    y = frame.get("y")
+    h = frame.get("height")
+    if (lbl in ("Typing Predictions", "q", "space", "search") and isinstance(y, (int, float))
+            and isinstance(h, (int, float)) and h > 0 and y >= ios_h * 0.45):
+        if min_y is None or y < min_y:
+            min_y = y
+    for c in node.get("children") or []:
+        walk(c)
+walk(data)
+if min_y is not None:
+    print(int(round(min_y - 38.0)))
+PY
+)"
+  if [[ "$kb_y" =~ ^[0-9]+$ ]] && [ "$kb_y" -gt 100 ] && [ "$kb_y" -lt "$ios_h" ]; then
+    echo "$kb_y"
+  else
+    echo "$default_y"
+  fi
+}
+
+ios_type_url_with_axe() {
+  local axe_bin="$1"
+  local udid="$2"
+  local x="$3"
+  local y="$4"
+  local url="$5"
+
+  run_py_engine check-ascii-url "$url"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$x" -y "$y" >/dev/null
+  sleep 0.5
+  run_with_timeout 15 "$axe_bin" type --udid "$udid" "$url" >/dev/null
+  sleep 0.4
+  # HID keycode 40 = Return/Enter
+  run_with_timeout 15 "$axe_bin" key --udid "$udid" 40 >/dev/null
+}
+
+run_ios_smoke() {
+  [ -d "$APP_PATH" ] || { echo "ERROR: iOS .app bundle not found: $APP_PATH" >&2; exit 2; }
+  validate_identifier "--bundle-id" "$IOS_BUNDLE_ID"
+  command -v xcrun >/dev/null 2>&1 || { echo "ERROR: xcrun not found on PATH" >&2; exit 1; }
+  local axe_bin
+  axe_bin="$(resolve_axe_bin)"
+  if [ -z "$axe_bin" ]; then
+    echo "ERROR: 'axe' CLI not found on PATH (required for headless iOS Simulator UI driving)" >&2
+    exit 1
+  fi
+  mkdir -p "$OUT_DIR"
+
+  local udid
+  if [ -n "$IOS_UDID" ]; then
+    udid="$IOS_UDID"
+    local state
+    state="$(xcrun simctl list devices | grep "$udid" | head -n 1 || true)"
+    if [ -z "$state" ]; then
+      echo "ERROR: specified --udid $udid not found in xcrun simctl list devices" >&2
+      exit 1
+    fi
+    if [[ "$state" != *"(Booted)"* ]]; then
+      echo "[ios] booting explicitly requested simulator $udid (will not shut down or delete on exit)..."
+      run_with_timeout 90 xcrun simctl boot "$udid"
+      run_with_timeout 90 xcrun simctl bootstatus "$udid" -b >/dev/null
+      sleep 2
+    else
+      echo "[ios] reusing explicitly requested simulator $udid"
+    fi
+  else
+    create_ephemeral_ios_sim
+    udid="$CREATED_IOS_UDID"
+    echo "[ios] booting ephemeral isolated simulator $udid..."
+    run_with_timeout 90 xcrun simctl boot "$udid"
+    run_with_timeout 90 xcrun simctl bootstatus "$udid" -b >/dev/null
+    sleep 2
+  fi
+
+  IOS_ACTIVE_UDID="$udid"
+
+  start_smoke_server "127.0.0.1"
+  local base_url="http://127.0.0.1:${SMOKE_PORT}"
+  local url_a="${base_url}/page-a"
+  local url_b="${base_url}/page-b"
+  local url_incog="${base_url}/incognito"
+
+  # Fresh install to guarantee clean container state
+  run_with_timeout 30 xcrun simctl terminate "$udid" "$IOS_BUNDLE_ID" >/dev/null 2>&1 || true
+  run_with_timeout 30 xcrun simctl uninstall "$udid" "$IOS_BUNDLE_ID" >/dev/null 2>&1 || true
+  run_with_timeout 60 xcrun simctl install "$udid" "$APP_PATH"
+
+  local start_ts
+  start_ts="$(date -u '+%Y-%m-%d %H:%M:%S+0000')"
+  IOS_LOG_START_TS="$start_ts"
+
+  # Launch app
+  echo "[ios] launching $IOS_BUNDLE_ID on $udid..."
+  local launch_out launch_pid
+  launch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
+  launch_pid="$(printf '%s\n' "$launch_out" | awk '{print $NF}')"
+  sleep 3
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-01-launch.png" >/dev/null
+
+  # Logical point coordinates derived from actual simulator screen size (fallback 402x874 pt)
+  local ios_dims ios_w=402 ios_h=874
+  ios_dims="$(run_with_timeout 10 "$axe_bin" displays --udid "$udid" 2>/dev/null | python3 -c '
+import re, sys
+t = sys.stdin.read()
+m = re.search(r"([0-9]{3,4})\s*[x×]\s*([0-9]{3,4})", t)
+if m:
+    print(f"{m.group(1)} {m.group(2)}")
+' || true)"
+  if [ -n "$ios_dims" ]; then
+    ios_w="$(printf '%s\n' "$ios_dims" | awk '{print $1}')"
+    ios_h="$(printf '%s\n' "$ios_dims" | awk '{print $2}')"
+  fi
+  echo "[ios] logical display size: ${ios_w}x${ios_h} pt"
+  # Family shell layout-derived logical point coordinates (family_search / family_tray / family_spaces).
+  # Invar renders on Metal without per-control AX elements; search_y adapts dynamically to iOS keyboard top.
+  local search_x=$(( ios_w * 40 / 100 ))
+  local reading_bar_y=$(( ios_h * 929 / 1000 )) tabs_btn_x=$(( ios_w * 89 / 100 ))
+  local fab_x=$(( ios_w * 89 / 100 )) fab_y=$(( ios_h * 911 / 1000 ))
+  local spaces_row_y=$(( ios_h * 196 / 1000 ))
+  local spaces_swipe_start_x=$(( ios_w * 85 / 100 )) spaces_swipe_end_x=$(( ios_w * 15 / 100 ))
+  local incog_card_x=$(( ios_w * 82 / 100 ))
+
+  # Open Page A
+  local pre_page_a_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_a_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  echo "[ios] opening Page A: $url_a"
+  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$(ios_search_field_y "$axe_bin" "$udid" "$ios_h")" "$url_a"
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_a_lines" "/page-a" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$launch_pid"
+  sleep 1
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02-page-a.png" >/dev/null
+
+  # Reading bar tab-count -> Spaces -> New Tab FAB -> Page B
+  echo "[ios] opening new normal tab for Page B: $url_b"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tabs_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.2
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-03-tabs.png" >/dev/null
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$fab_x" -y "$fab_y" >/dev/null
+  sleep 1.5
+  local pre_page_b_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$(ios_search_field_y "$axe_bin" "$udid" "$ios_h")" "$url_b"
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_b_lines" "/page-b" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$launch_pid"
+  sleep 1
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-04-page-b.png" >/dev/null
+
+  # Reading bar tab-count -> Spaces -> swipe to Incognito Space -> New Tab FAB -> Incognito page
+  local pre_incog_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_incog_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  echo "[ios] opening Private tab: $url_incog"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tabs_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.2
+  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$spaces_swipe_start_x" --start-y "$spaces_row_y" --end-x "$spaces_swipe_end_x" --end-y "$spaces_row_y" --duration 0.3 >/dev/null
+  sleep 0.8
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$incog_card_x" -y "$spaces_row_y" >/dev/null
+  sleep 1.0
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$fab_x" -y "$fab_y" >/dev/null
+  sleep 1.5
+  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$(ios_search_field_y "$axe_bin" "$udid" "$ios_h")" "$url_incog"
+  # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$launch_pid"
+  sleep 1
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-05-incognito.png" >/dev/null
+
+  # Cold kill
+  echo "[ios] cold-killing $IOS_BUNDLE_ID..."
+  run_with_timeout 20 xcrun simctl terminate "$udid" "$IOS_BUNDLE_ID"
+  sleep 1.5
+
+  # Read mobile_state.json from data container
+  local data_dir found_state state_file="$OUT_DIR/mobile_state.json" log_file="$OUT_DIR/ios-sim.log"
+  data_dir="$(run_with_timeout 15 xcrun simctl get_app_container "$udid" "$IOS_BUNDLE_ID" data)"
+  found_state="$(find "$data_dir" -name mobile_state.json 2>/dev/null | head -n 1 || true)"
+  if [ -z "$found_state" ] || [ ! -s "$found_state" ]; then
+    echo "FAIL: mobile_state.json not found in iOS app container ($data_dir)" >&2
+    exit 1
+  fi
+  cp "$found_state" "$state_file"
+  echo "[ios] extracted mobile_state.json from $found_state:"
+  cat "$state_file"
+  echo ""
+
+  # Collect simulator logs for Zan process (fail hard if log collection fails)
+  if ! run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$start_ts" \
+    --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+    > "$log_file"; then
+    echo "FAIL: failed to collect iOS simulator logs from $udid" >&2
+    exit 1
+  fi
+
+  # Mechanical assertions
+  run_py_engine verify ios "$state_file" "$log_file" "" \
+    --app-id "$IOS_BUNDLE_ID" \
+    "${url_a}::${PAGE_A_TITLE}" \
+    "${url_b}::${PAGE_B_TITLE}" \
+    --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+
+  # Cold relaunch and verify live HTTP 200 reload + fresh post-relaunch mobile_state.json + logs
+  local pre_relaunch_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_relaunch_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  local relaunch_ts
+  relaunch_ts="$(date -u '+%Y-%m-%d %H:%M:%S+0000')"
+  IOS_LOG_START_TS="$relaunch_ts"
+  echo "[ios] cold-relaunching $IOS_BUNDLE_ID..."
+  local launch_start_mono
+  launch_start_mono="$(run_py_engine mono-now)"
+  local relaunch_out
+  relaunch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
+  echo "[ios] relaunched: $relaunch_out"
+
+  local relaunch_pid relaunch_log="$OUT_DIR/ios-relaunch.log"
+  local relaunch_state="$OUT_DIR/mobile_state.after-relaunch.json"
+  relaunch_pid="$(printf '%s\n' "$relaunch_out" | awk '{print $NF}')"
+  if ! ps -p "$relaunch_pid" >/dev/null 2>&1; then
+    run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$relaunch_ts" \
+      --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+      > "$relaunch_log" 2>/dev/null || true
+    echo "FAIL: iOS app process $relaunch_pid exited after cold relaunch" >&2
+    exit 1
+  fi
+  if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
+    --start-mono "$launch_start_mono" \
+    --timeout 15 --poll-ms 250 \
+    --pid-check ps -p "$relaunch_pid" | tee "$OUT_DIR/relaunch.txt"; then
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null 2>&1 || true
+    run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$relaunch_ts" \
+      --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+      > "$relaunch_log" 2>/dev/null || true
+    exit 1
+  fi
+  # Brief settle after HTTP 200 so WKWebView paints the first frame before capture.
+  sleep 2
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null
+  if ! ps -p "$relaunch_pid" >/dev/null 2>&1; then
+    echo "FAIL: iOS app process $relaunch_pid exited after cold relaunch" >&2
+    exit 1
+  fi
+  if ! run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$relaunch_ts" \
+    --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+    > "$relaunch_log"; then
+    echo "FAIL: failed to collect post-relaunch iOS simulator logs from $udid" >&2
+    exit 1
+  fi
+  found_state="$(find "$data_dir" -name mobile_state.json 2>/dev/null | head -n 1 || true)"
+  if [ -z "$found_state" ] || [ ! -s "$found_state" ]; then
+    echo "FAIL: post-relaunch mobile_state.json missing in iOS app container ($data_dir)" >&2
+    exit 1
+  fi
+  cp "$found_state" "$relaunch_state"
+  run_py_engine verify ios "$relaunch_state" "$relaunch_log" "" \
+    --app-id "$IOS_BUNDLE_ID" \
+    "${url_a}::${PAGE_A_TITLE}" \
+    "${url_b}::${PAGE_B_TITLE}" \
+    --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+  echo "[ios] PASS: iOS Simulator smoke + cold-kill restore verified (udid=$udid, pid=$relaunch_pid)"
+}
+
+# --- Argument Parsing ---
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --self-test) MODE="self-test" ;;
+    --ios-sim) MODE="ios-sim" ;;
+    --android-apk) MODE="android-apk" ;;
+    --app)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --app requires a path" >&2; exit 2; }
+      APP_PATH="$1"
+      ;;
+    --udid)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --udid requires a value" >&2; exit 2; }
+      IOS_UDID="$1"
+      ;;
+    --bundle-id)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --bundle-id requires a value" >&2; exit 2; }
+      IOS_BUNDLE_ID="$1"
+      ;;
+    --apk)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --apk requires a path" >&2; exit 2; }
+      APK_PATH="$1"
+      ;;
+    --avd)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --avd requires a name" >&2; exit 2; }
+      ANDROID_AVD="$1"
+      ;;
+    --serial)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --serial requires a value" >&2; exit 2; }
+      ANDROID_SERIAL="$1"
+      ;;
+    --app-id)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --app-id requires a value" >&2; exit 2; }
+      ANDROID_APP_ID="$1"
+      ;;
+    --emulator-arg)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --emulator-arg requires a value" >&2; exit 2; }
+      EMULATOR_EXTRA_ARGS+=("$1")
+      ;;
+    --emulator-args)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --emulator-args requires a string" >&2; exit 2; }
+      set -f
+      # shellcheck disable=SC2206
+      _parsed_emu_args=($1)
+      set +f
+      if [ "${#_parsed_emu_args[@]}" -gt 0 ]; then
+        EMULATOR_EXTRA_ARGS+=("${_parsed_emu_args[@]}")
+      fi
+      unset _parsed_emu_args
+      ;;
+    --rounds)
+      shift
+      [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 0 ] 2>/dev/null || {
+        echo "ERROR: --rounds requires a positive integer" >&2; exit 2
+      }
+      ROUNDS="$1"
+      ;;
+    --out-dir)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --out-dir requires a path" >&2; exit 2; }
+      OUT_DIR="$1"
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+run_shell_self_tests() {
+  local td
+  td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-sh-test.XXXXXX")"
+  local no_to_bin="$td/no-timeout-bin"
+  mkdir -p "$no_to_bin"
+  ln -s "$(command -v python3)" "$no_to_bin/python3"
+  ln -s "$(command -v cat)" "$no_to_bin/cat"
+
+  # 1. Verify run_with_timeout Python fallback preserves stdin byte-for-byte when timeout/gtimeout are absent
+  local in_file="$td/stdin-in.bin"
+  local out_file="$td/stdin-out.bin"
+  printf 'line-1: _ --flag="quoted"\nline-2: 0123456789 !@#$%%^&*()\n' > "$in_file"
+  PATH="$no_to_bin" run_with_timeout 5 cat < "$in_file" > "$out_file"
+  if ! cmp -s "$in_file" "$out_file"; then
+    rm -rf "$td"
+    echo "ERROR: run_with_timeout python fallback corrupted stdin" >&2
+    exit 1
+  fi
+  echo "[self-test] PASS shell (run_with_timeout-stdin-passthrough): Python fallback preserved stdin byte-for-byte"
+
+  # 2. Verify partial write failure on webview-command-line restores exact original bytes in cleanup (even without timeout/gtimeout)
+  local mock_file="$td/mock-webview-cmdline"
+  local orig_file="$td/orig-webview-cmdline"
+  printf '_ --orig-webview-flag=42\n' > "$orig_file"
+  cp "$orig_file" "$mock_file"
+  local prev_b64
+  prev_b64="$(base64 < "$mock_file" | tr -d '\r\n')"
+  cat > "$no_to_bin/adb" <<'MOCKADB'
+#!/bin/bash
+set -euo pipefail
+if [ "${1:-}" = "-s" ]; then shift 2; fi
+if [ "${1:-}" = "shell" ]; then shift; fi
+cmd="${1:-}"
+case "$cmd" in
+  *"cat > /data/local/tmp/webview-command-line"*)
+    cat > "$MOCK_WV_FILE"
+    ;;
+  *"printf '_ --ignore-certificate-errors-spki-list="*)
+    printf '_ --corrupted-partial-write\n' > "$MOCK_WV_FILE"
+    exit 1
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+MOCKADB
+  chmod +x "$no_to_bin/adb"
+
+  local sub_rc=0
+  (
+    PATH="$no_to_bin"
+    export MOCK_WV_FILE="$mock_file"
+    ANDROID_ACTIVE_SERIAL="emulator-5598"
+    STARTED_EMU_PID=""
+    PREV_WEBVIEW_CMDLINE_B64="$prev_b64"
+    HAD_PREV_WEBVIEW_CMDLINE=1
+    WROTE_WEBVIEW_CMDLINE=1
+    trap cleanup EXIT
+    run_with_timeout 5 adb -s "$ANDROID_ACTIVE_SERIAL" shell "printf '_ --ignore-certificate-errors-spki-list=abc\n' > /data/local/tmp/webview-command-line && chmod 644 /data/local/tmp/webview-command-line"
+  ) || sub_rc=$?
+
+  if [ "$sub_rc" -eq 0 ]; then
+    rm -rf "$td"
+    echo "ERROR: partial-write simulation unexpectedly succeeded" >&2
+    exit 1
+  fi
+  if ! cmp -s "$orig_file" "$mock_file"; then
+    rm -rf "$td"
+    echo "ERROR: cleanup failed to restore original webview-command-line bytes" >&2
+    exit 1
+  fi
+  rm -rf "$td"
+  echo "[self-test] PASS shell (webview-cmdline-partial-write-restore): cleanup restored exact original bytes after partial write failure"
+
+  # 3. Verify cleanup captures failure diagnostics on rc != 0 without overwriting existing screenshots or clearing OUT_DIR
+  local diag_td
+  diag_td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-diag-test.XXXXXX")"
+  local diag_bin="$diag_td/bin"
+  local diag_out="$diag_td/out"
+  mkdir -p "$diag_bin" "$diag_out"
+  ln -s "$(command -v python3)" "$diag_bin/python3"
+  ln -s "$(command -v head)" "$diag_bin/head"
+  ln -s "$(command -v tr)" "$diag_bin/tr"
+  ln -s "$(command -v grep)" "$diag_bin/grep"
+  printf 'EXISTING_PNG_BYTES' > "$diag_out/android-02-page-a.png"
+  cat > "$diag_bin/adb" <<'MOCKADB_DIAG'
+#!/bin/bash
+set -euo pipefail
+if [ "${1:-}" = "-s" ]; then shift 2; fi
+case "${1:-}" in
+  logcat)
+    printf 'E/ZanMobile: simulated failure logcat\n'
+    ;;
+  exec-out)
+    printf 'FAKE_PNG_FAILURE_FRAME'
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"find . -name mobile_state.json"*)
+        printf './files/mobile_state.json\n'
+        ;;
+      *"cat ./files/mobile_state.json"*)
+        printf '{"tabs":[]}\n'
+        ;;
+    esac
+    ;;
+esac
+MOCKADB_DIAG
+  chmod +x "$diag_bin/adb"
+
+  local diag_rc=0
+  (
+    PATH="$diag_bin"
+    OUT_DIR="$diag_out"
+    ANDROID_ACTIVE_SERIAL="emulator-5596"
+    ANDROID_APP_ID="surf.afk.zan"
+    STARTED_EMU_PID=""
+    trap cleanup EXIT
+    exit 1
+  ) 2>/dev/null || diag_rc=$?
+
+  if [ "$diag_rc" -eq 0 ] || \
+     [ ! -s "$diag_out/android-failure-logcat.log" ] || \
+     [ ! -s "$diag_out/android-failure-screen.png" ] || \
+     [ ! -s "$diag_out/mobile_state.failure.json" ] || \
+     [ "$(cat "$diag_out/android-02-page-a.png")" != "EXISTING_PNG_BYTES" ]; then
+    rm -rf "$diag_td"
+    echo "ERROR: cleanup failure-diagnostic capture did not preserve existing files or capture diagnostics" >&2
+    exit 1
+  fi
+  rm -rf "$diag_td"
+  echo "[self-test] PASS shell (failure-diagnostics-preserve-outdir): cleanup captured logcat/screen/state without clobbering existing screenshots"
+}
+
+run_rounds() {
+  local platform="$1" artifact="$2" n rc failed=0
+  local codes=()
+  validate_out_dir "$OUT_DIR"
+  mkdir -p "$OUT_DIR"
+  python3 - "$0" "$platform" "$artifact" "$OUT_DIR" "$ROUNDS" <<'PY'
+import hashlib, json, subprocess, sys
+from pathlib import Path
+
+script, platform, artifact, dest, count = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(["git", "-C", Path(script).resolve().parent, *args])
+
+if any(Path(dest).glob("round-*")) or (Path(dest) / "summary.json").exists():
+    sys.exit("ERROR: existing smoke results, choose a fresh --out-dir")
+head = git("rev-parse", "HEAD").decode().strip()
+status = git("status", "--porcelain=v1", "-z", "--no-renames", "-uall")
+files = [entry[3:].decode(errors="surrogateescape") for entry in status.split(b"\0") if entry]
+digest = hashlib.sha256()
+def add_file(path):
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+
+bundle = Path(artifact)
+if bundle.is_dir():
+    # For .app bundles hash sorted relative paths, sizes and file contents.
+    for path in sorted(bundle.rglob("*")):
+        if path.is_file():
+            digest.update(str(path.relative_to(bundle)).encode() + b"\0")
+            digest.update(path.stat().st_size.to_bytes(8, "big"))
+            add_file(path)
+else:
+    add_file(bundle)
+with (Path(dest) / "summary.json").open("x") as out:
+    json.dump(dict(git_head=head, git_dirty=bool(files), git_dirty_files=files,
+                   platform=platform, artifact_sha256=digest.hexdigest(),
+                   rounds_requested=int(count), rounds_passed=0, rounds=[]), out, indent=2)
+PY
+
+  for ((n=1; n<=ROUNDS; n++)); do
+    # A conditional invocation would suppress errexit throughout the smoke.
+    set +e
+    (
+      set -e
+      OUT_DIR="$OUT_DIR/round-$n"
+      mkdir "$OUT_DIR"
+      trap cleanup EXIT
+      "run_${platform}_smoke"
+    )
+    rc=$?
+    set -e
+    codes+=("$rc")
+    if [ "$rc" -ne 0 ]; then failed="$rc"; fi
+  done
+
+  python3 - "$OUT_DIR" "${codes[@]}" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+summary = root / "summary.json"
+data = json.loads(summary.read_text())
+for n, code in enumerate(map(int, sys.argv[2:]), 1):
+    name = f"round-{n}"
+    log = root / name / "relaunch.txt"
+    hit = re.match(r"PASS: relaunch_first_200_ms=(\d+)", log.read_text()) if log.is_file() else None
+    data["rounds"].append(dict(round=n, exit_code=code, dir=name,
+                               relaunch_first_200_ms=int(hit[1]) if hit else None))
+    data["rounds_passed"] += code == 0
+summary.write_text(json.dumps(data, indent=2) + "\n")
+PY
+  return "$failed"
+}
+
+case "$MODE" in
+  self-test)
+    run_py_engine self-test
+    run_shell_self_tests
+    ;;
+  android-apk)
+    [ -n "$APK_PATH" ] || { echo "ERROR: --android-apk requires --apk <path>" >&2; exit 2; }
+    [ -n "$OUT_DIR" ] || { echo "ERROR: --android-apk requires --out-dir <dir>" >&2; exit 2; }
+    run_rounds android "$APK_PATH"
+    ;;
+  ios-sim)
+    [ -n "$APP_PATH" ] || { echo "ERROR: --ios-sim requires --app <path>" >&2; exit 2; }
+    [ -n "$OUT_DIR" ] || { echo "ERROR: --ios-sim requires --out-dir <dir>" >&2; exit 2; }
+    run_rounds ios "$APP_PATH"
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

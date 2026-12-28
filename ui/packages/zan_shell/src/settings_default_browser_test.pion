@@ -1,0 +1,260 @@
+// Settings → General → Default Browser (`defaultBrowserState` snapshot + `setDefaultBrowser` IPC).
+// Mock host, `ui::Tester`.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn db_wire(dark : Bool, extra : String, seq~ : Int = 1, active_profile~ : String = "Default") -> String {
+  "{\"windowId\":\"w-db\",\"darkMode\":\{dark},\"activeProfileId\":\"\{active_profile}\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false\{extra},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":\{active_profile == "Default"}},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":\{active_profile == "Profile 1"}}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"\{active_profile}\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+fn db_mount(
+  dark : Bool,
+  extra : String,
+  calls : Array[String],
+  platform~ : Int = 0,
+  w~ : Double = 1280.0,
+  h~ : Double = 900.0,
+) -> (ui::Tester, SidebarStore, signals::Ref[Int64]) {
+  let itself : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let req = signals::ref_new(0L)
+  let store = SidebarStore::new(19620, fn(m, p) {
+    req.v += 1L
+    if itself.v is Some(s) { s.track_invoke(req.v, m) }
+    calls.push(m + ":" + p)
+  }, fn(_, _, _, _) { () })
+  itself.v = Some(store)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_overlay_view(root, store)
+    let _ = root.owns(fn() { itself.v = None })
+  }, w=w, h=h, dark=dark, platform=platform, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(db_wire(dark, extra)))
+  t.run_for(300.0)
+  t.draw()
+  (t, store, req)
+}
+
+fn db_filter(t : ui::Tester, q : String) -> Unit {
+  t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
+  t.run_for(250.0)
+  t.draw()
+}
+
+test "default browser: snapshot decodes default, not_default, unavailable, absent and rejects mistyped values" {
+  debug_assert(parse_snapshot_json(db_wire(false, "")).default_browser_state is None, "older host: None")
+  debug_assert(parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":\"default\"")).default_browser_state == Some("default"), "default")
+  debug_assert(parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":\"not_default\"")).default_browser_state == Some("not_default"), "not_default")
+  debug_assert(parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":\"unavailable\"")).default_browser_state == Some("unavailable"), "unavailable")
+  debug_assert(SidebarSnapshot::empty().default_browser_state is None, "empty snapshot: None")
+  for v in ["null", "true", "false", "0", "\"\"", "\"unknown\"", "{}", "[]"] {
+    let snap = parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":" + v))
+    debug_assert(snap.default_browser_state is None, "`\{v}`: None")
+    debug_assert(snap.active_profile_id == "Default" && snap.profiles.length() == 2 && snap.tabs.length() == 1, "`\{v}`: rest decodes")
+  }
+}
+
+test "default browser: macOS early-false prompt flow, snapshot acceptance, retry, single-flight guard, Light+Dark contrast and Apple UI craft clean" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let (t, store, req) = db_mount(dark, ",\"defaultBrowserState\":\"not_default\"", calls, platform=0)
+      db_filter(t, "default browser")
+      debug_assert(t.find("Default Browser") is Some(_), "\{tone}: group visible")
+      debug_assert(t.find("Default Web Browser") is Some(_), "\{tone}: row visible")
+      debug_assert(t.find("Open links from other apps in Zan.") is Some(_), "\{tone}: default footnote")
+      debug_assert(t.query(view::Role::Button, label="Make Zan Your Default Browser") is Some(_), "\{tone}: Make Default button")
+      let cf0 = t.contrast_faults()
+      debug_assert(cf0.length() == 0, "\{tone} not_default contrast faults: \{cf0.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-default-browser-not-default-" + tone)
+
+      // Click dispatches setDefaultBrowser once, enters busy state, and blocks duplicate click while in flight.
+      calls.clear()
+      t.click(view::Role::Button, label="Make Zan Your Default Browser")
+      t.run_for(100.0)
+      t.draw()
+      let first_req = req.v
+      debug_assert(calls.contains("setDefaultBrowser:{}"), "\{tone}: click invokes setDefaultBrowser")
+      debug_assert(store.default_browser_busy.untracked(), "\{tone}: busy while awaiting reply")
+      debug_assert(t.find("Waiting for system confirmation…") is Some(_), "\{tone}: busy footnote")
+      let cf_busy = t.contrast_faults()
+      debug_assert(cf_busy.length() == 0, "\{tone} busy contrast faults: \{cf_busy.join("; ")}")
+
+      calls.clear()
+      t.click(view::Role::Button, label="Make Zan Your Default Browser")
+      t.run_for(50.0)
+      debug_assert(!calls.contains("setDefaultBrowser:{}"), "\{tone}: duplicate click ignored while busy")
+
+      // macOS NSWorkspace returns early false before the user confirms CoreServicesUIAgent dialog.
+      store.handle_invoke_reply(first_req, true, "{\"ok\":true,\"isDefault\":false}")
+      t.run_for(150.0)
+      t.draw()
+      debug_assert(!store.default_browser_busy.untracked(), "\{tone}: busy cleared after early reply")
+      debug_assert(t.find("Confirm in the system prompt to make Zan your default browser.") is Some(_), "\{tone}: macOS prompt footnote")
+      debug_assert(t.query(view::Role::Button, label="Make Zan Your Default Browser") is Some(_), "\{tone}: button remains for retry")
+
+      // User accepts in system prompt and focus returns -> host snapshot updates to default immediately.
+      store.apply_snapshot(parse_snapshot_json(db_wire(dark, ",\"defaultBrowserState\":\"default\"")))
+      t.run_for(200.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Button, label="Make Zan Your Default Browser") is None, "\{tone}: button hidden once host confirms default")
+      debug_assert(t.find("Zan is your default web browser.") is Some(_), "\{tone}: confirmed footnote")
+      let cf1 = t.contrast_faults()
+      debug_assert(cf1.length() == 0, "\{tone} default contrast faults: \{cf1.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-default-browser-default-" + tone)
+      t.dispose()
+    }
+  })
+}
+
+test "default browser: Windows opens Default Apps hint, refreshes to Default on host snapshot, and handles error replies" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store, req) = db_mount(false, ",\"defaultBrowserState\":\"not_default\"", calls, platform=3)
+    db_filter(t, "default browser")
+    calls.clear()
+    t.click(view::Role::Button, label="Make Zan Your Default Browser")
+    t.run_for(100.0)
+    let win_req = req.v
+    store.handle_invoke_reply(win_req, true, "{\"ok\":true,\"isDefault\":false}")
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(t.find("Opened Default Apps settings — choose Zan there to finish.") is Some(_), "Windows Default Apps guidance shown")
+
+    // Returning from Windows Default Apps pushes a refreshed host snapshot with defaultBrowserState=default.
+    store.apply_snapshot(parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":\"default\"")))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.find("Zan is your default web browser.") is Some(_), "snapshot default updates row")
+    debug_assert(t.query(view::Role::Button, label="Make Zan Your Default Browser") is None, "button gone after host snapshot")
+
+    // Error reply path when not default shows Windows-specific error footnote without locking the button.
+    store.apply_snapshot(parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":\"not_default\"")))
+    t.run_for(200.0)
+    t.draw()
+    t.click(view::Role::Button, label="Make Zan Your Default Browser")
+    t.run_for(100.0)
+    let err_req = req.v
+    store.handle_invoke_reply(err_req, false, "{\"ok\":false,\"isDefault\":false,\"error\":\"default_browser_unknown\"}")
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.default_browser_busy.untracked(), "busy cleared on error")
+    debug_assert(t.find("Couldn’t change your default browser right now. You can set it in Windows Settings.") is Some(_), "Windows error footnote shown")
+    t.dispose()
+  })
+}
+
+test "default browser: direct open-to-open seq change and profile switch invalidate busy state and late replies" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store, req) = db_mount(false, ",\"defaultBrowserState\":\"not_default\"", calls, platform=0)
+    db_filter(t, "default browser")
+
+    // 1. Direct open-to-open overlay.seq change (seq 1 -> seq 2) while request is in flight.
+    t.click(view::Role::Button, label="Make Zan Your Default Browser")
+    t.run_for(100.0)
+    let seq1_req = req.v
+    debug_assert(store.default_browser_busy.untracked(), "busy after click in seq 1")
+
+    store.apply_snapshot(parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":\"not_default\"", seq=2)))
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.default_browser_busy.untracked(), "seq 1 -> seq 2 clears busy")
+    debug_assert(store.default_browser_outcome.untracked() == "", "seq 1 -> seq 2 clears outcome")
+
+    // Late error reply from seq 1 must be ignored by seq 2.
+    store.handle_invoke_reply(seq1_req, false, "{\"ok\":false,\"isDefault\":false,\"error\":\"default_browser_unknown\"}")
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(store.default_browser_outcome.untracked() == "", "late reply from seq 1 discarded")
+
+    // 2. Active profile switch while overlay stays open on seq 2 and request is in flight.
+    db_filter(t, "default browser")
+    t.click(view::Role::Button, label="Make Zan Your Default Browser")
+    t.run_for(100.0)
+    let prof1_req = req.v
+    debug_assert(store.default_browser_busy.untracked(), "busy after click in Default profile")
+
+    store.apply_snapshot(parse_snapshot_json(db_wire(false, ",\"defaultBrowserState\":\"not_default\"", seq=2, active_profile="Profile 1")))
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(!store.default_browser_busy.untracked(), "profile switch clears busy")
+    debug_assert(store.default_browser_outcome.untracked() == "", "profile switch clears outcome")
+
+    // Late reply from Default profile must not pollute Profile 1.
+    store.handle_invoke_reply(prof1_req, true, "{\"ok\":true,\"isDefault\":false}")
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(store.default_browser_outcome.untracked() == "", "late reply from previous profile discarded")
+    t.dispose()
+  })
+}
+
+test "default browser: unavailable and off-the-record hide group, older host works and keeps confirmed state, narrow layout clean" {
+  with_zan_test_globals(fn() {
+    // 1. unavailable hides group & search hits.
+    let calls_u : Array[String] = []
+    let (tu, store_u, _) = db_mount(false, ",\"defaultBrowserState\":\"unavailable\"", calls_u)
+    debug_assert(!ov_general_has_match(store_u, "default browser"), "unavailable: no search match")
+    db_filter(tu, "default browser")
+    debug_assert(tu.find("Default Browser") is None, "unavailable: group hidden")
+    tu.dispose()
+
+    // 2. Guest / Incognito hides group & search hits.
+    let calls_otr : Array[String] = []
+    let (to, store_otr, _) = db_mount(false, ",\"isOffTheRecord\":true,\"defaultBrowserState\":\"not_default\"", calls_otr)
+    debug_assert(!ov_general_has_match(store_otr, "default browser"), "OTR: no search match")
+    db_filter(to, "default browser")
+    debug_assert(to.find("Default Browser") is None, "OTR: group hidden")
+    to.dispose()
+
+    // 3. Older host (no defaultBrowserState) shows Make Default and retains confirmed Default across older snapshots.
+    let calls_old : Array[String] = []
+    let (told, store_old, req_old) = db_mount(false, "", calls_old)
+    db_filter(told, "default browser")
+    debug_assert(told.query(view::Role::Button, label="Make Zan Your Default Browser") is Some(_), "older host: button shown")
+    told.click(view::Role::Button, label="Make Zan Your Default Browser")
+    told.run_for(100.0)
+    store_old.handle_invoke_reply(req_old.v, true, "{\"ok\":true,\"isDefault\":true}")
+    told.run_for(150.0)
+    told.draw()
+    debug_assert(told.find("Zan is your default web browser.") is Some(_), "older host: confirmed default")
+    store_old.apply_snapshot(parse_snapshot_json(db_wire(false, "")))
+    told.run_for(150.0)
+    told.draw()
+    debug_assert(told.find("Zan is your default web browser.") is Some(_), "older host: stays confirmed across subsequent snapshot")
+    told.dispose()
+
+    // 4. Narrow window (360x640) Light+Dark has zero contrast faults and clean layout.
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls_n : Array[String] = []
+      let (tn, _, _) = db_mount(dark, ",\"defaultBrowserState\":\"not_default\"", calls_n, w=360.0, h=640.0)
+      db_filter(tn, "default browser")
+      let cfn = tn.contrast_faults()
+      debug_assert(cfn.length() == 0, "narrow \{tone} contrast faults: \{cfn.join("; ")}")
+      lg::assert_apple_ui(tn, label="zan-settings-default-browser-narrow-" + tone, allow_large_overlay=true)
+      tn.dispose()
+    }
+  })
+}
+
+test "default browser: search matches expected keywords without colliding with other General filter fixtures" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store, _) = db_mount(false, ",\"defaultBrowserState\":\"not_default\"", calls)
+    for q in ["default", "default browser", "make default", "http", "https", "general"] {
+      debug_assert(ov_general_has_match(store, q), "`\{q}` matches General")
+      db_filter(t, q)
+      debug_assert(t.find("Default Web Browser") is Some(_), "`\{q}` finds Default Web Browser")
+    }
+    for q in ["theme", "Chromium", "Folders", "Spaces", "Profiles", "Little Zan", "crash", "window close"] {
+      db_filter(t, q)
+      debug_assert(t.find("Default Web Browser") is None, "`\{q}` leaves Default Web Browser out")
+    }
+    t.dispose()
+  })
+}
