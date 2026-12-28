@@ -32,6 +32,9 @@ on:
       tier:
         type: string
         default: 'full'
+      run_extended_smoke:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -535,7 +538,7 @@ jobs:
 
   extended_smoke:
     name: extended_smoke
-    if: inputs.version == '' && inputs.repeats == '1' && inputs.suites == 'all' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.extended_smoke == 'true'))
+    if: inputs.version == '' && inputs.repeats == '1' && inputs.suites == 'all' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.extended_smoke == 'true') || (github.event_name == 'merge_group' && inputs.run_extended_smoke))
     runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
     timeout-minutes: 8
     env:
