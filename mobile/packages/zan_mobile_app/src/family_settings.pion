@@ -27,17 +27,34 @@ fn family_archive_label(after : mobile_core::ArchiveAfter) -> String {
   match after { Hours12 => "12 hours"; Hours24 => "24 hours"; Days3 => "3 days"; Days7 => "7 days"; Never => "Never" }
 }
 
+fn family_open_to_label(open_to : mobile_core::OpenTo) -> String {
+  match open_to { Search => "Last Page"; Spaces => "Spaces" }
+}
+
 #render_thread
 fn family_settings(v : view::View, s : FamilyState) -> Unit {
   family_page(v, s, "Settings", fn(page) {
     let settings = fn() { s.store().tabs.settings }
     family_group(page, fn(g) {
       family_push_row(g, "Search Engine", value=fn() { settings().search_engine.label() }, on_push=fn() { s.stack.push("engines", .SearchEngines) })
+      family_push_row(g, "Open To", value=fn() { family_open_to_label(settings().open_to) }, on_push=fn() { s.stack.push("open-to", .OpenTo) })
       family_push_row(g, "Archive", value=fn() { "\{s.app.archived_count()}" }, on_push=fn() { s.stack.push("archive", .Archive) })
     })
     family_group(page, fn(g) {
       family_push_row(g, "About Zan", on_push=fn() { s.stack.push("about", .About) })
     })
+  })
+}
+
+#render_thread
+fn family_open_to(v : view::View, s : FamilyState) -> Unit {
+  family_page(v, s, "Open To", fn(page) {
+    let targets : Array[mobile_core::OpenTo] = [.Search, .Spaces]
+    for target in targets {
+      let _ = mobile_ui::RadioRow(page, title=fn() { family_open_to_label(target) }, density=.Setting, selected=fn() { s.store().tabs.settings.open_to == target }, on_select=fn() {
+        s.app.set_open_to(target)
+      })
+    }
   })
 }
 

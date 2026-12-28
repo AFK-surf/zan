@@ -229,6 +229,10 @@ test "family: words at 1.3 fit a phone 375 wide on every page" {
   r.sound("1.3 spaces")
   r.go("tap Settings\nwait 700")
   r.sound("1.3 settings")
+  debug_assert(r.shows("Open To") && r.shows("Last Page") && !mobile_audit::words_cut(r.t, "Open To") && !mobile_audit::words_cut(r.t, "Last Page"), "1.3 settings: Open To row cut")
+  r.go("tap Open To\nwait 700")
+  r.sound("1.3 open to")
+  debug_assert(r.shows("Last Page") && r.shows("Spaces") && !mobile_audit::words_cut(r.t, "Last Page") && !mobile_audit::words_cut(r.t, "Spaces"), "1.3 open to: options cut")
   r.t.dispose()
 }
 
@@ -959,5 +963,127 @@ test "family: the page's menu and its choice of a Space go with their page, the 
       r.t.dispose()
       assert_all_views_closed(r.t, tag)
     }
+  }
+}
+
+test "family: Open To persists Spaces vs Last Page across cold start and defaults legacy snapshots to Last Page" {
+  let r1 = family_rig(at=1)
+  let s1 = r1.state
+  let (pw1, pctx1) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s1.attach_persist_worker(pw1)
+  r1.go("tap Settings\nwait 600")
+  debug_assert(r1.shows("Open To") && r1.shows("Last Page"), "Settings defaults Open To to Last Page")
+  r1.go("tap Open To\nwait 600\ntap Spaces\nwait 500")
+  debug_assert(s1.manager.v.settings.open_to == mobile_core::OpenTo::Spaces, "Open To set to Spaces")
+  let mut snap_spaces = ""
+  let _ = pw1.send(PersistCmd::LoadState(-1))
+  while pctx1.recv() is Some(cmd) {
+    if cmd is PersistCmd::LoadState(-1) { break }
+    if cmd is PersistCmd::SaveState(raw) { snap_spaces = raw }
+  }
+  debug_assert(snap_spaces != "" && snap_spaces.contains("\"open_to\":\"spaces\""), "Spaces snapshot saved")
+  // Tapping Spaces again does not emit a redundant save.
+  r1.go("tap Spaces\nwait 400")
+  debug_assert(family_saves(pw1, pctx1) == 0, "picking Spaces again saves nothing")
+  r1.t.dispose()
+
+  // Cold-start reload with Open To = Spaces lands directly on Spaces (shell_tab == 1).
+  let r2 = family_rig(pages=0)
+  let s2 = r2.state
+  let (pw2, pctx2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  debug_assert(s2.request_persisted_load(), "cold start Spaces load")
+  let _ = family_saves(pw2, pctx2)
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(snap_spaces))))
+  r2.rest()
+  debug_assert(s2.shell_tab.untracked() == 1 && s2.surface() == mobile_core::MobileSurface::TabGrid && r2.shows("Spaces"), "cold start with Open To = Spaces opens Spaces")
+  debug_assert(family_saves(pw2, pctx2) == 0, "cold start reload saves nothing")
+
+  // Switch back to Last Page -> save -> cold start restores Reading/Last Page (shell_tab == 0).
+  r2.go("tap Settings\nwait 600\ntap Open To\nwait 600\ntap Last Page\nwait 500")
+  debug_assert(s2.manager.v.settings.open_to == mobile_core::OpenTo::Search, "Open To set back to Last Page")
+  let mut snap_last = ""
+  let _ = pw2.send(PersistCmd::LoadState(-1))
+  while pctx2.recv() is Some(cmd) {
+    if cmd is PersistCmd::LoadState(-1) { break }
+    if cmd is PersistCmd::SaveState(raw) { snap_last = raw }
+  }
+  debug_assert(snap_last != "" && snap_last.contains("\"open_to\":\"search\""), "Last Page snapshot saved")
+  r2.t.dispose()
+
+  let r3 = family_rig(pages=0)
+  let s3 = r3.state
+  let (pw3, _pctx3) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s3.attach_persist_worker(pw3)
+  debug_assert(s3.request_persisted_load(), "cold start Last Page load")
+  s3.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(snap_last))))
+  r3.rest()
+  debug_assert(s3.shell_tab.untracked() == 0 && s3.surface() == mobile_core::MobileSurface::Reading && r3.shows("More"), "cold start with Open To = Last Page restores reading page")
+  r3.t.dispose()
+
+  // Legacy snapshot omitting open_to defaults to Last Page.
+  let legacy_raw = "{\"tabs\":[{\"id\":\"t-1\",\"url\":\"https://example.com\",\"title\":\"Example\",\"incognito\":false,\"can_go_back\":false,\"last_active_ms\":1000,\"archived_at_ms\":null}],\"archived_tabs\":[],\"active_tab_id\":\"t-1\",\"settings\":{\"search_engine\":\"google\",\"archive_after\":\"24h\"},\"next_id\":2}"
+  let r4 = family_rig(pages=0)
+  let s4 = r4.state
+  let (pw4, _pctx4) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s4.attach_persist_worker(pw4)
+  debug_assert(s4.request_persisted_load(), "legacy load")
+  s4.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(legacy_raw))))
+  r4.rest()
+  debug_assert(s4.manager.v.settings.open_to == mobile_core::OpenTo::Search && s4.shell_tab.untracked() == 0, "legacy snapshot defaults Open To to Last Page")
+  r4.t.dispose()
+}
+
+test "family: reloading saved state with no startup ops encodes and saves nothing, and dirty reload reuses comparison snapshot" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-work", "https://disk.example.org", "Disk", 100L)
+  let raw = seed.snapshot_json()
+
+  // 1. Clean reload (0 startup ops): 0 snapshot encodings, 0 SaveState writes.
+  let (r1, saves1) = family_loading()
+  let enc_before = r1.state.snapshot_encode_count.v
+  r1.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw))))
+  r1.rest()
+  let enc_delta = r1.state.snapshot_encode_count.v - enc_before
+  debug_assert(enc_delta == 0 && saves1() == 0, "clean reload encoded \{enc_delta} times")
+  r1.t.dispose()
+
+  // 2. Dirty reload (1 startup op changing open_to): 2 encodings (before + after, reused directly for write), 1 SaveState write.
+  let (r2, saves2) = family_loading()
+  r2.state.set_open_to(mobile_core::OpenTo::Spaces)
+  let enc_before2 = r2.state.snapshot_encode_count.v
+  r2.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw))))
+  r2.rest()
+  let enc_delta2 = r2.state.snapshot_encode_count.v - enc_before2
+  debug_assert(enc_delta2 == 2 && saves2() == 1, "dirty reload encoded \{enc_delta2} times (expected 2, not 3)")
+  r2.t.dispose()
+}
+
+test "family: Back to Spaces on the incognito privacy shield leaves incognito, closes search, and lands on Spaces" {
+  for from_search in [false, true] {
+    let state = MobileAppState::new(clock=fn() { 1000L })
+    let t = ui::Tester::tree(fn(root) {
+      mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+      app_root_with_state(root, state, dark=fn() { false }, set_exclude_capture=fn(_, _) { false })
+    }, w=393.0, h=852.0, platform=1)
+    let r = FamilyRig::{ t, state }
+    if !from_search {
+      family_open(t, state, "https://docs.example.net/guide", "Field guide")
+    }
+    state.shell_tab.set(0)
+    r.rest()
+    if from_search {
+      r.go("tap Search or enter website\nwait 400\ntype draft\nwait 300")
+    }
+    // Enter incognito while capture exclusion is refused -> privacy shield blocks view.
+    state.set_incognito(true)
+    r.rest()
+    debug_assert(r.shows("Enabling privacy protection...") && r.shows("Back to Spaces"), "privacy shield shown")
+    r.press("Back to Spaces")
+    debug_assert(!state.is_incognito(), "Back to Spaces exited incognito")
+    debug_assert(state.shell_tab.untracked() == 1 && state.surface() == mobile_core::MobileSurface::TabGrid, "Back to Spaces switched to Spaces (shell_tab=\{state.shell_tab.untracked()})")
+    debug_assert(r.shows("Spaces") && !r.shows("Cancel") && !r.shows("Search or enter website"), "Back to Spaces landed on Spaces without search overlay")
+    t.dispose()
+    assert_all_views_closed(t, "shield-back-to-spaces")
   }
 }
