@@ -40,13 +40,13 @@ def split(b, wait, base):
     def widths():
         return [evaluate(b, s, "document.hidden ? 0 : innerWidth") for s in (first, second)]
 
-    def toggle(action):
-        b.desktop.context_menu(b.control("Partner", control_type="TabItem"))
+    def toggle(action, *, split_with=None):
+        tabs.open_tab_context_menu(b, wait, "Partner", pinned=False, split_with=split_with)
         tabs.choose(b, wait, action)
 
     toggle("Add Split View")
     wait("two visible narrower pages", lambda: all(0 < w < width for w in widths()), b.proc)
-    toggle("Exit Split View")
+    toggle("Exit Split View", split_with="Origin")
     wait("one full-width page", lambda: sorted(widths()) == [0, width], b.proc)
 
 

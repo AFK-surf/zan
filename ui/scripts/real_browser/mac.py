@@ -73,12 +73,16 @@ class DesktopInput:
         sidebar_tabs = [desc or title or ""
                         for _node, role, (desc, title) in self.walk(sidebars, ("AXDescription", "AXTitle"))
                         if role == "AXRadioButton"]
+        focused_buttons = [desc or title or ""
+                           for _node, role, (desc, title) in self.walk([focused], ("AXDescription", "AXTitle"))
+                           if role == "AXButton"] if focused and not sidebars else []
         return dict(frontmost=bool(frontmost), focused_window=bool(focused),
                     focused_title=attr(focused, "AXTitle") if focused else None,
                     windows=self.window_titles(),
                     sidebar_roles=[attr(node, "AXRole") for node in sidebars],
                     sidebar_buttons=sidebar_labels,
-                    sidebar_tabs=sidebar_tabs)
+                    sidebar_tabs=sidebar_tabs,
+                    focused_buttons=focused_buttons)
 
     def sidebar_buttons(self, label):
         window, frontmost = attrs(self.app, ("AXFocusedWindow", "AXFrontmost"))

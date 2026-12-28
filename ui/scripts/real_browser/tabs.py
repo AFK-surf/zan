@@ -65,7 +65,23 @@ def _row_bounds_signature(desktop, node):
     return desktop.row_point(node, 0.0), desktop.row_point(node, 1.0)
 
 
-def settled_tab_rows(browser, until, titles, *, pinned, absent=(), min_stable_s=0.20, clock=time.monotonic):
+def is_split_pair(desktop, first_row, second_row, *, max_dy=4.0):
+    x1, y1 = desktop.row_point(first_row)
+    x2, y2 = desktop.row_point(second_row)
+    return abs(y1 - y2) <= max_dy and x1 != x2
+
+
+def settled_tab_rows(
+    browser,
+    until,
+    titles,
+    *,
+    pinned,
+    absent=(),
+    predicate=None,
+    min_stable_s=0.20,
+    clock=time.monotonic,
+):
     wanted = tuple(titles)
     forbidden = frozenset(absent)
     previous = None
@@ -98,6 +114,9 @@ def settled_tab_rows(browser, until, titles, *, pinned, absent=(), min_stable_s=
                 return None
             found[title] = rows[0]
             signature.append((top_pt, bot_pt))
+        if predicate is not None and not predicate(found):
+            previous = stable_since = None
+            return None
         sig = tuple(signature)
         now = clock()
         if sig == previous:
@@ -116,6 +135,43 @@ def settled_tab_row(browser, until, title, *, pinned, absent=(), min_stable_s=0.
     return settled_tab_rows(
         browser, until, (title,), pinned=pinned, absent=absent, min_stable_s=min_stable_s, clock=clock
     )[title]
+
+
+def open_tab_context_menu(
+    browser,
+    until,
+    title,
+    *,
+    pinned=False,
+    absent=(),
+    split_with=None,
+    min_stable_s=0.20,
+    clock=time.monotonic,
+):
+    if split_with is not None:
+        rows = settled_tab_rows(
+            browser,
+            until,
+            (split_with, title),
+            pinned=pinned,
+            absent=absent,
+            predicate=lambda found: is_split_pair(browser.desktop, found[split_with], found[title]),
+            min_stable_s=min_stable_s,
+            clock=clock,
+        )
+        row = rows[title]
+    else:
+        row = settled_tab_row(
+            browser,
+            until,
+            title,
+            pinned=pinned,
+            absent=absent,
+            min_stable_s=min_stable_s,
+            clock=clock,
+        )
+    browser.desktop.context_menu(row)
+    return row
 
 
 def choose(browser, until, action, seconds=15):
@@ -137,8 +193,8 @@ def invoke(browser, until, action, item, seconds=15):
     return deadline
 
 
-def check_same_tab(browser, until, title):
-    browser.desktop.context_menu(browser.control(title, control_type="TabItem"))
+def check_same_tab(browser, until, title, *, pinned=False):
+    open_tab_context_menu(browser, until, title, pinned=pinned)
     deadline = choose(browser, until, "Mute Tab", seconds=2)
     # No tab switch, navigation or CDP command between Mute and both observations.
     speaker = wait_for_unmute(browser.desktop, title, deadline)
@@ -269,8 +325,8 @@ def check_tabs(browser, until):
     browser.control(title, control_type="TabItem")
     committed = targets()[target]
 
-    def menu(row):
-        browser.desktop.context_menu(browser.control(row, control_type="TabItem"))
+    def menu(row, *, absent=()):
+        open_tab_context_menu(browser, until, row, pinned=False, absent=absent)
 
     def row_y(label):
         return browser.desktop.row_point(browser.control(label, control_type="TabItem"))[1]
@@ -291,15 +347,15 @@ def check_tabs(browser, until):
         raise AssertionError("Tab identities changed on drag")
     browser.check("tabs reordered")
     for pinned, action in ((False, "Pin Tab"), (True, "Unpin Tab")):
-        browser.desktop.context_menu(settled_tab_row(browser, until, title, pinned=pinned))
+        open_tab_context_menu(browser, until, title, pinned=pinned)
         choose(browser, until, action)
-    browser.desktop.context_menu(settled_tab_row(browser, until, title, pinned=False))
+    open_tab_context_menu(browser, until, title, pinned=False)
     menu_item(browser, until, "Pin Tab")
     browser.check("tab pinned then unpinned")
     choose(browser, until, "Close Tab")
     until("only control tab remains", lambda: set(targets()) == {baseline}, browser.proc)
     browser.check("tab closed")
-    menu(control)
+    menu(control, absent=(title,))
     choose(browser, until, "Reopen Closed Tab")
     browser.control(title, control_type="TabItem")
 
