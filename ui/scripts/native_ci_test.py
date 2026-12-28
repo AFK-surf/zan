@@ -201,14 +201,10 @@ class NativeCI(unittest.TestCase):
             run_case(f"zero_exec:{mark}", base=good, report=skipped, mark=mark, expect_affected=True)
             run_case(f"ran_mark:{mark}", base=good, report=selected, mark=mark, expect_affected=True)
 
-        # 2. Failed reports / malformed reach output fail closed without clobbering verified baseline.
         for lbl, kw in (
-            ("nonzero_rc", dict(rc=1)),
-            ("failed_test", dict(report=dict(passed, failed=1))),
-            ("ok_false", dict(report=dict(passed, ok=False))),
-            ("empty_reach", dict(out="")),
-            ("wrong_pkg_reach", dict(out=snap(p="other"))),
-            ("affected_missing_selection", dict(report=passed)),
+            ("nonzero_rc", dict(rc=1)), ("failed_test", dict(report=dict(passed, failed=1))),
+            ("ok_false", dict(report=dict(passed, ok=False))), ("empty_reach", dict(out="")),
+            ("wrong_pkg_reach", dict(out=snap(p="other"))), ("affected_missing_selection", dict(report=passed)),
         ):
             run_case(f"fail_report:{lbl}", base=good, expect_ok=False, **kw)
 
@@ -275,13 +271,8 @@ class NativeCI(unittest.TestCase):
         for bad in ("0", "-1", "abc", "1.5"):
             with self.assertRaises(ValueError):
                 resolve_workers({"ZAN_WIN_TEST_WORKERS": bad})
-        proc = subprocess.run(
-            [sys.executable, str(SCRIPTS / "run_win_tests.py")],
-            cwd=self.root,
-            env=dict(os.environ, ZAN_WIN_TEST_WORKERS="0"),
-            capture_output=True,
-            text=True,
-        )
+        proc = subprocess.run([sys.executable, str(SCRIPTS / "run_win_tests.py")], cwd=self.root,
+                              env=dict(os.environ, ZAN_WIN_TEST_WORKERS="0"), capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Invalid ZAN_WIN_TEST_WORKERS", proc.stderr)
 
@@ -520,17 +511,19 @@ class NativeCI(unittest.TestCase):
 
         return spy, polled_none, polled_ready
 
+    def _close_ready_file(self, ready_file: Path) -> None:
+        if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
+            run_win_ci._write_ready_file(str(ready_file), False)
+
     def test_read_ready_file_treats_empty_file_as_pending(self):
         ready_file = self.root / "updater_ready"
         self.assertIsNone(run_win_tests._read_ready_file(str(ready_file)))
-        ready_file.write_text("", encoding="utf-8")
-        self.assertIsNone(run_win_tests._read_ready_file(str(ready_file)))
-        ready_file.write_text(" \n\t ", encoding="utf-8")
-        self.assertIsNone(run_win_tests._read_ready_file(str(ready_file)))
-        run_win_ci._write_ready_file(str(ready_file), True)
-        self.assertEqual(run_win_tests._read_ready_file(str(ready_file)), "ok")
-        run_win_ci._write_ready_file(str(ready_file), False)
-        self.assertEqual(run_win_tests._read_ready_file(str(ready_file)), "fail")
+        for blank in ("", " \n\t "):
+            ready_file.write_text(blank, encoding="utf-8")
+            self.assertIsNone(run_win_tests._read_ready_file(str(ready_file)))
+        for ok, want in ((True, "ok"), (False, "fail")):
+            run_win_ci._write_ready_file(str(ready_file), ok)
+            self.assertEqual(run_win_tests._read_ready_file(str(ready_file)), want)
 
         # An empty ready_file stays deferred instead of being misclassified as prebuild_updater failed.
         ready_file.write_text("", encoding="utf-8")
@@ -544,14 +537,8 @@ class NativeCI(unittest.TestCase):
             return 0, "ok\n", 0.01
 
         with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
-            t = threading.Thread(
-                target=lambda: box.__setitem__(
-                    "out",
-                    execute_tasks(
-                        tasks, workers=1, updater_ready_file=str(ready_file), poll_interval=0.02, runner=fake_runner,
-                    ),
-                )
-            )
+            t = threading.Thread(target=lambda: box.__setitem__(
+                "out", execute_tasks(tasks, workers=1, updater_ready_file=str(ready_file), poll_interval=0.02, runner=fake_runner)))
             t.start()
             try:
                 self.assertTrue(polled_none.wait(timeout=5.0))
@@ -560,8 +547,7 @@ class NativeCI(unittest.TestCase):
                 run_win_ci._write_ready_file(str(ready_file), True)
                 self.assertTrue(polled_ready.wait(timeout=5.0))
             finally:
-                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
-                    run_win_ci._write_ready_file(str(ready_file), False)
+                self._close_ready_file(ready_file)
                 t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
         self.assertEqual(started, ["upd"])
@@ -578,13 +564,11 @@ class NativeCI(unittest.TestCase):
                 self.assertTrue(first_batch.wait(timeout=5.0))
                 self.assertTrue(polled_none.wait(timeout=5.0))
                 with lock:
-                    # The other harnesses fill every slot at once; the updater one waits for the prebuild.
                     self.assertCountEqual(started, ["a_test.py", "b_test.py", "c_test.py"])
                 run_win_ci._write_ready_file(str(ready_file), True)
                 self.assertTrue(polled_ready.wait(timeout=5.0))
             finally:
-                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
-                    run_win_ci._write_ready_file(str(ready_file), False)
+                self._close_ready_file(ready_file)
                 release.set()
                 t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
@@ -592,7 +576,6 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(set(completed), set(names))
         self.assertEqual(completed["updater_wire_parity_test.py"][0], 0)
 
-        # Once ready, it jumps ahead of everything still queued (one slot, so the start order is the queue order).
         ready_file.unlink()
         spy, polled_none, polled_ready = self._observe_ready_polls()
         with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
@@ -603,8 +586,7 @@ class NativeCI(unittest.TestCase):
                 run_win_ci._write_ready_file(str(ready_file), True)
                 self.assertTrue(polled_ready.wait(timeout=5.0))
             finally:
-                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
-                    run_win_ci._write_ready_file(str(ready_file), False)
+                self._close_ready_file(ready_file)
                 release.set()
                 t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
@@ -622,8 +604,7 @@ class NativeCI(unittest.TestCase):
                 run_win_ci._write_ready_file(str(ready_file), False)
                 self.assertTrue(polled_ready.wait(timeout=5.0))
             finally:
-                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
-                    run_win_ci._write_ready_file(str(ready_file), False)
+                self._close_ready_file(ready_file)
                 release.set()
                 t.join(timeout=5.0)
         self.assertFalse(t.is_alive(), "must not hang once the prebuild failed")
@@ -637,19 +618,11 @@ class NativeCI(unittest.TestCase):
         tasks = [("updater_wire_parity_test.py", "ui/scripts/updater_wire_parity_test.py", [["upd"]])]
         started: list[str] = []
         box: dict[str, object] = {}
-
-        def fake_runner(cmds):
-            started.append(cmds[0][0])
-            return 0, "ok\n", 0.01
-
-        def run_pool():
-            box["out"] = execute_tasks(
-                tasks, workers=3, updater_ready_file=str(ready_file), poll_interval=0.02, runner=fake_runner,
-            )
-
         spy, polled_none, polled_ready = self._observe_ready_polls()
         with mock.patch.object(run_win_tests, "_read_ready_file", side_effect=spy):
-            t = threading.Thread(target=run_pool)
+            t = threading.Thread(target=lambda: box.__setitem__(
+                "out", execute_tasks(tasks, workers=3, updater_ready_file=str(ready_file), poll_interval=0.02,
+                                     runner=lambda cmds: (started.append(cmds[0][0]), (0, "ok\n", 0.01))[1])))
             t.start()
             try:
                 self.assertTrue(polled_none.wait(timeout=5.0))
@@ -658,8 +631,7 @@ class NativeCI(unittest.TestCase):
                 run_win_ci._write_ready_file(str(ready_file), True)
                 self.assertTrue(polled_ready.wait(timeout=5.0))
             finally:
-                if not ready_file.exists() or not ready_file.read_text(encoding="utf-8").strip():
-                    run_win_ci._write_ready_file(str(ready_file), False)
+                self._close_ready_file(ready_file)
                 t.join(timeout=5.0)
         self.assertFalse(t.is_alive())
         self.assertEqual(started, ["upd"])
@@ -731,23 +703,17 @@ class NativeCI(unittest.TestCase):
         self.assertIn(f"lane-b {sample}", written)
 
     def test_run_win_ci_normalizes_ntstatus_and_negative_exit_codes(self):
-        self.assertEqual(run_win_ci._normalize_exit_code(0), 0)
-        self.assertEqual(run_win_ci._normalize_exit_code(42), 42)
-        self.assertEqual(run_win_ci._normalize_exit_code(255), 255)
-        self.assertEqual(run_win_ci._normalize_exit_code(0xC0000005), 1)
-        self.assertEqual(run_win_ci._normalize_exit_code(-1073741819), 1)
+        for raw, want in ((0, 0), (42, 42), (255, 255), (0xC0000005, 1), (-1073741819, 1)):
+            self.assertEqual(run_win_ci._normalize_exit_code(raw), want)
 
         for raw_rc in (0xC0000005, -1073741819):
             env = self._base_win_ci_env(browser_changed=False)
-
             def fake_run(cmd, *, env: dict[str, str], cwd=None, code=raw_rc):
                 if len(cmd) >= 2 and cmd[1] == "ui/scripts/run_win_tests.py":
                     return code, "crash\n"
                 return 0, "/mock/gpu/native\n" if "--resolve-gpu-native-dir" in cmd else ""
-
             buf = io.StringIO()
-            with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
-                    mock.patch("sys.stdout", buf):
+            with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), mock.patch("sys.stdout", buf):
                 rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
             self.assertEqual(rc, 1)
             self.assertIn(f"(rc={raw_rc})", buf.getvalue())
@@ -758,47 +724,21 @@ class NativeCI(unittest.TestCase):
         pkg_dir.mkdir(parents=True)
 
         # Positive cases: unconditional collection, length == 0, and annotated INFRA-WORKAROUND(invar):
-        clean_file = pkg_dir / "clean_test.pion"
-        clean_file.write_text(
-            'test "collects all faults" {\n'
-            '  for f in t.contrast_faults() {\n'
-            '    out.push(tag + ": " + f)\n'
-            '  }\n'
-            '  debug_assert(t.contrast_faults().length() == 0, "clean")\n'
-            '}\n'
+        (pkg_dir / "clean_test.pion").write_text(
+            'test "collects all faults" {\n  for f in t.contrast_faults() { out.push(tag + ": " + f) }\n'
+            '  debug_assert(t.contrast_faults().length() == 0, "clean")\n}\n'
             'test "annotated workaround passes" {\n'
             '  // INFRA-WORKAROUND(invar): Tester counts color emoji as monochrome ink; exit when Tester distinguishes color glyphs\n'
-            '  let faults : Array[String] = []\n'
-            '  for f in t.contrast_faults() {\n'
-            '    if !f.starts_with("words") { faults.push(f) }\n'
-            '  }\n'
-            '  debug_assert(faults.length() == 0, "ok")\n'
-            '}\n',
-            encoding="utf-8",
-        )
+            '  let faults : Array[String] = []\n  for f in t.contrast_faults() { if !f.starts_with("words") { faults.push(f) } }\n'
+            '  debug_assert(faults.length() == 0, "ok")\n}\n', encoding="utf-8")
         self.assertEqual(check_contrast_workarounds.find_violations(self.root), [])
 
         # Negative cases: unannotated direct loop filter, diff-against-before filter, and bound-variable filter.
-        bad_file = pkg_dir / "bypass_test.pion"
-        bad_file.write_text(
-            'test "unannotated contains bypass" {\n'
-            '  for fault in t.contrast_faults() {\n'
-            '    debug_assert(!fault.contains("Release"), "bypass: " + fault)\n'
-            '  }\n'
-            '}\n'
-            'test "unannotated before-diff bypass" {\n'
-            '  let before = t.contrast_faults()\n'
-            '  let added : Array[String] = []\n'
-            '  for f in t.contrast_faults() { if !before.contains(f) { added.push(f) } }\n'
-            '}\n'
-            'test "unannotated bound filter" {\n'
-            '  let cf = t.contrast_faults()\n'
-            '  for f in cf {\n'
-            '    if !f.contains("skip") { panic(f) }\n'
-            '  }\n'
-            '}\n',
-            encoding="utf-8",
-        )
+        (pkg_dir / "bypass_test.pion").write_text(
+            'test "unannotated contains bypass" {\n  for fault in t.contrast_faults() {\n    debug_assert(!fault.contains("Release"), "bypass: " + fault)\n  }\n}\n'
+            'test "unannotated before-diff bypass" {\n  let before = t.contrast_faults()\n  let added : Array[String] = []\n'
+            '  for f in t.contrast_faults() { if !before.contains(f) { added.push(f) } }\n}\n'
+            'test "unannotated bound filter" {\n  let cf = t.contrast_faults()\n  for f in cf {\n    if !f.contains("skip") { panic(f) }\n  }\n}\n', encoding="utf-8")
         violations = check_contrast_workarounds.find_violations(self.root)
         self.assertEqual(len(violations), 3, violations)
         self.assertIn("bypass_test.pion:2:", violations[0])
@@ -815,43 +755,23 @@ class NativeCI(unittest.TestCase):
             self.skipTest("no C compiler available")
         harness = SCRIPTS / "cpp_host_harness.py"
         root = self.root.resolve()
-        cas = root / "cas"
-        stats = root / "stats"
-        src_dir = root / "cwd" / "src"
-        work_dir = root / "ext_gpu"
-        cwd_dir = root / "cwd"
-        out_dir = root / "out"
+        cas, stats, src_dir, work_dir, cwd_dir, out_dir = (
+            root / "cas", root / "stats", root / "cwd" / "src", root / "ext_gpu", root / "cwd", root / "out")
         for d in (src_dir, work_dir, cwd_dir, out_dir):
             d.mkdir(parents=True, exist_ok=True)
-        local_h = src_dir / "local.h"
-        work_h = work_dir / "work_hdr.h"
-        src_c = src_dir / "unit.c"
-        obj = out_dir / "unit.o"
+        local_h, work_h, src_c, obj = src_dir / "local.h", work_dir / "work_hdr.h", src_dir / "unit.c", out_dir / "unit.o"
         local_h.write_text("#define LOCAL_VAL 1\n", encoding="utf-8")
         work_h.write_text("#define WORK_VAL 10\n", encoding="utf-8")
-        src_c.write_text(
-            '#include "local.h"\n#include "work_hdr.h"\n'
-            "int val(void) { return LOCAL_VAL + WORK_VAL + FLAG_VAL; }\n",
-            encoding="utf-8",
-        )
+        src_c.write_text('#include "local.h"\n#include "work_hdr.h"\nint val(void) { return LOCAL_VAL + WORK_VAL + FLAG_VAL; }\n', encoding="utf-8")
         env = dict(os.environ, ZAN_CPP_CAS_DIR=str(cas), ZAN_CPP_CAS_STATS=str(stats))
 
-        def compile_obj(
-            flag_val: int,
-            *,
-            cwd: Path = cwd_dir,
-            out_path: Path = obj,
-            cli_out: Path | None = None,
-            extra_env: dict[str, str] | None = None,
-        ):
+        def compile_obj(flag_val: int, *, cwd: Path = cwd_dir, out_path: Path = obj,
+                        cli_out: Path | None = None, extra_env: dict[str, str] | None = None):
             run_env = dict(env, **(extra_env or {}))
             return win_subprocess.run_capture(
-                [
-                    sys.executable, "-B", str(harness), "--cas-compile",
-                    "--work", str(work_dir), "-o", str(cli_out or out_path), "--",
-                    cc, "-O2", f"-DFLAG_VAL={flag_val}", f"-I{src_dir}", f"-I{work_dir}",
-                    "-c", str(src_c), "-o", str(out_path),
-                ],
+                [sys.executable, "-B", str(harness), "--cas-compile", "--work", str(work_dir),
+                 "-o", str(cli_out or out_path), "--", cc, "-O2", f"-DFLAG_VAL={flag_val}",
+                 f"-I{src_dir}", f"-I{work_dir}", "-c", str(src_c), "-o", str(out_path)],
                 cwd=cwd, env=run_env, prefix="zan_cas_cli_test_",
             )
 
@@ -862,7 +782,6 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(compile_obj(100).returncode, 0)
         self.assertEqual(counts(), {"hit": 0, "miss": 1, "bypass": 0, "fail": 0})
         first_bytes = obj.read_bytes()
-
         obj.unlink()
         self.assertEqual(compile_obj(100).returncode, 0)
         self.assertEqual(counts(), {"hit": 1, "miss": 1, "bypass": 0, "fail": 0})
@@ -870,40 +789,24 @@ class NativeCI(unittest.TestCase):
 
         # Modifying a local header, a --work header, a compiler flag, or the source must miss (never serve stale .o).
         local_h.write_text("#define LOCAL_VAL 2\n", encoding="utf-8")
-        self.assertEqual(compile_obj(100).returncode, 0)
-        self.assertEqual(counts()["miss"], 2)
-
+        self.assertEqual((compile_obj(100).returncode, counts()["miss"]), (0, 2))
         work_h.write_text("#define WORK_VAL 20\n", encoding="utf-8")
-        self.assertEqual(compile_obj(100).returncode, 0)
-        self.assertEqual(counts()["miss"], 3)
-
-        self.assertEqual(compile_obj(200).returncode, 0)
-        self.assertEqual(counts()["miss"], 4)
-
-        src_c.write_text(
-            '#include "local.h"\n#include "work_hdr.h"\n'
-            "int val(void) { return LOCAL_VAL + WORK_VAL + FLAG_VAL + 3; }\n",
-            encoding="utf-8",
-        )
-        self.assertEqual(compile_obj(200).returncode, 0)
-        self.assertEqual(counts()["miss"], 5)
+        self.assertEqual((compile_obj(100).returncode, counts()["miss"]), (0, 3))
+        self.assertEqual((compile_obj(200).returncode, counts()["miss"]), (0, 4))
+        src_c.write_text('#include "local.h"\n#include "work_hdr.h"\nint val(void) { return LOCAL_VAL + WORK_VAL + FLAG_VAL + 3; }\n', encoding="utf-8")
+        self.assertEqual((compile_obj(200).returncode, counts()["miss"]), (0, 5))
 
         # Link the final cached object into a runner binary and verify updated header/flag/source values took effect.
-        main_c = src_dir / "main.c"
-        exe = out_dir / "check_val"
+        main_c, exe = src_dir / "main.c", out_dir / "check_val"
         main_c.write_text("int val(void); int main(void) { return val() == 225 ? 0 : 1; }\n", encoding="utf-8")
         self.assertEqual(subprocess.run([cc, str(main_c), str(obj), "-o", str(exe)]).returncode, 0)
         self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
 
         # Mismatched --out vs -o and non-object invocations (missing -c) must fail closed.
         self.assertNotEqual(compile_obj(200, cli_out=out_dir / "other.o").returncode, 0)
-        self.assertNotEqual(
-            win_subprocess.run_capture(
-                [sys.executable, "-B", str(harness), "--cas-compile", "-o", str(exe), "--", cc, str(src_c), "-o", str(exe)],
-                cwd=cwd_dir, env=env, prefix="zan_cas_cli_test_",
-            ).returncode,
-            0,
-        )
+        self.assertNotEqual(win_subprocess.run_capture(
+            [sys.executable, "-B", str(harness), "--cas-compile", "-o", str(exe), "--", cc, str(src_c), "-o", str(exe)],
+            cwd=cwd_dir, env=env, prefix="zan_cas_cli_test_").returncode, 0)
 
         # Objective-C/Objective-C++ include search env vars must bypass CAS rather than reusing a cached .o.
         for idx, objc_var in enumerate(("OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"), start=1):
@@ -913,11 +816,10 @@ class NativeCI(unittest.TestCase):
             self.assertTrue(obj.is_file(), objc_var)
 
         # Link flags and binary inputs must always bypass the cache so dynamic/object deps are never masked.
-        with mock.patch.dict(os.environ, {"ZAN_CPP_CAS_DIR": str(cas), "ZAN_CPP_CAS_STATS": str(stats)}):
-            for extra in (["-framework", "Foundation"], ["-Wl,-dead_strip"], [str(obj)]):
+        for extra in (["-framework", "Foundation"], ["-Wl,-dead_strip"], [str(obj)]):
+            with mock.patch.dict(os.environ, {"ZAN_CPP_CAS_DIR": str(cas), "ZAN_CPP_CAS_STATS": str(stats)}):
                 rc, _, kind = cpp_host_harness.cas_build(
-                    [cc, str(src_c), *extra, "-o", str(exe)], exe, work=work_dir, run=lambda _cmd: (0, ""),
-                )
+                    [cc, str(src_c), *extra, "-o", str(exe)], exe, work=work_dir, run=lambda _cmd: (0, ""))
                 self.assertEqual((rc, kind), (0, "bypass"), extra)
 
 
@@ -929,13 +831,10 @@ class NativeCI(unittest.TestCase):
         verify_script = SCRIPTS / "verify-native-ui.sh"
 
         def run_policy(repo_dir: Path | None, env_overrides: dict[str, str]):
-            cmd = ["bash", str(verify_script), "--print-leak-policy"]
-            if repo_dir is not None:
-                cmd.append(str(repo_dir))
+            cmd = ["bash", str(verify_script), "--print-leak-policy"] + ([str(repo_dir)] if repo_dir is not None else [])
             env = {k: v for k, v in os.environ.items()
                    if k not in ("ZAN_LEAK_LONG", "ZAN_LEAK_SELF_CHECK", "ZAN_LEAK_GATE", "GITHUB_EVENT_NAME")}
-            env["GIT_CEILING_DIRECTORIES"] = str(self.root)
-            env.update(env_overrides)
+            env.update(GIT_CEILING_DIRECTORIES=str(self.root), **env_overrides)
             return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
         # 0. Real repo default invocation without an explicit root argument succeeds and prints all 3 flags.
@@ -946,54 +845,27 @@ class NativeCI(unittest.TestCase):
         # 1. Shallow clone / no origin/main merge-base (CI pull_request / merge_group / push / schedule / workflow_dispatch).
         no_git_dir = self.root / "no_git"
         no_git_dir.mkdir()
-
-        # Routine UI change on merge_group / pull_request / push (ZAN_LEAK_LONG=0): skips self-checks and leak gate.
-        for event_name in ("merge_group", "pull_request", "push"):
-            with self.subTest(event=event_name):
-                res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": event_name, "ZAN_LEAK_LONG": "0"})
+        for env_in, want in (
+            ({"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0"}, "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0"),
+            ({"GITHUB_EVENT_NAME": "pull_request", "ZAN_LEAK_LONG": "0"}, "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0"),
+            ({"GITHUB_EVENT_NAME": "push", "ZAN_LEAK_LONG": "0"}, "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0"),
+            ({"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1"}, "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=1"),
+            ({}, "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=1"),
+            ({"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_GATE": "1"}, "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=0"),
+            ({"GITHUB_EVENT_NAME": "schedule", "ZAN_LEAK_LONG": "0"}, "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=0"),
+            ({"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1", "ZAN_LEAK_SELF_CHECK": "0", "ZAN_LEAK_GATE": "0"}, "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=1"),
+            ({"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_SELF_CHECK": "1"}, "LEAK_SELF_CHECK=1 LEAK_GATE=0 LEAK_LONG=0"),
+            ({"ZAN_LEAK_LONG": "0", "GITHUB_EVENT_NAME": "workflow_dispatch"}, "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=0"),
+        ):
+            with self.subTest(env=env_in):
+                res = run_policy(no_git_dir, env_in)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0")
-
-        # Memory-sensitive change (ZAN_LEAK_LONG=1): runs self-checks and full short+long leak gate.
-        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1"})
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=1")
-
-        # Local run without merge-base and without ZAN_LEAK_LONG fails closed to full leak gate + self-checks.
-        res = run_policy(no_git_dir, {})
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=1")
-
-        # Explicit ZAN_LEAK_GATE=1 with ZAN_LEAK_LONG=0 on merge_group runs short-only leak gate.
-        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_GATE": "1"})
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=0")
-
-        # Scheduled patrol (schedule) with ZAN_LEAK_LONG=0 still runs short-only leak gate as safety net.
-        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "schedule", "ZAN_LEAK_LONG": "0"})
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=1 LEAK_LONG=0")
-
-        # Explicit ZAN_LEAK_SELF_CHECK=0 / 1 and ZAN_LEAK_GATE=0 overrides.
-        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "1",
-                                      "ZAN_LEAK_SELF_CHECK": "0", "ZAN_LEAK_GATE": "0"})
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=1")
-
-        res = run_policy(no_git_dir, {"GITHUB_EVENT_NAME": "merge_group", "ZAN_LEAK_LONG": "0", "ZAN_LEAK_SELF_CHECK": "1"})
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=0 LEAK_LONG=0")
-
-        # workflow_dispatch without origin/main merge-base runs self-checks and short leak gate even if ZAN_LEAK_LONG=0.
-        res = run_policy(no_git_dir, {"ZAN_LEAK_LONG": "0", "GITHUB_EVENT_NAME": "workflow_dispatch"})
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "LEAK_SELF_CHECK=1 LEAK_GATE=1 LEAK_LONG=0")
+                self.assertEqual(res.stdout.strip(), want)
 
         # Invalid ZAN_LEAK_LONG / ZAN_LEAK_SELF_CHECK / ZAN_LEAK_GATE values fail closed with exit 1.
         for var_name in ("ZAN_LEAK_LONG", "ZAN_LEAK_SELF_CHECK", "ZAN_LEAK_GATE"):
             for bad in ("yes", "2"):
-                env_in = {"ZAN_LEAK_LONG": "0", var_name: bad}
-                res = run_policy(no_git_dir, env_in)
+                res = run_policy(no_git_dir, {"ZAN_LEAK_LONG": "0", var_name: bad})
                 self.assertEqual(res.returncode, 1, (var_name, bad, res.stdout, res.stderr))
                 self.assertIn(f"ERROR: {var_name}={bad} is not 0 or 1", res.stderr)
 
@@ -1029,15 +901,11 @@ class NativeCI(unittest.TestCase):
                 subprocess.run(["git", "add", rel_path], cwd=repo, check=True, env=git_env)
                 subprocess.run(["git", "commit", "-q", "-m", f"touch {rel_path}"], cwd=repo, check=True, env=git_env)
                 res = run_policy(repo, {})
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), expected_line)
+                self.assertEqual((res.returncode, res.stdout.strip()), (0, expected_line), res.stderr)
                 if rel_path.endswith("sidebar.pion"):
-                    res_pr = run_policy(repo, {"GITHUB_EVENT_NAME": "pull_request"})
-                    self.assertEqual(res_pr.returncode, 0, res_pr.stderr)
-                    self.assertEqual(res_pr.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0")
-                    res_skip = run_policy(repo, {"ZAN_LEAK_GATE": "0"})
-                    self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
-                    self.assertEqual(res_skip.stdout.strip(), "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0")
+                    for ov in ({"GITHUB_EVENT_NAME": "pull_request"}, {"ZAN_LEAK_GATE": "0"}):
+                        r = run_policy(repo, ov)
+                        self.assertEqual((r.returncode, r.stdout.strip()), (0, "LEAK_SELF_CHECK=0 LEAK_GATE=0 LEAK_LONG=0"), r.stderr)
 
     def test_run_win_tests_excludes_linux_covered_budget_suite_only_on_windows_only(self):
         old_cwd = os.getcwd()
@@ -1478,39 +1346,19 @@ class NativeCI(unittest.TestCase):
     def test_win_ci_scripts_forbid_subprocess_pipe_and_capture_output(self):
         # Self-test the AST gate: catches wrapper `run(..., stdout=subprocess.PIPE)` and
         # `subprocess.run(..., capture_output=True)` while allowing delegated `compile_and_run`.
-        self.assertEqual(
-            len(self._find_pipe_or_capture_violations("run(cmd, stdout=subprocess.PIPE)\n", "synth")),
-            1,
-        )
-        self.assertEqual(
-            len(self._find_pipe_or_capture_violations("run(cmd, stderr=PIPE)\n", "synth")),
-            1,
-        )
-        self.assertEqual(
-            len(self._find_pipe_or_capture_violations("subprocess.run(cmd, capture_output=True)\n", "synth")),
-            1,
-        )
+        for snippet in ("run(cmd, stdout=subprocess.PIPE)\n", "run(cmd, stderr=PIPE)\n",
+                        "subprocess.run(cmd, capture_output=True)\n"):
+            self.assertEqual(len(self._find_pipe_or_capture_violations(snippet, "synth")), 1)
         self.assertEqual(
             self._find_pipe_or_capture_violations(
-                "compile_and_run(src, 'x', capture_output=True)\n"
-                "harness.compile_and_run(src, 'x', capture_output=True)\n",
-                "synth",
-            ),
-            [],
-        )
+                "compile_and_run(src, 'x', capture_output=True)\nharness.compile_and_run(src, 'x', capture_output=True)\n",
+                "synth"), [])
 
         boundary_files = (
-            "win_subprocess.py",
-            "run_win_ci.py",
-            "run_win_tests.py",
-            "build-win-gpu.py",
-            "build-win-remote.py",
-            "pion_reach_cache.py",
-            "cpp_host_harness.py",
-            "real_browser/build_trace.py",
-            "win_ime_discard_test.py",
-            "zan_invar_bridge_lease_test.py",
-            "cpp_host_harness_test.py",
+            "win_subprocess.py", "run_win_ci.py", "run_win_tests.py", "build-win-gpu.py",
+            "build-win-remote.py", "pion_reach_cache.py", "cpp_host_harness.py",
+            "real_browser/build_trace.py", "win_ime_discard_test.py",
+            "zan_invar_bridge_lease_test.py", "cpp_host_harness_test.py",
         )
         violations: list[str] = []
         for rel in boundary_files:
@@ -1531,6 +1379,158 @@ class NativeCI(unittest.TestCase):
             )
 
         self.assertEqual(violations, [], "Forbidden PIPE/capture_output in Windows CI scripts:\n" + "\n".join(violations))
+
+    def _gated_monotonic(self, ready_paths: tuple[Path, ...], steps: tuple[float, ...]):
+        real, base, st = time.monotonic, time.monotonic(), [0, 0.0]
+        def fake() -> float:
+            if st[0] == 0:
+                if not all(p.is_file() for p in ready_paths): return base
+                st[0], st[1] = 1, real(); return base + steps[0]
+            if st[0] < len(steps):
+                v = base + steps[st[0]]; st[0] += 1; st[1] = real(); return v
+            return base + steps[-1] + (real() - st[1])
+        return fake
+
+    def _cleanup_pid(self, pid_file: Path, pid: int | None = None) -> None:
+        if pid is None and pid_file.is_file():
+            try: pid = int(pid_file.read_text(encoding="utf-8").strip())
+            except ValueError: pid = None
+        if pid is not None and pid > 0 and self._is_pid_alive(pid):
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else: os.kill(pid, 9)
+
+    def _assert_gc_killed(self, pid_f: Path, ready_f: Path, surv_f: Path, label: str) -> int:
+        self.assertTrue(ready_f.is_file(), f"{label} never became ready")
+        pid = int(pid_f.read_text(encoding="utf-8").strip()); self.assertGreater(pid, 0)
+        self.assertTrue(self._wait_pid_exit(pid, timeout=5.0), f"{label} pid={pid} survived")
+        self.assertFalse(surv_f.exists(), f"{label} wrote survived marker"); return pid
+
+    def _write_sigterm_ign_gc(self, name: str) -> Path:
+        p = self.root / name
+        p.write_text("import os, pathlib, signal, sys, time\nif os.name != 'nt': signal.signal(signal.SIGTERM, signal.SIG_IGN)\npathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8')\ntime.sleep(20.0); pathlib.Path(sys.argv[2]).write_text('survived', encoding='utf-8')\n", encoding="utf-8")
+        return p
+
+    def test_run_win_ci_timeout_kills_sigterm_ignoring_grandchild_and_reports_taskkill_rc(self):
+        gc_pid_file, gc_ready, gc_survived = self.root / "gc.pid", self.root / "gc.ready", self.root / "gc.survived"
+        child_ready, finished = self.root / "child.ready", self.root / "child.done"
+        gc_script, hang_script = self._write_sigterm_ign_gc("hang_gc.py"), self.root / "hang_lane_b.py"
+        hang_script.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, {str(gc_script)!r}, {str(gc_ready)!r}, {str(gc_survived)!r}])\n"
+            f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); end = time.monotonic() + 5.0\n"
+            f"while time.monotonic() < end and not pathlib.Path({str(gc_ready)!r}).is_file(): time.sleep(0.01)\n"
+            "print('partial-before-hang', flush=True); print('stderr-before-hang', file=sys.stderr, flush=True)\n"
+            f"pathlib.Path({str(child_ready)!r}).write_text('ready', encoding='utf-8')\n"
+            f"time.sleep(20.0); pathlib.Path({str(finished)!r}).write_text('done', encoding='utf-8')\n", encoding="utf-8")
+        env = dict(os.environ, ZAN_WIN_TESTS_SCRIPT=str(hang_script), ZAN_WIN_CI_LANE_B_TIMEOUT_SECS="1.0", ZAN_WIN_CI_HEARTBEAT_SECS="0.2")
+        buf, gc_pid = io.StringIO(), None
+        try:
+            with mock.patch("sys.stdout", buf), \
+                    mock.patch.object(run_win_ci.time, "monotonic", side_effect=self._gated_monotonic((gc_ready, child_ready), (0.3, 2.0))):
+                rc, out, _ = run_win_ci.run_lane_b(env, cwd=str(self.root), python_exe=sys.executable)
+            self.assertTrue(child_ready.is_file()); self.assertEqual(rc, run_win_ci.TIMEOUT_EXIT_CODE); self.assertFalse(finished.exists())
+            gc_pid = self._assert_gc_killed(gc_pid_file, gc_ready, gc_survived, "SIGTERM-ignoring grandchild")
+            for tok in ("TIMEOUT", "lane_b:", "partial-before-hang", "stderr-before-hang"): self.assertIn(tok, out)
+            for tok in ("[win-ci] START lane_b:", "[win-ci] still running lane_b:", "[win-ci] TIMEOUT lane_b:"): self.assertIn(tok, buf.getvalue())
+        finally: self._cleanup_pid(gc_pid_file, gc_pid)
+
+        dummy_proc, warn_buf = mock.Mock(pid=43210), io.StringIO(); dummy_proc.poll.return_value, dummy_proc.wait.return_value = None, 1
+        with mock.patch.object(run_win_ci.os, "name", "nt"), mock.patch("sys.stdout", warn_buf), \
+                mock.patch.object(run_win_ci.subprocess, "run", return_value=subprocess.CompletedProcess([], 128)):
+            ok, detail = run_win_ci._kill_process_tree(dummy_proc)
+        self.assertFalse(ok); self.assertIn("taskkill exited rc=128", detail); self.assertIn("WARNING: taskkill", warn_buf.getvalue())
+        stuck_proc, warn_buf2 = mock.Mock(pid=43211), io.StringIO(); stuck_proc.poll.return_value, stuck_proc.wait.side_effect = None, subprocess.TimeoutExpired(["p"], 5)
+        with mock.patch.object(run_win_ci.os, "name", "nt"), mock.patch("sys.stdout", warn_buf2), \
+                mock.patch.object(run_win_ci.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            ok2, detail2 = run_win_ci._kill_process_tree(stuck_proc)
+        self.assertFalse(ok2); self.assertIn("unconfirmed", detail2)
+
+    def test_run_win_ci_interrupt_cancels_lane_b_child_flushes_lane_a_and_tracks_prebuild_state(self):
+        env = self._base_win_ci_env(browser_changed=False); env.pop("PIONC", None)
+        b_ready, b_pid_file, b_survived = self.root / "b.ready", self.root / "b.pid", self.root / "b.survived"
+        hang_b = self.root / "hang_b_ki.py"
+        hang_b.write_text("import os, pathlib, time\n"
+                          f"pathlib.Path({str(b_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                          f"pathlib.Path({str(b_ready)!r}).write_text('ready', encoding='utf-8')\n"
+                          f"time.sleep(10.0); pathlib.Path({str(b_survived)!r}).write_text('survived', encoding='utf-8')\n", encoding="utf-8")
+        ki_env = dict(env, ZAN_WIN_TESTS_SCRIPT=str(hang_b), ZAN_WIN_CI_LANE_B_TIMEOUT_SECS="30", ZAN_WIN_CI_HEARTBEAT_SECS="0")
+        orig_ac = run_win_ci.concurrent.futures.as_completed
+        def interrupt_after_a(futs): it = orig_ac(futs); yield next(it); raise KeyboardInterrupt("simulated-cancel")
+        def fake_lane_a(*a, **kw):
+            self.assertTrue(self._wait_file(b_ready, timeout=5.0), "Lane B child never became ready"); return 0, "lane-a-flushed-ki\n", 0.05
+        buf, b_pid = io.StringIO(), None
+        try:
+            with mock.patch.object(run_win_ci, "run_lane_a", side_effect=fake_lane_a), mock.patch("sys.stdout", buf), \
+                    mock.patch.object(run_win_ci.concurrent.futures, "as_completed", side_effect=interrupt_after_a):
+                with self.assertRaises(KeyboardInterrupt): run_win_ci.run_win_ci(ki_env, cwd=str(self.root), python_exe=sys.executable)
+            b_pid = self._assert_gc_killed(b_pid_file, b_ready, b_survived, "Lane B KI child")
+            for tok in ("=== Lane A:", "lane-a-flushed-ki", "prebuild updater not_started"): self.assertIn(tok, buf.getvalue())
+        finally: self._cleanup_pid(b_pid_file, b_pid)
+
+        err_env, err_buf = self._base_win_ci_env(browser_changed=False), io.StringIO()
+        def lane_a_pb(*a, on_pion_done=None, **kw):
+            if on_pion_done: on_pion_done()
+            return 0, "lane-a-ok\n", 0.05
+        with mock.patch.object(run_win_ci, "run_lane_a", side_effect=lane_a_pb), mock.patch("sys.stdout", err_buf), \
+                mock.patch.object(run_win_ci, "prebuild_updater", side_effect=RuntimeError("prebuild-boom")), \
+                mock.patch.object(run_win_ci, "run_lane_b", return_value=(0, "lane-b-ok\n", 0.05)):
+            with self.assertRaises(RuntimeError): run_win_ci.run_win_ci(err_env, cwd=str(self.root), python_exe=sys.executable)
+        err_out = err_buf.getvalue()
+        self.assertIn("Prebuild zan-updater (error,", err_out); self.assertIn("prebuild-boom", err_out); self.assertNotIn("prebuild updater 0.0s (rc=0)", err_out)
+
+    def test_cpp_host_harness_compiler_version_timeout(self):
+        import cpp_host_harness, threading
+        gc_script, helper = self._write_sigterm_ign_gc("cc_gc.py"), self.root / "hang_cc.py"
+        helper.write_text("import pathlib, subprocess, sys, time\n"
+                          f"p = subprocess.Popen([sys.executable, {str(gc_script)!r}, sys.argv[2], sys.argv[3]])\n"
+                          "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8'); time.sleep(20.0)\n", encoding="utf-8")
+        def make_cc(tag: str) -> tuple[Path, Path, Path, Path]:
+            pid_f, ready_f, surv_f = self.root / f"{tag}.pid", self.root / f"{tag}.ready", self.root / f"{tag}.surv"
+            cc = self.root / (f"{tag}.cmd" if os.name == "nt" else f"{tag}.sh")
+            cc.write_text(f'@echo off\r\n"{sys.executable}" "{helper}" "{pid_f}" "{ready_f}" "{surv_f}"\r\n' if os.name == "nt"
+                          else f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "{pid_f}" "{ready_f}" "{surv_f}"\n', encoding="utf-8")
+            if os.name != "nt": os.chmod(cc, 0o755)
+            return cc, pid_f, ready_f, surv_f
+        cc1, pid1_f, ready1_f, surv1_f = make_cc("hang_cc_to"); cc2, pid2_f, ready2_f, surv2_f = make_cc("hang_cc_cancel")
+        cc3, pid3_f, ready3_f, surv3_f = make_cc("hang_cc_nested"); cc4, pid4_f, ready4_f, surv4_f = make_cc("hang_cc_owned")
+        cc5, pid5_f, ready5_f, surv5_f = make_cc("hang_cc_inner_to")
+        nested_b, nested_b_inner = self.root / "lane_b_nested_probe.py", self.root / "lane_b_inner_to.py"
+        nested_b.write_text(f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import cpp_host_harness; cpp_host_harness._compiler_version({str(cc3)!r}, '')\n", encoding="utf-8")
+        nested_b_inner.write_text(
+            f"import pathlib, subprocess, sys, time; sys.path.insert(0, {str(SCRIPTS)!r}); import cpp_host_harness\n"
+            f"real, base, t0, rf = time.monotonic, time.monotonic(), [None], pathlib.Path({str(ready5_f)!r})\n"
+            "def gated():\n    if t0[0] is None:\n        if not rf.is_file(): return base\n        t0[0] = real()\n    return base + 2.0 + (real() - t0[0])\n"
+            f"cpp_host_harness.time.monotonic = gated\ntry: cpp_host_harness._compiler_version({str(cc5)!r}, '')\nexcept subprocess.TimeoutExpired: pass\n", encoding="utf-8")
+        cpp_host_harness._compiler_version.cache_clear()
+        try:
+            standalone_env = {**{k: v for k, v in os.environ.items() if k != "ZAN_CI_PROCESS_TREE_OWNED"}, "ZAN_CPP_COMPILER_VERSION_TIMEOUT_SECS": "1.0"}
+            with mock.patch.dict(os.environ, standalone_env, clear=True), mock.patch.object(cpp_host_harness.time, "monotonic", side_effect=self._gated_monotonic((ready1_f,), (2.0,))):
+                with self.assertRaises(subprocess.TimeoutExpired): cpp_host_harness._compiler_version(str(cc1), "")
+            self._assert_gc_killed(pid1_f, ready1_f, surv1_f, "timeout probe grandchild")
+            ev = threading.Event(); t = threading.Thread(target=lambda: ev.set() if self._wait_file(ready2_f, timeout=5.0) else None, daemon=True); t.start()
+            with mock.patch.dict(os.environ, {"ZAN_CPP_COMPILER_VERSION_TIMEOUT_SECS": "30"}):
+                with self.assertRaises(cpp_host_harness.ProbeCancelledError): cpp_host_harness._compiler_version(str(cc2), "", cancel_event=ev)
+            t.join(timeout=2.0); self._assert_gc_killed(pid2_f, ready2_f, surv2_f, "cancelled probe grandchild")
+            n_env = dict(os.environ, ZAN_WIN_TESTS_SCRIPT=str(nested_b), ZAN_WIN_CI_LANE_B_TIMEOUT_SECS="0.2", ZAN_WIN_CI_HEARTBEAT_SECS="0", ZAN_CPP_COMPILER_VERSION_TIMEOUT_SECS="30")
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch.object(run_win_ci.time, "monotonic", side_effect=self._gated_monotonic((ready3_f,), (1.0,))):
+                rc3, _, _ = run_win_ci.run_lane_b(n_env, cwd=str(self.root), python_exe=sys.executable)
+            self.assertEqual(rc3, run_win_ci.TIMEOUT_EXIT_CODE); self._assert_gc_killed(pid3_f, ready3_f, surv3_f, "nested Lane B probe grandchild")
+            in_env = dict(os.environ, ZAN_WIN_TESTS_SCRIPT=str(nested_b_inner), ZAN_WIN_CI_LANE_B_TIMEOUT_SECS="30", ZAN_WIN_CI_HEARTBEAT_SECS="0", ZAN_CPP_COMPILER_VERSION_TIMEOUT_SECS="1.0")
+            with mock.patch("sys.stdout", io.StringIO()): rc5, _, _ = run_win_ci.run_lane_b(in_env, cwd=str(self.root), python_exe=sys.executable)
+            self.assertEqual(rc5, 0); self._assert_gc_killed(pid5_f, ready5_f, surv5_f, "inner-timeout Lane B grandchild")
+            if os.name != "nt":
+                with mock.patch.dict(os.environ, {"ZAN_CI_PROCESS_TREE_OWNED": "1", "ZAN_CPP_COMPILER_VERSION_TIMEOUT_SECS": "1.0"}), \
+                        mock.patch.object(cpp_host_harness.time, "monotonic", side_effect=self._gated_monotonic((ready4_f,), (2.0,))), \
+                        mock.patch.object(cpp_host_harness.os, "killpg", side_effect=AssertionError("must not killpg")):
+                    with self.assertRaises(subprocess.TimeoutExpired): cpp_host_harness._compiler_version(str(cc4), "")
+                with mock.patch.object(run_win_ci.os, "waitid", None), mock.patch.object(run_win_ci.os, "killpg", side_effect=AssertionError("must not killpg after wait")), \
+                        run_win_ci._step_context("no_waitid", timeout=5.0, heartbeat_secs=0.0, emit_progress=False, own_process_group=True):
+                    rc_nw, out_nw = run_win_ci._run_step([sys.executable, "-c", "import os; print(os.environ.get('ZAN_CI_PROCESS_TREE_OWNED', ''))"], env=standalone_env, cwd=str(self.root))
+                self.assertEqual((rc_nw, out_nw.strip()), (0, ""))
+        finally:
+            cpp_host_harness._compiler_version.cache_clear()
+            for pf in (pid1_f, pid2_f, pid3_f, pid4_f, pid5_f): self._cleanup_pid(pf)
 
 
 if __name__ == "__main__":
