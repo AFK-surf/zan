@@ -201,7 +201,32 @@ cp.execFileSync = (cmd, args, options) => {
   assert.match(path.basename(cmd), /^zan-release-tool(?:\.exe)?$/);
   switch (args[0]) {
     case "extract-archive": return "  extracted  \n";
-    case "tree-hash": return "tree";
+    case "tree-hash": {
+      const dir = arg("--dir");
+      const baseName = path.basename(dir);
+      if (baseName.startsWith("replay-")) {
+        const plat = arg("--platform");
+        record(`replay-tree-hash ${plat} ${baseName.replace(/-[^-]+$/, "")}`);
+        if (SCENARIO === "delta-replay-hash-mismatch" && plat === "win32-x64" && baseName.startsWith("replay-win32-x64-0.3.8-")) {
+          return "corrupted-tree-hash";
+        }
+      }
+      return "tree";
+    }
+    case "apply-delta": {
+      const deltaPath = arg("--delta");
+      const outDir = arg("--out-dir");
+      assert.ok(arg("--old-dir"), "apply-delta requires --old-dir");
+      assert.ok(fs.existsSync(deltaPath), `apply-delta delta file must exist: ${deltaPath}`);
+      const deltaBase = path.basename(deltaPath);
+      record(`apply-delta ${deltaBase}`);
+      if (SCENARIO === "delta-replay-apply-fail" && deltaBase === "win32-x64-from-0.3.8.zdelta") {
+        throw new Error("fixture: apply-delta failed");
+      }
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, "replayed"), "ok");
+      return JSON.stringify({ elapsedSec: 0.01, toTreeSha256: "tree" });
+    }
     case "verify-envelope": return fs.readFileSync(arg("--in"), "utf8");
     case "build-manifest":
       assert.equal(options?.env?.ZAN_UPDATE_SIGNING_KEY, "fixture-signing-key", "build-manifest must receive ZAN_UPDATE_SIGNING_KEY");
