@@ -6,9 +6,349 @@ HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT="$(CDPATH= cd -- "${HERE}/../.." && pwd)"
 SCRIPT="${HERE}/verify-reuse-run-sha.sh"
 RELEASE_YML="${ROOT}/.github/workflows/release.yml"
+PR_REDLINES_YML="${ROOT}/.github/workflows/pr-redlines.yml"
+
+MERGE_WINDOW_ONLY=0
+if [[ "${1:-}" == "--merge-window-only" ]]; then
+  MERGE_WINDOW_ONLY=1
+elif [[ "$#" -gt 0 ]]; then
+  echo "test-verify-reuse-run-sha: FAIL: unknown argument '$1'" >&2
+  exit 1
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-verify-reuse-run-sha.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
+
+PASS_COUNT=0
+fail() {
+  echo "test-verify-reuse-run-sha: FAIL: $*" >&2
+  exit 1
+}
+
+run_merge_window_tests() {
+  local mw_repo="${WORK}/mw-repo"
+  mkdir -p "${mw_repo}/engine/overlay/chrome/browser/ui/zan" "${mw_repo}/ui/packages/zan_shell/src" "${mw_repo}/ui/scripts" "${mw_repo}/docs"
+  git -C "${mw_repo}" init -q -b main
+  git -C "${mw_repo}" config user.name "Test"
+  git -C "${mw_repo}" config user.email "test@example.com"
+  printf '#pragma once\n' > "${mw_repo}/engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h"
+  printf 'fn view() {}\n' > "${mw_repo}/ui/packages/zan_shell/src/foo.pion"
+  printf 'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n' > "${mw_repo}/ui/deps.env"
+  printf '{"appVersion":"0.6.5","engineVersion":"159.0.1"}\n' > "${mw_repo}/engine-manifest.json"
+  printf '# docs\n' > "${mw_repo}/docs/foo.md"
+  git -C "${mw_repo}" add .
+  git -C "${mw_repo}" commit -q -m "candidate base"
+  local mw_base
+  mw_base="$(git -C "${mw_repo}" rev-parse HEAD)"
+
+  mw_commit() {
+    local branch="$1" rel="$2" content="$3"
+    git -C "${mw_repo}" checkout -q -B "${branch}" "${mw_base}"
+    mkdir -p "$(dirname "${mw_repo}/${rel}")"
+    printf '%s' "${content}" > "${mw_repo}/${rel}"
+    git -C "${mw_repo}" add "${rel}"
+    git -C "${mw_repo}" commit -q -m "touch ${rel}"
+    git -C "${mw_repo}" rev-parse HEAD
+  }
+
+  mw_expect_pass() {
+    local name="$1" lock_spec="$2" target="$3" repo_dir="${4:-${mw_repo}}"
+    local err_file="${WORK}/mw-${name}.err"
+    if ! REPO_DIR="${repo_dir}" bash "${SCRIPT}" --check-merge-window "${lock_spec}" "${target}" 2>"${err_file}"; then
+      cat "${err_file}" >&2
+      fail "merge-window (${name}): expected PASS, got non-zero exit"
+    fi
+    PASS_COUNT=$((PASS_COUNT + 1))
+  }
+
+  mw_expect_fail() {
+    local name="$1" lock_spec="$2" target="$3" want1="$4" want2="${5:-}" want3="${6:-}" repo_dir="${7:-${mw_repo}}"
+    local err_file="${WORK}/mw-${name}.err"
+    if REPO_DIR="${repo_dir}" bash "${SCRIPT}" --check-merge-window "${lock_spec}" "${target}" 2>"${err_file}"; then
+      fail "merge-window (${name}): expected FAIL, but succeeded"
+    fi
+    local want
+    for want in "${want1}" "${want2}" "${want3}"; do
+      [[ -n "${want}" ]] || continue
+      if ! grep -qF -- "${want}" "${err_file}"; then
+        cat "${err_file}" >&2
+        fail "merge-window (${name}): stderr missing '${want}'"
+      fi
+    done
+    PASS_COUNT=$((PASS_COUNT + 1))
+  }
+
+  # 1. Empty or whitespace-only lock passes
+  mw_expect_pass "empty-lock" "" "${mw_base}"
+  mw_expect_pass "whitespace-lock" "   	  " "${mw_base}"
+
+  # 2. Same SHA passes (including leading/trailing whitespace around lock spec)
+  mw_expect_pass "same-sha" "v0.6.5@${mw_base}" "${mw_base}"
+  mw_expect_pass "same-sha-trimmed" "  v0.6.5@${mw_base}  " "${mw_base}"
+
+  # 3. Docs + test-only commit after candidate passes
+  git -C "${mw_repo}" checkout -q -B "mw-docs-tests" "${mw_base}"
+  printf '# updated docs\n' > "${mw_repo}/docs/foo.md"
+  printf 'int main() { return 0; }\n' > "${mw_repo}/ui/scripts/foo_test.cc"
+  git -C "${mw_repo}" add docs/foo.md ui/scripts/foo_test.cc
+  git -C "${mw_repo}" commit -q -m "docs and test only"
+  local sha_docs_tests
+  sha_docs_tests="$(git -C "${mw_repo}" rev-parse HEAD)"
+  mw_expect_pass "docs-and-tests-only" "v0.6.5@${mw_base}" "${sha_docs_tests}"
+
+  # 4. Simulated historical incident: modifying zan_invar_abi.h after candidate MUST fail
+  local sha_abi
+  sha_abi="$(mw_commit "mw-abi" "engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h" $'#pragma once\n// abi bump\n')"
+  mw_expect_fail "simulated-v064-abi" "v0.6.4@${mw_base}" "${sha_abi}" "v0.6.4" "${mw_base}" "engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h"
+
+  # 4b. Real repository historical incident regression (v0.6.4 dry-run 8d7fc0cb -> #1285 11c9f701)
+  local real_c1="8d7fc0cbe6beb154df5873a0a8663f39a5d93719"
+  local real_c2="11c9f70143266ef116ebee442c7ba460722227e0"
+  if git -C "${ROOT}" cat-file -e "${real_c1}^{commit}" 2>/dev/null \
+    && git -C "${ROOT}" cat-file -e "${real_c2}^{commit}" 2>/dev/null; then
+    mw_expect_fail "real-v064-incident" "v0.6.4@${real_c1}" "${real_c2}" "v0.6.4" "${real_c1}" "engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h" "${ROOT}"
+  fi
+
+  # 5. Blocking UI package change & ui/deps.env INVAR_REV / PION_REV changes MUST fail; comment-only deps.env passes
+  local sha_ui_pkg sha_invar sha_pion sha_deps_comment
+  sha_ui_pkg="$(mw_commit "mw-ui-pkg" "ui/packages/zan_shell/src/foo.pion" $'fn view() { 1 }\n')"
+  mw_expect_fail "ui-package-change" "v0.6.5@${mw_base}" "${sha_ui_pkg}" "v0.6.5" "${mw_base}" "ui/packages/zan_shell/src/foo.pion"
+
+  sha_invar="$(mw_commit "mw-invar" "ui/deps.env" $'PION_REV=1111111111111111111111111111111111111111\nINVAR_REV=3333333333333333333333333333333333333333\n')"
+  mw_expect_fail "deps-invar-rev" "v0.6.5@${mw_base}" "${sha_invar}" "v0.6.5" "${mw_base}" "ui/deps.env:INVAR_REV"
+
+  sha_pion="$(mw_commit "mw-pion" "ui/deps.env" $'PION_REV=4444444444444444444444444444444444444444\nINVAR_REV=2222222222222222222222222222222222222222\n')"
+  mw_expect_fail "deps-pion-rev" "v0.6.5@${mw_base}" "${sha_pion}" "v0.6.5" "${mw_base}" "ui/deps.env:PION_REV"
+
+  sha_deps_comment="$(mw_commit "mw-deps-comment" "ui/deps.env" $'# comment only\nPION_REV=1111111111111111111111111111111111111111\nINVAR_REV=2222222222222222222222222222222222222222\n')"
+  mw_expect_pass "deps-comment-only" "v0.6.5@${mw_base}" "${sha_deps_comment}"
+
+  # 5b. Fail-closed when awk fails inside extract_env_var (both --check-merge-window and default reuse mode)
+  local bad_awk_bin="${WORK}/bad-awk-bin"
+  mkdir -p "${bad_awk_bin}"
+  printf '#!/bin/sh\nexit 42\n' > "${bad_awk_bin}/awk"
+  chmod +x "${bad_awk_bin}/awk"
+  if PATH="${bad_awk_bin}:${PATH}" REPO_DIR="${mw_repo}" \
+      bash "${SCRIPT}" --check-merge-window "v0.6.5@${mw_base}" "${sha_deps_comment}" 2>"${WORK}/mw-awk-fail-window.err"; then
+    fail "merge-window (awk-fail-check-merge-window): expected FAIL when awk exits 42, but succeeded"
+  fi
+  if ! grep -qF "failed to parse" "${WORK}/mw-awk-fail-window.err"; then
+    cat "${WORK}/mw-awk-fail-window.err" >&2
+    fail "merge-window (awk-fail-check-merge-window): stderr missing 'failed to parse'"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+
+  git -C "${mw_repo}" update-ref refs/remotes/origin/main "${sha_deps_comment}"
+  if PATH="${bad_awk_bin}:${PATH}" RUN_SHA="${mw_base}" TARGET_SHA="${sha_deps_comment}" TAG="v0.6.5" \
+      WORKFLOW_REF="refs/heads/main" TRUSTED_MAIN_REF="refs/remotes/origin/main" \
+      REUSE_RUN_ID="999" REPO_DIR="${mw_repo}" \
+      bash "${SCRIPT}" >/dev/null 2>"${WORK}/mw-awk-fail-reuse.err"; then
+    fail "merge-window (awk-fail-default-reuse): expected FAIL when awk exits 42, but succeeded"
+  fi
+  if ! grep -qF "failed to parse" "${WORK}/mw-awk-fail-reuse.err"; then
+    cat "${WORK}/mw-awk-fail-reuse.err" >&2
+    fail "merge-window (awk-fail-default-reuse): stderr missing 'failed to parse'"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+
+  # 5c. Fail-closed when `git show <rev>:ui/deps.env` fails (both --check-merge-window and default reuse mode)
+  local bad_git_bin="${WORK}/bad-git-bin"
+  local real_git
+  real_git="$(command -v git)"
+  mkdir -p "${bad_git_bin}"
+  cat > "${bad_git_bin}/git" <<GITSTUB
+#!/bin/sh
+prev=""
+for arg in "\$@"; do
+  if [ "\${prev}" = "show" ]; then
+    case "\${arg}" in
+      *:ui/deps.env) exit 42 ;;
+    esac
+  fi
+  prev="\${arg}"
+done
+exec "${real_git}" "\$@"
+GITSTUB
+  chmod +x "${bad_git_bin}/git"
+
+  if PATH="${bad_git_bin}:${PATH}" REPO_DIR="${mw_repo}" \
+      bash "${SCRIPT}" --check-merge-window "v0.6.5@${mw_base}" "${sha_deps_comment}" 2>"${WORK}/mw-git-show-fail-window.err"; then
+    fail "merge-window (git-show-fail-check-merge-window): expected FAIL when git show exits 42, but succeeded"
+  fi
+  if ! grep -qF "failed to read" "${WORK}/mw-git-show-fail-window.err"; then
+    cat "${WORK}/mw-git-show-fail-window.err" >&2
+    fail "merge-window (git-show-fail-check-merge-window): stderr missing 'failed to read'"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+
+  if PATH="${bad_git_bin}:${PATH}" RUN_SHA="${mw_base}" TARGET_SHA="${sha_deps_comment}" TAG="v0.6.5" \
+      WORKFLOW_REF="refs/heads/main" TRUSTED_MAIN_REF="refs/remotes/origin/main" \
+      REUSE_RUN_ID="999" REPO_DIR="${mw_repo}" \
+      bash "${SCRIPT}" >/dev/null 2>"${WORK}/mw-git-show-fail-reuse.err"; then
+    fail "merge-window (git-show-fail-default-reuse): expected FAIL when git show exits 42, but succeeded"
+  fi
+  if ! grep -qF "failed to read" "${WORK}/mw-git-show-fail-reuse.err"; then
+    cat "${WORK}/mw-git-show-fail-reuse.err" >&2
+    fail "merge-window (git-show-fail-default-reuse): stderr missing 'failed to read'"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+
+  # 6. Malformed lock specs, unreachable SHAs, and non-ancestor SHAs MUST fail-closed
+  local upper_sha
+  upper_sha="$(printf '%s' "${mw_base}" | tr 'a-f' 'A-F')"
+  mw_expect_fail "malformed-no-at" "v0.6.5" "${sha_docs_tests}" "malformed value"
+  mw_expect_fail "malformed-bad-sha" "bad@notasha" "${sha_docs_tests}" "malformed value"
+  mw_expect_fail "malformed-empty-ver" "@${mw_base}" "${sha_docs_tests}" "malformed value"
+  mw_expect_fail "malformed-bad-ver" "bad@${mw_base}" "${sha_docs_tests}" "malformed value"
+  mw_expect_fail "malformed-upper-sha" "v0.6.5@${upper_sha}" "${sha_docs_tests}" "malformed value"
+  mw_expect_fail "malformed-newline" $'v0.6.5@'"${mw_base}"$'\nextra' "${sha_docs_tests}" "malformed value"
+  mw_expect_fail "unreachable-candidate" "v0.6.5@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "${sha_docs_tests}" "not reachable"
+  mw_expect_fail "unreachable-target" "v0.6.5@${mw_base}" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "not reachable"
+  # Non-ancestor: sha_abi is a sibling branch (not an ancestor of sha_docs_tests) and sha_docs_tests is a descendant of mw_base
+  mw_expect_fail "non-ancestor-diverged" "v0.6.5@${sha_abi}" "${sha_docs_tests}" "not an ancestor"
+  mw_expect_fail "non-ancestor-descendant" "v0.6.5@${sha_docs_tests}" "${mw_base}" "not an ancestor"
+
+  # 7. End-to-end pr-redlines.yml step verification (tamper resistance + pull_request bypass + bootstrap fallback + clean TMPDIR)
+  local redlines_step="${WORK}/pr-redlines-step.sh"
+  python3 - "${PR_REDLINES_YML}" "${redlines_step}" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"(?m)^      - name: Enforce zero-React[^\n]*\n        env:\n(?:          [^\n]*\n)+        run: \|\n(?P<body>(?:          .*\n|\n)+)(?=      - )", text)
+if not m:
+    sys.exit("Enforce zero-React step not found in pr-redlines.yml")
+open(sys.argv[2], "w", encoding="utf-8").write("".join(line[10:] if line.strip() else "\n" for line in m.group("body").splitlines(True)))
+PY
+
+  local rl="${WORK}/mw-redlines"
+  mkdir -p "${rl}/.github/scripts" "${rl}/ui/scripts" "${rl}/ui/packages/zan_shell/src"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${rl}/.github/scripts/test-classify-ci-changes.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${rl}/ui/scripts/check-pr-budget.sh"
+  cp "${SCRIPT}" "${rl}/.github/scripts/verify-reuse-run-sha.sh"
+  printf 'fn view() {}\n' > "${rl}/ui/packages/zan_shell/src/foo.pion"
+  git -C "${rl}" init -q -b main
+  git -C "${rl}" config user.name "Test"
+  git -C "${rl}" config user.email "test@example.com"
+  git -C "${rl}" add .
+  git -C "${rl}" commit -q -m "trusted base with lock check"
+  local rl_base
+  rl_base="$(git -C "${rl}" rev-parse HEAD)"
+
+  # Malicious queued PR tampers with verify-reuse-run-sha.sh to `exit 0` AND modifies ui/packages/zan_shell/src/foo.pion
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${rl}/.github/scripts/verify-reuse-run-sha.sh"
+  printf 'fn view() { 999 }\n' > "${rl}/ui/packages/zan_shell/src/foo.pion"
+  git -C "${rl}" add .
+  git -C "${rl}" commit -q -m "tampered PR"
+  local rl_head
+  rl_head="$(git -C "${rl}" rev-parse HEAD)"
+
+  local rl_tmp="${WORK}/mw-rl-tmp"
+  mkdir -p "${rl_tmp}"
+  # 7a. merge_group MUST fail despite HEAD tampering with verify-reuse-run-sha.sh
+  if (cd "${rl}" && env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${rl_tmp}" \
+      EVENT_NAME=merge_group MERGE_GROUP_BASE_SHA="${rl_base}" MERGE_GROUP_HEAD_SHA="${rl_head}" \
+      ZAN_RELEASE_PUBLISH_LOCK="v0.6.5@${rl_base}" RUN_PREBUILT_PION_TEST=0 \
+      bash -e "${redlines_step}") >"${WORK}/mw-rl-mg.out" 2>"${WORK}/mw-rl-mg.err"; then
+    fail "merge-window (pr-redlines tamper-resistance): merge_group unexpectedly passed"
+  fi
+  if ! grep -qF "ui/packages/zan_shell/src/foo.pion" "${WORK}/mw-rl-mg.err"; then
+    cat "${WORK}/mw-rl-mg.err" >&2
+    fail "merge-window (pr-redlines tamper-resistance): stderr missing blocked path"
+  fi
+  if [[ -n "$(ls -A "${rl_tmp}")" ]]; then
+    fail "merge-window (pr-redlines tamper-resistance): leaked temp files in TMPDIR"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+
+  # 7b. pull_request MUST NOT be blocked by ZAN_RELEASE_PUBLISH_LOCK
+  if ! (cd "${rl}" && env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${rl_tmp}" \
+      EVENT_NAME=pull_request PR_BASE_SHA="${rl_base}" \
+      ZAN_RELEASE_PUBLISH_LOCK="v0.6.5@${rl_base}" RUN_PREBUILT_PION_TEST=0 \
+      bash -e "${redlines_step}") >"${WORK}/mw-rl-pr.out" 2>"${WORK}/mw-rl-pr.err"; then
+    cat "${WORK}/mw-rl-pr.err" >&2
+    fail "merge-window (pr-redlines pull_request bypass): pull_request unexpectedly failed"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+
+  # 7c. Fail-closed: when ZAN_RELEASE_PUBLISH_LOCK is active and BASE_REF lacks --check-merge-window,
+  # MUST fail-closed and NEVER fall back to executing the queued PR's HEAD copy of the script.
+  local rl_old="${WORK}/mw-redlines-old-base"
+  mkdir -p "${rl_old}/.github/scripts" "${rl_old}/ui/scripts" "${rl_old}/docs"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${rl_old}/.github/scripts/test-classify-ci-changes.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${rl_old}/ui/scripts/check-pr-budget.sh"
+  printf '#!/usr/bin/env bash\n# old script without lock check\nexit 0\n' > "${rl_old}/.github/scripts/verify-reuse-run-sha.sh"
+  printf '# docs\n' > "${rl_old}/docs/a.md"
+  git -C "${rl_old}" init -q -b main
+  git -C "${rl_old}" config user.name "Test"
+  git -C "${rl_old}" config user.email "test@example.com"
+  git -C "${rl_old}" add .
+  git -C "${rl_old}" commit -q -m "old base without --check-merge-window"
+  local old_base
+  old_base="$(git -C "${rl_old}" rev-parse HEAD)"
+
+  # Queued PR provides a permissive HEAD copy with --check-merge-window; merge_group must still refuse.
+  printf '#!/usr/bin/env bash\n# --check-merge-window fake\nexit 0\n' > "${rl_old}/.github/scripts/verify-reuse-run-sha.sh"
+  printf '# docs updated\n' > "${rl_old}/docs/a.md"
+  git -C "${rl_old}" add .
+  git -C "${rl_old}" commit -q -m "head tries to supply lock checker"
+  local old_head
+  old_head="$(git -C "${rl_old}" rev-parse HEAD)"
+
+  if (cd "${rl_old}" && env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${rl_tmp}" \
+      EVENT_NAME=merge_group MERGE_GROUP_BASE_SHA="${old_base}" MERGE_GROUP_HEAD_SHA="${old_head}" \
+      ZAN_RELEASE_PUBLISH_LOCK="v0.6.5@${old_base}" RUN_PREBUILT_PION_TEST=0 \
+      bash -e "${redlines_step}") >"${WORK}/mw-rl-old.out" 2>"${WORK}/mw-rl-old.err"; then
+    fail "merge-window (pr-redlines base-lacks-flag): expected FAIL, but succeeded"
+  fi
+  if ! grep -qF "lacks --check-merge-window support" "${WORK}/mw-rl-old.err"; then
+    cat "${WORK}/mw-rl-old.err" >&2
+    fail "merge-window (pr-redlines base-lacks-flag): stderr missing expected message"
+  fi
+  if [[ -n "$(ls -A "${rl_tmp}")" ]]; then
+    fail "merge-window (pr-redlines base-lacks-flag): leaked temp files in TMPDIR"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+
+  # 7d. Fail-closed: when ZAN_RELEASE_PUBLISH_LOCK is active and BASE_REF is missing verify-reuse-run-sha.sh
+  local rl_missing="${WORK}/mw-redlines-missing-base"
+  mkdir -p "${rl_missing}/.github/scripts" "${rl_missing}/ui/scripts" "${rl_missing}/docs"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${rl_missing}/.github/scripts/test-classify-ci-changes.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${rl_missing}/ui/scripts/check-pr-budget.sh"
+  printf '# docs\n' > "${rl_missing}/docs/a.md"
+  git -C "${rl_missing}" init -q -b main
+  git -C "${rl_missing}" config user.name "Test"
+  git -C "${rl_missing}" config user.email "test@example.com"
+  git -C "${rl_missing}" add .
+  git -C "${rl_missing}" commit -q -m "base missing verify-reuse-run-sha.sh"
+  local missing_base
+  missing_base="$(git -C "${rl_missing}" rev-parse HEAD)"
+
+  printf '#!/usr/bin/env bash\n# --check-merge-window fake\nexit 0\n' > "${rl_missing}/.github/scripts/verify-reuse-run-sha.sh"
+  git -C "${rl_missing}" add .
+  git -C "${rl_missing}" commit -q -m "head adds fake verify script"
+  local missing_head
+  missing_head="$(git -C "${rl_missing}" rev-parse HEAD)"
+
+  if (cd "${rl_missing}" && env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${rl_tmp}" \
+      EVENT_NAME=merge_group MERGE_GROUP_BASE_SHA="${missing_base}" MERGE_GROUP_HEAD_SHA="${missing_head}" \
+      ZAN_RELEASE_PUBLISH_LOCK="v0.6.5@${missing_base}" RUN_PREBUILT_PION_TEST=0 \
+      bash -e "${redlines_step}") >"${WORK}/mw-rl-missing.out" 2>"${WORK}/mw-rl-missing.err"; then
+    fail "merge-window (pr-redlines base-missing-script): expected FAIL, but succeeded"
+  fi
+  if ! grep -qF "failed to extract .github/scripts/verify-reuse-run-sha.sh" "${WORK}/mw-rl-missing.err"; then
+    cat "${WORK}/mw-rl-missing.err" >&2
+    fail "merge-window (pr-redlines base-missing-script): stderr missing expected message"
+  fi
+  if [[ -n "$(ls -A "${rl_tmp}")" ]]; then
+    fail "merge-window (pr-redlines base-missing-script): leaked temp files in TMPDIR"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+if [[ "${MERGE_WINDOW_ONLY}" -eq 1 ]]; then
+  run_merge_window_tests
+  echo "test-verify-reuse-run-sha: PASS (${PASS_COUNT} merge-window checks)"
+  exit 0
+fi
 
 REPO="${WORK}/repo"
 mkdir -p "${REPO}"
@@ -50,12 +390,6 @@ git -C "${REPO}" commit -q -m "diverged branch commit 2"
 D2="$(git -C "${REPO}" rev-parse HEAD)"
 
 git -C "${REPO}" checkout -q main
-
-PASS_COUNT=0
-fail() {
-  echo "test-verify-reuse-run-sha: FAIL: $*" >&2
-  exit 1
-}
 
 run_expect_pass() {
   local name="$1"
@@ -479,6 +813,8 @@ for label, payload in negative_cases:
         sys.exit(f"REQ_JOB loop negative case '{label}' missing job name in stderr: {res.stderr!r}")
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
+
+run_merge_window_tests
 
 python3 -B "${HERE}/test_browser_desktops.py"
 python3 -B "${HERE}/test_mq_reach_snapshots.py"
