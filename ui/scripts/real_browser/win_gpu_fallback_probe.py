@@ -80,7 +80,13 @@ def evaluate_fallback_geometry(
         "content_rect": content_rect,
     }
 
-    if not failures and window_rect is not None and content_rect is not None:
+    if (
+        tab_items
+        and window_rect is not None
+        and _positive_rect(window_rect)
+        and content_rect is not None
+        and _positive_rect(content_rect)
+    ):
         win_left = int(window_rect["left"])
         content_left = int(content_rect["left"])
         content_top = int(content_rect["top"])
@@ -165,20 +171,28 @@ def _find_browser_window_and_content(pid: int) -> list[tuple[int, dict[str, int]
     return results
 
 
-def _inspect_uia(hwnd: int) -> tuple[dict[str, list[dict[str, object]]], dict[str, int] | None]:
-    from pywinauto import controls, uia_element_info
-
-    root = controls.uiawrapper.UIAWrapper(uia_element_info.UIAElementInfo(hwnd))
+def _collect_uia_elements(
+    descendants: object,
+    *,
+    content_top: int | None = None,
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, int] | None, list[dict[str, object]]]:
     address_bars: list[dict[str, object]] = []
     tab_items: list[dict[str, object]] = []
     new_tab_buttons: list[dict[str, object]] = []
+    topbar_candidates: list[dict[str, object]] = []
     doc_rect: dict[str, int] | None = None
-    for el in root.descendants():
+    top_cutoff = (content_top + 40) if content_top is not None else 200
+    for el in descendants:
         try:
             if not el.is_visible():
                 continue
-            ctrl_type = el.element_info.control_type or ""
-            name = (el.window_text() or "").strip()
+            ctrl_type = getattr(el.element_info, "control_type", None) or ""
+            # Read UIA Name from element_info.name (pywinauto Edit.window_text() returns the
+            # edit value/URL instead of the accessible label; never fall back to window_text()
+            # for Edit controls).
+            name = (getattr(el.element_info, "name", None) or "").strip()
+            if not name and ctrl_type != "Edit":
+                name = (el.window_text() or "").strip()
             rect = el.rectangle()
             width = max(0, rect.right - rect.left)
             height = max(0, rect.bottom - rect.top)
@@ -193,6 +207,14 @@ def _inspect_uia(hwnd: int) -> tuple[dict[str, list[dict[str, object]]], dict[st
                 "width": width,
                 "height": height,
             }
+            if rect.top < top_cutoff and len(topbar_candidates) < 30:
+                topbar_candidates.append(
+                    {
+                        "ctrl_type": ctrl_type,
+                        "name": name,
+                        "rect": [rect.left, rect.top, rect.right, rect.bottom],
+                    }
+                )
             if ctrl_type == "Edit" and ("address" in name.lower() or "search" in name.lower()):
                 address_bars.append(entry)
             elif ctrl_type == "TabItem":
@@ -215,7 +237,90 @@ def _inspect_uia(hwnd: int) -> tuple[dict[str, list[dict[str, object]]], dict[st
             "new_tab_buttons": new_tab_buttons,
         },
         doc_rect,
+        topbar_candidates,
     )
+
+
+def _inspect_uia(
+    hwnd: int,
+    *,
+    content_top: int | None = None,
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, int] | None, list[dict[str, object]]]:
+    from pywinauto import controls, uia_element_info
+
+    root = controls.uiawrapper.UIAWrapper(uia_element_info.UIAElementInfo(hwnd))
+    return _collect_uia_elements(root.descendants(), content_top=content_top)
+
+
+def _check_no_crash_dumps(profile_dir: Path) -> None:
+    dumps = sorted(
+        str(p.relative_to(profile_dir))
+        for p in profile_dir.rglob("*.dmp")
+        if p.is_file()
+    )
+    if dumps:
+        raise AssertionError(
+            f"Unexpected crash dump(s) found during GPU fallback probe: {dumps}"
+        )
+
+
+def _verify_ctrl_l_navigation(hwnd: int, *, timeout_s: float = 10.0) -> dict[str, object]:
+    import http.server
+    import threading
+    import win32gui
+    from pywinauto import keyboard
+
+    hits: list[str] = []
+
+    class _NavHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/fallback-nav-ok"):
+                hits.append(self.path)
+                body = b"<!doctype html><html><head><title>FALLBACK_NAV_OK</title></head><body>OK</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NavHandler)
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/fallback-nav-ok"
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, 9)
+        win32gui.SetForegroundWindow(hwnd)
+        time.sleep(0.2)
+        keyboard.send_keys("^l")
+        time.sleep(0.3)
+        keyboard.send_keys(f"{url}{{ENTER}}", pause=0.01)
+
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and not hits:
+            time.sleep(0.1)
+        if not hits:
+            raise AssertionError(
+                f"Timed out after {timeout_s:.1f}s waiting for Ctrl+L navigation to {url}; "
+                f"hwnd_title={win32gui.GetWindowText(hwnd)!r}"
+            )
+        time.sleep(0.3)
+        return {
+            "ok": True,
+            "url": url,
+            "hits": len(hits),
+            "final_title": win32gui.GetWindowText(hwnd),
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def run_probe(browser: Path, *, mode: str = "disable-gpu", timeout_s: float = 30.0) -> dict[str, object]:
@@ -243,7 +348,10 @@ def run_probe(browser: Path, *, mode: str = "disable-gpu", timeout_s: float = 30
                 if proc.poll() is not None:
                     raise RuntimeError(f"Browser exited early with code {proc.returncode}")
                 for hwnd, win_rect, hwnd_content_rect, dpi_scale in _find_browser_window_and_content(proc.pid):
-                    uia, uia_doc_rect = _inspect_uia(hwnd)
+                    hint_content_top = hwnd_content_rect["top"] if hwnd_content_rect else None
+                    uia, uia_doc_rect, topbar_candidates = _inspect_uia(
+                        hwnd, content_top=hint_content_top
+                    )
                     content_rect = hwnd_content_rect or uia_doc_rect
                     ok, failures, metrics = evaluate_fallback_geometry(
                         win_rect, content_rect, uia, dpi_scale=dpi_scale
@@ -257,9 +365,11 @@ def run_probe(browser: Path, *, mode: str = "disable-gpu", timeout_s: float = 30
                         "failures": failures,
                         "metrics": metrics,
                         "uia": uia,
+                        "topbar_uia_candidates": topbar_candidates,
                     }
                     last_report = report
                     if ok:
+                        report["navigation"] = _verify_ctrl_l_navigation(hwnd, timeout_s=10.0)
                         return report
                 time.sleep(0.25)
             raise AssertionError(
@@ -273,6 +383,7 @@ def run_probe(browser: Path, *, mode: str = "disable-gpu", timeout_s: float = 30
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+            _check_no_crash_dumps(Path(profile_dir))
 
 
 def main(argv: list[str]) -> int:

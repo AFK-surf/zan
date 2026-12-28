@@ -1744,10 +1744,21 @@ def main():
         elif args.suite == "extended_smoke":
             import extended_smoke
             extended_smoke.run(browser, override, launch, until, seed_compact_spaces)
-            if sys.platform == "win32" and meets_min_engine_version(version, (0, 6, 2)):
+            if sys.platform == "win32":
                 import win_gpu_fallback_probe
-                # Expiry: remove version gate once engine-manifest.json pins >= 0.6.2 (Refs #1539).
-                win_gpu_fallback_probe.run_probe(browser, mode="disable-gpu", timeout_s=30.0)
+                probe_report = win_gpu_fallback_probe.run_probe(browser, mode="disable-gpu", timeout_s=30.0)
+                print(
+                    "PASS win_gpu_fallback_probe",
+                    json.dumps(
+                        {
+                            "mode": probe_report.get("mode"),
+                            "metrics": probe_report.get("metrics"),
+                            "navigation": probe_report.get("navigation"),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
         elif args.suite == "layout":
             start = time.monotonic()
             layout_cases(browser, override)
