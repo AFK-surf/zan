@@ -392,21 +392,14 @@ let LIST_FADE_FRAME_MS : Double = 16.0
 ///| half open (Invar's list row on its way, `uncut`), as the rows under it move down, all as one, over this long: ms.
 let TAB_OPEN_MS : Double = 180.0
 
-///| Strong ease-out (`shell_ease_out`, cubic-bezier(0.23, 1, 0.32, 1)) for tab open: crisp initial response.
-let tab_open_ease : (Double) -> Double = shell_ease_out()
+///| CSS ease-out for tab open: progressive expansion across 6+ visible frames at 60Hz (12+ at 120Hz) without the
+///| front-loaded jump of `shell_ease_out()` (kept on `__newfolder__` so its focused TextField crosses 50% height by 32ms for IME).
+let tab_open_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
 
-///| A tab closing (by its X, Cmd+W, the host): its row fades out as its room closes and the rows under it move up, all
-///| as one, over this long: ms. Shorter than TAB_OPEN_MS, as every way out in the shell is shorter than its way in
-///| (MO_POP_OUT_MS, MO_DIALOG_OUT_MS, MO_MENU_OUT_MS): four fifths of the way by 74ms and there in 8 frames at 60Hz
-///| (14 over the 220ms this was), for the next row to be under a pointer left on the X.
-let TAB_CLOSE_MS : Double = 120.0
+///| A tab closing (by its X, Cmd+W, middle-click, the host): 170ms CSS ease-out yields 3 visible fade frames at 60Hz
+///| (5-6 at 120Hz) under Invar's 0.5 uncut cutoff while settling within 11 frames for consecutive X clicks.
+let TAB_CLOSE_MS : Double = 170.0
 
-///| The close curve, CSS `ease-out` (as this way had at 100ms, Zen's as measured, and at 280ms): frame 1 moves fastest
-///| (`first > second - first`, zero ease-in), and the rows come to rest slowing steadily whatever frame their rest
-///| falls on (`sizes_steady`: over TAB_CLOSE_MS a row's pitch is under 3pt a frame by its last frames at 60Hz and
-///| 120Hz; the 0.78 the 220ms had is still at 3.3pt a frame there, then still: stopped dead). Invar fades a row drawn
-///| whole by 2 x its room shown - 1, gone at half its room: the closed row is seen going for 2 frames at 60Hz
-///| (`[0.56, 0.17]`), 4 at 120Hz.
 let tab_close_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
 
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
@@ -467,6 +460,68 @@ pub fn shell_close_tab_by_pointer(id : String) -> Unit {
         None => ()
       }
   }
+}
+
+///| True when window point `(wx, wy)` resolves to a press/drag target inside `root` (respecting overlays/z-order).
+fn shell_middle_hit_in(root : view::View, wx : Double, wy : Double) -> Bool {
+  match root.finger_target_id(wx, wy) {
+    Some(tid) => {
+      let mut cur = root.tree.view_of(tid)
+      while cur is Some(v) {
+        if v.same(root) {
+          return true
+        }
+        cur = v.parent()
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn shell_middle_focus_mask() -> Int {
+  (if ui::this_window_focused() { 1 } else { 0 }) | (if ui::app_focused() { 2 } else { 0 })
+}
+
+fn shell_middle_still_live(was_focus : Int) -> Bool {
+  let fm = shell_middle_focus_mask()
+  ui::this_window_visible() && ui::app_visible() && (was_focus & fm) == was_focus
+}
+
+fn shell_bind_middle_close(
+  target : view::View,
+  dr : TabDrag,
+  item_untracked : () -> ShellTabItem,
+  can_close : () -> Bool,
+  on_close : () -> Unit,
+) -> Unit {
+  let _ = target.on_middle(fn(event) {
+    match event.went {
+      .ButtonDown => {
+        if can_close() && dr.id.get() == "" && ui::this_window_visible() && ui::app_visible() {
+          dr.mid_id.v = item_untracked().id
+          dr.mid_focus.v = shell_middle_focus_mask()
+        } else {
+          dr.mid_id.v = ""
+          dr.mid_focus.v = 0
+        }
+      }
+      .ButtonMoved => {
+        if dr.mid_id.v != "" {
+          dr.mid_focus.v = dr.mid_focus.v | shell_middle_focus_mask()
+        }
+      }
+      .ButtonUp => {
+        let want = dr.mid_id.v
+        let was_focus = dr.mid_focus.v
+        dr.mid_id.v = ""
+        dr.mid_focus.v = 0
+        if shell_middle_still_live(was_focus) && can_close() && want != "" && dr.id.get() == "" && shell_middle_hit_in(target, event.wx, event.wy) && item_untracked().id == want {
+          on_close()
+        }
+      }
+    }
+  })
 }
 
 ///| The middle mouse button went down: over a tab row (the one the pointer is in), that tab closes as its X closes it
@@ -532,6 +587,9 @@ struct TabDrag {
   before : signals::Signal[String]
   ///| a drag called off by Escape: its let go does nothing
   cancelled : signals::Ref[Bool]
+  ///| shared sidebar middle-press state (normal + split rows) canceled on focus-loss or hide transitions
+  mid_id : signals::Ref[String]
+  mid_focus : signals::Ref[Int]
   ///| when the last drag ended (the tree's clock): a close button shown under the pointer as it ends is there at once,
   ///| not drawn in as one the pointer came onto
   ended_at : signals::Ref[Double]
@@ -1171,6 +1229,8 @@ fn TabDrag::new(
     target: signals::signal(""),
     before: signals::signal(""),
     cancelled: view::ref_new(false),
+    mid_id: view::ref_new(""),
+    mid_focus: view::ref_new(0),
     ended_at: view::ref_new(-1.0e9),
     rows: Map::new(),
     washes: Map::new(),
@@ -3751,6 +3811,7 @@ fn build_tab_row_by(
       emit(ShellIntent::CloseTab(t.id))
     }
     tab_close_rows.v.push((fn() { item_untracked().id }, slot, close))
+    shell_bind_middle_close(slot, dr, item_untracked, fn() { !renaming_c.get() }, close)
     let _ = slot.owns(fn() {
       close_arm.disarm()
       let cur = bound_id.v
@@ -4769,6 +4830,7 @@ fn build_split_tab_half(
     })
     let close_half = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
     tab_close_rows.v.push((fn() { item_untracked().id }, half, close_half))
+    shell_bind_middle_close(half, dr, item_untracked, fn() { true }, close_half)
     let _ = half.owns(fn() {
       close_arm.disarm()
       let cur_id = bound_id.v
@@ -6405,6 +6467,19 @@ fn build_sidebar_contents(
       sidebar_tips.dismiss()
     }
   }, at_start=false)
+  outer.reacts(
+    fn() { (shell_middle_focus_mask(), ui::this_window_visible() && ui::app_visible()) },
+    fn(st : (Int, Bool)) -> Unit {
+      let (fm, vis) = st
+      if !vis || (dr.mid_focus.v & fm) != dr.mid_focus.v {
+        dr.mid_id.v = ""
+        dr.mid_focus.v = 0
+      } else if dr.mid_id.v != "" {
+        dr.mid_focus.v = dr.mid_focus.v | fm
+      }
+    },
+    at_start=false,
+  )
   outer.reacts(fn() { model.active_space_id() }, fn(_id : String) -> Unit {
     sidebar_tips.dismiss()
   }, at_start=false)
@@ -7959,16 +8034,64 @@ fn build_sidebar_contents(
       let row_model = ShellModel::{ ..model, favicon_scope: fn() { ns } }
       let make_sidebar_row = make_sidebar_row_for(row_model)
       let _ = list_scope.box(fn(vp : view::View) -> Unit {
+        let prev_keys : signals::Ref[Array[String]] = view::ref_new([])
+        let top_prepended : signals::Ref[Bool] = view::ref_new(false)
         let _ = vp
         .scrolls_reused(
           list_scroll,
-          fn() { rows.get().keys },
+          fn() {
+            let ks = rows.get().keys
+            let prev = prev_keys.v
+            let mut changed = ks.length() != prev.length()
+            if !changed {
+              for i in 0..<ks.length() {
+                if ks[i] != prev[i] {
+                  changed = true
+                  break
+                }
+              }
+            }
+            if changed {
+              let mut prepended = false
+              if prev.length() > 0 && ks.length() > 1 && ks[0] != prev[0] {
+                let old_first = prev[0]
+                let mut old_at = -1
+                for j in 1..<ks.length() {
+                  if ks[j] == old_first {
+                    old_at = j
+                    break
+                  }
+                }
+                if old_at > 0 {
+                  prepended = true
+                  for j in 0..<old_at {
+                    if prev.contains(ks[j]) {
+                      prepended = false
+                      break
+                    }
+                  }
+                }
+              }
+              top_prepended.v = prepended
+              prev_keys.v = ks.copy()
+            }
+            ks
+          },
           make_sidebar_row,
         // (a tab opening or closing, told as a transition (SidebarStore::apply_snapshot): its row's way the list's,
         // as Zen's, drawn whole over the room it opens or closes)
         // (so too the New Folder row, opened and called off)
         uncut=fn(k) { let s = sidebar_row_shape(k); s == 0 || s == 6 || s == 8 },
-        comes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 || s == 8 { Some((TAB_OPEN_MS, tab_open_ease)) } else { None } },
+        comes_way=fn(k) {
+          let s = sidebar_row_shape(k)
+          if s == 0 || s == 6 {
+            Some((TAB_OPEN_MS, tab_open_ease))
+          } else if s == 8 {
+            Some((TAB_OPEN_MS, shell_ease_out()))
+          } else {
+            None
+          }
+        },
         goes_way=fn(k) {
           let s = sidebar_row_shape(k)
           if rows.get().previous.contains(k) {
@@ -7986,9 +8109,9 @@ fn build_sidebar_contents(
         slop=ui::touch_slop(),
         bar=sb_bar,
         place=list_place,
-        // (a list at its top stays there as the New Folder row comes: with no folder yet it is the list's first, which
-        // else is there at once, over what the list holds in its place)
-        follows_top=fn() { rows.get().keys.contains("__newfolder__") },
+        // Keep the list anchored at top only when prepending a new row at index 0 at scroll top (e.g. Pinned[0] with
+        // no folders) or creating a folder, so closing index 0 still animates and scrolled-down `pre_close_snap` stays intact.
+        follows_top=fn() { rows.get().keys.contains("__newfolder__") || (top_prepended.v && list_scroll.at(vp.tree) <= 0.5) },
         keep_alive=fn() {
           let keys : Array[String] = []
           for k in keep_sidebar_rows() { keys.push(stable_key(k)) }
