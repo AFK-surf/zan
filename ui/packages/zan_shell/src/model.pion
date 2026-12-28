@@ -2436,6 +2436,7 @@ pub struct SidebarStore {
   pub update_restarting_started_ms : signals::Ref[Double]
   pub update_restarting_epoch : signals::Signal[Int]
   pub update_action_notice : signals::Signal[String]
+  pub sync_action_notice : signals::Signal[String]
   pub sync_supported : signals::Signal[Bool]
   pub sync_status : signals::Signal[SyncStatusState]
   pub other_devices : signals::Signal[Array[OtherDeviceItem]]
@@ -2858,6 +2859,7 @@ pub fn SidebarStore::new(
     update_restarting_started_ms: signals::ref_new(-1.0),
     update_restarting_epoch: signals::signal(0),
     update_action_notice: signals::signal(""),
+    sync_action_notice: signals::signal(""),
     sync_supported: signals::signal(false),
     sync_status: signals::signal(SyncStatusState::empty()),
     other_devices: signals::signal([]),
@@ -3163,12 +3165,29 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
   }
 }
 
-fn format_invoke_error(method : String, raw_payload : String, window_command~ : String = "") -> String {
-  let code = match json::parse(raw_payload) {
+fn invoke_error_code(raw_payload : String) -> String {
+  match json::parse(raw_payload) {
     Ok(json::JsonValue::JStr(s)) => s
     _ => raw_payload
   }
-  if code == "command_disabled" {
+}
+
+fn sync_notice_applicable(store : SidebarStore, is_sync_now : Bool) -> Bool {
+  let st = store.sync_status.untracked()
+  store.sync_supported.untracked() && st.feature_enabled && !store.is_off_the_record.untracked() && st.configured && (!is_sync_now || st.enabled)
+}
+
+fn format_invoke_error(method : String, raw_payload : String, window_command~ : String = "") -> String {
+  let code = invoke_error_code(raw_payload)
+  if method == "syncNow" || method == "syncSignIn" {
+    if code == "sync_offline" {
+      "Offline. Sync will resume automatically."
+    } else if method == "syncNow" {
+      "Couldn't sync right now."
+    } else {
+      "Couldn't start sign-in."
+    }
+  } else if code == "command_disabled" {
     if window_command == "newIncognitoWindow" { "Private windows are turned off on this computer" }
     else if window_command == "newWindow" { "New windows are turned off on this computer" }
     else { "That's turned off on this computer" }
@@ -3509,6 +3528,19 @@ pub fn SidebarStore::handle_invoke_reply(
     new_folder_answered(self, ok)
   }
   if origin_overlay_seq != self.last_overlay_seq.v {
+    return
+  }
+  if method == "syncNow" || method == "syncSignIn" {
+    if ok {
+      if self.sync_action_notice.untracked() != "" {
+        self.sync_action_notice.set("")
+      }
+    } else {
+      let code = invoke_error_code(payload_json)
+      if code != "sync_busy" && code != "sync_cancelled" && code != "sync_feature_disabled" && sync_notice_applicable(self, method == "syncNow") {
+        self.sync_action_notice.set(format_invoke_error(method, payload_json, window_command~))
+      }
+    }
     return
   }
   let create_folder_from_settings = if method == "createFolder" && self.settings_create_folder_pending.v > 0 {
@@ -4840,12 +4872,20 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.downloads.set(snap.downloads)
   }
   let prev_sync_email = self.sync_status.untracked().account_email
-  let prev_sync_profile = self.snapshot.untracked().active_profile_id
+  let prev_sync_enabled = self.sync_status.untracked().enabled
   if self.sync_supported.untracked() != snap.sync_supported {
     self.sync_supported.set(snap.sync_supported)
   }
   if self.sync_status.untracked() != snap.sync_status {
     self.sync_status.set(snap.sync_status)
+  }
+  let clear_sync_notice = snap.sync_status.state == "synced" ||
+    snap.sync_status.state == "syncing" ||
+    !sync_notice_applicable(self, false) ||
+    (prev_sync_enabled && !snap.sync_status.enabled) ||
+    snap.active_profile_id != prev_profile_id
+  if clear_sync_notice && self.sync_action_notice.untracked() != "" {
+    self.sync_action_notice.set("")
   }
   if self.other_devices.untracked() != snap.other_devices {
     let next_idx = sync_build_device_tab_index(snap.other_devices)
@@ -4859,7 +4899,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if !sync_snap_other_devices_visible(snap) && self.library_section.untracked() == "devices" {
     self.library_section.set("downloads")
   }
-  if !sync_can_delete_cloud(snap.sync_status) || snap.sync_status.account_email != prev_sync_email || snap.active_profile_id != prev_sync_profile {
+  if !sync_can_delete_cloud(snap.sync_status) || snap.sync_status.account_email != prev_sync_email || snap.active_profile_id != prev_profile_id {
     sync_invalidate_delete_confirm(self)
   }
   let is_rail = snap.sidebar_presentation == "rail"

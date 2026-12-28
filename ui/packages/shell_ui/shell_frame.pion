@@ -6281,7 +6281,7 @@ fn build_sidebar_contents(
   address~ : Option[(view::View) -> Unit] = None,
   tabs_scroll~ : Option[view::Scroll] = None,
   edge~ : Double = SP_0,
-  footer_slot~ : Option[(view::View) -> Unit] = None,
+  footer_slot~ : Option[(view::View, SidebarTips) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
   trailing_seam~ : () -> Double = fn() { SP_0 },
@@ -8011,7 +8011,7 @@ fn build_sidebar_contents(
   })
 
   match footer_slot {
-    Some(cb) => cb(sb)
+    Some(cb) => cb(sb, sidebar_tips)
     None => ()
   }
   // (what the host lays over all of that: over it, under the foot's bar and the Spaces' tips)
@@ -8684,7 +8684,7 @@ pub fn build_embedded_sidebar(
   show_nav~ : Option[() -> Bool] = None,
   lights_caption~ : Option[() -> Double] = None,
   on_drag_rect~ : Option[(Double, Double, Double, Double) -> Unit] = None,
-  footer_slot~ : Option[(view::View) -> Unit] = None,
+  footer_slot~ : Option[(view::View, SidebarTips) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_leading_slot~ : Option[(view::View) -> Unit] = None,

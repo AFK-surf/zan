@@ -123,13 +123,19 @@ fn zan_media_space_name(store : SidebarStore, t : TabItem) -> String {
   ""
 }
 
-///| One of the bar's buttons (32x36, or at least 32 wide with 4pt sides when `wide`, 4pt in from the card's 12pt corner; the shell's least corner, 12, is its own).
+///| One of the bar's buttons (32x36, or at least 32 wide with `pad_x` sides when `wide`; optional `height`/`radius`/
+///| `washed`/`disabled` for sibling footer strips sharing the same flat press + focus-ring primitive).
 fn zan_media_btn(
   bar : view::View,
   label : () -> String,
   on_press : () -> Unit,
   face : (view::View) -> Unit,
   wide~ : Bool = false,
+  height~ : Double = 36.0,
+  radius~ : Double = 12.0,
+  pad_x~ : Double = 4.0,
+  washed~ : Bool = false,
+  disabled~ : () -> Bool = fn() { false },
 ) -> Unit {
   let _ = headless::button(
     bar,
@@ -137,30 +143,66 @@ fn zan_media_btn(
     fn(_e) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let _ = if wide {
-        b.min_width(view::Live::Is(Some(32.0))).padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+        b.min_width(view::Live::Is(Some(32.0))).padding(view::Live::Is((pad_x, 0.0, pad_x, 0.0)))
       } else {
         b.width(view::Live::Is(Some(32.0)))
       }
+      let hover_t = if washed {
+        shell_ui::shell_fade(b, fn() { !disabled() && (btn.hovered() || btn.pressed()) })
+      } else {
+        fn() { 0.0 }
+      }
       let _ = b
-      .height(view::Live::Is(Some(36.0)))
-      .radius(view::Live::Is(12.0))
+      .height(view::Live::Is(Some(height)))
+      .radius(view::Live::Is(radius))
       .rigid()
       .center()
+      .alpha(view::Live::By(fn() { if disabled() { 0.55 } else { 1.0 } }))
       .ground(view::Live::By(fn() {
-        if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark_in(b)) } else { 0L }
+        let dark = lg::is_dark_in(b)
+        if washed {
+          shell_ui::shell_mix_rgba(shell_ui::shell_wash(dark), shell_ui::shell_wash_strong(dark), hover_t())
+        } else if btn.hovered() || btn.pressed() {
+          shell_ui::shell_wash_hover(dark)
+        } else {
+          0L
+        }
       }))
-      shell_ui::shell_press(b, fn() { btn.pressed() })
-      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0)
+      shell_ui::shell_press(b, fn() { !disabled() && btn.pressed() })
+      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius)
       face(b)
     },
+    disabled=disabled,
   )
 }
 
-///| How the bar fades over the column's way (its room opening and closing, Invar's ~230ms ease-out): in a little
+///| How footer strips fade over the column's way (its room opening and closing, Invar's ~230ms ease-out): in a little
 ///| slower than its room, so it is whole once its room is; out quicker, so it is gone before its room is.
 let zan_media_in : motion::Spec = motion::tween(260.0, ease=.Out)
 
 let zan_media_out : motion::Spec = motion::tween(150.0, ease=.Leave)
+
+///| Shared reveal holder for sidebar footer strips (`media_bar`, `sync_strip`): opacity + scale 0.96 -> 1.0 from
+///| bottom center (`Pivot::At(0.5, 1.0)`), immediate on first frame (`untracked`) and under `ui::reduced_motion()`.
+fn zan_footer_reveal(sb : view::View, on : () -> Bool, body : (view::View) -> Unit) -> view::View {
+  let shown : signals::Signal[Bool] = signals::signal(signals::untracked(on))
+  let fade = motion::NodeWay::new(if shown.untracked() { 1.0 } else { 0.0 })
+  let holder = sb.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .rigid()
+    .alpha(view::Live::By(fn() { fade.shown(h) }))
+    .scale(view::Live::By(fn() { 0.96 + 0.04 * fade.shown(h) }), about=view::Pivot::At(0.5, 1.0))
+  })
+  sb.reacts(on, fn(vis : Bool) -> Unit {
+    if shown.untracked() != vis {
+      let to = if vis { 1.0 } else { 0.0 }
+      if ui::reduced_motion() { fade.put(to) } else { fade.go(holder, to, if vis { zan_media_in } else { zan_media_out }) }
+      view::transition(fn() { shown.set(vis) }, within=holder)
+    }
+  })
+  holder.show(fn() { shown.get() }, body)
+  holder
+}
 
 fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
   // `held`: the tab on the bar, so it stays put. `bar_muted`: the tab muted from the bar, kept there muted until it is
@@ -242,26 +284,8 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
     if bar_muted.untracked() != -1 { bar_muted.set(-1) }
     if lapsed.untracked() != -1 { lapsed.set(-1) }
   })
-  // In and out on its way: the column's, opening its room as it comes and closing it as it goes (at once where motion
-  // is reduced), told as a transition within its own holder, so nothing else the same snapshot changes moves with it.
-  // Over that the card fades, a touch smaller as it is fainter, grown from its foot: a look of its holder's (the card
-  // itself drawn as it was while its room closes).
-  let shown : signals::Signal[Bool] = signals::signal(signals::untracked(fn() { pick.get() is Some(_) }))
-  let fade = motion::NodeWay::new(if shown.untracked() { 1.0 } else { 0.0 })
-  let holder = sb.box(fn(h : view::View) -> Unit {
-    let _ = h
-    .rigid()
-    .alpha(view::Live::By(fn() { fade.shown(h) }))
-    .scale(view::Live::By(fn() { 0.96 + 0.04 * fade.shown(h) }), about=view::Pivot::At(0.5, 1.0))
-  })
-  sb.reacts(fn() { pick.get() is Some(_) }, fn(on : Bool) -> Unit {
-    if shown.untracked() != on {
-      let to = if on { 1.0 } else { 0.0 }
-      if ui::reduced_motion() { fade.put(to) } else { fade.go(holder, to, if on { zan_media_in } else { zan_media_out }) }
-      view::transition(fn() { shown.set(on) }, within=holder)
-    }
-  })
-  holder.show(fn() { shown.get() }, fn(bar : view::View) -> Unit {
+  // In and out on its way via the shared footer reveal holder.
+  let _ = zan_footer_reveal(sb, fn() { pick.get() is Some(_) }, fn(bar : view::View) -> Unit {
     let last : signals::Ref[MediaPick] = ui::ref_new(match signals::untracked(fn() { pick.get() }) {
       Some(p) => p
       None => MediaPick::{ tab: TabItem::empty(-1), index: 0, count: 0 }
