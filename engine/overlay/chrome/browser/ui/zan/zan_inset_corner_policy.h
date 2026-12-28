@@ -347,7 +347,8 @@ inline constexpr int kZanCardSideShadowMaxOverlapDip = 1;
 inline CornerMaskTileSpec ComputeCardSideShadowPiece(const InsetRect& strip,
                                                      const InsetRect& card,
                                                      float radius,
-                                                     bool is_rtl) {
+                                                     bool is_rtl,
+                                                     int max_piece_width = 0) {
   CornerMaskTileSpec spec;
   if (strip.empty() || card.empty() || radius <= 0.0f) {
     return spec;
@@ -361,8 +362,15 @@ inline CornerMaskTileSpec ComputeCardSideShadowPiece(const InsetRect& strip,
   if (touches_right == touches_left) {
     return spec;
   }
-  const int piece_left = touches_left ? card.right() : strip.x;
-  const int piece_right = touches_right ? card.x : strip.right();
+  int piece_left = touches_left ? card.right() : strip.x;
+  int piece_right = touches_right ? card.x : strip.right();
+  if (max_piece_width > 0 && piece_right - piece_left > max_piece_width) {
+    if (touches_right) {
+      piece_left = piece_right - max_piece_width;
+    } else {
+      piece_right = piece_left + max_piece_width;
+    }
+  }
   if (piece_right <= piece_left) {
     return spec;
   }

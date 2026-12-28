@@ -144,6 +144,9 @@ class ZanShellView : public views::View,
   int resting_gap_dip() const { return resting_gap_dip_; }
   void SetShadowRoomDip(int shadow_room_dip);
   int shadow_room_dip() const { return shadow_room_dip_; }
+  void SetResizePassthroughDip(int passthrough_dip);
+  int resize_passthrough_dip() const { return resize_passthrough_dip_; }
+  void SyncTrailingPassthrough();
   void EnsureShadowRoomTargeterInstalled();
 
   // views::ViewTargeterDelegate:
@@ -285,6 +288,7 @@ class ZanShellView : public views::View,
   int laid_out_expanded_surface_width_dip_ = 0;
   int resting_gap_dip_ = 0;
   int shadow_room_dip_ = 0;
+  int resize_passthrough_dip_ = 0;
   bool shadow_room_targeter_installed_ = false;
   base::RepeatingCallback<void(bool)> rail_transient_cb_;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
