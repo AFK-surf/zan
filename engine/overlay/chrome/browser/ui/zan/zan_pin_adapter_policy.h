@@ -335,6 +335,27 @@ std::string ResolveOrMintReplacementInBucket(
   return minted;
 }
 
+enum class RotatePinHolderAction {
+  kClearUnpinned,
+  kReplaceIntent,
+  kCloseAsleep,
+  kUnpinActive,
+};
+
+constexpr RotatePinHolderAction DecideRotatePinHolderAction(
+    bool tab_is_pinned,
+    bool has_user_pin_intent,
+    bool is_asleep) noexcept {
+  if (!tab_is_pinned) {
+    return RotatePinHolderAction::kClearUnpinned;
+  }
+  if (has_user_pin_intent) {
+    return RotatePinHolderAction::kReplaceIntent;
+  }
+  return is_asleep ? RotatePinHolderAction::kCloseAsleep
+                   : RotatePinHolderAction::kUnpinActive;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_PIN_ADAPTER_POLICY_H_

@@ -580,6 +580,231 @@ void TestResolveOrMintReplacementInBucket() {
   }
 }
 
+void TestUnpinBeforeTombstoneRotateAndQueuedSyncPins() {
+  struct SimTab {
+    uintptr_t sidebar_id = 1;
+    int tab_id = 0;
+    uint64_t bind_gen = 0;
+    uint64_t user_pin_intent_gen = 0;
+    std::string pin_id;
+    std::string folder_id;
+    std::string pinned_url;
+    bool is_pinned = true;
+    bool is_asleep = false;
+    bool closed = false;
+    bool unpin_and_save_called = false;
+  };
+  struct TestEntry {
+    TestEntry(std::string id, std::string u, std::string sp, std::string fld)
+        : new_id(std::move(id)),
+          url(std::move(u)),
+          persist_space(std::move(sp)),
+          folder_id(std::move(fld)) {}
+    std::string new_id;
+    std::string url;
+    std::string persist_space;
+    std::string folder_id;
+    uint64_t confirmed_ver = 0;
+  };
+
+  // Three holders bound to "old-pin":
+  // - tab 10: explicit intent, asleep, unpinned right before tombstone arrives
+  // - tab 11: non-explicit, asleep, unpinned right before tombstone arrives
+  // - tab 12: explicit intent, stays pinned and rotates to replacement R1
+  std::vector<SimTab> tabs = {
+      {1, 10, 100, 100, "old-pin", "F1", "https://pin.test/", true, true},
+      {1, 11, 101, 0, "old-pin", "F2", "https://pin.test/", true, true},
+      {1, 12, 102, 102, "old-pin", "F1", "https://pin.test/", true, false},
+  };
+  PinReconciler rec;
+  for (const SimTab& t : tabs) {
+    rec.RegisterHolder(
+        "P", "old-pin",
+        PinHolderState{t.sidebar_id, t.tab_id, t.bind_gen, t.pinned_url,
+                       {"sp1", t.folder_id}, 1});
+  }
+
+  // Step 1: User unpins tabs 10 & 11 (OnTabPinnedStateChanged clears
+  // pinned_url, leaving pin_id until async SyncPins runs).
+  tabs[0].is_pinned = false;
+  tabs[0].pinned_url.clear();
+  tabs[1].is_pinned = false;
+  tabs[1].pinned_url.clear();
+
+  // Step 2: Tombstone readback arrives before queued SyncPins.
+  auto acts = rec.OnReadbackCompleted("P", "old-pin", /*read_ok=*/true, 5,
+                                      /*disk_present=*/false, std::nullopt,
+                                      /*writable=*/true, /*next_gen=*/1,
+                                      /*readback_epoch=*/6,
+                                      /*disk_tombstoned=*/true);
+  CHECK(acts.size() == 1 &&
+        acts[0].kind == PinReconcileActionKind::kRotatePinId);
+  CHECK(acts[0].affected_holders.size() == 3);
+
+  // Step 3: HandleRotatePinId unified !IsTabPinned guard runs before
+  // explicit/non-explicit split.
+  std::vector<TestEntry> bucket;
+  int next_r = 0;
+  auto mint = [&]() { return "R" + std::to_string(++next_r); };
+  for (const PinHolderState& h : acts[0].affected_holders) {
+    SimTab* t = nullptr;
+    for (SimTab& cand : tabs) {
+      if (cand.tab_id == h.tab_id) {
+        t = &cand;
+        break;
+      }
+    }
+    CHECK(t != nullptr && t->bind_gen == h.bind_gen &&
+          t->pin_id == "old-pin");
+    const zan::RotatePinHolderAction rot_act = zan::DecideRotatePinHolderAction(
+        t->is_pinned, t->user_pin_intent_gen != 0, t->is_asleep);
+    if (rot_act == zan::RotatePinHolderAction::kClearUnpinned) {
+      // ClearPinBinding(..., /*clear_folder=*/false): keeps folder_id,
+      // does not close asleep tab, does not mint/bind replacement R.
+      t->pin_id.clear();
+      t->bind_gen += 1000;
+      continue;
+    }
+    if (rot_act == zan::RotatePinHolderAction::kReplaceIntent) {
+      const std::string rep = zan::ResolveOrMintReplacementInBucket(
+          bucket, t->pinned_url, "sp1", t->folder_id,
+          [](const std::string&) { return true; },
+          [](const std::string&) { return false; }, mint);
+      t->pin_id = rep;
+      t->bind_gen += 1000;
+    } else if (rot_act == zan::RotatePinHolderAction::kCloseAsleep) {
+      t->closed = true;
+    } else {
+      t->unpin_and_save_called = true;
+    }
+  }
+
+  // Step 4: Queued SyncPins runs: unpinned tabs 10 & 11 already have empty
+  // pin_id, so ForgetPin is never called on "old-pin" or "R1".
+  std::vector<std::string> forgotten_pins;
+  for (const SimTab& t : tabs) {
+    if (!t.is_pinned && !t.pin_id.empty()) {
+      forgotten_pins.push_back(t.pin_id);
+    }
+  }
+  CHECK(forgotten_pins.empty());
+  CHECK(!tabs[0].closed && !tabs[0].unpin_and_save_called);
+  CHECK(tabs[0].pin_id.empty() && tabs[0].folder_id == "F1");
+  CHECK(!tabs[1].closed && !tabs[1].unpin_and_save_called);
+  CHECK(tabs[1].pin_id.empty() && tabs[1].folder_id == "F2");
+  CHECK(tabs[2].is_pinned && tabs[2].pin_id == "R1" && !tabs[2].closed);
+  CHECK(bucket.size() == 1 && bucket[0].new_id == "R1");
+}
+
+void TestUndoCloseThenUnpinDuringInflightRemove() {
+  // Close -> undo-close (RevivePin registers holder) -> unpin (ReleaseTabPinHolder
+  // before ClearPinBinding) -> remove finishes: must NOT emit kUpsert, and must
+  // preserve another window's live holder if present.
+  PinReconciler rec;
+  const PinLocation loc{"sp1", "f1"};
+  rec.RecordFallbackSnapshot("P", "k", "https://pin.test/", loc);
+  CHECK(rec.BeginExternalOp("P", "k", PinInflightOp::kRemove, 1, 0,
+                            "https://pin.test/", /*mark_delete_intent=*/true,
+                            std::nullopt, "sp1"));
+  rec.RegisterHolder("P", "k", {1, 7, 2, "https://pin.test/", loc, 0});
+  CHECK(rec.StepSlot("P", "k", /*writable=*/true, 3, 10, 9).empty());
+  CHECK(rec.IsInflight("P", "k", PinInflightOp::kRemove));
+  CHECK(rec.RemoveHolder("P", "k", 1, 7, 2, /*mark_delete_intent=*/false,
+                         /*writable=*/true, 4, 10, 9)
+            .empty());
+  auto acts = rec.OnOpFinished("P", "k", PinInflightOp::kRemove, 1,
+                               PinOpOutcome::kRemoved, std::nullopt,
+                               /*writable=*/true, 5, 10, 9);
+  CHECK(acts.size() == 1 &&
+        acts[0].kind == PinReconcileActionKind::kRequestReadback);
+
+  // Two-window variant: releasing window 1's holder keeps window 2's holder alive.
+  PinReconciler rec2;
+  rec2.RecordFallbackSnapshot("P", "k2", "https://pin2.test/", loc);
+  CHECK(rec2.BeginExternalOp("P", "k2", PinInflightOp::kRemove, 1, 0,
+                             "https://pin2.test/", /*mark_delete_intent=*/true,
+                             std::nullopt, "sp1"));
+  rec2.RegisterHolder("P", "k2", {1, 7, 2, "https://pin2.test/", loc, 0});
+  rec2.RegisterHolder("P", "k2", {2, 9, 3, "https://pin2.test/", loc, 0});
+  CHECK(rec2.RemoveHolder("P", "k2", 1, 7, 2, /*mark_delete_intent=*/false,
+                          /*writable=*/true, 4, 10, 9)
+            .empty());
+  auto acts2 = rec2.OnOpFinished("P", "k2", PinInflightOp::kRemove, 1,
+                                 PinOpOutcome::kRemoved, std::nullopt,
+                                 /*writable=*/true, 5, 10, 9);
+  CHECK(acts2.size() == 1 && acts2[0].kind == PinReconcileActionKind::kUpsert);
+}
+
+void TestDeferredMigrationDeleteAndUndoPreservation() {
+  // Mirrors Seat 1 r2check.cc & stale.cc scenarios:
+  // 1) Concurrent migrations: ending S1 immediately retires moved pins in S1
+  //    without dispatching kRemove; ending S2 dispatches unmoved S3 only.
+  {
+    PinReconciler rec;
+    rec.RecordFallbackSnapshot("Q", "k4", "https://q.test/", {"S4", ""});
+    CHECK(!rec.ActivePinIdsForProfile("Q").empty());
+    // Moved pin cleared immediately even with zero live observers.
+    rec.ClearPin("Q", "k4", std::optional<uint64_t>(11));
+    CHECK(rec.ActivePinIdsForProfile("Q").empty());
+  }
+
+  // 2) Write-gate closed at migration end: deferred delete stays queued until
+  //    readback recovery re-opens write gate and replays BeginExternalOp.
+  {
+    PinReconciler rec;
+    rec.RecordFallbackSnapshot("R", "k5", "https://r.test/", {"S5", ""});
+    bool writable = false;
+    bool queued = true;
+    auto drain = [&]() {
+      if (!writable || !queued) return false;
+      if (rec.BeginExternalOp("R", "k5", PinInflightOp::kRemove, 12, 0,
+                              "https://r.test/", /*mark_delete_intent=*/true,
+                              std::nullopt, "S5")) {
+        queued = false;
+        return true;
+      }
+      return false;
+    };
+    CHECK(!drain());
+    CHECK(queued);
+    writable = true;
+    auto acts = rec.OnReadbackCompleted("R", "k5", true, 11, true,
+                                        PinLocation{"S5", ""}, true, 7, 12,
+                                        false, 11);
+    CHECK(acts.size() == 1 &&
+          acts[0].kind == PinReconcileActionKind::kFlushWaiters);
+    CHECK(drain());
+    CHECK(!queued);
+    CHECK(rec.IsInflight("R", "k5", PinInflightOp::kRemove));
+  }
+
+  // 3) stale.cc: readback flush while key is deferred must NOT clear undo;
+  //    subsequent drain binds OnDispatchRemove to actual rgen and preserves
+  //    save_undo=true.
+  {
+    PinReconciler rec;
+    PinRemoveUndoTracker undo;
+    rec.RecordFallbackSnapshot("P", "K", "https://k.test/", {"S2", ""});
+    undo.SetDeferred("P", "K", true);
+    const bool deferred_active = true;
+    auto acts = rec.OnReadbackCompleted("P", "K", true, 11, true,
+                                        PinLocation{"S2", ""}, false, 0, 12,
+                                        false, 11);
+    CHECK(acts.size() == 1 &&
+          acts[0].kind == PinReconcileActionKind::kFlushWaiters &&
+          acts[0].disk_present);
+    // HandleFlushWaiters skips undo.ClearDeferred while key is deferred.
+    if (!deferred_active) {
+      undo.ClearDeferred("P", "K");
+    }
+    CHECK(rec.BeginExternalOp("P", "K", PinInflightOp::kRemove, 12, 0,
+                              "https://k.test/", /*mark_delete_intent=*/true,
+                              std::nullopt, "S2"));
+    undo.OnDispatchRemove("P", "K", 12);
+    CHECK(undo.ConsumeOnRemoveAccepted("P", "K", 12));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -588,6 +813,9 @@ int main() {
   TestReconcilerAndUndoTrackerInterleavings();
   TestMatchesUndoReceiptStamp();
   TestResolveOrMintReplacementInBucket();
+  TestUnpinBeforeTombstoneRotateAndQueuedSyncPins();
+  TestUndoCloseThenUnpinDuringInflightRemove();
+  TestDeferredMigrationDeleteAndUndoPreservation();
   std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
   return 0;
 }
