@@ -165,9 +165,50 @@ const char* CollectionKeyField(const std::string& field) {
 // Returns an empty string on success, or an atomic rejection error code (such
 // as "folder_not_found" when patching an already-deleted folder, or
 // "favorites_full" when two windows race for the last favorite slot).
-std::string ApplyCollectionOps(base::DictValue& candidate,
-                               const base::DictValue& ops,
-                               base::DictValue& effective_patch) {
+bool ReadOptionalStringField(const base::DictValue& d,
+                             const char* key,
+                             std::string* out) {
+  if (!d.contains(key)) {
+    out->clear();
+    return true;
+  }
+  if (const std::string* s = d.FindString(key)) {
+    *out = *s;
+    return true;
+  }
+  return false;
+}
+
+std::map<std::string, std::string> BuildFolderSpaceMap(
+    const base::ListValue* folders) {
+  std::map<std::string, std::string> out;
+  if (!folders) return out;
+  for (const base::Value& fv : *folders) {
+    const base::DictValue* fd = fv.GetIfDict();
+    const std::string* fid = fd ? fd->FindString("id") : nullptr;
+    if (!fid || fid->empty()) continue;
+    std::string sid;
+    if (!ReadOptionalStringField(*fd, "spaceId", &sid)) continue;
+    out[*fid] = std::move(sid);
+  }
+  return out;
+}
+
+bool FolderBelongsToSpace(
+    const std::map<std::string, std::string>& folder_spaces,
+    const std::string& folder_id,
+    const std::string& space_id) {
+  if (folder_id.empty()) return true;
+  auto it = folder_spaces.find(folder_id);
+  if (it == folder_spaces.end()) return false;
+  return it->second.empty() || it->second == space_id;
+}
+
+std::string ApplyCollectionOps(
+    base::DictValue& candidate,
+    const base::DictValue& ops,
+    base::DictValue& effective_patch,
+    const std::set<std::string>* live_profile_spaces = nullptr) {
   for (const auto [field, op_val] : ops) {
     const base::DictValue* op = op_val.GetIfDict();
     if (!op) {
@@ -201,9 +242,21 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     }
 
     if (op->contains("insert")) {
+      bool ok_opts = op->size() == 1;
+      if (field == "pinnedTabs" && op->size() >= 1 && op->size() <= 3) {
+        ok_opts = true;
+        for (const auto [ok_k, ok_v] : *op) {
+          if (ok_k == "insert") continue;
+          if ((ok_k == "skipTombstoned" || ok_k == "requireLiveSpace") &&
+              ok_v.GetIfBool().has_value())
+            continue;
+          ok_opts = false;
+          break;
+        }
+      }
       if ((field != "boosts" && field != "atcRules" &&
            field != "pinnedTabs") ||
-          !op->FindList("insert") || op->size() != 1)
+          !op->FindList("insert") || !ok_opts)
         return "invalid_insert";
       continue;  // Resolve these against the final Spaces below, regardless of key order.
     }
@@ -222,13 +275,69 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
 
     base::DictValue upsert_by_key;
     std::vector<std::string> upsert_order;
+    std::optional<double> req_tomb_del;
+    std::optional<double> req_tomb_upd;
+    bool req_arch_live_space = false;
+    auto is_safe_int = [](double v, bool positive) {
+      const double max_safe = static_cast<double>(kSyncMaxSafeJsonInt);
+      return std::isfinite(v) && (positive ? v > 0.0 : v >= 0.0) &&
+             v <= max_safe && std::trunc(v) == v;
+    };
+    if (field == "archivedTabs") {
+      if (op->contains("ifTombstone")) {
+        const base::DictValue* td = op->FindDict("ifTombstone");
+        const auto d = td ? td->FindDouble("deleted_at_ms") : std::nullopt;
+        const auto u = td ? td->FindDouble("updated_at_ms") : std::nullopt;
+        if (!d || !u || !is_safe_int(*d, true) || !is_safe_int(*u, false))
+          return "invalid_if_tombstone";
+        req_tomb_del = *d;
+        req_tomb_upd = *u;
+      }
+      if (op->contains("requireLiveSpace")) {
+        const auto b = op->FindBool("requireLiveSpace");
+        if (!b.has_value()) return "invalid_require_live_space";
+        req_arch_live_space = *b;
+      }
+    }
+    auto tomb_matches = [&](const std::string& id) -> bool {
+      if (!req_tomb_del.has_value()) return true;
+      const auto* st = candidate.FindDict("syncTombstones");
+      const auto* tl = st ? st->FindList("archivedTabs") : nullptr;
+      if (!tl) return false;
+      int matches = 0;
+      bool exact = false;
+      for (const auto& tv : *tl) {
+        const auto* td = tv.GetIfDict();
+        const auto* tid = td ? td->FindString("id") : nullptr;
+        if (!tid || *tid != id) continue;
+        if (++matches > 1) return false;
+        const auto del = td->FindDouble("deleted_at_ms");
+        if (!del || !is_safe_int(*del, true)) return false;
+        double u_val = 0.0;
+        if (td->contains("updated_at_ms")) {
+          const auto upd = td->FindDouble("updated_at_ms");
+          if (!upd || !is_safe_int(*upd, false)) return false;
+          u_val = *upd;
+        }
+        exact = (*del == *req_tomb_del && u_val == *req_tomb_upd);
+      }
+      return matches == 1 && exact;
+    };
     if (const base::ListValue* upserts = op->FindList("upsert")) {
       for (const auto& item : *upserts) {
         const auto* dict = item.GetIfDict();
         const std::string* k = dict ? dict->FindString(key_field) : nullptr;
         if (k && !k->empty()) {
           const std::string nk = norm_key(*k);
-          if (!nk.empty()) {
+          if (req_arch_live_space && live_profile_spaces) {
+            std::string sp;
+            if (!ReadOptionalStringField(*dict, "spaceId", &sp)) {
+              return "invalid_archived_space";
+            }
+            if (!sp.empty() && !live_profile_spaces->contains(sp))
+              continue;
+          }
+          if (!nk.empty() && tomb_matches(nk)) {
             if (!upsert_by_key.contains(nk)) {
               upsert_order.push_back(nk);
             }
@@ -236,6 +345,10 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
           }
         }
       }
+    }
+    if ((req_tomb_del.has_value() || req_arch_live_space) &&
+        upsert_order.empty() && removed_keys.empty() && !op->contains("patch")) {
+      continue;
     }
 
     // Update-only partial field patches: merge specified fields into an
@@ -259,8 +372,37 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
       }
     }
 
+    bool req_pin_live_space = false;
+    if (field == "pinnedTabs" && op->contains("requireLiveSpace")) {
+      const auto b = op->FindBool("requireLiveSpace");
+      if (!b.has_value()) return "invalid_require_live_space";
+      req_pin_live_space = *b;
+    }
+    const std::map<std::string, std::string> pin_folder_spaces =
+        (field == "pinnedTabs" && req_pin_live_space)
+            ? BuildFolderSpaceMap(candidate.FindList("folders"))
+            : std::map<std::string, std::string>();
+    auto validate_pin_loc = [&](const base::DictValue& row,
+                                bool touches_loc) -> std::string {
+      if (field != "pinnedTabs" || !req_pin_live_space || !touches_loc)
+        return std::string();
+      std::string sp;
+      if (!ReadOptionalStringField(row, "spaceId", &sp))
+        return "invalid_pin_space";
+      if (!sp.empty() && live_profile_spaces &&
+          !live_profile_spaces->contains(sp))
+        return "invalid_pin_space";
+      std::string fid;
+      if (!ReadOptionalStringField(row, "folderId", &fid))
+        return "invalid_pin_folder";
+      if (!fid.empty() && !FolderBelongsToSpace(pin_folder_spaces, fid, sp))
+        return "invalid_pin_folder";
+      return std::string();
+    };
+
     base::ListValue merged;
     base::ListValue actually_removed;
+    base::ListValue actually_removed_items;
     std::set<std::string> emitted_keys;
     std::set<std::string> patched_keys;
     if (const base::ListValue* cur = candidate.FindList(field)) {
@@ -270,10 +412,17 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
         const std::string nk = (k && !k->empty()) ? norm_key(*k) : std::string();
         if (!nk.empty() && removed_keys.contains(nk)) {
           actually_removed.Append(*k);
+          if (field == "archivedTabs") actually_removed_items.Append(item.Clone());
           continue;
         }
         if (!nk.empty() && upsert_by_key.contains(nk)) {
           auto updated = upsert_by_key.FindDict(nk)->Clone();
+          if (std::string loc_err = validate_pin_loc(
+                  updated,
+                  updated.contains("spaceId") || updated.contains("folderId"));
+              !loc_err.empty()) {
+            return loc_err;
+          }
           // An edit of style or zaps leaves the latest saved CSS and protocol
           // `id` intact, even when another window changed them after this
           // window's last read.
@@ -306,6 +455,7 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
             }
           }
           base::DictValue updated = dict->Clone();
+          bool touches_loc = false;
           if (const base::DictValue* pdict = patch_by_key.FindDict(nk)) {
             const std::string* expected_title_url =
                 field == "pinnedTabs" ? op->FindString("expectedTitleUrl")
@@ -316,6 +466,7 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
               if (pk == key_field) {
                 continue;
               }
+              if (pk == "spaceId" || pk == "folderId") touches_loc = true;
               if (pk == "title" && expected_title_url &&
                   !ShouldApplyPinnedTitlePatch(
                       *expected_title_url,
@@ -325,6 +476,10 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
               }
               updated.Set(pk, pv.Clone());
             }
+          }
+          if (std::string loc_err = validate_pin_loc(updated, touches_loc);
+              !loc_err.empty()) {
+            return loc_err;
           }
           merged.Append(std::move(updated));
           emitted_keys.insert(nk);
@@ -349,6 +504,13 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
           return "favorites_full";
         }
         if (const base::Value* v = upsert_by_key.Find(k)) {
+          if (const base::DictValue* vd = v->GetIfDict()) {
+            if (std::string loc_err = validate_pin_loc(
+                    *vd, vd->contains("spaceId") || vd->contains("folderId"));
+                !loc_err.empty()) {
+              return loc_err;
+            }
+          }
           merged.Append(v->Clone());
           emitted_keys.insert(k);
         }
@@ -450,6 +612,10 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     if (!actually_removed.empty()) {
       effective_patch.Set("__removed_" + field, std::move(actually_removed));
     }
+    if (!actually_removed_items.empty()) {
+      effective_patch.Set("__removedItems_" + field,
+                          std::move(actually_removed_items));
+    }
     effective_patch.Set(field, merged.Clone());
     candidate.Set(field, std::move(merged));
   }
@@ -485,7 +651,42 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
         }
       }
     }
-    base::ListValue inserted, skipped, existing_skipped;
+    std::set<std::string> tombstoned_ids;
+    if (field == "pinnedTabs" &&
+        op->FindBool("skipTombstoned").value_or(false)) {
+      if (const auto* st = candidate.FindDict("syncTombstones")) {
+        if (const auto* tl = st->FindList("pinnedTabs")) {
+          for (const auto& tv : *tl) {
+            const auto* td = tv.GetIfDict();
+            const auto* tid = td ? td->FindString("id") : nullptr;
+            if (tid && !tid->empty() &&
+                td->FindDouble("deleted_at_ms").value_or(0.0) > 0.0)
+              tombstoned_ids.insert(*tid);
+          }
+        }
+      }
+    }
+    const bool req_live_space =
+        field == "pinnedTabs" &&
+        op->FindBool("requireLiveSpace").value_or(false);
+    if (req_live_space) {
+      for (const auto& item : *insert) {
+        const auto* dict = item.GetIfDict();
+        const auto* k = dict ? dict->FindString(key) : nullptr;
+        if (!k || k->empty() || norm(*k).empty()) continue;
+        std::string sp, fid;
+        if (!ReadOptionalStringField(*dict, "spaceId", &sp)) {
+          return "invalid_pin_space";
+        }
+        if (!ReadOptionalStringField(*dict, "folderId", &fid)) {
+          return "invalid_pin_folder";
+        }
+      }
+    }
+    const std::map<std::string, std::string> live_folder_spaces =
+        req_live_space ? BuildFolderSpaceMap(candidate.FindList("folders"))
+                       : std::map<std::string, std::string>();
+    base::ListValue inserted, skipped, tombstoned_skipped, existing_skipped;
     for (const auto& item : *insert) {
       const auto* dict = item.GetIfDict();
       const auto* k = dict ? dict->FindString(key) : nullptr;
@@ -506,6 +707,25 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
         }
         continue;
       }
+      if (tombstoned_ids.contains(nk)) {
+        skipped.Append(*k);
+        tombstoned_skipped.Append(*k);
+        continue;
+      }
+      if (req_live_space && live_profile_spaces) {
+        std::string sp, fid;
+        ReadOptionalStringField(*dict, "spaceId", &sp);
+        if (!sp.empty() && !live_profile_spaces->contains(sp)) {
+          skipped.Append(*k);
+          continue;
+        }
+        ReadOptionalStringField(*dict, "folderId", &fid);
+        if (!fid.empty() &&
+            !FolderBelongsToSpace(live_folder_spaces, fid, sp)) {
+          skipped.Append(*k);
+          continue;
+        }
+      }
       auto row = dict->Clone();
       if (field == "atcRules") {
         const auto* target = row.FindString("targetSpaceId");
@@ -522,6 +742,10 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     }
     effective_patch.Set("__inserted_" + field, std::move(inserted));
     if (!skipped.empty()) effective_patch.Set("__skipped_" + field, std::move(skipped));
+    if (!tombstoned_skipped.empty()) {
+      effective_patch.Set("__tombstoned_" + field,
+                          std::move(tombstoned_skipped));
+    }
     if (!existing_skipped.empty()) {
       effective_patch.Set("__existing_" + field, std::move(existing_skipped));
     }
@@ -594,7 +818,8 @@ bool OnlyInsertReceipts(const base::DictValue& patch) {
     if (key != "__inserted_boosts" && key != "__skipped_boosts" &&
         key != "__inserted_atcRules" && key != "__skipped_atcRules" &&
         key != "__inserted_pinnedTabs" && key != "__skipped_pinnedTabs" &&
-        key != "__existing_pinnedTabs") return false;
+        key != "__tombstoned_pinnedTabs" && key != "__existing_pinnedTabs")
+      return false;
   }
   return true;
 }
@@ -1722,20 +1947,51 @@ ZanSharedStore::IoWriteResult ZanSharedStore::WriteProfileOnIo(
     if (ops && ops->contains(key)) {
       continue;  // Merged item-by-item via ApplyCollectionOps below.
     }
+    if ((key == "favorites" || key == "folders" || key == "pinnedTabs" ||
+         key == "archivedTabs" || key == "boosts") &&
+        !value.GetIfList()) {
+      out.error = "invalid_collection_type";
+      return out;
+    }
     candidate.Set(key, value.Clone());
     effective.Set(key, value.Clone());
   }
   if (ops) {
-    std::string op_err = ApplyCollectionOps(candidate, *ops, effective);
+    std::set<std::string> live_profile_spaces;
+    const std::set<std::string>* live_spaces_ptr = nullptr;
+    const auto* pin_op = ops->FindDict("pinnedTabs");
+    const auto* arch_op = ops->FindDict("archivedTabs");
+    if ((pin_op && pin_op->FindBool("requireLiveSpace").value_or(false)) ||
+        (arch_op && arch_op->FindBool("requireLiveSpace").value_or(false))) {
+      EnsureGlobalLoadedOnIo(root);
+      if (io_global_status_ == FileStatus::kError) {
+        out.error = "existing_global_unreadable";
+        return out;
+      }
+      if (io_global_status_ == FileStatus::kOk) {
+        if (const base::ListValue* gs = io_global_.FindList("spaces")) {
+          for (const base::Value& sv : *gs) {
+            const base::DictValue* sd = sv.GetIfDict();
+            if (!sd || NormalizeSpaceProfileId(*sd) != profile_id) continue;
+            if (const std::string* sid = sd->FindString("id");
+                sid && !sid->empty())
+              live_profile_spaces.insert(*sid);
+          }
+        }
+      }
+      live_spaces_ptr = &live_profile_spaces;
+    }
+    std::string op_err =
+        ApplyCollectionOps(candidate, *ops, effective, live_spaces_ptr);
     if (!op_err.empty()) {
       out.error = std::move(op_err);
       return out;
     }
-    if (OnlyInsertReceipts(effective)) {
-      out.ok = true;
-      out.effective_patch = std::move(effective);
-      return out;
-    }
+  }
+  if (effective.empty() || OnlyInsertReceipts(effective)) {
+    out.ok = true;
+    out.effective_patch = std::move(effective);
+    return out;
   }
   NormalizeProfileCollections(candidate, effective);
   const base::DictValue* prev_prof = io_profiles_.contains(profile_id)
@@ -1802,11 +2058,42 @@ ZanSharedStore::IoWriteResult ZanSharedStore::WriteProfileOnIo(
         }
       }
     }
+    if (const base::ListValue* rem =
+            effective.FindList("__removed_archivedTabs")) {
+      if (const base::DictValue* st = candidate.FindDict("syncTombstones")) {
+        if (const base::ListValue* tl = st->FindList("archivedTabs")) {
+          base::DictValue tomb_map;
+          for (const base::Value& rv : *rem) {
+            const std::string* rid = rv.GetIfString();
+            if (!rid || rid->empty()) continue;
+            for (const base::Value& tv : *tl) {
+              const base::DictValue* td = tv.GetIfDict();
+              const std::string* tid = td ? td->FindString("id") : nullptr;
+              if (tid && *tid == *rid) {
+                if (const auto del = td->FindDouble("deleted_at_ms")) {
+                  base::DictValue rec;
+                  rec.Set("deleted_at_ms", *del);
+                  rec.Set("updated_at_ms",
+                          td->FindDouble("updated_at_ms").value_or(0.0));
+                  tomb_map.Set(*rid, std::move(rec));
+                }
+                break;
+              }
+            }
+          }
+          if (!tomb_map.empty()) {
+            effective.Set("__removedTombstone_archivedTabs",
+                          std::move(tomb_map));
+          }
+        }
+      }
+    }
   }
 
   if (!CommitProfileOnIo(root, profile_id, std::move(candidate), &out.error)) {
     return out;
   }
+  out.wrote_profile = true;
   for (const char* k : {"favorites", "folders", "pinnedTabs", "archivedTabs"})
     if (effective.contains(k)) BumpSyncRevOnIo(profile_id, k);
   out.ok = true;
@@ -2065,6 +2352,15 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
   if (!CommitProfileOnIo(root, profile_id, prof_cand.Clone(), &out.error)) return out;
   if (const base::ListValue* lst = prof_cand.FindList(kCol))
     out.effective_patch.Set(kCol, lst->Clone());
+  if (out.effective_patch.empty()) {
+    base::DictValue filtered_tombs;
+    if (const base::DictValue* st = prof_cand.FindDict("syncTombstones")) {
+      for (const auto [tk, tv] : *st) {
+        if (tk != "boosts") filtered_tombs.Set(tk, tv.Clone());
+      }
+    }
+    out.effective_patch.Set("syncTombstones", std::move(filtered_tombs));
+  }
   out.ok = true;
   return out;
 }
@@ -2822,8 +3118,9 @@ ZanSharedStore::IoWriteResult ZanSharedStore::SetSpaceProfileOnIo(
     }
   }
 
+  const FileStatus prev_to_status = io_profile_status_[profile_id];
   const bool from_has_file = io_profile_status_[from] == FileStatus::kOk;
-  const bool to_had_file = io_profile_status_[profile_id] == FileStatus::kOk;
+  const bool to_had_file = prev_to_status == FileStatus::kOk;
   base::DictValue from_state =
       from_has_file ? io_profiles_[from].Clone() : base::DictValue();
   base::DictValue to_state =
@@ -2869,11 +3166,10 @@ ZanSharedStore::IoWriteResult ZanSharedStore::SetSpaceProfileOnIo(
     }
   }
   const auto put_back = [&] {
-    std::string ignored;
-    if (wrote_to &&
-        !CommitProfileOnIo(root, profile_id, to_before.Clone(), &ignored)) {
-      out.left_changed = true;
-      io_invalidated_rev_ = ++io_sync_rev_;
+    if (wrote_to) {
+      RollbackProfileOnIo(root, profile_id, prev_to_status,
+                          to_had_file ? &to_before : nullptr,
+                          "SetSpaceProfileOnIo", &out);
     }
   };
   const auto write_global = [&](const base::DictValue& state) {
@@ -2978,7 +3274,8 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MoveSpaceIntoFolderOnIo(
     out.error = "owner_profile_unreadable";
     return out;
   }
-  const base::DictValue before = io_profile_status_[owner] == FileStatus::kOk
+  const FileStatus prev_owner_status = io_profile_status_[owner];
+  const base::DictValue before = prev_owner_status == FileStatus::kOk
                                      ? io_profiles_[owner].Clone()
                                      : base::DictValue();
   base::DictValue prof_candidate = before.Clone();
@@ -3020,10 +3317,9 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MoveSpaceIntoFolderOnIo(
   if (!gjson || gjson->size() > kMaxStateFileBytes ||
       !WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
                                std::move(*gjson))) {
-    std::string ignored;
-    out.left_changed =
-        !CommitProfileOnIo(root, owner, before.Clone(), &ignored);
-    if (out.left_changed) io_invalidated_rev_ = ++io_sync_rev_;
+    RollbackProfileOnIo(root, owner, prev_owner_status,
+                        prev_owner_status == FileStatus::kOk ? &before : nullptr,
+                        "MoveSpaceIntoFolderOnIo", &out);
     out.error = "global_update_failed";
     return out;
   }
@@ -3458,8 +3754,9 @@ void ZanSharedStore::WriteProfile(const std::string& profile_id,
                                 base::DictValue());
               return;
             }
-            if (OnlyInsertReceipts(res.effective_patch)) {
-              std::move(cb).Run(true, self->version_, std::string(), std::move(res.effective_patch));
+            if (!res.wrote_profile) {
+              std::move(cb).Run(true, self->version_, std::string(),
+                                std::move(res.effective_patch));
               return;
             }
             const uint64_t ver = ++self->version_;
