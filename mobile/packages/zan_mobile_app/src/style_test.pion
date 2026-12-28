@@ -1,0 +1,108 @@
+///| The two styles of the shell: which one is there, how one takes the other's place, and that nothing of either is left in
+///| the other.
+
+import "mobile_audit"
+import "mobile_core"
+import "ui"
+import "view"
+
+///| All that is drawn, by place, colour, corners, edge, shadow, picture and words.
+fn FamilyRig::drawn_as(self : FamilyRig) -> String {
+  let out : Array[String] = []
+  for d in self.t.drawn() {
+    if d.alpha == 0.0 { continue }
+    out.push("\{d.x},\{d.y} \{d.w}x\{d.h} \{d.ground} \{d.ink} \{d.radius} \{d.edge.0},\{d.edge.1} \{d.shadow.0},\{d.shadow.1},\{d.shadow.2} \{match d.image { Some(x) => x.0; None => "" }} \{d.words}")
+  }
+  out.join("\n")
+}
+
+fn FamilyRig::style(self : FamilyRig) -> mobile_core::UiStyle { self.state.manager.v.settings.ui_style }
+
+test "style: Family unless Tactile is picked in Settings, which turns all of it at once and leaves what a person was at" {
+  let r = family_rig()
+  let s = r.state
+  debug_assert(r.style() == .Family, "Family to begin with")
+  let (page, tab) = (r.view(), s.active_tab_id())
+  // A search under way in one Space's tabs, then Settings.
+  r.press("3 tabs")
+  r.go("tap New Tab\nwait 700\ntype harb\nwait 300")
+  r.state.select_shell_tab(2)
+  r.rest()
+  for style in [mobile_core::UiStyle::Tactile, .Family, .Tactile] {
+    let name = if style == .Tactile { "Tactile" } else { "Family" }
+    let before = r.drawn_as()
+    r.press(name)
+    debug_assert(r.style() == style && before != r.drawn_as(), name + ": nothing turned")
+    debug_assert(r.shows("Search Engine") && s.shell_tab.untracked() == 2, name + ": Settings is gone")
+    r.sound("settings turned to " + name)
+    debug_assert(s.active_tab_id() == tab && s.normal_search_field.text() == "harb", name + ": what was at hand is lost")
+  }
+  r.press("Back")
+  debug_assert(s.normal_search_field.text() == "harb" && r.shows("Open tab, maps.example.org"), "back to the search as it was, in the other style")
+  r.press("Cancel")
+  debug_assert(r.view().id() == page.id(), "the page read is the same one, never opened again")
+  r.t.dispose()
+  assert_all_views_closed(r.t, "styles")
+}
+
+test "style: turned to Tactile and back, every Family page is drawn as if it had never been" {
+  let mut clean : Array[String] = []
+  for turned in [false, true] {
+    let r = family_rig()
+    if turned { r.state.set_ui_style(.Tactile); r.rest(); r.press("More"); r.press("Close"); r.state.set_ui_style(.Family); r.rest() }
+    let out = [r.drawn_as()]
+    for name in ["More", "Close", "3 tabs", "Close tab 3", "Undo", "Settings", "About Zan"] { r.press(name); out.push(r.drawn_as()) }
+    if !turned { clean = out }
+    for i in 0..<out.length() {
+      debug_assert(clean[i] == out[i], "page \{i} is not as it was")
+      debug_assert(!out[i].contains(family_cat_key), "page \{i}: a tactile picture in Family")
+    }
+    r.t.dispose()
+  }
+}
+
+test "style: the saved one comes with the saved tabs, and one picked while they are read is kept" {
+  for how in ["saved", "none said", "picked"] {
+    let (r, _) = family_loading()
+    if how == "picked" { r.state.set_ui_style(.Tactile) }
+    let seed = mobile_core::MobileSpaceStore::new(settings=mobile_core::MobileSettings::{ ..mobile_core::MobileSettings::default(), ui_style: if how == "saved" { .Tactile } else { .Family } })
+    let _ = seed.open_tab_in_space("space-work", "https://disk.example.org", "Disk", 100L)
+    let snap = seed.snapshot_json()
+    let snap = if how == "none said" { snap.replace(",\"ui_style\":\"family\"", "") } else { snap }
+    r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(snap))))
+    r.rest()
+    debug_assert(r.style() == (if how == "none said" { mobile_core::UiStyle::Family } else { .Tactile }), how + ": the style is \{r.style().key()}")
+    debug_assert(r.shows("More") && r.state.manager.v.tabs.length() == 1, how + ": the tab is there")
+    r.sound(how)
+    r.t.dispose()
+  }
+}
+
+test "tactile: Settings and all its pages are native and read, light, dark and incognito, on a phone 375 wide at 1.3 too" {
+  for size in [(393.0, 852.0, 1.0), (375.0, 667.0, 1.3)] {
+    for look in ["light", "dark", "incognito"] {
+      let r = family_rig(style=.Tactile, w=size.0, h=size.1, scale=size.2, dark=look == "dark", at=1)
+      let tag = "\{size.0} \{look}"
+      r.state.set_search_engine(.DuckDuckGo)
+      if look == "incognito" { r.go_incognito() }
+      r.press("Settings")
+      r.sound(tag + " settings")
+      for name in ["Search Engine", "Archive", "About Zan", "DuckDuckGo", "Style", "Family", "Tactile"] { debug_assert(!mobile_audit::words_cut(r.t, name), "\{tag}: \{name} is cut") }
+      r.press("Search Engine")
+      r.sound(tag + " engines")
+      r.press("Kagi")
+      debug_assert(r.state.manager.v.settings.search_engine == .Kagi, tag + ": Kagi is not chosen")
+      r.press("Back")
+      r.press("Archive")
+      r.sound(tag + " archive")
+      r.press("3 days")
+      debug_assert(r.state.manager.v.settings.archive_after == .Days3, tag + ": 3 days is not chosen")
+      r.press("Back")
+      r.press("About Zan")
+      r.go("tap Sync\nwait 300")
+      debug_assert(r.state.sync_feature_enabled(), tag + ": Sync is not on")
+      r.sound(tag + " about")
+      r.t.dispose()
+    }
+  }
+}

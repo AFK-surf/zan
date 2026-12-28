@@ -125,7 +125,7 @@ test "snapshot_json persists active Space and tab consistently across cold launc
 }
 
 test "from_snapshot_json migrates legacy top-level TabManager snapshots losslessly and fails closed on empty objects" {
-  let legacy_tm = TabManager::new(settings=MobileSettings::{ open_to: OpenTo::Spaces, search_engine: SearchEngine::Kagi, archive_after: ArchiveAfter::Days7, sync_feature_enabled: true })
+  let legacy_tm = TabManager::new(settings=MobileSettings::{ open_to: OpenTo::Spaces, search_engine: SearchEngine::Kagi, archive_after: ArchiveAfter::Days7, sync_feature_enabled: true, ui_style: UiStyle::Tactile })
   let t1 = legacy_tm.open_tab("https://zan.bz/legacy", "Legacy Tab", 5000L)
   let raw = legacy_tm.snapshot_json()
   let migrated = match MobileSpaceStore::from_snapshot_json(raw) {
@@ -134,7 +134,7 @@ test "from_snapshot_json migrates legacy top-level TabManager snapshots lossless
   }
   debug_assert(migrated.spaces.length() == 4 && migrated.spaces[3].id == INCOGNITO_SPACE_ID, "default regular spaces + Incognito built")
   debug_assert(migrated.tabs.tabs.length() == 1 && migrated.tabs.tabs[0].id == t1.id, "legacy tab migrated losslessly")
-  debug_assert(migrated.tabs.settings.open_to == OpenTo::Spaces && migrated.tabs.settings.search_engine == SearchEngine::Kagi && migrated.tabs.settings.archive_after == ArchiveAfter::Days7 && migrated.tabs.settings.sync_feature_enabled, "legacy settings preserved")
+  debug_assert(migrated.tabs.settings.open_to == OpenTo::Spaces && migrated.tabs.settings.search_engine == SearchEngine::Kagi && migrated.tabs.settings.archive_after == ArchiveAfter::Days7 && migrated.tabs.settings.sync_feature_enabled && migrated.tabs.settings.ui_style == UiStyle::Tactile, "legacy settings preserved")
   debug_assert(migrated.surface == MobileSurface::TabGrid, "OpenTo::Spaces honored after migration")
 
   // Empty/unrelated object without spaces, tab_snapshot, or tabs must fail closed.
@@ -383,4 +383,26 @@ test "move_tab: only a normal tab to another regular Space, the Space left going
   debug_assert(s.switch_space("space-design") && s.tabs.active_tab_id == Some(far), "Design goes on where it was")
   let hidden = open(INCOGNITO_SPACE_ID, "https://p.example.com", 6L)
   debug_assert(!s.move_tab(hidden, "space-work") && s.move_tab(far, "space-work") && s.active_space_id == INCOGNITO_SPACE_ID && s.tabs.active_tab_id == Some(hidden), "Incognito keeps its own, and stays open")
+}
+
+test "tabs_by_day counts days as a person does, by local midnight, and keeps their order" {
+  let day = 86400000L
+  let store = MobileSpaceStore::new()
+  // (01:00 on the third day where local time is two hours ahead of UTC)
+  let now = 2L * day - 3600000L
+  let ages : Array[(String, Int64)] = [("https://a.example.com", now), ("https://b.example.com", now - 2L * 3600000L), ("https://c.example.com", now - 3600000L / 2L), ("https://d.example.com", now - 26L * 3600000L), ("https://e.example.com", now + day)]
+  for x in ages { let _ = store.open_tab_in_space("space-work", x.0, "", x.1) }
+  let tabs = store.tabs_in_space("space-work")
+  let said = fn(offset : Int) {
+    let out : Array[String] = []
+    for x in tabs_by_day(tabs, now, offset) {
+      let mut line = match x.0 { Today => "today"; Yesterday => "yesterday"; Earlier => "earlier" }
+      for t in x.1 { line = line + " " + t.url.slice(8, 9) }
+      out.push(line)
+    }
+    out.join(", ")
+  }
+  debug_assert(said(120) == "today a c e, yesterday b, earlier d", said(120))
+  debug_assert(said(0) == "today a b c e, yesterday d", said(0))
+  debug_assert(tabs_by_day([], now, 0).length() == 0, "no tabs, no days")
 }

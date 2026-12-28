@@ -1,0 +1,337 @@
+///| What the tactile style is made of: slabs with a side of their own, keys that travel, grooves
+///| cut into them, tracks a pusher slides in. Every colour, depth and travel of it is here; a page says only
+///| what it holds.
+
+import "invar_icons"
+import "mobile_tokens"
+import "mobile_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///| How far a key's cap stands over its foot, and how far of that it goes down under a finger.
+let retro_lip : Double = 4.0
+let retro_travel : Double = 3.0
+///| A key's cap, and the whole of it (its cap over its lip): a groove beside it is as tall.
+let retro_cap_h : Double = 44.0
+let retro_key_h : Double = 48.0
+///| What a frame's bar leaves round its keys, and the corners that makes of the frame and of the card in it.
+let retro_bar_pad : Double = 8.0
+let retro_frame_r : Double = 32.0
+///| How far a pusher stands out of the groove it slides in.
+let retro_push : Double = 3.0
+///| A track's corners, less round than a field's: a switch, nothing to type in.
+let retro_track_r : Double = 18.0
+///| How far in from the screen's sides the frame stands.
+let retro_frame_x : Double = 6.0
+
+///| A material as its light falls on it: its cap's head, middle and foot; its side, `lip` under the cap and `deep` where it
+///| goes into the frame; the light along its head (`rim`) and, finer, where the front breaks to the side (`edge`); how its
+///| polish carries that light down the face (`sheen`) and what the face does at its foot (`roll`: a matt one turns to
+///| shade, a clear one fills with light); and what is written on it.
+#derive(Eq)
+struct RetroSkin { top : Int64; face : Int64; foot : Int64; lip : Int64; deep : Int64; rim : Int64; edge : Int64; sheen : Int64; roll : Int64; ink : Int64 }
+
+let retro_white : Int64 = 0xFFFFFFFFL
+///| What a groove in the dark shows.
+let retro_pit : Int64 = 0x0B0B0CFFL
+///| The quietest words on the frame and in its grooves.
+let retro_quiet : Int64 = 0xB2B2BAFFL
+
+///| What the frame, the tray, the toast and every plate are cut from: charcoal.
+let retro_body : RetroSkin = RetroSkin::{ top: 0x303034FFL, face: 0x28282CFFL, foot: 0x202023FFL, lip: 0x111113FFL, deep: 0x070708FFL, rim: 0xFFFFFF3DL, edge: 0xFFFFFF1FL, sheen: 0L, roll: 0L, ink: retro_white }
+///| A dark key, the frame's own: matt, anodised.
+let retro_dark : RetroSkin = RetroSkin::{ top: 0x55555CFFL, face: 0x434349FFL, foot: 0x36363BFFL, lip: 0x29292DFFL, deep: 0x0D0D0FFFL, rim: 0xFFFFFF4DL, edge: 0xFFFFFF26L, sheen: 0xFFFFFF0FL, roll: 0x0000003DL, ink: retro_white }
+///| A white key, glazed, and paper as it is in the dark.
+let retro_paper : RetroSkin = RetroSkin::{ top: 0xFCFCFEFFL, face: 0xF5F6FAFFL, foot: 0xEAEDF4FFL, lip: 0xC3C9D6FFL, deep: 0x868DA1FFL, rim: retro_white, edge: 0xFFFFFFCCL, sheen: 0xFFFFFF80L, roll: 0x5A648638L, ink: 0x17171BFFL }
+let retro_paper_dark : RetroSkin = RetroSkin::{ top: 0x38383DFFL, face: 0x2C2C30FFL, foot: 0x242428FFL, lip: 0x1D1D20FFL, deep: 0x0A0A0BFFL, rim: 0xFFFFFF33L, edge: 0xFFFFFF1AL, sheen: 0xFFFFFF0AL, roll: 0x00000033L, ink: 0xF5F5F7FFL }
+
+///| A key of the colour `seed`: as vivid as its hue goes, as light as white words on it still read (4.6:1).
+fn retro_candy(seed : Int64) -> RetroSkin {
+  let (_, c0, h) = mobile_tokens::oklch_of(seed)
+  let grey = c0 < 0.06
+  let c = if grey { c0 } else { c0.max(0.21) }
+  let mut l = if grey { 0.52 } else { 0.68 }
+  while l > 0.3 && mobile_tokens::contrast(retro_white, mobile_tokens::from_oklch(l, c, h)) < 4.6 { l -= 0.005 }
+  let at = fn(d : Double) { mobile_tokens::from_oklch(l + d, c, h) }
+  RetroSkin::{
+    top: at(0.05), face: at(0.0), foot: at(-0.02), lip: at(-0.11), deep: mobile_tokens::from_oklch(l - 0.25, c * 0.8, h), rim: 0xFFFFFF99L, edge: 0xFFFFFF4DL, sheen: 0xFFFFFF42L,
+    roll: mobile_tokens::with_alpha(at(0.13), 0.6), ink: retro_white,
+  }
+}
+
+///| What a groove cut into a panel of `skin` shows.
+fn retro_pit_of(skin : RetroSkin) -> Int64 { mobile_tokens::oklch_map(skin.face, fn(l, c, h) { (l - 0.13, c * 0.92, h) }) }
+
+///| `v` as a cap of `skin`, lit from over its head: its face, the polish over it, then the edge it was turned to, rolling
+///| away into shade at the front with a fine light where it breaks. `held`, `0` to `1`: how far it is down in its own shade.
+fn retro_cap(v : view::View, skin : () -> RetroSkin, r : Double, held~ : () -> Double = fn() { 0.0 }) -> view::View {
+  v.radius(r)
+  .ground(view::Live::By(fn() { skin().face }))
+  .gradient(view::Live::By(fn() { let k = skin(); Some(paint::linear_gradient(from=k.top, to=k.foot)) }))
+  .inset_shadows(view::Live::By(fn() {
+    let k = skin()
+    // (`sheen` and `roll` from its head and its foot alone, never in from its sides)
+    let lights = [
+      paint::inset_shadow(color=k.sheen, dy=10.0, spread=-5.0, blur=9.0),
+      paint::inset_shadow(color=k.roll, dy=-9.0, spread=-4.5, blur=9.0),
+      paint::inset_shadow(color=k.edge, dy=-1.0, spread=-0.25, blur=1.25),
+      paint::inset_shadow(color=k.rim, dy=1.25, spread=-0.25, blur=1.25),
+    ]
+    let down = held()
+    if down > 0.0 { lights.push(paint::inset_shadow(color=mobile_tokens::with_alpha(0x000000FFL, 0.30 * down), dy=5.0, blur=16.0, spread=2.0)) }
+    lights
+  }))
+}
+
+///| `v` as a panel of `skin`: a sheet of it, lit along its head.
+fn retro_panel(v : view::View, skin : () -> RetroSkin, r : Double) -> view::View {
+  v.radius(r)
+  .ground(view::Live::By(fn() { skin().face }))
+  .gradient(view::Live::By(fn() { let k = skin(); Some(paint::linear_gradient(from=k.top, to=k.foot)) }))
+  .inset_shadows(view::Live::By(fn() { [paint::inset_shadow(color=skin().rim, dy=1.0, blur=1.0)] }))
+}
+
+///| `v` cut into what it stands in: dark under its upper edge, its lower one catching the light.
+fn retro_groove(v : view::View, r : Double, pit : () -> Int64) -> view::View {
+  v.radius(r).ground(view::Live::By(pit))
+  .inset_shadows([paint::inset_shadow(color=0x000000A6L, dy=2.0, blur=5.0), paint::inset_shadow(color=0x00000073L, dy=1.0, blur=1.0)])
+  .shadows([paint::drop_shadow(color=0xFFFFFF2BL, dy=1.0, blur=1.0)])
+}
+
+///| `v` as a slab of `skin`: lit along its head, and at its foot its own side, `retro_lip` thick (what it holds stands clear
+///| of that), under the light where its front breaks to it. `side`, `0` to `1`: how much of that is seen.
+fn retro_slab(v : view::View, skin : () -> RetroSkin, r : Double, side~ : () -> Double = fn() { 1.0 }) -> view::View {
+  v.radius(r)
+  .ground(view::Live::By(fn() { skin().foot }))
+  .gradient(view::Live::By(fn() { let k = skin(); Some(paint::linear_gradient(from=k.top, to=k.foot)) }))
+  .inset_shadows(view::Live::By(fn() {
+    let (k, seen) = (skin(), side())
+    [
+      paint::inset_shadow(color=mobile_tokens::with_alpha(k.edge, seen), dy=-retro_lip - 1.0, blur=1.0),
+      paint::inset_shadow(color=mobile_tokens::with_alpha(k.lip, seen), dy=-retro_lip),
+      paint::inset_shadow(color=k.rim, dy=1.25, spread=-0.25, blur=1.25),
+    ]
+  }))
+}
+
+///| A line scored across a sheet of `skin`, its lower edge catching the light.
+#render_thread
+fn retro_score(parent : view::View, skin : () -> RetroSkin) -> Unit {
+  let _ = parent.box(fn(line) {
+    let _ = line.shrink(0.0).height(1.0).ground(view::Live::By(fn() { mobile_tokens::with_alpha(skin().lip, 0.8) }))
+    .shadows(view::Live::By(fn() { [paint::drop_shadow(color=skin().rim, dy=1.0)] }))
+  })
+}
+
+///| How far down a key's cap is, `0` to `1`: down at once under a finger, back up past its rest and settled.
+fn retro_sinks(cap : view::View, press : view::View) -> () -> Double {
+  let way = mobile_tokens::way_on(cap, fn() { mobile_ui::pressable_held(press) }, spec=mobile_tokens::m_press_in, back=mobile_tokens::m_sink_out, reach=retro_travel, tint=0.3)
+  // (on whole pixels: what is on a cap is drawn once and carried, never set anew between two of them)
+  let _ = mobile_tokens::moved_by_way_on_pixels(cap, way, fn(_w, _h, t) { (0.0, retro_travel * way.value_at(t)) })
+  fn() { way.shown(cap).min(1.0).max(0.0) }
+}
+
+///| `v` as what a cap stands on, `r` its corners: its side, darker the deeper it goes, in the slot cut for it, whose far
+///| edge takes the light, and its shadow on the frame.
+fn retro_stem(v : view::View, skin : () -> RetroSkin, r : Double) -> view::View {
+  v.corners(Some((r + 2.0, r + 2.0, r, r))).ground(view::Live::By(fn() { skin().lip }))
+  .inset_shadows(view::Live::By(fn() { [paint::inset_shadow(color=skin().deep, dy=-2.0, blur=3.0)] }))
+  .shadows([
+    paint::drop_shadow(color=0xFFFFFF1AL, dy=1.75, spread=0.5, blur=1.0),
+    paint::drop_shadow(color=0x000000A6L, dy=2.0, blur=5.0, spread=0.25),
+  ])
+}
+
+///| A key: a cap `h` tall over its lip, as wide as it is put. `children` fills the cap.
+#render_thread
+fn retro_key(
+  parent : view::View, skin~ : () -> RetroSkin, label~ : () -> String, on_press~ : () -> Unit, h~ : Double = retro_cap_h, r~ : Double = retro_cap_h / 2.0,
+  value? : () -> String, description? : () -> String, selected? : () -> Bool, disabled~ : () -> Bool = fn() { false }, haptic~ : mobile_ui::Haptic = mobile_ui::Haptic::Tap,
+  children~ : (view::View) -> Unit,
+) -> view::View {
+  let skin = parent.memo(skin)
+  mobile_ui::Pressable(parent, label~, on_press~, value?=value, description?=description, selected?=selected, disabled~, haptic~, feel=.None, children=fn(press) {
+    let _ = press.box(fn(foot) {
+      let _ = retro_stem(foot, skin, r).fills_across(true).padding((0.0, 0.0, 0.0, retro_lip))
+      let _ = foot.box(fn(cap) {
+        let _ = retro_cap(cap, skin, r, held=retro_sinks(cap, press)).fills_across(true).min_height(h)
+        children(cap)
+      })
+    })
+  })
+}
+
+///| A key `w` wide that holds a glyph.
+#render_thread
+fn retro_icon_key(
+  parent : view::View, icon~ : invar_icons::Icon, label~ : () -> String, on_press~ : () -> Unit, w~ : Double = retro_key_h, skin~ : () -> RetroSkin = fn() { retro_dark },
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = parent.box(fn(slot) {
+    let _ = slot.shrink(0.0).width(w)
+    let _ = retro_key(slot, skin~, label~, on_press~, disabled~, children=fn(cap) {
+      let _ = cap.center()
+      let _ = mobile_ui::Glyph(cap, name=icon, size=mobile_tokens::g_22, ink_by=fn() { skin().ink }, weight=.Semibold, optical=true)
+    })
+  })
+}
+
+///| Words on a key.
+#render_thread
+fn retro_words(parent : view::View, text : () -> String, style : mobile_tokens::TextStyle, ink : () -> Int64, weight~ : Int = mobile_tokens::w_bold) -> Unit {
+  let _ = mobile_ui::Label(parent, text~, style~, weight~, ink_by=ink, centered=true, lines=.One)
+}
+
+///| The arc about (`cx`, `cy`) from `u` to `v` (both from its middle, `r` long), halved till each chord lies within `tol`.
+fn retro_arc(out : Array[Double], c : (Double, Double), r : Double, u : (Double, Double), v : (Double, Double), tol : Double) -> Unit {
+  let (hx, hy) = ((u.0 + v.0) / 2.0, (u.1 + v.1) / 2.0)
+  let d = (hx * hx + hy * hy).sqrt()
+  if r - d > tol && d > 0.0 {
+    let mid = (hx * r / d, hy * r / d)
+    retro_arc(out, c, r, u, mid, tol)
+    retro_arc(out, c, r, mid, v, tol)
+  } else {
+    out.push(c.0 + v.0)
+    out.push(c.1 + v.1)
+  }
+}
+
+fn retro_unit(x : Double, y : Double) -> (Double, Double) { let d = (x * x + y * y).sqrt(); (x / d, y / d) }
+
+///| A closed outline through `corners`, each its place and how round it is.
+fn retro_outline(corners : Array[(Double, Double, Double)], tol : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let n = corners.length()
+  for i in 0..<n {
+    let (px, py, _) = corners[(i + n - 1) % n]
+    let (x, y, r) = corners[i]
+    let (qx, qy, _) = corners[(i + 1) % n]
+    let (a, b) = (retro_unit(px - x, py - y), retro_unit(qx - x, qy - y))
+    // (the angle between its sides says how far along them its arc starts and how far in its middle lies)
+    let cos = a.0 * b.0 + a.1 * b.1
+    let along = r / ((1.0 - cos) / (1.0 + cos)).sqrt()
+    let into = r / ((1.0 - cos) / 2.0).sqrt()
+    let m = retro_unit(a.0 + b.0, a.1 + b.1)
+    let c = (x + m.0 * into, y + m.1 * into)
+    let u = (x + a.0 * along - c.0, y + a.1 * along - c.1)
+    out.push(c.0 + u.0)
+    out.push(c.1 + u.1)
+    retro_arc(out, c, r, u, (x + b.0 * along - c.0, y + b.1 * along - c.1), tol)
+  }
+  out
+}
+
+///| A key that points on, `w` wide: round behind, its head an arrow's.
+#render_thread
+fn retro_arrow_key(
+  parent : view::View, skin~ : () -> RetroSkin, label~ : () -> String, on_press~ : () -> Unit, w~ : Double,
+) -> Unit {
+  let h = retro_cap_h
+  let _ = parent.box(fn(slot) {
+    let _ = slot.shrink(0.0).width(w)
+    let _ = mobile_ui::Pressable(slot, label~, on_press~, haptic=.Tap, feel=.None, children=fn(press) {
+      // (`by` in from the key's own edge all round, `down` from its head; `half`: from its middle down, where it is widest)
+      let shape = fn(by : Double, down : Double, fill : Int64, light : Option[paint::LinearGradient], half : Bool) -> paint::Shape {
+        let (x0, y0, x1, y1) = (by, by + down, w - by, h - by + down)
+        let neck = w - h * 0.38
+        let line = retro_outline([(x0, y0, h / 2.0 - by - 0.01), (neck, y0, 9.0), (x1, (y0 + y1) / 2.0, 6.0), (neck, y1, 9.0), (x0, y1, h / 2.0 - by - 0.01)], paint::curve_tol(slot.pixel_scale()))
+        if half { for i in 0..<line.length() / 2 { line[2 * i + 1] = line[2 * i + 1].max(h * 0.6) } }
+        paint::shape_of([(line, true)], fill~, fill_gradient=light)
+      }
+      // (its slot, and its side a point at a time)
+      let _ = press.height(retro_key_h).shapes(view::Live::By(fn() {
+        let k = skin()
+        let side = fn(down : Double) { shape(0.0, down, mobile_tokens::over(k.lip, mobile_tokens::with_alpha(k.deep, down / retro_lip)), None, false) }
+        [shape(-0.75, retro_lip + 0.75, 0xFFFFFF12L, None, false), shape(-0.75, retro_lip - 0.25, 0x00000080L, None, false), side(retro_lip), side(retro_lip - 1.0), side(retro_lip - 2.0), side(retro_lip - 3.0)]
+      }))
+      let _ = press.box(fn(cap) {
+        let _ = cap.fixed(w, h).center().padding((0.0, 0.0, h * 0.16, 0.0)).shapes(view::Live::By(fn() {
+          let k = skin()
+          // (from its edge in, its light a step weaker each time)
+          let ring = fn(by : Double, lit : Double) {
+            let at = fn(c : Int64, light : Int64) { mobile_tokens::over(c, mobile_tokens::with_alpha(mobile_tokens::over(c, light), lit)) }
+            shape(by, 0.0, k.face, Some(paint::linear_gradient(from=at(k.top, k.rim), to=at(k.foot, k.edge))), false)
+          }
+          let foot = shape(1.33, 0.0, k.roll, Some(paint::linear_gradient(from=mobile_tokens::with_alpha(k.roll, 0.0), to=mobile_tokens::with_alpha(k.roll, 0.4))), true)
+          [ring(0.0, 0.85), ring(0.67, 0.4), ring(1.33, 0.12), ring(2.0, 0.0), foot]
+        }))
+        let held = retro_sinks(cap, press)
+        let _ = cap.box(fn(shade) { let _ = shade.over(true, edges=(Some(0.0), Some(0.0), None, None)).fixed(w, h).points(false).shapes(view::Live::By(fn() { [shape(0.0, 0.0, 0x00000033L, None, false)] })).alpha(view::Live::By(held)) })
+        retro_words(cap, label, .Callout, fn() { skin().ink })
+      })
+    })
+  })
+}
+
+///| One of a few: a groove with each name in it and a white pusher under the one chosen, which slides to the next. `says`:
+///| what choosing each does, where its name alone does not say it.
+#render_thread
+fn retro_track(
+  parent : view::View, names~ : Array[() -> String], chosen~ : () -> Int, on_choose~ : (Int) -> Unit, icons~ : Array[Option[invar_icons::Icon]] = [],
+  skin~ : (Int) -> RetroSkin = fn(_i) { retro_paper }, says~ : (Int) -> String = fn(i) { names[i]() },
+) -> view::View {
+  let pad = mobile_tokens::sp_4
+  let pill_r = retro_track_r - pad
+  let n = names.length()
+  parent.box(fn(track) {
+    let _ = retro_groove(track, retro_track_r, fn() { retro_pit }).height(retro_key_h)
+    // (as many equal cells as there are names, the pill in the first: moved a cell's width it stands in the next; a name's
+    // is as tall as the groove, for the finger)
+    let cells = fn(edge : Double, each : (view::View, Int) -> Unit) -> view::View {
+      track.box(fn(row) {
+        let _ = row.over(true, edges=(Some(pad), Some(edge), Some(pad), Some(edge))).row(true)
+        for i in 0..<n { let _ = row.box(fn(cell) { let _ = cell.grow(1.0).width(0.0); each(cell, i) }) }
+      })
+    }
+    let _ = cells(pad, fn(cell, i) {
+      if i > 0 { return }
+      let _ = cell.box(fn(pill) {
+        let _ = retro_cap(pill, fn() { skin(chosen()) }, pill_r).height(retro_key_h - 2.0 * pad - retro_push)
+        .shadows(view::Live::By(fn() { [paint::drop_shadow(color=skin(chosen()).lip, dy=retro_push), paint::drop_shadow(color=0x00000099L, dy=retro_push + 1.0, blur=4.0)] }))
+        let at = fn(k : Int) { mobile_tokens::way_on(pill, fn() { chosen() == k }, spec=mobile_tokens::m_move, reach=mobile_tokens::sp_24 * 4.0, tint=0.0) }
+        let ways = [at(0)]
+        for k in 1..<n { ways.push(at(k)) }
+        let _ = mobile_tokens::moved_by_way_on_pixels(pill, ways[0], fn(w, _h, t) {
+          let mut at = 0.0
+          for k in 1..<n { at += k.to_double() * ways[k].value_at(t) }
+          (at * w, 0.0)
+        }, also=ways)
+      })
+    }).points(false)
+    let _ = cells(0.0, fn(cell, i) {
+      let on = fn() { chosen() == i }
+      let ink = fn() { if on() { skin(i).ink } else { retro_quiet } }
+      let _ = mobile_ui::Pressable(cell, label=fn() { says(i) }, selected=on, haptic=.Select, on_press=fn() { on_choose(i) }, children=fn(name) {
+        let _ = name.row(true).center().height(retro_key_h).padding((0.0, 0.0, 0.0, retro_push)).gap(mobile_tokens::sp_6)
+        if i < icons.length() && icons[i] is Some(icon) { let _ = mobile_ui::Glyph(name, name=icon, size=mobile_tokens::g_16, ink_by=ink, weight=.Semibold) }
+        retro_words(name, names[i], .Subheadline, ink)
+      })
+    })
+  })
+}
+
+///| A key as wide as its word asks, `h` its cap's height.
+#render_thread
+fn retro_word_key(parent : view::View, word : String, on_press : () -> Unit, h~ : Double = retro_cap_h, skin~ : () -> RetroSkin = fn() { retro_dark }) -> Unit {
+  let _ = parent.box(fn(slot) {
+    let _ = slot.shrink(0.0)
+    let _ = retro_key(slot, skin~, h~, r=h / 2.0, label=fn() { word }, on_press~, children=fn(cap) {
+      retro_words(cap.center().pad_xy(mobile_tokens::sp_16, 0.0), fn() { word }, if h < retro_cap_h { .Subheadline } else { .Callout }, fn() { skin().ink })
+    })
+  })
+}
+
+///| A small round key in a finger's room, for the corner of what it stands on.
+#render_thread
+fn retro_small_key(parent : view::View, skin : () -> RetroSkin, icon~ : invar_icons::Icon, label~ : () -> String, on_press~ : () -> Unit) -> Unit {
+  let _ = mobile_ui::Pressable(parent, label~, on_press~, feel=.None, haptic=.Tap, children=fn(press) {
+    let _ = press.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn).center()
+    let _ = press.box(fn(cap) {
+      let _ = retro_cap(cap, skin, 13.0, held=fn() { if mobile_ui::pressable_held(press) { 1.0 } else { 0.0 } }).fixed(26.0, 26.0).center()
+      .shadows(view::Live::By(fn() { [paint::drop_shadow(color=skin().lip, dy=1.5), paint::drop_shadow(color=0x00000059L, dy=2.0, blur=2.5)] }))
+      let _ = mobile_ui::Glyph(cap, name=icon, size=mobile_tokens::g_16, ink_by=fn() { skin().ink }, weight=.Semibold, optical=true)
+    })
+  })
+}

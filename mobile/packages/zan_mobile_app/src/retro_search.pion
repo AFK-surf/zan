@@ -1,0 +1,181 @@
+///| The tactile search: a card of the Space's colour, its sites on keys at the thumb and the field under them. What is typed
+///| is answered on paper right over the field, the best match nearest to it.
+
+import "hostapi"
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+#render_thread
+fn retro_search(v : view::View, s : FamilyState) -> Unit {
+  let field = s.app.active_search_field()
+  let skin = s.skin
+  // (on its way out it stands as it did: its field is empty already)
+  let (was_typing, was_full) = (signals::ref_new(false), signals::ref_new(false))
+  let typing = v.memo(fn() { let t = field.text(); if s.on_search() { was_typing.v = t.trim() != "" && t != s.prefill.v }; was_typing.v })
+  let full = v.memo(fn() { let t = field.text(); if s.on_search() { was_full.v = t.trim() != "" }; was_full.v })
+  retro_page_frame(v.fill(), card=fn(card) {
+    let _ = retro_panel(card, skin, retro_frame_r).clips(true)
+    retro_notices(card, s, paged=false)
+    retro_search_head(card, s)
+    let _ = card.box(fn(mid) {
+      let _ = mid.grow(1.0).shrink(1.0)
+      let layer = fn(on : () -> Bool, make : (view::View, view::Scroll) -> Unit) {
+        mid.show(on, at_once=true, leave=family_duck_ms, fn(room) {
+          // (more than there is room for over the keyboard scrolls: what is out of sight takes no finger and no focus)
+          let scroll = view::Scroll::new()
+          let _ = ui::scroll_box(room.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))), scroll~, fn(col) { make(col.min_height_share(view::Live::Is(Some(1.0))), scroll) })
+        })
+      }
+      // (whether the cat is down at the suggestions: up over the sites again only once it has let go of them)
+      let held = signals::ref_new(false)
+      layer(fn() { !typing() }, fn(col, _scroll) { retro_sites(col, s, skin, fn() { !typing() }, if held.v { family_cat_turn } else { 0.0 }); held.v = false })
+      // (the best match stands at the field, so at the foot, again with each letter)
+      layer(typing, fn(col, scroll) { held.v = true; retro_hits(col, s, typing); col.reacts(fn() { field.text() }, fn(_t) { scroll.put(family_foot_of_scroll) }) })
+    })
+    card.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
+      let _ = note.shrink(0.0)
+      if wrong { let _ = mobile_ui::Label(note.padding((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, mobile_tokens::sp_12)), text=fn() { s.app.input_error() }, style=.Footnote, weight=mobile_tokens::w_bold, ink_by=fn() { retro_white }, wrap=true) }
+    })
+  }, bar=fn(bar) {
+    let ends = fn() { if signals::untracked(fn() { s.tab() }) is Some(_) || mobile_ui::stack_paned(v) { s.search_ended() } else { field.let_go(); s.app.select_shell_tab(1) } }
+    retro_icon_key(bar, icon=invar_icons::arrow_left(), label=fn() { "Cancel" }, on_press=ends, w=retro_back_w)
+    let _ = bar.box(fn(groove) {
+      let _ = retro_groove(groove, retro_key_h / 2.0, fn() { retro_pit }).grow(1.0).shrink(1.0).width(0.0)
+      retro_field(groove, s, field, full)
+    })
+    bar.show(full, at_once=true, fn(slot) {
+      let _ = slot.shrink(0.0)
+      retro_arrow_key(slot, skin~, label=fn() { "Go" }, on_press=fn() { s.submit(field.text()) }, w=retro_go_w)
+    })
+  })
+  family_keyboard(v, s, field)
+}
+
+///| How wide the bar's way back is, and its way on.
+let retro_back_w : Double = 56.0
+let retro_go_w : Double = 68.0
+
+///| The field in its groove: Return sends it, Escape and Back leave it, a cross empties it.
+#render_thread
+fn retro_field(groove : view::View, s : FamilyState, field : ui::Field, full : () -> Bool) -> Unit {
+  let private = s.app.space_store.v.active_space().is_incognito()
+  let words = fn() { if private { "Private search or website" } else { "Search or enter website" } }
+  // (bigger, it is said in as many words as the field has room for)
+  let shown = fn() { if mobile_tokens::type_scale() <= 1.15 { words() } else if private { "Private search" } else { "Search" } }
+  let _ = groove.row(true).align_items(.Middle).height(retro_key_h).padding((mobile_tokens::sp_12 + mobile_tokens::sp_2, 0.0, 0.0, 0.0)).gap(mobile_tokens::sp_8)
+  .on_focused_key(fn(k) { let ends = k.code == ui::key_escape && k.mods == 0; if ends { s.search_ended() }; ends })
+  let _ = groove.box(fn(k) { let _ = k.over(true).points(false).presses(view::Live::By(fn() { field.focused() })).takes_back(fn() { s.search_ended() }) })
+  let _ = mobile_ui::Glyph(groove, name=if private { invar_icons::eye_off() } else { invar_icons::search() }, size=mobile_tokens::g_20, ink_by=fn() { retro_quiet }, weight=.Semibold)
+  let _ = groove.box(fn(slot) {
+    let _ = slot.grow(1.0).shrink(1.0).width(0.0).center()
+    let look = mobile_tokens::TextStyle::Callout
+    let _ = ui::field(
+      slot, field, placeholder_by=shown, label_by=words, size_by=fn() { look.size() }, line_by=fn() { look.line() }, weight=mobile_tokens::w_semibold, max_lines=1,
+      ime_action=hostapi::ime_action_search, submitted=fn(raw) { s.submit(raw) }, colors_by=fn() { (retro_white, retro_quiet, mobile_tokens::theme(slot).accent) },
+    ).fills_across(true)
+  })
+  groove.show(full, at_once=true, fn(end) {
+    // (its cap as far from the groove's end as from its top)
+    let _ = end.shrink(0.0).margin((-mobile_tokens::sp_8, 0.0, -mobile_tokens::sp_6, 0.0))
+    retro_small_key(end, fn() { retro_dark }, icon=invar_icons::close(), label=fn() { "Clear" }, on_press=fn() { field.set(""); field.focus() })
+  })
+  groove.switch_by(fn() { !full() }, fn(end, empty) { if empty { let _ = end.shrink(0.0).width(mobile_tokens::sp_12) } })
+}
+
+#render_thread
+fn retro_search_head(card : view::View, s : FamilyState) -> Unit {
+  let _ = card.box(fn(head) {
+    let _ = head.row(true).align_items(.Middle).shrink(0.0).padding((mobile_tokens::page_x, mobile_tokens::sp_12, mobile_tokens::sp_12, 0.0))
+    let title = head.memo(fn() { s.space().title })
+    let _ = head.box(fn(side) {
+      let _ = side.grow(1.0).row(true)
+      let _ = mobile_ui::Pressable(side, label=title, description=fn() { "Shows all Spaces" }, on_press=fn() { s.app.select_shell_tab(1) }, disabled=fn() { mobile_ui::stack_paned(side) }, feel=.None, children=fn(name) {
+        let held = fn() { mobile_ui::pressable_held(name) }
+        let _ = name.min_height(retro_key_h).justify(.Middle)
+        let _ = mobile_ui::Label(name, text=title, style=.LargeTitle, weight=mobile_tokens::w_black, ink_by=fn() { if held() { 0xFFFFFFB3L } else { retro_white } }, lines=.One)
+      })
+    })
+    retro_tab_count(head, s, fn() { retro_paper })
+  })
+}
+
+///| The Space's sites on white keys in a groove at the thumb; the cat behind them.
+#render_thread
+fn retro_sites(col : view::View, s : FamilyState, skin : () -> RetroSkin, up : () -> Bool, wait : Double) -> Unit {
+  let sites = col.memo(fn() { s.sites(name=retro_site_name) })
+  let _ = col.box(fn(room) {
+    let _ = room.grow(1.0).shrink(1.0).min_height(0.0)
+    room.show(fn() { room.laid_size_told() is Some((_, h)) && h >= family_cat_least }, at_once=true, fn(at) {
+      family_cat(at.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))), family_cat_w, family_cat_shows, up, wait~)
+    })
+  })
+  col.show(fn() { sites().length() > 0 }, at_once=true, fn(tray) {
+    let p = retro_bar_pad
+    let _ = tray.shrink(0.0).padding((p, 0.0, p, p))
+    let _ = tray.box(fn(groove) {
+      let _ = retro_groove(groove, retro_frame_r - p, fn() { retro_pit_of(skin()) }).padding((mobile_tokens::sp_4, mobile_tokens::sp_12, mobile_tokens::sp_4, mobile_tokens::sp_12)).gap(mobile_tokens::sp_12)
+      // (two rows at most, three to a row for bigger words, their names whole)
+      groove.each(fn() {
+        let (n, per) = (sites().length(), if mobile_tokens::type_scale() > 1.15 { 3 } else { 4 })
+        if n == 0 { [] } else if n <= per { [(per, 0)] } else { [(per, 0), (per, 1)] }
+      }, fn(r) { "\{r.0} \{r.1}" }, fn(line, r) {
+        let _ = line.row(true)
+        let (per, place) = r.untracked()
+        for i in 0..<per {
+          let at = place * per + i
+          let _ = line.box(fn(cell) {
+            let _ = cell.grow(1.0).width(0.0)
+            cell.switch_by(fn() { let all = sites(); if at < all.length() { Some(all[at]) } else { None } }, fn(slot, site) {
+              let p = match site { Some(x) => x; None => return }
+              let _ = slot.align_items(.Middle).gap(mobile_tokens::sp_6).padding((1.0, 0.0, 1.0, 0.0))
+              let _ = slot.box(fn(at) {
+                let _ = at.width(retro_site_w)
+                let _ = retro_key(at, skin=fn() { retro_paper }, h=retro_site_w - retro_lip, r=mobile_tokens::r_m, label=fn() { p.title }, on_press=fn() { s.submit(p.url) }, children=fn(cap) {
+                  retro_words(cap.center(), fn() { family_letter(p.url) }, .Title2, fn() { skin().lip }, weight=mobile_tokens::w_black)
+                })
+              })
+              let _ = mobile_ui::Label(slot, text=fn() { p.title }, style=.Caption1, weight=mobile_tokens::w_semibold, ink_by=fn() { retro_white }, centered=true, lines=.One).hides(true)
+            })
+          })
+        }
+      })
+    })
+  })
+}
+
+///| How long the cat has to go down once something is typed.
+let family_duck_ms : Double = 120.0
+///| How wide a site's key is; how wide the cat is, how much of it looks over them, and the least room it looks out in.
+let retro_site_w : Double = 56.0
+let family_cat_w : Double = 128.0
+let family_cat_shows : Double = 0.68
+let family_cat_least : Double = 94.0
+///| How wide it is as it holds on to the suggestions, its paws out: its head as wide as before.
+let family_cat_down_w : Double = 140.0
+
+#render_thread
+fn retro_hits(col : view::View, s : FamilyState, up : () -> Bool) -> Unit {
+  let field = s.app.active_search_field()
+  let was : signals::Ref[Array[FamilyHit]] = signals::ref_new([])
+  let p = retro_bar_pad
+  let _ = col.justify(.End).padding((p, 0.0, p, p))
+  let room = col.box(fn(room) { let _ = room.grow(1.0).shrink(1.0).min_height(0.0) })
+  let _ = col.box(fn(sheet) {
+    retro_on_paper(sheet, s)
+    let _ = sheet.box(fn(list) {
+      let _ = retro_slab(list, fn() { s.paper() }, retro_frame_r - p).clips(true).padding((0.0, mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4 + retro_lip))
+      list.each(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v }, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
+        // (a line scored between it and the one over it)
+        if hit.untracked().tab_id != "search" { retro_score(line, fn() { s.paper() }) }
+        family_hit(line, s, field, hit, .Accent)
+      })
+    })
+    // (over few enough of them to leave it room)
+    family_cat_holds(room, sheet, family_cat_down_w, room.memo(fn() { up() && room.laid_size_told() is Some((_, h)) && h >= family_cat_least }))
+  })
+}

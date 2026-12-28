@@ -1,4 +1,4 @@
-///| The page's search: the Space over it, its sites, and one field at the thumb. What is typed is answered right over the
+///| The page's search: what it finds, which both styles show, and the Family one: the Space over it, its sites, and one field at the thumb. What is typed is answered right over the
 ///| field, the best match nearest to it.
 
 import "invar_icons"
@@ -53,7 +53,7 @@ fn FamilyState::hits(self : FamilyState, typed : String) -> Array[FamilyHit] {
 }
 
 ///| The Space's own sites first, then those of its open tabs, each once, two rows at most.
-fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
+fn FamilyState::sites(self : FamilyState, name~ : (String) -> String = family_host) -> Array[mobile_core::PinnedSite] {
   let out : Array[mobile_core::PinnedSite] = []
   let seen : Array[String] = []
   let add = fn(url : String, title : String) {
@@ -64,7 +64,7 @@ fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
     }
   }
   for p in self.space().pinned_sites { add(p.url, p.title) }
-  for t in self.tabs_here() { add(t.url, family_host(t.url)) }
+  for t in self.tabs_here() { add(t.url, name(t.url)) }
   out
 }
 
@@ -109,8 +109,16 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
     let words = fn() { if incognito { "Private search or website" } else { "Search or enter website" } }
     let _ = mobile_ui::SearchField(foot, field~, placeholder=words, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
   })
-  // (the keyboard once the page has come: a page on its way takes no focus)
-  v.reacts(fn() { s.app.shell_tab.get() == 0 && v.takes_input() }, fn(here) { if here { signals::after_flush(fn() { field.focus() }) } })
+  family_keyboard(v, s, field)
+}
+
+///| Brings the keyboard up for the search `v` once its page has come: a page on its way takes no focus, nor, unless asked
+///| for, one the saved tabs may yet take the place of.
+fn family_keyboard(v : view::View, s : FamilyState, field : ui::Field) -> Unit {
+  // (once laid out: the host makes the app first and sends for its saved tabs right after)
+  let laid = v.memo(fn() { v.laid_size_told() is Some(_) })
+  let wants = fn() { laid() && s.app.shell_tab.get() == 0 && v.takes_input() && (s.searching.get() || !(s.app.state_load_phase() is Loading(_))) }
+  v.reacts(wants, fn(here) { if here { signals::after_flush(fn() { field.focus() }) } })
 }
 
 ///| How far over the screen's foot its bar stands: as the tray does, which so covers it edge to edge.
@@ -173,18 +181,24 @@ fn family_hits(room : view::View, s : FamilyState) -> Unit {
   let _ = mobile_ui::Surface(room, kind=.Well, radius=.R(mobile_tokens::r_m), clips=true, children=fn(well) {
     let _ = well.margin(view::Live::By(fn() { let x = family_bar_side(room); (x, 0.0, x, 0.0) }))
     well.each(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v }, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
-      let first = hit.untracked()
-      let words = first.tab_id == "search"
-      let icon = if words { invar_icons::search() } else if first.tab_id != "" { invar_icons::layers() } else { invar_icons::globe() }
-      let _ = mobile_ui::Row(
-        line, title=fn() { hit.get().title }, leading=.Glyph(icon, .Secondary), density=.Compact,
-        subtitle=fn() {
-          if words { if hit.get().title.contains("://") { "Open website" } else { "Search with " + s.app.manager.v.settings.search_engine.label() } } else if first.tab_id != "" { "Open tab, " + family_host(first.url) } else { family_host(first.url) }
-        },
-        on_press=fn() {
-          if words { s.submit(field.text()) } else if first.tab_id != "" { s.turn(fn() { s.search_done(); s.app.select_tab(first.tab_id) }) } else { s.submit(first.url) }
-        },
-      )
+      family_hit(line, s, field, hit, .Secondary)
     })
   })
+}
+
+///| One thing found: pressed, the page goes there.
+#render_thread
+fn family_hit(line : view::View, s : FamilyState, field : ui::Field, hit : signals::Signal[FamilyHit], ink : mobile_ui::Ink) -> Unit {
+  let first = hit.untracked()
+  let words = first.tab_id == "search"
+  let icon = if words { invar_icons::search() } else if first.tab_id != "" { invar_icons::layers() } else { invar_icons::globe() }
+  let _ = mobile_ui::Row(
+    line, title=fn() { hit.get().title }, leading=.Glyph(icon, ink), density=.Compact,
+    subtitle=fn() {
+      if words { if hit.get().title.contains("://") { "Open website" } else { "Search with " + s.app.manager.v.settings.search_engine.label() } } else if first.tab_id != "" { "Open tab, " + family_host(first.url) } else { family_host(first.url) }
+    },
+    on_press=fn() {
+      if words { s.submit(field.text()) } else if first.tab_id != "" { s.turn(fn() { s.search_done(); s.app.select_tab(first.tab_id) }) } else { s.submit(first.url) }
+    },
+  )
 }

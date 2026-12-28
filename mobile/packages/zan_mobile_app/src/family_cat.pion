@@ -1,0 +1,93 @@
+///| The shell's cat, at rest behind something and looking over it. It is there when there is nothing else to look at: an
+///| empty search, a Space with no tabs, Incognito's plate. While something is typed it holds on to the suggestions' edge
+///| and looks down at them; as soon as a page is read it is gone.
+
+import "mobile_tokens"
+import "mobile_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+let family_cat_key : String = "zan-cat"
+let family_cat_webp : ImmBytes = include_bytes("../assets/cat.webp")
+///| It looking down, as much of it as stands over the edge it holds and a little under it, for it comes up past its place;
+///| and its paws from that edge down.
+let family_cat_down_key : String = "zan-cat-down"
+let family_cat_down_webp : ImmBytes = include_bytes("../assets/cat_down.webp")
+let family_cat_paws_key : String = "zan-cat-paws"
+let family_cat_paws_webp : ImmBytes = include_bytes("../assets/cat_paws.webp")
+///| How tall each is for its width.
+let family_cat_ratio : Double = 447.0 / 420.0
+let family_cat_down_ratio : Double = 292.0 / 420.0
+let family_cat_down_shows : Double = 277.0 / 292.0
+let family_cat_paws_ratio : Double = 42.0 / 420.0
+
+fn family_cat_ready() -> Unit {
+  let have = fn(key : String, webp : ImmBytes) { if !ui::has_image(key) { ui::add_image(key, webp.to_bytes()) } }
+  have(family_cat_key, family_cat_webp)
+  have(family_cat_down_key, family_cat_down_webp)
+  have(family_cat_paws_key, family_cat_paws_webp)
+}
+
+///| A picture `key` of it, `w` by `h`, in the middle of `line` and `from` off its place until `up` says so, `wait` seconds
+///| after; back quicker.
+#render_thread
+fn family_cat_drawn(line : view::View, key : String, w : Double, h : Double, from : Double, up : () -> Bool, wait : Double, damping~ : Double = 0.7) -> Unit {
+  family_cat_ready()
+  // (a window let go of and taken up again has none of its pictures)
+  let hook = ui::on_before_frame(family_cat_ready)
+  line.owns(fn() { ui::remove_before_frame(hook) })
+  let _ = line.align_items(.Middle).points(false).hides(true)
+  let _ = line.box(fn(cat) {
+    let here = signals::signal(false)
+    let way = mobile_tokens::way_on(cat, fn() { here.get() && up() }, spec=mobile_tokens::spring_of(damping, 0.30, delay=wait), back=mobile_tokens::m_leave, reach=from.abs(), tint=0.0)
+    here.set(true)
+    let _ = cat.fixed(w, h).shrink(0.0).image(Some((key, "", 0)))
+    let _ = mobile_tokens::moved_by_way_on_pixels(cat, way, fn(_w, _h, t) { (0.0, from * (1.0 - way.value_at(t))) })
+  })
+}
+
+///| The cat, `w` wide, in the middle of `room`'s foot with `shows` of its height over it: up from behind what stands there
+///| while `up` says so, down again quicker. `room` cuts what is under its foot.
+#render_thread
+fn family_cat(room : view::View, w : Double, shows : Double, up : () -> Bool, wait~ : Double = 0.0) -> Unit {
+  let h = w * family_cat_ratio
+  let _ = room.clips(true).box(fn(line) {
+    let _ = line.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(h * shows)
+    family_cat_drawn(line, family_cat_key, w, h, h * shows, up, wait)
+  })
+}
+
+///| How long it takes from one place to the other: down in the first before it is up in the next; and its paws after it.
+let family_cat_turn : Double = family_duck_ms / 1000.0
+let family_paws_wait : Double = 0.13
+
+///| The cat over the edge between `room`'s foot and `sheet`'s head, `w` wide, looking down at what is on `sheet`.
+#render_thread
+fn family_cat_holds(room : view::View, sheet : view::View, w : Double, up : () -> Bool) -> Unit {
+  let _ = room.clips(true).box(fn(line) {
+    let h = w * family_cat_down_ratio
+    let _ = line.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(h * family_cat_down_shows)
+    family_cat_drawn(line, family_cat_down_key, w, h, h * family_cat_down_shows, up, family_cat_turn)
+  })
+  let _ = sheet.box(fn(line) {
+    let h = w * family_cat_paws_ratio
+    let _ = line.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(h).clips(true)
+    family_cat_drawn(line, family_cat_paws_key, w, h, -h, up, family_cat_turn + family_paws_wait, damping=1.0)
+  })
+}
+
+///| Nothing here: the cat over a plate of the frame that says what it is and what would change it.
+#render_thread
+fn family_cat_plate(parent : view::View, title : () -> String, message : () -> String) -> Unit {
+  let _ = parent.box(fn(col) {
+    let _ = col.grow(1.0).justify(.Middle).padding((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, 0.0))
+    let _ = col.box(fn(room) { let _ = room.shrink(0.0).height(118.0); family_cat(room, 156.0, 0.7, fn() { true }) })
+    let _ = col.box(fn(plate) {
+      let _ = retro_slab(plate, fn() { retro_body }, retro_frame_r).shrink(0.0).gap(mobile_tokens::sp_6).padding((mobile_tokens::sp_24, mobile_tokens::sp_24, mobile_tokens::sp_24, mobile_tokens::sp_24 + retro_lip)).shadows([paint::drop_shadow(color=0x00000099L, dy=-2.0, blur=6.0)])
+      let _ = mobile_ui::Label(plate, text=title, style=.Title3, weight=mobile_tokens::w_black, centered=true, wrap=true)
+      let _ = mobile_ui::Label(plate, text=message, style=.Subheadline, ink_by=fn() { retro_quiet }, centered=true, wrap=true)
+    })
+  })
+}

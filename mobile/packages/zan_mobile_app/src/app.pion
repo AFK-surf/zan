@@ -835,6 +835,10 @@ pub fn MobileAppState::set_archive_after(self : MobileAppState, after : mobile_c
   if self.is_buffering_startup() || self.manager.v.settings.archive_after != after { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, archive_after: after } }) }
 }
 
+pub fn MobileAppState::set_ui_style(self : MobileAppState, style : mobile_core::UiStyle) -> Unit {
+  if self.is_buffering_startup() || self.manager.v.settings.ui_style != style { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, ui_style: style } }) }
+}
+
 fn MobileAppState::can_dispatch_sync_now(self : MobileAppState) -> Bool {
   self.manager.v.settings.sync_feature_enabled && !self.is_buffering_startup() && match self.sync_ctrl.v {
     Some(c) => c.can_dispatch_sync()

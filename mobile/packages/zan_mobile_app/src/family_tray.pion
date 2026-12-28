@@ -1,5 +1,5 @@
-///| The page itself: the web view, the reading bar under it, and the one tray that turns from the page's menu into
-///| moving it to another Space.
+///| The page itself, its search over it and the one tray, as both styles have them; and the Family page: the web view, the
+///| reading bar under it, and the tray that turns from the page's menu into moving it to another Space.
 
 import "invar_icons"
 import "mobile_core"
@@ -22,7 +22,7 @@ fn family_browse(v : view::View, s : FamilyState) -> Unit {
   let layer = fn(on : () -> Bool, make : (view::View) -> Unit) {
     page.show(on, leave=family_turn_ms, at_once=true, fn(room) { make(room.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))) })
   }
-  layer(fn() { !s.on_search() }, fn(room) { family_reading(room, s) })
+  layer(fn() { !s.on_search() }, fn(room) { family_styled(room, s, family=family_reading, tactile=retro_reading) })
   layer(fn() { s.on_search() }, fn(room) { family_search_layer(room, s, made.v && s.turns.v) })
   made.v = true
   // (Back: first a tray, drawn over this; then what the page has to go back from; then the stack, said before its pages)
@@ -30,7 +30,7 @@ fn family_browse(v : view::View, s : FamilyState) -> Unit {
     let _ = k.over(view::Live::Is(true)).points(view::Live::Is(false)).presses(view::Live::By(fn() { s.back_here() })).takes_back(fn() { s.back() })
   })
   // (over the web view, which the system draws under all of this)
-  let _ = mobile_ui::MorphTray(page, host=s.tray)
+  let _ = page.box(fn(at) { let _ = mobile_ui::MorphTray(retro_floats(at, s), host=s.tray) })
 }
 
 ///| How long the page and its search are both there as one turns to the other: `m_snap`'s way in, the longer of the two.
@@ -49,7 +49,7 @@ fn family_search_layer(room : view::View, s : FamilyState, moves : Bool) -> Unit
       let still = signals::untracked(ui::reduced_motion)
       let _ = mobile_tokens::moved_by_way(page.fill(), way, fn(_w, _h, t) { (0.0, if still { 0.0 } else { mobile_tokens::sp_12 * (1.0 - way.value_at(t)) }) })
       // (made anew for Incognito and for each field of it: what is typed goes to the field it is made with)
-      page.switch_by(fn() { let private = s.app.is_incognito(); (private, if private { s.app.incog_field_gen.get() } else { 0 }) }, fn(at, _which) { family_search(at, s) })
+      page.switch_by(fn() { let private = s.app.is_incognito(); (private, if private { s.app.incog_field_gen.get() } else { 0 }) }, fn(at, _which) { family_styled(at.fill(), s, family=family_search, tactile=retro_search) })
     })
   })
 }
@@ -125,12 +125,16 @@ fn family_page_banner(v : view::View, app : MobileAppState) -> Unit {
   })
 }
 
+///| What is wrong with Sync, `key` saying which.
+fn family_sync_word(app : MobileAppState, key : String) -> () -> String {
+  fn() { if key == "reauth" && app.sync_auth_notice() != "" { app.sync_auth_notice() } else { app.sync_banner_kind().message() } }
+}
+
 #render_thread
 fn family_sync_banner(v : view::View, app : MobileAppState) -> Unit {
   v.switch_by(fn() { app.sync_banner_key() }, fn(host, key) {
     if key == "" { return }
-    let text = fn() { if key == "reauth" && app.sync_auth_notice() != "" { app.sync_auth_notice() } else { app.sync_banner_kind().message() } }
-    family_banner(host, text, if key == "reauth" { "Sign In" } else { "Retry Sync" }, fn() { let _ = app.trigger_sync_recovery() })
+    family_banner(host, family_sync_word(app, key), if key == "reauth" { "Sign In" } else { "Retry Sync" }, fn() { let _ = app.trigger_sync_recovery() })
   })
 }
 
@@ -150,27 +154,39 @@ fn family_action(row : view::View, name : String, icon : invar_icons::Icon, run 
   })
 }
 
+///| What can be done with the page `id`: its name, its glyph, and the doing.
+fn family_acts(s : FamilyState, host : mobile_ui::TrayHost, id : String) -> Array[(String, invar_icons::Icon, () -> Unit)] {
+  // (done to the page as it is by then, and to no other)
+  let act = fn(does : (mobile_core::MobileTab) -> Unit) -> () -> Unit { fn() { host.close(); if s.app.manager.v.active_tab() is Some(t) && t.id == id { does(t) } } }
+  [
+    ("Share", invar_icons::share_up(), act(fn(tab) {
+      if !ui::share(tab.url, "", "", "".to_bytes()) { s.toasts.show(.Failure, fn() { "Sharing is not available" }) }
+    })),
+    ("Copy Link", invar_icons::copy(), act(fn(tab) {
+      ui::clipboard_set(tab.url)
+      s.toasts.show(.Success, fn() { "Link copied" })
+    })),
+    ("Refresh", invar_icons::refresh(), act(fn(_tab) {
+      match s.app.browser_for(id) {
+        Some(nv) if s.app.error_for(id) == "" => nv.reload()
+        _ => { let _ = s.app.retry_tab(id) }
+      }
+    })),
+  ]
+}
+
+///| Moves the page `id` to `space`, and the tray on to `done`; gone from the screen meanwhile, the tray goes too.
+fn family_moves(s : FamilyState, host : mobile_ui::TrayHost, id : String, space : mobile_core::MobileSpace, done : (FamilyState, String, mobile_core::MobileSpace) -> mobile_ui::TrayStep) -> Unit {
+  if s.app.manager.v.active_tab_id == Some(id) && s.app.move_tab(id, space.id) { host.push(done(s, id, space)) } else { host.close() }
+}
+
 fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
   mobile_ui::TrayStep::new("menu", said=fn() { "Page menu" }, build=fn(v, host) {
     let (id, incognito) = match s.app.manager.v.active_tab() { Some(t) => (t.id, t.incognito); None => return }
-    // (done to the page as it is by then, and to no other)
-    let act = fn(does : (mobile_core::MobileTab) -> Unit) -> () -> Unit { fn() { host.close(); if s.app.manager.v.active_tab() is Some(t) && t.id == id { does(t) } } }
     let _ = mobile_ui::TrayPane(v, title=fn() { "Page" }, close=fn() { host.close() }, children=fn(body) {
       let _ = body.box(fn(row) {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).wraps(view::Live::Is(Some(mobile_tokens::sp_8)))
-        family_action(row, "Share", invar_icons::share_up(), act(fn(tab) {
-          if !ui::share(tab.url, "", "", "".to_bytes()) { s.toasts.show(.Failure, fn() { "Sharing is not available" }) }
-        }))
-        family_action(row, "Copy Link", invar_icons::copy(), act(fn(tab) {
-          ui::clipboard_set(tab.url)
-          s.toasts.show(.Success, fn() { "Link copied" })
-        }))
-        family_action(row, "Refresh", invar_icons::refresh(), act(fn(_tab) {
-          match s.app.browser_for(id) {
-            Some(nv) if s.app.error_for(id) == "" => nv.reload()
-            _ => { let _ = s.app.retry_tab(id) }
-          }
-        }))
+        for act in family_acts(s, host, id) { family_action(row, act.0, act.1, act.2) }
       })
       if !incognito {
         family_push_row(body, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
@@ -189,7 +205,7 @@ fn family_move_step(s : FamilyState, id : String) -> mobile_ui::TrayStep {
           if space.is_incognito() { continue }
           family_space_card(row, s, space, width=fn() { family_share_w(family_wide(row), family_space_least, mobile_tokens::sp_12) }, on_press=fn() {
             if !ready() || signals::untracked(fn() { host.step() }) != Some("move") { return }
-            if s.app.manager.v.active_tab_id == Some(id) && s.app.move_tab(id, space.id) { host.push(family_moved_step(s, id, space)) } else { host.close() }
+            family_moves(s, host, id, space, family_moved_step)
           })
         }
       })

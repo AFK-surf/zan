@@ -1,0 +1,123 @@
+///| What the tactile pages share: their look, the frame a page's card lies in with a bar of keys under it, and what of the
+///| library's floats over them drawn as slabs. The frame is charcoal at every hour; the paper in it goes light or dark with
+///| the person's own choice.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| The library's look, its words in the system's own face.
+fn retro_look(look : mobile_tokens::MobilePreset) -> mobile_tokens::MobilePreset {
+  look.with_faces(heading=.System, body=.System).with_display_weight(.Black).with_finish(.Tactile3D)
+}
+
+///| `at`, over all of what holds it, for the library's tray and toasts to float in: while all is tactile the tray's card is
+///| of the frame's charcoal, for what it holds to draw its edges on (`retro_pane`), and a toast a slab with a side of its own.
+fn retro_floats(at : view::View, s : FamilyState) -> view::View {
+  mobile_tokens::theme_ctx.provide_by(at, fn() {
+    let look = match at.context_parent() { Some(p) => mobile_tokens::theme(p); None => mobile_tokens::Theme::dark() }
+    if !(s.tactile)() { return look }
+    mobile_tokens::Theme::{ ..look, floating: retro_dark.foot, well: retro_body.foot, rim: 0xFFFFFF38L, shadow_overlay: mobile_tokens::Shadow::{ blur: 0.0, dy: retro_lip, ink: retro_body.lip } }
+  })
+  at.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+}
+
+///| The keys of a Space's own colour.
+fn retro_skin_of(space : mobile_core::MobileSpace) -> RetroSkin { retro_candy(space.palette.light.accent) }
+
+///| Paper as it is now.
+fn FamilyState::paper(self : FamilyState) -> RetroSkin { if (self.dark)() { retro_paper_dark } else { retro_paper } }
+
+///| `v`'s subtree on paper: light or dark as the person has it, in the open Space's colour.
+fn retro_on_paper(v : view::View, s : FamilyState) -> Unit {
+  let accent = family_look(v, fn() { family_accent(s.space(), (s.dark)()) })
+  mobile_tokens::provide_look(v, fn(look) { look.with_dark((s.dark)()).with_brand(accent()) })
+}
+
+///| A Space's mark: no star, which here says that something thinks.
+fn retro_space_icon(key : String) -> invar_icons::Icon { if key == "sparkle" { invar_icons::heart() } else { family_space_icon(key) } }
+
+///| A site's own name, short enough to stand under a key: `docs.example.com` is `docs.example`.
+fn retro_site_name(url : String) -> String {
+  let host = family_host(url)
+  let mut end = 0
+  for i in 0..<host.length() { if host.code_unit_at(i).to_int() == 0x2E { end = i } }
+  if end == 0 || host.contains(":") { host } else { host.slice(0, end) }
+}
+
+///| How many tabs are open, on a key; pressed, it goes to Spaces. Beside a pane that shows them it is not there.
+#render_thread
+fn retro_tab_count(parent : view::View, s : FamilyState, skin : () -> RetroSkin) -> Unit {
+  parent.show(fn() { !mobile_ui::stack_paned(parent) }, at_once=true, fn(slot) {
+    let count = slot.memo(fn() { s.tabs_here().length() })
+    let _ = slot.shrink(0.0).width(retro_key_h)
+    let _ = retro_key(slot, skin~, label=fn() { let n = count(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, on_press=fn() { s.app.select_shell_tab(1) }, children=fn(cap) {
+      retro_words(cap.center(), fn() { let n = count(); if n > 99 { "99" } else { "\{n}" } }, .Headline, fn() { skin().ink })
+    })
+  })
+}
+
+///| The frame over all of `v`: a card in it and, while `barred`, a bar of keys under that.
+#render_thread
+fn retro_page_frame(v : view::View, card~ : (view::View) -> Unit, barred~ : () -> Bool = fn() { true }, bar~ : (view::View) -> Unit) -> Unit {
+  let _ = v.padding(view::Live::By(fn() {
+    let foot = if v.keyboard_inset() > 0.0 { retro_frame_x } else { family_foot(v) }
+    (mobile_tokens::safe_left(v) + retro_frame_x, mobile_tokens::safe_top(v).max(retro_frame_x), mobile_tokens::safe_right(v) + retro_frame_x, foot)
+  }))
+  let _ = v.box(fn(frame) {
+    let _ = retro_slab(frame, fn() { retro_body }, retro_frame_r).grow(1.0).shrink(1.0)
+    let _ = frame.box(fn(at) { card(at.radius(retro_frame_r).grow(1.0).shrink(1.0)) })
+    frame.show(barred, at_once=true, fn(at) {
+      let p = retro_bar_pad
+      bar(at.row(true).align_items(.Middle).shrink(0.0).gap(p).padding((p, p, p, p + retro_lip)))
+    })
+  })
+}
+
+///| What the library's tray holds: a slab over all of its card, its title, the round key that shuts it, and what `children`
+///| makes. `next`: come to from another step, the card still on its way to its height, so its side comes in once it is there.
+#render_thread
+fn retro_pane(v : view::View, title~ : () -> String, close~ : () -> Unit, next~ : Bool = false, children~ : (view::View) -> Unit) -> Unit {
+  let _ = v.box(fn(slab) {
+    let pad = mobile_tokens::sp_16
+    let there = signals::signal(!next)
+    let way = mobile_tokens::way_on(slab, fn() { there.get() }, spec=mobile_tokens::spring_of(1.0, 0.18, delay=0.2), tint=0.1)
+    there.set(true)
+    let _ = retro_slab(slab, fn() { retro_body }, mobile_tokens::r_sheet, side=fn() { way.shown(slab).max(0.0).min(1.0) })
+    .fills_across(true).padding((pad, pad, pad, pad + retro_lip)).gap(mobile_tokens::sp_12)
+    let _ = slab.box(fn(head) {
+      let _ = head.row(true).align_items(.Middle).gap(mobile_tokens::sp_12).padding((mobile_tokens::sp_8, 0.0, 0.0, 0.0))
+      let _ = mobile_ui::Title(head, text=title, level=2, weight=mobile_tokens::w_black, lines=.Max(2)).grow(1.0).shrink(1.0).width(0.0)
+      retro_icon_key(head, icon=invar_icons::close(), label=fn() { "Close" }, on_press=close, w=retro_cap_h)
+    })
+    children(slab)
+  })
+}
+
+///| What went wrong, in one line on a slab, and the key that mends it.
+#render_thread
+fn retro_notice(host : view::View, text : () -> String, action : String, run : () -> Unit) -> Unit {
+  let _ = host.shrink(0.0).padding((mobile_tokens::sp_8, mobile_tokens::sp_8, mobile_tokens::sp_8, 0.0))
+  let _ = host.box(fn(slab) {
+    let _ = retro_slab(slab, fn() { retro_body }, retro_frame_r - mobile_tokens::sp_8).row(true).align_items(.Middle).gap(mobile_tokens::sp_12).padding((mobile_tokens::sp_16, mobile_tokens::sp_6, mobile_tokens::sp_6, mobile_tokens::sp_6 + retro_lip))
+    let _ = mobile_ui::Label(slab, text~, style=.Footnote, weight=mobile_tokens::w_semibold, ink_by=fn() { retro_white }, lines=.One).grow(1.0).shrink(1.0).width(0.0)
+    retro_word_key(slab, action, run, h=34.0)
+  })
+}
+
+///| The notices of what stands on `v`: of the page read, where it is `paged`, and of Sync.
+#render_thread
+fn retro_notices(v : view::View, s : FamilyState, paged~ : Bool) -> Unit {
+  let app = s.app
+  if paged {
+    v.switch_by(fn() { app.active_banner_key() }, fn(host, key) {
+      if key != "" && key != "input" { retro_notice(host, fn() { app.error_for(key) }, "Retry", fn() { let _ = app.retry_tab(key) }) }
+    })
+  }
+  v.switch_by(fn() { app.sync_banner_key() }, fn(host, key) {
+    if key != "" { retro_notice(host, family_sync_word(app, key), if key == "reauth" { "Sign In" } else { "Retry Sync" }, fn() { let _ = app.trigger_sync_recovery() }) }
+  })
+}
