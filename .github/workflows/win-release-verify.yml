@@ -1,0 +1,72 @@
+name: Windows Signed Release Package Verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released signed Windows version to verify (e.g. 0.6.6)
+        type: string
+        required: true
+        default: '0.6.6'
+      feed_base_url:
+        description: Official signed release feed base URL
+        type: string
+        default: 'https://zan.bz/r'
+      run_crash_probe:
+        description: Trigger a real renderer crash (chrome://crash) and verify Crashpad upload to real Sentry
+        type: boolean
+        default: false
+
+concurrency:
+  group: win-release-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify signed Windows release package
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Initialize placeholder failure report
+        shell: pwsh
+        run: |
+          '{"schemaVersion":1,"stage":"init","overallPassed":false,"error":"verification did not complete (failed during unit tests or setup)"}' | Set-Content -LiteralPath win-release-verify-report.json -Encoding utf8
+
+      - name: Run unit tests for Windows release verifier
+        shell: bash
+        run: python -m unittest -v scripts/release/test_win_release_verify.py
+
+      - name: Verify signed Windows release package
+        shell: pwsh
+        env:
+          VERIFY_VERSION: ${{ inputs.version }}
+          FEED_BASE_URL: ${{ inputs.feed_base_url }}
+          RUN_CRASH_PROBE: ${{ inputs.run_crash_probe }}
+        run: |
+          $extra = @()
+          if ($env:RUN_CRASH_PROBE -eq 'true') { $extra += '--run-crash-probe' }
+          python -X utf8 scripts/release/win_release_verify.py `
+            --version "$env:VERIFY_VERSION" `
+            --feed-base-url "$env:FEED_BASE_URL" `
+            --report-out win-release-verify-report.json `
+            @extra
+
+      - name: Upload Windows release verify report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-release-verify-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: win-release-verify-report.json
+          if-no-files-found: error
+          retention-days: 14
