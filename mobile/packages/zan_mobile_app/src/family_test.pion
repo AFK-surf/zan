@@ -15,11 +15,12 @@ fn family_open(t : ui::Tester, state : MobileAppState, url : String, title : Str
   match state.browser_for(tab.id) { Some(nv) => t.browser_page(nv.id(), title~, loading=false); None => panic("no view for " + url) }
 }
 
-fn family_rig(w~ : Double = 393.0, h~ : Double = 852.0, dark~ : Bool = false, android~ : Bool = false, scale~ : Double = 1.0, pages~ : Int = 3, at~ : Int = 0, clock~ : () -> Int64 = fn() { 1000L }) -> FamilyRig {
+fn family_rig(w~ : Double = 393.0, h~ : Double = 852.0, dark~ : Bool = false, android~ : Bool = false, scale~ : Double = 1.0, pages~ : Int = 3, at~ : Int = 0, clock~ : () -> Int64 = fn() { 1000L }, boot~ : (MobileAppState) -> Unit = fn(_s) { () }) -> FamilyRig {
   let state = MobileAppState::new(clock~)
   let t = ui::Tester::tree(fn(root) {
     mobile_tokens::provide_safe_area(root, 59.0, 34.0)
     app_root_with_state(root, state, dark=fn() { dark })
+    boot(state)
   }, w~, h~, platform=if android { 2 } else { 1 })
   let sites = [("https://www.example.com/journal", "Autumn light in the old town"), ("https://maps.example.org/harbour", "Harbour walks"), ("https://docs.example.net/guide", "Field guide")]
   for i in 0..<pages { family_open(t, state, sites[i].0, sites[i].1) }
@@ -43,30 +44,10 @@ fn FamilyRig::at(self : FamilyRig, name : String) -> Option[(Double, Double, Dou
 
 fn FamilyRig::shows(self : FamilyRig, name : String) -> Bool { self.at(name) is Some(_) }
 
-///| The one fault let stand: the cross in `mobile_ui::SearchField`'s own clear key, 2.52:1 in light and not an app's to turn
-///| (nothing of the field says its ink). It is known by its place, its two colours and there being one; any other fails.
-///| It goes from here with the pin of `invar-ui` that draws it darker.
-fn FamilyRig::is_search_clear(self : FamilyRig, fault : String) -> Bool {
-  let key = match self.at("Clear") { Some(x) => x; None => return false }
-  let from = fault.index_of(" at ")
-  let end = fault.index_of(": #")
-  if !fault.starts_with("icon ") || !fault.ends_with(": #ffffff on #a3a3a3 2.52:1, under 3") || from < 0 || end < from { return false }
-  let place = fault.slice(from + 4, end).split(",")
-  match (place[0].to_double(), place[1].to_double()) {
-    (Some(x), Some(y)) => x >= key.0 && x <= key.0 + key.2 && y >= key.1 && y <= key.1 + key.3
-    _ => false
-  }
-}
-
-///| `light_typing`: words stand in the search field in light, so its clear key is there with its known fault, just that.
-fn FamilyRig::sound(self : FamilyRig, label : String, android~ : Bool = false, light_typing~ : Bool = false) -> Unit {
+fn FamilyRig::sound(self : FamilyRig, label : String, android~ : Bool = false) -> Unit {
   mobile_audit::assert_mobile_native(self.t, label~, android~)
   let faint = self.t.contrast_faults()
-  if light_typing {
-    debug_assert(faint.length() == 1 && self.is_search_clear(faint[0]), label + ": " + faint.join("\n"))
-  } else {
-    debug_assert(faint.length() == 0, label + ": " + faint.join("\n"))
-  }
+  debug_assert(faint.length() == 0, label + ": " + faint.join("\n"))
   let unseen = self.t.unseen_press_faults()
   debug_assert(unseen.length() == 0, label + ": " + unseen.join("\n"))
   mobile_audit::assert_idle_quiet(self.t, label~)
@@ -79,13 +60,8 @@ fn FamilyRig::press(self : FamilyRig, name : String) -> Unit {
   self.rest()
 }
 
-///| Opens Incognito from its card, past the edge of the row of Spaces.
-fn FamilyRig::go_incognito(self : FamilyRig) -> Unit {
-  let (x, y, w, h) = match self.at("Design") { Some(at) => at; None => panic("no Spaces") }
-  self.t.drag(x + w / 2.0, y + h / 2.0, x + w / 2.0 - 220.0, y + h / 2.0)
-  self.rest()
-  self.press("Incognito")
-}
+///| Goes into Incognito by the switch over the Spaces.
+fn FamilyRig::go_incognito(self : FamilyRig) -> Unit { self.press("Incognito") }
 
 ///| How many times the tabs were saved since the last mark, a new one put.
 fn family_saves(pw : ui::Worker[PersistCmd, PersistEv], pctx : ui::WorkerCtx[PersistCmd, PersistEv]) -> Int {
@@ -138,8 +114,8 @@ test "family: the tray turns from the menu into the move, and staying, going or 
     let r = family_rig()
     let moved = match r.state.active_tab_id() { Some(x) => x; None => panic("no tab") }
     r.go("tap More\nwait 600")
-    for x in ["Share", "Copy Link", "Refresh", "Move to Another Space"] { debug_assert(r.shows(x), "menu lacks " + x) }
-    r.go("tap Move to Another Space\nwait 600\ntap Design\nwait 600")
+    for x in ["Share", "Copy Link", "Refresh", "Move to Design", "Move to Personal"] { debug_assert(r.shows(x), "menu lacks " + x) }
+    r.go("tap Move to Design\nwait 600")
     debug_assert(r.shows("Moved to Design"), "the tray says where it went")
     r.go("tap \{way}\nwait 800")
     debug_assert(!r.shows("Moved to Design"), "the tray is closed")
@@ -204,15 +180,15 @@ test "family: every page is native and reads, light, dark and incognito, on both
       r.go("tap More\nwait 700")
       r.sound(tag + " tray", android~)
       if look != "incognito" {
-        r.go("tap Move to Another Space\nwait 700")
-        r.sound(tag + " move", android~)
+        r.go("tap Move to Design\nwait 700")
+        r.sound(tag + " moved", android~)
       }
       r.go("tap Close\nwait 700")
       r.state.shell_tab.set(1)
       let _ = mobile_audit::walk_on(r.t, 60)
       r.sound(tag + " spaces", android~)
       r.go("tap New Tab\nwait 700\ntype exam\nwait 400")
-      r.sound(tag + " typing", android~, light_typing=look == "light")
+      r.sound(tag + " typing", android~)
       r.t.dispose()
     }
   }
@@ -221,9 +197,9 @@ test "family: every page is native and reads, light, dark and incognito, on both
 test "family: words at 1.3 fit a phone 375 wide on every page" {
   let r = family_rig(w=375.0, h=667.0, scale=1.3)
   r.sound("1.3 reading")
-  r.go("tap More\nwait 700\ntap Move to Another Space\nwait 700")
-  r.sound("1.3 move")
-  r.go("tap Design\nwait 700")
+  r.go("tap More\nwait 700")
+  r.sound("1.3 tray")
+  r.go("tap Move to Design\nwait 700")
   r.sound("1.3 done")
   r.go("tap Stay\nwait 700\ntap 2 tabs\nwait 700")
   r.sound("1.3 spaces")
@@ -243,7 +219,7 @@ test "family: the page's three cards are 76 tall and stand in one line, their na
         let (x, y, w, h) = match r.at(name) { Some(b) => b; None => panic(tag + ": no " + name) }
         let words = match r.t.rect_of(name) { Some(b) => b; None => panic(tag + ": cut: " + name) }
         debug_assert(h >= 76.0 && h <= 88.0 && (line < 0.0 || line == y), "\{tag}: \{name} is \{h} tall at \{y}")
-        debug_assert(words.0 >= x + 1.0 && words.0 + words.2 <= x + w - 1.0 && !mobile_audit::words_cut(r.t, name), "\{tag}: \{name}, \{words.2} wide, does not fit \{w}")
+        debug_assert(words.0 >= x + 6.0 && words.0 + words.2 <= x + w - 6.0 && !mobile_audit::words_cut(r.t, name), "\{tag}: \{name}, \{words.2} wide, does not fit \{w}")
         line = y
       }
       r.sound(tag + " cards", android~)
@@ -274,14 +250,14 @@ test "family: two panes only while the window is wider than tall, the tray in th
   // Turned upright and back: one column, the same page.
   wide.t.resize(669.0, 951.0)
   let _ = mobile_audit::walk_on(wide.t, 60)
-  debug_assert(page_x0(wide) == 0.0 && wide.shows("3 tabs"), "669x951 is one column")
+  debug_assert(page_x0(wide) < 10.0 && wide.shows("3 tabs"), "669x951 is one column")
   wide.sound("669x951")
   wide.t.resize(951.0, 669.0)
   let _ = mobile_audit::walk_on(wide.t, 60)
   debug_assert(page_x0(wide) == left, "and two again")
   wide.t.dispose()
   let phone = family_rig(w=852.0, h=393.0)
-  debug_assert(page_x0(phone) == 0.0, "a phone on its side is too low for two")
+  debug_assert(page_x0(phone) < 10.0, "a phone on its side is too low for two")
   phone.t.dispose()
 }
 
@@ -302,9 +278,7 @@ test "family: 951x669, from an empty Work straight to an empty Incognito, nothin
         debug_assert(s.manager.v.incognito_tabs.length() == 1 && s.active_search_field().text() == "", "it is sent, in Incognito")
         r.go("tap Close tab 1\nwait 600")
       } else {
-        // (Work is past the row's start while Incognito is in sight)
-        if r.at("Incognito") is Some((x, y, _, h)) { r.t.drag(x, y + h / 2.0, x + 240.0, y + h / 2.0); r.rest() }
-        r.press("Work")
+        r.press("Spaces")
       }
       debug_assert(!s.is_incognito() && s.space_store.v.active_space_id == "space-work", end + ": back in the Space it came from")
       debug_assert(s.normal_search_field.text() == "regular" && s.incognito_search_field.v.text() == "" && private.text() == "", end + ": a private draft is left")
@@ -344,7 +318,7 @@ test "family: on 375x667 with the keyboard up what is out of sight takes no pres
     r.keyboard(375.0, 667.0, 260.0)
     r.sound("\{scale} sites over the keyboard")
     r.go("type exam\nwait 400")
-    r.sound("\{scale} hits over the keyboard", light_typing=true)
+    r.sound("\{scale} hits over the keyboard")
     let field = match r.at("Cancel") { Some((_, y, _, _)) => y; None => panic("no field") }
     let mut foot = 0.0
     for name in ["Field guide", "Harbour walks", "Autumn light in the old town"] { if r.at(name) is Some((_, y, _, h)) && y + h > foot { foot = y + h } }
@@ -407,10 +381,10 @@ test "family: a move is made once, and Back from its answer ends the tray" {
     let s = r.state
     let id = s.active_tab_id().unwrap_or("")
     let home = fn() { match s.tab_by_id(id) { Some(t) => t.space_id.unwrap_or(""); None => "" } }
-    r.go("tap More\nwait 600\ntap Move to Another Space\nwait 600")
+    r.go("tap More\nwait 600")
     let mid = fn(name : String) -> (Double, Double) { match r.at(name) { Some((x, y, w, h)) => (x + w / 2.0, y + h / 2.0); None => panic("no card " + name) } }
-    let first = mid("Design")
-    let second = if next == "" { first } else { mid(next) }
+    let first = mid("Move to Design")
+    let second = if next == "" { first } else { mid("Move to " + next) }
     r.t.tap(first.0, first.1)
     if next != "" { r.t.tap(second.0, second.1) }
     r.rest()
@@ -419,7 +393,7 @@ test "family: a move is made once, and Back from its answer ends the tray" {
     debug_assert(r.shows("Moved to Design"), "the tray says so")
     r.t.back()
     r.rest()
-    debug_assert(home() == "space-design" && !r.shows("Moved to Design") && !r.shows("Move to Space"), "Back ends the tray")
+    debug_assert(home() == "space-design" && !r.shows("Moved to Design") && !r.shows("Move to Design"), "Back ends the tray")
     debug_assert(r.shows("2 tabs") && s.space_store.v.active_space_id == "space-work" && s.active_tab_id() != Some(id), "as Stay does")
     r.press("More")
     debug_assert(r.shows("Share") && !r.shows("Go There"), "the tray starts at its menu again")
@@ -495,7 +469,7 @@ test "family: what is done while the saved tabs are still read is done to them t
     if act != "empty" { r.go("tap New Tab\nwait 700\ntype new.example.org\nenter\nwait 700") }
     if act == "close" || act == "undo" { r.go("tap 1 tab\nwait 700\ntap Close tab 1\nwait 500") }
     if act == "undo" { r.go("tap Undo\nwait 500") }
-    if act == "move" { r.go("tap More\nwait 600\ntap Move to Another Space\nwait 600\ntap Work\nwait 600\ntap Go There\nwait 700") }
+    if act == "move" { r.go("tap More\nwait 600\ntap Move to Work\nwait 600\ntap Go There\nwait 700") }
     if act == "keep" { r.go("tap More\nwait 600") }
     debug_assert(family_saves(pw, pctx) == 0, act + ": saved over what is still read")
     s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
@@ -531,18 +505,16 @@ test "family: a tab's title is whole beside its close key, one to a line in a na
     debug_assert((y2 > y) == (at.3 == 1) && (at.3 == 1 || x2 > x), tag + ": columns")
     let (cx, cy, cw, ch) = match r.at("Close tab 1") { Some(b) => b; None => panic(tag + ": no close key") }
     debug_assert(cw >= 44.0 && ch >= 44.0 && cx + cw <= x + w + 0.5, tag + ": the close key is \{cw}x\{ch}")
-    if at.3 == 1 {
-      let (tx, _, tw, _) = match r.t.rect_of(title) { Some(b) => b; None => panic(tag + ": the title is cut") }
-      debug_assert(tx + tw <= cx + 0.5, tag + ": the title runs under the close key")
-    }
+    let (_, ty, _, _) = match r.t.rect_of(title) { Some(b) => b; None => panic(tag + ": the title is cut") }
+    debug_assert(ty >= cy + ch - 0.5 && !mobile_audit::words_cut(r.t, title), tag + ": the title runs under the close key")
     r.t.tap(cx + cw / 2.0, cy + ch / 2.0)
     r.rest()
     debug_assert(r.state.manager.v.tabs.length() == 2 && r.state.shell_tab.untracked() == 1, tag + ": the key closes, never opens")
     r.state.select_shell_tab(0)
     r.rest()
-    r.go("tap More\nwait 600\ntap Move to Another Space\nwait 600")
-    for name in ["Work", "Design", "Personal"] { debug_assert(r.t.rect_of(name) is Some(_), tag + ": " + name + " is cut") }
-    r.sound(tag + " move")
+    r.go("tap More\nwait 600")
+    for name in ["Work", "Design", "Personal"] { debug_assert(!mobile_audit::words_cut(r.t, name), tag + ": " + name + " is cut") }
+    r.sound(tag + " tray")
     r.t.dispose()
   }
 }
@@ -665,6 +637,31 @@ test "family: unused tabs put away while the saved ones are read go once they ar
   r.t.dispose()
 }
 
+test "family: while the saved tabs are read no keyboard comes unasked: none over a tab that comes back, one where none does" {
+  for how in ["a tab", "none", "failed"] {
+    // (as the host starts it: the app made, then its saved tabs sent for, before a frame is drawn)
+    let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    let r = family_rig(pages=0, boot=fn(state) { state.attach_persist_worker(pw); debug_assert(state.request_persisted_load(), "load") })
+    let field = r.state.normal_search_field
+    debug_assert(r.shows("Cancel") && !field.focused(), how + ": the keyboard came while they are read")
+    match how {
+      "a tab" => r.comes("space-personal")
+      "none" => { r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(None))); r.rest() }
+      _ => { r.state.handle_persist_event(PersistEv::LoadedState(1, Err("unreadable"))); r.rest() }
+    }
+    debug_assert(field.focused() == (how != "a tab"), how + ": the keyboard is \{if field.focused() { "up" } else { "away" }}")
+    r.t.dispose()
+    assert_all_views_closed(r.t, how)
+  }
+  // Asked for, it comes at once.
+  let (r, _) = family_loading()
+  r.state.select_shell_tab(1)
+  r.rest()
+  r.go("tap New Tab\nwait 600")
+  debug_assert(r.state.normal_search_field.focused() && r.state.state_load_phase() is Loading(_), "New Tab brings no keyboard")
+  r.t.dispose()
+}
+
 test "family: a search begun while the saved tabs are read goes on over them, in its own field, and opens its own tab" {
   for how in ["typed", "New Tab"] {
     let (r, _) = family_loading()
@@ -748,13 +745,12 @@ test "family: a double tap is one: the second is no answer to what the first bro
           r.t.tap(x + w / 2.0, y + h / 2.0)
           r.rest()
         }
-        twice("Move to Another Space")
-        debug_assert(s.tab_by_id(id) is Some(t) && t.space_id == Some("space-work"), "\{frames}: it moved with no Space chosen")
-        // (at once after, the second is on the card's bare ground as it turns, which `MorphTray` takes for its shade)
-        if !r.shows("Move to Space") { debug_assert(frames == 0, "\{frames}: the tray is gone"); r.go("tap More\nwait 600\ntap Move to Another Space\nwait 600") }
-        twice(to)
+        twice("Move to " + to)
         debug_assert(s.space_store.v.active_space_id == "space-work" && s.active_tab_id() != Some(id), "\{to} \{frames}: the second tap answered")
-        // (Personal's card stands where Go There comes; Design's where the answers leave bare ground, as above)
+        // (in the very frame of the first, the second falls on the tray as it turns, which shuts it)
+        if frames == 0 && !r.shows("Moved to " + to) { r.t.dispose(); continue }
+        // (Personal's name stands where Go There comes; at Design's the second may be on the card's bare ground as it turns,
+        // which `MorphTray` takes for its shade)
         if to == "Personal" {
           debug_assert(r.shows("Go There"), "\{to} \{frames}: the answers are gone")
           r.press("Go There")
@@ -789,9 +785,9 @@ test "family: Undo lasts as long as its toast, held or not, and goes with it" {
   }
 }
 
-///| How much the search's `Cancel` is seen (0 to 1) and where it stands.
+///| How much the search's `Go` is seen (0 to 1) and where it stands.
 fn FamilyRig::search_seen(self : FamilyRig) -> (Double, Double) {
-  for word in self.t.words() { if word.0 == "Cancel" { return (word.5, word.2) } }
+  for word in self.t.words() { if word.0 == "Go" { return (word.5, word.2) } }
   (0.0, 0.0)
 }
 
@@ -936,14 +932,13 @@ test "family: the page's menu acts on the page as it is by then, gone on to anot
 
 test "family: the page's menu and its choice of a Space go with their page, the word that it moved stays" {
   for way in ["another", "closed", "incognito"] {
-    for step in ["menu", "move", "done", "at once"] {
+    for step in ["menu", "done", "at once"] {
       let r = family_rig()
       let s = r.state
       let tag = way + ", " + step
       let was = match s.active_tab_id() { Some(id) => id; None => panic("no tab") }
       r.press("More")
-      if step == "move" || step == "done" { r.press("Move to Another Space") }
-      if step == "done" { r.press("Design") }
+      if step == "done" { r.press("Move to Design") }
       let copy = r.at("Copy Link")
       match way {
         "another" => { let _ = s.open_url("https://incoming.example.org") }
@@ -953,11 +948,75 @@ test "family: the page's menu and its choice of a Space go with their page, the 
       // (pressed before it has gone: it does nothing to the page that came)
       if step == "at once" && copy is Some((x, y, w, h)) { r.t.tap(x + w / 2.0, y + h / 2.0) }
       r.rest()
-      debug_assert(!r.shows("Copy Link") && !r.shows("Move to Space") && r.shows("Moved to Design") == (step == "done"), tag + ": what the tray says")
+      debug_assert(!r.shows("Copy Link") && !r.shows("Move to Design") && r.shows("Moved to Design") == (step == "done"), tag + ": what the tray says")
       debug_assert(r.t.clipboard() == "", tag + ": copied " + r.t.clipboard())
       if step == "done" { r.press("Go There"); debug_assert(s.active_tab_id() == Some(was), tag + ": gone to another") }
       r.t.dispose()
       assert_all_views_closed(r.t, tag)
     }
+  }
+}
+
+///| Whether the cat's picture `key` is drawn.
+fn FamilyRig::cat(self : FamilyRig, key~ : String = family_cat_key) -> Bool {
+  for d in self.t.drawn() { if d.image is Some(x) && x.0 == key && d.alpha > 0.0 { return true } }
+  false
+}
+
+test "family: the cat is there where there is nothing else to look at, looks down at what is typed, and is never over a page" {
+  let r = family_rig()
+  debug_assert(!r.cat(), "none over a page read")
+  r.press("More")
+  debug_assert(!r.cat(), "none with its tray")
+  r.press("Close")
+  r.press("3 tabs")
+  debug_assert(!r.cat(), "none among tabs")
+  r.press("New Tab")
+  debug_assert(r.cat(), "an empty search")
+  r.t.type_text("harbour")
+  r.rest()
+  debug_assert(!r.cat() && r.cat(key=family_cat_down_key) && r.cat(key=family_cat_paws_key), "it holds on to the suggestions and looks down")
+  r.press("Clear")
+  debug_assert(r.cat() && !r.cat(key=family_cat_down_key) && !r.cat(key=family_cat_paws_key), "emptied, it is back")
+  r.t.type_text("harbour")
+  r.rest()
+  r.press("Cancel")
+  r.press("3 tabs")
+  r.press("Personal")
+  debug_assert(r.cat() && r.shows("No tabs in Personal"), "a Space with no tabs")
+  r.press("Incognito")
+  debug_assert(r.cat() && r.shows("No tabs in Incognito") && !r.shows("Personal"), "Incognito's plate, its Spaces away")
+  r.press("Settings")
+  r.rest()
+  r.t.dispose()
+}
+
+test "family: keys, the track, cards that close in or come, and Undo all go on the compositor, nothing laid out on the way" {
+  for w in [393.0, 375.0] {
+    let r = family_rig(w~, at=1)
+    let mid = fn(name : String) -> (Double, Double) { match r.at(name) { Some((x, y, w, h)) => (x + w / 2.0, y + h / 2.0); None => panic("not there: " + name) } }
+    let goes = fn(label : String, does : () -> Unit) {
+      let changed : Array[Bool] = []
+      let laid = mobile_audit::motion_laid(r.t, does, frames=40, changed~)
+      debug_assert(laid.length() > 3, "\{label}: \{laid.length()} frames is no motion")
+      if mobile_audit::motion_fault(laid, exempt=0, changed~, opens=1) is Some(f) { panic(label + ": " + f) }
+      r.rest()
+      mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label~)
+    }
+    let (kx, ky) = mid("New Tab")
+    goes("a key down", fn() { r.t.press_at(kx, ky) })
+    r.t.release(kx, ky + 400.0)
+    r.rest()
+    let (cx, cy) = mid("Close tab 1")
+    goes("the others close in", fn() { r.t.tap(cx, cy) })
+    let (ux, uy) = mid("Undo")
+    goes("it comes back", fn() { r.t.tap(ux, uy) })
+    debug_assert(r.shows("Tab 3, Field guide"), "all three again")
+    let (ix, iy) = mid("Incognito")
+    goes("the track", fn() { r.t.tap(ix, iy) })
+    let (sx, sy) = mid("Spaces")
+    goes("and back, turned round on its way", fn() { r.t.tap(sx, sy); let _ = mobile_audit::walk_on(r.t, 3); r.t.tap(ix, iy); let _ = mobile_audit::walk_on(r.t, 3); r.t.tap(sx, sy) })
+    debug_assert(r.shows("Tab 1, Autumn light in the old town"), "back with the tabs")
+    r.t.dispose()
   }
 }

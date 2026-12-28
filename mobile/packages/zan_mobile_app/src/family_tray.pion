@@ -1,5 +1,5 @@
-///| The page itself: the web view, the reading bar under it, and the one tray that turns from the page's menu into
-///| moving it to another Space.
+///| The page itself: the web view on its card in the frame, the bar of keys under it, and the one tray of what is done to
+///| the page, a track among it that moves it to another Space.
 
 import "invar_icons"
 import "mobile_core"
@@ -9,10 +9,8 @@ import "signals"
 import "ui"
 import "view"
 
-///| How tall the reading bar is (a capsule: its 44pt buttons stand 6 in, concentric with its ends).
-let family_bar_h : Double = 56.0
-///| How tall a card of the page's tray is: 12 over a 24pt glyph, 8, its name, 12 under.
-let family_action_h : Double = 76.0
+///| How tall a key of the page's tray is, its lip with it: 12 over a 24pt glyph, 6, its name, 10 under.
+let family_action_h : Double = 80.0
 
 #render_thread
 fn family_browse(v : view::View, s : FamilyState) -> Unit {
@@ -56,22 +54,21 @@ fn family_search_layer(room : view::View, s : FamilyState, moves : Bool) -> Unit
 
 #render_thread
 fn family_reading(v : view::View, s : FamilyState) -> Unit {
+  let skin = s.skin
   // (while the page's own field has the keyboard the bar gives its room to the page)
-  let typing = fn() { v.keyboard_inset() > 0.0 }
-  let _ = v.padding(view::Live::By(fn() {
-    (mobile_tokens::safe_left(v), mobile_tokens::safe_top(v), mobile_tokens::safe_right(v), if typing() { 0.0 } else { family_foot(v) })
-  }))
-  family_page_banner(v, s.app)
-  family_sync_banner(v, s.app)
-  let _ = v.box(fn(stage) {
-    let _ = stage.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
-    stage.switch_by(fn() { s.app.active_stage_key() }, fn(pane, key) {
+  family_frame(v, barred=fn() { v.keyboard_inset() <= 0.0 }, card=fn(card) {
+    family_paper(card, s)
+    let _ = card.ground(view::Live::By(fn() { if (s.dark)() { retro_paper_dark.foot } else { retro_white } }))
+    family_page_banner(card, s.app)
+    family_sync_banner(card, s.app)
+    let bannered = card.memo(fn() { let k = s.app.active_banner_key(); k != "" && k != "input" || s.app.sync_banner_key() != "" })
+    card.switch_by(fn() { s.app.active_stage_key() }, fn(pane, key) {
       let _ = pane.fill()
       let colon = key.index_of(":")
       if colon < 0 { return }
       let id = key.slice(0, colon)
       match s.app.browser_for(id) {
-        Some(nv) => { let _ = ui::native(pane, nv, kept=true).fill() }
+        Some(nv) => { let r = retro_frame_r; let _ = ui::native(pane, nv, corners=fn() { let head = if bannered() { 0.0 } else { r }; (head, head, r, r) }, kept=true).fill() }
         None => {
           let _ = mobile_ui::EmptyState(
             pane, icon=invar_icons::globe(), title=fn() { "Page didn't open" },
@@ -81,28 +78,23 @@ fn family_reading(v : view::View, s : FamilyState) -> Unit {
         }
       }
     })
-  })
-  v.show(fn() { !typing() }, at_once=true, fn(foot) {
-    let _ = foot.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = family_bar_side(v); (x, mobile_tokens::sp_8, x, 0.0) }))
-    family_reading_bar(foot, s)
-  })
-}
-
-#render_thread
-fn family_reading_bar(foot : view::View, s : FamilyState) -> Unit {
-  let _ = mobile_ui::Surface(foot, kind=.Floating, radius=.Half(family_bar_h), children=fn(bar) {
-    let _ = bar.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_bar_h))).pad_xy(mobile_tokens::sp_6, 0.0)
-    let _ = mobile_ui::IconButton(bar, icon=invar_icons::chevron_left(), label=fn() { "Back" }, kind=.Plain, disabled=fn() { !(s.tab() is Some(t) && t.can_go_back) }, on_press=fn() { s.web_back() })
-    let site = fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } }
+  }, bar=fn(bar) {
+    // (under the tray the keys are gone: none looks out from behind its corners)
+    let way = mobile_tokens::way_on(bar, fn() { !s.tray.is_open() }, spec=mobile_tokens::m_snap, back=mobile_tokens::m_leave, reach=mobile_tokens::sp_12, reduced_fade_ms=120.0)
+    let _ = bar.alpha(view::Live::By(fn() { way.shown(bar) }))
+    let back = bar.memo(fn() { s.tab() is Some(t) && t.can_go_back })
+    retro_icon_key(bar, icon=invar_icons::arrow_left(), label=fn() { "Back" }, w=family_back_w, disabled=fn() { !back() }, on_press=fn() { s.web_back() })
+    let site = bar.memo(fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } })
     let _ = bar.box(fn(mid) {
-      let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
-      let _ = mobile_ui::Pressable(mid, label=site, description=fn() { "Search or enter website" }, on_press=fn() { s.search(new_tab=false) }, children=fn(name) {
-        let _ = name.center().height(view::Live::Is(Some(mobile_tokens::round_btn)))
-        let _ = mobile_ui::Label(name, text=site, style=.Subheadline, weight=mobile_tokens::w_medium, centered=true, lines=.One)
+      let _ = mid.grow(1.0).shrink(1.0).width(0.0)
+      let _ = mobile_ui::Pressable(mid, label=site, description=fn() { "Search or enter website" }, on_press=fn() { s.search(new_tab=false) }, feel=.None, children=fn(groove) {
+        let held = fn() { mobile_ui::pressable_held(groove) }
+        let _ = retro_groove(groove, retro_key_h / 2.0, fn() { if held() { 0x1F1F22FFL } else { retro_pit } }).center().height(retro_key_h).pad_xy(mobile_tokens::sp_8, 0.0)
+        retro_words(groove, site, .Subheadline, fn() { retro_white })
       })
     })
-    let _ = mobile_ui::IconButton(bar, icon=invar_icons::more_horizontal(), label=fn() { "More" }, kind=.Plain, on_press=fn() { s.tray.open(family_menu_step(s)) })
-    family_tab_count(bar, s, .Plain)
+    retro_icon_key(bar, icon=invar_icons::more_horizontal(), label=fn() { "More" }, on_press=fn() { s.tray.open(family_menu_step(s)) })
+    family_tab_count(bar, s, skin)
   })
 }
 
@@ -113,7 +105,7 @@ fn family_banner(host : view::View, text : () -> String, action : String, run : 
   .padding(view::Live::Is((mobile_tokens::page_x, mobile_tokens::sp_4, mobile_tokens::chrome_x, mobile_tokens::sp_4)))
   let _ = host.box(fn(msg) {
     let _ = msg.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
-    let _ = mobile_ui::Footnote(msg, text~, lines=.One)
+    let _ = mobile_ui::Label(msg, text~, style=.Footnote, weight=mobile_tokens::w_semibold, lines=.One)
   })
   let _ = mobile_ui::Button(host, label=fn() { action }, kind=.Secondary, size=.S, on_press=run)
 }
@@ -134,18 +126,15 @@ fn family_sync_banner(v : view::View, app : MobileAppState) -> Unit {
   })
 }
 
-///| A thing to do with the page: its glyph over its name on a card as full as a Space's (`mobile_ui::ActionStrip`'s are
-///| 60pt tall), three to a line while the names are whole.
+///| A thing to do with the page: its glyph over its name on a key, three to a line while the names are whole.
 #render_thread
-fn family_action(row : view::View, name : String, icon : invar_icons::Icon, run : () -> Unit) -> Unit {
+fn family_action(row : view::View, name : String, icon : invar_icons::Icon, skin : () -> RetroSkin, run : () -> Unit) -> Unit {
   let _ = row.box(fn(cell) {
-    let _ = cell.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(family_share_w(family_wide(row), 66.0, mobile_tokens::sp_8)) }))
-    let _ = mobile_ui::Pressable(cell, label=fn() { name }, on_press=run, children=fn(press) {
-      let _ = mobile_ui::Surface(press, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(card) {
-        let _ = card.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(family_action_h))).center().gap(view::Live::Is(mobile_tokens::sp_8)).pad_xy(mobile_tokens::sp_2, mobile_tokens::sp_12)
-        let _ = mobile_ui::Glyph(card, name=icon, size=mobile_tokens::g_24, optical=true)
-        let _ = mobile_ui::Label(card, text=fn() { name }, style=.Subheadline, weight=mobile_tokens::w_medium, centered=true, lines=.One)
-      })
+    let _ = cell.shrink(0.0).width(view::Live::By(fn() { Some(family_share_w(family_wide(row), 66.0, mobile_tokens::sp_8)) }))
+    let _ = retro_key(cell, skin~, h=family_action_h - retro_lip, r=mobile_tokens::r_m + mobile_tokens::sp_4, label=fn() { name }, on_press=run, children=fn(cap) {
+      let _ = cap.center().gap(mobile_tokens::sp_6).pad_xy(mobile_tokens::sp_2, mobile_tokens::sp_8)
+      let _ = mobile_ui::Glyph(cap, name=icon, size=mobile_tokens::g_24, ink_by=fn() { skin().ink }, weight=.Semibold, optical=true)
+      retro_words(cap, fn() { name }, .Footnote, fn() { skin().ink })
     })
   })
 }
@@ -153,46 +142,49 @@ fn family_action(row : view::View, name : String, icon : invar_icons::Icon, run 
 fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
   mobile_ui::TrayStep::new("menu", said=fn() { "Page menu" }, build=fn(v, host) {
     let (id, incognito) = match s.app.manager.v.active_tab() { Some(t) => (t.id, t.incognito); None => return }
+    let skin = family_skin(s.app.space_store.v.active_space())
     // (done to the page as it is by then, and to no other)
     let act = fn(does : (mobile_core::MobileTab) -> Unit) -> () -> Unit { fn() { host.close(); if s.app.manager.v.active_tab() is Some(t) && t.id == id { does(t) } } }
     let _ = mobile_ui::TrayPane(v, title=fn() { "Page" }, close=fn() { host.close() }, children=fn(body) {
       let _ = body.box(fn(row) {
-        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).wraps(view::Live::Is(Some(mobile_tokens::sp_8)))
-        family_action(row, "Share", invar_icons::share_up(), act(fn(tab) {
+        let _ = row.row(true).gap(mobile_tokens::sp_8).wraps(view::Live::Is(Some(mobile_tokens::sp_8)))
+        family_action(row, "Share", invar_icons::share_up(), fn() { skin }, act(fn(tab) {
           if !ui::share(tab.url, "", "", "".to_bytes()) { s.toasts.show(.Failure, fn() { "Sharing is not available" }) }
         }))
-        family_action(row, "Copy Link", invar_icons::copy(), act(fn(tab) {
+        family_action(row, "Copy Link", invar_icons::copy(), fn() { retro_paper }, act(fn(tab) {
           ui::clipboard_set(tab.url)
           s.toasts.show(.Success, fn() { "Link copied" })
         }))
-        family_action(row, "Refresh", invar_icons::refresh(), act(fn(_tab) {
+        family_action(row, "Refresh", invar_icons::refresh(), fn() { retro_paper }, act(fn(_tab) {
           match s.app.browser_for(id) {
             Some(nv) if s.app.error_for(id) == "" => nv.reload()
             _ => { let _ = s.app.retry_tab(id) }
           }
         }))
       })
-      if !incognito {
-        family_push_row(body, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
-      }
+      if !incognito { family_moves(body, s, host, id, family_step_guard(v)) }
     })
   })
 }
 
-fn family_move_step(s : FamilyState, id : String) -> mobile_ui::TrayStep {
-  mobile_ui::TrayStep::new("move", said=fn() { "Choose a Space" }, build=fn(v, host) {
-    let ready = family_step_guard(v)
-    let _ = mobile_ui::TrayPane(v, title=fn() { "Move to Space" }, close=fn() { host.close() }, back=fn() { host.back() }, children=fn(body) {
-      let _ = body.box(fn(row) {
-        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).wraps(view::Live::Is(Some(mobile_tokens::sp_12))).padding(view::Live::Is((0.0, mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4)))
-        for space in s.app.space_store.v.spaces {
-          if space.is_incognito() { continue }
-          family_space_card(row, s, space, width=fn() { family_share_w(family_wide(row), family_space_least, mobile_tokens::sp_12) }, on_press=fn() {
-            if !ready() || signals::untracked(fn() { host.step() }) != Some("move") { return }
-            if s.app.manager.v.active_tab_id == Some(id) && s.app.move_tab(id, space.id) { host.push(family_moved_step(s, id, space)) } else { host.close() }
-          })
-        }
-      })
+///| The Space the page is in, the pill of a track of them all: another pressed, the page moves there.
+#render_thread
+fn family_moves(body : view::View, s : FamilyState, host : mobile_ui::TrayHost, id : String, ready : () -> Bool) -> Unit {
+  let spaces : Array[mobile_core::MobileSpace] = []
+  let names : Array[() -> String] = []
+  for space in s.app.space_store.v.spaces { if !space.is_incognito() { spaces.push(space); names.push(fn() { space.title }) } }
+  let home = body.memo(fn() {
+    let store = s.store()
+    let mut at = 0
+    for i in 0..<spaces.length() { for t in store.tabs_in_space(spaces[i].id) { if t.id == id { at = i } } }
+    at
+  })
+  let _ = body.box(fn(at) {
+    let _ = at.padding((0.0, mobile_tokens::sp_8, 0.0, 0.0)).gap(mobile_tokens::sp_8)
+    let _ = family_text(at, fn() { "Space" }, .Subheadline, ink=.Secondary)
+    let _ = retro_track(at, names~, says=fn(i) { "Move to " + spaces[i].title }, chosen=home, on_choose=fn(i) {
+      if !ready() || signals::untracked(fn() { host.step() }) != Some("menu") || i == signals::untracked(home) { return }
+      if s.app.manager.v.active_tab_id == Some(id) && s.app.move_tab(id, spaces[i].id) { host.push(family_moved_step(s, id, spaces[i])) } else { host.close() }
     })
   })
 }
@@ -204,7 +196,7 @@ fn family_step_guard(v : view::View) -> () -> Bool {
   fn() { v.cause_at() - from >= 300.0 }
 }
 
-///| How wide a card is in a tray's row `w` wide: as many to a line, three at most, as are `least` wide, a name whole.
+///| How wide a key is in a row `w` wide: as many to a line, three at most, as are `least` wide, a name whole.
 fn family_share_w(w : Double, least : Double, gap : Double) -> Double {
   let n = ((w + gap) / (least * mobile_tokens::type_scale() + gap)).floor().max(1.0).min(3.0)
   ((w - gap * (n - 1.0)) / n).floor()
@@ -215,11 +207,20 @@ fn family_moved_step(s : FamilyState, id : String, space : mobile_core::MobileSp
   mobile_ui::TrayStep::new("done", said=fn() { "Moved to " + space.title }, build=fn(v, host) {
     let stay = fn() { host.close() }
     let ready = family_step_guard(v)
+    let skin = family_skin(space)
     let _ = v.takes_back(stay).on_key(fn(k) { let ends = k.code == ui::key_escape && k.mods == 0; if ends { stay() }; ends })
-    let _ = mobile_ui::TrayPane(
-      v, title=fn() { "Moved to " + space.title }, close=stay,
-      answers=fn() { [mobile_ui::TrayAnswer::new("Stay", run=fn() { if ready() { stay() } }), mobile_ui::TrayAnswer::new("Go There", kind=.Primary, run=fn() { if ready() { s.select(id); host.close() } })] },
-      children=fn(body) { let _ = mobile_ui::Footnote(body, text=fn() { "The page is now with your other " + space.title + " tabs." }) },
-    )
+    let _ = mobile_ui::TrayPane(v, title=fn() { "Moved to " + space.title }, close=stay, children=fn(body) {
+      let _ = mobile_ui::Footnote(body, text=fn() { "The page is now with your other " + space.title + " tabs." })
+      let _ = body.box(fn(row) {
+        let _ = row.row(true).gap(mobile_tokens::sp_8).padding((0.0, mobile_tokens::sp_12, 0.0, 0.0))
+        let _ = row.box(fn(cell) {
+          let _ = cell.grow(1.0).width(0.0)
+          let _ = retro_key(cell, skin=fn() { retro_dark }, label=fn() { "Stay" }, on_press=fn() { if ready() { stay() } }, children=fn(cap) { retro_words(cap.center(), fn() { "Stay" }, .Callout, fn() { retro_white }) })
+        })
+        retro_arrow_key(row, skin=fn() { skin }, label=fn() { "Go There" }, on_press=fn() { if ready() { s.select(id); host.close() } }, w=family_there_w)
+      })
+    })
   })
 }
+
+let family_there_w : Double = 160.0

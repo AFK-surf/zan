@@ -1,5 +1,5 @@
 ///| The phone's shell: Spaces at the bottom of one stack, the page (search or reading) over it, settings over either.
-///| No tab bar. On an unfolded landscape device the stack stands in two panes: Spaces left, the page right, there for good.
+///| No tab bar. The frame is charcoal at every hour; the paper in it goes light or dark with the person's own choice. On an unfolded landscape device the stack stands in two panes: Spaces left, the page right, there for good.
 
 import "hostapi"
 import "invar_icons"
@@ -31,12 +31,29 @@ struct FamilyState {
   turns : signals::Ref[Bool]
   // (the page stands beside Spaces, no route of the stack: told once the stack stands so, for it is made in one place at a time)
   beside : signals::Signal[Bool]
+  // (the open Space as pages show it, each told once however many ask: its id, its keys' colour, whether paper is dark)
+  here : () -> String
+  skin : () -> RetroSkin
+  dark : () -> Bool
+  // (whether the page shows its search)
+  search_here : () -> Bool
 }
 
-fn FamilyState::new(app : MobileAppState) -> FamilyState {
+///| What all of a page is drawn by (the open Space's colour, light or dark), worked out once a change and told to everything
+///| that wears it: a look, as the theme is, so a broadcast.
+fn family_look[T : Eq](root : view::View, f : () -> T) -> () -> T {
+  let now = signals::detached(fn() { signals::broadcast_computed(fn(_was : Option[T]) -> T { f() }) })
+  root.owns(fn() { now.dispose() })
+  fn() { now.get() }
+}
+
+fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) -> FamilyState {
+  let space = fn() { let _ = app.rev.get(); app.space_store.v.active_space() }
+  let searching = signals::signal(false)
   FamilyState::{
-    app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
-    searching: signals::signal(false), new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
+    app, here: family_look(root, fn() { space().id }), skin: family_look(root, fn() { family_skin(space()) }), dark: family_look(root, fn() { dark() || app.is_incognito() }),
+    search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }), stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
+    searching, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
   }
 }
 
@@ -55,7 +72,7 @@ fn FamilyState::tabs_here(self : FamilyState) -> Array[mobile_core::MobileTab] {
 
 fn FamilyState::tab(self : FamilyState) -> Option[mobile_core::MobileTab] { self.store().tabs.active_tab() }
 
-fn FamilyState::on_search(self : FamilyState) -> Bool { self.searching.get() || self.tab() is None }
+fn FamilyState::on_search(self : FamilyState) -> Bool { (self.search_here)() }
 
 ///| Does what a person asked, which may turn the page to its search or back: that then takes its way there.
 fn FamilyState::turn(self : FamilyState, does : () -> Unit) -> Unit {
@@ -214,17 +231,26 @@ fn family_space_by(s : FamilyState, id : String) -> Option[mobile_core::MobileSp
 ///| The least a Space's colour reads (APCA's `Lc`), `lc_text` and enough over it to be 4.5:1 too.
 let family_accent_least : Double = 66.0
 
-///| A Space's colour, dark or light enough to be read as words on a card (its `Cancel`, its caret, its mark).
+///| A Space's colour, dark or light enough to be read as words on a card (its caret, its mark, its ring).
 fn family_accent(space : mobile_core::MobileSpace, dark : Bool) -> Int64 {
   let (seed, look) = if dark { (space.palette.dark.accent, mobile_tokens::Theme::dark()) } else { (space.palette.light.accent, mobile_tokens::Theme::light()) }
   mobile_tokens::ensure_lc(seed, mobile_ui::surface_fill(look, .Well), family_accent_least)
+}
+
+///| The keys of a Space's own colour.
+fn family_skin(space : mobile_core::MobileSpace) -> RetroSkin { retro_candy(space.palette.light.accent) }
+
+///| `v`'s subtree on paper: light or dark as the person has it, in the open Space's colour.
+fn family_paper(v : view::View, s : FamilyState) -> Unit {
+  let accent = family_look(v, fn() { family_accent(s.space(), (s.dark)()) })
+  mobile_tokens::provide_look(v, fn(look) { look.with_dark((s.dark)()).with_brand(accent()) })
 }
 
 fn family_space_icon(key : String) -> invar_icons::Icon {
   match key {
     "briefcase" => invar_icons::briefcase()
     "palette" => invar_icons::palette()
-    "sparkle" => invar_icons::sparkle()
+    "sparkle" => invar_icons::heart()
     "eye_off" => invar_icons::eye_off()
     _ => invar_icons::folder()
   }
@@ -242,6 +268,14 @@ fn family_host(url : String) -> String {
   let named = rest.slice(rest.slice(0, end).index_of("@") + 1, end)
   let host = if named.starts_with("www.") { named.slice(4, named.length()) } else { named }
   if host == "" { url } else { host }
+}
+
+///| A site's own name, short enough to stand under a key: `docs.example.com` is `docs.example`.
+fn family_name(url : String) -> String {
+  let host = family_host(url)
+  let mut end = 0
+  for i in 0..<host.length() { if host.code_unit_at(i).to_int() == 0x2E { end = i } }
+  if end == 0 || host.contains(":") { host } else { host.slice(0, end) }
 }
 
 ///| The first letter of a page's site, a capital.
@@ -262,12 +296,14 @@ fn family_panes(v : view::View) -> Option[(Double, Double)] {
 
 #render_thread
 fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool) -> Unit {
-  let s = FamilyState::new(app)
-  let is_dark = fn() { dark() || app.is_incognito() }
+  let s = FamilyState::new(root, app, dark)
+  let accent = family_look(root, fn() { family_accent(s.space(), true) })
   mobile_tokens::provide_preset(root, fn() {
-    mobile_tokens::MobilePreset::default().with_cta(.Ink).with_canvas(.OledBlack).with_dark(is_dark()).with_brand(family_accent(s.space(), is_dark()))
+    mobile_tokens::MobilePreset::default().with_faces(heading=.System, body=.System).with_display_weight(.Black).with_finish(.Tactile3D)
+    .with_canvas(.OledBlack).with_dark(true).with_brand(accent())
   })
-  root.reacts(is_dark, hostapi::set_dark)
+  // (what the system shows over the frame is light, whatever the paper is)
+  hostapi::set_dark(true)
   let _ = root.fill()
   let split = root.memo(fn() { family_panes(root) is Some(_) })
   s.settle(signals::untracked(split))
@@ -316,24 +352,31 @@ fn family_push_row(parent : view::View, title : String, value~ : () -> String = 
   }))
 }
 
-///| A site's mark until its own icon can be fetched safely: its first letter.
+///| How many tabs are open, on a key; pressed, it goes to Spaces. Beside a pane that shows them it is not there.
 #render_thread
-fn family_site_mark(parent : view::View, url : String, size : Double) -> Unit {
-  let _ = mobile_ui::Surface(parent, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(box) {
-    let _ = box.fixed(size, size).center().hides(view::Live::Is(true))
-    let _ = family_text(box, fn() { family_letter(url) }, .Title3)
+fn family_tab_count(parent : view::View, s : FamilyState, skin : () -> RetroSkin) -> Unit {
+  parent.show(fn() { !mobile_ui::stack_paned(parent) }, at_once=true, fn(slot) {
+    let count = slot.memo(fn() { s.tabs_here().length() })
+    let _ = slot.shrink(0.0).width(retro_key_h)
+    let _ = retro_key(slot, skin~, label=fn() { let n = count(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, on_press=fn() { s.app.select_shell_tab(1) }, children=fn(cap) {
+      retro_words(cap.center(), fn() { let n = count(); if n > 99 { "99" } else { "\{n}" } }, .Headline, fn() { skin().ink })
+    })
   })
 }
 
-///| How many tabs are open, in a small frame; pressed, it goes to Spaces. Beside a pane that shows them it is not there.
+///| The frame over all of `v`: a card in it and, while `barred`, a bar of keys under that.
 #render_thread
-fn family_tab_count(parent : view::View, s : FamilyState, kind : mobile_ui::IconButtonKind) -> Unit {
-  parent.show(fn() { !mobile_ui::stack_paned(parent) }, at_once=true, fn(slot) {
-    let _ = mobile_ui::IconButton(slot, label=fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, kind~, on_press=fn() { s.app.select_shell_tab(1) }, figure=fn(disc, size, ink) {
-      let _ = disc.box(fn(frame) {
-        let _ = mobile_ui::chosen_ring(frame.fixed(size, size).center(), radius=mobile_tokens::r_xs, width=2.0, ink~)
-        let _ = mobile_ui::Label(frame, text=fn() { let n = s.tabs_here().length(); if n > 99 { "99" } else { "\{n}" } }, style=.Caption1, weight=mobile_tokens::w_semibold, ink~, tabular=true)
-      })
+fn family_frame(v : view::View, card~ : (view::View) -> Unit, barred~ : () -> Bool = fn() { true }, bar~ : (view::View) -> Unit) -> Unit {
+  let _ = v.padding(view::Live::By(fn() {
+    let foot = if v.keyboard_inset() > 0.0 { retro_frame_x } else { family_foot(v) }
+    (mobile_tokens::safe_left(v) + retro_frame_x, mobile_tokens::safe_top(v).max(retro_frame_x), mobile_tokens::safe_right(v) + retro_frame_x, foot)
+  }))
+  let _ = v.box(fn(frame) {
+    let _ = retro_frame(frame).grow(1.0).shrink(1.0)
+    let _ = frame.box(fn(at) { card(at.radius(retro_frame_r).grow(1.0).shrink(1.0)) })
+    frame.show(barred, at_once=true, fn(at) {
+      let p = retro_bar_pad
+      bar(at.row(true).align_items(.Middle).shrink(0.0).gap(p).padding((p, p, p, p)))
     })
   })
 }

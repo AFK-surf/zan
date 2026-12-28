@@ -466,12 +466,12 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     let tab_id = match state.active_tab_id() { Some(id) => id; None => panic(tag + ": expected active tab") }
     let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic(tag + ": expected browser") }
     debug_assert(nv.page_at().0 == "https://zan.bz", tag + ": navigated to zan.bz")
-    // (the bar's buttons are 44 in its 56)
-    let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 28.0 }
+    // (the bar's keys are 48)
+    let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 24.0 }
     let resting_vy1 = match t.view_stands(nv) {
       Some((vx0, vy0, vx1, vy1, shown)) => {
         debug_assert(shown, "\{tag}: browser must be shown")
-        debug_assert(vx0 == 0.0 && vx1 == w, "\{tag}: browser not as wide as the screen: \{vx0}..\{vx1}")
+        debug_assert(vx0 <= 60.0 && vx0 + vx1 == w && (w > h || vx0 == 6.0), "\{tag}: browser not as wide as its frame: \{vx0}..\{vx1}")
         debug_assert((vy0 - safe_top).abs() < 0.6, "\{tag}: browser starts at \{vy0}, not under the status bar \{safe_top}")
         debug_assert((bar_top - vy1 - 8.0).abs() < 0.6, "\{tag}: browser ends \{bar_top - vy1} over the reading bar, not 8")
         vy1
@@ -1381,6 +1381,7 @@ test "settings hides Sync inside About behind default-off toggle, gates runtime 
   debug_assert(uncfg_state.next_sync_wake_delay_ms() is None && !uncfg_state.needs_sync_ticker(), "disabled sync arms 0 timers")
   debug_assert(!uncfg_state.request_sync() && !uncfg_state.tick_sync_scheduler(), "disabled sync blocks request_sync/tick")
   debug_assert(uncfg_state.start_sign_in() is Err(_), "disabled sync blocks start_sign_in")
+  let _ = mobile_audit::walk_on(t0, 60)
   mobile_audit::assert_idle_quiet(t0, label="settings-default-off-idle-quiet")
   mobile_audit::assert_mobile_native(t0, label="settings-top-level-no-sync", android=false)
 

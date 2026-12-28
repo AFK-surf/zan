@@ -266,6 +266,29 @@ pub fn MobileSpaceStore::tabs_in_space(self : MobileSpaceStore, space_id : Strin
   out
 }
 
+///| The Space open now, or in Incognito the one it goes back to.
+pub fn MobileSpaceStore::regular_space_id(self : MobileSpaceStore) -> String { self.active_regular_space_id }
+
+///| Which day a tab was last opened on, as a person counts them.
+#derive(Eq)
+pub enum TabDay { Today; Yesterday; Earlier }
+
+///| `tabs` by the day each was last opened on, the latest day first, none empty; within a day they stand as they came.
+///| `offset_min`: how far local time is ahead of UTC.
+pub fn tabs_by_day(tabs : Array[MobileTab], now_ms : Int64, offset_min : Int) -> Array[(TabDay, Array[MobileTab])] {
+  let day = fn(ms : Int64) -> Double { ((ms.to_double() + offset_min.to_double() * 60000.0) / 86400000.0).floor() }
+  let out : Array[(TabDay, Array[MobileTab])] = []
+  for want in [TabDay::Today, TabDay::Yesterday, TabDay::Earlier] {
+    let of : Array[MobileTab] = []
+    for t in tabs {
+      let ago = day(now_ms) - day(t.last_active_ms)
+      if (if ago <= 0.0 { TabDay::Today } else if ago <= 1.0 { TabDay::Yesterday } else { TabDay::Earlier }) == want { of.push(t) }
+    }
+    if of.length() > 0 { out.push((want, of)) }
+  }
+  out
+}
+
 pub fn MobileSpaceStore::active_space_tab_count(self : MobileSpaceStore) -> Int { self.tabs_in_space(self.active_space_id).length() }
 
 pub fn MobileSpaceStore::cat_stage(self : MobileSpaceStore) -> CatStage {
