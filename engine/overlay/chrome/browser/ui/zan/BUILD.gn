@@ -57,6 +57,7 @@ source_set("zan_switches") {
     "zan_sidebar_mode_policy.h",
     "zan_switches.h",
     "zan_win_layout_policy.h",
+    "zan_auto_archive_policy.h",
     "zan_window_close_policy.h",
     "zan_window_min_size_policy.h",
   ]
