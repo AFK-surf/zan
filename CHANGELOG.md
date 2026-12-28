@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-28
+
+### Added & Improved
+- **Custom keyboard shortcuts (#1596)**: Custom keyboard shortcuts configured in Settings now persist and take effect across both macOS and Windows.
+- **Auto-archive inactive tabs (#1599)**: Adds an opt-in **Auto-Archive Tabs** selector in **Settings → General** (off by default, with `12h`, `24h`, `7d`, and `30d` options) to automatically archive inactive unpinned tabs while skipping active and pinned tabs, tabs playing media, and pages that ask for confirmation before closing.
+- **Drag completed downloads out of Zan (#1602, #1608)**: Drag completed files directly from the sidebar Downloads popover or Library into Finder, Explorer, or other desktop apps on macOS and Windows.
+- **Clean URLs on Super Copy & Mini Player play/pause (#1594, #1598)**: Automatically strips tracking query parameters on Super Copy and sidebar Copy URL/Links, and adds a play/pause button directly to the sidebar mini player card.
+- **Peek & Split View polish (#1285, #1486, #1605)**: Unifies the Peek and Split View header, plays the opening transition in reverse on close, moves smoothly between Peek and Split View without a cut, and removes first-frame and close-frame visual glitches.
+- **Crisper fractional-DPI menus, smoother sidebar & memory fix (#1592, #1601, #1603, #1606)**: Aligns fractional-DPI (125% / 150% / 175%) remote GPU layers to exact texture pixels for sharp context menus and overlays on Windows and macOS, widens the sidebar resize hit target to 8 DIP, restores smooth tab open/close transitions and middle-click close, and eliminates an overlay attach/detach memory retention cycle.
+- **Optional Sync backend foundations (#1569, #1595)**: Adds sync metadata/tombstone persistence, fail-closed inbox validation, and `archivedTabs` LWW merge (Sync remains off by default).
+
+### Engine
+- Rebuilt `darwin-arm64` (`e49013cc`) and `win32-x64` (`e49013cc`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.5-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads). Delta from `0.6.1`: macOS `124.1 MiB` (`130,161,074 B`, 77.5% of full `160.2 MiB`), Windows `74.7 MiB` (`78,369,071 B`, 35.5% of full `210.3 MiB`).
+
 ## [0.6.4] - 2026-12-28
 
 ### Added & Improved
