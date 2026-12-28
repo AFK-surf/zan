@@ -87,6 +87,7 @@ pub fn shell_palette_field_row(
   submitted~ : (String) -> Unit = fn(_s) { () },
   edited? : (String) -> Unit,
   edit? : (ui::FieldEdit) -> Unit,
+  on_paste? : (String) -> String,
   setup~ : (view::View) -> Unit = fn(_v) { () },
   leading_host~ : () -> String = fn() { "" },
   scope_by~ : () -> String = fn() { "" },
@@ -178,6 +179,7 @@ pub fn shell_palette_field_row(
         submitted=submitted,
         edited?=edited,
         edit?=edit,
+        on_paste?=on_paste,
       )
     })
     if show_info {
