@@ -1,5 +1,5 @@
 // Settings → General → Auto-Archive Tabs (`autoArchiveTabsAfter` / `setPref` `zan.auto_archive_tabs_after`).
-// Single-row dropdown trigger + floating menu; older hosts (e.g. 0.6.3) and OTR windows hide the entire group.
+// Single-row dropdown trigger + floating menu; OTR windows and unavailable prefs hide the entire group.
 
 import "lg"
 import "ui"
@@ -26,7 +26,7 @@ fn aa_filter(t : ui::Tester, q : String) -> Unit {
 }
 
 test "auto archive tabs: snapshot decodes all 5 presets and rejects unknown/mistyped values" {
-  debug_assert(parse_snapshot_json(aa_wire(false, "")).auto_archive_tabs_after is None, "older host: None")
+  debug_assert(parse_snapshot_json(aa_wire(false, "")).auto_archive_tabs_after is None, "unavailable pref: None")
   debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"off\"")).auto_archive_tabs_after == Some("off"), "off")
   debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"12h\"")).auto_archive_tabs_after == Some("12h"), "12h")
   debug_assert(parse_snapshot_json(aa_wire(false, ",\"autoArchiveTabsAfter\":\"24h\"")).auto_archive_tabs_after == Some("24h"), "24h")
@@ -40,27 +40,22 @@ test "auto archive tabs: snapshot decodes all 5 presets and rejects unknown/mist
   }
 }
 
-test "auto archive tabs: older host without field and OTR window hide group and search hits" {
+test "auto archive tabs: OTR window hides group and search hits" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let tone = if dark { "dark" } else { "light" }
-      let calls : Array[String] = []
-      let (t, store) = aa_mount(dark, "", calls)
-      debug_assert(t.find("Auto-Archive Tabs") is None, "\{tone}: older host hides group")
-      debug_assert(t.query(view::Role::Button, label="Archive Inactive Tabs: Off") is None, "\{tone}: older host hides dropdown")
+      let otr_calls : Array[String] = []
+      let (t_otr, store_otr) = aa_mount(dark, ",\"autoArchiveTabsAfter\":\"off\"", otr_calls, otr=true)
+      debug_assert(t_otr.find("Auto-Archive Tabs") is None, "\{tone}: OTR hides Auto-Archive Tabs")
+      debug_assert(t_otr.query(view::Role::Button, label="Archive Inactive Tabs: Off") is None, "\{tone}: OTR hides dropdown")
       for q in ["auto-archive", "auto archive", "inactive tabs", "after 12 hours"] {
-        debug_assert(!ov_general_has_match(store, q), "\{tone}: `\{q}` matches nothing on older host")
-        aa_filter(t, q)
-        debug_assert(t.find("Auto-Archive Tabs") is None, "\{tone}: `\{q}` shows no group")
-        debug_assert(t.find("No matching settings in this section") is Some(_), "\{tone}: `\{q}` empty state")
+        debug_assert(!ov_general_has_match(store_otr, q), "\{tone}: OTR `\{q}` matches nothing")
+        aa_filter(t_otr, q)
+        debug_assert(t_otr.find("Auto-Archive Tabs") is None, "\{tone}: OTR `\{q}` shows no group")
+        debug_assert(t_otr.find("No matching settings in this section") is Some(_), "\{tone}: OTR `\{q}` empty state")
       }
-      t.dispose()
+      t_otr.dispose()
     }
-    let otr_calls : Array[String] = []
-    let (t_otr, store_otr) = aa_mount(false, ",\"autoArchiveTabsAfter\":\"off\"", otr_calls, otr=true)
-    debug_assert(t_otr.find("Auto-Archive Tabs") is None, "OTR hides Auto-Archive Tabs")
-    debug_assert(!ov_general_has_match(store_otr, "auto-archive"), "OTR search hides Auto-Archive Tabs")
-    t_otr.dispose()
   })
 }
 
@@ -121,11 +116,11 @@ test "auto archive tabs: dropdown selects all 5 presets, Light+Dark shadow/contr
         debug_assert(t.query(view::Role::Button, label="Archive Inactive Tabs: " + lbl) is Some(_), "\{tone}: trigger updates to \{lbl}")
       }
 
-      // Field removed (downgraded host) hides group again.
-      store.apply_snapshot(parse_snapshot_json(aa_wire(dark, "")))
+      // Pref unavailable hides group again.
+      store.apply_snapshot(parse_snapshot_json(aa_wire(dark, ",\"autoArchiveTabsAfter\":null")))
       t.run_for(300.0)
       t.draw()
-      debug_assert(t.find("Auto-Archive Tabs") is None, "\{tone}: field removed hides group")
+      debug_assert(t.find("Auto-Archive Tabs") is None, "\{tone}: unavailable pref hides group")
       t.dispose()
     }
   })

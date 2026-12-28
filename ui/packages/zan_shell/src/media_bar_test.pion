@@ -739,29 +739,31 @@ test "media bar: paused from bar steps cleanly to another playing tab, and drops
   })
 }
 
-test "media bar: legacy host mixed-version snapshot without canPlayPause/isPlaying hides Play/Pause and keeps Mute intact" {
+test "media bar: non-controllable media tab (canPlayPause=false) hides Play/Pause and keeps Mute intact" {
   let appearance = lg::dark_override()
   with_zan_test_globals(fn() {
+    let pod_uncontrollable = fn(audible : Bool, muted : Bool) -> String {
+      mb_tab(7, mb_podcast, "https://podcasts.example.com/ep12", space="sp-b", audible~, muted~, extra=",\"canPlayPause\":false,\"isPlaying\":false")
+    }
     for w in [190.0, 240.0] {
       let calls : Array[String] = []
       let store = SidebarStore::new(5422, fn(m : String, p : String) {
         if m == "setTabMuted" || m == "setTabMediaPlaying" { calls.push(m + ":" + p) }
       }, fn(_, _, _, _) { () })
-      // Snapshot from an older pinned host: only audible/muted, no canPlayPause/isPlaying keys.
-      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=true, muted=false)], filler=20))
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), pod_uncontrollable(true, false)], filler=20))
       let t = mb_tester(store, w)
       t.run_for(400.0)
-      debug_assert(t.query(view::Role::Group, label="Now Playing") is Some(_), "\{w}pt: legacy host shows bar")
-      debug_assert(t.query(view::Role::Button, label="Pause Now Playing") is None, "\{w}pt: legacy host hides Pause")
-      debug_assert(t.query(view::Role::Button, label="Play Now Playing") is None, "\{w}pt: legacy host hides Play")
-      debug_assert(t.query(view::Role::Button, label="Mute Now Playing") is Some(_), "\{w}pt: legacy host keeps Mute")
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is Some(_), "\{w}pt: non-controllable tab shows bar")
+      debug_assert(t.query(view::Role::Button, label="Pause Now Playing") is None, "\{w}pt: canPlayPause=false hides Pause")
+      debug_assert(t.query(view::Role::Button, label="Play Now Playing") is None, "\{w}pt: canPlayPause=false hides Play")
+      debug_assert(t.query(view::Role::Button, label="Mute Now Playing") is Some(_), "\{w}pt: canPlayPause=false keeps Mute")
       t.click(view::Role::Button, label="Mute Now Playing")
-      debug_assert(calls.join(",") == "setTabMuted:{\"id\":7,\"muted\":true}", "\{w}pt: legacy mute works")
-      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false, muted=true)], filler=20))
+      debug_assert(calls.join(",") == "setTabMuted:{\"id\":7,\"muted\":true}", "\{w}pt: mute works")
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), pod_uncontrollable(false, true)], filler=20))
       t.run_for(400.0)
-      debug_assert(t.query(view::Role::Button, label="Unmute Now Playing") is Some(_), "\{w}pt: legacy unmute visible")
-      debug_assert(t.query(view::Role::Button, label="Play Now Playing") is None, "\{w}pt: legacy muted still hides Play")
-      mb_audit(t, "legacy host \{w}")
+      debug_assert(t.query(view::Role::Button, label="Unmute Now Playing") is Some(_), "\{w}pt: unmute visible")
+      debug_assert(t.query(view::Role::Button, label="Play Now Playing") is None, "\{w}pt: muted non-controllable tab still hides Play")
+      mb_audit(t, "non-controllable media \{w}")
       t.dispose()
     }
   })

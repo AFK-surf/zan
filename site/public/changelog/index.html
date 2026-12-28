@@ -31,6 +31,24 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.5</span>
+        <time class="cl-date" datetime="2026-12-28">December 28, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Custom keyboard shortcuts, Auto-Archive Tabs, drag downloads out of Zan, and Peek &amp; Split View polish</h2>
+      <ul class="cl-items">
+        <li><strong>Custom keyboard shortcuts</strong>: Custom keyboard shortcuts configured in Settings now persist and take effect across both macOS and Windows.</li>
+        <li><strong>Auto-archive inactive tabs</strong>: Adds an opt-in <strong>Auto-Archive Tabs</strong> selector in <strong>Settings → General</strong> (off by default, with <code>12h</code>, <code>24h</code>, <code>7d</code>, and <code>30d</code> options) to automatically archive inactive unpinned tabs while skipping active and pinned tabs, tabs playing media, and pages that ask for confirmation before closing.</li>
+        <li><strong>Drag completed downloads out of Zan</strong>: Drag completed files directly from the sidebar Downloads popover or Library into Finder, Explorer, or other desktop apps on macOS and Windows.</li>
+        <li><strong>Clean URLs on Super Copy &amp; Mini Player play/pause</strong>: Automatically strips tracking query parameters on Super Copy and sidebar Copy URL/Links, and adds a play/pause button directly to the sidebar mini player card.</li>
+        <li><strong>Peek &amp; Split View polish</strong>: Unifies the Peek and Split View header, plays the opening transition in reverse on close, moves smoothly between Peek and Split View without a cut, and removes first-frame and close-frame visual glitches.</li>
+        <li><strong>Crisper fractional-DPI menus, smoother sidebar &amp; memory fix</strong>: Aligns fractional-DPI (125% / 150% / 175%) remote GPU layers to exact texture pixels for sharp context menus and overlays on Windows and macOS, widens the sidebar resize hit target to 8 DIP, restores smooth tab open/close transitions and middle-click close, and eliminates an overlay attach/detach memory retention cycle.</li>
+        <li><strong>Optional Sync backend foundations</strong>: Adds sync metadata/tombstone persistence, fail-closed inbox validation, and <code>archivedTabs</code> LWW merge (Sync remains off by default).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.4">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.4</span>
