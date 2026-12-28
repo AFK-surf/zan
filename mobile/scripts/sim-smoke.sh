@@ -360,6 +360,41 @@ def check_ascii_url(url):
     return True, "ok"
 
 
+def find_forbidden_in_decoded(node, forbidden_substrings, path="$"):
+    """Recursively scan decoded JSON string keys and values for forbidden substrings."""
+    hits = []
+    if not forbidden_substrings:
+        return hits
+    stack = [(path, node)]
+    while stack:
+        cur_path, cur = stack.pop()
+        if isinstance(cur, str):
+            for sub in forbidden_substrings:
+                if sub and sub in cur:
+                    hits.append((cur_path, sub))
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    for sub in forbidden_substrings:
+                        if sub and sub in k:
+                            hits.append((f"{cur_path}.{k} (key)", sub))
+                stack.append((f"{cur_path}.{k}", v))
+        elif isinstance(cur, list):
+            for idx, item in enumerate(cur):
+                stack.append((f"{cur_path}[{idx}]", item))
+    return hits
+
+
+def check_incognito_tabs_field(container, label, errors):
+    if "incognito_tabs" not in container:
+        return
+    val = container["incognito_tabs"]
+    if not isinstance(val, list):
+        errors.append(f"mobile_state.json '{label}' must be an empty list, got {type(val).__name__}")
+    elif len(val) > 0:
+        errors.append(f"mobile_state.json leaked {len(val)} {label} entries")
+
+
 def verify_artifacts(
     state_json_path,
     log_path,
@@ -395,95 +430,182 @@ def verify_artifacts(
         if not isinstance(doc, dict):
             errors.append("mobile_state.json root must be a JSON object")
         else:
-            # 1. Incognito leak checks
-            incog_list = doc.get("incognito_tabs")
-            if isinstance(incog_list, list) and len(incog_list) > 0:
-                errors.append(f"mobile_state.json leaked {len(incog_list)} incognito_tabs entries")
-            active_id = doc.get("active_tab_id")
-            if isinstance(active_id, str) and active_id.startswith("incog-"):
-                errors.append(f"mobile_state.json leaked incognito active_tab_id={active_id!r}")
+            V1_ROOT_KEYS = ("tab_snapshot", "version", "spaces", "active_space_id", "startup_surface")
+            LEGACY_TOP_KEYS = ("tabs", "archived_tabs", "active_tab_id")
+
+            # 1. Whole-snapshot forbidden substring (raw + decoded JSON strings/keys) & top-level incognito checks
+            reported_subs = set()
             for sub in forbidden_substrings:
                 if sub and sub in raw_state:
                     errors.append(f"mobile_state.json leaked forbidden substring {sub!r}")
+                    reported_subs.add(sub)
+            for hit_path, sub in find_forbidden_in_decoded(doc, forbidden_substrings):
+                if sub not in reported_subs:
+                    errors.append(f"mobile_state.json leaked forbidden substring {sub!r} at {hit_path}")
+                    reported_subs.add(sub)
+            check_incognito_tabs_field(doc, "incognito_tabs", errors)
+            top_active_id = doc.get("active_tab_id")
+            if isinstance(top_active_id, str) and top_active_id.startswith("incog-"):
+                errors.append(f"mobile_state.json leaked incognito active_tab_id={top_active_id!r}")
 
-            tabs = doc.get("tabs")
-            archived = doc.get("archived_tabs", [])
-            if not isinstance(tabs, list):
-                errors.append("mobile_state.json 'tabs' must be a list")
-                tabs = []
-            if not isinstance(archived, list):
-                errors.append("mobile_state.json 'archived_tabs' must be a list")
-                archived = []
+            tab_doc = None
+            tabs_label = "tabs"
+            archived_label = "archived_tabs"
+            settings_label = "settings"
 
-            seen_ids = set()
-            for bucket_name, bucket in (("tabs", tabs), ("archived_tabs", archived)):
-                for idx, tab in enumerate(bucket):
-                    if not isinstance(tab, dict):
-                        errors.append(f"{bucket_name}[{idx}] is not an object")
-                        continue
-                    raw_tid = tab.get("id")
-                    if not isinstance(raw_tid, str) or not raw_tid.strip():
-                        errors.append(f"{bucket_name}[{idx}] has missing or empty id: {raw_tid!r}")
-                        tid = ""
-                    else:
-                        tid = raw_tid
-                        if tid in seen_ids:
-                            errors.append(f"{bucket_name}[{idx}] has duplicate tab id: {tid!r}")
-                        seen_ids.add(tid)
-                    url = tab.get("url")
-                    title = tab.get("title")
-                    url_s = url if isinstance(url, str) else ""
-                    title_s = title if isinstance(title, str) else ""
-                    if tid.startswith("incog-") or tab.get("incognito") is True:
-                        errors.append(f"mobile_state.json leaked incognito tab in {bucket_name}[{idx}]: id={tid!r}")
-                    ok_url, url_msg = check_ascii_url(url_s)
-                    if not ok_url:
-                        errors.append(f"{bucket_name}[{idx}] ({tid}) bad url: {url_msg}")
-                    if not title_s.strip():
-                        errors.append(f"{bucket_name}[{idx}] ({tid}) has empty title")
-                    elif title_s.strip() == url_s.strip() or title_s.strip().startswith(("http://", "https://")):
+            is_v1 = any(k in doc for k in V1_ROOT_KEYS)
+            if is_v1:
+                # v1 MobileSpaceStore snapshot format: strictly forbid mixed legacy top-level keys
+                for legacy_key in LEGACY_TOP_KEYS:
+                    if legacy_key in doc:
                         errors.append(
-                            f"{bucket_name}[{idx}] ({tid}) title is still a URL (real <title> not loaded): {title_s!r}"
+                            f"mobile_state.json v1 snapshot must not contain legacy top-level '{legacy_key}'"
                         )
-
-            # 2. Expected normal tabs exact count, exact full URL match, and active_tab_id check
-            if len(tabs) != len(expected_tabs):
-                errors.append(
-                    f"expected exactly {len(expected_tabs)} normal tabs in mobile_state.json, got {len(tabs)}"
-                )
-            used_indices = set()
-            last_matched_id = None
-            for exp_url, exp_title in expected_tabs:
-                matched = None
-                matched_idx = None
-                for idx, tab in enumerate(tabs):
-                    if idx in used_indices or not isinstance(tab, dict):
-                        continue
-                    url_val = tab.get("url")
-                    if isinstance(url_val, str) and url_val == exp_url:
-                        matched = tab
-                        matched_idx = idx
-                        break
-                if matched is None:
-                    errors.append(
-                        f"expected normal tab with exact URL {exp_url!r} not found in mobile_state.json tabs"
-                    )
-                    last_matched_id = None
+                ver = doc.get("version")
+                if type(ver) is not int or ver != 1:
+                    errors.append(f"mobile_state.json v1 snapshot 'version' must be integer 1, got {ver!r}")
+                spaces = doc.get("spaces")
+                seen_space_ids = set()
+                if not isinstance(spaces, list) or len(spaces) == 0:
+                    errors.append("mobile_state.json v1 snapshot 'spaces' must be a non-empty list")
                 else:
-                    used_indices.add(matched_idx)
-                    tid = matched.get("id")
-                    last_matched_id = tid if isinstance(tid, str) and tid.strip() else None
-                    got_title = matched.get("title") if isinstance(matched.get("title"), str) else ""
-                    if got_title != exp_title:
-                        errors.append(
-                            f"tab {tid!r} ({matched.get('url')!r}) title mismatch: "
-                            f"got {got_title!r}, expected {exp_title!r}"
-                        )
-            if expected_tabs and last_matched_id is not None:
-                if doc.get("active_tab_id") != last_matched_id:
+                    for s_idx, sp in enumerate(spaces):
+                        if not isinstance(sp, dict):
+                            errors.append(f"spaces[{s_idx}] is not an object")
+                            continue
+                        sid = sp.get("id")
+                        if not isinstance(sid, str) or not sid.strip():
+                            errors.append(f"spaces[{s_idx}] has missing or empty id: {sid!r}")
+                        else:
+                            if sid == "space-incognito":
+                                errors.append(f"mobile_state.json leaked incognito space in spaces[{s_idx}]: id={sid!r}")
+                            if sid in seen_space_ids:
+                                errors.append(f"spaces[{s_idx}] has duplicate space id: {sid!r}")
+                            seen_space_ids.add(sid)
+                        if sp.get("kind") == "incognito":
+                            errors.append(f"mobile_state.json leaked incognito space in spaces[{s_idx}]: kind='incognito'")
+                        if sp.get("is_incognito") is True:
+                            errors.append(f"mobile_state.json leaked incognito space in spaces[{s_idx}]: is_incognito=true")
+
+                active_space_id = doc.get("active_space_id")
+                if active_space_id == "space-incognito":
+                    errors.append("mobile_state.json leaked incognito active_space_id='space-incognito'")
+                elif not isinstance(active_space_id, str) or not active_space_id.strip():
                     errors.append(
-                        f"active_tab_id mismatch: got {doc.get('active_tab_id')!r}, expected {last_matched_id!r}"
+                        f"mobile_state.json v1 snapshot 'active_space_id' must be a non-empty string, got {active_space_id!r}"
                     )
+                elif seen_space_ids and active_space_id not in seen_space_ids:
+                    errors.append(
+                        f"mobile_state.json v1 snapshot 'active_space_id' {active_space_id!r} not found in spaces"
+                    )
+
+                raw_tab_snap = doc.get("tab_snapshot")
+                if not isinstance(raw_tab_snap, dict):
+                    errors.append("mobile_state.json 'tab_snapshot' must be a JSON object")
+                else:
+                    tab_doc = raw_tab_snap
+                    tabs_label = "tab_snapshot.tabs"
+                    archived_label = "tab_snapshot.archived_tabs"
+                    settings_label = "tab_snapshot.settings"
+                    check_incognito_tabs_field(tab_doc, "tab_snapshot.incognito_tabs", errors)
+                    snap_active_id = tab_doc.get("active_tab_id")
+                    if isinstance(snap_active_id, str) and snap_active_id.startswith("incog-"):
+                        errors.append(
+                            f"mobile_state.json leaked incognito tab_snapshot.active_tab_id={snap_active_id!r}"
+                        )
+            elif "tabs" in doc:
+                # Legacy flat TabManager snapshot format (strictly no v1 keys present)
+                tab_doc = doc
+            else:
+                errors.append(
+                    "mobile_state.json must contain either v1 'tab_snapshot' object or legacy top-level 'tabs' list"
+                )
+
+            if tab_doc is not None:
+                if "settings" in tab_doc and not isinstance(tab_doc["settings"], dict):
+                    errors.append(f"mobile_state.json '{settings_label}' must be a JSON object")
+                tabs = tab_doc.get("tabs")
+                archived = tab_doc.get("archived_tabs", [])
+                if not isinstance(tabs, list):
+                    errors.append(f"mobile_state.json '{tabs_label}' must be a list")
+                    tabs = []
+                if not isinstance(archived, list):
+                    errors.append(f"mobile_state.json '{archived_label}' must be a list")
+                    archived = []
+
+                seen_ids = set()
+                for bucket_name, bucket in ((tabs_label, tabs), (archived_label, archived)):
+                    for idx, tab in enumerate(bucket):
+                        if not isinstance(tab, dict):
+                            errors.append(f"{bucket_name}[{idx}] is not an object")
+                            continue
+                        raw_tid = tab.get("id")
+                        if not isinstance(raw_tid, str) or not raw_tid.strip():
+                            errors.append(f"{bucket_name}[{idx}] has missing or empty id: {raw_tid!r}")
+                            tid = ""
+                        else:
+                            tid = raw_tid
+                            if tid in seen_ids:
+                                errors.append(f"{bucket_name}[{idx}] has duplicate tab id: {tid!r}")
+                            seen_ids.add(tid)
+                        url = tab.get("url")
+                        title = tab.get("title")
+                        url_s = url if isinstance(url, str) else ""
+                        title_s = title if isinstance(title, str) else ""
+                        if (
+                            tid.startswith("incog-")
+                            or tab.get("incognito") is True
+                            or tab.get("space_id") == "space-incognito"
+                        ):
+                            errors.append(f"mobile_state.json leaked incognito tab in {bucket_name}[{idx}]: id={tid!r}")
+                        ok_url, url_msg = check_ascii_url(url_s)
+                        if not ok_url:
+                            errors.append(f"{bucket_name}[{idx}] ({tid}) bad url: {url_msg}")
+                        if not title_s.strip():
+                            errors.append(f"{bucket_name}[{idx}] ({tid}) has empty title")
+                        elif title_s.strip() == url_s.strip() or title_s.strip().startswith(("http://", "https://")):
+                            errors.append(
+                                f"{bucket_name}[{idx}] ({tid}) title is still a URL (real <title> not loaded): {title_s!r}"
+                            )
+
+                # 2. Expected normal tabs exact count, exact full URL match, and active_tab_id check
+                if len(tabs) != len(expected_tabs):
+                    errors.append(
+                        f"expected exactly {len(expected_tabs)} normal tabs in mobile_state.json, got {len(tabs)}"
+                    )
+                used_indices = set()
+                last_matched_id = None
+                for exp_url, exp_title in expected_tabs:
+                    matched = None
+                    matched_idx = None
+                    for idx, tab in enumerate(tabs):
+                        if idx in used_indices or not isinstance(tab, dict):
+                            continue
+                        url_val = tab.get("url")
+                        if isinstance(url_val, str) and url_val == exp_url:
+                            matched = tab
+                            matched_idx = idx
+                            break
+                    if matched is None:
+                        errors.append(
+                            f"expected normal tab with exact URL {exp_url!r} not found in mobile_state.json tabs"
+                        )
+                        last_matched_id = None
+                    else:
+                        used_indices.add(matched_idx)
+                        tid = matched.get("id")
+                        last_matched_id = tid if isinstance(tid, str) and tid.strip() else None
+                        got_title = matched.get("title") if isinstance(matched.get("title"), str) else ""
+                        if got_title != exp_title:
+                            errors.append(
+                                f"tab {tid!r} ({matched.get('url')!r}) title mismatch: "
+                                f"got {got_title!r}, expected {exp_title!r}"
+                            )
+                if expected_tabs and last_matched_id is not None:
+                    if tab_doc.get("active_tab_id") != last_matched_id:
+                        errors.append(
+                            f"active_tab_id mismatch: got {tab_doc.get('active_tab_id')!r}, expected {last_matched_id!r}"
+                        )
 
     # 3. Log checks (non-empty required; zero fatal patterns)
     if log_path:
@@ -844,6 +966,72 @@ def run_self_test():
             "next_id": 3,
         }
 
+    def make_valid_v1_state():
+        return {
+            "version": 1,
+            "spaces": [
+                {
+                    "id": "space-work",
+                    "title": "Work",
+                    "icon_key": "briefcase",
+                    "kind": "regular",
+                    "palette": {
+                        "light": {"canvas_bg": 0xF6F7FCFF, "glow_points": [], "accent": 0x4B6BFFFF, "card_border": 0x4B6BFF38},
+                        "dark": {"canvas_bg": 0x0E111AFF, "glow_points": [], "accent": 0x7895FFFF, "card_border": 0x7895FF4D},
+                    },
+                    "pinned_sites": [],
+                },
+                {
+                    "id": "space-design",
+                    "title": "Design",
+                    "icon_key": "palette",
+                    "kind": "regular",
+                    "palette": {
+                        "light": {"canvas_bg": 0xF4FBF9FF, "glow_points": [], "accent": 0x12A594FF, "card_border": 0x12A59438},
+                        "dark": {"canvas_bg": 0x0C1716FF, "glow_points": [], "accent": 0x4CD9C4FF, "card_border": 0x4CD9C44D},
+                    },
+                    "pinned_sites": [{"url": "https://example.com/design", "title": "Design System"}],
+                },
+            ],
+            "active_space_id": "space-design",
+            "tab_snapshot": {
+                "tabs": [
+                    {
+                        "id": "tab-1",
+                        "url": url_a,
+                        "title": "Zan Smoke Page A",
+                        "last_active_ms": 1798387000001,
+                        "space_id": "space-work",
+                    },
+                    {
+                        "id": "tab-2",
+                        "url": url_b,
+                        "title": "Zan Smoke Page B",
+                        "last_active_ms": 1798387000002,
+                        "space_id": "space-design",
+                    },
+                ],
+                "archived_tabs": [
+                    {
+                        "id": "tab-0",
+                        "url": "http://10.0.2.2:18080/archived-doc",
+                        "title": "Archived Doc",
+                        "last_active_ms": 1798300000000,
+                        "archived_at_ms": 1798386000000,
+                        "space_id": "space-work",
+                    }
+                ],
+                "active_tab_id": "tab-2",
+                "settings": {
+                    "open_to": "search",
+                    "search_engine": "google",
+                    "archive_after": "24h",
+                    "sync_feature_enabled": False,
+                },
+                "next_id": 3,
+            },
+        }
+
     with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-selftest-") as td:
         state_p = os.path.join(td, "mobile_state.json")
         log_p = os.path.join(td, "smoke.log")
@@ -854,7 +1042,7 @@ def run_self_test():
             with open(log_p, "w", encoding="utf-8") as f:
                 f.write(log_text)
 
-        # 0. Positive cases: valid state + benign page_error=0 / empty / null / unrelated-app ANR log lines + WebView 133 boundary
+        # 0a. Positive case (legacy flat snapshot): valid state + benign page_error=0 / empty / null / unrelated-app ANR + WebView 133
         benign_log = (
             "I/ZanMobile: started\n"
             "I/ZanMobile: page_error = 0\n"
@@ -866,8 +1054,14 @@ def run_self_test():
         )
         write_case(make_valid_state(), benign_log)
         errs = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="133.0.6943.137")
-        assert not errs, f"Positive case (WebView 133 boundary + benign page_error=0 + GMS ANR) failed: {errs}"
-        print("[self-test] PASS positive: valid 2 normal tabs + 0 incognito + benign page_error=0/null + unrelated GMS ANR allowed + WebView 133")
+        assert not errs, f"Positive legacy case (WebView 133 boundary + benign page_error=0 + GMS ANR) failed: {errs}"
+        print("[self-test] PASS positive (legacy-flat): valid 2 normal tabs + 0 incognito + benign page_error=0/null + WebView 133")
+
+        # 0b. Positive case (v1 MobileSpaceStore snapshot): real schema (multi-space + tabs + archived_tabs + settings.open_to)
+        write_case(make_valid_v1_state(), benign_log)
+        errs_v1 = verify_artifacts(state_p, log_p, expected, forbidden, "ios")
+        assert not errs_v1, f"Positive v1 MobileSpaceStore case failed: {errs_v1}"
+        print("[self-test] PASS positive (v1-spaces): valid version=1 multi-space + tabs + archived_tabs + aligned active_space_id")
 
         # WebView dumpsys parser: Current trusted, Preferred-only rejected, 132/133 boundary
         pkg, ver, maj = parse_webview_version(
@@ -937,6 +1131,101 @@ def run_self_test():
         s = make_valid_state(); s["tabs"][0]["url"] = "http://10.0.2.2:18080/page-a-other"
         negatives.append(("path-suffix-spoof", s, "clean log\n", "136.0.7103.60", "exact URL"))
 
+        # 6h. v1 MobileSpaceStore negative cases: incognito leaks, missing/bad tab_snapshot, version/spaces corruption
+        s = make_valid_v1_state()
+        s["spaces"].append({"id": "space-incognito", "title": "Incognito", "icon_key": "eye_off", "kind": "regular"})
+        negatives.append(("v1-space-incognito-id", s, "clean log\n", "136.0.7103.60", "leaked incognito space"))
+        s = make_valid_v1_state()
+        s["spaces"].append({"id": "space-secret", "title": "Secret", "icon_key": "eye_off", "kind": "incognito"})
+        negatives.append(("v1-space-incognito-kind", s, "clean log\n", "136.0.7103.60", "kind='incognito'"))
+        s = make_valid_v1_state()
+        s["spaces"][0]["is_incognito"] = True
+        negatives.append(("v1-space-is-incognito-flag", s, "clean log\n", "136.0.7103.60", "is_incognito=true"))
+        s = make_valid_v1_state()
+        s["active_space_id"] = "space-incognito"
+        negatives.append(("v1-active-space-incognito", s, "clean log\n", "136.0.7103.60", "leaked incognito active_space_id"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["tabs"].append(
+            {"id": "incog-1", "url": "http://10.0.2.2:18080/private-page", "title": "Private", "last_active_ms": 1798387000003}
+        )
+        negatives.append(("v1-tab-snapshot-incog-id", s, "clean log\n", "136.0.7103.60", "leaked incognito tab"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["active_tab_id"] = "incog-9"
+        negatives.append(("v1-tab-snapshot-incog-active", s, "clean log\n", "136.0.7103.60", "leaked incognito tab_snapshot.active_tab_id"))
+        s = make_valid_v1_state()
+        s["spaces"][0]["pinned_sites"].append({"url": "http://10.0.2.2:18080/incognito", "title": "Leak"})
+        negatives.append(("v1-forbidden-substring", s, "clean log\n", "136.0.7103.60", "leaked forbidden substring"))
+        s = make_valid_v1_state()
+        del s["tab_snapshot"]["tabs"]
+        negatives.append(("v1-tab-snapshot-missing-tabs", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.tabs' must be a list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"] = []
+        negatives.append(("v1-tab-snapshot-not-object", s, "clean log\n", "136.0.7103.60", "'tab_snapshot' must be a JSON object"))
+        s = make_valid_v1_state()
+        s["version"] = 2
+        negatives.append(("v1-bad-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["version"] = 1.0
+        negatives.append(("v1-float-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["version"] = True
+        negatives.append(("v1-bool-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["spaces"] = []
+        negatives.append(("v1-empty-spaces", s, "clean log\n", "136.0.7103.60", "'spaces' must be a non-empty list"))
+        s = make_valid_v1_state()
+        s["active_space_id"] = "space-nonexistent"
+        negatives.append(("v1-missing-active-space", s, "clean log\n", "136.0.7103.60", "not found in spaces"))
+        s = make_valid_v1_state()
+        del s["active_space_id"]
+        negatives.append(("v1-absent-active-space", s, "clean log\n", "136.0.7103.60", "'active_space_id' must be a non-empty string"))
+        s = make_valid_v1_state()
+        s["tabs"] = [{"id": "incog-hidden", "url": "http://10.0.2.2:18080/hidden", "title": "Hidden"}]
+        negatives.append(("v1-mixed-top-tabs", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'tabs'"))
+        s = make_valid_v1_state()
+        s["archived_tabs"] = []
+        negatives.append(("v1-mixed-top-archived", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'archived_tabs'"))
+        s = make_valid_v1_state()
+        s["active_tab_id"] = "tab-2"
+        negatives.append(("v1-mixed-top-active-tab", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'active_tab_id'"))
+        s = make_valid_state()
+        s["spaces"] = [{"id": "space-work", "title": "Work", "kind": "regular"}]
+        negatives.append(("legacy-mixed-spaces", s, "clean log\n", "136.0.7103.60", "must not contain legacy top-level 'tabs'"))
+        s = make_valid_state()
+        s["version"] = 2
+        negatives.append(("legacy-mixed-version", s, "clean log\n", "136.0.7103.60", "'version' must be integer 1"))
+        s = make_valid_v1_state()
+        s["incognito_tabs"] = {"secret": 1}
+        negatives.append(("v1-top-incog-object", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["incognito_tabs"] = None
+        negatives.append(("v1-top-incog-null", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["incognito_tabs"] = {"secret": 1}
+        negatives.append(("v1-nested-incog-object", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["incognito_tabs"] = None
+        negatives.append(("v1-nested-incog-null", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.incognito_tabs' must be an empty list"))
+        s = make_valid_state()
+        s["incognito_tabs"] = {"secret": 1}
+        negatives.append(("legacy-top-incog-object", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_state()
+        s["incognito_tabs"] = None
+        negatives.append(("legacy-top-incog-null", s, "clean log\n", "136.0.7103.60", "'incognito_tabs' must be an empty list"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["settings"] = []
+        negatives.append(("v1-bad-settings", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.settings' must be a JSON object"))
+        s = make_valid_v1_state()
+        s["tab_snapshot"]["settings"] = None
+        negatives.append(("v1-null-settings", s, "clean log\n", "136.0.7103.60", "'tab_snapshot.settings' must be a JSON object"))
+        s = make_valid_state()
+        s["settings"] = []
+        negatives.append(("legacy-bad-settings", s, "clean log\n", "136.0.7103.60", "'settings' must be a JSON object"))
+        s = make_valid_state()
+        s["settings"] = None
+        negatives.append(("legacy-null-settings", s, "clean log\n", "136.0.7103.60", "'settings' must be a JSON object"))
+        negatives.append(("unrecognized-empty-object", {}, "clean log\n", "136.0.7103.60", "either v1 'tab_snapshot' object or legacy"))
+
         for name, st, lg, wv, needle in negatives:
             write_case(st, lg)
             errs = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version=wv)
@@ -948,6 +1237,19 @@ def run_self_test():
                     f"ERROR: negative test '{name}' failed with unexpected reason: {joined!r} (expected {needle!r})"
                 )
             print(f"[self-test] PASS negative ({name}): rejected -> {errs[0]}")
+
+        # 6i. JSON-escaped forbidden substring tests (e.g. "zan-\u0069ncognito") for both v1 and legacy
+        for fmt_name, base_obj in (("v1-escaped-forbidden", make_valid_v1_state()), ("legacy-escaped-forbidden", make_valid_state())):
+            raw_escaped = json.dumps(base_obj)[:-1] + ', "note": "zan-\\u0069ncognito"}'
+            with open(state_p, "w", encoding="utf-8") as f:
+                f.write(raw_escaped)
+            with open(log_p, "w", encoding="utf-8") as f:
+                f.write("clean log\n")
+            errs = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+            assert errs and "leaked forbidden substring 'zan-incognito'" in " | ".join(errs), (
+                f"{fmt_name} failed to catch escaped forbidden substring: {errs}"
+            )
+            print(f"[self-test] PASS negative ({fmt_name}): rejected -> {errs[0]}")
 
         # 7. Server request-log checks: relaunch reload + incognito visit + HTTP 500 + wrong path
         req_log_p = os.path.join(td, "smoke-server.log")
