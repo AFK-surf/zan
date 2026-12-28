@@ -318,6 +318,15 @@ pub fn MobileAppState::dispose(self : MobileAppState) -> Unit {
 
 pub fn MobileAppState::active_tab_id(self : MobileAppState) -> Option[String] { let _ = self.rev.get(); self.manager.v.active_tab_id }
 pub fn MobileAppState::is_incognito(self : MobileAppState) -> Bool { let _ = self.rev.get(); self.manager.v.incognito_mode }
+pub fn MobileAppState::should_exclude_from_capture(self : MobileAppState) -> Bool {
+  let _ = self.rev.get()
+  self.manager.v.incognito_mode ||
+  self.space_store.v.active_space().is_incognito() ||
+  match self.manager.v.active_tab() {
+    Some(t) => t.incognito
+    None => false
+  }
+}
 pub fn MobileAppState::archived_count(self : MobileAppState) -> Int { let _ = self.rev.get(); self.manager.v.archived_tabs.length() }
 pub fn MobileAppState::browser_for(self : MobileAppState, id : String) -> Option[ui::NativeView] { match self.find_slot(id) { Some(s) => Some(s.view); None => None } }
 pub fn MobileAppState::active_search_field(self : MobileAppState) -> ui::Field { if self.manager.v.incognito_mode { self.incognito_search_field.v } else { self.normal_search_field } }
@@ -565,6 +574,25 @@ pub fn MobileAppState::set_incognito(self : MobileAppState, on : Bool) -> Unit {
   self.bump()
 }
 
+pub fn MobileAppState::close_incognito_space(self : MobileAppState) -> Unit {
+  let dropped : Array[String] = []
+  for s in self.slots {
+    if !s.persistent && !dropped.contains(s.tab_id) { dropped.push(s.tab_id) }
+  }
+  for tid in self.incog_partitions {
+    if !dropped.contains(tid) { dropped.push(tid) }
+  }
+  for t in self.manager.v.incognito_tabs {
+    if !dropped.contains(t.id) { dropped.push(t.id) }
+  }
+  for tid in dropped { self.close_slot(tid, drop_incognito=true) }
+  self.clear_incognito_field()
+  let _ = self.space_store.v.close_incognito_space()
+  self.set_input_error("")
+  self.ensure_active_slot()
+  self.bump()
+}
+
 pub fn MobileAppState::archive_tab(self : MobileAppState, id : String) -> Bool {
   let prev_active = self.manager.v.active_tab_id
   let prev_space = self.regular_space_id()
@@ -623,7 +651,11 @@ pub fn MobileAppState::swipe_right(self : MobileAppState, id : String) -> mobile
     ClosedIncognito(tid) => {
       self.close_slot(tid, drop_incognito=true)
       if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
-      if self.manager.v.incognito_tabs.length() == 0 { self.clear_incognito_field() }
+      if self.manager.v.incognito_tabs.length() == 0 {
+        self.clear_incognito_field()
+        let _ = self.space_store.v.close_incognito_space()
+        self.ensure_active_slot()
+      }
       self.bump()
     }
     NoOp => ()
@@ -1468,19 +1500,122 @@ fn schedule_sync_wake(
   }, later=true)
 }
 
+let pending_capture_clear : signals::Ref[Bool] = signals::ref_new(false)
+
+#render_thread
+fn cancel_shield_retry(
+  retry_armed : signals::Ref[Bool],
+  retry_cancel : signals::Ref[() -> Unit],
+) -> Unit {
+  retry_armed.v = false
+  let stop = retry_cancel.v
+  retry_cancel.v = fn() { }
+  stop()
+}
+
+#render_thread
+fn schedule_shield_retry(
+  root : view::View,
+  state : MobileAppState,
+  shield_confirmed : signals::Signal[Bool],
+  shield_maybe_active : signals::Ref[Bool],
+  retry_armed : signals::Ref[Bool],
+  retry_cancel : signals::Ref[() -> Unit],
+  set_exclude_capture : (Int, Bool) -> Bool,
+) -> Unit {
+  if retry_armed.v || !root.alive() { return }
+  retry_armed.v = true
+  let due = root.cause_at() + 200.0
+  retry_cancel.v = root.at_moment_active(due, fn() {
+    retry_armed.v = false
+    retry_cancel.v = fn() { }
+    if !root.alive() { return }
+    sync_exclude_capture(
+      root, state, shield_confirmed, shield_maybe_active, retry_armed, retry_cancel, set_exclude_capture,
+    )
+  }, later=true)
+}
+
+#render_thread
+fn sync_exclude_capture(
+  root : view::View,
+  state : MobileAppState,
+  shield_confirmed : signals::Signal[Bool],
+  shield_maybe_active : signals::Ref[Bool],
+  retry_armed : signals::Ref[Bool],
+  retry_cancel : signals::Ref[() -> Unit],
+  set_exclude_capture : (Int, Bool) -> Bool,
+) -> Unit {
+  if !root.alive() { return }
+  let want = signals::untracked(fn() { state.should_exclude_from_capture() })
+  if want {
+    if shield_confirmed.untracked() {
+      cancel_shield_retry(retry_armed, retry_cancel)
+      return
+    }
+    shield_maybe_active.v = true
+    if set_exclude_capture(0, true) {
+      shield_confirmed.set(true)
+      cancel_shield_retry(retry_armed, retry_cancel)
+    } else {
+      shield_confirmed.set(false)
+      schedule_shield_retry(
+        root, state, shield_confirmed, shield_maybe_active, retry_armed, retry_cancel, set_exclude_capture,
+      )
+    }
+  } else {
+    shield_confirmed.set(false)
+    if !shield_maybe_active.v {
+      cancel_shield_retry(retry_armed, retry_cancel)
+      return
+    }
+    if set_exclude_capture(0, false) {
+      shield_maybe_active.v = false
+      pending_capture_clear.v = false
+      cancel_shield_retry(retry_armed, retry_cancel)
+    } else {
+      shield_maybe_active.v = true
+      schedule_shield_retry(
+        root, state, shield_confirmed, shield_maybe_active, retry_armed, retry_cancel, set_exclude_capture,
+      )
+    }
+  }
+}
+
 ///| Builds the Zan Mobile walking skeleton UI rooted at `root`.
 #render_thread
-pub fn app_root_with_state(root : view::View, state : MobileAppState, dark~ : () -> Bool = ui::system_dark) -> Unit {
+pub fn app_root_with_state(
+  root : view::View,
+  state : MobileAppState,
+  dark~ : () -> Bool = ui::system_dark,
+  set_exclude_capture~ : (Int, Bool) -> Bool = ui::window_set_exclude_from_capture,
+) -> Unit {
   let wake_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
   let stop_sync_wake = fn() {
     let stop = wake_cancel.v
     wake_cancel.v = fn() { }
     stop()
   }
+  let shield_confirmed : signals::Signal[Bool] = signals::signal(false)
+  let shield_maybe_active : signals::Ref[Bool] = signals::ref_new(pending_capture_clear.v)
+  let shield_retry_armed : signals::Ref[Bool] = signals::ref_new(false)
+  let shield_retry_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
   let _ = root.owns(fn() {
     stop_sync_wake()
+    cancel_shield_retry(shield_retry_armed, shield_retry_cancel)
     state.dispose()
+    if shield_maybe_active.v || shield_confirmed.untracked() {
+      let ok = set_exclude_capture(0, false)
+      shield_confirmed.set(false)
+      shield_maybe_active.v = false
+      pending_capture_clear.v = !ok
+    }
   })
+  root.reacts(fn() { state.should_exclude_from_capture() }, fn(_) {
+    sync_exclude_capture(
+      root, state, shield_confirmed, shield_maybe_active, shield_retry_armed, shield_retry_cancel, set_exclude_capture,
+    )
+  }, at_start=true)
   root.reacts(fn() { state.sync_wake_key() }, fn(key) {
     if key == "" {
       stop_sync_wake()
@@ -1490,7 +1625,17 @@ pub fn app_root_with_state(root : view::View, state : MobileAppState, dark~ : ()
       stop_sync_wake()
     }
   }, at_start=true)
-  root.reacts(ui::app_visible, fn(visible) { state.on_app_visibility_change(visible) }, at_start=false)
+  root.reacts(ui::app_visible, fn(visible) {
+    state.on_app_visibility_change(visible)
+    if visible {
+      let want = signals::untracked(fn() { state.should_exclude_from_capture() })
+      if want != shield_confirmed.untracked() || (!want && shield_maybe_active.v) {
+        sync_exclude_capture(
+          root, state, shield_confirmed, shield_maybe_active, shield_retry_armed, shield_retry_cancel, set_exclude_capture,
+        )
+      }
+    }
+  }, at_start=false)
   mobile_tokens::provide_preset(root, fn() { mobile_tokens::MobilePreset::default().with_tab_bar(.Floating, labels=true).with_dark(dark()) })
   root.reacts(dark, hostapi::set_dark)
   let tabs = [
@@ -1500,14 +1645,22 @@ pub fn app_root_with_state(root : view::View, state : MobileAppState, dark~ : ()
   ]
   let _ = mobile_ui::MobileShell(
     root.fill(), tabs=fn() { tabs }, selected=fn() { state.shell_tab.get() }, on_select=fn(i) { state.select_shell_tab(i) },
-    root=fn(page, at) { if at == 0 { browse_page(page, state) } else if at == 1 { tabs_page(page, state) } else { settings_page(page, state) } },
+    root=fn(page, at) {
+      if at == 0 {
+        browse_page(page, state, shield_confirmed)
+      } else if at == 1 {
+        tabs_page(page, state, shield_confirmed)
+      } else {
+        settings_page(page, state)
+      }
+    },
   )
 }
 
 pub fn app_root(root : view::View) -> Unit { app_root_with_state(root, MobileAppState::new()) }
 
 #render_thread
-fn browse_page(v : view::View, state : MobileAppState) -> Unit {
+fn browse_page(v : view::View, state : MobileAppState, shield_confirmed : signals::Signal[Bool]) -> Unit {
   let _ = mobile_ui::NavPage(
     v, title=fn() { if state.is_incognito() { "Private" } else { "Zan" } }, mode=.Inline, scrolls=false,
     children=fn(page) {
@@ -1518,15 +1671,30 @@ fn browse_page(v : view::View, state : MobileAppState) -> Unit {
           (mobile_tokens::safe_left(col) + mobile_tokens::sp_16, top, mobile_tokens::safe_right(col) + mobile_tokens::sp_16, bottom)
         }))
         col.switch_by(
-          fn() { if state.is_incognito() { state.incog_field_gen.get() } else { 0 } },
+          fn() {
+            if state.should_exclude_from_capture() && !shield_confirmed.get() {
+              -1
+            } else if state.is_incognito() {
+              state.incog_field_gen.get()
+            } else {
+              0
+            }
+          },
           fn(bar, gen) {
             let _ = bar.shrink(view::Live::Is(0.0))
+            if gen < 0 { return }
             let field = if gen == 0 { state.normal_search_field } else { state.incognito_search_field.v }
             let _ = mobile_ui::SearchField(bar, field=field, placeholder=fn() { if gen == 0 { "Search or enter website" } else { "Private search or website" } }, on_submit=fn(raw) { let _ = state.submit_input(raw) })
           },
         )
         col.switch_by(
-          fn() { state.active_banner_key() },
+          fn() {
+            if state.should_exclude_from_capture() && !shield_confirmed.get() {
+              ""
+            } else {
+              state.active_banner_key()
+            }
+          },
           fn(bar, key) {
             let _ = bar.shrink(view::Live::Is(0.0))
             if key == "" { return }
@@ -1568,27 +1736,41 @@ fn browse_page(v : view::View, state : MobileAppState) -> Unit {
         )
         let _ = col.box(fn(stage) {
           let _ = stage.fill()
-          stage.switch_by(fn() { state.active_stage_key() }, fn(pane, key) {
-            let _ = pane.fill()
-            if key == "" {
-              let _ = pane.center()
-              let _ = mobile_ui::Footnote(pane, text=fn() { "Search or enter a website to begin." })
-              return
-            }
-            let colon = key.index_of(":")
-            let id = if colon >= 0 { key.slice(0, colon) } else { key }
-            match state.browser_for(id) {
-              Some(nv) => { let _ = ui::native(pane, nv, kept=true).fill() }
-              None => {
-                let _ = pane.center().gap(view::Live::Is(mobile_tokens::sp_12))
-                let _ = mobile_ui::Footnote(pane, text=fn() {
-                  let e = state.error_for(id)
-                  if e != "" { e } else { "Could not open page." }
-                })
-                let _ = mobile_ui::Button(pane, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(id) })
+          stage.switch_by(
+            fn() {
+              if state.should_exclude_from_capture() && !shield_confirmed.get() {
+                "__shield_pending__"
+              } else {
+                state.active_stage_key()
               }
-            }
-          })
+            },
+            fn(pane, key) {
+              let _ = pane.fill()
+              if key == "__shield_pending__" {
+                let _ = pane.center()
+                let _ = mobile_ui::Footnote(pane, text=fn() { "Enabling privacy protection..." })
+                return
+              }
+              if key == "" {
+                let _ = pane.center()
+                let _ = mobile_ui::Footnote(pane, text=fn() { "Search or enter a website to begin." })
+                return
+              }
+              let colon = key.index_of(":")
+              let id = if colon >= 0 { key.slice(0, colon) } else { key }
+              match state.browser_for(id) {
+                Some(nv) => { let _ = ui::native(pane, nv, kept=true).fill() }
+                None => {
+                  let _ = pane.center().gap(view::Live::Is(mobile_tokens::sp_12))
+                  let _ = mobile_ui::Footnote(pane, text=fn() {
+                    let e = state.error_for(id)
+                    if e != "" { e } else { "Could not open page." }
+                  })
+                  let _ = mobile_ui::Button(pane, label=fn() { "Retry" }, kind=.Secondary, size=.S, on_press=fn() { let _ = state.retry_tab(id) })
+                }
+              }
+            },
+          )
         })
       })
     },
@@ -1596,7 +1778,7 @@ fn browse_page(v : view::View, state : MobileAppState) -> Unit {
 }
 
 #render_thread
-fn tabs_page(v : view::View, state : MobileAppState) -> Unit {
+fn tabs_page(v : view::View, state : MobileAppState, shield_confirmed : signals::Signal[Bool]) -> Unit {
   let _ = mobile_ui::NavPage(
     v, title=fn() { "Tabs" }, mode=.Inline,
     children=fn(page) {
@@ -1606,8 +1788,17 @@ fn tabs_page(v : view::View, state : MobileAppState) -> Unit {
         let _ = mobile_ui::Button(r, label=fn() { "New Tab" }, size=.M, on_press=fn() { let _ = state.open_url("https://example.com", title="New Tab") })
         let _ = mobile_ui::Button(r, label=fn() { "Archive Stale" }, kind=.Secondary, size=.M, on_press=fn() { let _ = state.run_auto_archive() })
       })
+      page.switch_by(
+        fn() { if state.should_exclude_from_capture() && !shield_confirmed.get() { 1 } else { 0 } },
+        fn(host, blocked) {
+          if blocked == 0 { return }
+          let _ = host.padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_12, mobile_tokens::sp_16, mobile_tokens::sp_12)))
+          let _ = mobile_ui::Footnote(host, text=fn() { "Enabling privacy protection..." })
+        },
+      )
       page.each(
-        fn() { state.visible_tab_ids() }, fn(id) { id },
+        fn() { if state.should_exclude_from_capture() && !shield_confirmed.get() { [] } else { state.visible_tab_ids() } },
+        fn(id) { id },
         fn(row_host, id_sig) {
           let _ = mobile_ui::ListRow(
             row_host,

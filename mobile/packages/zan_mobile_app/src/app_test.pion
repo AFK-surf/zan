@@ -2285,3 +2285,463 @@ test "R5 P2: run_auto_archive while on TabGrid preserves shell_tab=1 and TabGrid
   debug_assert(s2.shell_tab.get() == 1 && s2.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "post-Loading run_auto_archive keeps TabGrid")
   t2.dispose()
 }
+
+fn exclude_capture_events(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for ev in t.window_lifecycle() {
+    if ev.starts_with("window_exclude_capture:") {
+      out.push(ev)
+    }
+  }
+  out
+}
+
+fn make_tester_with_shield(
+  state : MobileAppState,
+  set_exclude_capture : (Int, Bool) -> Bool,
+  android~ : Bool = false,
+) -> ui::Tester {
+  let t = ui::Tester::tree(
+    fn(root) {
+      app_root_with_state(
+        root,
+        state,
+        dark=fn() { false },
+        set_exclude_capture=set_exclude_capture,
+      )
+    },
+    w=390.0, h=844.0, platform=if android { 2 } else { 1 }, words_over_held=false,
+  )
+  t.frame()
+  t
+}
+
+test "DoD #4: window_set_exclude_from_capture normal path regression on iOS and Android" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/home", "Home", 100L)
+  let seed_raw = seed.snapshot_json()
+
+  for android in [false, true] {
+    let tag = if android { "android" } else { "ios" }
+    let now = signals::ref_new(1000L)
+    let state = MobileAppState::new(clock=fn() { now.v })
+    let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    state.attach_persist_worker(pw)
+    let t = make_tester(state, android=android)
+
+    // 1. Cold start normal mode -> false and zero unnecessary host calls.
+    debug_assert(!state.should_exclude_from_capture(), tag + ": normal cold start false")
+    debug_assert(exclude_capture_events(t).length() == 0, tag + ": normal cold start emits 0 host calls")
+
+    // 5. Loading phase -> must not erroneously enable; normal restore keeps 0 host calls.
+    debug_assert(state.request_persisted_load(), tag + ": request persisted load")
+    debug_assert(state.state_load_phase() is StateLoadPhase::Loading(_), tag + ": in Loading phase")
+    t.frame()
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture(), tag + ": Loading stays false")
+    debug_assert(exclude_capture_events(t).length() == 0, tag + ": Loading emits no host call")
+
+    state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+    t.frame()
+    debug_assert(state.state_load_phase() == StateLoadPhase::Ready, tag + ": Ready after load")
+    debug_assert(!state.should_exclude_from_capture(), tag + ": Ready normal stays false")
+    debug_assert(exclude_capture_events(t).length() == 0, tag + ": Ready normal emits no host call")
+
+    // 2. Empty incognito enter & exit -> single true then single false.
+    state.set_incognito(true)
+    t.frame()
+    debug_assert(state.should_exclude_from_capture(), tag + ": empty incognito true")
+    let ev1 = exclude_capture_events(t)
+    debug_assert(ev1.length() == 1 && ev1[0] == "window_exclude_capture:0:1", tag + ": enter empty incognito emits single true")
+
+    // 3. Inside incognito: open tabs, switch tabs, type/submit, multiple frames -> stays true with 0 duplicate calls.
+    let p1 = state.open_url("https://private.example.com/1", title="P1")
+    let p2 = state.open_url("https://private.example.com/2", title="P2")
+    t.frame()
+    let p1_nv = match state.browser_for(p1.id) { Some(v) => v; None => panic(tag + ": p1 view") }
+    state.select_tab(p1.id)
+    t.frame()
+    debug_assert(t.view_stands(p1_nv) is Some(_), tag + ": confirmed shield mounts incognito browser immediately")
+    state.active_search_field().set("private query")
+    let _ = state.submit_input("private.example.com/next")
+    t.frame()
+    t.frame()
+    t.frame()
+    debug_assert(state.should_exclude_from_capture(), tag + ": stays true across incognito activity")
+    debug_assert(exclude_capture_events(t).length() == 1, tag + ": no duplicate host calls while staying true")
+
+    // 4a. Return to normal Space -> immediately false.
+    state.set_incognito(false)
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture(), tag + ": normal space restores false")
+    let ev2 = exclude_capture_events(t)
+    debug_assert(ev2.length() == 2 && ev2[1] == "window_exclude_capture:0:0", tag + ": return to normal emits false")
+
+    // 4b. Re-enter incognito -> true; closing non-last incognito tab stays true; closing last incognito tab -> immediately false.
+    state.select_tab(p1.id)
+    t.frame()
+    let ev3 = exclude_capture_events(t)
+    debug_assert(ev3.length() == 3 && ev3[2] == "window_exclude_capture:0:1", tag + ": re-enter incognito emits true")
+
+    debug_assert(state.swipe_right(p2.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p2.id), tag + ": close p2")
+    t.frame()
+    debug_assert(state.should_exclude_from_capture(), tag + ": still true while p1 remains")
+    debug_assert(exclude_capture_events(t).length() == 3, tag + ": closing non-last incognito tab does not flicker")
+
+    let _ = state.manager.v.clear_can_go_back(p1.id)
+    debug_assert(state.swipe_right(p1.id) == mobile_core::SwipeRightOutcome::ClosedIncognito(p1.id), tag + ": close last incognito tab p1")
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture() && !state.is_incognito(), tag + ": closing last incognito tab restores false")
+    let ev4 = exclude_capture_events(t)
+    debug_assert(ev4.length() == 4 && ev4[3] == "window_exclude_capture:0:0", tag + ": closing last incognito tab emits false")
+
+    // 4c. Destroy all incognito tabs via close_incognito_space -> immediately false.
+    let _p3 = state.open_url("https://private.example.com/3", title="P3", incognito=true)
+    t.frame()
+    let ev5 = exclude_capture_events(t)
+    debug_assert(ev5.length() == 5 && ev5[4] == "window_exclude_capture:0:1", tag + ": open incognito tab emits true")
+    state.close_incognito_space()
+    t.frame()
+    debug_assert(!state.should_exclude_from_capture(), tag + ": close_incognito_space restores false")
+    let ev6 = exclude_capture_events(t)
+    debug_assert(ev6.length() == 6 && ev6[5] == "window_exclude_capture:0:0", tag + ": close_incognito_space emits false")
+
+    // Unmounting while in incognito clears capture exclusion.
+    state.set_incognito(true)
+    t.frame()
+    debug_assert(exclude_capture_events(t).length() == 7, tag + ": re-armed before dispose")
+    t.dispose()
+    let ev8 = exclude_capture_events(t)
+    debug_assert(ev8.length() == 8 && ev8[7] == "window_exclude_capture:0:0", tag + ": dispose clears capture exclusion")
+    assert_all_views_closed(t, tag + "-privacy-shield")
+  }
+}
+
+test "DoD #4 R2: forward failure stays fail-closed on browse and tabs pages until retry or app_visible confirms" {
+  // Case A: recovery via 200ms bounded retry.
+  let allow_true = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { allow_true.v } else { true }
+    },
+    android=true,
+  )
+  debug_assert(calls.length() == 0, "cold start makes 0 shield calls")
+
+  let p1 = s1.open_url("https://private.example.com/secret-a", title="Secret Tab A", incognito=true)
+  t1.frame()
+  let nv1 = match s1.browser_for(p1.id) { Some(v) => v; None => panic("expected p1 slot") }
+  debug_assert(calls.length() == 1 && calls[0] == true, "initial forward attempt issued")
+  debug_assert(t1.view_stands(nv1) is None, "P0 fail-closed: incognito WebView must NOT mount when shield fails")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is Some(_), "browse shield placeholder visible")
+
+  // Switch to Tabs page while shield is still unconfirmed -> private tab title/URL must NOT leak.
+  s1.select_shell_tab(1)
+  t1.frame()
+  debug_assert(t1.rect_of("Secret Tab A") is None && t1.rect_of("https://private.example.com/secret-a") is None, "P0 fail-closed: Tabs page must NOT show private tab title/URL while unconfirmed")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is Some(_), "tabs shield placeholder visible")
+
+  // Host recovers: 200ms bounded retry confirms shield and reveals content on both Tabs and Browse pages.
+  allow_true.v = true
+  t1.frame(ms=200.0)
+  t1.frame()
+  debug_assert(calls.length() == 2 && calls[1] == true, "200ms retry confirmed shield")
+  debug_assert(t1.rect_of("https://private.example.com/secret-a") is Some(_), "Tabs page reveals private tab after confirmation")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is None, "tabs placeholder cleared after confirmation")
+  s1.select_shell_tab(0)
+  t1.frame()
+  debug_assert(t1.view_stands(nv1) is Some(_), "Browse page mounts incognito WebView after confirmation")
+  debug_assert(t1.rect_of("Enabling privacy protection...") is None, "placeholder cleared after confirmation")
+  // No further retry polling once confirmed.
+  t1.frame(ms=1000.0)
+  debug_assert(calls.length() == 2, "no extra calls after forward confirmation")
+  t1.dispose()
+  debug_assert(calls.length() == 3 && calls[2] == false, "dispose clears confirmed shield")
+  assert_all_views_closed(t1, "dod4-r2-forward-timer")
+
+  // Case B: recovery immediately on app_visible(true) without waiting for 200ms timer.
+  let allow_true_b = signals::ref_new(false)
+  let calls_b : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = make_tester_with_shield(
+    s2,
+    fn(_wid, exclude) {
+      calls_b.push(exclude)
+      if exclude { allow_true_b.v } else { true }
+    },
+    android=true,
+  )
+  let p2 = s2.open_url("https://private.example.com/secret-b", title="Secret Tab B", incognito=true)
+  t2.frame()
+  let nv2 = match s2.browser_for(p2.id) { Some(v) => v; None => panic("expected p2 slot") }
+  debug_assert(calls_b.length() == 1 && calls_b[0] == true, "case B initial attempt")
+  debug_assert(t2.view_stands(nv2) is None, "case B fail-closed before app_visible")
+
+  t2.set_window_state(0, false, false)
+  t2.frame()
+  allow_true_b.v = true
+  t2.set_window_state(0, true, true)
+  t2.frame()
+  debug_assert(calls_b.length() == 2 && calls_b[1] == true, "app_visible(true) immediately retried forward shield")
+  debug_assert(t2.view_stands(nv2) is Some(_), "case B mounts incognito WebView immediately after app_visible recovery")
+  t2.dispose()
+  debug_assert(calls_b.length() == 3 && calls_b[2] == false, "case B dispose clears shield")
+  assert_all_views_closed(t2, "dod4-r2-forward-visible")
+}
+
+test "DoD #4 R2: reverse failure retries automatically via timer and app_visible to clear FLAG_SECURE" {
+  // Case A: reverse failure recovered via 200ms retry.
+  let allow_false = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { true } else { allow_false.v }
+    },
+    android=true,
+  )
+  s1.set_incognito(true)
+  t1.frame()
+  debug_assert(calls.length() == 1 && calls[0] == true, "entered incognito")
+
+  s1.set_incognito(false)
+  t1.frame()
+  debug_assert(calls.length() == 2 && calls[1] == false, "attempted false on leaving incognito")
+
+  // Host recovers: 200ms retry automatically clears FLAG_SECURE and stops polling.
+  allow_false.v = true
+  t1.frame(ms=200.0)
+  debug_assert(calls.length() == 3 && calls[2] == false, "200ms retry cleared FLAG_SECURE")
+  t1.frame(ms=1000.0)
+  debug_assert(calls.length() == 3, "no extra calls after reverse recovery")
+  t1.dispose()
+  debug_assert(calls.length() == 3, "dispose does not re-send false once already cleared")
+  assert_all_views_closed(t1, "dod4-r2-reverse-timer")
+
+  // Case B: reverse failure recovered immediately on app_visible(true).
+  let allow_false_b = signals::ref_new(false)
+  let calls_b : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = make_tester_with_shield(
+    s2,
+    fn(_wid, exclude) {
+      calls_b.push(exclude)
+      if exclude { true } else { allow_false_b.v }
+    },
+    android=true,
+  )
+  s2.set_incognito(true)
+  t2.frame()
+  s2.set_incognito(false)
+  t2.frame()
+  debug_assert(calls_b.length() == 2 && calls_b[1] == false, "case B initial false failed")
+
+  t2.set_window_state(0, false, false)
+  t2.frame()
+  allow_false_b.v = true
+  t2.set_window_state(0, true, true)
+  t2.frame()
+  debug_assert(calls_b.length() == 3 && calls_b[2] == false, "app_visible(true) immediately retried and cleared FLAG_SECURE")
+  t2.dispose()
+  debug_assert(calls_b.length() == 3, "case B dispose makes no extra false call")
+  assert_all_views_closed(t2, "dod4-r2-reverse-visible")
+}
+
+test "DoD #4 R2: failed/timed-out forward shield still revokes with explicit false on exit and unmount" {
+  // Case A: enter incognito fails (simulating Android 150ms timeout with queued desired=true), then exit incognito.
+  let calls_a : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls_a.push(exclude)
+      !exclude
+    },
+    android=true,
+  )
+  s1.set_incognito(true)
+  t1.frame()
+  debug_assert(calls_a.length() == 1 && calls_a[0] == true, "forward timeout call attempted")
+  s1.set_incognito(false)
+  t1.frame()
+  debug_assert(calls_a.length() == 2 && calls_a[1] == false, "exiting after forward timeout MUST emit explicit false")
+  t1.frame(ms=1000.0)
+  debug_assert(calls_a.length() == 2, "no further calls after revocation succeeded")
+  t1.dispose()
+  debug_assert(calls_a.length() == 2, "already revoked before dispose")
+  assert_all_views_closed(t1, "dod4-r2-timeout-exit")
+
+  // Case B: enter incognito fails (timeout), then immediately unmount root.
+  let calls_b : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = make_tester_with_shield(
+    s2,
+    fn(_wid, exclude) {
+      calls_b.push(exclude)
+      !exclude
+    },
+    android=true,
+  )
+  s2.set_incognito(true)
+  t2.frame()
+  debug_assert(calls_b.length() == 1 && calls_b[0] == true, "case B forward timeout attempted")
+  t2.dispose()
+  debug_assert(calls_b.length() == 2 && calls_b[1] == false, "unmount after forward timeout MUST emit explicit false")
+  assert_all_views_closed(t2, "dod4-r2-timeout-dispose")
+}
+
+test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until confirmed" {
+  pending_capture_clear.v = false
+  let allow_true = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = make_tester_with_shield(
+    state,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { allow_true.v } else { true }
+    },
+    android=true,
+  )
+  debug_assert(t.rect_of("Search or enter website") is Some(_), "normal search field mounted")
+
+  // Enter incognito while host rejects capture exclusion -> incognito SearchField must NOT mount or accept focus/input.
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(calls.length() == 1 && calls[0] == true, "forward shield attempted")
+  debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Search or enter website") is None, "P0: incognito SearchField absent while unconfirmed")
+  debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "protection placeholder shown")
+
+  // Once host confirms via 200ms retry, incognito SearchField mounts and accepts focus/input.
+  allow_true.v = true
+  t.frame(ms=200.0)
+  t.frame()
+  debug_assert(calls.length() == 2 && calls[1] == true, "retry confirmed shield")
+  debug_assert(t.rect_of("Enabling privacy protection...") is None, "placeholder cleared after confirm")
+  debug_assert(t.rect_of("Private search or website") is Some(_), "incognito SearchField mounted after confirm")
+  let typed = t.drive("timeout 3000\ntap Private search or website\ntype private query\nwait 100", max=12000)
+  debug_assert(typed.contains("DRIVE PASS"), typed.join("\n"))
+  debug_assert(state.active_search_field().text() == "private query", "incognito SearchField accepts input after confirm")
+
+  t.dispose()
+  pending_capture_clear.v = false
+  assert_all_views_closed(t, "dod4-r3-p0-search-field")
+}
+
+test "DoD #4 R3 P1-1: failed exit clears shield_confirmed so rapid re-entry re-confirms and stays fail-closed" {
+  pending_capture_clear.v = false
+  let allow_true = signals::ref_new(true)
+  let allow_false = signals::ref_new(false)
+  let calls : Array[Bool] = []
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = make_tester_with_shield(
+    state,
+    fn(_wid, exclude) {
+      calls.push(exclude)
+      if exclude { allow_true.v } else { allow_false.v }
+    },
+    android=true,
+  )
+
+  // Enter incognito (confirmed), then exit while host returns false.
+  let p = state.open_url("https://private.example.com/reenter", title="Reenter", incognito=true)
+  t.frame()
+  let nv = match state.browser_for(p.id) { Some(v) => v; None => panic("expected slot") }
+  debug_assert(calls.length() == 1 && calls[0] == true, "initial enter confirmed")
+  debug_assert(t.view_stands(nv) is Some(_), "initial incognito mounted")
+
+  state.set_incognito(false)
+  t.frame()
+  debug_assert(calls.length() == 2 && calls[1] == false, "exit attempted false and failed")
+
+  // Immediately re-enter incognito while host now rejects true -> must re-request true and stay fail-closed.
+  allow_true.v = false
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(calls.length() == 3 && calls[2] == true, "P1-1: rapid re-entry MUST re-issue set_exclude_capture(0, true)")
+  debug_assert(t.native_nodes().length() == 0, "P1-1: incognito WebView stays unmounted from tree until re-confirmed")
+  debug_assert(t.rect_of("Private search or website") is None, "P1-1: incognito SearchField stays unmounted until re-confirmed")
+  debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "P1-1: protection placeholder visible")
+
+  // Host recovers on retry -> re-confirmed and content mounts again.
+  allow_true.v = true
+  t.frame(ms=200.0)
+  t.frame()
+  debug_assert(calls.length() == 4 && calls[3] == true, "re-entry retry confirmed")
+  debug_assert(t.native_nodes().length() == 1 && t.view_stands(nv) is Some(_), "incognito WebView mounted after re-confirm")
+
+  allow_false.v = true
+  t.dispose()
+  debug_assert(calls.length() == 5 && calls[4] == false, "dispose cleared")
+  pending_capture_clear.v = false
+  assert_all_views_closed(t, "dod4-r3-p1-1-rapid-reentry")
+}
+
+test "DoD #4 R3 P1-2: failed unmount clear carries pending_capture_clear to next normal root while clean cold start stays 0 calls" {
+  pending_capture_clear.v = false
+
+  // 1. Enter incognito (confirmed), then unmount while host fails false -> sets pending_capture_clear.
+  let calls1 : Array[Bool] = []
+  let s1 = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = make_tester_with_shield(
+    s1,
+    fn(_wid, exclude) {
+      calls1.push(exclude)
+      exclude
+    },
+    android=true,
+  )
+  s1.set_incognito(true)
+  t1.frame()
+  debug_assert(calls1.length() == 1 && calls1[0] == true, "root1 entered incognito")
+  t1.dispose()
+  debug_assert(calls1.length() == 2 && calls1[1] == false, "root1 unmount attempted false and failed")
+  debug_assert(pending_capture_clear.v == true, "P1-2: failed unmount recorded pending_capture_clear")
+  assert_all_views_closed(t1, "dod4-r3-p1-2-root1")
+
+  // 2. Mount a fresh normal root: first clear attempt fails, then 200ms retry succeeds and clears pending_capture_clear.
+  let allow_false2 = signals::ref_new(false)
+  let calls2 : Array[Bool] = []
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let t2 = make_tester_with_shield(
+    s2,
+    fn(_wid, exclude) {
+      calls2.push(exclude)
+      if exclude { true } else { allow_false2.v }
+    },
+    android=true,
+  )
+  debug_assert(calls2.length() == 1 && calls2[0] == false, "P1-2: new normal root immediately attempted false")
+  allow_false2.v = true
+  t2.frame(ms=200.0)
+  debug_assert(calls2.length() == 2 && calls2[1] == false, "P1-2: new normal root retry cleared FLAG_SECURE")
+  debug_assert(!pending_capture_clear.v, "P1-2: pending_capture_clear cleared once false succeeded")
+  t2.frame(ms=1000.0)
+  debug_assert(calls2.length() == 2, "no further retries after clear succeeded")
+  t2.dispose()
+  debug_assert(calls2.length() == 2, "dispose makes 0 extra calls after clear")
+  assert_all_views_closed(t2, "dod4-r3-p1-2-root2")
+
+  // 3. Subsequent clean normal cold start still makes 0 host calls.
+  let calls3 : Array[Bool] = []
+  let s3 = MobileAppState::new(clock=fn() { 3000L })
+  let t3 = make_tester_with_shield(
+    s3,
+    fn(_wid, exclude) {
+      calls3.push(exclude)
+      true
+    },
+    android=true,
+  )
+  debug_assert(calls3.length() == 0, "P1-2: clean normal cold start still emits 0 host calls")
+  t3.dispose()
+  debug_assert(calls3.length() == 0, "clean dispose emits 0 host calls")
+  pending_capture_clear.v = false
+  assert_all_views_closed(t3, "dod4-r3-p1-2-clean-cold-start")
+}
