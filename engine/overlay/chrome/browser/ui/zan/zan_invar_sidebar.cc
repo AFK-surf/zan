@@ -74,6 +74,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_crash_config.h"
+#include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
 #include "chrome/browser/ui/zan/zan_default_browser_platform.h"
 #include "chrome/browser/ui/zan/zan_download_flight_policy.h"
 #include "chrome/browser/ui/zan/zan_download_flight_widget.h"
@@ -1066,6 +1067,7 @@ ZanInvarSidebar::ZanInvarSidebar(
 }
 
 ZanInvarSidebar::~ZanInvarSidebar() {
+  SetShortcutRecordingActive(reinterpret_cast<uintptr_t>(this), false);
   CancelActiveTabDrag(/*immediate=*/true);
   if (browser_) {
     if (backdrop_callback_token_ != 0) {
@@ -3259,6 +3261,13 @@ void ZanInvarSidebar::OnCrashReportingPrefChanged() {
   PushSnapshot();
 }
 
+void ZanInvarSidebar::OnCustomShortcutsPrefChanged() {
+  const PrefService* local_state =
+      g_browser_process ? g_browser_process->local_state() : nullptr;
+  SyncCustomShortcutsFromPrefs(local_state);
+  ScheduleCoalescedSnapshot();
+}
+
 void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
   // Zan allows Automatic Picture-in-Picture by default (one-shot migration).
   EnsureAutoPipDefaultApplied(browser_->GetProfile());
@@ -3291,7 +3300,12 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
         kWindowCloseTabPolicyPref,
         base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot,
                             weak_factory_.GetWeakPtr()));
+    local_state_pref_.Add(
+        kCustomShortcutsPref,
+        base::BindRepeating(&ZanInvarSidebar::OnCustomShortcutsPrefChanged,
+                            weak_factory_.GetWeakPtr()));
     SyncCrashReportingFromLocalState();
+    SyncCustomShortcutsFromPrefs(local_state);
   }
   member_toolbar_pref_.Reset();
   PrefService* member_prefs = TopToolbarPrefsFor(profile);
@@ -4054,6 +4068,7 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
 }
 
 void ZanInvarSidebar::StopOmniboxSession() {
+  SetShortcutRecordingActive(reinterpret_cast<uintptr_t>(this), false);
   ++omnibox_session_generation_;
   if (omnibox_session_) {
     omnibox_session_->Stop();
@@ -5556,6 +5571,67 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                                        weak_factory_.GetWeakPtr(),
                                        reply_surface_id, mount_gen_, req_id),
                         std::move(open_tabs_writer));
+    return;
+  }
+
+  if (method == "setShortcutRecording") {
+    const auto active = params.FindBool("active");
+    if (!active) {
+      Reply(reply_surface_id, req_id, false, base::Value("missing_active"));
+      return;
+    }
+    SetShortcutRecordingActive(reinterpret_cast<uintptr_t>(this), *active);
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "setShortcut") {
+    const auto* id = params.FindString("id");
+    const auto* keys = params.FindString("keys");
+    PrefService* local_state =
+        g_browser_process ? g_browser_process->local_state() : nullptr;
+    if (!local_state || !id || !keys) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_shortcut"));
+      return;
+    }
+    SyncCustomShortcutsFromPrefs(local_state);
+    std::vector<CustomShortcutOverride> next;
+    std::string error;
+    const bool is_mac =
+#if BUILDFLAG(IS_MAC)
+        true;
+#else
+        false;
+#endif
+    if (!ApplyCustomShortcutEdit(GetActiveCustomShortcutOverrides(), *id, *keys,
+                                 is_mac, &next, &error)) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(error.empty() ? "invalid_shortcut" : error));
+      return;
+    }
+    base::DictValue dict;
+    for (const auto& ov : next) {
+      dict.Set(std::string(CustomShortcutId(ov.command)),
+               FormatCustomShortcutChord(ov.chord));
+    }
+    local_state->SetDict(kCustomShortcutsPref, std::move(dict));
+    SetActiveCustomShortcutOverrides(std::move(next));
+    ScheduleCoalescedSnapshot();
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "resetShortcuts") {
+    PrefService* local_state =
+        g_browser_process ? g_browser_process->local_state() : nullptr;
+    if (!local_state) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
+      return;
+    }
+    local_state->ClearPref(kCustomShortcutsPref);
+    SetActiveCustomShortcutOverrides({});
+    ScheduleCoalescedSnapshot();
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -11515,6 +11591,17 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                    ? ParseWindowCloseTabPolicy(
                          local_state->GetString(kWindowCloseTabPolicyPref))
                    : WindowCloseTabPolicy::kKeepAll)));
+  {
+    SyncCustomShortcutsFromPrefs(local_state);
+    base::ListValue shortcuts_list;
+    for (const auto& ov : GetActiveCustomShortcutOverrides()) {
+      base::DictValue item;
+      item.Set("id", std::string(CustomShortcutId(ov.command)));
+      item.Set("keys", FormatCustomShortcutChord(ov.chord));
+      shortcuts_list.Append(std::move(item));
+    }
+    snap.Set("shortcuts", std::move(shortcuts_list));
+  }
   snap.Set("autoPipEnabled",
            GetAutoPipDefaultEnabled(active ? active->GetProfile() : nullptr));
   if (const std::string_view db_wire =

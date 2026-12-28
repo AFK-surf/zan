@@ -16,6 +16,7 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/app_mode/app_mode_utils.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_mac_menu_policy.h"
@@ -182,6 +183,9 @@ NSMenuItem* Submenu(std::string_view title) {
 @implementation ZanMacMenuController
 
 - (BOOL)validateMenuItem:(NSMenuItem*)item {
+  if (zan::IsShortcutRecordingActive()) {
+    return NO;
+  }
   if (IsWindowAction(item.action)) {
     NSWindow* window = ResolveWindowTarget();
     return window && [window validateUserInterfaceItem:item];
@@ -367,7 +371,76 @@ NSArray<NSMenuItem*>* Rows(std::span<const mm::Item> items,
   return rows;
 }
 
+void ApplyCustomChordToMenuItem(NSMenuItem* item,
+                                const CustomShortcutChord& chord) {
+  if (chord.empty()) {
+    item.keyEquivalent = @"";
+    item.keyEquivalentModifierMask = 0;
+    return;
+  }
+  NSString* key_eq = nil;
+  unsigned mods = chord.mods;
+  if (chord.key == "Space") {
+    key_eq = @" ";
+  } else if (chord.key == "Left") {
+    const unichar ch = NSLeftArrowFunctionKey;
+    key_eq = [NSString stringWithCharacters:&ch length:1];
+  } else if (chord.key == "Right") {
+    const unichar ch = NSRightArrowFunctionKey;
+    key_eq = [NSString stringWithCharacters:&ch length:1];
+  } else if (chord.key == "Up") {
+    const unichar ch = NSUpArrowFunctionKey;
+    key_eq = [NSString stringWithCharacters:&ch length:1];
+  } else if (chord.key == "Down") {
+    const unichar ch = NSDownArrowFunctionKey;
+    key_eq = [NSString stringWithCharacters:&ch length:1];
+  } else if (chord.key.size() == 1) {
+    char c = chord.key[0];
+    if (c >= 'A' && c <= 'Z') {
+      if ((mods & kShortcutModShift) != 0u) {
+        mods &= ~kShortcutModShift;
+      } else {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+    }
+    key_eq = [NSString stringWithFormat:@"%c", c];
+  }
+  if (!key_eq) {
+    item.keyEquivalent = @"";
+    item.keyEquivalentModifierMask = 0;
+    return;
+  }
+  item.keyEquivalent = key_eq;
+  item.keyEquivalentModifierMask =
+      ((mods & kShortcutModCmd) ? NSEventModifierFlagCommand : 0) |
+      ((mods & kShortcutModShift) ? NSEventModifierFlagShift : 0) |
+      ((mods & kShortcutModAlt) ? NSEventModifierFlagOption : 0) |
+      ((mods & kShortcutModCtrl) ? NSEventModifierFlagControl : 0);
+}
+
+void SyncMenuShortcutsRecursive(NSMenu* menu) {
+  if (!menu) return;
+  for (NSMenuItem* item in menu.itemArray) {
+    if (item.hasSubmenu) {
+      SyncMenuShortcutsRecursive(item.submenu);
+    }
+    if (item.tag == kZanTagBase + static_cast<NSInteger>(mm::Action::kSettings)) {
+      ApplyCustomChordToMenuItem(
+          item, GetEffectiveActiveShortcutChord(CustomShortcutCommand::kSettings));
+      continue;
+    }
+    if (auto cmd = IdcToCustomShortcutCommand(static_cast<int>(item.tag))) {
+      ApplyCustomChordToMenuItem(item, GetEffectiveActiveShortcutChord(*cmd));
+    }
+  }
+}
+
 }  // namespace
+
+void SyncZanMacMainMenuShortcuts() {
+  if (!g_installed || !NSApp.mainMenu) return;
+  SyncMenuShortcutsRecursive(NSApp.mainMenu);
+}
 
 bool IsZanMacMainMenuInstalled() {
   return g_installed;
@@ -476,6 +549,13 @@ bool InstallZanMacMainMenu() {
   [main_menu removeAllItems];
   for (NSMenuItem* top : tops) [main_menu addItem:top];
   g_installed = true;
+  static bool registered_shortcut_cb = false;
+  if (!registered_shortcut_cb) {
+    registered_shortcut_cb = true;
+    RegisterCustomShortcutsChangedCallback(
+        base::BindRepeating(&SyncZanMacMainMenuShortcuts));
+  }
+  SyncZanMacMainMenuShortcuts();
   return true;
 }
 

@@ -18,10 +18,12 @@
 #include "base/location.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
 #include "chrome/browser/ui/zan/zan_remote_pointer_policy.h"
 #include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/accessibility/ax_role_properties.h"
+#include "ui/base/accelerators/accelerator.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/cursor/cursor.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
@@ -33,6 +35,7 @@
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/views/accessibility/ax_virtual_view.h"
 #include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/focus/focus_manager.h"
 #include "ui/views/view_targeter.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
@@ -922,10 +925,26 @@ bool ZanRemoteInputViewWin::HandleAccessibleAction(
 }
 
 bool ZanRemoteInputViewWin::SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) {
-  return ime_.focused &&
-         (event.IsUnicodeKeyCode() ||
-          KeyForEvent(event).SkipDefault(ime_.active, HasCompositionText(),
-                                         event.IsAltGrDown()));
+  if (!ime_.focused) {
+    return false;
+  }
+  if (zan::IsShortcutRecordingActive()) {
+    return true;
+  }
+  if (forward_shortcuts_ && !popup_target_ && !event.IsUnicodeKeyCode()) {
+    const auto custom = zan::ResolveCustomShortcutKeyEvent(
+        static_cast<int>(event.key_code()), event.IsShiftDown(),
+        event.IsControlDown(), event.IsAltDown(), /*cmd=*/false);
+    if (custom.kind == zan::CustomShortcutResolutionKind::kExecute) {
+      return false;
+    }
+    if (custom.kind == zan::CustomShortcutResolutionKind::kSuppress) {
+      return true;
+    }
+  }
+  return event.IsUnicodeKeyCode() ||
+         KeyForEvent(event).SkipDefault(ime_.active, HasCompositionText(),
+                                        event.IsAltGrDown());
 }
 
 void ZanRemoteInputViewWin::OnKeyEvent(ui::KeyEvent* event) {
@@ -939,16 +958,37 @@ void ZanRemoteInputViewWin::OnKeyEvent(ui::KeyEvent* event) {
   const bool up = event->type() == ui::EventType::kKeyReleased;
   const int mods = EventMods(*event);
   if (!up && (forward_shortcuts_ || popup_target_) &&
-      ShouldForwardChildHwndKeyToParent(vk, event->IsControlDown(),
-                                        event->IsAltDown(),
-                                        event->IsShiftDown(), false)) {
-    if (popup_target_) {
-      HWND target = static_cast<HWND>(popup_target_.Run());
-      if (target && ::IsWindow(target))
-        ::SendMessageW(target, WM_KEYDOWN, vk, 0);
-      event->SetHandled();
+      !zan::IsShortcutRecordingActive()) {
+    const auto custom = zan::ResolveCustomShortcutKeyEvent(
+        static_cast<int>(vk), event->IsShiftDown(), event->IsControlDown(),
+        event->IsAltDown(), /*cmd=*/false);
+    if (custom.kind == zan::CustomShortcutResolutionKind::kExecute) {
+      if (popup_target_) {
+        HWND target = static_cast<HWND>(popup_target_.Run());
+        if (target && ::IsWindow(target))
+          ::SendMessageW(target, WM_KEYDOWN, vk, 0);
+        event->SetHandled();
+      } else if (views::FocusManager* fm = GetFocusManager()) {
+        if (fm->ProcessAccelerator(ui::Accelerator(*event))) {
+          event->SetHandled();
+        }
+      }
+      return;
     }
-    return;
+    if (custom.kind == zan::CustomShortcutResolutionKind::kSuppress) {
+      return;
+    }
+    if (ShouldForwardChildHwndKeyToParent(vk, event->IsControlDown(),
+                                          event->IsAltDown(),
+                                          event->IsShiftDown(), false)) {
+      if (popup_target_) {
+        HWND target = static_cast<HWND>(popup_target_.Run());
+        if (target && ::IsWindow(target))
+          ::SendMessageW(target, WM_KEYDOWN, vk, 0);
+        event->SetHandled();
+      }
+      return;
+    }
   }
   const TextureKey key = KeyForEvent(*event);
   using R = TextureKeyRoute;

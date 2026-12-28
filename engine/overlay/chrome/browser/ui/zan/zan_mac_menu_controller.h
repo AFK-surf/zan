@@ -12,6 +12,8 @@ bool IsZanMacMainMenuInstalled();
 // Zan's History rows out (false) while a HistoryMenuBridge is made, which
 // NOTREACHED()s on any row it does not know, and back in (true) after.
 void SetZanHistoryMenuItemsAttached(bool attached);
+// Applies active custom shortcut overrides to Zan's macOS main menu items.
+void SyncZanMacMainMenuShortcuts();
 
 }  // namespace zan
 

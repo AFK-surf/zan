@@ -74,15 +74,16 @@ index 9c46985bfe3665eca7790d4a3113e947ddeb2e66..1ecd404e6688a953a01d634031877b92
        id, disposition, std::move(context), time_stamp);
  }
 diff --git a/chrome/browser/ui/cocoa/BUILD.gn b/chrome/browser/ui/cocoa/BUILD.gn
-index 67df703c0202239ab9e459600f05f60d70de7562..2496160b18cba7358e2ea9b535bdde8d899ea2ae 100644
+index 67df703c0202239ab9e459600f05f60d70de7562..957f6a7df5653431283337b962aa82ba954c0c46 100644
 --- a/chrome/browser/ui/cocoa/BUILD.gn
 +++ b/chrome/browser/ui/cocoa/BUILD.gn
-@@ -127,7 +127,9 @@ source_set("cocoa") {
+@@ -127,7 +127,10 @@ source_set("cocoa") {
      "//chrome/browser:command_updater_impl",
      "//chrome/browser:global_keyboard_shortcuts_mac",
      "//chrome/browser:primitives",
 +    "//chrome/browser/app_mode",
      "//chrome/browser/apps/platform_apps",
++    "//chrome/browser/ui/zan:zan_custom_shortcuts",
 +    "//chrome/browser/ui/zan:zan_switches",
      "//chrome/browser/bookmarks",
      "//chrome/browser/devtools",
@@ -148,19 +149,26 @@ index 7182077016dc6e932a039a6f0fd75f939dca50a9..557a4a1be5379f72b2a69ce46b5a9a13
          AcceleratorForCloseWindow();
    }
 diff --git a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-index d60c0876abe85e1b05d350b942cf10560ec68891..0d2f55dcc36050cc08b48b9361909cb994134147 100644
+index d60c0876abe85e1b05d350b942cf10560ec68891..6c7ddc7801d2c00a917725f052595dbbff9cce62 100644
 --- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
 +++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
-@@ -8,6 +8,8 @@
+@@ -8,6 +8,9 @@
  #include "base/check.h"
  #include "chrome/app/chrome_command_ids.h"
  #include "chrome/browser/global_keyboard_shortcuts_mac.h"
++#include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
 +#include "chrome/browser/ui/zan/zan_overlay_command_policy.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
  #include "components/input/native_web_keyboard_event.h"
  #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
  #include "components/remote_cocoa/common/native_widget_ns_window_host.mojom.h"
-@@ -99,6 +101,7 @@ - (BOOL)eventHandledByViewsFocusManager:(NSEvent*)event
+@@ -99,6 +102,13 @@ - (BOOL)eventHandledByViewsFocusManager:(NSEvent*)event
++  if (zan::IsShellEnabled() &&
++      (zan::IsShortcutRecordingActive() ||
++       (!result.from_main_menu &&
++        zan::IsCustomShortcutDisplacedCommand(result.chrome_command)))) {
++    return ui::PerformKeyEquivalentResult::kUnhandled;
++  }
    // Ignore new tab/window events if |event| is a key repeat to prevent
    // users from accidentally opening too many empty tabs or windows.
    if (event.isARepeat && (result.chrome_command == IDC_NEW_TAB ||
@@ -168,7 +176,7 @@ index d60c0876abe85e1b05d350b942cf10560ec68891..0d2f55dcc36050cc08b48b9361909cb9
                            result.chrome_command == IDC_NEW_WINDOW ||
                            result.chrome_command == IDC_NEW_INCOGNITO_WINDOW)) {
      return ui::PerformKeyEquivalentResult::kDrop;
-@@ -166,7 +169,18 @@ - (ui::PerformKeyEquivalentResult)postPerformKeyEquivalent:(NSEvent*)event
+@@ -166,7 +176,23 @@ - (ui::PerformKeyEquivalentResult)postPerformKeyEquivalent:(NSEvent*)event
        // reserved. As such, we let all events with main menu keyEquivalents be
        // handled by the main menu.
        if (result.from_main_menu) {
@@ -185,6 +193,11 @@ index d60c0876abe85e1b05d350b942cf10560ec68891..0d2f55dcc36050cc08b48b9361909cb9
 +            /*is_before_first_responder=*/false, &was_executed);
 +        return was_executed ? ui::PerformKeyEquivalentResult::kHandled
 +                            : ui::PerformKeyEquivalentResult::kPassToMainMenu;
++      }
++      if (zan::IsShellEnabled() &&
++          (zan::IsShortcutRecordingActive() ||
++           zan::IsCustomShortcutDisplacedCommand(result.chrome_command))) {
++        return ui::PerformKeyEquivalentResult::kUnhandled;
        }
  
        bool was_executed = false;

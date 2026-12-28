@@ -82,6 +82,23 @@ source_set("zan_win_policies") {
   ]
 }
 
+source_set("zan_custom_shortcuts") {
+  public = [
+    "zan_custom_shortcuts.h",
+    "zan_custom_shortcuts_policy.h",
+  ]
+  sources = [
+    "zan_custom_shortcuts.cc",
+  ]
+  public_deps = [
+    "//base",
+  ]
+  deps = [
+    "//chrome/app:command_ids",
+    "//components/prefs",
+  ]
+}
+
 source_set("zan_hooks") {
   public = [
     "zan_content_window_drag_policy.h",
@@ -122,6 +139,7 @@ source_set("zan_hooks") {
     sources += [ "zan_window_backdrop_stub.cc" ]
   }
   public_deps = [
+    ":zan_custom_shortcuts",
     ":zan_inset_corners",
     ":zan_switches",
     ":zan_win_policies",

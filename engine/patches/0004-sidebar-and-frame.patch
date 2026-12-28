@@ -103,15 +103,20 @@ index 70eb3d5ac8ebd51ad55ac97076afc61a8798c748..168c2f07d65575e2778a686677e26d94
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec0eff4bd9 100644
+index bac0151e6196b9606e0fd5ddd58e67f81aea6662..cd3bc76d25562d1949d909314c4007868855fe83 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -2,8 +2,18 @@
+@@ -2,8 +2,23 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "ui/base/class_property.h"
++DEFINE_UI_CLASS_PROPERTY_TYPE(zan::CustomShortcutsSubscription*)
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(zan::CustomShortcutsSubscription,
++                                   kZanCustomShortcutsSubscriptionKey)
 +#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 +#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 +#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
@@ -125,7 +130,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
  #include <stdint.h>
  
  #include <algorithm>
-@@ -956,8 +966,9 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -956,8 +967,9 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
  
    toolbar_ = top_container_->AddChildView(
        std::make_unique<ToolbarView>(browser_.get(), this));
@@ -135,7 +140,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
        ContentsSeparator::CreateContentsSeparator());
    top_container_separator_->SetProperty(views::kElementIdentifierKey,
                                          kContentsSeparatorTopEdgeElementId);
-@@ -1064,10 +1075,11 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -1064,10 +1076,11 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
    registrar_.Init(GetProfile()->GetPrefs());
    registrar_.Add(
        prefs::kFullscreenAllowed,
@@ -149,7 +154,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    WebUIContentsPreloadManager::GetInstance()->WarmupForBrowser(browser_.get());
  
    browser_->GetFeatures().InitPostBrowserViewConstruction(this);
-@@ -1252,8 +1264,16 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
+@@ -1252,8 +1265,16 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
        return bounding_box;
      }
    }
@@ -166,7 +171,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    return multi_contents_view_->GetMirroredRect(contents_bounds);
  }
  
-@@ -1270,15 +1290,17 @@ ClientFrameElementInfo BrowserView::GetFrameElementInfo() const {
+@@ -1270,15 +1291,17 @@ ClientFrameElementInfo BrowserView::GetFrameElementInfo() const {
                  ->GetPreferredSize()
                  .height()
            : 0;
@@ -186,7 +191,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    return info;
  }
  
-@@ -1451,11 +1473,37 @@ bool BrowserView::ShouldDrawTabStrokes() const {
+@@ -1451,11 +1474,37 @@ bool BrowserView::ShouldDrawTabStrokes() const {
    return contrast_ratio < kMinimumContrastRatioForOutlines;
  #endif  // !BUILDFLAG(IS_CHROMEOS)
  }
@@ -224,7 +229,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
            WindowFeatureController::WindowFeature::kFeatureTabStrip)) {
      return false;
    }
-@@ -1640,8 +1688,9 @@ void BrowserView::OnVerticalTabStripModeChanged(
+@@ -1640,8 +1689,9 @@ void BrowserView::OnVerticalTabStripModeChanged(
      horizontal_tab_strip_region_view_->InitializeTabStrip();
    }
  
@@ -234,7 +239,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    UpdateTabSearchBubbleHost();
    InvalidateLayout();
  }
-@@ -1953,12 +2002,29 @@ void BrowserView::OnBookmarkBarStateChanged(
+@@ -1953,12 +2003,29 @@ void BrowserView::OnBookmarkBarStateChanged(
      InvalidateLayout();
    }
  }
@@ -267,7 +272,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    if (should_animate == IsLoadingAnimationRunning()) {
      return;
    }
-@@ -2334,8 +2400,11 @@ void BrowserView::FullscreenStateChanged() {
+@@ -2334,8 +2401,11 @@ void BrowserView::FullscreenStateChanged() {
              &BrowserView::RefreshWindowControlsOverlayAfterFullscreenTransition,
              GetAsWeakPtr()));
    }
@@ -279,7 +284,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
  #if BUILDFLAG(IS_MAC)
    if (AppUsesWindowControlsOverlay()) {
      UpdateWindowControlsOverlayEnabled();
-@@ -2356,8 +2425,14 @@ void BrowserView::FullscreenStateChanged() {
+@@ -2356,8 +2426,14 @@ void BrowserView::FullscreenStateChanged() {
  
    // On Mac, a failed enter never goes through ProcessFullscreen(false), so
    // PrepareFullscreen(false) never ran. We must tear down the host explicitly.
@@ -294,7 +299,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
              FullscreenControlHost::From(browser_.get())) {
        fullscreen_control_host->OnExitFullscreen();
      }
-@@ -2486,8 +2561,11 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
+@@ -2486,8 +2562,11 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
    }
  }
  
@@ -306,7 +311,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    // that the toolbar is visible and is considered focusable. If the
    // toolbar gains focus, ImmersiveModeController will keep the top-of-window
    // views revealed.
-@@ -2926,8 +3004,11 @@ void BrowserView::OnFocusBookmarksToolbar() {
+@@ -2926,8 +3005,11 @@ void BrowserView::OnFocusBookmarksToolbar() {
    }
  }
  
@@ -318,7 +323,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    // main toolbar that plays the same role.  If the user presses a key that
    // would typically focus the menu bar, tell the toolbar to focus the menu
    // button.  If the user presses the key again, return focus to the previous
-@@ -3139,8 +3220,13 @@ void BrowserView::DisableTabStripEditingForTesting() {
+@@ -3139,8 +3221,13 @@ void BrowserView::DisableTabStripEditingForTesting() {
    tab_strip_view()->DisableTabStripEditingForTesting();  // IN-TEST
  }
  
@@ -332,7 +337,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    // Immersive full screen makes it possible to display the toolbar when
    // kShowFullscreenToolbar is not set.
    if (!WindowFeatureController::From(browser())
-@@ -3213,8 +3299,17 @@ ShowTranslateBubbleResult BrowserView::ShowTranslateBubble(
+@@ -3213,8 +3300,17 @@ ShowTranslateBubbleResult BrowserView::ShowTranslateBubble(
      const std::string& source_language,
      const std::string& target_language,
      translate::TranslateErrors error_type,
@@ -350,7 +355,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
  
    if (contents_view->HasFocus() && !GetLocationBar()->IsMouseHovered() &&
        web_contents->IsFocusedElementEditable()) {
-@@ -3339,8 +3434,77 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
+@@ -3339,8 +3435,98 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
                 : content::KeyboardEventProcessingResult::NOT_HANDLED;
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -395,6 +400,27 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
 +    // consume Ctrl/Cmd+Shift+C so macOS never falls through to global Inspect.
 +    if (!keyboard_locked && !IsRunningInForcedAppMode() &&
 +        browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
++      if (zan::IsShortcutRecordingActive()) {
++        return content::KeyboardEventProcessingResult::NOT_HANDLED;
++      }
++      const auto custom_shortcut = zan::ResolveCustomShortcutKeyEvent(
++          event.windows_key_code,
++          (modifiers & blink::WebInputEvent::kShiftKey) != 0,
++          (modifiers & blink::WebInputEvent::kControlKey) != 0,
++          (modifiers & blink::WebInputEvent::kAltKey) != 0,
++          (modifiers & blink::WebInputEvent::kMetaKey) != 0);
++      if (custom_shortcut.kind == zan::CustomShortcutResolutionKind::kExecute) {
++        if ((modifiers & blink::WebInputEvent::kIsAutoRepeat) != 0 &&
++            custom_shortcut.suppress_auto_repeat) {
++          return content::KeyboardEventProcessingResult::HANDLED;
++        }
++        if (chrome::ExecuteCommand(browser_, custom_shortcut.command_id)) {
++          return content::KeyboardEventProcessingResult::HANDLED;
++        }
++      } else if (custom_shortcut.kind ==
++                 zan::CustomShortcutResolutionKind::kSuppress) {
++        return content::KeyboardEventProcessingResult::NOT_HANDLED;
++      }
 +      int zan_cmd = 0;
 +      if (event.windows_key_code == ui::VKEY_C &&
 +          (modifiers & kZanShortcutMask) ==
@@ -428,7 +454,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
        browser_widget_->PreHandleKeyboardEvent(event);
    if (result != content::KeyboardEventProcessingResult::NOT_HANDLED) {
      return result;
-@@ -3647,8 +3811,11 @@ void BrowserView::OnTabStripModelChanged(
+@@ -3647,8 +3833,11 @@ void BrowserView::OnTabStripModelChanged(
    // When the active tab changes, elements in the omnibox can change, which
    // can change its preferred size. Re-lay-out the toolbar to reflect the
    // possible change.
@@ -440,7 +466,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
  
      // Update the accessible URL when the selected tab changes. This ensures
      // that the accessibility document URL is updated for both keyboard and
-@@ -3726,19 +3893,19 @@ bool BrowserView::GetAcceleratorForCommandId(
+@@ -3726,19 +3915,19 @@ bool BrowserView::GetAcceleratorForCommandId(
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserView, views::WidgetDelegate implementation:
  
@@ -463,7 +489,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
  }
  
  bool BrowserView::CanActivate() const {
-@@ -4290,8 +4457,11 @@ void BrowserView::OnWidgetActivationChanged(views::Widget* widget,
+@@ -4290,8 +4479,11 @@ void BrowserView::OnWidgetActivationChanged(views::Widget* widget,
  
  void BrowserView::OnWidgetBoundsChanged(views::Widget* widget,
                                          const gfx::Rect& new_bounds) {
@@ -475,7 +501,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
  
  void BrowserView::OnWindowBeginUserBoundsChange() {
    if (interactive_resize_in_progress_) {
-@@ -4566,19 +4736,22 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+@@ -4566,19 +4758,22 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
    // skipped.
    // If activity indicators or a permission request chip is visible, it must be
    // in the first position in the pane traversal order to be easily accessible
@@ -501,7 +527,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
      panes->push_back(horizontal_tab_strip_region_view_);
    }
    if (vertical_tab_strip_region_view_) {
-@@ -4636,8 +4809,23 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+@@ -4636,8 +4831,23 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
        return false;
      }
    }
@@ -525,7 +551,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
  }
  
  bool BrowserView::RotatePaneFocusFromView(views::View* focused_view,
-@@ -4884,8 +5072,30 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+@@ -4884,8 +5094,30 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
                   : HTCAPTION;
      }
    }
@@ -556,7 +582,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    // otherwise within the bounds of this view, the point is considered to be
    // within the client area.
    gfx::Rect bounds_from_toolbar_top = bounds();
-@@ -4981,12 +5191,68 @@ void BrowserView::Layout(PassKey) {
+@@ -4981,12 +5213,68 @@ void BrowserView::Layout(PassKey) {
      did_first_layout_while_top_controls_are_sliding_ = false;
    }
  
@@ -626,7 +652,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    if (omnibox::IsWebUIOmniboxInBrowserViewEnabled()) {
      // When the WebUI Omnibox is embedded directly in the `BrowserView` (instead
      // of being a separate popup widget), its layout depends on the position of
-@@ -5221,11 +5487,44 @@ void BrowserView::AddedToWidget() {
+@@ -5221,11 +5509,44 @@ void BrowserView::AddedToWidget() {
    layout_views.side_panel = side_panel_;
    layout_views.top_container_separator = top_container_separator_;
    // LINT.ThenChange(//chrome/browser/ui/views/frame/layout/browser_view_layout.h:BrowserViewLayoutViews)
@@ -673,7 +699,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    EnsureFocusOrder();
  
    // At this point a ToolbarButtonProvider must have been set. It is set only
-@@ -5365,8 +5664,93 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5365,8 +5686,109 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
      return true;
    }
  #endif
@@ -684,6 +710,22 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
 +  // Host's command_updater instead of the active Route D Member's profile).
 +  if (zan::IsShellEnabled() && !IsRunningInForcedAppMode() &&
 +      browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
++    if (zan::IsShortcutRecordingActive()) {
++      return false;
++    }
++    const auto custom_shortcut = zan::ResolveCustomShortcutKeyEvent(
++        static_cast<int>(accelerator.key_code()), accelerator.IsShiftDown(),
++        accelerator.IsCtrlDown(), accelerator.IsAltDown(),
++        accelerator.IsCmdDown());
++    if (custom_shortcut.kind == zan::CustomShortcutResolutionKind::kExecute) {
++      if (accelerator.IsRepeat() && custom_shortcut.suppress_auto_repeat) {
++        return true;
++      }
++      return chrome::ExecuteCommand(browser_, custom_shortcut.command_id);
++    }
++    if (custom_shortcut.kind == zan::CustomShortcutResolutionKind::kSuppress) {
++      return false;
++    }
 +    // ZAN_TAB_UNDO_SHORTCUT: Cmd+Z (macOS) / Ctrl+Z (Win/Linux) undoes the top
 +    // tab operation (e.g. drag-to-split) only when focus is not in an editable
 +    // field (WebContents editable element or Views Textfield).
@@ -767,7 +809,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
    if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
-@@ -5415,9 +5799,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5415,9 +5837,9 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
    if (!GetWidget() || GetWidget()->IsClosed()) {
      return;
    }
@@ -778,7 +820,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
      tab_strip_view()->UpdateLoadingAnimations(timestamp -
-@@ -5817,16 +6201,104 @@ void BrowserView::LoadAccelerators() {
+@@ -5817,16 +6239,171 @@ void BrowserView::LoadAccelerators() {
        }
      }
  #endif
@@ -876,6 +918,73 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..b29ad40d886dfe880c5587ace12c58ec
 +              redo_accel, ui::AcceleratorManager::kNormalPriority, this);
 +        }
 +      }
++    }
++    // ZAN_CUSTOM_SHORTCUTS_ACCEL: unregister displaced defaults, register
++    // user-customized accelerators, and live-sync when Settings updates them.
++    {
++      struct SyncState {
++        std::vector<ui::Accelerator> registered;
++        std::vector<std::pair<ui::Accelerator, int>> suppressed_defaults;
++      };
++      auto state = std::make_shared<SyncState>();
++      base::WeakPtr<BrowserWindowInterface> weak_browser =
++          browser()->GetWeakPtr();
++      auto sync_cb = base::BindRepeating(
++          [](base::WeakPtr<BrowserWindowInterface> wb,
++             std::shared_ptr<SyncState> st) {
++            if (!wb) {
++              return;
++            }
++            BrowserView* bv =
++                BrowserView::GetBrowserViewForBrowser(wb.get());
++            if (!bv || !bv->GetFocusManager()) {
++              return;
++            }
++            views::FocusManager* fm = bv->GetFocusManager();
++            for (const ui::Accelerator& prev : st->registered) {
++              fm->UnregisterAccelerator(prev, bv);
++            }
++            st->registered.clear();
++            for (const auto& [def_accel, orig_cmd] : st->suppressed_defaults) {
++              bv->accelerator_table_[def_accel] = orig_cmd;
++              fm->RegisterAccelerator(
++                  def_accel, ui::AcceleratorManager::kNormalPriority, bv);
++            }
++            st->suppressed_defaults.clear();
++            auto to_accel = [](const zan::CustomAcceleratorBinding& b) {
++              int ef = ui::EF_NONE;
++              if (b.mods & zan::kShortcutModCtrl) ef |= ui::EF_CONTROL_DOWN;
++              if (b.mods & zan::kShortcutModAlt) ef |= ui::EF_ALT_DOWN;
++              if (b.mods & zan::kShortcutModShift) ef |= ui::EF_SHIFT_DOWN;
++              if (b.mods & zan::kShortcutModCmd) ef |= ui::EF_COMMAND_DOWN;
++              return ui::Accelerator(static_cast<ui::KeyboardCode>(b.vkey), ef);
++            };
++            for (const auto& displaced :
++                 zan::GetDisplacedDefaultAcceleratorBindings()) {
++              const ui::Accelerator def_accel = to_accel(displaced);
++              if (auto it = bv->accelerator_table_.find(def_accel);
++                  it != bv->accelerator_table_.end()) {
++                fm->UnregisterAccelerator(def_accel, bv);
++                st->suppressed_defaults.emplace_back(def_accel, it->second);
++                bv->accelerator_table_.erase(it);
++              }
++            }
++            for (const auto& binding :
++                 zan::GetActiveCustomAcceleratorBindings()) {
++              const ui::Accelerator accel = to_accel(binding);
++              if (!bv->accelerator_table_.contains(accel)) {
++                fm->RegisterAccelerator(
++                    accel, ui::AcceleratorManager::kNormalPriority, bv);
++                st->registered.push_back(accel);
++              }
++            }
++          },
++          weak_browser, state);
++      sync_cb.Run();
++      SetProperty(
++          kZanCustomShortcutsSubscriptionKey,
++          std::make_unique<zan::CustomShortcutsSubscription>(
++              zan::SubscribeCustomShortcutsChanged(std::move(sync_cb))));
 +    }
 +  }
 +

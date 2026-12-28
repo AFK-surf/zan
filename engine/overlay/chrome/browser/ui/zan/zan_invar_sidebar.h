@@ -531,6 +531,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void RelayoutForCollapsedRail();
   void SyncCrashReportingFromLocalState();
   void OnCrashReportingPrefChanged();
+  void OnCustomShortcutsPrefChanged();
   void BindTopToolbarPreference(Profile* profile);
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
