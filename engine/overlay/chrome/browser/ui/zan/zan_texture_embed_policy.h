@@ -64,43 +64,48 @@ inline TextureKey RouteTextureKey(int vk,
                                   bool editable,
                                   bool composing,
                                   bool altgr,
-                                  int ch) {
+                                  int ch,
+                                  bool shortcut_recording = false) {
   using R = TextureKeyRoute;
-  const bool shift = mods & 1, ctrl = mods & 2, alt = mods & 4;
+  const bool shift = mods & 1;
+  const bool ctrl = mods & 2;
+  const bool alt = mods & 4;
   if (vk == 0x10 || vk == 0x11 || vk == 0x12)
     return {R::kModifier};
   if (altgr || vk == 0xe5)
     return {R::kCharacter};
   if (composing)
     return {R::kCharacter};
-  if (alt && !ctrl) {
-    if (vk == 0x73 || vk == 0x25 ||
-        (!shift && (vk == 'D' || vk == 'F' || vk == 'E')))
-      return {R::kBrowser};
-    if (vk == 0x27)
-      return {R::kKey, 40};
-    return {R::kIgnore};
-  }
-  if (ShouldForwardChildHwndKeyToParent(vk, ctrl, alt, shift, alt) ||
-      (ctrl && !alt && (vk == 0x21 || vk == 0x22 || vk == 0x73)))
-    return {R::kBrowser};
-  if (mods == 1 && vk == 0x2d)
-    return {R::kPaste};
-  if (ctrl && (shift || alt)) {
-    // Leave accelerators unhandled before the printable-key fallback can
-    // inject them into Invar. Ctrl+Shift+Z stays local for redo.
-    const bool edit_key = vk == 'A' || vk == 'C' || vk == 'X' || vk == 'V';
-    if (edit_key || (!alt && vk >= 'A' && vk < 'Z'))
+  if (!shortcut_recording) {
+    if (alt && !ctrl) {
+      if (vk == 0x73 || vk == 0x25 ||
+          (!shift && (vk == 'D' || vk == 'F' || vk == 'E')))
+        return {R::kBrowser};
+      if (vk == 0x27)
+        return {R::kKey, 40};
       return {R::kIgnore};
-  } else if (ctrl) {
-    if (vk == 'V')
+    }
+    if (ShouldForwardChildHwndKeyToParent(vk, ctrl, alt, shift, alt) ||
+        (ctrl && !alt && (vk == 0x21 || vk == 0x22 || vk == 0x73)))
+      return {R::kBrowser};
+    if (mods == 1 && vk == 0x2d)
       return {R::kPaste};
-    if (vk == 'A')
-      return {R::kKey, 12};
-    if (vk == 'C')
-      return {R::kKey, 13};
-    if (vk == 'X')
-      return {R::kKey, 14};
+    if (ctrl && (shift || alt)) {
+      // Leave accelerators unhandled before the printable-key fallback can
+      // inject them into Invar. Ctrl+Shift+Z stays local for redo.
+      const bool edit_key = vk == 'A' || vk == 'C' || vk == 'X' || vk == 'V';
+      if (edit_key || (!alt && vk >= 'A' && vk < 'Z'))
+        return {R::kIgnore};
+    } else if (ctrl) {
+      if (vk == 'V')
+        return {R::kPaste};
+      if (vk == 'A')
+        return {R::kKey, 12};
+      if (vk == 'C')
+        return {R::kKey, 13};
+      if (vk == 'X')
+        return {R::kKey, 14};
+    }
   }
   switch (vk) {
     case 0x08:
@@ -122,23 +127,27 @@ inline TextureKey RouteTextureKey(int vk,
     case 0x23:
       return {R::kKey, 9};
     case 0x21:
-      if (!editable)
+      if (shortcut_recording || !editable)
         return {R::kKey, 15};
       break;
     case 0x22:
-      if (!editable)
+      if (shortcut_recording || !editable)
         return {R::kKey, 16};
       break;
     case 0x1b:
       return {R::kKey, 17};
     case 0x09:
       return {R::kKey, 18};
+    case 0x2d:
+      if (shortcut_recording)
+        return {R::kKey, 41};
+      break;
     case 0x5d:
       return {R::kKey, 54};
   }
   if (vk >= 0x70 && vk <= 0x7b)
     return {R::kKey, 42 + vk - 0x70};
-  if ((ctrl || !editable) && ch >= 32) {
+  if ((shortcut_recording || ctrl || !editable) && ch >= 32) {
     if (ch >= 'A' && ch <= 'Z')
       ch += 'a' - 'A';
     return {R::kKey, 1000 + ch};
