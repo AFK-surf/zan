@@ -186,7 +186,7 @@ def _drive_until(desktop, clock_step, max_polls=30):
     def clock():
         return now[0]
 
-    def until(description, observe, _proc):
+    def until(description, observe, _proc, _seconds=15):
         for _ in range(max_polls):
             value = observe()
             if value:
@@ -369,6 +369,242 @@ class SettledTabRowsTest(unittest.TestCase):
                 pinned=False,
                 clock=clock,
             )
+
+
+class _SplitContextMenuDesktop(_SnapshotDesktop):
+    def __init__(self, frames, hit_rect, *, menu_actions=("Exit Split View", "Dismiss Context Menu")):
+        super().__init__(frames)
+        self._hit_rect = hit_rect
+        self._menu_actions = tuple(menu_actions)
+        self.opened_menu = []
+
+    def context_menu(self, rect):
+        px, py = self.row_point(rect)
+        hx, hy, hw, hh = self._hit_rect
+        if hx <= px <= hx + hw and hy <= py <= hy + hh:
+            self.opened_menu = [(label, (150.0, 220.0, 160.0, 28.0)) for label in self._menu_actions]
+        else:
+            self.opened_menu = [
+                ("New Tab", (150.0, 220.0, 160.0, 28.0)),
+                ("Dismiss Context Menu", (0.0, 0.0, 10.0, 10.0)),
+            ]
+
+    def find(self, label, **kwargs):
+        return [rect for name, rect in self.opened_menu if name == label]
+
+    def click(self, _item):
+        self.opened_menu = []
+
+
+class OpenTabContextMenuTest(unittest.TestCase):
+    def test_waits_for_split_row_migration_with_injected_delay_before_right_click(self):
+        settled_partner = (112.0, 200.0, 98.0, 40.0)
+        frames = []
+        # 50 frames * 0.05s = 2.5s migration from row 1 into the right half of split row 0.
+        for i in range(50):
+            t = i / 50.0
+            frames.append({
+                "rows": [
+                    ("New Tab", (10.0, 160.0, 200.0, 40.0)),
+                    ("Origin", (10.0, 200.0, 200.0 - 102.0 * t, 40.0)),
+                    ("Partner", (10.0 + 102.0 * t, 240.0 - 40.0 * t, 200.0 - 102.0 * t, 40.0)),
+                ]
+            })
+        frames.append({
+            "rows": [
+                ("New Tab", (10.0, 160.0, 200.0, 40.0)),
+                ("Origin", (10.0, 200.0, 98.0, 40.0)),
+                ("Partner", settled_partner),
+            ]
+        })
+        desktop = _SplitContextMenuDesktop(frames, settled_partner)
+        browser = types.SimpleNamespace(desktop=desktop, proc=None)
+        until, clock = _drive_until(desktop, clock_step=0.05, max_polls=80)
+
+        with mock.patch.object(tabs.sys, "platform", "darwin"):
+            row = tabs.open_tab_context_menu(browser, until, "Partner", pinned=False, clock=clock)
+            self.assertEqual(row, settled_partner)
+            tabs.choose(browser, until, "Exit Split View")
+
+        self.assertEqual(desktop.opened_menu, [])
+
+    def test_fails_when_target_action_is_absent_from_opened_menu(self):
+        settled_partner = (112.0, 200.0, 98.0, 40.0)
+        frames = [
+            {
+                "rows": [
+                    ("New Tab", (10.0, 160.0, 200.0, 40.0)),
+                    ("Origin", (10.0, 200.0, 98.0, 40.0)),
+                    ("Partner", settled_partner),
+                ]
+            }
+        ]
+        desktop = _SplitContextMenuDesktop(
+            frames,
+            settled_partner,
+            menu_actions=("New Tab", "Dismiss Context Menu"),
+        )
+        browser = types.SimpleNamespace(desktop=desktop, proc=None)
+        until, clock = _drive_until(desktop, clock_step=0.05, max_polls=12)
+
+        with mock.patch.object(tabs.sys, "platform", "darwin"):
+            tabs.open_tab_context_menu(browser, until, "Partner", pinned=False, clock=clock)
+            with self.assertRaisesRegex(RuntimeError, r"Timed out waiting for Exit Split View"):
+                tabs.choose(browser, until, "Exit Split View")
+
+    def test_waits_past_stationary_pre_merge_lag_until_split_pair_merges(self):
+        pre_merge_partner = (10.0, 240.0, 200.0, 40.0)
+        settled_partner = (112.0, 200.0, 98.0, 40.0)
+        pre_merge_frame = {
+            "rows": [
+                ("New Tab", (10.0, 160.0, 200.0, 40.0)),
+                ("Origin", (10.0, 200.0, 200.0, 40.0)),
+                ("Partner", pre_merge_partner),
+            ]
+        }
+        merged_frame = {
+            "rows": [
+                ("New Tab", (10.0, 160.0, 200.0, 40.0)),
+                ("Origin", (10.0, 200.0, 98.0, 40.0)),
+                ("Partner", settled_partner),
+            ]
+        }
+        # Partner stays stationary in row 2 for 2.5s (50 * 0.05s) before merging into row 0.
+        frames = [pre_merge_frame] * 50 + [merged_frame]
+
+        with mock.patch.object(tabs.sys, "platform", "darwin"):
+            # Without split_with, row stability alone triggers early on the pre-merge row and fails.
+            early_desktop = _SplitContextMenuDesktop(frames, settled_partner)
+            early_browser = types.SimpleNamespace(desktop=early_desktop, proc=None)
+            early_until, early_clock = _drive_until(early_desktop, clock_step=0.05, max_polls=20)
+            early_row = tabs.open_tab_context_menu(
+                early_browser, early_until, "Partner", pinned=False, clock=early_clock
+            )
+            self.assertEqual(early_row, pre_merge_partner)
+            with self.assertRaisesRegex(RuntimeError, r"Timed out waiting for Exit Split View"):
+                tabs.choose(early_browser, early_until, "Exit Split View")
+
+            # With split_with="Origin", right-click waits until both tabs share a split row and settle.
+            desktop = _SplitContextMenuDesktop(frames, settled_partner)
+            browser = types.SimpleNamespace(desktop=desktop, proc=None)
+            until, clock = _drive_until(desktop, clock_step=0.05, max_polls=80)
+            row = tabs.open_tab_context_menu(
+                browser, until, "Partner", pinned=False, split_with="Origin", clock=clock
+            )
+            self.assertEqual(row, settled_partner)
+            tabs.choose(browser, until, "Exit Split View")
+            self.assertEqual(desktop.opened_menu, [])
+
+    def test_split_with_times_out_when_tabs_never_merge_into_split_row(self):
+        frames = [
+            {
+                "rows": [
+                    ("New Tab", (10.0, 160.0, 200.0, 40.0)),
+                    ("Origin", (10.0, 200.0, 200.0, 40.0)),
+                    ("Partner", (10.0, 240.0, 200.0, 40.0)),
+                ]
+            }
+        ]
+        desktop = _SplitContextMenuDesktop(frames, (112.0, 200.0, 98.0, 40.0))
+        browser = types.SimpleNamespace(desktop=desktop, proc=None)
+        until, clock = _drive_until(desktop, clock_step=0.05, max_polls=12)
+
+        with self.assertRaisesRegex(RuntimeError, r"Timed out waiting for Origin, Partner settled in unpinned tabs"):
+            tabs.open_tab_context_menu(
+                browser, until, "Partner", pinned=False, split_with="Origin", clock=clock
+            )
+
+
+class MacDiagnosticsTest(unittest.TestCase):
+    def _load_mac_module(self, nodes):
+        ax_mod = types.ModuleType("ApplicationServices")
+        ax_mod.AXUIElementCopyAttributeValue = lambda node, name, _ctx: (0, nodes.get(node, {}).get(name))
+        ax_mod.AXUIElementCopyMultipleAttributeValues = (
+            lambda node, names, _opts, _ctx: (0, [nodes.get(node, {}).get(name) for name in names])
+        )
+        quartz_mod = types.ModuleType("Quartz")
+        prev_mac = sys.modules.pop("mac", None)
+        def _restore_mac():
+            sys.modules.pop("mac", None)
+            if prev_mac is not None:
+                sys.modules["mac"] = prev_mac
+        self.addCleanup(_restore_mac)
+        with mock.patch.dict(sys.modules, {"ApplicationServices": ax_mod, "Quartz": quartz_mod}):
+            import mac
+            return mac
+
+    def test_diagnostics_reports_focused_popup_buttons_when_sidebar_is_absent(self):
+        nodes = {
+            "app": {
+                "AXFocusedWindow": "popup",
+                "AXFrontmost": True,
+                "AXWindows": ["main", "popup"],
+            },
+            "main": {
+                "AXRole": "AXWindow",
+                "AXTitle": "Partner - Right view - Zan",
+                "AXChildren": ["sidebar"],
+            },
+            "sidebar": {
+                "AXRole": "AXGroup",
+                "AXTitle": "Sidebar",
+                "AXChildren": [],
+            },
+            "popup": {
+                "AXRole": "AXWindow",
+                "AXTitle": "",
+                "AXChildren": ["btn_new", "btn_dismiss"],
+            },
+            "btn_new": {
+                "AXRole": "AXButton",
+                "AXDescription": "New Tab",
+                "AXChildren": [],
+            },
+            "btn_dismiss": {
+                "AXRole": "AXButton",
+                "AXTitle": "Dismiss Context Menu",
+                "AXChildren": [],
+            },
+        }
+        mac = self._load_mac_module(nodes)
+        desktop = object.__new__(mac.DesktopInput)
+        desktop.app = "app"
+        diag = desktop.diagnostics()
+
+        self.assertEqual(diag["focused_title"], "")
+        self.assertEqual(diag["sidebar_buttons"], [])
+        self.assertEqual(set(diag["focused_buttons"]), {"New Tab", "Dismiss Context Menu"})
+
+    def test_diagnostics_omits_focused_buttons_when_sidebar_is_present(self):
+        nodes = {
+            "app": {
+                "AXFocusedWindow": "main",
+                "AXFrontmost": True,
+                "AXWindows": ["main"],
+            },
+            "main": {
+                "AXRole": "AXWindow",
+                "AXTitle": "Partner - Right view - Zan",
+                "AXChildren": ["sidebar"],
+            },
+            "sidebar": {
+                "AXRole": "AXGroup",
+                "AXTitle": "Sidebar",
+                "AXChildren": ["btn_new"],
+            },
+            "btn_new": {
+                "AXRole": "AXButton",
+                "AXTitle": "New Tab",
+                "AXChildren": [],
+            },
+        }
+        mac = self._load_mac_module(nodes)
+        desktop = object.__new__(mac.DesktopInput)
+        desktop.app = "app"
+        diag = desktop.diagnostics()
+
+        self.assertEqual(diag["sidebar_buttons"], ["New Tab"])
+        self.assertEqual(diag["focused_buttons"], [])
 
 
 if __name__ == "__main__":
