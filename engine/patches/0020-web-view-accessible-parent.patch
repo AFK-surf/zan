@@ -1,0 +1,17 @@
+diff --git a/ui/views/controls/webview/webview.cc b/ui/views/controls/webview/webview.cc
+index 285126beba8f2a28b3d9be0b31605ae92ef7ce8e..cb70a56e27f3da703d248b2f68446f6028df5daf 100644
+--- a/ui/views/controls/webview/webview.cc
++++ b/ui/views/controls/webview/webview.cc
+@@ -664,6 +664,12 @@ void WebView::SetNativeViewHostAccessibleParent(View* parent) {
+   // The NativeView needs the accessible of an ancestor that platform APIs
+   // expose. That is never the web view itself, because its own accessible
+   // belongs to the web contents.
++  // Nor is it an ignored view: the page is listed among the children of the
++  // view above that, and would find no siblings in the ignored one.
++  while (parent && parent->parent() &&
++         parent->GetViewAccessibility().GetIsIgnored()) {
++    parent = parent->parent();
++  }
+   gfx::NativeViewAccessible parent_accessible = gfx::NativeViewAccessible();
+   if (parent) {
+     bool expose_parent = !ViewAccessibility::IsViewsAccessibilityTreeEnabled();

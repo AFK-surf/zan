@@ -468,6 +468,9 @@ class ZanPeekRootView : public views::View,
                                             weak_factory_.GetWeakPtr()));
     outline_ = card_->AddChildView(std::make_unique<views::View>());
     outline_->SetCanProcessEventsWithinSubtree(false);
+    // (it lies over the header, and a screen reader asks what is at a point)
+    outline_->GetViewAccessibility().SetIsInvisible(true);
+    outline_->GetViewAccessibility().SetIsIgnored(true);
     outline_->SetPaintToLayer();
     outline_->layer()->SetFillsBoundsOpaquely(false);
     field_ = card_->AddChildView(std::make_unique<views::Textfield>());
