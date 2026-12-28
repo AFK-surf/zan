@@ -442,6 +442,533 @@ int main() {
     assert(SelectNextTabAfterPinnedUnload(only_hidden, 0, 2) == -1);
   }
 
+  // 5. Tuple-atomic (spaceId, folderId) merge (`MergePinLocation`).
+  {
+    auto m1 = MergePinLocation(true, "S", "F", "T", "", "S", "F");
+    assert(m1.space_id == "T" && m1.folder_id.empty() && m1.write_space &&
+           m1.write_folder);
+    auto m2 = MergePinLocation(true, "S", "F", "S", "F2", "T", "");
+    assert(m2.space_id == "S" && m2.folder_id == "F2" && m2.write_space &&
+           m2.write_folder);
+    auto m3 = MergePinLocation(true, "S", "F", "S", "F", "T", "");
+    assert(m3.space_id == "T" && m3.folder_id.empty() && !m3.write_space &&
+           !m3.write_folder);
+    auto m4 = MergePinLocation(false, "", "", "S", "F", "T", "F2");
+    assert(m4.space_id == "T" && m4.folder_id == "F2" && !m4.write_space &&
+           !m4.write_folder);
+  }
+
+  // 6. Profile-level PinTxnState: strict single-flight create + independent
+  //    waiters + FakeGuardedPinStore FIFO simulation + reject_reason distinction.
+  {
+    struct FakeGuardedPinStore {
+      std::set<std::string> live;
+      std::set<std::string> tombstoned;
+      std::pair<bool, PinCreateRejectReason> Insert(const std::string& id) {
+        if (live.contains(id)) return {false, PinCreateRejectReason::kNone};
+        if (tombstoned.contains(id))
+          return {false, PinCreateRejectReason::kTombstoned};
+        live.insert(id);
+        return {true, PinCreateRejectReason::kNone};
+      }
+      bool Remove(const std::string& id, bool fail = false) {
+        if (fail) return false;
+        live.erase(id);
+        tombstoned.insert(id);
+        return true;
+      }
+    };
+
+    // 6a-1. FakeGuardedPinStore: gen=10 (bind=1) cancelled -> B (bind=2) queued
+    //       -> gen=10 inserts K, deferred remove tombstones K -> B wakes, tries
+    //       K, gets kTombstoned -> mint_fresh_id -> inserts K' -> live={K'},
+    //       tombstoned={K}.
+    {
+      FakeGuardedPinStore store;
+      PinTxnState txn_k, txn_k2;
+      assert(txn_k.BeginCreate(/*gen=*/10, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      assert(!txn_k.BeginCreate(/*gen=*/11, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      assert(txn_k.queued_waiter_bind_gens.contains(2));
+      // Only CancelBinding(1) — MUST NOT clear waiter bind=2!
+      assert(txn_k.CancelBinding(1));
+      assert(txn_k.queued_waiter_bind_gens.contains(2));
+      // Stale gen=9 ignored.
+      const auto stale = txn_k.DecideCreateFinish(
+          {.gen = 9, .ok = true, .inserted = true, .initial_title = "Doc"});
+      assert(!stale.send_deferred_remove && txn_k.IsBusy());
+      // gen=10 lands on disk (even if Window A destroyed) -> deferred remove.
+      const auto [ins10, rej10] = store.Insert("K");
+      const auto fin10 = txn_k.DecideCreateFinish({
+          .gen = 10,
+          .ok = true,
+          .inserted = ins10,
+          .initial_title = "Doc",
+          .reject_reason = rej10,
+      });
+      assert(fin10.send_deferred_remove && fin10.remove_cached_pin &&
+             !fin10.schedule_resync && txn_k.deferred_remove_in_flight);
+      assert(!txn_k.BeginCreate(/*gen=*/11, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      // Deferred remove succeeds -> K becomes tombstoned; wakes waiter B once.
+      assert(store.Remove("K"));
+      assert(txn_k.OnDeferredRemoveFinished());
+      assert(!txn_k.IsBusy() && txn_k.queued_waiter_bind_gens.empty());
+      // B tries K -> store returns kTombstoned -> policy emits mint_fresh_id.
+      assert(txn_k.BeginCreate(/*gen=*/11, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      const auto [ins11, rej11] = store.Insert("K");
+      const auto fin11 = txn_k.DecideCreateFinish({
+          .gen = 11,
+          .ok = true,
+          .inserted = ins11,
+          .initial_title = "Doc",
+          .reject_reason = rej11,
+          .has_user_intent = true,
+          .current_bind_gen = 2,
+          .current_loc_edit_gen = 1,
+          .current_location_valid = true,
+      });
+      assert(fin11.mint_fresh_id && fin11.schedule_resync &&
+             !fin11.retry_with_new_location);
+      // B mints fresh key K' -> inserts cleanly.
+      assert(txn_k2.BeginCreate(/*gen=*/12, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      const auto [ins12, rej12] = store.Insert("K'");
+      const auto fin12 = txn_k2.DecideCreateFinish({
+          .gen = 12,
+          .ok = true,
+          .inserted = ins12,
+          .initial_title = "Doc",
+          .reject_reason = rej12,
+      });
+      assert(!fin12.send_deferred_remove && !fin12.schedule_resync);
+      assert(store.live.size() == 1 && store.live.contains("K'") &&
+             store.tombstoned.contains("K"));
+    }
+
+    // 6a-2. CancelBinding(1) + CancelBinding(2) -> both cancelled -> deferred
+    //       remove succeeds, OnDeferredRemoveFinished()==false -> live=0.
+    {
+      FakeGuardedPinStore store;
+      PinTxnState txn;
+      assert(txn.BeginCreate(/*gen=*/20, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      assert(!txn.BeginCreate(/*gen=*/21, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      assert(txn.CancelBinding(1));
+      assert(!txn.CancelBinding(2) && txn.queued_waiter_bind_gens.empty());
+      const auto [ins20, rej20] = store.Insert("K");
+      const auto fin20 = txn.DecideCreateFinish({
+          .gen = 20,
+          .ok = true,
+          .inserted = ins20,
+          .initial_title = "Doc",
+          .reject_reason = rej20,
+      });
+      assert(fin20.send_deferred_remove && store.Remove("K"));
+      assert(!txn.OnDeferredRemoveFinished());
+      assert(!txn.IsBusy() && store.live.empty() && store.tombstoned.contains("K"));
+    }
+
+    // 6a-3. Cancelled gen=10 inserts K, deferred remove FAILS (K stays live) ->
+    //       rescan on K sees inserted=false, kNone -> NO second remove, live={K}.
+    {
+      FakeGuardedPinStore store;
+      PinTxnState txn;
+      assert(txn.BeginCreate(/*gen=*/30, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      assert(txn.CancelBinding(1));
+      const auto [ins30, rej30] = store.Insert("K");
+      const auto fin30 = txn.DecideCreateFinish({
+          .gen = 30,
+          .ok = true,
+          .inserted = ins30,
+          .initial_title = "Doc",
+          .reject_reason = rej30,
+      });
+      assert(fin30.send_deferred_remove);
+      assert(!store.Remove("K", /*fail=*/true));
+      assert(!txn.OnDeferredRemoveFinished());
+      assert(txn.BeginCreate(/*gen=*/31, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      const auto [ins31, rej31] = store.Insert("K");
+      const auto fin31 = txn.DecideCreateFinish({
+          .gen = 31,
+          .ok = true,
+          .inserted = ins31,
+          .initial_title = "Doc",
+          .reject_reason = rej31,
+      });
+      assert(!fin31.send_deferred_remove && fin31.reconcile_existing &&
+             store.live.size() == 1 && store.live.contains("K"));
+    }
+
+    // 6a-4. Peer window inserts K first -> cancelled gen=10 sees inserted=false,
+    //       kNone -> MUST NOT send deferred remove, live={K}.
+    {
+      FakeGuardedPinStore store;
+      assert(store.Insert("K").first);
+      PinTxnState txn;
+      assert(txn.BeginCreate(/*gen=*/40, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      assert(txn.CancelBinding(1));
+      const auto [ins40, rej40] = store.Insert("K");
+      const auto fin40 = txn.DecideCreateFinish({
+          .gen = 40,
+          .ok = true,
+          .inserted = ins40,
+          .initial_title = "Doc",
+          .existing_matches_initial = true,
+          .reject_reason = rej40,
+      });
+      assert(!fin40.send_deferred_remove && !fin40.remove_cached_pin &&
+             !txn.IsBusy() && store.live.size() == 1 && store.live.contains("K"));
+    }
+
+    // 6b. Independent waiter wakeup on uncancelled failure / kInvalidLocation,
+    //     and NO retry loop when no waiter is queued and !ok.
+    {
+      // 6b-1: gen=10 (bind=1, uncancelled) + waiter bind=2 -> !ok -> wakes B once.
+      PinTxnState t1;
+      assert(t1.BeginCreate(/*gen=*/10, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      assert(!t1.BeginCreate(/*gen=*/11, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      const auto f1 = t1.DecideCreateFinish(
+          {.gen = 10, .ok = false, .inserted = false, .initial_title = "Doc"});
+      assert(f1.remove_cached_pin && f1.schedule_resync &&
+             t1.queued_waiter_bind_gens.empty());
+
+      // 6b-2: gen=10 (bind=1, uncancelled) + waiter bind=2 -> kInvalidLocation
+      //       (A did not move) -> wakes B via schedule_resync=true.
+      PinTxnState t2;
+      assert(t2.BeginCreate(/*gen=*/10, /*bind_gen=*/1, /*loc_edit_gen=*/5));
+      assert(!t2.BeginCreate(/*gen=*/11, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      const auto f2 = t2.DecideCreateFinish({
+          .gen = 10,
+          .ok = true,
+          .inserted = false,
+          .initial_title = "Doc",
+          .reject_reason = PinCreateRejectReason::kInvalidLocation,
+          .current_bind_gen = 1,
+          .current_loc_edit_gen = 5,
+          .current_location_valid = true,
+      });
+      assert(f2.remove_cached_pin && !f2.retry_with_new_location &&
+             f2.schedule_resync && t2.queued_waiter_bind_gens.empty());
+
+      // 6b-3: gen=10 (bind=1) with NO waiter -> !ok -> schedule_resync=false
+      //       (prevents infinite disk-failure retry loop).
+      PinTxnState t3;
+      assert(t3.BeginCreate(/*gen=*/10, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      const auto f3 = t3.DecideCreateFinish(
+          {.gen = 10, .ok = false, .inserted = false, .initial_title = "Doc"});
+      assert(f3.remove_cached_pin && !f3.schedule_resync);
+    }
+
+    // 6c. Distinguish reject_reason: kInvalidLocation (F1->F2 move) retries F2,
+    //     while kTombstoned NEVER retries same ID (mints fresh only on user
+    //     intent AND valid current location).
+    PinTxnState txn;
+    assert(txn.BeginCreate(/*gen=*/13, /*bind_gen=*/3, /*loc_edit_gen=*/5));
+    const auto moved_f2 = txn.DecideCreateFinish({
+        .gen = 13,
+        .ok = true,
+        .inserted = false,
+        .initial_title = "Doc",
+        .reject_reason = PinCreateRejectReason::kInvalidLocation,
+        .current_bind_gen = 3,
+        .current_loc_edit_gen = 6,
+        .current_location_valid = true,
+    });
+    assert(moved_f2.remove_cached_pin && moved_f2.retry_with_new_location &&
+           !moved_f2.mint_fresh_id && moved_f2.schedule_resync &&
+           !moved_f2.send_deferred_remove);
+
+    assert(txn.BeginCreate(/*gen=*/14, /*bind_gen=*/3, /*loc_edit_gen=*/5));
+    const auto tomb_intent = txn.DecideCreateFinish({
+        .gen = 14,
+        .ok = true,
+        .inserted = false,
+        .initial_title = "Doc",
+        .reject_reason = PinCreateRejectReason::kTombstoned,
+        .has_user_intent = true,
+        .current_bind_gen = 3,
+        .current_loc_edit_gen = 6,
+        .current_location_valid = true,
+    });
+    assert(tomb_intent.remove_cached_pin && !tomb_intent.retry_with_new_location &&
+           tomb_intent.mint_fresh_id && tomb_intent.schedule_resync);
+
+    // 6d. Invalid new location (both kInvalidLocation and kTombstoned),
+    //     unchanged loc_edit_gen, or rebound bind_gen -> NO retry / NO mint.
+    assert(txn.BeginCreate(/*gen=*/15, /*bind_gen=*/3, /*loc_edit_gen=*/5));
+    const auto bad_new_loc = txn.DecideCreateFinish({
+        .gen = 15,
+        .ok = true,
+        .inserted = false,
+        .initial_title = "Doc",
+        .reject_reason = PinCreateRejectReason::kInvalidLocation,
+        .current_bind_gen = 3,
+        .current_loc_edit_gen = 6,
+        .current_location_valid = false,
+    });
+    assert(bad_new_loc.remove_cached_pin && !bad_new_loc.retry_with_new_location &&
+           !bad_new_loc.mint_fresh_id && !bad_new_loc.schedule_resync);
+
+    assert(txn.BeginCreate(/*gen=*/18, /*bind_gen=*/3, /*loc_edit_gen=*/5));
+    const auto tomb_bad_loc = txn.DecideCreateFinish({
+        .gen = 18,
+        .ok = true,
+        .inserted = false,
+        .initial_title = "Doc",
+        .reject_reason = PinCreateRejectReason::kTombstoned,
+        .has_user_intent = true,
+        .current_bind_gen = 3,
+        .current_loc_edit_gen = 5,
+        .current_location_valid = false,
+    });
+    assert(tomb_bad_loc.remove_cached_pin && !tomb_bad_loc.mint_fresh_id &&
+           !tomb_bad_loc.schedule_resync && !tomb_bad_loc.retry_with_new_location);
+
+    assert(txn.BeginCreate(/*gen=*/16, /*bind_gen=*/3, /*loc_edit_gen=*/5));
+    const auto no_move = txn.DecideCreateFinish({
+        .gen = 16,
+        .ok = true,
+        .inserted = false,
+        .initial_title = "Doc",
+        .reject_reason = PinCreateRejectReason::kInvalidLocation,
+        .current_bind_gen = 3,
+        .current_loc_edit_gen = 5,
+        .current_location_valid = true,
+    });
+    assert(no_move.remove_cached_pin && !no_move.retry_with_new_location &&
+           !no_move.mint_fresh_id);
+
+    assert(txn.BeginCreate(/*gen=*/17, /*bind_gen=*/3, /*loc_edit_gen=*/5));
+    const auto rebound = txn.DecideCreateFinish({
+        .gen = 17,
+        .ok = true,
+        .inserted = false,
+        .initial_title = "Doc",
+        .reject_reason = PinCreateRejectReason::kTombstoned,
+        .has_user_intent = true,
+        .current_bind_gen = 4,
+        .current_loc_edit_gen = 6,
+        .current_location_valid = true,
+    });
+    assert(rebound.remove_cached_pin && !rebound.retry_with_new_location &&
+           !rebound.mint_fresh_id);
+  }
+
+  // 7. ApplyRemoveFinish / DecideRemoveFinish & IsPinSuppressedAtVersion.
+  {
+    PinRemoveState st{.remove_gen = 7, .min_store_ver = 0};
+    assert(IsPinSuppressedAtVersion(st, 0));
+    assert(IsPinSuppressedAtVersion(st, 999));
+    // Stale gen=6 ignored; gen=7 stays in flight and keeps suppressing reads.
+    const auto stale = ApplyRemoveFinish(st, /*expected=*/6, true, 12);
+    assert(stale.outcome == PinRemoveOutcome::kIgnoredStale &&
+           !stale.prune_stale_window_caches &&
+           !stale.refresh_affected_windows &&
+           IsPinSuppressedAtVersion(st, 999));
+    // gen=7 succeeds -> kCommitted, advances min_store_ver=12.
+    const auto ok_rm = ApplyRemoveFinish(st, /*expected=*/7, true, 12);
+    assert(ok_rm.outcome == PinRemoveOutcome::kCommitted &&
+           ok_rm.new_min_store_ver == 12 && ok_rm.prune_stale_window_caches &&
+           !ok_rm.refresh_affected_windows && ok_rm.schedule_resync);
+    assert(IsPinSuppressedAtVersion(st, 11));
+    assert(!IsPinSuppressedAtVersion(st, 12));
+    assert(!IsPinSuppressedAtVersion(st, 13));
+    // Failure clears state and refreshes all affected windows.
+    PinRemoveState st_fail{.remove_gen = 8, .min_store_ver = 0};
+    const auto fail_rm = ApplyRemoveFinish(st_fail, /*expected=*/8, false, 0);
+    assert(fail_rm.outcome == PinRemoveOutcome::kFailed &&
+           fail_rm.refresh_affected_windows && fail_rm.schedule_resync &&
+           !IsPinSuppressedAtVersion(st_fail, 0));
+  }
+
+  // 8. Per-window PinTitleTracker: failure loop suppression + 2-window convergence.
+  {
+    PinTitleTracker w1, w2;
+    // Two windows with distinct stable live titles A and B must converge without
+    // ping-ponging across consecutive store readbacks.
+    w1.BeginTitleWrite(/*gen=*/1, "A");
+    assert(w1.FinishTitleWrite(1, true, true, true, "A", 10).adopt_title_in_cache);
+    w2.BeginTitleWrite(/*gen=*/1, "B");
+    assert(w2.FinishTitleWrite(1, true, true, true, "B", 11).adopt_title_in_cache);
+    // W1 observes stored="B" while its own live title is still "A" -> no write!
+    assert(!w1.ShouldAttemptAutoTitle("B", "A", /*current_store_ver=*/11, false));
+    // W2 observes stored="A" while its own live title is still "B" -> no write!
+    assert(!w2.ShouldAttemptAutoTitle("A", "B", /*current_store_ver=*/12, false));
+
+    // Auto-title write failure loop suppression:
+    PinTitleTracker tf;
+    tf.BeginTitleWrite(/*gen=*/1, "YouTube");
+    const auto fail = tf.FinishTitleWrite(
+        /*gen=*/1, /*ok=*/false, /*title_landed=*/false, /*same_url_now=*/true,
+        "YouTube", /*store_ver=*/42);
+    assert(!fail.adopt_title_in_cache && tf.pending_title.empty() &&
+           tf.failed_auto_title == "YouTube" &&
+           tf.failed_auto_title_store_ver == 42);
+    assert(!tf.ShouldAttemptAutoTitle("youtube.com", "YouTube", 42, false));
+    assert(tf.ShouldAttemptAutoTitle("youtube.com", "(1) YouTube", 42, false));
+    assert(tf.ShouldAttemptAutoTitle("youtube.com", "YouTube", 42, true));
+    assert(tf.ShouldAttemptAutoTitle("youtube.com", "YouTube", 43, false));
+
+    // Self-referencing heap string aliasing under ASan (80-char string):
+    const std::string long_title(80, 'T');
+    PinTitleTracker ta;
+    ta.BeginCreateTitle(/*gen=*/1, long_title);
+    ta.FinishCreateTitle(/*gen=*/1, /*ok=*/true, /*inserted=*/true,
+                         ta.pending_title, false, false);
+    assert(ta.confirmed_title == long_title && ta.pending_title.empty());
+    ta.BeginReplace(/*gen=*/2, ta.confirmed_title);
+    assert(ta.pending_title == long_title && ta.confirmed_title.empty());
+  }
+
+  // 9. DecidePinOnStoreRead & DecideImportedPin (delete_in_flight, space_deleted,
+  //    cold-start missing S).
+  {
+    auto d1 = DecidePinOnStoreRead({.has_pin_id = true,
+                                    .has_live_pin = true,
+                                    .live_pin_space_valid = true,
+                                    .pin_synced = true,
+                                    .space_matches_pin = true,
+                                    .folder_matches_pin = true,
+                                    .current_space_valid = true});
+    assert(d1.action == PinReadAction::kAdoptLive && d1.clear_user_intent);
+    // Two-step readback with user_intent + delete_in_flight:
+    // Read 1 waits (kKeep, keeps intent) on both has_pin_id and has_pinned_url.
+    auto w_id = DecidePinOnStoreRead({.has_pin_id = true,
+                                      .pin_tombstoned = true,
+                                      .has_user_intent = true,
+                                      .delete_in_flight = true});
+    assert(w_id.action == PinReadAction::kKeep && !w_id.clear_user_intent);
+    auto w_url = DecidePinOnStoreRead({.has_pinned_url = true,
+                                       .has_user_intent = true,
+                                       .legacy_key_tombstoned = true,
+                                       .delete_in_flight = true});
+    assert(w_url.action == PinReadAction::kKeep && !w_url.clear_user_intent);
+    // Read 2 after delete settles -> kMintFresh.
+    auto d2 = DecidePinOnStoreRead({.has_pin_id = true,
+                                    .pin_tombstoned = true,
+                                    .has_user_intent = true,
+                                    .delete_in_flight = false});
+    assert(d2.action == PinReadAction::kMintFresh && d2.clear_user_intent);
+    // Unified space_deleted + has_user_intent on BOTH branches -> kUnpinAndClear.
+    auto sd_id = DecidePinOnStoreRead({.has_pin_id = true,
+                                       .space_deleted = true,
+                                       .has_user_intent = true});
+    assert(sd_id.action == PinReadAction::kUnpinAndClear &&
+           sd_id.clear_user_intent && sd_id.clear_folder_on_unpin);
+    auto sd_url = DecidePinOnStoreRead({.has_pinned_url = true,
+                                        .space_deleted = true,
+                                        .has_user_intent = true});
+    assert(sd_url.action == PinReadAction::kUnpinAndClear &&
+           sd_url.clear_user_intent && sd_url.clear_folder_on_unpin);
+    // Cold-start missing parent space S:
+    auto d3 = DecidePinOnStoreRead(
+        {.has_pin_id = true, .current_space_missing = true});
+    assert(d3.action == PinReadAction::kUnpinAndClear &&
+           d3.clear_folder_on_unpin);
+    auto d4 = DecidePinOnStoreRead(
+        {.has_pinned_url = true, .current_space_missing = true});
+    assert(d4.action == PinReadAction::kUnpinAndClear &&
+           d4.clear_folder_on_unpin);
+    auto d5 = DecidePinOnStoreRead({.has_pin_id = true,
+                                    .has_user_intent = true,
+                                    .current_space_missing = true});
+    assert(d5.action == PinReadAction::kKeep);
+    assert(DecideImportedPin(false, false, true, false, false, false,
+                             /*current_space_invalid=*/true, false, false) ==
+           PinImportAction::kUnpinAndClear);
+    assert(DecideImportedPin(false, true, true, true, false, false, false,
+                             /*is_user_undo_restore=*/true, false) ==
+           PinImportAction::kKeep);
+  }
+
+  // 10. ResolvePersistSpaceId (display vs persisted space).
+  {
+    auto p0 = ResolvePersistSpaceId(false, false, "default", false, "");
+    assert(p0.status == PersistSpaceStatus::kPending && p0.space_id.empty());
+    // Profile with no named spaces persists "" (never "default" or foreign space).
+    auto p1 = ResolvePersistSpaceId(true, false, "default", false, "foreign-1");
+    assert(p1.status == PersistSpaceStatus::kResolved && p1.space_id.empty());
+    auto p2 = ResolvePersistSpaceId(true, true, "sp-2", true, "sp-1");
+    assert(p2.status == PersistSpaceStatus::kResolved && p2.space_id == "sp-2");
+    auto p3 = ResolvePersistSpaceId(true, true, "sp-gone", false, "sp-1");
+    assert(p3.status == PersistSpaceStatus::kResolved && p3.space_id == "sp-1");
+  }
+
+  // 11. DecideExplicitRestore (live pin protection, original vs fallback vs explicit).
+  {
+    assert(DecideExplicitRestore({.source = RestoreSource::kColdStartOrSession,
+                                  .profile_pins_ready = true,
+                                  .has_forgotten_snapshot = true,
+                                  .original_space_valid = true}) ==
+           ExplicitRestoreAction::kIgnorePassive);
+    assert(DecideExplicitRestore({.source = RestoreSource::kNativeRestoreTab,
+                                  .profile_pins_ready = false,
+                                  .has_forgotten_snapshot = true}) ==
+           ExplicitRestoreAction::kDeferUntilProfileReady);
+    // Existing live pin is ALWAYS protected first (never revived over or unpinned).
+    assert(DecideExplicitRestore({.source = RestoreSource::kNativeRestoreTab,
+                                  .profile_pins_ready = true,
+                                  .has_live_pin = true,
+                                  .has_forgotten_snapshot = true,
+                                  .original_space_deleted = true}) ==
+           ExplicitRestoreAction::kKeepLive);
+    assert(DecideExplicitRestore({.source = RestoreSource::kNativeRestoreTab,
+                                  .profile_pins_ready = true,
+                                  .has_forgotten_snapshot = true,
+                                  .original_space_valid = true}) ==
+           ExplicitRestoreAction::kReviveSnapshot);
+    // Deleted original space S: display fallback T does NOT allow auto-revive.
+    assert(DecideExplicitRestore({.source = RestoreSource::kUndoCloseTab,
+                                  .profile_pins_ready = true,
+                                  .has_forgotten_snapshot = true,
+                                  .original_space_deleted = true,
+                                  .fallback_space_valid = true}) ==
+           ExplicitRestoreAction::kUnpinDeletedSpace);
+    // Deleted original space S with explicit user-chosen target space -> revive.
+    assert(DecideExplicitRestore({.source = RestoreSource::kUndoCloseTab,
+                                  .profile_pins_ready = true,
+                                  .has_forgotten_snapshot = true,
+                                  .original_space_deleted = true,
+                                  .explicit_target_space_valid = true}) ==
+           ExplicitRestoreAction::kReviveSnapshot);
+    assert(DecideExplicitRestore({.source = RestoreSource::kUndoCloseTab,
+                                  .profile_pins_ready = true,
+                                  .has_live_pin = false,
+                                  .has_forgotten_snapshot = false,
+                                  .original_space_valid = true}) ==
+           ExplicitRestoreAction::kMintWithUserIntent);
+  }
+
+  // 12. Bounded forgotten-pin undo snapshots (fixed cap = 32, ASan aliasing).
+  {
+    assert(kMaxForgottenPinSnapshotsPerProfile == 32);
+    // Aliasing self-reference (80-char heap string): must not UAF under ASan.
+    const std::string long_id(80, 'x');
+    std::deque<std::string> single{long_id};
+    assert(RecordBoundedPinSnapshot(single, single.front()).empty());
+    assert(single.size() == 1 && single.front() == long_id);
+
+    std::deque<std::string> order;
+    for (int i = 0; i < 32; ++i) {
+      assert(RecordBoundedPinSnapshot(order, "p-" + std::to_string(i)).empty());
+    }
+    assert(order.size() == 32);
+    assert(RecordBoundedPinSnapshot(order, order.front()).empty());
+    auto ev = RecordBoundedPinSnapshot(order, "p-32");
+    assert(ev.size() == 1 && ev[0] == "p-1" && order.size() == 32 &&
+           order.front() == "p-2" && order.back() == "p-32");
+  }
+
+  // 13. Remote pin removal action: asleep placeholder vs live browsed tab.
+  {
+    assert(DecideRemotePinRemovalAction(/*is_asleep_placeholder=*/true,
+                                        /*has_user_navigation_away=*/false) ==
+           RemotePinRemovalAction::kCloseAsleepSuppressUndo);
+    assert(DecideRemotePinRemovalAction(/*is_asleep_placeholder=*/true,
+                                        /*has_user_navigation_away=*/true) ==
+           RemotePinRemovalAction::kUnpinKeepTab);
+    assert(DecideRemotePinRemovalAction(/*is_asleep_placeholder=*/false,
+                                        /*has_user_navigation_away=*/false) ==
+           RemotePinRemovalAction::kUnpinKeepTab);
+  }
+
   std::printf("PINNED_TAB_POLICY_TEST_OK\n");
   return 0;
 }
