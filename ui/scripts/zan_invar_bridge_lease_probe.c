@@ -4,6 +4,9 @@
 // address; refused without one or without invoke_json), what any other
 // attach hands (nothing of its context), and what an id given out again keeps
 // of its last host (nothing).
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -616,6 +619,47 @@ int main(void) {
         "drm_container capability advertised");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_DOWNLOAD_HOLD) != 0,
         "download_hold capability advertised");
+  Check(ZAN_INVAR_CAP_RAIL_IN_PLACE == (1u << 25),
+        "rail_in_place capability bit is 1u << 25");
+  // Verify the single release-gate constant `ZAN_RAIL_IN_PLACE_RELEASED`:
+  // when 0, only exact `ZAN_RAIL_IN_PLACE_DEV=1` enables bit 25; when 1, bit 25
+  // is advertised by default regardless of the dev env override.
+#if defined(_WIN32) && (!defined(__STDC_HOSTED__) || __STDC_HOSTED__ == 0)
+extern int _putenv_s(const char* name, const char* value);
+#endif
+  {
+    const int released = (ZAN_RAIL_IN_PLACE_RELEASED != 0);
+    const char* cases[][2] = {
+      { NULL, "default" },
+      { "1", "env-1" },
+      { "0", "env-zero" },
+      { "true", "env-true" },
+      { "10", "env-10" },
+      { " 1", "env-space" },
+      { "1 ", "env-trailing-space" },
+      { "", "env-empty" },
+    };
+    const int dev_expect[] = { 0, 1, 0, 0, 0, 0, 0, 0 };
+    for (size_t i = 0; i < sizeof(dev_expect) / sizeof(dev_expect[0]); ++i) {
+#if defined(_WIN32)
+      _putenv_s("ZAN_RAIL_IN_PLACE_DEV", cases[i][0] ? cases[i][0] : "");
+#else
+      if (cases[i][0]) {
+        setenv("ZAN_RAIL_IN_PLACE_DEV", cases[i][0], 1);
+      } else {
+        unsetenv("ZAN_RAIL_IN_PLACE_DEV");
+      }
+#endif
+      const int want = released ? 1 : dev_expect[i];
+      const int got_on = (zan_invar_capabilities() & ZAN_INVAR_CAP_RAIL_IN_PLACE) != 0;
+      Check(got_on == want, cases[i][1]);
+    }
+#if defined(_WIN32)
+    _putenv_s("ZAN_RAIL_IN_PLACE_DEV", "");
+#else
+    unsetenv("ZAN_RAIL_IN_PLACE_DEV");
+#endif
+  }
 #if defined(_WIN32)
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PREPARE_SHOW) != 0,
         "prepare_show capability advertised on Windows");

@@ -67,11 +67,11 @@ fn ntp_canvas_frame(store : SidebarStore, w : Double, h : Double) -> (Double, Do
   let ww = store.window_width.get().to_double()
   let wh = store.window_height.get().to_double()
   if ww > 0.0 && wh > 0.0 {
-    let ox = ww - 8.0 - w
+    let ox = if store.sidebar_side_right.get() { 8.0 } else { ww - 8.0 - w }
     let oy = wh - 8.0 - h
     (if ox > 0.0 { ox } else { 0.0 }, if oy > 0.0 { oy } else { 0.0 }, ww, wh)
   } else {
-    let ox = if occupied { sw + 8.0 } else { 8.0 }
+    let ox = if occupied && !store.sidebar_side_right.get() { sw + 8.0 } else { 8.0 }
     (ox, 8.0, ox + w + 8.0, h + 16.0)
   }
 }

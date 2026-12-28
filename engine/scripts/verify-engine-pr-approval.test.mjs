@@ -107,6 +107,7 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus EXTRA_SENSITIVE_PATHS with
     "installer",
     "sync",
     "ui/native",
+    "ui/packages/zan_shell/src/zan_invar_bridge.c",
     "engine/scripts/verify-engine-pr-approval.mjs",
   ];
   assert.deepEqual(EXTRA_SENSITIVE_PATHS, expectedExtra);
@@ -126,6 +127,7 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus EXTRA_SENSITIVE_PATHS with
     ["sync/pion/src/main.pion", true],
     ["ui/native/zan_remote.m", true],
     ["ui/native/zan_remote_win.cpp", true],
+    ["ui/packages/zan_shell/src/zan_invar_bridge.c", true],
     ["engine/scripts/verify-engine-pr-approval.mjs", true],
     ["updater_notes.md", false],
     ["installer-docs/foo.md", false],
