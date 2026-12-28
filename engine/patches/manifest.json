@@ -21,7 +21,8 @@
       "engine/patches/0016-mac-accessibility-activation.patch",
       "engine/patches/0017-mac-window-reveal.patch",
       "engine/patches/0018-drm-eme-signal.patch",
-      "engine/patches/0019-standalone-tabs-query.patch"
+      "engine/patches/0019-standalone-tabs-query.patch",
+      "engine/patches/0020-web-view-accessible-parent.patch"
     ]
   },
   "upstreamPatches": [
@@ -184,7 +185,8 @@
     "content/browser/media/media_interface_proxy.cc",
     "content/browser/media/media_interface_proxy.h",
     "media/mojo/services/media_metrics_provider.cc",
-    "media/mojo/services/media_metrics_provider.h"
+    "media/mojo/services/media_metrics_provider.h",
+    "ui/views/controls/webview/webview.cc"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",
