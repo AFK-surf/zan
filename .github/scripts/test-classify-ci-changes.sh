@@ -94,7 +94,7 @@ assert_case() {
   local want_updater="$6" want_installer="$7" want_ui="$8" want_browser="$9"
   local want_leak_long="${10:-false}" want_ui_win_pr="${11:-false}" want_updater_mac="${12:-auto}"
   local want_ui_mac_pr="${13:-false}" want_updater_win_sfx_pr="${14:-false}" want_mobile="${15:-false}"
-  local want_browser_full="${16:-false}"
+  local want_browser_full="${16:-false}" want_run_extended_smoke="${17:-false}"
   if [[ "${want_updater_mac}" == "auto" ]]; then
     if [[ "${event}" == "push" || "${event}" == "workflow_dispatch" ]]; then want_updater_mac=true; else want_updater_mac=false; fi
   fi
@@ -116,10 +116,10 @@ assert_case() {
 $(<"$out_file")"
   local want_sfx="${want_updater_win}"
   [[ "$event" == "schedule" ]] && want_sfx=false
-  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nbrowser_full=%s\nleak_long=%s\nmobile=%s\n' \
+  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nbrowser_full=%s\nrun_extended_smoke=%s\nleak_long=%s\nmobile=%s\n' \
     "${want_updater}" "${want_updater_win}" "$want_sfx" "${want_updater_win_sfx_pr}" "${want_updater_mac}" \
     "${want_installer}" "${want_ui}" "${want_ui_mac_pr}" "${want_ui}" "${want_ui}" "${want_ui_win_pr}" \
-    "${want_browser}" "${want_browser_full}" "${want_leak_long}" "${want_mobile}"
+    "${want_browser}" "${want_browser_full}" "${want_run_extended_smoke}" "${want_leak_long}" "${want_mobile}"
   [[ "${got}" == "${want}" ]] || fail "${name}: got:
 ${got}
 want:
@@ -129,16 +129,17 @@ ${want}"
 
 assert_flags() { # <label> <events_csv> <flags_space> <head_sha>
   local label="$1" events="$2" flags="$3" head_sha="$4"
-  local u=false inst=false ui=false br=false bf=false ll=false wp=false um=auto mp=false sp=false mob=false tok ev
+  local u=false inst=false ui=false br=false bf=false es=false ll=false wp=false um=auto mp=false sp=false mob=false tok ev
   for tok in ${flags}; do
     case "${tok}" in
       -) ;;
-      all) u=true inst=true ui=true br=true bf=true ll=true wp=true um=true mp=true sp=true mob=true ;;
+      all) u=true inst=true ui=true br=true bf=true es=true ll=true wp=true um=true mp=true sp=true mob=true ;;
       -leak_long) ll=false ;;
       -mobile) mob=false ;;
       -browser_full) bf=false ;;
+      -run_extended_smoke) es=false ;;
       updater) u=true ;; linux) u=linux ;; windows) u=windows ;;
-      installer) inst=true ;; ui) ui=true ;; browser) br=true ;; browser_full) bf=true ;; leak_long) ll=true ;;
+      installer) inst=true ;; ui) ui=true ;; browser) br=true ;; browser_full) bf=true ;; run_extended_smoke) es=true ;; leak_long) ll=true ;;
       ui_win_pr) wp=true ;; updater_mac) um=true ;; updater_mac=false) um=false ;;
       ui_mac_pr) mp=true ;; updater_win_sfx_pr) sp=true ;; mobile) mob=true ;;
       *) fail "unknown flag token '${tok}' in ${label}" ;;
@@ -147,9 +148,9 @@ assert_flags() { # <label> <events_csv> <flags_space> <head_sha>
   local IFS=,
   for ev in ${events}; do
     case "${ev}" in
-      pr) assert_case "${label}[pr]" pull_request "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" ;;
-      push) assert_case "${label}[push]" push "" "${BASE_SHA}" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" ;;
-      mg) assert_case "${label}[mg]" merge_group "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" ;;
+      pr) assert_case "${label}[pr]" pull_request "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" ;;
+      push) assert_case "${label}[push]" push "" "${BASE_SHA}" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" ;;
+      mg) assert_case "${label}[mg]" merge_group "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" ;;
       *) fail "unknown event '${ev}' in ${label}" ;;
     esac
   done
@@ -191,7 +192,8 @@ release-native-host-check  | pr,push   | linux ui browser                       
 win-pion-build             | push      | updater installer                                | scripts/release/win-pion-build.mjs
 release-drill-py           | pr        | updater installer                                | scripts/release/adr010_real_upgrade_drill.py
 release-zan-ico            | push      | updater installer                                | scripts/release/zan.ico
-ui-deps-env                | pr,push,mg| all -mobile -browser_full                        | ui/deps.env
+ui-deps-env                | pr,push,mg| all -mobile                                      | ui/deps.env
+ui-zan-shell-lock          | pr,push,mg| ui browser browser_full run_extended_smoke leak_long ui_mac_pr ui_win_pr | ui/packages/zan_shell/pion.lock
 icon-pack                  | pr        | linux installer ui browser                       | ui/scripts/icon_map.txt ui/scripts/icon_pack_empty/pack.pion.in
 ui-zan-shell               | pr,mg     | ui browser                                       | ui/packages/zan_shell/src/sidebar.pion
 ui-frame-log               | pr        | ui browser leak_long                             | ui/packages/frame_log/desktop_mac.mm
@@ -215,8 +217,8 @@ engine-src-and-e2e         | pr,mg     | linux ui browser browser_full          
 engine-src-and-ui          | pr        | linux ui browser                                 | engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc ui/packages/zan_shell/src/sidebar.pion
 engine-src-and-updater     | pr        | updater installer ui updater_mac                 | engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc updater/pion/src/update_command.pion
 offline-test-win-layout    | pr,push   | ui ui_win_pr                                     | ui/scripts/win_layout_policy_test.cc
-offline-test-and-real      | pr,mg     | ui browser browser_full                          | ui/scripts/store_io_test.py ui/scripts/real_browser/profiles.py
-offline-test-and-deps      | pr        | all -mobile -browser_full                        | ui/scripts/store_io_test.py ui/deps.env
+offline-test-and-real      | pr,mg     | ui browser browser_full run_extended_smoke       | ui/scripts/store_io_test.py ui/scripts/real_browser/profiles.py
+offline-test-and-deps      | pr        | all -mobile                                      | ui/scripts/store_io_test.py ui/deps.env
 fail-closed-unknown-root   | pr        | all -leak_long                                   | unknown-root-config.toml
 fail-closed-new-action     | push      | all -leak_long                                   | .github/actions/new-browser-action/action.yml
 fail-closed-release-yml    | pr        | all -leak_long                                   | .github/workflows/release.yml
@@ -266,13 +268,13 @@ check_group ui-special pr,push "ui browser" "ui/packages/zan_shell/src/侧栏.pi
 check_group offline-test pr "ui" \
   ui/scripts/store_io_test.py ui/scripts/mru_switcher_host_test.py ui/scripts/address_anchor_policy_test.cc \
   ui/scripts/window_padding_test.cc.in ui/scripts/real_browser_userdata_test.py "ui/scripts/侧栏_test.py" $'ui/scripts/line1\nline2_test.cc'
-check_group ui-keeps-browser-full pr,mg "ui browser browser_full" \
+check_group ui-keeps-browser-full pr,mg "ui browser browser_full run_extended_smoke" \
   ui/scripts/real_browser/profiles.py ui/scripts/real_browser/userdata_test.py ui/scripts/real_browser/deep/probe_test.cc
 check_group ui-keeps-browser pr "ui browser" \
   ui/scripts/helpers/shared_test.py ui/scripts/appkit_smoke.m ui/scripts/fetch-deps.sh ui/scripts/store_io_test.py.bak \
   ui/scripts/store_io_test.pyc ui/scripts/store_io_tests.py ui/scripts/window_padding_test.cc.inc \
   ui/packages/zan_shell/src/store_test.py ui/scriptsx_test.py
-check_group ui-win-narrow-full pr,mg "ui browser browser_full ui_win_pr" \
+check_group ui-win-narrow-full pr,mg "ui browser browser_full run_extended_smoke ui_win_pr" \
   ui/scripts/real_browser/windows.py
 check_group ui-win-narrow pr "ui browser ui_win_pr" \
   ui/scripts/run_win_ci.py ui/scripts/run_win_tests.py ui/scripts/pion_reach_cache.py ui/scripts/win_embed_smoke.c \
@@ -353,7 +355,7 @@ assert_rename() { # <tag> <src> <dst> <content> <append> <events_csv> <flags> [r
 assert_rename abi-rename engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h engine/overlay/chrome/browser/ui/zan/zan_embed_surface.h \
   'typedef struct ZanInvarAbi ZanInvarAbi;\nvoid zan_attach(void);\nvoid zan_detach(void);\nvoid zan_frame(void);\n' '' pr,push "linux ui browser browser_full leak_long"
 assert_rename offline-move ui/scripts/probe_test.py ui/scripts/real_browser/probe_test.py \
-  'import unittest\nclass ProbeTest(unittest.TestCase):\n    def test_probe(self): self.assertTrue(True)\n' '' pr "ui browser browser_full" rev
+  'import unittest\nclass ProbeTest(unittest.TestCase):\n    def test_probe(self): self.assertTrue(True)\n' '' pr "ui browser browser_full run_extended_smoke" rev
 assert_rename native-to-docs ui/packages/zan_shell/src/movable.pion docs/moved.txt \
   'pub fn panel() -> Int { 42 }\n' '' pr,push "ui browser"
 assert_rename entry-rename ui/packages/zan_shell/src/entry.pion ui/packages/zan_shell/src/embed_entry.pion \
@@ -385,16 +387,16 @@ REPO="${FIXTURE}"
 # Unreachable/missing push before SHA, schedule crons, workflow_dispatch
 HEAD="$(commit_paths docs/only.md)"
 for before in "" "0000000000000000000000000000000000000000" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"; do
-  assert_case "push-main-bad-before-${before:-empty}" push "" "${before}" "${HEAD}" true true true true true true auto true true true true
+  assert_case "push-main-bad-before-${before:-empty}" push "" "${before}" "${HEAD}" true true true true true true auto true true true true true
 done
 assert_case "schedule-cache-jobs" schedule "" "" "${HEAD}" windows true true false false false
 SCHEDULE_CRON="17 */4 * * *" assert_case "schedule-cache-cron" schedule "" "" "${HEAD}" windows true true false false false
 out_patrol="${WORK}/out.${PART}.patrol.txt"
 SCHEDULE_CRON="47 */4 * * *" run_classifier schedule "" "" "${HEAD}" "${out_patrol}"
-want_patrol=$'updater=false\nupdater_win=false\nupdater_win_sfx=false\nupdater_win_sfx_pr=false\nupdater_mac=false\ninstaller=false\nui_mac=true\nui_mac_pr=false\nui_offline=false\nui_win=true\nui_win_pr=false\nbrowser=true\nbrowser_full=false\nleak_long=true\npatch_cold=false\nmobile=false'
+want_patrol=$'updater=false\nupdater_win=false\nupdater_win_sfx=false\nupdater_win_sfx_pr=false\nupdater_mac=false\ninstaller=false\nui_mac=true\nui_mac_pr=false\nui_offline=false\nui_win=true\nui_win_pr=false\nbrowser=true\nbrowser_full=false\nrun_extended_smoke=false\nleak_long=true\npatch_cold=false\nmobile=false'
 [[ "$(cat "${out_patrol}")" == "${want_patrol}" ]] || fail "schedule-full-patrol mismatch: $(cat "${out_patrol}")"
 PASS_COUNT=$((PASS_COUNT + 1))
-assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true true auto true true true true
+assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true true auto true true true true true
 
 # leak_long: LEAK_LONG_PATHS vs neighbours, special chars, sealed stream, rename, missing/failing verify-native-ui.sh
 for LISTED in ui/packages/zan_shell/pion.toml ui/packages/zan_shell/pion.lock ui/packages/shell_ui/pion.toml \
@@ -402,6 +404,7 @@ for LISTED in ui/packages/zan_shell/pion.toml ui/packages/zan_shell/pion.lock ui
   ui/packages/zan_shell/src/zan_invar_bridge.c ui/packages/frame_log/pion.toml ui/scripts/appkit_leak_gate.m \
   ui/scripts/appkit_leak_judge.h "ui/packages/frame_log/帧记录.hpp" $'ui/packages/frame_log/line1\nline2.hpp'; do
   dep=""; case "${LISTED}" in ui/packages/*/pion.toml|ui/packages/*/pion.lock) dep="ui_win_pr ui_mac_pr" ;; esac
+  if [[ "${LISTED}" == "ui/packages/zan_shell/pion.lock" ]]; then dep="${dep} browser_full run_extended_smoke"; fi
   assert_flags "leak-long:${LISTED}" pr "ui browser leak_long ${dep}" "$(commit_paths "${LISTED}")"
 done
 for NEIGHBOUR in ui/packages/proto/pion.toml ui/packages/zan_shell/src/entry_test.pion ui/packages/zan_shell/src/view.pion \
@@ -716,8 +719,8 @@ assert_case "merge-group-ui" merge_group "${BASE_SHA}" "" "${HEAD}" false false 
 HEAD="$(commit_paths updater/pion/src/update_command.pion)"
 SECOND_PR="$(PARENT="${HEAD}" commit_paths ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "merge-group-two-prs-add-up" merge_group "${BASE_SHA}" "" "${SECOND_PR}" true true true true false false true
-assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true true true true true true true
-assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true true true true true true true
+assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true true true true true true true true
+assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true true true true true true true true
 HEAD="$(commit_paths docs/queued.md)"
 OUT_FILE="${WORK}/out.${PART}.txt"
 : > "${OUT_FILE}"
@@ -1043,7 +1046,7 @@ python3 -I -B - "${JUDGE}" <<'PY'
 import contextlib, io, json, os, runpy, subprocess, sys
 judge = sys.argv[1]
 JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "patch-cold-check", "mobile")
-FALSE = {k: "false" for k in ("updater", "updater_win", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "browser_full", "leak_long", "patch_cold", "mobile")}
+FALSE = {k: "false" for k in ("updater", "updater_win", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "browser_full", "run_extended_smoke", "leak_long", "patch_cold", "mobile")}
 DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win_sfx", "win-installer-smoke": "installer", "native-ui": "ui_mac",
        "native-ui-offline": "ui_offline", "native-ui-win": "ui_win", "browser-mac": "browser", "browser-win": "browser", "patch-cold-check": "patch_cold", "mobile": "mobile"}
 
@@ -1108,7 +1111,7 @@ for label, event, draft, cron, outputs, only_job, due in (
     ("Mobile-only push", "push", "", "", {"mobile": "true"}, "", {"mobile"}),
     ("Mobile + UI PR", "pull_request", "false", "", {"mobile": "true", "ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"mobile", "native-ui-offline"}),
     ("queued group", "merge_group", "", "", ALL, "", set(JOBS)),
-    ("verified push cold", "push", "", "", {**ALL, "browser": "false", "browser_full": "false", "leak_long": "false", "updater_win_sfx": "false", "updater_win_sfx_pr": "false", "ui_mac_pr": "false", "ui_win_pr": "false"}, "", set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
+    ("verified push cold", "push", "", "", {**ALL, "browser": "false", "browser_full": "false", "run_extended_smoke": "false", "leak_long": "false", "updater_win_sfx": "false", "updater_win_sfx_pr": "false", "ui_mac_pr": "false", "ui_win_pr": "false"}, "", set(JOBS) - {"browser-mac", "browser-win", "updater-win-sfx"}),
     ("verified warm push", "push", "", "", FALSE, "", set()),
     ("scheduled warm", "schedule", "", "17 */4 * * *", {DUE[j]: "true" for j in WARM}, "", WARM),
     ("scheduled patrol", "schedule", "", "47 */4 * * *", {"ui_mac": "true", "ui_win": "true", "browser": "true", "leak_long": "true"}, "", {"native-ui", "native-ui-win", "browser-mac", "browser-win"}),
@@ -1136,7 +1139,9 @@ cases.extend([
     ("schedule with updater_mac", needs({"updater_mac": "true"}), {"event": "schedule"}, 1),
     ("schedule with ui_win_pr", needs({"ui_win_pr": "true"}), {"event": "schedule"}, 1),
     ("schedule with browser_full", needs({"browser_full": "true"}), {"event": "schedule"}, 1),
+    ("schedule with run_extended_smoke", needs({"run_extended_smoke": "true"}), {"event": "schedule"}, 1),
     ("PR browser_full without browser", needs({"browser_full": "true"}), {"event": "pull_request"}, 1),
+    ("PR run_extended_smoke without browser_full", needs({"browser": "true", "run_extended_smoke": "true"}), {"event": "pull_request"}, 1),
     ("PR ui_win_pr without ui_win", needs({"ui_win_pr": "true"}), {"event": "pull_request"}, 1),
     ("PR ui_mac_pr without ui_mac", needs({"ui_mac_pr": "true"}), {"event": "pull_request"}, 1),
     ("PR sfx_pr without sfx", needs({"updater_win_sfx_pr": "true"}), {"event": "pull_request"}, 1),
@@ -1214,7 +1219,7 @@ win = "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"
 linux = "Pion Updater Tests"
 writers = [mac, offline, win, linux, "Pion Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke", "Patch Manifest Cold Check", "Mobile Workspace (Pion+Invar Fast Check)"]
 verified = {"updater", "updater_win", "installer", "ui_mac", "ui_offline", "ui_win", "patch_cold", "mobile"}
-full = verified | {"browser", "browser_full", "leak_long", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "ui_mac_pr", "ui_win_pr"}
+full = verified | {"browser", "browser_full", "run_extended_smoke", "leak_long", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "ui_mac_pr", "ui_win_pr"}
 scheduled = verified - {"updater", "mobile"}
 
 def jobs(names): return {"jobs": [dict(name=n, conclusion="success" if n in names else "skipped") for n in writers]}
