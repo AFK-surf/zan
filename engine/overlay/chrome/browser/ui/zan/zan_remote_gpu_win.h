@@ -134,6 +134,9 @@ void FocusWinRemoteSurfaceForTemporaryIme(int32_t sid);
 bool WinRemoteSurfaceHasFocus(int32_t sid);
 bool WinRemoteSurfaceMounted(views::NativeViewHost* host, int32_t sid);
 void SetWinRemoteBlurCallback(int32_t sid, base::RepeatingClosure blur);
+void SetWinRemotePointerGestureCallback(
+    int32_t sid,
+    base::RepeatingCallback<void(bool left_down)> callback);
 void SetWinRemoteFallbackFocusCallback(int32_t sid,
                                        base::RepeatingClosure fallback);
 void SetWinRemoteTopResizePassthroughDip(int32_t sid, int dip);

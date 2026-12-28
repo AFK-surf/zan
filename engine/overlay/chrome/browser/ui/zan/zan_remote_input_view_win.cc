@@ -418,6 +418,10 @@ ZanRemoteInputViewWin::ZanRemoteInputViewWin(int32_t sid,
 }
 
 ZanRemoteInputViewWin::~ZanRemoteInputViewWin() {
+  if (pointer_gesture_cb_) {
+    auto cb = pointer_gesture_cb_;
+    cb.Run(false);
+  }
   ClearAxTree();
   EndInput();
 }
@@ -654,6 +658,15 @@ void ZanRemoteInputViewWin::OnMouseEvent(ui::MouseEvent* event) {
                                 ui::EF_RIGHT_MOUSE_BUTTON |
                                 ui::EF_MIDDLE_MOUSE_BUTTON;
   const ui::EventType type = event->type();
+  if (pointer_gesture_cb_) {
+    if (type == ui::EventType::kMousePressed) {
+      auto cb = pointer_gesture_cb_;
+      cb.Run(event->IsOnlyLeftMouseButton());
+    } else if (type == ui::EventType::kMouseReleased) {
+      auto cb = pointer_gesture_cb_;
+      cb.Run(false);
+    }
+  }
   const bool is_drag = type == ui::EventType::kMouseDragged ||
                        (type == ui::EventType::kMouseMoved &&
                         (event->flags() & kMouseButtons) != 0);
@@ -755,6 +768,12 @@ void ZanRemoteInputViewWin::OnMouseExited(const ui::MouseEvent& event) {
 
 void ZanRemoteInputViewWin::OnMouseCaptureLost() {
   auto weak = weak_factory_.GetWeakPtr();
+  if (pointer_gesture_cb_) {
+    auto cb = pointer_gesture_cb_;
+    cb.Run(false);
+    if (!weak)
+      return;
+  }
   pointer_focus_.pressed.reset();
   if (api_ &&
       api_->struct_size >=
@@ -859,6 +878,13 @@ void ZanRemoteInputViewWin::OnFocus() {
 }
 
 void ZanRemoteInputViewWin::OnBlur() {
+  auto weak = weak_factory_.GetWeakPtr();
+  if (pointer_gesture_cb_) {
+    auto cb = pointer_gesture_cb_;
+    cb.Run(false);
+    if (!weak)
+      return;
+  }
   focus_acquired_for_ime_ = false;
   focus_acquired_for_drag_ = false;
   pending_ime_focus_on_activate_ = false;

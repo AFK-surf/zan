@@ -855,3 +855,72 @@ test "Library: a held download says why and is kept, looked into or discarded on
     }
   })
 }
+
+test "Library Downloads: dragging a completed row past threshold initiates startDownloadFileDrag without opening, while clicks and running rows remain unaffected" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5691, calls)
+    let t = lib_tester(store, 320.0)
+    t.draw()
+    lib_open(t, section="Downloads")
+
+    // Exact threshold boundary: 4.9 DIP does not trigger; 5.0 DIP horizontal triggers once without click.
+    let done_label = "Quarterly Report.pdf, 23 hours ago"
+    let (dx, dy, dw, dh) = t.get(view::Role::Button, label=done_label).rect
+    let cx = dx + dw / 2.0
+    let cy = dy + dh / 2.0
+    calls.clear()
+    t.move_to(cx, cy)
+    t.press_at(cx, cy)
+    t.move_to(cx + 4.9, cy)
+    debug_assert(calls.length() == 0, "4.9 DIP below threshold must not start drag: " + calls.join(","))
+    t.move_to(cx + 5.0, cy)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "exact 5.0 DIP in Library must immediately fire startDownloadFileDrag once: " + calls.join(","))
+    t.move_to(cx + 32.0, cy + 4.0)
+    t.release(cx + 32.0, cy + 4.0)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "further drag and release in Library must not re-fire or click: " + calls.join(","))
+
+    // Vertical drag on scrollable Library Downloads list does not steal scroll into file drag.
+    calls.clear()
+    t.move_to(cx, cy)
+    t.press_at(cx, cy)
+    t.move_to(cx, cy + 24.0)
+    t.release(cx, cy + 24.0)
+    for c in calls {
+      debug_assert(!c.starts_with("startDownloadFileDrag:"), "vertical scroll drag must not start file drag: " + c)
+    }
+
+    // Swallowed-release recovery: native drag swallowing mouse-up never wedges subsequent drags.
+    calls.clear()
+    t.move_to(cx, cy)
+    t.press_at(cx, cy)
+    t.move_to(cx + 14.0, cy)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "Library drag without release fires once: " + calls.join(","))
+    calls.clear()
+    t.move_to(cx, cy)
+    t.press_at(cx, cy)
+    t.move_to(cx + 14.0, cy)
+    t.release(cx + 14.0, cy)
+    debug_assert(calls == ["startDownloadFileDrag:{\"id\":59}"], "Library second drag after swallowed release still fires: " + calls.join(","))
+
+    // Ordinary click after drag still opens the file cleanly.
+    calls.clear()
+    t.click(view::Role::Button, label=done_label)
+    debug_assert(calls == ["openDownloadItem:{\"id\":59}"], "click after drag still opens download: " + calls.join(","))
+
+    // In-progress download row never initiates file drag.
+    let run_label = "Zan-0.5.2-arm64.dmg, 41% · 64.8/157.2 MB"
+    let (rx, ry, rw, rh) = t.get(view::Role::Button, label=run_label).rect
+    let rcx = rx + rw / 2.0
+    let rcy = ry + rh / 2.0
+    calls.clear()
+    t.move_to(rcx, rcy)
+    t.press_at(rcx, rcy)
+    t.move_to(rcx + 20.0, rcy)
+    t.release(rcx + 20.0, rcy)
+    for c in calls {
+      debug_assert(!c.starts_with("startDownloadFileDrag:"), "running Library download must not start file drag: " + c)
+    }
+    t.dispose()
+  })
+}

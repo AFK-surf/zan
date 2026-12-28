@@ -2,8 +2,11 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_DOWNLOAD_OBSERVER_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+
+#include "base/files/file_path.h"
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
@@ -12,6 +15,7 @@
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/zan/zan_download_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_download_policy.h"
 #include "components/download/public/common/download_item.h"
 #include "content/public/browser/download_manager.h"
@@ -31,11 +35,36 @@ class ZanDownloadObserver : public content::DownloadManager::Observer,
   ZanDownloadObserver& operator=(const ZanDownloadObserver&) = delete;
   ~ZanDownloadObserver() override;
 
+  struct ResolvedDownloadDragTarget {
+    uint32_t id = 0;
+    ZanDownloadState state = ZanDownloadState::kInProgress;
+    bool is_transient = false;
+    bool is_dangerous = false;
+    bool is_insecure = false;
+    bool file_externally_removed = false;
+    std::string hold;
+    std::string target_path_utf8;
+    base::FilePath file_path;
+    std::string display_name;
+
+    ZanDownloadDragMetadataFacts ToMetadataFacts() const {
+      return {id,
+              state,
+              is_transient,
+              is_dangerous,
+              is_insecure,
+              file_externally_removed,
+              hold,
+              target_path_utf8};
+    }
+  };
+
   void SetProfile(Profile* profile);
   void Reset();
   base::DictValue BuildSnapshotDict(
       std::vector<ZanDownloadItemView>* items_out = nullptr) const;
   bool PerformAction(std::string_view method, uint32_t id);
+  std::optional<ResolvedDownloadDragTarget> ResolveDragTarget(uint32_t id) const;
 
   void OnDownloadCreated(content::DownloadManager* manager, download::DownloadItem* item) override;
   void ManagerGoingDown(content::DownloadManager* manager) override;

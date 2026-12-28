@@ -26,6 +26,7 @@ class ZanDownloadThumbnailer {
   void Sync(const std::string& scope,
             const std::string& window_id,
             const std::vector<ZanDownloadItemView>& items);
+  std::vector<uint8_t> CopyCachedThumbnailPng(uint32_t id) const;
   void Reset();
 
  private:

@@ -68,6 +68,10 @@ class ZanRemoteInputViewWin final : public views::View,
                         std::optional<std::string_view> text = std::nullopt);
   void RequestNativeDrag();
   void SetBlurCallback(base::RepeatingClosure blur) { blur_ = std::move(blur); }
+  void SetPointerGestureCallback(
+      base::RepeatingCallback<void(bool left_down)> cb) {
+    pointer_gesture_cb_ = std::move(cb);
+  }
   void SetFallbackFocusCallback(base::RepeatingClosure fallback) {
     fallback_focus_ = std::move(fallback);
   }
@@ -208,6 +212,7 @@ class ZanRemoteInputViewWin final : public views::View,
   views::ViewTracker pre_temp_focus_view_;
   PopupPointerFocus<bool> pointer_focus_;
   base::RepeatingClosure blur_;
+  base::RepeatingCallback<void(bool left_down)> pointer_gesture_cb_;
   base::RepeatingClosure fallback_focus_;
   base::RepeatingCallback<void*()> popup_target_;
   base::ScopedObservation<views::Widget, views::WidgetObserver>

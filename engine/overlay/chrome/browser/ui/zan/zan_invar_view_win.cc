@@ -1,3 +1,4 @@
+#include "chrome/browser/ui/zan/zan_download_drag_platform.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
@@ -69,6 +70,16 @@ void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
   if (handle.is_remote()) {
     SetWinRemoteBlurCallback(handle.remote_surface_id(), std::move(blur));
+  }
+}
+
+void SetInvarPointerGestureCallbackPlatform(
+    void* native_view,
+    base::RepeatingCallback<void(bool left_down)> callback) {
+  const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
+  if (handle.is_remote()) {
+    SetWinRemotePointerGestureCallback(handle.remote_surface_id(),
+                                       std::move(callback));
   }
 }
 

@@ -372,6 +372,44 @@ fn zan_dl_tile(parent : view::View, item : () -> DownloadItem, size~ : Double = 
   })
 }
 
+/// Minimum pointer travel (in DIP) before a press on a completed download row
+/// initiates a native OS file drag-out session instead of a click.
+pub let ZAN_DL_DRAG_THRESHOLD : Double = 5.0
+
+/// Whether a download item is eligible to initiate a native file drag-out.
+pub fn zan_dl_can_drag(it : DownloadItem) -> Bool {
+  it.id > 0L && it.state == "complete" && it.hold == ""
+}
+
+/// Attaches native file drag-out gesture detection to a download row button `b`
+/// using Invar's first-class `claims` + `on_drag` primitive: clicks below
+/// `ZAN_DL_DRAG_THRESHOLD` stay ordinary button presses, while drags past the
+/// threshold on eligible completed downloads claim the gesture (cancelling the
+/// click) and invoke `startDownloadFileDrag` on `DragIs::Down` (stateless across
+/// gestures so a native OS drag that swallows pointer-up never wedges the row).
+/// When `horizontal_bias` is true (scrollable Library list), vertical drags
+/// (`|dy| > |dx|`) are left to the scroll container.
+fn zan_dl_attach_file_drag(
+  b : view::View,
+  store : SidebarStore,
+  item : () -> DownloadItem,
+  horizontal_bias~ : Bool = false,
+) -> Unit {
+  let _ = b.claims(fn(dx : Double, dy : Double) -> Bool {
+    let it = signals::untracked(item)
+    zan_dl_can_drag(it) &&
+    dx * dx + dy * dy >= ZAN_DL_DRAG_THRESHOLD * ZAN_DL_DRAG_THRESHOLD &&
+    (!horizontal_bias || dx * dx >= dy * dy)
+  }).on_drag(fn(d : view::Drag) -> Unit {
+    if d.kind == view::DragIs::Down {
+      let it = signals::untracked(item)
+      if zan_dl_can_drag(it) {
+        (store.invoke)("startDownloadFileDrag", "{\"id\":\{it.id}}")
+      }
+    }
+  })
+}
+
 /// One row of the preview: its tile, its name over its second line (a running one's progress line under them), lit as
 /// the pointer is on it. A press opens a finished file (shows one that cannot be opened in its folder), the Library for
 /// one held, or All Downloads for any other; a secondary press, its menu (`menu`), the row lit while that is open (from the keys, the preview
@@ -416,6 +454,7 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
       .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
       .ring_inset(true)
       shell_ui::shell_press(b, fn() { btn.pressed() })
+      zan_dl_attach_file_drag(b, store, fn() { item.get() })
       zan_dl_tile(b, fn() { item.get() }, scope_by=fn() { store.favicon_scope.get() }, window_id_by=fn() { store.snapshot.get().window_id })
       let _ = b.box(fn(col : view::View) -> Unit {
         let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))

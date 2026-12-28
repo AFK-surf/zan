@@ -76,6 +76,7 @@
 #include "chrome/browser/ui/zan/zan_crash_config.h"
 #include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
 #include "chrome/browser/ui/zan/zan_default_browser_platform.h"
+#include "chrome/browser/ui/zan/zan_download_drag_platform.h"
 #include "chrome/browser/ui/zan/zan_download_flight_policy.h"
 #include "chrome/browser/ui/zan/zan_download_flight_widget.h"
 #include "chrome/browser/ui/browser_command_controller.h"
@@ -2250,6 +2251,7 @@ void ZanInvarSidebar::OpenHeldBackPins(BrowserWindowInterface* browser,
   const std::string* phase = params.FindString("phase");
   if (held_back_rows_.empty() || method.starts_with("popup") ||
       method == "openDownloadItem" || method == "showDownloadInFolder" ||
+      method == "startDownloadFileDrag" ||
       method == "cancelDownload" || method == "pauseDownload" ||
       method == "resumeDownload" || method == "keepDownload" ||
       method == "discardDownload" ||
@@ -3652,6 +3654,10 @@ bool ZanInvarSidebar::OnAddedToWidget() {
     return false;
   }
   attached_to_host_view_ = true;
+  SetInvarPointerGestureCallbackPlatform(
+      native_view,
+      base::BindRepeating(&ZanInvarSidebar::OnSidebarPointerGesture,
+                          weak_factory_.GetWeakPtr()));
   if (shell_view_) {
     shell_view_->SyncTrailingPassthrough();
   }
@@ -3687,6 +3693,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
 }
 
 void ZanInvarSidebar::DismissTransientPopovers() {
+  NotifyPointerGestureEnded();
   if (!transient_dismiss_.TriggerDismiss())
     return;
   app_menu_anchor_.reset();
@@ -3714,6 +3721,7 @@ void ZanInvarSidebar::ToggleAppMenuAtAnchor(const gfx::Rect& anchor) {
 }
 
 void ZanInvarSidebar::OnRemovedFromWidget() {
+  NotifyPointerGestureEnded();
   transient_dismiss_.SetTransientOpen(false);
   CancelActiveTabDrag(/*immediate=*/true);
   if (extensions_bridge_) {
@@ -6768,6 +6776,40 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "startDownloadFileDrag") {
+    const uint64_t gesture_seq = download_drag_pointer_.ActiveGestureSeq();
+    if (gesture_seq == 0) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("download_drag_unavailable"));
+      return;
+    }
+    const std::optional<uint32_t> download_id = ParseDownloadIdParam(params);
+    if (!download_id.has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_download_id"));
+      return;
+    }
+    if (!download_observer_) SyncDownloadObserver();
+    // Stage 1: pure in-memory metadata check on UI thread (zero disk IO).
+    auto target = download_observer_->ResolveDragTarget(*download_id);
+    if (!target.has_value()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("download_drag_unavailable"));
+      return;
+    }
+    // Stage 2: probe target regular file off the UI thread, then revalidate.
+    const base::FilePath probe_path = target->file_path;
+    const base::FilePath expected_path = target->file_path;
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE,
+        {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+         base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+        base::BindOnce(&ProbeDownloadDragFileOnWorker, probe_path),
+        base::BindOnce(&ZanInvarSidebar::OnDownloadDragFileProbed,
+                       weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_,
+                       req_id, gesture_seq, *download_id, expected_path));
+    return;
+  }
+
   if (method == "checkForUpdates") {
     if (update_check_in_flight_) {
       Reply(reply_surface_id, req_id, true,
@@ -9365,6 +9407,54 @@ void ZanInvarSidebar::OnDownloadsChanged() {
     (void)download_observer_->BuildSnapshotDict(&dl_items);
     download_thumbnailer_->Sync(GetFaviconScopeKey(), window_id_, dl_items);
   }
+}
+
+void ZanInvarSidebar::OnDownloadDragFileProbed(
+    int32_t reply_surface_id,
+    uint64_t mount_gen,
+    uint64_t req_id,
+    uint64_t gesture_seq,
+    uint32_t download_id,
+    base::FilePath expected_file_path,
+    ZanDownloadDragDiskProbe probe) {
+  const std::string expected_path_utf8 = expected_file_path.AsUTF8Unsafe();
+  const ZanDownloadDragCallbackGuard guard{
+      gesture_seq,
+      mount_gen,
+      mount_gen_,
+      surface_id_ > 0,
+      download_id,
+      expected_path_utf8,
+  };
+  auto current = download_observer_
+                     ? download_observer_->ResolveDragTarget(download_id)
+                     : std::nullopt;
+  const ZanDownloadDragMetadataFacts current_facts =
+      current.has_value() ? current->ToMetadataFacts()
+                          : ZanDownloadDragMetadataFacts{};
+  const ZanDownloadDragDecision decision = ShouldCommitDownloadDragAfterProbe(
+      guard, download_drag_pointer_, probe, current_facts);
+  if (!decision.allowed) {
+    if (mount_gen == mount_gen_ && surface_id_ > 0) {
+      ReplyForMount(reply_surface_id, mount_gen, req_id, false,
+                    base::Value("download_drag_unavailable"));
+    }
+    return;
+  }
+  views::View* active_view = ActiveSidebarHostView();
+  views::Widget* widget = active_view ? active_view->GetWidget() : nullptr;
+  if (!widget || widget->IsClosed()) {
+    ReplyForMount(reply_surface_id, mount_gen, req_id, false,
+                  base::Value("download_drag_unavailable"));
+    return;
+  }
+  std::vector<uint8_t> thumb_png =
+      download_thumbnailer_
+          ? download_thumbnailer_->CopyCachedThumbnailPng(download_id)
+          : std::vector<uint8_t>();
+  ReplyForMount(reply_surface_id, mount_gen, req_id, true, base::Value(true));
+  (void)StartDownloadFileDragPlatform(widget, current->file_path,
+                                      current->display_name, thumb_png);
 }
 
 void ZanInvarSidebar::SyncBoostManager() {

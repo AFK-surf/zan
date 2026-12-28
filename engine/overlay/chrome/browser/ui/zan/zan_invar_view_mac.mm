@@ -15,6 +15,7 @@
 #include "content/public/browser/native_event_processor_mac.h"
 #include "content/public/browser/native_event_processor_observer_mac.h"
 
+#include "chrome/browser/ui/zan/zan_download_drag_platform.h"
 #include "chrome/browser/ui/zan/zan_invar_clip_mac.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -104,10 +105,31 @@ class SidebarPointerDispatch final : public content::NativeEventProcessorObserve
  public:
   explicit SidebarPointerDispatch(NSView* box) : box_(box) {
     [(id<NativeEventProcessor>)NSApp addNativeEventProcessorObserver:this];
+    __weak NSView* weak_box = box_;
+    resign_observer_ = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSWindowDidResignKeyNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+                  NSView* current_box = weak_box;
+                  if (!current_box || !note.object ||
+                      note.object == current_box.window) {
+                    NotifyPointerGesture(NO);
+                  }
+                }];
   }
   ~SidebarPointerDispatch() {
+    if (resign_observer_) {
+      [[NSNotificationCenter defaultCenter] removeObserver:resign_observer_];
+      resign_observer_ = nil;
+    }
+    NotifyPointerGesture(NO);
+    pointer_gesture_cb_ = nil;
     hidden_drag_.Reset();
     [(id<NativeEventProcessor>)NSApp removeNativeEventProcessorObserver:this];
+  }
+  void SetPointerGestureCallback(void (^cb)(BOOL)) {
+    pointer_gesture_cb_ = [cb copy];
   }
   void WillRunNativeEvent(uintptr_t value) override {
     active_ = 0;
@@ -116,6 +138,13 @@ class SidebarPointerDispatch final : public content::NativeEventProcessorObserve
     NSView* box = box_;
     if (!event)
       return;
+    if (event.type == NSEventTypeLeftMouseDown) {
+      NotifyPointerGesture(YES);
+    } else if (event.type == NSEventTypeLeftMouseUp ||
+               event.type == NSEventTypeRightMouseDown ||
+               event.type == NSEventTypeOtherMouseDown) {
+      NotifyPointerGesture(NO);
+    }
     hidden_drag_.WillRunNativeEvent(box, event);
     if (!box || event.window != box.window ||
         (event.type != NSEventTypeLeftMouseDown &&
@@ -138,9 +167,17 @@ class SidebarPointerDispatch final : public content::NativeEventProcessorObserve
   PopupPointerFocus<ResponderTarget> focus;
 
  private:
+  void NotifyPointerGesture(BOOL left_down) {
+    if (pointer_gesture_cb_) {
+      void (^cb)(BOOL) = pointer_gesture_cb_;
+      cb(left_down);
+    }
+  }
   __weak NSView* box_;
   uintptr_t active_ = 0;
   MacHiddenPointerDragRelay hidden_drag_;
+  void (^pointer_gesture_cb_)(BOOL) = nil;
+  id resign_observer_ = nil;
 };
 
 }  // namespace zan
@@ -232,6 +269,21 @@ bool CanFocusPopupWindowPlatform(views::Widget* widget) {
       widget ? widget->GetNativeWindow().GetNativeNSWindow() : nil;
   return window && NSApp.active && NSApp.keyWindow == window &&
          !window.attachedSheet && !NSApp.modalWindow;
+}
+
+void SetInvarPointerGestureCallbackPlatform(
+    void* native_view,
+    base::RepeatingCallback<void(bool left_down)> callback) {
+  if (auto* observer = SidebarObserver((__bridge NSView*)native_view)) {
+    if (callback) {
+      __block base::RepeatingCallback<void(bool)> cb = std::move(callback);
+      observer->SetPointerGestureCallback(^(BOOL left_down) {
+        cb.Run(left_down != NO);
+      });
+    } else {
+      observer->SetPointerGestureCallback(nil);
+    }
+  }
 }
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,

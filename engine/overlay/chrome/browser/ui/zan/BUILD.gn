@@ -310,6 +310,8 @@ source_set("zan") {
     "zan_default_browser_platform.h",
     "zan_default_browser_policy.h",
     "zan_diag_abi.h",
+    "zan_download_drag_platform.h",
+    "zan_download_drag_policy.h",
     "zan_download_flight_policy.h",
     "zan_download_flight_widget.cc",
     "zan_download_flight_widget.h",
@@ -612,6 +614,7 @@ source_set("zan") {
       "zan_arc_import_safari_mac.mm",
       "zan_content_window_drag_mac.mm",
       "zan_default_browser_posix.cc",
+      "zan_download_drag_mac.mm",
       "zan_download_thumbnailer_mac.mm",
       "zan_drm_tab_helper_mac.mm",
       "zan_invar_clip_mac.h",
@@ -654,12 +657,14 @@ source_set("zan") {
       "QuartzCore.framework",
       "QuickLookThumbnailing.framework",
       "Security.framework",
+      "UniformTypeIdentifiers.framework",
     ]
   } else if (is_win) {
     sources += [
       "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_win.cc",
       "zan_default_browser_win.cc",
+      "zan_download_drag_win.cc",
       "zan_download_thumbnailer_win.cc",
       "zan_invar_view_win.cc",
       "zan_mru_switcher_win.cc",
@@ -691,6 +696,8 @@ source_set("zan") {
       "//gpu/ipc/client",
       "//gpu/ipc/common",
       "//ui/aura",
+      "//ui/base/dragdrop:types",
+      "//ui/base/dragdrop/mojom:mojom_shared",
       "//ui/base/ime",
     ]
     libs = [
@@ -706,6 +713,7 @@ source_set("zan") {
       "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_stub.cc",
       "zan_default_browser_posix.cc",
+      "zan_download_drag_stub.cc",
       "zan_download_thumbnailer_stub.cc",
       "zan_invar_view_stub.cc",
       "zan_mru_switcher_stub.cc",

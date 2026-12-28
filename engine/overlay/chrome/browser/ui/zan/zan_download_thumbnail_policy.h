@@ -202,6 +202,14 @@ class ZanDownloadThumbCache {
     }
     return &it->second.png_bytes;
   }
+  const std::vector<uint8_t>* CachedPngById(uint32_t id) const {
+    auto it = entries_.find(id);
+    if (it == entries_.end() || !it->second.has_thumb || it->second.pending ||
+        it->second.png_bytes.empty()) {
+      return nullptr;
+    }
+    return &it->second.png_bytes;
+  }
 
   std::vector<uint32_t> PruneExcept(const std::unordered_set<uint32_t>& active_ids) {
     std::vector<uint32_t> evicted;
