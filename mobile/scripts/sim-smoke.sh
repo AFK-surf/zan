@@ -314,6 +314,95 @@ def build_log_fatal_patterns(app_id="surf.afk.zan"):
     ]
 
 
+ANDROID_RUNTIME_THREADTIME_RE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+(\d+)\s+[VDIWEFA]\s+AndroidRuntime\s*: ?(.*)$"
+)
+ANDROID_RUNTIME_TIME_RE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+[VDIWEFA]/AndroidRuntime\(\s*(\d+)\s*\)\s*: ?(.*)$"
+)
+ANDROID_RUNTIME_BRIEF_PID_RE = re.compile(
+    r"^[VDIWEFA]/AndroidRuntime\(\s*(\d+)\s*\)\s*: ?(.*)$"
+)
+UIAUTOMATION_FATAL_RE = re.compile(r"^FATAL EXCEPTION:\s*UiAutomation\s*$")
+CRASH_PROCESS_RE = re.compile(r"\bProcess:", re.IGNORECASE)
+CRASH_PID_RE = re.compile(r"^PID:\s*(\d+)\s*$")
+UIAUTOMATION_BAD_FD_RE = re.compile(r"^java\.lang\.RuntimeException:\s*Bad file descriptor\s*$")
+UIAUTOMATION_TEARDOWN_BINDER_RE = re.compile(
+    r"^\s+at\s+(?:android\.os\.BinderProxy\.transactNative\b|android\.accessibilityservice\.IAccessibilityServiceConnection\b)"
+)
+
+
+def parse_android_runtime_line(line):
+    """Return (pid, tid_or_none, message) if line is a PID-bearing AndroidRuntime logcat entry, else None."""
+    stripped = line.rstrip("\r\n")
+    m = ANDROID_RUNTIME_THREADTIME_RE.match(stripped)
+    if m:
+        return m.group(1), m.group(2), m.group(3)
+    m = ANDROID_RUNTIME_TIME_RE.match(stripped)
+    if m:
+        return m.group(1), None, m.group(2)
+    m = ANDROID_RUNTIME_BRIEF_PID_RE.match(stripped)
+    if m:
+        return m.group(1), None, m.group(2)
+    return None
+
+
+def is_uiautomator_teardown_fatal(lines, idx, app_id="surf.afk.zan"):
+    """Return True iff lines[idx] starts an AOSP uiautomator VM-teardown binder race crash block."""
+    first = parse_android_runtime_line(lines[idx])
+    if first is None:
+        return False
+    header_pid, header_tid, first_msg = first
+    if not header_pid or not UIAUTOMATION_FATAL_RE.match(first_msg):
+        return False
+
+    app_id_lower = app_id.lower() if app_id else ""
+
+    # Defensively reject if any AndroidRuntime line for header_pid anywhere in the log
+    # mentions a Process: header or the target app_id.
+    for ln in lines:
+        parsed_any = parse_android_runtime_line(ln)
+        if parsed_any is None:
+            continue
+        any_pid, _, any_msg = parsed_any
+        if any_pid != header_pid:
+            continue
+        if CRASH_PROCESS_RE.search(any_msg):
+            return False
+        if app_id_lower and app_id_lower in any_msg.lower():
+            return False
+
+    has_matching_pid = False
+    has_bad_fd = False
+    has_binder_frame = False
+    for j in range(idx + 1, len(lines)):
+        parsed = parse_android_runtime_line(lines[j])
+        if parsed is None:
+            continue
+        line_pid, line_tid, msg = parsed
+        if line_pid != header_pid:
+            continue
+        if re.search(r"FATAL EXCEPTION", msg, re.IGNORECASE):
+            break
+        if CRASH_PROCESS_RE.search(msg):
+            return False
+        if app_id_lower and app_id_lower in msg.lower():
+            return False
+        if header_tid is not None and line_tid != header_tid:
+            continue
+        pid_m = CRASH_PID_RE.match(msg)
+        if pid_m:
+            if pid_m.group(1) != header_pid:
+                return False
+            has_matching_pid = True
+        if UIAUTOMATION_BAD_FD_RE.match(msg):
+            has_bad_fd = True
+        if UIAUTOMATION_TEARDOWN_BINDER_RE.match(msg):
+            has_binder_frame = True
+
+    return has_matching_pid and has_bad_fd and has_binder_frame
+
+
 def parse_webview_version(dumpsys_text):
     """Extract (package_name, version_str, major_int) strictly from `Current WebView package`."""
     patterns = [
@@ -615,14 +704,22 @@ def verify_artifacts(
             non_ws_lines = 0
             fatal_patterns = build_log_fatal_patterns(app_id)
             with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                for lineno, line in enumerate(f, 1):
-                    if line.strip():
-                        non_ws_lines += 1
-                    for label, regex in fatal_patterns:
-                        if regex.search(line):
-                            snippet = line.strip()[:220]
-                            errors.append(f"log fatal pattern [{label}] at line {lineno}: {snippet}")
-                            break
+                log_lines = f.readlines()
+            for idx, line in enumerate(log_lines):
+                lineno = idx + 1
+                if line.strip():
+                    non_ws_lines += 1
+                for label, regex in fatal_patterns:
+                    if regex.search(line):
+                        if (
+                            label == "FATAL EXCEPTION"
+                            and platform == "android"
+                            and is_uiautomator_teardown_fatal(log_lines, idx, app_id)
+                        ):
+                            continue
+                        snippet = line.strip()[:220]
+                        errors.append(f"log fatal pattern [{label}] at line {lineno}: {snippet}")
+                        break
             if non_ws_lines == 0:
                 errors.append(f"log file is empty (0 non-whitespace lines): {log_path}")
 
@@ -1101,9 +1198,230 @@ def run_self_test():
         negatives.append(("search-redirect", s, "clean log\n", "136.0.7103.60", "search engine"))
 
         # 4a-f. Fatal log patterns + empty log
+        uiautomator_teardown_block = (
+            "12-28 06:18:17.000  5465  5465 D AndroidRuntime: Shutting down VM\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_teardown_block)
+        errs_uiauto = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto, f"Positive uiautomator teardown race case failed: {errs_uiauto}"
+        print("[self-test] PASS positive (uiautomator-teardown-race): exempted AOSP uiautomator VM shutdown Bad file descriptor race")
+
+        uiautomator_accessibility_block = (
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.accessibilityservice.IAccessibilityServiceConnection$Stub$Proxy.getWindows(IAccessibilityServiceConnection.java:100)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_accessibility_block)
+        errs_uiauto_a11y = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_a11y, f"Positive uiautomator IAccessibilityServiceConnection case failed: {errs_uiauto_a11y}"
+        print("[self-test] PASS positive (uiautomator-teardown-a11y): exempted AOSP uiautomator IAccessibilityServiceConnection Bad file descriptor race")
+
+        uiautomator_interleaved_block = (
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002  5465  5480 W IPCThreadState: Sending oneway calls to frozen process\n"
+            "12-28 06:18:17.002  7777  7777 D AndroidRuntime: unrelated pid noise\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_interleaved_block)
+        errs_uiauto_interleaved = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_interleaved, f"Positive uiautomator interleaved noise case failed: {errs_uiauto_interleaved}"
+        print("[self-test] PASS positive (uiautomator-teardown-interleaved): exempted despite interleaved IPCThreadState/other-PID lines")
+
+        uiautomator_time_block = (
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): FATAL EXCEPTION: UiAutomation\n"
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): PID: 5465\n"
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): java.lang.RuntimeException: Bad file descriptor\n"
+            "12-28 06:18:17.002 E/AndroidRuntime( 5465): \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_time_block)
+        errs_uiauto_time = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_time, f"Positive uiautomator time-format case failed: {errs_uiauto_time}"
+        print("[self-test] PASS positive (uiautomator-teardown-time-format): exempted time format with PID")
+
+        uiautomator_brief_pid_block = (
+            "E/AndroidRuntime( 5465): FATAL EXCEPTION: UiAutomation\n"
+            "E/AndroidRuntime( 5465): PID: 5465\n"
+            "E/AndroidRuntime( 5465): java.lang.RuntimeException: Bad file descriptor\n"
+            "E/AndroidRuntime( 5465): \tat android.os.BinderProxy.transactNative(Native Method)\n"
+        )
+        write_case(make_valid_state(), benign_log + uiautomator_brief_pid_block)
+        errs_uiauto_brief = verify_artifacts(state_p, log_p, expected, forbidden, "android", webview_version="136.0.7103.60")
+        assert not errs_uiauto_brief, f"Positive uiautomator brief(PID) case failed: {errs_uiauto_brief}"
+        print("[self-test] PASS positive (uiautomator-teardown-brief-pid): exempted brief format with PID")
+
+        # iOS must never exempt AndroidRuntime uiautomator teardown blocks
+        write_case(make_valid_state(), benign_log + uiautomator_teardown_block)
+        errs_ios_uiauto = verify_artifacts(state_p, log_p, expected, forbidden, "ios")
+        assert errs_ios_uiauto and "FATAL EXCEPTION" in " | ".join(errs_ios_uiauto), (
+            f"iOS platform unexpectedly exempted AndroidRuntime uiautomator block: {errs_ios_uiauto}"
+        )
+        print(f"[self-test] PASS negative (log-uiautomation-ios-platform): rejected -> {errs_ios_uiauto[0]}")
+
         negatives.append(("log-webview-refused-msg", make_valid_state(), "E/Invar: this system's WebView cannot keep the browser's data apart\n", "136.0.7103.60", "WebView profile isolation refused"))
         negatives.append(("log-browser-profiles-refused", make_valid_state(), "W/BrowserProfiles: partition zan-default REFUSED on WebView 124\n", "136.0.7103.60", "BrowserProfiles REFUSED"))
         negatives.append(("log-fatal-exception", make_valid_state(), "E/AndroidRuntime: FATAL EXCEPTION: main\n", "136.0.7103.60", "FATAL EXCEPTION"))
+        negatives.append((
+            "log-uiautomation-with-app-process",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: Process: surf.afk.zan, PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-with-other-process",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: Process: com.example.other, PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-without-bad-fd",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.NullPointerException: boom\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-teardown-plus-real-fatal",
+            make_valid_state(),
+            uiautomator_teardown_block + "12-28 06:18:18.010  6100  6100 E AndroidRuntime: FATAL EXCEPTION: main\n",
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-interleaved-then-app-process",
+            make_valid_state(),
+            (
+                uiautomator_teardown_block
+                + "12-28 06:18:17.003  9999  9999 I WindowManager: unrelated noise\n"
+                + "12-28 06:18:17.004  5465  5480 E AndroidRuntime: Process: surf.afk.zan, PID: 5465\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-line11-app-frame",
+            make_valid_state(),
+            (
+                uiautomator_teardown_block
+                + "".join(
+                    f"12-28 06:18:17.003  5465  5480 E AndroidRuntime: \tat android.os.Frame{k}.run(Frame.java:{k})\n"
+                    for k in range(12)
+                )
+                + "12-28 06:18:17.004  5465  5480 E AndroidRuntime: \tat surf.afk.zan.MainActivity.onCreate(MainActivity.java:42)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-line11-process",
+            make_valid_state(),
+            (
+                uiautomator_teardown_block
+                + "".join(
+                    f"12-28 06:18:17.003  5465  5480 E AndroidRuntime: \tat android.os.Frame{k}.run(Frame.java:{k})\n"
+                    for k in range(12)
+                )
+                + "12-28 06:18:17.004  5465  5480 E AndroidRuntime: Process: com.example.hidden, PID: 5465\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-brief-no-pid",
+            make_valid_state(),
+            (
+                "E/AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "E/AndroidRuntime: PID: 5465\n"
+                "E/AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "E/AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-conflicting-pid",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 9999\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-thread-prefix",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation-worker\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-cross-tid-splice",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5481 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5481 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-non-runtime-exception",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.io.IOException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: \tat android.os.BinderProxy.transactNative(Native Method)\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
+        negatives.append((
+            "log-uiautomation-no-at-stack-frame",
+            make_valid_state(),
+            (
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: PID: 5465\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                "12-28 06:18:17.002  5465  5480 E AndroidRuntime: Caused by: android.os.BinderProxy.transactNative\n"
+            ),
+            "136.0.7103.60",
+            "FATAL EXCEPTION",
+        ))
         negatives.append(("log-anr", make_valid_state(), "E/ActivityManager: ANR in surf.afk.zan (surf.afk.zan/dev.invar.MainActivity)\n", "136.0.7103.60", "ANR"))
         negatives.append(("log-page-error", make_valid_state(), "E/ZanMobile: page_error=ERR_CONNECTION_REFUSED\n", "136.0.7103.60", "page_error"))
         negatives.append(("log-page-error-json", make_valid_state(), 'E/ZanMobile: {"page_error":"ERR_FAILED"}\n', "136.0.7103.60", "page_error"))
