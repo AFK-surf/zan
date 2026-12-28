@@ -1087,3 +1087,201 @@ test "family: Back to Spaces on the incognito privacy shield leaves incognito, c
     assert_all_views_closed(t, "shield-back-to-spaces")
   }
 }
+
+test "family: Settings exposes Sync top-level default-off row, opens Sync subpage directly, and removes Sync from About Zan" {
+  let r = family_rig(at=2)
+  let s = r.state
+  debug_assert(!s.sync_feature_enabled(), "Sync defaults to off")
+  debug_assert(s.next_sync_wake_delay_ms() is None && !s.needs_sync_ticker(), "default-off Sync spawns 0 sync wakes")
+  debug_assert(r.shows("Sync") && r.shows("Off"), "Settings home shows top-level Sync row with Off summary")
+  debug_assert(!r.shows("Sign in with Google"), "Settings home does not inline Sign in with Google")
+  r.sound("settings-home-sync-off")
+
+  // Tapping Sync goes directly to the Sync subpage with default-off toggle.
+  r.go("tap Sync\nwait 600")
+  debug_assert(r.t.all(view::Role::Switch).length() == 1, "Sync subpage shows toggle")
+  debug_assert(!r.shows("Sign in with Google"), "Sync subpage hides auth actions while off")
+  r.sound("settings-sync-subpage-off")
+
+  // Enabling Sync reveals auth controls and updates the top-level summary when returning.
+  r.t.click(view::Role::Switch)
+  r.rest()
+  debug_assert(s.sync_feature_enabled() && r.shows("Sign in with Google"), "turning Sync on reveals Sign in with Google")
+  r.sound("settings-sync-subpage-on")
+  r.go("tap Back\nwait 600")
+  debug_assert(r.shows("Sync") && r.shows("On") && !r.shows("Off"), "Settings home summary updates to On")
+
+  // Disabling Sync again returns summary to Off with 0 wakes.
+  r.go("tap Sync\nwait 600")
+  r.t.click(view::Role::Switch)
+  r.rest()
+  debug_assert(!s.sync_feature_enabled() && s.next_sync_wake_delay_ms() is None && !s.needs_sync_ticker(), "turning Sync off cancels wakes")
+  r.go("tap Back\nwait 600")
+  debug_assert(r.shows("Sync") && r.shows("Off"), "Settings home summary returns to Off")
+
+  // About Zan no longer has a duplicate Sync entry.
+  r.go("tap About Zan\nwait 600")
+  debug_assert(r.shows("Zan Mobile") && !r.shows("Sync") && r.t.all(view::Role::Switch).length() == 0, "About Zan has no duplicate Sync entry")
+  r.sound("settings-about-clean")
+  r.t.dispose()
+}
+
+test "family: Settings home at 375x667 1.3x has zero truncation, zero overlap, and zero contrast faults in light and dark" {
+  for dark in [false, true] {
+    let tag = if dark { "375x667 1.3x settings dark" } else { "375x667 1.3x settings light" }
+    let r = family_rig(w=375.0, h=667.0, dark~, scale=1.3, at=2)
+    r.sound(tag)
+    let labels = ["Search Engine", "Google", "Open To", "Last Page", "Archive", "Sync", "Off", "About Zan"]
+    for label in labels {
+      debug_assert(r.shows(label) && !mobile_audit::words_cut(r.t, label), "\{tag}: cut or missing: " + label)
+    }
+    let pairs = [("Search Engine", "Google"), ("Open To", "Last Page"), ("Sync", "Off")]
+    for pair in pairs {
+      let (lx, _, lw, _) = match r.t.rect_of(pair.0) { Some(b) => b; None => panic("\{tag}: missing " + pair.0) }
+      let (rx, _, rw, _) = match r.t.rect_of(pair.1) { Some(b) => b; None => panic("\{tag}: missing " + pair.1) }
+      debug_assert(lx + lw + 4.0 <= rx && rx + rw <= 375.0, "\{tag}: overlap or overflow between \{pair.0} and \{pair.1}")
+    }
+    r.t.dispose()
+  }
+}
+
+test "family: concurrent Sync now keeps Settings summary Syncing when older request fails while newer is in flight" {
+  let now = signals::ref_new(1000L)
+  let r = family_rig(at=2, clock=fn() { now.v })
+  let s = r.state
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-conc-fail", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  s.attach_sync_controller(ctrl)
+  let ep = ctrl.activate_session("tok-conc-1", Some("alice@example.com"), now_ms=now.v)
+  s.set_sync_feature_enabled(true)
+  r.rest()
+
+  // Dispatch two overlapping Sync now requests.
+  debug_assert(s.request_sync(), "first sync dispatched")
+  let req1 = recv_run_sync(sctx, "conc fail req1")
+  debug_assert(s.request_sync(), "second sync dispatched")
+  let req2 = recv_run_sync(sctx, "conc fail req2")
+  r.rest()
+  debug_assert(r.shows("Syncing"), "Settings home shows Syncing while both in flight")
+
+  // First request fails while second is still in flight -> must remain Syncing (not Error).
+  now.v = 2000L
+  s.handle_sync_event(SyncEv::SyncFailed(ep, req1.sync_seq, mobile_core::SyncFailureKind::TransportError("transient")))
+  r.rest()
+  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler stays in_flight for newer request")
+  debug_assert(s.sync_ui_state() == mobile_core::SyncUiState::Syncing, "ui_state stays Syncing while newer request is in flight")
+  debug_assert(r.shows("Syncing") && !r.shows("Error"), "Settings home keeps Syncing and does not flash Error")
+
+  // Second request succeeds -> transitions to terminal Up to date.
+  now.v = 3000L
+  s.handle_sync_event(make_sync_done_ev(ep, req2.sync_seq, now.v))
+  r.rest()
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler idle after newest request finishes")
+  debug_assert(r.shows("Up to date") && !r.shows("Syncing"), "Settings home transitions to Up to date")
+  r.t.dispose()
+}
+
+test "family: concurrent Sync now keeps Settings summary Syncing when older request succeeds while newer is in flight" {
+  let now = signals::ref_new(1000L)
+  let r = family_rig(at=2, clock=fn() { now.v })
+  let s = r.state
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-conc-ok", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  s.attach_sync_controller(ctrl)
+  let ep = ctrl.activate_session("tok-conc-2", Some("alice@example.com"), now_ms=now.v)
+  s.set_sync_feature_enabled(true)
+  r.rest()
+
+  debug_assert(s.request_sync(), "first sync dispatched")
+  let req1 = recv_run_sync(sctx, "conc ok req1")
+  debug_assert(s.request_sync(), "second sync dispatched")
+  let req2 = recv_run_sync(sctx, "conc ok req2")
+  r.rest()
+
+  // First request succeeds while second is still in flight -> snapshot applied, but summary stays Syncing.
+  now.v = 2000L
+  s.handle_sync_event(make_sync_done_ev(ep, req1.sync_seq, now.v))
+  r.rest()
+  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler stays in_flight for newer request")
+  debug_assert(ctrl.store.last_sync_seq() == req1.sync_seq, "older snapshot still applied")
+  debug_assert(s.sync_ui_state() == mobile_core::SyncUiState::Syncing, "ui_state stays Syncing while newer request is in flight")
+  debug_assert(r.shows("Syncing") && !r.shows("Up to date"), "Settings home keeps Syncing until newest finishes")
+
+  // Second request fails -> transitions to terminal Error.
+  now.v = 3000L
+  s.handle_sync_event(SyncEv::SyncFailed(ep, req2.sync_seq, mobile_core::SyncFailureKind::Offline))
+  r.rest()
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler idle after newest request finishes")
+  debug_assert(r.shows("Offline") && !r.shows("Syncing"), "Settings home transitions to terminal Offline")
+  r.t.dispose()
+}
+
+test "family: disabling Sync while in flight and re-enabling clears stale Syncing summary" {
+  // Case A: never completed a sync before -> disable while in-flight -> re-enable shows On (not Syncing).
+  let now1 = signals::ref_new(1000L)
+  let r1 = family_rig(at=2, clock=fn() { now1.v })
+  let s1 = r1.state
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl1 = MobileAuthSyncController::new(cfg, "ios-dev-reopen-1", mobile_core::Platform::IOS)
+  let (sw1, sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl1.attach_worker(sw1)
+  s1.attach_sync_controller(ctrl1)
+  let _ = ctrl1.activate_session("tok-reopen-1", Some("alice@example.com"), now_ms=now1.v)
+  s1.set_sync_feature_enabled(true)
+  r1.rest()
+  debug_assert(s1.request_sync(), "sync dispatched")
+  let _ = recv_run_sync(sctx1, "reopen1 in-flight")
+  r1.rest()
+  debug_assert(r1.shows("Syncing"), "in-flight shows Syncing")
+
+  // Disable while in flight, then re-enable with no active request.
+  s1.set_sync_feature_enabled(false)
+  r1.rest()
+  debug_assert(r1.shows("Off") && !r1.shows("Syncing"), "disabled shows Off")
+  s1.set_sync_feature_enabled(true)
+  r1.rest()
+  debug_assert(!ctrl1.scheduler.is_in_flight(), "no request in flight after re-enable")
+  debug_assert(s1.sync_ui_state() == mobile_core::SyncUiState::Ready, "signed-in never-synced state transitions to Ready")
+  debug_assert(r1.shows("On") && !r1.shows("Syncing"), "re-enabled Settings home shows On, never stale Syncing")
+  r1.go("tap Sync\nwait 600")
+  debug_assert(!r1.shows("Sign in to keep your Spaces and tabs in sync."), "signed-in Sync subpage must never prompt to Sign in")
+  debug_assert(r1.shows("Sync is on. Tap Sync now to sync your Spaces and tabs."), "signed-in Sync subpage shows Ready copy")
+  debug_assert(r1.shows("Sync now") && r1.shows("Sign out"), "signed-in Sync subpage keeps Sync now and Sign out")
+  r1.t.dispose()
+
+  // Case B: previously synced -> new request in flight -> disable -> re-enable shows Up to date (not Syncing).
+  let now2 = signals::ref_new(1000L)
+  let r2 = family_rig(at=2, clock=fn() { now2.v })
+  let s2 = r2.state
+  let ctrl2 = MobileAuthSyncController::new(cfg, "ios-dev-reopen-2", mobile_core::Platform::IOS)
+  let (sw2, sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl2.attach_worker(sw2)
+  s2.attach_sync_controller(ctrl2)
+  let ep2 = ctrl2.activate_session("tok-reopen-2", Some("alice@example.com"), now_ms=now2.v)
+  s2.set_sync_feature_enabled(true)
+  r2.rest()
+  debug_assert(s2.request_sync(), "initial sync dispatched")
+  let first = recv_run_sync(sctx2, "reopen2 initial")
+  now2.v = 2000L
+  s2.handle_sync_event(make_sync_done_ev(ep2, first.sync_seq, now2.v))
+  r2.rest()
+  debug_assert(r2.shows("Up to date"), "initial sync succeeded")
+
+  // Start second request, disable while in flight, then re-enable.
+  now2.v = 3000L
+  debug_assert(s2.request_sync(), "second sync dispatched")
+  let _ = recv_run_sync(sctx2, "reopen2 second")
+  r2.rest()
+  debug_assert(r2.shows("Syncing"), "second request shows Syncing")
+  s2.set_sync_feature_enabled(false)
+  s2.set_sync_feature_enabled(true)
+  r2.rest()
+  debug_assert(!ctrl2.scheduler.is_in_flight(), "no request in flight after re-enable")
+  debug_assert(s2.sync_ui_state() == mobile_core::SyncUiState::Synced(2000L), "restores previous Synced state")
+  debug_assert(r2.shows("Up to date") && !r2.shows("Syncing"), "re-enabled Settings home shows Up to date, never stale Syncing")
+  r2.t.dispose()
+}

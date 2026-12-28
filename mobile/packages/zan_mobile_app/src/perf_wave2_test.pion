@@ -30,7 +30,7 @@ fn w2_rig_many(n_tabs : Int, w~ : Double = 393.0, h~ : Double = 852.0, at~ : Int
   FamilyRig::{ t, state }
 }
 
-test "perf_wave2: 5 screens match main@4720fdbf bit-exact frame_hash" {
+test "perf_wave2: 4 browse screens match main@4720fdbf and Settings matches top-level Sync baseline frame_hash" {
   let r_spaces = family_rig(at=1)
   r_spaces.rest()
   let h_spaces = r_spaces.t.frame_hash()
@@ -61,7 +61,8 @@ test "perf_wave2: 5 screens match main@4720fdbf bit-exact frame_hash" {
   r_settings.rest()
   let h_settings = r_settings.t.frame_hash()
   r_settings.t.dispose()
-  debug_assert(h_settings == 6993097756632075068L, "Settings frame_hash mismatch: got \{h_settings}")
+  // Baseline main@4f6c426a (before top-level Sync row): 6993097756632075068L.
+  debug_assert(h_settings == 1551092969951675374L, "Settings frame_hash mismatch: got \{h_settings}")
 }
 
 test "perf_wave2: spaces virtualization keeps instances, nodes, and live signals O(1) from 50 to 200 tabs" {
@@ -202,7 +203,7 @@ test "perf_wave2: P1 virtualized Spaces end_room keeps last card clear of New Ta
 test "perf_wave2: P2-1 landscape 852x393 empty Work state has natural layout without 200pt shift" {
   let state = MobileAppState::new(clock=fn() { 1000L })
   let t = ui::Tester::tree(fn(root) {
-    mobile_tokens::provide_safe_area(root, 0.0, 0.0)
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
     app_root_with_state(root, state, dark=fn() { false })
   }, w=852.0, h=393.0, platform=1)
   state.shell_tab.set(1)
@@ -211,7 +212,7 @@ test "perf_wave2: P2-1 landscape 852x393 empty Work state has natural layout wit
   let rect = t.rect_of("No tabs in Work")
   debug_assert(rect is Some(_), "expected empty Work title in landscape")
   if rect is Some((_, y, _, _)) {
-    debug_assert(y <= 315.0, "P2-1: landscape empty Work title shifted down by hardcoded min_height: y=\{y}")
+    debug_assert(y >= 306.5 && y <= 307.5, "P2-1: landscape empty Work title expected at 307.0 +/- 0.5 with 59/34 insets, got y=\{y}")
   }
   t.dispose()
 }

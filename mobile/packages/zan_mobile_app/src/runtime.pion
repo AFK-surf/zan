@@ -279,13 +279,30 @@ pub fn MobileAuthSyncController::cancel_active_auth(self : MobileAuthSyncControl
   self.oauth.cancel_pending()
 }
 
+fn MobileAuthSyncController::clear_stale_syncing_ui_state(self : MobileAuthSyncController) -> Unit {
+  if self.store.ui_state != mobile_core::SyncUiState::Syncing { return }
+  if !self.is_signed_in() {
+    self.store.ui_state = if self.oauth.phase == mobile_core::MobileAuthPhase::PausedReauth {
+      mobile_core::SyncUiState::PausedReauth
+    } else {
+      mobile_core::SyncUiState::SignedOut
+    }
+  } else if self.store.last_synced_ms() > 0L {
+    self.store.ui_state = mobile_core::SyncUiState::Synced(self.store.last_synced_ms())
+  } else {
+    self.store.ui_state = mobile_core::SyncUiState::Ready
+  }
+}
+
 ///| Pauses sync when the feature toggle is turned off: cancels any active auth/token exchange,
 ///| advances `session_epoch` + `epoch_atom` so all queued worker commands abort with 0 HTTP calls,
-///| releases scheduler `in_flight` (preserving dirty edits), and keeps session token & local store intact.
+///| releases scheduler `in_flight` (preserving dirty edits), clears any stale `Syncing` UI state,
+///| and keeps session token & local store intact.
 pub fn MobileAuthSyncController::pause_for_feature_disable(self : MobileAuthSyncController) -> Unit {
   self.cancel_active_auth()
   let _ = self.advance_epoch()
   self.scheduler.on_sync_cancelled()
+  self.clear_stale_syncing_ui_state()
 }
 
 pub fn MobileAuthSyncController::is_auth_configured(self : MobileAuthSyncController) -> Bool {
@@ -427,27 +444,34 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
     }
     SyncDone(p) => {
       if p.session_epoch != self.session_epoch || p.sync_seq <= self.last_event_seq { return SyncApplyOutcome::Ignored }
+      let keep_in_flight = self.latest_dispatched_seq > 0 && p.sync_seq != self.latest_dispatched_seq
       let (r_spaces, o_devs, v_b, d_b, a_paths, u_sigs, n_cur) = match decode_sync_done_payload(p) {
         Ok(v) => v
         Err(e) => {
           if p.sync_seq <= self.store.last_sync_seq() { return SyncApplyOutcome::Ignored }
           self.last_event_seq = p.sync_seq
-          self.store.ui_state = mobile_core::SyncUiState::Error(e)
-          if self.latest_dispatched_seq == 0 || p.sync_seq == self.latest_dispatched_seq {
+          if keep_in_flight {
+            self.store.ui_state = mobile_core::SyncUiState::Syncing
+          } else {
+            self.store.ui_state = mobile_core::SyncUiState::Error(e)
             self.scheduler.on_sync_failure(now_ms, auth_expired=false)
           }
           return SyncApplyOutcome::ErrorUpdated
         }
       }
+      let next_ui = if keep_in_flight {
+        mobile_core::SyncUiState::Syncing
+      } else {
+        mobile_core::SyncUiState::Synced(p.synced_at_ms)
+      }
       if !self.store.load_remote_snapshot(
-        mobile_core::SyncUiState::Synced(p.synced_at_ms), r_spaces, o_devs,
+        next_ui, r_spaces, o_devs,
         history_visit_buckets=v_b, history_delete_buckets=d_b, active_history_paths=Some(a_paths),
         uploaded_pin_sigs=u_sigs, synced_at_ms=p.synced_at_ms, sync_seq=p.sync_seq,
       ) { return SyncApplyOutcome::Ignored }
       self.last_event_seq = p.sync_seq
       self.history_cursors = n_cur
       self.last_history_count = self.store.view.recent_history.length()
-      let keep_in_flight = self.latest_dispatched_seq > 0 && p.sync_seq != self.latest_dispatched_seq
       self.scheduler.on_sync_success(now_ms, keep_in_flight=keep_in_flight)
       SyncApplyOutcome::SnapshotSynced
     }
@@ -464,8 +488,11 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
         self.scheduler.on_auth_expired()
         return SyncApplyOutcome::AuthExpired
       }
-      self.store.ui_state = mobile_core::SyncUiState::from_failure(kind)
-      if self.latest_dispatched_seq == 0 || sync_seq == self.latest_dispatched_seq {
+      let keep_in_flight = self.latest_dispatched_seq > 0 && sync_seq != self.latest_dispatched_seq
+      if keep_in_flight {
+        self.store.ui_state = mobile_core::SyncUiState::Syncing
+      } else {
+        self.store.ui_state = mobile_core::SyncUiState::from_failure(kind)
         self.scheduler.on_sync_failure(now_ms, auth_expired=false)
       }
       SyncApplyOutcome::ErrorUpdated

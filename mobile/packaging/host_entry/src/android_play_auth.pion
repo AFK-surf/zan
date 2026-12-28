@@ -12,6 +12,7 @@ extern "C" fn c_play_auth_start(
 ) -> Int = "zan_play_auth_start"
 extern "C" fn c_play_auth_cancel() -> Unit = "zan_play_auth_cancel"
 extern "C" fn c_play_auth_shutdown() -> Unit = "zan_play_auth_shutdown"
+extern "C" fn c_play_auth_reset() -> Unit = "zan_play_auth_reset"
 extern "C" fn c_play_auth_wait_next(out_rid : Ptr, out_kind : Ptr) -> Int = "zan_play_auth_wait_next"
 extern "C" fn c_play_auth_read_field(field_id : Int, buf : Ptr, cap : Int) -> Int = "zan_play_auth_read_field"
 extern "C" fn c_play_auth_release_current() -> Unit = "zan_play_auth_release_current"
@@ -76,6 +77,10 @@ pub fn cancel_android_play_auth() -> Unit {
 
 pub fn shutdown_android_play_auth() -> Unit {
   unsafe { c_play_auth_shutdown() }
+}
+
+pub fn reset_android_play_auth() -> Unit {
+  unsafe { c_play_auth_reset() }
 }
 
 pub fn run_android_play_auth_worker(ctx : ui::WorkerCtx[Unit, PlayAuthEv]) -> Unit {

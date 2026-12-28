@@ -225,6 +225,12 @@ void zan_play_auth_shutdown(void) {
   while (head) { PlayAuthEvent *next = head->next; free_event(head); head = next; }
 }
 
+void zan_play_auth_reset(void) {
+  pthread_mutex_lock(&g_mu);
+  g_shutdown = 0;
+  pthread_mutex_unlock(&g_mu);
+}
+
 int32_t zan_play_auth_wait_next(int32_t *out_request_id, int32_t *out_kind) {
   pthread_mutex_lock(&g_mu);
   PlayAuthEvent *old_cur = g_current;
