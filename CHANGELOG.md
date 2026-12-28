@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-28
+
+### Added & Improved
+- **Air Traffic Control link routing (#1616, #1622)**: Adds an Air Traffic Control rule engine and a management section in **Settings → General** to route external links opened from other apps on macOS and Windows into the Space or Profile matching your rules.
+- **Windows custom shortcut recording (#1629, #1630)**: Routes keyboard chords directly to the native Settings recorder on Windows so custom shortcuts can be recorded reliably without falling through to browser commands.
+- **Windows Peek header accessibility & status bubble polish (#1611, #1613, #1619)**: Makes Peek header buttons reachable by Windows screen readers and clears the link-hover status address bar as Peek opens.
+- **Native GPU UI upgrade & Split View drag fix (#1582, #1636)**: Upgrades the native GPU UI toolchain to Invar `90c8a437` and Pion `v0.2.4` (`5bb3d4d6`), fixing Split View drag-and-drop reliability.
+- **Optional Sync foundations (#1604, #1610, #1612, #1621, #1624, #1631)**: Adds cross-window pinned-tab transaction handling, pin/archive write guards, rollback helpers, and profile/space cleanup lifecycles (Sync remains off by default).
+- **Updater & release infrastructure (#1627, #1628, #1633)**: Upgrades the updater's `zstd` dependency to `v0.3.3`, documents the 12-hour desktop-only release policy (ADR-018) with host-change extended smoke enforcement, and expands real-window smoke coverage for `0.6.5` features and Air Traffic Control routing.
+
+### Engine
+- Rebuilt `darwin-arm64` (`5294be30`) and `win32-x64` (`5294be30`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.6-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads). Delta from `0.6.1`: macOS `127.1 MiB` (`133,252,250 B`, 79.3% of full `160.3 MiB`), Windows `71.4 MiB` (`74,845,159 B`, 33.9% of full `210.4 MiB`).
+
 ## [0.6.5] - 2026-12-28
 
 ### Added & Improved
