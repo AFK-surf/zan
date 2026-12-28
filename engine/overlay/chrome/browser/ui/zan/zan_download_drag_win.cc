@@ -16,6 +16,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/current_thread.h"
 #include "base/win/scoped_handle.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/aura/client/drag_drop_client.h"
 #include "ui/aura/window.h"
 #include "ui/base/dragdrop/drag_drop_types.h"
@@ -68,19 +69,20 @@ bool StartDownloadFileDragPlatform(views::Widget* widget,
     return false;
   }
 
+  aura::Window* initial_native_view = widget->GetNativeView();
+  aura::Window* initial_root_window =
+      initial_native_view ? initial_native_view->GetRootWindow() : nullptr;
+  aura::client::DragDropClient* initial_drag_client =
+      initial_root_window ? aura::client::GetDragDropClient(initial_root_window)
+                          : nullptr;
+  if (!initial_drag_client || initial_drag_client->IsDragDropInProgress()) {
+    return false;
+  }
+
   // Guard against re-entrant widget teardown triggered by ReleaseCapture().
   base::WeakPtr<views::Widget> weak_widget = widget->GetWeakPtr();
   widget->ReleaseCapture();
   if (!weak_widget || weak_widget->IsClosed()) {
-    return false;
-  }
-
-  aura::Window* native_view = weak_widget->GetNativeView();
-  aura::Window* root_window =
-      native_view ? native_view->GetRootWindow() : nullptr;
-  aura::client::DragDropClient* drag_client =
-      root_window ? aura::client::GetDragDropClient(root_window) : nullptr;
-  if (!drag_client) {
     return false;
   }
 
@@ -90,8 +92,8 @@ bool StartDownloadFileDragPlatform(views::Widget* widget,
 
   gfx::ImageSkia drag_icon;
   if (!thumbnail_png.empty()) {
-    const SkBitmap decoded = gfx::PNGCodec::Decode(
-        base::span<const uint8_t>(thumbnail_png.data(), thumbnail_png.size()));
+    const SkBitmap decoded =
+        gfx::PNGCodec::Decode(base::span<const uint8_t>(thumbnail_png));
     if (!decoded.drawsNothing()) {
       drag_icon = gfx::ImageSkia::CreateFrom1xBitmap(decoded);
     }
@@ -104,6 +106,22 @@ bool StartDownloadFileDragPlatform(views::Widget* widget,
 
   const gfx::Point location =
       display::Screen::Get()->GetCursorScreenPoint();
+
+  // Re-validate widget and DragDropClient right before StartDragAndDrop()
+  // because SetDragImage() may create a TYPE_DRAG widget and trigger
+  // synchronous AnyWidgetObserver callbacks that close the source widget.
+  if (!weak_widget || weak_widget->IsClosed()) {
+    return false;
+  }
+  aura::Window* native_view = weak_widget->GetNativeView();
+  aura::Window* root_window =
+      native_view ? native_view->GetRootWindow() : nullptr;
+  aura::client::DragDropClient* drag_client =
+      root_window ? aura::client::GetDragDropClient(root_window) : nullptr;
+  if (!drag_client || drag_client->IsDragDropInProgress()) {
+    return false;
+  }
+
   base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop allow;
   drag_client->StartDragAndDrop(
       std::move(data), root_window, native_view, location,
