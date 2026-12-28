@@ -307,6 +307,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static BrowserWindowInterface* PrepareLittleZanTarget(
       Profile* profile, const std::string& space_id,
       base::WeakPtr<BrowserWindowInterface>* window);
+  static BrowserWindowInterface* PrepareAtcTarget(
+      Profile* profile, const std::string& space_id,
+      base::WeakPtr<BrowserWindowInterface>* window);
   base::DictValue InitialToolbarSnapshot() const { return BuildSnapshot(); }
   void CloseTopToolbarPopups(views::View* anchor);
   bool RunTopToolbarIntent(ToolbarIntent intent,
@@ -468,6 +471,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const std::vector<zan::arc::OpenTab>& tabs);
   void RefreshSharedStoreState();
   void OnSharedStoreRead(uint64_t seq,
+                         uint64_t atc_epoch,
                          std::string profile_id,
                          base::DictValue state);
   void RefreshUpdateStatusAsync();
@@ -1033,6 +1037,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::string cached_favorites_profile_id_;
   bool folders_loaded_for_profile_ = false;
   base::ListValue cached_spaces_;
+  base::ListValue cached_atc_rules_;
   base::ListValue cached_favorites_;
   bool cached_arc_card_dismissed_ = false;
   base::ListValue cached_folders_;

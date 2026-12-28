@@ -307,13 +307,14 @@ index 3d036df0cafa4939bdaa8031154ffe78e7137376..64cc3a675a3049fee0cfaf1da5134e7e
        Profile* profile_to_open = profile->IsGuestSession()
                                       ? profile->GetPrimaryOTRProfile(
 diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
-index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b3419037ba9 100644
+index 76fae29e58107f66ffc0539387735647c212f336..79568d3dcd80a4a8e26bcd00e2623c06d1d5e4c0 100644
 --- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
 +++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
-@@ -3,6 +3,13 @@
+@@ -3,6 +3,14 @@
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
++#include "chrome/browser/ui/zan/zan_atc_routing.h"
 +#include "chrome/browser/ui/zan/zan_crash_recovery.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
@@ -324,7 +325,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
  
  #include <algorithm>
  #include <memory>
-@@ -98,6 +105,16 @@
+@@ -98,6 +106,16 @@
  #include "chrome/browser/ui/webui/whats_new/whats_new_fetcher.h"
  #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
  
@@ -341,7 +342,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
  namespace {
  
  // Utility functions ----------------------------------------------------------
-@@ -373,7 +390,16 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+@@ -373,7 +391,16 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
    bool process_headless_commands = headless::ShouldProcessHeadlessCommands();
    custom_handlers::ProtocolHandlerRegistry* registry =
        ProtocolHandlerRegistryFactory::GetForBrowserContext(profile_);
@@ -358,7 +359,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
      // We skip URLs that we'd have to launch an external protocol handler for.
      // This avoids us getting into an infinite loop asking ourselves to open
      // a URL, should the handler be (incorrectly) configured to be us. Anyone
-@@ -473,7 +499,15 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+@@ -473,7 +500,15 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
        !process_headless_commands) {
      // TODO(sky): this is a work around for 110909. Figure out why it's needed.
      if (!browser->GetTabStripModel()->count()) {
@@ -375,7 +376,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
      } else {
        browser->GetTabStripModel()->ActivateTabAt(0);
      }
-@@ -548,6 +582,67 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+@@ -548,6 +583,67 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
        StartupTabProviderImpl(), process_startup, is_incognito_or_guest,
        is_post_crash_launch, promotions_enabled, whats_new_enabled);
    StartupTabs tabs = std::move(result.tabs);
@@ -443,7 +444,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
  
    // Return immediately if we start an async restore, since the remainder of
    // that process is self-contained.
-@@ -571,9 +666,55 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+@@ -571,9 +667,55 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
      behavior_options |= HAS_CMD_LINE_TABS;
    }
  
@@ -502,10 +503,29 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
  
    SessionRestore::BehaviorBitmask restore_options =
        restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
-@@ -638,6 +779,21 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -638,6 +780,40 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
    LaunchResult launch_result =
        tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;
  
++#if BUILDFLAG(IS_WIN)
++  if (!is_incognito_or_guest && !tabs.empty() && !IsKioskModeEnabled() &&
++      !headless::ShouldProcessHeadlessCommands()) {
++    const bool cold_startup =
++        process_startup == chrome::startup::IsProcessStartup::kYes;
++    if (zan::RouteAtcExternalLinks(profile_, tabs, *command_line_,
++                                   /*defer_after_restore=*/cold_startup)) {
++      const zan::AtcWindowsStartupDisposition disp =
++          zan::ResolveAtcWindowsStartupDisposition(
++              tabs.empty(), cold_startup, is_post_crash_launch);
++      if (disp.return_early_empty) {
++        return {std::move(tabs), launch_result};
++      }
++      if (disp.reset_launch_result_to_normal) {
++        launch_result = LaunchResult::kNormally;
++      }
++    }
++  }
++#endif
 +#if BUILDFLAG(IS_WIN)
 +  if (!tabs.empty() && !is_incognito_or_guest && !IsKioskModeEnabled() &&
 +      !headless::ShouldProcessHeadlessCommands() &&
@@ -524,7 +544,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
    if (whats_new_enabled && (launch_result == LaunchResult::kWithGivenUrls ||
                              is_incognito_or_guest || is_post_crash_launch)) {
      whats_new::LogStartupType(whats_new::StartupType::kIneligible);
-@@ -651,7 +807,10 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -651,7 +827,10 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
        return {std::move(tabs), launch_result};
      }
  
@@ -536,7 +556,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
              launch_result};
    }
  
-@@ -719,7 +878,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -719,7 +898,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
      // Potentially add the New Tab Page.
      // Note that URLs from preferences are explicitly meant to override showing
      // the NTP.
@@ -546,7 +566,7 @@ index 76fae29e58107f66ffc0539387735647c212f336..3c6c173abb67c3a29a4057d6de133b34
        AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
      }
    }
-@@ -791,7 +951,10 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser(
+@@ -791,7 +971,10 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser(
    browser = OpenTabsInBrowser(
        browser, process_startup,
        (tabs.empty()
@@ -574,13 +594,14 @@ index 62f68487c9a3ebca32c4100ceceec7f74e90c586..aa7fb9964814da99ffae28685892b662
  - (void)tryToTerminateApplication;
  
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969c5a0b7ac 100644
+index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..c4a64b2a48721e090b1c5ac1bf82893359b4313e 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
-@@ -153,6 +153,18 @@
+@@ -153,6 +153,19 @@
  #include "ui/native_theme/native_theme.h"
  #include "url/gurl.h"
  
++#include "chrome/browser/ui/zan/zan_atc_routing.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
 +#include "chrome/browser/ui/zan/zan_window_close_policy.h"
 +
@@ -596,7 +617,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
  namespace {
  
  // True while AppController is calling chrome::NewEmptyWindow(). We need a
-@@ -245,6 +257,95 @@ void LaunchBrowserStartup(Profile* profile) {
+@@ -245,6 +258,95 @@ void LaunchBrowserStartup(Profile* profile) {
  
  // Creates an empty browser window with the given profile and returns a pointer
  // to the new |BrowserWindowInterface|.
@@ -692,7 +713,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
  BrowserWindowInterface* CreateBrowser(Profile* profile) {
    // Closes the first run if we open a new window.
    if (auto* fre_service =
-@@ -434,7 +535,7 @@ void FocusWindowSetOnCurrentSpace(NSSet<NSWindow*>* windows) {
+@@ -434,7 +536,7 @@ void FocusWindowSetOnCurrentSpace(NSSet<NSWindow*>* windows) {
    return profile_path_info.path;
  }
  
@@ -701,7 +722,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
                                           Profile* profile);
  
  void OpenStartupTabsInBrowser(StartupTabs tabs) {
-@@ -715,8 +816,11 @@ @implementation AppController {
+@@ -715,8 +817,11 @@ @implementation AppController {
    // If we're told to open URLs (in particular, via |-application:openURLs:| by
    // Launch Services) before we've launched the browser, we queue them up in
    // |_startupTabs| so that they can go in the first browser window/tab.
@@ -714,7 +735,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
  
    // Outlets for testing close tab/window menu items.
    NSMenuItem* __strong _cmdWMenuItemForTesting;
-@@ -918,6 +1022,11 @@ - (void)mainMenuCreated {
+@@ -918,6 +1023,11 @@ - (void)mainMenuCreated {
    // Set up the command updater for when there are no windows open
    [self initMenuState];
  
@@ -726,7 +747,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
    // Initialize the Profile menu.
    [self initProfileMenu];
  }
-@@ -937,6 +1046,7 @@ - (void)applicationWillFinishLaunching:(NSNotification*)notification {
+@@ -937,6 +1047,7 @@ - (void)applicationWillFinishLaunching:(NSNotification*)notification {
  
  - (void)tryToTerminateApplication {
    if ([self confirmQuitIfNeeded] == ConfirmQuitResultAborted) {
@@ -734,7 +755,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      return;
    }
  
-@@ -962,6 +1072,7 @@ - (void)tryToTerminateApplication {
+@@ -962,6 +1073,7 @@ - (void)tryToTerminateApplication {
    // Check for in-process downloads, and prompt the user if they really want
    // to quit (and thus cancel downloads).
    if (![self shouldQuitWithInProgressDownloads]) {
@@ -742,7 +763,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      return;
    }
  
-@@ -978,6 +1089,7 @@ - (void)tryToTerminateApplication {
+@@ -978,6 +1090,7 @@ - (void)tryToTerminateApplication {
      // DownloadCoreService::Shutdown().
      DownloadCoreService::CancelAllDownloads(
          DownloadCoreService::CancelDownloadsTrigger::kShutdown);
@@ -750,7 +771,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
  
      return;
    }
-@@ -993,6 +1105,7 @@ - (void)cancelConfirmQuitPanel {
+@@ -993,6 +1106,7 @@ - (void)cancelConfirmQuitPanel {
  }
  
  - (void)stopTryingToTerminateApplication {
@@ -758,7 +779,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
    if (browser_shutdown::IsTryingToQuit()) {
      // Reset the "trying to quit" state, so that closing all browser windows
      // will no longer lead to termination.
-@@ -1135,7 +1248,9 @@ - (void)windowDidBecomeMain:(NSNotification*)notify {
+@@ -1135,7 +1249,9 @@ - (void)windowDidBecomeMain:(NSNotification*)notify {
    // subscription each time a window becomes the main.
    _verticalTabSubscription = {};
  
@@ -769,7 +790,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      if (!_tabMenuBridge) {
        _tabMenuBridge = std::make_unique<TabMenuBridge>(
            [[NSApp mainMenu] itemWithTag:IDC_TAB_MENU]);
-@@ -1251,8 +1366,25 @@ - (void)setUpdateCheckInterval {
+@@ -1251,8 +1367,25 @@ - (void)setUpdateCheckInterval {
  
  - (void)openStartupUrls {
    CHECK(_startupComplete);
@@ -797,7 +818,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
  }
  
  - (void)openStartupTabsReplacingNTP:(StartupTabs)tabs {
-@@ -1260,10 +1392,8 @@ - (void)openStartupTabsReplacingNTP:(StartupTabs)tabs {
+@@ -1260,10 +1393,8 @@ - (void)openStartupTabsReplacingNTP:(StartupTabs)tabs {
      return;
    }
  
@@ -810,7 +831,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      return;
    }
  
-@@ -1702,8 +1832,12 @@ - (void)commandDispatch:(id)sender {
+@@ -1702,8 +1833,12 @@ - (void)commandDispatch:(id)sender {
    // Ignore commands during session restore's browser creation.  It uses a
    // nested run loop and commands dispatched during this operation cause
    // havoc.
@@ -825,7 +846,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      return;
    }
  
-@@ -1753,17 +1887,22 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
+@@ -1753,17 +1888,22 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
          break;
        }
        [[fallthrough]];  // To create new window.
@@ -856,7 +877,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      case IDC_NEW_INCOGNITO_WINDOW:
      case IDC_NEW_ISOLATED_WINDOW:
        CreateBrowser(profile->GetPrimaryOTRProfile(/*create_if_needed=*/true));
-@@ -1771,9 +1910,12 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
+@@ -1771,9 +1911,12 @@ - (void)executeCommand:(id)sender withProfile:(Profile*)profile {
      case IDC_RESTORE_TAB:
        app_controller_mac::TabRestorer::RestoreMostRecent(profile);
        break;
@@ -871,7 +892,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      case IDC_CLEAR_BROWSING_DATA: {
        // There may not be a browser open, so use the default profile.
        if (BrowserWindowInterface* browser = ActivateBrowser(profile)) {
-@@ -1856,7 +1998,7 @@ - (BOOL)applicationShouldHandleReopen:(NSApplication*)theApplication
+@@ -1856,7 +1999,7 @@ - (BOOL)applicationShouldHandleReopen:(NSApplication*)theApplication
                      hasVisibleWindows:(BOOL)hasVisibleWindows {
    // If the browser is currently trying to quit, don't do anything and return NO
    // to prevent AppKit from doing anything.
@@ -880,7 +901,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
      return NO;
  
    // Bring all browser windows to the front. Specifically, this brings them in
-@@ -1894,6 +2036,11 @@ - (BOOL)applicationShouldHandleReopen:(NSApplication*)theApplication
+@@ -1894,6 +2037,11 @@ - (BOOL)applicationShouldHandleReopen:(NSApplication*)theApplication
        apps::AppShimTerminationManager::Get()->ShouldRestoreSession() ||
        (!doneOnce && base::mac::WasLaunchedAsHiddenLoginItem());
    doneOnce = YES;
@@ -892,7 +913,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
  
    // If the profile is locked or was off-the-record, open the profile picker.
    if (lastProfilePath == ProfileManager::GetGuestProfilePath() ||
-@@ -2301,6 +2448,8 @@ - (void)setLastProfile:(Profile*)profile {
+@@ -2301,6 +2449,8 @@ - (void)setLastProfile:(Profile*)profile {
    if (_lastProfile == nullptr)
      return;
  
@@ -901,7 +922,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
    auto& entry = _profileBookmarkMenuBridgeMap[profile->GetPath()];
    if (!entry || !entry->GetProfile()) {
      // This creates a deep copy, but only the first 3 items in the root menu
-@@ -2322,8 +2471,11 @@ - (void)setLastProfile:(Profile*)profile {
+@@ -2322,8 +2472,11 @@ - (void)setLastProfile:(Profile*)profile {
    // No need to |BuildMenu| here.  It is done lazily upon menu access.
    bookmarkItem.submenu = _bookmarkMenuBridge->BookmarkMenu();
    bookmarkItem.hidden = hidden;
@@ -913,7 +934,7 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
    _historyMenuBridge->BuildMenu();
  
  
-@@ -2644,7 +2796,7 @@ void UpdateProfileInUse(Profile* profile) {
+@@ -2644,7 +2797,7 @@ void UpdateProfileInUse(Profile* profile) {
    [AppController.sharedController setLastProfile:profile];
  }
  
@@ -922,12 +943,18 @@ index 0513dec6f9cec26eb64358ba0f32b561d70aa39c..7fa884883d09ac54d4d308a3947a5969
                                           Profile* profile) {
    if (!profile)
      return;  // No suitable profile to open the URLs, do nothing.
-@@ -2653,10 +2805,19 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
+@@ -2653,10 +2806,25 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
      profile = ProfileManager::MaybeForceOffTheRecordMode(
          profile->GetOriginalProfile());
    }
 +  // Both queued Launch Services URLs and warm openURLs reach this point
 +  // after safe profile selection. Never raise the browser for a consumed URL.
++  if (zan::RouteAtcExternalLinks(
++          profile, tabs, *base::CommandLine::ForCurrentProcess(),
++          /*defer_after_restore=*/false) &&
++      tabs.empty()) {
++    return;
++  }
 +  if (zan::RouteLittleZanExternalLinks(
 +          profile, tabs, *base::CommandLine::ForCurrentProcess()) && tabs.empty()) {
 +    return;
@@ -1490,10 +1517,10 @@ index c44b3043039422be5b9138174bc2b858df7f2015..3ec9e0d715063f1d24f4dbedbfbc0ba5
    bool ReportingIsEnforcedByPolicy(bool* breakpad_enabled) override;
 
 diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
-index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..bf01c273c9319512687e113756d629ef918229d6 100644
+index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..4cbfb7afc2d13e02ed21f61ad75947fe2c928707 100644
 --- a/chrome/browser/prefs/browser_prefs.cc
 +++ b/chrome/browser/prefs/browser_prefs.cc
-@@ -2103,7 +2103,22 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+@@ -2103,7 +2103,23 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
        policy::policy_prefs::kLocalNetworkAccessPermissionsPolicyDefaultEnabled,
        false);
  
@@ -1505,6 +1532,7 @@ index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..bf01c273c9319512687e113756d629ef
 +  registry->RegisterBooleanPref("zan.preserve_session_next_restore", false);
 +  registry->RegisterBooleanPref("zan.onboarding_seen", false);
 +  registry->RegisterDictionaryPref("zan.custom_shortcuts");
++  registry->RegisterDictionaryPref("zan.atc_rules_cache");
 +
    // This is intentionally last.
    RegisterLocalStatePrefsForMigration(registry);
@@ -1516,7 +1544,7 @@ index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..bf01c273c9319512687e113756d629ef
 +}  // namespace zan
 +#endif  // !BUILDFLAG(IS_ANDROID)
  
-@@ -2648,6 +2663,9 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+@@ -2648,6 +2664,9 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
  #if BUILDFLAG(IS_ANDROID)
    tips::prefs::RegisterProfilePrefs(registry);
  #endif  // BUILDFLAG(IS_ANDROID)
