@@ -356,6 +356,184 @@ fn RailPlace::shape_in(self : RailPlace, n : view::View, clamp_w : Bool) -> view
 pub fn RailPlace::shape(self : RailPlace, n : view::View) -> view::GroundShape { self.shape_in(n, true) }
 pub fn RailPlace::shell_shape(self : RailPlace, side : view::View) -> view::GroundShape { self.shape_in(side, false) }
 
+///| Two-zone translucent ground fade controller (PDR-011 P1-E):
+///| - `page_fade`: opacity of the page-overlapping strip (`[52, shown_w]`, or full card in `Hidden`/`HiddenHover`).
+///|   Snaps to `1.0` whenever floating or `sidebarDocking` so the web page never bleeds through, and eases `1 -> 0`
+///|   over `MO_RAIL_OPEN_MS` once `Pinned` settles and `sidebarDocking` clears.
+///| - `col_fade`: sole displayed opacity of the 52pt rail column (`[0, 52]`) in every mode (no `* at.e` split).
+///|   Fades `0 -> 1` and `1 -> 0` with the same `rail_motion_spec` as `at.e` during `Rail <-> Hover`, stays `0` on
+///|   resting `Rail -> Pinned` and `Pinned -> Rail`, stays `1` during `Hidden -> Pinned` / `HiddenHover -> Pinned`
+///|   while `docking=true`, and stays C0-continuous across any mid-flight interruption or reversal.
+pub struct RailGroundFade {
+  pub page_fade : motion::NodeWay
+  pub col_fade : motion::NodeWay
+}
+
+pub fn RailGroundFade::new(
+  at : RailPlace,
+  translucent_on : () -> Bool,
+  docking_on : () -> Bool,
+) -> RailGroundFade {
+  let on = signals::untracked(at.on) && signals::untracked(translucent_on)
+  let m = signals::untracked(at.mode)
+  let docking = signals::untracked(docking_on)
+  let floating = m == RailMode::Hover || m == RailMode::HiddenHover
+  let page0 = if on && (floating || docking) { 1.0 } else { 0.0 }
+  let col0 = if on && floating { 1.0 } else { 0.0 }
+  RailGroundFade::{ page_fade: motion::NodeWay::new(page0), col_fade: motion::NodeWay::new(col0) }
+}
+
+pub fn RailGroundFade::follow(
+  self : RailGroundFade,
+  root : view::View,
+  at : RailPlace,
+  translucent_on : () -> Bool,
+  docking_on : () -> Bool,
+) -> Unit {
+  let was_mode = signals::ref_new(signals::untracked(at.mode))
+  root.reacts(
+    fn() { ((at.on)(), translucent_on(), (at.mode)(), docking_on(), at.settled.get(), at.guard_waiting.get()) },
+    fn(st : (Bool, Bool, RailMode, Bool, Bool, Bool)) -> Unit {
+      let (on, tr, mode, docking, settled, waiting) = st
+      if !on || !tr {
+        was_mode.v = mode
+        self.page_fade.put(0.0)
+        self.col_fade.put(0.0)
+        return
+      }
+      if waiting {
+        return
+      }
+      let prev = was_mode.v
+      was_mode.v = mode
+      let at_ms = root.cause_at()
+      let instant = ui::reduced_motion()
+      let fade_spec = motion::tween(MO_RAIL_OPEN_MS, ease=ui::Ease::Bezier(0.22, 1.0, 0.36, 1.0))
+      let pin_spec = motion::tween(MO_RAIL_PIN_MS, ease=ui::Ease::Bezier(0.25, 0.1, 0.25, 1.0))
+      let reversing = self.col_fade.goes_at(at_ms)
+      let rail_spec = rail_motion_spec(prev, mode, (at.right)(), reversing)
+      let want_page = mode == RailMode::Hover || mode == RailMode::HiddenHover || docking
+      if want_page {
+        self.page_fade.put(1.0)
+      } else if mode == RailMode::Pinned && !instant && self.page_fade.value_at(at_ms) > 0.001 {
+        self.page_fade.go(root, 0.0, fade_spec, marks_turn=false)
+      } else {
+        self.page_fade.put(0.0)
+      }
+      match mode {
+        RailMode::Hover =>
+          if instant || prev == RailMode::Hidden || prev == RailMode::HiddenHover {
+            self.col_fade.put(1.0)
+          } else {
+            let s = if prev == RailMode::Pinned { fade_spec } else { rail_spec }
+            if self.col_fade.target() < 0.999 || self.col_fade.value_at(at_ms) < 0.999 {
+              self.col_fade.go(root, 1.0, s, marks_turn=false)
+            }
+          }
+        RailMode::HiddenHover => self.col_fade.put(1.0)
+        RailMode::Pinned =>
+          if docking {
+            if prev == RailMode::Hidden || prev == RailMode::HiddenHover || at.v.value_at(at_ms) < 0.999 {
+              // No resting 52pt rail existed before pinning (pageInset == 0 under outer 52pt): keep the full card
+              // opaque throughout `docking` (including Reduced Motion where `v` snaps to 1 immediately).
+              self.col_fade.put(1.0)
+            } else if prev != RailMode::Pinned {
+              let cur = self.col_fade.value_at(at_ms)
+              if cur >= 0.999 {
+                // Settled Hover -> Pinned(docking): stay opaque until `docking` clears.
+                self.col_fade.put(1.0)
+              } else if instant || cur <= 0.001 {
+                // Settled Rail -> Pinned(docking) (or Reduced Motion): no 52pt flash.
+                self.col_fade.put(0.0)
+              } else {
+                // Mid-flight Rail->Hover or Hover->Rail interrupted by Pin: continue smoothly from exact `cur` -> 0.
+                self.col_fade.go(root, 0.0, pin_spec, marks_turn=false)
+              }
+            }
+          } else {
+            let cur = self.col_fade.value_at(at_ms)
+            if !instant && cur > 0.001 {
+              if prev != RailMode::Pinned || self.col_fade.target() > 0.001 {
+                self.col_fade.go(root, 0.0, fade_spec, marks_turn=false)
+              }
+            } else {
+              self.col_fade.put(0.0)
+            }
+          }
+        RailMode::Rail => {
+          let cur = self.col_fade.value_at(at_ms)
+          if instant || (settled && !docking) || cur <= 0.001 {
+            self.col_fade.put(0.0)
+          } else if self.col_fade.target() > 0.001 || !self.col_fade.goes_at(at_ms) {
+            self.col_fade.go(root, 0.0, rail_spec, marks_turn=false)
+          }
+        }
+        RailMode::Hidden => self.col_fade.put(0.0)
+      }
+    },
+    at_start=false,
+  )
+}
+
+pub fn RailGroundFade::has_rail_col(self : RailGroundFade, at : RailPlace, n : view::View) -> Bool {
+  let _ = self
+  let m = (at.mode)()
+  m != RailMode::Hidden && m != RailMode::HiddenHover && at.v.shown(n) >= 0.999
+}
+
+pub fn RailGroundFade::page_shape(self : RailGroundFade, at : RailPlace, n : view::View) -> view::GroundShape {
+  if !self.has_rail_col(at, n) {
+    return at.shape(n)
+  }
+  let _ = n.laid_size_told()
+  let w = n.laid_size().0
+  let cw = dmath::min(w, at.shown_w(n))
+  let pw = dmath::max(0.0, cw - RAIL_W)
+  let mir = (at.right)()
+  let r = SP_12 * at.f.shown(n)
+  let corners = Some(if mir { (r, 0.0, 0.0, r) } else { (0.0, r, r, 0.0) })
+  view::GroundShape::{
+    dx: if mir { w - cw } else { RAIL_W },
+    dy: 0.0,
+    dw: pw - w,
+    dh: 0.0,
+    corners,
+  }
+}
+
+pub fn RailGroundFade::col_shape(self : RailGroundFade, at : RailPlace, n : view::View) -> view::GroundShape {
+  let _ = self
+  let _ = n.laid_size_told()
+  let w = n.laid_size().0
+  let rw = dmath::min(w, RAIL_W)
+  let mir = (at.right)()
+  view::GroundShape::{
+    dx: if mir { w - rw } else { 0.0 },
+    dy: 0.0,
+    dw: rw - w,
+    dh: 0.0,
+    corners: None,
+  }
+}
+
+pub fn RailGroundFade::page_alpha(self : RailGroundFade, at : RailPlace, n : view::View) -> Double {
+  if self.has_rail_col(at, n) {
+    let _ = n.laid_size_told()
+    let cw = dmath::min(n.laid_size().0, at.shown_w(n))
+    if cw <= RAIL_W + 0.01 {
+      return 0.0
+    }
+  }
+  self.page_fade.shown(n)
+}
+
+pub fn RailGroundFade::col_alpha(self : RailGroundFade, at : RailPlace, n : view::View) -> Double {
+  if !self.has_rail_col(at, n) {
+    return 0.0
+  }
+  self.col_fade.shown(n)
+}
+
 ///| Horizontal compositor offset of the fixed-width inner content inside `side`: slides off screen on `Hidden`, and on
 ///| the right edge carries the entire icon column with the card's moving left edge (`~192pt` glide with zero per-row
 ///| horizontal bindings). Uses `rail_narrow` + `inner_w` directly so `.offset(...)` updates synchronously in the same

@@ -828,36 +828,80 @@ pub fn space_theme_full_frame(frame : (Double, Double, Double, Double), lw : Dou
   }
 }
 
-///| Mounts the theme's gradient and grain under everything else on the frame root (call it right after the root's
-///| ground, before any other child): solid layers faded across the window paint the extra stops, and the grain is a
-///| grid of noise tiles clipped to the frame. Both are placed once per window size; colors and strengths only repaint.
-pub fn build_space_theme_ground(
-  root : view::View,
+///| Forced-opaque fallback backdrop bases matching `zan_frame_theme_policy.h` (`ResolveForcedOpaqueBackdropBaseArgb`),
+///| dark Paper scrim (`kDarkPaperTranslucentScrimArgb`), and Windows light Paper tint (`kWinLightPaperTranslucentAlpha`).
+pub let SHELL_TRANSLUCENT_FALLBACK_LIGHT : Int64 = 0xEBEAE6FFL
+pub let SHELL_TRANSLUCENT_FALLBACK_DARK : Int64 = 0x202020FFL
+pub let SHELL_DARK_PAPER_SCRIM : Int64 = 0x00000066L
+pub let SHELL_WIN_LIGHT_PAPER_ALPHA : Double = 0.35
+
+fn st_premix_over(base : Int64, stops : Array[Int64], alpha : Double) -> Array[Int64] {
+  let a = dmath::clamp(alpha, 0.0, 1.0)
+  let out : Array[Int64] = []
+  for s in stops {
+    out.push(lg::over(base, lg::alpha(s, a)))
+  }
+  if out.length() == 0 {
+    out.push(base)
+  }
+  out
+}
+
+///| Computes `(stops, paper_alpha, grain)` for a forced-opaque surface converted from a translucent window
+///| (1:1 parity with `zan_frame_theme_view.cc` `translucent_surface_fallback` + `ZanFrameThemeView`):
+///| - Pure Paper (`paper_alpha >= 0.999`): Dark -> `#202020` + 40% black scrim (`#131313`), Light macOS -> `#EBEAE6`,
+///|   Light Windows -> `#EBEAE6` + 35% Paper gradient; Paper grain is always suppressed (`paper_grain = false`).
+///| - Custom solid/gradient Space (`paper_alpha <= 0.001`): premixes each stop onto the frosted backdrop base at
+///|   `win_alpha` (`shell_space_window_alpha`), matching the translucent sidebar hue/gradient without hard-jumping.
+///| - Live Space<->Paper swipe (`0.001 < paper_alpha < 0.999`): continuous blend matching `shell_frame_theme_payload_blended`.
+pub fn shell_translucent_fallback_visual(
+  stops : Array[Int64],
+  paper_alpha : Double,
+  grain : Double,
+  dark : Bool,
+  is_win : Bool,
+  win_alpha : Double,
+) -> (Array[Int64], Double, Double) {
+  let base = if dark { SHELL_TRANSLUCENT_FALLBACK_DARK } else { SHELL_TRANSLUCENT_FALLBACK_LIGHT }
+  let pa = dmath::clamp(paper_alpha, 0.0, 1.0)
+  let wa = dmath::clamp(win_alpha, 0.0, 1.0)
+  if pa >= 0.999 {
+    if dark {
+      return ([lg::over(base, SHELL_DARK_PAPER_SCRIM)], 0.0, 0.0)
+    }
+    if is_win {
+      return ([base], SHELL_WIN_LIGHT_PAPER_ALPHA, 0.0)
+    }
+    return ([base], 0.0, 0.0)
+  }
+  if pa <= 0.001 {
+    return (st_premix_over(base, stops, wa), 0.0, grain)
+  }
+  if dark {
+    let mixed = st_mix_stops(stops, [0x000000FFL], pa)
+    let blended_a = wa * (1.0 - pa) + 0.40 * pa
+    return (st_premix_over(base, mixed, blended_a), 0.0, grain)
+  }
+  let light_stops = st_premix_over(base, stops, wa * (1.0 - pa))
+  if is_win {
+    (light_stops, SHELL_WIN_LIGHT_PAPER_ALPHA * pa, grain)
+  } else {
+    (light_stops, 0.0, grain)
+  }
+}
+
+fn st_mount_theme_layers(
+  layer : view::View,
   model : ShellModel,
-  stops_by? : () -> Array[Int64],
-  sidebar_paper~ : () -> Bool = fn() { false },
-  paper_alpha~ : Option[() -> Double] = None,
-  grain_by~ : Option[() -> Double] = None,
-  window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
-  translucent~ : () -> Bool = fn() { false },
+  stops : () -> Array[Int64],
+  paper_a : () -> Double,
+  grain_by : Option[() -> Double],
+  size : () -> (Double, Double),
+  full_frame : () -> (Double, Double, Double, Double),
+  paper_grain : () -> Bool,
+  smooth_stops~ : Bool = false,
 ) -> Unit {
-  let stops = match stops_by {
-    Some(f) => f
-    None => fn() -> Array[Int64] { shell_space_frame_stops(model) }
-  }
-  let paper_a = match paper_alpha {
-    Some(f) => f
-    None => fn() -> Double { if sidebar_paper() { 1.0 } else { 0.0 } }
-  }
   let paper_on = fn() -> Bool { paper_a() > 0.001 }
-  let size = fn() -> (Double, Double) {
-    let _ = root.laid_size_told()
-    root.laid_size()
-  }
-  let full_frame = fn() -> (Double, Double, Double, Double) {
-    let (lw, lh) = size()
-    space_theme_full_frame(match window_frame { Some(f) => f(), None => (0.0, 0.0, 0.0, 0.0) }, lw, lh, paper_on())
-  }
   let full_origin = fn() -> (Double, Double) {
     let (ox, oy, _, _) = full_frame()
     (ox, oy)
@@ -866,20 +910,50 @@ pub fn build_space_theme_ground(
     let (_, _, fw, fh) = full_frame()
     (fw, fh)
   }
-  root.show(fn() { !translucent() }, at_once=true, fn(host : view::View) -> Unit {
-    let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
-    let _ = host.box(fn(layer : view::View) -> Unit {
-    let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true))
-    let _ = layer.box(fn(canvas : view::View) -> Unit {
-      let _ = canvas
-      .over(view::Live::Is(true))
-      .points(view::Live::Is(false))
-      .width(view::Live::By(fn() { Some(full_size().0) }))
-      .height(view::Live::By(fn() { Some(full_size().1) }))
-      .offset(view::Live::By(fn() {
-        let (ox, oy) = full_origin()
-        (-ox, -oy)
-      }))
+  let _ = layer.box(fn(canvas : view::View) -> Unit {
+    let _ = canvas
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .width(view::Live::By(fn() { Some(full_size().0) }))
+    .height(view::Live::By(fn() { Some(full_size().1) }))
+    .offset(view::Live::By(fn() {
+      let (ox, oy) = full_origin()
+      (-ox, -oy)
+    }))
+    if smooth_stops {
+      // Translucent rail fallback path: match host `EvaluateFrameThemeGradientArgb` (`SmoothFadeCurve` / Invar
+      // `mb_fade_edge` `1 - (1-t)^3 * (4 - 3*(1-t))`, midpoint 0.6875) on both horizontal and vertical axes.
+      canvas.show(fn() { stops().length() >= 2 }, fn(g : view::View) -> Unit {
+        let _ = g
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .fades(view::Live::By(fn() { (full_size().0, 0.0, 0.0, 0.0) }), smooth=true)
+        let _ = g.box(fn(fill : view::View) -> Unit {
+          let _ = fill
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            let s = stops()
+            if s.length() >= 2 { s[s.length() - 1] } else { 0L }
+          }))
+        })
+      })
+      canvas.show(fn() { stops().length() >= 3 }, fn(g : view::View) -> Unit {
+        let _ = g
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .fades(view::Live::By(fn() { (0.0, full_size().1, 0.0, 0.0) }), smooth=true)
+        let _ = g.box(fn(fill : view::View) -> Unit {
+          let _ = fill
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            let s = stops()
+            if s.length() >= 3 { s[1] } else { 0L }
+          }))
+        })
+      })
+    } else {
       // Two or more stops: the last one comes in from the right (via LinearGradient, never View::fades,
       // so an ancestor fade mask composes cleanly over all stops).
       canvas.show(fn() { stops().length() >= 2 }, fn(g : view::View) -> Unit {
@@ -905,36 +979,131 @@ pub fn build_space_theme_ground(
           Some(paint::linear_gradient(angle=180.0, from=c & 0xFFFFFF00L, to=c))
         }))
       })
-      canvas.show(paper_on, at_once=true, fn(paper : view::View) -> Unit {
-        let key = fn(dark : Bool) { if dark { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }
-        let register = fn() {
-          let dark = model.dark()
-          let k = key(dark)
-          if !ui::has_image(k) { ui::add_image(k, sidebar_paper_png(dark)) }
-        }
-        register()
-        paper.reacts(model.dark, fn(_dark : Bool) { register() })
-        let hook = ui::on_before_frame(register)
-        let _ = paper.owns(fn() { ui::remove_before_frame(hook) })
-        let _ = paper
+    }
+    canvas.show(paper_on, at_once=true, fn(paper : view::View) -> Unit {
+      let key = fn(dark : Bool) { if dark { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }
+      let register = fn() {
+        let dark = model.dark()
+        let k = key(dark)
+        if !ui::has_image(k) { ui::add_image(k, sidebar_paper_png(dark)) }
+      }
+      register()
+      paper.reacts(model.dark, fn(_dark : Bool) { register() })
+      let hook = ui::on_before_frame(register)
+      let _ = paper.owns(fn() { ui::remove_before_frame(hook) })
+      let _ = paper
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(paper_a))
+      .image(view::Live::By(fn() { Some((key(model.dark()), "", 0)) }))
+    })
+  })
+  layer.show(fn() { paper_on() && paper_grain() }, at_once=true, fn(grain : view::View) {
+    st_grain_tiles(grain, size, paper_a, paper=true, origin=full_origin)
+  })
+  // The custom Space's own grain strength follows its settings.
+  let grain_a = match grain_by {
+    Some(f) => f
+    None => shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=fn() { shell_space_theme_editing(model) })
+  }
+  layer.show(fn() { paper_a() < 0.999 && grain_a() > 0.001 }, fn(gr : view::View) {
+    st_grain_tiles(gr, size, grain_a, origin=full_origin)
+  })
+}
+
+///| Mounts the theme's gradient and grain under everything else on the frame root (call it right after the root's
+///| ground, before any other child): solid layers faded across the window paint the extra stops, and the grain is a
+///| grid of noise tiles clipped to the frame. Both are placed once per window size; colors and strengths only repaint.
+pub fn build_space_theme_ground(
+  root : view::View,
+  model : ShellModel,
+  stops_by? : () -> Array[Int64],
+  sidebar_paper~ : () -> Bool = fn() { false },
+  paper_alpha~ : Option[() -> Double] = None,
+  grain_by~ : Option[() -> Double] = None,
+  window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
+  translucent~ : () -> Bool = fn() { false },
+  shape_by~ : Option[(view::View) -> view::GroundShape] = None,
+  drives_by~ : Option[(view::View) -> Unit] = None,
+  paper_grain~ : () -> Bool = fn() { true },
+) -> Unit {
+  let stops = match stops_by {
+    Some(f) => f
+    None => fn() -> Array[Int64] { shell_space_frame_stops(model) }
+  }
+  let paper_a = match paper_alpha {
+    Some(f) => f
+    None => fn() -> Double { if sidebar_paper() { 1.0 } else { 0.0 } }
+  }
+  let paper_on = fn() -> Bool { paper_a() > 0.001 }
+  let size = fn() -> (Double, Double) {
+    let _ = root.laid_size_told()
+    root.laid_size()
+  }
+  let full_frame = fn() -> (Double, Double, Double, Double) {
+    let (lw, lh) = size()
+    space_theme_full_frame(match window_frame { Some(f) => f(), None => (0.0, 0.0, 0.0, 0.0) }, lw, lh, paper_on())
+  }
+  root.show(fn() { !translucent() }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = host.box(fn(layer : view::View) -> Unit {
+      let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true))
+      if shape_by is Some(shape) {
+        let _ = layer.ground_drawn(view::Live::By(fn() { shape(layer) }))
+      }
+      if drives_by is Some(drive) {
+        drive(layer)
+      }
+      st_mount_theme_layers(layer, model, stops, paper_a, grain_by, size, full_frame, paper_grain)
+    })
+  })
+}
+
+///| Two-zone color-matched translucent fallback ground for in-place rail on translucent OS windows (PDR-011 P1-E):
+///| paints the page strip (`[52, shown_w]`, opaque whenever floating or docking, fading out once Pinned settles) and
+///| the 52pt rail column (`[0, 52]`, smoothly fading with card expansion so opening from translucent rail never snaps
+///| opaque on frame 0 and unpinning to rail never flashes the rail column). Mounted only when `active()` is true.
+pub fn build_rail_translucent_ground(
+  root : view::View,
+  model : ShellModel,
+  active : () -> Bool,
+  visual_by : () -> (Array[Int64], Double, Double),
+  window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
+  page_shape : (view::View) -> view::GroundShape,
+  page_alpha : (view::View) -> Double,
+  col_shape : (view::View) -> view::GroundShape,
+  col_alpha : (view::View) -> Double,
+  drives_by : (view::View) -> Unit,
+) -> Unit {
+  let stops = fn() -> Array[Int64] { visual_by().0 }
+  let paper_a = fn() -> Double { visual_by().1 }
+  let grain_a = fn() -> Double { shell_grain_alpha(visual_by().2) }
+  let paper_on = fn() -> Bool { paper_a() > 0.001 }
+  let size = fn() -> (Double, Double) {
+    let _ = root.laid_size_told()
+    root.laid_size()
+  }
+  let full_frame = fn() -> (Double, Double, Double, Double) {
+    let (lw, lh) = size()
+    space_theme_full_frame(match window_frame { Some(f) => f(), None => (0.0, 0.0, 0.0, 0.0) }, lw, lh, paper_on())
+  }
+  let no_paper_grain = fn() -> Bool { false }
+  root.show(active, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
+    for zone_spec in [(page_shape, page_alpha), (col_shape, col_alpha)] {
+      let (z_shape, z_alpha) = zone_spec
+      let _ = host.box(fn(zone : view::View) -> Unit {
+        let _ = zone
         .over(view::Live::Is(true))
         .points(view::Live::Is(false))
-        .alpha(view::Live::By(paper_a))
-        .image(view::Live::By(fn() { Some((key(model.dark()), "", 0)) }))
+        .clips(view::Live::Is(true))
+        .ground(view::Live::By(fn() { stops()[0] }))
+        .ground_drawn(view::Live::By(fn() { z_shape(zone) }))
+        .group_alpha(view::Live::By(fn() { z_alpha(zone) }))
+        drives_by(zone)
+        st_mount_theme_layers(zone, model, stops, paper_a, Some(grain_a), size, full_frame, no_paper_grain, smooth_stops=true)
       })
-    })
-    layer.show(paper_on, at_once=true, fn(grain : view::View) {
-      st_grain_tiles(grain, size, paper_a, paper=true, origin=full_origin)
-    })
-    // The custom Space's own grain strength follows its settings.
-    let grain_a = match grain_by {
-      Some(f) => f
-      None => shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=fn() { shell_space_theme_editing(model) })
     }
-    layer.show(fn() { paper_a() < 0.999 && grain_a() > 0.001 }, fn(gr : view::View) {
-      st_grain_tiles(gr, size, grain_a, origin=full_origin)
-    })
-    })
   })
 }
 
