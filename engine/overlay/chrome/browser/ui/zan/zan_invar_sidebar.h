@@ -465,6 +465,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
                          std::string profile_id,
                          base::DictValue state);
   void RefreshUpdateStatusAsync();
+  void StartAutoArchiveTimers();
+  void StopAutoArchiveTimers();
+  void OnAutoArchivePrefChanged();
+  void RunAutoArchivePass();
   void OnDefaultBrowserStatusLoaded(uint64_t seq,
                                     DefaultBrowserProbeResult probe);
   void HandleSetDefaultBrowser(int32_t reply_surface_id,
@@ -1088,6 +1092,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::OneShotTimer snapshot_coalesce_timer_;
   base::OneShotTimer startup_update_refresh_timer_;
   base::RepeatingTimer update_status_poll_timer_;
+  base::OneShotTimer auto_archive_startup_timer_;
+  base::RepeatingTimer auto_archive_sweep_timer_;
   ZanSnapshotGate snapshot_gate_;
   zan::SnapshotBatch snapshot_batch_;
   mutable zan::SnapshotCounters snapshot_counters_;

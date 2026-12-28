@@ -128,6 +128,7 @@
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/ui/zan/zan_auto_archive_policy.h"
 #include "chrome/browser/ui/zan/zan_window_close_policy.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_paths.h"
@@ -1115,6 +1116,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
   snapshot_coalesce_timer_.Stop();
+  StopAutoArchiveTimers();
   collapse_subscription_ = {};
   window_group_subscription_ = {};
   shared_store_subscription_ = {};
@@ -3286,6 +3288,12 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
         kTopToolbarVisiblePref,
         base::BindRepeating(&ZanInvarSidebar::OnTopToolbarPreferenceChanged,
                             weak_factory_.GetWeakPtr()));
+    if (host_prefs->FindPreference(kAutoArchiveTabsAfterPref)) {
+      toolbar_pref_.Add(
+          kAutoArchiveTabsAfterPref,
+          base::BindRepeating(&ZanInvarSidebar::OnAutoArchivePrefChanged,
+                              weak_factory_.GetWeakPtr()));
+    }
     ApplyTopToolbarPreference();
   }
   if (PrefService* local_state =
@@ -3319,6 +3327,12 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
         kTopToolbarVisiblePref,
         base::BindRepeating(&ZanInvarSidebar::PushSnapshot,
                             weak_factory_.GetWeakPtr()));
+    if (member_prefs->FindPreference(kAutoArchiveTabsAfterPref)) {
+      member_toolbar_pref_.Add(
+          kAutoArchiveTabsAfterPref,
+          base::BindRepeating(&ZanInvarSidebar::OnAutoArchivePrefChanged,
+                              weak_factory_.GetWeakPtr()));
+    }
   }
 }
 
@@ -3375,6 +3389,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   SyncBoostManager();
   SyncSyncCoordinatorSubscription();
   BindTopToolbarPreference(active_profile);
+  StartAutoArchiveTimers();
   PushSnapshot();
 }
 
@@ -3601,6 +3616,7 @@ bool ZanInvarSidebar::Init() {
       FROM_HERE, base::Minutes(5),
       base::BindRepeating(&ZanInvarSidebar::OnUpdateStatusPollTick,
                           weak_factory_.GetWeakPtr()));
+  StartAutoArchiveTimers();
   PushSnapshot();
   return true;
 }
@@ -5647,6 +5663,18 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
       local_state->SetString(kWindowCloseTabPolicyPref, *str_value);
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
+    if (key && *key == kAutoArchiveTabsAfterPref) {
+      const auto* str_value = params.FindString("value");
+      auto* prefs = TopToolbarPrefsFor(active_browser->GetProfile());
+      if (!prefs || !prefs->FindPreference(kAutoArchiveTabsAfterPref) ||
+          !str_value || !IsValidAutoArchiveTabsAfterString(*str_value)) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
+        return;
+      }
+      prefs->SetString(kAutoArchiveTabsAfterPref, *str_value);
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }
@@ -8729,6 +8757,170 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   Reply(reply_surface_id, req_id, false, base::Value("unknown_method"));
 }
 
+void ZanInvarSidebar::StartAutoArchiveTimers() {
+  StopAutoArchiveTimers();
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  Profile* prof = active_browser ? active_browser->GetProfile() : nullptr;
+  if (!prof || !prof->IsRegularProfile() || prof->IsOffTheRecord()) {
+    return;
+  }
+  PrefService* prefs = TopToolbarPrefsFor(prof);
+  if (!prefs || !prefs->FindPreference(kAutoArchiveTabsAfterPref)) {
+    return;
+  }
+  if (ParseAutoArchiveTabsAfter(prefs->GetString(kAutoArchiveTabsAfterPref)) ==
+      AutoArchiveTabsAfter::kOff) {
+    return;
+  }
+  auto_archive_startup_timer_.Start(
+      FROM_HERE, base::Seconds(kAutoArchiveStartupDelaySeconds),
+      base::BindOnce(&ZanInvarSidebar::RunAutoArchivePass,
+                     weak_factory_.GetWeakPtr()));
+  auto_archive_sweep_timer_.Start(
+      FROM_HERE, base::Seconds(kAutoArchiveSweepIntervalSeconds),
+      base::BindRepeating(&ZanInvarSidebar::RunAutoArchivePass,
+                          weak_factory_.GetWeakPtr()));
+}
+
+void ZanInvarSidebar::StopAutoArchiveTimers() {
+  auto_archive_startup_timer_.Stop();
+  auto_archive_sweep_timer_.Stop();
+}
+
+void ZanInvarSidebar::OnAutoArchivePrefChanged() {
+  StartAutoArchiveTimers();
+  ScheduleCoalescedSnapshot();
+}
+
+void ZanInvarSidebar::RunAutoArchivePass() {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  if (!active_browser) {
+    return;
+  }
+  Profile* prof = active_browser->GetProfile();
+  if (!prof || !prof->IsRegularProfile() || prof->IsOffTheRecord()) {
+    return;
+  }
+  PrefService* prefs = TopToolbarPrefsFor(prof);
+  if (!prefs || !prefs->FindPreference(kAutoArchiveTabsAfterPref)) {
+    return;
+  }
+  const AutoArchiveTabsAfter policy =
+      ParseAutoArchiveTabsAfter(prefs->GetString(kAutoArchiveTabsAfterPref));
+  if (policy == AutoArchiveTabsAfter::kOff) {
+    return;
+  }
+  TabStripModel* model = active_browser->GetTabStripModel();
+  if (!model || model->count() <= 1) {
+    return;
+  }
+  const int active_index = model->active_index();
+  if (active_index < 0 || active_index >= model->count()) {
+    return;
+  }
+  const std::string pid = ProfileIdFor(prof);
+  if (std::string err; !ProfileStoreWritable(prof, pid, &err)) {
+    return;
+  }
+  const std::optional<split_tabs::SplitTabId> active_split =
+      model->GetSplitForTab(active_index);
+  const auto p_it = tab_placements_by_profile_.find(pid);
+  std::vector<AutoArchiveTabCandidate> candidates;
+  candidates.reserve(static_cast<size_t>(model->count()));
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc) {
+      continue;
+    }
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    AutoArchiveTabCandidate c;
+    c.tab_id = tid;
+    c.is_placeholder = IsEmptyPlaceholderTab(wc);
+    c.is_archive_pending = pending_archives_.contains(tid);
+    c.is_pinned = model->IsTabPinned(i);
+    c.is_active = (i == active_index);
+    c.is_visible_in_split =
+        active_split.has_value() && model->GetSplitForTab(i) == active_split;
+    c.is_audible = wc->IsCurrentlyAudible();
+    if (auto* drm = ZanDrmTabHelper::FromWebContents(wc);
+        drm && drm->snapshot().in_container && drm->snapshot().is_audible) {
+      c.is_audible = true;
+    }
+    if (!IsTabDiscarded(wc)) {
+      c.needs_before_unload = wc->NeedToFireBeforeUnload();
+      if (auto* session = content::MediaSession::GetIfExists(wc)) {
+        if (auto info = session->GetMediaSessionInfoSync()) {
+          c.is_playing_media =
+              info->state !=
+                  media_session::mojom::MediaSessionInfo::SessionState::
+                      kInactive &&
+              info->playback_state ==
+                  media_session::mojom::MediaPlaybackState::kPlaying;
+        }
+      }
+    }
+    if (p_it != tab_placements_by_profile_.end()) {
+      if (auto pit = p_it->second.find(tid); pit != p_it->second.end()) {
+        c.is_in_folder = !pit->second.folder_id.empty();
+        c.is_favorite = !pit->second.essential_id.empty();
+      }
+    }
+    const base::Time last_active = wc->GetLastActiveTime();
+    c.last_active_secs =
+        last_active.is_null()
+            ? 0
+            : (last_active - base::Time::UnixEpoch()).InSeconds();
+    candidates.push_back(c);
+  }
+  const int64_t now_secs =
+      (base::Time::Now() - base::Time::UnixEpoch()).InSeconds();
+  const std::vector<int> targets =
+      SelectTabsForAutoArchive(policy, candidates, now_secs);
+  if (targets.empty()) {
+    return;
+  }
+  base::WeakPtr<ZanInvarSidebar> weak_self = weak_factory_.GetWeakPtr();
+  for (int tid : targets) {
+    if (!weak_self || !observed_model_ || observed_model_ != model) {
+      break;
+    }
+    auto idx = FindTabIndexById(model, tid);
+    if (!idx || *idx < 0 || *idx >= model->count() ||
+        *idx == model->active_index() || model->IsTabPinned(*idx) ||
+        pending_archives_.contains(tid)) {
+      continue;
+    }
+    content::WebContents* wc = model->GetWebContentsAt(*idx);
+    if (!wc || IsEmptyPlaceholderTab(wc) ||
+        (!IsTabDiscarded(wc) && wc->NeedToFireBeforeUnload())) {
+      continue;
+    }
+    std::string space_id = active_space_id_;
+    if (auto pit_prof = tab_placements_by_profile_.find(pid);
+        pit_prof != tab_placements_by_profile_.end()) {
+      if (auto pit = pit_prof->second.find(tid);
+          pit != pit_prof->second.end() && !pit->second.space_id.empty()) {
+        space_id = pit->second.space_id;
+      }
+    }
+    PendingArchive pending;
+    pending.tab_id = tid;
+    pending.profile_id = pid;
+    pending.profile_path = prof->GetPath();
+    pending.url = wc->GetVisibleURL().spec();
+    pending.title = base::UTF16ToUTF8(wc->GetTitle());
+    pending.space_id = std::move(space_id);
+    pending.reply_surface_id = 0;
+    pending.mount_gen = mount_gen_;
+    pending.req_id = 0;
+    pending.source_model = model;
+    pending.observer = std::make_unique<PendingArchiveObserver>(wc, this, tid);
+    pending_archives_[tid] = std::move(pending);
+    EnsurePendingModelObserved(model);
+    model->CloseWebContentsAt(*idx, TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+  }
+}
+
 void ZanInvarSidebar::RefreshUpdateStatusAsync() {
   if (update_check_in_flight_) {
     return;
@@ -11602,6 +11794,12 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     }
     snap.Set("shortcuts", std::move(shortcuts_list));
   }
+  if (prefs && prefs->FindPreference(kAutoArchiveTabsAfterPref)) {
+    snap.Set("autoArchiveTabsAfter",
+             std::string(AutoArchiveTabsAfterToString(
+                 ParseAutoArchiveTabsAfter(
+                     prefs->GetString(kAutoArchiveTabsAfterPref)))));
+  }
   snap.Set("autoPipEnabled",
            GetAutoPipDefaultEnabled(active ? active->GetProfile() : nullptr));
   if (const std::string_view db_wire =
@@ -12187,6 +12385,7 @@ void ZanInvarSidebar::DetachSurface() {
   snapshot_coalesce_timer_.Stop();
   startup_update_refresh_timer_.Stop();
   update_status_poll_timer_.Stop();
+  StopAutoArchiveTimers();
   snapshot_gate_.Reset();
   ZanInvarLoader* loader = SurfaceLoader();
   if (attached_to_host_view_ && host_view_) {

@@ -352,6 +352,9 @@ pub struct SidebarSnapshot {
   ///| Settings' Closing the Last Window policy (`windowCloseTabPolicy`, `zan.window_close_tab_policy`):
   ///| None from an older host that does not send the field (hides the group).
   pub window_close_tab_policy : Option[String]
+  ///| Settings' Auto-Archive Tabs policy (`autoArchiveTabsAfter`, `zan.auto_archive_tabs_after`):
+  ///| None from an older host or off-the-record profile (hides the group).
+  pub auto_archive_tabs_after : Option[String]
   ///| OS default browser state (`defaultBrowserState`: `"default"`, `"not_default"`, `"unavailable"`),
   ///| None when unchecked or from an older host that does not report it.
   pub default_browser_state : Option[String]
@@ -441,6 +444,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     little_zan_external_links: false,
     crash_reporting_enabled: None,
     window_close_tab_policy: None,
+    auto_archive_tabs_after: None,
     default_browser_state: None,
     auto_pip_enabled: true,
     split_active: false,
@@ -647,6 +651,22 @@ fn sj_read_window_close_policy_opt(j : SnapJson) -> Option[String] {
   if j.failed { return None }
   match j.r.read_string() {
     Ok(s) => if s == "keep_all" || s == "keep_pinned" || s == "clear_all" { Some(s) } else { None }
+    Err(e) => {
+      match e.kind {
+        json::DecodeErrorKind::Type => sj_skip(j)
+        _ => j.failed = true
+      }
+      None
+    }
+  }
+}
+
+///| A valid `zan.auto_archive_tabs_after` JSON string (`"off"`, `"12h"`, `"24h"`, `"7d"`, `"30d"`),
+///| or None for anything else (older host, mistyped, or unknown value).
+fn sj_read_auto_archive_tabs_after_opt(j : SnapJson) -> Option[String] {
+  if j.failed { return None }
+  match j.r.read_string() {
+    Ok(s) => if s == "off" || s == "12h" || s == "24h" || s == "7d" || s == "30d" { Some(s) } else { None }
     Err(e) => {
       match e.kind {
         json::DecodeErrorKind::Type => sj_skip(j)
@@ -1518,6 +1538,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut little_zan_external_links = false
   let mut crash_reporting_enabled : Option[Bool] = None
   let mut window_close_tab_policy : Option[String] = None
+  let mut auto_archive_tabs_after : Option[String] = None
   let mut default_browser_state : Option[String] = None
   let mut auto_pip_enabled = true
   let mut split_active = false
@@ -1606,6 +1627,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "littleZanExternalLinks") { little_zan_external_links = sj_read_bool(j, false) }
     else if sj_key_eq(j, "crashReportingEnabled") { crash_reporting_enabled = sj_read_bool_opt(j) }
     else if sj_key_eq(j, "windowCloseTabPolicy") { window_close_tab_policy = sj_read_window_close_policy_opt(j) }
+    else if sj_key_eq(j, "autoArchiveTabsAfter") { auto_archive_tabs_after = sj_read_auto_archive_tabs_after_opt(j) }
     else if sj_key_eq(j, "defaultBrowserState") { default_browser_state = sj_read_default_browser_state_opt(j) }
     else if sj_key_eq(j, "autoPipEnabled") { auto_pip_enabled = sj_read_bool(j, true) }
     else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
@@ -1727,7 +1749,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     },
     boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
+    top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_archive_tabs_after, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, trailing_seam_inset, overlay, mru_switcher, omnibox_seq, omnibox_query, omnibox_matches,
@@ -2353,6 +2375,9 @@ pub struct SidebarStore {
   pub little_zan_external_links : signals::Signal[Bool]
   pub crash_reporting_enabled : signals::Signal[Option[Bool]]
   pub window_close_tab_policy : signals::Signal[Option[String]]
+  pub auto_archive_tabs_after : signals::Signal[Option[String]]
+  pub auto_archive_menu_open : signals::Signal[Bool]
+  pub auto_archive_menu_anchor : signals::Signal[(Double, Double, Double, Double)]
   pub default_browser_state : signals::Signal[Option[String]]
   pub default_browser_local_default : signals::Signal[Bool]
   pub default_browser_busy : signals::Signal[Bool]
@@ -2794,6 +2819,9 @@ pub fn SidebarStore::new(
     little_zan_external_links: signals::signal(false),
     crash_reporting_enabled: signals::signal(None),
     window_close_tab_policy: signals::signal(None),
+    auto_archive_tabs_after: signals::signal(None),
+    auto_archive_menu_open: signals::signal(false),
+    auto_archive_menu_anchor: signals::signal((0.0, 0.0, 0.0, 0.0)),
     default_browser_state: signals::signal(None),
     default_browser_local_default: signals::signal(false),
     default_browser_busy: signals::signal(false),
@@ -4863,6 +4891,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.little_zan_external_links.set(snap.little_zan_external_links)
   self.crash_reporting_enabled.set(snap.crash_reporting_enabled)
   self.window_close_tab_policy.set(snap.window_close_tab_policy)
+  self.auto_archive_tabs_after.set(snap.auto_archive_tabs_after)
+  if (snap.auto_archive_tabs_after is None || snap.is_off_the_record) && self.auto_archive_menu_open.untracked() {
+    self.auto_archive_menu_open.set(false)
+  }
   self.default_browser_state.set(snap.default_browser_state)
   if snap.default_browser_state is Some(dbs) {
     self.default_browser_local_default.set(false)

@@ -1357,6 +1357,24 @@ let ov_kw_little_zan : String = "general little zan; open external links in litt
 let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player"
 let ov_kw_crash : String = "general crash reports; send crash reports; crashes crashed crash reporting quits unexpectedly bug diagnostics privacy"
 let ov_kw_window_close : String = "general window close; closing the last window; keep tabs & pinned tabs; keep pinned tabs only; clear tabs & pinned tabs; reopen close last window"
+let ov_kw_auto_archive : String = "general auto-archive auto archive inactive tabs; off; after 12 hours; after 24 hours; after 7 days; after 30 days"
+
+let ov_auto_archive_options : Array[(String, String)] = [
+  ("off", "Off"),
+  ("12h", "After 12 hours"),
+  ("24h", "After 24 hours"),
+  ("7d", "After 7 days"),
+  ("30d", "After 30 days"),
+]
+
+fn ov_auto_archive_label(key : String) -> String {
+  for opt in ov_auto_archive_options {
+    if opt.0 == key {
+      return opt.1
+    }
+  }
+  "Off"
+}
 let ov_kw_profiles : String = "profiles profile switch rename delete add account"
 let ov_kw_spaces : String = "spaces space workspace switch create add delete"
 let ov_kw_folders : String = "general folders folder create add delete move tab"
@@ -1386,6 +1404,9 @@ fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   if store.window_close_tab_policy.get() is Some(_) && m(ov_kw_window_close) {
     return true
   }
+  if !store.is_off_the_record.get() && store.auto_archive_tabs_after.get() is Some(_) && m(ov_kw_auto_archive) {
+    return true
+  }
   if store.crash_reporting_enabled.get() is Some(_) && m(ov_kw_crash) {
     return true
   }
@@ -1401,6 +1422,7 @@ fn ov_clear_settings_submodes(store : SidebarStore) -> Unit {
   store.confirm_delete_profile_id.set("")
   store.confirm_delete_space_id.set("")
   store.confirm_delete_folder_id.set("")
+  store.auto_archive_menu_open.set(false)
   store.status_notice.set("")
   zan_space_edit_drop(store, "settings")
 }
@@ -2546,6 +2568,72 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
     },
   )
 
+  // 6a-2. Auto-Archive Tabs (`zan.auto_archive_tabs_after`). Older hosts that do not send
+  //       `autoArchiveTabsAfter` (and off-the-record windows) keep the whole group hidden.
+  shell_ui::shell_settings_group(
+    parent,
+    "Auto-Archive Tabs",
+    "Automatically archives inactive unpinned tabs. Pinned tabs, favorites, folders, active tabs, split panes, and playing media are never archived.",
+    fn() { !store.is_off_the_record.get() && store.auto_archive_tabs_after.get() is Some(_) && matches(ov_kw_auto_archive) },
+    fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(
+        g,
+        shell_ui::ICON_ARCHIVE,
+        "Archive Inactive Tabs",
+        fn(tr : view::View) -> Unit {
+          let cur_label = fn() -> String {
+            ov_auto_archive_label(store.auto_archive_tabs_after.get().unwrap_or("off"))
+          }
+          let btn_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+          let trigger = lg::liquid_button_node(
+            tr,
+            fn() { "Archive Inactive Tabs: " + cur_label() },
+            fn() -> Unit {
+              if store.auto_archive_menu_open.untracked() {
+                store.auto_archive_menu_open.set(false)
+                return
+              }
+              match btn_ref.v {
+                Some(v) => store.auto_archive_menu_anchor.set(v.placed_window_now())
+                None => ()
+              }
+              store.auto_archive_menu_open.set(true)
+            },
+            flat=true,
+            secondary=true,
+            height=shell_ui::SK_CTRL_H,
+            pad_x=shell_ui::SP_10,
+            radius=shell_ui::SP_8 - 1.0,
+            content=fn(c : view::View) -> Unit {
+              let _ = c
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(6.0))
+              let _ = <ui::Text
+                in={c}
+                size={shell_ui::TX_BODY}
+                weight={500}
+                lines={1}
+                color_by=>{lg::surface_in(c).ink}
+                text_by=>{cur_label()}
+              />
+              let _ = shell_ui::shell_icon(
+                c,
+                shell_ui::ICON_CHEVRON_DOWN,
+                size=shell_ui::IC_SM,
+                color_by=fn() { shell_ui::sk_ink_soft(lg::is_dark_in(c)) },
+              )
+            },
+          )
+          let _ = trigger.min_width(view::Live::Is(Some(80.0))).shrink(view::Live::Is(0.0))
+          btn_ref.v = Some(trigger)
+        },
+        group=0,
+        whole=true,
+      )
+    },
+  )
+
   // 6b. Crash reports (on by default, backed by `zan.crash_reporting_enabled`). A host without crash reporting sends
   //     no `crashReportingEnabled`: the whole group stays out, and out of search, rather than a switch that does nothing.
   shell_ui::shell_settings_group(
@@ -3554,6 +3642,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
           reset_field_clean(settings_filter, "")
           boosts_reset(store)
           sync_invalidate_delete_confirm(store)
+          store.auto_archive_menu_open.set(false)
           // (Import from Arc's window goes with it; an import under way goes on, found again on the way back in)
           if store.arc_import.untracked().step != 0 { arc_import_invalidate(store) }
         })
@@ -3636,6 +3725,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
             store.status_notice.set("")
           }
         }
+        if tab == shell_ui::SETTINGS_TAB_GENERAL && !shell_ui::shell_settings_matches_filter(q, ov_kw_auto_archive) {
+          if store.auto_archive_menu_open.untracked() {
+            store.auto_archive_menu_open.set(false)
+          }
+        }
         if tab == shell_ui::SETTINGS_TAB_GENERAL && !shell_ui::shell_settings_matches_filter(q, ov_kw_folders) {
           if store.confirm_delete_folder_id.untracked() != "" {
             store.confirm_delete_folder_id.set("")
@@ -3715,7 +3809,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       })
     }),
     on_escape=Some(fn() -> Bool {
-      // 0. If the Sync cloud-delete confirm dialog is open over Settings, Escape closes only the confirm dialog.
+      // 0. If the Auto-Archive dropdown or Sync cloud-delete confirm dialog is open over Settings, Escape closes it first.
+      if store.auto_archive_menu_open.untracked() {
+        store.auto_archive_menu_open.set(false)
+        return true
+      }
       if store.sync_confirm_delete_open.untracked() {
         sync_close_delete_confirm(store)
         return true
@@ -3879,6 +3977,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   build_zan_delete_dialog(root, store, model.dark)
   // 7b. Sync cloud data deletion confirmation dialog (sync_ui.pion), mounted over Settings.
   build_zan_sync_delete_dialog(root, store, model.dark)
+  // 7c. Auto-Archive Tabs floating dropdown menu, mounted over Settings so it is never clipped by cards or scroll view.
+  build_zan_auto_archive_menu(root, store, model.dark)
   // 8. Import from Arc's window, in Settings' place (over it, its keys first).
   // (asked for by itself, scope "import", it closes the overlay; opened from Settings, it goes back there)
   build_arc_import_modal(root, store, fn() { ov_is_settings(store) && store.arc_import.get().step != 0 }, model.dark, fn() {
@@ -3907,6 +4007,140 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     on_cancel: fn() -> Unit { (store.invoke)("mruSwitcherCancel", "{}") },
   })
   build_popup_menu(root, store)
+}
+
+/// Floating dropdown menu for Settings → General → Auto-Archive Tabs, mounted on `root` above
+/// Settings so it is never clipped by inset cards, scroll viewports, or shadow bounds.
+fn build_zan_auto_archive_menu(root : view::View, store : SidebarStore, dark : () -> Bool) -> Unit {
+  let is_open = fn() -> Bool {
+    store.auto_archive_menu_open.get() &&
+    ov_is_settings(store) &&
+    !store.is_off_the_record.get() &&
+    store.auto_archive_tabs_after.get() is Some(_)
+  }
+  let close = fn() -> Unit { store.auto_archive_menu_open.set(false) }
+  let menu_w = 184.0
+  let pad = 5.0
+  let row_h = 28.0
+  let row_gap = 2.0
+  let est_h = pad * 2.0 + 5.0 * row_h + 4.0 * row_gap
+  let edge_pad = 16.0
+  shell_ui::shell_menu_show(root, is_open, fn(m : view::View) -> Unit {
+    let _ = m.over(true).modal(is_open).on_key(fn(k : view::Key) -> Bool {
+      if k.mods == 0 && k.code == ui::key_escape {
+        view::transition(close)
+        return true
+      }
+      false
+    })
+  }, fn(m : view::View) -> Unit {
+    let _ = m.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim.over(true).on_press(fn() { view::transition(close) }).hides(true)
+      .says(Some(view::said(view::Role::Button, label="Dismiss Auto-Archive Menu")))
+    })
+    let _ = m.box(fn(card : view::View) -> Unit {
+      let place = fn() -> (Double, Double, Bool, Double) {
+        let (ax, ay, aw, ah) = store.auto_archive_menu_anchor.get()
+        let (ww, wh) = match root.laid_size_told() {
+          Some((w, h)) if w > 0.0 && h > 0.0 => (w, h)
+          _ => (root.window_w(), root.window_h())
+        }
+        let ch = match card.laid_size_told() {
+          Some((_, h)) if h > 0.0 => h
+          _ => est_h
+        }
+        let x = (ax + aw - menu_w).min(ww - edge_pad - menu_w).max(edge_pad)
+        let y_below = ay + ah + 4.0
+        let up = wh > 0.0 && y_below + ch + edge_pad > wh
+        let raw_y = if up { ay - 4.0 - ch } else { y_below }
+        let y = if wh > 0.0 { raw_y.min(wh - edge_pad - ch).max(edge_pad) } else { raw_y.max(edge_pad) }
+        (x, y, up, ch)
+      }
+      let _ = card
+      .over_at(fn() {
+        let (x, y, _, _) = place()
+        (Some(x), Some(y), None, None)
+      })
+      .width(fn() { Some(menu_w) })
+      .rigid()
+      .padding((pad, pad, pad, pad))
+      .cursor(Some(view::Cursor::Arrow))
+      let card_room = fn() -> Double {
+        let (x, y, _, ch) = place()
+        let (ww, wh) = (card.window_w(), card.window_h())
+        if ww <= 0.0 || wh <= 0.0 {
+          edge_pad
+        } else {
+          x.min(ww - x - menu_w).min(y.min(wh - y - ch)).max(0.0)
+        }
+      }
+      let ground = fn() { sidebar_menu_ground_for(dark()) }
+      let shadow = fn() { shell_ui::shell_popover_shadow(dark(), room=card_room()) }
+      let edge = fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }
+      let _ = lg::liquid_panel_surface_decorate(card, radius=10.0, solid=ground, shadow=shadow, solid_edge=edge)
+      let _ = card.box(fn(veil : view::View) -> Unit {
+        let _ = veil
+        .over(view::Live::Is(true))
+        .radius(view::Live::Is(10.0))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { zan_menu_glass_veil(dark()) }))
+      })
+      let inner = card.box(fn(b : view::View) -> Unit {
+        let _ = b.gap(row_gap).says(Some(view::said(view::Role::Menu, label="Auto-Archive Tabs")))
+        for opt in ov_auto_archive_options {
+          let policy_key = opt.0
+          let title = opt.1
+          let active = fn() { store.auto_archive_tabs_after.get() == Some(policy_key) }
+          let _ = headless::button(
+            b,
+            fn() { if active() { title + ": Selected" } else { title } },
+            fn(_v : view::View) -> Unit {
+              (store.invoke)("setPref", json_obj_set_pref_str("zan.auto_archive_tabs_after", policy_key))
+              view::transition(close)
+            },
+            fn(r : view::View, btn : headless::Button) -> Unit {
+              let wash_t = shell_ui::sk_face(r, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.0)
+              let _ = r
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .height(view::Live::Is(Some(row_h)))
+              .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+              .radius(view::Live::Is(6.0))
+              .gap(view::Live::Is(8.0))
+              .ground(view::Live::By(fn() { lg::alpha(lg::surface_for(dark()).row_hover, wash_t()) }))
+              let _ = r.box(fn(slot : view::View) -> Unit {
+                let _ = slot.width(view::Live::Is(Some(14.0))).height(view::Live::Is(Some(14.0))).center().rigid()
+                slot.show(active, at_once=true, fn(chk : view::View) -> Unit {
+                  let _ = shell_ui::shell_icon(
+                    chk,
+                    shell_ui::ICON_CHECK,
+                    size=shell_ui::IC_SM,
+                    color_by=fn() { lg::surface_for(dark()).accent },
+                    weight=icons::IconWeight::Semibold,
+                  )
+                })
+              })
+              let _ = r.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                let _ = <ui::Text
+                  in={lbl}
+                  size={13.0}
+                  weight={500}
+                  lines={1}
+                  color_by=>{lg::surface_for(dark()).ink}
+                  text={title}
+                />.allow_ellipsis(view::Live::Is(true))
+              })
+            },
+          )
+        }
+      })
+      shell_ui::shell_menu_reveal(card, fn() {
+        let (_, _, up, _) = place()
+        (1.0, if up { 1.0 } else { 0.0 })
+      }, body=inner)
+    })
+  })
 }
 
 /// The Settings page a host's `scope` opens on its first frame (the Zan Menu's and the macOS menu bar's direct rows):
