@@ -1162,7 +1162,8 @@ TextureKey ZanRemoteInputViewWin::KeyForEvent(const ui::KeyEvent& event) const {
     return {TextureKeyRoute::kIgnore};
   return RouteTextureKey(vk, EventMods(event), ime_.active,
                          HasCompositionText(), event.IsAltGrDown(),
-                         ::MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7fff);
+                         ::MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7fff,
+                         zan::IsShortcutRecordingActive());
 }
 
 void ZanRemoteInputViewWin::SendText(int kind, const std::u16string& text,
