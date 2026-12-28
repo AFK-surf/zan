@@ -125,8 +125,8 @@ class ZanCornerMaskView : public views::View {
     }
     preview_suppressed_ = suppressed;
     SyncLayerOpacity();
-    if (on_preview_suppressed_changed_) {
-      on_preview_suppressed_changed_.Run();
+    if (on_suppressed_changed_) {
+      on_suppressed_changed_.Run();
     }
   }
   void SetCurtainSuppressed(bool suppressed) {
@@ -135,10 +135,14 @@ class ZanCornerMaskView : public views::View {
     }
     curtain_suppressed_ = suppressed;
     SyncLayerOpacity();
+    if (on_suppressed_changed_) {
+      on_suppressed_changed_.Run();
+    }
   }
   bool preview_suppressed() const { return preview_suppressed_; }
-  void set_on_preview_suppressed_changed(base::RepeatingClosure cb) {
-    on_preview_suppressed_changed_ = std::move(cb);
+  bool curtain_suppressed() const { return curtain_suppressed_; }
+  void set_on_suppressed_changed(base::RepeatingClosure cb) {
+    on_suppressed_changed_ = std::move(cb);
   }
 
   bool content_hidden() const { return content_hidden_; }
@@ -343,7 +347,7 @@ class ZanCornerMaskView : public views::View {
   bool preview_suppressed_ = false;
   bool curtain_suppressed_ = false;
   base::RepeatingClosure on_card_changed_;
-  base::RepeatingClosure on_preview_suppressed_changed_;
+  base::RepeatingClosure on_suppressed_changed_;
   SkColor color_ = SK_ColorTRANSPARENT;
   std::optional<FrameThemeSpec> theme_;
   gfx::Point last_paint_origin_;
@@ -360,8 +364,9 @@ END_METADATA
 // to another view: the sidebar's resize strip, when the docked sidebar has
 // claimed the frame gap and MultiContentsView has no gutter of its own there.
 // A child of that strip, outside its layout. Where the card is, and whether
-// it is drawn at all, is read from the card's own top-left tile. The strip is
-// narrower than the shadow, so the shadow fades out across it.
+// it is drawn at all, is read from the card's own top-left tile; in a Split
+// View the card is the pane that lies against the strip. The strip is narrower
+// than the shadow, so the shadow fades out across it.
 class ZanCardSideShadowView : public ZanCornerMaskView,
                               public views::ViewObserver {
   METADATA_HEADER(ZanCardSideShadowView, ZanCornerMaskView)
@@ -374,11 +379,21 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
   }
   ZanCardSideShadowView(const ZanCardSideShadowView&) = delete;
   ZanCardSideShadowView& operator=(const ZanCardSideShadowView&) = delete;
-  ~ZanCardSideShadowView() override { Watch(nullptr); }
+  ~ZanCardSideShadowView() override { UnwatchAll(); }
 
   void SetShadowOpacity(float opacity) {
     opacity_ = opacity;
-    SyncPreviewSuppressed();
+    SyncSuppressed();
+  }
+
+  // Moves the shadow with the Split View pane it belongs to (`pane` is slid by
+  // its layer). Another pane's slide leaves it alone.
+  void SetPaneTransform(const views::View* pane,
+                        const gfx::Transform& transform) {
+    if (layer() && card_tile_ && card_tile_->IsShadowOf(pane)) {
+      layer()->SetTransform(transform);
+      pane_moved_ = !transform.IsIdentity();
+    }
   }
 
   // views::View:
@@ -396,8 +411,7 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     strip_observation_.Reset();
     strip_bg_observation_.Reset();
     strip_parent_observation_.Reset();
-    host_observation_.Reset();
-    Watch(nullptr);
+    UnwatchAll();
   }
 
   // views::ViewObserver:
@@ -407,7 +421,8 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
   void OnViewVisibilityChanged(views::View* observed_view,
                                views::View* /*starting_view*/,
                                bool /*visible*/) override {
-    if (observed_view == card_tile_ || observed_view == parent()) {
+    if (observed_view == parent() ||
+        std::ranges::contains(card_tiles_, observed_view)) {
       Place();
     }
   }
@@ -424,39 +439,76 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     if (host_observation_.GetSource() == observed_view) {
       host_observation_.Reset();
     }
-    if (card_tile_ == observed_view) {
+    for (auto& tile : card_tiles_) {
+      if (tile != observed_view) {
+        continue;
+      }
       // Told from View's own destructor: the tile's members are already gone,
       // so only the observer list is touched.
-      card_tile_ = nullptr;
+      if (card_tile_ == tile) {
+        card_tile_ = nullptr;
+      }
+      tile = nullptr;
       observed_view->RemoveObserver(this);
       Place();
+      return;
     }
   }
 
  private:
-  void Watch(ZanCornerMaskView* card_tile) {
-    if (card_tile_ == card_tile) {
+  void Watch(size_t slot, ZanCornerMaskView* tile) {
+    if (!tile) {
       return;
     }
+    card_tiles_[slot] = tile;
+    tile->AddObserver(this);
+    tile->set_on_card_changed(base::BindRepeating(
+        &ZanCardSideShadowView::Place, base::Unretained(this)));
+    tile->set_on_suppressed_changed(base::BindRepeating(
+        &ZanCardSideShadowView::SyncSuppressed,
+        base::Unretained(this)));
+  }
+
+  void UnwatchAll() {
     host_observation_.Reset();
-    if (card_tile_) {
-      card_tile_->set_on_card_changed(base::RepeatingClosure());
-      card_tile_->set_on_preview_suppressed_changed(base::RepeatingClosure());
-      card_tile_->RemoveObserver(this);
-    }
-    card_tile_ = card_tile;
-    if (card_tile_) {
-      card_tile_->AddObserver(this);
-      if (card_tile_->parent()) {
-        host_observation_.Observe(card_tile_->parent());
+    card_tile_ = nullptr;
+    for (auto& tile : card_tiles_) {
+      if (tile) {
+        tile->set_on_card_changed(base::RepeatingClosure());
+        tile->set_on_suppressed_changed(base::RepeatingClosure());
+        tile->RemoveObserver(this);
+        tile = nullptr;
       }
-      card_tile_->set_on_card_changed(base::BindRepeating(
-          &ZanCardSideShadowView::Place, base::Unretained(this)));
-      card_tile_->set_on_preview_suppressed_changed(base::BindRepeating(
-          &ZanCardSideShadowView::SyncPreviewSuppressed,
-          base::Unretained(this)));
-      SyncPreviewSuppressed();
     }
+  }
+
+  // The single card's tile, then its siblings, the two Split View panes'.
+  void WatchCards() {
+    UnwatchAll();
+    Watch(0, views::AsViewClass<ZanCornerMaskView>(
+                 GetWidget()->GetRootView()->GetViewByID(
+                     kZanInsetTopLeftTileViewId)));
+    if (!card_tiles_[0] || !card_tiles_[0]->parent()) {
+      return;
+    }
+    size_t slot = 1;
+    for (views::View* child : card_tiles_[0]->parent()->children()) {
+      if (slot < card_tiles_.size() &&
+          child->GetID() == kZanSplitTopLeftTileViewId) {
+        Watch(slot++, views::AsViewClass<ZanCornerMaskView>(child));
+      }
+    }
+  }
+
+  void Follow(ZanCornerMaskView* tile) {
+    if (card_tile_ == tile) {
+      return;
+    }
+    card_tile_ = tile;
+    if (pane_moved_ && layer()) {
+      layer()->SetTransform(gfx::Transform());
+    }
+    pane_moved_ = false;
   }
 
   void Place() {
@@ -466,14 +518,13 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
       strip_parent_observation_.Reset();
       strip_parent_observation_.Observe(strip->parent());
     }
-    if (!card_tile_ && GetWidget()) {
-      Watch(views::AsViewClass<ZanCornerMaskView>(
-          GetWidget()->GetRootView()->GetViewByID(kZanInsetTopLeftTileViewId)));
+    if (!card_tiles_[0] && GetWidget()) {
+      WatchCards();
     }
-    if (card_tile_ && card_tile_->parent() &&
-        host_observation_.GetSource() != card_tile_->parent()) {
+    if (card_tiles_[0] && card_tiles_[0]->parent() &&
+        host_observation_.GetSource() != card_tiles_[0]->parent()) {
       host_observation_.Reset();
-      host_observation_.Observe(card_tile_->parent());
+      host_observation_.Observe(card_tiles_[0]->parent());
     }
     views::View* strip_bg =
         strip ? strip->GetViewByID(kZanSidebarResizeStripBgViewId) : nullptr;
@@ -491,36 +542,46 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
     gfx::Rect bounds;
     InsetRect card_in_piece{};
     float radius = 0.0f;
-    const bool card_drawn = strip && card_tile_ && card_tile_->GetVisible() &&
-                            !card_tile_->content_hidden() &&
-                            card_tile_->parent();
-    if (card_drawn) {
-      const views::View* host = card_tile_->parent();
-      const InsetRect& in_tile = card_tile_->container_in_tile();
+    ZanCornerMaskView* followed = card_tiles_[0];
+    for (ZanCornerMaskView* tile : card_tiles_) {
+      if (!strip || !tile || !tile->GetVisible() || tile->content_hidden() ||
+          !tile->parent()) {
+        continue;
+      }
+      const views::View* host = tile->parent();
+      const InsetRect& in_tile = tile->container_in_tile();
       const gfx::Rect card = views::View::ConvertRectToTarget(
           host, strip,
-          host->GetMirroredRect(gfx::Rect(card_tile_->x() + in_tile.x,
-                                          card_tile_->y() + in_tile.y,
-                                          in_tile.w, in_tile.h)));
+          host->GetMirroredRect(gfx::Rect(tile->x() + in_tile.x,
+                                          tile->y() + in_tile.y, in_tile.w,
+                                          in_tile.h)));
       const CornerMaskTileSpec spec = ComputeCardSideShadowPiece(
           InsetRect{0, 0, strip->width(), strip->height()}, ToInsetRect(card),
-          card_tile_->radius(), base::i18n::IsRTL(), max_piece_w);
+          tile->radius(), base::i18n::IsRTL(), max_piece_w);
       if (spec.visible) {
+        followed = tile;
         bounds = ToGfxRect(spec.bounds_in_host);
         card_in_piece = spec.container_in_tile;
         radius = spec.radius;
+        break;
       }
     }
+    Follow(followed);
     SetBoundsRect(bounds);
     UpdatePaintState(card_tile_ ? card_tile_->color() : SK_ColorTRANSPARENT,
                      card_in_piece, radius);
     SetVisible(radius > 0.0f);
-    SyncPreviewSuppressed();
+    SyncSuppressed();
   }
 
-  void SyncPreviewSuppressed() {
+  void SyncSuppressed() {
     if (layer()) {
-      const bool suppressed = card_tile_ && card_tile_->preview_suppressed();
+      // The Windows compact curtain moves this shadow itself beside a single
+      // card, and hides a cut Split View pane's shadow whole.
+      const bool suppressed =
+          card_tile_ && (card_tile_->preview_suppressed() ||
+                         (card_tile_ != card_tiles_[0] &&
+                          card_tile_->curtain_suppressed()));
       layer()->SetOpacity(suppressed ? 0.0f : opacity_);
     }
   }
@@ -533,7 +594,10 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
       strip_parent_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>
       host_observation_{this};
+  // Every card that may lie against the strip, and the one that does.
+  std::array<raw_ptr<ZanCornerMaskView>, 3> card_tiles_{};
   raw_ptr<ZanCornerMaskView> card_tile_ = nullptr;
+  bool pane_moved_ = false;
   float opacity_ = 1.0f;
 };
 
@@ -557,11 +621,20 @@ void SetSplitPaneShadowTransform(const views::View* pane,
   if (!pane || !pane->parent()) {
     return;
   }
+  views::Widget* widget = nullptr;
   for (views::View* child : pane->parent()->children()) {
+    widget = child->GetWidget();
     auto* piece = views::AsViewClass<ZanCornerMaskView>(child);
     if (piece && piece->IsShadowOf(pane) && piece->layer()) {
       piece->layer()->SetTransform(transform);
     }
+  }
+  if (!widget) {
+    return;
+  }
+  if (auto* side = views::AsViewClass<ZanCardSideShadowView>(
+          widget->GetRootView()->GetViewByID(kZanCardSideShadowViewId))) {
+    side->SetPaneTransform(pane, transform);
   }
 }
 
@@ -593,6 +666,8 @@ void ZanInsetCornerMasks::AttachToHost(views::View* host,
   }
   is_split_pane_ = is_split_pane;
   if (is_split_pane) {
+    pieces_[static_cast<size_t>(InsetCorner::kTopLeft)]->SetID(
+        kZanSplitTopLeftTileViewId);
     return;
   }
   pieces_[static_cast<size_t>(InsetCorner::kTopLeft)]->SetID(

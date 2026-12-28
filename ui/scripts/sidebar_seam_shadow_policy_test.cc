@@ -248,8 +248,7 @@ void TestClaimedGapZeroOverlapPixelGridSeam() {
                                              2.0,  2.25, 2.5};
   const int claimed_gap = zan::ComputeDockedSidebarClaimedGapDip(
       /*zan_inset=*/true, /*is_member=*/false, /*is_expanded_settled=*/true,
-      /*is_in_split=*/false, /*has_side_panel=*/false,
-      /*drop_target_visible=*/false);
+      /*has_side_panel=*/false, /*drop_target_visible=*/false);
   Check(claimed_gap == zan::kPageFrameInsetDip,
         "docked settled single-pane claims the 8 DIP frame gap");
   const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(5, claimed_gap);
@@ -295,7 +294,7 @@ void TestClaimedGapZeroOverlapPixelGridSeam() {
     }
   }
 
-  // Verify unclaimed states (Split View / Side Panel / collapsed) preserve
+  // Verify unclaimed states (Side Panel / collapsed) preserve
   // upstream fractional-DPI overlap untouched.
   Check(zan::ComputeDockedSidebarContentOverlapDip(1, 0) == 1,
         "unclaimed gap keeps upstream 1-DIP overlap");
