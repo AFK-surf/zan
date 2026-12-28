@@ -1,7 +1,7 @@
-///| Unit tests for Direction A spaces, palettes, surface & cat invariants, undo close,
+///| Unit tests for mobile spaces, semantic tones, surface & cat invariants, undo close,
 ///| iPhone Duo posture preservation, StartupSurface mapping, legacy migration, and incognito isolation.
 
-test "default spaces provide Work, Design, Personal and always-last Incognito with 2+ Light/Dark glow points" {
+test "default spaces provide Work, Design, Personal and always-last Incognito with distinct semantic tones" {
   let store = MobileSpaceStore::new()
   debug_assert(store.spaces.length() == 4, "3 regular spaces + 1 built-in incognito")
   debug_assert(store.spaces[0].id == "space-work" && store.spaces[0].title == "Work" && !store.spaces[0].is_incognito(), "slot 0 is Work")
@@ -10,19 +10,25 @@ test "default spaces provide Work, Design, Personal and always-last Incognito wi
   let last = store.spaces[store.spaces.length() - 1]
   debug_assert(last.id == INCOGNITO_SPACE_ID && last.kind == SpaceKind::Incognito && last.is_incognito(), "last slot is Incognito")
 
-  for sp in store.spaces {
-    debug_assert(sp.palette.light.glow_points.length() >= 2 && sp.palette.dark.glow_points.length() >= 2, "each space has >= 2 light and dark glow points")
-    debug_assert(sp.palette.light.canvas_bg != sp.palette.dark.canvas_bg, "light and dark canvas_bg differ")
-  }
-  debug_assert(store.spaces[0].palette != store.spaces[1].palette && store.spaces[1].palette != store.spaces[2].palette, "regular spaces have distinct palettes")
+  debug_assert(store.spaces[0].tone == SpaceTone::Blue && store.spaces[1].tone == SpaceTone::Teal && store.spaces[2].tone == SpaceTone::Pink && last.tone == SpaceTone::Graphite, "default semantic tones")
+  debug_assert(store.spaces[0].tone != store.spaces[1].tone && store.spaces[1].tone != store.spaces[2].tone, "regular spaces have distinct semantic tones")
 
   // Adding a regular space keeps Incognito strictly in the last slot.
-  debug_assert(store.add_space("space-research", "Research", "book", space_palette_design()), "add regular space")
+  debug_assert(store.add_space("space-research", "Research", "book", SpaceTone::Indigo), "add regular space")
   debug_assert(store.spaces.length() == 5, "5 spaces after add")
-  debug_assert(store.spaces[3].id == "space-research", "new regular space inserted before Incognito")
+  debug_assert(store.spaces[3].id == "space-research" && store.spaces[3].tone == SpaceTone::Indigo, "new regular space inserted before Incognito with tone")
   debug_assert(store.spaces[4].id == INCOGNITO_SPACE_ID && store.spaces[4].is_incognito(), "Incognito remains last")
-  debug_assert(!store.add_space(INCOGNITO_SPACE_ID, "Dup", "eye", space_palette_incognito()), "cannot duplicate incognito id")
+  debug_assert(!store.add_space(INCOGNITO_SPACE_ID, "Dup", "eye", SpaceTone::Graphite), "cannot duplicate incognito id")
   debug_assert(!store.remove_space(INCOGNITO_SPACE_ID), "cannot remove built-in Incognito")
+
+  // Snapshot roundtrips semantic tone without raw UI hex fields and decodes legacy palette snapshots via ID fallback.
+  let snap = store.snapshot_json()
+  debug_assert(!snap.contains("\"palette\":") && !snap.contains("\"glow_points\":") && snap.contains("\"tone\":\"indigo\""), "snapshot stores semantic tone only")
+  let restored = match MobileSpaceStore::from_snapshot_json(snap) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(restored.spaces[3].tone == SpaceTone::Indigo, "custom SpaceTone roundtrips")
+  let legacy_pal = "{\"version\":1,\"spaces\":[{\"id\":\"space-work\",\"title\":\"Work\",\"kind\":\"regular\",\"palette\":{\"light\":{\"accent\":123}}},{\"id\":\"space-design\",\"title\":\"Design\",\"kind\":\"regular\",\"palette\":{\"light\":{\"accent\":456}}}],\"active_space_id\":\"space-design\",\"tab_snapshot\":{\"tabs\":[],\"archived_tabs\":[],\"next_id\":1}}"
+  let from_legacy = match MobileSpaceStore::from_snapshot_json(legacy_pal) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(from_legacy.spaces[0].tone == SpaceTone::Blue && from_legacy.spaces[1].tone == SpaceTone::Teal, "legacy palette snapshot falls back to semantic tone")
 }
 
 test "pinned sites support pin, deduplication, unpin, and reject incognito or empty URL" {

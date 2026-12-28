@@ -23,6 +23,10 @@ fn family_group(page : view::View, children : (view::View) -> Unit) -> Unit {
   })
 }
 
+fn family_open_to_label(open_to : mobile_core::OpenTo) -> String {
+  match open_to { Search => "Search"; Spaces => "Spaces" }
+}
+
 fn family_archive_label(after : mobile_core::ArchiveAfter) -> String {
   match after { Hours12 => "12 hours"; Hours24 => "24 hours"; Days3 => "3 days"; Days7 => "7 days"; Never => "Never" }
 }
@@ -32,11 +36,27 @@ fn family_settings(v : view::View, s : FamilyState) -> Unit {
   family_page(v, s, "Settings", fn(page) {
     let settings = fn() { s.store().tabs.settings }
     family_group(page, fn(g) {
+      family_push_row(g, "Open To", value=fn() { family_open_to_label(settings().open_to) }, on_push=fn() { s.stack.push("open_to", .OpenTo) })
       family_push_row(g, "Search Engine", value=fn() { settings().search_engine.label() }, on_push=fn() { s.stack.push("engines", .SearchEngines) })
       family_push_row(g, "Archive", value=fn() { "\{s.app.archived_count()}" }, on_push=fn() { s.stack.push("archive", .Archive) })
     })
     family_group(page, fn(g) {
       family_push_row(g, "About Zan", on_push=fn() { s.stack.push("about", .About) })
+    })
+  })
+}
+
+#render_thread
+fn family_open_to(v : view::View, s : FamilyState) -> Unit {
+  family_page(v, s, "Open To", fn(page) {
+    let choices : Array[mobile_core::OpenTo] = [.Search, .Spaces]
+    for choice in choices {
+      let _ = mobile_ui::RadioRow(page, title=fn() { family_open_to_label(choice) }, density=.Setting, selected=fn() { s.store().tabs.settings.open_to == choice }, on_select=fn() {
+        s.app.set_open_to(choice)
+      })
+    }
+    let _ = page.box(fn(note) {
+      let _ = mobile_ui::Footnote(note.pad_xy(mobile_tokens::page_x, mobile_tokens::sp_8), text=fn() { "Choose where Zan opens when you launch the app." })
     })
   })
 }

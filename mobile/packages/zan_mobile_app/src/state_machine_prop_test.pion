@@ -158,6 +158,28 @@ fn prop_check_invariants(
   let snap = state.snapshot_json()
   prop_check_snapshot_no_incognito(snap, ctx + " [snapshot_json]")
 
+  // Invariant 2b: single-source-of-truth space invariants:
+  // - Incognito is strictly last in spaces[]
+  // - active_space_id exists in spaces[] and matches incognito_mode
+  // - every normal tab belongs to a regular space, and closed_tab_undo (if any) is never incognito.
+  let spaces = state.space_store.v.spaces
+  debug_assert(spaces.length() >= 2, "\{ctx}: spaces must have >= 1 regular + Incognito")
+  debug_assert(spaces[spaces.length() - 1].id == mobile_core::INCOGNITO_SPACE_ID && spaces[spaces.length() - 1].is_incognito(), "\{ctx}: Incognito must stay last")
+  let mut active_sp_found = false
+  for i in 0..<spaces.length() {
+    if i < spaces.length() - 1 {
+      debug_assert(!spaces[i].is_incognito(), "\{ctx}: non-last space \{spaces[i].id} cannot be incognito")
+    }
+    if spaces[i].id == state.space_store.v.active_space_id {
+      active_sp_found = true
+      debug_assert(spaces[i].is_incognito() == is_incog, "\{ctx}: active_space_id=\{spaces[i].id} incognito mismatch with mode=\{is_incog}")
+    }
+  }
+  debug_assert(active_sp_found, "\{ctx}: active_space_id=\{state.space_store.v.active_space_id} not in spaces[]")
+  if state.space_store.v.closed_tab_undo is Some(u) {
+    debug_assert(!u.tab.incognito && u.space_id != mobile_core::INCOGNITO_SPACE_ID, "\{ctx}: closed_tab_undo leaked incognito tab")
+  }
+
   // Invariant 5 (continuous check): in normal mode, shell_tab and surface never tear into impossible states.
   let sh = state.shell_tab.untracked()
   let surf = state.space_store.v.surface
@@ -190,11 +212,16 @@ fn prop_same_ids(a : Array[String], b : Array[String]) -> Bool {
   true
 }
 
-test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState invariants" {
+test "state_machine_prop: 8 deterministic seeds x 100 steps verify MobileAppState invariants" {
   let seeds : Array[Int64] = [
     101L, 202L, 303L, 404L, 505L, 606L, 707L, 808L,
   ]
-  let regular_spaces : Array[String] = ["space-work", "space-design", "space-personal"]
+  let custom_tones : Array[mobile_core::SpaceTone] = [
+    mobile_core::SpaceTone::Indigo,
+    mobile_core::SpaceTone::Purple,
+    mobile_core::SpaceTone::Green,
+    mobile_core::SpaceTone::Orange,
+  ]
   let mut total_steps = 0
 
   for seed_idx in 0..<seeds.length() {
@@ -215,13 +242,20 @@ test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState
     let buffered_open_to : signals::Ref[Option[mobile_core::OpenTo]] = signals::ref_new(None)
     let buffered_any_op = signals::ref_new(false)
     let mut url_seq = 1
+    let mut space_seq = 1
 
-    for step in 0..<80 {
+    let current_regular_spaces = fn(st : MobileAppState) -> Array[String] {
+      let out : Array[String] = []
+      for sp in st.space_store.v.spaces { if !sp.is_incognito() { out.push(sp.id) } }
+      out
+    }
+
+    for step in 0..<100 {
       total_steps += 1
       now.v = now.v + 5000L
       let s = state_ref.v
       let ctx = "seed=\{seed} step=\{step}"
-      let action = rng.range(12)
+      let action = rng.range(16)
 
       if action == 0 {
         // Open normal URL in current regular space
@@ -269,12 +303,28 @@ test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState
           tester_ref.v.frame()
         }
       } else if action == 3 {
-        // Switch regular Space directly on MobileSpaceStore and sync regular space tracker
-        let target_sp = regular_spaces[rng.range(regular_spaces.length())]
-        if !s.is_incognito() {
-          let _ = s.space_store.v.switch_space(target_sp)
-          s.remember_regular_space()
+        // Create (when not buffering & < 6 spaces) or switch regular Space via MobileAppState::open_space
+        let reg_spaces = current_regular_spaces(s)
+        if pending_load_gen.v == 0 && reg_spaces.length() < 6 && rng.range(3) == 0 {
+          let new_id = "space-custom-\{seed}-\{space_seq}"
+          let tone = custom_tones[space_seq % custom_tones.length()]
+          space_seq += 1
+          if s.space_store.v.add_space(new_id, "Custom \{space_seq}", "folder", tone) {
+            let was = s.regular_space_id()
+            debug_assert(s.open_space(new_id), "\{ctx}: open newly added space \{new_id}")
+            tester_ref.v.frame()
+            if was != new_id { expected_saves.v += 1 }
+          }
+        } else if reg_spaces.length() > 0 {
+          let target_sp = reg_spaces[rng.range(reg_spaces.length())]
+          let was = s.regular_space_id()
+          debug_assert(s.open_space(target_sp), "\{ctx}: open_space(\{target_sp}) failed")
           tester_ref.v.frame()
+          if pending_load_gen.v > 0 {
+            buffered_any_op.v = true
+          } else if was != target_sp {
+            expected_saves.v += 1
+          }
         }
       } else if action == 4 {
         // Switch shell_tab (0 = Reading/Search, 1 = Tabs, 2 = Settings)
@@ -395,15 +445,91 @@ test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState
           }
         }
       } else if action == 9 {
-        // Toggle OpenTo setting between Spaces and Search (LastTab)
+        // Toggle OpenTo via set_open_to (field-level loading replay + Ready-state deduplication)
+        let prev_open = s.manager.v.settings.open_to
         let next_open = if rng.range(2) == 0 { mobile_core::OpenTo::Spaces } else { mobile_core::OpenTo::Search }
-        let next_arch = if rng.range(2) == 0 { mobile_core::ArchiveAfter::Hours12 } else { mobile_core::ArchiveAfter::Hours24 }
-        s.update_settings(mobile_core::MobileSettings::{ ..s.manager.v.settings, open_to: next_open, archive_after: next_arch })
+        s.set_open_to(next_open)
         tester_ref.v.frame()
         if pending_load_gen.v > 0 {
           buffered_open_to.v = Some(next_open)
           buffered_any_op.v = true
-        } else {
+        } else if prev_open != next_open {
+          expected_saves.v += 1
+        }
+      } else if action == 12 {
+        // Move a normal tab to another regular Space via MobileAppState::move_tab
+        let reg_spaces = current_regular_spaces(s)
+        if !s.is_incognito() && s.manager.v.tabs.length() > 0 && reg_spaces.length() >= 2 {
+          let target = s.manager.v.tabs[rng.range(s.manager.v.tabs.length())]
+          let cur_sp = target.space_id.unwrap_or("space-work")
+          let mut dest_sp = reg_spaces[rng.range(reg_spaces.length())]
+          if dest_sp == cur_sp {
+            for candidate in reg_spaces { if candidate != cur_sp { dest_sp = candidate; break } }
+          }
+          if dest_sp != cur_sp {
+            let ok = s.move_tab(target.id, dest_sp)
+            tester_ref.v.frame()
+            debug_assert(ok, "\{ctx}: move_tab(\{target.id}, \{dest_sp}) must succeed")
+            if pending_load_gen.v > 0 {
+              buffered_any_op.v = true
+            } else {
+              expected_saves.v += 1
+            }
+          }
+        }
+      } else if action == 13 {
+        // Close a tab into the undo stack (normal) or drop immediately (incognito)
+        let vis = s.manager.v.visible_tabs()
+        if vis.length() > 0 {
+          let target = vis[rng.range(vis.length())]
+          let ok = s.close_tab(target.id)
+          tester_ref.v.frame()
+          debug_assert(ok, "\{ctx}: close_tab(\{target.id}) must succeed")
+          if !target.incognito {
+            debug_assert(s.undo_token() > 0, "\{ctx}: closing normal tab must arm undo_token")
+            if pending_load_gen.v > 0 {
+              buffered_archived_urls.push(target.url)
+              buffered_any_op.v = true
+            } else {
+              expected_saves.v += 1
+            }
+          } else {
+            debug_assert(s.undo_token() == 0, "\{ctx}: closing incognito tab must never arm undo_token")
+          }
+        }
+      } else if action == 14 {
+        // Execute undo_close when an undo token is live
+        let tok = s.undo_token()
+        if tok > 0 {
+          let undo_url = match s.space_store.v.closed_tab_undo { Some(u) => u.tab.url; None => "" }
+          let ok = s.undo_close(tok)
+          tester_ref.v.frame()
+          debug_assert(ok, "\{ctx}: undo_close(\{tok}) must succeed")
+          debug_assert(s.undo_token() == 0, "\{ctx}: undo_token must clear after undo_close")
+          if pending_load_gen.v > 0 {
+            if undo_url != "" {
+              let kept : Array[String] = []
+              let mut removed_once = false
+              for u in buffered_archived_urls {
+                if !removed_once && u == undo_url { removed_once = true } else { kept.push(u) }
+              }
+              buffered_archived_urls.clear()
+              for u in kept { buffered_archived_urls.push(u) }
+            }
+            buffered_any_op.v = true
+          } else {
+            expected_saves.v += 1
+          }
+        }
+      } else if action == 15 {
+        // Update archive_after via set_archive_after (Ready-state dedup + Loading replay)
+        let prev_arch = s.manager.v.settings.archive_after
+        let next_arch = if rng.range(2) == 0 { mobile_core::ArchiveAfter::Hours12 } else { mobile_core::ArchiveAfter::Hours24 }
+        s.set_archive_after(next_arch)
+        tester_ref.v.frame()
+        if pending_load_gen.v > 0 {
+          buffered_any_op.v = true
+        } else if prev_arch != next_arch {
           expected_saves.v += 1
         }
       } else if action == 10 {
@@ -413,10 +539,14 @@ test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState
           pending_load_gen.v = 0
           let payload = pending_load_payload.v
           pending_load_payload.v = None
+          let baseline_snap = match payload {
+            Some(raw) => match mobile_core::MobileSpaceStore::from_snapshot_json(raw) { Ok(st) => st.snapshot_json(); Err(_) => "" }
+            None => mobile_core::MobileSpaceStore::new().snapshot_json()
+          }
           s.handle_persist_event(PersistEv::LoadedState(gen, Ok(payload)))
           tester_ref.v.frame()
           prop_verify_buffered_replay(s, buffered_urls, buffered_archived_urls, buffered_open_to, ctx)
-          if buffered_any_op.v { expected_saves.v += 1 }
+          if buffered_any_op.v && s.snapshot_json() != baseline_snap { expected_saves.v += 1 }
           buffered_urls.clear()
           buffered_archived_urls.clear()
           buffered_open_to.v = None
@@ -497,10 +627,14 @@ test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState
           pending_load_gen.v = 0
           let payload = pending_load_payload.v
           pending_load_payload.v = None
+          let baseline_snap = match payload {
+            Some(raw) => match mobile_core::MobileSpaceStore::from_snapshot_json(raw) { Ok(st) => st.snapshot_json(); Err(_) => "" }
+            None => mobile_core::MobileSpaceStore::new().snapshot_json()
+          }
           s.handle_persist_event(PersistEv::LoadedState(gen, Ok(payload)))
           tester_ref.v.frame()
           prop_verify_buffered_replay(s, buffered_urls, buffered_archived_urls, buffered_open_to, ctx)
-          if buffered_any_op.v { expected_saves.v += 1 }
+          if buffered_any_op.v && s.snapshot_json() != baseline_snap { expected_saves.v += 1 }
           buffered_urls.clear()
           buffered_archived_urls.clear()
           buffered_open_to.v = None
@@ -519,17 +653,21 @@ test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState
     // Flush any remaining pending LoadedState before disposing this seed
     if pending_load_gen.v > 0 {
       let gen = pending_load_gen.v
+      let baseline_snap = match pending_load_payload.v {
+        Some(raw) => match mobile_core::MobileSpaceStore::from_snapshot_json(raw) { Ok(st) => st.snapshot_json(); Err(_) => "" }
+        None => mobile_core::MobileSpaceStore::new().snapshot_json()
+      }
       state_ref.v.handle_persist_event(PersistEv::LoadedState(gen, Ok(pending_load_payload.v)))
       tester_ref.v.frame()
       prop_verify_buffered_replay(state_ref.v, buffered_urls, buffered_archived_urls, buffered_open_to, "seed=\{seed} final-flush")
-      if buffered_any_op.v { expected_saves.v += 1 }
+      if buffered_any_op.v && state_ref.v.snapshot_json() != baseline_snap { expected_saves.v += 1 }
       prop_check_invariants(state_ref.v, "seed=\{seed} final-flush")
     }
     tester_ref.v.dispose()
     prop_drain_saved_states(pctx_ref.v, last_saved, expected_saves.v, "seed=\{seed} final-drain")
   }
 
-  debug_assert(total_steps == 640, "expected 8 seeds x 80 steps = 640 total steps, got \{total_steps}")
+  debug_assert(total_steps == 800, "expected 8 seeds x 100 steps = 800 total steps, got \{total_steps}")
 }
 
 test "state_machine_prop: StartupSurface::Spaces and LastTab reload roundtrip + v1 snapshot schema matches sim-smoke" {

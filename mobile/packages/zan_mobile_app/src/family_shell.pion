@@ -12,7 +12,7 @@ import "ui"
 import "view"
 
 #derive(Eq)
-enum FamilyRoute { Browse; Settings; SearchEngines; Archive; About }
+enum FamilyRoute { Browse; Settings; OpenTo; SearchEngines; Archive; About }
 
 ///| What the shell knows beside `MobileAppState`, which owns Spaces and tabs: what search, tray and toast are doing.
 struct FamilyState {
@@ -214,9 +214,25 @@ fn family_space_by(s : FamilyState, id : String) -> Option[mobile_core::MobileSp
 ///| The least a Space's colour reads (APCA's `Lc`), `lc_text` and enough over it to be 4.5:1 too.
 let family_accent_least : Double = 66.0
 
+fn family_tone_accent(tone : mobile_core::SpaceTone) -> mobile_tokens::MobileAccent {
+  match tone {
+    Blue => .Blue
+    Teal => .Teal
+    Pink => .Pink
+    Graphite => .Graphite
+    Indigo => .Indigo
+    Purple => .Purple
+    Green => .Green
+    Orange => .Orange
+    Amber => .Amber
+    Red => .Red
+  }
+}
+
 ///| A Space's colour, dark or light enough to be read as words on a card (its `Cancel`, its caret, its mark).
 fn family_accent(space : mobile_core::MobileSpace, dark : Bool) -> Int64 {
-  let (seed, look) = if dark { (space.palette.dark.accent, mobile_tokens::Theme::dark()) } else { (space.palette.light.accent, mobile_tokens::Theme::light()) }
+  let (light_seed, dark_seed) = family_tone_accent(space.tone).pair()
+  let (seed, look) = if dark { (dark_seed, mobile_tokens::Theme::dark()) } else { (light_seed, mobile_tokens::Theme::light()) }
   mobile_tokens::ensure_lc(seed, mobile_ui::surface_fill(look, .Well), family_accent_least)
 }
 
@@ -290,6 +306,7 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool) -> U
       match route {
         Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) })
         Settings => family_settings(v, s)
+        OpenTo => family_open_to(v, s)
         SearchEngines => family_engines(v, s)
         Archive => family_archive(v, s)
         About => family_about(v, s)

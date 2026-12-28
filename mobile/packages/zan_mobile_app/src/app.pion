@@ -827,6 +827,10 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
 pub fn MobileAppState::set_sync_feature_enabled(self : MobileAppState, enabled : Bool) -> Unit { if self.manager.v.settings.sync_feature_enabled != enabled { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, sync_feature_enabled: enabled } }) } }
 
 ///| Picks one setting. The one there is already is nothing to save, but a choice still while the saved ones are read.
+pub fn MobileAppState::set_open_to(self : MobileAppState, open_to : mobile_core::OpenTo) -> Unit {
+  if self.is_buffering_startup() || self.manager.v.settings.open_to != open_to { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, open_to } }) }
+}
+
 pub fn MobileAppState::set_search_engine(self : MobileAppState, engine : mobile_core::SearchEngine) -> Unit {
   if self.is_buffering_startup() || self.manager.v.settings.search_engine != engine { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, search_engine: engine } }) }
 }

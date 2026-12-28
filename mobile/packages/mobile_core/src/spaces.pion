@@ -1,4 +1,4 @@
-///| Direction A mobile spaces, ambient glow palettes, surface & cat visibility state machine,
+///| Mobile spaces, semantic space tones, surface & cat visibility state machine,
 ///| single-step undo close, iPhone Duo posture preservation, and StartupSurface mapping.
 
 import "json"
@@ -11,41 +11,58 @@ pub enum SpaceKind { Regular; Incognito }
 
 pub fn SpaceKind::key(self : SpaceKind) -> String { match self { Regular => "regular"; Incognito => "incognito" } }
 
-///| Normalized canvas coordinate `(x, y)` in `0.0..1.0` with `0xRRGGBBAA` color.
+///| Pure semantic tone token for a Space; actual color mapping lives in the UI layer (`invar-ui`).
 #derive(Eq)
-pub struct GlowPoint {
-  pub x : Double
-  pub y : Double
-  pub rgba : Int64
+pub enum SpaceTone {
+  Blue
+  Teal
+  Pink
+  Graphite
+  Indigo
+  Purple
+  Green
+  Orange
+  Amber
+  Red
 }
 
-pub struct PaletteTokens {
-  pub canvas_bg : Int64
-  pub glow_points : Array[GlowPoint]
-  pub accent : Int64
-  pub card_border : Int64
-}
-
-pub impl Eq for PaletteTokens {
-  fn equal(self : PaletteTokens, other : PaletteTokens) -> Bool {
-    if self.canvas_bg != other.canvas_bg || self.accent != other.accent || self.card_border != other.card_border || self.glow_points.length() != other.glow_points.length() {
-      return false
-    }
-    for i in 0..<self.glow_points.length() {
-      let (a, b) = (self.glow_points[i], other.glow_points[i])
-      if a.rgba != b.rgba || (a.x - b.x).abs() > 0.0005 || (a.y - b.y).abs() > 0.0005 { return false }
-    }
-    true
+pub fn SpaceTone::key(self : SpaceTone) -> String {
+  match self {
+    Blue => "blue"
+    Teal => "teal"
+    Pink => "pink"
+    Graphite => "graphite"
+    Indigo => "indigo"
+    Purple => "purple"
+    Green => "green"
+    Orange => "orange"
+    Amber => "amber"
+    Red => "red"
   }
 }
 
-pub struct SpacePalette {
-  pub light : PaletteTokens
-  pub dark : PaletteTokens
+pub fn SpaceTone::from_key(k : String) -> Option[SpaceTone] {
+  match k {
+    "blue" => Some(SpaceTone::Blue)
+    "teal" => Some(SpaceTone::Teal)
+    "pink" => Some(SpaceTone::Pink)
+    "graphite" => Some(SpaceTone::Graphite)
+    "indigo" => Some(SpaceTone::Indigo)
+    "purple" => Some(SpaceTone::Purple)
+    "green" => Some(SpaceTone::Green)
+    "orange" => Some(SpaceTone::Orange)
+    "amber" => Some(SpaceTone::Amber)
+    "red" => Some(SpaceTone::Red)
+    _ => None
+  }
 }
 
-pub impl Eq for SpacePalette {
-  fn equal(self : SpacePalette, other : SpacePalette) -> Bool { self.light == other.light && self.dark == other.dark }
+fn spaces_default_tone_for_id(id : String) -> SpaceTone {
+  match id {
+    "space-design" => SpaceTone::Teal
+    "space-personal" => SpaceTone::Pink
+    _ => SpaceTone::Blue
+  }
 }
 
 #derive(Eq)
@@ -59,55 +76,21 @@ pub struct MobileSpace {
   pub title : String
   pub icon_key : String
   pub kind : SpaceKind
-  pub palette : SpacePalette
+  pub tone : SpaceTone
   pub pinned_sites : Array[PinnedSite]
 }
 
 pub fn MobileSpace::is_incognito(self : MobileSpace) -> Bool { self.kind == SpaceKind::Incognito }
 
-fn gp(x : Double, y : Double, rgba : Int64) -> GlowPoint { GlowPoint::{ x, y, rgba } }
-
-fn pt(canvas_bg : Int64, glow_points : Array[GlowPoint], accent : Int64, card_border : Int64) -> PaletteTokens {
-  PaletteTokens::{ canvas_bg, glow_points, accent, card_border }
-}
-
-pub fn space_palette_work() -> SpacePalette {
-  SpacePalette::{
-    light: pt(0xF6F7FCFFL, [gp(0.18, 0.14, 0x5B7CFAFFL), gp(0.84, 0.24, 0x7E5CE6FFL)], 0x4B6BFFFFL, 0x4B6BFF38L),
-    dark: pt(0x0E111AFFL, [gp(0.18, 0.14, 0x4E6EF2FFL), gp(0.84, 0.24, 0x8A63F6FFL)], 0x7895FFFFL, 0x7895FF4DL),
-  }
-}
-
-pub fn space_palette_design() -> SpacePalette {
-  SpacePalette::{
-    light: pt(0xF4FBF9FFL, [gp(0.20, 0.16, 0x26C6B0FFL), gp(0.82, 0.28, 0x38B6E8FFL)], 0x12A594FFL, 0x12A59438L),
-    dark: pt(0x0C1716FFL, [gp(0.20, 0.16, 0x20B8A3FFL), gp(0.82, 0.28, 0x2FA4D6FFL)], 0x4CD9C4FFL, 0x4CD9C44DL),
-  }
-}
-
-pub fn space_palette_personal() -> SpacePalette {
-  SpacePalette::{
-    light: pt(0xFBF6FAFFL, [gp(0.22, 0.15, 0xB86BFAFFL), gp(0.80, 0.26, 0xF06CA8FFL)], 0xC84EA2FFL, 0xC84EA238L),
-    dark: pt(0x170F18FFL, [gp(0.22, 0.15, 0xA95CF0FFL), gp(0.80, 0.26, 0xE85C9CFFL)], 0xF284C8FFL, 0xF284C84DL),
-  }
-}
-
-pub fn space_palette_incognito() -> SpacePalette {
-  SpacePalette::{
-    light: pt(0x14151AFFL, [gp(0.24, 0.14, 0x5A5E72FFL), gp(0.78, 0.24, 0x3D4258FFL)], 0xA6ACC2FFL, 0xA6ACC238L),
-    dark: pt(0x0B0C10FFL, [gp(0.24, 0.14, 0x45495BFFL), gp(0.78, 0.24, 0x2C3042FFL)], 0xB8BED4FFL, 0xB8BED447L),
-  }
-}
-
 pub fn built_in_incognito_space() -> MobileSpace {
-  MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, palette: space_palette_incognito(), pinned_sites: [] }
+  MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, tone: SpaceTone::Graphite, pinned_sites: [] }
 }
 
 pub fn default_regular_spaces() -> Array[MobileSpace] {
   [
-    MobileSpace::{ id: "space-work", title: "Work", icon_key: "briefcase", kind: SpaceKind::Regular, palette: space_palette_work(), pinned_sites: [] },
-    MobileSpace::{ id: "space-design", title: "Design", icon_key: "palette", kind: SpaceKind::Regular, palette: space_palette_design(), pinned_sites: [] },
-    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkle", kind: SpaceKind::Regular, palette: space_palette_personal(), pinned_sites: [] },
+    MobileSpace::{ id: "space-work", title: "Work", icon_key: "briefcase", kind: SpaceKind::Regular, tone: SpaceTone::Blue, pinned_sites: [] },
+    MobileSpace::{ id: "space-design", title: "Design", icon_key: "palette", kind: SpaceKind::Regular, tone: SpaceTone::Teal, pinned_sites: [] },
+    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkle", kind: SpaceKind::Regular, tone: SpaceTone::Pink, pinned_sites: [] },
   ]
 }
 
@@ -213,8 +196,6 @@ pub fn MobileSpaceStore::new(settings~ : MobileSettings = MobileSettings::defaul
     active_regular_space_id: first_id, normal_search_draft: "", incognito_search_draft: "", active_tab_by_space: Map::new(),
   }
 }
-
-fn spaces_clamp01(v : Double) -> Double { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
 
 fn spaces_find_idx(spaces : Array[MobileSpace], id : String) -> Option[Int] {
   for i in 0..<spaces.length() { if spaces[i].id == id { return Some(i) } }
@@ -355,13 +336,13 @@ pub fn MobileSpaceStore::swipe_neighbor(self : MobileSpaceStore, delta : Int) ->
 }
 
 ///| Adds a new regular Space strictly before the trailing built-in Incognito Space.
-pub fn MobileSpaceStore::add_space(self : MobileSpaceStore, id : String, title : String, icon_key : String, palette : SpacePalette) -> Bool {
+pub fn MobileSpaceStore::add_space(self : MobileSpaceStore, id : String, title : String, icon_key : String, tone : SpaceTone) -> Bool {
   let trimmed = id.trim()
   if trimmed == "" || trimmed == INCOGNITO_SPACE_ID || spaces_find_idx(self.spaces, trimmed).is_some() { return false }
   let space = MobileSpace::{
     id: trimmed, title: if title.trim() == "" { trimmed } else { title },
     icon_key: if icon_key.trim() == "" { "folder" } else { icon_key },
-    kind: SpaceKind::Regular, palette, pinned_sites: [],
+    kind: SpaceKind::Regular, tone, pinned_sites: [],
   }
   let out : Array[MobileSpace] = []
   for s in self.spaces { if !s.is_incognito() { out.push(s) } }
@@ -583,58 +564,24 @@ pub fn MobileSpaceStore::apply_startup_surface(self : MobileSpaceStore) -> Mobil
   self.surface
 }
 
-fn spaces_num(obj : json::JsonValue, key : String) -> Option[Double] {
-  match json::obj_get(obj, key) { Some(json::JsonValue::JFloat(f)) => Some(f); Some(json::JsonValue::JInt(n)) => Some(n.to_double()); _ => None }
-}
-
-fn spaces_palette_tokens_to_json(t : PaletteTokens) -> json::JsonValue {
-  let pts : Array[json::JsonValue] = []
-  for p in t.glow_points {
-    pts.push(json::JsonValue::JObj([json::field("x", json::JsonValue::JFloat(p.x)), json::field("y", json::JsonValue::JFloat(p.y)), json::field("rgba", json::JsonValue::JInt(p.rgba))]))
-  }
-  json::JsonValue::JObj([
-    json::field("canvas_bg", json::JsonValue::JInt(t.canvas_bg)),
-    json::field("glow_points", json::JsonValue::JArr(pts)),
-    json::field("accent", json::JsonValue::JInt(t.accent)),
-    json::field("card_border", json::JsonValue::JInt(t.card_border)),
-  ])
-}
-
-fn spaces_palette_tokens_from_json(v : json::JsonValue, fallback : PaletteTokens) -> PaletteTokens {
-  guard v is json::JsonValue::JObj(_) else { return fallback }
-  let pts : Array[GlowPoint] = []
-  if json::obj_get(v, "glow_points") is Some(json::JsonValue::JArr(arr)) {
-    for item in arr {
-      if spaces_num(item, "x") is Some(x) && spaces_num(item, "y") is Some(y) && tabs_int(item, "rgba") is Some(rgba) {
-        pts.push(gp(spaces_clamp01(x), spaces_clamp01(y), rgba))
-      }
-    }
-  }
-  pt(tabs_int(v, "canvas_bg").unwrap_or(fallback.canvas_bg), if pts.length() > 0 { pts } else { fallback.glow_points }, tabs_int(v, "accent").unwrap_or(fallback.accent), tabs_int(v, "card_border").unwrap_or(fallback.card_border))
-}
-
 fn spaces_space_to_json(s : MobileSpace) -> json::JsonValue {
   let pins : Array[json::JsonValue] = []
   for p in s.pinned_sites { pins.push(json::JsonValue::JObj([json::field("url", json::JsonValue::JStr(p.url)), json::field("title", json::JsonValue::JStr(p.title))])) }
-  let pal = json::JsonValue::JObj([json::field("light", spaces_palette_tokens_to_json(s.palette.light)), json::field("dark", spaces_palette_tokens_to_json(s.palette.dark))])
   json::JsonValue::JObj([
     json::field("id", json::JsonValue::JStr(s.id)), json::field("title", json::JsonValue::JStr(s.title)),
     json::field("icon_key", json::JsonValue::JStr(s.icon_key)), json::field("kind", json::JsonValue::JStr(s.kind.key())),
-    json::field("palette", pal), json::field("pinned_sites", json::JsonValue::JArr(pins)),
+    json::field("tone", json::JsonValue::JStr(s.tone.key())), json::field("pinned_sites", json::JsonValue::JArr(pins)),
   ])
 }
 
-fn spaces_decode_space(it : json::JsonValue, seen_ids : Array[String], fallback : SpacePalette) -> Option[MobileSpace] {
+fn spaces_decode_space(it : json::JsonValue, seen_ids : Array[String]) -> Option[MobileSpace] {
   if json::obj_get(it, "is_incognito") is Some(v) && json::as_bool(v).unwrap_or(false) { return None }
   if tabs_str(it, "kind") == Some("incognito") { return None }
   let sid = match tabs_str(it, "id") { Some(s) if s.trim() != "" && s != INCOGNITO_SPACE_ID && !seen_ids.contains(s) => s; _ => return None }
   seen_ids.push(sid)
-  let palette = match json::obj_get(it, "palette") {
-    Some(pobj) => SpacePalette::{
-      light: match json::obj_get(pobj, "light") { Some(lv) => spaces_palette_tokens_from_json(lv, fallback.light); None => fallback.light },
-      dark: match json::obj_get(pobj, "dark") { Some(dv) => spaces_palette_tokens_from_json(dv, fallback.dark); None => fallback.dark },
-    }
-    None => fallback
+  let tone = match tabs_str(it, "tone") {
+    Some(k) => match SpaceTone::from_key(k) { Some(t) => t; None => spaces_default_tone_for_id(sid) }
+    None => spaces_default_tone_for_id(sid)
   }
   let pins : Array[PinnedSite] = []
   let seen_urls : Array[String] = []
@@ -646,10 +593,10 @@ fn spaces_decode_space(it : json::JsonValue, seen_ids : Array[String], fallback 
       }
     }
   }
-  Some(MobileSpace::{ id: sid, title: tabs_str(it, "title").unwrap_or(sid), icon_key: tabs_str(it, "icon_key").unwrap_or("folder"), kind: SpaceKind::Regular, palette, pinned_sites: pins })
+  Some(MobileSpace::{ id: sid, title: tabs_str(it, "title").unwrap_or(sid), icon_key: tabs_str(it, "icon_key").unwrap_or("folder"), kind: SpaceKind::Regular, tone, pinned_sites: pins })
 }
 
-///| Persists regular Spaces, their palettes/pins, active regular Space, and normal TabManager snapshot.
+///| Persists regular Spaces, their semantic tones/pins, active regular Space, and normal TabManager snapshot.
 ///| Incognito Space, incognito tabs, and incognito drafts are NEVER persisted.
 pub fn MobileSpaceStore::snapshot_json(self : MobileSpaceStore) -> String {
   let sp_arr : Array[json::JsonValue] = []
@@ -673,9 +620,8 @@ pub fn MobileSpaceStore::from_snapshot_json(raw : String) -> Result[MobileSpaceS
   }
   let decoded_spaces : Array[MobileSpace] = []
   let seen_ids : Array[String] = []
-  let fallback = space_palette_work()
   match json::obj_get(doc, "spaces") {
-    Some(json::JsonValue::JArr(items)) => { for it in items { if spaces_decode_space(it, seen_ids, fallback) is Some(sp) { decoded_spaces.push(sp) } } }
+    Some(json::JsonValue::JArr(items)) => { for it in items { if spaces_decode_space(it, seen_ids) is Some(sp) { decoded_spaces.push(sp) } } }
     Some(_) => return Err("spaces snapshot spaces must be array")
     None => ()
   }
