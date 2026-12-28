@@ -28,6 +28,7 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
+#include "chrome/browser/ui/zan/zan_remote_layer_fit.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
@@ -183,7 +184,7 @@ struct SurfaceWin final : public ui::CompositorObserver {
   gfx::Size layout, frame_layout;
   gfx::Rect target, frame_target;
   std::array<std::unique_ptr<ui::LayerSolidColor>, 4> surround;
-  float scale = 0;
+  float scale = 0, frame_scale = 0;
   bool dirty = true, visible = false, parked = false, preparing = false,
        unbinding = false, resizing = false;
   std::unique_ptr<ui::CompositorLock> show_lock;
@@ -316,11 +317,14 @@ struct SurfaceWin final : public ui::CompositorObserver {
   zan::RemoteFramePlacement placement;
 
   void InstallFrameBounds() {
-    placement.Install(frame_target, frame_layout, layout, layer);
+    zan::ApplyRemoteFramePixelFit(
+        layer,
+        placement.Install(frame_target, frame_layout, layout,
+                          frame_scale > 0.0f ? frame_scale : scale, layer));
   }
 
   void Clear() {
-    placement.width = placement.height = 0;
+    zan::ApplyRemoteFramePixelFit(layer, placement.Reset());
     surround = {};
     layer.ClearTexture();
   }

@@ -20,6 +20,7 @@
 #include "cc/trees/zan_frame_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
+#include "chrome/browser/ui/zan/zan_remote_layer_fit.h"
 #include "chrome/browser/ui/zan/zan_remote_mac_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
@@ -240,6 +241,7 @@ struct Surface final : public ui::CompositorObserver {
   bool resizing = false;
   gfx::Rect frame_target;
   gfx::Size frame_layout;
+  float frame_scale = 0;
 
   Pool pool;
   std::unique_ptr<RailPresentation> watch;
@@ -332,11 +334,14 @@ struct Surface final : public ui::CompositorObserver {
   zan::RemoteFramePlacement placement;
 
   void InstallFrameBounds() {
-    placement.Install(frame_target, frame_layout, layout, layer);
+    zan::ApplyRemoteFramePixelFit(
+        layer,
+        placement.Install(frame_target, frame_layout, layout,
+                          frame_scale > 0.0f ? frame_scale : scale, layer));
   }
 
   void Clear() {
-    placement.width = placement.height = 0;
+    zan::ApplyRemoteFramePixelFit(layer, placement.Reset());
     surround = {};
     layer.ClearTexture();
   }
@@ -582,8 +587,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (health_.is_tripped() || !api_ || id <= 0)
       return;
     auto& s = surfaces_[id];
-    s.placement.Sync<gfx::Rect>(align_right, host ? host->size().width() : 0,
-                                s.layer);
+    if (const auto fit = s.placement.Sync<gfx::Rect>(
+            align_right, host ? host->size().width() : 0, s.layer)) {
+      zan::ApplyRemoteFramePixelFit(s.layer, *fit);
+    }
     const bool warm_unpark = ConfigureSurface(s, host, radius);
     if (warm_unpark) {
       if (auto canceled = std::exchange(s.parked_cancel, std::nullopt))
@@ -1068,6 +1075,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     s.binding = frame.key;
     s.frame_target = s.target;
     s.frame_layout = s.layout;
+    s.frame_scale = s.scale;
     Send(Action::kDraw, frame.key, buffer, std::move(frame.packet));
   }
 

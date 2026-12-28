@@ -457,8 +457,10 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
             bool align_right = false) {
     if (policy_.is_fallen_back() || !api_ || id <= 0) return;
     auto& s = surfaces_[id];
-    s.placement.Sync<gfx::Rect>(align_right, host ? host->size().width() : 0,
-                                s.layer);
+    if (const auto fit = s.placement.Sync<gfx::Rect>(
+            align_right, host ? host->size().width() : 0, s.layer)) {
+      zan::ApplyRemoteFramePixelFit(s.layer, *fit);
+    }
     if (ConfigureSurface(s, host, radius)) {
       if (auto canceled = std::exchange(s.parked_cancel, std::nullopt)) api_->retire(*canceled, 1);
       else api_->invalidate(id);
@@ -1060,6 +1062,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     s.binding = frame.key;
     s.frame_target = s.target;
     s.frame_layout = s.layout;
+    s.frame_scale = s.scale;
     Send(Action::kDraw, frame.key, buffer, std::move(frame.packet));
   }
   void Send(Action action, Lease key, Pool::Buffer* buffer,
