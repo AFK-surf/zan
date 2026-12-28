@@ -73,7 +73,7 @@ struct Sequence {
   void Snapshot(const char* step, RailMotionTimerDecision timer,
                 bool before_layout = false) {
     const int resting_gap = ComputeDockedSidebarClaimedGapDip(
-        true, false, true, split, false, false);
+        true, false, true, false, false);
     // Integer device scale: GetVerticalTabStripContentOverlap() == 0.
     const bool rail = collapsed && !hover;
     const bool moving = motion != RailInPlaceMotionState::kIdle;
@@ -89,7 +89,7 @@ struct Sequence {
           true, !collapsed, false, motion);
       gap = ComputeDockedSidebarClaimedGapDip(
           true, false, IsDockedGapEligibleForLayout(settled, hover, false),
-          split, false, false);
+          false, false);
 
       region = ComputeRailInPlaceRegionWidthDip(
           true, 0, kCollapsedIconRailWidthDip, allocated + resting_gap,
@@ -248,10 +248,10 @@ void DumpRailInPlaceSequenceFixture() {
   });
   run("left_unpin_timeout_failopen", {.collapsed = false},
       [](Sequence& seq) { seq.Unpin(true); });
-  run("left_split_view_gap0_pin_unpin", {.split = true}, split);
+  run("left_split_view_pin_unpin", {.split = true}, split);
   run("right_hover_pin_unpin", {.right = true}, hover_pin);
   run("right_rest_direct_pin", {.right = true}, direct);
-  run("right_split_view_gap0_pin_unpin", {.right = true, .split = true}, split);
+  run("right_split_view_pin_unpin", {.right = true, .split = true}, split);
   run("narrow_direct_pin", {.window = 360}, direct);
   run("narrow_direct_pin_with_exclusion", {.window = 360, .exclusion = 78}, direct);
   std::printf("\n  ]\n}\n");

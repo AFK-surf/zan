@@ -299,9 +299,9 @@ int main(int argc, char** argv) {
         ++set_right_calls;
         latched_right = a;
       }
-      int ZanClaimedGapForLayout(bool fs, bool settled, bool split, bool panel,
+      int ZanClaimedGapForLayout(bool fs, bool settled, bool panel,
                                  bool ignore_hover = false) const {
-        return (!fs && !split && !panel &&
+        return (!fs && !panel &&
                 zan::IsDockedGapEligibleForLayout(settled, hover, ignore_hover))
                    ? 8
                    : 0;
@@ -364,7 +364,7 @@ int main(int argc, char** argv) {
     // B2: resting gap MUST ignore hover so hover card matches pinned width (248).
     assert(zan_resting_gap == 8);
     // E6: live claimed gap MUST stay 0 while hovering.
-    assert(vts_stub.ZanClaimedGapForLayout(false, true, false, false) == 0);
+    assert(vts_stub.ZanClaimedGapForLayout(false, true, false) == 0);
     const int zan_collapsed_w = 52;
     const int zan_target_width = 240;
     const int default_rail_inset = 240;

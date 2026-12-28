@@ -550,7 +550,7 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
 inline constexpr int kZanClaimedSeamResizeAreaWidthDip = 4;
 
 // Whether the docked left Arc sidebar claims the 8 DIP frame gap beside the
-// page card (web page or empty placeholder card) so its Invar surface reaches
+// page card (web page, empty placeholder card or nearest Split View pane) so its Invar surface reaches
 // `[0, card_left - 4)` and draws the tab list scrollbar inside the gap (Arc
 // parity). The claimed gap is extra layout width on VerticalTabStripRegionView
 // (removed from MultiContentsView's leading inset) and never enters saved user
@@ -560,14 +560,21 @@ inline constexpr int ComputeDockedSidebarClaimedGapDip(
     bool zan_inset,
     bool is_member,
     bool is_expanded_settled,
-    bool is_in_split,
     bool has_side_panel,
     bool drop_target_visible) {
-  if (!zan_inset || is_member || !is_expanded_settled || is_in_split ||
-      has_side_panel || drop_target_visible) {
+  if (!zan_inset || is_member || !is_expanded_settled || has_side_panel ||
+      drop_target_visible) {
     return 0;
   }
   return kPageFrameInsetDip;
+}
+
+// MultiContentsView's own gap (DIP) at one side of its card, or of the Split
+// View panes: none on the sidebar's side once the sidebar has claimed it.
+inline constexpr int ComputeCardSideInsetDip(int inset_dip,
+                                             int claimed_gap_dip,
+                                             bool sidebar_side) {
+  return claimed_gap_dip > 0 && sidebar_side ? 0 : inset_dip;
 }
 
 // Width (DIP) of VerticalTabStripRegionView's resize strip. When the 8 DIP

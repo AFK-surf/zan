@@ -87,7 +87,7 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   //     strictly left of the 4 DIP Views resize strip ([0, 244) shell, [244, 248)
   //     resize_area_, card_left = 248, trailingSeamInset = 9) for both web pages
   //     and the empty placeholder card. Saved uncollapsed_width stays 240.
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false, false) ==
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false) ==
          zan::kPageFrameInsetDip);
   assert(zan::ComputeDockedSidebarHandleWidthDip(5, zan::kPageFrameInsetDip) == 4);
   assert(zan::ComputeDockedSidebarHandleWidthDip(5, 0) == 5);
@@ -100,12 +100,22 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   assert(zan::ComputeDockedSidebarTrailingSeamDip(5, zan::kPageFrameInsetDip) == 9);
   assert(zan::ComputeDockedSidebarTrailingSeamDip(5, 0) == 0);
   // Every non-docked-single-Arc state keeps 0 claimed gap:
-  assert(zan::ComputeDockedSidebarClaimedGapDip(false, false, true, false, false, false) == 0);  // fullscreen / non-inset
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, true, true, false, false, false) == 0);    // member browser
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, false, false, false, false) == 0);  // collapsed / flyout / animating
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, true, false, false) == 0);    // split view
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false) == 0);    // side panel between
-  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false, true) == 0);    // drop target visible
+  assert(zan::ComputeDockedSidebarClaimedGapDip(false, false, true, false, false) == 0);  // fullscreen / non-inset
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, true, true, false, false) == 0);    // member browser
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, false, false, false) == 0);  // collapsed / flyout / animating
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, true, false) == 0);    // side panel between
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true) == 0);    // drop target visible
+  // Whoever owns the gap, the card (or the Split View panes) keeps its bounds:
+  // the sidebar's side trades its inset for the claim, the far side keeps it.
+  for (const int claimed : {0, zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false)}) {
+    for (const bool sidebar_right : {false, true}) {
+      const int left = zan::ComputeCardSideInsetDip(zan::kPageFrameInsetDip, claimed, !sidebar_right);
+      const int right = zan::ComputeCardSideInsetDip(zan::kPageFrameInsetDip, claimed, sidebar_right);
+      assert(left + right + claimed == 2 * zan::kPageFrameInsetDip);
+      assert((sidebar_right ? right : left) + claimed == zan::kPageFrameInsetDip);
+      assert((sidebar_right ? left : right) == zan::kPageFrameInsetDip);
+    }
+  }
   // With claimed gap (240 + 8 = 248) and 4 DIP handle, shell is [0, 244) and resize_area_ is [244, 248) (disjoint & adjacent):
   const auto claimed_settled = zan::ComputeSidebarShellLayout(248, 760, 0, 4, 248, 6, false, false, false, false, 0, 0);
   assert(claimed_settled.visible && claimed_settled.x == 0 && claimed_settled.w == 244 && claimed_settled.h == 760);
@@ -167,10 +177,11 @@ void TestSidebarThreeStateAndOccupiedWidth() {
     };
     const auto run_single_layout = [&]() {
       const int claimed = zan::ComputeDockedSidebarClaimedGapDip(
-          true, false, true, false, false, drop_target_visible);
+          true, false, true, false, drop_target_visible);
       const int region_w = kUserW + claimed;
       const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(kResizeW, claimed);
-      const int mcv_left_inset = claimed > 0 ? 0 : zan::kPageFrameInsetDip;
+      const int mcv_left_inset = zan::ComputeCardSideInsetDip(
+          zan::kPageFrameInsetDip, claimed, true);
       const int trailing_seam = zan::ComputeDockedSidebarTrailingSeamDip(kResizeW, claimed);
       const int top_container_x = region_w;
       const int toolbar_lead_pad = std::max(0, zan::kPageFrameInsetDip - claimed);

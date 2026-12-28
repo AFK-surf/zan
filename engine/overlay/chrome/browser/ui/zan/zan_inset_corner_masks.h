@@ -57,7 +57,7 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // card's rounded corner (Aura); otherwise every piece is shadow alone.
   // `is_split_pane`: one of the two that draw a Split View pane's shadow. Always
   // shadow alone and below contents_container_views_ (so a pane covers what its
-  // neighbour casts), and never what the sidebar's side shadow follows.
+  // neighbour casts). The sidebar's side shadow follows the pane beside it.
   void AttachToHost(views::View* host,
                     bool masks_corners,
                     bool is_split_pane = false);
