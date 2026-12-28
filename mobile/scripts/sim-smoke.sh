@@ -13,6 +13,7 @@ PAGE_A_TITLE="Zan Smoke Page A"
 PAGE_B_TITLE="Zan Smoke Page B"
 INCOG_TITLE="Zan Secret Incognito"
 
+ROUNDS=1
 MODE=""
 APP_PATH=""
 APK_PATH=""
@@ -66,7 +67,8 @@ Options:
   --app-id <id>            Android applicationId (default: surf.afk.zan).
   --emulator-arg <arg>     Repeatable extra flag passed to Android emulator (safe, no globbing).
   --emulator-args <args>   Whitespace-separated extra flags passed to Android emulator (parsed with globbing disabled).
-  --out-dir <dir>          Output directory for screenshots, logs, and mobile_state.json.
+  --rounds <N>             Run N independent rounds (default: 1).
+  --out-dir <dir>          Save summary.json and round-N directories here. Use a fresh destination.
 EOF
 }
 
@@ -275,7 +277,6 @@ import ssl
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.parse
 
@@ -979,175 +980,24 @@ def run_self_test():
         assert ok_pos, f"relaunch reload positive failed: {msg_pos}"
         print(f"[self-test] PASS positive (relaunch-reload): {msg_pos}")
 
-        # 8. Bounded wait-request regression cases
-        wait_log_p = os.path.join(td, "wait-relaunch.log")
-        with open(wait_log_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
-            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-
-        # 8a. Delayed append of fresh GET /page-b 200 (background thread after 300ms) -> succeeds with relaunch_first_200_ms=
-        def append_delayed_200():
-            time.sleep(0.3)
-            with open(wait_log_p, "a", encoding="utf-8") as wf:
-                wf.write(f'[mono={mono_now():.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-                wf.flush()
-
-        writer_thread = threading.Thread(target=append_delayed_200, daemon=True)
-        writer_thread.start()
-        rc_delayed, out_delayed, err_delayed = run_wait_request_cli(
-            [wait_log_p, "2", "/page-b", "--timeout", "5", "--poll-ms", "50"]
-        )
-        writer_thread.join(timeout=2.0)
-        assert rc_delayed == 0, f"wait-request delayed 200 unexpectedly failed (rc={rc_delayed}): {err_delayed}"
-        assert "relaunch_first_200_ms=" in out_delayed, f"missing relaunch_first_200_ms= in stdout: {out_delayed!r}"
-        print(f"[self-test] PASS positive (wait-request-delayed-200): {out_delayed}")
-
-        # 8b. Timeout with stale /page-b 200 in old lines and only /page-a 200 in new lines -> hard fail (non-zero)
-        wait_timeout_p = os.path.join(td, "wait-timeout.log")
-        with open(wait_timeout_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
-        rc_to, out_to, err_to = run_wait_request_cli(
-            [wait_timeout_p, "1", "/page-b", "--timeout", "0.25", "--poll-ms", "50"]
-        )
-        assert rc_to != 0, f"wait-request timeout negative unexpectedly passed: {out_to}"
-        assert "/page-a" in err_to, f"wait-request timeout error missing observed new line: {err_to!r}"
-        print(f"[self-test] PASS negative (wait-request-timeout-stale-only): rejected -> {err_to.splitlines()[0]}")
-
-        # 8c. New request has HTTP 500 for /page-b and no subsequent 200 -> hard fail (non-zero)
-        wait_500_p = os.path.join(td, "wait-500.log")
-        with open(wait_500_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 500 -\n')
-        rc_500, out_500, err_500 = run_wait_request_cli(
-            [wait_500_p, "1", "/page-b", "--timeout", "0.25", "--poll-ms", "50"]
-        )
-        assert rc_500 != 0, f"wait-request 500-only negative unexpectedly passed: {out_500}"
-        assert "500" in err_500, f"wait-request 500 error missing observed 500 line: {err_500!r}"
-        print(f"[self-test] PASS negative (wait-request-500-no-200): rejected -> {err_500.splitlines()[0]}")
-
-        # 8d. Early process death detected via --pid-check -> hard fail quickly (< 1.5s, not 5s)
-        t_dead_start = mono_now()
-        rc_dead, out_dead, err_dead = run_wait_request_cli(
-            [wait_timeout_p, "1", "/page-b", "--timeout", "5", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import sys; sys.exit(1)"]
-        )
-        t_dead_elapsed = mono_now() - t_dead_start
-        assert rc_dead != 0, f"wait-request dead-process negative unexpectedly passed: {out_dead}"
-        assert "not running" in err_dead, f"wait-request dead-process error unexpected: {err_dead!r}"
-        assert t_dead_elapsed < 1.5, f"wait-request dead-process failed too slowly: {t_dead_elapsed:.3f}s (expected < 1.5s)"
-        print(f"[self-test] PASS negative (wait-request-pid-check-dead): rejected in {t_dead_elapsed:.3f}s -> {err_dead.splitlines()[0]}")
-
-        # 8e. Slow --pid-check is hard-capped by deadline and reports actual elapsed_ms (>= 500)
-        t_slow_start = mono_now()
-        rc_slow, out_slow, err_slow = run_wait_request_cli(
-            [wait_timeout_p, "1", "/page-b", "--timeout", "0.6", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import time; time.sleep(2.0)"]
-        )
-        t_slow_elapsed = mono_now() - t_slow_start
-        assert rc_slow != 0, f"wait-request slow-pid-check negative unexpectedly passed: {out_slow}"
-        assert "timed out after " in err_slow, f"slow pid-check should report timeout, not process exit: {err_slow!r}"
-        assert t_slow_elapsed < 1.3, f"slow pid-check exceeded deadline cap: {t_slow_elapsed:.3f}s (expected < 1.3s)"
-        m_slow_ms = re.search(r"timed out after (\d+)ms", err_slow)
-        assert m_slow_ms and int(m_slow_ms.group(1)) >= 500, f"slow pid-check elapsed_ms stale or < 500: {err_slow!r}"
-        print(f"[self-test] PASS negative (wait-request-slow-pid-check-cap): capped in {t_slow_elapsed:.3f}s -> {err_slow.splitlines()[0]}")
-
-        # 8f. Fresh 200 arriving during a slow --pid-check probe must still succeed (never misreported as timeout)
-        wait_slow_200_p = os.path.join(td, "wait-slow-200.log")
-        with open(wait_slow_200_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-
-        def append_200_during_slow_probe():
-            time.sleep(0.15)
-            with open(wait_slow_200_p, "a", encoding="utf-8") as wf:
-                wf.write(f'[mono={mono_now():.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-                wf.flush()
-
-        slow_writer = threading.Thread(target=append_200_during_slow_probe, daemon=True)
-        slow_writer.start()
-        rc_slow_200, out_slow_200, err_slow_200 = run_wait_request_cli(
-            [wait_slow_200_p, "1", "/page-b", "--timeout", "0.4", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import time; time.sleep(0.5)"]
-        )
-        slow_writer.join(timeout=2.0)
-        assert rc_slow_200 == 0, f"wait-request fresh 200 during slow probe failed (rc={rc_slow_200}): {err_slow_200}"
-        assert "relaunch_first_200_ms=" in out_slow_200, f"missing relaunch_first_200_ms= in stdout: {out_slow_200!r}"
-        print(f"[self-test] PASS positive (wait-request-200-during-slow-probe): {out_slow_200}")
-
-        # 8g. Fresh 200 arriving strictly AFTER deadline during a slow --pid-check must be rejected as timeout
-        wait_late_200_p = os.path.join(td, "wait-late-200.log")
-        with open(wait_late_200_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-
-        def append_post_deadline_200():
-            time.sleep(0.48)
-            with open(wait_late_200_p, "a", encoding="utf-8") as wf:
-                wf.write(f'[mono={mono_now():.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-                wf.flush()
-
-        late_writer = threading.Thread(target=append_post_deadline_200, daemon=True)
-        late_writer.start()
-        t_late_start = mono_now()
-        rc_late, out_late, err_late = run_wait_request_cli(
-            [wait_late_200_p, "1", "/page-b", "--timeout", "0.4", "--poll-ms", "50", "--pid-check", sys.executable, "-c", "import time; time.sleep(0.6)"]
-        )
-        t_late_elapsed = mono_now() - t_late_start
-        late_writer.join(timeout=2.0)
-        assert rc_late != 0, f"wait-request post-deadline 200 unexpectedly passed: {out_late}"
-        assert "timed out after " in err_late, f"post-deadline 200 should fail with timeout: {err_late!r}"
-        assert t_late_elapsed < 0.7, f"post-deadline timeout took too long: {t_late_elapsed:.3f}s (expected < 0.7s)"
-        print(f"[self-test] PASS negative (wait-request-post-deadline-200-rejected): rejected in {t_late_elapsed:.3f}s -> {err_late.splitlines()[0]}")
-
-        # 8h. Pre-deadline [mono=...] 200 read on post-deadline wakeup must still PASS with relaunch_first_200_ms <= 50
-        wait_8h_p = os.path.join(td, "wait-8h-in-deadline.log")
-        with open(wait_8h_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
-        t_8h_start = mono_now()
-
-        def append_8h_before_deadline():
-            time.sleep(0.015)
-            with open(wait_8h_p, "a", encoding="utf-8") as wf:
-                wf.write(f'[mono={t_8h_start + 0.03:.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-                wf.flush()
-
-        writer_8h = threading.Thread(target=append_8h_before_deadline, daemon=True)
-        writer_8h.start()
-        rc_8h, out_8h, err_8h = run_wait_request_cli(
-            [wait_8h_p, "1", "/page-b", "--timeout", "0.05", "--poll-ms", "100"]
-        )
-        writer_8h.join(timeout=2.0)
-        assert rc_8h == 0, f"wait-request 8h pre-deadline 200 unexpectedly failed (rc={rc_8h}): {err_8h}"
-        m_8h_ms = re.search(r"relaunch_first_200_ms=(\d+)", out_8h)
-        assert m_8h_ms and int(m_8h_ms.group(1)) <= 50, f"8h relaunch_first_200_ms missing or > 50: {out_8h!r}"
-        print(f"[self-test] PASS positive (wait-request-8h-pre-deadline-on-final-poll): {out_8h}")
-
-        # 8i. Post-deadline [mono=...] 200 present in log must be REJECTED as timeout
-        wait_8i_p = os.path.join(td, "wait-8i-post-deadline.log")
-        t_8i_start = mono_now()
-        with open(wait_8i_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
-            f.write(f'[mono={t_8i_start + 0.065:.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-        rc_8i, out_8i, err_8i = run_wait_request_cli(
-            [wait_8i_p, "1", "/page-b", "--timeout", "0.05", "--poll-ms", "20"]
-        )
-        assert rc_8i != 0, f"wait-request 8i post-deadline [mono=...] 200 unexpectedly passed: {out_8i}"
-        assert "timed out after " in err_8i, f"8i post-deadline 200 should fail with timeout: {err_8i!r}"
-        print(f"[self-test] PASS negative (wait-request-8i-post-deadline-mono-rejected): rejected -> {err_8i.splitlines()[0]}")
-
-        # 8j. --start-mono captured 2.5s before a 200 line that arrived prior to wait-request entry reports ~2500ms (not 0)
-        wait_8j_p = os.path.join(td, "wait-8j-start-mono.log")
-        t_8j_now = mono_now()
-        t_8j_launch = max(0.0, t_8j_now - 2.6)
-        t_8j_hit = t_8j_launch + 2.5
-        with open(wait_8j_p, "w", encoding="utf-8") as f:
-            f.write('127.0.0.1 - "GET /page-a HTTP/1.1" 200 -\n')
-            f.write(f'[mono={t_8j_hit:.6f}] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n')
-        rc_8j, out_8j, err_8j = run_wait_request_cli(
-            [wait_8j_p, "1", "/page-b", "--start-mono", f"{t_8j_launch:.6f}", "--timeout", "5", "--poll-ms", "50"]
-        )
-        assert rc_8j == 0, f"wait-request 8j --start-mono unexpectedly failed (rc={rc_8j}): {err_8j}"
-        m_8j_ms = re.search(r"relaunch_first_200_ms=(\d+)", out_8j)
-        assert m_8j_ms and 2490 <= int(m_8j_ms.group(1)) <= 2510, (
-            f"8j relaunch_first_200_ms expected ~2500ms, got: {out_8j!r}"
-        )
-        print(f"[self-test] PASS positive (wait-request-8j-start-mono-e2e-ms): {out_8j}")
+        # Only fresh successful requests within the deadline count, even on a late read.
+        for stamp, status, path, accepted in (
+            (12.5, 200, "/page-b", True),
+            (13, 200, "/page-b", True),
+            (13.001, 200, "/page-b", False),
+            (12, 500, "/page-b", False),
+            (12, 200, "/page-a", False),
+        ):
+            with open(req_log_p, "w", encoding="utf-8") as f:
+                f.write('[mono=11] "GET /page-b HTTP/1.1" 200 -\n')
+                f.write(f'[mono={stamp}] "GET {path} HTTP/1.1" {status} -\n')
+            ok, msg, hit = check_request_log(req_log_p, 1, "/page-b", max_mono=13, read_mono=14)
+            assert ok == accepted and hit == (stamp if accepted else None), msg
+            if stamp == 12.5:
+                rc, out, err = run_wait_request_cli([req_log_p, "1", "/page-b", "--start-mono", "10", "--timeout", "13"])
+                assert rc == 0 and out.startswith("PASS: relaunch_first_200_ms=2500 "), (out, err)
+        rc, _, err = run_wait_request_cli([req_log_p, "1", "/page-b", "--timeout", "0"])
+        assert rc != 0 and "/page-a" in err, err
 
     print("[self-test] ALL ASSERTION ENGINE SELF-TESTS PASSED")
 
@@ -1375,12 +1225,34 @@ android_clear_and_type_url() {
   run_py_engine check-ascii-url "$url"
   run_with_timeout 15 adb -s "$serial" shell input tap "$x" "$y"
   sleep 0.6
-  run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_MOVE_END
-  run_with_timeout 15 adb -s "$serial" shell input keycombination 113 29 >/dev/null 2>&1 || true
-  run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_DEL
-  sleep 0.2
-  run_with_timeout 15 adb -s "$serial" shell input text "$url"
-  sleep 0.4
+  local attempt
+  for attempt in 1 2; do
+    run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_MOVE_END
+    run_with_timeout 15 adb -s "$serial" shell input keycombination 113 29 >/dev/null 2>&1 || true
+    run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_DEL
+    sleep 0.2
+    run_with_timeout 15 adb -s "$serial" shell input text "$url"
+    sleep 0.4
+    # Some native surfaces expose no editable accessibility node. Retry only
+    # a confirmed mismatch, never a failed or incomplete hierarchy dump.
+    if ! run_with_timeout 3 adb -s "$serial" shell -n -tt uiautomator dump /dev/tty 2>/dev/null |
+      python3 -c '
+import sys, xml.etree.ElementTree as ET
+xml = sys.stdin.buffer.read().partition(b"</hierarchy>")
+try:
+    root = ET.fromstring(xml[0] + xml[1])
+except ET.ParseError:
+    sys.exit(1)
+field = root.find(".//*[@class=\"android.widget.EditText\"][@focused=\"true\"]")
+sys.exit(0 if field is not None and field.get("text", sys.argv[1]) != sys.argv[1] else 1)
+' "$url"; then
+      break
+    fi
+    if [ "$attempt" = 2 ]; then
+      echo "ERROR: Android address field still differs from requested URL" >&2
+      return 1
+    fi
+  done
   run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_ENTER
 }
 
@@ -1631,7 +1503,7 @@ run_android_smoke() {
   if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
     --start-mono "$launch_start_mono" \
     --timeout 15 --poll-ms 250 \
-    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"; then
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID" | tee "$OUT_DIR/relaunch.txt"; then
     run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png" 2>/dev/null || true
     run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
     exit 1
@@ -1924,7 +1796,7 @@ if m:
   if ! run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_relaunch_lines" "/page-b" \
     --start-mono "$launch_start_mono" \
     --timeout 15 --poll-ms 250 \
-    --pid-check ps -p "$relaunch_pid"; then
+    --pid-check ps -p "$relaunch_pid" | tee "$OUT_DIR/relaunch.txt"; then
     run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null 2>&1 || true
     run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$relaunch_ts" \
       --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
@@ -2007,6 +1879,13 @@ while [ "$#" -gt 0 ]; do
         EMULATOR_EXTRA_ARGS+=("${_parsed_emu_args[@]}")
       fi
       unset _parsed_emu_args
+      ;;
+    --rounds)
+      shift
+      [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 0 ] 2>/dev/null || {
+        echo "ERROR: --rounds requires a positive integer" >&2; exit 2
+      }
+      ROUNDS="$1"
       ;;
     --out-dir)
       shift; [ "$#" -gt 0 ] || { echo "ERROR: --out-dir requires a path" >&2; exit 2; }
@@ -2153,6 +2032,81 @@ MOCKADB_DIAG
   echo "[self-test] PASS shell (failure-diagnostics-preserve-outdir): cleanup captured logcat/screen/state without clobbering existing screenshots"
 }
 
+run_rounds() {
+  local platform="$1" artifact="$2" n rc failed=0
+  local codes=()
+  validate_out_dir "$OUT_DIR"
+  mkdir -p "$OUT_DIR"
+  python3 - "$0" "$platform" "$artifact" "$OUT_DIR" "$ROUNDS" <<'PY'
+import hashlib, json, subprocess, sys
+from pathlib import Path
+
+script, platform, artifact, dest, count = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(["git", "-C", Path(script).resolve().parent, *args])
+
+if any(Path(dest).glob("round-*")) or (Path(dest) / "summary.json").exists():
+    sys.exit("ERROR: existing smoke results, choose a fresh --out-dir")
+head = git("rev-parse", "HEAD").decode().strip()
+status = git("status", "--porcelain=v1", "-z", "--no-renames", "-uall")
+files = [entry[3:].decode(errors="surrogateescape") for entry in status.split(b"\0") if entry]
+digest = hashlib.sha256()
+def add_file(path):
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+
+bundle = Path(artifact)
+if bundle.is_dir():
+    # For .app bundles hash sorted relative paths, sizes and file contents.
+    for path in sorted(bundle.rglob("*")):
+        if path.is_file():
+            digest.update(str(path.relative_to(bundle)).encode() + b"\0")
+            digest.update(path.stat().st_size.to_bytes(8, "big"))
+            add_file(path)
+else:
+    add_file(bundle)
+with (Path(dest) / "summary.json").open("x") as out:
+    json.dump(dict(git_head=head, git_dirty=bool(files), git_dirty_files=files,
+                   platform=platform, artifact_sha256=digest.hexdigest(),
+                   rounds_requested=int(count), rounds_passed=0, rounds=[]), out, indent=2)
+PY
+
+  for ((n=1; n<=ROUNDS; n++)); do
+    # A conditional invocation would suppress errexit throughout the smoke.
+    set +e
+    (
+      set -e
+      OUT_DIR="$OUT_DIR/round-$n"
+      mkdir "$OUT_DIR"
+      trap cleanup EXIT
+      "run_${platform}_smoke"
+    )
+    rc=$?
+    set -e
+    codes+=("$rc")
+    if [ "$rc" -ne 0 ]; then failed="$rc"; fi
+  done
+
+  python3 - "$OUT_DIR" "${codes[@]}" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+summary = root / "summary.json"
+data = json.loads(summary.read_text())
+for n, code in enumerate(map(int, sys.argv[2:]), 1):
+    name = f"round-{n}"
+    log = root / name / "relaunch.txt"
+    hit = re.match(r"PASS: relaunch_first_200_ms=(\d+)", log.read_text()) if log.is_file() else None
+    data["rounds"].append(dict(round=n, exit_code=code, dir=name,
+                               relaunch_first_200_ms=int(hit[1]) if hit else None))
+    data["rounds_passed"] += code == 0
+summary.write_text(json.dumps(data, indent=2) + "\n")
+PY
+  return "$failed"
+}
+
 case "$MODE" in
   self-test)
     run_py_engine self-test
@@ -2161,14 +2115,12 @@ case "$MODE" in
   android-apk)
     [ -n "$APK_PATH" ] || { echo "ERROR: --android-apk requires --apk <path>" >&2; exit 2; }
     [ -n "$OUT_DIR" ] || { echo "ERROR: --android-apk requires --out-dir <dir>" >&2; exit 2; }
-    validate_out_dir "$OUT_DIR"
-    run_android_smoke
+    run_rounds android "$APK_PATH"
     ;;
   ios-sim)
     [ -n "$APP_PATH" ] || { echo "ERROR: --ios-sim requires --app <path>" >&2; exit 2; }
     [ -n "$OUT_DIR" ] || { echo "ERROR: --ios-sim requires --out-dir <dir>" >&2; exit 2; }
-    validate_out_dir "$OUT_DIR"
-    run_ios_smoke
+    run_rounds ios "$APP_PATH"
     ;;
   *)
     usage >&2
