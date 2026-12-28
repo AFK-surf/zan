@@ -117,6 +117,11 @@ std::set<PinKey>& RevocableCancelCreates() {
   return *cancels;
 }
 
+std::map<std::string, uint64_t>& UnboundCreateBarrierEpoch() {
+  static base::NoDestructor<std::map<std::string, uint64_t>> epochs;
+  return *epochs;
+}
+
 bool HasBusyPinTxnInProfile(const std::string& profile_id) {
   for (const auto& [key, txn] : ProfilePinTxns()) {
     if (key.first == profile_id && txn.IsBusy()) {
@@ -416,6 +421,7 @@ void ClearGlobalPinTxnStateForProfile(const std::string& profile_id) {
   };
   erase_pid(ProfilePinTxns());
   erase_pid(ProfilePinWaiters());
+  UnboundCreateBarrierEpoch().erase(profile_id);
   erase_pid(TombstoneReplacements());
   TombstoneReplacementOrder().erase(profile_id);
   for (auto it = RevocableCancelCreates().begin();
@@ -764,6 +770,15 @@ bool ZanInvarSidebar::PreparePinCreateInSync(BrowserWindowInterface* browser,
   }
   const std::string persist_space(sp_res.space_id);
   const bool was_empty = pl->pin_id.empty();
+  const uint64_t barrier_epoch = GetUnboundCreateBarrierEpoch(pid);
+  if (ShouldBlockUnboundCreate(cached_profile_read_epoch_, barrier_epoch)) {
+    if (!was_empty) {
+      batch->seen.insert(pl->pin_id);
+      batch->held.insert(pl->pin_id);
+    }
+    RequestCoalescedProfileRead(pid, barrier_epoch);
+    return false;
+  }
   std::string cand_id = pl->pin_id;
   if (was_empty) {
     const std::string legacy_id =
@@ -1136,6 +1151,141 @@ void ZanInvarSidebar::SettlePinCreateBatch(
   }
   if (need_resync) self->SchedulePinSync();
   if (need_snapshot) self->ScheduleCoalescedSnapshot();
+}
+
+uint64_t ZanInvarSidebar::GetUnboundCreateBarrierEpoch(const std::string& pid) {
+  const auto it = UnboundCreateBarrierEpoch().find(pid);
+  return it != UnboundCreateBarrierEpoch().end() ? it->second : 0;
+}
+
+uint64_t ZanInvarSidebar::AdvanceUnboundCreateBarrierEpoch(
+    const std::string& pid) {
+  if (pid.empty()) {
+    return 0;
+  }
+  const uint64_t next = AllocPinGen();
+  UnboundCreateBarrierEpoch()[pid] = next;
+  return next;
+}
+
+void ZanInvarSidebar::RequestCoalescedProfileRead(const std::string& profile_id,
+                                                  uint64_t min_epoch) {
+  if (profile_id.empty() || GetActiveProfileId() != profile_id) {
+    return;
+  }
+  const uint64_t target =
+      (std::max)(min_epoch, GetUnboundCreateBarrierEpoch(profile_id));
+  if (pending_profile_read_epoch_ > 0 &&
+      pending_read_profile_id_ == profile_id) {
+    if (pending_profile_read_epoch_ < target) {
+      required_reread_epoch_ = (std::max)(required_reread_epoch_, target);
+    }
+    return;
+  }
+  if (cached_favorites_profile_id_ != profile_id ||
+      !folders_loaded_for_profile_ || cached_profile_read_epoch_ < target) {
+    RefreshSharedStoreState();
+  }
+}
+
+void ZanInvarSidebar::ResetProfileReadBarrierState() {
+  pending_profile_read_epoch_ = 0;
+  pending_read_profile_id_.clear();
+  cached_profile_read_epoch_ = 0;
+  required_reread_epoch_ = 0;
+}
+
+bool ZanInvarSidebar::SettleProfileReadBarrier(const std::string& profile_id,
+                                               uint64_t read_started_epoch,
+                                               uint64_t queued_reread_epoch,
+                                               bool folders_loaded,
+                                               bool* out_schedule_sync) {
+  if (!folders_loaded) {
+    return DecideProfileReadFollowup(/*folders_loaded=*/false,
+                                     queued_reread_epoch,
+                                     cached_profile_read_epoch_, 0)
+        .trigger_followup_read;
+  }
+  const uint64_t barrier = GetUnboundCreateBarrierEpoch(profile_id);
+  const bool was_below_barrier =
+      ShouldBlockUnboundCreate(cached_profile_read_epoch_, barrier);
+  cached_profile_read_epoch_ =
+      (std::max)(cached_profile_read_epoch_, read_started_epoch);
+  bool verify_settled = false;
+  if (!ShouldBlockUnboundCreate(cached_profile_read_epoch_, barrier)) {
+    for (auto it = pins_pending_verify_.begin();
+         it != pins_pending_verify_.end();) {
+      if (it->first == profile_id) {
+        it = pins_pending_verify_.erase(it);
+        verify_settled = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+  const uint64_t cur_barrier = GetUnboundCreateBarrierEpoch(profile_id);
+  const ProfileReadFollowupDecision followup = DecideProfileReadFollowup(
+      /*folders_loaded=*/true, queued_reread_epoch, cached_profile_read_epoch_,
+      cur_barrier);
+  if (out_schedule_sync &&
+      (verify_settled ||
+       (was_below_barrier &&
+        !ShouldBlockUnboundCreate(cached_profile_read_epoch_, cur_barrier)))) {
+    *out_schedule_sync = true;
+  }
+  return followup.trigger_followup_read;
+}
+
+void ZanInvarSidebar::OnGlobalPinRemoveFailed(const std::string& profile_id,
+                                              const std::string& pin_id,
+                                              uint64_t fail_epoch) {
+  if (GetActiveProfileId() != profile_id) {
+    return;
+  }
+  pins_pending_verify_.insert({profile_id, pin_id});
+  const bool same_cached = cached_favorites_profile_id_ == profile_id;
+  if (same_cached && !IsPinTxnBusy(profile_id, pin_id)) {
+    pin_title_state_.erase({profile_id, pin_id});
+  }
+  base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
+  RequestCoalescedProfileRead(profile_id, fail_epoch);
+  if (weak && same_cached && GetActiveProfileId() == profile_id &&
+      cached_favorites_profile_id_ == profile_id) {
+    ShowToastIfActive("Couldn't remove pinned tab");
+  }
+}
+
+void ZanInvarSidebar::OnProfileDeletedPinCleanup(const std::string& profile_id,
+                                                 bool clear_global) {
+  for (auto pit = pin_title_state_.begin(); pit != pin_title_state_.end();) {
+    pit = (pit->first.first == profile_id) ? pin_title_state_.erase(pit)
+                                           : std::next(pit);
+  }
+  for (auto rit = pending_revived_pins_.begin();
+       rit != pending_revived_pins_.end();) {
+    rit = (rit->first.first == profile_id) ? pending_revived_pins_.erase(rit)
+                                           : std::next(rit);
+  }
+  for (auto dit = deferred_revive_pins_.begin();
+       dit != deferred_revive_pins_.end();) {
+    dit = (dit->first.first == profile_id) ? deferred_revive_pins_.erase(dit)
+                                           : std::next(dit);
+  }
+  for (auto vit = pins_pending_verify_.begin();
+       vit != pins_pending_verify_.end();) {
+    vit = (vit->first == profile_id) ? pins_pending_verify_.erase(vit)
+                                     : std::next(vit);
+  }
+  if (clear_global) {
+    ClearGlobalPinStateForProfile(profile_id);
+  }
+  if (profile_id == GetActiveProfileId() ||
+      profile_id == cached_favorites_profile_id_ ||
+      profile_id == pending_read_profile_id_) {
+    cached_store_ver_ = 0;
+    cached_profile_snapshot_ver_ = 0;
+    ResetProfileReadBarrierState();
+  }
 }
 
 void ZanInvarSidebar::ReconcilePinFoldersAfterRead(

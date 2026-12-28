@@ -1133,6 +1133,43 @@ constexpr bool ShouldPromoteExplicitUndoIntent(
          !in.pin_removed && !in.retired;
 }
 
+// Fail-closed readback barrier: blocks unbound pin creates until the sidebar's
+// `cached_read_epoch` reaches the Profile's `barrier_epoch`.
+constexpr bool ShouldBlockUnboundCreate(uint64_t cached_read_epoch,
+                                        uint64_t barrier_epoch) noexcept {
+  return barrier_epoch > 0 && cached_read_epoch < barrier_epoch;
+}
+
+// Per-sidebar coalesced profile read follow-up decision when an in-flight read
+// settles:
+// - If `!folders_loaded` (read failure): only consume `queued_reread_epoch > 0`
+//   once at the tail of `OnSharedStoreRead` (never spins when idle).
+// - If `folders_loaded`: compare `cached_read_epoch` against
+//   `max(queued_reread_epoch, barrier_epoch)`: if still behind, schedule one
+//   tail-end follow-up read after folder reconciliation and `PushSnapshot()`
+//   (guaranteeing convergence even when the shared barrier advanced while an
+//   in-flight read had `queued_reread_epoch == 0`).
+struct ProfileReadFollowupDecision {
+  bool trigger_followup_read = false;
+};
+
+constexpr ProfileReadFollowupDecision DecideProfileReadFollowup(
+    bool folders_loaded,
+    uint64_t queued_reread_epoch,
+    uint64_t cached_read_epoch,
+    uint64_t barrier_epoch) noexcept {
+  if (!folders_loaded) {
+    return {.trigger_followup_read = queued_reread_epoch != 0};
+  }
+  const uint64_t need_epoch = queued_reread_epoch > barrier_epoch
+                                  ? queued_reread_epoch
+                                  : barrier_epoch;
+  if (need_epoch > 0 && cached_read_epoch < need_epoch) {
+    return {.trigger_followup_read = true};
+  }
+  return {};
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_PINNED_TAB_POLICY_H_
