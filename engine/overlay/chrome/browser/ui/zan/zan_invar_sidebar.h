@@ -26,6 +26,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_address_anchor_policy.h"
 #include "chrome/browser/ui/zan/zan_default_browser_policy.h"
+#include "chrome/browser/ui/zan/zan_download_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_arc_import_open_tabs_policy.h"
@@ -73,6 +74,7 @@ class ZoomController;
 
 namespace zan {
 
+struct ZanDownloadDragDiskProbe;
 enum class ToolbarIntent;
 class ZanArcImport;
 class ZanBoostManager;
@@ -247,6 +249,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void DismissTransientPopovers();
   void OnHostBoundsChanged();
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
+  void NotifyPointerLeftPress() { (void)download_drag_pointer_.OnLeftPress(); }
+  void NotifyPointerGestureEnded() {
+    download_drag_pointer_.OnReleaseOrCancel();
+  }
   void SetInsets(int top_inset, int leading_inset);
   void HideDownloadDock();
   // Whether this window's Library has the downloads and can say so.
@@ -548,6 +554,20 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnExtensionsChanged();
   void SyncDownloadObserver();
   void OnDownloadsChanged();
+  void OnDownloadDragFileProbed(int32_t reply_surface_id,
+                                uint64_t mount_gen,
+                                uint64_t req_id,
+                                uint64_t gesture_seq,
+                                uint32_t download_id,
+                                base::FilePath expected_file_path,
+                                ZanDownloadDragDiskProbe probe);
+  void OnSidebarPointerGesture(bool left_down) {
+    if (left_down) {
+      NotifyPointerLeftPress();
+    } else {
+      NotifyPointerGestureEnded();
+    }
+  }
   void OnDownloadToast(const std::string& message, bool held);
   void OnDownloadStarted();
   // Throws a started download's badge into the Library button at `library`
@@ -1054,6 +1074,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanFaviconFetcher> favicon_fetcher_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
+  DownloadDragPointerTracker download_drag_pointer_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;
   std::unique_ptr<ZanDownloadThumbnailer> download_thumbnailer_;
   std::unique_ptr<ZanBoostManager> boost_manager_;

@@ -11,6 +11,7 @@
 #include "chrome/browser/download/download_commands.h"
 #include "chrome/browser/download/download_item_model.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/zan/zan_download_drag_policy.h"
 #include "components/download/public/common/download_danger_type.h"
 #include "components/offline_items_collection/core/fail_state.h"
 #include "net/base/filename_util.h"
@@ -219,6 +220,36 @@ bool ZanDownloadObserver::PerformAction(std::string_view method, uint32_t id) {
     return true;
   }
   return false;
+}
+
+std::optional<ZanDownloadObserver::ResolvedDownloadDragTarget>
+ZanDownloadObserver::ResolveDragTarget(uint32_t id) const {
+  if (!manager_ || id == 0) return std::nullopt;
+  download::DownloadItem* item = manager_->GetDownload(id);
+  if (!item) return std::nullopt;
+
+  // Strictly use GetTargetFilePath() with zero disk IO on the UI thread; never
+  // fall back to GetFullPath() (which may point to a temporary .crdownload).
+  base::FilePath target_path = item->GetTargetFilePath();
+  ResolvedDownloadDragTarget target;
+  target.id = item->GetId();
+  target.state = MapDownloadState(item->GetState());
+  target.is_transient = item->IsTransient();
+  target.is_dangerous = item->IsDangerous();
+  target.is_insecure = item->IsInsecure();
+  target.file_externally_removed = item->GetFileExternallyRemoved();
+  target.hold = std::string(DownloadHold(HoldFactsOf(item)));
+  target.target_path_utf8 = target_path.AsUTF8Unsafe();
+  if (!EvaluateDownloadFileDragMetadata(target.ToMetadataFacts()).allowed) {
+    return std::nullopt;
+  }
+
+  base::FilePath name_path = item->GetFileNameToReportUser();
+  if (name_path.empty()) name_path = target_path.BaseName();
+  target.file_path = std::move(target_path);
+  target.display_name = SanitizeDownloadFilename(
+      name_path.AsUTF8Unsafe(), kZanDownloadSnapshotMaxFilenameChars);
+  return target;
 }
 
 void ZanDownloadObserver::OnDownloadCreated(content::DownloadManager* manager, download::DownloadItem* item) {

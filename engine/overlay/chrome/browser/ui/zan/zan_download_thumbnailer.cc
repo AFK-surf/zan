@@ -71,6 +71,14 @@ void ZanDownloadThumbnailer::Sync(const std::string& scope,
   if (repushed_any && on_pushed_) on_pushed_.Run();
 }
 
+std::vector<uint8_t> ZanDownloadThumbnailer::CopyCachedThumbnailPng(
+    uint32_t id) const {
+  if (const auto* cached = cache_.CachedPngById(id)) {
+    return *cached;
+  }
+  return {};
+}
+
 void ZanDownloadThumbnailer::Reset() {
   weak_factory_.InvalidateWeakPtrs();
   const std::vector<uint32_t> evicted = cache_.Clear();

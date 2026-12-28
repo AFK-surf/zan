@@ -267,6 +267,7 @@ fn zan_lib_row(
   lead? : (view::View) -> Unit,
   held~ : () -> Bool = fn() { false },
   menu? : (view::View, view::Menu, Bool) -> Unit,
+  on_btn? : (view::View) -> Unit,
 ) -> Unit {
   // (the room the buttons take at the end of the row, or of its name: its words end 6pt clear of them)
   let room = fn() { let w = acts_w(); if w > 0.0 { w + 12.0 } else { 10.0 } }
@@ -294,6 +295,7 @@ fn zan_lib_row(
       .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
       .ring_inset(true)
       shell_ui::shell_press(b, fn() { btn.pressed() })
+      match on_btn { Some(f) => f(b), None => () }
       tile(b)
       // (the second line's room with no `aside` over its end: what it cannot show as the pointer is on the row is told)
       let line_w = signals::signal(1000.0)
@@ -517,6 +519,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
         // (the list may have moved on under the menu: the keys go back only to that download's own row)
         (dl_menu.ask)(id, control, m, by_keys, Some(fn() { control.alive() && signals::untracked(key_by) == id && control.ask_focus(visible=by_keys) }))
       },
+      on_btn=fn(b) { zan_dl_attach_file_drag(b, store, it, horizontal_bias=true) },
     )
   } else if sec == "spaces" {
     let sp = fn() { store.space_signal(key_by()).get() }

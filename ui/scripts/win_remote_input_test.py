@@ -13,6 +13,31 @@ ZAN = ROOT / "engine/overlay/chrome/browser/ui/zan"
 INPUT_VIEW_CC = (ZAN / "zan_remote_input_view_win.cc").read_text(encoding="utf-8")
 OVERLAY_WIDGET_CC = (ZAN / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 
+_BASE_STUB = r"""
+namespace base {
+struct RepeatingClosure {
+  int* calls = nullptr;
+  explicit operator bool() const { return calls != nullptr; }
+  void Run() { if (calls) ++(*calls); }
+};
+template <class Sig> struct RepeatingCallback;
+template <> struct RepeatingCallback<void(bool)> {
+  std::vector<bool>* calls = nullptr;
+  explicit operator bool() const { return calls != nullptr; }
+  void Run(bool v) { if (calls) calls->push_back(v); }
+};
+template <class T> struct WeakPtr {
+  T* ptr = nullptr;
+  explicit operator bool() const { return ptr != nullptr; }
+};
+template <class T> struct WeakPtrFactory {
+  T* ptr;
+  explicit WeakPtrFactory(T* p) : ptr(p) {}
+  WeakPtr<T> GetWeakPtr() { return {ptr}; }
+};
+}  // namespace base
+"""
+
 CPP_TEST = r"""
 #include <cassert>
 #include <cstdint>
@@ -106,24 +131,10 @@ class WinRemoteInputContract(unittest.TestCase):
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-
-namespace base {
-struct RepeatingClosure {
-  int* calls = nullptr;
-  explicit operator bool() const { return calls != nullptr; }
-  void Run() { if (calls) ++(*calls); }
-};
-template <class T> class RepeatingCallback {};
-template <class T> struct WeakPtr {
-  T* ptr = nullptr;
-  explicit operator bool() const { return ptr != nullptr; }
-};
-template <class T> struct WeakPtrFactory {
-  T* ptr;
-  explicit WeakPtrFactory(T* p) : ptr(p) {}
-  WeakPtr<T> GetWeakPtr() { return {ptr}; }
-};
-}  // namespace base
+#include <vector>
+"""
+            + _BASE_STUB
+            + r"""
 
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
 
@@ -140,6 +151,7 @@ class ZanRemoteInputViewWin {
   int32_t sid_ = 7;
   const ZanRemoteWinApi* api_ = nullptr;
   base::RepeatingClosure wake_;
+  base::RepeatingCallback<void(bool)> pointer_gesture_cb_;
   bool focus_acquired_for_drag_ = false;
   int release_temp_focus_calls = 0;
   base::WeakPtrFactory<ZanRemoteInputViewWin> weak_factory_{this};
@@ -159,12 +171,15 @@ int main() {
   old_dll.input_capture_lost = FakeCaptureLost;
 
   ZanRemoteInputViewWin view;
+  std::vector<bool> gesture_events;
   view.api_ = &old_dll;
   view.wake_.calls = &wakes;
+  view.pointer_gesture_cb_ = {&gesture_events};
   view.pointer_focus_.pressed = 1;
   view.OnMouseCaptureLost();
   assert(!view.pointer_focus_.pressed.has_value());
   assert(g_capture_lost_calls == 1 && g_capture_lost_sid == 7 && wakes == 1);
+  assert(gesture_events.size() == 1 && !gesture_events.back());
 
   // Full new DLL (sizeof(ZanRemoteWinApi)).
   ZanRemoteWinApi new_dll = old_dll;
@@ -210,25 +225,9 @@ int main() {
 #include <cstdint>
 #include <string>
 #include <vector>
-
-namespace base {
-struct RepeatingClosure {
-  int* calls = nullptr;
-  explicit operator bool() const { return calls != nullptr; }
-  void Run() { if (calls) ++(*calls); }
-};
-template <class T>
-struct WeakPtr {
-  T* ptr = nullptr;
-  explicit operator bool() const { return ptr != nullptr; }
-};
-template <class T>
-struct WeakPtrFactory {
-  T* ptr;
-  explicit WeakPtrFactory(T* p) : ptr(p) {}
-  WeakPtr<T> GetWeakPtr() { return {ptr}; }
-};
-}  // namespace base
+"""
+            + _BASE_STUB
+            + r"""
 
 namespace gfx {
 struct Point {
@@ -354,6 +353,7 @@ class ZanRemoteInputViewWin : public views::View {
   bool forward_shortcuts_ = false;
   base::RepeatingClosure wake_;
   base::RepeatingClosure blur_;
+  base::RepeatingCallback<void(bool)> pointer_gesture_cb_;
   base::RepeatingClosure fallback_focus_;
   TextureImeState ime_;
   CachedImeState remote_ime_;
@@ -489,25 +489,9 @@ int main() {
 #include <optional>
 #include <string>
 #include <vector>
-
-namespace base {
-struct RepeatingClosure {
-  int* calls = nullptr;
-  explicit operator bool() const { return calls != nullptr; }
-  void Run() { if (calls) ++(*calls); }
-};
-template <class T>
-struct WeakPtr {
-  T* ptr = nullptr;
-  explicit operator bool() const { return ptr != nullptr; }
-};
-template <class T>
-struct WeakPtrFactory {
-  T* ptr;
-  explicit WeakPtrFactory(T* p) : ptr(p) {}
-  WeakPtr<T> GetWeakPtr() { return {ptr}; }
-};
-}  // namespace base
+"""
+            + _BASE_STUB
+            + r"""
 
 namespace gfx {
 struct Point {
@@ -625,6 +609,7 @@ class ZanRemoteInputViewWin : public views::View {
   bool forward_shortcuts_ = true;
   base::RepeatingClosure wake_;
   base::RepeatingClosure blur_;
+  base::RepeatingCallback<void(bool)> pointer_gesture_cb_;
   base::RepeatingClosure fallback_focus_;
   TextureImeState ime_;
   CachedImeState remote_ime_;
@@ -765,11 +750,21 @@ int main() {
   sidebar.OnMouseReleased(ui::MouseEvent{});
   assert(fm.GetFocusedView() == &web_view && !sidebar.focus_acquired_for_drag_);
   // Same via OnMouseCaptureLost:
+  std::vector<bool> gesture_events;
+  sidebar.pointer_gesture_cb_ = {&gesture_events};
   assert(sidebar.OnMousePressed(ui::MouseEvent{}));
   assert(sidebar.OnMouseDragged(ui::MouseEvent{}));
   assert(fm.GetFocusedView() == &sidebar && sidebar.focus_acquired_for_drag_);
   sidebar.OnMouseCaptureLost();
   assert(fm.GetFocusedView() == &web_view && !sidebar.focus_acquired_for_drag_);
+  // OnMouseCaptureLost() fires false unconditionally, and ReleaseTemporaryFocus()
+  // blurs the sidebar which also fires false unconditionally.
+  assert(gesture_events.size() == 2 && !gesture_events[0] && !gesture_events[1]);
+  // Direct OnBlur() also ends any active pointer gesture even when !ime_.focused:
+  assert(!sidebar.ime_.focused);
+  sidebar.OnBlur();
+  assert(gesture_events.size() == 3 && !gesture_events.back());
+  sidebar.pointer_gesture_cb_ = {};
 
   // 7. P2: Right-click menu -> Rename -> FocusForTemporaryIme() -> Enter returns focus to web_view!
   fm.SetFocusedView(&web_view);

@@ -1507,6 +1507,12 @@ bool WinRemoteSurfaceMounted(views::NativeViewHost* host, int32_t sid) {
 void SetWinRemoteBlurCallback(int32_t sid, base::RepeatingClosure blur) {
   if (auto* v = RemoteHostWin::Get().FindInputView(sid)) v->SetBlurCallback(std::move(blur));
 }
+void SetWinRemotePointerGestureCallback(
+    int32_t sid,
+    base::RepeatingCallback<void(bool left_down)> callback) {
+  if (auto* v = RemoteHostWin::Get().FindInputView(sid))
+    v->SetPointerGestureCallback(std::move(callback));
+}
 void SetWinRemoteFallbackFocusCallback(int32_t sid,
                                        base::RepeatingClosure fallback) {
   if (auto* v = RemoteHostWin::Get().FindInputView(sid))
