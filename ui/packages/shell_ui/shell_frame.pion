@@ -9556,26 +9556,47 @@ pub fn build_embedded_sidebar(
   // Docked non-private sidebar on a translucent OS window lets BrowserView paint
   // the single tint layer over the OS backdrop; floating flyout (and the brief
   // docking transition while still floating over the page) stays opaque so the
-  // page underneath never bleeds through.
+  // page underneath never bleeds through. Under railInPlace on a translucent OS
+  // window, `build_rail_translucent_ground` owns the two-zone color-matched
+  // fallback ground (`[52, shown_w]` opaque over the page, `[0, 52]` fading with
+  // card expansion) while `root` casts the outside card shadow.
+  let translucent_rail_mode = fn() -> Bool {
+    in_place() && (model.window_translucent)() && !shell_private_on()
+  }
   let surface_translucent = fn() -> Bool {
     let d = (model.dock)()
     (model.window_translucent)() && (d.sidebar_open || rail_active()) && !d.sidebar_docking && !rail_floats()
   }
   let _ = root.ground(view::Live::By(fn() {
-    if surface_translucent() { 0x00000000L } else { frame_stops()[0] }
+    if surface_translucent() || translucent_rail_mode() { 0x00000000L } else { frame_stops()[0] }
   })).fill()
-  if place is Some(at) {
-    at.follow(root)
-    let _ = root
-    .ground_drawn(view::Live::By(fn() {
-      if in_place() {
-        at.shape(root)
-      } else {
-        view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None }
-      }
-    }))
-    .shadow(view::Live::By(fn() { if in_place() { at.shadow(root, (model.dark)()) } else { (0.0, 0.0, 0L) } }))
-    .shadow_outside(view::Live::By(in_place))
+  let rail_ground_fade : Option[(RailPlace, RailGroundFade)] = match place {
+    Some(at) => {
+      at.follow(root)
+      let gf = RailGroundFade::new(
+        at,
+        fn() { (model.window_translucent)() && !shell_private_on() },
+        fn() { (model.dock)().sidebar_docking },
+      )
+      gf.follow(
+        root,
+        at,
+        fn() { (model.window_translucent)() && !shell_private_on() },
+        fn() { (model.dock)().sidebar_docking },
+      )
+      let _ = root
+      .ground_drawn(view::Live::By(fn() {
+        if in_place() {
+          at.shape(root)
+        } else {
+          view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None }
+        }
+      }))
+      .shadow(view::Live::By(fn() { if in_place() { at.shadow(root, (model.dark)()) } else { (0.0, 0.0, 0L) } }))
+      .shadow_outside(view::Live::By(in_place))
+      Some((at, gf))
+    }
+    None => None
   }
   build_space_theme_ground(
     root,
@@ -9585,8 +9606,54 @@ pub fn build_embedded_sidebar(
     paper_alpha=Some(frame_paper_alpha),
     grain_by=Some(fn() { shell_grain_alpha(frame_grain()) }),
     window_frame=window_frame,
-    translucent=surface_translucent,
+    translucent=fn() { surface_translucent() || translucent_rail_mode() },
+    shape_by=match place {
+      Some(at) => Some(fn(layer) {
+        if in_place() {
+          at.shape(layer)
+        } else {
+          view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None }
+        }
+      })
+      None => None
+    },
+    drives_by=match place {
+      Some(at) => Some(fn(layer) {
+        at.e.drives(layer, view::WayAxis::OwnWidth)
+        at.e.drives(layer, view::WayAxis::OwnLeft)
+        at.v.drives(layer, view::WayAxis::OwnLeft)
+      })
+      None => None
+    },
   )
+  if rail_ground_fade is Some((at, gf)) {
+    build_rail_translucent_ground(
+      root,
+      model,
+      translucent_rail_mode,
+      fn() {
+        let (stops, pa, gr) = frame_vis()
+        shell_translucent_fallback_visual(
+          stops,
+          pa,
+          gr,
+          (model.dark)(),
+          ui::platform() == 3,
+          shell_space_window_alpha(model),
+        )
+      },
+      window_frame=window_frame,
+      fn(z) { gf.page_shape(at, z) },
+      fn(z) { gf.page_alpha(at, z) },
+      fn(z) { gf.col_shape(at, z) },
+      fn(z) { gf.col_alpha(at, z) },
+      fn(z) {
+        at.e.drives(z, view::WayAxis::OwnWidth)
+        at.e.drives(z, view::WayAxis::OwnLeft)
+        at.v.drives(z, view::WayAxis::OwnLeft)
+      },
+    )
+  }
   // Publish active Space swipe progress for this browser window so sibling surfaces (blank/NTP canvas)
   // transition their background in lockstep with the sidebar.
   let last_swipe_win : signals::Ref[String] = signals::ref_new("")

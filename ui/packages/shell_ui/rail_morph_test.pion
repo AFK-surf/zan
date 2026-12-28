@@ -496,3 +496,400 @@ test "RailPlace::follow: reduced motion unpin refreshes heights_ver and runs Top
   t.dispose()
   ui::set_reduced_motion(None)
 }
+
+///| P1-E translucent fallback color-source parity (`shell_translucent_fallback_visual`) + `RailGroundFade` two-zone
+///| fade state machine (Rail <-> Hover, Rail <-> Pinned, Hover <-> Pinned, Hidden <-> HiddenHover, left/right).
+test "rail_plan: translucent fallback visual parity and two-zone ground fade" {
+  // 1. Paper Space (macOS vs Windows, Light vs Dark): matches zan_frame_theme_policy.h, never hard-jumps to opaque Paper.
+  let (lp_mac_s, lp_mac_pa, lp_mac_g) = shell_translucent_fallback_visual([0xF9DDC1FFL], 1.0, 0.2, false, false, 0.39)
+  debug_assert(lp_mac_s == [SHELL_TRANSLUCENT_FALLBACK_LIGHT] && lp_mac_pa == 0.0 && lp_mac_g == 0.0, "light Paper macOS")
+  let (lp_win_s, lp_win_pa, lp_win_g) = shell_translucent_fallback_visual([0xF9DDC1FFL], 1.0, 0.2, false, true, 0.39)
+  debug_assert(
+    lp_win_s == [SHELL_TRANSLUCENT_FALLBACK_LIGHT] && (lp_win_pa - SHELL_WIN_LIGHT_PAPER_ALPHA).abs() < 0.001 && lp_win_g == 0.0,
+    "light Paper Windows",
+  )
+  let (dp_s, dp_pa, dp_g) = shell_translucent_fallback_visual([0x392F2BFFL], 1.0, 0.2, true, false, 0.39)
+  debug_assert(dp_s == [lg::over(SHELL_TRANSLUCENT_FALLBACK_DARK, SHELL_DARK_PAPER_SCRIM)] && dp_pa == 0.0 && dp_g == 0.0, "dark Paper")
+
+  // 2. Custom Apricot 2-stop gradient Space (Light & Dark): retains gradient & warm apricot hue at win_alpha (~0.39).
+  let apricot_l = [0xF6D8BCFFL, 0xF9C39EFFL]
+  let (al_s, al_pa, al_g) = shell_translucent_fallback_visual(apricot_l, 0.0, 0.25, false, false, 0.39)
+  debug_assert(
+    al_s.length() == 2 && al_pa == 0.0 && (al_g - 0.25).abs() < 0.001 &&
+    al_s[0] == lg::over(SHELL_TRANSLUCENT_FALLBACK_LIGHT, lg::alpha(apricot_l[0], 0.39)) &&
+    al_s[1] == lg::over(SHELL_TRANSLUCENT_FALLBACK_LIGHT, lg::alpha(apricot_l[1], 0.39)) &&
+    al_s[0] != SHELL_TRANSLUCENT_FALLBACK_LIGHT && al_s[0] != apricot_l[0],
+    "light Apricot gradient premix parity",
+  )
+  let apricot_d = [0x4A3324FFL, 0x623B24FFL]
+  let (ad_s, ad_pa, _) = shell_translucent_fallback_visual(apricot_d, 0.0, 0.1, true, false, 0.39)
+  debug_assert(
+    ad_s.length() == 2 && ad_pa == 0.0 &&
+    ad_s[0] == lg::over(SHELL_TRANSLUCENT_FALLBACK_DARK, lg::alpha(apricot_d[0], 0.39)) &&
+    ad_s[0] != SHELL_TRANSLUCENT_FALLBACK_DARK && ad_s[0] != apricot_d[0],
+    "dark Apricot gradient premix parity",
+  )
+
+  // 3. Space <-> Paper swipe midpoint stays continuous without threshold jump.
+  let (sw_l, sw_l_pa, _) = shell_translucent_fallback_visual(apricot_l, 0.5, 0.2, false, true, 0.4)
+  debug_assert(sw_l.length() == 2 && (sw_l_pa - 0.175).abs() < 0.001, "light Win swipe midpoint")
+  let (sw_d, sw_d_pa, _) = shell_translucent_fallback_visual(apricot_d, 0.5, 0.2, true, false, 0.4)
+  debug_assert(sw_d.length() == 2 && sw_d_pa == 0.0, "dark swipe midpoint")
+
+  // 4. Two-zone RailGroundFade transitions (Left & Right).
+  for is_right in [false, true] {
+    let mode = signals::signal(RailMode::Rail)
+    let docking = signals::signal(false)
+    let place = RailPlace::new(
+      fn() { true },
+      fn() { mode.get() },
+      fn() { 244.0 },
+      fn() { is_right },
+      fn() { 40.0 },
+      on_settled=fn(_) { () },
+    )
+    let gf = RailGroundFade::new(place, fn() { true }, fn() { docking.get() })
+    let root_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      root_ref.v = Some(root)
+      let _ = root.fill()
+      place.follow(root)
+      gf.follow(root, place, fn() { true }, fn() { docking.get() })
+    }, w=284.0, h=720.0, theme=lg::ui_theme)
+    guard root_ref.v is Some(root) else { panic("missing root") }
+    t.run_for(20.0)
+    // Resting Rail: both zones transparent (live vibrancy).
+    debug_assert(gf.page_alpha(place, root) == 0.0 && gf.col_alpha(place, root) == 0.0, "resting Rail translucent")
+    // Rail -> Hover: frame 0 col_alpha stays 0; mid-flight page=1 & 0<col<1; settled both=1, disjoint at x=52 / 232.
+    mode.set(RailMode::Hover)
+    t.frame(ms=0.05)
+    debug_assert(gf.col_alpha(place, root) < 0.05, "Rail->Hover frame 0 must not snap 52pt column opaque")
+    t.frame(ms=40.0)
+    let ca_mid = gf.col_alpha(place, root)
+    let pa_mid = gf.page_alpha(place, root)
+    debug_assert(pa_mid > 0.99 && ca_mid > 0.05 && ca_mid < 0.95, "Rail->Hover mid: page=\{pa_mid} col=\{ca_mid}")
+    t.run_for(300.0)
+    debug_assert(gf.page_alpha(place, root) > 0.99 && gf.col_alpha(place, root) > 0.99, "settled Hover both opaque")
+    let ps = gf.page_shape(place, root)
+    let cs = gf.col_shape(place, root)
+    let px0 = ps.dx
+    let px1 = ps.dx + 284.0 + ps.dw
+    let cx0 = cs.dx
+    let cx1 = cs.dx + 284.0 + cs.dw
+    if is_right {
+      debug_assert((px0 - 40.0).abs() < 0.1 && (px1 - 232.0).abs() < 0.1 && (cx0 - 232.0).abs() < 0.1 && (cx1 - 284.0).abs() < 0.1, "right disjoint zones")
+    } else {
+      debug_assert((cx0 - 0.0).abs() < 0.1 && (cx1 - 52.0).abs() < 0.1 && (px0 - 52.0).abs() < 0.1 && (px1 - 244.0).abs() < 0.1, "left disjoint zones")
+    }
+    // Hover -> Pinned: stays opaque during docking, then both zones fade 1->0 in lockstep when docking clears.
+    docking.set(true)
+    mode.set(RailMode::Pinned)
+    t.run_for(260.0)
+    debug_assert(gf.page_alpha(place, root) > 0.99 && gf.col_alpha(place, root) > 0.99, "Hover->Pinned stays opaque while docking")
+    docking.set(false)
+    t.frame(ms=40.0)
+    let p_fade = gf.page_alpha(place, root)
+    let c_fade = gf.col_alpha(place, root)
+    debug_assert(p_fade > 0.05 && p_fade < 0.95 && (p_fade - c_fade).abs() < 0.02, "Hover->Pinned lockstep fade: p=\{p_fade} c=\{c_fade}")
+    t.run_for(250.0)
+    debug_assert(gf.page_alpha(place, root) == 0.0 && gf.col_alpha(place, root) == 0.0, "settled Pinned translucent")
+    // Pinned -> Rail: 52pt column NEVER flashes opaque while page zone covers [52, shown_w] during collapse.
+    docking.set(true)
+    mode.set(RailMode::Rail)
+    t.frame(ms=30.0)
+    debug_assert(gf.page_alpha(place, root) > 0.99 && gf.col_alpha(place, root) == 0.0, "Pinned->Rail no 52pt flash")
+    t.run_for(300.0)
+    docking.set(false)
+    t.frame(ms=16.0)
+    debug_assert(gf.page_alpha(place, root) == 0.0 && gf.col_alpha(place, root) == 0.0, "back to Rail translucent")
+    // Rail -> Pinned: 52pt column stays 0 throughout docking; page zone is 1 while docking then fades to 0.
+    docking.set(true)
+    mode.set(RailMode::Pinned)
+    t.frame(ms=50.0)
+    debug_assert(gf.page_alpha(place, root) > 0.99 && gf.col_alpha(place, root) == 0.0, "Rail->Pinned no 52pt flash")
+    t.run_for(260.0)
+    docking.set(false)
+    t.run_for(260.0)
+    debug_assert(gf.page_alpha(place, root) == 0.0 && gf.col_alpha(place, root) == 0.0, "Rail->Pinned settled translucent")
+    // Pinned -> Hover: page zone immediately 1, 52pt column smoothly fades 0->1.
+    docking.set(true)
+    mode.set(RailMode::Hover)
+    t.frame(ms=40.0)
+    let ph_col = gf.col_alpha(place, root)
+    debug_assert(gf.page_alpha(place, root) > 0.99 && ph_col > 0.05 && ph_col < 0.95, "Pinned->Hover smooth col fade: \{ph_col}")
+    t.run_for(260.0)
+    docking.set(false)
+    t.frame(ms=16.0)
+    debug_assert(gf.page_alpha(place, root) > 0.99 && gf.col_alpha(place, root) > 0.99, "Pinned->Hover settled opaque")
+    // Hidden -> HiddenHover -> Pinned -> Hidden: full card uses page_alpha=1 while floating/docking.
+    mode.set(RailMode::Hidden)
+    t.run_for(300.0)
+    mode.set(RailMode::HiddenHover)
+    t.frame(ms=40.0)
+    debug_assert(!gf.has_rail_col(place, root) && gf.page_alpha(place, root) > 0.99, "HiddenHover full card opaque")
+    t.run_for(300.0)
+    docking.set(true)
+    mode.set(RailMode::Pinned)
+    t.run_for(260.0)
+    debug_assert(gf.page_alpha(place, root) > 0.99 && gf.col_alpha(place, root) > 0.99, "HiddenHover->Pinned stays uniform opaque while docking")
+    docking.set(false)
+    t.run_for(260.0)
+    debug_assert(gf.page_alpha(place, root) == 0.0 && gf.col_alpha(place, root) == 0.0, "HiddenHover->Pinned settled translucent")
+    // P1-1: Direct Hidden -> Pinned (no HiddenHover, normal + Reduced Motion, left & right):
+    // full card INCLUDING outer 52pt stays opaque throughout docking=true, then fades smoothly when docking clears.
+    for rm in [false, true] {
+      ui::set_reduced_motion(Some(rm))
+      mode.set(RailMode::Hidden)
+      docking.set(false)
+      t.run_for(300.0)
+      docking.set(true)
+      mode.set(RailMode::Pinned)
+      for step in 0..<18 {
+        t.frame(ms=16.0)
+        let pa = gf.page_alpha(place, root)
+        let ca = gf.col_alpha(place, root)
+        if gf.has_rail_col(place, root) {
+          debug_assert(pa > 0.99 && ca > 0.99, "Hidden->Pinned rm=\{rm} right=\{is_right} step=\{step}: outer 52pt must stay opaque while docking (pa=\{pa} ca=\{ca})")
+        } else {
+          debug_assert(pa > 0.99, "Hidden->Pinned rm=\{rm} right=\{is_right} step=\{step}: full card must stay opaque during slide-in (pa=\{pa})")
+        }
+      }
+      docking.set(false)
+      if !rm {
+        t.frame(ms=40.0)
+        let p_mid = gf.page_alpha(place, root)
+        let c_mid = gf.col_alpha(place, root)
+        debug_assert(p_mid > 0.05 && p_mid < 0.95 && (p_mid - c_mid).abs() < 0.02, "Hidden->Pinned docking clear must fade smoothly in lockstep (p=\{p_mid} c=\{c_mid})")
+      }
+      t.run_for(260.0)
+      debug_assert(gf.page_alpha(place, root) == 0.0 && gf.col_alpha(place, root) == 0.0, "Hidden->Pinned settled translucent")
+    }
+    ui::set_reduced_motion(None)
+    // P1-1 (R3): Single-source `col_fade` stays C0-continuous (|after - before| <= 0.02) across every mid-flight interruption:
+    // (a) Hover -> Rail mid-collapse (e ≈ 0.5) -> Pinned(docking=true) -> eases monotonically to 0;
+    // (b) Rail -> Hover mid-expand (e ≈ 0.5) -> Pinned(docking=true) -> eases monotonically to 0 without snapping to 1.0;
+    // (c) Hover -> Rail mid-collapse (e ≈ 0.5) -> Pinned(docking=true) -> immediate Rail (no double `* e` drop to 0.25).
+    mode.set(RailMode::Rail)
+    docking.set(false)
+    t.run_for(300.0)
+    mode.set(RailMode::Hover)
+    t.run_for(300.0)
+    mode.set(RailMode::Rail)
+    let mut prev_col = gf.col_alpha(place, root)
+    let mut hit_mid = false
+    for _ in 0..<20 {
+      t.frame(ms=8.0)
+      let e_now = place.e.shown(root)
+      prev_col = gf.col_alpha(place, root)
+      if e_now <= 0.55 {
+        hit_mid = true
+        break
+      }
+    }
+    debug_assert(hit_mid && prev_col > 0.2 && prev_col < 0.75, "reached mid-collapse Hover->Rail (col=\{prev_col})")
+    docking.set(true)
+    mode.set(RailMode::Pinned)
+    t.frame(ms=0.1)
+    let after_pin = gf.col_alpha(place, root)
+    debug_assert((after_pin - prev_col).abs() <= 0.02, "Hover->Rail(0.5)->Pinned switch jump \{prev_col} -> \{after_pin}")
+    prev_col = after_pin
+    for step in 0..<60 {
+      t.frame(ms=4.0)
+      let ca = gf.col_alpha(place, root)
+      let jump = (ca - prev_col).abs()
+      debug_assert(jump < 0.10 && ca <= prev_col + 0.001, "Hover->Rail->Pinned right=\{is_right} step=\{step}: col_alpha jumped/bounced \{prev_col} -> \{ca} (diff=\{jump})")
+      prev_col = ca
+    }
+    debug_assert(prev_col < 0.02, "Hover->Rail->Pinned col_alpha eased to 0 (got \{prev_col})")
+    docking.set(false)
+    t.run_for(260.0)
+
+    // (b) Rail -> Hover(e≈0.5) -> Pinned(docking=true): must NOT snap from ~0.5 to 1.0.
+    mode.set(RailMode::Rail)
+    docking.set(false)
+    t.run_for(300.0)
+    mode.set(RailMode::Hover)
+    let mut open_mid = 0.0
+    let mut hit_open_mid = false
+    for _ in 0..<20 {
+      t.frame(ms=8.0)
+      let e_now = place.e.shown(root)
+      open_mid = gf.col_alpha(place, root)
+      if e_now >= 0.45 {
+        hit_open_mid = true
+        break
+      }
+    }
+    debug_assert(hit_open_mid && open_mid > 0.25 && open_mid < 0.85, "reached mid-expand Rail->Hover (col=\{open_mid})")
+    docking.set(true)
+    mode.set(RailMode::Pinned)
+    t.frame(ms=0.1)
+    let open_after_pin = gf.col_alpha(place, root)
+    debug_assert((open_after_pin - open_mid).abs() <= 0.02, "Rail->Hover(0.5)->Pinned(docking) snapped \{open_mid} -> \{open_after_pin}")
+    prev_col = open_after_pin
+    for step in 0..<70 {
+      t.frame(ms=4.0)
+      let ca = gf.col_alpha(place, root)
+      debug_assert((ca - prev_col).abs() < 0.04 && ca <= prev_col + 0.001, "Rail->Hover(0.5)->Pinned step=\{step}: \{prev_col} -> \{ca}")
+      prev_col = ca
+    }
+    debug_assert(prev_col < 0.02, "Rail->Hover(0.5)->Pinned eased to 0 (got \{prev_col})")
+    docking.set(false)
+    t.run_for(260.0)
+
+    // (c) Hover -> Rail(e≈0.5) -> Pinned(docking=true) -> immediate Rail: no double `* e` cliff (~0.5 -> ~0.25).
+    mode.set(RailMode::Hover)
+    docking.set(false)
+    t.run_for(300.0)
+    mode.set(RailMode::Rail)
+    let mut c_mid = 0.0
+    for _ in 0..<20 {
+      t.frame(ms=8.0)
+      c_mid = gf.col_alpha(place, root)
+      if place.e.shown(root) <= 0.55 { break }
+    }
+    debug_assert(c_mid > 0.25 && c_mid < 0.75, "reached mid-collapse for triple reversal (col=\{c_mid})")
+    docking.set(true)
+    mode.set(RailMode::Pinned)
+    t.frame(ms=0.1)
+    let c_pin = gf.col_alpha(place, root)
+    debug_assert((c_pin - c_mid).abs() <= 0.02, "Hover->Rail(0.5)->Pinned jump \{c_mid} -> \{c_pin}")
+    mode.set(RailMode::Rail)
+    t.frame(ms=0.1)
+    let c_back = gf.col_alpha(place, root)
+    debug_assert((c_back - c_pin).abs() <= 0.02, "Hover->Rail(0.5)->Pinned->Rail double-e cliff \{c_pin} -> \{c_back}")
+    docking.set(false)
+    t.run_for(300.0)
+    t.dispose()
+  }
+}
+
+///| P1-3 & P1-2 (R3): 3-stop custom Space on `build_rail_translucent_ground` uses Invar smooth `mb_fade_edge`
+///| (`1 - (1-t)^3 * (4 - 3*(1-t))`, midpoint 0.6875) on both X and Y axes matching host `EvaluateFrameThemeGradientArgb`,
+///| AND fades the stacked stops as a single offscreen layer (`View::group_alpha`, `kind 14/15`) so mid-fade `alpha=0.5`
+///| outputs true `0.50` coverage (never `0.785` from stacked per-child alpha) with identical hue.
+test "space_theme: rail translucent ground 3-stop gradient matches host SmoothFadeCurve (0.6875 midpoint) and group_alpha 0.5" {
+  let c0 : Int64 = 0x2040C0FFL
+  let c1 : Int64 = 0x20C040FFL
+  let c2 : Int64 = 0xE04020FFL
+  let stops = [c0, c1, c2]
+  let w = 400.0
+  let h = 400.0
+  let zone_a = signals::signal(1.0)
+  let model = ntp_test_model(ui::Field::new(), signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false }))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.fill()
+    build_rail_translucent_ground(
+      root,
+      model,
+      fn() { true },
+      fn() { (stops, 0.0, 0.0) },
+      window_frame=Some(fn() { (0.0, 0.0, w, h) }),
+      fn(_) { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None } },
+      fn(_) { zone_a.get() },
+      fn(_) { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: -w, dh: 0.0, corners: None } },
+      fn(_) { 0.0 },
+      fn(_) { () },
+    )
+  }, w=w, h=h, theme=lg::ui_theme)
+  t.draw()
+  // Evaluate composited pixel color at (w/2, h/2) directly from emitted GPU instances using Invar's exact
+  // `mb_fade_edge` curve (`1 - u^3 * (4 - 3u)` for negative fade length, linear for positive), `drawn_cut`, and
+  // `kind 14/15` offscreen `group_alpha` layers.
+  let fade_at = fn(d : Double, len : Double) -> Double {
+    if len == 0.0 { return 1.0 }
+    if len < 0.0 {
+      let k = dmath::clamp(d / (-len), 0.0, 1.0)
+      let u = 1.0 - k
+      return 1.0 - u * u * u * (4.0 - 3.0 * u)
+    }
+    dmath::clamp(d / len, 0.0, 1.0)
+  }
+  let sample_mid = fn() -> (Double, Double, Double, Double, Bool, Bool, Int) {
+    let insts = t.drawn_instances()
+    let cuts = t.drawn_cut()
+    let px = w / 2.0
+    let py = h / 2.0
+    // Stack of (r, g, b, a) buffers; bottom is main surface, kind 14 pushes a clear offscreen layer, kind 15 composites with inst[11].
+    let stack : Array[(Double, Double, Double, Double)] = [(0.0, 0.0, 0.0, 0.0)]
+    let mut saw_smooth_x = false
+    let mut saw_smooth_y = false
+    let mut group_layers = 0
+    for i, inst in insts {
+      let kind = inst[5].to_int()
+      if kind == 14 {
+        group_layers += 1
+        stack.push((0.0, 0.0, 0.0, 0.0))
+        continue
+      }
+      if kind == 15 {
+        let (lr, lg_, lb, la) = stack.pop().unwrap_or((0.0, 0.0, 0.0, 0.0))
+        let pop_a = dmath::clamp(inst[11], 0.0, 1.0)
+        let sa = la * pop_a
+        let top = stack.length() - 1
+        let (dr, dg, db, da) = stack[top]
+        // Premultiplied source-over: lr/lg/lb are straight RGB of layer (when la > 0)
+        let nr = lr * sa + dr * da * (1.0 - sa)
+        let ng = lg_ * sa + dg * da * (1.0 - sa)
+        let nb = lb * sa + db * da * (1.0 - sa)
+        let na = sa + da * (1.0 - sa)
+        stack[top] = if na > 0.0 { (nr / na, ng / na, nb / na, na) } else { (0.0, 0.0, 0.0, 0.0) }
+        continue
+      }
+      if kind != 0 { continue }
+      let (cx0, cy0, cx1, cy1) = cuts[i].5
+      if px < cx0 || px >= cx1 || py < cy0 || py >= cy1 { continue }
+      let ix = inst[0]
+      let iy = inst[1]
+      let iw = inst[2]
+      let ih = inst[3]
+      if px < ix || px >= ix + iw || py < iy || py >= iy + ih { continue }
+      if inst[57] < -1.0 { saw_smooth_x = true }
+      if inst[53] < -1.0 { saw_smooth_y = true }
+      let f_top = fade_at(py - inst[52], inst[53])
+      let f_foot = fade_at(inst[54] - py, inst[55])
+      let f_start = fade_at(px - inst[56], inst[57])
+      let f_end = fade_at(inst[58] - px, inst[59])
+      let sa = dmath::clamp(inst[11] * f_top * f_foot * f_start * f_end, 0.0, 1.0)
+      if sa <= 0.0 { continue }
+      let top = stack.length() - 1
+      let (dr, dg, db, da) = stack[top]
+      let nr = inst[8] * sa + dr * da * (1.0 - sa)
+      let ng = inst[9] * sa + dg * da * (1.0 - sa)
+      let nb = inst[10] * sa + db * da * (1.0 - sa)
+      let na = sa + da * (1.0 - sa)
+      stack[top] = if na > 0.0 { (nr / na, ng / na, nb / na, na) } else { (0.0, 0.0, 0.0, 0.0) }
+    }
+    let (r, g, b, a) = stack[0]
+    (r, g, b, a, saw_smooth_x, saw_smooth_y, group_layers)
+  }
+  let (r, g, b, a, saw_smooth_x, saw_smooth_y, _) = sample_mid()
+  debug_assert(saw_smooth_x && saw_smooth_y, "3-stop translucent ground must use smooth mb_fade_edge on both X and Y")
+  // Host `EvaluateFrameThemeGradientArgb`: mix(c0, c2, 0.6875) then mix(..., c1, 0.6875).
+  let smooth_mid = 0.6875
+  let mix_ch = fn(x : Double, y : Double, k : Double) -> Double { x + (y - x) * k }
+  let ch = fn(col : Int64, shift : Int) -> Double { ((col >> shift) & 0xFFL).to_double() / 255.0 }
+  let exp_r = mix_ch(mix_ch(ch(c0, 24), ch(c2, 24), smooth_mid), ch(c1, 24), smooth_mid)
+  let exp_g = mix_ch(mix_ch(ch(c0, 16), ch(c2, 16), smooth_mid), ch(c1, 16), smooth_mid)
+  let exp_b = mix_ch(mix_ch(ch(c0, 8), ch(c2, 8), smooth_mid), ch(c1, 8), smooth_mid)
+  let lin_g = mix_ch(mix_ch(ch(c0, 16), ch(c2, 16), 0.5), ch(c1, 16), 0.5)
+  debug_assert(a > 0.999, "midpoint must be opaque, got a=\{a}")
+  debug_assert(
+    (r - exp_r).abs() < 0.01 && (g - exp_g).abs() < 0.01 && (b - exp_b).abs() < 0.01,
+    "midpoint RGB (\{r},\{g},\{b}) must match SmoothFadeCurve 0.6875 (\{exp_r},\{exp_g},\{exp_b}), not linear 0.5 g=\{lin_g}",
+  )
+  debug_assert((g - lin_g).abs() > 0.08, "midpoint green must be clearly distinct from 0.5 linear")
+
+  // Mid-fade `alpha = 0.5`: group_alpha emits an offscreen layer (kind 14/15), yielding exact 0.50 coverage (not 0.785)
+  // and preserving the exact SmoothFadeCurve hue.
+  zone_a.set(0.5)
+  t.draw()
+  let (r5, g5, b5, a5, _, _, layers5) = sample_mid()
+  debug_assert(layers5 >= 1, "group_alpha(0.5) must emit an offscreen kind 14/15 layer")
+  debug_assert((a5 - 0.5).abs() < 0.01, "group_alpha(0.5) midpoint coverage must be 0.50 (not stacked 0.785), got \{a5}")
+  debug_assert(
+    (r5 - exp_r).abs() < 0.01 && (g5 - exp_g).abs() < 0.01 && (b5 - exp_b).abs() < 0.01,
+    "group_alpha(0.5) midpoint hue (\{r5},\{g5},\{b5}) must match alpha=1.0 target (\{exp_r},\{exp_g},\{exp_b})",
+  )
+  t.dispose()
+}

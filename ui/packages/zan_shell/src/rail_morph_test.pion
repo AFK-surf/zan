@@ -1,3 +1,5 @@
+import "host"
+import "hostapi"
 import "json"
 import "lg"
 import "proto"
@@ -2927,12 +2929,12 @@ test "rail in place: direct pin from resting 52pt surface has zero frame-1 jump 
             let f0_win = to_win(rd_icons(t), ox_wide)
             let bad0 = rd_same(rest_win, f0_win, 4.0)
             debug_assert(bad0.length() == 0, "\{tag} 1ms frame jumped: " + bad0.join("; "))
-            // Docking on a translucent window must keep the card ground opaque while floating over the page.
-            let mut saw_opaque_card = false
+            // Docking on a translucent window must keep the page-overlapping strip opaque while the 52pt rail stays translucent.
+            let mut saw_opaque_page = false
             for r in t.drawn_rect_corners() {
-              if r.2 >= 50.0 && r.3 >= 700.0 && (r.4 & 0xFFL) == 0xFFL { saw_opaque_card = true }
+              if r.2 > 0.0 && r.3 >= 700.0 && (r.4 & 0xFFL) == 0xFFL { saw_opaque_page = true }
             }
-            debug_assert(saw_opaque_card, "\{tag}: sidebarDocking=true on windowTranslucent=true must keep card ground opaque")
+            debug_assert(saw_opaque_page, "\{tag}: sidebarDocking=true on windowTranslucent=true must keep page strip opaque")
           } else if order == "split_frame" {
             // Tick 1: RequestCollapse(false) early snapshot on 52pt surface before resize.
             store.apply_snapshot(parse_snapshot_json(make_snap("pinned", mirror, card_w, seam, 0, false, 52, 52)))
@@ -3122,11 +3124,11 @@ test "rail in place: unpin docking handshake emits sidebarMotionSettled(docking)
     store.apply_snapshot(parse_snapshot_json(mk("floating", 40, true)))
     // Tick N: opaque card draws, docking RPC must NOT have fired yet and webpage inset remains 244.
     t.frame(ms=1000.0 / 60.0)
-    let mut saw_opaque_card = false
+    let mut saw_opaque_page = false
     for r in t.drawn_rect_corners() {
-      if r.2 >= 240.0 && r.3 >= 700.0 && (r.4 & 0xFFL) == 0xFFL { saw_opaque_card = true }
+      if r.2 >= 190.0 && r.3 >= 700.0 && (r.4 & 0xFFL) == 0xFFL { saw_opaque_page = true }
     }
-    debug_assert(saw_opaque_card, "tick N unpin frame must draw opaque card ground under sidebarDocking=true")
+    debug_assert(saw_opaque_page, "tick N unpin frame must draw opaque page-strip ground under sidebarDocking=true")
     debug_assert(count_docking() == 0 && webpage_inset == 244, "tick N must NOT send docking RPC early (got \{count_docking()}, inset=\{webpage_inset})")
     // Tick N+1: docking RPC fires exactly once and Mock host shifts webpage inset to 60.
     t.frame(ms=1000.0 / 60.0)
@@ -3929,6 +3931,335 @@ test "rail in place: R2 scrolled Pin frame 0 clips only below actual drawn Favor
           "\{tag}: scrolled Pin frame 0 over-clipped list (clip_top=\{min_list_clip_top} allow=\{allow_clip_top} fav_bot=\{fav_bot_before} scroll_top=\{scroll_top})",
         )
         t.dispose()
+      }
+    }
+  })
+}
+
+/// P1-E translucent rail-in-place ground: Paper & Apricot gradient Space in Light/Dark, Left/Right with shadowRoom=40.
+/// Verifies: resting Rail is translucent, Rail->Hover fades 52pt column smoothly with page strip opaque & anim_laid==0,
+/// Hover card uses color-matched fallback (never opaque apricot on Paper, never muddy gray on Apricot gradient),
+/// ground never spills into shadowRoom, and Hover->Pinned fades back to live vibrancy after sidebarDocking clears.
+test "rail in place: translucent ground matches Space tint, fades 52pt column smoothly, never spills into shadowRoom" {
+  with_zan_test_globals(fn() {
+    let apricot_theme = "\"theme\":{\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#F5A65B\"},{\"x\":0.5,\"y\":0.9,\"color\":\"#E86F51\"},{\"x\":0.85,\"y\":0.75,\"color\":\"#F9C39E\"}],\"mode\":\"auto\",\"grain\":0.45,\"intensity\":0.25}"
+    let make_snap = fn(pres : String, dark : Bool, right : Bool, apricot : Bool, docking : Bool, room : Int) -> String {
+      let base = rd_new_snapshot(pres, dark~, mirror=right)
+        .replace(
+          "\"windowId\"",
+          "\"windowTranslucent\":true,\"sidebarDocking\":\{docking},\"\{proto::SNAP_KEY_SHADOW_ROOM}\":\{room},\"windowId\"",
+        )
+      if apricot {
+        base.replace(
+          "{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}",
+          "{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\",\{apricot_theme}}",
+        )
+      } else {
+        base
+      }
+    }
+    // Find max clipped ground-rect alpha and RGB color drawn in x-interval [x_lo, x_hi] (tall frame-ground rects h > 700),
+    // accounting for `View::group_alpha` offscreen layer pairs (`kind == 14` push / `kind == 15` pop).
+    let max_ground_in = fn(t : ui::Tester, x_lo : Double, x_hi : Double) -> (Double, Int64) {
+      let insts = t.drawn_instances()
+      let cuts = t.drawn_cut()
+      // Pre-compute effective group_alpha multiplier for each instance index from matching kind 14..15 pairs.
+      let g_mul = FixedArray::make(insts.length(), 1.0)
+      let open_idx : Array[Int] = []
+      for i, inst in insts {
+        let kind = inst[5].to_int()
+        if kind == 14 {
+          open_idx.push(i)
+        } else if kind == 15 && open_idx.length() > 0 {
+          let start_i = open_idx.pop().unwrap_or(0)
+          let pop_a = dmath::clamp(inst[11], 0.0, 1.0)
+          for k in (start_i + 1)..<i {
+            g_mul[k] = g_mul[k] * pop_a
+          }
+        }
+      }
+      let mut best_a = 0.0
+      let mut best_c = 0L
+      for i, inst in insts {
+        if inst[5].to_int() != 0 { continue }
+        let (cx0, cy0, cx1, cy1) = cuts[i].5
+        let vx0 = dmath::max(inst[0], cx0)
+        let vx1 = dmath::min(inst[0] + inst[2], cx1)
+        let vy0 = dmath::max(inst[1], cy0)
+        let vy1 = dmath::min(inst[1] + inst[3], cy1)
+        if vy1 - vy0 < 700.0 || vx1 - vx0 < 4.0 { continue }
+        if vx1 <= x_lo + 1.0 || vx0 >= x_hi - 1.0 { continue }
+        let a = inst[11] * g_mul[i]
+        if a > best_a {
+          best_a = a
+          let r = dmath::clamp((inst[8] * 255.0 + 0.5).floor(), 0.0, 255.0).to_int().to_int64()
+          let g = dmath::clamp((inst[9] * 255.0 + 0.5).floor(), 0.0, 255.0).to_int().to_int64()
+          let b = dmath::clamp((inst[10] * 255.0 + 0.5).floor(), 0.0, 255.0).to_int().to_int64()
+          let ai = dmath::clamp((a * 255.0 + 0.5).floor(), 0.0, 255.0).to_int().to_int64()
+          best_c = (r << 24) | (g << 16) | (b << 8) | ai
+        }
+      }
+      (best_a, best_c)
+    }
+    for apricot in [false, true] {
+      for dark in [false, true] {
+        for right in [false, true] {
+          let tag = "translucent apricot=\{apricot} dark=\{dark} right=\{right}"
+          let store = rd_store(9770, make_snap("rail", dark, right, apricot, false, 0))
+          let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=250.0, h=760.0, platform=1, keys=1, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+          t.run_for(300.0)
+          // 1. Resting Rail: zero ground rects drawn (100% live OS vibrancy).
+          let (rest_a, _) = max_ground_in(t, 0.0, 250.0)
+          debug_assert(rest_a < 0.01, "\{tag}: resting Rail must be translucent, got a=\{rest_a}")
+          // 2. Rail -> Hover with shadowRoom=40: 52pt column fades smoothly (no frame-0 jump), page strip opaque.
+          t.resize_next(290.0, 760.0)
+          store.apply_snapshot(parse_snapshot_json(make_snap("floating", dark, right, apricot, false, 40)))
+          t.frame(ms=0.05)
+          let col_lo = if right { 238.0 } else { 0.0 }
+          let col_hi = if right { 290.0 } else { 52.0 }
+          let room_lo = if right { 0.0 } else { 250.0 }
+          let room_hi = if right { 40.0 } else { 290.0 }
+          let (col_f0, _) = max_ground_in(t, col_lo, col_hi)
+          debug_assert(col_f0 < 0.05, "\{tag}: Rail->Hover frame 0 must not snap 52pt column opaque (a=\{col_f0})")
+          t.tree_frames_from_now()
+          t.frame(ms=40.0)
+          let (col_mid, _) = max_ground_in(t, col_lo, col_hi)
+          let page_lo = if right { 190.0 } else { 52.0 }
+          let page_hi = if right { 238.0 } else { 100.0 }
+          let (page_mid, _) = max_ground_in(t, page_lo, page_hi)
+          debug_assert(col_mid > 0.05 && col_mid < 0.95, "\{tag}: Rail->Hover mid col_a=\{col_mid}")
+          debug_assert(page_mid > 0.99, "\{tag}: Rail->Hover mid page_a=\{page_mid} must stay opaque")
+          for f in t.tree_frames() {
+            debug_assert(f.laid == 0 && f.made == 0, "\{tag}: anim frame laid=\{f.laid} made=\{f.made}")
+          }
+          t.run_for(300.0)
+          // 3. Settled Hover: full card opaque, zero ground spill in 40pt shadowRoom, color-matched fallback.
+          let (col_end, col_c) = max_ground_in(t, col_lo, col_hi)
+          let (page_end, _) = max_ground_in(t, page_lo, page_hi)
+          let (room_a, _) = max_ground_in(t, room_lo, room_hi)
+          debug_assert(col_end > 0.99 && page_end > 0.99, "\{tag}: settled Hover must be opaque (col=\{col_end} page=\{page_end})")
+          debug_assert(room_a < 0.01, "\{tag}: ground spilled into shadowRoom (a=\{room_a})")
+          // P2 pixel/clip audit: every non-shadow instance (gradients, Paper image, grain tiles) must have zero
+          // clipped pixel coverage (`alpha == 0`) anywhere inside the 40pt shadowRoom band (`kind == 2` is shadow).
+          let insts_s = t.drawn_instances()
+          let cuts_s = t.drawn_cut()
+          for py in [80.0, 380.0, 680.0] {
+            for px in [room_lo + 4.0, (room_lo + room_hi) / 2.0, room_hi - 4.0] {
+              let mut sample_a = 0.0
+              for idx, inst in insts_s {
+                let kind = inst[5].to_int()
+                if kind == 2 || kind == 14 || kind == 15 { continue } // outside drop shadow (kind 2) & layer markers
+                let (cx0, cy0, cx1, cy1) = cuts_s[idx].5
+                if px < cx0 || px >= cx1 || py < cy0 || py >= cy1 { continue }
+                let ix = inst[0]
+                let iy = inst[1]
+                let iw = inst[2]
+                let ih = inst[3]
+                if px < ix || px >= ix + iw || py < iy || py >= iy + ih { continue }
+                let ia = inst[11]
+                if ia > 0.0 {
+                  sample_a = ia + sample_a * (1.0 - ia)
+                }
+              }
+              debug_assert(sample_a == 0.0, "\{tag}: non-shadow pixel leaked into shadowRoom at (\{px},\{py}) a=\{sample_a}")
+            }
+          }
+          if !apricot {
+            // Paper macOS: Light = #EBEAE6, Dark = #131313 (never opaque apricot #F9DDC1).
+            let want_c = if dark {
+              lg::over(shell_ui::SHELL_TRANSLUCENT_FALLBACK_DARK, shell_ui::SHELL_DARK_PAPER_SCRIM)
+            } else {
+              shell_ui::SHELL_TRANSLUCENT_FALLBACK_LIGHT
+            }
+            debug_assert(col_c == want_c, "\{tag}: Paper fallback color=\{col_c}, expected \{want_c}")
+          } else {
+            // Apricot gradient Space: premixed warm tint (distinct from neutral fallback base, never muddy gray).
+            let base = if dark { shell_ui::SHELL_TRANSLUCENT_FALLBACK_DARK } else { shell_ui::SHELL_TRANSLUCENT_FALLBACK_LIGHT }
+            debug_assert(col_c != base && col_c != 0L, "\{tag}: Apricot fallback must retain Space tint, got \{col_c}")
+          }
+          // 4. Hover -> Pinned: stays opaque during sidebarDocking=true, fades back to translucent once docking clears.
+          store.apply_snapshot(parse_snapshot_json(make_snap("pinned", dark, right, apricot, true, 40)))
+          t.run_for(280.0)
+          let (dock_a, _) = max_ground_in(t, page_lo, page_hi)
+          debug_assert(dock_a > 0.99, "\{tag}: Hover->Pinned must stay opaque while docking (a=\{dock_a})")
+          t.resize_next(250.0, 760.0)
+          store.apply_snapshot(parse_snapshot_json(make_snap("pinned", dark, right, apricot, false, 0)))
+          t.frame(ms=40.0)
+          let (fade_a, _) = max_ground_in(t, 60.0, 200.0)
+          debug_assert(fade_a > 0.05 && fade_a < 0.95, "\{tag}: Pinned settle must fade smoothly (a=\{fade_a})")
+          t.run_for(260.0)
+          let (pin_a, _) = max_ground_in(t, 0.0, 250.0)
+          debug_assert(pin_a < 0.01, "\{tag}: settled Pinned must return to translucent (a=\{pin_a})")
+          t.dispose()
+        }
+      }
+    }
+    // Opaque window (`build_space_theme_ground`) with Paper + custom 3-stop grain + shadowRoom=40:
+    // verify Paper image and grain tiles (`kind == 4`) stay strictly clipped to card bounds with alpha==0 in shadowRoom.
+    for right in [false, true] {
+      for apricot in [false, true] {
+        let base_op = rd_new_snapshot("floating", dark=false, mirror=right)
+          .replace("\"windowId\"", "\"windowTranslucent\":false,\"\{proto::SNAP_KEY_SHADOW_ROOM}\":40,\"windowId\"")
+        let snap_op = if apricot {
+          base_op.replace(
+            "{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}",
+            "{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\",\{apricot_theme}}",
+          )
+        } else {
+          base_op
+        }
+        let store_op = rd_store(9775, snap_op)
+        let t_op = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_op) }, w=290.0, h=760.0, platform=1, keys=1, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+        t_op.run_for(300.0)
+        let room_lo = if right { 0.0 } else { 250.0 }
+        let room_hi = if right { 40.0 } else { 290.0 }
+        let img_clips = t_op.drawn_image_clips()
+        debug_assert(img_clips.length() > 0, "opaque apricot=\{apricot} right=\{right}: expected Paper/grain image tiles")
+        for ic in img_clips {
+          let (cx0, _cy0, cx1, _cy1) = ic.0
+          debug_assert(
+            cx1 <= room_lo + 0.5 || cx0 >= room_hi - 0.5,
+            "opaque apricot=\{apricot} right=\{right}: image clip [\{cx0},\{cx1}] leaked into shadowRoom [\{room_lo},\{room_hi}]",
+          )
+        }
+        let insts_op = t_op.drawn_instances()
+        let cuts_op = t_op.drawn_cut()
+        for py in [80.0, 380.0, 680.0] {
+          for px in [room_lo + 4.0, (room_lo + room_hi) / 2.0, room_hi - 4.0] {
+            let mut sample_a = 0.0
+            for idx, inst in insts_op {
+              let kind = inst[5].to_int()
+              if kind == 2 || kind == 14 || kind == 15 { continue }
+              let (cx0, cy0, cx1, cy1) = cuts_op[idx].5
+              if px < cx0 || px >= cx1 || py < cy0 || py >= cy1 { continue }
+              if px < inst[0] || px >= inst[0] + inst[2] || py < inst[1] || py >= inst[1] + inst[3] { continue }
+              if inst[11] > 0.0 { sample_a = inst[11] + sample_a * (1.0 - inst[11]) }
+            }
+            debug_assert(sample_a == 0.0, "opaque apricot=\{apricot} right=\{right}: pixel leaked into shadowRoom at (\{px},\{py}) a=\{sample_a}")
+          }
+        }
+        t_op.dispose()
+      }
+    }
+
+    // Real GPU offscreen pixel verification (P1-2 `group_alpha` 0.5 compositing + P2 `shadowRoom` pixel buffer):
+    // Capture instance buffers from `Tester`, then render through Invar's real offscreen GPU pipeline (`drawn_pixels_of`)
+    // over black (0,0,0) and white (1,1,1) backgrounds to recover exact rendered pixel alpha & RGB.
+    let pack_insts = fn(insts : Array[Array[Double]]) -> FixedArray[Float] {
+      let buf = FixedArray::make(insts.length() * 64, 0.0f)
+      for i, inst in insts {
+        for j in 0..<64 {
+          buf[i * 64 + j] = inst[j].to_float()
+        }
+      }
+      buf
+    }
+    // 1. Capture 3-stop translucent ground at alpha=1.0 and mid-fade group_alpha=0.5 (with ground_drawn clip [0,200]).
+    let c0 : Int64 = 0x2040C0FFL
+    let c1 : Int64 = 0x20C040FFL
+    let c2 : Int64 = 0xE04020FFL
+    let gpu_a = signals::signal(1.0)
+    let gpu_store = rd_store(9778, make_snap("floating", false, false, true, false, 40))
+    let t_g = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.fill()
+      let model = zan_store_to_shell_model(
+        gpu_store,
+        fn() { false },
+        fn() { shell_ui::ExclusiveState::empty() },
+        gpu_store.url_field,
+        fn() { proto::OmniSuggestState::empty() },
+      )
+      shell_ui::build_rail_translucent_ground(
+        root,
+        model,
+        fn() { true },
+        fn() { ([c0, c1, c2], 0.0, 0.0) },
+        window_frame=Some(fn() { (0.0, 0.0, 400.0, 400.0) }),
+        fn(_) { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: -100.0, dh: 0.0, corners: None } },
+        fn(_) { gpu_a.get() },
+        fn(_) { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: -400.0, dh: 0.0, corners: None } },
+        fn(_) { 0.0 },
+        fn(_) { () },
+      )
+    }, w=400.0, h=400.0, theme=lg::ui_theme)
+    t_g.draw()
+    let inst_a1 = t_g.drawn_instances()
+    gpu_a.set(0.5)
+    t_g.draw()
+    let inst_a05 = t_g.drawn_instances()
+    t_g.dispose()
+    // 2. Capture settled right-side Apricot Hover card with shadowRoom=40 (card [40,290), shadowRoom [0,40)).
+    let store_sh = rd_store(9779, make_snap("floating", false, true, true, false, 40))
+    let t_sh = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_sh) }, w=290.0, h=760.0, platform=1, keys=1, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+    t_sh.run_for(300.0)
+    let inst_sh = t_sh.drawn_instances()
+    t_sh.dispose()
+
+    // Draw directly through `host::native_host().drawn_pixels_of` without mutating global `hostapi` state
+    // via `host::install()`, so subsequent tests in the same `zan_shell` test binary stay completely isolated.
+    let gpu_draw = host::native_host().drawn_pixels_of
+    debug_assert(host::init_offscreen(400.0, 400.0, 1.0), "GPU init_offscreen(400x400) must succeed")
+    let px_blk = FixedArray::make(400 * 400 * 4, 0 as Byte)
+    let px_wht = FixedArray::make(400 * 400 * 4, 0 as Byte)
+    let px_full = FixedArray::make(400 * 400 * 4, 0 as Byte)
+    let ok1 = gpu_draw(pack_insts(inst_a1), inst_a1.length(), 0.0, 0.0, 0.0, 1.0, 400, 400, px_full)
+    let ok2 = gpu_draw(pack_insts(inst_a05), inst_a05.length(), 0.0, 0.0, 0.0, 1.0, 400, 400, px_blk)
+    let ok3 = gpu_draw(pack_insts(inst_a05), inst_a05.length(), 1.0, 1.0, 1.0, 1.0, 400, 400, px_wht)
+    debug_assert(ok1 && ok2 && ok3, "GPU offscreen drawn_pixels_of must succeed")
+    // Sample midpoint (200, 200) inside clipped zone [0, 300):
+    let mid = (200 * 400 + 200) * 4
+    let br = px_blk[mid].to_int().to_double() / 255.0
+    let bg = px_blk[mid + 1].to_int().to_double() / 255.0
+    let bb = px_blk[mid + 2].to_int().to_double() / 255.0
+    let wr = px_wht[mid].to_int().to_double() / 255.0
+    let wg = px_wht[mid + 1].to_int().to_double() / 255.0
+    let wb = px_wht[mid + 2].to_int().to_double() / 255.0
+    let fr = px_full[mid].to_int().to_double() / 255.0
+    let fg = px_full[mid + 1].to_int().to_double() / 255.0
+    let fb = px_full[mid + 2].to_int().to_double() / 255.0
+    let eff_a = ((1.0 - (wr - br)) + (1.0 - (wg - bg)) + (1.0 - (wb - bb))) / 3.0
+    debug_assert((eff_a - 0.5).abs() < 0.03, "GPU group_alpha(0.5) 3-stop alpha must be ~0.50 (not 0.785), got \{eff_a}")
+    let nr = br / eff_a
+    let ng = bg / eff_a
+    let nb = bb / eff_a
+    debug_assert(
+      (nr - fr).abs() < 0.04 && (ng - fg).abs() < 0.04 && (nb - fb).abs() < 0.04,
+      "GPU group_alpha(0.5) hue (\{nr},\{ng},\{nb}) must match alpha=1.0 (\{fr},\{fg},\{fb})",
+    )
+    // Sample clipped-out region x=350 (outside ground_drawn [0, 300)): must stay pure background (alpha=0).
+    let out_i = (200 * 400 + 350) * 4
+    debug_assert(
+      px_blk[out_i].to_int() == 0 && px_blk[out_i + 1].to_int() == 0 && px_blk[out_i + 2].to_int() == 0 &&
+      px_wht[out_i].to_int() == 255 && px_wht[out_i + 1].to_int() == 255 && px_wht[out_i + 2].to_int() == 255,
+      "GPU group_alpha + ground_drawn must clip strictly to [0,300), leaked at x=350",
+    )
+    // Sample real rendered pixels in right-side Apricot Hover shadowRoom [0, 40):
+    // - over black (0,0,0), a black drop shadow renders (0,0,0), so any leaked Apricot/Paper/grain pixel is > 0;
+    // - over white (1,1,1), a neutral black drop shadow has R==G==B (<= 2), while card interior has warm Apricot tint.
+    debug_assert(host::init_offscreen(290.0, 760.0, 1.0), "GPU init_offscreen(290x760) must succeed")
+    let px_sh_w = FixedArray::make(290 * 760 * 4, 0 as Byte)
+    let px_sh_b = FixedArray::make(290 * 760 * 4, 0 as Byte)
+    let ok_sh_w = gpu_draw(pack_insts(inst_sh), inst_sh.length(), 1.0, 1.0, 1.0, 1.0, 290, 760, px_sh_w)
+    let ok_sh_b = gpu_draw(pack_insts(inst_sh), inst_sh.length(), 0.0, 0.0, 0.0, 1.0, 290, 760, px_sh_b)
+    debug_assert(ok_sh_w && ok_sh_b, "GPU offscreen shadowRoom render must succeed")
+    let card_k = (380 * 290 + 160) * 4
+    debug_assert(
+      px_sh_w[card_k].to_int() > px_sh_w[card_k + 2].to_int() + 5 && px_sh_b[card_k].to_int() > 150,
+      "GPU Apricot card interior should render opaque warm tint, got white=(\{px_sh_w[card_k].to_int()},\{px_sh_w[card_k + 1].to_int()},\{px_sh_w[card_k + 2].to_int()}) black_r=\{px_sh_b[card_k].to_int()}",
+    )
+    for py in [80, 380, 680] {
+      for px in [4, 20, 36] {
+        let k = (py * 290 + px) * 4
+        let sr = px_sh_w[k].to_int()
+        let sg = px_sh_w[k + 1].to_int()
+        let sb = px_sh_w[k + 2].to_int()
+        let br_s = px_sh_b[k].to_int()
+        let bg_s = px_sh_b[k + 1].to_int()
+        let bb_s = px_sh_b[k + 2].to_int()
+        debug_assert(
+          br_s == 0 && bg_s == 0 && bb_s == 0 && (sr - sg).abs() <= 2 && (sg - sb).abs() <= 2,
+          "GPU shadowRoom pixel at (\{px},\{py}) leaked ground: over_black=(\{br_s},\{bg_s},\{bb_s}) over_white=(\{sr},\{sg},\{sb})",
+        )
       }
     }
   })
