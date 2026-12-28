@@ -1441,26 +1441,44 @@ test "rail in place: setSidebarTransientOpen fires only for sidebar menus and ne
       debug_assert(calls == ["{\"open\":true}", "{\"open\":false}"], "closing sidebar menu \{kind} must emit open:false, got " + calls.join(","))
       if kind == "tabs" { store.tab_selection.clear() |> ignore }
     }
-    for pres in ["rail", "floating"] {
-      rd_go_to(store, pres)
-      t.run_for(300.0)
-      calls.clear()
-      zan_open_new_folder(store)
-      zan_open_new_subfolder(store, "fl0")
-      zan_open_create_space(store)
-      zan_run_host_ui_action(store, "newFolder")
-      zan_run_host_ui_action(store, "newSpace")
-      t.run_for(80.0)
-      debug_assert(!store.new_folder_open.get() && !store.new_space_open.get(), "\{pres}: inline creators must stay closed in non-pinned rail-in-place")
-      debug_assert(calls.length() == 0, "\{pres}: inline creator actions must NOT emit setSidebarTransientOpen, got " + calls.join(","))
-      // Direct signal-level guard check (Fable R3 mutation guard): even if an inline flag were set while non-pinned,
-      // `sidebar_transient_wanted` must NOT treat it as transient open.
-      store.new_folder_open.set(true)
-      t.run_for(60.0)
-      debug_assert(calls.length() == 0, "\{pres}: non-pinned new_folder_open must NOT emit setSidebarTransientOpen, got " + calls.join(","))
-      store.new_folder_open.set(false)
-      t.run_for(60.0)
-    }
+    // Resting 52pt Rail stays strictly guarded against inline creators & transient-open leaks.
+    rd_go_to(store, "rail")
+    t.run_for(300.0)
+    calls.clear()
+    zan_open_new_folder(store)
+    zan_open_new_subfolder(store, "fl0")
+    zan_open_create_space(store)
+    zan_run_host_ui_action(store, "newFolder")
+    zan_run_host_ui_action(store, "newSpace")
+    t.run_for(80.0)
+    debug_assert(!store.new_folder_open.get() && !store.new_space_open.get(), "rail: inline creators must stay closed in resting 52pt Rail")
+    debug_assert(calls.length() == 0, "rail: inline creator actions must NOT emit setSidebarTransientOpen, got " + calls.join(","))
+    // Direct signal-level guard check (Fable R3 mutation guard): even if an inline flag were set while in resting
+    // Rail, `sidebar_transient_wanted` must NOT treat it as transient open.
+    store.new_folder_open.set(true)
+    t.run_for(60.0)
+    debug_assert(calls.length() == 0, "rail: resting Rail new_folder_open must NOT emit setSidebarTransientOpen, got " + calls.join(","))
+    store.new_folder_open.set(false)
+    t.run_for(60.0)
+    // Expanded Hover card (`floating`) unlocks inline creators AND holds the card open via `setSidebarTransientOpen`.
+    rd_go_to(store, "floating")
+    t.run_for(300.0)
+    calls.clear()
+    zan_open_new_folder(store)
+    t.run_for(80.0)
+    debug_assert(store.new_folder_open.get(), "floating: New Folder inline row must open in Hover card")
+    debug_assert(calls == ["{\"open\":true}"], "floating: New Folder must emit open:true, got " + calls.join(","))
+    zan_close_inline_creators(store)
+    t.run_for(80.0)
+    debug_assert(calls == ["{\"open\":true}", "{\"open\":false}"], "floating: closing New Folder must emit open:false, got " + calls.join(","))
+    calls.clear()
+    zan_open_create_space(store)
+    t.run_for(80.0)
+    debug_assert(store.new_space_open.get(), "floating: Create a Space must open in Hover card")
+    debug_assert(calls == ["{\"open\":true}"], "floating: Create a Space must emit open:true, got " + calls.join(","))
+    zan_close_inline_creators(store)
+    t.run_for(80.0)
+    debug_assert(calls == ["{\"open\":true}", "{\"open\":false}"], "floating: closing Create a Space must emit open:false, got " + calls.join(","))
     rd_go_to(store, "pinned")
     t.run_for(400.0)
     zan_open_new_folder(store)
@@ -4261,6 +4279,577 @@ test "rail in place: translucent ground matches Space tint, fades 52pt column sm
           "GPU shadowRoom pixel at (\{px},\{py}) leaked ground: over_black=(\{br_s},\{bg_s},\{bb_s}) over_white=(\{sr},\{sg},\{sb})",
         )
       }
+    }
+  })
+}
+
+/// Direction C (PDR-011 hover-card interaction parity):
+/// - Resting 52pt Rail stays guarded against accidental drag, Cmd/Shift multi-select, inline rename, and inline creators.
+/// - Expanded 1-column Hover card (`floating` + `collapsedIconRailPref:true`, left & right with `shadowRoom=40`) unlocks
+///   tab drag-to-reorder, 1-column `36pt` Favorite drag-to-reorder, Cmd/Shift multi-select, inline pinned-tab & folder
+///   rename, and inline New Folder / New Space, holding the card open via `setSidebarTransientOpen` during each active
+///   interaction and releasing cleanly on finish or collapse back to `rail`.
+/// - `HiddenHover` (`floating` + `collapsedIconRailPref:false`) is verified separately with its multi-column Favorites grid.
+fn dir_c_make_snap(
+  pres : String,
+  right : Bool,
+  room : Int,
+  collapsed_pref~ : Bool = true,
+  win_id~ : String = "w-dir-c",
+  exp_w~ : Int = 244,
+  seam~ : Int = 0,
+) -> String {
+  let side = if right { "right" } else { "left" }
+  let pinned = if pres == "pinned" { "true" } else { "false" }
+  let pref = if collapsed_pref { "true" } else { "false" }
+  "{\"windowId\":\"\{win_id}\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\"," +
+    "\"faviconScope\":\"p:DirC\",\"darkMode\":false,\"activeTabId\":100,\"activeUrl\":\"https://t100.example/\"," +
+    "\"sidebarPinned\":\{pinned},\"sidebarPresentation\":\"\{pres}\",\"sidebarSide\":\"\{side}\"," +
+    "\"sidebarExpandedWidth\":\{exp_w},\"collapsedIconRailPref\":\{pref},\"collapsedIconRailWidth\":52," +
+    "\"trailingSeamInset\":\{seam},\"shadowRoom\":\{room},\"topToolbarVisible\":true,\"railInPlace\":true," +
+    "\"folderRenameCapable\":true," +
+    "\"hostCaps\":{\"railInPlaceV1\":true,\"sidebarSideV1\":true,\"favoritesDragV1\":true,\"webviewSplitDragV1\":true}," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}]," +
+    "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"favorites\":[" +
+      "{\"id\":\"f0\",\"title\":\"Mail\",\"url\":\"https://f0.example/\",\"tabId\":90}," +
+      "{\"id\":\"f1\",\"title\":\"Notes\",\"url\":\"https://f1.example/\"}," +
+      "{\"id\":\"f2\",\"title\":\"Calendar\",\"url\":\"https://f2.example/\"}" +
+    "]," +
+    "\"folders\":[{\"id\":\"fl0\",\"name\":\"Docs\",\"spaceId\":\"sp-work\",\"collapsed\":false,\"items\":[]}]," +
+    "\"tabs\":[" +
+      "{\"id\":91,\"title\":\"Pinned Spec\",\"url\":\"https://pin.example/\",\"pinnedUrl\":\"https://pin.example/\",\"pinned\":true,\"spaceId\":\"sp-work\"}," +
+      "{\"id\":100,\"title\":\"Alpha\",\"url\":\"https://t100.example/\",\"spaceId\":\"sp-work\"}," +
+      "{\"id\":101,\"title\":\"Beta\",\"url\":\"https://t101.example/\",\"spaceId\":\"sp-work\"}," +
+      "{\"id\":102,\"title\":\"Gamma\",\"url\":\"https://t102.example/\",\"spaceId\":\"sp-work\"}" +
+    "]}"
+}
+
+test "rail in place: hover card unlocks drag-reorder, inline rename, multi-select, and New Folder/Space while resting 52pt rail stays guarded" {
+  with_zan_test_globals(fn() {
+    let only = fn(calls : Array[(String, String)], method : String) -> Array[String] {
+      let out : Array[String] = []
+      for c in calls { if c.0 == method { out.push(c.1) } }
+      out
+    }
+    let last_str = fn(arr : Array[String]) -> String {
+      if arr.length() == 0 { "" } else { arr[arr.length() - 1] }
+    }
+    for right in [false, true] {
+      let tag = "dirC right=\{right}"
+      let calls : Array[(String, String)] = []
+      let store = SidebarStore::new(9810, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("rail", right, 0)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=52.0, h=760.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+      t.run_for(300.0)
+      // 1. Resting 52pt Rail guards: drag blocked, Cmd-click & Shift-click do plain select (no multi-select), inline rename blocked.
+      calls.clear()
+      let (_, ay, _, ah) = t.get(view::Role::Tab, label="Alpha").rect
+      let (_, gy, _, gh) = t.get(view::Role::Tab, label="Gamma").rect
+      let rail_x = 26.0
+      t.move_to(rail_x, ay + ah * 0.5)
+      t.press_at(rail_x, ay + ah * 0.5)
+      for i in 1..=6 {
+        let f = i.to_double() / 6.0
+        t.hold_move(rail_x, ay + ah * 0.5 + ((gy + gh * 0.5) - (ay + ah * 0.5)) * f)
+      }
+      debug_assert(!shell_ui::shell_tab_drag_active(), "\{tag}: resting 52pt Rail must NOT start a tab drag")
+      t.release(rail_x, gy + gh * 0.5)
+      t.run_for(120.0)
+      debug_assert(only(calls, "moveTab").length() == 0 && only(calls, "setSidebarTransientOpen").length() == 0,
+        "\{tag}: resting 52pt Rail drag emitted unexpected RPCs: " + only(calls, "moveTab").join(",") + " / " + only(calls, "setSidebarTransientOpen").join(","))
+      // Cmd-click AND Shift-click in resting Rail act as plain SelectTab, never start multi-selection.
+      let (_, by, _, bh) = t.get(view::Role::Tab, label="Beta").rect
+      for mod_case in [("Cmd", ui::mod_cmd), ("Shift", ui::mod_shift_key)] {
+        calls.clear()
+        t.hold_mods(mod_case.1)
+        t.tap(rail_x, by + bh * 0.5)
+        t.hold_mods(0)
+        t.run_for(100.0)
+        debug_assert(store.tab_selection.ids.untracked().length() == 0, "\{tag}: resting 52pt Rail \{mod_case.0}-click must NOT multi-select")
+        debug_assert(only(calls, "activateTab").length() == 1, "\{tag}: resting 52pt Rail \{mod_case.0}-click must fall back to activateTab")
+      }
+      // Inline rename blocked on resting Rail.
+      let pin_tab = match store.tab_signals.get(91) { Some(s) => s.untracked(); None => panic("missing pin tab 91") }
+      pin_rename_open(store, pin_tab)
+      folder_rename_open(store, "fl0")
+      debug_assert(store.pin_rename.at.count() == 0 && store.folder_rename.at.count() == 0, "\{tag}: resting Rail must block inline rename")
+
+      // 2. Expand into true 1-column Hover card (`floating`, `collapsedIconRailPref:true`, `shadowRoom=40`).
+      t.resize_next(284.0, 760.0)
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", right, 40)))
+      t.run_for(320.0)
+      debug_assert(store.rail_mode.untracked() == shell_ui::RailMode::Hover, "\{tag}: expected RailMode::Hover")
+      let (fx0, fy0, fw0, fh0) = t.get(view::Role::Tab, label="Mail").rect
+      let (fx1, fy1, _, _) = t.get(view::Role::Tab, label="Notes").rect
+      let (fx2, fy2, fw2, fh2) = t.get(view::Role::Tab, label="Calendar").rect
+      debug_assert(
+        (fx0 - fx1).abs() < 0.5 && (fx0 - fx2).abs() < 0.5 &&
+        ((fy1 - fy0) - 36.0).abs() < 0.5 && ((fy2 - fy1) - 36.0).abs() < 0.5,
+        "\{tag}: Hover Favorites must be 1-column 36pt stack, got Mail=(\{fx0},\{fy0}) Notes=(\{fx1},\{fy1}) Cal=(\{fx2},\{fy2})",
+      )
+
+      // 2a. Tab drag-to-reorder in Hover card + hover keep-alive via `setSidebarTransientOpen`.
+      calls.clear()
+      let (tx0, ty0, tw0, th0) = t.get(view::Role::Tab, label="Alpha").rect
+      let (tx2, ty2, tw2, th2) = t.get(view::Role::Tab, label="Gamma").rect
+      let sx = tx0 + tw0 * 0.5
+      let sy = ty0 + th0 * 0.5
+      let ex = tx2 + tw2 * 0.5
+      let ey = ty2 + th2 * 0.85
+      t.move_to(sx, sy)
+      t.press_at(sx, sy)
+      t.motion_unjudged(true)
+      for i in 1..=8 {
+        let f = i.to_double() / 8.0
+        t.hold_move(sx + (ex - sx) * f, sy + (ey - sy) * f)
+      }
+      t.motion_unjudged(false)
+      t.frame(ms=16.0)
+      debug_assert(shell_ui::shell_tab_drag_active(), "\{tag}: Hover card must allow tab drag")
+      debug_assert(only(calls, "setSidebarTransientOpen").contains("{\"open\":true}"),
+        "\{tag}: active tab drag must hold Hover card open, got " + only(calls, "setSidebarTransientOpen").join(","))
+      t.release(ex, ey)
+      t.run_for(260.0)
+      debug_assert(only(calls, "moveTab").length() >= 1, "\{tag}: Hover card tab drag drop must emit moveTab")
+      debug_assert(last_str(only(calls, "setSidebarTransientOpen")) == "{\"open\":false}",
+        "\{tag}: finishing tab drag must release Hover card keep-alive, got " + only(calls, "setSidebarTransientOpen").join(","))
+
+      // 2b. Favorite 1-column drag-to-reorder in Hover card (`RAIL_PITCH` vertical slots, not 3-col grid).
+      calls.clear()
+      let fsx = fx0 + fw0 * 0.5
+      let fsy = fy0 + fh0 * 0.5
+      let fex = fx2 + fw2 * 0.5
+      let fey = fy2 + fh2 * 0.75
+      t.move_to(fsx, fsy)
+      t.press_at(fsx, fsy)
+      t.motion_unjudged(true)
+      for i in 1..=8 {
+        let f = i.to_double() / 8.0
+        t.hold_move(fsx + (fex - fsx) * f, fsy + (fey - fsy) * f)
+      }
+      t.motion_unjudged(false)
+      t.release(fex, fey)
+      t.run_for(260.0)
+      debug_assert(only(calls, "reorderFavorites") == ["{\"ids\":[\"f1\",\"f2\",\"f0\"]}"],
+        "\{tag}: Hover card 1-column Favorite drag must reorder f0 after f2, got " + only(calls, "reorderFavorites").join(","))
+
+      // 2c. Cmd-click & Shift-click multi-selection + Hover keep-alive (refresh snapshot so drawn order is [Alpha,Beta,Gamma]).
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", right, 40)))
+      t.run_for(120.0)
+      calls.clear()
+      let (mx1, my1, mw1, mh1) = t.get(view::Role::Tab, label="Beta").rect
+      t.hold_mods(ui::mod_cmd)
+      t.tap(mx1 + mw1 * 0.5, my1 + mh1 * 0.5)
+      t.hold_mods(0)
+      t.run_for(80.0)
+      debug_assert(store.tab_selection.ids.untracked().length() == 2, "\{tag}: Hover card Cmd-click must multi-select Alpha+Beta")
+      debug_assert(only(calls, "setSidebarTransientOpen") == ["{\"open\":true}"],
+        "\{tag}: multi-selection in Hover card must hold card open, got " + only(calls, "setSidebarTransientOpen").join(","))
+      // Plain click clears selection and releases keep-alive.
+      let (mx0, my0, mw0, mh0) = t.get(view::Role::Tab, label="Alpha").rect
+      t.tap(mx0 + mw0 * 0.5, my0 + mh0 * 0.5)
+      t.run_for(80.0)
+      debug_assert(store.tab_selection.ids.untracked().length() == 0, "\{tag}: plain click clears multi-selection")
+      debug_assert(last_str(only(calls, "setSidebarTransientOpen")) == "{\"open\":false}",
+        "\{tag}: clearing multi-selection must release Hover card keep-alive")
+
+      // Shift-click range multi-selection in Hover card (Alpha -> Gamma = 3 tabs: 100, 101, 102) + keep-alive & release.
+      calls.clear()
+      let (mx2, my2, mw2, mh2) = t.get(view::Role::Tab, label="Gamma").rect
+      t.hold_mods(ui::mod_shift_key)
+      t.tap(mx2 + mw2 * 0.5, my2 + mh2 * 0.5)
+      t.hold_mods(0)
+      t.run_for(80.0)
+      let shift_ids = store.tab_selection.ids.untracked()
+      debug_assert(
+        shift_ids.length() == 3 && shift_ids.contains("100") && shift_ids.contains("101") && shift_ids.contains("102"),
+        "\{tag}: Hover card Shift-click Gamma must range-select Alpha+Beta+Gamma, got " + shift_ids.join(","),
+      )
+      debug_assert(only(calls, "setSidebarTransientOpen") == ["{\"open\":true}"],
+        "\{tag}: Shift range multi-selection in Hover card must hold card open, got " + only(calls, "setSidebarTransientOpen").join(","))
+      t.tap(mx0 + mw0 * 0.5, my0 + mh0 * 0.5)
+      t.run_for(80.0)
+      debug_assert(store.tab_selection.ids.untracked().length() == 0, "\{tag}: plain click clears Shift range selection")
+      debug_assert(last_str(only(calls, "setSidebarTransientOpen")) == "{\"open\":false}",
+        "\{tag}: clearing Shift range selection must release Hover card keep-alive")
+
+      // 2d. Inline pinned-tab rename & folder rename + Hover keep-alive.
+      calls.clear()
+      pin_rename_open(store, pin_tab)
+      t.run_for(80.0)
+      debug_assert(store.pin_rename.at.count() == 1, "\{tag}: Hover card must open pinned-tab inline rename")
+      debug_assert(only(calls, "setSidebarTransientOpen") == ["{\"open\":true}"], "\{tag}: pin rename must hold Hover card open")
+      store.pin_rename.name.set("Renamed Spec")
+      pin_rename_close(store, keep=true) |> ignore
+      t.run_for(80.0)
+      debug_assert(only(calls, "renamePinnedTab").length() == 1, "\{tag}: pin rename commit must emit renamePinnedTab")
+      debug_assert(last_str(only(calls, "setSidebarTransientOpen")) == "{\"open\":false}", "\{tag}: pin rename close releases keep-alive")
+
+      calls.clear()
+      folder_rename_open(store, "fl0")
+      t.run_for(80.0)
+      debug_assert(store.folder_rename.at.count() == 1, "\{tag}: Hover card must open folder inline rename")
+      debug_assert(only(calls, "setSidebarTransientOpen") == ["{\"open\":true}"], "\{tag}: folder rename must hold Hover card open")
+      store.folder_rename.name.set("Specs")
+      folder_rename_close(store, keep=true) |> ignore
+      t.run_for(80.0)
+      debug_assert(only(calls, "renameFolder").length() == 1, "\{tag}: folder rename commit must emit renameFolder")
+      debug_assert(last_str(only(calls, "setSidebarTransientOpen")) == "{\"open\":false}", "\{tag}: folder rename close releases keep-alive")
+
+      // 2e. Inline New Folder + New Space in Hover card + cleanup on collapse back to `rail`.
+      calls.clear()
+      zan_open_new_folder(store)
+      t.run_for(80.0)
+      debug_assert(store.new_folder_open.get(), "\{tag}: Hover card opens New Folder row")
+      debug_assert(only(calls, "setSidebarTransientOpen") == ["{\"open\":true}"], "\{tag}: New Folder holds Hover card open")
+      store.new_folder_field.set("Reading")
+      zan_new_folder_close(store, commit=true) |> ignore
+      t.run_for(80.0)
+      debug_assert(only(calls, "createFolder").length() == 1, "\{tag}: New Folder commit emits createFolder")
+      debug_assert(last_str(only(calls, "setSidebarTransientOpen")) == "{\"open\":false}", "\{tag}: New Folder close releases keep-alive")
+
+      calls.clear()
+      zan_open_create_space(store)
+      t.run_for(80.0)
+      debug_assert(store.new_space_open.get(), "\{tag}: Hover card opens Create a Space")
+      debug_assert(only(calls, "setSidebarTransientOpen") == ["{\"open\":true}"], "\{tag}: Create a Space holds Hover card open")
+      // Collapsing back to resting 52pt Rail drops active creator cleanly.
+      t.resize_next(52.0, 760.0)
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("rail", right, 0)))
+      t.run_for(280.0)
+      debug_assert(!store.new_space_open.get() && store.tab_selection.ids.untracked().length() == 0,
+        "\{tag}: collapsing Hover -> Rail must close inline creators and clear selection")
+      t.dispose()
+    }
+
+    // 3. Separate HiddenHover (`collapsedIconRailPref:false`) scenario: Favorites stay in multi-column grid and drag works.
+    let hh_calls : Array[(String, String)] = []
+    let hh_store = SidebarStore::new(9811, fn(m, p) { hh_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    hh_store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", false, 40, collapsed_pref=false, win_id="w-hh")))
+    let t_hh = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, hh_store) }, w=284.0, h=760.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+    t_hh.run_for(300.0)
+    debug_assert(hh_store.rail_mode.untracked() == shell_ui::RailMode::HiddenHover, "HiddenHover: expected RailMode::HiddenHover")
+    let (hfx0, hfy0, _, _) = t_hh.get(view::Role::Tab, label="Mail").rect
+    let (hfx1, hfy1, _, _) = t_hh.get(view::Role::Tab, label="Notes").rect
+    debug_assert((hfy0 - hfy1).abs() < 0.5 && hfx1 > hfx0 + 20.0,
+      "HiddenHover: Favorites should lay out in multi-column grid, got Mail=(\{hfx0},\{hfy0}) Notes=(\{hfx1},\{hfy1})")
+    let (htx0, hty0, htw0, hth0) = t_hh.get(view::Role::Tab, label="Alpha").rect
+    let (htx2, hty2, htw2, hth2) = t_hh.get(view::Role::Tab, label="Gamma").rect
+    t_hh.move_to(htx0 + htw0 * 0.5, hty0 + hth0 * 0.5)
+    t_hh.press_at(htx0 + htw0 * 0.5, hty0 + hth0 * 0.5)
+    t_hh.motion_unjudged(true)
+    for i in 1..=6 {
+      let f = i.to_double() / 6.0
+      t_hh.hold_move(htx0 + htw0 * 0.5, hty0 + hth0 * 0.5 + (hty2 + hth2 * 0.85 - (hty0 + hth0 * 0.5)) * f)
+    }
+    t_hh.motion_unjudged(false)
+    t_hh.release(htx2 + htw2 * 0.5, hty2 + hth2 * 0.85)
+    t_hh.run_for(200.0)
+    debug_assert(only(hh_calls, "moveTab").length() >= 1, "HiddenHover: tab drag must emit moveTab")
+    t_hh.dispose()
+  })
+}
+
+test "rail in place: collapsing window B Hover -> Rail does not cancel window A active drag" {
+  with_zan_test_globals(fn() {
+    let only = fn(calls : Array[(String, String)], method : String) -> Array[String] {
+      let out : Array[String] = []
+      for c in calls { if c.0 == method { out.push(c.1) } }
+      out
+    }
+    let calls_a : Array[(String, String)] = []
+    let calls_b : Array[(String, String)] = []
+    let store_a = SidebarStore::new(9820, fn(m, p) { calls_a.push((m, p)) }, fn(_, _, _, _) { () })
+    let store_b = SidebarStore::new(9821, fn(m, p) { calls_b.push((m, p)) }, fn(_, _, _, _) { () })
+    store_a.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", false, 40, win_id="w-a")))
+    store_b.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", true, 40, win_id="w-b")))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.row(view::Live::Is(true))
+      let _ = root.box(fn(a : view::View) -> Unit {
+        let _ = a.width(view::Live::Is(Some(284.0))).rigid()
+        build_sidebar_view(a, store_a)
+      })
+      let _ = root.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(284.0))).rigid()
+        build_sidebar_view(b, store_b)
+      })
+    }, w=568.0, h=760.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+    t.run_for(300.0)
+    calls_a.clear()
+    calls_b.clear()
+    let rect_in_a = fn(label : String) -> (Double, Double, Double, Double) {
+      for n in t.all(view::Role::Tab, label=label) {
+        if n.rect.0 < 284.0 { return n.rect }
+      }
+      panic("missing Window A tab " + label)
+    }
+    // Start active drag in Window A.
+    let (ax, ay, aw, ah) = rect_in_a("Alpha")
+    let (gx, gy, gw, gh) = rect_in_a("Gamma")
+    let sx = ax + aw * 0.5
+    let sy = ay + ah * 0.5
+    let ex = gx + gw * 0.5
+    let ey = gy + gh * 0.85
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.motion_unjudged(true)
+    for i in 1..=6 {
+      let f = i.to_double() / 6.0
+      t.hold_move(sx, sy + (ey - sy) * f)
+    }
+    t.motion_unjudged(false)
+    t.frame(ms=16.0)
+    debug_assert(shell_ui::shell_tab_drag_active_in("w-a"), "Window A drag must be active before Window B collapses")
+    debug_assert(only(calls_a, "setSidebarTransientOpen") == ["{\"open\":true}"], "Window A must hold transient open")
+    // Collapse Window B Hover -> Rail while Window A is mid-drag.
+    store_b.apply_snapshot(parse_snapshot_json(dir_c_make_snap("rail", true, 0, win_id="w-b")))
+    t.run_for(200.0)
+    debug_assert(shell_ui::shell_tab_drag_active_in("w-a"), "Window B collapse must NOT cancel Window A active drag")
+    debug_assert(only(calls_a, "setSidebarTransientOpen") == ["{\"open\":true}"],
+      "Window B collapse must NOT drop Window A transient-open hold, got " + only(calls_a, "setSidebarTransientOpen").join(","))
+    // Release Window A drag -> completes reorder cleanly and releases keep-alive.
+    t.release(ex, ey)
+    t.run_for(260.0)
+    debug_assert(only(calls_a, "moveTab").length() >= 1, "Window A drag must complete moveTab after Window B collapsed")
+    let trans_a = only(calls_a, "setSidebarTransientOpen")
+    debug_assert(trans_a.length() >= 2 && trans_a[trans_a.length() - 1] == "{\"open\":false}",
+      "Window A must release transient open only on its own finish, got " + trans_a.join(","))
+    t.dispose()
+  })
+}
+
+test "rail in place: card inner edge release keeps in-card reorder while shadowRoom triggers external drag-out" {
+  with_zan_test_globals(fn() {
+    let only = fn(calls : Array[(String, String)], method : String) -> Array[String] {
+      let out : Array[String] = []
+      for c in calls { if c.0 == method { out.push(c.1) } }
+      out
+    }
+    let has_ext_drop = fn(calls : Array[(String, String)]) -> Bool {
+      for p in only(calls, "tabDragUpdate") {
+        if p.contains("\"phase\":\"drop\"") { return true }
+      }
+      false
+    }
+    // Left card `[0, 244)` + shadowRoom `[244, 284)`; Right card `[40, 284)` + shadowRoom `[0, 40)`.
+    // Include `trailingSeamInset=9` to verify visible card bounds never double-deduct `trailing_seam`.
+    for right in [false, true] {
+      let tag = "edge right=\{right}"
+      let calls : Array[(String, String)] = []
+      let store = SidebarStore::new(9830, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", right, 40, win_id="w-edge", exp_w=244, seam=9)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=284.0, h=760.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+      t.run_for(320.0)
+      let (ax, ay, aw, ah) = t.get(view::Role::Tab, label="Alpha").rect
+      let (_, gy, _, gh) = t.get(view::Role::Tab, label="Gamma").rect
+      let sx = ax + aw * 0.5
+      let sy = ay + ah * 0.5
+      let target_y = gy + gh * 0.85
+      // 1. Release inside visible card (window edge `x=4`/`x=280` AND page-side just inside seam `x=241`/`x=43`):
+      //    stays in-card reorder, NO external drop.
+      for inner_x in (if right { [280.0, 43.0] } else { [4.0, 241.0] }) {
+        calls.clear()
+        t.move_to(sx, sy)
+        t.press_at(sx, sy)
+        t.motion_unjudged(true)
+        for i in 1..=8 {
+          let f = i.to_double() / 8.0
+          t.hold_move(sx + (inner_x - sx) * f, sy + (target_y - sy) * f)
+        }
+        t.motion_unjudged(false)
+        t.release(inner_x, target_y)
+        t.run_for(260.0)
+        debug_assert(only(calls, "moveTab").length() >= 1 && !has_ext_drop(calls),
+          "\{tag}: releasing inside card x=\{inner_x} must commit in-card moveTab without external drop; moveTab=\{only(calls, "moveTab").length()} ext=" + only(calls, "tabDragUpdate").join(","))
+      }
+
+      // 2. Release in page-side 2pt seam (`x=243` left, `x=41` right) AND in `shadowRoom` (`x=264` left, `x=20` right):
+      //    triggers external drop, NO in-card moveTab.
+      for out_x in (if right { [41.0, 20.0] } else { [243.0, 264.0] }) {
+        calls.clear()
+        t.move_to(sx, sy)
+        t.press_at(sx, sy)
+        t.motion_unjudged(true)
+        for i in 1..=8 {
+          let f = i.to_double() / 8.0
+          t.hold_move(sx + (out_x - sx) * f, sy + (target_y - sy) * f)
+        }
+        t.motion_unjudged(false)
+        t.release(out_x, target_y)
+        t.run_for(260.0)
+        debug_assert(has_ext_drop(calls) && only(calls, "moveTab").length() == 0,
+          "\{tag}: releasing outside card/seam x=\{out_x} must emit external tabDragUpdate drop; moveTab=\{only(calls, "moveTab").length()} ext=" + only(calls, "tabDragUpdate").join(","))
+      }
+
+      // 3. Pinned (`w=244, seam=9, shadowRoom=0`): Left `[0,242)` (`241` in / `243` out), Right `[2,244)` (`3` in / `1` out).
+      t.resize_next(244.0, 760.0)
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("pinned", right, 0, win_id="w-edge", exp_w=244, seam=9)))
+      t.run_for(320.0)
+      let (pax, pay, paw, pah) = t.get(view::Role::Tab, label="Alpha").rect
+      let (_, pgy, _, pgh) = t.get(view::Role::Tab, label="Gamma").rect
+      let psx = pax + paw * 0.5
+      let psy = pay + pah * 0.5
+      let pty = pgy + pgh * 0.85
+      let pin_in_x = if right { 3.0 } else { 241.0 }
+      let pin_out_x = if right { 1.0 } else { 243.0 }
+      calls.clear()
+      t.move_to(psx, psy)
+      t.press_at(psx, psy)
+      t.motion_unjudged(true)
+      for i in 1..=8 {
+        let f = i.to_double() / 8.0
+        t.hold_move(psx + (pin_in_x - psx) * f, psy + (pty - psy) * f)
+      }
+      t.motion_unjudged(false)
+      t.release(pin_in_x, pty)
+      t.run_for(260.0)
+      debug_assert(only(calls, "moveTab").length() >= 1 && !has_ext_drop(calls),
+        "\{tag}: Pinned in-seam x=\{pin_in_x} must stay in-card; moveTab=\{only(calls, "moveTab").length()} ext=" + only(calls, "tabDragUpdate").join(","))
+      calls.clear()
+      t.move_to(psx, psy)
+      t.press_at(psx, psy)
+      t.motion_unjudged(true)
+      for i in 1..=8 {
+        let f = i.to_double() / 8.0
+        t.hold_move(psx + (pin_out_x - psx) * f, psy + (pty - psy) * f)
+      }
+      t.motion_unjudged(false)
+      t.release(pin_out_x, pty)
+      t.run_for(260.0)
+      debug_assert(has_ext_drop(calls) && only(calls, "moveTab").length() == 0,
+        "\{tag}: Pinned seam x=\{pin_out_x} must trigger external drop; moveTab=\{only(calls, "moveTab").length()} ext=" + only(calls, "tabDragUpdate").join(","))
+
+      // 4. Mid-expansion (`Rail -> Hover`, e≈0.5, visible card ~148pt): dropping at unrevealed x=200 (left) / x=80 (right)
+      //    over Favorites Y must NOT hit unrevealed Favorites and must trigger external drop.
+      t.resize_next(52.0, 760.0)
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("rail", right, 0, win_id="w-edge", exp_w=244, seam=9)))
+      t.run_for(320.0)
+      t.resize_next(284.0, 760.0)
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", right, 40, win_id="w-edge", exp_w=244, seam=9)))
+      t.frame(ms=16.0)
+      let (mfx, mfy, _, _) = t.get(view::Role::Tab, label="Mail").rect
+      let _ = mfx
+      let (_, may, _, mah) = t.get(view::Role::Tab, label="Alpha").rect
+      let msx = if right { 258.0 } else { 26.0 }
+      let msy = may + mah * 0.5
+      let unrev_x = if right { 80.0 } else { 200.0 }
+      let fav_y = mfy + 18.0
+      calls.clear()
+      t.move_to(msx, msy)
+      t.press_at(msx, msy)
+      t.motion_unjudged(true)
+      // 2 short hold_moves (~32ms) keep `Rail -> Hover` strictly mid-expansion (shown_w < 190pt, so x=200 / x=80 is unrevealed).
+      t.hold_move((msx + unrev_x) * 0.5, (msy + fav_y) * 0.5)
+      t.hold_move(unrev_x, fav_y)
+      let mut mid_hx = 0.0
+      let mut mid_hw = 0.0
+      for r in t.drawn_rects() {
+        if r.3 > 700.0 && r.2 > mid_hw {
+          mid_hx = r.0
+          mid_hw = r.2
+        }
+      }
+      debug_assert(
+        mid_hw > 52.0 && mid_hw < 190.0 && (if right { unrev_x < mid_hx } else { unrev_x > mid_hx + mid_hw }),
+        "\{tag}: release frame must be strictly mid-expansion with unrev_x=\{unrev_x} outside card [\{mid_hx}, \{mid_hx + mid_hw}] (w=\{mid_hw})",
+      )
+      t.motion_unjudged(false)
+      t.release(unrev_x, fav_y)
+      t.run_for(280.0)
+      debug_assert(has_ext_drop(calls) && only(calls, "addFavorite").length() == 0 && only(calls, "moveTab").length() == 0,
+        "\{tag}: mid-expansion release at unrevealed x=\{unrev_x} must not hit Favorites/tabs and must trigger external drop; addFav=\{only(calls, "addFavorite").length()} moveTab=\{only(calls, "moveTab").length()} ext=" + only(calls, "tabDragUpdate").join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "rail in place: dragging regular tab into 1-column Hover Favorites keeps 36pt slots, expands list head without overlap, and restores on retreat" {
+  with_zan_test_globals(fn() {
+    let only = fn(calls : Array[(String, String)], method : String) -> Array[String] {
+      let out : Array[String] = []
+      for c in calls { if c.0 == method { out.push(c.1) } }
+      out
+    }
+    for right in [false, true] {
+      let tag = "fav1col right=\{right}"
+      let calls : Array[(String, String)] = []
+      let store = SidebarStore::new(9840, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(dir_c_make_snap("floating", right, 40, win_id="w-fav1col")))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=284.0, h=760.0, theme=lg::ui_theme, scroll_each_limit=50, fanout_limit=64)
+      t.run_for(320.0)
+      let (fx0, fy0, fw0, _) = t.get(view::Role::Tab, label="Mail").rect
+      let (_, docs_y0, _, _) = t.get(view::Role::Button, label="Docs").rect
+      let (ax, ay, aw, ah) = t.get(view::Role::Tab, label="Alpha").rect
+      let mid_x = fx0 + fw0 * 0.5
+      let start_x = ax + aw * 0.5
+      let start_y = ay + ah * 0.5
+
+      // 1. Drag Alpha up into Favorites (before first), verify 36pt head growth & zero overlap, then retreat back to tabs.
+      calls.clear()
+      t.move_to(start_x, start_y)
+      t.press_at(start_x, start_y)
+      t.motion_unjudged(true)
+      for i in 1..=8 {
+        let f = i.to_double() / 8.0
+        t.hold_move(start_x + (mid_x - start_x) * f, start_y + ((fy0 + 12.0) - start_y) * f)
+      }
+      t.motion_unjudged(false)
+      t.run_for(120.0)
+      let (_, docs_y_open, _, _) = t.get(view::Role::Button, label="Docs").rect
+      let (_, cal_y_open, _, cal_h_open) = t.get(view::Role::Tab, label="Calendar").rect
+      debug_assert(((docs_y_open - docs_y0) - 36.0).abs() < 1.0,
+        "\{tag}: list head must grow by 36pt when hovering 1-col Favorites, got delta=\{docs_y_open - docs_y0}")
+      debug_assert(cal_y_open + cal_h_open <= docs_y_open + 0.5,
+        "\{tag}: shifted bottom Favorite must not overlap Docs below (cal_bot=\{cal_y_open + cal_h_open}, docs_y=\{docs_y_open})")
+      // Retreat back down to Alpha's original area -> head shrinks back to original height, no addFavorite.
+      t.motion_unjudged(true)
+      for i in 1..=8 {
+        let f = i.to_double() / 8.0
+        t.hold_move(mid_x, (fy0 + 12.0) + ((docs_y_open + 120.0) - (fy0 + 12.0)) * f)
+      }
+      t.motion_unjudged(false)
+      t.run_for(120.0)
+      let (_, docs_y_back, _, _) = t.get(view::Role::Button, label="Docs").rect
+      debug_assert((docs_y_back - docs_y0).abs() < 1.0,
+        "\{tag}: retreating out of Favorites must restore list head height, got \{docs_y_back} vs \{docs_y0}")
+      t.release(mid_x, start_y)
+      t.run_for(240.0)
+      debug_assert(only(calls, "addFavorite").length() == 0, "\{tag}: retreat release must not emit addFavorite")
+
+      // 2. Drop Alpha into each of the 3 target positions: before first (`f0`), middle (`f1`), and end (after `f2`).
+      for slot in [(fy0 + 12.0, "\"beforeFavoriteId\":\"f0\""), (fy0 + 48.0, "\"beforeFavoriteId\":\"f1\""), (fy0 + 120.0, "")] {
+        calls.clear()
+        let (ax2, ay2, aw2, ah2) = t.get(view::Role::Tab, label="Alpha").rect
+        let sx2 = ax2 + aw2 * 0.5
+        let sy2 = ay2 + ah2 * 0.5
+        t.move_to(sx2, sy2)
+        t.press_at(sx2, sy2)
+        t.motion_unjudged(true)
+        // Enter Favorites first (so 4th slot expands at fy0+108..144 before aiming at end slot fy0+120).
+        let enter_y = fy0 + 90.0
+        for i in 1..=6 {
+          let f = i.to_double() / 6.0
+          t.hold_move(sx2 + (mid_x - sx2) * f, sy2 + (enter_y - sy2) * f)
+        }
+        t.frame(ms=16.0)
+        for i in 1..=4 {
+          let f = i.to_double() / 4.0
+          t.hold_move(mid_x, enter_y + (slot.0 - enter_y) * f)
+        }
+        t.motion_unjudged(false)
+        t.frame(ms=16.0)
+        t.release(mid_x, slot.0)
+        t.run_for(240.0)
+        let added = only(calls, "addFavorite")
+        debug_assert(added.length() == 1, "\{tag}: slot y=\{slot.0} expected 1 addFavorite, got " + added.join(","))
+        if slot.1 != "" {
+          debug_assert(added[0].contains(slot.1), "\{tag}: slot y=\{slot.0} expected \{slot.1}, got " + added[0])
+        } else {
+          debug_assert(!added[0].contains("\"beforeFavoriteId\":"), "\{tag}: end slot expected no beforeFavoriteId key, got " + added[0])
+        }
+      }
+      t.dispose()
     }
   })
 }

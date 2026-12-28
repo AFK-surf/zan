@@ -26,7 +26,8 @@ pub fn tab_pin_home(t : TabItem) -> String {
 }
 
 pub fn pin_rename_open(store : SidebarStore, t : TabItem) -> Unit {
-  if store.sidebar_rail_active.untracked() {
+  if store.sidebar_rail_active.untracked() ||
+      (store.rail_in_place.untracked() && !store.rail_mode.untracked().allows_card_actions()) {
     return
   }
   store.library_open.set(false)

@@ -653,6 +653,9 @@ struct TabDrag {
   folders : Map[String, view::View]
   favs : signals::Ref[Option[view::View]]
   sb_box : signals::Ref[Option[view::View]]
+  ///| Visible interactive card rect `(x, y, w, h)` in window coords under in-place rail, derived from `at.shape(root)`
+  ///| + side + single page-side `eff_trailing_seam` deduction (single source of truth for hit, external drag, and drop).
+  card_bounds : signals::Ref[Option[() -> Option[(Double, Double, Double, Double)]]]
   list_vp : signals::Ref[Option[view::View]]
   ///| the tab list's scroll (None: not built)
   list_scroll : signals::Ref[Option[view::Scroll]]
@@ -661,6 +664,11 @@ struct TabDrag {
   edge : Double
   trailing_seam : () -> Double
   card_w : Option[() -> Double]
+  ///| Whether pointer drag & Cmd/Shift multi-select are enabled in the current sidebar presentation
+  ///| (false on the resting 52pt Rail and Hidden to prevent accidental triggers; true in Hover, HiddenHover, Pinned).
+  can_drag : signals::Ref[() -> Bool]
+  ///| Whether Favorites currently lay out in the unpinned single-column rail/hover stack (`RAIL_PITCH` rows).
+  rail_unpinned : signals::Ref[() -> Bool]
   ///| A held tab row is drawn as a lifted copy over the whole sidebar (`ghost_*`), outside the tab list's scroll
   ///| clip, so it stays seen over the Favorites grid and past the list's ends; the row itself leaves its gap.
   ghost_on : signals::Signal[Bool]
@@ -824,9 +832,11 @@ fn TabDrag::fav_before(self : TabDrag, model : ShellModel, g : view::View, held 
   let others : Array[String] = []
   for id in ids { if id != own { others.push(id) } }
   let (gx, gy, gw, _) = g.laid_window_now()
-  let cols = signals::untracked(fn() { self.fav_cols(g, others.length() + 1) })
-  let col = ((wx - gx) / (gw / cols.to_double())).to_int()
-  let row = ((wy - gy) / FAV_ROW_H).to_int()
+  let unpinned = (self.rail_unpinned.v)()
+  let cols = if unpinned { 1 } else { signals::untracked(fn() { self.fav_cols(g, others.length() + 1) }) }
+  let row_h = if unpinned { RAIL_PITCH } else { FAV_ROW_H }
+  let col = if cols <= 1 { 0 } else { ((wx - gx) / (gw / cols.to_double())).to_int() }
+  let row = ((wy - gy) / row_h).to_int()
   let at = (if row < 0 { 0 } else { row }) * cols + (if col < 0 { 0 } else if col >= cols { cols - 1 } else { col })
   if at < others.length() { others[at] } else { "" }
 }
@@ -1267,12 +1277,15 @@ fn TabDrag::new(
     folders: Map::new(),
     favs: view::ref_new(None),
     sb_box: view::ref_new(None),
+    card_bounds: view::ref_new(None),
     list_vp: view::ref_new(None),
     list_scroll: view::ref_new(None),
     divider: view::ref_new(None),
     edge,
     trailing_seam,
     card_w,
+    can_drag: view::ref_new(fn() { true }),
+    rail_unpinned: view::ref_new(fn() { false }),
     ghost_on: signals::signal(false),
     ghost_seq: view::ref_new(0),
     ghost_at: view::ref_new((0.0, 0.0, 0.0, 0.0)),
@@ -1325,7 +1338,7 @@ fn shell_row_pressed(model : ShellModel, emit : (ShellIntent) -> Unit, hooks : O
     return
   }
   let press = shell_row_press_of(mods, proto::keys_are_macos(ui::platform()))
-  if press is ShellRowPress::Show {
+  if press is ShellRowPress::Show || !(dr.can_drag.v)() {
     sel.clear() |> ignore
     sel.anchor.v = id
     emit(ShellIntent::SelectTab(id))
@@ -1454,9 +1467,24 @@ fn TabDrag::moved(self : TabDrag) -> (Double, Double) {
 ///| so Escape cancels a drag before it closes whatever layer is open (`shell_tab_drag_cancel`).
 let tab_drag_live : signals::Ref[Option[() -> Unit]] = view::ref_new(None)
 
+///| Reactive window id of the sidebar currently holding a live tab/favorite drag ("" when none, "*" when untagged).
+///| Used by the shell to hold a floating hover card open (`setSidebarTransientOpen`) while a drag is in progress.
+let tab_drag_active_win : signals::Signal[String] = signals::signal("")
+
+fn tab_drag_mark_active(dr : TabDrag) -> Unit {
+  let w = (dr.window_id.v)()
+  tab_drag_active_win.set(if w != "" { w } else { "*" })
+}
+
 ///| Whether a tab (or favorite) is held in a sidebar drag now.
 pub fn shell_tab_drag_active() -> Bool {
   tab_drag_live.v is Some(_)
+}
+
+///| Reactive check whether `window_id` ("" for any window) currently holds an active sidebar drag.
+pub fn shell_tab_drag_active_in(window_id : String) -> Bool {
+  let w = tab_drag_active_win.get()
+  w != "" && (window_id == "" || w == "*" || w == window_id)
 }
 
 ///| Whether a tab let go in a sidebar is still landing on its place (its copy on the way, its row not yet drawn).
@@ -1490,10 +1518,26 @@ fn tab_drag_cancel_live() -> Bool {
   match tab_drag_live.v {
     Some(cancel) => {
       tab_drag_live.v = None
+      tab_drag_active_win.set("")
       cancel()
       true
     }
     None => false
+  }
+}
+
+///| Calls off the sidebar tab drag in `window_id` only; leaves drags and landing flights in other windows untouched.
+pub fn shell_tab_drag_cancel_in(window_id : String) -> Bool {
+  for dr in tab_drags.v {
+    if (dr.window_id.v)() == window_id {
+      dr.landed()
+    }
+  }
+  let target = if window_id != "" { window_id } else { "*" }
+  if tab_drag_active_win.untracked() == target {
+    tab_drag_cancel_live()
+  } else {
+    false
   }
 }
 
@@ -1892,7 +1936,14 @@ fn TabDrag::sync_live_shifts(self : TabDrag, model : ShellModel, hid : String, c
 }
 
 fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = false, keep_shifts~ : Bool = false, keep_ghost~ : Bool = false, arm_landing~ : Bool = true) -> Unit {
-  tab_drag_live.v = None
+  if self.id.untracked() != "" {
+    let w = (self.window_id.v)()
+    let own = if w != "" { w } else { "*" }
+    if tab_drag_active_win.untracked() == own {
+      tab_drag_live.v = None
+      tab_drag_active_win.set("")
+    }
+  }
   self.split_disarm()
   self.reorder_aim.v = ("", "")
   if !keep_shifts {
@@ -2387,21 +2438,40 @@ fn tab_drag_kept_aim(dr : TabDrag, rows : Array[(String, String)], held : String
   fallback
 }
 
+///| Visible sidebar card bounds `(x, y, w, h)` in window coords. Under in-place rail, returns the live visible card
+///| rect from `at.shape(root)` trimmed once on the page side by `eff_trailing_seam`; legacy sidebars keep `[0, window_w)`.
+fn tab_drag_card_bounds(dr : TabDrag) -> Option[(Double, Double, Double, Double)] {
+  match dr.card_bounds.v {
+    Some(f) => return f()
+    None => ()
+  }
+  match dr.sb_box.v {
+    Some(sb) => Some((0.0, 0.0, sb.window_w(), sb.window_h()))
+    None => None
+  }
+}
+
+fn tab_drag_outside_rect(dr : TabDrag, sx : Double, sy : Double, sw : Double, sh : Double, wx : Double, wy : Double) -> Bool {
+  if dr.card_bounds.v is Some(_) {
+    sh > 0.0 && (sw <= 0.0 || wx < sx || wx >= sx + sw || wy < sy || wy >= sy + sh)
+  } else {
+    let ww = sw - (dr.trailing_seam)()
+    ww > 0.0 && sh > 0.0 && (wx < sx || wx >= sx + ww || wy < sy || wy >= sy + sh)
+  }
+}
+
 ///| `tab_drag_aim`'s hit test: (container, before, the lone row whose middle the pointer is in and could pair with
 ///| ("" none), the side it would pair on). Rows are hit where their live shifts are heading to draw them.
 fn tab_drag_hit(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (String, String, String, String) {
   let held = dr.id.untracked()
-  // Clip every drop target strictly to the visible sidebar window `[0, window_w) × [0, window_h)`
-  // (ignoring negative shadow-gutter margins on child scroll viewports) so releasing even 1pt
-  // outside the sidebar cleanly cancels while `[0, window_w)` stays fully reachable.
-  match dr.sb_box.v {
-    Some(sb) => {
-      let ww = sb.window_w() - (dr.trailing_seam)()
-      let wh = sb.window_h()
-      if ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh) {
+  // Clip every drop target strictly to the visible sidebar card rect
+  // (ignoring negative shadow-gutter margins on child scroll viewports, `shadowRoom` bands, unrevealed mid-expansion
+  // card areas, and the page-side seam) so releasing even 1pt outside cleanly cancels while the visible card stays reachable.
+  match tab_drag_card_bounds(dr) {
+    Some((sx, sy, sw, sh)) =>
+      if tab_drag_outside_rect(dr, sx, sy, sw, sh, wx, wy) {
         return ("", "", "", "")
       }
-    }
     None => ()
   }
   match dr.favs.v {
@@ -2409,7 +2479,8 @@ fn tab_drag_hit(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
     if signals::untracked(fn() { model.favorites().length() > 0 }) {
       let (gx, _, gw, _) = g.laid_window_now()
       let (on, _) = tab_drag_inside(g, wy, SP_4)
-      if on && gw > 0.0 && wx >= gx && wx < gx + gw {
+      let x_ok = dr.card_bounds.v is Some(_) || (wx >= gx && wx < gx + gw)
+      if on && gw > 0.0 && x_ok {
         let b = if dr.fav_drop(model, held) is FavDrop::Takes { dr.fav_before(model, g, held, wx, wy) } else { "" }
         return (proto::TAB_DROP_FAVORITES, b, "", "")
       }
@@ -2421,7 +2492,8 @@ fn tab_drag_hit(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
   match dr.list_vp.v {
     Some(vp) => {
       let (lx, ly, lw, lh) = vp.laid_window_now()
-      if lw > 0.0 && lh > 0.0 && (wx < lx || wx >= lx + lw || wy < ly || wy >= ly + lh) {
+      let x_out = dr.card_bounds.v is None && (wx < lx || wx >= lx + lw)
+      if lw > 0.0 && lh > 0.0 && (x_out || wy < ly || wy >= ly + lh) {
         return ("", "", "", "")
       }
     }
@@ -2731,26 +2803,20 @@ fn tab_drag_ext_geometry(dr : TabDrag, model : ShellModel) -> TabDragExtGeometry
 }
 
 fn tab_drag_outside_sidebar(dr : TabDrag, wx : Double, wy : Double) -> Bool {
-  match dr.sb_box.v {
-    Some(sb) => {
-      let ww = sb.window_w() - (dr.trailing_seam)()
-      let wh = sb.window_h()
-      ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh)
-    }
+  match tab_drag_card_bounds(dr) {
+    Some((sx, sy, sw, sh)) => tab_drag_outside_rect(dr, sx, sy, sw, sh, wx, wy)
     None => false
   }
 }
 
 fn tab_drag_needs_external_card(dr : TabDrag, wx : Double, wy : Double) -> Bool {
-  match dr.sb_box.v {
-    Some(sb) => {
-      let surf_w = sb.window_w()
-      let surf_h = sb.window_h()
-      let ptr_w = surf_w - (dr.trailing_seam)()
-      let ptr_out = ptr_w > 0.0 && surf_h > 0.0 && (wx < 0.0 || wx >= ptr_w || wy < 0.0 || wy >= surf_h)
-      if ptr_out {
+  match tab_drag_card_bounds(dr) {
+    Some((card_x, card_y, surf_w, surf_h)) => {
+      if tab_drag_outside_rect(dr, card_x, card_y, surf_w, surf_h, wx, wy) {
         return true
       }
+      let lx = wx - card_x
+      let ly = wy - card_y
       if tab_drop_on_tab(dr.target.untracked()) || dr.fav_aim.untracked().1 {
         return false
       }
@@ -2760,17 +2826,19 @@ fn tab_drag_needs_external_card(dr : TabDrag, wx : Double, wy : Double) -> Bool 
         return false
       }
       let (sx, sy) = dr.start.v
-      let rest_l = if gx > 0.0 { gx } else { 0.0 }
-      let rest_r = if surf_w - (gx + gw) > 0.0 { surf_w - (gx + gw) } else { 0.0 }
+      let lgx = gx - card_x
+      let lgy = gy - card_y
+      let rest_l = if lgx > 0.0 { lgx } else { 0.0 }
+      let rest_r = if surf_w - (lgx + gw) > 0.0 { surf_w - (lgx + gw) } else { 0.0 }
       let hx_left = if rest_l * 0.5 < 3.0 { rest_l * 0.5 } else { 3.0 }
       let hx_right = if rest_r * 0.5 < 3.0 { rest_r * 0.5 } else { 3.0 }
       shell_tab_drag_needs_card(
-        wx,
-        wy,
+        lx,
+        ly,
         surf_w,
         surf_h,
-        gx + (wx - sx),
-        gy + (wy - sy),
+        lgx + (wx - sx),
+        lgy + (wy - sy),
         gw,
         gh,
         currently_shown=dr.ext_active.v,
@@ -3185,9 +3253,14 @@ fn TabDrag::fav_tile_shape(self : TabDrag, model : ShellModel) -> Unit {
   let (gx, gy, gw, gh) = self.ghost_at.v
   self.ghost_tile.v = self.ghost_at.v
   guard self.favs.v is Some(g) && g.alive() && gw > 0.0 && gh > 0.0 else { return }
+  let (sx, sy) = self.start.v
+  if (self.rail_unpinned.v)() {
+    // 1-column Hover Favorites are horizontal rows (`RAIL_PITCH` high, same inset pill width as regular rows).
+    self.ghost_tile.v = (gx, sy - (sy - gy) / gh * RAIL_PITCH, gw, RAIL_PITCH)
+    return
+  }
   let cols = signals::untracked(fn() { self.fav_cols(g, model.favorites().length() + 1) })
   let w = g.laid_window_now().2 / cols.to_double() - SP_8
-  let (sx, sy) = self.start.v
   self.ghost_tile.v = (sx - (sx - gx) / gw * w, sy - (sy - gy) / gh * FAV_TILE_H, w, FAV_TILE_H)
 }
 
@@ -3238,7 +3311,7 @@ fn tab_drag_gesture(
       let id = id_of()
       match d.kind {
         Down =>
-        if !dr.cancelled.v {
+        if !dr.cancelled.v && (dr.can_drag.v)() {
           dr.start.v = down_at.v
           signals::start_batch()
           dr.ghost_from_tile.v = fav_of_key(id) != ""
@@ -3246,6 +3319,7 @@ fn tab_drag_gesture(
           if !dr.ghost_from_tile.v { dr.fav_tile_shape(model) }
           dr.id.set(id)
           dr.held_keyed.set(if id != "" { [id] } else { [] })
+          tab_drag_mark_active(dr)
           signals::end_batch_in_turn()
           tab_drag_live.v = Some(cancel)
           tab_drag_move(dr, model, emit, d.wx, d.wy)
@@ -3357,6 +3431,7 @@ fn tab_drag_pane(
       dr.at_y.set(told.y)
       dr.ghost_on.set(true)
       dr.id.set(told.id)
+      tab_drag_mark_active(dr)
       signals::end_batch_in_turn()
       tab_drag_live.v = Some(fn() {
         dr.clear()
@@ -5649,12 +5724,12 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     // Where it is held: following the pointer 1:1 both horizontally and vertically (Arc parity). With its place open
     // among the Favorites, or on its way there, it is a tile (`tile_t`); anywhere else a row.
     let (tx, ty, tw, th) = dr.ghost_tile.v
-    let tile_t = motion::NodeWay::new(if dr.ghost_from_tile.v { 1.0 } else { 0.0 })
+    let tile_t = motion::NodeWay::new(if dr.ghost_from_tile.v && !(dr.rail_unpinned.v)() { 1.0 } else { 0.0 })
     g.reacts(fn() {
       let lid = dr.landing.get()
       if lid != "" { fav_of_key(lid) != "" } else { dr.fav_aim.get().1 }
     }, fn(tile : Bool) -> Unit {
-      let to = if tile { 1.0 } else { 0.0 }
+      let to = if tile && !(dr.rail_unpinned.v)() { 1.0 } else { 0.0 }
       if signals::untracked(ui::reduced_motion) { tile_t.put(to) } else { tile_t.go(g, to, tab_split_motion_spec(MO_SPLIT_MERGE_MS)) }
     })
     let pane = dr.pane.v
@@ -5835,14 +5910,20 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
         stop_fallback()
       }
     }, at_start=false)
-    // (a half's corner is its card's less the card's padding; let go, it lands with the corner of the place it lands in)
-    shell_link_concentric_by(g, SHELL_ROW_R, fn() {
-      let own = if is_half { SHELL_SPLIT_GROUP_PAD } else { SP_0 }
-      match to_now() {
-        Some((_, _, _, h, _, _)) => mix(own, if h < SHELL_ROW_H - 0.5 { SHELL_SPLIT_GROUP_PAD } else { SP_0 })
-        None => own
-      }
-    })
+    if (dr.rail_unpinned.v)() {
+      // Hover card floating ghost stands inset inside the 12pt card; keep `SHELL_ROW_R` (12pt ladder rung) unlinked
+      // rather than asserting a 0pt-inset concentric `Follow`.
+      let _ = g.radius(view::Live::Is(SHELL_ROW_R))
+    } else {
+      // (a half's corner is its card's less the card's padding; let go, it lands with the corner of the place it lands in)
+      shell_link_concentric_by(g, SHELL_ROW_R, fn() {
+        let own = if is_half { SHELL_SPLIT_GROUP_PAD } else { SP_0 }
+        match to_now() {
+          Some((_, _, _, h, _, _)) => mix(own, if h < SHELL_ROW_H - 0.5 { SHELL_SPLIT_GROUP_PAD } else { SP_0 })
+          None => own
+        }
+      })
+    }
     let land_fade = fn() -> Double { if !active && land_to.get() is Some(_) { land.shown(g) } else { 0.0 } }
     let _ = g
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
@@ -6540,6 +6621,7 @@ fn build_sidebar_contents(
   body_veil~ : Option[() -> (Double, Double)] = None,
   window_id~ : () -> String = fn() { "" },
   rail_place~ : Option[(RailPlace, view::View)] = None,
+  card_bounds~ : Option[() -> Option[(Double, Double, Double, Double)]] = None,
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
@@ -6554,6 +6636,7 @@ fn build_sidebar_contents(
   )
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
+  dr.card_bounds.v = card_bounds
   dr.window_id.v = window_id
   sb.reacts(pane_drag, fn(told : Option[ShellPaneDrag]) -> Unit {
     if told is Some(p) { tab_drag_pane(dr, sb, model, emit, fn() { covered() || sidebar_taken_over(hooks) }, p) }
@@ -6576,11 +6659,14 @@ fn build_sidebar_contents(
     dr.list_keys_now.v = fn() { [] }
     dr.tab_exists.v = fn(_) { false }
     dr.window_id.v = fn() { "" }
+    dr.can_drag.v = fn() { true }
+    dr.rail_unpinned.v = fn() { false }
     dr.eval_pending.v = fn(_, _, _, _, _) { (1, Map::new()) }
     dr.settled_now.v = []
     dr.commit_rem.v = Map::new()
     dr.shift_targets.v = Map::new()
     dr.sb_box.v = None
+    dr.card_bounds.v = None
     dr.list_vp.v = None
     dr.list_scroll.v = None
     dr.favs.v = None
@@ -6614,6 +6700,8 @@ fn build_sidebar_contents(
     Some((at, _)) => {
       let (m, arm) = shell_rail_moves_for(outer, at)
       rail_arm.v = arm
+      dr.can_drag.v = fn() { (at.mode)().allows_card_actions() && !at.rail_narrow.untracked() }
+      dr.rail_unpinned.v = fn() { !at.pinned_layout.untracked() }
       Some((at, m))
     }
     None => None
@@ -6827,10 +6915,11 @@ fn build_sidebar_contents(
       }
       let (_, _, w, _) = fav_grid.laid_window_now()
       let mid = fn(i : Int, n : Int) -> Double { ((i % n).to_double() + 0.5) * w / n.to_double() }
+      let row_h = if (dr.rail_unpinned.v)() { RAIL_PITCH } else { FAV_ROW_H }
       for i in 0..<ids.length() {
         for j in 0..<ids0.length() {
           if ids0[j] == ids[i] && !dr.held_keyed.peek(fav_key(ids[i])) && glides.get(ids[i]) is Some(glide) {
-            glide(mid(j, cols0) - mid(i, cols), (j / cols0 - i / cols).to_double() * FAV_ROW_H)
+            glide(mid(j, cols0) - mid(i, cols), (j / cols0 - i / cols).to_double() * row_h)
           }
         }
       }
@@ -6842,7 +6931,11 @@ fn build_sidebar_contents(
         .wraps(view::Live::By(fn() { if at.pinned_layout.get() { Some(SP_0) } else { None } }))
     }
     // (its one Favorite held out of it: the room to bring it back to)
-    .min_height(view::Live::By(fn() { if order_c.get().length() == 0 { Some(FAV_ROW_H) } else { None } }))
+    .min_height(view::Live::By(fn() {
+      if order_c.get().length() == 0 {
+        Some(if rail_at is Some((at, _)) && !at.pinned_layout.get() { RAIL_PITCH } else { FAV_ROW_H })
+      } else { None }
+    }))
     .radius(view::Live::Is(SP_8 + SP_4))
     .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), drop_t()) }))
     // (the tiles in the drag's order, the place open for a tab an empty one, "", and one held out of the grid last)
@@ -6878,7 +6971,10 @@ fn build_sidebar_contents(
           None => view::Live::Is((SP_4, SP_4, SP_4, SP_4))
         })
         if fid == "" {
-          let _ = row.height(view::Live::Is(Some(FAV_ROW_H)))
+          let _ = row.height(match rail_at {
+            Some((at, _)) => view::Live::By(fn() { Some(if at.pinned_layout.get() { FAV_ROW_H } else { RAIL_PITCH }) })
+            None => view::Live::Is(Some(FAV_ROW_H))
+          })
           return
         }
         let _ = row
@@ -6928,14 +7024,22 @@ fn build_sidebar_contents(
               }, lifted=fn() {
                 shell_selection_end(hooks)
                 let f = fav_sig.untracked()
-                let (tx, ty, _, th) = tile.laid_window_now()
+                let (tx, ty, tw, th) = tile.laid_window_now()
                 let (_, _, gw, _) = fav_grid.laid_window_now()
                 let (_, sy) = dr.start.v
                 // (a row as wide as the sidebar's once out of the grid, begun where the tile does so its icon stays by
                 // the pointer, and held as high up as the tile is)
-                dr.ghost_tile.v = tile.laid_window_now()
-                dr.ghost_at.v = (tx, sy - (sy - ty) / th * SHELL_ROW_H, gw - SP_8, SHELL_ROW_H)
-                dr.held_h.v = SHELL_ROW_SLOT_H
+                if (dr.rail_unpinned.v)() {
+                  let wash_x = tx + SP_8
+                  let wash_w = dmath::max(SP_32, tw - SP_16)
+                  dr.ghost_tile.v = (wash_x, ty, wash_w, RAIL_PITCH)
+                  dr.ghost_at.v = (wash_x, ty, wash_w, RAIL_PITCH)
+                  dr.held_h.v = RAIL_PITCH
+                } else {
+                  dr.ghost_tile.v = (tx, ty, tw, th)
+                  dr.ghost_at.v = (tx, sy - (sy - ty) / th * SHELL_ROW_H, gw - SP_8, SHELL_ROW_H)
+                  dr.held_h.v = SHELL_ROW_SLOT_H
+                }
                 dr.ghost_title.v = f.title
                 dr.ghost_url.v = f.url
                 dr.ghost_tab.v = f.tab_id
@@ -7177,6 +7281,7 @@ fn build_sidebar_contents(
   foot.reacts(fn() { (grid_h.get(), dr.fav_aim.get().0 != "") }, fn(now : (Double, Bool)) -> Unit {
     let (h0, on0) = grid_was.v
     grid_was.v = now
+    if rail_at is Some((at, _)) && !at.pinned_layout.untracked() { return }
     if h0 != now.0 && (on0 || now.1) && !ui::reduced_motion() {
       let at = signals::untracked(fn() { lag.shown(foot) })
       lag.go_from(foot, at + h0 - now.0, 0.0, tab_drag_shift_spec())
@@ -8359,13 +8464,18 @@ fn build_sidebar_contents(
         )
         if folder_row is Some(fr) {
           row_host.show(fn() { (fr.renaming)(folder_id_c.get()) }, at_once=true, fn(at : view::View) -> Unit {
+            let lead_pinned = edge + SP_2 + 28.0 + SP_4
             let _ = at
-            .over(view::Live::Is(true), edges=(Some(edge + SP_2 + 28.0 + SP_4), Some(SP_2), Some(SP_8 + SP_2), Some(SP_2)))
+            .over(view::Live::Is(true), edges=(Some(if rail_at is Some(_) { SP_0 } else { lead_pinned }), Some(SP_2), Some(SP_8 + SP_2), Some(SP_2)))
             .row(view::Live::Is(true))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .padding(view::Live::By(fn() {
               let d = shell_folder_depth(model.folder_by_id, folder_id_c.get())
-              (d.to_double() * SHELL_FOLDER_INDENT, SP_0, scroll_extra(), SP_0)
+              let pad_l = match rail_at {
+                Some((rp, _)) => if rp.pinned_layout.get() { lead_pinned + d.to_double() * SHELL_FOLDER_INDENT } else { RAIL_TITLE_X }
+                None => d.to_double() * SHELL_FOLDER_INDENT
+              }
+              (pad_l, SP_0, scroll_extra(), SP_0)
             }))
             (fr.rename)(at)
           })
@@ -8384,15 +8494,32 @@ fn build_sidebar_contents(
           }
         })
         let _ = row_host.padding(view::Live::By(fn() {
-          (depth_c.get().to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2 + scroll_extra(), SP_0)
+          let ind = match rail_at {
+            Some((rp, _)) if !rp.pinned_layout.get() => SP_0
+            _ => depth_c.get().to_double() * SHELL_FOLDER_INDENT
+          }
+          (ind, SP_0, SP_2 + scroll_extra(), SP_0)
         }))
         let _ = row_host.box(fn(fh : view::View) -> Unit {
           let _ = fh
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .min_height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
-          .padding(view::Live::Is((edge + SP_2, SP_0, SP_8, SP_0)))
-          .gap(view::Live::Is(SP_4))
+          .min_height(match rail_at {
+            Some((rp, _)) => view::Live::By(fn() { Some(if rp.pinned_layout.get() { SHELL_ROW_SLOT_H } else { RAIL_PITCH }) })
+            None => view::Live::Is(Some(SHELL_ROW_SLOT_H))
+          })
+          .padding(match rail_at {
+            Some((rp, _)) => view::Live::By(fn() {
+              if rp.pinned_layout.get() { (edge + SP_2, SP_0, SP_8, SP_0) } else { (rail_icon_lead(28.0), SP_0, SP_16, SP_0) }
+            })
+            None => view::Live::Is((edge + SP_2, SP_0, SP_8, SP_0))
+          })
+          .gap(match rail_at {
+            Some((rp, _)) => view::Live::By(fn() {
+              if rp.pinned_layout.get() { SP_4 } else { RAIL_TITLE_X - rail_icon_lead(28.0) - 28.0 }
+            })
+            None => view::Live::Is(SP_4)
+          })
           let _ = fh.box(fn(lead : view::View) -> Unit {
             let _ = lead.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0)).center()
             let _ = shell_folder_icon(lead, fn() { shell_sidebar_accent(model) }, model.dark, fn(_n) { 1.0 })
@@ -8547,11 +8674,13 @@ fn build_sidebar_contents(
         let head_fn : Option[(view::View) -> Unit] = match rail_at {
           Some((at, _)) => Some(fn(h : view::View) -> Unit {
             let _ = h.rigid().points(view::Live::Is(false)).height(view::Live::By(fn() {
-              let n = model.favorites().length()
-              if at.pinned_layout.get() || shell_private_on() || n <= 0 {
+              let favs = model.favorites()
+              if at.pinned_layout.get() || shell_private_on() || favs.length() <= 0 {
                 return Some(SP_0)
               }
-              Some(n.to_double() * RAIL_PITCH + (if fav_has_below() { RAIL_SEP_H } else { SP_0 }))
+              let n = fav_order(fav_ids(favs), dr.fav_aim.get()).length()
+              let rows_n = if n == 0 { 1 } else { n }
+              Some(rows_n.to_double() * RAIL_PITCH + (if fav_has_below() { RAIL_SEP_H } else { SP_0 }))
             }))
           })
           None => None
@@ -10033,6 +10162,28 @@ pub fn build_embedded_sidebar(
           body_veil=body_veil,
           window_id=window_id,
           rail_place=rp,
+          card_bounds=match rp {
+            Some((at, _)) => Some(fn() -> Option[(Double, Double, Double, Double)] {
+              signals::untracked(fn() {
+                let (rx, ry, rw, rh) = root.laid_window_now()
+                if rw <= 0.0 || rh <= 0.0 { return None }
+                let sh = at.shape(root)
+                let vis_x0 = rx + sh.dx
+                let vis_x1 = vis_x0 + rw + sh.dw
+                let full_w = (at.width)()
+                let seam = eff_trailing_seam()
+                let (x0, x1) = if (at.right)() {
+                  (dmath::max(vis_x0, vis_x1 - full_w + seam), vis_x1)
+                } else {
+                  (vis_x0, dmath::min(vis_x1, vis_x0 + full_w - seam))
+                }
+                let cx0 = dmath::max(rx, x0)
+                let cx1 = dmath::min(rx + rw, x1)
+                Some((cx0, ry + sh.dy, dmath::max(0.0, cx1 - cx0), dmath::max(0.0, rh + sh.dh)))
+              })
+            })
+            None => None
+          },
           // (the cover reaches out over the sidebar's own edges, from its top row down to its foot)
           cover_slot=match cover {
             Some(c) => Some(fn(outer : view::View) -> Unit {
