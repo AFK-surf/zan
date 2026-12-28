@@ -227,13 +227,23 @@ fn spaces_first_regular_id(spaces : Array[MobileSpace]) -> String {
 }
 
 fn spaces_insert_tab_at(list : Array[MobileTab], idx : Int, item : MobileTab) -> Unit {
-  let pos = if idx < 0 { 0 } else if idx > list.length() { list.length() } else { idx }
-  let out : Array[MobileTab] = []
-  for i in 0..<pos { out.push(list[i]) }
-  out.push(item)
-  for i in pos..<list.length() { out.push(list[i]) }
-  list.clear()
-  for t in out { list.push(t) }
+  let n = list.length()
+  let pos = if idx < 0 { 0 } else if idx > n { n } else { idx }
+  list.push(item)
+  let mut i = n
+  while i > pos {
+    list[i] = list[i - 1]
+    i -= 1
+  }
+  list[pos] = item
+}
+
+fn MobileSpaceStore::tab_space_id_or(self : MobileSpaceStore, t : MobileTab, first_reg : String) -> String {
+  if t.incognito { return INCOGNITO_SPACE_ID }
+  match t.space_id {
+    Some(sid) if sid != INCOGNITO_SPACE_ID && spaces_find_idx(self.spaces, sid).is_some() => sid
+    _ => first_reg
+  }
 }
 
 fn MobileSpaceStore::tab_space_id(self : MobileSpaceStore, t : MobileTab) -> String {
@@ -244,10 +254,19 @@ fn MobileSpaceStore::tab_space_id(self : MobileSpaceStore, t : MobileTab) -> Str
   }
 }
 
+fn MobileSpaceStore::has_tab_in_space(self : MobileSpaceStore, space_id : String) -> Bool {
+  if space_id == INCOGNITO_SPACE_ID { return self.tabs.incognito_tabs.length() > 0 }
+  let first_reg = spaces_first_regular_id(self.spaces)
+  for t in self.tabs.tabs {
+    if self.tab_space_id_or(t, first_reg) == space_id { return true }
+  }
+  false
+}
+
 fn MobileSpaceStore::reconcile_surface(self : MobileSpaceStore) -> Unit {
   if self.surface == MobileSurface::SearchEmpty || self.surface == MobileSurface::SearchTyping {
     self.surface = if self.active_search_draft().length() > 0 { MobileSurface::SearchTyping } else { MobileSurface::SearchEmpty }
-  } else if self.surface == MobileSurface::Reading && self.active_space_tab_count() == 0 {
+  } else if self.surface == MobileSurface::Reading && !self.has_tab_in_space(self.active_space_id) {
     self.surface = MobileSurface::TabGrid
   }
 }
@@ -261,12 +280,22 @@ pub fn MobileSpaceStore::tabs_in_space(self : MobileSpaceStore, space_id : Strin
   if space_id == INCOGNITO_SPACE_ID {
     for t in self.tabs.incognito_tabs { out.push(t) }
   } else {
-    for t in self.tabs.tabs { if self.tab_space_id(t) == space_id { out.push(t) } }
+    let first_reg = spaces_first_regular_id(self.spaces)
+    for t in self.tabs.tabs { if self.tab_space_id_or(t, first_reg) == space_id { out.push(t) } }
   }
   out
 }
 
-pub fn MobileSpaceStore::active_space_tab_count(self : MobileSpaceStore) -> Int { self.tabs_in_space(self.active_space_id).length() }
+pub fn MobileSpaceStore::active_space_tab_count(self : MobileSpaceStore) -> Int {
+  let space_id = self.active_space_id
+  if space_id == INCOGNITO_SPACE_ID { return self.tabs.incognito_tabs.length() }
+  let first_reg = spaces_first_regular_id(self.spaces)
+  let mut count = 0
+  for t in self.tabs.tabs {
+    if self.tab_space_id_or(t, first_reg) == space_id { count += 1 }
+  }
+  count
+}
 
 pub fn MobileSpaceStore::cat_stage(self : MobileSpaceStore) -> CatStage {
   cat_stage_for(self.surface, self.active_space_tab_count(), self.active_space().is_incognito(), self.app_in_background, self.opaque_shield_armed)
@@ -304,25 +333,43 @@ pub fn MobileSpaceStore::invalidate_undo(self : MobileSpaceStore) -> Unit { self
 pub fn MobileSpaceStore::can_undo_close(self : MobileSpaceStore, now_ms : Int64) -> Bool { match self.closed_tab_undo { Some(u) => u.is_valid_at(now_ms); None => false } }
 
 fn MobileSpaceStore::sync_active_tab_for_space(self : MobileSpaceStore, space_id : String) -> Unit {
-  let list = self.tabs_in_space(space_id)
-  let chosen = match self.active_tab_by_space.get(space_id) {
-    Some(tid) if tabs_find_idx(list, tid).is_some() => Some(tid)
-    _ => tabs_last_id(list)
-  }
-  match chosen {
-    Some(tid) => {
-      self.active_tab_by_space.set(space_id, tid)
-      let src = if space_id == INCOGNITO_SPACE_ID { self.tabs.incognito_tabs } else { self.tabs.tabs }
-      match tabs_find_idx(src, tid) {
-        Some(i) => { let _ = self.tabs.select_tab(tid, src[i].last_active_ms) }
-        None => self.tabs.active_tab_id = Some(tid)
-      }
-    }
-    None => {
+  let wanted = self.active_tab_by_space.get(space_id)
+  if space_id == INCOGNITO_SPACE_ID {
+    let list = self.tabs.incognito_tabs
+    let n = list.length()
+    if n == 0 {
       self.active_tab_by_space.remove(space_id)
       self.tabs.active_tab_id = None
-      if space_id == INCOGNITO_SPACE_ID { self.tabs.active_incognito_tab_id = None } else { self.tabs.active_normal_tab_id = None }
+      self.tabs.active_incognito_tab_id = None
+      return
     }
+    let mut chosen_idx = n - 1
+    if wanted is Some(wid) {
+      for i in 0..<n { if list[i].id == wid { chosen_idx = i; break } }
+    }
+    let tab = self.tabs.activate_slot(chosen_idx, true, None)
+    self.active_tab_by_space.set(space_id, tab.id)
+    return
+  }
+  let list = self.tabs.tabs
+  let n = list.length()
+  let first_reg = spaces_first_regular_id(self.spaces)
+  let mut found_wanted = -1
+  let mut last_in_space = -1
+  for i in 0..<n {
+    if self.tab_space_id_or(list[i], first_reg) == space_id {
+      last_in_space = i
+      if wanted is Some(wid) && list[i].id == wid { found_wanted = i }
+    }
+  }
+  let chosen_idx = if found_wanted >= 0 { found_wanted } else { last_in_space }
+  if chosen_idx >= 0 {
+    let tab = self.tabs.activate_slot(chosen_idx, false, None)
+    self.active_tab_by_space.set(space_id, tab.id)
+  } else {
+    self.active_tab_by_space.remove(space_id)
+    self.tabs.active_tab_id = None
+    self.tabs.active_normal_tab_id = None
   }
 }
 
@@ -437,18 +484,22 @@ pub fn MobileSpaceStore::open_tab_in_active_space(self : MobileSpaceStore, url :
 }
 
 pub fn MobileSpaceStore::select_tab(self : MobileSpaceStore, id : String, now_ms : Int64) -> Bool {
-  if !self.tabs.select_tab(id, now_ms) { return false }
-  match self.tabs.active_tab() {
-    Some(t) => {
-      let sid = self.tab_space_id(t)
-      self.enter_space(sid, t.incognito)
-      self.active_tab_by_space.set(sid, t.id)
-      self.surface = MobileSurface::Reading
-      self.reconcile_surface()
-      true
-    }
-    None => false
+  if tabs_find_idx(self.tabs.tabs, id) is Some(i) {
+    let updated = self.tabs.activate_slot(i, false, Some(now_ms))
+    let sid = self.tab_space_id(updated)
+    self.enter_space(sid, false)
+    self.active_tab_by_space.set(sid, id)
+    self.surface = MobileSurface::Reading
+    return true
   }
+  if tabs_find_idx(self.tabs.incognito_tabs, id) is Some(i) {
+    let _ = self.tabs.activate_slot(i, true, Some(now_ms))
+    self.enter_space(INCOGNITO_SPACE_ID, true)
+    self.active_tab_by_space.set(INCOGNITO_SPACE_ID, id)
+    self.surface = MobileSurface::Reading
+    return true
+  }
+  false
 }
 
 ///| Closes a tab without confirmation. Normal tabs enter the single-slot undo buffer;
@@ -458,13 +509,23 @@ pub fn MobileSpaceStore::close_tab(self : MobileSpaceStore, id : String, now_ms 
     let target = self.tabs.tabs[global_idx]
     let sid = self.tab_space_id(target)
     let was_space_active = self.active_tab_by_space.get(sid) == Some(id) || (self.active_space_id == sid && self.tabs.active_tab_id == Some(id))
+    let first_reg = spaces_first_regular_id(self.spaces)
     let mut space_idx = 0
-    for i in 0..<global_idx { if self.tab_space_id(self.tabs.tabs[i]) == sid { space_idx += 1 } }
+    for i in 0..<global_idx { if self.tab_space_id_or(self.tabs.tabs[i], first_reg) == sid { space_idx += 1 } }
     let removed = tabs_remove_at(self.tabs.tabs, global_idx)
     self.closed_tab_undo = Some(ClosedTabUndo::{ space_id: sid, index: space_idx, tab: MobileTab::{ ..removed, space_id: Some(sid) }, closed_at_ms: now_ms, ttl_ms: if ttl_ms > 0L { ttl_ms } else { 0L } })
     if was_space_active {
-      let remaining = self.tabs_in_space(sid)
-      let next_id = if remaining.length() == 0 { None } else if space_idx < remaining.length() { Some(remaining[space_idx].id) } else { Some(remaining[remaining.length() - 1].id) }
+      let mut seen_in_space = 0
+      let mut at_idx_id : Option[String] = None
+      let mut last_id : Option[String] = None
+      for t in self.tabs.tabs {
+        if self.tab_space_id_or(t, first_reg) == sid {
+          if seen_in_space == space_idx { at_idx_id = Some(t.id); break }
+          last_id = Some(t.id)
+          seen_in_space += 1
+        }
+      }
+      let next_id = match at_idx_id { Some(nid) => Some(nid); None => last_id }
       match next_id { Some(nid) => self.active_tab_by_space.set(sid, nid); None => self.active_tab_by_space.remove(sid) }
       if self.active_space_id == sid {
         match next_id {
@@ -566,19 +627,6 @@ fn spaces_num(obj : json::JsonValue, key : String) -> Option[Double] {
   match json::obj_get(obj, key) { Some(json::JsonValue::JFloat(f)) => Some(f); Some(json::JsonValue::JInt(n)) => Some(n.to_double()); _ => None }
 }
 
-fn spaces_palette_tokens_to_json(t : PaletteTokens) -> json::JsonValue {
-  let pts : Array[json::JsonValue] = []
-  for p in t.glow_points {
-    pts.push(json::JsonValue::JObj([json::field("x", json::JsonValue::JFloat(p.x)), json::field("y", json::JsonValue::JFloat(p.y)), json::field("rgba", json::JsonValue::JInt(p.rgba))]))
-  }
-  json::JsonValue::JObj([
-    json::field("canvas_bg", json::JsonValue::JInt(t.canvas_bg)),
-    json::field("glow_points", json::JsonValue::JArr(pts)),
-    json::field("accent", json::JsonValue::JInt(t.accent)),
-    json::field("card_border", json::JsonValue::JInt(t.card_border)),
-  ])
-}
-
 fn spaces_palette_tokens_from_json(v : json::JsonValue, fallback : PaletteTokens) -> PaletteTokens {
   guard v is json::JsonValue::JObj(_) else { return fallback }
   let pts : Array[GlowPoint] = []
@@ -592,22 +640,59 @@ fn spaces_palette_tokens_from_json(v : json::JsonValue, fallback : PaletteTokens
   pt(tabs_int(v, "canvas_bg").unwrap_or(fallback.canvas_bg), if pts.length() > 0 { pts } else { fallback.glow_points }, tabs_int(v, "accent").unwrap_or(fallback.accent), tabs_int(v, "card_border").unwrap_or(fallback.card_border))
 }
 
-fn spaces_space_to_json(s : MobileSpace) -> json::JsonValue {
-  let pins : Array[json::JsonValue] = []
-  for p in s.pinned_sites { pins.push(json::JsonValue::JObj([json::field("url", json::JsonValue::JStr(p.url)), json::field("title", json::JsonValue::JStr(p.title))])) }
-  let pal = json::JsonValue::JObj([json::field("light", spaces_palette_tokens_to_json(s.palette.light)), json::field("dark", spaces_palette_tokens_to_json(s.palette.dark))])
-  json::JsonValue::JObj([
-    json::field("id", json::JsonValue::JStr(s.id)), json::field("title", json::JsonValue::JStr(s.title)),
-    json::field("icon_key", json::JsonValue::JStr(s.icon_key)), json::field("kind", json::JsonValue::JStr(s.kind.key())),
-    json::field("palette", pal), json::field("pinned_sites", json::JsonValue::JArr(pins)),
-  ])
+fn spaces_write_palette_tokens_json(sb : StringBuilder, p : PaletteTokens) -> Unit {
+  sb.write_string("{\"canvas_bg\":")
+  sb.write_string(p.canvas_bg.to_string())
+  sb.write_string(",\"glow_points\":[")
+  for i in 0..<p.glow_points.length() {
+    if i > 0 { sb.write_string(",") }
+    let g = p.glow_points[i]
+    sb.write_string("{\"x\":")
+    json::write_json_double(sb, g.x)
+    sb.write_string(",\"y\":")
+    json::write_json_double(sb, g.y)
+    sb.write_string(",\"rgba\":")
+    sb.write_string(g.rgba.to_string())
+    sb.write_string("}")
+  }
+  sb.write_string("],\"accent\":")
+  sb.write_string(p.accent.to_string())
+  sb.write_string(",\"card_border\":")
+  sb.write_string(p.card_border.to_string())
+  sb.write_string("}")
 }
 
-fn spaces_decode_space(it : json::JsonValue, seen_ids : Array[String], fallback : SpacePalette) -> Option[MobileSpace] {
+fn spaces_write_space_json(sb : StringBuilder, s : MobileSpace) -> Unit {
+  sb.write_string("{\"id\":")
+  json::write_json_string(sb, s.id)
+  sb.write_string(",\"title\":")
+  json::write_json_string(sb, s.title)
+  sb.write_string(",\"icon_key\":")
+  json::write_json_string(sb, s.icon_key)
+  sb.write_string(",\"kind\":")
+  json::write_json_string(sb, s.kind.key())
+  sb.write_string(",\"palette\":{\"light\":")
+  spaces_write_palette_tokens_json(sb, s.palette.light)
+  sb.write_string(",\"dark\":")
+  spaces_write_palette_tokens_json(sb, s.palette.dark)
+  sb.write_string("},\"pinned_sites\":[")
+  for i in 0..<s.pinned_sites.length() {
+    if i > 0 { sb.write_string(",") }
+    let p = s.pinned_sites[i]
+    sb.write_string("{\"url\":")
+    json::write_json_string(sb, p.url)
+    sb.write_string(",\"title\":")
+    json::write_json_string(sb, p.title)
+    sb.write_string("}")
+  }
+  sb.write_string("]}")
+}
+
+fn spaces_decode_space(it : json::JsonValue, seen_ids : Map[String, Bool], fallback : SpacePalette) -> Option[MobileSpace] {
   if json::obj_get(it, "is_incognito") is Some(v) && json::as_bool(v).unwrap_or(false) { return None }
   if tabs_str(it, "kind") == Some("incognito") { return None }
-  let sid = match tabs_str(it, "id") { Some(s) if s.trim() != "" && s != INCOGNITO_SPACE_ID && !seen_ids.contains(s) => s; _ => return None }
-  seen_ids.push(sid)
+  let sid = match tabs_str(it, "id") { Some(s) if s.trim() != "" && s != INCOGNITO_SPACE_ID && seen_ids.get(s).is_none() => s; _ => return None }
+  seen_ids.set(sid, true)
   let palette = match json::obj_get(it, "palette") {
     Some(pobj) => SpacePalette::{
       light: match json::obj_get(pobj, "light") { Some(lv) => spaces_palette_tokens_from_json(lv, fallback.light); None => fallback.light },
@@ -616,12 +701,12 @@ fn spaces_decode_space(it : json::JsonValue, seen_ids : Array[String], fallback 
     None => fallback
   }
   let pins : Array[PinnedSite] = []
-  let seen_urls : Array[String] = []
+  let seen_urls : Map[String, Bool] = Map::new()
   if json::obj_get(it, "pinned_sites") is Some(json::JsonValue::JArr(parr)) {
     for pit in parr {
       if tabs_str(pit, "url") is Some(u) {
         let cu = u.trim()
-        if cu != "" && !seen_urls.contains(cu) { seen_urls.push(cu); pins.push(PinnedSite::{ url: cu, title: tabs_str(pit, "title").unwrap_or(cu) }) }
+        if cu != "" && seen_urls.get(cu).is_none() { seen_urls.set(cu, true); pins.push(PinnedSite::{ url: cu, title: tabs_str(pit, "title").unwrap_or(cu) }) }
       }
     }
   }
@@ -631,14 +716,23 @@ fn spaces_decode_space(it : json::JsonValue, seen_ids : Array[String], fallback 
 ///| Persists regular Spaces, their palettes/pins, active regular Space, and normal TabManager snapshot.
 ///| Incognito Space, incognito tabs, and incognito drafts are NEVER persisted.
 pub fn MobileSpaceStore::snapshot_json(self : MobileSpaceStore) -> String {
-  let sp_arr : Array[json::JsonValue] = []
-  for s in self.spaces { if !s.is_incognito() && s.id != INCOGNITO_SPACE_ID { sp_arr.push(spaces_space_to_json(s)) } }
+  let sb = StringBuilder::new()
   let active_reg = if self.active_regular_space_id != INCOGNITO_SPACE_ID && spaces_find_idx(self.spaces, self.active_regular_space_id).is_some() { self.active_regular_space_id } else { spaces_first_regular_id(self.spaces) }
-  let tabs_val = match json::parse(self.tabs.snapshot_json()) { Ok(v) => v; Err(_) => json::JsonValue::JObj([]) }
-  json::stringify(json::JsonValue::JObj([
-    json::field("version", json::JsonValue::JInt(1L)), json::field("spaces", json::JsonValue::JArr(sp_arr)),
-    json::field("active_space_id", json::JsonValue::JStr(active_reg)), json::field("tab_snapshot", tabs_val),
-  ]))
+  sb.write_string("{\"version\":1,\"spaces\":[")
+  let mut first = true
+  for s in self.spaces {
+    if !s.is_incognito() && s.id != INCOGNITO_SPACE_ID {
+      if !first { sb.write_string(",") }
+      first = false
+      spaces_write_space_json(sb, s)
+    }
+  }
+  sb.write_string("],\"active_space_id\":")
+  json::write_json_string(sb, active_reg)
+  sb.write_string(",\"tab_snapshot\":")
+  tabs_write_snapshot_json(self.tabs, sb)
+  sb.write_string("}")
+  sb.to_string()
 }
 
 pub fn MobileSpaceStore::from_snapshot_json(raw : String) -> Result[MobileSpaceStore, String] {
@@ -651,7 +745,7 @@ pub fn MobileSpaceStore::from_snapshot_json(raw : String) -> Result[MobileSpaceS
     return Err("spaces snapshot missing spaces or tabs")
   }
   let decoded_spaces : Array[MobileSpace] = []
-  let seen_ids : Array[String] = []
+  let seen_ids : Map[String, Bool] = Map::new()
   let fallback = space_palette_work()
   match json::obj_get(doc, "spaces") {
     Some(json::JsonValue::JArr(items)) => { for it in items { if spaces_decode_space(it, seen_ids, fallback) is Some(sp) { decoded_spaces.push(sp) } } }
@@ -665,9 +759,9 @@ pub fn MobileSpaceStore::from_snapshot_json(raw : String) -> Result[MobileSpaceS
       guard tv is json::JsonValue::JObj(_) && json::obj_get(tv, "tabs") is Some(json::JsonValue::JArr(_)) else {
         return Err("spaces snapshot tab_snapshot missing tabs array")
       }
-      TabManager::from_snapshot_json(json::stringify(tv))?
+      tabs_from_snapshot_value(tv)?
     }
-    None => if has_legacy_tabs { TabManager::from_snapshot_json(raw)? } else { TabManager::new() }
+    None => if has_legacy_tabs { tabs_from_snapshot_value(doc)? } else { TabManager::new() }
   }
   let clean_tabs : Array[MobileTab] = []
   for t in tabs.tabs { if !t.incognito && t.space_id != Some(INCOGNITO_SPACE_ID) { clean_tabs.push(t) } }
