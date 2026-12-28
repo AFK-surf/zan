@@ -1,5 +1,6 @@
 ///| The Family shell held to what a person does with it, and to its measures in every window it stands in.
 
+import "hostapi"
 import "mobile_audit"
 import "mobile_core"
 import "mobile_tokens"
@@ -1394,4 +1395,320 @@ test "family: disabling Sync while in flight and re-enabling clears stale Syncin
   debug_assert(s2.sync_ui_state() == mobile_core::SyncUiState::Synced(2000L), "restores previous Synced state")
   debug_assert(r2.shows("Up to date") && !r2.shows("Syncing"), "re-enabled Settings home shows Up to date, never stale Syncing")
   r2.t.dispose()
+}
+
+///| Whether the cat's picture `key` is drawn.
+fn FamilyRig::cat(self : FamilyRig) -> Bool {
+  for d in self.t.drawn() { if d.image is Some(x) && x.0 == family_cat_key && d.alpha > 0.0 { return true } }
+  false
+}
+
+test "family: the cat is there where there is nothing else to look at, looks down at what is typed, and is never over a page" {
+  let r = family_rig()
+  debug_assert(!r.cat(), "none over a page read")
+  r.press("More")
+  debug_assert(!r.cat(), "none with its tray")
+  r.press("Close")
+  r.press("3 tabs")
+  debug_assert(!r.cat(), "none among tabs")
+  r.press("New Tab")
+  debug_assert(r.cat(), "an empty search")
+  r.t.type_text("harbour")
+  r.rest()
+  debug_assert(r.cat(), "the same fallback stays over the suggestions")
+  r.press("Clear")
+  debug_assert(r.cat(), "emptied, it is back")
+  r.t.type_text("harbour")
+  r.rest()
+  r.press("Cancel")
+  r.press("3 tabs")
+  r.press("Personal")
+  debug_assert(r.cat() && r.shows("No tabs in Personal"), "a Space with no tabs")
+  r.go_incognito()
+  debug_assert(r.cat() && r.shows("No tabs in Incognito"), "Incognito's plate")
+  r.press("Settings")
+  r.rest()
+  debug_assert(!r.cat(), "no plate behind settings")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="settings")
+  r.t.dispose()
+}
+
+test "cat follows the field continuously, even if cleared halfway through reaching" {
+  let idle = cat_goal(202.0, 0, 0)
+  let typing = cat_goal(165.0, 2, 4)
+  let half = idle.towards(typing, 0.5)
+  debug_assert(half.down > 0.0 && half.down < 1.0 && half.edge > typing.edge && half.edge < idle.edge, "one moving edge")
+  let turn = half.towards(idle, 0.0)
+  debug_assert(turn.down == half.down && turn.edge == half.edge && turn.look == half.look, "no jump at reversal")
+  debug_assert(half.towards(idle, 1.0).down == 0.0 && cat_wrist(0.6) > cat_wrist(1.0), "lift over the rim then settle")
+  debug_assert(typing.look != cat_goal(165.0, 2, 5).look, "one more letter changes the gaze")
+}
+
+test "cat withdraws before a full sheet reaches the title and sleeps while a page is read" {
+  let typing = cat_goal(158.0, 2, 4)
+  let full = cat_goal(120.0, 5, 1)
+  debug_assert(full.up == 0.0 && cat_goal(90.0, 2, 4).up == 0.0 && cat_goal(100.0, 2, 4).up == 0.0 && cat_goal(108.0, 2, 4).up == 1.0, "row and 108pt clearance limits")
+  let part = typing.towards(full, 0.35)
+  debug_assert(part.up > 0.0 && part.up < 1.0 && typing.towards(full, 0.72).up == 0.0, "duck behind the rising card")
+  let r = family_rig()
+  debug_assert(!r.cat(), "page is clear")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="reading")
+  family_open(r.t, r.state, "https://news.example.org/sky", "Summer skies")
+  r.rest()
+  r.press("4 tabs")
+  debug_assert(!r.cat(), "occupied Space")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="tabs")
+  r.press("New Tab")
+  debug_assert(r.cat(), "idle")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="empty search")
+  r.t.type_text("example")
+  r.rest()
+  debug_assert(!r.cat(), "five rows")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="five rows")
+  r.press("Clear")
+  debug_assert(r.cat(), "idle again")
+  r.t.dispose()
+}
+
+test "family: 3D cat surfaces pass 375x667 1.3x contrast and 852x393 / 667x375 landscape empty Search and Spaces" {
+  for dark in [false, true] {
+    let tag = if dark { "cat-375-1.3-dark" } else { "cat-375-1.3-light" }
+    let r = family_rig(w=375.0, h=667.0, dark~, scale=1.3, pages=0, at=1)
+    debug_assert(r.cat() && r.shows("No tabs in Work"), tag + ": empty Spaces cat")
+    r.sound(tag + "-empty-spaces")
+    r.press("New Tab")
+    debug_assert(r.cat(), tag + ": empty Search cat")
+    r.sound(tag + "-empty-search")
+    r.t.dispose()
+  }
+  for cfg in [(852.0, 393.0, 1.0), (667.0, 375.0, 1.3)] {
+    let (w, h, sc) = cfg
+    let tag = "cat-\{w}x\{h}@\{sc}"
+    let land = family_rig(w~, h~, scale=sc, pages=0, at=1)
+    debug_assert(!land.cat() && land.shows("No tabs in Work"), tag + ": short landscape empty Spaces yields cat room")
+    let max_y = h - 34.0
+    match land.t.rect_of("No tabs in Work") {
+      Some((_, ty, _, th)) => debug_assert(ty >= 0.0 && ty + th <= max_y + 0.5, tag + ": title out of viewport: \{ty}..\{ty + th} > \{max_y}")
+      None => panic(tag + ": missing empty Spaces title")
+    }
+    match land.t.rect_of("Open a page and it stays here.") {
+      Some((_, my, _, mh)) => debug_assert(my >= 0.0 && my + mh <= max_y + 0.5, tag + ": message out of viewport: \{my}..\{my + mh} > \{max_y}")
+      None => panic(tag + ": missing empty Spaces message")
+    }
+    land.sound(tag + "-empty-spaces")
+    land.press("New Tab")
+    debug_assert(land.cat(), tag + ": landscape empty Search cat")
+    land.sound(tag + "-empty-search")
+    land.t.dispose()
+  }
+}
+
+fn family_gpu3d_rig(
+  pages~ : Int = 3,
+  at~ : Int = 0,
+  passes : signals::Ref[Int],
+  status : Int,
+) -> (FamilyRig, () -> Unit) {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let prev_supported : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let prev_destroy : signals::Ref[(Int) -> Unit] = signals::ref_new(fn(_) { () })
+  let t = ui::Tester::tree(fn(root) {
+    let ext = hostapi::host_ext()
+    prev_supported.v = ext.layer_supported
+    prev_destroy.v = ext.layer_destroy
+    ext.layer_supported = fn() { true }
+    ext.layer_destroy = fn(_id) { () }
+    hostapi::set_gpu3d_hooks(
+      fn() { hostapi::gpu3d_cap_supported },
+      fn(_, _, _) { true },
+      fn(_, _, _) { true },
+      fn(_) { () },
+      fn(_, _, _, _, _, _) { true },
+      fn(_) { () },
+      fn(_, _) { true },
+      fn(_) { () },
+      fn(_, _, _, _, _) { passes.v = passes.v + 1; true },
+      fn() { () },
+      pipelines_create=Some(fn(_ids : Array[Int], _blob : Bytes) -> Bool { true }),
+      pipeline_status=Some(fn(_id : Int) -> Int { status }),
+    )
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    app_root_with_state(root, state, dark=fn() { false })
+  }, w=393.0, h=852.0, platform=1)
+  let sites = [("https://www.example.com/journal", "Autumn light in the old town"), ("https://maps.example.org/harbour", "Harbour walks"), ("https://docs.example.net/guide", "Field guide")]
+  for i in 0..<pages { family_open(t, state, sites[i].0, sites[i].1) }
+  state.shell_tab.set(at)
+  t.frame()
+  let _ = mobile_audit::walk_on(t, 60)
+  let cleanup = fn() {
+    t.dispose()
+    hostapi::reset_gpu3d_hooks()
+    let ext = hostapi::host_ext()
+    ext.layer_supported = prev_supported.v
+    ext.layer_destroy = prev_destroy.v
+  }
+  (FamilyRig::{ t, state }, cleanup)
+}
+
+test "family: GPU3D cat achieves strict 0 idle frames and 0 GPU passes over 10s and 0 live GPU resources off-cat surfaces" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let (r, cleanup) = family_gpu3d_rig(pages=3, at=0, passes, hostapi::gpu3d_pipeline_ready)
+  debug_assert(ui::gpu3d_supported(), "fake GPU3D host must report gpu3d_supported() == true")
+  // 1. Reading page: 0 live GPU resources, 0 passes, 0 idle frames over 10s.
+  passes.v = 0
+  debug_assert(ui::gpu3d_live_count() == 0, "reading page must hold 0 live GPU3D resources, got \{ui::gpu3d_live_count()}")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-reading-10s")
+  debug_assert(passes.v == 0, "reading page 10s idle must run 0 GPU passes, got \{passes.v}")
+
+  // 2. Occupied Spaces: 0 live GPU resources, 0 passes, 0 idle frames over 10s.
+  r.press("3 tabs")
+  debug_assert(ui::gpu3d_live_count() == 0, "occupied Spaces must hold 0 live GPU3D resources, got \{ui::gpu3d_live_count()}")
+  debug_assert(passes.v == 0, "occupied Spaces must run 0 GPU passes, got \{passes.v}")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-occupied-spaces-10s")
+  debug_assert(passes.v == 0, "occupied Spaces 10s idle must run 0 GPU passes, got \{passes.v}")
+
+  // 3. Empty Search: draws via GPU3D, then strictly 0 frames & 0 passes over 10s idle.
+  r.press("New Tab")
+  debug_assert(passes.v > 0, "empty Search must render 3D cat via GPU3D")
+  let p_after_search = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-empty-search-10s")
+  debug_assert(passes.v == p_after_search, "empty Search 10s idle must run 0 GPU passes, got \{passes.v - p_after_search}")
+
+  // 4. Typing then Clear: animates, then strictly 0 frames & 0 passes over 10s idle.
+  r.t.type_text("harb")
+  r.rest()
+  debug_assert(passes.v > p_after_search, "typing must drive GPU3D cat transition")
+  r.press("Clear")
+  let p_after_clear = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-after-clear-10s")
+  debug_assert(passes.v == p_after_clear, "post-Clear 10s idle must run 0 GPU passes, got \{passes.v - p_after_clear}")
+
+  // 5. Empty Space: draws via GPU3D, then strictly 0 frames & 0 passes over 10s idle.
+  r.press("Cancel")
+  r.press("3 tabs")
+  r.press("Personal")
+  debug_assert(passes.v > p_after_clear, "empty Space must render 3D cat via GPU3D")
+  let p_after_empty_space = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-empty-space-10s")
+  debug_assert(passes.v == p_after_empty_space, "empty Space 10s idle must run 0 GPU passes, got \{passes.v - p_after_empty_space}")
+
+  // 6. App hidden while on empty Space: drops live GPU3D resources and runs 0 passes.
+  hostapi::window_hide()
+  r.rest()
+  debug_assert(ui::gpu3d_live_count() == 0, "hidden app must drop all live GPU3D resources, got \{ui::gpu3d_live_count()}")
+  let p_hidden = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-app-hidden-10s")
+  debug_assert(passes.v == p_hidden, "hidden app 10s idle must run 0 GPU passes, got \{passes.v - p_hidden}")
+  hostapi::window_show()
+  r.rest()
+
+  // 7. Settings: drops live GPU3D resources and runs 0 passes over 10s.
+  r.press("Settings")
+  debug_assert(ui::gpu3d_live_count() == 0, "Settings must hold 0 live GPU3D resources, got \{ui::gpu3d_live_count()}")
+  let p_settings = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-settings-10s")
+  debug_assert(passes.v == p_settings, "Settings 10s idle must run 0 GPU passes, got \{passes.v - p_settings}")
+
+  cleanup()
+  debug_assert(ui::gpu3d_live_count() == 0, "disposed rig must leak 0 live GPU3D resources")
+}
+
+test "family: GPU3D pipeline compilation failure falls back to static cat.webp without blank space" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let (r, cleanup) = family_gpu3d_rig(pages=0, at=1, passes, hostapi::gpu3d_pipeline_failed)
+  debug_assert(ui::gpu3d_supported(), "fake GPU3D host must report gpu3d_supported() == true")
+  debug_assert(r.cat() && r.shows("No tabs in Work"), "failed GPU3D pipeline in empty Space must fall back to cat.webp")
+  debug_assert(passes.v == 0, "failed GPU3D pipeline must run 0 GPU passes")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-fallback-empty-space-10s")
+  r.press("New Tab")
+  debug_assert(r.cat(), "failed GPU3D pipeline in empty Search must fall back to cat.webp")
+  debug_assert(passes.v == 0, "failed GPU3D pipeline in empty Search must run 0 GPU passes")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="gpu3d-fallback-empty-search-10s")
+  cleanup()
+}
+
+test "family: cold-start Loading to Reading allocates 0 GPU3D pipelines, 0 buffers, and 0 passes" {
+  let buf_creates : signals::Ref[Int] = signals::ref_new(0)
+  let pipe_creates : signals::Ref[Int] = signals::ref_new(0)
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let prev_supported : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let prev_destroy : signals::Ref[(Int) -> Unit] = signals::ref_new(fn(_) { () })
+
+  let make_cold_rig = fn() -> (FamilyRig, () -> Unit) {
+    let state = MobileAppState::new(clock=fn() { 1000L })
+    let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    let t = ui::Tester::tree(fn(root) {
+      let ext = hostapi::host_ext()
+      prev_supported.v = ext.layer_supported
+      prev_destroy.v = ext.layer_destroy
+      ext.layer_supported = fn() { true }
+      ext.layer_destroy = fn(_id) { () }
+      hostapi::set_gpu3d_hooks(
+        fn() { hostapi::gpu3d_cap_supported },
+        fn(_, _, _) { buf_creates.v = buf_creates.v + 1; true },
+        fn(_, _, _) { true },
+        fn(_) { () },
+        fn(_, _, _, _, _, _) { true },
+        fn(_) { () },
+        fn(_, _) { pipe_creates.v = pipe_creates.v + 1; true },
+        fn(_) { () },
+        fn(_, _, _, _, _) { passes.v = passes.v + 1; true },
+        fn() { () },
+        pipelines_create=Some(fn(ids : Array[Int], _blob : Bytes) -> Bool { pipe_creates.v = pipe_creates.v + ids.length(); true }),
+        pipeline_status=Some(fn(_id : Int) -> Int { hostapi::gpu3d_pipeline_ready }),
+      )
+      mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+      app_root_with_state(root, state, dark=fn() { false })
+      state.attach_persist_worker(pw)
+      debug_assert(state.request_persisted_load(), "cold-start must enter Loading")
+    }, w=393.0, h=852.0, platform=1)
+    t.frame()
+    let _ = mobile_audit::walk_on(t, 20)
+    let cleanup = fn() {
+      t.dispose()
+      hostapi::reset_gpu3d_hooks()
+      let ext = hostapi::host_ext()
+      ext.layer_supported = prev_supported.v
+      ext.layer_destroy = prev_destroy.v
+    }
+    (FamilyRig::{ t, state }, cleanup)
+  }
+
+  // Case 1: Cold-start Loading -> LoadedState with 1 tab (Open To: Last Page -> Reading).
+  let (r, cleanup) = make_cold_rig()
+  debug_assert(ui::gpu3d_supported(), "fake GPU3D host must be active")
+  debug_assert(pipe_creates.v == 0 && buf_creates.v == 0 && passes.v == 0, "Loading must perform 0 GPU3D work, got pipes=\{pipe_creates.v} bufs=\{buf_creates.v} passes=\{passes.v}")
+  r.comes("space-personal")
+  debug_assert(pipe_creates.v == 0 && buf_creates.v == 0 && passes.v == 0, "cold-start restore to Reading must perform 0 GPU3D work, got pipes=\{pipe_creates.v} bufs=\{buf_creates.v} passes=\{passes.v}")
+  debug_assert(ui::gpu3d_live_count() == 0, "Reading page must hold 0 live GPU3D resources")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="cold-start-reading-10s")
+
+  // Switching to empty Search builds and renders GPU3D cat; returning to Reading drops resources to 0.
+  r.press("1 tab")
+  r.press("New Tab")
+  debug_assert(pipe_creates.v > 0 && buf_creates.v > 0 && passes.v > 0, "empty Search after cold-start must build and render GPU3D cat")
+  let p_search = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="cold-start-then-search-10s")
+  debug_assert(passes.v == p_search, "settled Search 10s idle must run 0 GPU passes")
+  r.press("Cancel")
+  debug_assert(ui::gpu3d_live_count() == 0, "returning to Reading must drop live GPU3D resources to 0, got \{ui::gpu3d_live_count()}")
+  let p_back = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="cold-start-back-reading-10s")
+  debug_assert(passes.v == p_back, "back on Reading 10s idle must run 0 GPU passes")
+  cleanup()
+
+  // Case 2: Cold-start Loading -> LoadedState Ok(None) (0 tabs -> lands on empty Search).
+  buf_creates.v = 0
+  pipe_creates.v = 0
+  passes.v = 0
+  let (r2, cleanup2) = make_cold_rig()
+  debug_assert(pipe_creates.v == 0 && buf_creates.v == 0 && passes.v == 0, "Case 2 Loading must perform 0 GPU3D work")
+  r2.state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  r2.rest()
+  debug_assert(pipe_creates.v > 0 && buf_creates.v > 0 && passes.v > 0, "0-tab cold-start empty Search must build and render GPU3D cat")
+  let p2 = passes.v
+  mobile_audit::assert_idle_quiet(r2.t, ms=10000.0, label="cold-start-empty-search-10s")
+  debug_assert(passes.v == p2, "0-tab empty Search 10s idle must run 0 GPU passes")
+  cleanup2()
+  debug_assert(ui::gpu3d_live_count() == 0, "disposed cold-start rig must leak 0 GPU3D resources")
 }

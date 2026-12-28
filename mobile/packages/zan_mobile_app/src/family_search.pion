@@ -109,16 +109,22 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
   let was = signals::ref_new(false)
   let typing = fn() { let t = field.text(); if s.on_search() { was.v = t.trim() != "" && t != s.prefill.v }; was.v }
   let _ = col.box(fn(mid) {
-    let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
-    mid.switch_by(typing, fn(room, typing) {
-      // (more than there is room for over the keyboard scrolls: what is out of sight takes no finger and no focus)
-      let scroll = view::Scroll::new()
-      let _ = ui::scroll_box(room.fill(), scroll~, fn(col) {
-        let _ = col.min_height_share(view::Live::Is(Some(1.0)))
-        if typing { family_hits(col, s) } else { family_sites(col, s) }
+    let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).clips(view::Live::Is(true))
+    let stage = CatStage::new()
+    let layer = fn(on : () -> Bool, make : (view::View, view::Scroll) -> Unit) {
+      mid.show(on, at_once=true, fn(room) {
+        // (more than there is room for over the keyboard scrolls: what is out of sight takes no finger and no focus)
+        let scroll = view::Scroll::new()
+        let _ = ui::scroll_box(room.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))), scroll~, fn(col) { make(col.min_height_share(view::Live::Is(Some(1.0))), scroll) })
       })
-      // (the best match stands at the field, so at the foot, again with each letter)
-      if typing { room.reacts(fn() { field.text() }, fn(_t) { scroll.put(family_foot_of_scroll) }) }
+    }
+    layer(fn() { !typing() }, fn(col, _scroll) { family_sites(col, s, stage) })
+    layer(typing, fn(col, scroll) {
+      family_hits(col, s, stage)
+      col.reacts(fn() { field.text() }, fn(_t) { scroll.put(family_foot_of_scroll) })
+    })
+    family_cat(mid, stage, 136.0, fn() { s.app.shell_tab.get() == 0 && s.on_search() && (s.searching.get() || !(s.app.state_load_phase() is Loading(_))) }, s.dark, fn() {
+      if typing() { field.text().length() } else { 0 }
     })
   })
   col.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
@@ -188,38 +194,44 @@ fn family_search_head(col : view::View, s : FamilyState) -> Unit {
   })
 }
 
-///| Four to a row, each in a quarter of the page: a 56pt mark so stands in as far as the page's words.
+///| Four to a row, each in a quarter of the page: a 56pt mark so stands in as far as the page's words; the cat behind them.
 #render_thread
-fn family_sites(room : view::View, s : FamilyState) -> Unit {
-  let _ = room.padding(view::Live::Is((0.0, mobile_tokens::sp_24, 0.0, 0.0))).gap(view::Live::Is(mobile_tokens::sp_24))
-  room.each(fn() { let n = s.sites().length(); if n == 0 { [] } else if n <= 4 { [0] } else { [0, 1] } }, fn(r) { r }, fn(line, r) {
-    let _ = line.row(view::Live::Is(true))
-    let from = r.untracked() * 4
-    for i in 0..<4 {
-      let at = from + i
-      let _ = line.box(fn(cell) {
-        let _ = cell.grow(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
-        cell.switch_by(fn() { let all = s.sites(); if at < all.length() { Some(all[at]) } else { None } }, fn(slot, site) {
-          let p = match site { Some(x) => x; None => return }
-          let _ = mobile_ui::Pressable(slot, label=fn() { p.title }, on_press=fn() { s.submit(p.url) }, children=fn(tile) {
-            let _ = tile.gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
-            let _ = tile.box(fn(mark) { family_site_mark(mark.align_items(view::Along::Middle), p.url, 56.0) })
-            let _ = family_text(tile, fn() { p.title }, .Caption1, ink=.Secondary, centered=true)
+fn family_sites(room : view::View, s : FamilyState, stage : CatStage) -> Unit {
+  let sites = room.memo(fn() { s.sites() })
+  stage.track(room, fn() { 0 })
+  room.show(fn() { sites().length() > 0 }, at_once=true, fn(tray) {
+    let _ = tray.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, mobile_tokens::sp_12, 0.0, mobile_tokens::sp_12))).gap(view::Live::Is(mobile_tokens::sp_24))
+    tray.each(fn() { let n = sites().length(); if n == 0 { [] } else if n <= 4 { [0] } else { [0, 1] } }, fn(r) { r }, fn(line, r) {
+      let _ = line.row(view::Live::Is(true))
+      let from = r.untracked() * 4
+      for i in 0..<4 {
+        let at = from + i
+        let _ = line.box(fn(cell) {
+          let _ = cell.grow(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
+          cell.switch_by(fn() { let all = sites(); if at < all.length() { Some(all[at]) } else { None } }, fn(slot, site) {
+            let p = match site { Some(x) => x; None => return }
+            let _ = mobile_ui::Pressable(slot, label=fn() { p.title }, on_press=fn() { s.submit(p.url) }, children=fn(tile) {
+              let _ = tile.gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
+              let _ = tile.box(fn(mark) { family_site_mark(mark.align_items(view::Along::Middle), p.url, 56.0) })
+              let _ = family_text(tile, fn() { p.title }, .Caption1, ink=.Secondary, centered=true)
+            })
           })
         })
-      })
-    }
+      }
+    })
   })
 }
 
 #render_thread
-fn family_hits(room : view::View, s : FamilyState) -> Unit {
+fn family_hits(room : view::View, s : FamilyState, stage : CatStage) -> Unit {
   let field = s.app.active_search_field()
   let was : signals::Ref[Array[FamilyHit]] = signals::ref_new([])
   let _ = room.justify(view::Lies::End).padding(view::Live::Is((0.0, 0.0, 0.0, mobile_tokens::sp_12)))
+  let hits = room.memo(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v })
+  stage.track(room, fn() { hits().length() })
   let _ = mobile_ui::Surface(room, kind=.Well, radius=.R(mobile_tokens::r_m), clips=true, children=fn(well) {
     let _ = well.margin(view::Live::By(fn() { let x = family_bar_side(room); (x, 0.0, x, 0.0) }))
-    well.each(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v }, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
+    well.each(hits, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
       let first = hit.untracked()
       let words = first.tab_id == "search"
       let icon = if words { invar_icons::search() } else if first.tab_id != "" { invar_icons::layers() } else { invar_icons::globe() }

@@ -108,9 +108,13 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
               let hidden = s.app.space_store.v.active_space().is_incognito()
               let _ = row_v.padding(view::Live::By(fn() { (mobile_tokens::safe_left(row_v), 0.0, mobile_tokens::safe_right(row_v), 0.0) }))
               .min_height(view::Live::By(fn() { Some((page.window_h() - top(page) - foot(page) - 168.0).max(0.0)) }))
-              let _ = mobile_ui::EmptyState(
-                row_v, icon=family_space_icon(s.app.space_store.v.active_space().icon_key), title=fn() { "No tabs in " + s.space().title },
-                message=fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } },
+              let show_cat = row_v.memo(fn() { page.window_h() - top(page) - mobile_tokens::safe_bottom(page) - 168.0 >= 256.0 })
+              family_cat_plate(
+                row_v,
+                s,
+                show_cat,
+                fn() { "No tabs in " + s.space().title },
+                fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } },
               )
             }
             TabRow(_, cols, r_idx, row_ids) => {
@@ -232,5 +236,30 @@ fn family_tab_card(cell : view::View, s : FamilyState, id : String, place : Int,
     let up = Some((family_tab_head_h - mobile_tokens::round_btn) / 2.0)
     let _ = corner.over(view::Live::Is(true), edges=(None, up, Some(0.0), None))
     let _ = mobile_ui::IconButton(corner, icon=invar_icons::close(), label=fn() { "Close tab \{place}" }, kind=.Plain, glyph=mobile_tokens::g_16, on_press=fn() { if tab() is Some(t) { s.close_tab(t) } })
+  })
+}
+
+///| Nothing here: the cat over a plate that says what it is and what would change it.
+///| When a short/landscape window cannot fit both the 124pt cat room and the plate above the safe bottom,
+///| the cat room yields so the title and message remain fully visible on the first screen.
+#render_thread
+fn family_cat_plate(parent : view::View, s : FamilyState, show_cat : () -> Bool, title : () -> String, message : () -> String) -> Unit {
+  let _ = parent.box(fn(col) {
+    let _ = col.grow(view::Live::Is(1.0)).justify(view::Lies::Middle).padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, 0.0)))
+    col.show(show_cat, at_once=true, fn(room) {
+      let _ = room.shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(124.0)))
+      let stage = CatStage::new()
+      stage.space.set((124.0, 0))
+      family_cat(room, stage, 156.0, fn() { show_cat() && s.app.shell_tab.get() == 1 && s.tabs_here().length() == 0 && !(s.app.state_load_phase() is Loading(_)) }, s.dark, fn() { 0 })
+    })
+    let _ = mobile_ui::Surface(col, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(plate) {
+      let _ = plate.shrink(view::Live::Is(0.0)).gap(view::Live::Is(mobile_tokens::sp_6))
+      .padding(view::Live::By(fn() {
+        let vy = if show_cat() { mobile_tokens::sp_24 } else { mobile_tokens::sp_12 }
+        (mobile_tokens::sp_24, vy, mobile_tokens::sp_24, vy)
+      }))
+      let _ = mobile_ui::Label(plate, text=title, style=.Title3, weight=mobile_tokens::w_semibold, centered=true, wrap=true)
+      let _ = mobile_ui::Label(plate, text=message, style=.Subheadline, ink=.Secondary, centered=true, wrap=true)
+    })
   })
 }

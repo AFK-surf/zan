@@ -2,6 +2,8 @@
 ///| structural parsing of `struct U` exact 208-byte layout, per-entry-point parameter
 ///| and slot-binding verification, and source hygiene).
 
+import "fs"
+
 let cat_metal_src : String = include_str("family_cat.metal")
 
 fn is_ascii_ws(c : Int) -> Bool {
@@ -319,4 +321,36 @@ test "mobile_cat_metal: shader source has no URLs, email addresses, or stray mar
   debug_assert(!cat_metal_src.contains("@"), "unexpected @ in shader")
   debug_assert(!cat_metal_src.contains("TODO"), "unexpected TODO in shader")
   debug_assert(!cat_metal_src.contains("FIXME"), "unexpected FIXME in shader")
+}
+
+test "mobile_cat_metal: line-by-line parity with desktop onboarding_cat.metal differs only on line 715" (w : World) {
+  let mobile_dir = find_mobile_dir(w)
+  let desktop_path = mobile_dir + "/../ui/packages/zan_shell/src/onboarding_cat.metal"
+  let desktop_src = read_repo_file(w, desktop_path)
+  let d_lines = desktop_src.split("\n")
+  let m_lines = cat_metal_src.split("\n")
+  debug_assert(
+    d_lines.length() == m_lines.length(),
+    "shader line count drift: desktop=\{d_lines.length()} mobile=\{m_lines.length()}",
+  )
+  let diffs : Array[Int] = []
+  for i in 0..<d_lines.length() {
+    if d_lines[i] != m_lines[i] {
+      diffs.push(i + 1)
+    }
+  }
+  debug_assert(
+    diffs.length() == 1 && diffs[0] == 715,
+    "expected only line 715 to differ from desktop onboarding_cat.metal, got \{diffs.length()} diff(s)",
+  )
+  let expected_desktop_715 = "  float a = min(.94, cast) * smoothstep(-.067, -.027, entrance.x);"
+  let expected_mobile_715 = "  float a = min(.94, cast) * u.frame.w;"
+  debug_assert(
+    d_lines[714] == expected_desktop_715,
+    "unexpected desktop line 715: " + d_lines[714],
+  )
+  debug_assert(
+    m_lines[714] == expected_mobile_715,
+    "unexpected mobile line 715: " + m_lines[714],
+  )
 }

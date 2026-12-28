@@ -1,0 +1,163 @@
+///| One perch survives changes to the search results. Only its position
+///| and the pose change. No animation frame changes the measured heights.
+import "dmath"
+import "signals"
+import "ui"
+import "view"
+
+let family_cat_key : String = "zan-cat"
+let family_cat_webp : ImmBytes = include_bytes("../assets/cat.webp")
+
+struct CatStage {
+  space : signals::Signal[(Double, Int)]
+  edge : signals::Signal[Double]
+}
+
+fn CatStage::new() -> CatStage {
+  CatStage::{ space: signals::signal((-1.0, 0)), edge: signals::signal(-1.0) }
+}
+
+#render_thread
+fn CatStage::track(self : CatStage, col : view::View, rows : () -> Int) -> Unit {
+  let room = col.box(fn(v) { let _ = v.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))) })
+  room.reacts(fn() { (room.laid_size_told(), rows()) }, fn(size) {
+    if size.0 is Some((_, h)) { self.space.set((h, size.1)) }
+  })
+  let _ = col.offset(view::Live::By(fn() {
+    let y = self.edge.get()
+    let h = self.space.get().0
+    (0.0, if y < 0.0 || h < 0.0 { 0.0 } else { y - h })
+  }))
+}
+
+#derive(Eq)
+struct CatPose { edge : Double; up : Double; down : Double; look : Double }
+
+fn cat_goal(h : Double, rows : Int, letters : Int) -> CatPose {
+  // Keep 108pt clearance so clipped ears are never sliced at the top of the stage.
+  let show = rows < 5 && h >= 108.0
+  let tracking = -0.19 + 0.017 * letters.to_double().min(19.0) + 0.022 * rows.to_double()
+  CatPose::{ edge: h, up: if show { 1.0 } else { 0.0 }, down: if letters > 0 { 1.0 } else { 0.0 }, look: if letters > 0 { tracking } else { 0.14 } }
+}
+
+fn CatPose::towards(self : CatPose, to : CatPose, t : Double) -> CatPose {
+  let blend = fn(a : Double, b : Double, u : Double) { a + (b - a) * u }
+  // Retreat behind the rising card before it reaches the title.
+  let up = if to.up == 0.0 { ob_ease(0.0, 0.69, t) } else { ob_ease(0.12, 1.0, t) }
+  let edge = if to.up == 0.0 { ob_ease(0.21, 1.0, t) } else { ob_ease(0.0, 0.87, t) }
+  CatPose::{
+    edge: blend(self.edge, to.edge, edge), up: blend(self.up, to.up, up),
+    down: blend(self.down, to.down, ob_ease(0.0, 1.0, t)),
+    look: blend(self.look, to.look, ob_ease(0.0, 0.75, t)),
+  }
+}
+
+struct CatMotion {
+  host : view::View
+  stage : CatStage
+  model : OnboardingCat
+  visible : signals::Signal[Bool]
+  mut pose : CatPose
+  mut from : CatPose
+  mut goal : CatPose
+  mut start : Double
+  mut duration : Double
+  mut dark : Bool
+  mut cancel : () -> Unit
+}
+
+fn CatMotion::stop(self : CatMotion) -> Unit {
+  (self.cancel)()
+  self.cancel = fn() { }
+}
+
+#render_thread
+fn CatMotion::frame(self : CatMotion) -> Unit {
+  let now = self.host.cause_at().max(ui::clock_now())
+  let moving = self.from != self.goal && now < self.start + self.duration
+  self.pose = if moving { self.from.towards(self.goal, (now - self.start) / self.duration) } else { self.goal }
+  let p = self.pose
+  if self.stage.edge.untracked() != p.edge { self.stage.edge.set(p.edge) }
+  if self.visible.untracked() != (p.up > 0.0) { self.visible.set(p.up > 0.0) }
+  if p.up > 0.0 {
+    self.model.draw(p, 0.0, 0.0, 0.0, self.dark)
+  }
+  // Strict mobile idle 0-frame invariant: stop all frame scheduling once settled.
+  if self.duration == 0.0 || !moving {
+    self.cancel = fn() { }
+    return
+  }
+  self.cancel = self.host.at_moment_active(now + 8.0, fn() { self.frame() }, later=!moving)
+}
+
+#render_thread
+fn family_cat_fallback(at : view::View, width : Double, goal : () -> CatPose) -> Unit {
+  if !ui::has_image(family_cat_key) { ui::add_image(family_cat_key, family_cat_webp.to_bytes()) }
+  let _ = at.width(view::Live::Is(Some(width))).height(view::Live::Is(Some(width * 0.68))).clips(view::Live::Is(true))
+  .offset(view::Live::By(fn() { (0.0, goal().edge - width * 0.68) }))
+  .alpha(view::Live::By(fn() { goal().up }))
+  let _ = at.box(fn(pic) { let _ = pic.fixed(width, width * 447.0 / 420.0).shrink(view::Live::Is(0.0)).image(view::Live::Is(Some((family_cat_key, "", 0)))) })
+}
+
+#render_thread
+fn family_cat(room : view::View, stage : CatStage, width : Double, active : () -> Bool, dark : () -> Bool, letters : () -> Int) -> Unit {
+  let _ = room.box(fn(line) {
+    let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).align_items(view::Along::Middle).points(view::Live::Is(false)).hides(view::Live::Is(true))
+    let live = room.memo(fn() { active() && ui::app_visible() && stage.space.get().0 >= 0.0 })
+    let goal = room.memo(fn() { let (h, rows) = stage.space.get(); cat_goal(h, rows, letters()) })
+    let _ = line.alpha(view::Live::By(fn() { if live() { 1.0 } else { 0.0 } }))
+    // Lazy 3-state mount: 0 = dormant (zero ShaderTarget/GPU/webp allocation), 1 = webp fallback, 2 = live GPU3D.
+    line.switch_by(fn() { if !live() { 0 } else { let _ = ui::gpu_surface_epoch(); if ui::gpu3d_supported() { 2 } else { 1 } } }, fn(at, mode) {
+      if mode == 0 {
+        stage.edge.set(-1.0)
+        return
+      }
+      let _ = at.width(view::Live::Is(Some(width))).height(view::Live::Is(Some(width * ONBOARDING_CAT_ASPECT)))
+      if mode == 1 {
+        family_cat_fallback(at, width, goal)
+        return
+      }
+      let model = cat_model(at, width, live)
+      let empty = cat_goal(-1.0, 0, 0)
+      let motion = CatMotion::{
+        host: at, stage, model, visible: signals::signal(false), pose: empty, from: empty, goal: empty, start: 0.0, duration: 0.0,
+        dark: false, cancel: fn() { },
+      }
+      let ledge = width * (ob_cat_top - ob_cat_ledge) / (2.0 * ob_cat_half_width)
+      let _ = at.box(fn(gl) {
+        let _ = gl.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .width(view::Live::Is(Some(width))).height(view::Live::Is(Some(width * ONBOARDING_CAT_ASPECT)))
+        .alpha(view::Live::By(fn() { if motion.visible.get() { 1.0 } else { 0.0 } }))
+        .offset(view::Live::By(fn() { (0.0, stage.edge.get() - ledge) }))
+        let _ = ui::shader_view(gl, model.target)
+      })
+      // Fallback to static webp when GPU3D pipeline compilation fails (e.g. unsupported driver).
+      at.show(fn() { live() && model.ready() == OB_GPU_NEVER }, at_once=true, fn(fb) {
+        let _ = fb.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        family_cat_fallback(fb, width, goal)
+      })
+      at.owns(fn() { motion.stop() })
+      at.reacts(fn() { (live(), model.ready(), model.made.get(), goal(), dark(), ui::reduced_motion()) }, fn(state) {
+        motion.stop()
+        if !state.0 || state.1 != OB_GPU_READY {
+          motion.visible.set(false)
+          motion.pose = empty
+          stage.edge.set(-1.0)
+          return
+        }
+        let target = state.3
+        let now = at.cause_at().max(ui::clock_now())
+        if motion.pose.edge < 0.0 || state.5 {
+          motion.pose = target
+        }
+        if motion.pose.up == 0.0 && target.up == 0.0 { motion.pose = target }
+        motion.from = motion.pose
+        motion.goal = target
+        motion.start = now
+        motion.duration = if state.5 { 0.0 } else if target.down == motion.from.down && target.up == motion.from.up { 185.0 } else { 420.0 }
+        motion.dark = state.4
+        motion.frame()
+      })
+    })
+  })
+}
