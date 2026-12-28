@@ -587,9 +587,9 @@ try {
   }
   for (const baseM of deltaBaseVersions) {
     const baseVer = baseM.version;
-    for (const [platKey, isMac, curDir, archiveSize, installerSize, targetList] of [
-      ["darwin-arm64", true, curMacDir, macTarInfo.size, 0, macDeltas],
-      ["win32-x64", false, curWinDir, winZipInfo.size, winExeInfo.size, winDeltas],
+    for (const [platKey, isMac, curDir, curTree, archiveSize, installerSize, targetList] of [
+      ["darwin-arm64", true, curMacDir, curMacTree, macTarInfo.size, 0, macDeltas],
+      ["win32-x64", false, curWinDir, curWinTree, winZipInfo.size, winExeInfo.size, winDeltas],
     ]) {
       if (!shouldGenerateDeltaForBase(baseM, platKey)) {
         console.log(`Skipping .zdelta (${platKey}) from ${baseVer}: base winInstallLayout=${baseM.winInstallLayout || "legacy"} != ${WIN_INSTALL_LAYOUT}`);
@@ -603,25 +603,28 @@ try {
         continue;
       }
       const drillSize = drillFullSize(platKey, { archiveSize, installerSize });
-      jobs.push({ platKey, isMac, curDir, archiveSize, drillSize, targetList, basePlat, baseVer });
+      jobs.push({ platKey, isMac, curDir, curTree, archiveSize, drillSize, targetList, basePlat, baseVer });
     }
   }
 
   const patches = await mapLimited(jobs, 2, async (job) => {
-    const { platKey, isMac, curDir, archiveSize, drillSize, targetList, basePlat, baseVer } = job;
+    const { platKey, isMac, curDir, curTree, archiveSize, drillSize, targetList, basePlat, baseVer } = job;
     console.log(`Building Layer B .zdelta (${platKey}): ${baseVer} -> ${version} ...`);
+    const deltaFileName = `${platKey}-from-${baseVer}.zdelta`;
+    const deltaOut = path.join(workDir, deltaFileName);
+    let baseExtract;
+    let baseTree;
+    let stats;
     try {
       const baseArchPath = path.join(workDir, `base-${platKey}-${baseVer}${isMac ? ".tar.gz" : ".zip"}`);
       await downloadFile(`${PUBLIC_BASE_URL}/${basePlat.archive.url}`, baseArchPath, basePlat.archive.sha256);
-      const baseExtract = await extractArchive(toolBin, baseArchPath, path.join(workDir, `base-dir-${platKey}-${baseVer}`));
-      const baseTree = await runAsync(toolBin, ["tree-hash", "--platform", platKey, "--dir", baseExtract], { capture: true });
+      baseExtract = await extractArchive(toolBin, baseArchPath, path.join(workDir, `base-dir-${platKey}-${baseVer}`));
+      baseTree = await runAsync(toolBin, ["tree-hash", "--platform", platKey, "--dir", baseExtract], { capture: true });
       if (basePlat.treeSha256 && baseTree !== basePlat.treeSha256) {
         console.warn(`::warning::Skipping delta for ${platKey} ${baseVer}: extracted treeSha256 mismatch`);
         return { outcome: "failed", platKey, baseVer };
       }
-      const deltaFileName = `${platKey}-from-${baseVer}.zdelta`;
-      const deltaOut = path.join(workDir, deltaFileName);
-      const stats = JSON.parse(
+      stats = JSON.parse(
         await runAsync(toolBin, [
           "delta",
           "--old-dir",
@@ -641,29 +644,65 @@ try {
       if (!Number.isSafeInteger(stats?.DeltaSize) || stats.DeltaSize <= 0) {
         throw new Error(`the delta tool reported DeltaSize ${JSON.stringify(stats?.DeltaSize)}`);
       }
-      if (updaterTakesDelta(stats.DeltaSize, archiveSize)) {
-        const relKey = `releases/${version}/deltas/${deltaFileName}`;
-        const delta = {
-          fromVersion: baseVer,
-          fromTreeSha256: baseTree,
-          url: relKey,
-          sha256: stats.DeltaSHA256,
-          size: stats.DeltaSize,
-          format: "zdelta-v1",
-        };
-        const pct = ((1 - stats.DeltaSize / archiveSize) * 100).toFixed(1);
-        console.log(`  -> ${deltaFileName}: ${stats.DeltaSize} B (${pct}% smaller than the ${archiveSize} B archive)`);
-        const drillTakes = updaterTakesDelta(stats.DeltaSize, drillSize);
-        if (!drillTakes) console.log(`     (not under 4/5 of the ${drillSize} B Setup.exe: machine installs take the full Setup)`);
-        const outcome = drillTakes ? "published" : "published-not-for-drill";
-        return { outcome, platKey, baseVer, targetList, delta, upload: { relKey, localPath: deltaOut } };
-      }
-      console.log(`  -> skipping ${deltaFileName} (${stats.DeltaSize} B is not under 4/5 of the ${archiveSize} B archive)`);
-      return { outcome: "too-large", platKey, baseVer };
     } catch (err) {
       console.warn(`::warning::Delta generation failed for ${platKey} from ${baseVer}: ${err.message}`);
       return { outcome: "failed", platKey, baseVer };
     }
+
+    // Self-replay verification before any R2 upload: apply the generated .zdelta onto the extracted
+    // base tree and assert the reconstructed tree-hash equals the target release treeSha256.
+    // Fail closed so a corrupt or incompatible patch can never be published.
+    const replayDir = fs.mkdtempSync(path.join(workDir, `replay-${platKey}-${baseVer}-`));
+    try {
+      await runAsync(toolBin, [
+        "apply-delta",
+        "--old-dir",
+        baseExtract,
+        "--delta",
+        deltaOut,
+        "--out-dir",
+        replayDir,
+      ], { capture: true });
+      const replayedTree = await runAsync(toolBin, [
+        "tree-hash",
+        "--platform",
+        platKey,
+        "--dir",
+        replayDir,
+      ], { capture: true });
+      if (replayedTree !== curTree) {
+        throw new Error(
+          `tree-hash mismatch for ${platKey} (${baseVer} -> ${version}): got ${replayedTree}, expected ${curTree}`,
+        );
+      }
+    } catch (err) {
+      throw new Error(
+        `Delta replay verification failed for ${platKey} (${baseVer} -> ${version}): ${err.message}`,
+        { cause: err },
+      );
+    } finally {
+      fs.rmSync(replayDir, { recursive: true, force: true });
+    }
+
+    if (updaterTakesDelta(stats.DeltaSize, archiveSize)) {
+      const relKey = `releases/${version}/deltas/${deltaFileName}`;
+      const delta = {
+        fromVersion: baseVer,
+        fromTreeSha256: baseTree,
+        url: relKey,
+        sha256: stats.DeltaSHA256,
+        size: stats.DeltaSize,
+        format: "zdelta-v1",
+      };
+      const pct = ((1 - stats.DeltaSize / archiveSize) * 100).toFixed(1);
+      console.log(`  -> ${deltaFileName}: ${stats.DeltaSize} B (${pct}% smaller than the ${archiveSize} B archive)`);
+      const drillTakes = updaterTakesDelta(stats.DeltaSize, drillSize);
+      if (!drillTakes) console.log(`     (not under 4/5 of the ${drillSize} B Setup.exe: machine installs take the full Setup)`);
+      const outcome = drillTakes ? "published" : "published-not-for-drill";
+      return { outcome, platKey, baseVer, targetList, delta, upload: { relKey, localPath: deltaOut } };
+    }
+    console.log(`  -> skipping ${deltaFileName} (${stats.DeltaSize} B is not under 4/5 of the ${archiveSize} B archive)`);
+    return { outcome: "too-large", platKey, baseVer };
   });
   for (const patch of patches) {
     deltaOutcomes[patch.platKey][patch.baseVer] = patch.outcome;

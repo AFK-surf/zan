@@ -31,6 +31,7 @@ import {
 } from "./engine-freeze.mjs";
 import { requirePionc } from "./pionc-resolve.mjs";
 import { parseRolloutPercent } from "./r2-state.mjs";
+import { parseAllowance } from "./size-gate.mjs";
 import { verifyExtendedSmokeGate } from "./verify-extended-smoke-gate.mjs";
 
 export { formatEngineFreeze, isVersionCutFreeze, parseEngineFreeze, updateEngineFreezeAllowlist };
@@ -78,10 +79,10 @@ const ALLOWED_FLAGS = {
   ]),
   prepare: new Set([
     "--repo", "--version", "--manifest-dir", "--update-manifest", "--defer-host", "--allow-profile-downgrade",
-    "--dispatch-dry-run", "--allow-channel-mismatch", "--no-rerun-blocked", "--dry-run", "--json",
+    "--dispatch-dry-run", "--allow-channel-mismatch", "--allow-size-growth", "--no-rerun-blocked", "--dry-run", "--json",
   ]),
   publish: new Set([
-    "--repo", "--run-id", "--allow-channel-mismatch", "--rollout-percent",
+    "--repo", "--run-id", "--allow-channel-mismatch", "--allow-size-growth", "--rollout-percent",
     "--prep-pr", "--waive-issue", "--waive-comment",
     "--extended-smoke-run-id",
     "--confirm-publish", "--revoke-gcloud", "--json",
@@ -373,8 +374,15 @@ function validateChannelMismatchReason(raw) {
   return clean;
 }
 
-function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", expectedSha = "", allowChannelMismatch = "", rolloutPercent = 100 }) {
+function validateAllowSizeGrowth(raw) {
+  const clean = String(raw || "").trim();
+  if (clean) parseAllowance(clean);
+  return clean;
+}
+
+function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", expectedSha = "", allowChannelMismatch = "", allowSizeGrowth = "", rolloutPercent = 100 }) {
   const reason = validateChannelMismatchReason(allowChannelMismatch);
+  const sizeGrowth = validateAllowSizeGrowth(allowSizeGrowth);
   const args = ["workflow", "run", RELEASE_WORKFLOW, "--ref", "main", "-f", `publish_release=${publishRelease ? "true" : "false"}`];
   if (publishRelease) args.push("-f", `reuse_run_id=${reuseRunId}`);
   else {
@@ -382,6 +390,7 @@ function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", expectedSha
     if (expectedSha) args.push("-f", `expected_sha=${expectedSha}`);
   }
   if (reason) args.push("-f", `allow_channel_mismatch=${reason}`);
+  if (sizeGrowth) args.push("-f", `allow_size_growth=${sizeGrowth}`);
   if (publishRelease && rolloutPercent !== 100) args.push("-f", `rollout_percent=${rolloutPercent}`);
   return args;
 }
@@ -2285,6 +2294,7 @@ export async function runPrepare(opts, deps = {}) {
     throw new Error("--allow-profile-downgrade requires --update-manifest");
   }
   const allowChannelMismatch = validateChannelMismatchReason(opts.allowChannelMismatch);
+  const allowSizeGrowth = validateAllowSizeGrowth(opts.allowSizeGrowth);
   const repo = path.resolve(opts.repo || defaultRepoDir());
   const manifestPath = path.join(repo, "engine-manifest.json");
   const manifestDir = path.resolve(expandHome(opts.manifestDir || path.join(repo, "dist", "engine-host"), homeDir));
@@ -2593,7 +2603,7 @@ export async function runPrepare(opts, deps = {}) {
         }
       }
       try {
-        run("gh", buildReleaseDispatchArgs({ publishRelease: false, expectedSha: candidateSha, allowChannelMismatch }), { cwd: repo, env });
+        run("gh", buildReleaseDispatchArgs({ publishRelease: false, expectedSha: candidateSha, allowChannelMismatch, allowSizeGrowth }), { cwd: repo, env });
       } catch (dispatchErr) {
         const stateParts = [
           `ZAN_RELEASE_PUBLISH_LOCK=${publishLock || "(unset)"}`,
@@ -2623,6 +2633,7 @@ export async function runPrepare(opts, deps = {}) {
     freezeCleared, freezePreserved, publishLock, publishLockSet,
     ...(publishLockPlanned ? { publishLockPlanned } : {}),
     lockReleaseError, dryRunDispatched, allowChannelMismatch: allowChannelMismatch || null,
+    allowSizeGrowth: allowSizeGrowth || null,
     ...(rerunBlocked ? { rerunBlocked } : {}),
   };
 }
@@ -2637,6 +2648,7 @@ export async function runPublish(opts, deps = {}) {
   const runId = String(opts.runId || "").trim();
   if (!/^\d+$/.test(runId)) throw new Error(`Invalid --run-id ${JSON.stringify(opts.runId)} (expected numeric run ID)`);
   const allowChannelMismatch = validateChannelMismatchReason(opts.allowChannelMismatch);
+  const allowSizeGrowth = validateAllowSizeGrowth(opts.allowSizeGrowth);
   const rolloutPercent = parseRolloutPercent(opts.rolloutPercent);
   const explicitPrepPr = opts.prepPr !== undefined && opts.prepPr !== null && String(opts.prepPr).trim() !== ""
     ? String(opts.prepPr).trim()
@@ -2786,7 +2798,7 @@ export async function runPublish(opts, deps = {}) {
     gcloudTarget = checkHumanGcloudAuth(run, env, { checkToken: false });
   }
 
-  run("gh", buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: runId, allowChannelMismatch, rolloutPercent }), { cwd: repo, env });
+  run("gh", buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: runId, allowChannelMismatch, allowSizeGrowth, rolloutPercent }), { cwd: repo, env });
 
   let gcloudRevoked = false;
   let revokedAccount = null;
@@ -2805,7 +2817,7 @@ export async function runPublish(opts, deps = {}) {
     command: "publish", runId, attempt, repoSlug, targetVersion, headSha: runData.head_sha || null,
     verified: true, verificationScope: "metadata_only",
     confirmed: true, dispatched: true, published: false,
-    allowChannelMismatch: allowChannelMismatch || null, rolloutPercent,
+    allowChannelMismatch: allowChannelMismatch || null, allowSizeGrowth: allowSizeGrowth || null, rolloutPercent,
     gcloudRevoked, revokedAccount, revokeError, artifacts,
     releaseGate, extendedSmokeGate, ownerDisclosureSummary: releaseGate.ownerDisclosureSummary,
   };
@@ -2823,7 +2835,7 @@ export function parseCliArgs(argv) {
     uploadSymbols: undefined,
     deadlineMinutes: null, noSpot: false, machineTypes: "", winConfig: "", skipFreeze: false, keepWinDisk: false, reuseWinDisk: "",
     externalGithubCoordination: false, dryRun: false,
-    manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, noRerunBlocked: false, runId: "", allowChannelMismatch: "",
+    manifestDir: "", updateManifest: false, deferHost: "", allowProfileDowngrade: "", dispatchDryRun: false, noRerunBlocked: false, runId: "", allowChannelMismatch: "", allowSizeGrowth: "",
     prepPr: "", waiveIssues: [], waiveComments: [],
     extendedSmokeRunId: "",
     confirmPublish: false, revokeGcloud: false, json: false,
@@ -2834,7 +2846,7 @@ export function parseCliArgs(argv) {
     ["--min-free-gib", "minFreeGib"], ["--allow-open-engine-prs", "allowOpenEnginePrs"],
     ["--gn-profile", "gnProfile"], ["--deadline-minutes", "deadlineMinutes"], ["--reuse-win-disk", "reuseWinDisk"],
     ["--manifest-dir", "manifestDir"], ["--defer-host", "deferHost"], ["--allow-profile-downgrade", "allowProfileDowngrade"],
-    ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"], ["--rollout-percent", "rolloutPercent"],
+    ["--run-id", "runId"], ["--allow-channel-mismatch", "allowChannelMismatch"], ["--allow-size-growth", "allowSizeGrowth"], ["--rollout-percent", "rolloutPercent"],
     ["--prep-pr", "prepPr"],
     ["--extended-smoke-run-id", "extendedSmokeRunId"],
     ["--machine-types", "machineTypes"], ["--win-config", "winConfig"],
@@ -2990,8 +3002,8 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         "            [--external-github-coordination] [--keep-win-disk [--reuse-win-disk DISK]] [--dry-run] [--json]\n" +
         "  prepare   --version X.Y.Z [--manifest-dir DIR] [--update-manifest] [--defer-host darwin-arm64|win32-x64]\n" +
         "            [--allow-profile-downgrade darwin-arm64|win32-x64] [--dispatch-dry-run] [--allow-channel-mismatch REASON]\n" +
-        "            [--no-rerun-blocked] [--dry-run] [--json]\n" +
-        "  publish   --run-id ID [--allow-channel-mismatch REASON] [--rollout-percent 1-100] [--prep-pr NUM]\n" +
+        "            [--allow-size-growth SPEC] [--no-rerun-blocked] [--dry-run] [--json]\n" +
+        "  publish   --run-id ID [--allow-channel-mismatch REASON] [--allow-size-growth SPEC] [--rollout-percent 1-100] [--prep-pr NUM]\n" +
         "            [--extended-smoke-run-id ID] [--waive-issue NUM=REASON]... [--waive-comment ID=REASON]...\n" +
         "            [--confirm-publish] [--revoke-gcloud] [--json]",
     );

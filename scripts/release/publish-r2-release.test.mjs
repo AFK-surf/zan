@@ -452,6 +452,54 @@ for (const [scenario, reported] of [["win-delta-fail"], ["win-delta-size-missing
   });
 }
 
+test("delta self-replay verifies every generated .zdelta before upload and fails closed on apply-delta error or tree-hash mismatch", (t) => {
+  const ok = publish(t, "ok");
+  publishedLatestLast(ok);
+  const firstUploadIdx = ok.events.findIndex((event) => /^(s3|wrangler) releases\//.test(event));
+  assert.ok(firstUploadIdx >= 0);
+  const replayApplies = ok.events.filter((event) => event.startsWith("apply-delta "));
+  const replayHashes = ok.events.filter((event) => event.startsWith("replay-tree-hash "));
+  assert.deepEqual(replayApplies.sort(), [
+    "apply-delta darwin-arm64-from-0.3.6.zdelta",
+    "apply-delta darwin-arm64-from-0.3.7.zdelta",
+    "apply-delta darwin-arm64-from-0.3.8.zdelta",
+    "apply-delta win32-x64-from-0.3.6.zdelta",
+    "apply-delta win32-x64-from-0.3.7.zdelta",
+    "apply-delta win32-x64-from-0.3.8.zdelta",
+  ]);
+  assert.deepEqual(replayHashes.sort(), [
+    "replay-tree-hash darwin-arm64 replay-darwin-arm64-0.3.6",
+    "replay-tree-hash darwin-arm64 replay-darwin-arm64-0.3.7",
+    "replay-tree-hash darwin-arm64 replay-darwin-arm64-0.3.8",
+    "replay-tree-hash win32-x64 replay-win32-x64-0.3.6",
+    "replay-tree-hash win32-x64 replay-win32-x64-0.3.7",
+    "replay-tree-hash win32-x64 replay-win32-x64-0.3.8",
+  ]);
+  assert.ok(
+    ok.events.findLastIndex((event) => event.startsWith("replay-tree-hash ")) < firstUploadIdx,
+    "every delta self-replay must finish before any release object upload",
+  );
+  assertNoLeakedWorkDirs(ok.tmp);
+
+  const applyFail = publish(t, "delta-replay-apply-fail");
+  failedBeforeLatest(applyFail, /Delta replay verification failed for win32-x64 \(0\.3\.8 -> 0\.4\.0\):.*fixture: apply-delta failed/);
+  assert.deepEqual(
+    applyFail.events.filter((event) => /^(s3|wrangler) releases\//.test(event)),
+    [],
+    "apply-delta failure must abort before uploading any release object",
+  );
+  assertNoLeakedWorkDirs(applyFail.tmp);
+
+  const hashMismatch = publish(t, "delta-replay-hash-mismatch");
+  failedBeforeLatest(hashMismatch, /Delta replay verification failed for win32-x64 \(0\.3\.8 -> 0\.4\.0\): tree-hash mismatch .*got corrupted-tree-hash, expected tree/);
+  assert.deepEqual(
+    hashMismatch.events.filter((event) => /^(s3|wrangler) releases\//.test(event)),
+    [],
+    "tree-hash mismatch must abort before uploading any release object",
+  );
+  assertNoLeakedWorkDirs(hashMismatch.tmp);
+});
+
 test("wrangler is pinned to an exact version and never receives ZAN_UPDATE_SIGNING_KEY", (t) => {
   const pubSrc = fs.readFileSync(entry, "utf8");
   assert.doesNotMatch(pubSrc, /wrangler@4(?![0-9.])/, "publish-r2-release.mjs must not use unpinned wrangler@4");

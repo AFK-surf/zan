@@ -1985,6 +1985,45 @@ describe("release-cut prepare, --gn-profile, --defer-host, and origin/main drift
       assert.deepEqual(c.find((a) => a[0] === "workflow" && a[1] === "run"), ["workflow", "run", "release.yml", "--ref", "main", "-f", "publish_release=false", "-f", "require_win_signing=true", "-f", `expected_sha=${candidateSha}`, "-f", "allow_channel_mismatch=Dash outage"]);
     }
 
+    // Forwards --allow-size-growth on prepare --dispatch-dry-run (and via CLI) and rejects malformed specs before touching GitHub
+    {
+      const spec = "win32-x64/installer: Chromium 161 adds new codec support";
+      const parsed = parseCliArgs(["prepare", "--version", "0.5.14", "--dispatch-dry-run", "--allow-size-growth", spec]);
+      assert.equal(parsed.opts.allowSizeGrowth, spec);
+      const parsedPub = parseCliArgs(["publish", "--run-id", "999001", "--allow-size-growth", spec]);
+      assert.equal(parsedPub.opts.allowSizeGrowth, spec);
+
+      const c = [];
+      const r = await runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true, allowSizeGrowth: spec }, { run: makePrepRun({ ghCalls: c }) });
+      assert.equal(r.dryRunDispatched, true);
+      assert.equal(r.allowSizeGrowth, spec);
+      assert.deepEqual(c.find((a) => a[0] === "workflow" && a[1] === "run"), [
+        "workflow", "run", "release.yml", "--ref", "main",
+        "-f", "publish_release=false", "-f", "require_win_signing=true",
+        "-f", `expected_sha=${candidateSha}`, "-f", `allow_size_growth=${spec}`,
+      ]);
+
+      const cBad = [];
+      await assert.rejects(
+        () => runPrepare({ repo: fx.repo, version: "0.5.14", dispatchDryRun: true, allowSizeGrowth: "win32-x64/installer: too short" }, { run: makePrepRun({ ghCalls: cBad }) }),
+        /Size allowance must be one line/,
+      );
+      assert.equal(cBad.length, 0);
+
+      const pubGh = [];
+      const pubRes = await runPublish(
+        { repo: fx.repo, runId: "999001", confirmPublish: true, allowSizeGrowth: spec },
+        { run: makePublishRunner({ ghCalls: pubGh }), fetchImpl: makeLiveLatestFetch() },
+      );
+      assert.equal(pubRes.dispatched, true);
+      assert.equal(pubRes.allowSizeGrowth, spec);
+      assert.deepEqual(pubGh.find((a) => a[0] === "workflow" && a[1] === "run"), [
+        "workflow", "run", "release.yml", "--ref", "main",
+        "-f", "publish_release=true", "-f", "reuse_run_id=999001",
+        "-f", `allow_size_growth=${spec}`,
+      ]);
+    }
+
     // Fail-closed when ZAN_RELEASE_PUBLISH_LOCK is held by another version or malformed (never overwrites, never clears ZAN_ENGINE_FREEZE, both live and --dry-run)
     for (const badLock of [`v0.5.13@${"b".repeat(40)}`, `v0.5.15@${"b".repeat(40)}`, "not-a-valid-lock"]) {
       for (const isDry of [false, true]) {
