@@ -24,6 +24,11 @@ ANDROID_AVD="shot36"
 ANDROID_SERIAL=""
 ANDROID_APP_ID="surf.afk.zan"
 EMULATOR_EXTRA_ARGS=()
+AB_INPUT_PATH=""
+AB_THRESHOLD_MS=""
+AB_FORMAT="both"
+AB_JSON_OUT=""
+AB_SPEC_PAIRS=5
 
 # Explicitly initialize all cleanup/state variables so nothing leaks from env.
 HTTP_SERVER_PID=""
@@ -52,11 +57,19 @@ Usage:
   sim-smoke.sh --self-test
   sim-smoke.sh --ios-sim --app <path/to/Zan.app> [--udid <udid>] [--bundle-id surf.afk.zan] --out-dir <dir>
   sim-smoke.sh --android-apk --apk <path/to/app-debug.apk> [--avd shot36] [--serial emulator-5554] [--app-id surf.afk.zan] [--emulator-arg <arg>]... [--emulator-args "..."] --out-dir <dir>
+  sim-smoke.sh --ab-summary <raw-json|-> [--ab-threshold-ms <ms>] [--ab-format both|json|table] [--ab-json-out <path>]
+  sim-smoke.sh --coldstart-ab-spec [pairs-per-dir] [--ab-threshold-ms <ms>]
 
 Options:
   --self-test              Run offline assertion-engine unit tests (no simulator/network required).
   --ios-sim                Run deterministic iOS Simulator smoke + cold-kill restore verification.
   --android-apk            Run deterministic Android Emulator smoke + cold-kill restore verification.
+  --ab-summary <path|->    Summarize paired bidirectional (forward A->B / reverse B->A) cold-start A/B JSON
+                           (median, mean, sample SD, absolute ms delta, % delta, PASS/FAIL vs threshold).
+  --ab-threshold-ms <ms>   Regression threshold in ms for --ab-summary / --coldstart-ab-spec (default: 50.0).
+  --ab-format <fmt>        Output format for --ab-summary: both (default), json, or table.
+  --ab-json-out <path>     Optional file path to write machine-readable --ab-summary JSON.
+  --coldstart-ab-spec [N]  Print deterministic alternating N-forward / N-reverse A/B schedule & input schema (default N=5).
   --app <path>             Path to iOS Simulator .app bundle (for --ios-sim).
   --udid <udid>            Existing iOS Simulator UDID to reuse (never shut down or deleted on exit).
                            When omitted, an isolated temporary simulator is created and deleted on exit.
@@ -279,6 +292,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from decimal import Decimal
 
 MIN_WEBVIEW_MAJOR = 133
 
@@ -1622,9 +1636,896 @@ def run_self_test():
     print("[self-test] ALL ASSERTION ENGINE SELF-TESTS PASSED")
 
 
+INSETS_TYPE_IME_RE = re.compile(r"\b(?:mType|type)\s*=\s*(?:ime|ITYPE_IME)\b", re.IGNORECASE)
+FRAME_RECT_RE = re.compile(
+    r"\b(?:mFrame|frame|mShownFrame)\s*=\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
+)
+CONTENT_INSETS_RE = re.compile(
+    r"\bmGivenContentInsets\s*=\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
+)
+VISIBLE_FLAG_RE = re.compile(r"\b(?:mVisible|visible)\s*=\s*(true|false)\b", re.IGNORECASE)
+DISPLAY_HEADER_RE = re.compile(r"^\s*Display(?::\s+mDisplayId=|\s+#?)(\d+)\b")
+DISPLAY_ID_FIELD_RE = re.compile(r"\b(?:mDisplayId|displayId)\s*=\s*(\d+)\b")
+WINDOW_HEADER_RE = re.compile(r"^\s*Window\s*(?:#\d+\s+)?Window\{([^\n}]*)\}")
+INPUT_SHOWN_RE = re.compile(r"\bmInputShown\s*=\s*(true|false)\b", re.IGNORECASE)
+
+
+def _parse_display_header(line):
+    if line.startswith("WINDOW MANAGER "):
+        return "reset", None
+    dm = DISPLAY_HEADER_RE.match(line)
+    if dm:
+        return "display", int(dm.group(1))
+    return None, None
+
+
+def _valid_ime_top(left, top, right, bottom, screen_w, screen_h):
+    if screen_h <= 0:
+        return None
+    if bottom <= top:
+        return None
+    if bottom < screen_h * 0.85 or bottom > screen_h * 1.05:
+        return None
+    if screen_w is not None and screen_w > 0:
+        frame_w = right - left
+        if frame_w <= 0:
+            return None
+        if frame_w < screen_w * 0.50 or frame_w > screen_w * 1.05:
+            return None
+        if left < -screen_w * 0.05 or right > screen_w * 1.05:
+            return None
+    min_ratio = 0.25 if (screen_w is not None and screen_w > screen_h) else 0.35
+    min_top = screen_h * min_ratio
+    max_top = screen_h * 0.90
+    if top < min_top or top >= max_top:
+        return None
+    return int(round(top))
+
+
+def parse_android_ime_top(window_dump, screen_w, screen_h, input_method_dump=""):
+    if screen_h <= 0 or not window_dump:
+        return None
+
+    insets_candidates = []
+    saw_insets_ime = False
+    saw_insets_visible = False
+    current_display_id = None
+
+    for line in window_dump.splitlines():
+        hdr_kind, hdr_id = _parse_display_header(line)
+        if hdr_kind == "reset":
+            current_display_id = None
+            continue
+        if hdr_kind == "display":
+            current_display_id = hdr_id
+            continue
+        if current_display_id is not None and current_display_id != 0:
+            continue
+        if "InsetsSource" not in line:
+            continue
+        for seg in line.split("InsetsSource")[1:]:
+            if not INSETS_TYPE_IME_RE.search(seg):
+                continue
+            vm = VISIBLE_FLAG_RE.search(seg)
+            if not vm:
+                continue
+            saw_insets_ime = True
+            if vm.group(1).lower() != "true":
+                continue
+            saw_insets_visible = True
+            fm = FRAME_RECT_RE.search(seg)
+            if not fm:
+                continue
+            left = float(fm.group(1))
+            top = float(fm.group(2))
+            right = float(fm.group(3))
+            bottom = float(fm.group(4))
+            cand = _valid_ime_top(left, top, right, bottom, screen_w, screen_h)
+            if cand is not None:
+                insets_candidates.append(cand)
+
+    if insets_candidates:
+        return min(insets_candidates)
+    if saw_insets_ime and not saw_insets_visible:
+        return None
+
+    im_shown = None
+    if input_method_dump:
+        im_matches = INPUT_SHOWN_RE.findall(input_method_dump)
+        if im_matches:
+            im_shown = im_matches[-1].lower() == "true"
+
+    if im_shown is False:
+        return None
+
+    window_candidates = []
+    in_im_block = False
+    im_block_lines = []
+    block_display_id = None
+    current_display_id = None
+
+    def _flush_im_block(lines, disp_id):
+        if not lines:
+            return
+        if disp_id is not None and disp_id != 0:
+            return
+        text = "\n".join(lines)
+        dfm = DISPLAY_ID_FIELD_RE.search(text)
+        if dfm and int(dfm.group(1)) != 0:
+            return
+        has_neg = bool(
+            re.search(
+                r"\b(?:isOnScreen|isVisible|visible|mHasSurface)\s*=\s*false\b|\bmViewVisibility\s*=\s*0x(?:4|8)\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
+        if has_neg:
+            return
+        has_pos = bool(
+            re.search(r"\b(?:isOnScreen|isVisible|visible)\s*=\s*true\b", text, re.IGNORECASE)
+        ) or (
+            bool(re.search(r"\bmHasSurface\s*=\s*true\b", text, re.IGNORECASE))
+            and bool(re.search(r"\bmViewVisibility\s*=\s*0x0\b", text, re.IGNORECASE))
+        )
+        if not has_pos:
+            if im_shown is True:
+                has_pos = True
+            else:
+                return
+        for fm in FRAME_RECT_RE.finditer(text):
+            left = float(fm.group(1))
+            top = float(fm.group(2))
+            right = float(fm.group(3))
+            bottom = float(fm.group(4))
+            cand = _valid_ime_top(left, top, right, bottom, screen_w, screen_h)
+            if cand is not None:
+                window_candidates.append(cand)
+            elif top == 0.0 and bottom > 0.0:
+                cm = CONTENT_INSETS_RE.search(text)
+                if cm:
+                    inset_top = float(cm.group(2))
+                    cand2 = _valid_ime_top(left, inset_top, right, bottom, screen_w, screen_h)
+                    if cand2 is not None:
+                        window_candidates.append(cand2)
+
+    for line in window_dump.splitlines():
+        hdr_kind, hdr_id = _parse_display_header(line)
+        if hdr_kind is not None:
+            if in_im_block:
+                _flush_im_block(im_block_lines, block_display_id)
+                im_block_lines = []
+                in_im_block = False
+            current_display_id = hdr_id if hdr_kind == "display" else None
+            continue
+        hm = WINDOW_HEADER_RE.match(line)
+        if hm:
+            if in_im_block:
+                _flush_im_block(im_block_lines, block_display_id)
+                im_block_lines = []
+            in_im_block = bool(re.search(r"\bInputMethod\b", hm.group(1)))
+            block_display_id = current_display_id
+            if in_im_block:
+                im_block_lines.append(line)
+            continue
+        if in_im_block:
+            if line and not line[0].isspace():
+                _flush_im_block(im_block_lines, block_display_id)
+                im_block_lines = []
+                in_im_block = False
+            else:
+                im_block_lines.append(line)
+    if in_im_block:
+        _flush_im_block(im_block_lines, block_display_id)
+
+    if window_candidates:
+        return min(window_candidates)
+    return None
+
+
+def compute_android_search_field_y(window_dump, screen_w, screen_h, input_method_dump=""):
+    sw = int(screen_w) if screen_w is not None else None
+    sh = int(screen_h)
+    default_y = (sh * 945) // 1000
+    ime_top = parse_android_ime_top(window_dump, sw, sh, input_method_dump=input_method_dump)
+    if ime_top is None:
+        return default_y, None
+    offset = (sh * 45) // 1000
+    target_y = ime_top - offset
+    if target_y <= 0 or target_y >= ime_top or target_y >= sh:
+        return default_y, None
+    return target_y, ime_top
+
+
+AB_METRICS = ("first_request_ms", "first_visible_ms")
+
+
+def _parse_finite_nonneg_float(raw, label):
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} must be a finite number >= 0, got {raw!r}")
+    if isinstance(raw, (int, float)):
+        fval = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError(f"{label} must be a finite number >= 0, got {raw!r}")
+        try:
+            fval = float(s)
+        except ValueError:
+            raise ValueError(f"{label} must be a finite number >= 0, got {raw!r}")
+    else:
+        raise ValueError(f"{label} must be a finite number >= 0, got {raw!r}")
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{label} must be a finite number >= 0, got {raw!r}")
+    return fval
+
+
+def _exact_median_decimal(vals):
+    ordered = sorted(Decimal(str(x)) for x in vals)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal(2)
+
+
+def _sample_stats(vals):
+    n = len(vals)
+    if n < 2:
+        raise ValueError(f"need at least 2 samples to compute sample SD, got {n}")
+    ordered = sorted(vals)
+    mid = n // 2
+    try:
+        median = ordered[mid] if (n % 2 == 1) else (ordered[mid - 1] + ordered[mid]) / 2.0
+        mean = math.fsum(vals) / float(n)
+        var = math.fsum((x - mean) ** 2 for x in vals) / float(n - 1)
+        sd = math.sqrt(var)
+    except OverflowError:
+        raise ValueError("numeric overflow while computing sample statistics")
+    if not (math.isfinite(median) and math.isfinite(mean) and math.isfinite(sd)):
+        raise ValueError("non-finite result (overflow) while computing sample statistics")
+    return {
+        "count": n,
+        "median_ms": median,
+        "mean_ms": mean,
+        "sd_ms": sd,
+    }
+
+
+def _round_stats_for_output(st):
+    return {
+        "count": st["count"],
+        "median_ms": round(st["median_ms"], 4),
+        "mean_ms": round(st["mean_ms"], 4),
+        "sd_ms": round(st["sd_ms"], 4),
+    }
+
+
+def _extract_finite_nonneg_float(obj, key, ctx):
+    if key not in obj:
+        raise ValueError(f"missing required metric '{key}' in {ctx}")
+    val = obj[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"metric '{key}' in {ctx} must be a finite number, got {val!r}")
+    return _parse_finite_nonneg_float(val, f"metric '{key}' in {ctx}")
+
+
+def build_coldstart_ab_spec(pairs_per_direction=5, threshold_ms=50.0):
+    if isinstance(pairs_per_direction, bool) or not isinstance(pairs_per_direction, int) or pairs_per_direction <= 0:
+        raise ValueError("pairs_per_direction must be a positive integer")
+    thresh = _parse_finite_nonneg_float(threshold_ms, "threshold_ms")
+    schedule = []
+    pair_idx = 0
+    for i in range(pairs_per_direction):
+        pair_idx += 1
+        schedule.append({"pair": pair_idx, "order": "forward", "sequence": ["a", "b"]})
+        pair_idx += 1
+        schedule.append({"pair": pair_idx, "order": "reverse", "sequence": ["b", "a"]})
+    return {
+        "schema_version": 1,
+        "pairs_per_direction": pairs_per_direction,
+        "total_pairs": pairs_per_direction * 2,
+        "threshold_ms": thresh,
+        "schedule": schedule,
+        "example_input": {
+            "platform": "android",
+            "threshold_ms": thresh,
+            "ime": "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME",
+            "a": {"label": "baseline", "sha": "<40-char-sha>", "log_path": "out/a.log"},
+            "b": {"label": "candidate", "sha": "<40-char-sha>", "log_path": "out/b.log"},
+            "pairs": [
+                {
+                    "order": "forward",
+                    "a": {"first_request_ms": 420.0, "first_visible_ms": 640.0, "log_path": "out/p1-a.log"},
+                    "b": {"first_request_ms": 430.0, "first_visible_ms": 655.0, "log_path": "out/p1-b.log"},
+                },
+                {
+                    "order": "reverse",
+                    "a": {"first_request_ms": 415.0, "first_visible_ms": 635.0, "log_path": "out/p2-a.log"},
+                    "b": {"first_request_ms": 425.0, "first_visible_ms": 648.0, "log_path": "out/p2-b.log"},
+                },
+            ],
+        },
+    }
+
+
+def summarize_coldstart_ab(raw_data, threshold_ms_override=None):
+    if not isinstance(raw_data, dict):
+        raise ValueError("ab-summary input must be a JSON object")
+    pairs = raw_data.get("pairs")
+    if not isinstance(pairs, list) or len(pairs) == 0:
+        raise ValueError("ab-summary input 'pairs' must be a non-empty list")
+
+    raw_thresh = raw_data.get("threshold_ms", 50.0) if threshold_ms_override is None else threshold_ms_override
+    if threshold_ms_override is None and isinstance(raw_thresh, str):
+        raise ValueError(f"threshold_ms must be a finite number >= 0, got {raw_thresh!r}")
+    threshold_ms = _parse_finite_nonneg_float(raw_thresh, "threshold_ms")
+
+    forward_count = 0
+    reverse_count = 0
+    seen_metrics = set()
+    for idx, pair in enumerate(pairs):
+        if not isinstance(pair, dict):
+            raise ValueError(f"pairs[{idx}] must be an object")
+        order = pair.get("order")
+        if order == "forward":
+            forward_count += 1
+        elif order == "reverse":
+            reverse_count += 1
+        else:
+            raise ValueError(f"pairs[{idx}].order must be 'forward' or 'reverse', got {order!r}")
+        for side in ("a", "b"):
+            side_obj = pair.get(side)
+            if not isinstance(side_obj, dict):
+                raise ValueError(f"pairs[{idx}].{side} is missing or not an object")
+            for mk in AB_METRICS:
+                if mk in side_obj:
+                    seen_metrics.add(mk)
+
+    if forward_count == 0 or reverse_count == 0:
+        raise ValueError(
+            f"bidirectional samples required: got forward={forward_count}, reverse={reverse_count}"
+        )
+    if forward_count != reverse_count:
+        raise ValueError(
+            f"unbalanced bidirectional pair counts: forward={forward_count} != reverse={reverse_count}"
+        )
+    if not seen_metrics:
+        raise ValueError(f"no supported metrics found (expected at least one of {', '.join(AB_METRICS)})")
+
+    ordered_metrics = [m for m in AB_METRICS if m in seen_metrics]
+    metrics_out = {}
+    all_pass = True
+    for mk in ordered_metrics:
+        a_vals = []
+        b_vals = []
+        for idx, pair in enumerate(pairs):
+            a_vals.append(_extract_finite_nonneg_float(pair["a"], mk, f"pairs[{idx}].a"))
+            b_vals.append(_extract_finite_nonneg_float(pair["b"], mk, f"pairs[{idx}].b"))
+        a_raw_st = _sample_stats(a_vals)
+        b_raw_st = _sample_stats(b_vals)
+        try:
+            a_med_dec = _exact_median_decimal(a_vals)
+            b_med_dec = _exact_median_decimal(b_vals)
+            delta_med_dec = b_med_dec - a_med_dec
+            thresh_dec = Decimal(str(threshold_ms))
+            raw_delta_med = float(delta_med_dec)
+            raw_delta_mean = b_raw_st["mean_ms"] - a_raw_st["mean_ms"]
+            raw_delta_med_pct = (
+                float((delta_med_dec / a_med_dec) * Decimal(100)) if a_med_dec > 0 else None
+            )
+            raw_delta_mean_pct = (
+                (raw_delta_mean / a_raw_st["mean_ms"]) * 100.0 if a_raw_st["mean_ms"] > 0.0 else None
+            )
+        except OverflowError:
+            raise ValueError(f"numeric overflow while computing deltas for '{mk}'")
+        for chk_name, chk_val in (
+            ("delta_median_ms", raw_delta_med),
+            ("delta_mean_ms", raw_delta_mean),
+            ("delta_median_pct", raw_delta_med_pct),
+            ("delta_mean_pct", raw_delta_mean_pct),
+        ):
+            if chk_val is not None and not math.isfinite(chk_val):
+                raise ValueError(f"non-finite {chk_name} (overflow) for '{mk}'")
+        passed = delta_med_dec <= thresh_dec
+        if not passed:
+            all_pass = False
+        metrics_out[mk] = {
+            "a_raw_ms": a_vals,
+            "b_raw_ms": b_vals,
+            "a": _round_stats_for_output(a_raw_st),
+            "b": _round_stats_for_output(b_raw_st),
+            "delta_median_ms": round(raw_delta_med, 4),
+            "delta_median_pct": round(raw_delta_med_pct, 2) if raw_delta_med_pct is not None else None,
+            "delta_mean_ms": round(raw_delta_mean, 4),
+            "delta_mean_pct": round(raw_delta_mean_pct, 2) if raw_delta_mean_pct is not None else None,
+            "threshold_ms": threshold_ms,
+            "status": "PASS" if passed else "FAIL",
+        }
+
+    meta_a = raw_data.get("a") if isinstance(raw_data.get("a"), dict) else {}
+    meta_b = raw_data.get("b") if isinstance(raw_data.get("b"), dict) else {}
+    return {
+        "platform": raw_data.get("platform"),
+        "ime": raw_data.get("ime"),
+        "a": {
+            "label": meta_a.get("label", "A"),
+            "sha": meta_a.get("sha"),
+            "log_path": meta_a.get("log_path"),
+        },
+        "b": {
+            "label": meta_b.get("label", "B"),
+            "sha": meta_b.get("sha"),
+            "log_path": meta_b.get("log_path"),
+        },
+        "pair_counts": {
+            "forward": forward_count,
+            "reverse": reverse_count,
+            "total": len(pairs),
+        },
+        "threshold_ms": threshold_ms,
+        "verdict": "PASS" if all_pass else "FAIL",
+        "metrics": metrics_out,
+    }
+
+
+def format_coldstart_ab_table(report):
+    lines = [
+        f"Cold-start A/B Summary [{report['verdict']}] "
+        f"(platform={report.get('platform') or 'unknown'}, "
+        f"pairs={report['pair_counts']['forward']}F+{report['pair_counts']['reverse']}R={report['pair_counts']['total']}, "
+        f"threshold<={report['threshold_ms']:.1f}ms)",
+        f"  A ({report['a'].get('label')}): sha={report['a'].get('sha') or '-'} log={report['a'].get('log_path') or '-'}",
+        f"  B ({report['b'].get('label')}): sha={report['b'].get('sha') or '-'} log={report['b'].get('log_path') or '-'}",
+    ]
+    if report.get("ime"):
+        lines.append(f"  IME: {report['ime']}")
+    lines.append(
+        "  metric             | A med (mean +/- SD)       | B med (mean +/- SD)       | delta med (ms / %)     | status"
+    )
+    lines.append(
+        "  -------------------+---------------------------+---------------------------+------------------------+-------"
+    )
+    for mk, m in report["metrics"].items():
+        a_s = m["a"]
+        b_s = m["b"]
+        pct_s = f"{m['delta_median_pct']:+.2f}%" if m["delta_median_pct"] is not None else "n/a"
+        a_col = f"{a_s['median_ms']:.1f} ({a_s['mean_ms']:.1f} +/- {a_s['sd_ms']:.1f})"
+        b_col = f"{b_s['median_ms']:.1f} ({b_s['mean_ms']:.1f} +/- {b_s['sd_ms']:.1f})"
+        d_col = f"{m['delta_median_ms']:+.1f} ms ({pct_s})"
+        lines.append(f"  {mk:<18} | {a_col:<25} | {b_col:<25} | {d_col:<22} | {m['status']}")
+    return "\n".join(lines)
+
+
+def run_ime_and_ab_self_tests():
+    # 1. Android IME top parser & dynamic search_y
+    w, h = 1080, 2400
+    default_y = (h * 945) // 1000  # 2268
+
+    # API 34/35/36 InsetsSource visible=true (unbraced AOSP dump() + braced variants + ITYPE_IME)
+    for tag, dump in (
+        ("insets-aosp-unbraced", "InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true flags= sideHint=BOTTOM boundingRects=null"),
+        ("insets-api36", "InsetsSource: {id=3, type=ime, frame=[0,1520][1080,2400], visible=true, sideHint=BOTTOM}"),
+        ("insets-api35", "InsetsSource: {3 mType=ime mFrame=[0,1520][1080,2400] mVisible=true mFlags=}"),
+        ("insets-api34", "InsetsSource: {mType=ITYPE_IME mFrame=[0,1520][1080,2400] mVisible=true}"),
+    ):
+        y, top = compute_android_search_field_y(dump, w, h)
+        assert top == 1520 and y == 1412, f"{tag}: got y={y}, top={top}"
+        print(f"[self-test] PASS android-ime ({tag}): ime_top={top} -> search_y={y}")
+
+    # Unbraced & braced InsetsSource visible=false must fall back even with stale InputMethod window + mInputShown=false
+    for tag, dump, im_dump in (
+        (
+            "insets-unbraced-hidden-stale-window",
+            "InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=false flags= sideHint=BOTTOM boundingRects=null\n"
+            "  Window #3 Window{abc u0 InputMethod}:\n"
+            "    mHasSurface=true isOnScreen=true mFrame=[0,1520][1080,2400]\n",
+            "mInputShown=false",
+        ),
+        (
+            "insets-braced-hidden-stale-window",
+            "InsetsSource: {id=3, type=ime, frame=[0,1520][1080,2400], visible=false}\n"
+            "  Window #3 Window{abc u0 InputMethod}:\n"
+            "    mHasSurface=true isOnScreen=true mFrame=[0,1520][1080,2400]\n",
+            "",
+        ),
+    ):
+        y, top = compute_android_search_field_y(dump, w, h, input_method_dump=im_dump)
+        assert top is None and y == default_y, f"{tag}: got y={y}, top={top}"
+        print(f"[self-test] PASS android-ime ({tag}): fallback search_y={y}")
+
+    # Window{... InputMethod} visible vs visible=false & mInputShown=false override
+    win_visible = (
+        "  Window #4 Window{1234abcd u0 InputMethod}:\n"
+        "    mDisplayId=0 mHasSurface=true isOnScreen=true\n"
+        "    mViewVisibility=0x0 mFrame=[0,1560][1080,2400]\n"
+    )
+    y, top = compute_android_search_field_y(win_visible, w, h)
+    assert top == 1560 and y == 1452, f"window-visible: got y={y}, top={top}"
+    print(f"[self-test] PASS android-ime (window-visible): ime_top={top} -> search_y={y}")
+
+    y_stale, top_stale = compute_android_search_field_y(win_visible, w, h, input_method_dump="mInputShown=false")
+    assert top_stale is None and y_stale == default_y, (y_stale, top_stale)
+    print(f"[self-test] PASS android-ime (stale-window-input-shown-false): fallback search_y={y_stale}")
+
+    win_insets_fallback = (
+        "  Window #4 Window{1234abcd u0 InputMethod}:\n"
+        "    mHasSurface=true mViewVisibility=0x0\n"
+        "    mFrame=[0,0][1080,2400]\n"
+        "    mGivenContentInsets=[0,1540][0,0]\n"
+    )
+    y, top = compute_android_search_field_y(win_insets_fallback, w, h)
+    assert top == 1540 and y == 1432, f"window-given-insets: got y={y}, top={top}"
+    print(f"[self-test] PASS android-ime (window-given-insets): ime_top={top} -> search_y={y}")
+
+    # Display filtering (Display #1 ignored) & width/bottom bounds validation
+    multi_display = (
+        "Display #1 (init=1080x2400):\n"
+        "  InsetsSource id=3 type=ime frame=[0,1400][1080,2400] visible=true\n"
+        "Display #0 (init=1080x2400):\n"
+        "  InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true\n"
+    )
+    y_d0, top_d0 = compute_android_search_field_y(multi_display, w, h)
+    assert top_d0 == 1520 and y_d0 == 1412, (y_d0, top_d0)
+    print(f"[self-test] PASS android-ime (display-0-filter): ignored Display #1, picked Display #0 ime_top={top_d0}")
+
+    only_disp1 = (
+        "Display #1 (init=1080x2400):\n"
+        "  InsetsSource id=3 type=ime frame=[0,1400][1080,2400] visible=true\n"
+    )
+    y_d1, top_d1 = compute_android_search_field_y(only_disp1, w, h)
+    assert top_d1 is None and y_d1 == default_y, (y_d1, top_d1)
+    print(f"[self-test] PASS android-ime (display-1-only-ignored): fallback search_y={y_d1}")
+
+    # AOSP Android 16 DisplayContent.dump() header: "Display: mDisplayId=N"
+    aosp16_d0_hidden = (
+        "  Display: mDisplayId=1\n"
+        "    InsetsSource id=3 type=ime frame=[0,1400][1080,2400] visible=true\n"
+        "  Display: mDisplayId=0\n"
+        "    InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=false\n"
+    )
+    y_a16_hid, top_a16_hid = compute_android_search_field_y(aosp16_d0_hidden, w, h)
+    assert top_a16_hid is None and y_a16_hid == default_y, (y_a16_hid, top_a16_hid)
+    aosp16_d0_vis = (
+        "  Display: mDisplayId=1\n"
+        "    InsetsSource id=3 type=ime frame=[0,1400][1080,2400] visible=true\n"
+        "  Display: mDisplayId=0\n"
+        "    InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true\n"
+    )
+    y_a16_vis, top_a16_vis = compute_android_search_field_y(aosp16_d0_vis, w, h)
+    assert top_a16_vis == 1520 and y_a16_vis == 1412, (y_a16_vis, top_a16_vis)
+    print(f"[self-test] PASS android-ime (display-mDisplayId-header): hidden->{y_a16_hid}, visible->{y_a16_vis}")
+
+    # Landscape 2400x1080 lowers min_top to 25% (270): top=360 accepted, top=200 rejected
+    y_land, top_land = compute_android_search_field_y(
+        "InsetsSource id=3 type=ime frame=[0,360][2400,1080] visible=true", 2400, 1080
+    )
+    assert top_land == 360 and y_land == 312, (y_land, top_land)
+    y_land_hi, top_land_hi = compute_android_search_field_y(
+        "InsetsSource id=3 type=ime frame=[0,200][2400,1080] visible=true", 2400, 1080
+    )
+    assert top_land_hi is None and y_land_hi == (1080 * 945) // 1000, (y_land_hi, top_land_hi)
+    print(f"[self-test] PASS android-ime (landscape-25pct-floor): 2400x1080 top=360->{y_land}, top=200->fallback {y_land_hi}")
+
+    for tag, dump in (
+        (
+            "window-visible-false",
+            "  Window #4 Window{1234abcd u0 InputMethod}:\n    visible=false mFrame=[0,1560][1080,2400]\n",
+        ),
+        (
+            "window-offscreen",
+            "  Window #4 Window{1234abcd u0 InputMethod}:\n    isOnScreen=false mHasSurface=true mFrame=[0,1560][1080,2400]\n",
+        ),
+        ("empty-dump", ""),
+        (
+            "extreme-too-high",
+            "InsetsSource: {type=ime frame=[0,200][1080,2400] visible=true}",
+        ),
+        (
+            "extreme-too-low",
+            "InsetsSource: {type=ime frame=[0,2200][1080,2400] visible=true}",
+        ),
+        (
+            "extreme-inverted",
+            "InsetsSource: {type=ime frame=[0,1600][1080,1500] visible=true}",
+        ),
+        (
+            "extreme-zero",
+            "InsetsSource: {type=ime frame=[0,0][0,0] visible=true}",
+        ),
+        (
+            "mismatched-width",
+            "InsetsSource id=3 type=ime frame=[0,1520][2200,2400] visible=true",
+        ),
+        (
+            "mismatched-bottom",
+            "InsetsSource id=3 type=ime frame=[0,900][1080,1500] visible=true",
+        ),
+    ):
+        y, top = compute_android_search_field_y(dump, w, h)
+        assert top is None and y == default_y, f"{tag}: got y={y}, top={top}"
+        print(f"[self-test] PASS android-ime ({tag}): fallback search_y={y}")
+
+    # Linear scan regression test (no catastrophic regex backtracking on unclosed braces; timing logged only)
+    t0 = mono_now()
+    y_bt, top_bt = compute_android_search_field_y("InsetsSource: {type=ime " * 800, w, h)
+    elapsed_ms = (mono_now() - t0) * 1000.0
+    assert top_bt is None and y_bt == default_y, (y_bt, top_bt)
+    print(f"[self-test] PASS android-ime (no-regex-backtracking): 800 unclosed tokens -> fallback {y_bt} ({elapsed_ms:.2f}ms)")
+
+    # Window{... InputMethod} without explicit visibility uses dumpsys input_method mInputShown
+    win_ambiguous = "  Window #4 Window{999 u0 InputMethod}:\n    mFrame=[0,1500][1080,2400]\n"
+    y_shown, top_shown = compute_android_search_field_y(win_ambiguous, w, h, input_method_dump="mInputShown=true")
+    y_unshown, top_unshown = compute_android_search_field_y(win_ambiguous, w, h, input_method_dump="mInputShown=false")
+    assert top_shown == 1500 and y_shown == 1392, (y_shown, top_shown)
+    assert top_unshown is None and y_unshown == default_y, (y_unshown, top_unshown)
+    print(f"[self-test] PASS android-ime (input-method-cross-check): shown->{y_shown}, hidden->{y_unshown}")
+
+    # 2. ab-summary 5x5 bidirectional PASS / boundary / FAIL / malformed rejection
+    def _make_5x5(a_req, b_req, a_vis, b_vis):
+        pairs = []
+        for i in range(10):
+            pairs.append({
+                "order": "forward" if i % 2 == 0 else "reverse",
+                "a": {"first_request_ms": a_req[i], "first_visible_ms": a_vis[i], "log_path": f"p{i+1}-a.log"},
+                "b": {"first_request_ms": b_req[i], "first_visible_ms": b_vis[i], "log_path": f"p{i+1}-b.log"},
+            })
+        return {
+            "platform": "android",
+            "ime": "com.google.android.inputmethod.latin/.LatinIME",
+            "a": {"label": "main", "sha": "a" * 40, "log_path": "a.log"},
+            "b": {"label": "pr", "sha": "b" * 40, "log_path": "b.log"},
+            "pairs": pairs,
+        }
+
+    # PASS (5x5, delta_median = +10.0 ms on first_request_ms, +25.0 ms on first_visible_ms)
+    a_req = [400, 410, 420, 430, 440, 405, 415, 425, 435, 445]
+    b_req = [x + 10 for x in a_req]
+    a_vis = [600, 610, 620, 630, 640, 605, 615, 625, 635, 645]
+    b_vis = [x + 25 for x in a_vis]
+    rep_pass = summarize_coldstart_ab(_make_5x5(a_req, b_req, a_vis, b_vis))
+    assert rep_pass["verdict"] == "PASS", rep_pass
+    assert rep_pass["pair_counts"] == {"forward": 5, "reverse": 5, "total": 10}
+    m_req = rep_pass["metrics"]["first_request_ms"]
+    assert m_req["a_raw_ms"] == [float(x) for x in a_req]
+    assert m_req["b_raw_ms"] == [float(x) for x in b_req]
+    assert m_req["a"]["median_ms"] == 422.5 and m_req["b"]["median_ms"] == 432.5, m_req
+    assert m_req["a"]["mean_ms"] == 422.5 and m_req["b"]["mean_ms"] == 432.5, m_req
+    assert abs(m_req["a"]["sd_ms"] - 15.138) < 0.01, m_req
+    assert m_req["delta_median_ms"] == 10.0 and abs(m_req["delta_median_pct"] - 2.37) < 0.02, m_req
+    assert m_req["status"] == "PASS"
+    table_text = format_coldstart_ab_table(rep_pass)
+    assert "PASS" in table_text and "first_request_ms" in table_text and "first_visible_ms" in table_text
+    print("[self-test] PASS ab-summary (5x5-pass): median/mean/SD/pct and <=50ms PASS verified")
+
+    # Boundary PASS (delta_median == 50.0 ms)
+    b_req_bound = [x + 50 for x in a_req]
+    rep_bound = summarize_coldstart_ab(_make_5x5(a_req, b_req_bound, a_vis, b_vis))
+    assert rep_bound["verdict"] == "PASS" and rep_bound["metrics"]["first_request_ms"]["delta_median_ms"] == 50.0
+    print("[self-test] PASS ab-summary (5x5-boundary-50ms): exact 50.0ms threshold PASS verified")
+
+    # FAIL (delta_median == 51.0 ms > 50.0 ms)
+    b_req_fail = [x + 51 for x in a_req]
+    rep_fail = summarize_coldstart_ab(_make_5x5(a_req, b_req_fail, a_vis, b_vis))
+    assert rep_fail["verdict"] == "FAIL" and rep_fail["metrics"]["first_request_ms"]["status"] == "FAIL"
+    print("[self-test] PASS ab-summary (5x5-fail): >50ms regression FAIL verified")
+
+    # Unrounded threshold comparison & small-value percentage (no premature rounding)
+    rep_sub_ms_fail = summarize_coldstart_ab(
+        {
+            "pairs": [
+                {"order": "forward", "a": {"first_request_ms": 100.0}, "b": {"first_request_ms": 150.0004}},
+                {"order": "reverse", "a": {"first_request_ms": 100.0}, "b": {"first_request_ms": 150.0004}},
+            ]
+        }
+    )
+    assert rep_sub_ms_fail["verdict"] == "FAIL", rep_sub_ms_fail
+    rep_tiny_pct = summarize_coldstart_ab(
+        {
+            "pairs": [
+                {"order": "forward", "a": {"first_request_ms": 0.0004}, "b": {"first_request_ms": 0.0008}},
+                {"order": "reverse", "a": {"first_request_ms": 0.0004}, "b": {"first_request_ms": 0.0008}},
+            ]
+        }
+    )
+    assert rep_tiny_pct["verdict"] == "PASS" and rep_tiny_pct["metrics"]["first_request_ms"]["delta_median_pct"] == 100.0, rep_tiny_pct
+    rep_dec_50 = summarize_coldstart_ab(
+        {
+            "threshold_ms": 50,
+            "pairs": [
+                {"order": "forward", "a": {"first_request_ms": 100.3}, "b": {"first_request_ms": 150.3}},
+                {"order": "reverse", "a": {"first_request_ms": 100.3}, "b": {"first_request_ms": 150.3}},
+            ],
+        }
+    )
+    assert rep_dec_50["verdict"] == "PASS", rep_dec_50
+    rep_dec_03 = summarize_coldstart_ab(
+        {
+            "threshold_ms": 0.3,
+            "pairs": [
+                {"order": "forward", "a": {"first_request_ms": 0.1}, "b": {"first_request_ms": 0.4}},
+                {"order": "reverse", "a": {"first_request_ms": 0.1}, "b": {"first_request_ms": 0.4}},
+            ],
+        }
+    )
+    assert rep_dec_03["verdict"] == "PASS", rep_dec_03
+    print("[self-test] PASS ab-summary (unrounded-decimal-precision): 100 vs 150.0004 FAIL, 0.0004 vs 0.0008 +100.0%, 100.3->150.3 & 0.1->0.4 exact PASS verified")
+
+    # Negative validation cases (must raise ValueError)
+    bad_cases = [
+        ("empty-pairs", {"pairs": []}),
+        (
+            "missing-reverse",
+            {"pairs": [{"order": "forward", "a": {"first_request_ms": 100}, "b": {"first_request_ms": 105}}]},
+        ),
+        (
+            "unbalanced-5F-4R",
+            {
+                "pairs": [
+                    {"order": "forward" if i < 5 else "reverse", "a": {"first_request_ms": 100}, "b": {"first_request_ms": 105}}
+                    for i in range(9)
+                ]
+            },
+        ),
+        (
+            "missing-b-side",
+            {
+                "pairs": [
+                    {"order": "forward", "a": {"first_request_ms": 100}, "b": {"first_request_ms": 105}},
+                    {"order": "reverse", "a": {"first_request_ms": 100}},
+                ]
+            },
+        ),
+        (
+            "partial-missing-metric",
+            {
+                "pairs": [
+                    {"order": "forward", "a": {"first_request_ms": 100, "first_visible_ms": 200}, "b": {"first_request_ms": 105, "first_visible_ms": 205}},
+                    {"order": "reverse", "a": {"first_request_ms": 100}, "b": {"first_request_ms": 105, "first_visible_ms": 205}},
+                ]
+            },
+        ),
+        (
+            "bool-metric",
+            {
+                "pairs": [
+                    {"order": "forward", "a": {"first_request_ms": True}, "b": {"first_request_ms": 105}},
+                    {"order": "reverse", "a": {"first_request_ms": 100}, "b": {"first_request_ms": 105}},
+                ]
+            },
+        ),
+        (
+            "overflow-1e308",
+            {
+                "pairs": [
+                    {"order": "forward", "a": {"first_request_ms": 0.0}, "b": {"first_request_ms": 1e308}},
+                    {"order": "reverse", "a": {"first_request_ms": 1e308}, "b": {"first_request_ms": 0.0}},
+                ]
+            },
+        ),
+    ]
+    for name, payload in bad_cases:
+        failed_as_expected = False
+        try:
+            summarize_coldstart_ab(payload)
+        except ValueError as exc:
+            failed_as_expected = True
+            print(f"[self-test] PASS ab-summary negative ({name}): rejected -> {exc}")
+        assert failed_as_expected, f"ab-summary negative case '{name}' unexpectedly succeeded"
+
+    for bad_t in ("nan", "inf", "-1"):
+        rejected = False
+        try:
+            build_coldstart_ab_spec(5, bad_t)
+        except ValueError:
+            rejected = True
+        assert rejected, f"coldstart-ab-spec accepted invalid threshold {bad_t!r}"
+    print("[self-test] PASS ab-summary (invalid-threshold-rejected): nan/inf/-1 rejected")
+
+    spec = build_coldstart_ab_spec(5, 50.0)
+    assert spec["total_pairs"] == 10 and len(spec["schedule"]) == 10
+    assert [s["order"] for s in spec["schedule"][:4]] == ["forward", "reverse", "forward", "reverse"]
+    print("[self-test] PASS ab-summary (coldstart-ab-spec): alternating 5x5 schedule verified")
+
+
 cmd = sys.argv[1]
 if cmd == "self-test":
     run_self_test()
+    run_ime_and_ab_self_tests()
+elif cmd == "android-search-y":
+    screen_w = int(sys.argv[2])
+    screen_h = int(sys.argv[3])
+    win_dump_path = None
+    im_dump_path = None
+    i = 4
+    while i < len(sys.argv):
+        if sys.argv[i] == "--window-dump" and i + 1 < len(sys.argv):
+            win_dump_path = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == "--im-dump" and i + 1 < len(sys.argv):
+            im_dump_path = sys.argv[i + 1]
+            i += 2
+        else:
+            raise SystemExit(f"ERROR: unknown android-search-y arg: {sys.argv[i]}")
+    if win_dump_path and win_dump_path != "-":
+        with open(win_dump_path, "r", encoding="utf-8", errors="replace") as f:
+            win_text = f.read()
+    else:
+        win_text = sys.stdin.read()
+    im_text = ""
+    if im_dump_path and os.path.isfile(im_dump_path):
+        with open(im_dump_path, "r", encoding="utf-8", errors="replace") as f:
+            im_text = f.read()
+    target_y, ime_top = compute_android_search_field_y(win_text, screen_w, screen_h, input_method_dump=im_text)
+    print(f"{target_y} {ime_top if ime_top is not None else 'none'}")
+elif cmd == "coldstart-ab-spec":
+    pairs_n = 5
+    thresh = 50.0
+    i = 2
+    try:
+        while i < len(sys.argv):
+            if sys.argv[i] == "--threshold-ms" and i + 1 < len(sys.argv):
+                thresh = _parse_finite_nonneg_float(sys.argv[i + 1], "--ab-threshold-ms")
+                i += 2
+            elif sys.argv[i].isdigit():
+                pairs_n = int(sys.argv[i])
+                i += 1
+            else:
+                raise ValueError(f"unknown coldstart-ab-spec arg: {sys.argv[i]}")
+        spec_obj = build_coldstart_ab_spec(pairs_n, thresh)
+        print(json.dumps(spec_obj, indent=2, allow_nan=False))
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: coldstart-ab-spec error: {exc}\n")
+        sys.exit(1)
+elif cmd == "ab-summary":
+    if len(sys.argv) < 3:
+        raise SystemExit("ERROR: ab-summary requires <raw-json|->")
+    src_path = sys.argv[2]
+    thresh_override = None
+    out_fmt = "both"
+    json_out = None
+    i = 3
+    try:
+        while i < len(sys.argv):
+            if sys.argv[i] == "--threshold-ms" and i + 1 < len(sys.argv):
+                thresh_override = _parse_finite_nonneg_float(sys.argv[i + 1], "--ab-threshold-ms")
+                i += 2
+            elif sys.argv[i] == "--format" and i + 1 < len(sys.argv):
+                out_fmt = sys.argv[i + 1]
+                i += 2
+            elif sys.argv[i] == "--json-out" and i + 1 < len(sys.argv):
+                json_out = sys.argv[i + 1]
+                i += 2
+            else:
+                raise ValueError(f"unknown ab-summary arg: {sys.argv[i]}")
+        if out_fmt not in ("both", "json", "table"):
+            raise ValueError(f"invalid --ab-format '{out_fmt}' (expected both, json, or table)")
+        if src_path == "-":
+            raw_obj = json.load(sys.stdin)
+        else:
+            with open(src_path, "r", encoding="utf-8") as f:
+                raw_obj = json.load(f)
+        report = summarize_coldstart_ab(raw_obj, threshold_ms_override=thresh_override)
+        json_blob = json.dumps(report, indent=2, allow_nan=False)
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: ab-summary error: {exc}\n")
+        sys.exit(1)
+    if json_out:
+        try:
+            with open(json_out, "w", encoding="utf-8") as f:
+                f.write(json_blob + "\n")
+        except OSError as exc:
+            sys.stderr.write(f"FAIL: could not write --ab-json-out '{json_out}': {exc}\n")
+            sys.exit(1)
+    if out_fmt == "json":
+        print(json_blob)
+    elif out_fmt == "table":
+        print(format_coldstart_ab_table(report))
+    else:
+        print(format_coldstart_ab_table(report))
+        print("")
+        print(json_blob)
+    if report["verdict"] != "PASS":
+        sys.exit(1)
 elif cmd == "mono-now":
     print(f"{mono_now():.6f}")
 elif cmd == "serve":
@@ -1836,6 +2737,48 @@ android_enforce_ascii_ime() {
   run_with_timeout 15 adb -s "$serial" shell settings put secure show_ime_with_hard_keyboard 0 </dev/null >/dev/null 2>&1 || true
 }
 
+android_search_field_y() {
+  local serial="$1"
+  local screen_w="$2"
+  local screen_h="$3"
+  local default_y=$(( screen_h * 945 / 1000 ))
+  local td win_dump im_dump parsed y ime_top win_rc=0 im_rc=0
+  td="$(mktemp -d "${TMPDIR:-/tmp}/zan-android-ime.XXXXXX")"
+  win_dump="$td/window.txt"
+  im_dump="$td/input_method.txt"
+
+  run_with_timeout 10 adb -s "$serial" shell dumpsys window </dev/null > "$win_dump" 2>/dev/null || win_rc=$?
+  if [ "$win_rc" -ne 0 ]; then
+    rm -rf "$td"
+    echo "[android] search_y=${default_y} (ime_top=none, screen=${screen_w}x${screen_h}, dumpsys_window_rc=${win_rc})" >&2
+    echo "$default_y"
+    return 0
+  fi
+
+  if grep -q "InputMethod" "$win_dump" 2>/dev/null; then
+    run_with_timeout 10 adb -s "$serial" shell dumpsys input_method </dev/null > "$im_dump" 2>/dev/null || im_rc=$?
+    if [ "$im_rc" -ne 0 ]; then
+      rm -rf "$td"
+      echo "[android] search_y=${default_y} (ime_top=none, screen=${screen_w}x${screen_h}, dumpsys_im_rc=${im_rc})" >&2
+      echo "$default_y"
+      return 0
+    fi
+  fi
+
+  parsed="$(run_py_engine android-search-y "$screen_w" "$screen_h" --window-dump "$win_dump" --im-dump "$im_dump" 2>/dev/null || true)"
+  rm -rf "$td"
+
+  y="$(printf '%s\n' "$parsed" | awk '{print $1}')"
+  ime_top="$(printf '%s\n' "$parsed" | awk '{print $2}')"
+  if ! [[ "$y" =~ ^[0-9]+$ ]] || [ "$y" -le 0 ] || [ "$y" -ge "$screen_h" ]; then
+    y="$default_y"
+    ime_top="none"
+  fi
+  [ -n "$ime_top" ] || ime_top="none"
+  echo "[android] search_y=${y} (ime_top=${ime_top}, screen=${screen_w}x${screen_h})" >&2
+  echo "$y"
+}
+
 android_clear_and_type_url() {
   local serial="$1"
   local x="$2"
@@ -2007,11 +2950,11 @@ run_android_smoke() {
 
   # Family shell layout-derived coordinates (family_search / family_tray / family_spaces).
   # Invar renders on a single SurfaceView without virtual a11y nodes, so targets are
-  # derived from the Family shell proportions relative to display size.
+  # derived from the Family shell proportions relative to display size; search_y adapts
+  # dynamically to Android IME top when Gboard / soft keyboard is visible.
   local search_x search_y reading_bar_y tabs_btn_x fab_x fab_y
   local spaces_row_y spaces_swipe_start_x spaces_swipe_end_x incog_card_x
   search_x=$(( screen_w * 40 / 100 ))
-  search_y=$(( screen_h * 945 / 1000 ))
   reading_bar_y=$(( screen_h * 943 / 1000 ))
   tabs_btn_x=$(( screen_w * 89 / 100 ))
   fab_x=$(( screen_w * 89 / 100 ))
@@ -2037,6 +2980,7 @@ run_android_smoke() {
     pre_page_a_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
   echo "[android] opening Page A: $url_a"
+  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h")"
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_a"
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_a_lines" "/page-a" \
     --timeout 15 --poll-ms 250 \
@@ -2055,6 +2999,7 @@ run_android_smoke() {
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
+  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h")"
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_b"
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_b_lines" "/page-b" \
     --timeout 15 --poll-ms 250 \
@@ -2076,6 +3021,7 @@ run_android_smoke() {
   sleep 1.0
   run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
   sleep 1.5
+  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h")"
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_incog"
   # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
@@ -2543,6 +3489,30 @@ while [ "$#" -gt 0 ]; do
     --self-test) MODE="self-test" ;;
     --ios-sim) MODE="ios-sim" ;;
     --android-apk) MODE="android-apk" ;;
+    --ab-summary)
+      MODE="ab-summary"
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --ab-summary requires a JSON file path or '-'" >&2; exit 2; }
+      AB_INPUT_PATH="$1"
+      ;;
+    --ab-threshold-ms)
+      shift; [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "ERROR: --ab-threshold-ms requires a non-empty number" >&2; exit 2; }
+      AB_THRESHOLD_MS="$1"
+      ;;
+    --ab-format)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --ab-format requires both, json, or table" >&2; exit 2; }
+      AB_FORMAT="$1"
+      ;;
+    --ab-json-out)
+      shift; [ "$#" -gt 0 ] || { echo "ERROR: --ab-json-out requires a path" >&2; exit 2; }
+      AB_JSON_OUT="$1"
+      ;;
+    --coldstart-ab-spec)
+      MODE="coldstart-ab-spec"
+      if [ "$#" -ge 2 ] && [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+        shift
+        AB_SPEC_PAIRS="$1"
+      fi
+      ;;
     --app)
       shift; [ "$#" -gt 0 ] || { echo "ERROR: --app requires a path" >&2; exit 2; }
       APP_PATH="$1"
@@ -2807,6 +3777,103 @@ PY
   fi
   rm -rf "$plist_td"
   echo "[self-test] PASS shell (ios-sim-keyboard-plist-fail-closed): valid create/update preserved keys and corrupt plist rejected without overwrite"
+
+  # 6. Verify android_search_field_y end-to-end with mock adb (visible IME vs hidden fallback + diagnostic log)
+  local and_y_td
+  and_y_td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-android-y-test.XXXXXX")"
+  local and_y_bin="$and_y_td/bin"
+  mkdir -p "$and_y_bin"
+  ln -s "$(command -v python3)" "$and_y_bin/python3"
+  ln -s "$(command -v awk)" "$and_y_bin/awk"
+  ln -s "$(command -v grep)" "$and_y_bin/grep"
+  ln -s "$(command -v mktemp)" "$and_y_bin/mktemp"
+  ln -s "$(command -v rm)" "$and_y_bin/rm"
+  cat > "$and_y_bin/adb" <<'MOCKADB_IME'
+#!/bin/bash
+if [[ "$*" == *"dumpsys input_method"* ]]; then
+  printf '%s\n' "${MOCK_DUMPSYS_IM:-}"
+  exit "${MOCK_IM_RC:-0}"
+fi
+printf '%s\n' "${MOCK_DUMPSYS_WIN:-}"
+exit "${MOCK_ADB_RC:-0}"
+MOCKADB_IME
+  chmod +x "$and_y_bin/adb"
+
+  local ay_vis ay_vis_log ay_hid ay_hid_log ay_err ay_err_log ay_err_rc=0
+  local ay_im_err ay_im_err_log ay_im_err_rc=0
+  ay_vis_log="$and_y_td/vis.err"
+  ay_hid_log="$and_y_td/hid.err"
+  ay_err_log="$and_y_td/err.err"
+  ay_im_err_log="$and_y_td/im-err.err"
+  ay_vis="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_vis_log")"
+  ay_hid="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=false flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_hid_log")"
+  ay_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_err_log")" || ay_err_rc=$?
+  ay_im_err="$(PATH="$and_y_bin" MOCK_ADB_RC=0 MOCK_IM_RC=1 MOCK_DUMPSYS_WIN=$'  Window #4 Window{abc u0 InputMethod}:\n    isVisible=true isOnScreen=true mFrame=[0,1520][1080,2400]\n' MOCK_DUMPSYS_IM='mInputShown=true' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_im_err_log")" || ay_im_err_rc=$?
+  if [ "$ay_vis" != "1412" ] || ! grep -q "search_y=1412 (ime_top=1520" "$ay_vis_log" || \
+     [ "$ay_hid" != "2268" ] || ! grep -q "search_y=2268 (ime_top=none" "$ay_hid_log" || \
+     [ "$ay_err_rc" -ne 0 ] || [ "$ay_err" != "2268" ] || ! grep -q "dumpsys_window_rc=1" "$ay_err_log" || \
+     [ "$ay_im_err_rc" -ne 0 ] || [ "$ay_im_err" != "2268" ] || ! grep -q "dumpsys_im_rc=1" "$ay_im_err_log"; then
+    rm -rf "$and_y_td"
+    echo "ERROR: android_search_field_y shell test failed: vis=$ay_vis hid=$ay_hid err=$ay_err err_rc=$ay_err_rc im_err=$ay_im_err im_err_rc=$ay_im_err_rc" >&2
+    exit 1
+  fi
+  rm -rf "$and_y_td"
+  echo "[self-test] PASS shell (android-search-field-y-ime): dynamic IME y (1520->1412), fallback (2268), and window/im adb-failure discard verified"
+
+  # 7. Verify --ab-summary and --coldstart-ab-spec CLI flags end-to-end (stdin + file + FAIL exit code)
+  local ab_td
+  ab_td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-ab-test.XXXXXX")"
+  local ab_spec_out="$ab_td/spec.json"
+  bash "$0" --coldstart-ab-spec 3 > "$ab_spec_out"
+  python3 - "$ab_spec_out" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["pairs_per_direction"] == 3 and d["total_pairs"] == 6, d
+PY
+  local ab_pass_json="$ab_td/pass.json"
+  local ab_fail_json="$ab_td/fail.json"
+  local ab_out_json="$ab_td/out.json"
+  cat > "$ab_pass_json" <<'JSON'
+{
+  "platform": "android",
+  "a": {"label": "base", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "b": {"label": "cand", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+  "pairs": [
+    {"order": "forward", "a": {"first_request_ms": 400}, "b": {"first_request_ms": 410}},
+    {"order": "reverse", "a": {"first_request_ms": 410}, "b": {"first_request_ms": 420}}
+  ]
+}
+JSON
+  cat > "$ab_fail_json" <<'JSON'
+{
+  "platform": "android",
+  "pairs": [
+    {"order": "forward", "a": {"first_request_ms": 400}, "b": {"first_request_ms": 480}},
+    {"order": "reverse", "a": {"first_request_ms": 410}, "b": {"first_request_ms": 490}}
+  ]
+}
+JSON
+  bash "$0" --ab-summary "$ab_pass_json" --ab-json-out "$ab_out_json" >/dev/null
+  bash "$0" --ab-summary - --ab-format json < "$ab_pass_json" | python3 -c 'import json, sys; d=json.load(sys.stdin); assert d["verdict"]=="PASS"'
+  local ab_fail_rc=0
+  bash "$0" --ab-summary "$ab_fail_json" --ab-format json >/dev/null 2>&1 || ab_fail_rc=$?
+  local ab_bad_spec_rc=0
+  bash "$0" --coldstart-ab-spec 3 --ab-threshold-ms nan >/dev/null 2>&1 || ab_bad_spec_rc=$?
+  local ab_empty_sum_rc=0 ab_empty_spec_rc=0
+  bash "$0" --ab-summary "$ab_pass_json" --ab-threshold-ms "" >/dev/null 2>&1 || ab_empty_sum_rc=$?
+  bash "$0" --coldstart-ab-spec 3 --ab-threshold-ms "" >/dev/null 2>&1 || ab_empty_spec_rc=$?
+  local ab_dir_err="$ab_td/dir-out.err"
+  local ab_dir_rc=0
+  bash "$0" --ab-summary "$ab_pass_json" --ab-json-out "$ab_td" >/dev/null 2>"$ab_dir_err" || ab_dir_rc=$?
+  if [ "$ab_fail_rc" -eq 0 ] || [ ! -s "$ab_out_json" ] || [ "$ab_bad_spec_rc" -eq 0 ] || \
+     [ "$ab_empty_sum_rc" -eq 0 ] || [ "$ab_empty_spec_rc" -eq 0 ] || \
+     [ "$ab_dir_rc" -eq 0 ] || grep -q "Traceback" "$ab_dir_err"; then
+    rm -rf "$ab_td"
+    echo "ERROR: --ab-summary CLI verification failed (fail_rc=$ab_fail_rc bad_spec_rc=$ab_bad_spec_rc empty_sum_rc=$ab_empty_sum_rc empty_spec_rc=$ab_empty_spec_rc dir_rc=$ab_dir_rc)" >&2
+    exit 1
+  fi
+  rm -rf "$ab_td"
+  echo "[self-test] PASS shell (ab-summary-and-spec-cli): --coldstart-ab-spec, stdin/file --ab-summary, invalid/empty threshold, and dir-write error verified"
 }
 
 run_rounds() {
@@ -2888,6 +3955,35 @@ case "$MODE" in
   self-test)
     run_py_engine self-test
     run_shell_self_tests
+    ;;
+  ab-summary)
+    ab_src="$AB_INPUT_PATH"
+    ab_tmp_in=""
+    if [ "$ab_src" = "-" ]; then
+      ab_tmp_in="$(mktemp "${TMPDIR:-/tmp}/zan-ab-stdin.XXXXXX")"
+      cat > "$ab_tmp_in"
+      ab_src="$ab_tmp_in"
+    fi
+    ab_args=("ab-summary" "$ab_src" "--format" "$AB_FORMAT")
+    if [ -n "$AB_THRESHOLD_MS" ]; then
+      ab_args+=("--threshold-ms" "$AB_THRESHOLD_MS")
+    fi
+    if [ -n "$AB_JSON_OUT" ]; then
+      ab_args+=("--json-out" "$AB_JSON_OUT")
+    fi
+    ab_rc=0
+    run_py_engine "${ab_args[@]}" || ab_rc=$?
+    if [ -n "$ab_tmp_in" ]; then
+      rm -f "$ab_tmp_in"
+    fi
+    exit "$ab_rc"
+    ;;
+  coldstart-ab-spec)
+    spec_args=("coldstart-ab-spec" "$AB_SPEC_PAIRS")
+    if [ -n "$AB_THRESHOLD_MS" ]; then
+      spec_args+=("--threshold-ms" "$AB_THRESHOLD_MS")
+    fi
+    run_py_engine "${spec_args[@]}"
     ;;
   android-apk)
     [ -n "$APK_PATH" ] || { echo "ERROR: --android-apk requires --apk <path>" >&2; exit 2; }
