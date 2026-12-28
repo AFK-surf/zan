@@ -21,6 +21,7 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/zan/zan_custom_shortcuts.h"
 #include "chrome/browser/ui/zan/zan_default_browser_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -427,7 +428,8 @@ void ZanOverlayWidget::ReplyToOverlay(int address, uint64_t request, bool ok,
 }
 
 bool ZanOverlayWidget::CanExecuteBrowserCommand(int command_id) const {
-  if (!browser_ || !IsShowing() || popup_owner_.generation != 0) {
+  if (!browser_ || !IsShowing() || popup_owner_.generation != 0 ||
+      IsShortcutRecordingActive()) {
     return false;
   }
   BrowserWindowInterface* target =
