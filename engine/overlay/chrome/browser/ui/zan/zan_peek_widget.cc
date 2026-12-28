@@ -27,10 +27,12 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+#include "chrome/browser/ui/status_bubble.h"
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_copy_url_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
@@ -1787,6 +1789,15 @@ bool ZanPeekWidget::EnsureWidget() {
   if (!widget_observations_.IsObservingSource(browser_widget)) {
     browser_widget_ = browser_widget;
     widget_observations_.AddObservation(browser_widget);
+  }
+  // (the link's address, up from the click: the page under Peek is not told that
+  // the pointer left it. Hide() alone keeps a long address and the timer that
+  // spells it out, and the page's next status would bring it back.)
+  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser_)) {
+    for (StatusBubble* bubble : view->GetStatusBubbles()) {
+      bubble->Hide();
+      bubble->SetURL(GURL());
+    }
   }
   return true;
 }
