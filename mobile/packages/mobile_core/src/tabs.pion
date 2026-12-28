@@ -119,10 +119,9 @@ fn tabs_find_idx(list : Array[MobileTab], id : String) -> Option[Int] {
 
 fn tabs_remove_at(list : Array[MobileTab], idx : Int) -> MobileTab {
   let removed = list[idx]
-  let out : Array[MobileTab] = []
-  for i in 0..<list.length() { if i != idx { out.push(list[i]) } }
-  list.clear()
-  for item in out { list.push(item) }
+  let last = list.length() - 1
+  for i in idx..<last { list[i] = list[i + 1] }
+  let _ = list.pop()
   removed
 }
 
@@ -182,19 +181,33 @@ pub fn TabManager::open_tab(self : TabManager, url : String, title : String, now
   tab
 }
 
+fn TabManager::activate_slot(self : TabManager, idx : Int, incognito : Bool, now_ms : Option[Int64]) -> MobileTab {
+  let list = if incognito { self.incognito_tabs } else { self.tabs }
+  let tab = match now_ms {
+    Some(ms) => {
+      let updated = MobileTab::{ ..list[idx], last_active_ms: ms }
+      list[idx] = updated
+      updated
+    }
+    None => list[idx]
+  }
+  self.incognito_mode = incognito
+  if incognito {
+    self.active_incognito_tab_id = Some(tab.id)
+  } else {
+    self.active_normal_tab_id = Some(tab.id)
+  }
+  self.active_tab_id = Some(tab.id)
+  tab
+}
+
 pub fn TabManager::select_tab(self : TabManager, id : String, now_ms : Int64) -> Bool {
   if tabs_find_idx(self.tabs, id) is Some(i) {
-    self.tabs[i] = MobileTab::{ ..self.tabs[i], last_active_ms: now_ms }
-    self.incognito_mode = false
-    self.active_normal_tab_id = Some(id)
-    self.active_tab_id = Some(id)
+    let _ = self.activate_slot(i, false, Some(now_ms))
     return true
   }
   if tabs_find_idx(self.incognito_tabs, id) is Some(i) {
-    self.incognito_tabs[i] = MobileTab::{ ..self.incognito_tabs[i], last_active_ms: now_ms }
-    self.incognito_mode = true
-    self.active_incognito_tab_id = Some(id)
-    self.active_tab_id = Some(id)
+    let _ = self.activate_slot(i, true, Some(now_ms))
     return true
   }
   false
@@ -202,33 +215,39 @@ pub fn TabManager::select_tab(self : TabManager, id : String, now_ms : Int64) ->
 
 ///| Updates passive page metadata (URL/title/back state) without refreshing `last_active_ms`.
 pub fn TabManager::update_tab_nav(self : TabManager, id : String, url : String, title : String, can_go_back : Bool) -> Bool {
-  for list in [self.tabs, self.incognito_tabs] {
-    if tabs_find_idx(list, id) is Some(i) {
-      list[i] = MobileTab::{ ..list[i], url, title, can_go_back }
-      return true
-    }
+  if tabs_find_idx(self.tabs, id) is Some(i) {
+    self.tabs[i] = MobileTab::{ ..self.tabs[i], url, title, can_go_back }
+    return true
+  }
+  if tabs_find_idx(self.incognito_tabs, id) is Some(i) {
+    self.incognito_tabs[i] = MobileTab::{ ..self.incognito_tabs[i], url, title, can_go_back }
+    return true
   }
   false
 }
 
 ///| Refreshes `last_active_ms` on an explicit user action (such as submitting navigation or retrying).
 pub fn TabManager::touch_tab(self : TabManager, id : String, now_ms : Int64) -> Bool {
-  for list in [self.tabs, self.incognito_tabs] {
-    if tabs_find_idx(list, id) is Some(i) {
-      list[i] = MobileTab::{ ..list[i], last_active_ms: now_ms }
-      return true
-    }
+  if tabs_find_idx(self.tabs, id) is Some(i) {
+    self.tabs[i] = MobileTab::{ ..self.tabs[i], last_active_ms: now_ms }
+    return true
+  }
+  if tabs_find_idx(self.incognito_tabs, id) is Some(i) {
+    self.incognito_tabs[i] = MobileTab::{ ..self.incognito_tabs[i], last_active_ms: now_ms }
+    return true
   }
   false
 }
 
 ///| Clears `can_go_back` (e.g. when a tab's backing renderer exits or has no live slot) without altering URL, title, or `last_active_ms`.
 pub fn TabManager::clear_can_go_back(self : TabManager, id : String) -> Bool {
-  for list in [self.tabs, self.incognito_tabs] {
-    if tabs_find_idx(list, id) is Some(i) {
-      if list[i].can_go_back { list[i] = MobileTab::{ ..list[i], can_go_back: false } }
-      return true
-    }
+  if tabs_find_idx(self.tabs, id) is Some(i) {
+    if self.tabs[i].can_go_back { self.tabs[i] = MobileTab::{ ..self.tabs[i], can_go_back: false } }
+    return true
+  }
+  if tabs_find_idx(self.incognito_tabs, id) is Some(i) {
+    if self.incognito_tabs[i].can_go_back { self.incognito_tabs[i] = MobileTab::{ ..self.incognito_tabs[i], can_go_back: false } }
+    return true
   }
   false
 }
@@ -299,19 +318,64 @@ pub fn TabManager::swipe_right(self : TabManager, id : String, now_ms : Int64) -
   SwipeRightOutcome::NoOp
 }
 
-fn tabs_tab_to_json(t : MobileTab) -> json::JsonValue {
-  let fs : Array[json::JsonField] = [
-    json::field("id", json::JsonValue::JStr(t.id)),
-    json::field("url", json::JsonValue::JStr(t.url)),
-    json::field("title", json::JsonValue::JStr(t.title)),
-    json::field("last_active_ms", json::JsonValue::JInt(t.last_active_ms)),
-  ]
-  if t.archived_at_ms is Some(ms) { fs.push(json::field("archived_at_ms", json::JsonValue::JInt(ms))) }
-  if t.space_id is Some(sid) { fs.push(json::field("space_id", json::JsonValue::JStr(sid))) }
-  json::JsonValue::JObj(fs)
+fn tabs_write_tab_json(sb : StringBuilder, t : MobileTab) -> Unit {
+  sb.write_string("{\"id\":")
+  json::write_json_string(sb, t.id)
+  sb.write_string(",\"url\":")
+  json::write_json_string(sb, t.url)
+  sb.write_string(",\"title\":")
+  json::write_json_string(sb, t.title)
+  sb.write_string(",\"last_active_ms\":")
+  sb.write_string(t.last_active_ms.to_string())
+  if t.archived_at_ms is Some(ms) {
+    sb.write_string(",\"archived_at_ms\":")
+    sb.write_string(ms.to_string())
+  }
+  if t.space_id is Some(sid) {
+    sb.write_string(",\"space_id\":")
+    json::write_json_string(sb, sid)
+  }
+  sb.write_string("}")
 }
 
-fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -> Result[Array[MobileTab], String] {
+fn tabs_write_snapshot_json(self : TabManager, sb : StringBuilder) -> Unit {
+  sb.write_string("{\"tabs\":[")
+  let mut first = true
+  for t in self.tabs {
+    if !t.incognito {
+      if !first { sb.write_string(",") }
+      first = false
+      tabs_write_tab_json(sb, t)
+    }
+  }
+  sb.write_string("],\"archived_tabs\":[")
+  first = true
+  for t in self.archived_tabs {
+    if !t.incognito {
+      if !first { sb.write_string(",") }
+      first = false
+      tabs_write_tab_json(sb, t)
+    }
+  }
+  sb.write_string("],\"active_tab_id\":")
+  match self.active_normal_tab_id {
+    Some(id) if tabs_find_idx(self.tabs, id) is Some(_) => json::write_json_string(sb, id)
+    _ => sb.write_string("null")
+  }
+  sb.write_string(",\"settings\":{\"open_to\":")
+  json::write_json_string(sb, self.settings.open_to.key())
+  sb.write_string(",\"search_engine\":")
+  json::write_json_string(sb, self.settings.search_engine.key())
+  sb.write_string(",\"archive_after\":")
+  json::write_json_string(sb, self.settings.archive_after.key())
+  sb.write_string(",\"sync_feature_enabled\":")
+  sb.write_string(if self.settings.sync_feature_enabled { "true" } else { "false" })
+  sb.write_string("},\"next_id\":")
+  sb.write_string(self.next_id.to_string())
+  sb.write_string("}")
+}
+
+fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Map[String, Bool]) -> Result[Array[MobileTab], String] {
   let out : Array[MobileTab] = []
   let items = match json::obj_get(doc, key) {
     Some(json::JsonValue::JArr(a)) => a
@@ -320,10 +384,12 @@ fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -
   }
   for it in items {
     if json::obj_get(it, "incognito") is Some(v) && json::as_bool(v).unwrap_or(false) { continue }
+    let sid = tabs_str(it, "space_id")
+    if sid == Some(INCOGNITO_SPACE_ID) { continue }
     let (id, url, title) = (tabs_str(it, "id"), tabs_str(it, "url"), tabs_str(it, "title"))
-    if id is Some(i) && i != "" && !i.starts_with("incog-") && !seen.contains(i) && url is Some(u) && title is Some(ti) {
-      seen.push(i)
-      out.push(MobileTab::{ id: i, url: u, title: ti, incognito: false, can_go_back: false, last_active_ms: tabs_int(it, "last_active_ms").unwrap_or(0L), archived_at_ms: tabs_int(it, "archived_at_ms"), space_id: tabs_str(it, "space_id") })
+    if id is Some(i) && i != "" && !i.starts_with("incog-") && seen.get(i).is_none() && url is Some(u) && title is Some(ti) {
+      seen.set(i, true)
+      out.push(MobileTab::{ id: i, url: u, title: ti, incognito: false, can_go_back: false, last_active_ms: tabs_int(it, "last_active_ms").unwrap_or(0L), archived_at_ms: tabs_int(it, "archived_at_ms"), space_id: sid })
     }
   }
   Ok(out)
@@ -331,31 +397,12 @@ fn tabs_decode_list(doc : json::JsonValue, key : String, seen : Array[String]) -
 
 ///| Serializes normal tabs, archived tabs, and settings. Incognito tabs are NEVER persisted.
 pub fn TabManager::snapshot_json(self : TabManager) -> String {
-  let normal_arr : Array[json::JsonValue] = []
-  for t in self.tabs { if !t.incognito { normal_arr.push(tabs_tab_to_json(t)) } }
-  let archived_arr : Array[json::JsonValue] = []
-  for t in self.archived_tabs { if !t.incognito { archived_arr.push(tabs_tab_to_json(t)) } }
-  let active_normal = match self.active_normal_tab_id {
-    Some(id) if tabs_find_idx(self.tabs, id) is Some(_) => json::JsonValue::JStr(id)
-    _ => json::JsonValue::JNull
-  }
-  let settings_obj = json::JsonValue::JObj([
-    json::field("open_to", json::JsonValue::JStr(self.settings.open_to.key())),
-    json::field("search_engine", json::JsonValue::JStr(self.settings.search_engine.key())),
-    json::field("archive_after", json::JsonValue::JStr(self.settings.archive_after.key())),
-    json::field("sync_feature_enabled", json::JsonValue::JBool(self.settings.sync_feature_enabled)),
-  ])
-  json::stringify(json::JsonValue::JObj([
-    json::field("tabs", json::JsonValue::JArr(normal_arr)),
-    json::field("archived_tabs", json::JsonValue::JArr(archived_arr)),
-    json::field("active_tab_id", active_normal),
-    json::field("settings", settings_obj),
-    json::field("next_id", json::JsonValue::JInt(self.next_id.to_int64())),
-  ]))
+  let sb = StringBuilder::new()
+  tabs_write_snapshot_json(self, sb)
+  sb.to_string()
 }
 
-pub fn TabManager::from_snapshot_json(raw : String) -> Result[TabManager, String] {
-  let doc = match json::parse(raw) { Ok(v) => v; Err(e) => return Err(e) }
+fn tabs_from_snapshot_value(doc : json::JsonValue) -> Result[TabManager, String] {
   guard doc is json::JsonValue::JObj(_) else { return Err("snapshot root must be object") }
   let settings = match json::obj_get(doc, "settings") {
     Some(s) if s is json::JsonValue::JObj(_) => MobileSettings::{
@@ -370,25 +417,35 @@ pub fn TabManager::from_snapshot_json(raw : String) -> Result[TabManager, String
     Some(_) => return Err("snapshot settings must be object")
     None => MobileSettings::default()
   }
-  let seen : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
   let tabs = tabs_decode_list(doc, "tabs", seen)?
   let archived_tabs = tabs_decode_list(doc, "archived_tabs", seen)?
   let mut max_seen = 0
-  for list in [tabs, archived_tabs] {
-    for t in list {
-      if t.id.starts_with("tab-") {
-        if t.id.slice(4, t.id.length()).to_int() is Some(n) && n > max_seen { max_seen = n }
-      }
+  for t in tabs {
+    if t.id.starts_with("tab-") {
+      if t.id.slice(4, t.id.length()).to_int() is Some(n) && n > max_seen { max_seen = n }
+    }
+  }
+  for t in archived_tabs {
+    if t.id.starts_with("tab-") {
+      if t.id.slice(4, t.id.length()).to_int() is Some(n) && n > max_seen { max_seen = n }
     }
   }
   let decoded_next = tabs_int(doc, "next_id").unwrap_or(1L).to_int()
-  let mut next_id = if decoded_next > max_seen + 1 { decoded_next } else { max_seen + 1 }
+  let min_next = if max_seen < 2147483647 { max_seen + 1 } else { 1 }
+  let mut next_id = if decoded_next > min_next { decoded_next } else { min_next }
   if next_id < 1 { next_id = 1 }
-  let active_normal_tab_id = tabs_valid_id(tabs, tabs_str(doc, "active_tab_id"))
+  let active_normal = tabs_valid_id(tabs, tabs_str(doc, "active_tab_id"))
   Ok(TabManager::{
-    tabs, incognito_tabs: [], archived_tabs, active_tab_id: active_normal_tab_id, incognito_mode: false, settings,
-    active_normal_tab_id, active_incognito_tab_id: None, next_id, next_incognito_id: 1,
+    tabs, archived_tabs, incognito_tabs: [],
+    active_tab_id: active_normal, active_normal_tab_id: active_normal, active_incognito_tab_id: None,
+    incognito_mode: false, settings, next_id, next_incognito_id: 1,
   })
+}
+
+pub fn TabManager::from_snapshot_json(raw : String) -> Result[TabManager, String] {
+  let doc = match json::parse(raw) { Ok(v) => v; Err(e) => return Err(e) }
+  tabs_from_snapshot_value(doc)
 }
 
 ///| Restores normal tabs, archived tabs, and settings from a decoded snapshot while leaving
