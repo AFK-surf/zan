@@ -91,6 +91,7 @@ fn new_folder_answered(store : SidebarStore, ok : Bool) -> Unit {
 ///| Opens the New Folder row under `parent_id` ("": after the last folder), or a live folder's, whose field takes a
 ///| feed's address (`live`): its room opens as a tab's does.
 fn new_folder_open_row(store : SidebarStore, parent_id : String, live~ : Bool = false) -> Unit {
+  if store.rail_in_place.untracked() && store.rail_mode.untracked() != shell_ui::RailMode::Pinned { return }
   shell_ui::shell_tab_list_transition(fn() {
     zan_close_inline_creators(store)
     store.new_folder_landing.set(None)

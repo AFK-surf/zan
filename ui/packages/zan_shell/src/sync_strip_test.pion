@@ -570,3 +570,79 @@ test "sync strip: narrow tooltip inherits sidebar Escape cancellation before 500
   })
   lg::set_dark(appearance)
 }
+
+test "sync strip under railInPlace: 148pt IconOnly stays inside 52pt rail column and right-side hover gates trailing action on ends_free" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let mk_rail = fn(state : String, fails : Int, pres : String, ew : Int, side : String) -> String {
+      let base = ss_snapshot_json(state~, consecutive_failures=fails, sidebar_w=ew, presentation=pres)
+      let extra = "\"railInPlace\":true,\"sidebarExpandedWidth\":\{ew},\"sidebarSide\":\"\{side}\",\"sidebarSidePref\":\"\{side}\",\"topToolbarVisible\":true,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true},"
+      base.replace("\"windowId\":", extra + "\"windowId\":")
+    }
+    // 1. 148pt narrow expanded width in resting 52pt rail -> IconOnly tier must align icon inside [0, 52] column.
+    let s148 = SidebarStore::new(19213, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s148.apply_snapshot(parse_snapshot_json(mk_rail("paused_reauth", 0, "rail", 148, "left")))
+    let t148 = ss_tester(s148, 52.0)
+    t148.run_for(250.0)
+    t148.draw()
+    let grp148 = t148.get(view::Role::Group, label="Sync").rect
+    let mut icon_shapes_in_rail = 0
+    for c in t148.drawn_cut() {
+      let (_kind, rx, ry, rw, rh, clip) = c
+      if rw > 0.0 && rw <= 20.0 && rh > 0.0 && rh <= 20.0 &&
+        ry >= grp148.1 - 1.0 && ry + rh <= grp148.1 + grp148.3 + 1.0 {
+        debug_assert(
+          rx >= 14.0 && rx + rw <= 38.0 && rx >= clip.0 - 0.5 && rx + rw <= clip.0 + clip.2 + 0.5,
+          "148pt rail IconOnly sync icon shape escaped 52pt column: rx=\{rx} rw=\{rw} clip=(\{clip.0},\{clip.2})",
+        )
+        icon_shapes_in_rail += 1
+      }
+    }
+    debug_assert(icon_shapes_in_rail > 0, "148pt rail IconOnly sync icon must draw visible shapes inside 52pt rail column")
+    t148.dispose()
+
+    // 2. Right-side hover (244pt) with stationary pointer in right 52pt column gates trailing action on ends_free.
+    for pair in [("paused_reauth", 0, "Sign in again", "syncSignIn:{}"), ("error", 2, "Retry", "syncNow:{}")] {
+      let (st_name, fails, btn_label, want_rpc) = pair
+      let calls : Array[String] = []
+      let sr = SidebarStore::new(
+        19214,
+        fn(m, p) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } },
+        fn(_, _, _, _) { () },
+      )
+      sr.apply_snapshot(parse_snapshot_json(mk_rail(st_name, fails, "rail", 244, "right")))
+      let tr = ss_tester(sr, 244.0)
+      tr.run_for(250.0)
+      tr.draw()
+      let grp = tr.get(view::Role::Group, label="Sync").rect
+      let sy = grp.1 + grp.3 * 0.5
+      // Pointer rests inside the right 52pt rail column (x = 224) as Hover expands.
+      tr.move_to(224.0, sy)
+      sr.apply_snapshot(parse_snapshot_json(mk_rail(st_name, fails, "floating", 244, "right")))
+      tr.run_for(400.0)
+      tr.draw()
+      debug_assert(
+        tr.query(view::Role::Button, label=btn_label) is None,
+        "right-side hover with stationary pointer must gate '\{btn_label}' via ends_free",
+      )
+      calls.clear()
+      tr.press_at(224.0, sy)
+      tr.release(224.0, sy)
+      tr.run_for(50.0)
+      debug_assert(!calls.contains(want_rpc), "stationary right-edge click must not invoke \{want_rpc}, got " + calls.join(", "))
+      // Moving pointer off the right 52pt column unlocks ends_free and allows clicking the trailing action.
+      tr.move_to(120.0, sy)
+      tr.run_for(50.0)
+      tr.draw()
+      debug_assert(
+        tr.query(view::Role::Button, label=btn_label) is Some(_),
+        "moving off right rail column must unlock '\{btn_label}'",
+      )
+      calls.clear()
+      tr.click(view::Role::Button, label=btn_label)
+      debug_assert(calls.contains(want_rpc), "unlocked '\{btn_label}' click must invoke \{want_rpc}, got " + calls.join(", "))
+      tr.dispose()
+    }
+  })
+  lg::set_dark(appearance)
+}

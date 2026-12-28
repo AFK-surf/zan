@@ -119,7 +119,7 @@ static int selftest_kb, selftest_kind = KINDS, selftest_blind, readings;
 // `malloc_zone_statistics` fields are diagnostic observability), read before stretch 1 (`stretch` 0) or after stretch
 // `stretch` of the first or second measurement of a surface (with ZAN_LEAK_BOTH=1, or a short-mode long confirmation,
 // the long form's are the third and fourth). A reading that fails ends the run: taken as 0 it made every slope 0, and a pass.
-static double read_mem_kb(int kind, int measurement, int stretch, ZanLeakMemSnap *snap_out) {
+static double read_mem_kb(const char *label, int measurement, int stretch, ZanLeakMemSnap *snap_out) {
   task_vm_info_data_t info;
   memset(&info, 0, sizeof(info));
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -127,7 +127,7 @@ static double read_mem_kb(int kind, int measurement, int stretch, ZanLeakMemSnap
   if (++readings == selftest_blind) kr = KERN_FAILURE;
   if (kr != KERN_SUCCESS || count < TASK_VM_INFO_REV1_COUNT || info.phys_footprint == 0) {
     die(5, "%s: the process's memory could not be read %s stretch %d of measurement %d (task_info returned %d)",
-        kind_names[kind], stretch ? "after" : "before", stretch ? stretch : 1, measurement, kr);
+        label, stretch ? "after" : "before", stretch ? stretch : 1, measurement, kr);
   }
   double phys = (double)info.phys_footprint / 1024.0;
   if (snap_out) {
@@ -170,7 +170,7 @@ static int env_kind(const char *name) {
   die(2, "%s=%s is not sidebar, overlay or toast", name, v);
 }
 
-static NSString *snapshot(int kind) {
+static NSString *snapshot(int kind, const char *rail_pres) {
   if (kind == TOAST) return @"{\"toastOnly\":true,\"toast\":{\"message\":\"Link copied to the clipboard\",\"pad\":8}}";
   NSMutableString *s = [NSMutableString string];
   [s appendString:@"{\"windowId\":\"gate\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":150,"
@@ -179,6 +179,12 @@ static NSString *snapshot(int kind) {
                    "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],"
                    "\"favorites\":[{\"id\":\"f1\",\"title\":\"GitHub\",\"url\":\"https://github.com\"},"
                    "{\"id\":\"f2\",\"title\":\"Linear\",\"url\":\"https://linear.app\"}],"];
+  if (rail_pres) {
+    [s appendFormat:@"\"topToolbarVisible\":true,\"sidebarPresentation\":\"%s\",\"collapsedIconRailPref\":true,"
+                     "\"collapsedIconRailWidth\":52,\"railInPlace\":true,\"sidebarExpandedWidth\":240,"
+                     "\"sidebarSide\":\"left\",\"sidebarSidePref\":\"left\",\"windowWidth\":1100,\"windowHeight\":800,"
+                     "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true},", rail_pres];
+  }
   if (kind == OVERLAY) {
     [s appendString:@"\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},"];
   }
@@ -211,8 +217,8 @@ static int on_enqueue(void *ctx, ZanRemoteLease lease, void *data, uint32_t flag
   return 1;
 }
 
-// One attach, a remote frame packet with the snapshot, retire, detach.
-static void one_round(NSWindow *win, int kind, NSString *snap) {
+// One attach, one or more snapshots producing remote frame packets, retire, detach.
+static void one_round(NSWindow *win, int kind, BOOL allow_selftest, NSArray<NSString *> *snaps) {
   @autoreleasepool {
     const char *name = kind_names[kind];
     int sid = remote_api->attach(name, (uint32_t)strlen(name), kind == SIDEBAR ? 0 : 1, &vt, "gate");
@@ -224,17 +230,19 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
     if (!remote_api->resize(sid, bounds.size.width, bounds.size.height, 2.0)) {
       die(4, "%s resize failed", name);
     }
-    const char *json = snap.UTF8String;
-    remote_api->snapshot(sid, json, (uint32_t)strlen(json));
-    expected_sid = sid;
-    packet_received = NO;
-    remote_api->invalidate(sid);
-    double now_ms = NSProcessInfo.processInfo.systemUptime * 1000.0;
-    if (!remote_api->tick(now_ms) || !packet_received) {
-      die(4, "%s did not produce a remote frame packet", name);
+    for (NSString *snap in snaps) {
+      const char *json = snap.UTF8String;
+      remote_api->snapshot(sid, json, (uint32_t)strlen(json));
+      expected_sid = sid;
+      packet_received = NO;
+      remote_api->invalidate(sid);
+      double now_ms = NSProcessInfo.processInfo.systemUptime * 1000.0;
+      if (!remote_api->tick(now_ms) || !packet_received) {
+        die(4, "%s did not produce a remote frame packet", name);
+      }
+      remote_api->retire(last_lease, 0);
+      expected_sid = 0;
     }
-    remote_api->retire(last_lease, 0);
-    expected_sid = 0;
     [box removeFromSuperview];
     remote_api->detach(sid);
     // Run ready cleanup work without sleeping. Bound the drain in case sources keep firing.
@@ -242,7 +250,7 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
       if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true) != kCFRunLoopRunHandledSource) break;
     }
   }
-  if (selftest_kb > 0 && (selftest_kind == KINDS || selftest_kind == kind)) {
+  if (allow_selftest && selftest_kb > 0 && (selftest_kind == KINDS || selftest_kind == kind)) {
     // (kept on a chain the compiler cannot see the end of, or it would drop the allocation)
     size_t bytes = (size_t)selftest_kb * 1024;
     void **p = malloc(bytes);
@@ -265,18 +273,18 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
 
 // Three stretches of `stretch` rounds with symmetric `quiesce_sec` before stretch 1 and after every stretch:
 // each one's KB a round into `slope`; returns the smallest of them.
-static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int measurement,
-                      double quiesce_sec, double slope[STRETCHES], ZanLeakMemDiag *diag_out) {
+static double measure(NSWindow *win, int kind, const char *label, BOOL allow_selftest, NSArray<NSString *> *snaps,
+                      int stretch, int measurement, double quiesce_sec, double slope[STRETCHES], ZanLeakMemDiag *diag_out) {
   double least = 0;
   ZanLeakMemSnap start_snap, end_snap;
   memset(&start_snap, 0, sizeof(start_snap));
   memset(&end_snap, 0, sizeof(end_snap));
   pump(quiesce_sec);
-  double before = read_mem_kb(kind, measurement, 0, &start_snap);
+  double before = read_mem_kb(label, measurement, 0, &start_snap);
   for (int s = 0; s < STRETCHES; s++) {
-    for (int k = 0; k < stretch; k++) one_round(win, kind, snap);
+    for (int k = 0; k < stretch; k++) one_round(win, kind, allow_selftest, snaps);
     pump(quiesce_sec);
-    double after = read_mem_kb(kind, measurement, s + 1, s == STRETCHES - 1 ? &end_snap : NULL);
+    double after = read_mem_kb(label, measurement, s + 1, s == STRETCHES - 1 ? &end_snap : NULL);
     slope[s] = (after - before) / (double)stretch;
     if (s == 0 || slope[s] < least) least = slope[s];
     before = after;
@@ -292,32 +300,35 @@ static double measure(NSWindow *win, int kind, NSString *snap, int stretch, int 
 typedef struct {
   NSWindow *__unsafe_unretained win;
   int kind;
-  NSString *__unsafe_unretained snap;
+  const char *label;
+  BOOL allow_selftest;
+  NSArray<NSString *> *__unsafe_unretained snaps;
 } MeasureCtx;
 
 static void measure_cb(void *ctx, int stretch, int measurement, double quiesce_sec,
                        double slopes[ZAN_LEAK_STRETCHES], ZanLeakMemDiag *diag_out) {
   MeasureCtx *mc = (MeasureCtx *)ctx;
-  (void)measure(mc->win, mc->kind, mc->snap, stretch, measurement, quiesce_sec, slopes, diag_out);
+  (void)measure(mc->win, mc->kind, mc->label, mc->allow_selftest, mc->snaps, stretch, measurement, quiesce_sec, slopes, diag_out);
 }
 
 // One form judged on a surface whose window has had its warm rounds (delegates judgment, long confirmation,
 // and JSON/stderr formatting to `appkit_leak_judge.h`). Returns YES when the surface fails.
-static BOOL judge(NSWindow *win, int kind, NSString *snap, int stretch, double limit, int measurement,
+static BOOL judge(NSWindow *win, int kind, const char *label, BOOL allow_selftest, NSArray<NSString *> *snaps,
+                  int stretch, double limit, int measurement,
                   BOOL confirm_long, NSMutableString *out, NSMutableString *long_out, BOOL *ran_confirm_pass_out) {
-  MeasureCtx ctx = {win, kind, snap};
+  MeasureCtx ctx = {win, kind, label, allow_selftest, snaps};
   char json_storage[4096], long_json_storage[4096], msg_storage[4096];
   ZanLeakStrBuf json_buf, long_json_buf, msg_buf;
   zan_leak_buf_init(&json_buf, json_storage, sizeof(json_storage));
   zan_leak_buf_init(&long_json_buf, long_json_storage, sizeof(long_json_storage));
   zan_leak_buf_init(&msg_buf, msg_storage, sizeof(msg_storage));
   bool ran_confirm_pass = false;
-  bool over = zan_leak_judge_surface(measure_cb, &ctx, kind_names[kind], stretch, limit, measurement,
+  bool over = zan_leak_judge_surface(measure_cb, &ctx, label, stretch, limit, measurement,
                                      confirm_long ? true : false, out.length > 0, &json_buf, &msg_buf,
                                      long_out != nil && long_out.length > 0,
                                      long_out != nil ? &long_json_buf : NULL, &ran_confirm_pass);
   if (json_buf.truncated || long_json_buf.truncated || msg_buf.truncated) {
-    die(5, "%s: leak gate output buffer truncated", kind_names[kind]);
+    die(5, "%s: leak gate output buffer truncated", label);
   }
   if (msg_buf.len > 0) fputs(msg_buf.data, stderr);
   [out appendFormat:@"%s", json_buf.data];
@@ -379,8 +390,24 @@ int main(int argc, const char **argv) {
     // (with ZAN_LEAK_BOTH=1, `stretch` and `limit` are the short form's; the long form uses LONG_STRETCH / LONG_LIMIT_KB)
     NSMutableString *out = [NSMutableString string], *out_long = [NSMutableString string];
     BOOL ok = YES, ok_long = YES;
-    for (int kind = 0; kind < KINDS; kind++) {
+    // Run legacy `sidebar`, `overlay`, `toast` first (preserving exact reading indices for `ZAN_LEAK_SELFTEST_BLIND`),
+    // then judge `sidebar_rail` independently (no alternating dilution, window width matches `sidebarExpandedWidth: 240`).
+    typedef struct {
+      int kind;
+      const char *label;
+      BOOL rail_path;
+    } GateCase;
+    static const GateCase cases[] = {
+      {SIDEBAR, "sidebar", NO},
+      {OVERLAY, "overlay", NO},
+      {TOAST, "toast", NO},
+      {SIDEBAR, "sidebar_rail", YES},
+    };
+    const int ncases = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int ci = 0; ci < ncases; ci++) {
+      int kind = cases[ci].kind;
       if (only != KINDS && kind != only) continue;
+      BOOL allow_selftest = !cases[ci].rail_path;
       NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, sizes[kind].width, sizes[kind].height)
                                                   styleMask:NSWindowStyleMaskBorderless
                                                     backing:NSBackingStoreBuffered
@@ -391,13 +418,15 @@ int main(int argc, const char **argv) {
       win.ignoresMouseEvents = YES;
       win.hasShadow = NO;
       [win orderBack:nil];
-      NSString *snap = snapshot(kind);
-      for (int k = 0; k < warm; k++) one_round(win, kind, snap);
+      NSArray<NSString *> *snaps = cases[ci].rail_path
+          ? @[snapshot(kind, "pinned"), snapshot(kind, "rail"), snapshot(kind, "floating")]
+          : @[snapshot(kind, NULL)];
+      for (int k = 0; k < warm; k++) one_round(win, kind, allow_selftest, snaps);
       BOOL ran_confirm_pass = NO;
-      if (judge(win, kind, snap, stretch, limit, 1, confirm_long, out, is_both ? out_long : nil, &ran_confirm_pass)) {
+      if (judge(win, kind, cases[ci].label, allow_selftest, snaps, stretch, limit, 1, confirm_long, out, is_both ? out_long : nil, &ran_confirm_pass)) {
         ok = NO;
       } else if (is_both && !ran_confirm_pass &&
-                 judge(win, kind, snap, ZAN_LEAK_LONG_STRETCH, ZAN_LEAK_LONG_LIMIT_KB, 3, NO, out_long, nil, NULL)) {
+                 judge(win, kind, cases[ci].label, allow_selftest, snaps, ZAN_LEAK_LONG_STRETCH, ZAN_LEAK_LONG_LIMIT_KB, 3, NO, out_long, nil, NULL)) {
         // (the long form on the same window, warm and settled: only for a surface the short form passed without
         // already clearing long confirmation, so one surface never has two FAIL lines or double-runs 1200 rounds)
         ok_long = NO;

@@ -123,3 +123,224 @@ test "Library push: while the host shows the push (the surface 416pt, the sideba
     t.dispose()
   })
 }
+
+test "Library right side: never pushes page and lays out all 4 sections within 244pt in pinned and floating" {
+  with_zan_test_globals(fn() {
+    let sections = ["Downloads", "Spaces", "Boosts", "Archived Tabs"]
+    for pres in ["pinned", "floating"] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(
+        5710,
+        fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } },
+        fn(_, _, _, _) { () },
+      )
+      let extra = ",\"hostCaps\":{\"sidebarPushV1\":true,\"collapsedIconRailV1\":true," +
+        "\"railInPlaceV1\":true,\"sidebarSideV1\":true},\"railInPlace\":true," +
+        "\"sidebarSide\":\"right\",\"sidebarSidePref\":\"right\"," +
+        "\"sidebarExpandedWidth\":244,\"sidebarWidth\":244," +
+        "\"topToolbarVisible\":true,\"sidebarPresentation\":\"\{pres}\"," +
+        "\"windowWidth\":1280,\"windowHeight\":720"
+      store.apply_snapshot(lib_snapshot(extra~))
+      let root : signals::Ref[Array[view::View]] = signals::ref_new([])
+      let t = lib_push_tester(store, 244.0, root)
+      t.draw()
+      lib_open(t)
+      debug_assert(store.library_open.get(), "\{pres}: Library opens on right side")
+      debug_assert(
+        lib_push_calls(calls).length() == 0 && store.library_push.get() == 0,
+        "\{pres}: right side must never request setSidebarPush, got " + calls.join(" "),
+      )
+      for sec in sections {
+        t.click(view::Role::Button, label=sec)
+        t.run_for(300.0)
+        t.draw()
+        let (lx, _, lw, _) = t.get(view::Role::Group, label="Library").rect
+        debug_assert(
+          lx >= -0.5 && lx + lw <= 244.5,
+          "\{pres} \{sec}: Library group exceeds 244pt surface: x=\{lx} w=\{lw}",
+        )
+        for r in t.drawn_rect_corners() {
+          let (rx, _, rw, _, rc, _) = r
+          if (rc & 0xFFL) > 0L && rw > 0.0 {
+            debug_assert(
+              rx >= -1.0 && rx + rw <= 245.0,
+              "\{pres} \{sec}: drawn rect overflows 244pt right surface: x=\{rx} w=\{rw}",
+            )
+          }
+        }
+        for g in t.drawn_glyphs() {
+          debug_assert(
+            g.0 >= -1.0 && g.0 <= 245.0,
+            "\{pres} \{sec}: glyph x=\{g.0} overflows 244pt right surface",
+          )
+        }
+      }
+      debug_assert(
+        lib_push_calls(calls).length() == 0,
+        "\{pres}: visiting all 4 sections must never call setSidebarPush",
+      )
+      t.dispose()
+    }
+  })
+}
+
+test "Library push under railInPlace: converges stably across 244->344->418, extended region is clickable, shadowRoom passes through, and left<->right switch clears cleanly" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(
+      5711,
+      fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } },
+      fn(_, _, _, _) { () },
+    )
+    let mk = fn(side : String, docked : Int, room : Int) -> SidebarSnapshot {
+      let push = if docked > 0 { ",\"sidebarPushDocked\":\{docked}" } else { "" }
+      let extra = ",\"hostCaps\":{\"sidebarPushV1\":true,\"collapsedIconRailV1\":true," +
+        "\"railInPlaceV1\":true,\"sidebarSideV1\":true},\"railInPlace\":true," +
+        "\"sidebarSide\":\"\{side}\",\"sidebarSidePref\":\"\{side}\"," +
+        "\"sidebarExpandedWidth\":244,\"sidebarWidth\":244,\"trailingSeamInset\":9," +
+        "\"shadowRoom\":\{room},\"topToolbarVisible\":true,\"sidebarPresentation\":\"pinned\"," +
+        "\"windowWidth\":1280,\"windowHeight\":720" + push
+      lib_snapshot(extra~)
+    }
+    store.apply_snapshot(mk("left", 0, 0))
+    let root : signals::Ref[Array[view::View]] = signals::ref_new([])
+    let t = lib_push_tester(store, 244.0, root)
+    t.draw()
+    lib_open(t)
+    debug_assert(
+      lib_push_calls(calls) == ["setSidebarPush:{\"extra\":174}"],
+      "initial railInPlace push want must be 416 - 242 = 174, got " + calls.join(" "),
+    )
+    // Host widens surface step-by-step (244 -> 344 -> 418) with sidebarPushDocked=244:
+    // sidebar_content_w stays 242 and setSidebarPush never diverges.
+    for sw in [344.0, 418.0] {
+      t.resize_next(sw, 720.0)
+      store.apply_snapshot(mk("left", 244, 0))
+      t.run_for(50.0)
+      t.draw()
+      let cw = store.sidebar_content_w(root.v[0])
+      debug_assert((cw - 242.0).abs() < 0.1, "sw=\{sw}: sidebar_content_w must stay 242, got \{cw}")
+      debug_assert(
+        lib_push_calls(calls) == ["setSidebarPush:{\"extra\":174}"],
+        "sw=\{sw}: setSidebarPush must converge without diverging, got " + calls.join(" "),
+      )
+    }
+    let (lx, _, lw, _) = t.get(view::Role::Group, label="Library").rect
+    debug_assert(lx == 0.0 && (lw - 416.0).abs() <= 0.5, "Library group must span [0, 416], got x=\{lx} w=\{lw}")
+    // Extended region [244, 418] is drawn and interactive (clicking search input past x=244 focuses it).
+    let (sx, sy, sw_f, sh_f) = t.get(view::Role::TextField, label="Search Library").rect
+    debug_assert(sx + sw_f > 300.0, "search field must extend past 244pt into pushed area: x=\{sx} w=\{sw_f}")
+    let click_x = if sx + sw_f - 16.0 > 260.0 { sx + sw_f - 16.0 } else { 260.0 }
+    t.press_at(click_x, sy + sh_f / 2.0)
+    t.release(click_x, sy + sh_f / 2.0)
+    t.type_text("z")
+    t.run_for(30.0)
+    let typed = t.get(view::Role::TextField, label="Search Library").value
+    debug_assert(typed == "z", "extended region [244, 418] must accept pointer clicks, got value='\{typed}'")
+    // With shadowRoom=40 on a 458pt surface, hit_rects covers [0, 418] and excludes [418, 458].
+    t.resize_next(458.0, 720.0)
+    store.apply_snapshot(mk("left", 244, 40))
+    t.run_for(50.0)
+    t.draw()
+    let hr = t.window_hit_rects(5711)
+    debug_assert(
+      hr.length() == 1 && hr[0].0 <= 0.5 && (hr[0].2 - 418.0).abs() <= 1.0,
+      "pushed surface with shadowRoom=40 must keep [0, 418] hit-testable and [418, 458] passthrough, got n=\{hr.length()}",
+    )
+    // Scenario 1: Left Library push (174) -> switch left -> right releases prior left push lease exactly once (extra=0),
+    // subsequent right-side section switches and close emit 0 setSidebarPush calls, and returning to left stays at 0.
+    calls.clear()
+    t.resize_next(244.0, 720.0)
+    store.apply_snapshot(mk("right", 0, 0))
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(store.library_push.get() == 0, "right side must clear library_push to 0")
+    debug_assert(
+      lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"],
+      "left->right after active left push must release host lease once (extra=0), got " + calls.join(" "),
+    )
+    calls.clear()
+    t.click(view::Role::Button, label="Boosts")
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(lib_push_calls(calls).length() == 0, "right-side section switch must emit 0 setSidebarPush, got " + calls.join(" "))
+    // Scenario 2: Staying open while switching right -> left re-requests extra=174.
+    store.apply_snapshot(mk("left", 0, 0))
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(
+      lib_push_calls(calls) == ["setSidebarPush:{\"extra\":174}"],
+      "right->left while open must re-request setSidebarPush(174), got " + calls.join(" "),
+    )
+    // Switch left -> right (releases extra=0), close Library on right (0 further calls), then return to left (still 0).
+    calls.clear()
+    store.apply_snapshot(mk("right", 0, 0))
+    t.run_for(50.0)
+    debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"], "second left->right must release extra=0")
+    calls.clear()
+    t.click(view::Role::Button, label="Library")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.library_open.get(), "Library must close on right side")
+    debug_assert(lib_push_calls(calls).length() == 0, "closing Library on right must emit 0 setSidebarPush, got " + calls.join(" "))
+    store.apply_snapshot(mk("left", 0, 0))
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(lib_push_calls(calls).length() == 0, "returning to left after closing on right must emit 0 setSidebarPush, got " + calls.join(" "))
+    t.dispose()
+  })
+}
+
+test "Library push: left railInPlace=false to right railInPlace=true subtree rebuild releases host push lease once" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(
+      5712,
+      fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } },
+      fn(_, _, _, _) { () },
+    )
+    let mk = fn(side : String, in_place : Bool) -> SidebarSnapshot {
+      let rip = if in_place { "true" } else { "false" }
+      let extra = ",\"hostCaps\":{\"sidebarPushV1\":true,\"collapsedIconRailV1\":true," +
+        "\"railInPlaceV1\":true,\"sidebarSideV1\":true},\"railInPlace\":\{rip}," +
+        "\"sidebarSide\":\"\{side}\",\"sidebarSidePref\":\"\{side}\"," +
+        "\"sidebarExpandedWidth\":244,\"sidebarWidth\":244,\"trailingSeamInset\":9," +
+        "\"topToolbarVisible\":true,\"sidebarPresentation\":\"pinned\"," +
+        "\"windowWidth\":1280,\"windowHeight\":720"
+      lib_snapshot(extra~)
+    }
+    store.apply_snapshot(mk("left", false))
+    let root : signals::Ref[Array[view::View]] = signals::ref_new([])
+    let t = lib_push_tester(store, 244.0, root)
+    t.draw()
+    lib_open(t)
+    debug_assert(
+      lib_push_calls(calls) == ["setSidebarPush:{\"extra\":174}"],
+      "left railInPlace=false must request extra=174, got " + calls.join(" "),
+    )
+    // Switching to right side with railInPlace=true triggers root.pick(in_place) to tear down and rebuild Library:
+    // the rebuilt Library must still see the window-scoped asked lease and release it once with extra=0.
+    calls.clear()
+    store.apply_snapshot(mk("right", true))
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(store.library_push.get() == 0, "right railInPlace=true rebuild must clear library_push to 0")
+    debug_assert(
+      lib_push_calls(calls) == ["setSidebarPush:{\"extra\":0}"],
+      "left(railInPlace=false)->right(railInPlace=true) rebuild must release host lease once (extra=0), got " + calls.join(" "),
+    )
+    // Closing Library on right emits 0 setSidebarPush calls.
+    calls.clear()
+    t.click(view::Role::Button, label="Library")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.library_open.get(), "Library must close on right side after rebuild")
+    debug_assert(lib_push_calls(calls).length() == 0, "closing Library on right must emit 0 setSidebarPush, got " + calls.join(" "))
+    // Switching back to left with railInPlace=false emits 0 setSidebarPush calls.
+    store.apply_snapshot(mk("left", false))
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(lib_push_calls(calls).length() == 0, "returning to left railInPlace=false after closing on right must emit 0 setSidebarPush, got " + calls.join(" "))
+    t.dispose()
+  })
+}
