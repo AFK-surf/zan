@@ -97,9 +97,12 @@ pub struct MobileAppState {
   priv last_pins_persist_error : signals::Ref[String]
   priv sync_auth_notice : signals::Ref[String]
   priv about_open : signals::Signal[Bool]
+  priv browser_prewarmed : signals::Ref[Bool]
   priv auth_entropy : signals::Ref[() -> Result[(String, Bytes), String]]
   priv android_play_auth_starter : signals::Ref[(Int, String, Array[String]) -> Result[Unit, String]]
 }
+
+let NORMAL_BROWSER_PARTITION : String = "zan-default"
 
 pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_int64() }) -> MobileAppState {
   let store = mobile_core::MobileSpaceStore::new()
@@ -146,6 +149,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     last_pins_persist_error: signals::ref_new(""),
     sync_auth_notice: signals::ref_new(""),
     about_open: signals::signal(false),
+    browser_prewarmed: signals::ref_new(false),
     auth_entropy: signals::ref_new(fn() { Err("auth entropy provider not configured") }),
     android_play_auth_starter: signals::ref_new(fn(_rid, _cid, _scopes) { Err("Android Google Sign-In host bridge is not wired in this build yet.") }),
   }
@@ -282,11 +286,29 @@ fn MobileAppState::clear_incognito_field(self : MobileAppState) -> Unit {
   self.incog_field_gen.set(self.incog_field_gen.untracked() + 1)
 }
 
+fn MobileAppState::has_persistent_slot(self : MobileAppState) -> Bool {
+  for s in self.slots { if s.persistent { return true } }
+  false
+}
+
+fn MobileAppState::maybe_prewarm_normal_browser(self : MobileAppState) -> Bool {
+  if self.browser_prewarmed.v { return false }
+  if self.manager.v.incognito_mode || self.space_store.v.active_space().is_incognito() { return false }
+  if self.has_persistent_slot() {
+    self.browser_prewarmed.v = true
+    return false
+  }
+  self.browser_prewarmed.v = true
+  ui::browser_prewarm(partition=NORMAL_BROWSER_PARTITION, persistent=true)
+  true
+}
+
 fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : String, incognito : Bool) -> Option[ui::NativeView] {
   let had_partition = self.incog_partitions.contains(tab_id)
   self.close_slot(tab_id)
   let persistent = !incognito
-  let partition = if incognito { app_incog_partition(tab_id) } else { "zan-default" }
+  if persistent { self.browser_prewarmed.v = true }
+  let partition = if incognito { app_incog_partition(tab_id) } else { NORMAL_BROWSER_PARTITION }
   let nv = ui::NativeView::browser(url, partition=partition, persistent=persistent)
   let init_err = nv.page_error()
   if !nv.here() || init_err != "" {
@@ -1872,6 +1894,7 @@ pub fn app_root_with_state(
       }
     }
   }, at_start=false)
+  let _ = state.maybe_prewarm_normal_browser()
   family_shell(root, state, dark, shield_confirmed)
 }
 
