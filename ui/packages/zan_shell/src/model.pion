@@ -118,6 +118,18 @@ pub struct SpaceItem {
   pub search_engine : String
 }
 
+#derive(Eq)
+pub struct AtcRuleItem {
+  pub id : String
+  pub pattern : String
+  pub patterns : Array[String]
+  pub pattern_count : Int
+  pub match_type : String
+  pub target_space_id : String
+  pub target_space_name : String
+  pub enabled : Bool
+}
+
 ///| An engine a Space of the Profile in use may search with.
 #derive(Eq)
 pub struct SearchEngineItem {
@@ -337,6 +349,8 @@ pub struct SidebarSnapshot {
   ///| says them (an older host never does: what the panel changed stays as it was changed).
   pub boosts : Array[BoostItem]
   pub boosts_known : Bool
+  pub atc_rules : Array[AtcRuleItem]
+  pub atc_rules_known : Bool
   pub active_boost_host : String
   pub boost_zap_active : Bool
   pub can_go_back : Bool
@@ -433,6 +447,8 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     site_info: SiteInfo::none(),
     boosts: [],
     boosts_known: false,
+    atc_rules: [],
+    atc_rules_known: false,
     active_boost_host: "",
     boost_zap_active: false,
     can_go_back: false,
@@ -938,6 +954,48 @@ fn sj_parse_favorites(j : SnapJson) -> Array[FavoriteItem] {
           muted: fmuted,
           discarded: fdiscarded,
         })
+      }
+    }
+  }
+  out
+}
+
+fn sj_parse_atc_rules(j : SnapJson) -> Array[AtcRuleItem] {
+  let out : Array[AtcRuleItem] = []
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
+    if sj_begin_object(j) {
+      let mut id = ""
+      let mut pattern = ""
+      let patterns : Array[String] = []
+      let mut match_type = "contains"
+      let mut target_space_id = ""
+      let mut target_space_name = ""
+      let mut enabled = true
+      while sj_next_key(j) {
+        if sj_key_eq(j, "id") { id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "pattern") { pattern = sj_read_str(j, "") }
+        else if sj_key_eq(j, "patterns") {
+          if sj_begin_array(j) {
+            while sj_next_elem(j) {
+              let p = sj_read_str(j, "")
+              if p != "" {
+                if pattern == "" { pattern = p }
+                patterns.push(p)
+              }
+            }
+          }
+        }
+        else if sj_key_eq(j, "matchType") { match_type = sj_read_str(j, "contains") }
+        else if sj_key_eq(j, "targetSpaceId") { target_space_id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "targetSpaceName") { target_space_name = sj_read_str(j, "") }
+        else if sj_key_eq(j, "enabled") { enabled = sj_read_bool(j, true) }
+        else { sj_skip(j) }
+      }
+      if patterns.length() == 0 && pattern != "" { patterns.push(pattern) }
+      let pattern_count = patterns.length()
+      if id != "" && pattern != "" && (target_space_id != "" || target_space_name != "") {
+        out.push(AtcRuleItem::{ id, pattern, patterns, pattern_count, match_type, target_space_id, target_space_name, enabled })
       }
     }
   }
@@ -1527,6 +1585,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut active_pwa_can_uninstall = false
   let mut boosts : Array[BoostItem] = []
   let mut boosts_known = false
+  let mut atc_rules : Array[AtcRuleItem] = []
+  let mut atc_rules_known = false
   let mut active_boost_host : Option[String] = None
   let mut boost_zap_active = false
   let mut can_go_back = false
@@ -1616,6 +1676,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "activePwaAppId") { active_pwa_app_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activePwaCanUninstall") { active_pwa_can_uninstall = sj_read_bool(j, false) }
     else if sj_key_eq(j, "boosts") { boosts = sj_parse_boosts(j); boosts_known = true }
+    else if sj_key_eq(j, "atcRules") { atc_rules = sj_parse_atc_rules(j); atc_rules_known = true }
     else if sj_key_eq(j, "activeBoostHost") { active_boost_host = Some(sj_read_str(j, "")) }
     else if sj_key_eq(j, "boostZapActive") { boost_zap_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canGoBack") { can_go_back = sj_read_bool(j, false) }
@@ -1747,7 +1808,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       pwa_app_id: if active_pwa_state == "installed" { active_pwa_app_id } else { "" },
       pwa_can_uninstall: active_pwa_state == "installed" && active_pwa_can_uninstall,
     },
-    boosts, boosts_known, boost_zap_active,
+    boosts, boosts_known, atc_rules, atc_rules_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
     top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, crash_reporting_enabled, window_close_tab_policy, auto_archive_tabs_after, default_browser_state, auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, collapsed_icon_rail_pref, collapsed_icon_rail_width, library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
@@ -2404,6 +2465,24 @@ pub struct SidebarStore {
   pub new_space_in_flight : signals::Ref[Bool]
   pub extensions_menu_open : signals::Signal[Bool]
   pub boosts : signals::Signal[Array[BoostItem]]
+  pub atc_rules : signals::Signal[Array[AtcRuleItem]]
+  pub atc_rule_ids : signals::Signal[Array[String]]
+  atc_rule_map : Map[String, signals::Signal[AtcRuleItem]]
+  pub atc_rules_known : signals::Signal[Bool]
+  pub atc_pattern_field : ui::Field
+  pub atc_editing_id : signals::Signal[String]
+  pub atc_draft_kind : signals::Signal[String]
+  pub atc_draft_space_id : signals::Signal[String]
+  atc_space_seeded : signals::Ref[Bool]
+  atc_pending_toggles : Map[String, (Int64, Bool)]
+  atc_pending_toggle_reqs : Map[Int64, (String, Bool)]
+  atc_toggle_calling : signals::Ref[Option[(String, Bool)]]
+  pub atc_pending_toggle_rev : signals::Signal[Int]
+  pub atc_draft_version : signals::Ref[Int64]
+  pub atc_last_seen_pattern : signals::Ref[String]
+  atc_upsert_calling : signals::Ref[Option[Int64]]
+  atc_upsert_in_flight : signals::Ref[Option[(Int64, Int64)]]
+  atc_pending_upsert_reqs : Map[Int64, Int64]
   pub active_boost_host : signals::Signal[String]
   pub boost_zap_active : signals::Signal[Bool]
   ///| The Boost panel's page: "main" (the card), "zap", "code" or "all".
@@ -2843,6 +2922,24 @@ pub fn SidebarStore::new(
     new_space_in_flight: signals::ref_new(false),
     extensions_menu_open: signals::signal(false),
     boosts: signals::signal([]),
+    atc_rules: signals::signal([]),
+    atc_rule_ids: signals::signal([]),
+    atc_rule_map: Map::new(),
+    atc_rules_known: signals::signal(false),
+    atc_pattern_field: ui::Field::new(),
+    atc_editing_id: signals::signal(""),
+    atc_draft_kind: signals::signal("contains"),
+    atc_draft_space_id: signals::signal(""),
+    atc_space_seeded: signals::ref_new(false),
+    atc_pending_toggles: Map::new(),
+    atc_pending_toggle_reqs: Map::new(),
+    atc_toggle_calling: signals::ref_new(None),
+    atc_pending_toggle_rev: signals::signal(0),
+    atc_draft_version: signals::ref_new(0L),
+    atc_last_seen_pattern: signals::ref_new(""),
+    atc_upsert_calling: signals::ref_new(None),
+    atc_upsert_in_flight: signals::ref_new(None),
+    atc_pending_upsert_reqs: Map::new(),
     active_boost_host: signals::signal(""),
     boost_zap_active: signals::signal(false),
     boost_tab: signals::signal("main"),
@@ -3178,6 +3275,62 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
   }
 }
 
+pub fn SidebarStore::atc_rule_signal(self : SidebarStore, id : String) -> signals::Signal[AtcRuleItem] {
+  match self.atc_rule_map.get(id) {
+    Some(sig) => sig
+    None => {
+      let empty = AtcRuleItem::{ id, pattern: "", patterns: [], pattern_count: 0, match_type: "contains", target_space_id: "", target_space_name: "", enabled: false }
+      let sig = signals::signal(empty)
+      self.atc_rule_map[id] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::atc_rule_by_id(self : SidebarStore, id : String) -> Option[AtcRuleItem] {
+  for r in self.atc_rules.untracked() {
+    if r.id == id { return Some(r) }
+  }
+  None
+}
+
+pub fn SidebarStore::atc_effective_enabled(self : SidebarStore, id : String, fallback : Bool) -> Bool {
+  match self.atc_pending_toggles.get(id) {
+    Some((_, v)) => v
+    None => fallback
+  }
+}
+
+pub fn SidebarStore::atc_begin_toggle(self : SidebarStore, id : String, next : Bool) -> Unit {
+  self.atc_toggle_calling.v = Some((id, next))
+  self.atc_pending_toggles[id] = (-1L, next)
+  self.atc_pending_toggle_rev.set(self.atc_pending_toggle_rev.untracked() + 1)
+}
+
+pub fn SidebarStore::atc_bump_draft_version(self : SidebarStore) -> Unit {
+  self.atc_draft_version.v = self.atc_draft_version.v + 1L
+}
+
+pub fn SidebarStore::atc_is_upsert_duplicate(self : SidebarStore) -> Bool {
+  match self.atc_upsert_in_flight.v {
+    Some((_, ver)) => ver == self.atc_draft_version.v
+    None => false
+  }
+}
+
+pub fn SidebarStore::atc_begin_upsert(self : SidebarStore) -> Unit {
+  let ver = self.atc_draft_version.v
+  self.atc_upsert_calling.v = Some(ver)
+  self.atc_upsert_in_flight.v = Some((-1L, ver))
+}
+
+pub fn SidebarStore::atc_clear_edit(self : SidebarStore) -> Unit {
+  self.atc_editing_id.set("")
+  self.atc_pattern_field.set("")
+  self.atc_last_seen_pattern.v = ""
+  self.atc_bump_draft_version()
+}
+
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
   let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method == "setDefaultBrowser" && self.default_browser_calling.v { 0 - self.default_browser_req_seq.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
@@ -3191,6 +3344,17 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
   if method == "executeCommand" && self.pending_window_command.v != "" {
     self.pending_window_commands[req_id] = self.pending_window_command.v
     self.pending_window_command.v = ""
+  }
+  if method == "toggleAtcRule" && self.atc_toggle_calling.v is Some((rule_id, desired)) {
+    self.atc_toggle_calling.v = None
+    self.atc_pending_toggles[rule_id] = (req_id, desired)
+    self.atc_pending_toggle_reqs[req_id] = (rule_id, desired)
+    self.atc_pending_toggle_rev.set(self.atc_pending_toggle_rev.untracked() + 1)
+  }
+  if method == "upsertAtcRule" && self.atc_upsert_calling.v is Some(ver) {
+    self.atc_upsert_calling.v = None
+    self.atc_upsert_in_flight.v = Some((req_id, ver))
+    self.atc_pending_upsert_reqs[req_id] = ver
   }
   if method == "selectFavorite" && self.pending_select_fav_fid.v != "" {
     self.pending_select_favs[req_id] = self.pending_select_fav_fid.v
@@ -3283,6 +3447,12 @@ fn format_invoke_error(method : String, raw_payload : String, window_command~ : 
     "Select both tabs of a split view to move it"
   } else if code == "space_not_found" {
     "That space is no longer available"
+  } else if code == "atc_limit_reached" {
+    "Air Traffic Control limit reached (max 500 rules)"
+  } else if code == "invalid_atc_rule" {
+    "Enter a valid URL pattern and match type"
+  } else if code == "store_unavailable" {
+    "Shared settings are unavailable right now"
   } else if code == "missing_name" {
     "Enter a space name"
   } else if code == "name_too_long" {
@@ -3501,6 +3671,75 @@ pub fn SidebarStore::handle_invoke_reply(
   if self.spaces_ahead.v is Some(a) && a.req == req_id {
     self.spaces_ahead.v = None
     if !ok { self.put_spaces_back(a.told) }
+  }
+  // ATC rules live in global store: always settle global in-flight state & confirmed baseline
+  // even after switching Profiles or reopening Settings, then apply UI-local side effects only
+  // when still in the same Profile and same Settings session.
+  if method == "toggleAtcRule" {
+    match self.atc_pending_toggle_reqs.get(req_id) {
+      Some((rule_id, desired)) => {
+        self.atc_pending_toggle_reqs.remove(req_id)
+        if ok {
+          match self.atc_rule_map.get(rule_id) {
+            Some(sig) => {
+              let cur = sig.untracked()
+              sig.set(AtcRuleItem::{ ..cur, enabled: desired })
+            }
+            None => ()
+          }
+          let updated : Array[AtcRuleItem] = []
+          for r in self.atc_rules.untracked() {
+            if r.id == rule_id {
+              updated.push(AtcRuleItem::{ ..r, enabled: desired })
+            } else {
+              updated.push(r)
+            }
+          }
+          self.atc_rules.set(updated)
+        }
+        match self.atc_pending_toggles.get(rule_id) {
+          Some((latest_req, _)) if latest_req == req_id => {
+            self.atc_pending_toggles.remove(rule_id)
+            self.atc_pending_toggle_rev.set(self.atc_pending_toggle_rev.untracked() + 1)
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+    let same_profile = origin_profile == "" || origin_profile == self.active_profile_id.get()
+    if same_profile && origin_overlay_seq == self.last_overlay_seq.v {
+      if ok {
+        self.status_notice.set("")
+      } else {
+        self.status_notice.set(format_invoke_error(method, payload_json, window_command~))
+      }
+    }
+    return
+  }
+  if method == "upsertAtcRule" {
+    let submitted_ver = self.atc_pending_upsert_reqs.get(req_id)
+    if submitted_ver is Some(_) {
+      self.atc_pending_upsert_reqs.remove(req_id)
+    }
+    match self.atc_upsert_in_flight.v {
+      Some((inf_req, _)) if inf_req == req_id => self.atc_upsert_in_flight.v = None
+      _ => ()
+    }
+    let same_profile = origin_profile == "" || origin_profile == self.active_profile_id.get()
+    if same_profile && origin_overlay_seq == self.last_overlay_seq.v {
+      if ok {
+        self.status_notice.set("")
+        match submitted_ver {
+          Some(ver) if ver == self.atc_draft_version.v => self.atc_clear_edit()
+          None => self.atc_clear_edit()
+          _ => ()
+        }
+      } else {
+        self.status_notice.set(format_invoke_error(method, payload_json, window_command~))
+      }
+    }
+    return
   }
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
     return
@@ -4889,6 +5128,53 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.top_toolbar_requires_own_window.set(snap.top_toolbar_requires_own_window)
   self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
   self.little_zan_external_links.set(snap.little_zan_external_links)
+  self.atc_rules_known.set(snap.atc_rules_known)
+  if snap.atc_rules_known {
+    self.atc_rules.set(snap.atc_rules)
+    let ids : Array[String] = []
+    let keep : Map[String, Bool] = Map::new()
+    for r in snap.atc_rules {
+      ids.push(r.id)
+      keep[r.id] = true
+      match self.atc_rule_map.get(r.id) {
+        Some(sig) => sig.set(r)
+        None => self.atc_rule_map[r.id] = signals::signal(r)
+      }
+    }
+    let stale : Array[String] = []
+    for k in self.atc_rule_map.keys() {
+      if !keep.contains(k) { stale.push(k) }
+    }
+    for k in stale { self.atc_rule_map.remove(k) }
+    self.atc_rule_ids.set(ids)
+    let stale_toggles : Array[String] = []
+    for rid in self.atc_pending_toggles.keys() {
+      if !keep.contains(rid) { stale_toggles.push(rid) }
+    }
+    if stale_toggles.length() > 0 {
+      for rid in stale_toggles { self.atc_pending_toggles.remove(rid) }
+      self.atc_pending_toggle_rev.set(self.atc_pending_toggle_rev.untracked() + 1)
+    }
+    if !self.atc_space_seeded.v && snap.spaces.length() > 0 && self.atc_draft_space_id.untracked() == "" {
+      let mut seed = snap.spaces[0].id
+      if snap.active_space_id != "" {
+        for sp in snap.spaces {
+          if sp.id == snap.active_space_id { seed = sp.id; break }
+        }
+      }
+      self.atc_draft_space_id.set(seed)
+      self.atc_space_seeded.v = true
+    }
+  } else {
+    self.atc_rules.set([])
+    self.atc_rule_ids.set([])
+    self.atc_rule_map.clear()
+    if self.atc_pending_toggles.length() > 0 {
+      self.atc_pending_toggles.clear()
+      self.atc_pending_toggle_reqs.clear()
+      self.atc_pending_toggle_rev.set(self.atc_pending_toggle_rev.untracked() + 1)
+    }
+  }
   self.crash_reporting_enabled.set(snap.crash_reporting_enabled)
   self.window_close_tab_policy.set(snap.window_close_tab_policy)
   self.auto_archive_tabs_after.set(snap.auto_archive_tabs_after)

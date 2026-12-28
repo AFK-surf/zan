@@ -1,0 +1,672 @@
+fn atc_hover_rule(t : ui::Tester, pattern : String) -> Unit {
+  let (x, y, w, h) = t.get(view::Role::Switch, label="Rule " + pattern).rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_for(200.0)
+  t.draw()
+}
+
+fn atc_unhover(t : ui::Tester) -> Unit {
+  t.move_to(5.0, 5.0)
+  t.run_for(250.0)
+  t.draw()
+}
+
+fn has_atc_rpc(calls : Array[String]) -> Bool {
+  for c in calls {
+    if c.contains("AtcRule") { return true }
+  }
+  false
+}
+
+///| Helper matching `entry.pion:invoke_host`: assigns a monotonic req_id and calls `store.track_invoke` at send time.
+fn atc_tracked_store(id : Int) -> (SidebarStore, Array[(Int64, String, String)]) {
+  let reqs : Array[(Int64, String, String)] = []
+  let next_id : signals::Ref[Int64] = signals::ref_new(1000L)
+  let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let store = SidebarStore::new(id, fn(m, p) {
+    let rid = next_id.v
+    next_id.v = rid + 1L
+    match store_ref.v {
+      Some(s) => s.track_invoke(rid, m)
+      None => ()
+    }
+    reqs.push((rid, m, p))
+  }, fn(_, _, _, _) { () })
+  store_ref.v = Some(store)
+  (store, reqs)
+}
+
+fn atc_rpc_records(reqs : Array[(Int64, String, String)]) -> Array[(Int64, String, String)] {
+  let out : Array[(Int64, String, String)] = []
+  for r in reqs {
+    if r.1.contains("AtcRule") { out.push(r) }
+  }
+  out
+}
+
+// Tests for Settings → General → Air Traffic Control (R3):
+// 1. Legacy host fail-open + OTR/Guest hidden.
+// 2. Empty rules & empty Spaces states ("Select Space", disabled Add).
+// 3. Strong role/label assertions for multi-condition row (Edit button count == 0),
+//    search matching secondary pattern (`/pulls`), Light+Dark contrast & Apple UI, Escape/focus.
+// 4. Per-req_id in-flight Toggle isolation:
+//    (a) unrelated snapshots never wipe in-flight toggle;
+//    (b) Rule A toggle failure never wipes Rule B's pending toggle intent before Save;
+//    (c) rapid double-click Toggle survives intermediate snapshot & reverts on final failure.
+// 5. Upsert dedup + draft_version late-reply guard:
+//    (a) rapid double-click Add / double Enter emits exactly 1 upsertAtcRule;
+//    (b) submitting A then editing B: late ok reply for A never clears B;
+//    (c) rule deleted cross-window (even when target Space also disappeared) clears stale edit & emits 0 RPCs;
+//    (d) rule upgraded to multi-condition mid-edit refuses both Save button and Enter (0 RPCs).
+// 6. Stable draft_space_id across Space reorder & deletion; 500-rule limit & all 5 host error codes.
+
+test "Settings: Air Traffic Control hides on legacy host without atcRules" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19701, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let legacy = "{\"windowId\":\"w-atc-old\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(legacy))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(!store.atc_rules_known.untracked(), "legacy host must keep atc_rules_known=false")
+    t.act(view::Role::TextField, view::Action::SetText("Air Traffic Control"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.find("Air Traffic Control") is None, "legacy host must hide Air Traffic Control group")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control hides in Off-the-Record / Guest windows" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19703, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let otr = "{\"windowId\":\"w-atc-otr\",\"darkMode\":false,\"isOffTheRecord\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"r-1\",\"pattern\":\"github.com\",\"patterns\":[\"github.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(otr))
+    t.run_for(250.0)
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.find("Air Traffic Control") is None, "OTR window must hide Air Traffic Control group")
+    debug_assert(!has_atc_rpc(calls), "OTR window must emit no ATC RPCs, got: \{calls.join(", ")}")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control empty rules and empty Spaces states" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19704, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let empty_rules = "{\"windowId\":\"w-atc-empty\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"atcRules\":[],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(empty_rules))
+    t.run_for(250.0)
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.find("No routing rules yet — add a URL pattern below.") is Some(_), "empty rules copy visible")
+    let cf1 = t.contrast_faults()
+    debug_assert(cf1.length() == 0, "empty rules contrast faults: \{cf1.join("; ")}")
+
+    let no_spaces = "{\"windowId\":\"w-atc-empty\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[],\"atcRules\":[],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(no_spaces))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.find("Create a Space to start adding routing rules.") is Some(_), "no-spaces empty copy visible")
+    debug_assert(t.find("Select Space") is Some(_), "no-spaces target button shows Select Space")
+    calls.clear()
+    t.act(view::Role::TextField, view::Action::SetText("example.com"), label="Air Traffic Control pattern")
+    t.click(view::Role::Button, label="Add Rule")
+    t.run_for(100.0)
+    debug_assert(!has_atc_rpc(calls), "Add with no Spaces must emit zero ATC RPCs, got: \{calls.join(", ")}")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control multi-condition edit guard, secondary pattern search, Light+Dark contrast, Escape" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let (store, reqs) = atc_tracked_store(19702)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.draw()
+      let snap = "{\"windowId\":\"w-atc\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"arc-atc-1\",\"pattern\":\"github.com/AFK-surf\",\"patterns\":[\"github.com/AFK-surf\",\"/pulls\"],\"matchType\":\"contains\",\"targetSpaceId\":\"sp-work\",\"enabled\":true},{\"id\":\"arc-atc-2\",\"pattern\":\"linear.app\",\"patterns\":[\"linear.app\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":false}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+      store.apply_snapshot(parse_snapshot_json(snap))
+      t.run_for(250.0)
+      t.draw()
+
+      // Search matches group keywords AND secondary condition pattern `/pulls`.
+      for q in ["air traffic", "routing"] {
+        t.act(view::Role::TextField, view::Action::SetText(q), label="Filter Settings")
+        t.run_for(200.0)
+        t.draw()
+        debug_assert(t.find("Air Traffic Control") is Some(_), "\{tone}: ATC group visible for query \{q}")
+        debug_assert(t.find("No matching settings in this section") is None, "\{tone}: no empty state for query \{q}")
+      }
+      t.act(view::Role::TextField, view::Action::SetText("/pulls"), label="Filter Settings")
+      t.run_for(200.0)
+      t.draw()
+      debug_assert(t.find("github.com/AFK-surf (+1 more)") is Some(_), "\{tone}: search matches 2nd condition /pulls")
+      debug_assert(t.find("linear.app") is None, "\{tone}: /pulls filters out linear.app")
+
+      // Restore full ATC view & verify semantic Role::Button counts for multi-condition vs single-condition rows.
+      t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+      t.run_for(200.0)
+      t.draw()
+      debug_assert(
+        t.agent_query(text="Edit rule github.com/AFK-surf", role=view::Role::Button).length() == 0,
+        "\{tone}: multi-condition row must have 0 Edit buttons",
+      )
+      atc_hover_rule(t, "github.com/AFK-surf")
+      debug_assert(
+        t.agent_query(text="Delete rule github.com/AFK-surf", role=view::Role::Button).length() == 1,
+        "\{tone}: multi-condition row keeps 1 Delete button",
+      )
+      atc_hover_rule(t, "linear.app")
+      debug_assert(
+        t.agent_query(text="Edit rule linear.app", role=view::Role::Button).length() == 1,
+        "\{tone}: single-condition row exposes 1 Edit button",
+      )
+
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "\{tone} ATC settings contrast faults: \{cf.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-atc-" + tone)
+
+      // Edit focuses input and Escape exits edit mode.
+      atc_hover_rule(t, "linear.app")
+      t.click(view::Role::Button, label="Edit rule linear.app")
+      t.run_for(100.0)
+      t.draw()
+      debug_assert(store.atc_editing_id.untracked() == "arc-atc-2", "\{tone}: edit mode entered")
+      t.key(ui::key_escape)
+      t.run_for(100.0)
+      t.draw()
+      debug_assert(store.atc_editing_id.untracked() == "", "\{tone}: Escape exits ATC edit mode")
+
+      // Rule upgraded to multi-condition mid-edit: both Save button and Enter emit 0 RPCs.
+      atc_hover_rule(t, "linear.app")
+      t.click(view::Role::Button, label="Edit rule linear.app")
+      t.run_for(100.0)
+      let snap_upgraded = "{\"windowId\":\"w-atc\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"arc-atc-2\",\"pattern\":\"linear.app\",\"patterns\":[\"linear.app\",\"/team\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":false}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+      store.apply_snapshot(parse_snapshot_json(snap_upgraded))
+      t.run_for(100.0)
+      reqs.clear()
+      t.click(view::Role::Button, label="Save Rule")
+      t.key(ui::key_code_enter)
+      t.run_for(100.0)
+      debug_assert(atc_rpc_records(reqs).length() == 0, "\{tone}: upgraded multi-condition rule must emit 0 RPCs on Save/Enter")
+      debug_assert(store.atc_editing_id.untracked() == "", "\{tone}: upgraded multi-condition rule clears edit state")
+      t.dispose()
+    }
+  })
+}
+
+test "Settings: Air Traffic Control per-req_id toggle isolation, snapshot survival, and double-click failure revert" {
+  with_zan_test_globals(fn() {
+    let (store, reqs) = atc_tracked_store(19707)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let base_snap = "{\"windowId\":\"w-atc-tog\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"r-a\",\"pattern\":\"a.example.com\",\"patterns\":[\"a.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true},{\"id\":\"r-b\",\"pattern\":\"b.example.com\",\"patterns\":[\"b.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":false}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(base_snap))
+    t.run_for(250.0)
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+
+    // (1) Toggle r-a OFF and r-b ON; an unrelated snapshot arrives -> must NOT wipe in-flight toggles.
+    reqs.clear()
+    t.click(view::Role::Switch, label="Rule a.example.com")
+    t.click(view::Role::Switch, label="Rule b.example.com")
+    let tog_reqs = atc_rpc_records(reqs)
+    debug_assert(tog_reqs.length() == 2, "expected 2 toggle RPCs")
+    let req_a = tog_reqs[0].0
+    let req_b = tog_reqs[1].0
+    debug_assert(tog_reqs[0].2 == "{\"id\":\"r-a\",\"enabled\":false}", "r-a toggled false")
+    debug_assert(tog_reqs[1].2 == "{\"id\":\"r-b\",\"enabled\":true}", "r-b toggled true")
+
+    // Unrelated snapshot (same old rules) arrives while both toggles are in flight.
+    store.apply_snapshot(parse_snapshot_json(base_snap))
+    t.run_for(50.0)
+    debug_assert(store.atc_effective_enabled("r-a", true) == false, "unrelated snapshot must not wipe r-a in-flight toggle")
+    debug_assert(store.atc_effective_enabled("r-b", false) == true, "unrelated snapshot must not wipe r-b in-flight toggle")
+
+    // (2) Rule A fails -> reverts r-a ONLY, must NOT wipe r-b's pending toggle intent before Save!
+    store.handle_invoke_reply(req_a, false, "\"store_unavailable\"")
+    debug_assert(store.atc_effective_enabled("r-a", true) == true, "r-a failure reverts r-a to snapshot true")
+    debug_assert(store.atc_effective_enabled("r-b", false) == true, "r-a failure must NOT wipe r-b intent")
+
+    // Edit & Save r-b -> must preserve r-b's pending enabled=true!
+    t.draw()
+    reqs.clear()
+    atc_hover_rule(t, "b.example.com")
+    t.click(view::Role::Button, label="Edit rule b.example.com")
+    t.run_for(50.0)
+    t.act(view::Role::TextField, view::Action::SetText("b2.example.com"), label="Air Traffic Control pattern")
+    t.click(view::Role::Button, label="Save Rule")
+    t.run_for(50.0)
+    let save_reqs = atc_rpc_records(reqs)
+    debug_assert(
+      save_reqs.length() == 1 &&
+      save_reqs[0].1 == "upsertAtcRule" &&
+      save_reqs[0].2 == "{\"id\":\"r-b\",\"pattern\":\"b2.example.com\",\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}",
+      "r-b Save must keep pending enabled=true even after r-a failed, got: \{save_reqs[0].1}:\{save_reqs[0].2}",
+    )
+    store.handle_invoke_reply(save_reqs[0].0, true, "true")
+    store.handle_invoke_reply(req_b, true, "true")
+    t.draw()
+
+    // (3) Rapid double-click Toggle on r-a: click 1 (false) -> intermediate snapshot -> click 2 (true) -> req_1 ok (stale) -> req_2 fail (reverts to snapshot true or false).
+    reqs.clear()
+    t.click(view::Role::Switch, label="Rule a.example.com")
+    let dc1 = atc_rpc_records(reqs)
+    debug_assert(dc1.length() == 1 && dc1[0].2 == "{\"id\":\"r-a\",\"enabled\":false}", "1st click emits false")
+    let dc_req1 = dc1[0].0
+    // Intermediate snapshot arrives with old enabled=true before 2nd click.
+    store.apply_snapshot(parse_snapshot_json(base_snap))
+    t.click(view::Role::Switch, label="Rule a.example.com")
+    let dc2 = atc_rpc_records(reqs)
+    debug_assert(dc2.length() == 2 && dc2[1].2 == "{\"id\":\"r-a\",\"enabled\":true}", "2nd click after intermediate snapshot must emit true")
+    let dc_req2 = dc2[1].0
+    // Stale reply for dc_req1 arrives -> must NOT touch dc_req2's pending intent.
+    store.handle_invoke_reply(dc_req1, true, "true")
+    debug_assert(store.atc_effective_enabled("r-a", false) == true, "stale req1 reply must not overwrite req2 intent")
+    // Final dc_req2 fails -> reverts to snapshot (r-a was enabled=false if snapshot updated, here base_snap had true).
+    let snap_a_false = base_snap.replace("\"id\":\"r-a\",\"pattern\":\"a.example.com\",\"patterns\":[\"a.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true", "\"id\":\"r-a\",\"pattern\":\"a.example.com\",\"patterns\":[\"a.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":false")
+    store.apply_snapshot(parse_snapshot_json(snap_a_false))
+    store.handle_invoke_reply(dc_req2, false, "\"store_unavailable\"")
+    debug_assert(store.atc_effective_enabled("r-a", false) == false, "final req2 failure reverts to latest snapshot false")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control upsert dedup, draft_version late-reply guard, space reorder/delete, and deleted-rule+space Save cleanup" {
+  with_zan_test_globals(fn() {
+    let (store, reqs) = atc_tracked_store(19706)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let snap1 = "{\"windowId\":\"w-atc-sp\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"r-edit\",\"pattern\":\"docs.example.com\",\"patterns\":[\"docs.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap1))
+    t.run_for(250.0)
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+
+    // (4) Rapid double-click Add + Enter on same draft emits exactly 1 upsertAtcRule.
+    reqs.clear()
+    t.act(view::Role::TextField, view::Action::SetText("new.example.com"), label="Air Traffic Control pattern")
+    t.click(view::Role::Button, label="Add Rule")
+    t.click(view::Role::Button, label="Add Rule")
+    t.key(ui::key_code_enter)
+    t.run_for(50.0)
+    let add_reqs = atc_rpc_records(reqs)
+    debug_assert(add_reqs.length() == 1, "double-click Add + Enter must emit exactly 1 upsertAtcRule, got: \{add_reqs.length()}")
+    let req_add = add_reqs[0].0
+
+    // (5) While Add A is in flight, start editing B (`r-edit`); late ok reply for A must NOT clear B!
+    atc_hover_rule(t, "docs.example.com")
+    t.click(view::Role::Button, label="Edit rule docs.example.com")
+    t.run_for(50.0)
+    debug_assert(store.atc_editing_id.untracked() == "r-edit" && store.atc_pattern_field.text() == "docs.example.com", "editing B active")
+    store.handle_invoke_reply(req_add, true, "true")
+    debug_assert(store.atc_editing_id.untracked() == "r-edit" && store.atc_pattern_field.text() == "docs.example.com", "late ok reply for A must NOT clear B draft")
+    store.atc_clear_edit()
+
+    // P1-3: Reorder spaces so Personal is index 0, Work is index 1 -> draft_space_id stays sp-work!
+    let snap_reordered = "{\"windowId\":\"w-atc-sp\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"},{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"r-edit\",\"pattern\":\"docs.example.com\",\"patterns\":[\"docs.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap_reordered))
+    t.run_for(100.0)
+    reqs.clear()
+    t.act(view::Role::TextField, view::Action::SetText("reordered.example.com"), label="Air Traffic Control pattern")
+    t.click(view::Role::Button, label="Add Rule")
+    t.run_for(50.0)
+    let ro_reqs = atc_rpc_records(reqs)
+    debug_assert(
+      ro_reqs.length() == 1 &&
+      ro_reqs[0].2 == "{\"pattern\":\"reordered.example.com\",\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}",
+      "reordered spaces must keep stable sp-work targetSpaceId",
+    )
+    store.handle_invoke_reply(ro_reqs[0].0, true, "true")
+
+    // Start editing r-edit (targetSpaceId=sp-work), then cross-window snapshot deletes BOTH r-edit AND sp-work ->
+    // Save must still clean up stale editing_id and emit 0 RPCs!
+    atc_hover_rule(t, "docs.example.com")
+    t.click(view::Role::Button, label="Edit rule docs.example.com")
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(store.atc_editing_id.untracked() == "r-edit", "editing r-edit")
+    let snap_both_deleted = "{\"windowId\":\"w-atc-sp\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-personal\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"atcRules\":[],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-personal\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap_both_deleted))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(t.find("Select Space") is Some(_), "deleted target space shows Select Space")
+    reqs.clear()
+    t.click(view::Role::Button, label="Save Rule")
+    t.run_for(100.0)
+    debug_assert(atc_rpc_records(reqs).length() == 0, "deleted rule+space Save must emit 0 RPCs")
+    debug_assert(store.atc_editing_id.untracked() == "", "deleted rule+space Save must clear stale edit state")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control 500-rule limit (Add blocked, Edit allowed) and all 5 host error codes" {
+  with_zan_test_globals(fn() {
+    let (store, reqs) = atc_tracked_store(19705)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let buf = StringBuilder::new()
+    buf.write_string("{\"windowId\":\"w-atc-500\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"atcRules\":[")
+    for i = 0; i < 500; i = i + 1 {
+      if i > 0 { buf.write_string(",") }
+      buf.write_string("{\"id\":\"r-\{i}\",\"pattern\":\"site-\{i}.example.com\",\"patterns\":[\"site-\{i}.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}")
+    }
+    buf.write_string("],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}")
+    store.apply_snapshot(parse_snapshot_json(buf.to_string()))
+    t.run_for(250.0)
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.atc_rules.untracked().length() == 500, "all 500 rules parsed")
+    debug_assert(t.find("Route links clicked in other apps to a matching Space automatically. Limit reached (500 rules).") is Some(_), "500-rule limit footnote visible")
+    reqs.clear()
+    t.act(view::Role::TextField, view::Action::SetText("extra.example.com"), label="Air Traffic Control pattern")
+    t.click(view::Role::Button, label="Add Rule")
+    t.run_for(100.0)
+    debug_assert(atc_rpc_records(reqs).length() == 0, "Add at 500-rule cap must emit 0 ATC RPCs")
+
+    // Editing an existing rule at 500 rules MUST still be allowed.
+    reqs.clear()
+    atc_hover_rule(t, "site-0.example.com")
+    t.click(view::Role::Button, label="Edit rule site-0.example.com")
+    t.run_for(100.0)
+    t.act(view::Role::TextField, view::Action::SetText("site-0-updated.example.com"), label="Air Traffic Control pattern")
+    t.click(view::Role::Button, label="Save Rule")
+    t.run_for(100.0)
+    let ed_reqs = atc_rpc_records(reqs)
+    debug_assert(
+      ed_reqs.length() == 1 &&
+      ed_reqs[0].2 == "{\"id\":\"r-0\",\"pattern\":\"site-0-updated.example.com\",\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}",
+      "Edit at 500-rule cap must succeed",
+    )
+    store.handle_invoke_reply(ed_reqs[0].0, true, "true")
+
+    // All 5 host error codes format cleanly.
+    store.track_invoke(9001L, "upsertAtcRule")
+    store.handle_invoke_reply(9001L, false, "\"atc_limit_reached\"")
+    debug_assert(store.status_notice.untracked() == "Air Traffic Control limit reached (max 500 rules)", "atc_limit_reached notice")
+    store.track_invoke(9002L, "upsertAtcRule")
+    store.handle_invoke_reply(9002L, false, "\"invalid_atc_rule\"")
+    debug_assert(store.status_notice.untracked() == "Enter a valid URL pattern and match type", "invalid_atc_rule notice")
+    store.track_invoke(9003L, "upsertAtcRule")
+    store.handle_invoke_reply(9003L, false, "\"store_unavailable\"")
+    debug_assert(store.status_notice.untracked() == "Shared settings are unavailable right now", "store_unavailable notice")
+    store.track_invoke(9004L, "upsertAtcRule")
+    store.handle_invoke_reply(9004L, false, "\"space_not_found\"")
+    debug_assert(store.status_notice.untracked() == "That space is no longer available", "space_not_found notice")
+    store.track_invoke(9005L, "upsertAtcRule")
+    store.handle_invoke_reply(9005L, false, "\"off_the_record_disallowed\"")
+    debug_assert(store.status_notice.untracked() == "Not available in Guest or Incognito windows", "off_the_record_disallowed notice")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control R4 cross-profile toggle cleanup, no-snapshot double-click baseline, rebuild/single-space draft_version stability, and double Enter dedup" {
+  with_zan_test_globals(fn() {
+    let (store, reqs) = atc_tracked_store(19804)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    let snap_pa = "{\"windowId\":\"w-atc-r4\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work Profile\",\"active\":false}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"r-1\",\"pattern\":\"one.example.com\",\"patterns\":[\"one.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap_pa))
+    t.run_for(250.0)
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+
+    // (1) Profile A toggles r-1 OFF -> switches to Profile B -> toggle fails -> original snapshot arrives ->
+    //     pending toggle MUST be cleared (no stale false in Save) AND no notice leaks onto Profile B.
+    reqs.clear()
+    t.click(view::Role::Switch, label="Rule one.example.com")
+    let pa_reqs = atc_rpc_records(reqs)
+    debug_assert(pa_reqs.length() == 1 && pa_reqs[0].2 == "{\"id\":\"r-1\",\"enabled\":false}", "Profile A toggle emits false")
+    let req_pa = pa_reqs[0].0
+    let snap_pb = "{\"windowId\":\"w-atc-r4\",\"darkMode\":false,\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":false},{\"id\":\"Profile 1\",\"name\":\"Work Profile\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Profile 1\"}],\"atcRules\":[{\"id\":\"r-1\",\"pattern\":\"one.example.com\",\"patterns\":[\"one.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap_pb))
+    t.run_for(100.0)
+    store.handle_invoke_reply(req_pa, false, "\"store_unavailable\"")
+    debug_assert(store.status_notice.untracked() == "", "cross-profile toggle error must not pollute Profile B notice")
+    store.apply_snapshot(parse_snapshot_json(snap_pb))
+    t.run_for(100.0)
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.atc_effective_enabled("r-1", true) == true, "Profile B must see reverted enabled=true")
+    reqs.clear()
+    atc_hover_rule(t, "one.example.com")
+    t.click(view::Role::Button, label="Edit rule one.example.com")
+    t.run_for(50.0)
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("one-b.example.com"), label="Air Traffic Control pattern")
+    t.draw()
+    t.click(view::Role::Button, label="Save Rule")
+    t.run_for(50.0)
+    let pb_save = atc_rpc_records(reqs)
+    debug_assert(
+      pb_save.length() == 1 &&
+      pb_save[0].2 == "{\"id\":\"r-1\",\"pattern\":\"one-b.example.com\",\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}",
+      "Profile B Save must carry enabled=true (never stale Profile A pending false)",
+    )
+    store.handle_invoke_reply(pb_save[0].0, true, "true")
+    t.draw()
+
+    // (2) Double-click Toggle (OFF req_1, ON req_2) with NO snapshot between replies:
+    //     req_1 ok updates baseline to false; req_2 fail reverts display & Save to false!
+    reqs.clear()
+    t.click(view::Role::Switch, label="Rule one.example.com")
+    t.click(view::Role::Switch, label="Rule one.example.com")
+    let dc_reqs = atc_rpc_records(reqs)
+    debug_assert(
+      dc_reqs.length() == 2 &&
+      dc_reqs[0].2 == "{\"id\":\"r-1\",\"enabled\":false}" &&
+      dc_reqs[1].2 == "{\"id\":\"r-1\",\"enabled\":true}",
+      "double-click toggle emits false then true",
+    )
+    store.handle_invoke_reply(dc_reqs[0].0, true, "true")
+    debug_assert(store.atc_effective_enabled("r-1", false) == true, "while req_2 is in flight, effective enabled stays true")
+    store.handle_invoke_reply(dc_reqs[1].0, false, "\"store_unavailable\"")
+    t.draw()
+    let cur_r1 = store.atc_rule_signal("r-1").untracked()
+    debug_assert(!cur_r1.enabled, "req_1 ok must advance confirmed baseline to false")
+    debug_assert(!store.atc_effective_enabled("r-1", cur_r1.enabled), "req_2 fail must revert effective enabled to false")
+    debug_assert(store.status_notice.untracked() != "", "same-session req_2 fail shows error notice")
+
+    // (3) Same-Profile reopen (seq=3) suppresses stale error notice from seq=2;
+    //     filter rebuild & single-Space picker click do NOT bump atc_draft_version.
+    reqs.clear()
+    t.click(view::Role::Switch, label="Rule one.example.com")
+    let stale_seq_reqs = atc_rpc_records(reqs)
+    debug_assert(stale_seq_reqs.length() == 1, "seq=2 toggle emitted")
+    let snap_seq3 = "{\"windowId\":\"w-atc-r4\",\"darkMode\":false,\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":false},{\"id\":\"Profile 1\",\"name\":\"Work Profile\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Profile 1\"}],\"atcRules\":[{\"id\":\"r-1\",\"pattern\":\"one.example.com\",\"patterns\":[\"one.example.com\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":false}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap_seq3))
+    t.run_for(100.0)
+    store.handle_invoke_reply(stale_seq_reqs[0].0, false, "\"store_unavailable\"")
+    debug_assert(store.status_notice.untracked() == "", "stale seq=2 toggle error must not pollute reopened seq=3 Settings")
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+
+    // Rebuild filter + single-Space click must not bump atc_draft_version
+    t.act(view::Role::TextField, view::Action::SetText("draft.example.com"), label="Air Traffic Control pattern")
+    t.draw()
+    let ver_before = store.atc_draft_version.v
+    // Single-Space Target Space picker click is a no-op (next_id == cur)
+    t.click(view::Role::Button, label="Target Space")
+    t.draw()
+    debug_assert(store.atc_draft_version.v == ver_before, "single-Space Target Space click must not bump draft_version")
+    // Filter away and back to trigger ATC section rebuild
+    t.act(view::Role::TextField, view::Action::SetText("little zan"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(store.atc_draft_version.v == ver_before, "filter rebuild must not bump draft_version")
+
+    // (4) Double Enter while upsertAtcRule is in flight deduplicates (only 1 RPC)
+    reqs.clear()
+    t.click(view::Role::TextField, label="Air Traffic Control pattern")
+    t.key(ui::key_code_enter)
+    t.key(ui::key_code_enter)
+    let ent_reqs = atc_rpc_records(reqs)
+    debug_assert(ent_reqs.length() == 1, "double Enter while upsert in flight must emit only 1 upsertAtcRule")
+    store.handle_invoke_reply(ent_reqs[0].0, true, "true")
+    debug_assert(store.atc_pattern_field.text() == "", "ok reply with unchanged draft_version clears draft")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control R6 hover-reveal Edit/Delete left of fixed right-most Toggle" {
+  with_zan_test_globals(fn() {
+    let (store, reqs) = atc_tracked_store(19806)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=760.0, theme=lg::ui_theme)
+    t.draw()
+    let snap = "{\"windowId\":\"w-atc-r6\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"r-multi\",\"pattern\":\"github.com/AFK-surf\",\"patterns\":[\"github.com/AFK-surf\",\"gitlab.com/AFK-surf\"],\"matchType\":\"prefix\",\"targetSpaceId\":\"sp-work\",\"enabled\":true},{\"id\":\"r-single\",\"pattern\":\"linear.app\",\"patterns\":[\"linear.app\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap))
+    t.run_for(250.0)
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    atc_unhover(t)
+
+    // 1. Default unhovered: Edit & Delete are hidden (not mounted / cannot be clicked); Toggles stay visible & right-aligned.
+    debug_assert(t.query(view::Role::Button, label="Edit rule linear.app") is None, "unhovered single-condition row hides Edit")
+    debug_assert(t.query(view::Role::Button, label="Delete rule linear.app") is None, "unhovered single-condition row hides Delete")
+    debug_assert(t.query(view::Role::Button, label="Edit rule github.com/AFK-surf") is None, "unhovered multi-condition row hides Edit")
+    debug_assert(t.query(view::Role::Button, label="Delete rule github.com/AFK-surf") is None, "unhovered multi-condition row hides Delete")
+    let (tx0, ty0, _tw0, _th0) = t.get(view::Role::Switch, label="Rule linear.app").rect
+    let (mx0, _my0, _mw0, _mh0) = t.get(view::Role::Switch, label="Rule github.com/AFK-surf").rect
+    debug_assert((tx0 - mx0).abs() < 0.5, "Toggles align vertically in the same right-most column")
+
+    // 2. Hover single-condition row (linear.app): Edit & Delete appear strictly to the left of Toggle; Toggle does NOT shift.
+    atc_hover_rule(t, "linear.app")
+    let (tx1, ty1, _tw1, _th1) = t.get(view::Role::Switch, label="Rule linear.app").rect
+    debug_assert((tx1 - tx0).abs() < 0.5 && (ty1 - ty0).abs() < 0.5, "hovering row must not shift Toggle position")
+    let ed_node = t.get(view::Role::Button, label="Edit rule linear.app")
+    let del_node = t.get(view::Role::Button, label="Delete rule linear.app")
+    let (ex, _, ew, _) = ed_node.rect
+    let (dx, _, dw, _) = del_node.rect
+    debug_assert(ex < dx && ex + ew <= dx && dx + dw < tx1, "order must be Edit < Delete < Toggle (right-most)")
+    debug_assert(t.query(view::Role::Button, label="Delete rule github.com/AFK-surf") is None, "non-hovered row remains hidden")
+
+    // Clicking Edit works while hovered
+    t.click(view::Role::Button, label="Edit rule linear.app")
+    t.run_for(50.0)
+    debug_assert(store.atc_editing_id.untracked() == "r-single", "hovered Edit click enters edit mode")
+    store.atc_clear_edit()
+    t.draw()
+
+    // 3. Hover multi-condition row (github.com/AFK-surf): Delete appears left of Toggle, Edit STILL absent.
+    atc_hover_rule(t, "github.com/AFK-surf")
+    debug_assert(t.query(view::Role::Button, label="Edit rule github.com/AFK-surf") is None, "hovered multi-condition row still has no Edit")
+    let (mdx, _, mdw, _) = t.get(view::Role::Button, label="Delete rule github.com/AFK-surf").rect
+    let (mx1, _, _, _) = t.get(view::Role::Switch, label="Rule github.com/AFK-surf").rect
+    debug_assert((mx1 - mx0).abs() < 0.5 && mdx + mdw < mx1, "multi-condition Delete sits left of fixed right-most Toggle")
+    reqs.clear()
+    t.click(view::Role::Button, label="Delete rule github.com/AFK-surf")
+    let del_reqs = atc_rpc_records(reqs)
+    debug_assert(del_reqs.length() == 1 && del_reqs[0].1 == "deleteAtcRule", "hovered Delete click emits deleteAtcRule")
+
+    // 4. Unhover hides Edit & Delete again
+    atc_unhover(t)
+    debug_assert(t.query(view::Role::Button, label="Edit rule linear.app") is None, "unhover hides Edit again")
+    debug_assert(t.query(view::Role::Button, label="Delete rule github.com/AFK-surf") is None, "unhover hides Delete again")
+    t.dispose()
+  })
+}
+
+test "Settings: Air Traffic Control R7 keyboard-only Tab/Shift+Tab reaches Edit/Delete via row.focus_within() without mouse hover" {
+  with_zan_test_globals(fn() {
+    let (store, reqs) = atc_tracked_store(19808)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=760.0, theme=lg::ui_theme)
+    t.draw()
+    let snap = "{\"windowId\":\"w-atc-r7\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"atcRules\":[{\"id\":\"r-multi\",\"pattern\":\"github.com/AFK-surf\",\"patterns\":[\"github.com/AFK-surf\",\"gitlab.com/AFK-surf\"],\"matchType\":\"prefix\",\"targetSpaceId\":\"sp-work\",\"enabled\":true},{\"id\":\"r-single\",\"pattern\":\"linear.app\",\"patterns\":[\"linear.app\"],\"matchType\":\"domain\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+    store.apply_snapshot(parse_snapshot_json(snap))
+    t.run_for(250.0)
+    t.act(view::Role::TextField, view::Action::SetText("air traffic"), label="Filter Settings")
+    t.run_for(200.0)
+    // Pointer stays outside all rule rows for the entire keyboard-only test
+    atc_unhover(t)
+
+    debug_assert(t.query(view::Role::Button, label="Edit rule linear.app") is None, "initial no-hover hides Edit")
+    debug_assert(t.query(view::Role::Button, label="Delete rule linear.app") is None, "initial no-hover hides Delete")
+    debug_assert(t.query(view::Role::Button, label="Delete rule github.com/AFK-surf") is None, "initial no-hover hides multi Delete")
+
+    // 1. Tab forward until multi-condition row's Toggle receives focus -> Delete mounts, Edit stays absent
+    let mut reached_multi = false
+    for _i = 0; _i < 30; _i = _i + 1 {
+      t.key(ui::key_tab)
+      t.run_for(30.0)
+      t.draw()
+      if t.query(view::Role::Button, label="Delete rule github.com/AFK-surf") is Some(_) {
+        reached_multi = true
+        break
+      }
+    }
+    debug_assert(reached_multi, "Tab must reach multi-condition row Toggle and reveal Delete without mouse")
+    debug_assert(t.query(view::Role::Button, label="Edit rule github.com/AFK-surf") is None, "multi-condition row keeps Edit hidden on keyboard focus")
+
+    // 2. Tab forward to single-condition row's Toggle -> Edit & Delete mount; multi-condition row hides again
+    let mut reached_single = false
+    for _i = 0; _i < 10; _i = _i + 1 {
+      t.key(ui::key_tab)
+      t.run_for(250.0)
+      t.draw()
+      if t.query(view::Role::Button, label="Edit rule linear.app") is Some(_) {
+        reached_single = true
+        break
+      }
+    }
+    debug_assert(reached_single, "Tab must reach single-condition row Toggle and reveal Edit/Delete without mouse")
+    debug_assert(t.query(view::Role::Button, label="Delete rule linear.app") is Some(_), "single-condition Delete mounted on keyboard focus")
+    debug_assert(t.query(view::Role::Button, label="Delete rule github.com/AFK-surf") is None, "leaving multi-condition row hides its Delete")
+
+    // 3. Shift+Tab from Toggle -> Delete -> Edit, then Enter triggers Edit (focus moves to footer pattern input, hiding row actions)
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.run_for(30.0)
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.run_for(30.0)
+    t.key(ui::key_code_enter)
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(store.atc_editing_id.untracked() == "r-single", "Shift+Tab x2 + Enter activates Edit rule linear.app")
+    debug_assert(t.query(view::Role::Button, label="Edit rule linear.app") is None, "focus leaving row to pattern input hides Edit")
+    debug_assert(t.query(view::Role::Button, label="Delete rule linear.app") is None, "focus leaving row to pattern input hides Delete")
+
+    // 4. Cancel edit, Shift+Tab back into linear.app Toggle -> Shift+Tab x1 to Delete -> Enter emits deleteAtcRule
+    store.atc_clear_edit()
+    t.draw()
+    let mut back_on_single = false
+    for _i = 0; _i < 10; _i = _i + 1 {
+      t.key(ui::key_tab, mods=ui::mod_shift_key)
+      t.run_for(50.0)
+      t.draw()
+      if t.query(view::Role::Button, label="Delete rule linear.app") is Some(_) {
+        back_on_single = true
+        break
+      }
+    }
+    debug_assert(back_on_single, "Shift+Tab from footer reaches linear.app Toggle and reveals Delete")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.run_for(30.0)
+    reqs.clear()
+    t.key(ui::key_code_enter)
+    t.run_for(50.0)
+    let kdel = atc_rpc_records(reqs)
+    debug_assert(kdel.length() == 1 && kdel[0].1 == "deleteAtcRule" && kdel[0].2 == "{\"id\":\"r-single\"}", "Shift+Tab + Enter triggers deleteAtcRule")
+    t.dispose()
+  })
+}
