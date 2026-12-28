@@ -2635,13 +2635,14 @@ test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until conf
   debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "protection placeholder shown")
   debug_assert(t.rect_of("Back to Spaces") is Some(_), "escape hatch shown while blocked")
 
-  // Tapping "Back to Spaces" exits incognito so the user is never trapped.
+  // Tapping "Back to Spaces" exits incognito and lands on Spaces so the user is never trapped.
   let escape = t.drive("timeout 3000\ntap Back to Spaces\nwait 100", max=12000)
   debug_assert(escape.contains("DRIVE PASS"), escape.join("\n"))
   debug_assert(!state.is_incognito(), "Back to Spaces exits incognito")
-  debug_assert(t.rect_of("Search or enter website") is Some(_), "normal search restored after Back to Spaces")
+  debug_assert(state.shell_tab.untracked() == 1 && state.surface() == mobile_core::MobileSurface::TabGrid && t.rect_of("Spaces") is Some(_), "Spaces restored after Back to Spaces")
 
-  // Re-enter incognito while still rejected, then confirm via 200ms retry.
+  // Re-enter incognito on the browse surface while still rejected, then confirm via 200ms retry.
+  state.select_shell_tab(0)
   state.set_incognito(true)
   t.frame()
   debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Enabling privacy protection...") is Some(_), "fail-closed again on re-entry")

@@ -77,6 +77,7 @@ pub struct MobileAppState {
   priv state_load_gen : signals::Ref[Int]
   priv user_chose_shell_tab : signals::Ref[Bool]
   priv startup_ops : Array[StartupOp]
+  priv snapshot_encode_count : signals::Ref[Int]
   // (numbers each closing of a normal tab, so an Undo brings back its own and no later one)
   priv close_seq : signals::Ref[Int]
   priv pins_load_phase : signals::Ref[PinsLoadPhase]
@@ -115,6 +116,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     state_load_gen: signals::ref_new(0),
     user_chose_shell_tab: signals::ref_new(false),
     startup_ops: [],
+    snapshot_encode_count: signals::ref_new(0),
     close_seq: signals::ref_new(0),
     pins_load_phase: signals::ref_new(PinsLoadPhase::Idle),
     pins_load_gen: signals::ref_new(0),
@@ -867,6 +869,10 @@ pub fn MobileAppState::set_archive_after(self : MobileAppState, after : mobile_c
   if self.is_buffering_startup() || self.manager.v.settings.archive_after != after { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, archive_after: after } }) }
 }
 
+pub fn MobileAppState::set_open_to(self : MobileAppState, open_to : mobile_core::OpenTo) -> Unit {
+  if self.is_buffering_startup() || self.manager.v.settings.open_to != open_to { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, open_to } }) }
+}
+
 fn MobileAppState::can_dispatch_sync_now(self : MobileAppState) -> Bool {
   self.manager.v.settings.sync_feature_enabled && !self.is_buffering_startup() && match self.sync_ctrl.v {
     Some(c) => c.can_dispatch_sync()
@@ -1158,15 +1164,25 @@ fn MobileAppState::change_settings(self : MobileAppState, change : (mobile_core:
   self.bump()
 }
 
-fn MobileAppState::persist_normal_state(self : MobileAppState) -> Unit {
+fn MobileAppState::encode_normal_snapshot(self : MobileAppState) -> String {
+  self.snapshot_encode_count.v += 1
+  self.space_store.v.snapshot_json()
+}
+
+fn MobileAppState::persist_normal_snapshot(self : MobileAppState, snap : String) -> Unit {
   if self.is_buffering_startup() { return }
   match self.persist_worker.v {
-    Some(w) => if !w.send(PersistCmd::SaveState(self.space_store.v.snapshot_json())) {
+    Some(w) => if !w.send(PersistCmd::SaveState(snap)) {
       self.last_state_persist_error.v = "persist worker closed"
       self.bump()
     }
     None => ()
   }
+}
+
+fn MobileAppState::persist_normal_state(self : MobileAppState) -> Unit {
+  if self.is_buffering_startup() { return }
+  self.persist_normal_snapshot(self.encode_normal_snapshot())
 }
 
 pub fn MobileAppState::request_persisted_load(self : MobileAppState) -> Bool {
@@ -1262,6 +1278,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           self.last_state_persist_error.v = ""
           let user_chose_tab = self.user_chose_shell_tab.v || self.has_draft()
           self.user_chose_shell_tab.v = false
+          let had_ops = self.startup_ops.length() > 0
           let mut has_nav_op = false
           for op in self.startup_ops {
             if op is StartupOp::OpenUrl(_, _, _, _, _) || op is StartupOp::UndoArchive(_, _) || op is StartupOp::SelectTab(_, _) {
@@ -1299,7 +1316,10 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             self.space_store.v.surface = mobile_core::MobileSurface::TabGrid
           }
           if self.manager.v.settings.sync_feature_enabled { let _ = self.ensure_sync_worker() }
-          if self.space_store.v.snapshot_json() != mobile_core::MobileSpaceStore::new().snapshot_json() { self.persist_normal_state() }
+          if had_ops {
+            let snap = self.encode_normal_snapshot()
+            if snap != mobile_core::MobileSpaceStore::new().snapshot_json() { self.persist_normal_snapshot(snap) }
+          }
           self.bump()
         }
         Ok(Some(raw)) => match mobile_core::MobileSpaceStore::from_snapshot_json(raw) {
@@ -1326,7 +1346,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             restored_store.tabs = self.manager.v
             self.space_store.v = restored_store
             self.remember_regular_space()
-            let saved = self.space_store.v.snapshot_json()
+            let saved = if self.startup_ops.length() > 0 { Some(self.encode_normal_snapshot()) } else { None }
             let ops : Array[StartupOp] = []
             for op in self.startup_ops { ops.push(op) }
             self.startup_ops.clear()
@@ -1430,7 +1450,10 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             if was_bg && was_shield { self.space_store.v.arm_incognito_opaque_shield(true) }
             self.reconcile_sync_feature_change(prev_sync, self.manager.v.settings.sync_feature_enabled)
             // (into Incognito and out again, or back where it was: nothing to save)
-            if self.space_store.v.snapshot_json() != saved { self.persist_normal_state() }
+            if saved is Some(before) {
+              let after = self.encode_normal_snapshot()
+              if after != before { self.persist_normal_snapshot(after) }
+            }
             self.bump()
           }
         }

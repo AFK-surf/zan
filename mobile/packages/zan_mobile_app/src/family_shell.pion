@@ -12,7 +12,7 @@ import "ui"
 import "view"
 
 #derive(Eq)
-enum FamilyRoute { Browse; Settings; SearchEngines; Archive; About }
+enum FamilyRoute { Browse; Settings; SearchEngines; OpenTo; Archive; About }
 
 struct FamilyState {
   app : MobileAppState
@@ -276,7 +276,11 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
       let _ = mobile_ui::EmptyState(
         mobile_ui::screen(host), icon=invar_icons::shield(), title=fn() { "Enabling privacy protection..." },
         message=fn() { "Private browsing stays hidden until screen capture protection is active." },
-        action=(fn() { "Back to Spaces" }, fn() { app.set_incognito(false) }),
+        action=(fn() { "Back to Spaces" }, fn() {
+          app.set_incognito(false)
+          s.search_left()
+          app.select_shell_tab(1)
+        }),
       )
       return
     }
@@ -287,6 +291,7 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
           Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) })
           Settings => family_settings(v, s)
           SearchEngines => family_engines(v, s)
+          OpenTo => family_open_to(v, s)
           Archive => family_archive(v, s)
           About => family_about(v, s)
         }
