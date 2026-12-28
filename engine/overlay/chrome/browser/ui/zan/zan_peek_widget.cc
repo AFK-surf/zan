@@ -31,6 +31,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
+#include "chrome/browser/ui/zan/zan_copy_url_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_split_header.h"
 #include "chrome/browser/ui/zan/zan_peek_backdrop.h"
@@ -1629,7 +1630,8 @@ void ZanPeekWidget::CopyCurrentUrl() {
   if (!clipboard) {
     return;
   }
-  const std::u16string expected = base::UTF8ToUTF16(resolved);
+  const std::u16string expected =
+      base::UTF8ToUTF16(StripTrackingParams(resolved));
   const ui::ClipboardSequenceNumberToken before =
       clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste);
   {

@@ -307,7 +307,7 @@ fn build_batch_menu_body(
         }
         if urls.length() > 0 {
           let said = if urls.length() == 1 { "Copied 1 link!" } else { "Copied " + urls.length().to_string() + " links!" }
-          (store.invoke)("copyText", json_obj_str2("text", urls.join("\n"), "toast", said))
+          (store.invoke)("copyText", json_obj_copy_url(urls.join("\n"), said, lines=true))
         }
       })
     })

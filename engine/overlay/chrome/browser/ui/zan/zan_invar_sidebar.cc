@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_copy_url_policy.h"
 #include "ui/compositor/compositor.h"
 
 #include <algorithm>
@@ -6505,8 +6506,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("empty_text"));
       return;
     }
+    std::string to_copy = zan::ResolveSidebarCopyText(
+        *text, params.FindBool("cleanUrl").value_or(false),
+        params.FindBool("cleanUrlLines").value_or(false));
     ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
-        .WriteText(base::UTF8ToUTF16(*text));
+        .WriteText(base::UTF8ToUTF16(to_copy));
     if (const std::string* toast = params.FindString("toast");
         toast && !toast->empty() && shell_view_) {
       shell_view_->ShowToast(*toast);

@@ -286,6 +286,7 @@ source_set("zan") {
     "zan_context_menu_policy.h",
     "zan_context_menu_widget.cc",
     "zan_context_menu_widget.h",
+    "zan_copy_url_policy.h",
     "zan_crash_config.h",
     "zan_default_browser_platform.h",
     "zan_default_browser_policy.h",

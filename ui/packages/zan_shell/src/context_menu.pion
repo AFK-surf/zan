@@ -570,7 +570,7 @@ fn build_tab_folder_menu_body(
               Some(tid) =>
                 match store.tab_by_id(tid) {
                   Some(t) if sidebar_url_is_copyable(t.url) =>
-                    (store.invoke)("copyText", json_obj_str2("text", t.url, "toast", "Copied current URL!"))
+                    (store.invoke)("copyText", json_obj_copy_url(t.url, "Copied current URL!"))
                   _ => ()
                 }
               None => ()
@@ -790,7 +790,7 @@ fn build_essential_menu_rows(
           let f = store.favorite_signal(signals::untracked(target_id_by)).untracked()
           close()
           if sidebar_url_is_copyable(f.url) {
-            (sb.invoke)("copyText", json_obj_str2("text", f.url, "toast", "Copied current URL!"))
+            (sb.invoke)("copyText", json_obj_copy_url(f.url, "Copied current URL!"))
           }
         },
       )
@@ -846,7 +846,7 @@ fn build_essential_menu_rows(
           let u = signals::untracked(get_url)
           close()
           if sidebar_url_is_copyable(u) {
-            (sb.invoke)("copyText", json_obj_str2("text", u, "toast", "Copied current URL!"))
+            (sb.invoke)("copyText", json_obj_copy_url(u, "Copied current URL!"))
           }
         },
       )

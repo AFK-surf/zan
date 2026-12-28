@@ -42,6 +42,7 @@
 #include "chrome/browser/ui/startup/startup_tab.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_context_menu_widget.h"
+#include "chrome/browser/ui/zan/zan_copy_url_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
@@ -1607,7 +1608,7 @@ class LittleZan final : public views::WidgetDelegate,
       finish(false);
       return;
     }
-    const std::string expected_utf8(resolved);
+    const std::string expected_utf8 = StripTrackingParams(resolved);
     const std::u16string expected = base::UTF8ToUTF16(expected_utf8);
     const ui::ClipboardSequenceNumberToken before =
         clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste);
