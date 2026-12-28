@@ -1166,7 +1166,7 @@ pub fn build_little_zan_bar(
     build_top_toolbar_ground(bar, stops_s, paper_s, dark_s, grain_on_s, grain_alpha_s, frame_geom_s, translucent=fn() { translucent_s.get() })
 
     let _ = bar.box(fn(strip : view::View) -> Unit {
-      let _ = strip.row(true).fills_across(true).height(LITTLE_ZAN_BAR_H - 1.0)
+      let _ = strip.row(true).fills_across(true).height(LITTLE_ZAN_BAR_H)
         .padding(view::Live::By(fn() {
           let s = state.get()
           (ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD - lz_back_pull(s) * back_pull_t(), 0.0,

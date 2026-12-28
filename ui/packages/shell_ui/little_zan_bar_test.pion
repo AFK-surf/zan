@@ -1509,3 +1509,47 @@ test "little_zan_bar: Cmd/Ctrl+L, Windows Alt+D, host urlEditOpenSeq, Windows Al
     "macOS ui::key_forward must not fire goForward: \{mac_fwd_calls.join(", ")}")
   tmf.dispose()
 }
+
+test "little_zan_bar: macOS and Windows controls sit vertically centered in LITTLE_ZAN_BAR_H alongside caption buttons" {
+  let bar_mid = LITTLE_ZAN_BAR_H / 2.0
+  let cases : Array[(String, LittleZanState)] = [
+    ("macos", LittleZanState::{
+      ..lz_sample_state(false, is_mac=true, lead=80.0, back=true),
+      can_edit_url: true,
+    }),
+    ("windows", LittleZanState::{
+      ..lz_win_state(false),
+      can_go_back: true,
+      can_edit_url: true,
+    }),
+  ]
+  for item in cases {
+    let (tag, init) = item
+    let (t, _st, _mo) = lz_mount(init, w=1080.0, h=200.0)
+    t.run_for(300.0)
+    t.draw()
+    for lbl in ["Back", "Open in Personal", "Choose Space", "Copy URL", "Address Bar"] {
+      let r = lz_node_rect(t, view::Role::Button, lbl)
+      let top = r.1
+      let bottom = LITTLE_ZAN_BAR_H - (r.1 + r.3)
+      let mid = r.1 + r.3 / 2.0
+      debug_assert((top - bottom).abs() <= 0.1 && (mid - bar_mid).abs() <= 0.1,
+        "\{tag} \{lbl}: expected centered in \{LITTLE_ZAN_BAR_H}dp (mid=\{bar_mid}), got y=\{r.1} h=\{r.3} top=\{top} bottom=\{bottom}")
+    }
+    let prof_label = if init.is_mac { "Default" } else { "Work" }
+    let prof = t.rect_of(prof_label).unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(prof.2 > 0.0 && prof.3 > 0.0, "\{tag}: profile text visible")
+    let prof_mid = prof.1 + prof.3 / 2.0
+    debug_assert((prof_mid - bar_mid).abs() <= 0.5,
+      "\{tag} profile \{prof_label}: expected vertical center near \{bar_mid}, got \{prof_mid} (y=\{prof.1} h=\{prof.3})")
+    if init.win_caption_buttons {
+      for key in ["Minimize", "Maximize", "Close"] {
+        let r = lz_node_rect(t, view::Role::Button, key)
+        let mid = r.1 + r.3 / 2.0
+        debug_assert((mid - bar_mid).abs() <= 0.1 && (r.3 - LITTLE_ZAN_BAR_H).abs() <= 0.1,
+          "\{tag} \{key}: expected centered in \{LITTLE_ZAN_BAR_H}dp, got y=\{r.1} h=\{r.3}")
+      }
+    }
+    t.dispose()
+  }
+}
