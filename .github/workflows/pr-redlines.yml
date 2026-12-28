@@ -42,6 +42,10 @@ jobs:
           node --check engine/scripts/verify-engine-pr-approval.mjs
           node --test engine/scripts/verify-engine-pr-approval.test.mjs
 
+      - name: Self-test release publish window lock
+        shell: bash
+        run: bash .github/scripts/test-verify-reuse-run-sha.sh --merge-window-only
+
       # Keep syntax manifests separate from the native test binaries. Each input still
       # goes through cas_syntax_check, which validates its command, headers and search paths.
       - name: Identify the syntax cache slot
@@ -72,6 +76,7 @@ jobs:
           MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           RUN_PREBUILT_PION_TEST: "1"
           ZAN_ENGINE_FREEZE: ${{ vars.ZAN_ENGINE_FREEZE }}
+          ZAN_RELEASE_PUBLISH_LOCK: ${{ vars.ZAN_RELEASE_PUBLISH_LOCK }}
           ZAN_PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -87,6 +92,25 @@ jobs:
                 exit 1
               fi
               MODE_ARGS=(--merge-group)
+              if [ -n "${ZAN_RELEASE_PUBLISH_LOCK:-}" ]; then
+                LOCK_CHECK_SCRIPT="$(mktemp)"
+                if ! git show "${BASE_REF}:.github/scripts/verify-reuse-run-sha.sh" > "${LOCK_CHECK_SCRIPT}" 2>/dev/null; then
+                  rm -f "${LOCK_CHECK_SCRIPT}"
+                  echo "ERROR: ZAN_RELEASE_PUBLISH_LOCK is active, but failed to extract .github/scripts/verify-reuse-run-sha.sh from trusted base ${BASE_REF} (fail-closed)" >&2
+                  exit 1
+                fi
+                if ! grep -q -- '--check-merge-window' "${LOCK_CHECK_SCRIPT}"; then
+                  rm -f "${LOCK_CHECK_SCRIPT}"
+                  echo "ERROR: ZAN_RELEASE_PUBLISH_LOCK is active, but trusted base ${BASE_REF} .github/scripts/verify-reuse-run-sha.sh lacks --check-merge-window support (fail-closed)" >&2
+                  exit 1
+                fi
+                LOCK_CHECK_RC=0
+                bash "${LOCK_CHECK_SCRIPT}" --check-merge-window "${ZAN_RELEASE_PUBLISH_LOCK}" "${MERGE_GROUP_HEAD_SHA}" || LOCK_CHECK_RC=$?
+                rm -f "${LOCK_CHECK_SCRIPT}"
+                if [ "${LOCK_CHECK_RC}" -ne 0 ]; then
+                  exit "${LOCK_CHECK_RC}"
+                fi
+              fi
               ;;
             push)
               if [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
