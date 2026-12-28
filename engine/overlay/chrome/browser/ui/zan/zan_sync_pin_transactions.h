@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "base/functional/function_ref.h"
-#include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_pin_adapter_policy.h"
 #include "chrome/browser/ui/zan/zan_pin_reconciler.h"
@@ -22,28 +21,6 @@ namespace zan {
 class ZanInvarSidebar;
 
 using PinKey = std::pair<std::string, std::string>;
-
-struct PinWaiterRef {
-  PinWaiterRef();
-  PinWaiterRef(base::WeakPtr<ZanInvarSidebar> sidebar,
-               int tab_id,
-               uint64_t bind_gen,
-               std::string persist_space,
-               std::string folder_id,
-               uint64_t loc_edit_gen);
-  PinWaiterRef(const PinWaiterRef&);
-  PinWaiterRef& operator=(const PinWaiterRef&);
-  PinWaiterRef(PinWaiterRef&&) noexcept;
-  PinWaiterRef& operator=(PinWaiterRef&&) noexcept;
-  ~PinWaiterRef();
-
-  base::WeakPtr<ZanInvarSidebar> sidebar;
-  int tab_id = 0;
-  uint64_t bind_gen = 0;
-  std::string persist_space;
-  std::string folder_id;
-  uint64_t loc_edit_gen = 0;
-};
 
 struct PinReplacement {
   PinReplacement();
@@ -90,12 +67,6 @@ struct MadePinEntry {
   uint64_t loc_edit_gen = 0;
 };
 
-enum class CancelPinTxnResult {
-  kNone,
-  kCancelledCreator,
-  kCancelledBusyWaiter,
-};
-
 struct ParsedCreateBatchApplied {
   ParsedCreateBatchApplied();
   ParsedCreateBatchApplied(const ParsedCreateBatchApplied&);
@@ -116,40 +87,54 @@ struct AutoTitleWriteOutcome {
   bool schedule_snapshot = false;
 };
 
-// Cross-window Profile-level single-flight create/deferred-remove transactions.
-std::map<PinKey, PinTxnState>& ProfilePinTxns();
-std::map<PinKey, std::map<uint64_t, PinWaiterRef>>& ProfilePinWaiters();
+// Single-source-of-truth cross-window pin reconciler and read-epoch tracking.
+PinReconciler& GlobalPinReconciler();
 std::map<PinKey, std::vector<PinReplacement>>& TombstoneReplacements();
-std::set<PinKey>& RevocableCancelCreates();
+std::set<PinKey>& ReconcilerRetiredPinIds();
 
-bool HasBusyPinTxnInProfile(const std::string& profile_id);
-bool IsPinTxnBusy(const std::string& profile_id, const std::string& pin_id);
+uint64_t AllocProfileReadEpoch(const std::string& profile_id,
+                               uint64_t min_epoch = 0);
+std::optional<uint64_t> LastStartedProfileReadEpoch(
+    const std::string& profile_id);
+uint64_t NextRequiredReadbackEpoch(const std::string& profile_id);
 
-std::vector<PinWaiterRef> TakePinWaiters(const PinKey& key,
-                                         uint64_t exclude_bind_gen);
-
-// Registers a queued waiter in `txn` and `ProfilePinWaiters()`, preserving the
-// first `(persist_space, folder_id, loc_edit_gen)` snapshot via `try_emplace`.
-void RegisterPinWaiterEntry(PinTxnState& txn,
-                            const std::string& profile_id,
-                            const std::string& pin_id,
-                            uint64_t create_gen,
-                            PinWaiterRef waiter);
-
-// Completes a deferred create-remove transaction on `ProfilePinTxns()`,
-// extracting queued waiters when the transaction becomes idle.
-bool FinishDeferredCreateRemoveTxnState(
+void RecordPinSnapshot(const std::string& profile_id,
+                       const std::string& pin_id,
+                       base::DictValue snapshot);
+void ErasePinSnapshot(const std::string& profile_id,
+                      const std::string& pin_id);
+bool HasPinSnapshot(const std::string& profile_id,
+                    const std::string& pin_id);
+void RecordPinUndoReceipt(const std::string& profile_id,
+                          const std::string& pin_id,
+                          PinTombstoneStamp stamp);
+void ErasePinUndoReceipt(const std::string& profile_id,
+                         const std::string& pin_id);
+std::optional<PinTombstoneStamp> FindPinUndoReceipt(
     const std::string& profile_id,
-    const std::string& pin_id,
-    std::vector<PinWaiterRef>* out_waiters);
+    const std::string& pin_id);
+void MarkPendingRemoveUndo(const std::string& profile_id,
+                           const std::string& pin_id,
+                           uint64_t op_gen);
+void SetDeferredRemoveUndo(const std::string& profile_id,
+                           const std::string& pin_id,
+                           bool save_undo);
+void ClearDeferredRemoveUndo(const std::string& profile_id,
+                             const std::string& pin_id);
+bool HasPendingRemoveUndo(const std::string& profile_id,
+                          const std::string& pin_id);
+void BeginProfileSpaceMigration(const std::string& profile_id);
+void EndProfileSpaceMigration(const std::string& profile_id);
+bool HasActiveProfileSpaceMigration(const std::string& profile_id);
+bool DispatchBackgroundProfileRead(const std::string& profile_id,
+                                   uint64_t min_epoch);
 
-// Cancels a creator or queued waiter binding in `ProfilePinTxns()` /
-// `ProfilePinWaiters()`, recording `RevocableCancelCreates()` when a creator
-// is cancelled from a user-reversible tab close.
-CancelPinTxnResult CancelPinTxnBindingState(const std::string& profile_id,
-                                            const std::string& pin_id,
-                                            uint64_t bind_gen,
-                                            bool save_undo_snapshot);
+bool HasActivePinWorkInProfile(const std::string& profile_id);
+bool IsPinManaged(const std::string& profile_id, const std::string& pin_id);
+bool IsPinRemoveInFlight(const std::string& profile_id,
+                         const std::string& pin_id);
+bool IsPinSuppressedByReconciler(const std::string& profile_id,
+                                 const std::string& pin_id);
 
 // Deterministic pin ID keyed by (persist_space, folder_id, url); empty
 // `folder_id` preserves legacy `"<space> <url>"` hashing.
@@ -204,60 +189,8 @@ bool ShouldClearPinFolderAfterRead(
     const base::DictValue* disk_pin);
 
 void ClearGlobalPinTxnStateForProfile(const std::string& profile_id);
-void ErasePinTxnTombstoneAndCancel(const std::string& profile_id,
-                                   const std::string& pin_id);
-
-// Level-triggered pin reconciler state & readback helpers.
-PinReconciler& GlobalPinReconciler();
-std::set<PinKey>& ReconcilerRetiredPinIds();
-
-uint64_t AllocProfileReadEpoch(const std::string& profile_id,
-                               uint64_t min_epoch = 0);
-std::optional<uint64_t> LastStartedProfileReadEpoch(
-    const std::string& profile_id);
-uint64_t NextRequiredReadbackEpoch(const std::string& profile_id);
-
-void RecordPinSnapshot(const std::string& profile_id,
-                       const std::string& pin_id,
-                       base::DictValue snapshot);
-void ErasePinSnapshot(const std::string& profile_id,
-                      const std::string& pin_id);
-bool HasPinSnapshot(const std::string& profile_id,
-                    const std::string& pin_id);
-
-void RecordPinUndoReceipt(const std::string& profile_id,
-                          const std::string& pin_id,
-                          PinTombstoneStamp stamp);
-void ErasePinUndoReceipt(const std::string& profile_id,
-                         const std::string& pin_id);
-std::optional<PinTombstoneStamp> FindPinUndoReceipt(
-    const std::string& profile_id,
-    const std::string& pin_id);
-
-void MarkPendingRemoveUndo(const std::string& profile_id,
-                           const std::string& pin_id,
-                           uint64_t op_gen);
-void SetDeferredRemoveUndo(const std::string& profile_id,
-                           const std::string& pin_id,
-                           bool save_undo);
-void ClearDeferredRemoveUndo(const std::string& profile_id,
-                             const std::string& pin_id);
-bool HasPendingRemoveUndo(const std::string& profile_id,
+void ErasePinTxnTombstone(const std::string& profile_id,
                           const std::string& pin_id);
-
-void BeginProfileSpaceMigration(const std::string& profile_id);
-void EndProfileSpaceMigration(const std::string& profile_id);
-bool HasActiveProfileSpaceMigration(const std::string& profile_id);
-
-bool HasActivePinWorkInProfile(const std::string& profile_id);
-bool IsPinManaged(const std::string& profile_id, const std::string& pin_id);
-bool IsPinRemoveInFlight(const std::string& profile_id,
-                         const std::string& pin_id);
-bool IsPinSuppressedByReconciler(const std::string& profile_id,
-                                 const std::string& pin_id);
-bool DispatchBackgroundProfileRead(const std::string& profile_id,
-                                   uint64_t min_epoch);
-
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_PIN_TRANSACTIONS_H_
