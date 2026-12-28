@@ -1354,6 +1354,27 @@ fn ov_chrome_matches(store : SidebarStore, query : String) -> Bool {
   (ov_chrome_rail_visible(store) && shell_ui::shell_settings_matches_filter(query, ov_kw_chrome_rail))
 }
 let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window"
+let ov_kw_atc : String = "general air traffic control atc; link routing external links space rule rules"
+
+fn ov_atc_rule_matches_query(store : SidebarStore, r : AtcRuleItem, query : String) -> Bool {
+  let sp_name = if r.target_space_id != "" {
+    let sp = store.space_signal(r.target_space_id).get()
+    if sp.name != "" { sp.name } else { r.target_space_name }
+  } else {
+    r.target_space_name
+  }
+  let hay = r.pattern + " " + r.patterns.join(" ") + " " + r.match_type + " " + sp_name + " " + r.target_space_name
+  shell_ui::shell_settings_matches_filter(query, hay)
+}
+
+fn ov_atc_has_match(store : SidebarStore, query : String) -> Bool {
+  if store.is_off_the_record.get() || !store.atc_rules_known.get() { return false }
+  if shell_ui::shell_settings_matches_filter(query, ov_kw_atc) { return true }
+  for r in store.atc_rules.get() {
+    if ov_atc_rule_matches_query(store, r, query) { return true }
+  }
+  false
+}
 let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player"
 let ov_kw_crash : String = "general crash reports; send crash reports; crashes crashed crash reporting quits unexpectedly bug diagnostics privacy"
 let ov_kw_window_close : String = "general window close; closing the last window; keep tabs & pinned tabs; keep pinned tabs only; clear tabs & pinned tabs; reopen close last window"
@@ -1410,7 +1431,7 @@ fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   if store.crash_reporting_enabled.get() is Some(_) && m(ov_kw_crash) {
     return true
   }
-  if !store.is_off_the_record.get() && (m(ov_kw_pip) || m(ov_kw_folders) || m(ov_kw_favorites) || arc_import_matches(store, query)) {
+  if !store.is_off_the_record.get() && (m(ov_kw_pip) || m(ov_kw_folders) || m(ov_kw_favorites) || ov_atc_has_match(store, query) || arc_import_matches(store, query)) {
     return true
   }
   false
@@ -1422,6 +1443,7 @@ fn ov_clear_settings_submodes(store : SidebarStore) -> Unit {
   store.confirm_delete_profile_id.set("")
   store.confirm_delete_space_id.set("")
   store.confirm_delete_folder_id.set("")
+  store.atc_clear_edit()
   store.auto_archive_menu_open.set(false)
   store.status_notice.set("")
   zan_space_edit_drop(store, "settings")
@@ -1704,6 +1726,464 @@ fn build_zan_settings_extra_general(
         },
         group=0,
       )
+    },
+  )
+
+  // 2b2. Air Traffic Control (hidden on older hosts lacking `atcRules` in snapshot, and hidden in OTR/Guest).
+  let atc_kinds : Array[String] = ["contains", "domain", "prefix", "equals", "wildcard"]
+  let atc_match_label = fn(kind : String) -> String {
+    if kind == "contains" { "Contains" }
+    else if kind == "domain" { "Domain" }
+    else if kind == "prefix" { "Prefix" }
+    else if kind == "equals" { "Equals" }
+    else if kind == "wildcard" { "Wildcard" }
+    else { kind }
+  }
+  let atc_next_kind = fn(cur : String) -> String {
+    for i = 0; i < atc_kinds.length(); i = i + 1 {
+      if atc_kinds[i] == cur {
+        return atc_kinds[(i + 1) % atc_kinds.length()]
+      }
+    }
+    atc_kinds[0]
+  }
+  let atc_space_name = fn(sid : String) -> String {
+    let sp = store.space_signal(sid).get()
+    if sp.name != "" { sp.name } else { sid }
+  }
+  let atc_valid_space_id = fn() -> Option[String] {
+    let want = store.atc_draft_space_id.get()
+    if want == "" { return None }
+    for sid in store.space_ids.get() {
+      if sid == want { return Some(want) }
+    }
+    None
+  }
+  let atc_valid_space_id_untracked = fn() -> Option[String] {
+    let want = store.atc_draft_space_id.untracked()
+    if want == "" { return None }
+    for sid in store.space_ids.untracked() {
+      if sid == want { return Some(want) }
+    }
+    None
+  }
+  let atc_can_submit = fn() -> Bool {
+    let eid = store.atc_editing_id.get()
+    // If editing a rule that was concurrently deleted, keep Save clickable so pressing it clears the stale edit state.
+    if eid != "" {
+      let _ = store.atc_rules.get()
+      if store.atc_rule_by_id(eid) is None { return true }
+    }
+    if store.atc_pattern_field.text().trim() == "" { return false }
+    if atc_valid_space_id() is None { return false }
+    if eid == "" && store.atc_rules.get().length() >= 500 { return false }
+    true
+  }
+  let atc_filtered_rule_ids = fn() -> Array[String] {
+    let q = filter_q().trim()
+    if q == "" || shell_ui::shell_settings_matches_filter(q, ov_kw_atc) {
+      return store.atc_rule_ids.get()
+    }
+    let out : Array[String] = []
+    for r in store.atc_rules.get() {
+      if ov_atc_rule_matches_query(store, r, q) {
+        out.push(r.id)
+      }
+    }
+    out
+  }
+  let atc_submit = fn(raw : String) -> Unit {
+    let eid = store.atc_editing_id.untracked()
+    let mut enabled_val = true
+    if eid != "" {
+      match store.atc_rule_by_id(eid) {
+        None => {
+          // Rule was deleted concurrently (even if target Space also disappeared): clear stale edit state and never recreate.
+          store.atc_clear_edit()
+          return
+        }
+        Some(live) => {
+          if live.pattern_count > 1 {
+            // Never overwrite multi-condition rules with a single condition.
+            store.atc_clear_edit()
+            return
+          }
+          enabled_val = store.atc_effective_enabled(eid, live.enabled)
+        }
+      }
+    }
+    if store.atc_is_upsert_duplicate() { return }
+    let pat = raw.trim()
+    if pat == "" { return }
+    let sid = match atc_valid_space_id_untracked() {
+      Some(id) => id
+      None => return
+    }
+    if eid == "" && store.atc_rules.untracked().length() >= 500 {
+      return
+    }
+    let kind = store.atc_draft_kind.untracked()
+    let id_part = if eid != "" { "\"id\":" + json::to_string(eid) + "," } else { "" }
+    let payload = "{" + id_part +
+      "\"pattern\":" + json::to_string(pat) +
+      ",\"matchType\":" + json::to_string(kind) +
+      ",\"targetSpaceId\":" + json::to_string(sid) +
+      ",\"enabled\":" + (if enabled_val { "true" } else { "false" }) + "}"
+    store.atc_begin_upsert()
+    (store.invoke)("upsertAtcRule", payload)
+  }
+  let atc_picker_button = fn(
+    parent_v : view::View,
+    label : () -> String,
+    text_by : () -> String,
+    on_press : () -> Unit,
+    disabled : () -> Bool,
+    muted_by : () -> Bool,
+  ) -> Unit {
+    let _ = lg::liquid_button_node(
+      parent_v,
+      label,
+      on_press,
+      flat=true,
+      secondary=true,
+      disabled=disabled,
+      height=shell_ui::SK_CTRL_H - shell_ui::SP_4,
+      pad_x=shell_ui::SP_10,
+      radius=shell_ui::SP_8 - 1.0,
+      content=fn(c : view::View) -> Unit {
+        let _ = c
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(5.0))
+        let _ = <ui::Text
+          in={c}
+          size={shell_ui::TX_FOOTNOTE}
+          weight={500}
+          lines={1}
+          color_by=>{
+            if muted_by() { lg::surface_in(c).ink_secondary } else { lg::surface_in(c).ink }
+          }
+          text_by=>{text_by()}
+        />
+        let _ = shell_ui::shell_icon(
+          c,
+          shell_ui::ICON_CHEVRON_DOWN,
+          size=11.0,
+          color_by=fn() { shell_ui::sk_ink_soft(lg::is_dark_in(c)) },
+        )
+      },
+    )
+  }
+  shell_ui::shell_settings_group_dyn(
+    parent,
+    "Air Traffic Control",
+    fn() {
+      if store.atc_rules.get().length() >= 500 {
+        "Route links clicked in other apps to a matching Space automatically. Limit reached (500 rules)."
+      } else if store.space_ids.get().length() == 0 {
+        "Create a Space first to route external links automatically."
+      } else {
+        "Route links clicked in other apps to a matching Space automatically."
+      }
+    },
+    fn() { ov_atc_has_match(store, filter_q()) },
+    fn(g : view::View) -> Unit {
+      g.show(
+        fn() { atc_filtered_rule_ids().length() == 0 },
+        at_once=true,
+        fn(empty_slot : view::View) -> Unit {
+          let _ = empty_slot.gap(view::Live::Is(0.0))
+          let _ = empty_slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .min_height(view::Live::Is(Some(42.0)))
+            .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+            .gap(view::Live::Is(8.0))
+            shell_ui::shell_settings_row_glyph(row, shell_ui::ICON_LINK)
+            let _ = row.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = <ui::Text
+                in={lbl}
+                size={13.0}
+                color_by=>{lg::surface_in(lbl).ink_secondary}
+                text_by=>{
+                  if store.space_ids.get().length() == 0 {
+                    "Create a Space to start adding routing rules."
+                  } else {
+                    "No routing rules yet — add a URL pattern below."
+                  }
+                }
+              />
+            })
+          })
+          shell_ui::shell_settings_rule(empty_slot)
+        },
+      )
+      ov_settings_list(
+        g,
+        atc_filtered_rule_ids,
+        54.0,
+        fn(slot : view::View, rid_now : () -> String) -> Unit {
+          let r_now = fn() { store.atc_rule_signal(rid_now()).get() }
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Start)))
+            .lies_along(view::Live::Is(view::Lies::Between))
+            .height(view::Live::Is(Some(53.0)))
+            .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+            .gap(view::Live::Is(8.0))
+            .points(view::Live::Is(true))
+            // Align leading glyph with the first line of the two-line rule block (18pt line height).
+            let _ = row.box(fn(ic : view::View) -> Unit {
+              let _ = ic
+              .width(view::Live::Is(Some(28.0)))
+              .height(view::Live::Is(Some(18.0)))
+              .shrink(view::Live::Is(0.0))
+              .points(view::Live::Is(false))
+              .center()
+              let _ = shell_ui::shell_icon(ic, shell_ui::ICON_LINK, size=16.0, color_by=fn() { shell_ui::sk_ink_soft(lg::is_dark_in(ic)) })
+            })
+            let _ = row.box(fn(col : view::View) -> Unit {
+              let _ = col
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .min_width(view::Live::Is(Some(0.0)))
+              .gap(view::Live::Is(2.0))
+              let _ = <ui::Text
+                in={col}
+                size={13.0}
+                lines={1}
+                color_by=>{lg::surface_in(col).ink}
+                text_by=>{
+                  let cur = r_now()
+                  if cur.pattern_count > 1 {
+                    cur.pattern + " (+" + (cur.pattern_count - 1).to_string() + " more)"
+                  } else {
+                    cur.pattern
+                  }
+                }
+              />.allow_ellipsis(view::Live::Is(true))
+              let _ = col.box(fn(sub : view::View) -> Unit {
+                let _ = sub
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(4.0))
+                let _ = <ui::Text
+                  in={sub}
+                  size={12.0}
+                  lines={1}
+                  color_by=>{lg::surface_in(sub).ink_secondary}
+                  text_by=>{atc_match_label(r_now().match_type)}
+                />
+                let _ = <ui::Text
+                  in={sub}
+                  size={12.0}
+                  lines={1}
+                  color_by=>{lg::surface_in(sub).ink_secondary}
+                  text={"→"}
+                />
+                let _ = sub.box(fn(sp_wrap : view::View) -> Unit {
+                  let _ = sp_wrap.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                  let _ = <ui::Text
+                    in={sp_wrap}
+                    size={12.0}
+                    lines={1}
+                    color_by=>{lg::surface_in(sp_wrap).ink_secondary}
+                    text_by=>{
+                      let cur = r_now()
+                      if cur.target_space_id != "" {
+                        atc_space_name(cur.target_space_id)
+                      } else {
+                        cur.target_space_name
+                      }
+                    }
+                  />.allow_ellipsis(view::Live::Is(true))
+                })
+              })
+            })
+            let _ = row.box(fn(tr : view::View) -> Unit {
+              let _ = tr
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(8.0))
+              .rigid()
+              // Reserved 64pt slot (28 + 8 + 28) left of Toggle so hover-revealing Edit/Delete
+              // never shifts the right-most Toggle or reflows the left rule text.
+              let _ = tr.box(fn(acts_slot : view::View) -> Unit {
+                let _ = acts_slot
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .width(view::Live::Is(Some(64.0)))
+                .height(view::Live::Is(Some(28.0)))
+                .rigid()
+                let show_acts = fn() -> Bool { row.pointer_within() || row.focus_within() }
+                acts_slot.show(show_acts, leave=shell_ui::MO_HOVER_OUT_MS, fn(acts : view::View) -> Unit {
+                  let _ = acts
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(8.0))
+                  .rigid()
+                  let _ = acts.box(fn(ed_slot : view::View) -> Unit {
+                    let _ = ed_slot.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).rigid()
+                    ed_slot.show(fn() { r_now().pattern_count <= 1 }, at_once=true, fn(ed : view::View) -> Unit {
+                      let _ = shell_ui::shell_settings_icon_action(
+                        ed,
+                        fn() { "Edit rule " + r_now().pattern },
+                        fn() {
+                          let cur = signals::untracked(r_now)
+                          if cur.pattern_count > 1 { return }
+                          store.atc_editing_id.set(cur.id)
+                          store.atc_pattern_field.set(cur.pattern)
+                          store.atc_last_seen_pattern.v = cur.pattern
+                          store.atc_draft_kind.set(cur.match_type)
+                          store.atc_draft_space_id.set(cur.target_space_id)
+                          store.atc_bump_draft_version()
+                          store.atc_pattern_field.focus()
+                        },
+                        "pencil",
+                        "Edit",
+                      )
+                    })
+                  })
+                  let _ = shell_ui::shell_settings_icon_action(
+                    acts,
+                    fn() { "Delete rule " + r_now().pattern },
+                    fn() {
+                      let rid = signals::untracked(rid_now)
+                      if store.atc_editing_id.untracked() == rid { store.atc_clear_edit() }
+                      (store.invoke)("deleteAtcRule", "{\"id\":" + json::to_string(rid) + "}")
+                    },
+                    "trash",
+                    "Delete",
+                    danger=true,
+                  )
+                })
+              })
+              let _ = shell_ui::shell_settings_toggle(
+                tr,
+                fn() {
+                  let _ = store.atc_pending_toggle_rev.get()
+                  store.atc_effective_enabled(rid_now(), r_now().enabled)
+                },
+                fn(_next : Bool) -> Unit {
+                  let rid = signals::untracked(rid_now)
+                  let live_en = store.atc_rule_signal(rid).untracked().enabled
+                  let target_en = !store.atc_effective_enabled(rid, live_en)
+                  store.atc_begin_toggle(rid, target_en)
+                  (store.invoke)("toggleAtcRule", "{\"id\":" + json::to_string(rid) + ",\"enabled\":" + (if target_en { "true" } else { "false" }) + "}")
+                },
+                fn() { "Rule " + r_now().pattern },
+              )
+            })
+          })
+          shell_ui::shell_settings_rule(slot)
+        },
+      )
+      g.reacts(fn() { store.atc_pattern_field.text() }, fn(t : String) {
+        if t != store.atc_last_seen_pattern.v {
+          store.atc_last_seen_pattern.v = t
+          store.atc_bump_draft_version()
+        }
+      }, at_start=false)
+      let _ = g.box(fn(footer : view::View) -> Unit {
+        let _ = footer
+        .padding(view::Live::Is((12.0, 8.0, 12.0, 10.0)))
+        .gap(view::Live::Is(8.0))
+        .ground(view::Live::By(fn() { lg::surface_in(footer).card_secondary }))
+        let _ = footer.box(fn(input_row : view::View) -> Unit {
+          let _ = input_row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(8.0))
+          input_row.show(fn() { store.atc_editing_id.get() == "" }, at_once=true, fn(ic : view::View) -> Unit {
+            shell_ui::shell_settings_row_glyph(ic, shell_ui::ICON_PLUS)
+          })
+          input_row.show(fn() { store.atc_editing_id.get() != "" }, at_once=true, fn(ic : view::View) -> Unit {
+            shell_ui::shell_settings_row_glyph(ic, "pen")
+          })
+          ov_add_settings_input(input_row, store.atc_pattern_field, "URL pattern (e.g. github.com/org)", "Air Traffic Control pattern", atc_submit)
+        })
+        let _ = footer.box(fn(ctrl_row : view::View) -> Unit {
+          let _ = ctrl_row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Between))
+          .padding(view::Live::Is((36.0, 0.0, 0.0, 0.0)))
+          .gap(view::Live::Is(8.0))
+          let _ = ctrl_row.box(fn(left : view::View) -> Unit {
+            let _ = left
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            atc_picker_button(
+              left,
+              fn() { "Match type" },
+              fn() { atc_match_label(store.atc_draft_kind.get()) },
+              fn() {
+                store.atc_draft_kind.set(atc_next_kind(store.atc_draft_kind.untracked()))
+                store.atc_bump_draft_version()
+              },
+              fn() { false },
+              fn() { false },
+            )
+            atc_picker_button(
+              left,
+              fn() { "Target Space" },
+              fn() {
+                match atc_valid_space_id() {
+                  Some(sid) => atc_space_name(sid)
+                  None => "Select Space"
+                }
+              },
+              fn() {
+                let sids = store.space_ids.untracked()
+                if sids.length() == 0 { return }
+                let cur = store.atc_draft_space_id.untracked()
+                let mut next_id = sids[0]
+                for i = 0; i < sids.length(); i = i + 1 {
+                  if sids[i] == cur {
+                    next_id = sids[(i + 1) % sids.length()]
+                    break
+                  }
+                }
+                if next_id != cur {
+                  store.atc_draft_space_id.set(next_id)
+                  store.atc_bump_draft_version()
+                }
+              },
+              fn() { store.space_ids.get().length() == 0 },
+              fn() { atc_valid_space_id() is None },
+            )
+          })
+          let _ = ctrl_row.box(fn(right : view::View) -> Unit {
+            let _ = right
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            .rigid()
+            right.show(fn() { store.atc_editing_id.get() != "" }, at_once=true, fn(cancel_slot : view::View) -> Unit {
+              let _ = shell_ui::sk_button(
+                cancel_slot,
+                fn() { "Cancel edit" },
+                fn() { store.atc_clear_edit() },
+                text_by=fn() { "Cancel" },
+                small=true,
+              )
+            })
+            let _ = shell_ui::sk_button(
+              right,
+              fn() { if store.atc_editing_id.get() != "" { "Save Rule" } else { "Add Rule" } },
+              fn() { atc_submit(store.atc_pattern_field.text()) },
+              kind=shell_ui::SkButton::Primary,
+              text_by=fn() { if store.atc_editing_id.get() != "" { "Save" } else { "Add" } },
+              disabled=fn() { !atc_can_submit() },
+              small=true,
+            )
+          })
+        })
+      })
     },
   )
 
@@ -3839,7 +4319,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       if cancel_ime(store.rename_profile_field) ||
       cancel_ime(store.new_profile_field) ||
       cancel_ime(store.new_space_field) ||
-      cancel_ime(store.new_folder_field) {
+      cancel_ime(store.new_folder_field) ||
+      cancel_ime(store.atc_pattern_field) {
         return true
       }
       // 2. Dismiss active inline sub-forms before closing the entire Settings dialog.
@@ -3861,6 +4342,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       }
       if store.confirm_delete_folder_id.untracked() != "" {
         store.confirm_delete_folder_id.set("")
+        store.status_notice.set("")
+        return true
+      }
+      if store.atc_editing_id.untracked() != "" {
+        store.atc_clear_edit()
         store.status_notice.set("")
         return true
       }
