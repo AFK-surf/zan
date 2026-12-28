@@ -470,7 +470,7 @@ inline uint32_t Fnv1a32(std::string_view s) {
 }
 
 inline std::string Hex8(uint32_t v) {
-  static constexpr char kHex[] = "0123456789abcdef";
+  static constexpr std::string_view kHex = "0123456789abcdef";
   std::string out(8, '0');
   for (int i = 7; i >= 0; --i) {
     out[static_cast<size_t>(i)] = kHex[v & 0xFu];
