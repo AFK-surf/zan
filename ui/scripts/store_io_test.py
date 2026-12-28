@@ -965,7 +965,7 @@ struct DualHostStandIn {
   bool closes = false;
   DualHostStandIn* live = this;
   void MayClose() { if (closes) live = nullptr; }
-  void OnSpaceLeftProfile(const base::DictValue&, bool) {}
+  void OnSpaceLeftProfile(const base::DictValue&, bool, uint64_t = 0) {} void OnProfileDeletedPinCleanup(const std::string&, bool) {}
   void OnSpaceIntoFolder(const base::DictValue&) { MayClose(); }
   void OnSpaceOutOfFolder(const base::DictValue&, bool) { MayClose(); }
   struct ShellView { void DismissActionToast() {} };

@@ -609,7 +609,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool OpenTabsOfSpace(const std::string& pid,
                        const zan::DeleteSpaceUndoRecord& record,
                        bool* all_open = nullptr);
-  void OnSpaceLeftProfile(const base::DictValue& data, bool asked_here);
+  void OnSpaceLeftProfile(const base::DictValue& data,
+                          bool asked_here,
+                          uint64_t event_ver = 0);
   void OnSpaceProfileSet(const std::string& space_id,
                          Profile* target,
                          const base::DictValue& applied);
@@ -792,6 +794,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // window has no tab for is told as an unloaded row, and gets its tab when
   // the row is first acted on.
   const base::DictValue* FindPin(const std::string& pin_id) const;
+  zan::PersistSpaceResult ResolvePersistSpaceState(
+      const std::string& profile_id,
+      std::string_view candidate) const;
+  std::string PersistSpaceIdForProfile(const std::string& profile_id,
+                                       std::string_view candidate) const;
   base::DictValue* FindCachedPinMutable(const std::string& profile_id,
                                         const std::string& pin_id);
   std::set<std::string> HeldPins(TabStripModel* model) const;
@@ -800,8 +807,24 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void WritePin(const std::string& pin_id,
                 base::DictValue fields,
                 ZanSharedStore::WriteCallback done,
-                const std::string& expected_title_url = std::string());
-  void ForgetPin(const std::string& profile_id, const std::string& pin_id);
+                const std::string& expected_title_url = std::string(),
+                int tab_id = 0,
+                uint64_t expected_loc_edit_gen = 0);
+  void ForgetPin(const std::string& profile_id,
+                 const std::string& pin_id,
+                 bool confirmed_binding = false);
+  static void SendPinRemoveGlobal(const std::string& profile_id,
+                                  const std::string& pin_id,
+                                  uintptr_t origin_id);
+  void OnGlobalPinRemoved(const std::string& profile_id,
+                          const std::string& pin_id,
+                          uint64_t write_ver,
+                          bool schedule_resync,
+                          uint64_t remove_gen = 0);
+  void OnGlobalPinRemoveFailed(const std::string& profile_id,
+                               const std::string& pin_id);
+  void OnProfileDeletedPinCleanup(const std::string& profile_id,
+                                  bool clear_global);
   void RevivePin(const std::string& profile_id, const std::string& pin_id);
   int OpenHeldBackPin(BrowserWindowInterface* browser, int row_id);
   void OpenHeldBackPins(BrowserWindowInterface* browser,
@@ -925,8 +948,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
     // the tab and that record last agreed on.
     std::string pin_id = {};
     bool pin_synced = false;
+    bool pin_removed = false;
     std::string pin_space = {};
     std::string pin_folder = {};
+    uint64_t loc_edit_gen = 0;
     void AgreeWithPin() {
       pin_synced = true;
       pin_space = space_id;
@@ -1051,6 +1076,24 @@ class ZanInvarSidebar : public TabStripModelObserver,
   uint64_t next_pin_write_gen_ = 0;
   base::flat_map<std::pair<std::string, std::string>, zan::PinWriteTracker>
       pin_sync_state_;
+  std::map<std::pair<std::string, std::string>, std::pair<std::string, uint64_t>>
+      failed_auto_titles_;
+  struct PinReviveState {
+    uint64_t gen = 0;
+    uint64_t min_store_ver = 0;
+    base::DictValue snap;
+  };
+  struct DeferredReviveEntry {
+    int tab_id = 0;
+    uint64_t expected_remove_gen = 0;
+  };
+  std::map<std::pair<std::string, std::string>, PinReviveState>
+      pending_revived_pins_;
+  std::map<std::pair<std::string, std::string>, DeferredReviveEntry>
+      deferred_revive_pins_;
+  std::set<std::pair<std::string, std::string>> pins_pending_verify_;
+  uint64_t cached_store_ver_ = 0;
+  bool spaces_loaded_ = false;
   base::DictValue cached_tab_meta_by_url_;
   // Live session tab placements keyed by (profile_id -> (tab_id -> placement))
   // so switching Profiles in the same window never drops live tab assignments
