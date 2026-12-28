@@ -58,6 +58,7 @@ struct PinReplacement {
   std::string url;
   std::string persist_space;
   std::string folder_id;
+  uint64_t confirmed_ver = 0;
 };
 
 struct MadePinEntry {

@@ -353,6 +353,7 @@ struct TabPlacement {
   std::string folder_id;
   std::string essential_id;
   std::string pinned_url = {};
+  uint64_t loc_edit_gen = 0;
 };
 
 """ + FAVORITES_HELPERS + r"""
@@ -367,6 +368,11 @@ class ZanInvarSidebar {
   std::string cached_favorites_profile_id_ = "Default";
   base::ListValue cached_folders_, cached_favorites_;
   bool suppress_background_tab_toast_ = false;
+  std::vector<std::pair<std::string, int>> pin_intents;
+  void MarkExplicitUserPinIntent(const std::string& pid, int tid) {
+    pin_intents.push_back({pid, tid});
+  }
+  void OnPinBindingChanged(const std::string&, int) {}
   void SaveSessionTab(content::WebContents*) {}
   std::optional<std::string> FindFavoriteUrlById(const std::string& id) const;
   std::optional<int> FindBoundTabIndexForEssential(TabStripModel*, const std::string&, const std::string&) const;
@@ -536,6 +542,13 @@ struct World {
 };
 
 int main() {
+  auto make_pair = [](int src, int dst, const char* side = nullptr) {
+    base::DictValue p;
+    p.Set("sourceId", src);
+    p.Set("targetId", dst);
+    if (side) p.Set("side", side);
+    return p;
+  };
   // 1. OTR/migration gate: pure split/unsplit works in OTR, placement mutation rejected.
   {
     World w;
@@ -544,11 +557,7 @@ int main() {
     w.AddTab(2, "https://b.test", false, "s1", "");
     w.AddTab(3, "https://c.test", false, "s1", "f1");
 
-    base::DictValue p_ok;
-    p_ok.Set("sourceId", 1);
-    p_ok.Set("targetId", 2);
-    p_ok.Set("side", "left");
-    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p_ok);
+    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", make_pair(1, 2, "left"));
     Check(w.sidebar->last_ok && w.sidebar->pushes == 1, "OTR pure pair succeeds in 1 push");
 
     // Pure unsplit in OTR succeeds.
@@ -561,10 +570,7 @@ int main() {
     Check(w.sidebar->last_ok && w.sidebar->pushes == 1, "OTR pure moveTab(unsplit) succeeds");
 
     // Pairing across folders in OTR requires ProfileStoreWritable -> rejected.
-    base::DictValue p_otr_block;
-    p_otr_block.Set("sourceId", 1);
-    p_otr_block.Set("targetId", 3);
-    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p_otr_block);
+    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", make_pair(1, 3));
     Check(!w.sidebar->last_ok && w.sidebar->last_val == "profile_store_unavailable",
           "OTR pair aligning folder rejected");
 
@@ -582,11 +588,7 @@ int main() {
     World w;
     w.AddTab(1, "about:blank", false, "s1", "");
     w.AddTab(2, "https://b.test", false, "s1", "f1");
-
-    base::DictValue p;
-    p.Set("sourceId", 1);
-    p.Set("targetId", 2);
-    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p);
+    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", make_pair(1, 2));
     Check(!w.sidebar->last_ok && w.sidebar->last_val == "invalid_url",
           "blank tab rejected from pairing into folder");
 
@@ -676,10 +678,7 @@ int main() {
     w.AddTab(1, "https://a.test", true, "s1", "", "ess-1");
     w.AddTab(2, "https://b.test", false, "s1", "");
 
-    base::DictValue p_ess;
-    p_ess.Set("sourceId", 1);
-    p_ess.Set("targetId", 2);
-    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p_ess);
+    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", make_pair(1, 2));
     const auto& paired = w.sidebar->tab_placements_by_profile_["Default"][1];
     Check(w.sidebar->last_ok && w.model->GetSplitForTab(0).has_value() &&
               paired.essential_id == "ess-1" && paired.folder_id.empty(),
@@ -692,9 +691,7 @@ int main() {
     Check(!w.sidebar->last_ok && w.sidebar->last_val == "invalid_move",
           "essential cannot unpin");
 
-    base::DictValue bad_side;
-    bad_side.Set("sourceId", 1);
-    bad_side.Set("targetId", 2);
+    base::DictValue bad_side = make_pair(1, 2);
     bad_side.Set("side", 42);
     w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", bad_side);
     Check(!w.sidebar->last_ok && w.sidebar->last_val == "invalid_side",
@@ -716,12 +713,7 @@ int main() {
     w.AddTab(3, "https://c.test", false, "s1", "");
     w.model->active = 2;  // tab 3 active
     w.sidebar->active_space_id_ = "s1";
-
-    base::DictValue p;
-    p.Set("sourceId", 1);
-    p.Set("targetId", 2);
-    p.Set("side", "left");
-    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p);
+    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", make_pair(1, 2, "left"));
     Check(w.sidebar->last_ok && w.sidebar->active_space_id_ == "s2" &&
               w.sidebar->saved_window_space_ == "s2",
           "cross-space pair syncs active_space_id_ and calls SaveWindowSpace");
@@ -736,10 +728,7 @@ int main() {
     w.model->on_split = [&]() {
       w.browser.model = &other_model;  // strip switched away right after AddToNewSplit!
     };
-    base::DictValue p;
-    p.Set("sourceId", 1);
-    p.Set("targetId", 2);
-    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p);
+    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", make_pair(1, 2));
     Check(w.sidebar->last_ok && w.sidebar->pushes == 1 &&
               w.sidebar->snapshot_batch_.depth == 0,
           "strip switch after AddToNewSplit flushes snapshot and returns true");
@@ -753,10 +742,7 @@ int main() {
     w.model->on_split = [&]() {
       w.sidebar.reset();  // destroy `this` inside AddToNewSplit!
     };
-    base::DictValue p;
-    p.Set("sourceId", 1);
-    p.Set("targetId", 2);
-    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", p);
+    w.sidebar->Dispatch(w.model.get(), "pairSplitTabs", make_pair(1, 2));
     Check(!w.sidebar, "re-entrant destroy inside AddToNewSplit exited cleanly");
   }
 
@@ -797,11 +783,7 @@ int main() {
       return sb.last_ok;
     };
     auto pair = [&](int source, int target, const char* side) {
-      base::DictValue p;
-      p.Set("sourceId", source);
-      p.Set("targetId", target);
-      p.Set("side", side);
-      return run("pairSplitTabs", std::move(p));
+      return run("pairSplitTabs", make_pair(source, target, side));
     };
 
     Check(pair(4, 2, "left") && sb.pushes == 1 && at(4) + 1 == at(2), "pair 4 left of 2");
@@ -810,27 +792,45 @@ int main() {
     Check(!pair(3, 4, "right") && sb.toasts == 1 && sb.pushes == 0 && tab(3).split.empty(),
           "a third tab onto a split is refused with the limit toast, no push");
 
-    base::DictValue out;
-    out.Set("id", 4);
-    out.Set("unsplit", true);
-    out.Set("beforeId", 2);
-    Check(run("moveTab", std::move(out)) && sb.pushes == 1, "unsplit 4 before its former partner");
-    Check(tab(4).split.empty() && tab(2).split.empty() && at(4) + 1 == at(2), "both unsplit, 4 before 2");
-
-    Check(pair(3, 1, "left") && sb.pushes == 1 && at(3) == 0 && at(1) == 1, "unpinned 3 left of pinned 1");
-    Check(tab(3).pinned && tab(1).pinned && folder(3).empty(), "3 aligned to 1: pinned, out of f1");
-
-    base::DictValue back;
-    back.Set("id", 3);
-    back.Set("unsplit", true);
-    back.Set("pinned", false);
-    back.Set("folderId", "f1");
-    back.Set("spaceId", "s1");
-    back.Set("beforeId", 2);
-    Check(run("moveTab", std::move(back)) && sb.pushes == 1, "unsplit + unpin + folder + move in one push");
-    Check(!tab(3).pinned && tab(3).split.empty() && tab(1).split.empty() && folder(3) == "f1" &&
-              at(3) + 1 == at(2),
+    auto move_unsplit = [&](int id, std::optional<bool> pinned, const char* fld,
+                            const char* sp, int before_id) {
+      base::DictValue req;
+      req.Set("id", id);
+      req.Set("unsplit", true);
+      if (pinned) req.Set("pinned", *pinned);
+      if (fld) req.Set("folderId", fld);
+      if (sp) req.Set("spaceId", sp);
+      if (before_id >= 0) req.Set("beforeId", before_id);
+      return run("moveTab", std::move(req));
+    };
+    Check(move_unsplit(4, std::nullopt, nullptr, nullptr, 2) && sb.pushes == 1,
+          "unsplit 4 before its former partner");
+    Check(tab(4).split.empty() && tab(2).split.empty() && at(4) + 1 == at(2),
+          "both unsplit, 4 before 2");
+    sb.pin_intents.clear();
+    Check(pair(3, 1, "left") && sb.pushes == 1 && at(3) == 0 && at(1) == 1,
+          "unpinned 3 left of pinned 1");
+    Check(tab(3).pinned && tab(1).pinned && folder(3).empty() &&
+              sb.pin_intents.size() == 1 &&
+              sb.pin_intents[0] == std::pair<std::string, int>{"Default", 3},
+          "3 aligned to 1: pinned, out of f1, recorded 1 pin intent");
+    sb.pin_intents.clear();
+    Check(move_unsplit(3, false, "f1", "s1", 2) && sb.pushes == 1 &&
+              sb.pin_intents.empty(),
+          "unsplit + unpin + folder + move in one push without pin intent");
+    Check(!tab(3).pinned && tab(3).split.empty() && tab(1).split.empty() &&
+              folder(3) == "f1" && at(3) + 1 == at(2),
           "3 unpinned, unsplit, in f1, right before 2");
+    Check(move_unsplit(1, true, nullptr, nullptr, -1) && sb.pushes == 1 &&
+              tab(1).pinned && sb.pin_intents.empty(),
+          "already-pinned moveTab (unsplit=true) succeeds without pin intent");
+    sb.pin_intents.clear();
+    Check(pair(1, 2, "left") && !tab(1).pinned && sb.pin_intents.empty(),
+          "unpinning 1 onto unpinned 2 records no pin intent");
+    Check(sb.HandleUndoTabOperationShortcut() && tab(1).pinned &&
+              sb.pin_intents.size() == 1 &&
+              sb.pin_intents[0] == std::pair<std::string, int>{"Default", 1},
+          "undo restoring pinned 1 records pin intent");
 
     // Production HandlePairSplitTabs -> HandleUndoTabOperationShortcut round-trip:
     // pair unpinned tab 3 (in f1, s1) onto pinned tab 1 (s1), then undo restores
@@ -909,11 +909,7 @@ int main() {
       w2.model->active = 5;
       auto& sb2 = *w2.sidebar;
       auto at2 = [&](int id) { return *sb2.FindTabIndexById(w2.model.get(), id); };
-      base::DictValue p;
-      p.Set("sourceId", 13);
-      p.Set("targetId", 14);
-      p.Set("side", "right");
-      sb2.Dispatch(w2.model.get(), "pairSplitTabs", p);
+      sb2.Dispatch(w2.model.get(), "pairSplitTabs", make_pair(13, 14, "right"));
       Check(sb2.last_ok &&
                 w2.model->tabs[static_cast<size_t>(at2(13))].split ==
                     w2.model->tabs[static_cast<size_t>(at2(14))].split &&

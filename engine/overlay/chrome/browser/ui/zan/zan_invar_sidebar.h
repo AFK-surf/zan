@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_SIDEBAR_H_
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -33,6 +34,7 @@
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_mac_menu_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_pin_transactions.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
@@ -809,13 +811,21 @@ class ZanInvarSidebar : public TabStripModelObserver,
                 ZanSharedStore::WriteCallback done,
                 const std::string& expected_title_url = std::string(),
                 int tab_id = 0,
+                uint64_t expected_bind_gen = 0,
                 uint64_t expected_loc_edit_gen = 0);
   void ForgetPin(const std::string& profile_id,
                  const std::string& pin_id,
-                 bool confirmed_binding = false);
+                 bool confirmed_binding = false,
+                 uint64_t bind_gen = 0,
+                 bool save_undo_snapshot = false);
+  static void WakePinWaiters(const std::string& profile_id,
+                             const std::string& pin_id,
+                             std::vector<PinWaiterRef> waiters,
+                             bool refresh_store);
   static void SendPinRemoveGlobal(const std::string& profile_id,
                                   const std::string& pin_id,
-                                  uintptr_t origin_id);
+                                  uintptr_t origin_id,
+                                  bool is_deferred_create_remove = false);
   void OnGlobalPinRemoved(const std::string& profile_id,
                           const std::string& pin_id,
                           uint64_t write_ver,
@@ -951,14 +961,107 @@ class ZanInvarSidebar : public TabStripModelObserver,
     bool pin_removed = false;
     std::string pin_space = {};
     std::string pin_folder = {};
+    uint64_t bind_gen = 0;
+    uint64_t user_pin_intent_gen = 0;
     uint64_t loc_edit_gen = 0;
+    uint64_t failed_create_store_ver = 0;
+    uint64_t failed_create_loc_edit_gen = 0;
+    std::string failed_create_pin_id = {};
     void AgreeWithPin() {
       pin_synced = true;
       pin_space = space_id;
       pin_folder = folder_id;
     }
+    void ResetPinBindingKeepIntent(uint64_t next_gen,
+                                   std::string new_id = {}) {
+      pin_id = std::move(new_id);
+      pin_synced = false;
+      pin_space.clear();
+      pin_folder.clear();
+      failed_create_pin_id.clear();
+      failed_create_store_ver = 0;
+      failed_create_loc_edit_gen = 0;
+      bind_gen = next_gen;
+    }
+    uint64_t ClearPinBinding(uint64_t next_gen, bool clear_folder = true) {
+      pin_id.clear();
+      pinned_url.clear();
+      pin_space.clear();
+      pin_folder.clear();
+      if (clear_folder) folder_id.clear();
+      pin_removed = false;
+      pin_synced = false;
+      user_pin_intent_gen = 0;
+      failed_create_store_ver = 0;
+      failed_create_loc_edit_gen = 0;
+      failed_create_pin_id.clear();
+      ++loc_edit_gen;
+      bind_gen = next_gen;
+      return bind_gen;
+    }
   };
   TabPlacement* FindTabPlacement(const std::string& profile_id, int tab_id);
+  struct PinGlobalStatus {
+    bool pending_removed = false;
+    bool delete_in_flight = false;
+    bool retired = false;
+  };
+  struct PinSyncBatchState {
+    std::set<std::string> held;
+    std::set<std::string> seen;
+    base::ListValue made;
+    std::vector<MadePinEntry> made_entries;
+    std::vector<std::pair<int, uint64_t>> to_unpin_stale;
+  };
+  static uint64_t AllocPinGen();
+  static PinGlobalStatus QueryPinGlobalStatus(const std::string& pid,
+                                              const std::string& id);
+  static void RecordForgottenPinGlobal(const std::string& pid,
+                                       const std::string& id,
+                                       base::DictValue snap);
+  static std::vector<base::WeakPtr<ZanInvarSidebar>> CollectLiveSidebars();
+  static std::string ProfileIdForProfile(Profile* profile);
+  static void SaveTabPlacementFor(BrowserWindowInterface* browser,
+                                  content::WebContents* wc,
+                                  const TabPlacement& pl);
+  bool RegisterPinWaiterIfQueued(zan::PinTxnState& txn,
+                                 const std::string& profile_id,
+                                 const std::string& pin_id, int tab_id,
+                                 const TabPlacement& pl);
+  void MarkExplicitUserPinIntent(const std::string& profile_id, int tab_id);
+  void OnPinBindingChanged(const std::string& profile_id, int tab_id);
+  bool UnpinTabAndSave(const std::string& profile_id, int tab_id);
+  static std::vector<base::WeakPtr<ZanInvarSidebar>>
+  DetachExplicitWaitersBeforeRemove(const std::string& pid,
+                                    const std::string& id,
+                                    std::vector<PinWaiterRef>* waiters);
+  bool CancelPinTxnBinding(const std::string& profile_id,
+                           const std::string& pin_id, uint64_t bind_gen,
+                           bool save_undo_snapshot);
+  bool TryReplaceRetiredPinInSync(const std::string& pid, TabPlacement* pl,
+                                  const PinSyncBatchState& batch);
+  bool PreparePinCreateInSync(BrowserWindowInterface* browser,
+                              content::WebContents* wc, const std::string& pid,
+                              int tab_id, TabPlacement* pl,
+                              const PersistSpaceResult& sp_res,
+                              std::string_view saved_title,
+                              PinSyncBatchState* batch);
+  void FinishAutoTitleWrite(const std::string& profile_id,
+                            const std::string& pin_id,
+                            const std::string& expected_url,
+                            const std::string& title, uint64_t gen, bool ok,
+                            uint64_t ver, const base::DictValue& applied);
+  static void SettlePinCreateBatch(base::WeakPtr<ZanInvarSidebar> self,
+                                   const std::string& profile_id,
+                                   uintptr_t origin_id,
+                                   const std::vector<MadePinEntry>& entries,
+                                   bool ok, uint64_t ver,
+                                   const std::string& err,
+                                   const base::DictValue& applied);
+  void ReconcilePinFoldersAfterRead(
+      const std::string& profile_id,
+      const std::map<std::string, std::string>& folder_spaces);
+  friend struct PinTxnHelpers;
 
   struct PendingArchive {
     PendingArchive();
@@ -1073,11 +1176,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // The tab each such row became, for what is still asked of the row.
   std::map<int, int> opened_pin_rows_;
   bool pin_sync_scheduled_ = false;
-  uint64_t next_pin_write_gen_ = 0;
-  base::flat_map<std::pair<std::string, std::string>, zan::PinWriteTracker>
-      pin_sync_state_;
-  std::map<std::pair<std::string, std::string>, std::pair<std::string, uint64_t>>
-      failed_auto_titles_;
+  base::flat_map<std::pair<std::string, std::string>, zan::PinTitleTracker>
+      pin_title_state_;
   struct PinReviveState {
     uint64_t gen = 0;
     uint64_t min_store_ver = 0;
@@ -1093,6 +1193,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
       deferred_revive_pins_;
   std::set<std::pair<std::string, std::string>> pins_pending_verify_;
   uint64_t cached_store_ver_ = 0;
+  uint64_t cached_profile_snapshot_ver_ = 0;
   bool spaces_loaded_ = false;
   base::DictValue cached_tab_meta_by_url_;
   // Live session tab placements keyed by (profile_id -> (tab_id -> placement))
