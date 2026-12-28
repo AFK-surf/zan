@@ -31,6 +31,23 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.2">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.2</span>
+        <time class="cl-date" datetime="2026-12-28">December 28, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Split View polish, Windows 11 menu Acrylic, Little Zan OAuth popups, and Windows GPU fallback recovery</h2>
+      <ul class="cl-items">
+        <li><strong>Split View polish &amp; shadows (#1496, #1505)</strong>: Both panes cast the web card's shadow cleanly; hovering an unfocused pane's header reveals all actions; unfocused pane address text dims gently.</li>
+        <li><strong>Windows 11 menu Acrylic &amp; fractional-DPI edges (#1557, #1559)</strong>: Tuned Windows 11 native Acrylic translucency on menus aligned with native Win11 menus, and eliminated the 1–2 px side shadow seam beside the docked sidebar at 125% / 150% / 175% scaling.</li>
+        <li><strong>Little Zan OAuth &amp; popup compatibility (#1544)</strong>: Links opened with <code>window.opener</code> or popup features inside Little Zan now open in real popup windows so OAuth sign-in flows and <code>postMessage</code> callbacks complete reliably.</li>
+        <li><strong>Windows GPU fallback recovery (#1554, Refs #1539)</strong>: Under <code>--disable-gpu</code> or SwiftShader fallback on Windows, Zan restores the native tab strip and collapses the dead sidebar column cleanly.</li>
+        <li><strong>Sync foundation &amp; signed helper packaging (#1518, #1548, #1553, #1556, #1562, #1564, #1568)</strong>: Bundled and code-signed optional <code>zan-sync</code> / <code>zan-sync.exe</code> helper behind the default-OFF feature gate (zero background helper processes when disabled).</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> (<code>4f122f33</code>) and <code>win32-x64</code> (<code>a1ffc4f2</code>) hosts on Chromium Stable <code>159.0.8154.113</code> (<code>0.6.2-m159.0.8154.113</code>). From <code>0.6.1</code>, macOS delta is <code>92.9 MiB</code> vs <code>160.1 MiB</code> full (<code>-42.0%</code>), Windows delta is <code>42.8 MiB</code> vs <code>210.2 MiB</code> full (<code>-79.6%</code>).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.1">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.1</span>

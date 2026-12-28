@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-28
+
+### Added & Improved
+- **Split View polish & shadows (#1496, #1505)**: Both panes cast the web card's shadow cleanly; hovering an unfocused pane's header reveals all actions; unfocused pane address text dims gently.
+- **Windows 11 menu Acrylic & fractional-DPI edges (#1557, #1559)**: Tuned Windows 11 native Acrylic translucency on menus aligned with native Win11 menus, and eliminated the 1–2 px side shadow seam beside the docked sidebar at 125% / 150% / 175% scaling.
+- **Little Zan OAuth & popup compatibility (#1544)**: Links opened with `window.opener` or popup features inside Little Zan now open in real popup windows so OAuth sign-in flows and `postMessage` callbacks complete reliably.
+- **Windows GPU fallback recovery (#1554, Refs #1539)**: Under `--disable-gpu` or SwiftShader fallback on Windows, Zan restores the native tab strip and collapses the dead sidebar column cleanly.
+- **Sync foundation & signed helper packaging (#1518, #1548, #1553, #1556, #1562, #1564, #1568)**: Bundled and code-signed optional `zan-sync` / `zan-sync.exe` helper behind the default-OFF feature gate (zero background helper processes when disabled).
+
+### Engine
+- Rebuilt `darwin-arm64` (`4f122f33`) and `win32-x64` (`a1ffc4f2`) hosts on Chromium Stable `159.0.8154.113` (`0.6.2-m159.0.8154.113`). From `0.6.1`, macOS delta is `92.9 MiB` vs `160.1 MiB` full (`-42.0%`), Windows delta is `42.8 MiB` vs `210.2 MiB` full (`-79.6%`).
+
 ## [0.6.1] - 2026-12-27
 
 ### Added & Improved
