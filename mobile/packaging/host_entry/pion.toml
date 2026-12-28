@@ -7,13 +7,13 @@ mobile_core = { path = "../../packages/mobile_core" }
 mobile_worker = { path = "../../packages/mobile_worker" }
 thread = { std = true }
 zan_mobile_app = { path = "../../packages/zan_mobile_app" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "5c14a0df010c484fc23dab9eefb56a99bc4f7931", subdir = "packages/host" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "5c14a0df010c484fc23dab9eefb56a99bc4f7931", subdir = "packages/hostapi" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "5c14a0df010c484fc23dab9eefb56a99bc4f7931", subdir = "packages/ui" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "5c14a0df010c484fc23dab9eefb56a99bc4f7931", subdir = "packages/view" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "bffb86116ed8d46ee9e423a96834012390eebfe8", subdir = "packages/host" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "bffb86116ed8d46ee9e423a96834012390eebfe8", subdir = "packages/hostapi" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "bffb86116ed8d46ee9e423a96834012390eebfe8", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "bffb86116ed8d46ee9e423a96834012390eebfe8", subdir = "packages/view" }
 
 [dev-dependencies]
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "5c14a0df010c484fc23dab9eefb56a99bc4f7931", subdir = "packages/signals" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "bffb86116ed8d46ee9e423a96834012390eebfe8", subdir = "packages/signals" }
 
 [link.android]
 c_sources = ["native/zan_android_play_auth.c"]

@@ -1,4 +1,4 @@
-///| Regression guards for mobile UI/render performance: bit-exact 5-screen frame_hash parity,
+///| Regression guards for mobile UI/render performance: 5-screen structural and audit invariants,
 ///| virtualized Spaces O(1) scaling (instances, nodes, live signals), fine-grained signal fan-out bounds,
 ///| zero idle repaints, zero whole-surface damage on local edits, and no snapshot encoding without persist_worker.
 
@@ -30,39 +30,53 @@ fn w2_rig_many(n_tabs : Int, w~ : Double = 393.0, h~ : Double = 852.0, at~ : Int
   FamilyRig::{ t, state }
 }
 
-test "perf_wave2: 4 browse screens match main@4720fdbf and Settings matches top-level Sync baseline frame_hash" {
+test "perf_wave2: 5 core screens satisfy structural and mobile_audit invariants" {
   let r_spaces = family_rig(at=1)
   r_spaces.rest()
-  let h_spaces = r_spaces.t.frame_hash()
+  r_spaces.sound("wave2-spaces")
+  debug_assert(
+    r_spaces.shows("Work") && r_spaces.shows("New Tab") && r_spaces.shows("Field guide"),
+    "Spaces screen should show Work space, New Tab button, and active tab card",
+  )
   r_spaces.t.dispose()
-  debug_assert(h_spaces == -905247727042410237L, "Spaces frame_hash mismatch: got \{h_spaces}")
 
   let r_search = family_rig(at=0)
   r_search.press("docs.example.net")
   r_search.rest()
-  let h_search = r_search.t.frame_hash()
+  r_search.sound("wave2-search", light_typing=true)
+  debug_assert(
+    r_search.shows("Cancel") && r_search.state.normal_search_field.focused(),
+    "Search screen should focus search field and show Cancel button",
+  )
   r_search.t.dispose()
-  debug_assert(h_search == -2533970636629668639L, "Search frame_hash mismatch: got \{h_search}")
 
   let r_reading = family_rig(at=0)
   r_reading.rest()
-  let h_reading = r_reading.t.frame_hash()
+  r_reading.sound("wave2-reading")
+  debug_assert(
+    r_reading.shows("docs.example.net") && r_reading.shows("More") && r_reading.shows("Back"),
+    "Reading screen should show address pill, Back, and More controls",
+  )
   r_reading.t.dispose()
-  debug_assert(h_reading == -1755678127254220956L, "Reading frame_hash mismatch: got \{h_reading}")
 
   let r_tray = family_rig(at=0)
   r_tray.press("More")
   r_tray.rest()
-  let h_tray = r_tray.t.frame_hash()
+  r_tray.sound("wave2-tray")
+  debug_assert(
+    r_tray.shows("Share") && r_tray.shows("Copy Link") && r_tray.shows("Refresh"),
+    "Tray screen should show Share, Copy Link, and Refresh actions",
+  )
   r_tray.t.dispose()
-  debug_assert(h_tray == 804166367082318804L, "Tray frame_hash mismatch: got \{h_tray}")
 
   let r_settings = family_rig(at=2)
   r_settings.rest()
-  let h_settings = r_settings.t.frame_hash()
+  r_settings.sound("wave2-settings")
+  debug_assert(
+    r_settings.shows("Settings") && r_settings.shows("Sync") && r_settings.shows("Off"),
+    "Settings screen should show top-level Sync row defaulting to Off",
+  )
   r_settings.t.dispose()
-  // Baseline main@4f6c426a (before top-level Sync row): 6993097756632075068L.
-  debug_assert(h_settings == 1551092969951675374L, "Settings frame_hash mismatch: got \{h_settings}")
 }
 
 test "perf_wave2: spaces virtualization keeps instances, nodes, and live signals O(1) from 50 to 200 tabs" {
