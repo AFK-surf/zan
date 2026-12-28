@@ -1045,6 +1045,41 @@ int main() {
            RemotePinRemovalAction::kUnpinKeepTab);
   }
 
+  // 14. ShouldPromoteExplicitUndoIntent: 1 allow path + 11 single-flag denies.
+  {
+    const ExplicitUndoIntentInput allow{
+        .rec_pinned = true,
+        .has_pin_id = true,
+        .space_strictly_owned = true,
+        .txn_busy = false,
+        .cache_ready = true,
+        .has_forgotten_snap = false,
+        .pending_removed = false,
+        .verify_pending = false,
+        .has_live_pin = false,
+        .pin_removed = false,
+        .retired = false,
+    };
+    assert(ShouldPromoteExplicitUndoIntent(allow));
+
+    auto deny = [&](auto mutate) {
+      ExplicitUndoIntentInput in = allow;
+      mutate(in);
+      assert(!ShouldPromoteExplicitUndoIntent(in));
+    };
+    deny([](auto& in) { in.rec_pinned = false; });
+    deny([](auto& in) { in.has_pin_id = false; });
+    deny([](auto& in) { in.space_strictly_owned = false; });
+    deny([](auto& in) { in.txn_busy = true; });
+    deny([](auto& in) { in.cache_ready = false; });
+    deny([](auto& in) { in.has_forgotten_snap = true; });
+    deny([](auto& in) { in.pending_removed = true; });
+    deny([](auto& in) { in.verify_pending = true; });
+    deny([](auto& in) { in.has_live_pin = true; });
+    deny([](auto& in) { in.pin_removed = true; });
+    deny([](auto& in) { in.retired = true; });
+  }
+
   std::printf("PINNED_TAB_POLICY_TEST_OK\n");
   return 0;
 }

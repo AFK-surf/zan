@@ -1108,6 +1108,31 @@ constexpr RemotePinRemovalAction DecideRemotePinRemovalAction(
   return RemotePinRemovalAction::kUnpinKeepTab;
 }
 
+// Explicit UndoCloseTab intent promotion gate: promotes a restored pinned tab
+// without a local snapshot only when its original Space is strictly owned by
+// the Profile and no active/pending/retired/live record conflicts with it.
+struct ExplicitUndoIntentInput {
+  bool rec_pinned = false;
+  bool has_pin_id = false;
+  bool space_strictly_owned = false;
+  bool txn_busy = false;
+  bool cache_ready = false;
+  bool has_forgotten_snap = false;
+  bool pending_removed = false;
+  bool verify_pending = false;
+  bool has_live_pin = false;
+  bool pin_removed = false;
+  bool retired = false;
+};
+
+constexpr bool ShouldPromoteExplicitUndoIntent(
+    const ExplicitUndoIntentInput& in) noexcept {
+  return in.rec_pinned && in.has_pin_id && in.space_strictly_owned &&
+         !in.txn_busy && in.cache_ready && !in.has_forgotten_snap &&
+         !in.pending_removed && !in.verify_pending && !in.has_live_pin &&
+         !in.pin_removed && !in.retired;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_PINNED_TAB_POLICY_H_
