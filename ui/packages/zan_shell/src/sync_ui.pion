@@ -37,6 +37,7 @@ pub struct SyncStatusState {
   pub account_email : String
   pub last_sync_ms : Int64
   pub next_retry_ms : Int64
+  pub consecutive_failures : Int
   pub device_id : String
   pub pending_changes : Bool
   pub synced_scopes : Array[String]
@@ -44,7 +45,7 @@ pub struct SyncStatusState {
 }
 
 pub fn SyncStatusState::empty() -> SyncStatusState {
-  SyncStatusState::{ configured: false, feature_enabled: false, enabled: false, state: "signed_out", message: "", account_email: "", last_sync_ms: 0L, next_retry_ms: 0L, device_id: "", pending_changes: false, synced_scopes: [], scopes: SyncScopesState::empty() }
+  SyncStatusState::{ configured: false, feature_enabled: false, enabled: false, state: "signed_out", message: "", account_email: "", last_sync_ms: 0L, next_retry_ms: 0L, consecutive_failures: 0, device_id: "", pending_changes: false, synced_scopes: [], scopes: SyncScopesState::empty() }
 }
 
 #derive(Eq)
@@ -217,6 +218,7 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
   let mut account_email = ""
   let mut last_sync_ms = 0L
   let mut next_retry_ms = 0L
+  let mut consecutive_failures = 0
   let mut device_id = ""
   let mut pending_changes = false
   let synced_scopes : Array[String] = []
@@ -230,6 +232,10 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
     else if sj_key_eq(j, "accountEmail") { account_email = sj_read_str(j, "") }
     else if sj_key_eq(j, "lastSyncMs") { last_sync_ms = sj_read_int64(j, 0L) }
     else if sj_key_eq(j, "nextRetryMs") { next_retry_ms = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "consecutiveFailures") {
+      let n = sj_read_int(j, 0)
+      consecutive_failures = if n < 0 { 0 } else { n }
+    }
     else if sj_key_eq(j, "deviceId") { device_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "pendingChanges") { pending_changes = sj_read_bool(j, false) }
     else if sj_key_eq(j, "syncedScopes") {
@@ -243,7 +249,7 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
     else if sj_key_eq(j, "scopes") { scopes = sj_parse_sync_scopes(j) }
     else { sj_skip(j) }
   }
-  (true, SyncStatusState::{ configured, feature_enabled, enabled, state, message, account_email, last_sync_ms, next_retry_ms, device_id, pending_changes, synced_scopes, scopes })
+  (true, SyncStatusState::{ configured, feature_enabled, enabled, state, message, account_email, last_sync_ms, next_retry_ms, consecutive_failures, device_id, pending_changes, synced_scopes, scopes })
 }
 
 fn sj_parse_other_devices(j : SnapJson) -> Array[OtherDeviceItem] {

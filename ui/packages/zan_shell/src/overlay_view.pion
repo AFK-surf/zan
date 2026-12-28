@@ -3684,8 +3684,19 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
     }),
     open_seq=fn() { store.overlay_seq.get() },
     banner=Some(fn(pane : view::View) -> Unit {
+      let banner_notice = fn() -> String {
+        let tab = settings_tab.get()
+        if tab == shell_ui::SETTINGS_TAB_SHORTCUTS || tab == shell_ui::SETTINGS_TAB_ABOUT {
+          return ""
+        }
+        let s = store.status_notice.get()
+        if s != "" {
+          return s
+        }
+        if tab == shell_ui::SETTINGS_TAB_SYNC { store.sync_action_notice.get() } else { "" }
+      }
       pane.show(
-        fn() { let tab = settings_tab.get(); tab != shell_ui::SETTINGS_TAB_SHORTCUTS && tab != shell_ui::SETTINGS_TAB_ABOUT && store.status_notice.get() != "" },
+        fn() { banner_notice() != "" },
         at_once=true,
         fn(wrap : view::View) -> Unit {
           let _ = wrap.padding(view::Live::Is((20.0, 0.0, 20.0, 8.0))).rigid()
@@ -3699,7 +3710,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
               in={nb}
               size={12.0}
               color_by=>{lg::surface_in(nb).warning}
-              text_by=>{store.status_notice.get()}
+              text_by=>{banner_notice()}
             />
           })
       })

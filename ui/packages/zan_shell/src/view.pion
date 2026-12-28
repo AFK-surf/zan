@@ -2111,7 +2111,8 @@ fn zan_active_space_tint(store : SidebarStore) -> Option[Int64] {
   None
 }
 
-fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
+fn build_sidebar_footer(sb : view::View, store : SidebarStore, root : view::View, tips : shell_ui::SidebarTips) -> Unit {
+  build_sync_strip(sb, store, root, tips)
   zan_bind_update_restart_timeout(sb, store)
   // Arc-style compact Update Ready pill in the sidebar footer when a staged
   // incremental update is ready to apply on restart.
@@ -2176,6 +2177,8 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
     if u != "" { return u }
     let s = store.status_notice.get()
     if s != "" { return s }
+    let sy = store.sync_action_notice.get()
+    if sy != "" { return sy }
     if store.update_restarting.get() { return "" }
     let st = store.update_status.get()
     if st.source == "relaunch" && st.message != "" {
@@ -2827,7 +2830,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       extension_toolbar(top, store, dark_by=model.dark)
     }),
     top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, store.sidebar_content_w(root)) }),
-    footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
+    footer_slot=Some(fn(sb : view::View, tips : shell_ui::SidebarTips) -> Unit { build_sidebar_footer(sb, store, root, tips) }),
     // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
     // Zen's `...` app menu at the very start of the top row, where the system gives the window no
     // menu bar of its own (Windows, Linux): macOS keeps its menu bar and traffic lights there.

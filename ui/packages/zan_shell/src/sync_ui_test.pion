@@ -309,6 +309,22 @@ test "Settings → Sync interactions: unconfigured, signed_out, waiting, failed,
     sync_assert_no_jargon(t, "sync_synced")
     t.click(view::Role::Button, label="Sync Now")
     debug_assert(calls.contains("syncNow:{}"), "Sync Now invokes syncNow")
+    // Sync Now failure surfaces sanitized sync_action_notice on Settings -> Sync only (never on General).
+    store.track_invoke(771L, "syncNow")
+    store.handle_invoke_reply(771L, false, "\"sync_offline\"")
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(t.rect_of("Offline. Sync will resume automatically.") is Some(_), "Settings -> Sync shows sanitized sync_action_notice")
+    for w in t.words() {
+      debug_assert(!w.0.contains("syncNow") && !w.0.contains("sync_offline") && !w.0.contains("failed:"), "Settings -> Sync must not leak raw error: " + w.0)
+    }
+    t.click(view::Role::Button, label="General")
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(t.rect_of("Offline. Sync will resume automatically.") is None, "Settings -> General must not display sync_action_notice")
+    t.click(view::Role::Button, label="Sync")
+    t.run_for(100.0)
+    t.draw()
     t.click(view::Role::Switch, label="Open tabs")
     debug_assert(calls.contains("syncSetScope:{\"scope\":\"tabs\",\"enabled\":false}"), "toggling Open tabs invokes syncSetScope")
     t.click(view::Role::Switch, label="Extension list")

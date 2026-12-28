@@ -1,0 +1,281 @@
+// Sidebar footer sync recovery strip (Step 3c-2 / Plan B):
+// Quiet, zero-glass recovery row shown at the top of `build_sidebar_footer` ONLY when
+// optional Google Drive sync needs user attention (`paused_reauth`, or >= 2 consecutive
+// failures while `error` or retrying `syncing`). Zero pixels and zero icons in all normal,
+// signed-out, disabled, unsupported, or private-window states.
+
+import "headless"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| Visibility / copy mode for the sidebar sync recovery strip.
+#derive(Eq)
+pub enum SyncStripKind {
+  None
+  Reauth
+  Failing
+}
+
+///| Calibrated narrow-sidebar thresholds (in logical pt of `sidebar_content_w`) and 8pt hysteresis:
+///| - Full (`>= SYNC_STRIP_FULL_MIN_W`): icon + status label (ellipsizes) + action button (never clipped).
+///| - Compact (`SYNC_STRIP_COMPACT_MIN_W .. SYNC_STRIP_FULL_MIN_W`): 32pt settings icon button + action button.
+///|   Formula: measured `"Sign in again"` button (`94pt`) + `32pt` lead icon + `2pt` min gap + `4pt` bar right pad
+///|   = `132pt` inner bar width; floating sidebar adds `16pt` horizontal pad (`8+8`, pinned `8+2=10pt`) -> `148pt`
+///|   minimum `content_w` at the hysteresis floor (`COMPACT_MIN_W - 4pt`), plus `4pt` cross-platform font margin
+///|   -> `152pt` floor -> `SYNC_STRIP_COMPACT_MIN_W = 156.0`.
+///| - IconOnly (`< SYNC_STRIP_COMPACT_MIN_W`): single centered icon button executing primary action with tooltip.
+pub let SYNC_STRIP_FULL_MIN_W : Double = 200.0
+
+pub let SYNC_STRIP_COMPACT_MIN_W : Double = 156.0
+
+pub let SYNC_STRIP_HYSTERESIS : Double = 8.0
+
+///| Pure truth table for whether and which recovery strip to show.
+///| Top-down short-circuit:
+///|   1. `!supported || !status.feature_enabled || private` -> `None`
+///|   2. `!status.configured || !status.enabled` -> `None`
+///|   3. `status.state == "paused_reauth"` -> `Reauth`
+///|   4. `status.consecutive_failures >= 2 && (state == "error" || state == "syncing")` -> `Failing`
+///|   5. everything else -> `None`
+pub fn sync_strip_kind(status : SyncStatusState, supported : Bool, private : Bool) -> SyncStripKind {
+  if !supported || !status.feature_enabled || private {
+    return SyncStripKind::None
+  }
+  if !status.configured || !status.enabled {
+    return SyncStripKind::None
+  }
+  if status.state == "paused_reauth" {
+    return SyncStripKind::Reauth
+  }
+  if status.consecutive_failures >= 2 && (status.state == "error" || status.state == "syncing") {
+    return SyncStripKind::Failing
+  }
+  SyncStripKind::None
+}
+
+///| Selects narrow-sidebar tier (`0` Full, `1` Compact, `2` IconOnly) with `SYNC_STRIP_HYSTERESIS`
+///| deadband around each boundary. Pass `prev = -1` for initial un-hysteretic classification.
+pub fn sync_strip_tier(content_w : Double, prev : Int) -> Int {
+  if content_w <= 0.0 {
+    return 0
+  }
+  if prev < 0 {
+    return if content_w >= SYNC_STRIP_FULL_MIN_W {
+      0
+    } else if content_w >= SYNC_STRIP_COMPACT_MIN_W {
+      1
+    } else {
+      2
+    }
+  }
+  let half = SYNC_STRIP_HYSTERESIS * 0.5
+  let full_up = SYNC_STRIP_FULL_MIN_W + half
+  let full_dn = SYNC_STRIP_FULL_MIN_W - half
+  let comp_up = SYNC_STRIP_COMPACT_MIN_W + half
+  let comp_dn = SYNC_STRIP_COMPACT_MIN_W - half
+  if prev == 0 {
+    if content_w < comp_dn { 2 } else if content_w < full_dn { 1 } else { 0 }
+  } else if prev == 1 {
+    if content_w >= full_up { 0 } else if content_w < comp_dn { 2 } else { 1 }
+  } else {
+    if content_w >= full_up { 0 } else if content_w >= comp_up { 1 } else { 2 }
+  }
+}
+
+fn sync_strip_text(k : SyncStripKind) -> String {
+  match k {
+    SyncStripKind::Reauth => "Sync paused"
+    _ => "Couldn't sync"
+  }
+}
+
+fn sync_strip_action_text(k : SyncStripKind) -> String {
+  match k {
+    SyncStripKind::Reauth => "Sign in again"
+    _ => "Retry"
+  }
+}
+
+fn sync_strip_lead_a11y(k : SyncStripKind) -> String {
+  sync_strip_text(k) + ". Open Sync settings"
+}
+
+fn sync_strip_run_action(store : SidebarStore, k : SyncStripKind) -> Unit {
+  match k {
+    SyncStripKind::Reauth => (store.invoke)("syncSignIn", "{}")
+    SyncStripKind::Failing => (store.invoke)("syncNow", "{}")
+    SyncStripKind::None => ()
+  }
+}
+
+fn build_sync_strip(sb : view::View, store : SidebarStore, root : view::View, tips : shell_ui::SidebarTips) -> Unit {
+  let kind = signals::computed(fn(_) -> SyncStripKind {
+    sync_strip_kind(store.sync_status.get(), store.sync_supported.get(), store.is_off_the_record.get())
+  })
+  let _ = zan_footer_reveal(sb, fn() { kind.get() != SyncStripKind::None }, fn(bar : view::View) -> Unit {
+    let last : signals::Ref[SyncStripKind] = ui::ref_new(match signals::untracked(fn() { kind.get() }) {
+      SyncStripKind::None => SyncStripKind::Failing
+      k => k
+    })
+    let cur = fn() -> SyncStripKind {
+      match kind.get() {
+        SyncStripKind::None => last.v
+        k => {
+          last.v = k
+          k
+        }
+      }
+    }
+    let init_w = signals::untracked(fn() { store.sidebar_content_w(root) })
+    let tier_raw : signals::Signal[Int] = signals::signal(if init_w > 0.0 { sync_strip_tier(init_w, -1) } else { -1 })
+    bar.reacts(fn() { store.sidebar_content_w(root) }, fn(cw : Double) -> Unit {
+      if cw <= 0.0 { return }
+      let next = sync_strip_tier(cw, tier_raw.untracked())
+      if next != tier_raw.untracked() {
+        tier_raw.set(next)
+      }
+    })
+    let tier = fn() -> Int {
+      let v = tier_raw.get()
+      if v < 0 { 0 } else { v }
+    }
+    let dark = fn() -> Bool { lg::is_dark_in(bar) }
+    let action_disabled = fn() -> Bool {
+      cur() == SyncStripKind::Failing && store.sync_status.get().state == "syncing"
+    }
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(shell_ui::SHELL_ROW_H)))
+    .margin(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
+    .padding(view::Live::By(fn() { if tier() == 2 { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, 4.0, 0.0) } }))
+    .gap(view::Live::By(fn() { if tier() == 2 { 0.0 } else { 2.0 } }))
+    .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+    .rigid()
+    .ground(view::Live::By(fn() { shell_ui::shell_wash(dark()) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Sync"))))
+
+    bar.pick(tier, at_once=true, fn(slot : view::View, t : Int) -> Unit {
+      let _ = slot
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(0.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .height(view::Live::Is(Some(shell_ui::SHELL_ROW_H)))
+      .gap(view::Live::Is(if t == 0 { 2.0 } else { 0.0 }))
+      if t == 2 {
+        // Icon-only (< SYNC_STRIP_COMPACT_MIN_W): single centered icon button running primary action with sidebar_tips hover card.
+        let btn_v = headless::button(
+          slot,
+          fn() { sync_strip_action_text(cur()) },
+          fn(_e) -> Unit { sync_strip_run_action(store, cur()) },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let _ = b
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(0.0)))
+            .min_width(view::Live::Is(Some(0.0)))
+            .height(view::Live::Is(Some(shell_ui::SHELL_ROW_H)))
+            .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+            .center()
+            .alpha(view::Live::By(fn() { if action_disabled() { 0.55 } else { 1.0 } }))
+            .ground(view::Live::By(fn() {
+              if !action_disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(dark()) } else { 0L }
+            }))
+            shell_ui::shell_press(b, fn() { !action_disabled() && btn.pressed() })
+            shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SHELL_ROW_R)
+            let _ = shell_ui::shell_icon(b, "alert-circle", size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark()) })
+          },
+          disabled=action_disabled,
+        )
+        tips.add(
+          btn_v,
+          fn() {
+            let k = cur()
+            shell_ui::SidebarTipSpec::{ title: sync_strip_text(k), subtitle: sync_strip_action_text(k), caps: [] }
+          },
+          side=view::Side::Top,
+          along=view::Along::Middle,
+        )
+      } else {
+        // Leading settings button: Full (`grow 1` with label) or Compact (`32pt` icon-only with tooltip).
+        let lead_v = headless::button(
+          slot,
+          fn() { sync_strip_lead_a11y(cur()) },
+          fn(_e) -> Unit { zan_open_sync_settings(store) },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let _ = if t == 0 {
+              b
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .grow(view::Live::Is(1.0))
+              .shrink(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .min_width(view::Live::Is(Some(0.0)))
+              .padding(view::Live::Is((12.0, 0.0, 6.0, 0.0)))
+              .gap(view::Live::Is(8.0))
+            } else {
+              b.width(view::Live::Is(Some(32.0))).rigid().center()
+            }
+            let _ = b
+            .height(view::Live::Is(Some(shell_ui::SHELL_ROW_H)))
+            .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+            .ground(view::Live::By(fn() {
+              if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark()) } else { 0L }
+            }))
+            shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SHELL_ROW_R)
+            let _ = shell_ui::shell_icon(b, "alert-circle", size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark()) })
+            if t == 0 {
+              let _ = <ui::Text
+                in={b}
+                size={shell_ui::TX_FOOTNOTE}
+                weight={500}
+                lines={1}
+                color_by=>{shell_ui::shell_frame_ink(dark())}
+                text_by=>{sync_strip_text(cur())}
+              />.allow_ellipsis(view::Live::Is(true))
+            }
+          },
+        )
+        if t == 1 {
+          tips.add(
+            lead_v,
+            fn() { shell_ui::SidebarTipSpec::{ title: sync_strip_text(cur()), subtitle: "Open Sync settings", caps: [] } },
+            side=view::Side::Top,
+            along=view::Along::Start,
+          )
+          let _ = slot.box(fn(sp : view::View) -> Unit {
+            let _ = sp.grow(view::Live::Is(1.0)).shrink(view::Live::Is(0.0)).basis(view::Live::Is(Some(2.0))).min_width(view::Live::Is(Some(2.0)))
+          })
+        }
+        // Trailing primary action button (28pt tall, 8pt radius concentric with 12-4, 8pt horizontal pad, rigid).
+        zan_media_btn(
+          slot,
+          fn() { sync_strip_action_text(cur()) },
+          fn() { sync_strip_run_action(store, cur()) },
+          fn(b : view::View) -> Unit {
+            let _ = <ui::Text
+              in={b}
+              size={shell_ui::TX_FOOTNOTE}
+              weight={600}
+              lines={1}
+              color_by=>{shell_ui::shell_frame_ink(dark())}
+              text_by=>{sync_strip_action_text(cur())}
+            />
+          },
+          wide=true,
+          height=28.0,
+          radius=8.0,
+          pad_x=8.0,
+          washed=true,
+          disabled=action_disabled,
+        )
+      }
+    })
+  })
+}
