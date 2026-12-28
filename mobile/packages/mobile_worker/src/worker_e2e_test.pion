@@ -546,8 +546,8 @@ test "5. iOS+Android OAuth, bucketed history sync + deletes.jsonl, ExchangeToken
   let incog = state.open_url("https://private.example.com/p0", title="P0", incognito=true)
   state.select_tab(norm.id)
   debug_assert(pump_persist_once(w, dir, pctx), "save select")
+  // (the page says the address it was opened with: no change, so nothing is saved)
   t.frame()
-  debug_assert(pump_persist_once(w, dir, pctx), "save initial page_at commit")
   let norm_nv = match state.browser_for(norm.id) { Some(v) => v; None => panic("norm nv") }
   let incog_nv = match state.browser_for(incog.id) { Some(v) => v; None => panic("incog nv") }
   t.browser_follows(norm_nv.id(), "https://example.com/redirected")

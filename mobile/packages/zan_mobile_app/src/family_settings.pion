@@ -1,0 +1,108 @@
+///| Settings: groups apart by room alone. Sync is an experiment, off until it is turned on in About Zan.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+#render_thread
+fn family_page(v : view::View, s : FamilyState, title : String, children : (view::View) -> Unit) -> Unit {
+  // (its own way back: in two panes the stack shows none on the first page beside Spaces, and this one is over the page)
+  let _ = mobile_ui::NavPage(v, title=fn() { title }, children~, leading=fn(at) {
+    let _ = mobile_ui::IconButton(at, icon=invar_icons::chevron_left(), label=fn() { "Back" }, on_press=fn() { let _ = s.stack.pop() })
+  })
+}
+
+#render_thread
+fn family_group(page : view::View, children : (view::View) -> Unit) -> Unit {
+  let _ = page.box(fn(group) {
+    let _ = group.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, 0.0, mobile_tokens::sp_28)))
+    children(group)
+  })
+}
+
+fn family_archive_label(after : mobile_core::ArchiveAfter) -> String {
+  match after { Hours12 => "12 hours"; Hours24 => "24 hours"; Days3 => "3 days"; Days7 => "7 days"; Never => "Never" }
+}
+
+#render_thread
+fn family_settings(v : view::View, s : FamilyState) -> Unit {
+  family_page(v, s, "Settings", fn(page) {
+    let settings = fn() { s.store().tabs.settings }
+    family_group(page, fn(g) {
+      family_push_row(g, "Search Engine", value=fn() { settings().search_engine.label() }, on_push=fn() { s.stack.push("engines", .SearchEngines) })
+      family_push_row(g, "Archive", value=fn() { "\{s.app.archived_count()}" }, on_push=fn() { s.stack.push("archive", .Archive) })
+    })
+    family_group(page, fn(g) {
+      family_push_row(g, "About Zan", on_push=fn() { s.stack.push("about", .About) })
+    })
+  })
+}
+
+#render_thread
+fn family_engines(v : view::View, s : FamilyState) -> Unit {
+  family_page(v, s, "Search Engine", fn(page) {
+    let engines : Array[mobile_core::SearchEngine] = [.Google, .DuckDuckGo, .Kagi, .Bing]
+    for engine in engines {
+      let _ = mobile_ui::RadioRow(page, title=fn() { engine.label() }, density=.Setting, selected=fn() { s.store().tabs.settings.search_engine == engine }, on_select=fn() {
+        s.app.set_search_engine(engine)
+      })
+    }
+  })
+}
+
+///| When a tab counts as left behind, putting those away now, and what was put away: pressed, it comes back.
+#render_thread
+fn family_archive(v : view::View, s : FamilyState) -> Unit {
+  family_page(v, s, "Archive", fn(page) {
+    family_group(page, fn(g) {
+      let spans : Array[mobile_core::ArchiveAfter] = [.Hours12, .Hours24, .Days3, .Days7, .Never]
+      for after in spans {
+        let _ = mobile_ui::RadioRow(g, title=fn() { family_archive_label(after) }, density=.Setting, selected=fn() { s.store().tabs.settings.archive_after == after }, on_select=fn() {
+          s.app.set_archive_after(after)
+        })
+      }
+      let _ = g.box(fn(note) {
+        let _ = mobile_ui::Footnote(note.pad_xy(mobile_tokens::page_x, mobile_tokens::sp_8), text=fn() { "Tabs you have not opened for this long count as unused." })
+      })
+    })
+    family_group(page, fn(g) {
+      let _ = g.padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, mobile_tokens::sp_28)))
+      let _ = mobile_ui::Button(g, label=fn() { "Archive Unused Tabs" }, kind=.Secondary, fill=true, disabled=fn() { s.store().tabs.settings.archive_after == .Never }, on_press=fn() {
+        let n = s.app.run_auto_archive().length()
+        let reading = signals::untracked(fn() { s.app.state_load_phase() }) is Loading(_)
+        s.toasts.show(.Note, fn() { if reading { "Archiving unused tabs" } else if n == 0 { "No unused tabs" } else if n == 1 { "1 tab archived" } else { "\{n} tabs archived" } })
+      })
+    })
+    page.each(fn() { family_ids(s.store().tabs.archived_tabs, fn(t) { t.id }) }, fn(id) { id }, fn(line, id) {
+      let t = match family_tab_by(s.app.space_store.v.tabs.archived_tabs, id.untracked()) { Some(x) => x; None => return }
+      let _ = mobile_ui::Row(line, title=fn() { t.title }, subtitle=fn() { family_host(t.url) }, density=.Setting, on_press=fn() { let _ = s.app.undo_archive(t.id) })
+    })
+  })
+}
+
+#render_thread
+fn family_about(v : view::View, s : FamilyState) -> Unit {
+  let app = s.app
+  family_page(v, s, "About Zan", fn(page) {
+    family_group(page, fn(g) { let _ = mobile_ui::ValueRow(g, title=fn() { "Version" }, value=fn() { "Zan Mobile" }) })
+    let _ = mobile_ui::ToggleRow(page, title=fn() { "Sync" }, on=fn() { app.sync_feature_enabled() }, on_change=fn(on) { app.set_sync_feature_enabled(on) })
+    page.switch_by(fn() { if app.sync_feature_enabled() { app.sync_settings_mode() } else { "" } }, fn(sec, mode) {
+      if mode == "" { return }
+      let _ = mobile_ui::ValueRow(sec, title=fn() { "Sync Status" }, value=fn() { app.sync_ui_state().message() })
+      let _ = sec.box(fn(row) {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).pad_xy(mobile_tokens::page_x, mobile_tokens::sp_12)
+        let act = fn(label : String, main : Bool, run : () -> Unit) {
+          let _ = mobile_ui::Button(row, label=fn() { label }, kind=if main { .Primary } else { .Secondary }, size=.M, on_press=run)
+        }
+        if mode == "signed_in" { act("Sync now", true, fn() { let _ = app.request_sync() }) } else { act(if mode == "reauth" { "Sign In" } else { "Sign in with Google" }, true, fn() { let _ = app.start_sign_in() }) }
+        if mode != "signed_out" { act("Sign out", false, fn() { app.sign_out_sync() }) }
+      })
+      sec.switch_by(fn() { app.sync_auth_notice() != "" }, fn(note, shown) {
+        if shown { let _ = mobile_ui::Footnote(note.pad_xy(mobile_tokens::page_x, 0.0), text=fn() { app.sync_auth_notice() }) }
+      })
+    })
+  })
+}

@@ -365,3 +365,22 @@ test "undo_close_tab from Incognito empty search restores Work tab via select_ta
   debug_assert(store.active_search_draft() == "z", "Work search draft preserved")
   debug_assert(store.surface == MobileSurface::Reading && !store.cat_stage().is_visible(), "surface enters Reading and hides cat")
 }
+
+test "move_tab: only a normal tab to another regular Space, the Space left going on with the tab next to it" {
+  let s = MobileSpaceStore::new()
+  let open = fn(space : String, url : String, at : Int64) -> String { match s.open_tab_in_space(space, url, url, at) { Some(t) => t.id; None => panic("open") } }
+  let far = open("space-design", "https://d.example.com", 1L)
+  let a = open("space-work", "https://a.example.com", 2L)
+  let b = open("space-work", "https://b.example.com", 3L)
+  let c = open("space-work", "https://c.example.com", 4L)
+  let _ = s.select_tab(b, 5L)
+  debug_assert(!s.move_tab(b, "space-work") && !s.move_tab(b, INCOGNITO_SPACE_ID) && !s.move_tab(b, "space-none") && !s.move_tab("tab-99", "space-design"), "nowhere to go")
+  debug_assert(s.move_tab(b, "space-design") && s.active_space_id == "space-work" && s.tabs.active_tab_id == Some(c), "Work stays open, on the tab after it")
+  debug_assert(s.move_tab(a, "space-design") && s.tabs.active_tab_id == Some(c), "one not open moves nothing else")
+  debug_assert(s.move_tab(c, "space-design") && s.active_space_id == "space-work" && s.tabs.active_tab_id is None, "an emptied Space stays open, with no tab")
+  let back = match MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(x) => x; Err(e) => panic(e) }
+  debug_assert(back.active_space_id == "space-work" && back.tabs.active_tab_id is None && back.tabs_in_space("space-design").length() == 4, "and is so opened again")
+  debug_assert(s.switch_space("space-design") && s.tabs.active_tab_id == Some(far), "Design goes on where it was")
+  let hidden = open(INCOGNITO_SPACE_ID, "https://p.example.com", 6L)
+  debug_assert(!s.move_tab(hidden, "space-work") && s.move_tab(far, "space-work") && s.active_space_id == INCOGNITO_SPACE_ID && s.tabs.active_tab_id == Some(hidden), "Incognito keeps its own, and stays open")
+}

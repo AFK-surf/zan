@@ -565,11 +565,32 @@ pub fn MobileSpaceStore::close_tab(self : MobileSpaceStore, id : String, now_ms 
   false
 }
 
-///| Restores the most recently closed normal tab in-place and activates it if within `ttl_ms`.
-pub fn MobileSpaceStore::undo_close_tab(self : MobileSpaceStore, now_ms : Int64) -> Option[MobileTab] {
+///| Moves a normal tab to another regular Space, which stays where it was; the Space it leaves goes on with the tab next to it.
+pub fn MobileSpaceStore::move_tab(self : MobileSpaceStore, id : String, space_id : String) -> Bool {
+  let i = match tabs_find_idx(self.tabs.tabs, id) { Some(v) => v; None => return false }
+  let from = self.tab_space_id(self.tabs.tabs[i])
+  if from == space_id || space_id == INCOGNITO_SPACE_ID || spaces_find_idx(self.spaces, space_id).is_none() { return false }
+  let at = tabs_find_idx(self.tabs_in_space(from), id).unwrap_or(0)
+  let was_active = self.active_tab_by_space.get(from) == Some(id) || (self.active_space_id == from && self.tabs.active_tab_id == Some(id))
+  self.tabs.tabs[i] = MobileTab::{ ..self.tabs.tabs[i], space_id: Some(space_id) }
+  if !was_active { return true }
+  let left = self.tabs_in_space(from)
+  if left.length() == 0 { self.active_tab_by_space.remove(from) } else { self.active_tab_by_space.set(from, left[if at < left.length() { at } else { left.length() - 1 }].id) }
+  if self.active_space_id == from {
+    self.sync_active_tab_for_space(from)
+    self.reconcile_surface()
+  } else if self.tabs.active_normal_tab_id == Some(id) {
+    self.tabs.active_normal_tab_id = self.active_tab_by_space.get(self.active_regular_space_id)
+  }
+  true
+}
+
+///| Restores the most recently closed normal tab in-place and activates it if within `ttl_ms`; `ignore_ttl`: however long
+///| ago, for a caller that says itself when its Undo is over (`invalidate_undo`).
+pub fn MobileSpaceStore::undo_close_tab(self : MobileSpaceStore, now_ms : Int64, ignore_ttl~ : Bool = false) -> Option[MobileTab] {
   let u = match self.closed_tab_undo { Some(v) => v; None => return None }
   self.closed_tab_undo = None
-  if !u.is_valid_at(now_ms) || u.space_id == INCOGNITO_SPACE_ID || spaces_find_idx(self.spaces, u.space_id).is_none() || tabs_find_idx(self.tabs.tabs, u.tab.id).is_some() {
+  if !(ignore_ttl || u.is_valid_at(now_ms)) || u.tab.incognito || u.space_id == INCOGNITO_SPACE_ID || spaces_find_idx(self.spaces, u.space_id).is_none() || tabs_find_idx(self.tabs.tabs, u.tab.id).is_some() {
     return None
   }
   let mut insert_at = self.tabs.tabs.length()

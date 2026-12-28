@@ -32,7 +32,7 @@ fn make_tester(state : MobileAppState, android~ : Bool = false, dark~ : Bool = f
   let dark_sig = signals::signal(dark)
   let t = ui::Tester::tree(
     fn(root) { app_root_with_state(root, state, dark=fn() { dark_sig.get() }) },
-    w=390.0, h=844.0, platform=if android { 2 } else { 1 }, words_over_held=false,
+    w=390.0, h=844.0, platform=if android { 2 } else { 1 },
   )
   t.frame()
   t
@@ -183,6 +183,8 @@ test "walking skeleton passes mobile_audit::assert_mobile_native and assert_idle
       let t = make_tester(state, android~, dark~)
       let tag = (if android { "android" } else { "ios" }) + "-" + (if dark { "dark" } else { "light" })
       mobile_audit::assert_mobile_native(t, label=tag + "-search", android~)
+      // (the field takes the keys as the page comes)
+      let _ = mobile_audit::walk_on(t, 60)
       mobile_audit::assert_idle_quiet(t, label=tag + "-search-idle")
 
       state.shell_tab.set(1)
@@ -430,7 +432,7 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
         mobile_tokens::provide_safe_area(root, safe_top, safe_bottom)
         app_root_with_state(root, state, dark=fn() { false })
       },
-      w~, h~, platform=1, words_over_held=false,
+      w~, h~, platform=1,
     )
     t.frame()
     mobile_audit::assert_mobile_native(t, label=tag + "-safe-area-home", android=false)
@@ -439,13 +441,14 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
       Some(r) => r
       None => panic(tag + ": SearchField rect missing")
     }
+    // One field at the thumb: under the page's head, over the foot's own room.
     let min_y = safe_top + mobile_tokens::bar_h
-    let max_y = h - safe_bottom - mobile_tokens::tab_h
+    let max_y = h - mobile_tokens::sp_16
     debug_assert(rw >= 200.0, "\{tag}: SearchField input width too small: \{rw}")
     debug_assert(rh > 0.0, "\{tag}: SearchField input height collapsed: \{rh}")
     debug_assert(x >= 0.0 && x + rw <= w, "\{tag}: SearchField horizontally out of bounds: x=\{x} w=\{rw}")
-    debug_assert(y >= min_y, "\{tag}: SearchField buried under NavBar/safe_top: y=\{y} < \{min_y}")
-    debug_assert(y + rh <= max_y, "\{tag}: SearchField overlaps bottom tab bar: bottom=\{y + rh} > \{max_y}")
+    debug_assert(y >= h / 2.0, "\{tag}: SearchField not at the bottom: y=\{y}")
+    debug_assert(y + rh <= max_y, "\{tag}: SearchField in the foot's room: bottom=\{y + rh} > \{max_y}")
 
     let cx = x + rw / 2.0
     let cy = y + rh / 2.0
@@ -463,26 +466,26 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     let tab_id = match state.active_tab_id() { Some(id) => id; None => panic(tag + ": expected active tab") }
     let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic(tag + ": expected browser") }
     debug_assert(nv.page_at().0 == "https://zan.bz", tag + ": navigated to zan.bz")
+    // (the bar's buttons are 44 in its 56)
+    let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 28.0 }
     let resting_vy1 = match t.view_stands(nv) {
       Some((vx0, vy0, vx1, vy1, shown)) => {
-        let vw = vx1 - vx0
-        let vh = vy1 - vy0
         debug_assert(shown, "\{tag}: browser must be shown")
-        debug_assert(vw >= 200.0 && vh >= 200.0, "\{tag}: browser rect too small: \{vw}x\{vh}")
-        debug_assert(vy0 >= y + rh, "\{tag}: browser overlaps SearchField: vy0=\{vy0} < \{y + rh}")
-        debug_assert(vy1 <= max_y, "\{tag}: browser extends behind tab bar: vy1=\{vy1} > \{max_y}")
-        debug_assert(max_y - vy1 <= 32.0, "\{tag}: double bottom gap regression: gap=\{max_y - vy1} > 32")
+        debug_assert(vx0 == 0.0 && vx1 == w, "\{tag}: browser not as wide as the screen: \{vx0}..\{vx1}")
+        debug_assert((vy0 - safe_top).abs() < 0.6, "\{tag}: browser starts at \{vy0}, not under the status bar \{safe_top}")
+        debug_assert((bar_top - vy1 - 8.0).abs() < 0.6, "\{tag}: browser ends \{bar_top - vy1} over the reading bar, not 8")
         vy1
       }
       None => panic(tag + ": browser view not standing")
     }
 
-    // Keyboard open hides floating tab bar; browser bottom must reclaim that space (no leftover 84pt white band).
+    // The page's own keyboard: the reading bar goes and the page takes its room.
     t.set_ime_inset(260.0)
     t.frame()
+    debug_assert(t.all(view::Role::Button, label="More").length() == 0, "\{tag}: reading bar over the keyboard")
     match t.view_stands(nv) {
       Some((_, _, _, k_vy1, _)) => {
-        debug_assert(k_vy1 > resting_vy1 + 30.0, "\{tag}: keyboard open must reclaim hidden tab bar space: k_vy1=\{k_vy1} vs resting=\{resting_vy1}")
+        debug_assert(k_vy1 > resting_vy1 + 30.0, "\{tag}: keyboard open must reclaim the reading bar's space: k_vy1=\{k_vy1} vs resting=\{resting_vy1}")
         debug_assert(h - k_vy1 <= 48.0, "\{tag}: excessive bottom whitespace while keyboard open: \{h - k_vy1}")
       }
       None => panic(tag + ": browser missing while keyboard open")
@@ -502,7 +505,7 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
       mobile_tokens::provide_safe_area(root, 0.0, 21.0, left=59.0, right=59.0)
       app_root_with_state(root, state_l, dark=fn() { false })
     },
-    w=844.0, h=390.0, platform=1, words_over_held=false,
+    w=844.0, h=390.0, platform=1,
   )
   tl.frame()
   let (lx, ly, lrw, lrh) = match tl.rect_of("Search or enter website") {
@@ -521,7 +524,7 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
   match tl.view_stands(l_nv) {
     Some((vx0, vy0, vx1, vy1, shown)) => {
       debug_assert(shown && vx1 - vx0 >= 400.0 && vy1 - vy0 >= 80.0, "844x390: browser rect invalid")
-      debug_assert(vy0 >= ly + lrh && vy1 <= 390.0, "844x390: browser bounds invalid")
+      debug_assert(vx0 >= 59.0 && vx1 <= 785.0 && vy1 <= 390.0 - 56.0, "844x390: browser bounds invalid")
     }
     None => panic("844x390: browser not standing")
   }
@@ -1374,7 +1377,7 @@ test "settings hides Sync inside About behind default-off toggle, gates runtime 
 
   debug_assert(!uncfg_state.sync_feature_enabled(), "sync feature defaults to OFF")
   debug_assert(t0.rect_of("Sync") is None && t0.rect_of("Sign in with Google") is None, "top-level Settings must not expose Sync")
-  debug_assert(t0.rect_of("About") is Some(_), "top-level Settings exposes About")
+  debug_assert(t0.rect_of("About Zan") is Some(_), "top-level Settings exposes About")
   debug_assert(uncfg_state.next_sync_wake_delay_ms() is None && !uncfg_state.needs_sync_ticker(), "disabled sync arms 0 timers")
   debug_assert(!uncfg_state.request_sync() && !uncfg_state.tick_sync_scheduler(), "disabled sync blocks request_sync/tick")
   debug_assert(uncfg_state.start_sign_in() is Err(_), "disabled sync blocks start_sign_in")
@@ -1382,7 +1385,7 @@ test "settings hides Sync inside About behind default-off toggle, gates runtime 
   mobile_audit::assert_mobile_native(t0, label="settings-top-level-no-sync", android=false)
 
   // Open About -> Sync toggle is OFF, so Sign in with Google is still hidden.
-  let open_about0 = t0.drive("timeout 3000\ntap About\nwait 100", max=12000)
+  let open_about0 = t0.drive("timeout 3000\ntap About Zan\nwait 600", max=12000)
   debug_assert(open_about0.contains("DRIVE PASS"), open_about0.join("\n"))
   debug_assert(t0.rect_of("Sync") is Some(_), "About page exposes Sync toggle")
   debug_assert(t0.rect_of("Sign in with Google") is None, "About page hides Sign in with Google while toggle is OFF")
@@ -1414,7 +1417,7 @@ test "settings hides Sync inside About behind default-off toggle, gates runtime 
   let t = make_tester(state, android=true)
 
   debug_assert(t.rect_of("Sync") is None && t.rect_of("Sign in with Google") is None, "Android top-level Settings hides Sync")
-  let open_about = t.drive("timeout 3000\ntap About\nwait 100", max=12000)
+  let open_about = t.drive("timeout 3000\ntap About Zan\nwait 600", max=12000)
   debug_assert(open_about.contains("DRIVE PASS"), open_about.join("\n"))
   t.click(view::Role::Switch)
   t.frame()
@@ -1516,6 +1519,8 @@ test "app_root_with_state exact-due sync wake has zero 1Hz idle wakes, fires onc
   state.on_network_online_change(true)
   state.on_other_devices_opened()
   debug_assert(!state.request_sync() && !state.tick_sync_scheduler(), "default OFF blocks all sync triggers")
+  // (the field takes the keys as the page comes)
+  let _ = mobile_audit::walk_on(t, 60)
   mobile_audit::assert_idle_quiet(t, label="sync-default-off-idle-quiet")
 
   // Enable Sync feature in About settings.
@@ -1592,6 +1597,7 @@ test "sync wake draws zero idle frames while unready and dispatches once when re
   now.v = 100000L
   t.frame()
   debug_assert(state.next_sync_wake_delay_ms() is None, "empty device_id + no worker must not arm timer")
+  let _ = mobile_audit::walk_on(t, 60)
   mobile_audit::assert_idle_quiet(t, ms=1000.0, label="empty-devid-no-worker-zero-spin")
 
   // Attach worker while device_id is still empty -> still zero timer wakes.
@@ -1647,7 +1653,7 @@ test "narrow 320pt browse sync recovery banner stays single-line" {
   st_n.attach_sync_worker(sw_n)
   st_n.set_sync_feature_enabled(true)
   let ep_n = ctrl_n.activate_session("tok-n", Some("narrow@example.com"), now_ms=now_n.v)
-  let tn = ui::Tester::tree(fn(root) { app_root_with_state(root, st_n, dark=fn() { false }) }, w=320.0, h=640.0, platform=1, words_over_held=false)
+  let tn = ui::Tester::tree(fn(root) { app_root_with_state(root, st_n, dark=fn() { false }) }, w=320.0, h=640.0, platform=1)
   tn.frame()
   debug_assert(st_n.request_sync(), "narrow fail 1")
   st_n.handle_sync_event(SyncEv::SyncFailed(ep_n, 1, mobile_core::SyncFailureKind::TransportError("e1")))
@@ -1918,15 +1924,15 @@ fn load_snapshot_for_test(raw : String) -> (MobileAppState, ui::Tester) {
   (s, t)
 }
 
-test "P1-3: tapping Search bottom tab after OpenTo::Spaces cold-start mounts active BrowserSlot without false error" {
+test "P1-3: opening the restored tab after OpenTo::Spaces cold-start mounts its BrowserSlot without false error" {
   let seed = mobile_core::TabManager::new()
   seed.settings = mobile_core::MobileSettings::{ ..seed.settings, open_to: mobile_core::OpenTo::Spaces }
   let a = seed.open_tab("https://example.com/a", "A", 100L)
   let (s, t) = load_snapshot_for_test(seed.snapshot_json())
   debug_assert(s.shell_tab.get() == 1 && s.browser_for(a.id) is None, "lazy on Spaces cold-start")
-  let drive = t.drive("timeout 3000\ntap Search\nwait 400", max=12000)
+  let drive = t.drive("timeout 3000\ntap Tab 1, A\nwait 400", max=12000)
   debug_assert(drive.contains("DRIVE PASS") && s.shell_tab.get() == 0, drive.join("\n"))
-  debug_assert(s.browser_for(a.id) is Some(_), "tapping Search mounts active tab BrowserSlot")
+  debug_assert(s.browser_for(a.id) is Some(_), "opening it mounts active tab BrowserSlot")
   debug_assert(t.rect_of("Retry") is None && t.rect_of("Could not open page.") is None, "no false error UI")
   debug_assert(s.surface() == mobile_core::MobileSurface::Reading, "surface transitioned to Reading")
   t.dispose()
@@ -2082,7 +2088,7 @@ test "R3 P1-2: late LoadedState preserves user Settings tab tap and selected ear
   s.attach_persist_worker(pw)
   let t = make_tester(s)
   debug_assert(s.request_persisted_load(), "load")
-  let drive = t.drive("timeout 3000\ntap Settings\nwait 300", max=12000)
+  let drive = t.drive("timeout 3000\ntap 0 tabs\nwait 600\ntap Settings\nwait 300", max=12000)
   debug_assert(drive.contains("DRIVE PASS") && s.shell_tab.get() == 2, drive.join("\n"))
   let seed = mobile_core::TabManager::new()
   let _ = seed.open_tab("https://example.com/a", "A", 100L)
@@ -2310,7 +2316,7 @@ fn make_tester_with_shield(
         set_exclude_capture=set_exclude_capture,
       )
     },
-    w=390.0, h=844.0, platform=if android { 2 } else { 1 }, words_over_held=false,
+    w=390.0, h=844.0, platform=if android { 2 } else { 1 },
   )
   t.frame()
   t
@@ -2442,15 +2448,16 @@ test "DoD #4 R2: forward failure stays fail-closed on browse and tabs pages unti
   // Switch to Tabs page while shield is still unconfirmed -> private tab title/URL must NOT leak.
   s1.select_shell_tab(1)
   t1.frame()
-  debug_assert(t1.rect_of("Secret Tab A") is None && t1.rect_of("https://private.example.com/secret-a") is None, "P0 fail-closed: Tabs page must NOT show private tab title/URL while unconfirmed")
+  debug_assert(t1.rect_of("Secret Tab A") is None && t1.rect_of("private.example.com") is None && t1.rect_of("https://private.example.com/secret-a") is None, "P0 fail-closed: Tabs page must NOT show private tab title/URL while unconfirmed")
   debug_assert(t1.rect_of("Enabling privacy protection...") is Some(_), "tabs shield placeholder visible")
+  debug_assert(t1.rect_of("Back to Spaces") is Some(_), "escape hatch button visible while shield pending")
 
   // Host recovers: 200ms bounded retry confirms shield and reveals content on both Tabs and Browse pages.
   allow_true.v = true
   t1.frame(ms=200.0)
   t1.frame()
   debug_assert(calls.length() == 2 && calls[1] == true, "200ms retry confirmed shield")
-  debug_assert(t1.rect_of("https://private.example.com/secret-a") is Some(_), "Tabs page reveals private tab after confirmation")
+  debug_assert(t1.rect_of("Secret Tab A") is Some(_) && t1.rect_of("private.example.com") is Some(_), "Tabs page reveals private tab after confirmation")
   debug_assert(t1.rect_of("Enabling privacy protection...") is None, "tabs placeholder cleared after confirmation")
   s1.select_shell_tab(0)
   t1.frame()
@@ -2463,23 +2470,32 @@ test "DoD #4 R2: forward failure stays fail-closed on browse and tabs pages unti
   debug_assert(calls.length() == 3 && calls[2] == false, "dispose clears confirmed shield")
   assert_all_views_closed(t1, "dod4-r2-forward-timer")
 
-  // Case B: recovery immediately on app_visible(true) without waiting for 200ms timer.
+  // Case B: recovery immediately on app_visible(true) without waiting for 200ms timer (also covers Duo two-pane 951x669).
   let allow_true_b = signals::ref_new(false)
   let calls_b : Array[Bool] = []
   let s2 = MobileAppState::new(clock=fn() { 2000L })
-  let t2 = make_tester_with_shield(
-    s2,
-    fn(_wid, exclude) {
-      calls_b.push(exclude)
-      if exclude { allow_true_b.v } else { true }
+  let t2 = ui::Tester::tree(
+    fn(root) {
+      app_root_with_state(
+        root,
+        s2,
+        dark=fn() { false },
+        set_exclude_capture=fn(_wid, exclude) {
+          calls_b.push(exclude)
+          if exclude { allow_true_b.v } else { true }
+        },
+      )
     },
-    android=true,
+    w=951.0, h=669.0, platform=2,
   )
+  t2.frame()
   let p2 = s2.open_url("https://private.example.com/secret-b", title="Secret Tab B", incognito=true)
   t2.frame()
   let nv2 = match s2.browser_for(p2.id) { Some(v) => v; None => panic("expected p2 slot") }
   debug_assert(calls_b.length() == 1 && calls_b[0] == true, "case B initial attempt")
-  debug_assert(t2.view_stands(nv2) is None, "case B fail-closed before app_visible")
+  debug_assert(t2.view_stands(nv2) is None, "case B fail-closed Duo browser before app_visible")
+  debug_assert(t2.rect_of("Secret Tab B") is None && t2.rect_of("private.example.com") is None, "case B fail-closed Duo Spaces pane before app_visible")
+  debug_assert(t2.rect_of("Enabling privacy protection...") is Some(_) && t2.rect_of("Back to Spaces") is Some(_), "case B Duo shield wait screen")
 
   t2.set_window_state(0, false, false)
   t2.frame()
@@ -2487,7 +2503,7 @@ test "DoD #4 R2: forward failure stays fail-closed on browse and tabs pages unti
   t2.set_window_state(0, true, true)
   t2.frame()
   debug_assert(calls_b.length() == 2 && calls_b[1] == true, "app_visible(true) immediately retried forward shield")
-  debug_assert(t2.view_stands(nv2) is Some(_), "case B mounts incognito WebView immediately after app_visible recovery")
+  debug_assert(t2.view_stands(nv2) is Some(_) && t2.rect_of("Secret Tab B") is Some(_), "case B mounts Duo browser and Spaces pane immediately after app_visible recovery")
   t2.dispose()
   debug_assert(calls_b.length() == 3 && calls_b[2] == false, "case B dispose clears shield")
   assert_all_views_closed(t2, "dod4-r2-forward-visible")
@@ -2617,12 +2633,24 @@ test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until conf
   debug_assert(calls.length() == 1 && calls[0] == true, "forward shield attempted")
   debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Search or enter website") is None, "P0: incognito SearchField absent while unconfirmed")
   debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "protection placeholder shown")
+  debug_assert(t.rect_of("Back to Spaces") is Some(_), "escape hatch shown while blocked")
+
+  // Tapping "Back to Spaces" exits incognito so the user is never trapped.
+  let escape = t.drive("timeout 3000\ntap Back to Spaces\nwait 100", max=12000)
+  debug_assert(escape.contains("DRIVE PASS"), escape.join("\n"))
+  debug_assert(!state.is_incognito(), "Back to Spaces exits incognito")
+  debug_assert(t.rect_of("Search or enter website") is Some(_), "normal search restored after Back to Spaces")
+
+  // Re-enter incognito while still rejected, then confirm via 200ms retry.
+  state.set_incognito(true)
+  t.frame()
+  debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Enabling privacy protection...") is Some(_), "fail-closed again on re-entry")
 
   // Once host confirms via 200ms retry, incognito SearchField mounts and accepts focus/input.
   allow_true.v = true
   t.frame(ms=200.0)
   t.frame()
-  debug_assert(calls.length() == 2 && calls[1] == true, "retry confirmed shield")
+  debug_assert(calls.length() == 4 && calls[3] == true, "retry confirmed shield")
   debug_assert(t.rect_of("Enabling privacy protection...") is None, "placeholder cleared after confirm")
   debug_assert(t.rect_of("Private search or website") is Some(_), "incognito SearchField mounted after confirm")
   let typed = t.drive("timeout 3000\ntap Private search or website\ntype private query\nwait 100", max=12000)
