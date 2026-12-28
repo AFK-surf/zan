@@ -1779,3 +1779,92 @@ void TestMixedVersionWebViewApiLevelGate() {
     assert(getter_calls == 1);
   }
 }
+
+struct AppliedLayerFit {
+  const ui::LayerWithExternalTexture* layer = nullptr;
+  zan::RemoteFramePixelFit fit;
+};
+
+static std::vector<AppliedLayerFit> g_applied_fits;
+
+namespace zan {
+void ApplyRemoteFramePixelFit(const ui::LayerWithExternalTexture& layer,
+                              const RemoteFramePixelFit& fit) {
+  g_applied_fits.push_back({&layer, fit});
+}
+}  // namespace zan
+
+void QueueDraw(RemoteHost& h, Lease key) {
+  auto& s = h.surfaces_[key.surface];
+  s.visible = true;
+  s.Resize({240, 840});
+  h.Rebind(s, key.surface, true);
+  assert(s.flow.Push(key, true, 1, 0, 0));
+  h.SubmitNext(s);
+  assert(h.sent.back().action == Action::kDraw);
+}
+
+void TestFractionalDpiFrameScaleCaptureAndClear() {
+  auto near = [](double a, double b) { return std::abs(a - b) < 1e-4; };
+  RemoteHost h;
+  views::NativeViewHost host;
+  host.size_ = {271, 144};
+  h.Sync(1, &host, 0);
+  auto& s = h.surfaces_[1];
+  s.visible = true;
+  s.layer.scale = 1.5f;
+  h.Rebind(s, 1, true);
+  assert(s.scale == 1.5f);
+  assert(s.flow.Push({1, 1, 1, 1, 0}, true, 1, 0, 0));
+  h.SubmitNext(s);
+  assert(s.frame_scale == 1.5f);
+
+  // Mutating s.scale while the draw is in flight must not corrupt the
+  // in-flight frame's physical geometry when InstallFrameBounds() runs.
+  g_applied_fits.clear();
+  s.scale = 2.0f;
+  s.InstallFrameBounds();
+  assert(g_applied_fits.size() == 1 && g_applied_fits.back().layer == &s.layer);
+  {
+    const auto& fit = g_applied_fits.back().fit;
+    const double px_x0 = (s.layer.bounds.x() + fit.offset_x) * 1.5;
+    const double px_y0 = (s.layer.bounds.y() + fit.offset_y) * 1.5;
+    const double px_x1 = px_x0 + s.layer.bounds.width() * fit.scale_x * 1.5;
+    const double px_y1 = px_y0 + s.layer.bounds.height() * fit.scale_y * 1.5;
+    assert(near(px_x0, 0.0) && near(px_y0, 0.0));
+    assert(near(px_x1, 407.0) && near(px_y1, 216.0));
+  }
+
+  // Right-aligned Sync widening 271 -> 272 at 1.5x keeps the stale 407px
+  // texture anchored to the physical right edge (408.0 px == host_px_w).
+  host.size_ = {272, 144};
+  h.Sync(1, &host, 0, /*align_right=*/true);
+  assert(s.layer.bounds == gfx::Rect(1, 0, 271, 144));
+  assert(g_applied_fits.size() == 2 && g_applied_fits.back().layer == &s.layer);
+  {
+    const auto& fit = g_applied_fits.back().fit;
+    const double px_x0 = (s.layer.bounds.x() + fit.offset_x) * 1.5;
+    const double px_x1 = px_x0 + s.layer.bounds.width() * fit.scale_x * 1.5;
+    assert(near(px_x0, 1.0) && near(px_x1, 408.0));
+  }
+
+  // Cropped fractional origin (101, 51, 201, 101) @ 1.5x aligns both edges.
+  s.frame_layout = {800, 600};
+  s.frame_target = {101, 51, 201, 101};
+  s.InstallFrameBounds();
+  assert(g_applied_fits.size() == 3 && g_applied_fits.back().layer == &s.layer);
+  {
+    const auto& fit = g_applied_fits.back().fit;
+    const double px_x0 = (s.layer.bounds.x() + fit.offset_x) * 1.5;
+    const double px_y0 = (s.layer.bounds.y() + fit.offset_y) * 1.5;
+    const double px_x1 = px_x0 + s.layer.bounds.width() * fit.scale_x * 1.5;
+    const double px_y1 = px_y0 + s.layer.bounds.height() * fit.scale_y * 1.5;
+    assert(near(px_x0, 151.0) && near(px_y0, 76.0));
+    assert(near(px_x1, 453.0) && near(px_y1, 228.0));
+  }
+
+  // Clear() resets placement and applies identity fit.
+  s.Clear();
+  assert(g_applied_fits.size() == 4 && g_applied_fits.back().layer == &s.layer);
+  assert(g_applied_fits.back().fit.IsIdentity());
+}

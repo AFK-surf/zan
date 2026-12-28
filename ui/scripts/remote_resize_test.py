@@ -256,6 +256,10 @@ inline void Layer::Remove(LayerWithExternalTexture* child) {
     child->parent_ = nullptr;
 }
 }
+namespace zan {
+void ApplyRemoteFramePixelFit(const ui::LayerWithExternalTexture&,
+                              const RemoteFramePixelFit&);
+}
 namespace views {
 struct NativeViewHost {
   ui::Layer layer_;
@@ -410,15 +414,6 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
   @METHODS@
 };
 @PEEK@
-void QueueDraw(RemoteHost& h, Lease key) {
-  auto& s = h.surfaces_[key.surface];
-  s.visible = true;
-  s.Resize({240, 840});
-  h.Rebind(s, key.surface, true);
-  assert(s.flow.Push(key, true, 1, 0, 0));
-  h.SubmitNext(s);
-  assert(h.sent.back().action == Action::kDraw);
-}
 
 int main() {
   {
@@ -563,6 +558,7 @@ int main() {
   TestRemountAfterHostEraseUnpausesInvarSurface();
   TestReuseSidBeforeHostErasePausesNewInvarSurface();
   TestMixedVersionWebViewApiLevelGate();
+  TestFractionalDpiFrameScaleCaptureAndClear();
   // Pre-show Prepare(): acquires 16ms CompositorLock, synchronously ticks &
   // dispatches GPU draw while compositor is still invisible, suppresses
   // spurious visibility dirtying on ShowInactive, avoids redundant Sync(),
