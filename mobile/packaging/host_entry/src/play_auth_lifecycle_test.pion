@@ -1,0 +1,216 @@
+///| Lifecycle tests for `PlayAuthWorkerSlot`: verifies default-off zero threads,
+///| cancel + shutdown + thread retirement on Sync disable, and reset + clean restart on re-enable.
+
+import "signals"
+import "thread"
+
+test "play_auth_slot: disable calls cancel+shutdown and reaps thread; re-enable resets and restarts cleanly" {
+  let slot = PlayAuthWorkerSlot::new()
+  debug_assert(!slot.started && slot.retired.is_empty(), "starts off with 0 threads")
+
+  let cancel_count = AtomicInt::new(0)
+  let shutdown_count = AtomicInt::new(0)
+  let reset_count = AtomicInt::new(0)
+  let shutdown_flag = AtomicInt::new(0)
+  let active_workers = AtomicInt::new(0)
+  let gate_ch = Channel::new()
+
+  let cancel_fn = fn() { let _ = cancel_count.fetch_add(1) }
+  let shutdown_fn = fn() {
+    let _ = shutdown_count.fetch_add(1)
+    shutdown_flag.store(1)
+    let _ = gate_ch.send(1)
+  }
+  let reset_fn = fn() {
+    let _ = reset_count.fetch_add(1)
+    shutdown_flag.store(0)
+  }
+
+  let spawn_blocking = fn(_ctx : ui::WorkerCtx[Unit, PlayAuthEv], done_flag : AtomicInt) -> Result[thread::Thread, String] {
+    match thread::start(fn() {
+      let _ = active_workers.fetch_add(1)
+      while shutdown_flag.load() == 0 {
+        let _ = gate_ch.recv()
+      }
+      let _ = active_workers.fetch_add(-1)
+      done_flag.store(1)
+    }) {
+      Ok(th) => Ok(th)
+      Err(e) => Err(e.message)
+    }
+  }
+
+  // 1. Enable Sync -> spawns Play Auth thread after reset.
+  let ok1 = slot.ensure_started(reset_fn, spawn_blocking, fn(_aw) { })
+  debug_assert(ok1 && slot.started && reset_count.load() == 1, "first enable starts worker after reset")
+
+  // 2. Disable Sync -> calls cancel + shutdown, wakes worker, and reaps thread to 0 active.
+  slot.retire(cancel_fn, shutdown_fn)
+  debug_assert(!slot.started && cancel_count.load() == 1 && shutdown_count.load() == 1, "disable triggers cancel + shutdown")
+  // Wait deterministically for the retired thread to mark done and reap it.
+  while !slot.retired.is_empty() {
+    slot.reap_done()
+  }
+  debug_assert(active_workers.load() == 0 && slot.retired.is_empty(), "Play Auth thread fully exited and joined on disable")
+
+  // 3. Re-enable Sync -> resets shutdown flag and starts a fresh Play Auth thread.
+  let ok2 = slot.ensure_started(reset_fn, spawn_blocking, fn(_aw) { })
+  debug_assert(ok2 && slot.started && reset_count.load() == 2 && shutdown_flag.load() == 0, "re-enable resets shutdown flag and starts fresh thread")
+
+  // 4. Unmount -> join_all shuts down and joins cleanly with 0 lingering threads.
+  slot.join_all(cancel_fn, shutdown_fn)
+  debug_assert(!slot.started && slot.retired.is_empty() && active_workers.load() == 0, "unmount joins cleanly with 0 active threads")
+}
+
+test "play_auth_slot: immediate re-enable during delayed exit defers reset until retired thread exits, then starts once" {
+  let slot = PlayAuthWorkerSlot::new()
+  let reset_count = AtomicInt::new(0)
+  let spawn_count = AtomicInt::new(0)
+  let shutdown_flag = AtomicInt::new(0)
+  let active_workers = AtomicInt::new(0)
+  let release_old_ch = Channel::new()
+
+  let cancel_fn = fn() { }
+  let shutdown_fn = fn() { shutdown_flag.store(1) }
+  let reset_fn = fn() {
+    let _ = reset_count.fetch_add(1)
+    shutdown_flag.store(0)
+  }
+
+  let spawn_delayed = fn(_ctx : ui::WorkerCtx[Unit, PlayAuthEv], done_flag : AtomicInt) -> Result[thread::Thread, String] {
+    let id = spawn_count.fetch_add(1) + 1
+    match thread::start(fn() {
+      let _ = active_workers.fetch_add(1)
+      if id == 1 {
+        let _ = release_old_ch.recv()
+      } else {
+        while shutdown_flag.load() == 0 {
+          let _ = release_old_ch.recv()
+        }
+      }
+      let _ = active_workers.fetch_add(-1)
+      done_flag.store(1)
+    }) {
+      Ok(th) => Ok(th)
+      Err(e) => Err(e.message)
+    }
+  }
+
+  debug_assert(slot.ensure_started(reset_fn, spawn_delayed, fn(_aw) { }), "initial start succeeds")
+  debug_assert(reset_count.load() == 1 && spawn_count.load() == 1, "1 reset, 1 spawn")
+
+  // Disable while worker #1 is still blocked on release_old_ch (delayed exit).
+  slot.retire(cancel_fn, shutdown_fn)
+  debug_assert(!slot.started && slot.retired.length() == 1, "worker #1 retired pending exit")
+
+  // Immediate re-enable before worker #1 finishes: must NOT call reset or spawn yet!
+  let started_now = slot.ensure_started(reset_fn, spawn_delayed, fn(_aw) { })
+  debug_assert(!started_now && slot.want_start, "re-enable defers via want_start while retired thread is still running")
+  debug_assert(reset_count.load() == 1 && spawn_count.load() == 1, "reset and spawn must not run before old thread exits")
+
+  // Release worker #1 -> reap -> retry ensure_started -> calls reset once and spawns worker #2 once.
+  let _ = release_old_ch.send(1)
+  while !slot.retired.is_empty() {
+    slot.reap_done()
+  }
+  debug_assert(slot.want_start && reset_count.load() == 1, "retired drained, ready to restart")
+  let restarted = slot.ensure_started(reset_fn, spawn_delayed, fn(_aw) { })
+  debug_assert(restarted && slot.started && !slot.want_start, "worker #2 started cleanly")
+  debug_assert(reset_count.load() == 2 && spawn_count.load() == 2 && shutdown_flag.load() == 0, "reset and spawn each ran exactly once after reap")
+
+  // Idempotent second call does not spawn again.
+  debug_assert(slot.ensure_started(reset_fn, spawn_delayed, fn(_aw) { }) && spawn_count.load() == 2, "idempotent ensure_started")
+
+  let _ = release_old_ch.send(1)
+  slot.join_all(cancel_fn, fn() { shutdown_flag.store(1); let _ = release_old_ch.send(1) })
+  debug_assert(active_workers.load() == 0 && slot.retired.is_empty(), "all threads joined")
+}
+
+test "play_auth_slot: signals::batch On -> Off -> On re-arms want_start and restarts Play Auth after reap" {
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { 1000L })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(
+    mobile_core::MobileAuthConfig::android_play("android-client-id"),
+    "android-dev-batch-1",
+    mobile_core::Platform::Android,
+  )
+  state.attach_sync_controller(ctrl)
+
+  let slot = PlayAuthWorkerSlot::new()
+  let reset_count = AtomicInt::new(0)
+  let spawn_count = AtomicInt::new(0)
+  let shutdown_flag = AtomicInt::new(0)
+  let release_ch = Channel::new()
+
+  let cancel_fn = fn() { }
+  let shutdown_fn = fn() { shutdown_flag.store(1) }
+  let reset_fn = fn() {
+    let _ = reset_count.fetch_add(1)
+    shutdown_flag.store(0)
+  }
+  let spawn_worker = fn(_ctx : ui::WorkerCtx[Unit, PlayAuthEv], done_flag : AtomicInt) -> Result[thread::Thread, String] {
+    let id = spawn_count.fetch_add(1) + 1
+    match thread::start(fn() {
+      if id == 1 {
+        let _ = release_ch.recv()
+      } else {
+        while shutdown_flag.load() == 0 {
+          let _ = release_ch.recv()
+        }
+      }
+      done_flag.store(1)
+    }) {
+      Ok(th) => Ok(th)
+      Err(e) => Err(e.message)
+    }
+  }
+  let ensure_play_auth = fn() {
+    let _ = slot.ensure_started(reset_fn, spawn_worker, fn(_aw) { })
+  }
+
+  state.set_android_play_auth_starter(fn(_rid, _cid, _scopes) {
+    if !slot.started { return Err("android_play_auth_worker_unavailable") }
+    Ok(())
+  })
+  state.set_sync_worker_retirer(fn() {
+    slot.retire(cancel_fn, shutdown_fn)
+  })
+  state.set_sync_worker_factory(fn() {
+    ensure_play_auth()
+    None
+  })
+
+  // Start in On state -> worker #1 is live.
+  let react_fires = AtomicInt::new(0)
+  let t = ui::Tester::tree(fn(root) {
+    root.reacts(fn() { state.sync_feature_enabled() }, fn(_enabled) { let _ = react_fires.fetch_add(1) }, at_start=false)
+  }, w=393.0, h=852.0, platform=PLATFORM_ANDROID)
+  state.set_sync_feature_enabled(true)
+  t.frame()
+  debug_assert(slot.started && spawn_count.load() == 1 && react_fires.load() == 1, "initially On with Play Auth worker #1")
+
+  // Within a single signals::batch: On -> Off -> On.
+  // root.reacts does NOT fire again because the boolean signal ends unchanged as true,
+  // yet sync_worker_factory directly re-arms ensure_play_auth (want_start = true).
+  signals::batch(fn() {
+    state.set_sync_feature_enabled(false)
+    state.set_sync_feature_enabled(true)
+  })
+  t.frame()
+  debug_assert(state.sync_feature_enabled() && react_fires.load() == 1, "Sync ends enabled with 0 extra root.reacts fires")
+  debug_assert(!slot.started && slot.want_start && slot.retired.length() == 1, "Off->On leaves want_start=true pending retired worker #1")
+
+  // Release worker #1 -> reap -> schedule_reap callback checks want_start & sync_feature_enabled -> restarts worker #2.
+  let _ = release_ch.send(1)
+  while !slot.retired.is_empty() {
+    slot.reap_done()
+  }
+  if slot.retired.is_empty() && slot.want_start && state.manager.v.settings.sync_feature_enabled {
+    ensure_play_auth()
+  }
+  debug_assert(slot.started && !slot.want_start && reset_count.load() == 2 && spawn_count.load() == 2, "worker #2 restarted after reap")
+  debug_assert(state.start_sign_in().is_ok(), "subsequent Android Play sign-in succeeds instead of unavailable")
+
+  slot.join_all(cancel_fn, fn() { shutdown_flag.store(1); let _ = release_ch.send(1) })
+  t.dispose()
+  state.dispose()
+}

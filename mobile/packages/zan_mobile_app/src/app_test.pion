@@ -1364,8 +1364,8 @@ test "browse page has zero persistent sync banner normally and renders single-li
   debug_assert(count_closed_run_syncs(sctx) == 0, "no unexpected RunSync")
 }
 
-test "settings hides Sync inside About behind default-off toggle, gates runtime when off, and runs unconfigured/Android/sign-out/toggle-off lifecycle" {
-  // 1. Default OFF: top-level Settings hides Sync completely; runtime entry points are silently blocked with 0 RunSync & 0 wakes.
+test "settings exposes top-level default-off Sync entry, removes duplicate from About, gates runtime when off, and runs unconfigured/Android/sign-out/toggle-off lifecycle" {
+  // 1. Default OFF: top-level Settings shows Sync with "Off" summary; runtime entry points are silently blocked with 0 RunSync & 0 wakes.
   let now0 = signals::ref_new(1000L)
   let uncfg_state = MobileAppState::new(clock=fn() { now0.v })
   let uncfg_ctrl = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::ios("", ""), "ios-dev-empty", mobile_core::Platform::IOS)
@@ -1376,36 +1376,45 @@ test "settings hides Sync inside About behind default-off toggle, gates runtime 
   let t0 = make_tester(uncfg_state)
 
   debug_assert(!uncfg_state.sync_feature_enabled(), "sync feature defaults to OFF")
-  debug_assert(t0.rect_of("Sync") is None && t0.rect_of("Sign in with Google") is None, "top-level Settings must not expose Sync")
+  debug_assert(t0.rect_of("Sync") is Some(_) && t0.rect_of("Off") is Some(_), "top-level Settings exposes Sync row showing Off")
+  debug_assert(t0.rect_of("Sign in with Google") is None, "top-level Settings hides Sign in with Google")
   debug_assert(t0.rect_of("About Zan") is Some(_), "top-level Settings exposes About")
   debug_assert(uncfg_state.next_sync_wake_delay_ms() is None && !uncfg_state.needs_sync_ticker(), "disabled sync arms 0 timers")
   debug_assert(!uncfg_state.request_sync() && !uncfg_state.tick_sync_scheduler(), "disabled sync blocks request_sync/tick")
   debug_assert(uncfg_state.start_sign_in() is Err(_), "disabled sync blocks start_sign_in")
   mobile_audit::assert_idle_quiet(t0, label="settings-default-off-idle-quiet")
-  mobile_audit::assert_mobile_native(t0, label="settings-top-level-no-sync", android=false)
+  mobile_audit::assert_mobile_native(t0, label="settings-top-level-sync-off", android=false)
 
-  // Open About -> Sync toggle is OFF, so Sign in with Google is still hidden.
+  // About Zan no longer contains a duplicate Sync entry.
   let open_about0 = t0.drive("timeout 3000\ntap About Zan\nwait 600", max=12000)
   debug_assert(open_about0.contains("DRIVE PASS"), open_about0.join("\n"))
-  debug_assert(t0.rect_of("Sync") is Some(_), "About page exposes Sync toggle")
-  debug_assert(t0.rect_of("Sign in with Google") is None, "About page hides Sign in with Google while toggle is OFF")
-  mobile_audit::assert_mobile_native(t0, label="about-sync-off", android=false)
+  debug_assert(t0.rect_of("Zan Mobile") is Some(_) && t0.rect_of("Sync") is None && t0.all(view::Role::Switch).length() == 0, "About Zan has no duplicate Sync entry")
+  mobile_audit::assert_mobile_native(t0, label="about-no-sync", android=false)
+  let back_about0 = t0.drive("timeout 3000\ntap Back\nwait 600", max=12000)
+  debug_assert(back_about0.contains("DRIVE PASS"), back_about0.join("\n"))
+
+  // Open Sync subpage -> Sync toggle is OFF, so Sign in with Google is still hidden.
+  let open_sync0 = t0.drive("timeout 3000\ntap Sync\nwait 600", max=12000)
+  debug_assert(open_sync0.contains("DRIVE PASS"), open_sync0.join("\n"))
+  debug_assert(t0.all(view::Role::Switch).length() == 1, "Sync subpage exposes Sync toggle")
+  debug_assert(t0.rect_of("Sign in with Google") is None, "Sync subpage hides Sign in with Google while toggle is OFF")
+  mobile_audit::assert_mobile_native(t0, label="sync-subpage-off", android=false)
 
   // Turn Sync toggle ON -> unconfigured OAuth Client ID shows clear hint and sends 0 network/auth requests.
   t0.click(view::Role::Switch)
   t0.frame()
-  debug_assert(uncfg_state.sync_feature_enabled(), "tapping Sync toggle in About enables sync feature")
+  debug_assert(uncfg_state.sync_feature_enabled(), "tapping Sync toggle enables sync feature")
   debug_assert(t0.rect_of("Sign in with Google") is Some(_), "enabling Sync reveals Sign in with Google")
   let tap_uncfg = t0.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
   debug_assert(tap_uncfg.contains("DRIVE PASS"), tap_uncfg.join("\n"))
   debug_assert(uncfg_state.sync_auth_notice().contains("not configured"), "clear unconfigured hint shown")
-  debug_assert(t0.rect_of("Google Sign-In is not configured for this build.") is Some(_), "hint rendered in About")
+  debug_assert(t0.rect_of("Google Sign-In is not configured for this build.") is Some(_), "hint rendered in Sync subpage")
   debug_assert(uncfg_ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "unconfigured never leaves Idle")
-  mobile_audit::assert_mobile_native(t0, label="about-sync-unconfigured", android=false)
+  mobile_audit::assert_mobile_native(t0, label="sync-subpage-unconfigured", android=false)
   t0.dispose()
   debug_assert(count_closed_run_syncs(sctx0) == 0, "0 sync cmds when unconfigured")
 
-  // 2. Configured Android Play Auth inside About:
+  // 2. Configured Android Play Auth inside Sync subpage:
   //    (a) Without host bridge wired: fail-closed -> stays Idle, clear notice, 0 RunSync.
   let now = signals::ref_new(1000L)
   let state = MobileAppState::new(clock=fn() { now.v })
@@ -1416,12 +1425,12 @@ test "settings hides Sync inside About behind default-off toggle, gates runtime 
   state.shell_tab.set(2)
   let t = make_tester(state, android=true)
 
-  debug_assert(t.rect_of("Sync") is None && t.rect_of("Sign in with Google") is None, "Android top-level Settings hides Sync")
-  let open_about = t.drive("timeout 3000\ntap About Zan\nwait 600", max=12000)
-  debug_assert(open_about.contains("DRIVE PASS"), open_about.join("\n"))
+  debug_assert(t.rect_of("Sync") is Some(_) && t.rect_of("Off") is Some(_) && t.rect_of("Sign in with Google") is None, "Android top-level Settings shows Sync Off")
+  let open_sync = t.drive("timeout 3000\ntap Sync\nwait 600", max=12000)
+  debug_assert(open_sync.contains("DRIVE PASS"), open_sync.join("\n"))
   t.click(view::Role::Switch)
   t.frame()
-  debug_assert(state.sync_feature_enabled(), "Android About Sync toggle enabled")
+  debug_assert(state.sync_feature_enabled(), "Android Sync toggle enabled")
 
   let unwired_tap = t.drive("timeout 3000\ntap Sign in with Google\nwait 100", max=12000)
   debug_assert(unwired_tap.contains("DRIVE PASS"), unwired_tap.join("\n"))

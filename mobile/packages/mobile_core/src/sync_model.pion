@@ -110,6 +110,7 @@ pub enum SyncFailureKind {
 #derive(Eq)
 pub enum SyncUiState {
   SignedOut
+  Ready
   Syncing
   Synced(Int64)
   PausedReauth
@@ -121,6 +122,7 @@ pub enum SyncUiState {
 pub fn SyncUiState::message(self : SyncUiState) -> String {
   match self {
     SignedOut => "Sign in to keep your Spaces and tabs in sync."
+    Ready => "Sync is on. Tap Sync now to sync your Spaces and tabs."
     Syncing => "Updating your Spaces and tabs..."
     Synced(_) => "Up to date"
     PausedReauth => "Sign in again to resume syncing."
@@ -859,6 +861,7 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
 
 ///| Last applied `sync_seq` watermark for out-of-order rejection.
 pub fn MobileSyncStore::last_sync_seq(self : MobileSyncStore) -> Int { self.last_sync_seq }
+pub fn MobileSyncStore::last_synced_ms(self : MobileSyncStore) -> Int64 { self.last_synced_ms }
 
 ///| Resets remote projections & sync watermark for same-account reauth while preserving `local_pending_pins`.
 pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {

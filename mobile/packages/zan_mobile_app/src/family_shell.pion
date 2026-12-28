@@ -12,7 +12,7 @@ import "ui"
 import "view"
 
 #derive(Eq)
-enum FamilyRoute { Browse; Settings; SearchEngines; OpenTo; Archive; About }
+enum FamilyRoute { Browse; Settings; SearchEngines; OpenTo; Archive; Sync; About }
 
 struct FamilyState {
   app : MobileAppState
@@ -327,6 +327,7 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
           SearchEngines => family_engines(v, s)
           OpenTo => family_open_to(v, s)
           Archive => family_archive(v, s)
+          Sync => family_sync(v, s)
           About => family_about(v, s)
         }
       },

@@ -913,6 +913,7 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
         self.pins_load_phase.v = PinsLoadPhase::Idle
       }
       if self.sync_worker_retirer.v is Some(retire) { retire() }
+      self.bump_sync()
     }
     return
   }
