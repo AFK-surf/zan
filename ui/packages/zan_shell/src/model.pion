@@ -2031,6 +2031,16 @@ pub fn json_obj_str2(k1 : String, v1 : String, k2 : String, v2 : String) -> Stri
   jw_end(sb)
 }
 
+/// Encodes `{"text": "<text>", "toast": "<toast>", "cleanUrl": true}` (or `"cleanUrlLines": true` when `lines=true`)
+/// for URL-copy `copyText` RPCs. Older hosts ignore the extra boolean key and fail-open by copying `text` verbatim.
+pub fn json_obj_copy_url(text : String, toast : String, lines~ : Bool = false) -> String {
+  let sb = StringBuilder()
+  jw_field(sb, "text", text)
+  jw_field(sb, "toast", toast)
+  jw_field(sb, if lines { "cleanUrlLines" } else { "cleanUrl" }, true)
+  jw_end(sb)
+}
+
 /// Encodes `{"url", "title", "tabId", "beforeFavoriteId"}` for `addFavorite` (`tabId` left out when <= 0,
 /// `beforeFavoriteId` when "": the end).
 pub fn json_obj_add_favorite(url : String, title : String, tab_id : Int, before~ : String = "") -> String {

@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_copy_url_policy.h"
 #include "chrome/browser/ui/zan/zan_drm_tab_helper.h"
 #include "chrome/browser/ui/zan/zan_drm_w2_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
@@ -700,7 +701,8 @@ class ZanInvarSplitHeader final
             drm_url ? std::optional<std::string_view>(*drm_url) : std::nullopt,
             visible_spec, committed_spec));
         if (!url.is_valid() || url.is_empty()) return false;
-        ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste).WriteText(base::UTF8ToUTF16(url.spec()));
+        ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
+            .WriteText(base::UTF8ToUTF16(StripTrackingParams(url.spec())));
         restore_active_focus();
         return true;
       }

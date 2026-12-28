@@ -186,8 +186,8 @@ test "multi-select menu: inside the selection it acts on all of it, outside on t
     t.click(view::Role::Button, label="Copy Links")
     t.run_for(120.0)
     let copied = msel_methods(calls, "copyText")
-    debug_assert(copied.contains("https://alpha.example/\\nhttps://beta.example/\\nhttps://gamma.example/\"") && copied.contains("Copied 3 links!"),
-      "copies the addresses in order, one a line, skipping about:blank: " + copied)
+    debug_assert(copied.contains("https://alpha.example/\\nhttps://beta.example/\\nhttps://gamma.example/\"") && copied.contains("Copied 3 links!") && copied.contains("\"cleanUrlLines\":true"),
+      "copies the addresses in order, one a line with cleanUrlLines, skipping about:blank: " + copied)
     open_on("Beta")
     t.click(view::Role::Button, label="Move to Folder")
     t.run_for(100.0)

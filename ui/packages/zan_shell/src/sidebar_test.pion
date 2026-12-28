@@ -4344,7 +4344,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     }
     open_tab2_menu()
     t.act(view::Role::Button, view::Action::Activate, label="Copy URL")
-    debug_assert(calls.contains("copyText:{\"text\":\"https://orphan.example.com\",\"toast\":\"Copied current URL!\"}"), "Copy URL dispatches copyText with toast: " + calls.join(","))
+    debug_assert(calls.contains("copyText:{\"text\":\"https://orphan.example.com\",\"toast\":\"Copied current URL!\",\"cleanUrl\":true}"), "Copy URL dispatches copyText with toast and cleanUrl: " + calls.join(","))
 
     open_tab2_menu()
     t.act(view::Role::Button, view::Action::Activate, label="Reload Tab")
@@ -4403,7 +4403,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "favorite" && store.context_menu_target_id.get() == "99", "numeric favorite ID opens favorite context menu")
     t.act(view::Role::Button, view::Action::Activate, label="Copy URL")
-    debug_assert(calls.contains("copyText:{\"text\":\"https://fav.example.com\",\"toast\":\"Copied current URL!\"}"), "Favorite Copy URL dispatches copyText with toast: " + calls.join(","))
+    debug_assert(calls.contains("copyText:{\"text\":\"https://fav.example.com\",\"toast\":\"Copied current URL!\",\"cleanUrl\":true}"), "Favorite Copy URL dispatches copyText with toast and cleanUrl: " + calls.join(","))
 
     t.right_click(rf.0 + rf.2 * 0.5, rf.1 + rf.3 * 0.5)
     t.draw()
@@ -4419,6 +4419,12 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     t.draw()
     t.run_for(500.0)
     debug_assert(store.context_menu_kind.get() == "fitem", "saved folder bookmark opens fitem context menu")
+    t.act(view::Role::Button, view::Action::Activate, label="Copy URL")
+    debug_assert(calls.contains("copyText:{\"text\":\"https://docs.example.com/guide\",\"toast\":\"Copied current URL!\",\"cleanUrl\":true}"), "Folder item Copy URL dispatches copyText with toast and cleanUrl: " + calls.join(","))
+    calls.clear()
+    t.right_click(rfi.0 + rfi.2 * 0.4, rfi.1 + rfi.3 * 0.5)
+    t.draw()
+    t.run_for(500.0)
     t.act(view::Role::Button, view::Action::Activate, label="Open Tab")
     debug_assert(calls.contains("createTab:{\"url\":\"https://docs.example.com/guide\",\"pinned\":true,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"), "fitem Open Tab dispatches in-place pinned createTab: " + calls.join(","))
 

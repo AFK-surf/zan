@@ -32,6 +32,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_content_window_drag.h"
+#include "chrome/browser/ui/zan/zan_copy_url_policy.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_heartbeat.h"
@@ -336,7 +337,8 @@ void ZanShellView::CopyCurrentUrl(base::OnceCallback<void(bool)> done) {
           finish(false);
           return;
         }
-        const std::u16string expected = base::UTF8ToUTF16(url.spec());
+        const std::u16string expected =
+            base::UTF8ToUTF16(StripTrackingParams(url.spec()));
         const ui::ClipboardSequenceNumberToken before =
             clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste);
         {
