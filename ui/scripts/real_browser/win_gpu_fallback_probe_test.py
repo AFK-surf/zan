@@ -134,6 +134,89 @@ class WinGpuFallbackProbeTest(unittest.TestCase):
         self.assertIn("missing_address_bar", failures)
         self.assertIn("missing_native_tab_item", failures)
 
+    def test_missing_address_bar_still_checks_dead_sidebar_gaps(self):
+        win = {"left": 100, "top": 50, "right": 1300, "bottom": 850}
+        content = {"left": 580, "top": 98, "right": 1300, "bottom": 850}
+        uia = {
+            "address_bars": [],
+            "tab_items": [_rect(108, 100, 340, 136, "about:blank")],
+            "new_tab_buttons": [],
+        }
+        ok, failures, metrics = probe.evaluate_fallback_geometry(win, content, uia, dpi_scale=1.0)
+        self.assertFalse(ok)
+        self.assertIn("missing_address_bar", failures)
+        self.assertTrue(
+            any(f.startswith("dead_sidebar_gap_between_tabs_and_content:") for f in failures),
+            failures,
+        )
+        self.assertEqual(metrics["tabs_to_content_gap_px"], 240)
+
+    def test_collect_uia_elements_uses_element_info_name_for_edit(self):
+        class _FakeRect:
+            def __init__(self, left: int, top: int, right: int, bottom: int):
+                self.left = left
+                self.top = top
+                self.right = right
+                self.bottom = bottom
+
+        class _FakeInfo:
+            def __init__(self, control_type: str, name: str | None):
+                self.control_type = control_type
+                self.name = name
+
+        class _FakeElement:
+            def __init__(
+                self,
+                control_type: str,
+                info_name: str | None,
+                text: str,
+                rect: tuple[int, int, int, int],
+                visible: bool = True,
+            ):
+                self.element_info = _FakeInfo(control_type, info_name)
+                self._text = text
+                self._rect = _FakeRect(*rect)
+                self._visible = visible
+
+            def is_visible(self) -> bool:
+                return self._visible
+
+            def window_text(self) -> str:
+                return self._text
+
+            def rectangle(self) -> _FakeRect:
+                return self._rect
+
+        descendants = [
+            _FakeElement("Edit", "Address and search bar", "about:blank", (416, 22, 706, 46)),
+            _FakeElement("Edit", "Find", "https://search.example", (500, 100, 680, 124)),
+            _FakeElement("Edit", "", "https://search.example", (500, 130, 680, 154)),
+            _FakeElement("TabItem", "about:blank", "about:blank", (30, 68, 246, 98)),
+            _FakeElement("Button", None, "New tab", (30, 106, 246, 138)),
+        ]
+        uia, _, topbar = probe._collect_uia_elements(descendants, content_top=60)
+        self.assertEqual(len(uia["address_bars"]), 1)
+        self.assertEqual(uia["address_bars"][0]["name"], "Address and search bar")
+        self.assertEqual(len(uia["tab_items"]), 1)
+        self.assertEqual(len(uia["new_tab_buttons"]), 1)
+        self.assertTrue(
+            any(c["ctrl_type"] == "Edit" and c["name"] == "Address and search bar" for c in topbar),
+            topbar,
+        )
+
+    def test_check_no_crash_dumps_flags_nested_dmp(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe._check_no_crash_dumps(root)
+            dmp = root / "Crashpad" / "reports" / "fake-crash.dmp"
+            dmp.parent.mkdir(parents=True, exist_ok=True)
+            dmp.write_bytes(b"MDMP")
+            with self.assertRaises(AssertionError) as ctx:
+                probe._check_no_crash_dumps(root)
+            self.assertIn("fake-crash.dmp", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
