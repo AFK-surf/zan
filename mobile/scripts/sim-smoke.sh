@@ -2005,16 +2005,21 @@ run_android_smoke() {
   screen_h="$(printf '%s\n' "$wm_out" | awk -F'[ x]+' '/Physical size|Override size/{h=$NF} END{print h}')"
   echo "[android] display size: ${screen_w}x${screen_h}"
 
-  local search_x search_y tab_search_x tab_tabs_x tab_bar_y new_tab_x new_tab_y priv_toggle_x priv_toggle_y
-  search_x=$(( screen_w * 50 / 100 ))
-  search_y=$(( screen_h * 165 / 1000 ))
-  tab_search_x=$(( screen_w * 22 / 100 ))
-  tab_tabs_x=$(( screen_w * 50 / 100 ))
-  tab_bar_y=$(( screen_h * 950 / 1000 ))
-  priv_toggle_x=$(( screen_w * 88 / 100 ))
-  priv_toggle_y=$(( screen_h * 158 / 1000 ))
-  new_tab_x=$(( screen_w * 17 / 100 ))
-  new_tab_y=$(( screen_h * 215 / 1000 ))
+  # Family shell layout-derived coordinates (family_search / family_tray / family_spaces).
+  # Invar renders on a single SurfaceView without virtual a11y nodes, so targets are
+  # derived from the Family shell proportions relative to display size.
+  local search_x search_y reading_bar_y tabs_btn_x fab_x fab_y
+  local spaces_row_y spaces_swipe_start_x spaces_swipe_end_x incog_card_x
+  search_x=$(( screen_w * 40 / 100 ))
+  search_y=$(( screen_h * 945 / 1000 ))
+  reading_bar_y=$(( screen_h * 943 / 1000 ))
+  tabs_btn_x=$(( screen_w * 89 / 100 ))
+  fab_x=$(( screen_w * 89 / 100 ))
+  fab_y=$(( screen_h * 926 / 1000 ))
+  spaces_row_y=$(( screen_h * 170 / 1000 ))
+  spaces_swipe_start_x=$(( screen_w * 85 / 100 ))
+  spaces_swipe_end_x=$(( screen_w * 15 / 100 ))
+  incog_card_x=$(( screen_w * 82 / 100 ))
 
   # 5. Clean install, clear app data & logcat, launch MainActivity
   assert_owned_emu_alive
@@ -2039,13 +2044,13 @@ run_android_smoke() {
   sleep 1
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02-page-a.png"
 
-  # 7. Switch to Tabs -> tap New Tab -> open Page B in normal tab 2
+  # 7. Reading bar tab-count -> Spaces -> New Tab FAB -> open Page B in normal tab 2
   echo "[android] opening new normal tab for Page B: $url_b"
-  run_with_timeout 15 adb -s "$serial" shell input tap "$tab_tabs_x" "$tab_bar_y"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$tabs_btn_x" "$reading_bar_y"
   sleep 1.2
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-03-tabs.png"
-  run_with_timeout 15 adb -s "$serial" shell input tap "$new_tab_x" "$new_tab_y"
-  sleep 2
+  run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
+  sleep 1.5
   local pre_page_b_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
@@ -2057,18 +2062,20 @@ run_android_smoke() {
   sleep 1
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-04-page-b.png"
 
-  # 8. Switch to Tabs -> enable Private Mode -> switch to Search -> open Incognito page
+  # 8. Reading bar tab-count -> Spaces -> swipe to Incognito Space -> New Tab FAB -> open Incognito page
   local pre_incog_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_incog_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
   echo "[android] opening Private tab: $url_incog"
-  run_with_timeout 15 adb -s "$serial" shell input tap "$tab_tabs_x" "$tab_bar_y"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$tabs_btn_x" "$reading_bar_y"
   sleep 1.2
-  run_with_timeout 15 adb -s "$serial" shell input tap "$priv_toggle_x" "$priv_toggle_y"
+  run_with_timeout 15 adb -s "$serial" shell input swipe "$spaces_swipe_start_x" "$spaces_row_y" "$spaces_swipe_end_x" "$spaces_row_y" 300
+  sleep 0.8
+  run_with_timeout 15 adb -s "$serial" shell input tap "$incog_card_x" "$spaces_row_y"
   sleep 1.0
-  run_with_timeout 15 adb -s "$serial" shell input tap "$tab_search_x" "$tab_bar_y"
-  sleep 1.2
+  run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
+  sleep 1.5
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_incog"
   # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
@@ -2196,6 +2203,87 @@ PY
     exit 1
   fi
   CREATED_IOS_UDID="$udid"
+  # Disable iOS software keyboard autocorrection/predictions before boot so axe
+  # never has "http://" rewritten to "get://" or "hot://" on ephemeral devices.
+  disable_ios_sim_keyboard_autocorrect "$HOME/Library/Developer/CoreSimulator/Devices/$udid/data/Library/Preferences/com.apple.Preferences.plist"
+}
+
+disable_ios_sim_keyboard_autocorrect() {
+  local plist_path="$1"
+  python3 - "$plist_path" <<'PYPREF'
+import os, plistlib, sys
+path = sys.argv[1]
+parent = os.path.dirname(path)
+if parent:
+    os.makedirs(parent, exist_ok=True)
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, "rb") as f:
+            loaded = plistlib.load(f)
+    except Exception as exc:
+        sys.stderr.write(f"ERROR: failed to parse existing iOS simulator preferences plist {path}: {exc}\n")
+        sys.exit(1)
+    if not isinstance(loaded, dict):
+        sys.stderr.write(f"ERROR: existing iOS simulator preferences plist {path} root must be a dict\n")
+        sys.exit(1)
+    data = loaded
+for k in (
+    "KeyboardAutocorrection",
+    "KeyboardPrediction",
+    "KeyboardCheckSpelling",
+    "KeyboardAutoCapitalization",
+    "KeyboardSmartQuotes",
+    "KeyboardSmartDashes",
+    "KeyboardPeriodShortcut",
+):
+    data[k] = False
+with open(path, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+PYPREF
+}
+
+ios_search_field_y() {
+  local axe_bin="$1"
+  local udid="$2"
+  local ios_h="$3"
+  local default_y=$(( ios_h * 929 / 1000 ))
+  local kb_y
+  kb_y="$(run_with_timeout 10 "$axe_bin" describe-ui --udid "$udid" 2>/dev/null | python3 -c '
+import json, sys
+ios_h = float(sys.argv[1])
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+min_y = None
+def walk(node):
+    global min_y
+    if isinstance(node, list):
+        for x in node:
+            walk(x)
+        return
+    if not isinstance(node, dict):
+        return
+    lbl = node.get("AXLabel") or node.get("label") or ""
+    frame = node.get("frame") or {}
+    y = frame.get("y")
+    h = frame.get("height")
+    if (lbl in ("Typing Predictions", "q", "space", "search") and isinstance(y, (int, float))
+            and isinstance(h, (int, float)) and h > 0 and y >= ios_h * 0.45):
+        if min_y is None or y < min_y:
+            min_y = y
+    for c in node.get("children") or []:
+        walk(c)
+walk(data)
+if min_y is not None:
+    print(int(round(min_y - 38.0)))
+' "$ios_h" || true)"
+  if [[ "$kb_y" =~ ^[0-9]+$ ]] && [ "$kb_y" -gt 100 ] && [ "$kb_y" -lt "$ios_h" ]; then
+    echo "$kb_y"
+  else
+    echo "$default_y"
+  fi
 }
 
 ios_type_url_with_axe() {
@@ -2204,17 +2292,10 @@ ios_type_url_with_axe() {
   local x="$3"
   local y="$4"
   local url="$5"
-  local clear_x="${6:-0}"
 
   run_py_engine check-ascii-url "$url"
   run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$x" -y "$y" >/dev/null
   sleep 0.5
-  if [ "$clear_x" -gt 0 ]; then
-    run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$clear_x" -y "$y" >/dev/null
-    sleep 0.4
-    run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$(( x * 80 / 100 ))" -y "$y" >/dev/null
-    sleep 0.4
-  fi
   run_with_timeout 15 "$axe_bin" type --udid "$udid" "$url" >/dev/null
   sleep 0.4
   # HID keycode 40 = Return/Enter
@@ -2298,11 +2379,14 @@ if m:
     ios_h="$(printf '%s\n' "$ios_dims" | awk '{print $2}')"
   fi
   echo "[ios] logical display size: ${ios_w}x${ios_h} pt"
-  local search_x=$(( ios_w * 50 / 100 )) search_y=$(( ios_h * 182 / 1000 ))
-  local clear_x=$(( ios_w * 732 / 1000 ))
-  local tab_search_x=$(( ios_w * 24 / 100 )) tab_tabs_x=$(( ios_w * 50 / 100 )) tab_bar_y=$(( ios_h * 934 / 1000 ))
-  local priv_toggle_x=$(( ios_w * 88 / 100 )) priv_toggle_y=$(( ios_h * 177 / 1000 ))
-  local new_tab_x=$(( ios_w * 18 / 100 )) new_tab_y=$(( ios_h * 238 / 1000 ))
+  # Family shell layout-derived logical point coordinates (family_search / family_tray / family_spaces).
+  # Invar renders on Metal without per-control AX elements; search_y adapts dynamically to iOS keyboard top.
+  local search_x=$(( ios_w * 40 / 100 ))
+  local reading_bar_y=$(( ios_h * 929 / 1000 )) tabs_btn_x=$(( ios_w * 89 / 100 ))
+  local fab_x=$(( ios_w * 89 / 100 )) fab_y=$(( ios_h * 911 / 1000 ))
+  local spaces_row_y=$(( ios_h * 196 / 1000 ))
+  local spaces_swipe_start_x=$(( ios_w * 85 / 100 )) spaces_swipe_end_x=$(( ios_w * 15 / 100 ))
+  local incog_card_x=$(( ios_w * 82 / 100 ))
 
   # Open Page A
   local pre_page_a_lines=0
@@ -2310,44 +2394,46 @@ if m:
     pre_page_a_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
   echo "[ios] opening Page A: $url_a"
-  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$search_y" "$url_a" 0
+  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$(ios_search_field_y "$axe_bin" "$udid" "$ios_h")" "$url_a"
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_a_lines" "/page-a" \
     --timeout 15 --poll-ms 250 \
     --pid-check ps -p "$launch_pid"
   sleep 1
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02-page-a.png" >/dev/null
 
-  # Switch to Tabs -> New Tab -> Page B
+  # Reading bar tab-count -> Spaces -> New Tab FAB -> Page B
   echo "[ios] opening new normal tab for Page B: $url_b"
-  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tab_tabs_x" -y "$tab_bar_y" >/dev/null
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tabs_btn_x" -y "$reading_bar_y" >/dev/null
   sleep 1.2
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-03-tabs.png" >/dev/null
-  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$new_tab_x" -y "$new_tab_y" >/dev/null
-  sleep 2
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$fab_x" -y "$fab_y" >/dev/null
+  sleep 1.5
   local pre_page_b_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
-  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$search_y" "$url_b" "$clear_x"
+  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$(ios_search_field_y "$axe_bin" "$udid" "$ios_h")" "$url_b"
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_b_lines" "/page-b" \
     --timeout 15 --poll-ms 250 \
     --pid-check ps -p "$launch_pid"
   sleep 1
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-04-page-b.png" >/dev/null
 
-  # Switch to Tabs -> Private Mode -> Search -> Incognito page
+  # Reading bar tab-count -> Spaces -> swipe to Incognito Space -> New Tab FAB -> Incognito page
   local pre_incog_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_incog_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
   echo "[ios] opening Private tab: $url_incog"
-  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tab_tabs_x" -y "$tab_bar_y" >/dev/null
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tabs_btn_x" -y "$reading_bar_y" >/dev/null
   sleep 1.2
-  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$priv_toggle_x" -y "$priv_toggle_y" >/dev/null
+  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$spaces_swipe_start_x" --start-y "$spaces_row_y" --end-x "$spaces_swipe_end_x" --end-y "$spaces_row_y" --duration 0.3 >/dev/null
+  sleep 0.8
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$incog_card_x" -y "$spaces_row_y" >/dev/null
   sleep 1.0
-  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tab_search_x" -y "$tab_bar_y" >/dev/null
-  sleep 1.2
-  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$search_y" "$url_incog" 0
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$fab_x" -y "$fab_y" >/dev/null
+  sleep 1.5
+  ios_type_url_with_axe "$axe_bin" "$udid" "$search_x" "$(ios_search_field_y "$axe_bin" "$udid" "$ios_h")" "$url_incog"
   # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
     --timeout 15 --poll-ms 250 \
@@ -2424,7 +2510,7 @@ if m:
     exit 1
   fi
   # Brief settle after HTTP 200 so WKWebView paints the first frame before capture.
-  sleep 1
+  sleep 2
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null
   if ! ps -p "$relaunch_pid" >/dev/null 2>&1; then
     echo "FAIL: iOS app process $relaunch_pid exited after cold relaunch" >&2
@@ -2650,6 +2736,77 @@ MOCKADB_DIAG
   fi
   rm -rf "$diag_td"
   echo "[self-test] PASS shell (failure-diagnostics-preserve-outdir): cleanup captured logcat/screen/state without clobbering existing screenshots"
+
+  # 4. Verify ios_search_field_y parses piped axe describe-ui JSON for open keyboard and falls back when closed
+  local ios_y_td
+  ios_y_td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-ios-y-test.XXXXXX")"
+  local mock_axe="$ios_y_td/mock-axe"
+  cat > "$mock_axe" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${MOCK_AXE_JSON:-}"
+EOF
+  chmod +x "$mock_axe"
+  local y_510 y_600 y_closed
+  y_510="$(MOCK_AXE_JSON='{"AXLabel":"root","children":[{"AXLabel":"q","frame":{"x":0,"y":510,"width":40,"height":42},"children":[]}]}' ios_search_field_y "$mock_axe" "TEST-UDID" 874)"
+  y_600="$(MOCK_AXE_JSON='{"AXLabel":"root","children":[{"AXLabel":"q","frame":{"x":0,"y":600,"width":40,"height":42},"children":[]}]}' ios_search_field_y "$mock_axe" "TEST-UDID" 874)"
+  y_closed="$(MOCK_AXE_JSON='{"AXLabel":"root","children":[{"AXLabel":"Work","frame":{"x":0,"y":120,"width":200,"height":40},"children":[]}]}' ios_search_field_y "$mock_axe" "TEST-UDID" 874)"
+  rm -rf "$ios_y_td"
+  if [ "$y_510" != "472" ] || [ "$y_600" != "562" ] || [ "$y_closed" != "811" ]; then
+    echo "ERROR: ios_search_field_y mismatch: y_510=$y_510 (want 472), y_600=$y_600 (want 562), y_closed=$y_closed (want 811)" >&2
+    exit 1
+  fi
+  echo "[self-test] PASS shell (ios-search-field-y-keyboard-coords): dynamic keyboard y (510->472, 600->562) and closed fallback (811) verified"
+
+  # 5. Verify disable_ios_sim_keyboard_autocorrect writes/updates valid plists and refuses to overwrite corrupt plists
+  local plist_td
+  plist_td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-plist-test.XXXXXX")"
+  local new_plist="$plist_td/sub/com.apple.Preferences.plist"
+  disable_ios_sim_keyboard_autocorrect "$new_plist"
+  local existing_plist="$plist_td/existing.plist"
+  python3 - "$existing_plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump({"ExistingKey": "keep-me", "KeyboardAutocorrection": True}, f, fmt=plistlib.FMT_BINARY)
+PY
+  disable_ios_sim_keyboard_autocorrect "$existing_plist"
+  python3 - "$new_plist" "$existing_plist" <<'PY'
+import plistlib, sys
+keys = (
+    "KeyboardAutocorrection",
+    "KeyboardPrediction",
+    "KeyboardCheckSpelling",
+    "KeyboardAutoCapitalization",
+    "KeyboardSmartQuotes",
+    "KeyboardSmartDashes",
+    "KeyboardPeriodShortcut",
+)
+for p in sys.argv[1:]:
+    with open(p, "rb") as f:
+        d = plistlib.load(f)
+    for k in keys:
+        assert d.get(k) is False, f"{p}: expected {k}=False, got {d.get(k)!r}"
+with open(sys.argv[2], "rb") as f:
+    d2 = plistlib.load(f)
+assert d2.get("ExistingKey") == "keep-me", f"lost ExistingKey: {d2!r}"
+PY
+  local corrupt_plist="$plist_td/corrupt.plist"
+  local corrupt_orig="$plist_td/corrupt.orig"
+  printf 'NOT_A_VALID_PLIST_CONTENT' > "$corrupt_plist"
+  cp "$corrupt_plist" "$corrupt_orig"
+  local corrupt_rc=0
+  disable_ios_sim_keyboard_autocorrect "$corrupt_plist" 2>/dev/null || corrupt_rc=$?
+  if [ "$corrupt_rc" -eq 0 ]; then
+    rm -rf "$plist_td"
+    echo "ERROR: disable_ios_sim_keyboard_autocorrect accepted corrupt plist" >&2
+    exit 1
+  fi
+  if ! cmp -s "$corrupt_orig" "$corrupt_plist"; then
+    rm -rf "$plist_td"
+    echo "ERROR: disable_ios_sim_keyboard_autocorrect overwrote corrupt plist" >&2
+    exit 1
+  fi
+  rm -rf "$plist_td"
+  echo "[self-test] PASS shell (ios-sim-keyboard-plist-fail-closed): valid create/update preserved keys and corrupt plist rejected without overwrite"
 }
 
 run_rounds() {
