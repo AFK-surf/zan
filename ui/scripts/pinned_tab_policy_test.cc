@@ -1080,6 +1080,77 @@ int main() {
     deny([](auto& in) { in.retired = true; });
   }
 
+  // 15. Per-sidebar coalesced profile read & unbound-create readback barrier:
+  //     follows the real transition sequence: single fail_epoch advance across
+  //     two loaded windows -> both windows settle pins_pending_verify_ ->
+  //     in-flight read colliding with barrier advance triggers 1 follow-up read
+  //     and converges -> failed read with queued==0 never spins.
+  {
+    assert(!ShouldBlockUnboundCreate(/*cached_read_epoch=*/0,
+                                     /*barrier_epoch=*/0));
+
+    // Two windows A and B both loaded at epoch 400 (no in-flight read).
+    // A single remove failure advances the shared barrier ONCE to 500 before
+    // dispatching to both windows.
+    uint64_t win_a_cached = 400;
+    uint64_t win_b_cached = 400;
+    const uint64_t fail_barrier = 500;
+    assert(ShouldBlockUnboundCreate(win_a_cached, fail_barrier));
+    assert(ShouldBlockUnboundCreate(win_b_cached, fail_barrier));
+
+    // Window A starts read at 501, Window B starts read at 502; both >= 500,
+    // so both settle pins_pending_verify_ and need no extra reread.
+    win_a_cached = 501;
+    win_b_cached = 502;
+    assert(!ShouldBlockUnboundCreate(win_a_cached, fail_barrier));
+    assert(!ShouldBlockUnboundCreate(win_b_cached, fail_barrier));
+    assert(!DecideProfileReadFollowup(/*folders_loaded=*/true,
+                                      /*queued_reread_epoch=*/0, win_a_cached,
+                                      fail_barrier)
+                .trigger_followup_read);
+    assert(!DecideProfileReadFollowup(/*folders_loaded=*/true,
+                                      /*queued_reread_epoch=*/0, win_b_cached,
+                                      fail_barrier)
+                .trigger_followup_read);
+
+    // In-flight read started at 450 lands after shared barrier advanced to 600
+    // even when queued_reread_epoch == 0 -> barrier stays active and triggers
+    // 1 follow-up read; follow-up read at 601 lifts barrier and converges.
+    uint64_t cached_epoch = 450;
+    const uint64_t later_barrier = 600;
+    assert(ShouldBlockUnboundCreate(cached_epoch, later_barrier));
+    assert(DecideProfileReadFollowup(/*folders_loaded=*/true,
+                                     /*queued_reread_epoch=*/0, cached_epoch,
+                                     later_barrier)
+               .trigger_followup_read);
+    cached_epoch = 601;
+    assert(!ShouldBlockUnboundCreate(cached_epoch, later_barrier));
+    assert(!DecideProfileReadFollowup(/*folders_loaded=*/true,
+                                      /*queued_reread_epoch=*/0, cached_epoch,
+                                      later_barrier)
+                .trigger_followup_read);
+
+    // Failed read with queued invalidation triggers exactly one tail follow-up;
+    // failed read with no queued invalidation (0) never spins even if behind
+    // barrier.
+    assert(DecideProfileReadFollowup(/*folders_loaded=*/false,
+                                     /*queued_reread_epoch=*/610, 450,
+                                     later_barrier)
+               .trigger_followup_read);
+    assert(!DecideProfileReadFollowup(/*folders_loaded=*/false,
+                                      /*queued_reread_epoch=*/0, 450,
+                                      later_barrier)
+                .trigger_followup_read);
+
+    // Initial same-profile read (cached_epoch=400 < queued 450) preserves
+    // queued reread and schedules one tail follow-up.
+    assert(DecideProfileReadFollowup(/*folders_loaded=*/true,
+                                     /*queued_reread_epoch=*/450,
+                                     /*cached_read_epoch=*/400,
+                                     /*barrier_epoch=*/0)
+               .trigger_followup_read);
+  }
+
   std::printf("PINNED_TAB_POLICY_TEST_OK\n");
   return 0;
 }

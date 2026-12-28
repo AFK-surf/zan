@@ -473,6 +473,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const std::vector<zan::arc::OpenTab>& tabs);
   void RefreshSharedStoreState();
   void OnSharedStoreRead(uint64_t seq,
+                         uint64_t read_started_epoch,
                          uint64_t atc_epoch,
                          std::string profile_id,
                          base::DictValue state);
@@ -832,7 +833,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
                           bool schedule_resync,
                           uint64_t remove_gen = 0);
   void OnGlobalPinRemoveFailed(const std::string& profile_id,
-                               const std::string& pin_id);
+                               const std::string& pin_id,
+                               uint64_t fail_epoch);
   void OnProfileDeletedPinCleanup(const std::string& profile_id,
                                   bool clear_global);
   void RevivePin(const std::string& profile_id, const std::string& pin_id);
@@ -1035,6 +1037,17 @@ class ZanInvarSidebar : public TabStripModelObserver,
   DetachExplicitWaitersBeforeRemove(const std::string& pid,
                                     const std::string& id,
                                     std::vector<PinWaiterRef>* waiters);
+  static uint64_t GetUnboundCreateBarrierEpoch(const std::string& pid);
+  static uint64_t AdvanceUnboundCreateBarrierEpoch(const std::string& pid);
+  static void ClearGlobalPinStateForProfile(const std::string& profile_id);
+  void RequestCoalescedProfileRead(const std::string& profile_id,
+                                   uint64_t min_epoch);
+  void ResetProfileReadBarrierState();
+  bool SettleProfileReadBarrier(const std::string& profile_id,
+                                uint64_t read_started_epoch,
+                                uint64_t queued_reread_epoch,
+                                bool folders_loaded,
+                                bool* out_schedule_sync);
   bool CancelPinTxnBinding(const std::string& profile_id,
                            const std::string& pin_id, uint64_t bind_gen,
                            bool save_undo_snapshot);
@@ -1194,6 +1207,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::set<std::pair<std::string, std::string>> pins_pending_verify_;
   uint64_t cached_store_ver_ = 0;
   uint64_t cached_profile_snapshot_ver_ = 0;
+  uint64_t pending_profile_read_epoch_ = 0;
+  std::string pending_read_profile_id_;
+  uint64_t cached_profile_read_epoch_ = 0;
+  uint64_t required_reread_epoch_ = 0;
   bool spaces_loaded_ = false;
   base::DictValue cached_tab_meta_by_url_;
   // Live session tab placements keyed by (profile_id -> (tab_id -> placement))
