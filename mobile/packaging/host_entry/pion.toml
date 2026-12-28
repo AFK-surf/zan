@@ -8,6 +8,7 @@ mobile_worker = { path = "../../packages/mobile_worker" }
 thread = { std = true }
 zan_mobile_app = { path = "../../packages/zan_mobile_app" }
 host = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/host" }
+host_gpu3d = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/host_gpu3d" }
 hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/hostapi" }
 ui = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/ui" }
 view = { git = "https://github.com/AFK-surf/invar.git", rev = "c13bb377f056b07e5ab5e72cc90650aa03c9f3a5", subdir = "packages/view" }
@@ -29,4 +30,4 @@ c_sources = ["native/zan_android_play_auth_stub.c"]
 cc_flags = ["-O2"]
 
 [native]
-allow_deps = ["halt", "host", "hostapi"]
+allow_deps = ["gpu", "halt", "host", "hostapi"]

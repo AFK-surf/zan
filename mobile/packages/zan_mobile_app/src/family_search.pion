@@ -85,19 +85,23 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
     family_sync_banner(card, s.app)
     family_search_head(card, s)
     let _ = card.box(fn(mid) {
-      let _ = mid.grow(1.0).shrink(1.0)
+      let _ = mid.grow(1.0).shrink(1.0).clips(true)
+      let stage = CatStage::new()
       let layer = fn(on : () -> Bool, make : (view::View, view::Scroll) -> Unit) {
-        mid.show(on, at_once=true, leave=family_duck_ms, fn(room) {
+        mid.show(on, at_once=true, fn(room) {
           // (more than there is room for over the keyboard scrolls: what is out of sight takes no finger and no focus)
           let scroll = view::Scroll::new()
           let _ = ui::scroll_box(room.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))), scroll~, fn(col) { make(col.min_height_share(view::Live::Is(Some(1.0))), scroll) })
         })
       }
-      // (whether the cat is down at the suggestions: up over the sites again only once it has let go of them)
-      let held = signals::ref_new(false)
-      layer(fn() { !typing() }, fn(col, _scroll) { family_sites(col, s, skin, fn() { !typing() }, if held.v { family_cat_turn } else { 0.0 }); held.v = false })
-      // (the best match stands at the field, so at the foot, again with each letter)
-      layer(typing, fn(col, scroll) { held.v = true; family_hits(col, s, typing); col.reacts(fn() { field.text() }, fn(_t) { scroll.put(family_foot_of_scroll) }) })
+      layer(fn() { !typing() }, fn(col, _scroll) { family_sites(col, s, skin, stage) })
+      layer(typing, fn(col, scroll) {
+        family_hits(col, s, stage)
+        col.reacts(fn() { field.text() }, fn(_t) { scroll.put(family_foot_of_scroll) })
+      })
+      family_cat(mid, stage, 136.0, fn() { s.app.shell_tab.get() == 0 && s.on_search() }, s.dark, fn() {
+        if typing() { field.text().length() } else { 0 }
+      })
     })
     card.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
       let _ = note.shrink(0.0)
@@ -175,14 +179,9 @@ fn family_search_head(card : view::View, s : FamilyState) -> Unit {
 
 ///| The Space's sites on white keys in a groove at the thumb; the cat behind them.
 #render_thread
-fn family_sites(col : view::View, s : FamilyState, skin : () -> RetroSkin, up : () -> Bool, wait : Double) -> Unit {
+fn family_sites(col : view::View, s : FamilyState, skin : () -> RetroSkin, stage : CatStage) -> Unit {
   let sites = col.memo(fn() { s.sites() })
-  let _ = col.box(fn(room) {
-    let _ = room.grow(1.0).shrink(1.0).min_height(0.0)
-    room.show(fn() { room.laid_size_told() is Some((_, h)) && h >= family_cat_least }, at_once=true, fn(at) {
-      family_cat(at.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))), family_cat_w, family_cat_shows, up, wait~)
-    })
-  })
+  stage.track(col, fn() { 0 })
   col.show(fn() { sites().length() > 0 }, at_once=true, fn(tray) {
     let p = retro_bar_pad
     let _ = tray.shrink(0.0).padding((p, 0.0, p, p))
@@ -217,28 +216,21 @@ fn family_sites(col : view::View, s : FamilyState, skin : () -> RetroSkin, up : 
   })
 }
 
-///| How long the cat has to go down once something is typed.
-let family_duck_ms : Double = 120.0
-///| How wide a site's key is; how wide the cat is, how much of it looks over them, and the least room it looks out in.
 let family_site_w : Double = 56.0
-let family_cat_w : Double = 128.0
-let family_cat_shows : Double = 0.68
-let family_cat_least : Double = 94.0
-///| How wide it is as it holds on to the suggestions, its paws out: its head as wide as before.
-let family_cat_down_w : Double = 140.0
 
 #render_thread
-fn family_hits(col : view::View, s : FamilyState, up : () -> Bool) -> Unit {
+fn family_hits(col : view::View, s : FamilyState, stage : CatStage) -> Unit {
   let field = s.app.active_search_field()
   let was : signals::Ref[Array[FamilyHit]] = signals::ref_new([])
   let p = retro_bar_pad
   let _ = col.justify(.End).padding((p, 0.0, p, p))
-  let room = col.box(fn(room) { let _ = room.grow(1.0).shrink(1.0).min_height(0.0) })
+  let hits = col.memo(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v })
+  stage.track(col, fn() { hits().length() })
   let _ = col.box(fn(sheet) {
     family_paper(sheet, s)
     let _ = mobile_ui::Surface(sheet, kind=.Canvas, radius=.R(retro_frame_r - p), clips=true, fill_by=fn() { if (s.dark)() { retro_paper_dark.foot } else { retro_white } }, children=fn(list) {
       let _ = list.padding((0.0, mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4))
-      list.each(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v }, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
+      list.each(hits, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
         let first = hit.untracked()
         let words = first.tab_id == "search"
         let icon = if words { invar_icons::search() } else if first.tab_id != "" { invar_icons::layers() } else { invar_icons::globe() }
@@ -253,7 +245,5 @@ fn family_hits(col : view::View, s : FamilyState, up : () -> Bool) -> Unit {
         )
       })
     })
-    // (over few enough of them to leave it room)
-    family_cat_holds(room, sheet, family_cat_down_w, room.memo(fn() { up() && room.laid_size_told() is Some((_, h)) && h >= family_cat_least }))
   })
 }

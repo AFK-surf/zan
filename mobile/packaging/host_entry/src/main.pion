@@ -3,6 +3,7 @@
 ///| stays fast and independent of platform host link targets.
 
 import "host"
+import "host_gpu3d"
 import "hostapi"
 import "mobile_core"
 import "mobile_worker"
@@ -68,6 +69,7 @@ fn dispatch_play_auth_event(state : zan_mobile_app::MobileAppState, ev : PlayAut
 
 pub fn main(w : World) -> Int {
   host::install()
+  let _ = host_gpu3d::install()
   ui::run("Zan", fn(root : view::View) {
     let state = zan_mobile_app::MobileAppState::new()
     state.set_auth_entropy_provider(fn() { mobile_worker::generate_auth_entropy(w) })

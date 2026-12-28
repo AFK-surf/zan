@@ -75,7 +75,7 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
       was.v = Some(key)
       if key.2.length() == 0 {
         let hidden = s.app.space_store.v.active_space().is_incognito()
-        family_cat_plate(list.grow(1.0), fn() { "No tabs in " + s.space().title }, fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } })
+        family_cat_plate(list.grow(1.0), s, fn() { "No tabs in " + s.space().title }, fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } })
         return
       }
       family_paper(list, s)
@@ -224,5 +224,24 @@ fn family_tab_card(cell : view::View, s : FamilyState, id : String, place : Int,
   let _ = cell.box(fn(corner) {
     let _ = corner.over(true, edges=(None, Some(0.0), Some(0.0), None))
     let _ = mobile_ui::IconButton(corner, icon=invar_icons::close(), label=fn() { "Close tab \{place}" }, kind=.Plain, glyph=mobile_tokens::g_16, on_press=fn() { if tab() is Some(t) { s.close_tab(t) } })
+  })
+}
+
+///| Nothing here: the cat over a plate of the frame that says what it is and what would change it.
+#render_thread
+fn family_cat_plate(parent : view::View, s : FamilyState, title : () -> String, message : () -> String) -> Unit {
+  let _ = parent.box(fn(col) {
+    let _ = col.grow(1.0).justify(.Middle).padding((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, 0.0))
+    let _ = col.box(fn(room) {
+      let _ = room.shrink(0.0).height(124.0)
+      let stage = CatStage::new()
+      stage.space.set((124.0, 0))
+      family_cat(room, stage, 156.0, fn() { s.app.shell_tab.get() == 1 && s.tabs_here().length() == 0 }, s.dark, fn() { 0 })
+    })
+    let _ = col.box(fn(plate) {
+      let _ = retro_frame(plate).shrink(0.0).gap(mobile_tokens::sp_6).pad_xy(mobile_tokens::sp_24, mobile_tokens::sp_24).shadows([paint::drop_shadow(color=0x00000099L, dy=-2.0, blur=6.0)])
+      let _ = mobile_ui::Label(plate, text=title, style=.Title3, weight=mobile_tokens::w_black, centered=true, wrap=true)
+      let _ = mobile_ui::Label(plate, text=message, style=.Subheadline, ink_by=fn() { retro_quiet }, centered=true, wrap=true)
+    })
   })
 }

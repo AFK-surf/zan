@@ -958,8 +958,8 @@ test "family: the page's menu and its choice of a Space go with their page, the 
 }
 
 ///| Whether the cat's picture `key` is drawn.
-fn FamilyRig::cat(self : FamilyRig, key~ : String = family_cat_key) -> Bool {
-  for d in self.t.drawn() { if d.image is Some(x) && x.0 == key && d.alpha > 0.0 { return true } }
+fn FamilyRig::cat(self : FamilyRig) -> Bool {
+  for d in self.t.drawn() { if d.image is Some(x) && x.0 == family_cat_key && d.alpha > 0.0 { return true } }
   false
 }
 
@@ -975,9 +975,9 @@ test "family: the cat is there where there is nothing else to look at, looks dow
   debug_assert(r.cat(), "an empty search")
   r.t.type_text("harbour")
   r.rest()
-  debug_assert(!r.cat() && r.cat(key=family_cat_down_key) && r.cat(key=family_cat_paws_key), "it holds on to the suggestions and looks down")
+  debug_assert(r.cat(), "the same fallback stays over the suggestions")
   r.press("Clear")
-  debug_assert(r.cat() && !r.cat(key=family_cat_down_key) && !r.cat(key=family_cat_paws_key), "emptied, it is back")
+  debug_assert(r.cat(), "emptied, it is back")
   r.t.type_text("harbour")
   r.rest()
   r.press("Cancel")
@@ -988,6 +988,8 @@ test "family: the cat is there where there is nothing else to look at, looks dow
   debug_assert(r.cat() && r.shows("No tabs in Incognito") && !r.shows("Personal"), "Incognito's plate, its Spaces away")
   r.press("Settings")
   r.rest()
+  debug_assert(!r.cat(), "no plate behind settings")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="settings")
   r.t.dispose()
 }
 
@@ -1019,4 +1021,41 @@ test "family: keys, the track, cards that close in or come, and Undo all go on t
     debug_assert(r.shows("Tab 1, Autumn light in the old town"), "back with the tabs")
     r.t.dispose()
   }
+}
+
+test "cat follows the field continuously, even if cleared halfway through reaching" {
+  let idle = cat_goal(202.0, 0, 0)
+  let typing = cat_goal(165.0, 2, 4)
+  let half = idle.towards(typing, 0.5)
+  debug_assert(half.down > 0.0 && half.down < 1.0 && half.edge > typing.edge && half.edge < idle.edge, "one moving edge")
+  let turn = half.towards(idle, 0.0)
+  debug_assert(turn.down == half.down && turn.edge == half.edge && turn.look == half.look, "no jump at reversal")
+  debug_assert(half.towards(idle, 1.0).down == 0.0 && cat_wrist(0.6) > cat_wrist(1.0), "lift over the rim then settle")
+  debug_assert(typing.look != cat_goal(165.0, 2, 5).look, "one more letter changes the gaze")
+}
+
+test "cat withdraws before a full sheet reaches the title and sleeps while a page is read" {
+  let typing = cat_goal(158.0, 2, 4)
+  let full = cat_goal(120.0, 5, 1)
+  debug_assert(full.up == 0.0 && cat_goal(90.0, 2, 4).up == 0.0, "row and clearance limits")
+  let part = typing.towards(full, 0.35)
+  debug_assert(part.up > 0.0 && part.up < 1.0 && typing.towards(full, 0.72).up == 0.0, "duck behind the rising card")
+  let r = family_rig()
+  debug_assert(!r.cat(), "page is clear")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="reading")
+  family_open(r.t, r.state, "https://news.example.org/sky", "Summer skies")
+  r.rest()
+  r.press("4 tabs")
+  debug_assert(!r.cat(), "occupied Space")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="tabs")
+  r.press("New Tab")
+  debug_assert(r.cat(), "idle")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="empty search")
+  r.t.type_text("example")
+  r.rest()
+  debug_assert(!r.cat(), "five rows")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="five rows")
+  r.press("Clear")
+  debug_assert(r.cat(), "idle again")
+  r.t.dispose()
 }

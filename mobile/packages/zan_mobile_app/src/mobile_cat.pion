@@ -1,0 +1,151 @@
+///| One perch survives changes to the search results. Only its position
+///| and the pose change. No animation frame changes the measured heights.
+import "dmath"
+import "signals"
+import "ui"
+import "view"
+
+let family_cat_key : String = "zan-cat"
+let family_cat_webp : ImmBytes = include_bytes("../assets/cat.webp")
+
+struct CatStage {
+  space : signals::Signal[(Double, Int)]
+  edge : signals::Signal[Double]
+}
+
+fn CatStage::new() -> CatStage {
+  CatStage::{ space: signals::signal((-1.0, 0)), edge: signals::signal(-1.0) }
+}
+
+#render_thread
+fn CatStage::track(self : CatStage, col : view::View, rows : () -> Int) -> Unit {
+  let room = col.box(fn(v) { let _ = v.grow(1.0).shrink(1.0).min_height(0.0) })
+  room.reacts(fn() { (room.laid_size_told(), rows()) }, fn(size) {
+    if size.0 is Some((_, h)) { self.space.set((h, size.1)) }
+  })
+  let _ = col.offset(view::Live::By(fn() {
+    let y = self.edge.get()
+    let h = self.space.get().0
+    (0.0, if y < 0.0 || h < 0.0 { 0.0 } else { y - h })
+  }))
+}
+
+#derive(Eq)
+struct CatPose { edge : Double; up : Double; down : Double; look : Double }
+
+fn cat_goal(h : Double, rows : Int, letters : Int) -> CatPose {
+  let show = rows < 5 && h >= 94.0
+  let tracking = -0.19 + 0.017 * letters.to_double().min(19.0) + 0.022 * rows.to_double()
+  CatPose::{ edge: h, up: if show { 1.0 } else { 0.0 }, down: if letters > 0 { 1.0 } else { 0.0 }, look: if letters > 0 { tracking } else { 0.14 } }
+}
+
+fn CatPose::towards(self : CatPose, to : CatPose, t : Double) -> CatPose {
+  let blend = fn(a : Double, b : Double, u : Double) { a + (b - a) * u }
+  // Retreat behind the rising card before it reaches the title.
+  let up = if to.up == 0.0 { ob_ease(0.0, 0.69, t) } else { ob_ease(0.12, 1.0, t) }
+  let edge = if to.up == 0.0 { ob_ease(0.21, 1.0, t) } else { ob_ease(0.0, 0.87, t) }
+  CatPose::{
+    edge: blend(self.edge, to.edge, edge), up: blend(self.up, to.up, up),
+    down: blend(self.down, to.down, ob_ease(0.0, 1.0, t)),
+    look: blend(self.look, to.look, ob_ease(0.0, 0.75, t)),
+  }
+}
+
+struct CatMotion {
+  host : view::View
+  stage : CatStage
+  model : OnboardingCat
+  visible : signals::Signal[Bool]
+  mut pose : CatPose
+  mut from : CatPose
+  mut goal : CatPose
+  mut start : Double
+  mut duration : Double
+  mut blink_at : Double
+  mut seed : Int
+  mut dark : Bool
+  mut cancel : () -> Unit
+}
+
+fn CatMotion::stop(self : CatMotion) -> Unit {
+  (self.cancel)()
+  self.cancel = fn() { }
+}
+
+#render_thread
+fn CatMotion::frame(self : CatMotion) -> Unit {
+  let now = self.host.cause_at().max(ui::clock_now())
+  let moving = self.from != self.goal && now < self.start + self.duration
+  self.pose = if moving { self.from.towards(self.goal, (now - self.start) / self.duration) } else { self.goal }
+  let p = self.pose
+  if self.stage.edge.untracked() != p.edge { self.stage.edge.set(p.edge) }
+  let age = now - self.blink_at
+  let blinking = age >= 0.0 && age < 720.0
+  if age >= 720.0 {
+    self.seed = (self.seed * 25173 + 13849) % 65536
+    self.blink_at = now + 3300.0 + (self.seed % 2800).to_double()
+  }
+  if self.visible.untracked() != (p.up > 0.0) { self.visible.set(p.up > 0.0) }
+  if p.up > 0.0 {
+    let blink = ob_ease(0.0, 83.0, age) - ob_ease(83.0, 204.0, age)
+    let beat = if blinking { dmath::sin(3.14159265 * age / 720.0) } else { 0.0 }
+    let side = if self.seed % 2 == 0 { 1.0 } else { -1.0 }
+    let ear = if blinking { side * 0.083 * beat * dmath::sin(age * 0.021) } else { 0.0 }
+    let scan = beat * beat * side * 0.27 * (1.0 - p.down)
+    self.model.draw(CatPose::{ ..p, look: p.look + scan }, blink, ear, beat * beat, self.dark)
+  }
+  if self.duration == 0.0 || (!moving && p.up == 0.0) { self.cancel = fn() { }; return }
+  let next = if moving || blinking { now + 8.0 } else { self.blink_at }
+  self.cancel = self.host.at_moment_active(next, fn() { self.frame() })
+}
+
+#render_thread
+fn family_cat(room : view::View, stage : CatStage, width : Double, active : () -> Bool, dark : () -> Bool, letters : () -> Int) -> Unit {
+  let _ = room.box(fn(line) {
+    let _ = line.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).align_items(.Middle).points(false).hides(true)
+    let live = room.memo(fn() { active() && ui::app_visible() && stage.space.get().0 >= 0.0 })
+    let goal = room.memo(fn() { let (h, rows) = stage.space.get(); cat_goal(h, rows, letters()) })
+    let _ = line.alpha(view::Live::By(fn() { if live() { 1.0 } else { 0.0 } }))
+    line.switch_by(fn() { let _ = ui::gpu_surface_epoch(); ui::gpu3d_supported() }, fn(at, gpu) {
+      let _ = at.width(width).height(width * ONBOARDING_CAT_ASPECT)
+      if !gpu {
+        if !ui::has_image(family_cat_key) { ui::add_image(family_cat_key, family_cat_webp.to_bytes()) }
+        let _ = at.height(width * 0.68).clips(true).offset(view::Live::By(fn() { (0.0, goal().edge - width * 0.68) }))
+        .alpha(view::Live::By(fn() { goal().up }))
+        let _ = at.box(fn(pic) { let _ = pic.fixed(width, width * 447.0 / 420.0).shrink(0.0).image(Some((family_cat_key, "", 0))) })
+        return
+      }
+      let model = cat_model(at, width, live)
+      let empty = cat_goal(-1.0, 0, 0)
+      let motion = CatMotion::{
+        host: at, stage, model, visible: signals::signal(false), pose: empty, from: empty, goal: empty, start: 0.0, duration: 0.0,
+        blink_at: 0.0, seed: 73, dark: false, cancel: fn() { },
+      }
+      let ledge = width * (ob_cat_top - ob_cat_ledge) / (2.0 * ob_cat_half_width)
+      let _ = ui::shader_view(at.alpha(view::Live::By(fn() { if motion.visible.get() { 1.0 } else { 0.0 } })).offset(view::Live::By(fn() { (0.0, stage.edge.get() - ledge) })), model.target)
+      at.owns(fn() { motion.stop() })
+      at.reacts(fn() { (live(), model.ready(), model.made.get(), goal(), dark(), ui::reduced_motion()) }, fn(state) {
+        motion.stop()
+        if !state.0 || state.1 != OB_GPU_READY {
+          motion.visible.set(false)
+          motion.pose = empty
+          stage.edge.set(-1.0)
+          return
+        }
+        let target = state.3
+        let now = at.cause_at().max(ui::clock_now())
+        if motion.pose.edge < 0.0 || state.5 {
+          motion.pose = target
+          motion.blink_at = now + 2850.0
+        }
+        if motion.pose.up == 0.0 && target.up == 0.0 { motion.pose = target }
+        motion.from = motion.pose
+        motion.goal = target
+        motion.start = now
+        motion.duration = if state.5 { 0.0 } else if target.down == motion.from.down && target.up == motion.from.up { 185.0 } else { 420.0 }
+        motion.dark = state.4
+        motion.frame()
+      })
+    })
+  })
+}
