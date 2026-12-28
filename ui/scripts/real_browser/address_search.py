@@ -1,11 +1,43 @@
 """Exercise native search against a loopback result page."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
+import math
 from socketserver import ThreadingTCPServer
+import struct
 import sys
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
+
+
+def build_tone_wav(duration_s=6.0, sample_rate=8000, freq_hz=440.0):
+    """Build a valid mono 8-bit PCM WAV clip long enough (>=5s) for Chromium MediaSession."""
+    frames = max(1, int(round(duration_s * sample_rate)))
+    samples = bytearray(
+        max(0, min(255, int(128 + 48 * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))))
+        for i in range(frames)
+    )
+    data_size = len(samples)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate,
+        1,
+        8,
+        b"data",
+        data_size,
+    )
+    return header + bytes(samples)
+
+
+_TONE_WAV = build_tone_wav()
 
 
 def matches_search(url, query):
@@ -20,12 +52,44 @@ def search_provider():
     class Result(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlsplit(self.path)
+            content_type = "text/html"
             if matches_search(parsed, query):
                 body = f"<title>{title}</title><div style='height:3000px'>search</div>".encode()
             elif parsed.path == "/page2":
                 body = b"<title>Address Bar Page 2</title><div style='height:3000px'>page2</div>"
             elif parsed.path == "/page3":
                 body = b"<title>Address Bar Page 3</title><div style='height:3000px'>page3</div>"
+            elif parsed.path == "/media":
+                body = (
+                    b"<title>Mini Player Media</title>"
+                    b"<audio id='player' src='/tone.wav' loop></audio>"
+                    b"<div>media</div>"
+                )
+            elif parsed.path == "/tone.wav":
+                content_type = "audio/wav"
+                body = _TONE_WAV
+            elif parsed.path == "/atc-work":
+                body = b"<title>ATC Routed Target</title><div>atc</div>"
+            elif parsed.path == "/drop_target":
+                body = (
+                    b"<title>Drop Target</title>"
+                    b"<div id='zone' style='position:fixed;inset:0'>drop here</div>"
+                    b"<script>"
+                    b"window.__dropped = null;"
+                    b"const zone = document.getElementById('zone');"
+                    b"zone.addEventListener('dragover', (e) => {"
+                    b"  e.preventDefault();"
+                    b"  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';"
+                    b"});"
+                    b"zone.addEventListener('drop', async (e) => {"
+                    b"  e.preventDefault();"
+                    b"  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];"
+                    b"  if (!f) { window.__dropped = { error: 'no_file' }; return; }"
+                    b"  window.__dropped = { name: f.name, text: await f.text() };"
+                    b"  document.title = 'Dropped:' + f.name;"
+                    b"});"
+                    b"</script>"
+                )
             elif parsed.path == "/input_tab":
                 body = (
                     b"<title>TabFocusTarget</title>"
@@ -36,7 +100,7 @@ def search_provider():
                 self.send_error(404)
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

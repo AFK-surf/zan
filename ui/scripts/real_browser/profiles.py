@@ -1677,7 +1677,7 @@ def meets_min_engine_version(version: str, min_version: tuple[int, ...] = (0, 4,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
-    parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci", "extended_smoke"),
+    parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci", "extended_smoke", "atc"),
                         help="Run a single suite (or ci for all CI suites on one staged browser).")
     parser.add_argument("--tier", choices=("smoke", "full"), default="full",
                         help="CI suite tier (smoke or full; only valid with --suite ci).")
@@ -1743,7 +1743,24 @@ def main():
             run_ci_suites(browser, override, trace_lib, tier=args.tier)
         elif args.suite == "extended_smoke":
             import extended_smoke
-            extended_smoke.run(browser, override, launch, until, seed_compact_spaces)
+            plat_key = "darwin-arm64" if sys.platform == "darwin" else "win32-x64"
+            # Only trust manifest version/commit when running the manifest-pinned host;
+            # explicit --exe (dev/custom host) passes None so gates fail closed and run strictly.
+            host_version = version if args.exe is None else None
+            host_commit = (
+                manifest.get("artifacts", {}).get(plat_key, {}).get("build", {}).get("zanCommit")
+                if args.exe is None
+                else None
+            )
+            extended_smoke.run(
+                browser,
+                override,
+                launch,
+                until,
+                seed_compact_spaces,
+                host_version=host_version,
+                host_commit=host_commit,
+            )
             if sys.platform == "win32":
                 import win_gpu_fallback_probe
                 probe_report = win_gpu_fallback_probe.run_probe(browser, mode="disable-gpu", timeout_s=30.0)
@@ -1759,6 +1776,12 @@ def main():
                     ),
                     flush=True,
                 )
+        elif args.suite == "atc":
+            import atc_routing
+            with search_provider() as (base, _, _):
+                atc_routing.run_atc_routing(browser, override, until, base, require_supported=True)
+            print("PASS atc_routing", flush=True)
+            return
         elif args.suite == "layout":
             start = time.monotonic()
             layout_cases(browser, override)
