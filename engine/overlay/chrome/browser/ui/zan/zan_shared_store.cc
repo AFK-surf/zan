@@ -204,6 +204,58 @@ bool FolderBelongsToSpace(
   return it->second.empty() || it->second == space_id;
 }
 
+bool IsSafeTombstoneInt(double v, bool positive) {
+  const double max_safe = static_cast<double>(kSyncMaxSafeJsonInt);
+  return std::isfinite(v) && (positive ? v > 0.0 : v >= 0.0) &&
+         v <= max_safe && std::trunc(v) == v;
+}
+
+bool ParseIfTombstoneOption(const base::DictValue& op,
+                            std::optional<double>* out_del,
+                            std::optional<double>* out_upd) {
+  if (!op.contains("ifTombstone")) {
+    return true;
+  }
+  const base::DictValue* td = op.FindDict("ifTombstone");
+  const auto d = td ? td->FindDouble("deleted_at_ms") : std::nullopt;
+  const auto u = td ? td->FindDouble("updated_at_ms") : std::nullopt;
+  if (!d || !u || !IsSafeTombstoneInt(*d, true) ||
+      !IsSafeTombstoneInt(*u, false)) {
+    return false;
+  }
+  if (out_del) *out_del = *d;
+  if (out_upd) *out_upd = *u;
+  return true;
+}
+
+bool TombstoneMatchesExact(const base::DictValue& candidate,
+                           const char* coll,
+                           const std::string& id,
+                           double req_del,
+                           double req_upd) {
+  const auto* st = candidate.FindDict("syncTombstones");
+  const auto* tl = st ? st->FindList(coll) : nullptr;
+  if (!tl) return false;
+  int matches = 0;
+  bool exact = false;
+  for (const auto& tv : *tl) {
+    const auto* td = tv.GetIfDict();
+    const auto* tid = td ? td->FindString("id") : nullptr;
+    if (!tid || *tid != id) continue;
+    if (++matches > 1) return false;
+    const auto del = td->FindDouble("deleted_at_ms");
+    if (!del || !IsSafeTombstoneInt(*del, true)) return false;
+    double u_val = 0.0;
+    if (td->contains("updated_at_ms")) {
+      const auto upd = td->FindDouble("updated_at_ms");
+      if (!upd || !IsSafeTombstoneInt(*upd, false)) return false;
+      u_val = *upd;
+    }
+    exact = (*del == req_del && u_val == req_upd);
+  }
+  return matches == 1 && exact;
+}
+
 std::string ApplyCollectionOps(
     base::DictValue& candidate,
     const base::DictValue& ops,
@@ -243,15 +295,22 @@ std::string ApplyCollectionOps(
 
     if (op->contains("insert")) {
       bool ok_opts = op->size() == 1;
-      if (field == "pinnedTabs" && op->size() >= 1 && op->size() <= 3) {
+      if (field == "pinnedTabs" && op->size() >= 1 && op->size() <= 4) {
+        if (!ParseIfTombstoneOption(*op, nullptr, nullptr)) {
+          return "invalid_if_tombstone";
+        }
         ok_opts = true;
         for (const auto [ok_k, ok_v] : *op) {
-          if (ok_k == "insert") continue;
+          if (ok_k == "insert" || ok_k == "ifTombstone") continue;
           if ((ok_k == "skipTombstoned" || ok_k == "requireLiveSpace") &&
               ok_v.GetIfBool().has_value())
             continue;
           ok_opts = false;
           break;
+        }
+        if (ok_opts && op->contains("ifTombstone") &&
+            !op->FindBool("skipTombstoned").value_or(false)) {
+          ok_opts = false;
         }
       }
       if ((field != "boosts" && field != "atcRules" &&
@@ -278,20 +337,9 @@ std::string ApplyCollectionOps(
     std::optional<double> req_tomb_del;
     std::optional<double> req_tomb_upd;
     bool req_arch_live_space = false;
-    auto is_safe_int = [](double v, bool positive) {
-      const double max_safe = static_cast<double>(kSyncMaxSafeJsonInt);
-      return std::isfinite(v) && (positive ? v > 0.0 : v >= 0.0) &&
-             v <= max_safe && std::trunc(v) == v;
-    };
     if (field == "archivedTabs") {
-      if (op->contains("ifTombstone")) {
-        const base::DictValue* td = op->FindDict("ifTombstone");
-        const auto d = td ? td->FindDouble("deleted_at_ms") : std::nullopt;
-        const auto u = td ? td->FindDouble("updated_at_ms") : std::nullopt;
-        if (!d || !u || !is_safe_int(*d, true) || !is_safe_int(*u, false))
-          return "invalid_if_tombstone";
-        req_tomb_del = *d;
-        req_tomb_upd = *u;
+      if (!ParseIfTombstoneOption(*op, &req_tomb_del, &req_tomb_upd)) {
+        return "invalid_if_tombstone";
       }
       if (op->contains("requireLiveSpace")) {
         const auto b = op->FindBool("requireLiveSpace");
@@ -301,27 +349,8 @@ std::string ApplyCollectionOps(
     }
     auto tomb_matches = [&](const std::string& id) -> bool {
       if (!req_tomb_del.has_value()) return true;
-      const auto* st = candidate.FindDict("syncTombstones");
-      const auto* tl = st ? st->FindList("archivedTabs") : nullptr;
-      if (!tl) return false;
-      int matches = 0;
-      bool exact = false;
-      for (const auto& tv : *tl) {
-        const auto* td = tv.GetIfDict();
-        const auto* tid = td ? td->FindString("id") : nullptr;
-        if (!tid || *tid != id) continue;
-        if (++matches > 1) return false;
-        const auto del = td->FindDouble("deleted_at_ms");
-        if (!del || !is_safe_int(*del, true)) return false;
-        double u_val = 0.0;
-        if (td->contains("updated_at_ms")) {
-          const auto upd = td->FindDouble("updated_at_ms");
-          if (!upd || !is_safe_int(*upd, false)) return false;
-          u_val = *upd;
-        }
-        exact = (*del == *req_tomb_del && u_val == *req_tomb_upd);
-      }
-      return matches == 1 && exact;
+      return TombstoneMatchesExact(candidate, "archivedTabs", id, *req_tomb_del,
+                                   *req_tomb_upd);
     };
     if (const base::ListValue* upserts = op->FindList("upsert")) {
       for (const auto& item : *upserts) {
@@ -654,8 +683,11 @@ std::string ApplyCollectionOps(
       }
     }
     std::set<std::string> tombstoned_ids;
+    std::optional<double> req_pin_tomb_del;
+    std::optional<double> req_pin_tomb_upd;
     if (field == "pinnedTabs" &&
         op->FindBool("skipTombstoned").value_or(false)) {
+      ParseIfTombstoneOption(*op, &req_pin_tomb_del, &req_pin_tomb_upd);
       if (const auto* st = candidate.FindDict("syncTombstones")) {
         if (const auto* tl = st->FindList("pinnedTabs")) {
           for (const auto& tv : *tl) {
@@ -668,6 +700,7 @@ std::string ApplyCollectionOps(
         }
       }
     }
+    const bool has_if_pin_tomb = req_pin_tomb_del.has_value();
     const bool req_live_space =
         field == "pinnedTabs" &&
         op->FindBool("requireLiveSpace").value_or(false);
@@ -710,8 +743,19 @@ std::string ApplyCollectionOps(
         continue;
       }
       if (tombstoned_ids.contains(nk)) {
+        const double max_safe = static_cast<double>(kSyncMaxSafeJsonInt);
+        const bool saturated = has_if_pin_tomb &&
+                               (*req_pin_tomb_del >= max_safe ||
+                                *req_pin_tomb_upd >= max_safe);
+        if (!has_if_pin_tomb || saturated ||
+            !TombstoneMatchesExact(candidate, "pinnedTabs", nk,
+                                   *req_pin_tomb_del, *req_pin_tomb_upd)) {
+          skipped.Append(*k);
+          tombstoned_skipped.Append(*k);
+          continue;
+        }
+      } else if (has_if_pin_tomb) {
         skipped.Append(*k);
-        tombstoned_skipped.Append(*k);
         continue;
       }
       if (req_live_space && live_profile_spaces) {
@@ -2060,34 +2104,35 @@ ZanSharedStore::IoWriteResult ZanSharedStore::WriteProfileOnIo(
         }
       }
     }
-    if (const base::ListValue* rem =
-            effective.FindList("__removed_archivedTabs")) {
-      if (const base::DictValue* st = candidate.FindDict("syncTombstones")) {
-        if (const base::ListValue* tl = st->FindList("archivedTabs")) {
-          base::DictValue tomb_map;
-          for (const base::Value& rv : *rem) {
-            const std::string* rid = rv.GetIfString();
-            if (!rid || rid->empty()) continue;
-            for (const base::Value& tv : *tl) {
-              const base::DictValue* td = tv.GetIfDict();
-              const std::string* tid = td ? td->FindString("id") : nullptr;
-              if (tid && *tid == *rid) {
-                if (const auto del = td->FindDouble("deleted_at_ms")) {
-                  base::DictValue rec;
-                  rec.Set("deleted_at_ms", *del);
-                  rec.Set("updated_at_ms",
-                          td->FindDouble("updated_at_ms").value_or(0.0));
-                  tomb_map.Set(*rid, std::move(rec));
-                }
-                break;
-              }
+    for (const char* k : {"archivedTabs", "pinnedTabs"}) {
+      const base::ListValue* rem =
+          effective.FindList(std::string("__removed_") + k);
+      if (!rem) continue;
+      const base::DictValue* st = candidate.FindDict("syncTombstones");
+      const base::ListValue* tl = st ? st->FindList(k) : nullptr;
+      if (!tl) continue;
+      base::DictValue tomb_map;
+      for (const base::Value& rv : *rem) {
+        const std::string* rid = rv.GetIfString();
+        if (!rid || rid->empty()) continue;
+        for (const base::Value& tv : *tl) {
+          const base::DictValue* td = tv.GetIfDict();
+          const std::string* tid = td ? td->FindString("id") : nullptr;
+          if (tid && *tid == *rid) {
+            if (const auto del = td->FindDouble("deleted_at_ms")) {
+              base::DictValue rec;
+              rec.Set("deleted_at_ms", *del);
+              rec.Set("updated_at_ms",
+                      td->FindDouble("updated_at_ms").value_or(0.0));
+              tomb_map.Set(*rid, std::move(rec));
             }
-          }
-          if (!tomb_map.empty()) {
-            effective.Set("__removedTombstone_archivedTabs",
-                          std::move(tomb_map));
+            break;
           }
         }
+      }
+      if (!tomb_map.empty()) {
+        effective.Set(std::string("__removedTombstone_") + k,
+                      std::move(tomb_map));
       }
     }
   }

@@ -1833,52 +1833,37 @@ int main() {
   //    unlock, delete Ghost + Ghost space, and preserve existing theme & home
   //    space on subsequent WriteGlobalOnIo!
 #if !defined(_WIN32)
+  auto with_locked = [](const std::filesystem::path& p, auto fn) {
+    std::filesystem::permissions(p, std::filesystem::perms::none);
+    auto r = fn();
+    std::filesystem::permissions(p, std::filesystem::perms::owner_all);
+    return r;
+  };
   {
     auto dir = base_tmp / "cold_root_perm";
     std::filesystem::create_directories(dir / "profiles");
     base::FilePath root(dir);
-    D initial_global{
-        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
-                     D{{"id", "zz"}, {"profileId", "Ghost"}}}},
-        {"theme", "dark"},
-    };
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(initial_global)),
-           "seed global.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(
-               root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"),
-           "seed Ghost.json");
-
+    D initial_global{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}, D{{"id", "zz"}, {"profileId", "Ghost"}}}}, {"theme", "dark"}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(initial_global)), "seed global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"), "seed Ghost.json");
     Store cold;
     std::filesystem::permissions(dir, std::filesystem::perms::none);
     auto r_fail = cold.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
     auto w_fail = cold.WriteGlobalOnIo(root, D{{"newSetting", "on"}});
     std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
-
-    Expect(!r_fail.ok && r_fail.error == "existing_global_unreadable",
-           "cold chmod 000 Zan/ MUST fail closed with existing_global_unreadable");
-    Expect(cold.io_global_status_ == Store::FileStatus::kError,
-           "cold chmod 000 Zan/ MUST cache kError, NEVER kNotFound");
-    Expect(!w_fail.ok && w_fail.error == "existing_global_unreadable",
-           "WriteGlobalOnIo while Zan/ unreadable MUST fail closed");
-
+    Expect(!r_fail.ok && r_fail.error == "existing_global_unreadable", "cold chmod 000 Zan/ MUST fail closed with existing_global_unreadable");
+    Expect(cold.io_global_status_ == Store::FileStatus::kError, "cold chmod 000 Zan/ MUST cache kError, NEVER kNotFound");
+    Expect(!w_fail.ok && w_fail.error == "existing_global_unreadable", "WriteGlobalOnIo while Zan/ unreadable MUST fail closed");
     auto r_ok = cold.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
-    Expect(r_ok.ok && r_ok.global_updated,
-           "retry after permission restore cleans Ghost file and space");
-    Expect(!std::filesystem::exists(dir / "profiles" / "Ghost.json"),
-           "Ghost.json removed on retry");
-
+    Expect(r_ok.ok && r_ok.global_updated, "retry after permission restore cleans Ghost file and space");
+    Expect(!std::filesystem::exists(dir / "profiles" / "Ghost.json"), "Ghost.json removed on retry");
     auto w_ok = cold.WriteGlobalOnIo(root, D{{"newSetting", "on"}});
     Expect(w_ok.ok, "WriteGlobalOnIo after recovery succeeds");
     string disk = ReadFileText(dir / "global.json");
-    Expect(disk.find("\"home\"") != string::npos,
-           "home space preserved after permission recovery + write");
-    Expect(disk.find("\"dark\"") != string::npos,
-           "theme preserved after permission recovery + write");
-    Expect(disk.find("\"newSetting\":\"on\"") != string::npos,
-           "newSetting written cleanly");
-    Expect(disk.find("\"Ghost\"") == string::npos,
-           "Ghost space stripped on retry");
+    Expect(disk.find("\"home\"") != string::npos, "home space preserved after permission recovery + write");
+    Expect(disk.find("\"dark\"") != string::npos, "theme preserved after permission recovery + write");
+    Expect(disk.find("\"newSetting\":\"on\"") != string::npos, "newSetting written cleanly");
+    Expect(disk.find("\"Ghost\"") == string::npos, "Ghost space stripped on retry");
   }
 
   // 2. EnsureProfileLoadedOnIo under chmod 000 profiles/: MUST cache kError
@@ -1887,31 +1872,17 @@ int main() {
     auto dir = base_tmp / "cold_profile_perm";
     std::filesystem::create_directories(dir / "profiles");
     base::FilePath root(dir);
-    D initial_prof{
-        {"favorites", L{D{{"id", "fav1"}, {"url", "https://keep.example"}}}},
-    };
-    Expect(zan::WriteJsonAtomicallyOnIo(
-               root.AppendASCII("profiles").AppendASCII("Default.json"),
-               *base::WriteJson(initial_prof)),
-           "seed Default.json");
-
+    D initial_prof{{"favorites", L{D{{"id", "fav1"}, {"url", "https://keep.example"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("profiles").AppendASCII("Default.json"), *base::WriteJson(initial_prof)), "seed Default.json");
     Store cold;
-    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::none);
-    auto w_fail = cold.WriteProfileOnIo(root, "Default", D{{"extra", "yes"}});
-    std::filesystem::permissions(dir / "profiles",
-                                 std::filesystem::perms::owner_all);
-    Expect(!w_fail.ok && w_fail.error == "existing_profile_unreadable",
-           "WriteProfileOnIo under chmod 000 profiles/ fails closed");
-    Expect(cold.io_profile_status_["Default"] == Store::FileStatus::kError,
-           "EnsureProfileLoadedOnIo caches kError, not kNotFound");
-
+    auto w_fail = with_locked(dir / "profiles", [&] { return cold.WriteProfileOnIo(root, "Default", D{{"extra", "yes"}}); });
+    Expect(!w_fail.ok && w_fail.error == "existing_profile_unreadable", "WriteProfileOnIo under chmod 000 profiles/ fails closed");
+    Expect(cold.io_profile_status_["Default"] == Store::FileStatus::kError, "EnsureProfileLoadedOnIo caches kError, not kNotFound");
     auto w_ok = cold.WriteProfileOnIo(root, "Default", D{{"extra", "yes"}});
     Expect(w_ok.ok, "WriteProfileOnIo succeeds after unlock");
     string disk = ReadFileText(dir / "profiles" / "Default.json");
-    Expect(disk.find("keep.example") != string::npos,
-           "existing favorites preserved after profiles/ unlock");
-    Expect(disk.find("\"extra\":\"yes\"") != string::npos,
-           "new profile key merged cleanly");
+    Expect(disk.find("keep.example") != string::npos, "existing favorites preserved after profiles/ unlock");
+    Expect(disk.find("\"extra\":\"yes\"") != string::npos, "new profile key merged cleanly");
   }
 
   // 3. Direct DeleteProfileOnIo under chmod 000 profiles/ (Astra R2 P1 #1b):
@@ -1921,22 +1892,12 @@ int main() {
     auto dir = base_tmp / "direct_delete_perm";
     std::filesystem::create_directories(dir / "profiles");
     base::FilePath root(dir);
-    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
-                     D{{"id", "ghost"}, {"profileId", "Ghost"}}}}};
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(g)),
-           "seed direct_delete global.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(
-               root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"),
-           "seed direct_delete Ghost.json");
-
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}, D{{"id", "ghost"}, {"profileId", "Ghost"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed direct_delete global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"), "seed direct_delete Ghost.json");
     Store s;
-    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::none);
-    auto res = s.DeleteProfileOnIo(root, "Ghost", "Default");
-    std::filesystem::permissions(dir / "profiles",
-                                 std::filesystem::perms::owner_all);
-    Expect(!res.ok && res.error == "disk_delete_failed",
-           "direct DeleteProfileOnIo under chmod 000 profiles/ fails closed");
+    auto res = with_locked(dir / "profiles", [&] { return s.DeleteProfileOnIo(root, "Ghost", "Default"); });
+    Expect(!res.ok && res.error == "disk_delete_failed", "direct DeleteProfileOnIo under chmod 000 profiles/ fails closed");
     Expect(std::filesystem::exists(dir / "profiles" / "Ghost.json"),
            "Ghost.json still exists on disk");
     Expect(ReadFileText(dir / "global.json").find("Ghost") != string::npos,
@@ -2173,46 +2134,38 @@ int main() {
     auto cb_rb_ok = s_ok_rb.DispatchDeleteReply("Ghost", reinterpret_cast<uintptr_t>(&origin_ok_rb), false, std::move(io_rb_ok));
     g_host_write_reply(&origin_ok_rb, 1, cb_rb_ok->ok, cb_rb_ok->version, cb_rb_ok->error, cb_rb_ok->applied.Clone());
     Expect(cb_rb_ok->called && !cb_rb_ok->ok && cb_rb_ok->version == 0 && s_ok_rb.version_ == 0 && s_ok_rb.change_callbacks_.events.empty() && origin_ok_rb.events == 0 && peer_ok_rb.events == 0 && origin_ok_rb.rejects == 1 && origin_ok_rb.resolves == 0, "successful rollback keeps version and emits 0 notifications to both hosts");
-    Store s_fail_rb;
-    DualHostStandIn origin_fail_rb, peer_fail_rb;
+    auto deliver_rb = [&](Store& st, DualHostStandIn& orig, DualHostStandIn& peer, const auto& cb, const char* msg) {
+      orig.EmitSharedStateChange(st.change_callbacks_.events[0].first, st.change_callbacks_.events[0].second);
+      peer.EmitSharedStateChange(st.change_callbacks_.events[0].first, st.change_callbacks_.events[0].second);
+      g_host_write_reply(&orig, 1, cb->ok, cb->version, cb->error, cb->applied.Clone());
+      Expect(orig.events == 1 && peer.events == 1 && orig.rejects == 1 && orig.resolves == 0, msg);
+    };
+    Store s_fail_rb; DualHostStandIn origin_fail_rb, peer_fail_rb;
     std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
-    base::g_write_call_count = 0;
-    base::g_fail_write_on_call = 2;
+    base::g_write_call_count = 0; base::g_fail_write_on_call = 2;
     auto io_rb_fail = s_fail_rb.DeleteProfileOnIo(root, "Ghost", "Default");
     base::g_fail_write_on_call = 0;
     std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_all);
     Expect(!io_rb_fail.ok && io_rb_fail.error == "disk_delete_failed" && io_rb_fail.global_updated, "failed rollback preserves global_updated=true on IoWriteResult");
     auto cb_rb_fail = s_fail_rb.DispatchDeleteReply("Ghost", reinterpret_cast<uintptr_t>(&origin_fail_rb), false, std::move(io_rb_fail));
-    Expect(cb_rb_fail->called && !cb_rb_fail->ok && cb_rb_fail->version == 1 && s_fail_rb.version_ == 1, "failed rollback bumps version while reporting failure to caller");
-    Expect(s_fail_rb.change_callbacks_.events.size() == 1 && s_fail_rb.change_callbacks_.events[0].first == 0 && *s_fail_rb.change_callbacks_.events[0].second.FindString("scope") == "global", "failed rollback broadcasts scope=global with origin=0");
-    origin_fail_rb.EmitSharedStateChange(s_fail_rb.change_callbacks_.events[0].first, s_fail_rb.change_callbacks_.events[0].second);
-    peer_fail_rb.EmitSharedStateChange(s_fail_rb.change_callbacks_.events[0].first, s_fail_rb.change_callbacks_.events[0].second);
-    g_host_write_reply(&origin_fail_rb, 1, cb_rb_fail->ok, cb_rb_fail->version, cb_rb_fail->error, cb_rb_fail->applied.Clone());
-    Expect(origin_fail_rb.events == 1 && peer_fail_rb.events == 1 && origin_fail_rb.rejects == 1 && origin_fail_rb.resolves == 0, "both originating host and peer host receive committed global patch while origin request rejects");
+    Expect(cb_rb_fail->called && !cb_rb_fail->ok && cb_rb_fail->version == 1 && s_fail_rb.version_ == 1 && s_fail_rb.change_callbacks_.events.size() == 1 && s_fail_rb.change_callbacks_.events[0].first == 0 && *s_fail_rb.change_callbacks_.events[0].second.FindString("scope") == "global", "failed rollback bumps version and broadcasts scope=global with origin=0");
+    deliver_rb(s_fail_rb, origin_fail_rb, peer_fail_rb, cb_rb_fail, "both originating host and peer host receive committed global patch while origin request rejects");
     Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "re-seed global.json for reconcile rollback-failed probe");
     Store s_rec_fail; DualHostStandIn origin_rec_fail, peer_rec_fail;
     std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec); base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto io_rec_fail = s_rec_fail.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default"); base::g_fail_write_on_call = 0; std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_all);
     Expect(!io_rec_fail.ok && io_rec_fail.error == "disk_delete_failed" && io_rec_fail.global_updated, "ReconcileOrphanedProfilesOnIo surfaces step.global_updated on failed rollback");
     auto cb_rec_fail = s_rec_fail.DispatchReconcileReply(reinterpret_cast<uintptr_t>(&origin_rec_fail), std::move(io_rec_fail));
     Expect(cb_rec_fail->called && !cb_rec_fail->ok && cb_rec_fail->version == 1 && s_rec_fail.change_callbacks_.events.size() == 1 && s_rec_fail.change_callbacks_.events[0].first == 0 && *s_rec_fail.change_callbacks_.events[0].second.FindString("scope") == "global", "ReconcileOrphanedProfiles reply broadcasts committed global delta with origin=0 on failed rollback");
-    origin_rec_fail.EmitSharedStateChange(s_rec_fail.change_callbacks_.events[0].first, s_rec_fail.change_callbacks_.events[0].second);
-    peer_rec_fail.EmitSharedStateChange(s_rec_fail.change_callbacks_.events[0].first, s_rec_fail.change_callbacks_.events[0].second);
-    g_host_write_reply(&origin_rec_fail, 1, cb_rec_fail->ok, cb_rec_fail->version, cb_rec_fail->error, cb_rec_fail->applied.Clone());
-    Expect(origin_rec_fail.events == 1 && peer_rec_fail.events == 1 && origin_rec_fail.rejects == 1 && origin_rec_fail.resolves == 0, "ReconcileOrphanedProfiles partial commit reaches both origin and peer hosts");
+    deliver_rb(s_rec_fail, origin_rec_fail, peer_rec_fail, cb_rec_fail, "ReconcileOrphanedProfiles partial commit reaches both origin and peer hosts");
   }
 #endif
   {
     Store s_perm;
-    Store::IoWriteResult ok_res;
-    ok_res.ok = true;
-    auto r1 = s_perm.DispatchDeleteReply("P1", 1, false, std::move(ok_res));
-    Expect(r1->called && r1->ok && s_perm.change_callbacks_.events.size() == 1, "legacy DeleteProfile broadcast emitted");
-    Expect(s_perm.change_callbacks_.events[0].second.FindBool("permanent") == false, "legacy DeleteProfile broadcasts permanent=false");
-    Store::IoWriteResult ok_res2;
-    ok_res2.ok = true;
-    auto r2 = s_perm.DispatchDeleteReply("P2", 2, true, std::move(ok_res2));
-    Expect(r2->called && r2->ok && s_perm.change_callbacks_.events.size() == 2, "permanent DeleteProfile broadcast emitted");
-    Expect(s_perm.change_callbacks_.events[1].second.FindBool("permanent") == true, "Chromium DeleteProfile broadcasts permanent=true");
+    for (int i = 0; i < 2; ++i) {
+      Store::IoWriteResult ok_res; ok_res.ok = true;
+      auto r = s_perm.DispatchDeleteReply(i == 0 ? "P1" : "P2", i + 1, i == 1, std::move(ok_res));
+      Expect(r->called && r->ok && s_perm.change_callbacks_.events.size() == static_cast<size_t>(i + 1) && s_perm.change_callbacks_.events[i].second.FindBool("permanent") == (i == 1), "DeleteProfile broadcasts explicit permanent flag");
+    }
   }
 
   const double kSyncNow = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -2349,6 +2302,51 @@ int main() {
     put_j(mf_dir / "global.json", D{{"spaces", L{D{{"id", "s1"}, {"profileId", "FreshOwn"}, {"name", "S1"}}, D{{"id", "s2"}, {"profileId", "FreshOwn"}, {"name", "S2"}}}}});
     base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto smf_res = smf.MoveSpaceIntoFolderOnIo(base::FilePath(mf_dir), "s1", "s2", "fld-new"); const int smf_wc = base::g_write_call_count; base::g_fail_write_on_call = 0;
     Expect(!smf_res.ok && smf_res.error == "global_update_failed" && smf_wc == 2 && !smf_res.left_changed && !std::filesystem::exists(mf_dir / "profiles" / "FreshOwn.json") && smf.io_profile_status_["FreshOwn"] == Store::FileStatus::kNotFound, "MoveSpaceIntoFolderOnIo kNotFound rollback deletes created profile on global_update_failed");
+
+    // pinnedTabs remove tombstone receipt + atomic ifTombstone CAS (2b-2-store).
+    auto pt_dir = mk_dir("sync_pin_tombstone_cas"), pdup_dir = mk_dir("sync_pin_tomb_dup"), psat_dir = mk_dir("sync_pin_tomb_sat");
+    base::FilePath pt_root(pt_dir), pdup_root(pdup_dir), psat_root(psat_dir); Store spt, spdup, spsat;
+    const double kMaxSafe = static_cast<double>(zan::kSyncMaxSafeJsonInt);
+    put_j(pt_dir / "global.json", D{{"spaces", L{D{{"id", "sp1"}, {"profileId", "Default"}, {"name", "S1"}}}}});
+    put_j(pt_dir / "profiles" / "Default.json", D{{"pinnedTabs", L{D{{"id", "p-1"}, {"url", "https://p1.test"}, {"spaceId", "sp1"}, {"updated_at_ms", kSyncNow}}, D{{"id", "p-live"}, {"url", "https://live.test"}, {"spaceId", "sp1"}, {"updated_at_ms", kSyncNow}}}}});
+    put_j(psat_dir / "global.json", D{{"spaces", L{D{{"id", "sp1"}, {"profileId", "Default"}, {"name", "S1"}}}}});
+    put_j(psat_dir / "profiles" / "Default.json", D{{"pinnedTabs", L{D{{"id", "p-sat"}, {"url", "https://sat.test"}, {"spaceId", "sp1"}, {"updated_at_ms", kMaxSafe - 1.0}}}}});
+    put_j(pdup_dir / "profiles" / "Default.json", D{{"syncTombstones", D{{"pinnedTabs", L{D{{"id", "p-dup"}, {"deleted_at_ms", 1000.0}, {"updated_at_ms", 0.0}}, D{{"id", "p-dup"}, {"deleted_at_ms", 1000.0}, {"updated_at_ms", 1001.0}}}}}}});
+    auto has_id = [](const L* l, const char* s) { return l && l->size() == 1 && (*l)[0].GetIfString() && *(*l)[0].GetIfString() == s; };
+    auto tomb_of = [](const Store::IoWriteResult& r, const char* id) -> const D* { const D* m = r.effective_patch.FindDict("__removedTombstone_pinnedTabs"); return m ? m->FindDict(id) : nullptr; };
+    auto pin_ins = [&](Store& st, const base::FilePath& rt, const char* id, const char* url, D opts) { opts.Set("insert", L{D{{"id", id}, {"url", url}, {"spaceId", "sp1"}}}); return st.WriteProfileOnIo(rt, "Default", D{{"__ops", D{{"pinnedTabs", std::move(opts)}}}}); };
+    auto pin_rm = [&](Store& st, const base::FilePath& rt, const char* id) { return st.WriteProfileOnIo(rt, "Default", D{{"__ops", D{{"pinnedTabs", D{{"remove", L{id}}}}}}}); };
+    auto p_rm1 = pin_rm(spt, pt_root, "p-1"); const D* pt1 = tomb_of(p_rm1, "p-1");
+    Expect(p_rm1.ok && pt1 != nullptr && pt1->FindDouble("deleted_at_ms").value_or(0.0) > 0.0 && pt1->contains("updated_at_ms"), "pinnedTabs remove returns __removedTombstone_pinnedTabs receipt");
+    auto sk1 = pin_ins(spt, pt_root, "p-1", "https://p1.test", D{{"skipTombstoned", true}, {"requireLiveSpace", true}});
+    Expect(sk1.ok && !sk1.wrote_profile && has_id(sk1.effective_patch.FindList("__tombstoned_pinnedTabs"), "p-1"), "skipTombstoned skips tombstoned pin");
+    auto cas1 = pin_ins(spt, pt_root, "p-1", "https://p1.test", D{{"skipTombstoned", true}, {"requireLiveSpace", true}, {"ifTombstone", pt1->Clone()}}); const L* pl1 = spt.io_profiles_["Default"].FindList("pinnedTabs");
+    Expect(cas1.ok && cas1.wrote_profile && has_id(cas1.effective_patch.FindList("__inserted_pinnedTabs"), "p-1") && pl1 != nullptr, "exact ifTombstone CAS inserts p-1");
+    double u1_ms = 0.0; for (const auto& v : *pl1) if (zan::TextOf(v, "id") == "p-1") u1_ms = v.GetDict().FindDouble("updated_at_ms").value_or(0.0);
+    bool has_p1_tomb = false; if (const D* st1 = spt.io_profiles_["Default"].FindDict("syncTombstones")) if (const L* tl1 = st1->FindList("pinnedTabs")) for (const auto& v : *tl1) if (zan::TextOf(v, "id") == "p-1") has_p1_tomb = true;
+    Expect(u1_ms > pt1->FindDouble("deleted_at_ms").value_or(0.0) && !has_p1_tomb, "ifTombstone CAS strictly advances updated_at_ms and clears p-1 tombstone");
+    auto p_rm2 = pin_rm(spt, pt_root, "p-1"); const D* pt2 = tomb_of(p_rm2, "p-1"); Expect(p_rm2.ok && pt2 != nullptr, "D2 remove emits new tombstone receipt");
+    auto rep1 = pin_ins(spt, pt_root, "p-1", "https://p1.test", D{{"skipTombstoned", true}, {"ifTombstone", pt1->Clone()}});
+    Expect(rep1.ok && !rep1.wrote_profile && has_id(rep1.effective_patch.FindList("__tombstoned_pinnedTabs"), "p-1"), "D1->U->D2 replay of D1 receipt fails closed with __tombstoned_pinnedTabs");
+    spsat.EnsureProfileLoadedOnIo(psat_root, "Default");
+    const L* pre_sat_pl = spsat.io_profiles_["Default"].FindList("pinnedTabs");
+    Expect(pre_sat_pl && pre_sat_pl->size() == 1 && (*pre_sat_pl)[0].GetDict().FindDouble("updated_at_ms").value_or(0.0) == kMaxSafe - 1.0, "p-sat starts at M - 1 before remove");
+    auto rm_sat = pin_rm(spsat, psat_root, "p-sat");
+    const D* t_sat = tomb_of(rm_sat, "p-sat");
+    const L* disk_sat_tl = spsat.io_profiles_["Default"].FindDict("syncTombstones") ? spsat.io_profiles_["Default"].FindDict("syncTombstones")->FindList("pinnedTabs") : nullptr;
+    Expect(rm_sat.ok && t_sat && t_sat->FindDouble("deleted_at_ms").value_or(0.0) == kMaxSafe && t_sat->FindDouble("updated_at_ms").value_or(-1.0) == 0.0 && disk_sat_tl && disk_sat_tl->size() == 1 && (*disk_sat_tl)[0].GetDict().FindDouble("deleted_at_ms").value_or(0.0) == kMaxSafe && (*disk_sat_tl)[0].GetDict().FindDouble("updated_at_ms").value_or(0.0) == 0.0, "M-1 remove saturates receipt and disk tombstone at (M, 0)");
+    auto rep_sat = pin_ins(spsat, psat_root, "p-sat", "https://sat.test", D{{"skipTombstoned", true}, {"ifTombstone", t_sat->Clone()}});
+    Expect(rep_sat.ok && !rep_sat.wrote_profile && has_id(rep_sat.effective_patch.FindList("__tombstoned_pinnedTabs"), "p-sat"), "saturated M tombstone blocks ifTombstone CAS replay");
+    auto dup1 = pin_ins(spdup, pdup_root, "p-dup", "https://dup.test", D{{"skipTombstoned", true}, {"ifTombstone", D{{"deleted_at_ms", 1000.0}, {"updated_at_ms", 0.0}}}});
+    auto nt1 = pin_ins(spt, pt_root, "p-new", "https://new.test", D{{"skipTombstoned", true}, {"ifTombstone", pt2->Clone()}});
+    auto bad1 = pin_ins(spt, pt_root, "p-1", "https://p1.test", D{{"skipTombstoned", true}, {"ifTombstone", D{{"deleted_at_ms", 0.0}, {"updated_at_ms", 0.0}}}});
+    auto nsk1 = pin_ins(spt, pt_root, "p-1", "https://p1.test", D{{"ifTombstone", pt2->Clone()}});
+    auto ex1 = pin_ins(spt, pt_root, "p-live", "https://live.test", D{{"skipTombstoned", true}, {"ifTombstone", pt2->Clone()}});
+    const L* ex1_l = ex1.effective_patch.FindList("__existing_pinnedTabs");
+    Expect(dup1.ok && !dup1.wrote_profile && has_id(dup1.effective_patch.FindList("__tombstoned_pinnedTabs"), "p-dup"), "duplicate tombstone rejects ifTombstone CAS");
+    Expect(nt1.ok && !nt1.wrote_profile && has_id(nt1.effective_patch.FindList("__skipped_pinnedTabs"), "p-new") && !nt1.effective_patch.FindList("__tombstoned_pinnedTabs"), "absent tombstone skips without __tombstoned_pinnedTabs");
+    Expect(!bad1.ok && bad1.error == "invalid_if_tombstone" && !nsk1.ok && nsk1.error == "invalid_insert", "invalid ifTombstone and missing skipTombstoned fail closed");
+    Expect(ex1.ok && !ex1.wrote_profile && ex1_l && ex1_l->size() == 1 && zan::TextOf((*ex1_l)[0], "id") == "p-live", "existing live row returns __existing_pinnedTabs");
   }
 
   std::filesystem::remove_all(base_tmp, ec);
