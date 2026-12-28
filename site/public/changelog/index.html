@@ -31,6 +31,23 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.6">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.6</span>
+        <time class="cl-date" datetime="2026-12-28">December 28, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Air Traffic Control link routing, Windows shortcut recording fix, Peek polish, and Split View drag reliability</h2>
+      <ul class="cl-items">
+        <li><strong>Air Traffic Control link routing</strong>: Adds an Air Traffic Control rule engine and a management section in <strong>Settings → General</strong> to route external links opened from other apps on macOS and Windows into the Space or Profile matching your rules.</li>
+        <li><strong>Windows custom shortcut recording</strong>: Routes keyboard chords directly to the native Settings recorder on Windows so custom shortcuts can be recorded reliably without falling through to browser commands.</li>
+        <li><strong>Windows Peek header accessibility &amp; status bubble polish</strong>: Makes Peek header buttons reachable by Windows screen readers and clears the link-hover status address bar as Peek opens.</li>
+        <li><strong>Native GPU UI upgrade &amp; Split View drag fix</strong>: Upgrades the native GPU UI toolchain to Invar <code>90c8a437</code> and Pion <code>v0.2.4</code>, fixing Split View drag-and-drop reliability.</li>
+        <li><strong>Optional Sync foundations</strong>: Adds cross-window pinned-tab transaction handling, pin/archive write guards, rollback helpers, and profile/space cleanup lifecycles (Sync remains off by default).</li>
+        <li><strong>Updater &amp; release infrastructure</strong>: Upgrades the updater's <code>zstd</code> dependency to <code>v0.3.3</code>, documents the 12-hour desktop-only release policy with host-change extended smoke enforcement, and expands real-window smoke coverage.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.5">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.5</span>
