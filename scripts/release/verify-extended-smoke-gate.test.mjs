@@ -1,0 +1,297 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  ALLOWED_CI_WORKFLOW_PATH,
+  REQUIRED_EXTENDED_SMOKE_JOBS,
+  decodeLatestJsonEngineVersion,
+  evaluateExtendedSmokeRun,
+  main,
+  verifyExtendedSmokeGate,
+} from "./verify-extended-smoke-gate.mjs";
+
+const HEAD_SHA = "a".repeat(40);
+const OTHER_SHA = "b".repeat(40);
+const LIVE_ENGINE = "0.6.4-m159.0.8154.113";
+const NEXT_ENGINE = "0.6.5-m159.0.8154.113";
+const VALID_ED25519_SIG_B64 = Buffer.alloc(64, 0x42).toString("base64");
+
+function encodeSignedLatest(manifestObj, overrides = {}) {
+  const payload = { schemaVersion: 1, ...manifestObj };
+  return JSON.stringify({
+    schemaVersion: 1,
+    signed: Buffer.from(JSON.stringify(payload), "utf8").toString("base64"),
+    sigs: [{ keyId: "zan-rel-2026-01", sig: VALID_ED25519_SIG_B64 }],
+    ...overrides,
+  });
+}
+
+function makeAllGreenJobs(extraJobs = []) {
+  return [
+    ...REQUIRED_EXTENDED_SMOKE_JOBS.map((name) => ({ name, status: "completed", conclusion: "success" })),
+    { name: "Mobile iOS (Simulator)", status: "completed", conclusion: "skipped" },
+    ...extraJobs,
+  ];
+}
+
+function makeGhRunner({
+  runId = "888001",
+  workflowName = "CI (Native UI & Updater)",
+  workflowPath = ALLOWED_CI_WORKFLOW_PATH,
+  headSha = HEAD_SHA,
+  headRepo = "AFK-surf/zan",
+  status = "completed",
+  conclusion = "success",
+  attempt = 1,
+  jobs = makeAllGreenJobs(),
+} = {}) {
+  return (cmd, args) => {
+    assert.equal(cmd, "gh");
+    assert.equal(args[0], "api");
+    if (args[1] === `repos/AFK-surf/zan/actions/runs/${runId}`) {
+      return JSON.stringify({
+        id: Number(runId),
+        name: workflowName,
+        path: workflowPath,
+        head_sha: headSha,
+        head_repository: { full_name: headRepo },
+        status,
+        conclusion,
+        run_attempt: attempt,
+      });
+    }
+    if (args[1].startsWith(`repos/AFK-surf/zan/actions/runs/${runId}/attempts/${attempt}/jobs`)) {
+      return JSON.stringify({ total_count: jobs.length, jobs });
+    }
+    throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+  };
+}
+
+describe("verify-extended-smoke-gate", () => {
+  it("decodes formal signed latest.json envelope (schemaVersion/signed/sigs) and rejects bare, unsigned, or malformed base64 payloads", async () => {
+    const raw = encodeSignedLatest({ version: "0.6.4", engineVersion: LIVE_ENGINE });
+    assert.equal(decodeLatestJsonEngineVersion(raw), LIVE_ENGINE);
+
+    assert.throws(() => decodeLatestJsonEngineVersion("{not-json"), /malformed JSON/);
+    // Bare unsigned object without envelope
+    assert.throws(() => decodeLatestJsonEngineVersion(JSON.stringify({ engineVersion: LIVE_ENGINE })), /schemaVersion must be 1/);
+    // Missing sigs (or legacy fake 'signature' field)
+    assert.throws(
+      () =>
+        decodeLatestJsonEngineVersion(
+          JSON.stringify({
+            schemaVersion: 1,
+            signed: Buffer.from(JSON.stringify({ schemaVersion: 1, engineVersion: LIVE_ENGINE }), "utf8").toString("base64"),
+            signature: "fake-sig",
+          }),
+        ),
+      /non-empty 'sigs' array/,
+    );
+    assert.throws(() => decodeLatestJsonEngineVersion(encodeSignedLatest({ engineVersion: LIVE_ENGINE }, { sigs: [] })), /non-empty 'sigs' array/);
+    // Illegal base64 '!' prefix in signed payload or sigs[0].sig
+    const validSigned = Buffer.from(JSON.stringify({ schemaVersion: 1, engineVersion: LIVE_ENGINE }), "utf8").toString("base64");
+    assert.throws(
+      () => decodeLatestJsonEngineVersion(encodeSignedLatest({ engineVersion: LIVE_ENGINE }, { signed: `!${validSigned}` })),
+      /'signed' must be valid canonical base64/,
+    );
+    assert.throws(
+      () =>
+        decodeLatestJsonEngineVersion(
+          encodeSignedLatest({ engineVersion: LIVE_ENGINE }, { sigs: [{ keyId: "zan-rel-2026-01", sig: `!${VALID_ED25519_SIG_B64}` }] }),
+        ),
+      /'sigs\[0\]\.sig' must be valid canonical base64/,
+    );
+    // Missing engineVersion inside signed manifest
+    assert.throws(() => decodeLatestJsonEngineVersion(encodeSignedLatest({ version: "0.6.4" })), /missing non-empty engineVersion/);
+
+    // Verify verifyExtendedSmokeGate fails closed on all malformed envelopes via fetchImpl
+    for (const [label, body, errRe] of [
+      ["bare unsigned object", JSON.stringify({ engineVersion: LIVE_ENGINE }), /schemaVersion must be 1/],
+      ["missing sigs", encodeSignedLatest({ engineVersion: LIVE_ENGINE }, { sigs: undefined }), /non-empty 'sigs' array/],
+      ["illegal base64 ! prefix", encodeSignedLatest({ engineVersion: LIVE_ENGINE }, { signed: `!${validSigned}` }), /valid canonical base64/],
+    ]) {
+      await assert.rejects(
+        () =>
+          verifyExtendedSmokeGate(
+            { candidateEngineVersion: LIVE_ENGINE, expectedHeadSha: HEAD_SHA },
+            {
+              run: () => { throw new Error("should not call gh"); },
+              fetchImpl: async () => new Response(body, { status: 200 }),
+            },
+          ),
+        errRe,
+        label,
+      );
+    }
+  });
+
+  it("skips gate cleanly when live and candidate engineVersion match (both injected and via live latest.json fetch)", async () => {
+    let ghCalled = false;
+    const resInjected = await verifyExtendedSmokeGate(
+      {
+        liveEngineVersion: LIVE_ENGINE,
+        candidateEngineVersion: LIVE_ENGINE,
+        expectedHeadSha: HEAD_SHA,
+      },
+      { run: () => { ghCalled = true; return ""; } },
+    );
+    assert.equal(resInjected.required, false);
+    assert.equal(resInjected.passed, true);
+    assert.equal(resInjected.skipped, true);
+    assert.match(resInjected.reason, /engineVersion unchanged/);
+    assert.equal(ghCalled, false);
+
+    const resFetched = await verifyExtendedSmokeGate(
+      {
+        candidateEngineVersion: LIVE_ENGINE,
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        run: () => { ghCalled = true; return ""; },
+        fetchImpl: async () => new Response(encodeSignedLatest({ version: "0.6.4", engineVersion: LIVE_ENGINE }), { status: 200 }),
+      },
+    );
+    assert.equal(resFetched.skipped, true);
+    assert.equal(resFetched.liveEngineVersion, LIVE_ENGINE);
+    assert.equal(ghCalled, false);
+  });
+
+  it("passes when engineVersion changed and full CI run (CI or CI (Native UI & Updater)) succeeded with all 5 required jobs green and 0 non-success/skipped jobs", async () => {
+    for (const workflowName of ["CI", "CI (Native UI & Updater)"]) {
+      const res = await verifyExtendedSmokeGate(
+        {
+          liveEngineVersion: LIVE_ENGINE,
+          candidateEngineVersion: NEXT_ENGINE,
+          extendedSmokeRunId: "888001",
+          expectedHeadSha: HEAD_SHA,
+        },
+        { run: makeGhRunner({ workflowName }) },
+      );
+      assert.equal(res.required, true);
+      assert.equal(res.passed, true);
+      assert.equal(res.skipped, false);
+      assert.equal(res.workflowName, workflowName);
+      assert.equal(res.headSha, HEAD_SHA);
+      assert.equal(res.totalJobs, 6);
+    }
+
+    const logs = [];
+    const code = await main(
+      [
+        "--expected-head-sha", HEAD_SHA,
+        "--live-engine-version", LIVE_ENGINE,
+        "--candidate-engine-version", NEXT_ENGINE,
+        "--extended-smoke-run-id", "888001",
+      ],
+      { run: makeGhRunner(), log: (line) => logs.push(line) },
+    );
+    assert.equal(code, 0);
+    assert.match(logs[0], /EXTENDED_SMOKE_GATE_OK/);
+  });
+
+  it("rejects counterexample 1: cancelled overall run where 4/4 browser jobs are green but Mobile is cancelled and Integration Required failed", async () => {
+    const jobs = [
+      { name: "Browser darwin-arm64 / desktop", status: "completed", conclusion: "success" },
+      { name: "Browser darwin-arm64 / extended_smoke", status: "completed", conclusion: "success" },
+      { name: "Browser win32-x64 / desktop", status: "completed", conclusion: "success" },
+      { name: "Browser win32-x64 / extended_smoke", status: "completed", conclusion: "success" },
+      { name: "Mobile Android", status: "completed", conclusion: "cancelled" },
+      { name: "Integration Required", status: "completed", conclusion: "failure" },
+    ];
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888001",
+            expectedHeadSha: HEAD_SHA,
+          },
+          { run: makeGhRunner({ conclusion: "cancelled", jobs }) },
+        ),
+      /conclusion="cancelled"[\s\S]*Integration Required[\s\S]*Mobile Android/,
+    );
+  });
+
+  it("rejects counterexample 2: win32-x64 / extended_smoke skipped even if overall run succeeded", async () => {
+    const jobs = makeAllGreenJobs().map((j) =>
+      j.name === "Browser win32-x64 / extended_smoke" ? { ...j, conclusion: "skipped" } : j,
+    );
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888001",
+            expectedHeadSha: HEAD_SHA,
+          },
+          { run: makeGhRunner({ jobs }) },
+        ),
+      /Browser win32-x64 \/ extended_smoke.*conclusion=skipped/,
+    );
+  });
+
+  it("rejects counterexample 3: headSha mismatch", async () => {
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888001",
+            expectedHeadSha: HEAD_SHA,
+          },
+          { run: makeGhRunner({ headSha: OTHER_SHA }) },
+        ),
+      /head_sha mismatch/,
+    );
+  });
+
+  it("rejects counterexample 4: engineVersion changed without --extended-smoke-run-id", async () => {
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            expectedHeadSha: HEAD_SHA,
+          },
+          { run: () => { throw new Error("should not call gh"); } },
+        ),
+      /engineVersion changed.*--extended-smoke-run-id/,
+    );
+  });
+
+  it("rejects wrong workflow name/path and any non-success/skipped job", () => {
+    const wrongWorkflow = evaluateExtendedSmokeRun({
+      runData: {
+        id: 1,
+        name: "Nightly",
+        path: ".github/workflows/nightly.yml",
+        head_sha: HEAD_SHA,
+        status: "completed",
+        conclusion: "success",
+      },
+      jobs: makeAllGreenJobs(),
+      expectedHeadSha: HEAD_SHA,
+    });
+    assert.equal(wrongWorkflow.ok, false);
+    assert.ok(wrongWorkflow.errors.some((e) => /workflow name/.test(e)));
+    assert.ok(wrongWorkflow.errors.some((e) => /workflow path/.test(e)));
+
+    const failedAuxiliary = evaluateExtendedSmokeRun({
+      runData: {
+        id: 2,
+        name: "CI",
+        path: ALLOWED_CI_WORKFLOW_PATH,
+        head_sha: HEAD_SHA,
+        status: "completed",
+        conclusion: "success",
+      },
+      jobs: makeAllGreenJobs([{ name: "Extra Lint", status: "completed", conclusion: "failure" }]),
+      expectedHeadSha: HEAD_SHA,
+    });
+    assert.equal(failedAuxiliary.ok, false);
+    assert.ok(failedAuxiliary.errors.some((e) => /Extra Lint/.test(e)));
+  });
+});

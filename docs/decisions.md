@@ -184,6 +184,16 @@ Rules:
 - **Why**: Maintaining two parallel native UI rendering paths caused recurring behavioral drift (such as `#1488` hover-flyout drag breakage and missing popup acrylic on Remote surfaces), added 13 MB of redundant Windows binary payload (`zan_invar_shell.dll`), and slowed shipping by requiring every feature and bug fix to preserve dual lifecycles. All remaining Windows surfaces (Windows DRM container unified onto `DrmWebViewContainerHost` while retiring `ZanDrmInvarSurface` in `#1500`, `ZanContextMenuWidget` in `#1501`, and Win11 rounded acrylic backdrops in `#1506`) now run natively on Remote GPU.
 - **Consequences**: Single Remote GPU UI architecture across both desktop platforms, ~13 MB smaller Windows payloads, and simpler host/CI lifecycles. Machines with hardware acceleration forcibly disabled (`--disable-gpu` or disabled GPU compositing) fail open to Chromium's native top toolbar instead of a legacy Invar shell.
 
+## ADR-018 — 12-hour automatic desktop releases (macOS + Windows)
+
+- **Status**: Accepted (owner-approved on 2026-12-28T10:40Z) · **Date**: 2026-12-28 · **Ref**: `AGENTS.md`, `docs/release-policy.md`, `scripts/release/release-cut.mjs`, `scripts/release/verify-extended-smoke-gate.mjs`
+- **Decision**: Peng Xiao grants standing authorization for **desktop-only (macOS + Windows) automatic releases every 12 hours (`06:30` / `18:30 Asia/Shanghai`)**, excluding commits that only touch `mobile/**` (mobile does not auto-release):
+  - **Direct 100% publish once every gate is green**: When all mandatory release gates pass — including dual-platform `extended_smoke` full-run `success` whenever `engineVersion` changes (`scripts/release/verify-extended-smoke-gate.mjs`), signed dry-run verification (`publish_release=false`, `require_win_signing=true`, 4-artifact SHA-256, macOS notarization, and Windows Authenticode), required special-item receipts, and the North Star consecutive-waiver ceiling (≤2 consecutive releases) — publish directly at `rollout_percent=100` without sending a routine release confirmation card.
+  - **Escalation boundary**: Interrupt the owner only for P0/STOP-SHIP blockers, expired credentials (e.g., `gcloud` OAuth, signing/notarization, or Sentry tokens), a 3rd consecutive release waiver, or irreversible product/visual tradeoffs.
+  - **Unchanged boundaries**: Non-authorized release flows, mobile releases, and live rollout/pause mutations (`--set-live-rollout` via `set-live-rollout.yml`) continue to require explicit owner approval; no verification or signing gate is relaxed.
+- **Why**: Twice-daily desktop releases with green automated gates previously stalled waiting on repetitive manual confirmation cards without adding safety beyond the repository's mechanical gates.
+- **Consequences**: Desktop users receive fixes on a predictable 12-hour cadence with full mechanical enforcement in `release-cut.mjs` and `verify-extended-smoke-gate.mjs`; owner attention is reserved for real blockers, credential renewals, repeated waivers, and irreversible product decisions.
+
 ## PDR-001 — Headerless Arc-style Peek card + floating right 3-disc rail
 
 - **Status**: Superseded by PDR-013 · **Date**: 2026-12-16 · **Ref**: `c4454a2a` (#620)
