@@ -183,6 +183,7 @@ class ZanSharedStore {
     IoWriteResult& operator=(IoWriteResult&&);
     ~IoWriteResult();
     bool ok = false;
+    bool wrote_profile = false;
     std::string error;
     base::DictValue effective_patch;
     bool global_updated = false;

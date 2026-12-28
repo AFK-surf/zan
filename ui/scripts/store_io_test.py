@@ -774,6 +774,7 @@ struct ZanSharedStore {
   enum class FileStatus { kOk, kNotFound, kError };
   struct IoWriteResult {
     bool ok = false;
+    bool wrote_profile = false;
     string error;
     base::DictValue effective_patch;
     bool global_updated = false;
@@ -1103,50 +1104,29 @@ int main() {
     style = zan::BoostConfigFromDict(D{{"customCss", ""}}, &style);
     Expect(style.custom_css.empty(), "explicit empty CSS clears existing text");
   }
-  const auto base_tmp =
-      std::filesystem::temp_directory_path() / "zan_store_io_test";
-  std::error_code ec;
-  std::filesystem::remove_all(base_tmp, ec);
-  std::filesystem::create_directories(base_tmp);
-
+  const auto base_tmp = std::filesystem::temp_directory_path() / "zan_store_io_test";
+  std::error_code ec; std::filesystem::remove_all(base_tmp, ec); std::filesystem::create_directories(base_tmp);
   // An omitted CSS field must survive a style write dispatched by another window.
   {
-    auto dir = base_tmp / "boost_css";
-    base::FilePath root(dir);
-    Store store;
-    auto write = [&](D boost) {
-      D patch{{"__ops", D{{"boosts", D{{"upsert", L{std::move(boost)}}}}}}};
-      return store.DispatchWriteReply(
-          "Default", store.WriteProfileOnIo(root, "Default", std::move(patch)));
-    };
-    Expect(write(D{{"host", "example.test"}, {"customCss", "p {}"}})->ok,
-           "seed saved CSS");
-    Expect(write(D{{"host", "example.test"}, {"customCss", "b {}"}})->ok,
-           "second window changes the CSS");
+    auto dir = base_tmp / "boost_css"; base::FilePath root(dir); Store store;
+    auto write = [&](D boost) { return store.DispatchWriteReply("Default", store.WriteProfileOnIo(root, "Default", D{{"__ops", D{{"boosts", D{{"upsert", L{std::move(boost)}}}}}}})); };
+    Expect(write(D{{"host", "example.test"}, {"customCss", "p {}"}})->ok, "seed saved CSS");
+    Expect(write(D{{"host", "example.test"}, {"customCss", "b {}"}})->ok, "second window changes the CSS");
     const auto style = write(D{{"host", "example.test"}, {"colorHex", "#123456"}});
     const auto* saved = style->applied.FindList("boosts")->front().GetIfDict();
-    Expect(style->ok && *saved->FindString("colorHex") == "#123456" &&
-               *saved->FindString("customCss") == "b {}",
-           "omission preserves the newest CSS in the write receipt");
-    Expect(ReadFileText(dir / "profiles" / "Default.json").find("b {}") != string::npos,
-           "omission preserves the newest CSS on disk");
+    Expect(style->ok && *saved->FindString("colorHex") == "#123456" && *saved->FindString("customCss") == "b {}", "omission preserves the newest CSS in the write receipt");
+    Expect(ReadFileText(dir / "profiles" / "Default.json").find("b {}") != string::npos, "omission preserves the newest CSS on disk");
     const auto cleared = write(D{{"host", "example.test"}, {"customCss", ""}});
-    Expect(cleared->ok && cleared->applied.FindList("boosts")->front().GetIfDict()->
-                             FindString("customCss")->empty(),
-           "an explicit empty string clears CSS");
+    Expect(cleared->ok && cleared->applied.FindList("boosts")->front().GetIfDict()->FindString("customCss")->empty(), "an explicit empty string clears CSS");
   }
 
   // Insert-only imports & pinnedTabs concurrency guards on the FIFO writer.
   {
-    auto dir = base_tmp / "arc_assets";
-    base::FilePath root(dir);
-    Store store;
+    auto dir = base_tmp / "arc_assets"; base::FilePath root(dir); Store store;
     auto profile = [&](D op) { return store.DispatchWriteReply("Default", store.WriteProfileOnIo(root, "Default", D{{"__ops", D{{"boosts", std::move(op)}}}})); };
     auto pins_op = [&](D op) { return store.DispatchWriteReply("Default", store.WriteProfileOnIo(root, "Default", D{{"__ops", D{{"pinnedTabs", std::move(op)}}}})); };
     auto global = [&](D ops) { return store.DispatchWriteReply("", store.WriteGlobalOnIo(root, D{{"__ops", std::move(ops)}})); };
-    const D invalid{{"id", "gone"}, {"targetSpaceId", "missing"}};
-    auto ignored = global(D{{"atcRules", D{{"insert", L{invalid}}}}});
-    auto empty = profile(D{{"insert", L{}}});
+    const D invalid{{"id", "gone"}, {"targetSpaceId", "missing"}}; auto ignored = global(D{{"atcRules", D{{"insert", L{invalid}}}}}); auto empty = profile(D{{"insert", L{}}});
     Expect(ignored->called && ignored->ok && ignored->applied.FindList("__inserted_atcRules")->empty(), "orphan ATC skipped with a zero receipt");
     Expect(empty->called && empty->ok && empty->applied.FindList("__inserted_boosts")->empty(), "empty Boost insert acknowledged");
     Expect(!std::filesystem::exists(dir / "global.json") && !std::filesystem::exists(dir / "profiles" / "Default.json"), "no empty files");
@@ -2132,70 +2112,38 @@ int main() {
     // 5d. Astra PR #57 P2 #3 probe: uppercase `.JSON` extension MUST NOT be
     //     falsely claimed deleted by FinalExtension() == ".json", while genuine
     //     lowercase `RealOrphan.json` IS deleted.
-    auto dir4 = base_tmp / "uppercase_ext_probe";
-    std::filesystem::create_directories(dir4 / "profiles");
-    base::FilePath root4(dir4);
-    auto upper_ext = root4.AppendASCII("profiles").AppendASCII("Upper.JSON");
-    auto lower_ext =
-        root4.AppendASCII("profiles").AppendASCII("RealOrphan.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(upper_ext, "{}"),
-           "seed Upper.JSON");
-    Expect(zan::WriteJsonAtomicallyOnIo(lower_ext, "{}"),
-           "seed RealOrphan.json");
-    Store s4;
-    auto res4 = s4.ReconcileOrphanedProfilesOnIo(root4, {"Default"}, "Default");
+    auto dir4 = base_tmp / "uppercase_ext_probe"; std::filesystem::create_directories(dir4 / "profiles"); base::FilePath root4(dir4);
+    auto upper_ext = root4.AppendASCII("profiles").AppendASCII("Upper.JSON"), lower_ext = root4.AppendASCII("profiles").AppendASCII("RealOrphan.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(upper_ext, "{}"), "seed Upper.JSON");
+    Expect(zan::WriteJsonAtomicallyOnIo(lower_ext, "{}"), "seed RealOrphan.json");
+    Store s4; auto res4 = s4.ReconcileOrphanedProfilesOnIo(root4, {"Default"}, "Default");
     Expect(res4.ok, "uppercase ext reconcile succeeds");
-    Expect(!std::filesystem::exists(lower_ext.p),
-           "lowercase RealOrphan.json deleted");
-    Expect(std::filesystem::exists(upper_ext.p),
-           "non-canonical Upper.JSON left untouched (never falsely claimed deleted)");
+    Expect(!std::filesystem::exists(lower_ext.p), "lowercase RealOrphan.json deleted");
+    Expect(std::filesystem::exists(upper_ext.p), "non-canonical Upper.JSON left untouched (never falsely claimed deleted)");
   }
-
-  // 6. Existing EMPTY profiles/ directory (Windows FindFirstFileExW "*" vs
-  //    "*.json" regression) + missing profiles/ directory: both MUST still
-  //    reconcile orphan spaces & atcRules in global.json cleanly.
   {
-    auto dir = base_tmp / "empty_profiles_dir";
-    std::filesystem::create_directories(dir / "profiles");
-    base::FilePath root(dir);
-    D g{
-        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
-                     D{{"id", "dead"}, {"profileId", "Ghost"}}}},
-        {"atcRules", L{D{{"id", "r1"}, {"targetProfileId", "Ghost"}}}},
-    };
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(g)),
-           "seed empty-profiles global.json");
-    Store s;
-    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
-    Expect(res.ok && res.global_updated,
-           "empty profiles/ dir still cleans global.json orphans on Win & POSIX");
+    auto dir = base_tmp / "empty_profiles_dir"; std::filesystem::create_directories(dir / "profiles"); base::FilePath root(dir);
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}, D{{"id", "dead"}, {"profileId", "Ghost"}}}}, {"atcRules", L{D{{"id", "r1"}, {"targetProfileId", "Ghost"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed empty-profiles global.json");
+    Store s; auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    Expect(res.ok && res.global_updated, "empty profiles/ dir still cleans global.json orphans on Win & POSIX");
     string disk = ReadFileText(dir / "global.json");
-    Expect(disk.find("Ghost") == string::npos &&
-               disk.find("home") != string::npos,
-           "Ghost stripped while home kept on empty profiles/ dir");
+    Expect(disk.find("Ghost") == string::npos && disk.find("home") != string::npos, "Ghost stripped while home kept on empty profiles/ dir");
   }
   {
-    auto dir = base_tmp / "missing_profiles_dir";
-    std::filesystem::create_directories(dir);
-    base::FilePath root(dir);
+    auto dir = base_tmp / "missing_profiles_dir"; std::filesystem::create_directories(dir); base::FilePath root(dir);
     D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}, D{{"id", "dead"}, {"profileId", "Ghost"}}}}};
     Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed missing-profiles global.json");
-    Store s;
-    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    Store s; auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
     Expect(res.ok && res.global_updated, "missing profiles/ dir still cleans global.json orphans");
     Expect(ReadFileText(dir / "global.json").find("Ghost") == string::npos, "Ghost stripped when profiles/ dir absent");
   }
   {
-    auto dir = base_tmp / "delete_default";
-    std::filesystem::create_directories(dir / "profiles");
-    base::FilePath root(dir);
-    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}}},
-        {"atcRules", L{D{{"id", "r_def"}, {"targetProfileId", "Default"}}, D{{"id", "r_p1"}, {"targetProfileId", "Profile 1"}}}}};
+    auto dir = base_tmp / "delete_default"; std::filesystem::create_directories(dir / "profiles"); base::FilePath root(dir);
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}}}, {"atcRules", L{D{{"id", "r_def"}, {"targetProfileId", "Default"}}, D{{"id", "r_p1"}, {"targetProfileId", "Profile 1"}}}}};
     Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed delete_default global.json");
     Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("profiles").AppendASCII("Default.json"), "{}"), "seed Default.json");
-    Store s;
-    auto refused = s.DeleteProfileOnIo(root, "Default", "");
+    Store s; auto refused = s.DeleteProfileOnIo(root, "Default", "");
     Expect(!refused.ok && refused.error == "cannot_delete_sole_default_profile", "deleting sole Default without fallback refused");
     auto allowed = s.DeleteProfileOnIo(root, "Default", "Profile 1");
     Expect(allowed.ok && allowed.global_updated, "deleting Default with surviving fallback Profile 1 succeeds");
@@ -2205,11 +2153,7 @@ int main() {
     Expect(disk.find("r_def") == string::npos && disk.find("r_p1") != string::npos, "Default ATC rule stripped while Profile 1 ATC rule kept");
   }
   {
-    auto dir = base_tmp / "global_is_dir";
-    std::filesystem::create_directories(dir / "global.json");
-    base::FilePath root(dir);
-    Store s;
-    s.EnsureGlobalLoadedOnIo(root);
+    auto dir = base_tmp / "global_is_dir"; std::filesystem::create_directories(dir / "global.json"); base::FilePath root(dir); Store s; s.EnsureGlobalLoadedOnIo(root);
     Expect(s.io_global_status_ == Store::FileStatus::kError, "directory masquerading as global.json MUST be kError, not kNotFound");
   }
 #if !defined(_WIN32)
@@ -2246,14 +2190,8 @@ int main() {
     g_host_write_reply(&origin_fail_rb, 1, cb_rb_fail->ok, cb_rb_fail->version, cb_rb_fail->error, cb_rb_fail->applied.Clone());
     Expect(origin_fail_rb.events == 1 && peer_fail_rb.events == 1 && origin_fail_rb.rejects == 1 && origin_fail_rb.resolves == 0, "both originating host and peer host receive committed global patch while origin request rejects");
     Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"), *base::WriteJson(g)), "re-seed global.json for reconcile rollback-failed probe");
-    Store s_rec_fail;
-    DualHostStandIn origin_rec_fail, peer_rec_fail;
-    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
-    base::g_write_call_count = 0;
-    base::g_fail_write_on_call = 2;
-    auto io_rec_fail = s_rec_fail.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
-    base::g_fail_write_on_call = 0;
-    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_all);
+    Store s_rec_fail; DualHostStandIn origin_rec_fail, peer_rec_fail;
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec); base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto io_rec_fail = s_rec_fail.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default"); base::g_fail_write_on_call = 0; std::filesystem::permissions(dir / "profiles", std::filesystem::perms::owner_all);
     Expect(!io_rec_fail.ok && io_rec_fail.error == "disk_delete_failed" && io_rec_fail.global_updated, "ReconcileOrphanedProfilesOnIo surfaces step.global_updated on failed rollback");
     auto cb_rec_fail = s_rec_fail.DispatchReconcileReply(reinterpret_cast<uintptr_t>(&origin_rec_fail), std::move(io_rec_fail));
     Expect(cb_rec_fail->called && !cb_rec_fail->ok && cb_rec_fail->version == 1 && s_rec_fail.change_callbacks_.events.size() == 1 && s_rec_fail.change_callbacks_.events[0].first == 0 && *s_rec_fail.change_callbacks_.events[0].second.FindString("scope") == "global", "ReconcileOrphanedProfiles reply broadcasts committed global delta with origin=0 on failed rollback");
@@ -2351,6 +2289,66 @@ int main() {
     D it_x{{"id", "X"}, {"url", "https://x.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow}}, it_y{{"id", "Y"}, {"url", "https://y.test"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow}}; a_init.Append(it_x.Clone()); b_init.Append(it_y.Clone()); ab_inc.Append(it_y.Clone()); ab_inc.Append(it_x.Clone());
     put_j(tie_a_dir / "profiles" / "Default.json", D{{"archivedTabs", std::move(a_init)}}); put_j(tie_b_dir / "profiles" / "Default.json", D{{"archivedTabs", std::move(b_init)}});
     Expect(sta.MergeSyncedSpacesOnIo(base::FilePath(tie_a_dir), "Default", D{{"archivedTabs", ab_inc.Clone()}}, nullptr).ok && stb.MergeSyncedSpacesOnIo(base::FilePath(tie_b_dir), "Default", D{{"archivedTabs", std::move(ab_inc)}}, nullptr).ok && sta.io_profiles_["Default"].FindList("archivedTabs")->size() == 200 && zan::TextOf((*sta.io_profiles_["Default"].FindList("archivedTabs"))[199], "id") == "X" && zan::SyncDictEqual(sta.io_profiles_["Default"], stb.io_profiles_["Default"], false), "KeepNewestArchived breaks archivedAt ties deterministically by id (keeps X, drops Y on both devices)");
+    // PR 2b-2b-1: pin write-side location guards, archivedTabs real-item & exact-int ifTombstone compensation, tombstone-only notify (excluding boosts), SetSpaceProfile/MoveSpaceIntoFolder kNotFound rollback.
+    auto pk_dir = mk_dir("sync_pin_guards_and_arch_comp"); base::FilePath pk_root(pk_dir); Store spk, stonly, ssp, smf;
+    put_j(pk_dir / "global.json", D{{"spaces", L{D{{"id", "sp-live"}, {"profileId", "Default"}, {"name", "Live"}}, D{{"id", "sp-other"}, {"profileId", "Other"}, {"name", "O"}}}}});
+    put_j(pk_dir / "profiles" / "Default.json", D{{"folders", L{D{{"id", "f-live"}, {"spaceId", "sp-live"}}, D{{"id", "f-other"}, {"spaceId", "sp-other"}}, D{{"id", "f-badtype"}, {"spaceId", 42}}}}, {"pinnedTabs", L{D{{"id", "p-ex"}, {"url", "https://ex.test"}, {"spaceId", "sp-live"}, {"updated_at_ms", kSyncNow}}}}, {"archivedTabs", L{D{{"id", "ar-1"}, {"url", "https://ar1-v2.test"}, {"spaceId", "sp-live"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow - 5000.0}}, D{{"id", "ar-2"}, {"url", "https://ar2.test"}, {"spaceId", "sp-live"}, {"archivedAt", 1000.0}, {"updated_at_ms", kSyncNow - 5000.0}}}}, {"syncTombstones", D{{"pinnedTabs", L{D{{"id", "p-tomb"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}}}}});
+    int wc_pk = base::g_write_call_count; const uint64_t rev_pk = spk.io_sync_rev_, ver_pk = spk.version_;
+    auto pk_rej = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"insert", L{D{{"id", "p-tomb"}, {"url", "https://t.test"}, {"spaceId", "sp-live"}}, D{{"id", "p-deadsp"}, {"url", "https://d.test"}, {"spaceId", "sp-other"}}, D{{"id", "p-deadf"}, {"url", "https://f.test"}, {"spaceId", "sp-live"}, {"folderId", "f-gone"}}, D{{"id", "p-badtf"}, {"url", "https://btf.test"}, {"spaceId", "sp-live"}, {"folderId", "f-badtype"}}}}, {"skipTombstoned", true}, {"requireLiveSpace", true}}}}}});
+    const bool pk_rej_nowrite = base::g_write_call_count == wc_pk && spk.io_sync_rev_ == rev_pk && spk.version_ == ver_pk;
+    auto pk_ok = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"insert", L{D{{"id", "p-ex"}, {"url", "https://ex.test"}, {"spaceId", "sp-live"}}, D{{"id", "p-legacy"}, {"url", "https://leg.test"}, {"spaceId", ""}}, D{{"id", "p-good"}, {"url", "https://g.test"}, {"spaceId", "sp-live"}, {"folderId", "f-live"}}}}, {"skipTombstoned", true}, {"requireLiveSpace", true}}}}}});
+    int wc_bf = base::g_write_call_count; const uint64_t ver_bf = spk.version_;
+    auto pk_p_badtf = spk.DispatchWriteReply("Default", spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"patch", L{D{{"id", "p-ex"}, {"folderId", "f-badtype"}}}}, {"requireLiveSpace", true}}}}}}));
+    const bool badtf_nowrite = !pk_p_badtf->ok && pk_p_badtf->error == "invalid_pin_folder" && base::g_write_call_count == wc_bf && spk.version_ == ver_bf;
+    auto pk_p_badsp = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"patch", L{D{{"id", "p-ex"}, {"spaceId", "sp-other"}}}}, {"requireLiveSpace", true}}}}}});
+    auto pk_p_badf = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"patch", L{D{{"id", "p-ex"}, {"folderId", "f-gone"}}}}, {"requireLiveSpace", true}}}}}});
+    auto pk_u_badf = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"upsert", L{D{{"id", "p-u"}, {"url", "https://u.test"}, {"spaceId", "sp-live"}, {"folderId", "f-other"}}}}, {"requireLiveSpace", true}}}}}});
+    auto pk_type_sp = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"patch", L{D{{"id", "p-ex"}, {"spaceId", 42}}}}, {"requireLiveSpace", true}}}}}});
+    auto pk_type_f = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"insert", L{D{{"id", "p-tf"}, {"url", "https://tf.test"}, {"spaceId", "sp-live"}, {"folderId", L{}}}}}, {"requireLiveSpace", true}}}}}});
+    int wc_mix = base::g_write_call_count; const uint64_t ver_mix = spk.version_;
+    auto pk_mix = spk.DispatchWriteReply("Default", spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"insert", L{D{{"id", "p-mix-ok"}, {"url", "https://mok.test"}, {"spaceId", "sp-live"}}, D{{"id", "p-mix-bad"}, {"url", "https://mbad.test"}, {"spaceId", "sp-other"}, {"folderId", 42}}}}, {"requireLiveSpace", true}}}}}}));
+    Expect(!pk_mix->ok && pk_mix->error == "invalid_pin_folder" && base::g_write_call_count == wc_mix && spk.version_ == ver_mix && ReadFileText(pk_dir / "profiles" / "Default.json").find("p-mix-ok") == string::npos, "pinnedTabs insert pre-validates full batch atomically (0 writes, valid peer not persisted)");
+    auto pk_p_ok = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"pinnedTabs", D{{"patch", L{D{{"id", "p-ex"}, {"folderId", "f-live"}}}}, {"requireLiveSpace", true}}}}}});
+    Expect(pk_rej.ok && pk_rej.effective_patch.FindList("__inserted_pinnedTabs")->empty() && pk_rej.effective_patch.FindList("__skipped_pinnedTabs")->size() == 4 && pk_rej.effective_patch.FindList("__tombstoned_pinnedTabs")->size() == 1 && pk_rej_nowrite && pk_ok.ok && pk_ok.effective_patch.FindList("__inserted_pinnedTabs")->size() == 2 && pk_ok.effective_patch.FindList("__existing_pinnedTabs")->size() == 1 && badtf_nowrite && !pk_p_badsp.ok && pk_p_badsp.error == "invalid_pin_space" && !pk_p_badf.ok && pk_p_badf.error == "invalid_pin_folder" && !pk_u_badf.ok && pk_u_badf.error == "invalid_pin_folder" && !pk_type_sp.ok && pk_type_sp.error == "invalid_pin_space" && !pk_type_f.ok && pk_type_f.error == "invalid_pin_folder" && pk_p_ok.ok, "pinnedTabs insert/patch/upsert enforce live space, same-space folder, and string-type guards");
+    auto rm1 = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"remove", L{"ar-1"}}}}}}}); const D t1 = rm1.effective_patch.FindDict("__removedTombstone_archivedTabs")->FindDict("ar-1")->Clone(); const auto* rm1_items = rm1.effective_patch.FindList("__removedItems_archivedTabs");
+    auto comp_bad = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-1"}, {"url", "https://ar1-v2.test"}, {"archivedAt", 1000.0}}}}, {"ifTombstone", "bad"}}}}}});
+    auto comp_frac = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-1"}, {"url", "https://ar1-v2.test"}, {"archivedAt", 1000.0}}}}, {"ifTombstone", D{{"deleted_at_ms", 100.5}, {"updated_at_ms", 0.0}}}}}}}});
+    auto comp_big = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-1"}, {"url", "https://ar1-v2.test"}, {"archivedAt", 1000.0}}}}, {"ifTombstone", D{{"deleted_at_ms", 1e16}, {"updated_at_ms", 0.0}}}}}}}});
+    auto comp_type_sp = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-1"}, {"url", "https://ar1-v2.test"}, {"spaceId", 99}, {"archivedAt", 1000.0}}}}, {"ifTombstone", t1.Clone()}, {"requireLiveSpace", true}}}}}});
+    int wc_sp = base::g_write_call_count; const uint64_t ver_sp = spk.version_; const size_t ev_sp = spk.change_callbacks_.events.size();
+    auto comp_sp = spk.DispatchWriteReply("Default", spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-1"}, {"url", "https://ar1-v2.test"}, {"spaceId", "sp-other"}, {"archivedAt", 1000.0}}}}, {"ifTombstone", t1.Clone()}, {"requireLiveSpace", true}}}}}}));
+    const bool sp_noop_ok = comp_sp->ok && base::g_write_call_count == wc_sp && spk.version_ == ver_sp && spk.change_callbacks_.events.size() == ev_sp && spk.io_profiles_["Default"].FindList("archivedTabs")->size() == 1;
+    auto comp_ok = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{(*rm1_items)[0].Clone()}}, {"ifTombstone", t1.Clone()}, {"requireLiveSpace", true}}}}}});
+    auto rm2 = spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"remove", L{"ar-2"}}}}}}}); const D t2 = rm2.effective_patch.FindDict("__removedTombstone_archivedTabs")->FindDict("ar-2")->Clone(); const double d2 = t2.FindDouble("deleted_at_ms").value_or(0.0);
+    Expect(spk.MergeSyncedSpacesOnIo(pk_root, "Default", D{{"archivedTabs", L{D{{"id", "ar-2"}, {"updated_at_ms", d2 + 5000.0}, {"deleted_at_ms", d2}}}}}, nullptr).ok, "newer remote tombstone advances ar-2 updated_at_ms with same deleted_at_ms");
+    int wc_c = base::g_write_call_count; const uint64_t ver_c = spk.version_; const size_t ev_c = spk.change_callbacks_.events.size();
+    auto comp_rej = spk.DispatchWriteReply("Default", spk.WriteProfileOnIo(pk_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-2"}, {"url", "https://ar2.test"}, {"spaceId", "sp-live"}, {"archivedAt", 1000.0}}}}, {"ifTombstone", t2.Clone()}, {"requireLiveSpace", true}}}}}}));
+    Expect(rm1_items && rm1_items->size() == 1 && zan::TextOf((*rm1_items)[0], "url") == "https://ar1-v2.test" && !comp_bad.ok && comp_bad.error == "invalid_if_tombstone" && !comp_frac.ok && comp_frac.error == "invalid_if_tombstone" && !comp_big.ok && comp_big.error == "invalid_if_tombstone" && !comp_type_sp.ok && comp_type_sp.error == "invalid_archived_space" && sp_noop_ok && comp_ok.ok && comp_rej->ok && base::g_write_call_count == wc_c && spk.version_ == ver_c && spk.change_callbacks_.events.size() == ev_c && spk.io_profiles_["Default"].FindList("archivedTabs")->size() == 1 && zan::TextOf((*spk.io_profiles_["Default"].FindList("archivedTabs"))[0], "id") == "ar-1", "archivedTabs remove returns real item; ifTombstone enforces exact safe ints, (d,u) match, liveSpace, string-type, and 0-write/0-version/0-notify on reject");
+    auto dup_dir = mk_dir("sync_tomb_dup_and_noop"); base::FilePath dup_root(dup_dir); Store sdup, snf;
+    put_j(dup_dir / "profiles" / "Default.json", D{{"syncTombstones", D{{"archivedTabs", L{D{{"id", "ar-dup"}, {"deleted_at_ms", 1000.0}, {"updated_at_ms", 0.0}}, D{{"id", "ar-dup"}, {"deleted_at_ms", 1000.0}, {"updated_at_ms", 1001.0}}, D{{"id", "ar-badu"}, {"deleted_at_ms", 1000.0}, {"updated_at_ms", "bad"}}}}}}});
+    int wc_dup = base::g_write_call_count;
+    auto c_dup = sdup.WriteProfileOnIo(dup_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-dup"}, {"url", "https://d.test"}, {"archivedAt", 100.0}}}}, {"ifTombstone", D{{"deleted_at_ms", 1000.0}, {"updated_at_ms", 0.0}}}}}}}});
+    auto c_badu = sdup.WriteProfileOnIo(dup_root, "Default", D{{"__ops", D{{"archivedTabs", D{{"upsert", L{D{{"id", "ar-badu"}, {"url", "https://b.test"}, {"archivedAt", 100.0}}}}, {"ifTombstone", D{{"deleted_at_ms", 1000.0}, {"updated_at_ms", 0.0}}}}}}}});
+    Expect(c_dup.ok && !c_dup.wrote_profile && c_badu.ok && !c_badu.wrote_profile && base::g_write_call_count == wc_dup && !sdup.io_profiles_["Default"].FindList("archivedTabs"), "tomb_matches fails closed on duplicate-ID tombstones and non-numeric updated_at_ms (0 writes)");
+    auto nf_emp = snf.WriteProfileOnIo(dup_root, "Fresh", D{}), nf_st = snf.WriteProfileOnIo(dup_root, "Fresh", D{{"syncTombstones", D{}}}); const bool nf_nowrote = !nf_emp.wrote_profile && !nf_st.wrote_profile;
+    auto cb_emp = snf.DispatchWriteReply("Fresh", std::move(nf_emp)), cb_st = snf.DispatchWriteReply("Fresh", std::move(nf_st));
+    Expect(cb_emp->ok && cb_st->ok && nf_nowrote && !std::filesystem::exists(dup_dir / "profiles" / "Fresh.json") && snf.version_ == 0 && snf.change_callbacks_.events.empty(), "kNotFound empty and stripped-syncTombstones writes do not create file, bump version, or notify");
+    Expect(snf.DispatchWriteReply("NonList", snf.WriteProfileOnIo(dup_root, "NonList", D{{"pinnedTabs", L{D{{"id", "p1"}, {"url", "https://p1.test"}}}}}))->ok, "seed NonList profile pinnedTabs");
+    int wc_nl = base::g_write_call_count; const uint64_t ver_nl = snf.version_; const size_t ev_nl = snf.change_callbacks_.events.size();
+    auto cb_nl = snf.DispatchWriteReply("NonList", snf.WriteProfileOnIo(dup_root, "NonList", D{{"pinnedTabs", D{}}}));
+    Expect(!cb_nl->ok && cb_nl->error == "invalid_collection_type" && base::g_write_call_count == wc_nl && snf.version_ == ver_nl && snf.change_callbacks_.events.size() == ev_nl && !snf.io_profiles_["NonList"].FindDict("syncTombstones") && snf.io_profiles_["NonList"].FindList("pinnedTabs")->size() == 1, "non-list full-field collection write fails closed with invalid_collection_type (0 writes, no tombstones)");
+    auto to_dir = mk_dir("sync_tomb_only_and_space_rb"); base::FilePath to_root(to_dir);
+    put_j(to_dir / "profiles" / "Default.json", D{{"arcImportCardDismissed", true}, {"syncTombstones", D{{"boosts", L{D{{"id", "b-t"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}}}}});
+    auto to_res = stonly.MergeSyncedSpacesOnIo(to_root, "Default", D{{"archivedTabs", L{D{{"id", "a-t1"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}}}, nullptr);
+    const auto* to_st = to_res.effective_patch.FindDict("syncTombstones"); const auto* to_at = to_st ? to_st->FindList("archivedTabs") : nullptr; const auto* to_bt = stonly.io_profiles_["Default"].FindDict("syncTombstones")->FindList("boosts");
+    Expect(to_res.ok && to_st && !to_st->contains("boosts") && to_at && to_at->size() == 1 && zan::TextOf((*to_at)[0], "id") == "a-t1" && to_bt && to_bt->size() == 1 && zan::TextOf((*to_bt)[0], "id") == "b-t", "tombstone-only merge notifies archivedTabs without boosts key and leaves disk boosts tombstone intact");
+    auto sp_rb_dir = mk_dir("sync_set_space_rb"), mf_dir = mk_dir("sync_move_folder_rb");
+    put_j(sp_rb_dir / "global.json", D{{"spaces", L{D{{"id", "s1"}, {"profileId", "Default"}, {"name", "S1"}}, D{{"id", "s2"}, {"profileId", "Default"}, {"name", "S2"}}}}}); put_j(sp_rb_dir / "profiles" / "Default.json", D{{"folders", L{D{{"id", "f1"}, {"spaceId", "s1"}}}}});
+    base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto ssp_res = ssp.SetSpaceProfileOnIo(base::FilePath(sp_rb_dir), "s1", "FreshTo"); const int ssp_wc = base::g_write_call_count; base::g_fail_write_on_call = 0;
+    Expect(!ssp_res.ok && ssp_res.error == "global_update_failed" && ssp_wc == 2 && !ssp_res.left_changed && !std::filesystem::exists(sp_rb_dir / "profiles" / "FreshTo.json") && ssp.io_profile_status_["FreshTo"] == Store::FileStatus::kNotFound, "SetSpaceProfileOnIo kNotFound rollback deletes created profile on global_update_failed");
+    put_j(mf_dir / "global.json", D{{"spaces", L{D{{"id", "s1"}, {"profileId", "FreshOwn"}, {"name", "S1"}}, D{{"id", "s2"}, {"profileId", "FreshOwn"}, {"name", "S2"}}}}});
+    base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto smf_res = smf.MoveSpaceIntoFolderOnIo(base::FilePath(mf_dir), "s1", "s2", "fld-new"); const int smf_wc = base::g_write_call_count; base::g_fail_write_on_call = 0;
+    Expect(!smf_res.ok && smf_res.error == "global_update_failed" && smf_wc == 2 && !smf_res.left_changed && !std::filesystem::exists(mf_dir / "profiles" / "FreshOwn.json") && smf.io_profile_status_["FreshOwn"] == Store::FileStatus::kNotFound, "MoveSpaceIntoFolderOnIo kNotFound rollback deletes created profile on global_update_failed");
   }
 
   std::filesystem::remove_all(base_tmp, ec);
