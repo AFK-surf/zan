@@ -2442,14 +2442,16 @@ jobs:
           set -euo pipefail
           bash mobile/scripts/sim-smoke.sh --self-test
 
-      - name: Type-check mobile host_entry wrapper
+      - name: Type-check and test mobile host_entry wrapper
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: |
           set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libgtk-4-dev libepoxy-dev libfontconfig1-dev
           export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
           export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
           "$PIONC" check --locked --json mobile/packaging/host_entry
+          "$PIONC" test --locked --json mobile/packaging/host_entry
 
       # Keeps only the git checkouts mobile/pion.lock and mobile/packaging/host_entry/pion.lock lock and what this run used, then main saves it.
       # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.

@@ -196,6 +196,9 @@ ui-deps-env                | pr,push,mg| all -mobile                            
 ui-zan-shell-lock          | pr,push,mg| ui browser browser_full run_extended_smoke leak_long ui_mac_pr ui_win_pr | ui/packages/zan_shell/pion.lock
 icon-pack                  | pr        | linux installer ui browser                       | ui/scripts/icon_map.txt ui/scripts/icon_pack_empty/pack.pion.in
 ui-zan-shell               | pr,mg     | ui browser                                       | ui/packages/zan_shell/src/sidebar.pion
+ui-onboarding-cat-metal    | pr,push,mg| ui browser mobile                                | ui/packages/zan_shell/src/onboarding_cat.metal
+ui-other-metal-no-mobile   | pr,push,mg| ui browser                                       | ui/packages/zan_shell/src/other.metal
+readme-md-no-mobile        | pr,push,mg| -                                                | README.md
 ui-frame-log               | pr        | ui browser leak_long                             | ui/packages/frame_log/desktop_mac.mm
 ui-proto                   | pr        | ui browser                                       | ui/packages/proto/ui_contracts.pion
 ui-verify-script           | pr        | linux ui browser leak_long                       | ui/scripts/verify-native-ui.sh
