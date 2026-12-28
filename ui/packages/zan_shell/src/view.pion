@@ -1306,14 +1306,14 @@ pub fn zan_run_host_ui_action(store : SidebarStore, action : String) -> Unit {
 }
 
 fn zan_open_new_folder(store : SidebarStore, live~ : Bool = false) -> Unit {
-  if store.rail_in_place.untracked() && store.rail_mode.untracked() != shell_ui::RailMode::Pinned { return }
+  if store.rail_in_place.untracked() && !store.rail_mode.untracked().allows_card_actions() { return }
   store.library_open.set(false)
   new_folder_open_row(store, "", live~)
 }
 
 ///| Opens the inline folder placeholder targeting `parent_fid` as the new subfolder's parent.
 fn zan_open_new_subfolder(store : SidebarStore, parent_fid : String) -> Unit {
-  if store.rail_in_place.untracked() && store.rail_mode.untracked() != shell_ui::RailMode::Pinned { return }
+  if store.rail_in_place.untracked() && !store.rail_mode.untracked().allows_card_actions() { return }
   store.library_open.set(false)
   if parent_fid != "" && store.folder_signal(parent_fid).untracked().collapsed {
     (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(parent_fid, "collapsed", false))
@@ -2525,9 +2525,16 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // popups (`"app"` / Zan Menu, `"siteControls"`, Extensions) never widen the sidebar.
   let sidebar_transient_wanted = fn() -> Bool {
     let kind = store.context_menu_kind.get()
-    let pinned = store.rail_mode.get() == shell_ui::RailMode::Pinned
-    let sidebar_inline = pinned && (store.new_folder_open.get() || store.new_space_open.get() ||
-      store.space_edit.place.get() == "sidebar")
+    let active_card = store.rail_mode.get().allows_card_actions()
+    let sidebar_inline = active_card && (
+      store.new_folder_open.get() ||
+      store.new_space_open.get() ||
+      store.space_edit.place.get() == "sidebar" ||
+      store.pin_rename.at.count() > 0 ||
+      store.folder_rename.at.count() > 0 ||
+      store.tab_selection.ids.get().length() > 0 ||
+      shell_ui::shell_tab_drag_active_in(store.snapshot.untracked().window_id)
+    )
     store.library_open.get() || zan_is_sidebar_menu_kind(kind) || sidebar_inline
   }
   root.reacts(fn() {
@@ -3298,7 +3305,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.close_context_menu(at_once=true)
     boost_close(store)
     store.tab_selection.clear() |> ignore
-    shell_ui::shell_tab_drag_cancel() |> ignore
+    shell_ui::shell_tab_drag_cancel_in(store.snapshot.untracked().window_id) |> ignore
   }, at_start=false)
   let prev_rail_mode : signals::Ref[shell_ui::RailMode] = ui::ref_new(signals::untracked(fn() { store.rail_mode.get() }))
   root.reacts(fn() { (store.rail_in_place.get(), store.rail_mode.get()) }, fn(st : (Bool, shell_ui::RailMode)) -> Unit {
@@ -3307,11 +3314,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     prev_rail_mode.v = mode
     if !in_place || prev == mode { return }
     let left_pinned = prev == shell_ui::RailMode::Pinned && mode != shell_ui::RailMode::Pinned
-    if left_pinned || mode == shell_ui::RailMode::Hidden {
+    if left_pinned || !mode.allows_card_actions() {
       zan_close_inline_creators(store)
       boost_close(store)
       store.tab_selection.clear() |> ignore
-      shell_ui::shell_tab_drag_cancel() |> ignore
+      shell_ui::shell_tab_drag_cancel_in(store.snapshot.untracked().window_id) |> ignore
       if zan_is_sidebar_menu_kind(store.context_menu_kind.untracked()) { store.close_context_menu(at_once=true) }
       if left_pinned { store.library_open.set(false) }
     }

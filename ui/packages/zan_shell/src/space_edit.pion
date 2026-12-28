@@ -80,6 +80,7 @@ pub fn zan_space_editing(store : SidebarStore, place : String, sid : String, mod
 pub fn zan_space_edit_open(store : SidebarStore, place : String, sid : String, mode : Int) -> Unit {
   let se = store.space_edit
   if sid == "" || !zan_space_can_edit(store, sid) { return }
+  if place == "sidebar" && store.rail_in_place.untracked() && !store.rail_mode.untracked().allows_card_actions() { return }
   let sp = store.space_signal(sid).untracked()
   se.epoch.v += 1
   se.id.v = sid

@@ -94,6 +94,16 @@ pub fn RailMode::is_pinned_layout(self : RailMode) -> Bool {
   }
 }
 
+///| Whether the expanded sidebar card (`Hover`, `HiddenHover`, `Pinned`) accepts rich card interactions (tab/Favorite
+///| drag-to-reorder, inline tab/folder/Space rename, multi-selection, and inline New Folder / New Space creation).
+///| Resting 52pt `Rail` and `Hidden` stay guarded against accidental triggers.
+pub fn RailMode::allows_card_actions(self : RailMode) -> Bool {
+  match self {
+    RailMode::Hover | RailMode::HiddenHover | RailMode::Pinned => true
+    RailMode::Rail | RailMode::Hidden => false
+  }
+}
+
 ///| Single duration/curve table shared by both outer `RailPlace::follow` and inner `motion::moves_for` (`spec_of`),
 ///| guaranteeing identical durations and same-frame settle across the outer shell and every inner shape/part.
 ///| On a mid-flight reversal/retarget (`reversing = true`), hands over to a critically damped spring so `NodeWay`
