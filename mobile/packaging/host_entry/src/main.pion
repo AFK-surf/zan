@@ -13,10 +13,20 @@ import "zan_mobile_app"
 
 let PLATFORM_ANDROID : Int = 2
 
+struct RetiredSyncThread {
+  thread : thread::Thread
+  done : AtomicInt
+}
+
 struct SyncWorkerSlot {
   mut started : Bool
+  mut want_start : Bool
   mut worker : Option[ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]
   mut thread : Option[thread::Thread]
+  mut done : Option[AtomicInt]
+  retired : Array[RetiredSyncThread]
+  mut reap_cancel : () -> Unit
+  mut schedule_reap : () -> Unit
 }
 
 struct PlayAuthWorkerSlot {
@@ -110,37 +120,118 @@ pub fn main(w : World) -> Int {
       hostapi::log("zan_mobile: hostapi::data_root() empty; persistence disabled")
     }
 
-    let sync_slot = SyncWorkerSlot::{ started: false, worker: None, thread: None }
+    let sync_slot = SyncWorkerSlot::{
+      started: false,
+      want_start: false,
+      worker: None,
+      thread: None,
+      done: None,
+      retired: [],
+      reap_cancel: fn() { },
+      schedule_reap: fn() { },
+    }
+    let stop_reap_poll = fn() {
+      let cancel = sync_slot.reap_cancel
+      sync_slot.reap_cancel = fn() { }
+      cancel()
+    }
+    let reap_done_sync_threads = fn() {
+      let kept : Array[RetiredSyncThread] = []
+      for entry in sync_slot.retired {
+        if entry.done.load() != 0 {
+          entry.thread.join()
+        } else {
+          kept.push(entry)
+        }
+      }
+      sync_slot.retired.clear()
+      for entry in kept { sync_slot.retired.push(entry) }
+    }
+    let retire_active_sync_slot = fn() {
+      if sync_slot.worker is Some(sw2) { sw2.close() }
+      if (sync_slot.thread, sync_slot.done) is (Some(th), Some(done_flag)) {
+        if done_flag.load() != 0 {
+          th.join()
+        } else {
+          sync_slot.retired.push(RetiredSyncThread::{ thread: th, done: done_flag })
+        }
+      } else if sync_slot.thread is Some(th) {
+        th.join()
+      }
+      sync_slot.started = false
+      sync_slot.worker = None
+      sync_slot.thread = None
+      sync_slot.done = None
+      reap_done_sync_threads()
+    }
+    sync_slot.schedule_reap = fn() {
+      stop_reap_poll()
+      if !root.alive() || sync_slot.retired.is_empty() { return }
+      let due = root.cause_at() + 50.0
+      sync_slot.reap_cancel = root.at_moment_active(due, fn() {
+        sync_slot.reap_cancel = fn() { }
+        if !root.alive() { return }
+        reap_done_sync_threads()
+        if sync_slot.retired.is_empty() {
+          if sync_slot.want_start && state.manager.v.settings.sync_feature_enabled {
+            sync_slot.want_start = false
+            let _ = state.ensure_sync_worker()
+          }
+        } else {
+          (sync_slot.schedule_reap)()
+        }
+      }, later=true)
+    }
+    state.set_sync_worker_factory(fn() {
+      retire_active_sync_slot()
+      if !sync_slot.retired.is_empty() {
+        sync_slot.want_start = true
+        (sync_slot.schedule_reap)()
+        return None
+      }
+      sync_slot.want_start = false
+      let (sw, sctx) : (
+        ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
+        ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
+      ) = ui::Worker::pair()
+      let done_flag = AtomicInt::new(0)
+      match thread::start(fn() {
+        mobile_worker::run_sync_worker(w, sctx, sync_epoch_atom)
+        done_flag.store(1)
+      }) {
+        Ok(th) => {
+          sw.bind(fn(ev : zan_mobile_app::SyncEv) { state.handle_sync_event(ev) })
+          sync_slot.started = true
+          sync_slot.worker = Some(sw)
+          sync_slot.thread = Some(th)
+          sync_slot.done = Some(done_flag)
+          Some(sw)
+        }
+        Err(e) => {
+          sw.close()
+          hostapi::log("zan_mobile: sync thread::start failed: " + e.message)
+          None
+        }
+      }
+    })
+    state.set_sync_worker_retirer(fn() {
+      sync_slot.want_start = false
+      if platform_id == PLATFORM_ANDROID { cancel_android_play_auth() }
+      retire_active_sync_slot()
+      if !sync_slot.retired.is_empty() { (sync_slot.schedule_reap)() }
+    })
     root.reacts(
       fn() { state.sync_feature_enabled() },
       fn(enabled : Bool) {
         if !enabled {
+          sync_slot.want_start = false
           if platform_id == PLATFORM_ANDROID { cancel_android_play_auth() }
+          retire_active_sync_slot()
+          if !sync_slot.retired.is_empty() { (sync_slot.schedule_reap)() }
           return
         }
         if !sync_slot.started {
-          sync_slot.started = true
-          let (sw, sctx) : (
-            ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
-            ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
-          ) = ui::Worker::pair()
-          match thread::start(fn() { mobile_worker::run_sync_worker(w, sctx, sync_epoch_atom) }) {
-            Ok(th) => {
-              sw.bind_in(
-                root,
-                fn(ev : zan_mobile_app::SyncEv) { state.handle_sync_event(ev) },
-                close_on_unmount=true,
-              )
-              state.attach_sync_worker(sw)
-              sync_slot.worker = Some(sw)
-              sync_slot.thread = Some(th)
-            }
-            Err(e) => {
-              sync_slot.started = false
-              sw.close()
-              hostapi::log("zan_mobile: sync thread::start failed: " + e.message)
-            }
-          }
+          let _ = state.ensure_sync_worker()
         }
         if platform_id == PLATFORM_ANDROID && !play_auth_slot.started {
           play_auth_slot.started = true
@@ -167,6 +258,8 @@ pub fn main(w : World) -> Int {
     )
 
     let _ = root.owns(fn() {
+      stop_reap_poll()
+      sync_slot.want_start = false
       if platform_id == PLATFORM_ANDROID {
         cancel_android_play_auth()
         shutdown_android_play_auth()
@@ -176,6 +269,12 @@ pub fn main(w : World) -> Int {
       if play_auth_slot.worker is Some(aw2) { aw2.close() }
       if persist_th is Some(th) { th.join() }
       if sync_slot.thread is Some(th) { th.join() }
+      for entry in sync_slot.retired { entry.thread.join() }
+      sync_slot.retired.clear()
+      sync_slot.started = false
+      sync_slot.worker = None
+      sync_slot.thread = None
+      sync_slot.done = None
       if play_auth_slot.thread is Some(th) { th.join() }
     })
   })

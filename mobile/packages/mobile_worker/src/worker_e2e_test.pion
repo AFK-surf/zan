@@ -1066,31 +1066,44 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
   let now = signals::ref_new(1000L)
   let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
   let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-11", mobile_core::Platform::IOS)
-  let (sw, sctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let sw_ref : signals::Ref[Option[ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
   state.attach_sync_controller(ctrl)
-  state.attach_sync_worker(sw)
-  state.manager.v.settings.sync_feature_enabled = true
+  state.set_sync_worker_factory(fn() {
+    let (w2, c2) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    sw_ref.v = Some(w2)
+    sctx_ref.v = Some(c2)
+    Some(w2)
+  })
+  debug_assert(!ctrl.has_worker(), "sync worker not created while sync feature is OFF")
+  state.set_sync_feature_enabled(true)
+  debug_assert(ctrl.has_worker(), "sync worker created when sync feature enabled")
+  let sctx1 = match sctx_ref.v { Some(x) => x; None => panic("missing sctx1") }
 
   let ep1 = ctrl.activate_session("tok-11", Some("alice@example.com"), now_ms=now.v)
   debug_assert(state.request_sync(), "queued RunSync #1")
   debug_assert(state.request_sync(), "queued RunSync #2")
   debug_assert(ctrl.scheduler.is_in_flight(), "scheduler is in_flight")
 
-  // Toggle Sync OFF: advances epoch_atom, releases in_flight, keeps session & store intact.
+  // Toggle Sync OFF: advances epoch_atom, closes worker, releases in_flight, keeps session & store intact.
   state.set_sync_feature_enabled(false)
+  debug_assert(!ctrl.has_worker(), "disable closed and detached sync_worker")
   debug_assert(ctrl.session_epoch() > ep1 && ctrl.epoch_atom.load() == ctrl.session_epoch(), "disable advanced epoch_atom")
   debug_assert(!ctrl.scheduler.is_in_flight(), "disable released scheduler in_flight")
   debug_assert(ctrl.is_signed_in() && ctrl.persistent_account_key() == Some("alice@example.com"), "disable preserved signed-in session")
 
   let srv = MockServer::new()
-  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped queued RunSync #1")
-  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped queued RunSync #2")
+  debug_assert(pump_sync_once(sctx1, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped queued RunSync #1")
+  debug_assert(pump_sync_once(sctx1, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped queued RunSync #2")
+  debug_assert(!pump_sync_once(sctx1, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "old sync worker channel closed after drain")
   debug_assert(srv.http_calls == 0, "queued RunSync commands executed 0 HTTP calls after Sync disabled")
 
-  // Re-enabling Sync allows immediate new RunSync (proving in_flight was released).
+  // Re-enabling Sync spawns a fresh worker and allows immediate new RunSync (proving in_flight was released).
   state.set_sync_feature_enabled(true)
+  debug_assert(ctrl.has_worker(), "re-enabling Sync created fresh sync_worker")
+  let sctx2 = match sctx_ref.v { Some(x) => x; None => panic("missing sctx2") }
   debug_assert(state.request_sync(), "new RunSync dispatched after re-enabling Sync")
-  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped fresh RunSync")
+  debug_assert(pump_sync_once(sctx2, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped fresh RunSync")
   debug_assert(srv.http_calls > 0, "fresh RunSync executed HTTP after re-enabling")
 
   // Part B: Enter ExchangingCode -> disable Sync -> queued ExchangeToken does 0 HTTP & late TokenExchanged is ignored.
@@ -1105,11 +1118,11 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
   let calls_before = srv.token_post_count
   state.set_sync_feature_enabled(false)
   debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "disable cancelled ExchangingCode back to Idle")
-  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped cancelled ExchangeToken")
+  debug_assert(pump_sync_once(sctx2, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pumped cancelled ExchangeToken")
   debug_assert(srv.token_post_count == calls_before, "cancelled ExchangeToken performed 0 /token POSTs")
   state.handle_sync_event(zan_mobile_app::SyncEv::TokenExchanged(ep_before_off, rid, Ok(srv.token_response)))
   debug_assert(!ctrl.is_signed_in() && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "late TokenExchanged ignored without activating session")
-  sw.close()
+  if sw_ref.v is Some(w_last) { w_last.close() }
 
   // Part C: Pre-seeded disk pending pin + real persist_worker -> toggle Sync off/on before LoadPendingPins returns -> re-enable re-requests LoadPendingPins, merges, and uploads.
   let dir = make_tmp_dir(w, "toggle-pins")
@@ -1123,11 +1136,17 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
   let st_c = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
   let ctrl_c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), dev_c, mobile_core::Platform::IOS)
   st_c.attach_sync_controller(ctrl_c)
-  st_c.manager.v.settings.sync_feature_enabled = true
+  let sctx_c_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let sw_c_ref : signals::Ref[Option[ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  st_c.set_sync_worker_factory(fn() {
+    let (wc, cc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    sw_c_ref.v = Some(wc)
+    sctx_c_ref.v = Some(cc)
+    Some(wc)
+  })
+  st_c.set_sync_feature_enabled(true)
   let (pw_c, pctx_c) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
-  let (sw_c, sctx_c) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
   st_c.attach_persist_worker(pw_c)
-  st_c.attach_sync_worker(sw_c)
   let _ = ctrl_c.activate_session("tok-11c", Some("alice@example.com"), now_ms=now.v)
   debug_assert(st_c.request_pending_pins_load(), "started initial LoadPendingPins")
   // Toggle OFF before initial LoadPendingPins finishes, then toggle back ON -> old load discarded, fresh LoadPendingPins dispatched.
@@ -1150,29 +1169,37 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
   // Part D: Ready(E) -> toggle Sync off/on (advances to E+1) -> RunSync succeeds -> disk pending pin file is cleared!
   st_c.set_sync_feature_enabled(false)
   st_c.set_sync_feature_enabled(true)
+  let sctx_c = match sctx_c_ref.v { Some(x) => x; None => panic("missing sctx_c") }
   debug_assert(st_c.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(ctrl_c.session_epoch()), "Ready(E) tracked new session_epoch across off/on toggle")
   debug_assert(st_c.request_sync(), "RunSync dispatched after Ready off/on toggle")
   let srv_c = MockServer::new()
   debug_assert(pump_sync_once(sctx_c, ctrl_c.epoch_atom, fn(r) { srv_c.handle(r) }), "pumped RunSync to upload disk pin")
   // Deliver SyncDone event from worker to state and drain ClearPendingPins on persist_worker.
   pw_c.close()
-  sw_c.close()
+  if sw_c_ref.v is Some(wc) { wc.close() }
   // Re-run with Tester binding so SyncEv::SyncDone reaches st_c automatically:
   let st_d = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
   let ctrl_d = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), dev_c, mobile_core::Platform::IOS)
   st_d.attach_sync_controller(ctrl_d)
-  st_d.manager.v.settings.sync_feature_enabled = true
   let pctx_d_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
   let sctx_d_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
   let td = ui::Tester::tree(fn(root) {
     zan_mobile_app::app_root_with_state(root, st_d, dark=fn() { false })
-    let (pc, sc) = attach_worker_pairs(root, st_d)
+    let (pw_d, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+    pw_d.bind_in(root, fn(ev : zan_mobile_app::PersistEv) { st_d.handle_persist_event(ev) }, close_on_unmount=true)
+    st_d.attach_persist_worker(pw_d)
     pctx_d_ref.v = Some(pc)
-    sctx_d_ref.v = Some(sc)
+    st_d.set_sync_worker_factory(fn() {
+      let (sw_d, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+      sw_d.bind_in(root, fn(ev : zan_mobile_app::SyncEv) { st_d.handle_sync_event(ev) }, close_on_unmount=true)
+      sctx_d_ref.v = Some(sc)
+      Some(sw_d)
+    })
   }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  st_d.set_sync_feature_enabled(true)
   td.frame()
   let pctx_d = match pctx_d_ref.v { Some(x) => x; None => panic("pctx_d") }
-  let sctx_d = match sctx_d_ref.v { Some(x) => x; None => panic("sctx_d") }
+  debug_assert(pump_persist_once(w, dir, pctx_d), "pumped Part D SaveState")
   let _ = ctrl_d.activate_session("tok-11d", Some("alice@example.com"), now_ms=now.v)
   debug_assert(st_d.request_pending_pins_load(), "Part D LoadPendingPins")
   debug_assert(pump_persist_once(w, dir, pctx_d), "pumped Part D LoadPendingPins")
@@ -1182,6 +1209,7 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
   st_d.set_sync_feature_enabled(false)
   st_d.set_sync_feature_enabled(true)
   td.frame()
+  let sctx_d = match sctx_d_ref.v { Some(x) => x; None => panic("sctx_d") }
   debug_assert(st_d.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(ctrl_d.session_epoch()), "Part D Ready(E+1) preserved")
   debug_assert(st_d.request_sync(), "Part D RunSync dispatched")
   let srv_d = MockServer::new()
@@ -1272,4 +1300,43 @@ test "12. resolve_host_sync_controller OAuth env vs build-time default precedenc
   )
   debug_assert(and_c8.is_auth_configured(), "cell 8: Android env CID override must be configured")
   debug_assert(and_c8.oauth.config.client_id == env_and_cid, "cell 8: Android client_id uses env override")
+}
+
+test "13. P1-2: update_settings bulk disable advances epoch, blocks queued HTTP, and allows clean re-enable + direct disable blocks late Android result" {
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 1000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-13", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let starts = signals::ref_new(0)
+  s.set_sync_worker_factory(fn() {
+    starts.v += 1
+    let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    sctx_ref.v = Some(sc)
+    Some(sw)
+  })
+  s.set_sync_feature_enabled(true)
+  let sc1 = match sctx_ref.v { Some(x) => x; None => panic("sc1") }
+  let ep = c.activate_session("tok-test", Some("alice@example.com"), now_ms=1000L)
+  debug_assert(s.request_sync(), "dispatch")
+  s.update_settings(mobile_core::MobileSettings::{ ..s.manager.v.settings, sync_feature_enabled: false })
+  debug_assert(!s.sync_feature_enabled() && !c.has_worker() && c.session_epoch() > ep, "bulk disable closed worker and advanced epoch")
+  let srv = MockServer::new()
+  debug_assert(pump_sync_once(sc1, c.epoch_atom, fn(r) { srv.handle(r) }), "drain")
+  debug_assert(srv.http_calls == 0, "queued RunSync executed 0 HTTP calls after bulk disable")
+  s.set_sync_feature_enabled(true)
+  debug_assert(starts.v == 2 && s.request_sync(), "re-enable spawned fresh worker and dispatched RunSync")
+  let sc2 = match sctx_ref.v { Some(x) => x; None => panic("sc2") }
+  debug_assert(pump_sync_once(sc2, c.epoch_atom, fn(r) { srv.handle(r) }) && srv.http_calls > 0, "fresh worker executed HTTP")
+  s.dispose()
+
+  let s2 = zan_mobile_app::MobileAppState::new(clock=fn() { 1000L })
+  let c2 = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-13", mobile_core::Platform::Android)
+  s2.attach_sync_controller(c2)
+  s2.set_sync_feature_enabled(true)
+  s2.set_android_play_auth_starter(fn(_rid, _cid, _scopes) { Ok(()) })
+  let id = must_ok(s2.start_sign_in())
+  s2.set_sync_feature_enabled(false)
+  let d = s2.complete_android_play_result(id, mobile_core::AndroidPlayResult::DirectAuthorized("tok-ok", ["https://www.googleapis.com/auth/drive.appdata"]))
+  debug_assert(d is mobile_core::AuthCallbackDecision::IgnoredStale(_) && !c2.is_signed_in() && s2.sync_auth_notice() == "", "direct disable blocks late Android result")
+  s2.dispose()
 }

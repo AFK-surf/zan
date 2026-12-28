@@ -262,6 +262,7 @@ pub fn MobileAuthSyncController::new(config : mobile_core::MobileAuthConfig, dev
 }
 
 pub fn MobileAuthSyncController::attach_worker(self : MobileAuthSyncController, w : ui::Worker[SyncCmd, SyncEv]) -> Unit { self.sync_worker = Some(w) }
+pub fn MobileAuthSyncController::has_worker(self : MobileAuthSyncController) -> Bool { self.sync_worker.is_some() }
 pub fn MobileAuthSyncController::close_worker(self : MobileAuthSyncController) -> Unit { let _ = self.advance_epoch(); if self.sync_worker is Some(w) { w.close() }; self.sync_worker = None }
 pub fn MobileAuthSyncController::session_epoch(self : MobileAuthSyncController) -> Int { self.session_epoch }
 pub fn MobileAuthSyncController::persistent_account_key(self : MobileAuthSyncController) -> Option[String] { self.persistent_account_key }

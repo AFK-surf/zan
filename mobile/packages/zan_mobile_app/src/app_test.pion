@@ -1661,3 +1661,627 @@ test "narrow 320pt browse sync recovery banner stays single-line" {
   }
   tn.dispose()
 }
+
+test "DoD #3: cold-start routes StartupSurface (Spaces, Search, ActiveTab), persists MobileSpaceStore, migrates legacy snapshots, and never leaks incognito" {
+  // 1. Save normal tab + OpenTo::Spaces via MobileSpaceStore::snapshot_json(), verify incognito backgrounding never leaks into persisted snapshot.
+  let now = signals::ref_new(1000L)
+  let s1 = MobileAppState::new(clock=fn() { now.v })
+  let (pw1, pctx1) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s1.attach_persist_worker(pw1)
+  let t1 = make_tester(s1)
+
+  let norm = s1.open_url("https://example.com/work-doc", title="Work Doc")
+  t1.frame()
+  s1.update_settings(mobile_core::MobileSettings::{ ..s1.manager.v.settings, open_to: mobile_core::OpenTo::Spaces })
+  t1.frame()
+  let snap_spaces = s1.snapshot_json()
+  debug_assert(snap_spaces.contains("\"spaces\"") && snap_spaces.contains("\"tab_snapshot\""), "persisted snapshot uses MobileSpaceStore format")
+
+  // Enter incognito, open private tab, background and foreground -> snapshot stays byte-identical and zero incognito persists.
+  let _ = s1.open_url("https://private.example.com/secret-draft", title="Private", incognito=true)
+  s1.active_search_field().set("secret query")
+  s1.on_app_visibility_change(false)
+  debug_assert(s1.space_store.v.app_in_background, "space_store tracks background visibility")
+  s1.on_app_visibility_change(true)
+  debug_assert(!s1.space_store.v.app_in_background, "space_store tracks foreground visibility")
+  debug_assert(s1.snapshot_json() == snap_spaces, "incognito tab + background/foreground must not alter persisted snapshot")
+  debug_assert(!snap_spaces.contains("secret-draft") && !snap_spaces.contains("space-incognito"), "zero incognito data in snapshot")
+
+  // Verify SaveState was sent when OpenTo::Spaces was saved, and no incognito SaveState leaked.
+  t1.dispose()
+  let mut last_saved = ""
+  while pctx1.recv() is Some(cmd) {
+    if cmd is PersistCmd::SaveState(raw) { last_saved = raw }
+  }
+  debug_assert(last_saved == snap_spaces, "update_settings(OpenTo::Spaces) persisted MobileSpaceStore snapshot")
+
+  // 2. Cold start #1: OpenTo::Spaces with existing normal tab -> routes to Spaces/Tabs (shell_tab == 1, surface == TabGrid), lazy BrowserSlot.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pctx2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "cold start #1 load")
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(last_saved))))
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 1, "OpenTo::Spaces cold-start routes to Spaces/Tabs shell_tab=1 even with normal tabs")
+  debug_assert(s2.surface() == mobile_core::MobileSurface::TabGrid, "OpenTo::Spaces cold-start sets space_store.surface == TabGrid")
+  debug_assert(s2.browser_for(norm.id) is None, "OpenTo::Spaces keeps normal tab BrowserSlot lazy until selected")
+  // Tapping the restored tab mounts its BrowserSlot and switches to browse surface.
+  s2.select_tab(norm.id)
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 0 && s2.surface() == mobile_core::MobileSurface::Reading, "selecting tab enters Reading")
+  debug_assert(s2.browser_for(norm.id) is Some(_), "selecting restored tab lazily mounts BrowserSlot")
+  t2.dispose()
+
+  // 3. Cold start #2: Legacy top-level TabManager snapshot with OpenTo::Spaces -> migrates and routes to Spaces!
+  let legacy_tm = mobile_core::TabManager::new(settings=mobile_core::MobileSettings::{ ..mobile_core::MobileSettings::default(), open_to: mobile_core::OpenTo::Spaces })
+  let legacy_tab = legacy_tm.open_tab("https://example.com/legacy", "Legacy", 1500L)
+  let legacy_raw = legacy_tm.snapshot_json()
+  let s3 = MobileAppState::new(clock=fn() { 3000L })
+  let (pw3, _pctx3) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s3.attach_persist_worker(pw3)
+  let t3 = make_tester(s3)
+  debug_assert(s3.request_persisted_load(), "legacy load")
+  s3.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(legacy_raw))))
+  t3.frame()
+  debug_assert(s3.shell_tab.get() == 1 && s3.surface() == mobile_core::MobileSurface::TabGrid, "legacy snapshot with OpenTo::Spaces routes to Spaces")
+  debug_assert(s3.manager.v.tabs.length() == 1 && s3.manager.v.tabs[0].id == legacy_tab.id, "legacy tab restored")
+  t3.dispose()
+
+  // 4. Cold start #3: OpenTo::Search with no normal tabs -> StartupSurface::Search (shell_tab == 0, SearchEmpty).
+  let empty_snap = MobileAppState::new(clock=fn() { 4000L }).snapshot_json()
+  let s4 = MobileAppState::new(clock=fn() { 4000L })
+  let (pw4, _pctx4) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s4.attach_persist_worker(pw4)
+  s4.shell_tab.set(1)
+  let t4 = make_tester(s4)
+  debug_assert(s4.request_persisted_load(), "search load")
+  s4.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(empty_snap))))
+  t4.frame()
+  debug_assert(s4.shell_tab.get() == 0 && s4.surface() == mobile_core::MobileSurface::SearchEmpty && s4.active_tab_id() is None, "OpenTo::Search with 0 tabs routes to SearchEmpty")
+  t4.dispose()
+
+  // 5. Cold start #4: OpenTo::Search with active normal tab -> StartupSurface::ActiveTab (DoD #2 cold-kill restore intact).
+  let s5_src = MobileAppState::new(clock=fn() { 5000L })
+  let tab_last = s5_src.open_url("https://example.com/last-tab", title="Last Tab")
+  let snap_last = s5_src.snapshot_json()
+  s5_src.dispose()
+  let s5 = MobileAppState::new(clock=fn() { 5500L })
+  let (pw5, _pctx5) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s5.attach_persist_worker(pw5)
+  s5.shell_tab.set(1)
+  let t5 = make_tester(s5)
+  debug_assert(s5.request_persisted_load(), "active tab load")
+  s5.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(snap_last))))
+  t5.frame()
+  debug_assert(s5.shell_tab.get() == 0 && s5.surface() == mobile_core::MobileSurface::Reading, "StartupSurface::ActiveTab routes to Reading")
+  debug_assert(s5.active_tab_id() == Some(tab_last.id) && s5.browser_for(tab_last.id) is Some(_), "StartupSurface::ActiveTab mounts active tab BrowserSlot")
+  t5.dispose()
+}
+
+test "D7 #1: Android Play Auth and iOS WebAuth surface Rejected errors to sync_auth_notice, clear on Cancelled/AuthorizedDirectly, and preserve on IgnoredStale" {
+  // 1. Android Play Auth async Rejected / IgnoredStale / Cancelled / AuthorizedDirectly
+  let now_a = signals::ref_new(1000L)
+  let st_a = MobileAppState::new(clock=fn() { now_a.v })
+  let ctrl_a = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-d7", mobile_core::Platform::Android)
+  st_a.attach_sync_controller(ctrl_a)
+  st_a.set_sync_feature_enabled(true)
+  let seen_rid = signals::ref_new(0)
+  st_a.set_android_play_auth_starter(fn(rid, _cid, _scopes) { seen_rid.v = rid; Ok(()) })
+
+  let rid1 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  let dec_rej = st_a.complete_android_play_result(rid1, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="play_services_unavailable")
+  debug_assert(dec_rej is mobile_core::AuthCallbackDecision::Rejected(_, _), "Android host_error is Rejected")
+  let notice_after_rej = st_a.sync_auth_notice()
+  debug_assert(notice_after_rej != "", "Android Rejected must populate non-empty sync_auth_notice")
+
+  // Stale callback must NOT clear or overwrite existing sync_auth_notice.
+  let dec_stale = st_a.complete_android_play_result(rid1 + 99, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec_stale is mobile_core::AuthCallbackDecision::IgnoredStale(_), "stale rid is IgnoredStale")
+  debug_assert(st_a.sync_auth_notice() == notice_after_rej, "Android IgnoredStale must preserve existing sync_auth_notice")
+
+  // Missing required scope also Rejected -> populates non-empty notice, then Cancelled clears it.
+  let rid2 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  let dec_scope = st_a.complete_android_play_result(rid2, mobile_core::AndroidPlayResult::DirectAuthorized("tok-no-scope", ["openid"]))
+  debug_assert(dec_scope is mobile_core::AuthCallbackDecision::Rejected(_, _), "missing scope is Rejected")
+  debug_assert(st_a.sync_auth_notice() != "", "Android missing scope populates sync_auth_notice")
+
+  let rid3 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  st_a.sync_auth_notice.v = "prior notice"
+  let dec_can = st_a.complete_android_play_result(rid3, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec_can == mobile_core::AuthCallbackDecision::Cancelled, "Android cancelled")
+  debug_assert(st_a.sync_auth_notice() == "", "Android Cancelled clears sync_auth_notice")
+
+  let rid4 = match st_a.start_sign_in() { Ok(r) => r; Err(e) => panic(e) }
+  st_a.sync_auth_notice.v = "prior notice"
+  let dec_ok = st_a.complete_android_play_result(rid4, mobile_core::AndroidPlayResult::DirectAuthorized("tok-ok", ["https://www.googleapis.com/auth/drive.appdata"]), account_key=Some("android@example.com"))
+  debug_assert(dec_ok is mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _), "Android authorized")
+  debug_assert(st_a.sync_auth_notice() == "", "Android AuthorizedDirectly clears sync_auth_notice")
+
+  // 2. iOS WebAuth poll_ios_web_auth Rejected / IgnoredStale / Cancelled
+  let saved_host = hostapi::host()
+  let h = hostapi::Host::noop()
+  let web_result = ["", ""]
+  let cold_url = [""]
+  h.web_auth_start = fn(_, _scheme) { 1 }
+  h.web_auth_take = fn(i) {
+    let v = web_result[i]
+    web_result[i] = ""
+    v
+  }
+  h.web_auth_pending = fn() {
+    let v = cold_url[0]
+    cold_url[0] = ""
+    v
+  }
+  hostapi::set_host(h)
+
+  let st_i = MobileAppState::new(clock=fn() { 2000L })
+  let ios_cfg = mobile_core::MobileAuthConfig::ios("ios-d7.apps.googleusercontent.com", "com.googleusercontent.apps.ios-d7")
+  let ctrl_i = MobileAuthSyncController::new(ios_cfg, "ios-dev-d7", mobile_core::Platform::IOS)
+  st_i.attach_sync_controller(ctrl_i)
+  st_i.set_auth_entropy_provider(fn() {
+    let b = Bytes::new(32)
+    for i in 0..<32 { b[i] = (i + 1).to_byte() }
+    Ok(("ios-state-1", b))
+  })
+  st_i.set_sync_feature_enabled(true)
+
+  debug_assert(st_i.start_sign_in().is_ok(), "iOS WebAuth started")
+  web_result[1] = "network_error"
+  let ios_rej = st_i.poll_ios_web_auth()
+  debug_assert(ios_rej is Some(mobile_core::AuthCallbackDecision::Rejected(_, _)), "iOS WebAuth host_error is Rejected")
+  let ios_notice = st_i.sync_auth_notice()
+  debug_assert(ios_notice != "", "iOS WebAuth Rejected populates non-empty sync_auth_notice")
+
+  // Cold-launch stale callback -> IgnoredStale must NOT overwrite sync_auth_notice.
+  cold_url[0] = "com.googleusercontent.apps.ios-d7:/oauth2redirect?code=stale&state=wrong"
+  let ios_stale = st_i.poll_ios_web_auth()
+  debug_assert(ios_stale is Some(mobile_core::AuthCallbackDecision::IgnoredStale(_)), "iOS stale callback is IgnoredStale")
+  debug_assert(st_i.sync_auth_notice() == ios_notice, "iOS IgnoredStale preserves existing sync_auth_notice")
+
+  // Next session cancelled -> clears sync_auth_notice.
+  debug_assert(st_i.start_sign_in().is_ok(), "iOS WebAuth restarted")
+  st_i.sync_auth_notice.v = "stale error"
+  web_result[1] = "cancelled"
+  let ios_can = st_i.poll_ios_web_auth()
+  debug_assert(ios_can == Some(mobile_core::AuthCallbackDecision::Cancelled), "iOS WebAuth cancelled")
+  debug_assert(st_i.sync_auth_notice() == "", "iOS WebAuth Cancelled clears sync_auth_notice")
+
+  hostapi::set_host(saved_host)
+}
+
+test "D7 #2: 3-state sync worker lifecycle (never-on=0 workers, off=close_worker & 0 dispatch, re-on=rebuild fresh worker & dispatch)" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-d7w.apps.googleusercontent.com", "com.googleusercontent.apps.ios-d7w")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-d7w", mobile_core::Platform::IOS)
+  state.attach_sync_controller(ctrl)
+
+  let spawn_count = signals::ref_new(0)
+  let latest_ctx : signals::Ref[Option[ui::WorkerCtx[SyncCmd, SyncEv]]] = signals::ref_new(None)
+  state.set_sync_worker_factory(fn() {
+    spawn_count.v += 1
+    let (w, ctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    latest_ctx.v = Some(ctx)
+    Some(w)
+  })
+
+  // State 1: Never enabled -> 0 workers created, 0 dispatch, 0 wakes.
+  debug_assert(spawn_count.v == 0 && !ctrl.has_worker(), "State 1: 0 sync workers before Sync is ever enabled")
+  debug_assert(!state.request_sync() && state.next_sync_wake_delay_ms() is None, "State 1: 0 dispatch & 0 wakes")
+
+  // Enable -> spawns exactly 1 worker; repeated ensure_sync_worker never double-spawns.
+  state.set_sync_feature_enabled(true)
+  debug_assert(spawn_count.v == 1 && ctrl.has_worker(), "Enabled: spawned exactly 1 sync worker")
+  debug_assert(state.ensure_sync_worker() && spawn_count.v == 1, "ensure_sync_worker is idempotent (no double worker)")
+  let ctx1 = match latest_ctx.v { Some(c) => c; None => panic("missing ctx1") }
+
+  let ep1 = ctrl.activate_session("tok-d7w", Some("d7@example.com"), now_ms=now.v)
+  let _ = state.open_url("https://example.com/dirty-tab", title="Dirty")
+  debug_assert(state.request_sync(), "Enabled: initial RunSync dispatched")
+  let r1 = recv_run_sync(ctx1, "first worker RunSync")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep1, r1.sync_seq, now.v))
+  let _ = state.open_url("https://example.com/dirty-before-off", title="DirtyOff")
+
+  // State 2: Disabled -> closes & detaches worker, blocks dispatch/wakes, preserves device_id/session/dirty state.
+  state.set_sync_feature_enabled(false)
+  debug_assert(!ctrl.has_worker() && !ctrl.can_dispatch_sync(), "State 2: worker closed and detached")
+  debug_assert(!state.request_sync() && state.next_sync_wake_delay_ms() is None, "State 2: dispatch returns false & 0 wakes")
+  debug_assert(ctx1.recv() is None, "State 2: old worker channel truly closed (0 zombie thread)")
+  debug_assert(ctrl.store.device_id == "ios-dev-d7w" && ctrl.is_signed_in(), "State 2: preserved device_id & signed-in session")
+  debug_assert(ctrl.scheduler.next_due_ms().is_some(), "State 2: preserved dirty schedule across disable")
+
+  // State 3: Re-enabled -> spawns 1 fresh worker, dispatches & completes sync cleanly.
+  state.set_sync_feature_enabled(true)
+  debug_assert(spawn_count.v == 2 && ctrl.has_worker(), "State 3: rebuilt fresh sync worker on re-enable")
+  let ctx2 = match latest_ctx.v { Some(c) => c; None => panic("missing ctx2") }
+  debug_assert(state.request_sync(), "State 3: fresh worker dispatches RunSync")
+  let r2 = recv_run_sync(ctx2, "rebuilt worker RunSync")
+  now.v = 3000L
+  state.handle_sync_event(make_sync_done_ev(ctrl.session_epoch(), r2.sync_seq, now.v))
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Synced(3000L), "State 3: rebuilt worker completed SyncDone")
+
+  state.dispose()
+  debug_assert(!ctrl.has_worker() && ctx2.recv() is None, "dispose closes rebuilt worker cleanly")
+}
+
+fn load_snapshot_for_test(raw : String) -> (MobileAppState, ui::Tester) {
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw))))
+  t.frame()
+  (s, t)
+}
+
+test "P1-3: tapping Search bottom tab after OpenTo::Spaces cold-start mounts active BrowserSlot without false error" {
+  let seed = mobile_core::TabManager::new()
+  seed.settings = mobile_core::MobileSettings::{ ..seed.settings, open_to: mobile_core::OpenTo::Spaces }
+  let a = seed.open_tab("https://example.com/a", "A", 100L)
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.shell_tab.get() == 1 && s.browser_for(a.id) is None, "lazy on Spaces cold-start")
+  let drive = t.drive("timeout 3000\ntap Search\nwait 400", max=12000)
+  debug_assert(drive.contains("DRIVE PASS") && s.shell_tab.get() == 0, drive.join("\n"))
+  debug_assert(s.browser_for(a.id) is Some(_), "tapping Search mounts active tab BrowserSlot")
+  debug_assert(t.rect_of("Retry") is None && t.rect_of("Could not open page.") is None, "no false error UI")
+  debug_assert(s.surface() == mobile_core::MobileSurface::Reading, "surface transitioned to Reading")
+  t.dispose()
+}
+
+test "P1-4: multi-space open_url, StartupOp replay, and snapshot roundtrip preserve active Space and active tab" {
+  // 1. Opening a new tab in Design assigns space-design and survives next cold launch as active.
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = match seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L) { Some(v) => v; None => panic("seed") }
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.space_store.v.active_space_id == "space-design", "starting space")
+  let b = s.open_url("https://example.com/b")
+  debug_assert(b.space_id == Some("space-design"), "new tab inherits active Space")
+  let back = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(back.tabs.tabs.length() == 2 && back.active_space_id == "space-design", "both tabs in space-design")
+  debug_assert(back.tabs.active_tab_id == Some(b.id), "new tab B survives reload as active")
+  t.dispose()
+
+  // 2. StartupOp::OpenUrl replayed during Loading inherits restored Space and survives next restore as active.
+  let seed2 = mobile_core::MobileSpaceStore::new()
+  let _ = seed2.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let _ = s2.open_url("https://example.com/b")
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed2.snapshot_json()))))
+  let back2 = match mobile_core::MobileSpaceStore::from_snapshot_json(s2.snapshot_json()) { Ok(x) => x; Err(e) => panic(e) }
+  debug_assert(s2.manager.v.active_tab_id == Some("tab-2") && back2.tabs.active_tab_id == Some("tab-2"), "replayed tab-2 survives reload as active")
+  t2.dispose()
+}
+
+test "P2-1: incognito roundtrip preserves Design space, explicit private tab guards background, and late LoadedState preserves background state" {
+  // 1. Privacy roundtrip in Design restores Design (not Work).
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  s.set_incognito(true)
+  s.set_incognito(false)
+  debug_assert(s.space_store.v.active_space_id == "space-design", "returns to space-design after private on/off")
+  let disk = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(disk.active_space_id == "space-design", "disk space stays space-design")
+  t.dispose()
+
+  // 2. Explicit private tab enters INCOGNITO_SPACE_ID so backgrounding arms privacy guard.
+  let s_priv = MobileAppState::new(clock=fn() { 2000L })
+  let t_priv = make_tester(s_priv)
+  let before = s_priv.snapshot_json()
+  let _ = s_priv.open_url("https://example.com/private", incognito=true)
+  s_priv.on_app_visibility_change(false)
+  debug_assert(s_priv.is_incognito() && s_priv.space_store.v.active_space_id == mobile_core::INCOGNITO_SPACE_ID, "explicit private tab in incognito space")
+  debug_assert(!s_priv.space_store.v.can_shrink_or_snapshot_card(), "explicit private tab blocks unshielded background snapshot")
+  debug_assert(before == s_priv.snapshot_json(), "disk isolation")
+  t_priv.dispose()
+
+  // 3. Incognito backgrounded before late LoadedState retains app_in_background and privacy guard.
+  let s_bg = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s_bg.attach_persist_worker(pw)
+  let t_bg = make_tester(s_bg)
+  debug_assert(s_bg.request_persisted_load(), "load")
+  s_bg.set_incognito(true)
+  let _ = s_bg.open_url("https://example.com/private")
+  s_bg.on_app_visibility_change(false)
+  debug_assert(!s_bg.space_store.v.can_shrink_or_snapshot_card(), "guarded before LoadedState")
+  s_bg.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(mobile_core::MobileSpaceStore::new().snapshot_json()))))
+  debug_assert(s_bg.is_incognito() && s_bg.space_store.v.app_in_background && !s_bg.space_store.v.can_shrink_or_snapshot_card(), "late LoadedState preserves incognito background privacy guard")
+  t_bg.dispose()
+}
+
+test "P1-2 + P1-1: update_settings disable closes worker & rejects late Android callback, and retiring worker defers reopen without double-spawning" {
+  // 1. update_settings(sync_feature_enabled: false) closes worker, cancels pending auth, and blocks late Android callback.
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let c = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client-id"), "android-dev-d7", mobile_core::Platform::Android)
+  s.attach_sync_controller(c)
+  s.set_sync_worker_factory(fn() {
+    let (sw, _sc) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    Some(sw)
+  })
+  s.set_sync_feature_enabled(true)
+  s.set_android_play_auth_starter(fn(_rid, _cid, _scopes) { Ok(()) })
+  let id = match s.start_sign_in() { Ok(v) => v; Err(e) => panic(e) }
+  s.update_settings(mobile_core::MobileSettings::{ ..s.manager.v.settings, sync_feature_enabled: false })
+  debug_assert(!s.sync_feature_enabled() && !c.has_worker(), "update_settings disable closed worker")
+  let d = s.complete_android_play_result(id, mobile_core::AndroidPlayResult::DirectAuthorized("tok-ok", ["https://www.googleapis.com/auth/drive.appdata"]))
+  debug_assert(d is mobile_core::AuthCallbackDecision::IgnoredStale(_) && !c.is_signed_in(), "late Android callback rejected after update_settings disable")
+  s.dispose()
+
+  // 2. Non-blocking retire + coalesced reopen: while old worker is still exiting, factory returns None (0 parallel workers); once retired, ensure_sync_worker spawns single fresh worker.
+  let s2 = MobileAppState::new(clock=fn() { 3000L })
+  let c2 = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::ios("ios-reap.apps.googleusercontent.com", "com.googleusercontent.apps.ios-reap"), "ios-dev-reap", mobile_core::Platform::IOS)
+  s2.attach_sync_controller(c2)
+  let retiring = signals::ref_new(false)
+  let spawned = signals::ref_new(0)
+  s2.set_sync_worker_factory(fn() {
+    if retiring.v { return None }
+    spawned.v += 1
+    let (sw, _sc) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    Some(sw)
+  })
+  s2.set_sync_feature_enabled(true)
+  debug_assert(spawned.v == 1 && c2.has_worker(), "initial single worker")
+  retiring.v = true
+  s2.set_sync_feature_enabled(false)
+  debug_assert(!c2.has_worker(), "worker closed on disable")
+  s2.set_sync_feature_enabled(true)
+  debug_assert(spawned.v == 1 && !c2.has_worker(), "reopen while retiring does not spawn second parallel worker")
+  retiring.v = false
+  debug_assert(s2.ensure_sync_worker() && spawned.v == 2 && c2.has_worker(), "once retired, ensure_sync_worker spawns single replacement worker")
+  s2.dispose()
+}
+
+test "R3 P1-1: archiving in Design stays in Design (live and Loading replay) without jumping to Work" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  let _ = seed.open_tab_in_space("space-design", "https://example.com/b", "B", 101L)
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/w", "W", 102L)
+  debug_assert(seed.select_tab("tab-2", 110L), "select B")
+  let seed_raw = seed.snapshot_json()
+
+  // 1. Live archive of B in Design keeps active Space = Design and activates A (tab-1), not Work (tab-3).
+  let (s, t) = load_snapshot_for_test(seed_raw)
+  s.select_tab("tab-2")
+  debug_assert(s.space_store.v.active_space_id == "space-design", "seed in space-design")
+  debug_assert(s.archive_tab("tab-2"), "archive B")
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some("tab-1"), "stays in space-design on tab-1")
+  let disk = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(disk.active_space_id == "space-design" && disk.tabs.active_tab_id == Some("tab-1"), "persisted snapshot stays in space-design on tab-1")
+  debug_assert(s.undo_archive("tab-2") && s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some("tab-2"), "undo B stays in Design")
+  t.dispose()
+
+  // 2. Loading replay: open B2 -> archive B2 -> open C must keep C in space-design.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let b2 = s2.open_url("https://example.com/b2")
+  debug_assert(s2.archive_tab(b2.id), "archive B2")
+  let _ = s2.open_url("https://example.com/c")
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+  let disk2 = match mobile_core::MobileSpaceStore::from_snapshot_json(s2.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  let c = match disk2.tabs.active_tab() { Some(v) => v; None => panic("missing C") }
+  debug_assert(c.space_id == Some("space-design") && disk2.active_space_id == "space-design", "replayed C stays in space-design")
+  t2.dispose()
+}
+
+test "R3 P1-2: late LoadedState preserves user Settings tab tap and selected early incognito tab" {
+  // 1. Tapping Settings during Loading is NOT overwritten by late LoadedState.
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  let drive = t.drive("timeout 3000\ntap Settings\nwait 300", max=12000)
+  debug_assert(drive.contains("DRIVE PASS") && s.shell_tab.get() == 2, drive.join("\n"))
+  let seed = mobile_core::TabManager::new()
+  let _ = seed.open_tab("https://example.com/a", "A", 100L)
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t.frame()
+  debug_assert(s.shell_tab.get() == 2, "Settings tab preserved across late LoadedState")
+  t.dispose()
+
+  // 2. Selecting incog-1 among two incognito tabs during Loading survives late LoadedState.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let x = s2.open_url("https://example.com/one", incognito=true)
+  let _ = s2.open_url("https://example.com/two", incognito=true)
+  s2.select_tab(x.id)
+  debug_assert(s2.active_tab_id() == Some(x.id), "incog-1 selected before load")
+  s2.on_app_visibility_change(false)
+  let seed2 = mobile_core::MobileSpaceStore::new()
+  let _ = seed2.open_tab_in_space("space-design", "https://example.com/a", "A", 100L)
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed2.snapshot_json()))))
+  t2.frame()
+  debug_assert(s2.active_tab_id() == Some(x.id), "incog-1 preserved after late LoadedState")
+  debug_assert(s2.is_incognito() && !s2.space_store.v.can_shrink_or_snapshot_card(), "incognito background guard preserved")
+  t2.dispose()
+}
+
+test "R3 P2-1: enabling then disabling Sync within a single signals::batch triggers sync_worker_retirer immediately" {
+  let s = MobileAppState::new(clock=fn() { 1000L })
+  let c = MobileAuthSyncController::new(mobile_core::MobileAuthConfig::ios("ios-b.apps.googleusercontent.com", "com.googleusercontent.apps.ios-b"), "ios-dev-batch", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  let slot_started = signals::ref_new(false)
+  let retired_calls = signals::ref_new(0)
+  s.set_sync_worker_factory(fn() {
+    slot_started.v = true
+    let (sw, _sc) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    Some(sw)
+  })
+  s.set_sync_worker_retirer(fn() {
+    slot_started.v = false
+    retired_calls.v += 1
+  })
+  signals::batch(fn() {
+    s.set_sync_feature_enabled(true)
+    s.set_sync_feature_enabled(false)
+  })
+  debug_assert(!s.sync_feature_enabled() && !c.has_worker(), "sync disabled and controller worker closed")
+  debug_assert(!slot_started.v && retired_calls.v == 1, "host retirer ran synchronously inside same batch")
+  s.dispose()
+}
+
+test "R3.1 Bug A & B: archiving non-active tab keeps active tab, and archiving last tab in Design clears active_tab_id without jumping to Work" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let d1 = match seed.open_tab_in_space("space-design", "https://example.com/d1", "D1", 100L) { Some(t) => t; None => panic("d1") }
+  let d2 = match seed.open_tab_in_space("space-design", "https://example.com/d2", "D2", 200L) { Some(t) => t; None => panic("d2") }
+  let d3 = match seed.open_tab_in_space("space-design", "https://example.com/d3", "D3", 300L) { Some(t) => t; None => panic("d3") }
+  let _w1 = match seed.open_tab_in_space("space-work", "https://example.com/w1", "W1", 400L) { Some(t) => t; None => panic("w1") }
+  let _ = seed.select_tab(d1.id, 500L)
+  let seed_raw = seed.snapshot_json()
+
+  // Bug A: active tab is d1 in space-design; archiving non-active d2 must NOT hijack active tab to d3.
+  let (s, t) = load_snapshot_for_test(seed_raw)
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(d1.id), "loaded on d1 in space-design")
+  debug_assert(s.archive_tab(d2.id), "archive non-active d2")
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(d1.id), "archiving d2 preserves active d1")
+
+  // Archiving active d1 chooses remaining tab in space-design with max last_active_ms (d3).
+  debug_assert(s.archive_tab(d1.id), "archive active d1")
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(d3.id), "archiving d1 activates d3 in Design")
+
+  // Bug B: archiving the last tab (d3) in space-design must stay in space-design with active_tab_id = None (never cross-mount w1 from space-work).
+  debug_assert(s.archive_tab(d3.id), "archive last tab d3 in space-design")
+  debug_assert(s.space_store.v.active_space_id == "space-design", "active_space_id stays space-design")
+  debug_assert(s.active_tab_id() is None, "active_tab_id cleared when active Space becomes empty")
+  debug_assert(s.space_store.v.surface == mobile_core::MobileSurface::SearchEmpty, "Reading -> SearchEmpty when Space emptied")
+  debug_assert(s.slots.length() == 0, "must not mount space-work tab slot when space-design is emptied")
+  let disk = match mobile_core::MobileSpaceStore::from_snapshot_json(s.snapshot_json()) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(disk.active_space_id == "space-design" && disk.tabs.active_tab_id is None, "persisted snapshot has no split-brain across spaces")
+  t.dispose()
+}
+
+test "R3.1 LoadedState user_chose_tab(1): tapping Spaces during Loading preserves shell_tab=1 and TabGrid surface" {
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  s.select_shell_tab(1)
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "Spaces selected during Loading")
+
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/a", "A", 100L)
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t.frame()
+  debug_assert(s.shell_tab.get() == 1, "shell_tab=1 preserved after late LoadedState")
+  debug_assert(s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "surface synced to TabGrid after late LoadedState")
+  debug_assert(s.slots.length() == 0, "BrowserSlot stays lazy while on TabGrid")
+  t.dispose()
+}
+
+test "R4 P1: archiving active tab C after selecting A over newer-order B returns to most-recently-active A" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _w = match seed.open_tab_in_space("space-work", "https://example.com/w", "W", 100L) { Some(t) => t; None => panic("w") }
+  let a = match seed.open_tab_in_space("space-design", "https://example.com/a", "A", 200L) { Some(t) => t; None => panic("a") }
+  let _b = match seed.open_tab_in_space("space-design", "https://example.com/b", "B", 300L) { Some(t) => t; None => panic("b") }
+  let _ = seed.select_tab(a.id, 500L)
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.space_store.v.active_space_id == "space-design" && s.active_tab_id() == Some(a.id), "started on A")
+  let c = s.open_url("https://example.com/c", title="C")
+  debug_assert(s.active_tab_id() == Some(c.id), "C active in Design")
+  debug_assert(s.archive_tab(c.id), "archive C")
+  debug_assert(s.space_store.v.active_space_id == "space-design", "stays in Design")
+  debug_assert(s.active_tab_id() == Some(a.id), "falls back to most-recently-active A (500ms) rather than tail B (300ms)")
+  t.dispose()
+}
+
+test "R4 P2-2: emptying Design clears active_normal_tab_id so raw snapshot active_tab_id is null and startup does not target Work" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let w = match seed.open_tab_in_space("space-work", "https://example.com/w", "W", 100L) { Some(t) => t; None => panic("w") }
+  let d = match seed.open_tab_in_space("space-design", "https://example.com/d", "D", 200L) { Some(t) => t; None => panic("d") }
+  let (s, t) = load_snapshot_for_test(seed.snapshot_json())
+  debug_assert(s.archive_tab(d.id), "archive last Design tab")
+  let raw = s.snapshot_json()
+  debug_assert(raw.contains("\"active_tab_id\":null"), "raw tab_snapshot.active_tab_id must be null, got: " + raw)
+  debug_assert(s.manager.v.initial_startup_surface() != mobile_core::StartupSurface::ActiveTab(w.id), "initial_startup_surface must not target Work tab")
+  t.dispose()
+}
+
+test "R4 P2-1: opening normal or incognito tab during Loading then tapping Tabs preserves shell_tab=1 and TabGrid across LoadedState" {
+  // 1. Normal tab opened during Loading, then user taps Spaces (1) before LoadedState arrives.
+  let s = MobileAppState::new(clock=fn() { 2000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  let _ = s.open_url("https://example.com/early")
+  s.select_shell_tab(1)
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/a", "A", 100L)
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t.frame()
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "normal Loading open + Tabs keeps TabGrid")
+  t.dispose()
+
+  // 2. Incognito tab opened during Loading, then user taps Spaces (1) before LoadedState arrives.
+  let s2 = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load")
+  let _ = s2.open_url("https://example.com/inc", incognito=true)
+  s2.select_shell_tab(1)
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 1 && s2.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "incognito Loading open + Tabs keeps TabGrid")
+  t2.dispose()
+}
+
+test "R5 P2: run_auto_archive while on TabGrid preserves shell_tab=1 and TabGrid surface (live and post-Loading)" {
+  // 1. Live: Design has A(100ms), B(600ms, active); advance clock past 24h, switch to Tabs, run_auto_archive.
+  let now = signals::ref_new(600L)
+  let seed = mobile_core::MobileSpaceStore::new()
+  let a = match seed.open_tab_in_space("space-design", "https://example.com/a", "A", 100L) { Some(t) => t; None => panic("a") }
+  let b = match seed.open_tab_in_space("space-design", "https://example.com/b", "B", 600L) { Some(t) => t; None => panic("b") }
+  let _ = seed.select_tab(b.id, 600L)
+  let seed_raw = seed.snapshot_json()
+
+  let s = MobileAppState::new(clock=fn() { now.v })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let t = make_tester(s)
+  debug_assert(s.request_persisted_load(), "load")
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+  t.frame()
+  now.v = 86400200L
+  s.select_shell_tab(1)
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "on TabGrid before auto-archive")
+  let archived = s.run_auto_archive()
+  debug_assert(archived.length() == 1 && archived[0] == a.id, "only stale A archived")
+  debug_assert(s.active_tab_id() == Some(b.id), "B remains active")
+  debug_assert(s.shell_tab.get() == 1 && s.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "stays on shell_tab=1 and TabGrid")
+  t.dispose()
+
+  // 2. Loading open C + select_shell_tab(1), then LoadedState arrives, then run_auto_archive.
+  let now2 = signals::ref_new(600L)
+  let s2 = MobileAppState::new(clock=fn() { now2.v })
+  let (pw2, _pc2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s2.attach_persist_worker(pw2)
+  let t2 = make_tester(s2)
+  debug_assert(s2.request_persisted_load(), "load 2")
+  let _c = s2.open_url("https://example.com/c", title="C")
+  s2.select_shell_tab(1)
+  s2.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed_raw))))
+  t2.frame()
+  debug_assert(s2.shell_tab.get() == 1 && s2.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "post-LoadedState on TabGrid")
+  now2.v = 86400200L
+  let archived2 = s2.run_auto_archive()
+  debug_assert(archived2.length() == 1 && archived2[0] == a.id, "only stale A archived post-Loading")
+  debug_assert(s2.shell_tab.get() == 1 && s2.space_store.v.surface == mobile_core::MobileSurface::TabGrid, "post-Loading run_auto_archive keeps TabGrid")
+  t2.dispose()
+}
