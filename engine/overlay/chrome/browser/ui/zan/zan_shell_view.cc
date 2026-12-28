@@ -697,24 +697,34 @@ void ZanShellView::EnsureShadowRoomTargeterInstalled() {
   SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
 }
 
+void ZanShellView::SyncTrailingPassthrough() {
+  const int total = shadow_room_dip_ + resize_passthrough_dip_;
+  if (total > 0) {
+    EnsureShadowRoomTargeterInstalled();
+  }
+  SetSidebarShadowRoomPassthroughPlatform(
+      invar_host_, total,
+      IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL()));
+}
+
 void ZanShellView::SetShadowRoomDip(int shadow_room_dip) {
   if (rail_in_place_motion_state_ != RailInPlaceMotionState::kIdle &&
       !IsRailInPlaceActive()) {
     OnRailInPlaceMotionEvent(RailInPlaceMotionEvent::kDisabled);
   }
   const int safe = shadow_room_dip > 0 ? shadow_room_dip : 0;
-  if (safe > 0 && ShouldInstallRailInPlaceShadowRoomHooks(
-                      IsRailInPlaceHostCapEnabled(), HasRailInPlaceUiCap())) {
-    EnsureShadowRoomTargeterInstalled();
-  }
   const bool changed = (shadow_room_dip_ != safe);
   shadow_room_dip_ = safe;
-  SetSidebarShadowRoomPassthroughPlatform(
-      invar_host_, shadow_room_dip_,
-      IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL()));
+  SyncTrailingPassthrough();
   if (changed && invar_sidebar_) {
     invar_sidebar_->PushSnapshot();
   }
+}
+
+void ZanShellView::SetResizePassthroughDip(int passthrough_dip) {
+  const int safe = passthrough_dip > 0 ? passthrough_dip : 0;
+  resize_passthrough_dip_ = safe;
+  SyncTrailingPassthrough();
 }
 
 bool ZanShellView::DoesIntersectRect(const views::View* target,
@@ -722,13 +732,14 @@ bool ZanShellView::DoesIntersectRect(const views::View* target,
   if (!views::ViewTargeterDelegate::DoesIntersectRect(target, rect)) {
     return false;
   }
-  if (shadow_room_dip_ <= 0) {
+  const int total_passthrough = shadow_room_dip_ + resize_passthrough_dip_;
+  if (total_passthrough <= 0) {
     return true;
   }
   const bool visual_right =
       IsSidebarOnVisualRightEdge(IsRightSideActive(), base::i18n::IsRTL());
   if (!DoesRectIntersectRailInPlaceCardBand(
-          rect.x(), rect.width(), width(), visual_right, shadow_room_dip_)) {
+          rect.x(), rect.width(), width(), visual_right, total_passthrough)) {
     return false;
   }
 #if BUILDFLAG(IS_WIN)

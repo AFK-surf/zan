@@ -3555,10 +3555,10 @@ bool ZanInvarSidebar::OnAddedToWidget() {
                << surface_id_;
     return false;
   }
-  const bool wrap_shadow_room_passthrough =
-      ShouldInstallRailInPlaceShadowRoomHooks(
-          IsRailInPlaceHostEnabled(),
-          shell_view_ && shell_view_->HasRailInPlaceUiCap());
+  // Always wrap the sidebar native view in the passthrough container on macOS
+  // so both docked/floating resize passthrough and rail-in-place shadow room
+  // pass pointer moves/presses directly through to Chromium's ResizeArea.
+  constexpr bool wrap_shadow_room_passthrough = true;
   if (!AttachInvarNativeViewPlatform(
           host_view_, native_view,
           /*forward_browser_shortcuts=*/true,
@@ -3569,6 +3569,9 @@ bool ZanInvarSidebar::OnAddedToWidget() {
     return false;
   }
   attached_to_host_view_ = true;
+  if (shell_view_) {
+    shell_view_->SyncTrailingPassthrough();
+  }
 #if BUILDFLAG(IS_MAC)
   if (host_view_) {
     if (!host_view_->layer()) {

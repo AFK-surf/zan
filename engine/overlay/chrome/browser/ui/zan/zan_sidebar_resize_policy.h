@@ -25,21 +25,30 @@ struct SidebarResizeBar {
   constexpr bool empty() const { return w <= 0 || h <= 0; }
 };
 
-// The bar inside a resize strip of the given size: centered, never touching
-// either side of the strip, so it covers neither the sidebar nor the web card.
-// When `seam_claimed` is true, the docked strip is 4 DIP wide beside the web
-// card and draws a 2 DIP centered bar (`[1, 3)`), 1 DIP clear of both the
-// scrollbar thumb and the web card. A strip too thin or too short draws none.
-constexpr SidebarResizeBar ComputeSidebarResizeBar(int strip_w,
-                                                   int strip_h,
-                                                   bool seam_claimed = false) {
+// The bar inside a resize strip of the given size: centered inside the
+// uncovered outer sub-band (`strip_w - inner_passthrough_dip`), never touching
+// either side of that sub-band or painting into the inner `inner_passthrough_dip`
+// overlapped with ZanShellView. When `seam_claimed` is true, the uncovered outer
+// strip is 4 DIP wide beside the web card and draws a 2 DIP centered bar
+// (`[1, 3)` within the outer strip), 1 DIP clear of both the scrollbar thumb
+// and the web card. A strip too thin or too short draws none.
+constexpr SidebarResizeBar ComputeSidebarResizeBar(
+    int strip_w,
+    int strip_h,
+    bool seam_claimed = false,
+    int inner_passthrough_dip = 0,
+    bool trailing_side = false) {
+  const int safe_inner =
+      inner_passthrough_dip > 0 ? inner_passthrough_dip : 0;
+  const int uncovered_w = strip_w > safe_inner ? (strip_w - safe_inner) : 0;
   const int min_w = seam_claimed ? 2 : 3;
-  const int w = std::min(4, strip_w - 2);
+  const int w = (std::min)(4, uncovered_w - 2);
   const int h = strip_h - 2 * kSidebarResizeBarEndInsetDip;
   if (w < min_w || h < 2 * w) {
     return {};
   }
-  return {(strip_w - w) / 2, kSidebarResizeBarEndInsetDip, w, h};
+  const int visual_x = trailing_side ? 0 : safe_inner;
+  return {visual_x + (uncovered_w - w) / 2, kSidebarResizeBarEndInsetDip, w, h};
 }
 
 // Whether the frame gap beside the web card begins where the sidebar's own

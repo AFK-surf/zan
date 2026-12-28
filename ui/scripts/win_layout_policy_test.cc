@@ -112,6 +112,44 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   const auto claimed_resizing = zan::ComputeSidebarShellLayout(268, 760, 0, 4, 268, 6, false, false, true, false, 0, 0);
   assert(claimed_resizing.visible && claimed_resizing.x == 0 && claimed_resizing.w == 264 && claimed_resizing.h == 760);
 
+  // Inward resize hit-target extension (4 -> 8 DIP docked claimed & rail-in-place
+  // floating; 5 -> 8 DIP legacy floating; unclaimed stays 5 DIP + 8 DIP MCV gap = 13 DIP):
+  assert(zan::ComputeSidebarResizeInnerPassthroughDip(4, true) == 4);
+  assert(zan::ComputeSidebarResizeInnerPassthroughDip(5, true) == 3);
+  assert(zan::ComputeSidebarResizeInnerPassthroughDip(8, true) == 0);
+  assert(zan::ComputeSidebarResizeInnerPassthroughDip(4, false) == 0);
+  assert(zan::ComputeSidebarResizeInnerPassthroughDip(0, true) == 0);
+  {
+    // Left docked claimed: outer [244, 248) -> hit [240, 248), uncovered local [4, 8).
+    const auto g_left = zan::ComputeSidebarResizeAreaGeometry(244, 4, false, true);
+    assert(g_left.x == 240 && g_left.width == 8 && g_left.outer_width == 4 &&
+           g_left.inner_passthrough == 4 && g_left.visual_x_in_area == 4);
+    // Right docked claimed: outer [0, 4) -> hit [0, 8), uncovered local [0, 4).
+    const auto g_right = zan::ComputeSidebarResizeAreaGeometry(0, 4, true, true);
+    assert(g_right.x == 0 && g_right.width == 8 && g_right.outer_width == 4 &&
+           g_right.inner_passthrough == 4 && g_right.visual_x_in_area == 0);
+    // Right rail-in-place floating (shadowRoom=40): outer [40, 44) -> hit [40, 48).
+    const auto g_rip_right = zan::ComputeSidebarResizeAreaGeometry(40, 4, true, true);
+    assert(g_rip_right.x == 40 && g_rip_right.width == 8 &&
+           g_rip_right.outer_width == 4 && g_rip_right.inner_passthrough == 4 &&
+           g_rip_right.visual_x_in_area == 0);
+    // Left legacy floating: outer [241, 246) (5 DIP) -> hit [238, 246) (8 DIP), visual [3, 8).
+    const auto g_float_left = zan::ComputeSidebarResizeAreaGeometry(241, 5, false, true);
+    assert(g_float_left.x == 238 && g_float_left.width == 8 &&
+           g_float_left.outer_width == 5 && g_float_left.inner_passthrough == 3 &&
+           g_float_left.visual_x_in_area == 3);
+    // Right legacy floating: outer [0, 5) -> hit [0, 8), visual [0, 5).
+    const auto g_float_right = zan::ComputeSidebarResizeAreaGeometry(0, 5, true, true);
+    assert(g_float_right.x == 0 && g_float_right.width == 8 &&
+           g_float_right.outer_width == 5 && g_float_right.inner_passthrough == 3 &&
+           g_float_right.visual_x_in_area == 0);
+    // Docked unclaimed (Split View / Side Panel): no inward extension (5 DIP + 8 DIP MCV gap = 13 DIP).
+    const auto g_unclaimed = zan::ComputeSidebarResizeAreaGeometry(235, 5, false, false);
+    assert(g_unclaimed.x == 235 && g_unclaimed.width == 5 &&
+           g_unclaimed.outer_width == 5 && g_unclaimed.inner_passthrough == 0 &&
+           g_unclaimed.visual_x_in_area == 0);
+  }
+
   // Drop-target visibility flips (false -> true -> false): live query + synchronous
   // BrowserView layout invalidation keeps region width, MCV leading inset, top_container.x, shell,
   // resize_area_, and trailingSeamInset strictly consistent within one layout pass,

@@ -20,6 +20,7 @@ namespace zan {
 
 inline constexpr int kZanSidebarResizeStripGripViewId = 0x5A414E02;
 inline constexpr int kZanSidebarResizeGapGripViewId = 0x5A414E03;
+inline constexpr int kZanSidebarResizeStripBgViewId = 0x5A414E04;
 
 // Makes the sidebar's resize handle visible and as wide as it looks. Chromium's
 // views::ResizeArea is a transparent strip inside the sidebar's region, which
@@ -56,6 +57,11 @@ class SidebarResizeGrip : public views::View,
   bool seam_claimed() const { return seam_claimed_; }
   void SetTrailingSide(bool trailing_side);
   bool trailing_side() const { return trailing_side_; }
+  // Width (DIP) of the inner side of the ResizeArea that overlaps ZanShellView
+  // for pointer passthrough. Background, card-side shadow, and the hover bar
+  // stay strictly inside the uncovered outer sub-band (`width() - dip`).
+  void SetInnerPassthroughDip(int dip);
+  int inner_passthrough_dip() const { return inner_passthrough_dip_; }
 
   // views::View:
   bool GetCanProcessEventsWithinSubtree() const override;
@@ -103,6 +109,7 @@ class SidebarResizeGrip : public views::View,
   // touch is only meaningful once both are placed.
   void RefreshAfterLayout();
   void ResetBar();
+  void SyncUncoveredStripBackground();
   void Refresh(bool engaged, bool dragging, double inherited_opacity);
   void FadeIn();
 
@@ -121,6 +128,7 @@ class SidebarResizeGrip : public views::View,
   bool docked_ = false;
   bool seam_claimed_ = false;
   bool trailing_side_ = false;
+  int inner_passthrough_dip_ = 0;
   bool shown_ = false;
   base::OneShotTimer show_delay_;
   base::OneShotTimer after_layout_;

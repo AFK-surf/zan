@@ -145,6 +145,41 @@ int main() {
   Expect(ComputeSidebarResizeBar(3, 700, true).empty(),
          "claimed 3 DIP strip too thin for 2 DIP bar");
 
+  // Extended 8 DIP hit-target (4 DIP inner passthrough + 4 DIP uncovered outer
+  // strip when claimed, or 3 DIP inner + 5 DIP outer when legacy floating):
+  // the hover bar paints strictly inside the uncovered outer sub-band so it
+  // never paints into ZanShellView or occludes the [241, 244] scrollbar thumb.
+  const SidebarResizeBar claimed_8_left =
+      ComputeSidebarResizeBar(8, 700, /*seam_claimed=*/true,
+                              /*inner_passthrough_dip=*/4,
+                              /*trailing_side=*/false);
+  Expect(claimed_8_left.x == 5 && claimed_8_left.w == 2 &&
+             claimed_8_left.y == 16 && claimed_8_left.h == 668,
+         "left claimed 8 DIP hit strip draws 2 DIP bar in uncovered [4,8) at [5,7)",
+         claimed_8_left.x, claimed_8_left.w);
+  const SidebarResizeBar claimed_8_right =
+      ComputeSidebarResizeBar(8, 700, /*seam_claimed=*/true,
+                              /*inner_passthrough_dip=*/4,
+                              /*trailing_side=*/true);
+  Expect(claimed_8_right.x == 1 && claimed_8_right.w == 2 &&
+             claimed_8_right.y == 16 && claimed_8_right.h == 668,
+         "right claimed 8 DIP hit strip draws 2 DIP bar in uncovered [0,4) at [1,3)",
+         claimed_8_right.x, claimed_8_right.w);
+  const SidebarResizeBar float_8_left =
+      ComputeSidebarResizeBar(8, 700, /*seam_claimed=*/false,
+                              /*inner_passthrough_dip=*/3,
+                              /*trailing_side=*/false);
+  Expect(float_8_left.x == 4 && float_8_left.w == 3,
+         "left legacy floating 8 DIP hit strip draws 3 DIP bar in uncovered [3,8) at [4,7)",
+         float_8_left.x, float_8_left.w);
+  const SidebarResizeBar float_8_right =
+      ComputeSidebarResizeBar(8, 700, /*seam_claimed=*/false,
+                              /*inner_passthrough_dip=*/3,
+                              /*trailing_side=*/true);
+  Expect(float_8_right.x == 1 && float_8_right.w == 3,
+         "right legacy floating 8 DIP hit strip draws 3 DIP bar in uncovered [0,5) at [1,4)",
+         float_8_right.x, float_8_right.w);
+
   // Default-width snap distance: disabled in Zan shell so dragging from the
   // 240 DIP default responds on step 1 instead of stalling for 15 DIP (#1372).
   Expect(SidebarDefaultWidthSnapDistanceDip(/*shell_enabled=*/true, 15) == 0,

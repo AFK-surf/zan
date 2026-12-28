@@ -1,5 +1,7 @@
 #include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
 
+#include "chrome/browser/ui/zan/zan_sidebar_resize_grip.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <memory>
@@ -392,6 +394,7 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
   }
   void RemovedFromWidget() override {
     strip_observation_.Reset();
+    strip_bg_observation_.Reset();
     strip_parent_observation_.Reset();
     host_observation_.Reset();
     Watch(nullptr);
@@ -411,6 +414,9 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
   void OnViewIsDeleting(views::View* observed_view) override {
     if (strip_observation_.GetSource() == observed_view) {
       strip_observation_.Reset();
+    }
+    if (strip_bg_observation_.GetSource() == observed_view) {
+      strip_bg_observation_.Reset();
     }
     if (strip_parent_observation_.GetSource() == observed_view) {
       strip_parent_observation_.Reset();
@@ -469,6 +475,19 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
       host_observation_.Reset();
       host_observation_.Observe(card_tile_->parent());
     }
+    views::View* strip_bg =
+        strip ? strip->GetViewByID(kZanSidebarResizeStripBgViewId) : nullptr;
+    if (strip_bg_observation_.GetSource() != strip_bg) {
+      strip_bg_observation_.Reset();
+      if (strip_bg) {
+        strip_bg_observation_.Observe(strip_bg);
+      }
+    }
+    const int max_piece_w =
+        (strip && strip_bg && strip_bg->width() > 0 &&
+         strip_bg->width() < strip->width())
+            ? strip_bg->width()
+            : 0;
     gfx::Rect bounds;
     InsetRect card_in_piece{};
     float radius = 0.0f;
@@ -485,7 +504,7 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
                                           in_tile.w, in_tile.h)));
       const CornerMaskTileSpec spec = ComputeCardSideShadowPiece(
           InsetRect{0, 0, strip->width(), strip->height()}, ToInsetRect(card),
-          card_tile_->radius(), base::i18n::IsRTL());
+          card_tile_->radius(), base::i18n::IsRTL(), max_piece_w);
       if (spec.visible) {
         bounds = ToGfxRect(spec.bounds_in_host);
         card_in_piece = spec.container_in_tile;
@@ -508,6 +527,8 @@ class ZanCardSideShadowView : public ZanCornerMaskView,
 
   base::ScopedObservation<views::View, views::ViewObserver>
       strip_observation_{this};
+  base::ScopedObservation<views::View, views::ViewObserver>
+      strip_bg_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>
       strip_parent_observation_{this};
   base::ScopedObservation<views::View, views::ViewObserver>

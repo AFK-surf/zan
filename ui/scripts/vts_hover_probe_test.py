@@ -1197,6 +1197,7 @@ struct ZanShellView {
   int resting_gap_dip() const { return resting_gap_dip_; }
   void SetShadowRoomDip(int s) { shadow_room_dip_ = s > 0 ? s : 0; }
   int shadow_room_dip() const { return shadow_room_dip_; }
+  int resize_passthrough_dip_ = 0; void SetResizePassthroughDip(int d) { resize_passthrough_dip_ = d > 0 ? d : 0; }
   void SetVisible(bool v) {
     if (v && !visible) sized_in_pass = true;
     visible = v;
@@ -1234,8 +1235,8 @@ struct ZanShellView {
 };
 constexpr int kZanSidebarResizeStripGripViewId = 9991;
 struct SidebarResizeGrip {
-  bool trailing_side = false;
-  void SetTrailingSide(bool t) { trailing_side = t; }
+  bool trailing_side = false; int inner_passthrough = 0;
+  void SetTrailingSide(bool t) { trailing_side = t; } void SetInnerPassthroughDip(int d) { inner_passthrough = d; }
 };
 }  // namespace zan
 namespace views {
@@ -1753,7 +1754,7 @@ int main() {
         assert(r.shell.rect.x() == zan::kFlyoutWindowInsetDip && r.shell.rect.y() == 4 &&
                r.shell.rect.width() == docked_w + 1 && r.shell.rect.height() == 792);
         const auto handle = r.resize_area_->rect;
-        assert(handle.x() == r.shell.rect.x() + r.shell.rect.width() && handle.width() == 5);
+        assert(handle.x() == r.shell.rect.x() + r.shell.rect.width() - 3 && handle.width() == 8 && r.shell.resize_passthrough_dip_ == 3);
         assert(handle.y() == r.shell.rect.y() && handle.height() == r.shell.rect.height());
 
         // Pin (recording 00:29.99, docked width 400 DIP).
@@ -2305,8 +2306,8 @@ int main() {
            !r.shell.collapsed_rail_active_);
     assert(r.shell.laid_out_expanded_surface_width_dip() == kExpectedExpandedW);
     assert(r.shell.trailing_seam_inset == 9);
-    assert(r.resize_area_->visible && r.resize_area_->rect.x() == 244 &&
-           r.resize_area_->rect.width() == 4);
+    assert(r.resize_area_->visible && r.resize_area_->rect.x() == 240 &&
+           r.resize_area_->rect.width() == 8 && r.shell.resize_passthrough_dip_ == 4);
     // Hover exit via production AnimateExpandOnHover(false): enters
     // kCollapsingToRail, sets sidebarDocking=true (webpage behind shrinking
     // card), keeps shadowRoom=40 & surface 284, hides resize handle (P2-2).
@@ -2372,8 +2373,8 @@ int main() {
            r.shell.rect.width() == kExpectedExpandedW &&
            r.shell.shadow_room_dip() == 0 && !r.shell.docking_flyout);
     assert(r.shell.trailing_seam_inset == 9);
-    assert(r.resize_area_->visible && r.resize_area_->rect.x() == 244 &&
-           r.resize_area_->rect.width() == 4);
+    assert(r.resize_area_->visible && r.resize_area_->rect.x() == 240 &&
+           r.resize_area_->rect.width() == 8 && r.shell.resize_passthrough_dip_ == 4);
     // 4b. Pinned + Library push (176 DIP): shell widens to 420 DIP, while both
     //     sidebarPushLaidOut and laid_out_expanded_surface_width_dip stay at
     //     the pre-push expanded surface width (244 DIP, not 420).
@@ -2518,7 +2519,7 @@ int main() {
     assert(r.shell.visible && r.shell.rect.x() == 4 && r.shell.rect.width() == 244 &&
            r.shell.shadow_room_dip() == 0 && !r.shell.docking_flyout);
     assert(r.resize_area_->visible && r.resize_area_->rect.x() == 0 &&
-           r.resize_area_->rect.width() == 4);
+           r.resize_area_->rect.width() == 8 && r.shell.resize_passthrough_dip_ == 4);
     assert(r.resize_area_->grip.trailing_side);
     assert(r.shell.trailing_seam_inset == 9);
     // C16, C20, C21, C22, C23: right-side wiring on IsZanRightSideActive,
@@ -2545,9 +2546,7 @@ int main() {
            r.shell.shadow_room_dip() == zan::kRailInPlaceShadowRoomDip &&
            !r.shell.docking_flyout &&
            r.shell.laid_out_expanded_surface_width_dip() == 244);
-    assert(r.resize_area_->visible &&
-           r.resize_area_->rect.x() == zan::kRailInPlaceShadowRoomDip &&
-           r.resize_area_->rect.width() == 4);
+    assert(r.resize_area_->visible && r.resize_area_->rect.x() == zan::kRailInPlaceShadowRoomDip && r.resize_area_->rect.width() == 8);
     assert(r.resize_area_->grip.trailing_side);
     assert(r.shell.trailing_seam_inset == 9);
     // C16, C20, C21, C22, C23: right-side wiring on IsZanRightSideActive,

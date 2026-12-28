@@ -3521,7 +3521,7 @@ index 169aee34fb3855b3e85fc99725013a2259290e08..715da9b8a309313e1f62bb55ca725d1b
        PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
    if (!painted) {
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f394ef5be 100644
+index 6aab2644ff83c3301010734cc6d2797d8fbf671b..33ae68d56f5ba5f1f1e89e73f397448978287e49 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -41,8 +41,20 @@
@@ -3570,7 +3570,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
  #include "ui/views/controls/button/label_button.h"
  #include "ui/views/controls/focus_ring.h"
  #include "ui/views/controls/resize_area.h"
-@@ -87,8 +111,503 @@
+@@ -87,8 +111,510 @@
  namespace {
  constexpr int kResizeAreaWidth = 5;
  constexpr int kCollapsedResizeAreaWidth = 2;
@@ -3803,7 +3803,14 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
 +      const bool transparent_bg = zan::ShouldResizeAreaUseTransparentBackground(
 +          is_translucent, shell && shell->flyout_layout_active(),
 +          shell && shell->docking_flyout_active());
-+      resize_area_->SetBackground(transparent_bg ? nullptr : make_bg());
++      if (views::View* bg_target =
++              resize_area_->GetViewByID(zan::kZanSidebarResizeStripBgViewId)) {
++        resize_area_->SetBackground(nullptr);
++        bg_target->SetBackground(transparent_bg ? nullptr : make_bg());
++        bg_target->SchedulePaint();
++      } else {
++        resize_area_->SetBackground(transparent_bg ? nullptr : make_bg());
++      }
 +      resize_area_->SchedulePaint();
 +      if (!zan::IsMemberBrowser(browser_view_->browser())) {
 +        browser_view_->SetBackground(make_bg());
@@ -4074,7 +4081,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
  
  // Shadow is used in expand-on-hover mode. Shadow radius and opacity are dynamic
  // and set by the layout.
-@@ -97,8 +616,16 @@ constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
+@@ -97,8 +623,16 @@ constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
      {.light_key = 0.3,
       .light_ambient = 0.0,
       .dark_key = 0.6,
@@ -4091,7 +4098,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
  // This is the minimum time before EOH can be triggered.
  constexpr base::TimeDelta kVerticalTabsExpandOnHoverVelocityHeuristicDelay =
      base::Milliseconds(50);
-@@ -195,9 +722,22 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
+@@ -195,9 +729,28 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
  
    // Views that go into the content area above
    // --------------
@@ -4110,12 +4117,18 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
 +            },
 +            base::Unretained(browser_view))));
 +    zan::AddCardSideShadow(resize_area_);
++    auto resize_bg = std::make_unique<views::View>();
++    resize_bg->SetID(zan::kZanSidebarResizeStripBgViewId);
++    resize_bg->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    resize_bg->SetCanProcessEventsWithinSubtree(false);
++    resize_bg->GetViewAccessibility().SetIsIgnored(true);
++    resize_area_->AddChildViewAt(std::move(resize_bg), 0);
 +  }
    resize_area_->SetProperty(views::kViewIgnoredByLayoutKey, true);
    resize_area_->SetFocusBehavior(views::View::FocusBehavior::ACCESSIBLE_ONLY);
    views::FocusRing::Install(resize_area_);
    resize_area_->GetViewAccessibility().SetName(
-@@ -218,11 +758,56 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
+@@ -218,11 +771,56 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
        *this, *browser_view,
        /*primary_color=*/CustomCornersBackground::FrameTheme(),
        /*corner_color=*/CustomCornersBackground::ToolbarTheme()));
@@ -4173,7 +4186,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    if (base::FeatureList::IsEnabled(features::kTabGroupsFocusing)) {
      focus_swipe_controller_ =
          std::make_unique<VerticalTabStripFocusSwipeController>(this);
-@@ -230,9 +815,20 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
+@@ -230,9 +828,20 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
  
    SetNotifyEnterExitOnChild(true);
  }
@@ -4194,7 +4207,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
      lock->ClearRegionViewOnDestruction();
    }
    hover_locks_.clear();
-@@ -298,9 +894,13 @@ void VerticalTabStripRegionView::OnAnimationProgressed(
+@@ -298,9 +907,13 @@ void VerticalTabStripRegionView::OnAnimationProgressed(
        // at this point, so instead check that the target collapse state is
        // expanded. As a result, this also gets executed when cancelling expand
        // on hover animations, but since the collapse state must have already
@@ -4209,7 +4222,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
        }
        break;
    }
-@@ -313,8 +913,22 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
+@@ -313,8 +926,22 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
    if (resize_area_->GetVisible() && IsHitInView(resize_area_, point)) {
      return false;
    }
@@ -4232,7 +4245,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
      gfx::Point point_in_child = point;
      views::View::ConvertPointToTarget(this, top_button_container_,
                                        &point_in_child);
-@@ -363,13 +977,21 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
+@@ -363,13 +990,21 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
  }
  
  void VerticalTabStripRegionView::SetToolbarHeightForLayout(int toolbar_height) {
@@ -4254,7 +4267,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
  
  void VerticalTabStripRegionView::SetIsExitingExpandOnHoverForLayout(
      bool is_exiting_expand_on_hover) {
-@@ -406,11 +1028,86 @@ void VerticalTabStripRegionView::AddedToWidget() {
+@@ -406,11 +1041,86 @@ void VerticalTabStripRegionView::AddedToWidget() {
            base::Unretained(this)));
    if (GetFocusManager()) {
      GetFocusManager()->AddFocusChangeListener(&focus_listener_);
@@ -4341,7 +4354,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    paint_as_active_subscription_ = {};
    if (GetFocusManager()) {
      GetFocusManager()->RemoveFocusChangeListener(&focus_listener_);
-@@ -421,8 +1118,31 @@ void VerticalTabStripRegionView::RemovedFromWidget() {
+@@ -421,8 +1131,31 @@ void VerticalTabStripRegionView::RemovedFromWidget() {
  views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
      const views::SizeBounds& size_bounds) const {
    views::ProposedLayout layout;
@@ -4373,7 +4386,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    const auto horizontal_padding =
        GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
    const auto vertical_padding = GetLayoutConstant(
-@@ -503,54 +1223,447 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+@@ -503,54 +1236,494 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
  
    return layout;
  }
@@ -4495,13 +4508,22 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
 +      zan_shell_for_layout && zan_shell_for_layout->docking_flyout_active());
 +  if (!zan::IsShellEnabled() ||
 +      (!is_expanded_on_hover_ && !hide_for_docking)) {
-+    const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(
++    const int outer_w = zan::ComputeDockedSidebarHandleWidthDip(
 +        resize_area_width_, zan_claimed_gap_dip_);
++    const bool right_side = IsZanRightSideActive();
++    const auto strip_geom = zan::ComputeSidebarResizeAreaGeometry(
++        right_side ? 0 : (bounds().width() - outer_w), outer_w, right_side,
++        zan::IsShellEnabled() && zan_claimed_gap_dip_ > 0);
++    const int handle_w = strip_geom.width;
 +    const int handle_x =
 +        IsZanRightSideActive() ? 0 : (bounds().width() - handle_w);
 +    resize_area_->SetBoundsRect(gfx::Rect(handle_x,
 +                                          0, handle_w,
 +                                          bounds().height()));
++    if (auto* grip = views::AsViewClass<zan::SidebarResizeGrip>(
++            resize_area_->GetViewByID(zan::kZanSidebarResizeStripGripViewId))) {
++      grip->SetInnerPassthroughDip(strip_geom.inner_passthrough);
++    }
 +  }
    resize_area_->SetVisible(ShouldShowResizeArea());
 -  shadow_frame_->SetBoundsRect(GetLocalBounds());
@@ -4543,6 +4565,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
 +            GetViewByID(zan::kZanShellViewId))) {
 +      zan_shell->SetTrailingSeamInsetDip(0);
 +      zan_shell->SetShadowRoomDip(0);
++      zan_shell->SetResizePassthroughDip(0);
 +      zan_shell->SetSidebarPushLaidOut(0);
 +      zan_shell->SetDockingFlyoutActive(false, shadow_frame());
 +      zan_shell->SetCollapsedRailActive(false);
@@ -4636,6 +4659,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
 +          zan::ComputeRailInPlaceTrailingSeamInsetDip(
 +              rail_in_place, 0, kResizeAreaWidth, zan_resting_gap_dip_));
 +      zan_shell->SetShadowRoomDip(0);
++      zan_shell->SetResizePassthroughDip(0);
 +      zan_shell->SetSidebarPushLaidOut(0);
 +      zan_shell->SetDockingFlyoutActive(false, shadow_frame());
 +      zan_shell->SetCollapsedRailActive(false);
@@ -4693,8 +4717,9 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
 +    zan_shell->SetBoundsRect(gfx::Rect(shell_layout.x, shell_layout.y,
 +                                       shell_layout.w, shell_layout.h));
 +    zan_shell->SetVisible(true);
-+    if (auto* grip = views::AsViewClass<zan::SidebarResizeGrip>(
-+            resize_area_->GetViewByID(zan::kZanSidebarResizeStripGripViewId))) {
++    auto* grip = views::AsViewClass<zan::SidebarResizeGrip>(
++        resize_area_->GetViewByID(zan::kZanSidebarResizeStripGripViewId));
++    if (grip) {
 +      grip->SetTrailingSide(sidebar_right);
 +    }
 +    if (rail_in_place) {
@@ -4704,26 +4729,61 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
 +              true, resting_collapsed_rail, rail_in_place_animating,
 +              in_place_handle_width);
 +      if (show_handle) {
-+        const int handle_x = zan::ComputeRailInPlaceResizeAreaXDip(
++        const int outer_x = zan::ComputeRailInPlaceResizeAreaXDip(
 +            sidebar_right, shell_layout.x, shell_layout.w, shadow_room);
++        const auto geom = zan::ComputeSidebarResizeAreaGeometry(
++            outer_x, in_place_handle_width, sidebar_right,
++            is_expanded_on_hover_ || zan_resting_gap_dip_ > 0);
 +        resize_area_->SetBoundsRect(gfx::Rect(
-+            handle_x, shell_layout.y, in_place_handle_width, shell_layout.h));
++            geom.x, shell_layout.y, geom.width, shell_layout.h));
++        if (grip) {
++          grip->SetInnerPassthroughDip(geom.inner_passthrough);
++        }
++        zan_shell->SetResizePassthroughDip(geom.inner_passthrough);
++      } else {
++        if (grip) {
++          grip->SetInnerPassthroughDip(0);
++        }
++        zan_shell->SetResizePassthroughDip(0);
 +      }
 +      resize_area_->SetVisible(show_handle);
 +    } else if (zan::ShouldHideResizeAreaDuringLayout(true, docking_flyout)) {
++      if (grip) {
++        grip->SetInnerPassthroughDip(0);
++      }
++      zan_shell->SetResizePassthroughDip(0);
 +      resize_area_->SetVisible(false);
 +    } else if (is_expanded_on_hover_) {
++      const bool show_handle = ShouldShowResizeArea();
++      const int outer_x =
++          sidebar_right ? 0 : (shell_layout.x + shell_layout.w);
++      const auto geom = zan::ComputeSidebarResizeAreaGeometry(
++          outer_x, kResizeAreaWidth, sidebar_right, show_handle);
 +      resize_area_->SetBoundsRect(gfx::Rect(
-+          sidebar_right ? 0 : shell_layout.x + shell_layout.w,
-+          shell_layout.y, kResizeAreaWidth, shell_layout.h));
-+      resize_area_->SetVisible(ShouldShowResizeArea());
-+    } else if (docking_changed) {
-+      const int docked_handle_w = zan::ComputeDockedSidebarHandleWidthDip(
++          geom.x, shell_layout.y, geom.width, shell_layout.h));
++      const int passthrough = show_handle ? geom.inner_passthrough : 0;
++      if (grip) {
++        grip->SetInnerPassthroughDip(passthrough);
++      }
++      zan_shell->SetResizePassthroughDip(passthrough);
++      resize_area_->SetVisible(show_handle);
++    } else {
++      const bool show_handle = ShouldShowResizeArea();
++      const int docked_outer_w = zan::ComputeDockedSidebarHandleWidthDip(
 +          resize_area_width_, zan_claimed_gap_dip_);
-+      resize_area_->SetBoundsRect(gfx::Rect(sidebar_right ? 0 : bounds().width() - docked_handle_w,
-+                                            0, docked_handle_w,
-+                                            bounds().height()));
-+      resize_area_->SetVisible(ShouldShowResizeArea());
++      const auto geom = zan::ComputeSidebarResizeAreaGeometry(
++          sidebar_right ? 0 : (bounds().width() - docked_outer_w),
++          docked_outer_w, sidebar_right, show_handle && seam_claimed);
++      const int passthrough = show_handle ? geom.inner_passthrough : 0;
++      if (grip) {
++        grip->SetInnerPassthroughDip(passthrough);
++      }
++      zan_shell->SetResizePassthroughDip(passthrough);
++      if (docking_changed) {
++        resize_area_->SetBoundsRect(gfx::Rect(
++            geom.x, 0, geom.width, bounds().height()));
++        resize_area_->SetVisible(show_handle);
++      }
 +    }
 +    if (floating_geometry || (state_controller_->IsCollapsed() && collapsed_w == 0)) {
 +      shadow_frame_->SetBoundsRect(zan_shell->bounds());
@@ -4830,7 +4890,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    if (resize_area_->HasFocus()) {
      int resize_amount = 0;
  
-@@ -624,8 +1737,14 @@ bool VerticalTabStripRegionView::HasOrganizerPanelView() const {
+@@ -624,8 +1797,14 @@ bool VerticalTabStripRegionView::HasOrganizerPanelView() const {
    return organizer_panel_view_ != nullptr;
  }
  
@@ -4845,7 +4905,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    // and client as well as when we transition between web contents area
    // underneath the expanded on hover overlay to outside it.
  #if BUILDFLAG(IS_WIN)
-@@ -732,31 +1851,72 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
+@@ -732,31 +1911,72 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
  }
  
  void VerticalTabStripRegionView::OnResize(int resize_amount,
@@ -4926,7 +4986,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
        new_state.uncollapsed_width =
            tabs::kVerticalTabStripDefaultUncollapsedWidth;
      }
-@@ -806,24 +1966,146 @@ bool VerticalTabStripRegionView::IsCollapsing() {
+@@ -806,24 +2026,146 @@ bool VerticalTabStripRegionView::IsCollapsing() {
               ->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip) ==
           TabStripAnimations::kCollapse;
  }
@@ -5073,7 +5133,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
        collapse ? TabStripAnimations::kCollapse : TabStripAnimations::kExpand;
    BrowserAnimationController::From(browser_view()->browser())
        ->Start(TabStripAnimations::kVerticalTabStrip, motion);
-@@ -902,8 +2184,10 @@ void VerticalTabStripRegionView::AddTabStripView(
+@@ -902,8 +2244,10 @@ void VerticalTabStripRegionView::AddTabStripView(
  }
  
  std::unique_ptr<views::View> VerticalTabStripRegionView::RemoveTabStripView(
@@ -5084,7 +5144,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    expand_on_hover_enabled_changed_subscription_.reset();
    omnibox_tab_helper_observation_.Reset();
    ResetExpandOnHoverTimers();
-@@ -941,8 +2225,12 @@ void VerticalTabStripRegionView::OnCollapseStateChanged(
+@@ -941,8 +2285,12 @@ void VerticalTabStripRegionView::OnCollapseStateChanged(
        }
      }
    }
@@ -5097,7 +5157,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
        state == tabs::VerticalTabStripCollapseState::kCollapsed) {
      UpdateExpandOnHoverState();
    }
-@@ -969,8 +2257,23 @@ gfx::Rect VerticalTabStripRegionView::GetTabStripDraggableBounds() const {
+@@ -969,8 +2317,23 @@ gfx::Rect VerticalTabStripRegionView::GetTabStripDraggableBounds() const {
    return tab_strip_draggable_bounds;
  }
  
@@ -5121,7 +5181,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    CHECK(resize_area_);
    if (organizer_panel_show_percent_ > 0.0) {
      return false;
-@@ -1004,10 +2307,11 @@ void VerticalTabStripRegionView::HandlePaintAsActiveChanged() {
+@@ -1004,10 +2367,11 @@ void VerticalTabStripRegionView::HandlePaintAsActiveChanged() {
  void VerticalTabStripRegionView::UpdateExpandOnHoverState(
      std::optional<bool> hovered) {
    // If not collapsed, then we shouldn't be in or entering the expand on hover
@@ -5135,7 +5195,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
      is_expanded_on_hover_ = false;
      return;
    }
-@@ -1024,9 +2328,10 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+@@ -1024,9 +2388,10 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
      return;
    }
  
@@ -5147,7 +5207,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
      return;
    }
  
-@@ -1050,13 +2355,34 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+@@ -1050,13 +2415,34 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
      }
      return;
    }
@@ -5184,7 +5244,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    if (!should_expand) {
      if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
        AnimateExpandOnHover(/*expand=*/false);
-@@ -1070,8 +2396,14 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+@@ -1070,8 +2456,14 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
    if (is_expanded_on_hover_) {
      return;
    }
@@ -5199,7 +5259,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
      hover_card_animation_lock_ =
          hover_card_controller()->GetHoverCardHideLock();
    }
-@@ -1158,8 +2490,42 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
+@@ -1158,8 +2550,42 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
  
  void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
    is_expanded_on_hover_ = expand;
@@ -5242,7 +5302,7 @@ index 6aab2644ff83c3301010734cc6d2797d8fbf671b..a055ca8bdac36a763189b0ff8b82313f
    if (expand) {
      expand_on_hover_start_time_ = base::TimeTicks::Now();
      base::RecordAction(
-@@ -1250,8 +2616,9 @@ void VerticalTabStripRegionView::OnActiveTabChanged(
+@@ -1250,8 +2676,9 @@ void VerticalTabStripRegionView::OnActiveTabChanged(
      const tabs::TabInterface* active_tab) {
    BaseTabStripRegionView::OnActiveTabChanged(active_tab);
    omnibox_tab_helper_observation_.Reset();

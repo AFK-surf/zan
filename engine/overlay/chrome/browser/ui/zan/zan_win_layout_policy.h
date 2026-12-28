@@ -582,6 +582,58 @@ inline constexpr int ComputeDockedSidebarHandleWidthDip(
   return default_handle_width_dip > 0 ? default_handle_width_dip : 0;
 }
 
+// Target hit-target width (DIP) for the sidebar resize handle in docked
+// seam-claimed and floating modes: covers the full 8 DIP visual seam between
+// tab rows and the web card without encroaching onto the web card
+// (`ComputeDockedSidebarContentOverlapDip == 0`).
+inline constexpr int kZanSidebarResizeTargetWidthDip = kPageFrameInsetDip;
+
+// Extra hit-target width (DIP) reclaimed inward from ZanShellView's blank
+// page-facing edge via pointer passthrough so the total resize hit zone
+// reaches `kZanSidebarResizeTargetWidthDip` (8 DIP):
+// - Docked seam-claimed (4 DIP outer strip): 4 DIP inward -> 8 DIP total.
+// - Rail-in-place floating (4 DIP outer strip): 4 DIP inward -> 8 DIP total.
+// - Legacy floating (5 DIP outer strip): 3 DIP inward -> 8 DIP total.
+// - Docked unclaimed (5 DIP strip + 8 DIP MCV gap = 13 DIP) or hidden: 0.
+inline constexpr int ComputeSidebarResizeInnerPassthroughDip(
+    int outer_handle_width_dip,
+    bool allow_inward_extension) noexcept {
+  if (!allow_inward_extension || outer_handle_width_dip <= 0 ||
+      outer_handle_width_dip >= kZanSidebarResizeTargetWidthDip) {
+    return 0;
+  }
+  return kZanSidebarResizeTargetWidthDip - outer_handle_width_dip;
+}
+
+struct SidebarResizeAreaGeometry {
+  int x = 0;                 // ResizeArea x inside VerticalTabStripRegionView.
+  int width = 0;             // Total hit-target width (outer + inner).
+  int outer_width = 0;       // Uncovered page-facing strip width (4 or 5 DIP).
+  int inner_passthrough = 0; // Width overlapped with ZanShellView (0, 3, or 4 DIP).
+  int visual_x_in_area = 0;  // Local x of the uncovered outer strip inside ResizeArea.
+};
+
+// Computes ResizeArea's hit-target bounds and its uncovered visual sub-band
+// from the uncovered outer strip `[outer_x_dip, outer_x_dip + outer_width_dip)`.
+// Left sidebar (`!trailing_side`) extends inward to the left; right sidebar
+// (`trailing_side`) extends inward to the right.
+inline constexpr SidebarResizeAreaGeometry ComputeSidebarResizeAreaGeometry(
+    int outer_x_dip,
+    int outer_width_dip,
+    bool trailing_side,
+    bool allow_inward_extension) noexcept {
+  const int safe_outer = outer_width_dip > 0 ? outer_width_dip : 0;
+  if (safe_outer <= 0) {
+    return {};
+  }
+  const int inner = ComputeSidebarResizeInnerPassthroughDip(
+      safe_outer, allow_inward_extension);
+  const int total_w = safe_outer + inner;
+  const int x = trailing_side ? outer_x_dip : (outer_x_dip - inner);
+  const int visual_x = trailing_side ? 0 : inner;
+  return SidebarResizeAreaGeometry{x, total_w, safe_outer, inner, visual_x};
+}
+
 // Effective horizontal overlap (DIP) between the docked vertical tab strip and
 // MultiContentsView. Upstream Chromium returns 1 DIP on fractional Windows/Linux
 // scaling (`GetVerticalTabStripContentOverlap()`) beside a zero-gutter web pane.

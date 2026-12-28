@@ -299,6 +299,44 @@ void TestClaimedGapZeroOverlapPixelGridSeam() {
   // upstream fractional-DPI overlap untouched.
   Check(zan::ComputeDockedSidebarContentOverlapDip(1, 0) == 1,
         "unclaimed gap keeps upstream 1-DIP overlap");
+
+  // Extended 8 DIP ResizeArea hit strip (`[240, 248)` left / `[0, 8)` right)
+  // clamped via `max_piece_width = 4` keeps ZanCardSideShadowView strictly in
+  // the uncovered 4-DIP outer sub-band aligned to `kZanInsetPieceGrid` in LTR,
+  // right-side, and RTL (never painting shadow into the 4 DIP ZanShellView
+  // passthrough region).
+  {
+    const zan::InsetRect wide_strip{0, 0, 8, 800};
+    // Left docked LTR: card starts at x=8 in strip -> shadow occupies [4, 8).
+    const auto left_ltr = zan::ComputeCardSideShadowPiece(
+        wide_strip, zan::InsetRect{8, 8, 600, 784}, 10.0f, /*is_rtl=*/false,
+        /*max_piece_width=*/4);
+    Check(left_ltr.visible &&
+              left_ltr.bounds_in_host == (zan::InsetRect{4, 0, 4, 800}) &&
+              left_ltr.container_in_tile == (zan::InsetRect{4, 8, 600, 784}),
+          "8 DIP left hit strip clamps side shadow to uncovered [4,8)");
+    // Right docked LTR: card ends at x=0 in strip -> shadow occupies [0, 4).
+    const auto right_ltr = zan::ComputeCardSideShadowPiece(
+        wide_strip, zan::InsetRect{-600, 8, 600, 784}, 10.0f, /*is_rtl=*/false,
+        /*max_piece_width=*/4);
+    Check(right_ltr.visible &&
+              right_ltr.bounds_in_host == (zan::InsetRect{0, 0, 4, 800}) &&
+              right_ltr.container_in_tile == (zan::InsetRect{-600, 8, 600, 784}),
+          "8 DIP right hit strip clamps side shadow to uncovered [0,4)");
+    // Left docked RTL (visually on right of card): physical [0, 4) mirrors to
+    // logical [4, 8) inside width 8, with card flush at right()==0.
+    const auto left_rtl = zan::ComputeCardSideShadowPiece(
+        wide_strip, zan::InsetRect{-600, 8, 600, 784}, 10.0f, /*is_rtl=*/true,
+        /*max_piece_width=*/4);
+    Check(left_rtl.visible &&
+              left_rtl.bounds_in_host == (zan::InsetRect{4, 0, 4, 800}) &&
+              zan::MirrorInsetRectInHost(wide_strip, left_rtl.bounds_in_host,
+                                         true) == (zan::InsetRect{0, 0, 4, 800}) &&
+              zan::MirrorContainerInTileForPaint(
+                  left_rtl.bounds_in_host.w, left_rtl.container_in_tile, true) ==
+                  (zan::InsetRect{-600, 8, 600, 784}),
+          "8 DIP RTL hit strip clamps & mirrors side shadow to physical [0,4)");
+  }
 }
 
 }  // namespace

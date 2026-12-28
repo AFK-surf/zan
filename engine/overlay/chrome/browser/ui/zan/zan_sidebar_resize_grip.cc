@@ -69,7 +69,33 @@ void SidebarResizeGrip::SetTrailingSide(bool trailing_side) {
     return;
   }
   trailing_side_ = trailing_side;
+  SyncUncoveredStripBackground();
+  SchedulePaint();
   RefreshAfterLayout();
+}
+
+void SidebarResizeGrip::SetInnerPassthroughDip(int dip) {
+  const int safe = dip > 0 ? dip : 0;
+  if (role_ != Role::kStrip || inner_passthrough_dip_ == safe) {
+    return;
+  }
+  inner_passthrough_dip_ = safe;
+  SyncUncoveredStripBackground();
+  SchedulePaint();
+}
+
+void SidebarResizeGrip::SyncUncoveredStripBackground() {
+  if (role_ != Role::kStrip || !parent()) {
+    return;
+  }
+  views::View* bg = parent()->GetViewByID(kZanSidebarResizeStripBgViewId);
+  if (!bg) {
+    return;
+  }
+  const int uncovered_w =
+      width() > inner_passthrough_dip_ ? (width() - inner_passthrough_dip_) : 0;
+  const int visual_x = trailing_side_ ? 0 : inner_passthrough_dip_;
+  bg->SetBoundsRect(gfx::Rect(visual_x, 0, uncovered_w, height()));
 }
 
 bool SidebarResizeGrip::GetCanProcessEventsWithinSubtree() const {
@@ -167,8 +193,8 @@ void SidebarResizeGrip::OnGestureEvent(ui::GestureEvent* event) {
 void SidebarResizeGrip::OnPaint(gfx::Canvas* canvas) {
   const double opacity = fade_.GetCurrentValue();
   const bool claimed_strip = role_ == Role::kStrip && seam_claimed_;
-  const SidebarResizeBar bar =
-      ComputeSidebarResizeBar(width(), height(), claimed_strip);
+  const SidebarResizeBar bar = ComputeSidebarResizeBar(
+      width(), height(), claimed_strip, inner_passthrough_dip_, trailing_side_);
   if (opacity <= 0.0 || bar.empty()) {
     return;
   }
@@ -201,6 +227,7 @@ void SidebarResizeGrip::OnPaint(gfx::Canvas* canvas) {
 }
 
 void SidebarResizeGrip::OnBoundsChanged(const gfx::Rect& previous_bounds) {
+  SyncUncoveredStripBackground();
   RefreshAfterLayout();
 }
 
@@ -217,6 +244,7 @@ void SidebarResizeGrip::AddedToWidget() {
   if (role_ == Role::kStrip && parent() && !area_observation_.IsObserving()) {
     area_observation_.Observe(parent());
   }
+  SyncUncoveredStripBackground();
 }
 
 void SidebarResizeGrip::RemovedFromWidget() {
