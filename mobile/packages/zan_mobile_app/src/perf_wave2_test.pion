@@ -1,0 +1,313 @@
+///| Regression guards for mobile UI/render performance: bit-exact 5-screen frame_hash parity,
+///| virtualized Spaces O(1) scaling (instances, nodes, live signals), fine-grained signal fan-out bounds,
+///| zero idle repaints, zero whole-surface damage on local edits, and no snapshot encoding without persist_worker.
+
+import "hostapi"
+import "mobile_audit"
+import "mobile_core"
+import "mobile_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn w2_rig_many(n_tabs : Int, w~ : Double = 393.0, h~ : Double = 852.0, at~ : Int = 1) -> FamilyRig {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = ui::Tester::tree(fn(root) {
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    app_root_with_state(root, state, dark=fn() { false })
+  }, w~, h~, platform=1)
+  for i in 0..<n_tabs {
+    let url = "https://site\{i}.example.com/page/\{i}"
+    let title = "Article \{i} on site \{i}"
+    let _ = state.open_url(url, title~)
+    if state.active_tab_id() is Some(id) && state.browser_for(id) is Some(nv) {
+      t.browser_page(nv.id(), title~, loading=false)
+    }
+  }
+  state.shell_tab.set(at)
+  t.frame()
+  let _ = mobile_audit::walk_on(t, 60)
+  FamilyRig::{ t, state }
+}
+
+test "perf_wave2: 5 screens match main@4720fdbf bit-exact frame_hash" {
+  let r_spaces = family_rig(at=1)
+  r_spaces.rest()
+  let h_spaces = r_spaces.t.frame_hash()
+  r_spaces.t.dispose()
+  debug_assert(h_spaces == -905247727042410237L, "Spaces frame_hash mismatch: got \{h_spaces}")
+
+  let r_search = family_rig(at=0)
+  r_search.press("docs.example.net")
+  r_search.rest()
+  let h_search = r_search.t.frame_hash()
+  r_search.t.dispose()
+  debug_assert(h_search == -2533970636629668639L, "Search frame_hash mismatch: got \{h_search}")
+
+  let r_reading = family_rig(at=0)
+  r_reading.rest()
+  let h_reading = r_reading.t.frame_hash()
+  r_reading.t.dispose()
+  debug_assert(h_reading == -1755678127254220956L, "Reading frame_hash mismatch: got \{h_reading}")
+
+  let r_tray = family_rig(at=0)
+  r_tray.press("More")
+  r_tray.rest()
+  let h_tray = r_tray.t.frame_hash()
+  r_tray.t.dispose()
+  debug_assert(h_tray == 804166367082318804L, "Tray frame_hash mismatch: got \{h_tray}")
+
+  let r_settings = family_rig(at=2)
+  r_settings.rest()
+  let h_settings = r_settings.t.frame_hash()
+  r_settings.t.dispose()
+  debug_assert(h_settings == 6993097756632075068L, "Settings frame_hash mismatch: got \{h_settings}")
+}
+
+test "perf_wave2: spaces virtualization keeps instances, nodes, and live signals O(1) from 50 to 200 tabs" {
+  let r50 = w2_rig_many(50, at=1)
+  let insts50 = mobile_audit::insts_drawn(r50.t)
+  let nodes50 = mobile_audit::tree_nodes()
+  let sigs50 = signals::live_node_count()
+  r50.t.dispose()
+
+  let r200 = w2_rig_many(200, at=1)
+  let insts200 = mobile_audit::insts_drawn(r200.t)
+  let nodes200 = mobile_audit::tree_nodes()
+  let sigs200 = signals::live_node_count()
+  r200.t.dispose()
+
+  debug_assert(insts200 <= 650, "200-tab Spaces insts should stay bounded (<=650), got \{insts200}")
+  debug_assert(nodes200 <= 300, "200-tab Spaces nodes should stay bounded (<=300), got \{nodes200}")
+  debug_assert(sigs200 <= 2500, "200-tab Spaces live signals should stay bounded (<=2500), got \{sigs200}")
+  debug_assert(insts200 <= insts50 + 30, "200-tab insts (\{insts200}) should stay O(1) vs 50-tab (\{insts50})")
+  debug_assert(nodes200 <= nodes50 + 10, "200-tab nodes (\{nodes200}) should stay O(1) vs 50-tab (\{nodes50})")
+  debug_assert(sigs200 <= sigs50 + 600, "200-tab live signals (\{sigs200}) should stay bounded vs 50-tab (\{sigs50})")
+}
+
+test "perf_wave2: fine-grained domain signals cap duo two-pane fan-out" {
+  let r = family_rig(w=951.0, h=820.0, at=1)
+  r.rest()
+  let max_fan = signals::ref_new(0)
+  signals::set_fanout_limit(1)
+  signals::set_on_fanout(Some(fn(_name, n) { if n > max_fan.v { max_fan.v = n } }))
+
+  max_fan.v = 0
+  r.state.set_input_error("Invalid URL")
+  r.t.frame()
+  let fan_err = max_fan.v
+
+  max_fan.v = 0
+  r.state.select_shell_tab(0)
+  r.t.frame()
+  let fan_tab = max_fan.v
+
+  max_fan.v = 0
+  let _ = r.state.open_space("space-design")
+  r.t.frame()
+  let fan_space = max_fan.v
+
+  signals::set_on_fanout(None)
+  signals::set_fanout_limit(64)
+  r.t.dispose()
+
+  debug_assert(fan_err <= 4, "input_error fan-out should be <=4, got \{fan_err}")
+  debug_assert(fan_tab <= 4, "select_shell_tab fan-out should be <=4, got \{fan_tab}")
+  debug_assert(fan_space <= 16, "open_space fan-out should be <=16, got \{fan_space}")
+}
+
+test "perf_wave2: zero idle frames on search, tray, spaces, and duo" {
+  let r1 = family_rig(at=0)
+  r1.press("docs.example.net")
+  r1.rest()
+  mobile_audit::assert_idle_quiet(r1.t, label="wave2-search-focused", ms=2000.0)
+  r1.t.dispose()
+
+  let r2 = family_rig(at=0)
+  r2.press("More")
+  r2.rest()
+  mobile_audit::assert_idle_quiet(r2.t, label="wave2-page-tray", ms=2000.0)
+  r2.t.dispose()
+
+  let r3 = family_rig(at=1)
+  r3.rest()
+  mobile_audit::assert_idle_quiet(r3.t, label="wave2-spaces", ms=2000.0)
+  r3.t.dispose()
+
+  let r4 = family_rig(w=951.0, h=820.0, at=1)
+  r4.rest()
+  mobile_audit::assert_idle_quiet(r4.t, label="wave2-duo", ms=2000.0)
+  r4.t.dispose()
+}
+
+test "perf_wave2: local search typing triggers zero whole-surface repaints and zero incremental layout" {
+  let r = family_rig(at=0)
+  r.press("docs.example.net")
+  r.rest()
+  r.state.active_search_field().set("harbou")
+  r.rest()
+  let b0 = r.t.perf_budget_report(budget=ui::PerfBudget::{ ..ui::PerfBudget::default(), idle_frames: 0 })
+  let laid = mobile_audit::motion_laid(r.t, fn() { r.state.active_search_field().set("harbour") }, frames=18)
+  let b1 = r.t.perf_budget_report(budget=ui::PerfBudget::{ ..ui::PerfBudget::default(), idle_frames: 0 })
+  let wd = b1.counts.whole_damage_events - b0.counts.whole_damage_events
+  let mut max_motion_laid = 0
+  for i in 1..<laid.length() { if laid[i] > max_motion_laid { max_motion_laid = laid[i] } }
+  r.t.dispose()
+  debug_assert(wd == 0, "search typing should trigger 0 whole-surface repaints, got \{wd}")
+  debug_assert(max_motion_laid == 0, "search typing follow-up frames should trigger 0 layout passes, got \{max_motion_laid}")
+}
+
+test "perf_wave2: persist_normal_state skips encoding when persist_worker is None" {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t1 = state.open_url("https://example.com/one", title="One")
+  let t2 = state.open_url("https://example.com/two", title="Two")
+  state.select_tab(t1.id)
+  state.set_search_engine(mobile_core::SearchEngine::DuckDuckGo)
+  state.set_open_to(mobile_core::OpenTo::Spaces)
+  let _ = state.open_space("space-design")
+  let _ = state.open_space("space-work")
+  let _ = state.close_tab(t2.id)
+  debug_assert(state.snapshot_encode_count.v == 0, "expected 0 snapshot encodes when persist_worker is None, got \{state.snapshot_encode_count.v}")
+  state.dispose()
+}
+
+test "perf_wave2: P1 virtualized Spaces end_room keeps last card clear of New Tab FAB on 50 and 200 tabs" {
+  for n in [50, 200] {
+    let r = w2_rig_many(n, at=1)
+    let tabs = r.state.space_store.v.tabs_in_space("space-work")
+    let last_id = tabs[tabs.length() - 1].id
+    for _i in 0..<40 {
+      r.t.wheel(200.0, 400.0, 4000.0)
+      r.t.frame()
+    }
+    r.rest()
+    let fabs = r.t.all(view::Role::Button, label="New Tab")
+    debug_assert(fabs.length() == 1, "expected New Tab FAB for \{n} tabs")
+    let (_fx, fy, _fw, _fh) = fabs[0].rect
+    let last_label = "Tab \{n}, Article \{n - 1} on site \{n - 1}"
+    let cards = r.t.all(view::Role::Button, label=last_label)
+    debug_assert(cards.length() == 1, "expected last card \{last_label} visible at bottom for \{n} tabs")
+    let (cx, cy, cw, ch) = cards[0].rect
+    debug_assert(cy + ch <= fy + 0.5, "P1: last card bottom (\{cy + ch}) overlaps New Tab FAB top (\{fy}) for \{n} tabs")
+    r.t.tap(cx + cw - 30.0, cy + 90.0)
+    r.rest()
+    debug_assert(r.state.shell_tab.untracked() == 0, "P1: tapping last card must enter reading shell tab for \{n} tabs")
+    debug_assert(r.state.space_store.v.surface == mobile_core::MobileSurface::Reading, "P1: tapping last card must stay in Reading, not Search, for \{n} tabs")
+    debug_assert(r.state.active_tab_id() == Some(last_id), "P1: tapping last card must select last tab for \{n} tabs")
+    debug_assert(r.t.rect_of("Search or enter website") is None, "P1: tapping last card must not open Search for \{n} tabs")
+    r.t.dispose()
+  }
+}
+
+test "perf_wave2: P2-1 landscape 852x393 empty Work state has natural layout without 200pt shift" {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = ui::Tester::tree(fn(root) {
+    mobile_tokens::provide_safe_area(root, 0.0, 0.0)
+    app_root_with_state(root, state, dark=fn() { false })
+  }, w=852.0, h=393.0, platform=1)
+  state.shell_tab.set(1)
+  t.frame()
+  let _ = mobile_audit::walk_on(t, 30)
+  let rect = t.rect_of("No tabs in Work")
+  debug_assert(rect is Some(_), "expected empty Work title in landscape")
+  if rect is Some((_, y, _, _)) {
+    debug_assert(y <= 315.0, "P2-1: landscape empty Work title shifted down by hardcoded min_height: y=\{y}")
+  }
+  t.dispose()
+}
+
+test "perf_wave2: P2-2 browse open_url reschedules sync timer from 60s to 20s" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-w2-browse", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  let t = make_tester(state)
+  let ep = ctrl.activate_session("tok-w2-browse", Some("browse@example.com"), now_ms=now.v)
+  state.set_sync_feature_enabled(true)
+  t.frame()
+  debug_assert(state.request_sync(), "initial sync must dispatch")
+  let r0 = recv_run_sync(sctx, "w2 browse initial sync")
+  now.v = 2000L
+  state.handle_sync_event(make_sync_done_ev(ep, r0.sync_seq, now.v))
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() == Some(60000.0), "clean synced idle should wait 60s")
+  debug_assert(!ctrl.scheduler.is_in_flight(), "idle should not be in_flight")
+
+  let _ = state.open_url("https://example.com/browse-wake", title="BrowseWake", incognito=false)
+  t.frame()
+  debug_assert(state.next_sync_wake_delay_ms() == Some(20000.0), "P2-2: open_url should shorten wake delay to 20s")
+  now.v += 20000L
+  t.frame(ms=20000.0)
+  debug_assert(ctrl.scheduler.is_in_flight(), "P2-2: sync timer must reschedule and fire at +20s after open_url")
+  t.dispose()
+}
+
+test "perf_wave2: P2-3 RendererExited disables Back button immediately" {
+  let r = family_rig(at=0)
+  let tid = match r.state.active_tab_id() { Some(id) => id; None => panic("expected active tab") }
+  let nv = match r.state.browser_for(tid) { Some(v) => v; None => panic("expected browser slot") }
+  r.t.browser_follows(nv.id(), "https://docs.example.net/p2")
+  r.t.browser_page(nv.id(), title="P2", loading=false)
+  r.t.frame()
+  let back_before = r.t.all(view::Role::Button, label="Back")
+  debug_assert(back_before.length() == 1 && !back_before[0].disabled, "Back button should be enabled when can_go_back=true")
+
+  r.t.browser_fails(nv.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited, url="https://docs.example.net/p2")
+  r.t.frame()
+  let back_after = r.t.all(view::Role::Button, label="Back")
+  debug_assert(back_after.length() == 1 && back_after[0].disabled, "P2-3: Back button must immediately become disabled after RendererExited")
+  r.t.dispose()
+}
+
+test "perf_wave2: P2-4 cross-Space undo_close keeps selected Space signal in sync with store" {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let fs_ref : signals::Ref[Option[FamilyState]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    let fs = FamilyState::new(root, state, fn() { false })
+    fs_ref.v = Some(fs)
+    let _ = root.fill()
+  }, w=393.0, h=852.0, platform=1)
+  let tab = state.open_url("https://docs.example.net/work-tab", title="Work Tab")
+  t.frame()
+  let fs = match fs_ref.v { Some(x) => x; None => panic("expected FamilyState") }
+  debug_assert((fs.here)() == "space-work", "initially in Work")
+  let _ = state.open_space("space-design")
+  t.frame()
+  debug_assert(state.space_store.v.active_space_id == "space-design" && (fs.here)() == "space-design", "should be in Design before cross-space close")
+  debug_assert(state.close_tab(tab.id), "cross-space close_tab of Work tab while in Design should succeed")
+  let tok = signals::untracked(fn() { state.undo_token() })
+  debug_assert(tok != 0, "expected non-zero undo token")
+  t.frame()
+
+  debug_assert(state.undo_close(tok), "cross-space undo_close should succeed")
+  t.frame()
+  debug_assert(state.space_store.v.active_space_id == "space-work", "store should return to Work after cross-space undo")
+  debug_assert((fs.here)() == "space-work", "P2-4: FamilyState.here() must match store active_space_id (space-work) after cross-space undo_close, got \{(fs.here)()}")
+  t.dispose()
+}
+
+test "perf_wave2: P2-5 closing last incognito tab leaves zero incognito residue in hits_cache" {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let fs_ref : signals::Ref[Option[FamilyState]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    let fs = FamilyState::new(root, state, fn() { false })
+    fs_ref.v = Some(fs)
+    let _ = root.fill()
+  }, w=393.0, h=852.0, platform=1)
+  t.frame()
+  let fs = match fs_ref.v { Some(x) => x; None => panic("expected FamilyState") }
+  let _ = state.open_space(mobile_core::INCOGNITO_SPACE_ID)
+  let incog_tab = state.open_url("https://secret.incog.example/private-token", title="TopSecretIncog", incognito=true)
+  fs.new_tab.v = true
+  let hits = fs.hits("TopSecret")
+  debug_assert(hits.length() >= 2, "incognito search should still return matching incognito tab hit")
+  debug_assert(fs.hits_cache.v is None, "P2-5: incognito hits() must never populate hits_cache")
+  debug_assert(state.close_tab(incog_tab.id), "closing last incognito tab should succeed")
+  debug_assert(fs.hits_cache.v is None, "P2-5: hits_cache must have zero incognito residue after closing last incognito tab")
+  t.dispose()
+}

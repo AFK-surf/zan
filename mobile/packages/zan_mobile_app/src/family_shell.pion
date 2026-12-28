@@ -25,22 +25,47 @@ struct FamilyState {
   undo : signals::Ref[Int]
   turns : signals::Ref[Bool]
   beside : signals::Signal[Bool]
+  here : () -> String
+  accent : () -> Int64
+  dark : () -> Bool
+  search_here : () -> Bool
+  hits_cache : signals::Ref[Option[(String, Int, Bool, Option[String], Array[mobile_core::SuggestionItem], Array[String], Map[String, Int])]]
 }
 
-fn FamilyState::new(app : MobileAppState) -> FamilyState {
+fn family_look[T : Eq](root : view::View, f : () -> T) -> () -> T {
+  let now = signals::detached(fn() { signals::broadcast_computed(fn(_was : Option[T]) -> T { f() }) })
+  root.owns(fn() { now.dispose() })
+  fn() { now.get() }
+}
+
+fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) -> FamilyState {
+  let space = fn() { let _ = app.space_rev.get(); app.space_store.v.active_space() }
+  let searching = signals::signal(false)
+  let dark_now = family_look(root, fn() { dark() || app.is_incognito() })
   FamilyState::{
     app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
-    searching: signals::signal(false), new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
+    searching, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
+    here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), dark: dark_now,
+    search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
+    hits_cache: signals::ref_new(None),
   }
 }
 
 ///| The app's Spaces now: read anew each time, for the saved ones come in the place of the first.
 fn FamilyState::store(self : FamilyState) -> mobile_core::MobileSpaceStore {
-  let _ = self.app.rev.get()
+  let _ = self.app.tabs_rev.get()
   self.app.space_store.v
 }
 
-fn FamilyState::space(self : FamilyState) -> mobile_core::MobileSpace { self.store().active_space() }
+fn FamilyState::space(self : FamilyState) -> mobile_core::MobileSpace {
+  let _ = self.app.space_rev.get()
+  self.app.space_store.v.active_space()
+}
+
+fn FamilyState::settings(self : FamilyState) -> mobile_core::MobileSettings {
+  let _ = self.app.settings_rev.get()
+  self.app.manager.v.settings
+}
 
 fn FamilyState::tabs_here(self : FamilyState) -> Array[mobile_core::MobileTab] {
   let store = self.store()
@@ -49,7 +74,7 @@ fn FamilyState::tabs_here(self : FamilyState) -> Array[mobile_core::MobileTab] {
 
 fn FamilyState::tab(self : FamilyState) -> Option[mobile_core::MobileTab] { self.store().tabs.active_tab() }
 
-fn FamilyState::on_search(self : FamilyState) -> Bool { self.searching.get() || self.tab() is None }
+fn FamilyState::on_search(self : FamilyState) -> Bool { (self.search_here)() }
 
 fn FamilyState::turn(self : FamilyState, does : () -> Unit) -> Unit {
   self.turns.v = true
@@ -117,6 +142,7 @@ fn FamilyState::send(self : FamilyState, raw : String) -> Unit {
 
 ///| Closes a tab at once. A normal one can be brought back from the toast; an incognito one is gone with its data.
 fn FamilyState::close_tab(self : FamilyState, tab : mobile_core::MobileTab) -> Unit {
+  if tab.incognito { self.hits_cache.v = None }
   if !self.app.close_tab(tab.id) || tab.incognito { return }
   let token = signals::untracked(fn() { self.app.undo_token() })
   if self.undo.v != 0 { self.toasts.hide() }
@@ -173,7 +199,6 @@ fn FamilyState::settle(self : FamilyState, split : Bool) -> Unit {
   // (a page restored behind Spaces is opened as it first comes in sight)
   if split && self.app.manager.v.active_tab() is Some(t) && self.app.find_slot(t.id) is None {
     self.app.ensure_active_slot()
-    self.app.bump()
   }
 }
 
@@ -202,9 +227,19 @@ fn family_space_by(s : FamilyState, id : String) -> Option[mobile_core::MobileSp
 
 let family_accent_least : Double = 66.0
 
+let family_accent_cache : Map[Int64, Int64] = Map::new()
+
 fn family_accent(space : mobile_core::MobileSpace, dark : Bool) -> Int64 {
   let (seed, look) = if dark { (space.palette.dark.accent, mobile_tokens::Theme::dark()) } else { (space.palette.light.accent, mobile_tokens::Theme::light()) }
-  mobile_tokens::ensure_lc(seed, mobile_ui::surface_fill(look, .Well), family_accent_least)
+  let key = (seed << 1) | (if dark { 1L } else { 0L })
+  match family_accent_cache.get(key) {
+    Some(c) => c
+    None => {
+      let c = mobile_tokens::ensure_lc(seed, mobile_ui::surface_fill(look, .Well), family_accent_least)
+      family_accent_cache.set(key, c)
+      c
+    }
+  }
 }
 
 fn family_space_icon(key : String) -> invar_icons::Icon {
@@ -245,13 +280,12 @@ fn family_panes(v : view::View) -> Option[(Double, Double)] {
 
 #render_thread
 fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shield_confirmed : signals::Signal[Bool]) -> Unit {
-  let s = FamilyState::new(app)
-  let is_dark = fn() { dark() || app.is_incognito() }
+  let s = FamilyState::new(root, app, dark)
   let incognito_blocked = fn() { app.should_exclude_from_capture() && !shield_confirmed.get() }
   mobile_tokens::provide_preset(root, fn() {
-    mobile_tokens::MobilePreset::default().with_cta(.Ink).with_canvas(.OledBlack).with_dark(is_dark()).with_brand(family_accent(s.space(), is_dark()))
+    mobile_tokens::MobilePreset::default().with_cta(.Ink).with_canvas(.OledBlack).with_dark((s.dark)()).with_brand((s.accent)())
   })
-  root.reacts(is_dark, hostapi::set_dark)
+  root.reacts(s.dark, hostapi::set_dark)
   let _ = root.fill()
   let split = root.memo(fn() { family_panes(root) is Some(_) })
   s.settle(signals::untracked(split))
