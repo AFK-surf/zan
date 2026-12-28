@@ -8536,6 +8536,7 @@ pub fn build_omnibox_palette(
                     fn() { hints_open.set(!hints_open.untracked()) },
                     edited=fn(q : String) -> Unit { emit(ShellIntent::OmniboxEdit(q)) },
                     edit?=on_field_edit,
+                    on_paste=omnibox_paste_handler(model.omnibox_field),
                     submitted=fn(q : String) -> Unit { emit(ShellIntent::OmniboxSubmit(q)) },
                     leading_host=fn() -> String {
                       model.omnibox_field.text().trim()

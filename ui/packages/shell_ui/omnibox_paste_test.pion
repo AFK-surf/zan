@@ -111,11 +111,10 @@ test "omnibox_paste: URL, wrapped URL, search query, Unicode line separators, an
   )
 }
 
-test "omnibox_paste: bind_omnibox_paste pure-newline rollback, UTF-16 CJK/emoji caret, wrapped URL, mid-field paste, and Undo" {
+test "omnibox_paste: omnibox_paste_handler pure-newline rollback, UTF-16 CJK/emoji caret, wrapped URL, mid-field paste, and Undo" {
   let fld = ui::Field::new(text="https://example.com/")
-  bind_omnibox_paste(fld)
   let t = ui::Tester::tree(fn(root : view::View) -> Unit {
-    let _ = ui::field(root, fld, max_lines=1, label="Omnibox").width(400.0)
+    let _ = ui::field(root, fld, max_lines=1, label="Omnibox", on_paste=omnibox_paste_handler(fld)).width(400.0)
   }, w=440.0, h=80.0, theme=lg::ui_theme)
   fld.focus()
   fld.pick(0, 20)

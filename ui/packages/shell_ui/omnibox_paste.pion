@@ -320,16 +320,18 @@ pub fn sanitize_omnibox_text_for_paste(raw : String, whole_field~ : Bool = true)
   }
 }
 
-///| Attach Chromium-aligned omnibox paste sanitization to `field` via Invar's
-///| native `Field::on_paste` preprocessing hook (`AFK-surf/invar#2911`).
+///| Returns a Chromium-aligned omnibox paste sanitization callback for `ui::field(..., on_paste=...)`
+///| (`AFK-surf/invar#2911`). Passing it via `ui::field` (rather than `Field::on_paste`) lets Invar's
+///| `EditorState::clear_handlers()` clear `st.on_paste` on unmount instead of forming a permanent
+///| `Field -> EditorState -> field_on_paste -> Field` RC cycle.
 ///| Pure-linebreak pastes return `""`, which Invar preserves as a no-op
 ///| (keeping text, selection, and undo history intact).
-pub fn bind_omnibox_paste(field : ui::Field) -> Unit {
-  field.on_paste(fn(raw : String) -> String {
+pub fn omnibox_paste_handler(field : ui::Field) -> (String) -> String {
+  fn(raw : String) -> String {
     let (a, b) = field.selection()
     let lo = if a <= b { a } else { b }
     let hi = if a <= b { b } else { a }
     let whole_field = lo == 0 && hi == op_utf16_len(field.text())
     sanitize_omnibox_text_for_paste(raw, whole_field=whole_field)
-  })
+  }
 }

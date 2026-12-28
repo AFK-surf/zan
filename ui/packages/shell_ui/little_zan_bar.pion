@@ -749,7 +749,6 @@ pub fn build_little_zan_bar(
   let menu_open = menu_open_out.unwrap_or(signals::signal(false))
   let url_edit_open = signals::signal(false)
   let url_field = ui::Field::new()
-  bind_omnibox_paste(url_field)
   let applying_url_field : signals::Ref[Bool] = signals::ref_new(false)
   let omni_req_seq : signals::Ref[Int] = ui::ref_new(0)
   let omni_matches : signals::Signal[Array[LittleZanOmniMatch]] = signals::signal([])
@@ -1600,6 +1599,7 @@ pub fn build_little_zan_bar(
                     send_omni_query(e.now)
                   }
                 },
+                on_paste=omnibox_paste_handler(url_field),
                 label="Search or Enter URL",
                 dark_by=dark,
               )

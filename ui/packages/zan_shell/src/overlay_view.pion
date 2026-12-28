@@ -3345,7 +3345,6 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   }
 
   // 1. Farview Omnibox Palette (Cmd+L / Cmd+T / Address Bar click).
-  shell_ui::bind_omnibox_paste(store.overlay_query_field)
   let omni_wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let omni_panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   shell_ui::build_omnibox_palette(
