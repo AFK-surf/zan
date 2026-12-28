@@ -1,0 +1,602 @@
+///| Deterministic property-based state-machine tests for `MobileAppState`
+///| covering cold-start Loading buffering, Space switching, incognito roundtrips,
+///| archiving / auto-archiving, `StartupSurface` reload roundtrips, and v1 snapshot schema alignment.
+
+import "json"
+import "mobile_core"
+import "signals"
+import "ui"
+
+struct PropRng {
+  mut state : Int64
+}
+
+fn PropRng::new(seed : Int64) -> PropRng {
+  let init = if seed == 0L { 0x9E3779B97F4A7C15L } else { seed }
+  PropRng::{ state: init }
+}
+
+fn PropRng::next_u31(self : PropRng) -> Int {
+  // Deterministic 64-bit LCG (Knuth MMIX constants), masked to non-negative 31-bit Int.
+  self.state = self.state * 6364136223846793005L + 1442695040888963407L
+  let shifted = (self.state >> 33) & 0x7FFFFFFFL
+  shifted.to_int()
+}
+
+fn PropRng::range(self : PropRng, bound : Int) -> Int {
+  if bound <= 1 { return 0 }
+  let v = self.next_u31() % bound
+  if v < 0 { v + bound } else { v }
+}
+
+fn prop_make_tester(state : MobileAppState) -> ui::Tester {
+  let t = ui::Tester::tree(
+    fn(root) { app_root_with_state(root, state, dark=fn() { false }) },
+    w=390.0, h=844.0, platform=1, words_over_held=false,
+  )
+  t.frame()
+  t
+}
+
+fn prop_check_snapshot_no_incognito(raw : String, ctx : String) -> Unit {
+  debug_assert(!raw.contains("space-incognito"), "\{ctx}: leaked space-incognito in snapshot")
+  debug_assert(!raw.contains("\"incognito\""), "\{ctx}: leaked incognito kind in snapshot")
+  debug_assert(!raw.contains("incog-"), "\{ctx}: leaked incog- tab id in snapshot")
+  debug_assert(!raw.contains("incognito-secret"), "\{ctx}: leaked incognito secret URL in snapshot")
+  debug_assert(!raw.contains("secret-incog-draft"), "\{ctx}: leaked incognito draft in snapshot")
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("\{ctx}: snapshot_json is invalid JSON: \{e}")
+  }
+  debug_assert(doc is json::JsonValue::JObj(_), "\{ctx}: snapshot root must be object")
+  match json::obj_get(doc, "version") {
+    Some(json::JsonValue::JInt(v)) => debug_assert(v == 1L, "\{ctx}: snapshot version must be 1")
+    _ => panic("\{ctx}: snapshot missing integer version=1")
+  }
+  match json::obj_get(doc, "active_space_id") {
+    Some(json::JsonValue::JStr(sid)) => {
+      debug_assert(sid != "" && sid != mobile_core::INCOGNITO_SPACE_ID, "\{ctx}: invalid active_space_id=\{sid}")
+    }
+    _ => panic("\{ctx}: snapshot missing active_space_id string")
+  }
+  match json::obj_get(doc, "spaces") {
+    Some(json::JsonValue::JArr(arr)) => {
+      debug_assert(arr.length() > 0, "\{ctx}: snapshot spaces must be non-empty")
+      for sp in arr {
+        if json::obj_get(sp, "id") is Some(json::JsonValue::JStr(id)) {
+          debug_assert(id != mobile_core::INCOGNITO_SPACE_ID, "\{ctx}: spaces[] leaked space-incognito")
+        }
+        if json::obj_get(sp, "kind") is Some(json::JsonValue::JStr(k)) {
+          debug_assert(k != "incognito", "\{ctx}: spaces[] leaked kind=incognito")
+        }
+      }
+    }
+    _ => panic("\{ctx}: snapshot missing spaces array")
+  }
+  match json::obj_get(doc, "tab_snapshot") {
+    Some(ts) if ts is json::JsonValue::JObj(_) => {
+      debug_assert(json::obj_get(ts, "tabs") is Some(json::JsonValue::JArr(_)), "\{ctx}: tab_snapshot missing tabs")
+      debug_assert(json::obj_get(ts, "archived_tabs") is Some(json::JsonValue::JArr(_)), "\{ctx}: tab_snapshot missing archived_tabs")
+    }
+    _ => panic("\{ctx}: snapshot missing tab_snapshot object")
+  }
+}
+
+fn prop_drain_saved_states(
+  pctx : ui::WorkerCtx[PersistCmd, PersistEv],
+  last_saved_ref : signals::Ref[String],
+  expected_min_saves : Int,
+  ctx : String,
+) -> Unit {
+  // Called ONLY after `tester.dispose()` closes `persist_worker`, so `pctx.recv()` terminates.
+  let mut save_count = 0
+  while pctx.recv() is Some(cmd) {
+    if cmd is PersistCmd::SaveState(raw) {
+      save_count += 1
+      prop_check_snapshot_no_incognito(raw, ctx + " [SaveState]")
+      last_saved_ref.v = raw
+    }
+  }
+  debug_assert(
+    save_count >= expected_min_saves,
+    "\{ctx}: expected at least \{expected_min_saves} SaveState command(s), got \{save_count}",
+  )
+}
+
+fn prop_has_tab_url(state : MobileAppState, url : String) -> Bool {
+  for t in state.manager.v.tabs {
+    if t.url == url { return true }
+  }
+  false
+}
+
+fn prop_verify_buffered_replay(
+  state : MobileAppState,
+  buffered_urls : Array[String],
+  buffered_archived_urls : Array[String],
+  buffered_open_to : signals::Ref[Option[mobile_core::OpenTo]],
+  ctx : String,
+) -> Unit {
+  if buffered_open_to.v is Some(exp_ot) {
+    debug_assert(
+      state.manager.v.settings.open_to == exp_ot,
+      "\{ctx}: buffered UpdateSettings(open_to) lost after LoadedState replay",
+    )
+  }
+  for u in buffered_urls {
+    if !buffered_archived_urls.contains(u) {
+      debug_assert(
+        prop_has_tab_url(state, u),
+        "\{ctx}: buffered OpenUrl(\{u}) lost after LoadedState replay",
+      )
+    }
+  }
+}
+
+fn prop_check_invariants(
+  state : MobileAppState,
+  ctx : String,
+) -> Unit {
+  // Invariant 1: active_tab_id, if Some(tid), must exist in current visible_tabs() and match incognito mode.
+  let is_incog = state.is_incognito()
+  let visible = state.manager.v.visible_tabs()
+  match state.active_tab_id() {
+    Some(tid) => {
+      let mut found = false
+      for t in visible {
+        if t.id == tid {
+          found = true
+          debug_assert(t.incognito == is_incog, "\{ctx}: active tab \{tid} incognito=\{t.incognito} != mode \{is_incog}")
+        }
+      }
+      debug_assert(found, "\{ctx}: active_tab_id=\{tid} not found in visible_tabs (len=\{visible.length()}, incog=\{is_incog})")
+    }
+    None => ()
+  }
+
+  // Invariant 2: current snapshot_json() never leaks incognito tabs, spaces, or drafts.
+  let snap = state.snapshot_json()
+  prop_check_snapshot_no_incognito(snap, ctx + " [snapshot_json]")
+
+  // Invariant 5 (continuous check): in normal mode, shell_tab and surface never tear into impossible states.
+  let sh = state.shell_tab.untracked()
+  let surf = state.space_store.v.surface
+  if !is_incog {
+    if sh == 1 {
+      debug_assert(
+        surf == mobile_core::MobileSurface::TabGrid || surf == mobile_core::MobileSurface::SearchEmpty || surf == mobile_core::MobileSurface::Reading,
+        "\{ctx}: unexpected surface in shell_tab=1",
+      )
+    } else if sh == 0 && state.active_tab_id() is None {
+      debug_assert(
+        surf != mobile_core::MobileSurface::Reading,
+        "\{ctx}: shell_tab=0 with active_tab_id=None cannot be in Reading surface",
+      )
+    }
+  }
+}
+
+fn prop_normal_tab_ids(state : MobileAppState) -> Array[String] {
+  let out : Array[String] = []
+  for t in state.manager.v.tabs { out.push(t.id) }
+  out
+}
+
+fn prop_same_ids(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+test "state_machine_prop: 8 deterministic seeds x 80 steps verify MobileAppState invariants" {
+  let seeds : Array[Int64] = [
+    101L, 202L, 303L, 404L, 505L, 606L, 707L, 808L,
+  ]
+  let regular_spaces : Array[String] = ["space-work", "space-design", "space-personal"]
+  let mut total_steps = 0
+
+  for seed_idx in 0..<seeds.length() {
+    let seed = seeds[seed_idx]
+    let rng = PropRng::new(seed)
+    let now = signals::ref_new(100000L)
+    let state_ref = signals::ref_new(MobileAppState::new(clock=fn() { now.v }))
+    let (pw0, pctx0) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    state_ref.v.attach_persist_worker(pw0)
+    let pctx_ref = signals::ref_new(pctx0)
+    let tester_ref = signals::ref_new(prop_make_tester(state_ref.v))
+    let last_saved = signals::ref_new(state_ref.v.snapshot_json())
+    let pending_load_gen = signals::ref_new(0)
+    let pending_load_payload : signals::Ref[Option[String]] = signals::ref_new(None)
+    let expected_saves = signals::ref_new(0)
+    let buffered_urls : Array[String] = []
+    let buffered_archived_urls : Array[String] = []
+    let buffered_open_to : signals::Ref[Option[mobile_core::OpenTo]] = signals::ref_new(None)
+    let buffered_any_op = signals::ref_new(false)
+    let mut url_seq = 1
+
+    for step in 0..<80 {
+      total_steps += 1
+      now.v = now.v + 5000L
+      let s = state_ref.v
+      let ctx = "seed=\{seed} step=\{step}"
+      let action = rng.range(12)
+
+      if action == 0 {
+        // Open normal URL in current regular space
+        let u = "https://example.com/s\{seed}/p\{url_seq}"
+        let ti = "Page \{url_seq}"
+        url_seq += 1
+        let _ = s.open_url(u, title=ti, incognito=false)
+        tester_ref.v.frame()
+        if pending_load_gen.v > 0 {
+          buffered_urls.push(u)
+          buffered_any_op.v = true
+        } else {
+          expected_saves.v += 1
+        }
+      } else if action == 1 {
+        // Open incognito URL + set incognito search drafts (must never leak)
+        let u = "https://private.example.com/incognito-secret/\{seed}/\{url_seq}"
+        let ti = "Secret \{url_seq}"
+        url_seq += 1
+        let _ = s.open_url(u, title=ti, incognito=true)
+        s.active_search_field().set("secret-incog-draft-\{url_seq}")
+        s.space_store.v.set_search_draft("secret-incog-draft-\{url_seq}")
+        tester_ref.v.frame()
+      } else if action == 2 {
+        // Invariant 3: Incognito enter -> optional private tab -> exit preserves normal tabs & active_space_id
+        if !s.is_incognito() {
+          let before_ids = prop_normal_tab_ids(s)
+          let before_space = s.space_store.v.active_space_id
+          s.set_incognito(true)
+          s.active_search_field().set("secret-incog-draft-roundtrip")
+          if rng.range(2) == 0 {
+            let _ = s.open_url("https://private.example.com/incognito-secret/rt-\{url_seq}", title="RT", incognito=true)
+            url_seq += 1
+          }
+          s.set_incognito(false)
+          tester_ref.v.frame()
+          let after_ids = prop_normal_tab_ids(s)
+          debug_assert(prop_same_ids(before_ids, after_ids), "\{ctx}: normal tabs mutated across incognito roundtrip")
+          debug_assert(
+            s.space_store.v.active_space_id == before_space,
+            "\{ctx}: active_space_id lost across incognito roundtrip: before=\{before_space}, after=\{s.space_store.v.active_space_id}",
+          )
+        } else {
+          s.set_incognito(false)
+          tester_ref.v.frame()
+        }
+      } else if action == 3 {
+        // Switch regular Space directly on MobileSpaceStore and sync regular space tracker
+        let target_sp = regular_spaces[rng.range(regular_spaces.length())]
+        if !s.is_incognito() {
+          let _ = s.space_store.v.switch_space(target_sp)
+          s.remember_regular_space()
+          tester_ref.v.frame()
+        }
+      } else if action == 4 {
+        // Switch shell_tab (0 = Reading/Search, 1 = Tabs, 2 = Settings)
+        let next_tab = rng.range(3)
+        s.select_shell_tab(next_tab)
+        tester_ref.v.frame()
+      } else if action == 5 {
+        // Archive a normal tab and verify sync_store_after_archive surface invariant for shell_tab 0 and 1
+        if !s.is_incognito() && s.manager.v.tabs.length() > 0 {
+          let target = s.manager.v.tabs[rng.range(s.manager.v.tabs.length())]
+          let pick = target.id
+          let sh_before = s.shell_tab.untracked()
+          if sh_before == 1 {
+            s.select_shell_tab(1)
+          } else if sh_before == 0 {
+            s.select_shell_tab(0)
+          }
+          let ok = s.archive_tab(pick)
+          tester_ref.v.frame()
+          if ok {
+            if pending_load_gen.v > 0 {
+              buffered_archived_urls.push(target.url)
+              buffered_any_op.v = true
+            } else {
+              expected_saves.v += 1
+            }
+            let surf_after = s.space_store.v.surface
+            if sh_before == 1 {
+              debug_assert(
+                surf_after == mobile_core::MobileSurface::TabGrid,
+                "\{ctx}: archive_tab while shell_tab==1 tore surface away from TabGrid",
+              )
+            } else if sh_before == 0 {
+              if s.active_tab_id() is Some(_) {
+                debug_assert(
+                  surf_after == mobile_core::MobileSurface::Reading,
+                  "\{ctx}: archive_tab while shell_tab==0 with remaining active tab must stay Reading",
+                )
+              } else {
+                debug_assert(
+                  surf_after == mobile_core::MobileSurface::SearchEmpty,
+                  "\{ctx}: archive_tab while shell_tab==0 with 0 tabs in space must converge to SearchEmpty",
+                )
+              }
+            }
+          }
+        }
+      } else if action == 6 {
+        // Advance clock past archive_after threshold and run auto_archive
+        if !s.is_incognito() {
+          let sh_before = s.shell_tab.untracked()
+          if sh_before == 1 { s.select_shell_tab(1) } else if sh_before == 0 { s.select_shell_tab(0) }
+          let pre_urls : Map[String, String] = Map::new()
+          for t in s.manager.v.tabs { pre_urls.set(t.id, t.url) }
+          now.v = now.v + 90000000L
+          let archived = s.run_auto_archive()
+          tester_ref.v.frame()
+          if archived.length() > 0 {
+            if pending_load_gen.v > 0 {
+              for aid in archived {
+                if pre_urls.get(aid) is Some(au) { buffered_archived_urls.push(au) }
+              }
+              buffered_any_op.v = true
+            } else {
+              expected_saves.v += 1
+            }
+            let surf_after = s.space_store.v.surface
+            if sh_before == 1 {
+              debug_assert(
+                surf_after == mobile_core::MobileSurface::TabGrid,
+                "\{ctx}: run_auto_archive while shell_tab==1 tore surface away from TabGrid",
+              )
+            } else if sh_before == 0 {
+              if s.active_tab_id() is Some(_) {
+                debug_assert(
+                  surf_after == mobile_core::MobileSurface::Reading,
+                  "\{ctx}: run_auto_archive while shell_tab==0 with active tab must stay Reading",
+                )
+              } else {
+                debug_assert(
+                  surf_after == mobile_core::MobileSurface::SearchEmpty,
+                  "\{ctx}: run_auto_archive while shell_tab==0 with 0 tabs must converge to SearchEmpty",
+                )
+              }
+            }
+          }
+        }
+      } else if action == 7 {
+        // Undo archive of a previously archived tab and assert return value + restored state
+        if s.manager.v.archived_tabs.length() > 0 {
+          let target = s.manager.v.archived_tabs[rng.range(s.manager.v.archived_tabs.length())]
+          let pick = target.id
+          let ok = s.undo_archive(pick)
+          tester_ref.v.frame()
+          debug_assert(ok, "\{ctx}: undo_archive(\{pick}) for existing archived tab must return true")
+          debug_assert(!s.is_incognito(), "\{ctx}: undo_archive must exit incognito")
+          debug_assert(s.active_tab_id() == Some(pick), "\{ctx}: undo_archive must activate restored tab \{pick}")
+          if pending_load_gen.v > 0 {
+            buffered_any_op.v = true
+          } else {
+            expected_saves.v += 1
+          }
+        }
+      } else if action == 8 {
+        // Select an existing tab from visible_tabs
+        let vis = s.manager.v.visible_tabs()
+        if vis.length() > 0 {
+          let was_incog = s.is_incognito()
+          let pick = vis[rng.range(vis.length())].id
+          s.select_tab(pick)
+          tester_ref.v.frame()
+          if !was_incog && !s.is_incognito() {
+            if pending_load_gen.v > 0 {
+              buffered_any_op.v = true
+            } else {
+              expected_saves.v += 1
+            }
+          }
+        }
+      } else if action == 9 {
+        // Toggle OpenTo setting between Spaces and Search (LastTab)
+        let next_open = if rng.range(2) == 0 { mobile_core::OpenTo::Spaces } else { mobile_core::OpenTo::Search }
+        let next_arch = if rng.range(2) == 0 { mobile_core::ArchiveAfter::Hours12 } else { mobile_core::ArchiveAfter::Hours24 }
+        s.update_settings(mobile_core::MobileSettings::{ ..s.manager.v.settings, open_to: next_open, archive_after: next_arch })
+        tester_ref.v.frame()
+        if pending_load_gen.v > 0 {
+          buffered_open_to.v = Some(next_open)
+          buffered_any_op.v = true
+        } else {
+          expected_saves.v += 1
+        }
+      } else if action == 10 {
+        // Deliver pending LoadedState if in Loading, otherwise start a fresh cold-start reload cycle!
+        if pending_load_gen.v > 0 {
+          let gen = pending_load_gen.v
+          pending_load_gen.v = 0
+          let payload = pending_load_payload.v
+          pending_load_payload.v = None
+          s.handle_persist_event(PersistEv::LoadedState(gen, Ok(payload)))
+          tester_ref.v.frame()
+          prop_verify_buffered_replay(s, buffered_urls, buffered_archived_urls, buffered_open_to, ctx)
+          if buffered_any_op.v { expected_saves.v += 1 }
+          buffered_urls.clear()
+          buffered_archived_urls.clear()
+          buffered_open_to.v = None
+          buffered_any_op.v = false
+        } else {
+          // Save current snapshot and simulate cold-start restart into Loading state.
+          let snap = s.snapshot_json()
+          prop_check_snapshot_no_incognito(snap, ctx + " [pre-cold-restart]")
+          last_saved.v = snap
+          tester_ref.v.dispose()
+          prop_drain_saved_states(pctx_ref.v, last_saved, expected_saves.v, ctx + " [pre-cold-restart]")
+          expected_saves.v = 0
+          buffered_urls.clear()
+          buffered_archived_urls.clear()
+          buffered_open_to.v = None
+          buffered_any_op.v = false
+
+          let ns = MobileAppState::new(clock=fn() { now.v })
+          let (npw, npctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+          ns.attach_persist_worker(npw)
+          let nt = prop_make_tester(ns)
+          debug_assert(ns.request_persisted_load(), "\{ctx}: cold-restart request_persisted_load failed")
+          state_ref.v = ns
+          pctx_ref.v = npctx
+          tester_ref.v = nt
+          pending_load_gen.v = 1
+          pending_load_payload.v = Some(snap)
+
+          // 50% of the time deliver LoadedState immediately (testing pure StartupSurface roundtrip),
+          // 50% of the time leave it in Loading so subsequent random steps exercise startup_ops buffering!
+          if rng.range(2) == 0 {
+            let decoded = match mobile_core::MobileSpaceStore::from_snapshot_json(snap) {
+              Ok(st) => st
+              Err(e) => panic("\{ctx}: saved snapshot failed decode: \{e}")
+            }
+            let expected_open_to = decoded.tabs.settings.open_to
+            let expected_active_space_tabs = decoded.active_space_tab_count()
+            let expected_startup = decoded.tabs.initial_startup_surface()
+            pending_load_gen.v = 0
+            pending_load_payload.v = None
+            ns.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(snap))))
+            nt.frame()
+            // Invariant 4: StartupSurface::Spaces vs LastTab (ActiveTab / Search) roundtrip consistency.
+            if expected_open_to == mobile_core::OpenTo::Spaces {
+              debug_assert(
+                expected_startup == mobile_core::StartupSurface::Spaces,
+                "\{ctx}: OpenTo::Spaces must map to StartupSurface::Spaces",
+              )
+              debug_assert(
+                ns.shell_tab.untracked() == 1 && ns.surface() == mobile_core::MobileSurface::TabGrid,
+                "\{ctx}: OpenTo::Spaces cold-start must route to shell_tab=1 TabGrid",
+              )
+            } else if expected_active_space_tabs > 0 {
+              debug_assert(
+                expected_startup is mobile_core::StartupSurface::ActiveTab(_),
+                "\{ctx}: OpenTo::Search with active-space tabs must map to StartupSurface::ActiveTab",
+              )
+              debug_assert(
+                ns.shell_tab.untracked() == 0 && ns.surface() == mobile_core::MobileSurface::Reading && ns.active_tab_id() is Some(_),
+                "\{ctx}: OpenTo::Search with active-space tabs cold-start must route to LastTab (shell_tab=0 Reading)",
+              )
+            } else {
+              debug_assert(
+                expected_startup == mobile_core::StartupSurface::Search,
+                "\{ctx}: OpenTo::Search with empty active space must map to StartupSurface::Search",
+              )
+              debug_assert(
+                ns.shell_tab.untracked() == 0 && ns.surface() == mobile_core::MobileSurface::SearchEmpty && ns.active_tab_id() is None,
+                "\{ctx}: OpenTo::Search with empty active space cold-start must route to SearchEmpty",
+              )
+            }
+          }
+        }
+      } else {
+        // Explicit delivery of any buffered Loading state (exercises Loading -> Ready replay after random buffered ops)
+        if pending_load_gen.v > 0 {
+          let gen = pending_load_gen.v
+          pending_load_gen.v = 0
+          let payload = pending_load_payload.v
+          pending_load_payload.v = None
+          s.handle_persist_event(PersistEv::LoadedState(gen, Ok(payload)))
+          tester_ref.v.frame()
+          prop_verify_buffered_replay(s, buffered_urls, buffered_archived_urls, buffered_open_to, ctx)
+          if buffered_any_op.v { expected_saves.v += 1 }
+          buffered_urls.clear()
+          buffered_archived_urls.clear()
+          buffered_open_to.v = None
+          buffered_any_op.v = false
+        } else {
+          // Exercise background/foreground visibility transitions
+          s.on_app_visibility_change(false)
+          s.on_app_visibility_change(true)
+          tester_ref.v.frame()
+        }
+      }
+
+      prop_check_invariants(state_ref.v, ctx)
+    }
+
+    // Flush any remaining pending LoadedState before disposing this seed
+    if pending_load_gen.v > 0 {
+      let gen = pending_load_gen.v
+      state_ref.v.handle_persist_event(PersistEv::LoadedState(gen, Ok(pending_load_payload.v)))
+      tester_ref.v.frame()
+      prop_verify_buffered_replay(state_ref.v, buffered_urls, buffered_archived_urls, buffered_open_to, "seed=\{seed} final-flush")
+      if buffered_any_op.v { expected_saves.v += 1 }
+      prop_check_invariants(state_ref.v, "seed=\{seed} final-flush")
+    }
+    tester_ref.v.dispose()
+    prop_drain_saved_states(pctx_ref.v, last_saved, expected_saves.v, "seed=\{seed} final-drain")
+  }
+
+  debug_assert(total_steps == 640, "expected 8 seeds x 80 steps = 640 total steps, got \{total_steps}")
+}
+
+test "state_machine_prop: StartupSurface::Spaces and LastTab reload roundtrip + v1 snapshot schema matches sim-smoke" {
+  let now = signals::ref_new(1798387000000L)
+  let s1 = MobileAppState::new(clock=fn() { now.v })
+  let t1 = prop_make_tester(s1)
+
+  let tab_a = s1.open_url("http://127.0.0.1:18080/page-a", title="Zan Smoke Page A")
+  now.v = 1798387000002L
+  let tab_b = s1.open_url("http://127.0.0.1:18080/page-b", title="Zan Smoke Page B")
+  now.v = 1798387000003L
+  let _ = s1.open_url("http://127.0.0.1:18080/incognito", title="Zan Secret Incognito", incognito=true)
+  s1.active_search_field().set("secret-incog-draft")
+  t1.frame()
+
+  let raw = s1.snapshot_json()
+  prop_check_snapshot_no_incognito(raw, "v1-schema-alignment")
+  debug_assert(!raw.contains("Zan Secret Incognito") && !raw.contains("/incognito"), "incognito URL/title absent")
+
+  // Verify exact field contract expected by mobile/scripts/sim-smoke.sh v1 validator
+  let doc = match json::parse(raw) { Ok(v) => v; Err(e) => panic(e) }
+  let ts = match json::obj_get(doc, "tab_snapshot") { Some(v) => v; None => panic("missing tab_snapshot") }
+  match json::obj_get(ts, "active_tab_id") {
+    Some(json::JsonValue::JStr(id)) => debug_assert(id == tab_b.id, "active_tab_id should be tab_b")
+    _ => panic("missing tab_snapshot.active_tab_id")
+  }
+  match json::obj_get(ts, "tabs") {
+    Some(json::JsonValue::JArr(arr)) => {
+      debug_assert(arr.length() == 2, "expected 2 normal tabs")
+      let id0 = match json::obj_get(arr[0], "id") { Some(v) => json::as_str(v); None => None }
+      let id1 = match json::obj_get(arr[1], "id") { Some(v) => json::as_str(v); None => None }
+      debug_assert(id0 == Some(tab_a.id), "tab_a present")
+      debug_assert(id1 == Some(tab_b.id), "tab_b present")
+    }
+    _ => panic("missing tab_snapshot.tabs")
+  }
+
+  // Roundtrip 1: OpenTo::Search (LastTab) -> StartupSurface::ActiveTab -> Reading + active tab restored
+  let s_last = MobileAppState::new(clock=fn() { 1798387000100L })
+  let (pw_l, _pc_l) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s_last.attach_persist_worker(pw_l)
+  let t_last = prop_make_tester(s_last)
+  debug_assert(s_last.request_persisted_load(), "LastTab load")
+  s_last.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw))))
+  t_last.frame()
+  debug_assert(
+    s_last.shell_tab.untracked() == 0 && s_last.surface() == mobile_core::MobileSurface::Reading && s_last.active_tab_id() == Some(tab_b.id),
+    "LastTab roundtrip restores Reading on tab_b",
+  )
+  t_last.dispose()
+
+  // Roundtrip 2: OpenTo::Spaces -> StartupSurface::Spaces -> TabGrid (shell_tab == 1)
+  s1.set_incognito(false)
+  s1.update_settings(mobile_core::MobileSettings::{ ..s1.manager.v.settings, open_to: mobile_core::OpenTo::Spaces })
+  let raw_spaces = s1.snapshot_json()
+  t1.dispose()
+
+  let s_sp = MobileAppState::new(clock=fn() { 1798387000200L })
+  let (pw_s, _pc_s) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s_sp.attach_persist_worker(pw_s)
+  let t_sp = prop_make_tester(s_sp)
+  debug_assert(s_sp.request_persisted_load(), "Spaces load")
+  s_sp.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw_spaces))))
+  t_sp.frame()
+  debug_assert(
+    s_sp.shell_tab.untracked() == 1 && s_sp.surface() == mobile_core::MobileSurface::TabGrid,
+    "Spaces roundtrip restores shell_tab=1 TabGrid",
+  )
+  t_sp.dispose()
+}
