@@ -502,9 +502,17 @@ def do_login(bin_path, base_url, data_dir, keyring_dir, profile="default", bad_s
     cb_url = f"{redirect_uri}?code=test-auth-code&state={urllib.parse.quote(state_val)}"
     try:
         with urllib.request.urlopen(cb_url, timeout=5) as resp:
-            cb_status, cb_body = resp.status, resp.read().decode("utf-8")
+            raw_bytes = resp.read()
+            cb_status, cb_body = resp.status, raw_bytes.decode("utf-8")
+            cb_ct = resp.headers.get("Content-Type", "")
+            cb_cl = resp.headers.get("Content-Length", "")
     except urllib.error.HTTPError as e:
-        cb_status, cb_body = e.code, e.read().decode("utf-8")
+        raw_bytes = e.read()
+        cb_status, cb_body = e.code, raw_bytes.decode("utf-8")
+        cb_ct = e.headers.get("Content-Type", "")
+        cb_cl = e.headers.get("Content-Length", "")
+    assert cb_ct == "text/html; charset=utf-8", f"Unexpected Content-Type: {cb_ct!r}"
+    assert cb_cl == str(len(raw_bytes)), f"Content-Length mismatch: header={cb_cl!r}, bytes={len(raw_bytes)}"
     out, err = proc.communicate(timeout=10)
     return proc.returncode, cb_status, cb_body, out, err, code_challenge
 
@@ -550,14 +558,15 @@ def run_all_tests(bin_path):
 
             dir_bad = os.path.join(tmp, "bad_state")
             kr_bad = os.path.join(tmp, "kr_bad")
-            rc, cb_status, _, _, _, _ = do_login(bin_path, base_url, dir_bad, kr_bad, bad_state=True)
+            rc, cb_status, err_body, _, _, _ = do_login(bin_path, base_url, dir_bad, kr_bad, bad_state=True)
             assert rc != 0 and cb_status == 400
+            assert "Sign-in couldn't be completed" in err_body and "@media(prefers-color-scheme:dark)" in err_body
 
             dir_a = os.path.join(tmp, "dev_a")
             kr_a = os.path.join(tmp, "kr_a")
             rc, cb_status, cb_body, _, err, challenge = do_login(bin_path, base_url, dir_a, kr_a)
             assert rc == 0 and cb_status == 200, f"Login failed: rc={rc}, cb={cb_status}, err={err}"
-            assert "Finishing sign-in" in cb_body
+            assert "You're signed in. You can close this tab." in cb_body and "@media(prefers-color-scheme:dark)" in cb_body
             tok_req = state.token_requests[-1]
             assert tok_req["client_secret"] == "test-client-secret"
             expected_chal = base64.urlsafe_b64encode(hashlib.sha256(tok_req["code_verifier"].encode("ascii")).digest()).rstrip(b"=").decode("ascii")
@@ -876,12 +885,14 @@ def run_all_tests(bin_path):
             r = run_cli(bin_path, common_sync + ["--profile", "work", "--data-dir", dir_iso2, "--keyring-file", kr_multi], env=sync_env)
             assert r.returncode == 0 and json.loads(r.stdout)["state"] == "signed_out" and len(state.drive_requests) == before_drive
 
-            # Unknown-identity legacy sync data refuses login
+            # Unknown-identity legacy sync data refuses login and MUST NOT send 200 "You're signed in"
             dir_unk = os.path.join(tmp, "unknown_id_legacy")
             kr_unk = os.path.join(tmp, "kr_unk")
             os.makedirs(pdir(dir_unk), exist_ok=True)
             json.dump({"device_id": "legacy-dev", "file_ids": {}, "history_cursors": {}, "history_cursor_fids": {}, "last_sync_ms": 1000, "content_hashes": {}, "next_retry_ms": 0}, open(os.path.join(pdir(dir_unk), "state.json"), "w"))
-            assert do_login(bin_path, base_url, dir_unk, kr_unk)[0] != 0
+            rc_unk, cb_status_unk, cb_body_unk, _, _, _ = do_login(bin_path, base_url, dir_unk, kr_unk)
+            assert rc_unk != 0 and cb_status_unk != 200, (rc_unk, cb_status_unk)
+            assert "You're signed in" not in cb_body_unk and "Sign-in couldn't be completed" in cb_body_unk
 
             # Reconcile interrupted switch (parks tagged outbox & deletes stale inbox) + uncommitted pending discard
             pending_state = {"device_id": "pending-dev-b", "account_email": "other@example.com", "file_ids": {}, "history_cursors": {}, "history_cursor_fids": {}, "last_sync_ms": 0, "content_hashes": {}, "next_retry_ms": 0}
