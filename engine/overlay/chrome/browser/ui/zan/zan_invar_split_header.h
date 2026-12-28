@@ -59,6 +59,12 @@ void SetPeekHeaderAside(views::View* header, bool aside);
 // Whether it is drawn in the views' own layers, so a view may lie over it.
 bool PeekHeaderTakesViews(const views::View* header);
 bool PeekHeaderPresented(const views::View* header);
+// Its page's color is not known yet, and may be in a moment.
+bool PeekHeaderAwaitsColor(const views::View* header);
+// Runs `settled` once it is, or was waited for long enough.
+void OnPeekHeaderColorSettled(views::View* header, base::OnceClosure settled);
+// Not presented, but its page's color is known: worth waiting for.
+bool PeekHeaderPresentsSoon(const views::View* header);
 SkColor PeekHeaderGround(const views::View* header);
 
 // Where `wc`'s pane of the Split View is, header included; empty when none.

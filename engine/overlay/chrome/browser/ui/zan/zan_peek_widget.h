@@ -254,6 +254,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // Open as Tab / Split View from the header buttons: as the other promotions,
   // but the new tab pulses, and the card and the page behind go to their panes.
   void PromoteFromButton(bool split);
+  void PromoteToPulsingTab();
   // Between Peek and Split View, both ways: pictures of both pages are put over
   // them, then travel as the page goes. Where that cannot be, it goes at once.
   bool SwitchToSplit();
@@ -267,6 +268,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void StartAfterglow(base::WeakPtr<content::WebContents> page,
                       uint64_t generation);
   void OnAfterglowDone(uint64_t generation);
+  // The browser window has shown its pages without Peek over them.
+  void OnPagesShown(uint64_t generation);
   // How a close ends: its widget hidden; or being destroyed natively (not
   // hidden); or this owner going (not hidden, nothing posted).
   enum class ClosingEnd { kHide, kTornDown, kOwnerGone };
@@ -364,6 +367,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   base::OneShotTimer landing_deadline_;
   std::unique_ptr<Afterglow> afterglow_;
   uint64_t afterglow_generation_ = 0;
+  // The tab to pulse once the close of this generation ended.
+  base::WeakPtr<content::WebContents> afterglow_page_;
+  uint64_t afterglow_after_ = 0;
   base::OneShotTimer afterglow_deadline_;
   std::unique_ptr<Switch> switch_;
   uint64_t switch_generation_ = 0;

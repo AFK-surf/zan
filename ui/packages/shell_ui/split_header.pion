@@ -425,6 +425,7 @@ pub fn build_split_header(
   let bg_to = signals::ref_new(split_header_bg(init_s))
   let bg_tab = signals::ref_new(split_header_tab_key(init_s))
   let bg_way = motion::NodeWay::new(1.0)
+  let bg_known = signals::ref_new(init_s.page_bg is Some(_))
   // 1 as Peek's bar, 0 as a pane's.
   let mode_way = motion::NodeWay::new(if init_s.peek { 1.0 } else { 0.0 })
   let as_peek = fn(v : view::View) -> Double { mode_way.shown(v) }
@@ -442,11 +443,14 @@ pub fn build_split_header(
   }, at_start=false)
   root.reacts(fn() { let s = state.get(); (split_header_tab_key(s), split_header_bg(s), s.page_bg is Some(_)) }, fn(triple) {
     let (tab_k, next_bg, adaptive) = triple
+    // Peek opens before its page is drawn: the page's first color is no change to show.
+    let first = adaptive && !bg_known.v && state.untracked().peek
+    bg_known.v = adaptive
     if next_bg == bg_to.v {
       bg_tab.v = tab_k
       return
     }
-    if tab_k != bg_tab.v || !adaptive {
+    if tab_k != bg_tab.v || !adaptive || first {
       bg_tab.v = tab_k
       bg_from.v = next_bg
       bg_to.v = next_bg

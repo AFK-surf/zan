@@ -413,6 +413,32 @@ test "split_header adaptive bg transitions on same tab and settles idle == 0" {
   })
 }
 
+test "split_header on the Peek card takes its page's first color at once, a later one in a moment" {
+  with_zan_test_globals(fn() {
+    let peek = fn(more : String) -> shell_ui::SplitHeaderState {
+      sh_must_parse("{\"url\":\"https://a.test\",\"host\":\"a.test\",\"active\":true,\"darkMode\":true,\"peek\":true" + more + "}")
+    }
+    let sig = signals::signal(peek(""))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_split_header_surface(root, sig, fn(_, _) { () }) },
+      w=640.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      dark=true,
+      fanout_limit=64,
+    )
+    t.draw()
+    sig.set(peek(",\"pageBg\":16777215"))
+    t.draw()
+    let first = t.frames(8)
+    debug_assert(first[0] == first[7] && t.idle_said() is None, "the first color is whole in its first frame")
+    sig.set(peek(",\"pageBg\":5202812"))
+    t.draw()
+    let later = t.frames(8)
+    debug_assert(later[0] != later[7], "a later color is mixed in")
+  })
+}
+
 test "split_header on the Peek card: its own controls, and a pane's once the page is split" {
   with_zan_test_globals(fn() {
     let with = fn(more : String) -> String {

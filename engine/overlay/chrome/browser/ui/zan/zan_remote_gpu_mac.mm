@@ -460,7 +460,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       return;
     auto& s = it->second;
     if (s.watch) {
+      const bool settled = !changed && !s.watch->ticket();
       s.watch.reset();
+      if (settled)
+        return;  // (what is on screen stays)
       s.dirty = true;
       // Viz may not have taken the last ticket's texture yet.
       s.Clear();
