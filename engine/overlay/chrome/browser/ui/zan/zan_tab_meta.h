@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_TAB_META_H_
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -55,6 +56,7 @@ void ForgetFaviconScope(const std::string& scope);
 bool IsFaviconHostCached(const std::string& scope,
                          const std::string& host_key);
 bool SetTabMuted(content::WebContents* wc, bool muted);
+bool SetTabMediaPlaying(content::WebContents* wc, std::optional<bool> playing);
 bool DuplicateTabAtIndex(BrowserWindowInterface* browser, int index);
 bool IsTabDiscarded(content::WebContents* wc);
 bool DiscardTabExternal(content::WebContents* wc);

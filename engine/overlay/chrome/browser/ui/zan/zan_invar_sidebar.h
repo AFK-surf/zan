@@ -512,6 +512,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void RebindActiveSecurityObserver();
   void RebindActiveContentSettingsObserver();
   void RebindActiveZoomObserver();
+  void EnsureTabMediaSessionObserved(content::WebContents* wc);
+  void RemoveTabMediaSessionObserver(uintptr_t key);
   void OnActiveTabZoomChanged(content::WebContents* wc,
                               double old_zoom_level,
                               double new_zoom_level,
@@ -882,6 +884,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   class ActiveSecurityObserver;
   class ActiveContentSettingsObserver;
   class ActiveZoomObserver;
+  class TabMediaSessionObserver;
 
   struct TabPlacement {
     std::string space_id;
@@ -1040,6 +1043,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ActiveContentSettingsObserver>
       active_content_settings_observer_;
   std::unique_ptr<ActiveZoomObserver> active_zoom_observer_;
+  base::flat_map<uintptr_t, std::unique_ptr<TabMediaSessionObserver>>
+      tab_media_observers_;
   std::set<std::string> restoring_archive_ids_;
   std::unique_ptr<ZanFaviconFetcher> favicon_fetcher_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
