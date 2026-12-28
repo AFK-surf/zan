@@ -98,7 +98,7 @@
       <div class="ab-body">
         <p>Zan is MIT-licensed and developed in the open at <a class="ab-repo" href="https://github.com/AFK-surf/zan">github.com/AFK-surf/zan</a>. Because the interface is its own program, it improves in small, fast releases without waiting on a Chromium rebuild.</p>
         <p>Updates arrive as <code>.zdelta</code> patches of about 10–16&nbsp;MB, not a fresh download of several hundred, and Zan checks each one against an Ed25519 signature before applying it.</p>
-        <p class="ab-limits">Zan runs on macOS with Apple Silicon and on Windows x64. System Playback is on by default. On supported streaming sites, Zan can play protected video in the same tab using WKWebView with FairPlay on macOS or WebView2 with PlayReady or Widevine on Windows. Playback depends on the service, device and available system runtime. Chromium can also download Widevine L3 on demand through its Component Updater. Zan does not bundle a proprietary CDM or provide commercial VMP. There is no built-in ad blocker (use the extension you trust) and no mobile app or sync.</p>
+        <p class="ab-limits">Zan runs on macOS with Apple Silicon and on Windows x64. System Playback is on by default. On supported streaming sites, Zan can play protected video in the same tab using WKWebView with FairPlay on macOS or WebView2 with PlayReady or Widevine on Windows. Playback depends on the service, device, and available system runtime (<code>v0.6.1</code> verified dynamic Widevine L3 on both platforms, macOS WKWebView FairPlay/HLS playback, and Windows WebView2 container routing, controls, and recovery on real hardware). Chromium can also download Widevine L3 on demand through its Component Updater. Zan does not bundle a proprietary CDM or provide commercial VMP. There is no built-in ad blocker (use the extension you trust); optional Google Drive sync and mobile apps are in development and not yet enabled in stable releases.</p>
       </div>
     </section>
 
@@ -115,6 +115,7 @@
     <span class="foot-note">Zan is open source under the MIT license.</span>
     <nav class="foot-nav" aria-label="More">
       <a href="/changelog">Changelog</a>
+      <a href="/privacy">Privacy</a>
       <a href="https://github.com/AFK-surf/zan">GitHub</a>
       <a href="https://github.com/AFK-surf/zan/blob/main/LICENSE">License</a>
     </nav>

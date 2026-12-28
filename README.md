@@ -41,9 +41,9 @@ Your day lives in a sidebar instead of a tab strip, with the tools to arrange it
   </tr>
 </table>
 
-System Playback is on by default. On supported streaming sites, Zan can play protected video in the same tab using WKWebView with FairPlay on macOS or WebView2 with PlayReady or Widevine on Windows. Playback depends on the service, device and available system runtime. Chromium can also download Widevine L3 on demand through its Component Updater. Zan does not bundle a proprietary CDM or provide commercial VMP.
+System Playback is on by default. On supported streaming sites, Zan can play protected video in the same tab using WKWebView with FairPlay on macOS or WebView2 with PlayReady or Widevine on Windows. Playback depends on the service, device, and available system runtime (`v0.6.1` verified dynamic Widevine L3 on both platforms, macOS WKWebView FairPlay/HLS playback, and Windows WebView2 container routing, controls, and recovery on real hardware). Chromium can also download Widevine L3 on demand through its Component Updater. Zan does not bundle a proprietary CDM or provide commercial VMP.
 
-Zan leaves some things out on purpose. It never asks you to sign in, and there is no assistant panel or chatbot inside it; add the AI tools you choose as extensions. It also has no built-in ad blocker, mobile app or sync.
+Zan leaves some things out on purpose. It never asks you to sign in, and there is no assistant panel or chatbot inside it; add the AI tools you choose as extensions. It also has no built-in ad blocker. Optional Google Drive sync (off by default; see [PDR-012](docs/decisions.md#pdr-012--optional-google-drive-sync-driveappdata-with-pluggable-minimal-zan-sync-core)) and the iOS/Android mobile workspace are in development in this repository and are not yet enabled in stable releases.
 
 ## Two programs, one window
 
@@ -65,8 +65,10 @@ The two meet at a small, versioned C ABI ([`zan_invar_abi.h`](engine/overlay/chr
 | [`engine/`](engine) | Chromium version pin, a small C++ host overlay and the patch queue. Chromium source is never committed |
 | [`updater/`](updater) | Pion auto-updater, launchers, the `ZANSFX02` single-file Windows installer and the release tool |
 | [`installer/`](installer) | The Windows installer's GPU-rendered interface |
+| [`sync/`](sync) | Optional off-by-default Google Drive sync helper (`zan-sync`, in development; see [PDR-012](docs/decisions.md#pdr-012--optional-google-drive-sync-driveappdata-with-pluggable-minimal-zan-sync-core)) |
+| [`mobile/`](mobile) | Independent Pion + Invar iOS/Android workspace (in development, isolated from desktop `ENGINE_INPUTS`) |
 | [`site/`](site) | The download site and its Cloudflare Pages release proxy |
-| [`docs/`](docs) | [Architecture](docs/architecture.md) and the [decision log](docs/decisions.md) |
+| [`docs/`](docs) | [Architecture](docs/architecture.md), [decision log](docs/decisions.md), [System Playback](docs/mixed-drm-tab.md), and [release policy](docs/release-policy.md) |
 
 ## Build from source
 

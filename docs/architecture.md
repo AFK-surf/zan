@@ -33,7 +33,7 @@ flowchart LR
 - **Borrowed pointers**: `const char*` and `const ZanInvarRect*` arguments are valid only for the synchronous duration of the call; callees copy any retained data.
 - **Process lifetime**: `ZanInvarLoader` never unloads (`dlclose` / `FreeLibrary`) the UI shared library during the browser process lifetime.
 - **Detach ordering**: The host detaches each native view from its Views container (`NativeViewHost::Detach()`) before calling `zan_invar_detach(surface_id)`.
-- **Forward-compatible capabilities**: The host queries `zan_invar_capabilities()` (e.g. `ZAN_INVAR_CAP_OVERLAY_DELTA`, `ZAN_INVAR_CAP_PRESENTED`, `ZAN_INVAR_CAP_PEEK_RAIL`, `ZAN_INVAR_CAP_DRAG_CARD`, `ZAN_INVAR_CAP_EMPTY_NTP`, `ZAN_INVAR_CAP_FRAME_DEMAND`, `ZAN_INVAR_CAP_PEEK_HEADER`) so a prebuilt host safely adapts to older or newer shell libraries.
+- **Forward-compatible capabilities**: The host queries `zan_invar_capabilities()` (e.g. `ZAN_INVAR_CAP_OVERLAY_DELTA`, `ZAN_INVAR_CAP_PRESENTED`, `ZAN_INVAR_CAP_PEEK_RAIL`, `ZAN_INVAR_CAP_DRAG_CARD`, `ZAN_INVAR_CAP_EMPTY_NTP`, `ZAN_INVAR_CAP_FRAME_DEMAND`, `ZAN_INVAR_CAP_PEEK_HEADER`, `ZAN_INVAR_CAP_DRM_CONTAINER`; `ZAN_INVAR_CAP_SYNC` is reserved in `zan_invar_abi.h` and not yet reported by the shell) so a prebuilt host safely adapts to older or newer shell libraries.
 
 ### Startup & Interaction Lifecycle
 
@@ -51,7 +51,7 @@ sequenceDiagram
   B->>S: Attach native surfaces (sidebar, overlay, ntp, ...)
   loop State updates & user interaction
     B->>S: Push tab/space/theme/download snapshots
-    S->>S: Reactive layout and frame encoding or local rendering
+    S->>S: Reactive layout and frame encoding (replayed in GPU process)
     S->>B: invoke_json(req_id, method, payload)
     B->>C: Execute tab/space/command/navigation action
   end
@@ -224,10 +224,10 @@ flowchart TD
 | Stage | Command / Entry Point | What Happens |
 |---|---|---|
 | **Fetch / upgrade host cache** | `node engine/scripts/sync-engine.mjs --platform <darwin-arm64\|win32-x64>` | Checks `.engine/`; if an earlier `fromTreeSha256` matches a `.zdelta`, downloads only the small delta (~10–20 MB) instead of the ~170–220 MB full archive, verifies SHA-256 + `treeSha256`, and atomically activates `.engine/`. |
-| **Build native GPU UI** | `bash ui/scripts/verify-native-ui.sh` | Runs offline and Pion tests. On macOS it also builds and checks the UI and Metal libraries. Windows uses the Pion DLL build and `ui/scripts/build-win-{remote,gpu}.py` for the split pair. |
-| **Test local UI against pinned host** | `python3 ui/scripts/real_browser/profiles.py --ui ui/out/$(python3 ui/scripts/real_browser/mac_candidate.py)` on macOS; `python ui/scripts/real_browser/profiles.py --ui ui/out/$(python ui/scripts/real_browser/win_candidate.py)` on Windows | Remote macOS engines stage `libzan_remote.dylib` and `libzan_invar_gpu.dylib` in `Frameworks/`. On Windows `0.5.26+` (ADR-012 Phase C Step 1), `win_candidate.py` stages `zan_remote.dll` and `zan_invar_gpu.dll` into a disposable app copy (failing loud if the host lacks `ZAN_WIN_REMOTE_DEFAULT_V1`); older hosts use `--zan-invar-lib=<path-to-dll>`. |
+| **Build native GPU UI** | `bash ui/scripts/verify-native-ui.sh` | Runs offline and Pion tests. On macOS it also builds and checks the UI and Metal libraries. Windows builds the split Remote GPU pair (`zan_remote.dll` and `zan_invar_gpu.dll`) via `ui/scripts/build-win-remote.py` and `ui/scripts/build-win-gpu.py`. |
+| **Test local UI against pinned host** | `python3 ui/scripts/real_browser/profiles.py --ui ui/out/$(python3 ui/scripts/real_browser/mac_candidate.py)` on macOS; `python ui/scripts/real_browser/profiles.py --ui ui/out/$(python ui/scripts/real_browser/win_candidate.py)` on Windows | Remote macOS engines stage `libzan_remote.dylib` and `libzan_invar_gpu.dylib` in `Frameworks/`. On Windows, `win_candidate.py` stages `zan_remote.dll` and `zan_invar_gpu.dll` into a disposable app copy (removing any stale legacy `zan_invar_shell.dll` and failing loud if the host lacks `ZAN_WIN_REMOTE_DEFAULT_V1`). |
 | **Package macOS app** | `node scripts/release/package-mac.mjs` | Combines `.engine/` host + `Contents/Frameworks/libzan_remote.dylib` + `Contents/Frameworks/libzan_invar_gpu.dylib` + native arm64 `ZanLauncher` + `zan-version.json` (`engineBuild` receipt), signs inside-out with scoped entitlements, optionally notarizes & staples DMG. |
-| **Package Windows app** | `node scripts/release/package-win.mjs` | Builds the shell and split DLLs beside `chrome.exe` and packages the updater and ZANSFX02 installer. With `--skip-build`, the shell is required. The split pair is included if requested via library arguments or environment, or if both DLLs exist in `ui/out/`. |
+| **Package Windows app** | `node scripts/release/package-win.mjs` | Builds `zan_remote.dll` and `zan_invar_gpu.dll` beside `chrome.exe` (removing any stale `zan_invar_shell.dll`) and packages the updater and `ZANSFX02` installer. With `--skip-build`, pass `--remote-lib` and `--invar-gpu-lib` (or place both DLLs in `ui/out/`). |
 | **Test an unpublished host locally** | `package-mac.mjs --chromium-app <bundle>` or `package-win.mjs --chromium-dir <dir>` | Packages a local build before upload. Override hosts record `engineBuild` as `null`. |
 | **End-user auto-update** | `updater/` (`zan-updater`) + `scripts/release/publish-r2-release.mjs` | Verifies Ed25519 signature on `latest.json`, checks SHA-256 & byte size, applies `.zdelta` binary patches or full archives cleanly across releases. |
 
