@@ -1,0 +1,184 @@
+import "mobile_core"
+import "mobile_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn wave2_walk(t : ui::Tester, n : Int) -> Unit {
+  for _i in 0..<n { t.frame() }
+}
+
+fn wave2_bench_rig(n_tabs : Int, w~ : Double = 393.0, h~ : Double = 852.0, at~ : Int = 1) -> (ui::Tester, MobileAppState) {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = ui::Tester::tree(fn(root) {
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    app_root_with_state(root, state, dark=fn() { false })
+  }, w~, h~, platform=1)
+  for i in 0..<n_tabs {
+    let url = "https://site\{i}.example.com/page/\{i}"
+    let title = "Article \{i} on site \{i}"
+    let _ = state.open_url(url, title~)
+    if state.active_tab_id() is Some(id) && state.browser_for(id) is Some(nv) {
+      t.browser_page(nv.id(), title~, loading=false)
+    }
+  }
+  state.shell_tab.set(at)
+  t.frame()
+  wave2_walk(t, 30)
+  (t, state)
+}
+
+bench "wave2: 1. cold_start_first_frame" {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let t = ui::Tester::tree(fn(root) {
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    app_root_with_state(root, state, dark=fn() { false })
+  }, w=393.0, h=852.0, platform=1)
+  t.frame()
+  t.dispose()
+}
+
+let w2_type50_rig : signals::Ref[Option[(ui::Tester, MobileAppState, Int)]] = signals::ref_new(None)
+bench "wave2: 2a. type_char_50_tabs" {
+  let (t, state, idx) = match w2_type50_rig.v {
+    Some(x) => x
+    None => {
+      let (t, state) = wave2_bench_rig(50, at=0)
+      let named = t.all(view::Role::Button, label="site49.example.com")
+      if named.length() > 0 {
+        let (x, y, w, h) = named[0].rect
+        t.tap(x + w / 2.0, y + h / 2.0)
+        wave2_walk(t, 30)
+      }
+      w2_type50_rig.v = Some((t, state, 0))
+      (t, state, 0)
+    }
+  }
+  let words = ["site", "site1", "site12", "site1", "site"]
+  state.normal_search_field.set(words[idx % words.length()])
+  w2_type50_rig.v = Some((t, state, idx + 1))
+  t.frame()
+}
+
+let w2_type200_rig : signals::Ref[Option[(ui::Tester, MobileAppState, Int)]] = signals::ref_new(None)
+bench "wave2: 2b. type_char_200_tabs" {
+  let (t, state, idx) = match w2_type200_rig.v {
+    Some(x) => x
+    None => {
+      let (t, state) = wave2_bench_rig(200, at=0)
+      let named = t.all(view::Role::Button, label="site199.example.com")
+      if named.length() > 0 {
+        let (x, y, w, h) = named[0].rect
+        t.tap(x + w / 2.0, y + h / 2.0)
+        wave2_walk(t, 30)
+      }
+      w2_type200_rig.v = Some((t, state, 0))
+      (t, state, 0)
+    }
+  }
+  let words = ["site", "site1", "site19", "site1", "site"]
+  state.normal_search_field.set(words[idx % words.length()])
+  w2_type200_rig.v = Some((t, state, idx + 1))
+  t.frame()
+}
+
+let w2_space200_rig : signals::Ref[Option[(ui::Tester, MobileAppState, Bool)]] = signals::ref_new(None)
+bench "wave2: 3. switch_space_200_tabs" {
+  let (t, state, toggle) = match w2_space200_rig.v {
+    Some(x) => x
+    None => {
+      let (t, state) = wave2_bench_rig(200, at=1)
+      w2_space200_rig.v = Some((t, state, false))
+      (t, state, false)
+    }
+  }
+  let _ = state.open_space(if toggle { "space-work" } else { "space-design" })
+  w2_space200_rig.v = Some((t, state, !toggle))
+  t.frame()
+}
+
+let w2_close50_rig : signals::Ref[Option[(ui::Tester, MobileAppState)]] = signals::ref_new(None)
+bench "wave2: 4a. close_and_undo_tab_50" {
+  let (t, state) = match w2_close50_rig.v {
+    Some(x) => x
+    None => {
+      let r = wave2_bench_rig(50, at=1)
+      w2_close50_rig.v = Some(r)
+      r
+    }
+  }
+  let id = state.manager.v.tabs[0].id
+  let _ = state.close_tab(id)
+  t.frame()
+  let tok = signals::untracked(fn() { state.undo_token() })
+  let _ = state.undo_close(tok)
+  t.frame()
+}
+
+let w2_close200_rig : signals::Ref[Option[(ui::Tester, MobileAppState)]] = signals::ref_new(None)
+bench "wave2: 4b. close_and_undo_tab_200" {
+  let (t, state) = match w2_close200_rig.v {
+    Some(x) => x
+    None => {
+      let r = wave2_bench_rig(200, at=1)
+      w2_close200_rig.v = Some(r)
+      r
+    }
+  }
+  let id = state.manager.v.tabs[0].id
+  let _ = state.close_tab(id)
+  t.frame()
+  let tok = signals::untracked(fn() { state.undo_token() })
+  let _ = state.undo_close(tok)
+  t.frame()
+}
+
+let w2_tray_rig : signals::Ref[Option[(ui::Tester, (Double, Double))]] = signals::ref_new(None)
+bench "wave2: 5. tray_open_close" {
+  let (t, more) = match w2_tray_rig.v {
+    Some(x) => x
+    None => {
+      let (t, _state) = wave2_bench_rig(3, at=0)
+      let r = t.all(view::Role::Button, label="More")[0].rect
+      let pt = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+      w2_tray_rig.v = Some((t, pt))
+      (t, pt)
+    }
+  }
+  t.tap(more.0, more.1)
+  t.frame()
+  t.tap(196.0, 200.0)
+  t.frame()
+  wave2_walk(t, 25)
+}
+
+let w2_duo_rig : signals::Ref[Option[(ui::Tester, Bool)]] = signals::ref_new(None)
+bench "wave2: 6. duo_expand_fold" {
+  let (t, wide) = match w2_duo_rig.v {
+    Some(x) => x
+    None => {
+      let (t, _state) = wave2_bench_rig(12, w=393.0, h=852.0, at=0)
+      w2_duo_rig.v = Some((t, false))
+      (t, false)
+    }
+  }
+  let next = !wide
+  if next { t.resize(951.0, 669.0) } else { t.resize(393.0, 852.0) }
+  w2_duo_rig.v = Some((t, next))
+  t.frame()
+}
+
+let w2_scroll200_rig : signals::Ref[Option[(ui::Tester, Bool)]] = signals::ref_new(None)
+bench "wave2: 7. scroll_200_tabs" {
+  let (t, down) = match w2_scroll200_rig.v {
+    Some(x) => x
+    None => {
+      let (t, _state) = wave2_bench_rig(200, at=1)
+      w2_scroll200_rig.v = Some((t, true))
+      (t, true)
+    }
+  }
+  t.wheel(196.0, 420.0, if down { -180.0 } else { 180.0 })
+  w2_scroll200_rig.v = Some((t, !down))
+  t.frame()
+}

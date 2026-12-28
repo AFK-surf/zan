@@ -93,7 +93,7 @@ fn family_reading_bar(foot : view::View, s : FamilyState) -> Unit {
   let _ = mobile_ui::Surface(foot, kind=.Floating, radius=.Half(family_bar_h), children=fn(bar) {
     let _ = bar.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_bar_h))).pad_xy(mobile_tokens::sp_6, 0.0)
     let _ = mobile_ui::IconButton(bar, icon=invar_icons::chevron_left(), label=fn() { "Back" }, kind=.Plain, disabled=fn() { !(s.tab() is Some(t) && t.can_go_back) }, on_press=fn() { s.web_back() })
-    let site = fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } }
+    let site = foot.memo(fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } })
     let _ = bar.box(fn(mid) {
       let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
       let _ = mobile_ui::Pressable(mid, label=site, description=fn() { "Search or enter website" }, on_press=fn() { s.search(new_tab=false) }, children=fn(name) {
