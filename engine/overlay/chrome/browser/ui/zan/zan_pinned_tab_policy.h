@@ -295,7 +295,7 @@ constexpr bool DecideAutoTitleAttempt(const AutoTitleAttemptInput& in) noexcept 
   }
   if (!in.from_new_page_event && !in.last_failed_title.empty() &&
       in.candidate_title == in.last_failed_title &&
-      in.current_store_ver == in.last_failed_store_ver) {
+      in.current_store_ver <= in.last_failed_store_ver) {
     return false;
   }
   return true;
@@ -312,6 +312,7 @@ struct PinCreateFinish {
   bool remove_cached_pin = false;
   bool reconcile_existing = false;
   bool schedule_resync = false;
+  bool wake_waiters = false;
   bool send_deferred_remove = false;
   bool retry_with_new_location = false;
   bool mint_fresh_id = false;
@@ -430,7 +431,7 @@ struct PinTxnState {
       } else {
         out.remove_cached_pin =
             !in.ok || in.reject_reason != PinCreateRejectReason::kNone;
-        out.schedule_resync = consume_waiters();
+        out.wake_waiters = consume_waiters();
       }
       return out;
     }
@@ -438,6 +439,7 @@ struct PinTxnState {
     if (!in.ok || (!in.inserted &&
                    in.reject_reason != PinCreateRejectReason::kNone)) {
       out.remove_cached_pin = true;
+      out.wake_waiters = has_waiters;
       const bool same_binding =
           txn.bind_gen != 0 && in.current_bind_gen == txn.bind_gen;
       if (in.ok && in.reject_reason == PinCreateRejectReason::kInvalidLocation &&
@@ -451,17 +453,16 @@ struct PinTxnState {
                  in.current_location_valid) {
         out.mint_fresh_id = true;
         out.schedule_resync = true;
-      } else if (has_waiters) {
-        out.schedule_resync = true;
       }
       return out;
     }
     if (in.inserted) {
-      out.schedule_resync = has_waiters;
+      out.wake_waiters = has_waiters;
       return out;
     }
     out.reconcile_existing = true;
     out.schedule_resync = true;
+    out.wake_waiters = has_waiters;
     return out;
   }
 

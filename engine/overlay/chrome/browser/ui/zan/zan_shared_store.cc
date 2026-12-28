@@ -412,7 +412,9 @@ std::string ApplyCollectionOps(
         const std::string nk = (k && !k->empty()) ? norm_key(*k) : std::string();
         if (!nk.empty() && removed_keys.contains(nk)) {
           actually_removed.Append(*k);
-          if (field == "archivedTabs") actually_removed_items.Append(item.Clone());
+          if (field == "archivedTabs" || field == "pinnedTabs") {
+            actually_removed_items.Append(item.Clone());
+          }
           continue;
         }
         if (!nk.empty() && upsert_by_key.contains(nk)) {
@@ -3127,6 +3129,38 @@ ZanSharedStore::IoWriteResult ZanSharedStore::SetSpaceProfileOnIo(
       to_had_file ? io_profiles_[profile_id].Clone() : base::DictValue();
   base::DictValue snapshot;
   const bool took = TakeSpaceOutOfProfile(space_id, from_state, &snapshot);
+  if (const base::ListValue* moving_pins = snapshot.FindList("pinnedTabs")) {
+    if (const base::ListValue* dest_pins = to_state.FindList("pinnedTabs")) {
+      auto str_field = [](const base::DictValue* d, const char* k) {
+        const std::string* s = d ? d->FindString(k) : nullptr;
+        return s ? std::string_view(*s) : std::string_view();
+      };
+      std::map<std::string_view, const base::DictValue*> dest_by_id;
+      for (const base::Value& dv : *dest_pins) {
+        const base::DictValue* dd = dv.GetIfDict();
+        const std::string_view did = str_field(dd, "id");
+        if (!did.empty()) {
+          dest_by_id[did] = dd;
+        }
+      }
+      for (const base::Value& mv : *moving_pins) {
+        const base::DictValue* md = mv.GetIfDict();
+        const std::string_view mid = str_field(md, "id");
+        if (mid.empty()) continue;
+        auto dit = dest_by_id.find(mid);
+        if (dit == dest_by_id.end()) continue;
+        const base::DictValue* dd = dit->second;
+        if (str_field(dd, "spaceId") != str_field(md, "spaceId") ||
+            str_field(dd, "folderId") != str_field(md, "folderId") ||
+            str_field(dd, "url") != str_field(md, "url") ||
+            str_field(dd, "name") != str_field(md, "name") ||
+            str_field(dd, "title") != str_field(md, "title")) {
+          out.error = "pin_id_conflict";
+          return out;
+        }
+      }
+    }
+  }
   base::DictValue to_patch = PutSpaceIntoProfile(snapshot, to_state);
 
   base::DictValue global_candidate = io_global_.Clone();

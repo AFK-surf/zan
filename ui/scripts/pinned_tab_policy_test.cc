@@ -617,20 +617,21 @@ int main() {
              !txn.IsBusy() && store.live.size() == 1 && store.live.contains("K"));
     }
 
-    // 6b. Independent waiter wakeup on uncancelled failure / kInvalidLocation,
-    //     and NO retry loop when no waiter is queued and !ok.
+    // 6b. Independent waiter wakeup (`wake_waiters`) separated from initiator
+    //     `schedule_resync`, so persistent write failures terminate A->B->C.
     {
-      // 6b-1: gen=10 (bind=1, uncancelled) + waiter bind=2 -> !ok -> wakes B once.
+      // 6b-1: gen=10 (bind=1, uncancelled) + waiter bind=2 -> !ok -> wakes B
+      //       via wake_waiters=true without rescheduling A (schedule_resync=false).
       PinTxnState t1;
       assert(t1.BeginCreate(/*gen=*/10, /*bind_gen=*/1, /*loc_edit_gen=*/1));
       assert(!t1.BeginCreate(/*gen=*/11, /*bind_gen=*/2, /*loc_edit_gen=*/1));
       const auto f1 = t1.DecideCreateFinish(
           {.gen = 10, .ok = false, .inserted = false, .initial_title = "Doc"});
-      assert(f1.remove_cached_pin && f1.schedule_resync &&
+      assert(f1.remove_cached_pin && !f1.schedule_resync && f1.wake_waiters &&
              t1.queued_waiter_bind_gens.empty());
 
       // 6b-2: gen=10 (bind=1, uncancelled) + waiter bind=2 -> kInvalidLocation
-      //       (A did not move) -> wakes B via schedule_resync=true.
+      //       (A did not move) -> wakes B via wake_waiters=true, schedule_resync=false.
       PinTxnState t2;
       assert(t2.BeginCreate(/*gen=*/10, /*bind_gen=*/1, /*loc_edit_gen=*/5));
       assert(!t2.BeginCreate(/*gen=*/11, /*bind_gen=*/2, /*loc_edit_gen=*/1));
@@ -645,15 +646,90 @@ int main() {
           .current_location_valid = true,
       });
       assert(f2.remove_cached_pin && !f2.retry_with_new_location &&
-             f2.schedule_resync && t2.queued_waiter_bind_gens.empty());
+             !f2.schedule_resync && f2.wake_waiters &&
+             t2.queued_waiter_bind_gens.empty());
 
-      // 6b-3: gen=10 (bind=1) with NO waiter -> !ok -> schedule_resync=false
-      //       (prevents infinite disk-failure retry loop).
+      // 6b-3: gen=10 (bind=1) with NO waiter -> !ok -> both false.
       PinTxnState t3;
       assert(t3.BeginCreate(/*gen=*/10, /*bind_gen=*/1, /*loc_edit_gen=*/1));
       const auto f3 = t3.DecideCreateFinish(
           {.gen = 10, .ok = false, .inserted = false, .initial_title = "Doc"});
-      assert(f3.remove_cached_pin && !f3.schedule_resync);
+      assert(f3.remove_cached_pin && !f3.schedule_resync && !f3.wake_waiters);
+
+      // 6b-4: 3-window persistent failure (A, B, C) with B closing mid-flight:
+      //       A fails -> wakes C (B closed) -> C fails -> queue empty & stops.
+      PinTxnState t4;
+      assert(t4.BeginCreate(/*gen=*/20, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      assert(!t4.BeginCreate(/*gen=*/21, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      assert(!t4.BeginCreate(/*gen=*/22, /*bind_gen=*/3, /*loc_edit_gen=*/1));
+      assert(!t4.CancelBinding(/*bind_gen=*/2));  // B closes while waiting.
+      assert(t4.queued_waiter_bind_gens == std::set<uint64_t>{3});
+      const auto fa = t4.DecideCreateFinish(
+          {.gen = 20, .ok = false, .inserted = false, .initial_title = "Doc"});
+      assert(fa.remove_cached_pin && !fa.schedule_resync && fa.wake_waiters &&
+             t4.queued_waiter_bind_gens.empty());
+      assert(t4.BeginCreate(/*gen=*/23, /*bind_gen=*/3, /*loc_edit_gen=*/1));
+      const auto fc = t4.DecideCreateFinish(
+          {.gen = 23, .ok = false, .inserted = false, .initial_title = "Doc"});
+      assert(fc.remove_cached_pin && !fc.schedule_resync && !fc.wake_waiters &&
+             !t4.IsBusy() && t4.queued_waiter_bind_gens.empty());
+
+      // 6b-5: 3-window persistent failure with A, B, C all alive:
+      //       A fails -> B tries & C re-queues -> B fails -> C tries -> C fails & stops.
+      PinTxnState t5;
+      assert(t5.BeginCreate(/*gen=*/30, /*bind_gen=*/1, /*loc_edit_gen=*/1));
+      assert(!t5.BeginCreate(/*gen=*/31, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      assert(!t5.BeginCreate(/*gen=*/32, /*bind_gen=*/3, /*loc_edit_gen=*/1));
+      const auto f5a = t5.DecideCreateFinish(
+          {.gen = 30, .ok = false, .inserted = false, .initial_title = "Doc"});
+      assert(f5a.remove_cached_pin && !f5a.schedule_resync && f5a.wake_waiters &&
+             t5.queued_waiter_bind_gens.empty());
+      assert(t5.BeginCreate(/*gen=*/33, /*bind_gen=*/2, /*loc_edit_gen=*/1));
+      assert(!t5.BeginCreate(/*gen=*/34, /*bind_gen=*/3, /*loc_edit_gen=*/1));
+      const auto f5b = t5.DecideCreateFinish(
+          {.gen = 33, .ok = false, .inserted = false, .initial_title = "Doc"});
+      assert(f5b.remove_cached_pin && !f5b.schedule_resync && f5b.wake_waiters &&
+             t5.queued_waiter_bind_gens.empty());
+      assert(t5.BeginCreate(/*gen=*/35, /*bind_gen=*/3, /*loc_edit_gen=*/1));
+      const auto f5c = t5.DecideCreateFinish(
+          {.gen = 35, .ok = false, .inserted = false, .initial_title = "Doc"});
+      assert(f5c.remove_cached_pin && !f5c.schedule_resync && !f5c.wake_waiters &&
+             !t5.IsBusy() && t5.queued_waiter_bind_gens.empty());
+
+      // 6b-6: DecideAutoTitleAttempt suppresses retries at the same or older
+      //       store_ver and allows writing once the title changes or ver advances.
+      assert(!DecideAutoTitleAttempt({
+          .stored_title = "Old",
+          .candidate_title = "New",
+          .last_failed_title = "New",
+          .last_failed_store_ver = 7,
+          .current_store_ver = 7,
+          .from_new_page_event = false,
+      }));
+      assert(!DecideAutoTitleAttempt({
+          .stored_title = "Old",
+          .candidate_title = "New",
+          .last_failed_title = "New",
+          .last_failed_store_ver = 8,
+          .current_store_ver = 7,
+          .from_new_page_event = false,
+      }));
+      assert(DecideAutoTitleAttempt({
+          .stored_title = "Old",
+          .candidate_title = "Newer",
+          .last_failed_title = "New",
+          .last_failed_store_ver = 7,
+          .current_store_ver = 7,
+          .from_new_page_event = false,
+      }));
+      assert(DecideAutoTitleAttempt({
+          .stored_title = "Old",
+          .candidate_title = "New",
+          .last_failed_title = "New",
+          .last_failed_store_ver = 7,
+          .current_store_ver = 8,
+          .from_new_page_event = false,
+      }));
     }
 
     // 6c. Distinguish reject_reason: kInvalidLocation (F1->F2 move) retries F2,
