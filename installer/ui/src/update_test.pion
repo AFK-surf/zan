@@ -173,6 +173,7 @@ test "a slow update shows after update_show_after_ms and closes with the pipe" {
     Some(e) => e(UpdateEv::Finished)
     None => ()
   }
+  t2.frame(ms=16.0)
   t2.frame(ms=1000.0)
   debug_assert(shows2 == 0, "a finished update shows nothing (\{shows2})")
   t2.dispose()
@@ -336,6 +337,7 @@ test "default show promotes the update window to Floating on slow update and fai
       }
       None => debug_assert(false, "quick worker emitted")
     }
+    t_quick.frame(ms=16.0)
     t_quick.frame(ms=1000.0)
     debug_assert(t_quick.window_shows() == 0, "platform \{platform}: quick update does not show")
     debug_assert(!t_quick.window_lifecycle().contains("window_level:0:1"), "platform \{platform}: quick update stays normal level")
