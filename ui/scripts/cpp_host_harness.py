@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 import errno
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,15 +43,237 @@ def cxx_compiler(default: str = "clang++") -> str:
     return os.environ.get("CXX") or default
 
 
+COMPILER_VERSION_TIMEOUT_ENV = "ZAN_CPP_COMPILER_VERSION_TIMEOUT_SECS"
+DEFAULT_COMPILER_VERSION_TIMEOUT_SECS = 30.0
+PROCESS_TREE_OWNED_ENV = "ZAN_CI_PROCESS_TREE_OWNED"
+
+
+def _compiler_version_timeout() -> float:
+    raw = os.environ.get(COMPILER_VERSION_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_COMPILER_VERSION_TIMEOUT_SECS
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid {COMPILER_VERSION_TIMEOUT_ENV}={raw!r}: expected a positive finite number") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"Invalid {COMPILER_VERSION_TIMEOUT_ENV}={raw!r}: expected a positive finite number")
+    return value
+
+
+_PROBE_CTX = threading.local()
+_PROBE_UNSET = object()
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+class ProbeCancelledError(RuntimeError):
+    """Raised when a bounded compiler probe is cancelled via cancel_event."""
+
+
+@contextlib.contextmanager
+def cancel_context(cancel_event: threading.Event | None):
+    prev = getattr(_PROBE_CTX, "cancel_event", _PROBE_UNSET)
+    if cancel_event is not None:
+        _PROBE_CTX.cancel_event = cancel_event
+    try:
+        yield
+    finally:
+        if prev is _PROBE_UNSET:
+            if hasattr(_PROBE_CTX, "cancel_event"):
+                delattr(_PROBE_CTX, "cancel_event")
+        else:
+            _PROBE_CTX.cancel_event = prev
+
+
+def _probe_pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _kill_probe_tree(proc: subprocess.Popen[bytes], *, isolate_pg: bool = True) -> None:
+    if os.name == "nt":
+        if proc.poll() is None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        return
+    if not isolate_pg:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        return
+    pgid = proc.pid
+    if pgid > 0:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                pass
+        if _probe_pgid_alive(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and _probe_pgid_alive(pgid):
+                time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_compiler_version(
+    compiler: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    ev = cancel_event if cancel_event is not None else getattr(_PROBE_CTX, "cancel_event", None)
+    if ev is not None and ev.is_set():
+        raise ProbeCancelledError(f"compiler probe cancelled before start: {compiler}")
+    cmd = [compiler, "--version"]
+    timeout = _compiler_version_timeout()
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return run_capture(
+            cmd,
+            merge_stderr=False,
+            prefix="zan_cc_ver_",
+            runner=lambda *a, **kw: subprocess.run(*a, timeout=timeout, **kw),
+        )
+    isolate_pg = (os.name != "nt") and (ev is not None or os.environ.get(PROCESS_TREE_OWNED_ENV) != "1")
+    tmp_dir = tempfile.mkdtemp(prefix="zan_cc_ver_")
+    out_path = os.path.join(tmp_dir, "out.log")
+    err_path = os.path.join(tmp_dir, "err.log")
+    popen_kwargs: dict[str, object] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    elif isolate_pg:
+        popen_kwargs["start_new_session"] = True
+    timed_out = False
+    cancelled = False
+    rc = 1
+    try:
+        with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
+            proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, **popen_kwargs)
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    polled = proc.poll()
+                    if polled is not None:
+                        rc = polled
+                        break
+                    if ev is not None and ev.is_set():
+                        cancelled = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        rc = proc.wait(timeout=min(0.05, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                if cancelled or timed_out:
+                    _kill_probe_tree(proc, isolate_pg=isolate_pg)
+            except BaseException:
+                _kill_probe_tree(proc, isolate_pg=isolate_pg)
+                raise
+        stdout = _read_bounded_bytes(out_path, os.path.getsize(out_path)).decode("utf-8", errors="replace")
+        stderr = _read_bounded_bytes(err_path, os.path.getsize(err_path)).decode("utf-8", errors="replace")
+    finally:
+        try:
+            shutil.rmtree(tmp_dir)
+        except OSError:
+            with _PENDING_CLEANUP_LOCK:
+                _PENDING_CLEANUP_DIRS.add(tmp_dir)
+    if cancelled:
+        raise ProbeCancelledError(f"compiler probe cancelled: {compiler}")
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+
+
 @lru_cache(maxsize=8)
-def _compiler_version(compiler: str, path_env: str) -> subprocess.CompletedProcess[str]:
-    return run_capture([compiler, "--version"], merge_stderr=False, prefix="zan_cc_ver_", runner=subprocess.run)
+def _compiler_version_cached(compiler: str, path_env: str) -> subprocess.CompletedProcess[str]:
+    return _run_compiler_version(compiler)
+
+
+def _compiler_version(
+    compiler: str,
+    path_env: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if cancel_event is not None:
+        with cancel_context(cancel_event):
+            return _compiler_version_cached(compiler, path_env)
+    return _compiler_version_cached(compiler, path_env)
+
+
+_compiler_version.cache_clear = _compiler_version_cached.cache_clear  # type: ignore[attr-defined]
+_compiler_version.cache_info = _compiler_version_cached.cache_info  # type: ignore[attr-defined]
 
 
 def is_clang(compiler: str) -> bool:
     try:
         proc = _compiler_version(compiler, os.environ.get("PATH", ""))
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired, ProbeCancelledError):
         return False
     return "clang" in proc.stdout.lower()
 
