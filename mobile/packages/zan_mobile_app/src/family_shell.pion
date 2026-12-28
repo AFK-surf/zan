@@ -31,12 +31,16 @@ struct FamilyState {
   turns : signals::Ref[Bool]
   // (the page stands beside Spaces, no route of the stack: told once the stack stands so, for it is made in one place at a time)
   beside : signals::Signal[Bool]
-  // (the open Space as pages show it, each told once however many ask: its id, its keys' colour, whether paper is dark)
+  // (the open Space as pages show it, each told once however many ask: its id, its keys' colour, its accent on dark, whether paper is dark)
   here : () -> String
   skin : () -> RetroSkin
+  accent : () -> Int64
+  accent_dark : () -> Int64
   dark : () -> Bool
   // (whether the page shows its search)
   search_here : () -> Bool
+  // (cached search candidate pool keyed by (space_id, tabs_rev, new_tab, active_tab_id))
+  hits_cache : signals::Ref[Option[(String, Int, Bool, Option[String], Array[mobile_core::SuggestionItem], Array[String], Map[String, Int])]]
 }
 
 ///| What all of a page is drawn by (the open Space's colour, light or dark), worked out once a change and told to everything
@@ -48,22 +52,32 @@ fn family_look[T : Eq](root : view::View, f : () -> T) -> () -> T {
 }
 
 fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) -> FamilyState {
-  let space = fn() { let _ = app.rev.get(); app.space_store.v.active_space() }
+  let space = fn() { let _ = app.space_rev.get(); app.space_store.v.active_space() }
   let searching = signals::signal(false)
+  let dark_now = family_look(root, fn() { dark() || app.is_incognito() })
   FamilyState::{
-    app, here: family_look(root, fn() { space().id }), skin: family_look(root, fn() { family_skin(space()) }), dark: family_look(root, fn() { dark() || app.is_incognito() }),
+    app, here: family_look(root, fn() { space().id }), skin: family_look(root, fn() { family_skin(space()) }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), accent_dark: family_look(root, fn() { family_accent(space(), true) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }), stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
     searching, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
+    hits_cache: signals::ref_new(None),
   }
 }
 
 ///| The app's Spaces now: read anew each time, for the saved ones come in the place of the first.
 fn FamilyState::store(self : FamilyState) -> mobile_core::MobileSpaceStore {
-  let _ = self.app.rev.get()
+  let _ = self.app.tabs_rev.get()
   self.app.space_store.v
 }
 
-fn FamilyState::space(self : FamilyState) -> mobile_core::MobileSpace { self.store().active_space() }
+fn FamilyState::space(self : FamilyState) -> mobile_core::MobileSpace {
+  let _ = self.app.space_rev.get()
+  self.app.space_store.v.active_space()
+}
+
+fn FamilyState::settings(self : FamilyState) -> mobile_core::MobileSettings {
+  let _ = self.app.settings_rev.get()
+  self.app.manager.v.settings
+}
 
 fn FamilyState::tabs_here(self : FamilyState) -> Array[mobile_core::MobileTab] {
   let store = self.store()
@@ -201,7 +215,6 @@ fn FamilyState::settle(self : FamilyState, split : Bool) -> Unit {
   // (a page restored behind Spaces is opened as it first comes in sight)
   if split && self.app.manager.v.active_tab() is Some(t) && self.app.find_slot(t.id) is None {
     self.app.ensure_active_slot()
-    self.app.bump()
   }
 }
 
@@ -231,10 +244,20 @@ fn family_space_by(s : FamilyState, id : String) -> Option[mobile_core::MobileSp
 ///| The least a Space's colour reads (APCA's `Lc`), `lc_text` and enough over it to be 4.5:1 too.
 let family_accent_least : Double = 66.0
 
+let family_accent_cache : Map[Int64, Int64] = Map::new()
+
 ///| A Space's colour, dark or light enough to be read as words on a card (its caret, its mark, its ring).
 fn family_accent(space : mobile_core::MobileSpace, dark : Bool) -> Int64 {
   let (seed, look) = if dark { (space.palette.dark.accent, mobile_tokens::Theme::dark()) } else { (space.palette.light.accent, mobile_tokens::Theme::light()) }
-  mobile_tokens::ensure_lc(seed, mobile_ui::surface_fill(look, .Well), family_accent_least)
+  let key = (seed << 1) | (if dark { 1L } else { 0L })
+  match family_accent_cache.get(key) {
+    Some(c) => c
+    None => {
+      let c = mobile_tokens::ensure_lc(seed, mobile_ui::surface_fill(look, .Well), family_accent_least)
+      family_accent_cache.set(key, c)
+      c
+    }
+  }
 }
 
 ///| The keys of a Space's own colour.
@@ -242,8 +265,7 @@ fn family_skin(space : mobile_core::MobileSpace) -> RetroSkin { retro_candy(spac
 
 ///| `v`'s subtree on paper: light or dark as the person has it, in the open Space's colour.
 fn family_paper(v : view::View, s : FamilyState) -> Unit {
-  let accent = family_look(v, fn() { family_accent(s.space(), (s.dark)()) })
-  mobile_tokens::provide_look(v, fn(look) { look.with_dark((s.dark)()).with_brand(accent()) })
+  mobile_tokens::provide_look(v, fn(look) { look.with_dark((s.dark)()).with_brand((s.accent)()) })
 }
 
 fn family_space_icon(key : String) -> invar_icons::Icon {
@@ -297,10 +319,9 @@ fn family_panes(v : view::View) -> Option[(Double, Double)] {
 #render_thread
 fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool) -> Unit {
   let s = FamilyState::new(root, app, dark)
-  let accent = family_look(root, fn() { family_accent(s.space(), true) })
   mobile_tokens::provide_preset(root, fn() {
     mobile_tokens::MobilePreset::default().with_faces(heading=.System, body=.System).with_display_weight(.Black).with_finish(.Tactile3D)
-    .with_canvas(.OledBlack).with_dark(true).with_brand(accent())
+    .with_canvas(.OledBlack).with_dark(true).with_brand((s.accent_dark)())
   })
   // (what the system shows over the frame is light, whatever the paper is)
   hostapi::set_dark(true)

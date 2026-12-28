@@ -21,28 +21,38 @@ struct FamilyHit {
 ///| The hits for what is typed, best last. The words themselves always go first, farthest from the field.
 fn FamilyState::hits(self : FamilyState, typed : String) -> Array[FamilyHit] {
   if typed.trim() == "" || typed == self.prefill.v { return [] }
+  let rev = self.app.tabs_rev.get()
   let space = self.space()
-  let items : Array[mobile_core::SuggestionItem] = []
-  // (one hit an address, where `places` says: of the tabs on it the one last used, before a site; `owners` has their ids)
-  let places : Map[String, Int] = Map::new()
-  let owners : Array[String] = []
-  for t in self.tabs_here() {
-    if Some(t.id) == self.app.manager.v.active_tab_id && !self.new_tab.v { continue }
-    let item = mobile_core::SuggestionItem::{ title: t.title, url: t.url, source: .DesktopTab, last_visited_ms: t.last_active_ms }
-    match places.get(t.url) {
-      Some(i) => if t.last_active_ms > items[i].last_visited_ms { items[i] = item; owners[i] = t.id }
-      None => { places.set(t.url, items.length()); items.push(item); owners.push(t.id) }
+  let active_id = self.app.manager.v.active_tab_id
+  let new_tab = self.new_tab.v
+  let (items, owners, places) = match self.hits_cache.v {
+    Some((csid, crev, cnew, cact, citems, cowners, cplaces)) if csid == space.id && crev == rev && cnew == new_tab && cact == active_id => (citems, cowners, cplaces)
+    _ => {
+      let items : Array[mobile_core::SuggestionItem] = []
+      // (one hit an address, where `places` says: of the tabs on it the one last used, before a site; `owners` has their ids)
+      let places : Map[String, Int] = Map::new()
+      let owners : Array[String] = []
+      for t in self.app.space_store.v.tabs_in_space(space.id) {
+        if Some(t.id) == active_id && !new_tab { continue }
+        let item = mobile_core::SuggestionItem::{ title: t.title, url: t.url, source: .DesktopTab, last_visited_ms: t.last_active_ms }
+        match places.get(t.url) {
+          Some(i) => if t.last_active_ms > items[i].last_visited_ms { items[i] = item; owners[i] = t.id }
+          None => { places.set(t.url, items.length()); items.push(item); owners.push(t.id) }
+        }
+      }
+      let site = fn(title : String, url : String, source : mobile_core::SuggestionSource, at : Int64) {
+        if places.get(url) is None {
+          places.set(url, items.length())
+          owners.push("")
+          items.push(mobile_core::SuggestionItem::{ title, url, source, last_visited_ms: at })
+        }
+      }
+      for p in space.pinned_sites { site(p.title, p.url, .Favorite, 0L) }
+      if !space.is_incognito() { for t in self.app.manager.v.archived_tabs { site(t.title, t.url, .History, t.last_active_ms) } }
+      self.hits_cache.v = Some((space.id, rev, new_tab, active_id, items, owners, places))
+      (items, owners, places)
     }
   }
-  let site = fn(title : String, url : String, source : mobile_core::SuggestionSource, at : Int64) {
-    if places.get(url) is None {
-      places.set(url, items.length())
-      owners.push("")
-      items.push(mobile_core::SuggestionItem::{ title, url, source, last_visited_ms: at })
-    }
-  }
-  for p in space.pinned_sites { site(p.title, p.url, .Favorite, 0L) }
-  if !space.is_incognito() { for t in self.app.manager.v.archived_tabs { site(t.title, t.url, .History, t.last_active_ms) } }
   let words = match mobile_core::resolve_input(typed, engine=self.app.manager.v.settings.search_engine) { Url(u) => u; _ => typed.trim() }
   let out = [FamilyHit::{ title: words, url: "", tab_id: "search" }]
   let ranked = mobile_core::rank_suggestions(typed, items, limit=4)
@@ -57,15 +67,26 @@ fn FamilyState::hits(self : FamilyState, typed : String) -> Array[FamilyHit] {
 fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
   let out : Array[mobile_core::PinnedSite] = []
   let seen : Array[String] = []
-  let add = fn(url : String, title : String) {
-    let host = family_host(url)
-    if out.length() < 8 && url.starts_with("http") && !seen.contains(host) {
-      seen.push(host)
-      out.push(mobile_core::PinnedSite::{ url, title })
+  for p in self.space().pinned_sites {
+    if out.length() >= 8 { return out }
+    if p.url.starts_with("http") {
+      let host = family_host(p.url)
+      if !seen.contains(host) {
+        seen.push(host)
+        out.push(mobile_core::PinnedSite::{ url: p.url, title: p.title })
+      }
     }
   }
-  for p in self.space().pinned_sites { add(p.url, p.title) }
-  for t in self.tabs_here() { add(t.url, family_name(t.url)) }
+  for t in self.tabs_here() {
+    if out.length() >= 8 { return out }
+    if t.url.starts_with("http") {
+      let host = family_host(t.url)
+      if !seen.contains(host) {
+        seen.push(host)
+        out.push(mobile_core::PinnedSite::{ url: t.url, title: family_name(t.url) })
+      }
+    }
+  }
   out
 }
 
@@ -107,7 +128,7 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
     let ends = fn() { if signals::untracked(fn() { s.tab() }) is Some(_) || mobile_ui::stack_paned(v) { s.search_ended() } else { field.let_go(); s.app.select_shell_tab(1) } }
     retro_icon_key(bar, icon=invar_icons::arrow_left(), label=fn() { "Cancel" }, on_press=ends, w=family_back_w)
     let _ = bar.box(fn(groove) {
-      let _ = retro_groove(groove, retro_key_h / 2.0, fn() { retro_pit }).grow(1.0).shrink(1.0).width(0.0)
+      let _ = retro_groove_static(groove, retro_key_h / 2.0, retro_pit).grow(1.0).shrink(1.0).width(0.0)
       family_field(groove, s, field, full)
     })
     bar.show(full, at_once=true, fn(slot) {

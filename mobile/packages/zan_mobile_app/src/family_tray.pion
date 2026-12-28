@@ -175,9 +175,10 @@ fn family_moves(body : view::View, s : FamilyState, host : mobile_ui::TrayHost, 
   for space in s.app.space_store.v.spaces { if !space.is_incognito() { spaces.push(space); names.push(fn() { space.title }) } }
   let home = body.memo(fn() {
     let store = s.store()
-    let mut at = 0
-    for i in 0..<spaces.length() { for t in store.tabs_in_space(spaces[i].id) { if t.id == id { at = i } } }
-    at
+    for i in 0..<spaces.length() {
+      for t in store.tabs_in_space(spaces[i].id) { if t.id == id { return i } }
+    }
+    0
   })
   let _ = body.box(fn(at) {
     let _ = at.padding((0.0, mobile_tokens::sp_8, 0.0, 0.0)).gap(mobile_tokens::sp_8)

@@ -30,7 +30,7 @@ fn family_archive_label(after : mobile_core::ArchiveAfter) -> String {
 #render_thread
 fn family_settings(v : view::View, s : FamilyState) -> Unit {
   family_page(v, s, "Settings", fn(page) {
-    let settings = fn() { s.store().tabs.settings }
+    let settings = fn() { s.settings() }
     family_group(page, fn(g) {
       family_push_row(g, "Search Engine", value=fn() { settings().search_engine.label() }, on_push=fn() { s.stack.push("engines", .SearchEngines) })
       family_push_row(g, "Archive", value=fn() { "\{s.app.archived_count()}" }, on_push=fn() { s.stack.push("archive", .Archive) })
@@ -46,7 +46,7 @@ fn family_engines(v : view::View, s : FamilyState) -> Unit {
   family_page(v, s, "Search Engine", fn(page) {
     let engines : Array[mobile_core::SearchEngine] = [.Google, .DuckDuckGo, .Kagi, .Bing]
     family_group(page, fn(g) { for engine in engines {
-      let _ = mobile_ui::RadioRow(g, title=fn() { engine.label() }, density=.Setting, selected=fn() { s.store().tabs.settings.search_engine == engine }, on_select=fn() {
+      let _ = mobile_ui::RadioRow(g, title=fn() { engine.label() }, density=.Setting, selected=fn() { s.settings().search_engine == engine }, on_select=fn() {
         s.app.set_search_engine(engine)
       })
     } })
@@ -60,7 +60,7 @@ fn family_archive(v : view::View, s : FamilyState) -> Unit {
     family_group(page, fn(g) {
       let spans : Array[mobile_core::ArchiveAfter] = [.Hours12, .Hours24, .Days3, .Days7, .Never]
       for after in spans {
-        let _ = mobile_ui::RadioRow(g, title=fn() { family_archive_label(after) }, density=.Setting, selected=fn() { s.store().tabs.settings.archive_after == after }, on_select=fn() {
+        let _ = mobile_ui::RadioRow(g, title=fn() { family_archive_label(after) }, density=.Setting, selected=fn() { s.settings().archive_after == after }, on_select=fn() {
           s.app.set_archive_after(after)
         })
       }
@@ -70,7 +70,7 @@ fn family_archive(v : view::View, s : FamilyState) -> Unit {
     })
     let _ = page.box(fn(g) {
       let _ = g.shrink(0.0).padding((family_x, 0.0, family_x, mobile_tokens::sp_20))
-      let _ = mobile_ui::Button(g, label=fn() { "Archive Unused Tabs" }, kind=.Secondary, fill=true, disabled=fn() { s.store().tabs.settings.archive_after == .Never }, on_press=fn() {
+      let _ = mobile_ui::Button(g, label=fn() { "Archive Unused Tabs" }, kind=.Secondary, fill=true, disabled=fn() { s.settings().archive_after == .Never }, on_press=fn() {
         let n = s.app.run_auto_archive().length()
         let reading = signals::untracked(fn() { s.app.state_load_phase() }) is Loading(_)
         s.toasts.show(.Note, fn() { if reading { "Archiving unused tabs" } else if n == 0 { "No unused tabs" } else if n == 1 { "1 tab archived" } else { "\{n} tabs archived" } })
