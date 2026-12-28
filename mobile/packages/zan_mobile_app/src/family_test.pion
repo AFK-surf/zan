@@ -15,11 +15,12 @@ fn family_open(t : ui::Tester, state : MobileAppState, url : String, title : Str
   match state.browser_for(tab.id) { Some(nv) => t.browser_page(nv.id(), title~, loading=false); None => panic("no view for " + url) }
 }
 
-fn family_rig(w~ : Double = 393.0, h~ : Double = 852.0, dark~ : Bool = false, android~ : Bool = false, scale~ : Double = 1.0, pages~ : Int = 3, at~ : Int = 0, clock~ : () -> Int64 = fn() { 1000L }) -> FamilyRig {
+fn family_rig(w~ : Double = 393.0, h~ : Double = 852.0, dark~ : Bool = false, android~ : Bool = false, scale~ : Double = 1.0, pages~ : Int = 3, at~ : Int = 0, clock~ : () -> Int64 = fn() { 1000L }, boot~ : (MobileAppState) -> Unit = fn(_s) { () }) -> FamilyRig {
   let state = MobileAppState::new(clock~)
   let t = ui::Tester::tree(fn(root) {
     mobile_tokens::provide_safe_area(root, 59.0, 34.0)
     app_root_with_state(root, state, dark=fn() { dark })
+    boot(state)
   }, w~, h~, platform=if android { 2 } else { 1 })
   let sites = [("https://www.example.com/journal", "Autumn light in the old town"), ("https://maps.example.org/harbour", "Harbour walks"), ("https://docs.example.net/guide", "Field guide")]
   for i in 0..<pages { family_open(t, state, sites[i].0, sites[i].1) }
@@ -45,7 +46,7 @@ fn FamilyRig::shows(self : FamilyRig, name : String) -> Bool { self.at(name) is 
 
 ///| The one fault let stand: the cross in `mobile_ui::SearchField`'s own clear key, 2.52:1 in light and not an app's to turn
 ///| (nothing of the field says its ink). It is known by its place, its two colours and there being one; any other fails.
-///| It goes from here with the pin of `invar-ui` that draws it darker.
+///| It goes from here with the pin of `invar-ui` that draws it darker (tracked in AFK-surf/invar-ui#718).
 fn FamilyRig::is_search_clear(self : FamilyRig, fault : String) -> Bool {
   let key = match self.at("Clear") { Some(x) => x; None => return false }
   let from = fault.index_of(" at ")
@@ -58,7 +59,7 @@ fn FamilyRig::is_search_clear(self : FamilyRig, fault : String) -> Bool {
   }
 }
 
-///| `light_typing`: words stand in the search field in light, so its clear key is there with its known fault, just that.
+///| `light_typing`: words stand in the search field in light, so its clear key is there with its known fault tracked in AFK-surf/invar-ui#718, just that.
 fn FamilyRig::sound(self : FamilyRig, label : String, android~ : Bool = false, light_typing~ : Bool = false) -> Unit {
   mobile_audit::assert_mobile_native(self.t, label~, android~)
   let faint = self.t.contrast_faults()
@@ -574,13 +575,10 @@ test "family: two tabs on one address are one hit, the one last used, and each i
   r.t.dispose()
 }
 
-///| A rig whose saved tabs are still being read, nothing opened yet.
-fn family_loading(clock~ : () -> Int64 = fn() { 1000L }) -> (FamilyRig, () -> Int) {
-  let r = family_rig(pages=0, clock~)
+///| A rig whose saved tabs are still being read, nothing opened yet (requested before the first frame, as the host does).
+fn family_loading(clock~ : () -> Int64 = fn() { 1000L }, android~ : Bool = false) -> (FamilyRig, () -> Int) {
   let (pw, pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
-  r.state.attach_persist_worker(pw)
-  debug_assert(r.state.request_persisted_load(), "load")
-  r.rest()
+  let r = family_rig(pages=0, clock~, android~, boot=fn(state) { state.attach_persist_worker(pw); debug_assert(state.request_persisted_load(), "load") })
   let _ = family_saves(pw, pctx)
   (r, fn() { family_saves(pw, pctx) })
 }
@@ -669,11 +667,36 @@ test "family: unused tabs put away while the saved ones are read go once they ar
   r.t.dispose()
 }
 
+test "family: while the saved tabs are read no keyboard comes unasked: none over a tab that comes back, one where none does" {
+  for how in ["a tab", "none", "failed"] {
+    // (as the host starts it: the app made, then its saved tabs sent for, before a frame is drawn)
+    let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    let r = family_rig(pages=0, boot=fn(state) { state.attach_persist_worker(pw); debug_assert(state.request_persisted_load(), "load") })
+    let field = r.state.normal_search_field
+    debug_assert(!r.shows("More") && !field.focused(), how + ": the keyboard came while they are read")
+    match how {
+      "a tab" => r.comes("space-personal")
+      "none" => { r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(None))); r.rest() }
+      _ => { r.state.handle_persist_event(PersistEv::LoadedState(1, Err("unreadable"))); r.rest() }
+    }
+    debug_assert(field.focused() == (how != "a tab"), how + ": the keyboard is \{if field.focused() { "up" } else { "away" }}")
+    r.t.dispose()
+    assert_all_views_closed(r.t, how)
+  }
+  // Asked for, it comes at once.
+  let (r, _) = family_loading()
+  r.state.select_shell_tab(1)
+  r.rest()
+  r.go("tap New Tab\nwait 600")
+  debug_assert(r.state.normal_search_field.focused() && r.state.state_load_phase() is Loading(_), "New Tab brings no keyboard")
+  r.t.dispose()
+}
+
 test "family: a search begun while the saved tabs are read goes on over them, in its own field, and opens its own tab" {
   for how in ["typed", "New Tab"] {
     let (r, _) = family_loading()
     let s = r.state
-    if how == "New Tab" { s.select_shell_tab(1); r.rest(); r.go("tap New Tab\nwait 600") } else { r.go("type unfinished\nwait 300") }
+    if how == "New Tab" { s.select_shell_tab(1); r.rest(); r.go("tap New Tab\nwait 600") } else { r.go("tap Search or enter website\nwait 200\ntype unfinished\nwait 300") }
     r.comes("space-personal")
     debug_assert(r.shows("Cancel") && !r.shows("More") && s.shell_tab.untracked() == 0, how + ": pulled away to the page")
     debug_assert(s.normal_search_field.focused(), how + ": the keyboard went")
@@ -681,6 +704,93 @@ test "family: a search begun while the saved tabs are read goes on over them, in
     debug_assert(s.manager.v.tabs.length() == 2 && s.manager.v.tabs[0].url == "https://disk.example.org", how + ": it went to the saved tab")
     r.t.dispose()
     assert_all_views_closed(r.t, how)
+  }
+}
+
+test "family: cancelling search during cold-start load keeps keyboard dismissed when load ends, while New Tab still focuses" {
+  for android in [false, true] {
+    for outcome in ["none", "failed"] {
+      let tag = (if android { "android " } else { "ios " }) + outcome
+      let (r, _) = family_loading(android~)
+      let field = r.state.normal_search_field
+      r.go("tap Search or enter website\nwait 400\ntap Cancel\nwait 500")
+      debug_assert(!field.focused(), tag + ": keyboard stayed up after Cancel")
+      if outcome == "none" {
+        r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+      } else {
+        r.state.handle_persist_event(PersistEv::LoadedState(1, Err("unreadable")))
+      }
+      r.rest()
+      debug_assert(!field.focused(), tag + ": keyboard popped back up after LoadedState")
+      // Explicit New Tab from Spaces still focuses the search field.
+      r.state.select_shell_tab(1)
+      r.rest()
+      r.go("tap New Tab\nwait 600")
+      debug_assert(field.focused(), tag + ": New Tab failed to focus keyboard after prior Cancel")
+      r.t.dispose()
+      assert_all_views_closed(r.t, tag)
+    }
+  }
+}
+
+test "family: focusing empty search during cold-start load keeps search active when saved tabs arrive" {
+  for android in [false, true] {
+    let tag = if android { "android" } else { "ios" }
+    let (r, _) = family_loading(android~)
+    let field = r.state.normal_search_field
+    r.go("tap Search or enter website\nwait 150")
+    debug_assert(field.focused() && field.text() == "", tag + ": empty search field did not focus")
+    r.comes("space-personal")
+    debug_assert(field.focused() && !r.shows("More") && r.shows("Cancel"), tag + ": restored tab stole focus from active empty search")
+    // Submitting opens a new tab rather than overwriting the restored tab.
+    r.go("type zan.bz\nenter\nwait 700")
+    debug_assert(r.state.manager.v.tabs.length() == 2 && r.state.manager.v.tabs[0].url == "https://disk.example.org", tag + ": restored tab was overwritten")
+    r.t.dispose()
+    assert_all_views_closed(r.t, tag)
+  }
+}
+
+test "family: editing the active tab address during cold-start load keeps navigating in the same tab" {
+  for android in [false, true] {
+    for mode in ["loading", "comes", "incognito"] {
+      let tag = (if android { "android " } else { "ios " }) + mode
+      let (r, _) = family_loading(android~)
+      let s = r.state
+      let is_incog = mode == "incognito"
+      family_open(r.t, s, "https://maps.example.org/harbour", "Harbour walks", incognito=is_incog)
+      r.rest()
+      r.go("tap maps.example.org\nwait 400")
+      if mode == "comes" { r.comes("space-personal") }
+      let before_id = s.active_tab_id()
+      let before_count = if is_incog { s.manager.v.incognito_tabs.length() } else { s.manager.v.tabs.length() }
+      r.go("type zan.bz\nenter\nwait 700")
+      let after_count = if is_incog { s.manager.v.incognito_tabs.length() } else { s.manager.v.tabs.length() }
+      debug_assert(s.active_tab_id() == before_id && after_count == before_count, tag + ": address edit opened a new tab instead of navigating in place")
+      r.t.dispose()
+      assert_all_views_closed(r.t, tag)
+    }
+  }
+}
+
+test "family: failed or invalid LoadedState clears startup_search_intent while keeping active empty search focused" {
+  for android in [false, true] {
+    for outcome in ["err", "invalid_json"] {
+      let tag = (if android { "android " } else { "ios " }) + outcome
+      let (r, _) = family_loading(android~)
+      let field = r.state.normal_search_field
+      r.go("tap Search or enter website\nwait 150")
+      debug_assert(field.focused() && field.text() == "" && r.state.has_draft(), tag + ": expected startup_search_intent active during Loading")
+      if outcome == "err" {
+        r.state.handle_persist_event(PersistEv::LoadedState(1, Err("unreadable")))
+      } else {
+        r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some("invalid"))))
+      }
+      r.rest()
+      debug_assert(field.focused() && !r.shows("More"), tag + ": search field lost focus on failed load")
+      debug_assert(!r.state.has_draft(), tag + ": startup_search_intent leaked after failed LoadedState")
+      r.t.dispose()
+      assert_all_views_closed(r.t, tag)
+    }
   }
 }
 

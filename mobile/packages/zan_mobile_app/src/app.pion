@@ -57,7 +57,6 @@ enum StartupOp {
 pub struct MobileAppState {
   pub space_store : signals::Ref[mobile_core::MobileSpaceStore]
   pub manager : signals::Ref[mobile_core::TabManager]
-  pub rev : signals::Signal[Int]
   pub shell_tab : signals::Signal[Int]
   priv tabs_rev : signals::Signal[Int]
   priv space_rev : signals::Signal[Int]
@@ -87,6 +86,7 @@ pub struct MobileAppState {
   priv state_load_phase : signals::Ref[StateLoadPhase]
   priv state_load_gen : signals::Ref[Int]
   priv user_chose_shell_tab : signals::Ref[Bool]
+  priv startup_search_intent : signals::Ref[Bool]
   priv startup_ops : Array[StartupOp]
   priv snapshot_encode_count : signals::Ref[Int]
   // (numbers each closing of a normal tab, so an Undo brings back its own and no later one)
@@ -107,7 +107,6 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
   MobileAppState::{
     space_store: signals::ref_new(store),
     manager: signals::ref_new(store.tabs),
-    rev: signals::signal(0),
     shell_tab: signals::signal(0),
     tabs_rev: signals::signal(0),
     space_rev: signals::signal(0),
@@ -137,6 +136,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     state_load_phase: signals::ref_new(StateLoadPhase::Idle),
     state_load_gen: signals::ref_new(0),
     user_chose_shell_tab: signals::ref_new(false),
+    startup_search_intent: signals::ref_new(false),
     startup_ops: [],
     snapshot_encode_count: signals::ref_new(0),
     close_seq: signals::ref_new(0),
@@ -178,7 +178,6 @@ fn MobileAppState::bump(self : MobileAppState) -> Unit {
   bump_sig(self.load_rev)
   bump_sig(self.error_rev)
   bump_sig(self.slot_rev)
-  bump_sig(self.rev)
 }
 
 fn MobileAppState::find_slot(self : MobileAppState, id : String) -> Option[BrowserSlot] {
@@ -855,8 +854,17 @@ fn MobileAppState::is_buffering_startup(self : MobileAppState) -> Bool {
   self.state_load_phase.v is StateLoadPhase::Loading(_) || self.state_load_phase.v is StateLoadPhase::Failed
 }
 
+///| Records whether a person actively focused search during cold-start loading (cleared on Cancel or load completion).
+pub fn MobileAppState::set_startup_search_intent(self : MobileAppState, on : Bool) -> Unit {
+  self.startup_search_intent.v = on
+}
+
 ///| Whether a search is begun on the empty page: what is loaded behind it takes its place from no one.
-fn MobileAppState::has_draft(self : MobileAppState) -> Bool { self.shell_tab.untracked() == 0 && self.manager.v.active_tab() is None && signals::untracked(fn() { self.active_search_field().text() }) != "" }
+fn MobileAppState::has_draft(self : MobileAppState) -> Bool {
+  self.shell_tab.untracked() == 0 &&
+  self.manager.v.active_tab() is None &&
+  (self.startup_search_intent.v || signals::untracked(fn() { self.active_search_field().text() }) != "")
+}
 
 fn MobileAppState::ensure_active_slot(self : MobileAppState) -> Unit {
   match self.manager.v.active_tab() {
@@ -1279,6 +1287,7 @@ pub fn MobileAppState::request_persisted_load(self : MobileAppState) -> Bool {
   if was_idle {
     self.startup_ops.clear()
     self.user_chose_shell_tab.v = false
+    self.startup_search_intent.v = false
   }
   if !w.send(PersistCmd::LoadState(gen)) {
     self.state_load_phase.v = StateLoadPhase::Failed
@@ -1356,12 +1365,13 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
     LoadedState(gen, res) => {
       if self.state_load_phase.v != StateLoadPhase::Loading(gen) { return }
       match res {
-        Err(e) => { self.state_load_phase.v = StateLoadPhase::Failed; self.last_state_persist_error.v = e; self.bump() }
+        Err(e) => { self.state_load_phase.v = StateLoadPhase::Failed; self.last_state_persist_error.v = e; self.startup_search_intent.v = false; self.bump() }
         Ok(None) => {
           self.state_load_phase.v = StateLoadPhase::Ready
           self.last_state_persist_error.v = ""
           let user_chose_tab = self.user_chose_shell_tab.v || self.has_draft()
           self.user_chose_shell_tab.v = false
+          self.startup_search_intent.v = false
           let had_ops = self.startup_ops.length() > 0
           let mut has_nav_op = false
           for op in self.startup_ops {
@@ -1407,7 +1417,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           self.bump()
         }
         Ok(Some(raw)) => match mobile_core::MobileSpaceStore::from_snapshot_json(raw) {
-          Err(e) => { self.state_load_phase.v = StateLoadPhase::Failed; self.last_state_persist_error.v = e; self.bump() }
+          Err(e) => { self.state_load_phase.v = StateLoadPhase::Failed; self.last_state_persist_error.v = e; self.startup_search_intent.v = false; self.bump() }
           Ok(restored_store) => {
             self.state_load_phase.v = StateLoadPhase::Ready
             self.last_state_persist_error.v = ""
@@ -1419,6 +1429,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             }
             let user_chose_tab = self.user_chose_shell_tab.v || self.has_draft()
             self.user_chose_shell_tab.v = false
+            self.startup_search_intent.v = false
             let was_bg = self.space_store.v.app_in_background
             let undoes = self.space_store.v.closed_tab_undo is Some(_)
             let was_shield = self.space_store.v.opaque_shield_armed
@@ -1733,6 +1744,11 @@ fn cancel_shield_retry(
   stop()
 }
 
+// INFRA-WORKAROUND(invar): `ui::window_set_exclude_from_capture` can return false transiently while the native
+// platform window/surface is still attaching or transitioning; poll every 200ms until confirmed because Invar
+// does not yet expose a window-ready or deferred capture-exclusion callback on mobile hosts.
+// Exit condition: remove this retry timer once Invar guarantees deferred capture-exclusion application or
+// exposes a first-class window-ready event.
 #render_thread
 fn schedule_shield_retry(
   root : view::View,
