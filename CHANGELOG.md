@@ -6,15 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.6.3] - 2026-12-28
+## [0.6.4] - 2026-12-28
 
 ### Added & Improved
 - **Windows software-rendering / `--disable-gpu` fallback**: Launching Zan on Windows without GPU acceleration (or under `--disable-gpu`) now cleanly restores Chromium's native vertical tab strip and native top toolbar/address bar without leaving dead sidebar space.
-- **Optional Google Drive Sync (off by default)**: Adds the early-access Sync UI and desktop sync helper — including **Settings → Sync**, an **About → Early Access** opt-in toggle, **Library → Other Devices**, and a polished light/dark OAuth callback page. Sync remains off by default.
-- **Windows & macOS visual, layout & stability refinements**: Aligns Windows 11 menu Acrylic translucency with native system menus, removes a 1–2px fractional-DPI side shadow seam beside the claimed sidebar on Windows, casts the web card shadow from both Split View panes while showing all Split View header buttons on hover and dimming the unfocused pane's address, opens opener-retaining popups from Little Zan in real popup windows, and updates documentation and site copy.
+- **Optional Google Drive Sync (off by default)**: Adds the early-access Sync UI and desktop sync helper — including **Settings → Sync**, an **About → Early Access** opt-in toggle, **Library → Other Devices**, a sidebar footer recovery strip for sync errors or re-sign-in prompts (#1590), and a polished light/dark OAuth callback page. Sync remains off by default.
+- **Windows & macOS visual, layout & stability refinements**: Aligns Windows 11 menu Acrylic translucency with native system menus, removes a 1–2px fractional-DPI side shadow seam beside the claimed sidebar on Windows, casts the web card shadow from both Split View panes while showing all Split View header buttons on hover and dimming the unfocused pane's address, vertically centers the Little Zan top bar strip (#1591), opens opener-retaining popups from Little Zan in real popup windows, and updates documentation and site copy.
 
 ### Engine
-- Rebuilt `darwin-arm64` (`20b60612`) and `win32-x64` (`20b60612`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.3-m159.0.8154.113`, release profile). Delta from `0.6.1`: macOS `92.9 MiB` (`97,387,624 B`, 58.0% of full), Windows `41.9 MiB` (`43,902,476 B`, 19.9% of full). Version `0.6.2` was not released.
+- Rebuilt `darwin-arm64` (`20b60612`) and `win32-x64` (`20b60612`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.3-m159.0.8154.113`, release profile). Delta from `0.6.1`: macOS `92.9 MiB` (`97,387,624 B`, 58.0% of full), Windows `41.9 MiB` (`43,902,476 B`, 19.9% of full). Versions `0.6.2` and `0.6.3` were not released.
 
 ## [0.6.1] - 2026-12-27
 
