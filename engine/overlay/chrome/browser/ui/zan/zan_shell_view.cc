@@ -448,6 +448,11 @@ void ZanShellView::EnterFallbackMode() {
   if (views::View* p = parent()) {
     p->InvalidateLayout();
   }
+  // Persist the unhidden native Views toolbar state before SetTopToolbarVisible
+  // so startup fallback (before BrowserView attaches to Browser) never stays
+  // stuck on IsTopToolbarHiddenByDefault() == true.
+  SetTopToolbarHiddenForBrowser(browser_, false);
+  SetNativeTopToolbar(browser_, false);
   SetTopToolbarVisible(browser_, true);
   RefreshTopToolbar(browser_);
 }

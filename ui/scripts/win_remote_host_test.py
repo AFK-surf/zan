@@ -1091,7 +1091,7 @@ int main() {
 
     def test_production_runtime_trip_fallback_remount(self):
         # Verify production FinishTrip(), ResetGpu(), EnterFallbackMode(), and OnWinRemoteFallback().
-        on_fb_start = SHELL_VIEW_CC.index("void ZanShellView::EnterFallbackMode() {")
+        on_fb_start = SHELL_VIEW_CC.index("bool ZanShellView::ReplacesNativeTabs() const {")
         on_fb_end = SHELL_VIEW_CC.index("\n#endif\n", SHELL_VIEW_CC.index("void ZanShellView::OnWinRemoteFallback() {", on_fb_start)) + 8
         on_fb_src = SHELL_VIEW_CC[on_fb_start:on_fb_end]
 
@@ -1116,84 +1116,56 @@ int main() {
 #include <string>
 #include <utility>
 #include <vector>
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #define LOG(sev) std::cerr
 #define BUILDFLAG(X) 1
+using zan::ShouldZanShellReplaceNativeTabs;
 namespace gfx { struct Rect { int w = 0, h = 0; }; }
-namespace views { struct View { int invalidates = 0; void InvalidateLayout() { ++invalidates; } }; }
+namespace views { struct View { bool layout_invalidated = false; void InvalidateLayout() { layout_invalidated = true; } }; }
 
 namespace base {
 struct CallbackListSubscription {
   std::function<void()> cancel;
   CallbackListSubscription() = default;
   explicit CallbackListSubscription(std::function<void()> c) : cancel(std::move(c)) {}
-  CallbackListSubscription(CallbackListSubscription&& o) noexcept : cancel(std::move(o.cancel)) {
-    o.cancel = nullptr;
-  }
+  CallbackListSubscription(CallbackListSubscription&& o) noexcept : cancel(std::move(o.cancel)) { o.cancel = nullptr; }
   CallbackListSubscription& operator=(CallbackListSubscription&& o) noexcept {
-    if (this != &o) {
-      if (cancel) cancel();
-      cancel = std::move(o.cancel);
-      o.cancel = nullptr;
-    }
+    if (this != &o) { if (cancel) cancel(); cancel = std::move(o.cancel); o.cancel = nullptr; }
     return *this;
   }
-  ~CallbackListSubscription() {
-    if (cancel) cancel();
-  }
+  ~CallbackListSubscription() { if (cancel) cancel(); }
 };
 
 class RepeatingClosureList {
  public:
-  struct Node {
-    std::function<void()> cb;
-    bool alive = true;
-  };
+  struct Node { std::function<void()> cb; bool alive = true; };
   CallbackListSubscription Add(std::function<void()> cb) {
     auto node = std::make_shared<Node>(Node{std::move(cb), true});
     nodes_.push_back(node);
     std::weak_ptr<Node> weak = node;
-    return CallbackListSubscription([weak] {
-      if (auto n = weak.lock()) {
-        n->alive = false;
-        n->cb = nullptr;
-      }
-    });
+    return CallbackListSubscription([weak] { if (auto n = weak.lock()) { n->alive = false; n->cb = nullptr; } });
   }
   void Notify() {
-    std::vector<std::shared_ptr<Node>> snapshot = nodes_;
-    for (auto& n : snapshot) {
-      if (n->alive && n->cb) {
-        n->cb();
-      }
-    }
-    nodes_.erase(
-        std::remove_if(nodes_.begin(), nodes_.end(),
-                       [](const std::shared_ptr<Node>& n) { return !n->alive; }),
-        nodes_.end());
+    auto snapshot = nodes_;
+    for (auto& n : snapshot) { if (n->alive && n->cb) n->cb(); }
+    nodes_.erase(std::remove_if(nodes_.begin(), nodes_.end(), [](const auto& n) { return !n->alive; }), nodes_.end());
   }
-
  private:
   std::vector<std::shared_ptr<Node>> nodes_;
 };
 }  // namespace base
 
 namespace cc {
-static int g_frame_observer_clears = 0;
-void SetZanFrameObserver(void* p) {
-  assert(p == nullptr);
-  ++g_frame_observer_clears;
-}
+static bool g_frame_observer_bound = true;
+void SetZanFrameObserver(void* p) { assert(p == nullptr); g_frame_observer_bound = false; }
 }  // namespace cc
 
 struct FakeLayer {
   FakeLayer* parent_layer = nullptr;
   std::vector<FakeLayer*> children;
   FakeLayer* parent() const { return parent_layer; }
-  void Add(FakeLayer* child) {
-    child->parent_layer = this;
-    children.push_back(child);
-  }
+  void Add(FakeLayer* child) { child->parent_layer = this; children.push_back(child); }
   void Remove(FakeLayer* child) {
     child->parent_layer = nullptr;
     children.erase(std::remove(children.begin(), children.end(), child), children.end());
@@ -1201,14 +1173,17 @@ struct FakeLayer {
 };
 
 static std::vector<std::string> g_notify_order;
-static int g_refresh_toolbar_calls = 0;
-static int g_set_top_toolbar_visible_calls = 0;
-static int g_unregister_shortcut_calls = 0;
-static int g_unregister_toast_calls = 0;
-void RefreshTopToolbar(void*) { ++g_refresh_toolbar_calls; }
-void SetTopToolbarVisible(void*, bool v) { assert(v); ++g_set_top_toolbar_visible_calls; }
-void UnregisterShortcutHandler(void*, int) { ++g_unregister_shortcut_calls; }
-void UnregisterToastHandler(void*, int) { ++g_unregister_toast_calls; }
+static std::map<const void*, bool> g_toolbar_hidden, g_native_toolbar, g_toolbar_refreshed;
+static std::map<const void*, int> g_unregistered_shortcut, g_unregistered_toast;
+static bool g_browser_view_attached = true;
+void SetTopToolbarHiddenForBrowser(const void* b, bool h) { if (b) g_toolbar_hidden[b] = h; }
+bool IsTopToolbarHiddenForBrowser(const void* b) { auto it = g_toolbar_hidden.find(b); return it != g_toolbar_hidden.end() ? it->second : true; }
+void SetNativeTopToolbar(const void* b, bool a) { if (b) g_native_toolbar[b] = a; }
+bool IsViewsToolbarHiddenForBrowser(const void* b) { return IsTopToolbarHiddenForBrowser(b) || g_native_toolbar[b]; }
+bool SetTopToolbarVisible(void* b, bool v) { assert(v); if (!g_browser_view_attached) return false; SetTopToolbarHiddenForBrowser(b, !v); return true; }
+void RefreshTopToolbar(void* b) { if (b) g_toolbar_refreshed[b] = true; }
+void UnregisterShortcutHandler(void* b, int t) { if (b) g_unregistered_shortcut[b] = t; }
+void UnregisterToastHandler(void* b, int t) { if (b) g_unregistered_toast[b] = t; }
 
 struct ZanOverlayWidget {
   bool sidebar_cleared = false;
@@ -1228,19 +1203,18 @@ struct ZanShellView {
   std::unique_ptr<ZanEmptyNtpController> empty_ntp_;
   std::unique_ptr<ZanOverlayWidget> overlay_ = std::make_unique<ZanOverlayWidget>();
   std::unique_ptr<ZanOverlayWidget> mru_switcher_ = std::make_unique<ZanOverlayWidget>();
-  void* browser_ = reinterpret_cast<void*>(0xBEEF);
-  int shortcut_token_ = 1;
-  int toast_handler_token_ = 2;
-  bool needs_fallback_toolbar_ = false;
-  bool visible_ = true;
+  void* browser_ = nullptr;
+  int shortcut_token_ = 1, toast_handler_token_ = 2;
+  bool needs_fallback_toolbar_ = false, visible_ = true;
   gfx::Rect bounds_{240, 800};
   views::View parent_view_;
-  int clear_unseen_calls = 0;
+  bool pre_welcome_unseen = true;
 
   void SetVisible(bool v) { visible_ = v; }
   void SetBoundsRect(gfx::Rect r) { bounds_ = r; }
   views::View* parent() { return &parent_view_; }
-  void ClearPreWelcomeUnseen() { ++clear_unseen_calls; g_notify_order.push_back("shell_fallback"); }
+  void ClearPreWelcomeUnseen() { pre_welcome_unseen = false; g_notify_order.push_back("shell_fallback"); }
+  bool ReplacesNativeTabs() const;
   void EnterFallbackMode();
   void OnWinRemoteFallback();
 };
@@ -1269,22 +1243,16 @@ struct FakeRemoteHost {
     struct Vis { void Reset() {} } visibility;
     struct Pool { void Clear() {} } pool;
     struct EncodeRetry { void Reset() {} } encode_retry;
-    int binding = 0;
-    int parked_serial = 0;
-    std::optional<int> parked_cancel;
-    int flow = 0;
-    int draw_verify = 0;
-    bool resizing = false, unbinding = false, dirty = false;
-    void ReleaseShowLock() {}
-    void ResetWatch() {}
-    void Clear() {}
+  int binding = 0, parked_serial = 0, flow = 0, draw_verify = 0;
+  std::optional<int> parked_cancel;
+  bool resizing = false, unbinding = false, dirty = false;
+  void ReleaseShowLock() {}
+  void ResetWatch() {}
+  void Clear() {}
   };
   std::map<int, Surf> surfaces_;
-  std::map<int, int> top_resize_passthrough_dip_;
-  std::map<int, int> input_views_;
-  std::map<int, int> ax_trees_;
+  std::map<int, int> top_resize_passthrough_dip_, input_views_, ax_trees_, ime_states_;
   struct { void clear() {} } ax_tree_pending_sync_;
-  std::map<int, int> ime_states_;
   std::vector<int> detached_input_views;
   base::RepeatingClosureList fallback_callbacks_;
   struct GpuDataObs { void Reset() {} } gpu_data_observation_;
@@ -1320,46 +1288,64 @@ int main() {
     g_notify_order.push_back("release_backdrops");
   });
 
+  // Startup fallback before BrowserView attaches: SetTopToolbarVisible returns false,
+  // yet hook state must still unhide the native Views top toolbar.
+  {
+    ZanShellView startup_win;
+    startup_win.browser_ = reinterpret_cast<void*>(0x1001);
+    SetTopToolbarHiddenForBrowser(startup_win.browser_, true);
+    SetNativeTopToolbar(startup_win.browser_, true);
+    g_browser_view_attached = false;
+    startup_win.EnterFallbackMode();
+    assert(!IsTopToolbarHiddenForBrowser(startup_win.browser_) && !IsViewsToolbarHiddenForBrowser(startup_win.browser_));
+    assert(!startup_win.ReplacesNativeTabs() && !startup_win.visible_ && startup_win.shortcut_token_ == 0 && startup_win.toast_handler_token_ == 0);
+    assert(g_toolbar_refreshed[startup_win.browser_] && g_unregistered_shortcut[startup_win.browser_] == 1 && g_unregistered_toast[startup_win.browser_] == 2);
+    g_browser_view_attached = true;
+    g_notify_order.clear();
+  }
   auto win_a = std::make_unique<ZanShellView>();
+  win_a->browser_ = reinterpret_cast<void*>(0x2001); win_a->shortcut_token_ = 11; win_a->toast_handler_token_ = 12;
   win_a->invar_sidebar_ = std::make_unique<ZanInvarSidebar>(1001, &detached_sids);
   win_a->empty_ntp_ = std::make_unique<ZanEmptyNtpController>();
-
   auto win_b = std::make_unique<ZanShellView>();
+  win_b->browser_ = reinterpret_cast<void*>(0x2002); win_b->shortcut_token_ = 21; win_b->toast_handler_token_ = 22;
   win_b->invar_sidebar_ = std::make_unique<ZanInvarSidebar>(1002, &detached_sids);
-
   auto win_c = std::make_unique<ZanShellView>();
+  win_c->browser_ = reinterpret_cast<void*>(0x2003); win_c->shortcut_token_ = 31; win_c->toast_handler_token_ = 32;
   win_c->invar_sidebar_ = std::make_unique<ZanInvarSidebar>(1003, &detached_sids);
+  void* const browser_c = win_c->browser_;
+  for (ZanShellView* w : {win_a.get(), win_b.get(), win_c.get()}) {
+    SetTopToolbarHiddenForBrowser(w->browser_, true);
+    SetNativeTopToolbar(w->browser_, true);
+    assert(w->ReplacesNativeTabs());
+  }
 
-  win_a->win_remote_fallback_sub_ = host.fallback_callbacks_.Add(
-      [&] { win_a->OnWinRemoteFallback(); });
+  win_a->win_remote_fallback_sub_ = host.fallback_callbacks_.Add([&] { win_a->OnWinRemoteFallback(); });
   auto killer_sub = host.fallback_callbacks_.Add([&] { win_c.reset(); });
   win_c->win_remote_fallback_sub_ = host.fallback_callbacks_.Add([raw_c = win_c.get()] {
     assert(false && "Destroyed Window C callback must NEVER fire");
     raw_c->OnWinRemoteFallback();
   });
-  win_b->win_remote_fallback_sub_ = host.fallback_callbacks_.Add(
-      [&] { win_b->OnWinRemoteFallback(); });
+  win_b->win_remote_fallback_sub_ = host.fallback_callbacks_.Add([&] { win_b->OnWinRemoteFallback(); });
 
   host.FinishTrip();
   host.FinishTrip();  // Idempotent no-op.
 
-  assert(!g_notify_order.empty() && g_notify_order[0] == "release_backdrops");
-  assert(root_layer.children.empty());
-  assert(host.surfaces_.empty());
-  assert(host.input_views_.empty());
-  assert(host.ax_trees_.empty());
-  assert(host.ime_states_.empty());
-  assert(host.detached_input_views.size() == 3);
-  assert(cc::g_frame_observer_clears == 1);
-  assert(detached_sids.size() == 3);
-  assert(win_a->needs_fallback_toolbar_ && !win_a->invar_sidebar_ && !win_a->empty_ntp_);
-  assert(!win_a->visible_ && win_a->bounds_.w == 0 && win_a->parent_view_.invalidates == 1);
-  assert(win_a->overlay_->sidebar_cleared && win_a->mru_switcher_->sidebar_cleared);
-  assert(win_a->clear_unseen_calls == 1 && win_b->clear_unseen_calls == 1);
-  assert(win_b->needs_fallback_toolbar_ && !win_b->invar_sidebar_ && !win_b->visible_ && win_b->bounds_.w == 0);
-  assert(win_c == nullptr);
-  assert(g_set_top_toolbar_visible_calls == 2 && g_refresh_toolbar_calls == 2);
-  assert(g_unregister_shortcut_calls == 2 && g_unregister_toast_calls == 2);
+  assert(!g_notify_order.empty() && g_notify_order[0] == "release_backdrops" && root_layer.children.empty());
+  assert(host.surfaces_.empty() && host.input_views_.empty() && host.ax_trees_.empty() && host.ime_states_.empty());
+  assert(host.detached_input_views.size() == 3 && !cc::g_frame_observer_bound && detached_sids.size() == 3);
+  auto check_restored = [](const ZanShellView& w, int s_tok, int t_tok) {
+    assert(w.needs_fallback_toolbar_ && !w.invar_sidebar_ && !w.visible_ && w.bounds_.w == 0 && !w.ReplacesNativeTabs());
+    assert(w.shortcut_token_ == 0 && w.toast_handler_token_ == 0 && w.overlay_->sidebar_cleared && w.mru_switcher_->sidebar_cleared);
+    assert(w.parent_view_.layout_invalidated && !w.pre_welcome_unseen);
+    assert(!IsTopToolbarHiddenForBrowser(w.browser_) && !IsViewsToolbarHiddenForBrowser(w.browser_) && g_toolbar_refreshed[w.browser_]);
+    assert(g_unregistered_shortcut[w.browser_] == s_tok && g_unregistered_toast[w.browser_] == t_tok);
+  };
+  check_restored(*win_a, 11, 12);
+  check_restored(*win_b, 21, 22);
+  assert(!win_a->empty_ntp_);
+  assert(win_c == nullptr && IsTopToolbarHiddenForBrowser(browser_c) && IsViewsToolbarHiddenForBrowser(browser_c));
+  assert(!g_toolbar_refreshed[browser_c] && !g_unregistered_shortcut.count(browser_c) && !g_unregistered_toast.count(browser_c));
   return 0;
 }
 """
