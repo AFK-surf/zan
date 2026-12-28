@@ -1,0 +1,159 @@
+///| Contract tests for the OpenGL ES 3.00 shaders `family_cat.vert` and `family_cat.frag`
+///| (precision prelude, comment-stripped 208-byte `std140` `UData` exact field order and
+///| cross-backend parity with Metal `struct U`, whole-block vertex/fragment varying parity,
+///| expected `PART` token presence, and source hygiene).
+
+let cat_gles_vert : String = include_str("family_cat.vert")
+let cat_gles_frag : String = include_str("family_cat.frag")
+
+fn extract_gles_io_block(src : String, start_marker : String, end_marker : String) -> String {
+  let s_idx = src.index_of(start_marker)
+  debug_assert(s_idx >= 0, "missing IO block start marker: " + start_marker)
+  let tail = src.slice(s_idx, src.length())
+  let e_idx = tail.index_of(end_marker)
+  debug_assert(e_idx >= 0, "missing IO block end marker: " + end_marker)
+  tail.slice(0, e_idx + end_marker.length())
+}
+
+test "mobile_cat_gles: highp precision prelude and no embedded #version directive" {
+  debug_assert(cat_gles_vert.length() > 0, "family_cat.vert must not be empty")
+  debug_assert(cat_gles_frag.length() > 0, "family_cat.frag must not be empty")
+
+  let prelude = "precision highp float;\nprecision highp int;\n"
+  debug_assert(
+    cat_gles_vert.starts_with(prelude),
+    "family_cat.vert must start with highp float/int precision qualifiers",
+  )
+  debug_assert(
+    cat_gles_frag.starts_with(prelude),
+    "family_cat.frag must start with highp float/int precision qualifiers",
+  )
+
+  // Runtime prepends `#version 300 es\n#define PART <n>\n`; shaders must not embed `#version`.
+  debug_assert(
+    !cat_gles_vert.contains("#version"),
+    "family_cat.vert must not embed #version (prepended at pipeline build time)",
+  )
+  debug_assert(
+    !cat_gles_frag.contains("#version"),
+    "family_cat.frag must not embed #version (prepended at pipeline build time)",
+  )
+}
+
+test "mobile_cat_gles: shared constants, 208-byte std140 UData order, and Metal struct U parity" {
+  let ubo_decl = "layout(std140) uniform U { UData data; };"
+  debug_assert(cat_gles_vert.contains(ubo_decl), "vert missing std140 uniform U block")
+  debug_assert(cat_gles_frag.contains(ubo_decl), "frag missing std140 uniform U block")
+
+  let shared_consts : Array[String] = [
+    "const float pi = 3.14159265;",
+    "const float halfWidth = 1.18;",
+    "const float topY = 1.6775;",
+    "const vec3 eyeCenter = vec3(.344, .178, .641);",
+  ]
+  for c in shared_consts {
+    debug_assert(cat_gles_vert.contains(c), "vert missing shared constant: " + c)
+    debug_assert(cat_gles_frag.contains(c), "frag missing shared constant: " + c)
+  }
+
+  let expected = "vec4 pose_pet; vec4 stroke; vec4 ears_sway; vec4 shift_tilt; vec4 paw[2]; vec4 mood_lids; vec4 look_entrance; vec4 frame; vec4 rot0; vec4 rot1; vec4 rot2; vec4 eye_w;"
+  let vert_udata = collapse_ws(extract_struct_body(strip_metal_comments(cat_gles_vert), "UData"))
+  let frag_udata = collapse_ws(extract_struct_body(strip_metal_comments(cat_gles_frag), "UData"))
+  debug_assert(
+    vert_udata == expected,
+    "vert UData layout mismatch: got `\{vert_udata}`, expected `\{expected}`",
+  )
+  debug_assert(
+    frag_udata == expected,
+    "frag UData layout mismatch: got `\{frag_udata}`, expected `\{expected}`",
+  )
+
+  let metal_fields = parse_struct_u_fields(collapse_ws(strip_metal_comments(cat_metal_src)))
+  let glsl_parts : Array[String] = []
+  for item in metal_fields {
+    let (ty, name, count) = item
+    debug_assert(ty == "float4", "unexpected Metal struct U field type: " + ty)
+    if count == 1 {
+      glsl_parts.push("vec4 \{name};")
+    } else {
+      glsl_parts.push("vec4 \{name}[\{count}];")
+    }
+  }
+  let from_metal = glsl_parts.join(" ")
+  debug_assert(
+    from_metal == expected,
+    "Metal struct U and GLSL UData layout diverged: metal=`\{from_metal}`, expected=`\{expected}`",
+  )
+}
+
+test "mobile_cat_gles: whole-block varying interface matches between vertex and fragment stages" {
+  let ubo_decl = "layout(std140) uniform U { UData data; };"
+  let vert_io = extract_gles_io_block(cat_gles_vert, ubo_decl, "out float clipDistance;\n")
+  let frag_io = extract_gles_io_block(cat_gles_frag, ubo_decl, "in float clipDistance;\n")
+  let vert_io_as_in = vert_io.replace("out ", "in ")
+  debug_assert(
+    vert_io_as_in == frag_io,
+    "vertex/fragment varying interface block mismatch:\nvert->in:\n\{vert_io_as_in}\nfrag:\n\{frag_io}",
+  )
+
+  debug_assert(
+    cat_gles_frag.contains("uniform highp sampler2D g_tex;"),
+    "frag missing PART == 7 sampler2D g_tex uniform",
+  )
+  debug_assert(
+    cat_gles_frag.contains("out vec4 pixelColor;"),
+    "frag missing output color declaration out vec4 pixelColor;",
+  )
+}
+
+test "mobile_cat_gles: expected PART preprocessor tokens and entry helper names present" {
+  let branches : Array[String] = [
+    "#if PART == 7",
+    "#elif PART == 6",
+    "#if PART == 2",
+    "#elif PART == 3",
+    "#elif PART == 4",
+  ]
+  for b in branches {
+    debug_assert(cat_gles_vert.contains(b), "vert missing preprocessor token: " + b)
+    debug_assert(cat_gles_frag.contains(b), "frag missing preprocessor token: " + b)
+  }
+
+  let vert_syms : Array[String] = [
+    "void main()",
+    "gl_VertexID",
+    "gl_InstanceID",
+    "gl_Position",
+    "head_or_hair(",
+    "vs_p2(",
+    "vs_p3(",
+    "vs_p4(",
+    "vs_p6(",
+    "vs_blit(",
+  ]
+  for sym in vert_syms {
+    debug_assert(cat_gles_vert.contains(sym), "vert missing expected symbol: " + sym)
+  }
+
+  let frag_syms : Array[String] = [
+    "void main()",
+    "if (clipDistance < 0.) discard;",
+    "fs_blit(",
+    "fs_p6(",
+    "fs_coat(",
+    "fs_eye(",
+    "fs_paw(",
+    "fs_pawfur(",
+  ]
+  for sym in frag_syms {
+    debug_assert(cat_gles_frag.contains(sym), "frag missing expected symbol: " + sym)
+  }
+}
+
+test "mobile_cat_gles: shader sources contain no URLs, email addresses, or stray markers" {
+  let forbidden : Array[String] = ["http://", "https://", "@", "TODO", "FIXME"]
+  for tok in forbidden {
+    debug_assert(!cat_gles_vert.contains(tok), "vert contains unexpected token: " + tok)
+    debug_assert(!cat_gles_frag.contains(tok), "frag contains unexpected token: " + tok)
+  }
+}
