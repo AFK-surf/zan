@@ -204,6 +204,56 @@ bool FolderBelongsToSpace(
   return it->second.empty() || it->second == space_id;
 }
 
+void SanitizeFolderParents(base::ListValue& folders) {
+  std::map<std::string, std::string> space_by_id = BuildFolderSpaceMap(&folders);
+  std::map<std::string, std::string> parent_by_id;
+  for (const base::Value& fv : folders) {
+    const base::DictValue* fd = fv.GetIfDict();
+    const std::string* fid = fd ? fd->FindString("id") : nullptr;
+    if (!fid || fid->empty()) continue;
+    const std::string* pid = fd->FindString("parentId");
+    if (pid && !pid->empty()) parent_by_id[*fid] = *pid;
+  }
+  auto is_valid_parent = [&](const std::string& id) -> bool {
+    auto pit = parent_by_id.find(id);
+    if (pit == parent_by_id.end()) return true;
+    const std::string& direct_p = pit->second;
+    auto my_it = space_by_id.find(id);
+    auto p_it = space_by_id.find(direct_p);
+    if (direct_p == id || my_it == space_by_id.end() ||
+        p_it == space_by_id.end()) {
+      return false;
+    }
+    if (!p_it->second.empty() && my_it->second != p_it->second) return false;
+    std::set<std::string> seen{id};
+    std::string cur = direct_p;
+    while (!cur.empty()) {
+      if (cur == id) return false;
+      if (!seen.insert(cur).second) break;
+      auto next = parent_by_id.find(cur);
+      if (next == parent_by_id.end()) break;
+      const std::string& np = next->second;
+      auto np_it = space_by_id.find(np);
+      auto cur_it = space_by_id.find(cur);
+      if (np_it == space_by_id.end() || cur_it == space_by_id.end() ||
+          (!np_it->second.empty() && cur_it->second != np_it->second)) {
+        break;
+      }
+      cur = np;
+    }
+    return true;
+  };
+  for (base::Value& fv : folders) {
+    base::DictValue* fd = fv.GetIfDict();
+    const std::string* fid = fd ? fd->FindString("id") : nullptr;
+    if (!fid || fid->empty()) continue;
+    const std::string* pid = fd->FindString("parentId");
+    if (pid && !pid->empty() && !is_valid_parent(*fid)) {
+      fd->Remove("parentId");
+    }
+  }
+}
+
 bool IsSafeTombstoneInt(double v, bool positive) {
   const double max_safe = static_cast<double>(kSyncMaxSafeJsonInt);
   return std::isfinite(v) && (positive ? v > 0.0 : v >= 0.0) &&
@@ -2215,52 +2265,358 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
   if (prev_prof_status == FileStatus::kError) { out.error = "existing_profile_unreadable"; return out; }
 
   const int64_t now_ms = NowSyncEpochMs();
-  const base::DictValue prev_global = io_global_status_ == FileStatus::kOk ? io_global_.Clone() : base::DictValue();
-  const base::DictValue prev_prof = prev_prof_status == FileStatus::kOk ? io_profiles_[profile_id].Clone() : base::DictValue();
+  const base::DictValue prev_global =
+      io_global_status_ == FileStatus::kOk ? io_global_.Clone()
+                                           : base::DictValue();
+  const base::DictValue prev_prof =
+      prev_prof_status == FileStatus::kOk ? io_profiles_[profile_id].Clone()
+                                          : base::DictValue();
+  base::DictValue global_cand = prev_global.Clone();
   base::DictValue prof_cand = prev_prof.Clone();
 
-  auto is_syncable_url = [](const base::DictValue& d) {
+  auto opt_order = [](const base::DictValue& d) -> std::optional<int64_t> {
+    if (const auto r = d.FindDouble("order");
+        r && std::isfinite(*r) && std::trunc(*r) == *r &&
+        *r >= -static_cast<double>(kSyncMaxSafeJsonInt) &&
+        *r <= static_cast<double>(kSyncMaxSafeJsonInt)) {
+      return static_cast<int64_t>(*r);
+    }
+    return std::nullopt;
+  };
+  auto is_syncable_url = [](std::string_view col, const base::DictValue& d) {
+    if (col != "favorites" && col != "pinnedTabs" && col != "archivedTabs") {
+      return true;
+    }
     const std::string* u = d.FindString("url");
     return u && ShouldSyncUrl(*u);
   };
   auto dict_eff_ts = [](const base::DictValue& d) {
-    return SyncLwwEffectiveTs(SafeIntMs(d, "updated_at_ms"), SafeIntMs(d, "deleted_at_ms"));
+    return SyncLwwEffectiveTs(SafeIntMs(d, "updated_at_ms"),
+                              SafeIntMs(d, "deleted_at_ms"));
   };
-  auto remote_beats = [](const base::DictValue& cur, const base::DictValue& cand) {
-    return CompareSyncLww(SafeIntMs(cur, "updated_at_ms"), SafeIntMs(cur, "deleted_at_ms"),
-                          SafeIntMs(cand, "updated_at_ms"), SafeIntMs(cand, "deleted_at_ms")) == SyncLwwWinner::kRemote;
+  auto remote_beats = [](const base::DictValue& cur,
+                         const base::DictValue& cand) {
+    return CompareSyncLww(SafeIntMs(cur, "updated_at_ms"),
+                          SafeIntMs(cur, "deleted_at_ms"),
+                          SafeIntMs(cand, "updated_at_ms"),
+                          SafeIntMs(cand, "deleted_at_ms")) ==
+           SyncLwwWinner::kRemote;
+  };
+  auto retain_tombs =
+      [&](std::map<std::string, base::DictValue>& tmap) -> base::ListValue {
+    std::vector<base::DictValue> vec;
+    std::vector<int64_t> effs, dels;
+    std::vector<std::string> ids;
+    vec.reserve(tmap.size());
+    for (auto& [id, td] : tmap) {
+      effs.push_back(dict_eff_ts(td));
+      dels.push_back(SafeIntMs(td, "deleted_at_ms"));
+      ids.push_back(id);
+      vec.push_back(std::move(td));
+    }
+    base::ListValue out_tl;
+    for (size_t idx :
+         ComputeRetainedTombstoneIndicesForMerge(effs, ids, dels, now_ms)) {
+      out_tl.Append(std::move(vec[idx]));
+    }
+    return out_tl;
+  };
+  auto dedup_inc = [&](const base::ListValue* list, auto accept_fn) {
+    std::vector<std::string> order;
+    std::map<std::string, const base::DictValue*> by_id;
+    if (!list) return std::make_pair(std::move(order), std::move(by_id));
+    for (const base::Value& iv : *list) {
+      const base::DictValue* d = iv.GetIfDict();
+      const std::string* id = d ? d->FindString("id") : nullptr;
+      if (!d || !id || id->empty()) continue;
+      const int64_t rd = SafeIntMs(*d, "deleted_at_ms");
+      if (rd > 0 && IsSyncTombstoneExpired(rd, now_ms)) continue;
+      if (!accept_fn(*id, *d, rd)) continue;
+      auto it = by_id.find(*id);
+      if (it == by_id.end()) {
+        order.push_back(*id);
+        by_id[*id] = d;
+      } else if (remote_beats(*it->second, *d)) {
+        it->second = d;
+      }
+    }
+    return std::make_pair(std::move(order), std::move(by_id));
+  };
+  auto apply_lww_inc = [&](const std::string& id, const base::DictValue& d,
+                           std::map<std::string, base::DictValue>& live_map,
+                           std::map<std::string, base::DictValue>& tomb_map,
+                           std::set<std::string>& remote_won_set,
+                           const std::string* stamp_prof, bool col_changed) {
+    const int64_t ru = SafeIntMs(d, "updated_at_ms");
+    const int64_t rd = SafeIntMs(d, "deleted_at_ms");
+    const bool has_local = live_map.contains(id) || tomb_map.contains(id);
+    int64_t lu = live_map.contains(id) ? SafeIntMs(live_map[id], "updated_at_ms")
+                                       : 0;
+    int64_t ld = 0;
+    if (auto tit = tomb_map.find(id);
+        tit != tomb_map.end() &&
+        CompareSyncLww(lu, ld, SafeIntMs(tit->second, "updated_at_ms"),
+                       SafeIntMs(tit->second, "deleted_at_ms")) ==
+            SyncLwwWinner::kRemote) {
+      lu = SafeIntMs(tit->second, "updated_at_ms");
+      ld = SafeIntMs(tit->second, "deleted_at_ms");
+    }
+    const bool prefer_local = has_local && col_changed;
+    if (CompareSyncLww(lu, ld, ru, rd, prefer_local) !=
+        SyncLwwWinner::kRemote) {
+      if (prefer_local &&
+          SyncLwwEffectiveTs(lu, ld) == SyncLwwEffectiveTs(ru, rd)) {
+        out.resync_needed = true;
+      }
+      return false;
+    }
+    if (rd > 0) {
+      live_map.erase(id);
+      remote_won_set.erase(id);
+      base::DictValue td;
+      td.Set("id", id);
+      if (stamp_prof) td.Set("profileId", *stamp_prof);
+      td.Set("updated_at_ms", static_cast<double>(ru > 0 ? ru : rd));
+      td.Set("deleted_at_ms", static_cast<double>(rd));
+      tomb_map[id] = std::move(td);
+    } else {
+      tomb_map.erase(id);
+      base::DictValue nl = d.Clone();
+      if (stamp_prof) nl.Set("profileId", *stamp_prof);
+      nl.Remove("deleted_at_ms");
+      live_map[id] = std::move(nl);
+      remote_won_set.insert(id);
+    }
+    return true;
   };
 
-  // Validate incoming `archivedTabs` `spaceId` against existing local `spaces`
-  // owned by `profile_id`. Only `archivedTabs` is merged here (PR 2b-2a);
-  // `spaces`/`favorites`/`folders`/`pinnedTabs` (sidebar-coupled) land in
-  // PR 2b-2b and `boosts` in PR 2b-2c.
-  std::set<std::string> valid_prof_space_ids;
+  // 1) Merge `spaces` strictly scoped to `profile_id`: splice `profile_id`
+  // items in-place so other profiles' spaces and tombstones stay untouched.
+  auto splice_profile_items = [&](const base::ListValue* orig,
+                                  std::vector<base::DictValue>&& repl) {
+    base::ListValue out_list;
+    size_t ri = 0;
+    if (orig) {
+      for (const base::Value& v : *orig) {
+        const base::DictValue* d = v.GetIfDict();
+        if (!d) continue;
+        if (NormalizeSpaceProfileId(*d) != profile_id) {
+          out_list.Append(d->Clone());
+        } else if (ri < repl.size()) {
+          out_list.Append(std::move(repl[ri++]));
+        }
+      }
+    }
+    while (ri < repl.size()) out_list.Append(std::move(repl[ri++]));
+    return out_list;
+  };
+  std::vector<base::DictValue> local_prof_spaces;
+  std::set<std::string> other_prof_space_ids;
   if (const base::ListValue* gs = prev_global.FindList("spaces")) {
     for (const base::Value& v : *gs) {
       const base::DictValue* d = v.GetIfDict();
-      if (!d || NormalizeSpaceProfileId(*d) != profile_id) continue;
-      if (const std::string* sid = d->FindString("id"); sid && !sid->empty())
-        valid_prof_space_ids.insert(*sid);
+      if (!d) continue;
+      if (NormalizeSpaceProfileId(*d) == profile_id) {
+        local_prof_spaces.push_back(d->Clone());
+      } else if (const std::string* oid = d->FindString("id");
+                 oid && !oid->empty()) {
+        other_prof_space_ids.insert(*oid);
+      }
     }
   }
+  base::DictValue g_tombs =
+      prev_global.FindDict("syncTombstones")
+          ? prev_global.FindDict("syncTombstones")->Clone()
+          : base::DictValue();
+  std::vector<const base::DictValue*> raw_sp_tombs;
+  std::map<std::string, base::DictValue> sp_tombs;
+  if (const base::ListValue* tl = g_tombs.FindList("spaces")) {
+    for (const base::Value& tv : *tl) {
+      const base::DictValue* td = tv.GetIfDict();
+      const std::string* id = td ? td->FindString("id") : nullptr;
+      if (!id || id->empty()) continue;
+      if (NormalizeSpaceProfileId(*td) != profile_id) {
+        other_prof_space_ids.insert(*id);
+        continue;
+      }
+      const int64_t del = SafeIntMs(*td, "deleted_at_ms");
+      if (del <= 0) continue;
+      raw_sp_tombs.push_back(td);
+      if (IsSyncTombstoneExpired(del, now_ms)) continue;
+      auto it = sp_tombs.find(*id);
+      if (it == sp_tombs.end() || remote_beats(it->second, *td)) {
+        sp_tombs[*id] = td->Clone();
+      }
+    }
+  }
+  std::map<std::string, base::DictValue> live_spaces;
+  std::vector<std::string> local_live_sp_ids;
+  std::vector<std::optional<int64_t>> local_live_sp_exp;
+  std::set<std::string> orig_local_space_ids;
+  for (const auto& sp : local_prof_spaces) {
+    const std::string* id = sp.FindString("id");
+    if (!id || id->empty()) continue;
+    orig_local_space_ids.insert(*id);
+    bool suppressed = false;
+    for (const base::DictValue* td : raw_sp_tombs) {
+      if (TextOf(*td, "id") == *id && remote_beats(sp, *td)) {
+        suppressed = true;
+        break;
+      }
+    }
+    if (suppressed) continue;
+    if (auto tit = sp_tombs.find(*id); tit != sp_tombs.end()) {
+      sp_tombs.erase(tit);
+    }
+    if (!live_spaces.contains(*id)) {
+      local_live_sp_ids.push_back(*id);
+      local_live_sp_exp.push_back(opt_order(sp));
+    }
+    live_spaces[*id] = sp.Clone();
+  }
+  std::map<std::string, int64_t> local_sp_eff_order;
+  {
+    const auto eff = ComputeSyncEffectiveOrderIndices(local_live_sp_exp);
+    for (size_t i = 0; i < local_live_sp_ids.size(); ++i) {
+      local_sp_eff_order[local_live_sp_ids[i]] = eff[i];
+    }
+  }
+  std::set<std::string> remote_won_sp;
+  const bool sp_col_changed =
+      col_changed_since_export("global:" + profile_id, "spaces");
+  {
+    auto [inc_order, inc_dedup] = dedup_inc(
+        incoming.FindList("spaces"),
+        [&](const std::string& id, const base::DictValue&, int64_t) {
+          return !other_prof_space_ids.contains(id);
+        });
+    for (const std::string& id : inc_order) {
+      apply_lww_inc(id, *inc_dedup[id], live_spaces, sp_tombs, remote_won_sp,
+                    &profile_id, sp_col_changed);
+    }
+  }
+  if (live_spaces.empty() && !local_prof_spaces.empty()) {
+    const base::DictValue* fb = nullptr;
+    for (int pass = 0; pass < 2 && !fb; ++pass) {
+      for (auto it = local_prof_spaces.rbegin();
+           it != local_prof_spaces.rend(); ++it) {
+        const std::string* fid = it->FindString("id");
+        if (fid && !fid->empty() &&
+            (pass == 1 || local_sp_eff_order.contains(*fid))) {
+          fb = &(*it);
+          break;
+        }
+      }
+    }
+    if (fb) {
+      const std::string fid = *fb->FindString("id");
+      live_spaces[fid] = fb->Clone();
+      sp_tombs.erase(fid);
+    }
+  }
+  std::set<std::string> valid_prof_space_ids;
+  std::vector<base::DictValue> prof_spaces_vec;
+  std::vector<SyncOrderEntry> sp_orders;
+  for (auto& [id, sp] : live_spaces) {
+    valid_prof_space_ids.insert(id);
+    std::optional<int64_t> ord =
+        (!remote_won_sp.contains(id) && local_sp_eff_order.contains(id))
+            ? std::optional<int64_t>(local_sp_eff_order[id])
+            : opt_order(sp);
+    sp_orders.push_back({id, ord, 0});
+    prof_spaces_vec.push_back(std::move(sp));
+  }
+  std::vector<base::DictValue> ordered_prof_spaces;
+  for (size_t idx : ComputeMergedOrderIndices(sp_orders)) {
+    ordered_prof_spaces.push_back(std::move(prof_spaces_vec[idx]));
+  }
+  base::ListValue final_spaces = splice_profile_items(
+      prev_global.FindList("spaces"), std::move(ordered_prof_spaces));
+  if (!final_spaces.empty() || prev_global.contains("spaces")) {
+    global_cand.Set("spaces", std::move(final_spaces));
+  }
 
-  constexpr const char* kCol = "archivedTabs";
+  std::map<std::string, int64_t> deleted_space_del_ms;
+  for (const std::string& oid : orig_local_space_ids) {
+    if (!valid_prof_space_ids.contains(oid)) {
+      int64_t sp_del = now_ms;
+      if (auto tit = sp_tombs.find(oid); tit != sp_tombs.end()) {
+        const int64_t td = SafeIntMs(tit->second, "deleted_at_ms");
+        if (td > 0) sp_del = td;
+      }
+      deleted_space_del_ms[oid] = sp_del;
+    }
+  }
+  if (!deleted_space_del_ms.empty()) {
+    const std::string fallback_sid = valid_prof_space_ids.empty()
+                                         ? std::string()
+                                         : *valid_prof_space_ids.begin();
+    if (base::ListValue* rules = global_cand.FindList("atcRules")) {
+      base::ListValue kept_rules;
+      for (base::Value& rv : *rules) {
+        base::DictValue* rd = rv.GetIfDict();
+        const std::string* rp = rd ? rd->FindString("targetProfileId") : nullptr;
+        const std::string rprof =
+            (rp && !rp->empty()) ? *rp : std::string("Default");
+        if (rd && rprof == profile_id &&
+            deleted_space_del_ms.contains(TextOf(*rd, "targetSpaceId"))) {
+          if (!fallback_sid.empty()) {
+            rd->Set("targetSpaceId", fallback_sid);
+            kept_rules.Append(std::move(rv));
+          }
+          continue;
+        }
+        kept_rules.Append(std::move(rv));
+      }
+      global_cand.Set("atcRules", std::move(kept_rules));
+    }
+  }
+  std::vector<base::DictValue> retained_prof_sp_tombs;
+  for (base::Value& tv : retain_tombs(sp_tombs)) {
+    if (auto* td = tv.GetIfDict()) {
+      retained_prof_sp_tombs.push_back(std::move(*td));
+    }
+  }
+  base::ListValue final_sp_tombs = splice_profile_items(
+      g_tombs.FindList("spaces"), std::move(retained_prof_sp_tombs));
+  if (!final_sp_tombs.empty()) {
+    g_tombs.Set("spaces", std::move(final_sp_tombs));
+  } else {
+    g_tombs.Remove("spaces");
+  }
+  if (!g_tombs.empty()) {
+    global_cand.Set("syncTombstones", std::move(g_tombs));
+  } else {
+    global_cand.Remove("syncTombstones");
+  }
+
+  // 2) Merge profile LWW collections (`favorites`, `folders`, `pinnedTabs`,
+  // `archivedTabs`). `favorites` are profile-scoped and never cascade on space
+  // deletion. Local `boosts` and `syncTombstones.boosts` stay untouched here
+  // (follow-up PR 2b-2c).
   base::DictValue p_tombs =
       prof_cand.FindDict("syncTombstones")
           ? prof_cand.FindDict("syncTombstones")->Clone()
           : base::DictValue();
-  const base::ListValue* inc_list = incoming.FindList(kCol);
-  const base::ListValue* cur_list = prof_cand.FindList(kCol);
-  if (inc_list || cur_list || p_tombs.FindList(kCol)) {
+  std::map<std::string, std::string> valid_folder_spaces;
+
+  auto merge_lww_col = [&](const char* col, bool ordered, bool enforce_fav_cap,
+                           bool require_valid_space) {
+    const base::ListValue* inc_list = incoming.FindList(col);
+    const base::ListValue* cur_list = prof_cand.FindList(col);
+    if (!inc_list && !cur_list && !p_tombs.FindList(col)) return;
+
     std::vector<std::pair<size_t, base::DictValue>> local_unsyncable;
-    std::set<std::string> unsyncable_ids;
+    std::set<std::string> unsyncable_ids, orig_local_ids, remote_won;
+    std::map<std::string, std::string> orig_local_space_by_id;
     std::map<std::string, base::DictValue> live, tombs;
     std::vector<const base::DictValue*> raw_tombs;
     std::map<std::string, size_t> rank_map;
+    std::vector<std::string> local_live_ids;
+    std::vector<std::optional<int64_t>> local_live_exp;
     size_t r = 0;
 
-    if (const base::ListValue* tl = p_tombs.FindList(kCol)) {
+    if (const base::ListValue* tl = p_tombs.FindList(col)) {
       for (const base::Value& tv : *tl) {
         const base::DictValue* td = tv.GetIfDict();
         const std::string* id = td ? td->FindString("id") : nullptr;
@@ -2269,7 +2625,9 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
         raw_tombs.push_back(td);
         if (IsSyncTombstoneExpired(del, now_ms)) continue;
         auto it = tombs.find(*id);
-        if (it == tombs.end() || remote_beats(it->second, *td)) tombs[*id] = td->Clone();
+        if (it == tombs.end() || remote_beats(it->second, *td)) {
+          tombs[*id] = td->Clone();
+        }
       }
     }
     if (cur_list) {
@@ -2278,9 +2636,11 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
         const base::DictValue* d = v.GetIfDict();
         if (!d) continue;
         const size_t pos = cur_idx++;
-        if (!is_syncable_url(*d)) {
-          if (const std::string* uid = d->FindString("id"); uid && !uid->empty())
+        if (!is_syncable_url(col, *d)) {
+          if (const std::string* uid = d->FindString("id");
+              uid && !uid->empty()) {
             unsyncable_ids.insert(*uid);
+          }
           local_unsyncable.emplace_back(pos, d->Clone());
           continue;
         }
@@ -2288,125 +2648,296 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
         if (!id || id->empty()) continue;
         bool suppressed = false;
         for (const base::DictValue* td : raw_tombs) {
-          if (TextOf(*td, "id") == *id && remote_beats(*d, *td)) { suppressed = true; break; }
+          if (TextOf(*td, "id") == *id && remote_beats(*d, *td)) {
+            suppressed = true;
+            break;
+          }
         }
         if (suppressed) continue;
         if (auto tit = tombs.find(*id); tit != tombs.end()) tombs.erase(tit);
-        if (!live.contains(*id)) rank_map[*id] = r++;
+        orig_local_ids.insert(*id);
+        if (require_valid_space) {
+          const std::string lsid = TextOf(*d, "spaceId");
+          if (!lsid.empty()) orig_local_space_by_id[*id] = lsid;
+        }
+        if (!live.contains(*id)) {
+          local_live_ids.push_back(*id);
+          local_live_exp.push_back(ordered ? opt_order(*d) : std::nullopt);
+          rank_map[*id] = r++;
+        }
         live[*id] = d->Clone();
       }
     }
-
-    std::vector<std::string> inc_order;
-    std::map<std::string, const base::DictValue*> inc_dedup;
-    if (inc_list) {
-      for (const base::Value& iv : *inc_list) {
-        const base::DictValue* d = iv.GetIfDict();
-        const std::string* id = d ? d->FindString("id") : nullptr;
-        if (!d || !id || id->empty()) continue;
-        const int64_t rd = SafeIntMs(*d, "deleted_at_ms");
-        if (rd > 0 && IsSyncTombstoneExpired(rd, now_ms)) continue;
-        if (unsyncable_ids.contains(*id)) continue;
-        if (rd == 0) {
-          if (!is_syncable_url(*d)) continue;
-          const std::string sid = TextOf(*d, "spaceId");
-          if (!sid.empty() && !valid_prof_space_ids.contains(sid)) continue;
-        }
-        auto it = inc_dedup.find(*id);
-        if (it == inc_dedup.end()) { inc_order.push_back(*id); inc_dedup[*id] = d; }
-        else if (remote_beats(*it->second, *d)) it->second = d;
+    std::map<std::string, int64_t> local_eff_order;
+    if (ordered) {
+      const auto eff = ComputeSyncEffectiveOrderIndices(local_live_exp);
+      for (size_t i = 0; i < local_live_ids.size(); ++i) {
+        local_eff_order[local_live_ids[i]] = eff[i];
       }
     }
-
-    const bool col_changed = col_changed_since_export(profile_id, kCol);
-    for (const std::string& id : inc_order) {
-      const base::DictValue& d = *inc_dedup[id];
-      const int64_t ru = SafeIntMs(d, "updated_at_ms"), rd = SafeIntMs(d, "deleted_at_ms");
-      const bool has_local = live.contains(id) || tombs.contains(id);
-      int64_t lu = live.contains(id) ? SafeIntMs(live[id], "updated_at_ms") : 0, ld = 0;
-      if (auto tit = tombs.find(id);
-          tit != tombs.end() &&
-          CompareSyncLww(lu, ld, SafeIntMs(tit->second, "updated_at_ms"),
-                         SafeIntMs(tit->second, "deleted_at_ms")) == SyncLwwWinner::kRemote) {
-        lu = SafeIntMs(tit->second, "updated_at_ms");
-        ld = SafeIntMs(tit->second, "deleted_at_ms");
+    const bool col_changed = col_changed_since_export(profile_id, col);
+    {
+      auto [inc_order, inc_dedup] = dedup_inc(
+          inc_list,
+          [&](const std::string& id, const base::DictValue& d, int64_t rd) {
+            if (unsyncable_ids.contains(id)) return false;
+            if (rd > 0) return true;
+            if (!is_syncable_url(col, d)) return false;
+            if (require_valid_space) {
+              const std::string sid = TextOf(d, "spaceId");
+              if (!sid.empty() && !valid_prof_space_ids.contains(sid)) {
+                return false;
+              }
+            }
+            return true;
+          });
+      for (const std::string& id : inc_order) {
+        if (apply_lww_inc(id, *inc_dedup[id], live, tombs, remote_won, nullptr,
+                          col_changed) &&
+            live.contains(id) && !rank_map.contains(id)) {
+          rank_map[id] = r++;
+        }
       }
-      const bool prefer_local = has_local && col_changed;
-      if (CompareSyncLww(lu, ld, ru, rd, prefer_local) != SyncLwwWinner::kRemote) {
-        if (prefer_local && SyncLwwEffectiveTs(lu, ld) == SyncLwwEffectiveTs(ru, rd))
-          out.resync_needed = true;
-        continue;
-      }
-      if (rd > 0) {
-        live.erase(id);
+    }
+    // Post-LWW space-deletion cascade: newer local items in a deleted space
+    // beat stale remote copies in LWW above, then cascade out with a
+    // lower-bound tombstone so replayed stale copies cannot resurrect. Also
+    // raise tombstones for local items in a deleted space that were deleted by
+    // an earlier remote tombstone in the same batch.
+    if (require_valid_space && !deleted_space_del_ms.empty()) {
+      auto raise_cascade_tomb = [&](const std::string& id, int64_t min_del) {
+        int64_t del_ts = min_del;
+        int64_t upd_ts = del_ts;
+        if (auto tit = tombs.find(id); tit != tombs.end()) {
+          const int64_t prev_del = SafeIntMs(tit->second, "deleted_at_ms");
+          const int64_t prev_upd = SafeIntMs(tit->second, "updated_at_ms");
+          if (prev_del > del_ts) del_ts = prev_del;
+          upd_ts = prev_upd > del_ts ? prev_upd : del_ts;
+        }
         base::DictValue td;
         td.Set("id", id);
-        td.Set("updated_at_ms", static_cast<double>(ru > 0 ? ru : rd));
-        td.Set("deleted_at_ms", static_cast<double>(rd));
+        td.Set("updated_at_ms", static_cast<double>(upd_ts));
+        td.Set("deleted_at_ms", static_cast<double>(del_ts));
         tombs[id] = std::move(td);
-      } else {
-        tombs.erase(id);
-        base::DictValue nl = d.Clone();
-        nl.Remove("deleted_at_ms");
-        live[id] = std::move(nl);
-        if (!rank_map.contains(id)) rank_map[id] = r++;
+      };
+      for (auto it = live.begin(); it != live.end();) {
+        const std::string sid = TextOf(it->second, "spaceId");
+        auto dit = deleted_space_del_ms.find(sid);
+        if (dit != deleted_space_del_ms.end()) {
+          const int64_t item_eff = dict_eff_ts(it->second);
+          raise_cascade_tomb(it->first,
+                             item_eff > dit->second ? item_eff : dit->second);
+          it = live.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (const auto& [oid, osid] : orig_local_space_by_id) {
+        if (live.contains(oid)) continue;
+        if (auto dit = deleted_space_del_ms.find(osid);
+            dit != deleted_space_del_ms.end()) {
+          raise_cascade_tomb(oid, dit->second);
+        }
+      }
+      std::erase_if(local_unsyncable, [&](const auto& pair) {
+        return deleted_space_del_ms.contains(TextOf(pair.second, "spaceId"));
+      });
+    }
+
+    auto ord_with = [&](const std::string& id, const base::DictValue& d)
+        -> std::optional<int64_t> {
+      if (!ordered) return std::nullopt;
+      if (!remote_won.contains(id) && local_eff_order.contains(id)) {
+        return local_eff_order[id];
+      }
+      return opt_order(d);
+    };
+    std::vector<base::DictValue> syncable_out;
+    if (enforce_fav_cap) {
+      std::vector<std::string> local_ids_v, remote_ids_v, sel_ids;
+      std::vector<SyncOrderEntry> lo, ro;
+      for (const auto& [id, d] : live) {
+        if (orig_local_ids.contains(id)) {
+          lo.push_back({id, ord_with(id, d), 0});
+          local_ids_v.push_back(id);
+        } else {
+          ro.push_back({id, opt_order(d), 0});
+          remote_ids_v.push_back(id);
+        }
+      }
+      if (local_unsyncable.size() > kMaxFavoritesPerProfile) {
+        local_unsyncable.resize(kMaxFavoritesPerProfile);
+      }
+      const size_t slots = kMaxFavoritesPerProfile - local_unsyncable.size();
+      std::vector<base::DictValue> selected;
+      auto take_sorted = [&](const auto& ords, const auto& ids) {
+        for (size_t idx : ComputeMergedOrderIndices(ords)) {
+          if (selected.size() >= slots) break;
+          const std::string& id = ids[idx];
+          sel_ids.push_back(id);
+          selected.push_back(std::move(live[id]));
+        }
+      };
+      take_sorted(lo, local_ids_v);
+      take_sorted(ro, remote_ids_v);
+      std::vector<SyncOrderEntry> sel_ords;
+      for (size_t i = 0; i < sel_ids.size(); ++i) {
+        sel_ords.push_back(
+            {sel_ids[i], ord_with(sel_ids[i], selected[i]), 0});
+      }
+      for (size_t idx : ComputeMergedOrderIndices(sel_ords)) {
+        syncable_out.push_back(std::move(selected[idx]));
+      }
+    } else {
+      std::vector<base::DictValue> vec;
+      std::vector<SyncOrderEntry> ords;
+      for (auto& [id, d] : live) {
+        ords.push_back({id, ord_with(id, d), ordered ? 0 : rank_map[id]});
+        vec.push_back(std::move(d));
+      }
+      for (size_t idx : ComputeMergedOrderIndices(ords)) {
+        syncable_out.push_back(std::move(vec[idx]));
       }
     }
-
-    std::vector<base::DictValue> vec, syncable_out;
-    std::vector<SyncOrderEntry> ords;
-    for (auto& [id, d] : live) {
-      ords.push_back({id, std::nullopt, rank_map[id]});
-      vec.push_back(std::move(d));
-    }
-    for (size_t idx : ComputeMergedOrderIndices(ords))
-      syncable_out.push_back(std::move(vec[idx]));
-
     base::ListValue out_list;
-    for (size_t si = 0, ui = 0; si < syncable_out.size() || ui < local_unsyncable.size();) {
+    for (size_t si = 0, ui = 0;
+         si < syncable_out.size() || ui < local_unsyncable.size();) {
       if (ui < local_unsyncable.size() &&
-          (si >= syncable_out.size() || out_list.size() >= local_unsyncable[ui].first)) {
+          (si >= syncable_out.size() ||
+           out_list.size() >= local_unsyncable[ui].first)) {
         out_list.Append(std::move(local_unsyncable[ui++].second));
       } else {
         out_list.Append(std::move(syncable_out[si++]));
       }
     }
-    KeepNewestArchived(&out_list);
-    if (!out_list.empty() || prof_cand.contains(kCol)) prof_cand.Set(kCol, std::move(out_list));
-
-    std::vector<base::DictValue> tvec;
-    std::vector<int64_t> effs, dels;
-    std::vector<std::string> tids;
-    tvec.reserve(tombs.size());
-    for (auto& [id, td] : tombs) {
-      effs.push_back(dict_eff_ts(td)); dels.push_back(SafeIntMs(td, "deleted_at_ms"));
-      tids.push_back(id); tvec.push_back(std::move(td));
+    if (std::string_view(col) == "archivedTabs") KeepNewestArchived(&out_list);
+    if (std::string_view(col) == "folders") {
+      SanitizeFolderParents(out_list);
+      valid_folder_spaces = BuildFolderSpaceMap(&out_list);
     }
-    base::ListValue tl_out;
-    for (size_t idx : ComputeRetainedTombstoneIndicesForMerge(effs, tids, dels, now_ms))
-      tl_out.Append(std::move(tvec[idx]));
-    if (!tl_out.empty()) p_tombs.Set(kCol, std::move(tl_out));
-    else p_tombs.Remove(kCol);
+    if (std::string_view(col) == "pinnedTabs") {
+      for (base::Value& pv : out_list) {
+        if (base::DictValue* pd = pv.GetIfDict()) {
+          const std::string fid = TextOf(*pd, "folderId");
+          if (!fid.empty() &&
+              !FolderBelongsToSpace(valid_folder_spaces, fid,
+                                    TextOf(*pd, "spaceId"))) {
+            pd->Set("folderId", "");
+          }
+        }
+      }
+    }
+    if (!out_list.empty() || prof_cand.contains(col)) {
+      prof_cand.Set(col, std::move(out_list));
+    }
+
+    base::ListValue tl_out = retain_tombs(tombs);
+    if (!tl_out.empty()) {
+      p_tombs.Set(col, std::move(tl_out));
+    } else {
+      p_tombs.Remove(col);
+    }
+  };
+
+  merge_lww_col("favorites", /*ordered=*/true, /*enforce_fav_cap=*/true,
+                /*require_valid_space=*/false);
+  merge_lww_col("folders", /*ordered=*/true, /*enforce_fav_cap=*/false,
+                /*require_valid_space=*/true);
+  merge_lww_col("pinnedTabs", /*ordered=*/true, /*enforce_fav_cap=*/false,
+                /*require_valid_space=*/true);
+  merge_lww_col("archivedTabs", /*ordered=*/false, /*enforce_fav_cap=*/false,
+                /*require_valid_space=*/true);
+  bool tab_meta_changed = false;
+  if (!deleted_space_del_ms.empty()) {
+    if (base::DictValue* meta = prof_cand.FindDict("tabMetaByUrl")) {
+      std::vector<std::string> drop_urls;
+      for (const auto [url, mv] : *meta) {
+        if (const base::DictValue* md = mv.GetIfDict();
+            md && deleted_space_del_ms.contains(TextOf(*md, "spaceId"))) {
+          drop_urls.push_back(url);
+        }
+      }
+      for (const std::string& u : drop_urls) {
+        meta->Remove(u);
+        tab_meta_changed = true;
+      }
+    }
   }
 
-  if (!p_tombs.empty()) prof_cand.Set("syncTombstones", std::move(p_tombs));
-  else prof_cand.Remove("syncTombstones");
-  if (is_cancelled()) { out.error = "cancelled"; return out; }
+  if (!p_tombs.empty()) {
+    prof_cand.Set("syncTombstones", std::move(p_tombs));
+  } else {
+    prof_cand.Remove("syncTombstones");
+  }
+  if (is_cancelled()) {
+    out.error = "cancelled";
+    return out;
+  }
 
+  const bool global_changed = !SyncDictEqual(global_cand, prev_global, false);
   const bool prof_changed = !SyncDictEqual(prof_cand, prev_prof, false);
-  if (!prof_changed) { out.ok = true; return out; }
+  if (!global_changed && !prof_changed) {
+    out.ok = true;
+    return out;
+  }
 
-  if (!CommitProfileOnIo(root, profile_id, prof_cand.Clone(), &out.error)) return out;
-  if (const base::ListValue* lst = prof_cand.FindList(kCol))
-    out.effective_patch.Set(kCol, lst->Clone());
-  if (out.effective_patch.empty()) {
+  auto rollback_profile = [&]() {
+    if (prof_changed) {
+      RollbackProfileOnIo(
+          root, profile_id, prev_prof_status,
+          prev_prof_status == FileStatus::kOk ? &prev_prof : nullptr,
+          "MergeSyncedSpacesOnIo", &out);
+    }
+  };
+  if (prof_changed &&
+      !CommitProfileOnIo(root, profile_id, prof_cand.Clone(), &out.error)) {
+    return out;
+  }
+  if (global_changed) {
+    if (is_cancelled()) {
+      rollback_profile();
+      out.error = out.left_changed ? "rollback_failed" : "cancelled";
+      return out;
+    }
+    auto gjson = base::WriteJson(global_cand);
+    if (!gjson || gjson->size() > kMaxStateFileBytes ||
+        !WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                 std::move(*gjson))) {
+      rollback_profile();
+      out.error = "global_update_failed";
+      return out;
+    }
+    io_global_status_ = FileStatus::kOk;
+    io_global_ = std::move(global_cand);
+    out.global_updated = true;
+    if (const base::ListValue* sp = io_global_.FindList("spaces")) {
+      out.updated_global_patch.Set("spaces", sp->Clone());
+    }
+    if (const base::ListValue* r = io_global_.FindList("atcRules")) {
+      out.updated_global_patch.Set("atcRules", r->Clone());
+    }
+  }
+  if (prof_changed) {
+    for (const char* k :
+         {"favorites", "folders", "pinnedTabs", "archivedTabs"}) {
+      if (const base::ListValue* lst = prof_cand.FindList(k)) {
+        out.effective_patch.Set(k, lst->Clone());
+      }
+    }
+    if (tab_meta_changed) {
+      if (const base::DictValue* meta = prof_cand.FindDict("tabMetaByUrl")) {
+        out.effective_patch.Set("tabMetaByUrl", meta->Clone());
+      }
+    }
     base::DictValue filtered_tombs;
     if (const base::DictValue* st = prof_cand.FindDict("syncTombstones")) {
       for (const auto [tk, tv] : *st) {
         if (tk != "boosts") filtered_tombs.Set(tk, tv.Clone());
       }
     }
-    out.effective_patch.Set("syncTombstones", std::move(filtered_tombs));
+    if (!filtered_tombs.empty() || out.effective_patch.empty()) {
+      out.effective_patch.Set("syncTombstones", std::move(filtered_tombs));
+    }
   }
   out.ok = true;
   return out;
@@ -4236,6 +4767,14 @@ void ZanSharedStore::MergeSyncedSpaces(
               std::move(cb).Run(false, self->version_, std::move(res.error),
                                 base::DictValue(), false);
               return;
+            }
+            if (res.global_updated) {
+              ++self->version_;
+              base::DictValue ev;
+              ev.Set("scope", "global");
+              ev.Set("version", static_cast<double>(self->version_));
+              ev.Set("data", std::move(res.updated_global_patch));
+              self->change_callbacks_.Notify(origin, ev);
             }
             base::DictValue applied = res.effective_patch.Clone();
             if (!res.effective_patch.empty()) {
