@@ -7,14 +7,14 @@ mobile_core = { path = "../../packages/mobile_core" }
 mobile_worker = { path = "../../packages/mobile_worker" }
 thread = { std = true }
 zan_mobile_app = { path = "../../packages/zan_mobile_app" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "253b787e8d5ba50a7e91b7037389e58dd9233509", subdir = "packages/host" }
-host_gpu3d = { git = "https://github.com/AFK-surf/invar.git", rev = "253b787e8d5ba50a7e91b7037389e58dd9233509", subdir = "packages/host_gpu3d" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "253b787e8d5ba50a7e91b7037389e58dd9233509", subdir = "packages/hostapi" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "253b787e8d5ba50a7e91b7037389e58dd9233509", subdir = "packages/ui" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "253b787e8d5ba50a7e91b7037389e58dd9233509", subdir = "packages/view" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "4dbc85fa0b6b2a77a97c8f804989af46568e829e", subdir = "packages/host" }
+host_gpu3d = { git = "https://github.com/AFK-surf/invar.git", rev = "4dbc85fa0b6b2a77a97c8f804989af46568e829e", subdir = "packages/host_gpu3d" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "4dbc85fa0b6b2a77a97c8f804989af46568e829e", subdir = "packages/hostapi" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "4dbc85fa0b6b2a77a97c8f804989af46568e829e", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "4dbc85fa0b6b2a77a97c8f804989af46568e829e", subdir = "packages/view" }
 
 [dev-dependencies]
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "253b787e8d5ba50a7e91b7037389e58dd9233509", subdir = "packages/signals" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "4dbc85fa0b6b2a77a97c8f804989af46568e829e", subdir = "packages/signals" }
 
 [link.android]
 c_sources = ["native/zan_android_play_auth.c"]
@@ -33,7 +33,7 @@ c_sources = ["native/zan_android_play_auth_stub.c"]
 cc_flags = ["-O2"]
 
 [workspace.overrides]
-"https://github.com/AFK-surf/invar.git" = { rev = "253b787e8d5ba50a7e91b7037389e58dd9233509" }
+"https://github.com/AFK-surf/invar.git" = { rev = "4dbc85fa0b6b2a77a97c8f804989af46568e829e" }
 
 [native]
 allow_deps = ["gpu", "halt", "host", "hostapi"]
