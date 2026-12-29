@@ -412,6 +412,53 @@ test "Setup production waits and independent E2E overrides" (w : World) {
   debug_assert(fast.idle_wait_ms == 450 && fast.mutex_wait_ms == 600, "independent wait budgets")
 }
 
+test "silent machine Setup preserves grant-sandbox failure stage and exit 15 even if Application becomes busy" (w : World) {
+  let tmp = mk_tmp(w, "setup-grant-stage")
+  let root = path_join(tmp, "Zan")
+  let app = path_join(root, MACHINE_APP_DIR_NAME)
+  let app_exe = path_join(app, "chrome.exe")
+  write_fake(w, app_exe, "old-0.5.14")
+  write_fake(w, path_join(app, "zan-version.json"), "{\"version\":\"0.5.14\"}")
+  for name in ["ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    write_fake(w, path_join(root, name), "old-" + name)
+  }
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.14\r\nlayout=machine-application-v1\r\n")
+
+  let src = path_join(tmp, "payload")
+  let stub = path_join(tmp, "stub")
+  let exe = path_join(tmp, "Setup-0.5.15.exe")
+  must_ok(io_result(fs::write_file(w, stub, sfx_test_pe(4096))))
+  for name in ["chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
+    write_fake(w, path_join(src, name), "new-0.5.15-" + name)
+  }
+  write_fake(w, path_join(src, "zan-version.json"), "{\"version\":\"0.5.15\"}")
+  let _ = must_ok(pack_sfx(w, stub, "", "", src, "0.5.15", exe))
+
+  let helper = if os::is_windows() { build_win_lock_holder(w, tmp) } else { "" }
+  let mut holder : Option[proc::Child] = None
+  let log : Array[String] = []
+  let base = setup_fixture(w, root, true, "", log)
+  let engine = SetupEngine::{
+    ..base,
+    silent: true,
+    grant: fn(_stage : String) -> Result[Unit, String] {
+      if os::is_windows() {
+        holder = Some(start_win_lock_holder(w, helper, "file", app_exe, path_join(tmp, "busy.ready")))
+      }
+      Err("injected icacls failure")
+    },
+  }
+  let res = setup_fixture_run(w, engine, exe, false)
+  if holder is Some(child) { release_win_lock_holder(w, child) }
+  debug_assert(res.is_err(), "grant failure fails Setup")
+  debug_assert(engine.code == 15, "grant failure preserves exit 15 instead of overwriting to busy (3)")
+  debug_assert(
+    machine_read_failure_stage(w, root, expected_code=15, expected_version="0.5.15") == "grant-sandbox",
+    "grant failure persists grant-sandbox stage",
+  )
+  let _ = fs::remove_all(w, tmp)
+}
+
 test "setup_remove retries transient locks, accepts mid-retry disappearance, fails fast on unsafe files, and preserves rc=15" (w : World) {
   let tmp = mk_tmp(w, "remove-retry")
   let target = path_join(tmp, "ZanLauncher.exe")

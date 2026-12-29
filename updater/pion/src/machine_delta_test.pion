@@ -227,10 +227,11 @@ test "machine exit classification, busy move errors and failed pending retiremen
   }
   for code in [5L, 32L, 33L] {
     debug_assert(win_is_retryable_move_error(win_ops::WinOpsError::OsError(code, "retry")), "retryable code " + code.to_string())
+    debug_assert(win_is_sharing_move_error(win_ops::WinOpsError::OsError(code, "busy"), is_dir=true), "dir busy code " + code.to_string())
   }
-  debug_assert(!win_is_sharing_move_error(win_ops::WinOpsError::OsError(5L, "denied")), "access denied is not sharing conflict")
+  debug_assert(!win_is_sharing_move_error(win_ops::WinOpsError::OsError(5L, "denied"), is_dir=false), "regular file OS 5 is not busy")
   for code in [32L, 33L] {
-    debug_assert(win_is_sharing_move_error(win_ops::WinOpsError::OsError(code, "sharing")), "sharing code " + code.to_string())
+    debug_assert(win_is_sharing_move_error(win_ops::WinOpsError::OsError(code, "busy"), is_dir=false), "regular file sharing code " + code.to_string())
   }
   for err in [
     win_ops::WinOpsError::OsError(2L, "missing"),
@@ -240,23 +241,29 @@ test "machine exit classification, busy move errors and failed pending retiremen
     win_ops::WinOpsError::UnsafeAcl("acl"),
   ] {
     debug_assert(!win_is_retryable_move_error(err), "non-retryable error: " + err.message())
-    debug_assert(!win_is_sharing_move_error(err), "non-sharing error: " + err.message())
+    debug_assert(!win_is_sharing_move_error(err, is_dir=true), "non-sharing error: " + err.message())
   }
-  let mut transient_tries = 0
+  let mut transient_once = false
   let transient_ok = win_move_file_retry_with(w, 2000, fn() { false }, fn() {
-    transient_tries = transient_tries + 1
-    if transient_tries == 1 { Err(win_ops::WinOpsError::OsError(5L, "transient denied")) } else { Ok(()) }
-  })
-  debug_assert(transient_ok is Ok(()) && transient_tries == 2, "transient access denied retries and succeeds")
-  let mut denied_tries = 0
-  let persistent_denied = win_move_file_retry_with(w, 100, fn() { false }, fn() {
-    denied_tries = denied_tries + 1
-    Err(win_ops::WinOpsError::OsError(5L, "persistent denied"))
-  })
-  debug_assert(persistent_denied is Err((false, _)) && denied_tries >= 1, "persistent access denied is not misclassified as sharing busy")
+    if !transient_once {
+      transient_once = true
+      Err(win_ops::WinOpsError::OsError(5L, "transient denied"))
+    } else {
+      Ok(())
+    }
+  }, is_dir=true)
+  debug_assert(transient_ok is Ok(()), "transient access denied retries and succeeds")
+  let persistent_dir_denied = win_move_file_retry_with(w, 100, fn() { false }, fn() {
+    Err(win_ops::WinOpsError::OsError(5L, "persistent dir denied"))
+  }, is_dir=true)
+  debug_assert(persistent_dir_denied is Err((true, _)), "persistent access denied on directory swap classifies as busy=true")
+  let persistent_file_denied = win_move_file_retry_with(w, 100, fn() { false }, fn() {
+    Err(win_ops::WinOpsError::OsError(5L, "persistent file denied"))
+  }, is_dir=false)
+  debug_assert(persistent_file_denied is Err((false, _)), "persistent access denied on regular file classifies as busy=false")
   let persistent_sharing = win_move_file_retry_with(w, 100, fn() { false }, fn() {
     Err(win_ops::WinOpsError::OsError(32L, "sharing violation"))
-  })
+  }, is_dir=false)
   debug_assert(persistent_sharing is Err((true, _)), "persistent sharing violation remains busy=true")
   let root = mk_tmp(w, "machine-retire")
   let data = path_join(root, "profile")
@@ -277,6 +284,10 @@ test "machine exit classification, busy move errors and failed pending retiremen
     swapped: false, resume: false,
   }
   must_ok(mac_write_json(mac_pending_path(data), marshal_pending_app_update(pending)))
+  // With writable profile/updates present, exit 3 never blacklists delta.
+  machine_record_delta_result(data, pending.installer_sha256, 3)
+  debug_assert(!machine_delta_failed(w, data, pending.installer_sha256), "exit 3 does not blacklist delta")
+  debug_assert(fs::lstat(w, path_join(data, "updates/failed-delta")).is_err(), "exit 3 writes no failed-delta file")
   let other = PendingAppUpdate::{ ..pending, installer_sha256: sha_repeat("c") }
   machine_retire_failed_pending(w, data, other)
   debug_assert(fs::lstat(w, mac_pending_path(data)).is_ok() && fs::lstat(w, patch).is_ok() && fs::lstat(w, env).is_ok(),
@@ -459,6 +470,17 @@ test "Windows retries transient busy file, app idle and mutex locks" (w : World)
     Err((_, msg)) => Err(msg)
   })
   debug_assert(must_ok(read_text(w, dst)) == "payload", "retried move succeeded")
+
+  // A directory whose child file has an open handle returns ERROR_ACCESS_DENIED (5)
+  // on MoveFileExW; with is_dir=true it must classify as busy=true.
+  let locked_dir = path_join(root, "locked-dir")
+  let moved_dir = path_join(root, "locked-dir.old")
+  let held_file = path_join(locked_dir, "held.txt")
+  write_fake(w, held_file, "held")
+  let dholder = start_win_lock_holder(w, helper, "file", held_file, path_join(root, "dir.ready"))
+  let busy_dir_move = win_move_file_retry(w, locked_dir, moved_dir, timeout_ms=0, is_dir=true)
+  release_win_lock_holder(w, dholder)
+  debug_assert(busy_dir_move is Err((true, _)), "locked directory move classifies ERROR_ACCESS_DENIED as busy=true")
 
   let id = must_ok(io_result(rand::random_hex(w, 12)))
   let mutex = "Local\\ZanRetryTest-" + id

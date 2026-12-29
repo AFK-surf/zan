@@ -9,14 +9,20 @@ import "win_ops"
 
 let MAX_MACHINE_SETUP : Int64 = 536870912L
 let MACHINE_INSTALL_MUTEX : String = "Global\\ZanMachineInstallerLock"
+let WIN_MOVE_RETRY_TIMEOUT_MS : Int = 15000
 
 fn win_result[T](value : Result[T, win_ops::WinOpsError]) -> Result[T, String] {
   match value { Ok(v) => Ok(v), Err(e) => Err(e.message()) }
 }
 
-fn win_is_sharing_move_error(e : win_ops::WinOpsError) -> Bool {
+// On Windows, MoveFileExW on a directory (e.g. Application -> Application.old)
+// returns ERROR_ACCESS_DENIED (5) whenever any lingering child process holds a
+// handle or working directory inside it, not just ERROR_SHARING_VIOLATION (32)
+// or ERROR_LOCK_VIOLATION (33). Regular files only treat 32/33 as busy so a
+// persistent permission denial on a file is not misreported as "still open".
+fn win_is_sharing_move_error(e : win_ops::WinOpsError, is_dir : Bool = false) -> Bool {
   match e {
-    win_ops::WinOpsError::OsError(code, _) => code == 32L || code == 33L
+    win_ops::WinOpsError::OsError(code, _) => code == 32L || code == 33L || (is_dir && code == 5L)
     _ => false
   }
 }
@@ -31,6 +37,7 @@ fn win_is_retryable_move_error(e : win_ops::WinOpsError) -> Bool {
 fn win_move_file_retry_with(
   w : World, timeout_ms : Int, cancelled : () -> Bool,
   move_once : () -> Result[Unit, win_ops::WinOpsError],
+  is_dir : Bool = false,
 ) -> Result[Unit, (Bool, String)] {
   let deadline = proc::monotonic_ms(w) + timeout_ms.to_int64()
   while true {
@@ -39,7 +46,7 @@ fn win_move_file_retry_with(
       Err(e) => {
         if !win_is_retryable_move_error(e) { return Err((false, e.message())) }
         if cancelled() || proc::monotonic_ms(w) >= deadline {
-          return Err((win_is_sharing_move_error(e), e.message()))
+          return Err((win_is_sharing_move_error(e, is_dir=is_dir), e.message()))
         }
         sleep_ms(w, 150)
       }
@@ -49,11 +56,12 @@ fn win_move_file_retry_with(
 }
 
 fn win_move_file_retry(
-  w : World, src : String, dst : String, timeout_ms : Int = 5000, cancelled : () -> Bool = fn() { false },
+  w : World, src : String, dst : String, timeout_ms : Int = WIN_MOVE_RETRY_TIMEOUT_MS,
+  cancelled : () -> Bool = fn() { false }, is_dir : Bool = false,
 ) -> Result[Unit, (Bool, String)] {
   win_move_file_retry_with(w, timeout_ms, cancelled, fn() {
     win_ops::move_file_ex(src, dst, false, false)
-  })
+  }, is_dir=is_dir)
 }
 
 fn machine_root() -> Result[String, String] {

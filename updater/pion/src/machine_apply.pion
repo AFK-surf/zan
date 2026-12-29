@@ -2,6 +2,8 @@
 ///| The user supplies two files, never a machine destination, key or command.
 import "argp"
 import "fs"
+import "fs_ops"
+import "json"
 import "os"
 import "proc"
 import "rand"
@@ -22,6 +24,71 @@ struct MachineApply {
 fn machine_exit(w : World, code : Int, message : String) -> Result[Int, String] {
   let _ = os::stderr_write_str(w, "zan-updater: " + message + "\n")
   Ok(code)
+}
+
+fn is_valid_failure_stage(stage : String) -> Bool {
+  match stage {
+    "grant-sandbox"
+    | "swap"
+    | "delta-base"
+    | "delta-unpack"
+    | "acl-guard"
+    | "marker"
+    | "setup"
+    | "service"
+    | "busy"
+    | "uac"
+    | "conflict" => true
+    _ => false
+  }
+}
+
+fn machine_write_failure_stage(root : String, stage : String, code : Int, version : String) -> Unit {
+  // Never write to the installation directory when ACL guard failed (12/13) or
+  // the installer mutex was not acquired (4); those stages derive from exit code.
+  if root == "" || version == "" || !is_valid_failure_stage(stage) || code <= 0 ||
+  code == 4 || code == 12 || code == 13 { return }
+  let fields : Array[json::JsonField] = []
+  jf_s(fields, "stage", stage)
+  jf_i(fields, "code", code.to_int64())
+  jf_s(fields, "version", version)
+  let path = path_join(root, MACHINE_PUBLIC_STATUS_FILE)
+  let _ = fs_ops::write_file_atomic(path, (json::stringify(json::JsonValue::JObj(fields)) + "\n").to_bytes(), mode=420)
+}
+
+fn machine_clear_failure_stage(w : World, root : String) -> Unit {
+  if root == "" { return }
+  let _ = fs::remove_file(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE))
+}
+
+fn machine_read_failure_stage(w : World, root : String, expected_code : Int = 0, expected_version : String = "") -> String {
+  if root == "" || expected_code <= 0 || expected_version == "" { return "" }
+  let path = path_join(root, MACHINE_PUBLIC_STATUS_FILE)
+  if !win_regular(w, path) { return "" }
+  let raw = match read_text(w, path) {
+    Ok(text) => text
+    Err(_) => return ""
+  }
+  let fields = match parse_json_obj(raw) {
+    Ok(fs) => fs
+    Err(_) => return ""
+  }
+  let stage = match obj_str(fields, "stage") {
+    Ok(s) => s
+    Err(_) => return ""
+  }
+  if !is_valid_failure_stage(stage) { return "" }
+  let recorded_code = match obj_i64(fields, "code") {
+    Ok(c) => c.to_int()
+    Err(_) => return ""
+  }
+  if recorded_code != expected_code { return "" }
+  let recorded_ver = match obj_str(fields, "version") {
+    Ok(v) => v
+    Err(_) => return ""
+  }
+  if recorded_ver == "" || !machine_same(recorded_ver, expected_version) { return "" }
+  stage
 }
 
 fn machine_run_setup(w : World, exe : String) -> Result[Int, String] {
@@ -137,6 +204,10 @@ fn machine_apply_locked(
   }
   let _ = fs::remove_all(w, dir)
   let code = result?
+  if code == 15 && delta is None &&
+  machine_read_failure_stage(w, cfg.root, expected_code=code, expected_version=release.version) == "" {
+    machine_write_failure_stage(cfg.root, "setup", code, release.version)
+  }
   if code != 0 || delta is Some(_) { return Ok(code) }
   for delay in [0, 50, 100, 150, 200, 250, 300, 400, 550] {
     if delay > 0 { sleep_ms(w, delay) }
