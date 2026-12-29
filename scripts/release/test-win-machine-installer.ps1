@@ -778,7 +778,11 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 250
   }
-  Assert-True (-not (Test-Path $installDir)) "T10b: $installDir must be completely removed after uninstall"
+  if (Test-Path $installDir) {
+    $leftovers = @(Get-ChildItem -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $leftoverSummary = if ($leftovers.Count -gt 0) { $leftovers -join ", " } else { "(empty directory)" }
+    Assert-True $false "T10b: $installDir must be completely removed after uninstall; remaining: $leftoverSummary"
+  }
   Assert-True ($null -eq (Get-Service ZanUpdateService -ErrorAction SilentlyContinue)) "T10b: ZanUpdateService must be removed after uninstall"
   Assert-True (-not (Test-Path -LiteralPath $t5InboxDir)) "T10b: update inbox dir must be removed after uninstall"
   Assert-True (-not (Test-Path $uninstKey)) "T10b: HKLM Uninstall key must be removed"
