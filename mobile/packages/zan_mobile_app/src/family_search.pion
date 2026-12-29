@@ -75,7 +75,7 @@ fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
       let host = family_host(p.url)
       if !seen.contains(host) {
         seen.push(host)
-        out.push(mobile_core::PinnedSite::{ url: p.url, title: p.title })
+        out.push(mobile_core::PinnedSite::new(p.url, p.title))
       }
     }
   }
@@ -85,7 +85,7 @@ fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
       let host = family_host(t.url)
       if !seen.contains(host) {
         seen.push(host)
-        out.push(mobile_core::PinnedSite::{ url: t.url, title: family_host(t.url) })
+        out.push(mobile_core::PinnedSite::new(t.url, family_host(t.url)))
       }
     }
   }
