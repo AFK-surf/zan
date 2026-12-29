@@ -615,6 +615,29 @@ inline RedoDeleteFolderDecision PlanRedoDeleteFolder(
                                    : RedoDeleteFolderDecision::kDeleteNow;
 }
 
+enum class OpenTabsAfterPinAction {
+  kProceed,
+  kSkipTabCutShort,
+  kStopBatchCutShort,
+};
+
+// Decides how OpenTabsOfSpace reacts after SetTabPinned:
+// - browser/model changed -> cut short (`all_open = false`) and stop batch;
+// - same model, only this tab left -> cut short (`all_open = false`) so callers
+//   keep source tabs, but continue restoring remaining tabs in the record;
+// - otherwise -> proceed with placement and activation tracking.
+inline OpenTabsAfterPinAction DecideOpenTabsAfterPin(
+    bool same_browser_and_model,
+    bool tab_still_in_model) {
+  if (!same_browser_and_model) {
+    return OpenTabsAfterPinAction::kStopBatchCutShort;
+  }
+  if (!tab_still_in_model) {
+    return OpenTabsAfterPinAction::kSkipTabCutShort;
+  }
+  return OpenTabsAfterPinAction::kProceed;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_TAB_UNDO_POLICY_H_

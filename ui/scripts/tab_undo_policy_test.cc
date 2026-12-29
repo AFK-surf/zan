@@ -870,6 +870,54 @@ void TestDeleteFolderUndoAndRedo() {
   Check(zan::PlanRedoDeleteFolder(true, false) ==
             zan::RedoDeleteFolderDecision::kDeleteNow,
         "an empty folder is deleted again at once, as its menu does");
+
+  // OpenTabsOfSpace regression on [F (pinned), A, B]:
+  // 1) Same model, F leaves model during SetTabPinned -> cut_short=true
+  //    (all_open=false so migration keeps source tabs) AND A, B still restore.
+  // 2) Browser/model changes during SetTabPinned -> cut_short=true and stop.
+  auto run_open_tabs = [](bool same_target_on_f, bool f_in_model) {
+    struct Rec {
+      const char* name;
+      bool pinned;
+    };
+    const Rec recs[] = {{"F", true}, {"A", false}, {"B", false}};
+    bool cut_short = false;
+    std::vector<std::string> restored;
+    for (const auto& r : recs) {
+      if (r.pinned) {
+        const auto act =
+            zan::DecideOpenTabsAfterPin(same_target_on_f, f_in_model);
+        if (act == zan::OpenTabsAfterPinAction::kStopBatchCutShort) {
+          cut_short = true;
+          break;
+        }
+        if (act == zan::OpenTabsAfterPinAction::kSkipTabCutShort) {
+          cut_short = true;
+          continue;
+        }
+      }
+      restored.emplace_back(r.name);
+    }
+    return std::pair{cut_short, restored};
+  };
+  {
+    auto [cut, restored] = run_open_tabs(/*same_target_on_f=*/true,
+                                         /*f_in_model=*/false);
+    Check(cut && restored == std::vector<std::string>({"A", "B"}),
+          "same-model missing F sets all_open=false yet still restores A and B");
+  }
+  {
+    auto [cut, restored] = run_open_tabs(/*same_target_on_f=*/false,
+                                         /*f_in_model=*/false);
+    Check(cut && restored.empty(),
+          "target browser/model change cuts short and stops batch immediately");
+  }
+  {
+    auto [cut, restored] = run_open_tabs(/*same_target_on_f=*/true,
+                                         /*f_in_model=*/true);
+    Check(!cut && restored == std::vector<std::string>({"F", "A", "B"}),
+          "live target and F restore all tabs with all_open=true");
+  }
 }
 
 int main() {

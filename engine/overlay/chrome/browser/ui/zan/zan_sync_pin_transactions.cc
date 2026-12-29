@@ -24,6 +24,21 @@
 namespace zan {
 namespace {
 
+bool SidebarHasRegularProfile(const ZanInvarSidebar* sb) {
+  if (!sb) {
+    return false;
+  }
+  BrowserWindowInterface* active = sb->GetActiveBrowser();
+  Profile* prof = active ? active->GetProfile() : nullptr;
+  return prof && !prof->IsOffTheRecord() && !prof->IsGuestSession();
+}
+
+bool SidebarMatchesRegularProfile(const ZanInvarSidebar* sb,
+                                  const std::string& profile_id) {
+  return !profile_id.empty() && SidebarHasRegularProfile(sb) &&
+         sb->GetActiveProfileId() == profile_id;
+}
+
 std::map<std::string, std::deque<std::string>>& TombstoneReplacementOrder() {
   static base::NoDestructor<std::map<std::string, std::deque<std::string>>> ord;
   return *ord;
@@ -1072,7 +1087,7 @@ struct PinTxnHelpers {
         if (const uint64_t refresh_ep = AllocProfileReadEpoch(act.profile_id, 0);
             refresh_ep != 0) {
           for (const auto& sb : live) {
-            if (sb && sb->GetActiveProfileId() == act.profile_id) {
+            if (SidebarMatchesRegularProfile(sb.get(), act.profile_id)) {
               sb->RequestCoalescedProfileRead(act.profile_id, refresh_ep);
             }
           }
@@ -1081,7 +1096,7 @@ struct PinTxnHelpers {
     }
     if (act.schedule_sync) {
       for (const auto& sb : live) {
-        if (sb && sb->GetActiveProfileId() == act.profile_id &&
+        if (SidebarMatchesRegularProfile(sb.get(), act.profile_id) &&
             !dirty_holder_sidebars.contains(
                 reinterpret_cast<uintptr_t>(sb.get()))) {
           sb->SchedulePinSync();
@@ -1239,7 +1254,7 @@ struct PinTxnHelpers {
     }
     if (act.schedule_sync) {
       for (const auto& sb : live) {
-        if (sb && sb->GetActiveProfileId() == act.profile_id &&
+        if (SidebarMatchesRegularProfile(sb.get(), act.profile_id) &&
             scheduled_sidebars.insert(reinterpret_cast<uintptr_t>(sb.get()))
                 .second) {
           sb->SchedulePinSync();
@@ -1256,7 +1271,7 @@ struct PinTxnHelpers {
         ZanInvarSidebar::AdvanceUnboundCreateBarrierEpoch(act.profile_id);
     auto live = ZanInvarSidebar::CollectLiveSidebars();
     for (const auto& sb : live) {
-      if (!sb) {
+      if (!SidebarHasRegularProfile(sb.get())) {
         continue;
       }
       bool holds_pin = false;
@@ -1269,7 +1284,7 @@ struct PinTxnHelpers {
           }
         }
       }
-      if (sb->GetActiveProfileId() == act.profile_id || holds_pin) {
+      if (SidebarMatchesRegularProfile(sb.get(), act.profile_id) || holds_pin) {
         sb->pins_pending_verify_.insert({act.profile_id, act.pin_id});
       }
       if (sb->cached_favorites_profile_id_ == act.profile_id &&
@@ -1279,7 +1294,7 @@ struct PinTxnHelpers {
     }
     if (act.refresh_store) {
       for (const auto& sb : live) {
-        if (sb && sb->GetActiveProfileId() == act.profile_id) {
+        if (SidebarMatchesRegularProfile(sb.get(), act.profile_id)) {
           sb->RequestCoalescedProfileRead(act.profile_id, fail_epoch);
         }
       }
@@ -1991,7 +2006,7 @@ uint64_t ZanInvarSidebar::AdvanceUnboundCreateBarrierEpoch(
 
 bool ZanInvarSidebar::RequestCoalescedProfileRead(const std::string& profile_id,
                                                   uint64_t min_epoch) {
-  if (profile_id.empty() || GetActiveProfileId() != profile_id) {
+  if (!zan::SidebarMatchesRegularProfile(this, profile_id)) {
     return false;
   }
   const uint64_t barrier = GetUnboundCreateBarrierEpoch(profile_id);
@@ -2509,7 +2524,7 @@ void ZanInvarSidebar::FeedPinReconcilerReadback(
     }
     if (schedule_retry_sync) {
       for (const auto& sb : live) {
-        if (sb && sb->GetActiveProfileId() == profile_id) {
+        if (zan::SidebarMatchesRegularProfile(sb.get(), profile_id)) {
           sb->SchedulePinSync();
         }
       }
