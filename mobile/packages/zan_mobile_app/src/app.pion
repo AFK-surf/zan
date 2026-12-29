@@ -42,7 +42,7 @@ enum StartupOp {
   // (the last: the Space it was opened in, where a person had chosen one; else that of the saved state)
   OpenUrl(String, String, String, Int64, Option[String])
   SwitchSpace(String)
-  EditSpace(String, mobile_core::SpaceEdit)
+  EditSpace(String, mobile_core::SpaceEdit, Int64, Option[String], Option[Int], Int, Bool, Bool)
   MoveTab(String, String)
   CloseTab(String, Int64)
   UndoClose(Int64)
@@ -89,6 +89,7 @@ pub struct MobileAppState {
   priv state_load_gen : signals::Ref[Int]
   priv has_completed_state_load : signals::Ref[Bool]
   priv disk_deferred_invalidated : signals::Ref[Bool]
+  priv sync_invalidation_gen : signals::Ref[Int]
   priv pending_clear_envelope_accounts : Map[String, Int]
   priv inflight_clear_envelopes : Array[(Int, String)]
   priv inflight_pins_persist_clears : Array[(Int, Int, String, Int)]
@@ -108,6 +109,10 @@ pub struct MobileAppState {
   priv sync_requested_while_loading_pins : signals::Ref[Int]
   priv enqueued_deferred_unpins : Array[(String, String, Int64)]
   priv inflight_pins_persist_unpins : Array[(Int, Array[(String, String, Int64)])]
+  priv boot_auto_restored : signals::Ref[Bool]
+  priv mem_pre_token_space_edits : Array[(Int, mobile_core::DeferredSpaceEdit)]
+  priv enqueued_deferred_space_edits : Array[mobile_core::DeferredSpaceEdit]
+  priv inflight_pins_persist_spaces : Array[(Int, Array[mobile_core::DeferredSpaceEdit])]
   priv last_state_persist_error : signals::Ref[String]
   priv last_pins_persist_error : signals::Ref[String]
   priv last_token_persist_error : signals::Ref[String]
@@ -166,6 +171,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     state_load_gen: signals::ref_new(0),
     has_completed_state_load: signals::ref_new(false),
     disk_deferred_invalidated: signals::ref_new(false),
+    sync_invalidation_gen: signals::ref_new(0),
     pending_clear_envelope_accounts: Map::new(),
     inflight_clear_envelopes: [],
     inflight_pins_persist_clears: [],
@@ -184,6 +190,10 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     sync_requested_while_loading_pins: signals::ref_new(0),
     enqueued_deferred_unpins: [],
     inflight_pins_persist_unpins: [],
+    boot_auto_restored: signals::ref_new(false),
+    mem_pre_token_space_edits: [],
+    enqueued_deferred_space_edits: [],
+    inflight_pins_persist_spaces: [],
     last_state_persist_error: signals::ref_new(""),
     last_pins_persist_error: signals::ref_new(""),
     last_token_persist_error: signals::ref_new(""),
@@ -1082,16 +1092,25 @@ pub fn MobileAppState::edit_space(self : MobileAppState, id : String, edit : mob
   let seen = fn() -> Option[(String, String, mobile_core::SpacePalette)] { for x in self.space_store.v.spaces { if x.id == id { return Some((x.title, x.icon_key, x.palette)) } }; None }
   let was = seen()
   if !self.space_store.v.edit_space(id, edit) { return false }
-  if edit is mobile_core::SpaceEdit::Title(_) {
-    let acc = match self.sync_ctrl.v { Some(c) => c.persistent_account_key(); None => None }
-    self.space_store.v.record_title_edit(id, self.now(), account_id=acc)
+  let changed = seen() != was
+  let ts = self.now()
+  let acc = match self.sync_ctrl.v { Some(c) => c.persistent_account_key(); None => None }
+  let orig_epoch = match self.sync_ctrl.v {
+    Some(c) if self.manager.v.settings.sync_feature_enabled && c.is_signed_in() => Some(c.session_epoch())
+    _ => None
+  }
+  if changed {
+    self.space_store.v.record_title_edit(id, ts, account_id=acc)
     if self.sync_ctrl.v is Some(c) && c.is_sync_in_flight() {
       self.sync_inflight_title_edited.set(id, true)
     }
+    if !self.is_buffering_startup() {
+      self.enqueue_space_sync_edit(id, edit, ts)
+    }
   }
   // (what is chosen while the saved Spaces are still read is kept though it is what stands here now: they may say otherwise)
-  if seen() == was && !self.is_buffering_startup() { return true }
-  self.note_normal_change(StartupOp::EditSpace(id, edit))
+  if !changed && !self.is_buffering_startup() { return true }
+  self.note_normal_change(StartupOp::EditSpace(id, edit, ts, acc, orig_epoch, self.sync_invalidation_gen.v, changed, self.manager.v.settings.sync_feature_enabled))
   self.bump_space()
   true
 }
@@ -1284,8 +1303,14 @@ pub fn MobileAppState::sync_feature_enabled(self : MobileAppState) -> Bool {
 
 fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_enabled : Bool, next_enabled : Bool) -> Unit {
   if !next_enabled {
-    if prev_enabled && !self.has_completed_state_load.v { self.disk_deferred_invalidated.v = true }
-    self.clear_deferred_unpin_tombstones()
+    if prev_enabled {
+      self.sync_invalidation_gen.v += 1
+      self.boot_auto_restored.v = false
+      self.mem_pre_token_space_edits.clear()
+      if !self.has_completed_state_load.v { self.disk_deferred_invalidated.v = true }
+      self.clear_deferred_unpin_tombstones()
+      self.clear_deferred_space_edits()
+    }
     self.sync_inflight_title_edited.clear()
     self.sync_requested_while_loading_pins.v = 0
     let has_worker = match self.sync_ctrl.v { Some(c) => c.has_worker(); None => false }
@@ -1324,9 +1349,15 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
 }
 
 pub fn MobileAppState::set_sync_feature_enabled(self : MobileAppState, enabled : Bool) -> Unit {
-  if !enabled && !self.has_completed_state_load.v {
-    self.disk_deferred_invalidated.v = true
-    self.clear_deferred_unpin_tombstones()
+  if !enabled {
+    self.sync_invalidation_gen.v += 1
+    self.boot_auto_restored.v = false
+    self.mem_pre_token_space_edits.clear()
+    if !self.has_completed_state_load.v {
+      self.disk_deferred_invalidated.v = true
+      self.clear_deferred_unpin_tombstones()
+      self.clear_deferred_space_edits()
+    }
   }
   if self.is_buffering_startup() || self.manager.v.settings.sync_feature_enabled != enabled {
     self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, sync_feature_enabled: enabled } })
@@ -1451,9 +1482,15 @@ fn MobileAppState::apply_auth_callback_decision(self : MobileAppState, dec : mob
       self.sync_requested_while_loading_pins.v = 0
       self.enqueued_deferred_unpins.clear()
       self.inflight_pins_persist_unpins.clear()
+      self.enqueued_deferred_space_edits.clear()
+      self.inflight_pins_persist_spaces.clear()
+      self.sync_invalidation_gen.v += 1
+      self.boot_auto_restored.v = false
+      self.mem_pre_token_space_edits.clear()
       if self.sync_ctrl.v is Some(ctrl) {
         self.isolate_sync_pin_metadata(ctrl.persistent_account_key())
         self.apply_deferred_unpin_tombstones(ctrl)
+        self.apply_deferred_space_edits(ctrl)
       }
       self.persist_sync_tokens(clear_if_unpersistable=true)
       let _ = self.request_pending_pins_load()
@@ -1689,6 +1726,8 @@ pub fn MobileAppState::attach_sync_controller(self : MobileAppState, ctrl : Mobi
   self.sync_ctrl.v = Some(ctrl)
   self.pins_load_phase.v = PinsLoadPhase::Idle
   self.auto_restore_eligible.v = true
+  self.boot_auto_restored.v = false
+  self.mem_pre_token_space_edits.clear()
   self.tokens_load_in_flight_epoch.v = -1
   self.last_pins_persist_error.v = ""
   self.last_token_persist_error.v = ""
@@ -1830,6 +1869,7 @@ fn MobileAppState::persist_pending_pins_if_ready(self : MobileAppState) -> Unit 
   let cg = self.ctrl_gen.v
   let is_clear = !ctrl.store.has_persisted_sync_state()
   let covered = if is_clear { [] } else { self.covered_deferred_unpins(ctrl) }
+  let covered_sp = if is_clear { [] } else { self.covered_deferred_space_edits(ctrl) }
   let min_cgen = self.pending_clear_envelope_accounts.get(acc).unwrap_or(0)
   let ok = if is_clear {
     w.send(PersistCmd::ClearPendingPins(cg, ep, fk, acc, ctrl.store.device_id, 0))
@@ -1839,6 +1879,7 @@ fn MobileAppState::persist_pending_pins_if_ready(self : MobileAppState) -> Unit 
   if ok {
     if !is_clear && min_cgen > 0 { self.inflight_pins_persist_clears.push((cg, ep, acc, min_cgen)) }
     self.inflight_pins_persist_unpins.push((ep, covered))
+    self.inflight_pins_persist_spaces.push((ep, covered_sp))
   } else { self.last_pins_persist_error.v = "persist worker closed"; self.bump_sync() }
 }
 
@@ -1852,6 +1893,7 @@ fn MobileAppState::persist_pending_pins_mutation(self : MobileAppState) -> Unit 
     _ => return
   }
   let covered = self.covered_deferred_unpins(ctrl)
+  let covered_sp = self.covered_deferred_space_edits(ctrl)
   let min_cgen = self.pending_clear_envelope_accounts.get(acc).unwrap_or(0)
   let ok = w.send(PersistCmd::MergePendingPins(self.ctrl_gen.v, ep, fk, acc, ctrl.store.device_id, ctrl.store.encode_pending_pins_envelope(acc), min_cgen))
   if ok {
@@ -1859,6 +1901,7 @@ fn MobileAppState::persist_pending_pins_mutation(self : MobileAppState) -> Unit 
       self.inflight_pins_persist_clears.push((self.ctrl_gen.v, ep, acc, min_cgen))
     }
     self.inflight_pins_persist_unpins.push((ep, covered))
+    self.inflight_pins_persist_spaces.push((ep, covered_sp))
   } else {
     self.last_pins_persist_error.v = "persist worker closed"
     self.bump_sync()
@@ -1881,12 +1924,20 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           self.startup_search_intent.v = false
           let had_ops = self.startup_ops.length() > 0
           let mut has_nav_op = false
-          for op in self.startup_ops {
+          let ops : Array[StartupOp] = []
+          for op in self.startup_ops { ops.push(op) }
+          self.startup_ops.clear()
+          for op in ops {
             if op is StartupOp::OpenUrl(_, _, _, _, _) || op is StartupOp::UndoArchive(_, _) || op is StartupOp::SelectTab(_, _) {
               has_nav_op = true
+            } else if op is StartupOp::EditSpace(sid, edit, orig_ts, orig_acc, orig_epoch, inv_gen, mem_changed, enabled_at_edit) {
+              self.settle_startup_space_edit(sid, edit, orig_ts, orig_acc, orig_epoch, inv_gen, mem_changed && enabled_at_edit)
             }
           }
-          self.startup_ops.clear()
+          let mut migrated_pre = false
+          if self.boot_auto_restored.v && self.sync_ctrl.v is Some(ctrl) && ctrl.is_signed_in() {
+            migrated_pre = self.migrate_mem_pre_token_space_edits(ctrl)
+          }
           if !self.manager.v.incognito_mode && !has_nav_op {
             if user_chose_tab {
               let chosen = self.shell_tab.untracked()
@@ -1918,9 +1969,9 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           }
           if self.manager.v.settings.sync_feature_enabled { let _ = self.ensure_sync_worker() }
           let _ = self.dispatch_pending_sync_followup()
-          if had_ops {
+          if had_ops || migrated_pre {
             let snap = self.encode_normal_snapshot()
-            if snap != mobile_core::MobileSpaceStore::new().snapshot_json() { self.persist_normal_snapshot(snap) }
+            if migrated_pre || snap != mobile_core::MobileSpaceStore::new().snapshot_json() { self.persist_normal_snapshot(snap) }
           }
           if self.find_tab_id.v is Some(fid) && (self.manager.v.active_tab_id != Some(fid) || self.shell_tab.untracked() != 0 || !signals::untracked(fn() { self.can_find() })) {
             self.close_find()
@@ -1948,14 +1999,19 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             let prev_sync = self.manager.v.settings.sync_feature_enabled
             let disk_deferred_invalidated = self.disk_deferred_invalidated.v
             self.disk_deferred_invalidated.v = false
-            let had_stale_disk_deferred = disk_deferred_invalidated && !restored_store.deferred_unpin_tombstones.is_empty()
+            let had_stale_disk_deferred = disk_deferred_invalidated && (!restored_store.deferred_unpin_tombstones.is_empty() || !restored_store.deferred_space_edits.is_empty())
             if disk_deferred_invalidated {
               restored_store.deferred_unpin_tombstones.clear()
+              restored_store.deferred_space_edits.clear()
             }
             let mem_deferred_unpins : Array[(String, String, Int64)] = []
+            let mem_deferred_spaces : Array[mobile_core::DeferredSpaceEdit] = []
             if self.sync_ctrl.v is Some(ctrl) && ctrl.is_signed_in() && ctrl.persistent_account_key() is Some(cur_acc) {
               for d in self.space_store.v.deferred_unpin_tombstones {
                 if d.0 == cur_acc { mem_deferred_unpins.push(d) }
+              }
+              for d in self.space_store.v.deferred_space_edits {
+                if d.account_id == cur_acc { mem_deferred_spaces.push(d) }
               }
             }
             let normal_ids : Array[String] = []
@@ -1969,6 +2025,9 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
               if !self.space_store.v.deferred_unpin_tombstones.contains(d) {
                 self.space_store.v.deferred_unpin_tombstones.push(d)
               }
+            }
+            for d in mem_deferred_spaces {
+              self.space_store.v.record_deferred_space_edit(d.account_id, d.space_id, d.updated_at_ms, title=d.title, icon=d.icon, color=d.color, title_ms=d.title_ms, icon_ms=d.icon_ms, color_ms=d.color_ms)
             }
             self.remember_regular_space()
             let saved = if self.startup_ops.length() > 0 || had_stale_disk_deferred { Some(self.encode_normal_snapshot()) } else { None }
@@ -1987,10 +2046,14 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
                   opened.push(t.id)
                 }
                 SwitchSpace(sid) => if self.space_store.v.switch_space(sid) { self.remember_regular_space() }
-                EditSpace(sid, edit) => {
-                  if self.space_store.v.edit_space(sid, edit) && edit is mobile_core::SpaceEdit::Title(_) {
-                    let acc = match self.sync_ctrl.v { Some(c) => c.persistent_account_key(); None => None }
-                    self.space_store.v.record_title_edit(sid, self.now(), account_id=acc)
+                EditSpace(sid, edit, orig_ts, orig_acc, orig_epoch, inv_gen, _, _) => {
+                  let seen_disk = fn() -> Option[(String, String, mobile_core::SpacePalette)] {
+                    for x in self.space_store.v.spaces { if x.id == sid { return Some((x.title, x.icon_key, x.palette)) } }
+                    None
+                  }
+                  let was_disk = seen_disk()
+                  if self.space_store.v.edit_space(sid, edit) {
+                    self.settle_startup_space_edit(sid, edit, orig_ts, orig_acc, orig_epoch, inv_gen, seen_disk() != was_disk)
                   }
                 }
                 MoveTab(orig, sid) => { let _ = self.space_store.v.move_tab(id_map.get(orig).unwrap_or(orig), sid) }
@@ -2080,15 +2143,20 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             self.space_store.v.set_app_in_background(was_bg)
             if was_bg && was_shield { self.space_store.v.arm_incognito_opaque_shield(true) }
             self.reconcile_sync_feature_change(prev_sync, self.manager.v.settings.sync_feature_enabled)
+            let mut migrated_pre = false
             if self.sync_ctrl.v is Some(ctrl) && ctrl.is_signed_in() {
               let _ = self.space_store.v.clear_sync_pin_metadata(keep_account_id=ctrl.persistent_account_key())
+              if self.boot_auto_restored.v { migrated_pre = self.migrate_mem_pre_token_space_edits(ctrl) }
               self.apply_deferred_unpin_tombstones(ctrl)
+              self.apply_deferred_space_edits(ctrl)
             }
             let _ = self.dispatch_pending_sync_followup()
             // (into Incognito and out again, or back where it was: nothing to save)
             if saved is Some(before) {
               let after = self.encode_normal_snapshot()
-              if after != before || had_stale_disk_deferred { self.persist_normal_snapshot(after) }
+              if after != before || had_stale_disk_deferred || migrated_pre { self.persist_normal_snapshot(after) }
+            } else if migrated_pre {
+              self.persist_normal_snapshot(self.encode_normal_snapshot())
             }
             if self.find_tab_id.v is Some(fid) && (self.manager.v.active_tab_id != Some(fid) || self.shell_tab.untracked() != 0 || !signals::untracked(fn() { self.can_find() })) {
               self.close_find()
@@ -2105,6 +2173,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         self.flush_pending_envelope_clears(ctrl)
         if ctrl.is_signed_in() {
           self.apply_deferred_unpin_tombstones(ctrl)
+          self.apply_deferred_space_edits(ctrl)
           if self.pins_load_phase.v == PinsLoadPhase::Idle {
             let _ = self.request_pending_pins_load()
           }
@@ -2249,9 +2318,19 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         for r in rest { self.inflight_pins_persist_unpins.push(r) }
         if head.0 == ep { covered = head.1; break }
       }
+      let mut covered_sp : Array[mobile_core::DeferredSpaceEdit] = []
+      while !self.inflight_pins_persist_spaces.is_empty() {
+        let head = self.inflight_pins_persist_spaces[0]
+        let rest : Array[(Int, Array[mobile_core::DeferredSpaceEdit])] = []
+        for i in 1..<self.inflight_pins_persist_spaces.length() { rest.push(self.inflight_pins_persist_spaces[i]) }
+        self.inflight_pins_persist_spaces.clear()
+        for r in rest { self.inflight_pins_persist_spaces.push(r) }
+        if head.0 == ep { covered_sp = head.1; break }
+      }
       match res {
         Ok(_) => {
           self.confirm_deferred_unpins(covered)
+          self.confirm_deferred_space_edits(covered_sp)
           if settled_acc is Some(acc) && c.persistent_account_key() == Some(acc) && self.pins_load_phase.v == PinsLoadPhase::Failed {
             self.pins_load_phase.v = PinsLoadPhase::Ready(ep)
             if self.pending_clear_envelope_accounts.is_empty() { self.last_pins_persist_error.v = "" }
@@ -2273,18 +2352,33 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         Ok(Some(raw)) => {
           if zan_sync_core::parse_stored_tokens(raw) is Ok(tokens) {
             let _ = ctrl.restore_stored_tokens(tokens, self.now())
+            self.boot_auto_restored.v = true
             self.enqueued_deferred_unpins.clear()
             self.inflight_pins_persist_unpins.clear()
+            self.enqueued_deferred_space_edits.clear()
+            self.inflight_pins_persist_spaces.clear()
             self.isolate_sync_pin_metadata(ctrl.persistent_account_key())
+            if self.has_completed_state_load.v {
+              let _ = self.migrate_mem_pre_token_space_edits(ctrl)
+            }
             self.apply_deferred_unpin_tombstones(ctrl)
+            self.apply_deferred_space_edits(ctrl)
             self.pins_load_phase.v = PinsLoadPhase::Idle
             self.sync_requested_while_loading_pins.v = 0
             let _ = self.request_pending_pins_load()
             self.bump_sync()
+          } else {
+            self.boot_auto_restored.v = false
+            self.mem_pre_token_space_edits.clear()
           }
         }
-        Ok(None) => ()
+        Ok(None) => {
+          self.boot_auto_restored.v = false
+          self.mem_pre_token_space_edits.clear()
+        }
         Err(e) => {
+          self.boot_auto_restored.v = false
+          self.mem_pre_token_space_edits.clear()
           self.last_token_persist_error.v = e
           self.bump_sync()
         }
@@ -2405,6 +2499,290 @@ fn MobileAppState::apply_deferred_unpin_tombstones(self : MobileAppState, ctrl :
   if applied { self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural); self.persist_pending_pins_mutation() }
 }
 
+fn space_edit_sparse_fields(
+  sp : mobile_core::MobileSpace,
+  edit : mobile_core::SpaceEdit,
+) -> (Option[String], Option[String], Option[String]) {
+  match edit {
+    mobile_core::SpaceEdit::Title(_) => (Some(sp.title), None, None)
+    mobile_core::SpaceEdit::Icon(_) => (None, mobile_core::space_icon_to_wire(sp.icon_key), None)
+    mobile_core::SpaceEdit::Theme(_) => (None, None, mobile_core::space_theme_key(sp.palette))
+  }
+}
+
+fn space_owned_by_account(sp : mobile_core::MobileSpace, cur_acc : Option[String]) -> Bool {
+  match sp.sync_account_id {
+    Some(owner) => cur_acc == Some(owner)
+    None => true
+  }
+}
+
+fn MobileAppState::clear_deferred_space_edits(self : MobileAppState) -> Unit {
+  self.mem_pre_token_space_edits.clear()
+  self.enqueued_deferred_space_edits.clear()
+  self.inflight_pins_persist_spaces.clear()
+  let had_def = !self.space_store.v.deferred_space_edits.is_empty()
+  self.space_store.v.deferred_space_edits.clear()
+  if had_def && !self.is_buffering_startup() { self.persist_normal_state() }
+}
+
+fn pending_space_edit_covers_field(pend_field : Option[(String, Int64)], expected : Option[String], ts : Int64) -> Bool {
+  match (expected, pend_field) {
+    (None, _) => false
+    (Some(v), Some((pv, pts))) => pv == v && pts >= ts
+    (Some(_), None) => false
+  }
+}
+
+fn subtract_deferred_space_edit(
+  cur : mobile_core::DeferredSpaceEdit,
+  rem : mobile_core::DeferredSpaceEdit,
+) -> Option[mobile_core::DeferredSpaceEdit] {
+  if cur.account_id != rem.account_id || cur.space_id != rem.space_id { return Some(cur) }
+  let (nt, ntms) = match (cur.title, rem.title) {
+    (Some(cv), Some(rv)) if cv == rv && cur.title_ms <= rem.title_ms => (None, 0L)
+    _ => (cur.title, cur.title_ms)
+  }
+  let (ni, nims) = match (cur.icon, rem.icon) {
+    (Some(cv), Some(rv)) if cv == rv && cur.icon_ms <= rem.icon_ms => (None, 0L)
+    _ => (cur.icon, cur.icon_ms)
+  }
+  let (nc, ncms) = match (cur.color, rem.color) {
+    (Some(cv), Some(rv)) if cv == rv && cur.color_ms <= rem.color_ms => (None, 0L)
+    _ => (cur.color, cur.color_ms)
+  }
+  if nt.is_none() && ni.is_none() && nc.is_none() { return None }
+  let mut max_ts = ntms
+  if nims > max_ts { max_ts = nims }
+  if ncms > max_ts { max_ts = ncms }
+  Some(mobile_core::DeferredSpaceEdit::{
+    account_id: cur.account_id, space_id: cur.space_id,
+    title: nt, title_ms: ntms, icon: ni, icon_ms: nims, color: nc, color_ms: ncms,
+    updated_at_ms: max_ts,
+  })
+}
+
+fn MobileAppState::covered_deferred_space_edits(self : MobileAppState, ctrl : MobileAuthSyncController) -> Array[mobile_core::DeferredSpaceEdit] {
+  let out : Array[mobile_core::DeferredSpaceEdit] = []
+  guard ctrl.persistent_account_key() is Some(acc) && !self.space_store.v.deferred_space_edits.is_empty() else { return out }
+  let pending = ctrl.store.pending_space_edits()
+  for item in self.space_store.v.deferred_space_edits {
+    if item.account_id == acc {
+      for p in pending {
+        if p.id == item.space_id {
+          let ct = if pending_space_edit_covers_field(p.name, item.title, item.title_ms) { item.title } else { None }
+          let ci = if pending_space_edit_covers_field(p.icon, item.icon, item.icon_ms) { item.icon } else { None }
+          let cc = if pending_space_edit_covers_field(p.color, item.color, item.color_ms) { item.color } else { None }
+          if ct.is_some() || ci.is_some() || cc.is_some() {
+            let tms = if ct.is_some() { item.title_ms } else { 0L }
+            let ims = if ci.is_some() { item.icon_ms } else { 0L }
+            let cms = if cc.is_some() { item.color_ms } else { 0L }
+            let mut mts = tms
+            if ims > mts { mts = ims }
+            if cms > mts { mts = cms }
+            out.push(mobile_core::DeferredSpaceEdit::{
+              account_id: acc, space_id: item.space_id,
+              title: ct, title_ms: tms, icon: ci, icon_ms: ims, color: cc, color_ms: cms,
+              updated_at_ms: mts,
+            })
+          }
+          break
+        }
+      }
+    }
+  }
+  out
+}
+
+fn MobileAppState::confirm_deferred_space_edits(self : MobileAppState, confirmed : Array[mobile_core::DeferredSpaceEdit]) -> Unit {
+  if confirmed.is_empty() { return }
+  let apply_list = fn(list : Array[mobile_core::DeferredSpaceEdit]) -> Bool {
+    let kept : Array[mobile_core::DeferredSpaceEdit] = []
+    let mut changed = false
+    for item in list {
+      let mut cur_opt : Option[mobile_core::DeferredSpaceEdit] = Some(item)
+      for c in confirmed {
+        if cur_opt is Some(cur) { cur_opt = subtract_deferred_space_edit(cur, c) }
+      }
+      match cur_opt {
+        Some(rem) => { if rem != item { changed = true }; kept.push(rem) }
+        None => changed = true
+      }
+    }
+    if changed {
+      list.clear()
+      for item in kept { list.push(item) }
+    }
+    changed
+  }
+  if apply_list(self.space_store.v.deferred_space_edits) && !self.is_buffering_startup() {
+    self.persist_normal_state()
+  }
+  let _ = apply_list(self.enqueued_deferred_space_edits)
+}
+
+fn MobileAppState::enqueue_space_sync_edit(self : MobileAppState, space_id : String, edit : mobile_core::SpaceEdit, ts : Int64) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled || space_id == "" || space_id == mobile_core::INCOGNITO_SPACE_ID || ts <= 0L { return }
+  guard self.sync_ctrl.v is Some(ctrl) else { return }
+  if ctrl.store.is_space_incognito(space_id) { return }
+  let mut found : Option[mobile_core::MobileSpace] = None
+  for sp in self.space_store.v.spaces { if sp.id == space_id && !sp.is_incognito() { found = Some(sp); break } }
+  let sp = match found { Some(s) => s; None => return }
+  let (title, icon, color) = space_edit_sparse_fields(sp, edit)
+  if title.is_none() && icon.is_none() && color.is_none() { return }
+  if ctrl.is_signed_in() {
+    let cur_acc = ctrl.persistent_account_key()
+    if !space_owned_by_account(sp, cur_acc) { return }
+    match cur_acc {
+      Some(acc) => {
+        self.space_store.v.record_deferred_space_edit(acc, sp.id, ts, title~, icon~, color~)
+        if !self.is_buffering_startup() { self.persist_normal_state() }
+        if mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_err() { let _ = self.request_device_id_load() }
+        self.apply_deferred_space_edits(ctrl)
+      }
+      None => if mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_ok() {
+        if ctrl.store.upsert_space_edit(sp.id, ts, name=title, icon_wire=icon, color=color).is_ok() {
+          self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
+          self.bump_sync()
+        }
+      }
+    }
+  } else if (self.tokens_load_in_flight_epoch.v == ctrl.session_epoch() || self.auto_restore_eligible.v) && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle {
+    self.record_mem_pre_token_space_edit(sp.id, ts, title~, icon~, color~)
+  }
+}
+
+fn MobileAppState::record_mem_pre_token_space_edit(
+  self : MobileAppState,
+  space_id : String,
+  ts : Int64,
+  title~ : Option[String] = None,
+  icon~ : Option[String] = None,
+  color~ : Option[String] = None,
+) -> Unit {
+  if space_id == "" || space_id == mobile_core::INCOGNITO_SPACE_ID || ts <= 0L { return }
+  if title.is_none() && icon.is_none() && color.is_none() { return }
+  self.mem_pre_token_space_edits.push((
+    self.sync_invalidation_gen.v,
+    mobile_core::DeferredSpaceEdit::{
+      account_id: "", space_id,
+      title, title_ms: if title.is_some() { ts } else { 0L },
+      icon, icon_ms: if icon.is_some() { ts } else { 0L },
+      color, color_ms: if color.is_some() { ts } else { 0L },
+      updated_at_ms: ts,
+    },
+  ))
+}
+
+fn MobileAppState::settle_startup_space_edit(
+  self : MobileAppState,
+  sid : String,
+  edit : mobile_core::SpaceEdit,
+  orig_ts : Int64,
+  orig_acc : Option[String],
+  orig_epoch : Option[Int],
+  inv_gen : Int,
+  effective_change : Bool,
+) -> Unit {
+  let eff_acc = match orig_acc {
+    Some(a) => Some(a)
+    None => if self.boot_auto_restored.v {
+      match self.sync_ctrl.v { Some(c) => c.persistent_account_key(); None => None }
+    } else { None }
+  }
+  self.space_store.v.record_title_edit(sid, orig_ts, account_id=eff_acc)
+  if !effective_change || !self.manager.v.settings.sync_feature_enabled || inv_gen != self.sync_invalidation_gen.v {
+    return
+  }
+  match self.sync_ctrl.v {
+    Some(ctrl) if ctrl.is_signed_in() => {
+      let allow = match orig_acc {
+        Some(a) => ctrl.persistent_account_key() == Some(a) && orig_epoch == Some(ctrl.session_epoch())
+        None => self.boot_auto_restored.v
+      }
+      if allow { self.enqueue_space_sync_edit(sid, edit, orig_ts) }
+    }
+    _ => if orig_acc.is_none() && (self.auto_restore_eligible.v || self.tokens_load_in_flight_epoch.v != -1) {
+      for sp in self.space_store.v.spaces {
+        if sp.id == sid && !sp.is_incognito() {
+          let (t, ic, co) = space_edit_sparse_fields(sp, edit)
+          self.record_mem_pre_token_space_edit(sid, orig_ts, title=t, icon=ic, color=co)
+          break
+        }
+      }
+    }
+  }
+}
+
+fn MobileAppState::migrate_mem_pre_token_space_edits(self : MobileAppState, ctrl : MobileAuthSyncController) -> Bool {
+  if self.mem_pre_token_space_edits.is_empty() { return false }
+  let pre : Array[(Int, mobile_core::DeferredSpaceEdit)] = []
+  for item in self.mem_pre_token_space_edits { pre.push(item) }
+  self.mem_pre_token_space_edits.clear()
+  let cur_gen = self.sync_invalidation_gen.v
+  let cur_acc = ctrl.persistent_account_key()
+  let mut migrated = false
+  if cur_acc is Some(acc) {
+    for entry in pre {
+      if entry.0 != cur_gen { continue }
+      let item = entry.1
+      if ctrl.store.is_space_incognito(item.space_id) { continue }
+      for sp in self.space_store.v.spaces {
+        if sp.id == item.space_id && !sp.is_incognito() && space_owned_by_account(sp, cur_acc) {
+          self.space_store.v.record_title_edit(sp.id, item.updated_at_ms, account_id=cur_acc)
+          self.space_store.v.record_deferred_space_edit(acc, sp.id, item.updated_at_ms, title=item.title, icon=item.icon, color=item.color, title_ms=item.title_ms, icon_ms=item.icon_ms, color_ms=item.color_ms)
+          migrated = true
+          break
+        }
+      }
+    }
+  }
+  if migrated && !self.is_buffering_startup() { self.persist_normal_state() }
+  migrated
+}
+
+fn MobileAppState::apply_deferred_space_edits(self : MobileAppState, ctrl : MobileAuthSyncController) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled || !ctrl.is_signed_in() { return }
+  let cur_acc = ctrl.persistent_account_key()
+  if self.space_store.v.deferred_space_edits.is_empty() { return }
+  let acc = match cur_acc { Some(a) => a; None => { self.clear_deferred_space_edits(); return } }
+  let kept : Array[mobile_core::DeferredSpaceEdit] = []
+  let mut dropped = false
+  for item in self.space_store.v.deferred_space_edits {
+    if item.account_id == acc { kept.push(item) } else { dropped = true }
+  }
+  if dropped {
+    self.space_store.v.deferred_space_edits.clear()
+    for item in kept { self.space_store.v.deferred_space_edits.push(item) }
+    if !self.is_buffering_startup() { self.persist_normal_state() }
+  }
+  if self.space_store.v.deferred_space_edits.is_empty() || mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_err() { return }
+  let mut applied = false
+  for item in self.space_store.v.deferred_space_edits {
+    if ctrl.store.is_space_incognito(item.space_id) { continue }
+    let mut allowed = true
+    for sp in self.space_store.v.spaces {
+      if sp.id == item.space_id { allowed = !sp.is_incognito() && space_owned_by_account(sp, cur_acc); break }
+    }
+    if !allowed { continue }
+    let mut ok_any = false
+    if item.title is Some(t) && item.title_ms > 0L && ctrl.store.upsert_space_edit(item.space_id, item.title_ms, name=Some(t)).is_ok() { ok_any = true }
+    if item.icon is Some(ic) && item.icon_ms > 0L && ctrl.store.upsert_space_edit(item.space_id, item.icon_ms, icon_wire=Some(ic)).is_ok() { ok_any = true }
+    if item.color is Some(co) && item.color_ms > 0L && ctrl.store.upsert_space_edit(item.space_id, item.color_ms, color=Some(co)).is_ok() { ok_any = true }
+    if ok_any {
+      let mut seen = false
+      for e in self.enqueued_deferred_space_edits { if e == item { seen = true; break } }
+      if !seen { self.enqueued_deferred_space_edits.push(item) }
+      applied = true
+    }
+  }
+  if applied {
+    self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
+    self.persist_pending_pins_mutation()
+    self.bump_sync()
+  }
+}
+
 fn MobileAppState::consume_deferred_sync_after_pins_ready(self : MobileAppState, ctrl : MobileAuthSyncController) -> Unit {
   let mode = self.sync_requested_while_loading_pins.v
   self.sync_requested_while_loading_pins.v = 0
@@ -2517,8 +2895,14 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       self.sync_requested_while_loading_pins.v = 0
       self.enqueued_deferred_unpins.clear()
       self.inflight_pins_persist_unpins.clear()
+      self.enqueued_deferred_space_edits.clear()
+      self.inflight_pins_persist_spaces.clear()
+      self.sync_invalidation_gen.v += 1
+      self.boot_auto_restored.v = false
+      self.mem_pre_token_space_edits.clear()
       self.isolate_sync_pin_metadata(ctrl.persistent_account_key())
       self.apply_deferred_unpin_tombstones(ctrl)
+      self.apply_deferred_space_edits(ctrl)
       self.persist_sync_tokens(clear_if_unpersistable=true)
       let _ = self.request_pending_pins_load()
     }
@@ -2538,11 +2922,67 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
         }
         self.confirm_deferred_unpins(acked)
       }
+      if !self.enqueued_deferred_space_edits.is_empty() && ctrl.persistent_account_key() is Some(acc) {
+        let pending_sp = ctrl.store.pending_space_edits()
+        let acked_sp : Array[mobile_core::DeferredSpaceEdit] = []
+        for item in self.enqueued_deferred_space_edits {
+          if item.account_id == acc {
+            let mut pend_opt : Option[mobile_core::PendingSpaceEdit] = None
+            for p in pending_sp { if p.id == item.space_id { pend_opt = Some(p); break } }
+            let (at, ai, ac) = match pend_opt {
+              None => (item.title, item.icon, item.color)
+              Some(p) => (
+                if item.title.is_some() && !pending_space_edit_covers_field(p.name, item.title, item.title_ms) { item.title } else { None },
+                if item.icon.is_some() && !pending_space_edit_covers_field(p.icon, item.icon, item.icon_ms) { item.icon } else { None },
+                if item.color.is_some() && !pending_space_edit_covers_field(p.color, item.color, item.color_ms) { item.color } else { None },
+              )
+            }
+            if at.is_some() || ai.is_some() || ac.is_some() {
+              let tms = if at.is_some() { item.title_ms } else { 0L }
+              let ims = if ai.is_some() { item.icon_ms } else { 0L }
+              let cms = if ac.is_some() { item.color_ms } else { 0L }
+              let mut mts = tms
+              if ims > mts { mts = ims }
+              if cms > mts { mts = cms }
+              acked_sp.push(mobile_core::DeferredSpaceEdit::{
+                account_id: acc, space_id: item.space_id,
+                title: at, title_ms: tms, icon: ai, icon_ms: ims, color: ac, color_ms: cms,
+                updated_at_ms: mts,
+              })
+            }
+          }
+        }
+        self.confirm_deferred_space_edits(acked_sp)
+      }
       self.persist_pending_pins_if_ready()
+      let pend_space_fields : Map[String, (Bool, Bool, Bool)] = Map::new()
+      let mark_pend = fn(sid : String, hn : Bool, hi : Bool, hc : Bool) {
+        let prev = pend_space_fields.get(sid).unwrap_or((false, false, false))
+        pend_space_fields.set(sid, (prev.0 || hn, prev.1 || hi, prev.2 || hc))
+      }
+      for p in ctrl.store.pending_space_edits() { mark_pend(p.id, p.name.is_some(), p.icon.is_some(), p.color.is_some()) }
+      if ctrl.persistent_account_key() is Some(acc) {
+        for d in self.space_store.v.deferred_space_edits {
+          if d.account_id == acc { mark_pend(d.space_id, d.title.is_some(), d.icon.is_some(), d.color.is_some()) }
+        }
+      }
+      let cur_inv_gen = self.sync_invalidation_gen.v
+      for pt in self.mem_pre_token_space_edits {
+        if pt.0 == cur_inv_gen {
+          let d = pt.1
+          mark_pend(d.space_id, d.title.is_some(), d.icon.is_some(), d.color.is_some())
+        }
+      }
+      let protected_title_ids = if ctrl.persistent_account_key().is_some() || mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_ok() {
+        Map::new()
+      } else {
+        self.sync_inflight_title_edited
+      }
       let projected = self.space_store.v.apply_synced_spaces_projection(
         ctrl.store.view,
         account_id=ctrl.persistent_account_key(),
-        protected_title_ids=self.sync_inflight_title_edited,
+        protected_title_ids=protected_title_ids,
+        pending_space_fields=Some(pend_space_fields),
       )
       self.sync_inflight_title_edited.clear()
       if projected {
@@ -2583,6 +3023,13 @@ pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, tit
   let mut bound_pid : Option[String] = None
   for sp in self.space_store.v.spaces {
     if sp.id == space_id {
+      if !space_owned_by_account(sp, ctrl.persistent_account_key()) {
+        if self.space_store.v.pin_site(space_id, url, title) {
+          if !self.is_buffering_startup() { self.persist_normal_state() }
+          self.bump_space()
+        }
+        return Ok("")
+      }
       for p in sp.pinned_sites {
         if p.url == clean_url && p.sync_account_id == ctrl.persistent_account_key() && p.sync_pin_id is Some(pid) && pid != "" {
           bound_pid = Some(pid)
@@ -2699,12 +3146,16 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let pre_acc = ctrl.persistent_account_key()
   let _ = ctrl.sign_out()
+  self.sync_invalidation_gen.v += 1
   if !self.has_completed_state_load.v { self.disk_deferred_invalidated.v = true }
   self.sync_auth_notice.v = ""
   self.pins_load_phase.v = PinsLoadPhase::Idle
   self.auto_restore_eligible.v = false
+  self.boot_auto_restored.v = false
+  self.mem_pre_token_space_edits.clear()
   self.tokens_load_in_flight_epoch.v = -1
   self.clear_deferred_unpin_tombstones()
+  self.clear_deferred_space_edits()
   self.sync_inflight_title_edited.clear()
   self.sync_requested_while_loading_pins.v = 0
   self.isolate_sync_pin_metadata(None)

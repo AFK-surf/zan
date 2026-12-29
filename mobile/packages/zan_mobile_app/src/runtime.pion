@@ -81,6 +81,7 @@ pub struct SyncRequest {
   pub platform_wire : String
   pub tabs_json : String
   pub pending_pins_json : String
+  pub pending_space_edits_json : String
   pub pending_bookmarks_json : String
   pub pending_history_visits_json : String
   pub pending_history_deletes_json : String
@@ -107,6 +108,7 @@ pub struct SyncDonePayload {
   pub history_delete_buckets_json : String
   pub active_history_paths_json : String
   pub uploaded_pin_sigs_json : String
+  pub uploaded_space_sigs_json : String
   pub uploaded_bookmark_sigs_json : String
   pub uploaded_visit_ids_json : String
   pub uploaded_delete_keys_json : String
@@ -220,6 +222,8 @@ pub fn encode_sync_done_payload(worker_gen : Int, epoch : Int, sync_seq : Int, o
   for p in out.active_history_paths { ap_arr.push(json::JsonValue::JStr(p)) }
   let sig_arr : Array[json::JsonValue] = []
   for s in out.uploaded_pin_sigs { sig_arr.push(json::JsonValue::JArr([json::JsonValue::JStr(s.0), json::JsonValue::JStr(s.1)])) }
+  let sp_sig_arr : Array[json::JsonValue] = []
+  for s in out.uploaded_space_sigs { sp_sig_arr.push(json::JsonValue::JArr([json::JsonValue::JStr(s.0), json::JsonValue::JStr(s.1)])) }
   let bm_sig_arr : Array[json::JsonValue] = []
   for s in out.uploaded_bookmark_sigs { bm_sig_arr.push(json::JsonValue::JArr([json::JsonValue::JStr(s.0), json::JsonValue::JStr(s.1)])) }
   let v_id_arr : Array[json::JsonValue] = []
@@ -237,6 +241,7 @@ pub fn encode_sync_done_payload(worker_gen : Int, epoch : Int, sync_seq : Int, o
     history_delete_buckets_json: json::stringify(json::JsonValue::JArr(db_arr)),
     active_history_paths_json: json::stringify(json::JsonValue::JArr(ap_arr)),
     uploaded_pin_sigs_json: json::stringify(json::JsonValue::JArr(sig_arr)),
+    uploaded_space_sigs_json: json::stringify(json::JsonValue::JArr(sp_sig_arr)),
     uploaded_bookmark_sigs_json: json::stringify(json::JsonValue::JArr(bm_sig_arr)),
     uploaded_visit_ids_json: json::stringify(json::JsonValue::JArr(v_id_arr)),
     uploaded_delete_keys_json: json::stringify(json::JsonValue::JArr(d_key_arr)),
@@ -266,7 +271,7 @@ fn decode_str_list(raw : String, ctx : String) -> Result[Array[String], String] 
   Ok(out)
 }
 
-fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[(String, zan_sync_core::BookmarksDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Array[(String, String)], Array[String], Array[String], Array[String], Array[(String, Int64)], Map[String, (String, Int64)]), String] {
+fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[(String, zan_sync_core::BookmarksDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Array[(String, String)], Array[(String, String)], Array[String], Array[String], Array[String], Array[(String, Int64)], Map[String, (String, Int64)]), String] {
   let r_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
   for it in parse_jarr(p.remote_spaces_json, "remote_spaces")? {
     guard it is json::JsonValue::JArr(a) && a.length() == 2 && a[0] is json::JsonValue::JStr(id) else { return Err("bad remote_spaces") }
@@ -302,12 +307,13 @@ fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_s
   }
   let a_paths = decode_str_list(p.active_history_paths_json, "active_paths")?
   let u_sigs = decode_str_pairs(p.uploaded_pin_sigs_json, "pin_sigs")?
+  let u_sp_sigs = decode_str_pairs(p.uploaded_space_sigs_json, "space_sigs")?
   let u_bm_sigs = decode_str_pairs(p.uploaded_bookmark_sigs_json, "bm_sigs")?
   let u_vids = decode_str_list(p.uploaded_visit_ids_json, "visit_ids")?
   let u_dkeys = decode_str_list(p.uploaded_delete_keys_json, "delete_keys")?
   let incog_ids = decode_str_list(p.incognito_space_ids_json, "incognito_space_ids")?
   let self_incog = mobile_core::decode_self_incognito_spaces_pairs(p.self_incognito_spaces_json)?
-  Ok((r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, decode_cursors_json(p.history_cursors_json)?))
+  Ok((r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_sp_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, decode_cursors_json(p.history_cursors_json)?))
 }
 
 pub struct SyncWorkerGuard {
@@ -630,6 +636,7 @@ pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, n
     api_base: self.api_base, upload_base: self.upload_base,
     self_device_id: self.store.device_id, platform_wire: self.platform.to_wire(),
     tabs_json: encode_mobile_tabs_json(normal_tabs), pending_pins_json: self.store.encode_pending_pins_json(),
+    pending_space_edits_json: self.store.encode_pending_space_edits_json(),
     pending_bookmarks_json: self.store.encode_pending_bookmarks_json(),
     pending_history_visits_json: self.store.encode_pending_history_visits_json(),
     pending_history_deletes_json: self.store.encode_pending_history_deletes_json(),
@@ -693,7 +700,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
     }
     SyncDone(p) => {
       if p.session_epoch != self.session_epoch || p.sync_seq <= self.last_event_seq { return SyncApplyOutcome::Ignored }
-      let (r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, n_cur) = match decode_sync_done_payload(p) {
+      let (r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_sp_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, n_cur) = match decode_sync_done_payload(p) {
         Ok(v) => v
         Err(e) => {
           if p.sync_seq <= self.store.last_sync_seq() { return SyncApplyOutcome::Ignored }
@@ -708,7 +715,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
         mobile_core::SyncUiState::Synced(p.synced_at_ms), r_spaces, o_devs,
         remote_bookmarks=r_bms,
         history_visit_buckets=v_b, history_delete_buckets=d_b, active_history_paths=Some(a_paths),
-        uploaded_pin_sigs=u_sigs, uploaded_bookmark_sigs=u_bm_sigs,
+        uploaded_pin_sigs=u_sigs, uploaded_space_sigs=u_sp_sigs, uploaded_bookmark_sigs=u_bm_sigs,
         uploaded_visit_ids=u_vids, uploaded_delete_keys=u_dkeys,
         incognito_space_ids=incog_ids,
         self_incognito_spaces=self_incog,

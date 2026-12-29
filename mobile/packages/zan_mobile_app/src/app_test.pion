@@ -961,7 +961,7 @@ fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64, worker_gen~ :
     worker_gen, session_epoch: epoch, sync_seq: seq, synced_at_ms,
     remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]",
     history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
-    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]",
+    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", uploaded_space_sigs_json: "[]",
     uploaded_bookmark_sigs_json: "[]", uploaded_visit_ids_json: "[]", uploaded_delete_keys_json: "[]",
     incognito_space_ids_json: "[]",
     self_incognito_spaces_json: "",

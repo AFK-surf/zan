@@ -67,6 +67,8 @@ pub struct PinnedTabEntry {
 pub struct SyncedSpace {
   pub id : String
   pub name : String
+  pub icon : Option[String]
+  pub color : Option[String]
   pub pinned_tabs : Array[PinnedTabEntry]
   pub updated_at_ms : Int64
 }
@@ -357,10 +359,15 @@ pub fn project_desktop_sync_view(
   let seen_space : Map[String, Bool] = Map::new()
   for entry in spaces_doc.spaces {
     if entry.deleted_at_ms.is_some() || entry.id == "" || incognito_space_ids.get(entry.id).is_some() { continue }
-    let name = zan_sync_core::j_get_str(entry.raw_fields, "name").unwrap_or("Space")
+    let name = zan_sync_core::j_get_str(entry.raw_fields, "name").unwrap_or("")
+    let icon = zan_sync_core::j_get_str(entry.raw_fields, "icon")
+    let color = match zan_sync_core::j_get_str(entry.raw_fields, "color") {
+      Some(c) => Some(c)
+      None => zan_sync_core::j_get_str(entry.raw_fields, "theme")
+    }
     let pinned_tabs = match pins_by_space.get(entry.id) { Some(list) => list; None => [] }
     seen_space.set(entry.id, true)
-    spaces.push(SyncedSpace::{ id: entry.id, name, pinned_tabs, updated_at_ms: entry.updated_at_ms })
+    spaces.push(SyncedSpace::{ id: entry.id, name, icon, color, pinned_tabs, updated_at_ms: entry.updated_at_ms })
   }
   let extra_sids : Array[String] = []
   for sid in pins_by_space.keys() {
@@ -374,7 +381,7 @@ pub fn project_desktop_sync_view(
     let pinned_tabs = match pins_by_space.get(sid) { Some(list) => list; None => [] }
     let mut max_ts = tombstoned_pin_spaces.get(sid).unwrap_or(0L)
     for p in pinned_tabs { if p.updated_at_ms > max_ts { max_ts = p.updated_at_ms } }
-    spaces.push(SyncedSpace::{ id: sid, name: "", pinned_tabs, updated_at_ms: max_ts })
+    spaces.push(SyncedSpace::{ id: sid, name: "", icon: None, color: None, pinned_tabs, updated_at_ms: max_ts })
   }
 
   let favorites : Array[SyncedFavorite] = []
@@ -572,15 +579,59 @@ pub fn update_pinned_tab_in_doc(
   Ok(zan_sync_core::LwwEntry::{ id, updated_at_ms, deleted_at_ms: None, raw_fields: fields })
 }
 
-///| Wraps mobile single-writer pinned tab entries into a `zan_sync_core::SpacesDoc` delta
+///| Encodes a mobile Space `icon_key` (bare glyph name or single emoji) to desktop `spaces.json`
+///| wire format (`"icon:<name>"` for `SPACE_ICON_KEYS`, or raw emoji). Returns `None` for invalid keys.
+pub fn space_icon_to_wire(raw : String) -> Option[String] {
+  match space_icon_key(raw) {
+    None => None
+    Some(key) => {
+      for k in SPACE_ICON_KEYS { if k == key { return Some("icon:" + key) } }
+      Some(key)
+    }
+  }
+}
+
+///| Builds a sparse entry-level LWW `spaces` entry containing ONLY explicitly edited fields
+///| (`name`, `icon`, `color`) plus `id` and `updated_at_ms`. Never freezes desktop-only fields
+///| (`theme`, `order`, `profileId`) so upload-time enrichment always merges against the latest remote baseline.
+pub fn sparse_space_metadata_entry(
+  id : String,
+  updated_at_ms : Int64,
+  name~ : Option[String] = None,
+  icon_wire~ : Option[String] = None,
+  color~ : Option[String] = None,
+) -> zan_sync_core::LwwEntry {
+  let fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fields, "id", id)
+  if name is Some(n) && zan_sync_core::trim_ws(n) != "" { zan_sync_core::jf_s(fields, "name", n) }
+  if icon_wire is Some(ic) && ic != "" { zan_sync_core::jf_s(fields, "icon", ic) }
+  if color is Some(c) && c != "" { zan_sync_core::jf_s(fields, "color", c) }
+  zan_sync_core::jf_i(fields, "updated_at_ms", updated_at_ms)
+  zan_sync_core::LwwEntry::{ id, updated_at_ms, deleted_at_ms: None, raw_fields: fields }
+}
+
+///| Builds an entry-level LWW `spaces` entry (`zan_sync_core::LwwEntry`) with full `(name, icon, color)`.
+pub fn space_metadata_entry(
+  id : String,
+  name : String,
+  icon_key : String,
+  palette : SpacePalette,
+  updated_at_ms : Int64,
+) -> zan_sync_core::LwwEntry {
+  sparse_space_metadata_entry(id, updated_at_ms, name=Some(name), icon_wire=space_icon_to_wire(icon_key), color=space_theme_key(palette))
+}
+
+///| Wraps mobile single-writer pinned tab and space entries into a `zan_sync_core::SpacesDoc` delta
 ///| ready to merge with desktop `SpacesDoc` via `zan_sync_core::merge_spaces_docs`.
 pub fn build_mobile_spaces_delta(
   pinned_tabs : Array[zan_sync_core::LwwEntry],
   updated_at_ms : Int64,
+  spaces~ : Array[zan_sync_core::LwwEntry] = [],
 ) -> zan_sync_core::SpacesDoc {
   zan_sync_core::SpacesDoc::{
     ..zan_sync_core::empty_spaces_doc(),
     updated_at_ms,
+    spaces,
     pinned_tabs,
   }
 }
@@ -772,6 +823,16 @@ pub fn validate_pending_pin_entries(pins : Array[zan_sync_core::LwwEntry]) -> Re
   Ok(())
 }
 
+///| Validates pending space `LwwEntry` list: forbids incognito entries and validates via `zan_sync_core::parse_spaces_doc`.
+pub fn validate_pending_space_entries(spaces : Array[zan_sync_core::LwwEntry]) -> Result[Unit, String] {
+  validate_pending_lww_entries(spaces, "pending space")?
+  for s in spaces {
+    if entry_is_incognito(s.raw_fields, s.id) { return Err("incognito space forbidden in sync") }
+  }
+  let _ = zan_sync_core::parse_spaces_doc(zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta([], 0L, spaces=spaces)))?
+  Ok(())
+}
+
 ///| Validates pending bookmark `LwwEntry` list against `zan_sync_core::parse_bookmarks_doc`.
 pub fn validate_pending_bookmark_entries(bookmarks : Array[zan_sync_core::LwwEntry]) -> Result[Unit, String] {
   validate_pending_lww_entries(bookmarks, "pending bookmark")?
@@ -853,6 +914,188 @@ pub fn decode_self_incognito_spaces_pairs(raw : String) -> Result[Array[(String,
   }
 }
 
+///| Exact LWW winner check: returns true when `remote` (on `remote_dev`) beats `local` (on `self_dev`).
+pub fn lww_remote_beats_local(
+  remote_dev : String,
+  remote : zan_sync_core::LwwEntry,
+  self_dev : String,
+  local : zan_sync_core::LwwEntry,
+) -> Bool {
+  let r_ts = lww_effective_ts(remote)
+  let l_ts = lww_effective_ts(local)
+  r_ts > l_ts || (r_ts == l_ts && (remote_dev > self_dev || (remote_dev == self_dev && remote.deleted_at_ms.is_some() && local.deleted_at_ms.is_none())))
+}
+
+pub struct PendingSpaceEdit {
+  pub id : String
+  pub name : Option[(String, Int64)]
+  pub icon : Option[(String, Int64)]
+  pub color : Option[(String, Int64)]
+}
+
+pub fn PendingSpaceEdit::max_ts(self : PendingSpaceEdit) -> Int64 {
+  let mut m = 0L
+  if self.name is Some((_, ts)) && ts > m { m = ts }
+  if self.icon is Some((_, ts)) && ts > m { m = ts }
+  if self.color is Some((_, ts)) && ts > m { m = ts }
+  m
+}
+
+pub fn PendingSpaceEdit::is_empty(self : PendingSpaceEdit) -> Bool {
+  self.name.is_none() && self.icon.is_none() && self.color.is_none()
+}
+
+pub fn PendingSpaceEdit::to_lww_entry(self : PendingSpaceEdit) -> zan_sync_core::LwwEntry {
+  sparse_space_metadata_entry(
+    self.id,
+    self.max_ts(),
+    name=match self.name { Some((v, _)) => Some(v); None => None },
+    icon_wire=match self.icon { Some((v, _)) => Some(v); None => None },
+    color=match self.color { Some((v, _)) => Some(v); None => None },
+  )
+}
+
+pub fn pending_space_edit_from_lww(e : zan_sync_core::LwwEntry) -> Option[PendingSpaceEdit] {
+  let ts = e.updated_at_ms
+  let name = match zan_sync_core::j_get_str(e.raw_fields, "name") { Some(v) if zan_sync_core::trim_ws(v) != "" => Some((v, ts)); _ => None }
+  let icon = match zan_sync_core::j_get_str(e.raw_fields, "icon") { Some(v) if v != "" => Some((v, ts)); _ => None }
+  let color = match zan_sync_core::j_get_str(e.raw_fields, "color") { Some(v) if v != "" => Some((v, ts)); _ => None }
+  let out = PendingSpaceEdit::{ id: e.id, name, icon, color }
+  if out.is_empty() { None } else { Some(out) }
+}
+
+pub fn encode_pending_space_edit_obj(e : PendingSpaceEdit) -> json::JsonValue {
+  let fs : Array[json::JsonField] = [json::field("id", json::JsonValue::JStr(e.id))]
+  if e.name is Some((v, ts)) { fs.push(json::field("name", json::JsonValue::JStr(v))); fs.push(json::field("name_ms", json::JsonValue::JInt(ts))) }
+  if e.icon is Some((v, ts)) { fs.push(json::field("icon", json::JsonValue::JStr(v))); fs.push(json::field("icon_ms", json::JsonValue::JInt(ts))) }
+  if e.color is Some((v, ts)) { fs.push(json::field("color", json::JsonValue::JStr(v))); fs.push(json::field("color_ms", json::JsonValue::JInt(ts))) }
+  fs.push(json::field("updated_at_ms", json::JsonValue::JInt(e.max_ts())))
+  json::JsonValue::JObj(fs)
+}
+
+pub fn encode_pending_space_edits_json(items : Array[PendingSpaceEdit]) -> String {
+  if items.is_empty() { return "" }
+  let arr : Array[json::JsonValue] = []
+  for it in items { arr.push(encode_pending_space_edit_obj(it)) }
+  json::stringify(json::JsonValue::JArr(arr))
+}
+
+pub fn decode_pending_space_edits_json(raw : String) -> Result[Array[PendingSpaceEdit], String] {
+  let out : Array[PendingSpaceEdit] = []
+  if zan_sync_core::trim_ws(raw) == "" { return Ok(out) }
+  let parsed = match json::parse(raw) { Ok(v) => v; Err(e) => return Err(e) }
+  guard parsed is json::JsonValue::JArr(items) else { return Err("pending_space_edits must be array") }
+  for it in items {
+    guard it is json::JsonValue::JObj(fs) else { return Err("pending_space_edits item must be object") }
+    let id = zan_sync_core::j_get_str(fs, "id").unwrap_or("").trim()
+    if id == "" || id == INCOGNITO_SPACE_ID { return Err("invalid pending_space_edits id") }
+    let base_ts = zan_sync_core::j_get_i64(fs, "updated_at_ms").unwrap_or(0L)
+    let read_f = fn(k : String, tk : String) -> Option[(String, Int64)] {
+      match zan_sync_core::j_get_str(fs, k) {
+        Some(v) if zan_sync_core::trim_ws(v) != "" => {
+          let ts = zan_sync_core::j_get_i64(fs, tk).unwrap_or(base_ts)
+          if ts > 0L { Some((v, ts)) } else { None }
+        }
+        _ => None
+      }
+    }
+    let pe = PendingSpaceEdit::{ id, name: read_f("name", "name_ms"), icon: read_f("icon", "icon_ms"), color: read_f("color", "color_ms") }
+    if !pe.is_empty() { out.push(pe) }
+  }
+  Ok(out)
+}
+
+fn merge_pending_field(
+  older : Option[(String, Int64)],
+  newer : Option[(String, Int64)],
+) -> Option[(String, Int64)] {
+  match (older, newer) {
+    (None, x) => x
+    (x, None) => x
+    (Some((ov, ots)), Some((nv, nts))) => if nts >= ots { Some((nv, nts)) } else { Some((ov, ots)) }
+  }
+}
+
+fn merge_pending_space_edits(older : PendingSpaceEdit, newer : PendingSpaceEdit) -> PendingSpaceEdit {
+  PendingSpaceEdit::{
+    id: newer.id,
+    name: merge_pending_field(older.name, newer.name),
+    icon: merge_pending_field(older.icon, newer.icon),
+    color: merge_pending_field(older.color, newer.color),
+  }
+}
+
+fn deduct_acked_space_fields(cur : PendingSpaceEdit, ack_raw : String) -> Option[PendingSpaceEdit] {
+  let fields = match zan_sync_core::parse_obj(ack_raw, "acked space edit") { Ok(f) => f; Err(_) => return Some(cur) }
+  let base_ts = zan_sync_core::j_get_i64(fields, "updated_at_ms").unwrap_or(0L)
+  let keep_field = fn(f : Option[(String, Int64)], k : String, tk : String) -> Option[(String, Int64)] {
+    match (f, zan_sync_core::j_get_str(fields, k)) {
+      (Some((cv, cts)), Some(av)) => {
+        let ats = zan_sync_core::j_get_i64(fields, tk).unwrap_or(base_ts)
+        if ats > 0L && cv == av && cts <= ats { None } else { Some((cv, cts)) }
+      }
+      (x, _) => x
+    }
+  }
+  let next = PendingSpaceEdit::{
+    id: cur.id,
+    name: keep_field(cur.name, "name", "name_ms"),
+    icon: keep_field(cur.icon, "icon", "icon_ms"),
+    color: keep_field(cur.color, "color", "color_ms"),
+  }
+  if next.is_empty() { None } else { Some(next) }
+}
+
+fn deduct_self_remote_space_fields(cur : PendingSpaceEdit, r : zan_sync_core::LwwEntry) -> Option[PendingSpaceEdit] {
+  if r.id != cur.id { return Some(cur) }
+  let r_ts = lww_effective_ts(r)
+  let keep_field = fn(f : Option[(String, Int64)], key : String) -> Option[(String, Int64)] {
+    match f {
+      None => None
+      Some((cv, cts)) =>
+      if r_ts > cts {
+        None
+      } else if r_ts == cts && (r.deleted_at_ms.is_some() || zan_sync_core::j_get_str(r.raw_fields, key) == Some(cv)) {
+        None
+      } else {
+        Some((cv, cts))
+      }
+    }
+  }
+  let next = PendingSpaceEdit::{
+    id: cur.id,
+    name: keep_field(cur.name, "name"),
+    icon: keep_field(cur.icon, "icon"),
+    color: keep_field(cur.color, "color"),
+  }
+  if next.is_empty() { None } else { Some(next) }
+}
+
+fn deduct_other_remote_space_fields(
+  cur : PendingSpaceEdit,
+  remote_dev : String,
+  r : zan_sync_core::LwwEntry,
+  self_dev : String,
+) -> Option[PendingSpaceEdit] {
+  if r.id != cur.id { return Some(cur) }
+  let keep_field = fn(f : Option[(String, Int64)]) -> Option[(String, Int64)] {
+    match f {
+      None => None
+      Some((cv, cts)) => {
+        let probe = zan_sync_core::LwwEntry::{ id: cur.id, updated_at_ms: cts, deleted_at_ms: None, raw_fields: [] }
+        if lww_remote_beats_local(remote_dev, r, self_dev, probe) { None } else { Some((cv, cts)) }
+      }
+    }
+  }
+  let next = PendingSpaceEdit::{
+    id: cur.id,
+    name: keep_field(cur.name),
+    icon: keep_field(cur.icon),
+    color: keep_field(cur.color),
+  }
+  if next.is_empty() { None } else { Some(next) }
+}
+
 pub struct MobileSyncStore {
   pub mut device_id : String
   pub mut ui_state : SyncUiState
@@ -862,6 +1105,7 @@ pub struct MobileSyncStore {
   priv mut global_incog_ids : Map[String, Bool]
   priv mut self_incog_spaces : Map[String, Int64]
   priv mut local_pending_pins : Array[zan_sync_core::LwwEntry]
+  priv mut local_pending_spaces : Array[PendingSpaceEdit]
   priv mut local_pending_bookmarks : Array[zan_sync_core::LwwEntry]
   priv mut local_pending_history_visits : Array[PendingHistoryVisit]
   priv mut local_pending_history_deletes : Array[zan_sync_core::HistoryDelete]
@@ -880,7 +1124,7 @@ pub fn MobileSyncStore::signed_out(device_id~ : String = "") -> MobileSyncStore 
     device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(),
     remote_spaces: Map::new(), remote_bookmarks: Map::new(),
     global_incog_ids: Map::new(), self_incog_spaces: Map::new(),
-    local_pending_pins: [], local_pending_bookmarks: [],
+    local_pending_pins: [], local_pending_spaces: [], local_pending_bookmarks: [],
     local_pending_history_visits: [], local_pending_history_deletes: [],
     other_devices: [], visit_buckets: Map::new(), delete_buckets: Map::new(),
     next_pin_seq: 1, next_bookmark_seq: 1, next_visit_seq: 1, last_synced_ms: 0L, last_sync_seq: 0,
@@ -912,30 +1156,67 @@ pub fn MobileSyncStore::pending_pins(self : MobileSyncStore) -> Array[zan_sync_c
   for p in self.local_pending_pins { out.push(p) }
   out
 }
+pub fn MobileSyncStore::pending_space_count(self : MobileSyncStore) -> Int { self.local_pending_spaces.length() }
+pub fn MobileSyncStore::pending_space_edits(self : MobileSyncStore) -> Array[PendingSpaceEdit] {
+  let out : Array[PendingSpaceEdit] = []
+  for s in self.local_pending_spaces { out.push(s) }
+  out
+}
+pub fn MobileSyncStore::pending_spaces(self : MobileSyncStore) -> Array[zan_sync_core::LwwEntry] {
+  let out : Array[zan_sync_core::LwwEntry] = []
+  for s in self.local_pending_spaces { out.push(s.to_lww_entry()) }
+  out
+}
 
 fn MobileSyncStore::self_combined_spaces_doc(self : MobileSyncStore, now_ms : Int64) -> Option[zan_sync_core::SpacesDoc] {
   if validate_mobile_device_id(self.device_id).is_err() { return None }
   let base_opt = self.remote_spaces.get(self.device_id)
-  if self.local_pending_pins.is_empty() { return base_opt }
+  if self.local_pending_pins.is_empty() && self.local_pending_spaces.is_empty() { return base_opt }
   let mut max_ts = now_ms
   for p in self.local_pending_pins { if lww_effective_ts(p) > max_ts { max_ts = lww_effective_ts(p) } }
-  let delta = build_mobile_spaces_delta(self.local_pending_pins, max_ts)
+  let sp_entries = self.pending_spaces()
+  for s in sp_entries { if lww_effective_ts(s) > max_ts { max_ts = lww_effective_ts(s) } }
+  let delta = build_mobile_spaces_delta(self.local_pending_pins, max_ts, spaces=sp_entries)
   match base_opt {
     Some(base) => Some(zan_sync_core::merge_spaces_docs([(self.device_id, base), (self.device_id, delta)]))
     None => Some(delta)
   }
 }
 
-///| Merges all remote per-device `SpacesDoc` maps plus local pending pins under real `device_id` keys.
+///| Merges all remote per-device `SpacesDoc` maps plus local pending pins and sparse pending spaces
+///| enriched against the latest all-device remote baseline at merge time (never freezing stale fields).
 pub fn MobileSyncStore::merged_spaces_doc(self : MobileSyncStore) -> zan_sync_core::SpacesDoc {
   let keys : Array[String] = []
   for k in self.remote_spaces.keys() { keys.push(k) }
   zan_sync_core::sort_strings(keys)
+  let remote_sources : Array[(String, zan_sync_core::SpacesDoc)] = []
+  for k in keys {
+    if self.remote_spaces.get(k) is Some(doc) { remote_sources.push((k, doc)) }
+  }
+  let remote_merged = if remote_sources.is_empty() { zan_sync_core::empty_spaces_doc() } else { zan_sync_core::merge_spaces_docs(remote_sources) }
   let sources : Array[(String, zan_sync_core::SpacesDoc)] = []
   for k in keys {
     if k != self.device_id && self.remote_spaces.get(k) is Some(doc) { sources.push((k, doc)) }
   }
-  if self.self_combined_spaces_doc(0L) is Some(self_doc) { sources.push((self.device_id, self_doc)) }
+  if validate_mobile_device_id(self.device_id).is_ok() {
+    let base_opt = self.remote_spaces.get(self.device_id)
+    if self.local_pending_pins.is_empty() && self.local_pending_spaces.is_empty() {
+      if base_opt is Some(b) { sources.push((self.device_id, b)) }
+    } else {
+      let mut max_ts = 0L
+      for p in self.local_pending_pins { if lww_effective_ts(p) > max_ts { max_ts = lww_effective_ts(p) } }
+      let sp_entries = self.pending_spaces()
+      for s in sp_entries { if lww_effective_ts(s) > max_ts { max_ts = lww_effective_ts(s) } }
+      let enriched_pins = preserve_unknown_lww_fields(self.local_pending_pins, remote_merged.pinned_tabs)
+      let enriched_spaces = preserve_unknown_lww_fields(sp_entries, remote_merged.spaces)
+      let delta = build_mobile_spaces_delta(enriched_pins, max_ts, spaces=enriched_spaces)
+      let self_doc = match base_opt {
+        Some(base) => zan_sync_core::merge_spaces_docs([(self.device_id, base), (self.device_id, delta)])
+        None => delta
+      }
+      sources.push((self.device_id, self_doc))
+    }
+  }
   if sources.is_empty() { zan_sync_core::empty_spaces_doc() } else { zan_sync_core::merge_spaces_docs(sources) }
 }
 
@@ -1200,6 +1481,7 @@ pub fn MobileSyncStore::load_remote_snapshot(
   history_delete_buckets~ : Array[(String, Bool, Array[zan_sync_core::HistoryDelete])] = [],
   active_history_paths~ : Option[Array[String]] = None,
   uploaded_pin_sigs~ : Array[(String, String)] = [],
+  uploaded_space_sigs~ : Array[(String, String)] = [],
   uploaded_bookmark_sigs~ : Array[(String, String)] = [],
   uploaded_visit_ids~ : Array[String] = [],
   uploaded_delete_keys~ : Array[String] = [],
@@ -1225,6 +1507,19 @@ pub fn MobileSyncStore::load_remote_snapshot(
       if !acked { kept.push(pend) }
     }
     self.local_pending_pins = kept
+  }
+  if !uploaded_space_sigs.is_empty() {
+    let kept_sp : Array[PendingSpaceEdit] = []
+    for pend in self.local_pending_spaces {
+      let mut cur_opt : Option[PendingSpaceEdit] = Some(pend)
+      for u in uploaded_space_sigs {
+        if u.0 == pend.id {
+          if cur_opt is Some(cur) { cur_opt = deduct_acked_space_fields(cur, u.1) }
+        }
+      }
+      if cur_opt is Some(rem) { kept_sp.push(rem) }
+    }
+    self.local_pending_spaces = kept_sp
   }
   if !uploaded_bookmark_sigs.is_empty() {
     let kept_bm : Array[zan_sync_core::LwwEntry] = []
@@ -1289,6 +1584,30 @@ pub fn MobileSyncStore::load_remote_snapshot(
       if !settled { kept.push(pend) }
     }
     self.local_pending_pins = kept
+    let kept_sp : Array[PendingSpaceEdit] = []
+    for pend in self.local_pending_spaces {
+      let mut cur_opt : Option[PendingSpaceEdit] = Some(pend)
+      for r in self_remote.spaces {
+        if cur_opt is Some(cur) { cur_opt = deduct_self_remote_space_fields(cur, r) }
+      }
+      if cur_opt is Some(rem) { kept_sp.push(rem) }
+    }
+    self.local_pending_spaces = kept_sp
+  }
+  if !self.local_pending_spaces.is_empty() {
+    let kept_sp_live : Array[PendingSpaceEdit] = []
+    for pend in self.local_pending_spaces {
+      let mut cur_opt : Option[PendingSpaceEdit] = Some(pend)
+      for dev_id in next_map.keys() {
+        if dev_id != self.device_id && next_map.get(dev_id) is Some(other_doc) {
+          for r in other_doc.spaces {
+            if cur_opt is Some(cur) { cur_opt = deduct_other_remote_space_fields(cur, dev_id, r, self.device_id) }
+          }
+        }
+      }
+      if cur_opt is Some(rem) { kept_sp_live.push(rem) }
+    }
+    self.local_pending_spaces = kept_sp_live
   }
   self.other_devices = filter_other_devices_no_incognito(other_devices, next_incog)
   let next_bm : Map[String, zan_sync_core::BookmarksDoc] = Map::new()
@@ -1398,16 +1717,68 @@ pub fn MobileSyncStore::unpin_from_space(self : MobileSyncStore, pin_id : String
   Ok(pin_id)
 }
 
-///| Serializes unuploaded `local_pending_pins` (raw `SpacesDoc` delta for Worker transport).
+///| Records a sparse local Space metadata edit (ONLY explicitly changed fields) into `local_pending_spaces`.
+///| Never freezes stale desktop fields (`theme`, `order`, `profileId`); upload-time enrichment merges against
+///| the latest all-device baseline.
+pub fn MobileSyncStore::upsert_space_edit(
+  self : MobileSyncStore,
+  space_id : String,
+  now_ms : Int64,
+  name~ : Option[String] = None,
+  icon_wire~ : Option[String] = None,
+  color~ : Option[String] = None,
+) -> Result[String, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  let clean_id = zan_sync_core::trim_ws(space_id)
+  if clean_id == "" || self.is_space_incognito(clean_id) { return Err("invalid or incognito space_id") }
+  if now_ms <= 0L { return Err("space metadata timestamp must be a positive integer") }
+  let clean_name = match name { Some(raw) => Some(match space_title(raw) { Some(t) => t; None => return Err("invalid space name") }); None => None }
+  let clean_icon = match icon_wire { Some(raw) => Some(match space_icon_to_wire(raw) { Some(w) => w; None => return Err("invalid space icon") }); None => None }
+  let clean_color = match color { Some(raw) => if space_theme_palette(raw).is_some() { Some(raw) } else { return Err("invalid space color") }; None => None }
+  if clean_name.is_none() && clean_icon.is_none() && clean_color.is_none() { return Err("empty space edit") }
+  let raw_entry = PendingSpaceEdit::{
+    id: clean_id,
+    name: match clean_name { Some(v) => Some((v, now_ms)); None => None },
+    icon: match clean_icon { Some(v) => Some((v, now_ms)); None => None },
+    color: match clean_color { Some(v) => Some((v, now_ms)); None => None },
+  }
+  let next : Array[PendingSpaceEdit] = []
+  let mut replaced = false
+  for s in self.local_pending_spaces {
+    if s.id == clean_id { next.push(merge_pending_space_edits(s, raw_entry)); replaced = true } else { next.push(s) }
+  }
+  if !replaced { next.push(raw_entry) }
+  self.local_pending_spaces = next
+  self.reproject()
+  Ok(clean_id)
+}
+
+///| Records a full local Space metadata edit (`name`, `icon`, `color`) into `local_pending_spaces`.
+pub fn MobileSyncStore::upsert_space_metadata(
+  self : MobileSyncStore,
+  space_id : String,
+  name : String,
+  icon_key : String,
+  palette : SpacePalette,
+  now_ms : Int64,
+) -> Result[String, String] {
+  self.upsert_space_edit(space_id, now_ms, name=Some(name), icon_wire=space_icon_to_wire(icon_key), color=space_theme_key(palette))
+}
+
+///| Serializes unuploaded `local_pending_pins` and `local_pending_spaces` (raw `SpacesDoc` delta for Worker transport).
 pub fn MobileSyncStore::encode_pending_pins_json(self : MobileSyncStore) -> String {
-  zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(self.local_pending_pins, 0L))
+  zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(self.local_pending_pins, 0L, spaces=self.pending_spaces()))
+}
+
+pub fn MobileSyncStore::encode_pending_space_edits_json(self : MobileSyncStore) -> String {
+  encode_pending_space_edits_json(self.local_pending_spaces)
 }
 
 pub fn MobileSyncStore::pending_bookmark_count(self : MobileSyncStore) -> Int { self.local_pending_bookmarks.length() }
 pub fn MobileSyncStore::pending_history_visit_count(self : MobileSyncStore) -> Int { self.local_pending_history_visits.length() }
 pub fn MobileSyncStore::pending_history_delete_count(self : MobileSyncStore) -> Int { self.local_pending_history_deletes.length() }
 pub fn MobileSyncStore::has_pending_mutations(self : MobileSyncStore) -> Bool {
-  !self.local_pending_pins.is_empty() || !self.local_pending_bookmarks.is_empty() || !self.local_pending_history_visits.is_empty() || !self.local_pending_history_deletes.is_empty()
+  !self.local_pending_pins.is_empty() || !self.local_pending_spaces.is_empty() || !self.local_pending_bookmarks.is_empty() || !self.local_pending_history_visits.is_empty() || !self.local_pending_history_deletes.is_empty()
 }
 
 pub fn MobileSyncStore::has_persisted_sync_state(self : MobileSyncStore) -> Bool {
@@ -1531,8 +1902,13 @@ pub fn MobileSyncStore::encode_pending_pins_envelope(self : MobileSyncStore, acc
   let fs : Array[json::JsonField] = [
     json::field("account_key", json::JsonValue::JStr(account_key)),
     json::field("device_id", json::JsonValue::JStr(self.device_id)),
-    json::field("spaces_doc", zan_sync_core::spaces_doc_to_json(build_mobile_spaces_delta(self.local_pending_pins, 0L))),
+    json::field("spaces_doc", zan_sync_core::spaces_doc_to_json(build_mobile_spaces_delta(self.local_pending_pins, 0L, spaces=self.pending_spaces()))),
   ]
+  if !self.local_pending_spaces.is_empty() {
+    let sp_arr : Array[json::JsonValue] = []
+    for pe in self.local_pending_spaces { sp_arr.push(encode_pending_space_edit_obj(pe)) }
+    fs.push(json::field("pending_space_edits", json::JsonValue::JArr(sp_arr)))
+  }
   if !self.local_pending_bookmarks.is_empty() {
     fs.push(json::field("bookmarks_doc", zan_sync_core::bookmarks_doc_to_json(build_mobile_bookmarks_delta(self.local_pending_bookmarks, 0L))))
   }
@@ -1599,7 +1975,13 @@ pub fn MobileSyncStore::restore_pending_pins_json(self : MobileSyncStore, raw : 
   let doc = zan_sync_core::parse_spaces_doc(raw)?
   validate_spaces_doc_lww_invariants(doc)?
   validate_pending_pin_entries(doc.pinned_tabs)?
+  validate_pending_space_entries(doc.spaces)?
   self.local_pending_pins = doc.pinned_tabs
+  let restored_spaces : Array[PendingSpaceEdit] = []
+  for s in doc.spaces {
+    if pending_space_edit_from_lww(s) is Some(pe) { restored_spaces.push(pe) }
+  }
+  self.local_pending_spaces = restored_spaces
   self.advance_seq_past_pins(self.local_pending_pins)
   self.reproject()
   Ok(self.local_pending_pins.length())
@@ -1622,6 +2004,10 @@ pub fn MobileSyncStore::restore_pending_pins_envelope(self : MobileSyncStore, ra
   }
   self.self_incog_spaces = next_si
   let n = self.restore_pending_pins_json(json::stringify(sdoc_val))?
+  if zan_sync_core::j_get(fields, "pending_space_edits") is Some(pse_val) {
+    self.local_pending_spaces = decode_pending_space_edits_json(json::stringify(pse_val))?
+    self.reproject()
+  }
   self.local_pending_bookmarks = bms
   self.local_pending_history_visits = self.merge_pending_history_visits(visits, [])
   self.local_pending_history_deletes = deletes
@@ -1676,10 +2062,30 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
   let doc = zan_sync_core::parse_spaces_doc(sdoc_raw)?
   validate_spaces_doc_lww_invariants(doc)?
   validate_pending_pin_entries(doc.pinned_tabs)?
+  validate_pending_space_entries(doc.spaces)?
   let enriched_mem_pins = preserve_unknown_lww_fields(self.local_pending_pins, doc.pinned_tabs)
   let mem_doc = zan_sync_core::SpacesDoc::{ ..zan_sync_core::empty_spaces_doc(), pinned_tabs: enriched_mem_pins }
   let merged = zan_sync_core::merge_spaces_docs([(self.device_id, doc), (self.device_id, mem_doc)])
   self.local_pending_pins = merged.pinned_tabs
+  let sp_map : Map[String, PendingSpaceEdit] = Map::new()
+  let sp_order : Array[String] = []
+  let disk_space_edits = match zan_sync_core::j_get(fields, "pending_space_edits") {
+    Some(pse_val) => decode_pending_space_edits_json(json::stringify(pse_val))?
+    None => {
+      let fb : Array[PendingSpaceEdit] = []
+      for s in doc.spaces { if pending_space_edit_from_lww(s) is Some(pe) { fb.push(pe) } }
+      fb
+    }
+  }
+  for pe in disk_space_edits {
+    if sp_map.get(pe.id) is Some(prev) { sp_map.set(pe.id, merge_pending_space_edits(prev, pe)) } else { sp_order.push(pe.id); sp_map.set(pe.id, pe) }
+  }
+  for pe in self.local_pending_spaces {
+    if sp_map.get(pe.id) is Some(prev) { sp_map.set(pe.id, merge_pending_space_edits(prev, pe)) } else { sp_order.push(pe.id); sp_map.set(pe.id, pe) }
+  }
+  let merged_spaces : Array[PendingSpaceEdit] = []
+  for sid in sp_order { if sp_map.get(sid) is Some(e) { merged_spaces.push(e) } }
+  self.local_pending_spaces = merged_spaces
   if !disk_bms.is_empty() {
     let enriched_mem_bms = preserve_unknown_lww_fields(self.local_pending_bookmarks, disk_bms)
     let disk_bdoc = zan_sync_core::BookmarksDoc::{ ..zan_sync_core::empty_bookmarks_doc(), bookmarks: disk_bms }
@@ -1717,7 +2123,7 @@ pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
   self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new()
   self.global_incog_ids = Map::new()
   self.self_incog_spaces = Map::new()
-  self.local_pending_pins = []; self.local_pending_bookmarks = []
+  self.local_pending_pins = []; self.local_pending_spaces = []; self.local_pending_bookmarks = []
   self.local_pending_history_visits = []; self.local_pending_history_deletes = []
   self.other_devices = []; self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
   self.last_synced_ms = 0L; self.last_sync_seq = 0

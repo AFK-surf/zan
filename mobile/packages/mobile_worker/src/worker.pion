@@ -275,8 +275,11 @@ fn handle_sync_cmd_inner(
       if cancelled() { return }
       let fail = fn(e : String) { emit(zan_mobile_app::SyncEv::SyncFailed(req.worker_gen, req.session_epoch, req.sync_seq, mobile_core::SyncFailureKind::TransportError(e))) }
       let normal_tabs = match zan_mobile_app::decode_mobile_tabs_json(req.tabs_json) { Ok(t) => t; Err(e) => { fail(e); return } }
-      let pending_pins = if zan_sync_core::trim_ws(req.pending_pins_json) == "" { [] } else {
-        match zan_sync_core::parse_spaces_doc(req.pending_pins_json) { Ok(d) => d.pinned_tabs; Err(e) => { fail(e); return } }
+      let (pending_pins, pending_spaces) = if zan_sync_core::trim_ws(req.pending_pins_json) == "" { ([], []) } else {
+        match zan_sync_core::parse_spaces_doc(req.pending_pins_json) { Ok(d) => (d.pinned_tabs, d.spaces); Err(e) => { fail(e); return } }
+      }
+      let pending_space_edits = if zan_sync_core::trim_ws(req.pending_space_edits_json) == "" { [] } else {
+        match mobile_core::decode_pending_space_edits_json(req.pending_space_edits_json) { Ok(v) => v; Err(e) => { fail(e); return } }
       }
       let pending_bookmarks = if zan_sync_core::trim_ws(req.pending_bookmarks_json) == "" { [] } else {
         match zan_sync_core::parse_bookmarks_doc(req.pending_bookmarks_json) { Ok(d) => d.bookmarks; Err(e) => { fail(e); return } }
@@ -294,6 +297,8 @@ fn handle_sync_cmd_inner(
         }
         mobile_core::run_drive_sync_cycle(
           input, checked_exec, should_cancel=cancelled,
+          pending_spaces=pending_spaces,
+          pending_space_edits=pending_space_edits,
           pending_bookmarks=pending_bookmarks,
           pending_history_visit_records=pending_visits,
           pending_history_deletes=pending_deletes,

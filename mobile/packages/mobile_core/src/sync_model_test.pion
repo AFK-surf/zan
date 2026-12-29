@@ -432,3 +432,87 @@ test "inbound history carrying extra space_id is filtered when Space is incognit
   }
   debug_assert(!saw_priv && !saw_priv_ws && saw_norm && saw_leg, "incognito extra space_id (including whitespace-padded) hidden while normal and legacy visits remain")
 }
+
+test "space_icon_to_wire encodes all 89 icons, emojis, sparkle alias, and rejects invalid" {
+  for key in SPACE_ICON_KEYS {
+    debug_assert(space_icon_to_wire(key) == Some("icon:" + key), "bare key -> icon:<key>: " + key)
+    debug_assert(space_icon_to_wire("icon:" + key) == Some("icon:" + key), "prefixed key -> icon:<key>: " + key)
+  }
+  debug_assert(space_icon_to_wire("sparkle") == Some("icon:sparkles"), "legacy sparkle -> icon:sparkles")
+  debug_assert(space_icon_to_wire("🚀") == Some("🚀"), "emoji stays raw emoji")
+  debug_assert(space_icon_to_wire("❤️") == Some("❤️"), "variation-selector emoji preserved")
+  debug_assert(space_icon_to_wire("") is None && space_icon_to_wire("not_an_icon") is None && space_icon_to_wire("eye_off") is None, "invalid/incognito icon rejected")
+}
+
+test "space metadata bidirectional LWW, desktop theme object preservation, envelope restore, and incognito guard" {
+  let store = MobileSyncStore::signed_out(device_id="ios-meta-1")
+  let desktop_raw = "{\"updated_at_ms\":4000,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"DeskWork\",\"icon\":\"icon:briefcase\",\"color\":\"blue\",\"theme\":{\"mode\":\"dark\",\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#4B6BFF\"}],\"grain\":0.1,\"intensity\":0.5},\"order\":2,\"profileId\":\"Default\",\"updated_at_ms\":4000},{\"id\":\"sp-str-theme\",\"name\":\"StrTheme\",\"icon\":\"🦊\",\"theme\":\"teal\",\"updated_at_ms\":4000},{\"id\":\"space-incognito\",\"name\":\"Secret\",\"icon\":\"icon:fire\",\"color\":\"red\",\"updated_at_ms\":4000}],\"pinnedTabs\":[]}"
+  let desktop_doc = expect_ok(zan_sync_core::parse_spaces_doc(desktop_raw), "parse desktop spaces.json")
+  debug_assert(store.load_remote_snapshot(SyncUiState::Synced(4000L), [("mac-01", desktop_doc)], [], synced_at_ms=4000L, sync_seq=1), "load desktop snapshot")
+
+  // Inbound projection: incognito excluded, object theme does not corrupt color, string theme fallback works.
+  debug_assert(store.view.spaces.length() == 2, "incognito excluded from view")
+  let mut seen_work = false
+  let mut seen_str = false
+  for sp in store.view.spaces {
+    if sp.id == "sp-work" { seen_work = sp.icon == Some("icon:briefcase") && sp.color == Some("blue") }
+    if sp.id == "sp-str-theme" { seen_str = sp.icon == Some("🦊") && sp.color == Some("teal") }
+  }
+  debug_assert(seen_work, "desktop icon+color projected")
+  debug_assert(seen_str, "emoji + string theme fallback projected")
+
+  // Incognito and non-positive timestamp rejected.
+  debug_assert(store.upsert_space_metadata(INCOGNITO_SPACE_ID, "Incog", "fire", space_palette_red(), 5000L).is_err(), "incognito space rejected")
+  debug_assert(store.upsert_space_metadata("sp-work", "ZeroTs", "rocket", space_palette_purple(), 0L).is_err(), "zero timestamp rejected")
+
+  // Outbound mobile edit (newer ts=5000): encodes icon:rocket + color:purple while preserving desktop theme object, order, profileId.
+  let _ = expect_ok(store.upsert_space_metadata("sp-work", "MobileWork", "rocket", space_palette_purple(), 5000L), "upsert mobile space edit")
+  debug_assert(store.pending_space_count() == 1 && store.has_pending_mutations(), "pending space recorded")
+  let mut work_edited_ok = false
+  for sp in store.view.spaces {
+    if sp.id == "sp-work" { work_edited_ok = sp.name == "MobileWork" && sp.icon == Some("icon:rocket") && sp.color == Some("purple") }
+  }
+  debug_assert(work_edited_ok, "newer mobile edit wins local projection")
+
+  let delta_wire = store.encode_pending_pins_json()
+  let parsed_delta = expect_ok(zan_sync_core::parse_spaces_doc(delta_wire), "delta roundtrips through zan_sync_core")
+  debug_assert(parsed_delta.spaces.length() == 1, "delta contains 1 space")
+  let sp_fields = parsed_delta.spaces[0].raw_fields
+  debug_assert(zan_sync_core::j_get_str(sp_fields, "icon") == Some("icon:rocket"), "wire icon is icon:rocket")
+  debug_assert(zan_sync_core::j_get_str(sp_fields, "color") == Some("purple"), "wire color is purple")
+  debug_assert(zan_sync_core::j_get(sp_fields, "theme") is None && zan_sync_core::j_get(sp_fields, "order") is None && zan_sync_core::j_get(sp_fields, "profileId") is None, "sparse pending delta never freezes stale desktop fields")
+  let merged_doc = store.merged_spaces_doc()
+  let mut merged_work_ok = false
+  for s in merged_doc.spaces {
+    if s.id == "sp-work" {
+      merged_work_ok = zan_sync_core::j_get_i64(s.raw_fields, "order") == Some(2L) &&
+      zan_sync_core::j_get_str(s.raw_fields, "profileId") == Some("Default") &&
+      zan_sync_core::j_get(s.raw_fields, "theme") is Some(json::JsonValue::JObj(_))
+    }
+  }
+  debug_assert(merged_work_ok, "merged_spaces_doc enriches desktop theme object, order, and profileId from latest remote")
+
+  // Cold-restart envelope persistence + merge + legacy envelope compatibility + reauth preservation + sign_out clear.
+  let env = store.encode_pending_pins_envelope("lin@example.com")
+  let restored = MobileSyncStore::signed_out(device_id="ios-meta-1")
+  let _ = expect_ok(restored.restore_pending_pins_envelope(env, "lin@example.com"), "restore envelope with pending space")
+  debug_assert(restored.pending_space_count() == 1 && restored.view.spaces.length() == 1 && restored.view.spaces[0].icon == Some("icon:rocket"), "pending space restored across cold restart")
+
+  // Same-account reauth keeps pending space; remote newer ts=6000 supersedes it.
+  restored.reset_for_reauth()
+  debug_assert(restored.pending_space_count() == 1, "reauth preserves pending space")
+  let newer_desktop = expect_ok(
+    zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":6000,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"DeskNewer\",\"icon\":\"icon:flask\",\"color\":\"green\",\"updated_at_ms\":6000}],\"pinnedTabs\":[]}"),
+    "parse newer desktop",
+  )
+  debug_assert(restored.load_remote_snapshot(SyncUiState::Synced(6000L), [("mac-01", newer_desktop)], [], synced_at_ms=6000L, sync_seq=1), "remote newer snapshot loaded")
+  debug_assert(restored.pending_space_count() == 0, "superseded pending space settled")
+  debug_assert(restored.view.spaces[0].name == "DeskNewer" && restored.view.spaces[0].icon == Some("icon:flask") && restored.view.spaces[0].color == Some("green"), "remote newer wins LWW")
+
+  // Legacy envelope without spaces field restores cleanly; sign_out clears pending spaces.
+  let legacy_env = "{\"account_key\":\"lin@example.com\",\"device_id\":\"ios-meta-1\",\"spaces_doc\":{\"updated_at_ms\":0,\"pinnedTabs\":[]}}"
+  debug_assert(restored.merge_pending_pins_envelope(legacy_env, "lin@example.com").is_ok(), "legacy envelope without spaces field is compatible")
+  let _ = expect_ok(restored.upsert_space_metadata("sp-work", "Temp", "heart", space_palette_red(), 7000L), "queue temp space")
+  restored.sign_out()
+  debug_assert(restored.pending_space_count() == 0 && !restored.has_pending_mutations(), "sign_out clears pending spaces")
+}

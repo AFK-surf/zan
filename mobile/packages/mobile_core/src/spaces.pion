@@ -67,6 +67,7 @@ pub struct MobileSpace {
   pub kind : SpaceKind
   pub palette : SpacePalette
   pub pinned_sites : Array[PinnedSite]
+  pub sync_account_id : Option[String]
 }
 
 pub fn MobileSpace::is_incognito(self : MobileSpace) -> Bool { self.kind == SpaceKind::Incognito }
@@ -289,14 +290,14 @@ pub fn space_icon_key(raw : String) -> Option[String] {
 pub enum SpaceEdit { Title(String); Icon(String); Theme(String) }
 
 pub fn built_in_incognito_space() -> MobileSpace {
-  MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, palette: space_palette_incognito(), pinned_sites: [] }
+  MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, palette: space_palette_incognito(), pinned_sites: [], sync_account_id: None }
 }
 
 pub fn default_regular_spaces() -> Array[MobileSpace] {
   [
-    MobileSpace::{ id: "space-work", title: "Work", icon_key: "briefcase", kind: SpaceKind::Regular, palette: space_palette_work(), pinned_sites: [] },
-    MobileSpace::{ id: "space-design", title: "Design", icon_key: "palette", kind: SpaceKind::Regular, palette: space_palette_design(), pinned_sites: [] },
-    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkles", kind: SpaceKind::Regular, palette: space_palette_personal(), pinned_sites: [] },
+    MobileSpace::{ id: "space-work", title: "Work", icon_key: "briefcase", kind: SpaceKind::Regular, palette: space_palette_work(), pinned_sites: [], sync_account_id: None },
+    MobileSpace::{ id: "space-design", title: "Design", icon_key: "palette", kind: SpaceKind::Regular, palette: space_palette_design(), pinned_sites: [], sync_account_id: None },
+    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkles", kind: SpaceKind::Regular, palette: space_palette_personal(), pinned_sites: [], sync_account_id: None },
   ]
 }
 
@@ -376,6 +377,19 @@ pub fn transition_posture(state : PostureState, next_posture : DevicePosture) ->
   PostureState::{ ..state, posture: next_posture }
 }
 
+#derive(Eq)
+pub struct DeferredSpaceEdit {
+  pub account_id : String
+  pub space_id : String
+  pub title : Option[String]
+  pub title_ms : Int64
+  pub icon : Option[String]
+  pub icon_ms : Int64
+  pub color : Option[String]
+  pub color_ms : Int64
+  pub updated_at_ms : Int64
+}
+
 pub struct MobileSpaceStore {
   pub mut spaces : Array[MobileSpace]
   pub mut active_space_id : String
@@ -392,6 +406,7 @@ pub struct MobileSpaceStore {
   priv mut active_tab_by_space : Map[String, String]
   pub space_title_edited : Map[String, (Int64, Option[String])]
   pub deferred_unpin_tombstones : Array[(String, String, Int64)]
+  pub deferred_space_edits : Array[DeferredSpaceEdit]
 }
 
 pub fn MobileSpaceStore::new(settings~ : MobileSettings = MobileSettings::default()) -> MobileSpaceStore {
@@ -402,8 +417,75 @@ pub fn MobileSpaceStore::new(settings~ : MobileSettings = MobileSettings::defaul
     spaces, active_space_id: first_id, tabs, surface: mobile_surface_from_startup(tabs.initial_startup_surface()),
     app_in_background: false, opaque_shield_armed: false, closed_tab_undo: None, posture: DevicePosture::Phone, scroll_offset_y: 0.0,
     active_regular_space_id: first_id, normal_search_draft: "", incognito_search_draft: "", active_tab_by_space: Map::new(),
-    space_title_edited: Map::new(), deferred_unpin_tombstones: [],
+    space_title_edited: Map::new(), deferred_unpin_tombstones: [], deferred_space_edits: [],
   }
+}
+
+fn merge_deferred_space_edit_into(
+  list : Array[DeferredSpaceEdit],
+  acc : String,
+  sid : String,
+  title : Option[String],
+  title_ms : Int64,
+  icon : Option[String],
+  icon_ms : Int64,
+  color : Option[String],
+  color_ms : Int64,
+) -> Unit {
+  if sid == "" || sid == INCOGNITO_SPACE_ID { return }
+  let has_t = title.is_some() && title_ms > 0L
+  let has_i = icon.is_some() && icon_ms > 0L
+  let has_c = color.is_some() && color_ms > 0L
+  if !has_t && !has_i && !has_c { return }
+  let max3 = fn(a : Int64, b : Int64, c : Int64) {
+    let m = if a > b { a } else { b }
+    if c > m { c } else { m }
+  }
+  for i in 0..<list.length() {
+    let cur = list[i]
+    if cur.account_id == acc && cur.space_id == sid {
+      let (nt, ntms) = if has_t && (cur.title.is_none() || title_ms >= cur.title_ms) { (title, title_ms) } else { (cur.title, cur.title_ms) }
+      let (ni, nims) = if has_i && (cur.icon.is_none() || icon_ms >= cur.icon_ms) { (icon, icon_ms) } else { (cur.icon, cur.icon_ms) }
+      let (nc, ncms) = if has_c && (cur.color.is_none() || color_ms >= cur.color_ms) { (color, color_ms) } else { (cur.color, cur.color_ms) }
+      list[i] = DeferredSpaceEdit::{
+        account_id: acc, space_id: sid,
+        title: nt, title_ms: ntms, icon: ni, icon_ms: nims, color: nc, color_ms: ncms,
+        updated_at_ms: max3(ntms, nims, ncms),
+      }
+      return
+    }
+  }
+  let tms = if has_t { title_ms } else { 0L }
+  let ims = if has_i { icon_ms } else { 0L }
+  let cms = if has_c { color_ms } else { 0L }
+  list.push(DeferredSpaceEdit::{
+    account_id: acc, space_id: sid,
+    title: if has_t { title } else { None }, title_ms: tms,
+    icon: if has_i { icon } else { None }, icon_ms: ims,
+    color: if has_c { color } else { None }, color_ms: cms,
+    updated_at_ms: max3(tms, ims, cms),
+  })
+}
+
+pub fn MobileSpaceStore::record_deferred_space_edit(
+  self : MobileSpaceStore,
+  account_id : String,
+  space_id : String,
+  updated_at_ms : Int64,
+  title~ : Option[String] = None,
+  icon~ : Option[String] = None,
+  color~ : Option[String] = None,
+  title_ms~ : Int64 = 0L,
+  icon_ms~ : Int64 = 0L,
+  color_ms~ : Int64 = 0L,
+) -> Unit {
+  let acc = account_id.trim()
+  let sid = space_id.trim()
+  if acc == "" || sid == "" || sid == INCOGNITO_SPACE_ID { return }
+  let tms = if title_ms > 0L { title_ms } else { updated_at_ms }
+  let ims = if icon_ms > 0L { icon_ms } else { updated_at_ms }
+  let cms = if color_ms > 0L { color_ms } else { updated_at_ms }
+  merge_deferred_space_edit_into(self.deferred_space_edits, acc, sid, title, tms, icon, ims, color, cms)
 }
 
 pub fn MobileSpaceStore::record_title_edit(self : MobileSpaceStore, space_id : String, edited_ms : Int64, account_id~ : Option[String] = None) -> Unit {
@@ -606,7 +688,7 @@ pub fn MobileSpaceStore::add_space(self : MobileSpaceStore, id : String, title :
   let space = MobileSpace::{
     id: trimmed, title: space_title(title).unwrap_or(trimmed),
     icon_key: space_icon_key(icon_key).unwrap_or("folder"),
-    kind: SpaceKind::Regular, palette, pinned_sites: [],
+    kind: SpaceKind::Regular, palette, pinned_sites: [], sync_account_id: None,
   }
   let out : Array[MobileSpace] = []
   for s in self.spaces { if !s.is_incognito() { out.push(s) } }
@@ -819,6 +901,7 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
   view : DesktopSyncView,
   account_id~ : Option[String] = None,
   protected_title_ids~ : Map[String, Bool] = Map::new(),
+  pending_space_fields~ : Option[Map[String, (Bool, Bool, Bool)]] = None,
 ) -> Bool {
   let mut changed = false
   let live_space_ids : Map[String, Bool] = Map::new()
@@ -847,6 +930,7 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
     if dsid == "" || dsid == INCOGNITO_SPACE_ID || live_space_ids.get(dsid).is_some() { continue }
     let idx = match spaces_find_idx(self.spaces, dsid) { Some(i) if !self.spaces[i].is_incognito() => i; _ => continue }
     let cur = self.spaces[idx]
+    if cur.sync_account_id is Some(owner) && Some(owner) != account_id { continue }
     let kept_local_pins : Array[PinnedSite] = []
     for existing in cur.pinned_sites {
       if !is_owned_by_active(existing) && !is_tombstoned_pin(existing) {
@@ -874,6 +958,7 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
       Some(idx) => {
         let cur = self.spaces[idx]
         if cur.is_incognito() { continue }
+        if cur.sync_account_id is Some(owner) && Some(owner) != account_id { continue }
         let local_unbound_urls : Map[String, Bool] = Map::new()
         let local_unbound_pins : Array[PinnedSite] = []
         for existing in cur.pinned_sites {
@@ -885,27 +970,45 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
         let next_pins = build_projected_pins(sorted_pins, account_id, local_unbound_urls)
         for lp in local_unbound_pins { next_pins.push(lp) }
         let inflight_prot = protected_title_ids.get(sp.id).is_some()
-        let title_protected = inflight_prot || match self.space_title_edited.get(sp.id) {
-          Some((local_ts, edit_acc)) if edit_acc.is_none() || edit_acc == account_id => sp.updated_at_ms <= local_ts
-          _ => false
-        }
-        let next_title = if !title_protected && sp.name.trim() != "" {
-          let _ = self.space_title_edited.remove(sp.id)
-          sp.name
+        let (title_prot, icon_prot, color_prot) = if inflight_prot {
+          (true, true, true)
         } else {
-          cur.title
+          match pending_space_fields {
+            Some(pend_map) => match pend_map.get(sp.id) { Some(flags) => flags; None => (false, false, false) }
+            None => match self.space_title_edited.get(sp.id) {
+              Some((local_ts, edit_acc)) if edit_acc.is_none() || edit_acc == account_id => {
+                let p = sp.updated_at_ms <= local_ts
+                (p, p, p)
+              }
+              _ => (false, false, false)
+            }
+          }
         }
-        if cur.title != next_title || cur.pinned_sites != next_pins {
-          self.spaces[idx] = MobileSpace::{ ..cur, title: next_title, pinned_sites: next_pins }
+        let remote_icon = match sp.icon { Some(raw) => space_icon_key(raw); None => None }
+        let remote_palette = match sp.color { Some(raw) => space_theme_palette(raw); None => None }
+        let has_remote_meta = sp.name.trim() != "" || remote_icon.is_some() || remote_palette.is_some()
+        let next_title = if !title_prot && sp.name.trim() != "" { sp.name } else { cur.title }
+        let next_icon = if !icon_prot { remote_icon.unwrap_or(cur.icon_key) } else { cur.icon_key }
+        let next_palette = if !color_prot { remote_palette.unwrap_or(cur.palette) } else { cur.palette }
+        // Remotely created Spaces keep their bound `sync_account_id`; built-in/local unbound Spaces
+        // stay `None` so the active account can sync new edits made in its session without leaking prior values.
+        if !title_prot && !icon_prot && !color_prot && has_remote_meta {
+          let _ = self.space_title_edited.remove(sp.id)
+        }
+        if cur.title != next_title || cur.icon_key != next_icon || cur.palette != next_palette || cur.pinned_sites != next_pins {
+          self.spaces[idx] = MobileSpace::{ ..cur, title: next_title, icon_key: next_icon, palette: next_palette, pinned_sites: next_pins }
           changed = true
         }
       }
       None => {
         let next_pins = build_projected_pins(sorted_pins, account_id, Map::new())
         let title = if sp.name.trim() != "" { sp.name } else { sp.id }
-        if self.add_space(sp.id, title, "folder", space_palette_work()) {
+        let icon_key = match sp.icon { Some(raw) => space_icon_key(raw).unwrap_or("folder"); None => "folder" }
+        let palette = match sp.color { Some(raw) => space_theme_palette(raw).unwrap_or(space_palette_work()); None => space_palette_work() }
+        let clean_acc = match account_id { Some(a) if a.trim() != "" => Some(a.trim()); _ => None }
+        if self.add_space(sp.id, title, icon_key, palette) {
           if spaces_find_idx(self.spaces, sp.id) is Some(idx) {
-            self.spaces[idx] = MobileSpace::{ ..self.spaces[idx], pinned_sites: next_pins }
+            self.spaces[idx] = MobileSpace::{ ..self.spaces[idx], pinned_sites: next_pins, sync_account_id: clean_acc }
           }
           changed = true
         }
@@ -916,6 +1019,7 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
   for i in 0..<self.spaces.length() {
     let cur = self.spaces[i]
     if cur.is_incognito() || live_space_ids.get(cur.id).is_some() { continue }
+    if cur.sync_account_id is Some(owner) && Some(owner) != account_id { continue }
     let kept : Array[PinnedSite] = []
     for existing in cur.pinned_sites {
       if !is_owned_by_active(existing) && !is_tombstoned_pin(existing) {
@@ -1167,6 +1271,10 @@ fn spaces_write_space_json(sb : StringBuilder, s : MobileSpace, title_edit : Opt
   json::write_json_string(sb, s.icon_key)
   sb.write_string(",\"kind\":")
   json::write_json_string(sb, s.kind.key())
+  if s.sync_account_id is Some(acc) && acc != "" {
+    sb.write_string(",\"sync_account_id\":")
+    json::write_json_string(sb, acc)
+  }
   if space_theme_key(s.palette) is Some(key) {
     sb.write_string(",\"theme\":")
     json::write_json_string(sb, key)
@@ -1229,7 +1337,68 @@ fn spaces_decode_space(it : json::JsonValue, seen_ids : Map[String, Bool], fallb
       }
     }
   }
-  Some(MobileSpace::{ id: sid, title: space_title(tabs_str(it, "title").unwrap_or("")).unwrap_or(sid), icon_key: space_icon_key(tabs_str(it, "icon_key").unwrap_or("")).unwrap_or("folder"), kind: SpaceKind::Regular, palette, pinned_sites: pins })
+  let sync_acc = match tabs_str(it, "sync_account_id") { Some(v) if v.trim() != "" => Some(v.trim()); _ => None }
+  Some(MobileSpace::{ id: sid, title: space_title(tabs_str(it, "title").unwrap_or("")).unwrap_or(sid), icon_key: space_icon_key(tabs_str(it, "icon_key").unwrap_or("")).unwrap_or("folder"), kind: SpaceKind::Regular, palette, pinned_sites: pins, sync_account_id: sync_acc })
+}
+
+fn write_deferred_space_edits_json(
+  sb : StringBuilder,
+  key : String,
+  items : Array[DeferredSpaceEdit],
+  with_account : Bool,
+) -> Unit {
+  if items.is_empty() { return }
+  sb.write_string(",\"")
+  sb.write_string(key)
+  sb.write_string("\":[")
+  for i in 0..<items.length() {
+    if i > 0 { sb.write_string(",") }
+    let item = items[i]
+    sb.write_string("{")
+    if with_account {
+      sb.write_string("\"account_id\":")
+      json::write_json_string(sb, item.account_id)
+      sb.write_string(",\"space_id\":")
+    } else {
+      sb.write_string("\"space_id\":")
+    }
+    json::write_json_string(sb, item.space_id)
+    if item.title is Some(t) { sb.write_string(",\"title\":"); json::write_json_string(sb, t); sb.write_string(",\"title_ms\":"); sb.write_string(item.title_ms.to_string()) }
+    if item.icon is Some(ic) { sb.write_string(",\"icon\":"); json::write_json_string(sb, ic); sb.write_string(",\"icon_ms\":"); sb.write_string(item.icon_ms.to_string()) }
+    if item.color is Some(c) { sb.write_string(",\"color\":"); json::write_json_string(sb, c); sb.write_string(",\"color_ms\":"); sb.write_string(item.color_ms.to_string()) }
+    sb.write_string(",\"updated_at_ms\":")
+    sb.write_string(item.updated_at_ms.to_string())
+    sb.write_string("}")
+  }
+  sb.write_string("]")
+}
+
+fn decode_deferred_space_edits(
+  doc : json::JsonValue,
+  key : String,
+  require_account : Bool,
+) -> Array[DeferredSpaceEdit] {
+  let out : Array[DeferredSpaceEdit] = []
+  if json::obj_get(doc, key) is Some(json::JsonValue::JArr(items)) {
+    for dit in items {
+      if dit is json::JsonValue::JObj(_) {
+        let ca = if require_account { tabs_str(dit, "account_id").unwrap_or("").trim() } else { "" }
+        if (!require_account || ca != "") && (tabs_str(dit, "space_id"), tabs_int(dit, "updated_at_ms")) is (Some(sid), Some(ts)) {
+          let cs = sid.trim()
+          let t = tabs_str(dit, "title")
+          let ic = tabs_str(dit, "icon")
+          let co = tabs_str(dit, "color")
+          let tms = if t.is_some() { tabs_int(dit, "title_ms").unwrap_or(ts) } else { 0L }
+          let ims = if ic.is_some() { tabs_int(dit, "icon_ms").unwrap_or(ts) } else { 0L }
+          let cms = if co.is_some() { tabs_int(dit, "color_ms").unwrap_or(ts) } else { 0L }
+          if cs != "" && cs != INCOGNITO_SPACE_ID && ts > 0L && (t.is_some() || ic.is_some() || co.is_some()) {
+            out.push(DeferredSpaceEdit::{ account_id: ca, space_id: cs, title: t, title_ms: tms, icon: ic, icon_ms: ims, color: co, color_ms: cms, updated_at_ms: ts })
+          }
+        }
+      }
+    }
+  }
+  out
 }
 
 ///| Persists regular Spaces, their palettes/pins, active regular Space, and normal TabManager snapshot.
@@ -1263,6 +1432,7 @@ pub fn MobileSpaceStore::snapshot_json(self : MobileSpaceStore) -> String {
     }
     sb.write_string("]")
   }
+  write_deferred_space_edits_json(sb, "deferred_space_edits", self.deferred_space_edits, true)
   sb.write_string(",\"tab_snapshot\":")
   tabs_write_snapshot_json(self.tabs, sb)
   sb.write_string("}")
@@ -1330,11 +1500,12 @@ pub fn MobileSpaceStore::from_snapshot_json(raw : String) -> Result[MobileSpaceS
       }
     }
   }
+  let deferred_space_edits = decode_deferred_space_edits(doc, "deferred_space_edits", true)
   let store = MobileSpaceStore::{
     spaces, active_space_id: active_reg, tabs, surface: MobileSurface::SearchEmpty, app_in_background: false, opaque_shield_armed: false,
     closed_tab_undo: None, posture: DevicePosture::Phone, scroll_offset_y: 0.0, active_regular_space_id: active_reg,
     normal_search_draft: "", incognito_search_draft: "", active_tab_by_space: Map::new(),
-    space_title_edited: title_edits, deferred_unpin_tombstones: deferred_unpins,
+    space_title_edited: title_edits, deferred_unpin_tombstones: deferred_unpins, deferred_space_edits,
   }
   if store.tabs.active_tab_id is Some(tid) && tabs_find_idx(store.tabs.tabs, tid) is Some(i) {
     let tid_space = store.tab_space_id(store.tabs.tabs[i])
