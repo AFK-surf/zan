@@ -450,12 +450,23 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
   })
 }
 
-///| A tab's card: its site's mark over its head, its face with no picture of the page: a letter, its title, its site.
+///| A tab's card: its site's mark over its head, and either its captured viewport preview (normal tabs with a live
+///| snapshot) or a letter, title, and site fallback.
 #render_thread
 fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at : () -> Int, leaving : () -> Bool, going : () -> Double, lift_up : () -> Double, tab : () -> Option[mobile_core::MobileTab], place : () -> (Double, Double, Double, Double), on_press : () -> Unit) -> Unit {
-  let _ = id
   let site = slot.memo(fn() { match tab() { Some(t) => family_host(t.url); None => "" } })
   let title = fn() { match tab() { Some(t) if t.title != "" && t.title != t.url => t.title; Some(_) => site(); None => "" } }
+  let snap_key = slot.memo(fn() {
+    if leaving() || !s.app.has_normal_tab(id) { return None }
+    match tab() {
+      Some(t) if !t.incognito && t.space_id != Some(mobile_core::INCOGNITO_SPACE_ID) =>
+      match s.app.tab_snapshot_key(id) {
+        Some(k) if ui::has_image(k) => Some(k)
+        _ => None
+      }
+      _ => None
+    }
+  })
   let head = mobile_tokens::sp_32
   let step = fn() { place().2 * arc_card_step }
   let off = slot.memo(fn() { deck.off(slot, at(), gone=leaving()) })
@@ -494,21 +505,38 @@ fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at 
       mobile_tokens::lerp_color(mobile_tokens::lerp_color(mobile_ui::surface_fill(th, .Raised), th.accent, 0.08), 0x000000FFL, 0.09 * arc_card_under(off()))
     }, children=fn(face) {
       let _ = face.fills_across(view::Live::Is(true)).height(view::Live::By(fn() { Some(place().3) }))
-      // (what a card under the middle one says is cut by it: it says nothing till it is on top, and nothing a third of
-      // its way out, carried however far up over the head of the one that takes its place. Its words keep clear of
-      // where the next card lies over it; on a card wider than tall they stand beside its letter)
-      face.switch_by(fn() { let (_, _, w, h) = place(); w > h }, fn(body, flat) {
-        let _ = body.fill().center().row(view::Live::Is(flat)).gap(view::Live::Is(mobile_tokens::sp_16)).alpha(view::Live::By(fn() { (1.0 - arc_card_under(off()).min(1.0)) * (1.0 - 3.0 * going()).max(0.0) }))
-        .padding(view::Live::By(fn() { let x = place().2 * (1.0 - arc_card_step) + mobile_tokens::sp_8; (x, mobile_tokens::sp_16, x, mobile_tokens::sp_16) }))
-        let _ = mobile_ui::Surface(body, kind=.Pill, radius=.R(mobile_tokens::r_m), children=fn(box) {
-          let _ = box.fixed(64.0, 64.0).center().hides(view::Live::Is(true))
-          let _ = family_text(box, fn() { family_letter(site()) }, .Title1)
-        })
-        let _ = body.box(fn(words) {
-          let _ = words.shrink(view::Live::Is(1.0)).gap(view::Live::Is(mobile_tokens::sp_8)).fills_across(view::Live::Is(!flat))
-          let _ = mobile_ui::Label(words, text=title, style=.Headline, centered=!flat, lines=.Max(2))
-          let _ = family_text(words, site, .Footnote, ink=.Secondary, centered=!flat)
-        })
+      face.switch_by(fn() { snap_key() is Some(_) }, fn(content, has_snap) {
+        let _ = content.fill()
+        if has_snap {
+          let _ = content.image(view::Live::By(fn() {
+            match snap_key() {
+              Some(k) => Some((k, "", 0))
+              None => None
+            }
+          })).image_covers_at(view::Live::Is(Some((0.5, 0.0)))).image_fades(view::Live::Is(false))
+          let _ = content.box(fn(scrim) {
+            let _ = scrim.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .points(view::Live::Is(false)).hides(view::Live::Is(true))
+            .bg(0x000000FFL).alpha(view::Live::By(fn() { 0.09 * arc_card_under(off()) }))
+          })
+        } else {
+          // (what a card under the middle one says is cut by it: it says nothing till it is on top, and nothing a third of
+          // its way out, carried however far up over the head of the one that takes its place. Its words keep clear of
+          // where the next card lies over it; on a card wider than tall they stand beside its letter)
+          content.switch_by(fn() { let (_, _, w, h) = place(); w > h }, fn(body, flat) {
+            let _ = body.fill().center().row(view::Live::Is(flat)).gap(view::Live::Is(mobile_tokens::sp_16)).alpha(view::Live::By(fn() { (1.0 - arc_card_under(off()).min(1.0)) * (1.0 - 3.0 * going()).max(0.0) }))
+            .padding(view::Live::By(fn() { let x = place().2 * (1.0 - arc_card_step) + mobile_tokens::sp_8; (x, mobile_tokens::sp_16, x, mobile_tokens::sp_16) }))
+            let _ = mobile_ui::Surface(body, kind=.Pill, radius=.R(mobile_tokens::r_m), children=fn(box) {
+              let _ = box.fixed(64.0, 64.0).center().hides(view::Live::Is(true))
+              let _ = family_text(box, fn() { family_letter(site()) }, .Title1)
+            })
+            let _ = body.box(fn(words) {
+              let _ = words.shrink(view::Live::Is(1.0)).gap(view::Live::Is(mobile_tokens::sp_8)).fills_across(view::Live::Is(!flat))
+              let _ = mobile_ui::Label(words, text=title, style=.Headline, centered=!flat, lines=.Max(2))
+              let _ = family_text(words, site, .Footnote, ink=.Secondary, centered=!flat)
+            })
+          })
+        }
       })
     })
   })

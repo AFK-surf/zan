@@ -1,0 +1,370 @@
+///| Unit and adversarial tests for `TabSnapshotCache` and `MobileAppState` snapshot lifecycle:
+///| LRU eviction + `forget_image`, incognito zero-cache red line, stale async callback guards,
+///| concurrent deduplication, cold-start zero overhead, and per-tab fine-grained reactivity.
+
+import "hostapi"
+import "mobile_core"
+import "signals"
+import "ui"
+
+///| Minimal valid 1x1 RGB PNG for deterministic snapshot tests (no disk IO).
+fn snap_test_png() -> Bytes {
+  let raw : Array[Int] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+    0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+    0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+  ]
+  let out = Bytes::new(raw.length())
+  for i in 0..<raw.length() { out[i] = raw[i].to_byte() }
+  out
+}
+
+test "tab_snapshots: LRU caps at 16, evicts least recently used, and calls forget_image" {
+  let t = ui::Tester::tree(fn(_root) { () })
+  let cache = TabSnapshotCache::new()
+  let png = snap_test_png()
+  let keys : Array[String] = []
+  for i in 0..<16 {
+    let tid = "tab-\{i}"
+    let k = match cache.store_bytes(tid, "https://example.com/\{i}", png) {
+      Some(k) => k
+      None => panic("expected key for " + tid)
+    }
+    keys.push(k)
+    debug_assert(ui::has_image(k), "stored key must exist in ui image store: " + k)
+  }
+  debug_assert(cache.len() == 16, "cache must hold 16 entries")
+  // Touch tab-0 so tab-1 becomes the least recently used entry.
+  cache.touch("tab-0")
+  let k16 = match cache.store_bytes("tab-16", "https://example.com/16", png) {
+    Some(k) => k
+    None => panic("expected key for tab-16")
+  }
+  debug_assert(cache.len() == 16, "cache must remain capped at 16 after overflow")
+  debug_assert(ui::has_image(keys[0]), "touched tab-0 must stay cached")
+  debug_assert(!ui::has_image(keys[1]), "evicted LRU tab-1 must be released via forget_image")
+  debug_assert(cache.peek_key("tab-1") is None, "evicted tab-1 must be removed from cache")
+  debug_assert(ui::has_image(k16), "new tab-16 must be cached")
+
+  // Replacing an existing tab releases its previous key immediately.
+  let old_k0 = keys[0]
+  let new_k0 = match cache.store_bytes("tab-0", "https://example.com/0-updated", png) {
+    Some(k) => k
+    None => panic("expected replacement key for tab-0")
+  }
+  debug_assert(new_k0 != old_k0, "replacement key must be monotonic")
+  debug_assert(!ui::has_image(old_k0), "replaced key must be released via forget_image")
+  debug_assert(ui::has_image(new_k0), "replacement key must exist")
+
+  cache.clear_all()
+  debug_assert(cache.len() == 0, "clear_all must empty cache")
+  debug_assert(!ui::has_image(new_k0) && !ui::has_image(k16), "clear_all must forget every cached image")
+  t.dispose()
+}
+
+test "tab_snapshots: per-tab reactivity updates only the target tab subscriber" {
+  let t = ui::Tester::tree(fn(_root) { () })
+  let cache = TabSnapshotCache::new()
+  let png = snap_test_png()
+  let a_runs = signals::ref_new(0)
+  let b_runs = signals::ref_new(0)
+  let stop_a = signals::effect(fn() { let _ = cache.key_for("tab-a"); a_runs.v += 1 })
+  let stop_b = signals::effect(fn() { let _ = cache.key_for("tab-b"); b_runs.v += 1 })
+  debug_assert(a_runs.v == 1 && b_runs.v == 1, "initial subscriptions run once")
+  let _ = cache.store_bytes("tab-a", "https://example.com/a", png)
+  debug_assert(a_runs.v == 2, "updating tab-a notifies tab-a subscriber")
+  debug_assert(b_runs.v == 1, "updating tab-a must NOT notify tab-b subscriber: b_runs=\{b_runs.v}")
+  cache.invalidate("tab-a")
+  debug_assert(a_runs.v == 3 && b_runs.v == 1, "invalidating tab-a must NOT notify tab-b subscriber")
+  stop_a()
+  stop_b()
+  cache.clear_all()
+  t.dispose()
+}
+
+test "tab_snapshots: incognito tabs trigger zero take_snapshot and zero add_image" {
+  let r = family_rig(pages=0, at=0)
+  let tab = r.state.open_url("https://private.example.com/secret", title="Secret", incognito=true)
+  let nv = match r.state.browser_for(tab.id) { Some(v) => v; None => panic("no incognito browser") }
+  r.t.browser_page(nv.id(), title="Secret", loading=false)
+  r.t.frame()
+  // Leave to Spaces, open search, and attempt direct capture calls — all must be rejected.
+  r.state.select_shell_tab(1)
+  r.t.frame()
+  let _ = r.state.capture_tab_snapshot(tab.id, force=true)
+  let _ = r.state.capture_active_snapshot(force=true)
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 0, "incognito must issue 0 take_snapshot requests")
+  debug_assert(r.state.tab_snapshots.len() == 0, "incognito must store 0 cached snapshots")
+  debug_assert(r.state.tab_snapshots.store_bytes(tab.id, tab.url, snap_test_png(), incognito=true) is None, "store_bytes rejects incognito")
+  debug_assert(r.state.tab_snapshots.begin_capture(tab.id, tab.url, nv.id(), incognito=true, force=true) is None, "begin_capture rejects incognito")
+  r.t.dispose()
+}
+
+test "tab_snapshots: cold start, loading, empty URL, and error pages do not trigger take_snapshot" {
+  let r = family_rig(pages=0, at=0)
+  // Cold start with no loaded page: 0 snapshots and 0 errors.
+  r.t.frame()
+  debug_assert(r.state.tab_snapshots.len() == 0, "cold start empty page has 0 snapshots")
+  let tab = r.state.open_url("https://example.com/loading", title="Loading")
+  let nv = match r.state.browser_for(tab.id) { Some(v) => v; None => panic("no browser") }
+  // Before page commits / while loading: 0 requests even when leaving to Spaces.
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 0, "uncommitted page must not snapshot immediately")
+  r.t.browser_page(nv.id(), title="Loading", loading=true)
+  r.t.frame()
+  r.state.select_shell_tab(1)
+  r.t.frame()
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 0, "loading page must not snapshot")
+  // Error page: 0 requests.
+  r.state.select_shell_tab(0)
+  r.t.browser_fails(nv.id(), "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://example.com/loading")
+  r.t.frame()
+  let _ = r.state.capture_active_snapshot(force=true)
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 0, "error page must not snapshot")
+  r.t.dispose()
+}
+
+test "tab_snapshots: concurrent deduplication issues only one in-flight request per (tab_id, url)" {
+  let r = family_rig(pages=0, at=0)
+  let tab = r.state.open_url("https://example.com/dedup", title="Dedup")
+  let nv = match r.state.browser_for(tab.id) { Some(v) => v; None => panic("no browser") }
+  r.t.browser_page(nv.id(), title="Dedup", loading=false)
+  r.t.frame()
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 1, "load complete dispatches 1 snapshot")
+  // Repeated forced captures while still in-flight must dedupe.
+  let _ = r.state.capture_tab_snapshot(tab.id, force=true)
+  r.state.select_shell_tab(1)
+  r.t.frame()
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 1, "in-flight (tab_id, url) must dedupe concurrent captures")
+  let req_id = r.t.browser_snapshot_requests(nv.id())[0].0
+  debug_assert(r.t.browser_snapshot_requests(nv.id())[0].1 == 640, "max_dim must be 640")
+  r.t.browser_snapshot_complete(req_id, Some(snap_test_png()))
+  r.t.frame()
+  debug_assert(r.state.tab_snapshots.len() == 1, "completed snapshot stored")
+  let key = match r.state.tab_snapshots.peek_key(tab.id) { Some(k) => k; None => panic("missing cached key") }
+  debug_assert(ui::has_image(key), "stored key registered via ui::add_image")
+  // Non-forced capture for same (tab_id, url) skips because cache already has it.
+  let _ = r.state.capture_tab_snapshot(tab.id, force=false)
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 1, "non-forced capture skips when (tab_id, url) already cached")
+  r.t.dispose()
+}
+
+test "tab_snapshots: adversarial stale callbacks (closed tab, URL changed, rebound slot, None/empty, RendererExited) drop safely" {
+  // 1) Callback returns after tab is closed -> dropped, 0 add_image.
+  let r1 = family_rig(pages=0, at=0)
+  let t1 = r1.state.open_url("https://example.com/close-race", title="Close Race")
+  let nv1 = match r1.state.browser_for(t1.id) { Some(v) => v; None => panic("no browser") }
+  r1.t.browser_page(nv1.id(), title="Close Race", loading=false)
+  r1.t.frame()
+  let req1 = r1.t.browser_snapshot_requests(nv1.id())[0].0
+  let _ = r1.state.close_tab(t1.id)
+  r1.t.browser_snapshot_complete(req1, Some(snap_test_png()))
+  r1.t.frame()
+  debug_assert(r1.state.tab_snapshots.len() == 0 && r1.state.tab_snapshots.peek_key(t1.id) is None, "closed-tab stale callback must not cache")
+  r1.t.dispose()
+
+  // 2) Callback returns after URL changed -> dropped, 0 add_image.
+  let r2 = family_rig(pages=0, at=0)
+  let t2 = r2.state.open_url("https://example.com/page-a", title="Page A")
+  let nv2 = match r2.state.browser_for(t2.id) { Some(v) => v; None => panic("no browser") }
+  r2.t.browser_page(nv2.id(), title="Page A", loading=false)
+  r2.t.frame()
+  let req2 = r2.t.browser_snapshot_requests(nv2.id())[0].0
+  nv2.load("https://example.com/page-b")
+  r2.t.browser_page(nv2.id(), title="Page B", loading=true)
+  r2.t.frame()
+  r2.t.browser_snapshot_complete(req2, Some(snap_test_png()))
+  r2.t.frame()
+  debug_assert(r2.state.tab_snapshots.len() == 0 && r2.state.tab_snapshots.peek_key(t2.id) is None, "URL-changed stale callback must not cache")
+  r2.t.dispose()
+
+  // 3) Callback returns after browser slot is closed and rebound to a new NativeView -> dropped.
+  let r3 = family_rig(pages=0, at=0)
+  let t3 = r3.state.open_url("https://example.com/rebind", title="Rebind")
+  let nv3 = match r3.state.browser_for(t3.id) { Some(v) => v; None => panic("no browser") }
+  r3.t.browser_page(nv3.id(), title="Rebind", loading=false)
+  r3.t.frame()
+  let req3 = r3.t.browser_snapshot_requests(nv3.id())[0].0
+  // Simulate RendererExited + retry which attaches a new NativeView slot.
+  r3.t.browser_fails(nv3.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited, url="https://example.com/rebind")
+  r3.t.frame()
+  let _ = r3.state.retry_tab(t3.id)
+  let nv3_new = match r3.state.browser_for(t3.id) { Some(v) => v; None => panic("no rebound browser") }
+  debug_assert(nv3_new.id() != nv3.id(), "retry after RendererExited must attach a new view_id")
+  r3.t.browser_snapshot_complete(req3, Some(snap_test_png()))
+  r3.t.frame()
+  debug_assert(r3.state.tab_snapshots.len() == 0, "rebound-slot stale callback must not cache")
+  r3.t.dispose()
+
+  // 4) Callback returns None or empty Bytes -> dropped, 0 add_image.
+  let r4 = family_rig(pages=0, at=0)
+  let t4 = r4.state.open_url("https://example.com/empty", title="Empty")
+  let nv4 = match r4.state.browser_for(t4.id) { Some(v) => v; None => panic("no browser") }
+  r4.t.browser_page(nv4.id(), title="Empty", loading=false)
+  r4.t.frame()
+  let req4a = r4.t.browser_snapshot_requests(nv4.id())[0].0
+  r4.t.browser_snapshot_complete(req4a, None)
+  r4.t.frame()
+  debug_assert(r4.state.tab_snapshots.len() == 0, "None callback must not cache")
+  let _ = r4.state.capture_tab_snapshot(t4.id, force=true)
+  let req4b = r4.t.browser_snapshot_requests(nv4.id())[1].0
+  r4.t.browser_snapshot_complete(req4b, Some(Bytes::new(0)))
+  r4.t.frame()
+  debug_assert(r4.state.tab_snapshots.len() == 0, "empty Bytes callback must not cache")
+  r4.t.dispose()
+}
+
+test "tab_snapshots: P1 same-URL reload drops old callbacks both before and after new load completes and dispatches fresh capture" {
+  // Timing A: old callback returns BEFORE new document finishes loading.
+  let r1 = family_rig(pages=0, at=0)
+  let t1 = r1.state.open_url("https://example.com/same-url", title="Same A")
+  let nv1 = match r1.state.browser_for(t1.id) { Some(v) => v; None => panic("no browser") }
+  r1.t.browser_page(nv1.id(), title="Same A", loading=false)
+  r1.t.frame()
+  let req1 = r1.t.browser_snapshot_requests(nv1.id())[0].0
+  // Complete initial snapshot so cache is populated, then trigger forced refresh + reload.
+  r1.t.browser_snapshot_complete(req1, Some(snap_test_png()))
+  r1.t.frame()
+  let old_key = match r1.state.tab_snapshots.peek_key(t1.id) { Some(k) => k; None => panic("missing initial key") }
+  let _ = r1.state.capture_tab_snapshot(t1.id, force=true)
+  let stale_req_a = r1.t.browser_snapshot_requests(nv1.id())[1].0
+  // Active reload invalidates cached snapshot + in-flight request immediately.
+  r1.state.reload_tab(t1.id)
+  debug_assert(!ui::has_image(old_key), "reload_tab must immediately forget old cached snapshot")
+  debug_assert(r1.state.tab_snapshots.peek_key(t1.id) is None, "reload_tab clears cached snapshot")
+  r1.t.browser_page(nv1.id(), title="Same A", loading=true)
+  r1.t.frame()
+  // Stale callback arrives while still loading -> dropped!
+  r1.t.browser_snapshot_complete(stale_req_a, Some(snap_test_png()))
+  r1.t.frame()
+  debug_assert(r1.state.tab_snapshots.len() == 0, "old callback before new load finishes must be dropped")
+  // New document finishes loading -> fresh capture dispatched and stored.
+  r1.t.browser_page(nv1.id(), title="Same A", loading=false)
+  r1.t.frame()
+  let reqs_a = r1.t.browser_snapshot_requests(nv1.id())
+  debug_assert(reqs_a.length() == 3, "new document load completion must dispatch a fresh capture: len=\{reqs_a.length()}")
+  r1.t.browser_snapshot_complete(reqs_a[2].0, Some(snap_test_png()))
+  r1.t.frame()
+  let fresh_key_a = match r1.state.tab_snapshots.peek_key(t1.id) { Some(k) => k; None => panic("fresh snapshot missing") }
+  debug_assert(fresh_key_a != old_key && ui::has_image(fresh_key_a), "fresh snapshot stored after reload")
+  r1.t.dispose()
+
+  // Timing B: old callback returns AFTER new document finishes loading (and must not block or overwrite new capture).
+  let r2 = family_rig(pages=0, at=0)
+  let t2 = r2.state.open_url("https://example.com/same-url-b", title="Same B")
+  let nv2 = match r2.state.browser_for(t2.id) { Some(v) => v; None => panic("no browser") }
+  r2.t.browser_page(nv2.id(), title="Same B", loading=false)
+  r2.t.frame()
+  let stale_req_b = r2.t.browser_snapshot_requests(nv2.id())[0].0
+  // Host starts same-URL reload (started_loading) and then finishes loading before stale_req_b returns.
+  r2.t.browser_page(nv2.id(), title="Same B", loading=true)
+  r2.t.frame()
+  debug_assert(r2.state.tab_snapshots.in_flight_count() == 0, "started_loading must invalidate prior in-flight request")
+  r2.t.browser_page(nv2.id(), title="Same B", loading=false)
+  r2.t.frame()
+  let reqs_b = r2.t.browser_snapshot_requests(nv2.id())
+  debug_assert(reqs_b.length() == 2, "new document load completion must not be blocked by invalidated old request: len=\{reqs_b.length()}")
+  let fresh_req_b = reqs_b[1].0
+  // Stale old callback arrives AFTER new document finished loading -> dropped without cancelling fresh_req_b!
+  r2.t.browser_snapshot_complete(stale_req_b, Some(snap_test_png()))
+  r2.t.frame()
+  debug_assert(r2.state.tab_snapshots.len() == 0, "stale callback arriving after new load must be dropped")
+  debug_assert(r2.state.tab_snapshots.in_flight_count() == 1, "stale callback must not remove newer in-flight entry")
+  // New document callback arrives -> stored cleanly!
+  r2.t.browser_snapshot_complete(fresh_req_b, Some(snap_test_png()))
+  r2.t.frame()
+  debug_assert(r2.state.tab_snapshots.len() == 1, "fresh callback after stale drop must store cleanly")
+  // Same-URL submit_input also invalidates cached snapshot immediately.
+  let key_b = match r2.state.tab_snapshots.peek_key(t2.id) { Some(k) => k; None => panic("missing key_b") }
+  let _ = r2.state.submit_input("https://example.com/same-url-b")
+  debug_assert(!ui::has_image(key_b) && r2.state.tab_snapshots.peek_key(t2.id) is None, "same-URL submit_input must invalidate cached snapshot")
+  r2.t.dispose()
+}
+
+test "tab_snapshots: P2 dual-pane landscape (951x669, OpenTo::Spaces) captures on load complete and on New Tab / search" {
+  let r = family_rig(w=951.0, h=669.0, pages=0, at=1)
+  r.state.set_open_to(mobile_core::OpenTo::Spaces)
+  debug_assert(r.state.shell_tab.untracked() == 1, "OpenTo::Spaces starts on shell_tab=1")
+  debug_assert(r.state.reading_pane_visible(), "two-pane landscape must report reading pane visible when shell_tab=1")
+  let t1 = r.state.open_url("https://example.com/duo-1", title="Duo 1")
+  r.state.select_shell_tab(1)
+  r.t.frame()
+  let nv1 = match r.state.browser_for(t1.id) { Some(v) => v; None => panic("no browser for t1") }
+  r.t.browser_page(nv1.id(), title="Duo 1", loading=false)
+  r.t.frame()
+  let reqs1 = r.t.browser_snapshot_requests(nv1.id())
+  debug_assert(reqs1.length() == 1, "dual-pane load complete under shell_tab=1 must capture: len=\{reqs1.length()}")
+  r.t.browser_snapshot_complete(reqs1[0].0, Some(snap_test_png()))
+  r.t.frame()
+  debug_assert(r.state.tab_snapshots.peek_key(t1.id) is Some(_), "dual-pane snapshot stored")
+  // Opening a new tab while shell_tab=1 in dual-pane forces a refresh capture of the visible right-pane page.
+  let _t2 = r.state.open_url("https://example.com/duo-2", title="Duo 2")
+  debug_assert(r.t.browser_snapshot_requests(nv1.id()).length() == 2, "opening new tab in dual-pane must force-capture previous visible page")
+  r.t.dispose()
+}
+
+test "tab_snapshots: P2 incognito full lifecycle leaves zero residue across cache, signals, and in_flight" {
+  let r = family_rig(pages=0, at=0)
+  let tab = r.state.open_url("https://private.example.com/zero", title="Zero Residue", incognito=true)
+  let nv = match r.state.browser_for(tab.id) { Some(v) => v; None => panic("no incognito browser") }
+  r.t.browser_page(nv.id(), title="Zero Residue", loading=false)
+  r.t.frame()
+  r.state.reload_tab(tab.id)
+  let _ = r.state.submit_input("https://private.example.com/zero-2")
+  r.t.browser_page(nv.id(), title="Zero 2", loading=false)
+  r.t.frame()
+  r.state.select_shell_tab(1)
+  r.rest()
+  r.t.browser_fails(nv.id(), "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://private.example.com/zero-2")
+  r.t.frame()
+  let _ = r.state.close_tab(tab.id)
+  r.rest()
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 0, "incognito must issue 0 take_snapshot requests")
+  debug_assert(r.state.tab_snapshots.len() == 0, "incognito must leave 0 cache entries")
+  debug_assert(r.state.tab_snapshots.signal_count() == 0, "incognito must leave 0 signal entries")
+  debug_assert(r.state.tab_snapshots.in_flight_count() == 0, "incognito must leave 0 in-flight entries")
+  r.t.dispose()
+}
+
+test "tab_snapshots: P2 direct space_store.remove_space reconciliation closes orphaned slots and releases snapshots without extra bumps" {
+  // 1) Direct space_store.remove_space is reconciled on Spaces entry, releasing texture, signal, and slot.
+  let r1 = family_rig(pages=0, at=0)
+  let _ = r1.state.open_space("space-personal")
+  let tp = r1.state.open_url("https://personal.example.com/notes", title="Personal Notes")
+  let nvp = match r1.state.browser_for(tp.id) { Some(v) => v; None => panic("no personal browser") }
+  r1.t.browser_page(nvp.id(), title="Personal Notes", loading=false)
+  r1.t.frame()
+  let reqp = r1.t.browser_snapshot_requests(nvp.id())[0].0
+  r1.t.browser_snapshot_complete(reqp, Some(snap_test_png()))
+  r1.t.frame()
+  let keyp = match r1.state.tab_snapshots.peek_key(tp.id) { Some(k) => k; None => panic("missing personal snapshot") }
+  debug_assert(r1.state.space_store.v.remove_space("space-personal"), "direct store remove_space")
+  r1.state.select_shell_tab(1)
+  r1.t.frame()
+  debug_assert(r1.state.tab_snapshots.peek_key(tp.id) is None && !ui::has_image(keyp), "reconciliation releases orphaned snapshot")
+  debug_assert(r1.state.browser_for(tp.id) is None, "reconciliation closes orphaned browser slot")
+  debug_assert(!r1.state.tab_snapshots.has_signal_for(tp.id), "reconciliation drops orphaned signal")
+  r1.t.dispose()
+
+  // 2) Entering Spaces 3 times in Incognito triggers zero extra space_rev bumps.
+  let r2 = family_rig(pages=0, at=0)
+  let _ = r2.state.open_url("https://private.example.com/incog", title="Incog", incognito=true)
+  r2.t.frame()
+  let space_bumps = signals::ref_new(0)
+  let stop = signals::effect(fn() { let _ = r2.state.space_rev.get(); space_bumps.v += 1 })
+  let baseline = space_bumps.v
+  for _ in 0..<3 {
+    r2.state.select_shell_tab(1)
+    r2.t.frame()
+    r2.state.select_shell_tab(0)
+    r2.t.frame()
+  }
+  debug_assert(space_bumps.v == baseline, "entering Spaces in Incognito must trigger 0 extra bump_space calls: delta=\{space_bumps.v - baseline}")
+  stop()
+  r2.t.dispose()
+}

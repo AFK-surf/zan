@@ -169,6 +169,9 @@ fn FamilyState::select(self : FamilyState, id : String) -> Unit {
 }
 
 fn FamilyState::search(self : FamilyState, new_tab~ : Bool) -> Unit {
+  if !self.searching.untracked() && self.app.reading_pane_visible() {
+    let _ = self.app.capture_active_snapshot(force=true)
+  }
   self.app.close_find()
   let url = match signals::untracked(fn() { self.tab() }) { Some(t) if !new_tab => t.url; _ => "" }
   let field = self.app.active_search_field()
@@ -246,6 +249,7 @@ fn FamilyState::loaded(self : FamilyState, empty : Bool) -> Unit {
 }
 
 fn FamilyState::settle(self : FamilyState, split : Bool) -> Unit {
+  self.app.set_dual_pane(split)
   let tab = self.app.shell_tab.untracked()
   let stack = self.stack
   let routes = signals::untracked(fn() { stack.entries() })
@@ -267,8 +271,12 @@ fn FamilyState::settle(self : FamilyState, split : Bool) -> Unit {
   }
   signals::after_flush(fn() { self.beside.set(split) })
   // (a page restored behind Spaces is opened as it first comes in sight)
-  if split && self.app.manager.v.active_tab() is Some(t) && self.app.find_slot(t.id) is None {
-    self.app.ensure_active_slot()
+  if split && self.app.manager.v.active_tab() is Some(t) {
+    if self.app.find_slot(t.id) is None {
+      self.app.ensure_active_slot()
+    } else if !t.incognito {
+      let _ = self.app.capture_tab_snapshot(t.id, force=false)
+    }
   }
 }
 

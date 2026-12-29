@@ -1,0 +1,251 @@
+///| Bounded in-memory LRU cache for mobile tab viewport snapshots (`NativeView::take_snapshot`),
+///| backed by `collections::LruCache`.
+///|
+///| Invariants:
+///| - Capacity is strictly bounded to `TAB_SNAPSHOT_MAX` (16); every replacement, LRU eviction,
+///|   invalidation, or teardown immediately calls `ui::forget_image(old_key)`.
+///| - Incognito tabs are rejected unconditionally (0 snapshot requests, 0 bytes cached, 0 `add_image`,
+///|   and 0 entries in `cache`, `in_flight`, or `key_sigs`).
+///| - Stale async callbacks (closed tab, URL changed, same-URL reload, error page, rebound slot,
+///|   or invalidated in-flight request) are dropped without calling `ui::add_image`.
+///| - Reactivity is strictly per-tab (`Map[String, Signal[Option[String]]]`) so updating one tab's
+///|   snapshot never invalidates sibling cards.
+
+import "collections"
+import "signals"
+import "ui"
+
+pub let TAB_SNAPSHOT_MAX : Int = 16
+pub let TAB_SNAPSHOT_MAX_DIM : Int = 640
+
+struct TabSnapshotEntry {
+  url : String
+  key : String
+}
+
+struct TabSnapshotInFlight {
+  url : String
+  view_id : Int
+  req_id : Int
+}
+
+pub struct TabSnapshotCache {
+  priv cache : collections::LruCache[String, TabSnapshotEntry]
+  priv in_flight : Map[String, TabSnapshotInFlight]
+  priv key_sigs : Map[String, signals::Signal[Option[String]]]
+  priv mut next_img_seq : Int
+  priv mut next_req_id : Int
+}
+
+pub fn TabSnapshotCache::new() -> TabSnapshotCache {
+  TabSnapshotCache::{
+    cache: collections::LruCache::new(TAB_SNAPSHOT_MAX),
+    in_flight: Map::new(),
+    key_sigs: Map::new(),
+    next_img_seq: 0,
+    next_req_id: 0,
+  }
+}
+
+fn TabSnapshotCache::ensure_sig(self : TabSnapshotCache, tab_id : String) -> signals::Signal[Option[String]] {
+  match self.key_sigs.get(tab_id) {
+    Some(sig) => sig
+    None => {
+      let init = self.peek_key(tab_id)
+      let sig = signals::signal(init)
+      self.key_sigs.set(tab_id, sig)
+      sig
+    }
+  }
+}
+
+fn TabSnapshotCache::set_tab_key(self : TabSnapshotCache, tab_id : String, key : Option[String]) -> Unit {
+  match self.key_sigs.get(tab_id) {
+    Some(sig) => if sig.untracked() != key { sig.set(key) }
+    None => if key is Some(_) { self.key_sigs.set(tab_id, signals::signal(key)) }
+  }
+}
+
+///| Reactive per-tab snapshot key lookup; subscribes only to `tab_id`'s signal.
+pub fn TabSnapshotCache::key_for(self : TabSnapshotCache, tab_id : String) -> Option[String] {
+  if tab_id == "" { return None }
+  self.ensure_sig(tab_id).get()
+}
+
+///| Untracked non-mutating snapshot key lookup.
+pub fn TabSnapshotCache::peek_key(self : TabSnapshotCache, tab_id : String) -> Option[String] {
+  match self.cache.peek(tab_id) {
+    Some(e) => Some(e.key)
+    None => None
+  }
+}
+
+///| Number of cached tab snapshots currently held in memory.
+pub fn TabSnapshotCache::len(self : TabSnapshotCache) -> Int {
+  self.cache.len()
+}
+
+///| Number of per-tab reactive signal entries currently held.
+pub fn TabSnapshotCache::signal_count(self : TabSnapshotCache) -> Int {
+  self.key_sigs.length()
+}
+
+///| Whether a per-tab reactive signal entry currently exists for `tab_id`.
+pub fn TabSnapshotCache::has_signal_for(self : TabSnapshotCache, tab_id : String) -> Bool {
+  self.key_sigs.contains(tab_id)
+}
+
+///| Number of in-flight capture entries currently tracked.
+pub fn TabSnapshotCache::in_flight_count(self : TabSnapshotCache) -> Int {
+  self.in_flight.length()
+}
+
+///| Whether a live cached snapshot already exists for `(tab_id, url)`.
+pub fn TabSnapshotCache::has_for_url(self : TabSnapshotCache, tab_id : String, url : String) -> Bool {
+  match self.cache.peek(tab_id) {
+    Some(e) => e.url == url && ui::has_image(e.key)
+    None => false
+  }
+}
+
+///| Whether `(tab_id, url)` currently has an in-flight snapshot capture.
+pub fn TabSnapshotCache::is_in_flight(self : TabSnapshotCache, tab_id : String, url : String) -> Bool {
+  match self.in_flight.get(tab_id) {
+    Some(f) => f.url == url
+    None => false
+  }
+}
+
+///| Marks `tab_id` as most-recently-used if currently cached.
+pub fn TabSnapshotCache::touch(self : TabSnapshotCache, tab_id : String) -> Unit {
+  let _ = self.cache.promote(tab_id)
+}
+
+///| Begins a snapshot capture if allowed (non-incognito, not already in-flight for `(tab_id, url)`,
+///| and either `force=true` or no live snapshot exists yet for `(tab_id, url)`).
+///| Returns the monotonic request ID when capture should be dispatched.
+pub fn TabSnapshotCache::begin_capture(
+  self : TabSnapshotCache,
+  tab_id : String,
+  url : String,
+  view_id : Int,
+  incognito~ : Bool = false,
+  force~ : Bool = false,
+) -> Option[Int] {
+  if incognito || tab_id == "" || url == "" || view_id <= 0 {
+    return None
+  }
+  match self.in_flight.get(tab_id) {
+    Some(f) if f.url == url && f.view_id == view_id => return None
+    _ => ()
+  }
+  if !force && self.has_for_url(tab_id, url) {
+    self.touch(tab_id)
+    return None
+  }
+  self.next_req_id += 1
+  let req_id = self.next_req_id
+  self.in_flight.set(tab_id, TabSnapshotInFlight::{ url, view_id, req_id })
+  Some(req_id)
+}
+
+///| Stores `bytes` for `(tab_id, url)` under a fresh monotonic image key, enforcing the 16-entry
+///| LRU cap via `collections::LruCache::push` and immediately calling `ui::forget_image` on
+///| replaced or evicted keys.
+pub fn TabSnapshotCache::store_bytes(
+  self : TabSnapshotCache,
+  tab_id : String,
+  url : String,
+  bytes : Bytes,
+  incognito~ : Bool = false,
+) -> Option[String] {
+  if incognito || tab_id == "" || url == "" || bytes.length() == 0 {
+    return None
+  }
+  self.next_img_seq += 1
+  let key = "zan_tab_snap:\{tab_id}:\{self.next_img_seq}"
+  ui::add_image(key, bytes)
+  match self.cache.push(tab_id, TabSnapshotEntry::{ url, key }) {
+    Some((evicted_id, evicted)) => {
+      ui::forget_image(evicted.key)
+      if evicted_id != tab_id {
+        self.set_tab_key(evicted_id, None)
+      }
+    }
+    None => ()
+  }
+  self.set_tab_key(tab_id, Some(key))
+  Some(key)
+}
+
+///| Completes an in-flight capture request. Drops bytes without calling `ui::add_image` if the
+///| request is incognito, invalid, no longer the active in-flight `req_id` (invalidated/superseded),
+///| `None`, or empty `Bytes`.
+pub fn TabSnapshotCache::finish_capture(
+  self : TabSnapshotCache,
+  tab_id : String,
+  url : String,
+  req_id : Int,
+  data : Option[Bytes],
+  still_valid : Bool,
+  incognito~ : Bool = false,
+) -> Bool {
+  match self.in_flight.get(tab_id) {
+    Some(f) if f.req_id == req_id => self.in_flight.remove(tab_id)
+    _ => return false
+  }
+  if incognito || !still_valid {
+    return false
+  }
+  match data {
+    Some(bytes) if bytes.length() > 0 => self.store_bytes(tab_id, url, bytes, incognito=false).is_some()
+    _ => false
+  }
+}
+
+///| Invalidates any cached snapshot and in-flight request for `tab_id`, calling `ui::forget_image`
+///| immediately when a cached texture existed, without allocating any residual map entry.
+pub fn TabSnapshotCache::invalidate(self : TabSnapshotCache, tab_id : String) -> Unit {
+  if tab_id == "" { return }
+  self.in_flight.remove(tab_id)
+  if self.cache.pop(tab_id) is Some(old) {
+    ui::forget_image(old.key)
+  }
+  self.set_tab_key(tab_id, None)
+}
+
+///| Permanently removes `tab_id` from the cache (closed/archived/removed-space tab), releasing its
+///| texture, in-flight state, and per-tab signal map entry so closed tabs leave zero residue.
+pub fn TabSnapshotCache::drop_tab(self : TabSnapshotCache, tab_id : String) -> Unit {
+  if tab_id == "" { return }
+  self.invalidate(tab_id)
+  self.key_sigs.remove(tab_id)
+}
+
+///| Drops any cached, in-flight, or signal state for tabs not present in `live_ids`.
+pub fn TabSnapshotCache::prune_to(self : TabSnapshotCache, live_ids : Array[String]) -> Unit {
+  for id in self.cache.keys() {
+    if !live_ids.contains(id) { self.drop_tab(id) }
+  }
+  let stale_flight : Array[String] = []
+  for id in self.in_flight.keys() {
+    if !live_ids.contains(id) { stale_flight.push(id) }
+  }
+  for id in stale_flight { self.drop_tab(id) }
+  let stale_sigs : Array[String] = []
+  for id in self.key_sigs.keys() {
+    if !live_ids.contains(id) { stale_sigs.push(id) }
+  }
+  for id in stale_sigs { self.drop_tab(id) }
+}
+
+///| Releases every cached image texture and clears all tracking state (called on `dispose`).
+pub fn TabSnapshotCache::clear_all(self : TabSnapshotCache) -> Unit {
+  self.in_flight.clear()
+  for pair in self.cache.to_array() {
+    ui::forget_image(pair.1.key)
+    self.set_tab_key(pair.0, None)
+  }
+  self.cache.clear()
+  self.key_sigs.clear()
+}
