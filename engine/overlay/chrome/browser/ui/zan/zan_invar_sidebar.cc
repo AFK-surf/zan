@@ -2258,6 +2258,7 @@ void ZanInvarSidebar::AppendHeldBackPins(TabStripModel* model,
     const std::string* id = pin ? pin->FindString("id") : nullptr;
     const std::string* url = pin ? pin->FindString("url") : nullptr;
     if (!id || !url || held.contains(*id) ||
+        IsPinSuppressedByReconciler(pid, *id) ||
         GlobalPinRestoreSM().FindPendingUnpin({pid, *id}) != nullptr) {
       continue;
     }
@@ -2849,6 +2850,10 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
 
     GlobalProfileMigrationGate().OnStoreRead(profile_id, global_status,
                                              profile_status);
+    UpdateCachedTombstonesFromStoreRead(profile_id, global_status,
+                                        state.FindDict("global"),
+                                        profile_status,
+                                        state.FindDict("profile"));
 
     if (profile_status == "ok" ||
         GlobalProfileMigrationGate().IsWritable(profile_id)) {
@@ -2903,8 +2908,16 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
         }
       }
       ReconcilePinFoldersAfterRead(profile_id, folder_spaces);
+      if (profile_id == GetActiveProfileId()) {
+        FlushPendingFiledPinsOnProfileSwitch();
+        if (!weak_read || seq != shared_read_seq_ ||
+            GetActiveProfileId() != profile_id) {
+          return;
+        }
+      }
       DrainPinRestoreSMForProfile(profile_id, read_started_epoch, global_status,
-                                  profile_status, state.FindDict("profile"));
+                                  profile_status, state.FindDict("profile"),
+                                  nullptr, state.FindDict("global"));
     }
   }
   if (global_status == "ok" || global_status == "not_found") {
@@ -3154,67 +3167,6 @@ void ZanInvarSidebar::ReconcileActiveSpaceId() {
   }
   if (!current_matches) {
     active_space_id_ = first_matching;
-  }
-}
-
-void ZanInvarSidebar::ReconcileImportedTabPlacement(
-    const std::string& profile_id,
-    int tab_id) {
-  auto p_it = tab_placements_by_profile_.find(profile_id);
-  if (p_it == tab_placements_by_profile_.end()) {
-    return;
-  }
-  auto t_it = p_it->second.find(tab_id);
-  if (t_it == p_it->second.end()) {
-    return;
-  }
-  std::set<std::string> valid_space_ids;
-  std::string first_profile_space;
-  for (const base::Value& sp_item : cached_spaces_) {
-    const base::DictValue* sp = sp_item.GetIfDict();
-    if (!sp || EffectiveSpaceProfileId(*sp) != profile_id) {
-      continue;
-    }
-    if (const std::string* sid = sp->FindString("id"); sid && !sid->empty()) {
-      if (first_profile_space.empty()) {
-        first_profile_space = *sid;
-      }
-      valid_space_ids.insert(*sid);
-    }
-  }
-  // Only reconcile synchronously once the profile's spaces are loaded; cold
-  // startup restores reconcile when OnSharedStoreRead delivers cached_spaces_.
-  if (valid_space_ids.empty()) {
-    return;
-  }
-  TabPlacement& pl = t_it->second;
-  if ((!pl.space_id.empty() || pl.folder_id.empty()) &&
-      !valid_space_ids.contains(pl.space_id)) {
-    pl.space_id = valid_space_ids.contains(active_space_id_)
-                      ? active_space_id_
-                      : first_profile_space;
-  }
-  if (!pl.folder_id.empty() && folders_loaded_for_profile_ &&
-      cached_favorites_profile_id_ == profile_id) {
-    bool folder_ok = false;
-    for (const base::Value& item : cached_folders_) {
-      const base::DictValue* fd = item.GetIfDict();
-      if (!fd) {
-        continue;
-      }
-      const std::string* fid = fd->FindString("id");
-      if (!fid || *fid != pl.folder_id) {
-        continue;
-      }
-      const std::string* fspace = fd->FindString("spaceId");
-      if (!fspace || fspace->empty() || *fspace == pl.space_id) {
-        folder_ok = true;
-      }
-      break;
-    }
-    if (!folder_ok) {
-      pl.folder_id.clear();
-    }
   }
 }
 
@@ -3538,6 +3490,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     cached_folders_.clear();
     cached_archived_tabs_.clear();
     cached_pins_.clear();
+    cached_pin_tombstone_ids_.clear();
     cached_store_ver_ = 0;
     cached_profile_snapshot_ver_ = 0;
     cached_tab_meta_by_url_.clear();
@@ -4964,6 +4917,12 @@ void ZanInvarSidebar::OnTabStripModelChanged(
           sessions::SessionTabHelper::IdForTab(inserted.contents).id();
       ApplyTransferredPlacementOrDefault(active_pid, tid);
       ImportSessionTab(inserted.contents, active_pid);
+      std::string orig_space_id;
+      std::string orig_folder_id;
+      if (const TabPlacement* pre = FindTabPlacement(active_pid, tid)) {
+        orig_space_id = pre->space_id;
+        orig_folder_id = pre->folder_id;
+      }
       ReconcileImportedTabPlacement(active_pid, tid);
       if (const auto* placement = FindTabPlacement(active_pid, tid)) {
         RevivePin(active_pid, placement->pin_id);
@@ -4980,16 +4939,21 @@ void ZanInvarSidebar::OnTabStripModelChanged(
           pl && !pl->pin_id.empty() && pl->bind_gen == 0) {
         pl->bind_gen = NextPinGen();
       }
+      bool inserted_pinned = false;
       if (tab_strip_model) {
         const int ins_idx =
             tab_strip_model->GetIndexOfWebContents(inserted.contents);
         if (ins_idx != TabStripModel::kNoTab &&
             tab_strip_model->IsTabPinned(ins_idx)) {
+          inserted_pinned = true;
           SyncPinnedUrlForTab(tab_strip_model, ins_idx);
         }
       }
       HandleTabInsertedAfterHandOff(active_pid, tid);
-      HandleImportedTabPinRestore(active_pid, tid);
+      if (inserted_pinned) {
+        HandleInsertedPinnedTabRestore(active_pid, tid, orig_space_id,
+                                       orig_folder_id);
+      }
     }
     const auto& inserted_contents = change.GetInsert()->contents;
     if (shell_view_ && inserted_contents.size() == 1 &&
@@ -5114,6 +5078,12 @@ void ZanInvarSidebar::OnTabStripModelChanged(
           placements[new_id] = std::move(placement);
         }
         if (old_id > 0 && new_id > 0 && old_id != new_id) {
+          if (auto fp = pending_filed_pins_.find({active_pid, old_id});
+              fp != pending_filed_pins_.end()) {
+            PendingFiledPin moved = std::move(fp->second);
+            pending_filed_pins_.erase(fp);
+            pending_filed_pins_[{active_pid, new_id}] = std::move(moved);
+          }
           ExecutePinReconcileActions(GlobalPinReconciler().ReplaceTabId(
               active_pid, reinterpret_cast<uintptr_t>(this), old_id, new_id,
               LastStartedProfileReadEpoch(active_pid)));
@@ -5315,6 +5285,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         }
         p_it->second.erase(tid);
       }
+      pending_filed_pins_.erase({active_pid, tid});
       space_active_tabs_.OnTabRemoved(active_pid, tid);
       CommitPendingArchive(
           tid, removed.remove_reason ==
@@ -10361,29 +10332,10 @@ void ZanInvarSidebar::OnSpaceIntoFolder(const base::DictValue& data) {
       shell_view_->DismissActionToast();
     }
   }
-  if (shows_profile && browser) {
-    TabStripModel* model = browser->GetTabStripModel();
-    base::WeakPtr<BrowserWindowInterface> live = browser->GetWeakPtr();
-    snapshot_batch_.Begin();
-    for (const int tid : filed) {
-      const std::optional<int> index = FindTabIndexById(model, tid);
-      if (!index || model->IsTabPinned(*index)) {
-        continue;
-      }
-      spaces_in_folders_[*folder_id].filed.push_back(tid);
-      MarkExplicitUserPinIntent(*pid, tid);
-      model->SetTabPinned(*index, true);
-      if (!self) {
-        return;
-      }
-      if (!live || GetActiveBrowser() != live.get()) {
-        break;
-      }
-      if (const std::optional<int> now = FindTabIndexById(model, tid)) {
-        SyncPinnedUrlForTab(model, *now);
-      }
-    }
-    snapshot_batch_.End();
+  PinFiledTabsForSpaceIntoFolder(*pid, *folder_id, shows_profile, browser,
+                                 filed);
+  if (!self) {
+    return;
   }
   if (shown && browser && GetActiveBrowser() == browser) {
     KeepTabOfActiveSpaceInFront(browser);
@@ -10479,6 +10431,7 @@ void ZanInvarSidebar::OnSpaceOutOfFolder(const base::DictValue& data,
   for (auto& [tid, placement] : tab_placements_by_profile_[*pid]) {
     if (auto pin = folder_of_pin.find(placement.pin_id);
         pin != folder_of_pin.end()) {
+      pending_filed_pins_.erase({*pid, tid});
       if (placement.space_id != *space_id ||
           placement.folder_id != pin->second) {
         placement.loc_edit_gen = NextPinGen();
@@ -10487,11 +10440,15 @@ void ZanInvarSidebar::OnSpaceOutOfFolder(const base::DictValue& data,
       placement.folder_id = pin->second;
       placement.AgreeWithPin();
     } else if (folders_back.contains(placement.folder_id)) {
+      pending_filed_pins_.erase({*pid, tid});
       if (placement.space_id != *space_id) {
         placement.loc_edit_gen = NextPinGen();
       }
       placement.space_id = *space_id;
     }
+  }
+  for (const int tid : here.filed) {
+    pending_filed_pins_.erase({*pid, tid});
   }
   BrowserWindowInterface* browser =
       GetActiveProfileId() == *pid ? GetActiveBrowser() : nullptr;
@@ -11278,17 +11235,20 @@ bool ZanInvarSidebar::UndoCloseTab(const std::string& pid,
 
   std::set<std::string> profile_spaces;
   const std::string fallback_space = EffectiveSpaceId(&profile_spaces);
-  auto folder_exists = [&](const std::string& folder_id) -> bool {
+  auto folder_exists = [&](const std::string& folder_id,
+                           const std::string& space_id) -> bool {
     if (folder_id.empty()) {
       return true;
     }
-    if (cached_favorites_profile_id_ != pid) {
+    if (cached_favorites_profile_id_ != pid || !folders_loaded_for_profile_) {
       return false;
     }
     for (const base::Value& fitem : cached_folders_) {
       if (const base::DictValue* fd = fitem.GetIfDict()) {
         const std::string* fid = fd->FindString("id");
-        if (fid && *fid == folder_id) {
+        const std::string* fsp = fd->FindString("spaceId");
+        if (fid && *fid == folder_id &&
+            (!fsp || fsp->empty() || *fsp == space_id)) {
           return true;
         }
       }
@@ -11391,11 +11351,15 @@ bool ZanInvarSidebar::UndoCloseTab(const std::string& pid,
       }
     }
     const std::string target_space =
-        (!rec.space_id.empty() && profile_spaces.contains(rec.space_id))
+        (!rec.space_id.empty() &&
+         (!spaces_loaded_ || profile_spaces.contains(rec.space_id)))
             ? rec.space_id
             : fallback_space;
     const std::string target_folder =
-        (!rec.folder_id.empty() && folder_exists(rec.folder_id))
+        (!rec.folder_id.empty() &&
+         (!folders_loaded_for_profile_ ||
+          cached_favorites_profile_id_ != pid ||
+          folder_exists(rec.folder_id, target_space)))
             ? rec.folder_id
             : std::string();
     if (const auto idx = FindTabIndexById(model, new_tid)) {
@@ -13009,7 +12973,8 @@ void ZanInvarSidebar::SyncPinnedUrlsForActiveModel() {
       if (wc && !IsEmptyPlaceholderTab(wc)) {
         const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
         if (const auto* pl = FindTabPlacement(pid, tid);
-            pl && !pl->folder_id.empty()) {
+            pl && !pl->folder_id.empty() &&
+            !IsTabProtectedByPinRestoreSM(pid, tid)) {
           folder_unpinned_ids.push_back(tid);
         }
       }
@@ -13754,46 +13719,6 @@ void ZanInvarSidebar::UnbindEssentialTabs(const std::string& profile_id,
     if (model) {
       if (auto idx = FindTabIndexById(model, tab_id)) {
         SaveSessionTab(model->GetWebContentsAt(*idx));
-      }
-    }
-  }
-}
-
-void ZanInvarSidebar::PruneOrphanEssentialBindings(
-    const std::string& profile_id) {
-  if (cached_favorites_profile_id_ != profile_id) {
-    return;
-  }
-  auto p_it = tab_placements_by_profile_.find(profile_id);
-  if (p_it == tab_placements_by_profile_.end()) {
-    return;
-  }
-  std::set<std::string> live_ids;
-  for (const base::Value& item : cached_favorites_) {
-    if (const base::DictValue* d = item.GetIfDict()) {
-      if (const std::string* id = d->FindString("id"); id && !id->empty()) {
-        live_ids.insert(*id);
-      }
-    }
-  }
-  BrowserWindowInterface* active_browser = GetActiveBrowser();
-  TabStripModel* model =
-      (active_browser && GetActiveProfileId() == profile_id)
-          ? active_browser->GetTabStripModel()
-          : nullptr;
-  for (auto& [tab_id, pl] : p_it->second) {
-    if (!pl.essential_id.empty() && !live_ids.contains(pl.essential_id)) {
-      if (!pl.pin_id.empty()) {
-        OnPinBindingChanged(profile_id, tab_id);
-      }
-      pl.essential_id.clear();
-      if (pl.space_id.empty()) {
-        pl.space_id = active_space_id_;
-      }
-      if (model) {
-        if (auto idx = FindTabIndexById(model, tab_id)) {
-          SaveSessionTab(model->GetWebContentsAt(*idx));
-        }
       }
     }
   }
