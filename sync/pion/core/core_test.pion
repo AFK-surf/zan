@@ -193,6 +193,31 @@ test "history_deletes_tombstone_filtering_and_append_only_jsonl" {
   let kept = filter_history_visits([v1, v2, v3, v4], deletes)
   assert(kept.length() == 2 && kept[0].visit_id == "v4" && kept[1].visit_id == "v3", "tombstone filter")
 
+  // P1-6: 45,000 history visits and 45,000 deletes must deterministically cap to newest 10,000.
+  let many_visits : Array[HistoryVisit] = []
+  let many_deletes : Array[HistoryDelete] = []
+  for i = 0; i < 45000; i = i + 1 {
+    let ts = (i + 1).to_int64() * 1000L
+    many_visits.push(HistoryVisit::{
+      url: "https://example.test/v/" + i.to_string(),
+      title: "T",
+      visited_at_ms: ts,
+      visit_id: "vid-" + i.to_string(),
+      extra: [],
+    })
+    many_deletes.push(HistoryDelete::{
+      url: "https://example.test/d/" + i.to_string(),
+      deleted_at_ms: ts,
+      extra: [],
+    })
+  }
+  let capped_v = filter_history_visits(many_visits, [])
+  assert(capped_v.length() == k_max_inbox_history_visits, "visits capped to 10000")
+  assert(capped_v[0].visited_at_ms == 35001000L && capped_v[capped_v.length() - 1].visited_at_ms == 45000000L, "newest 10000 visits kept in asc order")
+  let capped_d = filter_history_deletes(many_deletes)
+  assert(capped_d.length() == k_max_inbox_history_deletes, "deletes capped to 10000")
+  assert(capped_d[0].deleted_at_ms == 45000000L && capped_d[capped_d.length() - 1].deleted_at_ms == 35001000L, "newest 10000 deletes kept")
+
   let initial = match ok_or_fail(append_jsonl_visits(Bytes::new(0), [v1]), "initial append") {
     Some(b) => b
     None => { assert(false, "expected initial bytes"); Bytes::new(0) }
@@ -648,4 +673,105 @@ test "merge_spaces_docs_boost_explicit_empty_css_and_custom_css_blocks_old_carry
   assert(merged.boosts.length() == 1 && merged.boosts[0].updated_at_ms == 30L, "newer boost @30 wins")
   assert(wire.contains("\"css\":\"\"") && wire.contains("\"customCss\":\"\""), "empty css and customCss preserved")
   assert(!wire.contains("old{}"), "older customCss must not resurrect via unknown-field carry-forward")
+}
+
+test "check_outbox_account_email_enforces_identity" {
+  let ob_a = ok_or_fail(parse_outbox_doc("{\"account_email\":\"Alice@Example.COM\"}"), "parse outbox with email")
+  assert(check_outbox_account_email(ob_a, Some("alice@example.com")).is_ok(), "case-insensitive match ok")
+  assert(check_outbox_account_email(ob_a, Some("bob@example.com")) == Err("outbox_account_mismatch"), "mismatch rejected")
+  assert(check_outbox_account_email(ob_a, None) == Err("outbox_account_mismatch"), "missing active email rejected")
+  let ob_none = ok_or_fail(parse_outbox_doc("{}"), "parse outbox without email")
+  assert(check_outbox_account_email(ob_none, Some("bob@example.com")).is_ok(), "absent account_email allowed")
+}
+
+test "filter_history_visits_enforces_byte_budget_on_10001_long_urls" {
+  let pad_sb = StringBuilder()
+  for _i = 0; _i < 1780; _i = _i + 1 { pad_sb.write_string("a") }
+  let pad = pad_sb.to_string()
+  let visits : Array[HistoryVisit] = []
+  for i = 0; i < 10001; i = i + 1 {
+    let url = "https://example.com/" + i.to_string() + "/" + pad
+    visits.push(HistoryVisit::{
+      url,
+      title: "t",
+      visited_at_ms: 1700000000000L + i.to_int64(),
+      visit_id: "v-" + i.to_string(),
+      extra: [],
+    })
+  }
+  let filtered = filter_history_visits(visits, [])
+  let jarr : Array[json::JsonValue] = []
+  for v in filtered { jarr.push(history_visit_to_json(v)) }
+  let encoded_bytes = json::stringify(json::JsonValue::JArr(jarr)).to_bytes().length()
+  assert(filtered.length() > 0 && filtered.length() < 10000, "byte budget caps below 10000 long URLs")
+  assert(encoded_bytes <= k_max_inbox_history_visits_bytes, "encoded visits <= 4 MiB")
+  assert(filtered[filtered.length() - 1].visited_at_ms == 1700000010000L, "newest visit retained")
+}
+
+test "filter_history_deletes_enforces_byte_budget_and_keeps_newest" {
+  let pad_sb = StringBuilder()
+  for _i = 0; _i < 1780; _i = _i + 1 { pad_sb.write_string("d") }
+  let pad = pad_sb.to_string()
+  let deletes : Array[HistoryDelete] = []
+  for i = 0; i < 3000; i = i + 1 {
+    deletes.push(HistoryDelete::{
+      url: "https://example.com/del/" + i.to_string() + "/" + pad,
+      deleted_at_ms: 1700000000000L + i.to_int64(),
+      extra: [],
+    })
+  }
+  let filtered = filter_history_deletes(deletes)
+  let jarr : Array[json::JsonValue] = []
+  for d in filtered { jarr.push(history_delete_to_json(d)) }
+  let encoded_bytes = json::stringify(json::JsonValue::JArr(jarr)).to_bytes().length()
+  assert(filtered.length() > 0 && filtered.length() < 3000, "delete byte budget caps long URLs")
+  assert(encoded_bytes <= k_max_inbox_history_deletes_bytes, "encoded deletes <= 2 MiB")
+  assert(filtered[0].deleted_at_ms == 1700000002999L, "newest delete retained first")
+}
+
+test "filter_history_deletes_exact_2mib_boundary_no_extra_first_comma" {
+  let pad_sb = StringBuilder()
+  for _i = 0; _i < 2030; _i = _i + 1 { pad_sb.write_string("d") }
+  let pad = pad_sb.to_string()
+  let base : Array[HistoryDelete] = []
+  let base_jarr : Array[json::JsonValue] = []
+  for i = 0; i < 1000; i = i + 1 {
+    let d = HistoryDelete::{
+      url: "https://example.com/b/" + i.to_string() + "/" + pad,
+      deleted_at_ms: 1700000001000L + i.to_int64(),
+      extra: [],
+    }
+    base.push(d)
+    base_jarr.push(history_delete_to_json(d))
+  }
+  let base_len = json::stringify(json::JsonValue::JArr(base_jarr)).to_bytes().length()
+  let tail_stub = HistoryDelete::{
+    url: "https://example.com/tail/",
+    deleted_at_ms: 1700000000000L,
+    extra: [],
+  }
+  let stub_len = json::stringify(history_delete_to_json(tail_stub)).to_bytes().length()
+  let targets = [2097151, 2097152, 2097153]
+  for target in targets {
+    let need = target - base_len - 1 - stub_len
+    assert(need > 0, "tail padding must be positive")
+    let tsb = StringBuilder()
+    for _k = 0; _k < need; _k = _k + 1 { tsb.write_string("x") }
+    let items : Array[HistoryDelete] = []
+    for d in base { items.push(d) }
+    items.push(HistoryDelete::{
+      url: "https://example.com/tail/" + tsb.to_string(),
+      deleted_at_ms: 1700000000000L,
+      extra: [],
+    })
+    let out = filter_history_deletes(items)
+    let oj : Array[json::JsonValue] = []
+    for d in out { oj.push(history_delete_to_json(d)) }
+    let out_bytes = json::stringify(json::JsonValue::JArr(oj)).to_bytes().length()
+    if target <= 2097152 {
+      assert(out.length() == 1001 && out_bytes == target, "exact <= 2 MiB retains all entries")
+    } else {
+      assert(out.length() == 1000 && out_bytes <= 2097152, "2 MiB + 1 byte trims oldest entry")
+    }
+  }
 }

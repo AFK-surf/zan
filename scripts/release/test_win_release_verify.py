@@ -283,9 +283,21 @@ class TestSyncSilenceEvaluation(unittest.TestCase):
             p2 = Path(tmp) / "p2"
             (p2 / "logs").mkdir(parents=True)
             (p2 / "logs" / "Zan-Sync-helper.log").write_text("started\n", encoding="utf-8")
+            (p2 / "Default").mkdir(parents=True)
+            (p2 / "Default" / "zan_sync_history_state.json").write_text("{}", encoding="utf-8")
+            (p2 / "Default" / "Zan-Sync-Cache").mkdir()
+            (p2 / "Default" / "zan_sync_tmp").mkdir()
             r2 = verify.evaluate_sync_silence(p2, observed_sync_pids=[], poll_count=30, hold_seconds=15.0)
             self.assertFalse(r2["ok"])
-            self.assertEqual(r2["syncLogFiles"], ["logs/Zan-Sync-helper.log"])
+            self.assertEqual(
+                r2["syncLogFiles"],
+                [
+                    "Default/Zan-Sync-Cache",
+                    "Default/zan_sync_history_state.json",
+                    "Default/zan_sync_tmp",
+                    "logs/Zan-Sync-helper.log",
+                ],
+            )
 
             p3 = Path(tmp) / "p3"
             p3.mkdir(parents=True)

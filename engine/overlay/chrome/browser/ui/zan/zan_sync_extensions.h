@@ -37,14 +37,17 @@ struct ExtensionsStateReadResult {
 // `ExtensionsDoc` (`schema.pion`). Off-UI-thread sequenced MayBlock I/O.
 class ZanSyncExtensionsAdapter : public extensions::ExtensionRegistryObserver {
  public:
-  ZanSyncExtensionsAdapter(Profile* profile,
-                           base::RepeatingClosure on_structural_changed,
-                           base::FilePath state_file_path = base::FilePath());
+  ZanSyncExtensionsAdapter(
+      Profile* profile,
+      base::RepeatingClosure on_structural_changed,
+      base::FilePath state_file_path = base::FilePath(),
+      scoped_refptr<base::SequencedTaskRunner> io_task_runner = nullptr);
   ZanSyncExtensionsAdapter(const ZanSyncExtensionsAdapter&) = delete;
   ZanSyncExtensionsAdapter& operator=(const ZanSyncExtensionsAdapter&) = delete;
   ~ZanSyncExtensionsAdapter() override;
 
   bool IsActive() const;
+  bool HasStateLoadError() const { return state_load_failed_; }
   std::optional<base::DictValue> ExportExtensionsDoc(int64_t now_ms);
   bool ApplyExtensionsDoc(const base::DictValue& doc, int64_t now_ms);
 
@@ -68,6 +71,7 @@ class ZanSyncExtensionsAdapter : public extensions::ExtensionRegistryObserver {
   void FlushPendingPersistForShutdown();
   void DisablePendingExtensionAsync(std::string id, SyncExtensionEntry intent);
   void RollbackPreDisableIfUninstalled(const std::string& id);
+  void RevokeQueuedPendingInstalls();
   void SyncCancelledPredicateSet();
   void SeedObservedStateFromRegistry();
   void RecordLocalToggle(const std::string& id, bool enabled);
@@ -86,6 +90,7 @@ class ZanSyncExtensionsAdapter : public extensions::ExtensionRegistryObserver {
   SyncExtensionLocalTracker tracker_;
   std::map<std::string, bool> observed_enabled_state_;
   std::set<std::string> pre_disabled_by_us_;
+  std::set<std::string> pending_added_by_us_;
   base::ScopedObservation<extensions::ExtensionRegistry,
                           extensions::ExtensionRegistryObserver>
       registry_observation_{this};

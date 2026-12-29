@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/files/file.h"
 #include "base/files/file_util.h"
 #include "base/files/important_file_writer.h"
 #include "base/functional/bind.h"
@@ -68,15 +69,25 @@ std::string SerializePersistedState(const SyncHistoryPersistedState& state) {
   return base::WriteJsonWithOptions(root, base::OPTIONS_OMIT_DOUBLE_TYPE_PRESERVATION).value_or(std::string());
 }
 
-std::optional<SyncHistoryPersistedState> LoadPersistedStateBlocking(
-    base::FilePath path) {
-  if (path.empty()) return std::nullopt;
+HistoryStateReadResult LoadPersistedStateBlocking(base::FilePath path) {
+  using S = HistoryStateReadResult::Status;
+  if (path.empty()) return {S::kNotFound, {}};
+  base::File f(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!f.IsValid()) {
+    return {f.error_details() == base::File::FILE_ERROR_NOT_FOUND
+                ? S::kNotFound
+                : S::kError,
+            {}};
+  }
+  f.Close();
   std::string raw;
-  if (!base::ReadFileToStringWithMaxSize(path, &raw, kMaxPersistedStateBytes))
-    return std::nullopt;
+  if (!base::ReadFileToStringWithMaxSize(path, &raw, kMaxPersistedStateBytes) ||
+      raw.empty()) {
+    return {S::kError, {}};
+  }
   std::optional<base::DictValue> root =
       base::JSONReader::ReadDict(raw, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
-  if (!root) return std::nullopt;
+  if (!root) return {S::kError, {}};
 
   SyncHistoryPersistedState state;
   if (auto clear_ms = ReadExactInt64Field(*root, "local_clear_before_ms"))
@@ -124,7 +135,7 @@ std::optional<SyncHistoryPersistedState> LoadPersistedStateBlocking(
       if (url && !url->empty() && ts) state.pending_deletes.push_back(SyncHistoryDelete{*url, *ts});
     }
   }
-  return state;
+  return {S::kOk, std::move(state)};
 }
 
 bool WritePersistedStateBlocking(base::FilePath path, std::string payload) {
@@ -137,9 +148,12 @@ bool WritePersistedStateBlocking(base::FilePath path, std::string payload) {
 void ReadMergeAndWriteStateBlocking(base::FilePath path,
                                     SyncHistoryPersistedState delta,
                                     int64_t now_ms) {
-  std::optional<SyncHistoryPersistedState> on_disk = LoadPersistedStateBlocking(path);
+  HistoryStateReadResult on_disk = LoadPersistedStateBlocking(path);
+  if (on_disk.status == HistoryStateReadResult::Status::kError) return;
   SyncHistoryPersistedState final_state =
-      on_disk ? MergePersistedStateDelta(*on_disk, delta, now_ms) : std::move(delta);
+      (on_disk.status == HistoryStateReadResult::Status::kOk)
+          ? MergePersistedStateDelta(on_disk.state, delta, now_ms)
+          : std::move(delta);
   WritePersistedStateBlocking(std::move(path), SerializePersistedState(final_state));
 }
 
@@ -157,7 +171,8 @@ ZanSyncHistoryAdapter::PendingInboxBatch::~PendingInboxBatch() = default;
 ZanSyncHistoryAdapter::ZanSyncHistoryAdapter(
     Profile* profile,
     base::RepeatingClosure on_browse_changed,
-    base::FilePath state_path)
+    base::FilePath state_path,
+    scoped_refptr<base::SequencedTaskRunner> io_task_runner)
     : on_browse_changed_(std::move(on_browse_changed)) {
   if (!profile || profile->ShutdownStarted() ||
       !ShouldSyncBrowserContext(profile->IsOffTheRecord(),
@@ -175,9 +190,12 @@ ZanSyncHistoryAdapter::ZanSyncHistoryAdapter(
                     ? profile->GetPath().AppendASCII(
                           "zan_sync_history_state.json")
                     : std::move(state_path);
-  io_task_runner_ = base::ThreadPool::CreateSequencedTaskRunner(
-      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
-       base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
+  io_task_runner_ =
+      io_task_runner
+          ? std::move(io_task_runner)
+          : base::ThreadPool::CreateSequencedTaskRunner(
+                {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+                 base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
   io_task_runner_->PostTaskAndReplyWithResult(
       FROM_HERE, base::BindOnce(&LoadPersistedStateBlocking, state_path_),
       base::BindOnce(&ZanSyncHistoryAdapter::OnPersistedStateLoaded,
@@ -189,11 +207,23 @@ ZanSyncHistoryAdapter::~ZanSyncHistoryAdapter() {
 }
 
 void ZanSyncHistoryAdapter::OnPersistedStateLoaded(
-    std::optional<SyncHistoryPersistedState> loaded) {
-  state_loaded_ = true;
+    HistoryStateReadResult loaded) {
   if (!IsActive()) return;
+  if (loaded.status == HistoryStateReadResult::Status::kError) {
+    state_load_failed_ = true;
+    pending_inbox_batches_.clear();
+    std::vector<base::OnceClosure> cbs = std::move(pending_seed_callbacks_);
+    pending_seed_callbacks_.clear();
+    for (base::OnceClosure& cb : cbs) {
+      if (cb) std::move(cb).Run();
+    }
+    return;
+  }
+  state_loaded_ = true;
   const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
-  if (loaded) queue_.MergeImportedState(*loaded, now_ms);
+  if (loaded.status == HistoryStateReadResult::Status::kOk) {
+    queue_.MergeImportedState(loaded.state, now_ms);
+  }
   std::vector<PendingInboxBatch> pending = std::move(pending_inbox_batches_);
   pending_inbox_batches_.clear();
   for (const PendingInboxBatch& b : pending) ApplyInboxHistoryNow(b.visits, b.deletes, b.now_ms);
@@ -204,7 +234,7 @@ void ZanSyncHistoryAdapter::OnPersistedStateLoaded(
 
 void ZanSyncHistoryAdapter::SeedRecentHistoryIfNeeded(
     base::OnceClosure on_ready) {
-  if (!IsActive() || seeded_) {
+  if (!IsActive() || seeded_ || state_load_failed_) {
     if (on_ready) std::move(on_ready).Run();
     return;
   }
@@ -233,7 +263,7 @@ void ZanSyncHistoryAdapter::StartSeedQuery() {
 HistoryExportSnapshot ZanSyncHistoryAdapter::BuildExportSnapshot(
     int64_t now_ms) {
   HistoryExportSnapshot snap;
-  if (!IsActive() || !state_loaded_) return snap;
+  if (!IsActive() || !state_loaded_ || state_load_failed_) return snap;
   const SyncHistoryExportBatch batch = queue_.BuildExportBatch();
   if (batch.empty()) return snap;
   const int64_t fallback_ms = SanitizeHistoryTimestampMs(now_ms);
@@ -263,7 +293,7 @@ void ZanSyncHistoryAdapter::AcknowledgeExport(uint64_t seq) {
 
 void ZanSyncHistoryAdapter::ApplyInboxHistory(const base::ListValue& visits,
                                               const base::ListValue& deletes) {
-  if (!IsActive()) return;
+  if (!IsActive() || state_load_failed_) return;
   const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
   if (!state_loaded_) {
     PendingInboxBatch batch;
@@ -443,7 +473,7 @@ void ZanSyncHistoryAdapter::OnSeedQueryComplete(history::QueryResults results) {
 }
 
 void ZanSyncHistoryAdapter::SchedulePersistState(int64_t now_ms) {
-  if (!io_task_runner_ || state_path_.empty()) return;
+  if (state_load_failed_ || !io_task_runner_ || state_path_.empty()) return;
   if (!state_loaded_) { persist_pending_after_load_ = true; return; }
   if (persist_in_flight_) { persist_dirty_ = true; return; }
   std::string payload = SerializePersistedState(queue_.ExportState(now_ms));
@@ -483,7 +513,7 @@ void ZanSyncHistoryAdapter::OnPersistRetryTimer() {
 
 void ZanSyncHistoryAdapter::DetachHistoryService(bool invoke_pending_callbacks) {
   persist_retry_timer_.Stop();
-  if (io_task_runner_ && !state_path_.empty() &&
+  if (!state_load_failed_ && io_task_runner_ && !state_path_.empty() &&
       (persist_dirty_ || persist_pending_after_load_)) {
     const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
     SyncHistoryPersistedState snap = queue_.ExportState(now_ms);

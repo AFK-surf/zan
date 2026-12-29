@@ -283,7 +283,8 @@ void FlushPreLoadStateOnBackground(const base::FilePath& path, BookmarkSyncPersi
 
 ZanSyncBookmarksAdapter::ZanSyncBookmarksAdapter(
     Profile* profile, base::RepeatingClosure on_structural_changed,
-    base::FilePath state_path_override)
+    base::FilePath state_path_override,
+    scoped_refptr<base::SequencedTaskRunner> io_task_runner)
     : on_structural_changed_(std::move(on_structural_changed)) {
   if (!profile || profile->ShutdownStarted() ||
       !ShouldSyncBrowserContext(profile->IsOffTheRecord(), profile->IsGuestSession(),
@@ -296,9 +297,12 @@ ZanSyncBookmarksAdapter::ZanSyncBookmarksAdapter(
     model_ = model;
     observation_.Observe(model_);
     if (state_path_.empty()) { state_loaded_ = true; return; }
-    io_task_runner_ = base::ThreadPool::CreateSequencedTaskRunner(
-        {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
-         base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
+    io_task_runner_ =
+        io_task_runner
+            ? std::move(io_task_runner)
+            : base::ThreadPool::CreateSequencedTaskRunner(
+                  {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+                   base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
     io_task_runner_->PostTaskAndReplyWithResult(
         FROM_HERE, base::BindOnce(&ReadStateFileOnBackground, state_path_),
         base::BindOnce(&ZanSyncBookmarksAdapter::OnStateLoaded, weak_factory_.GetWeakPtr()));

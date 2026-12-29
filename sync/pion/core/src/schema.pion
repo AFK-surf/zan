@@ -610,6 +610,7 @@ pub fn sync_state_doc_to_json(st : SyncStateDoc) -> json::JsonValue {
 }
 
 pub struct OutboxDoc {
+  pub account_email : Option[String]
   pub meta : Option[DeviceMeta]
   pub tabs : Option[TabsDoc]
   pub history_visits : Array[HistoryVisit]
@@ -621,11 +622,13 @@ pub struct OutboxDoc {
 
 pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
   let f = parse_obj(raw, "outbox.json")?
+  let account_email = opt_str(f, "account_email", "outbox.json")?
   let hv : Array[HistoryVisit] = []
   if opt_arr(f, "history_visits", "outbox.json")? is Some(items) { for it in items { hv.push(parse_history_visit_value(it)?) } }
   let hd : Array[HistoryDelete] = []
   if opt_arr(f, "history_deletes", "outbox.json")? is Some(items) { for it in items { hd.push(parse_history_delete_value(it)?) } }
   Ok(OutboxDoc::{
+    account_email,
     meta: match j_get_unique(f, "meta", "outbox.json")? {
       None | Some(json::JsonValue::JNull) => None
       Some(v) => Some(parse_device_meta_value(v)?)
@@ -649,6 +652,22 @@ pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
       Some(v) => Some(parse_extensions_doc_value(v)?)
     },
   })
+}
+
+pub fn check_outbox_account_email(
+  ob : OutboxDoc,
+  active_email : Option[String],
+) -> Result[Unit, String] {
+  let raw_oe = match ob.account_email {
+    Some(s) => trim_ws(s)
+    None => return Ok(())
+  }
+  if raw_oe.length() == 0 { return Ok(()) }
+  let oe = ascii_lower(raw_oe)
+  match active_email {
+    Some(ae) if ascii_lower(trim_ws(ae)) == oe => Ok(())
+    _ => Err("outbox_account_mismatch")
+  }
 }
 
 pub struct OtherDeviceTabs {
@@ -1008,6 +1027,11 @@ pub fn merge_extensions_docs(sources : Array[(String, ExtensionsDoc)]) -> Extens
   ExtensionsDoc::{ updated_at_ms: bt, extensions: merge_lww_entries(items, extensions_known()), extra: merge_top_extras(ex) }
 }
 
+pub let k_max_inbox_history_visits : Int = 10000
+pub let k_max_inbox_history_deletes : Int = 10000
+pub let k_max_inbox_history_visits_bytes : Int = 4194304
+pub let k_max_inbox_history_deletes_bytes : Int = 2097152
+
 pub fn filter_history_visits(visits : Array[HistoryVisit], deletes : Array[HistoryDelete]) -> Array[HistoryVisit] {
   let max_del : Map[String, Int64] = Map::new()
   for d in deletes {
@@ -1024,12 +1048,62 @@ pub fn filter_history_visits(visits : Array[HistoryVisit], deletes : Array[Histo
   }
   stable_sort(kept, fn(a, b) {
     if a.visited_at_ms != b.visited_at_ms {
+      if a.visited_at_ms > b.visited_at_ms { -1 } else { 1 }
+    } else {
+      let uc = str_cmp_utf8(a.url, b.url)
+      if uc != 0 { uc } else { str_cmp_utf8(a.visit_id, b.visit_id) }
+    }
+  })
+  let out : Array[HistoryVisit] = []
+  let mut total_bytes = 2
+  for v in kept {
+    if out.length() >= k_max_inbox_history_visits { break }
+    let sep = if out.is_empty() { 0 } else { 1 }
+    let item_bytes = json::stringify(history_visit_to_json(v)).to_bytes().length() + sep
+    if total_bytes + item_bytes > k_max_inbox_history_visits_bytes { break }
+    total_bytes = total_bytes + item_bytes
+    out.push(v)
+  }
+  stable_sort(out, fn(a, b) {
+    if a.visited_at_ms != b.visited_at_ms {
       if a.visited_at_ms < b.visited_at_ms { -1 } else { 1 }
     } else {
       str_cmp_utf8(a.visit_id, b.visit_id)
     }
   })
-  kept
+  out
+}
+
+pub fn filter_history_deletes(deletes : Array[HistoryDelete]) -> Array[HistoryDelete] {
+  let by_url : Map[String, HistoryDelete] = Map::new()
+  for d in deletes {
+    match by_url.get(d.url) {
+      Some(prev) if prev.deleted_at_ms >= d.deleted_at_ms => ()
+      _ => by_url.set(d.url, d)
+    }
+  }
+  let kept : Array[HistoryDelete] = []
+  for k in by_url.keys() {
+    if by_url.get(k) is Some(d) { kept.push(d) }
+  }
+  stable_sort(kept, fn(a, b) {
+    if a.deleted_at_ms != b.deleted_at_ms {
+      if a.deleted_at_ms > b.deleted_at_ms { -1 } else { 1 }
+    } else {
+      str_cmp_utf8(a.url, b.url)
+    }
+  })
+  let capped : Array[HistoryDelete] = []
+  let mut total_bytes = 2
+  for d in kept {
+    if capped.length() >= k_max_inbox_history_deletes { break }
+    let sep = if capped.is_empty() { 0 } else { 1 }
+    let item_bytes = json::stringify(history_delete_to_json(d)).to_bytes().length() + sep
+    if total_bytes + item_bytes > k_max_inbox_history_deletes_bytes { break }
+    total_bytes = total_bytes + item_bytes
+    capped.push(d)
+  }
+  capped
 }
 
 pub fn parse_jsonl_incremental(chunk : Bytes, cursor : Int64) -> (Array[String], Int64) {

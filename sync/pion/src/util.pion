@@ -351,7 +351,8 @@ pub fn isolate_previous_account_files(
       return Err("park previous outbox.json: " + e.message)
     }
   }
-  remove_optional_file(w, sync_path(cfg, "inbox.json"))
+  remove_optional_file(w, sync_path(cfg, "inbox.json"))?
+  remove_optional_file(w, sync_path(cfg, "status.json"))
 }
 
 ///| Reconcile an interrupted A->B account switch recorded in `state.json.pending`.
