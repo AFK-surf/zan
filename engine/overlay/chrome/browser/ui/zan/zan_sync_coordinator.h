@@ -14,12 +14,15 @@
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/power_monitor/power_observer.h"
 #include "base/scoped_observation.h"
 #include "base/supports_user_data.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/zan/zan_sync_data.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_scheduler.h"
@@ -36,6 +39,8 @@ namespace zan {
 class ZanSyncCoordinator
     : public base::SupportsUserData::Data,
       public ProfileObserver,
+      public base::PowerSuspendObserver,
+      public BrowserCollectionObserver,
       public network::NetworkConnectionTracker::NetworkConnectionObserver {
  public:
   using RpcCallback =
@@ -76,6 +81,15 @@ class ZanSyncCoordinator
 
   // ProfileObserver:
   void OnProfileWillBeDestroyed(Profile* profile) override;
+
+  // base::PowerSuspendObserver:
+  void OnSuspend() override;
+  void OnResume() override;
+
+  // BrowserCollectionObserver:
+  void OnBrowserActivated(BrowserWindowInterface* browser) override;
+  void OnBrowserDeactivated(BrowserWindowInterface* browser) override;
+  void OnBrowserClosed(BrowserWindowInterface* browser) override;
 
   // network::NetworkConnectionTracker::NetworkConnectionObserver:
   void OnConnectionChanged(
@@ -168,6 +182,9 @@ class ZanSyncCoordinator
   bool IsPermanentlyDeleted() const;
   void HaltForProfileDeletion();
   bool HaltIfProfileDeleted();
+  void SetForeground(bool foreground);
+  void RecomputeForegroundFromActiveBrowsers();
+  void UnregisterPowerObserver();
   void FlushOnShutdownIfDirty();
   void NotifyChanged();
 
@@ -178,6 +195,9 @@ class ZanSyncCoordinator
   bool prefs_loaded_ = false;
   bool local_state_loaded_ = false;
   bool offline_ = false;
+  bool suspended_ = false;
+  bool foreground_ = true;
+  bool power_observer_registered_ = false;
   bool in_flight_ = false;
   bool active_op_is_logout_ = false;
   bool active_op_is_login_ = false;
@@ -209,6 +229,8 @@ class ZanSyncCoordinator
   base::RepeatingClosureList change_callbacks_;
   base::CallbackListSubscription shared_store_subscription_;
   base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
+  base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
+      browser_collection_observation_{this};
   base::ScopedObservation<
       network::NetworkConnectionTracker,
       network::NetworkConnectionTracker::NetworkConnectionObserver>

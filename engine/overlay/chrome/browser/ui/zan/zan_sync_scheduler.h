@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace zan {
@@ -493,6 +494,28 @@ class SyncScheduler {
   int offline_retry_failures_ = 0;
   std::optional<int64_t> backoff_until_ms_;
 };
+
+// Resolves the RPC error string returned to JS callers of sync pref writes
+// (`SetFeatureEnabled` / `SetScope`). Preserves "profile_deleted" across
+// coordinator shutdown or WeakPtr invalidation instead of masking it behind
+// generic "sync_unavailable".
+inline std::string ResolvePrefWriteRpcError(bool ok,
+                                            std::string_view error,
+                                            bool coordinator_alive,
+                                            bool shutting_down,
+                                            bool permanently_deleted) {
+  if (permanently_deleted || (!ok && error == "profile_deleted")) {
+    return "profile_deleted";
+  }
+  if (!coordinator_alive || shutting_down) {
+    return "sync_unavailable";
+  }
+  if (!ok) {
+    return error.empty() ? std::string("sync_persist_failed")
+                         : std::string(error);
+  }
+  return {};
+}
 
 }  // namespace zan
 
