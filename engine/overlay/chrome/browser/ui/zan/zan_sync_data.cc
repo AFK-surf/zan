@@ -17,6 +17,7 @@
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_boost_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_boost_policy.h"
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
 
@@ -128,13 +129,29 @@ base::DictValue MakeMinimalTombstone(const std::string& id,
 }
 
 std::string SyncItemKey(std::string_view collection, const base::DictValue& d) {
-  if (const std::string* id = d.FindString("id"); id && !id->empty()) {
-    return *id;
-  }
   if (collection == "boosts") {
-    if (const std::string* host = d.FindString("host"); host && !host->empty()) {
-      return NormalizeBoostHost(*host);
+    std::string raw_host;
+    if (const std::string* host = d.FindString("host");
+        host && !host->empty()) {
+      raw_host = *host;
+    } else if (const std::string* dom = d.FindString("domain");
+               dom && !dom->empty()) {
+      raw_host = *dom;
     }
+    if (!raw_host.empty()) {
+      if (const std::string hid = BoostSyncIdForHost(raw_host); !hid.empty()) {
+        return hid;
+      }
+    }
+  }
+  if (const std::string* id = d.FindString("id"); id && !id->empty()) {
+    if (collection == "boosts") {
+      if (const std::string cid = CanonicalizeBoostTombstoneId(*id);
+          !cid.empty()) {
+        return cid;
+      }
+    }
+    return *id;
   }
   return std::string();
 }
@@ -169,24 +186,87 @@ struct ExportWinner {
   int64_t eff_ts = 0;
   bool is_tombstone = false;
   base::DictValue dict;
+  std::optional<SyncBoostEntry> boost_entry;
 };
 
-void UpsertExportWinner(std::vector<std::string>& order,
-                        std::map<std::string, ExportWinner>& winners,
-                        const std::string& id,
-                        int64_t eff_ts,
-                        bool is_tombstone,
-                        base::DictValue dict) {
+SyncBoostEntry MakeExportBoostTombstoneEntry(const std::string& id,
+                                             const base::DictValue& src,
+                                             int64_t upd_ms,
+                                             int64_t del_ms) {
+  SyncBoostEntry b;
+  b.id = id;
+  const std::string* raw = src.FindString("id");
+  b.raw_id = (raw && !raw->empty()) ? *raw : id;
+  b.updated_at_ms = upd_ms > 0 ? upd_ms : del_ms;
+  b.deleted_at_ms = del_ms;
+  return b;
+}
+
+SyncBoostEntry MakeExportBoostLiveEntry(const std::string& id,
+                                        const std::string& norm_host,
+                                        const base::DictValue& src,
+                                        int64_t upd_ms) {
+  auto text_of = [&](std::string_view k) -> std::string_view {
+    const std::string* s = src.FindString(k);
+    return s ? std::string_view(*s) : std::string_view();
+  };
+  const std::string* css = src.FindString("customCss");
+  if (!css) css = src.FindString("css");
+  base::DictValue rem = src.Clone();
+  for (const char* k :
+       {"id", "updated_at_ms", "deleted_at_ms", "host", "domain",
+        "customCss", "css", "name", "enabled", "js"}) {
+    rem.Remove(k);
+  }
+  SyncBoostEntry b;
+  b.id = id;
+  const std::string* raw = src.FindString("id");
+  b.raw_id = (raw && !raw->empty()) ? *raw : id;
+  b.norm_host = norm_host;
+  b.stable_tie_key = MakeSyncBoostStableTieKey(
+      text_of("name"), src.FindBool("enabled").value_or(true),
+      css ? std::string_view(*css) : std::string_view(), text_of("js"));
+  if (!rem.empty()) {
+    b.extra_tie_key = base::WriteJson(rem).value_or(std::string());
+  }
+  b.updated_at_ms = upd_ms;
+  b.deleted_at_ms = 0;
+  return b;
+}
+
+void UpsertExportWinner(
+    std::vector<std::string>& order,
+    std::map<std::string, ExportWinner>& winners,
+    const std::string& id,
+    int64_t eff_ts,
+    bool is_tombstone,
+    base::DictValue dict,
+    std::optional<SyncBoostEntry> boost_entry = std::nullopt) {
   auto it = winners.find(id);
   if (it == winners.end()) {
     order.push_back(id);
-    winners.emplace(id, ExportWinner{eff_ts, is_tombstone, std::move(dict)});
+    winners.emplace(id, ExportWinner{eff_ts, is_tombstone, std::move(dict),
+                                     std::move(boost_entry)});
     return;
   }
-  if (eff_ts > it->second.eff_ts ||
-      (eff_ts == it->second.eff_ts && is_tombstone &&
-       !it->second.is_tombstone)) {
-    it->second = ExportWinner{eff_ts, is_tombstone, std::move(dict)};
+  bool replace = false;
+  if (boost_entry.has_value() && it->second.boost_entry.has_value()) {
+    if (sync_boost_detail::BatchDedupBeats(*it->second.boost_entry,
+                                           *boost_entry)) {
+      replace = true;
+    } else if (!sync_boost_detail::BatchDedupBeats(*boost_entry,
+                                                   *it->second.boost_entry)) {
+      replace = base::WriteJson(dict).value_or(std::string()) >
+                base::WriteJson(it->second.dict).value_or(std::string());
+    }
+  } else {
+    replace = eff_ts > it->second.eff_ts ||
+              (eff_ts == it->second.eff_ts && is_tombstone &&
+               !it->second.is_tombstone);
+  }
+  if (replace) {
+    it->second = ExportWinner{eff_ts, is_tombstone, std::move(dict),
+                              std::move(boost_entry)};
   }
 }
 
@@ -205,17 +285,50 @@ base::ListValue FinalizeExportWinners(
   return out;
 }
 
-void MergePersistedTombstones(const base::ListValue* tombs,
-                              std::string_view collection,
-                              const std::string* filter_profile_id,
-                              std::vector<std::string>& winner_order,
-                              std::map<std::string, ExportWinner>& winners) {
+std::set<std::string> CollectVerifiedLegacyBoostHosts(
+    const base::ListValue& items,
+    bool incoming_order) {
+  std::set<std::string> verified;
+  for (const base::Value& item : items) {
+    const base::DictValue* d = item.GetIfDict();
+    if (!d) continue;
+    if (const base::Value* dv = d->Find("deleted_at_ms");
+        dv && !dv->is_none()) {
+      continue;
+    }
+    const std::string* raw_id = d->FindString("id");
+    if (!raw_id || raw_id->empty() || IsValidBoostSyncId(*raw_id)) continue;
+    const std::string* first =
+        d->FindString(incoming_order ? "domain" : "host");
+    const std::string* second =
+        d->FindString(incoming_order ? "host" : "domain");
+    std::string raw_host;
+    if (first && !first->empty()) raw_host = *first;
+    else if (second && !second->empty()) raw_host = *second;
+    if (!raw_host.empty() && NormalizeBoostHost(raw_host) == *raw_id) {
+      verified.insert(*raw_id);
+    }
+  }
+  return verified;
+}
+
+void MergePersistedTombstones(
+    const base::ListValue* tombs,
+    std::string_view collection,
+    const std::string* filter_profile_id,
+    std::vector<std::string>& winner_order,
+    std::map<std::string, ExportWinner>& winners,
+    const std::set<std::string>* verified_legacy_hosts = nullptr) {
   if (!tombs) return;
   for (const base::Value& tv : *tombs) {
     const base::DictValue* td = tv.GetIfDict();
     if (!td) continue;
-    const std::string id = SyncItemKey(collection, *td);
+    std::string id = SyncItemKey(collection, *td);
     if (id.empty()) continue;
+    if (collection == "boosts" && !IsValidBoostSyncId(id) &&
+        verified_legacy_hosts && verified_legacy_hosts->contains(id)) {
+      id = "h-" + Sha256Hex(id);
+    }
     if (filter_profile_id) {
       const std::string* owner = td->FindString("profileId");
       const std::string owner_id =
@@ -224,14 +337,20 @@ void MergePersistedTombstones(const base::ListValue* tombs,
     }
     if (const auto del = td->FindDouble("deleted_at_ms")) {
       if (const auto del_ms = SafeExactInt64(*del); del_ms && *del_ms > 0) {
+        if (collection == "boosts" && !IsValidBoostSyncId(id)) continue;
         int64_t upd_ms = 0;
         if (const auto upd = td->FindDouble("updated_at_ms")) {
           if (const auto n = SafeExactInt64(*upd); n && *n > 0) upd_ms = *n;
         }
         const int64_t eff = upd_ms > *del_ms ? upd_ms : *del_ms;
+        std::optional<SyncBoostEntry> boost_entry;
+        if (collection == "boosts") {
+          boost_entry = MakeExportBoostTombstoneEntry(id, *td, upd_ms, *del_ms);
+        }
         UpsertExportWinner(winner_order, winners, id, eff,
                            /*is_tombstone=*/true,
-                           MakeMinimalTombstone(id, upd_ms, *del_ms));
+                           MakeMinimalTombstone(id, upd_ms, *del_ms),
+                           std::move(boost_entry));
       }
     }
   }
@@ -285,22 +404,36 @@ base::ListValue ExportLwwCollection(const base::ListValue& items,
                                     std::string_view collection) {
   std::vector<std::string> winner_order;
   std::map<std::string, ExportWinner> winners;
+  const std::set<std::string> verified_legacy_hosts =
+      collection == "boosts"
+          ? CollectVerifiedLegacyBoostHosts(items, /*incoming_order=*/false)
+          : std::set<std::string>();
   for (const base::Value& item : items) {
     const base::DictValue* d = item.GetIfDict();
     if (!d) continue;
-    const std::string id = SyncItemKey(collection, *d);
+    std::string id = SyncItemKey(collection, *d);
     if (id.empty()) continue;
 
     if (const auto del = d->FindDouble("deleted_at_ms")) {
       if (const auto del_ms = SafeExactInt64(*del); del_ms && *del_ms > 0) {
+        if (collection == "boosts" && !IsValidBoostSyncId(id) &&
+            verified_legacy_hosts.contains(id)) {
+          id = "h-" + Sha256Hex(id);
+        }
+        if (collection == "boosts" && !IsValidBoostSyncId(id)) continue;
         int64_t upd_ms = 0;
         if (const auto upd = d->FindDouble("updated_at_ms")) {
           if (const auto n = SafeExactInt64(*upd); n && *n > 0) upd_ms = *n;
         }
         const int64_t eff = upd_ms > *del_ms ? upd_ms : *del_ms;
+        std::optional<SyncBoostEntry> boost_entry;
+        if (collection == "boosts") {
+          boost_entry = MakeExportBoostTombstoneEntry(id, *d, upd_ms, *del_ms);
+        }
         UpsertExportWinner(winner_order, winners, id, eff,
                            /*is_tombstone=*/true,
-                           MakeMinimalTombstone(id, upd_ms, *del_ms));
+                           MakeMinimalTombstone(id, upd_ms, *del_ms),
+                           std::move(boost_entry));
         continue;
       }
     }
@@ -320,6 +453,7 @@ base::ListValue ExportLwwCollection(const base::ListValue& items,
     }
 
     base::DictValue e = d->Clone();
+    std::string boost_norm_host;
     if (collection == "folders") {
       if (const base::Value* name_val = d->Find("name")) {
         if (name_val->is_string() && !name_val->GetString().empty()) {
@@ -363,24 +497,50 @@ base::ListValue ExportLwwCollection(const base::ListValue& items,
         }
       }
     } else if (collection == "boosts") {
-      e.Set("id", SafeUtf8(id));
-      const std::string* dom = e.FindString("domain");
-      if ((!dom || dom->empty())) {
-        if (const std::string* host = d->FindString("host");
-            host && !host->empty()) {
-          e.Set("domain", SafeUtf8(*host));
-        }
+      std::string norm_host;
+      if (const std::string* host = d->FindString("host");
+          host && !host->empty()) {
+        norm_host = NormalizeBoostHost(*host);
+      } else if (const std::string* dom = d->FindString("domain");
+                 dom && !dom->empty()) {
+        norm_host = NormalizeBoostHost(*dom);
+      }
+      if (norm_host.empty()) continue;
+      boost_norm_host = norm_host;
+      e.Set("id", BoostSyncIdForHost(norm_host));
+      e.Set("host", norm_host);
+      e.Set("domain", norm_host);
+      // Mirror local desktop `customCss` -> protocol known key `css` (including
+      // explicit empty string) so newer `css` edits always beat carried-forward
+      // unknown `customCss` on peer devices. When both are absent in a full
+      // desktop snapshot (e.g. Zap-only Boost recreated after delete), emit
+      // explicit empty strings for both so older peer `customCss` cannot
+      // resurrect via Pion unknown-field carry-forward.
+      if (const std::string* custom_css = d->FindString("customCss")) {
+        e.Set("css", *custom_css);
+      } else if (const std::string* css = d->FindString("css")) {
+        e.Set("customCss", *css);
+      } else {
+        e.Set("css", "");
+        e.Set("customCss", "");
       }
     }
     EnsureIntMsField(e, "updated_at_ms", 0);
     SanitizeOptionalTimestamp(e, "deleted_at_ms");
     const int64_t upd_ms =
         SafeExactInt64(e.FindDouble("updated_at_ms").value_or(0.0)).value_or(0);
+    std::optional<SyncBoostEntry> boost_entry;
+    if (collection == "boosts") {
+      boost_entry = MakeExportBoostLiveEntry(id, boost_norm_host, e, upd_ms);
+    }
     UpsertExportWinner(winner_order, winners, id, upd_ms,
-                       /*is_tombstone=*/false, std::move(e));
+                       /*is_tombstone=*/false, std::move(e),
+                       std::move(boost_entry));
   }
-  MergePersistedTombstones(profile_tombstones.FindList(collection), collection,
-                           nullptr, winner_order, winners);
+  MergePersistedTombstones(
+      profile_tombstones.FindList(collection), collection, nullptr,
+      winner_order, winners,
+      collection == "boosts" ? &verified_legacy_hosts : nullptr);
   const bool ordered_col = collection == "folders" ||
                            collection == "favorites" ||
                            collection == "pinnedTabs";
@@ -613,6 +773,10 @@ bool ValidateKnownFields(const base::DictValue& d,
 std::optional<base::ListValue> NormalizeIncomingListStrict(
     const base::ListValue& items,
     std::string_view collection) {
+  const std::set<std::string> verified_legacy_hosts =
+      collection == "boosts"
+          ? CollectVerifiedLegacyBoostHosts(items, /*incoming_order=*/true)
+          : std::set<std::string>();
   base::ListValue out;
   for (const base::Value& item : items) {
     const base::DictValue* d = item.GetIfDict();
@@ -641,6 +805,15 @@ std::optional<base::ListValue> NormalizeIncomingListStrict(
       if (!dv->is_double() && !dv->is_int()) return std::nullopt;
       const auto del_ms = SafeExactInt64(dv->GetDouble());
       if (!del_ms || *del_ms <= 0) return std::nullopt;
+      if (collection == "boosts") {
+        std::string cid = CanonicalizeBoostTombstoneId(*id);
+        if (cid.empty() && verified_legacy_hosts.contains(*id)) {
+          cid = "h-" + Sha256Hex(*id);
+        }
+        if (cid.empty()) continue;
+        out.Append(MakeMinimalTombstone(cid, upd_ms, *del_ms));
+        continue;
+      }
       out.Append(MakeMinimalTombstone(*id, upd_ms, *del_ms));
       continue;
     }
@@ -690,10 +863,29 @@ std::optional<base::ListValue> NormalizeIncomingListStrict(
         }
       }
     } else if (collection == "boosts") {
-      const std::string* host = e.FindString("host");
-      if (!host || host->empty()) {
-        const std::string* dom = d->FindString("domain");
-        e.Set("host", (dom && !dom->empty()) ? SafeUtf8(*dom) : SafeUtf8(*id));
+      // `schema.pion` has no `id -> domain` fallback; require `domain` or
+      // desktop `host` so UUID `id`s are never misparsed as hostnames.
+      std::string raw_host;
+      if (const std::string* dom = d->FindString("domain");
+          dom && !dom->empty()) {
+        raw_host = *dom;
+      } else if (const std::string* host = d->FindString("host");
+                 host && !host->empty()) {
+        raw_host = *host;
+      }
+      if (raw_host.empty()) continue;
+      const std::string norm_host = NormalizeBoostHost(raw_host);
+      if (norm_host.empty()) continue;
+      e.Set("id", BoostSyncIdForHost(norm_host));
+      e.Set("host", norm_host);
+      e.Set("domain", norm_host);
+      // Protocol known key `css` is authoritative on import (including explicit
+      // `""`), preventing older carried-forward unknown `customCss` from
+      // overriding newer `css` edits.
+      if (const std::string* css = d->FindString("css")) {
+        e.Set("customCss", *css);
+      } else if (const std::string* custom_css = d->FindString("customCss")) {
+        e.Set("css", *custom_css);
       }
     }
     out.Append(std::move(e));

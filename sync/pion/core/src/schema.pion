@@ -846,21 +846,34 @@ fn lww_ts(e : LwwEntry) -> Int64 {
   match e.deleted_at_ms { Some(d) if d > e.updated_at_ms => d, _ => e.updated_at_ms }
 }
 
-fn cmp_lww_item(a : (String, LwwEntry), b : (String, LwwEntry)) -> Int {
+let k_max_safe_ms : Int64 = 9007199254740991L
+
+fn is_saturated_tombstone(e : LwwEntry) -> Bool {
+  match e.deleted_at_ms { Some(d) if d >= k_max_safe_ms => true, _ => false }
+}
+
+fn cmp_lww_item_policy(
+  a : (String, LwwEntry), b : (String, LwwEntry), sat_tomb_wins : Bool,
+) -> Int {
   let (da, ea) = a
   let (db, eb) = b
   let ta = lww_ts(ea)
   let tb = lww_ts(eb)
   if ta != tb { return if ta < tb { -1 } else { 1 } }
+  if sat_tomb_wins && ta >= k_max_safe_ms {
+    let sa = if is_saturated_tombstone(ea) { 1 } else { 0 }
+    let sb = if is_saturated_tombstone(eb) { 1 } else { 0 }
+    if sa != sb { return sa - sb }
+  }
   let dc = str_cmp_utf8(da, db)
   if dc != 0 { return dc }
   (if ea.deleted_at_ms.is_some() { 1 } else { 0 }) - (if eb.deleted_at_ms.is_some() { 1 } else { 0 })
 }
 
-///| Fold all versions of a single LWW ID in ascending `(lww_ts, device_id, is_tombstone)` order:
-///| tombstones drop prior unknown fields; live entries carry forward unknown fields from prior live entries.
-pub fn merge_lww_entries(
-  sources : Array[(String, Array[LwwEntry])], known_keys : Array[String],
+fn merge_lww_entries_impl(
+  sources : Array[(String, Array[LwwEntry])],
+  known_keys : Array[String],
+  sat_tomb_wins : Bool,
 ) -> Array[LwwEntry] {
   let by_id : Map[String, Array[(String, LwwEntry)]] = Map::new()
   for src in sources {
@@ -875,7 +888,7 @@ pub fn merge_lww_entries(
   let out : Array[LwwEntry] = []
   for id in ids {
     let versions = match by_id.get(id) { Some(v) => v, None => continue }
-    stable_sort(versions, cmp_lww_item)
+    stable_sort(versions, fn(a, b) { cmp_lww_item_policy(a, b, sat_tomb_wins) })
     let mut cur_live = false
     let mut carried : Map[String, json::JsonValue] = Map::new()
     let mut winner = versions[0].1
@@ -906,6 +919,14 @@ pub fn merge_lww_entries(
     }
   }
   out
+}
+
+///| Fold all versions of a single LWW ID in ascending `(lww_ts, device_id, is_tombstone)` order:
+///| tombstones drop prior unknown fields; live entries carry forward unknown fields from prior live entries.
+pub fn merge_lww_entries(
+  sources : Array[(String, Array[LwwEntry])], known_keys : Array[String],
+) -> Array[LwwEntry] {
+  merge_lww_entries_impl(sources, known_keys, false)
 }
 
 fn merge_top_extras(items : Array[(Int64, String, Array[json::JsonField])]) -> Array[json::JsonField] {
@@ -956,7 +977,7 @@ pub fn merge_spaces_docs(sources : Array[(String, SpacesDoc)]) -> SpacesDoc {
     folders: merge_lww_entries(fl, folders_known()),
     pinned_tabs: merge_lww_entries(pn, pinned_tabs_known()),
     archived_tabs: merge_lww_entries(ar, archived_tabs_known()),
-    boosts: merge_lww_entries(bs, boosts_known()),
+    boosts: merge_lww_entries_impl(bs, boosts_known(), true),
     extra: merge_top_extras(ex),
   }
 }
