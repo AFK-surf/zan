@@ -203,7 +203,9 @@ test "fold: another tab, the menu, the search and a press on the name each bring
   r.go("back\nwait 600")
   r.drags(500.0, 600.0)
   debug_assert(r.folded(), "folded")
-  r.go("tap Show Toolbar\nwait 400\ntap 3 tabs\nwait 600\ntap Harbour walks\nwait 600")
+  r.go("tap Show Toolbar\nwait 400\ntap 3 tabs\nwait 600")
+  r.card(2)
+  r.go("tap Tab 2, Harbour walks\nwait 600")
   debug_assert(!r.folded() && r.shows("More"), "another tab has its bar whole")
   // (the tab left behind still says where it stands: late, and not the one in sight)
   for y in [640.0, 700.0, 760.0, 820.0] { r.t.browser_scroll(other.id(), y, 4000.0, 700.0, true); r.rest() }

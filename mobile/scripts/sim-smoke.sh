@@ -1647,7 +1647,12 @@ VISIBLE_FLAG_RE = re.compile(r"\b(?:mVisible|visible)\s*=\s*(true|false)\b", re.
 DISPLAY_HEADER_RE = re.compile(r"^\s*Display(?::\s+mDisplayId=|\s+#?)(\d+)\b")
 DISPLAY_ID_FIELD_RE = re.compile(r"\b(?:mDisplayId|displayId)\s*=\s*(\d+)\b")
 WINDOW_HEADER_RE = re.compile(r"^\s*Window\s*(?:#\d+\s+)?Window\{([^\n}]*)\}")
-INSETS_TYPE_STATUS_RE = re.compile(r"\b(?:mType|type)\s*=\s*(?:statusBars|ITYPE_STATUS_BAR)\b")
+INSETS_TYPE_STATUS_RE = re.compile(
+    r"\b(?:mType|type)\s*=\s*(?:statusBars|ITYPE_STATUS_BAR|displayCutoutTop|displayCutout|ITYPE_TOP_DISPLAY_CUTOUT)\b"
+)
+DISPLAY_CUTOUT_INSETS_RE = re.compile(
+    r"\bDisplayCutout\{[^}\n]*\binsets\s*=\s*Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:-|,)"
+)
 INPUT_SHOWN_RE = re.compile(r"\bmInputShown\s*=\s*(true|false)\b", re.IGNORECASE)
 
 
@@ -1830,22 +1835,106 @@ def android_search_dpi(screen_w, screen_h, density=None):
     return int(density) if density else (short * 160) // 411
 
 
-def android_search_head_foot(window_dump, screen_h, dpi):
-    # Where the search's own head ends: the status bar (24pt where the dump names none), 8pt, and a 44pt bar.
-    bar = (24 * dpi) // 160
+def android_status_bar_foot(window_dump, screen_h, dpi):
+    # Safe top inset on the primary display (displayId=0): union (max) of visible statusBars / displayCutoutTop
+    # InsetsSources and DisplayCutout{insets=Rect(..., T - ...)} within (0, screen_h * 0.15]; falls back to 24pt.
+    max_top = int(screen_h) * 0.15
+    candidates = []
+
+    def _scan_line(line):
+        if "InsetsSource" in line:
+            for seg in line.split("InsetsSource")[1:]:
+                if not INSETS_TYPE_STATUS_RE.search(seg):
+                    continue
+                vm = VISIBLE_FLAG_RE.search(seg)
+                if vm and vm.group(1).lower() == "false":
+                    continue
+                fm = FRAME_RECT_RE.search(seg)
+                if fm and float(fm.group(2)) == 0 and 0 < float(fm.group(4)) <= max_top:
+                    candidates.append(int(float(fm.group(4))))
+        if "DisplayCutout{" in line:
+            for cm in DISPLAY_CUTOUT_INSETS_RE.finditer(line):
+                top_inset = int(cm.group(2))
+                if 0 < top_inset <= max_top:
+                    candidates.append(top_inset)
+
+    section_display_id = None
     display_id = None
+    in_window = False
+    window_lines = []
+    window_section_disp = None
+
+    def _flush_window():
+        nonlocal in_window, window_lines, window_section_disp
+        if not in_window:
+            return
+        text = "\n".join(window_lines)
+        dfm = DISPLAY_ID_FIELD_RE.search(text)
+        disp = int(dfm.group(1)) if dfm else window_section_disp
+        if disp in (None, 0):
+            for wl in window_lines:
+                _scan_line(wl)
+        in_window = False
+        window_lines = []
+        window_section_disp = None
+
     for line in (window_dump or "").splitlines():
         hdr_kind, hdr_id = _parse_display_header(line)
         if hdr_kind is not None:
-            display_id = hdr_id if hdr_kind == "display" else None
+            _flush_window()
+            section_display_id = hdr_id if hdr_kind == "display" else None
+            display_id = section_display_id
             continue
-        if display_id not in (None, 0) or "InsetsSource" not in line:
+        if WINDOW_HEADER_RE.match(line):
+            _flush_window()
+            in_window = True
+            window_section_disp = section_display_id
+            window_lines = [line]
             continue
-        for seg in line.split("InsetsSource")[1:]:
-            fm = FRAME_RECT_RE.search(seg) if INSETS_TYPE_STATUS_RE.search(seg) else None
-            if fm and float(fm.group(2)) == 0 and 0 < float(fm.group(4)) <= int(screen_h) * 0.15:
-                return int(float(fm.group(4))) + (52 * dpi) // 160
-    return bar + (52 * dpi) // 160
+        if in_window:
+            if line and not line[0].isspace():
+                _flush_window()
+            else:
+                window_lines.append(line)
+                continue
+        dfm = DISPLAY_ID_FIELD_RE.search(line)
+        if dfm:
+            display_id = int(dfm.group(1))
+        if display_id not in (None, 0):
+            continue
+        _scan_line(line)
+
+    _flush_window()
+    if candidates:
+        return max(candidates)
+    return (24 * dpi) // 160
+
+
+def android_search_head_foot(window_dump, screen_h, dpi):
+    # Where the search's own head ends: the status bar, 8pt, and a 44pt bar.
+    return android_status_bar_foot(window_dump, screen_h, dpi) + (52 * dpi) // 160
+
+
+def spaces_row_y(safe_top, dpi=160):
+    # The Spaces' row of pills stands 1pt under the screen's safe head and is 44pt tall: its middle, where a tap on a
+    # pill and a swipe along the row both go.
+    return int(safe_top) + (23 * int(dpi)) // 160
+
+
+def compute_android_spaces_row_y(window_dump, screen_w, screen_h, density=None):
+    dpi = android_search_dpi(screen_w, screen_h, density)
+    return spaces_row_y(android_status_bar_foot(window_dump, screen_h, dpi), dpi)
+
+
+# How far down an iPhone held upright keeps its screen's head clear, in points, by how tall the screen is.
+IOS_SAFE_TOPS = {812: 44, 844: 47, 852: 59, 874: 62, 896: 48, 926: 47, 932: 59, 956: 62}
+
+
+def ios_spaces_row_y(ios_h):
+    # A screen with a home button has a 20pt status bar; a pad's is 24pt; a phone not listed is taken as the commonest.
+    h = int(ios_h)
+    safe_top = 20 if h <= 736 else 24 if h >= 1000 else IOS_SAFE_TOPS.get(h, 59)
+    return spaces_row_y(safe_top)
 
 
 def compute_android_search_field_y(window_dump, screen_w, screen_h, input_method_dump="", density=None):
@@ -2315,6 +2404,45 @@ def run_ime_and_ab_self_tests():
     assert compute_android_search_field_y("", 375, 667, density=160) == (405, None)
     assert compute_android_search_field_y("", 393, 852, density=160) == (590, None)
     assert compute_android_search_field_y("InsetsSource id=3 type=ime frame=[0,407][375,667] visible=true", 375, 667, density=160) == (145, 407)
+
+    # The Spaces' row: 23pt under the safe head on a screen with a 20pt status bar as under a tall one, by density
+    for ios_h, want in ((667, 43), (736, 43), (852, 82), (874, 85), (1366, 47)):
+        assert ios_spaces_row_y(ios_h) == want, f"ios {ios_h}: {ios_spaces_row_y(ios_h)}"
+    bar_52 = "InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true"
+    assert compute_android_spaces_row_y(bar_52, 360, 800, density=160) == 75
+    assert compute_android_spaces_row_y("", 360, 800, density=160) == 47
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,136] visible=true", 1080, 2400, density=420) == 196
+    assert compute_android_spaces_row_y("", 1080, 2400, density=420) == 123
+    assert compute_android_spaces_row_y("Display #1 (init=1080x2400):\n  " + bar_52, 360, 800, density=160) == 47
+    # Hidden statusBars (mVisible=false / visible=false) must be ignored
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][360,52] mVisible=false", 360, 800, density=160) == 47
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=false", 360, 800, density=160) == 47
+    # Union (max) of statusBars=24 and displayCutout=52 (both InsetsSource type=displayCutoutTop and DisplayCutout{insets=Rect(...)})
+    bar_24 = "InsetsSource id=1 type=statusBars frame=[0,0][360,24] visible=true\n"
+    cutout_src_52 = "InsetsSource id=4 type=displayCutoutTop frame=[0,0][360,52] visible=true"
+    cutout_rect_52 = "  mDisplayCutout=DisplayCutout{insets=Rect(0, 52 - 0, 0) waterfall=Insets{left=0, top=0, right=0, bottom=0}}"
+    assert android_status_bar_foot(bar_24 + cutout_src_52, 800, 160) == 52
+    assert compute_android_spaces_row_y(bar_24 + cutout_src_52, 360, 800, density=160) == 75
+    assert android_status_bar_foot(bar_24 + cutout_rect_52, 800, 160) == 52
+    assert compute_android_spaces_row_y(bar_24 + cutout_rect_52, 360, 800, density=160) == 75
+    # Android 36 1080x2400 @ 420dpi: 128px top cutout -> safe_top=128, spaces_row_y=128+60=188
+    cutout_src_128 = "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\nInsetsSource id=4 type=displayCutoutTop frame=[0,0][1080,128] visible=true"
+    cutout_rect_128 = "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n  mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}"
+    assert compute_android_spaces_row_y(cutout_src_128, 1080, 2400, density=420) == 188
+    assert compute_android_spaces_row_y(cutout_rect_128, 1080, 2400, density=420) == 188
+    # Window blocks with mDisplayId=1 listed before mDisplayId=0 must ignore display 1 and use display 0
+    multi_disp_win = (
+        "  Window #0 Window{aaa u0 StatusBar}:\n"
+        "    mDisplayId=1\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][360,24] visible=true\n"
+        "    mDisplayCutout=DisplayCutout{insets=Rect(0, 96 - 0, 0)}\n"
+        "  Window #1 Window{bbb u0 StatusBar}:\n"
+        "    mDisplayId=0\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true\n"
+    )
+    assert android_status_bar_foot(multi_disp_win, 800, 160) == 52
+    assert compute_android_spaces_row_y(multi_disp_win, 360, 800, density=160) == 75
+    print("[self-test] PASS spaces-row-y: ios 667/20, 736/20, 852/59, 874/62; android 800dp/52, 800dp/24, 2400px/136 & cutout 128->188 at 420dpi, hidden/display-1 filtered")
     print("[self-test] PASS android-ime (density): 1080x2400@2.5x ime->865 closed->1745; 375x667 closed->405 ime->145; 393x852 closed->590")
 
     # One line through a keyboard as it grows on 1080x2400 at 2.5x: 262pt over it while the 302pt panel has room, then
@@ -2751,6 +2879,11 @@ elif cmd == "android-search-y":
             im_text = f.read()
     target_y, ime_top = compute_android_search_field_y(win_text, screen_w, screen_h, input_method_dump=im_text, density=density)
     print(f"{target_y} {ime_top if ime_top is not None else 'none'}")
+elif cmd == "android-spaces-y":
+    with open(sys.argv[4], "r", encoding="utf-8", errors="replace") as f:
+        print(compute_android_spaces_row_y(f.read(), int(sys.argv[2]), int(sys.argv[3]), density=int(sys.argv[5])))
+elif cmd == "ios-spaces-y":
+    print(ios_spaces_row_y(sys.argv[2]))
 elif cmd == "coldstart-ab-spec":
     pairs_n = 5
     thresh = 50.0
@@ -3260,7 +3393,8 @@ run_android_smoke() {
   tabs_btn_x=$(( screen_w * 12 / 100 ))
   fab_x=$(( screen_w * 50 / 100 ))
   fab_y=$(( screen_h * 943 / 1000 ))
-  spaces_row_y=$(( screen_h * 170 / 1000 ))
+  # (the Spaces' row of pills, its middle 23pt under the status bar as the display has it: a tap and a swipe alike)
+  spaces_row_y="$(android_spaces_row_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
   spaces_swipe_start_x=$(( screen_w * 85 / 100 ))
   spaces_swipe_end_x=$(( screen_w * 15 / 100 ))
   incog_card_x=$(( screen_w * 82 / 100 ))
@@ -3490,6 +3624,22 @@ with open(path, "wb") as f:
 PYPREF
 }
 
+android_spaces_row_y() {
+  local serial="$1"
+  local screen_w="$2"
+  local screen_h="$3"
+  local dpi="${4:-}"
+  [[ "$dpi" =~ ^[1-9][0-9]*$ ]] || dpi=$(( (screen_w < screen_h ? screen_w : screen_h) * 160 / 411 ))
+  local td y
+  td="$(mktemp -d "${TMPDIR:-/tmp}/zan-android-row.XXXXXX")"
+  # (a dump that fails is read as naming no status bar: 24pt)
+  run_with_timeout 10 adb -s "$serial" shell dumpsys window </dev/null > "$td/window.txt" 2>/dev/null || : > "$td/window.txt"
+  y="$(run_py_engine android-spaces-y "$screen_w" "$screen_h" "$td/window.txt" "$dpi")"
+  rm -rf "$td"
+  echo "[android] spaces_row_y=${y} (screen=${screen_w}x${screen_h}, dpi=${dpi})" >&2
+  echo "$y"
+}
+
 ios_search_field_y() {
   local axe_bin="$1"
   local udid="$2"
@@ -3632,7 +3782,9 @@ if m:
   local search_x=$(( ios_w * 40 / 100 ))
   local reading_bar_y=$(( ios_h * 939 / 1000 )) tabs_btn_x=$(( ios_w * 12 / 100 ))
   local fab_x=$(( ios_w * 50 / 100 )) fab_y=$(( ios_h * 939 / 1000 ))
-  local spaces_row_y=$(( ios_h * 196 / 1000 ))
+  # (the Spaces' row of pills, its middle 23pt under the screen's safe head: a tap and a swipe alike)
+  local spaces_row_y
+  spaces_row_y="$(run_py_engine ios-spaces-y "$ios_h")"
   local spaces_swipe_start_x=$(( ios_w * 85 / 100 )) spaces_swipe_end_x=$(( ios_w * 15 / 100 ))
   local incog_card_x=$(( ios_w * 82 / 100 ))
 
@@ -4111,6 +4263,15 @@ MOCKADB_IME
   ay_hid_log="$and_y_td/hid.err"
   ay_err_log="$and_y_td/err.err"
   ay_im_err_log="$and_y_td/im-err.err"
+  local as_bar as_none as_err
+  as_bar="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' android_spaces_row_y "emulator-5554" 360 800 160 2>/dev/null)"
+  as_none="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='' android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
+  as_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' android_spaces_row_y "emulator-5554" 360 800 160 2>/dev/null)"
+  if [ "$as_bar" != "75" ] || [ "$as_none" != "123" ] || [ "$as_err" != "47" ]; then
+    echo "ERROR: android_spaces_row_y shell test failed: bar=$as_bar (want 75) none=$as_none (want 123) err=$as_err (want 47)" >&2
+    exit 1
+  fi
+  echo "[self-test] PASS shell (android-spaces-row-y): 52pt status bar -> 75, none named at 420dpi -> 123, no dump -> 47"
   ay_vis="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_vis_log")"
   ay_hid="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=false flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_hid_log")"
   ay_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_err_log")" || ay_err_rc=$?

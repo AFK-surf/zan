@@ -2648,7 +2648,8 @@ test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until conf
   let escape = t.drive("timeout 3000\ntap Back to Spaces\nwait 100", max=12000)
   debug_assert(escape.contains("DRIVE PASS"), escape.join("\n"))
   debug_assert(!state.is_incognito(), "Back to Spaces exits incognito")
-  debug_assert(state.shell_tab.untracked() == 1 && state.surface() == mobile_core::MobileSurface::TabGrid && t.rect_of("Spaces") is Some(_), "Spaces restored after Back to Spaces")
+  let _ = mobile_audit::walk_on(t, 30)
+  debug_assert(state.shell_tab.untracked() == 1 && state.surface() == mobile_core::MobileSurface::TabGrid && t.all(view::Role::Button, label="Archive").length() == 1, "Spaces restored after Back to Spaces: \{t.all(view::Role::Button, label="Archive").length()}")
 
   // Re-enter incognito on the browse surface while still rejected, then confirm via 200ms retry.
   state.select_shell_tab(0)
