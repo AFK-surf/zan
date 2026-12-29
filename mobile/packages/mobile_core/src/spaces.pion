@@ -165,8 +165,9 @@ pub fn space_theme_key(palette : SpacePalette) -> Option[String] {
   None
 }
 
-///| The glyphs a Space can carry, by the names the desktop keeps (`SHELL_SPACE_ICONS`, there written `icon:<name>`) and
-///| in its order; here a Space's `icon_key` is the bare name, or one emoji.
+///| The 200 glyphs a Space can carry: the first 89 are the desktop's names (`SHELL_SPACE_ICONS`, there written
+///| `icon:<name>`) in their exact order for 100% desktop sync compatibility, followed by 111 curated mobile icons.
+///| Here a Space's `icon_key` is the bare name, or one emoji.
 pub let SPACE_ICON_KEYS : Array[String] = [
   "heart", "star", "sparkles", "zap", "fire", "lightbulb", "rocket", "target", "flag", "trophy", "crown", "bell",
   "briefcase", "clipboard", "checklist", "calendar", "clock", "note", "pencil", "chart", "inbox", "mail", "folder", "bookmark",
@@ -176,15 +177,63 @@ pub let SPACE_ICON_KEYS : Array[String] = [
   "bag", "gift", "globe", "plane", "car", "map", "location", "suitcase", "bike", "home", "bed", "coffee",
   "food", "cake", "pets", "tree", "flower", "umbrella", "dumbbell", "soccer", "sun", "moon", "book", "books",
   "graduation", "school", "flask", "brain", "newspaper",
+  "compass", "building", "archive", "receipt", "calculator", "kanban", "printer", "stamp", "scale", "gavel", "paperclip", "pin",
+  "sliders", "gauge", "coins", "store", "package", "wifi", "bluetooth", "antenna", "satellite", "router", "usb", "plug",
+  "battery", "keyboard", "monitor", "tablet", "webcam", "drone", "radar", "binary", "webhook", "network", "hammer", "music",
+  "guitar", "piano", "drum", "disc", "radio", "speaker", "waveform", "clapperboard", "theater", "popcorn", "pen", "highlighter",
+  "scissors", "crop", "aperture", "pipette", "shapes", "dice", "chess", "joystick", "feather", "easel", "gem", "diamond",
+  "apple", "pizza", "cookie", "wine", "sofa", "lamp", "shirt", "glasses", "cat", "dog", "sprout", "leaf",
+  "stethoscope", "basketball", "tennis", "anchor", "ship", "sailboat", "train", "bus", "scooter", "helicopter", "tent", "campfire",
+  "mountain", "island", "waves", "snowflake", "rainbow", "passport", "castle", "lighthouse", "binoculars", "atom", "dna", "microscope",
+  "telescope", "beaker", "magnet", "prism", "planet", "galaxy", "abacus", "ruler", "library", "notebook", "scroll", "certificate",
+  "medal", "hourglass", "languages",
 ]
 
-///| The glyphs a phone's sheet offers, a 4×8 page of them: any other key or synced emoji is still drawn and kept.
-pub let SPACE_ICON_PICKS : Array[String] = [
-  "folder", "briefcase", "home", "heart", "star", "sparkles", "zap", "rocket", "book", "code", "terminal", "palette", "camera", "image", "video", "mic",
-  "headphones", "gamepad", "chat", "mail", "calendar", "clock", "globe", "plane", "map", "coffee", "gift", "wallet", "flag", "users", "shield", "sun",
+///| The 7 semantic sections partitioning all 200 glyphs cleanly into multiples of 8 (4×32 + 3×24 = 200),
+///| rendered under quiet small-text headers inside the scrollable `Icons` page with zero orphan items.
+pub let SPACE_ICON_SECTIONS : Array[(String, Array[String])] = [
+  ("Popular", [
+    "folder", "briefcase", "home", "heart", "star", "sparkles", "zap", "rocket",
+    "fire", "lightbulb", "target", "flag", "trophy", "crown", "bell", "globe",
+    "sun", "moon", "coffee", "book", "code", "palette", "camera", "mail",
+    "calendar", "clock", "chat", "users", "shield", "gift", "wallet", "compass",
+  ]),
+  ("Work", [
+    "clipboard", "checklist", "note", "pencil", "chart", "inbox", "bookmark", "tag",
+    "layers", "handshake", "send", "card", "bank", "bag", "megaphone", "phone",
+    "building", "archive", "receipt", "calculator", "kanban", "printer", "stamp", "scale",
+    "gavel", "paperclip", "pin", "sliders", "gauge", "coins", "store", "package",
+  ]),
+  ("Tech", [
+    "terminal", "bug", "server", "database", "cpu", "cloud", "git", "robot",
+    "laptop", "puzzle", "key", "lock", "fingerprint", "vault", "wifi", "bluetooth",
+    "antenna", "satellite", "router", "usb", "plug", "battery", "keyboard", "monitor",
+    "tablet", "webcam", "drone", "radar", "binary", "webhook", "network", "hammer",
+  ]),
+  ("Creative", [
+    "brush", "image", "video", "film", "mic", "headphones", "gamepad", "music",
+    "guitar", "piano", "drum", "disc", "radio", "speaker", "waveform", "clapperboard",
+    "theater", "popcorn", "pen", "highlighter", "scissors", "crop", "aperture", "pipette",
+    "shapes", "dice", "chess", "joystick", "feather", "easel", "gem", "diamond",
+  ]),
+  ("Life", [
+    "bed", "food", "cake", "pets", "tree", "flower", "umbrella", "dumbbell",
+    "soccer", "apple", "pizza", "cookie", "wine", "sofa", "lamp", "shirt",
+    "glasses", "cat", "dog", "sprout", "leaf", "stethoscope", "basketball", "tennis",
+  ]),
+  ("Travel", [
+    "plane", "car", "map", "location", "suitcase", "bike", "anchor", "ship",
+    "sailboat", "train", "bus", "scooter", "helicopter", "tent", "campfire", "mountain",
+    "island", "waves", "snowflake", "rainbow", "passport", "castle", "lighthouse", "binoculars",
+  ]),
+  ("Study", [
+    "books", "graduation", "school", "flask", "brain", "newspaper", "atom", "dna",
+    "microscope", "telescope", "beaker", "magnet", "prism", "planet", "galaxy", "abacus",
+    "ruler", "library", "notebook", "scroll", "certificate", "medal", "hourglass", "languages",
+  ]),
 ]
 
-///| The 32 emojis a phone's sheet offers on the second page beside `SPACE_ICON_PICKS`, equal in count so swiping keeps height steady.
+///| The 32 emojis a phone's sheet offers on the second page beside the sectioned 200-glyph grid.
 pub let SPACE_EMOJI_PICKS : Array[String] = [
   "🚀", "🦊", "✨", "💻", "🎨", "📚", "🎯", "⚡",
   "🔥", "🌿", "🌊", "🌙", "⭐", "🎸", "📷", "✈️",

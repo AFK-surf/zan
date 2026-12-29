@@ -392,10 +392,54 @@ test "edit_space: a regular Space takes a glyph of the desktop's names, written 
   debug_assert(s.edit_space("space-work", SpaceEdit::Icon(" sparkle ")) && s.spaces[0].icon_key == "sparkles", "the first build's name read as the desktop's")
   debug_assert(!s.edit_space("space-work", SpaceEdit::Icon("no-such-glyph")) && !s.edit_space("space-work", SpaceEdit::Icon("  ")) && s.spaces[0].icon_key == "sparkles", "a word that is no glyph changes nothing")
   debug_assert(s.spaces[0].title == "Work" && s.spaces[0].palette == space_palette_work() && s.spaces[1].icon_key == "palette", "its name, its colour and the other Spaces stay")
-  for key in SPACE_ICON_PICKS { debug_assert(space_icon_key(key) == Some(key), "every glyph the sheet offers is one of the desktop's: \{key}") }
-  debug_assert(SPACE_EMOJI_PICKS.length() == SPACE_ICON_PICKS.length(), "emoji and icon pages have equal count")
+  debug_assert(SPACE_EMOJI_PICKS.length() == 32, "32 curated emojis")
   for emoji in SPACE_EMOJI_PICKS { debug_assert(space_icon_key(emoji) == Some(emoji) && space_icon_emoji(emoji) == Some(emoji), "every emoji the sheet offers is valid: \{emoji}") }
-  debug_assert(SPACE_ICON_KEYS.length() == 89 && space_icon_key("icon:" + SPACE_ICON_KEYS[88]) == Some("newspaper"), "all of the desktop's names are known")
+  debug_assert(SPACE_ICON_KEYS.length() == 200 && space_icon_key("icon:" + SPACE_ICON_KEYS[88]) == Some("newspaper"), "all 200 icon names are known and desktop 89 preserved")
+}
+
+test "space_icon_catalog: exact 200 unique icons, 89 desktop keys preserved, and snapshot round-trip" {
+  debug_assert(SPACE_ICON_KEYS.length() == 200, "exact 200 icon keys")
+  let seen : Array[String] = []
+  for key in SPACE_ICON_KEYS {
+    debug_assert(!seen.contains(key), "duplicate icon key: \{key}")
+    debug_assert(space_icon_key(key) == Some(key) && space_icon_key("icon:" + key) == Some(key), "icon key normalizes bare and prefixed: \{key}")
+    seen.push(key)
+  }
+  let desktop_89 = [
+    "heart", "star", "sparkles", "zap", "fire", "lightbulb", "rocket", "target", "flag", "trophy", "crown", "bell",
+    "briefcase", "clipboard", "checklist", "calendar", "clock", "note", "pencil", "chart", "inbox", "mail", "folder", "bookmark",
+    "tag", "layers", "code", "terminal", "bug", "server", "database", "cpu", "cloud", "git", "robot", "laptop",
+    "phone", "puzzle", "key", "lock", "shield", "fingerprint", "vault", "palette", "brush", "camera", "image", "video",
+    "film", "mic", "headphones", "megaphone", "gamepad", "chat", "users", "handshake", "send", "wallet", "card", "bank",
+    "bag", "gift", "globe", "plane", "car", "map", "location", "suitcase", "bike", "home", "bed", "coffee",
+    "food", "cake", "pets", "tree", "flower", "umbrella", "dumbbell", "soccer", "sun", "moon", "book", "books",
+    "graduation", "school", "flask", "brain", "newspaper",
+  ]
+  debug_assert(desktop_89.length() == 89, "89 desktop keys")
+  for i in 0..<desktop_89.length() {
+    debug_assert(SPACE_ICON_KEYS[i] == desktop_89[i], "desktop key order preserved at \{i}: \{desktop_89[i]}")
+  }
+  // 7 semantic sections partition all 200 keys with zero duplicates and multiples of 8.
+  debug_assert(SPACE_ICON_SECTIONS.length() == 7, "7 semantic icon sections")
+  let sec_seen : Array[String] = []
+  let mut total = 0
+  for sec in SPACE_ICON_SECTIONS {
+    let (title, keys) = sec
+    debug_assert(title.length() > 0 && keys.length() >= 24 && keys.length() % 8 == 0, "section \{title} has \{keys.length()} icons")
+    total += keys.length()
+    for key in keys {
+      debug_assert(!sec_seen.contains(key), "duplicate key across sections: \{key}")
+      debug_assert(seen.contains(key), "section key missing from SPACE_ICON_KEYS: \{key}")
+      sec_seen.push(key)
+    }
+  }
+  debug_assert(total == 200 && sec_seen.length() == 200, "sections partition all 200 keys")
+  // Snapshot persistence round-trip with newly added icons.
+  let store = MobileSpaceStore::new()
+  debug_assert(store.edit_space("space-work", SpaceEdit::Icon("microscope")), "edit to new icon")
+  debug_assert(store.edit_space("space-design", SpaceEdit::Icon("icon:lighthouse")), "edit to prefixed new icon")
+  let back = spaces_test_read(store.snapshot_json())
+  debug_assert(back.spaces[0].icon_key == "microscope" && back.spaces[1].icon_key == "lighthouse", "new icons round-trip snapshot")
 }
 
 test "edit_space: any one emoji is kept whole, and only the first of several" {
