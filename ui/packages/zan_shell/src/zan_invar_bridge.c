@@ -52,10 +52,9 @@
 #endif
 
 // UI release gate for PDR-011 in-place collapsed icon rail (`ZAN_INVAR_CAP_RAIL_IN_PLACE`, bit 25).
-// MUST remain 0 until the project owner and UI reviewer have approved real-window captures on macOS and Windows and
-// PDR-011 has moved from Proposed to Accepted; flipping this constant to 1 is a dedicated one-line
-// release PR after that approval. Intentionally not wrapped in `#ifndef` so `-D` build flags cannot bypass it.
-enum { ZAN_RAIL_IN_PLACE_RELEASED = 0 };
+// Approved by the project owner on 2026-12-29T11:19Z after reviewing macOS and Windows Real Chromium 159
+// captures; PDR-011 is now Accepted and enabled for v0.6.7. Intentionally not wrapped in `#ifndef`.
+enum { ZAN_RAIL_IN_PLACE_RELEASED = 1 };
 
 #ifndef ZAN_INVAR_CAP_SYNC
 #define ZAN_INVAR_CAP_SYNC (1u << 26)
