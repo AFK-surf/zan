@@ -98,7 +98,13 @@ jobs:
       seed_browser_pip_win: ${{ steps.browser_pip_seed.outputs.seed_browser_pip_win }}
       prune_prefixes: ${{ steps.mq-reach.outputs.prefixes }}
     steps:
+      # Scoped to checkout steps so checkout-bg's 15s git -c low-speed config is not overridden;
+      # actions/checkout@v4 retries with ~10-20s backoff within timeout-minutes: 1.
       - uses: actions/checkout@v4
+        timeout-minutes: 1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
         with:
           fetch-depth: 0
       # Compute deterministic inputs before any script runs so native-ui and native-ui-win can overlap
@@ -297,6 +303,9 @@ jobs:
       actions: write # ci-prune-caches.sh removes superseded main Pion CAS caches
     steps:
       - uses: actions/checkout@v4
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
 
       # The CAS slot is named by the C compiler pionc builds stubs with, not the runner image, so a weekly image roll
       # that keeps the compiler reuses the snapshot.
@@ -530,6 +539,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
 
       - name: Turn off Defender real-time scan
         uses: ./.github/actions/win-disable-defender
@@ -656,6 +668,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
 
       # T15a builds the v0.5.14 service with that release's own compiler. Its prebuilt package is pruned upstream in
       # time; this action then restores it from the cache or bootstraps it from source.
@@ -724,6 +739,9 @@ jobs:
           git config --global core.eol lf
 
       - uses: actions/checkout@v4
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
 
       - name: Load pinned Pion & Invar revisions (SSOT ui/deps.env)
         id: deps
@@ -779,6 +797,9 @@ jobs:
       - name: Checkout pinned AFK-surf/invar
         if: steps.cached-invar.outputs.used != 'true'
         uses: actions/checkout@v4
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
         with:
           repository: AFK-surf/invar
           ref: ${{ steps.deps.outputs.invar_rev }}
@@ -1863,6 +1884,9 @@ jobs:
       actions: write # ci-prune-caches.sh deletes superseded main native-deps caches
     steps:
       - uses: actions/checkout@v4
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
 
       # Overlap libclang-rt installation with setup-node, cache restores, and Clang ID.
       # Joined fail-closed before verify-native-ui.sh --offline-only runs.
@@ -2530,6 +2554,10 @@ jobs:
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
 
       # The pinned Chromium sources (<commit>/<path>, under 3 MB) are cached so runs avoid repeated gitiles fetches
       # (which drew 429s in the merge queue). Merge groups restore only; main runs save.
@@ -2574,6 +2602,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
 
       - name: Load pinned mobile Pion revision and Linux C toolchain id
         id: deps
@@ -2661,6 +2693,10 @@ jobs:
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
         with:
           sparse-checkout: .github/scripts
 
@@ -2684,6 +2720,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -2719,6 +2759,10 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 1
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '20'
         with:
           sparse-checkout: .github/scripts
 
