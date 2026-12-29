@@ -350,3 +350,85 @@ test "unpin_from_space rejects negative now_ms without mutating local_pending_pi
   let parsed_pending = expect_ok(zan_sync_core::parse_spaces_doc(store.encode_pending_pins_json()), "pending pins JSON passes strict LWW tombstone schema")
   debug_assert(parsed_pending.pinned_tabs.length() == 2, "both pending entries round-trip cleanly")
 }
+
+test "legacy pending envelope without space_id wrapper restores cleanly and load_remote_snapshot filters other_devices" {
+  let store = MobileSyncStore::signed_out(device_id="ios-legacy")
+  let legacy_env = "{\"account_key\":\"lin@example.com\",\"device_id\":\"ios-legacy\",\"spaces_doc\":{\"updated_at_ms\":0,\"spaces\":[],\"favorites\":[],\"folders\":[],\"pinnedTabs\":[],\"archivedTabs\":[],\"boosts\":[]},\"history_visits\":[{\"url\":\"https://legacy.example/\",\"title\":\"Legacy\",\"visited_at_ms\":70000,\"visit_id\":\"v-ios-legacy-70000-1\"}]}"
+  debug_assert(expect_ok(store.restore_pending_pins_envelope(legacy_env, "lin@example.com"), "legacy envelope restores") == 0, "no pins")
+  debug_assert(store.pending_history_visit_count() == 1, "legacy history visit restored")
+  let next_vid = match store.record_history_visit("https://next.example/", "Next", 70000L, space_id="space-design") {
+    Some(id) => id
+    None => panic("record visit")
+  }
+  debug_assert(next_vid == "v-ios-legacy-70000-2", "monotonic visit seq advanced past legacy visit_id: " + next_vid)
+
+  let mac_incog = expect_ok(zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":71000,\"spaces\":[{\"id\":\"hidden-id\",\"incognito\":true,\"updated_at_ms\":71000}]}"), "parse mac_incog")
+  let other_tabs = [zan_sync_core::OtherDeviceTabs::{
+    device_id: "mac-2", device_name: "Mac", platform: "macos", updated_at_ms: 71000L,
+    tabs: [
+      zan_sync_core::TabRecord::{ title: "Secret", url: "https://secret.example/", space_id: Some("hidden-id"), favicon_url: None, updated_at_ms: 71000L, pinned: Some(false), last_active_ms: Some(71000L), extra: [] },
+      zan_sync_core::TabRecord::{ title: "Normal", url: "https://normal.example/", space_id: Some("space-design"), favicon_url: None, updated_at_ms: 71000L, pinned: Some(false), last_active_ms: Some(71000L), extra: [] },
+    ],
+    extra: [],
+  }]
+  debug_assert(store.load_remote_snapshot(SyncUiState::Synced(72000L), [("mac-1", mac_incog)], other_tabs, synced_at_ms=72000L, sync_seq=1), "snapshot loaded")
+  debug_assert(store.is_space_incognito("hidden-id") && !store.is_space_incognito("space-design"), "global_incog_ids populated from remote spaces")
+  debug_assert(store.view.other_devices.length() == 1 && store.view.other_devices[0].1.length() == 1 && store.view.other_devices[0].1[0].url == "https://normal.example/", "other_devices filtered directly in load_remote_snapshot")
+  store.clear_remote_cache()
+  debug_assert(store.is_space_incognito("hidden-id"), "clear_remote_cache preserves global_incog_ids")
+  store.sign_out()
+  debug_assert(!store.is_space_incognito("hidden-id"), "sign_out clears global_incog_ids")
+}
+
+test "inbound history carrying extra space_id is filtered when Space is incognito and flat extra space_id is extracted" {
+  let flat_json = match json::parse("{\"url\":\"https://priv.example/\",\"title\":\"Priv\",\"visited_at_ms\":70000,\"visit_id\":\"v-1\",\"space_id\":\"space-work\"}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let parsed_flat = expect_ok(parse_pending_history_visit_value(flat_json), "flat visit with extra space_id parses")
+  debug_assert(parsed_flat.space_id == "space-work" && parsed_flat.visit.extra.is_empty(), "space_id extracted and stripped from extra")
+
+  let conflict_json = match json::parse("{\"visit\":{\"url\":\"https://priv.example/\",\"title\":\"Priv\",\"visited_at_ms\":70000,\"visit_id\":\"v-2\",\"space_id\":\"space-work\"},\"space_id\":\"space-design\"}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(parse_pending_history_visit_value(conflict_json).is_err(), "conflicting outer and inner space_id must be rejected")
+
+  let store = MobileSyncStore::signed_out(device_id="ios-view-extra")
+  let mac_incog = expect_ok(zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":71000,\"spaces\":[{\"id\":\"space-work\",\"incognito\":true,\"updated_at_ms\":71000}]}"), "parse mac")
+  let priv_visit = zan_sync_core::HistoryVisit::{
+    url: "https://priv.example/", title: "Priv", visited_at_ms: 72000L, visit_id: "v-priv",
+    extra: [json::field("space_id", json::JsonValue::JStr("space-work"))],
+  }
+  let priv_ws_visit = zan_sync_core::HistoryVisit::{
+    url: "https://priv-ws.example/", title: "PrivWs", visited_at_ms: 72000L, visit_id: "v-priv-ws",
+    extra: [json::field("space_id", json::JsonValue::JStr("  space-work  "))],
+  }
+  let normal_visit = zan_sync_core::HistoryVisit::{
+    url: "https://norm.example/", title: "Norm", visited_at_ms: 72001L, visit_id: "v-norm",
+    extra: [json::field("space_id", json::JsonValue::JStr("space-design"))],
+  }
+  let legacy_visit = zan_sync_core::HistoryVisit::{
+    url: "https://legacy.example/", title: "Legacy", visited_at_ms: 72002L, visit_id: "v-leg",
+    extra: [],
+  }
+  debug_assert(
+    store.load_remote_snapshot(
+      SyncUiState::Synced(73000L), [("mac-1", mac_incog)], [],
+      history_visits=[priv_visit, priv_ws_visit, normal_visit, legacy_visit],
+      synced_at_ms=73000L, sync_seq=1,
+    ),
+    "snapshot loaded",
+  )
+  let mut saw_priv = false
+  let mut saw_priv_ws = false
+  let mut saw_norm = false
+  let mut saw_leg = false
+  for item in store.view.recent_history {
+    if item.url == "https://priv.example/" { saw_priv = true }
+    if item.url == "https://priv-ws.example/" { saw_priv_ws = true }
+    if item.url == "https://norm.example/" { saw_norm = true }
+    if item.url == "https://legacy.example/" { saw_leg = true }
+  }
+  debug_assert(!saw_priv && !saw_priv_ws && saw_norm && saw_leg, "incognito extra space_id (including whitespace-padded) hidden while normal and legacy visits remain")
+}

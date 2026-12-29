@@ -393,7 +393,8 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
         if nav_changed && !incognito {
           self.update_startup_op_nav(tab_id, u, next_t)
           self.persist_normal_state()
-          self.record_sync_history_visit(u, next_t, self.now())
+          let tab_sid = match self.find_any_tab(tab_id) { Some(t) => t.space_id.unwrap_or(""); None => "" }
+          self.record_sync_history_visit(u, next_t, self.now(), space_id=tab_sid)
           self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
         }
         self.bump_tabs()
@@ -856,7 +857,7 @@ pub fn MobileAppState::open_url(self : MobileAppState, url : String, title~ : St
     } else {
       self.persist_normal_state()
     }
-    self.record_sync_history_visit(url, label, ts)
+    self.record_sync_history_visit(url, label, ts, space_id=tab.space_id.unwrap_or(""))
     self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
   }
   self.space_store.v.surface = mobile_core::MobileSurface::Reading
@@ -1764,7 +1765,7 @@ fn MobileAppState::persist_pending_pins_if_ready(self : MobileAppState) -> Unit 
     _ => return
   }
   let cg = self.ctrl_gen.v
-  let is_clear = !ctrl.store.has_pending_mutations()
+  let is_clear = !ctrl.store.has_persisted_sync_state()
   let covered = if is_clear { [] } else { self.covered_deferred_unpins(ctrl) }
   let ok = if is_clear {
     w.send(PersistCmd::ClearPendingPins(cg, ep, fk, acc, ctrl.store.device_id))
@@ -1778,7 +1779,7 @@ fn MobileAppState::persist_pending_pins_mutation(self : MobileAppState) -> Unit 
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let ep = ctrl.session_epoch()
   if self.pins_load_phase.v == PinsLoadPhase::Ready(ep) { self.persist_pending_pins_if_ready(); return }
-  if !ctrl.store.has_pending_mutations() { return }
+  if !ctrl.store.has_persisted_sync_state() { return }
   let (acc, fk, w) = match (ctrl.persistent_account_key(), ctrl.pins_file_key(), self.persist_worker.v) {
     (Some(a), Some(k), Some(x)) => (a, k, x)
     _ => return
@@ -2161,10 +2162,12 @@ fn MobileAppState::can_enqueue_sync_mutation(self : MobileAppState, space_id~ : 
   match self.sync_ctrl.v { Some(c) => c.is_signed_in(); None => false }
 }
 
-fn MobileAppState::record_sync_history_visit(self : MobileAppState, url : String, title : String, now_ms : Int64) -> Unit {
-  if !self.can_enqueue_sync_mutation() { return }
+fn MobileAppState::record_sync_history_visit(self : MobileAppState, url : String, title : String, now_ms : Int64, space_id~ : String = "") -> Unit {
+  let sid = if zan_sync_core::trim_ws(space_id) != "" { zan_sync_core::trim_ws(space_id) } else { self.space_store.v.active_space_id }
+  if !self.can_enqueue_sync_mutation(space_id=sid) { return }
   guard self.sync_ctrl.v is Some(ctrl) else { return }
-  if ctrl.store.record_history_visit(url, title, now_ms).is_some() && !self.is_buffering_startup() {
+  if ctrl.store.is_space_incognito(sid) { return }
+  if ctrl.store.record_history_visit(url, title, now_ms, space_id=sid).is_some() && !self.is_buffering_startup() {
     self.persist_pending_pins_mutation()
   }
 }
