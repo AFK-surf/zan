@@ -95,18 +95,22 @@ class ZanExtensionsBridge::IconEntry
 
   gfx::Image GetIcon(int tab_id) { return factory_.GetIcon(tab_id); }
 
-  bool ShouldEncodeFor(int tab_id, uint32_t gen_id, bool cache_hit) const {
-    return !cache_hit || last_tab_id_ != tab_id || last_gen_id_ == 0 ||
-           last_gen_id_ != gen_id;
+  bool ShouldEncodeFor(int tab_id,
+                       uint32_t gen_id,
+                       int width,
+                       int height,
+                       bool cache_hit) const {
+    return tracker_.ShouldEncodeFor(tab_id, gen_id, width, height, cache_hit);
   }
 
-  void MarkEncoded(int tab_id, uint32_t gen_id) {
-    last_tab_id_ = tab_id;
-    last_gen_id_ = gen_id;
+  void MarkEncoded(int tab_id, uint32_t gen_id, int width, int height) {
+    tracker_.MarkEncoded(tab_id, gen_id, width, height);
   }
+
+  void InvalidateIconCache() { tracker_.Invalidate(); }
 
   void OnIconUpdated() override {
-    last_gen_id_ = 0;
+    tracker_.Invalidate();
     if (on_updated_) {
       on_updated_.Run();
     }
@@ -115,8 +119,7 @@ class ZanExtensionsBridge::IconEntry
  private:
   base::RepeatingClosure on_updated_;
   extensions::ExtensionActionIconFactory factory_;
-  int last_tab_id_ = -999;
-  uint32_t last_gen_id_ = 0;
+  ExtensionActionIconTracker tracker_;
 };
 
 ZanExtensionsBridge::ZanExtensionsBridge(base::RepeatingClosure on_changed)
@@ -282,18 +285,21 @@ base::ListValue ZanExtensionsBridge::BuildSnapshotList(
       const std::string icon_key = FormatWindowExtensionIconKey(window_id_, id);
       gfx::Image img = it->second->GetIcon(tab_id);
       if (!img.IsEmpty()) {
-        SkBitmap bmp = img.AsBitmap();
+        SkBitmap bmp = ExtractBestFaviconBitmap(img);
         const uint32_t gen_id = bmp.getGenerationID();
         const bool cached = IsFaviconHostCached(icon_scope_key_, icon_key);
         if (!bmp.drawsNothing() &&
-            it->second->ShouldEncodeFor(tab_id, gen_id, cached)) {
+            it->second->ShouldEncodeFor(tab_id, gen_id, bmp.width(),
+                                        bmp.height(), cached)) {
           if (PushFaviconBitmapIfChanged(icon_scope_key_, icon_key, bmp,
-                                         static_cast<uintptr_t>(gen_id),
-                                         /*overwrite_existing=*/true) &&
+                                         /*source_key=*/0,
+                                         /*overwrite_existing=*/true,
+                                         /*allow_resolution_downgrade=*/true,
+                                         /*persist_to_disk=*/false) &&
               any_icon_pushed) {
             *any_icon_pushed = true;
           }
-          it->second->MarkEncoded(tab_id, gen_id);
+          it->second->MarkEncoded(tab_id, gen_id, bmp.width(), bmp.height());
         }
       }
     }
@@ -456,7 +462,10 @@ void ZanExtensionsBridge::OnToolbarActionRemoved(
 }
 
 void ZanExtensionsBridge::OnToolbarActionUpdated(
-    const ToolbarActionsModel::ActionId& /*id*/) {
+    const ToolbarActionsModel::ActionId& id) {
+  if (auto it = icon_entries_.find(id); it != icon_entries_.end()) {
+    it->second->InvalidateIconCache();
+  }
   NotifyChanged();
 }
 

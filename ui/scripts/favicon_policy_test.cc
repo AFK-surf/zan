@@ -574,6 +574,66 @@ void TestLiveFolderFaviconPrefetchLocalOnly() {
          "https://fav.example/home");
 }
 
+void TestIsBetterFaviconRep() {
+  using zan::FaviconRepCandidate;
+  using zan::IsBetterFaviconRep;
+
+  const FaviconRepCandidate empty{};
+  const FaviconRepCandidate rep1x{1.0f, 16, 16};
+  const FaviconRepCandidate rep1x_big{1.0f, 32, 32};
+  const FaviconRepCandidate rep2x{2.0f, 32, 32};
+  const FaviconRepCandidate rep3x{3.0f, 48, 48};
+
+  // Invalid candidates never beat anything.
+  assert(!IsBetterFaviconRep({2.0f, 0, 32}, empty));
+  assert(!IsBetterFaviconRep({2.0f, 32, -1}, rep1x));
+
+  // Any valid candidate beats empty.
+  assert(IsBetterFaviconRep(rep1x, empty));
+
+  // Higher scale always wins over lower scale (even if 1x had same pixel area).
+  assert(IsBetterFaviconRep(rep2x, rep1x));
+  assert(IsBetterFaviconRep(rep2x, rep1x_big));
+  assert(IsBetterFaviconRep(rep3x, rep2x));
+  assert(!IsBetterFaviconRep(rep1x, rep2x));
+  assert(!IsBetterFaviconRep(rep2x, rep3x));
+
+  // Same scale breaks ties by strictly larger pixel area.
+  assert(IsBetterFaviconRep(rep1x_big, rep1x));
+  assert(!IsBetterFaviconRep(rep1x, rep1x_big));
+  assert(!IsBetterFaviconRep(rep2x, rep2x));
+}
+
+void TestFaviconFifoMapResolutionPolicy() {
+  zan::FaviconFifoMapT<4> map;
+  const std::string web_key = zan::MakeScopedFaviconKey("p:def", "example.com");
+
+  // Web favicon (default allow_resolution_downgrade = false):
+  // 1x -> 2x upgrades; 2x -> 1x is rejected even with overwrite_existing=true.
+  assert(map.RecordAndShouldPush(web_key, "hash16", true, 16 * 16));
+  assert(map.PixelArea(web_key) == 256u);
+  assert(map.RecordAndShouldPush(web_key, "hash32", false, 32 * 32));
+  assert(map.PixelArea(web_key) == 1024u);
+  assert(!map.RecordAndShouldPush(web_key, "hash16_b", true, 16 * 16));
+  assert(map.HashFor(web_key) == "hash32");
+  assert(map.PixelArea(web_key) == 1024u);
+
+  // Dynamic extension action icon (allow_resolution_downgrade = true):
+  // 2x default -> 1x dynamic tab icon is allowed, deduplicates same hash,
+  // and switching back to 2x default icon pushes again.
+  const std::string ext_key =
+      zan::MakeScopedFaviconKey("p:def", "ext:w1:onepass");
+  assert(map.RecordAndShouldPush(ext_key, "default32", true, 32 * 32, true));
+  assert(map.PixelArea(ext_key) == 1024u);
+  assert(map.RecordAndShouldPush(ext_key, "locked19", true, 19 * 19, true));
+  assert(map.HashFor(ext_key) == "locked19");
+  assert(map.PixelArea(ext_key) == 361u);
+  assert(!map.RecordAndShouldPush(ext_key, "locked19", true, 19 * 19, true));
+  assert(map.RecordAndShouldPush(ext_key, "default32", true, 32 * 32, true));
+  assert(map.HashFor(ext_key) == "default32");
+  assert(map.PixelArea(ext_key) == 1024u);
+}
+
 }  // namespace
 
 int main() {
@@ -588,6 +648,8 @@ int main() {
   TestCollapsedFaviconReconciliation();
   TestFaviconPrefetchTracker();
   TestLiveFolderFaviconPrefetchLocalOnly();
+  TestIsBetterFaviconRep();
+  TestFaviconFifoMapResolutionPolicy();
   std::cout << "FAVICON_POLICY_TESTS_OK\n";
   return 0;
 }
