@@ -1,0 +1,493 @@
+// Back, Forward and Reload follow the hand (shell_ui's ShellLean, ShellSpin): pressed, an arrow leans the way it
+// points and Reload's glyph turns an eighth on; let go with the press done, the arrow springs back and Reload goes on
+// round from where it is; let go off the button, both come back and nothing is asked for. What takes no press (a
+// disabled Back, Stop's cross, reduced motion) does not move. A Reload whose button goes from under a press or a turn
+// (no room for it, another bar shown) is upright when it is back and does what it shows. Drawn only: nothing laid out
+// on the way, 0 Hz at rest.
+
+import "dmath"
+import "lg"
+import "paint"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+let NP_FRAME : Double = 1000.0 / 60.0
+
+/// The glyph drawn in the button `label`: how far right of its button's middle its own middle is, how wide it is, and
+/// its turn.
+fn np_glyph(t : ui::Tester, label : String) -> (Double, Double, Double) {
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+  for d in t.drawn() {
+    if d.shapes.length() > 0 && d.x >= bx - 0.5 && d.y >= by - 0.5 && d.x + d.w <= bx + bw + 0.5 && d.y + d.h <= by + bh + 0.5 {
+      return (d.x + d.w / 2.0 - (bx + bw / 2.0), d.w, d.turn)
+    }
+  }
+  debug_assert(false, "\{label}: its glyph is drawn")
+  (0.0, 0.0, 0.0)
+}
+
+/// `n` 60 Hz frames of the glyph in `label`: how far it is drawn from `rest`, and its turn.
+fn np_frames(t : ui::Tester, label : String, rest : Double, n : Int) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for _ in 0..<n {
+    t.frame(ms=NP_FRAME)
+    let (x, _, r) = np_glyph(t, label)
+    out.push((x - rest, r))
+  }
+  out
+}
+
+/// Whether a frame of np_frames is where the glyph rests (its face's sink leaves it there within rounding), unturned.
+fn np_still(f : (Double, Double)) -> Bool {
+  f.0.abs() < 0.001 && f.1 == 0.0
+}
+
+fn np_middle(t : ui::Tester, label : String) -> (Double, Double) {
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+  (bx + bw / 2.0, by + bh / 2.0)
+}
+
+/// Nothing laid out or made since `Tester::tree_frames_from_now`.
+fn np_drawn_only(t : ui::Tester, label : String) -> Unit {
+  let mut laid = 0
+  let mut made = 0
+  let frames = t.tree_frames()
+  for f in frames { laid += f.laid; made += f.made }
+  debug_assert(frames.length() >= 4 && laid == 0 && made == 0, "\{label}: drawn only (\{laid} laid, \{made} made over \{frames.length()} frames)")
+}
+
+/// A page (Alpha) that can go back and forward or not, `loading` or not, the top toolbar shown (the sidebar's own
+/// Back, Forward and Reload then gone) or not.
+fn np_snapshot(loading~ : Bool = false, back~ : Bool = true, toolbar~ : Bool = false) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"canGoBack\":\{back},\"canGoForward\":\{back},\"topToolbarVisible\":\{toolbar},\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example/\",\"spaceId\":\"s0\",\"loading\":\{loading}}]}",
+  )
+}
+
+/// The sidebar of `store`, showing `np_snapshot` as said.
+fn np_sidebar_of(store : SidebarStore, loading~ : Bool = false, back~ : Bool = true) -> ui::Tester {
+  zan_theme_override.set("light")
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=300.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+  store.apply_snapshot(np_snapshot(loading~, back~))
+  t.run_for(300.0)
+  t
+}
+
+/// The sidebar with a page that can go back and forward, `loading` or not, what it asks for told to `calls`.
+fn np_sidebar(calls : Array[String], loading~ : Bool = false, back~ : Bool = true) -> ui::Tester {
+  np_sidebar_of(SidebarStore::new(5711, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () }), loading~, back~)
+}
+
+test "Back and Forward lean the way they point under the hand and spring back as it lets go, drawn only, 0 Hz at rest" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let t = np_sidebar(calls)
+    for arrow in [("Back", -1.0, "back"), ("Forward", 1.0, "forward")] {
+      let (label, way, command) = arrow
+      let (cx, cy) = np_middle(t, label)
+      t.move_to(cx, cy)
+      t.run_for(300.0)
+      let (rest, size, _) = np_glyph(t, label)
+      let reach = shell_ui::MO_LEAN * size
+      debug_assert(rest.abs() < 0.01 && reach == 2.0, "\{label}: in the middle of its button at rest, 2pt to lean (\{rest}, \{reach})")
+      // Pressed: on its way the frame after, all but there within six, held there and no further.
+      calls.clear()
+      t.tree_frames_from_now()
+      t.press_at(cx, cy)
+      let held = np_frames(t, label, 0.0, 14)
+      debug_assert(held[0].0 * way > 0.0, "\{label}: leans from its first frame (\{held[0].0})")
+      debug_assert(held[5].0 * way >= 0.9 * reach, "\{label}: all but there within six frames (\{held[5].0})")
+      let mut prev = 0.0
+      for f in held {
+        debug_assert(f.0 * way >= prev - 0.0001 && f.0 * way <= reach + 0.0001, "\{label}: out and no further (\{prev} -> \{f.0})")
+        debug_assert(f.1 == 0.0, "\{label}: an arrow never turns")
+        prev = f.0 * way
+      }
+      // (its face sinks under the press, the lean with it)
+      debug_assert((prev - reach * (1.0 - shell_ui::MO_PRESS_SINK)).abs() < 0.01, "\{label}: held a lean out (\{prev})")
+      debug_assert(calls.is_empty(), "\{label}: nothing asked for till the hand lets go")
+      mm_idle(t, label + " held")
+      // Let go on it: the press is done; back from where it was, a whisker past where it rests, there exactly.
+      t.release(cx, cy)
+      debug_assert(calls.contains("executeCommand:{\"command\":\"\{command}\"}"), "\{label}: let go on it goes \{command} (\{calls.join(",")})")
+      let back = np_frames(t, label, 0.0, 40)
+      debug_assert(back[0].0 * way < prev && back[0].0 * way > 0.0, "\{label}: back from where it was held (\{prev} -> \{back[0].0})")
+      let mut past = 0.0
+      for f in back { if -f.0 * way > past { past = -f.0 * way } }
+      debug_assert(past > 0.0 && past <= 0.15 * reach, "\{label}: sprung a whisker past where it rests (\{past})")
+      debug_assert(back[back.length() - 1].0 == rest, "\{label}: where it rests exactly (\{back[back.length() - 1].0})")
+      np_drawn_only(t, label)
+      mm_idle(t, label + " let go")
+      // Clicked with no hold seen (down and up in one frame): still sent out and back once.
+      t.tree_frames_from_now()
+      t.click(view::Role::Button, label=label)
+      let flick = np_frames(t, label, 0.0, 40)
+      let mut out = 0.0
+      for f in flick { if f.0 * way > out { out = f.0 * way } }
+      debug_assert(flick[0].0 * way > 0.0 && out >= 0.5 * reach && out <= reach, "\{label}: a click sends it out (\{flick[0].0}, \{out})")
+      debug_assert(flick[flick.length() - 1].0 == rest, "\{label}: and back where it rests (\{flick[flick.length() - 1].0})")
+      np_drawn_only(t, label + " clicked")
+      mm_idle(t, label + " clicked")
+    }
+    t.dispose()
+  })
+}
+
+test "Reload's glyph turns an eighth under the hand and goes on from there to one whole turn as it is let go" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let t = np_sidebar(calls)
+    let (cx, cy) = np_middle(t, "Reload")
+    t.move_to(cx, cy)
+    t.run_for(300.0)
+    let wind = shell_ui::MO_SPIN_WIND * GT_WHOLE
+    calls.clear()
+    t.tree_frames_from_now()
+    t.press_at(cx, cy)
+    let held = np_frames(t, "Reload", 0.0, 14)
+    debug_assert(held[0].1 > 0.0, "turns from its first frame (\{held[0].1})")
+    debug_assert(held[5].1 >= 0.9 * wind, "all but an eighth within six frames (\{held[5].1})")
+    let mut prev = 0.0
+    for f in held {
+      debug_assert(f.1 >= prev - 0.0001 && f.1 <= wind + 0.0001, "turns on and no further than an eighth (\{prev} -> \{f.1})")
+      debug_assert(f.0.abs() < 0.01, "Reload turns where it is, it does not lean (\{f.0})")
+      prev = f.1
+    }
+    debug_assert((prev - wind).abs() < 0.01, "held an eighth on (\{prev})")
+    debug_assert(calls.is_empty(), "nothing asked for till the hand lets go")
+    mm_idle(t, "Reload held")
+    // Let go on it: reloads, and the glyph goes on round from the eighth it was held at, never back to upright first.
+    t.release(cx, cy)
+    debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "let go on it reloads (\{calls.join(",")})")
+    let round = np_frames(t, "Reload", 0.0, 60)
+    let turns : Array[Double] = []
+    for f in round { turns.push(f.1) }
+    let steps = gt_steps(prev, turns)
+    let mut total = 0.0
+    let mut landed = -1
+    for i in 0..<steps.length() {
+      debug_assert(steps[i] <= 0.75, "frame \{i} turns \{steps[i]} rad: on, never back, no jump")
+      total += steps[i]
+      if turns[i] != 0.0 { landed = i + 1 }
+    }
+    debug_assert(steps[0] > 0.0 && turns[0] > prev, "goes on from where it was held (\{prev} -> \{turns[0]})")
+    debug_assert((total - (GT_WHOLE - prev)).abs() < 0.000001, "the rest of one whole turn (\{total})")
+    debug_assert(turns[turns.length() - 1] == 0.0, "lands upright exactly")
+    debug_assert(landed.to_double() * NP_FRAME <= 1.5 * shell_ui::MO_SPIN_MS, "landed \{landed} frames after it was let go")
+    np_drawn_only(t, "Reload")
+    mm_idle(t, "Reload landed")
+    t.dispose()
+  })
+}
+
+test "a press let go off the button is called off: nothing asked for, the glyph back where it rests with nothing past" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let t = np_sidebar(calls)
+    for label in ["Back", "Reload"] {
+      let (cx, cy) = np_middle(t, label)
+      t.move_to(cx, cy)
+      t.run_for(300.0)
+      calls.clear()
+      t.press_at(cx, cy)
+      let held = np_frames(t, label, 0.0, 10)
+      let under = held[held.length() - 1]
+      debug_assert(if label == "Back" { under.0 < -1.9 } else { under.1 > 0.7 }, "\{label}: under the hand (\{under.0}, \{under.1})")
+      // Dragged off it and let go there.
+      t.touch(1, cx - 20.0, cy + 60.0)
+      let off = np_frames(t, label, 0.0, 6)
+      let (x0, r0) = off[off.length() - 1]
+      t.release(cx - 20.0, cy + 60.0)
+      let back = np_frames(t, label, 0.0, 40)
+      debug_assert(calls.is_empty(), "\{label}: let go off it asks for nothing (\{calls.join(",")})")
+      let mut px = x0
+      let mut pr = r0
+      for f in back {
+        debug_assert(f.0 >= px - 0.0001 && f.0 <= 0.0001, "\{label}: back and nothing past (\{px} -> \{f.0})")
+        debug_assert(f.1 <= pr + 0.0001 && f.1 >= 0.0, "\{label}: turned back, never on (\{pr} -> \{f.1})")
+        px = f.0
+        pr = f.1
+      }
+      debug_assert((px, pr) == (0.0, 0.0), "\{label}: where it rests exactly (\{px}, \{pr})")
+      debug_assert(t.query(view::Role::Button, label="Stop Loading") is None, "\{label}: Reload stays Reload")
+      mm_idle(t, label + " called off")
+    }
+    t.dispose()
+  })
+}
+
+test "a Back and Forward with nowhere to go do not move under a press" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let t = np_sidebar(calls, back=false)
+    calls.clear()
+    for label in ["Back", "Forward"] {
+      let (cx, cy) = np_middle(t, label)
+      let (rest, _, _) = np_glyph(t, label)
+      t.press_at(cx, cy)
+      let held = np_frames(t, label, rest, 8)
+      t.release(cx, cy)
+      held.extend(np_frames(t, label, rest, 12))
+      for f in held { debug_assert(np_still(f), "\{label}: disabled, still (\{f.0}, \{f.1})") }
+    }
+    debug_assert(calls.is_empty(), "nothing asked for (\{calls.join(",")})")
+    mm_idle(t, "disabled")
+    t.dispose()
+  })
+}
+
+test "Stop's cross is never turned by a press, and still stops" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let t = np_sidebar(calls, loading=true)
+    let (cx, cy) = np_middle(t, "Stop Loading")
+    let (rest, _, _) = np_glyph(t, "Stop Loading")
+    calls.clear()
+    t.press_at(cx, cy)
+    let held = np_frames(t, "Stop Loading", rest, 10)
+    t.release(cx, cy)
+    debug_assert(calls.contains("executeCommand:{\"command\":\"stop\"}") && !calls.contains("executeCommand:{\"command\":\"reload\"}"), "Stop stops (\{calls.join(",")})")
+    held.extend(np_frames(t, "Stop Loading", rest, 20))
+    for f in held { debug_assert(np_still(f), "the cross stays as it is (\{f.0}, \{f.1})") }
+    t.dispose()
+  })
+}
+
+test "reduced motion: a pressed Back does not lean and a pressed Reload does not turn, both still do what they say" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let t = np_sidebar(calls)
+    t.set_reduce_motion(true)
+    for nav in [("Back", "back"), ("Reload", "reload")] {
+      let (label, command) = nav
+      let (cx, cy) = np_middle(t, label)
+      let (rest, _, _) = np_glyph(t, label)
+      t.press_at(cx, cy)
+      let held = np_frames(t, label, rest, 8)
+      t.release(cx, cy)
+      debug_assert(calls.contains("executeCommand:{\"command\":\"\{command}\"}"), "\{label}: still goes \{command}")
+      held.extend(np_frames(t, label, rest, 12))
+      for f in held { debug_assert(np_still(f), "\{label}: reduced motion, still (\{f.0}, \{f.1})") }
+    }
+    mm_idle(t, "reduced")
+    t.set_reduce_motion(false)
+    t.dispose()
+  })
+}
+
+/// The other bars with a Back: each one's name, how it is built (each as the one before is done with: a Tester reads
+/// the frame of the one made last), and whether it has a Reload.
+fn np_bars(said : (String, String) -> Unit) -> Array[(String, () -> ui::Tester, Bool)] {
+  let toolbar = signals::signal(tt_must_parse(tt_sample_snapshot(false, false, 78, 0, "")))
+  let pane = signals::signal(sh_must_parse(sh_sample_json(true, false, "https://oooo.so/", "oooo.so")))
+  let little = signals::signal(shell_ui::LittleZanState::{
+    ..parse_little_zan_json(lz_wire_snapshot(false)).unwrap_or(shell_ui::LittleZanState::empty()),
+    can_go_back: true,
+  })
+  [
+    ("top toolbar", fn() { ui::Tester::tree(fn(root : view::View) -> Unit { build_top_toolbar_surface(root, toolbar, said) }, w=1200.0, h=40.0, theme=lg::ui_theme) }, true),
+    ("split pane", fn() { ui::Tester::tree(fn(root : view::View) -> Unit { build_split_header_surface(root, pane, said) }, w=640.0, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme) }, true),
+    ("Little Zan", fn() { ui::Tester::tree(fn(root : view::View) -> Unit { build_host_little_zan_bar(root, little, said) }, w=860.0, h=560.0, theme=lg::ui_theme) }, false),
+  ]
+}
+
+/// How far across the outlines of a glyph reach (their pen aside), and the pen they are drawn with.
+fn np_reach(shapes : Array[paint::Shape]) -> (Double, Double) {
+  let mut left = 1.0e9
+  let mut right = -1.0e9
+  let mut pen = 0.0
+  for shape in shapes {
+    if shape.stroke != 0L { pen = shape.width }
+    for outline in shape.outlines {
+      let mut i = 0
+      while i + 1 < outline.0.length() {
+        left = dmath::min(left, outline.0[i])
+        right = dmath::max(right, outline.0[i])
+        i += 2
+      }
+    }
+  }
+  (right - left, pen)
+}
+
+/// The shapes of the glyph drawn in the button `label` (np_glyph's).
+fn np_shapes(t : ui::Tester, label : String) -> Array[paint::Shape] {
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+  for d in t.drawn() {
+    if d.shapes.length() > 0 && d.x >= bx - 0.5 && d.y >= by - 0.5 && d.x + d.w <= bx + bw + 0.5 && d.y + d.h <= by + bh + 0.5 {
+      return d.shapes
+    }
+  }
+  []
+}
+
+test "in every bar Back's and Forward's arrows reach as far across as Reload's glyph of their size, drawn with its pen" {
+  with_zan_test_globals(fn() {
+    let said = fn(_ : String, _ : String) -> Unit { () }
+    let bars = np_bars(said)
+    bars.push(("sidebar", fn() { np_sidebar([]) }, true))
+    for bar in bars {
+      let (name, made, _) = bar
+      let t = made()
+      t.run_for(300.0)
+      for label in ["Back", "Forward"] {
+        if t.query(view::Role::Button, label=label).is_none() { continue }
+        let (_, size, _) = np_glyph(t, label)
+        let (reach, pen) = np_reach(np_shapes(t, label))
+        let (wanted, its_pen) = np_reach(shell_ui::shell_icon_shapes(shell_ui::ICON_RELOAD, size, 0x01010100L))
+        debug_assert(reach >= wanted - 0.001, "\{name}: \{label}'s arrow is no narrower than a Reload of its size (\{reach} of \{wanted} at \{size})")
+        debug_assert(pen == its_pen && pen > 0.0, "\{name}: \{label}'s arrow is no heavier than it (\{pen}, \{its_pen})")
+        debug_assert(reach + pen <= size, "\{name}: \{label}'s arrow stays in its glyph's square (\{reach + pen} of \{size})")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "the top toolbar's, a split pane's and Little Zan's Back and Reload follow the hand as the sidebar's do" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let said = fn(m : String, p : String) -> Unit { calls.push(m + ":" + p) }
+    for bar in np_bars(said) {
+      let (name, made, reloads) = bar
+      let t = made()
+      t.run_for(300.0)
+      // Back: a lean of an eighth of its glyph to the left while held, back where it rests once let go.
+      let (cx, cy) = np_middle(t, "Back")
+      let (rest, size, _) = np_glyph(t, "Back")
+      calls.clear()
+      t.press_at(cx, cy)
+      let held = np_frames(t, "Back", rest, 14)
+      debug_assert((held[held.length() - 1].0 + shell_ui::MO_LEAN * size * (1.0 - shell_ui::MO_PRESS_SINK)).abs() < 0.01, "\{name}: Back held a lean to the left (\{held[held.length() - 1].0} of \{size})")
+      t.release(cx, cy)
+      debug_assert(calls.length() == 1, "\{name}: let go on it goes back (\{calls.join(",")})")
+      let back = np_frames(t, "Back", rest, 40)
+      debug_assert(np_still(back[back.length() - 1]), "\{name}: Back where it rests again")
+      mm_idle(t, name + " Back")
+      if reloads {
+        // Reload: an eighth on while held, the rest of the turn once let go.
+        let (rx, ry) = np_middle(t, "Reload")
+        t.press_at(rx, ry)
+        let wound = np_frames(t, "Reload", 0.0, 14)
+        debug_assert((wound[wound.length() - 1].1 - shell_ui::MO_SPIN_WIND * GT_WHOLE).abs() < 0.01, "\{name}: Reload held an eighth on (\{wound[wound.length() - 1].1})")
+        t.release(rx, ry)
+        let round = np_frames(t, "Reload", 0.0, 60)
+        debug_assert(round[0].1 > wound[wound.length() - 1].1 && round[round.length() - 1].1 == 0.0, "\{name}: Reload goes on round and lands upright (\{round[0].1})")
+        mm_idle(t, name + " Reload")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "motion reduced while Back or Forward is held under the hand: back where it rests at once, and nothing played after" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let t = np_sidebar(calls)
+    for nav in [("Back", "back"), ("Forward", "forward")] {
+      let (label, command) = nav
+      let (cx, cy) = np_middle(t, label)
+      t.move_to(cx, cy)
+      t.run_for(300.0)
+      let (rest, _, _) = np_glyph(t, label)
+      calls.clear()
+      t.press_at(cx, cy)
+      let leaning = np_frames(t, label, rest, 3)
+      debug_assert(leaning[2].0.abs() > 0.5, "\{label}: leaning under the hand (\{leaning[2].0})")
+      // Motion reduced, the hand still down: where it rests from the next frame, for as long as it is held.
+      t.set_reduce_motion(true)
+      for f in np_frames(t, label, rest, 24) { debug_assert(np_still(f), "\{label}: still once motion is reduced (\{f.0})") }
+      t.release(cx, cy)
+      debug_assert(calls.contains("executeCommand:{\"command\":\"\{command}\"}"), "\{label}: let go on it still goes \{command}")
+      for f in np_frames(t, label, rest, 12) { debug_assert(np_still(f), "\{label}: still as it is let go (\{f.0})") }
+      t.set_reduce_motion(false)
+      for f in np_frames(t, label, rest, 12) { debug_assert(np_still(f), "\{label}: nothing played as motion comes back (\{f.0})") }
+      mm_idle(t, label + " reduced under the hand")
+    }
+    t.dispose()
+  })
+}
+
+test "a split pane's Reload gone from under a press or a turn is back upright, and Stop while its page loads" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let idle = sh_must_parse(sh_sample_json(true, false, "https://oooo.so/", "oooo.so"))
+    let pane = signals::signal(idle)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_split_header_surface(root, pane, fn(m : String, _p : String) -> Unit { calls.push(m) }) },
+      w=640.0, h=shell_ui::SPLIT_HEADER_H, theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    for held in [true, false] {
+      let name = if held { "held" } else { "mid-turn" }
+      let (cx, cy) = np_middle(t, "Reload")
+      if held {
+        t.press_at(cx, cy)
+        let wound = np_frames(t, "Reload", 0.0, 18)
+        debug_assert((wound[17].1 - shell_ui::MO_SPIN_WIND * GT_WHOLE).abs() < 0.01, "\{name}: held an eighth on (\{wound[17].1})")
+      } else {
+        t.click(view::Role::Button, label="Reload")
+        let on = np_frames(t, "Reload", 0.0, 6)
+        debug_assert(on[5].1 > 0.5, "\{name}: on its way round (\{on[5].1})")
+      }
+      // No room for it any more: the button goes; the hand lets go of nothing; its page starts loading; room again.
+      t.resize(160.0, shell_ui::SPLIT_HEADER_H)
+      t.run_for(100.0)
+      debug_assert(t.query(view::Role::Button, label="Reload") is None, "\{name}: no Reload in a pane this narrow")
+      if held { t.release(cx, cy) }
+      pane.set(shell_ui::SplitHeaderState::{ ..idle, loading: true })
+      t.resize(640.0, shell_ui::SPLIT_HEADER_H)
+      t.run_for(100.0)
+      debug_assert(
+        t.query(view::Role::Button, label="Stop Loading") is Some(_) && t.query(view::Role::Button, label="Reload") is None,
+        "\{name}: built again while its page loads, it is Stop",
+      )
+      debug_assert(np_glyph(t, "Stop Loading").2 == 0.0, "\{name}: upright (\{np_glyph(t, "Stop Loading").2})")
+      calls.clear()
+      t.click(view::Role::Button, label="Stop Loading")
+      debug_assert(calls == ["stopLoading"], "\{name}: and stops, as it shows (\{calls.join(",")})")
+      // Loaded: Reload again, upright and still (nothing of the old hold or turn played on).
+      pane.set(idle)
+      for f in np_frames(t, "Reload", 0.0, 12) { debug_assert(f.1 == 0.0, "\{name}: Reload upright once loaded (\{f.1})") }
+      mm_idle(t, "split pane " + name)
+    }
+    t.dispose()
+  })
+}
+
+test "the sidebar's Reload gone from under a press as the top toolbar shows is back upright, and Stop while its page loads" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5712, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = np_sidebar_of(store)
+    let (cx, cy) = np_middle(t, "Reload")
+    t.press_at(cx, cy)
+    let wound = np_frames(t, "Reload", 0.0, 18)
+    debug_assert((wound[17].1 - shell_ui::MO_SPIN_WIND * GT_WHOLE).abs() < 0.01, "held an eighth on (\{wound[17].1})")
+    // The top toolbar shows: the sidebar's own Reload goes from under the hand, which lets go of nothing.
+    store.apply_snapshot(np_snapshot(toolbar=true))
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Reload") is None, "no Reload in the sidebar while the top toolbar shows")
+    t.release(cx, cy)
+    store.apply_snapshot(np_snapshot(loading=true))
+    t.run_for(300.0)
+    debug_assert(
+      t.query(view::Role::Button, label="Stop Loading") is Some(_) && t.query(view::Role::Button, label="Reload") is None,
+      "built again while its page loads, it is Stop",
+    )
+    debug_assert(np_glyph(t, "Stop Loading").2 == 0.0, "upright (\{np_glyph(t, "Stop Loading").2})")
+    calls.clear()
+    t.click(view::Role::Button, label="Stop Loading")
+    debug_assert(
+      calls.contains("executeCommand:{\"command\":\"stop\"}") && !calls.contains("executeCommand:{\"command\":\"reload\"}"),
+      "and stops, as it shows (\{calls.join(",")})",
+    )
+    store.apply_snapshot(np_snapshot())
+    for f in np_frames(t, "Reload", 0.0, 12) { debug_assert(f.1 == 0.0, "Reload upright once loaded (\{f.1})") }
+    t.run_for(300.0)
+    mm_idle(t, "sidebar Reload back")
+    t.dispose()
+  })
+}

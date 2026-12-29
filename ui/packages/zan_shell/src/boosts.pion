@@ -1139,11 +1139,11 @@ fn build_boost_card_shell(
                     let _ = b.row(true).height(26.0).gap(3.0).padding((4.0, 0.0, 6.0, 0.0)).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
                     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
                     .ground(fn() { lg::alpha(boost_tile_bg(dark_by(), 0.0), hover_t()) })
-                    let _ = shell_ui::shell_icon(b, shell_ui::ICON_BACK, size=shell_ui::IC_SM, color_by=fn() { boost_primary_ink(dark_by()) })
+                    let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_LEFT, size=shell_ui::IC_SM, color_by=fn() { boost_primary_ink(dark_by()) })
                     let _ = boost_text(b, fn() { "Back" }, size=12.5, weight=600, ink=boost_primary_ink, dark_by=dark_by)
                   })
                 } else {
-                  boost_round(lead, "Back to Boost", shell_ui::ICON_BACK, fn() {
+                  boost_round(lead, "Back to Boost", shell_ui::ICON_CHEVRON_LEFT, fn() {
                     if store.boost_zap_active.untracked() { boost_zap(store, false) }
                     store.boost_tab.set("main")
                   }, dark_by=dark_by)

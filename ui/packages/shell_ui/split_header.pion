@@ -283,19 +283,22 @@ fn split_header_icon_btn(
   other? : (String, (view::View) -> Double),
 ) -> view::View {
   let dark_by = fn() { split_header_bg_is_dark(look.get()) }
-  headless::button(parent, label_by, fn(v : view::View) { if !disabled() { on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) {
+  let lean = ShellLean::new()
+  headless::button(parent, label_by, fn(v : view::View) { if !disabled() { lean.sent(); on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) {
+    let held = fn() { btn.pressed() && !disabled() }
     let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
     let _ = b.width(SPLIT_HEADER_BTN_W).height(SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H).rigid().center()
     let _ = b.box(fn(face : view::View) {
       let _ = face.width(SPLIT_HEADER_BTN_FACE).height(SPLIT_HEADER_BTN_FACE).radius(SPLIT_HEADER_BTN_R).points(false).center()
         .ground(fn() { split_header_btn_wash(look.get(), hover_t()) })
-      shell_press(face, fn() { btn.pressed() && !disabled() })
+      shell_press(face, held)
       shell_focus_ring(face, fn() { btn.focus_shown() }, SPLIT_HEADER_BTN_R, dark_by=dark_by)
-      let glyph = shell_icon_by(face, icon_by, size=icon_size, color_by=fn() {
+      let glyph = shell_icon_by(face, icon_by, size=icon_size, nav=true, color_by=fn() {
         let ink = split_header_icon_ink(look.get())
         if disabled() { lg::alpha(ink, 0.36) } else { ink }
       })
-      match spin { Some(sp) => sp.on(glyph); None => () }
+      lean.on(glyph, signals::untracked(icon_by), icon_size, held)
+      match spin { Some(sp) => sp.on(glyph, pressed=fn() { held() && shell_icon_turns(icon_by()) }); None => () }
       match other {
         Some((icon, shown)) => {
           glyph.alpha(view::Live::By(fn() { 1.0 - shown(glyph) }))

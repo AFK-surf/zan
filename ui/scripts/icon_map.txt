@@ -74,6 +74,7 @@ printer             IconPrinter                   outlined
 puzzle              IconPuzzle                    outlined
 puzzle-square       IconPuzzle                    outlined
 refresh             IconArrowRotateClockwise      outlined
+rotate-cw           IconArrowRotateClockwise      outlined
 search              IconMagnifyingGlass           outlined
 settings            IconSettingsGear1             outlined
 shield              IconShield                    outlined

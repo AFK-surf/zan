@@ -3166,7 +3166,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
       zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
-        held_icon=Some(shell_ui::ICON_BACK),
+        held_icon=Some(shell_ui::ICON_CHEVRON_LEFT),
         width_by=foot_btn_w,
         rail_row=match rail_place {
           Some(at) if store.rail_in_place.untracked() => Some((

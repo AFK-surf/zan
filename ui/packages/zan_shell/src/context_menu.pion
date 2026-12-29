@@ -691,7 +691,7 @@ fn build_tab_folder_menu_body(
       let label = fn() -> String {
         if store.folder_signal(target_id_by()).get().live == "failed" { "Couldn’t Refresh, Try Again" } else { "Refresh" }
       }
-      sidebar_ctx_row(lr, label, fn() { shell_ui::ICON_RELOAD }, fn() {
+      sidebar_ctx_row(lr, label, fn() { shell_ui::ICON_REFRESH }, fn() {
         let (fid, sb) = (signals::untracked(target_id_by), action_store())
         close()
         (sb.invoke)("refreshLiveFolder", json_obj_str("id", fid))

@@ -91,3 +91,39 @@ test "icon optical alignment: token ladder and central pack inked bounds stay in
     )
   }
 }
+
+test "only Back's and Forward's glyphs lean under a press, each the way it points, and only Reload's turns" {
+  debug_assert(shell_icon_heading(ICON_BACK) == -1.0 && shell_icon_heading(ICON_FORWARD) == 1.0, "Back to the start, Forward to the end")
+  for name in shell_icon_names() {
+    if name != ICON_BACK && name != ICON_FORWARD {
+      debug_assert(shell_icon_heading(name) == 0.0, "\{name} points neither way: a fold's chevron, Reload's turn, a pager's arrow stay put")
+    }
+    debug_assert(shell_icon_turns(name) == (name == ICON_RELOAD), "\{name}: only Reload's glyph turns (Stop's cross, a syncing refresh do not)")
+  }
+}
+
+test "a navigation button's arrow reaches as far across as Reload's glyph of its size, with the pen its name is drawn with" {
+  for size in [IC_COMPACT, IC_MD, IC_LG] {
+    let wanted = shell_icon_reach(shell_icon_shapes(ICON_RELOAD, size, 0x01010100L))
+    for name in [ICON_BACK, ICON_FORWARD] {
+      let plain = shell_icon_shapes(name, size, 0x01010100L)
+      let nav = shell_nav_icon_shapes(name, size, 0x01010100L)
+      debug_assert(nav.length() == plain.length() && nav.length() > 0, "\{name} at \{size}: the shapes its name draws")
+      debug_assert(shell_icon_reach(nav) >= wanted - 0.001 && shell_icon_reach(nav) >= shell_icon_reach(plain), "\{name} at \{size}: no narrower than Reload (\{shell_icon_reach(nav)} of \{wanted})")
+      for i in 0..<nav.length() {
+        debug_assert(nav[i].width == plain[i].width && nav[i].stroke == plain[i].stroke && nav[i].fill == plain[i].fill, "\{name} at \{size}: grown, no heavier")
+        for outline in nav[i].outlines {
+          for at in outline.0 {
+            debug_assert(at - nav[i].width * 0.5 >= 0.0 && at + nav[i].width * 0.5 <= size, "\{name} at \{size}: its ink stays in its square (\{at})")
+          }
+        }
+      }
+    }
+    // What does not point is drawn as its name is anywhere: Reload itself, Stop's cross, a fold's chevron.
+    for name in [ICON_RELOAD, ICON_CLOSE, ICON_CHEVRON_LEFT] {
+      let plain = shell_icon_shapes(name, size, 0x01010100L)
+      let nav = shell_nav_icon_shapes(name, size, 0x01010100L)
+      debug_assert(nav.length() == plain.length() && shell_icon_reach(nav) == shell_icon_reach(plain), "\{name} at \{size}: as drawn anywhere")
+    }
+  }
+}

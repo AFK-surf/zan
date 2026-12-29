@@ -975,7 +975,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
           let _ = b.width(28.0).height(28.0).center().radius(8.0)
           .focus_ring(view::Live::By(fn() { let th = ui::tree_theme(); Some((th.focus_w, th.focus_gap, lg::surface_in(b).accent)) }))
           .ground(view::Live::By(fn() { if btn.hovered() { lg::alpha(lg::surface_in(b).ink, 0.06) } else { 0x00000000L } }))
-          let _ = shell_ui::shell_icon(b, shell_ui::ICON_BACK, size=shell_ui::IC_SM, color_by=fn() { lg::alpha(lg::surface_in(b).ink, if btn.hovered() { 0.7 } else { 0.45 }) }, weight=icons::IconWeight::Semibold)
+          let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_LEFT, size=shell_ui::IC_SM, color_by=fn() { lg::alpha(lg::surface_in(b).ink, if btn.hovered() { 0.7 } else { 0.45 }) }, weight=icons::IconWeight::Semibold)
         })
       })
       // The import, in Welcome's place.

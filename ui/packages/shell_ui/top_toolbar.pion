@@ -495,20 +495,23 @@ fn top_toolbar_icon_btn(
   icon_size~ : Double = IC_MD,
 ) -> view::View {
   let dark_by = fn() { th.bg_dark.get() }
-  headless::button(parent, label_by, fn(v : view::View) -> Unit { if !signals::untracked(disabled) { on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
+  let lean = ShellLean::new()
+  headless::button(parent, label_by, fn(v : view::View) -> Unit { if !signals::untracked(disabled) { lean.sent(); on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
+    let held = fn() { btn.pressed() && !disabled() }
     let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
     let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
     let _ = b.width(fn() { Some(btn_w_c.get()) }).height(TOP_TOOLBAR_H).rigid().center().moves_window(false)
     let _ = b.box(fn(face : view::View) -> Unit {
       let _ = face.width(TOP_TOOLBAR_BTN_FACE).height(TOP_TOOLBAR_BTN_FACE).radius(TOP_TOOLBAR_BTN_R).points(false).center()
       .ground(fn() { top_toolbar_face(th, top_toolbar_btn_wash(th.bg_dark.get(), th.is_private.get(), hover_t(), act_t())) })
-      shell_press(face, fn() { btn.pressed() && !disabled() })
+      shell_press(face, held)
       shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
-      let glyph = shell_icon_by(face, icon_by, size=icon_size, color_by=fn() {
+      let glyph = shell_icon_by(face, icon_by, size=icon_size, nav=true, color_by=fn() {
         let sec = th.secondary_ink.get()
         if disabled() { lg::alpha(sec, 0.36) } else { shell_mix(sec, th.primary_ink.get(), act_t()) }
       })
-      match spin { Some(sp) => sp.on(glyph); None => () }
+      lean.on(glyph, signals::untracked(icon_by), icon_size, held)
+      match spin { Some(sp) => sp.on(glyph, pressed=fn() { held() && shell_icon_turns(icon_by()) }); None => () }
     })
   })
 }

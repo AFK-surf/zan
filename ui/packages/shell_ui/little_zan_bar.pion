@@ -1187,11 +1187,12 @@ pub fn build_little_zan_bar(
           .on_leaving(fn() { shell_go(seen, slot, 0.0, LITTLE_ZAN_BACK_FADE_MS) })
           .owns(fn() { if back_w.untracked() != 0.0 { back_w.set(0.0) } })
         let _ = slot.on_layout(fn(_x, _y, w, _h) { if (back_w.untracked() - w).abs() > 0.5 { back_w.set(w) } })
+        let lean = ShellLean::new()
         let _ = headless::button(
           slot,
           fn() { "Back" },
           fn(_v : view::View) -> Unit {
-            if state.untracked().can_go_back { (cb.on_go_back)() }
+            if state.untracked().can_go_back { lean.sent(); (cb.on_go_back)() }
           },
           fn(b : view::View, btn : headless::Button) -> Unit {
             let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
@@ -1200,7 +1201,7 @@ pub fn build_little_zan_bar(
               .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(dark()), hover_t()) }))
             shell_press(b, fn() { btn.pressed() })
             shell_focus_ring(b, fn() { btn.focus_shown() }, LITTLE_ZAN_CTRL_R, dark_by=dark)
-            let _ = shell_icon(b, ICON_BACK, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(dark()) })
+            lean.on(shell_icon(b, ICON_BACK, size=IC_MD, nav=true, color_by=fn() { shell_frame_ink_secondary(dark()) }), ICON_BACK, IC_MD, fn() { btn.pressed() })
           },
         )
       }, along_row=true)
