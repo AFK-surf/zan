@@ -1647,7 +1647,17 @@ VISIBLE_FLAG_RE = re.compile(r"\b(?:mVisible|visible)\s*=\s*(true|false)\b", re.
 DISPLAY_HEADER_RE = re.compile(r"^\s*Display(?::\s+mDisplayId=|\s+#?)(\d+)\b")
 DISPLAY_ID_FIELD_RE = re.compile(r"\b(?:mDisplayId|displayId)\s*=\s*(\d+)\b")
 WINDOW_HEADER_RE = re.compile(r"^\s*Window\s*(?:#\d+\s+)?Window\{([^\n}]*)\}")
-INSETS_TYPE_STATUS_RE = re.compile(r"\b(?:mType|type)\s*=\s*(?:statusBars|ITYPE_STATUS_BAR)\b")
+INSETS_TYPE_STATUS_RE = re.compile(
+    r"\b(?:mType|type)\s*=\s*(?:statusBars|ITYPE_STATUS_BAR|displayCutoutTop|displayCutout|ITYPE_TOP_DISPLAY_CUTOUT)\b"
+)
+INSETS_TYPE_CUTOUT_RE = re.compile(
+    r"\b(?:mType|type)\s*=\s*(?:displayCutoutTop|displayCutout|ITYPE_TOP_DISPLAY_CUTOUT)\b"
+)
+DISPLAY_CUTOUT_INSETS_RE = re.compile(
+    r"\bDisplayCutout\{[^}\n]*\binsets\s*=\s*Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:-|,)"
+)
+DISPLAY_DEVICE_INACTIVE_RE = re.compile(r"\bstate\s+(?:OFF|DOZE(?:_SUSPEND)?)\b")
+UNIQUE_ID_RE = re.compile(r'\buniqueId\s*=\s*"?([^",\s}]+)"?')
 INPUT_SHOWN_RE = re.compile(r"\bmInputShown\s*=\s*(true|false)\b", re.IGNORECASE)
 
 
@@ -1830,22 +1840,175 @@ def android_search_dpi(screen_w, screen_h, density=None):
     return int(density) if density else (short * 160) // 411
 
 
-def android_search_head_foot(window_dump, screen_h, dpi):
-    # Where the search's own head ends: the status bar (24pt where the dump names none), 8pt, and a 44pt bar.
-    bar = (24 * dpi) // 160
+def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None):
+    # Safe top inset on the primary display (displayId=0):
+    # 1) Primary source: dumpsys window display 0 statusBars + explicit DisplayCutout / displayCutout* InsetsSource.
+    #    When display 0 already reports an explicit non-zero cutout in window_dump, never let dumpsys display override it.
+    # 2) Fallback: active primary DisplayDeviceInfo lines (excluding EXTERNAL and state OFF/DOZE; preferring display 0's
+    #    uniqueId, then FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY, then active INTERNAL) when window_dump has no cutout.
+    max_top = int(screen_h) * 0.15
+    status_candidates = []
+    win_cutout_candidates = []
+    embedded_device_lines = []
+    display0_unique_id = None
+
+    def _scan_window_line(line, cur_disp):
+        nonlocal display0_unique_id
+        if "DisplayDeviceInfo{" in line:
+            embedded_device_lines.append(line)
+            return
+        if cur_disp == 0 and display0_unique_id is None and "uniqueId" in line:
+            um = UNIQUE_ID_RE.search(line)
+            if um:
+                display0_unique_id = um.group(1)
+        if "InsetsSource" in line:
+            for seg in line.split("InsetsSource")[1:]:
+                if not INSETS_TYPE_STATUS_RE.search(seg):
+                    continue
+                vm = VISIBLE_FLAG_RE.search(seg)
+                if vm and vm.group(1).lower() == "false":
+                    continue
+                fm = FRAME_RECT_RE.search(seg)
+                if fm and float(fm.group(2)) == 0 and 0 < float(fm.group(4)) <= max_top:
+                    val = int(float(fm.group(4)))
+                    if INSETS_TYPE_CUTOUT_RE.search(seg):
+                        win_cutout_candidates.append(val)
+                    else:
+                        status_candidates.append(val)
+        if "DisplayCutout{" in line:
+            for cm in DISPLAY_CUTOUT_INSETS_RE.finditer(line):
+                top_inset = int(cm.group(2))
+                if 0 < top_inset <= max_top:
+                    win_cutout_candidates.append(top_inset)
+
+    section_display_id = None
     display_id = None
+    in_window = False
+    window_lines = []
+    window_section_disp = None
+
+    def _flush_window():
+        nonlocal in_window, window_lines, window_section_disp
+        if not in_window:
+            return
+        text = "\n".join(window_lines)
+        dfm = DISPLAY_ID_FIELD_RE.search(text)
+        disp = int(dfm.group(1)) if dfm else window_section_disp
+        if disp in (None, 0):
+            for wl in window_lines:
+                _scan_window_line(wl, disp)
+        in_window = False
+        window_lines = []
+        window_section_disp = None
+
     for line in (window_dump or "").splitlines():
         hdr_kind, hdr_id = _parse_display_header(line)
         if hdr_kind is not None:
-            display_id = hdr_id if hdr_kind == "display" else None
+            _flush_window()
+            section_display_id = hdr_id if hdr_kind == "display" else None
+            display_id = section_display_id
             continue
-        if display_id not in (None, 0) or "InsetsSource" not in line:
+        if WINDOW_HEADER_RE.match(line):
+            _flush_window()
+            in_window = True
+            window_section_disp = section_display_id
+            window_lines = [line]
             continue
-        for seg in line.split("InsetsSource")[1:]:
-            fm = FRAME_RECT_RE.search(seg) if INSETS_TYPE_STATUS_RE.search(seg) else None
-            if fm and float(fm.group(2)) == 0 and 0 < float(fm.group(4)) <= int(screen_h) * 0.15:
-                return int(float(fm.group(4))) + (52 * dpi) // 160
-    return bar + (52 * dpi) // 160
+        if in_window:
+            if line and not line[0].isspace():
+                _flush_window()
+            else:
+                window_lines.append(line)
+                continue
+        dfm = DISPLAY_ID_FIELD_RE.search(line)
+        if dfm:
+            display_id = int(dfm.group(1))
+        if display_id not in (None, 0):
+            continue
+        _scan_window_line(line, display_id)
+
+    _flush_window()
+    if win_cutout_candidates:
+        return max(status_candidates + win_cutout_candidates)
+
+    device_lines = list(embedded_device_lines)
+    if display_dump:
+        disp_section_id = None
+        for line in display_dump.splitlines():
+            hdr_kind, hdr_id = _parse_display_header(line)
+            if hdr_kind is not None:
+                disp_section_id = hdr_id if hdr_kind == "display" else None
+                continue
+            dfm = DISPLAY_ID_FIELD_RE.search(line)
+            if dfm:
+                disp_section_id = int(dfm.group(1))
+            if "DisplayDeviceInfo{" in line:
+                device_lines.append(line)
+            elif disp_section_id == 0 and display0_unique_id is None and "uniqueId" in line:
+                um = UNIQUE_ID_RE.search(line)
+                if um:
+                    display0_unique_id = um.group(1)
+
+    eligible = []
+    for line in device_lines:
+        if "type EXTERNAL" in line or DISPLAY_DEVICE_INACTIVE_RE.search(line):
+            continue
+        if "FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY" in line or "type INTERNAL" in line:
+            eligible.append(line)
+
+    selected = eligible
+    if display0_unique_id is not None:
+        uid_matched = [
+            l for l in eligible
+            if (um := UNIQUE_ID_RE.search(l)) is not None and um.group(1) == display0_unique_id
+        ]
+        if uid_matched:
+            selected = uid_matched
+    if selected is eligible:
+        default_flagged = [l for l in eligible if "FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY" in l]
+        if default_flagged:
+            selected = default_flagged
+
+    disp_cutout_candidates = []
+    for line in selected:
+        if "DisplayCutout{" not in line:
+            continue
+        for cm in DISPLAY_CUTOUT_INSETS_RE.finditer(line):
+            top_inset = int(cm.group(2))
+            if 0 < top_inset <= max_top:
+                disp_cutout_candidates.append(top_inset)
+
+    all_candidates = status_candidates + disp_cutout_candidates
+    if all_candidates:
+        return max(all_candidates)
+    return (24 * dpi) // 160
+
+
+def android_search_head_foot(window_dump, screen_h, dpi):
+    # Where the search's own head ends: the status bar, 8pt, and a 44pt bar.
+    return android_status_bar_foot(window_dump, screen_h, dpi) + (52 * dpi) // 160
+
+
+def spaces_row_y(safe_top, dpi=160):
+    # The Spaces' row of pills stands 1pt under the screen's safe head and is 44pt tall: its middle, where a tap on a
+    # pill and a swipe along the row both go.
+    return int(safe_top) + (23 * int(dpi)) // 160
+
+
+def compute_android_spaces_row_y(window_dump, screen_w, screen_h, density=None, display_dump=None):
+    dpi = android_search_dpi(screen_w, screen_h, density)
+    return spaces_row_y(android_status_bar_foot(window_dump, screen_h, dpi, display_dump=display_dump), dpi)
+
+
+# How far down an iPhone held upright keeps its screen's head clear, in points, by how tall the screen is.
+IOS_SAFE_TOPS = {812: 44, 844: 47, 852: 59, 874: 62, 896: 48, 926: 47, 932: 59, 956: 62}
+
+
+def ios_spaces_row_y(ios_h):
+    # A screen with a home button has a 20pt status bar; a pad's is 24pt; a phone not listed is taken as the commonest.
+    h = int(ios_h)
+    safe_top = 20 if h <= 736 else 24 if h >= 1000 else IOS_SAFE_TOPS.get(h, 59)
+    return spaces_row_y(safe_top)
 
 
 def compute_android_search_field_y(window_dump, screen_w, screen_h, input_method_dump="", density=None):
@@ -2315,6 +2478,103 @@ def run_ime_and_ab_self_tests():
     assert compute_android_search_field_y("", 375, 667, density=160) == (405, None)
     assert compute_android_search_field_y("", 393, 852, density=160) == (590, None)
     assert compute_android_search_field_y("InsetsSource id=3 type=ime frame=[0,407][375,667] visible=true", 375, 667, density=160) == (145, 407)
+
+    # The Spaces' row: 23pt under the safe head on a screen with a 20pt status bar as under a tall one, by density
+    for ios_h, want in ((667, 43), (736, 43), (852, 82), (874, 85), (1366, 47)):
+        assert ios_spaces_row_y(ios_h) == want, f"ios {ios_h}: {ios_spaces_row_y(ios_h)}"
+    bar_52 = "InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true"
+    assert compute_android_spaces_row_y(bar_52, 360, 800, density=160) == 75
+    assert compute_android_spaces_row_y("", 360, 800, density=160) == 47
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,136] visible=true", 1080, 2400, density=420) == 196
+    assert compute_android_spaces_row_y("", 1080, 2400, density=420) == 123
+    assert compute_android_spaces_row_y("Display #1 (init=1080x2400):\n  " + bar_52, 360, 800, density=160) == 47
+    # Hidden statusBars (mVisible=false / visible=false) must be ignored
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][360,52] mVisible=false", 360, 800, density=160) == 47
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=false", 360, 800, density=160) == 47
+    # Union (max) of statusBars=24 and displayCutout=52 (both InsetsSource type=displayCutoutTop and DisplayCutout{insets=Rect(...)})
+    bar_24 = "InsetsSource id=1 type=statusBars frame=[0,0][360,24] visible=true\n"
+    cutout_src_52 = "InsetsSource id=4 type=displayCutoutTop frame=[0,0][360,52] visible=true"
+    cutout_rect_52 = "  mDisplayCutout=DisplayCutout{insets=Rect(0, 52 - 0, 0) waterfall=Insets{left=0, top=0, right=0, bottom=0}}"
+    assert android_status_bar_foot(bar_24 + cutout_src_52, 800, 160) == 52
+    assert compute_android_spaces_row_y(bar_24 + cutout_src_52, 360, 800, density=160) == 75
+    assert android_status_bar_foot(bar_24 + cutout_rect_52, 800, 160) == 52
+    assert compute_android_spaces_row_y(bar_24 + cutout_rect_52, 360, 800, density=160) == 75
+    # Android 36 1080x2400 @ 420dpi: 128px top cutout -> safe_top=128, spaces_row_y=128+60=188
+    cutout_src_128 = "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\nInsetsSource id=4 type=displayCutoutTop frame=[0,0][1080,128] visible=true"
+    cutout_rect_128 = "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n  mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}"
+    assert compute_android_spaces_row_y(cutout_src_128, 1080, 2400, density=420) == 188
+    assert compute_android_spaces_row_y(cutout_rect_128, 1080, 2400, density=420) == 188
+    # Real pixel_6 Android 36 (1080x2400 @ 420dpi) dumpsys window & dumpsys display excerpts -> safe_top=128, spaces_row_y=188
+    real_p6_win = (
+        "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n"
+        "  Display: mDisplayId=0 (organized)\n"
+        "    InsetsState\n"
+        "      mDisplayFrame=Rect(0, 0 - 1080, 2400)\n"
+        "      mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0) waterfall=Insets{left=0, top=0, right=0, bottom=0} boundingRect={Bounds=[Rect(0, 0 - 0, 0), Rect(492, 0 - 610, 128), Rect(0, 0 - 0, 0), Rect(0, 0 - 0, 0)]} sideOverrides={}}\n"
+        "        InsetsSource id=8d8f0000 type=statusBars frame=[0,0][1080,128] visible=true flags= sideHint=TOP boundingRects=null\n"
+        "        InsetsSource id=27 type=displayCutout frame=[0,0][1080,128] visible=true flags= sideHint=TOP boundingRects=null\n"
+    )
+    real_p6_disp = (
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:4619827259835644672", 1080 x 2400, '
+        "density 420, 420.0 x 420.0 dpi, cutout DisplayCutout{insets=Rect(0, 128 - 0, 0) "
+        "waterfall=Insets{left=0, top=0, right=0, bottom=0}}, type INTERNAL, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+    )
+    ext_disp_only = (
+        '  DisplayDeviceInfo{"HDMI": uniqueId="local:999", 1920 x 1080, '
+        "cutout DisplayCutout{insets=Rect(0, 150 - 0, 0)}, type EXTERNAL}\n"
+    )
+    assert android_status_bar_foot(real_p6_win, 2400, 420) == 128
+    assert compute_android_spaces_row_y(real_p6_win, 1080, 2400, density=420) == 188
+    assert android_status_bar_foot(real_p6_disp, 2400, 420) == 128
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\nWINDOW MANAGER DISPLAY\n" + real_p6_disp, 1080, 2400, density=420) == 188
+    assert compute_android_spaces_row_y(ext_disp_only, 1080, 2400, density=420) == 123
+    # Closed secondary internal cover screen (state OFF, cutout 210) must never override primary Pixel 6 (128 -> 188) in either order
+    cover_off_disp = (
+        '  DisplayDeviceInfo{"Cover Screen": uniqueId="local:999", 1080 x 2400, density 420, '
+        "cutout DisplayCutout{insets=Rect(0, 210 - 0, 0)}, type INTERNAL, state OFF}\n"
+    )
+    assert android_status_bar_foot(real_p6_win, 2400, 420, display_dump=cover_off_disp + real_p6_disp) == 128
+    assert compute_android_spaces_row_y(real_p6_win, 1080, 2400, density=420, display_dump=cover_off_disp + real_p6_disp) == 188
+    assert compute_android_spaces_row_y(real_p6_win, 1080, 2400, density=420, display_dump=real_p6_disp + cover_off_disp) == 188
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true", 1080, 2400, density=420, display_dump=cover_off_disp + real_p6_disp) == 188
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true", 1080, 2400, density=420, display_dump=real_p6_disp + cover_off_disp) == 188
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\nWINDOW MANAGER DISPLAY\n" + cover_off_disp + real_p6_disp, 1080, 2400, density=420) == 188
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\nWINDOW MANAGER DISPLAY\n" + real_p6_disp + cover_off_disp, 1080, 2400, density=420) == 188
+    assert compute_android_spaces_row_y(cover_off_disp, 1080, 2400, density=420) == 123
+    # Active primary with explicit cutout null must never fall back to a second state-ON internal cover screen (cutout 210)
+    primary_null_disp = (
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:4619827259835644672", 1080 x 2400, density 420, '
+        "cutout null, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+    )
+    cover_on_disp = (
+        '  DisplayDeviceInfo{"Cover Screen": uniqueId="local:999", 1080 x 2400, density 420, '
+        "cutout DisplayCutout{insets=Rect(0, 210 - 0, 0)}, type INTERNAL, state ON}\n"
+    )
+    win_bar63_uid = (
+        "  Display: mDisplayId=0 (organized)\n"
+        '    uniqueId="local:4619827259835644672"\n'
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    assert android_status_bar_foot(win_bar63_uid, 2400, 420, display_dump=cover_on_disp + primary_null_disp) == 63
+    assert compute_android_spaces_row_y(win_bar63_uid, 1080, 2400, density=420, display_dump=cover_on_disp + primary_null_disp) == 123
+    assert compute_android_spaces_row_y(win_bar63_uid, 1080, 2400, density=420, display_dump=primary_null_disp + cover_on_disp) == 123
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true", 1080, 2400, density=420, display_dump=cover_on_disp + primary_null_disp) == 123
+    assert compute_android_spaces_row_y("InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true", 1080, 2400, density=420, display_dump=primary_null_disp + cover_on_disp) == 123
+    assert compute_android_spaces_row_y(win_bar63_uid + "WINDOW MANAGER DISPLAY\n" + cover_on_disp + primary_null_disp, 1080, 2400, density=420) == 123
+    assert compute_android_spaces_row_y(win_bar63_uid + "WINDOW MANAGER DISPLAY\n" + primary_null_disp + cover_on_disp, 1080, 2400, density=420) == 123
+    # Window blocks with mDisplayId=1 listed before mDisplayId=0 must ignore display 1 and use display 0
+    multi_disp_win = (
+        "  Window #0 Window{aaa u0 StatusBar}:\n"
+        "    mDisplayId=1\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][360,24] visible=true\n"
+        "    mDisplayCutout=DisplayCutout{insets=Rect(0, 96 - 0, 0)}\n"
+        "  Window #1 Window{bbb u0 StatusBar}:\n"
+        "    mDisplayId=0\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true\n"
+    )
+    assert android_status_bar_foot(multi_disp_win, 800, 160) == 52
+    assert compute_android_spaces_row_y(multi_disp_win, 360, 800, density=160) == 75
+    print("[self-test] PASS spaces-row-y: ios 667/20, 736/20, 852/59, 874/62; android 800dp/52, 800dp/24, 2400px/136 & cutout 128->188 at 420dpi, hidden/display-1 filtered")
     print("[self-test] PASS android-ime (density): 1080x2400@2.5x ime->865 closed->1745; 375x667 closed->405 ime->145; 393x852 closed->590")
 
     # One line through a keyboard as it grows on 1080x2400 at 2.5x: 262pt over it while the 302pt panel has room, then
@@ -2751,6 +3011,16 @@ elif cmd == "android-search-y":
             im_text = f.read()
     target_y, ime_top = compute_android_search_field_y(win_text, screen_w, screen_h, input_method_dump=im_text, density=density)
     print(f"{target_y} {ime_top if ime_top is not None else 'none'}")
+elif cmd == "android-spaces-y":
+    with open(sys.argv[4], "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    disp_text = None
+    if len(sys.argv) > 6 and sys.argv[6] and os.path.isfile(sys.argv[6]):
+        with open(sys.argv[6], "r", encoding="utf-8", errors="replace") as f:
+            disp_text = f.read() or None
+    print(compute_android_spaces_row_y(text, int(sys.argv[2]), int(sys.argv[3]), density=int(sys.argv[5]), display_dump=disp_text))
+elif cmd == "ios-spaces-y":
+    print(ios_spaces_row_y(sys.argv[2]))
 elif cmd == "coldstart-ab-spec":
     pairs_n = 5
     thresh = 50.0
@@ -3490,6 +3760,24 @@ with open(path, "wb") as f:
 PYPREF
 }
 
+android_spaces_row_y() {
+  local serial="$1"
+  local screen_w="$2"
+  local screen_h="$3"
+  local dpi="${4:-}"
+  [[ "$dpi" =~ ^[1-9][0-9]*$ ]] || dpi=$(( (screen_w < screen_h ? screen_w : screen_h) * 160 / 411 ))
+  local td y win_rc=0 disp_rc=0
+  td="$(mktemp -d "${TMPDIR:-/tmp}/zan-android-row.XXXXXX")"
+  # Collect both dumpsys window and dumpsys display (primary DisplayDeviceInfo cutout fallback);
+  # a dump that fails is discarded so partial stdout never skews the safe-top inset.
+  run_with_timeout 15 adb -s "$serial" shell dumpsys window </dev/null > "$td/window.txt" 2>/dev/null || { win_rc=$?; : > "$td/window.txt"; }
+  run_with_timeout 15 adb -s "$serial" shell dumpsys display </dev/null > "$td/display.txt" 2>/dev/null || { disp_rc=$?; : > "$td/display.txt"; }
+  y="$(run_py_engine android-spaces-y "$screen_w" "$screen_h" "$td/window.txt" "$dpi" "$td/display.txt")"
+  rm -rf "$td"
+  echo "[android] spaces_row_y=${y} (screen=${screen_w}x${screen_h}, dpi=${dpi}, win_rc=${win_rc}, disp_rc=${disp_rc})" >&2
+  echo "$y"
+}
+
 ios_search_field_y() {
   local axe_bin="$1"
   local udid="$2"
@@ -4100,6 +4388,10 @@ if [[ "$*" == *"dumpsys input_method"* ]]; then
   printf '%s\n' "${MOCK_DUMPSYS_IM:-}"
   exit "${MOCK_IM_RC:-0}"
 fi
+if [[ "$*" == *"dumpsys display"* ]]; then
+  printf '%s\n' "${MOCK_DUMPSYS_DISP:-}"
+  exit "${MOCK_DISP_RC:-${MOCK_ADB_RC:-0}}"
+fi
 printf '%s\n' "${MOCK_DUMPSYS_WIN:-}"
 exit "${MOCK_ADB_RC:-0}"
 MOCKADB_IME
@@ -4111,6 +4403,16 @@ MOCKADB_IME
   ay_hid_log="$and_y_td/hid.err"
   ay_err_log="$and_y_td/err.err"
   ay_im_err_log="$and_y_td/im-err.err"
+  local as_bar as_none as_err as_disp
+  as_bar="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' android_spaces_row_y "emulator-5554" 360 800 160 2>/dev/null)"
+  as_none="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='' android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
+  as_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' android_spaces_row_y "emulator-5554" 360 800 160 2>/dev/null)"
+  as_disp="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true' MOCK_DUMPSYS_DISP='  DisplayDeviceInfo{"Built-in Screen": cutout DisplayCutout{insets=Rect(0, 128 - 0, 0)}, type INTERNAL, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}' android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
+  if [ "$as_bar" != "75" ] || [ "$as_none" != "123" ] || [ "$as_err" != "47" ] || [ "$as_disp" != "188" ]; then
+    echo "ERROR: android_spaces_row_y shell test failed: bar=$as_bar (want 75) none=$as_none (want 123) err=$as_err (want 47) disp=$as_disp (want 188)" >&2
+    exit 1
+  fi
+  echo "[self-test] PASS shell (android-spaces-row-y): 52pt status bar -> 75, none named at 420dpi -> 123, no dump -> 47, dumpsys display 128px cutout -> 188"
   ay_vis="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_vis_log")"
   ay_hid="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=false flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_hid_log")"
   ay_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_err_log")" || ay_err_rc=$?
