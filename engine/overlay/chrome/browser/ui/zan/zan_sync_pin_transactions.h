@@ -240,6 +240,17 @@ base::DictValue BuildFavoriteReleaseCompensationPatch(
 void ClearGlobalPinTxnStateForProfile(const std::string& profile_id);
 void ErasePinTxnTombstone(const std::string& profile_id,
                           const std::string& pin_id);
+
+bool ClaimRemovedArchivedTabBackup(const base::DictValue& applied,
+                                   const std::string& archive_id,
+                                   base::DictValue* backup_item,
+                                   std::string* restore_url,
+                                   std::string* archived_space_id);
+
+std::optional<base::DictValue> BuildArchivedTabCompensationPatch(
+    const base::DictValue& applied,
+    const std::string& archive_id,
+    base::DictValue backup_item);
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_PIN_TRANSACTIONS_H_

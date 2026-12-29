@@ -8276,29 +8276,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   }
                   return;
                 }
-                bool actually_removed = false;
-                if (const base::ListValue* removed =
-                        applied.FindList("__removed_archivedTabs")) {
-                  for (const base::Value& rv : *removed) {
-                    if (const std::string* rstr = rv.GetIfString();
-                        rstr && *rstr == archive_id) {
-                      actually_removed = true;
-                      break;
-                    }
-                  }
-                }
-                if (!actually_removed) {
+                std::string archived_space_id;
+                if (!ClaimRemovedArchivedTabBackup(applied, archive_id,
+                                                   &backup_item, &restore_url,
+                                                   &archived_space_id)) {
                   if (self) {
                     self->ReplyForMount(sid, gen, rid, false,
                                         base::Value("archived_not_found"));
                   }
                   return;
-                }
-                std::string archived_space_id;
-                if (const std::string* sp =
-                        backup_item.FindString("spaceId");
-                    sp && !sp->empty()) {
-                  archived_space_id = *sp;
                 }
                 content::WebContents* created_wc = nullptr;
                 BrowserWindowInterface* target_browser = nullptr;
@@ -8322,14 +8308,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   const bool committed_delete = IsProfileDeletionCommitted(
                       restore_pid, restore_profile_path);
                   if (!committed_delete) {
-                    if (auto* s = ZanSharedStore::GetInstance()) {
-                      s->WriteProfile(
-                          restore_pid,
-                          MakeCollectionUpsertPatch("archivedTabs",
-                                                    std::move(backup_item)),
-                          0,
-                          base::BindOnce([](bool, uint64_t, std::string,
-                                            base::DictValue) {}));
+                    if (auto comp_patch = BuildArchivedTabCompensationPatch(
+                            applied, archive_id, std::move(backup_item));
+                        comp_patch.has_value()) {
+                      if (auto* s = ZanSharedStore::GetInstance()) {
+                        s->WriteProfile(
+                            restore_pid, std::move(*comp_patch), 0,
+                            base::BindOnce([](bool, uint64_t, std::string,
+                                              base::DictValue) {}));
+                      }
                     }
                   }
                   if (self) {
