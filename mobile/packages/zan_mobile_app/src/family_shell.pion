@@ -169,6 +169,7 @@ fn FamilyState::select(self : FamilyState, id : String) -> Unit {
 }
 
 fn FamilyState::search(self : FamilyState, new_tab~ : Bool) -> Unit {
+  self.app.close_find()
   let url = match signals::untracked(fn() { self.tab() }) { Some(t) if !new_tab => t.url; _ => "" }
   let field = self.app.active_search_field()
   // (an unsent draft stays; an address put there for editing does not)
@@ -224,17 +225,17 @@ fn FamilyState::close_tab(self : FamilyState, tab : mobile_core::MobileTab) -> U
 ///| Whether Back has something to do in the page before it leaves it: a search to end, or the page's own history.
 fn FamilyState::back_here(self : FamilyState) -> Bool {
   match self.tab() {
-    Some(t) => self.searching.get() || t.can_go_back
+    Some(t) => self.app.find_open() || self.searching.get() || t.can_go_back
     None => self.app.active_search_field().text() != ""
   }
 }
 
 fn FamilyState::back(self : FamilyState) -> Unit {
-  if signals::untracked(fn() { self.on_search() }) { self.search_ended() } else { self.web_back() }
+  if signals::untracked(fn() { self.app.find_open() }) { self.app.close_find() } else if signals::untracked(fn() { self.on_search() }) { self.search_ended() } else { self.web_back() }
 }
 
 fn FamilyState::web_back(self : FamilyState) -> Unit {
-  if self.app.manager.v.active_tab() is Some(t) && self.app.browser_for(t.id) is Some(nv) { nv.go_back() }
+  if self.app.manager.v.active_tab() is Some(t) { self.app.go_back_tab(t.id) }
 }
 
 fn FamilyState::loaded(self : FamilyState, empty : Bool) -> Unit {
@@ -381,8 +382,8 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
     maybe_prewarm_after_settle()
   }, at_start=false)
   root.reacts(fn() { family_ids(s.stack.entries(), fn(e) { e.key }) }, fn(keys) { s.left(keys, signals::untracked(split)) }, at_start=false)
-  // (the bar whole for another page, and under a search, a tray, a fault or Spaces; no scroll folds it there)
-  let reads = root.memo(fn() { ui::browser_scroll_supported() && app.shell_tab.get() == 0 && !s.on_search() && !s.tray.is_open() && app.active_banner_key() == "" })
+  // (the bar whole for another page, and under a search, a find bar, a tray, a fault or Spaces; no scroll folds it there)
+  let reads = root.memo(fn() { ui::browser_scroll_supported() && app.shell_tab.get() == 0 && !s.on_search() && !app.find_open() && !s.tray.is_open() && app.active_banner_key() == "" })
   app.page_scrolled.v = fn(id, at) { s.fold.scrolled(id, at, signals::untracked(fn() { reads() && app.active_tab_id() == Some(id) })) }
   root.reacts(reads, fn(_on) { s.fold.open() }, at_start=false)
   root.reacts(fn() { app.active_stage_key() }, fn(_key) { s.fold.open(anew=true) }, at_start=false)
@@ -392,6 +393,7 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
     let _ = host.fill()
     if blocked {
       s.tray.close()
+      app.close_find()
       app.incognito_search_field.v.let_go()
       let _ = mobile_ui::EmptyState(
         mobile_ui::screen(host), icon=invar_icons::shield(), title=fn() { "Enabling privacy protection..." },

@@ -1,0 +1,490 @@
+///| End-to-end tests for Find in Page: native `NativeView::find_in_page` / `clear_find`,
+///| full lifecycle cleanup, incognito privacy isolation, and `mobile_audit` visual gates.
+
+import "hostapi"
+import "mobile_audit"
+import "mobile_core"
+import "signals"
+import "ui"
+import "view"
+
+fn find_last(arr : Array[String]) -> Option[String] {
+  if arr.length() == 0 { None } else { Some(arr[arr.length() - 1]) }
+}
+
+fn find_active_nv(state : MobileAppState) -> ui::NativeView {
+  match state.active_tab_id() {
+    Some(id) => match state.browser_for(id) { Some(nv) => nv; None => panic("missing browser view for " + id) }
+    None => panic("no active tab")
+  }
+}
+
+test "find in page: Page menu opens bar, drives native find next/prev, empty query and close clear find" {
+  let r = family_rig()
+  let nv = find_active_nv(r.state)
+  let id = nv.id()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "find starts closed")
+
+  // Open from Page menu
+  r.go("tap More\nwait 600")
+  debug_assert(r.shows("Find in Page"), "Page menu shows Find in Page")
+  r.press("Find in Page")
+  debug_assert(r.state.find_open(), "Find in Page opens find bar")
+  debug_assert(r.shows("Previous match") && r.shows("Next match") && r.shows("Close find"), "find controls visible")
+
+  // Typing triggers forward native find
+  r.state.find_field.v.set("needle")
+  r.rest()
+  debug_assert(r.state.find_query() == "needle", "query synced from field")
+  debug_assert(r.t.browser_finds(id) == ["fneedle"], "initial find: " + r.t.browser_finds(id).join("|"))
+
+  // Next and Previous match buttons
+  r.press("Next match")
+  r.press("Previous match")
+  debug_assert(r.t.browser_finds(id) == ["fneedle", "fneedle", "bneedle"], "next/prev: " + r.t.browser_finds(id).join("|"))
+
+  // Keyboard submit triggers find_next
+  r.t.key(ui::key_enter)
+  r.rest()
+  debug_assert(r.t.browser_finds(id) == ["fneedle", "fneedle", "bneedle", "fneedle"], "submit: " + r.t.browser_finds(id).join("|"))
+
+  // Empty query immediately calls clear_find
+  r.state.find_field.v.set("")
+  r.rest()
+  debug_assert(r.state.find_query() == "", "empty query cleared state")
+  debug_assert(r.t.browser_finds(id) == ["fneedle", "fneedle", "bneedle", "fneedle", ""], "empty clears: " + r.t.browser_finds(id).join("|"))
+
+  // Re-enter query and close via Close button
+  r.state.set_find_query("harbour")
+  r.rest()
+  r.press("Close find")
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "close resets state")
+  debug_assert(signals::untracked(fn() { r.state.find_field.v.text() }) == "", "close clears field")
+  let finds = r.t.browser_finds(id)
+  debug_assert(finds.length() == 7 && finds[5] == "fharbour" && finds[6] == "", "close clears native find: " + finds.join("|"))
+
+  // Back key closes find bar without navigating page
+  r.state.open_find()
+  r.state.set_find_query("walk")
+  r.rest()
+  let _ = r.t.back()
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "Back closes find bar")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "Back clears native find")
+
+  r.t.dispose()
+}
+
+test "find in page: switching tab, closing tab, and opening tab switcher close bar and clear find" {
+  let r = family_rig(pages=3)
+  let tabs = r.state.visible_tab_ids()
+  debug_assert(tabs.length() >= 2, "need at least 2 tabs")
+
+  // 1. Switch tab
+  let nv1 = find_active_nv(r.state)
+  let id1 = nv1.id()
+  r.state.open_find()
+  r.state.set_find_query("alpha")
+  r.rest()
+  debug_assert(r.t.browser_finds(id1) == ["falpha"], "tab 1 found alpha")
+  let other_id = if Some(tabs[0]) == r.state.active_tab_id() { tabs[1] } else { tabs[0] }
+  r.state.select_tab(other_id)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "select_tab closes find and clears query")
+  debug_assert(r.t.browser_finds(id1) == ["falpha", ""], "select_tab called clear_find on previous tab")
+
+  // 2. Open tab switcher (Spaces)
+  let nv2 = find_active_nv(r.state)
+  let id2 = nv2.id()
+  r.state.open_find()
+  r.state.set_find_query("beta")
+  r.rest()
+  r.state.select_shell_tab(1)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "opening tab switcher closes find")
+  debug_assert(r.t.browser_finds(id2) == ["fbeta", ""], "opening tab switcher called clear_find")
+
+  // 3. Close a non-active tab while find is open on active tab: clears native find on active tab
+  r.state.select_shell_tab(0)
+  r.rest()
+  let active_tab_id = match r.state.active_tab_id() { Some(tid) => tid; None => panic("no active tab") }
+  let bg_tab_id = if tabs[0] != active_tab_id { tabs[0] } else { tabs[1] }
+  let nv3 = find_active_nv(r.state)
+  let id3 = nv3.id()
+  r.state.open_find()
+  r.state.set_find_query("gamma")
+  r.rest()
+  let _ = r.state.close_tab(bg_tab_id)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "close_tab closes find and clears query")
+  debug_assert(find_last(r.t.browser_finds(id3)) == Some(""), "close_tab called clear_find on active view")
+
+  // 4. Close the active tab itself: closes find, clears query, and closes view
+  r.state.open_find()
+  r.state.set_find_query("delta")
+  r.rest()
+  let _ = r.state.close_tab(active_tab_id)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "closing active tab closes find and clears query")
+  debug_assert(signals::untracked(fn() { r.state.find_field.v.text() }) == "", "closing active tab clears field")
+  debug_assert(r.state.browser_for(active_tab_id) is None, "closed active tab view was disposed")
+
+  r.t.dispose()
+}
+
+test "find in page: incognito exit, close_incognito_space, and incognito background purge query with zero leakage" {
+  let r = family_rig(pages=1)
+  // Enter incognito and open a private tab
+  r.state.set_incognito(true)
+  family_open(r.t, r.state, "https://private.example/secret", "Secret page", incognito=true)
+  r.rest()
+
+  let incog_nv = find_active_nv(r.state)
+  let incog_id = incog_nv.id()
+
+  // Case 1: Incognito backgrounding closes find and purges query
+  r.state.open_find()
+  r.state.set_find_query("secret-token-bg")
+  r.rest()
+  debug_assert(r.t.browser_finds(incog_id) == ["fsecret-token-bg"], "incognito find active")
+  r.state.on_app_visibility_change(false)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "incognito background closes find and clears query")
+  debug_assert(signals::untracked(fn() { r.state.find_field.v.text() }) == "", "incognito background clears field")
+  debug_assert(r.t.browser_finds(incog_id) == ["fsecret-token-bg", ""], "incognito background called clear_find")
+  r.state.on_app_visibility_change(true)
+  r.rest()
+
+  // Case 2: Exiting incognito via set_incognito(false) purges query and does not leak to normal tab or snapshot
+  r.state.open_find()
+  r.state.set_find_query("secret-token-exit")
+  r.rest()
+  r.state.set_incognito(false)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "set_incognito(false) closes find and purges query")
+  debug_assert(signals::untracked(fn() { r.state.find_field.v.text() }) == "", "set_incognito(false) clears field")
+  debug_assert(find_last(r.t.browser_finds(incog_id)) == Some(""), "set_incognito(false) called clear_find")
+  let snap = r.state.snapshot_json()
+  debug_assert(!snap.contains("secret-token"), "incognito find query never enters persisted snapshot")
+
+  // Re-opening find on normal tab starts clean
+  r.state.open_find()
+  r.rest()
+  debug_assert(r.state.find_query() == "" && signals::untracked(fn() { r.state.find_field.v.text() }) == "", "normal tab find starts empty")
+  r.state.close_find()
+
+  // Case 3: close_incognito_space purges query and disposes incognito view
+  r.state.set_incognito(true)
+  r.rest()
+  r.state.open_find()
+  r.state.set_find_query("secret-token-close")
+  r.rest()
+  r.state.close_incognito_space()
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "close_incognito_space clears find state")
+  debug_assert(signals::untracked(fn() { r.state.find_field.v.text() }) == "", "close_incognito_space clears field")
+  debug_assert(r.t.view_stands(incog_nv) is None, "close_incognito_space disposed incognito view")
+
+  // Case 4: Normal-mode backgrounding preserves normal find state
+  r.state.open_find()
+  r.state.set_find_query("normal-word")
+  r.rest()
+  r.state.on_app_visibility_change(false)
+  r.rest()
+  debug_assert(r.state.find_open() && r.state.find_query() == "normal-word", "normal background preserves find state")
+
+  r.t.dispose()
+}
+
+test "find in page: passes mobile_audit, zero contrast faults, and stays above web view across light/dark, iOS/Android, narrow and 1.3x" {
+  for cfg in [
+    (393.0, 852.0, false, false, 1.0, "ios-light"),
+    (393.0, 852.0, true, false, 1.0, "ios-dark"),
+    (393.0, 852.0, false, true, 1.0, "android-light"),
+    (375.0, 667.0, false, false, 1.3, "ios-375-1.3x"),
+    (320.0, 640.0, true, false, 1.0, "ios-320-dark"),
+    (951.0, 669.0, false, false, 1.0, "two-pane-light"),
+  ] {
+    let r = family_rig(w=cfg.0, h=cfg.1, dark=cfg.2, android=cfg.3, scale=cfg.4)
+    let nv = find_active_nv(r.state)
+    r.state.open_find()
+    r.rest()
+    r.sound(cfg.5 + "-empty", android=cfg.3)
+    r.state.set_find_query("guide")
+    r.rest()
+    r.sound(cfg.5 + "-typing", android=cfg.3)
+    // Find bar stands above the browser view (no overlap)
+    let close_rect = match r.at("Close find") { Some(b) => b; None => panic(cfg.5 + ": missing Close find") }
+    let view_y0 = match r.t.view_stands(nv) { Some((_, y0, _, _, true)) => y0; _ => panic(cfg.5 + ": browser view not shown") }
+    debug_assert(close_rect.1 + close_rect.3 <= view_y0 + 1.0, cfg.5 + ": find bar overlaps browser view")
+    // Keyboard up keeps find bar visible above web view
+    if cfg.1 > 700.0 {
+      r.keyboard(cfg.0, cfg.1, 300.0)
+      debug_assert(r.shows("Close find") && r.shows("Next match"), cfg.5 + ": find bar stays visible with keyboard")
+    }
+    r.t.dispose()
+  }
+}
+
+test "find in page: document navigation, pushState, reload, history, and RendererExited close find while title-only and background tabs do not" {
+  let r = family_rig(pages=2)
+  let tabs = r.state.visible_tab_ids()
+  let active_tid = match r.state.active_tab_id() { Some(tid) => tid; None => panic("no active tab") }
+  let bg_tid = if tabs[0] != active_tid { tabs[0] } else { tabs[1] }
+  let nv = find_active_nv(r.state)
+  let id = nv.id()
+  let bg_nv = match r.state.browser_for(bg_tid) { Some(v) => v; None => panic("missing bg view") }
+  let bg_id = bg_nv.id()
+
+  // Negative cases: title-only update and background tab navigation/loading/reload/crash must NOT close find
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  let count_before_neg = r.t.browser_finds(id).length()
+  r.t.browser_page(id, title="Updated Title Only")
+  r.t.browser_follows(bg_id, "https://bg.example/nav")
+  r.t.browser_push_state(bg_id, "https://bg.example/nav#step")
+  r.t.browser_page(bg_id, loading=true)
+  r.t.browser_page(bg_id, loading=false)
+  r.state.reload_tab(bg_tid)
+  r.t.browser_fails(bg_id, "bg crashed", kind=hostapi::BrowserErrorKind::RendererExited)
+  r.rest()
+  debug_assert(r.state.find_open() && r.state.find_query() == "needle", "title-only and background events must not close find")
+  debug_assert(r.t.browser_finds(id).length() == count_before_neg, "no spurious clear_find from title-only or background events")
+
+  // 1. Cross-site link navigation closes find and clears native find
+  r.t.browser_follows(id, "https://other.example/page")
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "cross-site link closes find")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "cross-site link calls clear_find")
+
+  // 2. pushState(#two) closes find and clears native find
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  r.t.browser_push_state(id, "https://other.example/page#two")
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "pushState closes find")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "pushState calls clear_find")
+
+  // 3. Same-URL refresh via host loading callback closes find and clears native find
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  r.t.browser_page(id, loading=true)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "loading start closes find")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "loading start calls clear_find")
+  r.t.browser_page(id, loading=false)
+  r.rest()
+
+  // 4. App-initiated Refresh (Page menu) closes find and clears native find before reload
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  r.go("tap More\nwait 600")
+  r.press("Refresh")
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "Refresh closes find")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "Refresh calls clear_find")
+  debug_assert(r.t.browser_reloads(id) == 1, "Refresh triggered native reload")
+
+  // 5. History go_back and go_forward close find and clear native find
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  r.state.go_back_tab(active_tid)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "go_back closes find")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "go_back calls clear_find")
+
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  r.state.go_forward_tab(active_tid)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "go_forward closes find")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "go_forward calls clear_find")
+
+  // 6. RendererExited closes find and clears native find
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  r.t.browser_fails(id, "crashed", kind=hostapi::BrowserErrorKind::RendererExited)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "RendererExited closes find")
+  debug_assert(find_last(r.t.browser_finds(id)) == Some(""), "RendererExited calls clear_find")
+
+  r.t.dispose()
+}
+
+test "find in page: LoadedState slot replacement closes normal find cleanly while preserving surviving incognito find" {
+  // Case 1: Loading normal tab -> open find -> LoadedState replaces/remaps slot (tab-1 -> tab-2)
+  let (r1, _saves1) = family_loading()
+  let orig_tab = r1.state.open_url("https://new.example.org/doc", title="New Doc")
+  r1.rest()
+  let old_nv = find_active_nv(r1.state)
+  let old_id = old_nv.id()
+  r1.state.open_find()
+  r1.state.set_find_query("needle")
+  r1.rest()
+  debug_assert(r1.t.browser_finds(old_id) == ["fneedle"], "initial find on pre-restore slot")
+
+  r1.comes("space-work")
+  debug_assert(!r1.state.find_open() && r1.state.find_query() == "", "LoadedState closes find on destroyed normal slot")
+  debug_assert(signals::untracked(fn() { r1.state.find_field.v.text() }) == "", "LoadedState clears find field")
+  let views1 = r1.t.views()
+  let mut clear_idx = -1
+  let mut close_idx = -1
+  for i in 0..<views1.length() {
+    if views1[i] == "find \{old_id} 0" { clear_idx = i }
+    if views1[i] == "close \{old_id}" { close_idx = i }
+  }
+  debug_assert(clear_idx >= 0 && close_idx > clear_idx, "close_slot sent clear_find before closing old slot: " + views1.join(" | "))
+  debug_assert(r1.state.active_tab_id() != Some(orig_tab.id), "replayed tab was remapped to a new ID")
+
+  // Re-opening find after restore targets the new live NativeView
+  let new_nv = find_active_nv(r1.state)
+  let new_id = new_nv.id()
+  debug_assert(new_id != old_id, "new slot has distinct NativeView")
+  r1.state.open_find()
+  r1.state.set_find_query("needle")
+  r1.rest()
+  debug_assert(r1.t.browser_finds(new_id) == ["fneedle"], "find after restore targets new NativeView")
+  r1.t.dispose()
+
+  // Case 2: Surviving incognito slot find is unaffected by unrelated normal slot replacement during LoadedState
+  let (r2, _saves2) = family_loading()
+  let _ = r2.state.open_url("https://normal.example.org", title="Normal")
+  r2.rest()
+  r2.state.set_incognito(true)
+  family_open(r2.t, r2.state, "https://private.example.org/keep", "Private Keep", incognito=true)
+  r2.rest()
+  let incog_nv = find_active_nv(r2.state)
+  let incog_id = incog_nv.id()
+  r2.state.open_find()
+  r2.state.set_find_query("incog-needle")
+  r2.rest()
+  debug_assert(r2.t.browser_finds(incog_id) == ["fincog-needle"], "incognito find active before LoadedState")
+
+  r2.comes("space-work")
+  debug_assert(r2.state.find_open() && r2.state.find_query() == "incog-needle", "incognito find survives unrelated normal LoadedState")
+  debug_assert(r2.t.browser_finds(incog_id) == ["fincog-needle"], "no clear_find on surviving incognito view")
+  r2.state.find_next()
+  r2.rest()
+  debug_assert(r2.t.browser_finds(incog_id) == ["fincog-needle", "fincog-needle"], "find_next keeps working on surviving incognito view")
+  r2.t.dispose()
+}
+
+test "find in page: creation failure (file:///missing) and RendererExited block Find in Page in state and Page menu" {
+  let r = family_rig(pages=0)
+  debug_assert(!r.state.can_find(), "no active tab cannot find")
+
+  // 1. View creation failure (file:///missing)
+  let _ = r.state.open_url("file:///missing", title="Missing")
+  r.rest()
+  debug_assert(!r.state.can_find(), "file:///missing disables can_find")
+  r.state.open_find()
+  r.rest()
+  debug_assert(!r.state.find_open(), "open_find blocked on creation failure")
+  r.go("tap More\nwait 600")
+  debug_assert(!r.shows("Find in Page"), "Page menu hides Find in Page on creation failure")
+  r.go("tap Close\nwait 400")
+
+  // 2. Live page -> RendererExited disables Find in Page until recovered
+  let live_tab = r.state.open_url("https://live.example/article", title="Live Article")
+  r.rest()
+  debug_assert(r.state.can_find(), "live page enables can_find")
+  let live_nv = find_active_nv(r.state)
+  r.t.browser_fails(live_nv.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited)
+  r.rest()
+  debug_assert(!r.state.can_find(), "RendererExited disables can_find")
+  r.state.open_find()
+  r.rest()
+  debug_assert(!r.state.find_open(), "open_find blocked on dead renderer")
+  r.go("tap More\nwait 600")
+  debug_assert(!r.shows("Find in Page"), "Page menu hides Find in Page on dead renderer")
+  r.go("tap Close\nwait 400")
+
+  // 3. Recovery via retry_tab re-enables Find in Page
+  let _ = r.state.retry_tab(live_tab.id)
+  r.rest()
+  debug_assert(r.state.can_find(), "recovered tab re-enables can_find")
+  r.state.open_find()
+  r.state.set_find_query("recovered")
+  r.rest()
+  let recovered_nv = find_active_nv(r.state)
+  debug_assert(r.state.find_open() && r.t.browser_finds(recovered_nv.id()) == ["frecovered"], "find works after recovery")
+
+  r.t.dispose()
+}
+
+test "find in page: background reload_tab/retry_tab on failed or dead tab preserves active find" {
+  let r = family_rig(pages=0)
+  // Create 3 background tabs in distinct failure states: RendererExited, LoadFailed, and creation failure (file:///missing)
+  let bg_dead = r.state.open_url("https://bg-dead.example/a", title="BG Dead")
+  let bg_load_fail = r.state.open_url("https://bg-fail.example/b", title="BG Fail")
+  let bg_missing = r.state.open_url("file:///missing", title="BG Missing")
+  let fg_tab = r.state.open_url("https://fg.example/main", title="FG Main")
+  r.rest()
+
+  let fg_nv = find_active_nv(r.state)
+  let fg_id = fg_nv.id()
+  let bg_dead_nv = match r.state.browser_for(bg_dead.id) { Some(v) => v; None => panic("missing bg_dead view") }
+  let bg_fail_nv = match r.state.browser_for(bg_load_fail.id) { Some(v) => v; None => panic("missing bg_fail view") }
+
+  r.t.browser_fails(bg_dead_nv.id(), "crashed", kind=hostapi::BrowserErrorKind::RendererExited)
+  r.t.browser_fails(bg_fail_nv.id(), "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url="https://bg-fail.example/b")
+  r.rest()
+
+  // Open find on foreground tab A
+  debug_assert(r.state.active_tab_id() == Some(fg_tab.id), "fg tab is active")
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  debug_assert(r.t.browser_finds(fg_id) == ["fneedle"], "fg find active")
+
+  // Reloading each failed background tab routes into retry_tab(bg) and must not disturb foreground find
+  r.state.reload_tab(bg_dead.id)
+  r.rest()
+  r.state.reload_tab(bg_load_fail.id)
+  r.rest()
+  r.state.reload_tab(bg_missing.id)
+  r.rest()
+
+  debug_assert(r.state.find_open() && r.state.find_query() == "needle", "background retry_tab must preserve foreground find")
+  debug_assert(r.t.browser_finds(fg_id) == ["fneedle"], "no spurious clear_find on foreground view: " + r.t.browser_finds(fg_id).join("|"))
+
+  r.t.dispose()
+}
+
+test "find in page: same-URL LoadFailed while loading closes open find once and blocks further dispatches" {
+  let r = family_rig(pages=1)
+  let nv = find_active_nv(r.state)
+  let id = nv.id()
+  let cur_url = nv.page_at().0
+
+  // Enter loading=true first, then open find and type needle
+  r.t.browser_page(id, loading=true)
+  r.rest()
+  r.state.open_find()
+  r.state.set_find_query("needle")
+  r.rest()
+  debug_assert(r.state.find_open() && r.t.browser_finds(id) == ["fneedle"], "find opened while loading")
+
+  // Same-URL LoadFailed closes find immediately and emits clear_find exactly once
+  r.t.browser_fails(id, "offline", kind=hostapi::BrowserErrorKind::LoadFailed, url=cur_url)
+  r.rest()
+  debug_assert(!r.state.find_open() && r.state.find_query() == "", "LoadFailed closes find and clears query")
+  debug_assert(signals::untracked(fn() { r.state.find_field.v.text() }) == "", "LoadFailed clears find field")
+  debug_assert(r.t.browser_finds(id) == ["fneedle", ""], "LoadFailed sends clear_find once: " + r.t.browser_finds(id).join("|"))
+
+  // Further find actions dispatch nothing while closed/errored
+  r.state.find_next()
+  r.state.set_find_query("after")
+  r.state.open_find()
+  r.rest()
+  debug_assert(!r.state.find_open(), "find stays closed on LoadFailed page")
+  debug_assert(r.t.browser_finds(id) == ["fneedle", ""], "no further find dispatches after LoadFailed")
+
+  r.t.dispose()
+}

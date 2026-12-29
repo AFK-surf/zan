@@ -60,6 +60,7 @@ fn family_reading(v : view::View, s : FamilyState) -> Unit {
   v.reacts(typing, fn(up) { if up { s.fold.open() } }, at_start=false)
   family_page_banner(v, s.app)
   family_sync_banner(v, s.app)
+  family_find_bar(v, s)
   let _ = v.box(fn(stage) {
     // INFRA-WORKAROUND(invar): replace frame inset with NativeView::set_browser_bottom_inset once upstream PR lands
     // (a browser view takes no inset at its foot, so the page itself ends at the bar's head, whole or folded).
@@ -227,12 +228,10 @@ fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
         family_action(row, "Share", invar_icons::share_up(), act(fn(tab) {
           if !ui::share(tab.url, "", "", "".to_bytes()) { s.toasts.show(.Failure, fn() { "Sharing is not available" }) }
         }))
-        family_action(row, "Refresh", invar_icons::refresh(), act(fn(_tab) {
-          match s.app.browser_for(id) {
-            Some(nv) if s.app.error_for(id) == "" => nv.reload()
-            _ => { let _ = s.app.retry_tab(id) }
-          }
-        }))
+        family_action(row, "Refresh", invar_icons::refresh(), act(fn(_tab) { s.app.reload_tab(id) }))
+      })
+      body.show(fn() { s.app.can_find() }, at_once=true, fn(slot) {
+        let _ = mobile_ui::Row(slot, title=fn() { "Find in Page" }, leading=.Glyph(invar_icons::search(), .Primary), density=.Setting, on_press=act(fn(_tab) { s.app.open_find() }))
       })
       if !incognito {
         family_push_row(body, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
