@@ -242,11 +242,7 @@ def _click_sidebar_blank(browser):
     import win32gui
     from windows import send_click
     window = win32gui.GetForegroundWindow()
-    groups = [
-        el for root in browser.desktop.foreground_roots(window)
-        for el in root.descendants(title="Sidebar", control_type="Group")
-        if el.is_visible()
-    ]
+    groups = browser.desktop.sidebar_groups(window)
     if len(groups) != 1:
         raise RuntimeError(f"Expected single Sidebar group, found {len(groups)}")
     rect = groups[0].rectangle()

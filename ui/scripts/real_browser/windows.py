@@ -34,7 +34,15 @@ def _is_invalid_window_handle(error):
 
 
 try:
-    from win_uia import invoke_control as _invoke_control, is_transient_uia_error
+    from win_uia import (
+        extract_rename_profile_names,
+        filter_cached_entries,
+        filter_settings_entries,
+        filter_tab_button_entries,
+        invoke_control as _invoke_control,
+        is_transient_uia_error,
+        match_specs,
+    )
 except ModuleNotFoundError:
     from pathlib import Path as _Path
     import sys as _sys
@@ -42,7 +50,15 @@ except ModuleNotFoundError:
     _dir = str(_Path(__file__).resolve().parent)
     if _dir not in _sys.path:
         _sys.path.insert(0, _dir)
-    from win_uia import invoke_control as _invoke_control, is_transient_uia_error
+    from win_uia import (
+        extract_rename_profile_names,
+        filter_cached_entries,
+        filter_settings_entries,
+        filter_tab_button_entries,
+        invoke_control as _invoke_control,
+        is_transient_uia_error,
+        match_specs,
+    )
 
 
 def _is_transient_uia_error(error):
@@ -127,6 +143,134 @@ REMOTE_SURFACE_CLASS = "ZanRemoteInputViewWin"
 REMOTE_MISS_BACKOFF_S = 0.5
 GW_OWNER = 4
 
+# Standard Microsoft UI Automation (UIAutomationClient.h) ABI constants.
+TREE_SCOPE_ELEMENT = 1
+TREE_SCOPE_CHILDREN = 2
+TREE_SCOPE_DESCENDANTS = 4
+UIA_BOUNDING_RECTANGLE_PROPERTY_ID = 30001
+UIA_CONTROL_TYPE_PROPERTY_ID = 30003
+UIA_NAME_PROPERTY_ID = 30005
+UIA_CLASS_NAME_PROPERTY_ID = 30012
+UIA_IS_OFFSCREEN_PROPERTY_ID = 30022
+_UNSET = object()
+
+
+class _UiaRuntime:
+    """Cached native IUIAutomation conditions and CacheRequests for one DesktopInput."""
+
+    def __init__(self, iuia_inst):
+        self.iuia = iuia_inst.iuia
+        self.known_control_types = dict(getattr(iuia_inst, "known_control_types", None) or {})
+        raw_ids = getattr(iuia_inst, "known_control_type_ids", None)
+        if raw_ids:
+            self.known_control_type_ids = dict(raw_ids)
+        else:
+            self.known_control_type_ids = {v: k for k, v in self.known_control_types.items()}
+        self.true_cond = self.iuia.CreateTrueCondition()
+        self.remote_surface_cond = self.iuia.CreatePropertyCondition(
+            UIA_CLASS_NAME_PROPERTY_ID, REMOTE_SURFACE_CLASS
+        )
+
+        class_req = self.iuia.CreateCacheRequest()
+        class_req.AddProperty(UIA_CLASS_NAME_PROPERTY_ID)
+        class_req.TreeScope = TREE_SCOPE_ELEMENT
+        self.class_name_cache_req = class_req
+
+        ctrl_req = self.iuia.CreateCacheRequest()
+        for prop_id in (
+            UIA_NAME_PROPERTY_ID,
+            UIA_CONTROL_TYPE_PROPERTY_ID,
+            UIA_IS_OFFSCREEN_PROPERTY_ID,
+            UIA_BOUNDING_RECTANGLE_PROPERTY_ID,
+        ):
+            ctrl_req.AddProperty(prop_id)
+        ctrl_req.TreeScope = TREE_SCOPE_ELEMENT
+        self.control_cache_req = ctrl_req
+
+
+def _load_uia_runtime():
+    try:
+        from pywinauto import uia_defines
+    except ImportError:
+        return None
+    iuia_cls = getattr(uia_defines, "IUIA", None)
+    if iuia_cls is None:
+        return None
+    try:
+        inst = iuia_cls()
+    except Exception:
+        return None
+    if getattr(inst, "iuia", None) is None:
+        return None
+    return _UiaRuntime(inst)
+
+
+def _com_element(wrapper):
+    info = getattr(wrapper, "element_info", None)
+    if info is None:
+        return None
+    elem = getattr(info, "element", None)
+    if elem is None or not callable(getattr(elem, "FindAll", None)):
+        return None
+    return elem
+
+
+def _iter_uia_array(arr):
+    if arr is None:
+        return
+    length = arr.Length
+    for idx in range(length):
+        elem = arr.GetElement(idx)
+        if elem is not None:
+            yield elem
+
+
+def _wrap_com_element(elem):
+    return UIAWrapper(UIAElementInfo(elem))
+
+
+def _find_remote_surfaces_via_children(wrapper):
+    children_fn = getattr(wrapper, "children", None)
+    if not callable(children_fn):
+        return []
+    try:
+        direct_children = children_fn()
+    except (COMError, ValueError, KeyError, ElementNotFoundError):
+        return []
+    found = []
+    for child in direct_children:
+        try:
+            info = getattr(child, "element_info", None)
+            if getattr(info, "class_name", None) == "InvarWebViewChild":
+                continue
+            found.extend(child.descendants(class_name=REMOTE_SURFACE_CLASS))
+        except (COMError, ValueError, KeyError, ElementNotFoundError):
+            continue
+    return found
+
+
+def _build_or_condition(iuia, conds):
+    cond = conds[0]
+    for extra in conds[1:]:
+        cond = iuia.CreateOrCondition(cond, extra)
+    return cond
+
+
+def _build_spec_condition(rt, label, control_type):
+    parts = []
+    if label is not None:
+        parts.append(rt.iuia.CreatePropertyCondition(UIA_NAME_PROPERTY_ID, label))
+    if control_type is not None:
+        ct_id = rt.known_control_types.get(control_type)
+        if ct_id is None:
+            return None
+        parts.append(rt.iuia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROPERTY_ID, ct_id))
+    if not parts:
+        return rt.true_cond
+    if len(parts) == 1:
+        return parts[0]
+    return rt.iuia.CreateAndCondition(parts[0], parts[1])
+
 
 def _has_window_owner(hwnd):
     get_window = getattr(win32gui, "GetWindow", None)
@@ -166,6 +310,123 @@ class DesktopInput:
         self._clock = clock
         self._remote_seen = set()
         self._remote_miss_until = {}
+        self._uia_rt = _UNSET
+
+    def _uia_runtime(self):
+        rt = getattr(self, "_uia_rt", _UNSET)
+        if rt is _UNSET:
+            rt = _load_uia_runtime()
+            self._uia_rt = rt
+        return rt
+
+    def _find_remote_surfaces(self, wrapper):
+        rt = self._uia_runtime()
+        com_elem = _com_element(wrapper) if rt is not None else None
+        if rt is not None and com_elem is not None:
+            surfaces = []
+            try:
+                arr = com_elem.FindAll(TREE_SCOPE_DESCENDANTS, rt.remote_surface_cond)
+                for elem in _iter_uia_array(arr):
+                    try:
+                        surfaces.append(_wrap_com_element(elem))
+                    except (COMError, ValueError, KeyError, ElementNotFoundError):
+                        continue
+            except (COMError, ValueError, KeyError, ElementNotFoundError):
+                surfaces = []
+            if surfaces:
+                return surfaces
+            # Invar's InvarWebViewChild WM_GETOBJECT provider truncates (or errors on)
+            # parent FindAll(TreeScope_Descendants) on Chrome_WidgetWin_1 (reported
+            # upstream to AFK-surf/invar); fall back to direct children and skip
+            # InvarWebViewChild so BrowserRootView's ZanRemoteInputViewWin is found.
+            find_cached = getattr(com_elem, "FindAllBuildCache", None)
+            if not callable(find_cached):
+                return _find_remote_surfaces_via_children(wrapper)
+            try:
+                children_arr = find_cached(
+                    TREE_SCOPE_CHILDREN, rt.true_cond, rt.class_name_cache_req
+                )
+            except (COMError, ValueError, KeyError, ElementNotFoundError):
+                return _find_remote_surfaces_via_children(wrapper)
+            found = []
+            try:
+                children = list(_iter_uia_array(children_arr))
+            except (COMError, ValueError, KeyError, ElementNotFoundError):
+                return _find_remote_surfaces_via_children(wrapper)
+            for child in children:
+                try:
+                    if child.CachedClassName == "InvarWebViewChild":
+                        continue
+                    sub_arr = child.FindAll(TREE_SCOPE_DESCENDANTS, rt.remote_surface_cond)
+                    for elem in _iter_uia_array(sub_arr):
+                        try:
+                            found.append(_wrap_com_element(elem))
+                        except (COMError, ValueError, KeyError, ElementNotFoundError):
+                            continue
+                except (COMError, ValueError, KeyError, ElementNotFoundError):
+                    continue
+            return found
+
+        surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
+        if surfaces:
+            return surfaces
+        return _find_remote_surfaces_via_children(wrapper)
+
+    def _query_cached_root(self, root, cond, *, require_nonempty_rect=True):
+        rt = self._uia_runtime()
+        if rt is None:
+            return None
+        com_elem = _com_element(root)
+        if com_elem is None:
+            return None
+        find_cached = getattr(com_elem, "FindAllBuildCache", None)
+        if not callable(find_cached):
+            return None
+        arr = find_cached(TREE_SCOPE_DESCENDANTS, cond, rt.control_cache_req)
+        raw_entries = [
+            (
+                elem.CachedName or "",
+                rt.known_control_type_ids.get(elem.CachedControlType),
+                bool(elem.CachedIsOffscreen),
+                elem.CachedBoundingRectangle,
+                elem,
+            )
+            for elem in _iter_uia_array(arr)
+        ]
+        return filter_cached_entries(
+            raw_entries, require_nonempty_rect=require_nonempty_rect
+        )
+
+    def _find_in_roots(self, roots, *, label=None, control_type=None, require_nonempty_rect=True):
+        rt = self._uia_runtime()
+        cond = _build_spec_condition(rt, label, control_type) if rt is not None else _UNSET
+        if cond is None:
+            return []
+        results = []
+        for root in roots:
+            if rt is not None:
+                cached = self._query_cached_root(
+                    root, cond, require_nonempty_rect=require_nonempty_rect
+                )
+                if cached is not None:
+                    results.extend(_wrap_com_element(elem) for _, _, elem in cached)
+                    continue
+            kwargs = {}
+            if label is not None:
+                kwargs["title"] = label
+            if control_type is not None and label is None:
+                kwargs["control_type"] = control_type
+            for el in root.descendants(**kwargs):
+                if control_type is not None and el.element_info.control_type != control_type:
+                    continue
+                if not el.is_visible():
+                    continue
+                if require_nonempty_rect:
+                    rect = el.rectangle()
+                    if rect.width() <= 0 or rect.height() <= 0:
+                        continue
+                results.append(el)
+        return results
 
     @property
     def require_remote(self):
@@ -249,37 +510,14 @@ class DesktopInput:
                     if top_hwnd in remote_seen or deadline is None or clock() >= deadline or check_remote_with_local:
                         wrapper = _wrap_hwnd(top_hwnd)
                         if wrapper is not None:
-                            descendants_failed = False
                             try:
-                                surfaces = wrapper.descendants(class_name=REMOTE_SURFACE_CLASS)
+                                surfaces = self._find_remote_surfaces(wrapper)
                             except (COMError, KeyError, ElementNotFoundError):
-                                descendants_failed = True
                                 if top_hwnd in remote_seen:
                                     continue
                                 if not handles:
                                     miss_until[top_hwnd] = clock() + REMOTE_MISS_BACKOFF_S
                                 surfaces = []
-                            if not surfaces and not descendants_failed:
-                                # Invar's InvarWebViewChild WM_GETOBJECT provider truncates parent
-                                # FindAll(TreeScope_Descendants) on Chrome_WidgetWin_1 (reported
-                                # upstream to AFK-surf/invar); fall back to direct children and skip
-                                # InvarWebViewChild so BrowserRootView's ZanRemoteInputViewWin is found.
-                                children_fn = getattr(wrapper, "children", None)
-                                if callable(children_fn):
-                                    try:
-                                        direct_children = children_fn()
-                                    except (COMError, KeyError, ElementNotFoundError):
-                                        direct_children = ()
-                                    found = []
-                                    for child in direct_children:
-                                        info = getattr(child, "element_info", None)
-                                        if getattr(info, "class_name", None) == "InvarWebViewChild":
-                                            continue
-                                        try:
-                                            found.extend(child.descendants(class_name=REMOTE_SURFACE_CLASS))
-                                        except (COMError, KeyError, ElementNotFoundError):
-                                            continue
-                                    surfaces = found
                             if surfaces:
                                 for surface in surfaces:
                                     rid = _remote_surface_runtime_id(surface)
@@ -380,10 +618,17 @@ class DesktopInput:
         return dict(foreground_pid=fg_pid, own_pid=self.pid,
                     windows=self.window_titles(), labels=self.labels())
 
+    def sidebar_groups(self, window):
+        return self._find_in_roots(
+            self.foreground_roots(window),
+            label="Sidebar",
+            control_type="Group",
+            require_nonempty_rect=False,
+        )
+
     def sidebar_buttons(self, label):
         window = win32gui.GetForegroundWindow()
-        groups = [el for root in self.foreground_roots(window)
-                  for el in root.descendants(title="Sidebar", control_type="Group") if el.is_visible()]
+        groups = self.sidebar_groups(window)
         if len(groups) > 1:
             raise RuntimeError("Ambiguous sidebar in foreground window")
         buttons = self.find(label, within=groups[0], buttons_only=True) if groups else []
@@ -391,8 +636,7 @@ class DesktopInput:
 
     def sidebar_tabs(self, label):
         window = win32gui.GetForegroundWindow()
-        groups = [el for root in self.foreground_roots(window)
-                  for el in root.descendants(title="Sidebar", control_type="Group") if el.is_visible()]
+        groups = self.sidebar_groups(window)
         if len(groups) > 1:
             raise RuntimeError("Ambiguous sidebar in foreground window")
         tabs = self.find(label, within=groups[0], control_type="TabItem") if groups else []
@@ -405,8 +649,7 @@ class DesktopInput:
         left, _, right, _ = win32gui.GetWindowRect(window)
         if right <= left:
             return None
-        groups = [el for root in self.foreground_roots(window)
-                  for el in root.descendants(title="Sidebar", control_type="Group") if el.is_visible()]
+        groups = self.sidebar_groups(window)
         if len(groups) != 1 or win32gui.GetForegroundWindow() != window:
             return None
         rect = groups[0].rectangle()
@@ -431,9 +674,9 @@ class DesktopInput:
                 return None
             try:
                 roots = self.foreground_roots(window)
-                fields = [el for root in roots
-                          for el in root.descendants(title="Address Bar", control_type="Edit")
-                          if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+                fields = self._find_in_roots(
+                    roots, label="Address Bar", control_type="Edit", require_nonempty_rect=True
+                )
                 if len(fields) > 1:
                     raise RuntimeError("Ambiguous address field in foreground window")
                 if not fields:
@@ -465,25 +708,51 @@ class DesktopInput:
         for attempt in range(3):
             window = win32gui.GetForegroundWindow()
             try:
-                panels = [el for root in self.foreground_roots(window)
-                          for el in root.descendants(title="Settings", control_type="Window") if el.is_visible()]
+                panels = self._find_in_roots(
+                    self.foreground_roots(window),
+                    label="Settings",
+                    control_type="Window",
+                    require_nonempty_rect=False,
+                )
                 if len(panels) != 1:
                     return None
                 panel = panels[0]
                 items = []
                 focus = value = None
-                for el in panel.descendants():
-                    role = el.element_info.control_type
-                    label = el.element_info.name
-                    if roles.get(label) != role or not el.is_visible():
-                        continue
-                    rect = el.rectangle()
-                    if rect.width() <= 0 or rect.height() <= 0:
-                        continue
-                    items.append((label, el))
-                    if role == "Edit":
-                        focus = el.element_info.element.CurrentHasKeyboardFocus
-                        value = self.field_value(el)
+                rt = self._uia_runtime()
+                cached = None
+                if rt is not None:
+                    role_conds = [
+                        cond
+                        for label, role in roles.items()
+                        if (cond := _build_spec_condition(rt, label, role)) is not None
+                    ]
+                    if role_conds:
+                        cached = self._query_cached_root(
+                            panel, _build_or_condition(rt.iuia, role_conds), require_nonempty_rect=True
+                        )
+                    else:
+                        cached = []
+                if cached is not None:
+                    for label, role, elem in filter_settings_entries(roles, cached):
+                        el = _wrap_com_element(elem)
+                        items.append((label, el))
+                        if role == "Edit":
+                            focus = el.element_info.element.CurrentHasKeyboardFocus
+                            value = self.field_value(el)
+                else:
+                    for el in panel.descendants():
+                        role = el.element_info.control_type
+                        label = el.element_info.name
+                        if roles.get(label) != role or not el.is_visible():
+                            continue
+                        rect = el.rectangle()
+                        if rect.width() <= 0 or rect.height() <= 0:
+                            continue
+                        items.append((label, el))
+                        if role == "Edit":
+                            focus = el.element_info.element.CurrentHasKeyboardFocus
+                            value = self.field_value(el)
                 if win32gui.GetForegroundWindow() == window:
                     return window, items, focus, value
                 return None
@@ -550,11 +819,31 @@ class DesktopInput:
         for spec in spec_list:
             label, _ = spec
             by_label.setdefault(label, []).append(spec)
+        rt = self._uia_runtime()
+        combined_cond = _UNSET
+        if rt is not None:
+            conds = [
+                cond
+                for label, want_type in spec_list
+                if (cond := _build_spec_condition(rt, label, want_type)) is not None
+            ]
+            combined_cond = _build_or_condition(rt.iuia, conds) if conds else None
         for attempt in range(3):
             try:
                 roots = self.roots() if within is None else [within]
                 results = {spec: [] for spec in spec_list}
+                if combined_cond is None:
+                    return results
                 for root in roots:
+                    if rt is not None:
+                        cached = self._query_cached_root(
+                            root, combined_cond, require_nonempty_rect=True
+                        )
+                        if cached is not None:
+                            matched_root = match_specs(spec_list, cached, wrap=_wrap_com_element)
+                            for spec, elems in matched_root.items():
+                                results[spec].extend(elems)
+                            continue
                     for el in root.descendants():
                         name = el.element_info.name
                         candidates = by_label.get(name)
@@ -584,9 +873,9 @@ class DesktopInput:
         for attempt in range(3):
             try:
                 roots = self.roots() if within is None else [within]
-                return [el for root in roots for el in root.descendants(title=label)
-                        if (want_type is None or el.element_info.control_type == want_type)
-                        and el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+                return self._find_in_roots(
+                    roots, label=label, control_type=want_type, require_nonempty_rect=True
+                )
             except (COMError, KeyError) as error:
                 if not _is_transient_uia_error(error) or attempt == 2:
                     raise
@@ -664,13 +953,13 @@ class DesktopInput:
 
         win32gui.EnumWindows(collect, None)
         for window in filter(None, map(_wrap_hwnd, handles)):
-            for field in window.descendants(title="Address and search bar", control_type="Edit"):
-                if not field.is_visible():
-                    continue
-                bounds = field.rectangle()
-                if bounds.width() <= 0 or bounds.height() <= 0:
-                    continue
-                center = bounds.mid_point()
+            for field in self._find_in_roots(
+                [window],
+                label="Address and search bar",
+                control_type="Edit",
+                require_nonempty_rect=True,
+            ):
+                center = field.rectangle().mid_point()
                 hit = self.desktop.from_point(center.x, center.y)
                 while hit is not None and hit.process_id() == self.pid:
                     if hit == field:
@@ -782,10 +1071,29 @@ class DesktopInput:
             raise
 
     def tab_buttons(self):
+        rt = self._uia_runtime()
+        tab_cond = _UNSET
+        if rt is not None:
+            conds = [
+                cond
+                for ct in ("TabItem", "Button")
+                if (cond := _build_spec_condition(rt, None, ct)) is not None
+            ]
+            tab_cond = _build_or_condition(rt.iuia, conds) if conds else None
         for attempt in range(3):
             try:
                 rows = []
+                if tab_cond is None:
+                    return rows
                 for group in self.find("Tabs"):
+                    if rt is not None:
+                        cached = self._query_cached_root(
+                            group, tab_cond, require_nonempty_rect=True
+                        )
+                        if cached is not None:
+                            for name, elem in filter_tab_button_entries(cached):
+                                rows.append((name, _wrap_com_element(elem)))
+                            continue
                     for el in group.descendants():
                         if el.element_info.control_type not in ("TabItem", "Button"):
                             continue
@@ -820,14 +1128,27 @@ class DesktopInput:
 
     def rename_profile_names(self):
         prefix = "Rename Profile "
+        rt = self._uia_runtime()
+        btn_cond = _build_spec_condition(rt, None, "Button") if rt is not None else _UNSET
         for attempt in range(3):
             try:
-                return [
-                    el.window_text()[len(prefix):]
-                    for root in self.roots()
-                    for el in root.descendants(control_type="Button")
-                    if el.is_visible() and el.window_text().startswith(prefix)
-                ]
+                if btn_cond is None:
+                    return []
+                names = []
+                for root in self.roots():
+                    if rt is not None:
+                        cached = self._query_cached_root(
+                            root, btn_cond, require_nonempty_rect=False
+                        )
+                        if cached is not None:
+                            names.extend(extract_rename_profile_names(cached, prefix=prefix))
+                            continue
+                    names.extend(
+                        el.window_text()[len(prefix):]
+                        for el in root.descendants(control_type="Button")
+                        if el.is_visible() and el.window_text().startswith(prefix)
+                    )
+                return names
             except (COMError, KeyError) as error:
                 if attempt == 2 or not _is_transient_uia_error(error):
                     raise

@@ -24,7 +24,7 @@ def check_pages(browser, until, *, settings=False):
     def menu_item(label):
         def find():
             # A toolbar button and a menu item can both be called Extensions.
-            items = [el for el in browser.desktop.find(label) if el.element_info.control_type == "MenuItem"]
+            items = browser.desktop.find(label, control_type="MenuItem")
             if len(items) > 1:
                 raise AssertionError(f"The open menu has duplicate {label} commands")
             return items[0] if items else None
