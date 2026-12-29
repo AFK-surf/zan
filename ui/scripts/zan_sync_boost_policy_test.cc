@@ -270,17 +270,27 @@ void TestHostNormalizationAndLegacyMapping() {
             res_leg_rem.tombstones[0].deleted_at_ms == now - kDayMs + 10);
 
   // Single-label legacy host (e.g. "printer"): NOT confirmable alone, but
-  // migrated when verified by a same-batch live entry `{id:"printer",
-  // domain:"printer"}`; UUID and "b-t" remain unmigrated.
+  // migrated when corroborated by a live entry (legacy OR already hashed ID);
+  // UUID, invalid hosts, and uncorroborated "b-t" remain unmigrated.
   const std::string h_pr = zan::BoostSyncIdForHost("printer");
   ZAN_CHECK(!zan::IsConfirmableLegacyBoostHostId("printer"));
   ZAN_CHECK(zan::CanonicalizeBoostTombstoneId("printer").empty());
+  ZAN_CHECK(zan::IsSingleLabelLegacyBoostHostCandidate("printer"));
+  ZAN_CHECK(zan::IsSingleLabelLegacyBoostHostCandidate("my-nas-01"));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate("localhost"));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate("x.test"));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate(h_pr));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate(kUuid));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate("PRINTER"));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate("printer:8080"));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate("bad..host"));
+  ZAN_CHECK(!zan::IsSingleLabelLegacyBoostHostCandidate("javascript:alert(1)"));
   auto res_pr = zan::ResolveSyncBoostMerge(
       {},
       {MakeTomb("printer", now - 200, now - 200),
        MakeTomb(kUuid, now - 200, now - 200),
        MakeTomb("b-t", now - 200, now - 200)},
-      {MakeLive("printer", "printer", now - 300, "p{}", "P", true, true)}, now,
+      {MakeLive(h_pr, "printer", now - 300, "p{}", "P", true, true)}, now,
       false);
   CheckInvariants(res_pr, now);
   ZAN_CHECK(res_pr.winners.empty());
@@ -289,6 +299,21 @@ void TestHostNormalizationAndLegacyMapping() {
   ZAN_CHECK(pr_tids.size() == 3 && pr_tids.contains(h_pr) &&
             !pr_tids.contains("printer") && pr_tids.contains(kUuid) &&
             pr_tids.contains("b-t"));
+
+  // Remote single-label legacy tombstone suppresses older local live Boost
+  // (even when local live already uses hashed ID), while uncorroborated
+  // remote single-label / UUID tombstones are dropped.
+  auto res_pr_rem = zan::ResolveSyncBoostMerge(
+      {MakeLive(h_pr, "printer", now - 300, "p{}")}, {},
+      {MakeTomb("printer", now - 200, now - 200, true),
+       MakeTomb("orphan", now - 200, now - 200, true),
+       MakeTomb(kUuid, now - 200, now - 200, true)},
+      now, false);
+  CheckInvariants(res_pr_rem, now);
+  ZAN_CHECK(res_pr_rem.winners.empty());
+  ZAN_CHECK(res_pr_rem.tombstones.size() == 1 &&
+            res_pr_rem.tombstones[0].id == h_pr &&
+            res_pr_rem.tombstones[0].deleted_at_ms == now - 200);
 }
 
 void TestAssociativity1MsSameMsAndDistinctHosts() {

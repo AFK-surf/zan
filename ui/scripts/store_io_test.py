@@ -2024,6 +2024,20 @@ int main() {
     const D c_abs{{"host", "tie.test"}, {"updated_at_ms", 50.0}}, c_emp{{"host", "tie.test"}, {"customCss", ""}, {"updated_at_ms", 50.0}}, n_emp{{"host", "tie.test"}, {"name", ""}, {"updated_at_ms", 50.0}};
     auto exp_j = [](const D& a, const D& b) { return *base::WriteJson(D{{"b", zan::sync_data_test::ExportLwwCollection(L{a.Clone(), b.Clone()}, D{}, "boosts")}}); };
     Expect(zap_cleared && exp_j(c_abs, c_emp) == exp_j(c_emp, c_abs) && exp_j(c_abs, n_emp) == exp_j(n_emp, c_abs), "Zap merge has empty customCss and absent-vs-empty Boost export dedup is order-independent");
+    // #1738: single-label legacy Boost tombstone alias bidirectional regression across PrepareSyncInboxSpacesPatch -> MergeSyncedSpacesOnIo.
+    auto p1738 = [&](L bl) { return zan::sync_data_test::PrepareSyncInboxSpacesPatch(D{{"updated_at_ms", kSyncNow}, {"spaces", L{}}, {"favorites", L{}}, {"folders", L{}}, {"pinnedTabs", L{}}, {"archivedTabs", L{}}, {"boosts", std::move(bl)}}); };
+    const std::string h_pr = zan::BoostSyncIdForHost("printer");
+    auto pr1_d = mk_dir("sync_1738_loc_tomb"), pr2_d = mk_dir("sync_1738_rem_tomb"), pr3_d = mk_dir("sync_1738_same_batch"); Store spr1, spr2, spr3;
+    put_j(pr1_d / "profiles" / "Default.json", D{{"syncTombstones", D{{"boosts", L{D{{"id", "printer"}, {"updated_at_ms", kSyncNow - 100.0}, {"deleted_at_ms", kSyncNow - 100.0}}}}}}});
+    const auto p1 = p1738(L{D{{"id", "printer"}, {"domain", "printer"}, {"css", "old{}"}, {"updated_at_ms", kSyncNow - 200.0}}});
+    Expect(p1 && spr1.MergeSyncedSpacesOnIo(base::FilePath(pr1_d), "Default", p1->Clone(), nullptr).ok && (!spr1.io_profiles_["Default"].FindList("boosts") || spr1.io_profiles_["Default"].FindList("boosts")->empty()) && zan::TextOf((*spr1.io_profiles_["Default"].FindDict("syncTombstones")->FindList("boosts"))[0], "id") == h_pr && ReadFileText(pr1_d / "profiles" / "Default.json").find("__boost_") == string::npos, "local printer@20 legacy tomb suppresses remote printer@10 live via PrepareSyncInboxSpacesPatch without internal field leak");
+    put_j(pr2_d / "profiles" / "Default.json", D{{"boosts", L{D{{"id", "printer"}, {"host", "printer"}, {"customCss", "old{}"}, {"updated_at_ms", kSyncNow - 200.0}}}}});
+    const auto p2 = p1738(L{D{{"id", "printer"}, {"updated_at_ms", kSyncNow - 100.0}, {"deleted_at_ms", kSyncNow - 100.0}}, D{{"id", kUuid}, {"updated_at_ms", kSyncNow - 100.0}, {"deleted_at_ms", kSyncNow - 100.0}}, D{{"id", "bad..host"}, {"updated_at_ms", kSyncNow - 100.0}, {"deleted_at_ms", kSyncNow - 100.0}}, D{{"id", "javascript:alert(1)"}, {"updated_at_ms", kSyncNow - 100.0}, {"deleted_at_ms", kSyncNow - 100.0}}});
+    const auto* pr2_t = (p2 && spr2.MergeSyncedSpacesOnIo(base::FilePath(pr2_d), "Default", p2->Clone(), nullptr).ok) ? spr2.io_profiles_["Default"].FindDict("syncTombstones")->FindList("boosts") : nullptr;
+    Expect(p2 && !p2->FindList("boosts") && spr2.io_profiles_["Default"].FindList("boosts")->empty() && pr2_t && pr2_t->size() == 1 && zan::TextOf((*pr2_t)[0], "id") == h_pr && ReadFileText(pr2_d / "profiles" / "Default.json").find("__boost_") == string::npos && ReadFileText(pr2_d / "profiles" / "Default.json").find(kUuid) == string::npos, "remote printer@20 legacy tomb deletes local printer@10 live and rejects UUID/invalid host tombs with clean disk JSON");
+    const auto p3 = p1738(L{D{{"id", "printer"}, {"updated_at_ms", kSyncNow - 100.0}, {"deleted_at_ms", kSyncNow - 100.0}}, D{{"id", "printer"}, {"domain", "printer"}, {"css", "old{}"}, {"updated_at_ms", kSyncNow - 200.0}}});
+    const auto* pr3_t = (p3 && spr3.MergeSyncedSpacesOnIo(base::FilePath(pr3_d), "Default", p3->Clone(), nullptr).ok) ? spr3.io_profiles_["Default"].FindDict("syncTombstones")->FindList("boosts") : nullptr;
+    Expect(p3 && (!spr3.io_profiles_["Default"].FindList("boosts") || spr3.io_profiles_["Default"].FindList("boosts")->empty()) && pr3_t && pr3_t->size() == 1 && zan::TextOf((*pr3_t)[0], "id") == h_pr && ReadFileText(pr3_d / "profiles" / "Default.json").find("__boost_") == string::npos, "same-batch inbox printer@20 legacy tomb beats printer@10 live with clean disk JSON");
     auto ls_dir = mk_dir("sync_last_space_guard"), cs_dir = mk_dir("sync_cascade_lower_bound"), ren_dir = mk_dir("sync_reorder_restart_order"), rb_dir = mk_dir("sync_prepend_no_order"), df_dir = mk_dir("sync_merge_double_fault"); Store sls, scasc, sren1, sren2, smdf;
     put_j(ls_dir / "global.json", D{{"spaces", L{mk_sp("sp-only", "Default", "Only", kSyncNow - 5000.0)}}});
     Expect(sls.MergeSyncedSpacesOnIo(base::FilePath(ls_dir), "Default", D{{"spaces", L{mk_tb("sp-only", kSyncNow, kSyncNow)}}}, nullptr).ok && sls.io_global_.FindList("spaces")->size() == 1 && (*sls.io_global_.FindList("spaces"))[0].GetDict().FindDouble("updated_at_ms").value_or(0.0) == kSyncNow - 5000.0, "last-space safeguard keeps sole space without bumping updated_at_ms");
@@ -2174,38 +2188,19 @@ int main() {
     base::FilePath fav_rt(fav_dir), full_rt(full_dir), seq_rt(seq_dir); Store sfav, sfull, sseq;
     auto fav_row = [&](const char* id, const char* u) { return D{{"id", id}, {"url", u}, {"updated_at_ms", kSyncNow}}; };
     auto fav_op = [&](Store& st, const base::FilePath& rt, D op) { return st.WriteProfileOnIo(rt, "Default", D{{"__ops", D{{"favorites", std::move(op)}}}}); };
-    auto fav_pin = [&](D pin_op, const char* rm_id = "f-1") {
-      return sfav.DispatchWriteReply("Default", sfav.WriteProfileOnIo(fav_rt, "Default", D{{"__ops", D{{"favorites", D{{"remove", L{rm_id}}}}, {"pinnedTabs", std::move(pin_op)}}}}));
-    };
-    auto fav_ids = [](Store& st) {
-      std::string out;
-      if (const L* l = st.io_profiles_["Default"].FindList("favorites")) for (const auto& v : *l) { if (!out.empty()) out += ","; out += zan::TextOf(v, "id"); }
-      return out;
-    };
+    auto fav_pin = [&](D pin_op, const char* rm_id = "f-1") { return sfav.DispatchWriteReply("Default", sfav.WriteProfileOnIo(fav_rt, "Default", D{{"__ops", D{{"favorites", D{{"remove", L{rm_id}}}}, {"pinnedTabs", std::move(pin_op)}}}})); };
+    auto fav_ids = [](Store& st) { std::string out; if (const L* l = st.io_profiles_["Default"].FindList("favorites")) for (const auto& v : *l) { if (!out.empty()) out += ","; out += zan::TextOf(v, "id"); } return out; };
     put_j(fav_dir / "global.json", D{{"spaces", L{D{{"id", "sp-live"}, {"profileId", "Default"}, {"name", "L"}}}}});
-    put_j(fav_dir / "profiles" / "Default.json", D{
-        {"favorites", L{fav_row("f-0", "https://f0.test"), fav_row("f-1", "https://f1.test"), fav_row("f-2", "https://f2.test")}},
-        {"syncTombstones", D{{"pinnedTabs", L{D{{"id", "p-tomb"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}},
-                             {"favorites", L{D{{"id", "f-sat"}, {"updated_at_ms", 0.0}, {"deleted_at_ms", kMaxSafe}}}}}}});
-    auto fav_rm1 = fav_op(sfav, fav_rt, D{{"remove", L{"f-1"}}});
-    const L* rmi = fav_rm1.effective_patch.FindList("__removedItems_favorites");
-    const D* rmt = fav_rm1.effective_patch.FindDict("__removedTombstone_favorites"), *ft1 = rmt ? rmt->FindDict("f-1") : nullptr;
-    const D* rmp = fav_rm1.effective_patch.FindDict("__removedPrevId_favorites"), *rmx = fav_rm1.effective_patch.FindDict("__removedIndex_favorites");
+    put_j(fav_dir / "profiles" / "Default.json", D{{"favorites", L{fav_row("f-0", "https://f0.test"), fav_row("f-1", "https://f1.test"), fav_row("f-2", "https://f2.test")}}, {"syncTombstones", D{{"pinnedTabs", L{D{{"id", "p-tomb"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}}, {"favorites", L{D{{"id", "f-sat"}, {"updated_at_ms", 0.0}, {"deleted_at_ms", kMaxSafe}}}}}}});
+    auto fav_rm1 = fav_op(sfav, fav_rt, D{{"remove", L{"f-1"}}}); const L* rmi = fav_rm1.effective_patch.FindList("__removedItems_favorites"); const D* rmt = fav_rm1.effective_patch.FindDict("__removedTombstone_favorites"), *ft1 = rmt ? rmt->FindDict("f-1") : nullptr; const D* rmp = fav_rm1.effective_patch.FindDict("__removedPrevId_favorites"), *rmx = fav_rm1.effective_patch.FindDict("__removedIndex_favorites");
     Expect(fav_rm1.ok && rmi && rmi->size() == 1 && zan::TextOf((*rmi)[0], "url") == "https://f1.test" && ft1 && ft1->FindDouble("deleted_at_ms").value_or(0.0) > 0.0 && ft1->contains("updated_at_ms") && rmp && *rmp->FindString("f-1") == "f-0" && rmx && rmx->FindInt("f-1") == 1, "favorites remove returns item, tomb, prevId, index");
     put_j(seq_dir / "profiles" / "Default.json", D{{"favorites", L{fav_row("a", "https://a.test"), fav_row("b", "https://b.test"), fav_row("c", "https://c.test")}}});
-    auto rseq = fav_op(sseq, seq_rt, D{{"remove", L{"a", "b"}}});
-    const D* sprev = rseq.effective_patch.FindDict("__removedPrevId_favorites"), *sidx = rseq.effective_patch.FindDict("__removedIndex_favorites");
+    auto rseq = fav_op(sseq, seq_rt, D{{"remove", L{"a", "b"}}}); const D* sprev = rseq.effective_patch.FindDict("__removedPrevId_favorites"), *sidx = rseq.effective_patch.FindDict("__removedIndex_favorites");
     Expect(rseq.ok && sprev && *sprev->FindString("a") == "" && *sprev->FindString("b") == "" && sidx && sidx->FindInt("a") == 0 && sidx->FindInt("b") == 1 && sseq.io_profiles_["Default"].FindList("favorites")->size() == 1, "first-item and consecutive favorites remove emit exact prevId and index");
-    int wc0 = base::g_write_call_count; const uint64_t ver0 = sfav.version_; const size_t ev0 = sfav.change_callbacks_.events.size();
-    auto f_bad = fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", "bad"}});
-    D bad_t{{"deleted_at_ms", ft1->FindDouble("deleted_at_ms").value_or(0.0) + 1.0}, {"updated_at_ms", ft1->FindDouble("updated_at_ms").value_or(0.0)}};
-    auto f_mis = sfav.DispatchWriteReply("Default", fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", bad_t.Clone()}, {"patch", L{}}, {"order", L{"f-2", "f-0"}}}));
-    auto f_abs = fav_op(sfav, fav_rt, D{{"upsert", L{fav_row("f-none", "https://n.test")}}, {"ifTombstone", ft1->Clone()}});
-    auto f_sat = fav_op(sfav, fav_rt, D{{"upsert", L{fav_row("f-sat", "https://s.test")}}, {"ifTombstone", D{{"deleted_at_ms", kMaxSafe}, {"updated_at_ms", 0.0}}}});
-    const L* fl0 = sfav.io_profiles_["Default"].FindList("favorites");
+    int wc0 = base::g_write_call_count; const uint64_t ver0 = sfav.version_; const size_t ev0 = sfav.change_callbacks_.events.size(); auto f_bad = fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", "bad"}}); D bad_t{{"deleted_at_ms", ft1->FindDouble("deleted_at_ms").value_or(0.0) + 1.0}, {"updated_at_ms", ft1->FindDouble("updated_at_ms").value_or(0.0)}};
+    auto f_mis = sfav.DispatchWriteReply("Default", fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", bad_t.Clone()}, {"patch", L{}}, {"order", L{"f-2", "f-0"}}})); auto f_abs = fav_op(sfav, fav_rt, D{{"upsert", L{fav_row("f-none", "https://n.test")}}, {"ifTombstone", ft1->Clone()}}); auto f_sat = fav_op(sfav, fav_rt, D{{"upsert", L{fav_row("f-sat", "https://s.test")}}, {"ifTombstone", D{{"deleted_at_ms", kMaxSafe}, {"updated_at_ms", 0.0}}}}); const L* fl0 = sfav.io_profiles_["Default"].FindList("favorites");
     Expect(!f_bad.ok && f_bad.error == "invalid_if_tombstone" && f_mis->ok && f_abs.ok && f_sat.ok && base::g_write_call_count == wc0 && sfav.version_ == ver0 && sfav.change_callbacks_.events.size() == ev0 && fl0->size() == 2 && zan::TextOf((*fl0)[0], "id") == "f-0" && zan::TextOf((*fl0)[1], "id") == "f-2", "favorites ifTombstone rejects bad/mismatch+patch[]+order/absent/saturated (0 writes)");
-    auto f_ok = fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", ft1->Clone()}, {"order", L{"f-0", "f-1", "f-2"}}});
-    Expect(f_ok.ok && f_ok.wrote_profile && zan::TextOf((*sfav.io_profiles_["Default"].FindList("favorites"))[1], "id") == "f-1", "matching favorites ifTombstone restores f-1 in original slot");
+    auto f_ok = fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", ft1->Clone()}, {"order", L{"f-0", "f-1", "f-2"}}}); Expect(f_ok.ok && f_ok.wrote_profile && zan::TextOf((*sfav.io_profiles_["Default"].FindList("favorites"))[1], "id") == "f-1", "matching favorites ifTombstone restores f-1 in original slot");
     L twelve; for (int i = 0; i < 12; ++i) twelve.Append(fav_row(("ff-" + std::to_string(i)).c_str(), "https://ff.test"));
     put_j(full_dir / "profiles" / "Default.json", D{{"favorites", std::move(twelve)}, {"syncTombstones", D{{"favorites", L{D{{"id", "f-old"}, {"deleted_at_ms", 5000.0}, {"updated_at_ms", 4000.0}}}}}}});
     int wcf = base::g_write_call_count;
