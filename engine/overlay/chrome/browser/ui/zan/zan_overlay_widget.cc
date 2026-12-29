@@ -2116,7 +2116,7 @@ void ZanOverlayWidget::FocusInvarSurface(bool request_view_focus) {
   // On Windows remote surfaces, `ZanRemoteInputViewWin` is a child `views::View`
   // of `invar_host_`. Focusing `invar_host_` first steals Views focus from the
   // remote input view, causing a spurious `OnBlur -> OnFocus` cycle.
-  skip_host_request_focus = WinNativeSurfaceHandle::FromRaw(nv).is_remote();
+  skip_host_request_focus = WinNativeSurfaceHandle::FromRaw(nv).is_valid();
 #endif
   if (request_view_focus && !skip_host_request_focus &&
       !invar_host_->HasFocus()) {

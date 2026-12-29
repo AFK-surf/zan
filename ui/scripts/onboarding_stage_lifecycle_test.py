@@ -874,7 +874,6 @@ struct HWND__ {{
   UINT_PTR timer_id = 0;
   int set_timer_calls = 0;
   int kill_timer_calls = 0;
-  int mouse_move_msgs = 0;
 }};
 
 using FakeHwnd = HWND__;
@@ -887,14 +886,7 @@ constexpr LONG_PTR WS_EX_LAYERED = 0x00080000L;
 constexpr LONG_PTR WS_EX_NOREDIRECTIONBITMAP = 0x00200000L;
 constexpr DWORD LWA_ALPHA = 0x00000002u;
 constexpr UINT WM_TIMER = 0x0113u;
-constexpr UINT WM_MOUSEMOVE = 0x0200u;
 constexpr int VK_LBUTTON = 0x01;
-
-inline LPARAM MAKELPARAM(short lo, short hi) {{
-  return static_cast<LPARAM>(
-      (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16) |
-      static_cast<uint16_t>(lo));
-}}
 
 static bool g_fail_set_timer = false;
 static bool g_screen_win_available = true;
@@ -959,14 +951,6 @@ static SHORT GetAsyncKeyState(int vk) {{
   if (vk == VK_LBUTTON && g_lbutton_down)
     return static_cast<SHORT>(0x8000);
   return 0;
-}}
-
-static BOOL ScreenToClient(HWND h, POINT*) {{ return h && h->valid ? 1 : 0; }}
-
-static BOOL PostMessageW(HWND h, UINT msg, WPARAM, LPARAM) {{
-  if (h && msg == WM_MOUSEMOVE)
-    ++h->mouse_move_msgs;
-  return 1;
 }}
 
 namespace base {{

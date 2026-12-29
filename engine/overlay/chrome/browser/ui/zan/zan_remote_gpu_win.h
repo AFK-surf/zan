@@ -1,12 +1,12 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_GPU_WIN_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_GPU_WIN_H_
 
+#include <climits>
 #include <cstdint>
 
 #include "base/callback_list.h"
 #include "base/functional/callback_forward.h"
 
-struct HWND__;
 struct ZanWebViewApi;
 
 namespace views {
@@ -22,46 +22,33 @@ class ZanInvarLoader;
 // with Win32 HWND values (32-bit user handle table indices).
 inline constexpr uintptr_t kWinRemoteHandleMask = uintptr_t{0x5A414E52u} << 32;
 
-// Zero-overhead strongly-typed wrapper around Windows surface native handles
-// (`void*`) that can hold either a real local Win32 `HWND`, a tagged remote
-// `'ZANR'` surface handle, or `nullptr`. Centralizes tag decoding so a remote
-// tagged handle can never leak into a Win32 `HWND` API.
+// Zero-overhead strongly-typed wrapper around Windows Remote GPU surface
+// handles (`void*`). Only valid `'ZANR'`-tagged positive surface IDs decode as
+// valid; `nullptr`, forged zero-ID masks, and untagged pointers decode as null.
 class WinNativeSurfaceHandle {
  public:
   constexpr WinNativeSurfaceHandle() = default;
 
-  static WinNativeSurfaceHandle FromRaw(void* raw) {
-    return WinNativeSurfaceHandle(raw);
+  static WinNativeSurfaceHandle FromRaw(const void* raw) {
+    return WinNativeSurfaceHandle(RemoteSurfaceIdFromRaw(raw));
   }
 
   static WinNativeSurfaceHandle FromRemoteSurfaceId(int32_t sid) {
-    return WinNativeSurfaceHandle(
-        sid > 0 ? reinterpret_cast<void*>(
-                      kWinRemoteHandleMask |
-                      static_cast<uintptr_t>(static_cast<uint32_t>(sid)))
-                : nullptr);
+    return WinNativeSurfaceHandle(sid > 0 ? sid : 0);
   }
 
-  bool is_null() const { return bits_ == 0; }
+  constexpr bool is_null() const { return surface_id_ <= 0; }
+  constexpr bool is_valid() const { return surface_id_ > 0; }
+  constexpr explicit operator bool() const { return is_valid(); }
 
-  bool is_remote() const {
-    return IsRemoteBits(bits_);
-  }
+  constexpr int32_t remote_surface_id() const { return surface_id_; }
 
-  int32_t remote_surface_id() const {
-    return RemoteSurfaceIdFromBits(bits_);
-  }
-
-  void* raw_handle() const { return reinterpret_cast<void*>(bits_); }
-
-  void* local_raw_handle() const {
-    return (is_null() || is_remote()) ? nullptr : raw_handle();
-  }
-
-  // On Windows, `HWND` is `::HWND__*`; in offline mock harnesses where `HWND`
-  // is `void*`, `::HWND__*` converts implicitly without pulling `<windows.h>`.
-  ::HWND__* local_hwnd() const {
-    return static_cast<::HWND__*>(local_raw_handle());
+  void* raw_handle() const {
+    return surface_id_ > 0
+               ? reinterpret_cast<void*>(
+                     kWinRemoteHandleMask |
+                     static_cast<uintptr_t>(static_cast<uint32_t>(surface_id_)))
+               : nullptr;
   }
 
   static bool IsRemoteRaw(const void* raw) {
@@ -73,12 +60,13 @@ class WinNativeSurfaceHandle {
   }
 
  private:
-  explicit WinNativeSurfaceHandle(void* raw)
-      : bits_(reinterpret_cast<uintptr_t>(raw)) {}
+  explicit constexpr WinNativeSurfaceHandle(int32_t surface_id)
+      : surface_id_(surface_id > 0 ? surface_id : 0) {}
 
   static constexpr bool IsRemoteBits(uintptr_t bits) {
+    const uint32_t low = static_cast<uint32_t>(bits & 0xFFFFFFFFu);
     return (bits & (uintptr_t{0xFFFFFFFFu} << 32)) == kWinRemoteHandleMask &&
-           (bits & 0xFFFFFFFFu) != 0u;
+           low >= 1u && low <= static_cast<uint32_t>(INT32_MAX);
   }
 
   static constexpr int32_t RemoteSurfaceIdFromBits(uintptr_t bits) {
@@ -87,7 +75,7 @@ class WinNativeSurfaceHandle {
     return static_cast<int32_t>(bits & 0xFFFFFFFFu);
   }
 
-  uintptr_t bits_ = 0;
+  int32_t surface_id_ = 0;
 };
 
 inline void* MakeWinRemoteNativeHandle(int32_t sid) {

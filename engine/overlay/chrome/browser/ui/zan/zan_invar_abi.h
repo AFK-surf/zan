@@ -9,7 +9,9 @@ extern "C" {
 #endif
 
 // Versioned C ABI boundary between Chromium's Zan C++ host and the native GPU
-// Pion + Invar shell cdylib (`libzan_invar_shell.dylib` / `zan_invar_shell.dll`).
+// Pion + Invar Remote GPU UI library (`libzan_remote.dylib` / `zan_remote.dll`,
+// paired with `libzan_invar_gpu.dylib` / `zan_invar_gpu.dll` in the GPU
+// process).
 //
 // Hard invariants:
 // 1. Threading: EVERY exported function and EVERY host vtable callback runs

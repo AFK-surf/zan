@@ -11,6 +11,8 @@ namespace zan {
 
 inline constexpr char kDisableZanShellSwitch[] = "disable-zan-shell";
 #if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
+// Retired on macOS and Windows under ADR-017; retained for non-Mac/non-Win
+// local shell loaders.
 inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
 #endif
 #if BUILDFLAG(IS_WIN)
@@ -34,7 +36,6 @@ bool IsRailInPlaceDevEnabled();
 base::FilePath GetInvarLibraryPath();
 #endif
 #if BUILDFLAG(IS_WIN)
-bool HasExplicitRemoteLibSwitch();
 WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
                                            const base::FilePath& gpu_dll,
                                            bool gpu_compositing_available);

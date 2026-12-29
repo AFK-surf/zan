@@ -692,7 +692,6 @@ source_set("zan") {
       "zan_remote_surface_win.h",
       "zan_remote_win_api.h",
       "zan_texture_embed_policy.h",
-      "zan_win_flyout_region.h",
       "zan_window_group_win.cc",
     ]
     deps += [

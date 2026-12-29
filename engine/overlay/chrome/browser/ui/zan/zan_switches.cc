@@ -57,10 +57,9 @@ bool IsRailInPlaceDevEnabled() {
 #if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
 base::FilePath GetInvarLibraryPath() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
-  if (cmd->HasSwitch(kZanInvarLibSwitch)) {
+  if (cmd && cmd->HasSwitch(kZanInvarLibSwitch)) {
     return cmd->GetSwitchValuePath(kZanInvarLibSwitch);
   }
-
   base::FilePath exe_dir;
   if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
     return base::FilePath();
@@ -70,11 +69,6 @@ base::FilePath GetInvarLibraryPath() {
 #endif
 
 #if BUILDFLAG(IS_WIN)
-bool HasExplicitRemoteLibSwitch() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return cmd && cmd->HasSwitch(kZanRemoteLibSwitch);
-}
-
 WinRemoteEnvConfig BuildWinRemoteEnvConfig(const base::FilePath& remote_dll,
                                            const base::FilePath& gpu_dll,
                                            bool gpu_compositing_available) {

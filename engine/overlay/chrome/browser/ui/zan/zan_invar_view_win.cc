@@ -56,7 +56,7 @@ LRESULT CALLBACK ZanPeekRailParentClickThroughSubclassProc(
 void SetInvarPopupShortcutTarget(void* native_view,
                                  base::RepeatingCallback<void*()> target) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     SetWinRemotePopupShortcutTarget(handle.remote_surface_id(),
                                     std::move(target));
   }
@@ -68,7 +68,7 @@ void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* /*host*/) {}
 
 void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     SetWinRemoteBlurCallback(handle.remote_surface_id(), std::move(blur));
   }
 }
@@ -77,7 +77,7 @@ void SetInvarPointerGestureCallbackPlatform(
     void* native_view,
     base::RepeatingCallback<void(bool left_down)> callback) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     SetWinRemotePointerGestureCallback(handle.remote_surface_id(),
                                        std::move(callback));
   }
@@ -85,7 +85,7 @@ void SetInvarPointerGestureCallbackPlatform(
 
 void SetInvarChildTopResizePassthroughDip(void* native_view, int dip) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     SetWinRemoteTopResizePassthroughDip(handle.remote_surface_id(), dip);
   }
 }
@@ -96,7 +96,7 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    uint64_t /*vsync_surface_key*/,
                                    bool /*wrap_shadow_room_passthrough*/) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (!host || !handle.is_remote()) {
+  if (!host || !handle.is_valid()) {
     return false;
   }
   return AttachWinRemoteSurfaceView(host, handle.remote_surface_id(),
@@ -113,7 +113,7 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        int /*caption_width_dip*/,
                                        int /*caption_height_dip*/) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (!host || !handle.is_remote()) {
+  if (!host || !handle.is_valid()) {
     return;
   }
   SyncWinRemoteSurfaceBounds(host, handle.remote_surface_id());
@@ -122,7 +122,7 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
 void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
                                 void* native_view) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (!host || !handle.is_remote()) {
+  if (!host || !handle.is_valid()) {
     return;
   }
   SyncWinRemoteSurfaceBounds(host, handle.remote_surface_id());
@@ -133,7 +133,7 @@ WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
     void* native_view) {
   WinFlyoutPresentProbeState state;
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (!host || !handle.is_remote()) {
+  if (!host || !handle.is_valid()) {
     return state;
   }
   views::Widget* widget = host->GetWidget();
@@ -149,13 +149,9 @@ WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
 
 bool PrepareHiddenFlyoutChildHwndPlatform(
     views::NativeViewHost* /*host*/,
-    void* native_view,
+    void* /*native_view*/,
     int32_t /*surface_id*/,
     zan_invar_set_bounds_fn /*set_bounds_fn*/) {
-  const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
-    return false;
-  }
   return false;
 }
 
@@ -185,7 +181,7 @@ bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
 
 bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     return WinRemoteSurfaceMounted(host, handle.remote_surface_id());
   }
   return false;
@@ -210,7 +206,7 @@ void SetSidebarShadowRoomPassthroughPlatform(views::NativeViewHost* /*host*/,
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     DetachWinRemoteSurfaceView(host, handle.remote_surface_id());
   }
 }
@@ -218,14 +214,14 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     FocusWinRemoteSurface(host, handle.remote_surface_id());
   }
 }
 
 bool InvarNativeViewHasFocusPlatform(void* native_view) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     return WinRemoteSurfaceHasFocus(handle.remote_surface_id());
   }
   return false;
@@ -233,7 +229,7 @@ bool InvarNativeViewHasFocusPlatform(void* native_view) {
 
 bool PointerStartedInSidebarPlatform(void* native_view, bool keyboard) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     return WinRemotePointerStartedInSidebar(handle.remote_surface_id(),
                                             keyboard);
   }
@@ -242,14 +238,14 @@ bool PointerStartedInSidebarPlatform(void* native_view, bool keyboard) {
 
 void NotePopupPointerRequestPlatform(void* native_view) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     WinRemoteNotePopupPointerRequest(handle.remote_surface_id());
   }
 }
 
 bool FinishPopupPointerPlatform(void* native_view, bool /*restore_previous*/) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     WinRemoteFinishPopupPointer(handle.remote_surface_id());
     return true;
   }
@@ -258,7 +254,7 @@ bool FinishPopupPointerPlatform(void* native_view, bool /*restore_previous*/) {
 
 void ResetPopupPointerPlatform(void* native_view) {
   const auto handle = WinNativeSurfaceHandle::FromRaw(native_view);
-  if (handle.is_remote()) {
+  if (handle.is_valid()) {
     WinRemoteResetPopupPointer(handle.remote_surface_id());
   }
 }
@@ -300,11 +296,8 @@ constexpr UINT_PTR kZanOnboardingPointerGateTimerId = 0x5A414E60u;
 
 struct WinPointerGateState {
   HWND overlay = nullptr;
-  HWND child = nullptr;
   RECT gate_px{0, 0, 0, 0};
-  POINT last_cursor{-1, -1};
   LONG_PTR orig_ex = 0;
-  bool has_last = false;
   bool click_through = false;
   bool dragging_card = false;
 };
@@ -360,20 +353,6 @@ void CALLBACK OnboardingPointerGateTimerProc(HWND hwnd,
     gate.dragging_card = false;
   }
   ApplyPointerGateClickThrough(gate, !inside && !gate.dragging_card);
-  if (inside || !gate.child || !IsWindow(gate.child))
-    return;
-  if (gate.has_last && pt.x == gate.last_cursor.x &&
-      pt.y == gate.last_cursor.y) {
-    return;
-  }
-  gate.last_cursor = pt;
-  gate.has_last = true;
-  POINT client = pt;
-  if (ScreenToClient(gate.child, &client)) {
-    PostMessageW(gate.child, WM_MOUSEMOVE, 0,
-                 MAKELPARAM(static_cast<short>(client.x),
-                            static_cast<short>(client.y)));
-  }
 }
 
 std::map<uintptr_t, LONG_PTR>& UnseenSavedExStyles() {
@@ -441,7 +420,7 @@ void SetUnderDockShadePlatform(int /*x*/,
                                double /*alpha*/) {}
 
 bool SetWindowPointerGatePlatform(views::Widget* widget,
-                                  void* native_view,
+                                  void* /*native_view*/,
                                   int x,
                                   int y,
                                   int width,
@@ -495,7 +474,6 @@ bool SetWindowPointerGatePlatform(views::Widget* widget,
       screen->DIPToScreenRect(overlay, gfx::Rect(x, y, width, height));
   WinPointerGateState next;
   next.overlay = overlay;
-  next.child = WinNativeSurfaceHandle::FromRaw(native_view).local_hwnd();
   next.gate_px = RECT{px.x(), px.y(), px.right(), px.bottom()};
   next.orig_ex = orig_ex;
   next.dragging_card = was_dragging;

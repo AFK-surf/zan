@@ -87,18 +87,6 @@ void TestPromptChoiceAndIdParsing() {
   CHECK(!ParseDrmPromptId(std::numeric_limits<double>::infinity()).has_value());
 }
 
-void TestBackendUnsupportedMask() {
-  using zan::DrmContainerBackend;
-  using zan::DrmInvarHostUnsupportedMask;
-  const auto wv2 = DrmInvarHostUnsupportedMask(DrmContainerBackend::kWebView2);
-  CHECK(wv2.has_value() && *wv2 == 0u);
-  // macOS mounts via libzan_remote.dylib (ZanWebViewApi), not ZanInvarLoader.
-  CHECK(!DrmInvarHostUnsupportedMask(DrmContainerBackend::kWebKitFairPlay)
-             .has_value());
-  CHECK(!DrmInvarHostUnsupportedMask(DrmContainerBackend::kChromiumNative)
-             .has_value());
-}
-
 void TestMergeDisplayFields() {
   zan::DrmEffectiveTabFields chromium;
   chromium.url = "https://www.netflix.com/browse";
@@ -255,16 +243,6 @@ void TestWindowDetachDoesNotPoisonStateMachine() {
         DrmTabActionKind::kActivateContainer);
 }
 
-void TestLazyWinDrmAvailability() {
-  CHECK(!zan::IsWinDrmInvarCandidateAvailable(false, false, false, false));
-  CHECK(!zan::IsWinDrmInvarCandidateAvailable(false, true, true, true));
-  CHECK(zan::IsWinDrmInvarCandidateAvailable(true, false, false, false));
-  CHECK(!zan::IsWinDrmInvarCandidateAvailable(true, true, false, false));
-  CHECK(!zan::IsWinDrmInvarCandidateAvailable(true, true, true, false));
-  CHECK(!zan::IsWinDrmInvarCandidateAvailable(true, true, false, true));
-  CHECK(zan::IsWinDrmInvarCandidateAvailable(true, true, true, true));
-}
-
 void TestPinnedRowCustomTitlePreservedInContainer() {
   const auto normal = zan::ResolveDrmPinnedPageSource(
       false, "https://netflix.com/watch/1", "Show Title",
@@ -409,11 +387,9 @@ void TestPromptDecisionAcceptanceReturn() {
 int main() {
   TestShortcutMapping();
   TestPromptChoiceAndIdParsing();
-  TestBackendUnsupportedMask();
   TestMergeDisplayFields();
   TestRuntimeCapabilityGate();
   TestWindowDetachDoesNotPoisonStateMachine();
-  TestLazyWinDrmAvailability();
   TestPinnedRowCustomTitlePreservedInContainer();
   TestPromptDecisionAcceptanceReturn();
   if (g_failed != 0) {

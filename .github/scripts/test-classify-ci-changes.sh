@@ -228,7 +228,6 @@ fail-closed-release-yml    | pr        | all -leak_long                         
 leak-short-engine-neigh    | pr        | linux ui                                         | engine/overlay/chrome/browser/ui/zan/zan_invar_abi.hh
 leak-long-among-others     | pr        | updater installer ui browser leak_long updater_mac updater_win_sfx_pr | docs/notes.md updater/pion/pion.toml ui/packages/zan_shell/src/entry.pion
 ui-win-frame-log           | pr        | ui browser leak_long ui_win_pr                   | ui/packages/frame_log/desktop_win.cpp
-ui-win-flyout-region       | pr        | linux ui browser ui_win_pr                       | engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h
 ui-win-off-ignored-md      | pr        | -                                                | ui/scripts/win_notes.md
 ui-win-off-overlay-md      | pr        | -                                                | engine/overlay/chrome/browser/ui/zan/win_notes.md
 ui-win-off-md-plus-sidebar | pr        | ui browser                                       | ui/scripts/win_notes.md ui/packages/zan_shell/src/sidebar.pion
@@ -1314,7 +1313,6 @@ for rel, want in (
     ("docs/guide.md", set()), ("ui/packages/zan_shell/src/sidebar.pion", {"ui_mac", "ui_offline", "ui_win"}),
     ("engine/overlay/chrome/browser/ui/zan/zan_window_backdrop_stub.cc", {"ui_mac", "ui_offline", "ui_win", "patch_cold"}),
     ("ui/native/zan_remote_win.cpp", {"ui_offline", "ui_win"}), ("ui/scripts/run_win_ci.py", {"ui_offline", "ui_win"}),
-    ("engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h", {"ui_offline", "ui_win", "patch_cold"}),
     ("ui/native/zan_remote.m", {"ui_mac", "ui_offline"}), ("ui/scripts/build-mac-gpu.sh", {"ui_mac", "ui_offline"}),
     ("engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm", {"ui_mac", "ui_offline", "patch_cold"}),
     ("ui/packages/frame_log/desktop_linux.cpp", {"ui_offline"}), ("installer/ui/src/main.pion", {"installer"}),
@@ -1345,7 +1343,7 @@ for mins, want in ((29, set()), (30, {"ui_win"}), (59, {"ui_win"}), (60, {"ui_of
 
 for rel in ("ui/native/zan_remote_win.cpp", "ui/scripts/run_win_ci.py", "ui/scripts/build-win-gpu.py",
             "ui/scripts/remote_win_gpu_test.cpp", "ui/scripts/real_browser/windows.py", "ui/packages/frame_log/desktop_win.cpp",
-            "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc", "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h",
+            "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc",
             "engine/overlay/gpu/command_buffer/service/shared_image/zan/zan_d3d11.cc"):
     want = {"ui_offline", "ui_win"} | ({"patch_cold"} if rel.startswith("engine/overlay/") else set())
     got = active_at(commit_paths(".github/workflows/ci.yml", rel), 150)
