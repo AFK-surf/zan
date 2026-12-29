@@ -199,6 +199,44 @@ bool ShouldClearPinFolderAfterRead(
     const std::map<std::string, std::string>& folder_spaces,
     const base::DictValue* disk_pin);
 
+struct FavoriteReleaseReceipt {
+  FavoriteReleaseReceipt();
+  FavoriteReleaseReceipt(const FavoriteReleaseReceipt&) = delete;
+  FavoriteReleaseReceipt& operator=(const FavoriteReleaseReceipt&) = delete;
+  FavoriteReleaseReceipt(FavoriteReleaseReceipt&&) noexcept;
+  FavoriteReleaseReceipt& operator=(FavoriteReleaseReceipt&&) noexcept;
+  ~FavoriteReleaseReceipt();
+
+  bool claimed = false;
+  base::DictValue removed_favorite;
+  std::optional<base::DictValue> removed_tombstone;
+  std::string removed_prev_id;
+  int removed_index = 0;
+};
+
+base::DictValue BuildFavoriteReleasePatch(const std::string& fav_id,
+                                          const std::string& pin_id,
+                                          const std::string& url,
+                                          const std::string& title,
+                                          const std::string& persist_space,
+                                          const std::string& folder_id,
+                                          bool pinned);
+
+FavoriteReleaseReceipt ParseFavoriteReleaseApplied(
+    const std::string& fav_id,
+    bool ok,
+    const base::DictValue& applied,
+    const base::DictValue& fallback_favorite,
+    size_t fallback_slot);
+
+base::DictValue BuildFavoriteReleaseCompensationPatch(
+    const std::string& fav_id,
+    base::DictValue removed_favorite,
+    std::optional<base::DictValue> removed_tombstone,
+    const std::string& removed_prev_id,
+    int removed_index,
+    const std::string& pre_created_pin_id);
+
 void ClearGlobalPinTxnStateForProfile(const std::string& profile_id);
 void ErasePinTxnTombstone(const std::string& profile_id,
                           const std::string& pin_id);

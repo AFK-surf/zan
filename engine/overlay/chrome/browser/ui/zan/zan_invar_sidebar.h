@@ -699,11 +699,22 @@ class ZanInvarSidebar : public TabStripModelObserver,
                              int32_t reply_surface_id,
                              uint64_t req_id);
   std::string PlaceReleasedFavorite(int32_t reply_surface_id,
+                                    uint64_t expected_mount_gen,
                                     uint64_t req_id,
                                     const std::string& profile_id,
                                     const base::DictValue& favorite,
                                     const base::DictValue& params,
-                                    base::DictValue& applied);
+                                    base::DictValue& applied,
+                                    const std::string& pre_created_pin_id,
+                                    const std::string& persist_space,
+                                    const std::string& resolved_folder);
+  void BindPreCreatedFavoritePin(const std::string& profile_id,
+                                 int tab_id,
+                                 const std::string& url,
+                                 const std::string& pre_created_pin_id,
+                                 const std::string& persist_space,
+                                 const std::string& resolved_folder,
+                                 const base::DictValue& applied);
   std::string WhyFavoriteStays(const std::string& profile_id,
                                const std::string& id,
                                const base::DictValue& params) const;

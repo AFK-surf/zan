@@ -356,6 +356,29 @@ constexpr RotatePinHolderAction DecideRotatePinHolderAction(
                    : RotatePinHolderAction::kUnpinActive;
 }
 
+// Specification for store-side `__ops.favorites.restoreOrder`.
+struct FavoriteRestoreOrderSpec {
+  std::string id;
+  std::string prev_id;
+  int index = 0;
+};
+
+// Builds the IO-thread `restoreOrder` payload from `favorites.remove` receipt
+// metadata (`__removedPrevId_favorites` / `__removedIndex_favorites`), falling
+// back to `fallback_slot` when the index receipt is absent or negative.
+inline FavoriteRestoreOrderSpec BuildFavoriteRestoreOrderSpec(
+    std::string_view fav_id,
+    const std::optional<std::string>& prev_id,
+    std::optional<int> orig_index,
+    size_t fallback_slot) {
+  FavoriteRestoreOrderSpec out;
+  out.id = std::string(fav_id);
+  out.prev_id = prev_id.value_or(std::string());
+  out.index = (orig_index && *orig_index >= 0) ? *orig_index
+                                               : static_cast<int>(fallback_slot);
+  return out;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_PIN_ADAPTER_POLICY_H_
