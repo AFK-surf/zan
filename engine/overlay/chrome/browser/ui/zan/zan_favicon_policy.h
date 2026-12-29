@@ -187,6 +187,30 @@ inline constexpr size_t kMaxFaviconCacheEntries = 512;
 
 struct FaviconDimensions { int width = 0; int height = 0; bool valid = false; bool needs_resize = false; };
 
+struct FaviconRepCandidate {
+  float scale = 0.0f;
+  int width = 0;
+  int height = 0;
+};
+
+// Selects the highest-scale representation (breaking ties by largest pixel
+// area) so HiDPI 2x/3x reps always win over 1x reps.
+inline bool IsBetterFaviconRep(const FaviconRepCandidate& candidate,
+                               const FaviconRepCandidate& current_best) {
+  if (candidate.width <= 0 || candidate.height <= 0) {
+    return false;
+  }
+  if (current_best.width <= 0 || current_best.height <= 0) {
+    return true;
+  }
+  if (candidate.scale != current_best.scale) {
+    return candidate.scale > current_best.scale;
+  }
+  const int64_t cand_area = int64_t{candidate.width} * candidate.height;
+  const int64_t best_area = int64_t{current_best.width} * current_best.height;
+  return cand_area > best_area;
+}
+
 // Hard decompression-bomb cap <= 1024x1024 (<= 4 MiB RGBA); scales > 64px to 64px.
 inline FaviconDimensions ComputeFaviconTargetSize(int width, int height) {
   if (width <= 0 || height <= 0 || width > kMaxFaviconInputDimension ||
@@ -690,24 +714,29 @@ class FaviconFifoMapT {
 
   // Records `key -> (hash_hex, pixel_area)` and returns true iff the caller
   // should push over the C ABI. Higher resolution always upgrades; lower
-  // resolution never clobbers a cached higher-resolution icon; same-resolution
-  // updates follow `overwrite_existing`. Updating an existing key preserves its
+  // resolution never clobbers a cached higher-resolution icon unless
+  // `allow_resolution_downgrade` is true (used for dynamic per-tab extension
+  // action icons whose states may change resolution); same-resolution updates
+  // follow `overwrite_existing`. Updating an existing key preserves its
   // original FIFO slot (matching Pion's `fav_put_internal`).
   bool RecordAndShouldPush(const std::string& key,
                            const std::string& hash_hex,
                            bool overwrite_existing,
-                           uint32_t pixel_area = 0) {
+                           uint32_t pixel_area = 0,
+                           bool allow_resolution_downgrade = false) {
     if (key.empty() || hash_hex.empty()) {
       return false;
     }
     auto it = hash_by_key_.find(key);
     if (it != hash_by_key_.end()) {
       const uint32_t existing_px = pixel_area_by_key_[key];
-      if (pixel_area > 0 && existing_px > 0 && pixel_area < existing_px) {
+      if (!allow_resolution_downgrade && pixel_area > 0 && existing_px > 0 &&
+          pixel_area < existing_px) {
         return false;
       }
       if (it->second == hash_hex) {
-        if (pixel_area > existing_px) {
+        if (pixel_area > 0 &&
+            (allow_resolution_downgrade || pixel_area > existing_px)) {
           pixel_area_by_key_[key] = pixel_area;
         }
         return false;

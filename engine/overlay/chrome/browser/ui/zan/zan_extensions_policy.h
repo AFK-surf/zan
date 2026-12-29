@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <string_view>
@@ -160,6 +161,44 @@ inline ExtensionAnchorRect ClampExtensionAnchorRectInBounds(int min_x,
   out.y = y < min_y ? min_y : (y > max_y ? max_y : y);
   return out;
 }
+
+// Tracks the last encoded bitmap identity for an extension action icon so
+// redundant PNG encodes are skipped while tab switches, async 2x/HiDPI rep
+// upgrades, cache evictions, and explicit icon invalidations always re-encode.
+class ExtensionActionIconTracker {
+ public:
+  bool ShouldEncodeFor(int tab_id,
+                       uint32_t gen_id,
+                       int width,
+                       int height,
+                       bool cache_hit) const {
+    if (width <= 0 || height <= 0) {
+      return false;
+    }
+    return !cache_hit || last_tab_id_ != tab_id || last_gen_id_ == 0 ||
+           last_gen_id_ != gen_id || last_width_ != width ||
+           last_height_ != height;
+  }
+
+  void MarkEncoded(int tab_id, uint32_t gen_id, int width, int height) {
+    last_tab_id_ = tab_id;
+    last_gen_id_ = gen_id;
+    last_width_ = width;
+    last_height_ = height;
+  }
+
+  void Invalidate() {
+    last_gen_id_ = 0;
+    last_width_ = 0;
+    last_height_ = 0;
+  }
+
+ private:
+  int last_tab_id_ = -999;
+  uint32_t last_gen_id_ = 0;
+  int last_width_ = 0;
+  int last_height_ = 0;
+};
 
 }  // namespace zan
 

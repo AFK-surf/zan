@@ -36,7 +36,9 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
                                 const std::string& host_key,
                                 const SkBitmap& bitmap,
                                 uintptr_t source_key = 0,
-                                bool overwrite_existing = true);
+                                bool overwrite_existing = true,
+                                bool allow_resolution_downgrade = false,
+                                bool persist_to_disk = true);
 bool PushPreEncodedFaviconPngIfChanged(const std::string& scope,
                                        const std::string& host_key,
                                        std::span<const uint8_t> png_bytes,

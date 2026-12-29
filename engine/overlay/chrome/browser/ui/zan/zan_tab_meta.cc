@@ -131,18 +131,15 @@ SkBitmap ExtractBestFaviconBitmap(const gfx::Image& image) {
     // scale (1x, 2x) without upscaling 1x-only PNGs.
     skia.EnsureRepsForSupportedScales();
     SkBitmap best;
-    float best_scale = 0.0f;
-    int64_t best_area = 0;
+    FaviconRepCandidate best_cand;
     for (const gfx::ImageSkiaRep& rep : skia.image_reps()) {
       if (rep.is_null()) continue;
       const SkBitmap& bmp = rep.GetBitmap();
       if (bmp.drawsNothing() || bmp.width() <= 0 || bmp.height() <= 0) continue;
-      const int64_t area = int64_t{bmp.width()} * bmp.height();
-      if (best.drawsNothing() || rep.scale() > best_scale ||
-          (rep.scale() == best_scale && area > best_area)) {
+      const FaviconRepCandidate cand{rep.scale(), bmp.width(), bmp.height()};
+      if (best.drawsNothing() || IsBetterFaviconRep(cand, best_cand)) {
         best = bmp;
-        best_scale = rep.scale();
-        best_area = area;
+        best_cand = cand;
       }
     }
     if (!best.drawsNothing()) return best;
@@ -178,7 +175,9 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
                                 const std::string& host_key,
                                 const SkBitmap& bitmap,
                                 uintptr_t source_key,
-                                bool overwrite_existing) {
+                                bool overwrite_existing,
+                                bool allow_resolution_downgrade,
+                                bool persist_to_disk) {
   const std::string cache_key = MakeScopedFaviconKey(scope, host_key);
   const FaviconDimensions dims =
       bitmap.drawsNothing() ? FaviconDimensions{}
@@ -197,12 +196,15 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
   const uint32_t target_px =
       static_cast<uint32_t>(dims.width) * static_cast<uint32_t>(dims.height);
   const uint32_t existing_px = cache.pushed.PixelArea(cache_key);
-  if (existing_px > 0 && target_px < existing_px) return false;
+  if (!allow_resolution_downgrade && existing_px > 0 && target_px < existing_px) {
+    return false;
+  }
   if (!overwrite_existing && cache.pushed.Contains(cache_key) &&
       target_px <= existing_px &&
-      !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
-          scope, host_key, cache.pushed.HashFor(cache_key), target_px,
-          /*overwrite_existing=*/false)) {
+      (!persist_to_disk ||
+       !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
+           scope, host_key, cache.pushed.HashFor(cache_key), target_px,
+           /*overwrite_existing=*/false))) {
     return false;
   }
 
@@ -212,9 +214,10 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
         it != cache.last_gen_by_source.end() &&
         it->second.cache_key == cache_key && it->second.gen_id == gen_id &&
         cache.pushed.Matches(cache_key, it->second.hash_hex) &&
-        !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
-            scope, host_key, it->second.hash_hex, target_px,
-            overwrite_existing)) {
+        (!persist_to_disk ||
+         !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
+             scope, host_key, it->second.hash_hex, target_px,
+             overwrite_existing))) {
       return false;
     }
   }
@@ -236,8 +239,9 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
     cache.last_gen_by_source[source_key] = FaviconSourceGen{cache_key, gen_id, hash_hex};
   }
   if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex, overwrite_existing,
-                                        target_px)) {
-    if (cache.pushed.Matches(cache_key, hash_hex)) {
+                                        target_px,
+                                        allow_resolution_downgrade)) {
+    if (persist_to_disk && cache.pushed.Matches(cache_key, hash_hex)) {
       ZanFaviconDiskCache::GetInstance()->WriteAsyncIfChanged(
           scope, host_key, hash_hex, std::move(*png), overwrite_existing);
     }
@@ -246,8 +250,10 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
   target->put_site_icon()(cache_key.data(), static_cast<uint32_t>(cache_key.size()),
                           hash_hex.data(), static_cast<uint32_t>(hash_hex.size()),
                           png->data(), static_cast<uint32_t>(png->size()));
-  ZanFaviconDiskCache::GetInstance()->WriteAsyncIfChanged(
-      scope, host_key, hash_hex, std::move(*png), overwrite_existing);
+  if (persist_to_disk) {
+    ZanFaviconDiskCache::GetInstance()->WriteAsyncIfChanged(
+        scope, host_key, hash_hex, std::move(*png), overwrite_existing);
+  }
   return true;
 }
 
