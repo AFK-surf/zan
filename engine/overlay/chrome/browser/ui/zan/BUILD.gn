@@ -110,6 +110,7 @@ source_set("zan_hooks") {
     "zan_hooks.h",
     "zan_pin_adapter_policy.h",
     "zan_pin_reconciler.h",
+    "zan_pin_restore_sm.h",
     "zan_pinned_tab_policy.h",
     "zan_sidebar_push_policy.h",
     "zan_site_controls_policy.h",
