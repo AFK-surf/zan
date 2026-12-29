@@ -2591,6 +2591,76 @@ void ZanInvarSidebar::FeedPinReconcilerReadback(
 }
 
 
+bool ClaimRemovedArchivedTabBackup(const base::DictValue& applied,
+                                   const std::string& archive_id,
+                                   base::DictValue* backup_item,
+                                   std::string* restore_url,
+                                   std::string* archived_space_id) {
+  bool actually_removed = false;
+  if (const base::ListValue* removed =
+          applied.FindList("__removed_archivedTabs")) {
+    for (const base::Value& rv : *removed) {
+      if (const std::string* rstr = rv.GetIfString();
+          rstr && *rstr == archive_id) {
+        actually_removed = true;
+        break;
+      }
+    }
+  }
+  if (!actually_removed) {
+    return false;
+  }
+  if (const base::ListValue* removed_items =
+          applied.FindList("__removedItems_archivedTabs")) {
+    for (const base::Value& item : *removed_items) {
+      const base::DictValue* d = item.GetIfDict();
+      const std::string* rid_s = d ? d->FindString("id") : nullptr;
+      if (rid_s && *rid_s == archive_id) {
+        if (backup_item) {
+          *backup_item = d->Clone();
+        }
+        if (restore_url) {
+          if (const std::string* u = d->FindString("url"); u && !u->empty()) {
+            *restore_url = *u;
+          }
+        }
+        break;
+      }
+    }
+  }
+  if (archived_space_id && backup_item) {
+    if (const std::string* sp = backup_item->FindString("spaceId");
+        sp && !sp->empty()) {
+      *archived_space_id = *sp;
+    }
+  }
+  return true;
+}
+
+std::optional<base::DictValue> BuildArchivedTabCompensationPatch(
+    const base::DictValue& applied,
+    const std::string& archive_id,
+    base::DictValue backup_item) {
+  const base::DictValue* tmap =
+      applied.FindDict("__removedTombstone_archivedTabs");
+  const base::DictValue* claimed_tomb =
+      tmap ? tmap->FindDict(archive_id) : nullptr;
+  if (!claimed_tomb) {
+    return std::nullopt;
+  }
+  base::ListValue items;
+  items.Append(std::move(backup_item));
+  base::DictValue op;
+  op.Set("upsert", std::move(items));
+  op.Set("ifTombstone", claimed_tomb->Clone());
+  op.Set("requireLiveSpace", true);
+  base::DictValue ops;
+  ops.Set("archivedTabs", std::move(op));
+  base::DictValue patch;
+  patch.Set("__ops", std::move(ops));
+  return patch;
+}
+
 void ZanInvarSidebar::BindPreCreatedFavoritePin(
     const std::string& profile_id,
     int tab_id,
