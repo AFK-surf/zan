@@ -156,6 +156,30 @@ class WindowsUiaWebViewChildFallbackTest(unittest.TestCase):
 
 
 class ExtendedSmokeWinDrmLogHelpersTest(unittest.TestCase):
+    def test_win_drm_webview_fatal_detects_init_and_nonzero_open_errors(self):
+        mod = _load_extended_smoke()
+        self.assertEqual(mod.win_drm_webview_fatal("DevTools listening\n"), [])
+        self.assertEqual(
+            mod.win_drm_webview_fatal("[zan-drm-webview] opened view=5 error=0 why=\n"),
+            [],
+        )
+        self.assertIn(
+            "[zan-drm-webview] init failed",
+            mod.win_drm_webview_fatal("[zan-drm-webview] init failed res=4\n"),
+        )
+        self.assertIn(
+            "opened error!=0",
+            mod.win_drm_webview_fatal("[zan-drm-webview] opened view=5 error=5 why=boom\n"),
+        )
+        self.assertIn(
+            "opened error!=0",
+            mod.win_drm_webview_fatal("[zan-drm-webview] opened view=5 error=5 why=error=0x0\n"),
+        )
+        self.assertIn(
+            "opened error!=0",
+            mod.win_drm_webview_fatal("[zan-drm-webview] opened view=5 error=-1 why=fail\n"),
+        )
+
     def test_win_drm_webview_created_accepts_legacy_and_invar_logs(self):
         mod = _load_extended_smoke()
         self.assertTrue(mod.win_drm_webview_created("info: web view made\n"))

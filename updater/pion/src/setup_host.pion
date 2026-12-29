@@ -145,7 +145,9 @@ fn setup_retire(w : World, exe : String, root : String, system : String, machine
   let tool = path_join(system, "WindowsPowerShell/v1.0/powershell.exe")
   let script = "$p=$env:ZAN_RETIRED_IMAGE; $d=[IO.Path]::GetDirectoryName($p); " +
   "for($i=0;$i -lt 40;$i++){[Threading.Thread]::Sleep(500); " +
-  "try{[IO.File]::Delete($p)}catch{continue}; try{[IO.Directory]::Delete($d)}catch{}; exit 0}; exit 1"
+  "if([IO.File]::Exists($p)){try{[IO.File]::Delete($p)}catch{continue}}; " +
+  "if(![IO.Directory]::Exists($d)){exit 0}; " +
+  "try{[IO.Directory]::Delete($d); exit 0}catch{}}; exit 1"
   let options = proc::SpawnOptions::{
     ..proc::spawn_options(), cwd: system, keep_tree_on_close: true, new_process_group: true,
     stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,

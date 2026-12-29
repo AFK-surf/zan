@@ -1,6 +1,7 @@
 """Scheduled desktop interactions. Each case owns its browser and profile."""
 import itertools
 import json
+import re
 import sys
 import time
 import traceback
@@ -293,6 +294,14 @@ def downloads(b, wait, base):
                 round(start[0] + (end[0] - start[0]) * i / 12),
                 round(start[1] + (end[1] - start[1]) * i / 12),
             ))
+        # Hold the drag over the drop target until the page's dragover handler has
+        # acknowledged the OS file drag (preventDefault), so release(end) cannot
+        # race ahead of async file-probe / AppKit drag-session startup and open the
+        # dropped file in a new tab instead of firing the page's drop handler.
+        held = itertools.cycle((end, (end[0] + 1, end[1])))
+        wait("drop target saw dragover",
+             lambda: drag_to(next(held)) or evaluate(b, session, "Boolean(window.__dragover)"),
+             b.proc)
     finally:
         release(end)
     dropped = wait(
@@ -564,6 +573,7 @@ _DRM_FATAL_LOG_MARKERS = (
     "told -1",
     "webview2 environment creation failed",
     "webview2environment10 unavailable",
+    "[zan-drm-webview] init failed",
 )
 _DRM_LOG_AUDIT_NEEDLES = ("view ", "webview2", "slow open_ms", "[zan-drm-webview]")
 _DRM_LOG_DIAG_NEEDLES = (
@@ -578,6 +588,18 @@ _DRM_LOG_DIAG_NEEDLES = (
     "fail",
     "error",
 )
+
+
+def win_drm_webview_fatal(log_text):
+    lower = log_text.lower()
+    matched = [m for m in _DRM_FATAL_LOG_MARKERS if m in lower]
+    for ln in lower.splitlines():
+        if "[zan-drm-webview] opened" in ln:
+            m = re.search(r"\berror=(-?\d+)", ln)
+            if m and m.group(1) != "0":
+                matched.append("opened error!=0")
+                break
+    return matched
 
 
 def win_drm_webview_created(log_text):
@@ -641,15 +663,15 @@ def system_playback(b, wait, base):
         msg = _find_drm_failure_toast(b)
         if msg is not None:
             log_text = "\n".join(_read_drm_log_lines(stderr_path)).lower()
-            fatal = [m for m in _DRM_FATAL_LOG_MARKERS if m in log_text]
+            fatal = win_drm_webview_fatal(log_text)
             if fatal:
                 raise AssertionError(f"System Playback fatal degradation ({msg}): matched {fatal}")
+            if sys.platform == "win32" and not retried:
+                raise _ColdStartRetry(msg)
             if sys.platform == "win32" and not win_drm_webview_created(log_text):
                 raise AssertionError(
                     f"System Playback degraded ({msg}) without WebView2 creation log in browser log"
                 )
-            if sys.platform == "win32" and not retried and win_drm_webview_created(log_text):
-                raise _ColdStartRetry(msg)
             raise AssertionError(f"System Playback degraded: {msg}")
         badges = tabs.find_control(b.desktop, "Using System Playback", "Button")
         if len(badges) == 1 and not b.desktop.find("Switching to System Playback"):
@@ -661,7 +683,7 @@ def system_playback(b, wait, base):
             wait("System Playback active", active_badge, b.proc, seconds=30)
         except _ColdStartRetry as retry_exc:
             retried = True
-            print(f"[system_playback] cold-start timeout after web view made ({retry_exc}); retrying once", flush=True)
+            print(f"[system_playback] non-fatal cold-start degradation ({retry_exc}); retrying once", flush=True)
             _print_drm_log_lines(stderr_path, _DRM_LOG_AUDIT_NEEDLES, "drm-cold-retry")
             b.click("Retry", control_type="Button", invoke=True)
             wait("degraded toast dismissed after Retry",
@@ -726,7 +748,11 @@ def run(exe, lib, launch, wait, seed_compact_spaces):
                 with scratch("zan-extended-") as profile:
                     if case is theme:
                         seed_compact_spaces(profile)
-                    launch_kwargs = {"stderr_path": profile / "browser-stderr.log"} if case is system_playback else {}
+                    launch_kwargs = (
+                        {"stderr_path": profile / "browser-stderr.log", "reap_stale_crashpad": True}
+                        if case is system_playback
+                        else {}
+                    )
                     with launch(exe, profile, lib, title="Origin", **launch_kwargs) as b:
                         try:
                             case(b, wait, base)

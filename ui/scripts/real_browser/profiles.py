@@ -27,7 +27,7 @@ from address_search import (
     check_search,
     search_provider,
 )
-from crashpad import environment, no_dumps, verify_handler, wind_down
+from crashpad import environment, no_dumps, reap_stale_handlers, verify_handler, wind_down
 from session_recovery import recovery_session
 from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
@@ -717,7 +717,8 @@ def case_delete_space(browser, new_spaces):
 
 @contextmanager
 def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke",
-           dedicated_pgid=False, verify_residuals=False, stderr_path=None, extra_args=None):
+           dedicated_pgid=False, verify_residuals=False, stderr_path=None, extra_args=None,
+           reap_stale_crashpad=False):
     global _last_launch_closed_at
     t_enter = time.monotonic()
     gap_ms = None if _last_launch_closed_at is None else (t_enter - _last_launch_closed_at) * 1000
@@ -896,11 +897,17 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                     frame_intervals.check(profile, browser.drag_interval if TRACE.enabled else None,
                                           require_drag=TRACE.enabled and not failed)
 
-            # One closing sequence for every exit, with the dump check last.
+            def reap_crashpad():
+                if reap_stale_crashpad and not verify_residuals and sys.platform == "win32":
+                    reap_stale_handlers(handler, profile)
+
+            # One closing sequence for every exit, with the dump check after residuals,
+            # followed by opt-in Windows-only stale Crashpad cleanup when residuals gate is off.
             try:
                 settle(failed, fixture, controls, timed("ws_close", lambda: ws and ws.close()),
                        timed("end", end), timed("wind_down", lambda: wind_down(handler, profile)),
-                       timed("residuals", residuals), timed("dumps", dumps))
+                       timed("residuals", residuals), timed("dumps", dumps),
+                       timed("reap_crashpad", reap_crashpad))
             finally:
                 t_closed = time.monotonic()
                 _last_launch_closed_at = t_closed

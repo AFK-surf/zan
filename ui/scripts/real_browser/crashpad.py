@@ -140,6 +140,57 @@ def wind_down(handler, profile, seconds=WIND_DOWN, sleep=time.sleep, clock=time.
                 return
 
 
+def reap_stale_handlers(handler, profile):
+    """Windows-only opt-in cleanup for Crashpad handlers that outlived browser exit.
+
+    Runs only after `residuals` and `dumps` checks when explicitly opted in, and
+    strictly verifies each process's `--database=` points to `profile / "Crashpad"`
+    before terminating it so fixture deletion cannot be blocked by inherited handles.
+    """
+    if sys.platform != "win32" or handler is None:
+        return
+    expected = (profile / "Crashpad").resolve()
+    try:
+        name = handler.name()
+    except psutil.Error:
+        name = None
+    try:
+        try:
+            known = [handler, *handler.children(recursive=True)]
+        except psutil.NoSuchProcess:
+            known = [handler]
+        candidates = {}
+        for proc in [*known, *writers(expected, name)]:
+            if proc.is_running():
+                candidates.setdefault(proc.pid, proc)
+    except psutil.Error:
+        return
+    for proc in candidates.values():
+        try:
+            if not proc.is_running() or handler_database(proc.cmdline()) != expected:
+                continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.Error):
+            continue
+        print(
+            f"::warning title=Crashpad::Crashpad handler {proc.pid} outlived browser exit on Windows; "
+            "terminating so fixture cleanup can proceed (see #1702)",
+            flush=True,
+        )
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except psutil.Error:
+                pass
+        except psutil.Error:
+            pass
+
+
 if __name__ == "__main__":
     profile = Path(sys.argv[1])
     # The Node navigation smoke owns a separate user-data fixture and
