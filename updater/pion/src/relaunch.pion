@@ -132,8 +132,7 @@ fn win_infer_failure_stage(apply_error : String, recorded_stage : String = "", v
     "marker"
   } else if win_apply_exit_is(apply_error, 17) {
     "conflict"
-  } else if (win_apply_exit_is(apply_error, 1) && via_service) ||
-  lower.contains("service control manager") || lower.contains("machine update service") {
+  } else if lower.contains("service control manager") || lower.contains("machine update service") {
     "service"
   } else if win_apply_exit_is(apply_error, 15) {
     "swap"
@@ -400,10 +399,10 @@ fn relaunch_apply(w : World, opts : RelaunchOptions, ui : RelaunchUi, trust : Up
       _ => return (opts.target, "", "", false)
     }
     if os::is_windows() {
-      let apply = fn() -> Result[WinApplyOutcome, String] {
-        win_apply_pending_detail(w, opts.user_data, pending, path_dir(opts.target), trust)
+      let apply = fn(before_uac : () -> Unit) -> Result[WinApplyOutcome, String] {
+        win_apply_pending_detail(w, opts.user_data, pending, path_dir(opts.target), trust, before_uac=before_uac)
       }
-      let outcome = if pending.method == "installer" { ui.follow_machine(w, pending.install_path, apply) } else { apply() }
+      let outcome = if pending.method == "installer" { ui.follow_machine(w, pending.install_path, apply) } else { apply(fn() { () }) }
       let (err, exit_code, via_service) = match outcome {
         Ok(out) => (win_apply_error(Ok(out.code)), out.code, out.via_service)
         Err(msg) => (msg, 0, false)

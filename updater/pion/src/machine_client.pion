@@ -440,9 +440,75 @@ struct WinApplyOutcome {
   via_service : Bool
 }
 
+fn machine_service_should_fallback_uac(result : Result[Option[Int], String], delta : Bool) -> Bool {
+  match result {
+    Err(_) => true
+    Ok(None) => true
+    Ok(Some(code)) => code == 1 || (!delta && code == 15)
+  }
+}
+
+fn machine_handoff_execute(
+  w : World,
+  delta : Bool,
+  run_service : () -> Result[Option[Int], String],
+  before_uac : () -> Unit,
+  run_uac : () -> Result[Int, String],
+) -> Result[WinApplyOutcome, String] {
+  let svc = run_service()
+  if !machine_service_should_fallback_uac(svc, delta) {
+    if svc is Ok(Some(code)) {
+      return Ok(WinApplyOutcome::{ code, via_service: true })
+    }
+  }
+  // When the service was absent (Ok(None)), it never ran or opened a progress window;
+  // leave the existing poller running. When a service run actually failed, log a non-PII
+  // note and invoke before_uac so any progress window closes and polling restarts fresh.
+  match svc {
+    Ok(None) => ()
+    Ok(Some(code)) => {
+      let _ = os::stderr_write_str(w, "zan-updater: update service exited " + code.to_string() + "; falling back to UAC\n")
+      before_uac()
+    }
+    Err(_) => {
+      let _ = os::stderr_write_str(w, "zan-updater: update service failed or timed out; falling back to UAC\n")
+      before_uac()
+    }
+  }
+  Ok(WinApplyOutcome::{ code: run_uac()?, via_service: false })
+}
+
+fn machine_handoff_finalize(
+  w : World, root : String, data : String, pending : PendingAppUpdate, delta : Bool, payload_sha : String,
+  outcome : WinApplyOutcome,
+) -> Result[WinApplyOutcome, String] {
+  let code = outcome.code
+  let via_service = outcome.via_service
+  if delta { machine_record_delta_result(data, payload_sha, code) }
+  if code == 17 && machine_complete(machine_state(w, root), pending.version) {
+    let _ = machine_settle(w, data, pending)
+    return Ok(WinApplyOutcome::{ code: 0, via_service })
+  }
+  if code != 0 {
+    if machine_should_retire_pending_on_exit(code) {
+      machine_retire_failed_pending(w, data, pending)
+    }
+    if code != 1223 {
+      let _ = machine_exit(w, code, "elevated updater failed")
+    }
+    return Ok(WinApplyOutcome::{ code, via_service })
+  }
+  if !machine_complete(machine_state(w, root), pending.version) { return Err("machine update did not commit") }
+  let _ = machine_settle(w, data, pending)
+  Ok(WinApplyOutcome::{ code: 0, via_service })
+}
+
 // `trust` is release_trust() in every release build (updater_main: fixed by the entry point, nothing read at run time);
 // updater_e2e's also admits its test key, as machine-apply does.
-fn machine_handoff_detail(w : World, data : String, pending : PendingAppUpdate, trust : UpdaterTrust) -> Result[WinApplyOutcome, String] {
+fn machine_handoff_detail(
+  w : World, data : String, pending : PendingAppUpdate, trust : UpdaterTrust,
+  before_uac : () -> Unit = fn() { () },
+) -> Result[WinApplyOutcome, String] {
   let delta = pending.delta_from_version != ""
   let root = machine_root()?
   if !eq_ignore_ascii_case(pending.install_path, root) { return Err("machine update targets another installation") }
@@ -486,36 +552,27 @@ fn machine_handoff_detail(w : World, data : String, pending : PendingAppUpdate, 
     }
   }
   io_result(os::chdir(w, root))?
-  let (code, via_service) = match machine_service_handoff(w, root, data, env, exe, payload, pending.version, installer_sha)? {
-    Some(code) => (code, true)
-    None => {
+  let outcome = machine_handoff_execute(
+    w,
+    delta,
+    fn() -> Result[Option[Int], String] {
+      machine_service_handoff(w, root, data, env, exe, payload, pending.version, installer_sha)
+    },
+    before_uac,
+    fn() -> Result[Int, String] {
       let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]
       let options = win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: root }
       match win_ops::run_elevated_with_options(updater, args, options) {
         Err(win_ops::WinOpsError::Cancelled) => {
           let _ = machine_exit(w, 1223, "administrator approval cancelled")
-          return Ok(WinApplyOutcome::{ code: 1223, via_service: false })
+          Ok(1223)
         }
-        Err(error) => return Err(error.message())
-        Ok(code) => (code, false)
+        Err(error) => Err(error.message())
+        Ok(code) => Ok(code)
       }
-    }
-  }
-  if delta { machine_record_delta_result(data, payload.sha256, code) }
-  if code == 17 && machine_complete(machine_state(w, root), pending.version) {
-    let _ = machine_settle(w, data, pending)
-    return Ok(WinApplyOutcome::{ code: 0, via_service })
-  }
-  if code != 0 {
-    if machine_should_retire_pending_on_exit(code) {
-      machine_retire_failed_pending(w, data, pending)
-    }
-    let _ = machine_exit(w, code, "elevated updater failed")
-    return Ok(WinApplyOutcome::{ code, via_service })
-  }
-  if !machine_complete(machine_state(w, root), pending.version) { return Err("machine update did not commit") }
-  let _ = machine_settle(w, data, pending)
-  Ok(WinApplyOutcome::{ code: 0, via_service })
+    },
+  )?
+  machine_handoff_finalize(w, root, data, pending, delta, payload.sha256, outcome)
 }
 
 fn machine_handoff(w : World, data : String, pending : PendingAppUpdate, trust : UpdaterTrust) -> Result[Int, String] {
