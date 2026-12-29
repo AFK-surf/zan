@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-29
+
+### Added & Improved
+- **Faster, more reliable optional Google Drive Sync (off by default)**: Skips redundant same-bucket readbacks, adds resumable batch uploads and parallel Drive I/O, preserves transient 401 refresh errors, persists error state with redacted logs on 120s timeouts, and pulls before pushing with content-based bookmark deduplication on first sync to prevent bookmark trees from doubling on a new device.
+- **Pin & tab restore reliability**: Connects `PinRestoreStateMachine` to sidebar pin transactions, tombstone cleanup, native `⌘⇧T`/`⌘Z` tab restore, and orphan cleanup.
+- **Windows auto-updater reliability**: Replaces `icacls.exe` subprocesses with native Windows `advapi32` AppContainer ACL calls, classifies directory-swap access contention accurately as busy with failure-stage diagnostics, and dismisses the progress window before performing a single automatic UAC fallback install if the update service fails.
+- **Accurate packaged version on About**: Seeds the packaged version at startup and preserves it during update checks, eliminating the `Development` flash on the About page.
+
+### Engine
+- Rebuilt `darwin-arm64` (`d2faaab1`, `160.6 MiB` / `168,399,951 B`) and `win32-x64` (`d2faaab1`, `210.8 MiB` / `221,045,123 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.8-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry).
+
 ## [0.6.7] - 2026-12-29
 
 ### Added & Improved
