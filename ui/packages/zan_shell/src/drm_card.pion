@@ -558,6 +558,7 @@ fn build_drm_card_panel(
   opener : signals::Ref[Option[(view::NodeId, Bool)]],
   dark_by~ : () -> Bool,
   overlay_mode~ : Bool = false,
+  rail_place~ : Option[shell_ui::RailPlace] = None,
 ) -> Unit {
   let close = shell_ui::shell_menu_closes(fn() { store.drm_card_open.set(false) })
   shell_ui::shell_menu_show(root, fn() { store.drm_card_open.get() }, fn(layer) {
@@ -565,6 +566,7 @@ fn build_drm_card_panel(
       .presses(fn() { store.drm_card_open.get() })
     if !overlay_mode {
       let _ = layer.stacked(53)
+      zan_bind_rail_overlay_clip(root, layer, rail_place)
     }
   }, fn(layer) {
     let (id, keys) = match opener.v { Some(pair) => pair; None => return }

@@ -675,7 +675,13 @@ fn build_site_controls_card(
 
 /// The panel hung under the button that opened it, inside the sidebar's own window: it never takes part in the
 /// sidebar's layout, and its content (`build_site_controls_card`) knows nothing of where it hangs.
-fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
+fn build_site_controls_panel(
+  root : view::View,
+  store : SidebarStore,
+  opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  dark_by~ : () -> Bool,
+  rail_place~ : Option[shell_ui::RailPlace] = None,
+) -> Unit {
   // (a person's close: it folds back into its button; each opening made anew, as what opened it says: shell_menu_show)
   let close = shell_ui::shell_menu_closes(fn() { store.extensions_menu_open.set(false) })
   // (the site's data is asked as the panel opens on a site, and let go as it closes or the page leaves the site)
@@ -694,6 +700,7 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
   shell_ui::shell_menu_show(root, fn() { store.extensions_menu_open.get() }, fn(layer) {
     let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(52)
     .presses(fn() { store.extensions_menu_open.get() })
+    zan_bind_rail_overlay_clip(root, layer, rail_place)
   }, fn(layer) {
     let (id, keys) = match opener.v { Some(pair) => pair; None => return }
     let _ = layer.box(fn(outside) {

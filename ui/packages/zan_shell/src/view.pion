@@ -1953,13 +1953,62 @@ fn build_create_menu_rows(
   })
 }
 
+///| Clips a root-held stacked business overlay to the intersection of the live `rail_in_place` card rect (`at.shape(root)`)
+///| and the overlay's own horizontal span in `root` for both painting and pointer input, keeping the overlay directly
+///| root-held so Invar `.stacked(...)` stays valid and `shadowRoom` stays free for Option A joins and pass-through.
+fn zan_bind_rail_overlay_clip(
+  root : view::View,
+  layer : view::View,
+  rail_place : Option[shell_ui::RailPlace],
+  right_aligned~ : Bool = false,
+  right_inset~ : () -> Double = fn() { 0.0 },
+) -> Unit {
+  if rail_place is Some(at) {
+    let _ = layer
+    .clips(view::Live::By(at.on))
+    .bounds_input(view::Live::By(at.on))
+    .ground_drawn(view::Live::By(fn() {
+      if (at.on)() {
+        let _ = root.laid_size_told()
+        let _ = layer.laid_size_told()
+        let sw = root.laid_size().0
+        let lw = layer.laid_size().0
+        let rg = at.shape(root)
+        let rx0 = rg.dx
+        let rx1 = rg.dx + dmath::max(0.0, sw + rg.dw)
+        let lx0 = if right_aligned && (at.right)() { sw - lw - right_inset() } else { 0.0 }
+        let cx0 = dmath::max(lx0, rx0)
+        let cx1 = dmath::min(lx0 + lw, rx1)
+        let cw = dmath::max(0.0, cx1 - cx0)
+        view::GroundShape::{ dx: cx0 - lx0, dy: 0.0, dw: cw - lw, dh: 0.0, corners: None }
+      } else {
+        view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None }
+      }
+    }))
+    at.e.drives(layer, view::WayAxis::OwnWidth)
+    at.e.drives(layer, view::WayAxis::OwnLeft)
+    at.v.drives(layer, view::WayAxis::OwnLeft)
+  }
+}
+
 fn build_sidebar_context_menu(
   root : view::View,
   store : SidebarStore,
   menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
   dismiss : (Bool) -> Unit,
   library_opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  rail_place~ : Option[shell_ui::RailPlace] = None,
 ) -> Unit {
+  let menu_origin_x = fn() -> Double {
+    if store.rail_in_place.get() && store.sidebar_side_right.get() {
+      let _ = root.laid_size_told()
+      let sw = root.laid_size().0
+      let aw = store.sidebar_content_w(root)
+      dmath::max(0.0, sw - aw - store.effective_trailing_seam())
+    } else {
+      0.0
+    }
+  }
   build_context_menu_surface(root, store,
     fn() {
       if store.popup.presented.get() { return "" }
@@ -1970,12 +2019,12 @@ fn build_sidebar_context_menu(
       }
       k
     }, fn() { store.context_menu_target_id.get() },
-    fn() { (store.context_menu_anchor_x.get(), store.context_menu_anchor_y.get()) },
+    fn() { (store.context_menu_anchor_x.get() - menu_origin_x(), store.context_menu_anchor_y.get()) },
     fn() {
       let w = store.sidebar_content_w(root)
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
-    }, dismiss, keys_by=fn() { let k = store.context_menu_kind.untracked(); (k == "app" || k == "siteControls" || k == "drmCard") && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, subs=Some(zan_sidebar_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
+    }, dismiss, keys_by=fn() { let k = store.context_menu_kind.untracked(); (k == "app" || k == "siteControls" || k == "drmCard") && menu_opener.v is Some((_, true)) }, measured=Some(fn(h) { store.measure_popup_opener(h) }), held_by=fn() { store.popup_holds_menu() }, rail_place~, origin_x_by=menu_origin_x, subs=Some(zan_sidebar_menu_subs(store, fn() { store.close_context_menu() }, None, fn() { store })), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
     // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
     build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 
@@ -2500,18 +2549,17 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // (no `menu_opener`: a menu opened from a row of a Library column, which is found again by what it holds)
   let menu_back : signals::Ref[Option[() -> Bool]] = ui::ref_new(None)
   let space_menu_from_header : signals::Signal[Bool] = signals::signal(false)
-  // Only a composed Windows surface clips its children to host-supplied radii.
+  // Only a composed legacy Windows surface clips its children to host-supplied radii;
+  // in `rail_in_place` mode the card uses straight edges + Option A concave joins in `shadowRoom`.
   let card_radii = fn() -> (Double, Double) {
-    if store.composed.get().unwrap_or(false) { store.flyout_radii.get() } else { (0.0, 0.0) }
+    if !store.rail_in_place.get() && store.composed.get().unwrap_or(false) { store.flyout_radii.get() } else { (0.0, 0.0) }
   }
   root.corners(fn() {
     let (top, bottom) = card_radii()
     if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
   }).clips(fn() {
     let (top, bottom) = card_radii()
-    top > 0.0 || bottom > 0.0 || store.rail_in_place.get()
-  }).bounds_input(fn() {
-    store.rail_in_place.get()
+    top > 0.0 || bottom > 0.0
   })
   let model = zan_store_to_shell_model(
     store,
@@ -2981,6 +3029,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       .width(view::Live::By(sidebar_overlay_w))
       .points(view::Live::Is(false))
       .stacked(view::Live::Is(48))
+    zan_bind_rail_overlay_clip(root, b, rail_place, right_aligned=true, right_inset=trailing_seam)
   })
   let dl_menu = zan_download_menu(root, store, menu_opener)
   let (dl_peek, dl_veil) = zan_dl_peek(dl_body, store, dl_menu)
@@ -3278,8 +3327,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       gone: fn(v) { library_gone.shown(v) },
     }),
   )
-  build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
-  build_drm_card_panel(root, store, drm_opener, dark_by=model.dark)
+  build_site_controls_panel(root, store, controls_opener, dark_by=model.dark, rail_place~)
+  build_drm_card_panel(root, store, drm_opener, dark_by=model.dark, rail_place~)
   boost_watch_external_zap(root, store)
   // Auto-open System Playback prompt card once per `(tab_id, prompt_id)` when the
   // sidebar address capsule owns the badge and no other sidebar surface/editor is open.
@@ -3401,6 +3450,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       .width(view::Live::By(sidebar_overlay_w))
       .points(view::Live::Is(false))
       .stacked(view::Live::Is(49))
+    zan_bind_rail_overlay_clip(root, b, rail_place, right_aligned=true, right_inset=trailing_seam)
   })
   let icon_picker_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let se = store.space_edit
@@ -3466,7 +3516,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     sidebar_space_actions_by_wid.remove(store.surface_id)
     store.sidebar_tree.v = None
   }) |> ignore
-  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
+  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener, rail_place~)
   if rail_place is Some(at) {
     // Declare ONLY the card rectangle as the embedded surface's hit region so clicks in the horizontal `shadowRoom`
     // band pass through to the webpage on Windows native child-window fallback as well as macOS (PDR-011).
@@ -3506,20 +3556,30 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         ui::window_set_hit_rects(store.surface_id, [])
       }
     })
-    // (the card's own hairline, drawn on its edge as it grows)
+    // (the card's 1pt hairline on the page side: straight in `[8, PB-8]`, curving along the top/bottom 8pt
+    // concave joins and fading to 0 near `y=0` and `y=PB`, with zero stroke in the `[PB, H]` bottom frame strip)
     root.show(at.on, at_once=true, contents=true, fn(rim_host : view::View) -> Unit { let _ = rim_host.box(fn(rim : view::View) -> Unit {
-      let _ = rim.over(true).points(false).ground_drawn(fn() {
-        // (its line shows on the page's side alone: the other three lie a point past the root's own cut)
-        let g = at.shape(rim)
-        let out = if (at.right)() { 0.0 } else { 1.0 }
-        view::GroundShape::{ ..g, dx: g.dx - out, dy: g.dy - 1.0, dw: g.dw + 1.0, dh: g.dh + 2.0 }
-      }).edge(fn() {
-        let t = at.f.shown(rim)
-        if t <= 0.0 { (0.0, 0L) } else { (1.0, lg::alpha(if (spaced.dark)() { 0xFFFFFF24L } else { 0x00000014L }, t)) }
-      })
-      at.e.drives(rim, view::WayAxis::OwnWidth)
-      at.e.drives(rim, view::WayAxis::OwnLeft)
-      at.v.drives(rim, view::WayAxis::OwnLeft)
+      let _ = rim
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+      .width(view::Live::Is(Some(shell_ui::RAIL_JOIN_FADE_W)))
+      .points(view::Live::Is(false))
+      .says(view::Live::Is(Some(view::said(view::Role::Image))))
+      .drawn_off(view::Live::By(fn() {
+        let _ = root.laid_size_told()
+        (shell_ui::rail_hover_join_drawn_x(at, rim, root.laid_size().0), 0.0)
+      }), exact=true)
+      .alpha(view::Live::By(fn() {
+        let _ = root.laid_size_told()
+        let avail = root.laid_size().0 - at.shown_w(rim)
+        if (at.room)() <= 0.0 || avail <= 0.5 { 0.0 } else { at.f.shown(rim) }
+      }))
+      .shapes(view::Live::By(fn() {
+        let _ = root.laid_size_told()
+        let col = if (spaced.dark)() { 0xFFFFFF24L } else { 0x00000014L }
+        shell_ui::rail_hover_rim_shapes(root.laid_size().1, (at.right)(), col)
+      }))
+      at.e.drives(rim, view::WayAxis::TranslateX)
+      at.v.drives(rim, view::WayAxis::TranslateX)
     }) })
   }
   // Draw above the rows without changing their clipping or hit targets. On

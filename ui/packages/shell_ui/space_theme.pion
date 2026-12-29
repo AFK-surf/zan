@@ -620,6 +620,8 @@ let st_dial_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
 let st_paper_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
 let st_paper_light_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
 let st_paper_dark_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
+let st_paper_light_stops : signals::Ref[Option[Array[Int64]]] = signals::ref_new(None)
+let st_paper_dark_stops : signals::Ref[Option[Array[Int64]]] = signals::ref_new(None)
 
 ///| The grain tile's PNG, made once: sparse speckles, dark and light, at low opacity.
 fn st_grain_bytes() -> Bytes {
@@ -777,15 +779,32 @@ fn sidebar_paper_colors(dark : Bool) -> (Int64, Int64) {
   if dark { (0x392F2BFFL, 0x191919FFL) } else { (0xF9DDC1FFL, 0xD5EAFFFFL) }
 }
 
-fn sidebar_paper_png(dark : Bool) -> Bytes {
-  let cache = if dark { st_paper_dark_png } else { st_paper_light_png }
-  if cache.v is Some(png) { return png }
+fn st_paper_stops(dark : Bool) -> Array[Int64] {
+  let cache = if dark { st_paper_dark_stops } else { st_paper_light_stops }
+  if cache.v is Some(stops) { return stops }
   let (warm, cool) = sidebar_paper_colors(dark)
   let stops : Array[Int64] = []
   for i in 0..<12 {
     let t = dmath::min(1.0, i.to_double() / (11.0 * 0.75))
     stops.push(color::mix_rgba_oklab(cool, t, warm))
   }
+  cache.v = Some(stops)
+  stops
+}
+
+fn st_paper_color_at(dark : Bool, nx : Double, ny : Double) -> Int64 {
+  let stops = st_paper_stops(dark)
+  // Full-window gradient span (matching zan_frame_theme_policy.h):
+  // 465 / 1630 * 0.85023 = 0.24255 preserves the exact sidebar paper ramp.
+  let t = dmath::min(1.0, dmath::max(0.0, nx * 0.85023 + ny * 0.23119 - 0.04071))
+  let stop = t * 11.0
+  let i = if stop >= 11.0 { 10 } else { stop.to_int() }
+  shell_mix(stops[i], stops[i + 1], stop - i.to_double())
+}
+
+fn sidebar_paper_png(dark : Bool) -> Bytes {
+  let cache = if dark { st_paper_dark_png } else { st_paper_light_png }
+  if cache.v is Some(png) { return png }
   let w = 160
   let h = 160
   let rgba = FixedArray::make(w * h * 4, 255 as Byte)
@@ -793,12 +812,7 @@ fn sidebar_paper_png(dark : Bool) -> Bytes {
     let ny = y.to_double() / (h - 1).to_double()
     for x in 0..<w {
       let nx = x.to_double() / (w - 1).to_double()
-      // Full-window gradient span (matching zan_frame_theme_policy.h):
-      // 465 / 1630 * 0.85023 = 0.24255 preserves the exact sidebar paper ramp.
-      let t = dmath::min(1.0, dmath::max(0.0, nx * 0.85023 + ny * 0.23119 - 0.04071))
-      let stop = t * 11.0
-      let i = if stop >= 11.0 { 10 } else { stop.to_int() }
-      let rgb = shell_mix(stops[i], stops[i + 1], stop - i.to_double())
+      let rgb = st_paper_color_at(dark, nx, ny)
       let at = (y * w + x) * 4
       rgba[at] = ((rgb >> 24) & 255L).to_int().to_byte()
       rgba[at + 1] = ((rgb >> 16) & 255L).to_int().to_byte()
@@ -808,6 +822,43 @@ fn sidebar_paper_png(dark : Bool) -> Bytes {
   let png = pixels::png(w, h, rgba)
   cache.v = Some(png)
   png
+}
+
+///| Evaluates the exact composited frame theme color at surface-local `(px, py)` using the exact same formulas as
+///| `st_mount_theme_layers`: 1/2/3-stop horizontal & vertical gradients (linear when `smooth_stops=false`, Invar
+///| `mb_fade_edge` `1 - (1-t)^3*(4 - 3*(1-t))` when `smooth_stops=true`) plus optional Paper gradient overlay.
+pub fn space_theme_color_at(
+  stops : Array[Int64],
+  paper_alpha : Double,
+  dark : Bool,
+  full_frame : (Double, Double, Double, Double),
+  px : Double,
+  py : Double,
+  smooth_stops~ : Bool = false,
+) -> Int64 {
+  let (ox, oy, fw, fh) = full_frame
+  let tx = if fw > 0.0 { dmath::clamp((px + ox) / fw, 0.0, 1.0) } else { 0.0 }
+  let ty = if fh > 0.0 { dmath::clamp((py + oy) / fh, 0.0, 1.0) } else { 0.0 }
+  let curve = fn(t : Double) -> Double {
+    if smooth_stops {
+      let u = 1.0 - t
+      1.0 - u * u * u * (4.0 - 3.0 * u)
+    } else {
+      t
+    }
+  }
+  let mut c = if stops.length() > 0 { stops[0] } else { 0x000000FFL }
+  if stops.length() >= 2 {
+    c = shell_mix(c, stops[stops.length() - 1], curve(tx))
+  }
+  if stops.length() >= 3 {
+    c = shell_mix(c, stops[1], curve(ty))
+  }
+  if paper_alpha > 0.001 {
+    let pa = dmath::clamp(paper_alpha, 0.0, 1.0)
+    c = shell_mix(c, st_paper_color_at(dark, tx, ty), pa)
+  }
+  c
 }
 
 ///| How strong the grain layer is drawn for a grain setting (0..1): at most ST_GRAIN_MAX_ALPHA.

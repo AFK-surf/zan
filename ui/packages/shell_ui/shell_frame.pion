@@ -8877,7 +8877,7 @@ fn build_sidebar_contents(
     outer, model, emit,
     leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam,
     trailing_inset=trailing_inset,
-    swipe~, covered~, space_tips=Some(space_tips), space_tip_external=space_tip_external,
+    swipe~, covered~, body_veil~, space_tips=Some(space_tips), space_tip_external=space_tip_external,
     on_icon_menu~, reorder=match hooks { Some(h) => h.space_reorder; None => None },
     rail_at~, on_space_menu~, sidebar_paper~,
   )
@@ -9078,6 +9078,7 @@ fn build_space_carousel_bar(
   trailing_inset~ : () -> Double = fn() { SHELL_DOCKED_TRAILING_INSET },
   swipe~ : Option[ShellSpaceSwipe] = None,
   covered~ : () -> Bool = fn() { false },
+  body_veil~ : Option[() -> (Double, Double)] = None,
   space_tips~ : Option[SpaceTips] = None,
   space_tip_external~ : Option[SpaceTipExternal] = None,
   on_icon_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
@@ -9096,12 +9097,29 @@ fn build_space_carousel_bar(
   let sp_right_room = SP_32 + RAIL_HOVER_EDGE + SP_6
   if rail_at is Some((at, _)) {
     let pin_l = fn() -> Bool { at.pinned_layout.get() }
+    let veiled = fn() -> Bool { match body_veil { Some(veil) => veil().0 > SP_0, None => false } }
     sb.show(fn() { !at.settled_pinned.get() && !shell_private_on() }, at_once=true, fn(sp_row : view::View) -> Unit {
       let _ = sp_row.over(view::Live::By(pin_l), edges=(Some(SP_0), None, Some(SP_0), Some(rail_foot_extra + RAIL_PITCH)))
       .rigid().height(view::Live::Is(Some(RAIL_PITCH)))
       .margin(view::Live::By(fn() { let (lp, tp) = shell_rail_pads(at, trailing_inset()); (SP_0 - lp, SP_0, SP_0 - tp, SP_0) }))
-      .presses(view::Live::By(fn() { !pin_l() && !covered() })).in_use(view::Live::By(fn() { !pin_l() && !covered() }))
+      .presses(view::Live::By(fn() { !pin_l() && !covered() && !veiled() })).in_use(view::Live::By(fn() { !pin_l() && !covered() && !veiled() }))
       .hides(view::Live::By(covered)).alpha(view::Live::By(fn() { if covered() { 0.0 } else { rail_unpin_fade(at, sp_row) } }))
+      match body_veil {
+        Some(veil) => {
+          let cut = fn() -> Double {
+            let (up, _) = veil()
+            if up <= SP_0 { return SP_0 }
+            let (_, y, _, h) = sp_row.placed_window_now()
+            let own = sp_row.window_h() - (y + h)
+            if up > own { up - own } else { SP_0 }
+          }
+          let _ = sp_row
+          .clips(view::Live::By(fn() { let (up, ramp) = veil(); up > SP_0 || ramp > SP_0 }), down=true)
+          .clips_past(view::Live::By(fn() { SP_0 - cut() }))
+          .fades(view::Live::By(fn() { (SP_0, SP_0, SP_0, veil().1) }))
+        }
+        None => ()
+      }
       let _ = headless::button(sp_row, fn() { shell_space_name(model) }, fn(_e) -> Unit { if on_space_menu is Some(open) { open(sp_row, false) } }, fn(b : view::View, btn : headless::Button) -> Unit {
         let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
         let _ = b.fill().row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -9742,8 +9760,58 @@ pub fn build_embedded_sidebar(
           view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None }
         }
       }))
-      .shadow(view::Live::By(fn() { if in_place() { at.shadow(root, (model.dark)()) } else { (0.0, 0.0, 0L) } }))
-      .shadow_outside(view::Live::By(in_place))
+      // Isolate the hover card's outside drop shadow strictly to the webpage band `y in [0, PB]` so it never casts
+      // a dark step onto the bottom 8pt window-frame strip `[PB, H]`, and bridge the top/bottom 8pt concave arcs
+      // with soft concentric outer arcs clipped to `[0, PB]` underneath the opaque concave fillets.
+      root.show(in_place, at_once=true, fn(sh_host : view::View) -> Unit {
+        let _ = sh_host.over(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = sh_host.box(fn(sh_clip : view::View) -> Unit {
+          let _ = sh_clip
+          .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(RAIL_PAGE_GAP)))
+          .clips(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          // Full-height `[0, H]` shadow caster so the Gaussian shadow keeps uniform strength right to `y = PB`
+          // and is cleanly cut at `y = PB` by `sh_clip`.
+          let _ = sh_clip.box(fn(caster : view::View) -> Unit {
+            let _ = caster
+            .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(-RAIL_PAGE_GAP)))
+            .points(view::Live::Is(false))
+            .ground_drawn(view::Live::By(fn() { at.shape(caster) }))
+            .shadow(view::Live::By(fn() { at.shadow(caster, (model.dark)()) }))
+            .shadow_outside(view::Live::Is(true))
+            at.e.drives(caster, view::WayAxis::OwnWidth)
+            at.e.drives(caster, view::WayAxis::OwnLeft)
+            at.v.drives(caster, view::WayAxis::OwnLeft)
+          })
+          // Soft concentric shadow arcs along the page side of the top/bottom 8pt concave fillets.
+          let _ = sh_clip.box(fn(arc_sh : view::View) -> Unit {
+            let _ = arc_sh
+            .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, Some(SP_0)))
+            .width(view::Live::Is(Some(RAIL_JOIN_FADE_W)))
+            .points(view::Live::Is(false))
+            .says(view::Live::Is(Some(view::said(view::Role::Image))))
+            .drawn_off(view::Live::By(fn() {
+              let _ = root.laid_size_told()
+              (rail_hover_join_drawn_x(at, arc_sh, root.laid_size().0), SP_0)
+            }), exact=true)
+            .alpha(view::Live::By(fn() {
+              let _ = root.laid_size_told()
+              let avail = root.laid_size().0 - at.shown_w(arc_sh)
+              if (at.room)() <= 0.0 || avail <= 0.5 {
+                0.0
+              } else {
+                at.f.shown(arc_sh) * dmath::clamp(avail / SP_12, 0.0, 1.0)
+              }
+            }))
+            .shapes(view::Live::By(fn() {
+              let _ = sh_clip.laid_size_told()
+              rail_hover_arc_shadow_shapes(sh_clip.laid_size().1, (at.right)(), (model.dark)())
+            }))
+            at.e.drives(arc_sh, view::WayAxis::TranslateX)
+            at.v.drives(arc_sh, view::WayAxis::TranslateX)
+          })
+        })
+      })
       Some((at, gf))
     }
     None => None
@@ -9803,6 +9871,88 @@ pub fn build_embedded_sidebar(
         at.v.drives(z, view::WayAxis::OwnLeft)
       },
     )
+    // Top & bottom 8pt concave fillets + bottom 8pt window-frame smoothstep fade (Option A).
+    // Mounted above the shadow and theme ground, below sidebar content & Library; shapes depend only on
+    // `(H, right, theme)` so `Rail <-> Hover` and `Hover <-> Pinned` animations incur 0 layout and 0 path rebuilds.
+    let join_colors = fn() -> (Int64, Int64) {
+      let _ = root.laid_size_told()
+      let (sw, sh) = root.laid_size()
+      let pb = rail_hover_join_page_bottom(sh)
+      let tr = translucent_rail_mode()
+      let dark = (model.dark)()
+      let (stops, pa, _gr) = if tr {
+        let (s, p, g) = frame_vis()
+        shell_translucent_fallback_visual(s, p, g, dark, ui::platform() == 3, shell_space_window_alpha(model))
+      } else {
+        frame_vis()
+      }
+      let ff = space_theme_full_frame(
+        match window_frame { Some(f) => f(); None => (0.0, 0.0, 0.0, 0.0) },
+        sw,
+        sh,
+        pa > 0.001,
+      )
+      let ew = (at.width)()
+      let sample_x = if (at.right)() { dmath::max(0.0, sw - ew) } else { ew }
+      (
+        space_theme_color_at(stops, pa, dark, ff, sample_x, 0.0, smooth_stops=tr),
+        space_theme_color_at(stops, pa, dark, ff, sample_x, pb, smooth_stops=tr),
+      )
+    }
+    root.show(in_place, at_once=true, fn(join_host : view::View) -> Unit {
+      let _ = join_host.over(view::Live::Is(true)).points(view::Live::Is(false))
+      let _ = join_host.box(fn(join_box : view::View) -> Unit {
+        let _ = join_box
+        .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, Some(SP_0)))
+        .width(view::Live::Is(Some(RAIL_JOIN_FADE_W)))
+        .points(view::Live::Is(false))
+        .says(view::Live::Is(Some(view::said(view::Role::Image))))
+        .drawn_off(view::Live::By(fn() {
+          let _ = root.laid_size_told()
+          (rail_hover_join_drawn_x(at, join_box, root.laid_size().0), SP_0)
+        }), exact=true)
+        .alpha(view::Live::By(fn() {
+          let _ = root.laid_size_told()
+          let avail = root.laid_size().0 - at.shown_w(join_box)
+          if (at.room)() <= 0.0 || avail <= 0.5 {
+            return 0.0
+          }
+          let fa = at.f.shown(join_box)
+          if translucent_rail_mode() { fa * gf.page_alpha(at, join_box) } else { fa }
+        }))
+        .shapes(view::Live::By(fn() {
+          let _ = root.laid_size_told()
+          let (_, sh) = root.laid_size()
+          let (tc, bc) = join_colors()
+          rail_hover_join_shapes(sh, (at.right)(), tc, bc)
+        }))
+        at.e.drives(join_box, view::WayAxis::TranslateX)
+        at.v.drives(join_box, view::WayAxis::TranslateX)
+        // Bottom 8pt window-frame strip `[PB, H]`: GPU smoothstep fade `1 -> 0` over `RAIL_JOIN_FADE_W` (14pt)
+        // with `0.5pt` card-side overlap so fractional DPI scales never show a hairline seam.
+        let _ = join_box.box(fn(foot_fade : view::View) -> Unit {
+          let _ = foot_fade
+          .over_at(view::Live::By(fn() {
+            if (at.right)() {
+              (Some(SP_0), None, Some(-0.5), Some(SP_0))
+            } else {
+              (Some(-0.5), None, Some(SP_0), Some(SP_0))
+            }
+          }))
+          .height(view::Live::Is(Some(RAIL_PAGE_GAP)))
+          .points(view::Live::Is(false))
+          .fades(view::Live::By(fn() {
+            if (at.right)() { (RAIL_JOIN_FADE_W, 0.0, 0.0, 0.0) } else { (0.0, 0.0, RAIL_JOIN_FADE_W, 0.0) }
+          }), smooth=true)
+          let _ = foot_fade.box(fn(fill : view::View) -> Unit {
+            let _ = fill
+            .over(view::Live::Is(true))
+            .points(view::Live::Is(false))
+            .ground(view::Live::By(fn() { join_colors().1 }))
+          })
+        })
+      })
+    })
   }
   // Publish active Space swipe progress for this browser window so sibling surfaces (blank/NTP canvas)
   // transition their background in lockstep with the sidebar.
