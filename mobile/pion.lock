@@ -95,8 +95,8 @@ subdir = "packages/icons"
 [[package]]
 name = "invar_icons"
 git = "https://github.com/AFK-surf/invar-ui.git"
-ref = "rev:25b5ad1fc937094837eae974500217b1b4cd1814"
-rev = "25b5ad1fc937094837eae974500217b1b4cd1814"
+ref = "rev:1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
+rev = "1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
 subdir = "packages/invar_icons"
 
 [[package]]
@@ -109,22 +109,22 @@ subdir = "packages/jpeg"
 [[package]]
 name = "mobile_audit"
 git = "https://github.com/AFK-surf/invar-ui.git"
-ref = "rev:25b5ad1fc937094837eae974500217b1b4cd1814"
-rev = "25b5ad1fc937094837eae974500217b1b4cd1814"
+ref = "rev:1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
+rev = "1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
 subdir = "packages/mobile_audit"
 
 [[package]]
 name = "mobile_tokens"
 git = "https://github.com/AFK-surf/invar-ui.git"
-ref = "rev:25b5ad1fc937094837eae974500217b1b4cd1814"
-rev = "25b5ad1fc937094837eae974500217b1b4cd1814"
+ref = "rev:1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
+rev = "1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
 subdir = "packages/mobile_tokens"
 
 [[package]]
 name = "mobile_ui"
 git = "https://github.com/AFK-surf/invar-ui.git"
-ref = "rev:25b5ad1fc937094837eae974500217b1b4cd1814"
-rev = "25b5ad1fc937094837eae974500217b1b4cd1814"
+ref = "rev:1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
+rev = "1d41d02ffd7a93a6a2d1a6613bc381ec41d5d2ff"
 subdir = "packages/mobile_ui"
 
 [[package]]
