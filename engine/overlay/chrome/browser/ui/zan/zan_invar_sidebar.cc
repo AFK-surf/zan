@@ -1594,6 +1594,7 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
     cached_archived_tabs_.clear();
     cached_pins_.clear();
     pin_title_state_.clear();
+    pins_pending_verify_.clear();
     cached_tab_meta_by_url_.clear();
     cached_favorites_profile_id_.clear();
     cached_profile_snapshot_ver_ = 0;
@@ -6174,7 +6175,13 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                 }
               }
               self->RefreshSharedStoreState();
+              if (!self) {
+                return;
+              }
               self->PushSnapshot();
+              if (!self) {
+                return;
+              }
               self->ReplyForMount(reply_sid, gen, rid, ok,
                                   ok ? base::Value(true)
                                      : base::Value("profile_switch_failed"));
@@ -6371,7 +6378,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     self->PushSnapshot();
-    self->Reply(reply_surface_id, req_id, true, base::Value(true));
+    if (self) {
+      self->Reply(reply_surface_id, req_id, true, base::Value(true));
+    }
     return;
   }
 
@@ -6539,7 +6548,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       if (ok) {
         self->PushSnapshot();
       }
-      self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
+      if (self) {
+        self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
+      }
     }
     return;
   }
@@ -7459,7 +7470,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         model->ActivateTabAt(*bound_idx);
         if (alive()) {
           self->PushSnapshot();
-          self->Reply(reply_surface_id, req_id, true, base::Value(true));
+          if (self) {
+            self->Reply(reply_surface_id, req_id, true, base::Value(true));
+          }
         }
         return;
       }
@@ -7487,7 +7500,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       BindTabToEssential(model, ins_idx, pid, fav_id, target.spec());
       if (alive()) {
         self->PushSnapshot();
-        self->Reply(reply_surface_id, req_id, true, base::Value(true));
+        if (self) {
+          self->Reply(reply_surface_id, req_id, true, base::Value(true));
+        }
       }
       return;
     }
@@ -7557,7 +7572,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
       self->PushSnapshot();
-      self->Reply(reply_surface_id, req_id, true, base::Value(true));
+      if (self) {
+        self->Reply(reply_surface_id, req_id, true, base::Value(true));
+      }
       return;
     }
 
@@ -7573,8 +7590,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         if (ok) {
           self->PushSnapshot();
         }
-        self->Reply(reply_surface_id, req_id, ok,
-                    ok ? base::Value(true) : base::Value("cannot_split"));
+        if (self) {
+          self->Reply(reply_surface_id, req_id, ok,
+                      ok ? base::Value(true) : base::Value("cannot_split"));
+        }
       }
       return;
     }
@@ -11014,7 +11033,7 @@ bool ZanInvarSidebar::OpenTabsOfSpace(
   base::WeakPtr<ZanInvarSidebar> weak = weak_factory_.GetWeakPtr();
   const bool was_suppressed = suppress_background_tab_toast_;
   suppress_background_tab_toast_ = true;
-  content::WebContents* to_activate = nullptr;
+  int to_activate_tid = -1;
   for (const zan::DeletedSpaceTabRecord& tab : record.tabs) {
     const GURL url(tab.url);
     if (!url.is_valid()) {
@@ -11038,6 +11057,21 @@ bool ZanInvarSidebar::OpenTabsOfSpace(
         if (!weak) {
           return false;
         }
+        const bool same_target = GetActiveBrowser() == active_browser &&
+                                 active_browser->GetTabStripModel() == model;
+        const auto live_idx =
+            same_target ? FindTabIndexById(model, tid) : std::nullopt;
+        const auto after_pin =
+            zan::DecideOpenTabsAfterPin(same_target, live_idx.has_value());
+        if (after_pin == zan::OpenTabsAfterPinAction::kStopBatchCutShort) {
+          cut_short = true;
+          break;
+        }
+        if (after_pin == zan::OpenTabsAfterPinAction::kSkipTabCutShort) {
+          cut_short = true;
+          continue;
+        }
+        wc = model->GetWebContentsAt(*live_idx);
       }
     }
     auto& placement = tab_placements_by_profile_[pid][tid];
@@ -11050,7 +11084,7 @@ bool ZanInvarSidebar::OpenTabsOfSpace(
     }
     SaveSessionTab(wc);
     if (tab.was_active) {
-      to_activate = wc;
+      to_activate_tid = tid;
     }
   }
   suppress_background_tab_toast_ = was_suppressed;
@@ -11061,10 +11095,9 @@ bool ZanInvarSidebar::OpenTabsOfSpace(
       active_browser->GetTabStripModel() == model) {
     active_space_id_ = record.space_id;
     SaveWindowSpace(active_browser, active_space_id_);
-    if (to_activate) {
-      const int idx = model->GetIndexOfWebContents(to_activate);
-      if (idx != TabStripModel::kNoTab) {
-        model->ActivateTabAt(idx);
+    if (to_activate_tid > 0) {
+      if (const auto idx = FindTabIndexById(model, to_activate_tid)) {
+        model->ActivateTabAt(*idx);
         if (!weak) {
           return false;
         }
@@ -11870,6 +11903,9 @@ void ZanInvarSidebar::HandleReorderFavorites(const base::DictValue& params,
             }
             self->TakeFavorites(profile_id, applied);
             self->PushSnapshot();
+            if (!self) {
+              return;
+            }
             self->ReplyForMount(
                 sid, gen, rid, ok,
                 ok ? base::Value(true) : base::Value(std::move(err)));
