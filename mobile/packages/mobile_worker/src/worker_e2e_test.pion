@@ -6,6 +6,7 @@
 ///| 5. Dual-platform OAuth (iOS WebAuth + Android Play Services) + bucketed history sync + ExchangeToken rollback + on_url persist.
 
 import "fs"
+import "http"
 import "json"
 import "mobile_core"
 import "os"
@@ -93,6 +94,7 @@ struct MockServer {
   mut get_count : Int
   mut post_count : Int
   mut patch_count : Int
+  mut delete_count : Int
   mut token_post_count : Int
   mut token_response : String
   mut force_drive_status : Int
@@ -101,7 +103,7 @@ struct MockServer {
 
 fn MockServer::new() -> MockServer {
   MockServer::{
-    entries: Map::new(), next_fid: 1, http_calls: 0, get_count: 0, post_count: 0, patch_count: 0, token_post_count: 0,
+    entries: Map::new(), next_fid: 1, http_calls: 0, get_count: 0, post_count: 0, patch_count: 0, delete_count: 0, token_post_count: 0,
     token_response: "{\"access_token\":\"tok-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
     force_drive_status: 0, on_list_hook: None,
   }
@@ -200,6 +202,22 @@ fn MockServer::handle(self : MockServer, spec : seep_webdav::HttpRequestSpec) ->
     if self.find_by_id(fid) is Some(e) {
       e.body = spec.body.to_string()
       return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: json::stringify(json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(fid))])).to_bytes() })
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
+  }
+  if spec.method == "DELETE" && spec.url.contains("/files/") {
+    self.delete_count += 1
+    let idx = spec.url.index_of("/files/")
+    let rest = spec.url.slice(idx + 7, spec.url.length())
+    let q = rest.index_of("?")
+    let fid = if q >= 0 { rest.slice(0, q) } else { rest }
+    let mut del_path : Option[String] = None
+    for p in self.entries.keys() {
+      if self.entries.get(p) is Some(e) && e.file_id == fid { del_path = Some(p); break }
+    }
+    if del_path is Some(p) {
+      let _ = self.entries.remove(p)
+      return Ok(seep_webdav::HttpResponseView::{ status: 204, headers: [], body: Bytes::new(0) })
     }
     return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
   }
@@ -659,7 +677,7 @@ test "6. P0 controller replacement blocks stale same-epoch SyncDone, AuthExpired
   let fake_done = zan_mobile_app::SyncDonePayload::{
     session_epoch: 1, sync_seq: 1, synced_at_ms: 6100L,
     remote_spaces_json: "[[\"mac-a\",{\"updated_at_ms\":6000,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"AliceSpace\",\"updated_at_ms\":6000}],\"favorites\":[],\"pinnedTabs\":[]}]]",
-    other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
+    remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
     active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
   }
   // Direct handle_sync_event_for(gen_a, ...) AND old worker emit MUST both be rejected!
@@ -681,7 +699,7 @@ test "6. P0 controller replacement blocks stale same-epoch SyncDone, AuthExpired
   let bob_done = zan_mobile_app::SyncDonePayload::{
     session_epoch: 1, sync_seq: 1, synced_at_ms: 6200L,
     remote_spaces_json: "[[\"mac-b\",{\"updated_at_ms\":6100,\"spaces\":[{\"id\":\"sp-b\",\"name\":\"BobSpace\",\"updated_at_ms\":6100}],\"favorites\":[],\"pinnedTabs\":[]}]]",
-    other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
+    remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
     active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
   }
   sctx_b.emit(zan_mobile_app::SyncEv::SyncDone(bob_done))
@@ -757,7 +775,7 @@ test "7. P1#2 Loading pin B + 401 merges/persists A+B across switch-before-drain
   debug_assert(state.pins_load_phase() != zan_mobile_app::PinsLoadPhase::Ready(ep_bob), "Alice Ok(None) MUST NOT mark Bob Ready")
   let bob_empty_sync = zan_mobile_app::SyncDonePayload::{
     session_epoch: ep_bob, sync_seq: 1, synced_at_ms: 7200L,
-    remote_spaces_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
+    remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
     history_delete_buckets_json: "[]", active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
   }
   state.handle_sync_event(zan_mobile_app::SyncEv::SyncDone(bob_empty_sync))
@@ -926,7 +944,7 @@ test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes Au
   let ep2 = ctrl.activate_session("tok-9b", Some("alice@example.com"))
   let done2 = zan_mobile_app::SyncDonePayload::{
     session_epoch: ep2, sync_seq: 2, synced_at_ms: 9200L,
-    remote_spaces_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
+    remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
     history_delete_buckets_json: "[]", active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
   }
   debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncDone(done2), 9200L) == zan_mobile_app::SyncApplyOutcome::SnapshotSynced, "seq=2 applied")
@@ -1339,4 +1357,512 @@ test "13. P1-2: update_settings bulk disable advances epoch, blocks queued HTTP,
   let d = s2.complete_android_play_result(id, mobile_core::AndroidPlayResult::DirectAuthorized("tok-ok", ["https://www.googleapis.com/auth/drive.appdata"]))
   debug_assert(d is mobile_core::AuthCallbackDecision::IgnoredStale(_) && !c2.is_signed_in() && s2.sync_auth_notice() == "", "direct disable blocks late Android result")
   s2.dispose()
+}
+
+test "14. default-off zero-trace & zero-network invariant: sync_feature_enabled == false writes 0 sync files and sends 0 HTTP requests" (w : World) {
+  let dir = make_tmp_dir(w, "default-off")
+  let now = signals::ref_new(14000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  debug_assert(!mobile_core::MobileSettings::default().sync_feature_enabled, "MobileSettings::default().sync_feature_enabled must stay false")
+  debug_assert(!state.sync_feature_enabled(), "fresh MobileAppState must have sync disabled by default")
+
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-off", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  let pctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, state)
+    pctx_ref.v = Some(pc)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let pctx = match pctx_ref.v { Some(x) => x; None => panic("pctx") }
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("sctx") }
+  let srv = MockServer::new()
+
+  // Attempt sync triggers while default-off: all must be no-ops.
+  debug_assert(!state.request_sync(), "request_sync must return false when sync_feature_enabled == false")
+  let _ = state.tick_sync_scheduler()
+  t.frame()
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pctx)
+  while pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }) { () }
+  debug_assert(srv.http_calls == 0, "0 HTTP requests when sync_feature_enabled == false")
+
+  // Zero *zan-sync* / *zan_sync* / pending_pins_* / mobile_device_id.txt files on disk.
+  if fs::read_dir(w, dir) is Ok(entries) {
+    for e in entries {
+      let low = zan_sync_core::ascii_lower(e.name)
+      debug_assert(!low.contains("zan-sync") && !low.contains("zan_sync") && !low.starts_with("pending_pins_") && low != "mobile_device_id.txt", "unexpected sync file on disk when default-off: " + e.name)
+    }
+  }
+  cleanup_tmp_dir(w, dir)
+}
+
+test "15. resolve_host_sync_controller loopback endpoint overrides: default Google URLs, 127.0.0.1/[::1] allowed, non-loopback HTTP rejected" (w : World) {
+  let cid = "12345-lb.apps.googleusercontent.com"
+  // 1. Unset env -> 100% Google production defaults.
+  let def_ctrl = must_ok(resolve_host_sync_controller_checked([], 1, default_ios_client_id=cid))
+  debug_assert(def_ctrl.api_base == "https://www.googleapis.com/drive/v3", "default api_base")
+  debug_assert(def_ctrl.upload_base == "https://www.googleapis.com/upload/drive/v3", "default upload_base")
+  debug_assert(def_ctrl.oauth.config.token_url == zan_sync_core::GOOGLE_TOKEN_URL, "default token_url")
+  debug_assert(def_ctrl.oauth.config.auth_base_url == zan_sync_core::GOOGLE_AUTH_URL, "default auth_base_url")
+
+  // 2. Explicit 127.0.0.1 and [::1] loopback overrides -> allowed.
+  let lb_vars : Array[(String, String)] = [
+    ("ZAN_SYNC_API_BASE", "http://127.0.0.1:18080/drive/v3"),
+    ("ZAN_SYNC_UPLOAD_BASE", "http://127.0.0.1:18080/upload/drive/v3"),
+    ("ZAN_OAUTH_TOKEN_URL", "http://[::1]:18080/oauth2/token"),
+    ("ZAN_OAUTH_AUTH_URL", "http://127.0.0.1:18080/oauth2/auth"),
+  ]
+  let lb_ctrl = must_ok(resolve_host_sync_controller_checked(lb_vars, 1, default_ios_client_id=cid))
+  debug_assert(lb_ctrl.api_base == "http://127.0.0.1:18080/drive/v3", "loopback api_base applied")
+  debug_assert(lb_ctrl.upload_base == "http://127.0.0.1:18080/upload/drive/v3", "loopback upload_base applied")
+  debug_assert(lb_ctrl.oauth.config.token_url == "http://[::1]:18080/oauth2/token", "loopback IPv6 token_url applied")
+  debug_assert(lb_ctrl.oauth.config.auth_base_url == "http://127.0.0.1:18080/oauth2/auth", "loopback auth_base_url applied")
+
+  // 3. Partial loopback overrides (1/2/3 vars or blank value) MUST fail closed so traffic never leaks to prod Google.
+  let partial_cases : Array[(String, Array[(String, String)])] = [
+    ("only ZAN_SYNC_API_BASE", [("ZAN_SYNC_API_BASE", "http://127.0.0.1:18080/drive/v3")]),
+    ("only ZAN_SYNC_UPLOAD_BASE", [("ZAN_SYNC_UPLOAD_BASE", "http://127.0.0.1:18080/upload/drive/v3")]),
+    ("only ZAN_OAUTH_TOKEN_URL", [("ZAN_OAUTH_TOKEN_URL", "http://127.0.0.1:18080/oauth2/token")]),
+    ("only ZAN_OAUTH_AUTH_URL", [("ZAN_OAUTH_AUTH_URL", "http://127.0.0.1:18080/oauth2/auth")]),
+    ("blank ZAN_SYNC_API_BASE alone", [("ZAN_SYNC_API_BASE", "   ")]),
+    ("3 of 4 vars", [
+      ("ZAN_SYNC_API_BASE", "http://127.0.0.1:18080/drive/v3"),
+      ("ZAN_SYNC_UPLOAD_BASE", "http://127.0.0.1:18080/upload/drive/v3"),
+      ("ZAN_OAUTH_TOKEN_URL", "http://127.0.0.1:18080/oauth2/token"),
+    ]),
+    ("4 vars with 1 blank", [
+      ("ZAN_SYNC_API_BASE", "http://127.0.0.1:18080/drive/v3"),
+      ("ZAN_SYNC_UPLOAD_BASE", ""),
+      ("ZAN_OAUTH_TOKEN_URL", "http://127.0.0.1:18080/oauth2/token"),
+      ("ZAN_OAUTH_AUTH_URL", "http://127.0.0.1:18080/oauth2/auth"),
+    ]),
+  ]
+  for pc in partial_cases {
+    let (label, vars) = pc
+    debug_assert(resolve_host_sync_controller_checked(vars, 1, default_ios_client_id=cid).is_err(), "partial override must fail closed: " + label)
+    let fb = resolve_host_sync_controller(vars, 1, default_ios_client_id=cid)
+    debug_assert(
+      !fb.api_base.contains("googleapis.com") && !fb.upload_base.contains("googleapis.com") &&
+      !fb.oauth.config.token_url.contains("googleapis.com") && !fb.oauth.config.auth_base_url.contains("google.com"),
+      "unchecked resolver never leaks prod Google URLs on partial override: " + label,
+    )
+  }
+
+  // 4. Non-loopback HTTP (and localhost hostname HTTP) rejected by both checked resolver and fail-closed fallback + execute_http_request.
+  let bad_urls = [
+    "http://evil.example.com/drive/v3",
+    "http://192.168.1.50:8080/drive/v3",
+    "http://localhost:18080/drive/v3",
+    "http://127.0.0.2:18080/drive/v3",
+  ]
+  for bad in bad_urls {
+    let bad_vars : Array[(String, String)] = [
+      ("ZAN_SYNC_API_BASE", bad),
+      ("ZAN_SYNC_UPLOAD_BASE", "http://127.0.0.1:18080/upload/drive/v3"),
+      ("ZAN_OAUTH_TOKEN_URL", "http://127.0.0.1:18080/oauth2/token"),
+      ("ZAN_OAUTH_AUTH_URL", "http://127.0.0.1:18080/oauth2/auth"),
+    ]
+    debug_assert(resolve_host_sync_controller_checked(bad_vars, 1, default_ios_client_id=cid).is_err(), "checked resolver must reject: " + bad)
+    let fallback = resolve_host_sync_controller(bad_vars, 1, default_ios_client_id=cid)
+    debug_assert(fallback.api_base != "https://www.googleapis.com/drive/v3" && fallback.api_base != bad, "unchecked resolver fails closed without falling back to Google prod")
+    let spec = seep_webdav::HttpRequestSpec::{ method: "GET", url: bad, path: "", headers: [], body: Bytes::new(0), allow_redirects: false }
+    debug_assert(execute_http_request(w, spec).is_err(), "execute_http_request must reject non-loopback HTTP: " + bad)
+  }
+}
+
+test "16. account switch fail-closed cache/cursor isolation + reversible DeleteRemoteDeviceData worker roundtrip" (w : World) {
+  let dir = make_tmp_dir(w, "acct-del")
+  let now = signals::ref_new(16000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-16", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (_, sc) = attach_worker_pairs(root, state)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("sctx") }
+
+  let srv = MockServer::new()
+  let _ = srv.seed("v1/devices/mac-desk-16/meta.json", "{\"schema_version\":1,\"device_id\":\"mac-desk-16\",\"device_name\":\"Mac16\",\"platform\":\"macos\",\"app_version\":\"0.5.31\",\"updated_at_ms\":15000}")
+  let _ = srv.seed("v1/devices/mac-desk-16/spaces.json", "{\"updated_at_ms\":15000,\"spaces\":[{\"id\":\"sp-alice\",\"name\":\"AliceSpace\",\"updated_at_ms\":15000}],\"favorites\":[],\"pinnedTabs\":[]}")
+  let _ = srv.seed("v1/devices/mac-desk-16/bookmarks.json", "{\"updated_at_ms\":15000,\"bookmarks\":[{\"id\":\"bm-alice\",\"title\":\"AliceBM\",\"url\":\"https://zan.bz/alice\",\"updated_at_ms\":15000}]}")
+  let _ = srv.seed("v1/devices/mac-desk-16/history/2026-12-29T10.jsonl", "{\"url\":\"https://zan.bz/alice-h\",\"title\":\"AH\",\"visited_at_ms\":1798538400000,\"visit_id\":\"vh-1\"}\n")
+
+  // Alice syncs and populates remote spaces, bookmarks, and history cursors.
+  let _ = ctrl.activate_session("tok-alice", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "alice sync dispatched")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "alice sync pumped")
+  t.frame()
+  debug_assert(ctrl.store.view.spaces.length() == 1 && ctrl.store.merged_bookmarks_doc().bookmarks.length() == 1 && ctrl.last_history_count() == 1, "alice loaded spaces, bookmarks, and history")
+  debug_assert(srv.entries.get("v1/devices/ios-dev-16/meta.json").is_some() && srv.entries.get("v1/devices/ios-dev-16/tabs.json").is_some(), "alice uploaded mobile meta.json and tabs.json")
+
+  // Back-to-back request_delete_remote_device_data() + request_sync() BEFORE consuming RemoteDeviceDataDeleted
+  // must defer RunSync until delete clears local cursors, preserving mac-desk-16 history (never lost to stale EOF cursor).
+  now.v += 5000L
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete remote dispatched")
+  debug_assert(!state.request_sync(), "back-to-back sync deferred without false-positive true while delete in flight")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "delete remote pumped first")
+  t.frame()
+  debug_assert(srv.entries.get("v1/devices/ios-dev-16/meta.json").is_none() && srv.entries.get("v1/devices/ios-dev-16/tabs.json").is_none(), "mobile remote files deleted")
+  debug_assert(srv.entries.get("v1/devices/mac-desk-16/spaces.json").is_some() && srv.entries.get("v1/devices/mac-desk-16/bookmarks.json").is_some(), "desktop remote files preserved")
+  // Applying RemoteDeviceDataDeleted cleared local cache + cursors and dispatched the deferred RunSync with fresh {} cursors.
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "deferred RunSync pumped with fresh cursors")
+  t.frame()
+  debug_assert(ctrl.store.view.spaces.length() == 1 && ctrl.store.merged_bookmarks_doc().bookmarks.length() == 1 && ctrl.last_history_count() == 1, "back-to-back delete + sync preserved other-device history, spaces, and bookmarks")
+
+  // Standalone DeleteRemoteDeviceData (no concurrent sync) clears local remote cache cleanly.
+  debug_assert(ctrl.request_delete_remote_device_data(), "standalone delete dispatched")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "standalone delete pumped")
+  t.frame()
+  debug_assert(ctrl.store.view.spaces.length() == 0 && ctrl.store.merged_bookmarks_doc().bookmarks.length() == 0 && ctrl.last_history_count() == 0, "local remote cache cleared")
+
+  // Re-sync restores Alice's desktop data, then switching to Bob fail-closed wipes everything.
+  now.v += 5000L
+  debug_assert(state.request_sync(), "alice re-sync dispatched")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "alice re-sync pumped")
+  t.frame()
+  debug_assert(ctrl.store.view.spaces.length() == 1 && ctrl.store.merged_bookmarks_doc().bookmarks.length() == 1 && ctrl.last_history_count() == 1, "alice reversible re-sync restored data")
+
+  let _ = ctrl.activate_session("tok-bob", Some("bob@example.com"), now_ms=now.v + 1000L)
+  debug_assert(ctrl.store.view.spaces.length() == 0 && ctrl.store.merged_bookmarks_doc().bookmarks.length() == 0 && ctrl.last_history_count() == 0, "switching to Bob wiped all Alice remote caches and cursors")
+
+  t.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "17. real loopback HTTP 127.0.0.1 two-device roundtrip via execute_http_request" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(l >= 0, "tcp_listen 127.0.0.1:0")
+  let port = tcp_local_port(w, l)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let api_base = base + "/drive/v3"
+  let upload_base = base + "/upload/drive/v3"
+
+  // Verify resolve_host_sync_controller_checked accepts the live loopback server endpoints (all 4 set).
+  let checked_ctrl = must_ok(resolve_host_sync_controller_checked(
+    [
+      ("ZAN_SYNC_API_BASE", api_base),
+      ("ZAN_SYNC_UPLOAD_BASE", upload_base),
+      ("ZAN_OAUTH_TOKEN_URL", base + "/oauth2/token"),
+      ("ZAN_OAUTH_AUTH_URL", base + "/oauth2/auth"),
+    ],
+    1,
+    default_ios_client_id="99999-loopback.apps.googleusercontent.com",
+  ))
+  debug_assert(checked_ctrl.api_base == api_base && checked_ctrl.upload_base == upload_base, "resolved loopback endpoints")
+
+  let stop = AtomicInt::new(0)
+  let server_ok = AtomicInt::new(1)
+  let desktop_survived = AtomicInt::new(0)
+  let mobile_deleted = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let srv = MockServer::new()
+      let _ = srv.seed("v1/devices/mac-lb-1/meta.json", "{\"schema_version\":1,\"device_id\":\"mac-lb-1\",\"device_name\":\"Mac Loopback\",\"platform\":\"macos\",\"app_version\":\"0.5.31\",\"updated_at_ms\":1000}")
+      let _ = srv.seed("v1/devices/mac-lb-1/spaces.json", "{\"updated_at_ms\":1000,\"spaces\":[{\"id\":\"sp-lb\",\"name\":\"Loopback Space\",\"updated_at_ms\":1000}],\"favorites\":[],\"pinnedTabs\":[]}")
+      let _ = srv.seed("v1/devices/mac-lb-1/bookmarks.json", "{\"updated_at_ms\":1000,\"bookmarks\":[{\"id\":\"bm-lb\",\"title\":\"Desk BM\",\"url\":\"https://zan.bz/lb\",\"updated_at_ms\":1000}]}")
+      while stop.load() == 0 {
+        let fd = tcp_accept(w, l)
+        if fd < 0 { break }
+        if stop.load() != 0 { tcp_close(w, fd); break }
+        match http::read_http_request(w, fd) {
+          Ok(req) => {
+            if req.path == "/__shutdown" {
+              let _ = http::write_http_response(w, fd, http::ok_json("{\"ok\":true}"))
+              tcp_close(w, fd)
+              break
+            }
+            let hdrs : Array[seep_webdav::HttpHeader] = []
+            for k in req.headers.keys() {
+              if req.headers.get(k) is Some(v) { hdrs.push(seep_webdav::HttpHeader::new(k, v)) }
+            }
+            let full_path = if req.query != "" { req.path + "?" + req.query } else { req.path }
+            let spec = seep_webdav::HttpRequestSpec::{
+              method: req.method,
+              url: base + full_path,
+              path: full_path,
+              headers: hdrs,
+              body: req.body.to_bytes(),
+              allow_redirects: false,
+            }
+            match srv.handle(spec) {
+              Ok(r) => {
+                let hresp = http::HttpResponse::{
+                  status: r.status,
+                  status_text: http::status_text_for(r.status),
+                  content_type: "application/json",
+                  body: r.body.to_string(),
+                }
+                let _ = http::write_http_response(w, fd, hresp)
+              }
+              Err(msg) => {
+                server_ok.store(0)
+                let _ = http::write_http_response(w, fd, http::err_json(500, msg))
+              }
+            }
+          }
+          Err(_) => ()
+        }
+        tcp_close(w, fd)
+      }
+      if srv.entries.get("v1/devices/mac-lb-1/spaces.json").is_some() { desktop_survived.store(1) }
+      if srv.entries.get("v1/devices/ios-lb-1/meta.json").is_none() { mobile_deleted.store(1) }
+    })
+
+    let cfg = dal::GdriveConfig::{ access_token: "lb-tok", api_base, upload_base }
+    let live_exec = fn(spec : seep_webdav::HttpRequestSpec) { execute_http_request(w, spec) }
+    let bm_fs : Array[json::JsonField] = []
+    zan_sync_core::jf_s(bm_fs, "id", "bm-mob-lb")
+    zan_sync_core::jf_s(bm_fs, "title", "Phone BM")
+    zan_sync_core::jf_s(bm_fs, "url", "https://zan.bz/phone-bm")
+    zan_sync_core::jf_i(bm_fs, "updated_at_ms", 2000L)
+    let mob_bm = zan_sync_core::LwwEntry::{ id: "bm-mob-lb", updated_at_ms: 2000L, deleted_at_ms: None, raw_fields: bm_fs }
+    let mob_visit = zan_sync_core::HistoryVisit::{ url: "https://zan.bz/lb-visit", title: "LB Visit", visited_at_ms: 1798538400000L, visit_id: "lb-v1", extra: [] }
+
+    let out = match mobile_core::run_drive_sync_cycle(
+      mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-lb-1", platform: mobile_core::Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 2000L },
+      live_exec,
+      device_name="iPhone Loopback",
+      pending_bookmarks=[mob_bm],
+      pending_history_visits=[mob_visit],
+    ) {
+      Ok(v) => v
+      Err(_) => panic("real loopback run_drive_sync_cycle failed")
+    }
+    debug_assert(out.remote_spaces.length() == 1 && out.remote_bookmarks.length() == 2, "real HTTP synced desktop + mobile spaces & bookmarks")
+    debug_assert(out.history_visits.length() == 1, "real HTTP uploaded mobile history visit")
+
+    let deleted = match mobile_core::delete_remote_device_data(cfg, "ios-lb-1", live_exec) {
+      Ok(n) => n
+      Err(_) => panic("real loopback delete_remote_device_data failed")
+    }
+    debug_assert(deleted >= 4, "real HTTP deleted all mobile files (meta, tabs, bookmarks, history)")
+
+    // Cleanly wake & stop loopback server.
+    stop.store(1)
+    let _ = execute_http_request(w, seep_webdav::HttpRequestSpec::{ method: "GET", url: base + "/__shutdown", path: "/__shutdown", headers: [], body: Bytes::new(0), allow_redirects: false })
+  })
+  tcp_close(w, l)
+  debug_assert(server_ok.load() == 1, "loopback HTTP server had 0 unexpected errors")
+  debug_assert(desktop_survived.load() == 1, "desktop file survived real HTTP mobile delete")
+  debug_assert(mobile_deleted.load() == 1, "mobile meta.json deleted over real HTTP")
+}
+
+test "18. R3 P1-1/P1-2: delete-in-flight auto-archive + new tab uploads live tabs, and delete 503 reschedules backoff auto-wake without re-deleting" (w : World) {
+  let dir = make_tmp_dir(w, "r3-del-sync")
+  let now = signals::ref_new(1000000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-18", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (_, sc) = attach_worker_pairs(root, state)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("sctx") }
+  let srv = MockServer::new()
+  let _ = ctrl.activate_session("tok-r3", Some("r3@example.com"), now_ms=now.v)
+
+  // Part A: open /old -> sync -> request delete + sync -> run_auto_archive() archives /old and open /new before delete finishes.
+  let _ = state.open_url("https://zan.bz/old")
+  debug_assert(state.request_sync(), "initial sync dispatched")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "initial sync pumped")
+  t.frame()
+
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete dispatched")
+  debug_assert(!state.request_sync(), "sync deferred while delete in flight")
+
+  // Mutate live tabs while delete is in flight: advance 25h so /old is auto-archived, then open /new.
+  now.v += 90000000L
+  state.run_auto_archive()
+  let _ = state.open_url("https://zan.bz/new")
+
+  // Complete delete, then pump the follow-up live-state sync triggered by handle_sync_event.
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "delete pumped")
+  t.frame()
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "follow-up live sync pumped")
+  t.frame()
+
+  let tabs_raw = match srv.entries.get("v1/devices/ios-dev-18/tabs.json") { Some(e) => e.body; None => panic("missing tabs.json") }
+  let parsed_tabs = must_ok(zan_sync_core::parse_tabs_doc(tabs_raw))
+  let mut saw_old = false
+  let mut saw_new = false
+  for tb in parsed_tabs.tabs {
+    if tb.url == "https://zan.bz/old" { saw_old = true }
+    if tb.url == "https://zan.bz/new" { saw_new = true }
+  }
+  debug_assert(!saw_old && saw_new, "remote tabs.json must contain live /new and exclude archived /old")
+  debug_assert(!ctrl.scheduler.has_dirty(), "scheduler dirty cleared after live sync")
+
+  // Part B: request delete -> mark dirty via pin -> timer due -> delete returns 503 -> backoff auto-wakes sync without re-deleting.
+  now.v += 1000L
+  let del_before_503 = srv.delete_count
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete 2 dispatched")
+  let _ = must_ok(state.pin_url_to_space("https://zan.bz/r3-pin", "R3 Pin", "sp-work"))
+  now.v += 4000L // past 3s structural debounce
+  debug_assert(!state.tick_sync_scheduler(), "due tick deferred while delete in flight")
+
+  srv.force_drive_status = 503
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "delete 2 pumped with 503")
+  t.frame()
+  debug_assert(srv.delete_count == del_before_503, "503 on list did not execute extra DELETE")
+  let next_due = match ctrl.scheduler.next_due_ms() { Some(d) => d; None => panic("expected backoff retry wake after 503 delete") }
+  debug_assert(next_due > now.v, "backoff wake strictly after now_ms")
+  debug_assert(ctrl.scheduler.has_dirty(), "dirty preserved after 503 delete")
+
+  // Clear 503 fault and advance past backoff deadline -> automatic wake syncs cleanly without re-sending delete.
+  srv.force_drive_status = 0
+  now.v = next_due + 100L
+  debug_assert(state.tick_sync_scheduler(), "backoff auto-wake dispatched sync")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "backoff sync pumped")
+  t.frame()
+  debug_assert(!ctrl.scheduler.has_dirty(), "dirty cleared after automatic backoff sync")
+  debug_assert(srv.delete_count == del_before_503, "transient delete failure never auto-retried DELETE")
+
+  t.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "19. R4 P2: delete completion while offline defers follow-up sync without HTTP failure/backoff, then resumes immediately on reconnect" (w : World) {
+  let dir = make_tmp_dir(w, "r4-offline-del")
+  let now = signals::ref_new(2000000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-19", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (_, sc) = attach_worker_pairs(root, state)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("sctx") }
+  let srv = MockServer::new()
+  let _ = ctrl.activate_session("tok-r4", Some("r4@example.com"), now_ms=now.v)
+
+  // 1. Initial sync succeeds.
+  let _ = state.open_url("https://zan.bz/initial")
+  debug_assert(state.request_sync(), "initial sync dispatched")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "initial sync pumped")
+  t.frame()
+  debug_assert(!ctrl.scheduler.has_dirty() && ctrl.scheduler.consecutive_failures() == 0, "clean after initial sync")
+
+  // 2. Request delete, pin triggers 3s structural debounce, timer fires while delete is still in flight.
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete dispatched")
+  let _ = must_ok(state.pin_url_to_space("https://zan.bz/r4-pin", "R4 Pin", "sp-work"))
+  now.v += 3000L
+  t.frame(ms=3000.0)
+
+  // 3. Worker finishes delete, but app goes offline BEFORE delivering RemoteDeviceDataDeleted.
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "delete completed on worker")
+  let calls_after_delete = srv.http_calls
+  let deletes_after_delete = srv.delete_count
+  state.on_network_online_change(false)
+  debug_assert(!ctrl.scheduler.is_online() && ctrl.scheduler.next_due_ms().is_none(), "offline with no scheduled wake")
+
+  // Deliver RemoteDeviceDataDeleted while offline -> must NOT dispatch HTTP sync or incur failure/backoff.
+  t.frame()
+  debug_assert(!ctrl.scheduler.is_in_flight(), "not in flight while offline")
+  debug_assert(srv.http_calls == calls_after_delete, "0 extra HTTP calls while offline")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 0 && ctrl.scheduler.backoff_until_ms().is_none(), "0 failures and 0 backoff while offline")
+  debug_assert(ctrl.scheduler.has_dirty(), "dirty intent preserved while offline")
+
+  // 4. Open a fresh tab offline, then reconnect 3s later -> immediately dispatches 1 live sync (0 extra DELETE).
+  let _ = state.open_url("https://zan.bz/reconnected")
+  now.v += 3000L
+  state.on_network_online_change(true)
+  debug_assert(ctrl.scheduler.is_in_flight(), "reconnect immediately dispatched deferred sync without 27s backoff")
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "reconnected sync pumped")
+  t.frame()
+  debug_assert(!ctrl.scheduler.has_dirty() && ctrl.scheduler.consecutive_failures() == 0, "dirty cleared with 0 failures after reconnect sync")
+  debug_assert(srv.delete_count == deletes_after_delete, "0 extra DELETE on reconnect")
+  let tabs_raw = match srv.entries.get("v1/devices/ios-dev-19/tabs.json") { Some(e) => e.body; None => panic("missing tabs.json after reconnect") }
+  debug_assert(tabs_raw.contains("https://zan.bz/reconnected"), "reconnect sync uploaded live tabs")
+
+  t.dispose()
+  cleanup_tmp_dir(w, dir)
+}
+
+test "20. R5 SSOT: offline delete completion clears pending flag so manual sync (success / in-flight / 503 backoff) never triggers duplicate or backoff-bypassing reconnect sync" (w : World) {
+  let dir = make_tmp_dir(w, "r5-ssot")
+  let now = signals::ref_new(3000000L)
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dev-20", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+
+  let sctx_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, state, dark=fn() { false })
+    let (_, sc) = attach_worker_pairs(root, state)
+    sctx_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let sctx = match sctx_ref.v { Some(x) => x; None => panic("sctx") }
+  let srv = MockServer::new()
+  let _ = ctrl.activate_session("tok-r5", Some("r5@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync() && pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "initial sync")
+  t.frame()
+
+  // Helper: trigger delete -> pin -> 3s due -> offline -> deliver delete Ok.
+  let run_offline_delete_finish = fn(pin_url : String) {
+    debug_assert(ctrl.request_delete_remote_device_data(), "delete dispatched")
+    let _ = must_ok(state.pin_url_to_space(pin_url, "P", "sp-work"))
+    now.v += 3000L
+    t.frame(ms=3000.0)
+    debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "delete completed")
+    state.on_network_online_change(false)
+    t.frame()
+  }
+
+  // Case B: offline delete completes -> manual sync succeeds -> reconnect 3s later issues 0 extra HTTP calls.
+  run_offline_delete_finish("https://zan.bz/r5-b")
+  debug_assert(state.request_sync() && pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "manual sync B succeeded")
+  t.frame()
+  let calls_b = srv.http_calls
+  now.v += 3000L
+  state.on_network_online_change(true)
+  debug_assert(!ctrl.scheduler.is_in_flight() && srv.http_calls == calls_b, "Case B: 0 extra sync on reconnect after manual sync succeeded")
+
+  // Case C: offline delete completes -> manual sync stays in-flight -> reconnect issues 0 concurrent duplicate sync.
+  run_offline_delete_finish("https://zan.bz/r5-c")
+  debug_assert(state.request_sync() && ctrl.scheduler.is_in_flight(), "manual sync C in-flight")
+  now.v += 3000L
+  state.on_network_online_change(true)
+  debug_assert(pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "pump single in-flight sync C")
+  t.frame()
+  // If reconnect had enqueued a duplicate RunSync, latest_dispatched_seq would exceed this seq and keep in_flight == true.
+  debug_assert(!ctrl.scheduler.is_in_flight() && !ctrl.scheduler.has_dirty(), "Case C: single sync settled with 0 duplicate concurrent sync on reconnect")
+
+  // Case D: offline delete completes -> manual sync fails 503 (30s backoff) -> reconnect 3s later respects remaining 27s backoff (0 requests).
+  run_offline_delete_finish("https://zan.bz/r5-d")
+  srv.force_drive_status = 503
+  debug_assert(state.request_sync() && pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "manual sync D failed 503")
+  t.frame()
+  srv.force_drive_status = 0
+  let calls_d = srv.http_calls
+  debug_assert(ctrl.scheduler.backoff_until_ms().is_some(), "Case D: backoff armed after 503")
+  now.v += 3000L
+  state.on_network_online_change(true)
+  debug_assert(!ctrl.scheduler.is_in_flight() && srv.http_calls == calls_d, "Case D: reconnect 3s later respected remaining 27s backoff with 0 requests")
+
+  t.dispose()
+  // Channel is now closed; drain confirms 0 stray queued commands from Cases B/C/D.
+  debug_assert(!pump_sync_once(sctx, ctrl.epoch_atom, fn(r) { srv.handle(r) }), "0 stray queued sync commands after dispose")
+  cleanup_tmp_dir(w, dir)
 }

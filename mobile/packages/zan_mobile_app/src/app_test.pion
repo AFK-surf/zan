@@ -955,7 +955,7 @@ test "mobile_audit packaging consistency helpers reject comments, duplicates, bo
 fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64) -> SyncEv {
   SyncEv::SyncDone(SyncDonePayload::{
     session_epoch: epoch, sync_seq: seq, synced_at_ms,
-    remote_spaces_json: "[]", other_devices_json: "[]",
+    remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]",
     history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
     active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
   })

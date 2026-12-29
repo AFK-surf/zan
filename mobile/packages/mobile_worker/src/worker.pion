@@ -210,6 +210,16 @@ pub fn handle_sync_cmd(
         }
       }
     }
+    DeleteRemoteDeviceData(ep, access_token, api_base, upload_base, self_device_id) => {
+      let cancelled = fn() { epoch_atom.load() != ep || blocked_epoch.load() == ep }
+      if cancelled() { return }
+      let cfg = dal::GdriveConfig::{ access_token, api_base, upload_base }
+      let checked_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err("cancelled") } else { http_exec(spec) } }
+      let res = mobile_core::delete_remote_device_data(cfg, self_device_id, checked_exec, should_cancel=cancelled)
+      if cancelled() { return }
+      if res is Err(mobile_core::SyncFailureKind::AuthExpired) { blocked_epoch.store(ep) }
+      emit(zan_mobile_app::SyncEv::RemoteDeviceDataDeleted(ep, res))
+    }
   }
 }
 
@@ -217,7 +227,11 @@ pub fn handle_sync_cmd(
 pub fn run_sync_worker(w : World, ctx : ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], epoch_atom : AtomicInt) -> Unit {
   let blocked_epoch = AtomicInt::new(-1)
   ctx.run_loop(fn(cmd, emit) {
-    let ep = match cmd { ExchangeToken(e, _, _, _) => e; RunSync(r) => r.session_epoch }
+    let ep = match cmd {
+      ExchangeToken(e, _, _, _) => e
+      RunSync(r) => r.session_epoch
+      DeleteRemoteDeviceData(e, _, _, _, _) => e
+    }
     let cancel = fn() { epoch_atom.load() != ep || blocked_epoch.load() == ep }
     handle_sync_cmd(cmd, epoch_atom, fn(spec) { execute_http_request(w, spec, should_cancel=cancel) }, emit, blocked_epoch=blocked_epoch)
   })
@@ -254,6 +268,13 @@ fn env_lookup(vars : Array[(String, String)], key : String) -> String {
   ""
 }
 
+fn env_lookup_opt(vars : Array[(String, String)], key : String) -> Option[String] {
+  for pair in vars {
+    if pair.0 == key { return Some(zan_sync_core::trim_ws(pair.1)) }
+  }
+  None
+}
+
 fn make_random_device_id(w : World, prefix : String) -> String {
   let clean_prefix = if prefix == "android-" { "android-" } else { "ios-" }
   clean_prefix + match rand::random_hex(w, 8) { Ok(h) => h; Err(_) => os::pid(w).to_string() }
@@ -279,22 +300,50 @@ pub fn load_or_create_device_id(w : World, data_dir : String, prefix : String) -
   Ok(fresh)
 }
 
-///| Pure resolution of a platform-separated `MobileAuthSyncController` from environment variables
-///| and build-time defaults. Runtime `os::environ` overrides always take precedence; when runtime
-///| `ZAN_IOS_OAUTH_CLIENT_ID` overrides a build-time client ID without an explicit runtime
-///| `ZAN_IOS_OAUTH_REVERSED_SCHEME`, the reversed scheme is derived from the runtime client ID
-///| instead of reusing a stale build-time scheme.
-pub fn resolve_host_sync_controller(
+///| Validates all-or-nothing loopback endpoint overrides (`ZAN_SYNC_API_BASE`, `ZAN_SYNC_UPLOAD_BASE`,
+///| `ZAN_OAUTH_TOKEN_URL`, `ZAN_OAUTH_AUTH_URL`). Only when ALL 4 env vars are absent are Google
+///| production defaults used. If ANY one is present (even blank), ALL 4 must be present, non-empty,
+///| and pass `zan_sync_core::validate_loopback_endpoint_url` so partial overrides never leak to prod.
+pub fn resolve_loopback_endpoint_override(vars : Array[(String, String)], key : String, default_url : String) -> Result[String, String] {
+  match env_lookup_opt(vars, key) {
+    None => Ok(default_url)
+    Some(raw) => zan_sync_core::validate_loopback_endpoint_url(raw)
+  }
+}
+
+fn resolve_controller_endpoints(vars : Array[(String, String)], base_cfg : mobile_core::MobileAuthConfig) -> Result[(mobile_core::MobileAuthConfig, String, String), String] {
+  let api_opt = env_lookup_opt(vars, "ZAN_SYNC_API_BASE")
+  let upload_opt = env_lookup_opt(vars, "ZAN_SYNC_UPLOAD_BASE")
+  let token_opt = env_lookup_opt(vars, "ZAN_OAUTH_TOKEN_URL")
+  let auth_opt = env_lookup_opt(vars, "ZAN_OAUTH_AUTH_URL")
+  let any_set = api_opt.is_some() || upload_opt.is_some() || token_opt.is_some() || auth_opt.is_some()
+  if !any_set {
+    return Ok((base_cfg, "https://www.googleapis.com/drive/v3", "https://www.googleapis.com/upload/drive/v3"))
+  }
+  let raw_api = match api_opt { Some(v) => v; None => return Err("partial loopback override: missing ZAN_SYNC_API_BASE") }
+  let raw_upload = match upload_opt { Some(v) => v; None => return Err("partial loopback override: missing ZAN_SYNC_UPLOAD_BASE") }
+  let raw_token = match token_opt { Some(v) => v; None => return Err("partial loopback override: missing ZAN_OAUTH_TOKEN_URL") }
+  let raw_auth = match auth_opt { Some(v) => v; None => return Err("partial loopback override: missing ZAN_OAUTH_AUTH_URL") }
+  let api_base = zan_sync_core::validate_loopback_endpoint_url(raw_api)?
+  let upload_base = zan_sync_core::validate_loopback_endpoint_url(raw_upload)?
+  let token_url = zan_sync_core::validate_loopback_endpoint_url(raw_token)?
+  let auth_base_url = zan_sync_core::validate_loopback_endpoint_url(raw_auth)?
+  Ok((mobile_core::MobileAuthConfig::{ ..base_cfg, auth_base_url, token_url }, api_base, upload_base))
+}
+
+///| Strict checked variant of `resolve_host_sync_controller`: returns `Err` when any endpoint override
+///| violates the numeric loopback whitelist (`127.0.0.1:<port>` or `[::1]:<port>`).
+pub fn resolve_host_sync_controller_checked(
   vars : Array[(String, String)],
   platform_id : Int,
   default_ios_client_id~ : String = "",
   default_ios_reversed_scheme~ : String = "",
   default_android_client_id~ : String = "",
-) -> zan_mobile_app::MobileAuthSyncController {
+) -> Result[zan_mobile_app::MobileAuthSyncController, String] {
   let def_ios_cid = zan_sync_core::trim_ws(default_ios_client_id)
   let def_ios_scheme = zan_sync_core::trim_ws(default_ios_reversed_scheme)
   let def_android_cid = zan_sync_core::trim_ws(default_android_client_id)
-  let (platform, cfg) = if platform_id == 2 {
+  let (platform, base_cfg) = if platform_id == 2 {
     let env_cid = env_lookup(vars, "ZAN_ANDROID_OAUTH_CLIENT_ID")
     let cid = if env_cid != "" { env_cid } else { def_android_cid }
     (mobile_core::Platform::Android, mobile_core::MobileAuthConfig::android_play(cid))
@@ -319,7 +368,42 @@ pub fn resolve_host_sync_controller(
     }
     (mobile_core::Platform::IOS, mobile_core::MobileAuthConfig::ios(cid, scheme))
   }
-  zan_mobile_app::MobileAuthSyncController::new(cfg, "", platform)
+  let (cfg, api_base, upload_base) = resolve_controller_endpoints(vars, base_cfg)?
+  Ok(zan_mobile_app::MobileAuthSyncController::new(cfg, "", platform, api_base=api_base, upload_base=upload_base))
+}
+
+///| Pure resolution of a platform-separated `MobileAuthSyncController` from environment variables
+///| and build-time defaults. Runtime `os::environ` overrides always take precedence; when runtime
+///| `ZAN_IOS_OAUTH_CLIENT_ID` overrides a build-time client ID without an explicit runtime
+///| `ZAN_IOS_OAUTH_REVERSED_SCHEME`, the reversed scheme is derived from the runtime client ID
+///| instead of reusing a stale build-time scheme. Invalid non-loopback endpoint overrides fail closed
+///| (never silently fall back to Google production endpoints and are rejected by `execute_http_request`).
+pub fn resolve_host_sync_controller(
+  vars : Array[(String, String)],
+  platform_id : Int,
+  default_ios_client_id~ : String = "",
+  default_ios_reversed_scheme~ : String = "",
+  default_android_client_id~ : String = "",
+) -> zan_mobile_app::MobileAuthSyncController {
+  match resolve_host_sync_controller_checked(
+    vars,
+    platform_id,
+    default_ios_client_id=default_ios_client_id,
+    default_ios_reversed_scheme=default_ios_reversed_scheme,
+    default_android_client_id=default_android_client_id,
+  ) {
+    Ok(ctrl) => ctrl
+    Err(_) => {
+      let rejected = "invalid://rejected-endpoint-override"
+      let (platform, base_cfg) = if platform_id == 2 {
+        (mobile_core::Platform::Android, mobile_core::MobileAuthConfig::android_play(""))
+      } else {
+        (mobile_core::Platform::IOS, mobile_core::MobileAuthConfig::ios("", ""))
+      }
+      let bad_cfg = mobile_core::MobileAuthConfig::{ ..base_cfg, auth_base_url: rejected, token_url: rejected }
+      zan_mobile_app::MobileAuthSyncController::new(bad_cfg, "", platform, api_base=rejected, upload_base=rejected)
+    }
+  }
 }
 
 ///| Builds a platform-separated `MobileAuthSyncController` with zero disk IO (reads `os::environ` only).

@@ -19,6 +19,7 @@ zan_sync_core = { workspace = true }
 
 [dev-dependencies]
 hostapi = { workspace = true }
+http = { std = true }
 signals = { workspace = true }
 
 [native]
