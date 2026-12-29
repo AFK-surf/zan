@@ -107,18 +107,33 @@ struct ObTestGpu {
   made : Array[Int]
   mut cat_passes : Int
   mut light_passes : Int
+  mut cat_turn_bits : Int
+  mut cat_gaze_x_bits : Int
+}
+
+// Mirrors the real Invar host contract (apple.h / remote_ops.c): when async pipeline
+// compilation settles, the host wakes a frame so gpu3d_pipelines_arrive() delivers it.
+fn ObTestGpu::report(self : ObTestGpu, says : Int) -> Unit {
+  self.says = says
+  (hostapi::host().request_frame)()
 }
 
 // (`at_once`: one that compiles as it is asked, as a host in the browser's own process does, and says nothing of it)
 fn ob_test_gpu(says : Int, refuses~ : Bool = false, at_once~ : Bool = false, draws_3d~ : Bool = true) -> ObTestGpu {
-  let g = ObTestGpu::{ says, light_says: None, refuses, made: [], cat_passes: 0, light_passes: 0 }
+  let g = ObTestGpu::{ says, light_says: None, refuses, made: [], cat_passes: 0, light_passes: 0, cat_turn_bits: 0, cat_gaze_x_bits: 0 }
   let ext = hostapi::host_ext()
   ext.layer_supported = fn() { true }
   ext.layer_destroy = fn(_id) { () }
   hostapi::set_gpu3d_hooks(
     fn() { if draws_3d { hostapi::gpu3d_cap_supported } else { 0 } },
     fn(_, _, _) { true },
-    fn(_, _, _) { true },
+    fn(_, _, data) {
+      if data.length() == 208 {
+        g.cat_turn_bits = data.read_i32_le(4)
+        g.cat_gaze_x_bits = data.read_i32_le(112)
+      }
+      true
+    },
     fn(_) { () },
     fn(_, _, _, _, _, _) { true },
     fn(_) { () },
@@ -182,7 +197,7 @@ test "The opening waits for the cat's shaders: the desktop is not warped before 
     debug_assert(plays() == 0, "the warp must not start while the cat still compiles")
     debug_assert(!staged(), "Welcome must not show yet either")
     debug_assert(g.cat_passes + g.light_passes == 0, "nothing is sent to be drawn with pipelines still compiling")
-    g.says = 1
+    g.report(1)
     t.run_for(100.0)
     t.draw()
     debug_assert(plays() == 1, "the warp starts once the cat can be drawn, got \{plays()}")
@@ -210,7 +225,7 @@ test "Welcome shows without the opening when the cat is not ready in time, and t
     debug_assert(staged() && plays() == 0, "past the wait, Welcome shows and the desktop is left alone")
     debug_assert(t.query(view::Role::Button, label="Get Started") is Some(_), "Get Started must be there")
     debug_assert(g.cat_passes == 0, "no cat yet")
-    g.says = 1
+    g.report(1)
     t.run_for(500.0)
     t.draw()
     debug_assert(g.cat_passes > 0, "the cat comes up in Welcome once it can be drawn")
@@ -273,7 +288,7 @@ test "A GPU that has not told of 3D is waited for, one lost while waiting is ask
     t.draw()
     debug_assert(g.made.length() == 20, "made anew after the loss, got \{g.made.length()}")
     debug_assert(!staged() && plays() == 0, "a lost GPU is waited for too")
-    g.says = 1
+    g.report(1)
     t.run_for(100.0)
     t.draw()
     debug_assert(plays() == 1, "the opening starts with the new ones, got \{plays()}")
@@ -299,7 +314,7 @@ test "A cat at rest is drawn again after the GPU was lost, once it can be" {
     t.run_for(6000.0)
     t.draw()
     debug_assert(g.cat_passes == before, "not while it compiles again, got \{g.cat_passes - before}")
-    g.says = 1
+    g.report(1)
     t.run_for(100.0)
     t.draw()
     debug_assert(g.cat_passes > before, "drawn again once compiled")
@@ -342,7 +357,7 @@ test "Windows: the opening waits for a remote GPU's compiler, and not for one th
     t.run_for(700.0)
     t.draw()
     debug_assert(max_full_window_dark_scrim_alpha(t, 1280.0, 900.0) == 0L && !staged(), "the desktop is not dimmed while the cat compiles")
-    g.says = 1
+    g.report(1)
     t.run_for(700.0)
     t.draw()
     debug_assert(max_full_window_dark_scrim_alpha(t, 1280.0, 900.0) > 0L && !staged(), "the opening runs once it can be drawn")
@@ -538,4 +553,108 @@ test "Onboarding warp gate short-circuits Windows before probe and scrim dims if
     hostapi::reset_backdrop_warp_hooks()
     h.platform = prev_plat
   })
+}
+
+fn f32_bits_strictly_neg(bits : Int, min_mag_bits : Int) -> Bool {
+  bits < 0 && (bits & 0x7FFFFFFF) > min_mag_bits
+}
+
+fn f32_bits_strictly_pos(bits : Int, min_mag_bits : Int) -> Bool {
+  bits > min_mag_bits
+}
+
+test "Welcome idle does not poll frames after settling and tracks stationary and moving pointers across platforms" {
+  // IEEE-754 f32 0.02f = 0x3CA3D70A (monotonic ordering on positive magnitude bits)
+  let min_gaze_bits = 0x3CA3D70A
+  for plat in [0, 3] {
+    // 1. Reduced-motion settled Welcome must ask for zero idle frames over 2 s (no 30 Hz polling loop).
+    ob_staged(fn() { Some(ob_test_gpu(1)) }, platform=plat, reduced=true, fn(t, _gpu, _plays, staged) {
+      t.run_for(1200.0)
+      t.draw()
+      debug_assert(staged(), "platform \{plat}: reduced-motion Welcome must settle")
+      let frames_before = t.frames
+      t.run_as_host(2000.0, skip_unasked=true)
+      debug_assert(
+        t.frames == frames_before,
+        "platform \{plat}: settled reduced-motion Welcome must draw 0 idle frames over 2s, drew \{t.frames - frames_before}",
+      )
+    })
+
+    // 2. Normal-motion settled Welcome must stay silent between blinks (continuous >= 1.2s zero-frame window).
+    ob_staged(fn() { Some(ob_test_gpu(1)) }, platform=plat, fn(t, _gpu, _plays, staged) {
+      t.run_for(4500.0)
+      t.draw()
+      debug_assert(staged(), "platform \{plat}: normal-motion Welcome must settle")
+      let mut longest_quiet_ms = 0.0
+      let mut quiet_ms = 0.0
+      for _ in 0..<200 {
+        let before = t.frames
+        t.run_as_host(25.0, skip_unasked=true)
+        if t.frames == before {
+          quiet_ms = quiet_ms + 25.0
+          if quiet_ms > longest_quiet_ms { longest_quiet_ms = quiet_ms }
+        } else {
+          quiet_ms = 0.0
+        }
+      }
+      debug_assert(
+        longest_quiet_ms >= 1200.0,
+        "platform \{plat}: normal-motion Welcome must have >=1200ms zero-frame quiet window between blinks, longest=\{longest_quiet_ms}ms",
+      )
+    })
+
+    // 3. Pre-reveal stationary pointer (moved while shaders still compile, never moved again) must aim
+    //    the cat cleanly once revealed and shrunk, and a post-settle outer-window move must flip gaze.
+    let mut left_gaze = 0
+    let mut left_turn = 0
+    let mut flipped_gaze = 0
+    let mut flipped_turn = 0
+    ob_staged(fn() { Some(ob_test_gpu(0)) }, platform=plat, fn(t, gpu, _plays, staged) {
+      guard gpu is Some(g) else { debug_assert(false, "expected gpu"); return }
+      t.run_for(200.0)
+      t.move_to(24.0, 24.0)
+      t.draw()
+      // Shaders finish compiling with NO further pointer movement; Welcome reveals and shrinks under stationary cursor.
+      g.report(1)
+      t.run_for(4500.0)
+      t.draw()
+      debug_assert(staged(), "platform \{plat}: pre-reveal left run must settle")
+      left_gaze = g.cat_gaze_x_bits
+      left_turn = g.cat_turn_bits
+      // Move pointer outside the centered modal card to the opposite edge and verify gaze flips right.
+      t.move_to(1256.0, 24.0)
+      t.run_for(600.0)
+      t.draw()
+      flipped_gaze = g.cat_gaze_x_bits
+      flipped_turn = g.cat_turn_bits
+    })
+
+    let mut right_gaze = 0
+    let mut right_turn = 0
+    ob_staged(fn() { Some(ob_test_gpu(0)) }, platform=plat, fn(t, gpu, _plays, staged) {
+      guard gpu is Some(g) else { debug_assert(false, "expected gpu"); return }
+      t.run_for(200.0)
+      t.move_to(1256.0, 24.0)
+      t.draw()
+      g.report(1)
+      t.run_for(4500.0)
+      t.draw()
+      debug_assert(staged(), "platform \{plat}: pre-reveal right run must settle")
+      right_gaze = g.cat_gaze_x_bits
+      right_turn = g.cat_turn_bits
+    })
+
+    debug_assert(
+      f32_bits_strictly_neg(left_gaze, min_gaze_bits) && f32_bits_strictly_neg(left_turn, min_gaze_bits),
+      "platform \{plat}: pre-reveal left stationary cursor must aim cat left, gaze=\{left_gaze} turn=\{left_turn}",
+    )
+    debug_assert(
+      f32_bits_strictly_pos(right_gaze, min_gaze_bits) && f32_bits_strictly_pos(right_turn, min_gaze_bits),
+      "platform \{plat}: pre-reveal right stationary cursor must aim cat right, gaze=\{right_gaze} turn=\{right_turn}",
+    )
+    debug_assert(
+      f32_bits_strictly_pos(flipped_gaze, min_gaze_bits) && f32_bits_strictly_pos(flipped_turn, min_gaze_bits),
+      "platform \{plat}: post-settle outer-window move to right edge must aim cat right, gaze=\{flipped_gaze} turn=\{flipped_turn}",
+    )
+  }
 }
