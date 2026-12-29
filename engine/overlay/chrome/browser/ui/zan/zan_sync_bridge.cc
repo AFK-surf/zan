@@ -1,8 +1,27 @@
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
 
+#include <atomic>
+#include <chrono>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+
+#include "build/build_config.h"
+
+#if BUILDFLAG(IS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "base/command_line.h"
 #include "base/containers/span.h"
@@ -16,8 +35,9 @@
 #include "base/process/process.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/thread_pool.h"
 #include "base/time/time.h"
-#include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_sync_process_io.h"
 
 namespace zan {
 
@@ -55,6 +75,73 @@ base::FilePath GetProfileSyncDir(const base::FilePath& user_data_dir,
 
 std::string SafeUtf8(const std::string& s) {
   return base::IsStringUTF8(s) ? s : std::string();
+}
+
+bool CreateStdoutPipe(base::File* read_end, base::File* write_end) {
+#if BUILDFLAG(IS_WIN)
+  HANDLE r = nullptr;
+  HANDLE w = nullptr;
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  if (!::CreatePipe(&r, &w, &sa, 0)) return false;
+  if (!::SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0)) {
+    ::CloseHandle(r);
+    ::CloseHandle(w);
+    return false;
+  }
+  *read_end = base::File(r);
+  *write_end = base::File(w);
+  return true;
+#else
+  int fds[2] = {-1, -1};
+  if (::pipe(fds) != 0) return false;
+  if (::fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      ::fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    return false;
+  }
+  const int flags = ::fcntl(fds[0], F_GETFL, 0);
+  if (flags < 0 || ::fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) != 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    return false;
+  }
+  *read_end = base::File(fds[0]);
+  *write_end = base::File(fds[1]);
+  return true;
+#endif
+}
+
+size_t ReadPipeChunkBounded(
+    base::File& read_file,
+    uint8_t* buf,
+    size_t buf_size,
+    const std::atomic<bool>& stop_flag,
+    std::chrono::steady_clock::time_point deadline) {
+#if BUILDFLAG(IS_WIN)
+  return ReadPipeChunkBoundedWin(read_file.GetPlatformFile(), buf, buf_size,
+                                 stop_flag, deadline);
+#else
+  return ReadPipeChunkBoundedPosix(read_file.GetPlatformFile(), buf, buf_size,
+                                   stop_flag, deadline);
+#endif
+}
+
+bool TerminateProcessBounded(
+    base::Process& proc,
+    std::chrono::steady_clock::time_point cleanup_deadline,
+    int* exit_code) {
+  if (!proc.IsValid()) return true;
+  if (proc.WaitForExitWithTimeout(base::TimeDelta(), exit_code)) {
+    return true;
+  }
+#if BUILDFLAG(IS_WIN)
+  return TerminateProcessBoundedWin(proc.Handle(), cleanup_deadline, exit_code);
+#else
+  return TerminateProcessBoundedPosix(proc.Pid(), cleanup_deadline, exit_code);
+#endif
 }
 
 }  // namespace
@@ -253,7 +340,9 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       bool confirm,
                                       base::TimeDelta timeout,
                                       bool enabled,
-                                      std::string_view expected_email) {
+                                      std::string_view expected_email,
+                                      std::shared_ptr<std::atomic<bool>> cancel_flag,
+                                      OAuthLaunchCallback on_auth_url) {
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
   if (!IsAllowedSyncSubcommand(subcommand)) {
     SyncStatusInfo err;
@@ -321,6 +410,11 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
   cmd.AppendArg("--profile");
   cmd.AppendArg(valid_profile);
+  const bool intercept_login_url =
+      (subcommand == "login") && !on_auth_url.is_null();
+  if (intercept_login_url) {
+    cmd.AppendArg("--no-browser");
+  }
   if (!scopes_csv.empty()) {
     cmd.AppendArg("--enabled-scopes");
     cmd.AppendArg(std::string(scopes_csv));
@@ -334,6 +428,24 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
 
   base::LaunchOptions opts;
+  base::File pipe_read;
+  base::File pipe_write;
+  if (intercept_login_url) {
+    if (!CreateStdoutPipe(&pipe_read, &pipe_write)) {
+      LOG(WARNING) << "[zan-sync] failed to create stdout pipe for login";
+      SyncStatusInfo failed = ReadSyncStatusBlocking(
+          user_data_dir, exe_dir, valid_profile, enabled);
+      failed.state = "error";
+      failed.message = "Unable to start sync.";
+      return failed;
+    }
+#if BUILDFLAG(IS_WIN)
+    opts.stdout_handle = pipe_write.GetPlatformFile();
+    opts.handles_to_inherit.push_back(pipe_write.GetPlatformFile());
+#else
+    opts.fds_to_remap.emplace_back(pipe_write.GetPlatformFile(), STDOUT_FILENO);
+#endif
+  }
 #if BUILDFLAG(IS_WIN)
   opts.start_hidden = true;
   if (!oauth.client_id.empty()) {
@@ -354,7 +466,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
 #endif
 
   base::Process proc = base::LaunchProcess(cmd, opts);
+  // Close parent's write end immediately so EOF is observed on child exit.
+  pipe_write.Close();
   if (!proc.IsValid()) {
+    pipe_read.Close();
     LOG(WARNING) << "[zan-sync] failed to launch zan-sync helper";
     SyncStatusInfo failed = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled);
@@ -367,14 +482,177 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
       timeout.is_positive()
           ? timeout
           : base::Seconds(TimeoutSecondsForSyncCommand(subcommand));
+  const base::TimeTicks deadline = base::TimeTicks::Now() + effective_timeout;
+  const auto reader_deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(effective_timeout.InMilliseconds() +
+                                kSyncTerminateCleanupMs);
+
+  auto invalid_auth_url = std::make_shared<std::atomic<bool>>(false);
+  auto open_state = std::make_shared<std::atomic<int>>(kAuthUrlOpenPending);
+  auto stop_reader = std::make_shared<std::atomic<bool>>(false);
+  std::thread reader_thread;
+  if (intercept_login_url) {
+    reader_thread = std::thread(
+        [](base::File read_file, OAuthLaunchCallback launch_cb,
+           std::shared_ptr<std::atomic<bool>> invalid_flag,
+           std::shared_ptr<std::atomic<int>> open_st,
+           std::shared_ptr<std::atomic<bool>> stop_flag,
+           std::chrono::steady_clock::time_point read_deadline) {
+          constexpr int kMaxLeadingNoiseLines = 16;
+          std::string line_buf;
+          int lines_seen = 0;
+          bool handled = false;
+          bool stop_seen = false;
+          size_t stop_drain_remaining = kMaxStopDrainBytes;
+          auto effective_deadline = read_deadline;
+          uint8_t chunk[256];
+          while (!handled) {
+            if (!stop_seen && stop_flag->load(std::memory_order_acquire)) {
+              stop_seen = true;
+              const auto stop_deadline =
+                  std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(kSyncTerminateCleanupMs);
+              if (stop_deadline < effective_deadline) {
+                effective_deadline = stop_deadline;
+              }
+            }
+            size_t cap = sizeof(chunk);
+            if (stop_seen) {
+              if (stop_drain_remaining == 0) break;
+              if (stop_drain_remaining < cap) cap = stop_drain_remaining;
+            }
+            const size_t n = ReadPipeChunkBounded(
+                read_file, chunk, cap, *stop_flag, effective_deadline);
+            if (n == 0) break;
+            if (stop_seen) {
+              stop_drain_remaining =
+                  n >= stop_drain_remaining ? 0 : (stop_drain_remaining - n);
+            }
+            for (size_t i = 0; i < n; ++i) {
+              const char ch = static_cast<char>(chunk[i]);
+              if (ch == '\n') {
+                ++lines_seen;
+                const bool is_auth_line =
+                    line_buf.size() >= 9 &&
+                    line_buf.compare(0, 9, "AUTH_URL=") == 0;
+                if (is_auth_line) {
+                  std::optional<std::string> extracted =
+                      ExtractAuthUrlLine(line_buf);
+                  if (extracted && ValidateOAuthLaunchUrl(*extracted)) {
+                    handled = true;
+                    std::move(launch_cb).Run(std::move(*extracted), open_st);
+                  } else {
+                    handled = true;
+                    invalid_flag->store(true, std::memory_order_release);
+                  }
+                  line_buf.clear();
+                  break;
+                }
+                line_buf.clear();
+                if (lines_seen >= kMaxLeadingNoiseLines) {
+                  handled = true;
+                  invalid_flag->store(true, std::memory_order_release);
+                  break;
+                }
+                continue;
+              }
+              if (line_buf.size() > kMaxAuthUrlLineBytes) {
+                handled = true;
+                invalid_flag->store(true, std::memory_order_release);
+                line_buf.clear();
+                break;
+              }
+              line_buf.push_back(ch);
+            }
+            if (handled) break;
+          }
+          read_file.Close();
+        },
+        std::move(pipe_read), std::move(on_auth_url), invalid_auth_url,
+        open_state, stop_reader, reader_deadline);
+  }
+
   int exit_code = 0;
-  if (!proc.WaitForExitWithTimeout(effective_timeout, &exit_code)) {
-    proc.Terminate(1, /*wait=*/true);
-    SyncStatusInfo timed_out = ReadSyncStatusBlocking(
+  bool exited = false;
+  bool timed_out = false;
+  bool aborted = false;
+  bool user_cancelled = false;
+  auto terminate_helper = [&](const char* reason) {
+    const auto cleanup_deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(kSyncTerminateCleanupMs);
+    stop_reader->store(true, std::memory_order_release);
+    if (!TerminateProcessBounded(proc, cleanup_deadline, &exit_code)) {
+      LOG(WARNING) << "[zan-sync] helper did not confirm exit within "
+                   << kSyncTerminateCleanupMs << "ms (" << reason
+                   << "); handing off background reap";
+      if (proc.IsValid()) {
+        base::ThreadPool::PostTask(
+            FROM_HERE,
+            {base::MayBlock(), base::WithBaseSyncPrimitives(),
+             base::TaskPriority::BEST_EFFORT,
+             base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+            base::BindOnce(
+                [](base::Process p) {
+                  int bg_code = 0;
+                  (void)p.WaitForExitWithTimeout(base::Seconds(10), &bg_code);
+                },
+                std::move(proc)));
+      }
+    }
+  };
+  while (!exited) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      terminate_helper("cancelled");
+      user_cancelled = true;
+      break;
+    }
+    if (invalid_auth_url->load(std::memory_order_acquire)) {
+      LOG(WARNING) << "[zan-sync] login rejected invalid AUTH_URL origin";
+      terminate_helper("invalid_auth_url");
+      aborted = true;
+      break;
+    }
+    if (open_state->load(std::memory_order_acquire) == kAuthUrlOpenRejected) {
+      LOG(WARNING) << "[zan-sync] login aborted: target profile window closed";
+      terminate_helper("window_closed");
+      aborted = true;
+      break;
+    }
+    const base::TimeDelta rem = deadline - base::TimeTicks::Now();
+    if (!rem.is_positive()) {
+      terminate_helper("timeout");
+      timed_out = true;
+      break;
+    }
+    const base::TimeDelta slice =
+        rem < base::Milliseconds(50) ? rem : base::Milliseconds(50);
+    if (proc.WaitForExitWithTimeout(slice, &exit_code)) {
+      exited = true;
+    }
+  }
+  stop_reader->store(true, std::memory_order_release);
+  if (reader_thread.joinable()) {
+    reader_thread.join();
+  }
+  if (timed_out) {
+    SyncStatusInfo to = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled);
-    timed_out.state = "error";
-    timed_out.message = "Sync timed out — will try again later.";
-    return timed_out;
+    to.state = "error";
+    to.message = "Sync timed out — will try again later.";
+    return to;
+  }
+  if (user_cancelled) {
+    return ReadSyncStatusBlocking(user_data_dir, exe_dir, valid_profile,
+                                  enabled);
+  }
+  if (aborted) {
+    SyncStatusInfo ab = ReadSyncStatusBlocking(
+        user_data_dir, exe_dir, valid_profile, enabled);
+    ab.state = "error";
+    ab.message = "Sign-in could not be completed.";
+    return ab;
   }
 
   const bool effective_enabled =

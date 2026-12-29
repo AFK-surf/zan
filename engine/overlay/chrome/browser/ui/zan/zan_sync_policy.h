@@ -1095,6 +1095,36 @@ inline std::vector<size_t> ComputeMergedOrderIndices(
   return idx;
 }
 
+inline constexpr size_t kMaxAuthUrlLineBytes = 4096;
+inline constexpr int kSyncTerminateCleanupMs = 2000;
+inline constexpr int kSyncPipePollSliceMs = 25;
+
+// Parses a single stdout line emitted by `zan-sync login --no-browser`
+// (`AUTH_URL=<url>`), tolerating trailing `\r` and enforcing a strict size cap.
+inline std::optional<std::string> ExtractAuthUrlLine(std::string_view line) {
+  if (!line.empty() && line.back() == '\n') line.remove_suffix(1);
+  if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+  if (line.size() > kMaxAuthUrlLineBytes) return std::nullopt;
+  constexpr std::string_view kPrefix = "AUTH_URL=";
+  if (line.size() <= kPrefix.size() ||
+      line.substr(0, kPrefix.size()) != kPrefix) {
+    return std::nullopt;
+  }
+  return std::string(line.substr(kPrefix.size()));
+}
+
+// Strict origin validator for OAuth URLs launched inside a Zan foreground tab.
+// Allows ONLY `https://accounts.google.com/...` with no whitespace, control
+// chars, `#`, `\`, non-default ports, or lookalike origins.
+inline bool ValidateOAuthLaunchUrl(std::string_view raw) {
+  if (raw.empty() || raw.size() > kMaxAuthUrlLineBytes) return false;
+  for (unsigned char c : raw) {
+    if (c <= 0x20u || c >= 0x7Fu || c == '#' || c == '\\') return false;
+  }
+  constexpr std::string_view kProdPrefix = "https://accounts.google.com/";
+  return raw.size() > kProdPrefix.size() &&
+         raw.substr(0, kProdPrefix.size()) == kProdPrefix;
+}
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_POLICY_H_

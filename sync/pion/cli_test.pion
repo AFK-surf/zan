@@ -22,7 +22,7 @@ test "path_helpers_cross_platform" {
   assert(path_join("/tmp/zan", "sync") == "/tmp/zan" + path_sep() + "sync", "path_join")
 }
 
-test "parse_cli_flags_and_scopes" {
+test "parse_cli_flags_and_scopes" (w : World) {
   let scopes = match zan_sync_core::parse_scopes("tabs,history") {
     Ok(s) => s
     Err(_) => {
@@ -34,6 +34,16 @@ test "parse_cli_flags_and_scopes" {
   assert(validate_expected_email("  Lin@Example.com \n") == Ok("Lin@Example.com"), "trim valid expected email")
   assert(validate_expected_email("").is_err() && validate_expected_email("   ").is_err(), "reject blank expected email")
   assert(validate_expected_email("not-an-email").is_err() && validate_expected_email("@a.com").is_err() && validate_expected_email("a@").is_err() && validate_expected_email("a@@b").is_err() && validate_expected_email("a@b@c.com").is_err() && validate_expected_email("a b@c.com").is_err(), "reject malformed expected email")
+  let cfg_default = match parse_cli_flags(w, ["zan-sync", "login"], 2) {
+    Ok(c) => c
+    Err(e) => { assert(false, "default login flags: " + e); default_cli_config() }
+  }
+  assert(!cfg_default.no_browser, "default login preserves system browser")
+  let cfg_nb = match parse_cli_flags(w, ["zan-sync", "login", "--no-browser"], 2) {
+    Ok(c) => c
+    Err(e) => { assert(false, "no-browser flags: " + e); default_cli_config() }
+  }
+  assert(cfg_nb.no_browser, "--no-browser flag disables system browser")
 }
 
 test "diag_log_format_and_offline_classification" {

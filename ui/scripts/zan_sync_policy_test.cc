@@ -5,12 +5,25 @@
 // resolution.
 
 #include <cstdint>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_process_io.h"
 
 namespace {
 
@@ -613,6 +626,256 @@ void TestHex8Boundaries() {
         "Hex8 formats high lowercase hex digits in order");
 }
 
+void TestOAuthLaunchUrlAndExtractLine() {
+  // ExtractAuthUrlLine positive & negative cases
+  auto ex1 = zan::ExtractAuthUrlLine(
+      "AUTH_URL=https://accounts.google.com/o/oauth2/v2/auth?a=1");
+  Check(ex1.has_value() &&
+            *ex1 == "https://accounts.google.com/o/oauth2/v2/auth?a=1",
+        "ExtractAuthUrlLine parses plain line");
+  auto ex2 = zan::ExtractAuthUrlLine(
+      "AUTH_URL=https://accounts.google.com/o/oauth2/v2/auth?s=1\r\n");
+  Check(ex2.has_value() &&
+            *ex2 == "https://accounts.google.com/o/oauth2/v2/auth?s=1",
+        "ExtractAuthUrlLine strips CRLF");
+  Check(!zan::ExtractAuthUrlLine("AUTH_URL=").has_value(),
+        "ExtractAuthUrlLine rejects empty URL");
+  Check(!zan::ExtractAuthUrlLine("OTHER=https://accounts.google.com/x")
+             .has_value(),
+        "ExtractAuthUrlLine rejects wrong prefix");
+  std::string huge =
+      "AUTH_URL=https://accounts.google.com/" +
+      std::string(zan::kMaxAuthUrlLineBytes + 16, 'a');
+  Check(!zan::ExtractAuthUrlLine(huge).has_value(),
+        "ExtractAuthUrlLine rejects oversized line");
+
+  // ValidateOAuthLaunchUrl production mode
+  Check(zan::ValidateOAuthLaunchUrl(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=1"),
+        "prod Google OAuth URL allowed");
+  const char* kBadProd[] = {
+      "",
+      "https://accounts.google.com/",
+      "http://accounts.google.com/o/oauth2/v2/auth",
+      "https://accounts.google.com:8443/o/oauth2/v2/auth",
+      "https://user@accounts.google.com/o/oauth2/v2/auth",
+      "https://accounts.google.com.evil.com/o/oauth2/v2/auth",
+      "https://accounts.google.com/o/oauth2/v2/auth#frag",
+      "https://accounts.google.com/o/oauth2/v2/auth\\x",
+      "https://accounts.google.com/o/oauth2/v2/auth?a=1 b",
+      "https://accounts.google.com/o/oauth2/v2/auth\r\n",
+      "http://127.0.0.1:8080/oauth2/auth",
+  };
+  for (const char* bad : kBadProd) {
+    Check(!zan::ValidateOAuthLaunchUrl(bad),
+          (std::string("prod must reject: ") + bad).c_str());
+  }
+}
+
+void TestBoundedPipeAndProcessCleanup() {
+  Check(zan::kSyncTerminateCleanupMs > 0 && zan::kSyncTerminateCleanupMs <= 5000,
+        "cleanup budget is strictly bounded");
+  Check(zan::kSyncPipePollSliceMs > 0 && zan::kSyncPipePollSliceMs <= 100,
+        "pipe poll slice is short");
+#if !defined(_WIN32)
+  using Clock = std::chrono::steady_clock;
+  auto drain_production = [](int fd, std::atomic<bool>& stop_flag,
+                             Clock::time_point deadline) -> std::string {
+    std::string out;
+    uint8_t buf[128];
+    while (true) {
+      const size_t n = zan::ReadPipeChunkBoundedPosix(
+          fd, buf, sizeof(buf), stop_flag, deadline);
+      if (n == 0) break;
+      out.append(reinterpret_cast<const char*>(buf), n);
+    }
+    return out;
+  };
+
+  // Case 1: write end stays open indefinitely; production
+  // ReadPipeChunkBoundedPosix drains buffered bytes and exits promptly when
+  // stop_flag is set (no detach, no hang).
+  {
+    int fds[2] = {-1, -1};
+    Check(::pipe(fds) == 0, "case1 pipe");
+    const int fl = ::fcntl(fds[0], F_GETFL, 0);
+    Check(fl >= 0 && ::fcntl(fds[0], F_SETFL, fl | O_NONBLOCK) == 0,
+          "case1 nonblock");
+    std::atomic<bool> stop{false};
+    const auto t0 = Clock::now();
+    std::string captured;
+    std::thread reader([&]() {
+      captured = drain_production(fds[0], stop, t0 + std::chrono::seconds(5));
+    });
+    const char* msg =
+        "AUTH_URL=https://accounts.google.com/o/oauth2/v2/auth?s=1\n";
+    Check(::write(fds[1], msg, std::char_traits<char>::length(msg)) > 0,
+          "case1 write");
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0)
+            .count();
+    Check(elapsed_ms < 1000,
+          "case1 production reader joined promptly while write end remained open");
+    auto url = zan::ExtractAuthUrlLine(captured);
+    Check(url.has_value() && zan::ValidateOAuthLaunchUrl(*url),
+          "case1 drained buffered AUTH_URL even when stop_flag set immediately");
+    ::close(fds[0]);
+    ::close(fds[1]);
+  }
+
+  // Case 2: real child ignoring SIGTERM while holding an OS flock + open
+  // stdout, coordinated via readiness pipe (zero fixed sleep); production
+  // TerminateProcessBoundedPosix escalates SIGTERM -> SIGKILL, reaps child,
+  // and another caller immediately acquires the flock.
+  {
+    char tmpl[] = "/tmp/zan-sync-proc-test-XXXXXX";
+    char* tmpdir = ::mkdtemp(tmpl);
+    Check(tmpdir != nullptr, "case2 mkdtemp");
+    const std::string lock_path = std::string(tmpdir) + "/helper.lock";
+    int ready_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    Check(::pipe(ready_pipe) == 0 && ::pipe(out_pipe) == 0, "case2 pipes");
+    const int fl = ::fcntl(out_pipe[0], F_GETFL, 0);
+    Check(fl >= 0 && ::fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK) == 0,
+          "case2 nonblock");
+
+    const pid_t pid = ::fork();
+    Check(pid >= 0, "case2 fork");
+    if (pid == 0) {
+      ::alarm(10);
+      ::close(ready_pipe[0]);
+      ::close(out_pipe[0]);
+      ::signal(SIGTERM, SIG_IGN);
+      int lfd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+      if (lfd < 0 || ::flock(lfd, LOCK_EX) != 0) ::_exit(2);
+      const char ok = 'R';
+      if (::write(ready_pipe[1], &ok, 1) != 1) ::_exit(2);
+      ::close(ready_pipe[1]);
+      for (;;) ::pause();
+      ::_exit(0);
+    }
+    ::close(ready_pipe[1]);
+    ::close(out_pipe[1]);
+
+    char ready_byte = 0;
+    Check(::read(ready_pipe[0], &ready_byte, 1) == 1 && ready_byte == 'R',
+          "case2 child signaled readiness after acquiring flock");
+    ::close(ready_pipe[0]);
+
+    int probe_fd = ::open(lock_path.c_str(), O_RDWR);
+    Check(probe_fd >= 0, "case2 open lock");
+    Check(::flock(probe_fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK,
+          "case2 child holds real flock before terminate");
+
+    std::atomic<bool> stop{false};
+    const auto t0 = Clock::now();
+    std::thread reader([&]() {
+      (void)drain_production(out_pipe[0], stop, t0 + std::chrono::seconds(5));
+    });
+
+    int exit_code = 0;
+    stop.store(true, std::memory_order_release);
+    const bool terminated = zan::TerminateProcessBoundedPosix(
+        pid, Clock::now() + std::chrono::milliseconds(zan::kSyncTerminateCleanupMs),
+        &exit_code);
+    reader.join();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0)
+            .count();
+    Check(terminated, "case2 production TerminateProcessBoundedPosix confirmed exit");
+    Check(exit_code == 128 + SIGKILL,
+          "case2 child terminated via SIGKILL escalation");
+    Check(elapsed_ms < zan::kSyncTerminateCleanupMs,
+          "case2 cleanup finished within 2s deadline");
+    Check(::kill(pid, 0) != 0 && errno == ESRCH,
+          "case2 child fully exited and reaped");
+    Check(::flock(probe_fd, LOCK_EX | LOCK_NB) == 0,
+          "case2 flock immediately acquirable after SIGKILL cleanup");
+    ::flock(probe_fd, LOCK_UN);
+    ::close(probe_fd);
+    ::close(out_pipe[0]);
+    ::unlink(lock_path.c_str());
+    ::rmdir(tmpdir);
+  }
+
+  // Case 3: normal exit immediately drains buffered AUTH_URL tail bytes and
+  // releases lock for back-to-back restart even if a stray handle holds the
+  // write end open.
+  {
+    std::mutex lock;
+    int fds[2] = {-1, -1};
+    Check(::pipe(fds) == 0, "case3 pipe");
+    const int fl = ::fcntl(fds[0], F_GETFL, 0);
+    Check(fl >= 0 && ::fcntl(fds[0], F_SETFL, fl | O_NONBLOCK) == 0,
+          "case3 nonblock");
+    const auto t0 = Clock::now();
+    {
+      std::lock_guard<std::mutex> g(lock);
+      const char* line =
+          "AUTH_URL=https://accounts.google.com/o/oauth2/v2/auth?x=1\n";
+      Check(::write(fds[1], line, std::char_traits<char>::length(line)) > 0,
+            "case3 write");
+      std::atomic<bool> stop{true};
+      std::string captured;
+      std::thread reader([&]() {
+        captured = drain_production(fds[0], stop, t0 + std::chrono::seconds(5));
+      });
+      reader.join();
+      auto url = zan::ExtractAuthUrlLine(captured);
+      Check(url.has_value() && zan::ValidateOAuthLaunchUrl(*url),
+            "case3 drained buffered tail AUTH_URL on stop without waiting for EOF");
+    }
+    Check(lock.try_lock(),
+          "case3 lock immediately acquirable right after normal exit");
+    lock.unlock();
+    ::close(fds[0]);
+    ::close(fds[1]);
+  }
+
+  // Case 4 (P1 regression): stop=true with expired deadline and continuous
+  // pipe writer returns 0 immediately (0 bytes); unexpired deadline with
+  // continuous writer caps drain at <= kMaxStopDrainBytes.
+  {
+    int fds[2] = {-1, -1};
+    Check(::pipe(fds) == 0, "case4 pipe");
+    const int fl_r = ::fcntl(fds[0], F_GETFL, 0);
+    const int fl_w = ::fcntl(fds[1], F_GETFL, 0);
+    Check(fl_r >= 0 && ::fcntl(fds[0], F_SETFL, fl_r | O_NONBLOCK) == 0,
+          "case4 nonblock read");
+    Check(fl_w >= 0 && ::fcntl(fds[1], F_SETFL, fl_w | O_NONBLOCK) == 0,
+          "case4 nonblock write");
+    std::string fill(256, 'A');
+    Check(::write(fds[1], fill.data(), fill.size()) > 0, "case4 prefill");
+
+    std::atomic<bool> stop{true};
+    uint8_t buf[256];
+    const auto expired = Clock::now() - std::chrono::milliseconds(1);
+    const size_t got_expired = zan::ReadPipeChunkBoundedPosix(
+        fds[0], buf, sizeof(buf), stop, expired);
+    Check(got_expired == 0,
+          "case4 expired deadline returns 0 immediately even with stop=true and ready data");
+
+    size_t drained = 0;
+    size_t remaining = zan::kMaxStopDrainBytes;
+    const auto unexpired = Clock::now() + std::chrono::seconds(2);
+    while (remaining > 0) {
+      (void)::write(fds[1], fill.data(), fill.size());
+      const size_t cap = sizeof(buf) < remaining ? sizeof(buf) : remaining;
+      const size_t n = zan::ReadPipeChunkBoundedPosix(
+          fds[0], buf, cap, stop, unexpired);
+      if (n == 0) break;
+      drained += n;
+      remaining = n >= remaining ? 0 : (remaining - n);
+    }
+    Check(drained <= zan::kMaxStopDrainBytes && drained > 0,
+          "case4 stop drain strictly bounded by kMaxStopDrainBytes");
+    ::close(fds[0]);
+    ::close(fds[1]);
+  }
+#endif
+}
 }  // namespace
 
 int main() {
@@ -625,6 +888,8 @@ int main() {
   TestInboxOtherDevicesParsing();
   TestHelperPathsAndTimeouts();
   TestHex8Boundaries();
+  TestOAuthLaunchUrlAndExtractLine();
+  TestBoundedPipeAndProcessCleanup();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }
