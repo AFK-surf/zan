@@ -37,7 +37,12 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_sync_process_io.h"
+#include "chrome/common/chrome_paths_internal.h"
+#include "chrome/common/chrome_switches.h"
 
 namespace zan {
 
@@ -327,6 +332,61 @@ bool WriteSyncOutboxBlocking(const base::FilePath& user_data_dir,
       sync_dir.AppendASCII("outbox.json"), std::string(outbox_json));
 }
 
+bool ValidateLoopbackSyncOverrideForCurrentProcess(
+    const base::FilePath& user_data_dir,
+    std::string* resolved_loopback_base,
+    std::string* error_message) {
+  if (resolved_loopback_base) resolved_loopback_base->clear();
+  if (error_message) error_message->clear();
+  const auto* proc_cmd = base::CommandLine::ForCurrentProcess();
+  if (!proc_cmd || !proc_cmd->HasSwitch(kZanSyncLoopbackBaseSwitch)) {
+    return true;
+  }
+#if defined(OFFICIAL_BUILD)
+  constexpr bool kIsOfficialBuild = true;
+#else
+  constexpr bool kIsOfficialBuild = false;
+#endif
+  const base::FilePath switch_udd =
+      proc_cmd->GetSwitchValuePath(switches::kUserDataDir);
+  base::FilePath default_udd;
+  const bool has_default =
+      chrome::GetDefaultUserDataDirectory(&default_udd) && !default_udd.empty();
+  bool is_isolated = false;
+  if (!switch_udd.empty() && !user_data_dir.empty() && has_default) {
+    const ZanFileIdentity sw_id = GetZanFileIdentityOnIo(switch_udd);
+    const ZanFileIdentity eff_id = GetZanFileIdentityOnIo(user_data_dir);
+    const ZanFileIdentity def_id = GetZanFileIdentityOnIo(default_udd);
+    is_isolated = IsIsolatedLoopbackDirIdentity(
+        sw_id.status == ZanFileIdentity::Status::kFound,
+        eff_id.status == ZanFileIdentity::Status::kFound, sw_id.SameAs(eff_id),
+        def_id.status == ZanFileIdentity::Status::kFound,
+        def_id.status == ZanFileIdentity::Status::kNotFound,
+        def_id.SameAs(eff_id));
+  }
+  std::string resolved = ResolveLoopbackBaseUrlForBuild(
+      proc_cmd->GetSwitchValueASCII(kZanSyncLoopbackBaseSwitch),
+      kIsOfficialBuild, is_isolated);
+  if (resolved.empty()) {
+    LOG(WARNING) << "[zan-sync] rejecting --zan-sync-loopback-base"
+                 << (kIsOfficialBuild
+                         ? " in official build"
+                         : (!is_isolated ? " (non-isolated user-data-dir)"
+                                         : " (non-loopback)"));
+    if (error_message) {
+      *error_message =
+          kIsOfficialBuild
+              ? "Loopback sync override is disabled in official builds."
+              : (!is_isolated
+                     ? "Loopback sync override requires an isolated --user-data-dir."
+                     : "Invalid loopback sync endpoint.");
+    }
+    return false;
+  }
+  if (resolved_loopback_base) *resolved_loopback_base = std::move(resolved);
+  return true;
+}
+
 SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       const base::FilePath& user_data_dir,
                                       const base::FilePath& exe_dir,
@@ -375,7 +435,26 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                   enabled);
   }
 
-  if (subcommand == "login" && !oauth.IsConfigured()) {
+  std::string loopback_base;
+  std::string loopback_err;
+  if (!ValidateLoopbackSyncOverrideForCurrentProcess(
+          user_data_dir, &loopback_base, &loopback_err)) {
+    // Read existing status without mutating sync/profiles/<slug> or writing
+    // `signed_out` on disk.
+    SyncStatusInfo rejected = ReadSyncStatusBlocking(
+        user_data_dir, exe_dir, valid_profile, enabled);
+    rejected.state = "error";
+    rejected.message = loopback_err;
+    return rejected;
+  }
+
+  SyncOAuthConfig effective_oauth = oauth;
+  if (!loopback_base.empty()) {
+    effective_oauth.client_id = "loopback-test-client-id";
+    effective_oauth.client_secret = "loopback-test-client-secret";
+  }
+
+  if (subcommand == "login" && !effective_oauth.IsConfigured()) {
     SyncStatusInfo unconfigured;
     unconfigured.configured = false;
     unconfigured.enabled = false;
@@ -410,6 +489,21 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   if (intercept_login_url) {
     cmd.AppendArg("--no-browser");
   }
+  if (!loopback_base.empty()) {
+    cmd.AppendArg("--auth-url");
+    cmd.AppendArg(loopback_base + "/oauth2/auth");
+    cmd.AppendArg("--token-url");
+    cmd.AppendArg(loopback_base + "/oauth2/token");
+    cmd.AppendArg("--api-base");
+    cmd.AppendArg(loopback_base + "/drive/v3");
+    cmd.AppendArg("--upload-base");
+    cmd.AppendArg(loopback_base + "/upload/drive/v3");
+    if (!user_data_dir.empty()) {
+      cmd.AppendArg("--keyring-file");
+      cmd.AppendArgPath(user_data_dir.AppendASCII("sync").AppendASCII(
+          "loopback-keyring-" + valid_profile + ".json"));
+    }
+  }
   if (!scopes_csv.empty()) {
     cmd.AppendArg("--enabled-scopes");
     cmd.AppendArg(std::string(scopes_csv));
@@ -443,20 +537,21 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
 #if BUILDFLAG(IS_WIN)
   opts.start_hidden = true;
-  if (!oauth.client_id.empty()) {
+  if (!effective_oauth.client_id.empty()) {
     opts.environment[L"ZAN_SYNC_GOOGLE_CLIENT_ID"] =
-        base::UTF8ToWide(oauth.client_id);
+        base::UTF8ToWide(effective_oauth.client_id);
   }
-  if (!oauth.client_secret.empty()) {
+  if (!effective_oauth.client_secret.empty()) {
     opts.environment[L"ZAN_SYNC_GOOGLE_CLIENT_SECRET"] =
-        base::UTF8ToWide(oauth.client_secret);
+        base::UTF8ToWide(effective_oauth.client_secret);
   }
 #else
-  if (!oauth.client_id.empty()) {
-    opts.environment["ZAN_SYNC_GOOGLE_CLIENT_ID"] = oauth.client_id;
+  if (!effective_oauth.client_id.empty()) {
+    opts.environment["ZAN_SYNC_GOOGLE_CLIENT_ID"] = effective_oauth.client_id;
   }
-  if (!oauth.client_secret.empty()) {
-    opts.environment["ZAN_SYNC_GOOGLE_CLIENT_SECRET"] = oauth.client_secret;
+  if (!effective_oauth.client_secret.empty()) {
+    opts.environment["ZAN_SYNC_GOOGLE_CLIENT_SECRET"] =
+        effective_oauth.client_secret;
   }
 #endif
 

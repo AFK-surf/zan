@@ -5125,4 +5125,14 @@ base::CallbackListSubscription ZanSharedStore::RegisterChangeCallback(
   return change_callbacks_.Add(std::move(callback));
 }
 
+ZanFileIdentity GetZanFileIdentityOnIo(const base::FilePath& path) {
+  const FileIdentity id = GetFileIdentityOnIo(path);
+  const auto st = id.status == FileIdentityStatus::kFound
+                      ? ZanFileIdentity::Status::kFound
+                      : (id.status == FileIdentityStatus::kNotFound
+                             ? ZanFileIdentity::Status::kNotFound
+                             : ZanFileIdentity::Status::kError);
+  return {st, id.dev, id.ino_hi, id.ino_lo};
+}
+
 }  // namespace zan

@@ -242,6 +242,22 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
     cfg.api_base = cfg_override(cfg.api_base, d.api_base, fields, "api_base")
     cfg.upload_base = cfg_override(cfg.upload_base, d.upload_base, fields, "upload_base")
   }
+  let has_endpoint_override = cfg.auth_url != d.auth_url || cfg.token_url != d.token_url || cfg.api_base != d.api_base || cfg.upload_base != d.upload_base
+  if has_endpoint_override && (cfg.data_dir.length() == 0 || cfg.keyring_file.length() == 0) {
+    return Err("loopback endpoint overrides require explicit --data-dir and --keyring-file")
+  }
+  if cfg.auth_url != d.auth_url {
+    let _ = zan_sync_core::validate_loopback_endpoint_url(cfg.auth_url)?
+  }
+  if cfg.token_url != d.token_url {
+    let _ = zan_sync_core::validate_loopback_endpoint_url(cfg.token_url)?
+  }
+  if cfg.api_base != d.api_base {
+    let _ = zan_sync_core::validate_loopback_endpoint_url(cfg.api_base)?
+  }
+  if cfg.upload_base != d.upload_base {
+    let _ = zan_sync_core::validate_loopback_endpoint_url(cfg.upload_base)?
+  }
   Ok(cfg)
 }
 

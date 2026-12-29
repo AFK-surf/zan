@@ -102,6 +102,15 @@ using OAuthLaunchCallback = base::OnceCallback<void(
     std::string auth_url,
     std::shared_ptr<std::atomic<int>> open_state)>;
 
+// Validates `--zan-sync-loopback-base` on the current process (if present)
+// BEFORE any disk mutation (`outbox.json`) or helper spawn. Returns true when
+// either no loopback switch is set (`resolved_loopback_base` empty) or the
+// switch is valid in a non-official build with an explicit `--user-data-dir`.
+bool ValidateLoopbackSyncOverrideForCurrentProcess(
+    const base::FilePath& user_data_dir,
+    std::string* resolved_loopback_base = nullptr,
+    std::string* error_message = nullptr);
+
 SyncStatusInfo RunSyncCommandBlocking(
     std::string_view subcommand,
     const base::FilePath& user_data_dir,

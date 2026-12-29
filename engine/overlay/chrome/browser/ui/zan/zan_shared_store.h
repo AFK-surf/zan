@@ -22,6 +22,23 @@
 
 namespace zan {
 
+struct ZanFileIdentity {
+  enum class Status { kFound, kNotFound, kError };
+  Status status = Status::kNotFound;
+  uint64_t dev = 0;
+  uint64_t ino_hi = 0;
+  uint64_t ino_lo = 0;
+
+  bool SameAs(const ZanFileIdentity& other) const {
+    return status == Status::kFound && other.status == Status::kFound &&
+           dev == other.dev && ino_hi == other.ino_hi && ino_lo == other.ino_lo;
+  }
+};
+
+// Resolves OS file or directory identity on a blocking IO thread without
+// collapsing permission/traversal errors into `kNotFound`.
+ZanFileIdentity GetZanFileIdentityOnIo(const base::FilePath& path);
+
 // Process-wide single-writer store for Zan shell state split by ownership:
 //   <User Data>/Zan/global.json         (Spaces w/ profileId, ATC rules, global prefs)
 //   <User Data>/Zan/profiles/<id>.json  (per-Profile Arc Favorites, Folders, pinnedTabs, Archived, Boosts, tabMetaByUrl)
