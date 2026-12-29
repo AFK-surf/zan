@@ -1407,22 +1407,98 @@ jobs:
           rc=1
           now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
           t0="$(now_ms)"
+          log_bg() {
+            echo "[$(( $(now_ms) - t0 ))ms] $*"
+          }
+          run_git_fetch() {
+            local ws_dir="$1" tgt="$2"
+            python3 -u -c '
+          import os, signal, subprocess, sys
+
+          ws_dir, tgt = sys.argv[1], sys.argv[2]
+          cmd = [
+              "git",
+              "-c", "protocol.version=2",
+              "-c", "http.lowSpeedLimit=1",
+              "-c", "http.lowSpeedTime=15",
+              "-C", ws_dir,
+              "fetch", "--no-tags", "--prune", "--no-recurse-submodules", "--depth=1",
+              "origin", tgt,
+          ]
+          proc = None
+          terminated_sig = None
+
+          def kill_tree():
+              if proc is None:
+                  return True
+              for _ in range(2):
+                  try:
+                      os.killpg(proc.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  try:
+                      proc.wait(timeout=5)
+                      return True
+                  except subprocess.TimeoutExpired:
+                      continue
+              return proc.poll() is not None
+
+          def on_term(signum, _frame):
+              global terminated_sig
+              terminated_sig = signum
+              if proc is None:
+                  return
+              if not kill_tree():
+                  print(f"FATAL: git fetch PID {proc.pid} did not confirm exit after SIGKILL", flush=True)
+                  sys.exit(125)
+              sys.exit(128 + signum)
+
+          signal.signal(signal.SIGTERM, on_term)
+          signal.signal(signal.SIGINT, on_term)
+
+          proc = subprocess.Popen(cmd, start_new_session=True)
+          if terminated_sig is not None:
+              if not kill_tree():
+                  print(f"FATAL: git fetch PID {proc.pid} did not confirm exit after SIGKILL", flush=True)
+                  sys.exit(125)
+              sys.exit(128 + terminated_sig)
+
+          try:
+              rc = proc.wait(timeout=25)
+              if rc < 0:
+                  sys.exit(128 + (-rc))
+              if rc in (124, 125) or rc >= 128:
+                  print(f"git fetch {tgt} exited with {rc}; mapping to retryable failure 1", flush=True)
+                  sys.exit(1)
+              sys.exit(rc)
+          except subprocess.TimeoutExpired:
+              print(f"git fetch {tgt} timed out after 25s (PID {proc.pid}); killing process group", flush=True)
+              if not kill_tree():
+                  print(f"FATAL: git fetch PID {proc.pid} did not confirm exit after SIGKILL", flush=True)
+                  sys.exit(125)
+              sys.exit(124)
+          ' "$ws_dir" "$tgt"
+          }
+          init_repo() {
+            rm -rf -- "$ws/.git"
+            git init -q "$ws"
+            git -C "$ws" config --local gc.auto 0
+            if git -C "$ws" remote | grep -qx origin; then
+              git -C "$ws" remote set-url origin "$url"
+            else
+              git -C "$ws" remote add origin "$url"
+            fi
+          }
           write_rc() {
             printf '%s' "$rc" > "$rc_tmp"
             mv -f "$rc_tmp" "$rc_file"
           }
           trap write_rc EXIT
           if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "checkout-bg FAILED: invalid GITHUB_SHA: $sha"
+            log_bg "checkout-bg FAILED: invalid GITHUB_SHA: $sha"
             exit 1
           fi
-          git init -q "$ws"
-          git -C "$ws" config --local gc.auto 0
-          if git -C "$ws" remote | grep -qx origin; then
-            git -C "$ws" remote set-url origin "$url"
-          else
-            git -C "$ws" remote add origin "$url"
-          fi
+          init_repo
           t_fetch="$(now_ms)"
           targets=()
           # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
@@ -1440,44 +1516,67 @@ jobs:
           last_err=""
           for attempt in 1 2 3; do
             for tgt in "${targets[@]}"; do
-              if git -c protocol.version=2 -C "$ws" fetch --no-tags --prune --no-recurse-submodules --depth=1 origin "$tgt"; then
+              log_bg "checkout-bg attempt ${attempt}/3 fetching ${tgt}"
+              fetch_rc=0
+              run_git_fetch "$ws" "$tgt" || fetch_rc=$?
+              if [ "$fetch_rc" -eq 0 ]; then
                 cand="$(git -C "$ws" rev-parse FETCH_HEAD | tr 'A-F' 'a-f')"
                 if [ "$cand" = "$sha" ]; then
                   fetched="$cand"
                   break
                 fi
                 last_err="FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+              elif [ "$fetch_rc" -eq 125 ]; then
+                log_bg "checkout-bg FAILED: git fetch $tgt did not confirm exit after SIGKILL (fail-closed)"
+                exit 1
+              elif [ "$fetch_rc" -ge 128 ]; then
+                log_bg "checkout-bg ABORTED by signal (rc=$fetch_rc)"
+                exit "$fetch_rc"
+              elif [ "$fetch_rc" -eq 124 ]; then
+                last_err="git fetch $tgt timed out after 25s"
+                break
               else
-                last_err="git fetch $tgt failed ($?)"
+                last_err="git fetch $tgt failed ($fetch_rc)"
               fi
             done
             if [ "$fetched" = "$sha" ]; then
               break
             fi
             if [ "$attempt" -lt 3 ]; then
-              echo "checkout-bg retry ${attempt}/3 after: $last_err"
+              log_bg "checkout-bg retry ${attempt}/3 after: $last_err (reinitializing .git metadata)"
               sleep 2
+              init_repo
             fi
           done
           if [ "$fetched" != "$sha" ]; then
-            echo "checkout-bg FAILED after 3 attempts: $last_err"
+            log_bg "checkout-bg FAILED after 3 attempts: $last_err"
             exit 1
           fi
           t_co="$(now_ms)"
           git -C "$ws" checkout --detach --force "$sha"
           head="$(git -C "$ws" rev-parse HEAD | tr 'A-F' 'a-f')"
           if [ "$head" != "$sha" ]; then
-            echo "checkout-bg FAILED: HEAD $head != GITHUB_SHA $sha"
+            log_bg "checkout-bg FAILED: HEAD $head != GITHUB_SHA $sha"
             exit 1
           fi
           t_end="$(now_ms)"
-          echo "checkout-bg ok: head=$head init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms"
+          log_bg "checkout-bg ok: head=$head init=$((t_fetch - t0))ms fetch=$((t_co - t_fetch))ms co=$((t_end - t_co))ms total=$((t_end - t0))ms"
           rc=0
           EOF
           chmod +x "$bg"
-          nohup env RUNNER_TRACKING_ID= bash "$bg" </dev/null >"$log" 2>&1 &
-          pid=$!
-          disown "$pid" 2>/dev/null || true
+          pid="$(python3 -c '
+          import os, subprocess, sys
+          bg, log = sys.argv[1], sys.argv[2]
+          env = os.environ.copy()
+          env.pop("RUNNER_TRACKING_ID", None)
+          with open(os.devnull, "rb") as devnull, open(log, "ab") as out:
+              p = subprocess.Popen(
+                  ["bash", bg],
+                  stdin=devnull, stdout=out, stderr=subprocess.STDOUT,
+                  env=env, start_new_session=True, close_fds=True,
+              )
+          print(p.pid)
+          ' "$bg" "$log")"
           printf '%s' "$pid" > "$pid_file"
           echo "checkout started in the background (PID $pid)"
 
@@ -1520,9 +1619,11 @@ jobs:
           t0="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
           while [ ! -f "$rc_file" ]; do
             if [ "$waited" -ge 1200 ]; then
-              [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
-              sleep 1
-              [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+              if [ -n "$pid" ]; then
+                kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+                sleep 1
+                kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+              fi
               [ ! -f "$log" ] || cat "$log"
               echo "::error title=background checkout::timed out after 120s"
               exit 1
@@ -1998,8 +2099,15 @@ jobs:
           if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
           $rc = 0
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          try {
-            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+          function Write-BgLog([string]$msg) {
+            [Console]::Out.WriteLine("[$($sw.ElapsedMilliseconds)ms] $msg")
+            [Console]::Out.Flush()
+          }
+          function Initialize-Repo {
+            $gitDir = Join-Path $ws '.git'
+            if (Test-Path -LiteralPath $gitDir) {
+              Remove-Item -LiteralPath $gitDir -Recurse -Force
+            }
             & $git init -q $ws
             if ($LASTEXITCODE -ne 0) { throw "git init failed ($LASTEXITCODE)" }
             & $git -C $ws config --local gc.auto 0
@@ -2010,6 +2118,57 @@ jobs:
               & $git -C $ws remote add origin $url
             }
             if ($LASTEXITCODE -ne 0) { throw "git remote failed ($LASTEXITCODE)" }
+          }
+          function Invoke-GitFetch([string]$target, [int]$timeoutMs = 25000) {
+            $outFile = Join-Path $t 'checkout-fetch.out'
+            $errFile = Join-Path $t 'checkout-fetch.err'
+            Remove-Item -Force -ErrorAction SilentlyContinue $outFile, $errFile
+            $gitArgs = @(
+              '-c', 'protocol.version=2',
+              '-c', 'http.lowSpeedLimit=1',
+              '-c', 'http.lowSpeedTime=15',
+              '-C', "`"$ws`"",
+              'fetch', '--no-tags', '--prune', '--no-recurse-submodules', '--depth=1',
+              'origin', "`"$target`""
+            )
+            $proc = Start-Process -FilePath $git -ArgumentList $gitArgs `
+              -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
+              -NoNewWindow -PassThru
+            try {
+              $timedOut = -not $proc.WaitForExit($timeoutMs)
+              if ($timedOut) {
+                Write-BgLog "git fetch $target timed out after $([int]($timeoutMs / 1000))s (PID $($proc.Id)); killing process tree"
+                try {
+                  $proc.Kill($true)
+                } catch {
+                  & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+                }
+                if (-not $proc.WaitForExit(5000)) {
+                  & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+                  [void]$proc.WaitForExit(5000)
+                }
+                if (-not $proc.HasExited) {
+                  throw "git fetch $target (PID $($proc.Id)) did not confirm exit after kill (fail-closed)"
+                }
+              }
+              if (Test-Path -LiteralPath $outFile) {
+                $stdout = (Get-Content -Raw -LiteralPath $outFile -ErrorAction SilentlyContinue)
+                if ($stdout -and $stdout.Trim()) { Write-BgLog "git fetch stdout: $($stdout.Trim())" }
+              }
+              if (Test-Path -LiteralPath $errFile) {
+                $stderr = (Get-Content -Raw -LiteralPath $errFile -ErrorAction SilentlyContinue)
+                if ($stderr -and $stderr.Trim()) { Write-BgLog "git fetch stderr: $($stderr.Trim())" }
+              }
+              Remove-Item -Force -ErrorAction SilentlyContinue $outFile, $errFile
+              if ($timedOut) { return 124 }
+              return $proc.ExitCode
+            } finally {
+              $proc.Dispose()
+            }
+          }
+          try {
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid GITHUB_SHA: $sha" }
+            Initialize-Repo
             $tFetch = $sw.ElapsedMilliseconds
             $targets = @()
             # On pull_request and merge_group, GITHUB_SHA is usually a synthetic merge commit; fetch $ref first.
@@ -2024,22 +2183,27 @@ jobs:
             $lastErr = ''
             for ($attempt = 1; $attempt -le 3; $attempt++) {
               foreach ($tgt in $targets) {
-                & $git -c protocol.version=2 -C $ws fetch --no-tags --prune --no-recurse-submodules --depth=1 origin $tgt
-                if ($LASTEXITCODE -eq 0) {
+                Write-BgLog "checkout-bg attempt $attempt/3 fetching $tgt"
+                $fetchRc = Invoke-GitFetch -target $tgt -timeoutMs 25000
+                if ($fetchRc -eq 0) {
                   $cand = (& $git -C $ws rev-parse FETCH_HEAD).Trim().ToLowerInvariant()
                   if ($LASTEXITCODE -eq 0 -and $cand -eq $sha) {
                     $fetched = $cand
                     break
                   }
                   $lastErr = "FETCH_HEAD $cand != GITHUB_SHA $sha ($tgt)"
+                } elseif ($fetchRc -eq 124) {
+                  $lastErr = "git fetch $tgt timed out after 25s"
+                  break
                 } else {
-                  $lastErr = "git fetch $tgt failed ($LASTEXITCODE)"
+                  $lastErr = "git fetch $tgt failed ($fetchRc)"
                 }
               }
               if ($fetched -eq $sha) { break }
               if ($attempt -lt 3) {
-                Write-Output "checkout-bg retry $attempt/3 after: $lastErr"
+                Write-BgLog "checkout-bg retry $attempt/3 after: $lastErr (reinitializing .git metadata)"
                 Start-Sleep -Seconds 2
+                Initialize-Repo
               }
             }
             if ($fetched -ne $sha) { throw "git fetch failed after 3 attempts: $lastErr" }
@@ -2048,9 +2212,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "git checkout failed ($LASTEXITCODE)" }
             $head = (& $git -C $ws rev-parse HEAD).Trim().ToLowerInvariant()
             if ($head -ne $sha) { throw "HEAD $head != GITHUB_SHA $sha" }
-            Write-Output "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
+            Write-BgLog "checkout-bg ok: head=$head init=$($tFetch)ms fetch=$($tCo - $tFetch)ms co=$($sw.ElapsedMilliseconds - $tCo)ms total=$($sw.ElapsedMilliseconds)ms"
           } catch {
-            Write-Output "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
+            Write-BgLog "checkout-bg FAILED after $($sw.ElapsedMilliseconds)ms: $($_.Exception.Message)"
             $rc = 1
           } finally {
             $rcTmp = Join-Path $t 'checkout.rc.tmp'
@@ -2061,7 +2225,7 @@ jobs:
           [IO.File]::WriteAllText($ps1, ($code -replace "`r", '') + "`n")
           $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
           $log = Join-Path $t 'checkout.log'
-          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), (Join-Path $t 'checkout.pid'), $log
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $t 'checkout.rc'), (Join-Path $t 'checkout.rc.tmp'), (Join-Path $t 'checkout.pid'), (Join-Path $t 'checkout-fetch.out'), (Join-Path $t 'checkout-fetch.err'), $log
           $env:RUNNER_TRACKING_ID = ''
           # Launch via cmd.exe /d /c redirection: PowerShell's -RedirectStandardOutput holds inherited
           # runner pipes and can hit the 5s step-exit kill.
@@ -2115,19 +2279,31 @@ jobs:
           $rcTmp = Join-Path $t 'checkout.rc.tmp'
           $pidFile = Join-Path $t 'checkout.pid'
           $log = Join-Path $t 'checkout.log'
+          $fetchOut = Join-Path $t 'checkout-fetch.out'
+          $fetchErr = Join-Path $t 'checkout-fetch.err'
           $ps1 = Join-Path $t 'checkout-bg.ps1'
           $sw = [Diagnostics.Stopwatch]::StartNew()
           $procId = if (Test-Path $pidFile) { [int](Get-Content -Raw $pidFile).Trim() } else { 0 }
           while (-not (Test-Path $rcFile)) {
             if ($sw.Elapsed.TotalSeconds -ge 120) {
-              if ($procId -gt 0) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+              if ($procId -gt 0) {
+                & taskkill.exe /PID $procId /T /F 2>$null | Out-Null
+                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 200
+              }
               if (Test-Path $log) { Get-Content $log }
+              if (Test-Path $fetchOut) { Get-Content $fetchOut }
+              if (Test-Path $fetchErr) { Get-Content $fetchErr }
+              Remove-Item -Force -ErrorAction SilentlyContinue $fetchOut, $fetchErr
               throw "background checkout timed out after 120s"
             }
             if ($procId -gt 0 -and -not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) {
               Start-Sleep -Milliseconds 100
               if (-not (Test-Path $rcFile)) {
                 if (Test-Path $log) { Get-Content $log }
+                if (Test-Path $fetchOut) { Get-Content $fetchOut }
+                if (Test-Path $fetchErr) { Get-Content $fetchErr }
+                Remove-Item -Force -ErrorAction SilentlyContinue $fetchOut, $fetchErr
                 throw "background checkout exited without writing checkout.rc"
               }
               break
@@ -2136,7 +2312,7 @@ jobs:
           }
           if (Test-Path $log) { Get-Content $log }
           $rc = (Get-Content -Raw $rcFile).Trim()
-          Remove-Item -Force -ErrorAction SilentlyContinue $rcFile, $rcTmp, $pidFile, $log, $ps1
+          Remove-Item -Force -ErrorAction SilentlyContinue $rcFile, $rcTmp, $pidFile, $log, $fetchOut, $fetchErr, $ps1
           if ($rc -ne '0') { throw "background checkout failed with exit code $rc" }
           $git = 'C:\Program Files\Git\bin\git.exe'
           if (-not (Test-Path $git)) { $git = (Get-Command git.exe -ErrorAction Stop).Source }
