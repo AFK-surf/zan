@@ -22,8 +22,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "base/posix/eintr_wrapper.h"
 #endif
 
+#include "base/base64.h"
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/files/file.h"
@@ -41,6 +43,7 @@
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_sync_boost_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_process_io.h"
 #include "chrome/common/chrome_paths_internal.h"
 #include "chrome/common/chrome_switches.h"
@@ -175,6 +178,63 @@ void AppendSyncDiagLogBestEffort(const base::FilePath& log_path,
   }
   ::close(fd);
 #endif
+}
+
+// Reads `<sync_dir>/avatar.img` on a background I/O thread without following
+// symlinks/reparse points, enforcing regular-file, `kMaxSyncAvatarInlineBytes`
+// (64 KiB), magic header, and SHA-256 integrity checks. On Windows, opens with
+// `FILE_SHARE_DELETE` so concurrent `zan-sync` logout/account-switch cleanup
+// never hits a sharing violation. Returns empty string silently on any error.
+std::string ReadSyncAvatarBase64Blocking(const base::FilePath& sync_dir,
+                                         std::string_view expected_sha256) {
+  if (sync_dir.empty() || !IsValidSyncAvatarSha256(expected_sha256)) {
+    return std::string();
+  }
+  const base::FilePath avatar_path = sync_dir.AppendASCII(kSyncAvatarFileName);
+#if BUILDFLAG(IS_WIN)
+  const HANDLE handle = ::CreateFileW(
+      avatar_path.value().c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return std::string();
+  }
+  base::File file(handle);
+  BY_HANDLE_FILE_INFORMATION fi{};
+  if (::GetFileType(file.GetPlatformFile()) != FILE_TYPE_DISK ||
+      !::GetFileInformationByHandle(file.GetPlatformFile(), &fi) ||
+      (fi.dwFileAttributes &
+       (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    return std::string();
+  }
+#else
+  const int fd = HANDLE_EINTR(
+      ::open(avatar_path.value().c_str(),
+             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  if (fd < 0) {
+    return std::string();
+  }
+  base::File file(fd);
+  struct stat st {};
+  if (::fstat(file.GetPlatformFile(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    return std::string();
+  }
+#endif
+  const int64_t length = file.GetLength();
+  if (length <= 0 ||
+      length > static_cast<int64_t>(kMaxSyncAvatarInlineBytes)) {
+    return std::string();
+  }
+  std::string raw(static_cast<size_t>(length), '\0');
+  if (!file.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(raw))) {
+    return std::string();
+  }
+  if (!IsValidSyncAvatarBytes(raw) || Sha256Hex(raw) != expected_sha256) {
+    return std::string();
+  }
+  std::string encoded;
+  base::Base64EncodeAppend(base::as_byte_span(raw), &encoded);
+  return encoded;
 }
 
 }  // namespace
@@ -312,7 +372,8 @@ base::DictValue SyncPrefsToDict(const SyncPrefs& prefs) {
 SyncStatusInfo ReadSyncStatusBlocking(const base::FilePath& user_data_dir,
                                       const base::FilePath& exe_dir,
                                       std::string_view profile_id,
-                                      bool enabled) {
+                                      bool enabled,
+                                      bool allow_avatar_read) {
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
   const std::string valid_profile = MapProfileDirToSyncSlug(profile_id);
   if (valid_profile.empty()) {
@@ -339,6 +400,10 @@ SyncStatusInfo ReadSyncStatusBlocking(const base::FilePath& user_data_dir,
     if (!inbox.synced_scopes.empty()) {
       info.synced_scopes = std::move(inbox.synced_scopes);
     }
+  }
+  if (!sync_dir.empty() && ShouldReadSyncAvatar(info, allow_avatar_read)) {
+    info.avatar_data_base64 =
+        ReadSyncAvatarBase64Blocking(sync_dir, info.avatar_sha256);
   }
   return info;
 }
@@ -430,7 +495,11 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       bool enabled,
                                       std::string_view expected_email,
                                       std::shared_ptr<std::atomic<bool>> cancel_flag,
-                                      OAuthLaunchCallback on_auth_url) {
+                                      OAuthLaunchCallback on_auth_url,
+                                      bool allow_avatar_read) {
+  const bool can_read_avatar =
+      allow_avatar_read && subcommand != "logout" &&
+      subcommand != "delete-remote";
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
   if (!IsAllowedSyncSubcommand(subcommand)) {
     SyncStatusInfo err;
@@ -465,7 +534,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
 
   if (ShouldSkipSyncCommand(subcommand, scopes_csv)) {
     return ReadSyncStatusBlocking(user_data_dir, exe_dir, valid_profile,
-                                  enabled);
+                                  enabled, can_read_avatar);
   }
 
   std::string loopback_base;
@@ -475,7 +544,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     // Read existing status without mutating sync/profiles/<slug> or writing
     // `signed_out` on disk.
     SyncStatusInfo rejected = ReadSyncStatusBlocking(
-        user_data_dir, exe_dir, valid_profile, enabled);
+        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
     rejected.state = "error";
     rejected.message = loopback_err;
     return rejected;
@@ -501,7 +570,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   const base::FilePath bin_path = base::FilePath::FromUTF8Unsafe(bin_str);
   if (bin_str.empty() || !base::PathExists(bin_path)) {
     SyncStatusInfo missing = ReadSyncStatusBlocking(
-        user_data_dir, exe_dir, valid_profile, enabled);
+        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
     missing.state = "error";
     missing.message = "Sync is unavailable in this build.";
     return missing;
@@ -556,7 +625,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     if (!CreateStdoutPipe(&pipe_read, &pipe_write)) {
       LOG(WARNING) << "[zan-sync] failed to create stdout pipe for login";
       SyncStatusInfo failed = ReadSyncStatusBlocking(
-          user_data_dir, exe_dir, valid_profile, enabled);
+          user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
       failed.state = "error";
       failed.message = "Unable to start sync.";
       return failed;
@@ -595,7 +664,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     pipe_read.Close();
     LOG(WARNING) << "[zan-sync] failed to launch zan-sync helper";
     SyncStatusInfo failed = ReadSyncStatusBlocking(
-        user_data_dir, exe_dir, valid_profile, enabled);
+        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
     failed.state = "error";
     failed.message = "Unable to start sync.";
     return failed;
@@ -761,7 +830,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
   if (timed_out) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(
-        user_data_dir, exe_dir, valid_profile, enabled);
+        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
     const int timeout_secs = static_cast<int>(effective_timeout.InSeconds());
     SyncStatusInfo to = BuildSyncTimeoutStatus(disk, subcommand, timeout_secs);
     const base::FilePath sync_dir =
@@ -783,11 +852,11 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
   if (user_cancelled) {
     return ReadSyncStatusBlocking(user_data_dir, exe_dir, valid_profile,
-                                  enabled);
+                                  enabled, /*allow_avatar_read=*/false);
   }
   if (aborted) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(
-        user_data_dir, exe_dir, valid_profile, enabled);
+        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
     SyncStatusInfo ab = disk;
     ab.state = "error";
     ab.message = "Sign-in could not be completed.";
@@ -802,7 +871,8 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
           ? false
           : enabled;
   SyncStatusInfo updated = ReadSyncStatusBlocking(
-      user_data_dir, exe_dir, valid_profile, effective_enabled);
+      user_data_dir, exe_dir, valid_profile, effective_enabled,
+      can_read_avatar);
   if (exit_code != 0) {
     updated = NormalizeNonZeroExitStatus(subcommand, std::move(updated));
   }
@@ -824,6 +894,11 @@ base::DictValue SyncStatusToDict(const SyncStatusInfo& info,
   d.Set("lastErrorOffline", info.last_error_offline);
   d.Set("deviceId", SafeUtf8(info.device_id));
   d.Set("pendingChanges", info.pending_changes);
+  const bool expose_avatar = ShouldExposeSyncAvatar(info, prefs);
+  d.Set("avatarSha256",
+        expose_avatar ? SafeUtf8(info.avatar_sha256) : std::string());
+  d.Set("avatarDataBase64",
+        expose_avatar ? SafeUtf8(info.avatar_data_base64) : std::string());
   base::ListValue synced_scopes;
   for (const std::string& scope : info.synced_scopes) {
     synced_scopes.Append(SafeUtf8(scope));

@@ -879,14 +879,15 @@ void ZanSyncCoordinator::RefreshLocalStateAsync() {
       {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
        base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
       base::BindOnce(
-          [](base::FilePath udd, base::FilePath ed, std::string pid, bool en) {
+          [](base::FilePath udd, base::FilePath ed, std::string pid, bool en,
+             bool allow_avatar) {
             SyncRunResult res;
-            res.status = ReadSyncStatusBlocking(udd, ed, pid, en);
+            res.status = ReadSyncStatusBlocking(udd, ed, pid, en, allow_avatar);
             res.inbox = ReadSyncInboxBlocking(udd, pid);
             return res;
           },
           GetZanUserDataDir(), GetZanExecutableDir(), profile_id_,
-          EffectivePrefs().enabled),
+          EffectivePrefs().enabled, IsFeatureActive()),
       base::BindOnce(&ZanSyncCoordinator::OnLocalStateLoaded,
                      weak_factory_.GetWeakPtr(), seq));
 }
@@ -1348,18 +1349,22 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
       base::BindOnce(
           [](std::string sub, base::FilePath udd, base::FilePath ed,
              std::string pid, std::string scopes, bool conf, bool en,
-             bool import_spaces, std::string exp_email, std::string outbox,
-             uint64_t snap_seq, std::shared_ptr<std::atomic<bool>> cancel_flag,
+             bool allow_avatar, bool import_spaces, std::string exp_email,
+             std::string outbox, uint64_t snap_seq,
+             std::shared_ptr<std::atomic<bool>> cancel_flag,
              OAuthLaunchCallback auth_cb) {
             SyncRunResult res;
             if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
               res.cancelled = true;
               return res;
             }
+            const bool can_read_avatar =
+                allow_avatar && sub != "logout" && sub != "delete-remote";
             std::string loopback_err;
             if (!ValidateLoopbackSyncOverrideForCurrentProcess(
                     udd, nullptr, &loopback_err)) {
-              res.status = ReadSyncStatusBlocking(udd, ed, pid, en);
+              res.status = ReadSyncStatusBlocking(udd, ed, pid, en,
+                                                  can_read_avatar);
               res.status.state = "error";
               res.status.message = loopback_err;
               res.status.last_error_offline = false;
@@ -1367,7 +1372,8 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
             }
             if (sub == "sync" && !outbox.empty()) {
               if (!WriteSyncOutboxBlocking(udd, pid, outbox)) {
-                res.status = ReadSyncStatusBlocking(udd, ed, pid, en);
+                res.status = ReadSyncStatusBlocking(udd, ed, pid, en,
+                                                    can_read_avatar);
                 res.status.state = "error";
                 res.status.message = "Unable to prepare sync data.";
                 res.status.last_error_offline = false;
@@ -1382,7 +1388,7 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
             }
             res.status = RunSyncCommandBlocking(
                 sub, udd, ed, pid, scopes, conf, base::TimeDelta(), en,
-                exp_email, cancel_flag, std::move(auth_cb));
+                exp_email, cancel_flag, std::move(auth_cb), can_read_avatar);
             if (sub == "delete-remote") {
               res.delete_remote_committed = base::PathExists(
                   SyncProfileDirFile(udd, pid, kSyncDirCleanupPendingFile));
@@ -1410,7 +1416,8 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
             return res;
           },
           subcommand, GetZanUserDataDir(), GetZanExecutableDir(), profile_id_,
-          scopes_csv, confirm, enabled, subcommand == "sync" && eff.spaces,
+          scopes_csv, confirm, enabled, IsFeatureActive(),
+          subcommand == "sync" && eff.spaces,
           std::move(expected_email), std::move(outbox_json), built_dirty_seq,
           std::move(cancel), std::move(on_auth_url)),
       base::BindOnce(&ZanSyncCoordinator::OnOperationFinished,

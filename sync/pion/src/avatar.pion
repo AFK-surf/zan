@@ -37,7 +37,7 @@ fn avatar_file_matches_sha256(w : World, path : String, expected_sha : String) -
 fn remove_avatar_artifact(w : World, path : String, label : String) -> Result[Unit, String] {
   match fs::remove_file(w, path) {
     Ok(_) => Ok(())
-    Err(e) => if ioerr::is_not_found(e) { Ok(()) } else { Err("remove " + label + ": " + e.message) }
+    Err(e) => if ioerr::is_not_found(e) { Ok(()) } else { Err("remove " + label + " failed") }
   }
 }
 
@@ -129,7 +129,7 @@ fn fetch_avatar_with_validated_redirects(
       fetch::use_system_proxy(req)
     }
     let _ = fetch::set_header(req, "Accept-Encoding", "identity")
-    let _ = fetch::set_header(req, "Accept", "image/webp,image/png,image/jpeg")
+    let _ = fetch::set_header(req, "Accept", "image/png,image/jpeg")
     if hops == 0 {
       if if_none_match is Some(et) && et.length() > 0 {
         let _ = fetch::set_header(req, "If-None-Match", et)
