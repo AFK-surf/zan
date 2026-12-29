@@ -1,0 +1,260 @@
+///| Best-effort SWR (stale-while-revalidate) local avatar cache per synced profile/account.
+///| Never logs photoLink, email, or local paths; never fails login or sync on network/validation errors.
+
+import "crypto"
+import "fetch"
+import "fs"
+import "ioerr"
+import "proc"
+import "zan_sync_core"
+
+let AVATAR_FETCH_TIMEOUT_MS : Int = 5000
+let AVATAR_MAX_REDIRECTS : Int = 2
+
+pub fn avatar_file_path(cfg : SyncCliConfig) -> String {
+  sync_path(cfg, zan_sync_core::AVATAR_FILE_NAME)
+}
+
+pub fn avatar_meta_path(cfg : SyncCliConfig) -> String {
+  sync_path(cfg, zan_sync_core::AVATAR_META_FILE_NAME)
+}
+
+fn is_non_empty_regular_file(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(m) => m.kind is fs::FileKind::File && m.size > 0L && m.size <= zan_sync_core::MAX_AVATAR_BYTES.to_int64()
+    Err(_) => false
+  }
+}
+
+fn avatar_file_matches_sha256(w : World, path : String, expected_sha : String) -> Bool {
+  if !is_non_empty_regular_file(w, path) { return false }
+  match fs::read_file(w, path) {
+    Ok(raw) => raw.length() > 0 && raw.length() <= zan_sync_core::MAX_AVATAR_BYTES && crypto::sha256_hex(raw) == expected_sha
+    Err(_) => false
+  }
+}
+
+fn remove_avatar_artifact(w : World, path : String, label : String) -> Result[Unit, String] {
+  match fs::remove_file(w, path) {
+    Ok(_) => Ok(())
+    Err(e) => if ioerr::is_not_found(e) { Ok(()) } else { Err("remove " + label + ": " + e.message) }
+  }
+}
+
+///| Thoroughly remove cached avatar binary and metadata for this profile.
+///| Attempts both removals even if the first fails so no orphan file remains.
+///| Never includes absolute local paths in returned error strings.
+pub fn clear_avatar_cache(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  let img_res = remove_avatar_artifact(w, avatar_file_path(cfg), zan_sync_core::AVATAR_FILE_NAME)
+  let meta_res = remove_avatar_artifact(w, avatar_meta_path(cfg), zan_sync_core::AVATAR_META_FILE_NAME)
+  if img_res is Err(e) { return Err(e) }
+  if meta_res is Err(e) { return Err(e) }
+  Ok(())
+}
+
+///| Return `(Some("avatar.img"), Some(sha256))` ONLY when both `avatar_meta.json` and
+///| `avatar.img` exist on disk, are valid, and belong to `account_email`.
+pub fn resolve_valid_avatar_for_status(
+  w : World,
+  cfg : SyncCliConfig,
+  account_email : String,
+) -> (Option[String], Option[String]) {
+  if cfg.data_dir.length() == 0 || account_email.length() == 0 {
+    return (None, None)
+  }
+  let raw = match read_optional_text(w, avatar_meta_path(cfg)) {
+    Ok(Some(s)) => s
+    _ => return (None, None)
+  }
+  let meta = match zan_sync_core::parse_avatar_meta(raw) {
+    Ok(m) => m
+    Err(_) => return (None, None)
+  }
+  if !emails_equal_ci(meta.account_email, account_email) {
+    return (None, None)
+  }
+  if !is_non_empty_regular_file(w, avatar_file_path(cfg)) {
+    return (None, None)
+  }
+  (Some(zan_sync_core::AVATAR_FILE_NAME), Some(meta.sha256))
+}
+
+fn is_loopback_mode(cfg : SyncCliConfig) -> Bool {
+  zan_sync_core::validate_endpoint_url(cfg.api_base) == Ok(true)
+}
+
+fn resolve_redirect_target(current_url : String, location : String) -> Option[String] {
+  let trimmed = zan_sync_core::trim_ws(location)
+  if trimmed.length() == 0 { return None }
+  match fetch::parse_url(current_url) {
+    Ok(base) =>
+    match fetch::resolve_url(base, trimmed) {
+      Ok(resolved) => Some(fetch::url_to_string(resolved))
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+enum AvatarFetchOutcome {
+  NotModified
+  Fetched(Bytes, String, Option[String])
+  Offline
+  Failed(Int)
+}
+
+fn fetch_avatar_with_validated_redirects(
+  w : World,
+  initial_url : String,
+  allow_loopback : Bool,
+  if_none_match : Option[String],
+) -> AvatarFetchOutcome {
+  let mut cur_url = initial_url
+  let mut hops = 0
+  while hops <= AVATAR_MAX_REDIRECTS {
+    let is_lb = match zan_sync_core::validate_avatar_url(cur_url, allow_loopback) {
+      Ok(v) => v
+      Err(_) => return AvatarFetchOutcome::Failed(0)
+    }
+    let req = fetch::minimal("GET", cur_url)
+    req.connect_timeout_ms = AVATAR_FETCH_TIMEOUT_MS
+    req.read_timeout_ms = AVATAR_FETCH_TIMEOUT_MS
+    req.timeout_ms = AVATAR_FETCH_TIMEOUT_MS
+    req.max_body_bytes = (zan_sync_core::MAX_AVATAR_BYTES + 1).to_int64()
+    fetch::no_redirects(req)
+    if is_lb {
+      fetch::allow_http(req)
+      fetch::no_proxy(req)
+    } else {
+      fetch::use_system_proxy(req)
+    }
+    let _ = fetch::set_header(req, "Accept-Encoding", "identity")
+    let _ = fetch::set_header(req, "Accept", "image/webp,image/png,image/jpeg")
+    if hops == 0 {
+      if if_none_match is Some(et) && et.length() > 0 {
+        let _ = fetch::set_header(req, "If-None-Match", et)
+      }
+    }
+    let resp = match fetch::send(w, req) {
+      Ok(r) => r
+      Err(e) =>
+      return if is_offline_fetch_error(e) { AvatarFetchOutcome::Offline } else { AvatarFetchOutcome::Failed(0) }
+    }
+    if resp.status == 304 {
+      return AvatarFetchOutcome::NotModified
+    }
+    if resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308 {
+      if hops >= AVATAR_MAX_REDIRECTS {
+        return AvatarFetchOutcome::Failed(resp.status)
+      }
+      let loc = match fetch::header(resp, "Location") {
+        Some(l) => l
+        None => return AvatarFetchOutcome::Failed(resp.status)
+      }
+      cur_url = match resolve_redirect_target(cur_url, loc) {
+        Some(u) => u
+        None => return AvatarFetchOutcome::Failed(resp.status)
+      }
+      hops = hops + 1
+      continue
+    }
+    if resp.status != 200 {
+      return AvatarFetchOutcome::Failed(resp.status)
+    }
+    let mime = match zan_sync_core::validate_avatar_image(fetch::header(resp, "Content-Type"), resp.body) {
+      Ok(m) => m
+      Err(_) => return AvatarFetchOutcome::Failed(200)
+    }
+    let etag = match fetch::header(resp, "ETag") {
+      Some(et) if zan_sync_core::trim_ws(et).length() > 0 => Some(zan_sync_core::trim_ws(et))
+      _ => None
+    }
+    return AvatarFetchOutcome::Fetched(resp.body, mime, etag)
+  }
+  AvatarFetchOutcome::Failed(0)
+}
+
+///| Best-effort SWR avatar refresh.
+///| Preserves existing valid cache on 304, offline, timeout, non-image, or HTTP/IO failure.
+///| Purges any stale cache belonging to a different account before proceeding.
+pub fn refresh_avatar_swr(
+  w : World,
+  cfg : SyncCliConfig,
+  cmd : String,
+  account_email : String,
+  photo_link_opt : Option[String],
+) -> Unit {
+  if cfg.data_dir.length() == 0 || account_email.length() == 0 { return }
+  let start_mono = proc::monotonic_ms(w)
+
+  let existing_meta : Option[zan_sync_core::AvatarMeta] = match read_optional_text(w, avatar_meta_path(cfg)) {
+    Ok(Some(raw)) =>
+    match zan_sync_core::parse_avatar_meta(raw) {
+      Ok(m) => {
+        if !emails_equal_ci(m.account_email, account_email) {
+          let _ = clear_avatar_cache(w, cfg)
+          None
+        } else if avatar_file_matches_sha256(w, avatar_file_path(cfg), m.sha256) {
+          Some(m)
+        } else {
+          None
+        }
+      }
+      Err(_) => None
+    }
+    _ => None
+  }
+
+  let photo_link = match photo_link_opt {
+    Some(p) if zan_sync_core::trim_ws(p).length() > 0 => zan_sync_core::trim_ws(p)
+    _ => return
+  }
+
+  let allow_lb = is_loopback_mode(cfg)
+  if zan_sync_core::validate_avatar_url(photo_link, allow_lb) is Err(_) {
+    log_sync_event(w, cfg, cmd, "avatar", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono))
+    return
+  }
+
+  let if_none_match = match existing_meta {
+    Some(m) if m.photo_link == photo_link => m.etag
+    _ => None
+  }
+
+  match fetch_avatar_with_validated_redirects(w, photo_link, allow_lb, if_none_match) {
+    AvatarFetchOutcome::NotModified => {
+      log_sync_event(w, cfg, cmd, "avatar", DiagOutcome::Ok, http=304, dur_ms=elapsed_dur_ms(w, start_mono))
+    }
+    AvatarFetchOutcome::Offline => {
+      log_sync_event(w, cfg, cmd, "avatar", DiagOutcome::Offline, http=0, dur_ms=elapsed_dur_ms(w, start_mono))
+    }
+    AvatarFetchOutcome::Failed(http_code) => {
+      log_sync_event(w, cfg, cmd, "avatar", DiagOutcome::Error, http=http_code, dur_ms=elapsed_dur_ms(w, start_mono))
+    }
+    AvatarFetchOutcome::Fetched(body, content_type, etag) => {
+      let new_sha = crypto::sha256_hex(body)
+      let need_write_img = match existing_meta {
+        Some(m) if m.sha256 == new_sha => false
+        _ => true
+      }
+      if need_write_img {
+        if atomic_write_bytes(w, avatar_file_path(cfg), body) is Err(_) {
+          log_sync_event(w, cfg, cmd, "avatar", DiagOutcome::Error, http=200, dur_ms=elapsed_dur_ms(w, start_mono))
+          return
+        }
+      }
+      let next_meta = zan_sync_core::AvatarMeta::{
+        account_email,
+        photo_link,
+        etag,
+        sha256: new_sha,
+        content_type,
+      }
+      if atomic_write_text(w, avatar_meta_path(cfg), zan_sync_core::stringify_avatar_meta(next_meta) + "\n") is Err(_) {
+        log_sync_event(w, cfg, cmd, "avatar", DiagOutcome::Error, http=200, dur_ms=elapsed_dur_ms(w, start_mono))
+        return
+      }
+      log_sync_event(w, cfg, cmd, "avatar", DiagOutcome::Ok, http=200, dur_ms=elapsed_dur_ms(w, start_mono))
+    }
+  }
+}

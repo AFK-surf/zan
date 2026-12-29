@@ -775,3 +775,98 @@ test "filter_history_deletes_exact_2mib_boundary_no_extra_first_comma" {
     }
   }
 }
+
+test "avatar_url_ssrf_allowlist_and_loopback_gating" {
+  // Production mode (allow_loopback = false)
+  assert(validate_avatar_url("https://lh3.googleusercontent.com/a/ACg8ocK=s96-c", false) == Ok(false), "lh3 googleusercontent allowed")
+  assert(validate_avatar_url("https://lh6.googleusercontent.com/photo.png", false) == Ok(false), "lh6 googleusercontent allowed")
+  assert(validate_avatar_url("https://yt3.ggpht.com/avatar=s96-c", false) == Ok(false), "ggpht subdomain allowed")
+  assert(validate_avatar_url("http://lh3.googleusercontent.com/a/x", false).is_err(), "plain http googleusercontent rejected")
+  assert(validate_avatar_url("http://127.0.0.1:8080/avatar.png", false).is_err(), "loopback rejected in prod")
+  assert(validate_avatar_url("http://localhost:8080/avatar.png", false).is_err(), "localhost rejected in prod")
+  assert(validate_avatar_url("https://127.0.0.1/avatar.png", false).is_err(), "https loopback rejected in prod")
+  assert(validate_avatar_url("https://169.254.169.254/latest/meta-data", false).is_err(), "metadata IP rejected")
+  assert(validate_avatar_url("https://10.0.0.1/avatar.png", false).is_err(), "RFC1918 IP rejected")
+  assert(validate_avatar_url("https://evil.example/avatar.png", false).is_err(), "non-Google host rejected")
+  assert(validate_avatar_url("https://evilgoogleusercontent.com/a.png", false).is_err(), "suffix spoof rejected")
+  assert(validate_avatar_url("https://lh3.googleusercontent.com.evil.com/a.png", false).is_err(), "subdomain spoof rejected")
+  assert(validate_avatar_url("https://googleusercontent.com/a.png", false).is_err(), "apex without subdomain rejected")
+  assert(validate_avatar_url("https://lh3.googleusercontent.com:8443/a.png", false).is_err(), "non-443 port rejected")
+  assert(validate_avatar_url("https://user:pass@lh3.googleusercontent.com/a.png", false).is_err(), "embedded credentials rejected")
+  assert(validate_avatar_url("https://@lh3.googleusercontent.com/a.png", false).is_err(), "empty userinfo @ rejected")
+  assert(validate_avatar_url("file:///etc/passwd", false).is_err(), "file scheme rejected")
+  assert(validate_avatar_url("", false).is_err(), "empty URL rejected")
+
+  // Loopback test mode (allow_loopback = true)
+  assert(validate_avatar_url("http://127.0.0.1:8080/avatar/a.png", true) == Ok(true), "127.0.0.1 allowed in loopback mode")
+  assert(validate_avatar_url("http://[::1]:8080/avatar/a.png", true) == Ok(true), "[::1] allowed in loopback mode")
+  assert(validate_avatar_url("https://lh3.googleusercontent.com/a/x", true) == Ok(false), "prod host still allowed in loopback mode")
+  assert(validate_avatar_url("http://localhost:8080/avatar/a.png", true).is_err(), "non-numeric localhost rejected")
+  assert(validate_avatar_url("http://evil.example/a.png", true).is_err(), "non-loopback http still rejected in loopback mode")
+  assert(validate_avatar_url("https://evil.example/a.png", true).is_err(), "non-whitelisted https still rejected in loopback mode")
+  assert(validate_avatar_url("http://127.0.0.2:8080/a.png", true).is_err(), "127.0.0.2 still rejected in loopback mode")
+  assert(validate_avatar_url("http://user@127.0.0.1:8080/a.png", true).is_err(), "userinfo in loopback rejected")
+}
+
+test "avatar_image_validation_about_parser_meta_and_status_roundtrip" {
+  let png = Bytes::new(9)
+  png[0] = b'\x89'
+  png[1] = b'P'
+  png[2] = b'N'
+  png[3] = b'G'
+  png[4] = b'\r'
+  png[5] = b'\n'
+  png[6] = b'\x1a'
+  png[7] = b'\n'
+  png[8] = b'\x00'
+  let jpg = Bytes::new(4)
+  jpg[0] = b'\xff'
+  jpg[1] = b'\xd8'
+  jpg[2] = b'\xff'
+  jpg[3] = b'\xe0'
+  let webp = "RIFF0000WEBP".to_bytes()
+  assert(validate_avatar_image(Some("image/png; charset=binary"), png) == Ok("image/png"), "valid PNG accepted")
+  assert(validate_avatar_image(Some("IMAGE/JPEG"), jpg) == Ok("image/jpeg"), "valid JPEG accepted")
+  assert(validate_avatar_image(Some("image/webp"), webp) == Ok("image/webp"), "valid WebP accepted")
+  assert(validate_avatar_image(Some("text/html"), "<html></html>".to_bytes()).is_err(), "HTML rejected")
+  assert(validate_avatar_image(Some("image/svg+xml"), "<svg/>".to_bytes()).is_err(), "SVG rejected")
+  assert(validate_avatar_image(Some("image/png"), "<html>not png</html>".to_bytes()).is_err(), "mismatched magic rejected")
+  assert(validate_avatar_image(Some("image/png"), Bytes::new(0)).is_err(), "empty body rejected")
+  let too_big = Bytes::new(MAX_AVATAR_BYTES + 1)
+  too_big[0] = b'\x89'
+  too_big[1] = b'P'
+  too_big[2] = b'N'
+  too_big[3] = b'G'
+  too_big[4] = b'\r'
+  too_big[5] = b'\n'
+  too_big[6] = b'\x1a'
+  too_big[7] = b'\n'
+  assert(validate_avatar_image(Some("image/png"), too_big).is_err(), "512 KiB + 1 rejected")
+
+  // Drive /about parser (with, without, and empty photoLink)
+  let about1 = ok_or_fail(parse_drive_about_user("{\"user\":{\"emailAddress\":\"lin@example.com\",\"displayName\":\"Lin\",\"photoLink\":\"https://lh3.googleusercontent.com/a/1\"}}"), "about with photoLink")
+  assert(about1.email == Some("lin@example.com") && about1.photo_link == Some("https://lh3.googleusercontent.com/a/1"), "parsed email + photoLink")
+  let about2 = ok_or_fail(parse_drive_about_user("{\"user\":{\"emailAddress\":\"lin@example.com\"}}"), "about without photoLink")
+  assert(about2.email == Some("lin@example.com") && about2.photo_link.is_none(), "backward compat without photoLink")
+  let about3 = ok_or_fail(parse_drive_about_user("{\"user\":{\"emailAddress\":\"lin@example.com\",\"photoLink\":\"\"}}"), "about empty photoLink")
+  assert(about3.photo_link.is_none(), "empty photoLink normalized to None")
+
+  // AvatarMeta roundtrip
+  let sha = crypto::sha256_hex(png)
+  let meta = AvatarMeta::{
+    account_email: "lin@example.com",
+    photo_link: "https://lh3.googleusercontent.com/a/1",
+    etag: Some("\"v1\""),
+    sha256: sha,
+    content_type: "image/png",
+  }
+  let parsed_meta = ok_or_fail(parse_avatar_meta(stringify_avatar_meta(meta)), "avatar_meta roundtrip")
+  assert(parsed_meta.account_email == "lin@example.com" && parsed_meta.etag == Some("\"v1\"") && parsed_meta.sha256 == sha && parsed_meta.content_type == "image/png", "avatar_meta fields preserved")
+
+  // SyncStatus backward compatibility + avatar fields roundtrip
+  let legacy_st = ok_or_fail(parse_status("{\"state\":\"synced\",\"message\":\"Synced\",\"account_email\":\"lin@example.com\",\"last_sync_ms\":10,\"next_retry_ms\":0,\"device_id\":\"d1\",\"pending_changes\":false}"), "legacy status.json")
+  assert(legacy_st.avatar_file.is_none() && legacy_st.avatar_sha256.is_none(), "legacy status omits avatar fields")
+  let with_av = SyncStatus::{ ..legacy_st, avatar_file: Some(AVATAR_FILE_NAME), avatar_sha256: Some(sha) }
+  let rt_av = ok_or_fail(parse_status(stringify_status(with_av)), "status with avatar roundtrip")
+  assert(rt_av.avatar_file == Some(AVATAR_FILE_NAME) && rt_av.avatar_sha256 == Some(sha), "avatar fields roundtrip")
+}

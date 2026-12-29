@@ -249,9 +249,18 @@ fn finish_login_exchange_and_commit(
       return Err((500, "Internal Server Error", e))
     }
   }
+  let about_user = fetch_drive_about_user(w, cfg.api_base, parsed_tok.access_token)
   let email = match parsed_tok.account_email {
     Some(e) if e.length() > 0 => Some(e)
-    _ => fetch_drive_about_email(w, cfg.api_base, parsed_tok.access_token)
+    _ =>
+    match about_user {
+      Some(u) => u.email
+      None => None
+    }
+  }
+  let about_photo_link = match about_user {
+    Some(u) => u.photo_link
+    None => None
   }
   let tokens = zan_sync_core::OAuthTokens::{ ..parsed_tok, account_email: email }
 
@@ -329,6 +338,10 @@ fn finish_login_exchange_and_commit(
     }
   }
 
+  if tokens.account_email is Some(cur_email) && cur_email.length() > 0 {
+    refresh_avatar_swr(w, cfg, "login", cur_email, about_photo_link)
+  }
+
   let st = match write_status(w, cfg, state_doc, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_signed_in(), tokens.account_email, 0L) {
     Ok(s) => s
     Err(e) => return Err((500, "Internal Server Error", e))
@@ -342,6 +355,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let start_mono = proc::monotonic_ms(w)
     delete_keyring_checked(w, cfg)?
     let pending_err = match remove_optional_file(w, sync_path(cfg, "state.json.pending")) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
+    let avatar_err = match clear_avatar_cache(w, cfg) {
       Ok(_) => None
       Err(e) => Some(e)
     }
@@ -362,6 +379,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     if pending_err is Some(pe) {
       log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
       return Err("signed out, but failed to clean state.json.pending: " + pe)
+    }
+    if avatar_err is Some(ae) {
+      log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but failed to clean avatar cache: " + ae)
     }
     if state_res is Err(se) {
       log_sync_event(w, cfg, "logout", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)

@@ -54,6 +54,12 @@ class MockGoogleState:
         self.tcp_connections = 0
         self.max_chunk_bytes = None
         self.token_expires_in = 3600
+        # Avatar SWR test hooks (all default to no-op for backward compatibility)
+        self.about_photo_links = {}  # email -> photoLink string (None/absent omits photoLink)
+        self.about_queries = []  # recorded query strings on /drive/v3/about
+        self.avatar_routes = {}  # path -> {status, content_type, body, etag, location}
+        self.avatar_requests = []  # (path, if_none_match)
+        self.avatar_request_headers = []  # (path, {lower_name: value})
 
     def account_files(self, email=None):
         em = email or self.about_email
@@ -322,6 +328,7 @@ def make_handler(state: MockGoogleState):
             if parsed.path == "/drive/v3/about":
                 with state.lock:
                     state.about_requests += 1
+                    state.about_queries.append(parsed.query)
                     about_429 = state.force_about_429_retry_after
                 if about_429 is not None:
                     self._send_json(
@@ -336,7 +343,52 @@ def make_handler(state: MockGoogleState):
                     return
                 with state.lock:
                     about_em = state.about_override_email or email
-                self._send_json(200, {"user": {"emailAddress": about_em, "displayName": "Lin"}})
+                    photo_link = state.about_photo_links.get(about_em)
+                user_obj = {"emailAddress": about_em, "displayName": "Lin"}
+                if photo_link is not None:
+                    user_obj["photoLink"] = photo_link
+                self._send_json(200, {"user": user_obj})
+                return
+
+            if parsed.path.startswith("/avatar/"):
+                inm = self.headers.get("If-None-Match")
+                hdr_map = {k.lower(): v for k, v in self.headers.items()}
+                with state.lock:
+                    state.avatar_requests.append((parsed.path, inm))
+                    state.avatar_request_headers.append((parsed.path, hdr_map))
+                    route = dict(state.avatar_routes.get(parsed.path, {}))
+                if not route:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = route.get("status", 200)
+                etag = route.get("etag")
+                if status == 200 and etag and inm and inm == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if status in (301, 302, 303, 307, 308):
+                    self.send_response(status)
+                    if route.get("location"):
+                        self.send_header("Location", route["location"])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = route.get("body", b"")
+                self.send_response(status)
+                if route.get("content_type"):
+                    self.send_header("Content-Type", route["content_type"])
+                if etag:
+                    self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
 
             if parsed.path == "/drive/v3/files":
@@ -1674,6 +1726,225 @@ def run_all_tests(bin_path):
                 assert st_401["state"] == "error", f"Transient 503 during concurrent 401 refresh must report 'error', got {st_401}"
 
             print(f"[PASS] 9. 53-bucket first sync (0 own-bucket GETs, HTTP/1.1 keep-alive conns={m1_conns}/{len(m1_reqs)}), kill()+resume (0 dup uploads), and concurrent 401/503 -> error")
+
+            # 10) Avatar SWR persistent cache: login fetch, 304/offline preservation, ETag & photoLink updates,
+            #     SSRF/size/content-type/500 resilience, zero PII in logs, and logout/switch/delete-remote cleanup
+            dir_av = os.path.join(tmp, "avatar_swr")
+            kr_av = os.path.join(tmp, "kr_avatar_swr")
+            png_v1 = b"\x89PNG\r\n\x1a\n" + b"\x00\x01avatar-v1-bytes"
+            png_v2 = b"\x89PNG\r\n\x1a\n" + b"\x00\x02avatar-v2-updated"
+            webp_v3 = b"RIFF\x10\x00\x00\x00WEBPVP8 " + b"avatar-v3-webp"
+            sha_v1 = hashlib.sha256(png_v1).hexdigest()
+            sha_v2 = hashlib.sha256(png_v2).hexdigest()
+            sha_v3 = hashlib.sha256(webp_v3).hexdigest()
+            av_url_1 = f"{base_url}/avatar/lin-v1.png"
+            av_url_2 = f"{base_url}/avatar/lin-v2.webp"
+            av_url_b = f"{base_url}/avatar/other-b.png"
+            with state.lock:
+                state.about_email = "avatar-a@example.com"
+                state.about_photo_links["avatar-a@example.com"] = av_url_1
+                state.about_queries.clear()
+                state.avatar_requests.clear()
+                state.avatar_request_headers.clear()
+                state.avatar_routes["/avatar/lin-v1.png"] = {
+                    "status": 200, "content_type": "image/png", "body": png_v1, "etag": '"etag-v1"'
+                }
+                state.avatar_routes["/avatar/lin-v2.webp"] = {
+                    "status": 200, "content_type": "image/webp", "body": webp_v3, "etag": '"etag-v3"'
+                }
+                state.avatar_routes["/avatar/other-b.png"] = {
+                    "status": 200, "content_type": "image/png", "body": png_v2, "etag": '"etag-b"'
+                }
+
+            # 10A: Login fetches photoLink via /about?fields=user(emailAddress,displayName,photoLink) and caches atomically
+            rc, _, _, out_av_login, err_av_login, _ = do_login(bin_path, base_url, dir_av, kr_av)
+            assert rc == 0, err_av_login
+            with state.lock:
+                assert any("photoLink" in q for q in state.about_queries), f"/about must request photoLink, got {state.about_queries}"
+            st_av1 = json.loads(out_av_login)
+            assert st_av1.get("avatar_file") == "avatar.img" and st_av1.get("avatar_sha256") == sha_v1, st_av1
+            av_img_path = os.path.join(pdir(dir_av), "avatar.img")
+            av_meta_path = os.path.join(pdir(dir_av), "avatar_meta.json")
+            assert open(av_img_path, "rb").read() == png_v1
+            meta1 = json.load(open(av_meta_path))
+            assert meta1["account_email"] == "avatar-a@example.com" and meta1["etag"] == '"etag-v1"' and meta1["sha256"] == sha_v1
+            # Read-only `status` preserves avatar fields
+            r_st_av = run_cli(bin_path, ["status", "--data-dir", dir_av], env=sync_env)
+            assert r_st_av.returncode == 0
+            st_ro = json.loads(r_st_av.stdout)
+            assert st_ro.get("avatar_file") == "avatar.img" and st_ro.get("avatar_sha256") == sha_v1
+
+            # 10B: Regular sync with unchanged photoLink sends If-None-Match -> 304 preserves cache intact
+            with state.lock:
+                state.avatar_requests.clear()
+            r_av_304 = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_av_304.returncode == 0, r_av_304.stderr
+            with state.lock:
+                assert ("/avatar/lin-v1.png", '"etag-v1"') in state.avatar_requests, f"Expected If-None-Match on sync, got {state.avatar_requests}"
+            st_304 = json.loads(r_av_304.stdout)
+            assert st_304["state"] == "synced" and st_304.get("avatar_file") == "avatar.img" and st_304.get("avatar_sha256") == sha_v1
+            assert open(av_img_path, "rb").read() == png_v1
+
+            # 10C: Offline sync preserves cached avatar file and status.json fields
+            dead_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            dead_sock.bind(("127.0.0.1", 0))
+            dead_port = dead_sock.getsockname()[1]
+            dead_sock.close()
+            dead_base = f"http://127.0.0.1:{dead_port}"
+            r_av_off = run_cli(bin_path, [
+                "sync", "--once", "--data-dir", dir_av, "--keyring-file", kr_av,
+                "--token-url", f"{dead_base}/oauth2/token",
+                "--api-base", f"{dead_base}/drive/v3",
+                "--upload-base", f"{dead_base}/upload/drive/v3",
+            ], env=sync_env)
+            assert r_av_off.returncode != 0
+            st_off_av = json.load(open(os.path.join(pdir(dir_av), "status.json")))
+            assert st_off_av.get("last_error_offline") is True
+            assert st_off_av.get("avatar_file") == "avatar.img" and st_off_av.get("avatar_sha256") == sha_v1, st_off_av
+            assert open(av_img_path, "rb").read() == png_v1
+
+            # 10D: ETag & content change on same photoLink -> atomic replacement + updated sha256
+            with state.lock:
+                state.avatar_routes["/avatar/lin-v1.png"] = {
+                    "status": 200, "content_type": "image/png", "body": png_v2, "etag": '"etag-v2"'
+                }
+            r_av_etag = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_av_etag.returncode == 0, r_av_etag.stderr
+            st_v2 = json.loads(r_av_etag.stdout)
+            assert st_v2.get("avatar_file") == "avatar.img" and st_v2.get("avatar_sha256") == sha_v2
+            assert open(av_img_path, "rb").read() == png_v2
+            assert json.load(open(av_meta_path))["etag"] == '"etag-v2"'
+
+            # 10E: photoLink URL change -> unconditional GET + atomic replacement with WebP
+            with state.lock:
+                state.about_photo_links["avatar-a@example.com"] = av_url_2
+                state.avatar_requests.clear()
+            r_av_url = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_av_url.returncode == 0, r_av_url.stderr
+            with state.lock:
+                assert ("/avatar/lin-v2.webp", None) in state.avatar_requests, f"photoLink change must not send stale If-None-Match: {state.avatar_requests}"
+            st_v3 = json.loads(r_av_url.stdout)
+            assert st_v3.get("avatar_file") == "avatar.img" and st_v3.get("avatar_sha256") == sha_v3
+            assert open(av_img_path, "rb").read() == webp_v3
+
+            # 10F: SSRF non-whitelisted URL, redirect to evil host, >512 KiB oversized, non-image, 500, and empty photoLink
+            #      must ALL keep existing webp_v3 cache intact and never fail main sync
+            oversized_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (512 * 1024))
+            with state.lock:
+                state.avatar_routes["/avatar/redir-evil"] = {"status": 302, "location": "https://evil.example/pwn.png"}
+                state.avatar_routes["/avatar/oversized.png"] = {"status": 200, "content_type": "image/png", "body": oversized_png, "etag": '"big"'}
+                state.avatar_routes["/avatar/not-img"] = {"status": 200, "content_type": "text/html", "body": b"<html>nope</html>", "etag": '"html"'}
+                state.avatar_routes["/avatar/err500"] = {"status": 500, "content_type": "text/plain", "body": b"boom"}
+            bad_links = [
+                "https://evil.example/avatar.png",
+                f"{base_url}/avatar/redir-evil",
+                f"{base_url}/avatar/oversized.png",
+                f"{base_url}/avatar/not-img",
+                f"{base_url}/avatar/err500",
+                "",
+            ]
+            for bad in bad_links:
+                with state.lock:
+                    state.about_photo_links["avatar-a@example.com"] = bad
+                r_bad = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+                assert r_bad.returncode == 0, f"Sync must stay green on bad avatar link {bad!r}: {r_bad.stderr}"
+                st_bad = json.loads(r_bad.stdout)
+                assert st_bad["state"] == "synced" and st_bad.get("avatar_sha256") == sha_v3, f"Existing cache must be preserved for {bad!r}: {st_bad}"
+                assert open(av_img_path, "rb").read() == webp_v3
+
+            # 10G: Corrupt local avatar.img bytes -> sha256 mismatch forces unconditional GET (no If-None-Match)
+            #      and self-heals cached avatar; 2-hop valid redirect succeeds; 3-hop redirect is rejected
+            #      without requesting the 3rd redirect target
+            with state.lock:
+                state.about_photo_links["avatar-a@example.com"] = av_url_2
+                state.avatar_requests.clear()
+            with open(av_img_path, "wb") as fh:
+                fh.write(b"RIFF0000WEBPcorrupted-bytes")
+            r_heal = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_heal.returncode == 0, r_heal.stderr
+            with state.lock:
+                assert ("/avatar/lin-v2.webp", None) in state.avatar_requests, f"Corrupted avatar.img must omit If-None-Match: {state.avatar_requests}"
+            assert open(av_img_path, "rb").read() == webp_v3
+
+            png_hop = b"\x89PNG\r\n\x1a\n" + b"\x00\x09avatar-2hop-ok"
+            sha_hop = hashlib.sha256(png_hop).hexdigest()
+            with state.lock:
+                state.avatar_routes["/avatar/hop1"] = {"status": 302, "location": f"{base_url}/avatar/hop2"}
+                state.avatar_routes["/avatar/hop2"] = {"status": 302, "location": f"{base_url}/avatar/hop-final.png"}
+                state.avatar_routes["/avatar/hop-final.png"] = {"status": 200, "content_type": "image/png", "body": png_hop, "etag": '"etag-hop"'}
+                state.about_photo_links["avatar-a@example.com"] = f"{base_url}/avatar/hop1"
+            r_hop2 = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_hop2.returncode == 0, r_hop2.stderr
+            st_hop2 = json.loads(r_hop2.stdout)
+            assert st_hop2.get("avatar_sha256") == sha_hop and open(av_img_path, "rb").read() == png_hop
+
+            with state.lock:
+                state.avatar_routes["/avatar/hop3-a"] = {"status": 302, "location": f"{base_url}/avatar/hop3-b"}
+                state.avatar_routes["/avatar/hop3-b"] = {"status": 302, "location": f"{base_url}/avatar/hop3-c"}
+                state.avatar_routes["/avatar/hop3-c"] = {"status": 302, "location": f"{base_url}/avatar/hop3-never.png"}
+                state.avatar_routes["/avatar/hop3-never.png"] = {"status": 200, "content_type": "image/png", "body": png_v1, "etag": '"never"'}
+                state.about_photo_links["avatar-a@example.com"] = f"{base_url}/avatar/hop3-a"
+                state.avatar_requests.clear()
+            r_hop3 = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_hop3.returncode == 0, r_hop3.stderr
+            st_hop3 = json.loads(r_hop3.stdout)
+            assert st_hop3["state"] == "synced" and st_hop3.get("avatar_sha256") == sha_hop, st_hop3
+            assert open(av_img_path, "rb").read() == png_hop
+            with state.lock:
+                assert not any(p == "/avatar/hop3-never.png" for p, _ in state.avatar_requests), f"3rd redirect hop must never be requested: {state.avatar_requests}"
+
+            # Assert ZERO Authorization or Cookie headers on every avatar HTTP request
+            with state.lock:
+                assert len(state.avatar_request_headers) > 0
+                for av_path, hdrs in state.avatar_request_headers:
+                    assert "authorization" not in hdrs, f"Avatar request {av_path} leaked Authorization header"
+                    assert "cookie" not in hdrs, f"Avatar request {av_path} leaked Cookie header"
+
+            # 10H: Zero PII leak in sync.log (no photoLink, email, or avatar path)
+            av_log = open(os.path.join(pdir(dir_av), "sync.log")).read()
+            assert "avatar-a@example.com" not in av_log
+            assert av_url_1 not in av_log and av_url_2 not in av_log and "evil.example" not in av_log
+            assert "avatar.img" not in av_log and dir_av not in av_log
+
+            # 10H: Account switch A -> B (B has no photoLink) wipes A's avatar completely;
+            #      then B gets its own avatar, logout wipes it, re-login + delete-remote wipes it
+            with state.lock:
+                state.about_email = "avatar-b@example.com"
+                state.about_photo_links.pop("avatar-b@example.com", None)
+            rc_sw, _, _, out_sw, err_sw, _ = do_login(bin_path, base_url, dir_av, kr_av)
+            assert rc_sw == 0, err_sw
+            st_sw = json.loads(out_sw)
+            assert st_sw.get("account_email") == "avatar-b@example.com"
+            assert "avatar_file" not in st_sw and "avatar_sha256" not in st_sw, st_sw
+            assert not os.path.exists(av_img_path) and not os.path.exists(av_meta_path), "Account switch must delete previous account avatar"
+
+            # B gets its own avatar via sync, then logout clears it
+            with state.lock:
+                state.about_photo_links["avatar-b@example.com"] = av_url_b
+            r_b_sync = run_cli(bin_path, common_sync + ["--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_b_sync.returncode == 0 and json.loads(r_b_sync.stdout).get("avatar_sha256") == sha_v2
+            assert os.path.exists(av_img_path) and os.path.exists(av_meta_path)
+            r_b_out = run_cli(bin_path, ["logout", "--data-dir", dir_av, "--keyring-file", kr_av], env=sync_env)
+            assert r_b_out.returncode == 0, r_b_out.stderr
+            st_b_out = json.loads(r_b_out.stdout)
+            assert st_b_out["state"] == "signed_out" and "avatar_file" not in st_b_out and "avatar_sha256" not in st_b_out
+            assert not os.path.exists(av_img_path) and not os.path.exists(av_meta_path), "logout must delete avatar files"
+
+            # Re-login B (caches avatar) -> delete-remote --confirm must also delete avatar files
+            rc_b2, _, _, out_b2, err_b2, _ = do_login(bin_path, base_url, dir_av, kr_av)
+            assert rc_b2 == 0 and json.loads(out_b2).get("avatar_sha256") == sha_v2, err_b2
+            r_b_del = run_cli(bin_path, [
+                "delete-remote", "--confirm", "--data-dir", dir_av, "--keyring-file", kr_av,
+                "--token-url", f"{base_url}/oauth2/token",
+                "--api-base", f"{base_url}/drive/v3",
+                "--upload-base", f"{base_url}/upload/drive/v3",
+            ], env=sync_env)
+            assert r_b_del.returncode == 0, r_b_del.stderr
+            st_b_del = json.loads(r_b_del.stdout)
+            assert st_b_del["state"] == "signed_out" and "avatar_file" not in st_b_del and "avatar_sha256" not in st_b_del
+            assert not os.path.exists(av_img_path) and not os.path.exists(av_meta_path), "delete-remote must delete avatar files"
+
+            print("[PASS] 10. Avatar SWR cache (login/304/offline/ETag/photoLink/SSRF/oversized/500/zero-PII/switch/logout/delete-remote)")
 
     finally:
         server.shutdown()

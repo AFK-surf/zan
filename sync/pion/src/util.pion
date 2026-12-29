@@ -73,7 +73,7 @@ pub fn emails_equal_ci(a : String, b : String) -> Bool {
   zan_sync_core::ascii_lower(a) == zan_sync_core::ascii_lower(b)
 }
 
-pub fn atomic_write_text(w : World, path : String, content : String) -> Result[Unit, String] {
+pub fn atomic_write_bytes(w : World, path : String, content : Bytes) -> Result[Unit, String] {
   let parent = path_parent(path)
   if parent.length() > 0 { ensure_dir_all(w, parent)? }
   let suffix = match rand::random_hex(w, 6) {
@@ -86,7 +86,7 @@ pub fn atomic_write_text(w : World, path : String, content : String) -> Result[U
     Ok(file) => file
     Err(e) => return Err("create " + tmp + ": " + e.message)
   }
-  let wrote = match fs::write_str(w, f, content) {
+  let wrote = match fs::write_all(w, f, content) {
     Ok(_) => fs::sync(w, f)
     Err(e) => Err(e)
   }
@@ -97,6 +97,10 @@ pub fn atomic_write_text(w : World, path : String, content : String) -> Result[U
     Ok(_) => Ok(())
     Err(e) => { let _ = fs::remove_file(w, tmp); Err("rename " + tmp + ": " + e.message) }
   }
+}
+
+pub fn atomic_write_text(w : World, path : String, content : String) -> Result[Unit, String] {
+  atomic_write_bytes(w, path, content.to_bytes())
 }
 
 ///| Acquire kernel-enforced exclusive lock on `<data_dir>/sync/sync.lock` for the duration of `body`.
@@ -352,6 +356,7 @@ pub fn isolate_previous_account_files(
     }
   }
   remove_optional_file(w, sync_path(cfg, "inbox.json"))?
+  clear_avatar_cache(w, cfg)?
   remove_optional_file(w, sync_path(cfg, "status.json"))
 }
 
@@ -444,6 +449,14 @@ pub fn write_status(
   next_retry_ms : Int64,
   last_error_offline : Bool = false,
 ) -> Result[zan_sync_core::SyncStatus, String] {
+  let (avatar_file, avatar_sha256) = if state is zan_sync_core::SyncState::SignedOut {
+    (None, None)
+  } else {
+    match email {
+      Some(em) if em.length() > 0 => resolve_valid_avatar_for_status(w, cfg, em)
+      _ => (None, None)
+    }
+  }
   let st = zan_sync_core::SyncStatus::{
     state,
     message,
@@ -454,6 +467,8 @@ pub fn write_status(
     pending_changes: false,
     consecutive_failures: doc.consecutive_failures,
     last_error_offline,
+    avatar_file,
+    avatar_sha256,
   }
   let jval = zan_sync_core::status_to_json(st)
   if zan_sync_core::json_contains_secret_keys(jval) {
@@ -580,20 +595,28 @@ pub fn post_oauth_form(w : World, target_url : String, form_body : String) -> Re
   }
 }
 
-///| Best-effort lookup of signed-in Google email via Drive v3 `/about` (`drive.appdata` scope).
-pub fn fetch_drive_about_email(w : World, api_base : String, access_token : String) -> Option[String] {
+///| Best-effort lookup of signed-in Google email and `photoLink` via Drive v3 `/about` (`drive.appdata` scope).
+pub fn fetch_drive_about_user(
+  w : World,
+  api_base : String,
+  access_token : String,
+  timeout_ms : Int = 0,
+) -> Option[zan_sync_core::DriveAboutUser] {
   let mut end = api_base.length()
   while end > 0 && api_base.code_unit_at(end - 1) == 47 { end = end - 1 }
-  let url = api_base.slice(0, end) + "/about?fields=user(emailAddress,displayName)"
+  let url = api_base.slice(0, end) + zan_sync_core::DRIVE_ABOUT_FIELDS_QUERY
   let is_lb = match zan_sync_core::validate_endpoint_url(url) { Ok(v) => v, Err(_) => return None }
   let req = fetch::minimal("GET", url)
   configure_req(req, is_lb)
+  if timeout_ms > 0 {
+    req.connect_timeout_ms = timeout_ms
+    req.read_timeout_ms = timeout_ms
+    req.timeout_ms = timeout_ms
+  }
   if fetch::set_bearer(req, access_token) is Err(_) { return None }
   let resp = match fetch::send(w, req) { Ok(r) if r.status == 200 => r, _ => return None }
-  let fields = match zan_sync_core::parse_obj(fetch::text(resp), "about") { Ok(f) => f, Err(_) => return None }
-  match zan_sync_core::j_get(fields, "user") {
-    Some(json::JsonValue::JObj(uf)) =>
-    match zan_sync_core::j_get_str(uf, "emailAddress") { Some(e) if e.length() > 0 => Some(e), _ => None }
-    _ => None
+  match zan_sync_core::parse_drive_about_user(fetch::text(resp)) {
+    Ok(u) => Some(u)
+    Err(_) => None
   }
 }
