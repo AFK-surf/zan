@@ -1,0 +1,405 @@
+// Copyright 2026 The Zan Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+//
+// Direct C++20 unit and interleaving tests driving both production headers:
+// `zan_pin_adapter_policy.h` and `zan_pin_reconciler.h`.
+
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_pin_adapter_policy.h"
+#include "chrome/browser/ui/zan/zan_pin_reconciler.h"
+
+#define CHECK(expr)                                                          \
+  do {                                                                       \
+    if (!(expr)) {                                                           \
+      std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK failed: " #expr   \
+                << "\n";                                                     \
+      std::abort();                                                          \
+    }                                                                        \
+  } while (0)
+
+namespace {
+
+using zan::AccumulatePinTombstoneRow;
+using zan::BgReadCoalescer;
+using zan::EvaluateReadbackTombstone;
+using zan::kPinTombstoneMaxSafeInt;
+using zan::PinHolderState;
+using zan::PinInflightOp;
+using zan::PinInsertTombstonePolicy;
+using zan::PinLocation;
+using zan::PinLocationPatchContract;
+using zan::PinOpOutcome;
+using zan::PinReconcileAction;
+using zan::PinReconcileActionKind;
+using zan::PinReconciler;
+using zan::PinRemoveUndoTracker;
+using zan::PinTombstoneAccum;
+using zan::PinTombstoneStamp;
+using zan::ReadbackTombstoneEval;
+using zan::ResolvePinInsertTombstonePolicy;
+using zan::ResolveUndoSpaceLocation;
+using zan::ShouldAgreeWithPinInSync;
+using zan::ShouldApplyOpCallbackSideEffects;
+using zan::ShouldLatchFailedCreate;
+using zan::ShouldRetireAfterRemoveActions;
+using zan::ShouldSendForgetOnTabDelete;
+
+void TestProductionPolicyFunctions() {
+  // Location patch contract: array payload under "patch", requireLiveSpace.
+  constexpr auto spec = PinLocationPatchContract();
+  static_assert(spec.op_key == "patch");
+  static_assert(spec.array_payload);
+  static_assert(spec.require_live_space);
+
+  // Insert tombstone policy: always skipTombstoned=true; ifTombstone only on
+  // valid receipt.
+  const PinInsertTombstonePolicy no_rcpt =
+      ResolvePinInsertTombstonePolicy(std::nullopt);
+  CHECK(no_rcpt.skip_tombstoned && no_rcpt.require_live_space &&
+        !no_rcpt.if_tombstone.has_value());
+
+  const PinInsertTombstonePolicy bad_rcpt =
+      ResolvePinInsertTombstonePolicy(PinTombstoneStamp{0.0, 1.0});
+  CHECK(bad_rcpt.skip_tombstoned && !bad_rcpt.if_tombstone.has_value());
+
+  const PinTombstoneStamp valid_stamp{1000.0, 1001.0};
+  const PinInsertTombstonePolicy ok_rcpt =
+      ResolvePinInsertTombstonePolicy(valid_stamp);
+  CHECK(ok_rcpt.skip_tombstoned && ok_rcpt.if_tombstone.has_value() &&
+        *ok_rcpt.if_tombstone == valid_stamp);
+
+  // Drive production AccumulatePinTombstoneRow + EvaluateReadbackTombstone on
+  // all 4 real row sequences matching zan_shared_store.cc:
+  // (1) Single valid matching tombstone -> defers revive.
+  {
+    PinTombstoneAccum acc;
+    AccumulatePinTombstoneRow(acc, true, 1000.0, true, true, 1001.0);
+    CHECK(acc.total_count == 1 && acc.has_positive_del &&
+          acc.unique_valid == valid_stamp);
+    const ReadbackTombstoneEval ev = EvaluateReadbackTombstone(
+        true, false, acc.has_positive_del, acc.unique_valid, valid_stamp);
+    CHECK(!ev.disk_tombstoned && !ev.clear_stale_receipt);
+  }
+  // (2) Isolated malformed row (deleted_at_ms == 0 or missing) -> NOT
+  // has_positive_del, does NOT misclassify as foreign tombstone, clears stale
+  // receipt if present.
+  {
+    PinTombstoneAccum acc;
+    AccumulatePinTombstoneRow(acc, true, 0.0, false, false, 0.0);
+    CHECK(acc.total_count == 1 && !acc.has_positive_del &&
+          !acc.unique_valid.has_value());
+    const ReadbackTombstoneEval ev = EvaluateReadbackTombstone(
+        true, false, acc.has_positive_del, acc.unique_valid, valid_stamp);
+    CHECK(!ev.disk_tombstoned && ev.clear_stale_receipt);
+  }
+  // (3) One valid + one malformed row for the same id -> total_count == 2,
+  // has_positive_del == true, unique_valid == nullopt -> fails closed.
+  {
+    PinTombstoneAccum acc;
+    AccumulatePinTombstoneRow(acc, true, 1000.0, true, true, 1001.0);
+    AccumulatePinTombstoneRow(acc, true, 0.0, false, false, 0.0);
+    CHECK(acc.total_count == 2 && acc.has_positive_del &&
+          !acc.unique_valid.has_value());
+    const ReadbackTombstoneEval ev = EvaluateReadbackTombstone(
+        true, false, acc.has_positive_del, acc.unique_valid, valid_stamp);
+    CHECK(ev.disk_tombstoned && ev.clear_stale_receipt);
+  }
+  // (4) Saturated tombstone (>= 2^53 - 1) -> unique_valid == nullopt -> fails
+  // closed even when receipt equals saturated stamp.
+  {
+    const double max_safe = static_cast<double>(kPinTombstoneMaxSafeInt);
+    const PinTombstoneStamp sat_stamp{max_safe, 0.0};
+    CHECK(sat_stamp.IsValid() && sat_stamp.IsSaturated());
+    PinTombstoneAccum acc;
+    AccumulatePinTombstoneRow(acc, true, max_safe, true, true, 0.0);
+    CHECK(acc.total_count == 1 && acc.has_positive_del &&
+          !acc.unique_valid.has_value());
+    const ReadbackTombstoneEval ev = EvaluateReadbackTombstone(
+        true, false, acc.has_positive_del, acc.unique_valid, sat_stamp);
+    CHECK(ev.disk_tombstoned && ev.clear_stale_receipt);
+  }
+  // Mismatch, foreign tombstone, and vanished tombstone (clears stale receipt
+  // without marking disk_tombstoned).
+  const ReadbackTombstoneEval mismatch_eval = EvaluateReadbackTombstone(
+      true, false, true, PinTombstoneStamp{1000.0, 2000.0}, valid_stamp);
+  CHECK(mismatch_eval.disk_tombstoned && mismatch_eval.clear_stale_receipt);
+
+  const ReadbackTombstoneEval foreign_eval = EvaluateReadbackTombstone(
+      true, false, true, PinTombstoneStamp{5000.0, 5000.0}, std::nullopt);
+  CHECK(foreign_eval.disk_tombstoned && !foreign_eval.clear_stale_receipt);
+
+  const ReadbackTombstoneEval vanished_eval =
+      EvaluateReadbackTombstone(true, false, false, std::nullopt, valid_stamp);
+  CHECK(!vanished_eval.disk_tombstoned && vanished_eval.clear_stale_receipt);
+  const ReadbackTombstoneEval vanished_no_rcpt =
+      EvaluateReadbackTombstone(true, false, false, std::nullopt, std::nullopt);
+  CHECK(!vanished_no_rcpt.disk_tombstoned &&
+        !vanished_no_rcpt.clear_stale_receipt);
+
+  // ShouldLatchFailedCreate & sync/delete guards.
+  CHECK(ShouldLatchFailedCreate(/*writable=*/true, PinOpOutcome::kFailed));
+  CHECK(!ShouldLatchFailedCreate(/*writable=*/false, PinOpOutcome::kFailed));
+  CHECK(!ShouldLatchFailedCreate(/*writable=*/true, PinOpOutcome::kInserted));
+  CHECK(!ShouldLatchFailedCreate(/*writable=*/true,
+                                 PinOpOutcome::kRejectedTombstone));
+  CHECK(ShouldAgreeWithPinInSync(/*loc_changed=*/false, /*pin_managed=*/false));
+  CHECK(!ShouldAgreeWithPinInSync(/*loc_changed=*/true, /*pin_managed=*/false));
+  CHECK(!ShouldAgreeWithPinInSync(/*loc_changed=*/false, /*pin_managed=*/true));
+  CHECK(ShouldSendForgetOnTabDelete(/*pin_removed=*/false));
+  CHECK(!ShouldSendForgetOnTabDelete(/*pin_removed=*/true));
+
+  // ResolveUndoSpaceLocation: kResolved legal empty "" space overrides snapshot
+  // space; kPending falls back to snapshot location.
+  const PinLocation fallback{"sp-old", "f-old"};
+  const PinLocation empty_resolved =
+      ResolveUndoSpaceLocation(/*space_resolved=*/true, "", "f-new", fallback);
+  CHECK(empty_resolved.space_id.empty() && empty_resolved.folder_id == "f-new");
+  const PinLocation pending_loc =
+      ResolveUndoSpaceLocation(/*space_resolved=*/false, "", "f-new", fallback);
+  CHECK(pending_loc == fallback);
+}
+
+void TestBgReadCoalescer() {
+  BgReadCoalescer c;
+  // First read starts immediately (not coalesced).
+  CHECK(!c.CoalesceIfInflight("P", 10));
+  c.MarkInflight("P", 10);
+  // Coalesce higher epoch while in flight -> Complete returns 11.
+  CHECK(c.CoalesceIfInflight("P", 11));
+  CHECK(c.CoalesceIfInflight("P", 10));  // lower epoch must not regress 11
+  CHECK(c.Complete("P") == 11);
+  // Follow-up read starts for epoch 11 and completes with no further rerun.
+  CHECK(!c.CoalesceIfInflight("P", 11));
+  c.MarkInflight("P", 11);
+  CHECK(c.Complete("P") == 0);
+
+  // ClearRequired drops pending rerun without dropping active inflight entry.
+  CHECK(!c.CoalesceIfInflight("P", 20));
+  c.MarkInflight("P", 20);
+  CHECK(c.CoalesceIfInflight("P", 21));
+  c.ClearRequired("P");
+  CHECK(c.CoalesceIfInflight("P", 20));  // still in flight
+  CHECK(c.Complete("P") == 0);           // 20 <= 20 -> no rerun
+}
+
+void TestReconcilerAndUndoTrackerInterleavings() {
+  PinReconciler r;
+  PinRemoveUndoTracker undo;
+  uint64_t gen = 0;
+  auto next_gen = [&]() { return ++gen; };
+
+  // 1. D1(save_undo=true) -> kRemoved (T1) -> external restore observed on
+  // readback -> automatic retry kRemove with new op_gen -> inherits save_undo
+  // -> records T2 -> U2 uses T2.
+  {
+    const uint64_t rm1 = next_gen();
+    CHECK(r.BeginExternalOp("P", "p_retry", PinInflightOp::kRemove, rm1, 0,
+                            "https://r.test/", true, std::nullopt, "sp1"));
+    undo.SetDeferred("P", "p_retry", true);
+    undo.OnDispatchRemove("P", "p_retry", rm1);
+    CHECK(undo.HasPending("P", "p_retry"));
+    CHECK(ShouldApplyOpCallbackSideEffects(r, "P", "p_retry",
+                                           PinInflightOp::kRemove, rm1));
+    CHECK(undo.ConsumeOnRemoveAccepted("P", "p_retry", rm1));
+    std::optional<PinTombstoneStamp> receipt = PinTombstoneStamp{100.0, 0.0};
+
+    auto after_rm1 = r.OnOpFinished("P", "p_retry", PinInflightOp::kRemove, rm1,
+                                    PinOpOutcome::kRemoved, std::nullopt, true,
+                                    next_gen(), 2, 1);
+    CHECK(after_rm1.size() == 1 &&
+          after_rm1[0].kind == PinReconcileActionKind::kRequestReadback);
+    CHECK(ShouldRetireAfterRemoveActions(after_rm1));
+
+    // External restore observed -> reconciler auto-retries kRemove.
+    auto retry_rm = r.OnReadbackCompleted("P", "p_retry", true, 2, true,
+                                          PinLocation{"sp1", ""}, true,
+                                          next_gen(), 3, false, 2);
+    CHECK(retry_rm.size() == 1 &&
+          retry_rm[0].kind == PinReconcileActionKind::kRemove);
+    const uint64_t rm2 = retry_rm[0].op_gen;
+    CHECK(rm2 != rm1);
+    undo.OnDispatchRemove("P", "p_retry", rm2);
+    // Stale rm1 callback intercepted by IsInflight must NOT consume rm2!
+    CHECK(!ShouldApplyOpCallbackSideEffects(r, "P", "p_retry",
+                                            PinInflightOp::kRemove, rm1));
+    CHECK(ShouldApplyOpCallbackSideEffects(r, "P", "p_retry",
+                                           PinInflightOp::kRemove, rm2));
+    CHECK(undo.ConsumeOnRemoveAccepted("P", "p_retry", rm2));
+    receipt = PinTombstoneStamp{200.0, 0.0};  // T2 overwrites T1
+
+    auto after_rm2 = r.OnOpFinished("P", "p_retry", PinInflightOp::kRemove, rm2,
+                                    PinOpOutcome::kRemoved, std::nullopt, true,
+                                    next_gen(), 4, 2);
+    CHECK(after_rm2.size() == 1 &&
+          after_rm2[0].kind == PinReconcileActionKind::kRequestReadback);
+    auto settled = r.OnReadbackCompleted("P", "p_retry", true, 4, false,
+                                         std::nullopt, true, next_gen(), 5,
+                                         false, 4);
+    CHECK(settled.size() == 1 &&
+          settled[0].kind == PinReconcileActionKind::kFlushWaiters);
+    undo.ClearDeferred("P", "p_retry");
+    CHECK(!undo.HasPending("P", "p_retry"));
+    CHECK(r.Empty());
+
+    // U2 reads the latest T2 receipt for ifTombstone CAS.
+    const PinInsertTombstonePolicy u2_pol =
+        ResolvePinInsertTombstonePolicy(receipt);
+    const PinTombstoneStamp expected_t2{200.0, 0.0};
+    CHECK(u2_pol.if_tombstone == expected_t2);
+  }
+
+  // 2. D1 -> U1 -> D2(save_undo=true) while U1 is in flight -> U1 emits
+  // kRemove(rm2) -> OnUpsertSettled preserves deferred -> rm2 records T2 -> U2
+  // uses T2; then U2 completes with no kRemove -> OnUpsertSettled clears
+  // deferred so a subsequent non-undo remove does not inherit save_undo.
+  {
+    const uint64_t rm1 = next_gen();
+    CHECK(r.BeginExternalOp("P", "p1", PinInflightOp::kRemove, rm1, 0,
+                            "https://a.test/", true, std::nullopt, "sp1"));
+    undo.SetDeferred("P", "p1", true);
+    undo.OnDispatchRemove("P", "p1", rm1);
+    r.RegisterHolder(
+        "P", "p1", PinHolderState{1, 10, 100, "https://a.test/", {"sp1", ""}, 0});
+    CHECK(undo.ConsumeOnRemoveAccepted("P", "p1", rm1));
+    auto after_rm1 = r.OnOpFinished("P", "p1", PinInflightOp::kRemove, rm1,
+                                    PinOpOutcome::kRemoved, std::nullopt, true,
+                                    next_gen(), 12, 11);
+    CHECK(after_rm1.size() == 1 &&
+          after_rm1[0].kind == PinReconcileActionKind::kUpsert);
+    CHECK(!ShouldRetireAfterRemoveActions(after_rm1));
+
+    // D2 arrives while U1 is in flight.
+    const uint64_t u1_gen = after_rm1[0].op_gen;
+    auto d2_acts = r.RemoveHolder("P", "p1", 1, 10, 100, true, true, next_gen(),
+                                  13, 11);
+    CHECK(d2_acts.empty());
+    undo.SetDeferred("P", "p1", true);
+    auto after_u1 = r.OnOpFinished("P", "p1", PinInflightOp::kUpsert, u1_gen,
+                                   PinOpOutcome::kInserted,
+                                   PinLocation{"sp1", ""}, true, next_gen(), 14,
+                                   11);
+    CHECK(after_u1.size() == 1 &&
+          after_u1[0].kind == PinReconcileActionKind::kRemove);
+    undo.OnUpsertSettled("P", "p1", PinOpOutcome::kInserted, after_u1);
+    const uint64_t rm2 = after_u1[0].op_gen;
+    undo.OnDispatchRemove("P", "p1", rm2);
+    CHECK(undo.ConsumeOnRemoveAccepted("P", "p1", rm2));
+
+    // U2 arrives and completes with no follow-up kRemove -> clears deferred.
+    r.RegisterHolder(
+        "P", "p1", PinHolderState{1, 10, 101, "https://a.test/", {"sp1", ""}, 1});
+    auto after_rm2 = r.OnOpFinished("P", "p1", PinInflightOp::kRemove, rm2,
+                                    PinOpOutcome::kRemoved, std::nullopt, true,
+                                    next_gen(), 15, 11);
+    CHECK(after_rm2.size() == 1 &&
+          after_rm2[0].kind == PinReconcileActionKind::kUpsert);
+    const uint64_t u2_gen = after_rm2[0].op_gen;
+    auto after_u2 = r.OnOpFinished("P", "p1", PinInflightOp::kUpsert, u2_gen,
+                                   PinOpOutcome::kInserted,
+                                   PinLocation{"sp1", ""}, true, next_gen(), 16,
+                                   11);
+    CHECK(after_u2.size() == 1 &&
+          after_u2[0].kind == PinReconcileActionKind::kRequestReadback);
+    undo.OnUpsertSettled("P", "p1", PinOpOutcome::kInserted, after_u2);
+    CHECK(!undo.HasPending("P", "p1"));
+    auto u2_settled = r.OnReadbackCompleted("P", "p1", true, 16, true,
+                                            PinLocation{"sp1", ""}, true,
+                                            next_gen(), 17, false, 16);
+    CHECK(u2_settled.size() == 1 &&
+          u2_settled[0].kind == PinReconcileActionKind::kFlushWaiters);
+
+    // Subsequent non-undo remove must NOT inherit save_undo.
+    const uint64_t rm3 = next_gen();
+    undo.SetDeferred("P", "p1", false);
+    undo.OnDispatchRemove("P", "p1", rm3);
+    CHECK(!undo.ConsumeOnRemoveAccepted("P", "p1", rm3));
+    CHECK(r.Empty());
+  }
+
+  // 3. OnRemoveAborted & ClearProfile isolation.
+  {
+    undo.SetDeferred("P", "p_ab", true);
+    undo.OnDispatchRemove("P", "p_ab", 500);
+    undo.OnRemoveAborted("P", "p_ab", 500);
+    CHECK(!undo.ConsumeOnRemoveAccepted("P", "p_ab", 500));
+    undo.SetDeferred("Q", "p_ab", true);
+    undo.OnDispatchRemove("Q", "p_ab", 501);
+    undo.ClearProfile("P");
+    CHECK(!undo.HasPending("P", "p_ab"));
+    CHECK(undo.HasPending("Q", "p_ab"));
+    CHECK(undo.ConsumeOnRemoveAccepted("Q", "p_ab", 501));
+    undo.ClearProfile("Q");
+  }
+
+  // 4. Writable create failure latches; !writable kUpsert / kRemove failures
+  // emit kMarkVerify without latching failed-create.
+  {
+    r.RegisterHolder(
+        "P", "p2", PinHolderState{1, 20, 200, "https://b.test/", {"sp1", ""}, 0});
+    const uint64_t c1 = next_gen();
+    CHECK(r.BeginExternalOp("P", "p2", PinInflightOp::kCreate, c1, 0,
+                            "https://b.test/", false, PinLocation{"sp1", ""}));
+    CHECK(ShouldLatchFailedCreate(true, PinOpOutcome::kFailed));
+    auto fail_w = r.OnOpFinished("P", "p2", PinInflightOp::kCreate, c1,
+                                 PinOpOutcome::kFailed, std::nullopt, true,
+                                 next_gen(), 20, 15);
+    CHECK(fail_w.size() == 1 &&
+          fail_w[0].kind == PinReconcileActionKind::kMarkVerify &&
+          fail_w[0].affected_holders.size() == 1 &&
+          fail_w[0].affected_holders[0].move_seq == 0);
+
+    r.RegisterHolder("P", "p2b",
+                     PinHolderState{1, 21, 201, "https://b2.test/", {"sp1", ""},
+                                    0});
+    const uint64_t u_nw = next_gen();
+    CHECK(r.BeginExternalOp("P", "p2b", PinInflightOp::kUpsert, u_nw, 0,
+                            "https://b2.test/", false, PinLocation{"sp1", ""}));
+    auto fail_u_nw = r.OnOpFinished("P", "p2b", PinInflightOp::kUpsert, u_nw,
+                                    PinOpOutcome::kFailed, std::nullopt, false,
+                                    0, 21, 15);
+    CHECK(fail_u_nw.size() == 1 &&
+          fail_u_nw[0].kind == PinReconcileActionKind::kMarkVerify);
+    CHECK(!ShouldLatchFailedCreate(false, PinOpOutcome::kFailed));
+
+    const uint64_t rm_nw = next_gen();
+    CHECK(r.BeginExternalOp("P", "p2c", PinInflightOp::kRemove, rm_nw, 0,
+                            "https://b3.test/", true, std::nullopt, "sp1"));
+    auto fail_rm_nw = r.OnOpFinished("P", "p2c", PinInflightOp::kRemove, rm_nw,
+                                     PinOpOutcome::kFailed, std::nullopt, false,
+                                     0, 22, 15);
+    CHECK(fail_rm_nw.size() == 1 &&
+          fail_rm_nw[0].kind == PinReconcileActionKind::kMarkVerify);
+    CHECK(!ShouldLatchFailedCreate(false, PinOpOutcome::kFailed));
+    CHECK(r.Empty());
+  }
+
+  // 5. Stale callback after ClearProfile is rejected.
+  {
+    r.RegisterHolder(
+        "P", "p3", PinHolderState{1, 30, 300, "https://c.test/", {"sp1", ""}, 1});
+    const uint64_t c2 = next_gen();
+    CHECK(r.BeginExternalOp("P", "p3", PinInflightOp::kCreate, c2, 1,
+                            "https://c.test/", false, PinLocation{"sp1", ""}));
+    r.ClearProfile("P", 22);
+    CHECK(!ShouldApplyOpCallbackSideEffects(r, "P", "p3",
+                                            PinInflightOp::kCreate, c2));
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestProductionPolicyFunctions();
+  TestBgReadCoalescer();
+  TestReconcilerAndUndoTrackerInterleavings();
+  std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
+  return 0;
+}

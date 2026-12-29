@@ -108,6 +108,7 @@ source_set("zan_hooks") {
     "zan_essentials_policy.h",
     "zan_frame_drag_policy.h",
     "zan_hooks.h",
+    "zan_pin_adapter_policy.h",
     "zan_pin_reconciler.h",
     "zan_pinned_tab_policy.h",
     "zan_sidebar_push_policy.h",
