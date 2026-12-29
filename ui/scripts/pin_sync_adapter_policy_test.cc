@@ -17,6 +17,7 @@
 
 #include "chrome/browser/ui/zan/zan_pin_adapter_policy.h"
 #include "chrome/browser/ui/zan/zan_pin_reconciler.h"
+#include "chrome/browser/ui/zan/zan_pin_restore_sm.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 
 #define CHECK(expr)                                                          \
@@ -821,6 +822,198 @@ void TestBuildFavoriteRestoreOrderSpec() {
   CHECK(s4.id == "d" && s4.prev_id == "c" && s4.index == 1);
 }
 
+void TestReadbackSettlesDeferredMigrationDeleteSlot() {
+  // Seat 1c P2-1/P2-2: When a key has a deferred migration delete queued,
+  // FeedPinReconcilerReadback must still call OnReadbackCompleted with
+  // key_writable=false (rather than skipping the key) so an awaiting-readback
+  // slot settles without launching an upsert and DrainDeferredMigrationDeletes
+  // can immediately acquire BeginExternalOp(kRemove).
+  zan::PinReconciler rec;
+  rec.RegisterHolder("P", "K",
+                     zan::PinHolderState{1, 10, 100, "https://a.test/",
+                                         zan::PinLocation{"sp1", ""}, 1});
+  CHECK(rec.BeginExternalOp("P", "K", zan::PinInflightOp::kUpsert, 1, 1,
+                            "https://a.test/", /*mark_delete_intent=*/false,
+                            zan::PinLocation{"sp1", ""}));
+  // Upsert succeeds -> slot enters two-phase awaiting_readback (min_epoch=20).
+  auto done_acts = rec.OnOpFinished(
+      "P", "K", zan::PinInflightOp::kUpsert, 1, zan::PinOpOutcome::kUpdated,
+      zan::PinLocation{"sp1", ""}, /*writable=*/true, 0, 20, 10);
+  CHECK(!done_acts.empty() && rec.IsAwaitingReadback("P", "K"));
+  // While awaiting readback, BeginExternalOp(kRemove) is blocked.
+  CHECK(!rec.BeginExternalOp("P", "K", zan::PinInflightOp::kRemove, 2, 0,
+                             "https://a.test/", true));
+  // Readback arrives with key_writable=false (deferred migration delete active):
+  // slot settles cleanly with no upsert dispatched.
+  auto rb_acts = rec.OnReadbackCompleted("P", "K", /*read_ok=*/true, 20,
+                                         /*disk_present=*/true,
+                                         zan::PinLocation{"sp1", ""},
+                                         /*writable=*/false, 0, 21, false, 20);
+  for (const auto& a : rb_acts) {
+    CHECK(a.kind != zan::PinReconcileActionKind::kUpsert);
+  }
+  CHECK(!rec.IsAwaitingReadback("P", "K"));
+  // Now DrainDeferredMigrationDeletes can immediately acquire kRemove.
+  CHECK(rec.BeginExternalOp("P", "K", zan::PinInflightOp::kRemove, 3, 0,
+                            "https://a.test/", true));
+}
+
+void TestPr2aWiringInvariantsR2() {
+  // P1-2: Multi-ticket handoff on the same {pid, tid} does not leak earlier
+  // tickets when both tickets are tracked in a vector and completed/canceled.
+  {
+    zan::PinRestoreStateMachine sm;
+    sm.OnUserExplicitUnpin({"P", 10}, "k1", 100, 1, "https://a.test/", 1);
+    auto t1 = sm.BeginTabHandOff({"P", 10}, 100, 1);
+    CHECK(t1.has_value());
+    sm.OnUserExplicitUnpin({"P", 10}, "k2", 100, 2, "https://b.test/", 2);
+    auto t2 = sm.BeginTabHandOff({"P", 10}, 100, 2);
+    CHECK(t2.has_value() && t2->ticket_id != t1->ticket_id);
+    std::vector<zan::HandOffTicket> tickets{*t1, *t2};
+    for (const auto& tk : tickets) {
+      auto out = sm.CompleteTabHandOff(tk, {"P", 10}, 200, 3);
+      CHECK(out.installed);
+    }
+    for (const auto& [id, op] : sm.unpins()) {
+      CHECK(op.handoff_ticket_id == 0 && op.current_sidebar == 200);
+    }
+  }
+
+  // P1-3: OnExplicitUndo with !spaces_loaded_ (profile_pins_ready=false) or
+  // missing pin (min_read_epoch > current_read_epoch) defers; on readback with
+  // external_tombstone=true it yields kPostDeferredUnpin instead of reviving.
+  {
+    zan::PinRestoreStateMachine sm;
+    zan::ExplicitUndoInput in;
+    in.orig_space_id = "sp1";
+    in.orig_pinned_url = "https://a.test/";
+    in.pin_id = "k1";
+    in.bind_gen = 5;
+    in.current_read_epoch = 10;
+    in.min_read_epoch = 11;
+    in.profile_pins_ready = false;  // spaces_loaded_ == false
+    in.has_revive_state = true;
+    auto d = sm.OnExplicitUndo({"P", 20}, in);
+    CHECK(d.action == zan::RestoreActionKind::kDefer);
+    zan::ProfileReadContext ctx;
+    ctx.active_profile_id = "P";
+    ctx.profile_writable = true;
+    ctx.read_complete = true;
+    ctx.read_epoch = 11;
+    ctx.valid_space_ids = {"sp1"};
+    ctx.has_named_spaces = true;
+    zan::LiveTabReadState lv;
+    lv.exists = true;
+    lv.pinned = true;
+    lv.bind_gen = 5;
+    lv.pin_id = "k1";
+    lv.has_revive_state = true;
+    lv.disk_tombstoned = true;
+    lv.external_tombstone = true;
+    ctx.live_tabs[20] = lv;
+    auto peeked = sm.PeekNextDecision("P", ctx);
+    CHECK(peeked.has_value() &&
+          peeked->restore.action == zan::RestoreActionKind::kPostDeferredUnpin);
+  }
+
+  // P1-4a: missing_tab_means_closed=false (transient null browser/model) must
+  // NOT prune pending restores.
+  {
+    zan::PinRestoreStateMachine sm;
+    zan::PassiveImportInput pin_in;
+    pin_in.orig_space_id = "sp1";
+    pin_in.orig_pinned_url = "https://a.test/";
+    pin_in.pin_id = "k1";
+    pin_in.bind_gen = 7;
+    pin_in.profile_pins_ready = false;
+    auto d = sm.OnPassiveImport({"P", 30}, pin_in);
+    CHECK(d.action == zan::RestoreActionKind::kDefer);
+    zan::ProfileReadContext ctx;
+    ctx.active_profile_id = "P";
+    ctx.profile_writable = true;
+    ctx.read_complete = true;
+    ctx.read_epoch = 5;
+    ctx.missing_tab_means_closed = false;
+    CHECK(!sm.PeekNextDecision("P", ctx).has_value());
+    CHECK(sm.FindPendingRestore({"P", 30}) != nullptr);
+  }
+
+  // P1-4b: BeginExternalOp(kRemove) rollback via OnOpFinished(kFailed) frees
+  // the slot immediately without leaking an inflight remove.
+  {
+    zan::PinReconciler rec;
+    CHECK(rec.BeginExternalOp("P", "k_rb", zan::PinInflightOp::kRemove, 9, 0,
+                              "", true));
+    CHECK(rec.IsInflight("P", "k_rb", zan::PinInflightOp::kRemove));
+    (void)rec.OnOpFinished("P", "k_rb", zan::PinInflightOp::kRemove, 9,
+                           zan::PinOpOutcome::kFailed, std::nullopt, false, 0,
+                           10, 9);
+    CHECK(!rec.IsInflight("P", "k_rb", zan::PinInflightOp::kRemove));
+  }
+
+  // P1-6: PendingPinRestore evaluates its captured orig_space_id even when
+  // OnSharedStoreRead fell back pl.space_id to first_profile_space.
+  {
+    zan::PinRestoreStateMachine sm;
+    zan::PassiveImportInput pin_in;
+    pin_in.orig_space_id = "deleted_sp";
+    pin_in.orig_pinned_url = "https://a.test/";
+    pin_in.pin_id = "k_del";
+    pin_in.bind_gen = 8;
+    pin_in.profile_pins_ready = false;
+    CHECK(sm.OnPassiveImport({"P", 40}, pin_in).action ==
+          zan::RestoreActionKind::kDefer);
+    zan::ProfileReadContext ctx;
+    ctx.active_profile_id = "P";
+    ctx.profile_writable = true;
+    ctx.read_complete = true;
+    ctx.read_epoch = 2;
+    ctx.valid_space_ids = {"first_sp"};
+    ctx.has_named_spaces = true;
+    zan::LiveTabReadState lv;
+    lv.exists = true;
+    lv.pinned = true;
+    lv.bind_gen = 8;
+    lv.pin_id = "k_del";
+    ctx.live_tabs[40] = lv;
+    auto peeked = sm.PeekNextDecision("P", ctx);
+    CHECK(peeked.has_value() &&
+          peeked->restore.action == zan::RestoreActionKind::kPostDeferredUnpin);
+  }
+
+  // R3 P1-A/P1-B/P2-6 invariants:
+  // 1) Pending unpin is visible via FindPendingUnpin for held-back filtering.
+  // 2) Restore decision carries owning sidebar via live_tabs[tab_id].sidebar_id
+  //    and remains unconfirmed if not applied.
+  // 3) Failed CompleteTabHandOff followed by CancelTabHandOff unblocks drain.
+  {
+    zan::PinRestoreStateMachine sm;
+    sm.OnUserExplicitUnpin({"P", 50}, "k_ghost", 0xA001, 10, "https://g.test/",
+                           5);
+    CHECK(sm.FindPendingUnpin({"P", "k_ghost"}) != nullptr);
+    CHECK(sm.FindPendingUnpin({"P", "k_other"}) == nullptr);
+    auto tk = sm.BeginTabHandOff({"P", 50}, 0xA001, 10);
+    CHECK(tk.has_value());
+    // Simulate failed handoff (wrong profile) followed by CancelTabHandOff.
+    auto bad = sm.CompleteTabHandOff(*tk, {"Q", 50}, 0xB002, 6);
+    CHECK(!bad.installed);
+    auto cancelled = sm.CancelTabHandOff(*tk, 6);
+    CHECK(cancelled.need_reread);
+    zan::ProfileReadContext ctx;
+    ctx.active_profile_id = "P";
+    ctx.profile_writable = true;
+    ctx.read_complete = true;
+    ctx.read_epoch = 6;
+    ctx.unpin_probes["k_ghost"] = {zan::UnpinDiskState::kPresent, false, false,
+                                   false, true};
+    auto peeked = sm.PeekNextDecision("P", ctx);
+    CHECK(peeked.has_value() &&
+          peeked->token.kind == zan::PeekDecisionKind::kStartUnpinRemove);
+    CHECK(sm.ConfirmExecutedOp(peeked->token));
+    CHECK(sm.FindPendingUnpin({"P", "k_ghost"}) == nullptr);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -833,6 +1026,8 @@ int main() {
   TestUndoCloseThenUnpinDuringInflightRemove();
   TestDeferredMigrationDeleteAndUndoPreservation();
   TestBuildFavoriteRestoreOrderSpec();
+  TestReadbackSettlesDeferredMigrationDeleteSlot();
+  TestPr2aWiringInvariantsR2();
   std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
   return 0;
 }

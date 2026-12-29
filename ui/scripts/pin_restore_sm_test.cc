@@ -1,7 +1,8 @@
-// Standalone C++20 direct-drive unit tests for PinRestoreStateMachine (R6),
+// Standalone C++20 direct-drive unit tests for PinRestoreStateMachine (R9),
 // combined with verbatim TabPlacement (zan_invar_sidebar.h:962-1013),
 // PinReconciler, and MergePinLocation policies.
-// Covers all 5 probe suites: Core 23 + A-L 21 + M-Z 15 + AA-AQ 19 + BA-BQ 26.
+// Covers all 8 probe suites: Core 23 + A-L 21 + M-Z 15 + AA-AQ 19 + BA-BQ 26 +
+// CA-CK + DA-DH + EA-EH.
 // Compile:
 //   clang++ -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage \
 //     -fsanitize=address,undefined -Iengine/overlay \

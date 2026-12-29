@@ -801,7 +801,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::string EffectiveSpaceId(std::set<std::string>* profile_spaces) const;
   // The single actions' steps, shared by the one-tab RPCs and a batch.
   void CloseTabForUser(TabStripModel* model, int index);
-  void SyncPinnedUrlForTab(TabStripModel* model, int index);
+  void SyncPinnedUrlForTab(TabStripModel* model,
+                           int index,
+                           bool from_pinned_state_change = false);
   void SyncPinnedUrlsForActiveModel();
   // The Profile's pins (ZanSharedStore `pinnedTabs`): each pinned tab that is
   // no Essential holds one, shared by every window of the Profile. A pin this
@@ -842,10 +844,13 @@ class ZanInvarSidebar : public TabStripModelObserver,
                            uint64_t bind_gen);
   static void ExecutePinReconcileActions(
       const std::vector<zan::PinReconcileAction>& actions);
-  static void FeedPinReconcilerReadback(const std::string& profile_id,
-                                        uint64_t read_started_epoch,
-                                        const std::string& profile_status,
-                                        const base::DictValue* prof_dict);
+  static void FeedPinReconcilerReadback(
+      const std::string& profile_id,
+      uint64_t read_started_epoch,
+      const std::string& profile_status,
+      const base::DictValue* prof_dict,
+      const std::string& global_status = std::string(),
+      const base::ListValue* global_spaces = nullptr);
   static bool IsProfileWritableForPinReconcile(const std::string& profile_id);
   int OpenHeldBackPin(BrowserWindowInterface* browser, int row_id);
   void OpenHeldBackPins(BrowserWindowInterface* browser,
@@ -1028,6 +1033,48 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void MarkExplicitUserPinIntent(const std::string& profile_id, int tab_id);
   void OnPinBindingChanged(const std::string& profile_id, int tab_id);
   bool UnpinTabAndSave(const std::string& profile_id, int tab_id);
+  void HandleTabPinnedStateChanged(TabStripModel* model,
+                                   content::WebContents* wc,
+                                   int index,
+                                   int tab_id,
+                                   const std::string& pid,
+                                   bool from_pinned_state_change);
+  void HandleUndoCloseTabPinRestore(
+      const std::string& pid,
+      int tab_id,
+      const zan::ClosedTabRecord& rec,
+      const std::set<std::string>& profile_spaces);
+  void HandleImportedTabPinRestore(const std::string& pid, int tab_id);
+  void HandleTabReplacedInPinRestoreSM(const std::string& pid,
+                                       int old_tab_id,
+                                       int new_tab_id);
+  void HandleTabClosedInPinRestoreSM(const std::string& pid,
+                                     int tab_id,
+                                     uint64_t bind_gen);
+  void HandleTabDetachedForHandOff(const std::string& pid,
+                                   int tab_id,
+                                   uint64_t bind_gen);
+  void HandleTabInsertedAfterHandOff(const std::string& pid, int tab_id);
+  void DrainPinRestoreSMForProfile(
+      const std::string& profile_id,
+      uint64_t read_started_epoch,
+      const std::string& global_status,
+      const std::string& profile_status,
+      const base::DictValue* prof_dict,
+      const base::ListValue* global_spaces = nullptr);
+  void ApplyPinRestoreDecision(const std::string& profile_id,
+                               const zan::RestoreDecision& decision,
+                               const zan::DecisionToken* token);
+  void ScheduleDeferredUnpinTask(const std::string& profile_id,
+                                 int tab_id,
+                                 uint64_t bind_gen,
+                                 uint64_t loc_edit_gen);
+  void OnDeferredUnpinTimerFired(const std::string& profile_id,
+                                 int tab_id,
+                                 uint64_t bind_gen,
+                                 uint64_t loc_edit_gen);
+  bool in_explicit_undo_restore_ = false;
+  int suppress_user_pin_sm_depth_ = 0;
   static uint64_t GetUnboundCreateBarrierEpoch(const std::string& pid);
   static uint64_t AdvanceUnboundCreateBarrierEpoch(const std::string& pid);
   static void ClearGlobalPinStateForProfile(const std::string& profile_id);

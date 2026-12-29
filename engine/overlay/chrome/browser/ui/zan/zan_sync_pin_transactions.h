@@ -14,6 +14,7 @@
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_pin_adapter_policy.h"
 #include "chrome/browser/ui/zan/zan_pin_reconciler.h"
+#include "chrome/browser/ui/zan/zan_pin_restore_sm.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 
 namespace zan {
@@ -89,6 +90,10 @@ struct AutoTitleWriteOutcome {
 
 // Single-source-of-truth cross-window pin reconciler and read-epoch tracking.
 PinReconciler& GlobalPinReconciler();
+PinRestoreStateMachine& GlobalPinRestoreSM();
+bool HasPendingPinRestoreSM(const std::string& profile_id);
+bool IsTabProtectedByPinRestoreSM(const std::string& profile_id, int tab_id);
+std::string EffectiveSpaceProfileId(const base::DictValue& sp);
 std::map<PinKey, std::vector<PinReplacement>>& TombstoneReplacements();
 std::set<PinKey>& ReconcilerRetiredPinIds();
 
