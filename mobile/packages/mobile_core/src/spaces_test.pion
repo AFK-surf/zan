@@ -384,3 +384,131 @@ test "move_tab: only a normal tab to another regular Space, the Space left going
   let hidden = open(INCOGNITO_SPACE_ID, "https://p.example.com", 6L)
   debug_assert(!s.move_tab(hidden, "space-work") && s.move_tab(far, "space-work") && s.active_space_id == INCOGNITO_SPACE_ID && s.tabs.active_tab_id == Some(hidden), "Incognito keeps its own, and stays open")
 }
+
+test "edit_space: a regular Space takes a glyph of the desktop's names, written bare or as the desktop keeps it" {
+  let s = MobileSpaceStore::new()
+  debug_assert(s.edit_space("space-work", SpaceEdit::Icon("rocket")) && s.spaces[0].icon_key == "rocket", "a glyph by its name")
+  debug_assert(s.edit_space("space-work", SpaceEdit::Icon("icon:globe")) && s.spaces[0].icon_key == "globe", "the desktop's `icon:` taken off")
+  debug_assert(s.edit_space("space-work", SpaceEdit::Icon(" sparkle ")) && s.spaces[0].icon_key == "sparkles", "the first build's name read as the desktop's")
+  debug_assert(!s.edit_space("space-work", SpaceEdit::Icon("no-such-glyph")) && !s.edit_space("space-work", SpaceEdit::Icon("  ")) && s.spaces[0].icon_key == "sparkles", "a word that is no glyph changes nothing")
+  debug_assert(s.spaces[0].title == "Work" && s.spaces[0].palette == space_palette_work() && s.spaces[1].icon_key == "palette", "its name, its colour and the other Spaces stay")
+  for key in SPACE_ICON_PICKS { debug_assert(space_icon_key(key) == Some(key), "every glyph the sheet offers is one of the desktop's: \{key}") }
+  debug_assert(SPACE_EMOJI_PICKS.length() == SPACE_ICON_PICKS.length(), "emoji and icon pages have equal count")
+  for emoji in SPACE_EMOJI_PICKS { debug_assert(space_icon_key(emoji) == Some(emoji) && space_icon_emoji(emoji) == Some(emoji), "every emoji the sheet offers is valid: \{emoji}") }
+  debug_assert(SPACE_ICON_KEYS.length() == 89 && space_icon_key("icon:" + SPACE_ICON_KEYS[88]) == Some("newspaper"), "all of the desktop's names are known")
+}
+
+test "edit_space: any one emoji is kept whole, and only the first of several" {
+  let s = MobileSpaceStore::new()
+  debug_assert(s.edit_space("space-design", SpaceEdit::Icon("🦊")) && s.spaces[1].icon_key == "🦊", "one emoji")
+  debug_assert(space_icon_emoji("👍🏽 ok") == Some("👍🏽"), "its skin tone with it")
+  debug_assert(space_icon_emoji("👨‍👩‍👧‍👦🎉") == Some("👨‍👩‍👧‍👦"), "what is joined to it with it, the next one left")
+  debug_assert(space_icon_emoji("🇯🇵🇫🇷") == Some("🇯🇵"), "a flag's two halves, not the next flag's")
+  debug_assert(space_icon_emoji("❤️") == Some("❤️") && space_icon_emoji("1️⃣2") == Some("1️⃣"), "a variation mark and a keycap with it")
+  debug_assert(space_icon_emoji("家") == Some("家"), "one character of any script will do")
+  debug_assert(space_icon_emoji("abc") is None && space_icon_emoji("7") is None && space_icon_emoji("") is None, "plain letters and figures are none")
+  debug_assert(s.edit_space("space-design", SpaceEdit::Icon("🎨🎨🎨")) && s.spaces[1].icon_key == "🎨", "only the first is the icon")
+}
+
+test "edit_space: each of the eight colours is a palette of its own in light and dark, and a name that is none changes nothing" {
+  let s = MobileSpaceStore::new()
+  debug_assert(SPACE_THEME_KEYS.length() == 8, "eight colours")
+  let seen : Array[SpacePalette] = []
+  for key in SPACE_THEME_KEYS {
+    debug_assert(s.edit_space("space-personal", SpaceEdit::Theme(key)), "takes \{key}")
+    let p = s.spaces[2].palette
+    debug_assert(space_theme_key(p) == Some(key), "\{key} is known again by its colours")
+    debug_assert(p.light.accent != p.dark.accent && p.light.canvas_bg != p.dark.canvas_bg && p.light.glow_points.length() >= 2 && p.dark.glow_points.length() >= 2, "\{key} has a light and a dark of its own")
+    for other in seen { debug_assert(other.light.accent != p.light.accent && other.dark.accent != p.dark.accent, "\{key} is no other's colour") }
+    seen.push(p)
+  }
+  debug_assert(space_theme_key(space_palette_work()) == Some("blue") && space_theme_key(space_palette_design()) == Some("teal") && space_theme_key(space_palette_personal()) == Some("pink"), "the first Spaces' colours are three of the eight")
+  debug_assert(!s.edit_space("space-personal", SpaceEdit::Theme("mauve")) && space_theme_key(s.spaces[2].palette) == Some("pink"), "a colour that is none of them changes nothing")
+  debug_assert(s.spaces[2].icon_key == "sparkles" && s.spaces[2].title == "Personal", "its icon and name stay")
+}
+
+test "edit_space: a new name is trimmed, an empty one refused" {
+  let s = MobileSpaceStore::new()
+  debug_assert(s.edit_space("space-work", SpaceEdit::Title("  Side Projects ")) && s.spaces[0].title == "Side Projects", "trimmed")
+  debug_assert(!s.edit_space("space-work", SpaceEdit::Title("   ")) && s.spaces[0].title == "Side Projects", "an empty name is none")
+  debug_assert(!s.edit_space("space-none", SpaceEdit::Title("X")), "nor is there a Space to name")
+}
+
+test "edit_space: Incognito keeps its name, its eye and its colours" {
+  let s = MobileSpaceStore::new()
+  let before = built_in_incognito_space()
+  debug_assert(!s.edit_space(INCOGNITO_SPACE_ID, SpaceEdit::Icon("star")) && !s.edit_space(INCOGNITO_SPACE_ID, SpaceEdit::Icon("🦊")), "no icon")
+  debug_assert(!s.edit_space(INCOGNITO_SPACE_ID, SpaceEdit::Theme("red")) && !s.edit_space(INCOGNITO_SPACE_ID, SpaceEdit::Title("Secret")), "no colour, no name")
+  let now = s.spaces[s.spaces.length() - 1]
+  debug_assert(now.title == before.title && now.icon_key == before.icon_key && now.palette == before.palette && space_theme_key(now.palette) is None, "as it was made")
+}
+
+fn spaces_test_read(raw : String) -> MobileSpaceStore {
+  match MobileSpaceStore::from_snapshot_json(raw) { Ok(v) => v; Err(e) => { debug_assert(false, "snapshot must read: " + e); MobileSpaceStore::new() } }
+}
+
+test "a Space's icon, emoji and colour come back from the snapshot, and one saved before them reads as it did" {
+  let s = MobileSpaceStore::new()
+  debug_assert(s.edit_space("space-work", SpaceEdit::Icon("rocket")) && s.edit_space("space-work", SpaceEdit::Theme("orange")) && s.edit_space("space-work", SpaceEdit::Title("Launch")), "Work changed")
+  debug_assert(s.edit_space("space-design", SpaceEdit::Icon("👩🏻‍🎨")) && s.edit_space("space-design", SpaceEdit::Theme("purple")), "Design changed")
+  let raw = s.snapshot_json()
+  let back = spaces_test_read(raw)
+  debug_assert(back.spaces[0].title == "Launch" && back.spaces[0].icon_key == "rocket" && back.spaces[0].palette == space_palette_orange(), "Work as it was changed")
+  debug_assert(back.spaces[1].icon_key == "👩🏻‍🎨" && back.spaces[1].palette == space_palette_purple(), "Design's emoji whole, and its colour")
+  debug_assert(back.spaces[2].icon_key == "sparkles" && back.spaces[2].palette == space_palette_personal(), "Personal untouched")
+  debug_assert(back.snapshot_json() == raw, "saved again it is the same")
+  debug_assert(!raw.contains("space-incognito") && back.spaces[3].icon_key == "eye_off", "Incognito is never saved, and is made anew")
+  // (a snapshot of a build before this one: no `theme`, the first build's `sparkle`, a key no build draws, a palette of its own)
+  let old = "{\"version\":1,\"spaces\":[{\"id\":\"a\",\"title\":\"A\",\"icon_key\":\"sparkle\",\"kind\":\"regular\"},{\"id\":\"b\",\"title\":\"B\",\"icon_key\":\"wrench\",\"kind\":\"regular\",\"palette\":{\"light\":{\"canvas_bg\":4294967295,\"glow_points\":[{\"x\":0.5,\"y\":0.5,\"rgba\":255}],\"accent\":287454207,\"card_border\":287454020},\"dark\":{\"canvas_bg\":255,\"glow_points\":[{\"x\":0.5,\"y\":0.5,\"rgba\":4294967295}],\"accent\":2863311615,\"card_border\":2863311428}}},{\"id\":\"c\",\"title\":\"C\",\"kind\":\"regular\"}],\"active_space_id\":\"a\",\"tabs\":[]}"
+  let was = spaces_test_read(old)
+  debug_assert(was.spaces[0].icon_key == "sparkles" && was.spaces[0].palette == space_palette_work(), "its glyph by the desktop's name, the colour every Space had")
+  debug_assert(was.spaces[1].icon_key == "folder" && was.spaces[1].palette.light.accent == 287454207L && space_theme_key(was.spaces[1].palette) is None, "an unknown glyph is the folder, colours of its own are kept")
+  debug_assert(was.spaces[2].icon_key == "folder", "no icon saved is the folder")
+  debug_assert(was.edit_space("b", SpaceEdit::Theme("green")) && spaces_test_read(was.snapshot_json()).spaces[1].palette == space_palette_green(), "and takes one of the eight from here on")
+}
+
+test "a name or an icon of nothing seen is refused: a wide space, a joiner alone" {
+  let s = MobileSpaceStore::new()
+  debug_assert(!s.edit_space("space-work", SpaceEdit::Title("\u{3000}")) && !s.edit_space("space-work", SpaceEdit::Title(" \u{3000}\u{200B} ")), "a wide space is no name")
+  debug_assert(!s.edit_space("space-work", SpaceEdit::Title("Two\nlines")), "nor is one with a line's end in it")
+  debug_assert(!s.edit_space("space-work", SpaceEdit::Icon("\u{3000}")) && space_icon_key("\u{3000}") is None, "a wide space is no icon")
+  debug_assert(!s.edit_space("space-work", SpaceEdit::Icon("\u{200D}")) && space_icon_emoji("\u{200D}🦊") is None && space_icon_emoji("\u{FE0F}") is None, "nor a joiner or a variation mark with nothing before it")
+  debug_assert(s.spaces[0].title == "Work" && s.spaces[0].icon_key == "briefcase", "Work is as it was")
+  debug_assert(s.edit_space("space-work", SpaceEdit::Title("\u{3000}Deep Work 👩🏻‍🎨\u{3000}")) && s.spaces[0].title == "Deep Work 👩🏻‍🎨", "a name keeps the spaces and joined emoji inside it, not the spaces at its ends")
+  debug_assert(space_icon_emoji("家") == Some("家") && space_icon_emoji("#️⃣") == Some("#️⃣") && space_icon_emoji("a️⃣") is None, "a character seen, and a keycap, still are icons")
+}
+
+test "an emoji ends at a joiner with nothing seen after it, and is never longer than 64 bytes" {
+  debug_assert(space_icon_emoji("🦊\u{200D}\nX") == Some("🦊") && space_icon_emoji("🦊\u{200D} 🐼") == Some("🦊") && space_icon_emoji("🦊\u{200D}") == Some("🦊"), "a joiner takes no line's end, no space, nothing")
+  let s = MobileSpaceStore::new()
+  debug_assert(s.edit_space("space-work", SpaceEdit::Icon("🦊\u{200D}\nX")) && s.spaces[0].icon_key == "🦊" && !s.snapshot_json().contains("\\n"), "no line's end is saved")
+  let sb = StringBuilder::new()
+  sb.write_string("🦊")
+  for _i in 0..<2000 { sb.write_string("\u{200D}🦊") }
+  let long = match space_icon_emoji(sb.to_string()) { Some(v) => v; None => "" }
+  // (nine foxes: 4 bytes, then eight of joiner and fox, 7 each; a ninth would make 67)
+  debug_assert(long.length() == 60 && long.length() <= 64 && long.ends_with("🦊") && space_icon_emoji(long) == Some(long), "whole foxes, as many as fit: \{long.length()}")
+  let tones = StringBuilder::new()
+  tones.write_string("👍")
+  for _i in 0..<40 { tones.write_string("🏽") }
+  debug_assert(space_icon_emoji(tones.to_string()).unwrap_or("").length() == 64, "marks after it stop at 64 too")
+  debug_assert(s.edit_space("space-work", SpaceEdit::Icon(sb.to_string())) && s.spaces[0].icon_key == long && spaces_test_read(s.snapshot_json()).spaces[0].icon_key == long, "and so it is saved and read")
+}
+
+test "invisible fillers alone are neither names nor icons" {
+  for filler in ["\u{3164}", "\u{034F}", "\u{FFA0}", "\u{115F}", "\u{1160}", "\u{2800}", "\u{3164}\u{034F} \u{3164}"] {
+    debug_assert(space_title(filler) is None && space_icon_key(filler) is None && space_icon_emoji(filler) is None, "a filler is nothing seen: \{filler.length()} bytes")
+  }
+  let s = MobileSpaceStore::new()
+  debug_assert(!s.edit_space("space-work", SpaceEdit::Title("\u{3164}")) && !s.edit_space("space-work", SpaceEdit::Icon("\u{034F}")), "and changes no Space")
+  debug_assert(s.spaces[0].title == "Work" && s.spaces[0].icon_key == "briefcase" && space_icon_emoji("🦊\u{200D}\u{3164}") == Some("🦊"), "nor is one joined to an emoji")
+  debug_assert(space_title("\u{3164}Work\u{3164}") == Some("Work"), "at a name's ends it is left out")
+}
+
+test "a title ending in an emoji keeps its presentation" {
+  debug_assert(space_title(" Love ❤️ ") == Some("Love ❤️") && space_title(" Love ❤️ ").unwrap_or("").ends_with("\u{FE0F}"), "the heart's variation mark stays with it")
+  debug_assert(space_title("❤️") == Some("❤️") && space_title("Home 🏴󠁧󠁢󠁳󠁣󠁴󠁿\u{3000}") == Some("Home 🏴󠁧󠁢󠁳󠁣󠁴󠁿"), "alone, and a flag's tags")
+  debug_assert(space_title("Love \u{FE0F}") == Some("Love") && space_title("\u{FE0F}") is None, "a mark that belongs to nothing seen is left out")
+  let s = MobileSpaceStore::new()
+  debug_assert(s.edit_space("space-work", SpaceEdit::Title(" Love ❤️ ")) && spaces_test_read(s.snapshot_json()).spaces[0].title == "Love ❤️", "and is saved whole")
+}

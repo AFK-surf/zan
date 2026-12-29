@@ -41,6 +41,7 @@ enum StartupOp {
   // (the last: the Space it was opened in, where a person had chosen one; else that of the saved state)
   OpenUrl(String, String, String, Int64, Option[String])
   SwitchSpace(String)
+  EditSpace(String, mobile_core::SpaceEdit)
   MoveTab(String, String)
   CloseTab(String, Int64)
   UndoClose(Int64)
@@ -1040,6 +1041,19 @@ pub fn MobileAppState::open_space(self : MobileAppState, id : String) -> Bool {
   true
 }
 
+///| Changes a regular Space's name, icon or colour, saved at once (asked while the saved Spaces are still read, it is
+///| done to them as they come). Incognito, and what `MobileSpaceStore::edit_space` refuses, change nothing.
+pub fn MobileAppState::edit_space(self : MobileAppState, id : String, edit : mobile_core::SpaceEdit) -> Bool {
+  let seen = fn() -> Option[(String, String, mobile_core::SpacePalette)] { for x in self.space_store.v.spaces { if x.id == id { return Some((x.title, x.icon_key, x.palette)) } }; None }
+  let was = seen()
+  if !self.space_store.v.edit_space(id, edit) { return false }
+  // (what is chosen while the saved Spaces are still read is kept though it is what stands here now: they may say otherwise)
+  if seen() == was && !self.is_buffering_startup() { return true }
+  self.note_normal_change(StartupOp::EditSpace(id, edit))
+  self.bump_space()
+  true
+}
+
 ///| Moves a normal tab to another regular Space. The open Space stays open, on the tab next to it.
 pub fn MobileAppState::move_tab(self : MobileAppState, id : String, space_id : String) -> Bool {
   let (prev_active, prev_surface, prev_space) = (self.manager.v.active_tab_id, self.space_store.v.surface, self.space_store.v.active_space_id)
@@ -1788,6 +1802,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
                   opened.push(t.id)
                 }
                 SwitchSpace(sid) => if self.space_store.v.switch_space(sid) { self.remember_regular_space() }
+                EditSpace(sid, edit) => { let _ = self.space_store.v.edit_space(sid, edit) }
                 MoveTab(orig, sid) => { let _ = self.space_store.v.move_tab(id_map.get(orig).unwrap_or(orig), sid) }
                 CloseTab(orig, ts) => { let _ = self.space_store.v.close_tab(id_map.get(orig).unwrap_or(orig), ts) }
                 UndoClose(ts) => { let _ = self.space_store.v.undo_close_tab(ts, ignore_ttl=true) }
