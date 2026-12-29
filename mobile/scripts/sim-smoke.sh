@@ -1660,7 +1660,42 @@ DISPLAY_CUTOUT_INSETS_RE = re.compile(
 )
 SIDE_HINT_RE = re.compile(r"\bsideHint\s*=\s*([A-Za-z_]+)\b", re.IGNORECASE)
 DISPLAY_DEVICE_INACTIVE_RE = re.compile(r"\bstate\s+(?:OFF|DOZE(?:_SUSPEND)?)\b")
-UNIQUE_ID_RE = re.compile(r'\buniqueId(?:\s*=\s*|\s+)"?([^",\s}]+)"?')
+UNIQUE_ID_KEY_RE = re.compile(r"\b(?:mUniqueId|uniqueId)(?:\s*=\s*|\s+)")
+UNIQUE_ID_VALUE_RE = re.compile(
+    r'''(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s'",}\)]+))(?=$|[\s,}\)])'''
+)
+UNIQUE_ID_BAD_CHARS_RE = re.compile(r"""[\s,'"]""")
+
+
+def _parse_unique_id_tokens(line):
+    if "uniqueId" not in line and "mUniqueId" not in line:
+        return [], False
+    uids = []
+    malformed = False
+    for km in UNIQUE_ID_KEY_RE.finditer(line):
+        vm = UNIQUE_ID_VALUE_RE.match(line, km.end())
+        if vm is None:
+            malformed = True
+            continue
+        raw = vm.group(1) if vm.group(1) is not None else (vm.group(2) if vm.group(2) is not None else vm.group(3))
+        if raw == "" or raw.lower() == "null":
+            continue
+        if UNIQUE_ID_BAD_CHARS_RE.search(raw):
+            malformed = True
+            continue
+        uids.append(raw)
+    return uids, malformed
+
+
+def _extract_unique_id(line):
+    uids, malformed = _parse_unique_id_tokens(line)
+    if malformed:
+        return None, True
+    if not uids:
+        return None, False
+    if len(set(uids)) > 1:
+        return None, True
+    return uids[0], False
 CUTOUT_NULL_RE = re.compile(
     r"\b(?:mBaseDisplayCutout|mDisplayCutout|DisplayCutout|cutout)\s*(?:=\s*|\s+)(?:WmDisplayCutout\{\s*(?:null|NO_CUTOUT)\s*\}|null|NO_CUTOUT)\b"
 )
@@ -1870,14 +1905,16 @@ def inspect_android_status_bar_foot(window_dump, screen_h, dpi, display_dump=Non
     win_cutout_errors = []
     embedded_device_lines = []
     display_uids = {}
+    uid_errors = []
 
     def _record_display_uid(disp_id, line):
-        if disp_id is None or "uniqueId" not in line or "DisplayDeviceInfo{" in line:
+        if disp_id is None or "DisplayDeviceInfo{" in line:
             return
-        for um in UNIQUE_ID_RE.finditer(line):
-            uid = um.group(1).strip()
-            if uid and uid.lower() != "null":
-                display_uids.setdefault(disp_id, set()).add(uid)
+        uids, malformed = _parse_unique_id_tokens(line)
+        if malformed:
+            uid_errors.append(_clean_excerpt(line, limit=120))
+        for uid in uids:
+            display_uids.setdefault(disp_id, set()).add(uid)
 
     def _inspect_cutout_tokens(line, out_candidates, out_errors):
         has_cutout_obj = "DisplayCutout{" in line
@@ -2029,6 +2066,36 @@ def inspect_android_status_bar_foot(window_dump, screen_h, dpi, display_dump=Non
     primary_uids = display_uids.get(0, set())
     non_primary_uids = set().union(*(uids for did, uids in display_uids.items() if did != 0)) if display_uids else set()
 
+    eligible = []
+    seen_eligible = set()
+    ignored_external = 0
+    for line in device_lines:
+        if "type EXTERNAL" in line:
+            ignored_external += 1
+            continue
+        if "type VIRTUAL" in line or DISPLAY_DEVICE_INACTIVE_RE.search(line):
+            continue
+        if "FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY" in line or "type INTERNAL" in line:
+            line_uid, line_uid_malformed = _extract_unique_id(line)
+            if line_uid_malformed:
+                uid_errors.append(_clean_excerpt(line, limit=120))
+                continue
+            if line_uid is not None and line_uid in non_primary_uids:
+                continue
+            norm = _clean_excerpt(line, limit=1000)
+            if norm not in seen_eligible:
+                seen_eligible.add(norm)
+                eligible.append(line)
+
+    if uid_errors:
+        fallback_top = max(status_candidates, key=lambda item: item[0])[0] if status_candidates else (24 * dpi) // 160
+        return {
+            "safe_top": fallback_top,
+            "source": "none",
+            "trusted": False,
+            "has_win_cutout": False,
+            "excerpt": f"malformed display uniqueId: {uid_errors[0]}",
+        }
     if len(primary_uids) > 1 or bool(primary_uids & non_primary_uids):
         fallback_top = max(status_candidates, key=lambda item: item[0])[0] if status_candidates else (24 * dpi) // 160
         return {
@@ -2048,24 +2115,6 @@ def inspect_android_status_bar_foot(window_dump, screen_h, dpi, display_dump=Non
             "excerpt": best_ex,
         }
 
-    eligible = []
-    seen_eligible = set()
-    ignored_external = 0
-    for line in device_lines:
-        if "type EXTERNAL" in line:
-            ignored_external += 1
-            continue
-        if DISPLAY_DEVICE_INACTIVE_RE.search(line):
-            continue
-        if "FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY" in line or "type INTERNAL" in line:
-            um = UNIQUE_ID_RE.search(line)
-            if um is not None and um.group(1).strip() in non_primary_uids:
-                continue
-            norm = _clean_excerpt(line, limit=1000)
-            if norm not in seen_eligible:
-                seen_eligible.add(norm)
-                eligible.append(line)
-
     uid_conflict = False
     uid_mismatch = False
     uid_ambiguous = False
@@ -2079,19 +2128,17 @@ def inspect_android_status_bar_foot(window_dump, screen_h, dpi, display_dump=Non
             uid_conflict = True
             selected = []
         else:
-            selected = [
-                l for l in eligible
-                if (um := UNIQUE_ID_RE.search(l)) is not None and um.group(1).strip() == display0_unique_id
-            ]
+            selected = [l for l in eligible if _extract_unique_id(l)[0] == display0_unique_id]
             if not selected:
                 uid_mismatch = True
     else:
         default_flagged = [l for l in eligible if "FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY" in l]
         selected = default_flagged if default_flagged else eligible
-        distinct_uids = {um.group(1).strip() for l in selected if (um := UNIQUE_ID_RE.search(l)) is not None}
-        if len(distinct_uids) > 1 or (not distinct_uids and len(selected) > 1):
-            uid_ambiguous = True
-            selected = []
+        if len(selected) > 1:
+            line_uids = [_extract_unique_id(l)[0] for l in selected]
+            if any(uid is None for uid in line_uids) or len(set(line_uids)) > 1:
+                uid_ambiguous = True
+                selected = []
 
     disp_cutout_candidates = []
     disp_cutout_errors = []
@@ -3349,6 +3396,131 @@ def run_ime_and_ab_self_tests():
     )
     info_d0_clean_cut = inspect_android_spaces_row_y(win_d0_clean_cutout, 1080, 2400, density=420, display_dump="")
     assert info_d0_clean_cut["trusted"] is True and info_d0_clean_cut["source"] == "window" and info_d0_clean_cut["y"] == 188, info_d0_clean_cut
+
+    # Mixed single-quoted, double-quoted, and unquoted mUniqueId forms for the same Display 0 normalize to one UID
+    win_a36_mixed_uid = (
+        "  Display: mDisplayId=0 (organized)\n"
+        "    mBaseDisplayInfo=DisplayInfo{\"Built-in Screen\", displayId 0, uniqueId 'local:4619827259835644672'}\n"
+        "    mUniqueId=local:4619827259835644672\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    disp_a36_mixed_uid = (
+        "  Display 0:\n"
+        "    mBaseDisplayInfo=DisplayInfo{\"Built-in Screen\", displayId 0, uniqueId='local:4619827259835644672'}\n"
+        "    mUniqueId=local:4619827259835644672\n"
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:4619827259835644672", 1080 x 2400, density 420, '
+        "cutout DisplayCutout{insets=Rect(0, 128 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+    )
+    info_a36_disp = inspect_android_spaces_row_y(win_a36_mixed_uid, 1080, 2400, density=420, display_dump=disp_a36_mixed_uid)
+    assert info_a36_disp["trusted"] is True and info_a36_disp["source"] == "display" and info_a36_disp["y"] == 188, info_a36_disp
+    win_a36_mixed_win_cutout = (
+        win_a36_mixed_uid + "    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n"
+    )
+    info_a36_win = inspect_android_spaces_row_y(win_a36_mixed_win_cutout, 1080, 2400, density=420, display_dump=disp_a36_mixed_uid)
+    assert info_a36_win["trusted"] is True and info_a36_win["source"] == "window" and info_a36_win["y"] == 188, info_a36_win
+
+    # Distinct UIDs across quote styles (and same UID shared across Display 0 and Display 2) still reject as conflict
+    win_d0_cross_quote_conflict = (
+        "  Display: mDisplayId=0 (organized) uniqueId 'local:1'\n"
+        '    mBaseDisplayInfo=DisplayInfo{"Built-in", displayId 0, uniqueId="local:2"}\n'
+        "    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    info_cross_quote_conflict = inspect_android_spaces_row_y(
+        win_d0_cross_quote_conflict, 1080, 2400, density=420, display_dump=disp_uid1
+    )
+    assert info_cross_quote_conflict["trusted"] is False and info_cross_quote_conflict["source"] == "none", info_cross_quote_conflict
+    win_d0_shared_single = (
+        "  Display: mDisplayId=0 (organized) uniqueId 'local:4619'\n"
+        "    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    disp_d2_shared_double = (
+        "  Display 2:\n"
+        '    mBaseDisplayInfo=DisplayInfo{"External", displayId 2, uniqueId="local:4619"}\n'
+    )
+    info_d0_d2_shared = inspect_android_spaces_row_y(
+        win_d0_shared_single, 1080, 2400, density=420, display_dump=disp_d2_shared_double
+    )
+    assert info_d0_d2_shared["trusted"] is False and info_d0_d2_shared["source"] == "none", info_d0_d2_shared
+
+    # Empty or null quoted uniqueId tokens must never enter display_uids or trigger false conflicts
+    for empty_or_null_token in ("uniqueId=''", 'uniqueId=""', "uniqueId='null'", 'uniqueId="null"', "uniqueId=NULL"):
+        assert _parse_unique_id_tokens(empty_or_null_token) == ([], False), empty_or_null_token
+    win_d0_null_tokens = (
+        "  Display: mDisplayId=0 (organized)\n"
+        "    uniqueId=''\n"
+        '    uniqueId="null"\n'
+        "    uniqueId='null'\n"
+        "    uniqueId 'local:1'\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    disp_d2_null_tokens = (
+        "  Display 2:\n"
+        "    uniqueId=''\n"
+        "    uniqueId='null'\n"
+        '    uniqueId="null"\n'
+    )
+    info_null_tokens = inspect_android_spaces_row_y(
+        win_d0_null_tokens, 1080, 2400, density=420, display_dump=disp_d2_null_tokens + disp_uid1
+    )
+    assert info_null_tokens["trusted"] is True and info_null_tokens["source"] == "display" and info_null_tokens["y"] == 188, info_null_tokens
+
+    # Multi-candidate default INTERNAL displays where any candidate has null/empty/omitted UID must reject as ambiguous
+    for unid_clause in ("uniqueId='null', ", "uniqueId='', ", ""):
+        disp_unid_210 = (
+            f'  DisplayDeviceInfo{{"Unidentified Panel": {unid_clause}1080 x 2400, density 420, '
+            "cutout DisplayCutout{insets=Rect(0, 210 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+        )
+        info_multi_unid = inspect_android_spaces_row_y(
+            win_d0_no_uid, 1080, 2400, density=420, display_dump=disp_uid1 + disp_unid_210
+        )
+        assert info_multi_unid["trusted"] is False and info_multi_unid["source"] == "none" and info_multi_unid["y"] != 270, info_multi_unid
+
+    # Malformed quoted uniqueId values must never truncate to a prefix or silently pass as absent
+    for bad_uid_clause in ("uniqueId='local:1,9'", "uniqueId='local:1\"", "uniqueId=\"'local:1'\""):
+        assert _parse_unique_id_tokens(f"  {bad_uid_clause}") == ([], True), bad_uid_clause
+        win_d0_bad_uid = (
+            f"  Display: mDisplayId=0 (organized) {bad_uid_clause}\n"
+            "    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n"
+            "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+        )
+        info_d0_bad = inspect_android_spaces_row_y(win_d0_bad_uid, 1080, 2400, density=420, display_dump=disp_uid1)
+        assert info_d0_bad["trusted"] is False and info_d0_bad["source"] == "none", info_d0_bad
+        disp_d2_bad_uid = (
+            "  Display 2:\n"
+            f"    mBaseDisplayInfo=DisplayInfo{{\"External\", displayId 2, {bad_uid_clause}}}\n"
+        )
+        info_d2_bad = inspect_android_spaces_row_y(win_d0_clean_cutout, 1080, 2400, density=420, display_dump=disp_d2_bad_uid)
+        assert info_d2_bad["trusted"] is False and info_d2_bad["source"] == "none", info_d2_bad
+        disp_dev_bad_uid = (
+            f'  DisplayDeviceInfo{{"Built-in Screen": {bad_uid_clause}, 1080 x 2400, density 420, '
+            "cutout DisplayCutout{insets=Rect(0, 128 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+        )
+        info_dev_bad = inspect_android_spaces_row_y(win_d0_no_uid, 1080, 2400, density=420, display_dump=disp_dev_bad_uid)
+        assert info_dev_bad["trusted"] is False and info_dev_bad["source"] == "none", info_dev_bad
+        # Valid window cutout on Display 0 must still reject when an active INTERNAL DisplayDeviceInfo has malformed UID
+        win_d0_no_uid_cutout128 = (
+            win_d0_no_uid + "    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n"
+        )
+        info_win_cutout_dev_bad = inspect_android_spaces_row_y(
+            win_d0_no_uid_cutout128, 1080, 2400, density=420, display_dump=disp_dev_bad_uid
+        )
+        assert info_win_cutout_dev_bad["trusted"] is False and info_win_cutout_dev_bad["source"] == "none", info_win_cutout_dev_bad
+    # Valid window cutout 128 with valid mixed-quote active INTERNAL DisplayDeviceInfo (and inactive/external/virtual noise) still prefers window 188
+    win_d0_no_uid_cutout128 = (
+        win_d0_no_uid + "    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n"
+    )
+    disp_valid_plus_noise = (
+        disp_a36_mixed_uid
+        + "  DisplayDeviceInfo{\"Ext\": uniqueId='local:1,9', type EXTERNAL, state ON}\n"
+        + "  DisplayDeviceInfo{\"Virt\": uniqueId='local:1,9', type VIRTUAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+        + "  DisplayDeviceInfo{\"Off\": uniqueId='local:1,9', type INTERNAL, state OFF, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+    )
+    info_win_cutout_valid = inspect_android_spaces_row_y(
+        win_d0_no_uid_cutout128, 1080, 2400, density=420, display_dump=disp_valid_plus_noise
+    )
+    assert info_win_cutout_valid["trusted"] is True and info_win_cutout_valid["source"] == "window" and info_win_cutout_valid["y"] == 188, info_win_cutout_valid
 
     # R4 P2-1: Landscape sideHint=LEFT displayCutout [0,0][128,1080] must be skipped (legal 123);
     # corrupt sideHint=TOP and truncated DisplayCutout{insets=Rect(0, 0 -  must fail untrusted
