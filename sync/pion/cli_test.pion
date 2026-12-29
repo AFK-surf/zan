@@ -240,6 +240,19 @@ test "avatar_status_resolution_account_isolation_and_clear" (w : World) {
   assert(stat_file_exists(w, avatar_file_path(cfg)) == Ok(false), "avatar.img deleted")
   assert(stat_file_exists(w, avatar_meta_path(cfg)) == Ok(false), "avatar_meta.json deleted")
 
+  // Removal failure must redact local paths and still clean up the sibling file
+  let _ = fs::create_dir(w, avatar_file_path(cfg))
+  assert(atomic_write_text(w, avatar_meta_path(cfg), zan_sync_core::stringify_avatar_meta(meta) + "\n").is_ok(), "write meta before dir removal test")
+  match clear_avatar_cache(w, cfg) {
+    Ok(_) => assert(false, "directory at avatar.img must fail remove_file")
+    Err(err_msg) => {
+      assert(err_msg == "remove avatar.img failed", "concise non-path error message")
+      assert(!err_msg.contains(base) && !err_msg.contains("/") && !err_msg.contains("\\"), "error must not leak local paths")
+    }
+  }
+  assert(stat_file_exists(w, avatar_meta_path(cfg)) == Ok(false), "sibling avatar_meta.json still removed on avatar.img failure")
+  let _ = fs::remove_dir(w, avatar_file_path(cfg))
+
   let pdir = path_parent(avatar_file_path(cfg))
   let _ = fs::remove_dir(w, pdir)
   let _ = fs::remove_dir(w, path_parent(pdir))

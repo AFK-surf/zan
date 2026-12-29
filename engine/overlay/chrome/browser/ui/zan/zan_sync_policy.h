@@ -50,7 +50,86 @@ struct SyncStatusInfo {
   std::string device_id;
   bool pending_changes = false;
   std::vector<std::string> synced_scopes;
+  std::string avatar_file;
+  std::string avatar_sha256;
+  // In-memory transport only; never persisted to `status.json`.
+  std::string avatar_data_base64;
 };
+
+inline constexpr std::string_view kSyncAvatarFileName = "avatar.img";
+inline constexpr size_t kMaxSyncAvatarBytes = 512 * 1024;
+// Tighter inline snapshot cap (matches `kMaxDragThumbnailUrlBytes` pattern):
+// typical Google avatars are 2-6 KiB; >64 KiB silently falls back to initials
+// so `PushSnapshot()` payloads stay small on every tab switch.
+inline constexpr size_t kMaxSyncAvatarInlineBytes = 64 * 1024;
+
+inline bool IsValidSyncAvatarFileName(std::string_view name) {
+  return name == kSyncAvatarFileName;
+}
+
+inline bool IsValidSyncAvatarSha256(std::string_view hex) {
+  if (hex.size() != 64) return false;
+  for (char ch : hex) {
+    const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// Validates raw cached avatar image bytes: non-empty, <= `max_bytes`
+// (default `kMaxSyncAvatarInlineBytes` = 64 KiB), and recognized PNG, JPEG,
+// or WebP magic header.
+inline bool IsValidSyncAvatarBytes(
+    std::string_view bytes,
+    size_t max_bytes = kMaxSyncAvatarInlineBytes) {
+  const size_t limit =
+      max_bytes > kMaxSyncAvatarBytes ? kMaxSyncAvatarBytes : max_bytes;
+  if (bytes.empty() || bytes.size() > limit) return false;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (bytes.size() >= 8 &&
+      static_cast<unsigned char>(bytes[0]) == 0x89u &&
+      bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' &&
+      static_cast<unsigned char>(bytes[4]) == 0x0Du &&
+      static_cast<unsigned char>(bytes[5]) == 0x0Au &&
+      static_cast<unsigned char>(bytes[6]) == 0x1Au &&
+      static_cast<unsigned char>(bytes[7]) == 0x0Au) {
+    return true;
+  }
+  // JPEG: FF D8 FF
+  if (bytes.size() >= 3 &&
+      static_cast<unsigned char>(bytes[0]) == 0xFFu &&
+      static_cast<unsigned char>(bytes[1]) == 0xD8u &&
+      static_cast<unsigned char>(bytes[2]) == 0xFFu) {
+    return true;
+  }
+  // WebP: RIFF....WEBP
+  if (bytes.size() >= 12 &&
+      bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' &&
+      bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+    return true;
+  }
+  return false;
+}
+
+// True iff background I/O should open and read `avatar.img` for `info`.
+// Fails closed whenever reading is disallowed (feature off, logout,
+// delete-remote, cancelled op) or `info` lacks valid signed-in metadata.
+inline bool ShouldReadSyncAvatar(const SyncStatusInfo& info,
+                                 bool allow_avatar_read) {
+  return allow_avatar_read && !info.account_email.empty() &&
+         info.state != "signed_out" &&
+         IsValidSyncAvatarFileName(info.avatar_file) &&
+         IsValidSyncAvatarSha256(info.avatar_sha256);
+}
+
+// True iff `SyncStatusToDict` should expose `avatarSha256` and
+// `avatarDataBase64` to the UI.
+inline bool ShouldExposeSyncAvatar(const SyncStatusInfo& info,
+                                   const SyncPrefs& prefs) {
+  return prefs.feature_enabled && !info.account_email.empty() &&
+         info.state != "signed_out" && !info.avatar_data_base64.empty() &&
+         IsValidSyncAvatarSha256(info.avatar_sha256);
+}
 
 struct OtherDeviceTabInfo {
   std::string title;
@@ -778,11 +857,15 @@ inline SyncStatusInfo ParseSyncStatusJson(std::string_view json,
   std::string raw_state;
   bool has_state = false;
   std::string raw_message;
+  std::string raw_avatar_file;
+  std::string raw_avatar_sha256;
   const bool ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) -> bool {
     if (key == "state" && sc.Peek('"')) { has_state = true; return sc.ParseString(&raw_state); }
     if (key == "message" && sc.Peek('"')) return sc.ParseString(&raw_message);
     if (key == "account_email" && sc.Peek('"')) return sc.ParseString(&info.account_email);
     if (key == "device_id" && sc.Peek('"')) return sc.ParseString(&info.device_id);
+    if (key == "avatar_file" && sc.Peek('"')) return sc.ParseString(&raw_avatar_file);
+    if (key == "avatar_sha256" && sc.Peek('"')) return sc.ParseString(&raw_avatar_sha256);
     if (key == "last_sync_ms") return sync_policy_detail::ParseNonNegInt64OrSkip(sc, &info.last_sync_ms, 1);
     if (key == "next_retry_ms") return sync_policy_detail::ParseNonNegInt64OrSkip(sc, &info.next_retry_ms, 1);
     if (key == "consecutive_failures") {
@@ -813,6 +896,12 @@ inline SyncStatusInfo ParseSyncStatusJson(std::string_view json,
   info.message = raw_message.empty()
                      ? sync_policy_detail::DefaultMessageForSyncState(info.state, oauth_configured)
                      : raw_message;
+  if (!info.account_email.empty() && info.state != "signed_out" &&
+      IsValidSyncAvatarFileName(raw_avatar_file) &&
+      IsValidSyncAvatarSha256(raw_avatar_sha256)) {
+    info.avatar_file = std::move(raw_avatar_file);
+    info.avatar_sha256 = std::move(raw_avatar_sha256);
+  }
   return info;
 }
 
@@ -1143,6 +1232,11 @@ inline SyncStatusInfo ProjectSyncStatusView(
   if (oauth_configured.has_value() && !feature_active) {
     view.configured = *oauth_configured;
   }
+  if (!feature_active) {
+    view.avatar_file.clear();
+    view.avatar_sha256.clear();
+    view.avatar_data_base64.clear();
+  }
   view.enabled = eff.enabled;
   if (offline) {
     view.consecutive_failures = 0;
@@ -1180,6 +1274,17 @@ inline SyncStatusInfo ResolvePostLoginFailureStatus(const SyncStatusInfo& prev,
     }
     if (next.account_email.empty()) next.account_email = prev.account_email;
     if (next.device_id.empty()) next.device_id = prev.device_id;
+    if (SyncEmailsEqualIgnoreCase(next.account_email, prev.account_email)) {
+      if (next.avatar_file.empty() && !prev.avatar_file.empty()) {
+        next.avatar_file = prev.avatar_file;
+        next.avatar_sha256 = prev.avatar_sha256;
+        next.avatar_data_base64 = prev.avatar_data_base64;
+      }
+    } else if (!prev.account_email.empty()) {
+      next.avatar_file.clear();
+      next.avatar_sha256.clear();
+      next.avatar_data_base64.clear();
+    }
   }
   return next;
 }
@@ -1594,6 +1699,13 @@ inline std::string SerializeSyncStatusJson(const SyncStatusInfo& info) {
   if (!info.account_email.empty()) {
     out.append(",\"account_email\":");
     sync_policy_detail::AppendJsonEscapedString(info.account_email, &out);
+    if (state != "signed_out" && IsValidSyncAvatarFileName(info.avatar_file) &&
+        IsValidSyncAvatarSha256(info.avatar_sha256)) {
+      out.append(",\"avatar_file\":");
+      sync_policy_detail::AppendJsonEscapedString(info.avatar_file, &out);
+      out.append(",\"avatar_sha256\":");
+      sync_policy_detail::AppendJsonEscapedString(info.avatar_sha256, &out);
+    }
   }
   if (!info.synced_scopes.empty()) {
     out.append(",\"synced_scopes\":[");

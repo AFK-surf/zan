@@ -1535,6 +1535,186 @@ void TestSyncTimeoutPersistenceAndLogFormatting() {
         "timeout sync.log sanitizes cmd token and clamps negative metrics");
 }
 
+void TestAvatarStatusMetadataAndByteValidation() {
+  const std::string valid_sha(64, 'a');
+  const std::string valid_sha_mixed =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  // Valid avatar metadata parses cleanly when signed in with account_email.
+  const std::string status_with_avatar =
+      R"({"state":"synced","message":"Synced","account_email":"lin@example.com","device_id":"dev-1","avatar_file":"avatar.img","avatar_sha256":")" +
+      valid_sha_mixed + R"(","avatar_data_base64":"SHOULD_BE_IGNORED"})";
+  const zan::SyncStatusInfo parsed =
+      zan::ParseSyncStatusJson(status_with_avatar, true, true);
+  Check(parsed.avatar_file == "avatar.img" &&
+            parsed.avatar_sha256 == valid_sha_mixed &&
+            parsed.avatar_data_base64.empty(),
+        "ParseSyncStatusJson keeps valid avatar_file/avatar_sha256 and never loads avatar_data_base64");
+
+  // Reject path traversal, subdirectories, wrong filename, uppercase/short/non-hex sha256.
+  const char* bad_files[] = {"../avatar.img", "sub/avatar.img",
+                             "sub\\avatar.img", "other.png", ""};
+  for (const char* bf : bad_files) {
+    const std::string j =
+        std::string(R"({"state":"synced","account_email":"lin@example.com","avatar_file":")") +
+        bf + R"(","avatar_sha256":")" + valid_sha + R"("})";
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(j, true, true);
+    Check(st.avatar_file.empty() && st.avatar_sha256.empty(),
+          "invalid avatar_file clears both avatar_file and avatar_sha256");
+  }
+  const std::string upper_sha(64, 'A');
+  const std::string short_sha(63, 'a');
+  const std::string long_sha(65, 'a');
+  const std::string nonhex_sha = std::string(63, 'a') + "g";
+  for (const std::string& bs : {upper_sha, short_sha, long_sha, nonhex_sha, std::string()}) {
+    const std::string j =
+        R"({"state":"synced","account_email":"lin@example.com","avatar_file":"avatar.img","avatar_sha256":")" +
+        bs + R"("})";
+    const zan::SyncStatusInfo st = zan::ParseSyncStatusJson(j, true, true);
+    Check(st.avatar_file.empty() && st.avatar_sha256.empty(),
+          "invalid avatar_sha256 clears both avatar_file and avatar_sha256");
+  }
+
+  // Empty account_email or signed_out state clears avatar metadata.
+  const std::string no_email =
+      R"({"state":"synced","avatar_file":"avatar.img","avatar_sha256":")" +
+      valid_sha + R"("})";
+  const zan::SyncStatusInfo st_no_email = zan::ParseSyncStatusJson(no_email, true, true);
+  Check(st_no_email.avatar_file.empty() && st_no_email.avatar_sha256.empty(),
+        "missing account_email clears avatar metadata");
+
+  const std::string signed_out =
+      R"({"state":"signed_out","account_email":"lin@example.com","avatar_file":"avatar.img","avatar_sha256":")" +
+      valid_sha + R"("})";
+  const zan::SyncStatusInfo st_signed_out = zan::ParseSyncStatusJson(signed_out, true, false);
+  Check(st_signed_out.avatar_file.empty() && st_signed_out.avatar_sha256.empty(),
+        "signed_out state clears avatar metadata");
+
+  // SerializeSyncStatusJson & BuildSyncTimeoutStatus preserve avatar_file/avatar_sha256
+  // and never persist avatar_data_base64 to status.json.
+  zan::SyncStatusInfo with_b64 = parsed;
+  with_b64.avatar_data_base64 = "iVBORw0KGgo=";
+  const std::string serialized = zan::SerializeSyncStatusJson(with_b64);
+  Check(zan::IsSafeSyncJsonPayload(serialized),
+        "serialized status with avatar is valid safe JSON");
+  Check(serialized.find("avatar_data_base64") == std::string::npos &&
+            serialized.find("iVBORw0KGgo=") == std::string::npos,
+        "SerializeSyncStatusJson never writes avatar_data_base64 to status.json");
+  const zan::SyncStatusInfo roundtrip =
+      zan::ParseSyncStatusJson(serialized, true, true);
+  Check(roundtrip.avatar_file == "avatar.img" &&
+            roundtrip.avatar_sha256 == valid_sha_mixed,
+        "SerializeSyncStatusJson round-trips avatar_file and avatar_sha256");
+
+  const zan::SyncStatusInfo timeout_st =
+      zan::BuildSyncTimeoutStatus(with_b64, "sync", 120);
+  Check(timeout_st.state == "error" &&
+            timeout_st.avatar_file == "avatar.img" &&
+            timeout_st.avatar_sha256 == valid_sha_mixed &&
+            timeout_st.avatar_data_base64 == "iVBORw0KGgo=",
+        "BuildSyncTimeoutStatus preserves avatar metadata and in-memory base64");
+
+  const std::string merged_timeout = zan::MergeTimeoutIntoStatusJson(
+      status_with_avatar, "sync", 120, true, true);
+  const zan::SyncStatusInfo parsed_timeout =
+      zan::ParseSyncStatusJson(merged_timeout, true, true);
+  Check(zan::IsSafeSyncJsonPayload(merged_timeout) &&
+            parsed_timeout.state == "error" &&
+            parsed_timeout.avatar_file == "avatar.img" &&
+            parsed_timeout.avatar_sha256 == valid_sha_mixed,
+        "MergeTimeoutIntoStatusJson preserves avatar_file and avatar_sha256 across timeout");
+
+  // ProjectSyncStatusView clears avatar fields when feature is off.
+  zan::SyncPrefs prefs;
+  prefs.feature_enabled = false;
+  prefs.enabled = false;
+  const zan::SyncStatusInfo hidden = zan::ProjectSyncStatusView(
+      with_b64, prefs, /*feature_active=*/false, /*in_flight=*/false,
+      /*active_op_is_logout=*/false, /*offline=*/false, true);
+  Check(hidden.avatar_file.empty() && hidden.avatar_sha256.empty() &&
+            hidden.avatar_data_base64.empty(),
+        "ProjectSyncStatusView clears avatar fields when feature is inactive");
+
+  // ShouldReadSyncAvatar and ShouldExposeSyncAvatar policy gates.
+  Check(zan::ShouldReadSyncAvatar(with_b64, /*allow_avatar_read=*/true),
+        "ShouldReadSyncAvatar allows valid signed-in metadata when permitted");
+  Check(!zan::ShouldReadSyncAvatar(with_b64, /*allow_avatar_read=*/false),
+        "ShouldReadSyncAvatar blocks read when feature off / logout / cancelled");
+  zan::SyncStatusInfo signed_out_st = with_b64;
+  signed_out_st.state = "signed_out";
+  Check(!zan::ShouldReadSyncAvatar(signed_out_st, true),
+        "ShouldReadSyncAvatar blocks signed_out state");
+  zan::SyncStatusInfo empty_email_st = with_b64;
+  empty_email_st.account_email.clear();
+  Check(!zan::ShouldReadSyncAvatar(empty_email_st, true),
+        "ShouldReadSyncAvatar blocks empty account_email");
+
+  zan::SyncPrefs active_prefs;
+  active_prefs.feature_enabled = true;
+  active_prefs.enabled = true;
+  Check(zan::ShouldExposeSyncAvatar(with_b64, active_prefs),
+        "ShouldExposeSyncAvatar exposes valid signed-in avatar when feature enabled");
+  Check(!zan::ShouldExposeSyncAvatar(with_b64, prefs),
+        "ShouldExposeSyncAvatar blocks exposure when feature_enabled is false");
+  Check(!zan::ShouldExposeSyncAvatar(signed_out_st, active_prefs),
+        "ShouldExposeSyncAvatar blocks exposure when signed_out");
+  Check(!zan::ShouldExposeSyncAvatar(empty_email_st, active_prefs),
+        "ShouldExposeSyncAvatar blocks exposure when account_email is empty");
+  zan::SyncStatusInfo no_b64_st = with_b64;
+  no_b64_st.avatar_data_base64.clear();
+  Check(!zan::ShouldExposeSyncAvatar(no_b64_st, active_prefs),
+        "ShouldExposeSyncAvatar blocks exposure when base64 payload is empty");
+
+  // ResolvePostLoginFailureStatus: same email preserves old avatar; different
+  // email clears old avatar to prevent cross-account leakage.
+  zan::SyncStatusInfo prev_reauth = with_b64;
+  prev_reauth.state = "paused_reauth";
+  zan::SyncStatusInfo next_same;
+  next_same.state = "error";
+  next_same.account_email = "LIN@EXAMPLE.COM";
+  const zan::SyncStatusInfo resolved_same =
+      zan::ResolvePostLoginFailureStatus(prev_reauth, next_same);
+  Check(resolved_same.state == "paused_reauth" &&
+            resolved_same.avatar_file == "avatar.img" &&
+            resolved_same.avatar_sha256 == valid_sha_mixed &&
+            resolved_same.avatar_data_base64 == "iVBORw0KGgo=",
+        "ResolvePostLoginFailureStatus preserves avatar for same account email");
+
+  zan::SyncStatusInfo next_other = with_b64;
+  next_other.state = "error";
+  next_other.account_email = "other@example.com";
+  const zan::SyncStatusInfo resolved_other =
+      zan::ResolvePostLoginFailureStatus(prev_reauth, next_other);
+  Check(resolved_other.state == "paused_reauth" &&
+            resolved_other.account_email == "other@example.com" &&
+            resolved_other.avatar_file.empty() &&
+            resolved_other.avatar_sha256.empty() &&
+            resolved_other.avatar_data_base64.empty(),
+        "ResolvePostLoginFailureStatus clears old avatar when email differs");
+
+  // Avatar byte magic + 64 KiB inline size limit validation.
+  const std::string png_bytes("\x89PNG\r\n\x1a\n\x00\x01", 10);
+  const std::string jpg_bytes("\xFF\xD8\xFF\xE0\x00\x10", 6);
+  const std::string webp_bytes("RIFF\x10\x00\x00\x00WEBPVP8 ", 16);
+  Check(zan::IsValidSyncAvatarBytes(png_bytes), "valid PNG magic accepted");
+  Check(zan::IsValidSyncAvatarBytes(jpg_bytes), "valid JPEG magic accepted");
+  Check(zan::IsValidSyncAvatarBytes(webp_bytes), "valid WebP magic accepted");
+  Check(!zan::IsValidSyncAvatarBytes(""), "empty avatar bytes rejected");
+  Check(!zan::IsValidSyncAvatarBytes("<html>not an image</html>"),
+        "HTML payload rejected");
+  Check(!zan::IsValidSyncAvatarBytes("\x89PNG\r\n"), "truncated PNG header rejected");
+  Check(!zan::IsValidSyncAvatarBytes("RIFF\x10\x00\x00\x00WAVE"),
+        "non-WEBP RIFF rejected");
+  std::string exact_inline = png_bytes;
+  exact_inline.resize(zan::kMaxSyncAvatarInlineBytes, '\0');
+  Check(zan::IsValidSyncAvatarBytes(exact_inline),
+        "avatar at exact 64 KiB inline limit accepted");
+  std::string over_inline = png_bytes;
+  over_inline.resize(zan::kMaxSyncAvatarInlineBytes + 1, '\0');
+  Check(!zan::IsValidSyncAvatarBytes(over_inline),
+        "avatar exceeding 64 KiB inline limit rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -1555,6 +1735,7 @@ int main() {
   TestScopeAdapterWiringPolicies();
   TestImplicitDefaultSpacePinnedTabCodec();
   TestSyncTimeoutPersistenceAndLogFormatting();
+  TestAvatarStatusMetadataAndByteValidation();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }

@@ -32,7 +32,8 @@ SyncOAuthConfig ReadSyncOAuthConfigBlocking(const base::FilePath& exe_dir);
 SyncStatusInfo ReadSyncStatusBlocking(const base::FilePath& user_data_dir,
                                       const base::FilePath& exe_dir,
                                       std::string_view profile_id,
-                                      bool enabled);
+                                      bool enabled,
+                                      bool allow_avatar_read = false);
 
 // Pure local read of `<UserData>/sync/profiles/<profile>/inbox.json`
 // (`other_devices[]` and `synced_scopes[]`). Invalid `profile_id` returns empty.
@@ -122,7 +123,8 @@ SyncStatusInfo RunSyncCommandBlocking(
     bool enabled = true,
     std::string_view expected_email = {},
     std::shared_ptr<std::atomic<bool>> cancel_flag = nullptr,
-    OAuthLaunchCallback on_auth_url = {});
+    OAuthLaunchCallback on_auth_url = {},
+    bool allow_avatar_read = false);
 
 // Serializes `SyncStatusInfo` + per-category `SyncPrefs` into the snapshot /
 // RPC dict format (`syncStatus`).
