@@ -261,6 +261,43 @@ class PinSyncTwoProfilesTest(unittest.TestCase):
                     state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
                 )
 
+    def test_mock_drive_media_range_206_and_416(self):
+        import urllib.error
+        import urllib.request
+
+        payload = b'{"line":1}\n{"line":2}\n'
+        with probe.mock_google_sync_server() as (base_url, state, _mod):
+            state.tokens["tok_range"] = "range@example.com"
+            fid = state.add_file("v1/history/dev-a.jsonl", payload, email="range@example.com")
+            url = f"{base_url}/drive/v3/files/{fid}?alt=media"
+            req_206 = urllib.request.Request(
+                url,
+                headers={"Authorization": "Bearer tok_range", "Range": "bytes=11-"},
+            )
+            with urllib.request.urlopen(req_206, timeout=5) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(
+                    resp.headers.get("Content-Range"),
+                    f"bytes 11-{len(payload) - 1}/{len(payload)}",
+                )
+                self.assertEqual(resp.read(), b'{"line":2}\n')
+
+            req_416 = urllib.request.Request(
+                url,
+                headers={
+                    "Authorization": "Bearer tok_range",
+                    "Range": f"bytes={len(payload)}-",
+                },
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_416, timeout=5)
+            self.assertEqual(ctx.exception.code, 416)
+            self.assertEqual(
+                ctx.exception.headers.get("Content-Range"),
+                f"bytes */{len(payload)}",
+            )
+            ctx.exception.close()
+
 
 if __name__ == "__main__":
     unittest.main()

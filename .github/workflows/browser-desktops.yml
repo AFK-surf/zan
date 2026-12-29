@@ -35,6 +35,9 @@ on:
       run_extended_smoke:
         type: boolean
         default: false
+      sync_five_scopes:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,7 +46,7 @@ permissions:
 jobs:
   desktop:
     name: desktop
-    if: inputs.repeats == '1' && inputs.suites == 'all'
+    if: inputs.repeats == '1' && inputs.suites == 'all' && !inputs.sync_five_scopes
     runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
     timeout-minutes: 8
     env:
@@ -538,7 +541,7 @@ jobs:
 
   extended_smoke:
     name: extended_smoke
-    if: inputs.version == '' && inputs.repeats == '1' && inputs.suites == 'all' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.extended_smoke == 'true') || (github.event_name == 'merge_group' && inputs.run_extended_smoke))
+    if: inputs.version == '' && inputs.repeats == '1' && inputs.suites == 'all' && !inputs.sync_five_scopes && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.extended_smoke == 'true') || (github.event_name == 'merge_group' && inputs.run_extended_smoke))
     runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
     timeout-minutes: 8
     env:
@@ -698,6 +701,169 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: browser-crashes-win32-x64-extended-smoke-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/zan-crashes/**/*.dmp
+            ${{ runner.temp }}/zan-crashes/**/*.json
+          retention-days: 3
+
+  sync_five_scopes:
+    name: sync_five_scopes
+    if: inputs.sync_five_scopes && inputs.version == ''
+    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
+    timeout-minutes: 15
+    env:
+      ZAN_VERSION: ${{ inputs.version }}
+      ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
+      ZAN_DISABLE_CRASH_UPLOAD: "1"
+    steps:
+      - name: Disable Spotlight
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          (sudo mdutil -a -i off >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Turn off Defender real-time scan
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/win-disable-defender
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore preinstalled pip site-packages
+        id: pip_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-browser-site
+          key: zan-browser-site-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('ui/scripts/real_browser/requirements.txt') }}
+
+      - name: Verify UI artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
+        id: verify_artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+          PIP_CACHE_HIT: ${{ steps.pip_cache.outputs.cache-hit }}
+          PIP_SITE_DIR: ${{ runner.temp }}/zan-browser-site
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
+            export ZAN_GIT_BASH
+          fi
+          python .github/scripts/browser_desktops.py prefetch "$PLATFORM" "$ART_ID" "$DIGEST"
+
+      - name: Download zan-sync helper artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zan-sync-${{ inputs.platform }}-attempt-${{ github.run_attempt }}
+          path: ui/out/sync-helper
+
+      - name: Prepare candidate UI env
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          platform: ${{ inputs.platform }}
+          version: ${{ inputs.version }}
+
+      - name: Fetch dev engine host for HEAD
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          node engine/scripts/sync-engine.mjs --dev --dev-ref HEAD --platform "$PLATFORM" --no-delta
+
+      - name: Run five-scope two-device real-browser sync E2E
+        timeout-minutes: 10
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          ZAN_ENGINE_STAGE_ROOT: ${{ runner.temp }}/zan-engine-stage
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sync-host" "$ZAN_ENGINE_STAGE_ROOT"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            src_app="$(find .engine/dev-*/darwin-arm64 -maxdepth 1 -name '*.app' | head -n 1)"
+            test -n "$src_app" && test -d "$src_app"
+            staged_app="$RUNNER_TEMP/sync-host/$(basename "$src_app")"
+            rm -rf -- "$staged_app"
+            cp -cR "$src_app" "$staged_app" || cp -R "$src_app" "$staged_app"
+            bundled_helper="$staged_app/Contents/MacOS/zan-sync"
+            cp -f ui/out/sync-helper/zan-sync "$bundled_helper"
+            chmod +x "$bundled_helper"
+            codesign --force --sign - "$bundled_helper"
+            python ui/scripts/real_browser/sync_five_scopes_e2e.py \
+              --exe "$staged_app" \
+              --ui "${CANDIDATE:?}" \
+              --zan-sync-bin "$bundled_helper" \
+              --silence-seconds 12 \
+              --report-json "$RUNNER_TEMP/sync-five-scopes-report.json"
+          else
+            src_exe="$(find .engine/dev-*/win32-x64 -maxdepth 2 -name 'chrome.exe' | head -n 1)"
+            test -n "$src_exe" && test -f "$src_exe"
+            src_dir="$(dirname "$src_exe")"
+            staged_dir="$RUNNER_TEMP/sync-host/app"
+            rm -rf -- "$staged_dir"
+            cp -R "$src_dir" "$staged_dir"
+            bundled_helper="$staged_dir/zan-sync.exe"
+            cp -f ui/out/sync-helper/zan-sync.exe "$bundled_helper"
+            python ui/scripts/real_browser/sync_five_scopes_e2e.py \
+              --exe "$staged_dir/chrome.exe" \
+              --ui "${CANDIDATE:?}" \
+              --zan-sync-bin "$bundled_helper" \
+              --silence-seconds 12 \
+              --report-json "$RUNNER_TEMP/sync-five-scopes-report.json"
+          fi
+
+      - name: Print five-scope report to step summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/sync-five-scopes-report.json" ]]; then
+            echo "### Five-Scope Sync E2E Report (${{ inputs.platform }})" >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/sync-five-scopes-report.json" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload five-scope E2E report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-five-scopes-report-${{ inputs.platform }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sync-five-scopes-report.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Clean staged browser app
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/zan-engine-stage" "$RUNNER_TEMP/sync-host"
+
+      - name: Summarize Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        env:
+          SUITE: sync_five_scopes
+        run: python ui/scripts/real_browser/crash_artifacts.py
+
+      - name: Upload Windows browser crashes
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-crashes-win32-x64-sync-five-scopes-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/zan-crashes/**/*.dmp
             ${{ runner.temp }}/zan-crashes/**/*.json

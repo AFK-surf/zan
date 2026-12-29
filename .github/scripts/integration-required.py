@@ -41,16 +41,18 @@ def job(name, output, *excluded, pr_output=None, only_aliases=()):
     return expr, due_fn
 
 
+ONLY_JOB_MODES = ("sync-five-scopes-mac", "sync-five-scopes-win")
+
 JOBS = {
     "updater": job("updater", "updater"),
     "updater-win": job("updater-win", "updater_win"),
     "updater-win-sfx": job("updater-win-sfx", "updater_win_sfx", "schedule", pr_output="updater_win_sfx_pr"),
     "win-installer-smoke": job("win-installer-smoke", "installer", "pull_request"),
-    "native-ui": job("native-ui", "ui_mac", pr_output="ui_mac_pr", only_aliases=("browser-mac",)),
+    "native-ui": job("native-ui", "ui_mac", pr_output="ui_mac_pr", only_aliases=("browser-mac", "sync-five-scopes-mac")),
     "native-ui-offline": job("native-ui-offline", "ui_offline"),
-    "native-ui-win": job("native-ui-win", "ui_win", pr_output="ui_win_pr", only_aliases=("browser-win",)),
-    "browser-mac": job("browser-mac", "browser", "pull_request"),
-    "browser-win": job("browser-win", "browser", "pull_request"),
+    "native-ui-win": job("native-ui-win", "ui_win", pr_output="ui_win_pr", only_aliases=("browser-win", "sync-five-scopes-win")),
+    "browser-mac": job("browser-mac", "browser", "pull_request", only_aliases=("sync-five-scopes-mac",)),
+    "browser-win": job("browser-win", "browser", "pull_request", only_aliases=("sync-five-scopes-win",)),
     "patch-cold-check": job("patch-cold-check", "patch_cold"),
     "mobile": job("mobile", "mobile"),
 }
@@ -88,7 +90,7 @@ def judge(needs, event, schedule_cron=""):
         bad(f"unknown event {event!r}")
     if event != "workflow_dispatch" and only_job:
         bad(f"{event} must not set only_job={only_job!r}")
-    if event == "workflow_dispatch" and only_job and only_job not in JOBS:
+    if event == "workflow_dispatch" and only_job and only_job not in JOBS and only_job not in ONLY_JOB_MODES:
         bad(f"workflow_dispatch unknown only_job={only_job!r}")
     if event == "schedule":
         if schedule_cron == "47 */4 * * *":
