@@ -145,6 +145,7 @@ class ZanSyncCoordinator
                        base::DictValue applied_patch);
   void OnScopeOffWriteSettled();
 
+  void InvalidateLocalReads();
   void RefreshLocalStateAsync();
   void RefreshOAuthConfiguredAsync();
   void OnOAuthConfiguredLoaded(bool configured);
@@ -276,6 +277,7 @@ class ZanSyncCoordinator
   base::OneShotTimer adapter_warmup_timer_;
 
   std::shared_ptr<std::atomic<bool>> active_op_cancel_;
+  std::shared_ptr<std::atomic<bool>> local_read_active_;
   std::optional<uint64_t> active_op_export_sync_rev_;
   std::string active_op_scopes_csv_;
   RpcCallback active_op_cb_;

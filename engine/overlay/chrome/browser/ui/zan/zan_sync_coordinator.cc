@@ -259,6 +259,7 @@ ZanSyncCoordinator::~ZanSyncCoordinator() {
   if (active_op_cancel_) {
     active_op_cancel_->store(true, std::memory_order_release);
   }
+  InvalidateLocalReads();
   timer_.Stop();
   ResetAdapterWarmupState();
   ResetScopeAdapters();
@@ -412,6 +413,7 @@ void ZanSyncCoordinator::OnProfileWillBeDestroyed(Profile* /*profile*/) {
   if (active_op_cancel_) {
     active_op_cancel_->store(true, std::memory_order_release);
   }
+  InvalidateLocalReads();
   timer_.Stop();
   ResetAdapterWarmupState();
   if (!deleting) {
@@ -639,7 +641,7 @@ void ZanSyncCoordinator::SetFeatureEnabled(bool enabled, RpcCallback callback) {
       active_op_cancel_->store(true, std::memory_order_release);
     }
     ++session_gen_;
-    ++local_read_seq_;
+    InvalidateLocalReads();
     local_state_loaded_ = false;
     other_devices_.clear();
     timer_.Stop();
@@ -868,26 +870,45 @@ void ZanSyncCoordinator::OnOAuthConfiguredLoaded(bool configured) {
   NotifyChanged();
 }
 
+void ZanSyncCoordinator::InvalidateLocalReads() {
+  ++local_read_seq_;
+  if (local_read_active_) {
+    local_read_active_->store(false, std::memory_order_release);
+    local_read_active_.reset();
+  }
+}
+
 void ZanSyncCoordinator::RefreshLocalStateAsync() {
   if (HaltIfProfileDeleted() || in_flight_ || profile_id_.empty() ||
       !IsFeatureActive()) {
     return;
   }
-  const uint64_t seq = ++local_read_seq_;
+  InvalidateLocalReads();
+  const uint64_t seq = local_read_seq_;
+  auto active_guard = std::make_shared<std::atomic<bool>>(true);
+  local_read_active_ = active_guard;
   base::ThreadPool::PostTaskAndReplyWithResult(
       FROM_HERE,
       {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
        base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
       base::BindOnce(
           [](base::FilePath udd, base::FilePath ed, std::string pid, bool en,
-             bool allow_avatar) {
+             std::shared_ptr<std::atomic<bool>> active) {
             SyncRunResult res;
-            res.status = ReadSyncStatusBlocking(udd, ed, pid, en, allow_avatar);
+            if (!active || !active->load(std::memory_order_acquire)) {
+              return res;
+            }
+            res.status = ReadSyncStatusBlocking(
+                udd, ed, pid, en,
+                /*allow_avatar_read=*/active->load(std::memory_order_acquire));
+            if (!active->load(std::memory_order_acquire)) {
+              return res;
+            }
             res.inbox = ReadSyncInboxBlocking(udd, pid);
             return res;
           },
           GetZanUserDataDir(), GetZanExecutableDir(), profile_id_,
-          EffectivePrefs().enabled, IsFeatureActive()),
+          EffectivePrefs().enabled, std::move(active_guard)),
       base::BindOnce(&ZanSyncCoordinator::OnLocalStateLoaded,
                      weak_factory_.GetWeakPtr(), seq));
 }
@@ -898,6 +919,7 @@ void ZanSyncCoordinator::OnLocalStateLoaded(uint64_t seq,
       !IsFeatureActive()) {
     return;
   }
+  local_read_active_.reset();
   const SyncPrefs eff = EffectivePrefs();
   local_state_loaded_ = true;
   oauth_configured_ = result.status.configured;
@@ -998,7 +1020,7 @@ void ZanSyncCoordinator::StartOperation(std::string subcommand,
   in_flight_extensions_gen_ = extensions_adapter_gen_;
   active_op_scopes_csv_ = ComputeEnabledScopesCsv(EffectivePrefs());
   active_op_cb_ = std::move(callback);
-  ++local_read_seq_;
+  InvalidateLocalReads();
   timer_.Stop();
   const uint64_t op_gen = session_gen_;
   NotifyChanged();
@@ -1427,7 +1449,7 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
 
 void ZanSyncCoordinator::FinishOperation(bool ok,
                                          std::optional<base::Value> payload) {
-  ++local_read_seq_;
+  InvalidateLocalReads();
   in_flight_ = false;
   active_op_is_logout_ = false;
   active_op_is_login_ = false;
@@ -1850,6 +1872,7 @@ void ZanSyncCoordinator::HaltForProfileDeletion() {
   if (active_op_cancel_) {
     active_op_cancel_->store(true, std::memory_order_release);
   }
+  InvalidateLocalReads();
   timer_.Stop();
   ResetAdapterWarmupState();
   ResetScopeAdapters();

@@ -40,7 +40,6 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
-#include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_sync_boost_policy.h"
@@ -828,9 +827,13 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   if (reader_thread.joinable()) {
     reader_thread.join();
   }
+  const auto allow_avatar_now = [&]() {
+    return can_read_avatar &&
+           !(cancel_flag && cancel_flag->load(std::memory_order_acquire));
+  };
   if (timed_out) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(
-        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+        user_data_dir, exe_dir, valid_profile, enabled, allow_avatar_now());
     const int timeout_secs = static_cast<int>(effective_timeout.InSeconds());
     SyncStatusInfo to = BuildSyncTimeoutStatus(disk, subcommand, timeout_secs);
     const base::FilePath sync_dir =
@@ -856,7 +859,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
   if (aborted) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(
-        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+        user_data_dir, exe_dir, valid_profile, enabled, allow_avatar_now());
     SyncStatusInfo ab = disk;
     ab.state = "error";
     ab.message = "Sign-in could not be completed.";
@@ -872,7 +875,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
           : enabled;
   SyncStatusInfo updated = ReadSyncStatusBlocking(
       user_data_dir, exe_dir, valid_profile, effective_enabled,
-      can_read_avatar);
+      allow_avatar_now());
   if (exit_code != 0) {
     updated = NormalizeNonZeroExitStatus(subcommand, std::move(updated));
   }
