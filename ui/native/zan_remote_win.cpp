@@ -13,12 +13,14 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "iv_remote.h"
 #include "iv_webview.h"
 #include "zan_remote_win_api.h"
+#include "zan_remote_win_attach_policy.h"
 
 #define ZAN_REMOTE
 extern "C" {
@@ -131,7 +133,9 @@ int win_attach_ex(const char* kind, uint32_t len, int clear, int flags,
       (flags & ~(ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH))) {
     return -1;
   }
-  const int sid = zan_invar_attach_ex(kind, len, clear, flags, table, ctx);
+  const int effective_clear =
+      zan::ResolveWinRemoteEffectiveClearBg(std::string_view(kind, len), clear);
+  const int sid = zan_invar_attach_ex(kind, len, effective_clear, flags, table, ctx);
   if (sid > 0 && sid < ZAN_MAX_SURFACES) {
     if (table && table->on_unhandled_key &&
         (table->host_flags & ZAN_INVAR_HOST_FLAG_UNHANDLED_KEY_CONSUMES) != 0u) {
@@ -141,7 +145,7 @@ int win_attach_ex(const char* kind, uint32_t len, int clear, int flags,
     g_surfaces[sid].active = 1;
     g_surfaces[sid].instance_id = ++g_next_instance_id;
     g_surfaces[sid].overlay = (len == 7 && memcmp(kind, "overlay", 7) == 0);
-    g_surfaces[sid].clear_bg = (clear == 1) ? 1 : 0;
+    g_surfaces[sid].clear_bg = zan::NormalizeWinRemoteClearBgFlag(effective_clear);
   }
   return sid;
 }
@@ -594,7 +598,7 @@ int zan_remote_set_backdrop_rect(int wid, int side, double x, double y, double w
   if (!(w > 0.0 && h > 0.0)) {
     return g_set_backdrop_rect(g_backdrop_ctx, wid, side, 0.0, 0.0, 0.0, 0.0, 0.0);
   }
-  if (!g_surfaces[wid].clear_bg) return 0;
+  if (!zan::WinRemoteAllowsBackdropRect(g_surfaces[wid].clear_bg, w, h)) return 0;
   return g_set_backdrop_rect(g_backdrop_ctx, wid, side, x, y, w, h, radius);
 }
 
