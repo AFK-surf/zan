@@ -13,17 +13,22 @@
 #include "base/callback_list.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/power_monitor/power_observer.h"
 #include "base/scoped_observation.h"
 #include "base/supports_user_data.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_observer.h"
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/zan/zan_sync_bookmarks.h"
 #include "chrome/browser/ui/zan/zan_sync_data.h"
+#include "chrome/browser/ui/zan/zan_sync_extensions.h"
+#include "chrome/browser/ui/zan/zan_sync_history.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_scheduler.h"
 #include "net/base/network_change_notifier.h"
@@ -104,9 +109,11 @@ class ZanSyncCoordinator
     bool cancelled = false;
     bool outbox_written = false;
     bool inbox_spaces_error = false;
+    bool delete_remote_committed = false;
     uint64_t built_dirty_seq = 0;
     SyncStatusInfo status;
     SyncInboxInfo inbox;
+    SyncInboxData inbox_data;
     std::optional<base::DictValue> inbox_spaces_patch;
   };
 
@@ -148,6 +155,15 @@ class ZanSyncCoordinator
                       bool confirm,
                       std::string expected_email,
                       RpcCallback callback);
+  void OnHistorySeedReady(uint64_t op_gen,
+                          uint64_t sync_epoch,
+                          uint64_t snap_seq);
+  void ContinueBuildOutbox(uint64_t op_gen,
+                           uint64_t sync_epoch,
+                           uint64_t snap_seq);
+  void PopulateAdapterOutboxInputs(const SyncPrefs& eff,
+                                   int64_t now_ms,
+                                   SyncStoreSnapshotInput& input);
   void OnOutboxStoreRead(uint64_t op_gen,
                          uint64_t sync_epoch,
                          uint64_t snap_seq,
@@ -175,6 +191,25 @@ class ZanSyncCoordinator
                      std::string error,
                      base::DictValue applied_patch,
                      bool resync_needed);
+  void ApplyPostSyncSuccess(uint64_t op_gen,
+                            int64_t now_ms,
+                            SyncRunResult& result);
+  scoped_refptr<base::SequencedTaskRunner> EnsureAdapterIoRunner();
+  bool HasAdapterStateError() const;
+  void VerifyOrCleanAdapterOwnerAsync(std::string account_email,
+                                      base::OnceClosure on_done = {});
+  void OnAdapterOwnerVerified(uint64_t op_gen,
+                              std::string norm_email,
+                              base::OnceClosure on_done,
+                              bool ok);
+  void ApplyDesiredScopeAdapters(SyncAdapterDesiredSet desired);
+  void InvalidateAdapterOwner();
+  void ReconcileScopeAdapters();
+  void ResetScopeAdapters();
+  void ScheduleAdapterWarmupCheck();
+  void OnAdapterWarmupTimerFired();
+  void ResetAdapterWarmupState();
+  void OnScopeAdapterChanged(SyncDirtyKind kind, bool SyncPrefs::*scope_flag);
   void FinishOperation(bool ok,
                        std::optional<base::Value> payload = std::nullopt);
   void OnSharedStoreChanged(uintptr_t origin_id,
@@ -212,7 +247,33 @@ class ZanSyncCoordinator
   uint64_t session_gen_ = 0;
   uint64_t dirty_seq_ = 1;
   uint64_t outbox_built_dirty_seq_ = 0;
+  uint64_t in_flight_history_seq_ = 0;
+  uint64_t history_adapter_gen_ = 0;
+  uint64_t bookmarks_adapter_gen_ = 0;
+  uint64_t extensions_adapter_gen_ = 0;
+  uint64_t in_flight_history_gen_ = 0;
+  uint64_t in_flight_bookmarks_gen_ = 0;
+  uint64_t in_flight_extensions_gen_ = 0;
+  SyncScopeMask in_flight_requested_scopes_;
   size_t pending_scope_off_writes_ = 0;
+  bool awaiting_history_seed_ = false;
+  uint64_t awaiting_history_seed_op_gen_ = 0;
+  uint64_t awaiting_history_seed_sync_epoch_ = 0;
+  uint64_t awaiting_history_seed_snap_seq_ = 0;
+  bool deferred_bookmarks_export_ = false;
+  bool deferred_extensions_export_ = false;
+  int adapter_warmup_retries_ = 0;
+  bool adapter_owner_verified_ = false;
+  bool adapter_cleanup_in_flight_ = false;
+  bool adapter_cleanup_failed_ = false;
+  std::string verified_adapter_owner_email_;
+  std::string in_flight_account_email_;
+
+  scoped_refptr<base::SequencedTaskRunner> adapter_io_runner_;
+  std::unique_ptr<ZanSyncHistoryAdapter> history_adapter_;
+  std::unique_ptr<ZanSyncBookmarksAdapter> bookmarks_adapter_;
+  std::unique_ptr<ZanSyncExtensionsAdapter> extensions_adapter_;
+  base::OneShotTimer adapter_warmup_timer_;
 
   std::shared_ptr<std::atomic<bool>> active_op_cancel_;
   std::optional<uint64_t> active_op_export_sync_rev_;

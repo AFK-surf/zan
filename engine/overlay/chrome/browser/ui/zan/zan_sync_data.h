@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "base/files/file_path.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
 
@@ -29,6 +31,7 @@ struct SyncStoreSnapshotInput {
   ~SyncStoreSnapshotInput();
 
   std::string profile_id;
+  std::string account_email;
   std::string device_id;
   std::string device_name;
   std::string app_version;
@@ -44,7 +47,41 @@ struct SyncStoreSnapshotInput {
   base::DictValue global_tombstones;
   base::DictValue profile_tombstones;
   std::vector<SyncOpenTabInput> open_tabs;
+  // Optional adapter exports (omitted when disabled or not yet loaded).
+  std::optional<base::ListValue> history_visits;
+  std::optional<base::ListValue> history_deletes;
+  std::optional<base::DictValue> bookmarks;
+  std::optional<base::DictValue> extensions;
 };
+
+struct SyncInboxData {
+  SyncInboxData();
+  SyncInboxData(SyncInboxData&&);
+  SyncInboxData& operator=(SyncInboxData&&);
+  ~SyncInboxData();
+
+  bool ok = true;
+  std::string error;
+  SyncScopeMask synced_scopes;
+  std::vector<OtherDeviceInfo> other_devices;
+  bool has_spaces = false;
+  bool has_history_visits = false;
+  bool has_history_deletes = false;
+  bool has_bookmarks = false;
+  bool has_extensions = false;
+  base::DictValue spaces;
+  base::ListValue history_visits;
+  base::ListValue history_deletes;
+  base::DictValue bookmarks;
+  base::DictValue extensions;
+};
+
+SyncInboxData ParseSyncInboxData(const base::DictValue& root,
+                                 bool strict = false);
+
+// Single-read strict parser for `sync` success paths (16 MiB cap).
+SyncInboxData ReadSyncInboxStrictBlocking(const base::FilePath& user_data_dir,
+                                          std::string_view profile_id);
 
 // Collects open tabs across all normal windows belonging to `profile`'s
 // original Profile (returns empty for OTR / Guest / System / shutting-down

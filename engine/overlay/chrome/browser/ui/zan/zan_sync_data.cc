@@ -8,6 +8,9 @@
 #include <utility>
 #include <vector>
 
+#include "base/containers/span.h"
+#include "base/files/file.h"
+#include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
@@ -601,6 +604,8 @@ std::string BuildSyncOutboxJson(const SyncStoreSnapshotInput& input) {
   base::DictValue root;
   const char* platform = CurrentSyncPlatformName();
   const int64_t now_ms = SafePositiveInt64(input.now_ms);
+  const std::string norm_email = NormalizeSyncAccountEmail(input.account_email);
+  if (!norm_email.empty()) root.Set("account_email", norm_email);
 
   base::DictValue meta;
   meta.Set("schema_version", 1);
@@ -666,9 +671,246 @@ std::string BuildSyncOutboxJson(const SyncStoreSnapshotInput& input) {
     root.Set("spaces", std::move(spaces_doc));
   }
 
+  if (input.prefs.history) {
+    if (input.history_visits) root.Set("history_visits", input.history_visits->Clone());
+    if (input.history_deletes) root.Set("history_deletes", input.history_deletes->Clone());
+  }
+  if (input.prefs.bookmarks && input.bookmarks) root.Set("bookmarks", input.bookmarks->Clone());
+  if (input.prefs.extensions && input.extensions) root.Set("extensions", input.extensions->Clone());
+
   std::optional<std::string> out = base::WriteJsonWithOptions(
       root, base::OPTIONS_OMIT_DOUBLE_TYPE_PRESERVATION);
   return out.value_or(std::string());
+}
+
+SyncInboxData::SyncInboxData() = default;
+SyncInboxData::SyncInboxData(SyncInboxData&&) = default;
+SyncInboxData& SyncInboxData::operator=(SyncInboxData&&) = default;
+SyncInboxData::~SyncInboxData() = default;
+
+namespace {
+
+constexpr size_t kMaxSyncInboxDataJsonBytes = 16 * 1024 * 1024;
+
+bool IsExactInt64Min(const base::Value* v, int64_t min_val) {
+  if (!v || (!v->is_int() && !v->is_double())) return false;
+  const auto n = SafeExactInt64(v->GetDouble());
+  return n && *n >= min_val;
+}
+
+bool IsReqUtf8(const base::DictValue& d, std::string_view k) {
+  const std::string* s = d.FindString(k);
+  return s && base::IsStringUTF8(*s);
+}
+
+bool IsOptUtf8(const base::DictValue& d, std::string_view k, bool allow_null) {
+  const base::Value* v = d.Find(k);
+  return !v || (allow_null && v->is_none()) ||
+         (v->is_string() && base::IsStringUTF8(v->GetString()));
+}
+
+bool IsOptInt64(const base::DictValue& d, std::string_view k, bool allow_null,
+                int64_t min_val) {
+  const base::Value* v = d.Find(k);
+  return !v || (allow_null && v->is_none()) || IsExactInt64Min(v, min_val);
+}
+
+bool ParseSyncedScopesList(const base::ListValue& list, SyncScopeMask* out) {
+  SyncScopeMask mask;
+  for (const base::Value& item : list) {
+    if (!item.is_string() || !base::IsStringUTF8(item.GetString())) return false;
+    const std::string& s = item.GetString();
+    if (s == "tabs") mask.tabs = true;
+    else if (s == "history") mask.history = true;
+    else if (s == "spaces") mask.spaces = true;
+    else if (s == "bookmarks") mask.bookmarks = true;
+    else if (s == "extensions") mask.extensions = true;
+  }
+  *out = mask;
+  return true;
+}
+
+bool ValidateInboxOtherDevices(const base::ListValue& list) {
+  for (const base::Value& item : list) {
+    const base::DictValue* d = item.GetIfDict();
+    const base::ListValue* tabs = d ? d->FindList("tabs") : nullptr;
+    if (!d || !IsReqUtf8(*d, "device_id") || !IsReqUtf8(*d, "device_name") ||
+        !IsReqUtf8(*d, "platform") || !IsExactInt64Min(d->Find("updated_at_ms"), 0) ||
+        !tabs) {
+      return false;
+    }
+    for (const base::Value& tab_val : *tabs) {
+      const base::DictValue* t = tab_val.GetIfDict();
+      if (!t || !IsReqUtf8(*t, "url") || !IsReqUtf8(*t, "title") ||
+          !IsExactInt64Min(t->Find("updated_at_ms"), 0)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool ValidateInboxSpacesShape(const base::DictValue& doc) {
+  if (!IsExactInt64Min(doc.Find("updated_at_ms"), 0)) return false;
+  for (const char* k : {"spaces", "favorites", "folders", "pinnedTabs",
+                        "archivedTabs", "boosts"}) {
+    const base::ListValue* list = doc.FindList(k);
+    if (!list) return false;
+    for (const base::Value& item : *list) {
+      const base::DictValue* d = item.GetIfDict();
+      if (!d || !HasTrimmedNonEmptyString(*d, "id") || !IsReqUtf8(*d, "id")) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool ValidateInboxHistoryVisits(const base::ListValue& list) {
+  for (const base::Value& item : list) {
+    const base::DictValue* d = item.GetIfDict();
+    if (!d || !IsReqUtf8(*d, "url") || !IsReqUtf8(*d, "title") ||
+        !IsReqUtf8(*d, "visit_id") || !IsExactInt64Min(d->Find("visited_at_ms"), 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateInboxHistoryDeletes(const base::ListValue& list) {
+  for (const base::Value& item : list) {
+    const base::DictValue* d = item.GetIfDict();
+    if (!d || !IsReqUtf8(*d, "url") ||
+        !IsExactInt64Min(d->Find("deleted_at_ms"), 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateInboxBookmarksDoc(const base::DictValue& doc) {
+  const base::ListValue* list = doc.FindList("bookmarks");
+  if (!IsExactInt64Min(doc.Find("updated_at_ms"), 0) || !list) return false;
+  for (const base::Value& item : *list) {
+    const base::DictValue* d = item.GetIfDict();
+    if (!d || !HasTrimmedNonEmptyString(*d, "id") || !IsReqUtf8(*d, "id") ||
+        !IsOptInt64(*d, "updated_at_ms", false, 0) ||
+        !IsOptInt64(*d, "deleted_at_ms", true, 1) ||
+        !IsOptInt64(*d, "order", true, -9007199254740991LL) ||
+        !IsOptUtf8(*d, "title", false) || !IsOptUtf8(*d, "url", true) ||
+        !IsOptUtf8(*d, "parent_id", true)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateInboxExtensionsDoc(const base::DictValue& doc) {
+  const base::ListValue* list = doc.FindList("extensions");
+  if (!IsExactInt64Min(doc.Find("updated_at_ms"), 0) || !list) return false;
+  for (const base::Value& item : *list) {
+    const base::DictValue* d = item.GetIfDict();
+    const base::Value* ev = d ? d->Find("enabled") : nullptr;
+    if (!d || !HasTrimmedNonEmptyString(*d, "id") || !IsReqUtf8(*d, "id") ||
+        !IsOptInt64(*d, "updated_at_ms", false, 0) ||
+        !IsOptInt64(*d, "deleted_at_ms", true, 1) || (ev && !ev->is_bool())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+SyncInboxData ParseSyncInboxData(const base::DictValue& root, bool strict) {
+  SyncInboxData out;
+  auto fail = [&](const char* err) {
+    out.ok = false;
+    out.error = err;
+    return std::move(out);
+  };
+  if (strict && !IsExactInt64Min(root.Find("updated_at_ms"), 0)) {
+    return fail("inbox_invalid_updated_at_ms");
+  }
+  if (const base::Value* ss = root.Find("synced_scopes")) {
+    const base::ListValue* list = ss->GetIfList();
+    if (!list || !ParseSyncedScopesList(*list, &out.synced_scopes)) {
+      return fail("inbox_invalid_synced_scopes");
+    }
+  } else if (strict) {
+    return fail("inbox_missing_synced_scopes");
+  }
+  if (strict) {
+    const base::ListValue* od = root.FindList("other_devices");
+    if (!od || !ValidateInboxOtherDevices(*od)) {
+      return fail("inbox_invalid_other_devices");
+    }
+  }
+  auto check_dict = [&](const char* key, bool (*fn)(const base::DictValue&),
+                        bool& has, base::DictValue& dst) -> bool {
+    const base::Value* v = root.Find(key);
+    if (!v) return !strict;
+    const base::DictValue* d = v->GetIfDict();
+    if (!d || !fn(*d)) return false;
+    has = true;
+    dst = d->Clone();
+    return true;
+  };
+  auto check_list = [&](const char* key, bool (*fn)(const base::ListValue&),
+                        bool& has, base::ListValue& dst) -> bool {
+    const base::Value* v = root.Find(key);
+    if (!v) return !strict;
+    const base::ListValue* l = v->GetIfList();
+    if (!l || !fn(*l)) return false;
+    has = true;
+    dst = l->Clone();
+    return true;
+  };
+  if (!check_dict("spaces", &ValidateInboxSpacesShape, out.has_spaces, out.spaces))
+    return fail("inbox_invalid_spaces");
+  if (!check_list("history_visits", &ValidateInboxHistoryVisits, out.has_history_visits, out.history_visits))
+    return fail("inbox_invalid_history_visits");
+  if (!check_list("history_deletes", &ValidateInboxHistoryDeletes, out.has_history_deletes, out.history_deletes))
+    return fail("inbox_invalid_history_deletes");
+  if (!check_dict("bookmarks", &ValidateInboxBookmarksDoc, out.has_bookmarks, out.bookmarks))
+    return fail("inbox_invalid_bookmarks");
+  if (!check_dict("extensions", &ValidateInboxExtensionsDoc, out.has_extensions, out.extensions))
+    return fail("inbox_invalid_extensions");
+  return out;
+}
+
+SyncInboxData ReadSyncInboxStrictBlocking(const base::FilePath& user_data_dir,
+                                          std::string_view profile_id) {
+  SyncInboxData res;
+  res.ok = false;
+  auto fail = [&](const char* e) {
+    res.error = e;
+    return std::move(res);
+  };
+  const std::string slug = MapProfileDirToSyncSlug(profile_id);
+  if (user_data_dir.empty() || slug.empty()) return fail("invalid_profile");
+  const base::FilePath inbox_path = user_data_dir.AppendASCII("sync")
+                                        .AppendASCII("profiles")
+                                        .AppendASCII(slug)
+                                        .AppendASCII("inbox.json");
+  base::File file(inbox_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!file.IsValid()) return fail("inbox_unreadable");
+  const int64_t length = file.GetLength();
+  if (length <= 0 || length > static_cast<int64_t>(kMaxSyncInboxDataJsonBytes))
+    return fail(length == 0 ? "inbox_empty" : "inbox_read_failed");
+  std::string raw(static_cast<size_t>(length), '\0');
+  if (!file.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(raw)))
+    return fail("inbox_read_failed");
+  if (!IsSafeSyncJsonPayload(raw)) return fail("inbox_unsafe_payload");
+  std::optional<base::DictValue> root =
+      base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
+  if (!root) return fail("inbox_invalid_json");
+  SyncInboxData parsed = ParseSyncInboxData(*root, /*strict=*/true);
+  if (parsed.ok) {
+    parsed.other_devices =
+        std::move(ParseOtherDevicesFromInboxJson(raw).other_devices);
+  }
+  return parsed;
 }
 
 namespace {
