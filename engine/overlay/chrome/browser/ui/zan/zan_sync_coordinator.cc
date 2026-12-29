@@ -1121,6 +1121,15 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
               res.cancelled = true;
               return res;
             }
+            std::string loopback_err;
+            if (!ValidateLoopbackSyncOverrideForCurrentProcess(
+                    udd, nullptr, &loopback_err)) {
+              res.status = ReadSyncStatusBlocking(udd, ed, pid, en);
+              res.status.state = "error";
+              res.status.message = loopback_err;
+              res.status.last_error_offline = false;
+              return res;
+            }
             if (sub == "sync" && !outbox.empty()) {
               if (!WriteSyncOutboxBlocking(udd, pid, outbox)) {
                 res.status = ReadSyncStatusBlocking(udd, ed, pid, en);

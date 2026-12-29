@@ -1201,6 +1201,74 @@ inline SyncStatusInfo NormalizeNonZeroExitStatus(std::string_view subcommand,
   return updated;
 }
 
+// Strict loopback-only endpoint validator for test/mock sync overrides.
+// Allows ONLY exact numeric loopback literals `http://127.0.0.1:<port>[/path]`
+// or `http://[::1]:<port>[/path]` with port in 1..65535 (no leading zero),
+// no `userinfo@`, no `?`/`#`/`\`, and no whitespace or control characters.
+inline bool ValidateLoopbackEndpointUrl(std::string_view raw) {
+  constexpr std::string_view kHttp = "http://";
+  constexpr std::string_view kIpv4 = "127.0.0.1:";
+  constexpr std::string_view kIpv6 = "[::1]:";
+  if (raw.size() <= kHttp.size() || raw.substr(0, kHttp.size()) != kHttp) {
+    return false;
+  }
+  for (unsigned char c : raw) {
+    if (c <= 0x20u || c >= 0x7Fu || c == '@' || c == '?' || c == '#' ||
+        c == '\\') {
+      return false;
+    }
+  }
+  std::string_view rest = raw.substr(kHttp.size());
+  if (rest.size() > kIpv4.size() && rest.substr(0, kIpv4.size()) == kIpv4) {
+    rest.remove_prefix(kIpv4.size());
+  } else if (rest.size() > kIpv6.size() &&
+             rest.substr(0, kIpv6.size()) == kIpv6) {
+    rest.remove_prefix(kIpv6.size());
+  } else {
+    return false;
+  }
+  const size_t slash = rest.find('/');
+  const std::string_view port_sv =
+      slash == std::string_view::npos ? rest : rest.substr(0, slash);
+  if (port_sv.empty() || port_sv.size() > 5 || port_sv[0] == '0') {
+    return false;
+  }
+  uint32_t port = 0;
+  for (char ch : port_sv) {
+    if (ch < '0' || ch > '9') return false;
+    port = port * 10u + static_cast<uint32_t>(ch - '0');
+  }
+  return port >= 1u && port <= 65535u;
+}
+
+inline std::string NormalizeLoopbackBaseUrl(std::string_view raw) {
+  if (!ValidateLoopbackEndpointUrl(raw)) return {};
+  while (!raw.empty() && raw.back() == '/') raw.remove_suffix(1);
+  return ValidateLoopbackEndpointUrl(raw) ? std::string(raw) : std::string();
+}
+
+// Pure identity-based isolation gate for loopback sync override.
+// Requires switch and effective dirs to resolve (`kFound`) to the exact same
+// OS file identity, and the platform default dir to either be `kNotFound` or
+// resolve (`kFound`) to a distinct identity. Any `kError` fails closed.
+inline bool IsIsolatedLoopbackDirIdentity(bool sw_found,
+                                          bool eff_found,
+                                          bool sw_same_as_eff,
+                                          bool def_found,
+                                          bool def_not_found,
+                                          bool def_same_as_eff) {
+  if (!sw_found || !eff_found || !sw_same_as_eff) return false;
+  return def_not_found || (def_found && !def_same_as_eff);
+}
+
+inline std::string ResolveLoopbackBaseUrlForBuild(
+    std::string_view raw,
+    bool is_official_build,
+    bool is_isolated_user_data_dir) {
+  if (is_official_build || !is_isolated_user_data_dir) return {};
+  return NormalizeLoopbackBaseUrl(raw);
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_POLICY_H_

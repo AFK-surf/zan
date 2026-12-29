@@ -28,12 +28,50 @@ test "pkce_s256_rfc7636_vector" {
 test "loopback_and_https_url_validation" {
   assert(validate_endpoint_url("https://www.googleapis.com/drive/v3") == Ok(false), "https allowed")
   assert(validate_endpoint_url("http://127.0.0.1:8080/token") == Ok(true), "127.0.0.1 allowed")
-  assert(validate_endpoint_url("http://localhost:9000/auth") == Ok(true), "localhost allowed")
   assert(validate_endpoint_url("http://[::1]:9000/drive/v3") == Ok(true), "[::1] allowed")
+  assert(validate_endpoint_url("http://127.0.0.1:8080/about?fields=user") == Ok(true), "runtime query allowed")
+  assert(validate_endpoint_url("http://localhost:9000/auth").is_err(), "localhost rejected")
   assert(validate_endpoint_url("http://example.com/token").is_err(), "non-loopback http rejected")
   assert(validate_endpoint_url("http://127.0.0.2:8080/token").is_err(), "non-127.0.0.1 rejected")
   assert(validate_endpoint_url("ftp://example.com/file").is_err(), "ftp rejected")
   assert(validate_endpoint_url("https://user:pass@example.com/drive").is_err(), "userinfo rejected")
+
+  // Strict loopback override validator positive boundary cases
+  assert(validate_loopback_endpoint_url("http://127.0.0.1:1").is_ok(), "min port 1")
+  assert(validate_loopback_endpoint_url("http://127.0.0.1:65535/drive/v3").is_ok(), "max port 65535")
+  assert(validate_loopback_endpoint_url("http://[::1]:1").is_ok(), "ipv6 min port 1")
+  assert(validate_loopback_endpoint_url("http://[::1]:65535/oauth2/token").is_ok(), "ipv6 max port 65535")
+
+  // Strict loopback override validator adversarial rejections
+  let bad = [
+    "",
+    "http://localhost:8080",
+    "http://localhost:8080/drive/v3",
+    "http://0.0.0.0:8080",
+    "http://127.0.0.2:8080",
+    "http://[::ffff:127.0.0.1]:8080",
+    "http://[::2]:8080",
+    "http://127.0.0.1.evil.com:8080",
+    "http://127.0.0.1@evil.com:8080",
+    "http://user:pass@127.0.0.1:8080",
+    "http://[::1].evil.com:8080",
+    "http://127.0.0.1.:8080",
+    "https://127.0.0.1:8080",
+    "https://[::1]:8080",
+    "http://127.0.0.1",
+    "http://127.0.0.1:",
+    "http://127.0.0.1:0",
+    "http://127.0.0.1:08080",
+    "http://127.0.0.1:65536",
+    "http://127.0.0.1:8080?x=1",
+    "http://127.0.0.1:8080#frag",
+    "http://127.0.0.1:8080/a b",
+    "http://127.0.0.1:8080/a\r\nb",
+    "http://127.0.0.1:8080/a\\b",
+  ]
+  for u in bad {
+    assert(validate_loopback_endpoint_url(u).is_err(), "must reject: " + u)
+  }
 }
 
 test "status_messages_have_zero_technical_jargon" {

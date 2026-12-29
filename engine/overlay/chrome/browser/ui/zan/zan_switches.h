@@ -21,6 +21,7 @@ inline constexpr char kZanRemoteLibSwitch[] = "zan-remote-lib";
 inline constexpr char kZanRailInPlaceDevSwitch[] = "zan-rail-in-place-dev";
 inline constexpr char kDisableZanRailInPlaceSwitch[] =
     "disable-zan-rail-in-place";
+inline constexpr char kZanSyncLoopbackBaseSwitch[] = "zan-sync-loopback-base";
 inline constexpr int kZanShellViewId = 0x5A414E01;
 inline constexpr int kZanEmptyNtpHostViewId = 0x5A414E07;
 inline constexpr int kZanCompactTopbarHeight = 34;

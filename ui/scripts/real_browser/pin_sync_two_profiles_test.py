@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for `pin_sync_two_profiles.py` store isolation & fixture helpers."""
+"""Unit tests for `pin_sync_two_profiles.py` and MockGoogleState two-account checks."""
 
 import json
 from pathlib import Path
@@ -54,12 +54,212 @@ class PinSyncTwoProfilesTest(unittest.TestCase):
                 root, "Default", "Profile 1", pin_a_id, url_a, url_b
             )
 
-    def test_fixture_server_serves_profile_pages(self):
+    def test_fixture_and_mock_google_two_account_servers(self):
         with probe.two_profile_fixture_server() as (url_a, url_b):
             body_a = urllib.request.urlopen(url_a, timeout=5).read().decode("utf-8")
             body_b = urllib.request.urlopen(url_b, timeout=5).read().decode("utf-8")
             self.assertIn(probe.TITLE_A, body_a)
             self.assertIn(probe.TITLE_B, body_b)
+
+        with probe.mock_google_sync_server() as (base_url, state, _mod):
+            fid_a = state.add_file(
+                "zan_profile_a.json", b'{"pins":["a"]}', email="a@example.com"
+            )
+            fid_b = state.add_file(
+                "zan_profile_b.json", b'{"pins":["b"]}', email="b@example.com"
+            )
+            self.assertNotEqual(fid_a, fid_b)
+            self.assertIn(fid_a, state.account_files("a@example.com"))
+            self.assertNotIn(fid_b, state.account_files("a@example.com"))
+            self.assertIn(fid_b, state.account_files("b@example.com"))
+            self.assertTrue(base_url.startswith("http://127.0.0.1:"))
+
+        argv = probe.zan_sync_mock_cli_args(
+            "/bin/zan-sync",
+            "http://127.0.0.1:8080",
+            Path("/tmp/d"),
+            "default",
+            Path("/tmp/k"),
+        )
+        self.assertIn("--token-url", argv)
+        self.assertIn("--api-base", argv)
+        self.assertIn("--upload-base", argv)
+        self.assertEqual(
+            probe.validate_loopback_base_url("http://127.0.0.1:8080/"),
+            "http://127.0.0.1:8080",
+        )
+        self.assertEqual(
+            probe.validate_loopback_base_url("http://[::1]:65535"),
+            "http://[::1]:65535",
+        )
+        for bad in (
+            "http://localhost:8080",
+            "https://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8080?x=1",
+        ):
+            with self.assertRaises(ValueError):
+                probe.validate_loopback_base_url(bad)
+
+    def test_with_mock_google_requires_existing_zan_sync_bin(self):
+        with self.assertRaises(ValueError):
+            probe.run_real_browser_probe(
+                "/nonexistent/zan", "", with_mock_google=True, zan_sync_bin=""
+            )
+        with self.assertRaises(ValueError):
+            probe.run_real_browser_probe(
+                "/nonexistent/zan",
+                "",
+                with_mock_google=True,
+                zan_sync_bin="/nonexistent/zan-sync",
+            )
+
+    def test_verify_mock_google_spaces_isolation_strict_checks(self):
+        url_a = "http://127.0.0.1:1/p1-pin"
+        url_b = "http://127.0.0.1:1/p2-pin"
+        with probe.mock_google_sync_server() as (_base_url, state, _mod):
+            # Missing uploads -> fail closed
+            with self.assertRaises(AssertionError):
+                probe.verify_mock_google_spaces_isolation(
+                    state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
+                )
+            # Valid exact v1/devices/<id>/spaces.json with unique positive deleted_at_ms
+            state.add_file(
+                "v1/devices/dev-a/spaces.json",
+                json.dumps(
+                    {"pinnedTabs": [{"id": "pin-a", "deleted_at_ms": 1700000000000}]}
+                ).encode("utf-8"),
+                email="a@example.com",
+            )
+            state.add_file(
+                "v1/devices/dev-b/spaces.json",
+                json.dumps(
+                    {"pinnedTabs": [{"id": "pin-b", "url": url_b}]}
+                ).encode("utf-8"),
+                email="b@example.com",
+            )
+            self.assertEqual(
+                probe.verify_mock_google_spaces_isolation(
+                    state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
+                ),
+                (1, 1),
+            )
+            # Cross-account URL leak in a non-spaces file must fail
+            state.add_file(
+                "v1/devices/dev-a/tabs.json",
+                json.dumps({"tabs": [{"url": url_b}]}).encode("utf-8"),
+                email="a@example.com",
+            )
+            with self.assertRaises(AssertionError):
+                probe.verify_mock_google_spaces_isolation(
+                    state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
+                )
+
+    def test_verify_mock_google_rejects_non_positive_tombstone(self):
+        url_a = "http://127.0.0.1:1/p1-pin"
+        url_b = "http://127.0.0.1:1/p2-pin"
+        with probe.mock_google_sync_server() as (_base_url, state, _mod):
+            state.add_file(
+                "v1/devices/dev-a/spaces.json",
+                json.dumps(
+                    {"pinnedTabs": [{"id": "pin-a", "deleted_at_ms": 0}]}
+                ).encode("utf-8"),
+                email="a@example.com",
+            )
+            state.add_file(
+                "v1/devices/dev-b/spaces.json",
+                json.dumps(
+                    {"pinnedTabs": [{"id": "pin-b", "url": url_b}]}
+                ).encode("utf-8"),
+                email="b@example.com",
+            )
+            with self.assertRaises(AssertionError):
+                probe.verify_mock_google_spaces_isolation(
+                    state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
+                )
+
+    def test_historical_cross_account_leak_overwritten_by_clean_tombstone_still_fails(self):
+        url_a = "http://127.0.0.1:1/p1-pin"
+        url_b = "http://127.0.0.1:1/p2-pin"
+        with probe.mock_google_sync_server() as (_base_url, state, _mod):
+            fid_a = state.add_file(
+                "v1/devices/dev-a/spaces.json",
+                json.dumps({"pinnedTabs": [{"id": "pin-b", "url": url_b}]}).encode("utf-8"),
+                email="a@example.com",
+            )
+            state.patch_file(
+                fid_a,
+                json.dumps(
+                    {"pinnedTabs": [{"id": "pin-a", "deleted_at_ms": 1700000000000}]}
+                ).encode("utf-8"),
+                email="a@example.com",
+            )
+            state.add_file(
+                "v1/devices/dev-b/spaces.json",
+                json.dumps({"pinnedTabs": [{"id": "pin-b", "url": url_b}]}).encode("utf-8"),
+                email="b@example.com",
+            )
+            with self.assertRaises(AssertionError):
+                probe.verify_mock_google_spaces_isolation(
+                    state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
+                )
+
+    def test_duplicate_device_spaces_files_rejected(self):
+        url_a = "http://127.0.0.1:1/p1-pin"
+        url_b = "http://127.0.0.1:1/p2-pin"
+        with probe.mock_google_sync_server() as (_base_url, state, _mod):
+            for _ in range(2):
+                state.add_file(
+                    "v1/devices/dev-a/spaces.json",
+                    json.dumps(
+                        {"pinnedTabs": [{"id": "pin-a", "deleted_at_ms": 1700000000000}]}
+                    ).encode("utf-8"),
+                    email="a@example.com",
+                )
+            state.add_file(
+                "v1/devices/dev-b/spaces.json",
+                json.dumps({"pinnedTabs": [{"id": "pin-b", "url": url_b}]}).encode("utf-8"),
+                email="b@example.com",
+            )
+            with self.assertRaises(AssertionError):
+                probe.verify_mock_google_spaces_isolation(
+                    state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
+                )
+
+
+    def test_escaped_json_historical_leak_overwritten_by_v3_tombstone_still_fails(self):
+        url_a = "http://127.0.0.1:1/p1-pin"
+        url_b = "http://127.0.0.1:1/p2-pin"
+        escaped_url_b = "\\u0068ttp://127.0.0.1:1/p2-pin"
+        with probe.mock_google_sync_server() as (_base_url, state, _mod):
+            fid_a = state.add_file(
+                "v1/devices/dev-a/spaces.json",
+                json.dumps({"pinnedTabs": [{"id": "pin-a", "url": url_a}]}).encode("utf-8"),
+                email="a@example.com",
+            )
+            # v2 leaks JSON-escaped url_b; v3 overwrites with clean Account A tombstone.
+            state.patch_file(
+                fid_a,
+                f'{{"pinnedTabs":[{{"id":"pin-x","url":"{escaped_url_b}"}}]}}'.encode("utf-8"),
+                email="a@example.com",
+            )
+            state.patch_file(
+                fid_a,
+                json.dumps(
+                    {"pinnedTabs": [{"id": "pin-a", "deleted_at_ms": 1700000000000}]}
+                ).encode("utf-8"),
+                email="a@example.com",
+            )
+            state.add_file(
+                "v1/devices/dev-b/spaces.json",
+                json.dumps({"pinnedTabs": [{"id": "pin-b", "url": url_b}]}).encode("utf-8"),
+                email="b@example.com",
+            )
+            with self.assertRaises(AssertionError):
+                probe.verify_mock_google_spaces_isolation(
+                    state, "dev-a", "dev-b", "pin-a", "pin-b", url_a, url_b
+                )
 
 
 if __name__ == "__main__":

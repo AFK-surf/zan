@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -984,6 +985,124 @@ void TestSyncRpcAndFailureStatusPolicies() {
         "non-zero exit preserves paused_reauth");
 }
 
+void TestValidateLoopbackEndpointUrl() {
+  // Positive boundary cases
+  Check(zan::ValidateLoopbackEndpointUrl("http://127.0.0.1:1"),
+        "ipv4 min port 1 allowed");
+  Check(zan::ValidateLoopbackEndpointUrl("http://127.0.0.1:65535"),
+        "ipv4 max port 65535 allowed");
+  Check(zan::ValidateLoopbackEndpointUrl("http://127.0.0.1:8080/drive/v3"),
+        "ipv4 with path allowed");
+  Check(zan::ValidateLoopbackEndpointUrl("http://[::1]:1"),
+        "ipv6 min port 1 allowed");
+  Check(zan::ValidateLoopbackEndpointUrl("http://[::1]:65535/oauth2/token"),
+        "ipv6 max port 65535 with path allowed");
+  Check(zan::NormalizeLoopbackBaseUrl("http://127.0.0.1:8080///") ==
+            "http://127.0.0.1:8080",
+        "NormalizeLoopbackBaseUrl strips trailing slashes");
+  Check(zan::NormalizeLoopbackBaseUrl("http://localhost:8080").empty(),
+        "NormalizeLoopbackBaseUrl rejects localhost");
+  // Identity-based loopback dir isolation matrix
+  Check(!zan::IsIsolatedLoopbackDirIdentity(false, true, false, false, true, false),
+        "missing switch dir rejected");
+  Check(!zan::IsIsolatedLoopbackDirIdentity(true, false, false, false, true, false),
+        "missing effective dir rejected");
+  Check(!zan::IsIsolatedLoopbackDirIdentity(true, true, false, false, true, false),
+        "switch != effective identity rejected");
+  Check(!zan::IsIsolatedLoopbackDirIdentity(true, true, true, true, false, true),
+        "effective == default identity rejected");
+  Check(!zan::IsIsolatedLoopbackDirIdentity(true, true, true, false, false, false),
+        "default kError fails closed");
+  Check(zan::IsIsolatedLoopbackDirIdentity(true, true, true, false, true, false),
+        "default kNotFound with matching switch/effective accepted");
+  Check(zan::IsIsolatedLoopbackDirIdentity(true, true, true, true, false, false),
+        "distinct default kFound with matching switch/effective accepted");
+#if !defined(_WIN32)
+  {
+    char tmpl[] = "/tmp/zan-lb-id-test-XXXXXX";
+    char* root = ::mkdtemp(tmpl);
+    Check(root != nullptr, "mkdtemp for identity test");
+    const std::string iso = std::string(root) + "/iso";
+    const std::string def = std::string(root) + "/def";
+    const std::string sym = std::string(root) + "/iso-link";
+    const std::string dotdot = std::string(root) + "/def/../iso";
+    Check(::mkdir(iso.c_str(), 0700) == 0 && ::mkdir(def.c_str(), 0700) == 0,
+          "mkdir iso and def");
+    Check(::symlink(iso.c_str(), sym.c_str()) == 0, "symlink iso-link");
+    struct stat st_iso {}, st_def {}, st_sym {}, st_dot {};
+    Check(::stat(iso.c_str(), &st_iso) == 0 && ::stat(def.c_str(), &st_def) == 0 &&
+              ::stat(sym.c_str(), &st_sym) == 0 && ::stat(dotdot.c_str(), &st_dot) == 0,
+          "stat all paths");
+    const bool sym_same = st_sym.st_dev == st_iso.st_dev && st_sym.st_ino == st_iso.st_ino;
+    const bool dot_same = st_dot.st_dev == st_iso.st_dev && st_dot.st_ino == st_iso.st_ino;
+    const bool def_same = st_def.st_dev == st_iso.st_dev && st_def.st_ino == st_iso.st_ino;
+    Check(zan::IsIsolatedLoopbackDirIdentity(true, true, sym_same, true, false, def_same),
+          "symlink to isolated dir matches effective identity");
+    Check(zan::IsIsolatedLoopbackDirIdentity(true, true, dot_same, true, false, def_same),
+          "dotdot path to isolated dir matches effective identity");
+    Check(!zan::IsIsolatedLoopbackDirIdentity(true, true, sym_same, true, false, true),
+          "symlink aliasing default dir rejected");
+    ::unlink(sym.c_str());
+    ::rmdir(iso.c_str());
+    ::rmdir(def.c_str());
+    ::rmdir(root);
+  }
+#endif
+  Check(zan::ResolveLoopbackBaseUrlForBuild("http://127.0.0.1:8080",
+                                            /*is_official_build=*/true,
+                                            /*is_isolated_user_data_dir=*/true)
+            .empty(),
+        "official build rejects loopback override switch");
+  Check(zan::ResolveLoopbackBaseUrlForBuild(
+            "http://127.0.0.1:8080",
+            /*is_official_build=*/false,
+            /*is_isolated_user_data_dir=*/false)
+            .empty(),
+        "non-isolated user-data-dir rejects loopback override switch");
+  Check(zan::ResolveLoopbackBaseUrlForBuild(
+            "http://127.0.0.1:8080/",
+            /*is_official_build=*/false,
+            /*is_isolated_user_data_dir=*/true) == "http://127.0.0.1:8080",
+        "non-official build with isolated user-data-dir accepts loopback");
+
+  // Adversarial negative cases
+  const char* kBad[] = {
+      "",
+      "http://localhost:8080",
+      "http://localhost:8080/drive/v3",
+      "http://0.0.0.0:8080",
+      "http://127.0.0.2:8080",
+      "http://[::ffff:127.0.0.1]:8080",
+      "http://[::2]:8080",
+      "http://127.0.0.1.evil.com:8080",
+      "http://127.0.0.1@evil.com:8080",
+      "http://user:pass@127.0.0.1:8080",
+      "http://[::1].evil.com:8080",
+      "http://127.0.0.1.:8080",
+      "https://127.0.0.1:8080",
+      "https://[::1]:8080",
+      "HTTP://127.0.0.1:8080",
+      "http://127.0.0.1",
+      "http://127.0.0.1:",
+      "http://127.0.0.1:0",
+      "http://127.0.0.1:08080",
+      "http://127.0.0.1:65536",
+      "http://127.0.0.1:999999",
+      "http://127.0.0.1:abc",
+      "http://127.0.0.1:8080?x=1",
+      "http://127.0.0.1:8080#frag",
+      "http://127.0.0.1:8080/a b",
+      "http://127.0.0.1:8080/a\r\nb",
+      "http://127.0.0.1:8080/a\\b",
+      "http://[::1]:0",
+      "http://[::1]:65536",
+  };
+  for (const char* bad : kBad) {
+    Check(!zan::ValidateLoopbackEndpointUrl(bad),
+          (std::string("must reject loopback url: ") + bad).c_str());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1000,6 +1119,7 @@ int main() {
   TestBoundedPipeAndProcessCleanup();
   TestProjectSyncStatusView();
   TestSyncRpcAndFailureStatusPolicies();
+  TestValidateLoopbackEndpointUrl();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }

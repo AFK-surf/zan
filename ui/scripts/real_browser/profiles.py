@@ -717,7 +717,7 @@ def case_delete_space(browser, new_spaces):
 
 @contextmanager
 def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke",
-           dedicated_pgid=False, verify_residuals=False, stderr_path=None):
+           dedicated_pgid=False, verify_residuals=False, stderr_path=None, extra_args=None):
     global _last_launch_closed_at
     t_enter = time.monotonic()
     gap_ms = None if _last_launch_closed_at is None else (t_enter - _last_launch_closed_at) * 1000
@@ -743,6 +743,8 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
     if profile_id is not None:
         args.append("--profile-directory=" + profile_id)
+    if extra_args:
+        args.extend(extra_args)
     e2e_checks.assert_zero_zan_ui_switches(args)
     env = environment(profile)
     if TRACE.enabled:

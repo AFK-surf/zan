@@ -153,8 +153,72 @@ pub fn parse_scopes(csv : String) -> Result[SyncScopes, String] {
   Ok(SyncScopes::{ tabs, history, spaces, bookmarks, extensions })
 }
 
-///| Allows `https://` for any host, and `http://` ONLY for explicit loopback (`127.0.0.1`, `localhost`, `[::1]`).
+fn validate_numeric_loopback_http(raw : String, allow_query : Bool) -> Result[String, String] {
+  if !raw.starts_with("http://") {
+    return Err("loopback override must use http://")
+  }
+  let bytes = raw.to_bytes()
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b <= 32 || b >= 127 || b == 64 || b == 35 || b == 92 {
+      return Err("URL contains forbidden character")
+    }
+    if !allow_query && b == 63 {
+      return Err("loopback endpoint override must not contain query string")
+    }
+  }
+  let rest = raw.slice(7, raw.length())
+  let after_host = if rest.starts_with("127.0.0.1:") {
+    rest.slice(10, rest.length())
+  } else if rest.starts_with("[::1]:") {
+    rest.slice(6, rest.length())
+  } else {
+    return Err("plain HTTP is only allowed for numeric loopback (127.0.0.1 or [::1]) with explicit port")
+  }
+  let mut port_end = after_host.length()
+  let ab = after_host.to_bytes()
+  for i = 0; i < ab.length(); i = i + 1 {
+    let b = ab[i].to_int() & 0xFF
+    if b == 47 || (allow_query && b == 63) {
+      port_end = i
+      break
+    }
+  }
+  if port_end == 0 || port_end > 5 || (ab[0].to_int() & 0xFF) == 48 {
+    return Err("invalid loopback port")
+  }
+  let mut port = 0
+  for i = 0; i < port_end; i = i + 1 {
+    let b = ab[i].to_int() & 0xFF
+    if b < 48 || b > 57 { return Err("invalid loopback port") }
+    port = port * 10 + (b - 48)
+  }
+  if port < 1 || port > 65535 {
+    return Err("loopback port out of range")
+  }
+  Ok(raw)
+}
+
+///| Strict numeric loopback override validator: allows ONLY `http://127.0.0.1:<port>[/path]`
+///| or `http://[::1]:<port>[/path]` (port 1..65535, no userinfo, no `?`/`#`/`\`, no whitespace/ctrl).
+pub fn validate_loopback_endpoint_url(raw : String) -> Result[String, String] {
+  validate_numeric_loopback_http(raw, false)
+}
+
+///| Allows `https://` for production endpoints, and `http://` ONLY for exact numeric loopback
+///| (`127.0.0.1:<port>` or `[::1]:<port>`).
 pub fn validate_endpoint_url(raw : String) -> Result[Bool, String] {
+  if raw.starts_with("http://") {
+    let _ = validate_numeric_loopback_http(raw, true)?
+    return Ok(true)
+  }
+  let bytes = raw.to_bytes()
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b <= 32 || b >= 127 || b == 35 || b == 92 {
+      return Err("URL contains forbidden character")
+    }
+  }
   let parsed = match url::Url::parse(raw) {
     Ok(u) => u
     Err(e) => return Err("invalid URL: " + e.to_string())
@@ -166,12 +230,9 @@ pub fn validate_endpoint_url(raw : String) -> Result[Bool, String] {
     Some(h) => url::host_to_string(h)
     None => return Err("URL missing host")
   }
-  let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
+  let is_loopback = host == "127.0.0.1" || host == "[::1]" || host == "::1"
   let scheme = parsed.scheme()
   if scheme == "https" { return Ok(is_loopback) }
-  if scheme == "http" {
-    return if is_loopback { Ok(true) } else { Err("plain HTTP is only allowed for loopback hosts") }
-  }
   Err("unsupported URL scheme: " + scheme)
 }
 
