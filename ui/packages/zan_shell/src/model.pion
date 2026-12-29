@@ -2438,6 +2438,7 @@ pub struct SidebarStore {
   pub snapshot : signals::Signal[SidebarSnapshot]
   pub snapshot_rev : signals::Signal[Int]
   pub snap_active_tab_id : signals::Ref[Int]
+  pub list_view : SidebarListView
   pub dark_mode : signals::Signal[Bool]
   pub has_host_dark_mode : signals::Signal[Bool]
   pub theme_override : signals::Signal[String]
@@ -2693,6 +2694,12 @@ pub struct SidebarStore {
   ///| True once the host has confirmed its floating drag card presented a frame (`cardShown: true`).
   pub external_card_shown : signals::Signal[Bool]
   pub external_drag_epoch : signals::Ref[Int]
+  pub external_drag_live : signals::Ref[Bool]
+  pub external_drag_last_tid : signals::Ref[Int]
+  pub external_drag_last_geom : signals::Ref[shell_ui::TabDragExtGeometry]
+  external_drag_handoff_calling : signals::Ref[Int]
+  external_drag_handoff_tid : signals::Ref[Int]
+  external_drag_handoff_req : signals::Ref[Int64]
   ///| The Split View pane the host drags over this sidebar, as last told (None: never one).
   pub pane_drag : signals::Signal[Option[shell_ui::ShellPaneDrag]]
   pub tab_count : signals::Signal[Int]
@@ -2941,6 +2948,7 @@ pub fn SidebarStore::new(
     theme_override: zan_theme_override,
     active_tab_id: signals::signal(-1),
     snap_active_tab_id: signals::ref_new(-1),
+    list_view: SidebarListView::new(),
     active_url: signals::signal(""),
     active_security_level: signals::signal(""),
     active_site_permissions: signals::signal([]),
@@ -3139,6 +3147,12 @@ pub fn SidebarStore::new(
     external_drag_zone: signals::ref_new(""),
     external_card_shown: signals::signal(false),
     external_drag_epoch: signals::ref_new(0),
+    external_drag_live: signals::ref_new(false),
+    external_drag_last_tid: signals::ref_new(-1),
+    external_drag_last_geom: signals::ref_new(shell_ui::TabDragExtGeometry::none()),
+    external_drag_handoff_calling: signals::ref_new(-1),
+    external_drag_handoff_tid: signals::ref_new(-1),
+    external_drag_handoff_req: signals::ref_new(-1L),
     pane_drag: signals::signal(None),
     tab_count: signals::signal(0),
     pinned_ids: signals::signal([]),
@@ -3425,6 +3439,19 @@ pub fn SidebarStore::atc_clear_edit(self : SidebarStore) -> Unit {
   self.atc_bump_draft_version()
 }
 
+fn SidebarStore::clear_external_drag_handoff(self : SidebarStore) -> Unit {
+  self.external_drag_handoff_calling.v = -1
+  self.external_drag_handoff_tid.v = -1
+  self.external_drag_handoff_req.v = -1L
+}
+
+fn SidebarStore::reset_external_drag(self : SidebarStore) -> Unit {
+  self.external_drag_live.v = false
+  self.external_drag_last_tid.v = -1
+  self.external_drag_last_geom.v = shell_ui::TabDragExtGeometry::none()
+  self.clear_external_drag_handoff()
+}
+
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
   let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method == "setDefaultBrowser" && self.default_browser_calling.v { 0 - self.default_browser_req_seq.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
@@ -3439,6 +3466,11 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
   }
   if method == "reorderSpaces" && self.spaces_ahead.v is Some(a) && a.req < 0L {
     self.spaces_ahead.v = Some(SpacesAhead::{ ..a, req: req_id })
+  }
+  if method == "tabDragUpdate" && self.external_drag_handoff_calling.v != -1 {
+    self.external_drag_handoff_tid.v = self.external_drag_handoff_calling.v
+    self.external_drag_handoff_req.v = req_id
+    self.external_drag_handoff_calling.v = -1
   }
   if method == "executeCommand" && self.pending_window_command.v != "" {
     self.pending_window_commands[req_id] = self.pending_window_command.v
@@ -3694,26 +3726,41 @@ pub fn SidebarStore::handle_invoke_reply(
     return
   }
   if method == "tabDragUpdate" {
-    if ok && origin_space_epoch == self.external_drag_epoch.v {
-      match json::parse(payload_json) {
-        Ok(obj) => {
-          match json::obj_get(obj, "zone") {
-            Some(json::JsonValue::JStr(z)) => self.external_drag_zone.v = z
-            _ => ()
-          }
-          match json::obj_get(obj, "cardShown") {
-            Some(json::JsonValue::JBool(shown)) => self.external_card_shown.set(shown)
-            _ =>
-              // Older host without `cardShown` handshake: it shows the floating card whenever `zone != "sidebar"`
-              // (and hides it in `"sidebar"`), so fail-open to `zone != "" && zone != "sidebar"` instead of
-              // leaving the sidebar ghost permanently visible beside the host card.
-              match json::obj_get(obj, "zone") {
-                Some(json::JsonValue::JStr(z)) => self.external_card_shown.set(z != "" && z != "sidebar")
-                _ => ()
-              }
-          }
+    if origin_space_epoch == self.external_drag_epoch.v {
+      if ok {
+        if self.external_drag_handoff_req.v == req_id {
+          self.external_drag_last_tid.v = self.external_drag_handoff_tid.v
+          self.external_drag_handoff_req.v = -1L
+          self.external_drag_handoff_tid.v = -1
         }
-        _ => ()
+        match json::parse(payload_json) {
+          Ok(obj) => {
+            match json::obj_get(obj, "zone") {
+              Some(json::JsonValue::JStr(z)) => self.external_drag_zone.v = z
+              _ => ()
+            }
+            match json::obj_get(obj, "cardShown") {
+              Some(json::JsonValue::JBool(shown)) => self.external_card_shown.set(shown)
+              _ =>
+                // Older host without `cardShown` handshake: it shows the floating card whenever `zone != "sidebar"`
+                // (and hides it in `"sidebar"`), so fail-open to `zone != "" && zone != "sidebar"` instead of
+                // leaving the sidebar ghost permanently visible beside the host card.
+                match json::obj_get(obj, "zone") {
+                  Some(json::JsonValue::JStr(z)) => self.external_card_shown.set(z != "" && z != "sidebar")
+                  _ => ()
+                }
+            }
+          }
+          _ => ()
+        }
+      } else {
+        self.external_drag_zone.v = ""
+        self.external_card_shown.set(false)
+        self.external_drag_last_tid.v = -1
+        if self.external_drag_handoff_req.v == req_id {
+          self.external_drag_handoff_req.v = -1L
+          self.external_drag_handoff_tid.v = -1
+        }
       }
     }
     return
@@ -4448,9 +4495,16 @@ fn SidebarStore::draw_spaces_ahead(self : SidebarStore, ids : Array[String], the
 
 /// `spaces` drawn, what a tab's move draws ahead left as it is.
 fn SidebarStore::draw_spaces(self : SidebarStore, spaces : Array[SpaceItem]) -> Unit {
+  let next = SidebarSnapshot::{ ..self.snapshot.untracked(), spaces, popup_closed: None }
+  if self.list_view.dirty.v {
+    signals::batch(fn() -> Unit {
+      self.apply_snapshot_inner(next)
+    })
+    return
+  }
   let on = self.split_ahead_on.v
   self.split_ahead_on.v = true
-  self.apply_snapshot(SidebarSnapshot::{ ..self.snapshot.untracked(), spaces, popup_closed: None })
+  self.apply_snapshot(next)
   self.split_ahead_on.v = on
 }
 
@@ -4465,18 +4519,420 @@ fn SidebarStore::right_holds_toolbar(self : SidebarStore) -> Bool {
   self.sidebar_side_pref_right.get()
 }
 
-pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot) -> Unit {
-  let prev = self.snapshot.untracked()
-  let mut snap = told
+///| Presentation-only tab/folder list signals rendered by `build_sidebar_view`.
+///| Authoritative host state on `SidebarStore` always updates synchronously in exact arrival order;
+///| only this view mirror defers sidebar list-transition commits until `on_before_frame`.
+pub struct SidebarListView {
+  pub pinned_ids : signals::Signal[Array[Int]]
+  pub unpinned_ids : signals::Signal[Array[Int]]
+  pub folder_ids : signals::Signal[Array[String]]
+  pub visible_tab_ids : signals::Keyed[Int]
+  pub tab_signals : Map[Int, signals::Signal[TabItem]]
+  pub row_sessions : Map[Int, signals::Signal[Int]]
+  pub folder_signals : Map[String, signals::Signal[FolderItem]]
+  pub folder_item_signals : Map[String, signals::Signal[FolderChildItem]]
+  pub folder_tab_signals : Map[String, signals::Signal[Array[Int]]]
+  pub active_tab_id : signals::Signal[Int]
+  pub snap_active_tab_id : signals::Ref[Int]
+  tabs_by_id : signals::Ref[Map[Int, TabItem]]
+  last_visible_ids : signals::Ref[Array[Int]]
+  last_snap : signals::Ref[SidebarSnapshot]
+  last_eff_space : signals::Ref[String]
+  has_synced : signals::Ref[Bool]
+  bound : signals::Ref[Bool]
+  dirty : signals::Ref[Bool]
+  queued_at : signals::Ref[Double]
+}
+
+let PENDING_TAB_LIST_TTL_MS : Double = 500.0
+
+fn SidebarListView::new() -> SidebarListView {
+  SidebarListView::{
+    pinned_ids: signals::signal([]),
+    unpinned_ids: signals::signal([]),
+    folder_ids: signals::signal([]),
+    visible_tab_ids: signals::keyed(),
+    tab_signals: Map::new(),
+    row_sessions: Map::new(),
+    folder_signals: Map::new(),
+    folder_item_signals: Map::new(),
+    folder_tab_signals: Map::new(),
+    active_tab_id: signals::signal(-1),
+    snap_active_tab_id: signals::ref_new(-1),
+    tabs_by_id: signals::ref_new(Map::new()),
+    last_visible_ids: signals::ref_new([]),
+    last_snap: signals::ref_new(SidebarSnapshot::empty()),
+    last_eff_space: signals::ref_new(""),
+    has_synced: signals::ref_new(false),
+    bound: signals::ref_new(false),
+    dirty: signals::ref_new(false),
+    queued_at: signals::ref_new(-1.0),
+  }
+}
+
+pub fn SidebarListView::tab_signal(self : SidebarListView, tab_id : Int) -> signals::Signal[TabItem] {
+  match self.tab_signals.get(tab_id) {
+    Some(sig) => sig
+    None => {
+      let initial = match self.tabs_by_id.v.get(tab_id) {
+        Some(t) => t
+        None => TabItem::empty(tab_id)
+      }
+      let sig = signals::signal(initial)
+      self.tab_signals[tab_id] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarListView::folder_signal(self : SidebarListView, fid : String) -> signals::Signal[FolderItem] {
+  match self.folder_signals.get(fid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(FolderItem::{ id: fid, name: "Folder", space_id: "", parent_id: "", collapsed: false, items: [], live: "" })
+      self.folder_signals[fid] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarListView::folder_tabs_signal(self : SidebarListView, fid : String) -> signals::Signal[Array[Int]] {
+  match self.folder_tab_signals.get(fid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal([])
+      self.folder_tab_signals[fid] = sig
+      sig
+    }
+  }
+}
+
+fn SidebarListView::is_stale(self : SidebarListView, now_ms : Double) -> Bool {
+  self.dirty.v && self.queued_at.v >= 0.0 && now_ms - self.queued_at.v > PENDING_TAB_LIST_TTL_MS
+}
+
+fn SidebarListView::sync_from(
+  self : SidebarListView,
+  snap : SidebarSnapshot,
+  eff_space_id : String,
+) -> Unit {
+  let prev = self.last_snap.v
+  let had = self.has_synced.v
+  let spaces_same = had && snap.spaces == prev.spaces
+  let scope_same =
+    had &&
+    spaces_same &&
+    snap.active_profile_id == prev.active_profile_id &&
+    eff_space_id == self.last_eff_space.v
+  let folders_same =
+    scope_same &&
+    snap.folders == prev.folders &&
+    self.folder_signals.length() == snap.folders.length()
+  let tabs_layout_same = folders_same && same_tab_layout(prev.tabs, snap.tabs)
+
+  if !folders_same || !tabs_layout_same {
+    let valid_spaces : Map[String, Bool] = Map::new()
+    for sp in snap.spaces {
+      if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+        valid_spaces[sp.id] = true
+      }
+    }
+    if !folders_same {
+      let next_folders : Array[String] = []
+      let seen_folders : Map[String, Bool] = Map::new()
+      let seen_fitems : Map[String, Bool] = Map::new()
+      for fl in snap.folders {
+        seen_folders[fl.id] = true
+        match self.folder_signals.get(fl.id) {
+          Some(sig) => sig.set(fl)
+          None => self.folder_signals[fl.id] = signals::signal(fl)
+        }
+        for ci in fl.items {
+          let fitem_key = zan_folder_item_id(fl.id, ci.id)
+          seen_fitems[fitem_key] = true
+          match self.folder_item_signals.get(fitem_key) {
+            Some(sig) => sig.set(ci)
+            None => self.folder_item_signals[fitem_key] = signals::signal(ci)
+          }
+        }
+        if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
+          continue
+        }
+        next_folders.push(fl.id)
+      }
+      let stale_folders : Array[String] = []
+      for fid in self.folder_signals.keys() {
+        if !seen_folders.contains(fid) {
+          stale_folders.push(fid)
+        }
+      }
+      for fid in stale_folders {
+        self.folder_signals.remove(fid)
+        self.folder_tab_signals.remove(fid)
+      }
+      let stale_fitems : Array[String] = []
+      for fkey in self.folder_item_signals.keys() {
+        if !seen_fitems.contains(fkey) {
+          stale_fitems.push(fkey)
+        }
+      }
+      for fkey in stale_fitems {
+        self.folder_item_signals.remove(fkey)
+      }
+      set_str_array_if_changed(self.folder_ids, next_folders)
+    }
+
+    let cur_folders = self.folder_ids.untracked()
+    let tabs_by_folder : Map[String, Array[Int]] = Map::new()
+    for fid in cur_folders {
+      tabs_by_folder[fid] = []
+    }
+    let index : Map[Int, TabItem] = Map::new()
+    let seen_row_keys : Map[Int, Bool] = Map::new()
+    let next_visible_ids : Array[Int] = []
+    let next_pinned : Array[Int] = []
+    let next_unpinned : Array[Int] = []
+    for t in snap.tabs {
+      index[t.id] = t
+      if t.row_key > 0 {
+        seen_row_keys[t.row_key] = true
+        match self.row_sessions.get(t.row_key) {
+          Some(sig) => sig.set(t.id)
+          None => self.row_sessions[t.row_key] = signals::signal(t.id)
+        }
+      }
+      match self.tab_signals.get(t.id) {
+        Some(sig) => sig.set(t)
+        None => self.tab_signals[t.id] = signals::signal(t)
+      }
+      if t.essential_id != "" {
+        continue
+      }
+      let in_active_space =
+        eff_space_id == "" ||
+        t.space_id == "" ||
+        !valid_spaces.contains(t.space_id) ||
+        t.space_id == eff_space_id
+      if !in_active_space {
+        continue
+      }
+      next_visible_ids.push(t.id)
+      if t.folder_id != "" {
+        match tabs_by_folder.get(t.folder_id) {
+          Some(arr) => arr.push(t.id)
+          None => if t.pinned { next_pinned.push(t.id) } else { next_unpinned.push(t.id) }
+        }
+      } else if t.pinned {
+        next_pinned.push(t.id)
+      } else {
+        next_unpinned.push(t.id)
+      }
+    }
+    for fid in cur_folders {
+      let members = match tabs_by_folder.get(fid) {
+        Some(arr) => arr
+        None => []
+      }
+      match self.folder_tab_signals.get(fid) {
+        Some(sig) => set_int_array_if_changed(sig, members)
+        None => self.folder_tab_signals[fid] = signals::signal(members)
+      }
+    }
+    let stale_sessions : Array[Int] = []
+    for rk in self.row_sessions.keys() {
+      if !seen_row_keys.contains(rk) {
+        stale_sessions.push(rk)
+      }
+    }
+    for rk in stale_sessions {
+      self.row_sessions.remove(rk)
+    }
+    self.tabs_by_id.v = index
+    if !had || !int_array_eq(self.last_visible_ids.v, next_visible_ids) {
+      self.last_visible_ids.v = next_visible_ids
+      self.visible_tab_ids.set(next_visible_ids)
+    }
+    let stale_tabs : Array[Int] = []
+    for tid in self.tab_signals.keys() {
+      if !index.contains(tid) {
+        stale_tabs.push(tid)
+      }
+    }
+    for tid in stale_tabs {
+      match self.tab_signals.get(tid) {
+        Some(sig) => sig.set(TabItem::empty(-1))
+        None => ()
+      }
+      self.tab_signals.remove(tid)
+    }
+    set_int_array_if_changed(self.pinned_ids, next_pinned)
+    set_int_array_if_changed(self.unpinned_ids, next_unpinned)
+  } else {
+    let mut i = 0
+    let n = snap.tabs.length()
+    while i < n {
+      let t = snap.tabs[i]
+      if t != prev.tabs[i] {
+        self.tabs_by_id.v[t.id] = t
+        match self.tab_signals.get(t.id) {
+          Some(sig) => sig.set(t)
+          None => self.tab_signals[t.id] = signals::signal(t)
+        }
+      }
+      i = i + 1
+    }
+    if self.tab_signals.length() > n {
+      let stale_tabs : Array[Int] = []
+      for tid in self.tab_signals.keys() {
+        if !self.tabs_by_id.v.contains(tid) {
+          stale_tabs.push(tid)
+        }
+      }
+      for tid in stale_tabs {
+        match self.tab_signals.get(tid) {
+          Some(sig) => sig.set(TabItem::empty(-1))
+          None => ()
+        }
+        self.tab_signals.remove(tid)
+      }
+    }
+  }
+  self.active_tab_id.set(snap.active_tab_id)
+  self.last_snap.v = snap
+  self.last_eff_space.v = eff_space_id
+  self.has_synced.v = true
+}
+
+pub fn SidebarStore::bind_list_view(self : SidebarStore) -> Unit {
+  if self.list_view.bound.v {
+    return
+  }
+  self.list_view.bound.v = true
+  if self.has_applied_snapshot.v {
+    self.list_view.sync_from(self.snapshot.untracked(), self.last_effective_space_id.v)
+    self.list_view.dirty.v = false
+    self.list_view.queued_at.v = -1.0
+  }
+}
+
+///| Resolves a tab ID emitted by a mounted sidebar row to its current authoritative session ID,
+///| following a held Pinned row's stable `row_key` when its session swapped before Frame 1.
+///| Returns `None` when a mounted row has vanished from the authoritative store without replacement.
+pub fn SidebarStore::resolve_live_tab_id_opt(self : SidebarStore, tid : Int) -> Option[Int] {
+  if self.tabs_by_id.v.contains(tid) {
+    return Some(tid)
+  }
+  if !self.list_view.bound.v {
+    return Some(tid)
+  }
+  match self.list_view.tabs_by_id.v.get(tid) {
+    Some(prev_tab) =>
+      if prev_tab.row_key > 0 {
+        match self.row_sessions.get(prev_tab.row_key) {
+          Some(sig) => {
+            let live = sig.untracked()
+            if self.tabs_by_id.v.contains(live) { Some(live) } else { None }
+          }
+          None => None
+        }
+      } else {
+        None
+      }
+    None => Some(tid)
+  }
+}
+
+pub fn SidebarStore::resolve_live_tab_id(self : SidebarStore, tid : Int) -> Int {
+  self.resolve_live_tab_id_opt(tid).unwrap_or(tid)
+}
+
+fn SidebarStore::project_spaces_ahead(self : SidebarStore, told : SidebarSnapshot) -> SidebarSnapshot {
   if self.spaces_ahead.v is Some(a) {
     match a.over(told.spaces) {
       Some(spaces) => {
         if !self.split_ahead_on.v { self.spaces_ahead.v = Some(SpacesAhead::{ ..a, told: told.spaces }) }
-        snap = SidebarSnapshot::{ ..told, spaces }
+        SidebarSnapshot::{ ..told, spaces }
       }
-      None => self.spaces_ahead.v = None
+      None => {
+        self.spaces_ahead.v = None
+        told
+      }
     }
+  } else {
+    told
   }
+}
+
+pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot) -> Unit {
+  self.apply_snapshot_with_motion(told, true)
+}
+
+fn SidebarStore::apply_snapshot_at_once(self : SidebarStore, told : SidebarSnapshot) -> Unit {
+  self.apply_snapshot_with_motion(told, false)
+}
+
+fn SidebarStore::apply_snapshot_authoritative(self : SidebarStore, told : SidebarSnapshot) -> Unit {
+  let snap = self.project_spaces_ahead(told)
+  signals::batch(fn() -> Unit {
+    self.apply_snapshot_inner(snap)
+  })
+}
+
+fn SidebarStore::sync_list_view(
+  self : SidebarStore,
+  now_ms : Double,
+  allow_transition~ : Bool = true,
+) -> Unit {
+  if !self.list_view.dirty.v {
+    return
+  }
+  let queued_at = self.list_view.queued_at.v
+  self.list_view.dirty.v = false
+  self.list_view.queued_at.v = -1.0
+  if !self.list_view.bound.v || !self.has_applied_snapshot.v {
+    return
+  }
+  let prev = self.list_view.last_snap.v
+  let had = self.list_view.has_synced.v
+  let next = self.snapshot.untracked()
+  let eff_space_id = self.last_effective_space_id.v
+  let fresh = !(queued_at >= 0.0 && now_ms - queued_at > PENDING_TAB_LIST_TTL_MS)
+  if snapshot_active_tab_closed(had, prev, next) {
+    self.list_view.snap_active_tab_id.v = next.active_tab_id
+    self.snap_active_tab_id.v = next.active_tab_id
+  } else if next.active_tab_id != prev.active_tab_id || prev.active_profile_id != next.active_profile_id || prev.active_space_id != next.active_space_id {
+    self.list_view.snap_active_tab_id.v = -1
+    self.snap_active_tab_id.v = -1
+  }
+  let same_space = prev.active_profile_id == next.active_profile_id && prev.active_space_id == next.active_space_id
+  let wid = if next.window_id != "" { next.window_id } else { prev.window_id }
+  let commit = fn() {
+    signals::batch(fn() -> Unit {
+      self.list_view.sync_from(next, eff_space_id)
+    })
+  }
+  if had && same_space &&
+    (snapshot_tabs_layout_changed(prev.tabs, next.tabs) || prev.favorites != next.favorites) &&
+    shell_ui::shell_tab_rows_has_pending_commit(window_id=wid) {
+    shell_ui::shell_tab_rows_settle(commit, window_id=wid)
+  } else if allow_transition && fresh &&
+    (snapshot_tabs_come_or_go(had, prev, next) || (had && same_space &&
+      (snapshot_folders_fold(prev.folders, next.folders) || snapshot_kept_tab_changes(prev, next)))) {
+    shell_ui::shell_tab_list_transition(commit)
+  } else {
+    commit()
+  }
+}
+
+fn SidebarStore::apply_snapshot_with_motion(
+  self : SidebarStore,
+  told : SidebarSnapshot,
+  allow_transition : Bool,
+) -> Unit {
+  let prev = self.snapshot.untracked()
+  let prev_view = if self.list_view.has_synced.v { self.list_view.last_snap.v } else { prev }
+  let view_had = if self.list_view.bound.v { self.list_view.has_synced.v } else { self.has_applied_snapshot.v }
+  let snap = self.project_spaces_ahead(told)
   let wid = if snap.window_id != "" { snap.window_id } else { prev.window_id }
   if !self.split_ahead_on.v {
     if self.split_ahead_of.v is Some(_) && !snapshot_matches_ahead_layout(prev, snap) {
@@ -4484,29 +4940,39 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot)
     }
     self.split_ahead_of.v = None
   }
-  let had = self.has_applied_snapshot.v
-  if snapshot_active_tab_closed(had, prev, snap) {
+  if snapshot_active_tab_closed(view_had, prev_view, snap) {
     self.snap_active_tab_id.v = snap.active_tab_id
-  } else if snap.active_tab_id != prev.active_tab_id || prev.active_profile_id != snap.active_profile_id || prev.active_space_id != snap.active_space_id {
+    self.list_view.snap_active_tab_id.v = snap.active_tab_id
+  } else if snap.active_tab_id != prev_view.active_tab_id || prev_view.active_profile_id != snap.active_profile_id || prev_view.active_space_id != snap.active_space_id {
     self.snap_active_tab_id.v = -1
+    self.list_view.snap_active_tab_id.v = -1
   }
+  self.list_view.dirty.v = false
+  self.list_view.queued_at.v = -1.0
   let apply = fn() {
     signals::batch(fn() -> Unit {
       self.apply_snapshot_inner(snap)
+      if self.list_view.bound.v && self.has_applied_snapshot.v {
+        self.list_view.sync_from(self.snapshot.untracked(), self.last_effective_space_id.v)
+      }
     })
   }
   // A tab opened or closed in the Space shown (by its X, Cmd+T / Cmd+W, a link, the host) is told as a transition
   // within the tab list, as Zen animates every tab it opens or closes: the row grows in or closes down the column and
   // the rows under it follow in the same motion. A Space or Profile switched, or the first snapshot, is there at once.
-  let same_space = prev.active_profile_id == snap.active_profile_id && prev.active_space_id == snap.active_space_id
-  if had && !same_space && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid) {
+  let same_space = prev_view.active_profile_id == snap.active_profile_id && prev_view.active_space_id == snap.active_space_id
+  if view_had && !same_space && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid) {
     shell_ui::shell_tab_rows_snap_shifts(window_id=wid)
   }
-  if !self.split_ahead_on.v && had && same_space &&
-    (snapshot_tabs_layout_changed(prev.tabs, snap.tabs) || prev.favorites != snap.favorites) && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid) {
+  let tab_come_or_go = snapshot_tabs_come_or_go(view_had, prev_view, snap)
+  let needs_settle =
+    shell_ui::shell_tab_rows_has_pending_commit(window_id=wid) ||
+    (!tab_come_or_go && shell_ui::shell_tab_rows_has_pending_shifts(window_id=wid))
+  if !self.split_ahead_on.v && view_had && same_space &&
+    (snapshot_tabs_layout_changed(prev_view.tabs, snap.tabs) || prev_view.favorites != snap.favorites) && needs_settle {
     shell_ui::shell_tab_rows_settle(apply, window_id=wid)
-  } else if snapshot_tabs_come_or_go(had, prev, snap) || (had && same_space &&
-    (snapshot_folders_fold(prev.folders, snap.folders) || snapshot_kept_tab_changes(prev, snap))) {
+  } else if allow_transition && (tab_come_or_go || (view_had && same_space &&
+    (snapshot_folders_fold(prev_view.folders, snap.folders) || snapshot_kept_tab_changes(prev_view, snap)))) {
     shell_ui::shell_tab_list_transition(apply)
   } else {
     apply()
@@ -4770,6 +5236,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       tabs_by_folder[fid] = []
     }
     let index : Map[Int, TabItem] = Map::new()
+    let seen_row_keys : Map[Int, Bool] = Map::new()
     let next_live_ids : Array[Int] = []
     let next_visible_ids : Array[Int] = []
     let seen_visible_tabs : Map[Int, Bool] = Map::new()
@@ -4778,6 +5245,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     for t in snap.tabs {
       index[t.id] = t
       if t.row_key > 0 {
+        seen_row_keys[t.row_key] = true
         match self.row_sessions.get(t.row_key) {
           Some(sig) => sig.set(t.id)
           None => self.row_sessions[t.row_key] = signals::signal(t.id)
@@ -4826,10 +5294,14 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
         }
       }
     }
-    for t in prev.tabs {
-      if t.row_key > 0 && self.row_sessions.get(t.row_key) is Some(sig) && !index.contains(sig.untracked()) {
-        self.row_sessions.remove(t.row_key)
+    let stale_sessions : Array[Int] = []
+    for rk in self.row_sessions.keys() {
+      if !seen_row_keys.contains(rk) {
+        stale_sessions.push(rk)
       }
+    }
+    for rk in stale_sessions {
+      self.row_sessions.remove(rk)
     }
     self.tabs_by_id.v = index
     self.visible_tab_set.v = seen_visible_tabs

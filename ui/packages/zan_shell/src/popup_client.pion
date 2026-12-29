@@ -140,7 +140,7 @@ fn PopupAttempt::space_matches(self : PopupAttempt, snap : SidebarSnapshot) -> B
 }
 
 fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String,
-    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target, back~ : Option[() -> Bool] = None, before_close~ : Bool = false, require_space~ : Option[String] = None) -> Unit {
+    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target, refocus_prev_id~ : String = "", back~ : Option[() -> Bool] = None, before_close~ : Bool = false, require_space~ : Option[String] = None) -> Unit {
   self.cancel_popup_request()
   let snap = self.snapshot.untracked()
   if popup_payload(kind, target).length() > POPUP_PAYLOAD_BYTES { return }
@@ -154,7 +154,7 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   } else if back is Some(f) {
     f
   } else {
-    shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id)
+    shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id, prev_id=refocus_prev_id)
   }
   self.popup.epoch.v += 1
   let epoch = self.popup.epoch.v

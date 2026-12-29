@@ -57,7 +57,7 @@ fn tm_wash_of(t : ui::Tester, words : String) -> Int64 {
   }
 }
 
-test "sidebar tab motion: a closed tab fades as its room closes and the row under it moves up the way, 170ms ease-out" {
+test "sidebar tab motion: a closed tab fades as its room closes and the row under it moves up the way, 120ms ease-out" {
   with_zan_test_globals(fn() {
     for selected in [1, 2] {
       let store = SidebarStore::new(31, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -327,7 +327,7 @@ fn tm_without(tabs : Array[TabItem], id : Int) -> Array[TabItem] {
   out
 }
 
-test "sidebar tab motion: the closed row is seen fading for 3 frames at 60 Hz, the rows under it four fifths of the way in 7, and settles within 184ms at 0Hz idle" {
+test "sidebar tab motion: the closed row is seen fading for 2 frames at 60 Hz, the rows under it four fifths of the way in 5, and settles within 134ms at 0Hz idle" {
   with_zan_test_globals(fn() {
     let (store, tabs) = tm_close_store(41)
     let t = tm_tree(store)
@@ -335,30 +335,30 @@ test "sidebar tab motion: the closed row is seen fading for 3 frames at 60 Hz, t
     let row = from - tm_y(t, "Tab number 4")
     store.apply_snapshot(tm_snapshot(tm_without(tabs, 4), active=1))
     let seen : Array[Double] = []
-    for _ in 0..<3 {
+    for _ in 0..<2 {
       t.frame(ms=1000.0 / 60.0)
       seen.push(tm_alpha(t, "Tab number 4"))
     }
-    for i in 0..<3 {
+    for i in 0..<2 {
       debug_assert(seen[i] > 0.0 && seen[i] < 1.0, "frame \{i + 1}: the closed row drawn fading: \{tm_list(seen)}")
       if i > 0 {
         debug_assert(seen[i] < seen[i - 1], "frame \{i + 1}: fainter than the frame before: \{tm_list(seen)}")
       }
     }
-    debug_assert(seen[2] > 0.1, "the closed row still seen on the 3rd frame: \{tm_list(seen)}")
-    // 8 more frames = 11 frames total (183.3ms >= TAB_CLOSE_MS = 170ms): fully settled and closed row released.
+    debug_assert(seen[1] > 0.1, "the closed row still seen on the 2nd frame: \{tm_list(seen)}")
+    // 6 more frames = 8 frames total (133.3ms >= TAB_CLOSE_MS = 120ms): fully settled and closed row released.
     let mut prev_y = tm_y(t, "Tab number 5")
-    for i in 0..<8 {
+    for i in 0..<6 {
       t.frame(ms=1000.0 / 60.0)
       let y = tm_y(t, "Tab number 5")
       debug_assert(y <= prev_y + 0.01, "monotonic convergence: \{prev_y} -> \{y}")
       prev_y = y
-      if i == 3 {
-        // Frame 7 (117ms): sibling is >= 80% of the way under a stationary pointer on X.
-        debug_assert(from - y >= 0.8 * row, "four fifths of the way within 7 frames: \{from - y} of \{row}")
+      if i == 2 {
+        // Frame 5 (83ms): sibling is >= 80% of the way under a stationary pointer on X.
+        debug_assert(from - y >= 0.8 * row, "four fifths of the way within 5 frames: \{from - y} of \{row}")
       }
     }
-    debug_assert((from - prev_y - row).abs() < 0.5, "settled within 184ms: \{from - prev_y} vs \{row}")
+    debug_assert((from - prev_y - row).abs() < 0.5, "settled within 134ms: \{from - prev_y} vs \{row}")
     debug_assert(t.drawn_of("Tab number 4") is None, "the closed row let go: \{tm_list(seen)}")
     t.run_as_host(50.0, skip_unasked=true)
     let f0 = t.frames_on()
@@ -369,9 +369,9 @@ test "sidebar tab motion: the closed row is seen fading for 3 frames at 60 Hz, t
   })
 }
 
-test "sidebar tab motion: a host answering late still shows the row going a frame late, the rows under it on their way 50ms late, and settles within 184ms" {
+test "sidebar tab motion: a host answering late still shows the row going a frame late, the rows under it on their way 50ms late, and settles within 134ms" {
   with_zan_test_globals(fn() {
-    for pair in [(1000.0 / 60.0, 9), (50.0, 7)] {
+    for pair in [(1000.0 / 60.0, 6), (50.0, 4)] {
       let (late, more) = pair
       let (store, tabs) = tm_close_store(42)
       let t = tm_tree(store)
@@ -386,7 +386,7 @@ test "sidebar tab motion: a host answering late still shows the row going a fram
         debug_assert(alpha > 0.1, "a frame late, the closed row still seen on the first frame drawn: alpha \{alpha}")
       }
       debug_assert(moved > 0.0 && moved < 0.8, "\{late}ms late, the rows under it still on their way: \{moved} of a row")
-      // late + 16.7ms + more*16.7ms >= TAB_CLOSE_MS (170ms): fully settled.
+      // late + 16.7ms + more*16.7ms >= TAB_CLOSE_MS (120ms): fully settled.
       let mut prev_y = tm_y(t, "Tab number 5")
       for _ in 0..<more {
         t.frame(ms=1000.0 / 60.0)
@@ -394,7 +394,7 @@ test "sidebar tab motion: a host answering late still shows the row going a fram
         debug_assert(y <= prev_y + 0.01, "\{late}ms late, never back: \{prev_y} -> \{y}")
         prev_y = y
       }
-      debug_assert((from - prev_y - row).abs() < 0.5, "\{late}ms late, ends a row up within 184ms")
+      debug_assert((from - prev_y - row).abs() < 0.5, "\{late}ms late, ends a row up within 134ms")
       debug_assert(t.drawn_of("Tab number 4") is None, "\{late}ms late, closed row let go")
       t.run_as_host(50.0, skip_unasked=true)
       let f0 = t.frames_on()
@@ -406,9 +406,9 @@ test "sidebar tab motion: a host answering late still shows the row going a fram
   })
 }
 
-test "sidebar tab motion: tab open shows progressive CSS ease-out growth at 60Hz and 120Hz (no front-loaded jump)" {
+test "sidebar tab motion: tab open shows crisp strong ease-out growth at 60Hz and 120Hz" {
   with_zan_test_globals(fn() {
-    for pair in [(1000.0 / 60.0, 6), (1000.0 / 120.0, 12)] {
+    for pair in [(1000.0 / 60.0, 4), (1000.0 / 120.0, 9)] {
       let (period, min_mid) = pair
       let store = SidebarStore::new(63, fn(_, _) { () }, fn(_, _, _, _) { () })
       let (a, b) = (tm_tab(1, "Alpha row"), tm_tab(2, "Bravo stays"))
@@ -422,10 +422,10 @@ test "sidebar tab motion: tab open shows progressive CSS ease-out growth at 60Hz
       store.apply_snapshot(tm_snapshot([n, a, b], active=9))
       t.frame(ms=period)
       let moved1 = (tm_y(t, "Bravo stays") - from) / row
-      debug_assert(moved1 > 0.05 && moved1 < 0.35, "open period=\{period}: Frame 1 moved=\{moved1} must stay early (<35%)")
+      debug_assert(moved1 > 0.15 && moved1 < 0.55, "open period=\{period}: Frame 1 moved=\{moved1}")
       let mut prev_y = tm_y(t, "Bravo stays")
       let mut mid = 1
-      let steps = (260.0 / period).ceil().to_int()
+      let steps = (220.0 / period).ceil().to_int()
       for _ in 0..<steps {
         t.frame(ms=period)
         let y = tm_y(t, "Bravo stays")
@@ -853,17 +853,859 @@ test "Arc pinned row: archive brings next pin and Today up together under statio
     t.tap_once(x, y)
     store.apply_snapshot(tm_snapshot([next, today], active=3))
     let mut last = 0.0
-    for i in 0..<11 {
+    for i in 0..<10 {
       t.frame(ms=16.0)
       let dy = below - tm_y(t, "Next pin")
       debug_assert(dy >= last && dy <= row + 0.5 && (foot - tm_y(t, "Today row") - dy).abs() < 1.0, "together frame \{i}: \{dy}")
       if i == 0 { debug_assert(dy > 0.0 && dy < row && t.drawn_of("Mail") is Some(_), "first frame") }
       last = dy
     }
-    debug_assert((last - row).abs() < 0.5, "settled after 176ms \{last} of \{row}")
+    debug_assert((last - row).abs() < 0.5, "settled after 160ms \{last} of \{row}")
     t.tap_once(x, y)
     debug_assert(calls.contains("closeTab:{\"id\":2}"), "stationary consecutive archive")
     t.dispose()
+  })
+}
+
+fn tm_route_json(
+  tabs : Array[(Int, String)],
+  active~ : Int = 1,
+  profile~ : String = "Default",
+  space~ : String = "work",
+  sidebar_width~ : Int = 240,
+  extra~ : String = "",
+) -> String {
+  let parts : Array[String] = []
+  for item in tabs {
+    let (id, title) = item
+    parts.push("{\"id\":\{id},\"title\":\"\{title}\",\"url\":\"https://example.com/\{id}\",\"spaceId\":\"\{space}\"}")
+  }
+  let tail = if extra != "" { "," + extra } else { "" }
+  "{\"windowId\":\"route-motion\",\"activeProfileId\":\"\{profile}\",\"activeSpaceId\":\"\{space}\",\"activeTabId\":\{active},\"sidebarWidth\":\{sidebar_width},\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"tabs\":[" +
+    parts.join(",") +
+    "]" +
+    tail +
+    "}"
+}
+
+fn tm_call_invoke_reply(wid : Int, req_id : Int64, ok : Bool, payload : String) -> Unit {
+  let raw = (payload + "\u{00}").to_bytes()
+  unsafe { zan_pion_invoke_reply(wid, req_id, if ok { 1 } else { 0 }, bytes_data_ptr(raw)) }
+}
+
+test "sidebar route_snapshot: host stall (80ms and 140ms) and pointer-stack close start 120ms close and 180ms open cleanly at frame 1 with 0Hz idle" {
+  with_zan_test_globals(fn() {
+    for stall in [80.0, 140.0] {
+      for close_active in [false, true] {
+        register_attached_surface(0, "sidebar")
+        let answer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+        let store = SidebarStore::new(
+          0,
+          fn(m, _) { if m == "closeTab" { (answer.v)() } },
+          fn(_, _, _, _) { () },
+        )
+        stores_by_wid[0] = store
+        route_snapshot(0, tm_route_json([(1, "Alpha row"), (2, "Bravo closing"), (3, "Charlie follows")], active=if close_active { 2 } else { 1 }))
+        debug_assert(store.has_applied_snapshot.v && !pending_list_wids.contains(0), "initial snapshot applies immediately")
+        let t = tm_tree(store)
+        let selected_card = tm_wash_of(t, if close_active { "Bravo closing" } else { "Alpha row" })
+        let from = tm_y(t, "Charlie follows")
+        let row = from - tm_y(t, "Bravo closing")
+        let close_json = tm_route_json([(1, "Alpha row"), (3, "Charlie follows")], active=if close_active { 3 } else { 1 })
+        if close_active {
+          // Real pointer tap: closeTab fires synchronously inside pointer dispatch with stale event_ms on the stack.
+          // Simulate Chromium WebContents teardown + layout stall BEFORE tap_once's post-release draw() (= Frame 1).
+          answer.v = fn() {
+            store.track_invoke(77L, "closeTab")
+            route_snapshot(0, close_json)
+            // Real C ABI invoke reply right after PushSnapshot (as ZanInvarSidebar::HandleInvoke does) must not flush early.
+            tm_call_invoke_reply(0, 77L, true, "true")
+            debug_assert(pending_list_wids.contains(0) && pending_list_hook.v != 0, "stall=\{stall}: pointer close queued for on_before_frame")
+            t.advance(stall)
+          }
+          let rect = t.get(view::Role::Tab, label="Bravo closing").rect
+          let x = rect.0 + rect.2 - 14.0
+          let y = rect.1 + rect.3 * 0.5
+          t.move_to(x, y)
+          t.frame(ms=16.0)
+          t.tap_once(x, y)
+        } else {
+          route_snapshot(0, close_json)
+          debug_assert(pending_list_wids.contains(0) && pending_list_hook.v != 0, "stall=\{stall}: transition snapshot queued for on_before_frame")
+          // Simulate Chromium WebContents teardown + layout + GPU frame busy before Frame 1 draws.
+          t.advance(stall)
+          t.frame(ms=0.0)
+        }
+        debug_assert(!pending_list_wids.contains(0) && pending_list_hook.v == 0, "stall=\{stall}: hook drained and removed on frame 1")
+        debug_assert(tm_alpha(t, "Bravo closing") > 0.9, "stall=\{stall} active=\{close_active}: frame 1 starts fresh, closing row still visible")
+        if close_active {
+          debug_assert(tm_wash_of(t, "Charlie follows") == selected_card, "stall=\{stall}: active successor card snaps on frame 1")
+        }
+        // Frame 2 (+16.7ms) and Frame 3 (+33.3ms): full 2-frame 60Hz fade preserved despite 80-140ms host stall.
+        t.frame(ms=1000.0 / 60.0)
+        let a2 = tm_alpha(t, "Bravo closing")
+        let dy2 = from - tm_y(t, "Charlie follows")
+        debug_assert(a2 > 0.45 && a2 < 0.95 && dy2 > 0.0 && dy2 < row, "stall=\{stall}: frame 2 alpha=\{a2} dy=\{dy2}")
+        t.frame(ms=1000.0 / 60.0)
+        let a3 = tm_alpha(t, "Bravo closing")
+        let dy3 = from - tm_y(t, "Charlie follows")
+        debug_assert(a3 > 0.1 && a3 < a2 && dy3 > dy2 && dy2 > dy3 - dy2, "stall=\{stall}: frame 3 alpha=\{a3} dy=\{dy3}")
+        for _ in 0..<6 {
+          t.frame(ms=1000.0 / 60.0)
+        }
+        debug_assert((from - tm_y(t, "Charlie follows") - row).abs() < 0.5, "stall=\{stall}: close settled in 120ms from frame 1")
+        debug_assert(t.drawn_of("Bravo closing") is None, "stall=\{stall}: closed row released")
+        // Open tab after the same host stall: starts at 0% on Frame 1 instead of jumping to ~98%.
+        let open_from = tm_y(t, "Charlie follows")
+        route_snapshot(0, tm_route_json([(9, "Opened fresh"), (1, "Alpha row"), (3, "Charlie follows")], active=9))
+        debug_assert(pending_list_wids.contains(0), "stall=\{stall}: open snapshot queued")
+        t.advance(stall)
+        t.frame(ms=0.0)
+        debug_assert((tm_y(t, "Charlie follows") - open_from).abs() < 0.5, "stall=\{stall}: open frame 1 starts cleanly at 0%")
+        t.frame(ms=1000.0 / 60.0)
+        let open_dy2 = tm_y(t, "Charlie follows") - open_from
+        debug_assert(open_dy2 > 0.15 * row && open_dy2 < 0.55 * row, "stall=\{stall}: open frame 2 smooth growth dy=\{open_dy2} of \{row}")
+        t.move_to(0.0, 0.0)
+        t.run_for(220.0)
+        debug_assert((tm_y(t, "Charlie follows") - open_from - row).abs() < 0.5, "stall=\{stall}: open settled")
+        t.run_as_host(50.0, skip_unasked=true)
+        let f0 = t.frames_on()
+        t.run_as_host(2000.0, skip_unasked=true)
+        debug_assert(t.frames_on() == f0 && t.idle_said() is None, "stall=\{stall}: 0Hz idle after settle")
+        answer.v = fn() { () }
+        forget_surface(0)
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "sidebar route_snapshot: macOS and Windows X close preserves frame 1 across set_insets, HiddenHover floating, and completed arcImportProgress" {
+  with_zan_test_globals(fn() {
+    for platform in [0, 3] {
+      for mode in ["inset", "hover", "arc"] {
+        register_attached_surface(0, "sidebar")
+        let answer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+        let store = SidebarStore::new(
+          0,
+          fn(m, _) { if m == "closeTab" { (answer.v)() } },
+          fn(_, _, _, _) { () },
+        )
+        stores_by_wid[0] = store
+        let hover = mode == "hover"
+        let w = if hover { 0 } else { 300 }
+        let pres = if hover { "floating" } else { "pinned" }
+        let base_extra = "\"railInPlace\":true,\"sidebarPresentation\":\"\{pres}\",\"sidebarExpandedWidth\":300,\"collapsedIconRailPref\":false,\"hostCaps\":{\"railInPlaceV1\":true},\"topInset\":0,\"leadingInset\":0"
+        let arc_extra = if mode == "arc" { ",\"arcImportProgress\":[{\"category\":\"history\",\"status\":\"done\",\"count\":10}]" } else { "" }
+        let extra = base_extra + arc_extra
+        route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=2, sidebar_width=w, extra~))
+        let t = ui::Tester::tree(
+          fn(root) { build_sidebar_view(root, store) },
+          w=300.0,
+          h=520.0,
+          platform=platform,
+          keys=platform,
+          theme=lg::ui_theme,
+          list_motion_overlap_allowed=true,
+        )
+        t.check_looks(false)
+        t.run_for(500.0)
+        let before = tm_y(t, "Charlie")
+        let (l, top, width, h) = t.get(view::Role::Tab, label="Bravo").rect
+        let x = l + width - 14.0
+        let y = top + h * 0.5
+        t.move_to(x, y)
+        t.frame(ms=16.0)
+        let mut calls = 0
+        answer.v = fn() {
+          calls += 1
+          route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie")], active=3, sidebar_width=w, extra~))
+          if mode == "inset" {
+            unsafe { zan_pion_set_insets(0, 38, 12) }
+            unsafe { zan_pion_set_insets(0, 0, 0) }
+          }
+          t.advance(140.0)
+        }
+        t.tap_once(x, y)
+        debug_assert(calls == 1 && store.tab_count.untracked() == 2, "platform=\{platform} \{mode}: closeTab invoked")
+        let dy = before - tm_y(t, "Charlie")
+        let a = tm_alpha(t, "Bravo")
+        debug_assert(a > 0.9 && dy.abs() < 0.5, "platform=\{platform} \{mode}: frame 1 alpha=\{a} moved=\{dy}")
+        if mode == "inset" {
+          debug_assert(store.top_inset.untracked() == 0 && store.leading_inset.untracked() == 0, "platform=\{platform}: latest insets preserved across frame 1")
+        }
+        t.frame(ms=1000.0 / 60.0)
+        debug_assert(before - tm_y(t, "Charlie") > 1.0, "platform=\{platform} \{mode}: frame 2 moves")
+        forget_surface(0)
+        t.dispose()
+      }
+    }
+    // Open tab followed by layout set_insets must also preserve Frame 1 via host frame request AND keep newer insets.
+    register_attached_surface(0, "sidebar")
+    let store = match stores_by_wid.get(0) { Some(s) => s; None => { debug_assert(false, "store missing"); return } }
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie")], active=1, extra="\"topInset\":20,\"leadingInset\":40"))
+    let t = tm_tree(store)
+    t.run_as_host(400.0, skip_unasked=true)
+    let alpha_before = tm_y(t, "Alpha")
+    let gap_before = tm_y(t, "Charlie") - alpha_before
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=2, extra="\"topInset\":20,\"leadingInset\":40"))
+    unsafe { zan_pion_set_insets(0, 38, 12) }
+    t.advance(140.0)
+    debug_assert(t.frame_as_host(), "open inset: frame asked")
+    let alpha_f1 = tm_y(t, "Alpha")
+    let gap_f1 = tm_y(t, "Charlie") - alpha_f1
+    debug_assert((alpha_f1 - alpha_before - 18.0).abs() < 0.5, "open inset: newer topInset=38 applied immediately on frame 1")
+    debug_assert((gap_f1 - gap_before).abs() < 0.5, "open inset: frame 1 row growth starts at 0% (gap=\{gap_f1} vs \{gap_before})")
+    debug_assert(store.top_inset.untracked() == 38 && store.leading_inset.untracked() == 12, "open inset: newer insets not clobbered by frame 1 commit")
+    debug_assert(t.frame_as_host() && tm_y(t, "Charlie") - tm_y(t, "Alpha") - gap_before > 2.0, "open inset: frame 2 grows smoothly")
+    forget_surface(0)
+    t.dispose()
+  })
+}
+
+test "sidebar route_snapshot: ordered host state preserves URL draft eviction, updateStatus edges, and OverlayDelta before frame 1" {
+  with_zan_test_globals(fn() {
+    // 1. Close tab with unsaved URL draft, then immediately switch Profile before Frame 1 -> closed tab draft evicted.
+    register_attached_surface(0, "sidebar")
+    let store = match stores_by_wid.get(0) { Some(s) => s; None => { debug_assert(false, "store missing"); return } }
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo")], active=2))
+    let t = tm_tree(store)
+    store.url_field.set("unsaved draft")
+    route_snapshot(0, tm_route_json([(1, "Alpha")], active=1))
+    route_snapshot(0, tm_route_json([(3, "Charlie")], active=3, profile="Other", space="home"))
+    t.frame(ms=0.0)
+    debug_assert(store.active_profile_id.untracked() == "Other", "profile switched")
+    debug_assert(!store.drafts_by_target.contains("Default:2"), "closed Default:2 draft evicted immediately before profile switch")
+    forget_surface(0)
+    t.dispose()
+
+    // 2. updateStatus ready -> idle -> ready before Frame 1 releases update_restarting while keeping tab close animation.
+    register_attached_surface(0, "sidebar")
+    let store2 = match stores_by_wid.get(0) { Some(s) => s; None => { debug_assert(false, "store2 missing"); return } }
+    let ready = "\"updateStatus\":{\"state\":\"ready\",\"availableVersion\":\"2\"}"
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1, extra=ready))
+    let t2 = tm_tree(store2)
+    let y2 = tm_y(t2, "Charlie")
+    store2.request_restart_to_update()
+    debug_assert(store2.update_restarting.untracked(), "restart latched")
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie")], active=1, extra="\"updateStatus\":{\"state\":\"idle\"}"))
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie renamed")], active=1, extra=ready))
+    debug_assert(!store2.update_restarting.untracked(), "idle edge released update_restarting synchronously")
+    t2.advance(80.0)
+    t2.frame(ms=0.0)
+    debug_assert(!store2.update_restarting.untracked() && tm_alpha(t2, "Bravo") > 0.9, "frame 1 keeps restart released and close animation fresh")
+    t2.frame(ms=1000.0 / 60.0)
+    debug_assert(tm_alpha(t2, "Bravo") > 0.45 && t2.drawn_of("Charlie renamed") is Some(_) && y2 - tm_y(t2, "Charlie renamed") > 1.0, "coalesced list keeps latest title and animation")
+    t2.run_for(200.0)
+
+    // 3. OverlayDelta interleaved before Frame 1 stays applied without clobbering AND without breaking tab open motion.
+    let before_ov = tm_y(t2, "Charlie renamed")
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (4, "Delta tab"), (3, "Charlie renamed")], active=4))
+    route_snapshot(0, "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"}}")
+    debug_assert(store2.overlay_open.untracked(), "overlay delta applied synchronously")
+    t2.advance(80.0)
+    t2.frame(ms=0.0)
+    debug_assert(store2.overlay_open.untracked() && (tm_y(t2, "Charlie renamed") - before_ov).abs() < 0.5, "frame 1 list commit preserves overlay delta and fresh open start")
+    route_snapshot(0, "{\"overlayOnly\":true,\"overlay\":{\"open\":false,\"seq\":6}}")
+    t2.run_for(200.0)
+    forget_surface(0)
+    t2.dispose()
+  })
+}
+
+test "sidebar route_snapshot: stale >500ms transitions snap cleanly and real moveTabToFolder reply reads authoritative tab before frame 1" {
+  with_zan_test_globals(fn() {
+    register_attached_surface(0, "sidebar")
+    let calls : Array[String] = []
+    let store = SidebarStore::new(0, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    stores_by_wid[0] = store
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1))
+    let t = tm_tree(store)
+    let before_stale = tm_y(t, "Charlie")
+    let row = before_stale - tm_y(t, "Bravo")
+
+    // 1. Stale >500ms close followed by set_insets + frame snaps without ghost replay.
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie")], active=1))
+    t.advance(600.0)
+    unsafe { zan_pion_set_insets(0, 0, 0) }
+    t.frame(ms=0.0)
+    debug_assert(t.drawn_of("Bravo") is None && (before_stale - tm_y(t, "Charlie") - row).abs() < 0.5, "stale >500ms close after set_insets snaps cleanly")
+
+    // 2. Real moveTabToFolder reply reads authoritative folder_id immediately BEFORE Frame 1 (issuing setTabPinned)
+    //    without flushing or burning the pending close animation.
+    let folder = "\"folders\":[{\"id\":\"fld-1\",\"name\":\"Docs\",\"spaceId\":\"work\",\"items\":[]}]"
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1, extra=folder))
+    t.run_for(200.0)
+    let y_before = tm_y(t, "Charlie")
+    calls.clear()
+    store.pending_folder_pin_call.v = Some(("fld-1", [3]))
+    store.track_invoke(88L, "moveTabToFolder")
+    let moved_json = tm_route_json([(1, "Alpha"), (3, "Charlie")], active=1, extra=folder).replace("3\",\"spaceId\":\"work\"", "3\",\"spaceId\":\"work\",\"folderId\":\"fld-1\"")
+    route_snapshot(0, moved_json)
+    tm_call_invoke_reply(0, 88L, true, "true")
+    // Verified BEFORE Frame 1 draws: reply immediately saw authoritative folderId="fld-1" and invoked setTabPinned!
+    debug_assert(calls.contains("setTabPinned:{\"id\":3,\"pinned\":true}"), "real moveTabToFolder reply read authoritative folderId before frame 1, got " + calls.join("|"))
+    debug_assert(pending_list_wids.contains(0), "invoke reply did not prematurely flush pending close animation")
+    t.advance(140.0)
+    t.frame(ms=0.0)
+    debug_assert(tm_alpha(t, "Bravo") > 0.9 && (y_before - tm_y(t, "Charlie")).abs() < 0.5, "close animation still starts fresh at frame 1 after invoke reply")
+    forget_surface(0)
+    t.dispose()
+  })
+}
+
+fn tm_route_pin_json(id : Int, asleep : Bool, extra : Bool, extra_fields~ : String = "") -> String {
+  let ts = if extra { [(id, "Mail"), (2, "Bravo"), (3, "Charlie")] } else { [(id, "Mail"), (3, "Charlie")] }
+  tm_route_json(ts, active=if asleep { 3 } else { id }, extra=extra_fields)
+    .replace("https://example.com/\{id}", "https://mail.test/")
+    .replace("\"title\":\"Mail\"", "\"title\":\"Mail\",\"rowKey\":81,\"pinned\":true,\"pinnedUrl\":\"https://mail.test/\",\"discarded\":\{asleep}")
+    .replace("\"title\":\"Bravo\"", "\"title\":\"Bravo\",\"rowKey\":82")
+    .replace("\"title\":\"Charlie\"", "\"title\":\"Charlie\",\"rowKey\":83")
+}
+
+test "sidebar route_snapshot: drag-drop rollback and vanished anchor before frame 1 never resurrect closed tab or append to end" {
+  with_zan_test_globals(fn() {
+    // 1. Vanished explicit anchor before Frame 1 keeps explicit beforeId (never mutates into end-of-strip toIndex)
+    //    and invalid_move rollback keeps authoritative state without resurrecting the closed tab.
+    register_attached_surface(0, "sidebar")
+    let calls : Array[String] = []
+    let store = SidebarStore::new(0, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    stores_by_wid[0] = store
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie"), (4, "Delta")], active=2))
+    let t = tm_tree(store)
+    calls.clear()
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (4, "Delta")], active=2))
+    handle_sidebar_intent(store, shell_ui::ShellIntent::MoveTab("1", proto::TAB_DROP_TODAY, "3"))
+    let sent = calls.join("|")
+    debug_assert(sent.contains("\"beforeId\":3") && !sent.contains("\"toIndex\":"), "vanished anchor never turns into toIndex end-move: " + sent)
+    let err_raw = ("\"invalid_move\"\u{00}").to_bytes()
+    unsafe { zan_pion_invoke_reply(0, store.split_ahead_req.v, 0, bytes_data_ptr(err_raw)) }
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Tab, label="Charlie") is None && store.unpinned_ids.untracked() == [1, 2, 4] && store.tab_count.untracked() == 3, "invalid_move rollback keeps Charlie closed and order intact")
+    forget_surface(0)
+    t.dispose()
+  })
+}
+
+test "sidebar route_snapshot: macOS clearToday before frame 1 uses authoritative space tabs and survives re-entrancy" {
+  with_zan_test_globals(fn() {
+    register_attached_surface(0, "sidebar")
+    let ask = "\"hostUiActionSeq\":1,\"hostUiAction\":\"clearToday\""
+    let cleared : Array[String] = []
+    let store = SidebarStore::new(
+      0,
+      fn(m, p) {
+        if m == "clearToday" {
+          cleared.push(p)
+          route_snapshot(0, tm_route_json([(1, "Alpha")], active=1, extra=ask))
+        }
+      },
+      fn(_, _, _, _) { () },
+    )
+    stores_by_wid[0] = store
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo")], active=1))
+    let t = tm_tree(store)
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1))
+    let moved_home = tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1).replace("2\",\"spaceId\":\"work\"", "2\",\"spaceId\":\"home\"")
+    route_snapshot(0, moved_home)
+    route_snapshot(0, moved_home.replace("{\"windowId\"", "{" + ask + ",\"windowId\""))
+    t.run_for(400.0)
+    debug_assert(cleared.length() == 1 && cleared[0] == "{\"ids\":[3]}", "clearToday targeted only work tab 3, got " + cleared.join("|"))
+    debug_assert(store.tab_count.untracked() == 1 && t.query(view::Role::Tab, label="Charlie") is None, "re-entrant snapshot not overwritten by outer batch")
+    forget_surface(0)
+    t.dispose()
+  })
+}
+
+test "sidebar route_snapshot: batch_do rejects stale target invalidated before frame 1" {
+  with_zan_test_globals(fn() {
+    register_attached_surface(0, "sidebar")
+    let calls : Array[String] = []
+    let store = SidebarStore::new(0, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    stores_by_wid[0] = store
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1))
+    let t = tm_tree(store)
+    let key = batch_target_of(store.snapshot.untracked(), ["2", "3"])
+    calls.clear()
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie")], active=1))
+    batch_do(store, fn() { key }, fn() { () }, fn(_) { "close" }, None)
+    t.run_for(200.0)
+    debug_assert(!calls.join("|").contains("batchTabs:"), "batch_do rejected closed tab before frame 1")
+    forget_surface(0)
+    t.dispose()
+  })
+}
+
+test "sidebar route_snapshot: Pinned replacement before frame 1 resolves click and right-click popup to live session" {
+  with_zan_test_globals(fn() {
+    for plat in [0, 3] {
+      // 1. Click X before Frame 1 resolves rowKey=81 to live session 9.
+      register_attached_surface(0, "sidebar")
+      let calls : Array[String] = []
+      let store = SidebarStore::new(0, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = store
+      route_snapshot(0, tm_route_pin_json(1, false, true))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      t.check_looks(false)
+      t.run_for(450.0)
+      let r = t.get(view::Role::Tab, label="Mail").rect
+      let (px, py) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+      t.move_to(px, py)
+      t.tap_once(px, py)
+      debug_assert(calls.contains("closeTab:{\"id\":1}"), "plat=\{plat}: initial pinned close")
+      calls.clear()
+      route_snapshot(0, tm_route_pin_json(1, false, false))
+      route_snapshot(0, tm_route_pin_json(9, true, false))
+      t.tap_once(px, py)
+      t.run_for(300.0)
+      debug_assert(calls.contains("closeTab:{\"id\":9}"), "plat=\{plat}: click resolves rowKey=81 to live session 9")
+      forget_surface(0)
+      t.dispose()
+
+      // 2. Right-click popup before Frame 1 targets live session 9 and requests popupGeometry.
+      register_attached_surface(0, "sidebar")
+      let mcalls : Array[String] = []
+      let mstore = SidebarStore::new(0, fn(m, p) { mcalls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = mstore
+      let caps = "\"hostCaps\":{\"popupV1\":true,\"sidebarPushV1\":true,\"focusSidebarV1\":true}"
+      route_snapshot(0, tm_route_pin_json(1, false, true, extra_fields=caps))
+      let mt = ui::Tester::tree(fn(root) { build_sidebar_view(root, mstore) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      mt.check_looks(false)
+      mt.run_for(450.0)
+      let mr = mt.get(view::Role::Tab, label="Mail").rect
+      let (mx, my) = (mr.0 + mr.2 * 0.45, mr.1 + mr.3 * 0.5)
+      mt.move_to(mx, my)
+      mcalls.clear()
+      route_snapshot(0, tm_route_pin_json(1, false, false, extra_fields=caps))
+      route_snapshot(0, tm_route_pin_json(9, true, false, extra_fields=caps))
+      mt.right_click(mx, my)
+      debug_assert(mstore.context_menu_kind.untracked() == "tab" && mstore.context_menu_target_id.untracked() == "9" && mcalls.join("|").contains("popupGeometry:"), "plat=\{plat}: right-click targets live session 9")
+      forget_surface(0)
+      mt.dispose()
+    }
+  })
+}
+
+test "sidebar route_snapshot: Pinned replacement before frame 1 keeps external drag live on new session across frame 1" {
+  with_zan_test_globals(fn() {
+    for plat in [0, 3] {
+      register_attached_surface(0, "sidebar")
+      let dcalls : Array[String] = []
+      let dstore = SidebarStore::new(0, fn(m, p) { dcalls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = dstore
+      route_snapshot(0, tm_route_pin_json(1, false, true))
+      let dt = ui::Tester::tree(fn(root) { build_sidebar_view(root, dstore) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      dt.check_looks(false)
+      dt.run_for(450.0)
+      let dr = dt.get(view::Role::Tab, label="Mail").rect
+      let (dx, dy) = (dr.0 + dr.2 * 0.45, dr.1 + dr.3 * 0.5)
+      dt.move_to(dx, dy)
+      dt.press_at(dx, dy)
+      dcalls.clear()
+      route_snapshot(0, tm_route_pin_json(1, false, false))
+      route_snapshot(0, tm_route_pin_json(9, true, false))
+      dt.hold_move(dx + 40.0, dy)
+      dt.hold_move(dx + 60.0, dy)
+      dt.run_for(40.0)
+      let ext = dcalls.join("|")
+      debug_assert(ext.contains("tabDragUpdate:") && ext.contains("\"tabId\":9") && !ext.contains("\"tabId\":1,") && !ext.contains("\"phase\":\"cancel\""), "plat=\{plat}: external drag stays live on 9 across frame 1: " + ext)
+      let _ = shell_ui::shell_tab_drag_cancel()
+      forget_surface(0)
+      dt.dispose()
+
+      // 2. Active external drag rebinding mid-flight (moving or stationary probe) sends full geometry + refreshed row state for new session 9.
+      register_attached_surface(0, "sidebar")
+      let pcalls : Array[String] = []
+      let prid = signals::ref_new(340L)
+      let pstore = SidebarStore::new(0, fn(m, p) {
+        guard stores_by_wid.get(0) is Some(me) else { return }
+        let req = prid.v
+        prid.v += 1L
+        me.track_invoke(req, m)
+        if m == "tabDragUpdate" {
+          pcalls.push(p)
+          if p.contains("\"tabId\":9") && p.contains("\"phase\":\"move\"") && p.contains("\"rowW\":") && p.contains("\"grabX\":") {
+            let ok_raw = ("{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":true}\u{00}").to_bytes()
+            unsafe { zan_pion_invoke_reply(0, req, 1, bytes_data_ptr(ok_raw)) }
+          }
+        }
+      }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = pstore
+      route_snapshot(0, tm_route_pin_json(81, true, true))
+      let pt = ui::Tester::tree(fn(root) { build_sidebar_view(root, pstore) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      pt.check_looks(false)
+      pt.run_for(450.0)
+      let pr = pt.get(view::Role::Tab, label="Mail").rect
+      let (px, py) = (pr.0 + pr.2 * 0.45, pr.1 + pr.3 * 0.5)
+      pt.move_to(px, py)
+      pt.press_at(px, py)
+      pt.hold_move(px + 40.0, py)
+      pt.run_for(32.0)
+      pcalls.clear()
+      route_snapshot(0, tm_route_pin_json(81, true, false))
+      route_snapshot(0, tm_route_pin_json(9, false, false))
+      pt.frame(ms=16.67)
+      pt.run_for(100.0)
+      pt.hold_move(px + 60.0, py)
+      pt.hold_move(px + 75.0, py)
+      pt.run_for(144.0)
+      let pgot = pcalls.join("|")
+      debug_assert(!pgot.contains("\"rowDiscarded\":true") && pstore.external_card_shown.untracked() && pgot.contains("\"tabId\":9") && pgot.contains("\"rowW\":") && pgot.contains("\"grabX\":") && pgot.contains("\"rowDiscarded\":false"), "plat=\{plat}: stationary probe and resumed move after session rebind send clean geometry for 9: " + pgot)
+      let _ = shell_ui::shell_tab_drag_cancel()
+      forget_surface(0)
+      pt.dispose()
+
+      // 3. Prepare-only prewarm before Frame 1 rebind still sends terminal cancel and clears external drag state on release.
+      register_attached_surface(0, "sidebar")
+      let wcalls : Array[String] = []
+      let wrid = signals::ref_new(380L)
+      let wstore = SidebarStore::new(0, fn(m, p) {
+        guard m == "tabDragUpdate" && stores_by_wid.get(0) is Some(me) else { return }
+        wcalls.push(p)
+        let req = wrid.v
+        wrid.v += 1L
+        me.track_invoke(req, m)
+        if p.contains("\"phase\":\"prepare\"") {
+          let ok_raw = ("{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":false}\u{00}").to_bytes()
+          unsafe { zan_pion_invoke_reply(0, req, 1, bytes_data_ptr(ok_raw)) }
+        }
+      }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = wstore
+      route_snapshot(0, tm_route_pin_json(81, true, true))
+      let wt = ui::Tester::tree(fn(root) { build_sidebar_view(root, wstore) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      wt.check_looks(false)
+      wt.run_for(450.0)
+      let wr = wt.get(view::Role::Tab, label="Mail").rect
+      let (wx, wy) = (wr.0 + wr.2 * 0.45, wr.1 + wr.3 * 0.5)
+      wt.move_to(wx, wy)
+      wt.press_at(wx, wy)
+      route_snapshot(0, tm_route_pin_json(81, true, false))
+      route_snapshot(0, tm_route_pin_json(9, false, false))
+      wt.hold_move(wx - 5.0, wy + 6.0)
+      wt.run_for(36.0)
+      debug_assert(wcalls.length() == 1 && wcalls[0].contains("\"phase\":\"prepare\",\"tabId\":9,\"rowW\":"), "plat=\{plat}: prepare sent for live session 9: " + wcalls.join("|"))
+      wt.frame(ms=16.67)
+      wt.release(wx - 5.0, wy + 6.0)
+      wt.run_as_host(600.0, skip_unasked=true)
+      debug_assert(wcalls.length() == 2 && wcalls[1].contains("\"phase\":\"cancel\"") && !wstore.external_drag_live.v && wstore.external_drag_last_tid.v < 0 && wstore.external_drag_last_geom.v.row_w == 0.0, "plat=\{plat}: prepare-only drag sends terminal cancel and clears state after rebind: " + wcalls.join("|"))
+      forget_surface(0)
+      wt.dispose()
+
+      // 4. Coalesced burst after mid-drag session swap keeps full geometry across deferred moves & superseded replies until host confirms the latest req, and same-session prepare->start stays lightweight.
+      register_attached_surface(0, "sidebar")
+      let ccalls : Array[String] = []
+      let creqs : Array[Int64] = []
+      let crid = signals::ref_new(500L)
+      let cstore = SidebarStore::new(0, fn(m, p) {
+        guard m == "tabDragUpdate" && stores_by_wid.get(0) is Some(me) else { return }
+        let req = crid.v
+        crid.v += 1L
+        me.track_invoke(req, m)
+        ccalls.push(p)
+        creqs.push(req)
+        if req <= 501L {
+          me.handle_invoke_reply(req, true, "{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":true}")
+        }
+      }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = cstore
+      route_snapshot(0, tm_route_pin_json(1, false, true))
+      let ct = ui::Tester::tree(fn(root) { build_sidebar_view(root, cstore) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      ct.check_looks(false)
+      ct.run_for(450.0)
+      let cr = ct.get(view::Role::Tab, label="Mail").rect
+      let (cx, cy) = (cr.0 + cr.2 * 0.32, cr.1 + cr.3 * 0.35)
+      ct.move_to(cx, cy)
+      ct.press_at(cx, cy)
+      ct.hold_move(cx - 5.0, cy + 6.0)
+      ct.hold_move(cx + 42.0, cy)
+      debug_assert(ccalls.length() == 2 && ccalls[0].contains("\"phase\":\"prepare\",\"tabId\":1,\"rowW\":") && ccalls[1] == "{\"phase\":\"move\",\"tabId\":1}", "plat=\{plat}: same-session prepare->start stays lightweight: " + ccalls.join("|"))
+      ct.advance(8.0)
+      route_snapshot(0, tm_route_pin_json(1, false, false))
+      route_snapshot(0, tm_route_pin_json(9, false, false))
+      ct.move_to(cx + 60.0, cy)
+      ct.advance(8.0)
+      ct.move_to(cx + 76.0, cy)
+      // Simulate host FlushSupersededDragMoveReply(502) while 503 is still pending flush.
+      cstore.handle_invoke_reply(creqs[2], true, "{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":true}")
+      ct.advance(8.0)
+      ct.move_to(cx + 88.0, cy)
+      // Now host flushes the latest request (504) and replies ok=true -> subsequent move returns to lightweight.
+      cstore.handle_invoke_reply(creqs[4], true, "{\"ok\":true,\"zone\":\"sidebar\",\"cardShown\":true}")
+      ct.advance(8.0)
+      ct.move_to(cx + 96.0, cy)
+      debug_assert(ccalls.length() == 6 && ccalls[2].contains("\"tabId\":9,\"rowW\":") && ccalls[3].contains("\"tabId\":9,\"rowW\":") && ccalls[4].contains("\"tabId\":9,\"rowW\":") && ccalls[5] == "{\"phase\":\"move\",\"tabId\":9}", "plat=\{plat}: coalesced swap burst retains geometry across deferred/superseded moves until confirmed: " + ccalls.join("|"))
+      // Host error (!ok, e.g. tab_not_found from an earlier coalesced move) clears cardShown/zone so the sidebar ghost immediately recovers even while the pointer stays stationary.
+      cstore.handle_invoke_reply(creqs[5], false, "\"tab_not_found\"")
+      ct.run_as_host(300.0, skip_unasked=true)
+      debug_assert(!cstore.external_card_shown.untracked() && cstore.external_drag_zone.v == "" && cstore.external_drag_last_tid.v < 0 && ff_word_rect(ct, "Mail") is Some(_), "plat=\{plat}: !ok reply clears cardShown and restores stationary sidebar ghost")
+      let _ = shell_ui::shell_tab_drag_cancel()
+      ct.release(cx + 96.0, cy)
+      forget_surface(0)
+      ct.dispose()
+    }
+  })
+}
+
+test "sidebar route_snapshot: vanished unreplaced row before frame 1 cancels click, pointer-up, and active external drag" {
+  with_zan_test_globals(fn() {
+    for plat in [0, 3] {
+      for release_only in [false, true] {
+        register_attached_surface(0, "sidebar")
+        let calls : Array[String] = []
+        let store = SidebarStore::new(0, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        stores_by_wid[0] = store
+        route_snapshot(0, tm_route_pin_json(1, false, true))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+        t.check_looks(false)
+        t.run_for(450.0)
+        let r = t.get(view::Role::Tab, label="Bravo").rect
+        let (x, y) = (r.0 + r.2 - 14.0, r.1 + r.3 * 0.5)
+        t.move_to(x, y)
+        if release_only { t.press_at(x, y) }
+        calls.clear()
+        route_snapshot(0, tm_route_pin_json(1, false, false))
+        if release_only { t.release(x, y) } else { t.tap_once(x, y) }
+        t.run_for(300.0)
+        debug_assert(!calls.join("|").contains("closeTab:"), "plat=\{plat} up=\{release_only}: vanished row emits no closeTab: " + calls.join("|"))
+        forget_surface(0)
+        t.dispose()
+      }
+
+      // Active external drag whose source tab disappears before Frame 1 sends a terminal cancel on release (no drop).
+      register_attached_surface(0, "sidebar")
+      let ecalls : Array[String] = []
+      let rid = signals::ref_new(300L)
+      let estore = SidebarStore::new(0, fn(m, p) {
+        guard stores_by_wid.get(0) is Some(me) else { return }
+        let req = rid.v
+        rid.v += 1L
+        me.track_invoke(req, m)
+        if m == "tabDragUpdate" {
+          ecalls.push(p)
+          if p.contains("\"phase\":\"move\"") {
+            let ok_raw = ("{\"ok\":true,\"zone\":\"webview_left\",\"cardShown\":true}\u{00}").to_bytes()
+            unsafe { zan_pion_invoke_reply(0, req, 1, bytes_data_ptr(ok_raw)) }
+          }
+        }
+      }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = estore
+      route_snapshot(0, tm_route_pin_json(1, false, true))
+      let et = ui::Tester::tree(fn(root) { build_sidebar_view(root, estore) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      et.check_looks(false)
+      et.run_for(450.0)
+      let br = et.get(view::Role::Tab, label="Bravo").rect
+      let (bx, by) = (br.0 + br.2 * 0.5, br.1 + br.3 * 0.5)
+      et.move_to(bx, by)
+      et.press_at(bx, by)
+      et.hold_move(345.0, by)
+      et.run_for(80.0)
+      debug_assert(estore.external_card_shown.untracked(), "plat=\{plat}: external drag card shown")
+      route_snapshot(0, tm_route_pin_json(1, false, false))
+      et.release(345.0, by)
+      et.run_as_host(600.0, skip_unasked=true)
+      let got = ecalls.join("|")
+      debug_assert(got.contains("\"phase\":\"cancel\"") && !got.contains("\"phase\":\"drop\""), "plat=\{plat}: vanished external drag sends cancel without drop: " + got)
+      forget_surface(0)
+      et.dispose()
+    }
+  })
+}
+
+test "sidebar route_snapshot: batch context menu before frame 1 filters out tabs moved to another space or folded" {
+  with_zan_test_globals(fn() {
+    for plat in [0, 3] {
+      register_attached_surface(0, "sidebar")
+      let calls : Array[String] = []
+      let store = SidebarStore::new(0, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = store
+      let caps = "\"hostCaps\":{\"popupV1\":true,\"sidebarPushV1\":true,\"focusSidebarV1\":true}"
+      route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie"), (4, "Delta")], active=2, extra=caps))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      t.check_looks(false)
+      t.run_for(450.0)
+      let mod = if plat == 0 { ui::mod_cmd } else { ui::mod_ctrl }
+      msel_click(t, "Charlie", mod)
+      msel_click(t, "Delta", mod)
+      let br = t.get(view::Role::Tab, label="Bravo").rect
+      let (bx, by) = (br.0 + br.2 * 0.5, br.1 + br.3 * 0.5)
+      t.move_to(bx, by)
+      calls.clear()
+      let moved = tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie"), (4, "Delta")], active=2, extra=caps)
+        .replace("3\",\"spaceId\":\"work\"", "3\",\"spaceId\":\"home\"")
+      route_snapshot(0, moved)
+      t.right_click(bx, by)
+      let raw = store.context_menu_target_id.untracked()
+      debug_assert(store.context_menu_kind.untracked() == "tabs" && batch_target_ids(raw) == "2,4" && batch_verify(store, store.snapshot.untracked(), raw) is Some(_), "plat=\{plat}: batch menu filters out cross-space tab 3: " + batch_target_ids(raw))
+      t.frame(ms=16.67)
+      debug_assert(store.context_menu_kind.untracked() == "tabs", "plat=\{plat}: batch menu survives frame 1 selection shrink")
+      forget_surface(0)
+      t.dispose()
+
+      // Nested ancestor folder collapse (Project -> Reading -> Doc) filters out Doc before Frame 1 and keeps menu open.
+      register_attached_surface(0, "sidebar")
+      let fcalls : Array[String] = []
+      let fstore = SidebarStore::new(0, fn(m, p) { fcalls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = fstore
+      let mk_nest = fn(collapsed : Bool) -> String {
+        msel_snapshot("w", false, 1, 0, "," + caps)
+          .replace("\"folderId\":\"f\"", "\"pinned\":true,\"folderId\":\"f\"")
+          .replace("\"folders\":[{\"id\":\"f\"", "\"folders\":[{\"id\":\"project\",\"spaceId\":\"w\",\"name\":\"Project\",\"collapsed\":\{collapsed}},{\"id\":\"f\",\"parentId\":\"project\"")
+      }
+      route_snapshot(0, mk_nest(false))
+      let ft = ui::Tester::tree(fn(root) { build_sidebar_view(root, fstore) }, w=300.0, h=620.0, platform=plat, keys=plat, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+      ft.check_looks(false)
+      ft.run_for(450.0)
+      msel_click(ft, "Doc", mod)
+      msel_click(ft, "Beta", mod)
+      let nr = ft.get(view::Role::Tab, label="Notes").rect
+      let (nx, ny) = (nr.0 + nr.2 * 0.5, nr.1 + nr.3 * 0.5)
+      ft.move_to(nx, ny)
+      fcalls.clear()
+      route_snapshot(0, mk_nest(true))
+      ft.right_click(nx, ny)
+      ft.frame(ms=16.67)
+      let fraw = fstore.context_menu_target_id.untracked()
+      debug_assert(fstore.context_menu_kind.untracked() == "tabs" && batch_target_ids(fraw) == "1,3" && batch_verify(fstore, fstore.snapshot.untracked(), fraw) is Some(_), "plat=\{plat}: ancestor collapse filters out Doc(6): " + batch_target_ids(fraw))
+      forget_surface(0)
+      ft.dispose()
+    }
+  })
+}
+
+test "sidebar route_snapshot: space reorder in-flight and async rejection preserve fresh frame 1 tab close" {
+  with_zan_test_globals(fn() {
+    for reject_late in [false, true] {
+      register_attached_surface(0, "sidebar")
+      let rid = signals::ref_new(200L)
+      let req_id = signals::ref_new(-1L)
+      let store = SidebarStore::new(0, fn(m, _p) {
+        let cur = rid.v
+        rid.v += 1L
+        guard stores_by_wid.get(0) is Some(st0) else { return }
+        st0.track_invoke(cur, m)
+        if m == "reorderSpaces" { req_id.v = cur }
+      }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = store
+      let cap = "\"hostCaps\":{\"updateSpaceV1\":true,\"reorderSpacesV1\":true,\"sidebarPushV1\":true}"
+      route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=2, extra=cap))
+      let t = tm_tree(store)
+      zan_reorder_spaces(store, ["home", "work"])
+      debug_assert(req_id.v >= 0L, "reorderSpaces request tracked")
+      let y_before = tm_y(t, "Charlie")
+      let after = tm_route_json([(1, "Alpha"), (3, "Charlie")], active=3, extra=cap).replace("\"name\":\"Work\"", "\"name\":\"Renamed\"")
+      route_snapshot(0, after)
+      if reject_late { t.advance(140.0) }
+      let err_raw = ("\"disk_write_failed\"\u{00}").to_bytes()
+      unsafe { zan_pion_invoke_reply(0, req_id.v, 0, bytes_data_ptr(err_raw)) }
+      debug_assert(store.snapshot.untracked().spaces[0].id == "work" && store.snapshot.untracked().spaces[0].name == "Renamed" && store.tab_by_id(2) is None, "rollback keeps latest space name and closed tab")
+      if !reject_late { t.advance(140.0) }
+      debug_assert(t.frame_as_host(), "pending tab close frame wakes after space reject")
+      debug_assert(tm_alpha(t, "Bravo") > 0.9 && (y_before - tm_y(t, "Charlie")).abs() < 0.5, "late=\{reject_late}: close animation starts fresh on frame 1")
+      forget_surface(0)
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar route_snapshot: non-reorder drag return flight still animates unrelated tab close on frame 1" {
+  with_zan_test_globals(fn() {
+    for stall in [0.0, 33.0, 140.0] {
+      register_attached_surface(0, "sidebar")
+      let store = SidebarStore::new(0, fn(_, _) { () }, fn(_, _, _, _) { () })
+      stores_by_wid[0] = store
+      route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie"), (4, "Delta")], active=2))
+      let t = tm_tree(store)
+      let dr = t.get(view::Role::Tab, label="Delta").rect
+      let (dx, dy) = (dr.0 + dr.2 * 0.5, dr.1 + dr.3 * 0.5)
+      t.move_to(dx, dy)
+      t.press_at(dx, dy)
+      t.hold_move(dx, dy + 12.0)
+      t.run_for(60.0)
+      t.release(dx, dy + 12.0)
+      debug_assert(shell_ui::shell_tab_rows_has_pending_shifts(window_id="route-motion") && !shell_ui::shell_tab_rows_has_pending_commit(window_id="route-motion"), "return flight active without pending commit")
+      let y_before = tm_y(t, "Charlie")
+      route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie"), (4, "Delta")], active=3))
+      t.advance(stall)
+      debug_assert(t.frame_as_host(), "stall=\{stall}: frame wakes for deferred close during return flight")
+      debug_assert(tm_alpha(t, "Bravo") > 0.9 && (y_before - tm_y(t, "Charlie")).abs() < 0.5, "stall=\{stall}: Bravo fades freshly from alpha > 0.9")
+      forget_surface(0)
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar route_snapshot: row_sessions evicts obsolete row_keys after wake, unpin, and close" {
+  with_zan_test_globals(fn() {
+    register_attached_surface(0, "sidebar")
+    let store = SidebarStore::new(0, fn(_, _) { () }, fn(_, _, _, _) { () })
+    stores_by_wid[0] = store
+    let base = tm_route_json([(3, "Charlie")], active=3).replace("\"title\":\"Charlie\"", "\"title\":\"Charlie\",\"rowKey\":83")
+    route_snapshot(0, base)
+    let t = tm_tree(store)
+    for i in 0..<5 {
+      let rk = 1000 + i
+      let tid = 2000 + i
+      route_snapshot(0, tm_route_pin_json(rk, true, false).replace("\"rowKey\":81", "\"rowKey\":\{rk}"))
+      t.run_for(200.0)
+      route_snapshot(0, tm_route_pin_json(tid, false, false).replace("\"rowKey\":81", "\"rowKey\":\{rk}"))
+      t.frame(ms=16.67)
+      route_snapshot(0, tm_route_pin_json(tid, false, false).replace("\"rowKey\":81", "\"rowKey\":\{3000 + i}").replace("\"pinned\":true", "\"pinned\":false"))
+      t.run_for(200.0)
+      route_snapshot(0, base)
+      t.run_for(200.0)
+    }
+    debug_assert(store.row_sessions.length() == 1 && store.list_view.row_sessions.length() == 1, "obsolete row_keys evicted from store and mirror")
+    forget_surface(0)
+    t.dispose()
+  })
+}
+
+test "sidebar route_snapshot: real dual-window hook lifecycle and zan_pion_detach cleanup" {
+  with_zan_test_globals(fn() {
+    register_attached_surface(0, "sidebar")
+    let s1 = match stores_by_wid.get(0) { Some(s) => s; None => { debug_assert(false, "s1 missing"); return } }
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1))
+    let s2 = SidebarStore::new(0, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let td = ui::Tester::tree(
+      fn(root) { build_sidebar_view(root, s1) },
+      w=260.0,
+      h=420.0,
+      platform=0,
+      keys=0,
+      theme=lg::ui_theme,
+      list_motion_overlap_allowed=true,
+      windows_beside=true,
+    )
+    td.check_looks(false)
+    ui::set_window_tree(fn(_id : Int, _what : String) {
+      fn(root : view::View) -> Unit { build_sidebar_view(root, s2) }
+    })
+    td.run_for(200.0)
+    let wid2 = ui::window_open_here("sidebar")
+    debug_assert(wid2 > 0, "second sidebar window opened")
+    register_attached_surface(wid2, "sidebar")
+    stores_by_wid[wid2] = s2
+    td.set_window_beside_size(wid2, 260.0, 420.0)
+    route_snapshot(wid2, tm_route_json([(1, "Win2 Alpha"), (2, "Win2 Bravo"), (3, "Win2 Charlie")], active=1))
+    td.run_for(200.0)
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (3, "Charlie")], active=1))
+    route_snapshot(wid2, tm_route_json([(1, "Win2 Alpha"), (3, "Win2 Charlie")], active=1))
+    debug_assert(pending_list_wids.contains(0) && pending_list_wids.contains(wid2) && pending_list_hook.v != 0, "both real windows armed")
+    td.advance(140.0)
+    td.frame(ms=0.0)
+    debug_assert(!pending_list_wids.contains(0) && !pending_list_wids.contains(wid2) && pending_list_hook.v == 0, "both real windows flushed and hook removed")
+    debug_assert(tm_alpha(td, "Bravo") > 0.9 && !s1.list_view.dirty.v && !s2.list_view.dirty.v && s1.list_view.unpinned_ids.untracked() == [1, 3] && s2.list_view.unpinned_ids.untracked() == [1, 3], "both real windows committed presentation mirror on frame 1")
+    td.run_for(200.0)
+    route_snapshot(0, tm_route_json([(1, "Alpha"), (2, "Bravo"), (3, "Charlie")], active=1))
+    route_snapshot(wid2, tm_route_json([(1, "Win2 Alpha"), (2, "Win2 Bravo"), (3, "Win2 Charlie")], active=1))
+    debug_assert(pending_list_wids.contains(0) && pending_list_wids.contains(wid2) && pending_list_hook.v != 0, "both real windows re-armed")
+    unsafe { zan_pion_detach(wid2) }
+    debug_assert(!pending_list_wids.contains(wid2) && !sidebar_wids.contains(wid2) && !s2.list_view.dirty.v && pending_list_wids.contains(0) && pending_list_hook.v != 0, "detaching window 2 keeps hook alive for window 0")
+    td.frame(ms=0.0)
+    debug_assert(!pending_list_wids.contains(0) && pending_list_hook.v == 0 && !s1.list_view.dirty.v && s1.list_view.unpinned_ids.untracked() == [1, 2, 3], "window 0 mirror still flushes after window 2 detach")
+    forget_surface(0)
+    debug_assert(!sidebar_wids.contains(0) && pending_list_wids.is_empty() && pending_list_hook.v == 0, "all real windows cleaned")
+    td.dispose()
   })
 }
 
