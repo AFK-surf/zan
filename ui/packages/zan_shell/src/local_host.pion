@@ -1,3 +1,5 @@
+// Host-stub shim for offline `pion test ui/packages/zan_shell`.
+// Never shipped in production builds (`build-mac-remote.sh` / `build-win-remote.py` swap in `ui/native/remote_host.pion`).
 import "host"
 import "host_gpu3d"
 import "view"

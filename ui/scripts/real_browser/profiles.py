@@ -741,8 +741,6 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
     if search_base:
         args.extend(["--google-base-url=" + search_base, "--no-proxy-server",
                      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
-    if lib:
-        args.append("--zan-invar-lib=" + str(lib))
     if profile_id is not None:
         args.append("--profile-directory=" + profile_id)
     e2e_checks.assert_zero_zan_ui_switches(args)
@@ -1545,8 +1543,7 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False, sm
         # Standalone profiles runs keep invoking e2e-real-engine.mjs directly.
         e2e_start = time.monotonic()
         subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
-                        "--address-panel", "--input-python", sys.executable,
-                        *(["--invar-lib", str(lib)] if lib else [])], check=True)
+                        "--address-panel", "--input-python", sys.executable], check=True)
         print(f"[timing] e2e-real-engine ms={(time.monotonic() - e2e_start) * 1000:.0f}", flush=True)
     print(f"Real profile gate passed in {time.monotonic() - start:.1f}s")
 
@@ -1743,23 +1740,12 @@ def main():
             run_ci_suites(browser, override, trace_lib, tier=args.tier)
         elif args.suite == "extended_smoke":
             import extended_smoke
-            plat_key = "darwin-arm64" if sys.platform == "darwin" else "win32-x64"
-            # Only trust manifest version/commit when running the manifest-pinned host;
-            # explicit --exe (dev/custom host) passes None so gates fail closed and run strictly.
-            host_version = version if args.exe is None else None
-            host_commit = (
-                manifest.get("artifacts", {}).get(plat_key, {}).get("build", {}).get("zanCommit")
-                if args.exe is None
-                else None
-            )
             extended_smoke.run(
                 browser,
                 override,
                 launch,
                 until,
                 seed_compact_spaces,
-                host_version=host_version,
-                host_commit=host_commit,
             )
             if sys.platform == "win32":
                 import win_gpu_fallback_probe
@@ -1782,7 +1768,7 @@ def main():
         elif args.suite == "atc":
             import atc_routing
             with search_provider() as (base, _, _):
-                atc_routing.run_atc_routing(browser, override, until, base, require_supported=True)
+                atc_routing.run_atc_routing(browser, override, until, base)
             print("PASS atc_routing", flush=True)
             return
         elif args.suite == "layout":

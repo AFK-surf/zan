@@ -238,8 +238,8 @@ extern "C" void zan_diag_forget(int sid) {
 
 
 #if defined(_WIN32)
-// Exported from `zan_invar_shell.dll` via `zan_invar_bridge.c` so `zan_remote.dll`
-// keeps a strict single-symbol (`zan_remote_v1`) export table.
+// Kept unexported on Windows so `zan_remote.dll` preserves a strict
+// single-symbol (`zan_remote_v1`) export table.
 #define ZAN_DIAG_EXPORT
 #else
 #define ZAN_DIAG_EXPORT __attribute__((visibility("default")))

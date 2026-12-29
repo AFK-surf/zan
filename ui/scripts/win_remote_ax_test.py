@@ -1079,10 +1079,10 @@ class WinRemoteAxTest(unittest.TestCase):
             (host_dir / "zan_invar_gpu.dll").write_bytes(b"old-gpu")
             with mock.patch.object(win_cand.sys, "platform", "win32"):
                 with self.assertRaisesRegex(RuntimeError, "ZAN_WIN_REMOTE_DEFAULT_V1"):
-                    with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=False):
+                    with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll"):
                         pass
                 (host_dir / "chrome.dll").write_bytes(b"host-dll ZAN_WIN_REMOTE_DEFAULT_V1 end")
-                with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll", explicit_remote=False) as (b_ok, ov_ok):
+                with win_cand.candidate(host_exe, cand_dir / "zan_remote.dll") as (b_ok, ov_ok):
                     self.assertIsNone(ov_ok)
                     self.assertEqual(b_ok.with_name("zan_remote.dll").read_bytes(), b"new-remote-bytes")
                     self.assertFalse(b_ok.with_name("zan_invar_shell.dll").exists())

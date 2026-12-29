@@ -21,7 +21,6 @@
  * Usage:
  *   node engine/scripts/e2e-real-engine.mjs \
  *     --chromium-bin /path/to/Chromium \
- *     [--invar-lib /path/to/libzan_invar_shell.dylib] \
  *     [--shots-dir /tmp/zan-shots] \
  *     [--persisted-store-fixture]
  */
@@ -32,7 +31,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { assertNativeGpuHost, assertNativeInvarLib } from "../../scripts/release/native-host-check.mjs";
+import { assertNativeGpuHost } from "../../scripts/release/native-host-check.mjs";
 import { CdpClient, closeBrowserGracefully } from "./e2e-cdp-client.mjs";
 import { hasNativeAxLabel, pressNativeAxLabel, waitForNativeAxLabel } from "./e2e-ax-helper.mjs";
 
@@ -904,7 +903,7 @@ async function waitFor(fn, timeoutMs = 15000, label = "condition") {
   throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ""}`);
 }
 
-export function buildLaunchArgs(profileDir, cdpPort, url, { invarLib = "", platform = process.platform } = {}) {
+export function buildLaunchArgs(profileDir, cdpPort, url, { platform = process.platform } = {}) {
   // CRITICAL (Stage 3C): Do NOT pass --zan-invar-ui or --zan-shell-dir.
   // Native GPU UI must activate by default with zero React WebUI targets.
   const launchArgs = [
@@ -918,7 +917,6 @@ export function buildLaunchArgs(profileDir, cdpPort, url, { invarLib = "", platf
     "--window-size=1280,820",
     ...(platform === "win32" ? ["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"] : []),
     ...(platform === "darwin" ? ["--use-mock-keychain"] : []),
-    ...(invarLib ? [`--zan-invar-lib=${invarLib}`] : []),
     url,
   ];
   assertZeroZanUiSwitches(launchArgs);
@@ -980,7 +978,6 @@ async function runCli(argv = process.argv.slice(2)) {
   const runId = `run-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(4).toString("hex")}`;
   const startedAt = new Date().toISOString();
   const chromiumBin = flag("--chromium-bin") ? path.resolve(flag("--chromium-bin")) : "";
-  const invarLib = flag("--invar-lib") ? path.resolve(flag("--invar-lib")) : "";
   const shotsDir = flag("--shots-dir") ? path.resolve(flag("--shots-dir")) : "";
   const persistedFixture = argv.includes("--persisted-store-fixture");
   const runDir = shotsDir ? path.join(shotsDir, runId) : "";
@@ -1006,9 +1003,6 @@ async function runCli(argv = process.argv.slice(2)) {
       throw new Error(`Missing real Chromium binary at ${chromiumBin || "(unset --chromium-bin)"}`);
     }
     assertNativeGpuHost(chromiumBin, process.platform);
-    if (invarLib) {
-      assertNativeInvarLib(invarLib, process.platform);
-    }
 
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zan-native-e2e-"));
     const tmpProfileDir = path.join(tmpRoot, "user-data");
@@ -1049,7 +1043,7 @@ async function runCli(argv = process.argv.slice(2)) {
 
     // --- Boot #1: Zero-flag default native GPU verification ---
     const cdpPort1 = await pickFreePort();
-    activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort1, startUrl, { invarLib }), runId, tmpProfileDir);
+    activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort1, startUrl), runId, tmpProfileDir);
 
     const versionInfo = await waitFor(
       () => fetchJson(`http://127.0.0.1:${cdpPort1}/json/version`),
@@ -1211,7 +1205,7 @@ async function runCli(argv = process.argv.slice(2)) {
     let boot2Residual = null;
     if (persistedFixture) {
       const cdpPort2 = await pickFreePort();
-      activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort2, startUrl, { invarLib }), runId, tmpProfileDir);
+      activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort2, startUrl), runId, tmpProfileDir);
       const versionInfo2 = await waitFor(
         () => fetchJson(`http://127.0.0.1:${cdpPort2}/json/version`),
         20000,
@@ -1278,8 +1272,6 @@ async function runCli(argv = process.argv.slice(2)) {
       host: `Real Chromium (${browserVersion})`,
       browserVersion,
       chromiumBin,
-      invarLib: invarLib || null,
-      usesExternalInvarLib: Boolean(invarLib),
       zeroZanSwitches: true,
       platform: process.platform,
       defaultNativeGpu: true,
