@@ -231,8 +231,7 @@ jobs:
           printf 'int main() { return 0; }\n' > "$probe/probe.cc"
           if ! clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe" 2>/dev/null; then
             major="$(clang++ -dumpversion | cut -d. -f1)"
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends "libclang-rt-${major}-dev"
+            bash .github/scripts/apt-install.sh "libclang-rt-${major}-dev"
             clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe"
           fi
           "$probe/probe"
