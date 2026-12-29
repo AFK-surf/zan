@@ -1269,6 +1269,178 @@ inline std::string ResolveLoopbackBaseUrlForBuild(
   return NormalizeLoopbackBaseUrl(raw);
 }
 
+struct SyncScopeMask {
+  bool tabs = false;
+  bool history = false;
+  bool spaces = false;
+  bool bookmarks = false;
+  bool extensions = false;
+  bool operator==(const SyncScopeMask&) const = default;
+};
+
+inline SyncScopeMask SyncScopeMaskFromPrefs(const SyncPrefs& p) {
+  return {p.tabs, p.history, p.spaces, p.bookmarks, p.extensions};
+}
+
+inline std::vector<std::string> SyncedScopesFromMask(const SyncScopeMask& m) {
+  std::vector<std::string> out;
+  if (m.tabs) out.emplace_back("tabs");
+  if (m.history) out.emplace_back("history");
+  if (m.spaces) out.emplace_back("spaces");
+  if (m.bookmarks) out.emplace_back("bookmarks");
+  if (m.extensions) out.emplace_back("extensions");
+  return out;
+}
+
+inline std::string NormalizeSyncAccountEmail(std::string_view email) {
+  std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(email);
+  std::string out;
+  out.reserve(trimmed.size());
+  for (char c : trimmed) out.push_back(sync_policy_detail::ToLowerAscii(c));
+  return out;
+}
+
+inline bool ShouldApplyPostSyncForAccount(std::string_view in_flight_email,
+                                          std::string_view result_email) {
+  return !in_flight_email.empty() && !result_email.empty() &&
+         SyncEmailsEqualIgnoreCase(in_flight_email, result_email);
+}
+
+inline constexpr size_t kMaxSyncStateJsonBytes = 4 * 1024 * 1024;
+
+enum class SyncStateEmailReadStatus { kNotFound, kOk, kError };
+
+struct SyncStateEmailReadResult {
+  SyncStateEmailReadStatus status = SyncStateEmailReadStatus::kNotFound;
+  std::string account_email;
+};
+
+inline SyncStateEmailReadResult ParseStateAccountEmailJson(
+    std::string_view raw) {
+  if (raw.empty() || raw.size() > kMaxSyncStateJsonBytes ||
+      !sync_policy_detail::IsValidUtf8(raw)) {
+    return {SyncStateEmailReadStatus::kError, {}};
+  }
+  sync_policy_detail::JsonScanner sc(raw);
+  std::string email;
+  const bool parsed =
+      sync_policy_detail::ForEachObjectField(sc, [&](std::string_view key) {
+    if (key != "account_email") return sc.SkipValue(1);
+    if (sc.Peek('"')) {
+      if (!sc.ParseString(&email)) return false;
+      email = NormalizeSyncAccountEmail(email);
+      return true;
+    }
+    return sc.Peek('n') ? sc.SkipValue(1) : false;
+  });
+  if (!parsed || !sc.AtEnd()) return {SyncStateEmailReadStatus::kError, {}};
+  return {SyncStateEmailReadStatus::kOk, std::move(email)};
+}
+
+inline bool IsStateAccountConflicting(std::string_view expected_email,
+                                      std::string_view state_email) {
+  return !state_email.empty() &&
+         (expected_email.empty() ||
+          !SyncEmailsEqualIgnoreCase(expected_email, state_email));
+}
+
+struct SyncAdapterDesiredSet {
+  bool history = false;
+  bool bookmarks = false;
+  bool extensions = false;
+  bool operator==(const SyncAdapterDesiredSet&) const = default;
+};
+
+inline SyncAdapterDesiredSet ComputeDesiredSyncAdapters(
+    bool shutting_down, bool permanently_deleted, const SyncPrefs& eff) {
+  if (shutting_down || permanently_deleted || !eff.feature_enabled ||
+      !eff.enabled) {
+    return SyncAdapterDesiredSet{};
+  }
+  return {eff.history, eff.bookmarks, eff.extensions};
+}
+
+inline bool CanConstructSyncAdapters(bool owner_verified,
+                                     bool cleanup_in_flight,
+                                     bool cleanup_failed,
+                                     std::string_view verified_owner_email,
+                                     std::string_view current_account_email) {
+  return owner_verified && !cleanup_in_flight && !cleanup_failed &&
+         !verified_owner_email.empty() && !current_account_email.empty() &&
+         SyncEmailsEqualIgnoreCase(verified_owner_email, current_account_email);
+}
+
+inline bool ShouldCleanAdapterStateForOwner(
+    bool any_state_file_exists, bool owner_file_valid,
+    std::string_view persisted_owner_email,
+    std::string_view current_account_email,
+    bool cleanup_pending_marker = false) {
+  if (cleanup_pending_marker) return true;
+  if (!any_state_file_exists) return false;
+  if (!owner_file_valid || persisted_owner_email.empty() ||
+      current_account_email.empty()) {
+    return true;
+  }
+  return !SyncEmailsEqualIgnoreCase(persisted_owner_email,
+                                    current_account_email);
+}
+
+inline constexpr int kSyncAdapterWarmupMaxRetries = 3;
+
+inline std::optional<int64_t> ComputeAdapterWarmupDelayMs(int retry_index) {
+  if (retry_index < 0 || retry_index >= kSyncAdapterWarmupMaxRetries) {
+    return std::nullopt;
+  }
+  return static_cast<int64_t>(1000) << retry_index;
+}
+
+inline bool ShouldApplySyncedScope(bool requested_at_start,
+                                   bool inbox_has_scope,
+                                   bool current_enabled,
+                                   bool cancelled,
+                                   uint64_t start_adapter_gen,
+                                   uint64_t current_adapter_gen) {
+  return requested_at_start && inbox_has_scope && current_enabled &&
+         !cancelled && start_adapter_gen > 0 &&
+         start_adapter_gen == current_adapter_gen;
+}
+
+inline bool ShouldAckHistoryExport(uint64_t in_flight_seq, bool sync_ok,
+                                   uint64_t op_gen, uint64_t current_session_gen,
+                                   bool shutting_down,
+                                   bool permanently_deleted) {
+  return in_flight_seq > 0 && sync_ok && op_gen == current_session_gen &&
+         !shutting_down && !permanently_deleted;
+}
+
+inline SyncStatusInfo ApplyAdapterErrorToStatusView(
+    SyncStatusInfo view,
+    bool sync_enabled,
+    bool has_adapter_error,
+    bool cleanup_failed = false) {
+  if (cleanup_failed && view.state != "syncing") {
+    view.state = "error";
+    view.message = "Could not clear local sync state — restart or retry.";
+    return view;
+  }
+  if (sync_enabled && has_adapter_error && view.state != "syncing" &&
+      view.state != "paused_reauth" && view.state != "signed_out") {
+    view.state = "error";
+    view.message = "Local sync state error — sign out and sign in again.";
+  }
+  return view;
+}
+
+inline bool ShouldSkipShutdownFlushForStaleOutbox(uint64_t outbox_built_dirty_seq,
+                                                  uint64_t dirty_seq,
+                                                  const SyncPrefs& eff,
+                                                  bool history_has_pending) {
+  const bool has_outbox_scopes =
+      eff.tabs || eff.spaces || eff.history || eff.bookmarks || eff.extensions;
+  if (outbox_built_dirty_seq != dirty_seq && has_outbox_scopes) return true;
+  return eff.history && history_has_pending;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_POLICY_H_

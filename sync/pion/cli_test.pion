@@ -108,3 +108,31 @@ test "diag_log_rotation_and_best_effort_fail_open" (w : World) {
   let _ = remove_optional_file(w, bak_path)
   let _ = fs::remove_dir(w, base)
 }
+
+test "delete_remote_persists_adapter_cleanup_pending_even_when_inbox_removal_fails" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-del-marker-test-" + suffix)
+  let cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, profile: "default" }
+  let inbox_path = sync_path(cfg, "inbox.json")
+  let pdir = path_parent(inbox_path)
+  let _ = fs::create_dir_all(w, pdir)
+  let _ = fs::create_dir(w, inbox_path)
+  let st = zan_sync_core::SyncStateDoc::{
+    ..zan_sync_core::empty_sync_state_doc("dev-1"),
+    account_email: Some("lin@example.com"),
+  }
+  let res = finalize_delete_remote_local_cleanup(w, cfg, st, inbox_path, 3, 0L)
+  assert(res.is_err(), "directory inbox.json must return error")
+  let marker_path = sync_path(cfg, "adapter_cleanup_pending")
+  let marker = match read_optional_text(w, marker_path) { Ok(Some(s)) => s, _ => "" }
+  assert(marker == "1\n", "adapter_cleanup_pending must be atomically written before inbox.json removal")
+  let _ = fs::remove_dir(w, inbox_path)
+  let _ = remove_optional_file(w, marker_path)
+  let _ = remove_optional_file(w, sync_path(cfg, "state.json"))
+  let _ = remove_optional_file(w, sync_path(cfg, "status.json"))
+  let _ = remove_optional_file(w, sync_path(cfg, "sync.log"))
+  let _ = fs::remove_dir(w, pdir)
+  let _ = fs::remove_dir(w, path_parent(pdir))
+  let _ = fs::remove_dir(w, path_parent(path_parent(pdir)))
+  let _ = fs::remove_dir(w, base)
+}
