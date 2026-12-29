@@ -3,7 +3,7 @@
 //   - Snapshot JSON parsing & URL/favicon filtering
 //   - Relative time formatting & host-message isolation
 //   - Settings → About (`Early Access` toggle, `Sync settings`, paused footnote)
-//   - Settings → Sync (all states, Google G button, waiting states, 3-card layout, delete confirm dialog)
+//   - Settings → Sync (every face of the status row, the on/off switch, Google G button, delete confirm dialog)
 //   - Library → Other Devices (signed-in-only visibility, empty state, >1h relative time, 8-tab collapse, keyboard nav)
 //   - Light/Dark `contrast_faults == 0`, narrow 480pt/560pt layout, and `assert_shadow_clip`
 
@@ -121,11 +121,12 @@ test "Sync snapshot decoding, relative times, and host-message isolation" {
   // 2. Relative time formatting (P0-3 & P1-3)
   let now = ui::tester_wall
   let now_i = now.to_int64()
-  debug_assert(sync_format_synced_ago(0L, now) == "Synced just now", "0 => just now")
-  debug_assert(sync_format_synced_ago(now_i - 30000L, now) == "Synced just now", "30s => just now")
-  debug_assert(sync_format_synced_ago(now_i - 5L * 60000L, now) == "Synced 5 min ago", "5m => 5 min ago")
-  debug_assert(sync_format_synced_ago(now_i - 2L * 3600000L, now) == "Synced 2 hr ago", "2h => 2 hr ago")
-  debug_assert(sync_format_synced_ago(now_i - 30L * 3600000L, now) == "Synced yesterday", "30h => yesterday")
+  debug_assert(sync_last_synced(0L, now) == "", "never synced => nothing to say")
+  debug_assert(sync_last_synced(now_i - 30000L, now) == "Last synced just now", "30s => just now")
+  debug_assert(sync_last_synced(now_i - 5L * 60000L, now) == "Last synced 5 min ago", "5m => 5 min ago")
+  debug_assert(sync_last_synced(now_i - 2L * 3600000L, now) == "Last synced 2 hr ago", "2h => 2 hr ago")
+  debug_assert(sync_last_synced(now_i - 30L * 3600000L, now) == "Last synced yesterday", "30h => yesterday")
+  debug_assert(sync_last_synced(1798113600000L, 1798113600000.0 + 5.0 * 86400000.0) == "Last synced Dec 24", "older => its date")
   // 2026-12-24T12:00:00Z = 1798113600000ms
   debug_assert(sync_format_month_day(1798113600000L) == "Dec 24", "Dec 24 formatting: " + sync_format_month_day(1798113600000L))
   debug_assert(sync_format_device_ago(now_i - 1800000L, now) == "", "<1h device timestamp hidden")
@@ -137,10 +138,10 @@ test "Sync snapshot decoding, relative times, and host-message isolation" {
     state="error",
     message="Couldn't read local sync data. PKCE appDataFolder ETag S3",
   )).sync_status
-  debug_assert(sync_status_summary(leaked, now_ms=now) == "Couldn't sync just now. Zan will try again.", "raw host message must never leak")
+  debug_assert(sync_face(leaked) == SyncFace::Failing && sync_face_detail(SyncFace::Failing, leaked, now_ms=now) == "Zan will try again on its own.", "raw host message must never leak")
   let reauth = parse_snapshot_json(sync_test_snapshot_json(state="paused_reauth", message="refresh_token expired")).sync_status
-  debug_assert(sync_status_summary(reauth, now_ms=now) == "Sign in again to keep syncing.", "reauth copy fixed")
-  debug_assert(sync_status_summary(reauth, now_ms=now, reauth_waiting=true) == "Waiting for Google…", "reauth waiting copy")
+  debug_assert(sync_face_detail(sync_face(reauth), reauth, now_ms=now) == "Sign in again to keep syncing.", "reauth copy fixed")
+  debug_assert(sync_face_title(sync_face(reauth, reauth_waiting=true)) == "Waiting for Google…", "reauth waiting copy")
 
   // 4. URL validation parity with ShouldSyncUrl
   debug_assert(sync_is_http_url("https://example.com/a") && sync_is_http_url("http://example.com:8080/b"), "valid http/https")
@@ -194,7 +195,7 @@ test "Mixed-version safety (!sync_supported): Settings hides Sync & About toggle
   })
 }
 
-test "About Early Access toggle (featureEnabled): OFF hides Sync, ON adds Sync settings link, paused footnote, search-clear OFF fallback" {
+test "About Early Access toggle (featureEnabled): OFF hides Sync, ON adds Sync settings link, signed-in OFF keeps it, search-clear OFF fallback" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = SidebarStore::new(19105, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
@@ -225,7 +226,9 @@ test "About Early Access toggle (featureEnabled): OFF hides Sync, ON adds Sync s
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", enabled=true, state="synced", email="lin@example.com", ov_scope="about", seq=1)))
     t.run_for(200.0)
     t.draw()
-    debug_assert(t.rect_of("Sync is paused on this device. Turn it back on to manage your account.") is Some(_), "paused footnote when signed in & OFF")
+    debug_assert(t.rect_of("Sync is off on this device. You're still signed in.") is Some(_), "signed in & OFF says the account is still there")
+    debug_assert(t.query(view::Role::Button, label="Sync") is Some(_) && t.query(view::Role::Button, label="Sync settings") is Some(_), "signed in & OFF keeps the Sync page reachable (to turn back on or sign out)")
+    debug_assert(t.rect_of("Off") is Some(_), "Sync settings row says Off")
 
     // 3. Turn ON -> Sync tab + Sync settings press row appear; clicking Sync settings jumps to Sync page
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":true,", ov_scope="about", seq=1)))
@@ -233,6 +236,7 @@ test "About Early Access toggle (featureEnabled): OFF hides Sync, ON adds Sync s
     t.draw()
     debug_assert(t.query(view::Role::Button, label="Sync") is Some(_), "featureEnabled=true must show Sync tab")
     debug_assert(t.query(view::Role::Button, label="Sync settings") is Some(_), "ON must show Sync settings link in About")
+    debug_assert(t.rect_of("On") is Some(_), "Sync settings row says On while synced")
     t.click(view::Role::Button, label="Sync settings")
     t.run_for(250.0)
     t.draw()
@@ -243,7 +247,7 @@ test "About Early Access toggle (featureEnabled): OFF hides Sync, ON adds Sync s
     t.type_text("sync")
     t.run_for(150.0)
     t.draw()
-    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", ov_scope="about", seq=1)))
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", enabled=false, state="signed_out", email="", ov_scope="about", seq=1)))
     t.run_for(250.0)
     t.draw()
     t.click(view::Role::Button, label="Clear")
@@ -273,8 +277,9 @@ test "Settings → Sync interactions: unconfigured, signed_out, waiting, failed,
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=false, state="signed_out", email="")))
     t.run_for(250.0)
     t.draw()
-    debug_assert(t.rect_of("Sync across your devices") is Some(_), "signed-out title")
-    debug_assert(t.rect_of("Tabs, history, Spaces, and bookmarks stay in step, stored in your own Google Drive.") is Some(_), "signed-out subtitle")
+    debug_assert(t.rect_of("Sync is off") is Some(_), "signed-out title says the state")
+    debug_assert(t.rect_of("Keep tabs, history, Spaces, and bookmarks in step across your devices.") is Some(_), "signed-out detail")
+    debug_assert(t.query(view::Role::Switch, label="Sync on this device") is None && t.rect_of("What to sync") is None, "signed out shows no switch and no scopes")
     debug_assert(t.rect_of(SYNC_PRIVACY_NOTE) is Some(_), "signed-out privacy footnote")
     sync_assert_no_jargon(t, "sync_signed_out")
     t.click(view::Role::Button, label="Sign in with Google")
@@ -285,7 +290,7 @@ test "Settings → Sync interactions: unconfigured, signed_out, waiting, failed,
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=false, state="syncing", email="")))
     t.run_for(200.0)
     t.draw()
-    debug_assert(t.rect_of("Sync across your devices") is Some(_), "waiting state stays on signed-out card")
+    debug_assert(t.rect_of("Waiting for Google…") is Some(_), "waiting state stays on the signed-out card")
     debug_assert(t.rect_of("Finish signing in with Google in your browser.") is Some(_), "waiting subtitle")
     debug_assert(t.query(view::Role::Button, label="Waiting…") is Some(_), "waiting shows disabled Waiting… button")
     debug_assert(t.query(view::Role::Button, label="Sign Out") is None, "waiting must NOT render fake signed-in page")
@@ -303,8 +308,10 @@ test "Settings → Sync interactions: unconfigured, signed_out, waiting, failed,
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="synced", email="lin@example.com", last_sync_ms=two_min_ago)))
     t.run_for(250.0)
     t.draw()
-    debug_assert(t.rect_of("lin@example.com") is Some(_), "account email shown")
-    debug_assert(t.rect_of("Synced 2 min ago") is Some(_), "relative synced time shown")
+    debug_assert(t.rect_of("Signed in as lin@example.com") is Some(_), "account email shown")
+    debug_assert(t.get(view::Role::Switch, label="Sync on this device").check == Some(view::Check::On), "the switch says sync is on")
+    debug_assert(t.rect_of("Up to date") is Some(_) && t.rect_of("Last synced 2 min ago") is Some(_), "status row: state in words and when it last synced")
+    debug_assert(t.rect_of("Passwords and passkeys are never synced.") is Some(_), "what is never synced is said under the scopes")
     debug_assert(t.rect_of(SYNC_PRIVACY_NOTE) is None, "privacy note removed from signed-in page")
     sync_assert_no_jargon(t, "sync_synced")
     t.click(view::Role::Button, label="Sync Now")
@@ -335,27 +342,34 @@ test "Settings → Sync interactions: unconfigured, signed_out, waiting, failed,
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="syncing", email="lin@example.com")))
     t.run_for(200.0)
     t.draw()
-    debug_assert(t.rect_of("Syncing…") is Some(_), "syncing status line")
+    debug_assert(t.rect_of("Syncing…") is Some(_) && t.rect_of("Getting this device in step.") is Some(_), "first sync: title and what is going on")
     debug_assert(t.query(view::Role::Button, label="Sync Now") is Some(_), "Sync Now label stays constant while syncing")
 
     // 7. P0-1 & P0-3: paused_reauth -> Sign In Again -> Waiting for Google… + Waiting…
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="paused_reauth", email="lin@example.com")))
     t.run_for(200.0)
     t.draw()
-    debug_assert(t.rect_of("Sign in again to keep syncing.") is Some(_), "paused_reauth status copy")
+    debug_assert(t.rect_of("Sync is paused") is Some(_) && t.rect_of("Sign in again to keep syncing.") is Some(_), "paused_reauth status copy")
     t.click(view::Role::Button, label="Sign In Again")
     debug_assert(calls.contains("syncSignIn:{}"), "Sign In Again invokes syncSignIn")
     t.run_for(100.0)
     t.draw()
-    debug_assert(t.rect_of("Waiting for Google…") is Some(_), "in-flight reauth shows Waiting for Google…")
+    debug_assert(t.rect_of("Waiting for Google…") is Some(_) && t.rect_of("Finish signing in with Google in your browser.") is Some(_), "in-flight reauth shows Waiting for Google…")
     debug_assert(t.query(view::Role::Button, label="Waiting…") is Some(_), "in-flight reauth shows Waiting… button")
 
     // 8. Signed-in error -> calm copy + Sync Now
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(configured=true, enabled=true, state="error", email="lin@example.com")))
     t.run_for(200.0)
     t.draw()
-    debug_assert(t.rect_of("Couldn't sync just now. Zan will try again.") is Some(_), "error status copy")
-    debug_assert(t.query(view::Role::Button, label="Sync Now") is Some(_), "error keeps Sync Now")
+    debug_assert(t.rect_of("Couldn't sync") is Some(_) && t.rect_of("Zan will try again on its own.") is Some(_), "error status copy")
+    debug_assert(t.query(view::Role::Button, label="Sync Now") is None, "error offers one action, Retry")
+    calls.clear()
+    t.click(view::Role::Button, label="Retry")
+    debug_assert(calls.contains("syncNow:{}"), "Retry invokes syncNow")
+    let _ = t.scroll_all_to_end()
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(t.rect_of("Signing out keeps everything on this device. Deleting is available once sync is up to date.") is Some(_), "a disabled Delete… says when it comes back")
 
     // 9. Sign Out + Delete… confirm dialog (P1-5 copy + Escape layering + account/profile invalidation)
     calls.clear()
@@ -488,29 +502,33 @@ test "Settings → Sync & Library → Other Devices: Light/Dark contrast_faults 
     let now = ui::tester_wall.to_int64()
     for dark in [false, true] {
       let mode = if dark { "dark" } else { "light" }
-      for st in ["signed_out", "synced", "paused_reauth", "error"] {
+      for st in ["signed_out", "syncing", "synced", "paused_reauth", "error", "off"] {
         let store = SidebarStore::new(19130, fn(_, _) { () }, fn(_, _, _, _) { () })
         let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
         t.draw()
         store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(
           dark=dark,
+          feature_enabled_json=if st == "off" { "\"featureEnabled\":false," } else { "\"featureEnabled\":true," },
           enabled=st != "signed_out",
-          state=st,
+          state=if st == "off" { "synced" } else { st },
           email=if st == "signed_out" { "" } else { "lin@example.com" },
           last_sync_ms=now - 120000L,
         )))
         t.run_for(250.0)
         t.draw()
+        debug_assert(t.rect_of(if st == "signed_out" { "Sync is off" } else { "Sync on this device" }) is Some(_), "Sync \{mode}/\{st} page is drawn")
+        lg::assert_apple_ui(t, label="sync_\{mode}_\{st}")
         let cf = t.contrast_faults()
         debug_assert(cf.length() == 0, "Sync \{mode}/\{st} contrast_faults must be 0: " + cf.join("; "))
         t.assert_shadow_clip()
         t.dispose()
       }
 
-      // Narrow 480pt & 560pt: all 7 tabs fit at 13pt without truncation, contrast_faults == 0
+      // Narrow 480pt & 560pt: all 7 tabs fit at 13pt without truncation, contrast_faults == 0. Tall enough for the whole
+      // page: a row the scroll fold happens to cut flush is not a clipped shadow.
       for nw in [480.0, 560.0] {
         let ns = SidebarStore::new(19131, fn(_, _) { () }, fn(_, _, _, _) { () })
-        let nt = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ns, page_in_canvas=true) }, w=nw, h=760.0, theme=lg::ui_theme)
+        let nt = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ns, page_in_canvas=true) }, w=nw, h=900.0, theme=lg::ui_theme)
         nt.draw()
         ns.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(dark=dark, state="synced", last_sync_ms=now - 120000L)))
         nt.run_for(250.0)
@@ -575,12 +593,12 @@ test "Settings → About: clicking Sync nav item mid-150ms exit never opens blan
     let s2 = SidebarStore::new(19141, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, s2, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
     t2.draw()
-    s2.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":true,", state="synced", email="lin@example.com", ov_scope="about")))
+    s2.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":true,", enabled=false, state="signed_out", email="", ov_scope="about")))
     t2.run_for(250.0)
     t2.draw()
     let sync_r = t2.rect_of("Sync")
     debug_assert(sync_r is Some(_), "Sync nav item visible when ON")
-    s2.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", state="synced", email="lin@example.com", ov_scope="about")))
+    s2.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", enabled=false, state="signed_out", email="", ov_scope="about")))
     t2.run_for(40.0)
     t2.draw()
     if sync_r is Some(r) {
@@ -658,5 +676,367 @@ test "Library → Other Devices: refreshing expanded 80->81 tab list stays <=64 
     debug_assert(t4.rect_of("Tab #81") is Some(_), "refreshed 81-tab list must render new top row Tab #81")
     sync_reset_expanded_devices()
     t4.dispose()
+  })
+}
+
+///| A status as the host would send it, last synced an hour ago unless `last` says otherwise.
+fn sync_test_count(calls : Array[String], call : String) -> Int {
+  let mut n = 0
+  for c in calls {
+    if c == call { n += 1 }
+  }
+  n
+}
+
+fn sync_face_test_status(state : String, configured~ : Bool = true, feature~ : Bool = true, enabled~ : Bool = true, email~ : String = "lin@example.com", last~ : Int64 = ui::tester_wall.to_int64() - 3600000L) -> SyncStatusState {
+  parse_snapshot_json(sync_test_snapshot_json(configured=configured, feature_enabled_json="\"featureEnabled\":\{feature},", enabled=enabled, state=state, email=email, last_sync_ms=last)).sync_status
+}
+
+test "Sync status faces: every state has one face, one action, words of its own, and only two of them warn" {
+  let now = ui::tester_wall
+  // (state, face, action, title, detail)
+  let rows : Array[(SyncStatusState, SyncFace, String, String, String)] = [
+    (sync_face_test_status("signed_out", configured=false, enabled=false, email=""), SyncFace::Unavailable, "", "Sync isn't available", "Google sign-in is unavailable in this version."),
+    (sync_face_test_status("signed_out", enabled=false, email=""), SyncFace::Off, "google", "Sync is off", "Keep tabs, history, Spaces, and bookmarks in step across your devices."),
+    (sync_face_test_status("syncing", enabled=false, email=""), SyncFace::SigningIn, "waiting", "Waiting for Google…", "Finish signing in with Google in your browser."),
+    (sync_face_test_status("error", enabled=false), SyncFace::SignInFailed, "google", "Sync is off", "Sign-in wasn't completed. Try again when you're ready."),
+    (sync_face_test_status("synced"), SyncFace::Synced, "now", "Up to date", "Last synced 1 hr ago"),
+    (sync_face_test_status("synced", last=0L), SyncFace::NotYetSynced, "now", "Ready to sync", "This device hasn't synced yet."),
+    (sync_face_test_status("syncing"), SyncFace::Syncing, "now", "Syncing…", "Last synced 1 hr ago"),
+    (sync_face_test_status("syncing", last=0L), SyncFace::Syncing, "now", "Syncing…", "Getting this device in step."),
+    (sync_face_test_status("paused_reauth"), SyncFace::Paused, "reauth", "Sync is paused", "Sign in again to keep syncing. Last synced 1 hr ago."),
+    (sync_face_test_status("error"), SyncFace::Failing, "retry", "Couldn't sync", "Zan will try again on its own. Last synced 1 hr ago."),
+    (sync_face_test_status("alien_state"), SyncFace::Failing, "retry", "Couldn't sync", "Zan will try again on its own. Last synced 1 hr ago."),
+    (sync_face_test_status("synced", feature=false), SyncFace::DeviceOff, "", "Sync is off on this device", "Nothing syncs while this is off. Turn it on to pick up where you left off."),
+    (sync_face_test_status("paused_reauth", feature=false), SyncFace::DeviceOff, "", "Sync is off on this device", "Nothing syncs while this is off. Turn it on to pick up where you left off."),
+    // (a host started with Sync off reads no account: all it says of one is `enabled`)
+    (sync_face_test_status("signed_out", configured=false, feature=false, email="", last=0L), SyncFace::DeviceOff, "", "Sync is off on this device", "Nothing syncs while this is off. Turn it on to pick up where you left off."),
+  ]
+  for r in rows {
+    let f = sync_face(r.0)
+    debug_assert(f == r.1, "face of \{r.0.state}: \{sync_face_title(f)}, wanted \{r.3}")
+    debug_assert(sync_face_action(f) == r.2, "action of \{r.3}: \{sync_face_action(f)}")
+    debug_assert(sync_face_title(f) == r.3, "title of \{r.0.state}: \{sync_face_title(f)}")
+    debug_assert(sync_face_detail(f, r.0, now_ms=now) == r.4, "detail of \{r.3}: \{sync_face_detail(f, r.0, now_ms=now)}")
+    debug_assert(sync_face_warns(f) == (f == SyncFace::Paused || f == SyncFace::Failing), "only Paused and Failing warn: \{r.3}")
+  }
+  // The page's own unanswered presses: a sign-in just pressed waits at once; a re-sign-in waits through its sync.
+  debug_assert(sync_face(sync_face_test_status("signed_out", enabled=false, email=""), sign_in_clicked=true) == SyncFace::SigningIn, "pressed sign-in waits")
+  debug_assert(sync_face(sync_face_test_status("paused_reauth"), reauth_waiting=true) == SyncFace::PausedWaiting && sync_face(sync_face_test_status("syncing"), reauth_waiting=true) == SyncFace::PausedWaiting, "pressed re-sign-in waits")
+  debug_assert(sync_face(sync_face_test_status("synced"), reauth_waiting=true) == SyncFace::Synced, "a finished re-sign-in is up to date")
+  // The Sync page exists once sync is on, and for as long as an account stays signed in after it is switched off.
+  debug_assert(sync_status_ui_visible(sync_face_test_status("signed_out", enabled=false, email="")), "on, signed out: page")
+  debug_assert(sync_status_ui_visible(sync_face_test_status("synced", feature=false)), "off, signed in: page stays")
+  debug_assert(sync_status_ui_visible(sync_face_test_status("signed_out", configured=false, feature=false, email="", last=0L)), "off, signed in, restarted: page stays")
+  debug_assert(!sync_status_ui_visible(sync_face_test_status("signed_out", feature=false, enabled=false, email="")), "off, signed out: no page")
+  debug_assert(!sync_status_ui_visible(sync_face_test_status("error", feature=false, enabled=false)), "off, failed sign-in: no page")
+  // In a word, for About.
+  debug_assert(sync_face_word(SyncFace::Synced) == "On" && sync_face_word(SyncFace::NotYetSynced) == "On" && sync_face_word(SyncFace::Syncing) == "On" && sync_face_word(SyncFace::Paused) == "Paused" && sync_face_word(SyncFace::Failing) == "Not syncing" && sync_face_word(SyncFace::DeviceOff) == "Off" && sync_face_word(SyncFace::Off) == "Off", "About's word for each face")
+}
+
+test "Settings → Sync on/off switch: off keeps the account and the way out, hides status and scopes; on brings them back" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19150, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    let two_min_ago = ui::tester_wall.to_int64() - 120000L
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", last_sync_ms=two_min_ago)))
+    t.run_for(250.0)
+    t.draw()
+    t.click(view::Role::Switch, label="Sync on this device")
+    debug_assert(calls.contains("syncSetFeatureEnabled:{\"enabled\":false}"), "switching off invokes syncSetFeatureEnabled(false)")
+    calls.clear()
+
+    // The host answers: off, still signed in. The page stays, on the same tab.
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", state="synced", last_sync_ms=two_min_ago)))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.get(view::Role::Switch, label="Sync on this device").check == Some(view::Check::Off), "the switch is off")
+    debug_assert(t.rect_of("Signed in as lin@example.com") is Some(_), "the account stays in sight")
+    debug_assert(t.rect_of("Nothing syncs while this is off. Turn it on to pick up where you left off.") is Some(_), "off says what it means and how to come back")
+    debug_assert(t.rect_of("Up to date") is None && t.query(view::Role::Button, label="Sync Now") is None, "off shows no status and no Sync Now")
+    debug_assert(t.rect_of("What to sync") is None && t.query(view::Role::Switch, label="Open tabs") is None, "off hides the scopes the host would refuse to change")
+    sync_assert_no_jargon(t, "sync_device_off")
+    lg::assert_apple_ui(t, label="sync_device_off")
+    debug_assert(t.get(view::Role::Button, label="Delete…").disabled, "off: Delete… is disabled")
+    debug_assert(t.rect_of("Signing out keeps everything on this device. To delete what's in Drive, turn sync on first.") is Some(_), "off: the disabled Delete… says how to get it back")
+    t.click(view::Role::Button, label="Sign Out")
+    debug_assert(calls.contains("syncDisconnect:{}"), "off: Sign Out still invokes syncDisconnect")
+    calls.clear()
+
+    t.click(view::Role::Switch, label="Sync on this device")
+    debug_assert(calls.contains("syncSetFeatureEnabled:{\"enabled\":true}"), "switching on invokes syncSetFeatureEnabled(true)")
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="syncing", last_sync_ms=two_min_ago)))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.rect_of("Syncing…") is Some(_) && t.rect_of("Last synced 2 min ago") is Some(_), "on again: syncing, with when it last synced")
+    debug_assert(t.query(view::Role::Switch, label="Open tabs") is Some(_), "on again: scopes are back")
+
+    // Signing out while off: nobody is signed in and sync is off, so Settings has no Sync page left.
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", enabled=false, state="signed_out", email="")))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Sync") is None && t.rect_of("Appearance") is Some(_), "off and signed out: the Sync page is gone, Settings shows General")
+    t.dispose()
+  })
+}
+
+test "Settings → Sync narrow (520pt): the status row's action moves under its words and nothing is cut" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19151, fn(_, _) { () }, fn(_, _, _, _) { () })
+    // 900pt tall, so the whole page is in view and the audit judges the rows themselves, not where the fold falls.
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=520.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    for st in ["paused_reauth", "error", "signed_out"] {
+      store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(enabled=st != "signed_out", state=st, email=if st == "signed_out" { "" } else { "lin@example.com" }, last_sync_ms=ui::tester_wall.to_int64() - 7200000L)))
+      t.run_for(250.0)
+      t.draw()
+      let (title, action) = if st == "paused_reauth" { ("Sync is paused", "Sign In Again") } else if st == "error" { ("Couldn't sync", "Retry") } else { ("Sync is off", "Sign in with Google") }
+      match (t.rect_of(title), t.query(view::Role::Button, label=action)) {
+        (Some(tr), Some(btn)) => {
+          debug_assert(btn.rect.1 >= tr.1 + tr.3, "\{st}: the action sits under the words when narrow")
+          debug_assert(btn.rect.0 >= tr.0 - 0.5 && btn.rect.0 <= tr.0 + 0.5, "\{st}: the action starts at the words' left edge: \{btn.rect.0} vs \{tr.0}")
+        }
+        _ => debug_assert(false, "\{st}: title and action must both be drawn")
+      }
+      lg::assert_apple_ui(t, label="sync_narrow_\{st}", allow_large_overlay=true)
+    }
+    t.dispose()
+  })
+}
+
+test "Settings → Sync after a restart with Sync off: the account's page, its switch and Sign Out stay, with no address to show" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19152, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    // What a host started with Sync off says of an account signed in before: `enabled`, and nothing else.
+    let restarted_off = fn(page : String) -> String {
+      sync_test_snapshot_json(configured=false, feature_enabled_json="\"featureEnabled\":false,", enabled=true, state="signed_out", message="Sync is off", email="", ov_scope=page)
+    }
+    store.apply_snapshot(parse_snapshot_json(restarted_off("sync")))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Sync") is Some(_), "Settings keeps its Sync page")
+    debug_assert(t.get(view::Role::Switch, label="Sync on this device").check == Some(view::Check::Off), "the switch is there, off")
+    debug_assert(t.rect_of("Signed in with Google") is Some(_), "an account is signed in, said without an address")
+    for w in t.words() {
+      debug_assert(!w.0.contains("Signed in as"), "no address is known, so none is half-said: \{w.0}")
+    }
+    debug_assert(t.rect_of("Sync isn't available") is None && t.query(view::Role::Button, label="Sign in with Google") is None, "not the unavailable page, not a signed-out one")
+    debug_assert(t.rect_of("Nothing syncs while this is off. Turn it on to pick up where you left off.") is Some(_), "off says how to come back")
+    debug_assert(t.rect_of("What to sync") is None, "off hides the scopes")
+    debug_assert(t.get(view::Role::Button, label="Delete…").disabled, "Delete… is disabled")
+    sync_assert_no_jargon(t, "sync_restarted_off")
+    lg::assert_apple_ui(t, label="sync_restarted_off")
+    debug_assert(t.contrast_faults().length() == 0, "restarted off: contrast_faults == 0")
+    t.click(view::Role::Button, label="Sign Out")
+    debug_assert(calls.contains("syncDisconnect:{}"), "Sign Out invokes syncDisconnect, the one sync request a host takes while off")
+    calls.clear()
+    t.click(view::Role::Switch, label="Sync on this device")
+    debug_assert(calls.contains("syncSetFeatureEnabled:{\"enabled\":true}"), "the switch turns Sync back on")
+
+    // About has its way in too.
+    store.apply_snapshot(parse_snapshot_json(restarted_off("about")))
+    t.click(view::Role::Button, label="About")
+    t.run_for(250.0)
+    let _ = t.scroll_all_to_end()
+    t.run_for(150.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Sync settings") is Some(_) && t.rect_of("Off") is Some(_), "About keeps Sync settings, saying Off")
+    debug_assert(t.rect_of("Sync is off on this device. You're still signed in.") is Some(_), "About says the account is still there")
+    t.dispose()
+  })
+}
+
+test "Settings → Sync: a refused sign-in, a refused sign-in again, and Sync switched off and on mid sign-in each give the button back" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19153, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    let refuse = fn(req : Int64) -> Unit {
+      // (a refusal answers the request and leaves the status as it was)
+      store.track_invoke(req, "syncSignIn")
+      store.handle_invoke_reply(req, false, "\"sync_unavailable\"")
+      t.run_for(100.0)
+      t.draw()
+    }
+    let sign_ins = fn() -> Int { sync_test_count(calls, "syncSignIn:{}") }
+
+    // 1. First sign-in, refused.
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(enabled=false, state="signed_out", email="")))
+    t.run_for(250.0)
+    t.draw()
+    t.click(view::Role::Button, label="Sign in with Google")
+    t.draw()
+    debug_assert(t.get(view::Role::Button, label="Waiting…").disabled && sign_ins() == 1, "pressed: waiting on Google")
+    refuse(901L)
+    debug_assert(t.query(view::Role::Button, label="Waiting…") is None, "refused: no longer waiting")
+    t.click(view::Role::Button, label="Sign in with Google")
+    debug_assert(sign_ins() == 2, "refused: the sign-in button is back and asks again")
+    refuse(902L)
+
+    // 2. Sign in again, refused.
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="paused_reauth", message="Sign in again")))
+    t.run_for(250.0)
+    t.draw()
+    t.click(view::Role::Button, label="Sign In Again")
+    t.draw()
+    debug_assert(t.get(view::Role::Button, label="Waiting…").disabled && sign_ins() == 3, "pressed: waiting on Google")
+    refuse(903L)
+    debug_assert(t.query(view::Role::Button, label="Waiting…") is None && t.rect_of("Sync is paused") is Some(_), "refused: paused again, not waiting")
+    t.click(view::Role::Button, label="Sign In Again")
+    debug_assert(sign_ins() == 4, "refused: Sign In Again is back and asks again")
+
+    // 3. Still waiting (no answer yet): Sync switched off, then on again, back to the same paused status.
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Waiting…") is Some(_), "waiting again")
+    t.click(view::Role::Switch, label="Sync on this device")
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json="\"featureEnabled\":false,", state="paused_reauth", message="Sign in again")))
+    t.run_for(250.0)
+    t.draw()
+    t.click(view::Role::Switch, label="Sync on this device")
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="paused_reauth", message="Sign in again")))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Waiting…") is None && !t.get(view::Role::Button, label="Sign In Again").disabled, "off and on again: Sign In Again is back")
+    t.dispose()
+  })
+}
+
+test "Settings → Sync: pressing Sync Now or Retry again before the host answers asks once" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19154, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    let syncs = fn() -> Int { sync_test_count(calls, "syncNow:{}") }
+    let hr_ago = ui::tester_wall.to_int64() - 3600000L
+    let mut req = 910L
+    for st in [("synced", "Sync Now"), ("error", "Retry")] {
+      calls.clear()
+      store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state=st.0, last_sync_ms=hr_ago)))
+      t.run_for(250.0)
+      t.draw()
+      let at = match t.query(view::Role::Button, label=st.1) {
+        Some(b) => (b.rect.0 + b.rect.2 / 2.0, b.rect.1 + b.rect.3 / 2.0)
+        None => { debug_assert(false, "\{st.1} must be drawn"); (0.0, 0.0) }
+      }
+      // Two presses at the same spot, with no snapshot between them.
+      t.tap_once(at.0, at.1)
+      t.tap_once(at.0, at.1)
+      debug_assert(syncs() == 1, "\{st.1} pressed twice asks once, asked \{syncs()}")
+      debug_assert(t.get(view::Role::Button, label=st.1).disabled, "\{st.1} shows it is asked")
+      // The host's answer (here a refusal, which changes no status) lets it be asked again.
+      store.track_invoke(req, "syncNow")
+      store.handle_invoke_reply(req, false, "\"sync_busy\"")
+      req += 1L
+      t.run_for(100.0)
+      t.draw()
+      t.tap_once(at.0, at.1)
+      debug_assert(syncs() == 2, "\{st.1} answered can be asked again, asked \{syncs()}")
+    }
+    t.dispose()
+  })
+}
+
+test "Settings → Sync: a late answer to an earlier sign-in (asked before Sync was switched off and on, or in another Profile) leaves the newer one waiting" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19155, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    let paused = fn(profile : String, feature : Bool) -> Unit {
+      let feature_json = if feature { "\"featureEnabled\":true," } else { "\"featureEnabled\":false," }
+      store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(feature_enabled_json=feature_json, state="paused_reauth", message="Sign in again", profile_id=profile)))
+      t.run_for(250.0)
+      t.draw()
+    }
+    // (the host numbers each request as it is sent)
+    let sign_in_again = fn(req : Int64) -> Unit {
+      t.click(view::Role::Button, label="Sign In Again")
+      store.track_invoke(req, "syncSignIn")
+      t.draw()
+      debug_assert(t.get(view::Role::Button, label="Waiting…").disabled, "request \{req}: waiting on Google")
+    }
+    let answered = fn(req : Int64, ok : Bool, payload : String) -> Unit {
+      store.handle_invoke_reply(req, ok, payload)
+      t.run_for(100.0)
+      t.draw()
+    }
+    let waiting = fn() -> Bool { t.query(view::Role::Button, label="Waiting…") is Some(_) }
+
+    // 1. Same Profile: asked (921), Sync switched off and on, asked again (922); 921's cancellation comes late.
+    paused("Default", true)
+    sign_in_again(921L)
+    t.click(view::Role::Switch, label="Sync on this device")
+    paused("Default", false)
+    t.click(view::Role::Switch, label="Sync on this device")
+    paused("Default", true)
+    debug_assert(!waiting(), "off and on again: nothing is waited on")
+    sign_in_again(922L)
+    answered(921L, false, "\"sync_cancelled\"")
+    debug_assert(waiting(), "the earlier request's late cancellation does not end the newer wait")
+    answered(922L, false, "\"sync_unavailable\"")
+    debug_assert(!waiting() && !t.get(view::Role::Button, label="Sign In Again").disabled, "its own answer does")
+
+    // 2. Another Profile: asked in Default (931) and under way there; Work shown, asked there (932); 931 answers late.
+    sign_in_again(931L)
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="syncing", profile_id="Default")))
+    t.run_for(250.0)
+    t.draw()
+    paused("Work", true)
+    debug_assert(!waiting(), "another Profile: what Default asked is not waited on here")
+    sign_in_again(932L)
+    answered(931L, true, "{}")
+    debug_assert(waiting(), "Default's late answer does not end Work's wait")
+    // (back in Default before Work's answer: Work's wait went with Work, and its late answer ends nothing here)
+    paused("Default", true)
+    debug_assert(!waiting(), "back in Default: Work's wait is not shown here")
+    sign_in_again(933L)
+    answered(932L, false, "\"sync_unavailable\"")
+    debug_assert(waiting(), "Work's late answer does not end Default's wait")
+    debug_assert(sync_test_count(calls, "syncSignIn:{}") == 5, "five sign-ins were asked, asked \{sync_test_count(calls, "syncSignIn:{}")}")
+    t.dispose()
+  })
+}
+
+test "Settings → Sync: a snapshot that only says a scope changed does not let Sync Now be asked a second time" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19156, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    let syncs = fn() -> Int { sync_test_count(calls, "syncNow:{}") }
+    let hr_ago = ui::tester_wall.to_int64() - 3600000L
+    let synced = fn(history : Bool, last_sync_ms : Int64) -> Unit {
+      let scopes = "{\"tabs\":true,\"history\":\{history},\"spaces\":true,\"bookmarks\":true,\"extensions\":false}"
+      store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(state="synced", last_sync_ms~, scopes_json=scopes)))
+      t.run_for(250.0)
+      t.draw()
+    }
+    synced(true, hr_ago)
+    let at = match t.query(view::Role::Button, label="Sync Now") {
+      Some(b) => (b.rect.0 + b.rect.2 / 2.0, b.rect.1 + b.rect.3 / 2.0)
+      None => { debug_assert(false, "Sync Now must be drawn"); (0.0, 0.0) }
+    }
+    // History off, then Sync Now at once (911, not yet answered); the host's first word is that History is off.
+    t.click(view::Role::Switch, label="History")
+    debug_assert(calls.contains("syncSetScope:{\"scope\":\"history\",\"enabled\":false}"), "History switched off")
+    t.tap_once(at.0, at.1)
+    store.track_invoke(911L, "syncNow")
+    synced(false, hr_ago)
+    debug_assert(t.get(view::Role::Switch, label="History").check == Some(view::Check::Off), "the scope-only snapshot is shown")
+    t.tap_once(at.0, at.1)
+    debug_assert(syncs() == 1, "pressed again after a scope-only snapshot still asks once, asked \{syncs()}")
+    debug_assert(t.get(view::Role::Button, label="Sync Now").disabled, "Sync Now still shows it is asked")
+    // The sync it asked for finishing (a new last-synced time) lets it be asked again.
+    synced(false, hr_ago + 3500000L)
+    t.tap_once(at.0, at.1)
+    debug_assert(syncs() == 2, "after that sync finished it can be asked again, asked \{syncs()}")
+    t.dispose()
   })
 }

@@ -68,7 +68,7 @@ pub struct OtherDeviceItem {
   pub tabs : Array[OtherDeviceTabItem]
 }
 
-pub let SYNC_PRIVACY_NOTE : String = "Zan can only see its own folder in your Drive. Passwords and passkeys are never synced."
+pub let SYNC_PRIVACY_NOTE : String = "Stored in your own Google Drive, where Zan can only see its own folder. Passwords and passkeys are never synced."
 let SYNC_DEVICE_TAB_CAP : Int = 8
 let sync_expanded_devices : signals::Signal[Array[String]] = signals::signal([])
 
@@ -119,16 +119,29 @@ pub fn sync_can_delete_cloud(s : SyncStatusState) -> Bool {
   s.configured && s.feature_enabled && s.enabled && s.state == "synced" && s.account_email.trim() != ""
 }
 
+///| Whether an account is still signed in here though Sync is switched off. A host started with Sync off reads no
+///| account at all (`configured` false, `signed_out`, no email): what it does say is `enabled`, which stays true from
+///| a sign-in until a sign-out, and signing out is the one sync request it takes while off.
+pub fn sync_is_device_off(s : SyncStatusState) -> Bool {
+  !s.feature_enabled && (s.enabled || sync_is_signed_in(s))
+}
+
+///| Whether Settings has a Sync page: once Sync is switched on, and for as long as an account stays signed in after it
+///| is switched off again (the page is where that account is switched back on or signed out).
+pub fn sync_status_ui_visible(s : SyncStatusState) -> Bool {
+  s.feature_enabled || sync_is_device_off(s)
+}
+
 pub fn sync_ui_visible(store : SidebarStore) -> Bool {
-  store.sync_supported.get() && store.sync_status.get().feature_enabled
+  store.sync_supported.get() && sync_status_ui_visible(store.sync_status.get())
 }
 
 pub fn sync_ui_visible_untracked(store : SidebarStore) -> Bool {
-  store.sync_supported.untracked() && store.sync_status.untracked().feature_enabled
+  store.sync_supported.untracked() && sync_status_ui_visible(store.sync_status.untracked())
 }
 
 pub fn sync_snap_ui_visible(snap : SidebarSnapshot) -> Bool {
-  snap.sync_supported && snap.sync_status.feature_enabled
+  snap.sync_supported && sync_status_ui_visible(snap.sync_status)
 }
 
 fn sync_status_allows_other_devices(s : SyncStatusState) -> Bool {
@@ -157,14 +170,17 @@ pub fn sync_format_month_day(ms : Int64) -> String {
   mon + " " + day.to_string()
 }
 
-pub fn sync_format_synced_ago(last_sync_ms : Int64, now_ms : Double) -> String {
-  if last_sync_ms <= 0L { return "Synced just now" }
+///| When this device last synced, in words ("Last synced 5 min ago"); empty before its first sync.
+pub fn sync_last_synced(last_sync_ms : Int64, now_ms : Double) -> String {
+  if last_sync_ms <= 0L { return "" }
   let diff = now_ms - last_sync_ms.to_double()
-  if diff < 60000.0 { "Synced just now" }
-  else if diff < 3600000.0 { "Synced " + (diff / 60000.0).to_int().to_string() + " min ago" }
-  else if diff < 86400000.0 { "Synced " + (diff / 3600000.0).to_int().to_string() + " hr ago" }
-  else if diff < 172800000.0 { "Synced yesterday" }
-  else { "Synced " + sync_format_month_day(last_sync_ms) }
+  "Last synced " + (
+    if diff < 60000.0 { "just now" }
+    else if diff < 3600000.0 { (diff / 60000.0).to_int().to_string() + " min ago" }
+    else if diff < 86400000.0 { (diff / 3600000.0).to_int().to_string() + " hr ago" }
+    else if diff < 172800000.0 { "yesterday" }
+    else { sync_format_month_day(last_sync_ms) }
+  )
 }
 
 pub fn sync_format_device_ago(updated_at_ms : Int64, now_ms : Double) -> String {
@@ -176,14 +192,121 @@ pub fn sync_format_device_ago(updated_at_ms : Int64, now_ms : Double) -> String 
   else { sync_format_month_day(updated_at_ms) }
 }
 
-pub fn sync_status_summary(s : SyncStatusState, now_ms~ : Double = ui::wall_ms(), reauth_waiting~ : Bool = false) -> String {
-  if reauth_waiting && (s.state == "paused_reauth" || s.state == "syncing") { "Waiting for Google…" }
-  else if !s.configured { "Google sign-in is unavailable in this version." }
-  else if s.state == "syncing" { "Syncing…" }
-  else if s.state == "synced" { sync_format_synced_ago(s.last_sync_ms, now_ms) }
-  else if s.state == "paused_reauth" { "Sign in again to keep syncing." }
-  else if s.state == "error" { "Couldn't sync just now. Zan will try again." }
-  else { "Signed out" }
+///| What the Sync page's status row says: one face for each state a person can tell apart.
+#derive(Eq)
+pub enum SyncFace {
+  Unavailable
+  Off
+  SigningIn
+  SignInFailed
+  DeviceOff
+  Syncing
+  NotYetSynced
+  Synced
+  Paused
+  PausedWaiting
+  Failing
+}
+
+///| The face of `s`. `sign_in_clicked` / `reauth_waiting`: the page's own press of a sign-in button, still unanswered.
+pub fn sync_face(s : SyncStatusState, sign_in_clicked~ : Bool = false, reauth_waiting~ : Bool = false) -> SyncFace {
+  if sync_is_device_off(s) { SyncFace::DeviceOff }
+  else if !s.configured { SyncFace::Unavailable }
+  else if !sync_is_signed_in(s) {
+    if sync_is_signing_in(s) || sign_in_clicked { SyncFace::SigningIn }
+    else if sync_is_signed_out_error(s) { SyncFace::SignInFailed }
+    else { SyncFace::Off }
+  }
+  else if reauth_waiting && (s.state == "paused_reauth" || s.state == "syncing") { SyncFace::PausedWaiting }
+  else if s.state == "paused_reauth" { SyncFace::Paused }
+  else if s.state == "syncing" { SyncFace::Syncing }
+  // (a sign-in ends in `synced` before anything has been synced: up to date is said only once something was)
+  else if s.state == "synced" { if s.last_sync_ms > 0L { SyncFace::Synced } else { SyncFace::NotYetSynced } }
+  else { SyncFace::Failing }
+}
+
+pub fn sync_face_title(f : SyncFace) -> String {
+  match f {
+    SyncFace::Unavailable => "Sync isn't available"
+    SyncFace::Off => "Sync is off"
+    SyncFace::SignInFailed => "Sync is off"
+    SyncFace::SigningIn => "Waiting for Google…"
+    SyncFace::PausedWaiting => "Waiting for Google…"
+    SyncFace::DeviceOff => "Sync is off on this device"
+    SyncFace::Syncing => "Syncing…"
+    SyncFace::NotYetSynced => "Ready to sync"
+    SyncFace::Synced => "Up to date"
+    SyncFace::Paused => "Sync is paused"
+    SyncFace::Failing => "Couldn't sync"
+  }
+}
+
+///| The line under the title: what happens next, then when this device last synced where that is what is in doubt.
+///| Never the host's own `message` (it is for logs).
+pub fn sync_face_detail(f : SyncFace, s : SyncStatusState, now_ms~ : Double = ui::wall_ms()) -> String {
+  let last = sync_last_synced(s.last_sync_ms, now_ms)
+  let then_last = fn(lead : String) -> String { if last == "" { lead } else { lead + " " + last + "." } }
+  match f {
+    SyncFace::Unavailable => "Google sign-in is unavailable in this version."
+    SyncFace::Off => "Keep tabs, history, Spaces, and bookmarks in step across your devices."
+    SyncFace::SignInFailed => "Sign-in wasn't completed. Try again when you're ready."
+    SyncFace::SigningIn => "Finish signing in with Google in your browser."
+    SyncFace::PausedWaiting => "Finish signing in with Google in your browser."
+    SyncFace::DeviceOff => "Nothing syncs while this is off. Turn it on to pick up where you left off."
+    SyncFace::Syncing => if last == "" { "Getting this device in step." } else { last }
+    SyncFace::NotYetSynced => "This device hasn't synced yet."
+    SyncFace::Synced => last
+    SyncFace::Paused => then_last("Sign in again to keep syncing.")
+    SyncFace::Failing => then_last("Zan will try again on its own.")
+  }
+}
+
+///| The face in a word, beside `Sync settings` in About.
+pub fn sync_face_word(f : SyncFace) -> String {
+  match f {
+    SyncFace::Unavailable => ""
+    SyncFace::Syncing => "On"
+    SyncFace::NotYetSynced => "On"
+    SyncFace::Synced => "On"
+    SyncFace::Paused => "Paused"
+    SyncFace::PausedWaiting => "Paused"
+    SyncFace::Failing => "Not syncing"
+    _ => "Off"
+  }
+}
+
+fn sync_face_icon(f : SyncFace) -> String {
+  match f {
+    SyncFace::Unavailable => shell_ui::ICON_INFO
+    SyncFace::Synced => shell_ui::ICON_CHECK
+    SyncFace::Paused => "alert-circle"
+    SyncFace::Failing => "alert-circle"
+    SyncFace::Syncing => "refresh"
+    SyncFace::SigningIn => "refresh"
+    SyncFace::PausedWaiting => "refresh"
+    _ => "cloud"
+  }
+}
+
+///| The two faces that wait on the person: only these are drawn in the warning color.
+pub fn sync_face_warns(f : SyncFace) -> Bool {
+  f == SyncFace::Paused || f == SyncFace::Failing
+}
+
+///| The status row's one action: "google" (sign in), "waiting", "reauth", "retry", "now" (Sync Now), or "" for none.
+pub fn sync_face_action(f : SyncFace) -> String {
+  match f {
+    SyncFace::Off => "google"
+    SyncFace::SignInFailed => "google"
+    SyncFace::SigningIn => "waiting"
+    SyncFace::PausedWaiting => "waiting"
+    SyncFace::Paused => "reauth"
+    SyncFace::Failing => "retry"
+    SyncFace::Syncing => "now"
+    SyncFace::NotYetSynced => "now"
+    SyncFace::Synced => "now"
+    _ => ""
+  }
 }
 
 fn sj_parse_sync_scopes(j : SnapJson) -> SyncScopesState {
@@ -314,7 +437,7 @@ fn json_obj_sync_set_scope(scope_name : String, enabled : Bool) -> String {
   jw_end(sb)
 }
 
-let ov_kw_sync : String = "sync google account drive sign in out open tabs history spaces folders bookmarks extension list devices delete data"
+let ov_kw_sync : String = "sync google account drive sign in out sign out sync on this device on off pause status open tabs history spaces pinned folders bookmarks extension list devices delete data"
 let ov_kw_about_sync : String = "early access sync google drive other devices settings"
 
 fn ov_sync_has_match(q : String) -> Bool {
@@ -401,23 +524,22 @@ fn sync_sign_in_button(parent : view::View, on_press : () -> Unit) -> Unit {
 }
 
 pub fn build_zan_about_sync_group(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
+  let status = fn() -> SyncStatusState { store.sync_status.get() }
   let footnote = fn() -> String {
-    let st = store.sync_status.get()
-    if !st.feature_enabled && st.state != "signed_out" && !(st.state == "syncing" && st.account_email.trim() == "") {
-      "Sync is paused on this device. Turn it back on to manage your account."
-    } else {
-      "Adds Sync to Settings and Other Devices to Library."
-    }
+    if sync_face(status()) == SyncFace::DeviceOff { sync_face_title(SyncFace::DeviceOff) + ". You're still signed in." }
+    else { "Adds Sync to Settings and Other Devices to Library." }
   }
   shell_ui::shell_settings_group_dyn(parent, "Early Access", footnote, fn() { ov_about_sync_matches(store, q()) }, fn(g : view::View) -> Unit {
-    sync_scope_row(g, "cloud", "Sync with Google Drive", fn() { store.sync_status.get().feature_enabled }, fn(on) {
-      (store.invoke)("syncSetFeatureEnabled", json_obj_bool("enabled", on))
-    })
-    g.show(fn() { store.sync_status.get().feature_enabled }, at_once=true, fn(slot : view::View) -> Unit {
+    sync_scope_row(g, "cloud", "Sync with Google Drive", fn() { status().feature_enabled }, fn(on) { sync_set_feature(store, on) })
+    g.show(fn() { sync_status_ui_visible(status()) }, at_once=true, fn(slot : view::View) -> Unit {
       shell_ui::shell_settings_rule(slot)
-      shell_ui::shell_settings_press_row(slot, "Sync settings", "", "Sync settings", fn() { "" }, fn() { zan_open_sync_settings(store) })
+      shell_ui::shell_settings_press_row(slot, "Sync settings", "", "Sync settings", fn() { sync_face_word(sync_face(status())) }, fn() { zan_open_sync_settings(store) })
     })
   })
+}
+
+fn sync_set_feature(store : SidebarStore, on : Bool) -> Unit {
+  (store.invoke)("syncSetFeatureEnabled", json_obj_bool("enabled", on))
 }
 
 fn sync_scope_row(g : view::View, icon_name : String, label : String, on : () -> Bool, on_change : (Bool) -> Unit) -> Unit {
@@ -426,8 +548,65 @@ fn sync_scope_row(g : view::View, icon_name : String, label : String, on : () ->
   })
 }
 
-///| Builds `Settings → Sync` (`PDR-012`): single Google sign-in entry, plain-language privacy note,
-///| 5 uniform scope switches, and Sign Out / Delete actions.
+///| The round mark a Sync row leads with, as wide as the account's avatar above it.
+let SYNC_MARK : Double = shell_ui::SP_24 + shell_ui::SP_4
+
+///| A row's round mark: the glyph `icon` names on a quiet round wash, in the warning color only while `warns` (the
+///| person is waited on). The `refresh` glyph turns: Zan is at work (`ui::cycle_spin` stands still under reduced motion).
+fn sync_mark(parent : view::View, icon : () -> String, warns : () -> Bool) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.width(view::Live::Is(Some(SYNC_MARK))).height(view::Live::Is(Some(SYNC_MARK))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(SYNC_MARK / 2.0)).points(view::Live::Is(false)).center().ground(view::Live::By(fn() {
+      if warns() { (lg::surface_in(m).warning & 0xFFFFFF00L) | 0x24L } else { shell_ui::sk_fill(lg::is_dark_in(m)) }
+    }))
+    m.pick(icon, at_once=true, fn(slot : view::View, name : String) -> Unit {
+      let glyph = shell_ui::shell_icon(slot, name, size=shell_ui::IC_MD, color_by=fn() {
+        let sf = lg::surface_in(slot)
+        if warns() { sf.warning } else { sf.ink_secondary }
+      })
+      if name == "refresh" { ui::cycle_spin(glyph, 1200.0, in_box=true) }
+    })
+  })
+}
+
+///| A Sync row of two lines: a round `lead` mark, a title over a quieter detail line, and one control at its end.
+///| The mark sits beside the title and the detail's first line, wherever the detail wraps to; `stacked` (a narrow
+///| window) moves the control under the words, at their left edge.
+fn sync_row(
+  g : view::View,
+  lead : (view::View) -> Unit,
+  title : () -> String,
+  detail : () -> String,
+  trailing : (view::View) -> Unit,
+  stacked~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = g.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::By(fn() { !stacked() })).lines_up(view::Live::By(fn() { if stacked() { None } else { Some(view::Along::Middle) } })).min_height(view::Live::Is(Some(shell_ui::SP_48 + shell_ui::SP_8))).padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_10, shell_ui::SP_16, shell_ui::SP_10))).gap(view::Live::By(fn() { if stacked() { shell_ui::SP_10 } else { shell_ui::SP_12 } }))
+    let _ = row.box(fn(head : view::View) -> Unit {
+      // 16pt card pad + 28pt mark + 8pt gap = 52pt: the words start where the rows' labels below do.
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(shell_ui::SP_8)).grow(view::Live::By(fn() { if stacked() { 0.0 } else { 1.0 } })).basis(view::Live::By(fn() { if stacked() { None } else { Some(shell_ui::SP_0) } })).min_width(view::Live::Is(Some(shell_ui::SP_0)))
+      let _ = head.box(fn(lw : view::View) -> Unit {
+        let _ = lw.shrink(view::Live::Is(0.0)).padding(view::Live::Is((shell_ui::SP_0, shell_ui::SP_4, shell_ui::SP_0, shell_ui::SP_0)))
+        lead(lw)
+      })
+      let _ = head.box(fn(info : view::View) -> Unit {
+        let _ = info.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0))).gap(view::Live::Is(shell_ui::SP_2))
+        let _ = <ui::Text in={info} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(info).ink} text_by=>{title()} />.allow_ellipsis(view::Live::Is(true))
+        let _ = <ui::Text in={info} size={shell_ui::TX_FOOTNOTE} wrap color_by=>{lg::surface_in(info).ink_secondary} text_by=>{detail()} />
+      })
+    })
+    let _ = row.box(fn(act : view::View) -> Unit {
+      let _ = act.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() {
+        if stacked() { (SYNC_MARK + shell_ui::SP_8, shell_ui::SP_0, shell_ui::SP_0, shell_ui::SP_2) } else { (shell_ui::SP_0, shell_ui::SP_0, shell_ui::SP_0, shell_ui::SP_0) }
+      }))
+      trailing(act)
+    })
+  })
+}
+
+///| Builds `Settings → Sync` (`PDR-012`). Its first card answers, top down, the three things asked of sync: is it on
+///| (the account's row and its switch), is it working (the status row: a mark, the state in words, when it last
+///| synced, and the one action that state calls for), and, below, what is synced and how to leave.
+///| Signed out, the card is the status row alone with Google's sign-in button; switched off, the account's row alone.
 pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
   let shown = fn() -> Bool { ov_sync_has_match(q()) }
   let stacked = fn() -> Bool {
@@ -436,141 +615,139 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
     ww > 96.0 && ww < 560.0
   }
   let status = fn() -> SyncStatusState { store.sync_status.get() }
-  let is_configured = fn() -> Bool { status().configured }
-  let is_signing_in = fn() -> Bool { sync_is_signing_in(status()) }
-  let is_signed_out = fn() -> Bool { status().configured && !sync_is_signed_in(status()) }
-  let is_signed_in = fn() -> Bool { sync_is_signed_in(status()) }
+  // What this page has asked for and not yet heard back about: a sign-in, a sign-in again, a sync. Each lasts until
+  // the host answers that very request (it answers a refusal at once, and changes nothing else; an older request's
+  // late answer is not it), until the sync status moves on, or until the person turns Sync off, signs out or changes
+  // Profile; none may outlive all three, or its button never comes back.
   let sign_in_clicked = signals::signal(false)
   let reauth_waiting = signals::signal(false)
   let reauth_saw_syncing = signals::signal(false)
   let reauth_click_msg : signals::Ref[String] = ui::ref_new("")
-  parent.reacts(status, fn(st : SyncStatusState) -> Unit {
+  let sync_asked = signals::signal(false)
+  let no_sign_in_asked = fn() -> Unit {
     sign_in_clicked.set(false)
+    reauth_waiting.set(false)
+    reauth_saw_syncing.set(false)
+  }
+  let nothing_asked = fn() -> Unit {
+    no_sign_in_asked()
+    sync_asked.set(false)
+    store.sync_sign_in_req.set(0L)
+    store.sync_now_req.set(0L)
+  }
+  let seen : signals::Ref[SyncStatusState] = ui::ref_new(store.sync_status.untracked())
+  parent.reacts(status, fn(st : SyncStatusState) -> Unit {
+    let was = seen.v
+    seen.v = st
+    sign_in_clicked.set(false)
+    // (a snapshot that only says which scopes sync is no news of the sync that was asked for)
+    if st.state != was.state || st.last_sync_ms != was.last_sync_ms || st.message != was.message ||
+        st.feature_enabled != was.feature_enabled || st.enabled != was.enabled || st.account_email != was.account_email {
+      sync_asked.set(false)
+    }
     if reauth_waiting.untracked() {
-      if st.state == "syncing" {
+      if st.state == "syncing" && st.feature_enabled {
         reauth_saw_syncing.set(true)
-      } else if st.state != "paused_reauth" || reauth_saw_syncing.untracked() || st.message != reauth_click_msg.v {
+      } else if !st.feature_enabled || st.state != "paused_reauth" || reauth_saw_syncing.untracked() || st.message != reauth_click_msg.v {
         reauth_waiting.set(false)
         reauth_saw_syncing.set(false)
       }
     }
   }, at_start=false)
-  let account_label = fn() -> String {
-    let e = status().account_email.trim()
-    if e != "" { e } else { "Google Account" }
+  // (0: that request was answered, or the Profile it was asked in is no longer the one shown)
+  parent.reacts(fn() { store.sync_sign_in_req.get() }, fn(req : Int64) -> Unit { if req == 0L { no_sign_in_asked() } }, at_start=false)
+  parent.reacts(fn() { store.sync_now_req.get() }, fn(req : Int64) -> Unit { if req == 0L { sync_asked.set(false) } }, at_start=false)
+  let face = fn() -> SyncFace { sync_face(status(), sign_in_clicked=sign_in_clicked.get(), reauth_waiting=reauth_waiting.get()) }
+  let device_off = fn() -> Bool { face() == SyncFace::DeviceOff }
+  let has_account = fn() -> Bool { sync_is_signed_in(status()) || device_off() }
+  let email = fn() -> String { status().account_email.trim() }
+  let sync_now = fn() -> Unit {
+    if !sync_asked.get() {
+      sync_asked.set(true)
+      (store.invoke)("syncNow", "{}")
+    }
+  }
+  let set_scope = fn(scope_name : String, on : Bool) -> Unit {
+    (store.invoke)("syncSetScope", json_obj_sync_set_scope(scope_name, on))
   }
 
-  // 1. Unconfigured build: calm notice with no dead sign-in button.
-  parent.show(fn() { shown() && !is_configured() }, at_once=true, fn(wrap : view::View) -> Unit {
-    shell_ui::shell_settings_group(wrap, "", "", fn() { true }, fn(g : view::View) -> Unit {
-      let _ = g.box(fn(row : view::View) -> Unit {
-        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(shell_ui::SP_48))).padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_12, shell_ui::SP_16, shell_ui::SP_12))).gap(view::Live::Is(shell_ui::SP_12))
-        let _ = row.box(fn(ic : view::View) -> Unit {
-          let _ = ic.width(view::Live::Is(Some(shell_ui::SP_24))).height(view::Live::Is(Some(shell_ui::SP_24))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).center()
-          let _ = shell_ui::shell_icon(ic, shell_ui::ICON_INFO, size=shell_ui::IC_MD, color_by=fn() { shell_ui::sk_ink_soft(lg::is_dark_in(ic)) })
-        })
-        let _ = row.box(fn(tw : view::View) -> Unit {
-          let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0)))
-          let _ = <ui::Text in={tw} size={shell_ui::TX_BODY} wrap color_by=>{lg::surface_in(tw).ink_secondary} text="Google sign-in is unavailable in this version." />
-        })
-      })
-    })
-  })
+  parent.show(shown, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap.gap(view::Live::Is(shell_ui::SP_24))
 
-  // 2. Configured & signed out (including sign-in waiting and failed/cancelled sign-in): single card + privacy footnote.
-  parent.show(fn() { shown() && is_signed_out() }, at_once=true, fn(wrap : view::View) -> Unit {
-    shell_ui::shell_settings_group(wrap, "", SYNC_PRIVACY_NOTE, fn() { true }, fn(g : view::View) -> Unit {
-      let _ = g.box(fn(row : view::View) -> Unit {
-        let _ = row.row(view::Live::By(fn() { !stacked() })).lines_up(view::Live::By(fn() { if stacked() { None } else { Some(view::Along::Middle) } })).min_height(view::Live::Is(Some(shell_ui::SP_48 + shell_ui::SP_4))).padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_12, shell_ui::SP_16, shell_ui::SP_12))).gap(view::Live::By(fn() { if stacked() { shell_ui::SP_8 } else { shell_ui::SP_12 } }))
-        let _ = row.box(fn(col : view::View) -> Unit {
-          let _ = col.grow(view::Live::By(fn() { if stacked() { 0.0 } else { 1.0 } })).basis(view::Live::By(fn() { if stacked() { None } else { Some(shell_ui::SP_0) } })).min_width(view::Live::Is(Some(shell_ui::SP_0))).gap(view::Live::Is(shell_ui::SP_2))
-          let _ = <ui::Text in={col} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(col).ink} text="Sync across your devices" />.allow_ellipsis(view::Live::Is(true))
-          let _ = <ui::Text in={col} size={shell_ui::TX_FOOTNOTE} wrap color_by=>{lg::surface_in(col).ink_secondary} text_by=>{
-            if is_signing_in() || sign_in_clicked.get() { "Finish signing in with Google in your browser." }
-            else if sync_is_signed_out_error(status()) { "Sign-in wasn't completed. Try again when you're ready." }
-            else { "Tabs, history, Spaces, and bookmarks stay in step, stored in your own Google Drive." }
-          } />
+    // 1. Is it on, and is it working.
+    let top_note = fn() -> String {
+      if device_off() { sync_face_detail(SyncFace::DeviceOff, status()) }
+      else if status().configured && !has_account() { SYNC_PRIVACY_NOTE }
+      else { "" }
+    }
+    shell_ui::shell_settings_group_dyn(wrap, "", top_note, fn() { true }, fn(g : view::View) -> Unit {
+      g.show(has_account, at_once=true, fn(slot : view::View) -> Unit {
+        sync_row(slot, fn(lw : view::View) -> Unit {
+          // (a host started with Sync off knows an account is signed in, not which: no letter to draw, no address to say)
+          lw.pick(fn() { email() != "" }, at_once=true, fn(at : view::View, known : Bool) -> Unit {
+            if known { let _ = shell_ui::sk_avatar(at, email, fn() { shell_ui::sk_avatar_ground(email()) }, size=SYNC_MARK) }
+            else { sync_mark(at, fn() { "user" }, fn() { false }) }
+          })
+        }, fn() { "Sync on this device" }, fn() { if email() != "" { "Signed in as " + email() } else { "Signed in with Google" } }, fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_toggle(tr, fn() { status().feature_enabled }, fn(on) {
+            nothing_asked()
+            sync_set_feature(store, on)
+          }, fn() { "Sync on this device" })
         })
-        let _ = row.box(fn(act_wrap : view::View) -> Unit {
-          let _ = act_wrap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
-          act_wrap.pick(fn() { is_signing_in() || sign_in_clicked.get() }, at_once=true, fn(slot : view::View, waiting : Bool) -> Unit {
-            if waiting {
-              let _ = shell_ui::sk_button(slot, fn() { "Waiting…" }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
-            } else {
-              sync_sign_in_button(slot, fn() {
+        slot.show(fn() { !device_off() }, at_once=true, fn(line : view::View) -> Unit { shell_ui::shell_settings_rule(line) })
+      })
+      g.show(fn() { !device_off() }, at_once=true, fn(slot : view::View) -> Unit {
+        sync_row(slot, fn(lw : view::View) -> Unit { sync_mark(lw, fn() { sync_face_icon(face()) }, fn() { sync_face_warns(face()) }) }, fn() { sync_face_title(face()) }, fn() { sync_face_detail(face(), status()) }, fn(act : view::View) -> Unit {
+          act.pick(fn() { sync_face_action(face()) }, at_once=true, fn(at : view::View, kind : String) -> Unit {
+            if kind == "google" {
+              sync_sign_in_button(at, fn() {
                 sign_in_clicked.set(true)
                 (store.invoke)("syncSignIn", "{}")
               })
-            }
-          })
-        })
-      })
-    })
-  })
-
-  // 3. Signed in (syncing / synced / paused_reauth / error): 3 cards (Account, What to sync, Sign Out / Delete).
-  parent.show(fn() { shown() && is_signed_in() }, at_once=true, fn(wrap : view::View) -> Unit {
-    let _ = wrap.gap(view::Live::Is(shell_ui::SP_24))
-
-    shell_ui::shell_settings_group(wrap, "", "", fn() { true }, fn(g : view::View) -> Unit {
-      let _ = g.box(fn(row : view::View) -> Unit {
-        let _ = row.row(view::Live::By(fn() { !stacked() })).lines_up(view::Live::By(fn() { if stacked() { None } else { Some(view::Along::Middle) } })).min_height(view::Live::Is(Some(shell_ui::SP_48 + shell_ui::SP_8))).padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_12, shell_ui::SP_16, shell_ui::SP_12))).gap(view::Live::By(fn() { if stacked() { shell_ui::SP_10 } else { shell_ui::SP_12 } }))
-        let _ = row.box(fn(head : view::View) -> Unit {
-          // 16pt card pad + 28pt avatar + 8pt gap = 52pt left edge, aligning with settings rows below.
-          let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(shell_ui::SP_8)).grow(view::Live::By(fn() { if stacked() { 0.0 } else { 1.0 } })).basis(view::Live::By(fn() { if stacked() { None } else { Some(shell_ui::SP_0) } })).min_width(view::Live::Is(Some(shell_ui::SP_0)))
-          let _ = shell_ui::sk_avatar(head, account_label, fn() { shell_ui::sk_avatar_ground(account_label()) }, size=28.0)
-          let _ = head.box(fn(info : view::View) -> Unit {
-            let _ = info.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0))).gap(view::Live::Is(shell_ui::SP_2))
-            let _ = <ui::Text in={info} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(info).ink} text_by=>{account_label()} />.allow_ellipsis(view::Live::Is(true))
-            let _ = <ui::Text in={info} size={shell_ui::TX_FOOTNOTE} wrap color_by=>{
-              let sf = lg::surface_in(info)
-              if status().state == "paused_reauth" && !reauth_waiting.get() { sf.warning } else { sf.ink_secondary }
-            } text_by=>{sync_status_summary(status(), reauth_waiting=reauth_waiting.get())} />
-          })
-        })
-        let _ = row.box(fn(act : view::View) -> Unit {
-          let _ = act.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
-          act.pick(fn() {
-            let st = status().state
-            if reauth_waiting.get() && (st == "paused_reauth" || st == "syncing") { "waiting" }
-            else if st == "paused_reauth" { "reauth" }
-            else { "now" }
-          }, at_once=true, fn(slot : view::View, mode : String) -> Unit {
-            if mode == "waiting" {
-              let _ = shell_ui::sk_button(slot, fn() { "Waiting…" }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
-            } else if mode == "reauth" {
-              let _ = shell_ui::sk_button(slot, fn() { "Sign In Again" }, fn() {
+            } else if kind == "waiting" {
+              let _ = shell_ui::sk_button(at, fn() { "Waiting…" }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
+            } else if kind == "reauth" {
+              let _ = shell_ui::sk_button(at, fn() { "Sign In Again" }, fn() {
                 reauth_click_msg.v = signals::untracked(status).message
                 reauth_saw_syncing.set(false)
                 reauth_waiting.set(true)
                 (store.invoke)("syncSignIn", "{}")
               }, kind=shell_ui::SkButton::Primary)
-            } else {
-              let _ = shell_ui::sk_button(slot, fn() { "Sync Now" }, fn() { (store.invoke)("syncNow", "{}") }, kind=shell_ui::SkButton::Secondary, disabled=fn() { status().state == "syncing" })
+            } else if kind == "retry" {
+              let _ = shell_ui::sk_button(at, fn() { "Retry" }, sync_now, kind=shell_ui::SkButton::Secondary, disabled=fn() { sync_asked.get() })
+            } else if kind == "now" {
+              let _ = shell_ui::sk_button(at, fn() { "Sync Now" }, sync_now, kind=shell_ui::SkButton::Secondary, disabled=fn() { sync_asked.get() || face() == SyncFace::Syncing })
             }
           })
-        })
+        }, stacked=stacked)
       })
     })
 
-    let set_scope = fn(scope_name : String, on : Bool) -> Unit {
-      (store.invoke)("syncSetScope", json_obj_sync_set_scope(scope_name, on))
-    }
-    shell_ui::shell_settings_group(wrap, "What to sync", "", fn() { true }, fn(g : view::View) -> Unit {
+    // 2. What is synced: only while sync is on (switched off, the host takes no scope changes).
+    shell_ui::shell_settings_group(wrap, "What to sync", "Passwords and passkeys are never synced.", fn() { has_account() && !device_off() }, fn(g : view::View) -> Unit {
       sync_scope_row(g, shell_ui::ICON_TAB, "Open tabs", fn() { status().scopes.tabs }, fn(on) { set_scope("tabs", on) })
       shell_ui::shell_settings_rule(g)
       sync_scope_row(g, shell_ui::ICON_CLOCK, "History", fn() { status().scopes.history }, fn(on) { set_scope("history", on) })
       shell_ui::shell_settings_rule(g)
-      sync_scope_row(g, shell_ui::ICON_LAYERS, "Spaces & folders", fn() { status().scopes.spaces }, fn(on) { set_scope("spaces", on) })
+      sync_scope_row(g, shell_ui::ICON_LAYERS, "Spaces, pinned tabs & folders", fn() { status().scopes.spaces }, fn(on) { set_scope("spaces", on) })
       shell_ui::shell_settings_rule(g)
       sync_scope_row(g, shell_ui::ICON_BOOKMARK, "Bookmarks", fn() { status().scopes.bookmarks }, fn(on) { set_scope("bookmarks", on) })
       shell_ui::shell_settings_rule(g)
-      sync_scope_row(g, shell_ui::ICON_EXTENSIONS, "Extension list", fn() { status().scopes.extensions }, fn(on) { set_scope("extensions", on) })
+      sync_scope_row(g, shell_ui::ICON_EXTENSION_ROW, "Extension list", fn() { status().scopes.extensions }, fn(on) { set_scope("extensions", on) })
     })
 
-    shell_ui::shell_settings_group(wrap, "", "Signing out or deleting keeps everything on this device.", fn() { true }, fn(g : view::View) -> Unit {
+    // 3. How to leave: sign out here, or delete what is in Drive (only once that is known to be whole).
+    let leave_note = fn() -> String {
+      if sync_can_delete_cloud(status()) { "Signing out or deleting keeps everything on this device." }
+      else if device_off() { "Signing out keeps everything on this device. To delete what's in Drive, turn sync on first." }
+      else { "Signing out keeps everything on this device. Deleting is available once sync is up to date." }
+    }
+    shell_ui::shell_settings_group_dyn(wrap, "", leave_note, has_account, fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(g, "laptop", "This device", fn(tr : view::View) -> Unit {
-        let _ = shell_ui::sk_button(tr, fn() { "Sign Out" }, fn() { (store.invoke)("syncDisconnect", "{}") }, kind=shell_ui::SkButton::Secondary)
+        let _ = shell_ui::sk_button(tr, fn() { "Sign Out" }, fn() {
+          nothing_asked()
+          (store.invoke)("syncDisconnect", "{}")
+        }, kind=shell_ui::SkButton::Secondary)
       })
       shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(g, "cloud", "Data in Google Drive", fn(tr : view::View) -> Unit {
