@@ -696,3 +696,91 @@ test "deck: mid-return vertical hit-testing tracks lifted card rect and excludes
   debug_assert(r2.state.manager.v.incognito_tabs.length() == 2, "swipe at (196, 550) on visible returning B must close B: left=\{r2.state.manager.v.incognito_tabs.length()}")
   r2.t.dispose()
 }
+
+test "deck: normal tab snapshot renders image node on card and releases texture via forget_image on navigate and close" {
+  for dark in [false, true] {
+    let r = family_rig(pages=2, at=0, dark~)
+    let ids = r.tab_ids()
+    let t0 = ids[0]
+    let t1 = ids[1]
+    // Complete snapshot for t1 (active loaded page); leave t0 without snapshot (fallback face).
+    let nv1 = match r.state.browser_for(t1) { Some(v) => v; None => panic("no browser for t1") }
+    let reqs = r.t.browser_snapshot_requests(nv1.id())
+    debug_assert(reqs.length() >= 1, "active loaded normal tab must request snapshot")
+    r.t.browser_snapshot_complete(reqs[0].0, Some(snap_test_png()))
+    r.t.frame()
+    let key1 = match r.state.tab_snapshots.peek_key(t1) { Some(k) => k; None => panic("expected snapshot key for t1") }
+    debug_assert(ui::has_image(key1), "snapshot key must be registered")
+    // Enter Spaces deck: t1 card renders image node, t0 remains fallback, contrast_faults == 0.
+    r.state.select_shell_tab(1)
+    r.rest()
+    let mut saw_img = false
+    for d in r.t.drawn() {
+      if d.image is Some((src, _, _)) && src == key1 { saw_img = true }
+    }
+    debug_assert(saw_img, "arc_cards must render image node for tab with snapshot (dark=\{dark})")
+    debug_assert(r.t.drawn_images().length() >= 1, "arc_cards must emit at least one drawn GPU image instance (dark=\{dark})")
+    r.sound("deck with snapshot dark=\{dark}")
+
+    // Navigating t1 to a new URL invalidates and forgets old snapshot key.
+    nv1.load("https://maps.example.org/other")
+    r.t.browser_page(nv1.id(), title="Other", loading=true)
+    r.t.frame()
+    debug_assert(!ui::has_image(key1), "URL navigation must release old snapshot via forget_image")
+    debug_assert(r.state.tab_snapshots.peek_key(t1) is None, "URL navigation clears cached snapshot")
+
+    // Capture again after new page finishes loading, then close tab and verify forget_image.
+    r.state.select_shell_tab(0)
+    r.t.browser_page(nv1.id(), title="Other", loading=false)
+    r.t.frame()
+    let reqs2 = r.t.browser_snapshot_requests(nv1.id())
+    let last_req = reqs2[reqs2.length() - 1].0
+    r.t.browser_snapshot_complete(last_req, Some(snap_test_png()))
+    r.t.frame()
+    let key2 = match r.state.tab_snapshots.peek_key(t1) { Some(k) => k; None => panic("expected refreshed snapshot key") }
+    debug_assert(ui::has_image(key2), "refreshed snapshot key must be registered")
+    let _ = r.state.close_tab(t1)
+    r.t.frame()
+    debug_assert(!ui::has_image(key2), "closing tab must release snapshot via forget_image")
+    r.t.dispose()
+  }
+}
+
+test "deck: incognito card always renders text fallback and never shows snapshot image" {
+  let r = family_rig(pages=0, at=0)
+  let tab = r.state.open_url("https://private.example.com/deck", title="Private Deck", incognito=true)
+  let nv = match r.state.browser_for(tab.id) { Some(v) => v; None => panic("no incognito browser") }
+  r.t.browser_page(nv.id(), title="Private Deck", loading=false)
+  r.t.frame()
+  r.state.select_shell_tab(1)
+  r.rest()
+  debug_assert(r.t.browser_snapshot_requests(nv.id()).length() == 0, "incognito must not request snapshot")
+  for d in r.t.drawn() {
+    if d.image is Some((src, _, _)) {
+      debug_assert(!src.starts_with("zan_tab_snap:"), "incognito card must never render a tab snapshot image")
+    }
+  }
+  r.sound("incognito deck fallback")
+  r.t.dispose()
+}
+
+test "deck: P2 leaving card does not recreate dropped tab key_sigs during exit animation" {
+  let r = family_rig(pages=2, at=0)
+  let ids = r.tab_ids()
+  let closed_id = ids[1]
+  let nv1 = match r.state.browser_for(closed_id) { Some(v) => v; None => panic("no browser") }
+  let req = r.t.browser_snapshot_requests(nv1.id())[0].0
+  r.t.browser_snapshot_complete(req, Some(snap_test_png()))
+  r.t.frame()
+  let key = match r.state.tab_snapshots.peek_key(closed_id) { Some(k) => k; None => panic("missing key") }
+  r.state.select_shell_tab(1)
+  r.rest()
+  debug_assert(r.state.tab_snapshots.has_signal_for(closed_id), "mounted card subscribes to closed_id signal")
+  // Swipe up to close the middle card, triggering the 180ms leaving animation after drop_tab.
+  r.go("drag 196 420 0 -220 120\nwait 60")
+  debug_assert(!ui::has_image(key), "closing card releases snapshot texture immediately")
+  debug_assert(!r.state.tab_snapshots.has_signal_for(closed_id), "leaving card must NOT recreate key_sigs during exit animation")
+  r.rest()
+  debug_assert(!r.state.tab_snapshots.has_signal_for(closed_id), "key_sigs remains clean after exit animation completes")
+  r.t.dispose()
+}
