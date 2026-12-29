@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Released signed Windows version to verify (e.g. 0.6.6)
+        description: Released signed Windows version to verify (leave empty to auto-resolve from latest.json)
         type: string
-        required: true
-        default: '0.6.6'
+        required: false
+        default: ''
       feed_base_url:
         description: Official signed release feed base URL
         type: string

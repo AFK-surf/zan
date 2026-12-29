@@ -8,6 +8,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { uploadSymbols } from "./upload-symbols.mjs";
 import {
   NATIVE_GPU_HOST_MARKER,
   assertNativeGpuHost,
@@ -1603,7 +1604,7 @@ const found = [];
 const walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
   const p = path.join(dir, e.name);
   if (e.isDirectory()) walk(p);
-  else if (/\\.dSYM\\/Contents\\/Resources\\/DWARF\\/[^/]+$/.test(p) || /\\.pdb$/.test(p)) found.push({ name: e.name, debugId: fs.readFileSync(p, "utf8").trim() });
+  else if (/\\.dSYM\\/Contents\\/Resources\\/DWARF\\/[^/]+$/.test(p) || /\\.(pdb|dll|exe)$/.test(p)) found.push({ name: e.name, debugId: fs.readFileSync(p, "utf8").trim() });
 } };
 walk(args[args.length - 1]);
 const out = (o, code) => { console.log(JSON.stringify(o)); process.exit(code); };
@@ -1628,19 +1629,44 @@ out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found
     put(`good/${mac}/libzan_invar_gpu.dylib.dSYM/Contents/Resources/DWARF/libzan_invar_gpu.dylib`, "22222222-2222-3222-8222-222222222222");
     put(`good/${win}/ZanLauncher.pdb`, "33333333-3333-3333-8333-333333333333");
     put(`plist-only/${mac}/ZanLauncher.dSYM/Contents/Info.plist`, "<plist/>");
-    put(`win-empty/${mac}/ZanLauncher.dSYM/Contents/Resources/DWARF/ZanLauncher`, "11111111-1111-3111-8111-111111111111");
-    put(`win-empty/${win}/readme.txt`, "nothing to symbolicate with");
+
+    const buildWinZip = (destZip, entries) => {
+      const stage = path.join(path.dirname(destZip), "_zip_stage");
+      fs.mkdirSync(stage, { recursive: true });
+      for (const [rel, body] of Object.entries(entries)) {
+        const target = path.join(stage, rel);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, body);
+      }
+      const r = spawnSync("zip", ["-q", "-r", destZip, ...Object.keys(entries)], { cwd: stage, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr || r.stdout);
+    };
+    const defaultWinZipEntries = {
+      "Zan/chrome.dll": "44444444-4444-3444-8444-444444444444",
+      "Zan/chrome.exe": "55555555-5555-3555-8555-555555555555",
+      "Zan/chrome_elf.dll": "66666666-6666-3666-8666-666666666666",
+    };
 
     let n = 0;
-    const go = ({ artifacts = [mac], fixture = "good", sentry = "ok", gh = "ok", env = {} } = {}) => {
+    const go = ({ artifacts = [mac], fixture = "good", sentry = "ok", gh = "ok", env = {}, winZipEntries = defaultWinZipEntries } = {}) => {
       const runnerTemp = path.join(tmp, `runner-${++n}`);
-      fs.mkdirSync(runnerTemp);
+      const workDir = path.join(runnerTemp, "work");
+      fs.mkdirSync(path.join(workDir, "scripts", "release"), { recursive: true });
+      fs.copyFileSync(
+        path.join(rootDir, "scripts", "release", "upload-symbols.mjs"),
+        path.join(workDir, "scripts", "release", "upload-symbols.mjs"),
+      );
+      if (winZipEntries !== null) {
+        const assetsDir = path.join(workDir, "release-assets");
+        fs.mkdirSync(assetsDir, { recursive: true });
+        buildWinZip(path.join(assetsDir, "Zan-0.5.25-win32-x64.zip"), winZipEntries);
+      }
       const log = path.join(runnerTemp, "calls.log");
       fs.writeFileSync(log, "");
       const stepFile = path.join(runnerTemp, "step.sh");
       fs.writeFileSync(stepFile, script);
       const res = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", stepFile], {
-        cwd: rootDir,
+        cwd: workDir,
         encoding: "utf8",
         env: {
           PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin`,
@@ -1665,10 +1691,12 @@ out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found
       assert.equal(r.status, 0, r.out);
       assert.deepEqual(r.calls, [
         listing, download(r, mac, "darwin-arm64"),
-        scanOf(r, "darwin-arm64", "--type dsym"), uploadOf(r, "darwin-arm64", "--type dsym"), ...release,
+        scanOf(r, "darwin-arm64", "--type dsym"), uploadOf(r, "darwin-arm64", "--type dsym"),
+        scanOf(r, "win32-x64", "--type pdb --type pe"), uploadOf(r, "win32-x64", "--type pdb --type pe"), ...release,
       ], sentry);
-      assert.match(r.out, /::warning::no symbol artifact zan-debug-symbols-win32-x64-a2 in run 77/);
+      assert.match(r.out, /INFO: no separate symbol artifact zan-debug-symbols-win32-x64-a2 in run 77/);
       assert.match(r.out, /darwin-arm64: Sentry holds 2 debug file\(s\): 11111111-1111-3111-8111-111111111111, 22222222-2222-3222-8222-222222222222/);
+      assert.match(r.out, /win32-x64: Sentry holds 3 debug file\(s\): /);
     }
     {
       const r = go({ artifacts: [mac, win, "zan-debug-symbols-darwin-arm64-a1"] });
@@ -1678,15 +1706,7 @@ out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found
         scanOf(r, "darwin-arm64", "--type dsym"), uploadOf(r, "darwin-arm64", "--type dsym"),
         scanOf(r, "win32-x64", "--type pdb --type pe"), uploadOf(r, "win32-x64", "--type pdb --type pe"), ...release,
       ]);
-    }
-    {
-      // A Windows artifact with nothing recognisable in it is the one thing let through, with a warning.
-      const r = go({ artifacts: [mac, win], fixture: "win-empty" });
-      assert.equal(r.status, 0, r.out);
-      assert.match(r.out, /::warning::no win32-x64 debug symbols recognised in /);
-      assert.deepEqual(r.calls.slice(3), [
-        scanOf(r, "darwin-arm64", "--type dsym"), uploadOf(r, "darwin-arm64", "--type dsym"), scanOf(r, "win32-x64", "--type pdb --type pe"), ...release,
-      ]);
+      assert.match(r.out, /win32-x64: Sentry holds 4 debug file\(s\): /);
     }
 
     // Failing: exit 1, the Sentry release is never created, and nothing but the listing and downloads was asked of
@@ -1707,6 +1727,8 @@ out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found
     fails("no macOS artifact", { artifacts: [win] }, { reason: /::error::symbol artifact zan-debug-symbols-darwin-arm64-a2 is missing from run 77 \(attempt 2\)/, uploads: 0 });
     fails("another attempt's macOS artifact", { artifacts: ["zan-debug-symbols-darwin-arm64-a1"] }, { reason: /is missing from run 77/, uploads: 0 });
     fails("download fails", { gh: "download-fails" }, { reason: /[^]*/, uploads: 0 });
+    fails("missing Windows release zip", { winZipEntries: null }, { reason: /::error::missing Windows release zip release-assets\/Zan-0\.5\.25-win32-x64\.zip/, uploads: 0 });
+    fails("Windows release zip missing chrome_elf.dll", { winZipEntries: { "Zan/chrome.dll": "4444", "Zan/chrome.exe": "5555" } }, { reason: /chrome_elf\.dll/, uploads: 0 });
     fails("macOS artifact holds only an Info.plist", { fixture: "plist-only" }, { reason: /::error::No darwin-arm64 debug symbols recognised in /, uploads: 0 });
     fails("scan fails", { sentry: "scan-fails" }, { reason: /::error::Could not scan darwin-arm64 symbols/, uploads: 0 });
     fails("upload exits 1", { sentry: "upload-fails" }, { reason: /::error::Sentry did not take the darwin-arm64 debug symbols \(exit 1; 11111111-[^)]*not reported/, uploads: 1 });
@@ -1722,6 +1744,239 @@ out({ org: "o", project: "p", uploaded: mode !== "ok-but-not-sent", files: found
     fails("all reported ok in a run that sent nothing", { sentry: "ok-but-not-sent" }, { reason: /Sentry did not take the darwin-arm64 debug symbols \(exit 0\)/, uploads: 1 });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("uploadSymbols enforces required Windows PE basenames + debugId receipts (cannot be masked by partial scan or same-debugId PDBs)", () => {
+  const makeRunner = (responses) => {
+    const calls = [];
+    const run = (cli, args) => {
+      calls.push({ cli, args });
+      const next = responses.shift();
+      if (!next) throw new Error(`Unexpected CLI call: ${cli} ${args.join(" ")}`);
+      return { status: 0, stdout: JSON.stringify(next.json), error: null, ...next };
+    };
+    return { calls, run };
+  };
+
+  // Passing: all 3 required PEs + optional PDB scanned and reported state === "ok" by exact (name, debugId).
+  {
+    const { calls, run } = makeRunner([
+      {
+        json: {
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll" },
+            { name: "chrome.exe", debugId: "pe-exe" },
+            { name: "chrome_elf.dll", debugId: "pe-elf" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll" },
+          ],
+        },
+      },
+      {
+        json: {
+          uploaded: true,
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll", state: "ok" },
+            { name: "chrome.exe", debugId: "pe-exe", state: "ok" },
+            { name: "chrome_elf.dll", debugId: "pe-elf", state: "ok" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll", state: "ok" },
+          ],
+        },
+      },
+    ]);
+    const res = uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-syms", run, log: () => {} });
+    assert.deepEqual(res, { platform: "win32-x64", debugIds: ["pe-dll", "pe-exe", "pe-elf"] });
+    assert.equal(calls.length, 2);
+  }
+
+  // Counterexample 1: partial scan (only 1 PE scanned) fails before upload.
+  {
+    const { calls, run } = makeRunner([{ json: { files: [{ name: "chrome.exe", debugId: "pe-exe" }] } }]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-partial", run, log: () => {} }),
+      /Missing required win32-x64 debug symbol file\(s\).*chrome\.dll.*chrome_elf\.dll/,
+    );
+    assert.equal(calls.length, 1);
+  }
+
+  // Counterexample 2: 3 PDBs only (no PEs) fails before upload.
+  {
+    const { calls, run } = makeRunner([
+      {
+        json: {
+          files: [
+            { name: "chrome.dll.pdb", debugId: "pe-dll" },
+            { name: "chrome.exe.pdb", debugId: "pe-exe" },
+            { name: "chrome_elf.dll.pdb", debugId: "pe-elf" },
+          ],
+        },
+      },
+    ]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-pdb-only", run, log: () => {} }),
+      /Missing required win32-x64 debug symbol file\(s\).*chrome\.dll.*chrome\.exe.*chrome_elf\.dll/,
+    );
+    assert.equal(calls.length, 1);
+  }
+
+  // Counterexample 3a: all 3 PDBs return "ok" with the same debugIds, but chrome.dll PE receipt is omitted -> fails!
+  {
+    const { run } = makeRunner([
+      {
+        json: {
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll" },
+            { name: "chrome.exe", debugId: "pe-exe" },
+            { name: "chrome_elf.dll", debugId: "pe-elf" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll" },
+            { name: "chrome.exe.pdb", debugId: "pe-exe" },
+            { name: "chrome_elf.dll.pdb", debugId: "pe-elf" },
+          ],
+        },
+      },
+      {
+        json: {
+          uploaded: true,
+          files: [
+            { name: "chrome.exe", debugId: "pe-exe", state: "ok" },
+            { name: "chrome_elf.dll", debugId: "pe-elf", state: "ok" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll", state: "ok" },
+            { name: "chrome.exe.pdb", debugId: "pe-exe", state: "ok" },
+            { name: "chrome_elf.dll.pdb", debugId: "pe-elf", state: "ok" },
+          ],
+        },
+      },
+    ]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-syms", run, log: () => {} }),
+      /chrome\.dll \(pe-dll\): not reported/,
+    );
+  }
+
+  // Counterexample 3b: chrome.dll.pdb is "ok" with same debugId, but chrome.dll PE is "error" -> fails!
+  {
+    const { run } = makeRunner([
+      {
+        json: {
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll" },
+            { name: "chrome.exe", debugId: "pe-exe" },
+            { name: "chrome_elf.dll", debugId: "pe-elf" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll" },
+          ],
+        },
+      },
+      {
+        json: {
+          uploaded: true,
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll", state: "error" },
+            { name: "chrome.exe", debugId: "pe-exe", state: "ok" },
+            { name: "chrome_elf.dll", debugId: "pe-elf", state: "ok" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll", state: "ok" },
+          ],
+        },
+      },
+    ]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-syms", run, log: () => {} }),
+      /chrome\.dll \(pe-dll\): error/,
+    );
+  }
+
+  // Counterexample 3c: all 3 PEs return "ok", but scanned chrome.dll.pdb sharing pe-dll is omitted -> fails!
+  {
+    const { run } = makeRunner([
+      {
+        json: {
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll" },
+            { name: "chrome.exe", debugId: "pe-exe" },
+            { name: "chrome_elf.dll", debugId: "pe-elf" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll" },
+          ],
+        },
+      },
+      {
+        json: {
+          uploaded: true,
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll", state: "ok" },
+            { name: "chrome.exe", debugId: "pe-exe", state: "ok" },
+            { name: "chrome_elf.dll", debugId: "pe-elf", state: "ok" },
+          ],
+        },
+      },
+    ]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-syms", run, log: () => {} }),
+      /chrome\.dll\.pdb \(pe-dll\): not reported/,
+    );
+  }
+
+  // Counterexample 3d: scan contains an extra entry without a valid name (even with same debugId) -> fails before upload!
+  {
+    const { calls, run } = makeRunner([
+      {
+        json: {
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll" },
+            { name: "chrome.exe", debugId: "pe-exe" },
+            { name: "chrome_elf.dll", debugId: "pe-elf" },
+            { debugId: "pe-dll" },
+          ],
+        },
+      },
+    ]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-syms", run, log: () => {} }),
+      /without a valid name/,
+    );
+    assert.equal(calls.length, 1);
+  }
+
+  // Counterexample 3e: non-string state ["ok"] (which String() would coerce to "ok") -> fails!
+  {
+    const { run } = makeRunner([
+      {
+        json: {
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll" },
+            { name: "chrome.exe", debugId: "pe-exe" },
+            { name: "chrome_elf.dll", debugId: "pe-elf" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll" },
+          ],
+        },
+      },
+      {
+        json: {
+          uploaded: true,
+          files: [
+            { name: "chrome.dll", debugId: "pe-dll", state: "ok" },
+            { name: "chrome.exe", debugId: "pe-exe", state: "ok" },
+            { name: "chrome_elf.dll", debugId: "pe-elf", state: "ok" },
+            { name: "chrome.dll.pdb", debugId: "pe-dll", state: ["ok"] },
+          ],
+        },
+      },
+    ]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/win-syms", run, log: () => {} }),
+      /chrome\.dll\.pdb \(pe-dll\): \["ok"\]/,
+    );
+  }
+
+  // Empty win32-x64 directory and unknown platform still fail closed.
+  {
+    const { run } = makeRunner([{ json: { files: [] } }]);
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "win32-x64", dir: "/tmp/empty", run, log: () => {} }),
+      /No win32-x64 debug symbols recognised/,
+    );
+    assert.throws(
+      () => uploadSymbols({ cli: "/bin/sentry-cli", platform: "linux-x64", dir: "/tmp/x", run, log: () => {} }),
+      /Unknown symbol platform/,
+    );
   }
 });
 

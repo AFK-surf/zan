@@ -17,7 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+SEMVER_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+    re.ASCII,
+)
 ALLOWED_FEED_BASE_URLS = ("https://zan.bz/r", "https://zan-surf.pages.dev/r")
 DEFAULT_PUBLISHER = "Open Source Developer Peng Xiao"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -64,6 +68,43 @@ def release_asset_url(feed_base_url: str, version: str, filename: str) -> str:
     if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
         raise ValueError(f"invalid release asset filename: {filename!r}")
     return f"{base}/releases/{ver}/{filename}"
+
+
+def parse_latest_json_version(raw_json: str) -> str:
+    try:
+        envelope = json.loads(raw_json.lstrip("\ufeff"))
+    except ValueError as exc:
+        raise ValueError(f"invalid latest.json: {exc}") from exc
+    if not isinstance(envelope, dict):
+        raise ValueError("latest.json must be a JSON object")
+    signed = envelope.get("signed")
+    if not isinstance(signed, str) or not signed.strip():
+        raise ValueError("latest.json missing non-empty string 'signed' field")
+    try:
+        payload_bytes = base64.b64decode(signed.strip(), validate=True)
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid base64/JSON in latest.json 'signed' field: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("decoded latest.json 'signed' payload must be a JSON object")
+    raw_version = payload.get("version")
+    if not isinstance(raw_version, str):
+        raise ValueError(f"latest.json signed payload missing string 'version' field: {raw_version!r}")
+    return validate_version(raw_version)
+
+
+def resolve_target_version(
+    version: str | None,
+    feed_base_url: str,
+    *,
+    fetch_text: Callable[[str], str] | None = None,
+) -> str:
+    cleaned = (version or "").strip()
+    if cleaned:
+        return validate_version(cleaned)
+    base = validate_feed_base_url(feed_base_url)
+    loader = fetch_text or _download_text
+    return parse_latest_json_version(loader(f"{base}/latest.json"))
 
 
 def parse_sha256sums(raw: str) -> dict[str, str]:
@@ -1017,7 +1058,8 @@ def _run_stage2_crash_probe(bundle_dir: Path, chrome_exe: Path, work_dir: Path, 
 def run_verify(args: argparse.Namespace) -> dict[str, Any]:
     if sys.platform != "win32":
         raise RuntimeError("Windows release package verifier must run on Windows")
-    version, feed_base = validate_version(args.version), validate_feed_base_url(args.feed_base_url)
+    feed_base = validate_feed_base_url(args.feed_base_url)
+    version = resolve_target_version(args.version, feed_base)
     out_path, run_crash_probe = Path(args.report_out), bool(args.run_crash_probe)
     zip_name = f"Zan-{version}-win32-x64.zip"
 
@@ -1074,7 +1116,7 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Windows signed release-package verifier (sync silence + optional Sentry crash probe)")
-    for k, d in (("--version", "0.6.6"), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "win-release-verify-report.json")):
+    for k, d in (("--version", ""), ("--feed-base-url", "https://zan.bz/r"), ("--report-out", "win-release-verify-report.json")):
         ap.add_argument(k, default=d)
     ap.add_argument("--run-crash-probe", action="store_true")
     ap.add_argument("--sync-hold-seconds", type=float, default=15.0)
