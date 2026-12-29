@@ -174,6 +174,105 @@ int main() {
           "non-translocated bundle is never redirected");
   }
 
+  // In-flight update status merge policy:
+  // 1. During "checking", a non-empty current_version from the polled file is
+  //    adopted immediately without disturbing state/message.
+  {
+    zan::UpdateStatusInfo cached;
+    cached.state = "checking";
+    zan::UpdateStatusInfo polled;
+    polled.state = "checking";
+    polled.current_version = "0.6.7";
+    polled.message = "background";
+    Check(zan::ApplyInFlightUpdateStatus(cached, polled),
+          "in-flight checking adopts newly loaded current_version");
+    Check(cached.current_version == "0.6.7" && cached.state == "checking" &&
+              cached.message.empty(),
+          "only current_version is updated while checking");
+    Check(!zan::ApplyInFlightUpdateStatus(cached, polled),
+          "repeat checking poll with same current_version is a no-op");
+  }
+
+  // 2. Non-progress states observed during an in-flight poll never settle
+  //    cached.state early, but still adopt a newly loaded current_version.
+  {
+    zan::UpdateStatusInfo cached;
+    cached.state = "checking";
+    zan::UpdateStatusInfo polled;
+    polled.state = "up-to-date";
+    polled.current_version = "0.6.7";
+    Check(zan::ApplyInFlightUpdateStatus(cached, polled),
+          "in-flight settled-file poll adopts current_version");
+    Check(cached.state == "checking" && cached.current_version == "0.6.7",
+          "in-flight poll keeps checking state until check finishes");
+  }
+
+  // 3. An empty current_version in a polled snapshot never wipes an already
+  //    loaded non-empty current_version (neither while checking nor while
+  //    downloading/installing).
+  {
+    zan::UpdateStatusInfo cached;
+    cached.state = "checking";
+    cached.current_version = "0.6.7";
+    zan::UpdateStatusInfo empty_checking;
+    empty_checking.state = "checking";
+    Check(!zan::ApplyInFlightUpdateStatus(cached, empty_checking),
+          "empty current_version while checking does not overwrite or push");
+    Check(cached.current_version == "0.6.7",
+          "cached current_version survives empty checking poll");
+
+    zan::UpdateStatusInfo dl = WithState("downloading");
+    dl.current_version.clear();
+    Check(zan::ApplyInFlightUpdateStatus(cached, dl),
+          "downloading transition still pushes");
+    Check(cached.state == "downloading" && cached.current_version == "0.6.7",
+          "downloading poll with empty current_version preserves loaded version");
+  }
+
+  // 4. During downloading/installing, a current_version change alone triggers
+  //    a snapshot push even if all progress fields are identical.
+  {
+    zan::UpdateStatusInfo cached = WithState("downloading");
+    cached.current_version.clear();
+    zan::UpdateStatusInfo polled = cached;
+    polled.current_version = "0.6.7";
+    Check(zan::ApplyInFlightUpdateStatus(cached, polled),
+          "downloading poll detects current_version change");
+    Check(cached.current_version == "0.6.7",
+          "downloading poll stores new current_version");
+    Check(!zan::ApplyInFlightUpdateStatus(cached, polled),
+          "identical downloading poll is a no-op");
+  }
+
+  // 5. ApplyLoadedUpdateStatus and ApplyFinishedUpdateCheckStatus preserve
+  //    non-empty current_version when incoming omits it.
+  {
+    zan::UpdateStatusInfo cached;
+    cached.state = "idle";
+    cached.current_version = "0.6.7";
+
+    zan::UpdateStatusInfo loaded;
+    loaded.state = "idle";
+    Check(!zan::ApplyLoadedUpdateStatus(cached, loaded),
+          "loaded poll with empty version and same state is a no-op");
+    Check(cached.current_version == "0.6.7",
+          "loaded poll preserves non-empty current_version");
+
+    loaded.state = "up-to-date";
+    Check(zan::ApplyLoadedUpdateStatus(cached, loaded),
+          "loaded poll with state change pushes");
+    Check(cached.state == "up-to-date" && cached.current_version == "0.6.7",
+          "loaded state transition preserves non-empty current_version");
+
+    zan::UpdateStatusInfo finished;
+    finished.state = "error";
+    finished.message = "offline";
+    zan::ApplyFinishedUpdateCheckStatus(cached, finished);
+    Check(cached.state == "error" && cached.current_version == "0.6.7" &&
+              cached.message == "offline",
+          "finished check preserves non-empty current_version");
+  }
+
   std::printf("UPDATER_PROGRESS_POLICY_PASS checks=%d\n", g_checks);
   return 0;
 }

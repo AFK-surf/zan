@@ -38,6 +38,7 @@
 #include <sys/wait.h>
 #endif
 #endif
+#include "chrome/browser/ui/zan/zan_crash_config.h"
 #include "chrome/common/chrome_paths.h"
 #include "components/version_info/version_info.h"
 
@@ -349,6 +350,12 @@ base::FilePath GetZanExecutableDir() {
     return exe_dir;
   }
   return base::FilePath();
+}
+
+const std::string& GetBundledZanVersion() {
+  static const base::NoDestructor<std::string> kBundledVersion(
+      ReadZanVersionMeta().version);
+  return *kBundledVersion;
 }
 
 namespace {
