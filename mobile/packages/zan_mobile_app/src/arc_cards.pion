@@ -19,6 +19,28 @@ let arc_close_at : Double = 0.25
 let arc_close_fast : Double = 0.6
 ///| How far, of a card's width, the strip scrolls from one card to the next.
 let arc_card_step : Double = 0.894
+///| How tall a card is at most, and how much of its room's width: the cards beside it show past it at either side.
+let arc_card_tall_most : Double = 555.0
+let arc_card_wide_most : Double = 0.72
+///| How far, of its width, each card under the middle one shows past the one over it; how far more the first of them
+///| stands out from under the middle one; and over how much of a step it comes out from there, so that it has the
+///| strip's own pace as it becomes the middle one (`arc_card_x`).
+let arc_card_under_step : Double = 0.04
+let arc_card_under_out : Double = 0.113
+let arc_card_under_span : Double = 3.0 * arc_card_under_out / (arc_card_step - arc_card_under_step)
+///| How tall a card's head is, how far in from the card's sides what stands in it does (clear of the card's round
+///| corners, so its mark and its cross sit on the card's straight edge), and how wide its site's mark is.
+let arc_head_h : Double = mobile_tokens::sp_32
+let arc_head_in : Double = mobile_tokens::sp_12
+let arc_head_mark : Double = mobile_tokens::sp_20
+///| How wide the ink of the close key's cross is: two thirds of its glyph. And how far from its place, in cards, the
+///| middle card may be, or of the way out of the head's sight carried up, for the key over it to be pressed: at rest.
+let arc_close_ink : Double = mobile_tokens::g_16 * 2.0 / 3.0
+let arc_close_still : Double = 0.01
+///| A hairline: half a rule.
+let arc_hair_w : Double = mobile_tokens::rule_w / 2.0
+///| How much of the look's ink a fallback card's letter tile takes over the card's own stuff.
+let arc_tile_ink : Double = 0.07
 ///| How far up a card is carried before what stands over the deck's head (the Spaces' row, the close key) is out of its
 ///| way; and how long (ms) a card closed takes to go.
 let arc_lift_clear : Double = 12.0
@@ -64,11 +86,19 @@ fn ArcDeck::room(self : ArcDeck, v : view::View, at : Int) -> Double {
   if at >= from && at < before { self.gap.shown(v) } else { 0.0 }
 }
 
+///| Card-space scroll position for `drawn` and `step`, preserving exact integer stops when `drawn == nearest * step`.
+fn arc_scroll_pos(drawn : Double, step : Double) -> Double {
+  if step <= 0.0 { return 0.0 }
+  let raw = drawn / step
+  let nearest = raw.round()
+  if drawn == nearest * step { nearest } else { raw }
+}
+
 ///| How far from the middle, in cards, the card at `at` is drawn as `v` is: followed. `gone`: a card closed, on its way
 ///| out from where it stood.
 fn ArcDeck::off(self : ArcDeck, v : view::View, at : Int, gone~ : Bool = false) -> Double {
   let step = self.step.get()
-  at.to_double() - (if step > 0.0 { self.drawn() / step } else { 0.0 }) + self.slide.shown(v) + (if gone { 0.0 } else { self.room(v, at) })
+  at.to_double() - arc_scroll_pos(self.drawn(), step) + self.slide.shown(v) + (if gone { 0.0 } else { self.room(v, at) })
 }
 
 ///| Untracked gap room matching `ArcDeck::room`, evaluated at time `now`.
@@ -81,29 +111,92 @@ fn ArcDeck::room_at(self : ArcDeck, now : Double, at : Int) -> Double {
 fn ArcDeck::off_at(self : ArcDeck, now : Double, at : Int) -> Double {
   let step = self.step.untracked()
   let drawn = signals::untracked(fn() { self.drawn() })
-  at.to_double() - (if step > 0.0 { drawn / step } else { 0.0 }) + self.slide.value_at(now) + self.room_at(now, at)
+  at.to_double() - arc_scroll_pos(drawn, step) + self.slide.value_at(now) + self.room_at(now, at)
 }
 
 ///| How much is seen (`0 … 1`) of what stands over the deck's head while a card is carried up, as `v` is drawn.
 fn arc_head_seen(lift : motion::NodeWay, v : view::View) -> Double { (1.0 + lift.shown(v) / arc_lift_clear).max(0.0).min(1.0) }
 
+///| The touch reach of the close key on `v`'s platform (`44pt` on iOS, `48dp` on Android), matching `mobile_ui::IconButton`.
+fn arc_close_reach(v : view::View) -> Double { mobile_ui::hit_of(v).max(mobile_tokens::round_btn) }
+
+///| How far in from the middle card's uncovered right edge the close key's cross ends: as far as its mark stands from
+///| the other side where the card is the `last`; where one lies over its side, as far as keeps the whole of the key's
+///| platform touch `reach` clear of that card, which a press on its edge is for.
+fn arc_close_in(last : Bool, reach : Double) -> Double { if last { arc_head_in } else { (reach - arc_close_ink) / 2.0 } }
+
+///| The close key's outer box left edge in the deck room, keeping its full platform touch `reach` clear of a card over
+///| the middle one's right side (`!last`).
+fn arc_close_left(cx : Double, w : Double, last : Bool, reach : Double) -> Double {
+  let right = arc_card_lift_right(cx, w, !last)
+  if last {
+    right - arc_head_in - (arc_close_ink + mobile_tokens::round_btn) / 2.0
+  } else {
+    right - (reach + mobile_tokens::round_btn) / 2.0
+  }
+}
+
+///| The right edge of the close key's actual touch reach in the deck room.
+fn arc_close_right_reach(cx : Double, w : Double, last : Bool, reach : Double) -> Double {
+  if last {
+    arc_close_left(cx, w, true, reach) + (mobile_tokens::round_btn + reach) / 2.0
+  } else {
+    arc_card_lift_right(cx, w, true)
+  }
+}
+
+///| Whether the close key's touch reach is strictly clear of the next card's drawn left edge (with 1-ULP rounding guard).
+fn arc_close_clear_of_next(cx : Double, cy : Double, w : Double, h : Double, has_next : Bool, next_off : Double, reach : Double) -> Bool {
+  if !has_next { return true }
+  let (next_left, _, _, _) = arc_card_rect(cx, cy, w, h, arc_head_h, next_off, 0.0)
+  arc_close_right_reach(cx, w, false, reach) <= next_left + 1.0e-9
+}
+
+///| How far, in cards, the middle card is from its place or the card to its right is still making room for it: followed.
+fn ArcDeck::key_drift(self : ArcDeck, v : view::View, at : Int) -> Double {
+  self.off(v, at).abs().max(self.room(v, at + 1).abs())
+}
+
+///| Untracked close-key drift matching `ArcDeck::key_drift`, evaluated at time `now`.
+fn ArcDeck::key_drift_at(self : ArcDeck, now : Double, at : Int) -> Double {
+  self.off_at(now, at).abs().max(self.room_at(now, at + 1).abs())
+}
+
+///| Whether the close key may be pressed at `now`: the middle card at rest in its place, the card beside it strictly
+///| clear of the key's touch reach, and none carried up. Turned, opening or carried, the key is not seen, and a press
+///| where it stood is for what is under it.
+fn ArcDeck::key_stands(self : ArcDeck, now : Double, place : (Double, Double, Double, Double), count : Int, reach : Double) -> Bool {
+  let at = self.at.untracked()
+  let has_next = at + 1 < count
+  let next_off = if has_next { self.off_at(now, at + 1) } else { 0.0 }
+  let (cx, cy, w, h) = place
+  arc_close_clear_of_next(cx, cy, w, h, has_next, next_off, reach) && self.key_drift_at(now, at) <= arc_close_still && self.lift.value_at(now) >= -arc_close_still * arc_lift_clear
+}
+
+///| The shape of a page `w` by `h`, its width over its height: no flatter and no narrower than a card can be drawn.
+fn arc_page_shape(w : Double, h : Double) -> Double { (w / h.max(1.0)).max(0.4).min(4.0) }
+
 ///| Where the deck's cards stand in a room `w` by `h` whose head is `top` down: the left edge, top, width and height of
-///| the one in the middle. A card has the shape of the page it is of: a phone's held upright, the room's own on its side.
-fn arc_card_room(w : Double, h : Double, top : Double) -> (Double, Double, Double, Double) {
-  let tall = (h - mobile_tokens::sp_28 - top).min(555.0).max(120.0)
-  let wide = (tall * (if w > h { w / h } else { 0.4414 })).min(w * 0.72)
-  (w * 0.211, top, wide, tall)
+///| the one in the middle. A card has the shape of the page it shows (`page`, its width over its height), so what the
+///| page drew is whole in it from side to side; it stands in the middle of the room across, and of what the room has
+///| left over down. On whole points: its edges are sharp.
+fn arc_card_room(w : Double, h : Double, top : Double, page : Double) -> (Double, Double, Double, Double) {
+  let room = (h - mobile_tokens::sp_28 - top).max(120.0)
+  let wide = (room.min(arc_card_tall_most) * page).min(w * arc_card_wide_most).floor()
+  let tall = (wide / page).floor()
+  (((w - wide) / 2.0).floor(), top + ((room - tall) / 2.0).floor(), wide, tall)
 }
 
 ///| How far across, in its own widths, a card `d` places from the middle is drawn: a step to the right, under the middle
 ///| one's left edge to the left, the ones before that showing an edge each, converging to the -2.5 boundary so a slow
 ///| drag past a half-step never pops the furthest edge. From under the middle one it comes out as fast as the strip goes
-///| by the time it is the middle one: no card changes its pace at a stroke, however fast the flick.
+///| by the time it is the middle one, and never goes back on its way: no card changes its pace at a stroke, however
+///| fast the flick.
 fn arc_card_x(d : Double) -> Double {
   if d >= 0.0 { return d * arc_card_step }
   let c = d.max(-2.5)
-  let u = (c + 1.0).max(0.0)
-  -0.29 + (c + 1.0) * 0.045 + u * u * u * (0.131 + 0.114 * u)
+  let u = (c / arc_card_under_span + 1.0).max(0.0)
+  c * arc_card_under_step + (u * u * u - 1.0) * arc_card_under_out
 }
 
 ///| How much of a card `d` places from the middle is seen before it leaves the left end of the window: 1 inside, fading
@@ -199,11 +292,11 @@ fn arc_cards_turned(before : Array[String], now : Array[String]) -> (Int, Int) {
 }
 
 #render_thread
-fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Double, foot : () -> Double) -> Unit {
+fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Double, foot : () -> Double, page : () -> Double) -> Unit {
   let ids = room.memo(fn() { family_ids(s.tabs_here(), fn(t) { t.id }) })
   let tabs = room.keyed_by(fn() { s.tabs_here() }, fn(t) { t.id })
   let size = fn() { match room.laid_size_told() { Some(x) => x; None => (room.window_w(), room.window_h()) } }
-  let place = room.memo(fn() { let (w, h) = size(); arc_card_room(w, h - foot(), top()) })
+  let place = room.memo(fn() { let (w, h) = size(); arc_card_room(w, h - foot(), top(), page()) })
   let sc = deck.scroll
   let made : signals::Ref[Array[String]] = signals::ref_new([])
   let exiting : signals::Ref[Array[ArcExiting]] = signals::ref_new([])
@@ -227,10 +320,18 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
   })
   let step = fn() { deck.step.untracked() }
   let mid = fn(n : Int) { signals::untracked(fn() { arc_card_at(sc.drawn_now(), step(), n) }) }
-  room.reacts(fn() { arc_card_at(sc.drawn_now(), deck.step.get(), ids().length()) }, fn(i) { deck.at.set(i) })
+  // (and whether the middle one is the last, no card over its side: told with it, so a tab opened or closed wakes this
+  // one watch for the heads, none of them)
+  let tail = signals::signal(true)
+  room.reacts(fn() { let n = ids().length(); let i = arc_card_at(sc.drawn_now(), deck.step.get(), n); (i, i + 1 >= n) }, fn(now) {
+    if deck.at.untracked() != now.0 { deck.at.set(now.0) }
+    if tail.untracked() != now.1 { tail.set(now.1) }
+  })
   // (card `i` in the middle, come there from where the deck is drawn now)
   let turn_to = fn(i : Int) {
     let st = step()
+    // (a room too narrow for a card has no step to turn by)
+    if st <= 0.0 { return }
     let from = signals::untracked(fn() { sc.drawn_now() }) / st - deck.slide.value_at(room.cause_at())
     sc.put(i.to_double() * st)
     deck.slide.put(i.to_double() - from)
@@ -430,30 +531,58 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
             }
             kept.v
           }
-          arc_card(slot, s, deck, id, at, leaving, going, lift_up, tab, place, fn() { if deck.at.untracked() == at() { s.select(id) } else { turn_to(at()) } })
+          arc_card(slot, s, deck, id, at, fn() { tail.get() }, leaving, going, lift_up, tab, place, fn() { if deck.at.untracked() == at() { s.select(id) } else { turn_to(at()) } })
         })
         arc_cards_lift(strip, s, deck, ids, place)
       })
     }, slop=ui::touch_slop(), fill=false, fades=false)
   })
   mobile_ui::said_group(port, fn() { "Tabs" })
-  // (a key over the middle card's head that closes it, for who swipes nothing)
+  // (a key over the middle card's head that closes it, for who swipes nothing: its cross ends where the head does
+  // (`arc_close_in`). It is pressed only while it is seen whole, the card at rest under it: as the deck is turned or
+  // the card carried it takes no press, and one let go of by then closes nothing)
   let _ = room.box(fn(head) {
+    let key_clear = fn() -> Bool {
+      let (cx, cy, w, h) = place()
+      let at = deck.at.get()
+      let has_next = !tail.get()
+      let next_off = if has_next { deck.off(head, at + 1) } else { 0.0 }
+      arc_close_clear_of_next(cx, cy, w, h, has_next, next_off, arc_close_reach(head))
+    }
     let _ = head.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
-    .margin(view::Live::By(fn() { let (x, y, w, _) = place(); (x + w * arc_card_step - mobile_tokens::round_btn, y - mobile_tokens::round_btn + mobile_tokens::sp_6, 0.0, 0.0) }))
-    .alpha(view::Live::By(fn() { (1.0 - 8.0 * deck.off(head, deck.at.get()).abs()).max(0.0).min(arc_head_seen(deck.lift, head)) }))
-    let _ = mobile_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "Close tab \{deck.at.get() + 1}" }, kind=.Plain, glyph=mobile_tokens::g_16, on_press=fn() {
-      let all = s.tabs_here()
+    .margin(view::Live::By(fn() {
+      let (x, y, w, _) = place()
+      (arc_close_left(x, w, tail.get(), arc_close_reach(head)), y - (arc_head_h + mobile_tokens::round_btn) / 2.0, 0.0, 0.0)
+    }))
+    .presses(view::Live::By(fn() { key_clear() && deck.key_drift(head, deck.at.get()) <= arc_close_still && arc_head_seen(deck.lift, head) >= 1.0 - arc_close_still }))
+    .alpha(view::Live::By(fn() {
+      if !key_clear() {
+        0.0
+      } else {
+        (1.0 - 8.0 * deck.key_drift(head, deck.at.get())).max(0.0).min(arc_head_seen(deck.lift, head))
+      }
+    }))
+    head.switch_by(fn() {
+      let all = ids()
       let i = deck.at.get()
-      if i < all.length() { view::transition(fn() { s.close_tab(all[i]) }) }
+      if i >= 0 && i < all.length() { all[i] } else { "" }
+    }, fn(slot, mid_id) {
+      if mid_id != "" {
+        let _ = mobile_ui::IconButton(slot, icon=invar_icons::close(), label=fn() { "Close tab \{deck.at.get() + 1}" }, kind=.Plain, glyph=mobile_tokens::g_16, on_press=fn() {
+          let all = signals::untracked(fn() { s.tabs_here() })
+          let i = deck.at.untracked()
+          if i >= 0 && i < all.length() && all[i].id == mid_id && deck.key_stands(room.cause_at(), signals::untracked(place), all.length(), arc_close_reach(room)) { view::transition(fn() { s.close_tab(all[i]) }) }
+        })
+      }
     })
   })
 }
 
 ///| A tab's card: its site's mark over its head, and either its captured viewport preview (normal tabs with a live
-///| snapshot) or a letter, title, and site fallback.
+///| snapshot) or a letter, title, and site fallback. `last`: whether the middle card is the deck's last, none over its
+///| side.
 #render_thread
-fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at : () -> Int, leaving : () -> Bool, going : () -> Double, lift_up : () -> Double, tab : () -> Option[mobile_core::MobileTab], place : () -> (Double, Double, Double, Double), on_press : () -> Unit) -> Unit {
+fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at : () -> Int, last : () -> Bool, leaving : () -> Bool, going : () -> Double, lift_up : () -> Double, tab : () -> Option[mobile_core::MobileTab], place : () -> (Double, Double, Double, Double), on_press : () -> Unit) -> Unit {
   let site = slot.memo(fn() { match tab() { Some(t) => family_host(t.url); None => "" } })
   let title = fn() { match tab() { Some(t) if t.title != "" && t.title != t.url => t.title; Some(_) => site(); None => "" } }
   let snap_key = slot.memo(fn() {
@@ -467,7 +596,7 @@ fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at 
       _ => None
     }
   })
-  let head = mobile_tokens::sp_32
+  let head = arc_head_h
   let step = fn() { place().2 * arc_card_step }
   let off = slot.memo(fn() { deck.off(slot, at(), gone=leaving()) })
   // (where the strip has it, but under the middle one's left edge once it is past it; up as the hand carries it, and a
@@ -485,24 +614,32 @@ fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at 
   let _ = slot.scale(view::Live::By(fn() { arc_card_scale(off()) }))
   let _ = slot.box(fn(mark) {
     let _ = mark.height(view::Live::Is(Some(head))).row(view::Live::Is(true)).align_items(view::Along::Middle).points(view::Live::Is(false))
-    // (a card closed takes its head with it at once: the one that takes its place says its own there)
-    .alpha(view::Live::By(fn() { if leaving() { 0.0 } else { (2.0 - arc_card_under(off())).min(1.0) } }))
-    let _ = mobile_ui::Surface(mark, kind=.Pill, radius=.R(mobile_tokens::sp_4), children=fn(box) {
-      let _ = box.fixed(18.0, 18.0).center().hides(view::Live::Is(true))
-      let _ = family_text(box, fn() { family_letter(site()) }, .Caption1)
+    .gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((arc_head_in, 0.0, 0.0, 0.0)))
+    // (a card closed takes its head with it at once: the one that takes its place says its own there; one gone under
+    // the middle one says nothing over it, so the middle one's head is read alone)
+    .alpha(view::Live::By(fn() { if leaving() { 0.0 } else { (1.0 - arc_card_under(off())).max(0.0) } }))
+    // (its site's mark a tile of the card's own stuff, so the two are read as one thing)
+    let _ = mobile_ui::Surface(mark, kind=.Raised, radius=.R(mobile_tokens::r_xs), children=fn(box) {
+      let _ = box.fixed(arc_head_mark, arc_head_mark).center().hides(view::Live::Is(true))
+      let _ = mobile_ui::Label(box, text=fn() { family_letter(site()) }, style=.Caption1, weight=mobile_tokens::w_semibold, lines=.One, trim=true)
+      arc_hair(box, mobile_tokens::r_xs)
     })
-    // (its title beside its mark while it is the middle one: never as wide as a step, so two never meet)
-    let _ = mobile_ui::Label(mark, text=title, style=.Subheadline, weight=mobile_tokens::w_medium, lines=.One).margin(view::Live::Is((mobile_tokens::sp_8, 0.0, 0.0, 0.0)))
-    .max_width(view::Live::By(fn() { Some(step() - mobile_tokens::round_btn - mobile_tokens::sp_32) })).alpha(view::Live::By(fn() {
+    // (its title beside its mark while it is the middle one, as far as the close key's cross: never as wide as a step
+    // while a card lies over the middle one's side (`last`: none does), so two never meet)
+    let _ = mobile_ui::Label(mark, text=title, style=.Subheadline, weight=mobile_tokens::w_semibold, lines=.One)
+    .max_width(view::Live::By(fn() {
+      let wide = if last() { place().2 } else { step() }
+      Some((wide - arc_head_in - arc_head_mark - mobile_tokens::sp_8 - mobile_tokens::sp_12 - arc_close_ink - arc_close_in(last(), arc_close_reach(mark))).max(0.0))
+    })).alpha(view::Live::By(fn() {
       // (nor while it makes room for a card come back, which stands where it stood)
       (1.0 - 2.0 * off().abs() - 2.0 * deck.room(mark, at()).abs()).max(0.0)
     }))
   })
   let _ = mobile_ui::Pressable(slot, label=fn() { "Tab \{at() + 1}, " + title() }, description=site, selected=fn() { deck.at.get() == at() }, on_press=fn() { if !signals::untracked(leaving) { on_press() } }, children=fn(press) {
     let _ = press.grow(view::Live::Is(1.0))
-    let _ = mobile_ui::Surface(press, kind=.Raised, radius=.R(mobile_tokens::r_l), clips=true, fill_by=fn() {
+    let _ = mobile_ui::Surface(press, kind=.Raised, radius=.R(mobile_tokens::r_l), clips=true, lift=.Float, fill_by=fn() {
       let th = mobile_tokens::theme(press)
-      mobile_tokens::lerp_color(mobile_tokens::lerp_color(mobile_ui::surface_fill(th, .Raised), th.accent, 0.08), 0x000000FFL, 0.09 * arc_card_under(off()))
+      mobile_tokens::lerp_color(arc_card_fill(th), 0x000000FFL, 0.09 * arc_card_under(off()))
     }, children=fn(face) {
       let _ = face.fills_across(view::Live::Is(true)).height(view::Live::By(fn() { Some(place().3) }))
       face.switch_by(fn() { snap_key() is Some(_) }, fn(content, has_snap) {
@@ -526,7 +663,11 @@ fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at 
           content.switch_by(fn() { let (_, _, w, h) = place(); w > h }, fn(body, flat) {
             let _ = body.fill().center().row(view::Live::Is(flat)).gap(view::Live::Is(mobile_tokens::sp_16)).alpha(view::Live::By(fn() { (1.0 - arc_card_under(off()).min(1.0)) * (1.0 - 3.0 * going()).max(0.0) }))
             .padding(view::Live::By(fn() { let x = place().2 * (1.0 - arc_card_step) + mobile_tokens::sp_8; (x, mobile_tokens::sp_16, x, mobile_tokens::sp_16) }))
-            let _ = mobile_ui::Surface(body, kind=.Pill, radius=.R(mobile_tokens::r_m), children=fn(box) {
+            // (its letter's tile a step of ink off the card's own stuff: a pill's fill is all but the card's, and lost in it)
+            let _ = mobile_ui::Surface(body, kind=.Pill, radius=.R(mobile_tokens::r_m), fill_by=fn() {
+              let th = mobile_tokens::theme(body)
+              mobile_tokens::lerp_color(arc_card_fill(th), th.ink, arc_tile_ink)
+            }, children=fn(box) {
               let _ = box.fixed(64.0, 64.0).center().hides(view::Live::Is(true))
               let _ = family_text(box, fn() { family_letter(site()) }, .Title1)
             })
@@ -538,7 +679,22 @@ fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at 
           })
         }
       })
+      arc_hair(face, mobile_tokens::r_l)
     })
+  })
+}
+
+///| A card's own stuff: a raised surface's, a breath of the look's accent in it.
+fn arc_card_fill(th : mobile_tokens::Theme) -> Int64 { mobile_tokens::lerp_color(mobile_ui::surface_fill(th, .Raised), th.accent, 0.08) }
+
+///| A hairline round what `on` holds, over it, its corners `radius`: the edge of a light card on a light page, and of a
+///| page's own picture in it, which a shadow alone leaves soft. In dark a raised surface has its rim, and no other.
+#render_thread
+fn arc_hair(on : view::View, radius : Double) -> Unit {
+  let _ = on.box(fn(hair) {
+    let _ = hair.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).hides(view::Live::Is(true))
+    mobile_ui::surface_corner_by(hair, radius)
+    mobile_ui::surface_line(hair, fn(th) { if th.dark { (0.0, 0L) } else { (arc_hair_w, mobile_tokens::menu_rim(th)) } })
   })
 }
 
@@ -556,7 +712,7 @@ fn arc_cards_lift(strip : view::View, s : FamilyState, deck : ArcDeck, ids : () 
     let all = signals::untracked(ids)
     if all.length() == 0 { return None }
     let (cx, cy, w, h) = signals::untracked(place)
-    let head = mobile_tokens::sp_32
+    let head = arc_head_h
     let at = deck.at.untracked().min(all.length() - 1).max(0)
     let id = all[at]
     let lift_of = fn(cid : String) -> Double {

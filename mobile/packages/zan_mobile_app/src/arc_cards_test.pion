@@ -56,11 +56,11 @@ test "deck: a drag past half a card turns to the next and a flick goes on to the
   r.go("drag 180 420 200 0 250\nwait 1100")
   debug_assert(r.middle() == 1, "pulled past the first, it comes back: \{r.middle()}")
   // (a hard flick goes past a card and rests on the one after; one caught as it glides goes on from where it is)
-  r.go("drag 250 420 -150 0 120\nwait 1300")
+  r.go("drag 250 420 -175 0 120\nwait 1300")
   debug_assert(r.middle() == 3, "a hard flick goes two cards on: \{r.middle()}")
   r.go("drag 180 420 150 0 250\nwait 200\ndrag 180 420 150 0 250\nwait 1100")
   debug_assert(r.middle() == 1, "a card caught as it glides goes on from where it is: \{r.middle()}")
-  r.go("drag 250 420 -150 0 120\nwait 1300\ndrag 250 420 -200 0 250\nwait 1100")
+  r.go("drag 250 420 -175 0 120\nwait 1300\ndrag 250 420 -200 0 250\nwait 1100")
   debug_assert(r.middle() == 3, "pulled past the last, it comes back: \{r.middle()}")
   r.sound("turned")
   // (a press on the card beside the middle brings it there; a press on the middle opens it)
@@ -109,7 +109,7 @@ test "deck: cards closed one on another's heels leave the Space empty, and Undo 
 
 test "deck: on a small phone at 1.3, on a phone on its side and dark on Android a finger across turns one card, all sound" {
   // (the last of each: how far the finger goes, past half of its card's step)
-  for at in [(375.0, 667.0, 1.3, false, 110), (852.0, 393.0, 1.0, false, 180), (393.0, 852.0, 1.0, true, 130)] {
+  for at in [(375.0, 667.0, 1.3, false, 135), (852.0, 393.0, 1.0, false, 240), (393.0, 852.0, 1.0, true, 140)] {
     let (w, h, scale, night, far) = at
     let tag = "\{w}x\{h} at \{scale}"
     let r = family_rig(w~, h~, scale~, dark=night, android=night, at=1)
@@ -233,7 +233,7 @@ test "deck: Undo for a card closed twenty cards back has a card in sight in ever
     let (x, y, w, h) = match r.at("Close tab 30") { Some(at) => at; None => panic("no key") }
     r.t.tap(x + w / 2.0, y + h / 2.0)
     // (four flicks, five cards each: a card goes under the middle one fast and comes out from under it as fast)
-    for _ in 0..<4 { r.go("drag 60 420 300 0 100\nwait 1000") }
+    for _ in 0..<4 { r.go("drag 40 420 345 0 100\nwait 1000") }
     let at = r.stood().0
     debug_assert(r.shows("Undo") && at.contains("Page 10") && !at.contains("Page 24"), hand + ": turned far back: " + at.join("; "))
     let finger = fn(kind : Int, i : Int) { if hand == "turns" { r.t.touch(kind, 200.0 + 12.0 * i.to_double(), 420.0) } else { r.t.touch(kind, 200.0, 420.0 - 20.0 * i.to_double()) } }
@@ -308,7 +308,7 @@ test "deck: a strip its deck has let go of rests where it is let go, by that dec
     root.fill().switch_by(fn() { stands.get() }, fn(at, deck_stands) {
       let _ = at.fill()
       if deck_stands {
-        arc_cards(at, s, deck, fn() { 144.0 }, fn() { 100.0 })
+        arc_cards(at, s, deck, fn() { 144.0 }, fn() { 100.0 }, fn() { family_page_shape(root) })
       } else {
         let _ = at.scrolls(deck.scroll, fn(row) { let _ = row.box(fn(long) { let _ = long.shrink(view::Live::Is(0.0)).fixed(4000.0, 200.0) }) }, fill=false)
       }
@@ -445,10 +445,10 @@ test "deck: near Undo two cards ahead has no blank frame and cancels any in-prog
 }
 
 test "deck: vertical lift hit zone excludes the next card's overlap while preserving full-width horizontal scroll" {
-  let (cx, _, w, _) = arc_card_room(393.0, 852.0 - 100.0, 144.0)
+  let (cx, _, w, _) = arc_card_room(393.0, 852.0 - 92.0, 144.0, arc_page_shape(393.0, 701.0))
   let clipped = arc_card_lift_right(cx, w, true)
   let full = arc_card_lift_right(cx, w, false)
-  debug_assert(clipped < 305.0 && full > 325.0, "overlap clip: clipped=\{clipped}, full=\{full}")
+  debug_assert(clipped < 310.0 && full > 330.0, "overlap clip: clipped=\{clipped}, full=\{full}")
   let r = family_rig(w=393.0, h=852.0, at=1)
   let ids = r.tab_ids()
   r.card(1)
@@ -616,7 +616,7 @@ test "deck: hit-testing during positive gap close matches actual drawn card span
 }
 
 test "deck: arc_card_rect matches centered arc_card_scale across offsets and lifts" {
-  let (cx, cy, w, h) = arc_card_room(393.0, 852.0 - 100.0, 144.0)
+  let (cx, cy, w, h) = arc_card_room(393.0, 852.0 - 92.0, 144.0, arc_page_shape(393.0, 701.0))
   let head = mobile_tokens::sp_32
   let full_h = h + head
   let samples = [(0.0, 0.0), (0.0, -120.0), (-0.5, -45.0), (-1.0, 0.0), (-2.0, -80.0), (0.6, 0.0)]
@@ -784,4 +784,317 @@ test "deck: P2 leaving card does not recreate dropped tab key_sigs during exit a
   r.rest()
   debug_assert(!r.state.tab_snapshots.has_signal_for(closed_id), "key_sigs remains clean after exit animation completes")
   r.t.dispose()
+}
+
+test "deck: a card has the shape of the page it shows and stands in the middle of its room, the ones under it in the window, in every window" {
+  for at in [(393.0, 852.0, 1.0), (375.0, 667.0, 1.3), (852.0, 393.0, 1.0), (669.0, 951.0, 1.0), (951.0, 669.0, 1.0)] {
+    let r = family_rig(w=at.0, h=at.1, scale=at.2, at=0)
+    let tag = "\{at.0}x\{at.1} at \{at.2}"
+    // (the page as the host has it: what a snapshot of it is a picture of)
+    let (px0, py0, px1, py1, _) = match r.t.view_stands(r.view()) { Some(b) => b; None => panic(tag + ": no page") }
+    let page = (px1 - px0) / (py1 - py0)
+    r.state.select_shell_tab(1)
+    r.rest()
+    let (x, _, w, h) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": no card") }
+    // (on whole points: a card is short of its page by less than a point down, so a picture of the page that covers it
+    // loses none of its sides and no more than that of its foot)
+    debug_assert(w / page - h >= -0.001 && w / page - h < 1.0, tag + ": a card \{w}x\{h} of a page \{px1 - px0}x\{py1 - py0}")
+    // (its room the window, or the pane left of the page that stands beside Spaces)
+    let room = if at.0 > at.1 && px0 > 0.0 { px0 } else { at.0 }
+    debug_assert((x + w / 2.0 - room / 2.0).abs() <= 1.0 && w <= room * arc_card_wide_most, tag + ": a card \{w} wide at \{x} in a room \{room} wide")
+    let (x1, _, _, _) = match r.at("Tab 1, Autumn light in the old town") { Some(b) => b; None => panic(tag + ": no first card") }
+    let (x2, _, _, _) = match r.at("Tab 2, Harbour walks") { Some(b) => b; None => panic(tag + ": no second card") }
+    debug_assert(x1 >= 0.0 && x1 < x2 && x2 < x, tag + ": the cards under it stand out at its left, in the window: \{x1}, \{x2}, \{x}")
+    r.t.dispose()
+  }
+}
+
+test "deck: a card comes out from under the middle one at the strip's pace and never goes back, however deep it lay" {
+  let near = 0.0001
+  debug_assert(arc_card_x(0.0) == 0.0 && ((arc_card_x(0.0) - arc_card_x(-near)) / near - arc_card_step).abs() < 0.01, "its pace as it becomes the middle one: \{(arc_card_x(0.0) - arc_card_x(-near)) / near}")
+  let mut before = arc_card_x(-3.5)
+  for i in 1..=450 {
+    let now = arc_card_x(-3.5 + 0.01 * i.to_double())
+    debug_assert(now >= before, "it goes back at \{-3.5 + 0.01 * i.to_double()}: \{before} then \{now}")
+    before = now
+  }
+  // (the deepest of them, in every room a phone or a pane is: its left edge in the room)
+  for w in [320.0, 375.0, 393.0, 430.0] {
+    for page in [0.46, 0.56, 0.73, 1.4, 2.9] {
+      let (cx, cy, cw, ch) = arc_card_room(w, 760.0, 144.0, page)
+      let (left, _, _, _) = arc_card_rect(cx, cy, cw, ch, arc_head_h, -2.5, 0.0)
+      debug_assert(left >= 0.0, "a room \{w} wide, a page \{page}: the deepest card's edge at \{left}")
+    }
+  }
+}
+
+test "deck: while the deck is turned the close key takes no press, at its middle or where a card goes by under it, and one let go of by then closes nothing" {
+  // (the last: let go of at once, or two frames on)
+  for at in [("key", false), ("key", true), ("card", false), ("card", true)] {
+    let (place, held) = at
+    let tag = place + (if held { ", held" } else { ", tapped" })
+    let r = family_rig(at=1)
+    let ids = r.tab_ids()
+    let (x3, y3, w3, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": no card") }
+    let (x2, _, _, h2) = match r.at("Tab 2, Harbour walks") { Some(b) => b; None => panic(tag + ": no card before it") }
+    // (the card before it pressed: the deck turns to it, and five frames on the third is well on its way out from
+    // over it, the key of the one that is the middle by then unseen)
+    r.t.tap(x2 + 10.0, y3 + h2 / 2.0)
+    for _ in 0..<5 { r.t.frame() }
+    let (now3, _, _, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": the card is gone") }
+    debug_assert(now3 - x3 > 0.125 * w3 * arc_card_step && now3 - x3 < 0.9 * w3 * arc_card_step, tag + ": the third card is on its way: \{x3} then \{now3}")
+    let (kx, ky, kw, kh) = match r.at("Close tab \{r.middle()}") { Some(b) => b; None => panic(tag + ": no key") }
+    // (the key's middle; or its corner, which is over the third card as that goes by)
+    let (px, py) = if place == "key" { (kx + kw / 2.0, ky + kh / 2.0) } else { (kx + kw - 3.0, ky + kh - 3.0) }
+    debug_assert(place == "key" || (px > now3 && py > y3), tag + ": the key's corner at \{px},\{py} is over the card at \{now3},\{y3}")
+    if held {
+      r.t.touch(0, px, py)
+      for _ in 0..<2 { r.t.frame() }
+      r.t.touch(2, px, py)
+    } else {
+      r.t.tap(px, py)
+    }
+    r.rest()
+    debug_assert(r.tab_ids() == ids, tag + ": \{r.tab_ids().length()} tabs left of 3")
+    r.t.dispose()
+  }
+  // (and one pressed at rest, let go of once the deck has set out: a card come back under the finger is not closed for it)
+  let r = family_rig(at=1)
+  let ids = r.tab_ids()
+  r.press("Close tab 3")
+  debug_assert(r.tab_ids() == [ids[0], ids[1]], "the third is closed by its key")
+  let (kx, ky, kw, kh) = match r.at("Close tab \{r.middle()}") { Some(b) => b; None => panic("no key") }
+  r.t.touch(0, kx + kw / 2.0, ky + kh / 2.0)
+  r.t.frame()
+  debug_assert(r.state.undo_close(r.state.undo_token()), "undone under the finger")
+  for _ in 0..<2 { r.t.frame() }
+  r.t.touch(2, kx + kw / 2.0, ky + kh / 2.0)
+  r.rest()
+  debug_assert(r.tab_ids() == ids, "let go of on a deck set out: \{r.tab_ids().length()} tabs left of 3")
+  r.t.dispose()
+}
+
+test "deck: at rest the close key keeps clear of the card over the middle one's side: a press on that card's corner turns to it, one on the key closes" {
+  for at in [(393.0, 852.0), (951.0, 669.0)] {
+    let r = family_rig(w=at.0, h=at.1, at=1)
+    let tag = "\{at.0}x\{at.1}"
+    let ids = r.tab_ids()
+    r.card(2)
+    let (kx, ky, kw, kh) = match r.at("Close tab 2") { Some(b) => b; None => panic(tag + ": no key") }
+    let (nx, ny, _, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": no card over its side") }
+    debug_assert(kw >= 44.0 && kh >= 44.0 && kx + kw <= nx + 0.01, tag + ": the key \{kw} wide at \{kx}, the next card at \{nx}")
+    r.t.tap(nx + 2.0, ny + 3.0)
+    r.rest()
+    debug_assert(r.tab_ids() == ids && r.middle() == 3, tag + ": a press on the next card's corner: \{r.tab_ids().length()} tabs, card \{r.middle()} in the middle")
+    r.card(2)
+    r.t.tap(kx + kw / 2.0, ky + kh / 2.0)
+    r.rest()
+    debug_assert(r.tab_ids() == [ids[0], ids[2]], tag + ": a press on the key closes the middle card: \{r.tab_ids().length()} tabs")
+    r.t.dispose()
+  }
+}
+
+test "deck: undo via toast tap and press" {
+  // 393x852, 3 tabs A/B/C: close B via x, tap Undo toast, 5 frames later press (302, 190) (inside C's visible body)
+  // with same-frame release and 2-frame release on both iOS and Android -> all 4 combinations keep 3 tabs.
+  for android in [false, true] {
+    for hold in [0, 2] {
+      let tag = (if android { "android" } else { "ios" }) + ", hold=\{hold}"
+      let r = family_rig(w=393.0, h=852.0, android~, at=1)
+      let ids = r.tab_ids()
+      r.card(2)
+      r.press("Close tab 2")
+      debug_assert(r.tab_ids() == [ids[0], ids[2]] && r.shows("Undo"), tag + ": B closed and Undo shown")
+      let (ux, uy, uw, uh) = match r.at("Undo") { Some(b) => b; None => panic(tag + ": no Undo") }
+      r.t.tap(ux + uw / 2.0, uy + uh / 2.0)
+      for _ in 0..<5 { r.t.frame() }
+      if hold == 0 {
+        r.t.tap(302.0, 190.0)
+      } else {
+        r.t.touch(0, 302.0, 190.0)
+        for _ in 0..<hold { r.t.frame() }
+        r.t.touch(2, 302.0, 190.0)
+      }
+      r.rest()
+      debug_assert(r.tab_ids() == ids, tag + ": press at (302, 190) during Undo gap must not close B: \{r.tab_ids().length()} tabs")
+      r.t.dispose()
+    }
+    // Frames 1, 3, and 5 at (285.108, 190) during Undo gap also keep all 3 tabs; once settled (750ms), x closes B.
+    for frames in [1, 3, 5] {
+      let tag = (if android { "android" } else { "ios" }) + ", frame=\{frames}"
+      let r = family_rig(w=393.0, h=852.0, android~, at=1)
+      let ids = r.tab_ids()
+      r.card(2)
+      r.press("Close tab 2")
+      let (ux, uy, uw, uh) = match r.at("Undo") { Some(b) => b; None => panic(tag + ": no Undo") }
+      r.t.tap(ux + uw / 2.0, uy + uh / 2.0)
+      for _ in 0..<frames { r.t.frame() }
+      r.t.tap(285.108, 190.0)
+      r.rest()
+      debug_assert(r.tab_ids() == ids, tag + ": tap at (285.108, 190) on frame \{frames} must not close B: \{r.tab_ids().length()} tabs")
+      r.t.dispose()
+    }
+    let tag = if android { "android, settled" } else { "ios, settled" }
+    let r = family_rig(w=393.0, h=852.0, android~, at=1)
+    let ids = r.tab_ids()
+    r.card(2)
+    r.press("Close tab 2")
+    let (ux, uy, uw, uh) = match r.at("Undo") { Some(b) => b; None => panic(tag + ": no Undo") }
+    r.t.tap(ux + uw / 2.0, uy + uh / 2.0)
+    r.go("wait 750")
+    r.press("Close tab 2")
+    debug_assert(r.tab_ids() == [ids[0], ids[2]], tag + ": after 750ms settle, x closes restored B: \{r.tab_ids().length()} tabs")
+    r.t.dispose()
+  }
+}
+
+test "deck: undo fourth tab present" {
+  // 4 tabs A/B/C/D: close B, hold down on successor C's x, fire undo_close, release 2 or 24 frames later -> all 4 stay.
+  for android in [false, true] {
+    for hold in [2, 24] {
+      let tag = (if android { "android" } else { "ios" }) + ", hold=\{hold}"
+      let r = family_rig(w=393.0, h=852.0, android~, at=1)
+      family_open(r.t, r.state, "https://fourth.example.org/d", "Fourth page")
+      r.state.select_shell_tab(1)
+      r.rest()
+      let ids = r.tab_ids()
+      debug_assert(ids.length() == 4, tag + ": four tabs present")
+      r.card(2)
+      r.press("Close tab 2")
+      debug_assert(r.tab_ids() == [ids[0], ids[2], ids[3]] && r.middle() == 2, tag + ": B closed, C in middle")
+      let (kx, ky, kw, kh) = match r.at("Close tab 2") { Some(b) => b; None => panic(tag + ": no Close tab 2") }
+      r.t.touch(0, kx + kw / 2.0, ky + kh / 2.0)
+      r.t.frame()
+      debug_assert(r.state.undo_close(r.state.undo_token()), tag + ": undo_close under held x")
+      for _ in 0..<hold { r.t.frame() }
+      r.t.touch(2, kx + kw / 2.0, ky + kh / 2.0)
+      r.rest()
+      debug_assert(r.tab_ids() == ids, tag + ": releasing held x from C after Undo must keep 4 tabs: \{r.tab_ids().length()}")
+      r.t.dispose()
+    }
+  }
+}
+
+test "deck: at rest on iOS and Android across six windows, tapping the next card's top-left corner turns to it and the close key closes" {
+  let windows = [(393.0, 852.0, 1.0), (411.0, 914.0, 1.0), (375.0, 667.0, 1.3), (852.0, 393.0, 1.0), (951.0, 669.0, 1.0), (1194.0, 834.0, 1.0)]
+  for android in [false, true] {
+    let want_reach = if android { 48.0 } else { 44.0 }
+    for win in windows {
+      let (w, h, scale) = win
+      let tag = (if android { "android" } else { "ios" }) + " \{w}x\{h}@\{scale}"
+      let r = family_rig(w~, h~, scale~, android~, at=1)
+      let ids = r.tab_ids()
+      let to_card2 = fn() {
+        let (x2, y2, _, h2) = match r.at("Tab 2, Harbour walks") { Some(b) => b; None => panic(tag + ": no Tab 2") }
+        r.t.tap(x2 + 10.0, y2 + h2 / 2.0)
+        r.rest()
+      }
+      to_card2()
+      debug_assert(r.middle() == 2, tag + ": Tab 2 in middle: \{r.middle()}")
+      let (kx, ky, kw, kh) = match r.at("Close tab 2") { Some(b) => b; None => panic(tag + ": no Close tab 2") }
+      let (nx, ny, _, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": no Tab 3") }
+      debug_assert(kw >= want_reach - 0.01 && kh >= want_reach - 0.01 && kx + kw <= nx + 0.01, tag + ": close key (\{kx}, \{kw}) must stay clear of C (\{nx})")
+      r.t.tap(nx + 1.0, ny + 3.0)
+      r.rest()
+      debug_assert(r.tab_ids() == ids && r.middle() == 3, tag + ": tapping C at (left+1, top+3) must turn to C: tabs=\{r.tab_ids().length()}, middle=\{r.middle()}")
+      to_card2()
+      debug_assert(r.middle() == 2, tag + ": Tab 2 back in middle: \{r.middle()}")
+      let (kx2, ky2, kw2, kh2) = match r.at("Close tab 2") { Some(b) => b; None => panic(tag + ": no Close tab 2 after return") }
+      r.t.tap(kx2 + kw2 / 2.0, ky2 + kh2 / 2.0)
+      r.rest()
+      debug_assert(r.tab_ids() == [ids[0], ids[2]], tag + ": tapping close key center must close B: tabs=\{r.tab_ids().length()}")
+      r.t.dispose()
+    }
+  }
+}
+
+test "deck: across Undo frames 1..30 on iOS and Android, tapping the next card's live top-left never closes the restored card, and settled frame 45 works" {
+  for android in [false, true] {
+    let plat = if android { "android" } else { "ios" }
+    for f in 1..=30 {
+      let holds = if f >= 13 && f <= 15 { [0, 2] } else { [0] }
+      for hold in holds {
+        let tag = "\{plat}, frame=\{f}, hold=\{hold}"
+        let r = family_rig(w=393.0, h=852.0, android~, at=1)
+        let ids = r.tab_ids()
+        r.card(2)
+        r.press("Close tab 2")
+        let (ux, uy, uw, uh) = match r.at("Undo") { Some(b) => b; None => panic(tag + ": no Undo") }
+        r.t.tap(ux + uw / 2.0, uy + uh / 2.0)
+        for _ in 0..<f { r.t.frame() }
+        let (nx, ny, _, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": no live Tab 3") }
+        let (px, py) = (nx + 2.0, ny + 3.0)
+        if hold == 0 {
+          r.t.tap(px, py)
+        } else {
+          r.t.touch(0, px, py)
+          for _ in 0..<hold { r.t.frame() }
+          r.t.touch(2, px, py)
+        }
+        r.rest()
+        debug_assert(r.tab_ids() == ids, tag + ": tapping live C at (\{px}, \{py}) must never close restored B: tabs=\{r.tab_ids().length()}")
+        r.t.dispose()
+      }
+    }
+    // Frame 45 settled: tapping C at (next_left+2, top+3) turns to C; tapping x center closes B.
+    let tag = "\{plat}, frame=45"
+    let r = family_rig(w=393.0, h=852.0, android~, at=1)
+    let ids = r.tab_ids()
+    r.card(2)
+    r.press("Close tab 2")
+    let (ux, uy, uw, uh) = match r.at("Undo") { Some(b) => b; None => panic(tag + ": no Undo") }
+    r.t.tap(ux + uw / 2.0, uy + uh / 2.0)
+    for _ in 0..<45 { r.t.frame() }
+    let (nx, ny, _, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": no settled Tab 3") }
+    r.t.tap(nx + 2.0, ny + 3.0)
+    r.rest()
+    debug_assert(r.tab_ids() == ids && r.middle() == 3, tag + ": settled tap on C turns to C: tabs=\{r.tab_ids().length()}, middle=\{r.middle()}")
+    r.card(2)
+    let (kx, ky, kw, kh) = match r.at("Close tab 2") { Some(b) => b; None => panic(tag + ": no settled Close tab 2") }
+    r.t.tap(kx + kw / 2.0, ky + kh / 2.0)
+    r.rest()
+    debug_assert(r.tab_ids() == [ids[0], ids[2]], tag + ": settled tap on x closes B: tabs=\{r.tab_ids().length()}")
+    r.t.dispose()
+  }
+}
+
+test "deck: across 9 tabs on iOS and Android (393x852 and 411x914), cards 2..8 keep close key visible/pressable and next-card corner turns without closing" {
+  for android in [false, true] {
+    for win in [(393.0, 852.0), (411.0, 914.0)] {
+      let (w, h) = win
+      let plat = if android { "android" } else { "ios" }
+      let r = family_rig(w~, h~, android~, pages=0)
+      for i in 1..=9 { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+      let ids = r.tab_ids()
+      debug_assert(ids.length() == 9, "\{plat} \{w}x\{h}: 9 tabs")
+      for idx in 2..=8 {
+        let tag = "\{plat} \{w}x\{h} card \{idx}"
+        r.state.select_tab(ids[idx - 1])
+        r.state.select_shell_tab(0)
+        r.rest()
+        r.state.select_shell_tab(1)
+        r.rest()
+        debug_assert(r.middle() == idx, tag + ": centered at \{r.middle()}")
+        // Next card's top-left corner turns to idx+1 without closing idx.
+        let (nx, ny, _, _) = match r.at("Tab \{idx + 1}, Page \{idx + 1}") { Some(b) => b; None => panic(tag + ": no next card") }
+        r.t.tap(nx + 1.0, ny + 3.0)
+        r.rest()
+        debug_assert(r.tab_ids() == ids && r.middle() == idx + 1, tag + ": tapping next card corner must turn to \{idx + 1}: tabs=\{r.tab_ids().length()}, middle=\{r.middle()}")
+        // Re-center idx and tap close key center -> closes idx cleanly.
+        r.state.select_tab(ids[idx - 1])
+        r.state.select_shell_tab(0)
+        r.rest()
+        r.state.select_shell_tab(1)
+        r.rest()
+        let (kx, ky, kw, kh) = match r.at("Close tab \{idx}") { Some(b) => b; None => panic(tag + ": no Close tab \{idx}") }
+        r.t.tap(kx + kw / 2.0, ky + kh / 2.0)
+        r.rest()
+        debug_assert(r.tab_ids().length() == 8 && !r.tab_ids().contains(ids[idx - 1]), tag + ": close key must close card \{idx}: left=\{r.tab_ids().length()}")
+        debug_assert(r.state.undo_close(r.state.undo_token()), tag + ": undo restored card \{idx}")
+        r.rest()
+        debug_assert(r.tab_ids() == ids, tag + ": back to 9 tabs")
+      }
+      r.t.dispose()
+    }
+  }
 }
