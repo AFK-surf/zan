@@ -56,8 +56,9 @@ constexpr std::string_view SidebarSideName(SidebarSide side) {
 }
 
 // Effective Top Address Toolbar visibility (`PDR-011`): when right-side
-// placement is capable (`--zan-rail-in-place-dev` in PR 2b) and stored pref is
-// `"right"`, the native Top Address Toolbar is forced visible without
+// placement is capable (`ShouldEmitRightSideHostCap(right_host_enabled,
+// ui_capable)` — gated on BOTH host enablement and UI bit 25) and stored pref
+// is `"right"`, the native Top Address Toolbar is forced visible without
 // overwriting the user's stored `zan.top_toolbar_visible` preference so
 // switching back to Left restores their original choice.
 constexpr bool IsEffectiveTopToolbarVisible(bool top_toolbar_pref,
@@ -67,11 +68,12 @@ constexpr bool IsEffectiveTopToolbarVisible(bool top_toolbar_pref,
 }
 
 // Whether a `setSidebarSide` RPC should persist `side_name` to prefs:
-// strictly gated by host capability (dev switch in PR 2b) and valid side name
-// so inactive users never persist `"right"` ahead of launch (Fable P2-2).
-constexpr bool ShouldAcceptSetSidebarSide(bool host_enabled,
+// strictly gated on `ShouldEmitRightSideHostCap(right_host_enabled,
+// ui_capable)` (BOTH host enablement and UI bit 25) and a valid side name so
+// legacy UIs or disabled hosts never persist `"right"` (Fable P2-2).
+constexpr bool ShouldAcceptSetSidebarSide(bool sidebar_side_capable,
                                           std::string_view side_name) {
-  return host_enabled && IsSidebarSideName(side_name);
+  return sidebar_side_capable && IsSidebarSideName(side_name);
 }
 
 // Five `sidebarPresentation` values reported by UI in `sidebarMotionSettled`
@@ -128,17 +130,21 @@ constexpr bool IsRailInPlaceLeftHostEnabled(bool invar_ui_enabled,
   return invar_ui_enabled && !disable_switch;
 }
 
-// Host gate for right-side sidebar placement: strictly requires
-// `--zan-rail-in-place-dev` and is also turned off by
-// `--disable-zan-rail-in-place`.
+// Host gate for right-side sidebar placement: owner-approved on
+// 2026-12-29T12:01Z to ship enabled by default in v0.6.7 alongside left-side
+// rail-in-place, sharing the `--disable-zan-rail-in-place` escape switch.
+// `dev_switch` (`--zan-rail-in-place-dev`) is retained in the signature as a
+// harmless compatibility argument.
 constexpr bool IsRailInPlaceRightHostEnabled(bool invar_ui_enabled,
                                              bool dev_switch,
                                              bool disable_switch) {
-  return invar_ui_enabled && dev_switch && !disable_switch;
+  (void)dev_switch;
+  return invar_ui_enabled && !disable_switch;
 }
 
 // Effective right-side preference: a stored `zan.sidebar_side="right"` pref is
-// ignored unless the right-side host gate (`--zan-rail-in-place-dev`) is on.
+// ignored when the right-side host gate is turned off (e.g. via
+// `--disable-zan-rail-in-place`).
 constexpr bool IsEffectiveRightSidePreferred(
     bool right_host_enabled,
     bool sidebar_side_right_preferred) {
@@ -153,8 +159,9 @@ constexpr bool ShouldEmitRailInPlaceHostCap(bool left_host_enabled,
   return left_host_enabled && ui_capable;
 }
 
-// Whether snapshot `hostCaps.sidebarSideV1` is advertised: requires the
-// right-side host gate (`--zan-rail-in-place-dev`) AND UI bit25.
+// Whether snapshot `hostCaps.sidebarSideV1` is advertised: gated on BOTH the
+// right-side host gate (default-on unless `--disable-zan-rail-in-place`) AND
+// UI declaring `ZAN_INVAR_CAP_RAIL_IN_PLACE` (bit25).
 constexpr bool ShouldEmitRightSideHostCap(bool right_host_enabled,
                                           bool ui_capable) {
   return right_host_enabled && ui_capable;
