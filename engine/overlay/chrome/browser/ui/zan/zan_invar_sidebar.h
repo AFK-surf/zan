@@ -1114,6 +1114,40 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnSharedStoreReadDeferredUndo(const std::string& profile_id,
                                      uint64_t seq,
                                      bool global_ok);
+  bool HasLivePinForSpaceUrl(const std::string& space_id,
+                             const std::string& url) const;
+  bool IsPendingDeferredUnpin(const std::string& profile_id, int tab_id) const;
+  void ScheduleDeferredUnpin(const std::string& profile_id,
+                             int tab_id,
+                             uint64_t expected_bind_gen);
+  void UpdateCachedTombstonesFromStoreRead(const std::string& profile_id,
+                                           const std::string& global_status,
+                                           const base::DictValue* global,
+                                           const std::string& profile_status,
+                                           const base::DictValue* prof);
+  bool ShouldDeferOrUnpinImportedPin(
+      const std::string& profile_id,
+      int tab_id,
+      TabPlacement& pl,
+      const std::set<std::string>& valid_space_ids);
+  void OnTabInsertedNativeRestore(const std::string& profile_id,
+                                  int tab_id,
+                                  TabStripModel* model,
+                                  content::WebContents* wc,
+                                  const std::string& orig_space_id,
+                                  const std::string& orig_folder_id);
+  void ReconcilePendingImportedPinsOnRead(
+      const std::string& profile_id,
+      const std::set<std::string>& valid_space_ids);
+  void OnTabReplacedPinTracking(const std::string& profile_id,
+                                int old_tab_id,
+                                int new_tab_id);
+  void PinFiledTabsForSpaceIntoFolder(const std::string& profile_id,
+                                      const std::string& folder_id,
+                                      bool shows_profile,
+                                      BrowserWindowInterface* browser,
+                                      const std::vector<int>& filed);
+  void FlushPendingFiledPinsOnProfileSwitch();
   friend struct PinTxnHelpers;
   friend uint64_t AllocProfileReadEpoch(const std::string& profile_id,
                                         uint64_t min_epoch);
@@ -1246,9 +1280,27 @@ class ZanInvarSidebar : public TabStripModelObserver,
     bool sync_protected = true;
     bool last_unsynced_move = false;
     bool await_readback_eval = true;
+    bool is_native_restore = false;
   };
   std::map<std::pair<std::string, int>, DeferredUndoPinEntry>
       deferred_undo_pins_;
+  std::set<std::string> cached_pin_tombstone_ids_;
+  std::set<std::pair<std::string, std::string>> cached_deleted_space_ids_;
+  std::map<std::pair<std::string, int>, uint64_t> pending_deferred_unpins_;
+  struct PendingFiledPin {
+    std::string folder_id;
+    uint64_t loc_edit_gen = 0;
+  };
+  std::map<std::pair<std::string, int>, PendingFiledPin> pending_filed_pins_;
+  struct PendingImportedPin {
+    std::string orig_space_id;
+    std::string orig_folder_id;
+    std::string orig_pinned_url;
+    uint64_t bind_gen = 0;
+  };
+  std::map<std::pair<std::string, int>, PendingImportedPin>
+      pending_imported_pins_;
+  int in_native_restore_tab_depth_ = 0;
   std::set<std::pair<std::string, std::string>> pins_pending_verify_;
   uint64_t cached_store_ver_ = 0;
   uint64_t cached_profile_snapshot_ver_ = 0;
