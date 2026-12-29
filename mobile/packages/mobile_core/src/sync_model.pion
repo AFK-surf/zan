@@ -619,7 +619,7 @@ pub fn build_mobile_bookmarks_delta(
   bookmarks : Array[zan_sync_core::LwwEntry],
   updated_at_ms : Int64,
 ) -> zan_sync_core::BookmarksDoc {
-  zan_sync_core::BookmarksDoc::{ updated_at_ms, bookmarks, extra: [] }
+  zan_sync_core::BookmarksDoc::{ ..zan_sync_core::empty_bookmarks_doc(), updated_at_ms, bookmarks }
 }
 
 fn validate_pending_lww_entries(entries : Array[zan_sync_core::LwwEntry], label : String) -> Result[Unit, String] {

@@ -414,14 +414,20 @@ pub fn spaces_doc_to_json(d : SpacesDoc) -> json::JsonValue {
 }
 pub fn stringify_spaces_doc(d : SpacesDoc) -> String { json::stringify(spaces_doc_to_json(d)) }
 
-pub struct BookmarksDoc { pub updated_at_ms : Int64; pub bookmarks : Array[LwwEntry]; pub extra : Array[json::JsonField] }
-pub fn empty_bookmarks_doc() -> BookmarksDoc { BookmarksDoc::{ updated_at_ms: 0L, bookmarks: [], extra: [] } }
-pub fn parse_bookmarks_doc_value(jval : json::JsonValue) -> Result[BookmarksDoc, String] {
+pub struct BookmarksDoc { pub updated_at_ms : Int64; pub bookmarks : Array[LwwEntry]; pub awaiting_initial_pull : Bool; pub extra : Array[json::JsonField] }
+pub fn empty_bookmarks_doc() -> BookmarksDoc { BookmarksDoc::{ updated_at_ms: 0L, bookmarks: [], awaiting_initial_pull: false, extra: [] } }
+pub fn parse_bookmarks_doc_value(jval : json::JsonValue, allow_awaiting_initial_pull : Bool = false) -> Result[BookmarksDoc, String] {
   let f = as_obj(jval, "bookmarks.json")?
+  let awaiting = if allow_awaiting_initial_pull {
+    opt_bool(f, "awaiting_initial_pull", "bookmarks.json")?.unwrap_or(false)
+  } else {
+    false
+  }
   Ok(BookmarksDoc::{
     updated_at_ms: opt_i64(f, "updated_at_ms", "bookmarks.json")?.unwrap_or(0L),
     bookmarks: parse_lww_arr(f, "bookmarks", "bookmarks.json")?,
-    extra: j_collect_extra(f, ["updated_at_ms", "bookmarks"]),
+    awaiting_initial_pull: awaiting,
+    extra: j_collect_extra(f, ["updated_at_ms", "bookmarks", "awaiting_initial_pull"]),
   })
 }
 pub fn parse_bookmarks_doc(raw : String) -> Result[BookmarksDoc, String] { parse_bookmarks_doc_value(json::parse(raw)?) }
@@ -645,7 +651,7 @@ pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
     },
     bookmarks: match j_get_unique(f, "bookmarks", "outbox.json")? {
       None | Some(json::JsonValue::JNull) => None
-      Some(v) => Some(parse_bookmarks_doc_value(v)?)
+      Some(v) => Some(parse_bookmarks_doc_value(v, allow_awaiting_initial_pull=true)?)
     },
     extensions: match j_get_unique(f, "extensions", "outbox.json")? {
       None | Some(json::JsonValue::JNull) => None
@@ -1011,7 +1017,7 @@ pub fn merge_bookmarks_docs(sources : Array[(String, BookmarksDoc)]) -> Bookmark
     if doc.updated_at_ms > bt { bt = doc.updated_at_ms }
     if !doc.extra.is_empty() { ex.push((doc.updated_at_ms, d, doc.extra)) }
   }
-  BookmarksDoc::{ updated_at_ms: bt, bookmarks: merge_lww_entries(items, bookmarks_known()), extra: merge_top_extras(ex) }
+  BookmarksDoc::{ updated_at_ms: bt, bookmarks: merge_lww_entries(items, bookmarks_known()), awaiting_initial_pull: false, extra: merge_top_extras(ex) }
 }
 
 pub fn merge_extensions_docs(sources : Array[(String, ExtensionsDoc)]) -> ExtensionsDoc {

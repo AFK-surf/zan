@@ -215,6 +215,31 @@ struct MockTree {
           nodes.erase(it);
           break;
         }
+        case zan::BookmarkApplyOpKind::kRebindSyncId: {
+          auto it = nodes.find(op.id);
+          Check(it != nodes.end(), "kRebindSyncId source must exist");
+          Check(!op.target_id.empty() && nodes.find(op.target_id) == nodes.end(),
+                "kRebindSyncId target must be valid and unused");
+          Node moved = std::move(it->second);
+          nodes.erase(it);
+          moved.id = op.target_id;
+          auto& pkids = children[moved.parent_id];
+          auto pos = std::find(pkids.begin(), pkids.end(), op.id);
+          Check(pos != pkids.end(), "kRebindSyncId source must exist in parent children");
+          *pos = op.target_id;
+          if (auto kit = children.find(op.id); kit != children.end()) {
+            auto moved_kids = std::move(kit->second);
+            children.erase(kit);
+            for (const std::string& cid : moved_kids) {
+              if (auto cit = nodes.find(cid); cit != nodes.end()) {
+                cit->second.parent_id = op.target_id;
+              }
+            }
+            children[op.target_id] = std::move(moved_kids);
+          }
+          nodes.emplace(op.target_id, std::move(moved));
+          break;
+        }
       }
     }
     for (const auto& [id, ts] : plan.accepted_remote_timestamps) {
@@ -355,7 +380,7 @@ void TestRemoteTimestampAuthoritativeNoResurrection() {
 
 // P1-2: Persisted live timestamps and tombstones survive restart cleanly.
 void TestPersistedStateSurvivesRestart() {
-  zan::BookmarkTombstoneTracker before{10, 10000, {}, {}};
+  zan::BookmarkTombstoneTracker before{10, 10000, {}, {}, false};
   const std::string live_id = "bbbb0000-0000-4000-8000-000000000001";
   const std::string dead_id = "bbbb0000-0000-4000-8000-000000000002";
   const std::string expired_id = "bbbb0000-0000-4000-8000-000000000003";
@@ -368,7 +393,7 @@ void TestPersistedStateSurvivesRestart() {
   // Simulate uppercase UUID in persisted state.
   state.live_updated_at_ms["CCCC0000-0000-4000-8000-000000000004"] = 5200;
 
-  zan::BookmarkTombstoneTracker after{10, 10000, {}, {}};
+  zan::BookmarkTombstoneTracker after{10, 10000, {}, {}, false};
   after.LoadState(std::move(state), 12000);
 
   Check(after.EffectiveUpdatedAtMs(live_id, 100) == 5000,
@@ -380,7 +405,7 @@ void TestPersistedStateSurvivesRestart() {
 
   // Async load merge preserves newer in-memory local edits/deletes made before
   // disk load completed.
-  zan::BookmarkTombstoneTracker async_tracker{10, 10000, {}, {}};
+  zan::BookmarkTombstoneTracker async_tracker{10, 10000, {}, {}, false};
   async_tracker.RecordLiveMutation(live_id, 6000);
   async_tracker.MergeLoadedState(before.ExportState(), 12000);
   Check(async_tracker.EffectiveUpdatedAtMs(live_id, 100) == 6000,
@@ -433,7 +458,7 @@ void TestPreLoadMergeOrderingAndMonotonicClock() {
   }
   disk.live_updated_at_ms["conflict-id"] = 1100;
 
-  zan::BookmarkTombstoneTracker tracker{500, 1000000, {}, {}};
+  zan::BookmarkTombstoneTracker tracker{500, 1000000, {}, {}, false};
   tracker.RecordRemoval("fresh-mem-delete", 2000);
   tracker.RecordRemoval("conflict-id", 1000);
   tracker.MergeLoadedState(std::move(disk), 2500);
@@ -709,7 +734,7 @@ void TestDeepFolderChainBounded() {
 
 void TestTombstoneTrackerAntiResurrectionAndCap() {
   zan::BookmarkTombstoneTracker tracker{/*max_tombstones=*/3,
-                                        /*retention_ms=*/10000, {}, {}};
+                                        /*retention_ms=*/10000, {}, {}, false};
   tracker.RecordLiveMutation("b1", 100);
   Check(tracker.EffectiveUpdatedAtMs("b1", 50) == 100,
         "tracked mutation timestamp overrides older fallback");
@@ -863,6 +888,371 @@ void TestFolderDeletionEvacuatesSurvivingAndUnsyncedChildren() {
         "re-apply after deletion and type conflict is idempotent");
 }
 
+// Initial import dedup: identical nested trees on two devices with different
+// UUIDs converge top-down with 0 duplicates, keep local-only children under
+// converged folders, and export only converged remote IDs.
+void TestInitialImportNestedTreeDedupAndConvergence() {
+  MockTree dev_b;
+  zan::BookmarkTombstoneTracker tracker_b;
+  auto add_b = [&](const char* id, const char* title,
+                   std::optional<std::string> url, const char* parent_id,
+                   int64_t ts) {
+    dev_b.AddLocal(id, title, std::move(url), parent_id, ts);
+    tracker_b.SeedUntrackedLive(id, ts);
+  };
+  add_b("b-f-work", "Work", std::nullopt, "bookmark_bar", 2000);
+  add_b("b-f-docs", "Docs", std::nullopt, "b-f-work", 2000);
+  add_b("b-u-spec", "Spec", "https://spec.example/", "b-f-docs", 2000);
+  add_b("b-u-home", "Home", "https://home.example/", "bookmark_bar", 2000);
+  add_b("b-f-arch", "Archive", std::nullopt, "other", 2000);
+  add_b("b-u-old", "Old", "https://old.example/", "b-f-arch", 2000);
+  // Local-only bookmark inside Work folder that must stay under converged Work.
+  add_b("b-u-local-only", "LocalNote", "https://local.example/", "b-f-work", 2000);
+
+  zan::SyncBookmarksDoc remote_a;
+  remote_a.updated_at_ms = 1000;
+  auto add_a = [&](const char* id, const char* title,
+                   std::optional<std::string> url, const char* parent_id,
+                   int64_t order, int64_t ts) {
+    zan::SyncBookmarkEntry e;
+    e.id = id;
+    e.title = title;
+    e.url = std::move(url);
+    e.parent_id = parent_id;
+    e.order = order;
+    e.updated_at_ms = ts;
+    remote_a.bookmarks.push_back(std::move(e));
+  };
+  // Intentionally supply out-of-order entries (leaf before parent folders).
+  add_a("a-u-spec", "Spec", "https://spec.example/", "a-f-docs", 0, 1000);
+  add_a("a-f-docs", "Docs", std::nullopt, "a-f-work", 0, 1000);
+  add_a("a-f-work", "Work", std::nullopt, "bookmark_bar", 0, 1000);
+  add_a("a-u-home", "Home", "https://home.example/", "bookmark_bar", 1, 1000);
+  add_a("a-u-old", "Old", "https://old.example/", "a-f-arch", 0, 1000);
+  add_a("a-f-arch", "Archive", std::nullopt, "other", 0, 1000);
+  // Remote-only bookmark inside Work folder.
+  add_a("a-u-remote-only", "RemoteNote", "https://remote.example/", "a-f-work", 1, 1000);
+
+  const auto plan = zan::PlanBookmarkSyncApply(
+      dev_b.Snapshot(), tracker_b.Tombstones(), remote_a, 2500);
+  Check(plan.has_changes && plan.resync_needed,
+        "initial import dedup flags changes and resync_needed");
+  Check(plan.converged_sync_ids.size() == 6,
+        "all 6 matching folders/URLs converged");
+
+  int rebinds = 0, create_folders = 0, create_urls = 0, deletes = 0;
+  for (const auto& op : plan.ops) {
+    if (op.kind == zan::BookmarkApplyOpKind::kRebindSyncId) ++rebinds;
+    else if (op.kind == zan::BookmarkApplyOpKind::kCreateFolder) ++create_folders;
+    else if (op.kind == zan::BookmarkApplyOpKind::kCreateUrl) ++create_urls;
+    else if (op.kind == zan::BookmarkApplyOpKind::kDelete) ++deletes;
+  }
+  Check(rebinds == 6 && create_folders == 0 && create_urls == 1 && deletes == 0,
+        "0 duplicate folders/URLs created; only remote-only URL created");
+
+  dev_b.ApplyPlan(plan);
+  for (const auto& [old_id, new_id] : plan.converged_sync_ids) {
+    tracker_b.ForgetLiveId(old_id);
+  }
+  for (const auto& [id, ts] : plan.accepted_remote_timestamps) {
+    tracker_b.RecordAcceptedRemoteLive(id, ts);
+  }
+
+  Check(dev_b.nodes.size() == 8,
+        "6 converged + 1 local-only + 1 remote-only = 8 nodes total");
+  Check(dev_b.nodes.find("b-f-work") == dev_b.nodes.end() &&
+            dev_b.nodes.find("b-f-docs") == dev_b.nodes.end() &&
+            dev_b.nodes.find("b-u-spec") == dev_b.nodes.end() &&
+            dev_b.nodes.find("b-u-home") == dev_b.nodes.end() &&
+            dev_b.nodes.find("b-f-arch") == dev_b.nodes.end() &&
+            dev_b.nodes.find("b-u-old") == dev_b.nodes.end(),
+        "no old local IDs remain after convergence");
+  Check(dev_b.nodes["a-f-docs"].parent_id == "a-f-work" &&
+            dev_b.nodes["a-u-spec"].parent_id == "a-f-docs" &&
+            dev_b.nodes["b-u-local-only"].parent_id == "a-f-work" &&
+            dev_b.nodes["a-u-remote-only"].parent_id == "a-f-work",
+        "nested hierarchy, local-only child, and remote-only child all under converged parents");
+
+  // Export must contain only converged a-* IDs + b-u-local-only, never old b-* IDs.
+  const auto exported = zan::BuildBookmarksExportDoc(
+      true, dev_b.Snapshot(), tracker_b.Tombstones(), 2600);
+  Check(exported.has_value() && exported->bookmarks.size() == 8,
+        "export emits exactly 8 live entries with 0 duplicates");
+  for (const auto& e : exported->bookmarks) {
+    Check(e.id != "b-f-work" && e.id != "b-f-docs" && e.id != "b-u-spec" &&
+              e.id != "b-u-home" && e.id != "b-f-arch" && e.id != "b-u-old",
+          "exported doc never leaks converged-away old local IDs");
+  }
+  Check(tracker_b.Tombstones().empty(),
+        "convergence does not fabricate tombstones for old local IDs");
+
+  // Re-applying remote_a is idempotent with 0 ops and resync_needed=false.
+  const auto plan2 = zan::PlanBookmarkSyncApply(
+      dev_b.Snapshot(), tracker_b.Tombstones(), remote_a, 2700);
+  Check(!plan2.has_changes && plan2.ops.empty() && !plan2.resync_needed,
+        "re-applying remote doc after convergence is idempotent");
+}
+
+// Intentional duplicates under the same parent preserve exact 1-to-1 multiplicity:
+// 2 vs 2 -> 2, 2 vs 1 -> 2, 1 vs 2 -> 2, and identical sibling folders pair 1-to-1.
+void TestInitialImportIntentionalDuplicatesOneToOne() {
+  // Case 1: Remote 2 identical URLs, Local 2 identical URLs -> 2 total.
+  {
+    MockTree tree;
+    tree.AddLocal("b-1", "Dup", "https://dup.example/", "bookmark_bar", 2000);
+    tree.AddLocal("b-2", "Dup", "https://dup.example/", "bookmark_bar", 2000);
+    zan::SyncBookmarksDoc remote;
+    remote.updated_at_ms = 1000;
+    remote.bookmarks.push_back({"a-1", "Dup", "https://dup.example/", "bookmark_bar", 0, 1000, 0, {}});
+    remote.bookmarks.push_back({"a-2", "Dup", "https://dup.example/", "bookmark_bar", 1, 1000, 0, {}});
+    const auto plan = zan::PlanBookmarkSyncApply(tree.Snapshot(), {}, remote, 2500);
+    Check(plan.converged_sync_ids.size() == 2, "2 vs 2 pairs 1-to-1");
+    tree.ApplyPlan(plan);
+    Check(tree.nodes.size() == 2 && tree.nodes.count("a-1") == 1 && tree.nodes.count("a-2") == 1,
+          "2 vs 2 results in exactly 2 bookmarks (neither collapsed to 1 nor doubled to 4)");
+  }
+
+  // Case 2: Remote 2 identical URLs, Local 1 -> 1 rebound + 1 created = 2 total.
+  {
+    MockTree tree;
+    tree.AddLocal("b-1", "Dup", "https://dup.example/", "bookmark_bar", 2000);
+    zan::SyncBookmarksDoc remote;
+    remote.updated_at_ms = 1000;
+    remote.bookmarks.push_back({"a-1", "Dup", "https://dup.example/", "bookmark_bar", 0, 1000, 0, {}});
+    remote.bookmarks.push_back({"a-2", "Dup", "https://dup.example/", "bookmark_bar", 1, 1000, 0, {}});
+    const auto plan = zan::PlanBookmarkSyncApply(tree.Snapshot(), {}, remote, 2500);
+    Check(plan.converged_sync_ids.size() == 1, "2 vs 1 converges 1 local bookmark");
+    tree.ApplyPlan(plan);
+    Check(tree.nodes.size() == 2 && tree.nodes.count("a-1") == 1 && tree.nodes.count("a-2") == 1,
+          "2 vs 1 results in 1 rebound + 1 created = 2 bookmarks");
+  }
+
+  // Case 3: Remote 1 URL, Local 2 identical URLs -> 1 rebound + 1 kept = 2 total.
+  {
+    MockTree tree;
+    tree.AddLocal("b-1", "Dup", "https://dup.example/", "bookmark_bar", 2000);
+    tree.AddLocal("b-2", "Dup", "https://dup.example/", "bookmark_bar", 2000);
+    zan::SyncBookmarksDoc remote;
+    remote.updated_at_ms = 1000;
+    remote.bookmarks.push_back({"a-1", "Dup", "https://dup.example/", "bookmark_bar", 0, 1000, 0, {}});
+    const auto plan = zan::PlanBookmarkSyncApply(tree.Snapshot(), {}, remote, 2500);
+    Check(plan.converged_sync_ids.size() == 1, "1 vs 2 converges 1 local bookmark");
+    tree.ApplyPlan(plan);
+    Check(tree.nodes.size() == 2 && tree.nodes.count("a-1") == 1 && tree.nodes.count("b-2") == 1,
+          "1 vs 2 keeps second intentional local duplicate");
+  }
+
+  // Case 4: Two identical sibling folders with distinct children pair 1-to-1 by order.
+  {
+    MockTree tree;
+    tree.AddLocal("b-f1", "Proj", std::nullopt, "bookmark_bar", 2000);
+    tree.AddLocal("b-f2", "Proj", std::nullopt, "bookmark_bar", 2000);
+    tree.AddLocal("b-u1", "One", "https://one.example/", "b-f1", 2000);
+    tree.AddLocal("b-u2", "Two", "https://two.example/", "b-f2", 2000);
+    zan::SyncBookmarksDoc remote;
+    remote.updated_at_ms = 1000;
+    remote.bookmarks.push_back({"a-f1", "Proj", std::nullopt, "bookmark_bar", 0, 1000, 0, {}});
+    remote.bookmarks.push_back({"a-f2", "Proj", std::nullopt, "bookmark_bar", 1, 1000, 0, {}});
+    remote.bookmarks.push_back({"a-u1", "One", "https://one.example/", "a-f1", 0, 1000, 0, {}});
+    remote.bookmarks.push_back({"a-u2", "Two", "https://two.example/", "a-f2", 0, 1000, 0, {}});
+    const auto plan = zan::PlanBookmarkSyncApply(tree.Snapshot(), {}, remote, 2500);
+    Check(plan.converged_sync_ids.size() == 4, "identical sibling folders and children all pair 1-to-1");
+    tree.ApplyPlan(plan);
+    Check(tree.nodes.size() == 4 &&
+              tree.nodes["a-u1"].parent_id == "a-f1" &&
+              tree.nodes["a-u2"].parent_id == "a-f2",
+          "children stay under their matched sibling folders with 0 duplicates");
+  }
+}
+
+// Different title, URL, node type (folder vs URL), or parent folder never falsely merge.
+void TestInitialImportNonMatchingContentCreatesNormally() {
+  MockTree tree;
+  tree.AddLocal("b-u1", "Docs", "https://docs.example/", "bookmark_bar", 2000);
+  tree.AddLocal("b-f1", "Tools", std::nullopt, "bookmark_bar", 2000);
+
+  zan::SyncBookmarksDoc remote;
+  remote.updated_at_ms = 1000;
+  // Different title, same URL & parent.
+  remote.bookmarks.push_back({"a-diff-title", "Docs v2", "https://docs.example/", "bookmark_bar", 0, 1000, 0, {}});
+  // Same title & parent, different URL.
+  remote.bookmarks.push_back({"a-diff-url", "Docs", "https://docs.example/v2", "bookmark_bar", 1, 1000, 0, {}});
+  // Same title & URL, different parent.
+  remote.bookmarks.push_back({"a-diff-parent", "Docs", "https://docs.example/", "other", 0, 1000, 0, {}});
+  // Same title & parent, URL vs local folder.
+  remote.bookmarks.push_back({"a-url-vs-folder", "Tools", "https://tools.example/", "bookmark_bar", 2, 1000, 0, {}});
+  // Same title & parent, folder vs local URL.
+  remote.bookmarks.push_back({"a-folder-vs-url", "Docs", std::nullopt, "bookmark_bar", 3, 1000, 0, {}});
+
+  const auto plan = zan::PlanBookmarkSyncApply(tree.Snapshot(), {}, remote, 2500);
+  Check(plan.converged_sync_ids.empty(),
+        "non-matching title/url/parent/type never trigger content convergence");
+  tree.ApplyPlan(plan);
+  Check(tree.nodes.size() == 7, "all 5 non-matching remote entries created alongside 2 local nodes");
+}
+
+// Tombstones never participate in content dedup or resurrect, and already-synced
+// local IDs present in remote_by_id are never stolen by another remote entry.
+void TestInitialImportTombstonesNeverMatchOrResurrect() {
+  MockTree tree;
+  tree.AddLocal("b-live", "Keep", "https://keep.example/", "bookmark_bar", 2000);
+  tree.AddLocal("shared-id", "Shared", "https://shared.example/", "bookmark_bar", 2000);
+  std::vector<zan::BookmarkTombstone> local_tombs = {{"a-deleted-locally", 3000, 3000}};
+
+  zan::SyncBookmarksDoc remote;
+  remote.updated_at_ms = 2500;
+  // Remote tombstone must never match or rebind b-live.
+  remote.bookmarks.push_back({"a-remote-tomb", "", std::nullopt, "", std::nullopt, 2500, 2500, {}});
+  // Stale remote live beaten by local tombstone @3000 must NOT match b-live or resurrect.
+  remote.bookmarks.push_back({"a-deleted-locally", "Keep", "https://keep.example/", "bookmark_bar", 0, 1000, 0, {}});
+  // Remote has both shared-id and a second intentional duplicate a-dup-shared.
+  remote.bookmarks.push_back({"shared-id", "Shared", "https://shared.example/", "bookmark_bar", 1, 2500, 0, {}});
+  remote.bookmarks.push_back({"a-dup-shared", "Shared", "https://shared.example/", "bookmark_bar", 2, 2500, 0, {}});
+
+  const auto plan = zan::PlanBookmarkSyncApply(tree.Snapshot(), local_tombs, remote, 3500);
+  Check(plan.converged_sync_ids.empty(),
+        "tombstones and already-remote-matched local IDs never trigger content convergence");
+  tree.ApplyPlan(plan);
+  Check(tree.nodes.find("a-deleted-locally") == tree.nodes.end(),
+        "locally tombstoned remote ID is not resurrected");
+  Check(tree.nodes.count("b-live") == 1 && tree.nodes.count("shared-id") == 1 &&
+            tree.nodes.count("a-dup-shared") == 1,
+        "shared-id not stolen; intentional second remote duplicate created cleanly");
+}
+
+// After convergence, subsequent rename and delete on either device sync normally
+// without resurrection or duplication.
+void TestPostConvergenceRenameAndDeleteSync() {
+  MockTree dev_a, dev_b;
+  zan::BookmarkTombstoneTracker tracker_a, tracker_b;
+  dev_a.AddLocal("a-u1", "Spec", "https://spec.example/", "bookmark_bar", 1000);
+  dev_a.AddLocal("a-u2", "Blog", "https://blog.example/", "bookmark_bar", 1000);
+  tracker_a.SeedUntrackedLive("a-u1", 1000);
+  tracker_a.SeedUntrackedLive("a-u2", 1000);
+
+  dev_b.AddLocal("b-u1", "Spec", "https://spec.example/", "bookmark_bar", 2000);
+  dev_b.AddLocal("b-u2", "Blog", "https://blog.example/", "bookmark_bar", 2000);
+  tracker_b.SeedUntrackedLive("b-u1", 2000);
+  tracker_b.SeedUntrackedLive("b-u2", 2000);
+
+  // Initial sync: Device B pulls Device A and converges b-u1 -> a-u1, b-u2 -> a-u2.
+  const auto doc_a1 = zan::BuildBookmarksExportDoc(true, dev_a.Snapshot(), tracker_a.Tombstones(), 1000);
+  Check(doc_a1.has_value(), "Device A initial export succeeds");
+  const auto plan_b1 = zan::PlanBookmarkSyncApply(dev_b.Snapshot(), tracker_b.Tombstones(), *doc_a1, 2500);
+  Check(plan_b1.converged_sync_ids.size() == 2, "Device B converges both bookmarks");
+  dev_b.ApplyPlan(plan_b1);
+  for (const auto& [old_id, _] : plan_b1.converged_sync_ids) tracker_b.ForgetLiveId(old_id);
+  for (const auto& [id, ts] : plan_b1.accepted_remote_timestamps) tracker_b.RecordAcceptedRemoteLive(id, ts);
+
+  // Device B renames converged a-u1 @3000 -> syncs cleanly to Device A.
+  dev_b.nodes["a-u1"].title = "Spec Updated";
+  tracker_b.RecordLiveMutation("a-u1", 3000);
+  dev_b.nodes["a-u1"].updated_at_ms = tracker_b.EffectiveUpdatedAtMs("a-u1", 2000);
+  const auto doc_b2 = zan::BuildBookmarksExportDoc(true, dev_b.Snapshot(), tracker_b.Tombstones(), 3000);
+  Check(doc_b2.has_value(), "Device B export after rename succeeds");
+  const auto plan_a2 = zan::PlanBookmarkSyncApply(dev_a.Snapshot(), tracker_a.Tombstones(), *doc_b2, 3100);
+  dev_a.ApplyPlan(plan_a2);
+  Check(dev_a.nodes.size() == 2 && dev_a.nodes["a-u1"].title == "Spec Updated",
+        "post-convergence rename on Device B syncs in place to Device A");
+
+  // Device A deletes a-u2 @1500 (earlier than B's original import @2000, newer than @1000).
+  dev_a.nodes.erase("a-u2");
+  auto& bar_a = dev_a.children["bookmark_bar"];
+  bar_a.erase(std::remove(bar_a.begin(), bar_a.end(), "a-u2"), bar_a.end());
+  tracker_a.RecordRemoval("a-u2", 1500);
+  const auto doc_a3 = zan::BuildBookmarksExportDoc(true, dev_a.Snapshot(), tracker_a.Tombstones(), 3200);
+  const auto plan_b3 = zan::PlanBookmarkSyncApply(dev_b.Snapshot(), tracker_b.Tombstones(), *doc_a3, 3300);
+  dev_b.ApplyPlan(plan_b3);
+  Check(dev_b.nodes.size() == 1 && dev_b.nodes.find("a-u2") == dev_b.nodes.end() &&
+            !plan_b3.resync_needed,
+        "remote delete @1500 cleanly deletes converged a-u2 without resurrection");
+
+  // Device B deletes a-u1 @4000 -> syncs cleanly to Device A.
+  dev_b.nodes.erase("a-u1");
+  auto& bar_b = dev_b.children["bookmark_bar"];
+  bar_b.erase(std::remove(bar_b.begin(), bar_b.end(), "a-u1"), bar_b.end());
+  tracker_b.RecordRemoval("a-u1", 4000);
+  const auto doc_b4 = zan::BuildBookmarksExportDoc(true, dev_b.Snapshot(), tracker_b.Tombstones(), 4000);
+  const auto plan_a4 = zan::PlanBookmarkSyncApply(dev_a.Snapshot(), tracker_a.Tombstones(), *doc_b4, 4100);
+  dev_a.ApplyPlan(plan_a4);
+  Check(dev_a.nodes.empty(), "post-convergence delete on Device B deletes a-u1 on Device A");
+}
+
+// Persisted `has_applied_remote` defaults to false on fresh state, survives
+// export/load, merges via logical OR, and drives initial-pull follow-up push.
+void TestPersistedHasAppliedRemoteAndInitialPullFollowup() {
+  zan::BookmarkTombstoneTracker fresh;
+  Check(!fresh.HasAppliedRemote(), "fresh tracker defaults to has_applied_remote=false");
+
+  // Logical OR merge: disk=false || mem=true -> true; disk=true || mem=false -> true.
+  zan::BookmarkTombstoneTracker mem_applied;
+  mem_applied.MarkAppliedRemote();
+  Check(mem_applied.HasAppliedRemote(), "MarkAppliedRemote sets has_applied_remote=true");
+  auto disk_false = fresh.ExportState();
+  Check(!disk_false.has_applied_remote, "ExportState preserves false");
+  mem_applied.MergeLoadedState(disk_false, 1000);
+  Check(mem_applied.HasAppliedRemote(), "MergeLoadedState preserves true via OR (disk=false || mem=true)");
+
+  // Simulate legacy v0.6.7 state file loaded with has_applied_remote=true.
+  zan::BookmarkSyncPersistedState legacy_disk;
+  legacy_disk.has_applied_remote = true;
+  zan::BookmarkTombstoneTracker from_legacy;
+  from_legacy.MergeLoadedState(legacy_disk, 1000);
+  Check(from_legacy.HasAppliedRemote(), "legacy disk state (has_applied_remote=true) ORs to true");
+  auto roundtrip = from_legacy.ExportState();
+  zan::BookmarkTombstoneTracker reloaded;
+  reloaded.LoadState(roundtrip, 1000);
+  Check(reloaded.HasAppliedRemote(), "LoadState preserves has_applied_remote=true");
+
+  // Initial pull with local-only bookmark (plan.resync_needed == false) still
+  // needs a follow-up push because was_awaiting_initial_pull && !local.empty().
+  MockTree local_only_tree;
+  local_only_tree.AddLocal("b-unique", "Unique", "https://unique.example/", "bookmark_bar", 2000);
+  zan::SyncBookmarksDoc remote_other;
+  remote_other.updated_at_ms = 1000;
+  remote_other.bookmarks.push_back({"a-other", "Other", "https://other.example/", "bookmark_bar", 0, 1000, 0, {}});
+  const auto snaps = local_only_tree.Snapshot();
+  const auto plan = zan::PlanBookmarkSyncApply(snaps, {}, remote_other, 2500);
+  Check(!plan.resync_needed, "disjoint local-only + remote-only has resync_needed=false");
+  const bool need_push_nonempty = plan.resync_needed || (!fresh.HasAppliedRemote() && !snaps.empty());
+  Check(need_push_nonempty, "initial pull with non-empty local bookmarks schedules follow-up push");
+
+  const std::vector<zan::LocalBookmarkNodeSnapshot> empty_snaps;
+  const auto plan_empty = zan::PlanBookmarkSyncApply(empty_snaps, {}, remote_other, 2500);
+  const bool need_push_empty = plan_empty.resync_needed || (!fresh.HasAppliedRemote() && !empty_snaps.empty());
+  Check(!need_push_empty, "initial pull with 0 local bookmarks skips unnecessary follow-up push");
+}
+
+// Copy-pasting a rebound node must clear colliding zan_sync_id meta on the copy
+// so deleting the copy tombstones only the copy's fresh UUID and never deletes
+// the original node on any device.
+void TestCopyPasteCollisionMetaClearSafeDelete() {
+  zan::BookmarkTombstoneTracker tracker_b;
+  MockTree dev_a, dev_b;
+  dev_a.AddLocal("a-orig", "Spec", "https://spec.example/", "bookmark_bar", 1000);
+  dev_b.AddLocal("a-orig", "Spec", "https://spec.example/", "bookmark_bar", 1000);
+  tracker_b.RecordAcceptedRemoteLive("a-orig", 1000);
+
+  // User copies `a-orig` locally; Chromium assigns fresh UUID `b-pasted-uuid`
+  // and after collision meta clearing its effective sync ID is `b-pasted-uuid`.
+  const std::string pasted_effective_id = "b-pasted-uuid";
+  dev_b.AddLocal(pasted_effective_id, "Spec", "https://spec.example/", "bookmark_bar", 2000);
+  tracker_b.RecordLiveMutation(pasted_effective_id, 2000);
+
+  // User deletes the pasted copy -> tombstone is recorded ONLY for `b-pasted-uuid`.
+  dev_b.nodes.erase(pasted_effective_id);
+  auto& bar_b = dev_b.children["bookmark_bar"];
+  bar_b.erase(std::remove(bar_b.begin(), bar_b.end(), pasted_effective_id), bar_b.end());
+  tracker_b.RecordRemoval(pasted_effective_id, 3000);
+
+  const auto doc_b = zan::BuildBookmarksExportDoc(true, dev_b.Snapshot(), tracker_b.Tombstones(), 3100);
+  Check(doc_b.has_value(), "export after deleting pasted copy succeeds");
+  const auto plan_a = zan::PlanBookmarkSyncApply(dev_a.Snapshot(), {}, *doc_b, 3200);
+  dev_a.ApplyPlan(plan_a);
+  Check(dev_a.nodes.count("a-orig") == 1,
+        "deleting pasted copy never tombstones or deletes original converged bookmark on peer");
+}
+
 }  // namespace
 
 int main() {
@@ -913,6 +1303,13 @@ int main() {
   TestTombstoneTrackerAntiResurrectionAndCap();
   TestOutOfOrderFoldersCycleBreakingAndIdempotency();
   TestFolderDeletionEvacuatesSurvivingAndUnsyncedChildren();
+  TestInitialImportNestedTreeDedupAndConvergence();
+  TestInitialImportIntentionalDuplicatesOneToOne();
+  TestInitialImportNonMatchingContentCreatesNormally();
+  TestInitialImportTombstonesNeverMatchOrResurrect();
+  TestPostConvergenceRenameAndDeleteSync();
+  TestPersistedHasAppliedRemoteAndInitialPullFollowup();
+  TestCopyPasteCollisionMetaClearSafeDelete();
 
   std::cout << "SYNC_BOOKMARKS_POLICY_OK (" << g_checks << " checks)\n";
   return 0;
