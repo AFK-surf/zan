@@ -117,7 +117,12 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
     let _ = panel.box(fn(head) {
       let _ = head.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = family_bar_side(v); (x, 0.0, x, 0.0) }))
       let incognito = s.app.space_store.v.active_space().is_incognito()
-      let _ = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
+      let found = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
+      // INFRA-WORKAROUND(invar): `mobile_ui::SearchField` takes no line for its capsule and hands back only the row
+      // that holds it, so the capsule is taken as that row's second node (after the one that catches Back). Goes once
+      // the field says its own line.
+      let parts = found.kids()
+      if parts.length() > 1 { let _ = family_lined(parts[1]) }
     })
     panel.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
       let _ = note.shrink(view::Live::Is(0.0))

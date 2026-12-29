@@ -85,9 +85,9 @@ fn family_reading(v : view::View, s : FamilyState) -> Unit {
   v.show(fn() { !typing() }, at_once=true, fn(foot) {
     let site = foot.memo(fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } })
     family_bar(foot, site, fn() { s.fold.folded.get() }, fn() { s.fold.open() }, fn(row) {
-      family_bar_key(row, invar_icons::tabs(), fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, fn() { s.app.select_shell_tab(1) }, shown=fn() { !mobile_ui::stack_paned(row) })
-      family_bar_plus(row, s)
-      family_bar_key(row, invar_icons::chevron_up(), fn() { "More" }, fn() { s.tray.open(family_menu_step(s)) })
+      family_dock_key(row, invar_icons::tabs(), fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, fn() { s.app.select_shell_tab(1) }, shown=fn() { !mobile_ui::stack_paned(row) })
+      family_dock_site(row, s, site)
+      family_dock_key(row, invar_icons::plus(), fn() { "New Tab" }, fn() { s.search(new_tab=true) })
     })
   })
 }
@@ -125,8 +125,56 @@ fn family_bar(foot : view::View, site : () -> String, folded : () -> Bool, open 
     let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::By(fn() { Some(family_bar_tall(foot, false)) })).padding(view::Live::Is((0.0, family_bar_top, 0.0, 0.0)))
     .presses(view::Live::By(fn() { !folded() })).hides(view::Live::By(folded)).alpha(view::Live::By(fn() { whole.shown(bar) }))
     let _ = bar.box(fn(row) {
-      let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(foot) + mobile_tokens::sp_2; (x, 0.0, x, 0.0) }))
+      let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(foot); (x, 0.0, x, 0.0) }))
       keys(row)
+    })
+  })
+}
+
+///| The line a floating field or key of the page is drawn in: half a point of the ink round it, light and dark, where
+///| its shadow alone leaves its edge soft on a ground of its own colour.
+let family_line_w : Double = 0.5
+
+#render_thread
+fn family_lined(v : view::View) -> view::View {
+  mobile_ui::surface_line(v, fn(th) { (family_line_w, mobile_tokens::with_alpha(th.ink, if th.dark { 0.2 } else { 0.12 })) })
+  v
+}
+
+///| A round key floating at a side of the page's bar, as tall as the address between them.
+#render_thread
+fn family_dock_key(row : view::View, icon : invar_icons::Icon, label : () -> String, run : () -> Unit, shown~ : () -> Bool = fn() { true }) -> Unit {
+  row.show(shown, at_once=true, fn(slot) {
+    let _ = slot.shrink(view::Live::Is(0.0))
+    let _ = mobile_ui::Pressable(slot, label~, on_press=run, children=fn(press) {
+      let _ = family_lined(mobile_ui::Surface(press, kind=.Floating, radius=.Capsule, children=fn(disc) {
+        let _ = disc.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn).center()
+        let _ = mobile_ui::Glyph(disc, name=icon, size=mobile_tokens::g_22)
+      }))
+    })
+  })
+}
+
+///| Where the page is, in the capsule floating between the bar's keys, set as the search's field sets what is typed: a
+///| press on it puts the address up to be edited, the key at its end opens the page's menu. In Incognito an eye struck
+///| out stands before the name.
+#render_thread
+fn family_dock_site(row : view::View, s : FamilyState, site : () -> String) -> Unit {
+  let _ = row.box(fn(mid) {
+    let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
+    let name = fn() { let at = site(); if at == "" { "Search or enter website" } else { at } }
+    let _ = mobile_ui::Pressable(mid, label=name, description=fn() { if site() == "" { "" } else { "Search or enter website" } }, on_press=fn() { s.search(new_tab=false) }, holds=true, children=fn(press) {
+      let _ = family_lined(mobile_ui::Surface(press, kind=.Floating, radius=.Capsule, children=fn(pill) {
+        let _ = pill.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(mobile_tokens::round_btn)))
+        .padding(view::Live::By(fn() { (mobile_tokens::capsule_sides(mobile_tokens::sp_16, lead_glyph=s.app.is_incognito()).0, 0.0, 0.0, 0.0) }))
+        pill.show(fn() { s.app.is_incognito() }, at_once=true, fn(mark) { let _ = mobile_ui::Glyph(mark.margin(view::Live::Is((0.0, 0.0, mobile_tokens::sp_6, 0.0))), name=invar_icons::eye_off(), size=mobile_tokens::g_16, ink=.Secondary) })
+        let _ = pill.box(fn(told) {
+          // (clear of the end key's reach, wider than the key where a press needs more than it shows)
+          let _ = told.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0))).margin(view::Live::By(fn() { (0.0, 0.0, (mobile_ui::hit_of(pill) - mobile_tokens::round_btn).max(0.0) / 2.0, 0.0) }))
+          let _ = mobile_ui::Label(told, text=name, style=.Subheadline, weight=mobile_tokens::w_medium, lines=.One)
+        })
+        let _ = mobile_ui::IconButton(pill, icon=invar_icons::more(), label=fn() { "More" }, kind=.Plain, on_press=fn() { s.tray.open(family_menu_step(s)) })
+      }))
     })
   })
 }
