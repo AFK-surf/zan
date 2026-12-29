@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
@@ -268,6 +269,35 @@ struct BookmarkTombstoneTracker {
   const std::vector<BookmarkTombstone>& Tombstones() const { return tombstones; }
   void Clear() { tombstones.clear(); live_timestamps.clear(); has_applied_remote = false; }
 };
+
+// One-shot O(N) repair of duplicate effective sync IDs. Copying a bookmark while
+// the adapter is not observing (sync off) also copies its `zan_sync_id` meta, so
+// two live nodes then claim one ID and deleting either would tombstone both.
+// `nodes` lists every syncable node in deterministic pre-order; `uuid` is the
+// node's own lowercase UUID, `meta_id` its raw `zan_sync_id` meta ("" if none).
+// A node whose ID is its own UUID always keeps it; among nodes rebound to the
+// same foreign ID the first in pre-order keeps it and the rest fall back to
+// their own UUID (kClearMeta), or to a fresh ID when an earlier rebound node
+// already owns that UUID (kReassign).
+struct BookmarkSyncIdClaim { std::string uuid, meta_id; };
+enum class BookmarkSyncIdFix { kKeep, kClearMeta, kReassign };
+inline std::vector<BookmarkSyncIdFix> PlanBookmarkSyncIdDedup(
+    const std::vector<BookmarkSyncIdClaim>& nodes) {
+  std::vector<BookmarkSyncIdFix> fixes(nodes.size(), BookmarkSyncIdFix::kKeep);
+  std::vector<std::string> rebound(nodes.size());
+  std::unordered_set<std::string> claimed;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    if (IsValidBookmarkEntryId(nodes[i].meta_id)) rebound[i] = NormalizeBookmarkId(nodes[i].meta_id);
+    if (rebound[i] == nodes[i].uuid) rebound[i].clear();
+    if (rebound[i].empty()) claimed.insert(nodes[i].uuid);
+  }
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    if (rebound[i].empty() || claimed.insert(rebound[i]).second) continue;
+    fixes[i] = claimed.insert(nodes[i].uuid).second ? BookmarkSyncIdFix::kClearMeta
+                                                    : BookmarkSyncIdFix::kReassign;
+  }
+  return fixes;
+}
 
 inline std::optional<SyncBookmarksDoc> BuildBookmarksExportDoc(
     bool model_loaded, const std::vector<LocalBookmarkNodeSnapshot>& local_nodes,

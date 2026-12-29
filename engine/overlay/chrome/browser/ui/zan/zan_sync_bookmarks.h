@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
@@ -70,7 +71,10 @@ class ZanSyncBookmarksAdapter : public bookmarks::BookmarkModelObserver {
   void OnStateLoaded(BookmarkStateReadResult disk_result);
   void OnStatePersisted(uint64_t generation, bool ok);
   void MaybeReplayPendingDoc(int64_t now_ms);
-  void FreezeUntrackedLocalBaselines();
+  // Both return true when a duplicated `zan_sync_id` was repaired, i.e. a local
+  // node changed identity and still has to be pushed.
+  bool DeduplicateSyncIdMetaAcrossSyncableRoots(int64_t now_ms);
+  bool FreezeUntrackedLocalBaselines(int64_t now_ms);
   void PersistState();
   void FinishLocalMutation();
   bool IsSyncableParentOrDescendant(const bookmarks::BookmarkNode* node) const;
@@ -80,7 +84,12 @@ class ZanSyncBookmarksAdapter : public bookmarks::BookmarkModelObserver {
   const bookmarks::BookmarkNode* FindNodeBySyncId(const std::string& sync_id) const;
   void EvacuateUnsyncedChildrenBeforeRemove(const bookmarks::BookmarkNode* folder);
   void ClearCollidingSyncIdMetaInSubtree(const bookmarks::BookmarkNode* node, int64_t now_ms, int depth);
-  void RecordSubtreeRemoval(const bookmarks::BookmarkNode* node, int64_t now_ms, int depth);
+  // `live_by_sync_id`, when given, indexes the nodes that stay under the
+  // syncable roots: an ID one of them still owns is never tombstoned.
+  void RecordSubtreeRemoval(
+      const bookmarks::BookmarkNode* node, int64_t now_ms, int depth,
+      const std::unordered_map<std::string, const bookmarks::BookmarkNode*>* live_by_sync_id);
+  std::unordered_map<std::string, const bookmarks::BookmarkNode*> IndexLiveBySyncId() const;
 
   raw_ptr<bookmarks::BookmarkModel> model_ = nullptr;
   base::FilePath state_path_;
