@@ -196,6 +196,11 @@ ui-deps-env                | pr,push,mg| all -mobile                            
 ui-zan-shell-lock          | pr,push,mg| ui browser browser_full run_extended_smoke leak_long ui_mac_pr ui_win_pr | ui/packages/zan_shell/pion.lock
 icon-pack                  | pr        | linux installer ui browser                       | ui/scripts/icon_map.txt ui/scripts/icon_pack_empty/pack.pion.in
 ui-zan-shell               | pr,mg     | ui browser                                       | ui/packages/zan_shell/src/sidebar.pion
+ui-core-shell-frame        | pr,mg     | ui browser browser_full                          | ui/packages/shell_ui/shell_frame.pion
+ui-core-space-theme        | pr,mg     | ui browser browser_full                          | ui/packages/shell_ui/space_theme.pion
+ui-core-zan-shell-view     | pr,mg     | ui browser browser_full                          | ui/packages/zan_shell/src/view.pion
+ui-core-zan-shell-model    | pr,mg     | ui browser browser_full                          | ui/packages/zan_shell/src/model.pion
+ui-non-core-sync-ui        | pr,mg     | ui browser                                       | ui/packages/zan_shell/src/sync_ui.pion
 ui-onboarding-cat-metal    | pr,push,mg| ui browser mobile                                | ui/packages/zan_shell/src/onboarding_cat.metal
 ui-other-metal-no-mobile   | pr,push,mg| ui browser                                       | ui/packages/zan_shell/src/other.metal
 readme-md-no-mobile        | pr,push,mg| -                                                | README.md
@@ -410,9 +415,11 @@ for LISTED in ui/packages/zan_shell/pion.toml ui/packages/zan_shell/pion.lock ui
   if [[ "${LISTED}" == "ui/packages/zan_shell/pion.lock" ]]; then dep="${dep} browser_full run_extended_smoke"; fi
   assert_flags "leak-long:${LISTED}" pr "ui browser leak_long ${dep}" "$(commit_paths "${LISTED}")"
 done
-for NEIGHBOUR in ui/packages/proto/pion.toml ui/packages/zan_shell/src/entry_test.pion ui/packages/zan_shell/src/view.pion \
-  ui/packages/frame_log.md.pion ui/scripts/appkit_smoke.m ui/deps.env.bak $'ui/packages/proto/a\nui/deps.env'; do
+for NEIGHBOUR in ui/packages/proto/pion.toml ui/packages/zan_shell/src/entry_test.pion ui/packages/zan_shell/src/sync_ui.pion \
+  ui/packages/zan_shell/src/view.pion ui/packages/frame_log.md.pion ui/scripts/appkit_smoke.m ui/deps.env.bak \
+  $'ui/packages/proto/a\nui/deps.env'; do
   dep=""; case "${NEIGHBOUR}" in ui/packages/*/pion.toml|ui/packages/*/pion.lock) dep="ui_win_pr ui_mac_pr" ;; esac
+  if [[ "${NEIGHBOUR}" == "ui/packages/zan_shell/src/view.pion" ]]; then dep="${dep} browser_full"; fi
   HEAD="$(commit_paths "${NEIGHBOUR}")"
   assert_flags "leak-short:${NEIGHBOUR}" pr "ui browser ${dep}" "${HEAD}"
 done

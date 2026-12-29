@@ -22,7 +22,8 @@
 # ui_mac_pr narrows pull_request runs of native-ui to dep pins, UI manifests/locks, and macOS harness/build paths.
 # ui_win_pr narrows pull_request runs of native-ui-win to dep pins, UI manifests/locks, and Windows-specific UI/reach-cache/overlay/CI paths.
 # browser is the real browser cases on two desktops after each native UI job; browser_full escalates merge_group
-# real browser runs from smoke to full when high-impact real-browser test/host-contract/dep-pin paths change;
+# real browser runs from smoke to full when high-impact core desktop shell/model/theme, real-browser test,
+# host-contract, or dep-pin paths change;
 # run_extended_smoke also enables the extended_smoke desktop job in merge_group for dep-pin and real-browser
 # harness changes (pull_request continues skipping heavy browser jobs). patch_cold runs
 # patch-manifest.mjs cold-check on the pinned Chromium commit for what the patch applier reads. mobile runs the fast
@@ -271,6 +272,10 @@ while :; do
   case "${p}" in
     ui/deps.env|\
     ui/packages/zan_shell/pion.lock|\
+    ui/packages/shell_ui/shell_frame.pion|\
+    ui/packages/shell_ui/space_theme.pion|\
+    ui/packages/zan_shell/src/view.pion|\
+    ui/packages/zan_shell/src/model.pion|\
     ui/scripts/real_browser/*|\
     engine-manifest.json|\
     engine/scripts/e2e-*.mjs|\
@@ -279,7 +284,8 @@ while :; do
     engine/overlay/chrome/browser/ui/zan/zan_remote_win_api.h|\
     engine/overlay/chrome/browser/ui/zan/zan_drm_webview_api.h|\
     engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h)
-      # High-impact real-browser test/host-contract/dep-pin paths: escalate merge_group browser runs to tier=full.
+      # High-impact core desktop shell/model/theme, real-browser test, host-contract, and dep-pin paths:
+      # escalate merge_group browser runs to tier=full.
       browser_full=true
       ;;
   esac
