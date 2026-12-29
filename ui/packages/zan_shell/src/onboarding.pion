@@ -302,13 +302,6 @@ fn ob_mix(a : Double, b : Double, u : Double) -> Double {
   a + (b - a) * u
 }
 
-///| `look`, thirty times a second for as long as `v` is there.
-fn ob_watch(v : view::View, look : () -> Unit) -> Unit {
-  look()
-  let now = dmath::max(v.cause_at(), ui::clock_now())
-  let _ = v.at_moment(now + 33.0, fn() { ob_watch(v, look) })
-}
-
 ///| Whether the overlay is first run's.
 pub fn onboarding_on(store : SidebarStore) -> Bool {
   store.overlay_open.get() && store.overlay_intent.get() == "welcome"
@@ -919,18 +912,32 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         .alpha(view::Live::By(fn() { if cat_in.get() && cat.shown() { 1.0 } else { 0.0 } }))
         .points(view::Live::By(fn() { alive() }))
       }), cat.picture())
-      // It follows the pointer wherever it is over the window (the dialog holds the pointer, so the page behind it
-      // hears nothing of it); a press on its forehead strokes it.
-      let _ = scene.on_pointer_moved(fn() { if signals::untracked(alive) { cat.follow_pointer(pic, signals::untracked(cat_w)) } })
-      // Beside the window too: nothing there hears the pointer move (the dialog holds it), so where the tree has it
-      // is looked at as it goes.
-      let seen = signals::ref_new((-1.0, -1.0))
-      ob_watch(page, fn() {
+      // Follow the pointer anywhere over the window (including outside the modal dialog) via the window-level
+      // pointer observer, and re-sample a stationary pointer after layout on reveal/activation/geometry changes
+      // (shader readiness reveal, shrink, card drag, window resize, return from import) with zero polling.
+      let seen = signals::ref_new((-1.0, -1.0, -1.0))
+      let aim_cat = fn() {
         if !signals::untracked(alive) || !cat_in.untracked() { return }
+        let cw = signals::untracked(cat_w)
         match pic.pointer_here() {
-          Some(at) => if at.0 != seen.v.0 || at.1 != seen.v.1 { seen.v = at; cat.follow_pointer(pic, signals::untracked(cat_w)) }
+          Some(at) => if at.0 != seen.v.0 || at.1 != seen.v.1 || cw != seen.v.2 {
+            seen.v = (at.0, at.1, cw)
+            cat.follow_pointer(pic, cw)
+          }
           None => ()
         }
+      }
+      let _ = pic.on_window_pointer(fn(_) { aim_cat() })
+      let sync_after_layout = fn() { let _ = pic.after_layout(aim_cat) }
+      page.reacts(fn() { alive() && cat_in.get() }, fn(on : Bool) {
+        if !on { seen.v = (-1.0, -1.0, -1.0) } else { sync_after_layout() }
+      })
+      page.reacts(at_start=false, fn() {
+        let (cx, cy, _, _) = card()
+        let cw = cat_w()
+        (cx + cat_x() - cw * 0.5, cy + cat_foot() - cw * 0.7955, cw)
+      }, fn(_) {
+        if signals::untracked(alive) && cat_in.untracked() { sync_after_layout() }
       })
       let _ = pic.on_drag(fn(d : view::Drag) {
         match d.kind {
