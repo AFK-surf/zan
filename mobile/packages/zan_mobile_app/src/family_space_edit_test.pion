@@ -25,6 +25,8 @@ test "the open Space's pill pressed again opens its sheet; a glyph and a colour 
   debug_assert(!r.shows("Edit Space"), "no sheet till it is asked for")
   r.go("tap Work\nwait 900")
   debug_assert(r.shows("Edit Space") && r.shows("Color") && r.shows("Icon") && r.shows("Icons") && r.shows("Emoji"), "the sheet of the open Space")
+  debug_assert(r.shows("Popular") && r.shows("Work"), "small-text section headers shown inside Icons")
+  debug_assert(r.t.all(view::Role::Button, label="Popular").length() == 0 && r.t.all(view::Role::Button, label="Tech").length() == 0, "section headers are quiet labels, not tab buttons")
   debug_assert(!r.shows("Or type an emoji"), "no emoji text input remains")
   r.go("tap Rocket\nwait 300")
   debug_assert(space_edit_of(r.state, "space-work").icon_key == "rocket", "the glyph pressed is its icon")
@@ -40,7 +42,7 @@ test "the open Space's pill pressed again opens its sheet; a glyph and a colour 
   r.t.dispose()
 }
 
-test "tapping Emoji or swiping across switches between the glyph and emoji grids; picking an emoji saves and round-trips" {
+test "tapping Emoji or swiping across switches between the flat 200-glyph grid and emoji grid; picking persists" {
   let r = family_rig(at=1)
   r.go("tap Work\nwait 900")
   let rocket_rect = match r.at("Rocket") { Some(rect) => rect; None => panic("Icons page should be visible initially") }
@@ -67,16 +69,37 @@ test "tapping Emoji or swiping across switches between the glyph and emoji grids
   r.t.dispose()
 }
 
-test "opening a Space with an emoji opens directly on the Emoji page; a glyph Space opens on Icons" {
+test "opening a Space with an emoji opens directly on the Emoji page; any of the 200 glyphs opens on Icons" {
   let r = family_rig(at=1)
   debug_assert(r.state.edit_space("space-design", .Icon("🦊")), "Design uses an emoji")
   r.go("wait 300\nhold 700 Design\nwait 900")
   debug_assert(r.shows("Edit Space") && r.shows("Fox"), "opening an emoji Space lands on the Emoji page")
-  let selected_fox = r.t.all(view::Role::Button, label="Fox")
-  debug_assert(selected_fox.length() > 0, "current emoji is visible on the Emoji page")
-  r.go("tap Close\nwait 900\ntap Work\nwait 900")
-  debug_assert(r.shows("Edit Space") && r.shows("Briefcase"), "opening a glyph Space lands on the Icons page")
+  r.go("tap Close\nwait 900")
+
+  debug_assert(r.state.edit_space("space-design", .Icon("microscope")), "Design uses one of the 200 glyphs")
+  r.go("wait 300\nhold 700 Design\nwait 900")
+  debug_assert(r.shows("Edit Space") && r.shows("Briefcase") && r.shows("Icons"), "opening a glyph Space lands on the Icons page")
   r.t.dispose()
+}
+
+test "all 200 space icons resolve to explicit invar_icons glyphs with clean unique accessible names" {
+  debug_assert(mobile_core::SPACE_ICON_KEYS.length() == 200, "exact 200 keys")
+  let names : Array[String] = []
+  for key in mobile_core::SPACE_ICON_KEYS {
+    debug_assert(family_space_glyph(key) is Some(_), "missing invar_icons glyph for \{key}")
+    let named = family_space_named(key)
+    debug_assert(named.length() > 0 && !named.contains("_") && !named.contains("-"), "invalid accessible name for \{key}: \{named}")
+    let c0 = named.code_unit_at(0).to_int()
+    debug_assert(c0 >= 0x41 && c0 <= 0x5A, "accessible name must start uppercase: \{named}")
+    debug_assert(!names.contains(named), "duplicate icon accessible name: \{named}")
+    names.push(named)
+  }
+  for emoji in mobile_core::SPACE_EMOJI_PICKS {
+    let ename = family_space_emoji_name(emoji)
+    debug_assert(ename.length() > 0 && !names.contains(ename), "emoji accessible name must be unique: \{ename}")
+    names.push(ename)
+  }
+  debug_assert(names.length() == 232, "200 icon names + 32 emoji names = 232 unique labels")
 }
 
 test "a name typed in the sheet is the Space's as it is typed; an empty one leaves it the last" {
@@ -130,6 +153,46 @@ test "the Space sheet is sound in light and dark, on a narrow phone, on Android 
     r.sound(label + ", Icons", android=look.2)
     r.t.dispose()
   }
+}
+
+test "Edit Space sectioned 200-icon grid is sound across 320x568, 393x852, 430x932, and 951x669 (Duo) in Light and Dark" {
+  for sz in [(320.0, 568.0), (393.0, 852.0), (430.0, 932.0), (951.0, 669.0)] {
+    for dark in [false, true] {
+      let label = "sectioned 200-icon sheet \{sz.0}x\{sz.1} dark=\{dark}"
+      let r = family_rig(w=sz.0, h=sz.1, dark~, at=1)
+      r.go("tap Work\nwait 900")
+      debug_assert(r.shows("Edit Space") && r.shows("Icons") && r.shows("Emoji") && r.shows("Popular") && r.shows("Briefcase"), label + ": opens on Icons with Popular header")
+      debug_assert(r.t.all(view::Role::Button, label="Popular").length() == 0 && r.t.all(view::Role::Button, label="Tech").length() == 0, label + ": no category tab buttons")
+      r.sound(label + " Icons")
+      // Switch to Emoji and verify soundness
+      r.go("tap Emoji\nwait 700")
+      debug_assert(r.shows("Fox"), label + ": Emoji shown")
+      r.sound(label + " Emoji")
+      r.t.dispose()
+    }
+  }
+}
+
+test "scrolling the sectioned 200-icon grid inside Sheet reaches mid (Tech) and bottom (Study) sections and persists selection" {
+  let r = family_rig(w=393.0, h=852.0, dark=false, at=1)
+  r.go("tap Work\nwait 900")
+  debug_assert(r.shows("Popular") && r.shows("Work"), "first two section headers visible at top")
+  // Scroll down gently to reach Tech section, wait for scroll deceleration to settle, then select Router.
+  r.go("drag 196 680 0 -200 260\nwait 1800")
+  r.rest()
+  debug_assert(r.shows("Tech"), "Tech section header visible after scroll")
+  r.go("tap Router\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "router" && space_edit_saved(r.state, "space-work").icon_key == "router", "mid-section Router persists")
+  // Scroll down further to reach the bottom Study section and select Languages (index 199).
+  for _ in 0..<5 {
+    r.go("drag 196 680 0 -360 180\nwait 350")
+  }
+  r.rest()
+  debug_assert(r.shows("Study"), "Study section header visible at bottom")
+  r.go("tap Languages\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "languages" && space_edit_saved(r.state, "space-work").icon_key == "languages", "bottom Study Languages persists and round-trips")
+  r.sound("scrolled sectioned 200-icon grid bottom")
+  r.t.dispose()
 }
 
 test "dark Edit Space sheet uses native OledBlack sheet elevation and lifts Well fields cleanly" {

@@ -7,8 +7,8 @@ import "mobile_ui"
 import "signals"
 import "view"
 
-///| The glyph of a Space's `icon_key`: the desktop's names (`mobile_core::SPACE_ICON_KEYS`) from Invar's own set, the few
-///| it calls otherwise by its name for them, and Incognito's eye. None for an emoji.
+///| The glyph of a Space's `icon_key`: all 200 keys in `mobile_core::SPACE_ICON_KEYS` mapped explicitly to
+///| `invar_icons` (avoiding `icon_named()` so unused icons are dead-stripped), plus Incognito's eye. None for an emoji.
 fn family_space_glyph(key : String) -> Option[invar_icons::Icon] {
   let icon = match key {
     "heart" => invar_icons::heart()
@@ -100,6 +100,117 @@ fn family_space_glyph(key : String) -> Option[invar_icons::Icon] {
     "flask" => invar_icons::flask()
     "brain" => invar_icons::brain()
     "newspaper" => invar_icons::newspaper()
+    "compass" => invar_icons::compass()
+    "building" => invar_icons::building()
+    "archive" => invar_icons::archive()
+    "receipt" => invar_icons::receipt()
+    "calculator" => invar_icons::calculator()
+    "kanban" => invar_icons::kanban()
+    "printer" => invar_icons::printer()
+    "stamp" => invar_icons::stamp()
+    "scale" => invar_icons::scale()
+    "gavel" => invar_icons::gavel()
+    "paperclip" => invar_icons::paperclip()
+    "pin" => invar_icons::pin()
+    "sliders" => invar_icons::sliders()
+    "gauge" => invar_icons::gauge()
+    "coins" => invar_icons::coins()
+    "store" => invar_icons::store()
+    "package" => invar_icons::package()
+    "wifi" => invar_icons::wifi()
+    "bluetooth" => invar_icons::bluetooth()
+    "antenna" => invar_icons::antenna()
+    "satellite" => invar_icons::satellite()
+    "router" => invar_icons::router()
+    "usb" => invar_icons::usb()
+    "plug" => invar_icons::plug()
+    "battery" => invar_icons::battery()
+    "keyboard" => invar_icons::keyboard()
+    "monitor" => invar_icons::monitor()
+    "tablet" => invar_icons::tablet()
+    "webcam" => invar_icons::webcam()
+    "drone" => invar_icons::drone()
+    "radar" => invar_icons::radar()
+    "binary" => invar_icons::binary()
+    "webhook" => invar_icons::webhook()
+    "network" => invar_icons::network()
+    "hammer" => invar_icons::hammer()
+    "music" => invar_icons::music()
+    "guitar" => invar_icons::guitar()
+    "piano" => invar_icons::piano()
+    "drum" => invar_icons::drum()
+    "disc" => invar_icons::disc()
+    "radio" => invar_icons::radio()
+    "speaker" => invar_icons::speaker()
+    "waveform" => invar_icons::waveform()
+    "clapperboard" => invar_icons::clapperboard()
+    "theater" => invar_icons::theater()
+    "popcorn" => invar_icons::popcorn()
+    "pen" => invar_icons::pen()
+    "highlighter" => invar_icons::highlighter()
+    "scissors" => invar_icons::scissors()
+    "crop" => invar_icons::crop()
+    "aperture" => invar_icons::aperture()
+    "pipette" => invar_icons::pipette()
+    "shapes" => invar_icons::shapes()
+    "dice" => invar_icons::dice()
+    "chess" => invar_icons::chess()
+    "joystick" => invar_icons::joystick()
+    "feather" => invar_icons::feather()
+    "easel" => invar_icons::easel()
+    "gem" => invar_icons::gem()
+    "diamond" => invar_icons::diamond()
+    "apple" => invar_icons::apple()
+    "pizza" => invar_icons::pizza()
+    "cookie" => invar_icons::cookie()
+    "wine" => invar_icons::wine()
+    "sofa" => invar_icons::sofa()
+    "lamp" => invar_icons::lamp()
+    "shirt" => invar_icons::shirt()
+    "glasses" => invar_icons::glasses()
+    "cat" => invar_icons::cat()
+    "dog" => invar_icons::dog()
+    "sprout" => invar_icons::sprout()
+    "leaf" => invar_icons::leaf()
+    "stethoscope" => invar_icons::stethoscope()
+    "basketball" => invar_icons::basketball()
+    "tennis" => invar_icons::tennis()
+    "anchor" => invar_icons::anchor()
+    "ship" => invar_icons::ship()
+    "sailboat" => invar_icons::sailboat()
+    "train" => invar_icons::train()
+    "bus" => invar_icons::bus()
+    "scooter" => invar_icons::scooter()
+    "helicopter" => invar_icons::helicopter()
+    "tent" => invar_icons::tent()
+    "campfire" => invar_icons::campfire()
+    "mountain" => invar_icons::mountain()
+    "island" => invar_icons::island()
+    "waves" => invar_icons::waves()
+    "snowflake" => invar_icons::snowflake()
+    "rainbow" => invar_icons::rainbow()
+    "passport" => invar_icons::passport()
+    "castle" => invar_icons::castle()
+    "lighthouse" => invar_icons::lighthouse()
+    "binoculars" => invar_icons::binoculars()
+    "atom" => invar_icons::atom()
+    "dna" => invar_icons::dna()
+    "microscope" => invar_icons::microscope()
+    "telescope" => invar_icons::telescope()
+    "beaker" => invar_icons::beaker()
+    "magnet" => invar_icons::magnet()
+    "prism" => invar_icons::prism()
+    "planet" => invar_icons::planet()
+    "galaxy" => invar_icons::galaxy()
+    "abacus" => invar_icons::abacus()
+    "ruler" => invar_icons::ruler()
+    "library" => invar_icons::library()
+    "notebook" => invar_icons::notebook()
+    "scroll" => invar_icons::scroll()
+    "certificate" => invar_icons::certificate()
+    "medal" => invar_icons::medal()
+    "hourglass" => invar_icons::hourglass()
+    "languages" => invar_icons::languages()
     "eye_off" => invar_icons::eye_off()
     _ => return None
   }
@@ -139,7 +250,11 @@ let family_space_cell_in : Double = 6.0
 fn family_space_grid(parent : view::View, cells : (view::View, () -> Double) -> Unit) -> Unit {
   let _ = parent.box(fn(grid) {
     let _ = grid.row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0))).margin(view::Live::Is((-family_space_cell_in, 0.0, -family_space_cell_in, 0.0)))
-    cells(grid, fn() { let w = family_wide(grid); (w / (if w >= 8.0 * family_space_cell { 8.0 } else { 4.0 })).floor() })
+    let col_w = signals::broadcast_computed(fn(_prev) {
+      let w = family_wide(grid)
+      (w / (if w >= 8.0 * family_space_cell { 8.0 } else { 4.0 })).floor()
+    })
+    cells(grid, fn() { col_w.get() })
   })
 }
 
@@ -152,33 +267,34 @@ fn family_space_choice(grid : view::View, wide : () -> Double, name : String, ch
   })
 }
 
-///| What a choice is called: its key with a capital, `light bulb` for `light-bulb`.
+///| What a choice is called: its key with a capital, `Light bulb` for `light-bulb` or `light_bulb`.
 fn family_space_named(key : String) -> String {
   let sb = StringBuilder::new()
   for i in 0..<key.length() {
     let b = key.code_unit_at(i).to_int()
-    sb.write_byte((if b == 0x2D { 0x20 } else if i == 0 { b - 0x20 } else { b }).to_byte())
+    let out = if b == 0x2D || b == 0x5F { 0x20 } else if i == 0 && b >= 0x61 && b <= 0x7A { b - 0x20 } else { b }
+    sb.write_byte(out.to_byte())
   }
   sb.to_string()
 }
 
-///| Accessible name for each curated emoji in `mobile_core::SPACE_EMOJI_PICKS`, distinct from the icon names on page 1.
+///| Accessible name for each curated emoji in `mobile_core::SPACE_EMOJI_PICKS`, distinct from all 200 icon names.
 fn family_space_emoji_name(emoji : String) -> String {
   match emoji {
     "🚀" => "Rocket emoji"
     "🦊" => "Fox"
     "✨" => "Sparkles emoji"
-    "💻" => "Laptop"
+    "💻" => "Laptop emoji"
     "🎨" => "Palette emoji"
-    "📚" => "Books"
-    "🎯" => "Target"
+    "📚" => "Books emoji"
+    "🎯" => "Target emoji"
     "⚡" => "Lightning"
-    "🔥" => "Fire"
-    "🌿" => "Leaf"
+    "🔥" => "Fire emoji"
+    "🌿" => "Leaf emoji"
     "🌊" => "Wave"
-    "🌙" => "Moon"
+    "🌙" => "Moon emoji"
     "⭐" => "Star emoji"
-    "🎸" => "Guitar"
+    "🎸" => "Guitar emoji"
     "📷" => "Camera emoji"
     "✈️" => "Plane emoji"
     "☕" => "Coffee emoji"
@@ -186,23 +302,24 @@ fn family_space_emoji_name(emoji : String) -> String {
     "💼" => "Briefcase emoji"
     "🛒" => "Cart"
     "💡" => "Light bulb"
-    "🔒" => "Lock"
-    "📌" => "Pin"
+    "🔒" => "Lock emoji"
+    "📌" => "Pin emoji"
     "🎉" => "Party"
     "❤️" => "Heart emoji"
-    "🌈" => "Rainbow"
-    "🐱" => "Cat"
-    "🐶" => "Dog"
+    "🌈" => "Rainbow emoji"
+    "🐱" => "Cat emoji"
+    "🐶" => "Dog emoji"
     "🌻" => "Sunflower"
     "🍀" => "Clover"
     "🎮" => "Gamepad emoji"
-    "🧭" => "Compass"
+    "🧭" => "Compass emoji"
     _ => emoji
   }
 }
 
 ///| The sheet of the Space being changed (`FamilyState::edit_space`): its mark beside its name, the eight colours, and
-///| a 2-page swipeable picker for 32 glyphs or 32 emojis. Each choice is the Space's at once, and saved; a name is as it is typed.
+///| a 2-page swipeable picker for all 200 glyphs (grouped under quiet small-text section headers) or 32 emojis. Each
+///| choice is the Space's at once, and saved; a name is as it is typed.
 #render_thread
 fn family_space_sheet(host : view::View, s : FamilyState) -> Unit {
   let id = fn() { s.editing.get() }
@@ -277,8 +394,21 @@ fn family_space_sheet(host : view::View, s : FamilyState) -> Unit {
             .margin(view::Live::Is((-mobile_tokens::swipe_tabs_x, 0.0, -mobile_tokens::swipe_tabs_x, 0.0)))
             .height(view::Live::By(fn() {
               let grid_w = family_wide(pager_host) - 2.0 * mobile_tokens::swipe_tabs_x + 2.0 * family_space_cell_in
-              let rows = if grid_w >= 8.0 * family_space_cell { 4.0 } else { 8.0 }
-              Some(mobile_ui::hit_of(pager_host) + mobile_tokens::swipe_tabs_gap + rows * family_space_cell)
+              let cols = if grid_w >= 8.0 * family_space_cell { 8 } else { 4 }
+              let body_h = if s.space_icon_tab.get() == 0 {
+                let n = mobile_core::SPACE_ICON_SECTIONS.length()
+                let mut rows = 0
+                for sec in mobile_core::SPACE_ICON_SECTIONS {
+                  rows += (sec.1.length() + cols - 1) / cols
+                }
+                let header_h = mobile_tokens::style_line_of(pager_host, .Caption1)
+                let sections_h = mobile_tokens::sp_4 + (n - 1).to_double() * mobile_tokens::sp_16 + n.to_double() * (header_h + mobile_tokens::sp_4)
+                sections_h + rows.to_double() * family_space_cell
+              } else {
+                let rows = ((mobile_core::SPACE_EMOJI_PICKS.length() + cols - 1) / cols).to_double()
+                rows * family_space_cell
+              }
+              Some(mobile_ui::hit_of(pager_host) + mobile_tokens::swipe_tabs_gap + body_h)
             }))
             let _ = mobile_ui::SwipeTabs(
               pager_host,
@@ -293,24 +423,38 @@ fn family_space_sheet(host : view::View, s : FamilyState) -> Unit {
               page=fn(panel, idx) {
                 let _ = panel.padding(view::Live::Is((mobile_tokens::swipe_tabs_x, 0.0, mobile_tokens::swipe_tabs_x, 0.0)))
                 if idx == 0 {
-                  family_space_grid(panel, fn(grid, wide) {
-                    for key in mobile_core::SPACE_ICON_PICKS {
-                      let icon = match family_space_glyph(key) { Some(g) => g; None => continue }
-                      let chosen = fn() { chosen_icon.has(key) }
-                      family_space_choice(grid, wide, family_space_named(key), chosen, fn() { s.space_tab_touched.v = true; edit(.Icon(key)) }, fn(at) {
-                        let _ = mobile_ui::Surface(at, kind=.Canvas, radius=.R(mobile_tokens::r_s), fill_by=fn() { mobile_tokens::with_alpha(mobile_tokens::theme(at).accent, if chosen() { 0.14 } else { 0.0 }) }, children=fn(face) {
-                          let _ = face.fixed(mobile_tokens::sp_40, mobile_tokens::sp_40).center()
-                          let _ = mobile_ui::Glyph(face, name=icon, size=mobile_tokens::g_22, ink_by=fn() { let th = mobile_tokens::theme(face); if chosen() { th.accent } else { th.ink2 } })
-                        })
-                      })
-                    }
+                  let col_w = signals::broadcast_computed(fn(_prev) {
+                    let w = family_wide(panel) - 2.0 * mobile_tokens::swipe_tabs_x + 2.0 * family_space_cell_in
+                    (w / (if w >= 8.0 * family_space_cell { 8.0 } else { 4.0 })).floor()
                   })
+                  let wide = fn() { col_w.get() }
+                  for si in 0..<mobile_core::SPACE_ICON_SECTIONS.length() {
+                    let (title, keys) = mobile_core::SPACE_ICON_SECTIONS[si]
+                    let top_gap = if si == 0 { mobile_tokens::sp_4 } else { mobile_tokens::sp_16 }
+                    let _ = panel.box(fn(sec) {
+                      let _ = sec.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, top_gap, 0.0, 0.0))).gap(view::Live::Is(mobile_tokens::sp_4))
+                      let _ = mobile_ui::Label(sec, text=fn() { title }, style=.Caption1, ink=.Secondary)
+                      let _ = sec.box(fn(grid) {
+                        let _ = grid.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0))).margin(view::Live::Is((-family_space_cell_in, 0.0, -family_space_cell_in, 0.0)))
+                        for key in keys {
+                          let icon = match family_space_glyph(key) { Some(g) => g; None => continue }
+                          let chosen = fn() { chosen_icon.has(key) }
+                          family_space_choice(grid, wide, family_space_named(key), chosen, fn() { s.space_tab_touched.v = true; edit(.Icon(key)) }, fn(at) {
+                            let _ = mobile_ui::Surface(at, kind=.Canvas, radius=.R(mobile_tokens::r_s), fill_by=fn() { if chosen() { mobile_tokens::with_alpha(mobile_tokens::theme(at).accent, 0.14) } else { 0L } }, children=fn(face) {
+                              let _ = face.fixed(mobile_tokens::sp_40, mobile_tokens::sp_40).center()
+                              let _ = mobile_ui::Glyph(face, name=icon, size=mobile_tokens::g_22, ink_by=fn() { let th = mobile_tokens::theme(face); if chosen() { th.accent } else { th.ink2 } })
+                            })
+                          })
+                        }
+                      })
+                    })
+                  }
                 } else {
                   family_space_grid(panel, fn(grid, wide) {
                     for emoji in mobile_core::SPACE_EMOJI_PICKS {
                       let chosen = fn() { chosen_icon.has(emoji) }
                       family_space_choice(grid, wide, family_space_emoji_name(emoji), chosen, fn() { s.space_tab_touched.v = true; edit(.Icon(emoji)) }, fn(at) {
-                        let _ = mobile_ui::Surface(at, kind=.Canvas, radius=.R(mobile_tokens::r_s), fill_by=fn() { mobile_tokens::with_alpha(mobile_tokens::theme(at).accent, if chosen() { 0.14 } else { 0.0 }) }, children=fn(face) {
+                        let _ = mobile_ui::Surface(at, kind=.Canvas, radius=.R(mobile_tokens::r_s), fill_by=fn() { if chosen() { mobile_tokens::with_alpha(mobile_tokens::theme(at).accent, 0.14) } else { 0L } }, children=fn(face) {
                           let _ = face.fixed(mobile_tokens::sp_40, mobile_tokens::sp_40).center()
                           let _ = mobile_ui::Label(face, text=fn() { emoji }, style=family_space_emoji_style(mobile_tokens::g_22), lines=.One, centered=true)
                         })
