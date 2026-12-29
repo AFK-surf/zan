@@ -2,6 +2,7 @@
 
 import "crypto"
 import "dal"
+import "fetch"
 import "json"
 import "os"
 import "proc"
@@ -9,14 +10,159 @@ import "rand"
 import "seep_webdav"
 import "zan_sync_core"
 
-struct SyncSession {
-  w : World
-  cfg : SyncCliConfig
-  cmd : String
-  start_mono_ms : Int64
+let SYNC_DRIVE_CONCURRENCY : Int = 6
+let CHECKPOINT_BATCH_SIZE : Int = 6
+let KEEP_IDLE_MS : Int = 20000
+
+struct SessionCfg {
+  data_dir : String
+  profile : String
+  backend : String
+  client_id : String
+  client_secret : String
+  auth_url : String
+  token_url : String
+  api_base : String
+  upload_base : String
+  no_browser : Bool
+  keyring_file : String
+  enabled_scopes : zan_sync_core::SyncScopes
+  confirm : Bool
+  once : Bool
+  expected_email : Option[String]
+}
+
+fn freeze_cli_config(c : SyncCliConfig) -> SessionCfg {
+  SessionCfg::{
+    data_dir: c.data_dir,
+    profile: c.profile,
+    backend: c.backend,
+    client_id: c.client_id,
+    client_secret: c.client_secret,
+    auth_url: c.auth_url,
+    token_url: c.token_url,
+    api_base: c.api_base,
+    upload_base: c.upload_base,
+    no_browser: c.no_browser,
+    keyring_file: c.keyring_file,
+    enabled_scopes: c.enabled_scopes,
+    confirm: c.confirm,
+    once: c.once,
+    expected_email: c.expected_email,
+  }
+}
+
+fn thaw_cli_config(c : SessionCfg) -> SyncCliConfig {
+  SyncCliConfig::{
+    data_dir: c.data_dir,
+    profile: c.profile,
+    backend: c.backend,
+    client_id: c.client_id,
+    client_secret: c.client_secret,
+    auth_url: c.auth_url,
+    token_url: c.token_url,
+    api_base: c.api_base,
+    upload_base: c.upload_base,
+    no_browser: c.no_browser,
+    keyring_file: c.keyring_file,
+    enabled_scopes: c.enabled_scopes,
+    confirm: c.confirm,
+    once: c.once,
+    expected_email: c.expected_email,
+  }
+}
+
+struct AuthBox {
   mut tokens : zan_sync_core::OAuthTokens
   mut refreshed_once : Bool
+}
+
+struct SyncSession {
+  w : World
+  cfg : SessionCfg
+  cmd : String
+  start_mono_ms : Int64
+  auth : Mutex[AuthBox]
   retry : dal::RetryPolicy
+}
+
+fn new_sync_session(
+  w : World,
+  cfg : SyncCliConfig,
+  cmd : String,
+  start_mono_ms : Int64,
+  tokens : zan_sync_core::OAuthTokens,
+  refreshed_once : Bool,
+) -> SyncSession {
+  SyncSession::{
+    w,
+    cfg: freeze_cli_config(cfg),
+    cmd,
+    start_mono_ms,
+    auth: Mutex::new(AuthBox::{ tokens, refreshed_once }),
+    retry: dal::RetryPolicy::default(),
+  }
+}
+
+fn sess_tokens(s : SyncSession) -> zan_sync_core::OAuthTokens {
+  s.auth.with_lock(fn(a) { a.tokens })
+}
+
+fn sess_email(s : SyncSession) -> Option[String] {
+  s.auth.with_lock(fn(a) { a.tokens.account_email })
+}
+
+fn sess_set_tokens(s : SyncSession, tok : zan_sync_core::OAuthTokens) -> Unit {
+  s.auth.with_lock(fn(a) { a.tokens = tok })
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() { return false }
+  for i = 0; i < a.length(); i = i + 1 {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+struct CachedMeta {
+  file_id : String
+  version : Option[String]
+  size : Int64
+}
+
+fn matches_cached_entry(entry : dal::GdrivePathEntry, cm : CachedMeta) -> Bool {
+  if entry.file_id != cm.file_id { return false }
+  if entry.size is Some(sz) && sz != cm.size { return false }
+  match (cm.version, entry.version) {
+    (Some(cv), Some(ev)) if cv.length() > 0 && ev.length() > 0 => cv == ev
+    _ => false
+  }
+}
+
+struct UploadedBucket {
+  meta : CachedMeta
+  visits : Array[zan_sync_core::HistoryVisit]
+  cursor : Int64
+}
+
+struct Step2Cache {
+  buckets : Map[String, UploadedBucket]
+  mut own_meta : Option[(String, CachedMeta, zan_sync_core::DeviceMeta)]
+  mut own_deletes : Option[(String, CachedMeta, Array[zan_sync_core::HistoryDelete])]
+  mut own_spaces : Option[(String, CachedMeta, zan_sync_core::SpacesDoc)]
+  mut own_bookmarks : Option[(String, CachedMeta, zan_sync_core::BookmarksDoc)]
+  mut own_extensions : Option[(String, CachedMeta, zan_sync_core::ExtensionsDoc)]
+}
+
+fn new_step2_cache() -> Step2Cache {
+  Step2Cache::{
+    buckets: Map::new(),
+    own_meta: None,
+    own_deletes: None,
+    own_spaces: None,
+    own_bookmarks: None,
+    own_extensions: None,
+  }
 }
 
 enum DriveCallErr {
@@ -37,8 +183,8 @@ fn refresh_err_to_drive(err : RefreshTokenErr) -> DriveCallErr {
   }
 }
 
-fn gdrive_cfg(s : SyncSession) -> dal::GdriveConfig {
-  dal::GdriveConfig::with_endpoints(s.tokens.access_token, s.cfg.api_base, s.cfg.upload_base)
+fn gdrive_cfg(s : SyncSession, access_token : String) -> dal::GdriveConfig {
+  dal::GdriveConfig::with_endpoints(access_token, s.cfg.api_base, s.cfg.upload_base)
 }
 
 fn join_bytes(a : Bytes, b : Bytes) -> Bytes {
@@ -74,18 +220,20 @@ fn is_hour_bucket_rel_path(rel : String) -> Bool {
   is_ascii_digit(rel.code_unit_at(19)) && is_ascii_digit(rel.code_unit_at(20))
 }
 
-fn call_drive[T](
+fn call_drive_with_keep[T](
   s : SyncSession,
+  keep : Option[fetch::Keep],
   build : (dal::GdriveConfig) -> Result[seep_webdav::HttpRequestSpec, dal::DalError],
   parse : (seep_webdav::HttpResponseView) -> Result[T, dal::DalError],
 ) -> Result[T, DriveCallErr] {
   let mut attempt = 0
   while true {
-    let spec = match build(gdrive_cfg(s)) {
+    let used_token = s.auth.with_lock(fn(a) { a.tokens.access_token })
+    let spec = match build(gdrive_cfg(s, used_token)) {
       Ok(v) => v
       Err(e) => return Err(DriveCallErr::Other(e.to_string()))
     }
-    let res = match execute_dal_request(s.w, spec) {
+    let res = match execute_dal_request(s.w, spec, keep=keep) {
       Ok(r) => parse(r)
       Err(DalRequestErr::Offline(msg)) => return Err(DriveCallErr::Offline(msg))
       Err(DalRequestErr::Dal(e)) => Err(e)
@@ -93,14 +241,21 @@ fn call_drive[T](
     match res {
       Ok(v) => return Ok(v)
       Err(dal::DalError::AuthFailed(401, msg)) => {
-        if !s.refreshed_once {
-          s.refreshed_once = true
-          match refresh_access_token(s.w, s.cfg, s.tokens, cmd=s.cmd) {
-            Ok(nt) => { s.tokens = nt; continue }
-            Err(re) => return Err(refresh_err_to_drive(re))
+        let refresh_res : Result[Unit, DriveCallErr] = s.auth.with_lock(fn(a) {
+          if a.tokens.access_token != used_token { return Ok(()) }
+          if !a.refreshed_once {
+            a.refreshed_once = true
+            match refresh_access_token(s.w, thaw_cli_config(s.cfg), a.tokens, cmd=s.cmd) {
+              Ok(nt) => { a.tokens = nt; return Ok(()) }
+              Err(re) => return Err(refresh_err_to_drive(re))
+            }
           }
+          Err(DriveCallErr::Reauth(401, msg))
+        })
+        match refresh_res {
+          Ok(_) => continue
+          Err(e) => return Err(e)
         }
-        return Err(DriveCallErr::Reauth(401, msg))
       }
       Err(e) =>
       match s.retry.next_delay_ms(attempt, e) {
@@ -120,6 +275,14 @@ fn call_drive[T](
     }
   }
   Err(DriveCallErr::Other("unreachable"))
+}
+
+fn call_drive[T](
+  s : SyncSession,
+  build : (dal::GdriveConfig) -> Result[seep_webdav::HttpRequestSpec, dal::DalError],
+  parse : (seep_webdav::HttpResponseView) -> Result[T, dal::DalError],
+) -> Result[T, DriveCallErr] {
+  call_drive_with_keep(s, None, build, parse)
 }
 
 fn list_all(s : SyncSession, prefix : String) -> Result[Array[(String, dal::GdrivePathEntry)], DriveCallErr] {
@@ -146,16 +309,26 @@ fn list_all(s : SyncSession, prefix : String) -> Result[Array[(String, dal::Gdri
   Err(DriveCallErr::Other("Drive listing exceeded 1000-page safety limit"))
 }
 
+fn read_bytes_with_keep(
+  s : SyncSession,
+  keep : Option[fetch::Keep],
+  fid : String,
+  rng : Option[dal::ByteRange],
+) -> Result[dal::ReadResult, DriveCallErr] {
+  call_drive_with_keep(s, keep, fn(g) { dal::gdrive_read_request(g, fid, rng) }, fn(r) { dal::parse_gdrive_read_response(r, rng, zan_sync_core::MAX_JSONL_BYTES.to_int64()) })
+}
+
 fn read_bytes(s : SyncSession, fid : String, rng : Option[dal::ByteRange]) -> Result[dal::ReadResult, DriveCallErr] {
-  call_drive(s, fn(g) { dal::gdrive_read_request(g, fid, rng) }, fn(r) { dal::parse_gdrive_read_response(r, rng, zan_sync_core::MAX_JSONL_BYTES.to_int64()) })
+  read_bytes_with_keep(s, None, fid, rng)
 }
 
 ///| Shared chunked JSONL reader looping until `res.eof == true`.
 ///| Bounds cumulative bytes by `max_total_bytes` (preventing unbounded memory growth across
 ///| multi-chunk 206 streams), carries partial lines across chunks, and reports `reset_416`
 ///| if an incremental Range read hit HTTP 416.
-fn read_jsonl_lines_chunked(
+fn read_jsonl_lines_chunked_with_keep(
   s : SyncSession,
+  keep : Option[fetch::Keep],
   fid : String,
   start_offset : Int64,
   allow_non_lf_eof : Bool,
@@ -178,7 +351,7 @@ fn read_jsonl_lines_chunked(
         Err(e) => return Err(DriveCallErr::Other(e.to_string()))
       }
     } else { None }
-    let res = match read_bytes(s, fid, rng) {
+    let res = match read_bytes_with_keep(s, keep, fid, rng) {
       Ok(r) => r
       Err(DriveCallErr::InvalidRange(_)) if raw_offset > 0L && retry_416 && !retried_416 => {
         retried_416 = true
@@ -221,8 +394,45 @@ fn read_jsonl_lines_chunked(
   Ok((lines, committed, raw_all))
 }
 
+fn read_jsonl_lines_chunked(
+  s : SyncSession,
+  fid : String,
+  start_offset : Int64,
+  allow_non_lf_eof : Bool,
+  collect_raw : Bool,
+  max_total_bytes : Int,
+  retry_416 : Bool,
+) -> Result[(Array[String], Int64, Bytes), DriveCallErr] {
+  read_jsonl_lines_chunked_with_keep(s, None, fid, start_offset, allow_non_lf_eof, collect_raw, max_total_bytes, retry_416)
+}
+
 fn delete_remote_file(s : SyncSession, fid : String) -> Result[Unit, DriveCallErr] {
   call_drive(s, fn(g) { dal::gdrive_delete_request(g, fid) }, fn(r) { dal::parse_gdrive_delete_response(r) })
+}
+
+fn write_remote_bytes_with_keep(
+  s : SyncSession,
+  keep : Option[fetch::Keep],
+  existing_fid : Option[String],
+  path : String,
+  data : Bytes,
+) -> Result[(String, Option[String]), DriveCallErr] {
+  if zan_sync_core::check_jsonl_size_limit(data.length()) is Err(e) {
+    return Err(DriveCallErr::Other(e))
+  }
+  if existing_fid is Some(fid) && fid.length() > 0 {
+    match call_drive_with_keep(s, keep, fn(g) { dal::gdrive_write_update_request(g, fid, data) }, fn(r) { dal::parse_gdrive_write_response(r) }) {
+      Ok((wr, nfid)) => return Ok((nfid, wr.etag))
+      Err(DriveCallErr::NotFound(_)) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  let bnd = "zansync_" + match rand::random_hex(s.w, 12) {
+    Ok(h) => h
+    Err(e) => return Err(DriveCallErr::Other("CSPRNG failed: " + e.message))
+  }
+  let (wr, cid) = call_drive_with_keep(s, keep, fn(g) { dal::gdrive_write_create_request(g, path, data, bnd) }, fn(r) { dal::parse_gdrive_write_response(r) })?
+  Ok((cid, wr.etag))
 }
 
 fn write_remote_bytes(
@@ -231,57 +441,20 @@ fn write_remote_bytes(
   path : String,
   data : Bytes,
 ) -> Result[(String, Option[String]), DriveCallErr] {
-  if zan_sync_core::check_jsonl_size_limit(data.length()) is Err(e) {
-    return Err(DriveCallErr::Other(e))
-  }
-  if st.file_ids.get(path) is Some(fid) && fid.length() > 0 {
-    match call_drive(s, fn(g) { dal::gdrive_write_update_request(g, fid, data) }, fn(r) { dal::parse_gdrive_write_response(r) }) {
-      Ok((wr, nfid)) => { st.file_ids.set(path, nfid); return Ok((nfid, wr.etag)) }
-      Err(DriveCallErr::NotFound(_)) => { let _ = st.file_ids.remove(path) }
-      Err(e) => return Err(e)
-    }
-  }
-  let bnd = "zansync_" + match rand::random_hex(s.w, 12) {
-    Ok(h) => h
-    Err(e) => return Err(DriveCallErr::Other("CSPRNG failed: " + e.message))
-  }
-  let (wr, cid) = call_drive(s, fn(g) { dal::gdrive_write_create_request(g, path, data, bnd) }, fn(r) { dal::parse_gdrive_write_response(r) })?
-  st.file_ids.set(path, cid)
-  Ok((cid, wr.etag))
-}
-
-///| Upload snapshot file (bounded by 32 MiB) only when confirmed remote `(file_id, version)` + sha256 cache misses.
-fn upload_snapshot_file(
-  s : SyncSession,
-  st : zan_sync_core::SyncStateDoc,
-  remote : Map[String, dal::GdrivePathEntry],
-  path : String,
-  data : Bytes,
-) -> Result[Unit, DriveCallErr] {
-  if zan_sync_core::check_jsonl_size_limit(data.length()) is Err(e) {
-    return Err(DriveCallErr::Other("snapshot " + path + ": " + e))
-  }
-  let digest = crypto::sha256_hex(data)
-  if remote.get(path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
-    let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, digest)
-    if st.content_hashes.get(path) is Some(cached) && cached == expected { return Ok(()) }
-  }
-  let (nfid, ver_opt) = write_remote_bytes(s, st, path, data)?
-  match ver_opt {
-    Some(ver) if ver.length() > 0 => st.content_hashes.set(path, zan_sync_core::content_cache_entry(nfid, ver, digest))
-    _ => { let _ = st.content_hashes.remove(path) }
-  }
-  Ok(())
+  let (nfid, ver) = write_remote_bytes_with_keep(s, None, st.file_ids.get(path), path, data)?
+  st.file_ids.set(path, nfid)
+  Ok((nfid, ver))
 }
 
 ///| Read existing remote JSONL bytes until EOF (`404` -> empty; >32 MiB -> error).
-fn read_existing_append_target(
+fn read_existing_append_target_with_keep(
   s : SyncSession,
-  st : zan_sync_core::SyncStateDoc,
-  remote : Map[String, dal::GdrivePathEntry],
+  keep : Option[fetch::Keep],
+  remote_entry : Option[dal::GdrivePathEntry],
+  known_fid : Option[String],
   path : String,
-) -> Result[Bytes, DriveCallErr] {
-  let fid = match remote.get(path) {
+) -> Result[(Bytes, Option[String]), DriveCallErr] {
+  let fid = match remote_entry {
     Some(e) => {
       if e.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
         return Err(DriveCallErr::Other("remote " + path + " exceeds 32 MiB limit"))
@@ -289,14 +462,14 @@ fn read_existing_append_target(
       e.file_id
     }
     None =>
-    match st.file_ids.get(path) {
+    match known_fid {
       Some(id) if id.length() > 0 => id
-      _ => return Ok(Bytes::new(0))
+      _ => return Ok((Bytes::new(0), None))
     }
   }
-  match read_jsonl_lines_chunked(s, fid, 0L, true, true, zan_sync_core::MAX_JSONL_BYTES, true) {
-    Ok((_, _, raw)) => Ok(raw)
-    Err(DriveCallErr::NotFound(_)) => { let _ = st.file_ids.remove(path); Ok(Bytes::new(0)) }
+  match read_jsonl_lines_chunked_with_keep(s, keep, fid, 0L, true, true, zan_sync_core::MAX_JSONL_BYTES, true) {
+    Ok((_, _, raw)) => Ok((raw, Some(fid)))
+    Err(DriveCallErr::NotFound(_)) => Ok((Bytes::new(0), None))
     Err(e) => Err(e)
   }
 }
@@ -492,24 +665,299 @@ fn merge_duplicate_jsonl(
   }
 }
 
+enum UploadTask {
+  Snap(String, String, String, Option[String], Int)
+  Bucket(String, Option[dal::GdrivePathEntry], Option[String], String, String)
+  Dels(String, Option[dal::GdrivePathEntry], Option[String], String, String)
+}
+
+enum UploadOutcome {
+  SnapDone(String, CachedMeta, Option[String], Int)
+  BucketDone(String, CachedMeta, String, Int64, Option[String])
+  DelsDone(String, CachedMeta, String, Option[String])
+}
+
+fn parse_visits_from_jsonl(raw : Bytes, path : String) -> Result[(Array[zan_sync_core::HistoryVisit], Int64), DriveCallErr] {
+  match zan_sync_core::parse_strict_jsonl_visits_incremental(raw, 0L) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(DriveCallErr::Other("corrupt " + path + ": " + e))
+  }
+}
+
+fn parse_deletes_from_jsonl(raw : Bytes, path : String) -> Result[Array[zan_sync_core::HistoryDelete], DriveCallErr] {
+  let (lns, _) = zan_sync_core::parse_jsonl_incremental(raw, 0L)
+  let out : Array[zan_sync_core::HistoryDelete] = []
+  for ln in lns {
+    match zan_sync_core::parse_strict_history_delete(ln) {
+      Ok(d) => out.push(d)
+      Err(e) => return Err(DriveCallErr::Other("corrupt " + path + ": " + e))
+    }
+  }
+  Ok(out)
+}
+
+fn execute_upload_task(
+  sess : SyncSession,
+  keep : Option[fetch::Keep],
+  task : UploadTask,
+) -> Result[UploadOutcome, DriveCallErr] {
+  match task {
+    UploadTask::Snap(path, data_str, digest, known_fid, kind) => {
+      let data = data_str.to_bytes()
+      let (nfid, ver_opt) = write_remote_bytes_with_keep(sess, keep, known_fid, path, data)?
+      let hash_opt = match ver_opt {
+        Some(ver) if ver.length() > 0 => Some(zan_sync_core::content_cache_entry(nfid, ver, digest))
+        _ => None
+      }
+      Ok(UploadOutcome::SnapDone(path, CachedMeta::{ file_id: nfid, version: ver_opt, size: data.length().to_int64() }, hash_opt, kind))
+    }
+    UploadTask::Bucket(hpath, rem_entry, known_fid, canon_str, canon_digest) => {
+      let canon_bytes = canon_str.to_bytes()
+      let (visits, _) = parse_visits_from_jsonl(canon_bytes, hpath)?
+      let (existing, active_fid) = read_existing_append_target_with_keep(sess, keep, rem_entry, known_fid, hpath)?
+      let (final_bytes, nfid, ver_opt) = match zan_sync_core::append_jsonl_visits(existing, visits) {
+        Ok(Some(combined)) => {
+          if zan_sync_core::check_jsonl_size_limit(combined.length()) is Err(e) { return Err(DriveCallErr::Other(e)) }
+          let (fid, vopt) = write_remote_bytes_with_keep(sess, keep, active_fid, hpath, combined)?
+          (combined, fid, vopt)
+        }
+        Ok(None) => {
+          let fid = match rem_entry {
+            Some(e) => e.file_id
+            None => active_fid.unwrap_or("")
+          }
+          let vopt = match rem_entry {
+            Some(e) => e.version
+            None => None
+          }
+          (existing, fid, vopt)
+        }
+        Err(e) => return Err(DriveCallErr::Other("corrupt remote " + hpath + ": " + e))
+      }
+      let (_, next_c) = parse_visits_from_jsonl(final_bytes, hpath)?
+      let hash_opt = match ver_opt {
+        Some(ver) if ver.length() > 0 && nfid.length() > 0 => {
+          let tag = if bytes_equal(final_bytes, canon_bytes) { "exact:" } else { "sub:" }
+          Some(zan_sync_core::content_cache_entry(nfid, ver, tag + canon_digest))
+        }
+        _ => None
+      }
+      Ok(
+        UploadOutcome::BucketDone(
+          hpath,
+          CachedMeta::{ file_id: nfid, version: ver_opt, size: final_bytes.length().to_int64() },
+          final_bytes.to_string(),
+          next_c,
+          hash_opt,
+        ),
+      )
+    }
+    UploadTask::Dels(dpath, rem_entry, known_fid, canon_str, canon_digest) => {
+      let canon_bytes = canon_str.to_bytes()
+      let deletes = parse_deletes_from_jsonl(canon_bytes, dpath)?
+      let (existing, active_fid) = read_existing_append_target_with_keep(sess, keep, rem_entry, known_fid, dpath)?
+      let (final_bytes, nfid, ver_opt) = match zan_sync_core::append_jsonl_deletes(existing, deletes) {
+        Ok(Some(combined)) => {
+          if zan_sync_core::check_jsonl_size_limit(combined.length()) is Err(e) { return Err(DriveCallErr::Other(e)) }
+          let (fid, vopt) = write_remote_bytes_with_keep(sess, keep, active_fid, dpath, combined)?
+          (combined, fid, vopt)
+        }
+        Ok(None) => {
+          let fid = match rem_entry {
+            Some(e) => e.file_id
+            None => active_fid.unwrap_or("")
+          }
+          let vopt = match rem_entry {
+            Some(e) => e.version
+            None => None
+          }
+          (existing, fid, vopt)
+        }
+        Err(e) => return Err(DriveCallErr::Other("corrupt remote " + dpath + ": " + e))
+      }
+      let _ = parse_deletes_from_jsonl(final_bytes, dpath)?
+      let hash_opt = match ver_opt {
+        Some(ver) if ver.length() > 0 && nfid.length() > 0 => {
+          let tag = if bytes_equal(final_bytes, canon_bytes) { "exact:" } else { "sub:" }
+          Some(zan_sync_core::content_cache_entry(nfid, ver, tag + canon_digest))
+        }
+        _ => None
+      }
+      Ok(
+        UploadOutcome::DelsDone(
+          dpath,
+          CachedMeta::{ file_id: nfid, version: ver_opt, size: final_bytes.length().to_int64() },
+          final_bytes.to_string(),
+          hash_opt,
+        ),
+      )
+    }
+  }
+}
+
+fn apply_upload_checkpoint(
+  w : World,
+  cfg : SyncCliConfig,
+  st : zan_sync_core::SyncStateDoc,
+  dirty : Int,
+  out : UploadOutcome,
+) -> Int {
+  match out {
+    UploadOutcome::SnapDone(path, cm, hash_opt, _) => {
+      if cm.file_id.length() > 0 { st.file_ids.set(path, cm.file_id) }
+      match hash_opt {
+        Some(h) => st.content_hashes.set(path, h)
+        None => { let _ = st.content_hashes.remove(path) }
+      }
+    }
+    UploadOutcome::BucketDone(path, cm, _, _, hash_opt) => {
+      if cm.file_id.length() > 0 { st.file_ids.set(path, cm.file_id) }
+      match hash_opt {
+        Some(h) => st.content_hashes.set(path, h)
+        None => { let _ = st.content_hashes.remove(path) }
+      }
+    }
+    UploadOutcome::DelsDone(path, cm, _, hash_opt) => {
+      if cm.file_id.length() > 0 { st.file_ids.set(path, cm.file_id) }
+      match hash_opt {
+        Some(h) => st.content_hashes.set(path, h)
+        None => { let _ = st.content_hashes.remove(path) }
+      }
+    }
+  }
+  let next_dirty = dirty + 1
+  if next_dirty >= CHECKPOINT_BATCH_SIZE {
+    let _ = save_state_file(w, cfg, st)
+    0
+  } else {
+    next_dirty
+  }
+}
+
 fn upload_all_outbox(
   sess : SyncSession,
+  cfg : SyncCliConfig,
   st : zan_sync_core::SyncStateDoc,
   remote : Map[String, dal::GdrivePathEntry],
   own_pfx : String,
   ob : zan_sync_core::OutboxDoc,
-) -> Result[Unit, DriveCallErr] {
-  let sc = sess.cfg.enabled_scopes
+) -> Result[Step2Cache, DriveCallErr] {
+  let sc = cfg.enabled_scopes
   let plat = os::os_name()
+  let cache = new_step2_cache()
+  let tasks : Array[UploadTask] = []
+
   let meta = match ob.meta {
     Some(m) => zan_sync_core::DeviceMeta::{ ..m, device_id: st.device_id, platform: if m.platform.length() > 0 { m.platform } else { plat } }
     None => zan_sync_core::DeviceMeta::{ schema_version: 1, device_id: st.device_id, device_name: "Zan", platform: plat, app_version: "0.0.0", updated_at_ms: clock_now_ms(sess.w), extra: [] }
   }
-  upload_snapshot_file(sess, st, remote, own_pfx + "meta.json", zan_sync_core::stringify_device_meta(meta).to_bytes())?
+  let meta_path = own_pfx + "meta.json"
+  let meta_str = zan_sync_core::stringify_device_meta(meta)
+  let meta_bytes = meta_str.to_bytes()
+  if zan_sync_core::check_jsonl_size_limit(meta_bytes.length()) is Err(e) {
+    return Err(DriveCallErr::Other("snapshot " + meta_path + ": " + e))
+  }
+  let meta_digest = crypto::sha256_hex(meta_bytes)
+  let mut meta_cached = false
+  if remote.get(meta_path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+    let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, meta_digest)
+    if st.content_hashes.get(meta_path) is Some(c) && c == expected {
+      cache.own_meta = Some((meta_path, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: meta_bytes.length().to_int64() }, meta))
+      meta_cached = true
+    }
+  }
+  if !meta_cached {
+    tasks.push(UploadTask::Snap(meta_path, meta_str, meta_digest, st.file_ids.get(meta_path), 0))
+  }
+
   if sc.tabs && ob.tabs is Some(t) {
     let td = zan_sync_core::TabsDoc::{ ..t, platform: if t.platform.length() > 0 { t.platform } else { plat } }
-    upload_snapshot_file(sess, st, remote, own_pfx + "tabs.json", zan_sync_core::stringify_tabs_doc(td).to_bytes())?
+    let tpath = own_pfx + "tabs.json"
+    let tstr = zan_sync_core::stringify_tabs_doc(td)
+    let tbytes = tstr.to_bytes()
+    if zan_sync_core::check_jsonl_size_limit(tbytes.length()) is Err(e) {
+      return Err(DriveCallErr::Other("snapshot " + tpath + ": " + e))
+    }
+    let tdigest = crypto::sha256_hex(tbytes)
+    let mut tcached = false
+    if remote.get(tpath) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+      let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, tdigest)
+      if st.content_hashes.get(tpath) is Some(c) && c == expected { tcached = true }
+    }
+    if !tcached {
+      tasks.push(UploadTask::Snap(tpath, tstr, tdigest, st.file_ids.get(tpath), 1))
+    }
   }
+
+  let mut own_spaces_doc : Option[zan_sync_core::SpacesDoc] = None
+  if sc.spaces && ob.spaces is Some(sp) {
+    own_spaces_doc = Some(sp)
+    let spath = own_pfx + "spaces.json"
+    let sstr = zan_sync_core::stringify_spaces_doc(sp)
+    let sbytes = sstr.to_bytes()
+    if zan_sync_core::check_jsonl_size_limit(sbytes.length()) is Err(e) {
+      return Err(DriveCallErr::Other("snapshot " + spath + ": " + e))
+    }
+    let sdigest = crypto::sha256_hex(sbytes)
+    let mut scached = false
+    if remote.get(spath) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+      let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, sdigest)
+      if st.content_hashes.get(spath) is Some(c) && c == expected {
+        cache.own_spaces = Some((spath, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: sbytes.length().to_int64() }, sp))
+        scached = true
+      }
+    }
+    if !scached {
+      tasks.push(UploadTask::Snap(spath, sstr, sdigest, st.file_ids.get(spath), 2))
+    }
+  }
+
+  let mut own_bookmarks_doc : Option[zan_sync_core::BookmarksDoc] = None
+  if sc.bookmarks && ob.bookmarks is Some(bm) {
+    own_bookmarks_doc = Some(bm)
+    let bpath = own_pfx + "bookmarks.json"
+    let bstr = zan_sync_core::stringify_bookmarks_doc(bm)
+    let bbytes = bstr.to_bytes()
+    if zan_sync_core::check_jsonl_size_limit(bbytes.length()) is Err(e) {
+      return Err(DriveCallErr::Other("snapshot " + bpath + ": " + e))
+    }
+    let bdigest = crypto::sha256_hex(bbytes)
+    let mut bcached = false
+    if remote.get(bpath) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+      let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, bdigest)
+      if st.content_hashes.get(bpath) is Some(c) && c == expected {
+        cache.own_bookmarks = Some((bpath, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: bbytes.length().to_int64() }, bm))
+        bcached = true
+      }
+    }
+    if !bcached {
+      tasks.push(UploadTask::Snap(bpath, bstr, bdigest, st.file_ids.get(bpath), 3))
+    }
+  }
+
+  let mut own_extensions_doc : Option[zan_sync_core::ExtensionsDoc] = None
+  if sc.extensions && ob.extensions is Some(ex) {
+    own_extensions_doc = Some(ex)
+    let epath = own_pfx + "extensions.json"
+    let estr = zan_sync_core::stringify_extensions_doc(ex)
+    let ebytes = estr.to_bytes()
+    if zan_sync_core::check_jsonl_size_limit(ebytes.length()) is Err(e) {
+      return Err(DriveCallErr::Other("snapshot " + epath + ": " + e))
+    }
+    let edigest = crypto::sha256_hex(ebytes)
+    let mut ecached = false
+    if remote.get(epath) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+      let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, edigest)
+      if st.content_hashes.get(epath) is Some(c) && c == expected {
+        cache.own_extensions = Some((epath, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: ebytes.length().to_int64() }, ex))
+        ecached = true
+      }
+    }
+    if !ecached {
+      tasks.push(UploadTask::Snap(epath, estr, edigest, st.file_ids.get(epath), 4))
+    }
+  }
+
   if sc.history {
     let buckets : Map[String, Array[zan_sync_core::HistoryVisit]] = Map::new()
     for v in ob.history_visits {
@@ -525,40 +973,148 @@ fn upload_all_outbox(
     for b in bkeys {
       if buckets.get(b) is Some(visits) {
         let hpath = own_pfx + "history/" + b + ".jsonl"
-        let existing = read_existing_append_target(sess, st, remote, hpath)?
-        match zan_sync_core::append_jsonl_visits(existing, visits) {
-          Ok(Some(combined)) => {
-            if zan_sync_core::check_jsonl_size_limit(combined.length()) is Err(e) { return Err(DriveCallErr::Other(e)) }
-            let _ = write_remote_bytes(sess, st, hpath, combined)?
+        let canon_bytes = match zan_sync_core::append_jsonl_visits(Bytes::new(0), visits) {
+          Ok(Some(cb)) => cb
+          Ok(None) => continue
+          Err(e) => return Err(DriveCallErr::Other("invalid outbox " + hpath + ": " + e))
+        }
+        let canon_digest = crypto::sha256_hex(canon_bytes)
+        let rem_entry = remote.get(hpath)
+        let mut hcached = false
+        if rem_entry is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+          if st.content_hashes.get(hpath) is Some(c) {
+            let exp_exact = zan_sync_core::content_cache_entry(entry.file_id, ver, "exact:" + canon_digest)
+            let exp_sub = zan_sync_core::content_cache_entry(entry.file_id, ver, "sub:" + canon_digest)
+            if c == exp_exact {
+              let (pv, nc) = parse_visits_from_jsonl(canon_bytes, hpath)?
+              cache.buckets.set(
+                hpath,
+                UploadedBucket::{
+                  meta: CachedMeta::{ file_id: entry.file_id, version: entry.version, size: canon_bytes.length().to_int64() },
+                  visits: pv,
+                  cursor: nc,
+                },
+              )
+              hcached = true
+            } else if c == exp_sub {
+              hcached = true
+            }
           }
-          Ok(None) => ()
-          Err(e) => return Err(DriveCallErr::Other("corrupt remote " + hpath + ": " + e))
+        }
+        if !hcached {
+          tasks.push(UploadTask::Bucket(hpath, rem_entry, st.file_ids.get(hpath), canon_bytes.to_string(), canon_digest))
         }
       }
     }
     if !ob.history_deletes.is_empty() {
       let dpath = own_pfx + "deletes.jsonl"
-      let existing = read_existing_append_target(sess, st, remote, dpath)?
-      match zan_sync_core::append_jsonl_deletes(existing, ob.history_deletes) {
-        Ok(Some(combined)) => {
-          if zan_sync_core::check_jsonl_size_limit(combined.length()) is Err(e) { return Err(DriveCallErr::Other(e)) }
-          let _ = write_remote_bytes(sess, st, dpath, combined)?
+      let canon_bytes = match zan_sync_core::append_jsonl_deletes(Bytes::new(0), ob.history_deletes) {
+        Ok(Some(cb)) => cb
+        Ok(None) => Bytes::new(0)
+        Err(e) => return Err(DriveCallErr::Other("invalid outbox " + dpath + ": " + e))
+      }
+      if canon_bytes.length() > 0 {
+        let canon_digest = crypto::sha256_hex(canon_bytes)
+        let rem_entry = remote.get(dpath)
+        let mut dcached = false
+        if rem_entry is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+          if st.content_hashes.get(dpath) is Some(c) {
+            let exp_exact = zan_sync_core::content_cache_entry(entry.file_id, ver, "exact:" + canon_digest)
+            let exp_sub = zan_sync_core::content_cache_entry(entry.file_id, ver, "sub:" + canon_digest)
+            if c == exp_exact {
+              let pd = parse_deletes_from_jsonl(canon_bytes, dpath)?
+              cache.own_deletes = Some((dpath, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: canon_bytes.length().to_int64() }, pd))
+              dcached = true
+            } else if c == exp_sub {
+              dcached = true
+            }
+          }
         }
-        Ok(None) => ()
-        Err(e) => return Err(DriveCallErr::Other("corrupt remote " + dpath + ": " + e))
+        if !dcached {
+          tasks.push(UploadTask::Dels(dpath, rem_entry, st.file_ids.get(dpath), canon_bytes.to_string(), canon_digest))
+        }
       }
     }
   }
-  if sc.spaces && ob.spaces is Some(sp) {
-    upload_snapshot_file(sess, st, remote, own_pfx + "spaces.json", zan_sync_core::stringify_spaces_doc(sp).to_bytes())?
+
+  let n_tasks = tasks.length()
+  if n_tasks == 0 { return Ok(cache) }
+
+  let results : Array[Option[Result[UploadOutcome, DriveCallErr]]] = []
+  for _i = 0; _i < n_tasks; _i = _i + 1 { results.push(None) }
+  let mut dirty = 0
+
+  if n_tasks == 1 {
+    let keep = fetch::keep_new(KEEP_IDLE_MS)
+    let r = execute_upload_task(sess, Some(keep), tasks[0])
+    fetch::keep_close(keep)
+    if r is Ok(out) { dirty = apply_upload_checkpoint(sess.w, cfg, st, dirty, out) }
+    results[0] = Some(r)
+  } else {
+    let n_workers = if n_tasks < SYNC_DRIVE_CONCURRENCY { n_tasks } else { SYNC_DRIVE_CONCURRENCY }
+    let task_ch : Channel[Option[(Int, UploadTask)]] = Channel::new(n_tasks + n_workers)
+    let res_ch : Channel[Option[(Int, Result[UploadOutcome, DriveCallErr])]] = Channel::new(n_tasks + n_workers)
+    for i = 0; i < n_tasks; i = i + 1 { let _ = task_ch.send(Some((i, tasks[i]))) }
+    for _w = 0; _w < n_workers; _w = _w + 1 { let _ = task_ch.send(None) }
+    let abort = AtomicInt::new(0)
+    scope(sess.w, fn(s : Scope) -> Unit {
+      for _w = 0; _w < n_workers; _w = _w + 1 {
+        spawn(s, fn() -> Unit {
+          let keep = fetch::keep_new(KEEP_IDLE_MS)
+          while abort.load() == 0 {
+            match task_ch.recv() {
+              Some(Some((idx, task))) => {
+                if abort.load() != 0 { break }
+                let r = execute_upload_task(sess, Some(keep), task)
+                if r is Err(_) { abort.store(1) }
+                let _ = res_ch.send(Some((idx, r)))
+              }
+              _ => break
+            }
+          }
+          fetch::keep_close(keep)
+          let _ = res_ch.send(None)
+        })
+      }
+      let mut finished_workers = 0
+      while finished_workers < n_workers {
+        match res_ch.recv() {
+          Some(Some((idx, r))) => {
+            if r is Ok(out) { dirty = apply_upload_checkpoint(sess.w, cfg, st, dirty, out) }
+            results[idx] = Some(r)
+          }
+          _ => finished_workers = finished_workers + 1
+        }
+      }
+    })
   }
-  if sc.bookmarks && ob.bookmarks is Some(bm) {
-    upload_snapshot_file(sess, st, remote, own_pfx + "bookmarks.json", zan_sync_core::stringify_bookmarks_doc(bm).to_bytes())?
+
+  // Flush any remaining partial checkpoint so an interrupted sync never loses completed uploads.
+  if dirty > 0 {
+    let _ = save_state_file(sess.w, cfg, st)
   }
-  if sc.extensions && ob.extensions is Some(ex) {
-    upload_snapshot_file(sess, st, remote, own_pfx + "extensions.json", zan_sync_core::stringify_extensions_doc(ex).to_bytes())?
+
+  for i = 0; i < n_tasks; i = i + 1 {
+    match results[i] {
+      Some(Err(e)) => return Err(e)
+      Some(Ok(UploadOutcome::SnapDone(path, cm, _, kind))) => {
+        if kind == 0 { cache.own_meta = Some((path, cm, meta)) }
+        else if kind == 2 && own_spaces_doc is Some(sp) { cache.own_spaces = Some((path, cm, sp)) }
+        else if kind == 3 && own_bookmarks_doc is Some(bm) { cache.own_bookmarks = Some((path, cm, bm)) }
+        else if kind == 4 && own_extensions_doc is Some(ex) { cache.own_extensions = Some((path, cm, ex)) }
+      }
+      Some(Ok(UploadOutcome::BucketDone(path, cm, final_str, next_c, _))) => {
+        let (pv, _) = parse_visits_from_jsonl(final_str.to_bytes(), path)?
+        cache.buckets.set(path, UploadedBucket::{ meta: cm, visits: pv, cursor: next_c })
+      }
+      Some(Ok(UploadOutcome::DelsDone(path, cm, final_str, _))) => {
+        let pd = parse_deletes_from_jsonl(final_str.to_bytes(), path)?
+        cache.own_deletes = Some((path, cm, pd))
+      }
+      None => ()
+    }
   }
-  Ok(())
+  Ok(cache)
 }
 
 fn parse_retry_after_ms(headers : Array[seep_webdav::HttpHeader]) -> Option[Int64] {
@@ -619,37 +1175,39 @@ fn fetch_about_email_via_drive(sess : SyncSession) -> Result[String, DriveCallEr
 ///| Uses `call_drive` for `/about` so 401 auto-refreshes and 429/5xx persists Retry-After.
 fn verify_account_binding(
   sess : SyncSession,
+  cfg : SyncCliConfig,
   st : zan_sync_core::SyncStateDoc,
   inbox_exists : Bool,
 ) -> Result[zan_sync_core::SyncStateDoc, String] {
-  if sess.tokens.account_email.is_none() {
-    let em = try_drive(sess, st, fetch_about_email_via_drive(sess), stage="account_bind")?
-    sess.tokens = zan_sync_core::OAuthTokens::{ ..sess.tokens, account_email: Some(em) }
-    if save_keyring_tokens(sess.w, sess.cfg, sess.tokens) is Err(e) {
-      return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+  if sess_email(sess).is_none() {
+    let em = try_drive(sess, cfg, st, fetch_about_email_via_drive(sess), stage="account_bind")?
+    let updated_tok = zan_sync_core::OAuthTokens::{ ..sess_tokens(sess), account_email: Some(em) }
+    sess_set_tokens(sess, updated_tok)
+    if save_keyring_tokens(sess.w, cfg, updated_tok) is Err(e) {
+      return Err(fail_local(sess.w, cfg, st, sess_email(sess), e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
     }
   }
-  let cur_email = match sess.tokens.account_email {
+  let cur_email = match sess_email(sess) {
     Some(e) if e.length() > 0 => e
-    _ => return Err(fail_local(sess.w, sess.cfg, st, st.account_email, "cannot confirm signed-in Google account identity", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+    _ => return Err(fail_local(sess.w, cfg, st, st.account_email, "cannot confirm signed-in Google account identity", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
   }
   let has_local = zan_sync_core::has_sync_state(st) || inbox_exists
   if has_local {
     match st.account_email {
-      None => return Err(fail_local(sess.w, sess.cfg, st, None, "existing local sync data has unknown account identity; clear local cache or use a separate --profile", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+      None => return Err(fail_local(sess.w, cfg, st, None, "existing local sync data has unknown account identity; clear local cache or use a separate --profile", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       Some(bound) if !emails_equal_ci(bound, cur_email) =>
-      return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+      return Err(fail_local(sess.w, cfg, st, sess_email(sess), "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       Some(_) => return Ok(st)
     }
   }
   match st.account_email {
     Some(bound) if !emails_equal_ci(bound, cur_email) =>
-    Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+    Err(fail_local(sess.w, cfg, st, sess_email(sess), "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
     Some(_) => Ok(st)
     None => {
       let bound_st = zan_sync_core::SyncStateDoc::{ ..st, account_email: Some(cur_email) }
-      if save_state_file(sess.w, sess.cfg, bound_st) is Err(e) {
-        return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+      if save_state_file(sess.w, cfg, bound_st) is Err(e) {
+        return Err(fail_local(sess.w, cfg, st, sess_email(sess), e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       }
       Ok(bound_st)
     }
@@ -660,38 +1218,24 @@ pub fn run_sync(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   with_sync_lock(w, cfg, fn() { run_sync_locked(w, cfg) })
 }
 
-fn try_drive[T](sess : SyncSession, st : zan_sync_core::SyncStateDoc, res : Result[T, DriveCallErr], stage : String = "drive") -> Result[T, String] {
+fn try_drive[T](sess : SyncSession, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc, res : Result[T, DriveCallErr], stage : String = "drive") -> Result[T, String] {
   match res {
     Ok(v) => Ok(v)
-    Err(e) => Err(fail_drive(sess.w, sess.cfg, st, sess.tokens.account_email, e, cmd=sess.cmd, stage=stage, start_mono_ms=sess.start_mono_ms))
-  }
-}
-
-fn read_remote_doc[T](
-  sess : SyncSession,
-  st : zan_sync_core::SyncStateDoc,
-  path : String,
-  entry : dal::GdrivePathEntry,
-  parse : (String) -> Result[T, String],
-) -> Result[T, String] {
-  if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
-    return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "remote " + path + " exceeds 32 MiB limit", cmd=sess.cmd, stage="download", start_mono_ms=sess.start_mono_ms))
-  }
-  let r = try_drive(sess, st, read_bytes(sess, entry.file_id, None), stage="download")?
-  match parse(r.data.to_string()) {
-    Ok(v) => Ok(v)
-    Err(e) => Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "invalid remote " + path + ": " + e, cmd=sess.cmd, stage="download", start_mono_ms=sess.start_mono_ms))
+    Err(e) => Err(fail_drive(sess.w, cfg, st, sess_email(sess), e, cmd=sess.cmd, stage=stage, start_mono_ms=sess.start_mono_ms))
   }
 }
 
 ///| Read all hour-bucket history files; returns `Ok((visits, cursors, fids, needs_rebuild))`.
-///| When `full_rebuild == false` and any bucket detects a file_id swap, size shrink, or HTTP 416,
-///| returns `needs_rebuild = true` so the caller performs a single clean rebuild from offset 0.
+///| Skips Drive GETs for own freshly uploaded/verified buckets in `step2_cache` whose
+///| `(file_id, version, size)` still matches the authoritative Step 3 listing, and fetches
+///| remaining buckets with bounded concurrency in deterministic sorted order.
 fn read_history_buckets(
   sess : SyncSession,
+  cfg : SyncCliConfig,
   st : zan_sync_core::SyncStateDoc,
   paths : Array[String],
   active : Map[String, dal::GdrivePathEntry],
+  step2_cache : Step2Cache,
   prev_inbox : Option[zan_sync_core::InboxDoc],
   in_cursors : Map[String, Int64],
   in_fids : Map[String, String],
@@ -708,6 +1252,7 @@ fn read_history_buckets(
   if had_seed && prev_inbox is Some(prev) {
     for v in prev.history_visits { visits.push(v) }
   }
+  let to_fetch : Array[(String, String, Int64)] = []
   for p in paths {
     let entry = match active.get(p) { Some(e) => e, None => continue }
     if !p.starts_with("v1/devices/") { continue }
@@ -717,7 +1262,7 @@ fn read_history_buckets(
     let rel = rest.slice(sl + 1, rest.length())
     if !is_hour_bucket_rel_path(rel) { continue }
     if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
-      return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "remote " + p + " exceeds 32 MiB limit"))
+      return Err(fail_local(sess.w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit"))
     }
     let prev_fid = fids.get(p).unwrap_or("")
     let mut cur = cursors.get(p).unwrap_or(0L)
@@ -732,19 +1277,92 @@ fn read_history_buckets(
         continue
       }
     }
-    let (lns, next_c, _) = match read_jsonl_lines_chunked(sess, entry.file_id, cur, false, false, zan_sync_core::MAX_JSONL_BYTES, !had_seed) {
-      Ok(v) => v
-      Err(DriveCallErr::InvalidRange(_)) if had_seed => return Ok(([], Map::new(), Map::new(), true))
-      Err(e) => return Err(fail_drive(sess.w, sess.cfg, st, sess.tokens.account_email, e))
+    if step2_cache.buckets.get(p) is Some(ub) && matches_cached_entry(entry, ub.meta) {
+      for v in ub.visits { visits.push(v) }
+      cursors.set(p, ub.cursor)
+      fids.set(p, entry.file_id)
+      continue
     }
-    for ln in lns {
-      match zan_sync_core::parse_strict_history_visit(ln) {
-        Ok(v) => visits.push(v)
-        Err(e) => return Err(fail_local(sess.w, sess.cfg, st, sess.tokens.account_email, "invalid remote " + p + ": " + e))
+    to_fetch.push((p, entry.file_id, cur))
+  }
+
+  let n_fetch = to_fetch.length()
+  if n_fetch == 0 { return Ok((visits, cursors, fids, false)) }
+
+  let fetched : Array[Option[Result[(String, Int64), DriveCallErr]]] = []
+  for _i = 0; _i < n_fetch; _i = _i + 1 { fetched.push(None) }
+
+  if n_fetch == 1 {
+    let (_, fid, cur) = to_fetch[0]
+    let keep = fetch::keep_new(KEEP_IDLE_MS)
+    let r = match read_jsonl_lines_chunked_with_keep(sess, Some(keep), fid, cur, false, false, zan_sync_core::MAX_JSONL_BYTES, !had_seed) {
+      Ok((lns, nc, _)) => Ok((lns.join("\n"), nc))
+      Err(e) => Err(e)
+    }
+    fetch::keep_close(keep)
+    fetched[0] = Some(r)
+  } else {
+    let n_workers = if n_fetch < SYNC_DRIVE_CONCURRENCY { n_fetch } else { SYNC_DRIVE_CONCURRENCY }
+    let task_ch : Channel[Option[(Int, String, Int64)]] = Channel::new(n_fetch + n_workers)
+    let res_ch : Channel[Option[(Int, Result[(String, Int64), DriveCallErr])]] = Channel::new(n_fetch + n_workers)
+    for i = 0; i < n_fetch; i = i + 1 {
+      let (_, fid, cur) = to_fetch[i]
+      let _ = task_ch.send(Some((i, fid, cur)))
+    }
+    for _w = 0; _w < n_workers; _w = _w + 1 { let _ = task_ch.send(None) }
+    let abort = AtomicInt::new(0)
+    let retry_416 = !had_seed
+    scope(sess.w, fn(s : Scope) -> Unit {
+      for _w = 0; _w < n_workers; _w = _w + 1 {
+        spawn(s, fn() -> Unit {
+          let keep = fetch::keep_new(KEEP_IDLE_MS)
+          while abort.load() == 0 {
+            match task_ch.recv() {
+              Some(Some((idx, fid, cur))) => {
+                if abort.load() != 0 { break }
+                let r = match read_jsonl_lines_chunked_with_keep(sess, Some(keep), fid, cur, false, false, zan_sync_core::MAX_JSONL_BYTES, retry_416) {
+                  Ok((lns, nc, _)) => Ok((lns.join("\n"), nc))
+                  Err(e) => Err(e)
+                }
+                if r is Err(_) { abort.store(1) }
+                let _ = res_ch.send(Some((idx, r)))
+              }
+              _ => break
+            }
+          }
+          fetch::keep_close(keep)
+          let _ = res_ch.send(None)
+        })
+      }
+      let mut finished_workers = 0
+      while finished_workers < n_workers {
+        match res_ch.recv() {
+          Some(Some((idx, r))) => fetched[idx] = Some(r)
+          _ => finished_workers = finished_workers + 1
+        }
+      }
+    })
+  }
+
+  for i = 0; i < n_fetch; i = i + 1 {
+    let (p, fid, _) = to_fetch[i]
+    let (joined_lns, next_c) = match fetched[i] {
+      Some(Ok(v)) => v
+      Some(Err(DriveCallErr::InvalidRange(_))) if had_seed => return Ok(([], Map::new(), Map::new(), true))
+      Some(Err(e)) => return Err(fail_drive(sess.w, cfg, st, sess_email(sess), e))
+      None => continue
+    }
+    if joined_lns.length() > 0 {
+      for ln in joined_lns.split("\n") {
+        if ln.length() == 0 { continue }
+        match zan_sync_core::parse_strict_history_visit(ln) {
+          Ok(v) => visits.push(v)
+          Err(e) => return Err(fail_local(sess.w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e))
+        }
       }
     }
     cursors.set(p, next_c)
-    fids.set(p, entry.file_id)
+    fids.set(p, fid)
   }
   Ok((visits, cursors, fids, false))
 }
@@ -820,10 +1438,10 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     }
   }
 
-  let sess = SyncSession::{ w, cfg, cmd: "sync", start_mono_ms: start_mono, tokens, refreshed_once: refreshed, retry: dal::RetryPolicy::default() }
-  st = verify_account_binding(sess, st, inbox_exists)?
+  let sess = new_sync_session(w, cfg, "sync", start_mono, tokens, refreshed)
+  st = verify_account_binding(sess, cfg, st, inbox_exists)?
 
-  let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Syncing, zan_sync_core::status_message_syncing(), sess.tokens.account_email, 0L)?
+  let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Syncing, zan_sync_core::status_message_syncing(), sess_email(sess), 0L)?
 
   // 0) Read, strictly validate, and parse local outbox.json BEFORE any Drive mutations (including dup cleanup).
   let sc = cfg.enabled_scopes
@@ -831,25 +1449,25 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     Ok(Some(oraw)) => {
       if sc.history {
         if zan_sync_core::validate_outbox_history_raw(oraw) is Err(e) {
-          return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
+          return Err(fail_local(w, cfg, st, sess_email(sess), "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
         }
       }
       match zan_sync_core::parse_outbox_doc(oraw) {
         Ok(v) => {
-          if zan_sync_core::check_outbox_account_email(v, sess.tokens.account_email) is Err(e) {
-            return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
+          if zan_sync_core::check_outbox_account_email(v, sess_email(sess)) is Err(e) {
+            return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
           }
           Some(v)
         }
-        Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
+        Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
       }
     }
     Ok(None) => None
-    Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
+    Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
   }
 
   // 1) List & deduplicate enabled own files in appDataFolder (merge unique JSONL before deleting obs).
-  let listed = try_drive(sess, st, list_all(sess, "v1/devices"))?
+  let listed = try_drive(sess, cfg, st, list_all(sess, "v1/devices"))?
   let grouped = group_by_path(listed)
   let own_pfx = "v1/devices/" + st.device_id + "/"
   let remote_canonical : Map[String, dal::GdrivePathEntry] = Map::new()
@@ -866,23 +1484,24 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
           if is_del || is_hist {
             let obs_entries : Array[dal::GdrivePathEntry] = []
             for e in arr { if e.file_id != win.file_id { obs_entries.push(e) } }
-            let updated_win = try_drive(sess, st, merge_duplicate_jsonl(sess, st, p, is_del, win, obs_entries))?
+            let updated_win = try_drive(sess, cfg, st, merge_duplicate_jsonl(sess, st, p, is_del, win, obs_entries))?
             remote_canonical.set(p, updated_win)
             st.file_ids.set(p, updated_win.file_id)
           }
-          for oid in obs { try_drive(sess, st, delete_remote_file(sess, oid))? }
+          for oid in obs { try_drive(sess, cfg, st, delete_remote_file(sess, oid))? }
         }
       }
     }
   }
 
-  // 2) Upload local outbox changes for enabled scopes.
-  if parsed_outbox is Some(ob) {
-    try_drive(sess, st, upload_all_outbox(sess, st, remote_canonical, own_pfx, ob))?
+  // 2) Upload local outbox changes for enabled scopes (bounded concurrency + incremental checkpoints).
+  let step2_cache = match parsed_outbox {
+    Some(ob) => try_drive(sess, cfg, st, upload_all_outbox(sess, cfg, st, remote_canonical, own_pfx, ob))?
+    None => new_step2_cache()
   }
 
-  // 3) Re-list & merge all devices into inbox.json using staged cursors.
-  let fresh = try_drive(sess, st, list_all(sess, "v1/devices"))?
+  // 3) Re-list & merge all devices into inbox.json using staged cursors and Step 2 in-memory cache.
+  let fresh = try_drive(sess, cfg, st, list_all(sess, "v1/devices"))?
   let fg = group_by_path(fresh)
   let paths : Array[String] = []
   let active : Map[String, dal::GdrivePathEntry] = Map::new()
@@ -903,9 +1522,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
 
   // Read history hour buckets first (with automatic single clean rebuild on any cursor invalidation).
   let (all_visits, staged_cursors, staged_fids) = if sc.history {
-    let (v1, c1, f1, rebuild) = read_history_buckets(sess, st, paths, active, prev_inbox, init_cursors, init_fids, false)?
+    let (v1, c1, f1, rebuild) = read_history_buckets(sess, cfg, st, paths, active, step2_cache, prev_inbox, init_cursors, init_fids, false)?
     if rebuild {
-      let (v2, c2, f2, _) = read_history_buckets(sess, st, paths, active, None, Map::new(), Map::new(), true)?
+      let (v2, c2, f2, _) = read_history_buckets(sess, cfg, st, paths, active, step2_cache, None, Map::new(), Map::new(), true)?
       (v2, c2, f2)
     } else {
       (v1, c1, f1)
@@ -914,6 +1533,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     ([], init_cursors, init_fids)
   }
 
+  // Collect remote non-history docs that are not satisfied by Step 2 in-memory cache.
+  // kind: 0=meta, 1=tabs, 2=deletes, 3=spaces, 4=bookmarks, 5=extensions
+  let doc_tasks : Array[(String, String, dal::GdrivePathEntry, Int)] = []
   for p in paths {
     let entry = match active.get(p) { Some(e) => e, None => continue }
     if !p.starts_with("v1/devices/") { continue }
@@ -924,26 +1546,162 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let rel = rest.slice(sl + 1, rest.length())
 
     if rel == "meta.json" {
-      metas.set(dev, read_remote_doc(sess, st, p, entry, zan_sync_core::parse_device_meta)?)
-    } else if rel == "tabs.json" && sc.tabs && dev != st.device_id {
-      tabs_map.set(dev, read_remote_doc(sess, st, p, entry, zan_sync_core::parse_tabs_doc)?)
-    } else if rel == "deletes.jsonl" && sc.history {
-      if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
-        return Err(fail_local(w, cfg, st, sess.tokens.account_email, "remote " + p + " exceeds 32 MiB limit"))
+      if step2_cache.own_meta is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
+        metas.set(dev, doc)
+      } else {
+        doc_tasks.push((p, dev, entry, 0))
       }
-      let (lns, _, _) = try_drive(sess, st, read_jsonl_lines_chunked(sess, entry.file_id, 0L, true, false, zan_sync_core::MAX_JSONL_BYTES, true))?
-      for ln in lns {
-        match zan_sync_core::parse_strict_history_delete(ln) {
-          Ok(d) => all_deletes.push(d)
-          Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid remote " + p + ": " + e))
+    } else if rel == "tabs.json" && sc.tabs && dev != st.device_id {
+      doc_tasks.push((p, dev, entry, 1))
+    } else if rel == "deletes.jsonl" && sc.history {
+      if step2_cache.own_deletes is Some((cp, cm, dels)) && cp == p && matches_cached_entry(entry, cm) {
+        for d in dels { all_deletes.push(d) }
+      } else {
+        if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
+          return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit"))
         }
+        doc_tasks.push((p, dev, entry, 2))
       }
     } else if rel == "spaces.json" && sc.spaces {
-      sp_src.push((dev, read_remote_doc(sess, st, p, entry, zan_sync_core::parse_spaces_doc)?))
+      if step2_cache.own_spaces is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
+        sp_src.push((dev, doc))
+      } else {
+        doc_tasks.push((p, dev, entry, 3))
+      }
     } else if rel == "bookmarks.json" && sc.bookmarks {
-      bm_src.push((dev, read_remote_doc(sess, st, p, entry, zan_sync_core::parse_bookmarks_doc)?))
+      if step2_cache.own_bookmarks is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
+        bm_src.push((dev, doc))
+      } else {
+        doc_tasks.push((p, dev, entry, 4))
+      }
     } else if rel == "extensions.json" && sc.extensions {
-      ex_src.push((dev, read_remote_doc(sess, st, p, entry, zan_sync_core::parse_extensions_doc)?))
+      if step2_cache.own_extensions is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
+        ex_src.push((dev, doc))
+      } else {
+        doc_tasks.push((p, dev, entry, 5))
+      }
+    }
+  }
+
+  for dt in doc_tasks {
+    let (p, _, entry, kind) = dt
+    if kind != 2 && entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
+      return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit", cmd="sync", stage="download", start_mono_ms=start_mono))
+    }
+  }
+
+  let n_docs = doc_tasks.length()
+  if n_docs > 0 {
+    let doc_raws : Array[Option[Result[String, DriveCallErr]]] = []
+    for _i = 0; _i < n_docs; _i = _i + 1 { doc_raws.push(None) }
+    if n_docs == 1 {
+      let (_, _, entry, kind) = doc_tasks[0]
+      let keep = fetch::keep_new(KEEP_IDLE_MS)
+      let r = if kind == 2 {
+        match read_jsonl_lines_chunked_with_keep(sess, Some(keep), entry.file_id, 0L, true, false, zan_sync_core::MAX_JSONL_BYTES, true) {
+          Ok((lns, _, _)) => Ok(lns.join("\n"))
+          Err(e) => Err(e)
+        }
+      } else {
+        match read_bytes_with_keep(sess, Some(keep), entry.file_id, None) {
+          Ok(rr) => Ok(rr.data.to_string())
+          Err(e) => Err(e)
+        }
+      }
+      fetch::keep_close(keep)
+      doc_raws[0] = Some(r)
+    } else {
+      let n_workers = if n_docs < SYNC_DRIVE_CONCURRENCY { n_docs } else { SYNC_DRIVE_CONCURRENCY }
+      let task_ch : Channel[Option[(Int, String, Int)]] = Channel::new(n_docs + n_workers)
+      let res_ch : Channel[Option[(Int, Result[String, DriveCallErr])]] = Channel::new(n_docs + n_workers)
+      for i = 0; i < n_docs; i = i + 1 {
+        let (_, _, entry, kind) = doc_tasks[i]
+        let _ = task_ch.send(Some((i, entry.file_id, kind)))
+      }
+      for _w = 0; _w < n_workers; _w = _w + 1 { let _ = task_ch.send(None) }
+      let abort = AtomicInt::new(0)
+      scope(sess.w, fn(s : Scope) -> Unit {
+        for _w = 0; _w < n_workers; _w = _w + 1 {
+          spawn(s, fn() -> Unit {
+            let keep = fetch::keep_new(KEEP_IDLE_MS)
+            while abort.load() == 0 {
+              match task_ch.recv() {
+                Some(Some((idx, fid, kind))) => {
+                  if abort.load() != 0 { break }
+                  let r = if kind == 2 {
+                    match read_jsonl_lines_chunked_with_keep(sess, Some(keep), fid, 0L, true, false, zan_sync_core::MAX_JSONL_BYTES, true) {
+                      Ok((lns, _, _)) => Ok(lns.join("\n"))
+                      Err(e) => Err(e)
+                    }
+                  } else {
+                    match read_bytes_with_keep(sess, Some(keep), fid, None) {
+                      Ok(rr) => Ok(rr.data.to_string())
+                      Err(e) => Err(e)
+                    }
+                  }
+                  if r is Err(_) { abort.store(1) }
+                  let _ = res_ch.send(Some((idx, r)))
+                }
+                _ => break
+              }
+            }
+            fetch::keep_close(keep)
+            let _ = res_ch.send(None)
+          })
+        }
+        let mut finished_workers = 0
+        while finished_workers < n_workers {
+          match res_ch.recv() {
+            Some(Some((idx, r))) => doc_raws[idx] = Some(r)
+            _ => finished_workers = finished_workers + 1
+          }
+        }
+      })
+    }
+
+    for i = 0; i < n_docs; i = i + 1 {
+      let (p, dev, _, kind) = doc_tasks[i]
+      let raw_text = match doc_raws[i] {
+        Some(Ok(v)) => v
+        Some(Err(e)) => return Err(fail_drive(sess.w, cfg, st, sess_email(sess), e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        None => continue
+      }
+      if kind == 0 {
+        match zan_sync_core::parse_device_meta(raw_text) {
+          Ok(v) => metas.set(dev, v)
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        }
+      } else if kind == 1 {
+        match zan_sync_core::parse_tabs_doc(raw_text) {
+          Ok(v) => tabs_map.set(dev, v)
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        }
+      } else if kind == 2 {
+        if raw_text.length() > 0 {
+          for ln in raw_text.split("\n") {
+            if ln.length() == 0 { continue }
+            match zan_sync_core::parse_strict_history_delete(ln) {
+              Ok(d) => all_deletes.push(d)
+              Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e))
+            }
+          }
+        }
+      } else if kind == 3 {
+        match zan_sync_core::parse_spaces_doc(raw_text) {
+          Ok(v) => sp_src.push((dev, v))
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        }
+      } else if kind == 4 {
+        match zan_sync_core::parse_bookmarks_doc(raw_text) {
+          Ok(v) => bm_src.push((dev, v))
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        }
+      } else if kind == 5 {
+        match zan_sync_core::parse_extensions_doc(raw_text) {
+          Ok(v) => ex_src.push((dev, v))
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        }
+      }
     }
   }
 
@@ -980,11 +1738,11 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     },
   )
   if zan_sync_core::json_contains_secret_keys(inbox_j) {
-    return Err(fail_local(w, cfg, st, sess.tokens.account_email, "refusing to write inbox.json with secrets"))
+    return Err(fail_local(w, cfg, st, sess_email(sess), "refusing to write inbox.json with secrets"))
   }
   // Atomic commit order: inbox.json first, then state.json with staged cursors, then status.json.
   if atomic_write_text(w, inbox_path, json::stringify(inbox_j) + "\n") is Err(e) {
-    return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="commit", start_mono_ms=start_mono))
+    return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
   let committed = zan_sync_core::SyncStateDoc::{
     ..st,
@@ -995,9 +1753,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     consecutive_failures: 0,
   }
   if save_state_file(w, cfg, committed) is Err(e) {
-    return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="commit", start_mono_ms=start_mono))
+    return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
-  let final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess.tokens.account_email, 0L)?
+  let final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess_email(sess), 0L)?
   log_sync_event(w, cfg, "sync", "done", DiagOutcome::Ok, http=200, count=paths.length(), dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
   Ok(zan_sync_core::stringify_status(final_st) + "\n")
 }
@@ -1048,10 +1806,10 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   }
   let inbox_path = sync_path(cfg, "inbox.json")
   let inbox_exists = stat_file_exists(w, inbox_path)?
-  let sess = SyncSession::{ w, cfg, cmd: "delete-remote", start_mono_ms: start_mono, tokens, refreshed_once: refreshed, retry: dal::RetryPolicy::default() }
-  st = verify_account_binding(sess, st, inbox_exists)?
+  let sess = new_sync_session(w, cfg, "delete-remote", start_mono, tokens, refreshed)
+  st = verify_account_binding(sess, cfg, st, inbox_exists)?
   if cfg.expected_email is Some(exp) {
-    let live_email = try_drive(sess, st, fetch_about_email_via_drive(sess), stage="account_bind")?
+    let live_email = try_drive(sess, cfg, st, fetch_about_email_via_drive(sess), stage="account_bind")?
     if live_email.length() == 0 || !emails_equal_ci(live_email, exp) {
       return Err(fail_account_changed(w, cfg, st, start_mono))
     }
@@ -1060,10 +1818,10 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
     }
   }
 
-  let listed = try_drive(sess, st, list_all(sess, "v1"), stage="delete_files")?
+  let listed = try_drive(sess, cfg, st, list_all(sess, "v1"), stage="delete_files")?
   for it in listed {
     let (_, e) = it
-    try_drive(sess, st, delete_remote_file(sess, e.file_id), stage="delete_files")?
+    try_drive(sess, cfg, st, delete_remote_file(sess, e.file_id), stage="delete_files")?
   }
   delete_keyring_checked(w, cfg)?
   finalize_delete_remote_local_cleanup(w, cfg, st, inbox_path, listed.length(), start_mono)

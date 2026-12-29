@@ -44,6 +44,8 @@ class MockGoogleState:
         self.force_429_exact_name = None
         self.force_about_429_retry_after = None
         self.force_patch_500_name = None
+        self.fail_after_n_posts = None
+        self.post_count = 0
         self.max_chunk_bytes = None
         self.token_expires_in = 3600
 
@@ -197,6 +199,15 @@ def make_handler(state: MockGoogleState):
                     state.drive_requests.append(("POST", self.path))
                 if self._check_rate_limit():
                     return
+                with state.lock:
+                    if state.fail_after_n_posts is not None and state.post_count >= state.fail_after_n_posts:
+                        fail_post = True
+                    else:
+                        state.post_count += 1
+                        fail_post = False
+                if fail_post:
+                    self._send_json(400, {"error": {"code": 400, "message": "simulated mid-upload interruption"}})
+                    return
                 email = self._auth_email()
                 if not email:
                     self._send_json(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
@@ -305,6 +316,15 @@ def make_handler(state: MockGoogleState):
                     state.drive_requests.append(("GET", self.path))
                 if self._check_rate_limit():
                     return
+                with state.lock:
+                    if state.fail_after_n_posts is not None and state.post_count >= state.fail_after_n_posts:
+                        fail_post = True
+                    else:
+                        state.post_count += 1
+                        fail_post = False
+                if fail_post:
+                    self._send_json(400, {"error": {"code": 400, "message": "simulated mid-upload interruption"}})
+                    return
                 email = self._auth_email()
                 if not email:
                     self._send_json(401, {"error": {"code": 401}})
@@ -387,6 +407,15 @@ def make_handler(state: MockGoogleState):
                 with state.lock:
                     state.drive_requests.append(("DELETE", self.path))
                 if self._check_rate_limit():
+                    return
+                with state.lock:
+                    if state.fail_after_n_posts is not None and state.post_count >= state.fail_after_n_posts:
+                        fail_post = True
+                    else:
+                        state.post_count += 1
+                        fail_post = False
+                if fail_post:
+                    self._send_json(400, {"error": {"code": 400, "message": "simulated mid-upload interruption"}})
                     return
                 email = self._auth_email()
                 if not email:
@@ -1397,6 +1426,122 @@ def run_all_tests(bin_path):
                 for ln in content.splitlines():
                     assert log_line_re.match(ln), f"Malformed diagnostic log line in {lp}: {ln!r}"
             print("[PASS] 8. consecutive_failures lifecycle, offline skip, rolling sync.log rotation (0600), and zero secret/PII leak")
+
+            # 9) Multi-bucket (53 hour buckets, 500 visits) first sync:
+            #    - 0 own-bucket GETs in Step 3 while still merging another device's bucket
+            #    - Mid-upload interruption checkpoints state.json and resumes with 0 duplicate uploads
+            #    - External version bump on own bucket still triggers download & merge
+            dir_m = os.path.join(tmp, "multi53")
+            kr_m = os.path.join(tmp, "kr_m")
+            with state.lock:
+                state.about_email = "multi53@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_m, kr_m)
+            assert rc == 0, err
+            dev_m_id = json.load(open(os.path.join(pdir(dir_m), "state.json")))["device_id"]
+
+            # Seed another device's history bucket in the same hour as bucket 0
+            base_ts_ms = 1798124400000  # 2026-12-24T15:00:00Z
+            other_visits_jsonl = (
+                json.dumps({"url": "https://other1.example", "title": "Other 1", "visited_at_ms": base_ts_ms + 1000, "visit_id": "ov1"}) + "\n"
+                + json.dumps({"url": "https://other2.example", "title": "Other 2", "visited_at_ms": base_ts_ms + 2000, "visit_id": "ov2"}) + "\n"
+            ).encode("utf-8")
+            state.add_file(
+                "v1/devices/other-dev-53/history/2026-12-24T15.jsonl",
+                other_visits_jsonl,
+                email="multi53@example.com",
+            )
+
+            visits_500 = []
+            for i in range(500):
+                b_idx = i % 53
+                ts = base_ts_ms + b_idx * 3600 * 1000 + (i // 53) * 1000
+                visits_500.append({
+                    "url": f"https://hist-{b_idx}-{i}.example",
+                    "title": f"Visit {i}",
+                    "visited_at_ms": ts,
+                    "visit_id": f"vm_{i}",
+                })
+            outbox_53 = {
+                "meta": {"schema_version": 1, "device_id": dev_m_id, "device_name": "Multi53", "platform": "linux", "app_version": "0.6.8", "updated_at_ms": base_ts_ms},
+                "tabs": {"platform": "linux", "updated_at_ms": base_ts_ms, "tabs": [{"title": "T", "url": "https://zan.bz", "updated_at_ms": base_ts_ms}]},
+                "history_visits": visits_500,
+                "spaces": {"updated_at_ms": base_ts_ms, "spaces": [{"id": "sp-m", "name": "M", "updated_at_ms": base_ts_ms}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "bookmarks": {"updated_at_ms": base_ts_ms, "bookmarks": [{"id": "bm-m", "title": "B", "url": "https://zan.bz", "updated_at_ms": base_ts_ms}]},
+            }
+            json.dump(outbox_53, open(os.path.join(pdir(dir_m), "outbox.json"), "w"))
+
+            with state.lock:
+                state.drive_requests.clear()
+            r_m1 = run_cli(bin_path, common_sync + ["--data-dir", dir_m, "--keyring-file", kr_m], env=sync_env)
+            assert r_m1.returncode == 0, r_m1.stderr
+            with state.lock:
+                m1_reqs = list(state.drive_requests)
+                m_files = state.account_files("multi53@example.com")
+                own_hist_fids = {fid for fid, rec in m_files.items() if rec["name"].startswith(f"v1/devices/{dev_m_id}/history/")}
+            own_hist_gets = [p for m, p in m1_reqs if m == "GET" and any(f"/files/{fid}" in p for fid in own_hist_fids)]
+            assert len(own_hist_gets) == 0, f"Step 3 must not re-GET own freshly uploaded history buckets, got {len(own_hist_gets)} GETs (total Drive reqs={len(m1_reqs)})"
+            assert len(m1_reqs) <= 65, f"Expected <=65 Drive requests for 53-bucket first sync, got {len(m1_reqs)}"
+            inbox_m1 = json.load(open(os.path.join(pdir(dir_m), "inbox.json")))
+            vids_m1 = {v["visit_id"] for v in inbox_m1["history_visits"]}
+            assert len(inbox_m1["history_visits"]) == 502 and "ov1" in vids_m1 and "ov2" in vids_m1 and "vm_0" in vids_m1 and "vm_499" in vids_m1
+
+            # 9B) Mid-upload interruption at 25 POSTs -> checkpointed state.json -> retry with 0 duplicate uploads
+            dir_r = os.path.join(tmp, "resume53")
+            kr_r = os.path.join(tmp, "kr_r")
+            with state.lock:
+                state.about_email = "resume53@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_r, kr_r)
+            assert rc == 0, err
+            dev_r_id = json.load(open(os.path.join(pdir(dir_r), "state.json")))["device_id"]
+            outbox_53_r = dict(outbox_53)
+            outbox_53_r["meta"] = dict(outbox_53["meta"], device_id=dev_r_id)
+            json.dump(outbox_53_r, open(os.path.join(pdir(dir_r), "outbox.json"), "w"))
+
+            with state.lock:
+                state.drive_requests.clear()
+                state.post_count = 0
+                state.fail_after_n_posts = 25
+            r_int = run_cli(bin_path, common_sync + ["--data-dir", dir_r, "--keyring-file", kr_r], env=sync_env)
+            with state.lock:
+                state.fail_after_n_posts = None
+            assert r_int.returncode != 0, "Interrupted sync must exit non-zero"
+            st_after_int = json.load(open(os.path.join(pdir(dir_r), "state.json")))
+            checkpointed_fids = dict(st_after_int["file_ids"])
+            checkpointed_hashes = dict(st_after_int["content_hashes"])
+            assert len(checkpointed_fids) >= 20 and len(checkpointed_hashes) >= 20, (
+                f"Expected incremental checkpoint in state.json after 25 POSTs, got file_ids={len(checkpointed_fids)} hashes={len(checkpointed_hashes)}"
+            )
+
+            # Resume: previously checkpointed buckets must have 0 duplicate POST/PATCH/GET
+            with state.lock:
+                state.drive_requests.clear()
+            r_res = run_cli(bin_path, common_sync + ["--data-dir", dir_r, "--keyring-file", kr_r], env=sync_env)
+            assert r_res.returncode == 0, r_res.stderr
+            with state.lock:
+                res_reqs = list(state.drive_requests)
+            res_writes = [(m, p) for m, p in res_reqs if m in ("POST", "PATCH")]
+            expected_remaining_writes = 57 - len(checkpointed_hashes)
+            assert len(res_writes) == expected_remaining_writes, (
+                f"Expected exactly {expected_remaining_writes} remaining writes on resume, got {len(res_writes)} (total reqs={len(res_reqs)})"
+            )
+            res_gets = [p for m, p in res_reqs if m == "GET" and "alt=media" in p]
+            assert len(res_gets) == 0, f"Expected 0 media GETs on exact-cached resume, got {len(res_gets)}"
+            inbox_r = json.load(open(os.path.join(pdir(dir_r), "inbox.json")))
+            assert len(inbox_r["history_visits"]) == 500 and len({v["visit_id"] for v in inbox_r["history_visits"]}) == 500
+
+            # 9C) External version bump on own bucket invalidates cache and merges new remote visit
+            with state.lock:
+                r_files = state.account_files("resume53@example.com")
+                target_fid = [fid for fid, rec in r_files.items() if rec["name"].startswith(f"v1/devices/{dev_r_id}/history/")][0]
+                r_files[target_fid]["content"] += (
+                    json.dumps({"url": "https://ext.example", "title": "External", "visited_at_ms": base_ts_ms + 999, "visit_id": "v_ext"}) + "\n"
+                ).encode("utf-8")
+                r_files[target_fid]["version"] = "99"
+            r_ext = run_cli(bin_path, common_sync + ["--data-dir", dir_r, "--keyring-file", kr_r], env=sync_env)
+            assert r_ext.returncode == 0, r_ext.stderr
+            vids_ext = {v["visit_id"] for v in json.load(open(os.path.join(pdir(dir_r), "inbox.json")))["history_visits"]}
+            assert "v_ext" in vids_ext, "External version bump on own bucket must not be skipped"
+            print("[PASS] 9. 53-bucket first sync (0 own-bucket GETs), mid-upload checkpoint resume (0 dup uploads), and remote version invalidation")
 
     finally:
         server.shutdown()
