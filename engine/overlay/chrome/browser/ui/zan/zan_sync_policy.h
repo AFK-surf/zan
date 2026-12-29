@@ -1441,6 +1441,74 @@ inline bool ShouldSkipShutdownFlushForStaleOutbox(uint64_t outbox_built_dirty_se
   return eff.history && history_has_pending;
 }
 
+namespace sync_policy_detail {
+
+// Matches Chromium `base::TrimWhitespaceASCII` (`kWhitespaceASCII`), including
+// `\v` (0x0B) and `\f` (0x0C), so export never emits a wire `space_id` that
+// `HasTrimmedNonEmptyString` rejects on import.
+inline bool IsAsciiWhitespaceOnly(std::string_view s) {
+  for (char ch : s) {
+    if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\v' && ch != '\f' &&
+        ch != '\r') {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace sync_policy_detail
+
+// Canonical non-empty wire `space_id` representing a Profile's implicit
+// Default space (persisted locally as `spaceId: ""` when the Profile has no
+// named Spaces). Prefix-escaping real IDs starting with the sentinel makes
+// local `spaceId` <-> wire `space_id` a collision-free bijection while
+// satisfying `schema.pion`'s non-empty `space_id` invariant.
+inline constexpr std::string_view kSyncImplicitDefaultSpaceId =
+    "__zan_implicit_default_space__";
+inline constexpr std::string_view kSyncEscapedSpaceIdPrefix =
+    "__zan_implicit_default_space__:";
+
+inline std::optional<std::string> EncodeSyncPinnedTabSpaceId(
+    std::string_view local_space_id) {
+  if (!sync_policy_detail::IsValidUtf8(local_space_id)) {
+    return std::nullopt;
+  }
+  if (local_space_id.empty()) {
+    return std::string(kSyncImplicitDefaultSpaceId);
+  }
+  if (sync_policy_detail::IsAsciiWhitespaceOnly(local_space_id)) {
+    return std::nullopt;
+  }
+  if (local_space_id.starts_with(kSyncImplicitDefaultSpaceId)) {
+    std::string escaped;
+    escaped.reserve(kSyncEscapedSpaceIdPrefix.size() + local_space_id.size());
+    escaped.append(kSyncEscapedSpaceIdPrefix);
+    escaped.append(local_space_id);
+    return escaped;
+  }
+  return std::string(local_space_id);
+}
+
+inline std::optional<std::string> DecodeSyncPinnedTabSpaceId(
+    std::string_view wire_space_id) {
+  if (!sync_policy_detail::IsValidUtf8(wire_space_id) ||
+      sync_policy_detail::IsAsciiWhitespaceOnly(wire_space_id)) {
+    return std::nullopt;
+  }
+  if (wire_space_id == kSyncImplicitDefaultSpaceId) {
+    return std::string();
+  }
+  if (wire_space_id.starts_with(kSyncEscapedSpaceIdPrefix)) {
+    const std::string_view rest =
+        wire_space_id.substr(kSyncEscapedSpaceIdPrefix.size());
+    if (!rest.starts_with(kSyncImplicitDefaultSpaceId)) {
+      return std::nullopt;
+    }
+    return std::string(rest);
+  }
+  return std::string(wire_space_id);
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_POLICY_H_

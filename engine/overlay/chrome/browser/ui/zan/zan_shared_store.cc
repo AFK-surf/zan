@@ -1642,9 +1642,17 @@ std::map<SyncIdentity, int64_t> ComputeEffectiveOrders(
       if (!url || !ShouldSyncUrl(*url)) continue;
     }
     if (key == "pinnedTabs") {
-      const base::Value* sv = d->Find("spaceId");
-      const std::string* s = sv ? sv->GetIfString() : d->FindString("space_id");
-      if (!s || s->empty()) continue;
+      std::optional<std::string> wire_sp;
+      if (const base::Value* sv = d->Find("spaceId")) {
+        const std::string* s = sv->GetIfString();
+        if (!s) continue;
+        wire_sp = EncodeSyncPinnedTabSpaceId(*s);
+      } else {
+        const std::string* s = d->FindString("space_id");
+        if (!s || s->empty()) continue;
+        wire_sp = EncodeSyncPinnedTabSpaceId(*s);
+      }
+      if (!wire_sp) continue;
     }
     std::optional<int64_t> ord;
     if (const auto r = d->FindDouble("order"); r && std::isfinite(*r) && std::trunc(*r) == *r &&

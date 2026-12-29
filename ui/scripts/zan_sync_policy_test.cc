@@ -1380,6 +1380,72 @@ void TestScopeAdapterWiringPolicies() {
         "verified B owner unblocks backoff retry after transient 429");
 }
 
+void TestImplicitDefaultSpacePinnedTabCodec() {
+  // Implicit Default space (`""`) encodes to canonical non-empty wire sentinel
+  // and decodes reversibly back to `""`.
+  const auto enc_default = zan::EncodeSyncPinnedTabSpaceId("");
+  Check(enc_default.has_value() &&
+            *enc_default == zan::kSyncImplicitDefaultSpaceId &&
+            !enc_default->empty(),
+        "empty local spaceId encodes to non-empty implicit Default sentinel");
+  const auto dec_default = zan::DecodeSyncPinnedTabSpaceId(*enc_default);
+  Check(dec_default.has_value() && dec_default->empty(),
+        "implicit Default wire sentinel decodes back to empty local spaceId");
+
+  // Named spaces pass through unchanged in both directions.
+  const auto enc_named = zan::EncodeSyncPinnedTabSpaceId("sp-work-123");
+  Check(enc_named.has_value() && *enc_named == "sp-work-123",
+        "named spaceId encodes unchanged");
+  const auto dec_named = zan::DecodeSyncPinnedTabSpaceId("sp-work-123");
+  Check(dec_named.has_value() && *dec_named == "sp-work-123",
+        "named wire space_id decodes unchanged");
+
+  // Collision-free bijection: real Space IDs matching or prefixed by the
+  // sentinel escape cleanly and never collide with `""` or each other.
+  const std::string sentinel(zan::kSyncImplicitDefaultSpaceId);
+  const std::string sentinel_colon_x = sentinel + ":x";
+  const std::string sentinel_colon_only = sentinel + ":";
+  const std::string sentinel_no_colon = sentinel + "foo";
+  const auto enc_lit = zan::EncodeSyncPinnedTabSpaceId(sentinel);
+  const auto enc_col_x = zan::EncodeSyncPinnedTabSpaceId(sentinel_colon_x);
+  const auto enc_col_only = zan::EncodeSyncPinnedTabSpaceId(sentinel_colon_only);
+  const auto enc_no_colon = zan::EncodeSyncPinnedTabSpaceId(sentinel_no_colon);
+  Check(enc_lit.has_value() && *enc_lit != *enc_default &&
+            zan::DecodeSyncPinnedTabSpaceId(*enc_lit) == sentinel,
+        "literal sentinel spaceId escapes and round-trips without colliding with empty");
+  Check(enc_col_x.has_value() && *enc_col_x != *enc_lit &&
+            *enc_col_x != *enc_default &&
+            zan::DecodeSyncPinnedTabSpaceId(*enc_col_x) == sentinel_colon_x,
+        "sentinel-prefixed spaceId escapes and round-trips distinctly");
+  Check(enc_col_only.has_value() && *enc_col_only != *enc_lit &&
+            zan::DecodeSyncPinnedTabSpaceId(*enc_col_only) == sentinel_colon_only,
+        "sentinel+colon spaceId escapes and round-trips distinctly");
+  Check(enc_no_colon.has_value() && *enc_no_colon != *enc_lit &&
+            *enc_no_colon != *enc_default &&
+            zan::DecodeSyncPinnedTabSpaceId(*enc_no_colon) == sentinel_no_colon,
+        "sentinel+suffix without colon escapes and round-trips distinctly");
+  Check(!zan::DecodeSyncPinnedTabSpaceId(sentinel_colon_only).has_value(),
+        "bare escaped prefix with empty payload is rejected");
+  Check(!zan::DecodeSyncPinnedTabSpaceId(sentinel_colon_x).has_value(),
+        "non-canonical escaped prefix without sentinel payload is rejected");
+
+  // Strict validation rejects empty, ASCII whitespace (incl. \v/\f), and bad UTF-8.
+  Check(!zan::DecodeSyncPinnedTabSpaceId("").has_value(),
+        "raw empty wire space_id is rejected");
+  Check(!zan::DecodeSyncPinnedTabSpaceId("   \t\n").has_value(),
+        "whitespace-only wire space_id is rejected");
+  Check(!zan::DecodeSyncPinnedTabSpaceId("\v\f").has_value(),
+        "vertical-tab/form-feed wire space_id is rejected");
+  Check(!zan::DecodeSyncPinnedTabSpaceId("bad\xffutf8").has_value(),
+        "invalid UTF-8 wire space_id is rejected");
+  Check(!zan::EncodeSyncPinnedTabSpaceId("   ").has_value(),
+        "whitespace-only local spaceId is rejected");
+  Check(!zan::EncodeSyncPinnedTabSpaceId("\v\f").has_value(),
+        "vertical-tab/form-feed local spaceId is rejected");
+  Check(!zan::EncodeSyncPinnedTabSpaceId("bad\xffutf8").has_value(),
+        "invalid UTF-8 local spaceId is rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -1398,6 +1464,7 @@ int main() {
   TestSyncRpcAndFailureStatusPolicies();
   TestValidateLoopbackEndpointUrl();
   TestScopeAdapterWiringPolicies();
+  TestImplicitDefaultSpacePinnedTabCodec();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }

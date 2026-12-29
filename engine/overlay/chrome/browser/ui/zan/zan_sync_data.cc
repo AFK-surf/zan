@@ -446,13 +446,17 @@ base::ListValue ExportLwwCollection(const base::ListValue& items,
       const std::string* url = d->FindString("url");
       if (!url || !ShouldSyncUrl(*url)) continue;
     }
+    std::optional<std::string> pinned_wire_space_id;
     if (collection == "pinnedTabs") {
       if (const base::Value* sp_val = d->Find("spaceId")) {
-        if (!sp_val->is_string() || sp_val->GetString().empty()) continue;
+        if (!sp_val->is_string()) continue;
+        pinned_wire_space_id = EncodeSyncPinnedTabSpaceId(sp_val->GetString());
       } else {
         const std::string* sp_snake = d->FindString("space_id");
         if (!sp_snake || sp_snake->empty()) continue;
+        pinned_wire_space_id = EncodeSyncPinnedTabSpaceId(*sp_snake);
       }
+      if (!pinned_wire_space_id) continue;
     }
 
     base::DictValue e = d->Clone();
@@ -476,10 +480,7 @@ base::ListValue ExportLwwCollection(const base::ListValue& items,
                                    /*emit_null_when_absent=*/true);
       SanitizeExportFavicon(*d, e);
     } else if (collection == "pinnedTabs") {
-      if (const std::string* sp = d->FindString("spaceId");
-          sp && !sp->empty()) {
-        e.Set("space_id", SafeUtf8(*sp));
-      }
+      e.Set("space_id", SafeUtf8(*pinned_wire_space_id));
       SyncCanonicalStringFromLocal(*d, "folderId", "folder_id", e,
                                    /*emit_null_when_absent=*/true);
       SanitizeExportFavicon(*d, e);
@@ -1084,7 +1085,12 @@ std::optional<base::ListValue> NormalizeIncomingListStrict(
       ApplyCanonicalString(*d, "space_id", "spaceId", e);
       ApplyCanonicalFavicon(*d, e);
     } else if (collection == "pinnedTabs") {
-      ApplyCanonicalString(*d, "space_id", "spaceId", e);
+      const std::string* wire_sp = d->FindString("space_id");
+      const std::optional<std::string> local_sp =
+          wire_sp ? DecodeSyncPinnedTabSpaceId(*wire_sp) : std::nullopt;
+      if (!local_sp) return std::nullopt;
+      e.Set("spaceId", SafeUtf8(*local_sp));
+      e.Remove("space_id");
       ApplyCanonicalString(*d, "folder_id", "folderId", e);
       ApplyCanonicalFavicon(*d, e);
     } else if (collection == "archivedTabs") {
