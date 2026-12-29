@@ -9913,12 +9913,13 @@ pub fn build_embedded_sidebar(
         }), exact=true)
         .alpha(view::Live::By(fn() {
           let _ = root.laid_size_told()
-          let avail = root.laid_size().0 - at.shown_w(join_box)
+          let sw = root.laid_size().0
+          let avail = sw - at.shown_w(join_box)
           if (at.room)() <= 0.0 || avail <= 0.5 {
             return 0.0
           }
           let fa = at.f.shown(join_box)
-          if translucent_rail_mode() { fa * gf.page_alpha(at, join_box) } else { fa }
+          if translucent_rail_mode() { fa * gf.page_alpha_in(at, join_box, sw) } else { fa }
         }))
         .shapes(view::Live::By(fn() {
           let _ = root.laid_size_told()
