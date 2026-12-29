@@ -1,0 +1,179 @@
+import "fs"
+import "fs_ops"
+import "os"
+import "proc"
+
+fn test_client_pending(w : World, root : String, data : String, version : String, sha : String, delta_from : String = "0.6.6") -> PendingAppUpdate {
+  let (payload, env) = must_ok(machine_paths(data, version, from=delta_from))
+  must_ok(io_result(fs::create_dir_all(w, path_dir(payload))))
+  write_fake(w, payload, "payload-bytes")
+  write_fake(w, env, "{}")
+  let pending = PendingAppUpdate::{
+    version, from_version: "0.6.6", delta_from_version: delta_from, engine_version: "m160",
+    tree_sha256: sha_repeat("a"), staged_path: payload, install_path: root, running_bundle_path: "",
+    method: "installer", installer_sha256: sha, envelope_path: env,
+    downloaded_bytes: 13L, full_archive_bytes: 100L, ready_at: "2026-12-29T00:00:00Z",
+    swapped: false, resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(data), marshal_pending_app_update(pending)))
+  pending
+}
+
+fn test_commit_machine_root(w : World, root : String, version : String) -> Unit {
+  write_fake(w, path_join(root, "Application/chrome.exe"), "new-" + version)
+  write_fake(w, path_join(root, "Application/zan-version.json"), "{\"version\":\"" + version + "\"}")
+  for name in ["ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    write_fake(w, path_join(root, name), "bin-" + version)
+  }
+  write_fake(w, path_join(root, ".zan-installed"), "zan=" + version + "\r\nlayout=machine-application-v1\r\n")
+}
+
+test "machine handoff runs before_uac and falls back to UAC once on service Err, exit 1, full exit 15, or None" (w : World) {
+  let tmp = mk_tmp(w, "client-uac-fallback")
+  let version = "0.6.7"
+  let sha = sha_repeat("b")
+
+  let triggers : Array[(String, Bool, Bool, Result[Option[Int], String])] = [
+    ("delta-err", true, true, Err("machine update service timed out")),
+    ("delta-exit1", true, true, Ok(Some(1))),
+    ("full-exit15", false, true, Ok(Some(15))),
+    ("full-none", false, false, Ok(None)),
+  ]
+  for item in triggers {
+    let (label, is_delta, expect_before_uac, svc_result) = item
+    let case_dir = path_join(tmp, label)
+    let root = path_join(case_dir, "install")
+    let data = path_join(case_dir, "profile")
+    let pending = test_client_pending(w, root, data, version, sha, delta_from=if is_delta { "0.6.6" } else { "" })
+    let mut ui_closed = false
+    let mut uac_prompted = false
+    let exec = must_ok(machine_handoff_execute(
+      w,
+      is_delta,
+      fn() -> Result[Option[Int], String] { svc_result },
+      fn() -> Unit { ui_closed = true },
+      fn() -> Result[Int, String] {
+        if expect_before_uac && !ui_closed { return Err("before_uac did not close progress window before UAC") }
+        if !expect_before_uac && ui_closed { return Err("before_uac must not reset poller when service was absent") }
+        if uac_prompted { return Err("unexpected second UAC prompt") }
+        uac_prompted = true
+        test_commit_machine_root(w, root, version)
+        Ok(0)
+      },
+    ))
+    let final_out = must_ok(machine_handoff_finalize(w, root, data, pending, is_delta, sha, exec))
+    debug_assert(final_out.code == 0 && !final_out.via_service, label + ": UAC fallback succeeds with via_service=false")
+    debug_assert(!machine_delta_failed(w, data, sha), label + ": successful UAC fallback never blacklists delta")
+    debug_assert(fs::lstat(w, mac_pending_path(data)).is_err(), label + ": pending settled after UAC commit")
+  }
+
+  // Full Setup exit 15 -> UAC cancel (1223): keeps pending and does not blacklist delta.
+  let cancel_dir = path_join(tmp, "uac-cancel")
+  let cancel_root = path_join(cancel_dir, "install")
+  let cancel_data = path_join(cancel_dir, "profile")
+  let cancel_pending = test_client_pending(w, cancel_root, cancel_data, version, sha, delta_from="")
+  let mut cancel_ui_closed = false
+  let cancel_exec = must_ok(machine_handoff_execute(
+    w,
+    false,
+    fn() -> Result[Option[Int], String] { Ok(Some(15)) },
+    fn() -> Unit { cancel_ui_closed = true },
+    fn() -> Result[Int, String] {
+      if !cancel_ui_closed { return Err("before_uac not called before UAC") }
+      Ok(1223)
+    },
+  ))
+  let cancel_out = must_ok(machine_handoff_finalize(w, cancel_root, cancel_data, cancel_pending, false, sha, cancel_exec))
+  debug_assert(cancel_out.code == 1223 && !cancel_out.via_service, "UAC cancel returns 1223 with via_service=false")
+  debug_assert(!machine_delta_failed(w, cancel_data, sha), "UAC cancel never blacklists delta")
+  debug_assert(fs::lstat(w, mac_pending_path(cancel_data)).is_ok(), "UAC cancel preserves pending.json")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "machine handoff never triggers UAC on delta exit 15 or service codes 0, 3, 4, 12, 13, 14, 17" (w : World) {
+  let tmp = mk_tmp(w, "client-no-uac")
+  let version = "0.6.7"
+  let sha = sha_repeat("c")
+
+  // Delta exit 15 stays on service 0-UAC path: blacklists delta and retires pending so next check fetches full installer.
+  let delta_root = path_join(tmp, "delta15/install")
+  let delta_data = path_join(tmp, "delta15/profile")
+  let delta_pending = test_client_pending(w, delta_root, delta_data, version, sha, delta_from="0.6.6")
+  let delta_exec = must_ok(machine_handoff_execute(
+    w,
+    true,
+    fn() -> Result[Option[Int], String] { Ok(Some(15)) },
+    fn() -> Unit { panic("before_uac must not run on delta exit 15") },
+    fn() -> Result[Int, String] { Err("UAC must not run on delta exit 15") },
+  ))
+  let delta_out = must_ok(machine_handoff_finalize(w, delta_root, delta_data, delta_pending, true, sha, delta_exec))
+  debug_assert(delta_out.code == 15 && delta_out.via_service, "delta exit 15 preserves via_service=true without UAC")
+  debug_assert(machine_delta_failed(w, delta_data, sha), "delta exit 15 records failed-delta")
+  debug_assert(fs::lstat(w, mac_pending_path(delta_data)).is_err(), "delta exit 15 retires pending.json")
+
+  for is_delta in [true, false] {
+    for code in [0, 3, 4, 12, 13, 14, 17] {
+      let res = must_ok(machine_handoff_execute(
+        w,
+        is_delta,
+        fn() -> Result[Option[Int], String] { Ok(Some(code)) },
+        fn() -> Unit { panic("before_uac must not run for service exit " + code.to_string()) },
+        fn() -> Result[Int, String] { Err("UAC must not run for service exit " + code.to_string()) },
+      ))
+      debug_assert(res.code == code && res.via_service, "service exit " + code.to_string() + " preserved without UAC")
+    }
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "RelaunchUi follow_machine closes active progress window on before_uac and reopens it when UAC install starts" (w : World) {
+  if os::is_windows() { return }
+  let tmp = mk_tmp(w, "follow-machine-before-uac")
+  let root = path_join(tmp, "install")
+  let user_data = path_join(tmp, "profile")
+  let events_log = path_join(tmp, "ui.events")
+  let ui_prog = path_join(tmp, "fake-ui.sh")
+  write_fake(w, ui_prog, "#!/bin/sh\necho started >> '" + events_log + "'\ncat >/dev/null\necho closed >> '" + events_log + "'\n")
+  must_ok(fs_result(fs_ops::chmod(ui_prog, 493)))
+  let wait_events = fn(want_lines : Int) -> Bool {
+    let deadline = proc::monotonic_ms(w) + 5000L
+    while proc::monotonic_ms(w) < deadline {
+      if read_text(w, events_log) is Ok(text) {
+        let mut count = 0
+        for line in text.split("\n") {
+          if line != "" { count = count + 1 }
+        }
+        if count >= want_lines { return true }
+      }
+      sleep_ms(w, 20)
+    }
+    false
+  }
+
+  let ui = RelaunchUi::new()
+  ui.later = Some((ui_prog, user_data, "0.6.7"))
+  let mut started_during_service = false
+  let mut closed_before_uac = false
+  let mut reopened_after_uac = false
+  let res = ui.follow_machine(w, root, fn(before_uac : () -> Unit) -> Result[Int, String] {
+    // 1. Service run claims install -> first progress window opens.
+    write_fake(w, path_join(root, ".zan-staging"), "zan=0.6.7\r\n")
+    started_during_service = wait_events(1)
+    // Failed service run abandons .zan-staging, then before_uac closes old window and restarts poller.
+    let _ = fs::remove_file(w, path_join(root, ".zan-staging"))
+    before_uac()
+    closed_before_uac = wait_events(2)
+    // 2. UAC approved -> elevated Setup claims install with a new .zan-staging -> progress window reopens.
+    write_fake(w, path_join(root, ".zan-staging"), "zan=0.6.7\r\n")
+    reopened_after_uac = wait_events(3)
+    Ok(0)
+  })
+  debug_assert(res is Ok(0), "follow_machine returns apply result")
+  debug_assert(started_during_service, "first progress window opened during service run")
+  debug_assert(closed_before_uac, "first progress window exited completely before UAC prompt")
+  debug_assert(reopened_after_uac, "progress window reopened once UAC-approved Setup claimed install")
+  ui.close(w)
+  debug_assert(wait_events(4), "reopened progress window closed cleanly at follow_machine teardown")
+  let _ = fs::remove_all(w, tmp)
+}

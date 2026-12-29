@@ -207,62 +207,114 @@ fn relaunch_stamp(w : World, path : String) -> Int64 {
   }
 }
 
-// Off the elevated path: only stats of what the PF64 root already holds, every 150 ms, until `stop`. The window
-// (`later`) starts once the Setup has claimed the install, past the UAC prompt, and is handed back by `started`.
+fn relaunch_stage_stamp(w : World, root : String, version : String) -> Int64 {
+  let stamp = relaunch_stamp(w, path_join(root, ".staging-app-" + version))
+  if stamp >= 0L { stamp } else { relaunch_stamp(w, path_join(root, "Application.staging")) }
+}
+
+// Off the elevated path: only stats of what the PF64 root already holds, every 150 ms, until `stop`.
+// Baselines (`initial_marker`, `initial_stage`) are sampled synchronously on the caller's thread
+// before spawn so any immediate write after spawn is guaranteed to be observed as a change.
+// When `pause_flag` is set (before a fallback UAC prompt), the poller hands over any opened window
+// on `paused_ack`, blocks on `resume` until the caller closes that window and supplies fresh
+// baselines, and then resumes watching from level 0.
 fn relaunch_poll_machine(
-  w : World, root : String, later : (String, String, String), started : Channel[(proc::Child, String)], stop : AtomicInt,
+  w : World, root : String, later : (String, String, String),
+  initial_marker : Int64, initial_stage : Int64,
+  pause_flag : AtomicInt,
+  paused_ack : Channel[Option[(proc::Child, String)]],
+  resume : Channel[(Int64, Int64)],
+  final_window : Channel[Option[(proc::Child, String)]],
+  stop : AtomicInt,
 ) -> Unit {
   let (program, user_data, version) = later
   let marker = path_join(root, ".zan-staging")
-  let stage_stamp = fn() -> Int64 {
-    let stamp = relaunch_stamp(w, path_join(root, ".staging-app-" + version))
-    if stamp >= 0L { stamp } else { relaunch_stamp(w, path_join(root, "Application.staging")) }
-  }
-  let marker_was = relaunch_stamp(w, marker)
-  let stage_was = stage_stamp()
+  let mut marker_was = initial_marker
+  let mut stage_was = initial_stage
   let mut level = 0
-  let mut window : Option[proc::Child] = None
+  let mut window : Option[(proc::Child, String)] = None
   while stop.load() == 0 {
+    if pause_flag.load() != 0 {
+      pause_flag.store(0)
+      let handed = window
+      window = None
+      level = 0
+      let _ = paused_ack.send(handed)
+      match resume.recv() {
+        Some((next_marker, next_stage)) => {
+          marker_was = next_marker
+          stage_was = next_stage
+        }
+        None => break
+      }
+      continue
+    }
     let marker_now = relaunch_stamp(w, marker)
-    let stage_now = stage_stamp()
+    let stage_now = relaunch_stage_stamp(w, root, version)
     let next = relaunch_machine_level(level, marker_now >= 0L && marker_now != marker_was,
       stage_now >= 0L && stage_now != stage_was, stage_now >= 0L)
     if next != level {
       level = next
       if window is None {
         match relaunch_ui_start(w, user_data, program, version) {
-          Some((child, dir)) => {
-            window = Some(child)
-            let _ = started.send((child, dir))
-          }
-          None => return
+          Some((child, dir)) => window = Some((child, dir))
+          None => break
         }
       }
-      if window is Some(child) && proc::child_write_stdin_str(w, child, relaunch_machine_step(level) + "\n") is Err(_) { return }
+      if window is Some((child, _)) && proc::child_write_stdin_str(w, child, relaunch_machine_step(level) + "\n") is Err(_) {
+        break
+      }
     }
     sleep_ms(w, 150)
   }
+  let _ = final_window.send(window)
+  paused_ack.close()
 }
 
 /// `apply` (the elevated machine Setup, waiting on UAC first) with the window following it from the PF64 root.
+/// The `before_uac` callback passed to `apply` pauses the poller, closes any already-opened progress window
+/// completely before a fallback UAC prompt appears, and resumes polling with a fresh baseline so approving
+/// UAC still shows the progress window.
 fn RelaunchUi::follow_machine[T](
-  self : RelaunchUi, w : World, root : String, apply : () -> Result[T, String],
+  self : RelaunchUi, w : World, root : String, apply : (() -> Unit) -> Result[T, String],
 ) -> Result[T, String] {
   let later = match self.later {
     Some(later) => later
-    None => return apply()
+    None => return apply(fn() { () })
   }
   self.later = None
-  let started : Channel[(proc::Child, String)] = Channel::new(1)
+  let (_, _, version) = later
+  let marker = path_join(root, ".zan-staging")
+  let initial_marker = relaunch_stamp(w, marker)
+  let initial_stage = relaunch_stage_stamp(w, root, version)
+  let pause_flag = AtomicInt::new(0)
+  let paused_ack : Channel[Option[(proc::Child, String)]] = Channel::new(1)
+  let resume : Channel[(Int64, Int64)] = Channel::new(1)
+  let final_window : Channel[Option[(proc::Child, String)]] = Channel::new(1)
   let stop = AtomicInt::new(0)
+  let before_uac = fn() -> Unit {
+    pause_flag.store(1)
+    match paused_ack.recv() {
+      Some(Some(window)) => {
+        self.take(Some(window))
+        self.close(w)
+      }
+      _ => ()
+    }
+    let next_marker = relaunch_stamp(w, marker)
+    let next_stage = relaunch_stage_stamp(w, root, version)
+    let _ = resume.send((next_marker, next_stage))
+  }
   let mut result : Result[T, String] = Err("machine update did not run")
   scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit { relaunch_poll_machine(w, root, later, started, stop) })
-    result = apply()
+    spawn(s, fn() -> Unit {
+      relaunch_poll_machine(w, root, later, initial_marker, initial_stage, pause_flag, paused_ack, resume, final_window, stop)
+    })
+    result = apply(before_uac)
     stop.store(1)
   })
-  match started.try_recv() {
-    Ok(Some(window)) => self.take(Some(window))
+  match final_window.try_recv() {
+    Ok(Some(Some(window))) => self.take(Some(window))
     _ => self.later = Some(later) // (not started: a failure still shows it)
   }
   result
