@@ -1281,9 +1281,19 @@ inline SyncStatusInfo ResolvePostLoginFailureStatus(const SyncStatusInfo& prev,
         next.avatar_data_base64 = prev.avatar_data_base64;
       }
     } else if (!prev.account_email.empty()) {
-      next.avatar_file.clear();
-      next.avatar_sha256.clear();
-      next.avatar_data_base64.clear();
+      const bool carries_prev_avatar =
+          (!prev.avatar_sha256.empty() &&
+           next.avatar_sha256 == prev.avatar_sha256) ||
+          (!prev.avatar_data_base64.empty() &&
+           next.avatar_data_base64 == prev.avatar_data_base64);
+      const bool has_valid_own_avatar =
+          IsValidSyncAvatarFileName(next.avatar_file) &&
+          IsValidSyncAvatarSha256(next.avatar_sha256);
+      if (carries_prev_avatar || !has_valid_own_avatar) {
+        next.avatar_file.clear();
+        next.avatar_sha256.clear();
+        next.avatar_data_base64.clear();
+      }
     }
   }
   return next;

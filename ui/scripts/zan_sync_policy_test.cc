@@ -1692,6 +1692,21 @@ void TestAvatarStatusMetadataAndByteValidation() {
             resolved_other.avatar_data_base64.empty(),
         "ResolvePostLoginFailureStatus clears old avatar when email differs");
 
+  const std::string other_sha(64, 'b');
+  zan::SyncStatusInfo next_switched_own = with_b64;
+  next_switched_own.state = "error";
+  next_switched_own.account_email = "other@example.com";
+  next_switched_own.avatar_sha256 = other_sha;
+  next_switched_own.avatar_data_base64 = "QkJCQg==";
+  const zan::SyncStatusInfo resolved_switched_own =
+      zan::ResolvePostLoginFailureStatus(prev_reauth, next_switched_own);
+  Check(resolved_switched_own.state == "paused_reauth" &&
+            resolved_switched_own.account_email == "other@example.com" &&
+            resolved_switched_own.avatar_file == "avatar.img" &&
+            resolved_switched_own.avatar_sha256 == other_sha &&
+            resolved_switched_own.avatar_data_base64 == "QkJCQg==",
+        "ResolvePostLoginFailureStatus preserves distinct valid avatar of newly switched account");
+
   // Avatar byte magic + 64 KiB inline size limit validation.
   const std::string png_bytes("\x89PNG\r\n\x1a\n\x00\x01", 10);
   const std::string jpg_bytes("\xFF\xD8\xFF\xE0\x00\x10", 6);
@@ -1703,7 +1718,8 @@ void TestAvatarStatusMetadataAndByteValidation() {
   Check(!zan::IsValidSyncAvatarBytes("<html>not an image</html>"),
         "HTML payload rejected");
   Check(!zan::IsValidSyncAvatarBytes("\x89PNG\r\n"), "truncated PNG header rejected");
-  Check(!zan::IsValidSyncAvatarBytes("RIFF\x10\x00\x00\x00WAVE"),
+  Check(!zan::IsValidSyncAvatarBytes(
+            std::string_view("RIFF\x10\x00\x00\x00WAVE", 12)),
         "non-WEBP RIFF rejected");
   std::string exact_inline = png_bytes;
   exact_inline.resize(zan::kMaxSyncAvatarInlineBytes, '\0');
