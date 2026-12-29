@@ -1,7 +1,6 @@
 """Scheduled desktop interactions. Each case owns its browser and profile."""
 import itertools
 import json
-import os
 import sys
 import time
 import traceback
@@ -316,47 +315,6 @@ def shortcut_labels(platform=None):
     return "Toggle Sidebar: Ctrl Shift S", "Toggle Sidebar: Ctrl Shift Y"
 
 
-LEGACY_PRE_1629_WIN_ENGINE_VERSIONS = frozenset({"0.6.5-m159.0.8154.113"})
-LEGACY_PRE_1629_WIN_COMMIT_PREFIXES = ("e49013cc",)
-
-
-def is_known_pre_1629_win_host(host_version=None, host_commit=None, *, platform=None, env=None):
-    """Return True ONLY when BOTH host_version and host_commit match the allowlisted 0.6.5 Windows host (#1629).
-
-    Refs #1629: on the pinned 0.6.5 Windows host (e49013cc), ZanRemoteInputViewWin::OnKeyEvent
-    drops Ctrl+Shift+A..Y / Alt+<key> / Ctrl+<browser key> during shortcut recording.
-    macOS, v0.6.6+ hosts, dev hosts, partial/mismatched/unknown/missing host version metadata,
-    and runs with ZAN_REQUIRE_WIN_SHORTCUT_RECORDING=1 always return False (fail-closed -> strict UI recording).
-    """
-    plat = platform or sys.platform
-    if plat != "win32":
-        return False
-    environ = os.environ if env is None else env
-    if environ.get("ZAN_REQUIRE_WIN_SHORTCUT_RECORDING") == "1":
-        return False
-    commit = (host_commit or "").strip().lower()
-    return (
-        host_version in LEGACY_PRE_1629_WIN_ENGINE_VERSIONS
-        and bool(commit)
-        and any(commit.startswith(prefix) for prefix in LEGACY_PRE_1629_WIN_COMMIT_PREFIXES)
-    )
-
-
-def seed_custom_shortcuts_local_state(profile, shortcuts):
-    """Seed <profile>/Local State with zan.custom_shortcuts before browser startup."""
-    local_state_path = profile / "Local State"
-    data = {}
-    if local_state_path.is_file():
-        data = json.loads(local_state_path.read_text(encoding="utf-8"))
-    zan_section = data.get("zan")
-    if not isinstance(zan_section, dict):
-        zan_section = {}
-        data["zan"] = zan_section
-    zan_section["custom_shortcuts"] = dict(shortcuts)
-    local_state_path.write_text(json.dumps(data), encoding="utf-8")
-    return local_state_path
-
-
 def _send_chord(b, mac_keycode, mac_flags, win_combo):
     if sys.platform == "darwin":
         from mac import Q
@@ -371,12 +329,10 @@ def _send_chord(b, mac_keycode, mac_flags, win_combo):
         b.desktop.shortcut(win_combo)
 
 
-def custom_shortcuts(b, wait, base, *, record_in_ui=True):
+def custom_shortcuts(b, wait, base):
     # Rebind Toggle Sidebar in Settings -> Shortcuts (#1596), then verify in the real
     # browser window that the displaced default chord no longer toggles the sidebar while
     # the new custom chord collapses and restores it.
-    # Refs #1629: on allowlisted pre-fix 0.6.5 Windows hosts, `record_in_ui=False` verifies
-    # the pre-seeded Local State override is reflected in Settings and enforced in-window.
     default_label, custom_label = shortcut_labels()
     if sys.platform == "darwin":
         from mac import Q
@@ -396,10 +352,9 @@ def custom_shortcuts(b, wait, base, *, record_in_ui=True):
     b.open_settings()
     b.click("Shortcuts", control_type="Button", invoke=True)
     b.fill("Filter Settings", "Toggle Sidebar")
-    if record_in_ui:
-        b.click(default_label, control_type="Button", invoke=True)
-        b.control("Toggle Sidebar: Press shortcut", control_type="Button")
-        _send_chord(b, 16, mac_custom_flags, "^+y")
+    b.click(default_label, control_type="Button", invoke=True)
+    b.control("Toggle Sidebar: Press shortcut", control_type="Button")
+    _send_chord(b, 16, mac_custom_flags, "^+y")
     b.control(custom_label, control_type="Button")
     escape(b)
     wait("Settings closed after shortcut rebind",
@@ -744,7 +699,7 @@ def system_playback(b, wait, base):
         raise
 
 
-def run(exe, lib, launch, wait, seed_compact_spaces, *, host_version=None, host_commit=None):
+def run(exe, lib, launch, wait, seed_compact_spaces):
     failed = []
     start = time.monotonic()
     cases = [
@@ -771,20 +726,10 @@ def run(exe, lib, launch, wait, seed_compact_spaces, *, host_version=None, host_
                 with scratch("zan-extended-") as profile:
                     if case is theme:
                         seed_compact_spaces(profile)
-                    case_kwargs = {}
-                    if case is custom_shortcuts and is_known_pre_1629_win_host(host_version, host_commit):
-                        print(
-                            "[custom_shortcuts] Windows Settings recording gated on #1629 on "
-                            f"allowlisted pre-fix host ({host_version or host_commit}); verifying "
-                            "Windows runtime custom shortcut execution via Local State",
-                            flush=True,
-                        )
-                        seed_custom_shortcuts_local_state(profile, {"toggleSidebar": "Ctrl+Shift+Y"})
-                        case_kwargs["record_in_ui"] = False
                     launch_kwargs = {"stderr_path": profile / "browser-stderr.log"} if case is system_playback else {}
                     with launch(exe, profile, lib, title="Origin", **launch_kwargs) as b:
                         try:
-                            case(b, wait, base, **case_kwargs)
+                            case(b, wait, base)
                         except Exception:
                             diag = f"{b.desktop.diagnostics()} {[(t['type'], t['title']) for t in targets(b)]}"
                             print(diag.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
@@ -809,16 +754,8 @@ def run(exe, lib, launch, wait, seed_compact_spaces, *, host_version=None, host_
 
         print("::group::Extended atc_routing", flush=True)
         try:
-            outcome = atc_routing.run_atc_routing(
-                exe,
-                lib,
-                wait,
-                base,
-                host_version=host_version,
-                host_commit=host_commit,
-            )
-            if outcome == "passed":
-                print("PASS atc_routing", flush=True)
+            atc_routing.run_atc_routing(exe, lib, wait, base)
+            print("PASS atc_routing", flush=True)
         except Exception:
             traceback.print_exc()
             failed.append("atc_routing")

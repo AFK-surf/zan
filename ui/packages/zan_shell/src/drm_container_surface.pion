@@ -352,8 +352,7 @@ fn DrmContainer::drm_wires_from_invar(
 /// Never claims pass-2 (`key_left_over`/`key_offered`) events, and never claims any `Alt` combination (protecting
 /// Windows European AltGr / `Ctrl+Alt` and macOS `Option` text input).
 /// Note: on macOS embedded surfaces Invar (`window_zoom.pion`) does not query the key handler while an embedded web
-/// view owns keyboard focus, and macOS production builds do not load `libzan_invar_shell.dylib`; the macOS branch stays
-/// aligned with `ClassifyMacDrmKey` for unit parity and future remote-host routing.
+/// view owns keyboard focus; the macOS branch stays aligned with `ClassifyMacDrmKey` for unit parity and remote-host routing.
 fn drm_classify_key(code : Int, mods : Int, is_mac : Bool) -> Option[(String, String)] {
   let known_mods = ui::mod_shift_key | ui::mod_ctrl | ui::mod_alt | ui::mod_cmd
   if (mods & known_mods) != mods {

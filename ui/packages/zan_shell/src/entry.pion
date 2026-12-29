@@ -1,5 +1,5 @@
-// C ABI guest entry points exported into `libzan_invar_shell.dylib`
-// (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
+// C ABI guest entry points compiled into `libzan_remote.dylib` / `zan_remote.dll`
+// (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`, `ui/native/zan_remote.m`, and `ui/native/zan_remote_win.cpp`.
 
 import "hostapi"
 import "json"

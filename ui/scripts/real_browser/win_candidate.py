@@ -12,14 +12,7 @@ import time
 LOCAL = "zan_invar_shell.dll"
 REMOTE = "zan_remote.dll"
 GPU = "zan_invar_gpu.dll"
-# First Windows host version built with ADR-012 Phase C Step 1 (default remote + UIA ValuePattern).
-REMOTE_DEFAULT_MIN_VERSION = (0, 5, 26)
 WIN_REMOTE_DEFAULT_MARKER = b"ZAN_WIN_REMOTE_DEFAULT_V1"
-
-
-def _parse_version(engine_version):
-    head = str(engine_version).split("-", 1)[0]
-    return tuple(int(part) for part in head.split("."))
 
 
 def libraries(manifest_path=Path("engine-manifest.json")):
@@ -127,7 +120,7 @@ def swap_libraries(browser_exe, lib):
 
 
 @contextmanager
-def candidate(exe, lib, *, explicit_remote=False):
+def candidate(exe, lib):
     if sys.platform != "win32" or lib is None:
         yield exe, lib
         return
@@ -143,7 +136,7 @@ def candidate(exe, lib, *, explicit_remote=False):
         install_libraries(copy, lib)
         browser = copy / Path(exe).name
         packaged(browser)
-        if not explicit_remote and not host_defaults_remote(browser):
+        if not host_defaults_remote(browser):
             raise RuntimeError(
                 f"Staged remote Windows UI libraries require a host with "
                 f"{WIN_REMOTE_DEFAULT_MARKER.decode('ascii')}"

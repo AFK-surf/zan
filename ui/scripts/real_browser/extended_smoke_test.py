@@ -1,4 +1,4 @@
-"""Offline unit tests for extended_smoke contracts and fail-closed host gates."""
+"""Offline unit tests for extended_smoke contracts."""
 import json
 from pathlib import Path
 import struct
@@ -38,70 +38,6 @@ class ExtendedSmokeHelpersTest(unittest.TestCase):
             extended_smoke.shortcut_labels("win32"),
             ("Toggle Sidebar: Ctrl Shift S", "Toggle Sidebar: Ctrl Shift Y"),
         )
-
-    def test_pre_1629_win_host_gate_is_strictly_allowlisted_and_fail_closed(self):
-        legacy_ver = "0.6.5-m159.0.8154.113"
-        legacy_commit = "e49013cc6b03d69d6106ffaa9083820d08265e45"
-        # macOS never falls back regardless of host version.
-        self.assertFalse(
-            extended_smoke.is_known_pre_1629_win_host(
-                legacy_ver, legacy_commit, platform="darwin", env={}
-            )
-        )
-        # Allowlisted ONLY when BOTH version AND commit match the legacy 0.6.5 Windows host.
-        self.assertTrue(
-            extended_smoke.is_known_pre_1629_win_host(
-                legacy_ver, legacy_commit, platform="win32", env={}
-            )
-        )
-        self.assertFalse(
-            extended_smoke.is_known_pre_1629_win_host(
-                legacy_ver,
-                legacy_commit,
-                platform="win32",
-                env={"ZAN_REQUIRE_WIN_SHORTCUT_RECORDING": "1"},
-            )
-        )
-        # Cross-conflicts, single missing field, v0.6.6+, dev, or unknown metadata MUST fail closed.
-        for ver, commit in (
-            ("0.6.6-m159.0.8154.113", legacy_commit),
-            (legacy_ver, "abcdef1234567890"),
-            (legacy_ver, None),
-            (legacy_ver, ""),
-            (None, legacy_commit),
-            ("", legacy_commit),
-            ("0.6.6-m159.0.8154.113", None),
-            (None, "abcdef123456"),
-            (None, None),
-            ("unknown", None),
-        ):
-            self.assertFalse(
-                extended_smoke.is_known_pre_1629_win_host(ver, commit, platform="win32", env={}),
-                f"expected fail-closed False for ({ver!r}, {commit!r})",
-            )
-
-    def test_seed_custom_shortcuts_local_state_writes_and_preserves_existing_keys(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            profile = Path(tmp)
-            out = extended_smoke.seed_custom_shortcuts_local_state(
-                profile, {"toggleSidebar": "Ctrl+Shift+Y"}
-            )
-            self.assertEqual(out, profile / "Local State")
-            self.assertEqual(
-                json.loads(out.read_text(encoding="utf-8")),
-                {"zan": {"custom_shortcuts": {"toggleSidebar": "Ctrl+Shift+Y"}}},
-            )
-            out.write_text(
-                json.dumps({"profile": {"last_used": "Default"}, "zan": {"onboarding_seen": True}}),
-                encoding="utf-8",
-            )
-            extended_smoke.seed_custom_shortcuts_local_state(
-                profile, {"toggleSidebar": "Ctrl+Shift+Y"}
-            )
-            merged = json.loads(out.read_text(encoding="utf-8"))
-            self.assertEqual(merged["profile"], {"last_used": "Default"})
-            self.assertTrue(merged["zan"]["onboarding_seen"])
-            self.assertEqual(merged["zan"]["custom_shortcuts"], {"toggleSidebar": "Ctrl+Shift+Y"})
 
     def test_read_auto_archive_pref_handles_valid_missing_and_malformed_state(self):
         with tempfile.TemporaryDirectory() as tmp:

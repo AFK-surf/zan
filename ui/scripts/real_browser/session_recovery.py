@@ -158,11 +158,10 @@ def native_launch(exe, profile, lib, *extra):
         from mac import DesktopInput
 
     # A URL or automation switch on the second launch bypasses product recovery.
+    _ = lib
     args = [exe, "--user-data-dir=" + str(profile)]
     if sys.platform == "win32":
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
-    if lib and sys.platform not in ("darwin", "win32"):
-        args.append("--zan-invar-lib=" + str(lib))
     with subprocess.Popen([*args, *extra], env=environment(profile)) as proc:
         failed = True
         handler = None
