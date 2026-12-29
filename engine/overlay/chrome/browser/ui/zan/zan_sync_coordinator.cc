@@ -144,6 +144,7 @@ ZanSyncCoordinator::~ZanSyncCoordinator() {
   }
   in_flight_ = false;
   active_op_is_logout_ = false;
+  active_op_is_login_ = false;
   active_op_is_sync_ = false;
   pending_scope_off_writes_ = 0;
   shared_store_subscription_ = {};
@@ -311,6 +312,7 @@ void ZanSyncCoordinator::OnProfileWillBeDestroyed(Profile* /*profile*/) {
   }
   in_flight_ = false;
   active_op_is_logout_ = false;
+  active_op_is_login_ = false;
   active_op_is_sync_ = false;
   pending_scope_off_writes_ = 0;
   weak_factory_.InvalidateWeakPtrs();
@@ -323,6 +325,7 @@ void ZanSyncCoordinator::OnProfileWillBeDestroyed(Profile* /*profile*/) {
 void ZanSyncCoordinator::OnConnectionChanged(
     net::NetworkChangeNotifier::ConnectionType type) {
   if (HaltIfProfileDeleted()) return;
+  const bool was_offline = offline_;
   offline_ = type == net::NetworkChangeNotifier::CONNECTION_NONE;
   scheduler_.OnOnlineChanged(!offline_, NowEpochMs());
   const SyncPrefs eff = EffectivePrefs();
@@ -332,6 +335,7 @@ void ZanSyncCoordinator::OnConnectionChanged(
   } else if (offline_) {
     timer_.Stop();
   }
+  if (was_offline != offline_) NotifyChanged();
 }
 
 void ZanSyncCoordinator::OnProfileStoreDictLoaded(
@@ -342,18 +346,18 @@ void ZanSyncCoordinator::OnProfileStoreDictLoaded(
   prefs_ = SyncPrefsFromProfileDict(profile_dict, profile_id_);
   prefs_loaded_ = true;
   status_.enabled = EffectivePrefs().enabled;
-  if (!IsFeatureActive()) return;
+  if (!IsFeatureActive()) {
+    RefreshOAuthConfiguredAsync();
+    return;
+  }
   RefreshLocalStateAsync();
 }
 
 base::DictValue ZanSyncCoordinator::StatusToDict() const {
   const SyncPrefs eff = EffectivePrefs();
-  SyncStatusInfo view = status_;
-  view.enabled = eff.enabled;
-  if (in_flight_ && (IsFeatureActive() || active_op_is_logout_)) {
-    view.state = "syncing";
-    view.message = "Syncing...";
-  }
+  const SyncStatusInfo view = ProjectSyncStatusView(
+      status_, eff, IsFeatureActive(), in_flight_, active_op_is_logout_,
+      offline_, oauth_configured_);
   return SyncStatusToDict(view, eff);
 }
 
@@ -388,6 +392,7 @@ void ZanSyncCoordinator::SetFeatureEnabled(bool enabled, RpcCallback callback) {
     other_devices_.clear();
     timer_.Stop();
     scheduler_.SignOut();
+    if (!oauth_configured_) RefreshOAuthConfiguredAsync();
     NotifyChanged();
   }
   EnqueuePrefWrite(
@@ -502,10 +507,38 @@ void ZanSyncCoordinator::OnOtherDevicesOpened() {
   }
 }
 
+// Signals cancellation for an in-flight `login`. Returning with `in_flight_`
+// still `true` (`state = "syncing"`) is expected until the helper exits within
+// the 50ms poll slice and `FinishOperation` clears state and notifies again.
+void ZanSyncCoordinator::CancelSignIn(RpcCallback callback) {
+  if (HaltIfProfileDeleted()) {
+    if (callback) {
+      std::move(callback).Run(
+          false, base::Value(permanently_deleted_ ? "profile_deleted"
+                                                  : "sync_unavailable"));
+    }
+    return;
+  }
+  if (!in_flight_ || !active_op_is_login_) {
+    if (callback) std::move(callback).Run(true, base::Value(StatusToDict()));
+    return;
+  }
+  if (active_op_cancel_) {
+    active_op_cancel_->store(true, std::memory_order_release);
+  }
+  ++session_gen_;
+  NotifyChanged();
+  if (callback) std::move(callback).Run(true, base::Value(StatusToDict()));
+}
+
 void ZanSyncCoordinator::RunRpc(std::string subcommand,
                                 bool confirm,
                                 std::string expected_email,
                                 RpcCallback callback) {
+  if (subcommand == "cancel-login" || subcommand == "syncCancelSignIn") {
+    CancelSignIn(std::move(callback));
+    return;
+  }
   if (HaltIfProfileDeleted()) {
     std::move(callback).Run(
         false, base::Value(permanently_deleted_ ? "profile_deleted"
@@ -558,6 +591,29 @@ void ZanSyncCoordinator::RunRpc(std::string subcommand,
                  std::move(callback));
 }
 
+void ZanSyncCoordinator::RefreshOAuthConfiguredAsync() {
+  if (shutting_down_ || oauth_configured_requested_) return;
+  oauth_configured_requested_ = true;
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+       base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+      base::BindOnce(
+          [](base::FilePath ed) {
+            return ReadSyncOAuthConfigBlocking(ed).IsConfigured();
+          },
+          GetZanExecutableDir()),
+      base::BindOnce(&ZanSyncCoordinator::OnOAuthConfiguredLoaded,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void ZanSyncCoordinator::OnOAuthConfiguredLoaded(bool configured) {
+  if (shutting_down_ || permanently_deleted_) return;
+  oauth_configured_ = configured;
+  if (!local_state_loaded_) status_.configured = configured;
+  NotifyChanged();
+}
+
 void ZanSyncCoordinator::RefreshLocalStateAsync() {
   if (HaltIfProfileDeleted() || in_flight_ || profile_id_.empty() ||
       !IsFeatureActive()) {
@@ -589,6 +645,7 @@ void ZanSyncCoordinator::OnLocalStateLoaded(uint64_t seq,
   }
   const SyncPrefs eff = EffectivePrefs();
   local_state_loaded_ = true;
+  oauth_configured_ = result.status.configured;
   status_ = std::move(result.status);
   NormalizeSettledStatus(status_, eff.enabled);
   status_.enabled = eff.enabled;
@@ -662,6 +719,7 @@ void ZanSyncCoordinator::StartOperation(std::string subcommand,
   in_flight_ = true;
   active_op_is_logout_ =
       (subcommand == "logout" || subcommand == "delete-remote");
+  active_op_is_login_ = (subcommand == "login");
   active_op_is_sync_ = (subcommand == "sync");
   active_op_cancel_ = std::make_shared<std::atomic<bool>>(false);
   active_op_export_sync_rev_.reset();
@@ -1002,6 +1060,7 @@ void ZanSyncCoordinator::FinishOperation(bool ok,
   ++local_read_seq_;
   in_flight_ = false;
   active_op_is_logout_ = false;
+  active_op_is_login_ = false;
   active_op_is_sync_ = false;
   active_op_cancel_.reset();
   active_op_export_sync_rev_.reset();
@@ -1093,6 +1152,11 @@ void ZanSyncCoordinator::OnOperationFinished(uint64_t op_gen,
   if (subcommand == "login") {
     if (result.status.state != "signed_out" && result.status.state != "error" &&
         result.status.state != "paused_reauth") {
+      // Login succeeded and entered the pref-commit phase: end the cancellable
+      // sign-in window before enqueueing `enabled=true` so a concurrent
+      // `CancelSignIn` cannot bump `session_gen_` while persistence is queued.
+      active_op_is_login_ = false;
+      active_op_cancel_.reset();
       EnqueuePrefWrite(
           base::BindOnce([](SyncPrefs& c) {
             c.enabled = true;
@@ -1135,6 +1199,9 @@ void ZanSyncCoordinator::OnOperationFinished(uint64_t op_gen,
               weak_factory_.GetWeakPtr(), op_gen, std::move(result)),
           op_gen);
       return;
+    } else {
+      result.status =
+          ResolvePostLoginFailureStatus(status_, std::move(result.status));
     }
   } else if (subcommand == "sync") {
     if (result.status.state == "synced") {

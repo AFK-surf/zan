@@ -876,6 +876,114 @@ void TestBoundedPipeAndProcessCleanup() {
   }
 #endif
 }
+
+void TestProjectSyncStatusView() {
+  zan::SyncStatusInfo st;
+  st.configured = false;
+  st.state = "error";
+  st.message = "Temporary error";
+  st.consecutive_failures = 3;
+  st.last_error_offline = true;
+  zan::SyncPrefs eff;
+  eff.feature_enabled = false;
+  eff.enabled = false;
+
+  // !featureEnabled still exposes real build OAuth configured=true
+  auto v_disabled = zan::ProjectSyncStatusView(
+      st, eff, /*feature_active=*/false, /*in_flight=*/false,
+      /*active_op_is_logout=*/false, /*offline=*/false,
+      /*oauth_configured=*/true);
+  Check(v_disabled.configured,
+        "!featureEnabled reports real oauth_configured=true");
+  Check(v_disabled.consecutive_failures == 3,
+        "online view preserves consecutive_failures");
+  Check(v_disabled.last_error_offline,
+        "last_error_offline preserved in status view");
+
+  // Offline hides consecutive_failures while keeping last_error_offline
+  eff.feature_enabled = true;
+  eff.enabled = true;
+  auto v_offline = zan::ProjectSyncStatusView(
+      st, eff, /*feature_active=*/true, /*in_flight=*/false,
+      /*active_op_is_logout=*/false, /*offline=*/true,
+      /*oauth_configured=*/true);
+  Check(v_offline.consecutive_failures == 0,
+        "offline StatusToDict suppresses consecutive_failures");
+  Check(v_offline.last_error_offline,
+        "offline StatusToDict preserves last_error_offline");
+
+  // In-flight shows syncing
+  auto v_inflight = zan::ProjectSyncStatusView(
+      st, eff, /*feature_active=*/true, /*in_flight=*/true,
+      /*active_op_is_logout=*/false, /*offline=*/false,
+      /*oauth_configured=*/true);
+  Check(v_inflight.state == "syncing" && v_inflight.message == "Syncing...",
+        "in-flight status view shows syncing");
+}
+
+void TestSyncRpcAndFailureStatusPolicies() {
+  // ResolveSyncRpcSubcommand
+  Check(zan::ResolveSyncRpcSubcommand("syncSignIn") == "login",
+        "syncSignIn -> login");
+  Check(zan::ResolveSyncRpcSubcommand("syncNow") == "sync",
+        "syncNow -> sync");
+  Check(zan::ResolveSyncRpcSubcommand("syncDisconnect") == "logout",
+        "syncDisconnect -> logout");
+  Check(zan::ResolveSyncRpcSubcommand("syncDeleteCloudData") == "delete-remote",
+        "syncDeleteCloudData -> delete-remote");
+  Check(zan::ResolveSyncRpcSubcommand("syncCancelSignIn") == "cancel-login",
+        "syncCancelSignIn -> cancel-login");
+  Check(!zan::ResolveSyncRpcSubcommand("unknownMethod").has_value(),
+        "unknown RPC method returns nullopt");
+
+  // ResolvePostLoginFailureStatus preserves paused_reauth & identity
+  zan::SyncStatusInfo prev;
+  prev.state = "paused_reauth";
+  prev.message = "Session expired.";
+  prev.account_email = "lin@example.com";
+  prev.device_id = "dev-1";
+  for (const char* next_state : {"error", "signed_out", "paused_reauth"}) {
+    zan::SyncStatusInfo nxt;
+    nxt.state = next_state;
+    if (std::string_view(next_state) == "error") nxt.message.clear();
+    auto resolved = zan::ResolvePostLoginFailureStatus(prev, nxt);
+    Check(resolved.state == "paused_reauth",
+          "reauth failure preserves paused_reauth");
+    Check(resolved.message == "Session expired.",
+          "reauth failure backfills message");
+    Check(resolved.account_email == "lin@example.com" &&
+              resolved.device_id == "dev-1",
+          "reauth failure backfills account_email and device_id");
+  }
+  zan::SyncStatusInfo prev_so;
+  prev_so.state = "signed_out";
+  zan::SyncStatusInfo nxt_err;
+  nxt_err.state = "error";
+  nxt_err.message = "Timed out";
+  auto non_reauth = zan::ResolvePostLoginFailureStatus(prev_so, nxt_err);
+  Check(non_reauth.state == "error" && non_reauth.message == "Timed out",
+        "non-paused_reauth login error stays error");
+
+  // NormalizeNonZeroExitStatus: only sync preserves signed_out; empty or
+  // default "Sync is off" copy is replaced with error copy on non-sync error.
+  zan::SyncStatusInfo so;
+  so.state = "signed_out";
+  so.message = "Sync is off";
+  Check(zan::NormalizeNonZeroExitStatus("sync", so).state == "signed_out",
+        "sync non-zero exit preserves signed_out");
+  for (const char* sub : {"logout", "delete-remote", "login"}) {
+    auto res = zan::NormalizeNonZeroExitStatus(sub, so);
+    Check(res.state == "error" &&
+              res.message == "Sync could not finish — will try again later.",
+          "non-sync non-zero exit converts signed_out and replaces Sync is off");
+  }
+  zan::SyncStatusInfo reauth;
+  reauth.state = "paused_reauth";
+  Check(zan::NormalizeNonZeroExitStatus("logout", reauth).state ==
+            "paused_reauth",
+        "non-zero exit preserves paused_reauth");
+}
+
 }  // namespace
 
 int main() {
@@ -890,6 +998,8 @@ int main() {
   TestHex8Boundaries();
   TestOAuthLaunchUrlAndExtractLine();
   TestBoundedPipeAndProcessCleanup();
+  TestProjectSyncStatusView();
+  TestSyncRpcAndFailureStatusPolicies();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }

@@ -637,22 +637,28 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     reader_thread.join();
   }
   if (timed_out) {
-    SyncStatusInfo to = ReadSyncStatusBlocking(
+    SyncStatusInfo disk = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled);
+    SyncStatusInfo to = disk;
     to.state = "error";
     to.message = "Sync timed out — will try again later.";
-    return to;
+    return subcommand == "login"
+               ? ResolvePostLoginFailureStatus(disk, std::move(to))
+               : to;
   }
   if (user_cancelled) {
     return ReadSyncStatusBlocking(user_data_dir, exe_dir, valid_profile,
                                   enabled);
   }
   if (aborted) {
-    SyncStatusInfo ab = ReadSyncStatusBlocking(
+    SyncStatusInfo disk = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled);
+    SyncStatusInfo ab = disk;
     ab.state = "error";
     ab.message = "Sign-in could not be completed.";
-    return ab;
+    return subcommand == "login"
+               ? ResolvePostLoginFailureStatus(disk, std::move(ab))
+               : ab;
   }
 
   const bool effective_enabled =
@@ -662,12 +668,8 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
           : enabled;
   SyncStatusInfo updated = ReadSyncStatusBlocking(
       user_data_dir, exe_dir, valid_profile, effective_enabled);
-  if (exit_code != 0 && updated.state != "error" &&
-      updated.state != "paused_reauth" && updated.state != "signed_out") {
-    updated.state = "error";
-    if (updated.message.empty()) {
-      updated.message = "Sync could not finish — will try again later.";
-    }
+  if (exit_code != 0) {
+    updated = NormalizeNonZeroExitStatus(subcommand, std::move(updated));
   }
   return updated;
 }
@@ -684,6 +686,7 @@ base::DictValue SyncStatusToDict(const SyncStatusInfo& info,
   d.Set("lastSyncMs", static_cast<double>(info.last_sync_ms));
   d.Set("nextRetryMs", static_cast<double>(info.next_retry_ms));
   d.Set("consecutiveFailures", info.consecutive_failures);
+  d.Set("lastErrorOffline", info.last_error_offline);
   d.Set("deviceId", SafeUtf8(info.device_id));
   d.Set("pendingChanges", info.pending_changes);
   base::ListValue synced_scopes;

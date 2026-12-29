@@ -72,6 +72,7 @@ class ZanSyncCoordinator
               bool confirm,
               std::string expected_email,
               RpcCallback callback);
+  void CancelSignIn(RpcCallback callback);
 
   // ProfileObserver:
   void OnProfileWillBeDestroyed(Profile* profile) override;
@@ -124,6 +125,8 @@ class ZanSyncCoordinator
   void OnScopeOffWriteSettled();
 
   void RefreshLocalStateAsync();
+  void RefreshOAuthConfiguredAsync();
+  void OnOAuthConfiguredLoaded(bool configured);
   void OnLocalStateLoaded(uint64_t seq, SyncRunResult result);
   void ArmTimer();
   void OnTimerFired();
@@ -177,7 +180,10 @@ class ZanSyncCoordinator
   bool offline_ = false;
   bool in_flight_ = false;
   bool active_op_is_logout_ = false;
+  bool active_op_is_login_ = false;
   bool active_op_is_sync_ = false;
+  bool oauth_configured_requested_ = false;
+  std::optional<bool> oauth_configured_;
   bool pref_write_in_flight_ = false;
   bool runtime_feature_halted_ = false;
   bool runtime_enabled_halted_ = false;
