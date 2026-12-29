@@ -117,23 +117,13 @@ struct Value {
   std::optional<double> GetIfDouble() const {
     return kind == Kind::kNumber ? std::optional<double>(num_val) : std::nullopt;
   }
-  const string* GetIfString() const {
-    return kind == Kind::kString ? &str_val : nullptr;
-  }
+  const string* GetIfString() const { return kind == Kind::kString ? &str_val : nullptr; }
   DictValue& GetDict() { return *GetIfDict(); }
   const DictValue& GetDict() const { return *GetIfDict(); }
-  DictValue* GetIfDict() {
-    return kind == Kind::kDict ? dict_val.get() : nullptr;
-  }
-  const DictValue* GetIfDict() const {
-    return kind == Kind::kDict ? dict_val.get() : nullptr;
-  }
-  ListValue* GetIfList() {
-    return kind == Kind::kList ? list_val.get() : nullptr;
-  }
-  const ListValue* GetIfList() const {
-    return kind == Kind::kList ? list_val.get() : nullptr;
-  }
+  DictValue* GetIfDict() { return kind == Kind::kDict ? dict_val.get() : nullptr; }
+  const DictValue* GetIfDict() const { return kind == Kind::kDict ? dict_val.get() : nullptr; }
+  ListValue* GetIfList() { return kind == Kind::kList ? list_val.get() : nullptr; }
+  const ListValue* GetIfList() const { return kind == Kind::kList ? list_val.get() : nullptr; }
   Value Clone() const;
 };
 
@@ -173,13 +163,8 @@ struct DictValue : std::map<string, Value> {
   struct ConstIter {
     std::map<string, Value>::const_iterator it;
     bool operator!=(const ConstIter& o) const { return it != o.it; }
-    ConstIter& operator++() {
-      ++it;
-      return *this;
-    }
-    std::pair<const string&, const Value&> operator*() const {
-      return {it->first, it->second};
-    }
+    ConstIter& operator++() { ++it; return *this; }
+    std::pair<const string&, const Value&> operator*() const { return {it->first, it->second}; }
   };
   ConstIter begin() const { return ConstIter{std::map<string, Value>::begin()}; }
   ConstIter end() const { return ConstIter{std::map<string, Value>::end()}; }
@@ -187,18 +172,12 @@ struct DictValue : std::map<string, Value> {
     const Value* v = Find(k);
     return v ? v->GetIfString() : nullptr;
   }
-  ListValue* FindList(const string& k) {
-    Value* v = Find(k);
-    return v ? v->GetIfList() : nullptr;
-  }
+  ListValue* FindList(const string& k) { Value* v = Find(k); return v ? v->GetIfList() : nullptr; }
   const ListValue* FindList(const string& k) const {
     const Value* v = Find(k);
     return v ? v->GetIfList() : nullptr;
   }
-  DictValue* FindDict(const string& k) {
-    Value* v = Find(k);
-    return v ? v->GetIfDict() : nullptr;
-  }
+  DictValue* FindDict(const string& k) { Value* v = Find(k); return v ? v->GetIfDict() : nullptr; }
   const DictValue* FindDict(const string& k) const {
     const Value* v = Find(k);
     return v ? v->GetIfDict() : nullptr;
@@ -208,9 +187,7 @@ struct DictValue : std::map<string, Value> {
   std::optional<Value> Extract(const string& k);
   DictValue Clone() const {
     DictValue out;
-    for (const auto& [k, v] : *this) {
-      out.Set(k, v.Clone());
-    }
+    for (const auto& [k, v] : *this) out.Set(k, v.Clone());
     return out;
   }
 };
@@ -221,18 +198,14 @@ struct ListValue : std::vector<Value> {
   void Insert(const_iterator pos, Value v) { insert(pos, std::move(v)); }
   ListValue Clone() const {
     ListValue out;
-    for (const auto& v : *this) {
-      out.Append(v.Clone());
-    }
+    for (const auto& v : *this) out.Append(v.Clone());
     return out;
   }
 };
 
 std::optional<Value> DictValue::Extract(const string& k) {
   auto it = find(k);
-  if (it == std::map<string, Value>::end()) {
-    return std::nullopt;
-  }
+  if (it == std::map<string, Value>::end()) return std::nullopt;
   Value out = std::move(it->second);
   erase(it);
   return out;
@@ -249,18 +222,12 @@ Value::Value(ListValue&& l)
 
 Value Value::Clone() const {
   switch (kind) {
-    case Kind::kNone:
-      return Value();
-    case Kind::kBool:
-      return Value(bool_val);
-    case Kind::kNumber:
-      return Value(num_val);
-    case Kind::kString:
-      return Value(str_val);
-    case Kind::kDict:
-      return Value(dict_val->Clone());
-    case Kind::kList:
-      return Value(list_val->Clone());
+    case Kind::kNone: return Value();
+    case Kind::kBool: return Value(bool_val);
+    case Kind::kNumber: return Value(num_val);
+    case Kind::kString: return Value(str_val);
+    case Kind::kDict: return Value(dict_val->Clone());
+    case Kind::kList: return Value(list_val->Clone());
   }
   return Value();
 }
@@ -269,24 +236,12 @@ string EscapeJson(const string& s) {
   string out = "\"";
   for (unsigned char c : s) {
     switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out.push_back(static_cast<char>(c));
-        break;
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default: out.push_back(static_cast<char>(c)); break;
     }
   }
   out.push_back('"');
@@ -354,10 +309,7 @@ class MiniJsonParser {
 
  private:
   void SkipWs() {
-    while (pos_ < s_.size() &&
-           std::isspace(static_cast<unsigned char>(s_[pos_]))) {
-      ++pos_;
-    }
+    while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
   }
 
   std::optional<string> ParseString() {
@@ -371,27 +323,13 @@ class MiniJsonParser {
         if (pos_ >= s_.size()) return std::nullopt;
         char e = s_[pos_++];
         switch (e) {
-          case '"':
-            out.push_back('"');
-            break;
-          case '\\':
-            out.push_back('\\');
-            break;
-          case '/':
-            out.push_back('/');
-            break;
-          case 'n':
-            out.push_back('\n');
-            break;
-          case 'r':
-            out.push_back('\r');
-            break;
-          case 't':
-            out.push_back('\t');
-            break;
-          default:
-            out.push_back(e);
-            break;
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          default: out.push_back(e); break;
         }
       } else {
         out.push_back(c);
@@ -406,17 +344,13 @@ class MiniJsonParser {
     char c = s_[pos_];
     if (c == '"') {
       auto str = ParseString();
-      if (!str) return std::nullopt;
-      return Value(std::move(*str));
+      return str ? std::optional<Value>(Value(std::move(*str))) : std::nullopt;
     }
     if (c == '{') {
       ++pos_;
       DictValue d;
       SkipWs();
-      if (pos_ < s_.size() && s_[pos_] == '}') {
-        ++pos_;
-        return Value(std::move(d));
-      }
+      if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return Value(std::move(d)); }
       while (pos_ < s_.size()) {
         SkipWs();
         auto key = ParseString();
@@ -428,14 +362,8 @@ class MiniJsonParser {
         if (!val) return std::nullopt;
         d.Set(std::move(*key), std::move(*val));
         SkipWs();
-        if (pos_ < s_.size() && s_[pos_] == ',') {
-          ++pos_;
-          continue;
-        }
-        if (pos_ < s_.size() && s_[pos_] == '}') {
-          ++pos_;
-          return Value(std::move(d));
-        }
+        if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
+        if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return Value(std::move(d)); }
         return std::nullopt;
       }
       return std::nullopt;
@@ -444,45 +372,26 @@ class MiniJsonParser {
       ++pos_;
       ListValue l;
       SkipWs();
-      if (pos_ < s_.size() && s_[pos_] == ']') {
-        ++pos_;
-        return Value(std::move(l));
-      }
+      if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return Value(std::move(l)); }
       while (pos_ < s_.size()) {
         auto val = ParseValue();
         if (!val) return std::nullopt;
         l.Append(std::move(*val));
         SkipWs();
-        if (pos_ < s_.size() && s_[pos_] == ',') {
-          ++pos_;
-          continue;
-        }
-        if (pos_ < s_.size() && s_[pos_] == ']') {
-          ++pos_;
-          return Value(std::move(l));
-        }
+        if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
+        if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return Value(std::move(l)); }
         return std::nullopt;
       }
       return std::nullopt;
     }
-    if (s_.compare(pos_, 4, "true") == 0) {
-      pos_ += 4;
-      return Value(true);
-    }
-    if (s_.compare(pos_, 5, "false") == 0) {
-      pos_ += 5;
-      return Value(false);
-    }
-    if (s_.compare(pos_, 4, "null") == 0) {
-      pos_ += 4;
-      return Value();
-    }
+    if (s_.compare(pos_, 4, "true") == 0) { pos_ += 4; return Value(true); }
+    if (s_.compare(pos_, 5, "false") == 0) { pos_ += 5; return Value(false); }
+    if (s_.compare(pos_, 4, "null") == 0) { pos_ += 4; return Value(); }
     if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
       size_t start = pos_;
       if (s_[pos_] == '-') ++pos_;
       while (pos_ < s_.size() &&
-             (std::isdigit(static_cast<unsigned char>(s_[pos_])) ||
-              s_[pos_] == '.')) {
+             (std::isdigit(static_cast<unsigned char>(s_[pos_])) || s_[pos_] == '.')) {
         ++pos_;
       }
       return Value(std::stod(s_.substr(start, pos_ - start)));
@@ -1933,131 +1842,92 @@ int main() {
   }
 #endif
 
-  // 5. Case-insensitive volume protection (Astra R2 P1 #2 — runs on BOTH
-  //    macOS APFS and Windows NTFS!). Also verifies genuine orphans on the same
-  //    volume are still cleaned.
   {
+    // 5. Case-insensitive volume protection (macOS APFS & Windows NTFS).
     auto dir = base_tmp / "case_variant";
     std::filesystem::create_directories(dir / "profiles");
     base::FilePath root(dir);
     auto lower = root.AppendASCII("profiles").AppendASCII("profile 1.json");
     auto canonical = root.AppendASCII("profiles").AppendASCII("Profile 1.json");
     auto ghost = root.AppendASCII("profiles").AppendASCII("Ghost.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(lower, "{\"favorites\":[\"keep\"]}"),
-           "seed lowercase profile 1.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(ghost, "{}"),
-           "seed Ghost.json alongside case variant");
-
+    auto wj = [](const base::FilePath& p, const string& s) {
+      return zan::WriteJsonAtomicallyOnIo(p, s);
+    };
+    Expect(wj(lower, "{\"favorites\":[\"keep\"]}"), "seed lowercase profile 1.json");
+    Expect(wj(ghost, "{}"), "seed Ghost.json alongside case variant");
     const auto id_lower = zan::GetFileIdentityOnIo(lower);
     const auto id_canon = zan::GetFileIdentityOnIo(canonical);
     const auto id_ghost = zan::GetFileIdentityOnIo(ghost);
-    Expect(id_lower.status == zan::FileIdentityStatus::kFound,
-           "lowercase file identity found");
-    Expect(id_ghost.status == zan::FileIdentityStatus::kFound,
-           "ghost file identity found");
-    Expect(!id_lower.SameAs(id_ghost),
-           "distinct files never share OS file identity");
-
-    // Determine volume case-sensitivity INDEPENDENTLY via std::filesystem::equivalent
-    // on a separate probe file (never using GetFileIdentityOnIo::SameAs itself).
+    Expect(id_lower.status == zan::FileIdentityStatus::kFound, "lowercase file identity found");
+    Expect(id_ghost.status == zan::FileIdentityStatus::kFound, "ghost file identity found");
+    Expect(!id_lower.SameAs(id_ghost), "distinct files never share OS file identity");
     auto fs_probe_lower = dir / "fs_case_probe_a";
     auto fs_probe_upper = dir / "FS_CASE_PROBE_A";
-    Expect(zan::WriteJsonAtomicallyOnIo(base::FilePath(fs_probe_lower), "x"),
-           "seed independent case-sensitivity probe");
+    Expect(wj(base::FilePath(fs_probe_lower), "x"), "seed independent case-sensitivity probe");
     std::error_code eq_ec;
     const bool volume_case_insensitive =
-        std::filesystem::equivalent(fs_probe_lower, fs_probe_upper, eq_ec) &&
-        !eq_ec;
+        std::filesystem::equivalent(fs_probe_lower, fs_probe_upper, eq_ec) && !eq_ec;
     Expect(id_lower.SameAs(id_canon) == volume_case_insensitive,
            "GetFileIdentityOnIo matches independent std::filesystem::equivalent");
-    D g{
-        {"spaces", L{D{{"id", "s_def"}, {"profileId", "Default"}},
+    D g{{"spaces", L{D{{"id", "s_def"}, {"profileId", "Default"}},
                      D{{"id", "s_lc"}, {"profileId", "profile 1"}},
                      D{{"id", "s_ghost"}, {"profileId", "Ghost"}}}},
         {"atcRules", L{D{{"id", "r_lc"}, {"targetProfileId", "profile 1"}},
-                       D{{"id", "r_ghost"}, {"targetProfileId", "Ghost"}}}},
-    };
-    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                        *base::WriteJson(g)),
-           "seed case-variant global.json");
-
+                       D{{"id", "r_ghost"}, {"targetProfileId", "Ghost"}}}}};
+    Expect(wj(root.AppendASCII("global.json"), *base::WriteJson(g)), "seed case-variant global.json");
     Store s;
-    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default", "Profile 1"},
-                                               "Default");
+    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default", "Profile 1"}, "Default");
     Expect(res.ok, "case-variant reconcile succeeds");
-    Expect(!std::filesystem::exists(ghost.p),
-           "genuine orphan Ghost.json deleted");
+    Expect(!std::filesystem::exists(ghost.p), "genuine orphan Ghost.json deleted");
     string disk = ReadFileText(dir / "global.json");
-    Expect(disk.find("s_ghost") == string::npos &&
-               disk.find("r_ghost") == string::npos,
+    Expect(disk.find("s_ghost") == string::npos && disk.find("r_ghost") == string::npos,
            "genuine orphan space and ATC rule stripped");
     if (volume_case_insensitive) {
-      Expect(zan::GetFileIdentityOnIo(canonical).status ==
-                 zan::FileIdentityStatus::kFound,
+      Expect(zan::GetFileIdentityOnIo(canonical).status == zan::FileIdentityStatus::kFound,
              "case-insensitive volume preserves live Profile 1.json");
       Expect(ReadFileText(canonical.p).find("keep") != string::npos,
              "live Profile 1.json contents intact");
-      Expect(disk.find("s_lc") != string::npos &&
-                 disk.find("r_lc") != string::npos,
+      Expect(disk.find("s_lc") != string::npos && disk.find("r_lc") != string::npos,
              "case-variant global.json refs aliasing live file preserved");
     }
-
-    // 5b. Directory-only case variant (no global.json) + canonical file with
-    //     lowercase global.json reference ONLY.
+    // 5b. Directory-only case variant + canonical file with lowercase global.json ref.
     auto dir2 = base_tmp / "case_variant_canon_file";
     std::filesystem::create_directories(dir2 / "profiles");
     base::FilePath root2(dir2);
     auto canon2 = root2.AppendASCII("profiles").AppendASCII("Profile 1.json");
-    Expect(zan::WriteJsonAtomicallyOnIo(canon2, "{\"favorites\":[\"stay\"]}"),
-           "seed canonical Profile 1.json");
+    Expect(wj(canon2, "{\"favorites\":[\"stay\"]}"), "seed canonical Profile 1.json");
     D g2{{"spaces", L{D{{"id", "s_def"}, {"profileId", "Default"}},
                       D{{"id", "s_lc2"}, {"profileId", "profile 1"}}}}};
-    Expect(zan::WriteJsonAtomicallyOnIo(root2.AppendASCII("global.json"),
-                                        *base::WriteJson(g2)),
+    Expect(wj(root2.AppendASCII("global.json"), *base::WriteJson(g2)),
            "seed global.json with lowercase profile 1 ref");
     Store s2;
-    auto res2 = s2.ReconcileOrphanedProfilesOnIo(
-        root2, {"Default", "Profile 1"}, "Default");
+    auto res2 = s2.ReconcileOrphanedProfilesOnIo(root2, {"Default", "Profile 1"}, "Default");
     Expect(res2.ok, "reconcile with canonical file + lowercase ref succeeds");
     if (volume_case_insensitive) {
-      Expect(zan::GetFileIdentityOnIo(canon2).status ==
-                 zan::FileIdentityStatus::kFound,
+      Expect(zan::GetFileIdentityOnIo(canon2).status == zan::FileIdentityStatus::kFound,
              "canonical Profile 1.json NOT deleted by lowercase global.json ref");
       Expect(ReadFileText(canon2.p).find("stay") != string::npos,
              "canonical Profile 1.json contents preserved");
     }
-
-    // 5c. Astra PR #57 P1 probe: active Profile 1 has a real Chromium profile
-    //     directory `<User Data>/Profile 1/` but NO `Zan/profiles/Profile 1.json`
-    //     yet; global.json references lowercase `profile 1` (Space + ATC rule)
-    //     alongside genuine orphan `Ghost`. On case-insensitive volumes, BOTH
-    //     the Space and ATC rule for `profile 1` MUST be preserved while `Ghost`
-    //     is stripped! On case-sensitive volumes, distinct `profile 1` (no dir)
-    //     and `Ghost` are both cleaned.
+    // 5c. Active Profile 1 dir without JSON + lowercase global.json ref alongside Ghost.
     auto user_data = base_tmp / "case_variant_profile_dir_only";
     auto zan_root = user_data / "Zan";
     std::filesystem::create_directories(user_data / "Default");
     std::filesystem::create_directories(user_data / "Profile 1");
     std::filesystem::create_directories(zan_root);
     base::FilePath root3(zan_root);
-    D g3{
-        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
-                     D{{"id", "s_p1_lc"}, {"profileId", "profile 1"}},
-                     D{{"id", "s_ghost"}, {"profileId", "Ghost"}}}},
-        {"atcRules", L{D{{"id", "r_p1_lc"}, {"targetProfileId", "profile 1"}},
-                       D{{"id", "r_ghost"}, {"targetProfileId", "Ghost"}}}},
-    };
-    Expect(zan::WriteJsonAtomicallyOnIo(root3.AppendASCII("global.json"),
-                                        *base::WriteJson(g3)),
+    D g3{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
+                      D{{"id", "s_p1_lc"}, {"profileId", "profile 1"}},
+                      D{{"id", "s_ghost"}, {"profileId", "Ghost"}}}},
+         {"atcRules", L{D{{"id", "r_p1_lc"}, {"targetProfileId", "profile 1"}},
+                        D{{"id", "r_ghost"}, {"targetProfileId", "Ghost"}}}}};
+    Expect(wj(root3.AppendASCII("global.json"), *base::WriteJson(g3)),
            "seed dir-only profile-dir case probe global.json");
     Store s3;
-    auto res3 = s3.ReconcileOrphanedProfilesOnIo(
-        root3, {"Default", "Profile 1"}, "Default");
-    Expect(res3.ok && res3.global_updated,
-           "dir-only case probe reconcile succeeds and cleans Ghost");
+    auto res3 = s3.ReconcileOrphanedProfilesOnIo(root3, {"Default", "Profile 1"}, "Default");
+    Expect(res3.ok && res3.global_updated, "dir-only case probe reconcile succeeds and cleans Ghost");
     string disk3 = ReadFileText(zan_root / "global.json");
-    Expect(disk3.find("s_ghost") == string::npos &&
-               disk3.find("r_ghost") == string::npos,
+    Expect(disk3.find("s_ghost") == string::npos && disk3.find("r_ghost") == string::npos,
            "dir-only case probe strips genuine orphan Ghost");
     if (volume_case_insensitive) {
       Expect(disk3.find("s_p1_lc") != string::npos,
@@ -2065,8 +1935,7 @@ int main() {
       Expect(disk3.find("r_p1_lc") != string::npos,
              "dir-only case probe preserves active Profile 1 ATC rule without JSON");
     } else {
-      Expect(disk3.find("s_p1_lc") == string::npos &&
-                 disk3.find("r_p1_lc") == string::npos,
+      Expect(disk3.find("s_p1_lc") == string::npos && disk3.find("r_p1_lc") == string::npos,
              "case-sensitive volume cleans distinct profile 1 with no dir");
     }
 
@@ -2347,6 +2216,90 @@ int main() {
     auto dup1 = pin_ins(spdup, pdup_root, "p-dup", "https://dup.test", D{{"skipTombstoned", true}, {"ifTombstone", D{{"deleted_at_ms", 1000.0}, {"updated_at_ms", 0.0}}}}), nt1 = pin_ins(spt, pt_root, "p-new", "https://new.test", D{{"skipTombstoned", true}, {"ifTombstone", pt2->Clone()}}), bad1 = pin_ins(spt, pt_root, "p-1", "https://p1.test", D{{"skipTombstoned", true}, {"ifTombstone", D{{"deleted_at_ms", 0.0}, {"updated_at_ms", 0.0}}}}), nsk1 = pin_ins(spt, pt_root, "p-1", "https://p1.test", D{{"ifTombstone", pt2->Clone()}}), ex1 = pin_ins(spt, pt_root, "p-live", "https://live.test", D{{"skipTombstoned", true}, {"ifTombstone", pt2->Clone()}});
     const L* ex1_l = ex1.effective_patch.FindList("__existing_pinnedTabs");
     Expect(dup1.ok && !dup1.wrote_profile && has_id(dup1.effective_patch.FindList("__tombstoned_pinnedTabs"), "p-dup") && nt1.ok && !nt1.wrote_profile && has_id(nt1.effective_patch.FindList("__skipped_pinnedTabs"), "p-new") && !nt1.effective_patch.FindList("__tombstoned_pinnedTabs") && !bad1.ok && bad1.error == "invalid_if_tombstone" && !nsk1.ok && nsk1.error == "invalid_insert" && ex1.ok && !ex1.wrote_profile && ex1_l && ex1_l->size() == 1 && zan::TextOf((*ex1_l)[0], "id") == "p-live", "ifTombstone CAS edge cases (dup, absent, invalid, missing skipTombstoned, existing live)");
+
+    // PR 2b-2-store-fav: favorites receipts, ifTombstone CAS, cap, failOnSkip, requireRemoved, restoreOrder.
+    auto fav_dir = mk_dir("sync_fav_prim"), full_dir = mk_dir("sync_fav_cap"), seq_dir = mk_dir("sync_fav_seq");
+    base::FilePath fav_rt(fav_dir), full_rt(full_dir), seq_rt(seq_dir); Store sfav, sfull, sseq;
+    auto fav_row = [&](const char* id, const char* u) { return D{{"id", id}, {"url", u}, {"updated_at_ms", kSyncNow}}; };
+    auto fav_op = [&](Store& st, const base::FilePath& rt, D op) { return st.WriteProfileOnIo(rt, "Default", D{{"__ops", D{{"favorites", std::move(op)}}}}); };
+    auto fav_pin = [&](D pin_op, const char* rm_id = "f-1") {
+      return sfav.DispatchWriteReply("Default", sfav.WriteProfileOnIo(fav_rt, "Default", D{{"__ops", D{{"favorites", D{{"remove", L{rm_id}}}}, {"pinnedTabs", std::move(pin_op)}}}}));
+    };
+    auto fav_ids = [](Store& st) {
+      std::string out;
+      if (const L* l = st.io_profiles_["Default"].FindList("favorites")) for (const auto& v : *l) { if (!out.empty()) out += ","; out += zan::TextOf(v, "id"); }
+      return out;
+    };
+    put_j(fav_dir / "global.json", D{{"spaces", L{D{{"id", "sp-live"}, {"profileId", "Default"}, {"name", "L"}}}}});
+    put_j(fav_dir / "profiles" / "Default.json", D{
+        {"favorites", L{fav_row("f-0", "https://f0.test"), fav_row("f-1", "https://f1.test"), fav_row("f-2", "https://f2.test")}},
+        {"syncTombstones", D{{"pinnedTabs", L{D{{"id", "p-tomb"}, {"updated_at_ms", kSyncNow}, {"deleted_at_ms", kSyncNow}}}},
+                             {"favorites", L{D{{"id", "f-sat"}, {"updated_at_ms", 0.0}, {"deleted_at_ms", kMaxSafe}}}}}}});
+    auto fav_rm1 = fav_op(sfav, fav_rt, D{{"remove", L{"f-1"}}});
+    const L* rmi = fav_rm1.effective_patch.FindList("__removedItems_favorites");
+    const D* rmt = fav_rm1.effective_patch.FindDict("__removedTombstone_favorites"), *ft1 = rmt ? rmt->FindDict("f-1") : nullptr;
+    const D* rmp = fav_rm1.effective_patch.FindDict("__removedPrevId_favorites"), *rmx = fav_rm1.effective_patch.FindDict("__removedIndex_favorites");
+    Expect(fav_rm1.ok && rmi && rmi->size() == 1 && zan::TextOf((*rmi)[0], "url") == "https://f1.test" && ft1 && ft1->FindDouble("deleted_at_ms").value_or(0.0) > 0.0 && ft1->contains("updated_at_ms") && rmp && *rmp->FindString("f-1") == "f-0" && rmx && rmx->FindInt("f-1") == 1, "favorites remove returns item, tomb, prevId, index");
+    put_j(seq_dir / "profiles" / "Default.json", D{{"favorites", L{fav_row("a", "https://a.test"), fav_row("b", "https://b.test"), fav_row("c", "https://c.test")}}});
+    auto rseq = fav_op(sseq, seq_rt, D{{"remove", L{"a", "b"}}});
+    const D* sprev = rseq.effective_patch.FindDict("__removedPrevId_favorites"), *sidx = rseq.effective_patch.FindDict("__removedIndex_favorites");
+    Expect(rseq.ok && sprev && *sprev->FindString("a") == "" && *sprev->FindString("b") == "" && sidx && sidx->FindInt("a") == 0 && sidx->FindInt("b") == 1 && sseq.io_profiles_["Default"].FindList("favorites")->size() == 1, "first-item and consecutive favorites remove emit exact prevId and index");
+    int wc0 = base::g_write_call_count; const uint64_t ver0 = sfav.version_; const size_t ev0 = sfav.change_callbacks_.events.size();
+    auto f_bad = fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", "bad"}});
+    D bad_t{{"deleted_at_ms", ft1->FindDouble("deleted_at_ms").value_or(0.0) + 1.0}, {"updated_at_ms", ft1->FindDouble("updated_at_ms").value_or(0.0)}};
+    auto f_mis = sfav.DispatchWriteReply("Default", fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", bad_t.Clone()}, {"patch", L{}}, {"order", L{"f-2", "f-0"}}}));
+    auto f_abs = fav_op(sfav, fav_rt, D{{"upsert", L{fav_row("f-none", "https://n.test")}}, {"ifTombstone", ft1->Clone()}});
+    auto f_sat = fav_op(sfav, fav_rt, D{{"upsert", L{fav_row("f-sat", "https://s.test")}}, {"ifTombstone", D{{"deleted_at_ms", kMaxSafe}, {"updated_at_ms", 0.0}}}});
+    const L* fl0 = sfav.io_profiles_["Default"].FindList("favorites");
+    Expect(!f_bad.ok && f_bad.error == "invalid_if_tombstone" && f_mis->ok && f_abs.ok && f_sat.ok && base::g_write_call_count == wc0 && sfav.version_ == ver0 && sfav.change_callbacks_.events.size() == ev0 && fl0->size() == 2 && zan::TextOf((*fl0)[0], "id") == "f-0" && zan::TextOf((*fl0)[1], "id") == "f-2", "favorites ifTombstone rejects bad/mismatch+patch[]+order/absent/saturated (0 writes)");
+    auto f_ok = fav_op(sfav, fav_rt, D{{"upsert", L{(*rmi)[0].Clone()}}, {"ifTombstone", ft1->Clone()}, {"order", L{"f-0", "f-1", "f-2"}}});
+    Expect(f_ok.ok && f_ok.wrote_profile && zan::TextOf((*sfav.io_profiles_["Default"].FindList("favorites"))[1], "id") == "f-1", "matching favorites ifTombstone restores f-1 in original slot");
+    L twelve; for (int i = 0; i < 12; ++i) twelve.Append(fav_row(("ff-" + std::to_string(i)).c_str(), "https://ff.test"));
+    put_j(full_dir / "profiles" / "Default.json", D{{"favorites", std::move(twelve)}, {"syncTombstones", D{{"favorites", L{D{{"id", "f-old"}, {"deleted_at_ms", 5000.0}, {"updated_at_ms", 4000.0}}}}}}});
+    int wcf = base::g_write_call_count;
+    auto ffull = fav_op(sfull, full_rt, D{{"upsert", L{fav_row("f-old", "https://o.test")}}, {"ifTombstone", D{{"deleted_at_ms", 5000.0}, {"updated_at_ms", 4000.0}}}});
+    Expect(!ffull.ok && ffull.error == "favorites_full" && !ffull.wrote_profile && base::g_write_call_count == wcf && sfull.io_profiles_["Default"].FindList("favorites")->size() == 12 && sfull.io_profiles_["Default"].FindDict("syncTombstones")->FindList("favorites")->size() == 1, "favorites_full rejects matching ifTombstone rollback with 0 partial writes");
+    const auto fsnap0 = *base::WriteJson(D{{"f", sfav.io_profiles_["Default"].FindList("favorites")->Clone()}});
+    int wca = base::g_write_call_count; const uint64_t vera = sfav.version_; const size_t eva = sfav.change_callbacks_.events.size();
+    auto fos_str = fav_pin(D{{"insert", L{D{{"id", "p1"}, {"url", "https://f1.test"}}}}, {"failOnSkip", "bad"}});
+    auto fos_num = fav_pin(D{{"insert", L{D{{"id", "p1"}, {"url", "https://f1.test"}}}}, {"failOnSkip", 1}});
+    auto fos_empty = fav_pin(D{{"insert", L{D{{"id", ""}, {"url", "https://f1.test"}, {"spaceId", "sp-live"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}, {"failOnSkip", true}});
+    auto fos_mix = fav_pin(D{{"insert", L{D{{"id", "p-good"}, {"url", "https://f1.test"}, {"spaceId", "sp-live"}}, D{{"id", 42}, {"url", "https://bad.test"}, {"spaceId", "sp-live"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}, {"failOnSkip", true}});
+    auto fos_dead = fav_pin(D{{"insert", L{D{{"id", "p-n"}, {"url", "https://f1.test"}, {"spaceId", "sp-dead"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}, {"failOnSkip", true}});
+    auto fos_tomb = fav_pin(D{{"insert", L{D{{"id", "p-tomb"}, {"url", "https://f1.test"}, {"spaceId", "sp-live"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}, {"failOnSkip", true}});
+    const auto fsnap1 = *base::WriteJson(D{{"f", sfav.io_profiles_["Default"].FindList("favorites")->Clone()}});
+    const D* stat = sfav.io_profiles_["Default"].FindDict("syncTombstones");
+    Expect(!fos_str->ok && fos_str->error == "invalid_fail_on_skip" && !fos_num->ok && fos_num->error == "invalid_fail_on_skip" && !fos_empty->ok && fos_empty->error == "invalid_insert" && !fos_mix->ok && fos_mix->error == "invalid_insert" && !fos_dead->ok && fos_dead->error == "invalid_pin_space" && !fos_tomb->ok && fos_tomb->error == "pin_tombstoned" && base::g_write_call_count == wca && sfav.version_ == vera && sfav.change_callbacks_.events.size() == eva && fsnap0 == fsnap1 && !sfav.io_profiles_["Default"].FindList("pinnedTabs") && stat->FindList("favorites")->size() == 1, "failOnSkip rejects invalid types/ids/mixed/dead-space/tombstoned atomically (0 writes)");
+    auto mskip = sfav.WriteProfileOnIo(fav_rt, "Default", D{{"__ops", D{{"tabMetaByUrl", D{{"upsert", D{{"https://f1.test", D{{"x", 1}}}}}}}, {"pinnedTabs", D{{"insert", L{D{{"id", "p-tomb"}, {"url", "https://f1.test"}, {"spaceId", "sp-live"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}}}}}});
+    auto aok = fav_pin(D{{"insert", L{D{{"id", "p-ok"}, {"url", "https://f1.test"}, {"spaceId", "sp-live"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}, {"failOnSkip", true}});
+    Expect(mskip.ok && has_id(mskip.effective_patch.FindList("__tombstoned_pinnedTabs"), "p-tomb") && aok->ok && sfav.io_profiles_["Default"].FindList("favorites")->size() == 2 && sfav.io_profiles_["Default"].FindList("pinnedTabs")->size() == 1 && zan::TextOf((*sfav.io_profiles_["Default"].FindList("pinnedTabs"))[0], "id") == "p-ok", "multi-op without failOnSkip keeps skip semantics; failOnSkip=true commits both");
+    // requireRemoved + restoreOrder atomic favorites primitives.
+    auto ro_dir = mk_dir("fav_require_removed_and_restore_order"); base::FilePath ro_rt(ro_dir); Store sro;
+    put_j(ro_dir / "global.json", D{{"spaces", L{D{{"id", "sp1"}, {"profileId", "Default"}, {"name", "S1"}}}}});
+    put_j(ro_dir / "profiles" / "Default.json", D{{"favorites", L{fav_row("A", "https://a.test"), fav_row("F", "https://f.test"), fav_row("B", "https://b.test")}}});
+    auto rm_f = fav_op(sro, ro_rt, D{{"remove", L{"F"}}, {"requireRemoved", L{"F"}}});
+    const D* tf = rm_f.effective_patch.FindDict("__removedTombstone_favorites")->FindDict("F");
+    const L* rf_items = rm_f.effective_patch.FindList("__removedItems_favorites");
+    Expect(rm_f.ok && tf && rf_items && rf_items->size() == 1 && fav_ids(sro) == "A,B", "requireRemoved succeeds when target favorite is actually removed");
+    int wcr = base::g_write_call_count; const uint64_t verr = sro.version_; const size_t evr = sro.change_callbacks_.events.size();
+    auto race_f = sro.DispatchWriteReply("Default", sro.WriteProfileOnIo(ro_rt, "Default", D{{"__ops", D{{"favorites", D{{"remove", L{"F"}}, {"requireRemoved", L{"F"}}}}, {"pinnedTabs", D{{"insert", L{D{{"id", "P2"}, {"url", "https://f.test"}, {"spaceId", "sp1"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}, {"failOnSkip", true}}}}}}));
+    Expect(!race_f->ok && race_f->error == "favorite_not_found" && base::g_write_call_count == wcr && sro.version_ == verr && sro.change_callbacks_.events.size() == evr && !sro.io_profiles_["Default"].FindList("pinnedTabs") && fav_ids(sro) == "A,B", "requireRemoved rejects second-window race atomically without inserting P2");
+    Expect(fav_op(sro, ro_rt, D{{"order", L{"B", "A"}}}).ok && fav_ids(sro) == "B,A", "concurrent reorder to [B,A]");
+    auto ro_prev = fav_op(sro, ro_rt, D{{"upsert", L{(*rf_items)[0].Clone()}}, {"ifTombstone", tf->Clone()}, {"restoreOrder", D{{"id", "F"}, {"prevId", "A"}, {"index", 1}}}});
+    Expect(ro_prev.ok && ro_prev.wrote_profile && fav_ids(sro) == "B,A,F", "restoreOrder places F right after prevId=A without clobbering [B,A] reorder");
+    auto rm_f2 = fav_op(sro, ro_rt, D{{"remove", L{"F", "A"}}}); const D* tf2 = rm_f2.effective_patch.FindDict("__removedTombstone_favorites")->FindDict("F");
+    auto ro_fb = fav_op(sro, ro_rt, D{{"upsert", L{(*rf_items)[0].Clone()}}, {"ifTombstone", tf2->Clone()}, {"restoreOrder", D{{"id", "F"}, {"prevId", "A"}, {"index", 0}}}});
+    Expect(ro_fb.ok && fav_ids(sro) == "F,B", "restoreOrder falls back to index when prevId was deleted");
+    auto rm_f3 = fav_op(sro, ro_rt, D{{"remove", L{"F"}}}); const D* tf3 = rm_f3.effective_patch.FindDict("__removedTombstone_favorites")->FindDict("F");
+    auto ro_head = fav_op(sro, ro_rt, D{{"upsert", L{(*rf_items)[0].Clone()}}, {"ifTombstone", tf3->Clone()}, {"restoreOrder", D{{"id", "F"}, {"prevId", ""}, {"index", 99}}}});
+    Expect(ro_head.ok && fav_ids(sro) == "F,B", "restoreOrder prevId='' inserts at index 0");
+    Expect(fav_op(sro, ro_rt, D{{"remove", L{"F"}}}).ok && fav_ids(sro) == "B", "remove F before mismatch test");
+    int wcm = base::g_write_call_count; const uint64_t verm = sro.version_; const size_t evm = sro.change_callbacks_.events.size();
+    auto ro_skip = sro.DispatchWriteReply("Default", fav_op(sro, ro_rt, D{{"upsert", L{(*rf_items)[0].Clone()}}, {"ifTombstone", D{{"deleted_at_ms", 1.0}, {"updated_at_ms", 0.0}}}, {"restoreOrder", D{{"id", "F"}, {"prevId", ""}, {"index", 0}}}}));
+    Expect(ro_skip->ok && base::g_write_call_count == wcm && sro.version_ == verm && sro.change_callbacks_.events.size() == evm && fav_ids(sro) == "B", "restoreOrder silently skipped on ifTombstone mismatch (0 writes/version/notify)");
+    auto rr_b1 = fav_op(sro, ro_rt, D{{"requireRemoved", "F"}}), rr_b2 = fav_op(sro, ro_rt, D{{"requireRemoved", L{""}}}), rr_b3 = fav_op(sro, ro_rt, D{{"requireRemoved", L{42}}});
+    auto ro_b1 = fav_op(sro, ro_rt, D{{"restoreOrder", "bad"}}), ro_b2 = fav_op(sro, ro_rt, D{{"restoreOrder", D{{"id", "F"}, {"index", 0}}}}), ro_b3 = fav_op(sro, ro_rt, D{{"restoreOrder", D{{"id", "F"}, {"prevId", ""}, {"index", -1}}}}), ro_b4 = fav_op(sro, ro_rt, D{{"restoreOrder", D{{"id", "F"}, {"prevId", ""}, {"index", 1.5}}}});
+    Expect(!rr_b1.ok && rr_b1.error == "invalid_require_removed" && !rr_b2.ok && rr_b2.error == "invalid_require_removed" && !rr_b3.ok && rr_b3.error == "invalid_require_removed" && !ro_b1.ok && ro_b1.error == "invalid_restore_order" && !ro_b2.ok && ro_b2.error == "invalid_restore_order" && !ro_b3.ok && ro_b3.error == "invalid_restore_order" && !ro_b4.ok && ro_b4.error == "invalid_restore_order", "invalid requireRemoved and restoreOrder shapes fail closed");
   }
 
   std::filesystem::remove_all(base_tmp, ec);
