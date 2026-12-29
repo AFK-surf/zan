@@ -88,13 +88,16 @@ pub struct SyncedHistoryItem {
 
 pub struct DesktopSyncView {
   pub spaces : Array[SyncedSpace]
+  pub deleted_space_ids : Array[String]
+  pub tombstoned_pin_ids : Array[String]
+  pub tombstoned_pin_urls : Map[String, Array[String]]
   pub favorites : Array[SyncedFavorite]
   pub other_devices : Array[(DeviceInfo, Array[SyncedTab])]
   pub recent_history : Array[SyncedHistoryItem]
 }
 
 pub fn DesktopSyncView::empty() -> DesktopSyncView {
-  DesktopSyncView::{ spaces: [], favorites: [], other_devices: [], recent_history: [] }
+  DesktopSyncView::{ spaces: [], deleted_space_ids: [], tombstoned_pin_ids: [], tombstoned_pin_urls: Map::new(), favorites: [], other_devices: [], recent_history: [] }
 }
 
 #derive(Eq)
@@ -160,8 +163,14 @@ pub fn clear_sync_session(_current : DesktopSyncView) -> (SyncUiState, DesktopSy
   (SyncUiState::SignedOut, DesktopSyncView::empty())
 }
 
+fn entry_is_incognito(raw_fields : Array[json::JsonField], space_id : String) -> Bool {
+  if space_id == INCOGNITO_SPACE_ID { return true }
+  zan_sync_core::j_get_bool(raw_fields, "incognito") == Some(true) || zan_sync_core::j_get_bool(raw_fields, "is_incognito") == Some(true)
+}
+
 ///| Projects `zan_sync_core` documents into a read-only mobile `DesktopSyncView`.
-///| Drops tombstones, applies history delete filters via `zan_sync_core::filter_history_visits`,
+///| Drops tombstones, filters explicit incognito records at source, enforces Space tombstone
+///| precedence over older pins, applies history delete filters via `zan_sync_core::filter_history_visits`,
 ///| preserves unknown platforms via `Platform::from_wire`, and never reads password/passkey fields.
 pub fn project_desktop_sync_view(
   spaces_doc : zan_sync_core::SpacesDoc,
@@ -169,12 +178,49 @@ pub fn project_desktop_sync_view(
   history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
   history_deletes~ : Array[zan_sync_core::HistoryDelete] = [],
 ) -> DesktopSyncView {
+  // Phase 1: scan all remote Spaces first to collect incognito Space IDs and deleted Space tombstones.
+  let incognito_space_ids : Map[String, Bool] = Map::new()
+  incognito_space_ids.set(INCOGNITO_SPACE_ID, true)
+  let deleted_space_ts : Map[String, Int64] = Map::new()
+  let deleted_space_ids : Array[String] = []
+  for entry in spaces_doc.spaces {
+    if entry.id == "" { continue }
+    if entry_is_incognito(entry.raw_fields, entry.id) {
+      incognito_space_ids.set(entry.id, true)
+      continue
+    }
+    if entry.deleted_at_ms is Some(del_ms) {
+      let ts = if del_ms > entry.updated_at_ms { del_ms } else { entry.updated_at_ms }
+      deleted_space_ts.set(entry.id, ts)
+      if !deleted_space_ids.contains(entry.id) { deleted_space_ids.push(entry.id) }
+    }
+  }
+
+  // Phase 2: filter all children (pinned_tabs, favorites, device tabs) against own flags AND incognito_space_ids.
   let pins_by_space : Map[String, Array[PinnedTabEntry]] = Map::new()
+  let tombstoned_pin_ids : Array[String] = []
+  let tombstoned_pin_urls : Map[String, Array[String]] = Map::new()
+  let tombstoned_pin_spaces : Map[String, Int64] = Map::new()
   for entry in spaces_doc.pinned_tabs {
-    if entry.deleted_at_ms.is_some() { continue }
     let space_id = zan_sync_core::j_get_str(entry.raw_fields, "space_id").unwrap_or("")
     let url = zan_sync_core::j_get_str(entry.raw_fields, "url").unwrap_or("")
-    if space_id == "" || url == "" { continue }
+    if entry.deleted_at_ms is Some(del_ms) {
+      if entry.id != "" && !tombstoned_pin_ids.contains(entry.id) { tombstoned_pin_ids.push(entry.id) }
+      if space_id != "" && url != "" && incognito_space_ids.get(space_id).is_none() && !entry_is_incognito(entry.raw_fields, space_id) {
+        let ts = if del_ms > entry.updated_at_ms { del_ms } else { entry.updated_at_ms }
+        match tombstoned_pin_urls.get(space_id) {
+          Some(list) => if !list.contains(url) { list.push(url) }
+          None => tombstoned_pin_urls.set(space_id, [url])
+        }
+        if deleted_space_ts.get(space_id).is_none() {
+          let prev_ts = tombstoned_pin_spaces.get(space_id).unwrap_or(0L)
+          if ts > prev_ts { tombstoned_pin_spaces.set(space_id, ts) }
+        }
+      }
+      continue
+    }
+    if space_id == "" || url == "" || incognito_space_ids.get(space_id).is_some() || entry_is_incognito(entry.raw_fields, space_id) { continue }
+    if deleted_space_ts.get(space_id) is Some(del_ts) && entry.updated_at_ms <= del_ts { continue }
     let pin = PinnedTabEntry::{
       id: entry.id,
       url,
@@ -192,16 +238,33 @@ pub fn project_desktop_sync_view(
   }
 
   let spaces : Array[SyncedSpace] = []
+  let seen_space : Map[String, Bool] = Map::new()
   for entry in spaces_doc.spaces {
-    if entry.deleted_at_ms.is_some() { continue }
+    if entry.deleted_at_ms.is_some() || entry.id == "" || incognito_space_ids.get(entry.id).is_some() { continue }
     let name = zan_sync_core::j_get_str(entry.raw_fields, "name").unwrap_or("Space")
     let pinned_tabs = match pins_by_space.get(entry.id) { Some(list) => list; None => [] }
+    seen_space.set(entry.id, true)
     spaces.push(SyncedSpace::{ id: entry.id, name, pinned_tabs, updated_at_ms: entry.updated_at_ms })
+  }
+  let extra_sids : Array[String] = []
+  for sid in pins_by_space.keys() {
+    if seen_space.get(sid).is_none() && incognito_space_ids.get(sid).is_none() && !extra_sids.contains(sid) { extra_sids.push(sid) }
+  }
+  for sid in tombstoned_pin_spaces.keys() {
+    if seen_space.get(sid).is_none() && incognito_space_ids.get(sid).is_none() && !extra_sids.contains(sid) { extra_sids.push(sid) }
+  }
+  zan_sync_core::sort_strings(extra_sids)
+  for sid in extra_sids {
+    let pinned_tabs = match pins_by_space.get(sid) { Some(list) => list; None => [] }
+    let mut max_ts = tombstoned_pin_spaces.get(sid).unwrap_or(0L)
+    for p in pinned_tabs { if p.updated_at_ms > max_ts { max_ts = p.updated_at_ms } }
+    spaces.push(SyncedSpace::{ id: sid, name: "", pinned_tabs, updated_at_ms: max_ts })
   }
 
   let favorites : Array[SyncedFavorite] = []
   for entry in spaces_doc.favorites {
-    if entry.deleted_at_ms.is_some() { continue }
+    let fav_space_id = zan_sync_core::j_get_str(entry.raw_fields, "space_id").unwrap_or("")
+    if entry.deleted_at_ms.is_some() || incognito_space_ids.get(fav_space_id).is_some() || entry_is_incognito(entry.raw_fields, fav_space_id) { continue }
     let url = zan_sync_core::j_get_str(entry.raw_fields, "url").unwrap_or("")
     if url == "" { continue }
     favorites.push(SyncedFavorite::{
@@ -223,6 +286,10 @@ pub fn project_desktop_sync_view(
     }
     let tabs : Array[SyncedTab] = []
     for t in dev.tabs {
+      let t_sid = t.space_id.unwrap_or("")
+      if incognito_space_ids.get(t_sid).is_some() || zan_sync_core::j_get_bool(t.extra, "incognito") == Some(true) || zan_sync_core::j_get_bool(t.extra, "is_incognito") == Some(true) {
+        continue
+      }
       tabs.push(SyncedTab::{
         url: t.url,
         title: if t.title == "" { t.url } else { t.title },
@@ -247,7 +314,7 @@ pub fn project_desktop_sync_view(
     })
   }
 
-  DesktopSyncView::{ spaces, favorites, other_devices: devices, recent_history }
+  DesktopSyncView::{ spaces, deleted_space_ids, tombstoned_pin_ids, tombstoned_pin_urls, favorites, other_devices: devices, recent_history }
 }
 
 ///| Delegates to `zan_sync_core` single source of truth (`#1528`) for strict history visit parsing.
@@ -602,17 +669,31 @@ pub struct MobileSyncStore {
   pub mut view : DesktopSyncView
   priv mut remote_spaces : Map[String, zan_sync_core::SpacesDoc]
   priv mut remote_bookmarks : Map[String, zan_sync_core::BookmarksDoc]
+  priv mut synced_pin_urls : Map[String, Map[String, Bool]]
+  priv mut synced_pins_by_id : Map[String, (String, String)]
   priv mut local_pending_pins : Array[zan_sync_core::LwwEntry]
+  priv mut local_pending_bookmarks : Array[zan_sync_core::LwwEntry]
+  priv mut local_pending_history_visits : Array[zan_sync_core::HistoryVisit]
+  priv mut local_pending_history_deletes : Array[zan_sync_core::HistoryDelete]
   priv mut other_devices : Array[zan_sync_core::OtherDeviceTabs]
   priv mut visit_buckets : Map[String, Array[zan_sync_core::HistoryVisit]]
   priv mut delete_buckets : Map[String, Array[zan_sync_core::HistoryDelete]]
   priv mut next_pin_seq : Int
+  priv mut next_bookmark_seq : Int
+  priv mut next_visit_seq : Int
   priv mut last_synced_ms : Int64
   priv mut last_sync_seq : Int
 }
 
 pub fn MobileSyncStore::signed_out(device_id~ : String = "") -> MobileSyncStore {
-  MobileSyncStore::{ device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(), remote_spaces: Map::new(), remote_bookmarks: Map::new(), local_pending_pins: [], other_devices: [], visit_buckets: Map::new(), delete_buckets: Map::new(), next_pin_seq: 1, last_synced_ms: 0L, last_sync_seq: 0 }
+  MobileSyncStore::{
+    device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(),
+    remote_spaces: Map::new(), remote_bookmarks: Map::new(), synced_pin_urls: Map::new(), synced_pins_by_id: Map::new(),
+    local_pending_pins: [], local_pending_bookmarks: [],
+    local_pending_history_visits: [], local_pending_history_deletes: [],
+    other_devices: [], visit_buckets: Map::new(), delete_buckets: Map::new(),
+    next_pin_seq: 1, next_bookmark_seq: 1, next_visit_seq: 1, last_synced_ms: 0L, last_sync_seq: 0,
+  }
 }
 
 pub fn MobileSyncStore::pending_pin_count(self : MobileSyncStore) -> Int { self.local_pending_pins.length() }
@@ -648,16 +729,40 @@ pub fn MobileSyncStore::merged_spaces_doc(self : MobileSyncStore) -> zan_sync_co
   if sources.is_empty() { zan_sync_core::empty_spaces_doc() } else { zan_sync_core::merge_spaces_docs(sources) }
 }
 
-///| Merges all remote per-device `BookmarksDoc` maps via `zan_sync_core::merge_bookmarks_docs`.
+///| Merges all remote per-device `BookmarksDoc` maps plus local pending bookmarks via `zan_sync_core::merge_bookmarks_docs`.
 pub fn MobileSyncStore::merged_bookmarks_doc(self : MobileSyncStore) -> zan_sync_core::BookmarksDoc {
   let keys : Array[String] = []
   for k in self.remote_bookmarks.keys() { keys.push(k) }
   zan_sync_core::sort_strings(keys)
   let sources : Array[(String, zan_sync_core::BookmarksDoc)] = []
   for k in keys {
-    if self.remote_bookmarks.get(k) is Some(doc) { sources.push((k, doc)) }
+    if k != self.device_id && self.remote_bookmarks.get(k) is Some(doc) { sources.push((k, doc)) }
+  }
+  if validate_mobile_device_id(self.device_id).is_ok() {
+    let base_opt = self.remote_bookmarks.get(self.device_id)
+    if self.local_pending_bookmarks.is_empty() {
+      if base_opt is Some(b) { sources.push((self.device_id, b)) }
+    } else {
+      let mut max_ts = 0L
+      for bm in self.local_pending_bookmarks { if lww_effective_ts(bm) > max_ts { max_ts = lww_effective_ts(bm) } }
+      let delta = build_mobile_bookmarks_delta(self.local_pending_bookmarks, max_ts)
+      let self_doc = match base_opt {
+        Some(base) => zan_sync_core::merge_bookmarks_docs([(self.device_id, base), (self.device_id, delta)])
+        None => delta
+      }
+      sources.push((self.device_id, self_doc))
+    }
   }
   if sources.is_empty() { zan_sync_core::empty_bookmarks_doc() } else { zan_sync_core::merge_bookmarks_docs(sources) }
+}
+
+///| Returns non-tombstoned live bookmarks from the merged bookmarks view.
+pub fn MobileSyncStore::live_bookmarks(self : MobileSyncStore) -> Array[zan_sync_core::LwwEntry] {
+  let out : Array[zan_sync_core::LwwEntry] = []
+  for bm in self.merged_bookmarks_doc().bookmarks {
+    if bm.deleted_at_ms.is_none() { out.push(bm) }
+  }
+  out
 }
 
 fn MobileSyncStore::has_pin_id(self : MobileSyncStore, id : String) -> Bool {
@@ -754,6 +859,9 @@ pub fn MobileSyncStore::load_remote_snapshot(
   history_delete_buckets~ : Array[(String, Bool, Array[zan_sync_core::HistoryDelete])] = [],
   active_history_paths~ : Option[Array[String]] = None,
   uploaded_pin_sigs~ : Array[(String, String)] = [],
+  uploaded_bookmark_sigs~ : Array[(String, String)] = [],
+  uploaded_visit_ids~ : Array[String] = [],
+  uploaded_delete_keys~ : Array[String] = [],
   synced_at_ms~ : Int64 = 0L,
   sync_seq~ : Int = 0,
 ) -> Bool {
@@ -774,6 +882,34 @@ pub fn MobileSyncStore::load_remote_snapshot(
       if !acked { kept.push(pend) }
     }
     self.local_pending_pins = kept
+  }
+  if !uploaded_bookmark_sigs.is_empty() {
+    let kept_bm : Array[zan_sync_core::LwwEntry] = []
+    for pend in self.local_pending_bookmarks {
+      let sig = lww_entry_signature(pend)
+      let mut acked = false
+      for u in uploaded_bookmark_sigs { if u.0 == pend.id && u.1 == sig { acked = true; break } }
+      if !acked { kept_bm.push(pend) }
+    }
+    self.local_pending_bookmarks = kept_bm
+  }
+  if !uploaded_visit_ids.is_empty() {
+    let ack : Map[String, Bool] = Map::new()
+    for k in uploaded_visit_ids { ack.set(k, true) }
+    let kept_v : Array[zan_sync_core::HistoryVisit] = []
+    for v in self.local_pending_history_visits {
+      if ack.get(zan_sync_core::history_visit_key(v)).is_none() { kept_v.push(v) }
+    }
+    self.local_pending_history_visits = kept_v
+  }
+  if !uploaded_delete_keys.is_empty() {
+    let ack : Map[String, Bool] = Map::new()
+    for k in uploaded_delete_keys { ack.set(k, true) }
+    let kept_d : Array[zan_sync_core::HistoryDelete] = []
+    for d in self.local_pending_history_deletes {
+      if ack.get(zan_sync_core::history_delete_key(d)).is_none() { kept_d.push(d) }
+    }
+    self.local_pending_history_deletes = kept_d
   }
   let next_map : Map[String, zan_sync_core::SpacesDoc] = Map::new()
   for pair in remote_spaces { if validate_mobile_device_id(pair.0).is_ok() { next_map.set(pair.0, pair.1) } }
@@ -884,6 +1020,99 @@ pub fn MobileSyncStore::encode_pending_pins_json(self : MobileSyncStore) -> Stri
   zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(self.local_pending_pins, 0L))
 }
 
+pub fn MobileSyncStore::pending_bookmark_count(self : MobileSyncStore) -> Int { self.local_pending_bookmarks.length() }
+pub fn MobileSyncStore::pending_history_visit_count(self : MobileSyncStore) -> Int { self.local_pending_history_visits.length() }
+pub fn MobileSyncStore::pending_history_delete_count(self : MobileSyncStore) -> Int { self.local_pending_history_deletes.length() }
+
+///| Records a normal-mode history visit into `local_pending_history_visits`.
+pub fn MobileSyncStore::record_history_visit(self : MobileSyncStore, url : String, title : String, now_ms : Int64) -> Option[String] {
+  let clean_url = zan_sync_core::trim_ws(url)
+  if clean_url == "" || validate_mobile_device_id(self.device_id).is_err() { return None }
+  let visit_id = "v-" + self.device_id + "-\{now_ms}-\{self.next_visit_seq}"
+  self.next_visit_seq += 1
+  let clean_title = if zan_sync_core::trim_ws(title) == "" { clean_url } else { title }
+  let visit = zan_sync_core::HistoryVisit::{ url: clean_url, title: clean_title, visited_at_ms: now_ms, visit_id, extra: [] }
+  self.local_pending_history_visits.push(visit)
+  Some(visit_id)
+}
+
+///| Records a normal-mode history delete into `local_pending_history_deletes`.
+pub fn MobileSyncStore::record_history_delete(self : MobileSyncStore, url : String, now_ms : Int64) -> Bool {
+  let clean_url = zan_sync_core::trim_ws(url)
+  if clean_url == "" || now_ms <= 0L || validate_mobile_device_id(self.device_id).is_err() { return false }
+  self.local_pending_history_deletes.push(zan_sync_core::HistoryDelete::{ url: clean_url, deleted_at_ms: now_ms, extra: [] })
+  true
+}
+
+///| Records a local bookmark upsert into `local_pending_bookmarks`.
+pub fn MobileSyncStore::upsert_bookmark(self : MobileSyncStore, url : String, title : String, now_ms : Int64, bookmark_id~ : String = "") -> Result[String, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  let clean_url = zan_sync_core::trim_ws(url)
+  if clean_url == "" { return Err("missing bookmark url") }
+  let id = if zan_sync_core::trim_ws(bookmark_id) != "" {
+    zan_sync_core::trim_ws(bookmark_id)
+  } else {
+    let generated = "bm-" + self.device_id + "-\{now_ms}-\{self.next_bookmark_seq}"
+    self.next_bookmark_seq += 1
+    generated
+  }
+  let label = if zan_sync_core::trim_ws(title) == "" { clean_url } else { title }
+  let fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fields, "id", id)
+  zan_sync_core::jf_s(fields, "title", label)
+  zan_sync_core::jf_s(fields, "url", clean_url)
+  zan_sync_core::jf_i(fields, "updated_at_ms", now_ms)
+  let entry = zan_sync_core::LwwEntry::{ id, updated_at_ms: now_ms, deleted_at_ms: None, raw_fields: fields }
+  let next : Array[zan_sync_core::LwwEntry] = []
+  let mut replaced = false
+  for bm in self.local_pending_bookmarks {
+    if bm.id == id { next.push(entry); replaced = true } else { next.push(bm) }
+  }
+  if !replaced { next.push(entry) }
+  self.local_pending_bookmarks = next
+  Ok(id)
+}
+
+///| Records a local bookmark tombstone (`deleted_at_ms: Some(now_ms)`) into `local_pending_bookmarks`.
+pub fn MobileSyncStore::delete_bookmark(self : MobileSyncStore, bookmark_id : String, now_ms : Int64) -> Result[String, String] {
+  let _ = validate_mobile_device_id(self.device_id)?
+  let id = zan_sync_core::trim_ws(bookmark_id)
+  if id == "" { return Err("missing bookmark_id") }
+  if now_ms <= 0L { return Err("bookmark delete timestamp must be positive") }
+  let fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fields, "id", id)
+  zan_sync_core::jf_i(fields, "updated_at_ms", now_ms)
+  zan_sync_core::jf_i(fields, "deleted_at_ms", now_ms)
+  let entry = zan_sync_core::LwwEntry::{ id, updated_at_ms: now_ms, deleted_at_ms: Some(now_ms), raw_fields: fields }
+  let next : Array[zan_sync_core::LwwEntry] = []
+  let mut replaced = false
+  for bm in self.local_pending_bookmarks {
+    if bm.id == id { next.push(entry); replaced = true } else { next.push(bm) }
+  }
+  if !replaced { next.push(entry) }
+  self.local_pending_bookmarks = next
+  Ok(id)
+}
+
+pub fn MobileSyncStore::encode_pending_bookmarks_json(self : MobileSyncStore) -> String {
+  if self.local_pending_bookmarks.is_empty() { return "" }
+  zan_sync_core::stringify_bookmarks_doc(build_mobile_bookmarks_delta(self.local_pending_bookmarks, 0L))
+}
+
+pub fn MobileSyncStore::encode_pending_history_visits_json(self : MobileSyncStore) -> String {
+  if self.local_pending_history_visits.is_empty() { return "" }
+  let items : Array[json::JsonValue] = []
+  for v in self.local_pending_history_visits { items.push(zan_sync_core::history_visit_to_json(v)) }
+  json::stringify(json::JsonValue::JArr(items))
+}
+
+pub fn MobileSyncStore::encode_pending_history_deletes_json(self : MobileSyncStore) -> String {
+  if self.local_pending_history_deletes.is_empty() { return "" }
+  let items : Array[json::JsonValue] = []
+  for d in self.local_pending_history_deletes { items.push(zan_sync_core::history_delete_to_json(d)) }
+  json::stringify(json::JsonValue::JArr(items))
+}
+
 ///| Serializes unuploaded `local_pending_pins` bound to `(account_key, device_id)` for disk persistence.
 pub fn MobileSyncStore::encode_pending_pins_envelope(self : MobileSyncStore, account_key : String) -> String {
   json::stringify(json::JsonValue::JObj([
@@ -944,9 +1173,35 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
 pub fn MobileSyncStore::last_sync_seq(self : MobileSyncStore) -> Int { self.last_sync_seq }
 pub fn MobileSyncStore::last_synced_ms(self : MobileSyncStore) -> Int64 { self.last_synced_ms }
 
+pub fn MobileSyncStore::synced_pin_urls_snapshot(self : MobileSyncStore) -> Map[String, Map[String, Bool]] {
+  self.synced_pin_urls
+}
+
+pub fn MobileSyncStore::synced_pins_by_id_snapshot(self : MobileSyncStore) -> Map[String, (String, String)] {
+  self.synced_pins_by_id
+}
+
+pub fn MobileSyncStore::record_projected_sync_pins(self : MobileSyncStore, view : DesktopSyncView) -> Unit {
+  let next_urls : Map[String, Map[String, Bool]] = Map::new()
+  let next_by_id : Map[String, (String, String)] = Map::new()
+  for sp in view.spaces {
+    if sp.id == "" || sp.id == INCOGNITO_SPACE_ID { continue }
+    let urls : Map[String, Bool] = Map::new()
+    for p in sp.pinned_tabs {
+      if p.url != "" {
+        urls.set(p.url, true)
+        if p.id != "" { next_by_id.set(p.id, (sp.id, p.url)) }
+      }
+    }
+    if !urls.is_empty() { next_urls.set(sp.id, urls) }
+  }
+  self.synced_pin_urls = next_urls
+  self.synced_pins_by_id = next_by_id
+}
+
 ///| Clears local cached remote projections & sync watermark while keeping `device_id` and `local_pending_pins`.
 pub fn MobileSyncStore::clear_remote_cache(self : MobileSyncStore) -> Unit {
-  self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new(); self.other_devices = []
+  self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new(); self.synced_pin_urls = Map::new(); self.synced_pins_by_id = Map::new(); self.other_devices = []
   self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
   self.last_synced_ms = 0L; self.last_sync_seq = 0
   self.reproject()
@@ -957,10 +1212,12 @@ pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {
   self.clear_remote_cache()
 }
 
-///| Signs out and clears all local synced projections, pending pins, and sync watermark.
+///| Signs out and clears all local synced projections, pending pins/bookmarks/history, and sync watermark.
 pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
   let (st, empty_view) = clear_sync_session(self.view)
-  self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new()
-  self.local_pending_pins = []; self.other_devices = []; self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
+  self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new(); self.synced_pin_urls = Map::new(); self.synced_pins_by_id = Map::new()
+  self.local_pending_pins = []; self.local_pending_bookmarks = []
+  self.local_pending_history_visits = []; self.local_pending_history_deletes = []
+  self.other_devices = []; self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
   self.last_synced_ms = 0L; self.last_sync_seq = 0
 }

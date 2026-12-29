@@ -93,6 +93,7 @@ pub struct MobileAppState {
   priv close_seq : signals::Ref[Int]
   priv pins_load_phase : signals::Ref[PinsLoadPhase]
   priv pins_load_gen : signals::Ref[Int]
+  priv auto_restore_eligible : signals::Ref[Bool]
   priv last_state_persist_error : signals::Ref[String]
   priv last_pins_persist_error : signals::Ref[String]
   priv sync_auth_notice : signals::Ref[String]
@@ -155,6 +156,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     close_seq: signals::ref_new(0),
     pins_load_phase: signals::ref_new(PinsLoadPhase::Idle),
     pins_load_gen: signals::ref_new(0),
+    auto_restore_eligible: signals::ref_new(true),
     last_state_persist_error: signals::ref_new(""),
     last_pins_persist_error: signals::ref_new(""),
     sync_auth_notice: signals::ref_new(""),
@@ -375,6 +377,7 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
         if nav_changed && !incognito {
           self.update_startup_op_nav(tab_id, u, next_t)
           self.persist_normal_state()
+          self.record_sync_history_visit(u, next_t, self.now())
           self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
         }
         self.bump_tabs()
@@ -834,6 +837,7 @@ pub fn MobileAppState::open_url(self : MobileAppState, url : String, title~ : St
     } else {
       self.persist_normal_state()
     }
+    self.record_sync_history_visit(url, label, ts)
     self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
   }
   self.space_store.v.surface = mobile_core::MobileSurface::Reading
@@ -1240,6 +1244,9 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
     return
   }
   let _ = self.ensure_sync_worker()
+  if !prev_enabled {
+    let _ = self.ensure_sync_tokens_loaded()
+  }
   if !prev_enabled && self.sync_ctrl.v is Some(ctrl) {
     if mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_err() {
       let _ = self.request_device_id_load()
@@ -1417,6 +1424,7 @@ pub fn MobileAppState::start_sign_in(self : MobileAppState) -> Result[Int, Strin
   }
   match res {
     Ok(rid) => {
+      self.auto_restore_eligible.v = false
       self.sync_auth_notice.v = ""
       self.bump_sync()
       Ok(rid)
@@ -1557,6 +1565,7 @@ pub fn MobileAppState::attach_sync_controller(self : MobileAppState, ctrl : Mobi
   if self.sync_ctrl.v is Some(old) { old.close_worker() }
   self.sync_ctrl.v = Some(ctrl)
   self.pins_load_phase.v = PinsLoadPhase::Idle
+  self.auto_restore_eligible.v = true
   self.last_pins_persist_error.v = ""
   let _ = self.ensure_sync_worker()
   self.bump_sync()
@@ -1936,7 +1945,117 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         Err(e) => { self.last_pins_persist_error.v = e; self.bump_sync() }
       }
     }
+    LoadedTokens(cg, ep, res) => {
+      if cg != self.ctrl_gen.v || !self.manager.v.settings.sync_feature_enabled { return }
+      let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
+      if ctrl.session_epoch() != ep || ctrl.is_signed_in() || ctrl.oauth.phase != mobile_core::MobileAuthPhase::Idle { return }
+      match res {
+        Ok(Some(raw)) => {
+          if zan_sync_core::parse_stored_tokens(raw) is Ok(tokens) {
+            let _ = ctrl.restore_stored_tokens(tokens, self.now())
+            self.pins_load_phase.v = PinsLoadPhase::Idle
+            let _ = self.request_pending_pins_load()
+            self.bump_sync()
+          }
+        }
+        Ok(None) => ()
+        Err(e) => {
+          self.last_pins_persist_error.v = e
+          self.bump_sync()
+        }
+      }
+    }
+    SavedTokens(cg, res) | ClearedTokens(cg, res) => {
+      guard cg == self.ctrl_gen.v else { return }
+      match res {
+        Ok(_) => if self.last_pins_persist_error.v != "" { self.last_pins_persist_error.v = ""; self.bump_sync() }
+        Err(e) => { self.last_pins_persist_error.v = e; self.bump_sync() }
+      }
+    }
   }
+}
+
+fn MobileAppState::ensure_sync_tokens_loaded(self : MobileAppState) -> Bool {
+  if !self.auto_restore_eligible.v || !self.manager.v.settings.sync_feature_enabled { return false }
+  guard self.persist_worker.v is Some(w) && self.sync_ctrl.v is Some(ctrl) else { return false }
+  if ctrl.is_signed_in() || ctrl.oauth.phase != mobile_core::MobileAuthPhase::Idle { return false }
+  let ep = ctrl.session_epoch()
+  self.auto_restore_eligible.v = false
+  if !w.send(PersistCmd::LoadTokens(self.ctrl_gen.v, ep)) {
+    self.auto_restore_eligible.v = true
+    return false
+  }
+  true
+}
+
+pub fn MobileAppState::request_tokens_load(self : MobileAppState) -> Bool {
+  self.ensure_sync_tokens_loaded()
+}
+
+fn MobileAppState::can_enqueue_sync_mutation(self : MobileAppState, space_id~ : String = "") -> Bool {
+  if !self.manager.v.settings.sync_feature_enabled || self.manager.v.incognito_mode || self.space_store.v.active_space_id == mobile_core::INCOGNITO_SPACE_ID {
+    return false
+  }
+  if space_id == mobile_core::INCOGNITO_SPACE_ID { return false }
+  match self.sync_ctrl.v { Some(c) => c.is_signed_in(); None => false }
+}
+
+fn MobileAppState::persist_sync_tokens(self : MobileAppState) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled { return }
+  guard self.persist_worker.v is Some(w) && self.sync_ctrl.v is Some(ctrl) && ctrl.persistent_account_key() is Some(_) else { return }
+  if ctrl.stored_tokens_json() is Some(raw) {
+    let _ = w.send(PersistCmd::SaveTokens(self.ctrl_gen.v, raw))
+  }
+}
+
+fn MobileAppState::record_sync_history_visit(self : MobileAppState, url : String, title : String, now_ms : Int64) -> Unit {
+  if !self.can_enqueue_sync_mutation() { return }
+  guard self.sync_ctrl.v is Some(ctrl) else { return }
+  let _ = ctrl.store.record_history_visit(url, title, now_ms)
+}
+
+pub fn MobileAppState::delete_history_url(self : MobileAppState, url : String) -> Bool {
+  if !self.can_enqueue_sync_mutation() { return false }
+  guard self.sync_ctrl.v is Some(ctrl) else { return false }
+  if !ctrl.store.record_history_delete(url, self.now()) { return false }
+  self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
+  self.bump_sync()
+  true
+}
+
+pub fn MobileAppState::add_bookmark(self : MobileAppState, url : String, title : String, bookmark_id~ : String = "") -> Result[String, String] {
+  if self.manager.v.incognito_mode || self.space_store.v.active_space_id == mobile_core::INCOGNITO_SPACE_ID { return Err("incognito bookmark sync forbidden") }
+  if !self.can_enqueue_sync_mutation() { return Err("sync disabled or not signed in") }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("not signed in") }
+  let id = ctrl.store.upsert_bookmark(url, title, self.now(), bookmark_id=bookmark_id)?
+  self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
+  self.bump_sync()
+  Ok(id)
+}
+
+pub fn MobileAppState::remove_bookmark(self : MobileAppState, bookmark_id : String) -> Result[String, String] {
+  if self.manager.v.incognito_mode || self.space_store.v.active_space_id == mobile_core::INCOGNITO_SPACE_ID { return Err("incognito bookmark sync forbidden") }
+  if !self.can_enqueue_sync_mutation() { return Err("sync disabled or not signed in") }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("not signed in") }
+  let id = ctrl.store.delete_bookmark(bookmark_id, self.now())?
+  self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
+  self.bump_sync()
+  Ok(id)
+}
+
+pub fn MobileAppState::synced_other_devices(self : MobileAppState) -> Array[(mobile_core::DeviceInfo, Array[mobile_core::SyncedTab])] {
+  let _ = self.sync_rev.get()
+  match self.sync_ctrl.v { Some(c) => c.store.view.other_devices; None => [] }
+}
+
+pub fn MobileAppState::synced_bookmarks(self : MobileAppState) -> Array[zan_sync_core::LwwEntry] {
+  let _ = self.sync_rev.get()
+  match self.sync_ctrl.v { Some(c) => c.store.live_bookmarks(); None => [] }
+}
+
+pub fn MobileAppState::synced_history(self : MobileAppState) -> Array[mobile_core::SyncedHistoryItem] {
+  let _ = self.sync_rev.get()
+  match self.sync_ctrl.v { Some(c) => c.store.view.recent_history; None => [] }
 }
 
 pub fn MobileAppState::handle_sync_event_for(self : MobileAppState, ctrl_gen : Int, ev : SyncEv) -> Unit {
@@ -1950,17 +2069,36 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
   match ctrl.apply_event(ev, self.now()) {
     Ignored => return
     SessionActivated => {
+      self.auto_restore_eligible.v = false
       self.sync_auth_notice.v = ""
       self.pins_load_phase.v = PinsLoadPhase::Idle
+      self.persist_sync_tokens()
       let _ = self.request_pending_pins_load()
+    }
+    TokensRefreshed => {
+      if ctrl.take_tokens_dirty() { self.persist_sync_tokens() }
     }
     SnapshotSynced => {
       self.persist_pending_pins_if_ready()
+      if ctrl.take_tokens_dirty() { self.persist_sync_tokens() }
+      let prev_synced = ctrl.store.synced_pin_urls_snapshot()
+      let prev_by_id = ctrl.store.synced_pins_by_id_snapshot()
+      let projected = self.space_store.v.apply_synced_spaces_projection(
+        ctrl.store.view,
+        previously_synced_pins=prev_synced,
+        previously_synced_pins_by_id=prev_by_id,
+      )
+      ctrl.store.record_projected_sync_pins(ctrl.store.view)
+      if projected {
+        self.persist_normal_state()
+        self.bump_space()
+      }
       if ctrl.take_pending_sync_after_delete() {
         let _ = self.request_sync()
       }
     }
     AuthExpired => {
+      self.auto_restore_eligible.v = false
       if self.pins_load_phase.v == PinsLoadPhase::Ready(prev_ep) {
         self.pins_load_phase.v = PinsLoadPhase::Ready(ctrl.session_epoch())
       }
@@ -1971,6 +2109,16 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
 }
 
 pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, title : String, space_id : String) -> Result[String, String] {
+  if space_id == mobile_core::INCOGNITO_SPACE_ID || self.manager.v.incognito_mode || self.space_store.v.active_space_id == mobile_core::INCOGNITO_SPACE_ID {
+    return Err("incognito pin sync forbidden")
+  }
+  if self.space_store.v.pin_site(space_id, url, title) {
+    self.persist_normal_state()
+    self.bump_space()
+  }
+  if !self.can_enqueue_sync_mutation(space_id=space_id) {
+    return Err("sync disabled or not signed in")
+  }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("sync controller not attached") }
   let id = ctrl.store.pin_url_to_space(url, title, space_id, self.now())?
   self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
@@ -1980,6 +2128,12 @@ pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, tit
 }
 
 pub fn MobileAppState::unpin_synced_pin(self : MobileAppState, pin_id : String) -> Result[String, String] {
+  if self.manager.v.incognito_mode || self.space_store.v.active_space_id == mobile_core::INCOGNITO_SPACE_ID {
+    return Err("incognito pin sync forbidden")
+  }
+  if !self.can_enqueue_sync_mutation() {
+    return Err("sync disabled or not signed in")
+  }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("sync controller not attached") }
   let id = ctrl.store.unpin_from_space(pin_id, self.now())?
   self.mark_sync_dirty(mobile_core::SyncDirtyKind::Structural)
@@ -2023,8 +2177,14 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   let old_info = ctrl.sign_out()
   self.sync_auth_notice.v = ""
   self.pins_load_phase.v = PinsLoadPhase::Idle
-  if old_info is Some((ep, fk, acc, dev)) {
-    if self.persist_worker.v is Some(w) && !w.send(PersistCmd::ClearPendingPins(self.ctrl_gen.v, ep, fk, acc, dev)) {
+  self.auto_restore_eligible.v = false
+  if self.persist_worker.v is Some(w) {
+    if old_info is Some((ep, fk, acc, dev)) {
+      if !w.send(PersistCmd::ClearPendingPins(self.ctrl_gen.v, ep, fk, acc, dev)) {
+        self.last_pins_persist_error.v = "persist worker closed"
+      }
+    }
+    if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v)) {
       self.last_pins_persist_error.v = "persist worker closed"
     }
   }

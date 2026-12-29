@@ -957,7 +957,9 @@ fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64) -> SyncEv {
     session_epoch: epoch, sync_seq: seq, synced_at_ms,
     remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]",
     history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
-    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]",
+    uploaded_bookmark_sigs_json: "[]", uploaded_visit_ids_json: "[]",
+    uploaded_delete_keys_json: "[]", history_cursors_json: "{}", refreshed_tokens_json: "",
   })
 }
 

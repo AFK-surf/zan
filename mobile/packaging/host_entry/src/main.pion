@@ -360,6 +360,7 @@ pub fn main(w : World) -> Int {
         if !sync_slot.started {
           let _ = state.ensure_sync_worker()
         }
+        let _ = state.request_tokens_load()
         if platform_id == PLATFORM_ANDROID {
           ensure_play_auth()
           if !play_auth_slot.retired.is_empty() { (sync_slot.schedule_reap)() }

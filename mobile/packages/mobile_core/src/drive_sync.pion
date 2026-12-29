@@ -34,6 +34,8 @@ pub struct DriveSyncOutput {
   pub history_cursors : Map[String, (String, Int64)]
   pub uploaded_pin_sigs : Array[(String, String)]
   pub uploaded_bookmark_sigs : Array[(String, String)]
+  pub uploaded_visit_ids : Array[String]
+  pub uploaded_delete_keys : Array[String]
   pub synced_at_ms : Int64
 }
 
@@ -441,6 +443,7 @@ pub fn run_drive_sync_cycle(
 
   let own_pfx = DRIVE_DEVICES_PREFIX + input.self_device_id + "/"
   let pending_visit_uploads : Array[(String, Bytes, Array[zan_sync_core::HistoryVisit])] = []
+  let already_synced_visit_ids : Array[String] = []
   if !pending_history_visits.is_empty() {
     let buckets : Map[String, Array[zan_sync_core::HistoryVisit]] = Map::new()
     for v in pending_history_visits {
@@ -465,7 +468,7 @@ pub fn run_drive_sync_cycle(
             if validate_outbound_jsonl_bytes(combined, max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
             pending_visit_uploads.push((hpath, combined, vs))
           }
-          Ok(None) => ()
+          Ok(None) => { for v in vs { already_synced_visit_ids.push(zan_sync_core::history_visit_key(v)) } }
           Err(msg) => return Err(SyncFailureKind::TransportError("corrupt " + hpath + ": " + msg))
         }
       }
@@ -473,6 +476,7 @@ pub fn run_drive_sync_cycle(
   }
 
   let mut pending_delete_upload : Option[(String, Bytes)] = None
+  let already_synced_delete_keys : Array[String] = []
   if !pending_history_deletes.is_empty() {
     let dpath = own_pfx + "deletes.jsonl"
     let existing = match remote.get(dpath) {
@@ -487,7 +491,7 @@ pub fn run_drive_sync_cycle(
         if validate_outbound_jsonl_bytes(combined, max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
         pending_delete_upload = Some((dpath, combined))
       }
-      Ok(None) => ()
+      Ok(None) => { for d in pending_history_deletes { already_synced_delete_keys.push(zan_sync_core::history_delete_key(d)) } }
       Err(msg) => return Err(SyncFailureKind::TransportError("corrupt " + dpath + ": " + msg))
     }
   }
@@ -523,9 +527,11 @@ pub fn run_drive_sync_cycle(
     for pair in next_bms { remote_bookmarks.push(pair) }
   }
 
+  let uploaded_visit_ids : Array[String] = []
+  for id in already_synced_visit_ids { uploaded_visit_ids.push(id) }
   let mut seed_off = 4L
   for item in pending_visit_uploads {
-    let (hpath, combined, _) = item
+    let (hpath, combined, vs) = item
     let fid = upload_drive_bytes(input.config, fresh_file_ids, hpath, combined, input.now_ms + seed_off, exec, should_cancel)?
     seed_off += 1L
     let (full_visits, nc) = match decode_history_jsonl_appendable(combined, 0L) {
@@ -535,7 +541,10 @@ pub fn run_drive_sync_cycle(
     if !active_history_paths.contains(hpath) { active_history_paths.push(hpath) }
     next_cursors.set(hpath, (fid, nc))
     replace_history_bucket(history_visit_buckets, hpath, full_visits)
+    for v in vs { uploaded_visit_ids.push(zan_sync_core::history_visit_key(v)) }
   }
+  let uploaded_delete_keys : Array[String] = []
+  for k in already_synced_delete_keys { uploaded_delete_keys.push(k) }
   if pending_delete_upload is Some((dpath, combined)) {
     let fid = upload_drive_bytes(input.config, fresh_file_ids, dpath, combined, input.now_ms + seed_off, exec, should_cancel)?
     let (full_dels, nc) = match decode_history_deletes_jsonl_appendable(combined, 0L) {
@@ -545,6 +554,7 @@ pub fn run_drive_sync_cycle(
     if !active_history_paths.contains(dpath) { active_history_paths.push(dpath) }
     next_cursors.set(dpath, (fid, nc))
     replace_history_bucket(history_delete_buckets, dpath, full_dels)
+    for d in pending_history_deletes { uploaded_delete_keys.push(zan_sync_core::history_delete_key(d)) }
   }
   for b in history_visit_buckets {
     for v in b.2 { history_visits.push(v) }
@@ -556,6 +566,7 @@ pub fn run_drive_sync_cycle(
   Ok(DriveSyncOutput::{
     remote_spaces, remote_bookmarks, other_devices, history_visits, history_deletes,
     history_visit_buckets, history_delete_buckets, active_history_paths,
-    file_ids: fresh_file_ids, history_cursors: next_cursors, uploaded_pin_sigs, uploaded_bookmark_sigs, synced_at_ms: input.now_ms,
+    file_ids: fresh_file_ids, history_cursors: next_cursors,
+    uploaded_pin_sigs, uploaded_bookmark_sigs, uploaded_visit_ids, uploaded_delete_keys, synced_at_ms: input.now_ms,
   })
 }
