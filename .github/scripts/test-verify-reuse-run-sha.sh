@@ -705,7 +705,7 @@ for gate, actual, expected in (
     ("fresh build", condition.endswith(f"({success})) " + "}}"), True),
     ("publish opt-in", re.findall(r"(?m)^        default: (.+)$", publish_input), ["false"]),
     ("dispatch ref", re.findall(r'(?m)^ +WORKFLOW_REF="([^"]+)"', steps), ["${GITHUB_REF}"]),
-    ("release provenance", re.findall(r"(?m)^ +ARTIFACT_SHA: (.+)$", steps), ["${{ steps.reuse.outputs.artifact_sha || github.sha }}"] * 2),
+    ("release provenance", re.findall(r"(?m)^ +ARTIFACT_SHA: (.+)$", steps), ["${{ steps.reuse.outputs.artifact_sha || github.sha }}"] * 3),
 ):
     if actual != expected:
         sys.exit(f"release.yml {gate}: expected {expected}, got {actual}")
@@ -837,6 +837,169 @@ def find_step(job_id, step_name):
         if isinstance(s, dict) and s.get("name") == step_name:
             return s
     sys.exit(f"release.yml job '{job_id}' missing step '{step_name}'")
+
+# Behavioral test: run publish-release's actual tag-precheck, R2-publish, and tag-ensure steps in YAML order
+# with mock git/node/gh, and verify post-publish win-release-verify failure does not block pages.yml dispatch.
+pub_steps = [s for s in wf["jobs"]["publish-release"]["steps"] if isinstance(s, dict)]
+tag_pipeline_names = {
+    "Verify existing Git tag (if any)",
+    "Publish R2 release artifacts, .zdelta patches & signed latest.json",
+    "Ensure Git tag v<version>",
+}
+tag_pipeline = [s for s in pub_steps if s.get("name") in tag_pipeline_names]
+if len(tag_pipeline) != 3:
+    sys.exit(f"release.yml publish-release missing tag/R2 pipeline steps: {[s.get('name') for s in tag_pipeline]!r}")
+
+def run_tag_pipeline(*, remote_tag_sha="", local_tag_sha="", r2_rc=0):
+    with tempfile.TemporaryDirectory() as td:
+        calls_file = os.path.join(td, "calls.log")
+        bin_dir = os.path.join(td, "bin")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "git"), "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                f'printf \'git %s\\n\' "$*" >> "{calls_file}"\n'
+                'if [ "$1" = "ls-remote" ]; then\n'
+                + (f'  printf \'%s\\trefs/tags/v0.6.8\\n\' "{remote_tag_sha}"\n' if remote_tag_sha else "")
+                + '  exit 0\nfi\n'
+                'if [ "$1" = "rev-parse" ]; then\n'
+                + (
+                    f'  if [ "$2" = "-q" ]; then printf \'%s\\n\' "{local_tag_sha}"; exit 0; fi\n'
+                    f'  printf \'%s\\n\' "{local_tag_sha}"; exit 0\n'
+                    if local_tag_sha
+                    else "  exit 1\n"
+                )
+                + 'fi\n'
+                'if [ "$1" = "show" ]; then printf \'{}\'; exit 0; fi\n'
+                'exit 1\n'
+            )
+        with open(os.path.join(bin_dir, "node"), "w") as f:
+            f.write(f"#!/bin/sh\nprintf 'node %s\\n' \"$*\" >> \"{calls_file}\"\nexit {r2_rc}\n")
+        with open(os.path.join(bin_dir, "gh"), "w") as f:
+            f.write(f"#!/bin/sh\nprintf 'gh %s\\n' \"$*\" >> \"{calls_file}\"\nexit 0\n")
+        for tool in ("git", "node", "gh"):
+            os.chmod(os.path.join(bin_dir, tool), 0o755)
+        env = {
+            **os.environ,
+            "PATH": bin_dir + os.pathsep + os.environ["PATH"],
+            "RUNNER_TEMP": td,
+            "GITHUB_REPOSITORY": "AFK-surf/zan",
+            "TAG": "v0.6.8",
+            "VER": "0.6.8",
+            "ARTIFACT_SHA": "a" * 40,
+            "ROLLOUT_PERCENT": "100",
+        }
+        last_rc = 0
+        for step in tag_pipeline:
+            res = subprocess.run(["bash", "-c", step["run"]], cwd=td, capture_output=True, text=True, env=env)
+            last_rc = res.returncode
+            if last_rc != 0:
+                break
+        calls = open(calls_file).read().splitlines() if os.path.exists(calls_file) else []
+        return last_rc, calls
+
+# 1) Conflicting remote tag aborts before R2 publish is ever called.
+rc, calls = run_tag_pipeline(remote_tag_sha="b" * 40, r2_rc=0)
+if rc == 0 or any(c.startswith("node ") or c.startswith("gh ") for c in calls):
+    sys.exit(f"conflicting remote tag must abort before R2 publish: rc={rc} calls={calls!r}")
+
+# 2) Remote tag matches A, but local tag points to B -> precheck still aborts before R2 publish.
+rc, calls = run_tag_pipeline(remote_tag_sha="a" * 40, local_tag_sha="b" * 40, r2_rc=0)
+if rc == 0 or any(c.startswith("node ") or c.startswith("gh ") for c in calls):
+    sys.exit(f"conflicting local tag must abort before R2 publish even when remote matches: rc={rc} calls={calls!r}")
+
+# 3) R2 publish failure does not create a remote tag.
+rc, calls = run_tag_pipeline(remote_tag_sha="", r2_rc=1)
+if rc == 0 or not any("publish-r2-release.mjs" in c for c in calls) or any(c.startswith("gh ") for c in calls):
+    sys.exit(f"failed R2 publish must not create Git tag: rc={rc} calls={calls!r}")
+
+# 4) R2 publish success creates the Git tag for the exact ARTIFACT_SHA.
+rc, calls = run_tag_pipeline(remote_tag_sha="", r2_rc=0)
+want_tag_call = f"gh api -X POST repos/AFK-surf/zan/git/refs -f ref=refs/tags/v0.6.8 -f sha={'a' * 40}"
+if rc != 0 or want_tag_call not in calls:
+    sys.exit(f"successful R2 publish must create exact Git tag: rc={rc} calls={calls!r}")
+
+# 5) Remote tag absent while local tag already points to A -> Ensure still creates remote tag via gh.
+rc, calls = run_tag_pipeline(remote_tag_sha="", local_tag_sha="a" * 40, r2_rc=0)
+if rc != 0 or want_tag_call not in calls:
+    sys.exit(f"local-only matching tag must not skip remote tag creation: rc={rc} calls={calls!r}")
+
+# 6) Ensure step: git ls-remote failing (128) on first query fails closed with 0 gh calls,
+#    and failing (128) on post-POST race re-check fails closed without printing a blind POST recovery command.
+ensure_tag_step = find_step("publish-release", "Ensure Git tag v<version>")
+def run_ensure_tag_step(*, ls_remote_rcs, gh_rc=0):
+    with tempfile.TemporaryDirectory() as td:
+        calls_file = os.path.join(td, "calls.log")
+        counter_file = os.path.join(td, "ls_count")
+        bin_dir = os.path.join(td, "bin")
+        os.makedirs(bin_dir)
+        rc_cases = "\n".join(f'  {idx}) exit {rc} ;;' for idx, rc in enumerate(ls_remote_rcs, start=1))
+        with open(os.path.join(bin_dir, "git"), "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                f'printf \'git %s\\n\' "$*" >> "{calls_file}"\n'
+                'if [ "$1" = "ls-remote" ]; then\n'
+                f'  n=$(cat "{counter_file}" 2>/dev/null || echo 0)\n'
+                '  n=$((n + 1))\n'
+                f'  printf \'%s\' "$n" > "{counter_file}"\n'
+                '  case "$n" in\n'
+                f'{rc_cases}\n'
+                '  esac\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 1\n'
+            )
+        with open(os.path.join(bin_dir, "gh"), "w") as f:
+            f.write(f'#!/bin/sh\nprintf \'gh %s\\n\' "$*" >> "{calls_file}"\necho "HTTP 502" >&2\nexit {gh_rc}\n')
+        for tool in ("git", "gh"):
+            os.chmod(os.path.join(bin_dir, tool), 0o755)
+        env = {
+            **os.environ,
+            "PATH": bin_dir + os.pathsep + os.environ["PATH"],
+            "GITHUB_REPOSITORY": "AFK-surf/zan",
+            "TAG": "v0.6.8",
+            "ARTIFACT_SHA": "a" * 40,
+        }
+        res = subprocess.run(["bash", "-c", ensure_tag_step["run"]], cwd=td, capture_output=True, text=True, env=env)
+        calls = open(calls_file).read().splitlines() if os.path.exists(calls_file) else []
+        return res.returncode, res.stderr, calls
+
+rc, err, calls = run_ensure_tag_step(ls_remote_rcs=[128], gh_rc=0)
+if rc == 0 or any(c.startswith("gh ") for c in calls) or "verify remote state" not in err:
+    sys.exit(f"Ensure step must fail closed with 0 gh calls when initial ls-remote exits 128: rc={rc} calls={calls!r} err={err!r}")
+
+rc, err, calls = run_ensure_tag_step(ls_remote_rcs=[0, 128], gh_rc=1)
+if rc == 0 or "verify remote state" not in err or "Recovery (R2 already published):" in err:
+    sys.exit(f"Ensure step must fail closed without blind POST recovery when race re-check ls-remote exits 128: rc={rc} calls={calls!r} err={err!r}")
+
+# 4) Post-publish win-release-verify dispatch failure still allows pages.yml dispatch to run.
+dispatch_names = {"Trigger Windows signed release package verify", "Trigger website deploy"}
+dispatch_steps = [s for s in pub_steps if s.get("name") in dispatch_names]
+if len(dispatch_steps) != 2:
+    sys.exit(f"release.yml publish-release missing post-publish dispatch steps: {[s.get('name') for s in dispatch_steps]!r}")
+with tempfile.TemporaryDirectory() as td:
+    calls_file = os.path.join(td, "dispatch.log")
+    bin_dir = os.path.join(td, "bin")
+    os.makedirs(bin_dir)
+    with open(os.path.join(bin_dir, "timeout"), "w") as f:
+        f.write("#!/bin/sh\nshift\nexec \"$@\"\n")
+    with open(os.path.join(bin_dir, "gh"), "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            f'printf \'%s\\n\' "$*" >> "{calls_file}"\n'
+            'if [ "$3" = "win-release-verify.yml" ]; then exit 1; fi\n'
+            'exit 0\n'
+        )
+    for tool in ("timeout", "gh"):
+        os.chmod(os.path.join(bin_dir, tool), 0o755)
+    env = {**os.environ, "PATH": bin_dir + os.pathsep + os.environ["PATH"], "VER": "0.6.8"}
+    for step in dispatch_steps:
+        res = subprocess.run(["bash", "-c", step["run"]], cwd=td, capture_output=True, text=True, env=env)
+        if res.returncode != 0 and step.get("continue-on-error") is not True:
+            sys.exit(f"post-publish dispatch step '{step.get('name')}' unexpectedly aborted pipeline: rc={res.returncode}")
+    dcalls = open(calls_file).read().splitlines() if os.path.exists(calls_file) else []
+    if not any("win-release-verify.yml" in c and "run_crash_probe=false" in c for c in dcalls) or not any("pages.yml" in c and "expected_version=0.6.8" in c for c in dcalls):
+        sys.exit(f"post-publish dispatch behavioral test failed: calls={dcalls!r}")
 
 ver_step = find_step("resolve-version", "Resolve & validate version")
 ver_env = ver_step.get("env") or {}

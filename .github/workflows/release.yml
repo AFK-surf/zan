@@ -1110,9 +1110,9 @@ jobs:
           for PLAT in darwin-arm64 win32-x64; do
             ART="zan-debug-symbols-${PLAT}-a${SOURCE_ATTEMPT}"
             if ! printf '%s\n' "${ARTIFACT_NAMES}" | grep -Fxq "${ART}"; then
-              # The Windows build makes no .pdb for Zan's own binaries yet, so its artifact does not exist.
+              # Windows release zips always carry PE unwind info (.pdata/.xdata); a separate .pdb artifact is optional.
               if [[ "${PLAT}" == win32-x64 ]]; then
-                echo "::warning::no symbol artifact ${ART} in run ${SOURCE_RUN}: Zan's own Windows binaries have no symbols"
+                echo "INFO: no separate symbol artifact ${ART} in run ${SOURCE_RUN}; will upload Windows PE unwind symbols from release zip"
                 continue
               fi
               echo "::error::symbol artifact ${ART} is missing from run ${SOURCE_RUN} (attempt ${SOURCE_ATTEMPT})"
@@ -1120,6 +1120,19 @@ jobs:
             fi
             mkdir -p "${SYM_DIR}/${PLAT}"
             gh run download "${SOURCE_RUN}" --name "${ART}" --dir "${SYM_DIR}/${PLAT}"
+          done
+          WIN_ZIP="release-assets/Zan-${VER}-win32-x64.zip"
+          if [[ ! -f "${WIN_ZIP}" ]]; then
+            echo "::error::missing Windows release zip ${WIN_ZIP} for PE unwind symbol extraction"
+            exit 1
+          fi
+          mkdir -p "${SYM_DIR}/win32-x64"
+          for pe in chrome.dll chrome.exe chrome_elf.dll; do
+            unzip -o -j -q "${WIN_ZIP}" "Zan/${pe}" -d "${SYM_DIR}/win32-x64"
+            if [[ ! -s "${SYM_DIR}/win32-x64/${pe}" ]]; then
+              echo "::error::missing required Windows PE ${pe} from ${WIN_ZIP}"
+              exit 1
+            fi
           done
           SENTRY_CLI_VERSION="4.9.0"
           SENTRY_CLI_BIN=""
@@ -1134,46 +1147,42 @@ jobs:
           fi
           # Each platform's symbols must end up assembled on the server (upload-symbols.mjs), not merely be sent.
           for PLAT in darwin-arm64 win32-x64; do
-            if [[ -d "${SYM_DIR}/${PLAT}" ]]; then
-              node scripts/release/upload-symbols.mjs --cli "${SENTRY_CLI_BIN}" --platform "${PLAT}" --dir "${SYM_DIR}/${PLAT}"
-            fi
+            node scripts/release/upload-symbols.mjs --cli "${SENTRY_CLI_BIN}" --platform "${PLAT}" --dir "${SYM_DIR}/${PLAT}"
           done
           "${SENTRY_CLI_BIN}" releases new "zan@${VER}"
           "${SENTRY_CLI_BIN}" releases finalize "zan@${VER}"
 
-      - name: Ensure Git tag v<version>
+      - name: Verify existing Git tag (if any)
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.resolve-version.outputs.tag }}
           ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
         run: |
           set -euo pipefail
-          verify_tag_commit() {
-            local tag_sha
-            tag_sha="$(git rev-parse "refs/tags/${TAG}^{commit}")"
-            if [[ "${tag_sha}" != "${ARTIFACT_SHA}" ]]; then
-              echo "ERROR: tag ${TAG} already points to ${tag_sha}, refusing to publish artifacts built from ${ARTIFACT_SHA}" >&2
+          FOUND_ANY=0
+          REMOTE_TAG_OUT="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          if [[ -n "${REMOTE_TAG_OUT}" ]]; then
+            FOUND_ANY=1
+            REMOTE_SHA="$(printf '%s\n' "${REMOTE_TAG_OUT}" | awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { sha=$1 } END { if (sha != "") print sha }')"
+            if [[ -z "${REMOTE_SHA}" ]]; then
+              REMOTE_SHA="$(printf '%s\n' "${REMOTE_TAG_OUT}" | awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1; exit }')"
+            fi
+            if [[ "${REMOTE_SHA}" != "${ARTIFACT_SHA}" ]]; then
+              echo "ERROR: remote tag ${TAG} already points to ${REMOTE_SHA}, refusing to publish artifacts built from ${ARTIFACT_SHA}" >&2
               exit 1
             fi
-            echo "Verified tag ${TAG} -> ${tag_sha}"
-          }
+            echo "Verified existing remote tag ${TAG} -> ${REMOTE_SHA}"
+          fi
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            verify_tag_commit
-          else
-            if TAG_CREATE_OUT="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f "ref=refs/tags/${TAG}" \
-              -f "sha=${ARTIFACT_SHA}" 2>&1)"; then
-              echo "Created tag ${TAG} -> ${ARTIFACT_SHA}"
-            else
-              echo "Tag ${TAG} creation failed; checking remote ref in case creation raced..."
-              if git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"; then
-                echo "Tag ${TAG} already exists remotely (POST returned: ${TAG_CREATE_OUT}); verifying commit..."
-                verify_tag_commit
-              else
-                echo "ERROR: failed to create tag ${TAG} (${ARTIFACT_SHA}): ${TAG_CREATE_OUT}" >&2
-                exit 1
-              fi
+            FOUND_ANY=1
+            LOCAL_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [[ "${LOCAL_SHA}" != "${ARTIFACT_SHA}" ]]; then
+              echo "ERROR: local tag ${TAG} already points to ${LOCAL_SHA}, refusing to publish artifacts built from ${ARTIFACT_SHA}" >&2
+              exit 1
             fi
+            echo "Verified existing local tag ${TAG} -> ${LOCAL_SHA}"
+          fi
+          if [[ "${FOUND_ANY}" -eq 0 ]]; then
+            echo "INFO: tag ${TAG} does not exist yet; will create after R2 publish succeeds."
           fi
 
       - name: Publish R2 release artifacts, .zdelta patches & signed latest.json
@@ -1197,6 +1206,59 @@ jobs:
             --engine-manifest "${MANIFEST_PATH}" \
             --rollout-percent "${ROLLOUT_PERCENT}" \
             --summary-file "${RUNNER_TEMP}/r2-publish-summary.json"
+
+      - name: Ensure Git tag v<version>
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          resolve_remote_tag_sha() {
+            local out sha
+            out="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")" || return $?
+            if [[ -z "${out}" ]]; then
+              return 0
+            fi
+            sha="$(printf '%s\n' "${out}" | awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { s=$1 } END { if (s != "") print s }')"
+            if [[ -z "${sha}" ]]; then
+              sha="$(printf '%s\n' "${out}" | awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1; exit }')"
+            fi
+            printf '%s\n' "${sha}"
+          }
+          if ! REMOTE_SHA="$(resolve_remote_tag_sha)"; then
+            echo "ERROR: R2 release was published, but failed to query remote tag ${TAG}; verify remote state before retrying." >&2
+            exit 1
+          fi
+          if [[ -n "${REMOTE_SHA}" ]]; then
+            if [[ "${REMOTE_SHA}" != "${ARTIFACT_SHA}" ]]; then
+              echo "ERROR: R2 release was published, but remote tag ${TAG} points to ${REMOTE_SHA} instead of ${ARTIFACT_SHA}" >&2
+              exit 1
+            fi
+            echo "Verified remote tag ${TAG} -> ${REMOTE_SHA}"
+          else
+            if TAG_CREATE_OUT="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${TAG}" \
+              -f "sha=${ARTIFACT_SHA}" 2>&1)"; then
+              echo "Created remote tag ${TAG} -> ${ARTIFACT_SHA}"
+            else
+              echo "Remote tag ${TAG} creation failed; re-checking remote ref in case creation raced..."
+              if ! REMOTE_SHA="$(resolve_remote_tag_sha)"; then
+                echo "ERROR: R2 release was published, tag creation failed (${TAG_CREATE_OUT}), and re-querying remote tag ${TAG} also failed; verify remote state before retrying." >&2
+                exit 1
+              fi
+              if [[ "${REMOTE_SHA}" == "${ARTIFACT_SHA}" ]]; then
+                echo "Verified raced remote tag ${TAG} -> ${REMOTE_SHA} (POST returned: ${TAG_CREATE_OUT})"
+              elif [[ -n "${REMOTE_SHA}" ]]; then
+                echo "ERROR: R2 release was published, but remote tag ${TAG} points to ${REMOTE_SHA} instead of ${ARTIFACT_SHA} (POST returned: ${TAG_CREATE_OUT})" >&2
+                exit 1
+              else
+                echo "ERROR: failed to create remote tag ${TAG} (${ARTIFACT_SHA}): ${TAG_CREATE_OUT}" >&2
+                echo "Recovery (R2 already published): gh api -X POST repos/${GITHUB_REPOSITORY}/git/refs -f ref=refs/tags/${TAG} -f sha=${ARTIFACT_SHA}" >&2
+                exit 1
+              fi
+            fi
+          fi
 
       # GITHUB_TOKEN cannot delete Actions repository variables (GitHub returns HTTP 403 even with actions: write).
       # When secrets.ZAN_VARIABLES_TOKEN (fine-grained PAT with repository Variables: Read and write) is configured,
@@ -1336,6 +1398,21 @@ jobs:
             FAILED=1
           fi
           exit "${FAILED}"
+
+      - name: Trigger Windows signed release package verify
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          timeout 45 gh workflow run win-release-verify.yml \
+            --ref main \
+            -f version="${VER}" \
+            -f feed_base_url="https://zan.bz/r" \
+            -f run_crash_probe="false"
 
       # The site deploys once the feed names CHANGELOG.md's latest release (pages.yml's gate reads /r/latest.json), so
       # the release's own preparation commit did not deploy it. Not continue-on-error: a deploy that could not be

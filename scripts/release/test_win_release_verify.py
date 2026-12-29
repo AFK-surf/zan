@@ -2,6 +2,7 @@
 """Cross-platform behavior unit tests for scripts/release/win_release_verify.py."""
 from __future__ import annotations
 
+import base64
 import json
 import socket
 import struct
@@ -669,7 +670,53 @@ class TestZipExtractionAndReportBuilder(unittest.TestCase):
         self.assertFalse(rep_crash_fail["overallPassed"])
 
         args = verify.parse_args([])
-        self.assertEqual((args.version, args.feed_base_url, args.run_crash_probe), ("0.6.6", "https://zan.bz/r", False))
+        self.assertEqual((args.version, args.feed_base_url, args.run_crash_probe), ("", "https://zan.bz/r", False))
+
+    def test_resolve_target_version_explicit_latest_and_malformed(self) -> None:
+        called: list[str] = []
+
+        def fake_fetch(url: str) -> str:
+            called.append(url)
+            signed = base64.b64encode(json.dumps({"version": "0.6.8", "platforms": {}}).encode("utf-8")).decode("ascii")
+            return json.dumps({"signed": signed, "signature": "sig"})
+
+        # Explicit --version skips latest.json fetch.
+        self.assertEqual(verify.resolve_target_version("0.6.7", "https://zan.bz/r", fetch_text=fake_fetch), "0.6.7")
+        self.assertEqual(called, [])
+
+        # Empty / omitted --version fetches <feed_base_url>/latest.json and decodes signed.version.
+        self.assertEqual(verify.resolve_target_version("", "https://zan.bz/r/", fetch_text=fake_fetch), "0.6.8")
+        self.assertEqual(called, ["https://zan.bz/r/latest.json"])
+        self.assertEqual(verify.resolve_target_version(None, "https://zan-surf.pages.dev/r", fetch_text=fake_fetch), "0.6.8")
+        self.assertEqual(called[-1], "https://zan-surf.pages.dev/r/latest.json")
+
+        # Malformed latest.json payloads must fail closed.
+        bad_payloads = [
+            "not-json",
+            "[]",
+            json.dumps({}),
+            json.dumps({"signed": ""}),
+            json.dumps({"signed": 123}),
+            json.dumps({"signed": "!!!not-base64!!!"}),
+            json.dumps({"signed": base64.b64encode(b"\xff\xfe").decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(b"not-json").decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(b"[]").decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": ""}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": "v0.6.8"}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": "00.6.8"}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": "1.2.3-.."}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": "1.2.3-01"}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": "\uff10.\uff16.\uff18"}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": "../evil"}).encode("utf-8")).decode("ascii")}),
+            json.dumps({"signed": base64.b64encode(json.dumps({"version": 608}).encode("utf-8")).decode("ascii")}),
+        ]
+        for raw in bad_payloads:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                verify.parse_latest_json_version(raw)
+        for bad_ver in ("00.6.8", "1.2.3-..", "1.2.3-01", "\uff10.\uff16.\uff18"):
+            with self.subTest(bad_ver=bad_ver), self.assertRaises(ValueError):
+                verify.validate_version(bad_ver)
 
 
 if __name__ == "__main__":
