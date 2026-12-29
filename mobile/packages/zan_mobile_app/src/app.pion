@@ -1482,7 +1482,7 @@ pub fn MobileAppState::on_network_online_change(self : MobileAppState, online : 
   if !self.manager.v.settings.sync_feature_enabled { return }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let prev_due = ctrl.scheduler.next_due_ms()
-  if ctrl.scheduler.on_online_change(online, self.now()).is_some() {
+  if ctrl.scheduler.on_online_change(online, self.now()).is_some() || (online && ctrl.scheduler.poll_due(self.now()).is_some()) {
     let _ = self.request_sync()
   } else if ctrl.scheduler.next_due_ms() != prev_due {
     self.bump_sync()
@@ -1954,7 +1954,12 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       self.pins_load_phase.v = PinsLoadPhase::Idle
       let _ = self.request_pending_pins_load()
     }
-    SnapshotSynced => self.persist_pending_pins_if_ready()
+    SnapshotSynced => {
+      self.persist_pending_pins_if_ready()
+      if ctrl.take_pending_sync_after_delete() {
+        let _ = self.request_sync()
+      }
+    }
     AuthExpired => {
       if self.pins_load_phase.v == PinsLoadPhase::Ready(prev_ep) {
         self.pins_load_phase.v = PinsLoadPhase::Ready(ctrl.session_epoch())

@@ -4,6 +4,7 @@
 ///| - Per-file history buckets (`replace_bucket` + `active_history_paths`) for full rebuild on reset/vanish.
 ///| - Optional `should_cancel` hook checked before every read and every Drive write.
 import "dal"
+import "json"
 import "seep_webdav"
 import "zan_sync_core"
 
@@ -22,6 +23,7 @@ pub struct DriveSyncInput {
 
 pub struct DriveSyncOutput {
   pub remote_spaces : Array[(String, zan_sync_core::SpacesDoc)]
+  pub remote_bookmarks : Array[(String, zan_sync_core::BookmarksDoc)]
   pub other_devices : Array[zan_sync_core::OtherDeviceTabs]
   pub history_visits : Array[zan_sync_core::HistoryVisit]
   pub history_deletes : Array[zan_sync_core::HistoryDelete]
@@ -31,6 +33,7 @@ pub struct DriveSyncOutput {
   pub file_ids : Map[String, String]
   pub history_cursors : Map[String, (String, Int64)]
   pub uploaded_pin_sigs : Array[(String, String)]
+  pub uploaded_bookmark_sigs : Array[(String, String)]
   pub synced_at_ms : Int64
 }
 
@@ -59,17 +62,15 @@ fn run_drive_req[T](req_res : Result[seep_webdav::HttpRequestSpec, dal::DalError
   match parse(resp) { Ok(v) => Ok(v); Err(e) => Err(map_dal_error(e)) }
 }
 
-fn list_all_device_files(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[Map[String, dal::GdrivePathEntry], SyncFailureKind] {
-  let grouped : Map[String, Array[dal::GdrivePathEntry]] = Map::new()
+fn list_all_device_entries_raw(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[Array[(String, dal::GdrivePathEntry)], SyncFailureKind] {
+  let all : Array[(String, dal::GdrivePathEntry)] = []
   let seen : Map[String, Bool] = Map::new()
   let mut cursor : Option[String] = None
   let mut completed = false
   for _page in 0..<100 {
     check_cancelled(should_cancel)?
     let (page, entries) = run_drive_req(dal::gdrive_list_request(cfg, DRIVE_DEVICES_PREFIX, cursor, Some(1000)), fn(r) { dal::parse_gdrive_list_response(DRIVE_DEVICES_PREFIX, r) }, exec)?
-    for item in entries {
-      match grouped.get(item.0) { Some(list) => list.push(item.1); None => grouped.set(item.0, [item.1]) }
-    }
+    for item in entries { all.push(item) }
     match page.next_cursor {
       Some(tok) if tok != "" => {
         if seen.get(tok) is Some(true) { return Err(SyncFailureKind::TransportError("duplicate pagination cursor")) }
@@ -79,6 +80,15 @@ fn list_all_device_files(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpReque
     }
   }
   if !completed { return Err(SyncFailureKind::TransportError("Drive listing exceeded 100-page safety limit")) }
+  Ok(all)
+}
+
+fn list_all_device_files(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[Map[String, dal::GdrivePathEntry], SyncFailureKind] {
+  let raw_entries = list_all_device_entries_raw(cfg, exec, should_cancel)?
+  let grouped : Map[String, Array[dal::GdrivePathEntry]] = Map::new()
+  for item in raw_entries {
+    match grouped.get(item.0) { Some(list) => list.push(item.1); None => grouped.set(item.0, [item.1]) }
+  }
   let resolved : Map[String, dal::GdrivePathEntry] = Map::new()
   for path in grouped.keys() {
     if grouped.get(path) is Some(list) && zan_sync_core::resolve_duplicate_gdrive_entries(list) is Some((w, _)) { resolved.set(path, w) }
@@ -178,10 +188,27 @@ fn read_jsonl_to_eof(cfg : dal::GdriveConfig, entry : dal::GdrivePathEntry, prev
   Err(SyncFailureKind::TransportError("JSONL chunk read exceeded safety limit"))
 }
 
-fn upload_drive_json(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, raw_json : String, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
+fn validate_outbound_jsonl_bytes(data : Bytes, max_bytes : Int64) -> Result[Unit, String] {
+  if max_bytes <= 0L || max_bytes > DRIVE_MAX_FILE_BYTES {
+    return Err("invalid upload size limit (" + max_bytes.to_string() + ", hard cap " + DRIVE_MAX_FILE_BYTES.to_string() + ")")
+  }
+  if data.length().to_int64() > max_bytes {
+    return Err("outbound JSONL exceeds size limit (" + data.length().to_string() + " > " + max_bytes.to_string() + " bytes)")
+  }
+  let (lines, consumed) = zan_sync_core::parse_jsonl_incremental(data, 0L)
+  for ln in lines { validate_outbound_sync_payload(ln)? }
+  if consumed.to_int() < data.length() {
+    let rem = data.length() - consumed.to_int()
+    let tail = Bytes::new(rem)
+    for i in 0..<rem { tail[i] = data[consumed.to_int() + i] }
+    let t = zan_sync_core::trim_ws(tail.to_string())
+    if t != "" { validate_outbound_sync_payload(t)? }
+  }
+  Ok(())
+}
+
+fn upload_drive_bytes(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, data : Bytes, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
   check_cancelled(should_cancel)?
-  if validate_outbound_sync_payload(raw_json) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
-  let data = raw_json.to_bytes()
   if fresh_file_ids.get(path) is Some(fid) && fid != "" {
     let req = match dal::gdrive_write_update_request(cfg, fid, data) { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
     let resp = match exec(req) { Ok(r) => r; Err(e) => return Err(map_transport_error(e)) }
@@ -197,11 +224,67 @@ fn upload_drive_json(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, Strin
   fresh_file_ids.set(path, cid); Ok(cid)
 }
 
+fn upload_drive_json(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, raw_json : String, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
+  check_cancelled(should_cancel)?
+  if validate_outbound_sync_payload(raw_json) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+  upload_drive_bytes(cfg, fresh_file_ids, path, raw_json.to_bytes(), seed, exec, should_cancel)
+}
+
+///| Reversibly deletes all remote Drive files under `v1/devices/<self_device_id>/` (including duplicate copies),
+///| leaving every other device's directory untouched. Returns the number of deleted Drive files.
+pub fn delete_remote_device_data(
+  config : dal::GdriveConfig,
+  self_device_id : String,
+  exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
+  should_cancel~ : () -> Bool = fn() { false },
+) -> Result[Int, SyncFailureKind] {
+  check_cancelled(should_cancel)?
+  if validate_mobile_device_id(self_device_id).is_err() { return Err(SyncFailureKind::MissingConfig) }
+  if zan_sync_core::trim_ws(config.access_token) == "" { return Err(SyncFailureKind::AuthExpired) }
+  let entries = list_all_device_entries_raw(config, exec, should_cancel)?
+  let fids : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for item in entries {
+    if split_device_path(item.0) is Some((dev_id, _)) && dev_id == self_device_id {
+      let fid = item.1.file_id
+      if fid != "" && seen.get(fid) is None { seen.set(fid, true); fids.push(fid) }
+    }
+  }
+  zan_sync_core::sort_strings(fids)
+  let mut deleted = 0
+  for fid in fids {
+    check_cancelled(should_cancel)?
+    let req = match dal::gdrive_delete_request(config, fid) { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
+    let resp = match exec(req) { Ok(r) => r; Err(e) => return Err(map_transport_error(e)) }
+    match dal::parse_gdrive_delete_response(resp) {
+      Ok(_) => deleted += 1
+      Err(dal::DalError::NotFound(_)) => ()
+      Err(e) => return Err(map_dal_error(e))
+    }
+  }
+  Ok(deleted)
+}
+
+fn replace_history_bucket[T](buckets : Array[(String, Bool, Array[T])], path : String, items : Array[T]) -> Unit {
+  let kept : Array[(String, Bool, Array[T])] = []
+  for b in buckets {
+    if b.0 != path { kept.push(b) }
+  }
+  kept.push((path, true, items))
+  buckets.clear()
+  for b in kept { buckets.push(b) }
+}
+
 pub fn run_drive_sync_cycle(
   input : DriveSyncInput,
   exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
   should_cancel~ : () -> Bool = fn() { false },
   max_upload_bytes~ : Int64 = DRIVE_MAX_FILE_BYTES,
+  device_name~ : String = "",
+  app_version~ : String = "0.1.0",
+  pending_bookmarks~ : Array[zan_sync_core::LwwEntry] = [],
+  pending_history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
+  pending_history_deletes~ : Array[zan_sync_core::HistoryDelete] = [],
 ) -> Result[DriveSyncOutput, SyncFailureKind] {
   check_cancelled(should_cancel)?
   if max_upload_bytes <= 0L || max_upload_bytes > DRIVE_MAX_FILE_BYTES {
@@ -211,6 +294,19 @@ pub fn run_drive_sync_cycle(
   if zan_sync_core::trim_ws(input.config.access_token) == "" { return Err(SyncFailureKind::AuthExpired) }
   if !input.pending_pins.is_empty() && validate_pending_pin_entries(input.pending_pins) is Err(msg) {
     return Err(SyncFailureKind::TransportError("invalid pending pins: " + msg))
+  }
+  if !pending_bookmarks.is_empty() && validate_pending_bookmark_entries(pending_bookmarks) is Err(msg) {
+    return Err(SyncFailureKind::TransportError("invalid pending bookmarks: " + msg))
+  }
+  for v in pending_history_visits {
+    let raw_v = json::stringify(zan_sync_core::history_visit_to_json(v))
+    if zan_sync_core::parse_strict_history_visit(raw_v) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid pending history visit: " + msg)) }
+    if validate_outbound_sync_payload(raw_v) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+  }
+  for d in pending_history_deletes {
+    let raw_d = json::stringify(zan_sync_core::history_delete_to_json(d))
+    if zan_sync_core::parse_strict_history_delete(raw_d) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid pending history delete: " + msg)) }
+    if validate_outbound_sync_payload(raw_d) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
   }
 
   let remote = list_all_device_files(input.config, exec, should_cancel)?
@@ -228,6 +324,7 @@ pub fn run_drive_sync_cycle(
   }
 
   let device_names : Map[String, String] = Map::new()
+  let mut remote_self_meta_extra : Array[json::JsonField] = []
   for p in paths {
     if split_device_path(p) is Some((dev_id, "meta.json")) && remote.get(p) is Some(e) {
       check_cancelled(should_cancel)?
@@ -237,10 +334,12 @@ pub fn run_drive_sync_cycle(
       let raw = res.data.to_string()
       let meta = match zan_sync_core::parse_device_meta(raw) { Ok(m) => m; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       if meta.device_name != "" { device_names.set(dev_id, meta.device_name) }
+      if dev_id == input.self_device_id { remote_self_meta_extra = meta.extra }
     }
   }
 
   let remote_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
+  let remote_bookmarks : Array[(String, zan_sync_core::BookmarksDoc)] = []
   let other_devices : Array[zan_sync_core::OtherDeviceTabs] = []
   let history_visits : Array[zan_sync_core::HistoryVisit] = []
   let history_deletes : Array[zan_sync_core::HistoryDelete] = []
@@ -248,6 +347,7 @@ pub fn run_drive_sync_cycle(
   let history_delete_buckets : Array[(String, Bool, Array[zan_sync_core::HistoryDelete])] = []
   let active_history_paths : Array[String] = []
   let mut remote_self_spaces : Option[zan_sync_core::SpacesDoc] = None
+  let mut remote_self_bookmarks : Option[zan_sync_core::BookmarksDoc] = None
 
   for p in paths {
     let (dev_id, rel) = match split_device_path(p) { Some(v) => v; None => continue }
@@ -260,6 +360,14 @@ pub fn run_drive_sync_cycle(
       if validate_spaces_doc_lww_invariants(doc) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
       if dev_id == input.self_device_id { remote_self_spaces = Some(doc) }
       remote_spaces.push((dev_id, doc))
+    } else if rel == "bookmarks.json" {
+      check_cancelled(should_cancel)?
+      let res = read_drive_file_full(input.config, entry.file_id, exec)?
+      let raw = res.data.to_string()
+      let bdoc = match zan_sync_core::parse_bookmarks_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      if validate_bookmarks_doc_lww_invariants(bdoc) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+      if dev_id == input.self_device_id { remote_self_bookmarks = Some(bdoc) }
+      remote_bookmarks.push((dev_id, bdoc))
     } else if rel == "tabs.json" && dev_id != input.self_device_id {
       check_cancelled(should_cancel)?
       let res = read_drive_file_full(input.config, entry.file_id, exec)?
@@ -272,12 +380,10 @@ pub fn run_drive_sync_cycle(
       if raw.length() > 0 {
         if rel == "deletes.jsonl" {
           let (dels, nc) = match decode_history_deletes_jsonl_appendable(raw, base_off) { Ok(v) => v; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-          for d in dels { history_deletes.push(d) }
           history_delete_buckets.push((p, was_reset, dels))
           next_cursors.set(p, (entry.file_id, nc))
         } else {
           let (visits, nc) = match decode_history_jsonl_appendable(raw, base_off) { Ok(v) => v; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-          for v in visits { history_visits.push(v) }
           history_visit_buckets.push((p, was_reset, visits))
           next_cursors.set(p, (entry.file_id, nc))
         }
@@ -290,7 +396,12 @@ pub fn run_drive_sync_cycle(
     }
   }
 
-  // Pre-flight BOTH final output documents (strict schema + secret guard + 32 MiB limit) BEFORE any Drive write.
+  // Pre-flight ALL outbound documents (strict schema + secret guard + byte cap) BEFORE any Drive write.
+  let self_meta_wire = zan_sync_core::stringify_device_meta(build_mobile_device_meta(input.self_device_id, device_name, input.platform, app_version, input.now_ms, extra=remote_self_meta_extra))
+  if zan_sync_core::parse_device_meta(self_meta_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound meta.json: " + msg)) }
+  if validate_outbound_sync_payload(self_meta_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+  if check_drive_upload_size_limit(self_meta_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+
   let self_tabs_wire = zan_sync_core::stringify_tabs_doc(build_mobile_device_tabs(input.normal_tabs, input.platform, input.now_ms))
   if zan_sync_core::parse_tabs_doc(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound tabs.json: " + msg)) }
   if validate_outbound_sync_payload(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
@@ -313,11 +424,80 @@ pub fn run_drive_sync_cycle(
     merged_self_opt = Some((merged_self, merged_wire))
   }
 
-  let _ = upload_drive_json(input.config, fresh_file_ids, DRIVE_DEVICES_PREFIX + input.self_device_id + "/tabs.json", self_tabs_wire, input.now_ms, exec, should_cancel)?
+  let mut merged_self_bm_opt : Option[(zan_sync_core::BookmarksDoc, String)] = None
+  if !pending_bookmarks.is_empty() {
+    let base_bm = match remote_self_bookmarks { Some(d) => d; None => zan_sync_core::empty_bookmarks_doc() }
+    let delta_bm = build_mobile_bookmarks_delta(pending_bookmarks, input.now_ms)
+    let merged_bm = zan_sync_core::merge_bookmarks_docs([(input.self_device_id, base_bm), (input.self_device_id, delta_bm)])
+    let bm_wire = zan_sync_core::stringify_bookmarks_doc(merged_bm)
+    match zan_sync_core::parse_bookmarks_doc(bm_wire) {
+      Ok(parsed_bm) => if validate_bookmarks_doc_lww_invariants(parsed_bm) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound bookmarks.json: " + msg)) }
+      Err(msg) => return Err(SyncFailureKind::TransportError("invalid outbound bookmarks.json: " + msg))
+    }
+    if validate_outbound_sync_payload(bm_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+    if check_drive_upload_size_limit(bm_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+    merged_self_bm_opt = Some((merged_bm, bm_wire))
+  }
+
+  let own_pfx = DRIVE_DEVICES_PREFIX + input.self_device_id + "/"
+  let pending_visit_uploads : Array[(String, Bytes, Array[zan_sync_core::HistoryVisit])] = []
+  if !pending_history_visits.is_empty() {
+    let buckets : Map[String, Array[zan_sync_core::HistoryVisit]] = Map::new()
+    for v in pending_history_visits {
+      let b = zan_sync_core::hour_bucket_from_ms(v.visited_at_ms)
+      match buckets.get(b) { Some(arr) => arr.push(v); None => buckets.set(b, [v]) }
+    }
+    let bkeys : Array[String] = []
+    for k in buckets.keys() { bkeys.push(k) }
+    zan_sync_core::sort_strings(bkeys)
+    for b in bkeys {
+      if buckets.get(b) is Some(vs) {
+        let hpath = own_pfx + "history/" + b + ".jsonl"
+        let existing = match remote.get(hpath) {
+          Some(e) => {
+            let (raw_b, _, _) = read_jsonl_to_eof(input.config, e, None, exec, should_cancel)?
+            raw_b
+          }
+          None => Bytes::new(0)
+        }
+        match zan_sync_core::append_jsonl_visits(existing, vs) {
+          Ok(Some(combined)) => {
+            if validate_outbound_jsonl_bytes(combined, max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+            pending_visit_uploads.push((hpath, combined, vs))
+          }
+          Ok(None) => ()
+          Err(msg) => return Err(SyncFailureKind::TransportError("corrupt " + hpath + ": " + msg))
+        }
+      }
+    }
+  }
+
+  let mut pending_delete_upload : Option[(String, Bytes)] = None
+  if !pending_history_deletes.is_empty() {
+    let dpath = own_pfx + "deletes.jsonl"
+    let existing = match remote.get(dpath) {
+      Some(e) => {
+        let (raw_b, _, _) = read_jsonl_to_eof(input.config, e, None, exec, should_cancel)?
+        raw_b
+      }
+      None => Bytes::new(0)
+    }
+    match zan_sync_core::append_jsonl_deletes(existing, pending_history_deletes) {
+      Ok(Some(combined)) => {
+        if validate_outbound_jsonl_bytes(combined, max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
+        pending_delete_upload = Some((dpath, combined))
+      }
+      Ok(None) => ()
+      Err(msg) => return Err(SyncFailureKind::TransportError("corrupt " + dpath + ": " + msg))
+    }
+  }
+
+  let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "meta.json", self_meta_wire, input.now_ms, exec, should_cancel)?
+  let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "tabs.json", self_tabs_wire, input.now_ms + 1L, exec, should_cancel)?
 
   let uploaded_pin_sigs : Array[(String, String)] = []
   if merged_self_opt is Some((merged_self, merged_wire)) {
-    let _ = upload_drive_json(input.config, fresh_file_ids, DRIVE_DEVICES_PREFIX + input.self_device_id + "/spaces.json", merged_wire, input.now_ms + 1L, exec, should_cancel)?
+    let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "spaces.json", merged_wire, input.now_ms + 2L, exec, should_cancel)?
     for pin in input.pending_pins { uploaded_pin_sigs.push((pin.id, lww_entry_signature(pin))) }
     let next_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
     let mut replaced = false
@@ -329,9 +509,53 @@ pub fn run_drive_sync_cycle(
     for pair in next_spaces { remote_spaces.push(pair) }
   }
 
+  let uploaded_bookmark_sigs : Array[(String, String)] = []
+  if merged_self_bm_opt is Some((merged_bm, bm_wire)) {
+    let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "bookmarks.json", bm_wire, input.now_ms + 3L, exec, should_cancel)?
+    for bm in pending_bookmarks { uploaded_bookmark_sigs.push((bm.id, lww_entry_signature(bm))) }
+    let next_bms : Array[(String, zan_sync_core::BookmarksDoc)] = []
+    let mut replaced = false
+    for pair in remote_bookmarks {
+      if pair.0 == input.self_device_id { next_bms.push((input.self_device_id, merged_bm)); replaced = true } else { next_bms.push(pair) }
+    }
+    if !replaced { next_bms.push((input.self_device_id, merged_bm)) }
+    remote_bookmarks.clear()
+    for pair in next_bms { remote_bookmarks.push(pair) }
+  }
+
+  let mut seed_off = 4L
+  for item in pending_visit_uploads {
+    let (hpath, combined, _) = item
+    let fid = upload_drive_bytes(input.config, fresh_file_ids, hpath, combined, input.now_ms + seed_off, exec, should_cancel)?
+    seed_off += 1L
+    let (full_visits, nc) = match decode_history_jsonl_appendable(combined, 0L) {
+      Ok(v) => v
+      Err(msg) => return Err(SyncFailureKind::TransportError("corrupt outbound " + hpath + ": " + msg))
+    }
+    if !active_history_paths.contains(hpath) { active_history_paths.push(hpath) }
+    next_cursors.set(hpath, (fid, nc))
+    replace_history_bucket(history_visit_buckets, hpath, full_visits)
+  }
+  if pending_delete_upload is Some((dpath, combined)) {
+    let fid = upload_drive_bytes(input.config, fresh_file_ids, dpath, combined, input.now_ms + seed_off, exec, should_cancel)?
+    let (full_dels, nc) = match decode_history_deletes_jsonl_appendable(combined, 0L) {
+      Ok(v) => v
+      Err(msg) => return Err(SyncFailureKind::TransportError("corrupt outbound " + dpath + ": " + msg))
+    }
+    if !active_history_paths.contains(dpath) { active_history_paths.push(dpath) }
+    next_cursors.set(dpath, (fid, nc))
+    replace_history_bucket(history_delete_buckets, dpath, full_dels)
+  }
+  for b in history_visit_buckets {
+    for v in b.2 { history_visits.push(v) }
+  }
+  for b in history_delete_buckets {
+    for d in b.2 { history_deletes.push(d) }
+  }
+
   Ok(DriveSyncOutput::{
-    remote_spaces, other_devices, history_visits, history_deletes,
+    remote_spaces, remote_bookmarks, other_devices, history_visits, history_deletes,
     history_visit_buckets, history_delete_buckets, active_history_paths,
-    file_ids: fresh_file_ids, history_cursors: next_cursors, uploaded_pin_sigs, synced_at_ms: input.now_ms,
+    file_ids: fresh_file_ids, history_cursors: next_cursors, uploaded_pin_sigs, uploaded_bookmark_sigs, synced_at_ms: input.now_ms,
   })
 }

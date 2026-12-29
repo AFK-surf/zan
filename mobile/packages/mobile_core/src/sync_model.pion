@@ -488,16 +488,88 @@ pub fn lww_entry_signature(e : zan_sync_core::LwwEntry) -> String {
   e.id + "|" + e.updated_at_ms.to_string() + "|" + del + "|" + json::stringify(json::JsonValue::JObj(sorted))
 }
 
+fn validate_lww_list_invariants(list : Array[zan_sync_core::LwwEntry]) -> Result[Unit, String] {
+  for e in list {
+    if zan_sync_core::trim_ws(e.id) == "" { return Err("LWW entry has blank id") }
+    match zan_sync_core::j_get_unique(e.raw_fields, "updated_at_ms", "LWW entry")? {
+      Some(json::JsonValue::JInt(_)) => ()
+      _ => return Err("LWW entry missing explicit integer 'updated_at_ms'")
+    }
+  }
+  Ok(())
+}
+
 ///| Enforces mobile LWW invariants stricter than `zan_sync_core::parse_lww_entry_value`:
 ///| non-blank trimmed `id` and explicit integer `updated_at_ms` across all 6 `SpacesDoc` collections.
 pub fn validate_spaces_doc_lww_invariants(doc : zan_sync_core::SpacesDoc) -> Result[Unit, String] {
   for list in [doc.spaces, doc.favorites, doc.folders, doc.pinned_tabs, doc.archived_tabs, doc.boosts] {
-    for e in list {
-      if zan_sync_core::trim_ws(e.id) == "" { return Err("LWW entry has blank id") }
-      match zan_sync_core::j_get_unique(e.raw_fields, "updated_at_ms", "LWW entry")? {
-        Some(json::JsonValue::JInt(_)) => ()
-        _ => return Err("LWW entry missing explicit integer 'updated_at_ms'")
-      }
+    validate_lww_list_invariants(list)?
+  }
+  Ok(())
+}
+
+///| Enforces mobile LWW invariants on `BookmarksDoc`.
+pub fn validate_bookmarks_doc_lww_invariants(doc : zan_sync_core::BookmarksDoc) -> Result[Unit, String] {
+  validate_lww_list_invariants(doc.bookmarks)
+}
+
+///| Builds a single-writer `v1/devices/<mobile_id>/meta.json` (`zan_sync_core::DeviceMeta`),
+///| preserving unknown fields from any prior remote self `meta.json`.
+pub fn build_mobile_device_meta(
+  device_id : String,
+  device_name : String,
+  platform : Platform,
+  app_version : String,
+  updated_at_ms : Int64,
+  extra~ : Array[json::JsonField] = [],
+) -> zan_sync_core::DeviceMeta {
+  let clean_name = zan_sync_core::trim_ws(device_name)
+  let name = if clean_name != "" {
+    clean_name
+  } else {
+    match platform {
+      Platform::IOS => "Zan iOS"
+      Platform::Android => "Zan Android"
+      Platform::MacOS => "Zan macOS"
+      Platform::Windows => "Zan Windows"
+      Platform::Unknown(_) => "Zan"
+    }
+  }
+  let clean_ver = zan_sync_core::trim_ws(app_version)
+  zan_sync_core::DeviceMeta::{
+    schema_version: 1,
+    device_id,
+    device_name: name,
+    platform: platform.to_wire(),
+    app_version: if clean_ver != "" { clean_ver } else { "0.1.0" },
+    updated_at_ms,
+    extra,
+  }
+}
+
+///| Wraps mobile single-writer bookmark LWW entries into a `zan_sync_core::BookmarksDoc` delta.
+pub fn build_mobile_bookmarks_delta(
+  bookmarks : Array[zan_sync_core::LwwEntry],
+  updated_at_ms : Int64,
+) -> zan_sync_core::BookmarksDoc {
+  zan_sync_core::BookmarksDoc::{ updated_at_ms, bookmarks, extra: [] }
+}
+
+fn validate_pending_lww_entries(entries : Array[zan_sync_core::LwwEntry], label : String) -> Result[Unit, String] {
+  for p in entries {
+    if zan_sync_core::trim_ws(p.id) == "" { return Err(label + " has empty id") }
+    match zan_sync_core::j_get_unique(p.raw_fields, "id", label)? {
+      Some(json::JsonValue::JStr(s)) if s == p.id => ()
+      _ => return Err(label + " raw_fields missing or mismatched 'id'")
+    }
+    match zan_sync_core::j_get_unique(p.raw_fields, "updated_at_ms", label)? {
+      Some(json::JsonValue::JInt(n)) if n == p.updated_at_ms => ()
+      _ => return Err(label + " raw_fields missing or mismatched 'updated_at_ms'")
+    }
+    match (p.deleted_at_ms, zan_sync_core::j_get_unique(p.raw_fields, "deleted_at_ms", label)?) {
+      (Some(d), Some(json::JsonValue::JInt(n))) if d == n => ()
+      (None, None) | (None, Some(json::JsonValue::JNull)) => ()
+      _ => return Err(label + " raw_fields missing or mismatched 'deleted_at_ms'")
     }
   }
   Ok(())
@@ -506,23 +578,15 @@ pub fn validate_spaces_doc_lww_invariants(doc : zan_sync_core::SpacesDoc) -> Res
 ///| Validates pending `LwwEntry` list: requires exact `(id, updated_at_ms, deleted_at_ms)` presence & equality
 ///| in `raw_fields`, plus `zan_sync_core::parse_spaces_doc` schema validation before restore or upload.
 pub fn validate_pending_pin_entries(pins : Array[zan_sync_core::LwwEntry]) -> Result[Unit, String] {
-  for p in pins {
-    if zan_sync_core::trim_ws(p.id) == "" { return Err("pending pin has empty id") }
-    match zan_sync_core::j_get_unique(p.raw_fields, "id", "pending pin")? {
-      Some(json::JsonValue::JStr(s)) if s == p.id => ()
-      _ => return Err("pending pin raw_fields missing or mismatched 'id'")
-    }
-    match zan_sync_core::j_get_unique(p.raw_fields, "updated_at_ms", "pending pin")? {
-      Some(json::JsonValue::JInt(n)) if n == p.updated_at_ms => ()
-      _ => return Err("pending pin raw_fields missing or mismatched 'updated_at_ms'")
-    }
-    match (p.deleted_at_ms, zan_sync_core::j_get_unique(p.raw_fields, "deleted_at_ms", "pending pin")?) {
-      (Some(d), Some(json::JsonValue::JInt(n))) if d == n => ()
-      (None, None) | (None, Some(json::JsonValue::JNull)) => ()
-      _ => return Err("pending pin raw_fields missing or mismatched 'deleted_at_ms'")
-    }
-  }
+  validate_pending_lww_entries(pins, "pending pin")?
   let _ = zan_sync_core::parse_spaces_doc(zan_sync_core::stringify_spaces_doc(build_mobile_spaces_delta(pins, 0L)))?
+  Ok(())
+}
+
+///| Validates pending bookmark `LwwEntry` list against `zan_sync_core::parse_bookmarks_doc`.
+pub fn validate_pending_bookmark_entries(bookmarks : Array[zan_sync_core::LwwEntry]) -> Result[Unit, String] {
+  validate_pending_lww_entries(bookmarks, "pending bookmark")?
+  let _ = zan_sync_core::parse_bookmarks_doc(zan_sync_core::stringify_bookmarks_doc(build_mobile_bookmarks_delta(bookmarks, 0L)))?
   Ok(())
 }
 
@@ -537,6 +601,7 @@ pub struct MobileSyncStore {
   pub mut ui_state : SyncUiState
   pub mut view : DesktopSyncView
   priv mut remote_spaces : Map[String, zan_sync_core::SpacesDoc]
+  priv mut remote_bookmarks : Map[String, zan_sync_core::BookmarksDoc]
   priv mut local_pending_pins : Array[zan_sync_core::LwwEntry]
   priv mut other_devices : Array[zan_sync_core::OtherDeviceTabs]
   priv mut visit_buckets : Map[String, Array[zan_sync_core::HistoryVisit]]
@@ -547,7 +612,7 @@ pub struct MobileSyncStore {
 }
 
 pub fn MobileSyncStore::signed_out(device_id~ : String = "") -> MobileSyncStore {
-  MobileSyncStore::{ device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(), remote_spaces: Map::new(), local_pending_pins: [], other_devices: [], visit_buckets: Map::new(), delete_buckets: Map::new(), next_pin_seq: 1, last_synced_ms: 0L, last_sync_seq: 0 }
+  MobileSyncStore::{ device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(), remote_spaces: Map::new(), remote_bookmarks: Map::new(), local_pending_pins: [], other_devices: [], visit_buckets: Map::new(), delete_buckets: Map::new(), next_pin_seq: 1, last_synced_ms: 0L, last_sync_seq: 0 }
 }
 
 pub fn MobileSyncStore::pending_pin_count(self : MobileSyncStore) -> Int { self.local_pending_pins.length() }
@@ -581,6 +646,18 @@ pub fn MobileSyncStore::merged_spaces_doc(self : MobileSyncStore) -> zan_sync_co
   }
   if self.self_combined_spaces_doc(0L) is Some(self_doc) { sources.push((self.device_id, self_doc)) }
   if sources.is_empty() { zan_sync_core::empty_spaces_doc() } else { zan_sync_core::merge_spaces_docs(sources) }
+}
+
+///| Merges all remote per-device `BookmarksDoc` maps via `zan_sync_core::merge_bookmarks_docs`.
+pub fn MobileSyncStore::merged_bookmarks_doc(self : MobileSyncStore) -> zan_sync_core::BookmarksDoc {
+  let keys : Array[String] = []
+  for k in self.remote_bookmarks.keys() { keys.push(k) }
+  zan_sync_core::sort_strings(keys)
+  let sources : Array[(String, zan_sync_core::BookmarksDoc)] = []
+  for k in keys {
+    if self.remote_bookmarks.get(k) is Some(doc) { sources.push((k, doc)) }
+  }
+  if sources.is_empty() { zan_sync_core::empty_bookmarks_doc() } else { zan_sync_core::merge_bookmarks_docs(sources) }
 }
 
 fn MobileSyncStore::has_pin_id(self : MobileSyncStore, id : String) -> Bool {
@@ -670,6 +747,7 @@ pub fn MobileSyncStore::load_remote_snapshot(
   ui_state : SyncUiState,
   remote_spaces : Array[(String, zan_sync_core::SpacesDoc)],
   other_devices : Array[zan_sync_core::OtherDeviceTabs],
+  remote_bookmarks~ : Array[(String, zan_sync_core::BookmarksDoc)] = [],
   history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
   history_deletes~ : Array[zan_sync_core::HistoryDelete] = [],
   history_visit_buckets~ : Array[(String, Bool, Array[zan_sync_core::HistoryVisit])] = [],
@@ -710,6 +788,9 @@ pub fn MobileSyncStore::load_remote_snapshot(
     self.local_pending_pins = kept
   }
   self.other_devices = other_devices
+  let next_bm : Map[String, zan_sync_core::BookmarksDoc] = Map::new()
+  for pair in remote_bookmarks { if validate_mobile_device_id(pair.0).is_ok() { next_bm.set(pair.0, pair.1) } }
+  self.remote_bookmarks = next_bm
   if active_history_paths is Some(active) {
     prune_missing_buckets(self.visit_buckets, active)
     prune_missing_buckets(self.delete_buckets, active)
@@ -863,18 +944,23 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
 pub fn MobileSyncStore::last_sync_seq(self : MobileSyncStore) -> Int { self.last_sync_seq }
 pub fn MobileSyncStore::last_synced_ms(self : MobileSyncStore) -> Int64 { self.last_synced_ms }
 
-///| Resets remote projections & sync watermark for same-account reauth while preserving `local_pending_pins`.
-pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {
-  self.remote_spaces = Map::new(); self.other_devices = []
+///| Clears local cached remote projections & sync watermark while keeping `device_id` and `local_pending_pins`.
+pub fn MobileSyncStore::clear_remote_cache(self : MobileSyncStore) -> Unit {
+  self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new(); self.other_devices = []
   self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
   self.last_synced_ms = 0L; self.last_sync_seq = 0
   self.reproject()
 }
 
+///| Resets remote projections & sync watermark for same-account reauth while preserving `local_pending_pins`.
+pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {
+  self.clear_remote_cache()
+}
+
 ///| Signs out and clears all local synced projections, pending pins, and sync watermark.
 pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
   let (st, empty_view) = clear_sync_session(self.view)
-  self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new()
+  self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new()
   self.local_pending_pins = []; self.other_devices = []; self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
   self.last_synced_ms = 0L; self.last_sync_seq = 0
 }

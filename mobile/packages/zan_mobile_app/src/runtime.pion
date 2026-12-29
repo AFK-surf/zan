@@ -70,6 +70,7 @@ pub struct SyncRequest {
 pub enum SyncCmd {
   ExchangeToken(Int, Int, String, String)
   RunSync(SyncRequest)
+  DeleteRemoteDeviceData(Int, String, String, String, String)
 }
 
 pub struct SyncDonePayload {
@@ -77,6 +78,7 @@ pub struct SyncDonePayload {
   pub sync_seq : Int
   pub synced_at_ms : Int64
   pub remote_spaces_json : String
+  pub remote_bookmarks_json : String
   pub other_devices_json : String
   pub history_visit_buckets_json : String
   pub history_delete_buckets_json : String
@@ -89,6 +91,7 @@ pub enum SyncEv {
   TokenExchanged(Int, Int, Result[String, String])
   SyncDone(SyncDonePayload)
   SyncFailed(Int, Int, mobile_core::SyncFailureKind)
+  RemoteDeviceDataDeleted(Int, Result[Int, mobile_core::SyncFailureKind])
 }
 
 fn parse_jarr(raw : String, ctx : String) -> Result[Array[json::JsonValue], String] {
@@ -155,6 +158,8 @@ pub fn decode_cursors_json(raw : String) -> Result[Map[String, (String, Int64)],
 pub fn encode_sync_done_payload(epoch : Int, sync_seq : Int, out : mobile_core::DriveSyncOutput) -> SyncDonePayload {
   let sp_arr : Array[json::JsonValue] = []
   for p in out.remote_spaces { sp_arr.push(json::JsonValue::JArr([json::JsonValue::JStr(p.0), zan_sync_core::spaces_doc_to_json(p.1)])) }
+  let bm_arr : Array[json::JsonValue] = []
+  for p in out.remote_bookmarks { bm_arr.push(json::JsonValue::JArr([json::JsonValue::JStr(p.0), zan_sync_core::bookmarks_doc_to_json(p.1)])) }
   let dev_arr : Array[json::JsonValue] = []
   for d in out.other_devices {
     let td = zan_sync_core::TabsDoc::{ platform: d.platform, updated_at_ms: d.updated_at_ms, tabs: d.tabs, extra: d.extra }
@@ -179,6 +184,7 @@ pub fn encode_sync_done_payload(epoch : Int, sync_seq : Int, out : mobile_core::
   SyncDonePayload::{
     session_epoch: epoch, sync_seq, synced_at_ms: out.synced_at_ms,
     remote_spaces_json: json::stringify(json::JsonValue::JArr(sp_arr)),
+    remote_bookmarks_json: json::stringify(json::JsonValue::JArr(bm_arr)),
     other_devices_json: json::stringify(json::JsonValue::JArr(dev_arr)),
     history_visit_buckets_json: json::stringify(json::JsonValue::JArr(vb_arr)),
     history_delete_buckets_json: json::stringify(json::JsonValue::JArr(db_arr)),
@@ -188,11 +194,18 @@ pub fn encode_sync_done_payload(epoch : Int, sync_seq : Int, out : mobile_core::
   }
 }
 
-fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Map[String, (String, Int64)]), String] {
+fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[(String, zan_sync_core::BookmarksDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Map[String, (String, Int64)]), String] {
   let r_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
   for it in parse_jarr(p.remote_spaces_json, "remote_spaces")? {
     guard it is json::JsonValue::JArr(a) && a.length() == 2 && a[0] is json::JsonValue::JStr(id) else { return Err("bad remote_spaces") }
     r_spaces.push((id, zan_sync_core::parse_spaces_doc(json::stringify(a[1]))?))
+  }
+  let r_bms : Array[(String, zan_sync_core::BookmarksDoc)] = []
+  if zan_sync_core::trim_ws(p.remote_bookmarks_json) != "" {
+    for it in parse_jarr(p.remote_bookmarks_json, "remote_bookmarks")? {
+      guard it is json::JsonValue::JArr(a) && a.length() == 2 && a[0] is json::JsonValue::JStr(id) else { return Err("bad remote_bookmarks") }
+      r_bms.push((id, zan_sync_core::parse_bookmarks_doc(json::stringify(a[1]))?))
+    }
   }
   let o_devs : Array[zan_sync_core::OtherDeviceTabs] = []
   for it in parse_jarr(p.other_devices_json, "other_devices")? {
@@ -225,7 +238,7 @@ fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_s
     guard it is json::JsonValue::JArr(a) && a.length() == 2 && (a[0], a[1]) is (json::JsonValue::JStr(k), json::JsonValue::JStr(v)) else { return Err("bad pin_sigs") }
     u_sigs.push((k, v))
   }
-  Ok((r_spaces, o_devs, v_b, d_b, a_paths, u_sigs, decode_cursors_json(p.history_cursors_json)?))
+  Ok((r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, decode_cursors_json(p.history_cursors_json)?))
 }
 
 ///| Render-thread OAuth & Drive sync controller with strict epoch cancellation and account isolation.
@@ -247,6 +260,8 @@ pub struct MobileAuthSyncController {
   priv mut last_history_count : Int
   priv mut ios_web_auth : Option[hostapi::WebAuth]
   priv mut sync_worker : Option[ui::Worker[SyncCmd, SyncEv]]
+  priv mut delete_in_flight : Bool
+  priv mut sync_pending_after_delete : Bool
 }
 
 pub fn MobileAuthSyncController::new(config : mobile_core::MobileAuthConfig, device_id : String, platform : mobile_core::Platform, api_base~ : String = "https://www.googleapis.com/drive/v3", upload_base~ : String = "https://www.googleapis.com/upload/drive/v3") -> MobileAuthSyncController {
@@ -258,6 +273,7 @@ pub fn MobileAuthSyncController::new(config : mobile_core::MobileAuthConfig, dev
     epoch_atom: AtomicInt::new(0), session_epoch: 0, next_sync_seq: 1, latest_dispatched_seq: 0, last_event_seq: 0,
     access_token: None, persistent_account_key: None, history_cursors: Map::new(),
     last_history_count: 0, ios_web_auth: None, sync_worker: None,
+    delete_in_flight: false, sync_pending_after_delete: false,
   }
 }
 
@@ -329,6 +345,8 @@ pub fn MobileAuthSyncController::pins_file_key(self : MobileAuthSyncController) 
 fn MobileAuthSyncController::advance_epoch(self : MobileAuthSyncController) -> Int {
   self.session_epoch += 1
   self.latest_dispatched_seq = 0
+  self.delete_in_flight = false
+  self.sync_pending_after_delete = false
   self.epoch_atom.store(self.session_epoch)
   self.session_epoch
 }
@@ -410,8 +428,21 @@ pub fn MobileAuthSyncController::complete_android_play_result(self : MobileAuthS
   dec
 }
 
+pub fn MobileAuthSyncController::is_delete_in_flight(self : MobileAuthSyncController) -> Bool { self.delete_in_flight }
+
+pub fn MobileAuthSyncController::take_pending_sync_after_delete(self : MobileAuthSyncController) -> Bool {
+  if self.delete_in_flight || !self.sync_pending_after_delete || !self.scheduler.is_online() { return false }
+  self.sync_pending_after_delete = false
+  true
+}
+
 pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, normal_tabs : Array[mobile_core::MobileTab], now_ms : Int64) -> Bool {
   guard self.access_token is Some(tok) && self.sync_worker is Some(w) && mobile_core::validate_mobile_device_id(self.store.device_id).is_ok() else { return false }
+  if self.delete_in_flight {
+    self.sync_pending_after_delete = true
+    return false
+  }
+  self.sync_pending_after_delete = false
   let seq = self.next_sync_seq
   self.next_sync_seq += 1
   let req = SyncRequest::{
@@ -431,6 +462,20 @@ pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, n
   true
 }
 
+pub fn MobileAuthSyncController::clear_remote_cache(self : MobileAuthSyncController) -> Unit {
+  self.store.clear_remote_cache()
+  self.history_cursors.clear()
+  self.last_history_count = 0
+}
+
+pub fn MobileAuthSyncController::request_delete_remote_device_data(self : MobileAuthSyncController) -> Bool {
+  guard self.access_token is Some(tok) && self.sync_worker is Some(w) && mobile_core::validate_mobile_device_id(self.store.device_id).is_ok() else { return false }
+  if self.delete_in_flight { return true }
+  if !w.send(SyncCmd::DeleteRemoteDeviceData(self.session_epoch, tok, self.api_base, self.upload_base, self.store.device_id)) { return false }
+  self.delete_in_flight = true
+  true
+}
+
 ///| Applies a `SyncEv` from the background worker with explicit outcome semantics,
 ///| rejecting stale epochs and out-of-order `sync_seq` on both `SyncDone` and `SyncFailed`.
 pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev : SyncEv, now_ms : Int64) -> SyncApplyOutcome {
@@ -445,7 +490,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
     SyncDone(p) => {
       if p.session_epoch != self.session_epoch || p.sync_seq <= self.last_event_seq { return SyncApplyOutcome::Ignored }
       let keep_in_flight = self.latest_dispatched_seq > 0 && p.sync_seq != self.latest_dispatched_seq
-      let (r_spaces, o_devs, v_b, d_b, a_paths, u_sigs, n_cur) = match decode_sync_done_payload(p) {
+      let (r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, n_cur) = match decode_sync_done_payload(p) {
         Ok(v) => v
         Err(e) => {
           if p.sync_seq <= self.store.last_sync_seq() { return SyncApplyOutcome::Ignored }
@@ -466,6 +511,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
       }
       if !self.store.load_remote_snapshot(
         next_ui, r_spaces, o_devs,
+        remote_bookmarks=r_bms,
         history_visit_buckets=v_b, history_delete_buckets=d_b, active_history_paths=Some(a_paths),
         uploaded_pin_sigs=u_sigs, synced_at_ms=p.synced_at_ms, sync_seq=p.sync_seq,
       ) { return SyncApplyOutcome::Ignored }
@@ -496,6 +542,42 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
         self.scheduler.on_sync_failure(now_ms, auth_expired=false)
       }
       SyncApplyOutcome::ErrorUpdated
+    }
+    RemoteDeviceDataDeleted(epoch, res) => {
+      if epoch != self.session_epoch { return SyncApplyOutcome::Ignored }
+      self.delete_in_flight = false
+      match res {
+        Ok(_) => {
+          self.clear_remote_cache()
+          if !self.scheduler.is_online() {
+            let had_pending = self.sync_pending_after_delete
+            self.sync_pending_after_delete = false
+            if had_pending && !self.scheduler.has_dirty() {
+              self.scheduler.mark_browse_dirty(now_ms)
+            }
+          }
+          self.store.ui_state = if self.is_signed_in() { mobile_core::SyncUiState::Ready } else { mobile_core::SyncUiState::SignedOut }
+          SyncApplyOutcome::SnapshotSynced
+        }
+        Err(kind) => {
+          let want_sync = self.sync_pending_after_delete
+          self.sync_pending_after_delete = false
+          if kind == mobile_core::SyncFailureKind::AuthExpired {
+            let _ = self.advance_epoch()
+            self.access_token = None
+            self.oauth.phase = mobile_core::MobileAuthPhase::PausedReauth
+            self.store.ui_state = mobile_core::SyncUiState::PausedReauth
+            self.scheduler.on_auth_expired()
+            return SyncApplyOutcome::AuthExpired
+          }
+          self.store.ui_state = mobile_core::SyncUiState::from_failure(kind)
+          let is_cancelled = kind == mobile_core::SyncFailureKind::TransportError("cancelled")
+          if !is_cancelled && (want_sync || self.scheduler.has_dirty() || self.scheduler.next_due_ms().is_some()) {
+            self.scheduler.on_sync_failure(now_ms, auth_expired=false)
+          }
+          SyncApplyOutcome::ErrorUpdated
+        }
+      }
     }
   }
 }

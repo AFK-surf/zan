@@ -24,6 +24,7 @@ struct MockDriveServer {
   mut next_fid : Int
   mut patch_count : Int
   mut create_count : Int
+  mut delete_count : Int
   mut max_chunk_bytes : Int
   mut force_status : Int
   mut force_range_status : Int
@@ -33,13 +34,14 @@ struct MockDriveServer {
   mut fail_patch_after_write : Bool
   mut force_404_fid : String
   range_starts : Array[Int]
+  extra_list_entries : Array[(String, String)]
 }
 
 fn MockDriveServer::new() -> MockDriveServer {
   MockDriveServer::{
-    entries: Map::new(), next_fid: 1, patch_count: 0, create_count: 0, max_chunk_bytes: 0,
+    entries: Map::new(), next_fid: 1, patch_count: 0, create_count: 0, delete_count: 0, max_chunk_bytes: 0,
     force_status: 0, force_range_status: 0, force_range_bad_cl: false, force_416_on_second_range: false,
-    force_infinite_pages: false, fail_patch_after_write: false, force_404_fid: "", range_starts: [],
+    force_infinite_pages: false, fail_patch_after_write: false, force_404_fid: "", range_starts: [], extra_list_entries: [],
   }
 }
 
@@ -80,6 +82,14 @@ fn MockDriveServer::handle(self : MockDriveServer, spec : seep_webdav::HttpReque
           json::field("version", json::JsonValue::JStr("1")),
         ]))
       }
+    }
+    for dup in self.extra_list_entries {
+      files.push(json::JsonValue::JObj([
+        json::field("id", json::JsonValue::JStr(dup.1)),
+        json::field("name", json::JsonValue::JStr(dup.0)),
+        json::field("size", json::JsonValue::JStr("2")),
+        json::field("version", json::JsonValue::JStr("1")),
+      ]))
     }
     return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: json::stringify(json::JsonValue::JObj([json::field("files", json::JsonValue::JArr(files))])).to_bytes() })
   }
@@ -164,6 +174,32 @@ fn MockDriveServer::handle(self : MockDriveServer, spec : seep_webdav::HttpReque
       }
       let resp = json::stringify(json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(fid)), json::field("version", json::JsonValue::JStr("2"))]))
       return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: resp.to_bytes() })
+    }
+    return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
+  }
+  if spec.method == "DELETE" && spec.url.contains("/files/") {
+    self.delete_count += 1
+    let idx = spec.url.index_of("/files/")
+    let rest = spec.url.slice(idx + 7, spec.url.length())
+    let q = rest.index_of("?")
+    let fid = if q >= 0 { rest.slice(0, q) } else { rest }
+    let mut del_path : Option[String] = None
+    for p in self.entries.keys() {
+      if self.entries.get(p) is Some(e) && e.file_id == fid { del_path = Some(p); break }
+    }
+    if del_path is Some(p) {
+      let _ = self.entries.remove(p)
+      return Ok(seep_webdav::HttpResponseView::{ status: 204, headers: [], body: Bytes::new(0) })
+    }
+    let next_dups : Array[(String, String)] = []
+    let mut found_dup = false
+    for dup in self.extra_list_entries {
+      if dup.1 == fid { found_dup = true } else { next_dups.push(dup) }
+    }
+    if found_dup {
+      self.extra_list_entries.clear()
+      for dup in next_dups { self.extra_list_entries.push(dup) }
+      return Ok(seep_webdav::HttpResponseView::{ status: 204, headers: [], body: Bytes::new(0) })
     }
     return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
   }
@@ -590,4 +626,228 @@ test "strict rejection matrix (0 POST / 0 PATCH): mistyped fields, non-nullable 
     debug_assert(run_drive_sync_cycle(inp, fn(req) { srv_lww.handle(req) }).is_err(), "must reject: " + label)
     debug_assert(srv_lww.create_count == 0 && srv_lww.patch_count == 0, "0 POST / 0 PATCH on: " + label)
   }
+}
+
+fn make_bm_entry(id : String, title : String, url : String, updated_at_ms : Int64, deleted_at_ms~ : Option[Int64] = None) -> zan_sync_core::LwwEntry {
+  let fs : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fs, "id", id)
+  if deleted_at_ms.is_none() {
+    zan_sync_core::jf_s(fs, "title", title)
+    zan_sync_core::jf_s(fs, "url", url)
+  }
+  zan_sync_core::jf_i(fs, "updated_at_ms", updated_at_ms)
+  if deleted_at_ms is Some(d) { zan_sync_core::jf_i(fs, "deleted_at_ms", d) }
+  zan_sync_core::LwwEntry::{ id, updated_at_ms, deleted_at_ms, raw_fields: fs }
+}
+
+test "wire parity: meta.json, bookmarks.json, history/*.jsonl, deletes.jsonl bidirectional merge + ignore-unknown + no extensions.json write" {
+  let srv = MockDriveServer::new()
+  // Seed desktop device with spaces, bookmarks, extensions.json, and unknown fields.
+  let desk_ext_raw = "{\"updated_at_ms\":5000,\"extensions\":[{\"id\":\"ext-ublock\",\"enabled\":true,\"updated_at_ms\":5000}],\"ext_future\":\"keep\"}"
+  let _ = srv.seed("v1/devices/mac-desk-1/meta.json", "{\"schema_version\":1,\"device_id\":\"mac-desk-1\",\"device_name\":\"MacBook Pro\",\"platform\":\"macos\",\"app_version\":\"0.5.31\",\"updated_at_ms\":5000}")
+  let _ = srv.seed("v1/devices/mac-desk-1/bookmarks.json", "{\"updated_at_ms\":5000,\"bm_top_ext\":\"desk-keep\",\"bookmarks\":[{\"id\":\"bm-conflict\",\"title\":\"Desk Old\",\"url\":\"https://zan.bz/old\",\"updated_at_ms\":5000,\"bm_extra\":\"preserve-me\"},{\"id\":\"bm-tomb\",\"title\":\"ToDelete\",\"url\":\"https://zan.bz/del\",\"updated_at_ms\":4900}]}")
+  let _ = srv.seed("v1/devices/mac-desk-1/extensions.json", desk_ext_raw)
+  // Seed prior mobile meta.json with an unknown field to verify ignore-unknown passthrough.
+  let _ = srv.seed("v1/devices/ios-phone-9/meta.json", "{\"schema_version\":1,\"device_id\":\"ios-phone-9\",\"device_name\":\"Old Name\",\"platform\":\"ios\",\"app_version\":\"0.0.9\",\"updated_at_ms\":1000,\"future_meta_flag\":\"stay\"}")
+
+  let bm_win = make_bm_entry("bm-conflict", "Mobile Newer", "https://zan.bz/new", 6000L)
+  let bm_del = make_bm_entry("bm-tomb", "", "", 6100L, deleted_at_ms=Some(6100L))
+  let visit_ts = 1798500000000L // deterministic UTC hour bucket
+  let h_visit = zan_sync_core::HistoryVisit::{ url: "https://zan.bz/mobile-visit", title: "Mobile Visit", visited_at_ms: visit_ts, visit_id: "mv-1", extra: [] }
+  let h_visit_del = zan_sync_core::HistoryVisit::{ url: "https://zan.bz/purged", title: "Purged", visited_at_ms: visit_ts - 1000L, visit_id: "mv-2", extra: [] }
+  let h_del = zan_sync_core::HistoryDelete::{ url: "https://zan.bz/purged", deleted_at_ms: visit_ts + 500L, extra: [] }
+
+  let out = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-phone-9", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 6200L },
+    fn(req) { srv.handle(req) },
+    device_name="iPhone 16 Pro",
+    app_version="0.6.0",
+    pending_bookmarks=[bm_win, bm_del],
+    pending_history_visits=[h_visit, h_visit_del],
+    pending_history_deletes=[h_del],
+  ))
+
+  // 1. Mobile uploaded meta.json readable by desktop, preserving prior unknown field.
+  let meta_raw = must_some(srv.entries.get("v1/devices/ios-phone-9/meta.json"), "mobile meta.json").body
+  let parsed_meta = must_ok(zan_sync_core::parse_device_meta(meta_raw))
+  debug_assert(parsed_meta.device_id == "ios-phone-9" && parsed_meta.device_name == "iPhone 16 Pro" && parsed_meta.platform == "ios" && parsed_meta.app_version == "0.6.0" && parsed_meta.updated_at_ms == 6200L, "mobile meta.json fields")
+  debug_assert(meta_raw.contains("\"future_meta_flag\":\"stay\""), "mobile meta.json preserved unknown field")
+
+  // 2. Mobile never writes extensions.json and desktop extensions.json is untouched.
+  debug_assert(srv.entries.get("v1/devices/ios-phone-9/extensions.json").is_none(), "mobile must never write extensions.json")
+  debug_assert(must_some(srv.entries.get("v1/devices/mac-desk-1/extensions.json"), "desktop extensions.json").body == desk_ext_raw, "desktop extensions.json untouched")
+
+  // 3. Bidirectional bookmarks LWW merge: Mobile newer wins + carries desktop unknown field; tombstone stays dead across restart.
+  debug_assert(out.uploaded_bookmark_sigs.length() == 2, "both bookmarks settled")
+  let merged_bm = zan_sync_core::merge_bookmarks_docs(out.remote_bookmarks)
+  let mut saw_win = false
+  let mut saw_tomb = false
+  for b in merged_bm.bookmarks {
+    if b.id == "bm-conflict" && b.deleted_at_ms.is_none() && zan_sync_core::j_get_str(b.raw_fields, "title") == Some("Mobile Newer") && zan_sync_core::j_get_str(b.raw_fields, "bm_extra") == Some("preserve-me") { saw_win = true }
+    if b.id == "bm-tomb" && b.deleted_at_ms == Some(6100L) { saw_tomb = true }
+  }
+  debug_assert(saw_win && saw_tomb, "bookmarks LWW conflict + unknown passthrough + tombstone verified")
+
+  // Simulate restart: reload into fresh MobileSyncStore and confirm tombstone does not resurrect.
+  let store2 = MobileSyncStore::signed_out(device_id="ios-phone-9")
+  let out2 = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-phone-9", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 6300L },
+    fn(req) { srv.handle(req) },
+  ))
+  debug_assert(store2.load_remote_snapshot(SyncUiState::Synced(6300L), out2.remote_spaces, out2.other_devices, remote_bookmarks=out2.remote_bookmarks, history_visit_buckets=out2.history_visit_buckets, history_delete_buckets=out2.history_delete_buckets, active_history_paths=Some(out2.active_history_paths), synced_at_ms=6300L, sync_seq=1), "reloaded store2")
+  let merged_bm2 = store2.merged_bookmarks_doc()
+  for b in merged_bm2.bookmarks {
+    if b.id == "bm-tomb" { debug_assert(b.deleted_at_ms == Some(6100L), "bookmark tombstone stayed dead after restart") }
+  }
+
+  // 4. Mobile history hour bucket + deletes.jsonl written and filtered identically by zan_sync_core.
+  let expected_hpath = "v1/devices/ios-phone-9/history/" + zan_sync_core::hour_bucket_from_ms(visit_ts) + ".jsonl"
+  debug_assert(srv.entries.get(expected_hpath).is_some(), "mobile history hour bucket uploaded")
+  debug_assert(srv.entries.get("v1/devices/ios-phone-9/deletes.jsonl").is_some(), "mobile deletes.jsonl uploaded")
+  debug_assert(store2.view.recent_history.length() == 1 && store2.view.recent_history[0].url == "https://zan.bz/mobile-visit", "deleted history URL filtered out and surviving visit visible")
+}
+
+test "delete_remote_device_data: deletes only self device files (including duplicates), preserves desktop files, and is reversible" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac-desk-1/meta.json", "{\"schema_version\":1,\"device_id\":\"mac-desk-1\",\"device_name\":\"Mac\",\"platform\":\"macos\",\"app_version\":\"0.5.31\",\"updated_at_ms\":1000}")
+  let _ = srv.seed("v1/devices/mac-desk-1/spaces.json", "{\"updated_at_ms\":1000,\"spaces\":[{\"id\":\"sp-desk\",\"name\":\"Desktop Space\",\"updated_at_ms\":1000}],\"favorites\":[],\"pinnedTabs\":[]}")
+  let _ = srv.seed("v1/devices/ios-phone-del/meta.json", "{\"schema_version\":1,\"device_id\":\"ios-phone-del\",\"device_name\":\"iPhone\",\"platform\":\"ios\",\"app_version\":\"0.1.0\",\"updated_at_ms\":1000}")
+  let _ = srv.seed("v1/devices/ios-phone-del/tabs.json", "{\"platform\":\"ios\",\"updated_at_ms\":1000,\"tabs\":[]}")
+  let _ = srv.seed("v1/devices/ios-phone-del/bookmarks.json", "{\"updated_at_ms\":1000,\"bookmarks\":[]}")
+  srv.extra_list_entries.push(("v1/devices/ios-phone-del/tabs.json", "fid-dup-99"))
+
+  let store = MobileSyncStore::signed_out(device_id="ios-phone-del")
+  let before = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-phone-del", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 2000L },
+    fn(req) { srv.handle(req) },
+  ))
+  debug_assert(store.load_remote_snapshot(SyncUiState::Synced(2000L), before.remote_spaces, before.other_devices, remote_bookmarks=before.remote_bookmarks, synced_at_ms=2000L, sync_seq=1), "loaded before delete")
+  debug_assert(store.view.spaces.length() == 1, "desktop space visible before delete")
+
+  let deleted = match delete_remote_device_data(test_cfg(), "ios-phone-del", fn(req) { srv.handle(req) }) {
+    Ok(n) => n
+    Err(_) => panic("delete_remote_device_data failed")
+  }
+  store.clear_remote_cache()
+  debug_assert(deleted == 4, "deleted all 3 self files plus 1 duplicate copy")
+  debug_assert(srv.entries.get("v1/devices/ios-phone-del/meta.json").is_none() && srv.entries.get("v1/devices/ios-phone-del/tabs.json").is_none() && srv.entries.get("v1/devices/ios-phone-del/bookmarks.json").is_none(), "all self device files deleted")
+  debug_assert(srv.entries.get("v1/devices/mac-desk-1/meta.json").is_some() && srv.entries.get("v1/devices/mac-desk-1/spaces.json").is_some(), "desktop files untouched")
+  debug_assert(store.view.spaces.length() == 0, "local remote cache cleared")
+
+  // Reversible: re-syncing cleanly re-creates self files and restores desktop space projection.
+  let after = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-phone-del", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 3000L },
+    fn(req) { srv.handle(req) },
+  ))
+  debug_assert(store.load_remote_snapshot(SyncUiState::Synced(3000L), after.remote_spaces, after.other_devices, remote_bookmarks=after.remote_bookmarks, synced_at_ms=3000L, sync_seq=1), "re-synced after clear")
+  debug_assert(store.view.spaces.length() == 1 && srv.entries.get("v1/devices/ios-phone-del/meta.json").is_some(), "reversible re-sync restored view and self meta.json")
+}
+
+test "secret guard: validate_outbound_sync_payload blocks passwords, passkeys, and tokens in bookmarks and history (0 writes)" {
+  let srv = MockDriveServer::new()
+  let base_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-sec", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 7000L }
+
+  // 1. Bookmark with embedded password field rejected before any Drive write.
+  let bad_bm_fs : Array[json::JsonField] = []
+  zan_sync_core::jf_s(bad_bm_fs, "id", "bm-bad")
+  zan_sync_core::jf_s(bad_bm_fs, "title", "Leak")
+  zan_sync_core::jf_s(bad_bm_fs, "url", "https://example.com")
+  zan_sync_core::jf_i(bad_bm_fs, "updated_at_ms", 7000L)
+  zan_sync_core::jf_s(bad_bm_fs, "password", "super-secret")
+  let bad_bm = zan_sync_core::LwwEntry::{ id: "bm-bad", updated_at_ms: 7000L, deleted_at_ms: None, raw_fields: bad_bm_fs }
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }, pending_bookmarks=[bad_bm]).is_err(), "password in bookmark rejected")
+
+  // 2. History visit with embedded refresh_token rejected before any Drive write.
+  let bad_visit = zan_sync_core::HistoryVisit::{ url: "https://example.com", title: "T", visited_at_ms: 1798500000000L, visit_id: "v-bad", extra: [json::field("refresh_token", json::JsonValue::JStr("rt-123"))] }
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }, pending_history_visits=[bad_visit]).is_err(), "refresh_token in history visit rejected")
+
+  // 3. History delete with embedded passkey rejected before any Drive write.
+  let bad_del = zan_sync_core::HistoryDelete::{ url: "https://example.com", deleted_at_ms: 1798500001000L, extra: [json::field("passkey", json::JsonValue::JStr("pk-xyz"))] }
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }, pending_history_deletes=[bad_del]).is_err(), "passkey in history delete rejected")
+
+  // 4. Oversized multibyte UTF-8 history JSONL rejected by max_upload_bytes pre-flight (after proving meta+tabs pass at 512B).
+  let srv_ok = MockDriveServer::new()
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv_ok.handle(req) }, max_upload_bytes=512L).is_ok(), "meta.json + tabs.json fit within 512B cap")
+  debug_assert(srv_ok.create_count == 2, "baseline created meta.json and tabs.json")
+  let sb = StringBuilder::with_capacity(600)
+  for _i in 0..<200 { sb.write_string("猫") }
+  let big_visit = zan_sync_core::HistoryVisit::{ url: "https://zan.bz/big", title: sb.to_string(), visited_at_ms: 1798500000000L, visit_id: "v-big", extra: [] }
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }, max_upload_bytes=512L, pending_history_visits=[big_visit]).is_err(), "600-byte UTF-8 history JSONL rejected under 512B cap")
+
+  debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 POST / 0 PATCH when any outbound secret or byte guard triggers")
+}
+
+test "append to non-LF-terminated history/*.jsonl and deletes.jsonl projects old tail rows without resurrecting deleted history" {
+  let srv = MockDriveServer::new()
+  let ts = 1798538400000L
+  let bucket = zan_sync_core::hour_bucket_from_ms(ts)
+  // Another device (dev-10) visited URL A.
+  let _ = srv.seed("v1/devices/dev-10/history/" + bucket + ".jsonl", "{\"url\":\"https://zan.bz/a\",\"title\":\"Visit A\",\"visited_at_ms\":1798538400000,\"visit_id\":\"v-a\"}\n")
+  // Self device (dev-1) has non-LF-terminated history tail (Visit Old) and non-LF-terminated delete tail (deletes URL A).
+  let self_hpath = "v1/devices/dev-1/history/" + bucket + ".jsonl"
+  let self_dpath = "v1/devices/dev-1/deletes.jsonl"
+  let _ = srv.seed(self_hpath, "{\"url\":\"https://zan.bz/old-tail\",\"title\":\"Old Tail\",\"visited_at_ms\":1798538400500,\"visit_id\":\"v-old\"}")
+  let _ = srv.seed(self_dpath, "{\"url\":\"https://zan.bz/a\",\"deleted_at_ms\":1798538401000}")
+
+  let new_visit = zan_sync_core::HistoryVisit::{ url: "https://zan.bz/new-b", title: "New B", visited_at_ms: ts + 2000L, visit_id: "v-b", extra: [] }
+  let new_del = zan_sync_core::HistoryDelete::{ url: "https://zan.bz/other", deleted_at_ms: ts + 3000L, extra: [] }
+
+  let store = MobileSyncStore::signed_out(device_id="dev-1")
+  let out1 = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "dev-1", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: ts + 4000L },
+    fn(req) { srv.handle(req) },
+    pending_history_visits=[new_visit],
+    pending_history_deletes=[new_del],
+  ))
+  debug_assert(store.load_remote_snapshot(
+    SyncUiState::Synced(out1.synced_at_ms), out1.remote_spaces, out1.other_devices,
+    remote_bookmarks=out1.remote_bookmarks,
+    history_visit_buckets=out1.history_visit_buckets, history_delete_buckets=out1.history_delete_buckets,
+    active_history_paths=Some(out1.active_history_paths), synced_at_ms=out1.synced_at_ms, sync_seq=1,
+  ), "out1 loaded")
+
+  // Visit A must be deleted by dev-1's previously non-LF-terminated tail delete; Old Tail + New B must both be visible.
+  let mut saw_a = false
+  let mut saw_old = false
+  let mut saw_b = false
+  for item in store.view.recent_history {
+    if item.url == "https://zan.bz/a" { saw_a = true }
+    if item.url == "https://zan.bz/old-tail" { saw_old = true }
+    if item.url == "https://zan.bz/new-b" { saw_b = true }
+  }
+  debug_assert(!saw_a && saw_old && saw_b && store.view.recent_history.length() == 2, "non-LF tail delete suppressed Visit A and non-LF tail visit + new visit both projected")
+
+  // Subsequent sync with saved cursors and no new history must keep exact same projection and perform 0 history/delete writes.
+  let writes_before = srv.create_count + srv.patch_count
+  let out2 = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "dev-1", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out1.history_cursors, now_ms: ts + 5000L },
+    fn(req) { srv.handle(req) },
+  ))
+  debug_assert(out2.history_visits.is_empty() && out2.history_deletes.is_empty(), "incremental resync read 0 duplicate rows after EOF cursor")
+  // Only meta.json and tabs.json were updated (2 PATCHes), 0 writes to history/deletes.
+  debug_assert(srv.create_count + srv.patch_count == writes_before + 2, "resync did not rewrite history or deletes")
+}
+
+test "append to LF-terminated history/*.jsonl and deletes.jsonl returns deduplicated flat history_visits and history_deletes" {
+  let srv = MockDriveServer::new()
+  let ts = 1798538400000L
+  let bucket = zan_sync_core::hour_bucket_from_ms(ts)
+  let self_hpath = "v1/devices/ios-lf/history/" + bucket + ".jsonl"
+  let self_dpath = "v1/devices/ios-lf/deletes.jsonl"
+  let _ = srv.seed(self_hpath, "{\"url\":\"https://zan.bz/v1\",\"title\":\"V1\",\"visited_at_ms\":1798538400000,\"visit_id\":\"v-1\"}\n")
+  let _ = srv.seed(self_dpath, "{\"url\":\"https://zan.bz/d1\",\"deleted_at_ms\":1798538400100}\n")
+
+  let v2 = zan_sync_core::HistoryVisit::{ url: "https://zan.bz/v2", title: "V2", visited_at_ms: ts + 1000L, visit_id: "v-2", extra: [] }
+  let d2 = zan_sync_core::HistoryDelete::{ url: "https://zan.bz/d2", deleted_at_ms: ts + 1100L, extra: [] }
+
+  let out = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-lf", platform: Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: ts + 2000L },
+    fn(req) { srv.handle(req) },
+    pending_history_visits=[v2],
+    pending_history_deletes=[d2],
+  ))
+  debug_assert(out.history_visits.length() == 2, "flat history_visits has exactly 2 deduplicated entries (not 3)")
+  debug_assert(out.history_deletes.length() == 2, "flat history_deletes has exactly 2 deduplicated entries (not 3)")
+  debug_assert(out.history_visit_buckets.length() == 1 && out.history_visit_buckets[0].2.length() == 2, "single replaced visit bucket with 2 entries")
+  debug_assert(out.history_delete_buckets.length() == 1 && out.history_delete_buckets[0].2.length() == 2, "single replaced delete bucket with 2 entries")
 }
