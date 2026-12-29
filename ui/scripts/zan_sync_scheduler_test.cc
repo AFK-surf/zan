@@ -329,12 +329,62 @@ void TestBackoffOfflineReauthAndEpochGuard() {
         "SignOut stops all scheduling");
 }
 
+void TestPrefWriteRpcProfileDeletedPassthrough() {
+  // 1. In-flight or queued callback fired with error="profile_deleted" during
+  //    shutdown (or after WeakPtr invalidation) MUST preserve "profile_deleted".
+  Check(zan::ResolvePrefWriteRpcError(false, "profile_deleted",
+                                      /*coordinator_alive=*/false,
+                                      /*shutting_down=*/true,
+                                      /*permanently_deleted=*/false) ==
+            "profile_deleted",
+        "post-invalidation profile_deleted error is preserved");
+  Check(zan::ResolvePrefWriteRpcError(false, "profile_deleted",
+                                      /*coordinator_alive=*/true,
+                                      /*shutting_down=*/true,
+                                      /*permanently_deleted=*/true) ==
+            "profile_deleted",
+        "shutting-down profile_deleted error is preserved");
+  // 2. Even if store returned ok=true or generic error after permanent deletion
+  //    was latched, permanently_deleted=true still reports "profile_deleted".
+  Check(zan::ResolvePrefWriteRpcError(true, "", /*coordinator_alive=*/true,
+                                      /*shutting_down=*/true,
+                                      /*permanently_deleted=*/true) ==
+            "profile_deleted",
+        "permanently_deleted overrides ok=true during shutdown");
+  // 3. Normal shutdown (not deleting) maps to "sync_unavailable".
+  Check(zan::ResolvePrefWriteRpcError(false, "sync_unavailable",
+                                      /*coordinator_alive=*/true,
+                                      /*shutting_down=*/true,
+                                      /*permanently_deleted=*/false) ==
+            "sync_unavailable",
+        "normal shutdown maps to sync_unavailable");
+  // 4. Normal persistence failure falls back to "sync_persist_failed" if empty.
+  Check(zan::ResolvePrefWriteRpcError(false, "", /*coordinator_alive=*/true,
+                                      /*shutting_down=*/false,
+                                      /*permanently_deleted=*/false) ==
+            "sync_persist_failed",
+        "empty persistence failure falls back to sync_persist_failed");
+  Check(zan::ResolvePrefWriteRpcError(false, "disk_full",
+                                      /*coordinator_alive=*/true,
+                                      /*shutting_down=*/false,
+                                      /*permanently_deleted=*/false) ==
+            "disk_full",
+        "non-empty persistence failure is passed through");
+  // 5. Healthy success returns empty error.
+  Check(zan::ResolvePrefWriteRpcError(true, "", /*coordinator_alive=*/true,
+                                      /*shutting_down=*/false,
+                                      /*permanently_deleted=*/false)
+            .empty(),
+        "healthy pref write returns empty error");
+}
+
 }  // namespace
 
 int main() {
   TestStartupAndDebounceCoalescing();
   TestStalePullsAdaptivePollAndSuspend();
   TestBackoffOfflineReauthAndEpochGuard();
+  TestPrefWriteRpcProfileDeletedPassthrough();
   std::cout << "ZAN_SYNC_SCHEDULER_PASS checks=" << g_checks << "\n";
   return 0;
 }

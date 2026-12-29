@@ -5,6 +5,7 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/power_monitor/power_monitor.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
@@ -123,6 +124,17 @@ ZanSyncCoordinator::ZanSyncCoordinator(Profile* profile)
         base::BindRepeating(&ZanSyncCoordinator::OnSharedStoreChanged,
                             weak_factory_.GetWeakPtr()));
   }
+  if (auto* pm = base::PowerMonitor::GetInstance();
+      pm && pm->IsInitialized()) {
+    power_observer_registered_ = true;
+    suspended_ = pm->AddPowerSuspendObserverAndReturnSuspendedState(this);
+    if (suspended_) {
+      (void)scheduler_.OnSystemSuspendChanged(true, NowEpochMs());
+    }
+  }
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    browser_collection_observation_.Observe(collection);
+  }
 }
 
 ZanSyncCoordinator::~ZanSyncCoordinator() {
@@ -131,16 +143,18 @@ ZanSyncCoordinator::~ZanSyncCoordinator() {
     active_op_cancel_->store(true, std::memory_order_release);
   }
   timer_.Stop();
+  const char* const dtor_err =
+      permanently_deleted_ ? "profile_deleted" : "sync_unavailable";
   if (active_pref_write_done_) {
-    std::move(active_pref_write_done_).Run(false, "sync_unavailable");
+    std::move(active_pref_write_done_).Run(false, dtor_err);
   }
   auto pending_writes = std::move(pref_write_queue_);
   pref_write_queue_.clear();
   for (auto& entry : pending_writes) {
-    if (entry.done) std::move(entry.done).Run(false, "sync_unavailable");
+    if (entry.done) std::move(entry.done).Run(false, dtor_err);
   }
   if (active_op_cb_) {
-    std::move(active_op_cb_).Run(false, base::Value("sync_unavailable"));
+    std::move(active_op_cb_).Run(false, base::Value(dtor_err));
   }
   in_flight_ = false;
   active_op_is_logout_ = false;
@@ -148,6 +162,8 @@ ZanSyncCoordinator::~ZanSyncCoordinator() {
   active_op_is_sync_ = false;
   pending_scope_off_writes_ = 0;
   shared_store_subscription_ = {};
+  UnregisterPowerObserver();
+  browser_collection_observation_.Reset();
   network_observation_.Reset();
   profile_observation_.Reset();
 }
@@ -194,12 +210,6 @@ void ZanSyncCoordinator::OnScopeOffWriteSettled() {
 void ZanSyncCoordinator::PumpPrefWriteQueue() {
   if (IsPermanentlyDeleted()) {
     HaltForProfileDeletion();
-    auto pending_writes = std::move(pref_write_queue_);
-    pref_write_queue_.clear();
-    for (auto& entry : pending_writes) {
-      if (entry.is_scope_off) OnScopeOffWriteSettled();
-      if (entry.done) std::move(entry.done).Run(false, "profile_deleted");
-    }
     return;
   }
   if (shutting_down_ || pref_write_in_flight_ || pref_write_queue_.empty()) {
@@ -249,8 +259,16 @@ void ZanSyncCoordinator::OnPrefWriteDone(
     base::DictValue /*applied_patch*/) {
   pref_write_in_flight_ = false;
   auto done = std::move(active_pref_write_done_);
+  if (error == "profile_deleted") {
+    HaltForProfileDeletion();
+    if (done) std::move(done).Run(false, "profile_deleted");
+    return;
+  }
   if (shutting_down_) {
-    if (done) std::move(done).Run(false, "sync_unavailable");
+    if (done) {
+      std::move(done).Run(
+          false, permanently_deleted_ ? "profile_deleted" : "sync_unavailable");
+    }
     return;
   }
   const bool stale =
@@ -267,7 +285,7 @@ void ZanSyncCoordinator::OnPrefWriteDone(
 }
 
 void ZanSyncCoordinator::OnProfileWillBeDestroyed(Profile* /*profile*/) {
-  const bool deleting = IsPermanentlyDeleted();
+  const bool deleting = permanently_deleted_ || IsPermanentlyDeleted();
   if (deleting) permanently_deleted_ = true;
   shutting_down_ = true;
   if (active_op_cancel_) {
@@ -317,9 +335,113 @@ void ZanSyncCoordinator::OnProfileWillBeDestroyed(Profile* /*profile*/) {
   pending_scope_off_writes_ = 0;
   weak_factory_.InvalidateWeakPtrs();
   shared_store_subscription_ = {};
+  UnregisterPowerObserver();
+  browser_collection_observation_.Reset();
   network_observation_.Reset();
   profile_observation_.Reset();
   profile_ = nullptr;
+}
+
+void ZanSyncCoordinator::UnregisterPowerObserver() {
+  if (!power_observer_registered_) return;
+  if (auto* pm = base::PowerMonitor::GetInstance();
+      pm && pm->IsInitialized()) {
+    pm->RemovePowerSuspendObserver(this);
+  }
+  power_observer_registered_ = false;
+}
+
+void ZanSyncCoordinator::OnSuspend() {
+  if (HaltIfProfileDeleted() || suspended_) return;
+  suspended_ = true;
+  (void)scheduler_.OnSystemSuspendChanged(true, NowEpochMs());
+  timer_.Stop();
+}
+
+void ZanSyncCoordinator::OnResume() {
+  if (HaltIfProfileDeleted() || !suspended_) return;
+  suspended_ = false;
+  (void)scheduler_.OnSystemSuspendChanged(false, NowEpochMs());
+  const SyncPrefs eff = EffectivePrefs();
+  if (!offline_ && IsFeatureActive() && eff.enabled &&
+      scheduler_.is_signed_in()) {
+    ArmTimer();
+  }
+}
+
+void ZanSyncCoordinator::SetForeground(bool foreground) {
+  if (HaltIfProfileDeleted() || foreground_ == foreground) return;
+  foreground_ = foreground;
+  (void)scheduler_.OnForegroundChanged(foreground_, NowEpochMs());
+  const SyncPrefs eff = EffectivePrefs();
+  if (!offline_ && !suspended_ && IsFeatureActive() && eff.enabled &&
+      scheduler_.is_signed_in()) {
+    ArmTimer();
+  }
+}
+
+void ZanSyncCoordinator::OnBrowserActivated(BrowserWindowInterface* browser) {
+  if (HaltIfProfileDeleted() || !profile_) return;
+  Profile* original = profile_->GetOriginalProfile();
+  const bool own_active =
+      browser && !browser->IsDeleteScheduled() &&
+      browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+      browser->GetProfile() == original;
+  SetForeground(own_active);
+}
+
+void ZanSyncCoordinator::OnBrowserDeactivated(BrowserWindowInterface* browser) {
+  if (HaltIfProfileDeleted() || !profile_ || !foreground_) return;
+  if (!browser || browser->GetProfile() != profile_->GetOriginalProfile()) {
+    return;
+  }
+  // Defer recomputation to the end of the activation turn so switching between
+  // two windows of the same profile does not briefly dip into background.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanSyncCoordinator::RecomputeForegroundFromActiveBrowsers,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void ZanSyncCoordinator::RecomputeForegroundFromActiveBrowsers() {
+  if (HaltIfProfileDeleted() || !profile_) return;
+  Profile* original = profile_->GetOriginalProfile();
+  bool own_active = false;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach(
+        [&](BrowserWindowInterface* win) {
+          if (win && !win->IsDeleteScheduled() &&
+              win->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+              win->GetProfile() == original && win->IsActive()) {
+            own_active = true;
+            return false;
+          }
+          return true;
+        },
+        BrowserCollection::Order::kActivation);
+  }
+  SetForeground(own_active);
+}
+
+void ZanSyncCoordinator::OnBrowserClosed(BrowserWindowInterface* browser) {
+  if (HaltIfProfileDeleted() || !profile_ || !foreground_) return;
+  Profile* original = profile_->GetOriginalProfile();
+  if (!browser || browser->GetProfile() != original) return;
+  bool has_live = false;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach(
+        [&](BrowserWindowInterface* win) {
+          if (win && win != browser && !win->IsDeleteScheduled() &&
+              win->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+              win->GetProfile() == original) {
+            has_live = true;
+            return false;
+          }
+          return true;
+        },
+        BrowserCollection::Order::kActivation);
+  }
+  if (!has_live) SetForeground(false);
 }
 
 void ZanSyncCoordinator::OnConnectionChanged(
@@ -329,7 +451,7 @@ void ZanSyncCoordinator::OnConnectionChanged(
   offline_ = type == net::NetworkChangeNotifier::CONNECTION_NONE;
   scheduler_.OnOnlineChanged(!offline_, NowEpochMs());
   const SyncPrefs eff = EffectivePrefs();
-  if (!offline_ && eff.feature_enabled && eff.enabled &&
+  if (!offline_ && !suspended_ && IsFeatureActive() && eff.enabled &&
       scheduler_.is_signed_in()) {
     ArmTimer();
   } else if (offline_) {
@@ -367,8 +489,10 @@ base::ListValue ZanSyncCoordinator::OtherDevicesList() const {
 }
 
 void ZanSyncCoordinator::SetFeatureEnabled(bool enabled, RpcCallback callback) {
-  if (shutting_down_) {
-    std::move(callback).Run(false, base::Value("sync_unavailable"));
+  if (HaltIfProfileDeleted()) {
+    std::move(callback).Run(
+        false, base::Value(permanently_deleted_ ? "profile_deleted"
+                                                : "sync_unavailable"));
     return;
   }
   if (!prefs_loaded_) {
@@ -401,14 +525,12 @@ void ZanSyncCoordinator::SetFeatureEnabled(bool enabled, RpcCallback callback) {
       base::BindOnce(
           [](base::WeakPtr<ZanSyncCoordinator> self, bool want_on,
              uint64_t intent_seq, RpcCallback cb, bool ok, std::string error) {
-            if (!self || self->shutting_down_) {
-              std::move(cb).Run(false, base::Value("sync_unavailable"));
-              return;
-            }
-            if (!ok) {
-              std::move(cb).Run(
-                  false,
-                  base::Value(error.empty() ? "sync_persist_failed" : error));
+            const std::string err = ResolvePrefWriteRpcError(
+                ok, error, static_cast<bool>(self),
+                self ? self->shutting_down_ : true,
+                self ? self->permanently_deleted_ : false);
+            if (!err.empty()) {
+              std::move(cb).Run(false, base::Value(err));
               return;
             }
             if (want_on && intent_seq == self->feature_intent_seq_) {
@@ -424,8 +546,10 @@ void ZanSyncCoordinator::SetFeatureEnabled(bool enabled, RpcCallback callback) {
 void ZanSyncCoordinator::SetScope(std::string_view scope,
                                   bool enabled,
                                   RpcCallback callback) {
-  if (shutting_down_) {
-    std::move(callback).Run(false, base::Value("sync_unavailable"));
+  if (HaltIfProfileDeleted()) {
+    std::move(callback).Run(
+        false, base::Value(permanently_deleted_ ? "profile_deleted"
+                                                : "sync_unavailable"));
     return;
   }
   if (!prefs_loaded_) {
@@ -460,14 +584,12 @@ void ZanSyncCoordinator::SetScope(std::string_view scope,
       base::BindOnce(
           [](base::WeakPtr<ZanSyncCoordinator> self, bool on, RpcCallback cb,
              bool ok, std::string error) {
-            if (!self || self->shutting_down_) {
-              std::move(cb).Run(false, base::Value("sync_unavailable"));
-              return;
-            }
-            if (!ok) {
-              std::move(cb).Run(
-                  false,
-                  base::Value(error.empty() ? "sync_persist_failed" : error));
+            const std::string err = ResolvePrefWriteRpcError(
+                ok, error, static_cast<bool>(self),
+                self ? self->shutting_down_ : true,
+                self ? self->permanently_deleted_ : false);
+            if (!err.empty()) {
+              std::move(cb).Run(false, base::Value(err));
               return;
             }
             if (on && self->IsFeatureActive() &&
@@ -1361,6 +1483,21 @@ void ZanSyncCoordinator::HaltForProfileDeletion() {
     active_op_cancel_->store(true, std::memory_order_release);
   }
   timer_.Stop();
+  // Do not call `RemovePowerSuspendObserver` synchronously here: this helper
+  // may be entered from `OnSuspend`/`OnResume`; `OnProfileWillBeDestroyed`
+  // unregisters on teardown while `shutting_down_` keeps callbacks no-op.
+  browser_collection_observation_.Reset();
+  pending_scope_off_writes_ = 0;
+  auto active_done = std::move(active_pref_write_done_);
+  auto pending_writes = std::move(pref_write_queue_);
+  pref_write_queue_.clear();
+  if (active_done) std::move(active_done).Run(false, "profile_deleted");
+  for (auto& entry : pending_writes) {
+    if (entry.done) std::move(entry.done).Run(false, "profile_deleted");
+  }
+  if (in_flight_ || active_op_cb_) {
+    FinishOperation(false, base::Value("profile_deleted"));
+  }
 }
 
 bool ZanSyncCoordinator::HaltIfProfileDeleted() {
@@ -1379,7 +1516,13 @@ void ZanSyncCoordinator::OnSharedStoreChanged(uintptr_t origin_id,
     const std::string* changed_pid = payload.FindString("profileId");
     if (changed_pid && *changed_pid == profile_id_ &&
         payload.FindBool("permanent").value_or(false)) {
-      HaltForProfileDeletion();
+      // `DeleteProfileOnIo` broadcasts asynchronously without a profile
+      // instance generation; verify deletion is still committed so a stale
+      // broadcast cannot halt a quickly recreated same-ID profile after
+      // `OnProfileAdded` resets the migration gate.
+      if (IsPermanentlyDeleted()) {
+        HaltForProfileDeletion();
+      }
       return;
     }
   }
