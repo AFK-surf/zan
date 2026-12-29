@@ -97,6 +97,11 @@ pub struct MobileAppState {
   priv last_pins_persist_error : signals::Ref[String]
   priv sync_auth_notice : signals::Ref[String]
   priv about_open : signals::Signal[Bool]
+  priv find_open_sig : signals::Signal[Bool]
+  priv find_query_sig : signals::Signal[String]
+  priv find_tab_id : signals::Ref[Option[String]]
+  pub find_field : signals::Ref[ui::Field]
+  priv find_field_gen : signals::Signal[Int]
   priv browser_prewarmed : signals::Ref[Bool]
   priv auth_entropy : signals::Ref[() -> Result[(String, Bytes), String]]
   priv android_play_auth_starter : signals::Ref[(Int, String, Array[String]) -> Result[Unit, String]]
@@ -151,6 +156,11 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     last_pins_persist_error: signals::ref_new(""),
     sync_auth_notice: signals::ref_new(""),
     about_open: signals::signal(false),
+    find_open_sig: signals::signal(false),
+    find_query_sig: signals::signal(""),
+    find_tab_id: signals::ref_new(None),
+    find_field: signals::ref_new(ui::Field::new()),
+    find_field_gen: signals::signal(1),
     browser_prewarmed: signals::ref_new(false),
     auth_entropy: signals::ref_new(fn() { Err("auth entropy provider not configured") }),
     android_play_auth_starter: signals::ref_new(fn(_rid, _cid, _scopes) { Err("Android Google Sign-In host bridge is not wired in this build yet.") }),
@@ -263,6 +273,7 @@ fn MobileAppState::forget_incog_partition(self : MobileAppState, id : String) ->
 }
 
 fn MobileAppState::close_slot(self : MobileAppState, id : String, drop_incognito~ : Bool = false) -> Unit {
+  if self.find_tab_id.v == Some(id) { self.close_find() }
   let kept : Array[BrowserSlot] = []
   for s in self.slots {
     if s.tab_id == id {
@@ -328,15 +339,22 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
   self.set_tab_error(tab_id, "")
   let committed = signals::ref_new(false)
   let dead = signals::ref_new(false)
+  let last_url = signals::ref_new("")
+  let was_loading = signals::ref_new(false)
   let stop = signals::effect(fn() {
-    let (u, back, _fwd, _loading, title) = nv.page_at()
+    let (u, back, _fwd, loading, title) = nv.page_at()
     let err = nv.page_error()
     let err_url = nv.page_error_url()
     let kind = nv.page_error_kind()
+    let started_loading = loading && !was_loading.v
+    was_loading.v = loading
+    let mut url_changed = false
     if u != "" {
       committed.v = true
       // (held to what the tab says already: a page come again as it was is no change, one with no title yet keeps its own)
       let (was_u, was_t, was_b) = match self.find_any_tab(tab_id) { Some(t) => (t.url, t.title, t.can_go_back); None => (u, title, back) }
+      if (last_url.v != "" && u != last_url.v) || u != was_u { url_changed = true }
+      last_url.v = u
       let next_t = if title != "" { title } else if u == was_u && was_t != "" { was_t } else { u }
       let nav_changed = u != was_u || next_t != was_t
       if nav_changed || back != was_b {
@@ -354,6 +372,9 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
       let _ = self.manager.v.clear_can_go_back(tab_id)
       self.bump_tabs()
     }
+    if self.find_tab_id.v == Some(tab_id) && (url_changed || started_loading || err != "" || kind == hostapi::BrowserErrorKind::RendererExited) {
+      self.close_find()
+    }
     if err != "" {
       let retry = if err_url != "" { err_url } else if u != "" { u } else { url }
       self.set_tab_error(tab_id, err, retry_url=retry)
@@ -367,6 +388,7 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
 }
 
 pub fn MobileAppState::dispose(self : MobileAppState) -> Unit {
+  self.close_find()
   let dropped : Array[String] = []
   for s in self.slots {
     (s.stop)()
@@ -402,6 +424,96 @@ pub fn MobileAppState::dispose(self : MobileAppState) -> Unit {
 }
 
 pub fn MobileAppState::active_tab_id(self : MobileAppState) -> Option[String] { self.active_tab_sig.get() }
+pub fn MobileAppState::find_open(self : MobileAppState) -> Bool { self.find_open_sig.get() }
+pub fn MobileAppState::find_query(self : MobileAppState) -> String { self.find_query_sig.get() }
+
+fn MobileAppState::find_target_view(self : MobileAppState) -> Option[ui::NativeView] {
+  match self.find_tab_id.v {
+    Some(id) => self.browser_for(id)
+    None => match self.manager.v.active_tab_id { Some(id) => self.browser_for(id); None => None }
+  }
+}
+
+pub fn MobileAppState::can_find(self : MobileAppState) -> Bool {
+  let _ = self.slot_rev.get()
+  let _ = self.error_rev.get()
+  let _ = self.tabs_rev.get()
+  let id = match self.active_tab_id() { Some(id) => id; None => return false }
+  let slot = match self.find_slot(id) { Some(s) => s; None => return false }
+  if !slot.view.here() || slot.dead.v { return false }
+  if self.tab_error_msg(id) != "" { return false }
+  slot.view.page_error() == ""
+}
+
+pub fn MobileAppState::reload_tab(self : MobileAppState, id : String) -> Unit {
+  if self.find_tab_id.v == Some(id) { self.close_find() }
+  match self.browser_for(id) {
+    Some(nv) if self.tab_error_msg(id) == "" => nv.reload()
+    _ => { let _ = self.retry_tab(id) }
+  }
+}
+
+pub fn MobileAppState::go_back_tab(self : MobileAppState, id : String) -> Unit {
+  if self.find_tab_id.v == Some(id) { self.close_find() }
+  if self.browser_for(id) is Some(nv) { nv.go_back() }
+}
+
+pub fn MobileAppState::go_forward_tab(self : MobileAppState, id : String) -> Unit {
+  if self.find_tab_id.v == Some(id) { self.close_find() }
+  if self.browser_for(id) is Some(nv) { nv.go_forward() }
+}
+
+pub fn MobileAppState::open_find(self : MobileAppState) -> Unit {
+  if !signals::untracked(fn() { self.can_find() }) { return }
+  let tab = match self.manager.v.active_tab() { Some(t) => t; None => return }
+  if self.find_open_sig.untracked() && self.find_tab_id.v == Some(tab.id) { return }
+  self.close_find()
+  self.find_tab_id.v = Some(tab.id)
+  self.find_query_sig.set("")
+  self.find_open_sig.set(true)
+}
+
+pub fn MobileAppState::set_find_query(self : MobileAppState, query : String) -> Unit {
+  if !self.find_open_sig.untracked() { return }
+  self.find_query_sig.set(query)
+  if signals::untracked(fn() { self.find_field.v.text() }) != query {
+    self.find_field.v.set(query)
+  }
+  match self.find_target_view() {
+    Some(nv) => if query == "" { nv.clear_find() } else { nv.find_in_page(query, forward=true) }
+    None => ()
+  }
+}
+
+pub fn MobileAppState::find_next(self : MobileAppState) -> Unit {
+  if !self.find_open_sig.untracked() { return }
+  let q = self.find_query_sig.untracked()
+  if q == "" { return }
+  if self.find_target_view() is Some(nv) { nv.find_in_page(q, forward=true) }
+}
+
+pub fn MobileAppState::find_prev(self : MobileAppState) -> Unit {
+  if !self.find_open_sig.untracked() { return }
+  let q = self.find_query_sig.untracked()
+  if q == "" { return }
+  if self.find_target_view() is Some(nv) { nv.find_in_page(q, forward=false) }
+}
+
+pub fn MobileAppState::close_find(self : MobileAppState) -> Unit {
+  let was_open = self.find_open_sig.untracked()
+  let had_query = self.find_query_sig.untracked() != ""
+  let had_tab = self.find_tab_id.v is Some(_)
+  let had_text = signals::untracked(fn() { self.find_field.v.text() }) != ""
+  if !was_open && !had_query && !had_tab && !had_text { return }
+  if self.find_target_view() is Some(nv) { nv.clear_find() }
+  self.find_tab_id.v = None
+  if was_open { self.find_open_sig.set(false) }
+  if had_query { self.find_query_sig.set("") }
+  self.find_field.v.set("")
+  self.find_field.v.let_go()
+  self.find_field.v = ui::Field::new()
+  self.find_field_gen.set(self.find_field_gen.untracked() + 1)
+}
 pub fn MobileAppState::is_incognito(self : MobileAppState) -> Bool { self.incognito_sig.get() }
 pub fn MobileAppState::should_exclude_from_capture(self : MobileAppState) -> Bool {
   let _ = self.incognito_sig.get()
@@ -553,6 +665,7 @@ fn MobileAppState::sync_store_after_archive(
 }
 
 pub fn MobileAppState::select_shell_tab(self : MobileAppState, idx : Int) -> Unit {
+  if idx != 0 { self.close_find() }
   if self.is_buffering_startup() { self.user_chose_shell_tab.v = true }
   self.shell_tab.set(idx)
   if idx == 0 {
@@ -570,6 +683,7 @@ pub fn MobileAppState::select_shell_tab(self : MobileAppState, idx : Int) -> Uni
 }
 
 pub fn MobileAppState::open_url(self : MobileAppState, url : String, title~ : String = "", incognito? : Bool) -> mobile_core::MobileTab {
+  self.close_find()
   let was_incog = self.manager.v.incognito_mode
   let prev_space = self.space_store.v.active_space_id
   self.set_input_error("")
@@ -610,6 +724,7 @@ pub fn MobileAppState::submit_input(self : MobileAppState, raw : String) -> Stri
   self.set_input_error("")
   match self.manager.v.active_tab() {
     Some(tab) => {
+      self.close_find()
       let _ = self.manager.v.touch_tab(tab.id, self.now())
       if !tab.incognito { self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse) }
       match self.find_slot(tab.id) {
@@ -623,6 +738,7 @@ pub fn MobileAppState::submit_input(self : MobileAppState, raw : String) -> Stri
 
 pub fn MobileAppState::retry_tab(self : MobileAppState, id : String) -> String {
   let tab = match self.find_any_tab(id) { Some(t) => t; None => return "" }
+  if self.find_tab_id.v == Some(id) { self.close_find() }
   self.set_input_error("")
   let _ = self.manager.v.touch_tab(tab.id, self.now())
   if !tab.incognito { self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse) }
@@ -642,6 +758,7 @@ pub fn MobileAppState::select_tab(self : MobileAppState, id : String) -> Unit {
   let prev_space = self.space_store.v.active_space_id
   let ts = self.now()
   if self.space_store.v.select_tab(id, ts) {
+    self.close_find()
     self.set_input_error("")
     if !self.manager.v.incognito_mode { self.remember_regular_space() }
     if was_incog && !self.manager.v.incognito_mode { self.clear_incognito_field() }
@@ -658,6 +775,7 @@ pub fn MobileAppState::select_tab(self : MobileAppState, id : String) -> Unit {
 
 pub fn MobileAppState::set_incognito(self : MobileAppState, on : Bool) -> Unit {
   let was_incog = self.manager.v.incognito_mode
+  if on != was_incog { self.close_find() }
   self.set_input_error("")
   if on {
     self.remember_regular_space()
@@ -674,6 +792,7 @@ pub fn MobileAppState::set_incognito(self : MobileAppState, on : Bool) -> Unit {
 }
 
 pub fn MobileAppState::close_incognito_space(self : MobileAppState) -> Unit {
+  self.close_find()
   let dropped : Array[String] = []
   for s in self.slots {
     if !s.persistent && !dropped.contains(s.tab_id) { dropped.push(s.tab_id) }
@@ -697,6 +816,7 @@ pub fn MobileAppState::archive_tab(self : MobileAppState, id : String) -> Bool {
   let prev_space = self.regular_space_id()
   let ts = self.now()
   if self.manager.v.archive_tab(id, ts) {
+    self.close_find()
     self.close_slot(id)
     self.sync_store_after_archive(prev_space, prev_active)
     if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
@@ -714,6 +834,7 @@ pub fn MobileAppState::undo_archive(self : MobileAppState, id : String) -> Bool 
   let prev_space = self.space_store.v.active_space_id
   let ts = self.now()
   if self.manager.v.undo_archive(id, ts) {
+    self.close_find()
     let _ = self.space_store.v.select_tab(id, ts)
     self.remember_regular_space()
     self.set_input_error("")
@@ -756,6 +877,7 @@ pub fn MobileAppState::open_space(self : MobileAppState, id : String) -> Bool {
     return true
   }
   if !self.has_regular_space(id) { return false }
+  self.close_find()
   let (was_incog, was) = (self.manager.v.incognito_mode, self.regular_space_id())
   let (prev_active, prev_surface) = (self.manager.v.active_tab_id, self.space_store.v.surface)
   if self.is_buffering_startup() { self.user_chose_shell_tab.v = true; self.stands_here() }
@@ -771,6 +893,7 @@ pub fn MobileAppState::open_space(self : MobileAppState, id : String) -> Bool {
 pub fn MobileAppState::move_tab(self : MobileAppState, id : String, space_id : String) -> Bool {
   let (prev_active, prev_surface, prev_space) = (self.manager.v.active_tab_id, self.space_store.v.surface, self.space_store.v.active_space_id)
   if !self.space_store.v.move_tab(id, space_id) { return false }
+  self.close_find()
   self.stands_here()
   self.note_normal_change(StartupOp::MoveTab(id, space_id))
   self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
@@ -784,6 +907,7 @@ pub fn MobileAppState::close_tab(self : MobileAppState, id : String) -> Bool {
   let (prev_active, prev_surface, prev_space, ts) = (self.manager.v.active_tab_id, self.space_store.v.surface, self.space_store.v.active_space_id, self.now())
   let incognito = match self.find_any_tab(id) { Some(t) => t.incognito; None => return false }
   if !self.space_store.v.close_tab(id, ts) { return false }
+  self.close_find()
   self.close_slot(id, drop_incognito=incognito)
   let mut space_changed = false
   if !incognito {
@@ -817,6 +941,7 @@ pub fn MobileAppState::drop_undo(self : MobileAppState, token : Int) -> Unit {
 pub fn MobileAppState::undo_close(self : MobileAppState, token : Int) -> Bool {
   let (prev_active, prev_surface, prev_space, ts) = (self.manager.v.active_tab_id, self.space_store.v.surface, self.space_store.v.active_space_id, self.now())
   if token == 0 || token != signals::untracked(fn() { self.undo_token() }) || self.space_store.v.undo_close_tab(ts, ignore_ttl=true) is None { return false }
+  self.close_find()
   self.stands_here()
   self.note_normal_change(StartupOp::UndoClose(ts))
   self.mark_sync_dirty(mobile_core::SyncDirtyKind::Browse)
@@ -834,8 +959,9 @@ pub fn MobileAppState::swipe_right(self : MobileAppState, id : String) -> mobile
   let prev_space = self.regular_space_id()
   let outcome = self.manager.v.swipe_right(id, self.now())
   match outcome {
-    GoBack => match self.find_slot(id) { Some(slot) => slot.view.go_back(); None => () }
+    GoBack => self.go_back_tab(id)
     Archived(tid) => {
+      self.close_find()
       self.close_slot(tid)
       self.sync_store_after_archive(prev_space, prev_active)
       if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
@@ -845,6 +971,7 @@ pub fn MobileAppState::swipe_right(self : MobileAppState, id : String) -> mobile
       self.bump_tabs()
     }
     ClosedIncognito(tid) => {
+      self.close_find()
       self.close_slot(tid, drop_incognito=true)
       if self.manager.v.active_tab_id != prev_active { self.set_input_error("") }
       if self.manager.v.incognito_tabs.length() == 0 {
@@ -867,6 +994,7 @@ pub fn MobileAppState::run_auto_archive(self : MobileAppState) -> Array[String] 
   let ts = self.now()
   let archived = self.manager.v.auto_archive(ts)
   if self.is_buffering_startup() { self.startup_ops.push(StartupOp::ArchiveUnused(ts, self.manager.v.settings.archive_after)) }
+  if archived.length() > 0 { self.close_find() }
   for id in archived { self.close_slot(id) }
   if archived.length() > 0 {
     self.sync_store_after_archive(prev_space, prev_active)
@@ -1181,6 +1309,9 @@ fn MobileAppState::mark_sync_dirty(self : MobileAppState, kind : mobile_core::Sy
 
 pub fn MobileAppState::on_app_visibility_change(self : MobileAppState, visible : Bool) -> Unit {
   self.space_store.v.set_app_in_background(!visible)
+  if !visible && (self.manager.v.incognito_mode || self.space_store.v.active_space().is_incognito()) {
+    self.close_find()
+  }
   if !self.manager.v.settings.sync_feature_enabled { return }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let prev_due = ctrl.scheduler.next_due_ms()
@@ -1454,6 +1585,9 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             let snap = self.encode_normal_snapshot()
             if snap != mobile_core::MobileSpaceStore::new().snapshot_json() { self.persist_normal_snapshot(snap) }
           }
+          if self.find_tab_id.v is Some(fid) && (self.manager.v.active_tab_id != Some(fid) || self.shell_tab.untracked() != 0 || !signals::untracked(fn() { self.can_find() })) {
+            self.close_find()
+          }
           self.bump()
         }
         Ok(Some(raw)) => match mobile_core::MobileSpaceStore::from_snapshot_json(raw) {
@@ -1588,6 +1722,9 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             if saved is Some(before) {
               let after = self.encode_normal_snapshot()
               if after != before { self.persist_normal_snapshot(after) }
+            }
+            if self.find_tab_id.v is Some(fid) && (self.manager.v.active_tab_id != Some(fid) || self.shell_tab.untracked() != 0 || !signals::untracked(fn() { self.can_find() })) {
+              self.close_find()
             }
             self.bump()
           }

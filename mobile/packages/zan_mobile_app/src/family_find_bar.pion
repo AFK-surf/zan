@@ -1,0 +1,88 @@
+///| Inline Find-in-Page bar mounted above the active web view while find is open,
+///| driving native `NativeView::find_in_page` and `NativeView::clear_find` with zero JS injection.
+
+import "invar_icons"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+#render_thread
+fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
+  v.show(fn() { s.app.find_open() }, at_once=true, fn(host) {
+    let _ = host.shrink(view::Live::Is(0.0))
+    let _ = mobile_ui::Surface(host, kind=.Canvas, radius=.R(0.0), children=fn(bar) {
+      let _ = bar
+      .row(view::Live::Is(true))
+      .align_items(view::Along::Middle)
+      .gap(view::Live::Is(mobile_tokens::sp_4))
+      .padding(view::Live::By(fn() {
+        let x = family_bar_side(bar)
+        (x, mobile_tokens::sp_8, x, mobile_tokens::sp_8)
+      }))
+      .on_focused_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_escape && k.mods == 0 {
+          s.app.close_find()
+          return true
+        }
+        false
+      })
+      let _ = bar.box(fn(input_box) {
+        let _ = input_box.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
+        input_box.switch_by(fn() { s.app.find_field_gen.get() }, fn(slot, _gen) {
+          let field = s.app.find_field.v
+          let _ = mobile_ui::TextField(
+            slot,
+            field~,
+            placeholder=fn() { "Find in page" },
+            label=fn() { "Find in page" },
+            leading=invar_icons::search(),
+            clear=false,
+            on_submit=fn() { s.app.find_next() },
+          )
+          slot.reacts(fn() { field.text() }, fn(q) {
+            if signals::untracked(fn() { s.app.find_open() && s.app.find_query() != q }) {
+              s.app.set_find_query(q)
+            }
+          }, at_start=false)
+          signals::after_flush(fn() {
+            if signals::untracked(fn() { s.app.find_open() }) {
+              field.focus()
+            }
+          })
+        })
+      })
+      let empty = fn() { s.app.find_query() == "" }
+      let _ = mobile_ui::IconButton(
+        bar,
+        icon=invar_icons::chevron_up(),
+        label=fn() { "Previous match" },
+        kind=.Quiet,
+        size=40.0,
+        glyph=mobile_tokens::g_20,
+        disabled=empty,
+        on_press=fn() { s.app.find_prev() },
+      )
+      let _ = mobile_ui::IconButton(
+        bar,
+        icon=invar_icons::chevron_down(),
+        label=fn() { "Next match" },
+        kind=.Quiet,
+        size=40.0,
+        glyph=mobile_tokens::g_20,
+        disabled=empty,
+        on_press=fn() { s.app.find_next() },
+      )
+      let _ = mobile_ui::IconButton(
+        bar,
+        icon=invar_icons::close(),
+        label=fn() { "Close find" },
+        kind=.Quiet,
+        size=40.0,
+        glyph=mobile_tokens::g_20,
+        on_press=fn() { s.app.close_find() },
+      )
+    })
+  })
+}
