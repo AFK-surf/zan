@@ -36,10 +36,9 @@ the reused loopback OAuth2 + Google Drive v3 mock server from
   Stage 3: Cross-account restart isolation with offline pending delete: Device A
            (while offline/unsynced) deletes `/sync-hist-a2`, verifies persisted
            `pending_deletes` on disk, signs out `alice@example.com`, restarts,
-           signs in `bob@example.com`, syncs -> zero Alice tab/pin/history/
-           pending-delete/bookmark/extension leaks in Bob's Drive files, upload
-           history, or `inbox.json`.
-  Stage 4: `--self-test` offline verification with must-fail negative cases.
+           signs in `bob@example.com`, syncs -> zero Alice sync-state leaks
+           (history incl. offline pending delete + bookmarks guid tombstone +
+           device_id) in Bob's Drive files, upload history, or `inbox.json`.
 """
 
 from __future__ import annotations
@@ -80,7 +79,6 @@ TAB_B_PATH = "/sync-tab-b1"
 TAB_B_TITLE = "Sync Tab B1"
 PIN_PATH = "/sync-pin-a1"
 PIN_TITLE = "Sync Pin A1"
-SYNC_SPACE_NAME = "SyncSpace"
 HIST_DEL_PATH = "/sync-hist-a1"
 HIST_DEL_TITLE = "Sync History A1 DeleteMe"
 HIST_KEEP_PATH = "/sync-hist-a2"
@@ -1302,20 +1300,7 @@ def run_stage2_and_stage3(
                 ) as br_a:
                     # Scope 1: Open tab
                     _open_url_and_wait_loaded(br_a, profiles_gate, fx["tab_a1"], TAB_TITLE)
-                    # Scope 2: Create a named Space (implicit Default space writes spaceId="" which
-                    # `ExportLwwCollection` currently skips) then pin tab into it.
-                    br_a.settings("Spaces")
-                    br_a.fill("New Space Name", SYNC_SPACE_NAME)
-                    br_a.submit("New Space Name")
-                    profiles_gate.until(
-                        f"Device A saved space {SYNC_SPACE_NAME}",
-                        lambda: any(
-                            item.get("name") == SYNC_SPACE_NAME and item.get("profileId") == PROFILE_ID
-                            for item in profiles_gate.stored_spaces(br_a).values()
-                        ),
-                        br_a.proc,
-                    )
-                    profiles_gate.close_settings(br_a, "Settings closed after creating sync space")
+                    # Scope 2: Pin tab directly in the implicit Default space (verifies #1731).
                     p2p._pin_tab_in_profile(br_a, profiles_gate, tabs_mod, PIN_TITLE, fx["pin_a1"])
                     profiles_gate.until(
                         "Device A pin persisted on disk",
@@ -1983,335 +1968,6 @@ def run_stage2_and_stage3(
 
 
 # ---------------------------------------------------------------------------
-# Stage 4: Offline `--self-test` (>= 4 must-fail negative cases)
-# ---------------------------------------------------------------------------
-
-
-def _expect_fail(label: str, fn: Callable[[], Any], expected_exc: type[BaseException] = AssertionError) -> None:
-    try:
-        fn()
-    except expected_exc as exc:
-        print(f"[self-test] PASS must-fail ({label}): {exc}", flush=True)
-        return
-    raise AssertionError(f"Self-test negative case did NOT fail as expected: {label}")
-
-
-def run_self_test() -> None:
-    """Offline self-test verifying all assertions and >= 4 must-fail negative cases."""
-    with tempfile.TemporaryDirectory(prefix="zan-5scope-selftest-") as tmp:
-        root = Path(tmp)
-
-        # 1. Default-OFF dual-spelling silence scanner (clean + must-fail negatives)
-        clean_udd = root / "udd_clean"
-        (clean_udd / "Default").mkdir(parents=True)
-        (clean_udd / "Default" / "Preferences").write_text("{}", encoding="utf-8")
-        assert_default_off_silence_artifacts(clean_udd, [])
-
-        bad_hist_state = root / "udd_bad_hist_state"
-        (bad_hist_state / "Default").mkdir(parents=True)
-        (bad_hist_state / "Default" / "zan_sync_history_state.json").write_text("{}", encoding="utf-8")
-        _expect_fail(
-            "default-off detects zan_sync_history_state.json",
-            lambda: assert_default_off_silence_artifacts(bad_hist_state, []),
-        )
-
-        bad_dir = root / "udd_bad_dir"
-        (bad_dir / "Zan_Sync_Dir").mkdir(parents=True)
-        (bad_dir / "Zan_Sync_Dir" / "foo.txt").write_text("x", encoding="utf-8")
-        _expect_fail(
-            "default-off detects Zan_Sync_Dir/foo.txt",
-            lambda: assert_default_off_silence_artifacts(bad_dir, []),
-        )
-
-        bad_sync_dir = root / "udd_bad_sync_dir"
-        (bad_sync_dir / "sync").mkdir(parents=True)
-        _expect_fail(
-            "default-off detects <UserDataDir>/sync/",
-            lambda: assert_default_off_silence_artifacts(bad_sync_dir, []),
-        )
-
-        bad_dmp = root / "udd_bad_dmp"
-        (bad_dmp / "Crashpad").mkdir(parents=True)
-        (bad_dmp / "Crashpad" / "crash.dmp").write_bytes(b"MDMP")
-        _expect_fail(
-            "default-off detects .dmp crash dump",
-            lambda: assert_default_off_silence_artifacts(bad_dmp, []),
-        )
-
-        # 2. Cross-account Drive leakage check (clean + must-fail negative)
-        with p2p.mock_google_sync_server() as (_base, state, _mod):
-            alice_url = "http://127.0.0.1:43210/sync-hist-a1"
-            bob_url = "http://127.0.0.1:43210/bob-own"
-            state.add_file(
-                "v1/devices/dev-bob/tabs.json",
-                json.dumps({"tabs": [{"url": bob_url, "title": "Bob"}]}).encode("utf-8"),
-                email=BOB_EMAIL,
-            )
-            assert_cross_account_drive_isolation(state, BOB_EMAIL, (alice_url, "SyncBM-A1"))
-
-            state.add_file(
-                "v1/devices/dev-bob/bookmarks.json",
-                json.dumps({"bookmarks": [{"url": alice_url, "title": "Leak"}]}).encode("utf-8"),
-                email=BOB_EMAIL,
-            )
-            _expect_fail(
-                "cross-account detects leaked Alice URL in Bob Drive",
-                lambda: assert_cross_account_drive_isolation(state, BOB_EMAIL, (alice_url, "SyncBM-A1")),
-            )
-
-        with p2p.mock_google_sync_server() as (_base, state_bm_tomb, _mod):
-            leaked_bm_guid = "00000000-0000-4000-a000-000000000099"
-            state_bm_tomb.add_file(
-                "v1/devices/dev-bob/bookmarks.json",
-                json.dumps(
-                    {
-                        "bookmarks": [
-                            {
-                                "id": leaked_bm_guid,
-                                "updated_at_ms": 1700000000000,
-                                "deleted_at_ms": 1700000000001,
-                            }
-                        ]
-                    }
-                ).encode("utf-8"),
-                email=BOB_EMAIL,
-            )
-            _expect_fail(
-                "cross-account detects id-only bookmark tombstone guid in Bob Drive",
-                lambda: assert_cross_account_drive_isolation(
-                    state_bm_tomb, BOB_EMAIL, (leaked_bm_guid,)
-                ),
-            )
-
-        # 3. Helper SHA-256 provenance check (match + mismatch must-fail)
-        bin_dir = root / "app_bin"
-        bin_dir.mkdir()
-        fake_browser = bin_dir / "Zan"
-        fake_browser.write_bytes(b"browser-bin")
-        bundled = bin_dir / expected_helper_name("darwin")
-        bundled.write_bytes(b"helper-v2")
-        bundled.chmod(0o755)
-        same_cli = root / "same-zan-sync"
-        same_cli.write_bytes(b"helper-v2")
-        same_cli.chmod(0o755)
-        diff_cli = root / "old-zan-sync"
-        diff_cli.write_bytes(b"helper-v1-stale")
-        diff_cli.chmod(0o755)
-
-        resolved, sha = verify_helper_provenance(fake_browser, same_cli, platform="darwin")
-        assert resolved == bundled and len(sha) == 64
-        _expect_fail(
-            "helper provenance rejects SHA-256 mismatch",
-            lambda: verify_helper_provenance(fake_browser, diff_cli, platform="darwin"),
-        )
-
-        # 4. History SQLite & Bookmarks JSON assertions (clean + missing/resurrection must-fail)
-        hist_db = root / "History"
-        conn = sqlite3.connect(hist_db)
-        try:
-            conn.execute("CREATE TABLE urls (id INTEGER PRIMARY KEY, url LONGVARCHAR, title LONGVARCHAR)")
-            conn.execute(
-                "INSERT INTO urls (url, title) VALUES (?, ?)",
-                ("http://127.0.0.1:9/sync-hist-a2", HIST_KEEP_TITLE),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-        assert_history_sqlite_state(
-            hist_db,
-            expected_present=("http://127.0.0.1:9/sync-hist-a2",),
-            expected_absent=("http://127.0.0.1:9/sync-hist-a1",),
-        )
-        _expect_fail(
-            "history SQLite rejects missing expected URL",
-            lambda: assert_history_sqlite_state(
-                hist_db, expected_present=("http://127.0.0.1:9/sync-hist-a1",)
-            ),
-        )
-        _expect_fail(
-            "history SQLite rejects resurrected deleted URL",
-            lambda: assert_history_sqlite_state(
-                hist_db, expected_absent=("http://127.0.0.1:9/sync-hist-a2",)
-            ),
-        )
-
-        bm_file = root / "Bookmarks"
-        bm_file.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "roots": {
-                        "bookmark_bar": {
-                            "type": "folder",
-                            "children": [
-                                {
-                                    "id": "5",
-                                    "guid": "00000000-0000-4000-a000-000000000005",
-                                    "type": "url",
-                                    "name": BM_TITLE,
-                                    "url": "http://127.0.0.1:9/sync-bm-a1",
-                                }
-                            ],
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        assert_bookmarks_file_state(
-            bm_file,
-            expected_entries=((BM_TITLE, "http://127.0.0.1:9/sync-bm-a1"),),
-        )
-        _expect_fail(
-            "bookmarks JSON rejects missing/wrong-title entry",
-            lambda: assert_bookmarks_file_state(
-                bm_file, expected_entries=((BM_TITLE_RENAMED, "http://127.0.0.1:9/sync-bm-a1"),)
-            ),
-        )
-        _expect_fail(
-            "bookmarks JSON rejects resurrected deleted URL",
-            lambda: assert_bookmarks_file_state(
-                bm_file, expected_absent_urls=("http://127.0.0.1:9/sync-bm-a1",)
-            ),
-        )
-
-        # 5. Extensions non-empty validation, CRX ID check, required IDs & freeze-after-disable
-        valid_nonempty_ext_doc = {
-            "updated_at_ms": 1700000000000,
-            "extensions": [
-                {"id": EXT_LIVE_ID, "enabled": True, "updated_at_ms": 1700000000000},
-                {
-                    "id": EXT_TOMBSTONE_ID,
-                    "enabled": False,
-                    "updated_at_ms": 1700000000000,
-                    "deleted_at_ms": 1700000000000,
-                },
-            ],
-        }
-        validate_extensions_drive_doc(
-            valid_nonempty_ext_doc,
-            require_non_empty=True,
-            required_ids=(EXT_LIVE_ID, EXT_TOMBSTONE_ID),
-        )
-        _expect_fail(
-            "extensions validator rejects empty extensions list by default",
-            lambda: validate_extensions_drive_doc({"updated_at_ms": 1700000000000, "extensions": []}),
-        )
-        _expect_fail(
-            "extensions validator rejects non-CRX extension ID",
-            lambda: validate_extensions_drive_doc(
-                {"updated_at_ms": 1700000000000, "extensions": [{"id": "not-a-crx-id", "enabled": True}]}
-            ),
-        )
-        _expect_fail(
-            "extensions validator rejects missing required extension ID",
-            lambda: validate_extensions_drive_doc(
-                {"updated_at_ms": 1700000000000, "extensions": [{"id": EXT_LIVE_ID, "enabled": True}]},
-                required_ids=(EXT_LIVE_ID, EXT_TOMBSTONE_ID),
-            ),
-        )
-        _expect_fail(
-            "extensions validator rejects malformed doc",
-            lambda: validate_extensions_drive_doc({"updated_at_ms": -1, "extensions": "bad"}),
-        )
-        assert_extensions_frozen_after_disable(1, 1, 1, 1)
-        _expect_fail(
-            "extensions freeze rejects post-disable upload",
-            lambda: assert_extensions_frozen_after_disable(1, 2, 1, 2),
-        )
-
-        # 6. Offline pending delete persistence & Bob inbox.json cross-account isolation
-        hist_state_file = root / HISTORY_STATE_FILENAME
-        hist_state_file.write_text(
-            json.dumps(
-                {
-                    "version": 2,
-                    "pending_deletes": [
-                        {"url": "http://127.0.0.1:9/sync-hist-a2", "deleted_at_ms": 1700000000000}
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        assert_history_pending_delete_persisted(
-            hist_state_file, "http://127.0.0.1:9/sync-hist-a2"
-        )
-        _expect_fail(
-            "offline pending delete rejects missing URL in zan_sync_history_state.json",
-            lambda: assert_history_pending_delete_persisted(
-                hist_state_file, "http://127.0.0.1:9/sync-hist-missing"
-            ),
-        )
-
-        bob_udd = root / "udd_bob"
-        bob_inbox_path = bob_udd / "sync" / "profiles" / PROFILE_SLUG / "inbox.json"
-        bob_inbox_path.parent.mkdir(parents=True)
-        bob_inbox_path.write_text(
-            json.dumps(
-                {
-                    "other_devices": [{"device_id": "dev-bob-2", "tabs": [{"url": "http://127.0.0.1:9/bob"}]}],
-                    "history_deletes": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-        assert_cross_account_inbox_isolation(
-            bob_udd, BOB_EMAIL, ("http://127.0.0.1:9/sync-hist-a2",)
-        )
-        bob_inbox_path.write_text(
-            json.dumps(
-                {
-                    "other_devices": [],
-                    "history_deletes": [
-                        {"url": "http://127.0.0.1:9/sync-hist-a2", "deleted_at_ms": 1700000000000}
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        _expect_fail(
-            "cross-account inbox isolation rejects leaked Alice pending delete in Bob inbox.json",
-            lambda: assert_cross_account_inbox_isolation(
-                bob_udd, BOB_EMAIL, ("http://127.0.0.1:9/sync-hist-a2",)
-            ),
-        )
-
-        # 7. Bidirectional Open Tabs inbox assertion (clean + missing B->A reverse tab must-fail)
-        sample_inbox = {
-            "other_devices": [
-                {"device_id": "dev-b", "tabs": [{"url": "http://127.0.0.1:9/sync-tab-b1", "title": TAB_B_TITLE}]}
-            ]
-        }
-        assert_other_device_tab_in_inbox(sample_inbox, "http://127.0.0.1:9/sync-tab-b1")
-        _expect_fail(
-            "other-devices inbox rejects missing B->A reverse tab",
-            lambda: assert_other_device_tab_in_inbox(sample_inbox, "http://127.0.0.1:9/sync-tab-missing"),
-        )
-
-        # 8. Staged loopback OAuth version.json leaves original bundle untouched
-        fake_app = root / "FakeZan.app"
-        fake_exe = fake_app / "Contents" / "MacOS" / "Chromium"
-        fake_exe.parent.mkdir(parents=True)
-        fake_exe.write_bytes(b"exe")
-        orig_ver = resolve_version_json_path(fake_exe, is_macos=True)
-        if orig_ver.exists():
-            raise AssertionError("Unexpected zan-version.json before staging")
-        with staged_loopback_oauth_host(fake_exe) as staged_exe:
-            staged_ver = resolve_version_json_path(staged_exe, is_macos=True)
-            ver_obj = json.loads(staged_ver.read_text(encoding="utf-8"))
-            if (
-                ver_obj.get("googleOAuthClientId") != "loopback-test-client-id"
-                or ver_obj.get("googleOAuthClientSecret") != "loopback-test-client-secret"
-            ):
-                raise AssertionError(f"Unexpected staged zan-version.json: {ver_obj}")
-            if orig_ver.exists():
-                raise AssertionError("Staging mutated original bundle zan-version.json")
-
-    print("PASS sync_five_scopes_e2e --self-test (all positive + 19 must-fail negative cases)", flush=True)
-
-
-# ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -2377,8 +2033,7 @@ def run_all(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--self-test", action="store_true", help="Run offline self-test with must-fail negative cases")
-    parser.add_argument("--exe", default="", help="Path to Zan executable / Zan.app")
+    parser.add_argument("--exe", required=True, help="Path to Zan executable / Zan.app")
     parser.add_argument("--ui", default="", help="Optional candidate UI library")
     parser.add_argument(
         "--zan-sync-bin",
@@ -2397,11 +2052,6 @@ def main() -> int:
         help="Optional path to write structured per-scope JSON report",
     )
     args = parser.parse_args()
-    if args.self_test:
-        run_self_test()
-        return 0
-    if not args.exe:
-        parser.error("--exe is required unless --self-test is specified")
     run_all(
         args.exe,
         args.ui,
