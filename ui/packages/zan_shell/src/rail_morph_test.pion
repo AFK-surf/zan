@@ -4854,171 +4854,166 @@ test "rail in place: dragging regular tab into 1-column Hover Favorites keeps 36
   })
 }
 
-test "rail in place: native popup handoff to inline field and Library re-arms setSidebarTransientOpen strictly before popupClose after macOS dismiss" {
+test "rail in place: native popup handoff holds rail_popup_handoff across synchronous popupClose and releases cleanly" {
   with_zan_test_globals(fn() {
     let area = "{\"x\":0,\"y\":0,\"w\":1440,\"h\":900}"
     let spaces = "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"p\",\"name\":\"Personal\",\"profileId\":\"Default\"}]"
-    let make_snap = fn(rail_in_place : Bool, extra : String) -> String {
+    let folders_json = "\"folders\":[{\"id\":\"f-work\",\"name\":\"Docs\",\"spaceId\":\"w\",\"collapsed\":false},{\"id\":\"f-pers\",\"name\":\"PersonalDocs\",\"spaceId\":\"p\",\"collapsed\":false}]"
+    let make_snap_in = fn(rail_in_place : Bool, pres : String, active_space : String, extra : String) -> String {
       let caps = if rail_in_place {
         "\"hostCaps\":{\"popupV1\":true,\"railInPlaceV1\":true,\"sidebarTransientDismissV1\":true}"
       } else {
         "\"hostCaps\":{\"popupV1\":true,\"sidebarTransientDismissV1\":true}"
       }
       let rail_fields = if rail_in_place {
-        ",\"railInPlace\":true,\"sidebarPresentation\":\"floating\",\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"sidebarExpandedWidth\":244,\"shadowRoom\":40,\"topToolbarVisible\":true"
+        ",\"railInPlace\":true,\"sidebarPresentation\":\"" + pres + "\",\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"sidebarExpandedWidth\":244,\"shadowRoom\":40,\"topToolbarVisible\":true"
       } else {
         ",\"railInPlace\":false,\"sidebarPresentation\":\"pinned\",\"collapsedIconRailPref\":false,\"sidebarExpandedWidth\":244"
       }
-      "{\"windowId\":\"w-pop\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":false," +
-      caps + rail_fields + "," + spaces +
-      ",\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+      "{\"windowId\":\"w-pop\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"" + active_space + "\",\"activeTabId\":1,\"darkMode\":false,\"folderRenameCapable\":true," +
+      caps + rail_fields + "," + spaces + "," + folders_json +
+      ",\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"},{\"id\":2,\"title\":\"PersonalNote\",\"url\":\"https://example.net\",\"spaceId\":\"p\"}]" + extra + "}"
+    }
+    let make_snap = fn(rail_in_place : Bool, pres : String, extra : String) -> String {
+      make_snap_in(rail_in_place, pres, "w", extra)
     }
 
-    // 1. railInPlace Hover: `+` -> native `"create"` popup -> host sidebarDismissSeq (macOS main window deactivation)
-    //    -> click "New Folder": setSidebarTransientOpen({"open":true}) MUST precede popupClose; exiting via Escape emits false.
-    {
+    // Helper: mounts live sidebar + native popup overlay concurrently in one tree and wires
+    // synchronous macOS host behavior:
+    // - `popupClose` synchronously pushes `popupClosed` back to `sb_store` and flushes signals;
+    // - `setSidebarTransientOpen({"open":false})` synchronously collapses `sb_store` to `"rail"`.
+    let mount_live_handoff = fn(
+      sb_wid : Int,
+      ov_wid : Int,
+      kind : String,
+      target : String,
+      popup_id : String,
+      gen : Int,
+      dismiss_seq : Int,
+      extra_sb_open : String,
+      run : (ui::Tester, SidebarStore, SidebarStore, Array[(String, String, String)]) -> Unit,
+    ) -> Unit {
       let log : Array[(String, String, String)] = []
-      let sb_store = SidebarStore::new(9901, fn(m, p) { log.push(("sb", m, p)) }, fn(_, _, _, _) { () })
-      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "")))
+      let closed_sent = ui::ref_new(false)
+      let active_space_ref = ui::ref_new("w")
+      let next_req_id = ui::ref_new(700L)
+      let sb_ref : signals::Ref[Option[SidebarStore]] = ui::ref_new(None)
+      let sb_store = SidebarStore::new(sb_wid, fn(m, p) {
+        log.push(("sb", m, p))
+        if m == "showProfileInWindow" {
+          if sb_ref.v is Some(sb) {
+            let rid = next_req_id.v
+            next_req_id.v = rid + 1L
+            sb.track_invoke(rid, m)
+          }
+        }
+        if m == "setSidebarTransientOpen" && p == "{\"open\":false}" {
+          if sb_ref.v is Some(sb) {
+            let tail = if closed_sent.v {
+              ",\"sidebarDismissSeq\":" + dismiss_seq.to_string() +
+              ",\"popupClosed\":{\"popupId\":\"" + popup_id + "\",\"openerToken\":\"" + popup_id +
+              "\",\"generation\":" + gen.to_string() + ",\"reason\":\"action\",\"restoreFocus\":false}"
+            } else {
+              ",\"sidebarDismissSeq\":" + dismiss_seq.to_string()
+            }
+            signals::isolate_turn(fn() {
+              sb.apply_snapshot(parse_snapshot_json(make_snap_in(true, "rail", active_space_ref.v, extra_sb_open + tail)))
+            })
+          }
+        }
+      }, fn(_, _, _, _) { () })
+      sb_ref.v = Some(sb_store)
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", extra_sb_open)))
       debug_assert(
         sb_store.rail_in_place.untracked() && sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
-        "case 1 must run in railInPlace Hover mode",
+        kind + ": originating sidebar must start in railInPlace Hover",
       )
-      let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=284.0, h=760.0, theme=lg::ui_theme)
-      t_sb.run_for(280.0)
-      debug_assert(
-        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
-        "case 1 sidebar must remain in Hover before opening Create New popup",
-      )
-      log.clear()
 
-      t_sb.click(view::Role::Button, label="Create New")
-      t_sb.run_for(60.0)
-      let mut saw_geo = false
-      for e in log { if e.0 == "sb" && e.1 == "popupGeometry" { saw_geo = true } }
-      debug_assert(saw_geo, "rail hover Create New requests popupGeometry")
-      sb_store.track_invoke(1L, "popupGeometry")
-      sb_store.handle_invoke_reply(1L, true, area)
-      t_sb.run_for(60.0)
-      let mut raw_open = ""
-      for e in log { if e.0 == "sb" && e.1 == "popupOpen" { raw_open = e.2 } }
-      debug_assert(raw_open != "", "rail hover Create New emits popupOpen")
-      sb_store.track_invoke(2L, "popupOpen")
-      sb_store.handle_invoke_reply(2L, true, "31")
-      t_sb.run_for(32.0)
-      debug_assert(sb_store.popup.presented.untracked(), "create popup presented")
-
-      // Simulate macOS main-window deactivation: host clears its lock and bumps sidebarDismissSeq.
-      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, ",\"sidebarDismissSeq\":1")))
-      t_sb.run_for(32.0)
-      debug_assert(sb_store.context_menu_kind.untracked() == "create", "presented popup survives sidebarDismissSeq")
-      debug_assert(
-        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
-        "case 1 must still be in Hover after sidebarDismissSeq",
-      )
-      t_sb.dispose()
-
-      let packet = raw_open.slice(0, raw_open.length() - 1) +
-        ",\"windowId\":\"w-pop\",\"originSurface\":9901,\"generation\":31,\"workAreaLocalDip\":" + area + "}"
-      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid create popup packet") }
-
-      let ov_store = SidebarStore::new(9902, fn(m, p) { log.push(("ov", m, p)) }, fn(_, _, _, _) { () })
-      ov_store.apply_snapshot(parse_snapshot_json(make_snap(true, ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":31,\"popup\":" + packet + "}")))
-      let t_ov = ui::Tester::tree(fn(root) {
-        sidebar_space_actions_by_wid[9901] = SidebarSpaceActions::{
-          store: sb_store,
-          manage_spaces: fn() { sb_store.library_section.set("spaces"); zan_library_open(sb_store) },
-          change_icon: fn(sid : String) { zan_space_edit_open(sb_store, "sidebar", sid, SPACE_EDIT_ICON) },
-        }
-        root.owns(fn() { sidebar_space_actions_by_wid.remove(9901) }) |> ignore
-        build_overlay_view(root, ov_store)
-      }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
-      t_ov.run_for(120.0)
-      log.clear()
-
-      debug_assert(
-        sb_store.rail_in_place.untracked() && sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
-        "case 1 originating sidebar must be in Hover right before clicking New Folder",
-      )
-      t_ov.click(view::Role::Button, label="New Folder")
-      let mut idx_rearm = -1
-      let mut idx_close = -1
-      for i in 0..<log.length() {
-        let e = log[i]
-        if idx_rearm < 0 && e.0 == "sb" && e.1 == "setSidebarTransientOpen" && e.2 == "{\"open\":true}" {
-          idx_rearm = i
-        }
-        if idx_close < 0 && e.0 == "ov" && e.1 == "popupClose" {
-          idx_close = i
-        }
-      }
-      debug_assert(idx_rearm >= 0 && idx_close >= 0 && idx_rearm < idx_close,
-        "New Folder field_close must emit setSidebarTransientOpen(true) strictly before popupClose (rearm=\{idx_rearm}, close=\{idx_close})")
-      debug_assert(sb_store.new_folder_open.untracked(), "New Folder opens inline creator on originating sidebar")
-      t_ov.dispose()
-
-      // Re-mount sidebar to verify reactive lifecycle: popupClosed keeps transient open while new_folder_open=true,
-      // and exiting the live inline creator via real Escape emits setSidebarTransientOpen({"open":false}).
-      let t_sb2 = ui::Tester::tree(fn(root) { build_sidebar_view(root, sb_store) }, w=284.0, h=760.0, theme=lg::ui_theme)
-      t_sb2.run_for(60.0)
-      log.clear()
-      let closed = ",\"sidebarDismissSeq\":1,\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id +
-        "\",\"generation\":31,\"reason\":\"action\",\"restoreFocus\":false}"
-      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, closed)))
-      t_sb2.run_for(60.0)
-      debug_assert(sb_store.new_folder_open.untracked() && sb_store.context_menu_kind.untracked() == "", "popupClosed clears menu while keeping new_folder_open")
-      for e in log {
-        debug_assert(!(e.0 == "sb" && e.1 == "setSidebarTransientOpen" && e.2 == "{\"open\":false}"),
-          "must not emit setSidebarTransientOpen(false) while new_folder_open is active")
-      }
-      log.clear()
-      t_sb2.key(ui::key_escape)
-      t_sb2.run_for(120.0)
-      debug_assert(!sb_store.new_folder_open.untracked(), "Escape must dismiss live inline New Folder field")
-      let mut saw_false = false
-      for e in log {
-        if e.0 == "sb" && e.1 == "setSidebarTransientOpen" && e.2 == "{\"open\":false}" { saw_false = true }
-      }
-      debug_assert(saw_false, "dismissing new_folder_open via Escape must emit setSidebarTransientOpen(false)")
-      t_sb2.dispose()
-    }
-
-    // 2. railInPlace Hover: Space popup -> "Manage Spaces…" re-arms setSidebarTransientOpen(true) strictly before popupClose.
-    {
-      let log : Array[(String, String, String)] = []
-      let sb_store = SidebarStore::new(9903, fn(m, p) { log.push(("sb", m, p)) }, fn(_, _, _, _) { () })
-      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "")))
-      debug_assert(
-        sb_store.rail_in_place.untracked() && sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
-        "case 2 originating sidebar must be in Hover right before clicking Manage Spaces",
-      )
       let raw_open = popup_open_json(
-        "sidebar-9", "sidebar-9", "space", "w", false,
+        popup_id, popup_id, kind, target, false,
         PopupRect::{ x: 12, y: 120, w: 180, h: 28 },
         PopupRect::{ x: 18, y: 148, w: 460, h: 460 },
       )
       let packet = raw_open.slice(0, raw_open.length() - 1) +
-        ",\"windowId\":\"w-pop\",\"originSurface\":9903,\"generation\":41,\"workAreaLocalDip\":" + area + "}"
-      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid space popup packet") }
-      let ov_store = SidebarStore::new(9904, fn(m, p) { log.push(("ov", m, p)) }, fn(_, _, _, _) { () })
-      ov_store.apply_snapshot(parse_snapshot_json(make_snap(true, ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":41,\"popup\":" + packet + "}")))
-      let t_ov = ui::Tester::tree(fn(root) {
-        sidebar_space_actions_by_wid[9903] = SidebarSpaceActions::{
-          store: sb_store,
-          manage_spaces: fn() { sb_store.library_section.set("spaces"); zan_library_open(sb_store) },
-          change_icon: fn(sid : String) { zan_space_edit_open(sb_store, "sidebar", sid, SPACE_EDIT_ICON) },
-        }
-        root.owns(fn() { sidebar_space_actions_by_wid.remove(9903) }) |> ignore
-        build_overlay_view(root, ov_store)
-      }, w=menu.bounds.w.to_double(), h=menu.bounds.h.to_double(), theme=lg::ui_theme)
-      t_ov.run_for(200.0)
-      log.clear()
+        ",\"windowId\":\"w-pop\",\"originSurface\":" + sb_wid.to_string() +
+        ",\"generation\":" + gen.to_string() + ",\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid popup packet for " + kind) }
 
+      let ov_ref : signals::Ref[Option[SidebarStore]] = ui::ref_new(None)
+      let ov_store = SidebarStore::new(ov_wid, fn(m, p) {
+        log.push(("ov", m, p))
+        if m == "popupClose" {
+          closed_sent.v = true
+          let closed = ",\"sidebarDismissSeq\":" + dismiss_seq.to_string() +
+            ",\"popupClosed\":{\"popupId\":\"" + menu.id + "\",\"openerToken\":\"" + menu.id +
+            "\",\"generation\":" + gen.to_string() + ",\"reason\":\"action\",\"restoreFocus\":false}"
+          // Real Chromium host synchronously pushes popupClosed to the sidebar surface inside popupClose
+          // via `zan_pion_push_snapshot` -> `ui::in_window(sb_wid, ...)` -> `signals::isolate_turn`,
+          // flushing `sb_store`'s `root.reacts` synchronously even while the popup click batch is active.
+          signals::isolate_turn(fn() {
+            if ov_ref.v is Some(ov) {
+              ov.apply_snapshot(parse_snapshot_json(
+                make_snap(true, "floating", ",\"overlay\":{\"intent\":\"\",\"open\":false,\"seq\":" + (gen + 1).to_string() + "}"),
+              ))
+            }
+            sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", extra_sb_open + closed)))
+          })
+        }
+      }, fn(_, _, _, _) { () })
+      ov_ref.v = Some(ov_store)
+      ov_store.apply_snapshot(parse_snapshot_json(
+        make_snap(true, "floating", ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":" + gen.to_string() + ",\"popup\":" + packet + "}"),
+      ))
+
+      let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+      let t = ui::Tester::tree(fn(root) {
+        root_ref.v = Some(root)
+        let _ = root.row(view::Live::Is(true))
+        let _ = root.box(fn(sb_slot : view::View) -> Unit {
+          let _ = sb_slot.size(284.0, 760.0)
+          build_sidebar_view(sb_slot, sb_store)
+        })
+        let _ = root.box(fn(ov_slot : view::View) -> Unit {
+          let _ = ov_slot.size(menu.bounds.w.to_double(), menu.bounds.h.to_double())
+          sidebar_space_actions_by_wid[sb_wid] = SidebarSpaceActions::{
+            store: sb_store,
+            manage_spaces: fn() { sb_store.library_section.set("spaces"); zan_library_open(sb_store) },
+            change_icon: fn(sid : String) { zan_space_edit_open(sb_store, "sidebar", sid, SPACE_EDIT_ICON) },
+          }
+          ov_slot.owns(fn() { sidebar_space_actions_by_wid.remove(sb_wid) }) |> ignore
+          build_overlay_view(ov_slot, ov_store)
+        })
+      }, w=780.0, h=760.0, theme=lg::ui_theme)
+      t.run_for(280.0)
+      guard root_ref.v is Some(tree_root) else { panic("missing test root view") }
+      // Mark popup presented on originating sidebar, then simulate macOS main-window deactivation (`sidebarDismissSeq`).
+      if kind == "folder" && target == "f-pers" {
+        sb_store.library_section.set("spaces")
+        sb_store.library_open.set(true)
+      }
+      sb_store.select_context_menu(kind, target)
+      sb_store.popup.opening.v = Some(PopupAttempt::{
+        id: menu.id, epoch: gen, root: tree_root, asked_geometry: true, window: "w-pop", profile: "Default",
+        kind, target, anchor: menu.anchor, keyboard: false, before_close: None, require_space: None,
+        area: Some(PopupRect::{ x: 0, y: 0, w: 1440, h: 900 }), card_height: 200, submitted: true, generation: gen,
+        refocus: fn(_) { None },
+      })
+      sb_store.popup.pending.set(false)
+      sb_store.popup.presented.set(true)
+      t.run_for(48.0)
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", extra_sb_open + ",\"sidebarDismissSeq\":" + dismiss_seq.to_string())))
+      t.run_for(48.0)
       debug_assert(
-        sb_store.rail_in_place.untracked() && sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
-        "case 2 originating sidebar must remain in Hover before Manage Spaces click",
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        (sb_store.context_menu_kind.untracked() == kind || sb_store.library_open.untracked()),
+        kind + ": presented popup and Hover mode must survive sidebarDismissSeq",
       )
-      t_ov.click(view::Role::Button, label="Manage Spaces…")
+      log.clear()
+      run(t, sb_store, ov_store, log)
+      t.dispose()
+    }
+
+    let assert_handoff_held = fn(log : Array[(String, String, String)], label : String) {
       let mut idx_rearm = -1
       let mut idx_close = -1
       for i in 0..<log.length() {
@@ -5029,19 +5024,235 @@ test "rail in place: native popup handoff to inline field and Library re-arms se
         if idx_close < 0 && e.0 == "ov" && e.1 == "popupClose" {
           idx_close = i
         }
+        debug_assert(
+          !(e.0 == "sb" && e.1 == "setSidebarTransientOpen" && e.2 == "{\"open\":false}"),
+          label + ": must NEVER emit setSidebarTransientOpen(false) during synchronous popupClose handoff",
+        )
       }
-      debug_assert(idx_rearm >= 0 && idx_close >= 0 && idx_rearm < idx_close,
-        "Manage Spaces must emit setSidebarTransientOpen(true) strictly before popupClose (rearm=\{idx_rearm}, close=\{idx_close})")
-      debug_assert(sb_store.library_open.untracked() && sb_store.library_section.untracked() == "spaces",
-        "Manage Spaces opens Library on Spaces")
-      t_ov.dispose()
+      debug_assert(
+        idx_rearm >= 0 && idx_close >= 0 && idx_rearm < idx_close,
+        label + ": setSidebarTransientOpen(true) must strictly precede popupClose (rearm=\{idx_rearm}, close=\{idx_close})",
+      )
     }
 
-    // 3. Legacy non-rail (`rail_in_place == false`): neither field_close ("New Folder") nor panel_close ("Manage Spaces…") emits extra setSidebarTransientOpen.
+    let assert_saw_false = fn(log : Array[(String, String, String)], label : String) {
+      let mut saw_false = false
+      for e in log {
+        if e.0 == "sb" && e.1 == "setSidebarTransientOpen" && e.2 == "{\"open\":false}" { saw_false = true }
+      }
+      debug_assert(saw_false, label + ": must emit setSidebarTransientOpen(false)")
+    }
+
+    // 1a. railInPlace Hover: `+` -> "New Folder" under synchronous popupClose -> popupClosed.
+    mount_live_handoff(9901, 9902, "create", "create", "sidebar-31", 31, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="New Folder")
+      t.run_for(60.0)
+      assert_handoff_held(log, "Create -> New Folder")
+      debug_assert(
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        sb_store.context_menu_kind.untracked() == "" &&
+        sb_store.new_folder_open.untracked() &&
+        !sb_store.rail_popup_handoff.untracked(),
+        "New Folder must stay Hover, open inline field, and clear rail_popup_handoff",
+      )
+      log.clear()
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      debug_assert(!sb_store.new_folder_open.untracked(), "Escape dismisses live inline New Folder field")
+      assert_saw_false(log, "New Folder Escape")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "New Folder Escape collapses back to Rail")
+    })
+
+    // 1b. railInPlace Hover: `+` -> "New Space" under synchronous popupClose -> popupClosed.
+    mount_live_handoff(9911, 9912, "create", "create", "sidebar-32", 32, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="New Space")
+      t.run_for(60.0)
+      assert_handoff_held(log, "Create -> New Space")
+      debug_assert(
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        sb_store.context_menu_kind.untracked() == "" &&
+        sb_store.new_space_open.untracked() &&
+        !sb_store.rail_popup_handoff.untracked(),
+        "New Space must stay Hover, open inline Space creator, and clear rail_popup_handoff",
+      )
+      log.clear()
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      debug_assert(!sb_store.new_space_open.untracked(), "Escape dismisses live inline New Space field")
+      assert_saw_false(log, "New Space Escape")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "New Space Escape collapses back to Rail")
+    })
+
+    // 1c. railInPlace Hover: Space popup -> "Manage Spaces…" under synchronous popupClose -> popupClosed.
+    mount_live_handoff(9903, 9904, "space", "w", "sidebar-41", 41, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="Manage Spaces…")
+      t.run_for(60.0)
+      assert_handoff_held(log, "Space -> Manage Spaces")
+      debug_assert(
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        sb_store.context_menu_kind.untracked() == "" &&
+        sb_store.library_open.untracked() &&
+        sb_store.library_section.untracked() == "spaces" &&
+        !sb_store.rail_popup_handoff.untracked(),
+        "Manage Spaces must stay Hover, open Library on Spaces, and clear rail_popup_handoff",
+      )
+      log.clear()
+      sb_store.library_open.set(false)
+      t.run_for(120.0)
+      assert_saw_false(log, "Manage Spaces Library close")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "Closing Library collapses back to Rail")
+    })
+
+    // 1d. railInPlace Hover: Folder popup -> "Rename…" under synchronous popupClose -> popupClosed.
+    mount_live_handoff(9921, 9922, "folder", "f-work", "sidebar-42", 42, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="Rename Docs")
+      t.run_for(60.0)
+      assert_handoff_held(log, "Folder -> Rename")
+      debug_assert(
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        sb_store.context_menu_kind.untracked() == "" &&
+        sb_store.folder_rename.at.count() == 1 &&
+        !sb_store.rail_popup_handoff.untracked(),
+        "Folder Rename must stay Hover, open inline folder rename, and clear rail_popup_handoff",
+      )
+      log.clear()
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      debug_assert(sb_store.folder_rename.at.count() == 0, "Escape cancels live folder rename")
+      assert_saw_false(log, "Folder Rename Escape")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "Folder Rename Escape collapses back to Rail")
+    })
+
+    // 1e. railInPlace Hover: Folder popup -> "New Subfolder" under synchronous popupClose -> popupClosed.
+    mount_live_handoff(9923, 9924, "folder", "f-work", "sidebar-43", 43, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="New Subfolder in Docs")
+      t.run_for(60.0)
+      assert_handoff_held(log, "Folder -> New Subfolder")
+      debug_assert(
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        sb_store.context_menu_kind.untracked() == "" &&
+        sb_store.new_folder_open.untracked() &&
+        sb_store.new_folder_parent_id.untracked() == "f-work" &&
+        !sb_store.rail_popup_handoff.untracked(),
+        "New Subfolder must stay Hover, open inline subfolder creator, and clear rail_popup_handoff",
+      )
+      log.clear()
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      debug_assert(!sb_store.new_folder_open.untracked(), "Escape dismisses live subfolder creator")
+      assert_saw_false(log, "New Subfolder Escape")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "New Subfolder Escape collapses back to Rail")
+    })
+
+    // 2. Early-exit `then_open` (no-op, e.g. OTR New Space): `rail_popup_handoff` MUST clear back to false
+    //    and release `setSidebarTransientOpen({"open":false})` with zero stuck lock.
+    mount_live_handoff(9931, 9932, "create", "create", "sidebar-44", 44, 1, ",\"isOffTheRecord\":true", fn(t, sb_store, _ov_store, log) {
+      // `sb_store` carries `isOffTheRecord:true` across all snapshots (while `ov_store` renders the "New Space" row),
+      // so `zan_open_create_space(sb)` early-returns without opening anything.
+      t.click(view::Role::Button, label="New Space")
+      t.run_for(60.0)
+      debug_assert(
+        !sb_store.new_space_open.untracked() && !sb_store.rail_popup_handoff.untracked(),
+        "OTR New Space early-exit must not open creator and must clear rail_popup_handoff",
+      )
+      assert_saw_false(log, "OTR New Space early-exit")
+      debug_assert(
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail,
+        "OTR New Space early-exit must release transient lock and collapse back to Rail",
+      )
+    })
+
+    // 2b. Cross-Space delayed `showProfileInWindow` reply (success path): Hover -> Library -> Spaces
+    //     folder "f-pers" (in Space "p") -> "Rename…". Closes Library, holds `rail_space_go_req` across
+    //     synchronous popupClose AND async space-switch wait, opens inline rename after reply, then Esc releases.
+    mount_live_handoff(9941, 9942, "folder", "f-pers", "sidebar-45", 45, 1, "", fn(t, sb_store, _ov_store, log) {
+      debug_assert(sb_store.library_open.untracked(), "2b starts from Hover Library -> Spaces")
+      t.click(view::Role::Button, label="Rename PersonalDocs")
+      t.run_for(120.0)
+      assert_handoff_held(log, "Cross-Space Folder Rename (pending reply)")
+      let rid = sb_store.rail_space_go_req.untracked()
+      debug_assert(
+        rid >= 0L &&
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        !sb_store.library_open.untracked() &&
+        sb_store.context_menu_kind.untracked() == "" &&
+        !sb_store.rail_popup_handoff.untracked(),
+        "Cross-Space rename must close Library and hold rail_space_go_req while showProfileInWindow reply is in flight",
+      )
+      // Delayed host switches window to Space "p" and replies ok=true.
+      let switched = ",\"sidebarDismissSeq\":1,\"popupClosed\":{\"popupId\":\"sidebar-45\",\"openerToken\":\"sidebar-45\",\"generation\":45,\"reason\":\"action\",\"restoreFocus\":false}"
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap_in(true, "floating", "p", switched)))
+      sb_store.handle_invoke_reply(rid, true, "")
+      t.run_for(80.0)
+      assert_handoff_held(log, "Cross-Space Folder Rename (after reply)")
+      debug_assert(
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover &&
+        sb_store.folder_rename.at.count() == 1 &&
+        sb_store.rail_space_go_req.untracked() == -1L,
+        "Cross-Space rename reply must open inline rename, stay Hover, and clear rail_space_go_req",
+      )
+      log.clear()
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      debug_assert(sb_store.folder_rename.at.count() == 0, "Escape cancels cross-Space inline folder rename")
+      assert_saw_false(log, "Cross-Space Folder Rename Escape")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "Escape collapses back to Rail")
+    })
+
+    // 2c. Cross-Space delayed `showProfileInWindow` reply (refusal): clears lock and collapses cleanly.
+    mount_live_handoff(9943, 9944, "space", "p", "sidebar-46", 46, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="New Folder")
+      t.run_for(60.0)
+      assert_handoff_held(log, "Cross-Space New Folder (pending reply)")
+      let rid = sb_store.rail_space_go_req.untracked()
+      debug_assert(rid >= 0L && sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover, "refusal case arms rail_space_go_req")
+      log.clear()
+      sb_store.handle_invoke_reply(rid, false, "")
+      t.run_for(80.0)
+      debug_assert(
+        sb_store.rail_space_go_req.untracked() == -1L && !sb_store.new_folder_open.untracked(),
+        "refused showProfileInWindow must clear rail_space_go_req without opening New Folder",
+      )
+      assert_saw_false(log, "Cross-Space refusal")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "refusal collapses back to Rail")
+    })
+
+    // 2d. Cross-Space delayed `showProfileInWindow` (2000ms fail-open timeout): never deadlocks if reply never arrives.
+    mount_live_handoff(9945, 9946, "space", "p", "sidebar-47", 47, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="New Folder")
+      t.run_for(60.0)
+      debug_assert(sb_store.rail_space_go_req.untracked() >= 0L, "timeout case arms rail_space_go_req")
+      log.clear()
+      t.run_for(2100.0)
+      debug_assert(
+        sb_store.rail_space_go_req.untracked() == -1L && !sb_store.new_folder_open.untracked(),
+        "2000ms fail-open timer must clear unanswered rail_space_go_req",
+      )
+      assert_saw_false(log, "Cross-Space timeout")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "timeout collapses back to Rail")
+    })
+
+    // 2e. Cross-Space delayed `showProfileInWindow` superseded by an unrelated space switch: clears lock cleanly.
+    mount_live_handoff(9947, 9948, "space", "p", "sidebar-48", 48, 1, "", fn(t, sb_store, _ov_store, log) {
+      t.click(view::Role::Button, label="New Folder")
+      t.run_for(60.0)
+      let rid = sb_store.rail_space_go_req.untracked()
+      debug_assert(rid >= 0L, "superseded case arms rail_space_go_req")
+      log.clear()
+      // Unrelated `showProfileInWindow` (no `space_go_calling`) supersedes the pending inline handoff.
+      sb_store.track_invoke(rid + 1L, "showProfileInWindow")
+      t.run_for(80.0)
+      debug_assert(sb_store.rail_space_go_req.untracked() == -1L, "superseded showProfileInWindow clears rail_space_go_req")
+      assert_saw_false(log, "Cross-Space superseded")
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "superseded switch collapses back to Rail")
+    })
+
+    // 3. Legacy non-rail (`rail_in_place == false`): neither field_close ("New Folder") nor panel_close ("Manage Spaces…")
+    //    emits extra setSidebarTransientOpen or sets rail_popup_handoff.
     {
       let log : Array[(String, String, String)] = []
       let sb_store = SidebarStore::new(9905, fn(m, p) { log.push(("sb", m, p)) }, fn(_, _, _, _) { () })
-      sb_store.apply_snapshot(parse_snapshot_json(make_snap(false, "")))
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(false, "pinned", "")))
       debug_assert(!sb_store.rail_in_place.untracked(), "case 3 must run with rail_in_place=false")
 
       // 3a. Create New -> New Folder
@@ -5054,7 +5265,7 @@ test "rail in place: native popup handoff to inline field and Library re-arms se
         ",\"windowId\":\"w-pop\",\"originSurface\":9905,\"generation\":51,\"workAreaLocalDip\":" + area + "}"
       guard sj_popup_menu(SnapJson::new(create_pkt)) is Some(c_menu) else { panic("invalid legacy create popup packet") }
       let ov_store = SidebarStore::new(9906, fn(m, p) { log.push(("ov", m, p)) }, fn(_, _, _, _) { () })
-      ov_store.apply_snapshot(parse_snapshot_json(make_snap(false, ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":51,\"popup\":" + create_pkt + "}")))
+      ov_store.apply_snapshot(parse_snapshot_json(make_snap(false, "pinned", ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":51,\"popup\":" + create_pkt + "}")))
       let t_ov = ui::Tester::tree(fn(root) {
         sidebar_space_actions_by_wid[9905] = SidebarSpaceActions::{
           store: sb_store,
@@ -5068,7 +5279,8 @@ test "rail in place: native popup handoff to inline field and Library re-arms se
       log.clear()
 
       t_ov.click(view::Role::Button, label="New Folder")
-      debug_assert(sb_store.new_folder_open.untracked(), "legacy New Folder opens inline creator")
+      debug_assert(sb_store.new_folder_open.untracked() && !sb_store.rail_popup_handoff.untracked(),
+        "legacy New Folder opens inline creator without rail_popup_handoff")
       let mut saw_transient = false
       let mut saw_close = false
       for e in log {
@@ -5089,7 +5301,7 @@ test "rail in place: native popup handoff to inline field and Library re-arms se
         ",\"windowId\":\"w-pop\",\"originSurface\":9905,\"generation\":52,\"workAreaLocalDip\":" + area + "}"
       guard sj_popup_menu(SnapJson::new(space_pkt)) is Some(s_menu) else { panic("invalid legacy space popup packet") }
       let ov_store2 = SidebarStore::new(9907, fn(m, p) { log.push(("ov", m, p)) }, fn(_, _, _, _) { () })
-      ov_store2.apply_snapshot(parse_snapshot_json(make_snap(false, ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":52,\"popup\":" + space_pkt + "}")))
+      ov_store2.apply_snapshot(parse_snapshot_json(make_snap(false, "pinned", ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":52,\"popup\":" + space_pkt + "}")))
       let t_ov2 = ui::Tester::tree(fn(root) {
         sidebar_space_actions_by_wid[9905] = SidebarSpaceActions::{
           store: sb_store,
@@ -5103,8 +5315,8 @@ test "rail in place: native popup handoff to inline field and Library re-arms se
       log.clear()
 
       t_ov2.click(view::Role::Button, label="Manage Spaces…")
-      debug_assert(sb_store.library_open.untracked() && sb_store.library_section.untracked() == "spaces",
-        "legacy Manage Spaces opens Library on Spaces")
+      debug_assert(sb_store.library_open.untracked() && sb_store.library_section.untracked() == "spaces" && !sb_store.rail_popup_handoff.untracked(),
+        "legacy Manage Spaces opens Library on Spaces without rail_popup_handoff")
       saw_transient = false
       saw_close = false
       for e in log {
@@ -5114,6 +5326,48 @@ test "rail in place: native popup handoff to inline field and Library re-arms se
       debug_assert(!saw_transient && saw_close,
         "legacy rail_in_place=false Manage Spaces must not emit extra setSidebarTransientOpen")
       t_ov2.dispose()
+
+      // 3c. Legacy non-rail (`hold == false`) with synchronous `popup.surface` clear inside `popupClose`:
+      //     verifies `handoff_origin` is NOT armed on legacy paths (0 routing change vs pre-PR behavior).
+      let ov_ref3 : signals::Ref[Option[SidebarStore]] = ui::ref_new(None)
+      let ov_store3 = SidebarStore::new(9908, fn(m, p) {
+        log.push(("ov", m, p))
+        if m == "popupClose" {
+          signals::isolate_turn(fn() {
+            if ov_ref3.v is Some(ov) {
+              ov.apply_snapshot(parse_snapshot_json(
+                make_snap(false, "pinned", ",\"overlay\":{\"intent\":\"\",\"open\":false,\"seq\":53}"),
+              ))
+            }
+          })
+        }
+      }, fn(_, _, _, _) { () })
+      ov_ref3.v = Some(ov_store3)
+      sb_store.library_open.set(false)
+      ov_store3.apply_snapshot(parse_snapshot_json(make_snap(false, "pinned", ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":52,\"popup\":" + space_pkt + "}")))
+      let t_ov3 = ui::Tester::tree(fn(root) {
+        sidebar_space_actions_by_wid[9905] = SidebarSpaceActions::{
+          store: sb_store,
+          manage_spaces: fn() { sb_store.library_section.set("spaces"); zan_library_open(sb_store) },
+          change_icon: fn(sid : String) { zan_space_edit_open(sb_store, "sidebar", sid, SPACE_EDIT_ICON) },
+        }
+        root.owns(fn() { sidebar_space_actions_by_wid.remove(9905) }) |> ignore
+        build_overlay_view(root, ov_store3)
+      }, w=s_menu.bounds.w.to_double(), h=s_menu.bounds.h.to_double(), theme=lg::ui_theme)
+      t_ov3.run_for(200.0)
+      log.clear()
+      t_ov3.click(view::Role::Button, label="Manage Spaces…")
+      debug_assert(!sb_store.library_open.untracked() && !sb_store.rail_popup_handoff.untracked(),
+        "legacy hold=false must not arm handoff_origin or rail_popup_handoff when popup.surface clears synchronously")
+      saw_transient = false
+      saw_close = false
+      for e in log {
+        if e.1 == "setSidebarTransientOpen" { saw_transient = true }
+        if e.0 == "ov" && e.1 == "popupClose" { saw_close = true }
+      }
+      debug_assert(!saw_transient && saw_close,
+        "legacy sync-clear Manage Spaces must not emit extra setSidebarTransientOpen")
+      t_ov3.dispose()
     }
   })
 }

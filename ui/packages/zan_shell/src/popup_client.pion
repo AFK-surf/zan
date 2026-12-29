@@ -340,29 +340,43 @@ fn SidebarStore::set_popup_surface(self : SidebarStore, menu : Option[PopupMenuS
 
 fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
   let current = fn() { store.popup.surface.get() }
+  let handoff_origin = ui::ref_new(0)
   let origin_id = fn() -> Int {
     match store.popup.surface.untracked() {
       Some(m) => m.origin_surface
-      None => 0
+      None => handoff_origin.v
     }
   }
   let action_store = fn() -> SidebarStore { zan_popup_origin_store(store, origin_id()) }
   let close = fn(reason : String) {
     if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.message(reason, None)) }
   }
-  // Re-arm the host's rail expand lock strictly before closing a native popup into a sidebar inline field
-  // or panel: on macOS, opening the popup NSWindow deactivates the main window and causes the host to clear
-  // `sidebar_transient_open_` while `sidebar_transient_wanted()` stays `true` with no edge change.
-  let keep_rail_card_open = fn() {
+  // Re-arm and hold the host's rail expand lock across the synchronous popupClose -> inline field/panel
+  // handoff: on macOS, opening the popup NSWindow deactivates the main window (clearing the host lock) and
+  // closing the popup synchronously pushes `popupClosed` back to `sb` before `then_open()` runs.
+  // Also preserve `handoff_origin` across `do_close()` so callbacks like `Manage Spaces…` or Tab `Rename…`
+  // that call `origin_id()` / `action_store()` inside `then_open()` still target `sb` even if `popupClose`
+  // synchronously clears `store.popup.surface`.
+  let handoff_rail_card = fn(do_close : () -> Unit, then_open : () -> Unit) {
     let sb = action_store()
-    if sb.rail_in_place.untracked() && sb.rail_mode.untracked().allows_card_actions() {
+    let hold = sb.rail_in_place.untracked() && sb.rail_mode.untracked().allows_card_actions()
+    if hold {
+      handoff_origin.v = origin_id()
+      sb.rail_popup_handoff.set(true)
       (sb.invoke)("setSidebarTransientOpen", "{\"open\":true}")
+    }
+    do_close()
+    then_open()
+    if hold {
+      handoff_origin.v = 0
+      sb.rail_popup_handoff.set(false)
     }
   }
   // (a row that opens a field in the sidebar: the keys are this window's, the host's to send there as it closes)
-  let field_close = Some(fn() {
-    keep_rail_card_open()
-    if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.field_close()) }
+  let field_close = Some(fn(then_open : () -> Unit) {
+    handoff_rail_card(fn() {
+      if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.field_close()) }
+    }, then_open)
   })
   // Re-install the combined keymap whenever a native `app` popup opens on this reused overlay root:
   // `shell_frame.pion` overwrites `tree.keymap` when the Omnibox mounts, so we re-apply both `PopupAppMenu`
@@ -413,9 +427,8 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
         close_menu=Some(fn() { close("action") }),
         action_store~,
         field_close~,
-        panel_close=Some(fn() {
-          keep_rail_card_open()
-          close("action")
+        panel_close=Some(fn(then_open : () -> Unit) {
+          handoff_rail_card(fn() { close("action") }, then_open)
         }),
       )
       build_download_menu_rows(body, root, store, kind_by, target_by,
