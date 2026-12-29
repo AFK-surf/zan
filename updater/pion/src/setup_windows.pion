@@ -203,8 +203,7 @@ fn setup_windows_engine[Info](
     retire: fn() -> Result[Unit, String] { setup_retire(w, exe, root, win_result(host.system_directory())?, machine) },
     open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] { setup_windows_shell(w, host, e) },
     grant: fn(stage : String) -> Result[Unit, String] {
-      let tool = path_join(win_result(host.system_directory())?, "icacls.exe")
-      win_grant_with_tool(w, stage, tool)?
+      win_grant_sandbox(w, stage)?
       if machine { win_result(win_ops::verify_dir_security(stage, win_ops::AdminAclPolicy::NonAdminReadExec))? }
       Ok(())
     },

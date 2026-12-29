@@ -175,10 +175,9 @@ fn machine_install_root_file(w : World, src : String, dst : String) -> Result[Un
   io_result(closed)
 }
 
-// The elevated updater must not resolve icacls through the user's PATH or
-// SystemRoot. Use the machine registry and verify the tool and its parents.
+// Grant AppContainer RX permissions in-process via advapi32.dll (zero icacls.exe subprocess).
 fn machine_grant_sandbox(w : World, dir : String) -> Result[Unit, String] {
-  win_grant_with_tool(w, dir, machine_system_tool("icacls.exe")?)
+  win_grant_sandbox(w, dir)
 }
 
 fn machine_system_tool(name : String) -> Result[String, String] {

@@ -281,3 +281,11 @@ test "Windows stale staging cleanup respects held locks and recoverable backups"
   }
   let _ = fs::remove_all(w, root)
 }
+
+test "Windows win_grant_sandbox applies AppContainer RX permissions in-process without icacls" (w : World) {
+  if !os::is_windows() { return }
+  let root = mk_tmp(w, "native-acl-grant")
+  write_fake(w, path_join(root, "chrome.exe"), "browser")
+  must_ok(win_grant_sandbox(w, root))
+  let _ = fs::remove_all(w, root)
+}

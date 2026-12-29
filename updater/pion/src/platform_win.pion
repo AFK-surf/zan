@@ -158,20 +158,8 @@ fn win_tree_matches(w : World, dir : String, expected : String) -> Bool {
   scan_bundle_tree(w, dir, "win32-x64") is Ok(tree) && tree.sha256 == expected
 }
 
-fn win_system_tool(w : World, name : String) -> Result[String, String] {
-  let root = env_get(w, "SystemRoot").unwrap_or("")
-  if !win_absolute(root) { return Err("missing Windows system directory") }
-  Ok(path_join(root, "System32/" + name + ".exe"))
-}
-
-fn win_grant_sandbox(w : World, dir : String) -> Result[Unit, String] {
-  win_grant_with_tool(w, dir, win_system_tool(w, "icacls")?)
-}
-
-fn win_grant_with_tool(w : World, dir : String, tool : String) -> Result[Unit, String] {
-  let _ = run_updater_tool(w, [tool, dir,
-    "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/grant", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"])?
-  Ok(())
+fn win_grant_sandbox(_w : World, dir : String) -> Result[Unit, String] {
+  win_result(win_ops::grant_app_container_read_exec(dir))
 }
 
 fn win_refresh_shortcuts(w : World, root : String, dir : String, version : String, reg : SetupRegistry) -> Bool {
