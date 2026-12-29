@@ -50,7 +50,9 @@ fn pin_rename_close(store : SidebarStore, keep~ : Bool) -> Bool {
   r.at.set([])
   r.name.let_go()
   if keep && name != r.was.v {
-    (store.invoke)("renamePinnedTab", json_obj_int_str(id, "name", name))
+    if store.resolve_live_tab_id_opt(id) is Some(live_id) {
+      (store.invoke)("renamePinnedTab", json_obj_int_str(live_id, "name", name))
+    }
   }
   true
 }
@@ -58,10 +60,12 @@ fn pin_rename_close(store : SidebarStore, keep~ : Bool) -> Bool {
 fn zan_pinned_row(store : SidebarStore) -> shell_ui::ShellPinnedRow {
   shell_ui::ShellPinnedRow::{
     home: fn(id) {
-      if zan_parse_int_opt(id) is Some(tid) && store.tab_signals.get(tid) is Some(sig) { tab_pin_home(sig.get()) } else { "" }
+      if zan_parse_int_opt(id) is Some(tid) && store.list_view.tab_signals.get(tid) is Some(sig) { tab_pin_home(sig.get()) } else { "" }
     },
     go_home: fn(id) {
-      if zan_parse_int_opt(id) is Some(tid) { (store.invoke)("resetPinnedTab", json_obj_int("id", tid)) }
+      if zan_parse_int_opt(id) is Some(raw_tid) && store.resolve_live_tab_id_opt(raw_tid) is Some(tid) {
+        (store.invoke)("resetPinnedTab", json_obj_int("id", tid))
+      }
     },
     renaming: fn(id) { zan_parse_int_opt(id) is Some(tid) && store.pin_rename.at.has(tid) },
     rename: fn(at) {

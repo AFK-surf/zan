@@ -82,10 +82,96 @@ let drm_containers_by_wid : Map[Int, DrmContainer] = Map::new()
 let space_tips_by_wid : Map[Int, signals::Signal[SpaceTipState]] = Map::new()
 let download_flights_by_wid : Map[Int, DownloadFlightSurface] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
+let sidebar_wids : Map[Int, Bool] = Map::new()
+// Authoritative SidebarStore state always updates synchronously in arrival order; only the sidebar tab/folder
+// presentation mirror (`store.list_view`) waits for the surface's `on_before_frame` so Chromium host stalls and
+// stale pointer/key `event_ms` never burn animation time before Frame 1.
+let pending_list_wids : Map[Int, Bool] = Map::new()
+let pending_list_hook : signals::Ref[Int] = signals::ref_new(0)
 // A Peek rail's lease, per id: its host's token (1 to 2147483647), bound as it is attached (every push must carry
 // it). Its first frame its host learns from Invar itself (zan_invar_request_presented).
 let rail_leases_by_wid : Map[Int, Int] = Map::new()
 let surface_hooks_installed : signals::Ref[Bool] = signals::ref_new(false)
+
+fn untrack_pending_list_wid(wid : Int) -> Unit {
+  pending_list_wids.remove(wid)
+  if pending_list_wids.is_empty() && pending_list_hook.v != 0 {
+    ui::remove_before_frame(pending_list_hook.v)
+    pending_list_hook.v = 0
+  }
+}
+
+fn clear_pending_list(wid : Int) -> Unit {
+  untrack_pending_list_wid(wid)
+  match stores_by_wid.get(wid) {
+    Some(store) => {
+      store.list_view.dirty.v = false
+      store.list_view.queued_at.v = -1.0
+    }
+    None => ()
+  }
+}
+
+fn ensure_pending_list_hook() -> Unit {
+  if pending_list_hook.v != 0 {
+    return
+  }
+  pending_list_hook.v = ui::on_before_frame(fn() -> Unit {
+    flush_pending_list_view(ui::current_window_id())
+  })
+}
+
+fn flush_pending_list_view(wid : Int) -> Unit {
+  if !pending_list_wids.contains(wid) {
+    return
+  }
+  untrack_pending_list_wid(wid)
+  guard stores_by_wid.get(wid) is Some(store) else { return }
+  store.sync_list_view(hostapi::now())
+}
+
+fn sidebar_snapshot_hidden(snap : SidebarSnapshot) -> Bool {
+  snap.sidebar_presentation == "hidden" ||
+    (snap.sidebar_presentation == "" && snap.sidebar_width == 0)
+}
+
+fn sidebar_list_should_defer(
+  surface_id : Int,
+  store : SidebarStore,
+  snap : SidebarSnapshot,
+) -> Bool {
+  if !sidebar_wids.contains(surface_id) || !store.has_applied_snapshot.v || !store.list_view.bound.v {
+    return false
+  }
+  if sidebar_snapshot_hidden(snap) {
+    return false
+  }
+  if store.split_ahead_of.v is Some(_) {
+    return false
+  }
+  let prev = store.snapshot.untracked()
+  let wid = if snap.window_id != "" { snap.window_id } else { prev.window_id }
+  if shell_ui::shell_tab_rows_has_pending_commit(window_id=wid) {
+    return false
+  }
+  let prev_profile_id = store.active_profile_id.untracked()
+  let profile_changed = prev_profile_id != "" && snap.active_profile_id != prev_profile_id
+  let same_space = prev.active_profile_id == snap.active_profile_id &&
+    prev.active_space_id == snap.active_space_id &&
+    zan_effective_space_id(snap) == store.last_effective_space_id.v
+  if profile_changed || !same_space || snap.is_off_the_record != prev.is_off_the_record {
+    return false
+  }
+  if ui::reduced_motion() || ui::view_tree() is None {
+    return false
+  }
+  if store.list_view.dirty.v {
+    return true
+  }
+  snapshot_tabs_come_or_go(true, prev, snap) ||
+    snapshot_folders_fold(prev.folders, snap.folders) ||
+    snapshot_kept_tab_changes(prev, snap)
+}
 
 ///| Everything routed to id `wid` let go of: on its detach, when Invar closes it, and before an attach takes the id.
 fn forget_surface(wid : Int) -> Unit {
@@ -96,6 +182,8 @@ fn forget_surface(wid : Int) -> Unit {
     }
     None => ()
   }
+  sidebar_wids.remove(wid)
+  clear_pending_list(wid)
   stores_by_wid.remove(wid)
   toasts_by_wid.remove(wid)
   page_menus_by_wid.remove(wid)
@@ -512,6 +600,9 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     }
     return
   }
+  if kind != "overlay" && kind != "ntp" {
+    sidebar_wids[wid] = true
+  }
   if !stores_by_wid.contains(wid) {
     stores_by_wid[wid] = SidebarStore::new(
       wid,
@@ -722,7 +813,32 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
           ui::in_window(surface_id, fn() -> Unit { store.tell_pane_drag(told) })
         SnapshotPacket::FullSnapshot(snap) =>
           ui::in_window(surface_id, fn() -> Unit {
-            store.apply_snapshot(snap)
+            if snap.popup_surface is None && store.superseded_overlay_close(snap.overlay) {
+              return
+            }
+            if sidebar_list_should_defer(surface_id, store, snap) {
+              let now_ms = hostapi::now()
+              if store.list_view.is_stale(now_ms) {
+                store.sync_list_view(now_ms, allow_transition=false)
+              }
+              store.list_view.dirty.v = true
+              if store.list_view.queued_at.v < 0.0 {
+                store.list_view.queued_at.v = now_ms
+              }
+              pending_list_wids[surface_id] = true
+              ensure_pending_list_hook()
+              hostapi::request_frame_here()
+              store.apply_snapshot_authoritative(snap)
+            } else {
+              let stale = store.list_view.is_stale(hostapi::now())
+              let snap_hidden = sidebar_wids.contains(surface_id) && sidebar_snapshot_hidden(snap)
+              untrack_pending_list_wid(surface_id)
+              if stale || snap_hidden {
+                store.apply_snapshot_at_once(snap)
+              } else {
+                store.apply_snapshot(snap)
+              }
+            }
           })
         SnapshotPacket::Invalid => ()
       }

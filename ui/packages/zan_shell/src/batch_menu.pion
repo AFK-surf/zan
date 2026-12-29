@@ -29,6 +29,85 @@ fn batch_target_of(snap : SidebarSnapshot, ids : Array[String]) -> String {
   json::to_string(BatchTargetWire::{ w: snap.window_id, p: snap.active_profile_id, s: zan_effective_space_id(snap), ids: ids.join(",") })
 }
 
+///| Builds a lookup of folders listed in the authoritative active Space.
+fn batch_listed_folders(store : SidebarStore, snap : SidebarSnapshot) -> Map[String, FolderItem] {
+  let listed : Map[String, Bool] = Map::new()
+  for fid in store.folder_ids.untracked() {
+    listed.set(fid, true)
+  }
+  let by_id : Map[String, FolderItem] = Map::new()
+  for f in snap.folders {
+    if listed.contains(f.id) {
+      by_id.set(f.id, f)
+    }
+  }
+  by_id
+}
+
+///| True when `fid` or any ancestor folder in the active Space is collapsed (matching `shell_root_most_collapsed_ancestor`).
+fn batch_folder_has_collapsed_ancestor(by_id : Map[String, FolderItem], fid : String) -> Bool {
+  if fid == "" {
+    return false
+  }
+  let seen : Array[String] = []
+  let mut cur = fid
+  let mut steps = 0
+  while cur != "" && steps < 16 && !seen.contains(cur) {
+    seen.push(cur)
+    match by_id.get(cur) {
+      Some(f) => {
+        if f.collapsed {
+          return true
+        }
+        cur = f.parent_id
+      }
+      None => break
+    }
+    steps += 1
+  }
+  false
+}
+
+///| Shared authoritative selectability check for a single tab in `snap` (visible in the active Space and not hidden
+///| under a collapsed folder or collapsed ancestor, preserving the active tab and its split partner).
+fn batch_tab_selectable(
+  store : SidebarStore,
+  snap : SidebarSnapshot,
+  folders : Map[String, FolderItem],
+  drawn : Map[String, Map[Int, Bool]],
+  tid : Int,
+) -> Option[TabItem] {
+  guard store.visible_tab_set.v.contains(tid) && store.tabs_by_id.v.get(tid) is Some(t) else { return None }
+  if t.folder_id != "" && batch_folder_has_collapsed_ancestor(folders, t.folder_id) {
+    let shown = match drawn.get(t.folder_id) {
+      Some(m) => m
+      None => {
+        let m = batch_collapsed_drawn(store, t.folder_id, snap.active_tab_id)
+        drawn.set(t.folder_id, m)
+        m
+      }
+    }
+    if !shown.contains(tid) {
+      return None
+    }
+  }
+  Some(t)
+}
+
+///| Filters `ids` to tabs currently selectable in the authoritative active Space (visible and not hidden inside
+///| a collapsed folder or collapsed ancestor), sharing the exact rules enforced by `batch_verify`.
+fn batch_live_selectable_ids(store : SidebarStore, snap : SidebarSnapshot, ids : Array[String]) -> Array[String] {
+  let folders = batch_listed_folders(store, snap)
+  let drawn : Map[String, Map[Int, Bool]] = Map::new()
+  let out : Array[String] = []
+  for sid in ids {
+    if parse_tab_id_str(sid) is Some(tid) && batch_tab_selectable(store, snap, folders, drawn, tid) is Some(_) {
+      out.push(sid)
+    }
+  }
+  out
+}
+
 ///| A batch target read back; None when it is not one, or holds fewer than two distinct tab ids.
 pub fn parse_batch_target(raw : String) -> Option[BatchTarget] {
   match json::parse(raw) {
@@ -55,39 +134,20 @@ fn batch_target_ids(raw : String) -> String {
 
 ///| The tabs a batch acts on, in its order, when every one of them still is what was selected: the same window,
 ///| Profile and Space, and each a tab of that Space drawn in the sidebar now (not gone, not moved to another Space,
-///| not folded away in a collapsed folder). Any one short, and None: a batch never runs on what is left of it.
+///| not folded away in a collapsed folder or collapsed ancestor). Any one short, and None: a batch never runs on what is left of it.
 pub fn batch_verify(store : SidebarStore, snap : SidebarSnapshot, raw : String) -> Option[Array[TabItem]] {
   guard parse_batch_target(raw) is Some(bt) else { return None }
   if snap.window_id != bt.window || snap.active_profile_id != bt.profile || zan_effective_space_id(snap) != bt.space {
     return None
   }
-  // (only the folders the sidebar lists in this Space fold anything away: a tab still naming a folder of another Space
-  // is drawn in Today or Pinned, model.pion)
-  let listed : Map[String, Bool] = Map::new()
-  for fid in store.folder_ids.untracked() {
-    listed.set(fid, true)
-  }
-  let collapsed : Map[String, Bool] = Map::new()
-  for f in snap.folders {
-    if f.collapsed && listed.contains(f.id) { collapsed.set(f.id, true) }
-  }
-  // (what a collapsed folder still draws, worked out once per folder the batch reaches)
+  let folders = batch_listed_folders(store, snap)
   let drawn : Map[String, Map[Int, Bool]] = Map::new()
   let out : Array[TabItem] = []
   for tid in bt.ids {
-    guard store.visible_tab_set.v.contains(tid) && store.tabs_by_id.v.get(tid) is Some(t) else { return None }
-    if t.folder_id != "" && collapsed.contains(t.folder_id) {
-      let shown = match drawn.get(t.folder_id) {
-        Some(m) => m
-        None => {
-          let m = batch_collapsed_drawn(store, t.folder_id, snap.active_tab_id)
-          drawn.set(t.folder_id, m)
-          m
-        }
-      }
-      if !shown.contains(tid) { return None }
+    match batch_tab_selectable(store, snap, folders, drawn, tid) {
+      Some(t) => out.push(t)
+      None => return None
     }
-    out.push(t)
   }
   Some(out)
 }

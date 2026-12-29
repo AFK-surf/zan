@@ -416,6 +416,7 @@ pub fn zan_store_to_shell_model(
   exclusive : () -> shell_ui::ExclusiveState,
   omnibox_field : ui::Field,
   omnibox_suggest : () -> proto::OmniSuggestState,
+  use_list_view~ : Bool = false,
 ) -> shell_ui::ShellModel {
   let active_url_fn = fn() -> String {
     let u = store.active_url.get()
@@ -513,10 +514,26 @@ pub fn zan_store_to_shell_model(
     }
     out
   }
+  let lv_folder_ids = if use_list_view { store.list_view.folder_ids } else { store.folder_ids }
+  let lv_folder_signals = if use_list_view { store.list_view.folder_signals } else { store.folder_signals }
+  let lv_folder_item_signals = if use_list_view { store.list_view.folder_item_signals } else { store.folder_item_signals }
+  let lv_pinned_ids = if use_list_view { store.list_view.pinned_ids } else { store.pinned_ids }
+  let lv_unpinned_ids = if use_list_view { store.list_view.unpinned_ids } else { store.unpinned_ids }
+  let lv_visible_tab_ids = if use_list_view { store.list_view.visible_tab_ids } else { store.visible_tab_ids }
+  let lv_active_tab_id = if use_list_view { store.list_view.active_tab_id } else { store.active_tab_id }
+  let lv_folder_signal = fn(fid : String) -> signals::Signal[FolderItem] {
+    if use_list_view { store.list_view.folder_signal(fid) } else { store.folder_signal(fid) }
+  }
+  let lv_folder_tabs_signal = fn(fid : String) -> signals::Signal[Array[Int]] {
+    if use_list_view { store.list_view.folder_tabs_signal(fid) } else { store.folder_tabs_signal(fid) }
+  }
+  let lv_tab_signal = fn(tid : Int) -> signals::Signal[TabItem] {
+    if use_list_view { store.list_view.tab_signal(tid) } else { store.tab_signal(tid) }
+  }
   let folders_fn = fn() -> Array[shell_ui::ShellFolderItem] {
     let out : Array[shell_ui::ShellFolderItem] = []
-    for fid in store.folder_ids.get() {
-      let fl = store.folder_signal(fid).get()
+    for fid in lv_folder_ids.get() {
+      let fl = lv_folder_signal(fid).get()
       out.push(shell_ui::ShellFolderItem::{
         id: fl.id,
         name: fl.name,
@@ -530,7 +547,7 @@ pub fn zan_store_to_shell_model(
     if fid == "" {
       return None
     }
-    match store.folder_signals.get(fid) {
+    match lv_folder_signals.get(fid) {
       Some(sig) => {
         let fl = sig.get()
         if fl.id != fid {
@@ -547,14 +564,14 @@ pub fn zan_store_to_shell_model(
     }
   }
   let active_tab_id_fn = fn() -> String {
-    let tid = store.active_tab_id.get()
+    let tid = lv_active_tab_id.get()
     if tid >= 0 { tid.to_string() } else { "" }
   }
   let pinned_tabs_fn = fn() -> Array[shell_ui::ShellTabItem] {
     let eff_space = eff_space_fn()
     let out : Array[shell_ui::ShellTabItem] = []
-    for tid in store.pinned_ids.get() {
-      let t = store.tab_signal(tid).get()
+    for tid in lv_pinned_ids.get() {
+      let t = lv_tab_signal(tid).get()
       out.push(shell_ui::ShellTabItem::{
         id: t.id.to_string(),
         title: tab_display_title(t),
@@ -576,18 +593,18 @@ pub fn zan_store_to_shell_model(
   }
   let folder_tabs_fn = fn(fid : String) -> Array[shell_ui::ShellTabItem] {
     let eff_space = eff_space_fn()
-    let fl = match store.folder_signals.get(fid) {
+    let fl = match lv_folder_signals.get(fid) {
       Some(sig) => sig.get()
       None => return []
     }
     let live_tabs : Array[TabItem] = []
-    for tid in store.folder_tabs_signal(fid).get() {
-      live_tabs.push(store.tab_signal(tid).get())
+    for tid in lv_folder_tabs_signal(fid).get() {
+      live_tabs.push(lv_tab_signal(tid).get())
     }
     zan_merge_folder_tabs(fid, eff_space, live_tabs, fl.items, -1, true)
   }
   let today_tab_ids_fn = fn() -> Array[String] {
-    let tids = store.unpinned_ids.get()
+    let tids = lv_unpinned_ids.get()
     let out : Array[String] = []
     for tid in tids {
       out.push(tid.to_string())
@@ -598,7 +615,7 @@ pub fn zan_store_to_shell_model(
     if id_str.starts_with("fitem:") {
       match zan_parse_folder_item_id(id_str) {
         Some((fid, _cid)) =>
-          match store.folder_item_signals.get(id_str) {
+          match lv_folder_item_signals.get(id_str) {
             Some(sig) => {
               let ci = sig.get()
               return Some(shell_ui::ShellTabItem::{
@@ -625,10 +642,10 @@ pub fn zan_store_to_shell_model(
     }
     match zan_parse_int_opt(id_str) {
       Some(tid) => {
-        if !store.visible_tab_ids.has(tid) {
+        if !lv_visible_tab_ids.has(tid) {
           return None
         }
-        let t = store.tab_signal(tid).get()
+        let t = lv_tab_signal(tid).get()
         if t.id != tid {
           return None
         }
@@ -658,11 +675,11 @@ pub fn zan_store_to_shell_model(
   }
   let tabs_fn = fn() -> Array[shell_ui::ShellTabItem] {
     let eff_space = eff_space_fn()
-    let active_tid = store.active_tab_id.get()
+    let active_tid = lv_active_tab_id.get()
     let out : Array[shell_ui::ShellTabItem] = []
     // 1. Live pinned tabs (outside folders).
-    for tid in store.pinned_ids.get() {
-      let t = store.tab_signal(tid).get()
+    for tid in lv_pinned_ids.get() {
+      let t = lv_tab_signal(tid).get()
       out.push(shell_ui::ShellTabItem::{
         id: t.id.to_string(),
         title: tab_display_title(t),
@@ -681,19 +698,19 @@ pub fn zan_store_to_shell_model(
       })
     }
     // 2. Folder live tabs + saved folder bookmark children (unloaded pinned entries).
-    for fid in store.folder_ids.get() {
-      let fl = store.folder_signal(fid).get()
+    for fid in lv_folder_ids.get() {
+      let fl = lv_folder_signal(fid).get()
       let live_tabs : Array[TabItem] = []
-      for tid in store.folder_tabs_signal(fid).get() {
-        live_tabs.push(store.tab_signal(tid).get())
+      for tid in lv_folder_tabs_signal(fid).get() {
+        live_tabs.push(lv_tab_signal(tid).get())
       }
       for it in zan_merge_folder_tabs(fid, eff_space, live_tabs, fl.items, active_tid, true) {
         out.push(it)
       }
     }
     // 3. Today (unpinned) live tabs.
-    for tid in store.unpinned_ids.get() {
-      let t = store.tab_signal(tid).get()
+    for tid in lv_unpinned_ids.get() {
+      let t = lv_tab_signal(tid).get()
       out.push(shell_ui::ShellTabItem::{
         id: t.id.to_string(),
         title: tab_display_title(t),
@@ -855,26 +872,38 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
         zan_invoke_open_folder_item(store, fid, u, "")
       } else {
         match zan_parse_int_opt(id_str) {
-          Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
+          Some(raw_tid) =>
+            match store.resolve_live_tab_id_opt(raw_tid) {
+              Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
+              None => ()
+            }
           None => ()
         }
       }
     }
     shell_ui::ShellIntent::CloseTab(id_str) => {
       match zan_parse_int_opt(id_str) {
-        Some(tid) => (store.invoke)("closeTab", json_obj_int("id", tid))
+        Some(raw_tid) =>
+          match store.resolve_live_tab_id_opt(raw_tid) {
+            Some(tid) => (store.invoke)("closeTab", json_obj_int("id", tid))
+            None => ()
+          }
         None => ()
       }
     }
     shell_ui::ShellIntent::ToggleTabMute(id_str) => {
       match zan_parse_int_opt(id_str) {
-        Some(tid) => {
-          let cur_muted = match store.tab_by_id(tid) {
-            Some(t) => t.muted
-            None => false
+        Some(raw_tid) =>
+          match store.resolve_live_tab_id_opt(raw_tid) {
+            Some(tid) => {
+              let cur_muted = match store.tab_by_id(tid) {
+                Some(t) => t.muted
+                None => false
+              }
+              (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", !cur_muted))
+            }
+            None => ()
           }
-          (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", !cur_muted))
-        }
         None => ()
       }
     }
@@ -912,88 +941,111 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
       zan_move_favorite(store, id_str.slice(4, id_str.length()), container, before)
     shell_ui::ShellIntent::MoveTab(id_str, container, before) => {
       match zan_parse_int_opt(id_str) {
-        Some(tid) => {
-          let snap = store.snapshot.untracked()
-          let eff_sp = zan_effective_space_id(snap)
-          let (cur_folder_id, was_pinned) = match store.tab_by_id(tid) {
-            Some(t) => (t.folder_id, t.pinned)
-            None => ("", false)
+        Some(raw_tid) =>
+          match store.resolve_live_tab_id_opt(raw_tid) {
+            Some(tid) => {
+              let snap = store.snapshot.untracked()
+              let eff_sp = zan_effective_space_id(snap)
+              let (cur_folder_id, was_pinned) = match store.tab_by_id(tid) {
+                Some(t) => (t.folder_id, t.pinned)
+                None => ("", false)
+              }
+              let in_folder = cur_folder_id != ""
+              let before_tid = match zan_parse_int_opt(before) {
+                Some(bid) => Some(store.resolve_live_tab_id(bid))
+                None => None
+              }
+              let before_live = match before_tid {
+                Some(bid) => store.tabs_by_id.v.contains(bid)
+                None => true
+              }
+              if container != proto::TAB_DROP_FAVORITES && zan_tab_in_pair(snap, tid) {
+                let to_folder = container.starts_with(proto::TAB_DROP_FOLDER) && container.length() > proto::TAB_DROP_FOLDER.length()
+                if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY || to_folder {
+                  if before_live {
+                    store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=true))
+                  }
+                  store.call_ahead("unsplitTab", zan_unsplit_args(snap, tid, container, before_tid, in_folder, eff_sp))
+                }
+              } else if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY {
+                let to_pinned = container == proto::TAB_DROP_PINNED
+                // (where it goes in the strip: before a tab, else the end of Pinned or of the strip)
+                let place = match before_tid {
+                  Some(bid) if bid != tid => Some(json_obj_move_tab_before(tid, bid))
+                  _ => {
+                    let (end, after) = zan_strip_end(snap, eff_sp, to_pinned)
+                    if end >= 0 { Some(json_obj_move_tab_index(tid, end, after~)) } else { None }
+                  }
+                }
+                // A move within its own list is one call, drawn ahead of the host; one across lists (out of a folder, into
+                // or out of Pinned) is several, each answered by a snapshot of its own, so it is drawn as they come.
+                if !in_folder && was_pinned == to_pinned {
+                  if place is Some(args) {
+                    if before_live {
+                      store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=false))
+                    }
+                    store.call_ahead("moveTab", args)
+                  }
+                } else {
+                  if in_folder {
+                    (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
+                  }
+                  if was_pinned != to_pinned || in_folder {
+                    (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", to_pinned))
+                  }
+                  if place is Some(args) {
+                    (store.invoke)("moveTab", args)
+                  }
+                }
+              } else if container == proto::TAB_DROP_FAVORITES {
+                match store.tab_by_id(tid) {
+                  Some(t) if t.url != "" =>
+                    (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id, before~))
+                  _ => ()
+                }
+              } else if container.starts_with(proto::TAB_DROP_FOLDER) {
+                let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
+                if fid != "" && cur_folder_id != fid {
+                  store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=false))
+                  if !was_pinned {
+                    store.pending_folder_pin_call.v = Some((fid, [tid]))
+                  }
+                  store.call_ahead("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
+                  store.pending_folder_pin_call.v = None
+                }
+              }
+            }
+            None => ()
           }
-          let in_folder = cur_folder_id != ""
-          let before_tid = zan_parse_int_opt(before)
-          if container != proto::TAB_DROP_FAVORITES && zan_tab_in_pair(snap, tid) {
-            let to_folder = container.starts_with(proto::TAB_DROP_FOLDER) && container.length() > proto::TAB_DROP_FOLDER.length()
-            if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY || to_folder {
-              store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=true))
-              store.call_ahead("unsplitTab", zan_unsplit_args(snap, tid, container, before_tid, in_folder, eff_sp))
-            }
-          } else if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY {
-            let to_pinned = container == proto::TAB_DROP_PINNED
-            // (where it goes in the strip: before a tab, else the end of Pinned or of the strip)
-            let place = match before_tid {
-              Some(bid) if bid != tid => Some(json_obj_move_tab_before(tid, bid))
-              _ => {
-                let (end, after) = zan_strip_end(snap, eff_sp, to_pinned)
-                if end >= 0 { Some(json_obj_move_tab_index(tid, end, after~)) } else { None }
-              }
-            }
-            // A move within its own list is one call, drawn ahead of the host; one across lists (out of a folder, into
-            // or out of Pinned) is several, each answered by a snapshot of its own, so it is drawn as they come.
-            if !in_folder && was_pinned == to_pinned {
-              if place is Some(args) {
-                store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=false))
-                store.call_ahead("moveTab", args)
-              }
-            } else {
-              if in_folder {
-                (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
-              }
-              if was_pinned != to_pinned || in_folder {
-                (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", to_pinned))
-              }
-              if place is Some(args) {
-                (store.invoke)("moveTab", args)
-              }
-            }
-          } else if container == proto::TAB_DROP_FAVORITES {
-            match store.tab_by_id(tid) {
-              Some(t) if t.url != "" =>
-                (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id, before~))
-              _ => ()
-            }
-          } else if container.starts_with(proto::TAB_DROP_FOLDER) {
-            let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
-            if fid != "" && cur_folder_id != fid {
-              store.draw_ahead(zan_tabs_moved(snap.tabs, tid, container, before_tid, unsplit=false))
-              if !was_pinned {
-                store.pending_folder_pin_call.v = Some((fid, [tid]))
-              }
-              store.call_ahead("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
-              store.pending_folder_pin_call.v = None
-            }
-          }
-        }
         None => ()
       }
     }
     shell_ui::ShellIntent::PairSplitTabs(src, dst, side) =>
       match (zan_parse_int_opt(src), zan_parse_int_opt(dst)) {
-        (Some(a), Some(b)) if a != b =>
-          match zan_tabs_paired(store.snapshot.untracked().tabs, a, b, side == "left") {
-            Some(tabs) => {
-              store.draw_ahead(tabs)
-              store.call_ahead("pairSplitTabs", json_obj_pair_split(a, b, side))
-            }
-            None => ()
+        (Some(raw_a), Some(raw_b)) =>
+          match (store.resolve_live_tab_id_opt(raw_a), store.resolve_live_tab_id_opt(raw_b)) {
+            (Some(a), Some(b)) if a != b =>
+              match zan_tabs_paired(store.snapshot.untracked().tabs, a, b, side == "left") {
+                Some(tabs) => {
+                  store.draw_ahead(tabs)
+                  store.call_ahead("pairSplitTabs", json_obj_pair_split(a, b, side))
+                }
+                None => ()
+              }
+            _ => ()
           }
         _ => ()
       }
     shell_ui::ShellIntent::SwapSplitTab(id_str) =>
       match zan_parse_int_opt(id_str) {
-        Some(tid) => {
-          store.draw_ahead(zan_tabs_swapped(store.snapshot.untracked().tabs, tid))
-          store.call_ahead("swapSplitPanes", json_obj_int("id", tid))
-        }
+        Some(raw_tid) =>
+          match store.resolve_live_tab_id_opt(raw_tid) {
+            Some(tid) => {
+              store.draw_ahead(zan_tabs_swapped(store.snapshot.untracked().tabs, tid))
+              store.call_ahead("swapSplitPanes", json_obj_int("id", tid))
+            }
+            None => ()
+          }
         None => ()
       }
     shell_ui::ShellIntent::PaneDragDropped(leaves) =>
@@ -1002,48 +1054,135 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
       (store.invoke)("paneDragDropped", "{\"leaves\":false,\"refused\":true}")
     shell_ui::ShellIntent::TabDragExternal(id_str, phase, geom) => {
       if phase == "cancel" {
+        let was_live = store.external_drag_live.v
         store.external_drag_epoch.v += 1
         store.external_drag_zone.v = ""
         store.external_card_shown.set(false)
-        (store.invoke)("tabDragUpdate", json_obj_tab_drag_cancel())
+        store.reset_external_drag()
+        if was_live {
+          (store.invoke)("tabDragUpdate", json_obj_tab_drag_cancel())
+        }
       } else {
+        let was_live = store.external_drag_live.v
         let wire_phase = if phase == "prepare" {
           store.external_drag_epoch.v += 1
           store.external_drag_zone.v = ""
           store.external_card_shown.set(false)
+          store.external_drag_last_tid.v = -1
+          store.clear_external_drag_handoff()
           "prepare"
         } else if phase == "start" {
           store.external_drag_epoch.v += 1
           store.external_drag_zone.v = ""
           store.external_card_shown.set(false)
+          store.clear_external_drag_handoff()
+          if !was_live {
+            store.external_drag_last_tid.v = -1
+          }
           "move"
         } else {
           if phase == "drop" {
             store.external_drag_epoch.v += 1
             store.external_drag_zone.v = ""
             store.external_card_shown.set(false)
+            store.clear_external_drag_handoff()
           }
           phase
         }
+        if geom.row_w > 0.0 && geom.row_h > 0.0 {
+          store.external_drag_last_geom.v = geom
+        }
         let fav = if id_str.starts_with("fav:") { store.favorite_by_id(id_str.slice(4, id_str.length())) } else { None }
-        // (a Favorite goes as its tab, open here; else by its own id)
-        let drag_tid = match fav {
+        // (a Favorite goes as its tab, open here; else by its own id resolved to its live authoritative session)
+        let raw_drag_tid = match fav {
           Some(f) => if f.tab_id >= 0 { Some(f.tab_id) } else { None }
           None => zan_parse_int_opt(id_str)
         }
+        let drag_tid = match raw_drag_tid {
+          Some(raw_tid) => store.resolve_live_tab_id_opt(raw_tid)
+          None => None
+        }
         if fav is Some(f) && drag_tid is None {
-          (store.invoke)("tabDragUpdate", json_obj_tab_drag_favorite(wire_phase, f.id, geom))
+          let need_handoff = (wire_phase == "prepare" || wire_phase == "move") && store.external_drag_last_tid.v != -2
+          let base_fav_geom = if geom.row_w > 0.0 && geom.row_h > 0.0 {
+            geom
+          } else if need_handoff && store.external_drag_last_geom.v.row_w > 0.0 && store.external_drag_last_geom.v.row_h > 0.0 {
+            store.external_drag_last_geom.v
+          } else {
+            geom
+          }
+          let fav_geom = if base_fav_geom.row_w > 0.0 && base_fav_geom.row_h > 0.0 {
+            shell_ui::TabDragExtGeometry::{ ..base_fav_geom, active: false, half: false, discarded: false }
+          } else {
+            base_fav_geom
+          }
+          if wire_phase == "drop" {
+            store.reset_external_drag()
+          } else {
+            store.external_drag_live.v = true
+            if (wire_phase == "prepare" || wire_phase == "move") && fav_geom.row_w > 0.0 && fav_geom.row_h > 0.0 {
+              if wire_phase == "prepare" || (phase == "start" && !was_live) {
+                store.external_drag_last_tid.v = -2
+                store.clear_external_drag_handoff()
+              } else if need_handoff {
+                store.external_drag_last_tid.v = -1
+                store.external_drag_handoff_calling.v = -2
+              }
+            }
+          }
+          (store.invoke)("tabDragUpdate", json_obj_tab_drag_favorite(wire_phase, f.id, fav_geom))
+          store.external_drag_handoff_calling.v = -1
         }
         match drag_tid {
           Some(tid) => {
-            let payload = if (wire_phase == "prepare" || wire_phase == "move") && geom.row_w > 0.0 && geom.row_h > 0.0 {
-              json_obj_tab_drag_geometry(wire_phase, tid, geom)
+            let need_handoff = (wire_phase == "prepare" || wire_phase == "move") && tid != store.external_drag_last_tid.v
+            let base_geom = if geom.row_w > 0.0 && geom.row_h > 0.0 {
+              geom
+            } else if need_handoff && store.external_drag_last_geom.v.row_w > 0.0 && store.external_drag_last_geom.v.row_h > 0.0 {
+              store.external_drag_last_geom.v
+            } else {
+              geom
+            }
+            let eff_geom = if base_geom.row_w > 0.0 && base_geom.row_h > 0.0 {
+              match store.tab_by_id(tid) {
+                Some(t) => shell_ui::TabDragExtGeometry::{
+                  ..base_geom,
+                  active: store.active_tab_id.untracked() == tid,
+                  half: t.split_id != "",
+                  discarded: t.discarded,
+                }
+                None => base_geom
+              }
+            } else {
+              base_geom
+            }
+            let payload = if (wire_phase == "prepare" || wire_phase == "move") && eff_geom.row_w > 0.0 && eff_geom.row_h > 0.0 {
+              if wire_phase == "prepare" || (phase == "start" && !was_live) {
+                store.external_drag_last_tid.v = tid
+                store.clear_external_drag_handoff()
+              } else if need_handoff {
+                store.external_drag_last_tid.v = -1
+                store.external_drag_handoff_calling.v = tid
+              }
+              json_obj_tab_drag_geometry(wire_phase, tid, eff_geom)
             } else {
               json_obj_tab_drag_phase(wire_phase, tid)
             }
+            if wire_phase == "drop" {
+              store.reset_external_drag()
+            } else {
+              store.external_drag_live.v = true
+            }
             (store.invoke)("tabDragUpdate", payload)
+            store.external_drag_handoff_calling.v = -1
           }
-          None => ()
+          None =>
+            if fav is None && was_live {
+              store.reset_external_drag()
+              (store.invoke)("tabDragUpdate", json_obj_tab_drag_cancel())
+            } else if fav is None && wire_phase == "drop" {
+              store.reset_external_drag()
+            }
         }
       }
     }
@@ -1073,7 +1212,10 @@ fn zan_move_favorite(store : SidebarStore, id : String, container : String, befo
   let folder = if container.starts_with(proto::TAB_DROP_FOLDER) { container.slice(proto::TAB_DROP_FOLDER.length(), container.length()) } else { "" }
   let pinned = folder != "" || container == proto::TAB_DROP_PINNED
   let space = zan_effective_space_id(snap)
-  let before_id = zan_parse_int_opt(before).unwrap_or(-1)
+  let before_id = match zan_parse_int_opt(before) {
+    Some(bid) => store.resolve_live_tab_id(bid)
+    None => -1
+  }
   let after = if before_id < 0 && folder == "" { zan_strip_end(snap, space, pinned).1 } else { -1 }
   (store.invoke)("releaseFavorite", json_obj_release_favorite(id, pinned, folder, space, before_id, after))
 }
@@ -2544,6 +2686,7 @@ fn zan_is_sidebar_menu_kind(kind : String) -> Bool {
 
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
+  store.bind_list_view()
   // Escape returns to the live trigger, with the focus visibility of its opening input.
   let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   // (no `menu_opener`: a menu opened from a row of a Library column, which is found again by what it holds)
@@ -2567,6 +2710,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     fn() { shell_ui::ExclusiveState::empty() },
     store.url_field,
     fn() { proto::OmniSuggestState::empty() },
+    use_list_view=true,
   )
   // A private window keeps no Space theme and takes its own look (shell_ui::shell_private_window).
   zan_follow_private(root, store)
@@ -2708,7 +2852,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     active_drm: Some(fn() { store.active_drm.get() }),
     tab_drm: Some(fn(raw_id : String) {
       match parse_tab_id_str(raw_id) {
-        Some(tid) => match store.tab_signals.get(tid) {
+        Some(tid) => match store.list_view.tab_signals.get(tid) {
           Some(sig) => sig.get().drm
           None => shell_ui::DrmBadgeState::empty()
         }
@@ -2720,18 +2864,29 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       (store.overlay_open.get() && store.overlay_intent.get() == "drmCard")
     }),
     on_drm_badge: Some(fn(tab_id : String, button : view::View, by_keys : Bool) -> Unit {
+      let target = if tab_id == "" {
+        "active"
+      } else {
+        match parse_tab_id_str(tab_id) {
+          Some(raw_tid) => match store.resolve_live_tab_id_opt(raw_tid) {
+            Some(live_tid) => live_tid.to_string()
+            None => return
+          }
+          None => tab_id
+        }
+      }
       menu_opener.v = Some((button.id(), by_keys))
-      drm_card_toggle(root, store, drm_opener, if tab_id == "" { "active" } else { tab_id }, button, by_keys)
+      drm_card_toggle(root, store, drm_opener, target, button, by_keys)
     }),
     tab_selection: Some(store.tab_selection),
     row_session: Some(fn(key) {
-      if zan_parse_int_opt(key) is Some(n) && n < -1 && store.row_sessions.get(-1 - n) is Some(sig) {
+      if zan_parse_int_opt(key) is Some(n) && n < -1 && store.list_view.row_sessions.get(-1 - n) is Some(sig) {
         return sig.get().to_string()
       }
       key
     }),
     tab_row_info: Some(fn(id) {
-      if zan_parse_int_opt(id) is Some(tid) && store.tab_signals.get(tid) is Some(sig) {
+      if zan_parse_int_opt(id) is Some(tid) && store.list_view.tab_signals.get(tid) is Some(sig) {
         let t = sig.get()
         return (t.row_id().to_string(), t.pinned, tab_pin_home(t) != "")
       }
@@ -2740,7 +2895,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     pinned_row: Some(zan_pinned_row(store)),
     folder_row: Some(zan_folder_row(store)),
     active_tab_snap_id: Some(fn() {
-      let id = store.snap_active_tab_id.v
+      let id = store.list_view.snap_active_tab_id.v
       if id >= 0 { id.to_string() } else { "" }
     }),
     on_copy_url: Some(fn() {
@@ -2764,14 +2919,22 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       body: fn(layer : view::View) -> Unit { build_create_space(layer, store) },
     }),
     on_tab_context: Some(fn(raw_id : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      let mut resolved_id = raw_id
       let mut next_kind = if raw_id.starts_with("fitem:") {
         "fitem"
       } else if raw_id.starts_with(shell_ui::SHELL_RAIL_FAVORITE_PREFIX) {
         "favorite"
       } else {
         match parse_tab_id_str(raw_id) {
-          Some(tid) if store.live_tab_ids.has(tid) => "tab"
-          _ => ""
+          Some(raw_tid) =>
+            match store.resolve_live_tab_id_opt(raw_tid) {
+              Some(tid) if store.live_tab_ids.has(tid) => {
+                resolved_id = tid.to_string()
+                "tab"
+              }
+              _ => ""
+            }
+          None => ""
         }
       }
       if next_kind == "" {
@@ -2779,10 +2942,14 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
       // (a right-click on a row of the selection acts on all of it; on any other row, on that row alone, the
       // selection left as it is)
-      let mut target = if next_kind == "favorite" { raw_id.slice(shell_ui::SHELL_RAIL_FAVORITE_PREFIX.length(), raw_id.length()) } else { raw_id }
-      if next_kind == "tab" && store.tab_selection.holds_many(raw_id) {
-        next_kind = "tabs"
-        target = batch_target_of(store.snapshot.untracked(), store.tab_selection.ids.untracked())
+      let mut target = if next_kind == "favorite" { raw_id.slice(shell_ui::SHELL_RAIL_FAVORITE_PREFIX.length(), raw_id.length()) } else { resolved_id }
+      if next_kind == "tab" && store.tab_selection.holds_many(resolved_id) {
+        let snap = store.snapshot.untracked()
+        let live_sel = batch_live_selectable_ids(store, snap, store.tab_selection.ids.untracked())
+        if live_sel.length() >= 2 && live_sel.contains(resolved_id) {
+          next_kind = "tabs"
+          target = batch_target_of(snap, live_sel)
+        }
       }
       // (the keys asking again for the menu that is open close it; a right click opens it anew where it was made,
       // the host's popup of it closed and opened again there: zan_menu_toggles)
@@ -2800,7 +2967,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.context_menu_anchor_x.set(m.wx)
       store.context_menu_anchor_y.set(if row_menu { m.wy } else { row_y })
       store.select_context_menu(next_kind, target)
-      if row_menu { store.begin_popup(next_kind, target, button, root, m.wx, m.wy, by_keys, refocus_id=raw_id) }
+      if row_menu { store.begin_popup(next_kind, target, button, root, m.wx, m.wy, by_keys, refocus_id=resolved_id, refocus_prev_id=raw_id) }
     }),
     context_holds_button: Some(fn(id) {
       let kind = store.context_menu_kind.get()

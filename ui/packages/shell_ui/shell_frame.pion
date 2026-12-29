@@ -392,14 +392,18 @@ let LIST_FADE_FRAME_MS : Double = 16.0
 ///| half open (Invar's list row on its way, `uncut`), as the rows under it move down, all as one, over this long: ms.
 let TAB_OPEN_MS : Double = 180.0
 
-///| CSS ease-out for tab open: progressive expansion across 6+ visible frames at 60Hz (12+ at 120Hz) without the
-///| front-loaded jump of `shell_ease_out()` (kept on `__newfolder__` so its focused TextField crosses 50% height by 32ms for IME).
-let tab_open_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
+///| Strong ease-out (`shell_ease_out`, cubic-bezier(0.23, 1, 0.32, 1)) for tab open: crisp initial response.
+let tab_open_ease : (Double) -> Double = shell_ease_out()
 
-///| A tab closing (by its X, Cmd+W, middle-click, the host): 170ms CSS ease-out yields 3 visible fade frames at 60Hz
-///| (5-6 at 120Hz) under Invar's 0.5 uncut cutoff while settling within 11 frames for consecutive X clicks.
-let TAB_CLOSE_MS : Double = 170.0
+///| A tab closing (by its X, Cmd+W, middle-click, the host): its row fades out as its room closes and the rows under it
+///| move up, all as one, over this long: ms. Shorter than TAB_OPEN_MS, as every way out in the shell is shorter than
+///| its way in (MO_POP_OUT_MS, MO_DIALOG_OUT_MS, MO_MENU_OUT_MS): four fifths of the way by 74ms and there in 8 frames
+///| at 60Hz, for the next row to be under a pointer left on the X.
+let TAB_CLOSE_MS : Double = 120.0
 
+///| The close curve, CSS `ease-out`: frame 1 moves fastest (`first > second - first`, zero ease-in), and the rows come to
+///| rest slowing steadily whatever frame their rest falls on (`sizes_steady`). Invar fades a row drawn whole by 2 x its
+///| room shown - 1, gone at half its room: the closed row is seen going for 2 frames at 60Hz (`[0.56, 0.17]`), 4 at 120Hz.
 let tab_close_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
 
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
@@ -494,15 +498,20 @@ fn shell_bind_middle_close(
   item_untracked : () -> ShellTabItem,
   can_close : () -> Bool,
   on_close : () -> Unit,
+  row_key_of~ : () -> String = fn() { "" },
 ) -> Unit {
   let _ = target.on_middle(fn(event) {
     match event.went {
       .ButtonDown => {
         if can_close() && dr.id.get() == "" && ui::this_window_visible() && ui::app_visible() {
-          dr.mid_id.v = item_untracked().id
+          let tid = item_untracked().id
+          let rk = row_key_of()
+          dr.mid_id.v = tid
+          dr.mid_row_key.v = if rk != "" && rk != tid { rk } else { "" }
           dr.mid_focus.v = shell_middle_focus_mask()
         } else {
           dr.mid_id.v = ""
+          dr.mid_row_key.v = ""
           dr.mid_focus.v = 0
         }
       }
@@ -513,10 +522,14 @@ fn shell_bind_middle_close(
       }
       .ButtonUp => {
         let want = dr.mid_id.v
+        let want_rk = dr.mid_row_key.v
         let was_focus = dr.mid_focus.v
         dr.mid_id.v = ""
+        dr.mid_row_key.v = ""
         dr.mid_focus.v = 0
-        if shell_middle_still_live(was_focus) && can_close() && want != "" && dr.id.get() == "" && shell_middle_hit_in(target, event.wx, event.wy) && item_untracked().id == want {
+        let cur_id = item_untracked().id
+        let same_row = cur_id == want || (want_rk != "" && row_key_of() == want_rk)
+        if shell_middle_still_live(was_focus) && can_close() && want != "" && dr.id.get() == "" && shell_middle_hit_in(target, event.wx, event.wy) && same_row {
           on_close()
         }
       }
@@ -589,7 +602,11 @@ struct TabDrag {
   cancelled : signals::Ref[Bool]
   ///| shared sidebar middle-press state (normal + split rows) canceled on focus-loss or hide transitions
   mid_id : signals::Ref[String]
+  mid_row_key : signals::Ref[String]
   mid_focus : signals::Ref[Int]
+  ///| stable row key (`tab_row_info.0`) of the held or landing tab so held pinned session swaps rebind instead of cancelling
+  row_key : signals::Ref[String]
+  landing_row_key : signals::Ref[String]
   ///| when the last drag ended (the tree's clock): a close button shown under the pointer as it ends is there at once,
   ///| not drawn in as one the pointer came onto
   ended_at : signals::Ref[Double]
@@ -883,18 +900,25 @@ fn TabDrag::fav_landed_as(self : TabDrag, model : ShellModel, id : String, c : S
 let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
 
 /// Restore the logical row even if a virtual list has rebound the original button.
-pub fn sidebar_menu_refocus(button : view::View, kind : String, id : String) -> () -> Bool {
+pub fn sidebar_menu_refocus(button : view::View, kind : String, id : String, prev_id~ : String = "") -> () -> Bool {
   let owner = sidebar_rows.try_untracked(button)
+  let lookup = fn(rows : TabDrag, key : String) -> Option[view::View] {
+    if kind == "folder" {
+      rows.folders.get(key)
+    } else {
+      match rows.split_halves.get(key) {
+        Some(half) => Some(half)
+        None => rows.rows.get(key)
+      }
+    }
+  }
   fn() {
     // (a button no virtual list rebinds, the Icon Rail's tiles: the button itself)
     guard owner is Some(rows) else { return button.alive() && button.ask_focus(visible=true) }
-    let current = if kind == "folder" {
-      rows.folders.get(id)
-    } else {
-      match rows.split_halves.get(id) {
-        Some(half) => Some(half)
-        None => rows.rows.get(id)
-      }
+    let current = match lookup(rows, id) {
+      Some(row) => Some(row)
+      None if prev_id != "" && prev_id != id => lookup(rows, prev_id)
+      None => None
     }
     guard current is Some(row) && row.alive() else { return false }
     if row.tree.holds(row.id(), button.id()) && button.ask_focus(visible=true) { return true }
@@ -913,6 +937,18 @@ let tab_settle_scope : signals::Ref[Option[TabDrag]] = signals::ref_new(None)
 
 fn tab_drag_matches_window(dr : TabDrag, window_id : String) -> Bool {
   window_id == "" || (dr.window_id.v)() == window_id
+}
+
+///| True when a sidebar (optionally scoped to `window_id`) is actively awaiting an async
+///| drag-reorder or split-pair commit, excluding pure cancel/in-row return flights.
+pub fn shell_tab_rows_has_pending_commit(window_id~ : String = "") -> Bool {
+  for dr in tab_drags.v {
+    if dr.sb_box.v is Some(sb) && sb.alive() && tab_drag_matches_window(dr, window_id) &&
+      (dr.pending_commit.v || dr.pending_land.v != "") {
+      return true
+    }
+  }
+  false
 }
 
 ///| True when a sidebar (optionally scoped to `window_id`) has pending live-reorder shifts awaiting an async
@@ -939,6 +975,9 @@ pub fn shell_tab_rows_snap_shifts(window_id~ : String = "") -> Unit {
       dr.commit_gen.v += 1
       let had_pending_land = dr.pending_land.v != ""
       dr.pending_land.v = ""
+      if had_pending_land {
+        dr.landing_row_key.v = ""
+      }
       dr.pending_target.v = None
       dr.pending_commit.v = false
       dr.commit_rem.v = Map::new()
@@ -1031,6 +1070,7 @@ pub fn shell_tab_rows_settle(f : () -> Unit, window_id~ : String = "") -> Unit {
       if (dr.tab_exists.v)(pid) && dr.ghost_on.untracked() {
         dr.landing.set(pid)
       } else {
+        dr.landing_row_key.v = ""
         signals::start_batch()
         dr.ghost_on.set(false)
         dr.ghost_free.v = false
@@ -1057,6 +1097,9 @@ pub fn shell_tab_rows_settle(f : () -> Unit, window_id~ : String = "") -> Unit {
       dr.commit_gen.v += 1
       let had_pending_land = dr.pending_land.v != ""
       dr.pending_land.v = ""
+      if had_pending_land {
+        dr.landing_row_key.v = ""
+      }
       dr.pending_target.v = None
       dr.commit_rem.v = Map::new()
       dr.clear_shifts(instant=true)
@@ -1243,7 +1286,10 @@ fn TabDrag::new(
     before: signals::signal(""),
     cancelled: view::ref_new(false),
     mid_id: view::ref_new(""),
+    mid_row_key: view::ref_new(""),
     mid_focus: view::ref_new(0),
+    row_key: view::ref_new(""),
+    landing_row_key: view::ref_new(""),
     ended_at: view::ref_new(-1.0e9),
     rows: Map::new(),
     washes: Map::new(),
@@ -1959,6 +2005,8 @@ fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = fa
     }
   }
   self.pane.v = false
+  self.landing_row_key.v = if landing != "" || keep_held { self.row_key.v } else { "" }
+  self.row_key.v = ""
   self.landing.set(landing)
   self.landing_armed.set(landing != "" && arm_landing)
   self.cancel_returning.set(landing != "" && arm_landing)
@@ -1969,6 +2017,34 @@ fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = fa
   self.leaving_keyed.set([])
   self.target.set("")
   self.before.set("")
+  signals::end_batch_in_turn()
+}
+
+fn TabDrag::rebind_id(self : TabDrag, old_id : String, new_id : String) -> Unit {
+  if old_id == "" || new_id == "" || old_id == new_id {
+    return
+  }
+  signals::start_batch()
+  if self.id.untracked() == old_id {
+    self.id.set(new_id)
+  }
+  if self.landing.untracked() == old_id {
+    self.landing.set(new_id)
+  }
+  if self.pending_land.v == old_id {
+    self.pending_land.v = new_id
+  }
+  if self.ext_tab_id.v == old_id {
+    self.ext_tab_id.v = new_id
+  }
+  if self.held_keyed.peek(old_id) {
+    self.held_keyed.set([new_id])
+  }
+  if self.pending_target.v is Some((tid, c, b, is_pair)) {
+    let next_tid = if tid == old_id { new_id } else { tid }
+    let next_b = if b == old_id { new_id } else { b }
+    self.pending_target.v = Some((next_tid, c, next_b, is_pair))
+  }
   signals::end_batch_in_turn()
 }
 
@@ -1986,6 +2062,7 @@ fn TabDrag::landed(self : TabDrag) -> Unit {
   self.commit_rem.v = Map::new()
   self.commit_gen.v += 1
   self.pending_land.v = ""
+  self.landing_row_key.v = ""
   self.pending_target.v = None
   if self.pending_commit.v {
     self.clear_shifts(instant=true)
@@ -2872,18 +2949,19 @@ fn tab_drag_ext_stop_probe(dr : TabDrag) -> Unit {
 ///| `cardShown` flips true (or drag ends / returns), so the sidebar ghost never lingers beside the card.
 fn tab_drag_ext_schedule_ack_probe(dr : TabDrag, emit : (ShellIntent) -> Unit, tid : String, remaining : Int) -> Unit {
   tab_drag_ext_stop_probe(dr)
-  if remaining <= 0 || !dr.ext_active.v || dr.ext_tab_id.v != tid || (dr.external_card_shown)() {
+  if remaining <= 0 || !dr.ext_active.v || dr.ext_tab_id.v == "" || (dr.external_card_shown)() {
     return
   }
   guard dr.sb_box.v is Some(sb) && sb.alive() else { return }
   dr.ext_ack_stop.v = ui::after(sb, 24.0, later=true, fn() {
     dr.ext_ack_stop.v = fn() {}
-    if !dr.ext_active.v || dr.ext_tab_id.v != tid || !dr.ext_out.untracked() || (dr.external_card_shown)() {
+    let cur = dr.ext_tab_id.v
+    if !dr.ext_active.v || cur == "" || !dr.ext_out.untracked() || (dr.external_card_shown)() {
       return
     }
     dr.ext_last_ms.v = tab_drag_now_ms(dr)
-    emit(ShellIntent::TabDragExternal(tid, "move", TabDragExtGeometry::none()))
-    tab_drag_ext_schedule_ack_probe(dr, emit, tid, remaining - 1)
+    emit(ShellIntent::TabDragExternal(cur, "move", TabDragExtGeometry::none()))
+    tab_drag_ext_schedule_ack_probe(dr, emit, cur, remaining - 1)
   })
 }
 
@@ -3274,6 +3352,7 @@ fn tab_drag_gesture(
   id_of : () -> String,
   home : (Double, Double) -> Unit,
   lifted~ : () -> Unit = fn() { () },
+  row_key_of~ : () -> String = fn() { "" },
 ) -> Unit {
   let down_at = view::ref_new((0.0, 0.0))
   let mouse = fn() -> Bool { ui::pointing() is ui::Pointing::Mouse }
@@ -3317,6 +3396,8 @@ fn tab_drag_gesture(
           dr.ghost_from_tile.v = fav_of_key(id) != ""
           lifted()
           if !dr.ghost_from_tile.v { dr.fav_tile_shape(model) }
+          let rk = row_key_of()
+          dr.row_key.v = if rk != "" && rk != id { rk } else { "" }
           dr.id.set(id)
           dr.held_keyed.set(if id != "" { [id] } else { [] })
           tab_drag_mark_active(dr)
@@ -3906,7 +3987,7 @@ fn build_tab_row_by(
       emit(ShellIntent::CloseTab(t.id))
     }
     tab_close_rows.v.push((fn() { item_untracked().id }, slot, close))
-    shell_bind_middle_close(slot, dr, item_untracked, fn() { !renaming_c.get() }, close)
+    shell_bind_middle_close(slot, dr, item_untracked, fn() { !renaming_c.get() }, close, row_key_of=fn() { tab_row_info(hooks, item_untracked().id).0 })
     let _ = slot.owns(fn() {
       close_arm.disarm()
       let cur = bound_id.v
@@ -4189,6 +4270,7 @@ fn build_tab_row_by(
               dr.ghost_seq.v += 1
               dr.ghost_on.set(true)
             },
+            row_key_of=fn() { tab_row_info(hooks, item_untracked().id).0 },
           )
         }
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
@@ -4983,7 +5065,7 @@ fn build_split_tab_half(
     })
     let close_half = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
     tab_close_rows.v.push((fn() { item_untracked().id }, half, close_half))
-    shell_bind_middle_close(half, dr, item_untracked, fn() { true }, close_half)
+    shell_bind_middle_close(half, dr, item_untracked, fn() { true }, close_half, row_key_of=fn() { tab_row_info(hooks, item_untracked().id).0 })
     let _ = half.owns(fn() {
       close_arm.disarm()
       let cur_id = bound_id.v
@@ -5150,6 +5232,7 @@ fn build_split_tab_half(
               dr.ghost_seq.v += 1
               dr.ghost_on.set(true)
             },
+            row_key_of=fn() { tab_row_info(hooks, item_untracked().id).0 },
           )
         }
         let _ = btn_v.cursor(view::Live::By(fn() { if held() { Some(view::Cursor::Grabbing) } else { None } }))
@@ -6676,6 +6759,9 @@ fn build_sidebar_contents(
     dr.settle_gen.v += 1
     dr.pending_commit.v = false
     dr.pending_land.v = ""
+    dr.row_key.v = ""
+    dr.landing_row_key.v = ""
+    dr.mid_row_key.v = ""
     dr.pending_target.v = None
     dr.list_keys_now.v = fn() { [] }
     dr.tab_exists.v = fn(_) { false }
@@ -6772,6 +6858,7 @@ fn build_sidebar_contents(
       let (fm, vis) = st
       if !vis || (dr.mid_focus.v & fm) != dr.mid_focus.v {
         dr.mid_id.v = ""
+        dr.mid_row_key.v = ""
         dr.mid_focus.v = 0
       } else if dr.mid_id.v != "" {
         dr.mid_focus.v = dr.mid_focus.v | fm
@@ -8002,16 +8089,23 @@ fn build_sidebar_contents(
     scroll_host.reacts(model.favicon_scope, fn(_sc : String) -> Unit {
       cancel_active_drag()
     }, at_start=false)
-    scroll_host.reacts(fn() -> Bool {
+    scroll_host.reacts(fn() -> (Bool, String, String) {
       let held = dr.id.get()
       let hid = if held != "" { held } else { dr.landing.get() }
       if hid == "" {
-        return true
+        return (true, "", "")
       }
       if fav_of_key(hid) != "" {
-        return fav_ids(model.favorites()).contains(fav_of_key(hid))
+        return (fav_ids(model.favorites()).contains(fav_of_key(hid)), "", "")
       }
-      match (model.tab_by_id)(hid) {
+      let rk = if held != "" { dr.row_key.v } else { dr.landing_row_key.v }
+      let cur_id = if rk != "" && rk != hid {
+        let live = session_id(rk)
+        if live != "" && live != rk { live } else { hid }
+      } else {
+        hid
+      }
+      let ok = match (model.tab_by_id)(cur_id) {
         Some(t) => {
           let sid = signals::untracked(model.active_space_id)
           // (a pane whose Split View ended meanwhile is no pane any more)
@@ -8019,9 +8113,13 @@ fn build_sidebar_contents(
         }
         None => false
       }
-    }, fn(still_valid : Bool) -> Unit {
+      (ok, if ok && cur_id != hid { hid } else { "" }, if ok && cur_id != hid { cur_id } else { "" })
+    }, fn(st : (Bool, String, String)) -> Unit {
+      let (still_valid, old_id, new_id) = st
       if !still_valid {
         cancel_active_drag()
+      } else if new_id != "" {
+        dr.rebind_id(old_id, new_id)
       }
     }, at_start=false)
     let active_keyed_opt = Some(active_tab_keyed)
