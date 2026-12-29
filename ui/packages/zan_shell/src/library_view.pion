@@ -666,6 +666,11 @@ pub fn build_zan_library(
   })
   let _ = slot.presses(view::Live::By(open))
   let head = fn() -> Double { let (pad, row) = top_row(); pad + row }
+  // In `rail_in_place`, traffic lights live in the top toolbar so the sidebar card has no lights of its own;
+  // align the Library search field with `RAIL_TOP = 12pt` and `12pt` right margin so it sits clear of the card top.
+  let lib_head = fn() -> Double {
+    if store.rail_in_place.get() { dmath::max(head(), 12.0 + ZAN_LIB_HEAD_H) } else { head() }
+  }
   // While it is open the host moves the page aside by what the sidebar lacks of the Library's width (and back as it
   // closes), asked again as that changes (the window resized under it); the Library keeps the width it had while it
   // goes. Keep the last sent extra on the window-scoped store so a `root.pick(in_place)` rebuild (e.g. left
@@ -868,7 +873,7 @@ pub fn build_zan_library(
       .alpha(view::Live::By(fn() { rail_a.shown(lv) }))
       .offset(view::Live::By(fn() { (if moves() { -12.0 * (1.0 - rail_a.shown(lv)) } else { 0.0 }, 0.0) }))
       let _ = rail.box(fn(hd : view::View) -> Unit {
-        let _ = hd.height(view::Live::By(fn() { Some(head()) })).rigid().moves_window(view::Live::Is(true))
+        let _ = hd.height(view::Live::By(fn() { Some(lib_head()) })).rigid().moves_window(view::Live::Is(true))
       })
       let _ = ui::scroll_box(rail, fn(items : view::View) -> Unit {
         let _ = items
@@ -881,7 +886,7 @@ pub fn build_zan_library(
         })
       })
       let _ = rail.box(fn(foot : view::View) -> Unit {
-        let _ = foot.height(view::Live::By(fn() { Some(dmath::max(head(), ZAN_LIB_FOOT_H)) })).rigid().points(view::Live::Is(false))
+        let _ = foot.height(view::Live::By(fn() { Some(dmath::max(lib_head(), ZAN_LIB_FOOT_H)) })).rigid().points(view::Live::Is(false))
       })
     })
 
@@ -901,14 +906,20 @@ pub fn build_zan_library(
       // (the search on the traffic lights' row, at its middle, and clear of them where the rail is narrower than they
       // are)
       let _ = col.box(fn(hd : view::View) -> Unit {
-        let _ = hd.rigid().height(view::Live::By(fn() { Some(dmath::max(head(), ZAN_LIB_HEAD_H)) }))
+        let _ = hd.rigid().height(view::Live::By(fn() { Some(dmath::max(lib_head(), ZAN_LIB_HEAD_H)) }))
         .padding(view::Live::By(fn() {
-          let lights = store.leading_inset.get().to_double() + 8.0 - zan_lib_rail_w(zan_lib_w(store, root))
-          // (at the buttons' middle; as far from the top as from the sidebar's end where that is more, a floating
-          // sidebar's own corner beside it)
-          let (pad, row) = top_row()
+          let in_place = store.rail_in_place.get()
+          let lights = if in_place { 0.0 } else { store.leading_inset.get().to_double() + 8.0 - zan_lib_rail_w(zan_lib_w(store, root)) }
+          let top = if in_place {
+            12.0
+          } else {
+            // (at the buttons' middle; as far from the top as from the sidebar's end where that is more, a floating
+            // sidebar's own corner beside it)
+            let (pad, row) = top_row()
+            pad + dmath::max(trailing(), (row - ZAN_LIB_HEAD_H) / 2.0)
+          }
           // (its ends over those of the rows' words and tiles, as a row insets them)
-          (dmath::max(12.0, lights), pad + dmath::max(trailing(), (row - ZAN_LIB_HEAD_H) / 2.0), 10.0, 0.0)
+          (dmath::max(12.0, lights), top, 10.0, 0.0)
         }))
         shell_ui::shell_search_bar(hd, ff, fn() { "Search " + zan_lib_section(shown.get()).1 + "…" }, "Search Library", on_field=fn(f : view::View) {
           field_v.v = Some(f)

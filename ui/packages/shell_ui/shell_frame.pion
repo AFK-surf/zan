@@ -4050,7 +4050,7 @@ fn build_tab_row_by(
         wash, rail_at,
         (Some(lead), Some(SP_2), Some(SP_0), Some(SP_2)),
         rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2,
-        (Some(lead), Some(SP_2), Some(SP_8), Some(SP_2)),
+        (Some(RAIL_HOVER_EDGE), Some(SP_2), Some(RAIL_HOVER_EDGE), Some(SP_2)),
         SHELL_ROW_R, SP_8,
       )
       let _ = wash
@@ -4101,7 +4101,12 @@ fn build_tab_row_by(
     // (under the icon while it is the way back: Arc's darker square, straight where the title begins)
     slot.show(homing, fn(square : view::View) -> Unit {
       let _ = square
-      .over(view::Live::Is(true), edges=(Some(lead), Some(SP_2), None, Some(SP_2)))
+      .over_at(match rail_at {
+        Some((at, _)) => view::Live::By(fn() {
+          (Some(if at.pinned_layout.get() { lead } else { RAIL_HOVER_EDGE }), Some(SP_2), None, Some(SP_2))
+        })
+        None => view::Live::Is((Some(lead), Some(SP_2), None, Some(SP_2)))
+      })
       .points(view::Live::Is(false))
       .width(view::Live::Is(Some(SHELL_PIN_HOME_W)))
       .corners(view::Live::Is(Some((SHELL_ROW_R, SP_0, SP_0, SHELL_ROW_R))))
@@ -4134,8 +4139,10 @@ fn build_tab_row_by(
         .margin(view::Live::By(fn() { let (li, ri, _) = split_insets(); (li, SP_0, ri, SP_0) }))
         .padding(view::Live::By(fn() {
           let (_, _, t) = split_insets()
-          let pl = 9.5 + (SP_6 - 9.5) * t
-          let base_r = match rail_at { Some((at, _)) if !at.pinned_layout.get() => SP_16; _ => SP_8 }
+          let unpinned = match rail_at { Some((at, _)) => !at.pinned_layout.get(); None => false }
+          let base_pl = if unpinned { RAIL_ICON_X - lead } else { 9.5 }
+          let pl = base_pl + (SP_6 - base_pl) * t
+          let base_r = if unpinned { SP_16 } else { SP_8 }
           let pr = base_r + (SP_6 - SP_8) * t
           (lead + pl, SP_0, pr, SP_0)
         }))
@@ -4294,7 +4301,12 @@ fn build_tab_row_by(
     // Arc's way back: the icon's end of a wandered pin's row, a sibling of the tab button as the speaker is.
     if pinned_row is Some(p) {
       slot.show(fn() { home_url_c.get() != "" && dr.id.get() == "" && !held() }, fn(at : view::View) -> Unit {
-        let _ = at.over(view::Live::Is(true), edges=(Some(lead), Some(SP_2), None, Some(SP_2)))
+        let _ = at.over_at(match rail_at {
+          Some((rp, _)) => view::Live::By(fn() {
+            (Some(if rp.pinned_layout.get() { lead } else { RAIL_HOVER_EDGE }), Some(SP_2), None, Some(SP_2))
+          })
+          None => view::Live::Is((Some(lead), Some(SP_2), None, Some(SP_2)))
+        })
         let _ = headless::button(
           at,
           fn() { "Back to Pinned URL: " + tab_title() },
@@ -4309,7 +4321,16 @@ fn build_tab_row_by(
         )
       })
       slot.show(fn() { renaming_c.get() && !held() }, fn(at : view::View) -> Unit {
-        let _ = at.over(view::Live::Is(true), edges=(Some(lead + 9.5 + SP_16 + SP_10), Some(SP_2), Some(SP_8), Some(SP_2))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = at.over_at(match rail_at {
+          Some((rp, _)) => view::Live::By(fn() {
+            if rp.pinned_layout.get() {
+              (Some(lead + 9.5 + SP_16 + SP_10), Some(SP_2), Some(SP_8), Some(SP_2))
+            } else {
+              (Some(RAIL_TITLE_X), Some(SP_2), Some(RAIL_HOVER_EDGE), Some(SP_2))
+            }
+          })
+          None => view::Live::Is((Some(lead + 9.5 + SP_16 + SP_10), Some(SP_2), Some(SP_8), Some(SP_2)))
+        }).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
         (p.rename)(at)
       })
     }
@@ -4395,7 +4416,7 @@ fn build_tab_row_by(
       let _ = close_wrap
       .over_at(match rail_at {
         Some((at, _)) => view::Live::By(fn() {
-          (None, Some(SP_0), Some(if at.pinned_layout.get() { SP_0 } else { SP_8 }), Some(SP_0))
+          (None, Some(SP_0), Some(if at.pinned_layout.get() { SP_0 } else { RAIL_HOVER_EDGE }), Some(SP_0))
         })
         None => view::Live::Is((None, Some(SP_0), Some(SP_0), Some(SP_0)))
       })
@@ -5033,7 +5054,7 @@ fn build_split_tab_half(
           hw, rail_at,
           (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
           rail_icon_lead(SP_40) + pad, SP_40 - 2.0 * pad, SP_0,
-          (Some(SP_8 + pad), Some(SP_0), Some(SP_8 + pad), Some(SP_0)),
+          (Some(RAIL_HOVER_EDGE + pad), Some(SP_0), Some(RAIL_HOVER_EDGE + pad), Some(SP_0)),
           SHELL_SPLIT_SLOT_R, SP_8,
           v_edges=Some(fn() { if is_left { (pad, SP_2) } else { (SP_2, pad) } }),
         )
@@ -5141,7 +5162,7 @@ fn build_split_tab_half(
         .height(view::Live::By(fn() { Some(height_by()) }))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(rail_live(rail_at, (SP_6, SP_0, SP_6, SP_0), (RAIL_ICON_X, SP_0, SP_20, SP_0)))
+        .padding(rail_live(rail_at, (SP_6, SP_0, SP_6, SP_0), (RAIL_ICON_X, SP_0, RAIL_HOVER_EDGE + SHELL_SPLIT_GROUP_PAD + 9.0, SP_0)))
         .gap(rail_live(rail_at, SP_6, SP_10))
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
           if rail_at is Some((_, m)) {
@@ -5228,7 +5249,7 @@ fn build_split_tab_half(
       .over_at(rail_live(
         rail_at,
         (None, Some(SP_0), Some(SP_2), Some(SP_0)),
-        (None, Some(SP_0), Some(SP_12), Some(SP_0)),
+        (None, Some(SP_0), Some(RAIL_HOVER_EDGE + SHELL_SPLIT_GROUP_PAD + 1.0), Some(SP_0)),
       ))
       .center()
       let _ = headless::button(
@@ -5645,7 +5666,7 @@ fn build_split_tab_row_by(
         let _ = card.box(fn(cw : view::View) -> Unit {
           shell_rail_wash_box(
             cw, rail_at, (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
-            rail_icon_lead(SP_40), SP_40, SP_0, (Some(SP_8), Some(SP_0), Some(SP_8), Some(SP_0)),
+            rail_icon_lead(SP_40), SP_40, SP_0, (Some(RAIL_HOVER_EDGE), Some(SP_0), Some(RAIL_HOVER_EDGE), Some(SP_0)),
             SHELL_SPLIT_GROUP_R, SHELL_SPLIT_GROUP_R,
           )
           paint_card(cw)
@@ -6183,7 +6204,7 @@ fn sidebar_plain_row(
           wash, rail_at,
           (Some(edge), Some(SP_2), Some(SP_0), Some(SP_2)),
           rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2,
-          (Some(edge), Some(SP_2), Some(SP_8), Some(SP_2)),
+          (Some(RAIL_HOVER_EDGE), Some(SP_2), Some(RAIL_HOVER_EDGE), Some(SP_2)),
           SHELL_ROW_R, SP_8,
         )
         let _ = wash
@@ -7011,7 +7032,7 @@ fn build_sidebar_contents(
                 .lines_up(view::Live::Is(Some(view::Along::Middle)))
                 .lies_along(view::Live::By(fn() { if at.pinned_layout.get() { view::Lies::Middle } else { view::Lies::Start } }))
                 .padding(view::Live::By(fn() {
-                  if at.pinned_layout.get() { (SP_0, SP_0, SP_0, SP_0) } else { (RAIL_ICON_X, SP_0, SP_8, SP_0) }
+                  if at.pinned_layout.get() { (SP_0, SP_0, SP_0, SP_0) } else { (RAIL_ICON_X, SP_0, RAIL_HOVER_EDGE, SP_0) }
                 }))
                 .gap(view::Live::By(fn() { if at.pinned_layout.get() { SP_0 } else { SP_10 } }))
               }
@@ -7030,8 +7051,8 @@ fn build_sidebar_contents(
                 // (a row as wide as the sidebar's once out of the grid, begun where the tile does so its icon stays by
                 // the pointer, and held as high up as the tile is)
                 if (dr.rail_unpinned.v)() {
-                  let wash_x = tx + SP_8
-                  let wash_w = dmath::max(SP_32, tw - SP_16)
+                  let wash_x = tx + RAIL_HOVER_EDGE
+                  let wash_w = dmath::max(SP_32, tw - 2.0 * RAIL_HOVER_EDGE)
                   dr.ghost_tile.v = (wash_x, ty, wash_w, RAIL_PITCH)
                   dr.ghost_at.v = (wash_x, ty, wash_w, RAIL_PITCH)
                   dr.held_h.v = RAIL_PITCH
@@ -7066,7 +7087,7 @@ fn build_sidebar_contents(
                 wash, rail_at,
                 (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
                 rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2,
-                (Some(SP_8), Some(SP_2), Some(SP_8), Some(SP_2)),
+                (Some(RAIL_HOVER_EDGE), Some(SP_2), Some(RAIL_HOVER_EDGE), Some(SP_2)),
                 SP_8, SP_8,
               )
               let _ = wash
@@ -7192,7 +7213,7 @@ fn build_sidebar_contents(
                 let _ = icon_wrap.box(fn(ft : view::View) -> Unit {
                   let _ = ft
                   .over_at(view::Live::Is((Some(RAIL_TITLE_X - RAIL_ICON_X), Some(SP_6 - 10.0), None, None)))
-                  .width(view::Live::By(fn() { Some(dmath::max(SP_0, (at.width)() - RAIL_TITLE_X - SP_8)) }))
+                  .width(view::Live::By(fn() { Some(dmath::max(SP_0, (at.width)() - RAIL_TITLE_X - RAIL_HOVER_EDGE)) }))
                   .height(view::Live::Is(Some(SP_24)))
                   .row(view::Live::Is(true))
                   .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -8166,7 +8187,7 @@ fn build_sidebar_contents(
         row_host.show(fn() { folder_cap_of() != RAIL_CAP_NONE && !at.settled_pinned.get() }, at_once=true, fn(cap : view::View) -> Unit {
           shell_rail_wash_box(
             cap, rail_at, (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
-            rail_icon_lead(SP_40), SP_40, SP_0, (Some(SP_8), Some(SP_0), Some(SP_8), Some(SP_0)),
+            rail_icon_lead(SP_40), SP_40, SP_0, (Some(RAIL_HOVER_EDGE), Some(SP_0), Some(RAIL_HOVER_EDGE), Some(SP_0)),
             RAIL_CAP_R, RAIL_CAP_R, rail_only=true,
             v_edges=Some(fn() { let c = folder_cap_of(); (if (c & RAIL_CAP_TOP) != 0 { RAIL_CAP_PAD } else { SP_0 }, if (c & RAIL_CAP_BOT) != 0 { RAIL_CAP_PAD } else { SP_0 }) }),
           )
@@ -9072,7 +9093,7 @@ fn build_space_carousel_bar(
     let _ = v.presses(view::Live::By(fn() { !covered() })).in_use(view::Live::By(fn() { !covered() })).hides(view::Live::By(covered)).alpha(view::Live::By(shown))
   }
   let rail_foot_extra = RAIL_FOOT_PAD - SP_6
-  let sp_right_room = SP_40 + SP_8
+  let sp_right_room = SP_32 + RAIL_HOVER_EDGE + SP_6
   if rail_at is Some((at, _)) {
     let pin_l = fn() -> Bool { at.pinned_layout.get() }
     sb.show(fn() { !at.settled_pinned.get() && !shell_private_on() }, at_once=true, fn(sp_row : view::View) -> Unit {
@@ -9087,7 +9108,7 @@ fn build_space_carousel_bar(
         .padding(view::Live::Is((RAIL_ICON_X, SP_0, sp_right_room, SP_0))).gap(view::Live::Is(SP_10))
         let _ = b.box(fn(wash : view::View) -> Unit {
           shell_rail_wash_box(wash, rail_at, (Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)),
-            rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2, (Some(SP_8), Some(SP_2), Some(sp_right_room), Some(SP_2)), SP_8, SP_8, rail_only=true)
+            rail_icon_lead(RAIL_FACE), RAIL_FACE, SP_2, (Some(RAIL_HOVER_EDGE), Some(SP_2), Some(sp_right_room), Some(SP_2)), SP_8, SP_8, rail_only=true)
           let _ = wash.ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
         })
         let _ = b.box(fn(ic : view::View) -> Unit {
@@ -9118,7 +9139,7 @@ fn build_space_carousel_bar(
     .rigid()
     if rail_at is Some((at, _)) {
       let _ = bar.padding(view::Live::By(fn() {
-        if !at.pinned_layout.get() && covered() { (rail_icon_lead(RAIL_FACE), SP_0, SP_8, SP_0) }
+        if !at.pinned_layout.get() && covered() { (rail_icon_lead(RAIL_FACE), SP_0, RAIL_HOVER_EDGE, SP_0) }
         else { let (hl, hr) = shell_rail_hh_pads(at); (hl, SP_0, hr, SP_0) }
       }))
     }
@@ -9167,7 +9188,7 @@ fn build_space_carousel_bar(
             if covered() { false } else if pin_l() { true }
             else { vis_plus() > 0.0 && (match (at.mode)() { RailMode::Rail | RailMode::Hidden => false; RailMode::Hover => at.ends_free.get() || !(at.right)(); _ => true }) }
           })
-          let _ = right.over(view::Live::By(fn() { !pin_l() && !shell_private_on() }), edges=(None, None, Some(SP_6), Some(SP_2 + RAIL_PITCH)))
+          let _ = right.over(view::Live::By(fn() { !pin_l() && !shell_private_on() }), edges=(None, None, Some(RAIL_HOVER_EDGE), Some(SP_2 + RAIL_PITCH)))
           .alpha(view::Live::By(vis_plus)).presses(view::Live::By(fn() { live_plus.get() })).in_use(view::Live::By(fn() { live_plus.get() })).hides(view::Live::By(fn() { !live_plus.get() }))
           m.moves_with(right)
         }
@@ -10190,10 +10211,8 @@ pub fn build_embedded_sidebar(
               let _ = outer.box(fn(slot : view::View) -> Unit {
                 if rp is Some((at, _)) {
                   let _ = slot.over_at(view::Live::By(fn() {
-                    let pin = at.pinned_layout.get()
-                    let (l, r) = if !pin { (SP_8, SP_8) } else { shell_rail_pads(at, eff_trailing_inset()) }
-                    let top_off = if !pin { if shell_private_on() { SP_4 } else { RAIL_TOP } } else { eff_top_inset() + SP_4 }
-                    (Some(SP_0 - l), Some(SP_0 - top_off), Some(SP_0 - r), Some(SP_0 - (if !pin { RAIL_FOOT_PAD } else { SP_6 })))
+                    let (l, r) = shell_rail_pads(at, eff_trailing_inset())
+                    (Some(SP_0 - l), Some(SP_0 - eff_top_inset()), Some(SP_0 - r), Some(SP_0 - SP_6))
                   }))
                   (c.build)(slot, fn() { (SP_0, SHELL_TOP_ROW_H) })
                 } else {

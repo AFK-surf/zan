@@ -362,8 +362,8 @@ test "rail in place: hovering moves no icon up or down; at the right the column 
       let t = rd_tester(store)
       let before = rd_column(t)
       debug_assert(before.length() >= 10, "\{tag}: the rail draws its icons, got \{before.length()}")
-      let at_rest = (if mirror { 198.0 } else { 0.0 }) + 17.5
-      let open_x = 17.5
+      let at_rest = (if mirror { 198.0 - shell_ui::RAIL_PAGE_GAP } else { 0.0 }) + shell_ui::RAIL_ICON_X
+      let open_x = shell_ui::RAIL_ICON_X
       let mut was = at_rest
       for i in before { debug_assert((i.2 - at_rest).abs() < 0.3, "\{tag}: one column, got x \{i.2}") }
       for leg in [("floating", open_x), ("rail", at_rest)] {
@@ -398,7 +398,7 @@ test "rail in place: under a still pointer the target is the same before, during
         let t = rd_tester(store)
         let label = match id { "101" => "Travel Guide"; "104" => "Garden Journal"; _ => "Release Plan" }
         let (_, y, _, h) = t.get(view::Role::Tab, label=label).rect
-        let (px, py) = (if mirror { 250.0 - 25.5 } else { 25.5 }, y + h / 2.0)
+        let (px, py) = (if mirror { 250.0 - shell_ui::RAIL_ICON_CENTER } else { shell_ui::RAIL_ICON_CENTER }, y + h / 2.0)
         t.move_to(px, py)
         let hit = fn(at : String) -> Unit {
           calls.clear()
@@ -1629,7 +1629,7 @@ test "rail in place: opening Library in Hover card has zero button jump and pass
         debug_assert((cy1 - cy0).abs() <= 1.0,
           "mirror=\{mirror} dark=\{dark}: Library button center jumped vertically on open: before=\{cy0} after=\{cy1} (dy=\{cy1 - cy0})")
         debug_assert((bx1 - (shell_ui::RAIL_ICON_X - 8.0)).abs() <= 0.5 && (bw1 - 32.0).abs() <= 0.5,
-          "mirror=\{mirror} dark=\{dark}: Library button x/w must align with rail face (9.5, 32), got x=\{bx1} w=\{bw1}")
+          "mirror=\{mirror} dark=\{dark}: Library button x/w must align with rail face (14, 32), got x=\{bx1} w=\{bw1}")
         lg::assert_apple_ui(t, label="rail hover library mirror=\{mirror} dark=\{dark}")
         t.dispose()
       }
@@ -1960,10 +1960,24 @@ test "rail in place: normal pin and unpin keep visible rows continuous without f
         t.frame(ms=step)
         debug_assert(t.words_over_faults().length() == 0, "pinned->\{to_p} words_over: " + t.words_over_faults().join("; "))
       }
+      // Every in-flight frame (`elapsed < dur_ms`: 160ms for `pinned->floating`, 180ms for `pinned->rail`) must have
+      // zero layout and zero node creation; at settle (`elapsed >= dur_ms`) Invar's `list_window` `trans_prune` may
+      // run at most one `lays_out_alone` reclaim pass (`laid <= 1, made == 0`).
+      let dur_ms = if to_p == "rail" { shell_ui::MO_RAIL_UNPIN_MS } else { shell_ui::MO_RAIL_OPEN_MS }
+      let mut in_flight_laid = 0
       let mut anim_laid = 0
       let mut anim_made = 0
-      for f in t.tree_frames() { anim_laid += f.laid; anim_made += f.made }
-      debug_assert(anim_laid == 0 && anim_made == 0, "pinned->\{to_p}: anim laid=\{anim_laid} made=\{anim_made}")
+      let mut fi = 0
+      for f in t.tree_frames() {
+        let elapsed = (fi + 1).to_double() * step + 0.05
+        if elapsed < dur_ms { in_flight_laid += f.laid }
+        anim_laid += f.laid; anim_made += f.made
+        fi += 1
+      }
+      debug_assert(
+        in_flight_laid == 0 && anim_laid <= 1 && anim_made == 0,
+        "pinned->\{to_p} (dur=\{dur_ms}ms): in_flight_laid=\{in_flight_laid} anim_laid=\{anim_laid} anim_made=\{anim_made}",
+      )
       t.run_for(300.0)
       let (_, ty, _, th) = t.get(view::Role::Tab, label="Travel Guide").rect
       calls.clear()
@@ -2746,7 +2760,8 @@ test "rail in place: hover card split and folder capsules keep >=8pt card margin
       t.run_for(300.0)
       let card_x = if mirror { room.to_double() } else { 0.0 }
       let card_r = card_x + card_w.to_double()
-      let want_r_margin = if !mirror && seam == 9 { 10.0 } else { 8.0 }
+      let want_l_margin = shell_ui::RAIL_HOVER_EDGE
+      let want_r_margin = if !mirror && seam == 9 { want_l_margin + 2.0 } else { want_l_margin }
       let tag = "mirror=\{mirror} dark=\{dark} w=\{card_w}/\{seam} active=\{active_id} plat=\{plat} side=\{side}"
       let rects = t.drawn_rect_corners()
       if active_id == 102 || active_id == 103 {
@@ -2764,8 +2779,8 @@ test "rail in place: hover card split and folder capsules keep >=8pt card margin
         let l_margin = cx - card_x
         let r_margin = card_r - (cx + cw_w)
         debug_assert(
-          (l_margin - 8.0).abs() <= 0.5 && (r_margin - want_r_margin).abs() <= 0.5,
-          "\{tag}: split capsule margins l=\{l_margin} r=\{r_margin} (want l=8 r=\{want_r_margin})",
+          (l_margin - want_l_margin).abs() <= 0.5 && (r_margin - want_r_margin).abs() <= 0.5,
+          "\{tag}: split capsule margins l=\{l_margin} r=\{r_margin} (want l=\{want_l_margin} r=\{want_r_margin})",
         )
         let mut hw : Option[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))] = None
         for r in rects {
@@ -2817,8 +2832,8 @@ test "rail in place: hover card split and folder capsules keep >=8pt card margin
           let lm = r.0 - card_x
           let rm = card_r - (r.0 + r.2)
           debug_assert(
-            (lm - 8.0).abs() <= 0.5 && (rm - want_r_margin).abs() <= 0.5,
-            "\{tag}: open folder capsule margins l=\{lm} r=\{rm} (want l=8 r=\{want_r_margin})",
+            (lm - want_l_margin).abs() <= 0.5 && (rm - want_r_margin).abs() <= 0.5,
+            "\{tag}: open folder capsule margins l=\{lm} r=\{rm} (want l=\{want_l_margin} r=\{want_r_margin})",
           )
           saw_cap = true
         }
@@ -5671,5 +5686,351 @@ test "rail in place: async popupClosed(action) re-arms setSidebarTransientOpen a
         "popupClosed(failed) must early-return and NEVER emit setSidebarTransientOpen(true)",
       )
     })
+  })
+}
+
+test "rail in place: Library header clears card top by 12pt with zero phantom traffic-light gap while legacy stays unchanged" {
+  with_zan_test_globals(fn() {
+    let make_lib_snap = fn(in_place : Bool, pres : String, mirror : Bool, room : Int) -> String {
+      let side = if mirror { "right" } else { "left" }
+      let ip = if in_place {
+        "\"railInPlace\":true,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"topToolbarVisible\":true," +
+          "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true}"
+      } else {
+        "\"railInPlace\":false,\"collapsedIconRailPref\":false,\"topToolbarVisible\":false," +
+          "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true}"
+      }
+      let extra = if room > 0 { ",\"shadowRoom\":\{room}" } else { "" }
+      "{\"windowId\":\"w-lib-hd\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":100," +
+        "\"sidebarWidth\":244,\"sidebarExpandedWidth\":244,\"sidebarPresentation\":\"\{pres}\",\"sidebarSide\":\"\{side}\"," +
+        "\"leadingInset\":78,\"windowWidth\":1280,\"windowHeight\":800\{extra},\{ip}," +
+        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"tabs\":[{\"id\":100,\"title\":\"Weekly Review\",\"url\":\"https://weekly.example.com\",\"spaceId\":\"sp-work\"}]}"
+    }
+    // 1. railInPlace=true with leadingInset=78: Hover (left + right with shadowRoom=40) and Pinned (left)
+    //    plus a short 300pt window to verify Library rail icons never collide with the 42pt header.
+    for cfg in [
+      ("hover-left", "floating", false, 40, 760.0),
+      ("hover-right", "floating", true, 40, 760.0),
+      ("pinned-left", "pinned", false, 0, 760.0),
+      ("hover-short", "floating", false, 40, 300.0),
+    ] {
+      let (tag, pres, mirror, room, h) = cfg
+      let card_w = 244.0
+      let surf_w = card_w + room.to_double()
+      let card_x = if mirror { room.to_double() } else { 0.0 }
+      let store = rd_store(9980, make_lib_snap(true, pres, mirror, room))
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+        w=surf_w,
+        h=h,
+        theme=lg::ui_theme,
+        scroll_each_limit=50,
+        fanout_limit=64,
+      )
+      t.run_for(300.0)
+      store.library_open.set(true)
+      t.run_for(450.0)
+      let (_, fy, _, fh) = t.get(view::Role::TextField, label="Search Library").rect
+      let mut pill : Option[(Double, Double, Double, Double)] = None
+      for d in t.drawn() {
+        if pill is None && (d.ground & 0xFFL) != 0L && d.w > card_w / 3.0 && d.h >= 28.0 && d.h < 40.0 && d.y <= fy && d.y + d.h >= fy + fh {
+          pill = Some((d.x, d.y, d.w, d.h))
+        }
+      }
+      guard pill is Some((sx, sy, sw, sh)) else { panic("\{tag}: no Library search pill drawn") }
+      let push = if mirror { 0.0 } else { store.library_push.untracked().to_double() }
+      let rail_w = zan_lib_rail_w(card_w + push)
+      let left_gap = sx - (card_x + rail_w)
+      let seam = if pres == "pinned" { store.effective_trailing_seam() } else { 0.0 }
+      let right_gap = (card_x + card_w - seam + push) - (sx + sw)
+      debug_assert(
+        sy >= 11.5 && sy <= 13.0 && sh >= 28.0 && fy >= 17.0 && fy + fh <= sy + sh,
+        "\{tag}: search pill top y=\{sy} h=\{sh} (field y=\{fy} h=\{fh}) must sit ~12pt below card top without clipping",
+      )
+      debug_assert(
+        left_gap >= 10.0 && left_gap <= 14.0,
+        "\{tag}: search pill left gap from Library rail must be ~12pt (zero phantom traffic-light gap), got \{left_gap}",
+      )
+      debug_assert(
+        right_gap >= 10.0 && right_gap <= 14.0,
+        "\{tag}: search pill right gap from card edge must be ~12pt, got \{right_gap}",
+      )
+      let (_, dl_y, _, _) = t.get(view::Role::Button, label="Downloads").rect
+      debug_assert(
+        dl_y >= sy + sh - 0.5,
+        "\{tag}: Library rail first icon y=\{dl_y} must stay below search header \{sy + sh}",
+      )
+      t.dispose()
+    }
+    // 2. Legacy railInPlace=false with leadingInset=78: search bar MUST still clear traffic lights (`sx >= 84pt`).
+    let leg_store = rd_store(9984, make_lib_snap(false, "pinned", false, 0))
+    let tl = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, leg_store) },
+      w=244.0,
+      h=760.0,
+      theme=lg::ui_theme,
+      scroll_each_limit=50,
+      fanout_limit=64,
+    )
+    tl.run_for(300.0)
+    leg_store.library_open.set(true)
+    tl.run_for(450.0)
+    let (_, lfy, _, lfh) = tl.get(view::Role::TextField, label="Search Library").rect
+    let mut leg_pill : Option[(Double, Double, Double, Double)] = None
+    for d in tl.drawn() {
+      if leg_pill is None && (d.ground & 0xFFL) != 0L && d.w > 80.0 && d.h >= 28.0 && d.h < 40.0 && d.y <= lfy && d.y + d.h >= lfy + lfh {
+        leg_pill = Some((d.x, d.y, d.w, d.h))
+      }
+    }
+    guard leg_pill is Some((lsx, lsy, _, lsh)) else { panic("legacy: no Library search pill drawn") }
+    debug_assert(
+      lsx >= 84.0 && lsh >= 28.0 && lsy >= 4.0,
+      "legacy railInPlace=false must keep traffic-light clearance (got sx=\{lsx} sy=\{lsy} sh=\{lsh})",
+    )
+    tl.dispose()
+  })
+}
+
+test "rail in place: resting 52pt icons and 40pt capsules center symmetrically in 60pt channel on left and right" {
+  with_zan_test_globals(fn() {
+    for mirror in [false, true] {
+      let side_tag = if mirror { "right" } else { "left" }
+      let snap = rd_new_snapshot("rail", mirror~, favs=6, n=7)
+        .replace("\"sidebarWidth\":250", "\"sidebarWidth\":52")
+      let store = rd_store(if mirror { 9986 } else { 9985 }, snap)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+        w=shell_ui::RAIL_W,
+        h=760.0,
+        theme=lg::ui_theme,
+        scroll_each_limit=50,
+        fanout_limit=64,
+      )
+      t.run_for(300.0)
+      let icons = rd_icons(t)
+      debug_assert(icons.length() >= 8, "\{side_tag}: expected >=8 resting rail icons, got \{icons.length()}")
+      let want_icon_cx = if mirror { shell_ui::RAIL_W - 30.0 } else { 30.0 }
+      for ic in icons {
+        let cx = ic.1 + 8.0
+        debug_assert(
+          (cx - want_icon_cx).abs() <= 0.5,
+          "\{side_tag}: resting 52pt icon center \{cx} must equal \{want_icon_cx} (30pt from window edge in 60pt channel)",
+        )
+      }
+      // 40pt folder and split capsules must sit at [10, 50] on left and [2, 42] on right (10pt from window & page edges).
+      let want_cap_x = if mirror { 2.0 } else { 10.0 }
+      let mut caps_checked = 0
+      for r in t.drawn_rect_corners() {
+        let (rx, _, rw, rh, c, _) = r
+        if (rw - 40.0).abs() <= 0.5 && rh >= 36.0 && (c & 0xFFL) > 0L {
+          debug_assert(
+            (rx - want_cap_x).abs() <= 0.5 && rx >= 0.0 && rx + rw <= shell_ui::RAIL_W + 0.1,
+            "\{side_tag}: resting 40pt capsule [\{rx}, \{rx + rw}] must be [\{want_cap_x}, \{want_cap_x + 40.0}] inside 52pt surface",
+          )
+          caps_checked += 1
+        }
+      }
+      debug_assert(caps_checked >= 2, "\{side_tag}: expected >=2 resting 40pt capsules (folder + split), got \{caps_checked}")
+      t.dispose()
+    }
+    // Verify expanded hover card aligns icons at card_x + RAIL_ICON_X on both left and right with straight corners & active shadow.
+    for mirror in [false, true] {
+      let side_tag = if mirror { "right" } else { "left" }
+      let room = 40.0
+      let card_w = 244.0
+      let surf_w = card_w + room
+      let card_x = if mirror { room } else { 0.0 }
+      let snap = rd_new_snapshot("floating", mirror~, favs=6, n=7)
+        .replace("\"sidebarWidth\":250", "\"sidebarWidth\":244")
+        .replace("\"sidebarExpandedWidth\":250", "\"sidebarExpandedWidth\":244")
+        .replace("\"windowWidth\":1100", "\"windowWidth\":1280,\"shadowRoom\":40")
+      let store = rd_store(if mirror { 9988 } else { 9987 }, snap)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+        w=surf_w,
+        h=760.0,
+        theme=lg::ui_theme,
+        scroll_each_limit=50,
+        fanout_limit=64,
+      )
+      t.run_for(300.0)
+      let icons = rd_icons(t)
+      debug_assert(icons.length() >= 8, "\{side_tag} hover: expected >=8 icons")
+      let want_ix = card_x + shell_ui::RAIL_ICON_X
+      for ic in icons {
+        debug_assert(
+          (ic.1 - want_ix).abs() <= 0.5,
+          "\{side_tag} hover: icon x=\{ic.1} must align to card_x + RAIL_ICON_X (\{want_ix})",
+        )
+      }
+      // Outer floating hover card ground must have straight top/bottom corners (0,0,0,0) — no 12pt corner notches.
+      let mut saw_card_ground = false
+      for r in t.drawn_rect_corners() {
+        let (rx, ry, rw, rh, _, rads) = r
+        if (rx - card_x).abs() <= 0.5 && ry <= 0.5 && (rw - card_w).abs() <= 0.5 && rh >= 758.0 {
+          saw_card_ground = true
+          debug_assert(
+            rads.0 == 0.0 && rads.1 == 0.0 && rads.2 == 0.0 && rads.3 == 0.0,
+            "\{side_tag} hover: floating card must use straight corners (0,0,0,0), got (\{rads.0},\{rads.1},\{rads.2},\{rads.3})",
+          )
+        }
+      }
+      debug_assert(saw_card_ground, "\{side_tag} hover: expected full-height card ground rect")
+      // Page-side shadow must remain active in the shadowRoom band.
+      debug_assert(rd_lift(t) > 0, "\{side_tag} hover: shadowRoom must preserve soft page-side shadow (lift=\{rd_lift(t)})")
+      t.dispose()
+    }
+  })
+}
+
+test "rail in place: sync strip (IconOnly/Compact/Full) and media bar align to true sb_lead on left and right without clipping" {
+  with_zan_test_globals(fn() {
+    let mk_footer_snap = fn(pres : String, mirror : Bool, ew : Int, room : Int) -> String {
+      let side = if mirror { "right" } else { "left" }
+      let sw = if pres == "rail" { 52 } else { ew }
+      let extra = if room > 0 { ",\"shadowRoom\":\{room}" } else { "" }
+      "{\"windowId\":\"w-rail-foot\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":100," +
+        "\"sidebarWidth\":\{sw},\"sidebarExpandedWidth\":\{ew},\"sidebarPresentation\":\"\{pres}\",\"sidebarSide\":\"\{side}\",\"sidebarSidePref\":\"\{side}\"," +
+        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"railInPlace\":true," +
+        "\"windowWidth\":1280,\"windowHeight\":760\{extra}," +
+        "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true}," +
+        "\"syncStatus\":{\"configured\":true,\"featureEnabled\":true,\"enabled\":true,\"state\":\"paused_reauth\",\"message\":\"\",\"accountEmail\":\"lin@example.com\",\"lastSyncMs\":0,\"nextRetryMs\":0,\"consecutiveFailures\":0,\"deviceId\":\"dev-self\",\"pendingChanges\":false,\"syncedScopes\":[\"tabs\"],\"scopes\":{\"tabs\":true,\"history\":true,\"spaces\":true,\"bookmarks\":true,\"extensions\":false}}," +
+        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"tabs\":[" +
+        "{\"id\":100,\"title\":\"Weekly Review\",\"url\":\"https://weekly.example.com\",\"spaceId\":\"sp-work\"}," +
+        "{\"id\":101,\"title\":\"Podcast Episode\",\"url\":\"https://podcast.example.com\",\"spaceId\":\"sp-work\",\"audible\":true}" +
+        "]}"
+    }
+    let band_icon_bounds = fn(t : ui::Tester, grp : (Double, Double, Double, Double), max_x : Double) -> Option[(Double, Double)] {
+      let mut min_l = 1.0e9
+      let mut max_r = -1.0e9
+      for c in t.drawn_cut() {
+        let (_kind, rx, ry, rw, rh, _clip) = c
+        if rw > 0.0 && rw <= 24.5 && rh > 0.0 && rh <= 24.5 &&
+          rx < max_x &&
+          ry >= grp.1 - 1.0 && ry + rh <= grp.1 + grp.3 + 1.0 {
+          if rx < min_l { min_l = rx }
+          if rx + rw > max_r { max_r = rx + rw }
+        }
+      }
+      if min_l < max_r { Some((min_l, max_r)) } else { None }
+    }
+    let media_tile_bounds = fn(t : ui::Tester, grp : (Double, Double, Double, Double), max_x : Double) -> Option[(Double, Double)] {
+      // Scaled 24->16pt favicon tile inside `art_wrap` (excluding the 14x14 bottom-right rail audio badge).
+      for c in t.drawn_cut() {
+        let (_kind, rx, ry, rw, rh, _clip) = c
+        if rw >= 15.5 && rw <= 16.5 && rh >= 15.5 && rh <= 16.5 &&
+          rx < max_x &&
+          ry >= grp.1 - 1.0 && ry + rh <= grp.1 + grp.3 + 1.0 {
+          return Some((rx, rx + rw))
+        }
+      }
+      None
+    }
+    let mut id = 9990
+    for mirror in [false, true] {
+      let side_tag = if mirror { "right" } else { "left" }
+      for ew in [148, 180, 244] {
+        // 1. Resting 52pt Rail: Sync strip + Now Playing bar must sit inside [0, 52] and center at 30pt (left) / 22pt (right).
+        id += 1
+        let want_rest_cx = if mirror { shell_ui::RAIL_W - 30.0 } else { 30.0 }
+        let sr = rd_store(id, mk_footer_snap("rail", mirror, ew, 0))
+        let tr = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_sidebar_view(root, sr) },
+          w=52.0,
+          h=760.0,
+          theme=lg::ui_theme,
+          scroll_each_limit=50,
+          fanout_limit=64,
+        )
+        tr.run_for(350.0)
+        tr.draw()
+        let sync_grp = tr.get(view::Role::Group, label="Sync").rect
+        if ew == 180 {
+          let (lx, _, lw, _) = tr.get(view::Role::Button, label="Sync paused. Open Sync settings").rect
+          let lcx = lx + lw * 0.5
+          debug_assert(
+            lx >= -0.1 && lx + lw <= 52.1 && (lcx - want_rest_cx).abs() <= 0.6,
+            "\{side_tag} rail ew=\{ew} Compact sync button [\{lx}, \{lx + lw}] cx=\{lcx} must sit in [0,52] centered at \{want_rest_cx}",
+          )
+        } else {
+          guard band_icon_bounds(tr, sync_grp, 52.0) is Some((sx0, sx1)) else {
+            panic("\{side_tag} rail ew=\{ew}: no Sync icon drawn")
+          }
+          let scx = (sx0 + sx1) * 0.5
+          debug_assert(
+            sx0 >= -0.1 && sx1 <= 52.1 && (scx - want_rest_cx).abs() <= 1.0,
+            "\{side_tag} rail ew=\{ew} sync icon [\{sx0}, \{sx1}] cx=\{scx} must sit in [0,52] centered at \{want_rest_cx}",
+          )
+        }
+        let media_grp = tr.get(view::Role::Group, label="Now Playing").rect
+        guard media_tile_bounds(tr, media_grp, 52.0) is Some((mx0, mx1)) else {
+          panic("\{side_tag} rail ew=\{ew}: no Now Playing 16pt favicon tile drawn")
+        }
+        guard band_icon_bounds(tr, media_grp, 52.0) is Some((mb0, mb1)) else {
+          panic("\{side_tag} rail ew=\{ew}: no Now Playing shapes drawn")
+        }
+        let mcx = (mx0 + mx1) * 0.5
+        debug_assert(
+          mb0 >= -0.1 && mb1 <= 52.1 && (mcx - want_rest_cx).abs() <= 0.6,
+          "\{side_tag} rail ew=\{ew} media tile [\{mx0}, \{mx1}] cx=\{mcx} (union [\{mb0}, \{mb1}]) must sit in [0,52] centered at \{want_rest_cx}",
+        )
+        tr.dispose()
+
+        // 2. Expanded Hover (ew + 40 shadowRoom): icons/Compact button center at card_x + 30pt; 180pt Compact trailing action visible with zero overlap.
+        id += 1
+        let room = 40.0
+        let card_x = if mirror { room } else { 0.0 }
+        let want_hov_cx = card_x + 30.0
+        let sh = rd_store(id, mk_footer_snap("floating", mirror, ew, 40))
+        let th = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_sidebar_view(root, sh) },
+          w=ew.to_double() + room,
+          h=760.0,
+          theme=lg::ui_theme,
+          scroll_each_limit=50,
+          fanout_limit=64,
+        )
+        th.run_for(350.0)
+        // Move pointer into the expanded card away from the right 52pt column so right-side ends_free unlocks trailing action.
+        th.move_to(card_x + 60.0, 200.0)
+        th.run_for(120.0)
+        th.draw()
+        let hsync_grp = th.get(view::Role::Group, label="Sync").rect
+        if ew == 180 {
+          let (lx, _, lw, _) = th.get(view::Role::Button, label="Sync paused. Open Sync settings").rect
+          let lcx = lx + lw * 0.5
+          debug_assert(
+            (lcx - want_hov_cx).abs() <= 0.6,
+            "\{side_tag} hover ew=\{ew} Compact sync lead [\{lx}, \{lx + lw}] cx=\{lcx} must center at \{want_hov_cx}",
+          )
+          let (ax, _, aw, _) = th.get(view::Role::Button, label="Sign in again").rect
+          debug_assert(
+            aw > 0.0 && ax >= lx + lw + 1.5 && ax + aw <= card_x + ew.to_double() + 0.5,
+            "\{side_tag} hover ew=\{ew} Compact trailing action [\{ax}, \{ax + aw}] must not overlap lead [\{lx}, \{lx + lw}] or overflow card",
+          )
+        } else {
+          guard band_icon_bounds(th, hsync_grp, card_x + 42.0) is Some((sx0, sx1)) else {
+            panic("\{side_tag} hover ew=\{ew}: no Sync icon drawn")
+          }
+          let scx = (sx0 + sx1) * 0.5
+          debug_assert(
+            (scx - want_hov_cx).abs() <= 1.0,
+            "\{side_tag} hover ew=\{ew} sync icon [\{sx0}, \{sx1}] cx=\{scx} must center at \{want_hov_cx}",
+          )
+        }
+        let hmedia_grp = th.get(view::Role::Group, label="Now Playing").rect
+        guard media_tile_bounds(th, hmedia_grp, card_x + 52.0) is Some((mx0, mx1)) else {
+          panic("\{side_tag} hover ew=\{ew}: no Now Playing 16pt favicon tile drawn")
+        }
+        let mcx = (mx0 + mx1) * 0.5
+        debug_assert(
+          (mcx - want_hov_cx).abs() <= 0.6,
+          "\{side_tag} hover ew=\{ew} media tile [\{mx0}, \{mx1}] cx=\{mcx} must center at \{want_hov_cx}",
+        )
+        th.dispose()
+      }
+    }
   })
 }
