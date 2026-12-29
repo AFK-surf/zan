@@ -5371,3 +5371,305 @@ test "rail in place: native popup handoff holds rail_popup_handoff across synchr
     }
   })
 }
+
+test "rail in place: async popupClosed(action) re-arms setSidebarTransientOpen after intervening dismiss, with strict negative guards" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":1440,\"h\":900}"
+    let spaces = "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]"
+    let folders_json = "\"folders\":[{\"id\":\"f-work\",\"name\":\"Docs\",\"spaceId\":\"w\",\"collapsed\":false}]"
+    let make_snap = fn(rail_in_place : Bool, pres : String, extra : String) -> String {
+      let caps = if rail_in_place {
+        "\"hostCaps\":{\"popupV1\":true,\"railInPlaceV1\":true,\"sidebarTransientDismissV1\":true}"
+      } else {
+        "\"hostCaps\":{\"popupV1\":true,\"sidebarTransientDismissV1\":true}"
+      }
+      let rail_fields = if rail_in_place {
+        ",\"railInPlace\":true,\"sidebarPresentation\":\"" + pres + "\",\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"sidebarExpandedWidth\":244,\"shadowRoom\":40,\"topToolbarVisible\":true"
+      } else {
+        ",\"railInPlace\":false,\"sidebarPresentation\":\"pinned\",\"collapsedIconRailPref\":false,\"sidebarExpandedWidth\":244"
+      }
+      "{\"windowId\":\"w-rearm\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"darkMode\":false,\"folderRenameCapable\":true," +
+      caps + rail_fields + "," + spaces + "," + folders_json +
+      ",\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+    }
+
+    let count_transient = fn(log : Array[(String, String, String)], want_payload : String) -> Int {
+      let mut n = 0
+      for e in log {
+        if e.0 == "sb" && e.1 == "setSidebarTransientOpen" && e.2 == want_payload { n += 1 }
+      }
+      n
+    }
+
+    // Async mount helper: `popupClose` does NOT immediately push `popupClosed` (models Chromium PostTask).
+    let mount_async_popup = fn(
+      rail_in_place : Bool,
+      sb_wid : Int,
+      ov_wid : Int,
+      kind : String,
+      target : String,
+      popup_id : String,
+      gen : Int,
+      run : (ui::Tester, SidebarStore, SidebarStore, Array[(String, String, String)], String) -> Unit,
+    ) -> Unit {
+      let log : Array[(String, String, String)] = []
+      let sb_ref : signals::Ref[Option[SidebarStore]] = ui::ref_new(None)
+      let pres0 = if rail_in_place { "floating" } else { "pinned" }
+      let sb_store = SidebarStore::new(sb_wid, fn(m, p) {
+        log.push(("sb", m, p))
+        if rail_in_place && m == "setSidebarTransientOpen" && p == "{\"open\":false}" {
+          if sb_ref.v is Some(sb) {
+            signals::isolate_turn(fn() {
+              sb.apply_snapshot(parse_snapshot_json(make_snap(true, "rail", "")))
+            })
+          }
+        }
+      }, fn(_, _, _, _) { () })
+      sb_ref.v = Some(sb_store)
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(rail_in_place, pres0, "")))
+
+      let card_h = if kind == "space" { 440 } else { 200 }
+      let card_w = if kind == "space" { 260 } else { 220 }
+      let raw_open = popup_open_json(
+        popup_id, popup_id, kind, target, false,
+        PopupRect::{ x: 12, y: 680, w: 28, h: 28 },
+        PopupRect::{ x: 18, y: 200, w: card_w, h: card_h },
+      )
+      let packet = raw_open.slice(0, raw_open.length() - 1) +
+        ",\"windowId\":\"w-rearm\",\"originSurface\":" + sb_wid.to_string() +
+        ",\"generation\":" + gen.to_string() + ",\"workAreaLocalDip\":" + area + "}"
+      guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("invalid async popup packet") }
+
+      let ov_ref : signals::Ref[Option[SidebarStore]] = ui::ref_new(None)
+      let ov_store = SidebarStore::new(ov_wid, fn(m, p) {
+        log.push(("ov", m, p))
+        if m == "popupClose" {
+          // Close the overlay popup surface only; host delivers `popupClosed` to `sb_store` asynchronously later.
+          signals::isolate_turn(fn() {
+            if ov_ref.v is Some(ov) {
+              ov.apply_snapshot(parse_snapshot_json(
+                make_snap(rail_in_place, pres0, ",\"overlay\":{\"intent\":\"\",\"open\":false,\"seq\":" + (gen + 1).to_string() + "}"),
+              ))
+            }
+          })
+        }
+      }, fn(_, _, _, _) { () })
+      ov_ref.v = Some(ov_store)
+      ov_store.apply_snapshot(parse_snapshot_json(
+        make_snap(rail_in_place, pres0, ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":" + gen.to_string() + ",\"popup\":" + packet + "}"),
+      ))
+
+      let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+      let t = ui::Tester::tree(fn(root) {
+        root_ref.v = Some(root)
+        let _ = root.row(view::Live::Is(true))
+        let _ = root.box(fn(sb_slot : view::View) -> Unit {
+          let _ = sb_slot.size(284.0, 760.0)
+          build_sidebar_view(sb_slot, sb_store)
+        })
+        let _ = root.box(fn(ov_slot : view::View) -> Unit {
+          let _ = ov_slot.size(menu.bounds.w.to_double(), menu.bounds.h.to_double())
+          build_overlay_view(ov_slot, ov_store)
+        })
+      }, w=780.0, h=760.0, theme=lg::ui_theme)
+      t.run_for(280.0)
+      guard root_ref.v is Some(tree_root) else { panic("missing async test root view") }
+      sb_store.select_context_menu(kind, target)
+      sb_store.popup.opening.v = Some(PopupAttempt::{
+        id: menu.id, epoch: gen, root: tree_root, asked_geometry: true, window: "w-rearm", profile: "Default",
+        kind, target, anchor: menu.anchor, keyboard: false, before_close: None, require_space: None,
+        area: Some(PopupRect::{ x: 0, y: 0, w: 1440, h: 900 }), card_height: card_h, submitted: true, generation: gen,
+        refocus: fn(_) { None },
+      })
+      sb_store.popup.pending.set(false)
+      sb_store.popup.presented.set(true)
+      t.run_for(48.0)
+      log.clear()
+      run(t, sb_store, ov_store, log, menu.id)
+      t.dispose()
+    }
+
+    let closed_json = fn(popup_id : String, gen : Int, reason : String, dismiss_seq : Int) -> String {
+      let d = if dismiss_seq > 0 { ",\"sidebarDismissSeq\":" + dismiss_seq.to_string() } else { "" }
+      d + ",\"popupClosed\":{\"popupId\":\"" + popup_id + "\",\"openerToken\":\"" + popup_id +
+      "\",\"generation\":" + gen.to_string() + ",\"reason\":\"" + reason + "\",\"restoreFocus\":false}"
+    }
+
+    // 1a. Positive case: async PostTask popupClose + intervening host dismiss=1 -> popupClosed(action) re-arms open:true.
+    mount_async_popup(true, 9951, 9952, "create", "create", "rearm-1", 61, fn(t, sb_store, _ov_store, log, pid) {
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover, "positive case starts in Hover")
+      t.click(view::Role::Button, label="New Folder")
+      t.run_for(48.0)
+      debug_assert(sb_store.new_folder_open.untracked(), "New Folder opens inline creator before async popupClosed")
+      // Host DismissTransientPopovers (`sidebarDismissSeq: 1`) lands before async popupClosed and clears host lock.
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", ",\"sidebarDismissSeq\":1")))
+      t.run_for(48.0)
+      debug_assert(
+        sb_store.new_folder_open.untracked() && sb_store.context_menu_kind.untracked() == "create",
+        "intervening dismiss=1 leaves presented popup & inline creator intact while pres=floating",
+      )
+      // Async `popupClosed(reason="action")` arrives: must re-arm `setSidebarTransientOpen({"open":true})`.
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", closed_json(pid, 61, "action", 1))))
+      t.run_for(48.0)
+      debug_assert(
+        count_transient(log, "{\"open\":true}") == 1 && count_transient(log, "{\"open\":false}") == 0,
+        "popupClosed(action) with active New Folder handoff must re-arm open:true once with zero open:false",
+      )
+      debug_assert(
+        sb_store.new_folder_open.untracked() &&
+        sb_store.context_menu_kind.untracked() == "" &&
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
+        "New Folder stays open in Hover after popupClosed(action) re-arm",
+      )
+      // Escape ends inline editing and cleanly releases open:false back to Rail.
+      log.clear()
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      debug_assert(!sb_store.new_folder_open.untracked(), "Escape closes New Folder")
+      debug_assert(
+        count_transient(log, "{\"open\":false}") >= 1 && sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail,
+        "Escape emits open:false and collapses cleanly back to Rail",
+      )
+    })
+
+    // 1b. Positive case (`closing` branch): Space popup -> "Manage Spaces…" moves request into `popup.closing`
+    //     before async `popupClosed(action)` arrives; must re-arm once, ignore duplicate receipts, and release on close.
+    mount_async_popup(true, 9953, 9954, "space", "w", "rearm-spaces", 62, fn(t, sb_store, _ov_store, log, pid) {
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover, "Manage Spaces case starts in Hover")
+      t.click(view::Role::Button, label="Manage Spaces…")
+      t.run_for(48.0)
+      debug_assert(
+        sb_store.library_open.untracked() &&
+        sb_store.library_section.untracked() == "spaces" &&
+        sb_store.popup.closing.v is Some(_) &&
+        sb_store.popup.opening.v is None,
+        "Manage Spaces opens Library and moves popup request from opening into closing",
+      )
+      // Host DismissTransientPopovers (`sidebarDismissSeq: 1`) arrives while pres=floating.
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", ",\"sidebarDismissSeq\":1")))
+      t.run_for(48.0)
+      debug_assert(
+        sb_store.library_open.untracked() && sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
+        "intervening dismiss=1 leaves Library open in Hover",
+      )
+      // Async `popupClosed(reason="action")` hits `closing` branch -> must re-arm open:true exactly once.
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", closed_json(pid, 62, "action", 1))))
+      t.run_for(48.0)
+      debug_assert(
+        count_transient(log, "{\"open\":true}") == 1 && count_transient(log, "{\"open\":false}") == 0,
+        "closing-branch popupClosed(action) with Library open must re-arm open:true once with zero open:false",
+      )
+      debug_assert(
+        sb_store.library_open.untracked() &&
+        sb_store.popup.closing.v is None &&
+        sb_store.rail_mode.untracked() == shell_ui::RailMode::Hover,
+        "Library stays open in Hover and popup.closing is cleared after re-arm",
+      )
+      // Duplicate identical `popupClosed(reason="action")` must NOT re-arm a second time.
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", closed_json(pid, 62, "action", 1))))
+      t.run_for(48.0)
+      debug_assert(
+        count_transient(log, "{\"open\":true}") == 0 && count_transient(log, "{\"open\":false}") == 0,
+        "duplicate popupClosed(action) after closing cleared must emit zero extra transient opens",
+      )
+      // Closing Library emits open:false and collapses cleanly back to Rail.
+      log.clear()
+      sb_store.library_open.set(false)
+      t.run_for(120.0)
+      debug_assert(
+        count_transient(log, "{\"open\":false}") >= 1 && sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail,
+        "closing Library emits open:false and collapses cleanly back to Rail",
+      )
+    })
+
+    // 2. Negative case 1: non-action reasons ("outside", "dismiss", "escape") MUST NOT re-arm open:true,
+    //    even if a sidebar inline target is active.
+    let mut neg_idx = 0
+    for reason in ["outside", "dismiss", "escape"] {
+      neg_idx += 1
+      let gen = 70 + neg_idx
+      mount_async_popup(true, 9960 + neg_idx * 2, 9961 + neg_idx * 2, "create", "create", "rearm-neg-" + reason, gen, fn(t, sb_store, _ov_store, log, pid) {
+        sb_store.new_folder_open.set(true)
+        t.run_for(48.0)
+        log.clear()
+        sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", closed_json(pid, gen, reason, 1))))
+        t.run_for(48.0)
+        debug_assert(
+          count_transient(log, "{\"open\":true}") == 0,
+          "popupClosed(reason=" + reason + ") must NEVER re-arm setSidebarTransientOpen(true)",
+        )
+      })
+    }
+
+    // 3. Negative case 2: reason="action" with NO active handoff target (e.g. clicking "New Tab") MUST NOT re-arm open:true
+    //    and must release open:false cleanly back to Rail.
+    mount_async_popup(true, 9971, 9972, "create", "create", "rearm-newtab", 81, fn(t, sb_store, _ov_store, log, pid) {
+      let mut hit_new_tab = false
+      for b in t.all(view::Role::Button) {
+        if b.label == "New Tab" && b.rect.0 >= 280.0 {
+          t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
+          hit_new_tab = true
+          break
+        }
+      }
+      debug_assert(hit_new_tab, "found New Tab button inside overlay create popup")
+      t.run_for(48.0)
+      let mut saw_popup_close_action = false
+      let mut saw_create_tab = false
+      for e in log {
+        if e.0 == "ov" && e.1 == "popupClose" && e.2.contains("\"reason\":\"action\"") {
+          saw_popup_close_action = true
+        }
+        if e.0 == "sb" && e.1 == "createTab" {
+          saw_create_tab = true
+        }
+      }
+      debug_assert(
+        saw_popup_close_action && saw_create_tab,
+        "clicking New Tab inside overlay popup must invoke popupClose(reason=action) and sb.createTab",
+      )
+      debug_assert(!sb_store.has_active_rail_card_handoff(), "New Tab leaves no active rail card handoff")
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", closed_json(pid, 81, "action", 1))))
+      t.run_for(48.0)
+      debug_assert(
+        count_transient(log, "{\"open\":true}") == 0 && count_transient(log, "{\"open\":false}") >= 1,
+        "popupClosed(action) with no handoff target must NOT emit open:true and must release open:false",
+      )
+      debug_assert(sb_store.rail_mode.untracked() == shell_ui::RailMode::Rail, "New Tab releases back to Rail")
+    })
+
+    // 4. Negative case 3: legacy rail_in_place=false with reason="action" MUST NOT emit extra open:true.
+    mount_async_popup(false, 9973, 9974, "create", "create", "rearm-legacy", 82, fn(t, sb_store, _ov_store, log, pid) {
+      debug_assert(!sb_store.rail_in_place.untracked(), "legacy case runs with rail_in_place=false")
+      t.click(view::Role::Button, label="New Folder")
+      t.run_for(48.0)
+      debug_assert(sb_store.new_folder_open.untracked(), "legacy New Folder opens inline creator")
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(false, "pinned", closed_json(pid, 82, "action", 1))))
+      t.run_for(48.0)
+      debug_assert(
+        count_transient(log, "{\"open\":true}") == 0,
+        "legacy rail_in_place=false popupClosed(action) must NOT emit setSidebarTransientOpen(true)",
+      )
+    })
+
+    // 5. Negative case 4: reason="failed" early-returns and MUST NOT re-arm open:true.
+    mount_async_popup(true, 9975, 9976, "create", "create", "rearm-failed", 83, fn(t, sb_store, _ov_store, log, pid) {
+      sb_store.new_folder_open.set(true)
+      t.run_for(48.0)
+      log.clear()
+      sb_store.apply_snapshot(parse_snapshot_json(make_snap(true, "floating", closed_json(pid, 83, "failed", 1))))
+      t.run_for(48.0)
+      debug_assert(
+        count_transient(log, "{\"open\":true}") == 0,
+        "popupClosed(failed) must early-return and NEVER emit setSidebarTransientOpen(true)",
+      )
+    })
+  })
+}

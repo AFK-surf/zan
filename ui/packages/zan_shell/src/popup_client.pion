@@ -270,13 +270,40 @@ fn SidebarStore::popup_reply(self : SidebarStore, method : String, epoch : Int,
   self.popup.set_opening(None)
 }
 
+fn SidebarStore::has_active_rail_card_handoff(self : SidebarStore) -> Bool {
+  signals::untracked(fn() {
+    self.library_open.get() ||
+      self.rail_popup_handoff.get() ||
+      self.rail_space_go_req.get() >= 0L ||
+      self.new_folder_open.get() ||
+      self.new_space_open.get() ||
+      self.space_edit.place.get() == "sidebar" ||
+      self.pin_rename.at.count() > 0 ||
+      self.folder_rename.at.count() > 0
+  })
+}
+
 fn SidebarStore::receive_popup_close(self : SidebarStore, receipt : PopupCloseReceipt, snap : SidebarSnapshot) -> Unit {
   let matches = fn(req : PopupAttempt) {
     req.window == snap.window_id && req.profile == snap.active_profile_id && req.id == receipt.id &&
       receipt.opener == req.id && req.submitted && (req.generation == 0 || req.generation == receipt.generation)
   }
+  // On macOS Real Chromium, `popupClose` runs via `PostTask`: between `handoff_rail_card` opening
+  // the sidebar inline creator/panel and `popupClosed` arriving, host `DismissTransientPopovers`
+  // (`sidebarDismissSeq`) can clear `rail_transient_expand_lock_` while `sidebar_transient_wanted()`
+  // stays `true` (no edge transition). Re-arm the host lock when an action-driven close lands with
+  // an active rail card handoff target still open (both on `opening` and on `closing`, e.g. when
+  // `zan_library_open` already moved the request into `closing`).
+  let rearm_if_action = fn() {
+    if !receipt.failed && receipt.action && self.rail_in_place.untracked() &&
+        self.rail_mode.untracked().allows_card_actions() &&
+        self.has_active_rail_card_handoff() {
+      (self.invoke)("setSidebarTransientOpen", "{\"open\":true}")
+    }
+  }
   if self.popup.closing.v is Some(old) && matches(old) {
     self.popup.set_closing(None)
+    if self.popup.opening.v is None { rearm_if_action() }
     self.request_popup_geometry()
   }
   if self.popup.deleted_opener.v is Some(old) && matches(old) {
@@ -294,6 +321,7 @@ fn SidebarStore::receive_popup_close(self : SidebarStore, receipt : PopupCloseRe
     if req.before_close is Some(f) { f() |> ignore }
   }
   self.close_context_menu(at_once=true)
+  rearm_if_action()
   if receipt.restore { self.restore_popup_focus(req, snap) }
 }
 

@@ -327,6 +327,7 @@ pub struct PopupCloseReceipt {
   opener : String
   restore : Bool
   failed : Bool
+  action : Bool
 }
 
 fn sj_popup_close(j : SnapJson) -> Option[PopupCloseReceipt] {
@@ -345,5 +346,5 @@ fn sj_popup_close(j : SnapJson) -> Option[PopupCloseReceipt] {
     else { sj_skip(j) }
   }
   if j.failed || id == "" || generation <= 0 || opener == "" { return None }
-  Some(PopupCloseReceipt::{ id, generation, opener, failed:reason == "failed", restore:restore && reason == "escape" })
+  Some(PopupCloseReceipt::{ id, generation, opener, failed:reason == "failed", restore:restore && reason == "escape", action:reason == "action" })
 }

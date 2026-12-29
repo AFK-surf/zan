@@ -32,15 +32,16 @@ test "Popup close receipts keep keyboard restoration specific to Escape and its 
   let root = "{\"popupId\":\"menu\",\"generation\":9,\"openerToken\":\"row-7\","
   let escape = root + "\"reason\":\"escape\",\"restoreFocus\":true}"
   debug_assert(sj_popup_close(SnapJson::new(escape)) == Some(PopupCloseReceipt::{
-    id:"menu", generation:9, opener:"row-7", failed:false, restore:true
+    id:"menu", generation:9, opener:"row-7", failed:false, restore:true, action:false
   }), "restore the keyboard opener")
   for reason in ["action", "outside", "deactivate", "geometry"] {
     let closed = root + "\"reason\":\"" + reason + "\",\"restoreFocus\":true}"
     guard sj_popup_close(SnapJson::new(closed)) is Some(receipt) else { debug_assert(false, "receipt"); return }
     debug_assert(!receipt.restore, "closing elsewhere leaves its new target focused")
+    debug_assert(receipt.action == (reason == "action"), "action flag is true only for reason=action")
   }
   debug_assert(sj_popup_close(SnapJson::new(root + "\"reason\":\"escape\"}")) ==
-    Some(PopupCloseReceipt::{ id:"menu", generation:9, opener:"row-7", failed:false, restore:false }),
+    Some(PopupCloseReceipt::{ id:"menu", generation:9, opener:"row-7", failed:false, restore:false, action:false }),
     "absent native ownership never grants focus")
   debug_assert(sj_popup_close(SnapJson::new("{\"popupId\":\"menu\"}")) == None, "incomplete receipt")
 }
