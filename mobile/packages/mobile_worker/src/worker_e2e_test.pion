@@ -803,11 +803,11 @@ test "7. P1#2 Loading pin B + 401 merges/persists A+B across switch-before-drain
   // 7c. Verified ClearPendingPins: wrong account AND wrong device_id MUST both be refused!
   let _ = must_ok(atomic_write_text(w, alice_path, seed_store.encode_pending_pins_envelope("alice@example.com")))
   let mut err_acc = ""
-  handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(state.ctrl_gen(), ctrl.session_epoch(), alice_key, "bob@example.com", "ios-dev-7"), fn(ev) {
+  handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(state.ctrl_gen(), ctrl.session_epoch(), alice_key, "bob@example.com", "ios-dev-7", 0), fn(ev) {
     if ev is zan_mobile_app::PersistEv::ClearedPins(_, _, Err(e)) { err_acc = e }
   })
   let mut err_dev = ""
-  handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(state.ctrl_gen(), ctrl.session_epoch(), alice_key, "alice@example.com", "other-dev"), fn(ev) {
+  handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(state.ctrl_gen(), ctrl.session_epoch(), alice_key, "alice@example.com", "other-dev", 0), fn(ev) {
     if ev is zan_mobile_app::PersistEv::ClearedPins(_, _, Err(e)) { err_dev = e }
   })
   debug_assert(err_acc != "" && err_dev != "" && file_exists(w, alice_path), "ClearPendingPins refused both wrong account and wrong device_id")
@@ -4828,4 +4828,1266 @@ test "malformed or duplicate peer incognito flags never revoke self incognito is
       }
     }
   }
+}
+
+test "logout after device id is ready keeps failed clear observable across immediate login" (w : World) {
+  let dir = make_tmp_dir(w, "logout-ready-failed-immediate")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="android-sync-dev")
+  let _ = must_ok(st.pin_url_to_space("https://envelope-only.example/", "EnvelopeOnly", "space-work", 77000L))
+  let fk = zan_mobile_app::pending_pins_file_key("a@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), st.encode_pending_pins_envelope("a@example.com")))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+  debug_assert(s.request_device_id_load(), "id load")
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    debug_assert(pump_persist_once(w, dir, pc), "finish first login")
+    t.frame()
+  }
+  debug_assert(c.store.device_id == "android-sync-dev" && c.store.pending_pin_count() == 1, "device and old queue ready")
+  s.sign_out_sync()
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  let mut failed = false
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    match pc.recv() {
+      Some(zan_mobile_app::PersistCmd::ClearPendingPins(cg, ep, key, acc, _, _)) if key == fk && acc == "a@example.com" && !failed => {
+        failed = true
+        s.handle_persist_event(zan_mobile_app::PersistEv::ClearedPins(cg, ep, Err("cannot remove envelope")))
+      }
+      Some(cmd) => handle_persist_cmd(w, dir, cmd, fn(ev) { pc.emit(ev) })
+      None => panic("closed")
+    }
+    t.frame()
+    if failed && s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed { break }
+  }
+  debug_assert(failed, "must exercise failed clear")
+  let err = s.last_persist_error()
+  if s.request_sync() { debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "if queued then pump") }
+  t.frame()
+  let wire = match srv.entries.get("v1/devices/android-sync-dev/spaces.json") { Some(e) => e.body; None => "" }
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(err != "" && !wire.contains("EnvelopeOnly"), "clear error=" + err + " signed-out disk intent revived: " + wire)
+}
+
+test "already reported logout failure still blocks old edits on later sign in" (w : World) {
+  let dir = make_tmp_dir(w, "logout-ready-error-then-login")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="android-sync-dev")
+  let _ = must_ok(st.pin_url_to_space("https://envelope-only.example/", "EnvelopeOnly", "space-work", 77000L))
+  let fk = zan_mobile_app::pending_pins_file_key("a@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), st.encode_pending_pins_envelope("a@example.com")))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+  debug_assert(s.request_device_id_load(), "id load")
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    debug_assert(pump_persist_once(w, dir, pc), "finish first login")
+    t.frame()
+  }
+  debug_assert(c.store.device_id == "android-sync-dev" && c.store.pending_pin_count() == 1, "device and old queue ready")
+  s.sign_out_sync()
+  let mut refused = false
+  for _ in 0..<12 {
+    match pc.recv() {
+      Some(zan_mobile_app::PersistCmd::ClearPendingPins(cg, ep, key, acc, _, _)) if key == fk && acc == "a@example.com" => {
+        pc.emit(zan_mobile_app::PersistEv::ClearedPins(cg, ep, Err("cannot remove envelope")))
+        refused = true
+      }
+      Some(cmd) => handle_persist_cmd(w, dir, cmd, fn(ev) { pc.emit(ev) })
+      None => panic("closed")
+    }
+    t.frame()
+    if refused { break }
+  }
+  debug_assert(refused && s.last_persist_error() != "", "initial rejection visible")
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    debug_assert(pump_persist_once(w, dir, pc), "pump retry clear and load")
+    t.frame()
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed { break }
+  }
+  let err = s.last_persist_error()
+  if s.request_sync() { debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "if queued then pump") }
+  t.frame()
+  let wire = match srv.entries.get("v1/devices/android-sync-dev/spaces.json") { Some(e) => e.body; None => "" }
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!wire.contains("EnvelopeOnly"), "clear error=" + err + " signed-out disk intent revived: " + wire)
+}
+
+test "read only directory after device id is ready cannot reauthorize the old envelope" (w : World) {
+  let dir = make_tmp_dir(w, "logout-ready-readonly-dir")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="android-sync-dev")
+  let _ = must_ok(st.pin_url_to_space("https://envelope-only.example/", "EnvelopeOnly", "space-work", 77000L))
+  let fk = zan_mobile_app::pending_pins_file_key("a@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), st.encode_pending_pins_envelope("a@example.com")))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+  debug_assert(s.request_device_id_load(), "id load")
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    debug_assert(pump_persist_once(w, dir, pc), "finish first login")
+    t.frame()
+  }
+  debug_assert(c.store.device_id == "android-sync-dev" && c.store.pending_pin_count() == 1, "device and old queue ready")
+  s.sign_out_sync()
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  let mut failed = false
+  let mut actual = ""
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    match pc.recv() {
+      Some(zan_mobile_app::PersistCmd::ClearPendingPins(cg, ep, key, acc, _, _)) if key == fk && acc == "a@example.com" && !failed => {
+        let locked = fs::set_permissions(w, dir, 320).is_ok()
+        handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(cg, ep, key, acc, "android-sync-dev", -ep), fn(ev) {
+          if ev is zan_mobile_app::PersistEv::ClearedPins(_, _, Err(msg)) { failed = true; actual = msg }
+          pc.emit(ev)
+        })
+        let _ = fs::set_permissions(w, dir, 448)
+        debug_assert(locked, "read-only test directory")
+      }
+      Some(cmd) => handle_persist_cmd(w, dir, cmd, fn(ev) { pc.emit(ev) })
+      None => panic("closed")
+    }
+    t.frame()
+    if failed && s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed { break }
+  }
+  let _ = fs::set_permissions(w, dir, 448)
+  debug_assert(failed, "must exercise failed clear")
+  let err = s.last_persist_error()
+  if s.request_sync() { debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "if queued then pump") }
+  t.frame()
+  let wire = match srv.entries.get("v1/devices/android-sync-dev/spaces.json") { Some(e) => e.body; None => "" }
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(err != "" && !wire.contains("EnvelopeOnly"), "worker=" + actual + " app error=" + err + " signed-out disk intent revived: " + wire)
+}
+
+test "manual retry after denied removal before device id sends fresh edits and no stale fields" (w : World) {
+  let dir = make_tmp_dir(w, "logout-pre-dev-retry")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="android-sync-dev")
+  let _ = must_ok(st.pin_url_to_space("https://envelope-only.example/", "EnvelopeOnly", "space-work", 77000L))
+  let fk = zan_mobile_app::pending_pins_file_key("a@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), st.encode_pending_pins_envelope("a@example.com")))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+  debug_assert(s.request_device_id_load(), "id load")
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  s.sign_out_sync()
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  let mut failed = false
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    match pc.recv() {
+      Some(zan_mobile_app::PersistCmd::ClearPendingPins(cg, ep, key, acc, _, _)) if key == fk && acc == "a@example.com" && !failed => {
+        failed = true
+        s.handle_persist_event(zan_mobile_app::PersistEv::ClearedPins(cg, ep, Err("cannot remove envelope")))
+      }
+      Some(cmd) => handle_persist_cmd(w, dir, cmd, fn(ev) { pc.emit(ev) })
+      None => panic("closed")
+    }
+    t.frame()
+    if failed && s.last_persist_error() != "" { break }
+  }
+  debug_assert(failed, "must exercise failed clear")
+  let err = s.last_persist_error()
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed, "clear failure must be visible")
+  let _ = must_ok(s.pin_url_to_space("https://fresh-pin.example/", "FreshPin", "space-work"))
+  debug_assert(!s.request_sync(), "wait for clear retry")
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    debug_assert(pump_persist_once(w, dir, pc), "drain retry")
+    t.frame()
+  }
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()), "ready after clear retry")
+  debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "resumed")
+  t.frame()
+  let wire = match srv.entries.get("v1/devices/android-sync-dev/spaces.json") { Some(e) => e.body; None => "" }
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(wire.contains("FreshPin") && err != "" && !wire.contains("EnvelopeOnly"), "clear error=" + err + " signed-out disk intent revived: " + wire)
+}
+
+test "unwritable directory at logout before device id cannot restore stale envelope" (w : World) {
+  let dir = make_tmp_dir(w, "logout-pre-dev-readonly")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="android-sync-dev")
+  let _ = must_ok(st.pin_url_to_space("https://envelope-only.example/", "EnvelopeOnly", "space-work", 77000L))
+  let fk = zan_mobile_app::pending_pins_file_key("a@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), st.encode_pending_pins_envelope("a@example.com")))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+  debug_assert(s.request_device_id_load(), "id load")
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  s.sign_out_sync()
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  let mut failed = false
+  let mut actual = ""
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    match pc.recv() {
+      Some(zan_mobile_app::PersistCmd::ClearPendingPins(cg, ep, key, acc, _, _)) if key == fk && acc == "a@example.com" && !failed => {
+        let locked = fs::set_permissions(w, dir, 320).is_ok()
+        handle_persist_cmd(w, dir, zan_mobile_app::PersistCmd::ClearPendingPins(cg, ep, key, acc, "android-sync-dev", -ep), fn(ev) {
+          if ev is zan_mobile_app::PersistEv::ClearedPins(_, _, Err(msg)) { failed = true; actual = msg }
+          pc.emit(ev)
+        })
+        let _ = fs::set_permissions(w, dir, 448)
+        debug_assert(locked, "read-only test directory")
+      }
+      Some(cmd) => handle_persist_cmd(w, dir, cmd, fn(ev) { pc.emit(ev) })
+      None => panic("closed")
+    }
+    t.frame()
+    if failed && s.last_persist_error() != "" { break }
+  }
+  let _ = fs::set_permissions(w, dir, 448)
+  debug_assert(failed, "must exercise failed clear")
+  let err = s.last_persist_error()
+  if s.request_sync() { debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "if queued then pump") }
+  t.frame()
+  let wire = match srv.entries.get("v1/devices/android-sync-dev/spaces.json") { Some(e) => e.body; None => "" }
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(err != "" && !wire.contains("EnvelopeOnly"), "worker=" + actual + " app error=" + err + " signed-out disk intent revived: " + wire)
+}
+
+test "controller replacement during logout cleanup can reload cleared envelope" (w : World) {
+  let dir = make_tmp_dir(w, "ctrl-replace-during-logout")
+  let now = signals::ref_new(80000L)
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, _sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="android-sync-dev")
+  let _ = must_ok(st.pin_url_to_space("https://envelope-only.example/", "EnvelopeOnly", "space-work", 77000L))
+  let fk = zan_mobile_app::pending_pins_file_key("a@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), st.encode_pending_pins_envelope("a@example.com")))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+  debug_assert(s.request_device_id_load(), "id load")
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  s.sign_out_sync()
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  for _ in 0..<18 {
+    if c.store.device_id == "android-sync-dev" { break }
+    debug_assert(pump_persist_once(w, dir, pc), "load device")
+    t.frame()
+  }
+  debug_assert(c.store.device_id == "android-sync-dev", "device ready")
+  let c2 = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "android-sync-dev", mobile_core::Platform::Android)
+  s.attach_sync_controller(c2)
+  let _ = c2.activate_session("tok-c", Some("a@example.com"), now_ms=now.v)
+  for _ in 0..<3 {
+    debug_assert(s.request_pending_pins_load(), "reload")
+    for _ in 0..<18 {
+      if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed || s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c2.session_epoch()) { break }
+      debug_assert(pump_persist_once(w, dir, pc), "pump")
+      t.frame()
+    }
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c2.session_epoch()) { break }
+  }
+  let ok = s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c2.session_epoch())
+  let err = s.last_persist_error()
+  let removed = must_ok(read_optional_text(w, must_ok(pending_pins_path(dir, fk)))).is_none()
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(removed && ok && c2.store.pending_pin_count() == 0, "removed=" + removed.to_string() + " err=" + err)
+}
+
+test "two consecutive startup read errors keep invalidation until successful load" (w : World) {
+  let dir = make_tmp_dir(w, "two-read-errors-invalidation")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  disk.deferred_unpin_tombstones.push(("a@example.com", "stale-pin-tombstone", 77000L))
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  s.sign_out_sync()
+  match pc.recv() {
+    Some(zan_mobile_app::PersistCmd::LoadState(g)) => s.handle_persist_event(zan_mobile_app::PersistEv::LoadedState(g, Err("transient read error")))
+    _ => panic("expected LoadState")
+  }
+  debug_assert(s.request_persisted_load(), "retry LoadState")
+  let mut retried = false
+  for _ in 0..<12 {
+    match pc.recv() {
+      Some(zan_mobile_app::PersistCmd::LoadState(g)) => {
+        pc.emit(zan_mobile_app::PersistEv::LoadedState(g, Err("second error")))
+        retried = true
+      }
+      Some(cmd) => handle_persist_cmd(w, dir, cmd, fn(ev) { pc.emit(ev) })
+      None => panic("closed")
+    }
+    t.frame()
+    if retried { break }
+  }
+  debug_assert(retried && s.request_persisted_load(), "next retry")
+  debug_assert(s.request_device_id_load(), "id")
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    debug_assert(pump_persist_once(w, dir, pc), "pump persist")
+    t.frame()
+  }
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()), "ready")
+  debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "resync A")
+  t.frame()
+  let wire = match srv.entries.get("v1/devices/android-sync-dev/spaces.json") { Some(e) => e.body; None => "" }
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  let saved = must_ok(read_optional_text(w, mobile_state_path(dir))).unwrap_or("")
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!wire.contains("stale-pin-tombstone") && !saved.contains("stale-pin-tombstone"), "signed-out disk intent revived: wire=" + wire + " saved=" + saved)
+}
+
+test "logout of two accounts before device id leaves unrelated account intact" (w : World) {
+  let dir = make_tmp_dir(w, "logout-two-accounts-before-dev")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com"), "", mobile_core::Platform::Android, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=2, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let _ = must_ok(atomic_write_text(w, path_join(dir, "mobile_device_id.txt"), "android-sync-dev"))
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="android-sync-dev")
+  let _ = must_ok(st.pin_url_to_space("https://envelope-only.example/", "EnvelopeOnly", "space-work", 77000L))
+  let fk = zan_mobile_app::pending_pins_file_key("a@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), st.encode_pending_pins_envelope("a@example.com")))
+  let fk_b = zan_mobile_app::pending_pins_file_key("b@example.com", "android-sync-dev")
+  let fk_c = zan_mobile_app::pending_pins_file_key("c@example.com", "android-sync-dev")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk_b)), st.encode_pending_pins_envelope("b@example.com")))
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk_c)), st.encode_pending_pins_envelope("c@example.com")))
+  s.set_android_play_auth_starter(fn(_rid, _client, _scopes) { Ok(()) })
+  debug_assert(s.request_persisted_load(), "LoadState queued")
+  debug_assert(s.request_device_id_load(), "id load")
+  s.set_sync_feature_enabled(true)
+  let arid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(arid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-a", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in")
+  s.sign_out_sync()
+  let br = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(br, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("b@example.com"))
+  s.sign_out_sync()
+  let rid = must_ok(s.start_sign_in())
+  let _ = s.complete_android_play_result(rid, mobile_core::AndroidPlayResult::DirectAuthorized("tok-b", [zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE]), account_key=Some("a@example.com"))
+  debug_assert(c.is_signed_in(), "A signed in again")
+  for _ in 0..<18 {
+    if s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) { break }
+    debug_assert(pump_persist_once(w, dir, pc), "pump persist")
+    t.frame()
+  }
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()), "ready")
+  debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "resync A")
+  t.frame()
+  let wire = match srv.entries.get("v1/devices/android-sync-dev/spaces.json") { Some(e) => e.body; None => "" }
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  debug_assert(must_ok(read_optional_text(w, must_ok(pending_pins_path(dir, fk_b)))).is_none(), "B must clear")
+  debug_assert(must_ok(read_optional_text(w, must_ok(pending_pins_path(dir, fk_c)))).is_some(), "C stays")
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!wire.contains("EnvelopeOnly"), "signed-out disk intent revived: " + wire)
+}
+
+fn deliver_persist_to_app(
+  w : World,
+  dir : String,
+  s : zan_mobile_app::MobileAppState,
+  pw : ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv],
+  pc : ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv],
+) -> Unit {
+  debug_assert(pw.send(zan_mobile_app::PersistCmd::LoadState(-999)), "queue fence")
+  while pc.recv() is Some(cmd) {
+    if cmd is zan_mobile_app::PersistCmd::LoadState(-999) { break }
+    handle_persist_cmd(w, dir, cmd, fn(ev) { s.handle_persist_event(ev) })
+  }
+}
+
+fn seed_logout_edge_envelope(w : World, dir : String, acc : String) -> String {
+  let st = mobile_core::MobileSyncStore::signed_out(device_id="ios-edge")
+  let _ = must_ok(st.pin_url_to_space("https://old.example/", "Old", "space-work", 77000L))
+  let path = must_ok(pending_pins_path(dir, zan_mobile_app::pending_pins_file_key(acc, "ios-edge")))
+  let _ = must_ok(atomic_write_text(w, path, st.encode_pending_pins_envelope(acc)))
+  path
+}
+
+test "a fresh pin after a failed logout clear cannot bring old pins back on cold login" (w : World) {
+  let dir = make_tmp_dir(w, "fresh-pin-after-failed-clear")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let _ = c.activate_session("new", Some(acc))
+  debug_assert(s.request_pending_pins_load(), "immediate login")
+  let locked = fs::set_permissions(w, dir, 320).is_ok()
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let _ = fs::set_permissions(w, dir, 448)
+  debug_assert(locked, "make read only")
+  let err = s.last_persist_error()
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed && err != "" && c.store.pending_pin_count() == 0, "readable file must stay blocked " + err)
+
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let after = s.last_persist_error()
+  let raw = must_ok(read_optional_text(w, path)).unwrap_or("")
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  let cold = zan_mobile_app::MobileAppState::new(clock=fn() { 84000L })
+  let cc = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  cold.attach_sync_controller(cc)
+  cold.set_sync_feature_enabled(true)
+  let _ = cc.activate_session("restart", Some(acc))
+  let (pw2, pc2) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  cold.attach_persist_worker(pw2)
+  debug_assert(cold.request_pending_pins_load(), "load after restart")
+  deliver_persist_to_app(w, dir, cold, pw2, pc2)
+  let srv = MockServer::new()
+  let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  cold.attach_sync_worker(sw)
+  debug_assert(cold.request_sync(), "sync after restart")
+  debug_assert(pump_sync_once(sc, cc.worker_guard(), fn(r) { srv.handle(r) }), "drive")
+  let p = match srv.entries.get("v1/devices/ios-edge/spaces.json") { Some(e) => e.body; None => "" }
+  sw.close()
+  pw2.close()
+  let _ = drain_closed_persist(w, dir, pc2)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!p.contains("old.example") && p.contains("fresh.example"), "app error=" + after + " disk=" + raw + " uploaded=" + p)
+}
+
+test "changing only search engine during startup preserves deferred unpin" (w : World) {
+  let dir = make_tmp_dir(w, "startup-search-engine-preserves-unpin")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  disk.deferred_unpin_tombstones.push(("lin@example.com", "queued-pin", 77000L))
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  debug_assert(s.request_persisted_load(), "startup")
+  s.set_search_engine(mobile_core::SearchEngine::Bing)
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let n = s.space_store.v.deferred_unpin_tombstones.length()
+  let saved = must_ok(read_optional_text(w, mobile_state_path(dir))).unwrap_or("")
+  let enabled = s.sync_feature_enabled()
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(enabled && n == 1 && saved.contains("queued-pin"), "enabled=" + enabled.to_string() + " deferred=" + n.to_string() + " disk retains pin=" + saved.contains("queued-pin").to_string())
+}
+
+test "signing out twice before receipts must remove the middle session pin" (w : World) {
+  let dir = make_tmp_dir(w, "logout-twice-removes-middle-pin")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let _ = c.activate_session("new", Some(acc))
+  debug_assert(s.request_pending_pins_load(), "immediate login")
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+  s.sign_out_sync()
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let _ = c.activate_session("new", Some(acc))
+  debug_assert(s.request_pending_pins_load(), "immediate login")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let raw = must_ok(read_optional_text(w, path)).unwrap_or("")
+  let n = c.store.pending_pin_count()
+  let srv = MockServer::new()
+  let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  s.attach_sync_worker(sw)
+  debug_assert(s.request_sync(), "sync after restart")
+  debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "drive")
+  let p = match srv.entries.get("v1/devices/ios-edge/spaces.json") { Some(e) => e.body; None => "" }
+  sw.close()
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!raw.contains("fresh.example") && n == 0 && !p.contains("fresh.example"), "restored after second logout=" + n.to_string() + " uploaded=" + p)
+}
+
+test "unrelated account can load while an earlier denied clear stays observable" (w : World) {
+  let dir = make_tmp_dir(w, "unrelated-account-keeps-clear-error")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let locked = fs::set_permissions(w, dir, 320).is_ok()
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let first = s.pins_persist_error()
+  let _ = c.activate_session("unrelated", Some("other@example.com"))
+  debug_assert(s.request_pending_pins_load(), "other account")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let _ = fs::set_permissions(w, dir, 448)
+  debug_assert(locked, "directory read only")
+  let other = s.pins_persist_error()
+  let ok = first != "" && other != "" && file_exists(w, path) && s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch())
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(ok, "prior error=" + first + " after other login=" + other)
+}
+
+test "new application state in the same process may clear a previous higher writer generation" (w : World) {
+  let dir = make_tmp_dir(w, "new-app-state-clears-prev-gen")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  let (pw2, pc2) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw2)
+  debug_assert(s.request_pending_pins_load(), "read current account")
+  deliver_persist_to_app(w, dir, s, pw2, pc2)
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+  deliver_persist_to_app(w, dir, s, pw2, pc2)
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  pw2.close()
+  let _ = drain_closed_persist(w, dir, pc2)
+
+  let cold = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let cc = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  cold.attach_sync_controller(cc)
+  cold.set_sync_feature_enabled(true)
+  let (pw3, pc3) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  cold.attach_persist_worker(pw3)
+  let _ = cc.activate_session("resumed", Some(acc))
+  debug_assert(cold.request_pending_pins_load(), "load higher generation")
+  deliver_persist_to_app(w, dir, cold, pw3, pc3)
+  cold.sign_out_sync()
+  deliver_persist_to_app(w, dir, cold, pw3, pc3)
+  let omitted = !file_exists(w, path)
+  let _ = cc.activate_session("again", Some(acc))
+  debug_assert(cold.request_pending_pins_load(), "reload")
+  deliver_persist_to_app(w, dir, cold, pw3, pc3)
+  let cnt = cc.store.pending_pin_count()
+  let err = cold.last_persist_error()
+  pw3.close()
+  let _ = drain_closed_persist(w, dir, pc3)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(omitted && cnt == 0, "removed=" + omitted.to_string() + " restored=" + cnt.to_string() + " err=" + err)
+}
+
+test "another account can sync while denied clear remains observable until retry" (w : World) {
+  let dir = make_tmp_dir(w, "other-account-sync-denied-clear")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let locked = fs::set_permissions(w, dir, 320).is_ok()
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let _ = c.activate_session("other", Some("other@example.com"))
+  debug_assert(s.request_pending_pins_load(), "read other")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let first = s.last_persist_error()
+  let ok = s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) && file_exists(w, path)
+  let _ = fs::set_permissions(w, dir, 448)
+  debug_assert(locked, "directory read only")
+  debug_assert(s.request_pending_pins_load(), "retry")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let cleared = !file_exists(w, path)
+  let final_err = s.last_persist_error()
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(ok && first.contains("Permission denied") && cleared && final_err == "", "first=" + first + " second=" + final_err)
+}
+
+test "first clear success cannot release a later logout awaiting confirmation" (w : World) {
+  let dir = make_tmp_dir(w, "first-clear-cannot-release-second")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let _ = c.activate_session("new", Some(acc))
+  debug_assert(s.request_pending_pins_load(), "immediate login")
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+  s.sign_out_sync()
+  let _ = c.activate_session("new", Some(acc))
+  debug_assert(s.request_pending_pins_load(), "immediate login")
+  let held : Array[zan_mobile_app::PersistEv] = []
+  let seen : Array[Int] = []
+  debug_assert(pw.send(zan_mobile_app::PersistCmd::LoadState(-999)), "end")
+  while pc.recv() is Some(cmd) {
+    if cmd is zan_mobile_app::PersistCmd::LoadState(-999) { break }
+    handle_persist_cmd(w, dir, cmd, fn(ev) {
+      if ev is zan_mobile_app::PersistEv::ClearedPins(_, ep, _) && ep < 0 {
+        seen.push(ep)
+        if seen.length() == 2 { held.push(ev); return }
+      }
+      s.handle_persist_event(ev)
+    })
+  }
+  let blocked = s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed
+  for ev in held { s.handle_persist_event(ev) }
+  debug_assert(s.request_pending_pins_load(), "retry")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let ready = s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()) && !file_exists(w, path)
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(seen.length() == 2 && seen[1] < seen[0] && blocked && ready, "first receipt cannot release second")
+}
+
+test "restore control with a single worker" (w : World) {
+  let dir = make_tmp_dir(w, "restore-control-single-worker")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let raw = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{ access_token: "demo", refresh_token: "fixture", expires_at_ms: 99999L, account_email: Some(acc) })
+  let _ = must_ok(atomic_write_text(w, sync_tokens_path(dir), raw))
+  debug_assert(s.request_tokens_load(), "load")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let signed = c.is_signed_in()
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(signed, "normal read signs in")
+}
+
+test "single worker loading pin then ready pin preserves both edits on disk" (w : World) {
+  let dir = make_tmp_dir(w, "single-worker-loading-then-ready")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  debug_assert(s.request_pending_pins_load(), "start loading")
+  let _ = must_ok(s.pin_url_to_space("https://middle.example/", "Middle", "space-work"))
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let _ = must_ok(s.pin_url_to_space("https://later.example/", "Later", "space-work"))
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  let saved = must_ok(read_optional_text(w, path)).unwrap_or("")
+  cleanup_tmp_dir(w, dir)
+  debug_assert(saved.contains("old.example") && saved.contains("middle.example") && saved.contains("later.example"), "expected all three pins on disk=" + saved)
+}
+
+test "single worker account switch during loading isolates pending edits per account" (w : World) {
+  let dir = make_tmp_dir(w, "single-worker-loading-account-switch")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc_a = "alice@example.com"
+  let acc_b = "bob@example.com"
+  let _ = seed_logout_edge_envelope(w, dir, acc_a)
+  let _ = c.activate_session("tok-a", Some(acc_a))
+
+  debug_assert(s.request_pending_pins_load(), "start loading A")
+  let _ = must_ok(s.pin_url_to_space("https://middle-a.example/", "MiddleA", "space-work"))
+  let _ = c.activate_session("tok-b", Some(acc_b))
+  debug_assert(s.request_pending_pins_load(), "start loading B")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+
+  let srv = MockServer::new()
+  let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  s.attach_sync_worker(sw)
+  debug_assert(s.request_sync(), "sync B")
+  debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "drive B")
+  let uploaded_b = match srv.entries.get("v1/devices/ios-edge/spaces.json") { Some(e) => e.body; None => "" }
+  sw.close()
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!uploaded_b.contains("middle-a.example") && !uploaded_b.contains("old.example"), "account B leaked A pending edits=" + uploaded_b)
+}
+
+test "single worker successful sync clears acknowledged envelope on reload" (w : World) {
+  let dir = make_tmp_dir(w, "single-worker-sync-clears-envelope")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  debug_assert(s.request_pending_pins_load(), "read current account")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let srv = MockServer::new()
+  let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  s.attach_sync_worker(sw)
+  debug_assert(s.request_sync(), "sync")
+  match sc.recv() {
+    Some(cmd) => handle_sync_cmd(cmd, c.worker_guard(), fn(r) { srv.handle(r) }, fn(ev) { s.handle_sync_event(ev) })
+    None => panic("missing sync")
+  }
+  debug_assert(c.store.pending_pin_count() == 0, "upload confirmed")
+  sw.close()
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  debug_assert(s.request_pending_pins_load(), "reload")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let n = c.store.pending_pin_count()
+  let disk = file_exists(w, path)
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(n == 0 && !disk, "acknowledged pins restored=" + n.to_string() + " file=" + disk.to_string())
+}
+
+test "corrupt envelope overwritten by fresh pin is never cleared by stale logout" (w : World) {
+  let dir = make_tmp_dir(w, "corrupt-overwrite-no-stale-clear")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let fk = zan_mobile_app::pending_pins_file_key(acc, "ios-edge")
+  let path = must_ok(pending_pins_path(dir, fk))
+  let _ = must_ok(atomic_write_text(w, path, "{"))
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let _ = c.activate_session("again", Some(acc))
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+  let _ = s.request_sync()
+  s.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  let saved = must_ok(read_optional_text(w, path)).unwrap_or("")
+  cleanup_tmp_dir(w, dir)
+  debug_assert(saved.contains("fresh.example"), "fresh pin lost after corrupt overwrite=" + saved)
+}
+
+test "controller switch before save receipt keeps fresh pin and avoids stale clear" (w : World) {
+  let dir = make_tmp_dir(w, "ctrl-switch-before-save-receipt")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let _ = c.activate_session("again", Some(acc))
+  debug_assert(s.request_pending_pins_load(), "load on first controller")
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+
+  let cc = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(cc)
+  let _ = cc.activate_session("cc-tok", Some(acc))
+  debug_assert(s.request_pending_pins_load(), "load on second controller")
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let count = cc.store.pending_pin_count()
+  let saved = must_ok(read_optional_text(w, path)).unwrap_or("")
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(count == 1 && saved.contains("fresh.example") && !saved.contains("old.example"), "count=" + count.to_string() + " saved=" + saved)
+}
+
+test "saving fresh pin after denied clear restores ready phase and auto sync scheduler" (w : World) {
+  let dir = make_tmp_dir(w, "denied-clear-recovery-auto-sync")
+  let now = signals::ref_new(81000L)
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let _ = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  debug_assert(fs::set_permissions(w, dir, 320).is_ok(), "lock dir")
+  s.sign_out_sync()
+  let _ = c.activate_session("again", Some(acc))
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed, "denied clear failed")
+
+  debug_assert(fs::set_permissions(w, dir, 448).is_ok(), "unlock dir")
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch()), "save recovered ready phase")
+  debug_assert(s.last_persist_error() == "", "save cleared persist error")
+
+  let srv = MockServer::new()
+  let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  s.attach_sync_worker(sw)
+  now.v += 60000L
+  debug_assert(s.tick_sync_scheduler(), "auto sync scheduler dispatched")
+  debug_assert(pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "auto sync uploaded fresh pin")
+  let uploaded = match srv.entries.get("v1/devices/ios-edge/spaces.json") { Some(e) => e.body; None => "" }
+  sw.close()
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(uploaded.contains("fresh.example") && !uploaded.contains("old.example"), "uploaded=" + uploaded)
+}
+
+test "sign out before first persist worker attach clears stored tokens before cold restore" (w : World) {
+  let dir = make_tmp_dir(w, "pre-attach-signout-clears-tokens")
+  let acc = "lin@example.com"
+  let raw = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-1", refresh_token: "rt-1", expires_at_ms: 999999L, account_email: Some(acc),
+  })
+  let _ = must_ok(atomic_write_text(w, sync_tokens_path(dir), raw))
+
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let _ = c.activate_session("acc-1", Some(acc))
+  s.sign_out_sync()
+
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  let tok_exists = file_exists(w, sync_tokens_path(dir))
+
+  let cold = zan_mobile_app::MobileAppState::new(clock=fn() { 82000L })
+  let cc = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  cold.attach_sync_controller(cc)
+  let (pw2, pc2) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  cold.attach_persist_worker(pw2)
+  cold.set_sync_feature_enabled(true)
+  deliver_persist_to_app(w, dir, cold, pw2, pc2)
+  let restored = cc.is_signed_in()
+  pw2.close()
+  let _ = drain_closed_persist(w, dir, pc2)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!tok_exists && !restored, "tok_exists=" + tok_exists.to_string() + " restored=" + restored.to_string())
+}
+
+test "disabling sync during startup state load overrides disk enabled setting and discards deferred unpins" (w : World) {
+  let dir = make_tmp_dir(w, "disable-sync-during-load-overrides-disk-on")
+  let disk = mobile_core::MobileSpaceStore::new()
+  disk.tabs.settings.sync_feature_enabled = true
+  disk.deferred_unpin_tombstones.push(("lin@example.com", "stale-pin-tombstone", 80500L))
+  let _ = must_ok(atomic_write_text(w, mobile_state_path(dir), disk.snapshot_json()))
+  let tok = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-1", refresh_token: "rt-1", expires_at_ms: 999999L, account_email: Some("lin@example.com"),
+  })
+  let _ = must_ok(atomic_write_text(w, sync_tokens_path(dir), tok))
+
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  debug_assert(s.request_persisted_load(), "start state load")
+  s.set_sync_feature_enabled(false)
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let enabled = s.sync_feature_enabled()
+  let pending = s.space_store.v.deferred_unpin_tombstones.length()
+  let signed_in = c.is_signed_in()
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!enabled && pending == 0 && !signed_in, "enabled=" + enabled.to_string() + " pending=" + pending.to_string() + " signed_in=" + signed_in.to_string())
+}
+
+test "second in-flight superseding save is not cleared after first save fails" (w : World) {
+  let run_case = fn(tag : String, switch_to_b : Bool) {
+    let dir = make_tmp_dir(w, "two-superseding-saves-" + tag)
+    let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+    let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+    s.attach_sync_controller(c)
+    s.set_sync_feature_enabled(true)
+    let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+    s.attach_persist_worker(pw)
+    let acc_a = "alice@example.com"
+    let acc_b = "bob@example.com"
+    let path_a = seed_logout_edge_envelope(w, dir, acc_a)
+    let _ = c.activate_session("old-a", Some(acc_a))
+
+    debug_assert(fs::set_permissions(w, dir, 320).is_ok(), tag + ": lock dir")
+    s.sign_out_sync()
+    let _ = c.activate_session("again-a", Some(acc_a))
+    deliver_persist_to_app(w, dir, s, pw, pc)
+
+    let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+    let _ = must_ok(s.pin_url_to_space("https://second.example/", "Second", "space-work"))
+    while pc.recv() is Some(cmd) {
+      handle_persist_cmd(w, dir, cmd, fn(ev) { s.handle_persist_event(ev) })
+      if cmd is zan_mobile_app::PersistCmd::MergePendingPins(_, _, _, _, _, _, _) { break }
+    }
+    debug_assert(fs::set_permissions(w, dir, 448).is_ok(), tag + ": unlock dir")
+    if switch_to_b {
+      let _ = c.activate_session("tok-b", Some(acc_b))
+      debug_assert(s.request_pending_pins_load(), tag + ": load B")
+      deliver_persist_to_app(w, dir, s, pw, pc)
+      pw.close()
+    } else {
+      let _ = s.request_sync()
+      s.dispose()
+    }
+    let _ = drain_closed_persist(w, dir, pc)
+    let saved = must_ok(read_optional_text(w, path_a)).unwrap_or("")
+    cleanup_tmp_dir(w, dir)
+    debug_assert(saved.contains("fresh.example") && saved.contains("second.example") && !saved.contains("old.example"), tag + ": saved=" + saved)
+  }
+
+  run_case("sync-dispose", false)
+  run_case("switch-b", true)
+}
+
+test "recovering account B preserves pending clear error for account A" (w : World) {
+  let dir = make_tmp_dir(w, "recover-b-keeps-a-clear-error")
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc_a = "alice@example.com"
+  let acc_b = "bob@example.com"
+  let _ = seed_logout_edge_envelope(w, dir, acc_a)
+  let _ = seed_logout_edge_envelope(w, dir, acc_b)
+
+  debug_assert(fs::set_permissions(w, dir, 320).is_ok(), "lock dir")
+  let _ = c.activate_session("tok-a", Some(acc_a))
+  s.sign_out_sync()
+  let _ = c.activate_session("tok-b", Some(acc_b))
+  s.sign_out_sync()
+  let _ = c.activate_session("tok-b2", Some(acc_b))
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  debug_assert(s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Failed, "B failed while dir locked")
+
+  debug_assert(fs::set_permissions(w, dir, 448).is_ok(), "unlock dir")
+  let _ = must_ok(s.pin_url_to_space("https://fresh-b.example/", "FreshB", "space-work"))
+  deliver_persist_to_app(w, dir, s, pw, pc)
+  let b_ready = s.pins_load_phase() == zan_mobile_app::PinsLoadPhase::Ready(c.session_epoch())
+  let err_kept = s.pins_persist_error() != ""
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(b_ready && err_kept, "b_ready=" + b_ready.to_string() + " err_kept=" + err_kept.to_string())
+}
+
+test "switching accounts before clear receipt preserves both fresh and second pins without stale data" (w : World) {
+  let run_case = fn(tag : String, corrupt : Bool) {
+    let dir = make_tmp_dir(w, "switch-aba-clear-barrier-" + tag)
+    let s = zan_mobile_app::MobileAppState::new(clock=fn() { 81000L })
+    let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+    s.attach_sync_controller(c)
+    s.set_sync_feature_enabled(true)
+    let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+    s.attach_persist_worker(pw)
+    let acc_a = "alice@example.com"
+    let acc_b = "bob@example.com"
+    let acc_c = "carol@example.com"
+    let fk_a = zan_mobile_app::pending_pins_file_key(acc_a, "ios-edge")
+    let path_a = must_ok(pending_pins_path(dir, fk_a))
+    if corrupt {
+      let _ = must_ok(atomic_write_text(w, path_a, "{"))
+    } else {
+      let _ = seed_logout_edge_envelope(w, dir, acc_a)
+    }
+    let _ = c.activate_session("old-a", Some(acc_a))
+
+    s.sign_out_sync()
+    let _ = c.activate_session("again-a1", Some(acc_a))
+    let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+    let _ = c.activate_session("tok-b", Some(acc_b))
+    let _ = c.activate_session("again-a2", Some(acc_a))
+    let _ = must_ok(s.pin_url_to_space("https://second.example/", "Second", "space-work"))
+
+    if !corrupt {
+      let _ = c.activate_session("tok-c", Some(acc_c))
+      let _ = c.activate_session("again-a3", Some(acc_a))
+      debug_assert(s.request_pending_pins_load(), tag + ": reload A")
+      deliver_persist_to_app(w, dir, s, pw, pc)
+      let reloaded = c.store.pending_pin_count()
+      pw.close()
+      let _ = drain_closed_persist(w, dir, pc)
+      let saved = must_ok(read_optional_text(w, path_a)).unwrap_or("")
+      cleanup_tmp_dir(w, dir)
+      debug_assert(reloaded == 2 && saved.contains("fresh.example") && saved.contains("second.example") && !saved.contains("old.example"), tag + ": reloaded=" + reloaded.to_string() + " saved=" + saved)
+    } else {
+      s.dispose()
+      let _ = drain_closed_persist(w, dir, pc)
+      let saved = must_ok(read_optional_text(w, path_a)).unwrap_or("")
+      cleanup_tmp_dir(w, dir)
+      debug_assert(saved.contains("fresh.example") && saved.contains("second.example") && !saved.contains("old.example"), tag + ": saved=" + saved)
+    }
+  }
+
+  run_case("normal", false)
+  run_case("corrupt", true)
+}
+
+test "controller switch before receipts preserves both fresh and second pins without stale data" (w : World) {
+  let dir = make_tmp_dir(w, "ctrl-switch-both-pins-clear-barrier")
+  let now = signals::ref_new(81000L)
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  let acc = "lin@example.com"
+  let path = seed_logout_edge_envelope(w, dir, acc)
+  let _ = c.activate_session("old", Some(acc))
+
+  s.sign_out_sync()
+  let _ = c.activate_session("again", Some(acc))
+  let _ = must_ok(s.pin_url_to_space("https://fresh.example/", "Fresh", "space-work"))
+  let cc = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-edge", mobile_core::Platform::IOS)
+  s.attach_sync_controller(cc)
+  let _ = cc.activate_session("cc-tok", Some(acc))
+  now.v = 82000L
+  let _ = must_ok(s.pin_url_to_space("https://second.example/", "Second", "space-work"))
+  s.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  let saved = must_ok(read_optional_text(w, path)).unwrap_or("")
+  cleanup_tmp_dir(w, dir)
+  debug_assert(saved.contains("fresh.example") && saved.contains("second.example") && !saved.contains("old.example"), "saved=" + saved)
 }

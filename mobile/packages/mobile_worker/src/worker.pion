@@ -119,15 +119,56 @@ fn merge_save_pins_file(w : World, data_dir : String, fk : String, acc : String,
   atomic_write_text(w, p, tmp.encode_pending_pins_envelope(acc))
 }
 
+let CLEARED_PIN_GEN_BY_PATH : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+
+fn cleared_pin_gen(path : String) -> Int {
+  CLEARED_PIN_GEN_BY_PATH.with_lock(fn(m) { m.get(path).unwrap_or(0) })
+}
+
+fn mark_cleared_pin_gen(path : String, gen : Int) -> Unit {
+  if gen <= 0 { return }
+  CLEARED_PIN_GEN_BY_PATH.with_lock(fn(m) {
+    let prev = m.get(path).unwrap_or(0)
+    if gen > prev { m.set(path, gen) }
+  })
+}
+
 pub fn handle_persist_cmd(w : World, data_dir : String, cmd : zan_mobile_app::PersistCmd, emit : (zan_mobile_app::PersistEv) -> Unit) -> Unit {
   match cmd {
     LoadState(gen) => emit(zan_mobile_app::PersistEv::LoadedState(gen, read_optional_text(w, mobile_state_path(data_dir))))
     SaveState(raw) => emit(zan_mobile_app::PersistEv::SavedState(atomic_write_text(w, mobile_state_path(data_dir), raw)))
     LoadDeviceId(prefix) => emit(zan_mobile_app::PersistEv::LoadedDeviceId(load_or_create_device_id(w, data_dir, prefix)))
     LoadPendingPins(cg, ep, gen, fk, acc) => emit(zan_mobile_app::PersistEv::LoadedPendingPins(cg, ep, gen, acc, match pending_pins_path(data_dir, fk) { Ok(p) => read_optional_text(w, p); Err(e) => Err(e) }))
-    SavePendingPins(cg, ep, fk, raw) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, match pending_pins_path(data_dir, fk) { Ok(p) => atomic_write_text(w, p, raw); Err(e) => Err(e) }))
-    MergePendingPins(cg, ep, fk, acc, dev, delta) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, merge_save_pins_file(w, data_dir, fk, acc, dev, delta)))
-    ClearPendingPins(cg, ep, fk, acc, dev) => emit(zan_mobile_app::PersistEv::ClearedPins(cg, ep, clear_verified_pins_file(w, data_dir, fk, acc, dev)))
+    SavePendingPins(cg, ep, fk, raw, min_clear_gen) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, match pending_pins_path(data_dir, fk) {
+      Ok(p) => {
+        let r = atomic_write_text(w, p, raw)
+        if r is Ok(_) { mark_cleared_pin_gen(p, min_clear_gen) }
+        r
+      }
+      Err(e) => Err(e)
+    }))
+    MergePendingPins(cg, ep, fk, acc, dev, delta, min_clear_gen) => emit(zan_mobile_app::PersistEv::SavedPins(cg, ep, match pending_pins_path(data_dir, fk) {
+      Ok(p) => {
+        let r = if min_clear_gen > 0 && cleared_pin_gen(p) < min_clear_gen {
+          atomic_write_text(w, p, delta)
+        } else {
+          merge_save_pins_file(w, data_dir, fk, acc, dev, delta)
+        }
+        if r is Ok(_) { mark_cleared_pin_gen(p, min_clear_gen) }
+        r
+      }
+      Err(e) => Err(e)
+    }))
+    ClearPendingPins(cg, ep, fk, acc, dev, clear_gen) => emit(zan_mobile_app::PersistEv::ClearedPins(cg, ep, match pending_pins_path(data_dir, fk) {
+      Ok(p) => if clear_gen > 0 && cleared_pin_gen(p) >= clear_gen {
+        Ok(())
+      } else {
+        let r = clear_verified_pins_file(w, data_dir, fk, acc, dev)
+        if r is Ok(_) { mark_cleared_pin_gen(p, clear_gen) }
+        r
+      }
+      Err(e) => Err(e)
+    }))
     LoadTokens(cg, ep) => emit(zan_mobile_app::PersistEv::LoadedTokens(cg, ep, read_optional_text(w, sync_tokens_path(data_dir))))
     SaveTokens(cg, seq, raw) => emit(zan_mobile_app::PersistEv::SavedTokens(cg, seq, atomic_write_text(w, sync_tokens_path(data_dir), raw)))
     ClearTokens(cg, seq) => emit(zan_mobile_app::PersistEv::ClearedTokens(cg, seq, remove_optional_file(w, sync_tokens_path(data_dir))))
