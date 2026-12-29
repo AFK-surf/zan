@@ -182,7 +182,8 @@ test "deck: a card closed in Incognito is drawn in no frame of the Space gone to
 }
 
 test "deck: an empty Space says what it is itself, Incognito or not, as one is left for the other" {
-  let r = family_rig(pages=0, at=1)
+  // (a window too short for the cat over its plate: the Space's own mark over its words)
+  let r = family_rig(w=852.0, h=393.0, pages=0, at=1)
   let plain = "Open a page and it stays here."
   let hidden = "Pages you open here leave no history on this device."
   // (the picture over its words, by what it covers of the 72 points over them, every fourth)

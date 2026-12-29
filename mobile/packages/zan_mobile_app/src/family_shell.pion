@@ -31,6 +31,7 @@ struct FamilyState {
   accent : () -> Int64
   dark : () -> Bool
   search_here : () -> Bool
+  cat_refused_epoch : signals::Ref[Option[Int]]
   hits_cache : signals::Ref[Option[(String, Int, Bool, Option[String], Array[mobile_core::SuggestionItem], Array[String], Map[String, Int])]]
 }
 
@@ -50,6 +51,7 @@ fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) 
     searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false), fold: FamilyFold::new(),
     here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
+    cat_refused_epoch: signals::ref_new(None),
     hits_cache: signals::ref_new(None),
   }
 }

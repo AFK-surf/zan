@@ -1,0 +1,207 @@
+///| The sunset cat behind the lip of a card: over the search's panel, where it looks down at what is typed, and over the
+///| plate of a Space with no tabs. It is made only where it has room to stand and nothing else is to be looked at, it
+///| moves only as that changes, and at rest it draws nothing and asks for no frame.
+
+import "signals"
+import "ui"
+import "view"
+
+let family_cat_key : String = "zan-cat"
+let family_cat_webp : ImmBytes = include_bytes("../assets/cat.webp")
+
+///| How wide the cat is drawn over the search's panel and over an empty Space's plate.
+let family_cat_search_w : Double = 124.0
+let family_cat_space_w : Double = 156.0
+
+///| How long (ms) the cat takes up or down behind its lip, and to turn its eyes to another letter.
+let family_cat_move_ms : Double = 420.0
+let family_cat_look_ms : Double = 185.0
+
+///| How far down its picture, `width` wide, the lip stands: all of the cat over it, its ears too.
+fn cat_lip(width : Double) -> Double { width * (ob_cat_top - ob_cat_ledge) / (2.0 * ob_cat_half_width) }
+
+///| How much room the cat needs clear over its lip to stand in, in whole points: 98 where it is 124 wide.
+fn cat_rise(width : Double) -> Double { cat_lip(width).floor() }
+
+///| How the cat stands: how far up from behind its lip (`0 … 1`), how far down it looks, and how far across.
+#derive(Eq)
+struct CatPose { up : Double; down : Double; look : Double }
+
+///| Where the cat is to be with `room` clear over its lip, `need` of it what it stands in, and `letters` typed under
+///| it: up while it has the room, looking down at the field and along it as the words grow.
+fn cat_goal(room : Double, need : Double, letters : Int) -> CatPose {
+  let typed = letters > 0
+  CatPose::{ up: if room >= need { 1.0 } else { 0.0 }, down: if typed { 1.0 } else { 0.0 }, look: if typed { -0.19 + 0.017 * letters.to_double().min(19.0) } else { 0.14 } }
+}
+
+///| `t` (`0 … 1`) of the way from here to `to`. Going down it is behind the lip before the way is done, so what takes
+///| its room never meets its ears; coming up it waits a moment for the lip to be clear.
+fn CatPose::towards(self : CatPose, to : CatPose, t : Double) -> CatPose {
+  let blend = fn(a : Double, b : Double, u : Double) { a + (b - a) * u }
+  let up = if to.up == 0.0 { ob_ease(0.0, 0.69, t) } else { ob_ease(0.12, 1.0, t) }
+  CatPose::{ up: blend(self.up, to.up, up), down: blend(self.down, to.down, ob_ease(0.0, 1.0, t)), look: blend(self.look, to.look, ob_ease(0.0, 0.75, t)) }
+}
+
+///| How many consecutive failed draw attempts trigger permanent fallback to the still picture for this GPU epoch.
+let CAT_DRAW_FAIL_LIMIT : Int = 3
+
+struct CatMotion {
+  host : view::View
+  model : OnboardingCat
+  seen : signals::Signal[Bool]
+  on_retreat : () -> Unit
+  mut pose : Option[CatPose]
+  mut from : CatPose
+  mut goal : CatPose
+  mut start : Double
+  mut duration : Double
+  mut dark : Bool
+  mut draw_fails : Int
+  mut cancel : () -> Unit
+}
+
+fn CatMotion::stop(self : CatMotion) -> Unit {
+  (self.cancel)()
+  self.cancel = fn() { }
+}
+
+///| Draws the cat where it stands now and, only while it is still on its way (or retrying a transient draw refusal),
+///| asks for the next frame. Releases GPU resources once a retreat finishes or draw fails permanently.
+#render_thread
+fn CatMotion::frame(self : CatMotion) -> Unit {
+  let now = self.host.cause_at().max(ui::clock_now())
+  let moving = self.from != self.goal && now < self.start + self.duration
+  let mut p = if moving { self.from.towards(self.goal, (now - self.start) / self.duration) } else { self.goal }
+  if self.draw_fails > 0 && !self.seen.untracked() && self.goal.up > 0.0 {
+    p = self.goal
+    self.from = self.goal
+    self.duration = 0.0
+  }
+  self.pose = Some(p)
+  let mut retry = false
+  if p.up > 0.0 {
+    if self.model.draw(p, 0.0, 0.0, 0.0, self.dark) {
+      self.draw_fails = 0
+      if !self.seen.untracked() { self.seen.set(true) }
+    } else {
+      self.draw_fails += 1
+      if !self.model.held() || self.draw_fails >= CAT_DRAW_FAIL_LIMIT {
+        self.stop()
+        self.pose = None
+        if self.seen.untracked() { self.seen.set(false) }
+        self.model.refuse()
+        return
+      }
+      retry = true
+    }
+  } else {
+    if self.seen.untracked() { self.seen.set(false) }
+    if self.goal.up <= 0.0 {
+      self.stop()
+      self.pose = None
+      (self.on_retreat)()
+      return
+    }
+  }
+  self.cancel = if moving || retry {
+    let step = if moving { 8.0 } else { 16.0 }
+    self.host.at_moment_active(now + step, fn() { self.frame() })
+  } else {
+    fn() { }
+  }
+}
+
+///| The cat's picture, still, cut at the lip `lip` down a box `width` wide: where no GPU draws it.
+#render_thread
+fn family_cat_still(at : view::View, width : Double, lip : Double, goal : () -> CatPose) -> Unit {
+  if !ui::has_image(family_cat_key) { ui::add_image(family_cat_key, family_cat_webp.to_bytes()) }
+  let _ = at.box(fn(cut) {
+    let _ = cut.over(view::Live::Is(true), edges=(Some(0.0), Some(lip - width * 0.68), Some(0.0), None)).height(view::Live::Is(Some(width * 0.68))).clips(view::Live::Is(true)).alpha(view::Live::By(fn() { goal().up }))
+    let _ = cut.box(fn(pic) { let _ = pic.fixed(width, width * 447.0 / 420.0).shrink(view::Live::Is(0.0)).image(view::Live::Is(Some((family_cat_key, "", 0)))) })
+  })
+}
+
+///| The cat behind a lip of `host`, in the middle of it: the lip `lip()` up from the host's foot and `room()` clear over
+///| it (either under 0 while not known), `letters()` typed under it. `on`: whether this is where it is to be now. It is
+///| made as it first has the room and stays while `on`, going down behind the lip and releasing GPU resources once
+///| retreated, rebuilding only when room returns. As `on` ends, or the app is out of sight, the GPU keeps nothing it was
+///| drawn with; what stands of it goes with its page.
+#render_thread
+fn family_cat(host : view::View, width : Double, on : () -> Bool, lip : () -> Double, room : () -> Double, dark : () -> Bool, letters : () -> Int, refused_epoch : signals::Ref[Option[Int]]) -> Unit {
+  let tall = width * ONBOARDING_CAT_ASPECT
+  let need = cat_rise(width)
+  let live = host.memo(fn() { on() && ui::app_visible() && lip() >= 0.0 && room() >= 0.0 })
+  let fits = host.memo(fn() { room() >= need })
+  let goal = host.memo(fn() { if fits() { cat_goal(room(), need, letters()) } else { cat_goal(-1.0, need, 0) } })
+  // (whether it has stood here: made only then; whether it has come up: only the first time from behind the lip)
+  let stood = signals::ref_new(false)
+  let risen = signals::ref_new(false)
+  // (there once it has stood here, till this is no longer where it is to be: with its page it leaves as that does)
+  let there = host.memo(fn() {
+    if !live() { stood.v = false } else if fits() { stood.v = true }
+    stood.v
+  })
+  host.show(there, leave=family_turn_ms, at_once=true, fn(line) {
+    let _ = line.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(tall))).align_items(view::Along::Middle).points(view::Live::Is(false)).hides(view::Live::Is(true))
+    .offset(view::Live::By(fn() { (0.0, tall - cat_lip(width) - lip().max(0.0)) }))
+    // (1: its picture; 2: drawn by the GPU, made anew where that comes back another)
+    line.switch_by(fn() {
+      let ep = ui::gpu_surface_epoch()
+      if ui::gpu3d_supported() && refused_epoch.v != Some(ep) { 2 } else { 1 }
+    }, fn(at, mode) {
+      let _ = at.fixed(width, tall)
+      if mode == 1 { return family_cat_still(at, width, cat_lip(width), goal) }
+      // (true once a retreat behind the lip has finished: releases GPU3D resources and unsubscribes from typed letters until room returns)
+      let parked = signals::signal(false)
+      let gpu_live = at.memo(fn() { live() && (fits() || !parked.get()) })
+      let model = cat_model(at, width, gpu_live, refused_epoch)
+      let rest = cat_goal(-1.0, 0.0, 0)
+      let motion = CatMotion::{
+        host: at, model, seen: signals::signal(false),
+        on_retreat: fn() { risen.v = false; parked.set(true) },
+        pose: None, from: rest, goal: rest, start: 0.0, duration: 0.0, dark: false, draw_fails: 0, cancel: fn() { },
+      }
+      let _ = at.box(fn(gl) {
+        let _ = ui::shader_view(gl.fill().alpha(view::Live::By(fn() { if motion.seen.get() { 1.0 } else { 0.0 } })), model.target)
+      })
+      // (keep the still picture visible until the first 3D composite succeeds, or while the GPU cannot draw 3D)
+      at.show(fn() { fits() && (model.ready() == OB_GPU_NEVER || !motion.seen.get()) }, at_once=true, fn(still) { family_cat_still(still.fill(), width, cat_lip(width), goal) })
+      at.owns(fn() { motion.stop() })
+      at.reacts(fn() {
+        let on_now = live()
+        let fit_now = fits()
+        if !on_now { return (false, false, OB_GPU_WAITING, 0, rest, false, false) }
+        if !fit_now && parked.get() { return (false, false, OB_GPU_WAITING, 0, rest, false, false) }
+        (true, fit_now, model.ready(), model.made.get(), goal(), dark(), ui::reduced_motion())
+      }, fn(now) {
+        motion.stop()
+        // (on its way out with its page it stands as it was drawn last; when parked after retreat, do nothing)
+        if !now.0 { return }
+        if now.1 && parked.untracked() { parked.set(false) }
+        if now.2 != OB_GPU_READY {
+          motion.seen.set(false)
+          motion.pose = None
+          motion.draw_fails = 0
+          if !now.1 {
+            risen.v = false
+            parked.set(true)
+          }
+          return
+        }
+        let to = now.4
+        // (whenever taking over from the still picture before the first 3D composite, draw directly at `to` so hiding the still never exposes transparent frames below the clip ledge)
+        let snap_from_still = !motion.seen.untracked() && to.up > 0.0
+        motion.from = match motion.pose {
+          Some(p) => p
+          None => if risen.v || now.6 || snap_from_still { to } else { CatPose::{ ..to, up: 0.0 } }
+        }
+        risen.v = true
+        motion.goal = to
+        motion.start = at.cause_at().max(ui::clock_now())
+        motion.duration = if now.6 || snap_from_still { 0.0 } else if to.down == motion.from.down && to.up == motion.from.up { family_cat_look_ms } else { family_cat_move_ms }
+        motion.dark = now.5
+        motion.frame()
+      })
+    })
+  })
+}

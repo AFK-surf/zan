@@ -109,8 +109,8 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
   // (on its way out it stands as it did: its field is empty already)
   let was = signals::ref_new(false)
   let typing = fn() { let t = field.text(); if s.on_search() { was.v = t.trim() != "" && t != s.prefill.v }; was.v }
-  let _ = col.box(fn(rest) { let _ = rest.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)) })
-  let _ = mobile_ui::Surface(col, kind=.Raised, radius=.R(mobile_tokens::r_sheet), clips=true, children=fn(panel) {
+  let rest = col.box(fn(rest) { let _ = rest.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)) })
+  let panel = mobile_ui::Surface(col, kind=.Raised, radius=.R(mobile_tokens::r_sheet), clips=true, children=fn(panel) {
     let _ = panel.height(view::Live::Is(Some(family_panel_h))).shrink(view::Live::Is(1.0)).padding(view::Live::By(fn() {
       (0.0, mobile_tokens::sp_16, 0.0, if v.keyboard_inset() > 0.0 { 0.0 } else { mobile_tokens::safe_bottom(v) })
     }))
@@ -141,8 +141,19 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
       })
     })
   })
+  // (the cat behind the panel's lip, in the room the page leaves over it: its eyes on the field as words are typed; never in Incognito)
+  family_cat(
+    col, family_cat_search_w, fn() {
+      let tab = s.app.shell_tab.get()
+      !s.space().is_incognito() && s.on_search() && (tab == 0 || (tab == 1 && s.beside.get())) && (s.searching.get() || !(s.app.state_load_phase() is Loading(_)))
+    },
+    fn() { family_tall(panel) }, fn() { family_tall(rest) }, s.dark, fn() { if !s.space().is_incognito() && typing() { field.text().length() } else { 0 } }, s.cat_refused_epoch,
+  )
   family_keyboard(v, s, field)
 }
+
+///| How tall `v` is laid out; under 0 before it is.
+fn family_tall(v : view::View) -> Double { match v.laid_size_told() { Some((_, h)) => h; None => -1.0 } }
 
 ///| Brings the keyboard up for the search `v` once its page has come: a page on its way takes no focus, nor, unless asked
 ///| for, one the saved tabs may yet take the place of.
