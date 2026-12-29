@@ -1763,19 +1763,22 @@ def main():
             )
             if sys.platform == "win32":
                 import win_gpu_fallback_probe
-                probe_report = win_gpu_fallback_probe.run_probe(browser, mode="disable-gpu", timeout_s=30.0)
-                print(
-                    "PASS win_gpu_fallback_probe",
-                    json.dumps(
-                        {
-                            "mode": probe_report.get("mode"),
-                            "metrics": probe_report.get("metrics"),
-                            "navigation": probe_report.get("navigation"),
-                        },
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
-                )
+                for fallback_mode in win_gpu_fallback_probe.VALID_MODES:
+                    probe_report = win_gpu_fallback_probe.run_probe(
+                        browser, mode=fallback_mode, timeout_s=30.0
+                    )
+                    print(
+                        "PASS win_gpu_fallback_probe",
+                        json.dumps(
+                            {
+                                "mode": probe_report.get("mode"),
+                                "metrics": probe_report.get("metrics"),
+                                "navigation": probe_report.get("navigation"),
+                            },
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
         elif args.suite == "atc":
             import atc_routing
             with search_provider() as (base, _, _):
