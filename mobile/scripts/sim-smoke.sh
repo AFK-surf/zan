@@ -3530,7 +3530,8 @@ run_android_smoke() {
   tabs_btn_x=$(( screen_w * 12 / 100 ))
   fab_x=$(( screen_w * 50 / 100 ))
   fab_y=$(( screen_h * 943 / 1000 ))
-  spaces_row_y=$(( screen_h * 170 / 1000 ))
+  # (the Spaces' row of pills, its middle 23pt under the status bar as the display has it: a tap and a swipe alike)
+  spaces_row_y="$(android_spaces_row_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
   spaces_swipe_start_x=$(( screen_w * 85 / 100 ))
   spaces_swipe_end_x=$(( screen_w * 15 / 100 ))
   incog_card_x=$(( screen_w * 82 / 100 ))
@@ -3920,7 +3921,9 @@ if m:
   local search_x=$(( ios_w * 40 / 100 ))
   local reading_bar_y=$(( ios_h * 939 / 1000 )) tabs_btn_x=$(( ios_w * 12 / 100 ))
   local fab_x=$(( ios_w * 50 / 100 )) fab_y=$(( ios_h * 939 / 1000 ))
-  local spaces_row_y=$(( ios_h * 196 / 1000 ))
+  # (the Spaces' row of pills, its middle 23pt under the screen's safe head: a tap and a swipe alike)
+  local spaces_row_y
+  spaces_row_y="$(run_py_engine ios-spaces-y "$ios_h")"
   local spaces_swipe_start_x=$(( ios_w * 85 / 100 )) spaces_swipe_end_x=$(( ios_w * 15 / 100 ))
   local incog_card_x=$(( ios_w * 82 / 100 ))
 

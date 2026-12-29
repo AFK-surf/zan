@@ -95,6 +95,9 @@ fn FamilyState::sites(self : FamilyState) -> Array[mobile_core::PinnedSite] {
 ///| How tall the search's panel stands over the keyboard: its field and four answers and a half.
 let family_panel_h : Double = 302.0
 
+///| How far before the panel's foot what its list goes on with under it fades out.
+let family_list_fade : Double = 40.0
+
 ///| The search: its panel stands on the keyboard, the field at its head and what is typed answered under it, the best
 ///| match nearest the field.
 #render_thread
@@ -127,7 +130,14 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
       let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
       // (more than there is room for over the keyboard scrolls: what is out of sight takes no finger and no focus)
       mid.switch_by(typing, fn(room, typing) {
-        let _ = ui::scroll_box(room.fill(), fn(col) { if typing { family_hits(col, s) } else { family_sites(col, s) } })
+        let sc = view::Scroll::new()
+        let _ = room.fill().box(fn(port) {
+          // (an answer the panel's foot cuts goes out over most of a row, its words never sliced at their heads)
+          let _ = port.fill().fades(view::Live::By(fn() {
+            let at = sc.drawn_now()
+            (0.0, at.max(0.0).min(mobile_tokens::sp_24), 0.0, (sc.reach() - at).max(0.0).min(family_list_fade))
+          })).scrolls(sc, fn(col) { if typing { family_hits(col, s) } else { family_sites(col, s) } }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
+        })
       })
     })
   })

@@ -42,7 +42,7 @@ fn family_search_layer(room : view::View, s : FamilyState, moves : Bool) -> Unit
   if moves { here.set(true) }
   let _ = room.alpha(view::Live::By(fn() { way.shown(room) }))
   let _ = mobile_ui::Surface(room, kind=.Canvas, radius=.R(0.0), children=fn(ground) {
-    let _ = ground.fill()
+    let _ = family_glow(ground.fill())
     let _ = ground.box(fn(page) {
       let still = signals::untracked(ui::reduced_motion)
       let _ = mobile_tokens::moved_by_way(page.fill(), way, fn(_w, _h, t) { (0.0, if still { 0.0 } else { mobile_tokens::sp_12 * (1.0 - way.value_at(t)) }) })
