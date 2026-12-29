@@ -99,6 +99,64 @@ pub fn space_palette_incognito() -> SpacePalette {
   }
 }
 
+///| A palette of one hue: its light and dark canvas, the two glows of each, and each one's accent.
+fn space_palette_of(canvas : (Int64, Int64), light : (Int64, Int64, Int64), dark : (Int64, Int64, Int64)) -> SpacePalette {
+  let tokens = fn(bg : Int64, of : (Int64, Int64, Int64), edge : Int64) { pt(bg, [gp(0.20, 0.15, of.0), gp(0.82, 0.26, of.1)], of.2, (of.2 & 0xFFFFFF00L) | edge) }
+  SpacePalette::{ light: tokens(canvas.0, light, 0x38L), dark: tokens(canvas.1, dark, 0x4DL) }
+}
+
+///| The eight colours a regular Space may be given, by name, in the order they are offered. Teal, Indigo and Purple
+///| are the ones Design, Work and Personal start with.
+pub fn space_palette_choices() -> Array[(String, SpacePalette)] {
+  [
+    ("Gray", space_palette_of((0xF7F7F8FFL, 0x111214FFL), (0x9AA0ACFFL, 0x7C8494FFL, 0x6B7280FFL), (0x6B7280FFL, 0x565C6BFFL, 0xA1A7B3FFL))),
+    ("Red", space_palette_of((0xFCF6F6FFL, 0x190F10FFL), (0xF2555AFFL, 0xF27A9BFFL, 0xE5484DFFL), (0xE5484DFFL, 0xE0607FFFL, 0xFF8589FFL))),
+    ("Orange", space_palette_of((0xFCF8F3FFL, 0x19130CFFL), (0xF7903CFFL, 0xF5B84AFFL, 0xE2711DFFL), (0xF0842EFFL, 0xE0A63CFFL, 0xFFA057FFL))),
+    ("Yellow", space_palette_of((0xFCFAF0FFL, 0x18160BFFL), (0xF5C83DFFL, 0xF2A63BFFL, 0xC79A0AFFL), (0xE8BC2EFFL, 0xE09A2EFFL, 0xF5D547FFL))),
+    ("Green", space_palette_of((0xF4FBF6FFL, 0x0C1710FFL), (0x46C277FFL, 0x8BCB4AFFL, 0x2F9E5BFFL), (0x3BB56BFFL, 0x7CBD3FFFL, 0x5FD08AFFL))),
+    ("Teal", space_palette_design()),
+    ("Indigo", space_palette_work()),
+    ("Purple", space_palette_personal()),
+  ]
+}
+
+///| The longest mark a Space keeps: an icon's name, or one emoji with all that joins it.
+let space_icon_key_most : Int = 64
+
+fn spaces_byte(s : String, i : Int) -> Int { if i < s.length() { s.code_unit_at(i).to_int() } else { 0 } }
+
+///| How many bytes the emoji at `i` of `s` begins with, `0` where none begins there: a sign or picture past the arrows
+///| (U+2190 on, the ideographs between left out), `©` or `®`.
+fn spaces_emoji_lead(s : String, i : Int) -> Int {
+  let (a, b) = (spaces_byte(s, i), spaces_byte(s, i + 1))
+  if a >= 0xF0 { 4 } else if a == 0xE2 && b >= 0x86 { 3 } else if a == 0xC2 && (b == 0xA9 || b == 0xAE) { 2 } else { 0 }
+}
+
+///| The emoji `typed` begins with, whole: what is joined to it (a family, a profession), its skin tone and its picture
+///| form, a flag's two letters. None where it begins with anything else.
+pub fn space_emoji_in(typed : String) -> Option[String] {
+  let s = typed.trim()
+  let lead = spaces_emoji_lead(s, 0)
+  if lead == 0 { return None }
+  let flag = fn(i : Int) { spaces_byte(s, i) == 0xF0 && spaces_byte(s, i + 1) == 0x9F && spaces_byte(s, i + 2) == 0x87 && spaces_byte(s, i + 3) >= 0xA6 }
+  let mut end = lead
+  if flag(0) && flag(end) { end += 4 }
+  while end < s.length() && end <= space_icon_key_most {
+    let (a, b, c, d) = (spaces_byte(s, end), spaces_byte(s, end + 1), spaces_byte(s, end + 2), spaces_byte(s, end + 3))
+    let joined = if a == 0xE2 && b == 0x80 && c == 0x8D { spaces_emoji_lead(s, end + 3) } else { 0 }
+    if joined > 0 {
+      end += 3 + joined
+    } else if (a == 0xEF && b == 0xB8 && c == 0x8F) || (a == 0xE2 && b == 0x83 && c == 0xA3) {
+      end += 3
+    } else if a == 0xF0 && b == 0x9F && c == 0x8F && d >= 0xBB {
+      end += 4
+    } else {
+      break
+    }
+  }
+  if end > space_icon_key_most { None } else { Some(s.slice(0, end).to_string()) }
+}
+
 pub fn built_in_incognito_space() -> MobileSpace {
   MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, palette: space_palette_incognito(), pinned_sites: [] }
 }
@@ -415,6 +473,19 @@ pub fn MobileSpaceStore::add_space(self : MobileSpaceStore, id : String, title :
   out.push(space)
   out.push(built_in_incognito_space())
   self.spaces = out
+  true
+}
+
+///| Gives a regular Space another mark (`icon_key`: an icon's name or an emoji, kept as it is said) or another palette,
+///| each left as it is where none is given. Incognito's look is its own and never changes. Whether anything changed.
+pub fn MobileSpaceStore::set_space_look(self : MobileSpaceStore, space_id : String, icon_key? : String, palette? : SpacePalette) -> Bool {
+  guard spaces_find_idx(self.spaces, space_id) is Some(i) else { return false }
+  let was = self.spaces[i]
+  if was.is_incognito() { return false }
+  let key = match icon_key { Some(k) if k.trim() != "" && k.trim().length() <= space_icon_key_most => k.trim().to_string(); _ => was.icon_key }
+  let look = palette.unwrap_or(was.palette)
+  if key == was.icon_key && look == was.palette { return false }
+  self.spaces[i] = MobileSpace::{ ..was, icon_key: key, palette: look }
   true
 }
 

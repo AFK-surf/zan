@@ -41,6 +41,8 @@ enum StartupOp {
   // (the last: the Space it was opened in, where a person had chosen one; else that of the saved state)
   OpenUrl(String, String, String, Int64, Option[String])
   SwitchSpace(String)
+  // (a Space given another mark or colour: each as asked, none where left as it was)
+  SpaceLook(String, Option[String], Option[mobile_core::SpacePalette])
   MoveTab(String, String)
   CloseTab(String, Int64)
   UndoClose(Int64)
@@ -765,6 +767,15 @@ pub fn MobileAppState::open_space(self : MobileAppState, id : String) -> Bool {
   true
 }
 
+///| Gives a regular Space another mark or colour (`MobileSpaceStore::set_space_look`), saved once; asked while the
+///| saved Spaces are still read, done again on those as they come. Incognito takes none.
+pub fn MobileAppState::set_space_look(self : MobileAppState, id : String, icon_key? : String, palette? : mobile_core::SpacePalette) -> Bool {
+  if !self.space_store.v.set_space_look(id, icon_key?=icon_key, palette?=palette) { return false }
+  self.note_normal_change(StartupOp::SpaceLook(id, icon_key, palette))
+  self.bump_space()
+  true
+}
+
 ///| Moves a normal tab to another regular Space. The open Space stays open, on the tab next to it.
 pub fn MobileAppState::move_tab(self : MobileAppState, id : String, space_id : String) -> Bool {
   let (prev_active, prev_surface, prev_space) = (self.manager.v.active_tab_id, self.space_store.v.surface, self.space_store.v.active_space_id)
@@ -1484,6 +1495,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
                   opened.push(t.id)
                 }
                 SwitchSpace(sid) => if self.space_store.v.switch_space(sid) { self.remember_regular_space() }
+                SpaceLook(sid, key, look) => { let _ = self.space_store.v.set_space_look(sid, icon_key?=key, palette?=look) }
                 MoveTab(orig, sid) => { let _ = self.space_store.v.move_tab(id_map.get(orig).unwrap_or(orig), sid) }
                 CloseTab(orig, ts) => { let _ = self.space_store.v.close_tab(id_map.get(orig).unwrap_or(orig), ts) }
                 UndoClose(ts) => { let _ = self.space_store.v.undo_close_tab(ts, ignore_ttl=true) }

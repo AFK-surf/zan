@@ -19,6 +19,10 @@ struct FamilyState {
   stack : nav::NavController[FamilyRoute]
   tray : mobile_ui::TrayHost
   toasts : mobile_ui::ToastHost
+  // (the sheet of the open Space's look, what is searched for in it, and whether it shows emoji)
+  looks : mobile_ui::SheetHost
+  look_field : ui::Field
+  look_emoji : signals::Signal[Bool]
   searching : signals::Signal[Bool]
   kbd_dismissed : signals::Signal[Bool]
   new_tab : signals::Ref[Bool]
@@ -47,6 +51,7 @@ fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) 
   let dark_now = family_look(root, fn() { dark() || app.is_incognito() })
   FamilyState::{
     app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
+    looks: mobile_ui::SheetHost::new(), look_field: ui::Field::new(), look_emoji: signals::signal(false),
     searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false), fold: FamilyFold::new(),
     here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
@@ -311,16 +316,6 @@ fn family_accent(space : mobile_core::MobileSpace, dark : Bool) -> Int64 {
   }
 }
 
-fn family_space_icon(key : String) -> invar_icons::Icon {
-  match key {
-    "briefcase" => invar_icons::briefcase()
-    "palette" => invar_icons::palette()
-    "sparkle" => invar_icons::sparkle()
-    "eye_off" => invar_icons::eye_off()
-    _ => invar_icons::folder()
-  }
-}
-
 fn family_host(url : String) -> String {
   let from = url.index_of("://")
   let rest = if from >= 0 { url.slice(from + 3, url.length()) } else { url }
@@ -410,6 +405,7 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
         }
       },
     )
+    family_look_sheet(host, s)
     // (over the bar at the foot, clear of the deck's heads and near the thumb that closed a tab; over the search's
     // panel while that stands at the foot instead, never on what it answers)
     let _ = mobile_ui::ToastOverlay(host, host=s.toasts, place=.Foot, foot_inset=fn() {

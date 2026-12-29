@@ -384,3 +384,59 @@ test "move_tab: only a normal tab to another regular Space, the Space left going
   let hidden = open(INCOGNITO_SPACE_ID, "https://p.example.com", 6L)
   debug_assert(!s.move_tab(hidden, "space-work") && s.move_tab(far, "space-work") && s.active_space_id == INCOGNITO_SPACE_ID && s.tabs.active_tab_id == Some(hidden), "Incognito keeps its own, and stays open")
 }
+
+///| A store read from `raw`, which a test knows to be a save.
+fn spaces_read(raw : String) -> MobileSpaceStore {
+  match MobileSpaceStore::from_snapshot_json(raw) { Ok(s) => s; Err(e) => { debug_assert(false, "a save that reads: \{e}"); MobileSpaceStore::new() } }
+}
+
+test "set_space_look: a regular Space takes another mark and colour, kept over a save; Incognito and a Space not there take none" {
+  let s = MobileSpaceStore::new()
+  let _ = s.open_tab_in_space("space-work", "https://a.example.com", "A", 1L)
+  let red = space_palette_choices()[1].1
+  debug_assert(s.set_space_look("space-work", palette=red) && s.spaces[0].palette == red && s.spaces[0].icon_key == "briefcase", "a colour alone leaves the mark")
+  debug_assert(s.set_space_look("space-work", icon_key=" rocket ") && s.spaces[0].icon_key == "rocket" && s.spaces[0].palette == red, "a mark alone leaves the colour")
+  debug_assert(!s.set_space_look("space-work", icon_key="rocket", palette=red) && !s.set_space_look("space-work"), "the same again, or nothing asked, changes nothing")
+  debug_assert(!s.set_space_look("space-work", icon_key="   ") && s.spaces[0].icon_key == "rocket", "an empty mark is none")
+  let family = "👨‍👩‍👧"
+  debug_assert(s.set_space_look("space-design", icon_key=family) && s.spaces[1].icon_key == family, "an emoji is kept as it is")
+  let hidden = built_in_incognito_space()
+  debug_assert(!s.set_space_look(INCOGNITO_SPACE_ID, icon_key="rocket", palette=red) && !s.set_space_look("space-none", icon_key="rocket"), "Incognito and a Space not there refuse")
+  let last = s.spaces[s.spaces.length() - 1]
+  debug_assert(last.icon_key == hidden.icon_key && last.palette == hidden.palette, "Incognito looks as it did")
+  let back = spaces_read(s.snapshot_json())
+  debug_assert(back.spaces[0].icon_key == "rocket" && back.spaces[0].palette == red && back.spaces[1].icon_key == family, "read back as saved")
+  debug_assert(back.spaces[2].palette == space_palette_personal() && back.tabs_in_space("space-work").length() == 1, "what was not touched is as it was, the tabs too")
+}
+
+test "a save from before Spaces had a look of their own opens with every Space, tab and pin, each Space in a colour that can be chosen" {
+  let old = "{\"version\":1,\"spaces\":[{\"id\":\"space-work\",\"title\":\"Work\",\"kind\":\"regular\",\"pinned_sites\":[{\"url\":\"https://p.example.com\",\"title\":\"P\"}]},{\"id\":\"space-x\",\"title\":\"Mine\",\"icon_key\":\"book\",\"kind\":\"regular\",\"palette\":{\"light\":{\"accent\":255}},\"pinned_sites\":[]}],\"active_space_id\":\"space-x\",\"tab_snapshot\":{\"tabs\":[{\"id\":\"t1\",\"url\":\"https://a.example.com\",\"title\":\"A\",\"space_id\":\"space-x\"}],\"active_tab_id\":\"t1\"}}"
+  let s = spaces_read(old)
+  debug_assert(s.spaces.length() == 3 && s.spaces[0].icon_key == "folder" && s.spaces[0].palette == space_palette_work() && s.spaces[0].pinned_sites.length() == 1, "Work with a mark and a colour, its pin kept")
+  debug_assert(s.spaces[1].title == "Mine" && s.spaces[1].icon_key == "book" && s.spaces[1].palette.light.accent == 255L && s.spaces[1].palette.dark == space_palette_work().dark, "what it said of its own look is kept, the rest filled in")
+  debug_assert(s.active_space_id == "space-x" && s.tabs_in_space("space-x").length() == 1, "its tab where it was")
+  debug_assert(s.set_space_look("space-x", palette=space_palette_choices()[4].1) && spaces_read(s.snapshot_json()).spaces[1].palette == space_palette_choices()[4].1, "and takes a colour like any other")
+}
+
+test "space_palette_choices: eight colours each unlike the others in light and in dark, the three the first Spaces start with among them" {
+  let all = space_palette_choices()
+  debug_assert(all.length() == 8, "eight")
+  for i in 0..<all.length() {
+    for j in 0..<i {
+      debug_assert(all[i].0 != all[j].0 && all[i].1.light.accent != all[j].1.light.accent && all[i].1.dark.accent != all[j].1.dark.accent, "\{all[i].0} and \{all[j].0} are told apart")
+    }
+    debug_assert(all[i].1.light.glow_points.length() == 2 && all[i].1.light.canvas_bg != all[i].1.dark.canvas_bg && (all[i].1.light.card_border & 0xFFFFFF00L) == (all[i].1.light.accent & 0xFFFFFF00L), "\{all[i].0}: a whole palette")
+  }
+  for space in default_regular_spaces() {
+    let mut found = false
+    for c in all { if c.1 == space.palette { found = true } }
+    debug_assert(found, "\{space.title} starts in a colour that is offered")
+  }
+}
+
+test "space_emoji_in: the first emoji of what is typed, whole, and none of words" {
+  debug_assert(space_emoji_in(" 🚀 ") == Some("🚀") && space_emoji_in("🚀🔥") == Some("🚀") && space_emoji_in("☕ coffee") == Some("☕"), "the first alone")
+  debug_assert(space_emoji_in("❤️") == Some("❤️") && space_emoji_in("👍🏽x") == Some("👍🏽") && space_emoji_in("👨‍👩‍👧 family") == Some("👨‍👩‍👧"), "with its picture form, its skin tone and what is joined to it")
+  debug_assert(space_emoji_in("🇯🇵🇫🇷") == Some("🇯🇵") && space_emoji_in("©") == Some("©"), "a flag's two letters; a sign")
+  debug_assert(space_emoji_in("") is None && space_emoji_in("rocket") is None && space_emoji_in("中文") is None && space_emoji_in("é") is None && space_emoji_in("a🚀") is None, "words in any script are none, nor an emoji after them")
+}

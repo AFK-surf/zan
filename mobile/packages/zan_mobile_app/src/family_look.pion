@@ -1,0 +1,205 @@
+///| A Space's own look: the mark on its pill (an icon of the set, or an emoji) and its colour, and the sheet that gives
+///| the open Space another of either. What is chosen there is the Space's at once: its pill, its glow, its cards.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| The two hundred icons a Space may take, each lot under the words all of it is found by besides its own names.
+///| Each is called by its own function: the set's other drawings stay out of the app.
+fn family_icon_lots() -> Array[(String, Array[invar_icons::Icon])] {
+  [
+    ("work office job", [invar_icons::briefcase(), invar_icons::folder(), invar_icons::inbox(), invar_icons::archive(), invar_icons::clipboard(), invar_icons::building(), invar_icons::bank(), invar_icons::presentation(), invar_icons::target(), invar_icons::flag(), invar_icons::bookmark(), invar_icons::pin(), invar_icons::printer(), invar_icons::handshake(), invar_icons::id_card()]),
+    ("time date schedule plan", [invar_icons::calendar(), invar_icons::clock()]),
+    ("talk message people team contact", [invar_icons::mail(), invar_icons::chat(), invar_icons::users(), invar_icons::user(), invar_icons::phone(), invar_icons::megaphone()]),
+    ("write note text", [invar_icons::notebook(), invar_icons::pen(), invar_icons::pencil(), invar_icons::feather(), invar_icons::highlighter(), invar_icons::sticky_note()]),
+    ("safe secure private", [invar_icons::key(), invar_icons::lock(), invar_icons::shield()]),
+    ("design art draw paint", [invar_icons::palette(), invar_icons::sparkle(), invar_icons::brush(), invar_icons::paintbrush(), invar_icons::scissors(), invar_icons::ruler(), invar_icons::layers(), invar_icons::shapes(), invar_icons::pipette(), invar_icons::crop(), invar_icons::frame()]),
+    ("photo picture video movie", [invar_icons::camera(), invar_icons::image(), invar_icons::video(), invar_icons::film()]),
+    ("music sound audio song", [invar_icons::music(), invar_icons::mic(), invar_icons::headphones(), invar_icons::guitar(), invar_icons::piano()]),
+    ("code develop software program", [invar_icons::code(), invar_icons::terminal(), invar_icons::bug(), invar_icons::git_branch(), invar_icons::database(), invar_icons::server(), invar_icons::cloud(), invar_icons::cpu()]),
+    ("build tools fix make", [invar_icons::wrench(), invar_icons::hammer(), invar_icons::screwdriver(), invar_icons::settings(), invar_icons::puzzle(), invar_icons::package(), invar_icons::cube()]),
+    ("science research lab space", [invar_icons::rocket(), invar_icons::atom(), invar_icons::flask(), invar_icons::beaker(), invar_icons::microscope(), invar_icons::telescope(), invar_icons::satellite(), invar_icons::globe(), invar_icons::compass()]),
+    ("power energy fast", [invar_icons::zap(), invar_icons::bolt()]),
+    ("learn study read school idea", [invar_icons::book(), invar_icons::book_open(), invar_icons::library(), invar_icons::graduation_cap(), invar_icons::school(), invar_icons::backpack(), invar_icons::light_bulb(), invar_icons::brain(), invar_icons::calculator(), invar_icons::abacus(), invar_icons::newspaper(), invar_icons::bookmark_check(), invar_icons::languages()]),
+    ("money pay finance", [invar_icons::wallet(), invar_icons::credit_card(), invar_icons::coins(), invar_icons::banknote(), invar_icons::piggy_bank(), invar_icons::receipt(), invar_icons::percent()]),
+    ("shop buy store", [invar_icons::shopping_bag(), invar_icons::shopping_cart(), invar_icons::store(), invar_icons::tag(), invar_icons::gift()]),
+    ("chart data stats growth", [invar_icons::chart_bar(), invar_icons::chart_line(), invar_icons::chart_pie(), invar_icons::trending_up()]),
+    ("home house room", [invar_icons::home(), invar_icons::sofa(), invar_icons::bed(), invar_icons::lamp(), invar_icons::bathtub(), invar_icons::door()]),
+    ("nature plant garden", [invar_icons::flower(), invar_icons::tree(), invar_icons::leaf(), invar_icons::sprout()]),
+    ("pet animal", [invar_icons::paw(), invar_icons::dog(), invar_icons::cat(), invar_icons::fish(), invar_icons::bird()]),
+    ("family love favourite", [invar_icons::baby(), invar_icons::heart(), invar_icons::star()]),
+    ("food eat cook meal", [invar_icons::pizza(), invar_icons::burger(), invar_icons::cake(), invar_icons::cookie(), invar_icons::apple(), invar_icons::carrot(), invar_icons::cherry(), invar_icons::utensils(), invar_icons::chef_hat(), invar_icons::ice_cream(), invar_icons::croissant(), invar_icons::egg()]),
+    ("drink cafe bar", [invar_icons::coffee(), invar_icons::teacup(), invar_icons::wine(), invar_icons::beer()]),
+    ("travel trip transport", [invar_icons::plane(), invar_icons::car(), invar_icons::bus(), invar_icons::train(), invar_icons::bike(), invar_icons::ship(), invar_icons::suitcase(), invar_icons::passport(), invar_icons::ticket(), invar_icons::anchor(), invar_icons::fuel()]),
+    ("place outdoors camp", [invar_icons::map(), invar_icons::map_pin(), invar_icons::mountain(), invar_icons::tent(), invar_icons::umbrella()]),
+    ("sport fitness win", [invar_icons::football(), invar_icons::basketball(), invar_icons::tennis(), invar_icons::dumbbell(), invar_icons::trophy(), invar_icons::medal()]),
+    ("game play fun party", [invar_icons::dice(), invar_icons::gamepad(), invar_icons::chess(), invar_icons::joystick(), invar_icons::kite(), invar_icons::balloon(), invar_icons::ghost(), invar_icons::crown()]),
+    ("sky weather", [invar_icons::sun(), invar_icons::moon(), invar_icons::cloud_sun(), invar_icons::rainbow(), invar_icons::snowflake(), invar_icons::droplet(), invar_icons::flame(), invar_icons::wind(), invar_icons::umbrella_rain(), invar_icons::thermometer()]),
+    ("health care medicine", [invar_icons::heart_pulse(), invar_icons::pill(), invar_icons::stethoscope(), invar_icons::first_aid(), invar_icons::tooth(), invar_icons::dna(), invar_icons::bandage()]),
+    ("signs shapes symbols", [invar_icons::hexagon(), invar_icons::triangle(), invar_icons::circle(), invar_icons::square(), invar_icons::diamond(), invar_icons::infinity(), invar_icons::hash(), invar_icons::at_sign(), invar_icons::smile(), invar_icons::eye(), invar_icons::bell(), invar_icons::peace()]),
+  ]
+}
+
+let family_icon_cache : Map[String, invar_icons::Icon] = Map::new()
+
+///| The icon a Space's mark names: one of the lots', Incognito's eye, or a folder where it names none of them.
+fn family_space_icon(key : String) -> invar_icons::Icon {
+  if family_icon_cache.length() == 0 {
+    for lot in family_icon_lots() { for icon in lot.1 { family_icon_cache.set(icon.name, icon) } }
+    family_icon_cache.set("eye_off", invar_icons::eye_off())
+  }
+  family_icon_cache.get(key).unwrap_or(invar_icons::folder())
+}
+
+///| Whether a Space's mark is an emoji, no icon's name: those are plain letters.
+fn family_mark_is_emoji(key : String) -> Bool { key.length() > 0 && key.code_unit_at(0).to_int() >= 0x80 }
+
+///| A Space's mark `size` across: its icon in `ink`, or its emoji in its own colours.
+#render_thread
+fn family_space_mark(parent : view::View, key : String, size : Double, ink~ : mobile_ui::Ink = mobile_ui::Ink::Accent) -> Unit {
+  if family_mark_is_emoji(key) {
+    let _ = parent.box(fn(at) {
+      // (as tall as an icon there, as wide as the emoji is drawn: a box as narrow as the icon would cut it short)
+      let _ = at.height(view::Live::Is(Some(size))).center().shrink(view::Live::Is(0.0))
+      let _ = mobile_ui::Label(at, text=fn() { key }, style=if size > mobile_tokens::g_16 { .Title3 } else { .Footnote }, lines=.One)
+    })
+  } else {
+    let _ = mobile_ui::Glyph(parent, name=family_space_icon(key), size~, ink~)
+  }
+}
+
+///| How many marks stand in a line of the sheet, how tall a line is, and how far its last lines fade out over the foot.
+let family_look_across : Int = 6
+let family_look_line : Double = 48.0
+let family_look_fade : Double = 40.0
+///| How wide a colour's disc is, and how far apart two stand.
+let family_look_disc : Double = 44.0
+let family_look_disc_gap : Double = 32.0
+///| How tall what the sheet scrolls stands where the window has the room (its colours, its field and six lines and a
+///| half of marks: the Space's pills stay in sight over the sheet, taking the colour as it is chosen), and what of a
+///| shorter window's height is not its to take (the sheet's head and the room over it).
+let family_look_tall : Double = 560.0
+let family_look_clear : Double = 112.0
+
+///| The lines of marks a search for `typed` finds, each line the marks of it with a space between: icons by their
+///| names and their lot's words, or (`emoji`) emoji by their names, and whatever emoji is typed itself.
+fn family_look_lines(typed : String, emoji : Bool, named : Array[mobile_ui::ReactionItem]) -> Array[String] {
+  let found : Array[String] = []
+  if emoji {
+    match mobile_core::space_emoji_in(typed) {
+      Some(e) => found.push(e)
+      None => { for it in mobile_ui::reaction_matches(named, typed) { found.push(it.glyph) } }
+    }
+  } else {
+    let finds = mobile_ui::search_for(typed)
+    for lot in family_icon_lots() { for icon in lot.1 { if finds(icon.name.replace("-", " ") + " " + lot.0) { found.push(icon.name) } } }
+  }
+  let lines : Array[String] = []
+  for i in 0..<found.length() {
+    if i % family_look_across == 0 { lines.push(found[i]) } else { lines[lines.length() - 1] = lines[lines.length() - 1] + " " + found[i] }
+  }
+  lines
+}
+
+///| The open Space's look, put up to be changed: a regular Space's alone, Incognito's is its own.
+fn FamilyState::look(self : FamilyState) -> Unit {
+  let space = self.app.space_store.v.active_space()
+  if space.is_incognito() || self.looks.is_open() { return }
+  self.look_field.set("")
+  self.look_emoji.set(family_mark_is_emoji(space.icon_key))
+  self.looks.open(detent=mobile_ui::Detent::Large)
+}
+
+///| The sheet of the open Space's look: eight colours, a search, icons or emoji six to a line, all in one scroll. A
+///| colour or a mark pressed is the Space's at once, saved once, the sheet staying up over the page that takes it.
+#render_thread
+fn family_look_sheet(host : view::View, s : FamilyState) -> Unit {
+  let list = view::Scroll::list()
+  let change = fn(icon_key : Option[String], palette : Option[mobile_core::SpacePalette]) { let _ = s.app.set_space_look(signals::untracked(s.here), icon_key?=icon_key, palette?=palette) }
+  let inset = fn(parent : view::View, above : Double, children : (view::View) -> Unit) { let _ = mobile_ui::PageInset(parent, side=.SheetSide, above~, children~) }
+  let _ = mobile_ui::Sheet(
+    host, host=s.looks, detents=[mobile_ui::Detent::Large], grabber=false, scroll=false, list_scroll=list, fit=fn() { true }, on_closed=fn() { s.look_field.let_go() },
+    head=fn(h) { inset(h, mobile_tokens::sheet_head_pad, fn(at) { let _ = mobile_ui::FloatingCardHead(at, title=fn() { "Space icon" }, close=fn() { s.looks.close() }) }) },
+    content=fn(c) {
+      let named = mobile_ui::reaction_frequent(mobile_ui::words_here(c).reactions)
+      for it in mobile_ui::reaction_emojis(mobile_ui::words_here(c).reactions) { named.push(it) }
+      let said : Map[String, String] = Map::new()
+      for it in named { said.set(it.glyph, it.name) }
+      let lines = c.memo(fn() { family_look_lines(s.look_field.text(), s.look_emoji.get(), named) })
+      c.reacts(lines, fn(_now) { list.put(0.0) }, at_start=false)
+      // (which mark and which colour the Space has, each of the sheet's choices told of its own alone)
+      let marked : signals::Keyed[String] = signals::keyed()
+      c.reacts(fn() { s.space().icon_key }, fn(key) { marked.set([key]) })
+      let colour = c.memo(fn() { s.space().palette })
+      let _ = c.box(fn(port) {
+        let _ = port.height(view::Live::By(fn() { Some((port.window_h() - mobile_tokens::safe_top(port) - family_look_clear).min(family_look_tall).max(family_look_line * 2.0)) })).fades(view::Live::By(fn() {
+          let at = list.drawn_now()
+          (0.0, at.max(0.0).min(mobile_tokens::sp_16), 0.0, (list.reach() - at).max(0.0).min(family_look_fade))
+        }))
+        let _ = mobile_ui::WindowedList(
+          port, keys=lines, scroll=list, rows=.Fixed(family_look_line), top=fn(_v) { 0.0 }, foot=fn(_v) { mobile_tokens::sp_8 },
+          head=fn(over) {
+            // (the colours give their room to what is found while the keyboard is up)
+            over.show(fn() { over.keyboard_inset() <= 0.0 }, at_once=true, fn(shown) {
+              let _ = mobile_ui::PageInset(shown, side=.SheetSide, below=mobile_tokens::sp_16, children=fn(at) {
+                let _ = at.gap(view::Live::Is(mobile_tokens::sp_24 - (mobile_tokens::round_btn - family_look_disc))).align_items(view::Along::Middle)
+                let choices = mobile_core::space_palette_choices()
+                for from in [0, choices.length() / 2] {
+                  let _ = at.box(fn(row) {
+                    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(family_look_disc_gap - (mobile_tokens::round_btn - family_look_disc)))
+                    for i in from..<(from + choices.length() / 2) { family_look_colour(row, s, choices[i].0, choices[i].1, fn() { colour() == choices[i].1 }, fn() { change(None, Some(choices[i].1)) }) }
+                  })
+                }
+              })
+            })
+            let _ = mobile_ui::PageInset(over, side=.SheetSide, below=mobile_tokens::sp_12, children=fn(at) {
+              let _ = at.gap(view::Live::Is(mobile_tokens::sp_12))
+              let _ = mobile_ui::SearchField(at, field=s.look_field, placeholder=fn() { if s.look_emoji.get() { "Search emoji..." } else { "Search icons..." } }, label=fn() { "Search" })
+              let _ = mobile_ui::Segmented(at, labels=fn() { ["Icons", "Emoji"] }, selected=fn() { if s.look_emoji.get() { 1 } else { 0 } }, on_select=fn(i) { s.look_emoji.set(i == 1) }, label=fn() { "Kind of mark" }, fill=true, size=.Compact)
+            })
+          },
+          empty=fn(none) { inset(none, mobile_tokens::sp_8, fn(at) { let _ = mobile_ui::InlineEmpty(at, text=fn() { if s.look_emoji.get() { "No emoji found" } else { "No icons found" } }) }) },
+          row=fn(line, key) {
+            let marks = signals::untracked(key).split(" ")
+            inset(line.justify(view::Lies::Middle), 0.0, fn(across) {
+              let _ = across.row(view::Live::Is(true)).justify(view::Lies::Between)
+              for at in 0..<family_look_across {
+                let _ = across.box(fn(cell) {
+                  let _ = cell.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn)
+                  if at >= marks.length() { return }
+                  let mark = marks[at].to_string()
+                  let chosen = fn() { marked.has(mark) }
+                  let _ = mobile_ui::Pressable(cell, label=fn() { said.get(mark).unwrap_or(mark.replace("-", " ")) }, role=.Radio, selected=chosen, on_press=fn() { change(Some(mark), None) }, children=fn(press) {
+                    let _ = mobile_ui::Surface(press, kind=.Canvas, radius=.R(mobile_tokens::r_s), fill_by=fn() { mobile_tokens::with_alpha(mobile_tokens::theme(press).accent, if chosen() { 0.14 } else { 0.0 }) }, children=fn(tile) {
+                      let _ = tile.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn).center()
+                      family_space_mark(tile, mark, mobile_tokens::g_24)
+                    })
+                  })
+                })
+              }
+            })
+          },
+        )
+      })
+    },
+  )
+}
+
+///| One of the sheet's colours: a disc of it in the page's own light or dark, on the one the Space has a check in the
+///| ink that reads on it.
+#render_thread
+fn family_look_colour(row : view::View, s : FamilyState, name : String, palette : mobile_core::SpacePalette, chosen : () -> Bool, pick : () -> Unit) -> Unit {
+  let color = fn() { if (s.dark)() { palette.dark.accent } else { palette.light.accent } }
+  let _ = mobile_ui::Pressable(row, label=fn() { name }, role=.Radio, selected=chosen, on_press=pick, children=fn(press) {
+    let _ = press.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn).center()
+    let _ = mobile_ui::ColorSwatch(press, color~, d=family_look_disc, ring=0.0, gap=0.0)
+    press.show(chosen, at_once=true, fn(over) {
+      let _ = over.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).center().points(view::Live::Is(false))
+      let _ = mobile_ui::Glyph(over, name=invar_icons::check(), size=mobile_tokens::g_20, ink_by=fn() { if mobile_tokens::contrast(0xFFFFFFFFL, color()) >= 3.0 { 0xFFFFFFFFL } else { mobile_tokens::ink_near_black } })
+    })
+  })
+}

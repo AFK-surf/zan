@@ -1,0 +1,210 @@
+///| A Space's look held to what a person does with it: what puts its sheet up, what a colour or a mark pressed there
+///| changes on the page under it, what of it is saved, and what a search in it finds.
+
+import "mobile_core"
+import "ui"
+import "view"
+
+///| One of the sheet's choices (a colour, a kind of mark, a mark) of that name, pressed.
+fn FamilyRig::pick(self : FamilyRig, name : String) -> Unit {
+  let found = self.t.all(view::Role::Radio, label=name)
+  debug_assert(found.length() > 0, "no choice: " + name)
+  let (x, y, w, h) = found[0].rect
+  self.t.tap(x + w / 2.0, y + h / 2.0)
+  self.rest()
+}
+
+///| The name of the colour `palette` is among the sheet's eight, "" where it is none of them.
+fn look_colour(palette : mobile_core::SpacePalette) -> String {
+  for c in mobile_core::space_palette_choices() { if c.1 == palette { return c.0 } }
+  ""
+}
+
+///| The marks the sheet has made now, by their names: its choices but its eight colours and its two kinds.
+fn FamilyRig::marks(self : FamilyRig) -> Array[String] {
+  let colours : Array[String] = []
+  for c in mobile_core::space_palette_choices() { colours.push(c.0) }
+  let out : Array[String] = []
+  for n in self.t.all(view::Role::Radio) { if n.label != "Icons" && n.label != "Emoji" && !colours.contains(n.label) { out.push(n.label) } }
+  out
+}
+
+///| The icons last drawn inside `at`: how wide and tall each is, and its colour.
+fn FamilyRig::icons_in(self : FamilyRig, at : (Double, Double, Double, Double)) -> Array[(Double, Double, Int64)] {
+  let out : Array[(Double, Double, Int64)] = []
+  for sh in self.t.drawn_shapes() {
+    if sh.0 >= at.0 && sh.0 + sh.2 <= at.0 + at.2 && sh.1 >= at.1 && sh.1 + sh.3 <= at.1 + at.3 { out.push((sh.2, sh.3, sh.5)) }
+  }
+  out
+}
+
+///| The colour of the icon last drawn inside `at`, `0` where none is.
+fn FamilyRig::ink_in(self : FamilyRig, at : (Double, Double, Double, Double)) -> Int64 {
+  let found = self.icons_in(at)
+  if found.length() > 0 { found[0].2 } else { 0L }
+}
+
+///| The colour at the head of the page's ground as last drawn, each of red, green and blue of `255`.
+fn FamilyRig::ground(self : FamilyRig) -> (Int, Int, Int) {
+  for inst in self.t.drawn_instances() {
+    if inst[5] == 16.0 && inst[0] == 0.0 && inst[1] == 0.0 && inst[2] == self.t.width() { return ((inst[8] * 255.0).round().to_int(), (inst[9] * 255.0).round().to_int(), (inst[10] * 255.0).round().to_int()) }
+  }
+  panic("the page has no ground")
+}
+
+fn FamilyRig::look_up(self : FamilyRig) -> Bool { self.shows("Space icon") }
+
+test "look: the pill of the Space one is in puts its look up, and so does any pill held, opening its Space; Incognito's never" {
+  let r = family_rig(at=1)
+  let here = fn() { r.state.space_store.v.active_space_id }
+  r.press("Design")
+  debug_assert(here() == "space-design" && !r.look_up(), "another Space's pill opens it, no more")
+  r.press("Design")
+  debug_assert(r.look_up() && here() == "space-design", "its own pill puts its look up")
+  r.go("back\nwait 900")
+  debug_assert(!r.look_up(), "Back sends the sheet away")
+  r.go("hold 700 Work\nwait 900")
+  debug_assert(r.look_up() && here() == "space-work", "a pill held opens its Space and its look: " + here())
+  r.press("Close")
+  debug_assert(!r.look_up() && r.shows("Work"), "its close key sends it away")
+  r.go_incognito()
+  r.press("Incognito")
+  r.go("hold 700 Incognito\nwait 900")
+  debug_assert(here() == mobile_core::INCOGNITO_SPACE_ID && !r.look_up(), "Incognito's look is its own")
+  debug_assert(!r.state.set_space_look(mobile_core::INCOGNITO_SPACE_ID, icon_key="star"), "nor is it changed from under the sheet")
+  r.t.dispose()
+}
+
+test "look: each of the eight colours is the Space's at once, on its pill, its page's ground and the sheet's marks, saved once; the one it has saves nothing" {
+  let r = family_rig(at=1)
+  let (pw, pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  r.state.attach_persist_worker(pw)
+  let pill = match r.at("Work") { Some(at) => at; None => panic("no pill") }
+  r.press("Work")
+  let seen : Array[String] = []
+  for choice in mobile_core::space_palette_choices() {
+    let (name, palette) = choice
+    let _ = family_saves(pw, pctx)
+    r.pick(name)
+    debug_assert(family_saves(pw, pctx) == 1, name + ": saved once")
+    debug_assert(r.look_up() && r.t.all(view::Role::Radio, label=name, checked=view::Check::On).length() == 1, name + ": the sheet stays, the colour marked")
+    debug_assert(r.state.space_store.v.active_space().palette == palette, name + ": the Space's")
+    let ink = r.ink_in(pill)
+    let folder = r.t.all(view::Role::Radio, label="folder")
+    debug_assert(folder.length() == 1, name + ": no marks")
+    let mark = r.ink_in(folder[0].rect)
+    debug_assert(ink != 0L && ink == mark, name + ": the pill's mark \{ink} and the sheet's \{mark} are one colour")
+    let (red, green, blue) = r.ground()
+    let of = fn(shift : Int) -> Int { ((ink >> shift) & 0xFFL).to_int() }
+    // (the ground's head is white with some of the colour in it: each of its three between the two, and not white)
+    debug_assert(red >= of(24) && green >= of(16) && blue >= of(8) && red + green + blue < 765, name + ": the ground \{red} \{green} \{blue} under \{ink}")
+    let look = "\{ink} \{red} \{green} \{blue}"
+    debug_assert(!seen.contains(look), name + ": drawn as another is")
+    seen.push(look)
+  }
+  r.pick("Purple")
+  debug_assert(family_saves(pw, pctx) == 0, "the colour it has is saved again")
+  let back = match mobile_core::MobileSpaceStore::from_snapshot_json(r.state.snapshot_json()) { Ok(x) => x; Err(e) => panic(e) }
+  debug_assert(back.spaces[0].palette == r.state.space_store.v.active_space().palette && back.spaces[1].palette == mobile_core::space_palette_design(), "opened again: Work's colour kept, Design's its own")
+  r.t.dispose()
+}
+
+test "look: a colour and a mark chosen while the saved Spaces are read are theirs once they are, saved once, no saved tab lost" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.open_tab_in_space("space-personal", "https://old.example.com", "Old", 100L)
+  let r = family_rig(pages=0, at=1)
+  let s = r.state
+  let (pw, pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  s.attach_persist_worker(pw)
+  debug_assert(s.request_persisted_load(), "load")
+  r.press("Work")
+  r.pick("Green")
+  r.pick("flag")
+  debug_assert(family_saves(pw, pctx) == 0, "saved over what is still read")
+  s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  debug_assert(family_saves(pw, pctx) == 1, "saved more than once")
+  r.rest()
+  let work = s.space_store.v.spaces[0]
+  debug_assert(work.icon_key == "flag" && look_colour(work.palette) == "Green", "Work is green under a flag: " + work.icon_key)
+  debug_assert(s.space_store.v.tabs_in_space("space-personal").length() == 1 && s.manager.v.tabs[0].url == "https://old.example.com", "the saved tab is there")
+  r.t.dispose()
+}
+
+test "look: two hundred icons, each once, six to a line, found by their names and by what they are for" {
+  let names : Map[String, Bool] = Map::new()
+  for lot in family_icon_lots() { for icon in lot.1 { debug_assert(!names.contains(icon.name), icon.name + " twice"); names.set(icon.name, true) } }
+  debug_assert(names.length() == 200, "\{names.length()} icons")
+  let found = fn(typed : String) -> Array[String] {
+    let out : Array[String] = []
+    for line in family_look_lines(typed, false, []) { for mark in line.split(" ") { out.push(mark.to_string()) } }
+    out
+  }
+  let lines = family_look_lines("", false, [])
+  debug_assert(lines.length() == 34 && lines[0].split(" ").length() == 6 && lines[33].split(" ").length() == 2 && found("").length() == 200, "all of them, six to a line: \{lines.length()}")
+  debug_assert(found("map pin") == ["map-pin"] && found("MAP").contains("map") && found("guit") == ["guitar"], "by their names: " + found("map pin").join(","))
+  debug_assert(found("music").length() == 5 && found("music").contains("headphones") && found("travel").contains("plane"), "by what they are for: " + found("music").join(","))
+  debug_assert(family_look_lines("no such thing", false, []).length() == 0, "what names none finds none")
+}
+
+test "look: a search in the sheet leaves the marks it finds, one of them pressed is the Space's on its pill; where it finds none it says so" {
+  let r = family_rig(at=1)
+  let pill = match r.at("Work") { Some(at) => at; None => panic("no pill") }
+  r.press("Work")
+  let all = r.marks().length()
+  debug_assert(all >= 36 && all < 100, "the marks in sight are made, not the two hundred: \{all}")
+  // (what the pill's icon is drawn of: how large each of its parts is)
+  let parts = fn() -> String {
+    let out : Array[String] = []
+    for part in r.icons_in(pill) { out.push("\{part.0}x\{part.1}") }
+    out.join(" ")
+  }
+  let before = parts()
+  r.go("tap Search\nwait 400\ntype mus\nwait 600")
+  debug_assert(r.marks().join(",") == "music,mic,headphones,guitar,piano", "what is typed is what is left: " + r.marks().join(","))
+  r.pick("guitar")
+  debug_assert(r.state.space_store.v.active_space().icon_key == "guitar" && r.look_up(), "the mark pressed is the Space's, the sheet still up")
+  debug_assert(r.t.all(view::Role::Radio, label="guitar", checked=view::Check::On).length() == 1, "and marked in the sheet")
+  debug_assert(before != "" && parts() != "" && parts() != before, "the pill draws another icon: " + before + ", then " + parts())
+  r.go("type zzz\nwait 600")
+  debug_assert(r.marks().length() == 0 && r.shows("No icons found"), "none found, and said")
+  r.t.dispose()
+}
+
+test "look: an emoji pressed or typed is the Space's mark, drawn on its pill in the emoji's own colours, there when the app opens again" {
+  let r = family_rig(at=1)
+  r.press("Work")
+  r.pick("Emoji")
+  debug_assert(r.marks().length() >= 36 && r.shows("Search emoji..."), "the emoji with names: \{r.marks().length()}")
+  r.pick(r.marks()[3])
+  let first = r.state.space_store.v.active_space().icon_key
+  debug_assert(family_mark_is_emoji(first), "an emoji pressed is the mark: " + first)
+  r.go("tap Search\nwait 400\ntype 🦊\nwait 600")
+  debug_assert(r.marks() == ["🦊"], "an emoji typed is offered itself: " + r.marks().join(","))
+  r.pick("🦊")
+  r.press("Close")
+  let pill = match r.at("Work") { Some(at) => at; None => panic("no pill") }
+  let on = match r.t.rect_of("🦊") { Some(at) => at; None => panic("no emoji drawn") }
+  debug_assert(on.0 >= pill.0 && on.0 + on.2 <= pill.0 + pill.2 && r.ink_in(pill) == 0L, "the emoji stands on the pill, no icon with it")
+  r.sound("a pill under an emoji")
+  let back = match mobile_core::MobileSpaceStore::from_snapshot_json(r.state.snapshot_json()) { Ok(x) => x; Err(e) => panic(e) }
+  debug_assert(back.spaces[0].icon_key == "🦊", "opened again: " + back.spaces[0].icon_key)
+  r.press("Work")
+  debug_assert(r.shows("Search emoji..."), "a Space under an emoji opens its sheet on the emoji")
+  r.t.dispose()
+}
+
+test "look: the sheet is sound small at 1.3, on a phone on its side and dark on Android, on icons, on emoji and under a pale colour" {
+  for at in [(393.0, 852.0, 1.0, false), (375.0, 667.0, 1.3, false), (852.0, 393.0, 1.0, false), (393.0, 852.0, 1.0, true)] {
+    let (w, h, scale, night) = at
+    let tag = "\{w}x\{h} at \{scale}"
+    let r = family_rig(w~, h~, scale~, dark=night, android=night, at=1)
+    r.press("Work")
+    debug_assert(r.look_up(), tag + ": no sheet")
+    r.sound(tag, android=night)
+    r.pick("Yellow")
+    r.sound(tag + " yellow", android=night)
+    r.pick("Emoji")
+    r.sound(tag + " emoji", android=night)
+    r.t.dispose()
+  }
+}
