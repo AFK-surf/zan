@@ -851,7 +851,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const std::string& profile_status,
       const base::DictValue* prof_dict,
       const std::string& global_status = std::string(),
-      const base::ListValue* global_spaces = nullptr);
+      const base::ListValue* global_spaces = nullptr,
+      const base::DictValue* global_dict = nullptr);
   static bool IsProfileWritableForPinReconcile(const std::string& profile_id);
   int OpenHeldBackPin(BrowserWindowInterface* browser, int row_id);
   void OpenHeldBackPins(BrowserWindowInterface* browser,
@@ -1045,7 +1046,32 @@ class ZanInvarSidebar : public TabStripModelObserver,
       int tab_id,
       const zan::ClosedTabRecord& rec,
       const std::set<std::string>& profile_spaces);
-  void HandleImportedTabPinRestore(const std::string& pid, int tab_id);
+  void HandleInsertedPinnedTabRestore(const std::string& pid,
+                                      int tab_id,
+                                      const std::string& orig_space_id,
+                                      const std::string& orig_folder_id);
+  void HandleNativeRestoreTabPinRestore(const std::string& pid,
+                                        int tab_id,
+                                        const std::string& orig_space_id,
+                                        const std::string& orig_folder_id);
+  void HandleImportedTabPinRestore(
+      const std::string& pid,
+      int tab_id,
+      const std::string& orig_space_id = std::string(),
+      const std::string& orig_folder_id = std::string());
+  void UpdateCachedTombstonesFromStoreRead(const std::string& profile_id,
+                                           const std::string& global_status,
+                                           const base::DictValue* global,
+                                           const std::string& profile_status,
+                                           const base::DictValue* prof);
+  bool HasLivePinForSpaceUrl(const std::string& space_id,
+                             const std::string& url) const;
+  void PinFiledTabsForSpaceIntoFolder(const std::string& profile_id,
+                                      const std::string& folder_id,
+                                      bool shows_profile,
+                                      BrowserWindowInterface* browser,
+                                      const std::vector<int>& filed);
+  void FlushPendingFiledPinsOnProfileSwitch();
   void HandleTabReplacedInPinRestoreSM(const std::string& pid,
                                        int old_tab_id,
                                        int new_tab_id);
@@ -1062,7 +1088,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const std::string& global_status,
       const std::string& profile_status,
       const base::DictValue* prof_dict,
-      const base::ListValue* global_spaces = nullptr);
+      const base::ListValue* global_spaces = nullptr,
+      const base::DictValue* global_dict = nullptr);
   void ApplyPinRestoreDecision(const std::string& profile_id,
                                const zan::RestoreDecision& decision,
                                const zan::DecisionToken* token);
@@ -1076,6 +1103,13 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                  uint64_t loc_edit_gen);
   bool in_explicit_undo_restore_ = false;
   int suppress_user_pin_sm_depth_ = 0;
+  std::set<std::string> cached_pin_tombstone_ids_;
+  std::set<zan::RestoreSpaceKey> cached_deleted_space_ids_;
+  struct PendingFiledPin {
+    std::string folder_id;
+    uint64_t loc_edit_gen = 0;
+  };
+  std::map<std::pair<std::string, int>, PendingFiledPin> pending_filed_pins_;
   static uint64_t GetUnboundCreateBarrierEpoch(const std::string& pid);
   static uint64_t AdvanceUnboundCreateBarrierEpoch(const std::string& pid);
   static void ClearGlobalPinStateForProfile(const std::string& profile_id);

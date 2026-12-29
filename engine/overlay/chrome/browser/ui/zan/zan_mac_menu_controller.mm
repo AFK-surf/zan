@@ -231,6 +231,9 @@ NSMenuItem* Submenu(std::string_view title) {
 - (void)performMiniaturize:(id)s { [ResolveWindowTarget() performMiniaturize:s]; }
 - (void)performZoom:(id)s { [ResolveWindowTarget() performZoom:s]; }
 - (void)commandDispatch:(id)s {
+  if ([s respondsToSelector:@selector(tag)] && [s tag] == IDC_RESTORE_TAB) {
+    zan::NoteNativeRestoreTabCommand();
+  }
   [NSApp sendAction:CommandDispatch() to:nil from:s];
 }
 
@@ -314,6 +317,9 @@ NSMenuItem* MakeChromium(const mm::Item& spec, const Harvest& h) {
   const int command = ChromeCommand(spec.chrome);
   if (!command) return nil;
   NSMenuItem* item = Row(spec.title, CommandDispatch(), command);
+  if (command == IDC_RESTORE_TAB) {
+    item.target = Controller();
+  }
   auto it = h.commands.find(command);
   if (spec.zan_key || it == h.commands.end()) {
     SetKey(item, spec.key);

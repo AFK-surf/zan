@@ -981,11 +981,9 @@ void TestPr2aWiringInvariantsR2() {
           peeked->restore.action == zan::RestoreActionKind::kPostDeferredUnpin);
   }
 
-  // R3 P1-A/P1-B/P2-6 invariants:
+  // R3 P1-B/P2-6 invariants:
   // 1) Pending unpin is visible via FindPendingUnpin for held-back filtering.
-  // 2) Restore decision carries owning sidebar via live_tabs[tab_id].sidebar_id
-  //    and remains unconfirmed if not applied.
-  // 3) Failed CompleteTabHandOff followed by CancelTabHandOff unblocks drain.
+  // 2) Failed CompleteTabHandOff followed by CancelTabHandOff unblocks drain.
   {
     zan::PinRestoreStateMachine sm;
     sm.OnUserExplicitUnpin({"P", 50}, "k_ghost", 0xA001, 10, "https://g.test/",
@@ -1014,6 +1012,137 @@ void TestPr2aWiringInvariantsR2() {
   }
 }
 
+void TestPinRestoreBarrierAndRoutingPolicies() {
+  // 1. Cold-start passive import vs explicit restore routing scenarios:
+  //    - pure cold-start import stays passive;
+  //    - native Cmd/Ctrl+Shift+T command, async restore with local revive
+  //      state, or reconciler-managed pin routes to explicit restore.
+  CHECK(!zan::ShouldTreatImportedPinAsExplicitRestore(
+      /*native_restore_active=*/false, /*has_revive_state=*/false,
+      /*pin_managed=*/false));
+  CHECK(zan::ShouldTreatImportedPinAsExplicitRestore(
+      /*native_restore_active=*/true, /*has_revive_state=*/false,
+      /*pin_managed=*/false));
+  CHECK(zan::ShouldTreatImportedPinAsExplicitRestore(
+      /*native_restore_active=*/false, /*has_revive_state=*/true,
+      /*pin_managed=*/false));
+  CHECK(zan::ShouldTreatImportedPinAsExplicitRestore(
+      /*native_restore_active=*/false, /*has_revive_state=*/false,
+      /*pin_managed=*/true));
+
+  // 2. ComputeSafeIdleBarrierEpoch guards pending SM, in-flight reads, and
+  //    uninitialized sidebars, and returns min(epochs) - 1 when safe.
+  CHECK(zan::ComputeSafeIdleBarrierEpoch(1, false, false, {{6, 0}}) == 0);
+  CHECK(zan::ComputeSafeIdleBarrierEpoch(6, true, false, {{6, 0}}) == 0);
+  CHECK(zan::ComputeSafeIdleBarrierEpoch(6, false, true, {{6, 0}}) == 0);
+  CHECK(zan::ComputeSafeIdleBarrierEpoch(6, false, false, {{6, 0}, {0, 0}}) ==
+        0);
+  CHECK(zan::ComputeSafeIdleBarrierEpoch(6, false, false, {{6, 0}, {4, 0}}) ==
+        3);
+  CHECK(zan::ComputeSafeIdleBarrierEpoch(6, false, false, {{6, 3}, {5, 0}}) ==
+        2);
+  CHECK(zan::ComputeSafeIdleBarrierEpoch(6, false, false, {{6, 0}}) == 5);
+
+  // 3. Multi-ticket CancelTabHandOff cancels every ticket (no || shortcut).
+  {
+    zan::PinRestoreStateMachine sm;
+    sm.OnUserExplicitUnpin({"P", 60}, "k_m1", 0xA001, 10, "https://1.test/", 5);
+    auto tk1 = sm.BeginTabHandOff({"P", 60}, 0xA001, 10);
+    sm.OnUserExplicitUnpin({"P", 60}, "k_m2", 0xA001, 11, "https://2.test/", 5);
+    auto tk2 = sm.BeginTabHandOff({"P", 60}, 0xA001, 11);
+    CHECK(tk1.has_value() && tk2.has_value());
+    bool any_reread = false;
+    for (const auto& t : {*tk1, *tk2}) {
+      const auto c = sm.CancelTabHandOff(t, 6);
+      any_reread = any_reread || c.need_reread;
+    }
+    CHECK(any_reread);
+    zan::ProfileReadContext ctx;
+    ctx.active_profile_id = "P";
+    ctx.profile_writable = true;
+    ctx.read_complete = true;
+    ctx.read_epoch = 6;
+    ctx.unpin_probes["k_m1"] = {zan::UnpinDiskState::kPresent, false, false,
+                                false, true};
+    ctx.unpin_probes["k_m2"] = {zan::UnpinDiskState::kPresent, false, false,
+                                false, true};
+    auto p1 = sm.PeekNextDecision("P", ctx);
+    CHECK(p1.has_value() && sm.ConfirmExecutedOp(p1->token));
+    auto p2 = sm.PeekNextDecision("P", ctx);
+    CHECK(p2.has_value() && sm.ConfirmExecutedOp(p2->token));
+    CHECK(sm.unpins().empty() && sm.restores().empty());
+  }
+
+  // 4. Deleted space & legacy tombstone in Drain context trigger deferred unpin
+  //    for passive imports.
+  {
+    zan::PinRestoreStateMachine sm;
+    zan::PassiveImportInput in;
+    in.orig_space_id = "sp_del";
+    in.orig_pinned_url = "https://legacy.test/";
+    in.bind_gen = 20;
+    in.profile_pins_ready = false;
+    CHECK(sm.OnPassiveImport({"P", 70}, in).action ==
+          zan::RestoreActionKind::kDefer);
+    zan::ProfileReadContext ctx;
+    ctx.active_profile_id = "P";
+    ctx.profile_writable = true;
+    ctx.read_complete = true;
+    ctx.read_epoch = 4;
+    ctx.valid_space_ids = {"sp_live"};
+    ctx.has_named_spaces = true;
+    ctx.deleted_spaces.insert({"P", "sp_del"});
+    zan::LiveTabReadState lv;
+    lv.exists = true;
+    lv.pinned = true;
+    lv.sidebar_id = 0xB001;
+    lv.bind_gen = 20;
+    lv.legacy_tombstoned = true;
+    ctx.live_tabs[70] = lv;
+    auto peeked = sm.PeekNextDecision("P", ctx);
+    CHECK(peeked.has_value() &&
+          peeked->restore.action == zan::RestoreActionKind::kPostDeferredUnpin &&
+          peeked->token.origin_sidebar == 0xB001);
+  }
+
+  // 5. PrunePinBarriersBelow with ComputeSafeIdleBarrierEpoch: read_epoch=2
+  //    distinguishes pruned k_old (barrier 3 -> 0 <= 2) from unpruned k_new (9).
+  {
+    zan::PinRestoreStateMachine sm;
+    sm.OnPinKeySettled("P", "k_old", 3);
+    sm.OnPinKeySettled("P", "k_new", 9);
+    const uint64_t prune_below =
+        zan::ComputeSafeIdleBarrierEpoch(6, false, false, {{6, 0}});
+    CHECK(prune_below == 5);
+    sm.PrunePinBarriersBelow("P", prune_below);
+    sm.OnUserExplicitUnpin({"P", 80}, "k_old", 0xA001, 1, "https://old.test/",
+                           0);
+    sm.OnUserExplicitUnpin({"P", 81}, "k_new", 0xA001, 2, "https://new.test/",
+                           0);
+    zan::ProfileReadContext ctx;
+    ctx.active_profile_id = "P";
+    ctx.profile_writable = true;
+    ctx.read_complete = true;
+    ctx.read_epoch = 2;
+    ctx.unpin_probes["k_old"] = {zan::UnpinDiskState::kPresent, false, false,
+                                 false, true};
+    ctx.unpin_probes["k_new"] = {zan::UnpinDiskState::kPresent, false, false,
+                                 false, true};
+    auto p1 = sm.PeekNextDecision("P", ctx);
+    CHECK(p1.has_value() && p1->token.pin_id == "k_old" &&
+          p1->token.kind == zan::PeekDecisionKind::kStartUnpinRemove);
+    CHECK(sm.ConfirmExecutedOp(p1->token));
+    // k_new barrier (9) must still fence read_epoch=2.
+    CHECK(!sm.PeekNextDecision("P", ctx).has_value());
+    ctx.read_epoch = 9;
+    auto p2 = sm.PeekNextDecision("P", ctx);
+    CHECK(p2.has_value() && p2->token.pin_id == "k_new" &&
+          p2->token.kind == zan::PeekDecisionKind::kStartUnpinRemove);
+    CHECK(sm.ConfirmExecutedOp(p2->token));
+    CHECK(sm.unpins().empty() && sm.restores().empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1028,6 +1157,7 @@ int main() {
   TestBuildFavoriteRestoreOrderSpec();
   TestReadbackSettlesDeferredMigrationDeleteSlot();
   TestPr2aWiringInvariantsR2();
+  TestPinRestoreBarrierAndRoutingPolicies();
   std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
   return 0;
 }

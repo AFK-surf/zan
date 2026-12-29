@@ -93,6 +93,15 @@ void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
                                uint64_t token);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id);
+// Marks a process-wide native `IDC_RESTORE_TAB` command as active for the
+// current UI event-loop turn (cleared via a posted task) so cross-window and
+// synchronous tab insertions route through explicit restore instead of passive
+// session import. Async first-load `TabRestoreService` restores and direct
+// `RestoreEntryById` entries do not pass through `TryHandleBrowserShortcut`;
+// within the same run they fall back to local revive state (and after a
+// restart they take the passive import path, matching sync behavior).
+void NoteNativeRestoreTabCommand();
+bool IsNativeRestoreTabCommandActive();
 // Dispatches Zan's new-tab / Command Bar action for Windows Jump List "New tab"
 // without `block_fallback` swallowing a missing or declining shell handler.
 bool TryHandleJumpListNewTabShortcut(const BrowserWindowInterface* browser);

@@ -156,6 +156,10 @@ class BgReadCoalescer {
     return req > started ? req : 0;
   }
 
+  bool IsInflight(const std::string& pid) const {
+    return inflight_.contains(pid);
+  }
+
   void ClearRequired(const std::string& pid) { required_.erase(pid); }
 
  private:
@@ -377,6 +381,41 @@ inline FavoriteRestoreOrderSpec BuildFavoriteRestoreOrderSpec(
   out.index = (orig_index && *orig_index >= 0) ? *orig_index
                                                : static_cast<int>(fallback_slot);
   return out;
+}
+
+// Decides whether an imported pinned tab should enter the explicit restore path
+// rather than passive cold-start import (protecting local revive state,
+// reconciler-managed pins, and process-wide native `IDC_RESTORE_TAB` commands).
+constexpr bool ShouldTreatImportedPinAsExplicitRestore(
+    bool native_restore_active,
+    bool has_revive_state,
+    bool pin_managed) noexcept {
+  return native_restore_active || has_revive_state || pin_managed;
+}
+
+// Computes the highest pin barrier epoch safe to prune when a profile is idle
+// with no pending SM ops and no in-flight background read; returns 0 if unsafe.
+inline uint64_t ComputeSafeIdleBarrierEpoch(
+    uint64_t read_started_epoch,
+    bool has_pending_sm,
+    bool bg_read_inflight,
+    const std::vector<std::pair<uint64_t, uint64_t>>& sidebar_epochs) {
+  if (read_started_epoch <= 1 || has_pending_sm || bg_read_inflight) {
+    return 0;
+  }
+  uint64_t safe_ep = read_started_epoch;
+  for (const auto& [cached_ep, pending_ep] : sidebar_epochs) {
+    if (cached_ep == 0) {
+      return 0;
+    }
+    if (pending_ep != 0 && pending_ep < safe_ep) {
+      safe_ep = pending_ep;
+    }
+    if (cached_ep < safe_ep) {
+      safe_ep = cached_ep;
+    }
+  }
+  return safe_ep > 1 ? safe_ep - 1 : 0;
 }
 
 }  // namespace zan

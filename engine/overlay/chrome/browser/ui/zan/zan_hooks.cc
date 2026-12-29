@@ -7,8 +7,11 @@
 #include <utility>
 #include <vector>
 
+#include "base/functional/bind.h"
+#include "base/location.h"
 #include "base/no_destructor.h"
 #include "base/supports_user_data.h"
+#include "base/task/single_thread_task_runner.h"
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/headless/headless_mode_util.h"
@@ -36,6 +39,8 @@ struct RegisteredToastHandler {
 };
 
 int g_bypass_depth = 0;
+bool g_native_restore_tab_active = false;
+uint64_t g_native_restore_tab_seq = 0;
 uint64_t g_next_shortcut_token = 1;
 uint64_t g_next_toast_token = 1;
 
@@ -475,8 +480,31 @@ void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
   }
 }
 
+void NoteNativeRestoreTabCommand() {
+  if (!base::SingleThreadTaskRunner::HasCurrentDefault()) {
+    return;
+  }
+  g_native_restore_tab_active = true;
+  const uint64_t seq = ++g_native_restore_tab_seq;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(
+                     [](uint64_t expected) {
+                       if (g_native_restore_tab_seq == expected) {
+                         g_native_restore_tab_active = false;
+                       }
+                     },
+                     seq));
+}
+
+bool IsNativeRestoreTabCommandActive() {
+  return g_native_restore_tab_active;
+}
+
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id) {
+  if (command_id == IDC_RESTORE_TAB) {
+    NoteNativeRestoreTabCommand();
+  }
   if (!browser || !IsShellEnabled() || g_bypass_depth > 0) {
     return false;
   }
