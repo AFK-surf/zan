@@ -99,6 +99,189 @@ pub fn space_palette_incognito() -> SpacePalette {
   }
 }
 
+pub fn space_palette_red() -> SpacePalette {
+  SpacePalette::{
+    light: pt(0xFCF6F5FFL, [gp(0.20, 0.15, 0xF0605AFFL), gp(0.82, 0.26, 0xF58A5CFFL)], 0xE5484DFFL, 0xE5484D38L),
+    dark: pt(0x180F0FFFL, [gp(0.20, 0.15, 0xE0524CFFL), gp(0.82, 0.26, 0xE57A4EFFL)], 0xFF8A85FFL, 0xFF8A854DL),
+  }
+}
+
+pub fn space_palette_orange() -> SpacePalette {
+  SpacePalette::{
+    light: pt(0xFCF8F3FFL, [gp(0.20, 0.15, 0xF5923EFFL), gp(0.82, 0.26, 0xF2B33DFFL)], 0xE8741AFFL, 0xE8741A38L),
+    dark: pt(0x18120CFFL, [gp(0.20, 0.15, 0xE58432FFL), gp(0.82, 0.26, 0xDFA234FFL)], 0xFFA95CFFL, 0xFFA95C4DL),
+  }
+}
+
+pub fn space_palette_yellow() -> SpacePalette {
+  SpacePalette::{
+    light: pt(0xFCFAF0FFL, [gp(0.20, 0.15, 0xF2C037FFL), gp(0.82, 0.26, 0xE8D44AFFL)], 0xD99E00FFL, 0xD99E0038L),
+    dark: pt(0x17140AFFL, [gp(0.20, 0.15, 0xE0B030FFL), gp(0.82, 0.26, 0xD6C340FFL)], 0xF5CC4DFFL, 0xF5CC4D4DL),
+  }
+}
+
+pub fn space_palette_green() -> SpacePalette {
+  SpacePalette::{
+    light: pt(0xF4FBF5FFL, [gp(0.20, 0.15, 0x3CC46AFFL), gp(0.82, 0.26, 0x7ACB4AFFL)], 0x2B9A4BFFL, 0x2B9A4B38L),
+    dark: pt(0x0C160FFFL, [gp(0.20, 0.15, 0x34B45EFFL), gp(0.82, 0.26, 0x6DBA40FFL)], 0x5FD886FFL, 0x5FD8864DL),
+  }
+}
+
+pub fn space_palette_purple() -> SpacePalette {
+  SpacePalette::{
+    light: pt(0xF8F6FDFFL, [gp(0.20, 0.15, 0x8E5CF6FFL), gp(0.82, 0.26, 0xB66BF2FFL)], 0x7B52E8FFL, 0x7B52E838L),
+    dark: pt(0x120F1AFFL, [gp(0.20, 0.15, 0x8456EAFFL), gp(0.82, 0.26, 0xA95FE6FFL)], 0xA98CFFFFL, 0xA98CFF4DL),
+  }
+}
+
+///| The eight colours a regular Space is given, round the wheel; `blue`, `teal` and `pink` are the first Spaces' own.
+pub let SPACE_THEME_KEYS : Array[String] = ["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"]
+
+///| The palette of one of `SPACE_THEME_KEYS`, light and dark; None for any other word.
+pub fn space_theme_palette(key : String) -> Option[SpacePalette] {
+  match key {
+    "red" => Some(space_palette_red())
+    "orange" => Some(space_palette_orange())
+    "yellow" => Some(space_palette_yellow())
+    "green" => Some(space_palette_green())
+    "teal" => Some(space_palette_design())
+    "blue" => Some(space_palette_work())
+    "purple" => Some(space_palette_purple())
+    "pink" => Some(space_palette_personal())
+    _ => None
+  }
+}
+
+///| Which of `SPACE_THEME_KEYS` a palette is; None for one of its own (Incognito's, or one saved by another build).
+pub fn space_theme_key(palette : SpacePalette) -> Option[String] {
+  for key in SPACE_THEME_KEYS { if space_theme_palette(key) == Some(palette) { return Some(key) } }
+  None
+}
+
+///| The glyphs a Space can carry, by the names the desktop keeps (`SHELL_SPACE_ICONS`, there written `icon:<name>`) and
+///| in its order; here a Space's `icon_key` is the bare name, or one emoji.
+pub let SPACE_ICON_KEYS : Array[String] = [
+  "heart", "star", "sparkles", "zap", "fire", "lightbulb", "rocket", "target", "flag", "trophy", "crown", "bell",
+  "briefcase", "clipboard", "checklist", "calendar", "clock", "note", "pencil", "chart", "inbox", "mail", "folder", "bookmark",
+  "tag", "layers", "code", "terminal", "bug", "server", "database", "cpu", "cloud", "git", "robot", "laptop",
+  "phone", "puzzle", "key", "lock", "shield", "fingerprint", "vault", "palette", "brush", "camera", "image", "video",
+  "film", "mic", "headphones", "megaphone", "gamepad", "chat", "users", "handshake", "send", "wallet", "card", "bank",
+  "bag", "gift", "globe", "plane", "car", "map", "location", "suitcase", "bike", "home", "bed", "coffee",
+  "food", "cake", "pets", "tree", "flower", "umbrella", "dumbbell", "soccer", "sun", "moon", "book", "books",
+  "graduation", "school", "flask", "brain", "newspaper",
+]
+
+///| The glyphs a phone's sheet offers, a 4×8 page of them: any other key or synced emoji is still drawn and kept.
+pub let SPACE_ICON_PICKS : Array[String] = [
+  "folder", "briefcase", "home", "heart", "star", "sparkles", "zap", "rocket", "book", "code", "terminal", "palette", "camera", "image", "video", "mic",
+  "headphones", "gamepad", "chat", "mail", "calendar", "clock", "globe", "plane", "map", "coffee", "gift", "wallet", "flag", "users", "shield", "sun",
+]
+
+///| The 32 emojis a phone's sheet offers on the second page beside `SPACE_ICON_PICKS`, equal in count so swiping keeps height steady.
+pub let SPACE_EMOJI_PICKS : Array[String] = [
+  "🚀", "🦊", "✨", "💻", "🎨", "📚", "🎯", "⚡",
+  "🔥", "🌿", "🌊", "🌙", "⭐", "🎸", "📷", "✈️",
+  "☕", "🏠", "💼", "🛒", "💡", "🔒", "📌", "🎉",
+  "❤️", "🌈", "🐱", "🐶", "🌻", "🍀", "🎮", "🧭",
+]
+
+///| The code point of `s` that begins at byte `i`, and how many bytes it takes; a byte that begins none counts as one.
+fn spaces_cp_at(s : String, i : Int) -> (Int, Int) {
+  let b = s.code_unit_at(i).to_int()
+  let w = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+  if w == 1 || i + w > s.length() { return (b, 1) }
+  let mut cp = b & (0xFF >> (w + 1))
+  for k in 1..<w { cp = (cp << 6) | (s.code_unit_at(i + k).to_int() & 0x3F) }
+  (cp, w)
+}
+
+fn spaces_flag_half(cp : Int) -> Bool { cp >= 0x1F1E6 && cp <= 0x1F1FF }
+
+///| A code point that draws nothing of its own: a control, a space of any width, a mark that only joins, orders or
+///| varies its neighbours (the joiner, the variation marks and the tags among them).
+fn spaces_cp_unseen(cp : Int) -> Bool {
+  cp <= 0x20 || (cp >= 0x7F && cp <= 0xA0) || cp == 0xAD || cp == 0x34F || cp == 0x61C || cp == 0x115F || cp == 0x1160 || cp == 0x1680 ||
+  cp == 0x17B4 || cp == 0x17B5 || (cp >= 0x180B && cp <= 0x180F) || cp == 0x2800 || cp == 0x3164 || cp == 0xFFA0 ||
+  (cp >= 0x2000 && cp <= 0x200F) || (cp >= 0x2028 && cp <= 0x202F) || (cp >= 0x205F && cp <= 0x206F) || cp == 0x3000 ||
+  (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0xFEFF || (cp >= 0xFFF9 && cp <= 0xFFFB) || (cp >= 0xE0000 && cp <= 0xE0FFF)
+}
+
+///| A Space's name as it is kept: what `raw` says between the spaces and unseen marks at its ends (the marks that
+///| belong to its last character stay with it). None where
+///| nothing of it is seen, or a control (a line's end among them) is in it.
+pub fn space_title(raw : String) -> Option[String] {
+  let n = raw.length()
+  let mut from = -1
+  let mut to = 0
+  let mut i = 0
+  while i < n {
+    let (cp, w) = spaces_cp_at(raw, i)
+    if cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x2028 || cp == 0x2029 { return None }
+    if !spaces_cp_unseen(cp) {
+      if from < 0 { from = i }
+      to = i + w
+    } else if to == i && from >= 0 && ((cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0020 && cp <= 0xE007F)) {
+      // (a variation mark or a tag right after what is seen is how that is drawn: a heart's colour, a flag's region)
+      to = i + w
+    }
+    i += w
+  }
+  if from < 0 { None } else { Some(raw.slice(from, to)) }
+}
+
+///| An emoji is kept in no more bytes than this.
+let space_icon_max : Int = 64
+
+///| The one emoji `raw` begins with, whole: its skin tone, its variation mark, what is joined to it, a flag's second
+///| half, a keycap. None where it begins with a plain letter, a space or an unseen mark, or is empty. A joiner counts
+///| only with something seen after it, and no part is taken that would make the whole longer than `space_icon_max`.
+pub fn space_icon_emoji(raw : String) -> Option[String] {
+  let s = raw.trim()
+  let n = s.length()
+  if n == 0 { return None }
+  let (first, w) = spaces_cp_at(s, 0)
+  if spaces_cp_unseen(first) || w > space_icon_max { return None }
+  let keycap_base = first == 0x23 || first == 0x2A || (first >= 0x30 && first <= 0x39)
+  if first < 0x80 && !keycap_base { return None }
+  let mut end = w
+  let mut pairs = spaces_flag_half(first)
+  let mut keycap = false
+  while end < n {
+    let (cp, cw) = spaces_cp_at(s, end)
+    let take = if cp == 0x200D {
+      if end + cw >= n { break }
+      let (next, nw) = spaces_cp_at(s, end + cw)
+      if next < 0x80 || spaces_cp_unseen(next) { break }
+      cw + nw
+    } else if cp == 0xFE0F || cp == 0x20E3 || (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F) {
+      keycap = keycap || cp == 0x20E3
+      cw
+    } else if pairs && spaces_flag_half(cp) {
+      pairs = false
+      cw
+    } else {
+      break
+    }
+    if end + take > space_icon_max { break }
+    end += take
+  }
+  if first < 0x80 && !keycap { return None }
+  Some(s.slice(0, end))
+}
+
+///| A Space's icon as it is kept: a glyph's bare name (the desktop's `icon:` before it taken off, the first build's
+///| `sparkle` by its name there), or one emoji. None for what is neither.
+pub fn space_icon_key(raw : String) -> Option[String] {
+  let s = raw.trim()
+  let name = if s.starts_with("icon:") { s.slice(5, s.length()) } else { s }
+  if name == "sparkle" { return Some("sparkles") }
+  for key in SPACE_ICON_KEYS { if key == name { return Some(key) } }
+  space_icon_emoji(name)
+}
+
+///| One thing about a regular Space a person changes: its name, its icon (`space_icon_key`), its colour (`SPACE_THEME_KEYS`).
+pub enum SpaceEdit { Title(String); Icon(String); Theme(String) }
+
 pub fn built_in_incognito_space() -> MobileSpace {
   MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, palette: space_palette_incognito(), pinned_sites: [] }
 }
@@ -107,7 +290,7 @@ pub fn default_regular_spaces() -> Array[MobileSpace] {
   [
     MobileSpace::{ id: "space-work", title: "Work", icon_key: "briefcase", kind: SpaceKind::Regular, palette: space_palette_work(), pinned_sites: [] },
     MobileSpace::{ id: "space-design", title: "Design", icon_key: "palette", kind: SpaceKind::Regular, palette: space_palette_design(), pinned_sites: [] },
-    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkle", kind: SpaceKind::Regular, palette: space_palette_personal(), pinned_sites: [] },
+    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkles", kind: SpaceKind::Regular, palette: space_palette_personal(), pinned_sites: [] },
   ]
 }
 
@@ -406,8 +589,8 @@ pub fn MobileSpaceStore::add_space(self : MobileSpaceStore, id : String, title :
   let trimmed = id.trim()
   if trimmed == "" || trimmed == INCOGNITO_SPACE_ID || spaces_find_idx(self.spaces, trimmed).is_some() { return false }
   let space = MobileSpace::{
-    id: trimmed, title: if title.trim() == "" { trimmed } else { title },
-    icon_key: if icon_key.trim() == "" { "folder" } else { icon_key },
+    id: trimmed, title: space_title(title).unwrap_or(trimmed),
+    icon_key: space_icon_key(icon_key).unwrap_or("folder"),
     kind: SpaceKind::Regular, palette, pinned_sites: [],
   }
   let out : Array[MobileSpace] = []
@@ -434,6 +617,19 @@ pub fn MobileSpaceStore::remove_space(self : MobileSpaceStore, space_id : String
   if self.active_regular_space_id == space_id { self.active_regular_space_id = spaces_first_regular_id(self.spaces) }
   if self.active_space_id == space_id { let _ = self.switch_space(self.active_regular_space_id) }
   self.reconcile_surface()
+  true
+}
+
+///| Changes a regular Space's name, icon or colour; its tabs and pins stay. Incognito is never changed, nor is anything
+///| by an empty name, an icon that is neither a glyph nor an emoji, or a colour that is none of the eight.
+pub fn MobileSpaceStore::edit_space(self : MobileSpaceStore, space_id : String, edit : SpaceEdit) -> Bool {
+  let idx = match spaces_find_idx(self.spaces, space_id) { Some(i) if !self.spaces[i].is_incognito() => i; _ => return false }
+  let sp = self.spaces[idx]
+  self.spaces[idx] = match edit {
+    Title(raw) => match space_title(raw) { Some(title) => MobileSpace::{ ..sp, title }; None => return false }
+    Icon(raw) => match space_icon_key(raw) { Some(key) => MobileSpace::{ ..sp, icon_key: key }; None => return false }
+    Theme(key) => match space_theme_palette(key) { Some(palette) => MobileSpace::{ ..sp, palette }; None => return false }
+  }
   true
 }
 
@@ -692,6 +888,10 @@ fn spaces_write_space_json(sb : StringBuilder, s : MobileSpace) -> Unit {
   json::write_json_string(sb, s.icon_key)
   sb.write_string(",\"kind\":")
   json::write_json_string(sb, s.kind.key())
+  if space_theme_key(s.palette) is Some(key) {
+    sb.write_string(",\"theme\":")
+    json::write_json_string(sb, key)
+  }
   sb.write_string(",\"palette\":{\"light\":")
   spaces_write_palette_tokens_json(sb, s.palette.light)
   sb.write_string(",\"dark\":")
@@ -714,13 +914,15 @@ fn spaces_decode_space(it : json::JsonValue, seen_ids : Map[String, Bool], fallb
   if tabs_str(it, "kind") == Some("incognito") { return None }
   let sid = match tabs_str(it, "id") { Some(s) if s.trim() != "" && s != INCOGNITO_SPACE_ID && seen_ids.get(s).is_none() => s; _ => return None }
   seen_ids.set(sid, true)
-  let palette = match json::obj_get(it, "palette") {
+  // (one of the eight by its name, as this build draws it; else the colours saved, as before the eight had names)
+  let saved = match json::obj_get(it, "palette") {
     Some(pobj) => SpacePalette::{
       light: match json::obj_get(pobj, "light") { Some(lv) => spaces_palette_tokens_from_json(lv, fallback.light); None => fallback.light },
       dark: match json::obj_get(pobj, "dark") { Some(dv) => spaces_palette_tokens_from_json(dv, fallback.dark); None => fallback.dark },
     }
     None => fallback
   }
+  let palette = match tabs_str(it, "theme") { Some(key) => space_theme_palette(key).unwrap_or(saved); None => saved }
   let pins : Array[PinnedSite] = []
   let seen_urls : Map[String, Bool] = Map::new()
   if json::obj_get(it, "pinned_sites") is Some(json::JsonValue::JArr(parr)) {
@@ -731,7 +933,7 @@ fn spaces_decode_space(it : json::JsonValue, seen_ids : Map[String, Bool], fallb
       }
     }
   }
-  Some(MobileSpace::{ id: sid, title: tabs_str(it, "title").unwrap_or(sid), icon_key: tabs_str(it, "icon_key").unwrap_or("folder"), kind: SpaceKind::Regular, palette, pinned_sites: pins })
+  Some(MobileSpace::{ id: sid, title: space_title(tabs_str(it, "title").unwrap_or("")).unwrap_or(sid), icon_key: space_icon_key(tabs_str(it, "icon_key").unwrap_or("")).unwrap_or("folder"), kind: SpaceKind::Regular, palette, pinned_sites: pins })
 }
 
 ///| Persists regular Spaces, their palettes/pins, active regular Space, and normal TabManager snapshot.

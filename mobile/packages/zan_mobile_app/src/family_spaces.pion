@@ -58,10 +58,11 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
       row.each(fn() {
         let saved = s.app.state_load_phase() == StateLoadPhase::Ready
         let _ = s.app.space_rev.get()
-        let out : Array[(Bool, String)] = []
-        for x in s.app.space_store.v.spaces { out.push((saved, x.id)) }
+        // (and anew as its name, its icon or its colour is changed)
+        let out : Array[(Bool, String, String)] = []
+        for x in s.app.space_store.v.spaces { out.push((saved, x.id, "\{x.icon_key} \{x.palette.light.accent} \{x.palette.dark.accent} \{x.title}")) }
         out
-      }, fn(at) { "\{at.0} " + at.1 }, fn(slot, at) {
+      }, fn(at) { "\{at.0} \{at.1} " + at.2 }, fn(slot, at) {
         let space = match family_space_by(s, at.untracked().1) { Some(x) => x; None => return }
         family_space_pill(slot, s, space)
       })
@@ -78,7 +79,7 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
         let hidden = s.app.space_store.v.active_space().is_incognito()
         let title = fn() { "No tabs in " + s.space().title }
         let message = fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } }
-        if now.2 { family_cat_plate(at, s, title, message) } else { let _ = mobile_ui::EmptyState(at, icon=family_space_icon(s.app.space_store.v.active_space().icon_key), title~, message~) }
+        if now.2 { family_cat_plate(at, s, title, message) } else { let _ = mobile_ui::EmptyState(at, picture=fn(mark) { family_space_empty_mark(mark, fn() { s.space().icon_key }) }, title~, message~) }
       })
     })
     // (the page's own bar, its `+` where the page has it)
@@ -94,26 +95,34 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
   })
 }
 
-///| A Space's pill: a dot of its own colour (Incognito's eye) and its name; the open one filled.
+///| A Space's pill: its own mark in its colour (Incognito's eye) and its name; the open one filled. The open one
+///| pressed again, or any held, is changed in its sheet; Incognito never.
 #render_thread
 fn family_space_pill(parent : view::View, s : FamilyState, space : mobile_core::MobileSpace) -> Unit {
   let chosen = fn() { (s.here)() == space.id }
+  let hidden = space.is_incognito()
   let _ = parent.box(fn(cell) {
     let _ = cell.shrink(view::Live::Is(0.0))
     // (its colour in the page's own light or dark)
-    mobile_tokens::provide_look(cell, fn(look) { look.with_brand(family_accent(space, look.dark)) })
-    let _ = mobile_ui::Pressable(cell, label=fn() { space.title }, value=fn() { "\{s.store().tabs_in_space(space.id).length()}" }, selected=chosen, on_press=fn() { s.open_space(space.id) }, children=fn(press) {
+    mobile_tokens::provide_look(cell, fn(look) { look.with_brand(family_accent(space.palette, look.dark)) })
+    let _ = mobile_ui::Pressable(cell, label=fn() { space.title }, value=fn() { "\{s.store().tabs_in_space(space.id).length()}" }, selected=chosen, on_press=fn() { if chosen() && !hidden { s.edit_space(space.id) } else { s.open_space(space.id) } }, children=fn(press) {
       let _ = press.center().min_height(view::Live::Is(Some(mobile_tokens::round_btn)))
       let _ = mobile_ui::Surface(press, kind=.Canvas, radius=.Capsule, fill_by=fn() { mobile_tokens::with_alpha(mobile_tokens::theme(press).accent, if chosen() { 0.14 } else { 0.0 }) }, children=fn(pill) {
-        let _ = pill.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::Is(Some(mobile_tokens::sp_32))).padding(view::Live::Is(mobile_tokens::capsule_sides(mobile_tokens::sp_12, lead_glyph=space.is_incognito())))
-        if space.is_incognito() {
-          let _ = mobile_ui::Glyph(pill, name=invar_icons::eye_off(), size=mobile_tokens::g_14, ink=.Secondary)
-        } else {
-          let _ = mobile_ui::Surface(pill, kind=.Canvas, radius=.Half(mobile_tokens::sp_8), fill_by=fn() { mobile_tokens::theme(pill).accent }, children=fn(dot) { let _ = dot.fixed(mobile_tokens::sp_8, mobile_tokens::sp_8) })
-        }
+        let _ = pill.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::Is(Some(mobile_tokens::sp_32))).padding(view::Live::Is(mobile_tokens::capsule_sides(mobile_tokens::sp_12, lead_glyph=family_space_glyph(space.icon_key) is Some(_))))
+        family_space_mark(pill, fn() { space.icon_key }, if hidden { mobile_tokens::g_14 } else { mobile_tokens::g_16 }, ink=if hidden { .Secondary } else { .Accent }, snug=true)
         let _ = family_text(pill, fn() { space.title }, .Callout)
       })
     })
+    if !hidden { mobile_ui::pressable_hold(cell, fn(_at) { s.edit_space(space.id) }, label=fn() { "Edit " + space.title }) }
+  })
+}
+
+///| An empty Space's mark where there is no room for the cat: on the disc `mobile_ui::EmptyState` gives a glyph.
+#render_thread
+fn family_space_empty_mark(parent : view::View, key : () -> String) -> Unit {
+  let _ = mobile_ui::Surface(parent, kind=.Well, radius=.Half(mobile_tokens::empty_disc_d), children=fn(disc) {
+    let _ = disc.fixed(mobile_tokens::empty_disc_d, mobile_tokens::empty_disc_d).center()
+    family_space_mark(disc, key, mobile_tokens::empty_disc_glyph, ink=.Secondary)
   })
 }
 
@@ -126,14 +135,14 @@ fn family_space_card(parent : view::View, s : FamilyState, space : mobile_core::
     // (its colour in the page's own light or dark; Incognito is dark everywhere)
     mobile_tokens::provide_look(cell, fn(look) {
       let dark = look.dark || space.is_incognito()
-      look.with_dark(dark).with_brand(family_accent(space, dark))
+      look.with_dark(dark).with_brand(family_accent(space.palette, dark))
     })
     let _ = mobile_ui::Pressable(cell, label=fn() { space.title }, value=fn() { "\{s.store().tabs_in_space(space.id).length()}" }, selected=chosen, on_press~, children=fn(press) {
       let _ = mobile_ui::Surface(press, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(card) {
         let _ = card.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(family_space_h))).justify(view::Lies::Between).pad_xy(mobile_tokens::sp_12, mobile_tokens::sp_12)
         let _ = card.box(fn(top) {
           let _ = top.row(view::Live::Is(true)).align_items(view::Along::Middle).justify(view::Lies::Between)
-          let _ = mobile_ui::Glyph(top, name=family_space_icon(space.icon_key), size=mobile_tokens::g_22, ink=.Accent)
+          family_space_mark(top, fn() { space.icon_key }, mobile_tokens::g_22)
           let _ = family_text(top, fn() { "\{s.store().tabs_in_space(space.id).length()}" }, .Footnote, ink=.Secondary, tabular=true)
         })
         let _ = family_text(card, fn() { space.title }, .Subheadline)

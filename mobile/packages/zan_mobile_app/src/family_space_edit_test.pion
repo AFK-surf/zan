@@ -1,0 +1,254 @@
+///| A regular Space's icon, emoji, colour and name changed from Spaces, as a person does it.
+
+import "mobile_core"
+import "mobile_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn space_edit_of(state : MobileAppState, id : String) -> mobile_core::MobileSpace {
+  for x in state.space_store.v.spaces { if x.id == id { return x } }
+  panic("no Space " + id)
+}
+
+///| What a restart reads back of Space `id`: the snapshot the app saves, decoded anew.
+fn space_edit_saved(state : MobileAppState, id : String) -> mobile_core::MobileSpace {
+  match mobile_core::MobileSpaceStore::from_snapshot_json(state.encode_normal_snapshot()) {
+    Ok(store) => { for x in store.spaces { if x.id == id { return x } }; panic("Space not saved: " + id) }
+    Err(e) => panic(e)
+  }
+}
+
+test "the open Space's pill pressed again opens its sheet; a glyph and a colour chosen there are the Space's at once and after a restart" {
+  let r = family_rig(at=1)
+  debug_assert(!r.shows("Edit Space"), "no sheet till it is asked for")
+  r.go("tap Work\nwait 900")
+  debug_assert(r.shows("Edit Space") && r.shows("Color") && r.shows("Icon") && r.shows("Icons") && r.shows("Emoji"), "the sheet of the open Space")
+  debug_assert(!r.shows("Or type an emoji"), "no emoji text input remains")
+  r.go("tap Rocket\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "rocket", "the glyph pressed is its icon")
+  r.go("tap Orange\nwait 300")
+  let now = space_edit_of(r.state, "space-work")
+  debug_assert(now.palette == mobile_core::space_palette_orange() && now.icon_key == "rocket" && now.title == "Work", "the colour pressed is its colour, the rest as it was")
+  debug_assert(r.state.space_store.v.active_space_id == "space-work" && r.state.space_store.v.tabs_in_space("space-work").length() == 3, "it stays open, with its tabs")
+  let saved = space_edit_saved(r.state, "space-work")
+  debug_assert(saved.icon_key == "rocket" && saved.palette == mobile_core::space_palette_orange(), "and so it is read back")
+  debug_assert(space_edit_saved(r.state, "space-design").icon_key == "palette", "no other Space changed")
+  r.go("tap Close\nwait 900")
+  debug_assert(!r.shows("Edit Space") && r.shows("Work"), "closed, Spaces as before")
+  r.t.dispose()
+}
+
+test "tapping Emoji or swiping across switches between the glyph and emoji grids; picking an emoji saves and round-trips" {
+  let r = family_rig(at=1)
+  r.go("tap Work\nwait 900")
+  let rocket_rect = match r.at("Rocket") { Some(rect) => rect; None => panic("Icons page should be visible initially") }
+  // Tap the Emoji tab to switch to the Emoji grid.
+  r.go("tap Emoji\nwait 700")
+  let fox_rect = match r.at("Fox") { Some(rect) => rect; None => panic("Emoji page should show Fox") }
+  r.go("tap Fox\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "🦊", "tapping an emoji sets the Space icon")
+  debug_assert(space_edit_saved(r.state, "space-work").icon_key == "🦊", "the chosen emoji is persisted and round-trips")
+  // Swipe right across the emoji grid to return to Icons.
+  let cx = (fox_rect.0 + fox_rect.2 / 2.0).to_int()
+  let cy = (fox_rect.1 + fox_rect.3 / 2.0).to_int()
+  r.go("drag \{cx} \{cy} 180 0 220\nwait 800")
+  debug_assert(r.shows("Star"), "swiping right returns to the Icons grid")
+  r.go("tap Star\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "star", "picking a glyph replaces the emoji")
+  // Swipe left across the icons grid to go back to Emoji.
+  let icx = (rocket_rect.0 + rocket_rect.2 / 2.0).to_int()
+  let icy = (rocket_rect.1 + rocket_rect.3 / 2.0).to_int()
+  r.go("drag \{icx} \{icy} -180 0 220\nwait 800")
+  debug_assert(r.shows("Rocket emoji"), "swiping left enters the Emoji grid")
+  r.go("tap Rocket emoji\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "🚀" && space_edit_saved(r.state, "space-work").icon_key == "🚀", "swiped emoji pick persists")
+  r.t.dispose()
+}
+
+test "opening a Space with an emoji opens directly on the Emoji page; a glyph Space opens on Icons" {
+  let r = family_rig(at=1)
+  debug_assert(r.state.edit_space("space-design", .Icon("🦊")), "Design uses an emoji")
+  r.go("wait 300\nhold 700 Design\nwait 900")
+  debug_assert(r.shows("Edit Space") && r.shows("Fox"), "opening an emoji Space lands on the Emoji page")
+  let selected_fox = r.t.all(view::Role::Button, label="Fox")
+  debug_assert(selected_fox.length() > 0, "current emoji is visible on the Emoji page")
+  r.go("tap Close\nwait 900\ntap Work\nwait 900")
+  debug_assert(r.shows("Edit Space") && r.shows("Briefcase"), "opening a glyph Space lands on the Icons page")
+  r.t.dispose()
+}
+
+test "a name typed in the sheet is the Space's as it is typed; an empty one leaves it the last" {
+  let r = family_rig(at=1)
+  r.go("tap Work\nwait 900\ntap Name\nwait 300\ntype shop\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").title == "Workshop" && space_edit_saved(r.state, "space-work").title == "Workshop", "as typed, and saved")
+  debug_assert(!r.state.edit_space("space-work", .Title("  ")) && space_edit_of(r.state, "space-work").title == "Workshop", "an empty name is none")
+  r.go("tap Close\nwait 900")
+  debug_assert(r.shows("Workshop") && !r.shows("Edit Space"), "its pill says the new name")
+  r.t.dispose()
+}
+
+test "a Space's pill held opens that Space's sheet without going to it; Incognito's opens none" {
+  let r = family_rig(at=1)
+  r.go("hold 900 Design\nwait 900")
+  debug_assert(r.shows("Edit Space") && r.state.space_store.v.active_space_id == "space-work", "Design's sheet, Work still open")
+  r.go("tap Green\nwait 300\ntap Camera\nwait 300")
+  let design = space_edit_of(r.state, "space-design")
+  debug_assert(design.palette == mobile_core::space_palette_green() && design.icon_key == "camera", "the Space held is the one changed")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "briefcase" && space_edit_of(r.state, "space-work").palette == mobile_core::space_palette_work(), "not the open one")
+  r.go("tap Close\nwait 900")
+  r.go_incognito()
+  let hidden = space_edit_of(r.state, mobile_core::INCOGNITO_SPACE_ID)
+  r.go("tap Incognito\nwait 900")
+  debug_assert(!r.shows("Edit Space"), "Incognito pressed again opens no sheet")
+  r.go("hold 900 Incognito\nwait 900")
+  debug_assert(!r.shows("Edit Space"), "nor held")
+  debug_assert(!r.state.edit_space(mobile_core::INCOGNITO_SPACE_ID, .Icon("star")) && !r.state.edit_space(mobile_core::INCOGNITO_SPACE_ID, .Theme("red")), "and nothing changes it")
+  let still = space_edit_of(r.state, mobile_core::INCOGNITO_SPACE_ID)
+  debug_assert(still.icon_key == hidden.icon_key && still.palette == hidden.palette && still.title == hidden.title, "it is as it was")
+  r.t.dispose()
+}
+
+test "the Space sheet is sound in light and dark, on a narrow phone, on Android and with large type, on both Icons and Emoji pages" {
+  for look in [(393.0, false, false, 1.0), (393.0, true, false, 1.0), (320.0, false, false, 1.0), (320.0, true, false, 1.0), (393.0, true, true, 1.0), (393.0, false, false, 1.3)] {
+    let r = family_rig(w=look.0, dark=look.1, android=look.2, scale=look.3, at=1)
+    let label = "space sheet \{look.0} dark=\{look.1} android=\{look.2} type=\{look.3}"
+    debug_assert(r.state.edit_space("space-work", .Icon("🦊")) && r.state.edit_space("space-design", .Theme("yellow")), label)
+    r.rest()
+    r.sound(label + ", Spaces", android=look.2)
+    r.go("tap Work\nwait 900")
+    debug_assert(r.shows("Edit Space") && r.shows("Fox"), label + ": opens on Emoji page")
+    r.sound(label + ", Emoji", android=look.2)
+    // (eight to a line where a finger's reach each fits, four where it does not; none narrower than a finger)
+    let (red, pink) = match (r.at("Red"), r.at("Pink")) { (Some(a), Some(b)) => (a, b); _ => panic(label + ": no colours") }
+    debug_assert(red.2 >= 44.0 && red.3 >= 44.0, label + ": a colour is a finger's reach")
+    debug_assert((pink.1 == red.1) == (look.0 >= 393.0), label + ": one line of eight on a phone, two of four on a narrow one")
+    // Switch to Icons page and verify height stability and full audit soundness.
+    r.go("tap Icons\nwait 700")
+    debug_assert(r.shows("Rocket"), label + ": Icons page shown")
+    r.sound(label + ", Icons", android=look.2)
+    r.t.dispose()
+  }
+}
+
+test "dark Edit Space sheet uses Standard dark surface elevation so sheet and Name field separate cleanly" {
+  let oled = mobile_tokens::Theme::from_preset(mobile_tokens::MobilePreset::default().with_canvas(.OledBlack).with_dark(true))
+  let std = mobile_tokens::Theme::from_preset(mobile_tokens::MobilePreset::default().with_canvas(.Standard).with_dark(true))
+  debug_assert(std.sheet != oled.sheet && std.well != oled.well && std.well != std.sheet, "Standard dark lifts sheet and well distinctly above OledBlack")
+  let r = family_rig(w=393.0, dark=true, at=1)
+  r.go("tap Work\nwait 900")
+  debug_assert(r.shows("Edit Space") && r.shows("Icons") && r.shows("Emoji"), "dark sheet opens cleanly")
+  r.sound("dark edit space sheet contrast")
+  r.t.dispose()
+}
+
+test "a Space changed while the saved Spaces are still read keeps the change on what was saved" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let _ = seed.edit_space("space-design", .Title("Studio"))
+  let _ = seed.open_tab_in_space("space-work", "https://example.com/home", "Home", 100L)
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  debug_assert(state.request_persisted_load() && state.state_load_phase() is StateLoadPhase::Loading(_), "the saved state is being read")
+  debug_assert(state.edit_space("space-work", .Icon("🚀")) && state.edit_space("space-work", .Theme("purple")), "changed meanwhile")
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  debug_assert(signals::untracked(fn() { state.state_load_phase() }) == StateLoadPhase::Ready, "read")
+  let work = space_edit_of(state, "space-work")
+  debug_assert(work.icon_key == "🚀" && work.palette == mobile_core::space_palette_purple(), "the change is done to the Spaces that came")
+  debug_assert(space_edit_of(state, "space-design").title == "Studio" && state.space_store.v.tabs_in_space("space-work").length() == 1, "which are otherwise as saved")
+  debug_assert(space_edit_saved(state, "space-work").icon_key == "🚀", "and it is saved with them")
+}
+
+///| A rig whose saved state is still being read.
+fn space_edit_loading() -> FamilyRig {
+  let (pw, _pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let r = family_rig(at=1, pages=0, boot=fn(state) {
+    state.attach_persist_worker(pw)
+    debug_assert(state.request_persisted_load(), "the saved state is asked for")
+  })
+  debug_assert(signals::untracked(fn() { r.state.state_load_phase() }) is StateLoadPhase::Loading(_), "and is still being read")
+  r
+}
+
+test "the saved Spaces coming while the sheet is open fill the name not typed in and align the picker page" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  debug_assert(seed.edit_space("space-work", .Title("Studio")) && seed.edit_space("space-work", .Icon("🚀")), "what was saved")
+  let r = space_edit_loading()
+  r.go("tap Work\nwait 900")
+  debug_assert(r.shows("Edit Space") && space_edit_of(r.state, "space-work").title == "Work", "the sheet of the Space as it stands meanwhile")
+  r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  r.go("wait 700")
+  let came = space_edit_of(r.state, "space-work")
+  debug_assert(r.shows("Edit Space") && came.title == "Studio" && came.icon_key == "🚀", "the saved name and icon are not written over: \{came.title}")
+  debug_assert(r.shows("Rocket emoji"), "picker switches to Emoji page for the saved emoji")
+  r.go("tap Name\nwait 300\ntype X\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-work").title == "StudioX" && space_edit_saved(r.state, "space-work").title == "StudioX", "typed after the saved name: \{space_edit_of(r.state, "space-work").title}")
+  r.t.dispose()
+}
+
+test "a name typed while the saved Spaces are read stays when they come; a Space they do not have closes its sheet" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  debug_assert(seed.edit_space("space-work", .Title("Studio")) && seed.remove_space("space-design"), "what was saved: no Design")
+  let r = space_edit_loading()
+  r.go("tap Work\nwait 900\ntap Name\nwait 300\ntype shop\nwait 300")
+  r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  r.go("wait 600")
+  debug_assert(r.shows("Edit Space") && space_edit_of(r.state, "space-work").title == "Workshop", "the name typed is kept over the saved one")
+  r.t.dispose()
+  let gone = space_edit_loading()
+  gone.go("hold 700 Design\nwait 900")
+  debug_assert(gone.shows("Edit Space"), "Design's sheet")
+  gone.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  gone.go("wait 900")
+  debug_assert(!gone.shows("Edit Space") && !gone.shows("Design") && gone.shows("Studio"), "closed: there is no Design to change")
+  gone.t.dispose()
+}
+
+test "a glyph chosen while the saved Spaces are read is kept though it was the one shown already" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  debug_assert(seed.edit_space("space-work", .Icon("rocket")), "what was saved")
+  let r = space_edit_loading()
+  r.go("tap Work\nwait 900\ntap Briefcase\nwait 300")
+  r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  r.go("wait 600")
+  debug_assert(space_edit_of(r.state, "space-work").icon_key == "briefcase" && space_edit_saved(r.state, "space-work").icon_key == "briefcase", "the one pressed, not the saved rocket")
+  r.t.dispose()
+  // (nothing pressed, the saved one stands)
+  let idle = space_edit_loading()
+  idle.go("tap Work\nwait 900")
+  idle.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  idle.go("wait 600")
+  debug_assert(space_edit_of(idle.state, "space-work").icon_key == "rocket", "the sheet alone chooses nothing")
+  idle.t.dispose()
+}
+
+test "a colour pressed on a Space whose colours are its own only in the dark is saved, light and dark" {
+  // (how often the state is sent to be saved with Blue pressed `presses` times on such a Space, and its colours after)
+  let saves = fn(presses : Int) -> (Int, mobile_core::SpacePalette) {
+    let (pw, pc) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    let r = family_rig(at=1, boot=fn(state) { state.attach_persist_worker(pw) })
+    let sp = r.state.space_store.v.spaces
+    sp[0] = mobile_core::MobileSpace::{ ..sp[0], palette: mobile_core::SpacePalette::{ light: mobile_core::space_palette_work().light, dark: mobile_core::space_palette_red().dark } }
+    r.state.bump_space()
+    r.go("tap Work\nwait 900")
+    for _i in 0..<presses { r.go("tap Blue\nwait 300") }
+    let now = space_edit_saved(r.state, "space-work").palette
+    r.t.dispose()
+    let mut n = 0
+    while pc.recv() is Some(cmd) { if cmd is PersistCmd::SaveState(_) { n += 1 } }
+    (n, now)
+  }
+  let (none, own) = saves(0)
+  let (once, blue) = saves(1)
+  debug_assert(own.dark == mobile_core::space_palette_red().dark && blue == mobile_core::space_palette_work(), "blue in the dark too, as it is read back")
+  debug_assert(once > none, "and sent to be saved: \{once} against \{none}")
+  debug_assert(saves(2).0 == once, "pressed again it is the same, and nothing more is saved")
+}
+
+test "a reopened sheet starts with the new Space's name" {
+  let r = family_rig(at=1)
+  r.go("tap Work\nwait 900\ntap Close\nwait 900\nhold 700 Design\nwait 900\ntap Name\nwait 300\ntype er\nwait 300")
+  debug_assert(space_edit_of(r.state, "space-design").title == "Designer" && space_edit_saved(r.state, "space-design").title == "Designer", "typed after Design's own name: " + space_edit_of(r.state, "space-design").title)
+  debug_assert(space_edit_of(r.state, "space-work").title == "Work", "Work is as it was")
+  r.t.dispose()
+}
