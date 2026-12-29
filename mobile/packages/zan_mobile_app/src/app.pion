@@ -94,8 +94,12 @@ pub struct MobileAppState {
   priv close_seq : signals::Ref[Int]
   priv pins_load_phase : signals::Ref[PinsLoadPhase]
   priv pins_load_gen : signals::Ref[Int]
+  priv auto_restore_eligible : signals::Ref[Bool]
+  priv tokens_load_in_flight_epoch : signals::Ref[Int]
+  priv token_persist_seq : signals::Ref[Int]
   priv last_state_persist_error : signals::Ref[String]
   priv last_pins_persist_error : signals::Ref[String]
+  priv last_token_persist_error : signals::Ref[String]
   priv sync_auth_notice : signals::Ref[String]
   priv about_open : signals::Signal[Bool]
   priv find_open_sig : signals::Signal[Bool]
@@ -156,8 +160,12 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     close_seq: signals::ref_new(0),
     pins_load_phase: signals::ref_new(PinsLoadPhase::Idle),
     pins_load_gen: signals::ref_new(0),
+    auto_restore_eligible: signals::ref_new(true),
+    tokens_load_in_flight_epoch: signals::ref_new(-1),
+    token_persist_seq: signals::ref_new(0),
     last_state_persist_error: signals::ref_new(""),
     last_pins_persist_error: signals::ref_new(""),
+    last_token_persist_error: signals::ref_new(""),
     sync_auth_notice: signals::ref_new(""),
     about_open: signals::signal(false),
     find_open_sig: signals::signal(false),
@@ -441,7 +449,10 @@ pub fn MobileAppState::dispose(self : MobileAppState) -> Unit {
   self.clear_incognito_field()
   if self.persist_worker.v is Some(w) { w.close() }
   self.persist_worker.v = None
-  if self.sync_ctrl.v is Some(c) { c.close_worker() }
+  if self.sync_ctrl.v is Some(c) {
+    let _ = c.advance_epoch()
+    c.close_worker()
+  }
 }
 
 pub fn MobileAppState::active_tab_id(self : MobileAppState) -> Option[String] { self.active_tab_sig.get() }
@@ -1217,11 +1228,19 @@ pub fn MobileAppState::state_load_phase(self : MobileAppState) -> StateLoadPhase
 pub fn MobileAppState::pins_load_phase(self : MobileAppState) -> PinsLoadPhase { let _ = self.sync_rev.get(); self.pins_load_phase.v }
 pub fn MobileAppState::state_persist_error(self : MobileAppState) -> String { let _ = self.load_rev.get(); self.last_state_persist_error.v }
 pub fn MobileAppState::pins_persist_error(self : MobileAppState) -> String { let _ = self.sync_rev.get(); self.last_pins_persist_error.v }
+pub fn MobileAppState::token_persist_error(self : MobileAppState) -> String { let _ = self.sync_rev.get(); self.last_token_persist_error.v }
+pub fn MobileAppState::token_persist_seq(self : MobileAppState) -> Int { self.token_persist_seq.v }
 
 pub fn MobileAppState::last_persist_error(self : MobileAppState) -> String {
   let _ = self.load_rev.get()
   let _ = self.sync_rev.get()
-  if self.last_state_persist_error.v != "" { self.last_state_persist_error.v } else { self.last_pins_persist_error.v }
+  if self.last_state_persist_error.v != "" {
+    self.last_state_persist_error.v
+  } else if self.last_token_persist_error.v != "" {
+    self.last_token_persist_error.v
+  } else {
+    self.last_pins_persist_error.v
+  }
 }
 
 pub fn MobileAppState::sync_controller(self : MobileAppState) -> Option[MobileAuthSyncController] { self.sync_ctrl.v }
@@ -1238,6 +1257,9 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
     if prev_enabled || has_worker {
       self.sync_auth_notice.v = ""
       if self.sync_ctrl.v is Some(ctrl) {
+        let was_restore_in_flight = self.tokens_load_in_flight_epoch.v == ctrl.session_epoch() && !ctrl.is_signed_in() && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle
+        self.tokens_load_in_flight_epoch.v = -1
+        if was_restore_in_flight { self.auto_restore_eligible.v = true }
         ctrl.pause_for_feature_disable()
         ctrl.close_worker()
         if self.pins_load_phase.v is PinsLoadPhase::Ready(_) && ctrl.is_signed_in() {
@@ -1254,6 +1276,9 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
     return
   }
   let _ = self.ensure_sync_worker()
+  if !prev_enabled {
+    let _ = self.ensure_sync_tokens_loaded()
+  }
   if !prev_enabled && self.sync_ctrl.v is Some(ctrl) {
     if mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_err() {
       let _ = self.request_device_id_load()
@@ -1318,12 +1343,24 @@ pub fn MobileAppState::has_active_ios_web_auth(self : MobileAppState) -> Bool {
   match self.sync_ctrl.v { Some(c) => c.has_active_ios_web_auth(); None => false }
 }
 
+fn MobileAppState::sync_wake_due_ms(self : MobileAppState) -> Option[Int64] {
+  if !self.manager.v.settings.sync_feature_enabled || !self.can_dispatch_sync_now() { return None }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return None }
+  if ctrl.has_pending_sync_followup() && !ctrl.is_sync_in_flight() && !ctrl.is_delete_in_flight() && ctrl.scheduler.is_online() {
+    let min_due = self.now() + 50L
+    return match ctrl.scheduler.backoff_until_ms() {
+      Some(until) if until > min_due => Some(until)
+      _ => Some(min_due)
+    }
+  }
+  ctrl.scheduler.next_due_ms()
+}
+
 pub fn MobileAppState::next_sync_wake_delay_ms(self : MobileAppState) -> Option[Double] {
   if !self.manager.v.settings.sync_feature_enabled { return None }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return None }
   if ctrl.has_active_ios_web_auth() { return Some(500.0) }
-  if !self.can_dispatch_sync_now() { return None }
-  match ctrl.scheduler.next_due_ms() {
+  match self.sync_wake_due_ms() {
     Some(due_ms) => {
       let delta = (due_ms - self.now()).to_double()
       Some(if delta < 50.0 { 50.0 } else { delta })
@@ -1336,7 +1373,7 @@ pub fn MobileAppState::needs_sync_ticker(self : MobileAppState) -> Bool {
   self.next_sync_wake_delay_ms().is_some()
 }
 
-fn MobileAppState::sync_wake_key(self : MobileAppState) -> String {
+pub fn MobileAppState::sync_wake_key(self : MobileAppState) -> String {
   let _ = self.sync_rev.get()
   let _ = self.settings_rev.get()
   let _ = self.load_rev.get()
@@ -1344,6 +1381,12 @@ fn MobileAppState::sync_wake_key(self : MobileAppState) -> String {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return "" }
   if ctrl.has_active_ios_web_auth() { return "webauth" }
   if !self.can_dispatch_sync_now() { return "" }
+  if ctrl.has_pending_sync_followup() && !ctrl.is_sync_in_flight() && !ctrl.is_delete_in_flight() && ctrl.scheduler.is_online() {
+    return match ctrl.scheduler.backoff_until_ms() {
+      Some(until) if until > self.now() => "due:" + until.to_string()
+      _ => if ctrl.has_active_worker_ops() { "wait_worker" } else { "followup" }
+    }
+  }
   match ctrl.scheduler.next_due_ms() {
     Some(due) => "due:" + due.to_string()
     None => ""
@@ -1358,8 +1401,11 @@ fn auth_rejected_notice(reason : String, ui_err : mobile_core::SyncUiState) -> S
 fn MobileAppState::apply_auth_callback_decision(self : MobileAppState, dec : mobile_core::AuthCallbackDecision) -> Unit {
   match dec {
     mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _) => {
+      self.auto_restore_eligible.v = false
+      self.tokens_load_in_flight_epoch.v = -1
       self.sync_auth_notice.v = ""
       self.pins_load_phase.v = PinsLoadPhase::Idle
+      self.persist_sync_tokens(clear_if_unpersistable=true)
       let _ = self.request_pending_pins_load()
     }
     mobile_core::AuthCallbackDecision::StartTokenExchange(_, _) | mobile_core::AuthCallbackDecision::Cancelled => {
@@ -1431,6 +1477,8 @@ pub fn MobileAppState::start_sign_in(self : MobileAppState) -> Result[Int, Strin
   }
   match res {
     Ok(rid) => {
+      self.auto_restore_eligible.v = false
+      self.tokens_load_in_flight_epoch.v = -1
       self.sync_auth_notice.v = ""
       self.bump_sync()
       Ok(rid)
@@ -1493,11 +1541,15 @@ pub fn MobileAppState::on_app_visibility_change(self : MobileAppState, visible :
 }
 
 pub fn MobileAppState::on_network_online_change(self : MobileAppState, online : Bool) -> Unit {
-  if !self.manager.v.settings.sync_feature_enabled { return }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let prev_due = ctrl.scheduler.next_due_ms()
-  if ctrl.scheduler.on_online_change(online, self.now()).is_some() || (online && ctrl.scheduler.poll_due(self.now()).is_some()) {
+  let sched_trigger = ctrl.scheduler.on_online_change(online, self.now()).is_some()
+  if !self.manager.v.settings.sync_feature_enabled { return }
+  let poll_trigger = online && ctrl.scheduler.poll_due(self.now()).is_some()
+  if sched_trigger || poll_trigger {
     let _ = self.request_sync()
+  } else if online && self.dispatch_pending_sync_followup() {
+    ()
   } else if ctrl.scheduler.next_due_ms() != prev_due {
     self.bump_sync()
   }
@@ -1520,7 +1572,7 @@ pub fn MobileAppState::tick_sync_scheduler(self : MobileAppState) -> Bool {
   if ctrl.scheduler.poll_due(self.now()).is_some() {
     return self.request_sync()
   }
-  false
+  self.dispatch_pending_sync_followup()
 }
 
 pub fn MobileAppState::attach_persist_worker(self : MobileAppState, w : ui::Worker[PersistCmd, PersistEv]) -> Unit {
@@ -1568,10 +1620,16 @@ pub fn MobileAppState::ensure_sync_worker(self : MobileAppState) -> Bool {
 
 pub fn MobileAppState::attach_sync_controller(self : MobileAppState, ctrl : MobileAuthSyncController) -> Unit {
   self.ctrl_gen.v += 1
-  if self.sync_ctrl.v is Some(old) { old.close_worker() }
+  if self.sync_ctrl.v is Some(old) {
+    let _ = old.advance_epoch()
+    old.close_worker()
+  }
   self.sync_ctrl.v = Some(ctrl)
   self.pins_load_phase.v = PinsLoadPhase::Idle
+  self.auto_restore_eligible.v = true
+  self.tokens_load_in_flight_epoch.v = -1
   self.last_pins_persist_error.v = ""
+  self.last_token_persist_error.v = ""
   let _ = self.ensure_sync_worker()
   self.bump_sync()
 }
@@ -1751,6 +1809,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             self.space_store.v.surface = mobile_core::MobileSurface::TabGrid
           }
           if self.manager.v.settings.sync_feature_enabled { let _ = self.ensure_sync_worker() }
+          let _ = self.dispatch_pending_sync_followup()
           if had_ops {
             let snap = self.encode_normal_snapshot()
             if snap != mobile_core::MobileSpaceStore::new().snapshot_json() { self.persist_normal_snapshot(snap) }
@@ -1890,6 +1949,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             self.space_store.v.set_app_in_background(was_bg)
             if was_bg && was_shield { self.space_store.v.arm_incognito_opaque_shield(true) }
             self.reconcile_sync_feature_change(prev_sync, self.manager.v.settings.sync_feature_enabled)
+            let _ = self.dispatch_pending_sync_followup()
             // (into Incognito and out again, or back where it was: nothing to save)
             if saved is Some(before) {
               let after = self.encode_normal_snapshot()
@@ -1951,7 +2011,85 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         Err(e) => { self.last_pins_persist_error.v = e; self.bump_sync() }
       }
     }
+    LoadedTokens(cg, ep, res) => {
+      if cg != self.ctrl_gen.v || !self.manager.v.settings.sync_feature_enabled { return }
+      if self.tokens_load_in_flight_epoch.v == ep { self.tokens_load_in_flight_epoch.v = -1 }
+      let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
+      if ctrl.session_epoch() != ep || ctrl.is_signed_in() || ctrl.oauth.phase != mobile_core::MobileAuthPhase::Idle { return }
+      match res {
+        Ok(Some(raw)) => {
+          if zan_sync_core::parse_stored_tokens(raw) is Ok(tokens) {
+            let _ = ctrl.restore_stored_tokens(tokens, self.now())
+            self.pins_load_phase.v = PinsLoadPhase::Idle
+            let _ = self.request_pending_pins_load()
+            self.bump_sync()
+          }
+        }
+        Ok(None) => ()
+        Err(e) => {
+          self.last_token_persist_error.v = e
+          self.bump_sync()
+        }
+      }
+    }
+    SavedTokens(cg, seq, res) | ClearedTokens(cg, seq, res) => {
+      guard cg == self.ctrl_gen.v && seq == self.token_persist_seq.v else { return }
+      match res {
+        Ok(_) => if self.last_token_persist_error.v != "" { self.last_token_persist_error.v = ""; self.bump_sync() }
+        Err(e) => { self.last_token_persist_error.v = e; self.bump_sync() }
+      }
+    }
   }
+}
+
+fn MobileAppState::ensure_sync_tokens_loaded(self : MobileAppState) -> Bool {
+  if !self.auto_restore_eligible.v || !self.manager.v.settings.sync_feature_enabled { return false }
+  guard self.persist_worker.v is Some(w) && self.sync_ctrl.v is Some(ctrl) else { return false }
+  if ctrl.is_signed_in() || ctrl.oauth.phase != mobile_core::MobileAuthPhase::Idle { return false }
+  let ep = ctrl.session_epoch()
+  self.auto_restore_eligible.v = false
+  self.tokens_load_in_flight_epoch.v = ep
+  if !w.send(PersistCmd::LoadTokens(self.ctrl_gen.v, ep)) {
+    self.auto_restore_eligible.v = true
+    self.tokens_load_in_flight_epoch.v = -1
+    return false
+  }
+  true
+}
+
+pub fn MobileAppState::request_tokens_load(self : MobileAppState) -> Bool {
+  self.ensure_sync_tokens_loaded()
+}
+
+fn MobileAppState::persist_sync_tokens(self : MobileAppState, clear_if_unpersistable~ : Bool = false) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled { return }
+  guard self.persist_worker.v is Some(w) && self.sync_ctrl.v is Some(ctrl) else { return }
+  match ctrl.stored_tokens_json() {
+    Some(raw) => {
+      self.token_persist_seq.v += 1
+      let seq = self.token_persist_seq.v
+      if !w.send(PersistCmd::SaveTokens(self.ctrl_gen.v, seq, raw)) {
+        self.last_token_persist_error.v = "persist worker closed"
+      }
+    }
+    None => if clear_if_unpersistable {
+      self.token_persist_seq.v += 1
+      let seq = self.token_persist_seq.v
+      if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
+        self.last_token_persist_error.v = "persist worker closed"
+      }
+    }
+  }
+}
+
+fn MobileAppState::dispatch_pending_sync_followup(self : MobileAppState) -> Bool {
+  if !self.manager.v.settings.sync_feature_enabled || self.is_buffering_startup() { return false }
+  let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return false }
+  if !ctrl.has_pending_sync_followup() || ctrl.is_sync_in_flight() || ctrl.is_delete_in_flight() || ctrl.has_active_worker_ops() { return false }
+  if !ctrl.can_dispatch_sync() || !ctrl.scheduler.is_online() { return false }
+  if ctrl.scheduler.backoff_until_ms() is Some(until) && self.now() < until { return false }
+  if !ctrl.take_pending_sync_followup() { return false }
+  self.request_sync()
 }
 
 pub fn MobileAppState::handle_sync_event_for(self : MobileAppState, ctrl_gen : Int, ev : SyncEv) -> Unit {
@@ -1965,22 +2103,32 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
   match ctrl.apply_event(ev, self.now()) {
     Ignored => return
     SessionActivated => {
+      self.auto_restore_eligible.v = false
+      self.tokens_load_in_flight_epoch.v = -1
       self.sync_auth_notice.v = ""
       self.pins_load_phase.v = PinsLoadPhase::Idle
+      self.persist_sync_tokens(clear_if_unpersistable=true)
       let _ = self.request_pending_pins_load()
+    }
+    TokensRefreshed => {
+      if ctrl.take_tokens_dirty() { self.persist_sync_tokens() }
     }
     SnapshotSynced => {
       self.persist_pending_pins_if_ready()
-      if ctrl.take_pending_sync_after_delete() {
-        let _ = self.request_sync()
-      }
+      let _ = self.dispatch_pending_sync_followup()
     }
     AuthExpired => {
+      self.auto_restore_eligible.v = false
+      self.tokens_load_in_flight_epoch.v = -1
       if self.pins_load_phase.v == PinsLoadPhase::Ready(prev_ep) {
         self.pins_load_phase.v = PinsLoadPhase::Ready(ctrl.session_epoch())
       }
     }
-    ErrorUpdated => ()
+    ErrorUpdated => {
+      if ctrl.session_epoch() == prev_ep {
+        let _ = self.dispatch_pending_sync_followup()
+      }
+    }
   }
   self.bump_sync()
 }
@@ -2038,9 +2186,18 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   let old_info = ctrl.sign_out()
   self.sync_auth_notice.v = ""
   self.pins_load_phase.v = PinsLoadPhase::Idle
-  if old_info is Some((ep, fk, acc, dev)) {
-    if self.persist_worker.v is Some(w) && !w.send(PersistCmd::ClearPendingPins(self.ctrl_gen.v, ep, fk, acc, dev)) {
-      self.last_pins_persist_error.v = "persist worker closed"
+  self.auto_restore_eligible.v = false
+  self.tokens_load_in_flight_epoch.v = -1
+  if self.persist_worker.v is Some(w) {
+    if old_info is Some((ep, fk, acc, dev)) {
+      if !w.send(PersistCmd::ClearPendingPins(self.ctrl_gen.v, ep, fk, acc, dev)) {
+        self.last_pins_persist_error.v = "persist worker closed"
+      }
+    }
+    self.token_persist_seq.v += 1
+    let seq = self.token_persist_seq.v
+    if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
+      self.last_token_persist_error.v = "persist worker closed"
     }
   }
   self.bump_sync()
@@ -2069,13 +2226,10 @@ fn schedule_sync_wake(
     if signals::untracked(fn() { state.has_active_ios_web_auth() }) {
       schedule_sync_wake(root, state, cancel_ref, 500.0)
     } else if signals::untracked(fn() {
-      match state.sync_ctrl.v {
-        Some(c) if state.can_dispatch_sync_now() => match c.scheduler.next_due_ms() {
-          Some(due_ms) if due_ms > state.now() => {
-            let delta = (due_ms - state.now()).to_double()
-            Some(if delta < 50.0 { 50.0 } else { delta })
-          }
-          _ => None
+      match state.sync_wake_due_ms() {
+        Some(due_ms) if due_ms > state.now() => {
+          let delta = (due_ms - state.now()).to_double()
+          Some(if delta < 50.0 { 50.0 } else { delta })
         }
         _ => None
       }
