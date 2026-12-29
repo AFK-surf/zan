@@ -1321,19 +1321,19 @@ void TestScopeAdapterWiringPolicies() {
         "empty state.json fails closed with kError");
 
   // R5 P1-2: Strict RFC 3629 UTF-8 validation in ParseStateAccountEmailJson.
-  const std::string invalid_ff("{\"account_email\":\"b@exam\xffple.org\"}", 34);
+  const std::string invalid_ff("{\"account_email\":\"b@exam\xffple.org\"}");
   Check(zan::ParseStateAccountEmailJson(invalid_ff).status ==
             zan::SyncStateEmailReadStatus::kError,
         "0xFF byte in state.json fails closed with kError");
-  const std::string overlong("{\"account_email\":\"b@\xc0\xaf.org\"}", 27);
+  const std::string overlong("{\"account_email\":\"b@\xc0\xaf.org\"}");
   Check(zan::ParseStateAccountEmailJson(overlong).status ==
             zan::SyncStateEmailReadStatus::kError,
         "overlong UTF-8 in state.json fails closed with kError");
-  const std::string surrogate("{\"account_email\":\"b@\xed\xa0\x80.org\"}", 28);
+  const std::string surrogate("{\"account_email\":\"b@\xed\xa0\x80.org\"}");
   Check(zan::ParseStateAccountEmailJson(surrogate).status ==
             zan::SyncStateEmailReadStatus::kError,
         "UTF-16 surrogate in state.json fails closed with kError");
-  const std::string truncated("{\"account_email\":\"b@\xe2\x82.org\"}", 27);
+  const std::string truncated("{\"account_email\":\"b@\xe2\x82.org\"}");
   Check(zan::ParseStateAccountEmailJson(truncated).status ==
             zan::SyncStateEmailReadStatus::kError,
         "truncated multibyte UTF-8 in state.json fails closed with kError");
@@ -1366,6 +1366,18 @@ void TestScopeAdapterWiringPolicies() {
   Check(del_err_view.state == "error" && !del_err_view.enabled &&
             del_err_view.message == "inbox.json could not be removed",
         "delete-remote committed helper error remains visible after disabling sync");
+
+  // R5 P1: Account switch with transient failure (e.g. HTTP 429) invalidates A,
+  // then re-verifies B's owner so backoff retry is not stuck on unverified owner.
+  Check(!zan::ShouldApplyPostSyncForAccount("lin@example.com",
+                                            "kai@example.com"),
+        "transient 429 returning B during A sync detects account switch");
+  Check(!zan::CanConstructSyncAdapters(/*owner_verified=*/false, false, false,
+                                       "", "kai@example.com"),
+        "invalidated owner blocks sync until B owner verification completes");
+  Check(zan::CanConstructSyncAdapters(/*owner_verified=*/true, false, false,
+                                      "kai@example.com", "kai@example.com"),
+        "verified B owner unblocks backoff retry after transient 429");
 }
 
 }  // namespace
