@@ -6,6 +6,7 @@
 //   - Settings → Sync (every face of the status row, the on/off switch, Google G button, delete confirm dialog)
 //   - Library → Other Devices (signed-in-only visibility, empty state, >1h relative time, 8-tab collapse, keyboard nav)
 //   - Light/Dark `contrast_faults == 0`, narrow 480pt/560pt layout, and `assert_shadow_clip`
+//   - Settings → Sync account picture (what counts as one, letter till decoded, decoded once, let go of)
 
 fn sync_test_snapshot_json(
   dark~ : Bool = false,
@@ -24,10 +25,11 @@ fn sync_test_snapshot_json(
   ov_scope~ : String = "sync",
   seq~ : Int = 1,
   profile_id~ : String = "Default",
+  avatar_json~ : String = "",
 ) -> String {
   let scopes_part = if include_scopes { ",\"scopes\":" + scopes_json } else { "" }
   let sync_part = if include_sync {
-    ",\"syncStatus\":{\"configured\":\{configured},\{feature_enabled_json}\"enabled\":\{enabled},\"state\":\"\{state}\",\"message\":\"\{message}\",\"accountEmail\":\"\{email}\",\"lastSyncMs\":\{last_sync_ms},\"nextRetryMs\":0,\"deviceId\":\"dev-self\",\"pendingChanges\":false,\"syncedScopes\":[\"tabs\"]\{scopes_part}}" +
+    ",\"syncStatus\":{\"configured\":\{configured},\{feature_enabled_json}\"enabled\":\{enabled},\"state\":\"\{state}\",\"message\":\"\{message}\",\"accountEmail\":\"\{email}\",\"lastSyncMs\":\{last_sync_ms},\"nextRetryMs\":0,\"deviceId\":\"dev-self\",\"pendingChanges\":false,\"syncedScopes\":[\"tabs\"]\{scopes_part}\{avatar_json}}" +
     ",\"otherDevices\":" + other_devices_json
   } else {
     ""
@@ -1038,5 +1040,225 @@ test "Settings → Sync: a snapshot that only says a scope changed does not let 
     t.tap_once(at.0, at.1)
     debug_assert(syncs() == 2, "after that sync finished it can be asked again, asked \{syncs()}")
     t.dispose()
+  })
+}
+
+// The first bytes of a picture `w` by `h` as its header says, padded to `len`: a PNG's (signature, IHDR), a JPEG's
+// (SOI, APP0, SOF0) or a WebP's (RIFF, VP8). `tag` makes two of them differ.
+fn sync_test_picture(kind : String, w~ : Int = 96, h~ : Int = 96, len~ : Int = 64, tag~ : Int = 0) -> Bytes {
+  let head : Array[Int] = if kind == "png" {
+    [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, w >> 8, w & 0xFF, 0, 0, h >> 8, h & 0xFF, 8, 6, 0, 0, 0]
+  } else if kind == "jpeg" {
+    [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xFF, 0xC0, 0, 17, 8, h >> 8, h & 0xFF, w >> 8, w & 0xFF, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]
+  } else {
+    [0x52, 0x49, 0x46, 0x46, 56, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20, 44, 0, 0, 0, 0x10, 0, 0, 0x9D, 0x01, 0x2A, w & 0xFF, w >> 8, h & 0xFF, h >> 8]
+  }
+  collections::bytes_makei(len, fn(i) { (if i < head.length() { head[i] } else if i == len - 1 { tag } else { 0 }).to_byte() })
+}
+
+fn sync_test_sha(digit : String) -> String {
+  let sb = StringBuilder()
+  for _i in 0..<64 { sb.write_string(digit) }
+  sb.to_string()
+}
+
+fn sync_test_avatar_json(sha : String, b64 : String) -> String {
+  ",\"avatarSha256\":\"\{sha}\",\"avatarDataBase64\":\"\{b64}\""
+}
+
+// The account's avatar on the Sync page as the last frame drew it: where it is laid out (None: not on the page, or
+// the page not to be seen, its row's words drawn with no opacity as Settings fades in), whether its letter is drawn
+// in it, and how many pictures are. (Settings comes and goes a little smaller and lower than it rests: what is drawn
+// then is the avatar's when it is its size and its middle is within `near` of where the avatar is laid out.)
+fn sync_test_avatar(t : ui::Tester) -> Option[((Double, Double, Double, Double), Bool, Int)] {
+  let mut seen = false
+  for word in t.words() {
+    if word.0 == "Signed in as lin@example.com" && word.5 > 0.0 { seen = true }
+  }
+  match t.query(view::Role::Image, label="lin@example.com") {
+    Some(n) if seen => {
+      let (x, y, w, h) = n.rect
+      let near = 24.0
+      let within = fn(cx : Double, cy : Double) -> Bool { (cx - (x + w / 2.0)).abs() <= near && (cy - (y + h / 2.0)).abs() <= near }
+      let mut letter = false
+      for word in t.words() {
+        if word.0 == "L" && word.5 > 0.0 && within(word.1 + word.3 / 2.0, word.2 + word.4 / 2.0) { letter = true }
+      }
+      let mut pictures = 0
+      for img in t.drawn_images() {
+        if img[8] > 0.0 && (img[2] - w).abs() <= 2.0 && (img[3] - h).abs() <= 2.0 && within(img[0] + img[2] / 2.0, img[1] + img[3] / 2.0) { pictures += 1 }
+      }
+      Some((n.rect, letter, pictures))
+    }
+    _ => None
+  }
+}
+
+test "Sync account picture: what the status carries is one only when it is whole" {
+  // 1. The three kinds the host lets through, by their own headers; nothing else, and nothing over the host's 64 KiB.
+  for kind in ["png", "jpeg", "webp"] {
+    let b = sync_test_picture(kind)
+    debug_assert(sync_avatar_bytes(codec::base64(b)) == Some(b), "a \{kind} is a picture")
+    debug_assert(sync_avatar_bytes(codec::base64(sync_test_picture(kind, w=0))) is None, "a \{kind} of no width is none")
+  }
+  debug_assert(sync_avatar_bytes(codec::base64(sync_test_picture("png", len=65536))) is Some(_), "64 KiB is the most the host sends")
+  debug_assert(sync_avatar_bytes(codec::base64(sync_test_picture("png", len=65537))) is None, "a byte more is not the host's")
+  debug_assert(sync_avatar_bytes("") is None, "no bytes")
+  debug_assert(sync_avatar_bytes("!!not base64!!") is None, "not base64")
+  debug_assert(sync_avatar_bytes(codec::base64("GIF89a\u{60}\u{00}\u{60}\u{00}\u{00}\u{00}\u{00}\u{00}\u{00}\u{00}".to_bytes())) is None, "a kind the host does not send")
+  debug_assert(sync_avatar_bytes(codec::base64(sync_test_picture("png", len=16))) is None, "a PNG cut before its size")
+  debug_assert(sync_avatar_bytes(codec::base64("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_bytes())) is None, "markup is no picture")
+
+  // 2. In the status a picture is its name and its bytes, both or neither.
+  let sha = sync_test_sha("a")
+  let b64 = codec::base64(sync_test_picture("png"))
+  let whole = parse_snapshot_json(sync_test_snapshot_json(avatar_json=sync_test_avatar_json(sha, b64))).sync_status
+  debug_assert(whole.avatar_sha256 == sha && whole.avatar_data_base64 == b64, "a named picture is kept as sent")
+  let none = parse_snapshot_json(sync_test_snapshot_json()).sync_status
+  debug_assert(none.avatar_sha256 == "" && none.avatar_data_base64 == "", "an older host says nothing of a picture: none")
+  for bad in [
+    sync_test_avatar_json("", b64), sync_test_avatar_json(sha, ""), sync_test_avatar_json(sync_test_sha("A"), b64),
+    sync_test_avatar_json(sha.slice(0, 63), b64), sync_test_avatar_json(sha + "a", b64), sync_test_avatar_json(sync_test_sha("g"), b64),
+    ",\"avatarSha256\":7,\"avatarDataBase64\":true",
+  ] {
+    let st = parse_snapshot_json(sync_test_snapshot_json(avatar_json=bad)).sync_status
+    debug_assert(st.avatar_sha256 == "" && st.avatar_data_base64 == "", "half a picture is none: \{bad.slice(0, 40)}")
+    debug_assert(st.account_email == "lin@example.com" && st.state == "synced", "and the rest of the status stands")
+  }
+}
+
+test "Settings → Sync: the account's own picture takes its letter's place once decoded, is decoded once, and is let go of" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19160, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    let now = ui::tester_wall.to_int64()
+    let signed_in = fn(avatar : String, extensions : Bool) -> SidebarSnapshot {
+      parse_snapshot_json(sync_test_snapshot_json(last_sync_ms=now - 120000L, avatar_json=avatar, scopes_json="{\"tabs\":true,\"history\":true,\"spaces\":true,\"bookmarks\":true,\"extensions\":\{extensions}}"))
+    }
+    // Every frame from here on: the avatar is its letter or its picture, never both and never an empty round.
+    let frames : signals::Ref[Int] = ui::ref_new(0)
+    let letters : signals::Ref[Int] = ui::ref_new(0)
+    t.each_frame(Some(fn() {
+      if sync_test_avatar(t) is Some((_, letter, pictures)) {
+        frames.v += 1
+        if letter { letters.v += 1 }
+        debug_assert((letter && pictures == 0) || (!letter && pictures == 1), "avatar frame \{frames.v}: letter \{letter}, pictures \{pictures}")
+      }
+    }))
+
+    // 1. No picture: the letter, as before.
+    store.apply_snapshot(signed_in("", false))
+    t.run_for(250.0)
+    t.draw()
+    let (at, _, _) = sync_test_avatar(t).unwrap_or(((0.0, 0.0, 0.0, 0.0), false, 0))
+    debug_assert(at.2 == 28.0 && at.3 == 28.0, "the avatar is on the page, the mark's size: \{at.2}x\{at.3}")
+    debug_assert(sync_test_avatar(t) == Some((at, true, 0)), "no picture: the letter")
+    let words_at = t.rect_of("Signed in as lin@example.com")
+    debug_assert(sync_avatar_held.length() == 0, "nothing is held for an account with no picture")
+
+    // 2. A picture comes: the letter stays while it is decoded (80 ms), then the picture, in the same place.
+    let (sha_a, a) = (sync_test_sha("a"), sync_test_picture("png", tag=1))
+    t.decode_bytes_after(a, 80.0)
+    store.apply_snapshot(signed_in(sync_test_avatar_json(sha_a, codec::base64(a)), false))
+    t.frame(ms=16.0)
+    debug_assert(sync_test_avatar(t) == Some((at, true, 0)), "still decoding: the letter")
+    debug_assert(ui::image_bytes_for(sync_avatar_key(sha_a)) == Some(a), "the picture's bytes are handed over under its name")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) == Some((at, false, 1)), "decoded: the picture where the letter was")
+    debug_assert(t.rect_of("Signed in as lin@example.com") == words_at, "the row's words did not move")
+    lg::assert_apple_ui(t, label="sync_avatar_picture")
+    debug_assert(t.contrast_faults().length() == 0, "pictured: contrast_faults == 0")
+
+    // 3. The status comes again and again with the same picture: nothing is decoded anew.
+    let loads = t.image_loads().length()
+    store.apply_snapshot(signed_in(sync_test_avatar_json(sha_a, codec::base64(a)), true))
+    t.run_for(100.0)
+    store.apply_snapshot(signed_in(sync_test_avatar_json(sha_a, codec::base64(a)), false))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(t.image_loads().length() == loads && sync_test_avatar(t) == Some((at, false, 1)), "the same picture is decoded once: \{t.image_loads().length()} loads, \{loads} before")
+
+    // 4. Another picture takes its place; the one before is let go of.
+    let (sha_b, b) = (sync_test_sha("b"), sync_test_picture("jpeg", tag=2))
+    store.apply_snapshot(signed_in(sync_test_avatar_json(sha_b, codec::base64(b)), false))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) == Some((at, false, 1)), "the new picture is shown")
+    debug_assert(ui::image_bytes_for(sync_avatar_key(sha_a)) is None && ui::image_bytes_for(sync_avatar_key(sha_b)) == Some(b), "the old picture's bytes are let go of, the new one's handed over")
+
+    // 5. A name with no picture under it (broken base64): the letter again, and nothing kept.
+    store.apply_snapshot(signed_in(sync_test_avatar_json(sync_test_sha("c"), "!!not base64!!"), false))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) == Some((at, true, 0)), "no picture under the name: the letter")
+    debug_assert(ui::image_bytes_for(sync_avatar_key(sha_b)) is None && sync_avatar_held.length() == 0, "nothing is kept")
+
+    // 6. Signed out with a picture shown: let go of.
+    store.apply_snapshot(signed_in(sync_test_avatar_json(sha_b, codec::base64(b)), false))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) == Some((at, false, 1)), "the picture is back")
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(enabled=false, state="signed_out", email="")))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) is None && ui::image_bytes_for(sync_avatar_key(sha_b)) is None && sync_avatar_held.length() == 0, "signed out: no avatar, no picture kept")
+
+    // 7. Settings closed and opened again (its pages are kept, asleep): it comes back with the picture, no letter
+    //    first; and an account that signs out while Settings is closed takes its picture with it.
+    store.apply_snapshot(signed_in(sync_test_avatar_json(sha_a, codec::base64(a)), false))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) == Some((at, false, 1)), "signed in again: the picture")
+    let closed = fn(avatar : String, open : Bool, seq : Int) -> SidebarSnapshot {
+      parse_snapshot_json(sync_test_snapshot_json(last_sync_ms=now - 120000L, avatar_json=avatar, ov_open=open, seq~))
+    }
+    store.apply_snapshot(closed(sync_test_avatar_json(sha_a, codec::base64(a)), false, 1))
+    t.run_for(400.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) is None, "Settings closed: no avatar to see")
+    let letters_before = letters.v
+    store.apply_snapshot(closed(sync_test_avatar_json(sha_a, codec::base64(a)), true, 2))
+    t.run_for(400.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) == Some((at, false, 1)) && letters.v == letters_before, "opened again: the picture, and no frame of the letter on the way (\{letters.v - letters_before})")
+    store.apply_snapshot(closed(sync_test_avatar_json(sha_a, codec::base64(a)), false, 2))
+    t.run_for(400.0)
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(enabled=false, state="signed_out", email="", ov_open=false, seq=2)))
+    t.run_for(100.0)
+    t.draw()
+    debug_assert(ui::image_bytes_for(sync_avatar_key(sha_a)) is None && sync_avatar_held.length() == 0, "signed out with Settings closed: the picture is let go of")
+    debug_assert(frames.v > 20, "the avatar was looked at in every frame it was on the page: \{frames.v}")
+    t.each_frame(None)
+    t.dispose()
+  })
+}
+
+test "Settings → Sync: opened from another page of Settings, the page comes with the picture, never with the letter first" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19161, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store, page_in_canvas=true) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t.draw()
+    let (sha, bytes) = (sync_test_sha("d"), sync_test_picture("png", tag=4))
+    let avatar = sync_test_avatar_json(sha, codec::base64(bytes))
+    store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(avatar_json=avatar, ov_scope="about")))
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(sync_test_avatar(t) is None && ui::image_bytes_for(sync_avatar_key(sha)) == Some(bytes), "on About: no avatar yet, its picture already handed over")
+    let seen : signals::Ref[Int] = ui::ref_new(0)
+    t.each_frame(Some(fn() {
+      if sync_test_avatar(t) is Some((_, letter, pictures)) {
+        seen.v += 1
+        debug_assert(!letter && pictures == 1, "Sync page frame \{seen.v}: the picture from its first frame (letter \{letter}, pictures \{pictures})")
+      }
+    }))
+    t.click(view::Role::Button, label="Sync")
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(seen.v > 0 && t.rect_of("Signed in as lin@example.com") is Some(_), "the Sync page is shown with its avatar: \{seen.v} frames")
+    t.each_frame(None)
+    t.dispose()
+    debug_assert(sync_avatar_held.length() == 0, "the overlay gone: nothing kept")
   })
 }

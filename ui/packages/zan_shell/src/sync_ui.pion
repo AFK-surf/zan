@@ -6,9 +6,11 @@
 // Strictly reuses `shell_ui` / `settings_kit` / `confirm_dialog` primitives and theme tokens;
 // zero nested glass, zero technical jargon, and hidden completely on older hosts (`!sync_supported`).
 
+import "codec"
 import "headless"
 import "lg"
 import "paint"
+import "pixels"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -42,10 +44,14 @@ pub struct SyncStatusState {
   pub pending_changes : Bool
   pub synced_scopes : Array[String]
   pub scopes : SyncScopesState
+  // The account's own picture, as the host has it cached: its bytes' SHA-256 (64 lowercase hex digits) and the bytes
+  // in base64; both empty where there is none to show.
+  pub avatar_sha256 : String
+  pub avatar_data_base64 : String
 }
 
 pub fn SyncStatusState::empty() -> SyncStatusState {
-  SyncStatusState::{ configured: false, feature_enabled: false, enabled: false, state: "signed_out", message: "", account_email: "", last_sync_ms: 0L, next_retry_ms: 0L, consecutive_failures: 0, device_id: "", pending_changes: false, synced_scopes: [], scopes: SyncScopesState::empty() }
+  SyncStatusState::{ configured: false, feature_enabled: false, enabled: false, state: "signed_out", message: "", account_email: "", last_sync_ms: 0L, next_retry_ms: 0L, consecutive_failures: 0, device_id: "", pending_changes: false, synced_scopes: [], scopes: SyncScopesState::empty(), avatar_sha256: "", avatar_data_base64: "" }
 }
 
 #derive(Eq)
@@ -346,6 +352,8 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
   let mut pending_changes = false
   let synced_scopes : Array[String] = []
   let mut scopes = SyncScopesState::empty()
+  let mut avatar_sha256 = ""
+  let mut avatar_data_base64 = ""
   while sj_next_key(j) {
     if sj_key_eq(j, "configured") { configured = sj_read_bool(j, false) }
     else if sj_key_eq(j, "featureEnabled") { feature_enabled = sj_read_bool(j, false) }
@@ -370,9 +378,16 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
       }
     }
     else if sj_key_eq(j, "scopes") { scopes = sj_parse_sync_scopes(j) }
+    else if sj_key_eq(j, "avatarSha256") { avatar_sha256 = sj_read_str(j, "") }
+    else if sj_key_eq(j, "avatarDataBase64") { avatar_data_base64 = sj_read_str(j, "") }
     else { sj_skip(j) }
   }
-  (true, SyncStatusState::{ configured, feature_enabled, enabled, state, message, account_email, last_sync_ms, next_retry_ms, consecutive_failures, device_id, pending_changes, synced_scopes, scopes })
+  // (a picture is its name and its bytes, both or neither)
+  if !sync_avatar_named(avatar_sha256) || avatar_data_base64 == "" || avatar_data_base64.length() > SYNC_AVATAR_MAX_B64 {
+    avatar_sha256 = ""
+    avatar_data_base64 = ""
+  }
+  (true, SyncStatusState::{ configured, feature_enabled, enabled, state, message, account_email, last_sync_ms, next_retry_ms, consecutive_failures, device_id, pending_changes, synced_scopes, scopes, avatar_sha256, avatar_data_base64 })
 }
 
 fn sj_parse_other_devices(j : SnapJson) -> Array[OtherDeviceItem] {
@@ -551,6 +566,119 @@ fn sync_scope_row(g : view::View, icon_name : String, label : String, on : () ->
 ///| The round mark a Sync row leads with, as wide as the account's avatar above it.
 let SYNC_MARK : Double = shell_ui::SP_24 + shell_ui::SP_4
 
+///| The most bytes of an account's picture the host sends (its `kMaxSyncAvatarInlineBytes`), and of their base64.
+let SYNC_AVATAR_MAX_BYTES : Int = 65536
+let SYNC_AVATAR_MAX_B64 : Int = 87384
+
+///| Whether `sha` is what the host names a picture by: the SHA-256 of its bytes, 64 lowercase hex digits.
+fn sync_avatar_named(sha : String) -> Bool {
+  if sha.length() != 64 { return false }
+  let mut i = 0
+  while i < 64 {
+    let c = sha.code_unit_at(i).to_int()
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) { return false }
+    i += 1
+  }
+  true
+}
+
+///| The picture `b64` carries, when it is one: standard base64 of no more bytes than the host sends, a PNG, a JPEG or
+///| a WebP (the three the host lets through) whose header gives it a size. None for anything else: the avatar then
+///| keeps its letter.
+pub fn sync_avatar_bytes(b64 : String) -> Option[Bytes] {
+  if b64 == "" || b64.length() > SYNC_AVATAR_MAX_B64 { return None }
+  let at = fn(b : Bytes, i : Int) -> Int { b[i].to_int() }
+  match codec::from_base64_exact(b64) {
+    Some(b) if b.length() >= 12 && b.length() <= SYNC_AVATAR_MAX_BYTES => {
+      let png = at(b, 0) == 0x89 && at(b, 1) == 0x50 && at(b, 2) == 0x4E && at(b, 3) == 0x47 && at(b, 4) == 0x0D && at(b, 5) == 0x0A && at(b, 6) == 0x1A && at(b, 7) == 0x0A
+      let jpeg = at(b, 0) == 0xFF && at(b, 1) == 0xD8 && at(b, 2) == 0xFF
+      let webp = at(b, 0) == 0x52 && at(b, 1) == 0x49 && at(b, 2) == 0x46 && at(b, 3) == 0x46 && at(b, 8) == 0x57 && at(b, 9) == 0x45 && at(b, 10) == 0x42 && at(b, 11) == 0x50
+      match pixels::image_size(b) {
+        Some((w, h)) if (png || jpeg || webp) && w > 0 && h > 0 => Some(b)
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///| The key a picture is shown by: its bytes' SHA-256, so the same picture is one key wherever it is shown, and another
+///| picture never shows under the key of the one before. (`mem:`: only bytes handed over show, never a file or an address.)
+pub fn sync_avatar_key(sha : String) -> String {
+  "mem:sync-avatar:" + sha
+}
+
+// The pictures shown now, by SHA-256: their bytes, and how many views show each (the page's avatar, what keeps it
+// decoded for the page, another window's): handed over when the first takes it, let go of when the last leaves.
+let sync_avatar_held : Map[String, (Bytes, Int)] = Map::new()
+
+///| The picture named `sha` taken by one more view: decoded from `b64` and handed over where no view shows it yet
+///| (once for each picture, however often the status comes). False where `b64` carries none: nothing is taken.
+fn sync_avatar_take(sha : String, b64 : String) -> Bool {
+  match sync_avatar_held.get(sha) {
+    Some((bytes, n)) => {
+      sync_avatar_held[sha] = (bytes, n + 1)
+      true
+    }
+    None => match (sync_avatar_named(sha), sync_avatar_bytes(b64)) {
+      (true, Some(bytes)) => {
+        sync_avatar_held[sha] = (bytes, 1)
+        ui::add_image(sync_avatar_key(sha), bytes)
+        true
+      }
+      _ => false
+    }
+  }
+}
+
+///| A view's hold on the picture named `sha` let go of: with the last, its bytes and its decodes too.
+fn sync_avatar_leave(sha : String) -> Unit {
+  match sync_avatar_held.get(sha) {
+    Some((bytes, n)) if n > 1 => sync_avatar_held[sha] = (bytes, n - 1)
+    Some(_) => {
+      sync_avatar_held.remove(sha)
+      ui::forget_image(sync_avatar_key(sha))
+    }
+    None => ()
+  }
+}
+
+///| The key of the signed-in account's picture for as long as `at` stands and `wanted` holds, "" while the status
+///| carries none that can be shown. It follows the picture's name alone, so a picture is decoded once however often the
+///| status comes; another name (another account's picture, a new one of this account's) takes its place and the one
+///| before is let go of, as the last one is when the account signs out or `at` goes. Its decode is asked for at once,
+///| at the avatar's size, so a page that opens after this was made finds it ready.
+fn sync_avatar_photo(at : view::View, store : SidebarStore, wanted~ : () -> Bool = fn() { true }) -> signals::Signal[String] {
+  let key : signals::Signal[String] = signals::signal("")
+  let held : signals::Ref[String] = ui::ref_new("")
+  at.reacts(fn() { if wanted() { store.sync_status.get().avatar_sha256 } else { "" } }, fn(sha : String) -> Unit {
+    let before = held.v
+    held.v = if sha != "" && sync_avatar_take(sha, store.sync_status.untracked().avatar_data_base64) { sha } else { "" }
+    if before != "" { sync_avatar_leave(before) }
+    key.set(if held.v == "" { "" } else { sync_avatar_key(held.v) })
+    if held.v != "" { at.image_ask(sync_avatar_key(held.v), signals::untracked(fn() { SYNC_MARK * at.pixel_scale() })) }
+  }, at_start=true)
+  // (a host or the offscreen renderer may reset its pictures after the tree is built: handed over again then)
+  let hook = ui::on_before_frame(fn() {
+    if held.v != "" && ui::image_bytes_for(sync_avatar_key(held.v)).is_none() {
+      if sync_avatar_held.get(held.v) is Some((bytes, _)) { ui::add_image(sync_avatar_key(held.v), bytes) }
+    }
+  })
+  let _ = at.owns(fn() {
+    ui::remove_before_frame(hook)
+    if held.v != "" { sync_avatar_leave(held.v) }
+    held.v = ""
+  })
+  key
+}
+
+///| Keeps the signed-in account's picture handed over and decoded while Settings is open in `root` (the overlay), so
+///| that its Sync page opens on the picture rather than on a letter the picture replaces a frame later. Only that:
+///| without it the page still shows the picture, once decoded.
+pub fn sync_avatar_keep(root : view::View, store : SidebarStore) -> Unit {
+  let _ = sync_avatar_photo(root, store, wanted=fn() { ov_is_settings(store) })
+}
+
 ///| A row's round mark: the glyph `icon` names on a quiet round wash, in the warning color only while `warns` (the
 ///| person is waited on). The `refresh` glyph turns: Zan is at work (`ui::cycle_spin` stands still under reduced motion).
 fn sync_mark(parent : view::View, icon : () -> String, warns : () -> Bool) -> Unit {
@@ -685,7 +813,11 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
         sync_row(slot, fn(lw : view::View) -> Unit {
           // (a host started with Sync off knows an account is signed in, not which: no letter to draw, no address to say)
           lw.pick(fn() { email() != "" }, at_once=true, fn(at : view::View, known : Bool) -> Unit {
-            if known { let _ = shell_ui::sk_avatar(at, email, fn() { shell_ui::sk_avatar_ground(email()) }, size=SYNC_MARK) }
+            if known {
+              // (their own picture where the host has one; their letter till it is decoded, and where there is none)
+              let photo = sync_avatar_photo(at, store)
+              let _ = shell_ui::sk_avatar(at, email, fn() { shell_ui::sk_avatar_ground(email()) }, size=SYNC_MARK, photo_by=fn() { photo.get() })
+            }
             else { sync_mark(at, fn() { "user" }, fn() { false }) }
           })
         }, fn() { "Sync on this device" }, fn() { if email() != "" { "Signed in as " + email() } else { "Signed in with Google" } }, fn(tr : view::View) -> Unit {
