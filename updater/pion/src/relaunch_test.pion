@@ -114,10 +114,40 @@ test "win_apply_error reports non-zero machine-apply exit codes and errors" {
   debug_assert(win_relaunch_status_message("machine-apply exit 15", true).contains("delta update"), "15 delta msg")
   debug_assert(win_relaunch_status_message("machine-apply exit 15", false).contains("replace its files"), "15 full msg")
   debug_assert(win_relaunch_status_message("machine-apply exit 17", false).contains("conflicts"), "17 msg")
-  for code in ["12", "13", "14", "16"] {
-    debug_assert(win_relaunch_status_message("machine-apply exit " + code, false).contains("installation folder"), code + " msg")
+  for code in ["12", "13"] {
+    debug_assert(win_relaunch_status_message("machine-apply exit " + code, false).contains("permissions"), code + " msg")
   }
+  for code in ["14", "16"] {
+    debug_assert(win_relaunch_status_message("machine-apply exit " + code, false).contains("metadata"), code + " msg")
+  }
+  debug_assert(win_relaunch_status_message("machine-apply exit 15", false, failure_stage="grant-sandbox").contains("Security software"), "grant-sandbox msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 1", false, via_service=true).contains("Update service"), "service exit 1 msg")
+  debug_assert(win_relaunch_status_message("machine-apply exit 1", false, via_service=false) == "Update failed: machine-apply exit 1", "UAC exit 1 does not blame service")
+  debug_assert(win_infer_failure_stage("ditto failed: /Users/service/Zan.app", via_service=false) == "apply", "path containing service does not map to service stage")
+  debug_assert(win_infer_failure_stage("machine update service timed out", via_service=false) == "service", "machine update service timeout maps to service stage")
   debug_assert(win_relaunch_status_message("boom", false) == "Update failed: boom", "fallback msg")
+}
+
+test "machine failure stage file enforces static whitelist, refuses 4/12/13 writes, and requires code+version match" (w : World) {
+  let root = mk_tmp(w, "machine-stage")
+  debug_assert(is_valid_failure_stage("grant-sandbox") && is_valid_failure_stage("acl-guard"), "valid whitelisted stages")
+  debug_assert(!is_valid_failure_stage("") && !is_valid_failure_stage("C:\\Users\\lin\\bad") && !is_valid_failure_stage("john-doe") && !is_valid_failure_stage("bad stage"), "reject arbitrary or PII strings")
+  for blocked in [4, 12, 13] {
+    machine_write_failure_stage(root, "acl-guard", blocked, "0.6.7")
+    debug_assert(fs::stat(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE)).is_err(), "never writes status file for exit " + blocked.to_string())
+  }
+  machine_write_failure_stage(root, "grant-sandbox", 15, "0.6.7")
+  debug_assert(machine_read_failure_stage(w, root, expected_code=15, expected_version="0.6.7") == "grant-sandbox", "reads matching stage")
+  debug_assert(machine_read_failure_stage(w, root, expected_code=0, expected_version="0.6.7") == "", "ignores non-exit-code read")
+  debug_assert(machine_read_failure_stage(w, root, expected_code=15, expected_version="") == "", "ignores empty expected version")
+  debug_assert(machine_read_failure_stage(w, root, expected_code=3, expected_version="0.6.7") == "", "ignores mismatched code")
+  debug_assert(machine_read_failure_stage(w, root, expected_code=15, expected_version="0.6.8") == "", "ignores mismatched version")
+  // Missing code/version in disk file must be rejected.
+  write_fake(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE), "{\"stage\":\"grant-sandbox\"}\n")
+  debug_assert(machine_read_failure_stage(w, root, expected_code=15, expected_version="0.6.7") == "", "ignores incomplete scope fields")
+  machine_clear_failure_stage(w, root)
+  debug_assert(machine_read_failure_stage(w, root, expected_code=15, expected_version="0.6.7") == "", "cleared stage returns empty")
+  let _ = fs::remove_all(w, root)
 }
 
 test "record_win_relaunch_failure_status writes status.json and ignores foreign-target errors" (w : World) {
@@ -137,13 +167,20 @@ test "record_win_relaunch_failure_status writes status.json and ignores foreign-
   record_win_relaunch_failure_status(w, user_data, target, pending, "machine update targets another installation")
   debug_assert(fs::stat(w, update_status_file(user_data)).is_err(), "no status written for empty or foreign-target errors")
 
-  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15")
+  record_win_relaunch_failure_status(w, user_data, target, pending, "machine-apply exit 15", failure_stage="grant-sandbox")
   let fallback_status = must_ok(parse_update_status(must_ok(read_text(w, update_status_file(user_data)))))
   debug_assert(fallback_status.state == "error" && fallback_status.source == "relaunch", "error state and relaunch source")
+  debug_assert(fallback_status.failure_stage == "grant-sandbox", "failureStage persisted in status.json")
   debug_assert(fallback_status.current_version == "0.5.8" && fallback_status.bundle_version == "0.5.8", "fallback from_version")
   debug_assert(fallback_status.available_version == "0.5.9" && fallback_status.layer == "delta", "delta metadata")
   debug_assert(fallback_status.full_archive_bytes == 100L, "full archive bytes kept")
-  debug_assert(fallback_status.message.contains("delta update"), "delta failure message")
+  debug_assert(fallback_status.message.contains("Security software"), "grant-sandbox failure message")
+
+  write_relaunch_diagnostics(w, user_data, RelaunchOptions::{
+    user_data, wait_pid: 0, target, running_bundle_dir: "", timeout_ms: 0, ui_program: "",
+  }, target, 0L, 10L, 5L, 15L, true, "", "machine-apply exit 15", failure_stage="grant-sandbox")
+  let relaunch_diag = must_ok(parse_json_obj(must_ok(read_text(w, path_join(user_data, "updates/last-relaunch.json")))))
+  debug_assert(must_ok(obj_str(relaunch_diag, "failureStage")) == "grant-sandbox", "failureStage persisted in last-relaunch.json")
 
   write_fake(w, path_join(app_dir, "zan-version.json"), "{\"version\":\"0.5.7\"}")
   let full_pending = PendingAppUpdate::{ ..pending, delta_from_version: "" }
@@ -289,9 +326,38 @@ test "the update window's failure messages and the machine Setup's stages" {
   debug_assert(relaunch_ui_failure("machine-apply exit 1223") == "Administrator approval was cancelled. Zan reopens on the version you had.", "UAC")
   debug_assert(relaunch_ui_failure("machine-apply exit 3") == "Another Zan window is still open. Zan reopens on the version you had.", "running")
   debug_assert(relaunch_ui_failure("other processes are still running inside target app bundle").starts_with("Another Zan window"), "mac busy")
-  debug_assert(relaunch_ui_failure("machine-apply exit 15") == "Zan couldn’t replace its files. Zan reopens on the version you had.", "other")
+  debug_assert(relaunch_ui_failure("machine-apply exit 15") == "Zan couldn’t replace its files. Zan reopens on the version you had.", "exit 15 default swap")
+  debug_assert(relaunch_ui_failure("machine-apply exit 15", failure_stage="grant-sandbox") == "Security software blocked the update. Zan reopens on the version you had.", "grant-sandbox UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 15", failure_stage="delta-base") == "Installed files didn’t match. Zan reopens on the version you had.", "delta-base UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 15", failure_stage="delta-unpack") == "Update package couldn’t unpack. Zan reopens on the version you had.", "delta-unpack UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 15", failure_stage="setup") == "Zan Setup couldn’t finish. Zan reopens on the version you had.", "setup UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 12") == "Folder permissions blocked the update. Zan reopens on the version you had.", "exit 12 ACL UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 13") == "Folder permissions blocked the update. Zan reopens on the version you had.", "exit 13 ACL UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 14") == "Install metadata failed to update. Zan reopens on the version you had.", "exit 14 marker UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 16") == "Install metadata failed to update. Zan reopens on the version you had.", "exit 16 marker UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 1", via_service=true) == "Update service failed to respond. Zan reopens on the version you had.", "exit 1 service UI msg")
+  debug_assert(relaunch_ui_failure("machine-apply exit 1", via_service=false) == "Zan couldn’t replace its files. Zan reopens on the version you had.", "exit 1 UAC UI msg does not blame service")
+  debug_assert(relaunch_ui_failure("machine-apply exit 5") == "Administrator permission is required. Zan reopens on the version you had.", "exit 5 uac UI msg")
   debug_assert(relaunch_ui_failure("machine-apply exit 4") == "Another Zan installer is busy. Zan reopens on the version you had.", "installer busy")
-  debug_assert(relaunch_ui_failure("machine-apply exit 17") == "This update conflicts with the installed version. Zan reopens on the version you had.", "conflict")
+  debug_assert(relaunch_ui_failure("machine-apply exit 17") == "Update conflicts with this install. Zan reopens on the version you had.", "conflict")
+  // Every user-facing relaunch window failure message must fit the 380x168 two-line budget (<= 74 chars).
+  for sample in [
+    relaunch_ui_failure("machine-apply exit 1223"),
+    relaunch_ui_failure("machine-apply exit 5"),
+    relaunch_ui_failure("machine-apply exit 3"),
+    relaunch_ui_failure("machine-apply exit 4"),
+    relaunch_ui_failure("machine-apply exit 12"),
+    relaunch_ui_failure("machine-apply exit 14"),
+    relaunch_ui_failure("machine-apply exit 17"),
+    relaunch_ui_failure("machine-apply exit 1", via_service=true),
+    relaunch_ui_failure("machine-apply exit 15"),
+    relaunch_ui_failure("machine-apply exit 15", failure_stage="grant-sandbox"),
+    relaunch_ui_failure("machine-apply exit 15", failure_stage="delta-base"),
+    relaunch_ui_failure("machine-apply exit 15", failure_stage="delta-unpack"),
+    relaunch_ui_failure("machine-apply exit 15", failure_stage="setup"),
+  ] {
+    debug_assert(sample.length() <= 74, "relaunch UI message exceeds 74 chars (" + sample.length().to_string() + "): " + sample)
+  }
   // Waiting for approval, claimed, writing, moved into place; never back.
   debug_assert(relaunch_machine_level(0, false, false, false) == 0, "nothing yet")
   debug_assert(relaunch_machine_level(0, true, false, false) == 1, "claimed")

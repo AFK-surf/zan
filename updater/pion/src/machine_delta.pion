@@ -191,37 +191,44 @@ fn machine_system_tool(name : String) -> Result[String, String] {
   Ok(tool)
 }
 
+fn machine_stage_err[T](stage : String, value : Result[T, String]) -> Result[T, (String, String)] {
+  match value {
+    Ok(v) => Ok(v)
+    Err(e) => Err((stage, e))
+  }
+}
+
 fn machine_prepare_delta(
   w : World, cfg : MachineApply, file : String, delta : DeltaArtifact, tree : String, version : String,
   base : BundleTree,
-) -> Result[(Array[String], Int64), String] {
+) -> Result[(Array[String], Int64), (String, String)] {
   let root = cfg.root
-  machine_discard_prepared(w, root)?
+  machine_stage_err("delta-unpack", machine_discard_prepared(w, root))?
   let app = MACHINE_APP_DIR_NAME
   let stage = machine_stage_path(root, app)
-  let reconstructed = apply_release_delta_tree(
+  let reconstructed = machine_stage_err("delta-unpack", apply_release_delta_tree(
     w, path_join(root, machine_state(w, root).app_dir), file, stage, tree,
     machine_base=delta.from_tree_sha256, pre_scanned_base=Some(base),
-  )?
-  if !win_regular(w, path_join(stage, "chrome.exe")) ||
-  !machine_same(read_bundle_version(w, path_join(stage, "zan-version.json"))?.version, version) {
-    return Err("invalid reconstructed Application")
+  ))?
+  let staged_ver = machine_stage_err("delta-unpack", read_bundle_version(w, path_join(stage, "zan-version.json")))?.version
+  if !win_regular(w, path_join(stage, "chrome.exe")) || !machine_same(staged_ver, version) {
+    return Err(("delta-unpack", "invalid reconstructed Application"))
   }
   let names = [app]
   for name in ["ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
     let src = path_join(stage, name)
     if name == "zan.ico" && (!win_regular(w, src) || machine_same_icon(w, root, src)) { continue }
-    if !win_regular(w, src) { return Err("missing " + name) }
+    if !win_regular(w, src) { return Err(("delta-unpack", "missing " + name)) }
     let dst = path_join(root, name + ".new")
-    machine_install_root_file(w, src, dst)?
-    if name != "zan.ico" { machine_trusts(cfg.publisher, dst)? }
+    machine_stage_err("delta-unpack", machine_install_root_file(w, src, dst))?
+    if name != "zan.ico" { machine_stage_err("delta-unpack", machine_trusts(cfg.publisher, dst))? }
     names.push(name)
   }
-  let owned = machine_all_owned_dirs(w, root)?
-  setup_atomic(path_join(root, ".zan-installed.new"), machine_owned_text(version, MACHINE_APP_DIR_NAME, owned))?
+  let owned = machine_stage_err("delta-unpack", machine_all_owned_dirs(w, root))?
+  machine_stage_err("delta-unpack", setup_atomic(path_join(root, ".zan-installed.new"), machine_owned_text(version, MACHINE_APP_DIR_NAME, owned)))?
   names.push(".zan-installed")
-  machine_grant_sandbox(w, stage)?
-  win_result(win_ops::verify_path_security(stage, true, win_ops::AdminAclPolicy::NonAdminReadExec))?
+  machine_stage_err("grant-sandbox", machine_grant_sandbox(w, stage))?
+  machine_stage_err("grant-sandbox", win_result(win_ops::verify_path_security(stage, true, win_ops::AdminAclPolicy::NonAdminReadExec)))?
   let mut total = 0L
   for entry in reconstructed.entries { total = total + entry.size }
   Ok((names, total / 1024L))
@@ -237,12 +244,19 @@ fn machine_activate_delta(
   d : DeltaArtifact, artifact : PlatformArtifact, version : String,
 ) -> Result[Int, String] {
   let root = cfg.root
+  machine_clear_failure_stage(w, root)
   let target = MACHINE_APP_DIR_NAME
   let app = path_join(root, target)
-  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=cfg.idle_wait_ms) { return machine_exit(w, 3, "Zan is running") }
+  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=cfg.idle_wait_ms) {
+    machine_write_failure_stage(root, "busy", 3, version)
+    return machine_exit(w, 3, "Zan is running")
+  }
   let base = match machine_delta_base(w, path_join(root, machine_state(w, root).app_dir), d) {
     Ok(tree) => tree
-    Err(error) => return machine_exit(w, 15, error)
+    Err(error) => {
+      machine_write_failure_stage(root, "delta-base", 15, version)
+      return machine_exit(w, 15, error)
+    }
   }
   // Only a complete installation reaches this point, so no previous marker
   // may be overwritten. Setup can resume even if this process is interrupted.
@@ -250,22 +264,26 @@ fn machine_activate_delta(
   let sha = if validate_sha256(artifact.installer.sha256).is_ok() { artifact.installer.sha256 } else { d.sha256 }
   let body = machine_owned_text(version, target, machine_all_owned_dirs(w, root)?) + "sha256=" + sha + "\r\n"
   if fs_result(fs_ops::write_file_atomic(marker, body.to_bytes(), mode=420)) is Err(error) {
+    machine_write_failure_stage(root, "marker", 16, version)
     return machine_exit(w, 16, error)
   }
-  let abandon = fn(code : Int, error : String) -> Result[Int, String] {
+  let abandon = fn(stage : String, code : Int, error : String) -> Result[Int, String] {
     machine_discard_prepared(w, root)?
     io_result(fs::remove_file(w, marker))?
+    machine_write_failure_stage(root, stage, code, version)
     machine_exit(w, code, error)
   }
   let (names, kb) = match machine_prepare_delta(w, cfg, patch, d, artifact.tree_sha256, version, base) {
-    Err(error) => return abandon(15, error)
+    Err((stage, error)) => return abandon(stage, 15, error)
     Ok(prepared) => prepared
   }
-  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=5000) { return abandon(3, "Zan is running") }
+  if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=5000) { return abandon("busy", 3, "Zan is running") }
   let commit = fn() -> Result[Unit, String] { machine_register_update(reg, version, kb) }
   let mut swap_busy = false
   let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
-    match win_move_file_retry(w, src, dst, timeout_ms=5000) {
+    let is_dir = eq_ignore_ascii_case(src, app) || eq_ignore_ascii_case(dst, app) ||
+    (fs::lstat(w, src) is Ok(info) && info.kind is fs::FileKind::Dir)
+    match win_move_file_retry(w, src, dst, timeout_ms=WIN_MOVE_RETRY_TIMEOUT_MS, is_dir=is_dir) {
       Ok(_) => Ok(())
       Err((busy, msg)) => {
         if busy { swap_busy = true }
@@ -274,20 +292,28 @@ fn machine_activate_delta(
     }
   }
   let undo_file = fn(src : String, dst : String) -> Result[Unit, String] {
-    match win_move_file_retry(w, src, dst, timeout_ms=5000) {
+    let is_dir = eq_ignore_ascii_case(src, app) || eq_ignore_ascii_case(dst, app) ||
+    (fs::lstat(w, src) is Ok(info) && info.kind is fs::FileKind::Dir)
+    match win_move_file_retry(w, src, dst, timeout_ms=WIN_MOVE_RETRY_TIMEOUT_MS, is_dir=is_dir) {
       Ok(_) => Ok(())
       Err((_, msg)) => Err(msg)
     }
   }
   match machine_swap_files(w, root, names, commit, rename_file, undo_file=Some(undo_file)) {
     Err((true, reason)) => {
-      if swap_busy || win_app_busy(w, app) { return abandon(3, "Zan is running: " + reason) }
-      return abandon(15, reason)
+      if swap_busy || win_app_busy(w, app) { return abandon("busy", 3, "Zan is running: " + reason) }
+      return abandon("swap", 15, reason)
     }
-    Err((false, reason)) => return machine_exit(w, 15, reason)
+    Err((false, reason)) => {
+      machine_write_failure_stage(root, "swap", 15, version)
+      return machine_exit(w, 15, reason)
+    }
     Ok(_) => ()
   }
-  if fs::remove_file(w, marker) is Err(e) { return machine_exit(w, 16, e.message) }
+  if fs::remove_file(w, marker) is Err(e) {
+    machine_write_failure_stage(root, "marker", 16, version)
+    return machine_exit(w, 16, e.message)
+  }
   if cfg.mutex == MACHINE_INSTALL_MUTEX { machine_provision_service(w, root) }
   machine_cleanup_after_commit(w, root)
   Ok(0)
@@ -297,8 +323,13 @@ fn machine_private_delta(
   w : World, cfg : MachineApply, file : fs::File, dir : String, reg : MachineRegistration,
   artifact : PlatformArtifact, initial : MachineState, high : String, next : Watermark,
 ) -> Result[Int, String] {
-  if initial.committed == "" { return machine_exit(w, 14, "machine installation marker missing") }
-  if !machine_complete(initial, initial.committed) { return machine_exit(w, 15, "full Setup required") }
+  if initial.committed == "" {
+    return machine_exit(w, 14, "machine installation marker missing")
+  }
+  if !machine_complete(initial, initial.committed) {
+    machine_write_failure_stage(cfg.root, "delta-base", 15, next.high_water_version)
+    return machine_exit(w, 15, "full Setup required")
+  }
   let d = machine_delta_for(artifact, initial.committed)?
   let patch = path_join(dir, "update.zdelta")
   win_result(win_ops::verify_admin_only_dir(dir))?
@@ -314,7 +345,10 @@ fn machine_private_delta(
     match plan {
       MachinePlan::Receipt => ()
       MachinePlan::Candidate => {
-        if !machine_complete(state, d.from_version) { return machine_exit(w, 15, "machine base changed") }
+        if !machine_complete(state, d.from_version) {
+          machine_write_failure_stage(cfg.root, "delta-base", 15, version)
+          return machine_exit(w, 15, "machine base changed")
+        }
         let code = machine_activate_delta(w, cfg, patch, reg, d, artifact, version)?
         if code != 0 { return Ok(code) }
       }
@@ -324,5 +358,8 @@ fn machine_private_delta(
     if plan is MachinePlan::Candidate { let _ = reg.notify() }
     Ok(0)
   })?
-  match result { Some(code) => Ok(code), None => machine_exit(w, 4, "machine installer busy") }
+  match result {
+    Some(code) => Ok(code)
+    None => machine_exit(w, 4, "machine installer busy")
+  }
 }

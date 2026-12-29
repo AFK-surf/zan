@@ -123,7 +123,7 @@ fn setup_machine_idle(w : World, engine : SetupEngine) -> Result[Unit, String] {
 
 fn setup_prepare(
   w : World, engine : SetupEngine, file : fs_ops::File, t : SfxTrailer, prepared : String,
-  previous : Option[SetupOwnership],
+  previous : Option[SetupOwnership], record_stage : Bool = false,
 ) -> Result[Array[String], String] {
   let machine = engine.machine
   let app = setup_app(engine, t.version)
@@ -156,7 +156,10 @@ fn setup_prepare(
   setup_uninstaller(w, file, t, stage, path_join(prepared, SFX_UNINSTALLER + suffix), machine=machine)?
   names.push(SFX_UNINSTALLER)
   setup_emit(engine.pipe, SetupEvent::Progress(84, "Configuring Windows sandbox", "Applying AppContainer RX permissions"))?
-  engine.grant(stage)?
+  if engine.grant(stage) is Err(err) {
+    if record_stage { machine_write_failure_stage(engine.root, "grant-sandbox", engine.code, t.version) }
+    return Err(err)
+  }
   setup_check_cancel(engine.pipe)?
   if machine {
     let owned = machine_all_owned_dirs(w, engine.root)?
@@ -205,9 +208,12 @@ fn setup_install_open(
   let marker = path_join(root, ".zan-staging")
   let mut saved : Option[String] = None
   let app = setup_app(engine, t.version)
+  let mut record_stage = false
   let prepared = if engine.machine {
     let sha = base64::hex_encode(sfx_section_sha256(file, 0L, file.size_at_open())?)
-    if !setup_candidate(machine_state(w, root), t.version, sha, engine.silent) {
+    let initial_state = machine_state(w, root)
+    record_stage = engine.silent && (initial_state.committed != "" || initial_state.staging)
+    if !setup_candidate(initial_state, t.version, sha, engine.silent) {
       return setup_fail(engine, 17, "conflicting machine installation")
     }
     setup_machine_idle(w, engine)?
@@ -235,9 +241,12 @@ fn setup_install_open(
     setup_register(shell, root, t.version, engine.machine, t.uncompressed / 1024L, engine.desktop)
   }
   let mut swap_busy = false
+  let app_dir = path_join(root, app)
   let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
     if os::is_windows() {
-      match win_move_file_retry(w, src, dst, timeout_ms=5000, cancelled=engine.pipe.cancelled) {
+      let is_dir = eq_ignore_ascii_case(src, app_dir) || eq_ignore_ascii_case(dst, app_dir) ||
+      (fs::lstat(w, src) is Ok(info) && info.kind is fs::FileKind::Dir)
+      match win_move_file_retry(w, src, dst, timeout_ms=WIN_MOVE_RETRY_TIMEOUT_MS, cancelled=engine.pipe.cancelled, is_dir=is_dir) {
         Ok(_) => Ok(())
         Err((busy, msg)) => {
           if busy { swap_busy = true }
@@ -250,7 +259,9 @@ fn setup_install_open(
   }
   let undo_file = fn(src : String, dst : String) -> Result[Unit, String] {
     if os::is_windows() {
-      match win_move_file_retry(w, src, dst, timeout_ms=5000) {
+      let is_dir = eq_ignore_ascii_case(src, app_dir) || eq_ignore_ascii_case(dst, app_dir) ||
+      (fs::lstat(w, src) is Ok(info) && info.kind is fs::FileKind::Dir)
+      match win_move_file_retry(w, src, dst, timeout_ms=WIN_MOVE_RETRY_TIMEOUT_MS, is_dir=is_dir) {
         Ok(_) => Ok(())
         Err((_, msg)) => Err(msg)
       }
@@ -258,14 +269,26 @@ fn setup_install_open(
       io_result(fs::rename_noreplace(w, src, dst))
     }
   }
-  let result = match setup_prepare(w, engine, file, t, prepared, previous) {
+  let mut swapping = false
+  if record_stage { machine_clear_failure_stage(w, root) }
+  let result = match setup_prepare(w, engine, file, t, prepared, previous, record_stage=record_stage) {
     Err(e) => Err((true, e))
-    Ok(names) => machine_swap_files(w, root, names, commit, rename_file,
-      prepared=if engine.machine { "" } else { prepared }, undo_file=Some(undo_file))
+    Ok(names) => {
+      swapping = true
+      machine_swap_files(w, root, names, commit, rename_file,
+        prepared=if engine.machine { "" } else { prepared }, undo_file=Some(undo_file))
+    }
   }
   if result is Err((restored, reason)) {
-    if restored && engine.machine && !engine.pipe.cancelled() &&
-    (swap_busy || win_app_busy(w, path_join(root, app))) { engine.code = 3 }
+    if restored && swapping && engine.machine && !engine.pipe.cancelled() &&
+    (swap_busy || win_app_busy(w, app_dir)) { engine.code = 3 }
+    if record_stage {
+      if engine.code == 3 {
+        machine_write_failure_stage(root, "busy", 3, t.version)
+      } else if machine_read_failure_stage(w, root, expected_code=engine.code, expected_version=t.version) == "" {
+        machine_write_failure_stage(root, if swapping { "swap" } else { "setup" }, engine.code, t.version)
+      }
+    }
     // A failed undo needs its original backups and staging marker for repair.
     if restored && abandon() is Err(e) { return Err(reason + ", cleanup failed: " + e) }
     return Err(reason)

@@ -4,7 +4,7 @@ import "lg"
 import "ui"
 import "view"
 
-let longest_failure : String = "Administrator approval was cancelled. Zan reopens on the version you had."
+let longest_failure : String = "Folder permissions blocked the update. Zan reopens on the version you had."
 
 fn quiet_update_worker() -> ui::Worker[UpdateCmd, UpdateEv] {
   ui::Worker::inline(fn(_cmd : UpdateCmd, _emit : (UpdateEv) -> Unit) -> Unit { () })
@@ -256,6 +256,8 @@ test "every update phase fits the one window size, the same rows in the same pla
     ("installing", UpdateConfig::{ ..base, initial_progress: 0.45, initial_stage: "Installing update" }),
     ("starting", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Done, initial_progress: 1.0, initial_stage: "Starting Zan" }),
     ("failed", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: longest_failure }),
+    ("failed-sandbox", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: "Security software blocked the update. Zan reopens on the version you had." }),
+    ("failed-uac", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: "Administrator approval was cancelled. Zan reopens on the version you had." }),
     ("no-version", UpdateConfig::{ ..UpdateConfig::default(), initial_phase: UpdatePhase::Failed, initial_error: longest_failure }),
   ]
   for platform in [0, 3] {
@@ -285,7 +287,7 @@ test "every update phase fits the one window size, the same rows in the same pla
           }
           None => debug_assert(false, "\{label}: title shown")
         }
-        let last = if cfg.initial_phase == UpdatePhase::Failed { longest_failure } else { cfg.initial_stage }
+        let last = if cfg.initial_phase == UpdatePhase::Failed { cfg.initial_error } else { cfg.initial_stage }
         match t.rect_of(last) {
           Some((_, y, _, h)) => debug_assert(y + h <= update_window_h - 24.0, "\{label}: \{last} ends at \{y + h}, inside the margin")
           None => debug_assert(false, "\{label}: \{last} shown")
