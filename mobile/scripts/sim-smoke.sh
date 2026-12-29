@@ -1977,6 +1977,66 @@ def build_coldstart_ab_spec(pairs_per_direction=5, threshold_ms=50.0):
     }
 
 
+_FORWARD_ALIASES = frozenset({"forward", "baseline-first", "baseline_first", "a-first", "a_first", "ab", "a->b"})
+_REVERSE_ALIASES = frozenset({"reverse", "candidate-first", "candidate_first", "b-first", "b_first", "ba", "b->a"})
+
+
+def _parse_pair_direction(pair, idx):
+    found = []
+    for key in ("order", "direction", "phase"):
+        if key in pair:
+            found.append((key, pair[key]))
+    if not found:
+        return None
+    normalized = set()
+    for key, raw_val in found:
+        if not isinstance(raw_val, str):
+            raise ValueError(f"pairs[{idx}].{key} must be 'forward' or 'reverse', got {raw_val!r}")
+        token = raw_val.strip().lower()
+        if token in _FORWARD_ALIASES:
+            normalized.add("forward")
+        elif token in _REVERSE_ALIASES:
+            normalized.add("reverse")
+        else:
+            raise ValueError(f"pairs[{idx}].{key} must be 'forward' or 'reverse', got {raw_val!r}")
+    if len(normalized) > 1:
+        raise ValueError(f"pairs[{idx}] has conflicting direction fields: {found!r}")
+    return next(iter(normalized))
+
+
+def _direction_median_summary(a_vals, b_vals, thresh_dec, ctx):
+    try:
+        a_med_dec = _exact_median_decimal(a_vals)
+        b_med_dec = _exact_median_decimal(b_vals)
+        delta_med_dec = b_med_dec - a_med_dec
+        raw_a_med = float(a_med_dec)
+        raw_b_med = float(b_med_dec)
+        raw_delta_med = float(delta_med_dec)
+        raw_delta_pct = (
+            float((delta_med_dec / a_med_dec) * Decimal(100)) if a_med_dec > 0 else None
+        )
+    except OverflowError:
+        raise ValueError(f"numeric overflow while computing directional medians for '{ctx}'")
+    for chk_name, chk_val in (
+        ("a_median_ms", raw_a_med),
+        ("b_median_ms", raw_b_med),
+        ("delta_median_ms", raw_delta_med),
+        ("delta_median_pct", raw_delta_pct),
+    ):
+        if chk_val is not None and not math.isfinite(chk_val):
+            raise ValueError(f"non-finite {chk_name} (overflow) for '{ctx}'")
+    regressed = delta_med_dec > thresh_dec
+    summary = {
+        "count": len(a_vals),
+        "a_median_ms": round(raw_a_med, 4),
+        "b_median_ms": round(raw_b_med, 4),
+        "delta_median_ms": round(raw_delta_med, 4),
+        "delta_median_pct": round(raw_delta_pct, 2) if raw_delta_pct is not None else None,
+        "status": "FAIL" if regressed else "PASS",
+    }
+    return summary, delta_med_dec, regressed
+
+
 def summarize_coldstart_ab(raw_data, threshold_ms_override=None):
     if not isinstance(raw_data, dict):
         raise ValueError("ab-summary input must be a JSON object")
@@ -1991,17 +2051,20 @@ def summarize_coldstart_ab(raw_data, threshold_ms_override=None):
 
     forward_count = 0
     reverse_count = 0
+    undirected_count = 0
+    pair_dirs = []
     seen_metrics = set()
     for idx, pair in enumerate(pairs):
         if not isinstance(pair, dict):
             raise ValueError(f"pairs[{idx}] must be an object")
-        order = pair.get("order")
-        if order == "forward":
+        direction = _parse_pair_direction(pair, idx)
+        pair_dirs.append(direction)
+        if direction == "forward":
             forward_count += 1
-        elif order == "reverse":
+        elif direction == "reverse":
             reverse_count += 1
         else:
-            raise ValueError(f"pairs[{idx}].order must be 'forward' or 'reverse', got {order!r}")
+            undirected_count += 1
         for side in ("a", "b"):
             side_obj = pair.get(side)
             if not isinstance(side_obj, dict):
@@ -2010,33 +2073,53 @@ def summarize_coldstart_ab(raw_data, threshold_ms_override=None):
                 if mk in side_obj:
                     seen_metrics.add(mk)
 
-    if forward_count == 0 or reverse_count == 0:
+    has_directions = (forward_count + reverse_count) > 0
+    if has_directions and undirected_count > 0:
         raise ValueError(
-            f"bidirectional samples required: got forward={forward_count}, reverse={reverse_count}"
+            f"mixed directed and undirected pairs: forward={forward_count}, reverse={reverse_count}, undirected={undirected_count}"
         )
-    if forward_count != reverse_count:
-        raise ValueError(
-            f"unbalanced bidirectional pair counts: forward={forward_count} != reverse={reverse_count}"
-        )
+    if has_directions:
+        if forward_count == 0 or reverse_count == 0:
+            raise ValueError(
+                f"bidirectional samples required: got forward={forward_count}, reverse={reverse_count}"
+            )
+        if forward_count != reverse_count:
+            raise ValueError(
+                f"unbalanced bidirectional pair counts: forward={forward_count} != reverse={reverse_count}"
+            )
     if not seen_metrics:
         raise ValueError(f"no supported metrics found (expected at least one of {', '.join(AB_METRICS)})")
 
     ordered_metrics = [m for m in AB_METRICS if m in seen_metrics]
     metrics_out = {}
+    report_alerts = []
+    any_reversal = False
     all_pass = True
+    thresh_dec = Decimal(str(threshold_ms))
     for mk in ordered_metrics:
         a_vals = []
         b_vals = []
+        f_a_vals = []
+        f_b_vals = []
+        r_a_vals = []
+        r_b_vals = []
         for idx, pair in enumerate(pairs):
-            a_vals.append(_extract_finite_nonneg_float(pair["a"], mk, f"pairs[{idx}].a"))
-            b_vals.append(_extract_finite_nonneg_float(pair["b"], mk, f"pairs[{idx}].b"))
+            av = _extract_finite_nonneg_float(pair["a"], mk, f"pairs[{idx}].a")
+            bv = _extract_finite_nonneg_float(pair["b"], mk, f"pairs[{idx}].b")
+            a_vals.append(av)
+            b_vals.append(bv)
+            if pair_dirs[idx] == "forward":
+                f_a_vals.append(av)
+                f_b_vals.append(bv)
+            elif pair_dirs[idx] == "reverse":
+                r_a_vals.append(av)
+                r_b_vals.append(bv)
         a_raw_st = _sample_stats(a_vals)
         b_raw_st = _sample_stats(b_vals)
         try:
             a_med_dec = _exact_median_decimal(a_vals)
             b_med_dec = _exact_median_decimal(b_vals)
             delta_med_dec = b_med_dec - a_med_dec
-            thresh_dec = Decimal(str(threshold_ms))
             raw_delta_med = float(delta_med_dec)
             raw_delta_mean = b_raw_st["mean_ms"] - a_raw_st["mean_ms"]
             raw_delta_med_pct = (
@@ -2055,10 +2138,61 @@ def summarize_coldstart_ab(raw_data, threshold_ms_override=None):
         ):
             if chk_val is not None and not math.isfinite(chk_val):
                 raise ValueError(f"non-finite {chk_name} (overflow) for '{mk}'")
-        passed = delta_med_dec <= thresh_dec
+        combined_passed = delta_med_dec <= thresh_dec
+        combined_summary = {
+            "count": len(a_vals),
+            "a_median_ms": round(float(a_med_dec), 4),
+            "b_median_ms": round(float(b_med_dec), 4),
+            "delta_median_ms": round(raw_delta_med, 4),
+            "delta_median_pct": round(raw_delta_med_pct, 2) if raw_delta_med_pct is not None else None,
+            "status": "PASS" if combined_passed else "FAIL",
+        }
+        metric_alerts = []
+        direction_reversal = False
+        directions_obj = None
+        if has_directions:
+            f_summary, f_delta_dec, f_regressed = _direction_median_summary(
+                f_a_vals, f_b_vals, thresh_dec, f"{mk}:forward"
+            )
+            r_summary, r_delta_dec, r_regressed = _direction_median_summary(
+                r_a_vals, r_b_vals, thresh_dec, f"{mk}:reverse"
+            )
+            opposite_sign = (f_delta_dec > 0 and r_delta_dec < 0) or (f_delta_dec < 0 and r_delta_dec > 0)
+            direction_reversal = opposite_sign and abs(f_delta_dec) > thresh_dec and abs(r_delta_dec) > thresh_dec
+            if direction_reversal:
+                any_reversal = True
+                metric_alerts.append("DIRECTION_REVERSAL")
+                f_pct = f" ({f_summary['delta_median_pct']:+.2f}%)" if f_summary["delta_median_pct"] is not None else ""
+                r_pct = f" ({r_summary['delta_median_pct']:+.2f}%)" if r_summary["delta_median_pct"] is not None else ""
+                c_pct = f" ({combined_summary['delta_median_pct']:+.2f}%)" if combined_summary["delta_median_pct"] is not None else ""
+                report_alerts.append(
+                    f"DIRECTION_REVERSAL on {mk}: "
+                    f"forward={f_summary['delta_median_ms']:+.1f}ms{f_pct}, "
+                    f"reverse={r_summary['delta_median_ms']:+.1f}ms{r_pct}, "
+                    f"combined={combined_summary['delta_median_ms']:+.1f}ms{c_pct} "
+                    f"(threshold={threshold_ms:.1f}ms)"
+                )
+            if f_regressed:
+                metric_alerts.append("FORWARD_REGRESSION")
+                report_alerts.append(
+                    f"FORWARD_REGRESSION on {mk}: forward={f_summary['delta_median_ms']:+.1f}ms > {threshold_ms:.1f}ms"
+                )
+            if r_regressed:
+                metric_alerts.append("REVERSE_REGRESSION")
+                report_alerts.append(
+                    f"REVERSE_REGRESSION on {mk}: reverse={r_summary['delta_median_ms']:+.1f}ms > {threshold_ms:.1f}ms"
+                )
+            directions_obj = {
+                "forward": f_summary,
+                "reverse": r_summary,
+                "combined": combined_summary,
+            }
+            passed = combined_passed and (not direction_reversal) and (not f_regressed) and (not r_regressed)
+        else:
+            passed = combined_passed
         if not passed:
             all_pass = False
-        metrics_out[mk] = {
+        metric_entry = {
             "a_raw_ms": a_vals,
             "b_raw_ms": b_vals,
             "a": _round_stats_for_output(a_raw_st),
@@ -2068,11 +2202,24 @@ def summarize_coldstart_ab(raw_data, threshold_ms_override=None):
             "delta_mean_ms": round(raw_delta_mean, 4),
             "delta_mean_pct": round(raw_delta_mean_pct, 2) if raw_delta_mean_pct is not None else None,
             "threshold_ms": threshold_ms,
+            "combined": combined_summary,
+            "direction_reversal": direction_reversal,
+            "alerts": metric_alerts,
             "status": "PASS" if passed else "FAIL",
         }
+        if directions_obj is not None:
+            metric_entry["directions"] = directions_obj
+        metrics_out[mk] = metric_entry
 
     meta_a = raw_data.get("a") if isinstance(raw_data.get("a"), dict) else {}
     meta_b = raw_data.get("b") if isinstance(raw_data.get("b"), dict) else {}
+    pair_counts = {
+        "forward": forward_count,
+        "reverse": reverse_count,
+        "total": len(pairs),
+    }
+    if not has_directions:
+        pair_counts["undirected"] = undirected_count
     return {
         "platform": raw_data.get("platform"),
         "ime": raw_data.get("ime"),
@@ -2086,22 +2233,25 @@ def summarize_coldstart_ab(raw_data, threshold_ms_override=None):
             "sha": meta_b.get("sha"),
             "log_path": meta_b.get("log_path"),
         },
-        "pair_counts": {
-            "forward": forward_count,
-            "reverse": reverse_count,
-            "total": len(pairs),
-        },
+        "pair_counts": pair_counts,
         "threshold_ms": threshold_ms,
+        "direction_reversal": any_reversal,
+        "alerts": report_alerts,
         "verdict": "PASS" if all_pass else "FAIL",
         "metrics": metrics_out,
     }
 
 
 def format_coldstart_ab_table(report):
+    pc = report["pair_counts"]
+    if pc.get("undirected"):
+        pairs_label = f"{pc['total']} (undirected)"
+    else:
+        pairs_label = f"{pc['forward']}F+{pc['reverse']}R={pc['total']}"
     lines = [
         f"Cold-start A/B Summary [{report['verdict']}] "
         f"(platform={report.get('platform') or 'unknown'}, "
-        f"pairs={report['pair_counts']['forward']}F+{report['pair_counts']['reverse']}R={report['pair_counts']['total']}, "
+        f"pairs={pairs_label}, "
         f"threshold<={report['threshold_ms']:.1f}ms)",
         f"  A ({report['a'].get('label')}): sha={report['a'].get('sha') or '-'} log={report['a'].get('log_path') or '-'}",
         f"  B ({report['b'].get('label')}): sha={report['b'].get('sha') or '-'} log={report['b'].get('log_path') or '-'}",
@@ -2121,7 +2271,24 @@ def format_coldstart_ab_table(report):
         a_col = f"{a_s['median_ms']:.1f} ({a_s['mean_ms']:.1f} +/- {a_s['sd_ms']:.1f})"
         b_col = f"{b_s['median_ms']:.1f} ({b_s['mean_ms']:.1f} +/- {b_s['sd_ms']:.1f})"
         d_col = f"{m['delta_median_ms']:+.1f} ms ({pct_s})"
-        lines.append(f"  {mk:<18} | {a_col:<25} | {b_col:<25} | {d_col:<22} | {m['status']}")
+        status_col = m["status"]
+        if m.get("alerts"):
+            status_col = f"{status_col} [{','.join(m['alerts'])}]"
+        lines.append(f"  {mk:<18} | {a_col:<25} | {b_col:<25} | {d_col:<22} | {status_col}")
+        dirs = m.get("directions")
+        if isinstance(dirs, dict):
+            for dir_key in ("forward", "reverse", "combined"):
+                ds = dirs.get(dir_key)
+                if not isinstance(ds, dict):
+                    continue
+                dpct_s = f"{ds['delta_median_pct']:+.2f}%" if ds["delta_median_pct"] is not None else "n/a"
+                label = f"  {dir_key} (n={ds['count']})"
+                da_col = f"{ds['a_median_ms']:.1f}"
+                db_col = f"{ds['b_median_ms']:.1f}"
+                dd_col = f"{ds['delta_median_ms']:+.1f} ms ({dpct_s})"
+                lines.append(f"  {label:<18} | {da_col:<25} | {db_col:<25} | {dd_col:<22} | {ds['status']}")
+    for alert in report.get("alerts") or []:
+        lines.append(f"  ALERT: {alert}")
     return "\n".join(lines)
 
 
@@ -2347,7 +2514,69 @@ def run_ime_and_ab_self_tests():
     assert m_req["status"] == "PASS"
     table_text = format_coldstart_ab_table(rep_pass)
     assert "PASS" in table_text and "first_request_ms" in table_text and "first_visible_ms" in table_text
-    print("[self-test] PASS ab-summary (5x5-pass): median/mean/SD/pct and <=50ms PASS verified")
+    assert "forward (n=5)" in table_text and "reverse (n=5)" in table_text and "combined (n=10)" in table_text
+    assert m_req["directions"]["forward"]["delta_median_ms"] == 10.0
+    assert m_req["directions"]["reverse"]["delta_median_ms"] == 10.0
+    assert m_req["directions"]["combined"]["delta_median_ms"] == 10.0
+    assert rep_pass["direction_reversal"] is False and rep_pass["alerts"] == []
+    print("[self-test] PASS ab-summary (5x5-pass): median/mean/SD/pct, per-direction forward/reverse/combined, and <=50ms PASS verified")
+
+    # Direction reversal (Simpson's paradox: forward -2000ms, reverse +4000ms, combined +100ms)
+    rev_payload = {
+        "platform": "android",
+        "pairs": [
+            {"direction": "baseline-first", "a": {"first_request_ms": 5000.0}, "b": {"first_request_ms": 2900.0}},
+            {"direction": "baseline-first", "a": {"first_request_ms": 5000.0}, "b": {"first_request_ms": 3000.0}},
+            {"direction": "baseline-first", "a": {"first_request_ms": 5000.0}, "b": {"first_request_ms": 4200.0}},
+            {"direction": "candidate-first", "a": {"first_request_ms": 5000.0}, "b": {"first_request_ms": 6000.0}},
+            {"direction": "candidate-first", "a": {"first_request_ms": 5000.0}, "b": {"first_request_ms": 9000.0}},
+            {"direction": "candidate-first", "a": {"first_request_ms": 5000.0}, "b": {"first_request_ms": 9100.0}},
+        ],
+    }
+    rep_rev = summarize_coldstart_ab(rev_payload)
+    m_rev = rep_rev["metrics"]["first_request_ms"]
+    assert rep_rev["verdict"] == "FAIL" and rep_rev["direction_reversal"] is True, rep_rev
+    assert "DIRECTION_REVERSAL" in m_rev["alerts"], m_rev
+    assert m_rev["directions"]["forward"]["delta_median_ms"] == -2000.0, m_rev
+    assert m_rev["directions"]["reverse"]["delta_median_ms"] == 4000.0, m_rev
+    assert m_rev["directions"]["combined"]["delta_median_ms"] == 100.0, m_rev
+    rev_table = format_coldstart_ab_table(rep_rev)
+    assert "DIRECTION_REVERSAL" in rev_table and "forward (n=3)" in rev_table and "reverse (n=3)" in rev_table and "combined (n=6)" in rev_table
+    # Even when combined (+100ms) is under a looser threshold (200ms), direction reversal still fails
+    rep_rev_loose = summarize_coldstart_ab(rev_payload, threshold_ms_override=200.0)
+    assert rep_rev_loose["verdict"] == "FAIL" and rep_rev_loose["direction_reversal"] is True, rep_rev_loose
+    assert rep_rev_loose["metrics"]["first_request_ms"]["combined"]["status"] == "PASS"
+    print("[self-test] PASS ab-summary (direction-reversal): forward=-2000ms, reverse=+4000ms, combined=+100ms flagged DIRECTION_REVERSAL and FAIL")
+
+    # Single-direction regression masked by combined median (forward +10ms, reverse +80ms, combined +45ms <= 50ms)
+    rep_one_dir = summarize_coldstart_ab(
+        {
+            "pairs": [
+                {"phase": "forward", "a": {"first_request_ms": 400.0}, "b": {"first_request_ms": 410.0}},
+                {"phase": "reverse", "a": {"first_request_ms": 400.0}, "b": {"first_request_ms": 480.0}},
+            ]
+        }
+    )
+    m_one_dir = rep_one_dir["metrics"]["first_request_ms"]
+    assert rep_one_dir["verdict"] == "FAIL" and m_one_dir["combined"]["status"] == "PASS", rep_one_dir
+    assert "REVERSE_REGRESSION" in m_one_dir["alerts"] and m_one_dir["directions"]["reverse"]["status"] == "FAIL", m_one_dir
+    print("[self-test] PASS ab-summary (single-direction-regression): combined=+45ms PASS but reverse=+80ms flagged REVERSE_REGRESSION and FAIL")
+
+    # Legacy undirected input (no order/direction/phase field) remains backward compatible
+    rep_legacy = summarize_coldstart_ab(
+        {
+            "platform": "ios",
+            "pairs": [
+                {"a": {"first_request_ms": 400.0}, "b": {"first_request_ms": 410.0}},
+                {"a": {"first_request_ms": 420.0}, "b": {"first_request_ms": 430.0}},
+            ],
+        }
+    )
+    assert rep_legacy["verdict"] == "PASS" and rep_legacy["direction_reversal"] is False, rep_legacy
+    assert rep_legacy["pair_counts"]["undirected"] == 2 and "directions" not in rep_legacy["metrics"]["first_request_ms"], rep_legacy
+    legacy_table = format_coldstart_ab_table(rep_legacy)
+    assert "undirected" in legacy_table and "forward (n=" not in legacy_table
+    print("[self-test] PASS ab-summary (legacy-undirected): no direction field handled cleanly with combined median only")
 
     # Boundary PASS (delta_median == 50.0 ms)
     b_req_bound = [x + 50 for x in a_req]
@@ -2442,6 +2671,15 @@ def run_ime_and_ab_self_tests():
                 "pairs": [
                     {"order": "forward", "a": {"first_request_ms": True}, "b": {"first_request_ms": 105}},
                     {"order": "reverse", "a": {"first_request_ms": 100}, "b": {"first_request_ms": 105}},
+                ]
+            },
+        ),
+        (
+            "mixed-directed-undirected",
+            {
+                "pairs": [
+                    {"order": "forward", "a": {"first_request_ms": 100}, "b": {"first_request_ms": 105}},
+                    {"a": {"first_request_ms": 100}, "b": {"first_request_ms": 105}},
                 ]
             },
         ),
@@ -3921,10 +4159,38 @@ JSON
   ]
 }
 JSON
-  bash "$0" --ab-summary "$ab_pass_json" --ab-json-out "$ab_out_json" >/dev/null
-  bash "$0" --ab-summary - --ab-format json < "$ab_pass_json" | python3 -c 'import json, sys; d=json.load(sys.stdin); assert d["verdict"]=="PASS"'
-  local ab_fail_rc=0
+  local ab_rev_json="$ab_td/reversal.json"
+  local ab_legacy_json="$ab_td/legacy.json"
+  local ab_pass_table="$ab_td/pass.txt"
+  local ab_rev_out="$ab_td/reversal.txt"
+  cat > "$ab_rev_json" <<'JSON'
+{
+  "platform": "android",
+  "pairs": [
+    {"order": "forward", "a": {"first_request_ms": 5000}, "b": {"first_request_ms": 2900}},
+    {"order": "forward", "a": {"first_request_ms": 5000}, "b": {"first_request_ms": 3000}},
+    {"order": "forward", "a": {"first_request_ms": 5000}, "b": {"first_request_ms": 4200}},
+    {"order": "reverse", "a": {"first_request_ms": 5000}, "b": {"first_request_ms": 6000}},
+    {"order": "reverse", "a": {"first_request_ms": 5000}, "b": {"first_request_ms": 9000}},
+    {"order": "reverse", "a": {"first_request_ms": 5000}, "b": {"first_request_ms": 9100}}
+  ]
+}
+JSON
+  cat > "$ab_legacy_json" <<'JSON'
+{
+  "platform": "ios",
+  "pairs": [
+    {"a": {"first_request_ms": 400}, "b": {"first_request_ms": 410}},
+    {"a": {"first_request_ms": 420}, "b": {"first_request_ms": 430}}
+  ]
+}
+JSON
+  bash "$0" --ab-summary "$ab_pass_json" --ab-format table --ab-json-out "$ab_out_json" > "$ab_pass_table"
+  bash "$0" --ab-summary - --ab-format json < "$ab_pass_json" | python3 -c 'import json, sys; d=json.load(sys.stdin); dirs=d["metrics"]["first_request_ms"]["directions"]; assert d["verdict"]=="PASS" and set(dirs)=={"forward","reverse","combined"}'
+  bash "$0" --ab-summary "$ab_legacy_json" --ab-format json | python3 -c 'import json, sys; d=json.load(sys.stdin); assert d["verdict"]=="PASS" and "directions" not in d["metrics"]["first_request_ms"]'
+  local ab_fail_rc=0 ab_rev_rc=0
   bash "$0" --ab-summary "$ab_fail_json" --ab-format json >/dev/null 2>&1 || ab_fail_rc=$?
+  bash "$0" --ab-summary "$ab_rev_json" --ab-format both > "$ab_rev_out" 2>&1 || ab_rev_rc=$?
   local ab_bad_spec_rc=0
   bash "$0" --coldstart-ab-spec 3 --ab-threshold-ms nan >/dev/null 2>&1 || ab_bad_spec_rc=$?
   local ab_empty_sum_rc=0 ab_empty_spec_rc=0
@@ -3933,15 +4199,18 @@ JSON
   local ab_dir_err="$ab_td/dir-out.err"
   local ab_dir_rc=0
   bash "$0" --ab-summary "$ab_pass_json" --ab-json-out "$ab_td" >/dev/null 2>"$ab_dir_err" || ab_dir_rc=$?
-  if [ "$ab_fail_rc" -eq 0 ] || [ ! -s "$ab_out_json" ] || [ "$ab_bad_spec_rc" -eq 0 ] || \
+  if [ "$ab_fail_rc" -eq 0 ] || [ "$ab_rev_rc" -eq 0 ] || \
+     ! grep -q "forward (n=1)" "$ab_pass_table" || ! grep -q "reverse (n=1)" "$ab_pass_table" || ! grep -q "combined (n=2)" "$ab_pass_table" || \
+     ! grep -q "DIRECTION_REVERSAL" "$ab_rev_out" || \
+     [ ! -s "$ab_out_json" ] || [ "$ab_bad_spec_rc" -eq 0 ] || \
      [ "$ab_empty_sum_rc" -eq 0 ] || [ "$ab_empty_spec_rc" -eq 0 ] || \
      [ "$ab_dir_rc" -eq 0 ] || grep -q "Traceback" "$ab_dir_err"; then
     rm -rf "$ab_td"
-    echo "ERROR: --ab-summary CLI verification failed (fail_rc=$ab_fail_rc bad_spec_rc=$ab_bad_spec_rc empty_sum_rc=$ab_empty_sum_rc empty_spec_rc=$ab_empty_spec_rc dir_rc=$ab_dir_rc)" >&2
+    echo "ERROR: --ab-summary CLI verification failed (fail_rc=$ab_fail_rc rev_rc=$ab_rev_rc bad_spec_rc=$ab_bad_spec_rc empty_sum_rc=$ab_empty_sum_rc empty_spec_rc=$ab_empty_spec_rc dir_rc=$ab_dir_rc)" >&2
     exit 1
   fi
   rm -rf "$ab_td"
-  echo "[self-test] PASS shell (ab-summary-and-spec-cli): --coldstart-ab-spec, stdin/file --ab-summary, invalid/empty threshold, and dir-write error verified"
+  echo "[self-test] PASS shell (ab-summary-and-spec-cli): --coldstart-ab-spec, stdin/file --ab-summary, per-direction table, DIRECTION_REVERSAL fail, legacy undirected, invalid/empty threshold, and dir-write error verified"
 }
 
 run_rounds() {
