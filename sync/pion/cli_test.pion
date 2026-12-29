@@ -1,5 +1,6 @@
 ///| Unit tests for zan-sync CLI helpers (flag parsing, keyring slot naming, path helpers, diag log).
 
+import "crypto"
 import "dal"
 import "fetch"
 import "fs"
@@ -187,6 +188,59 @@ test "upload_checkpoint_logs_non_pii_error_when_state_unwritable" (w : World) {
   assert(!log_raw.contains("lin@example.com") && !log_raw.contains("meta.json"), "checkpoint diag log contains zero PII or paths")
   let _ = fs::remove_dir(w, state_path)
   let _ = remove_optional_file(w, sync_path(cfg, "sync.log"))
+  let _ = fs::remove_dir(w, pdir)
+  let _ = fs::remove_dir(w, path_parent(pdir))
+  let _ = fs::remove_dir(w, path_parent(path_parent(pdir)))
+  let _ = fs::remove_dir(w, base)
+}
+
+test "avatar_status_resolution_account_isolation_and_clear" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-avatar-test-" + suffix)
+  let cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, profile: "default" }
+  let png = Bytes::new(9)
+  png[0] = b'\x89'
+  png[1] = b'P'
+  png[2] = b'N'
+  png[3] = b'G'
+  png[4] = b'\r'
+  png[5] = b'\n'
+  png[6] = b'\x1a'
+  png[7] = b'\n'
+  png[8] = b'\x01'
+  let sha = crypto::sha256_hex(png)
+
+  // Missing files -> (None, None)
+  let (f0, h0) = resolve_valid_avatar_for_status(w, cfg, "lin@example.com")
+  assert(f0.is_none() && h0.is_none(), "missing avatar yields None")
+
+  // Meta without avatar.img -> (None, None)
+  let meta = zan_sync_core::AvatarMeta::{
+    account_email: "Lin@Example.com",
+    photo_link: "https://lh3.googleusercontent.com/a/1",
+    etag: Some("\"e1\""),
+    sha256: sha,
+    content_type: "image/png",
+  }
+  assert(atomic_write_text(w, avatar_meta_path(cfg), zan_sync_core::stringify_avatar_meta(meta) + "\n").is_ok(), "write avatar_meta.json")
+  let (f1, h1) = resolve_valid_avatar_for_status(w, cfg, "lin@example.com")
+  assert(f1.is_none() && h1.is_none(), "meta without avatar.img yields None")
+
+  // Both present -> matches case-insensitively, rejects different account
+  assert(atomic_write_bytes(w, avatar_file_path(cfg), png).is_ok(), "write avatar.img")
+  let (f2, h2) = resolve_valid_avatar_for_status(w, cfg, "lin@example.com")
+  assert(f2 == Some("avatar.img") && h2 == Some(sha), "valid avatar resolves for matching account")
+  let (f3, h3) = resolve_valid_avatar_for_status(w, cfg, "other@example.com")
+  assert(f3.is_none() && h3.is_none(), "different account never sees previous account avatar")
+
+  // Clear deletes both files
+  assert(clear_avatar_cache(w, cfg).is_ok(), "clear_avatar_cache succeeds")
+  let (f4, h4) = resolve_valid_avatar_for_status(w, cfg, "lin@example.com")
+  assert(f4.is_none() && h4.is_none(), "cleared avatar yields None")
+  assert(stat_file_exists(w, avatar_file_path(cfg)) == Ok(false), "avatar.img deleted")
+  assert(stat_file_exists(w, avatar_meta_path(cfg)) == Ok(false), "avatar_meta.json deleted")
+
+  let pdir = path_parent(avatar_file_path(cfg))
   let _ = fs::remove_dir(w, pdir)
   let _ = fs::remove_dir(w, path_parent(pdir))
   let _ = fs::remove_dir(w, path_parent(path_parent(pdir)))

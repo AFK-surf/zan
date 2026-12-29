@@ -1157,16 +1157,16 @@ fn parse_retry_after_ms(headers : Array[seep_webdav::HttpHeader]) -> Option[Int6
 }
 
 ///| Fetch Drive `/about` through `call_drive` so 401 auto-refreshes and 429/5xx persists Retry-After.
-fn fetch_about_email_via_drive(sess : SyncSession) -> Result[String, DriveCallErr] {
+fn fetch_about_user_via_drive(sess : SyncSession) -> Result[zan_sync_core::DriveAboutUser, DriveCallErr] {
   call_drive(
     sess,
     fn(g) {
       let mut end = g.api_base.length()
       while end > 0 && g.api_base.code_unit_at(end - 1) == 47 { end = end - 1 }
-      let url = g.api_base.slice(0, end) + "/about?fields=user(emailAddress,displayName)"
+      let url = g.api_base.slice(0, end) + zan_sync_core::DRIVE_ABOUT_FIELDS_QUERY
       Ok(seep_webdav::HttpRequestSpec::{
         method: "GET",
-        path: "/about?fields=user(emailAddress,displayName)",
+        path: zan_sync_core::DRIVE_ABOUT_FIELDS_QUERY,
         url,
         headers: [seep_webdav::HttpHeader::new("Authorization", "Bearer " + g.access_token)],
         body: Bytes::new(0),
@@ -1178,20 +1178,20 @@ fn fetch_about_email_via_drive(sess : SyncSession) -> Result[String, DriveCallEr
       if r.status == 429 { return Err(dal::DalError::RateLimited(429, parse_retry_after_ms(r.headers), "Drive /about rate limited")) }
       if r.status >= 500 { return Err(dal::DalError::ServerError(r.status, parse_retry_after_ms(r.headers), "Drive /about server error")) }
       if r.status != 200 { return Err(dal::DalError::InvalidResponse("Drive /about HTTP " + r.status.to_string())) }
-      let fields = match zan_sync_core::parse_obj(r.body.to_string(), "about") {
-        Ok(f) => f
-        Err(e) => return Err(dal::DalError::InvalidResponse(e))
-      }
-      match zan_sync_core::j_get(fields, "user") {
-        Some(json::JsonValue::JObj(uf)) =>
-        match zan_sync_core::j_get_str(uf, "emailAddress") {
-          Some(e) if e.length() > 0 => Ok(e)
-          _ => Err(dal::DalError::InvalidResponse("Drive /about missing user.emailAddress"))
-        }
-        _ => Err(dal::DalError::InvalidResponse("Drive /about missing user"))
+      match zan_sync_core::parse_drive_about_user(r.body.to_string()) {
+        Ok(u) if u.email is Some(e) && e.length() > 0 => Ok(u)
+        Ok(_) => Err(dal::DalError::InvalidResponse("Drive /about missing user.emailAddress"))
+        Err(e) => Err(dal::DalError::InvalidResponse(e))
       }
     },
   )
+}
+
+fn fetch_about_photo_link_best_effort(sess : SyncSession) -> Option[String] {
+  match fetch_drive_about_user(sess.w, sess.cfg.api_base, sess_tokens(sess).access_token, timeout_ms=AVATAR_FETCH_TIMEOUT_MS) {
+    Some(u) => u.photo_link
+    None => None
+  }
 }
 
 ///| Unified account-binding verification shared by `sync` and `delete-remote`.
@@ -1201,9 +1201,12 @@ fn verify_account_binding(
   cfg : SyncCliConfig,
   st : zan_sync_core::SyncStateDoc,
   inbox_exists : Bool,
-) -> Result[zan_sync_core::SyncStateDoc, String] {
+) -> Result[(zan_sync_core::SyncStateDoc, Option[String]), String] {
+  let mut about_photo_link : Option[String] = None
   if sess_email(sess).is_none() {
-    let em = try_drive(sess, cfg, st, fetch_about_email_via_drive(sess), stage="account_bind")?
+    let about = try_drive(sess, cfg, st, fetch_about_user_via_drive(sess), stage="account_bind")?
+    about_photo_link = about.photo_link
+    let em = about.email.unwrap_or("")
     let updated_tok = zan_sync_core::OAuthTokens::{ ..sess_tokens(sess), account_email: Some(em) }
     sess_set_tokens(sess, updated_tok)
     if save_keyring_tokens(sess.w, cfg, updated_tok) is Err(e) {
@@ -1220,19 +1223,19 @@ fn verify_account_binding(
       None => return Err(fail_local(sess.w, cfg, st, None, "existing local sync data has unknown account identity; clear local cache or use a separate --profile", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       Some(bound) if !emails_equal_ci(bound, cur_email) =>
       return Err(fail_local(sess.w, cfg, st, sess_email(sess), "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
-      Some(_) => return Ok(st)
+      Some(_) => return Ok((st, about_photo_link))
     }
   }
   match st.account_email {
     Some(bound) if !emails_equal_ci(bound, cur_email) =>
     Err(fail_local(sess.w, cfg, st, sess_email(sess), "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
-    Some(_) => Ok(st)
+    Some(_) => Ok((st, about_photo_link))
     None => {
       let bound_st = zan_sync_core::SyncStateDoc::{ ..st, account_email: Some(cur_email) }
       if save_state_file(sess.w, cfg, bound_st) is Err(e) {
         return Err(fail_local(sess.w, cfg, st, sess_email(sess), e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       }
-      Ok(bound_st)
+      Ok((bound_st, about_photo_link))
     }
   }
 }
@@ -1414,6 +1417,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         }
         st = cleared
       }
+      let _ = clear_avatar_cache(w, cfg)
       let out = write_status(w, cfg, st, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)?
       log_sync_event(w, cfg, "sync", "keyring", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
       return Ok(zan_sync_core::stringify_status(out) + "\n")
@@ -1462,7 +1466,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   let sess = new_sync_session(w, cfg, "sync", start_mono, tokens, refreshed)
-  st = verify_account_binding(sess, cfg, st, inbox_exists)?
+  let (bound_st, init_photo_link) = verify_account_binding(sess, cfg, st, inbox_exists)?
+  st = bound_st
+  let mut about_photo_link = init_photo_link
 
   let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Syncing, zan_sync_core::status_message_syncing(), sess_email(sess), 0L)?
 
@@ -1778,7 +1784,19 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   if save_state_file(w, cfg, committed) is Err(e) {
     return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
-  let final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess_email(sess), 0L)?
+  let mut final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess_email(sess), 0L)?
+  if sess_email(sess) is Some(cur_email) && cur_email.length() > 0 {
+    if about_photo_link.is_none() {
+      about_photo_link = fetch_about_photo_link_best_effort(sess)
+    }
+    refresh_avatar_swr(w, cfg, "sync", cur_email, about_photo_link)
+    let (af, ah) = resolve_valid_avatar_for_status(w, cfg, cur_email)
+    if af != final_st.avatar_file || ah != final_st.avatar_sha256 {
+      if write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess_email(sess), 0L) is Ok(updated_st) {
+        final_st = updated_st
+      }
+    }
+  }
   log_sync_event(w, cfg, "sync", "done", DiagOutcome::Ok, http=200, count=paths.length(), dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
   Ok(zan_sync_core::stringify_status(final_st) + "\n")
 }
@@ -1830,9 +1848,11 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   let inbox_path = sync_path(cfg, "inbox.json")
   let inbox_exists = stat_file_exists(w, inbox_path)?
   let sess = new_sync_session(w, cfg, "delete-remote", start_mono, tokens, refreshed)
-  st = verify_account_binding(sess, cfg, st, inbox_exists)?
+  let (bound_st, _) = verify_account_binding(sess, cfg, st, inbox_exists)?
+  st = bound_st
   if cfg.expected_email is Some(exp) {
-    let live_email = try_drive(sess, cfg, st, fetch_about_email_via_drive(sess), stage="account_bind")?
+    let live_about = try_drive(sess, cfg, st, fetch_about_user_via_drive(sess), stage="account_bind")?
+    let live_email = live_about.email.unwrap_or("")
     if live_email.length() == 0 || !emails_equal_ci(live_email, exp) {
       return Err(fail_account_changed(w, cfg, st, start_mono))
     }
@@ -1862,6 +1882,10 @@ fn finalize_delete_remote_local_cleanup(
     Ok(_) => None
     Err(e) => Some(e)
   }
+  let avatar_err = match clear_avatar_cache(w, cfg) {
+    Ok(_) => None
+    Err(e) => Some(e)
+  }
   // Preserve account_email on reset state.json so a subsequent different-account login still parks
   // the retained outbox.json, while the same account can re-login even if inbox cleanup failed.
   let reset = zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(st.device_id), account_email: st.account_email }
@@ -1877,6 +1901,10 @@ fn finalize_delete_remote_local_cleanup(
   if inbox_err is Some(ie) {
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to remove inbox.json: " + ie)
+  }
+  if avatar_err is Some(ae) {
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
+    return Err("remote data deleted and signed out, but failed to clean avatar cache: " + ae)
   }
   if state_err is Some(se) {
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))

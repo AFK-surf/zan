@@ -8,6 +8,10 @@ import "url"
 pub let GOOGLE_AUTH_URL : String = "https://accounts.google.com/o/oauth2/v2/auth"
 pub let GOOGLE_TOKEN_URL : String = "https://oauth2.googleapis.com/token"
 pub let GOOGLE_DRIVE_APPDATA_SCOPE : String = "https://www.googleapis.com/auth/drive.appdata"
+pub let DRIVE_ABOUT_FIELDS_QUERY : String = "/about?fields=user(emailAddress,displayName,photoLink)"
+pub let AVATAR_FILE_NAME : String = "avatar.img"
+pub let AVATAR_META_FILE_NAME : String = "avatar_meta.json"
+pub let MAX_AVATAR_BYTES : Int = 524288
 
 #derive(Eq)
 pub enum SyncState { SignedOut; Syncing; Synced; PausedReauth; Error }
@@ -57,6 +61,8 @@ pub struct SyncStatus {
   pub pending_changes : Bool
   pub consecutive_failures : Int
   pub last_error_offline : Bool
+  pub avatar_file : Option[String]
+  pub avatar_sha256 : Option[String]
 }
 
 pub fn status_message_signed_out() -> String { "Sync is off" }
@@ -80,7 +86,7 @@ pub fn default_sync_status(device_id : String) -> SyncStatus {
   SyncStatus::{
     state: SyncState::SignedOut, message: status_message_signed_out(), account_email: None,
     last_sync_ms: 0L, next_retry_ms: 0L, device_id, pending_changes: false, consecutive_failures: 0,
-    last_error_offline: false,
+    last_error_offline: false, avatar_file: None, avatar_sha256: None,
   }
 }
 
@@ -95,6 +101,8 @@ pub fn status_to_json(st : SyncStatus) -> json::JsonValue {
   jf_i(f, "consecutive_failures", st.consecutive_failures.to_int64())
   jf_b(f, "last_error_offline", st.last_error_offline)
   if st.account_email is Some(email) && email.length() > 0 { jf_s(f, "account_email", email) }
+  if st.avatar_file is Some(af) && af.length() > 0 { jf_s(f, "avatar_file", af) }
+  if st.avatar_sha256 is Some(ah) && ah.length() > 0 { jf_s(f, "avatar_sha256", ah) }
   json::JsonValue::JObj(f)
 }
 
@@ -113,6 +121,8 @@ pub fn parse_status(raw : String) -> Result[SyncStatus, String] {
     pending_changes: opt_bool(f, "pending_changes", "status.json")?.unwrap_or(false),
     consecutive_failures: parse_non_neg_int_count(f, "consecutive_failures", "status.json")?,
     last_error_offline: opt_bool(f, "last_error_offline", "status.json")?.unwrap_or(false),
+    avatar_file: opt_null_str(f, "avatar_file", "status.json")?,
+    avatar_sha256: opt_null_str(f, "avatar_sha256", "status.json")?,
   })
 }
 
@@ -234,6 +244,227 @@ pub fn validate_endpoint_url(raw : String) -> Result[Bool, String] {
   let scheme = parsed.scheme()
   if scheme == "https" { return Ok(is_loopback) }
   Err("unsupported URL scheme: " + scheme)
+}
+
+pub struct DriveAboutUser {
+  pub email : Option[String]
+  pub photo_link : Option[String]
+}
+
+pub fn parse_drive_about_user(raw : String) -> Result[DriveAboutUser, String] {
+  let fields = parse_obj(raw, "about")?
+  match j_get(fields, "user") {
+    Some(json::JsonValue::JObj(uf)) => {
+      let email = match j_get_str(uf, "emailAddress") {
+        Some(e) if trim_ws(e).length() > 0 => Some(trim_ws(e))
+        _ => None
+      }
+      let photo_link = match j_get_str(uf, "photoLink") {
+        Some(p) if trim_ws(p).length() > 0 => Some(trim_ws(p))
+        _ => None
+      }
+      Ok(DriveAboutUser::{ email, photo_link })
+    }
+    _ => Err("Drive /about missing user")
+  }
+}
+
+pub fn is_valid_sha256_hex(s : String) -> Bool {
+  if s.length() != 64 { return false }
+  let bytes = s.to_bytes()
+  if bytes.length() != 64 { return false }
+  for i = 0; i < 64; i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+    if !ok { return false }
+  }
+  true
+}
+
+pub fn normalize_avatar_content_type(raw : Option[String]) -> Option[String] {
+  match raw {
+    None => None
+    Some(h) => {
+      let semi = h.index_of(";")
+      let head = if semi >= 0 { h.slice(0, semi) } else { h }
+      let mime = ascii_lower(trim_ws(head))
+      if mime == "image/png" { Some("image/png") }
+      else if mime == "image/jpeg" || mime == "image/jpg" { Some("image/jpeg") }
+      else if mime == "image/webp" { Some("image/webp") }
+      else { None }
+    }
+  }
+}
+
+pub fn avatar_bytes_match_content_type(mime : String, body : Bytes) -> Bool {
+  let n = body.length()
+  if mime == "image/png" {
+    return n >= 8 &&
+    (body[0].to_int() & 0xFF) == 0x89 &&
+    (body[1].to_int() & 0xFF) == 0x50 &&
+    (body[2].to_int() & 0xFF) == 0x4E &&
+    (body[3].to_int() & 0xFF) == 0x47 &&
+    (body[4].to_int() & 0xFF) == 0x0D &&
+    (body[5].to_int() & 0xFF) == 0x0A &&
+    (body[6].to_int() & 0xFF) == 0x1A &&
+    (body[7].to_int() & 0xFF) == 0x0A
+  }
+  if mime == "image/jpeg" {
+    return n >= 3 &&
+    (body[0].to_int() & 0xFF) == 0xFF &&
+    (body[1].to_int() & 0xFF) == 0xD8 &&
+    (body[2].to_int() & 0xFF) == 0xFF
+  }
+  if mime == "image/webp" {
+    return n >= 12 &&
+    (body[0].to_int() & 0xFF) == 0x52 &&
+    (body[1].to_int() & 0xFF) == 0x49 &&
+    (body[2].to_int() & 0xFF) == 0x46 &&
+    (body[3].to_int() & 0xFF) == 0x46 &&
+    (body[8].to_int() & 0xFF) == 0x57 &&
+    (body[9].to_int() & 0xFF) == 0x45 &&
+    (body[10].to_int() & 0xFF) == 0x42 &&
+    (body[11].to_int() & 0xFF) == 0x50
+  }
+  false
+}
+
+///| Validate avatar HTTP response Content-Type, byte size (1..512 KiB), and magic bytes.
+pub fn validate_avatar_image(content_type_header : Option[String], body : Bytes) -> Result[String, String] {
+  if body.length() <= 0 || body.length() > MAX_AVATAR_BYTES {
+    return Err("avatar image size out of range")
+  }
+  let mime = match normalize_avatar_content_type(content_type_header) {
+    Some(m) => m
+    None => return Err("unsupported avatar content-type")
+  }
+  if !avatar_bytes_match_content_type(mime, body) {
+    return Err("avatar image header does not match content-type")
+  }
+  Ok(mime)
+}
+
+fn is_valid_dns_prefix(prefix : String) -> Bool {
+  if prefix.length() == 0 { return false }
+  let bytes = prefix.to_bytes()
+  let mut prev_dot = true
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b == 46 {
+      if prev_dot { return false }
+      prev_dot = true
+    } else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 {
+      if b == 45 && prev_dot { return false }
+      prev_dot = false
+    } else {
+      return false
+    }
+  }
+  !prev_dot && (bytes[bytes.length() - 1].to_int() & 0xFF) != 45
+}
+
+fn is_allowed_google_avatar_host(host : String) -> Bool {
+  let h = ascii_lower(host)
+  let suffixes = [".googleusercontent.com", ".ggpht.com"]
+  for sfx in suffixes {
+    if h.ends_with(sfx) && h.length() > sfx.length() {
+      let prefix = h.slice(0, h.length() - sfx.length())
+      if is_valid_dns_prefix(prefix) { return true }
+    }
+  }
+  false
+}
+
+///| Strict SSRF-safe validator for Google account avatar URLs.
+///| Returns `Ok(is_loopback)`. Production only allows `https://` on Google avatar CDN hosts
+///| (`*.googleusercontent.com`, `*.ggpht.com`) without `@` / embedded credentials or non-443 ports.
+///| Plain `http://` numeric loopback (`127.0.0.1`, `[::1]`) is permitted ONLY when
+///| `allow_loopback` is true (loopback test mode).
+pub fn validate_avatar_url(raw : String, allow_loopback : Bool) -> Result[Bool, String] {
+  if raw.length() == 0 || raw.length() > 2048 {
+    return Err("avatar URL invalid length")
+  }
+  let bytes = raw.to_bytes()
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b <= 32 || b >= 127 || b == 64 || b == 35 || b == 92 {
+      return Err("avatar URL contains forbidden character")
+    }
+  }
+  if raw.starts_with("http://") {
+    if !allow_loopback { return Err("avatar URL must use https") }
+    let _ = validate_numeric_loopback_http(raw, true)?
+    return Ok(true)
+  }
+  let parsed = match url::Url::parse(raw) {
+    Ok(u) => u
+    Err(_) => return Err("invalid avatar URL")
+  }
+  if parsed.scheme() != "https" {
+    return Err("avatar URL must use https")
+  }
+  if parsed.username().length() > 0 || parsed.password().is_some() {
+    return Err("avatar URL must not contain credentials")
+  }
+  let host = match parsed.host() {
+    Some(h) => ascii_lower(url::host_to_string(h))
+    None => return Err("avatar URL missing host")
+  }
+  if allow_loopback && (host == "127.0.0.1" || host == "[::1]" || host == "::1") {
+    return Ok(true)
+  }
+  if parsed.port() is Some(p) && p != 443 {
+    return Err("avatar URL non-standard port rejected")
+  }
+  if !is_allowed_google_avatar_host(host) {
+    return Err("avatar URL host not in allowlist")
+  }
+  Ok(false)
+}
+
+pub struct AvatarMeta {
+  pub account_email : String
+  pub photo_link : String
+  pub etag : Option[String]
+  pub sha256 : String
+  pub content_type : String
+}
+
+pub fn avatar_meta_to_json(m : AvatarMeta) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "account_email", m.account_email)
+  jf_s(f, "photo_link", m.photo_link)
+  if m.etag is Some(et) && et.length() > 0 { jf_s(f, "etag", et) }
+  jf_s(f, "sha256", m.sha256)
+  jf_s(f, "content_type", m.content_type)
+  json::JsonValue::JObj(f)
+}
+
+pub fn stringify_avatar_meta(m : AvatarMeta) -> String { json::stringify(avatar_meta_to_json(m)) }
+
+pub fn parse_avatar_meta(raw : String) -> Result[AvatarMeta, String] {
+  let f = parse_obj(raw, "avatar_meta.json")?
+  let account_email = match opt_str(f, "account_email", "avatar_meta.json")? {
+    Some(e) if trim_ws(e).length() > 0 => trim_ws(e)
+    _ => return Err("avatar_meta.json missing account_email")
+  }
+  let photo_link = match opt_str(f, "photo_link", "avatar_meta.json")? {
+    Some(p) if trim_ws(p).length() > 0 => trim_ws(p)
+    _ => return Err("avatar_meta.json missing photo_link")
+  }
+  let sha256 = match opt_str(f, "sha256", "avatar_meta.json")? {
+    Some(h) if is_valid_sha256_hex(h) => h
+    _ => return Err("avatar_meta.json invalid sha256")
+  }
+  let content_type = match normalize_avatar_content_type(opt_str(f, "content_type", "avatar_meta.json")?) {
+    Some(ct) => ct
+    None => return Err("avatar_meta.json invalid content_type")
+  }
+  let etag = match opt_null_str(f, "etag", "avatar_meta.json")? {
+    Some(et) if trim_ws(et).length() > 0 => Some(trim_ws(et))
+    _ => None
+  }
+  Ok(AvatarMeta::{ account_email, photo_link, etag, sha256, content_type })
 }
 
 pub fn json_contains_secret_keys(jval : json::JsonValue) -> Bool {
