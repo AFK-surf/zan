@@ -1647,6 +1647,7 @@ VISIBLE_FLAG_RE = re.compile(r"\b(?:mVisible|visible)\s*=\s*(true|false)\b", re.
 DISPLAY_HEADER_RE = re.compile(r"^\s*Display(?::\s+mDisplayId=|\s+#?)(\d+)\b")
 DISPLAY_ID_FIELD_RE = re.compile(r"\b(?:mDisplayId|displayId)\s*=\s*(\d+)\b")
 WINDOW_HEADER_RE = re.compile(r"^\s*Window\s*(?:#\d+\s+)?Window\{([^\n}]*)\}")
+INSETS_TYPE_STATUS_RE = re.compile(r"\b(?:mType|type)\s*=\s*(?:statusBars|ITYPE_STATUS_BAR)\b")
 INPUT_SHOWN_RE = re.compile(r"\bmInputShown\s*=\s*(true|false)\b", re.IGNORECASE)
 
 
@@ -1823,16 +1824,44 @@ def parse_android_ime_top(window_dump, screen_w, screen_h, input_method_dump="")
     return None
 
 
-def compute_android_search_field_y(window_dump, screen_w, screen_h, input_method_dump=""):
+def android_search_dpi(screen_w, screen_h, density=None):
+    # The display's own density, or a 411pt-wide phone's where none is known.
+    short = min(int(screen_w), int(screen_h)) if screen_w is not None else int(screen_h)
+    return int(density) if density else (short * 160) // 411
+
+
+def android_search_head_foot(window_dump, screen_h, dpi):
+    # Where the search's own head ends: the status bar (24pt where the dump names none), 8pt, and a 44pt bar.
+    bar = (24 * dpi) // 160
+    display_id = None
+    for line in (window_dump or "").splitlines():
+        hdr_kind, hdr_id = _parse_display_header(line)
+        if hdr_kind is not None:
+            display_id = hdr_id if hdr_kind == "display" else None
+            continue
+        if display_id not in (None, 0) or "InsetsSource" not in line:
+            continue
+        for seg in line.split("InsetsSource")[1:]:
+            fm = FRAME_RECT_RE.search(seg) if INSETS_TYPE_STATUS_RE.search(seg) else None
+            if fm and float(fm.group(2)) == 0 and 0 < float(fm.group(4)) <= int(screen_h) * 0.15:
+                return int(float(fm.group(4))) + (52 * dpi) // 160
+    return bar + (52 * dpi) // 160
+
+
+def compute_android_search_field_y(window_dump, screen_w, screen_h, input_method_dump="", density=None):
     sw = int(screen_w) if screen_w is not None else None
     sh = int(screen_h)
-    default_y = (sh * 945) // 1000
+    dpi = android_search_dpi(screen_w, screen_h, density)
+    # The field's middle stands 40pt under its panel's head, 262pt over the panel's foot (the keyboard's head, or the
+    # screen's foot).
+    offset = (262 * dpi) // 160
+    default_y = sh - offset
     ime_top = parse_android_ime_top(window_dump, sw, sh, input_method_dump=input_method_dump)
     if ime_top is None:
         return default_y, None
-    offset = (sh * 45) // 1000
-    target_y = ime_top - offset
-    if target_y <= 0 or target_y >= ime_top or target_y >= sh:
+    # A window too short for the whole 302pt panel squeezes it under the search's head: the field goes no higher than that.
+    target_y = max(android_search_head_foot(window_dump, sh, dpi) + (40 * dpi) // 160, ime_top - offset)
+    if target_y >= ime_top or target_y >= sh:
         return default_y, None
     return target_y, ime_top
 
@@ -2099,7 +2128,7 @@ def format_coldstart_ab_table(report):
 def run_ime_and_ab_self_tests():
     # 1. Android IME top parser & dynamic search_y
     w, h = 1080, 2400
-    default_y = (h * 945) // 1000  # 2268
+    default_y = h - 687  # 1713: 262pt at the 420dpi of a 1080-wide phone
 
     # API 34/35/36 InsetsSource visible=true (unbraced AOSP dump() + braced variants + ITYPE_IME)
     for tag, dump in (
@@ -2109,8 +2138,31 @@ def run_ime_and_ab_self_tests():
         ("insets-api34", "InsetsSource: {mType=ITYPE_IME mFrame=[0,1520][1080,2400] mVisible=true}"),
     ):
         y, top = compute_android_search_field_y(dump, w, h)
-        assert top == 1520 and y == 1412, f"{tag}: got y={y}, top={top}"
+        assert top == 1520 and y == 833, f"{tag}: got y={y}, top={top}"
         print(f"[self-test] PASS android-ime ({tag}): ime_top={top} -> search_y={y}")
+
+    # The field by the display's own density and by a phone's logical size: 1080x2400 at 2.5x, 375x667 and 393x852 at 1x
+    ime_25 = "InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true"
+    assert compute_android_search_field_y(ime_25, w, h, density=400) == (865, 1520)
+    assert compute_android_search_field_y("", w, h, density=400) == (1745, None)
+    assert compute_android_search_field_y("", 375, 667, density=160) == (405, None)
+    assert compute_android_search_field_y("", 393, 852, density=160) == (590, None)
+    assert compute_android_search_field_y("InsetsSource id=3 type=ime frame=[0,407][375,667] visible=true", 375, 667, density=160) == (145, 407)
+    print("[self-test] PASS android-ime (density): 1080x2400@2.5x ime->865 closed->1745; 375x667 closed->405 ime->145; 393x852 closed->590")
+
+    # One line through a keyboard as it grows on 1080x2400 at 2.5x: 262pt over it while the 302pt panel has room, then
+    # 40pt under the search's head (a 24pt status bar, or the dump's own), with no leap between neighbours.
+    def at_25(top, bar=""):
+        return compute_android_search_field_y(bar + f"InsetsSource id=3 type=ime frame=[0,{top}][1080,2400] visible=true", w, h, density=400)[0]
+
+    assert (at_25(1520), at_25(1020), at_25(1000)) == (865, 365, 345), (at_25(1520), at_25(1020), at_25(1000))
+    assert all(0 <= at_25(t) - at_25(t - 1) <= 1 for t in range(841, 1521)), "search_y leaps between neighbouring keyboard tops"
+    assert (at_25(946), at_25(945), at_25(900), at_25(840)) == (291, 290, 290, 290), (at_25(946), at_25(945), at_25(900))
+    tall_bar = "InsetsSource id=1 type=statusBars frame=[0,0][1080,136] visible=true\n"
+    assert (at_25(1020, tall_bar), at_25(1000, tall_bar), at_25(900, tall_bar)) == (366, 366, 366), at_25(900, tall_bar)
+    off_bar = "Display #1 (init=1080x2400):\n  InsetsSource id=1 type=statusBars frame=[0,0][1080,300] visible=true\nDisplay #0 (init=1080x2400):\n  "
+    assert at_25(900, off_bar) == 290, at_25(900, off_bar)
+    print("[self-test] PASS android-ime (continuous): 1080x2400@2.5x top=1520->865, 1020->365, 1000->345, 900->290 (136px status bar->366), step <=1px per px")
 
     # Unbraced & braced InsetsSource visible=false must fall back even with stale InputMethod window + mInputShown=false
     for tag, dump, im_dump in (
@@ -2140,7 +2192,7 @@ def run_ime_and_ab_self_tests():
         "    mViewVisibility=0x0 mFrame=[0,1560][1080,2400]\n"
     )
     y, top = compute_android_search_field_y(win_visible, w, h)
-    assert top == 1560 and y == 1452, f"window-visible: got y={y}, top={top}"
+    assert top == 1560 and y == 873, f"window-visible: got y={y}, top={top}"
     print(f"[self-test] PASS android-ime (window-visible): ime_top={top} -> search_y={y}")
 
     y_stale, top_stale = compute_android_search_field_y(win_visible, w, h, input_method_dump="mInputShown=false")
@@ -2154,7 +2206,7 @@ def run_ime_and_ab_self_tests():
         "    mGivenContentInsets=[0,1540][0,0]\n"
     )
     y, top = compute_android_search_field_y(win_insets_fallback, w, h)
-    assert top == 1540 and y == 1432, f"window-given-insets: got y={y}, top={top}"
+    assert top == 1540 and y == 853, f"window-given-insets: got y={y}, top={top}"
     print(f"[self-test] PASS android-ime (window-given-insets): ime_top={top} -> search_y={y}")
 
     # Display filtering (Display #1 ignored) & width/bottom bounds validation
@@ -2165,7 +2217,7 @@ def run_ime_and_ab_self_tests():
         "  InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true\n"
     )
     y_d0, top_d0 = compute_android_search_field_y(multi_display, w, h)
-    assert top_d0 == 1520 and y_d0 == 1412, (y_d0, top_d0)
+    assert top_d0 == 1520 and y_d0 == 833, (y_d0, top_d0)
     print(f"[self-test] PASS android-ime (display-0-filter): ignored Display #1, picked Display #0 ime_top={top_d0}")
 
     only_disp1 = (
@@ -2192,18 +2244,18 @@ def run_ime_and_ab_self_tests():
         "    InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true\n"
     )
     y_a16_vis, top_a16_vis = compute_android_search_field_y(aosp16_d0_vis, w, h)
-    assert top_a16_vis == 1520 and y_a16_vis == 1412, (y_a16_vis, top_a16_vis)
+    assert top_a16_vis == 1520 and y_a16_vis == 833, (y_a16_vis, top_a16_vis)
     print(f"[self-test] PASS android-ime (display-mDisplayId-header): hidden->{y_a16_hid}, visible->{y_a16_vis}")
 
     # Landscape 2400x1080 lowers min_top to 25% (270): top=360 accepted, top=200 rejected
     y_land, top_land = compute_android_search_field_y(
         "InsetsSource id=3 type=ime frame=[0,360][2400,1080] visible=true", 2400, 1080
     )
-    assert top_land == 360 and y_land == 312, (y_land, top_land)
+    assert top_land == 360 and y_land == 304, (y_land, top_land)
     y_land_hi, top_land_hi = compute_android_search_field_y(
         "InsetsSource id=3 type=ime frame=[0,200][2400,1080] visible=true", 2400, 1080
     )
-    assert top_land_hi is None and y_land_hi == (1080 * 945) // 1000, (y_land_hi, top_land_hi)
+    assert top_land_hi is None and y_land_hi == 1080 - 687, (y_land_hi, top_land_hi)
     print(f"[self-test] PASS android-ime (landscape-25pct-floor): 2400x1080 top=360->{y_land}, top=200->fallback {y_land_hi}")
 
     for tag, dump in (
@@ -2256,7 +2308,7 @@ def run_ime_and_ab_self_tests():
     win_ambiguous = "  Window #4 Window{999 u0 InputMethod}:\n    mFrame=[0,1500][1080,2400]\n"
     y_shown, top_shown = compute_android_search_field_y(win_ambiguous, w, h, input_method_dump="mInputShown=true")
     y_unshown, top_unshown = compute_android_search_field_y(win_ambiguous, w, h, input_method_dump="mInputShown=false")
-    assert top_shown == 1500 and y_shown == 1392, (y_shown, top_shown)
+    assert top_shown == 1500 and y_shown == 813, (y_shown, top_shown)
     assert top_unshown is None and y_unshown == default_y, (y_unshown, top_unshown)
     print(f"[self-test] PASS android-ime (input-method-cross-check): shown->{y_shown}, hidden->{y_unshown}")
 
@@ -2436,6 +2488,7 @@ elif cmd == "android-search-y":
     screen_h = int(sys.argv[3])
     win_dump_path = None
     im_dump_path = None
+    density = None
     i = 4
     while i < len(sys.argv):
         if sys.argv[i] == "--window-dump" and i + 1 < len(sys.argv):
@@ -2443,6 +2496,9 @@ elif cmd == "android-search-y":
             i += 2
         elif sys.argv[i] == "--im-dump" and i + 1 < len(sys.argv):
             im_dump_path = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == "--density" and i + 1 < len(sys.argv):
+            density = int(sys.argv[i + 1])
             i += 2
         else:
             raise SystemExit(f"ERROR: unknown android-search-y arg: {sys.argv[i]}")
@@ -2455,7 +2511,7 @@ elif cmd == "android-search-y":
     if im_dump_path and os.path.isfile(im_dump_path):
         with open(im_dump_path, "r", encoding="utf-8", errors="replace") as f:
             im_text = f.read()
-    target_y, ime_top = compute_android_search_field_y(win_text, screen_w, screen_h, input_method_dump=im_text)
+    target_y, ime_top = compute_android_search_field_y(win_text, screen_w, screen_h, input_method_dump=im_text, density=density)
     print(f"{target_y} {ime_top if ime_top is not None else 'none'}")
 elif cmd == "coldstart-ab-spec":
     pairs_n = 5
@@ -2741,7 +2797,10 @@ android_search_field_y() {
   local serial="$1"
   local screen_w="$2"
   local screen_h="$3"
-  local default_y=$(( screen_h * 945 / 1000 ))
+  # (the display's density in dpi; where none is given, a 411pt-wide phone's)
+  local dpi="${4:-}"
+  [[ "$dpi" =~ ^[1-9][0-9]*$ ]] || dpi=$(( (screen_w < screen_h ? screen_w : screen_h) * 160 / 411 ))
+  local default_y=$(( screen_h - 262 * dpi / 160 ))
   local td win_dump im_dump parsed y ime_top win_rc=0 im_rc=0
   td="$(mktemp -d "${TMPDIR:-/tmp}/zan-android-ime.XXXXXX")"
   win_dump="$td/window.txt"
@@ -2765,7 +2824,7 @@ android_search_field_y() {
     fi
   fi
 
-  parsed="$(run_py_engine android-search-y "$screen_w" "$screen_h" --window-dump "$win_dump" --im-dump "$im_dump" 2>/dev/null || true)"
+  parsed="$(run_py_engine android-search-y "$screen_w" "$screen_h" --window-dump "$win_dump" --im-dump "$im_dump" --density "$dpi" 2>/dev/null || true)"
   rm -rf "$td"
 
   y="$(printf '%s\n' "$parsed" | awk '{print $1}')"
@@ -2946,9 +3005,13 @@ run_android_smoke() {
   wm_out="$(run_with_timeout 15 adb -s "$serial" shell wm size | tr -d '\r')"
   screen_w="$(printf '%s\n' "$wm_out" | awk -F'[ x]+' '/Physical size|Override size/{w=$(NF-1)} END{print w}')"
   screen_h="$(printf '%s\n' "$wm_out" | awk -F'[ x]+' '/Physical size|Override size/{h=$NF} END{print h}')"
-  echo "[android] display size: ${screen_w}x${screen_h}"
+  local screen_dpi
+  screen_dpi="$(run_with_timeout 15 adb -s "$serial" shell wm density | tr -d '\r' | awk '/Physical density|Override density/{d=$NF} END{print d}')"
+  echo "[android] display size: ${screen_w}x${screen_h} at ${screen_dpi:-unknown}dpi"
 
-  # Family shell layout-derived coordinates (family_search / family_tray / family_spaces).
+  # Family shell layout-derived coordinates (family_search / family_tray / family_spaces): the bar's `+` in the
+  # middle of the foot on the page and on Spaces alike, the tabs key at its start, the search field at the head of
+  # a panel standing on the keyboard.
   # Invar renders on a single SurfaceView without virtual a11y nodes, so targets are
   # derived from the Family shell proportions relative to display size; search_y adapts
   # dynamically to Android IME top when Gboard / soft keyboard is visible.
@@ -2956,9 +3019,9 @@ run_android_smoke() {
   local spaces_row_y spaces_swipe_start_x spaces_swipe_end_x incog_card_x
   search_x=$(( screen_w * 40 / 100 ))
   reading_bar_y=$(( screen_h * 943 / 1000 ))
-  tabs_btn_x=$(( screen_w * 89 / 100 ))
-  fab_x=$(( screen_w * 89 / 100 ))
-  fab_y=$(( screen_h * 926 / 1000 ))
+  tabs_btn_x=$(( screen_w * 12 / 100 ))
+  fab_x=$(( screen_w * 50 / 100 ))
+  fab_y=$(( screen_h * 943 / 1000 ))
   spaces_row_y=$(( screen_h * 170 / 1000 ))
   spaces_swipe_start_x=$(( screen_w * 85 / 100 ))
   spaces_swipe_end_x=$(( screen_w * 15 / 100 ))
@@ -2980,7 +3043,7 @@ run_android_smoke() {
     pre_page_a_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
   echo "[android] opening Page A: $url_a"
-  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h")"
+  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_a"
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_a_lines" "/page-a" \
     --timeout 15 --poll-ms 250 \
@@ -2999,7 +3062,7 @@ run_android_smoke() {
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_page_b_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
-  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h")"
+  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_b"
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_page_b_lines" "/page-b" \
     --timeout 15 --poll-ms 250 \
@@ -3021,7 +3084,7 @@ run_android_smoke() {
   sleep 1.0
   run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
   sleep 1.5
-  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h")"
+  search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
   android_clear_and_type_url "$serial" "$search_x" "$search_y" "$url_incog"
   # Mechanically prove /incognito actually loaded with HTTP 200 before testing zero-leak!
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_incog_lines" "/incognito" \
@@ -3193,7 +3256,8 @@ ios_search_field_y() {
   local axe_bin="$1"
   local udid="$2"
   local ios_h="$3"
-  local default_y=$(( ios_h * 929 / 1000 ))
+  # (no keyboard: the panel stands on the screen's foot, its field's middle 262pt over it)
+  local default_y=$(( ios_h - 262 ))
   local kb_y
   kb_y="$(run_with_timeout 10 "$axe_bin" describe-ui --udid "$udid" 2>/dev/null | python3 -c '
 import json, sys
@@ -3223,7 +3287,7 @@ def walk(node):
         walk(c)
 walk(data)
 if min_y is not None:
-    print(int(round(min_y - 38.0)))
+    print(int(round(min_y - 262.0)))
 ' "$ios_h" || true)"
   if [[ "$kb_y" =~ ^[0-9]+$ ]] && [ "$kb_y" -gt 100 ] && [ "$kb_y" -lt "$ios_h" ]; then
     echo "$kb_y"
@@ -3328,8 +3392,8 @@ if m:
   # Family shell layout-derived logical point coordinates (family_search / family_tray / family_spaces).
   # Invar renders on Metal without per-control AX elements; search_y adapts dynamically to iOS keyboard top.
   local search_x=$(( ios_w * 40 / 100 ))
-  local reading_bar_y=$(( ios_h * 929 / 1000 )) tabs_btn_x=$(( ios_w * 89 / 100 ))
-  local fab_x=$(( ios_w * 89 / 100 )) fab_y=$(( ios_h * 911 / 1000 ))
+  local reading_bar_y=$(( ios_h * 939 / 1000 )) tabs_btn_x=$(( ios_w * 12 / 100 ))
+  local fab_x=$(( ios_w * 50 / 100 )) fab_y=$(( ios_h * 939 / 1000 ))
   local spaces_row_y=$(( ios_h * 196 / 1000 ))
   local spaces_swipe_start_x=$(( ios_w * 85 / 100 )) spaces_swipe_end_x=$(( ios_w * 15 / 100 ))
   local incog_card_x=$(( ios_w * 82 / 100 ))
@@ -3720,12 +3784,16 @@ EOF
   y_510="$(MOCK_AXE_JSON='{"AXLabel":"root","children":[{"AXLabel":"q","frame":{"x":0,"y":510,"width":40,"height":42},"children":[]}]}' ios_search_field_y "$mock_axe" "TEST-UDID" 874)"
   y_600="$(MOCK_AXE_JSON='{"AXLabel":"root","children":[{"AXLabel":"q","frame":{"x":0,"y":600,"width":40,"height":42},"children":[]}]}' ios_search_field_y "$mock_axe" "TEST-UDID" 874)"
   y_closed="$(MOCK_AXE_JSON='{"AXLabel":"root","children":[{"AXLabel":"Work","frame":{"x":0,"y":120,"width":200,"height":40},"children":[]}]}' ios_search_field_y "$mock_axe" "TEST-UDID" 874)"
+  local y_667 y_852 y_667_kb
+  y_667="$(MOCK_AXE_JSON='{}' ios_search_field_y "$mock_axe" "TEST-UDID" 667)"
+  y_852="$(MOCK_AXE_JSON='{}' ios_search_field_y "$mock_axe" "TEST-UDID" 852)"
+  y_667_kb="$(MOCK_AXE_JSON='{"AXLabel":"root","children":[{"AXLabel":"q","frame":{"x":0,"y":407,"width":40,"height":42},"children":[]}]}' ios_search_field_y "$mock_axe" "TEST-UDID" 667)"
   rm -rf "$ios_y_td"
-  if [ "$y_510" != "472" ] || [ "$y_600" != "562" ] || [ "$y_closed" != "811" ]; then
-    echo "ERROR: ios_search_field_y mismatch: y_510=$y_510 (want 472), y_600=$y_600 (want 562), y_closed=$y_closed (want 811)" >&2
+  if [ "$y_510" != "248" ] || [ "$y_600" != "338" ] || [ "$y_closed" != "612" ] || [ "$y_667" != "405" ] || [ "$y_852" != "590" ] || [ "$y_667_kb" != "145" ]; then
+    echo "ERROR: ios_search_field_y mismatch: y_510=$y_510 (want 248), y_600=$y_600 (want 338), y_closed=$y_closed (want 612), 375x667 closed=$y_667 (want 405) keyboard=$y_667_kb (want 145), 393x852 closed=$y_852 (want 590)" >&2
     exit 1
   fi
-  echo "[self-test] PASS shell (ios-search-field-y-keyboard-coords): dynamic keyboard y (510->472, 600->562) and closed fallback (811) verified"
+  echo "[self-test] PASS shell (ios-search-field-y-keyboard-coords): dynamic keyboard y (510->248, 600->338), closed (874->612, 667->405, 852->590) and 375x667 keyboard (407->145) verified"
 
   # 5. Verify disable_ios_sim_keyboard_autocorrect writes/updates valid plists and refuses to overwrite corrupt plists
   local plist_td
@@ -3809,16 +3877,16 @@ MOCKADB_IME
   ay_hid="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=false flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_hid_log")"
   ay_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_err_log")" || ay_err_rc=$?
   ay_im_err="$(PATH="$and_y_bin" MOCK_ADB_RC=0 MOCK_IM_RC=1 MOCK_DUMPSYS_WIN=$'  Window #4 Window{abc u0 InputMethod}:\n    isVisible=true isOnScreen=true mFrame=[0,1520][1080,2400]\n' MOCK_DUMPSYS_IM='mInputShown=true' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_im_err_log")" || ay_im_err_rc=$?
-  if [ "$ay_vis" != "1412" ] || ! grep -q "search_y=1412 (ime_top=1520" "$ay_vis_log" || \
-     [ "$ay_hid" != "2268" ] || ! grep -q "search_y=2268 (ime_top=none" "$ay_hid_log" || \
-     [ "$ay_err_rc" -ne 0 ] || [ "$ay_err" != "2268" ] || ! grep -q "dumpsys_window_rc=1" "$ay_err_log" || \
-     [ "$ay_im_err_rc" -ne 0 ] || [ "$ay_im_err" != "2268" ] || ! grep -q "dumpsys_im_rc=1" "$ay_im_err_log"; then
+  if [ "$ay_vis" != "833" ] || ! grep -q "search_y=833 (ime_top=1520" "$ay_vis_log" || \
+     [ "$ay_hid" != "1713" ] || ! grep -q "search_y=1713 (ime_top=none" "$ay_hid_log" || \
+     [ "$ay_err_rc" -ne 0 ] || [ "$ay_err" != "1713" ] || ! grep -q "dumpsys_window_rc=1" "$ay_err_log" || \
+     [ "$ay_im_err_rc" -ne 0 ] || [ "$ay_im_err" != "1713" ] || ! grep -q "dumpsys_im_rc=1" "$ay_im_err_log"; then
     rm -rf "$and_y_td"
     echo "ERROR: android_search_field_y shell test failed: vis=$ay_vis hid=$ay_hid err=$ay_err err_rc=$ay_err_rc im_err=$ay_im_err im_err_rc=$ay_im_err_rc" >&2
     exit 1
   fi
   rm -rf "$and_y_td"
-  echo "[self-test] PASS shell (android-search-field-y-ime): dynamic IME y (1520->1412), fallback (2268), and window/im adb-failure discard verified"
+  echo "[self-test] PASS shell (android-search-field-y-ime): dynamic IME y (1520->833), fallback (1713), and window/im adb-failure discard verified"
 
   # 7. Verify --ab-summary and --coldstart-ab-spec CLI flags end-to-end (stdin + file + FAIL exit code)
   local ab_td

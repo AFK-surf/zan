@@ -41,6 +41,7 @@ test "perf_wave2: 5 core screens satisfy structural and mobile_audit invariants"
   r_spaces.t.dispose()
 
   let r_search = family_rig(at=0)
+  r_search.press("More")
   r_search.press("docs.example.net")
   r_search.rest()
   r_search.sound("wave2-search", light_typing=true)
@@ -54,8 +55,8 @@ test "perf_wave2: 5 core screens satisfy structural and mobile_audit invariants"
   r_reading.rest()
   r_reading.sound("wave2-reading")
   debug_assert(
-    r_reading.shows("docs.example.net") && r_reading.shows("More") && r_reading.shows("Back"),
-    "Reading screen should show address pill, Back, and More controls",
+    r_reading.shows("3 tabs") && r_reading.shows("New Tab") && r_reading.shows("More"),
+    "Reading screen should show the tabs key, the + and More",
   )
   r_reading.t.dispose()
 
@@ -133,6 +134,7 @@ test "perf_wave2: fine-grained domain signals cap duo two-pane fan-out" {
 
 test "perf_wave2: zero idle frames on search, tray, spaces, and duo" {
   let r1 = family_rig(at=0)
+  r1.press("More")
   r1.press("docs.example.net")
   r1.rest()
   mobile_audit::assert_idle_quiet(r1.t, label="wave2-search-focused", ms=2000.0)
@@ -157,6 +159,7 @@ test "perf_wave2: zero idle frames on search, tray, spaces, and duo" {
 
 test "perf_wave2: local search typing triggers zero whole-surface repaints and zero incremental layout" {
   let r = family_rig(at=0)
+  r.press("More")
   r.press("docs.example.net")
   r.rest()
   r.state.active_search_field().set("harbou")
@@ -209,7 +212,7 @@ test "perf_wave2: P1 virtualized Spaces end_room keeps last card clear of New Ta
     debug_assert(r.state.shell_tab.untracked() == 0, "P1: tapping last card must enter reading shell tab for \{n} tabs")
     debug_assert(r.state.space_store.v.surface == mobile_core::MobileSurface::Reading, "P1: tapping last card must stay in Reading, not Search, for \{n} tabs")
     debug_assert(r.state.active_tab_id() == Some(last_id), "P1: tapping last card must select last tab for \{n} tabs")
-    debug_assert(r.t.rect_of("Search or enter website") is None, "P1: tapping last card must not open Search for \{n} tabs")
+    debug_assert(r.t.rect_of("Search...") is None, "P1: tapping last card must not open Search for \{n} tabs")
     r.t.dispose()
   }
 }
@@ -226,7 +229,7 @@ test "perf_wave2: P2-1 landscape 852x393 empty Work state has natural layout wit
   let rect = t.rect_of("No tabs in Work")
   debug_assert(rect is Some(_), "expected empty Work title in landscape")
   if rect is Some((_, y, _, _)) {
-    debug_assert(y >= 306.5 && y <= 307.5, "P2-1: landscape empty Work title expected at 307.0 +/- 0.5 with 59/34 insets, got y=\{y}")
+    debug_assert(y >= 318.5 && y <= 319.5, "P2-1: landscape empty Work title expected at 319.0 +/- 0.5 with 59/34 insets, got y=\{y}")
   }
   t.dispose()
 }
@@ -266,7 +269,7 @@ test "perf_wave2: P2-3 RendererExited disables Back button immediately" {
   let nv = match r.state.browser_for(tid) { Some(v) => v; None => panic("expected browser slot") }
   r.t.browser_follows(nv.id(), "https://docs.example.net/p2")
   r.t.browser_page(nv.id(), title="P2", loading=false)
-  r.t.frame()
+  r.press("More")
   let back_before = r.t.all(view::Role::Button, label="Back")
   debug_assert(back_before.length() == 1 && !back_before[0].disabled, "Back button should be enabled when can_go_back=true")
 

@@ -100,6 +100,8 @@ pub struct MobileAppState {
   priv browser_prewarmed : signals::Ref[Bool]
   priv auth_entropy : signals::Ref[() -> Result[(String, Bytes), String]]
   priv android_play_auth_starter : signals::Ref[(Int, String, Array[String]) -> Result[Unit, String]]
+  // (who is told as a tab's page scrolls under the finger: the shell, which folds its bar by it)
+  priv page_scrolled : signals::Ref[(String, ui::BrowserScroll) -> Unit]
 }
 
 let NORMAL_BROWSER_PARTITION : String = "zan-default"
@@ -152,6 +154,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     browser_prewarmed: signals::ref_new(false),
     auth_entropy: signals::ref_new(fn() { Err("auth entropy provider not configured") }),
     android_play_auth_starter: signals::ref_new(fn(_rid, _cid, _scopes) { Err("Android Google Sign-In host bridge is not wired in this build yet.") }),
+    page_scrolled: signals::ref_new(fn(_id, _at) { }),
   }
 }
 
@@ -309,7 +312,7 @@ fn MobileAppState::attach_slot(self : MobileAppState, tab_id : String, url : Str
   let persistent = !incognito
   if persistent { self.browser_prewarmed.v = true }
   let partition = if incognito { app_incog_partition(tab_id) } else { NORMAL_BROWSER_PARTITION }
-  let nv = ui::NativeView::browser(url, partition=partition, persistent=persistent)
+  let nv = ui::NativeView::browser(url, partition=partition, persistent=persistent, on_scroll=fn(at) { (self.page_scrolled.v)(tab_id, at) })
   let init_err = nv.page_error()
   if !nv.here() || init_err != "" {
     self.set_tab_error(tab_id, if init_err != "" { init_err } else { "Could not open page." }, retry_url=url)
@@ -388,6 +391,8 @@ pub fn MobileAppState::dispose(self : MobileAppState) -> Unit {
   self.manager.v.incognito_tabs.clear()
   self.tab_errors.clear()
   self.input_error_msg.v = ""
+  // (the shell that heard the pages holds this state: let go, or neither is ever freed)
+  self.page_scrolled.v = fn(_id, _at) { }
   self.clear_incognito_field()
   if self.persist_worker.v is Some(w) { w.close() }
   self.persist_worker.v = None
