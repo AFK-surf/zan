@@ -294,6 +294,8 @@ fn MobileAppState::has_persistent_slot(self : MobileAppState) -> Bool {
   false
 }
 
+pub fn MobileAppState::has_browser_slot(self : MobileAppState) -> Bool { self.slots.length() > 0 }
+
 fn MobileAppState::maybe_prewarm_normal_browser(self : MobileAppState) -> Bool {
   if self.browser_prewarmed.v { return false }
   if self.manager.v.incognito_mode || self.space_store.v.active_space().is_incognito() { return false }
@@ -878,7 +880,8 @@ pub fn MobileAppState::run_auto_archive(self : MobileAppState) -> Array[String] 
 }
 
 fn MobileAppState::is_buffering_startup(self : MobileAppState) -> Bool {
-  self.state_load_phase.v is StateLoadPhase::Loading(_) || self.state_load_phase.v is StateLoadPhase::Failed
+  self.state_load_phase.v is StateLoadPhase::Loading(_) ||
+  (self.state_load_phase.v is StateLoadPhase::Failed && self.persist_worker.v is Some(_))
 }
 
 ///| Records whether a person actively focused search during cold-start loading (cleared on Cancel or load completion).
@@ -1302,6 +1305,16 @@ fn MobileAppState::persist_normal_state(self : MobileAppState) -> Unit {
   if self.is_buffering_startup() { return }
   if self.persist_worker.v is None { return }
   self.persist_normal_snapshot(self.encode_normal_snapshot())
+}
+
+pub fn MobileAppState::mark_persistence_unavailable(
+  self : MobileAppState,
+  reason~ : String = "persistence unavailable",
+) -> Unit {
+  if self.state_load_phase.v != StateLoadPhase::Idle { return }
+  self.state_load_phase.v = StateLoadPhase::Failed
+  self.last_state_persist_error.v = reason
+  self.bump_load()
 }
 
 pub fn MobileAppState::request_persisted_load(self : MobileAppState) -> Bool {
@@ -1899,7 +1912,6 @@ pub fn app_root_with_state(
       }
     }
   }, at_start=false)
-  let _ = state.maybe_prewarm_normal_browser()
   family_shell(root, state, dark, shield_confirmed)
 }
 
