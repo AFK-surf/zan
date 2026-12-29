@@ -533,15 +533,29 @@ pub fn RailGroundFade::col_shape(self : RailGroundFade, at : RailPlace, n : view
   }
 }
 
-pub fn RailGroundFade::page_alpha(self : RailGroundFade, at : RailPlace, n : view::View) -> Double {
+pub fn RailGroundFade::page_alpha_in(
+  self : RailGroundFade,
+  at : RailPlace,
+  n : view::View,
+  surface_w : Double,
+) -> Double {
   if self.has_rail_col(at, n) {
-    let _ = n.laid_size_told()
-    let cw = dmath::min(n.laid_size().0, at.shown_w(n))
+    let cw = dmath::min(surface_w, at.shown_w(n))
     if cw <= RAIL_W + 0.01 {
       return 0.0
     }
   }
   self.page_fade.shown(n)
+}
+
+pub fn RailGroundFade::page_alpha(self : RailGroundFade, at : RailPlace, n : view::View) -> Double {
+  let surface_w = if self.has_rail_col(at, n) {
+    let _ = n.laid_size_told()
+    n.laid_size().0
+  } else {
+    0.0
+  }
+  self.page_alpha_in(at, n, surface_w)
 }
 
 pub fn RailGroundFade::col_alpha(self : RailGroundFade, at : RailPlace, n : view::View) -> Double {

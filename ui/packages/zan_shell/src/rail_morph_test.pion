@@ -6477,3 +6477,246 @@ test "rail in place: right Hover inline fallback Create menu and shrinking Downl
     }
   })
 }
+
+test "rail in place: translucent window Option A concave joins and foot_fade render opaque at corners, fade cleanly, stay 0 in Rail/Pinned, and keep 0-layout transitions" {
+  with_zan_test_globals(fn() {
+    let mk_tr_snap = fn(pres : String, mirror : Bool, dark : Bool, room : Int) -> String {
+      let side = if mirror { "right" } else { "left" }
+      let sw = if pres == "rail" { 52 } else { 244 }
+      let ox = if mirror { 996 } else { 0 }
+      let extra_room = if room > 0 { ",\"shadowRoom\":\{room}" } else { "" }
+      let theme = if dark {
+        ",\"theme\":{\"mode\":\"dark\",\"intensity\":0.45,\"grain\":0.0,\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#2C313A\"},{\"x\":0.85,\"y\":0.75,\"color\":\"#3B3347\"}]}"
+      } else {
+        ",\"theme\":{\"mode\":\"light\",\"intensity\":0.40,\"grain\":0.0,\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#F5A65B\"},{\"x\":0.5,\"y\":0.9,\"color\":\"#E86F51\"},{\"x\":0.85,\"y\":0.75,\"color\":\"#F9C39E\"}]}"
+      }
+      "{\"windowId\":\"w-optA-tr\",\"windowTranslucent\":true,\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":100," +
+        "\"sidebarWidth\":\{sw},\"sidebarExpandedWidth\":244,\"sidebarPresentation\":\"\{pres}\",\"sidebarSide\":\"\{side}\",\"sidebarSidePref\":\"\{side}\"," +
+        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"railInPlace\":true,\"leadingInset\":78," +
+        "\"windowWidth\":1280,\"windowHeight\":760,\"sidebarOriginX\":\{ox},\"sidebarOriginY\":40\{extra_room}," +
+        "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true}," +
+        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Apricot\",\"profileId\":\"Default\"\{theme}}]," +
+        "\"tabs\":[{\"id\":100,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"spaceId\":\"sp-work\"}]" +
+        "}"
+    }
+    let pack_insts = fn(insts : Array[Array[Double]]) -> FixedArray[Float] {
+      let buf = FixedArray::make(insts.length() * 64, 0.0f)
+      for i, inst in insts {
+        for j in 0..<64 {
+          buf[i * 64 + j] = inst[j].to_float()
+        }
+      }
+      buf
+    }
+    let gpu_draw = host::native_host().drawn_pixels_of
+    let w = 284
+    let h = 720
+    let pb = 712
+    debug_assert(host::init_offscreen(w.to_double(), h.to_double(), 1.0), "GPU init_offscreen(284x720) must succeed")
+    let px_blk = FixedArray::make(w * h * 4, 0 as Byte)
+    let px_wht = FixedArray::make(w * h * 4, 0 as Byte)
+    // Recover exact rendered `(R, G, B, alpha_255)` by compositing the same GPU instance buffer over black and white.
+    let eff_rgba_at = fn(x : Int, y : Int) -> (Int, Int, Int, Int) {
+      let k = (y * w + x) * 4
+      let br = px_blk[k].to_int()
+      let bg = px_blk[k + 1].to_int()
+      let bb = px_blk[k + 2].to_int()
+      let wr = px_wht[k].to_int()
+      let wg = px_wht[k + 1].to_int()
+      let wb = px_wht[k + 2].to_int()
+      let a = ((255 - (wr - br)) + (255 - (wg - bg)) + (255 - (wb - bb))) / 3
+      (br, bg, bb, a)
+    }
+    let fmt_rgba = fn(c : (Int, Int, Int, Int)) -> String { "(\{c.0},\{c.1},\{c.2},a=\{c.3})" }
+
+    let live_gpu = ui::Live::{ host: host::native_host(), turn: fn() { () } }
+
+    // 1. Left & Right Hover under `windowTranslucent=true` across Apricot Light and Studio Dark.
+    let mut sid = 10070
+    for mirror in [false, true] {
+      for dark in [false, true] {
+        sid += 1
+        let store = rd_store(sid, mk_tr_snap("floating", mirror, dark, 40))
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+          w=w.to_double(),
+          h=h.to_double(),
+          platform=1,
+          keys=1,
+          live=live_gpu,
+          theme=lg::ui_theme,
+          scroll_each_limit=50,
+          fanout_limit=64,
+        )
+        t.run_for(320.0)
+        t.draw()
+        let insts = t.drawn_instances()
+        let tag = "translucent mirror=\{mirror} dark=\{dark}"
+        let join_x0 = if mirror { 40.0 - shell_ui::RAIL_JOIN_FADE_W } else { 244.0 }
+        let join_x1 = join_x0 + shell_ui::RAIL_JOIN_FADE_W
+        let mut top_fillet_a = 0.0
+        let mut bot_fillet_a = 0.0
+        let mut foot_fade_a = 0.0
+        let mut top_fillet_rgb : (Int, Int, Int) = (0, 0, 0)
+        let mut bot_fillet_rgb : (Int, Int, Int) = (0, 0, 0)
+        for inst in insts {
+          let kind = inst[5].to_int()
+          let ix = inst[0]
+          let iy = inst[1]
+          let iw = inst[2]
+          let ih = inst[3]
+          let ia = inst[11]
+          if kind == 11 && inst[4] == 0.0 && ix >= join_x0 - 1.5 && ix + iw <= join_x1 + 1.5 {
+            let rgb = (
+              (inst[8] * 255.0).round().to_int(),
+              (inst[9] * 255.0).round().to_int(),
+              (inst[10] * 255.0).round().to_int(),
+            )
+            if iy <= 2.0 && iy + ih <= 10.0 && ia > top_fillet_a {
+              top_fillet_a = ia
+              top_fillet_rgb = rgb
+            }
+            if iy >= pb.to_double() - 10.0 && iy + ih <= pb.to_double() + 1.0 && ia > bot_fillet_a {
+              bot_fillet_a = ia
+              bot_fillet_rgb = rgb
+            }
+          }
+          if kind == 0 && (iy - pb.to_double()).abs() <= 0.5 && (ih - shell_ui::RAIL_PAGE_GAP).abs() <= 0.5 &&
+              (iw - (shell_ui::RAIL_JOIN_FADE_W + 0.5)).abs() <= 0.6 && ia > foot_fade_a {
+            foot_fade_a = ia
+          }
+        }
+        debug_assert(
+          top_fillet_a >= 0.99 && bot_fillet_a >= 0.99 && foot_fade_a >= 0.99,
+          "\{tag}: join_box must draw at full alpha under translucent_rail_mode (top=\{top_fillet_a}, bot=\{bot_fillet_a}, foot=\{foot_fade_a})",
+        )
+
+        // Real GPU offscreen pixel verification over black (0,0,0) and white (1,1,1) at scale=1.0
+        // (run while live Tester's Metal shape atlas is active, then dispose Tester cleanly).
+        let packed = pack_insts(insts)
+        let ok_b = gpu_draw(packed, insts.length(), 0.0, 0.0, 0.0, 1.0, w, h, px_blk)
+        let ok_w = gpu_draw(packed, insts.length(), 1.0, 1.0, 1.0, 1.0, w, h, px_wht)
+        t.dispose()
+        debug_assert(ok_b && ok_w, "\{tag}: GPU drawn_pixels_of must succeed")
+        let card_in_x = if mirror { 41 } else { 242 }
+        let join_in_x = if mirror { 38 } else { 245 }
+        let foot_near_x = if mirror { 39 } else { 244 }
+        let foot_near2_x = if mirror { 38 } else { 245 }
+        let foot_mid_x = if mirror { 32 } else { 251 }
+        let foot_far_x = if mirror { 22 } else { 261 }
+        let foot_y = h - 4
+
+        let top_card = eff_rgba_at(card_in_x, 0)
+        let top_join = eff_rgba_at(join_in_x, 0)
+        let top_join_inner = eff_rgba_at(join_in_x, 1)
+        let bot_card = eff_rgba_at(card_in_x, pb - 1)
+        let bot_join = eff_rgba_at(join_in_x, pb - 1)
+        let bot_join_inner = eff_rgba_at(join_in_x, pb - 2)
+        // Verify top/bottom fillet GPU pixels are fully opaque (alpha==255) and match card interior RGB within <= 2/255
+        // (sample y=0 and y=pb-1 inside the fillet clear of the r=8.5 rim stroke, plus verify y=1 and y=pb-2 are opaque).
+        debug_assert(
+          top_card.3 == 255 && top_join.3 == 255 && top_join_inner.3 == 255 &&
+          (top_join.0 - top_card.0).abs() <= 2 &&
+          (top_join.1 - top_card.1).abs() <= 2 &&
+          (top_join.2 - top_card.2).abs() <= 2 &&
+          (top_fillet_rgb.0 - top_card.0).abs() <= 2 &&
+          (top_fillet_rgb.1 - top_card.1).abs() <= 2 &&
+          (top_fillet_rgb.2 - top_card.2).abs() <= 2,
+          "\{tag}: top fillet pixel (\{join_in_x},0)=\{fmt_rgba(top_join)} / (1)=\{fmt_rgba(top_join_inner)} / rgb=(\{top_fillet_rgb.0},\{top_fillet_rgb.1},\{top_fillet_rgb.2}) must be opaque & match card (\{card_in_x},0)=\{fmt_rgba(top_card)}",
+        )
+        debug_assert(
+          bot_card.3 == 255 && bot_join.3 == 255 && bot_join_inner.3 == 255 &&
+          (bot_join.0 - bot_card.0).abs() <= 2 &&
+          (bot_join.1 - bot_card.1).abs() <= 2 &&
+          (bot_join.2 - bot_card.2).abs() <= 2 &&
+          (bot_fillet_rgb.0 - bot_card.0).abs() <= 2 &&
+          (bot_fillet_rgb.1 - bot_card.1).abs() <= 2 &&
+          (bot_fillet_rgb.2 - bot_card.2).abs() <= 2,
+          "\{tag}: bot fillet pixel (\{join_in_x},\{pb - 1})=\{fmt_rgba(bot_join)} / (\{pb - 2})=\{fmt_rgba(bot_join_inner)} / rgb=(\{bot_fillet_rgb.0},\{bot_fillet_rgb.1},\{bot_fillet_rgb.2}) must be opaque & match card (\{card_in_x},\{pb - 1})=\{fmt_rgba(bot_card)}",
+        )
+        let f_near = eff_rgba_at(foot_near_x, foot_y)
+        let f_near2 = eff_rgba_at(foot_near2_x, foot_y)
+        let f_mid = eff_rgba_at(foot_mid_x, foot_y)
+        let f_far = eff_rgba_at(foot_far_x, foot_y)
+        debug_assert(
+          f_near.3 >= 245 && f_near2.3 >= 240 && f_mid.3 > 10 && f_mid.3 < 240 && f_far.3 == 0,
+          "\{tag}: foot_fade alpha must start near 255 and decay smoothly to 0 (near=\{f_near.3}, near2=\{f_near2.3}, mid=\{f_mid.3}, far=\{f_far.3})",
+        )
+        debug_assert(
+          (f_near.0 - bot_card.0).abs() <= 3 && (f_near.1 - bot_card.1).abs() <= 3 && (f_near.2 - bot_card.2).abs() <= 3,
+          "\{tag}: foot_fade near pixel \{fmt_rgba(f_near)} must match card bottom \{fmt_rgba(bot_card)}",
+        )
+      }
+    }
+
+    // 2. Resting Rail (52pt surface & 284pt surface with shadowRoom=40) and settled Pinned: zero join_box residue.
+    for case in [("rail", 284, 40), ("rail", 52, 0), ("pinned", 244, 0)] {
+      sid += 1
+      let (pres, cw, room) = case
+      let store = rd_store(sid, mk_tr_snap(pres, false, false, room))
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+        w=cw.to_double(),
+        h=h.to_double(),
+        platform=1,
+        keys=1,
+        live=live_gpu,
+        theme=lg::ui_theme,
+        scroll_each_limit=50,
+        fanout_limit=64,
+      )
+      t.run_for(350.0)
+      t.draw()
+      let insts = t.drawn_instances()
+      if cw == 284 {
+        let packed = pack_insts(insts)
+        let ok_b = gpu_draw(packed, insts.length(), 0.0, 0.0, 0.0, 1.0, w, h, px_blk)
+        let ok_w = gpu_draw(packed, insts.length(), 1.0, 1.0, 1.0, 1.0, w, h, px_wht)
+        debug_assert(ok_b && ok_w, "resting translucent rail GPU render must succeed")
+        for pt in [(245, 1), (245, pb - 2), (245, h - 4)] {
+          let p = eff_rgba_at(pt.0, pt.1)
+          debug_assert(p.3 == 0, "resting translucent rail must have alpha==0 at (\{pt.0},\{pt.1}), got \{fmt_rgba(p)}")
+        }
+      }
+      t.dispose()
+      for inst in insts {
+        let kind = inst[5].to_int()
+        let ix = inst[0]
+        let iy = inst[1]
+        let iw = inst[2]
+        let ih = inst[3]
+        let ia = inst[11]
+        let is_foot_fade = kind == 0 && (iy - pb.to_double()).abs() <= 0.5 && (ih - shell_ui::RAIL_PAGE_GAP).abs() <= 0.5 && (iw - (shell_ui::RAIL_JOIN_FADE_W + 0.5)).abs() <= 0.6
+        let is_fillet = kind == 11 && inst[4] == 0.0 && ix >= 242.5 && ix + iw <= 259.5 && ((iy <= 2.0 && iy + ih <= 10.0) || (iy >= pb.to_double() - 10.0 && iy + ih <= pb.to_double() + 1.0))
+        debug_assert(!(is_foot_fade && ia > 0.001) && !(is_fillet && ia > 0.001), "resting translucent \{pres} cw=\{cw} must emit 0 join_box/foot_fade (ia=\{ia})")
+      }
+    }
+
+    // 3. Translucent `Rail -> Hover` in-flight transition keeps `laid == 0` across 8 real frames.
+    sid += 1
+    let sm = rd_store(sid, mk_tr_snap("rail", false, false, 40))
+    let tm = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, sm) },
+      w=w.to_double(),
+      h=h.to_double(),
+      platform=1,
+      keys=1,
+      theme=lg::ui_theme,
+      scroll_each_limit=50,
+      fanout_limit=64,
+    )
+    tm.run_for(320.0)
+    sm.apply_snapshot(parse_snapshot_json(mk_tr_snap("floating", false, false, 40)))
+    tm.frame(ms=0.1)
+    tm.tree_frames_from_now()
+    for _ in 0..<8 {
+      tm.frame(ms=16.67)
+    }
+    let open_frames = tm.tree_frames()
+    debug_assert(open_frames.length() == 8, "translucent Rail -> Hover must capture 8 frames, got \{open_frames.length()}")
+    let mut open_laid = 0
+    for f in open_frames { open_laid += f.laid }
+    debug_assert(open_laid == 0, "translucent Rail -> Hover must have laid==0, got \{open_laid}")
+    tm.dispose()
+  })
+}
