@@ -1946,6 +1946,116 @@ def run_all_tests(bin_path):
 
             print("[PASS] 10. Avatar SWR cache (login/304/offline/ETag/photoLink/SSRF/oversized/500/zero-PII/switch/logout/delete-remote)")
 
+            # 11) Bookmarks initial pull-before-push (`awaiting_initial_pull`):
+            # 11A) Empty cloud first device uploads immediately even with awaiting_initial_pull=True,
+            #      and strips awaiting_initial_pull before writing to Drive.
+            bm_email_empty = "bm-empty@example.com"
+            dir_bm_x = os.path.join(tmp, "bm_empty_x")
+            kr_bm_x = os.path.join(tmp, "kr_bm_x")
+            with state.lock:
+                state.about_email = bm_email_empty
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_bm_x, kr_bm_x)
+            assert rc == 0, err
+            dev_bm_x = json.load(open(os.path.join(pdir(dir_bm_x), "state.json")))["device_id"]
+            outbox_bm_x = {
+                "meta": {"schema_version": 1, "device_id": dev_bm_x, "device_name": "DevX", "platform": "macos", "app_version": "0.6.8", "updated_at_ms": 1700001000000},
+                "bookmarks": {
+                    "updated_at_ms": 1700001000000,
+                    "awaiting_initial_pull": True,
+                    "bookmarks": [
+                        {"id": "x-u1", "title": "Home", "url": "https://home.example/", "parent_id": "bookmark_bar", "order": 0, "updated_at_ms": 1700001000000},
+                    ],
+                },
+            }
+            json.dump(outbox_bm_x, open(os.path.join(pdir(dir_bm_x), "outbox.json"), "w"))
+            r_bm_x = run_cli(bin_path, common_sync + ["--enabled-scopes", "bookmarks", "--data-dir", dir_bm_x, "--keyring-file", kr_bm_x], env=sync_env)
+            assert r_bm_x.returncode == 0, r_bm_x.stderr
+            with state.lock:
+                x_bm_files = {rec["name"]: rec["content"] for rec in state.account_files(bm_email_empty).values()}
+            x_bm_path = f"v1/devices/{dev_bm_x}/bookmarks.json"
+            assert x_bm_path in x_bm_files, f"Empty cloud first device must upload bookmarks on round 1: {list(x_bm_files.keys())}"
+            x_bm_remote = json.loads(x_bm_files[x_bm_path].decode("utf-8"))
+            assert "awaiting_initial_pull" not in x_bm_remote, f"awaiting_initial_pull must be stripped before Drive upload: {x_bm_remote}"
+            assert [b["id"] for b in x_bm_remote["bookmarks"]] == ["x-u1"]
+
+            # 11B) Peer already has bookmarks: DevB with awaiting_initial_pull=True skips upload on round 1,
+            #      receives peer-only inbox (0 DevB ids), then uploads converged tree cleanly on round 2.
+            bm_email_pair = "bm-pair@example.com"
+            dir_bm_a = os.path.join(tmp, "bm_pair_a")
+            kr_bm_a = os.path.join(tmp, "kr_bm_a")
+            dir_bm_b = os.path.join(tmp, "bm_pair_b")
+            kr_bm_b = os.path.join(tmp, "kr_bm_b")
+            with state.lock:
+                state.about_email = bm_email_pair
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_bm_a, kr_bm_a)
+            assert rc == 0, err
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_bm_b, kr_bm_b)
+            assert rc == 0, err
+            dev_bm_a = json.load(open(os.path.join(pdir(dir_bm_a), "state.json")))["device_id"]
+            dev_bm_b = json.load(open(os.path.join(pdir(dir_bm_b), "state.json")))["device_id"]
+
+            outbox_bm_a = {
+                "meta": {"schema_version": 1, "device_id": dev_bm_a, "device_name": "DevA", "platform": "macos", "app_version": "0.6.8", "updated_at_ms": 1700002000000},
+                "bookmarks": {
+                    "updated_at_ms": 1700002000000,
+                    "bookmarks": [
+                        {"id": "a-f1", "title": "Work", "url": None, "parent_id": "bookmark_bar", "order": 0, "updated_at_ms": 1700002000000},
+                        {"id": "a-u1", "title": "Spec", "url": "https://spec.example/", "parent_id": "a-f1", "order": 0, "updated_at_ms": 1700002000000},
+                    ],
+                },
+            }
+            json.dump(outbox_bm_a, open(os.path.join(pdir(dir_bm_a), "outbox.json"), "w"))
+            r_bm_a = run_cli(bin_path, common_sync + ["--enabled-scopes", "bookmarks", "--data-dir", dir_bm_a, "--keyring-file", kr_bm_a], env=sync_env)
+            assert r_bm_a.returncode == 0, r_bm_a.stderr
+
+            outbox_bm_b1 = {
+                "meta": {"schema_version": 1, "device_id": dev_bm_b, "device_name": "DevB", "platform": "macos", "app_version": "0.6.8", "updated_at_ms": 1700002001000},
+                "bookmarks": {
+                    "updated_at_ms": 1700002001000,
+                    "awaiting_initial_pull": True,
+                    "bookmarks": [
+                        {"id": "b-f1", "title": "Work", "url": None, "parent_id": "bookmark_bar", "order": 0, "updated_at_ms": 1700002001000},
+                        {"id": "b-u1", "title": "Spec", "url": "https://spec.example/", "parent_id": "b-f1", "order": 0, "updated_at_ms": 1700002001000},
+                    ],
+                },
+            }
+            json.dump(outbox_bm_b1, open(os.path.join(pdir(dir_bm_b), "outbox.json"), "w"))
+            r_bm_b1 = run_cli(bin_path, common_sync + ["--enabled-scopes", "bookmarks", "--data-dir", dir_bm_b, "--keyring-file", kr_bm_b], env=sync_env)
+            assert r_bm_b1.returncode == 0, r_bm_b1.stderr
+            with state.lock:
+                pair_files_1 = {rec["name"]: rec["content"] for rec in state.account_files(bm_email_pair).values()}
+            b_bm_path = f"v1/devices/{dev_bm_b}/bookmarks.json"
+            assert b_bm_path not in pair_files_1, f"DevB must NOT upload bookmarks.json during awaiting_initial_pull when peer exists: {list(pair_files_1.keys())}"
+            inbox_b1 = json.load(open(os.path.join(pdir(dir_bm_b), "inbox.json")))
+            assert "awaiting_initial_pull" not in inbox_b1["bookmarks"]
+            assert sorted(b["id"] for b in inbox_b1["bookmarks"]["bookmarks"]) == ["a-f1", "a-u1"], (
+                f"DevB round-1 inbox must contain only DevA bookmarks, got {inbox_b1['bookmarks']['bookmarks']}"
+            )
+
+            # Round 2: DevB converged IDs and drops awaiting_initial_pull -> uploads cleanly to Drive.
+            outbox_bm_b2 = {
+                "meta": {"schema_version": 1, "device_id": dev_bm_b, "device_name": "DevB", "platform": "macos", "app_version": "0.6.8", "updated_at_ms": 1700002002000},
+                "bookmarks": {
+                    "updated_at_ms": 1700002002000,
+                    "bookmarks": [
+                        {"id": "a-f1", "title": "Work", "url": None, "parent_id": "bookmark_bar", "order": 0, "updated_at_ms": 1700002000000},
+                        {"id": "a-u1", "title": "Spec", "url": "https://spec.example/", "parent_id": "a-f1", "order": 0, "updated_at_ms": 1700002000000},
+                        {"id": "b-extra", "title": "LocalOnly", "url": "https://local.example/", "parent_id": "a-f1", "order": 1, "updated_at_ms": 1700002002000},
+                    ],
+                },
+            }
+            json.dump(outbox_bm_b2, open(os.path.join(pdir(dir_bm_b), "outbox.json"), "w"))
+            r_bm_b2 = run_cli(bin_path, common_sync + ["--enabled-scopes", "bookmarks", "--data-dir", dir_bm_b, "--keyring-file", kr_bm_b], env=sync_env)
+            assert r_bm_b2.returncode == 0, r_bm_b2.stderr
+            with state.lock:
+                pair_files_2 = {rec["name"]: rec["content"] for rec in state.account_files(bm_email_pair).values()}
+            assert b_bm_path in pair_files_2, "DevB must upload bookmarks.json on round 2 after initial pull"
+            b_bm_remote = json.loads(pair_files_2[b_bm_path].decode("utf-8"))
+            assert "awaiting_initial_pull" not in b_bm_remote, f"Drive bookmarks.json must not contain awaiting_initial_pull: {b_bm_remote}"
+            assert sorted(b["id"] for b in b_bm_remote["bookmarks"]) == ["a-f1", "a-u1", "b-extra"]
+
+            print("[PASS] 11. Bookmarks awaiting_initial_pull (empty cloud uploads round 1; peer-present skips round 1 upload, peer-only inbox, clean round 2 upload)")
+
     finally:
         server.shutdown()
         server.server_close()

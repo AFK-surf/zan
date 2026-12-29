@@ -152,6 +152,7 @@ struct Step2Cache {
   mut own_deletes : Option[(String, CachedMeta, Array[zan_sync_core::HistoryDelete])]
   mut own_spaces : Option[(String, CachedMeta, zan_sync_core::SpacesDoc)]
   mut own_bookmarks : Option[(String, CachedMeta, zan_sync_core::BookmarksDoc)]
+  mut skip_own_bookmarks : Bool
   mut own_extensions : Option[(String, CachedMeta, zan_sync_core::ExtensionsDoc)]
 }
 
@@ -162,6 +163,7 @@ fn new_step2_cache() -> Step2Cache {
     own_deletes: None,
     own_spaces: None,
     own_bookmarks: None,
+    skip_own_bookmarks: false,
     own_extensions: None,
   }
 }
@@ -937,24 +939,41 @@ fn upload_all_outbox(
 
   let mut own_bookmarks_doc : Option[zan_sync_core::BookmarksDoc] = None
   if sc.bookmarks && ob.bookmarks is Some(bm) {
-    own_bookmarks_doc = Some(bm)
-    let bpath = own_pfx + "bookmarks.json"
-    let bstr = zan_sync_core::stringify_bookmarks_doc(bm)
-    let bbytes = bstr.to_bytes()
-    if zan_sync_core::check_jsonl_size_limit(bbytes.length()) is Err(e) {
-      return Err(DriveCallErr::Other("snapshot " + bpath + ": " + e))
-    }
-    let bdigest = crypto::sha256_hex(bbytes)
-    let mut bcached = false
-    if remote.get(bpath) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
-      let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, bdigest)
-      if st.content_hashes.get(bpath) is Some(c) && c == expected {
-        cache.own_bookmarks = Some((bpath, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: bbytes.length().to_int64() }, bm))
-        bcached = true
+    let mut peer_has_bookmarks = false
+    for p in remote.keys() {
+      if !p.starts_with("v1/devices/") { continue }
+      let rest = p.slice(11, p.length())
+      let sl = rest.index_of("/")
+      if sl <= 0 { continue }
+      let dev = rest.slice(0, sl)
+      let rel = rest.slice(sl + 1, rest.length())
+      if dev != st.device_id && rel == "bookmarks.json" {
+        peer_has_bookmarks = true
+        break
       }
     }
-    if !bcached {
-      tasks.push(UploadTask::Snap(bpath, bstr, bdigest, st.file_ids.get(bpath), 3))
+    if bm.awaiting_initial_pull && peer_has_bookmarks {
+      cache.skip_own_bookmarks = true
+    } else {
+      own_bookmarks_doc = Some(bm)
+      let bpath = own_pfx + "bookmarks.json"
+      let bstr = zan_sync_core::stringify_bookmarks_doc(bm)
+      let bbytes = bstr.to_bytes()
+      if zan_sync_core::check_jsonl_size_limit(bbytes.length()) is Err(e) {
+        return Err(DriveCallErr::Other("snapshot " + bpath + ": " + e))
+      }
+      let bdigest = crypto::sha256_hex(bbytes)
+      let mut bcached = false
+      if remote.get(bpath) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+        let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, bdigest)
+        if st.content_hashes.get(bpath) is Some(c) && c == expected {
+          cache.own_bookmarks = Some((bpath, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: bbytes.length().to_int64() }, bm))
+          bcached = true
+        }
+      }
+      if !bcached {
+        tasks.push(UploadTask::Snap(bpath, bstr, bdigest, st.file_ids.get(bpath), 3))
+      }
     }
   }
 
@@ -1598,7 +1617,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         doc_tasks.push((p, dev, entry, 3))
       }
     } else if rel == "bookmarks.json" && sc.bookmarks {
-      if step2_cache.own_bookmarks is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
+      if step2_cache.skip_own_bookmarks && dev == st.device_id {
+        // Initial pull-before-push: exclude own bookmarks so peer-only inbox reaches client dedup.
+      } else if step2_cache.own_bookmarks is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
         bm_src.push((dev, doc))
       } else {
         doc_tasks.push((p, dev, entry, 4))

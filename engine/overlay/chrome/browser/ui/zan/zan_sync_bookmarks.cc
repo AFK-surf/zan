@@ -3,6 +3,7 @@
 #include <cmath>
 #include <set>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include "base/auto_reset.h"
 #include "base/files/file.h"
@@ -90,6 +91,43 @@ const BookmarkNode* FindNodeByMetaSyncIdRecursive(const BookmarkNode* n, std::st
   }
   return nullptr;
 }
+bool HasOtherNodeWithSyncIdRecursive(const BookmarkNode* root,
+                                     const BookmarkNode* exclude,
+                                     std::string_view target_sid,
+                                     int d) {
+  if (!root || d > kMaxBookmarkTreeDepth) return false;
+  for (const auto& cp : root->children()) {
+    const BookmarkNode* c = cp.get();
+    if (c != exclude && IsSyncableNode(c) && NodeSyncId(c) == target_sid) return true;
+    if (c->is_folder() && HasOtherNodeWithSyncIdRecursive(c, exclude, target_sid, d + 1)) return true;
+  }
+  return false;
+}
+void IndexSubtreeBySyncId(const BookmarkNode* p,
+                          int d,
+                          std::unordered_map<std::string, const BookmarkNode*>* out) {
+  if (!p || d > kMaxBookmarkTreeDepth) return;
+  for (const auto& cp : p->children()) {
+    const BookmarkNode* c = cp.get();
+    if (IsSyncableNode(c)) {
+      const std::string sid = NodeSyncId(c);
+      if (IsValidBookmarkEntryId(sid)) (*out)[sid] = c;
+    }
+    if (c->is_folder()) IndexSubtreeBySyncId(c, d + 1, out);
+  }
+}
+void EraseSubtreeFromIndex(const BookmarkNode* n,
+                           int d,
+                           std::unordered_map<std::string, const BookmarkNode*>* out) {
+  if (!n || d > kMaxBookmarkTreeDepth) return;
+  if (n->is_folder()) {
+    for (const auto& cp : n->children()) EraseSubtreeFromIndex(cp.get(), d + 1, out);
+  }
+  if (IsSyncableNode(n)) {
+    const std::string sid = NodeSyncId(n);
+    if (auto it = out->find(sid); it != out->end() && it->second == n) out->erase(it);
+  }
+}
 bool FreezeSubtreeBaselines(const BookmarkNode* p, BookmarkTombstoneTracker* t, int d) {
   if (!p || d > kMaxBookmarkTreeDepth) return false;
   bool seeded = false;
@@ -132,11 +170,16 @@ struct CreateIdBinding {
   bool has_meta = false;
   const BookmarkNode::MetaInfoMap* meta_ptr() const { return has_meta ? &meta : nullptr; }
 };
-CreateIdBinding BindCreateId(const std::string& sid) {
+CreateIdBinding BindCreateId(const BookmarkModel* model, const std::string& sid) {
   CreateIdBinding b;
   if (const base::Uuid u = base::Uuid::ParseCaseInsensitive(sid);
-      u.is_valid() && !IsChromiumReservedUuid(u)) b.uuid = u;
-  else { b.meta[kSyncIdMetaInfoKey] = sid; b.has_meta = true; }
+      u.is_valid() && !IsChromiumReservedUuid(u) &&
+      (!model || !model->GetNodeByUuid(u, BookmarkModel::NodeTypeForUuidLookup::kLocalOrSyncableNodes))) {
+    b.uuid = u;
+  } else {
+    b.meta[kSyncIdMetaInfoKey] = sid;
+    b.has_meta = true;
+  }
   return b;
 }
 bool IsKnownEntryKey(std::string_view k) {
@@ -156,7 +199,8 @@ std::optional<ParsedBookmarksPayload> ParseBookmarksDocDict(const base::DictValu
   out.doc.updated_at_ms = *top_upd;
   out.doc.bookmarks.reserve(list->size());
   for (const auto [k, v] : dict)
-    if (k != "updated_at_ms" && k != "bookmarks") out.unknown_doc_fields.Set(k, v.Clone());
+    if (k != "updated_at_ms" && k != "bookmarks" && k != "awaiting_initial_pull")
+      out.unknown_doc_fields.Set(k, v.Clone());
   for (const base::Value& item : *list) {
     const base::DictValue* d = item.GetIfDict();
     if (!d) return std::nullopt;
@@ -250,6 +294,13 @@ BookmarkStateReadResult ReadStateFileOnBackground(const base::FilePath& path) {
           st.tombstones.push_back({NormalizeBookmarkId(*id), (upd && *upd > *del) ? *upd : *del, *del});
       }
   }
+  if (const base::Value* av = root->Find("has_applied_remote")) {
+    if (!av->is_bool()) return {BookmarkStateReadStatus::kError, {}};
+    st.has_applied_remote = av->GetBool();
+  } else {
+    // Legacy v0.6.7 state file without this field: already synced before.
+    st.has_applied_remote = true;
+  }
   return {BookmarkStateReadStatus::kOk, std::move(st)};
 }
 std::optional<std::string> SerializePersistedStateJson(const BookmarkSyncPersistedState& st) {
@@ -261,7 +312,9 @@ std::optional<std::string> SerializePersistedStateJson(const BookmarkSyncPersist
     td.Set("deleted_at_ms", static_cast<double>(t.deleted_at_ms));
     tombs.Append(std::move(td));
   }
-  root.Set("live_updated_at_ms", std::move(live)); root.Set("tombstones", std::move(tombs));
+  root.Set("live_updated_at_ms", std::move(live));
+  root.Set("tombstones", std::move(tombs));
+  root.Set("has_applied_remote", st.has_applied_remote);
   auto json = base::WriteJsonWithOptions(root, base::OPTIONS_OMIT_DOUBLE_TYPE_PRESERVATION);
   return (json && json->size() <= kMaxStateFileBytes) ? std::move(json) : std::nullopt;
 }
@@ -402,7 +455,10 @@ std::optional<base::DictValue> ZanSyncBookmarksAdapter::ExportBookmarksDoc(int64
   if (!model_ || !model_->loaded() || !state_loaded_) return std::nullopt;
   FreezeUntrackedLocalBaselines();
   const auto doc = BuildBookmarksExportDoc(true, CollectLocalSnapshots(), tracker_.Tombstones(), now_ms);
-  return doc ? std::optional(BookmarksDocToDict(*doc, unknown_doc_fields_, unknown_entry_fields_)) : std::nullopt;
+  if (!doc) return std::nullopt;
+  base::DictValue out = BookmarksDocToDict(*doc, unknown_doc_fields_, unknown_entry_fields_);
+  if (!tracker_.HasAppliedRemote()) out.Set("awaiting_initial_pull", true);
+  return out;
 }
 bool ZanSyncBookmarksAdapter::ApplyBookmarksDoc(const base::DictValue& doc) {
   return ApplyBookmarksDoc(doc, CurrentEpochMs());
@@ -413,21 +469,38 @@ bool ZanSyncBookmarksAdapter::ApplyBookmarksDoc(const base::DictValue& doc, int6
   if (!parsed) return false;
   if (!model_->loaded() || !state_loaded_) { pending_inbox_doc_ = doc.Clone(); return true; }
   FreezeUntrackedLocalBaselines();
+  const bool was_awaiting_initial_pull = !tracker_.HasAppliedRemote();
+  const auto local_snapshots = CollectLocalSnapshots();
   const BookmarkSyncApplyPlan plan = PlanBookmarkSyncApply(
-      CollectLocalSnapshots(), tracker_.Tombstones(), parsed->doc, now_ms);
+      local_snapshots, tracker_.Tombstones(), parsed->doc, now_ms);
+  std::unordered_map<std::string, const BookmarkNode*> live_by_sync_id;
+  for (const BookmarkNode* r : SyncableRoots()) IndexSubtreeBySyncId(r, 0, &live_by_sync_id);
+  auto find_live = [&](const std::string& sid) -> const BookmarkNode* {
+    if (!IsValidBookmarkEntryId(sid)) return nullptr;
+    auto it = live_by_sync_id.find(NormalizeBookmarkId(sid));
+    return it != live_by_sync_id.end() ? it->second : nullptr;
+  };
+  auto resolve_parent = [&](const std::string& pid) -> const BookmarkNode* {
+    if (const auto k = BookmarkRootKindFromId(pid)) {
+      return SyncableRoots()[*k == BookmarkRootKind::kBookmarkBar ? 0
+                             : (*k == BookmarkRootKind::kOther ? 1 : 2)];
+    }
+    if (const auto* f = find_live(pid); f && f->is_folder() && IsUnderSyncableRoot(f)) return f;
+    return model_->other_node();
+  };
   std::set<std::string> failed_ids;
   {
     base::AutoReset<bool> guard(&applying_remote_, true);
     for (const BookmarkApplyOp& op : plan.ops) {
-      const BookmarkNode* n = FindNodeBySyncId(op.id);
+      const BookmarkNode* n = find_live(op.id);
       if (op.kind == BookmarkApplyOpKind::kCreateFolder ||
           op.kind == BookmarkApplyOpKind::kCreateUrl) {
-        const BookmarkNode* p = n ? nullptr : ResolveParentNode(op.parent_id);
+        const BookmarkNode* p = n ? nullptr : resolve_parent(op.parent_id);
         if (!p || !p->is_folder() || !IsSyncableParentOrDescendant(p)) {
           failed_ids.insert(op.id); continue;
         }
         const size_t idx = MapSyncOrderToRealIndex(p, op.index, nullptr);
-        CreateIdBinding idb = BindCreateId(op.id);
+        CreateIdBinding idb = BindCreateId(model_, op.id);
         const std::optional<base::Time> ct =
             op.updated_at_ms > 0
                 ? std::optional(base::Time::FromMillisecondsSinceUnixEpoch(op.updated_at_ms))
@@ -438,6 +511,7 @@ bool ZanSyncBookmarksAdapter::ApplyBookmarksDoc(const base::DictValue& doc, int6
         else if (const GURL g(op.url); IsSafeGurl(g))
           c = model_->AddURL(p, idx, base::UTF8ToUTF16(op.title), g, idb.meta_ptr(), ct, idb.uuid, false);
         if (!c) failed_ids.insert(op.id);
+        else live_by_sync_id[NormalizeBookmarkId(op.id)] = c;
       } else if (op.kind == BookmarkApplyOpKind::kUpdateTitle) {
         if (!IsUnderSyncableRoot(n)) { failed_ids.insert(op.id); continue; }
         if (const std::u16string t = base::UTF8ToUTF16(op.title); n->GetTitle() != t)
@@ -447,15 +521,34 @@ bool ZanSyncBookmarksAdapter::ApplyBookmarksDoc(const base::DictValue& doc, int6
         if (!IsUnderSyncableRoot(n) || !n->is_url() || !IsSafeGurl(g)) { failed_ids.insert(op.id); continue; }
         if (n->url() != g) model_->SetURL(n, g, kEditSource);
       } else if (op.kind == BookmarkApplyOpKind::kMove) {
-        const BookmarkNode* np = ResolveParentNode(op.parent_id);
+        const BookmarkNode* np = resolve_parent(op.parent_id);
         if (!IsUnderSyncableRoot(n) || !np || !np->is_folder() ||
             !IsSyncableParentOrDescendant(np) || np->HasAncestor(n)) { failed_ids.insert(op.id); continue; }
         size_t mi = MapSyncOrderToRealIndex(np, op.index, n);
         model_->Move(n, np, mi > np->children().size() ? np->children().size() : mi);
+      } else if (op.kind == BookmarkApplyOpKind::kRebindSyncId) {
+        if (!IsUnderSyncableRoot(n) || !IsValidBookmarkEntryId(op.target_id) ||
+            find_live(op.target_id) != nullptr) {
+          failed_ids.insert(op.target_id);
+          continue;
+        }
+        model_->SetNodeMetaInfo(n, kSyncIdMetaInfoKey, op.target_id);
+        live_by_sync_id.erase(NormalizeBookmarkId(op.id));
+        live_by_sync_id[NormalizeBookmarkId(op.target_id)] = n;
       } else if (op.kind == BookmarkApplyOpKind::kDelete && IsUnderSyncableRoot(n)) {
         if (n->is_folder()) EvacuateUnsyncedChildrenBeforeRemove(n);
+        EraseSubtreeFromIndex(n, 0, &live_by_sync_id);
         model_->Remove(n, kEditSource, FROM_HERE);
       }
+    }
+  }
+  for (const auto& [old_id, new_id] : plan.converged_sync_ids) {
+    if (failed_ids.count(new_id)) continue;
+    tracker_.ForgetLiveId(old_id);
+    if (auto it = unknown_entry_fields_.find(old_id); it != unknown_entry_fields_.end()) {
+      auto& dst = unknown_entry_fields_[new_id];
+      for (const auto [k, v] : it->second) if (!dst.Find(k)) dst.Set(k, v.Clone());
+      unknown_entry_fields_.erase(it);
     }
   }
   for (const auto [k, v] : parsed->unknown_doc_fields) unknown_doc_fields_.Set(k, v.Clone());
@@ -474,12 +567,15 @@ bool ZanSyncBookmarksAdapter::ApplyBookmarksDoc(const base::DictValue& doc, int6
   }
   for (const auto& [id, extra] : parsed->unknown_entry_fields)
     if (!tombstoned_ids.count(id) && !accepted_ids.count(id) && !failed_ids.count(id) &&
-        IsUnderSyncableRoot(FindNodeBySyncId(id))) {
+        IsUnderSyncableRoot(find_live(id))) {
       auto& dst = unknown_entry_fields_[id];
       for (const auto [k, v] : extra) if (!dst.Find(k)) dst.Set(k, v.Clone());
     }
+  tracker_.MarkAppliedRemote();
   PersistState();
-  if (plan.resync_needed && on_structural_changed_) on_structural_changed_.Run();
+  const bool need_followup_push =
+      plan.resync_needed || (was_awaiting_initial_pull && !local_snapshots.empty());
+  if (need_followup_push && on_structural_changed_) on_structural_changed_.Run();
   return true;
 }
 
@@ -503,8 +599,9 @@ void ZanSyncBookmarksAdapter::BookmarkNodeMoved(const BookmarkNode* old_p, size_
 }
 void ZanSyncBookmarksAdapter::BookmarkNodeAdded(const BookmarkNode* p, size_t i, bool) {
   if (applying_remote_ || !IsSyncableParentOrDescendant(p)) return;
-  if (i < p->children().size() && IsSyncableNode(p->children()[i].get()))
-    tracker_.RecordLiveMutation(NodeSyncId(p->children()[i].get()), CurrentEpochMs());
+  if (i < p->children().size()) {
+    ClearCollidingSyncIdMetaInSubtree(p->children()[i].get(), CurrentEpochMs(), 0);
+  }
   FinishLocalMutation();
 }
 void ZanSyncBookmarksAdapter::BookmarkNodeRemoved(const BookmarkNode* p, size_t, const BookmarkNode* n,
@@ -555,7 +652,7 @@ const BookmarkNode* ZanSyncBookmarksAdapter::FindNodeBySyncId(const std::string&
   const std::string norm = NormalizeBookmarkId(sid);
   if (const base::Uuid u = base::Uuid::ParseCaseInsensitive(norm); u.is_valid() && !IsChromiumReservedUuid(u))
     if (const auto* n = model_->GetNodeByUuid(u, BookmarkModel::NodeTypeForUuidLookup::kLocalOrSyncableNodes);
-        IsUnderSyncableRoot(n)) return n;
+        IsUnderSyncableRoot(n) && NodeSyncId(n) == norm) return n;
   for (const BookmarkNode* r : SyncableRoots())
     if (const auto* hit = FindNodeByMetaSyncIdRecursive(r, norm, 0); IsUnderSyncableRoot(hit)) return hit;
   return nullptr;
@@ -568,6 +665,34 @@ void ZanSyncBookmarksAdapter::EvacuateUnsyncedChildrenBeforeRemove(const Bookmar
   if (!fb || fb == f || fb->HasAncestor(f)) return;
   while (!f->children().empty() && f->children().front())
     model_->Move(f->children().front().get(), fb, fb->children().size());
+}
+void ZanSyncBookmarksAdapter::ClearCollidingSyncIdMetaInSubtree(const BookmarkNode* cur,
+                                                                int64_t now_ms,
+                                                                int d) {
+  if (!model_ || !cur || d > kMaxBookmarkTreeDepth) return;
+  if (IsSyncableNode(cur)) {
+    std::string cid;
+    if (cur->GetMetaInfo(kSyncIdMetaInfoKey, &cid) && IsValidBookmarkEntryId(cid)) {
+      const std::string norm = NormalizeBookmarkId(cid);
+      bool collides = false;
+      for (const BookmarkNode* r : SyncableRoots()) {
+        if (HasOtherNodeWithSyncIdRecursive(r, cur, norm, 0)) {
+          collides = true;
+          break;
+        }
+      }
+      if (collides) {
+        base::AutoReset<bool> guard(&applying_remote_, true);
+        model_->DeleteNodeMetaInfo(cur, kSyncIdMetaInfoKey);
+      }
+    }
+    tracker_.RecordLiveMutation(NodeSyncId(cur), now_ms);
+  }
+  if (cur->is_folder()) {
+    for (const auto& cp : cur->children()) {
+      ClearCollidingSyncIdMetaInSubtree(cp.get(), now_ms, d + 1);
+    }
+  }
 }
 void ZanSyncBookmarksAdapter::RecordSubtreeRemoval(const BookmarkNode* n, int64_t now_ms, int d) {
   if (!n || d > kMaxBookmarkTreeDepth) return;

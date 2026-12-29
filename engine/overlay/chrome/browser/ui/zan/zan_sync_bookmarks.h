@@ -79,6 +79,7 @@ class ZanSyncBookmarksAdapter : public bookmarks::BookmarkModelObserver {
   const bookmarks::BookmarkNode* ResolveParentNode(const std::string& parent_id) const;
   const bookmarks::BookmarkNode* FindNodeBySyncId(const std::string& sync_id) const;
   void EvacuateUnsyncedChildrenBeforeRemove(const bookmarks::BookmarkNode* folder);
+  void ClearCollidingSyncIdMetaInSubtree(const bookmarks::BookmarkNode* node, int64_t now_ms, int depth);
   void RecordSubtreeRemoval(const bookmarks::BookmarkNode* node, int64_t now_ms, int depth);
 
   raw_ptr<bookmarks::BookmarkModel> model_ = nullptr;

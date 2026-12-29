@@ -113,16 +113,19 @@ struct LocalBookmarkNodeSnapshot {
 struct BookmarkTombstone { std::string id; int64_t updated_at_ms = 0, deleted_at_ms = 0; };
 struct BookmarkSyncPersistedState {
   std::map<std::string, int64_t> live_updated_at_ms; std::vector<BookmarkTombstone> tombstones;
+  bool has_applied_remote = false;
 };
-enum class BookmarkApplyOpKind { kCreateFolder, kCreateUrl, kUpdateTitle, kUpdateUrl, kMove, kDelete };
+enum class BookmarkApplyOpKind { kCreateFolder, kCreateUrl, kUpdateTitle, kUpdateUrl, kMove, kDelete, kRebindSyncId };
 struct BookmarkApplyOp {
   BookmarkApplyOpKind kind = BookmarkApplyOpKind::kCreateUrl;
   std::string id, title, url, parent_id; int64_t index = 0, updated_at_ms = 0;
+  std::string target_id;
 };
 struct BookmarkSyncApplyPlan {
   std::vector<BookmarkApplyOp> ops; std::vector<BookmarkTombstone> merged_tombstones;
   std::vector<std::pair<std::string, int64_t>> accepted_remote_timestamps;
   std::map<std::string, std::map<std::string, std::string>> accepted_extra_fields;
+  std::vector<std::pair<std::string, std::string>> converged_sync_ids;
   bool has_changes = false, resync_needed = false;
 };
 
@@ -169,6 +172,7 @@ struct BookmarkTombstoneTracker {
   int64_t retention_ms = kSyncTombstoneRetentionMs;
   std::vector<BookmarkTombstone> tombstones;
   std::map<std::string, int64_t> live_timestamps;
+  bool has_applied_remote = false;
 
   int64_t ConsumePrior(const std::string& key, bool erase_live) {
     int64_t prior = 0;
@@ -206,6 +210,10 @@ struct BookmarkTombstoneTracker {
     ConsumePrior(key, false);
     live_timestamps[key] = bookmark_policy_detail::ClampNonNeg(remote_ts_ms);
   }
+  void ForgetLiveId(std::string_view raw_id) {
+    if (!IsValidBookmarkEntryId(raw_id)) return;
+    live_timestamps.erase(NormalizeBookmarkId(raw_id));
+  }
   void ReplaceTombstones(std::vector<BookmarkTombstone> tombs, int64_t now_ms) {
     tombstones.clear();
     const int64_t ret = retention_ms > 0 ? retention_ms : kSyncTombstoneRetentionMs;
@@ -235,9 +243,14 @@ struct BookmarkTombstoneTracker {
       next.push_back(std::move(tombstones[i]));
     tombstones = std::move(next);
   }
-  BookmarkSyncPersistedState ExportState() const { return {live_timestamps, tombstones}; }
+  bool HasAppliedRemote() const { return has_applied_remote; }
+  void MarkAppliedRemote() { has_applied_remote = true; }
+  BookmarkSyncPersistedState ExportState() const {
+    return {live_timestamps, tombstones, has_applied_remote};
+  }
   void LoadState(BookmarkSyncPersistedState st, int64_t now_ms) {
     Clear();
+    has_applied_remote = st.has_applied_remote;
     for (const auto& [id, ts] : st.live_updated_at_ms)
       if (IsValidBookmarkEntryId(id) && ts >= 0)
         live_timestamps[NormalizeBookmarkId(id)] = bookmark_policy_detail::ClampNonNeg(ts);
@@ -245,13 +258,15 @@ struct BookmarkTombstoneTracker {
   }
   void MergeLoadedState(BookmarkSyncPersistedState disk, int64_t now_ms) {
     auto ml = std::move(live_timestamps); auto mt = std::move(tombstones);
+    const bool mem_applied = has_applied_remote;
     LoadState(std::move(disk), now_ms);
+    has_applied_remote = has_applied_remote || mem_applied;
     for (const auto& [id, ts] : ml) RecordLiveMutation(id, ts);
     for (const auto& t : mt) if (t.deleted_at_ms > 0) RecordRemoval(t.id, t.deleted_at_ms, false);
     Prune(now_ms);
   }
   const std::vector<BookmarkTombstone>& Tombstones() const { return tombstones; }
-  void Clear() { tombstones.clear(); live_timestamps.clear(); }
+  void Clear() { tombstones.clear(); live_timestamps.clear(); has_applied_remote = false; }
 };
 
 inline std::optional<SyncBookmarksDoc> BuildBookmarksExportDoc(
@@ -325,6 +340,159 @@ inline BookmarkSyncApplyPlan PlanBookmarkSyncApply(
       remote_by_id.emplace(e.id, std::move(e));
     else if (bookmark_policy_detail::EntryWins(e, it->second)) it->second = std::move(e);
   }
+  const std::string other_root(kBookmarkRootOtherId);
+  {
+    // Initial-import content deduplication: top-down 1-to-1 matching of
+    // unmatched remote live entries against local-only live nodes (not present
+    // in remote_by_id), converging local sync IDs to remote IDs without
+    // duplicating identical trees or resurrecting tombstones.
+    std::set<std::string> surviving_folders;
+    std::vector<std::string> dedup_remote_folders, dedup_remote_urls;
+    for (const auto& [rid, re] : remote_by_id) {
+      const auto lit = local_by_id.find(rid);
+      const auto tit = local_tomb.find(rid);
+      int64_t lu = (lit != local_by_id.end()) ? lit->second.updated_at_ms : 0, ld = 0;
+      if (tit != local_tomb.end() &&
+          SyncLwwEffectiveTs(tit->second.updated_at_ms, tit->second.deleted_at_ms) >= lu) {
+        lu = tit->second.updated_at_ms;
+        ld = tit->second.deleted_at_ms;
+      }
+      const bool remote_wins =
+          CompareSyncLww(lu, ld, re.updated_at_ms, re.deleted_at_ms) != SyncLwwWinner::kLocal;
+      if (remote_wins) {
+        if (re.IsFolder()) surviving_folders.insert(rid);
+      } else if (ld == 0 && lit != local_by_id.end() && lit->second.IsFolder()) {
+        surviving_folders.insert(rid);
+      }
+      if (!re.IsTombstone() && lit == local_by_id.end() && remote_wins) {
+        if (re.IsFolder()) dedup_remote_folders.push_back(rid);
+        else dedup_remote_urls.push_back(rid);
+      }
+    }
+    for (const auto& [lid, ln] : local_by_id) {
+      if (remote_by_id.find(lid) == remote_by_id.end() && ln.IsFolder()) {
+        surviving_folders.insert(lid);
+      }
+    }
+    if (!dedup_remote_folders.empty() || !dedup_remote_urls.empty()) {
+      auto eff_remote_parent = [&](const std::string& rid) -> std::string {
+        auto it = remote_by_id.find(rid);
+        if (it == remote_by_id.end()) return std::string();
+        const std::string& pid = it->second.parent_id;
+        if (IsReservedBookmarkRootId(pid)) return pid;
+        if (pid != rid && surviving_folders.count(pid)) return pid;
+        return other_root;
+      };
+      auto remote_order_key = [&](const std::string& rid) -> int64_t {
+        const auto& re = remote_by_id.at(rid);
+        return re.order.has_value() ? *re.order : kSyncMaxSafeJsonInt + 1;
+      };
+      std::map<std::string, int> rdepths;
+      for (const std::string& rid : dedup_remote_folders) {
+        int d = 0;
+        std::string cur = rid;
+        std::set<std::string> seen;
+        while (d < kMaxBookmarkTreeDepth && !cur.empty() && !IsReservedBookmarkRootId(cur) &&
+               seen.insert(cur).second) {
+          cur = eff_remote_parent(cur);
+          if (cur.empty()) break;
+          ++d;
+        }
+        rdepths[rid] = d;
+      }
+      std::stable_sort(dedup_remote_folders.begin(), dedup_remote_folders.end(),
+                       [&](const std::string& a, const std::string& b) {
+                         if (rdepths.at(a) != rdepths.at(b)) return rdepths.at(a) < rdepths.at(b);
+                         const int64_t oa = remote_order_key(a), ob = remote_order_key(b);
+                         return oa != ob ? oa < ob : a < b;
+                       });
+      std::stable_sort(dedup_remote_urls.begin(), dedup_remote_urls.end(),
+                       [&](const std::string& a, const std::string& b) {
+                         const int64_t oa = remote_order_key(a), ob = remote_order_key(b);
+                         return oa != ob ? oa < ob : a < b;
+                       });
+
+      struct LocalBucket {
+        std::vector<std::string> ids;
+        size_t next = 0;
+      };
+      using FolderKey = std::pair<std::string, std::string>;
+      using UrlKey = std::pair<FolderKey, std::string>;
+      std::map<FolderKey, LocalBucket> local_folders_by_key;
+      std::map<UrlKey, LocalBucket> local_urls_by_key;
+      auto raw_local_parent = [&](const LocalBookmarkNodeSnapshot& ln) -> std::string {
+        if (IsReservedBookmarkRootId(ln.parent_id)) return ln.parent_id;
+        auto pit = local_by_id.find(ln.parent_id);
+        if (pit != local_by_id.end() && pit->second.IsFolder() && ln.parent_id != ln.id) {
+          return ln.parent_id;
+        }
+        return other_root;
+      };
+      std::vector<const LocalBookmarkNodeSnapshot*> eligible_locals;
+      for (const auto& [lid, ln] : local_by_id) {
+        if (remote_by_id.find(lid) == remote_by_id.end()) eligible_locals.push_back(&ln);
+      }
+      std::stable_sort(eligible_locals.begin(), eligible_locals.end(),
+                       [](const LocalBookmarkNodeSnapshot* a, const LocalBookmarkNodeSnapshot* b) {
+                         return a->order != b->order ? a->order < b->order : a->id < b->id;
+                       });
+      for (const LocalBookmarkNodeSnapshot* ln : eligible_locals) {
+        FolderKey fk{raw_local_parent(*ln), bookmark_policy_detail::SafeUtf8(ln->title)};
+        if (ln->IsFolder()) {
+          local_folders_by_key[std::move(fk)].ids.push_back(ln->id);
+        } else if (ln->url.has_value()) {
+          local_urls_by_key[{std::move(fk), *ln->url}].ids.push_back(ln->id);
+        }
+      }
+
+      std::map<std::string, std::string> local_to_remote, remote_to_local;
+      auto record_convergence = [&](const std::string& lid, const std::string& rid) {
+        local_to_remote.emplace(lid, rid);
+        remote_to_local.emplace(rid, lid);
+        plan.converged_sync_ids.emplace_back(lid, rid);
+        plan.ops.push_back({BookmarkApplyOpKind::kRebindSyncId, lid, {}, {}, {}, 0, 0, rid});
+      };
+      for (const std::string& rid : dedup_remote_folders) {
+        const auto& re = remote_by_id.at(rid);
+        const std::string rpar = eff_remote_parent(rid);
+        const auto rit = remote_to_local.find(rpar);
+        const std::string target_lpar = rit != remote_to_local.end() ? rit->second : rpar;
+        auto bit = local_folders_by_key.find({target_lpar, bookmark_policy_detail::SafeUtf8(re.title)});
+        if (bit != local_folders_by_key.end() && bit->second.next < bit->second.ids.size()) {
+          record_convergence(bit->second.ids[bit->second.next++], rid);
+        }
+      }
+      for (const std::string& rid : dedup_remote_urls) {
+        const auto& re = remote_by_id.at(rid);
+        if (!re.url.has_value()) continue;
+        const std::string rpar = eff_remote_parent(rid);
+        const auto rit = remote_to_local.find(rpar);
+        const std::string target_lpar = rit != remote_to_local.end() ? rit->second : rpar;
+        auto bit = local_urls_by_key.find(
+            {{target_lpar, bookmark_policy_detail::SafeUtf8(re.title)}, *re.url});
+        if (bit != local_urls_by_key.end() && bit->second.next < bit->second.ids.size()) {
+          record_convergence(bit->second.ids[bit->second.next++], rid);
+        }
+      }
+      if (!local_to_remote.empty()) {
+        plan.resync_needed = true;
+        std::map<std::string, LocalBookmarkNodeSnapshot> rebound_local;
+        for (auto& [lid, ln] : local_by_id) {
+          if (auto pit = local_to_remote.find(ln.parent_id); pit != local_to_remote.end()) {
+            ln.parent_id = pit->second;
+          }
+          if (auto it = local_to_remote.find(lid); it != local_to_remote.end()) {
+            ln.id = it->second;
+            ln.updated_at_ms = 0;
+            rebound_local.emplace(ln.id, std::move(ln));
+          } else {
+            rebound_local.emplace(lid, std::move(ln));
+          }
+        }
+        local_by_id = std::move(rebound_local);
+      }
+    }
+  }
   struct DesiredNode {
     std::string id, title; std::optional<std::string> url; std::string parent_id;
     std::optional<int64_t> order; size_t tie_rank = 0; int64_t updated_at_ms = 0;
@@ -381,7 +549,6 @@ inline BookmarkSyncApplyPlan PlanBookmarkSyncApply(
   for (size_t i : ComputeRetainedTombstoneIndicesForMerge(
            eff, tids, del, now_ms, tombstone_retention_ms, max_tombstones))
     plan.merged_tombstones.push_back(std::move(cand[i]));
-  const std::string other_root(kBookmarkRootOtherId);
   std::set<std::string> folders;
   for (const auto& [id, dn] : desired) if (!dn.url) folders.insert(id);
   for (auto& [id, dn] : desired)
@@ -428,7 +595,7 @@ inline BookmarkSyncApplyPlan PlanBookmarkSyncApply(
     auto& k = sim_kids[dn.parent_id];
     plan.ops.push_back({dn.url ? BookmarkApplyOpKind::kCreateUrl : BookmarkApplyOpKind::kCreateFolder,
                         dn.id, dn.title, dn.url.value_or(std::string()), dn.parent_id,
-                        static_cast<int64_t>(k.size()), dn.updated_at_ms});
+                        static_cast<int64_t>(k.size()), dn.updated_at_ms, {}});
     k.push_back(dn.id); sim[dn.id] = {dn.title, dn.url, dn.parent_id};
   };
   auto emit_move = [&](const std::string& id, const std::string& np, int64_t tgt) {
@@ -445,7 +612,7 @@ inline BookmarkSyncApplyPlan PlanBookmarkSyncApply(
     if (op == np && static_cast<int64_t>(oit - ok.begin()) == cl) return;
     ok.erase(oit); nk.insert(nk.begin() + static_cast<std::ptrdiff_t>(cl), id);
     nit->second.parent_id = np;
-    plan.ops.push_back({BookmarkApplyOpKind::kMove, id, {}, {}, np, cl, 0});
+    plan.ops.push_back({BookmarkApplyOpKind::kMove, id, {}, {}, np, cl, 0, {}});
   };
   auto emit_delete = [&](const std::string& id) {
     auto nit = sim.find(id);
@@ -453,7 +620,7 @@ inline BookmarkSyncApplyPlan PlanBookmarkSyncApply(
     auto& ok = sim_kids[nit->second.parent_id];
     if (auto p = std::find(ok.begin(), ok.end(), id); p != ok.end()) ok.erase(p);
     sim_kids.erase(id); sim.erase(nit);
-    plan.ops.push_back({BookmarkApplyOpKind::kDelete, id, {}, {}, {}, 0, 0});
+    plan.ops.push_back({BookmarkApplyOpKind::kDelete, id, {}, {}, {}, 0, 0, {}});
   };
   auto evacuate = [&](const std::string& cid, bool to_des) {
     if (auto kit = sim_kids.find(cid); kit != sim_kids.end())
@@ -504,11 +671,11 @@ inline BookmarkSyncApplyPlan PlanBookmarkSyncApply(
     auto sit = sim.find(id);
     if (sit == sim.end()) continue;
     if (sit->second.title != dn.title) {
-      plan.ops.push_back({BookmarkApplyOpKind::kUpdateTitle, id, dn.title, {}, {}, 0, 0});
+      plan.ops.push_back({BookmarkApplyOpKind::kUpdateTitle, id, dn.title, {}, {}, 0, 0, {}});
       sit->second.title = dn.title;
     }
     if (dn.url && sit->second.url != dn.url) {
-      plan.ops.push_back({BookmarkApplyOpKind::kUpdateUrl, id, {}, *dn.url, {}, 0, 0});
+      plan.ops.push_back({BookmarkApplyOpKind::kUpdateUrl, id, {}, *dn.url, {}, 0, 0, {}});
       sit->second.url = dn.url;
     }
   }
