@@ -1213,13 +1213,6 @@ int main(int argc, char** argv) {
   remote->retire(pkt2.lease, 0);
   CHECK(refs_of(wt1.target) == wt1.target_base);
 
-  // Dispatch a real accessibility activate action into live zan_remote.dll after frame2
-  // so frame2's incremental-damage baseline stays untouched.
-  const std::string ax_act =
-      zan::RemoteAxTree::FormatActionJson(sid, invocable_widget, "activate");
-  CHECK(!ax_act.empty());
-  remote->input_ax_action(sid, ax_act.data(), ax_act.size());
-
   // ---- 4. Invalid inputs / single-field lease tampering on a FRESH unconsumed packet ----
   remote->snapshot(sid, kSnapshot3, static_cast<uint32_t>(strlen(kSnapshot3)));
   CapturedPacket pkt3 = {};
@@ -1609,6 +1602,25 @@ int main(int argc, char** argv) {
 
   CHECK(gpu_api->retire(gpu_rec, to_gpu_lease(rec_pkt.lease)));
   remote->retire(rec_pkt.lease, 0);
+
+  // Dispatch a real accessibility activate action into live zan_remote.dll after
+  // IV_DEVICE_LOST recovery parity so activating a menu opener (e.g. Create New)
+  // cannot arm a 240 ms real-clock POPUP_HOLD_MS fallback timer across px_cold_ref
+  // and px_recovered (`view_logic_at` samples real QPC `ivr_now()`, not synthetic `now_ms`).
+  const std::string ax_act =
+      zan::RemoteAxTree::FormatActionJson(sid, invocable_widget, "activate");
+  CHECK(!ax_act.empty());
+  remote->input_ax_action(sid, ax_act.data(), ax_act.size());
+  {
+    const size_t before_ax = sink.packets.size();
+    now_ms += 16.0;
+    CHECK(remote->tick(now_ms) == 1);
+    for (size_t i = before_ax; i < sink.packets.size(); ++i) {
+      remote->retire(sink.packets[i].lease, 1);
+    }
+    sink.packets.resize(before_ax);
+  }
+
   remote->detach(sid);
   CHECK(gpu_api->unbind(gpu_rec, to_gpu_lease(rec_pkt.lease)));
   CHECK(gpu_api->destroy(gpu_rec));
