@@ -231,6 +231,7 @@ def make_handler(state: MockGoogleState):
                 if should_block:
                     state.kill_gate_hit.set()
                     state.kill_gate_release.wait(timeout=30)
+                    self.close_connection = True
                     return
                 if fail_post:
                     self._send_json(400, {"error": {"code": 400, "message": "simulated mid-upload interruption"}})
@@ -1581,6 +1582,8 @@ def run_all_tests(bin_path):
                 state.block_post_after = 12
                 state.kill_gate_hit.clear()
                 state.kill_gate_release.clear()
+            st_k_path = os.path.join(pdir(dir_k), "state.json")
+            init_st_k_size = os.stat(st_k_path).st_size
             merged_k_env = os.environ.copy()
             merged_k_env.update(sync_env)
             proc_k = subprocess.Popen(
@@ -1599,16 +1602,16 @@ def run_all_tests(bin_path):
                     raise AssertionError(
                         f"Timed out waiting for 13th POST kill gate (rc={rc_early}, post_count={state.post_count}, stderr={err_txt!r})"
                     )
-                st_k_path = os.path.join(pdir(dir_k), "state.json")
+                # Poll via handle-free os.stat() only (never open() before kill/wait,
+                # so Windows FILE_SHARE_DELETE never blocks zan-sync's atomic rename).
                 deadline = time.monotonic() + 10.0
-                st_k_mid = None
+                checkpoint_grown = False
                 while time.monotonic() < deadline:
                     try:
-                        cand = json.load(open(st_k_path))
-                        if len(cand.get("file_ids", {})) >= 12 and len(cand.get("content_hashes", {})) >= 12:
-                            st_k_mid = cand
+                        if os.stat(st_k_path).st_size >= init_st_k_size + 1800:
+                            checkpoint_grown = True
                             break
-                    except Exception:
+                    except OSError:
                         pass
                     time.sleep(0.01)
                 proc_k.kill()
@@ -1620,8 +1623,8 @@ def run_all_tests(bin_path):
                 if proc_k.poll() is None:
                     proc_k.kill()
                     proc_k.wait(timeout=10)
-            assert st_k_mid is not None, "Expected >=12 checkpointed file_ids/content_hashes on disk before kill()"
-            st_k_disk = json.load(open(os.path.join(pdir(dir_k), "state.json")))
+            assert checkpoint_grown, "Expected state.json to grow past 2 checkpoint batches before kill()"
+            st_k_disk = json.load(open(st_k_path))
             assert len(st_k_disk["file_ids"]) >= 12 and len(st_k_disk["content_hashes"]) >= 12
             assert st_k_disk["last_sync_ms"] == 0, f"Expected last_sync_ms==0 after mid-upload kill, got {st_k_disk['last_sync_ms']}"
             assert not os.path.exists(os.path.join(pdir(dir_k), "inbox.json")), "inbox.json must not exist after mid-upload kill"
