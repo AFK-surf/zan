@@ -7,6 +7,12 @@ import "mobile_core"
 import "ui"
 import "zan_sync_core"
 
+let NEXT_ENVELOPE_CLEAR_GEN : AtomicInt = AtomicInt::new(1)
+
+pub fn next_envelope_clear_gen() -> Int {
+  NEXT_ENVELOPE_CLEAR_GEN.fetch_add(1)
+}
+
 ///| Deterministic 16-hex FNV-1a 64-bit file key bound to `(account_key, device_id)`.
 pub fn pending_pins_file_key(account_key : String, device_id : String) -> String {
   let mut h : Int64 = -3750763034362895579L
@@ -30,9 +36,9 @@ pub enum PersistCmd {
   SaveState(String)
   LoadDeviceId(String)
   LoadPendingPins(Int, Int, Int, String, String)
-  SavePendingPins(Int, Int, String, String)
-  MergePendingPins(Int, Int, String, String, String, String)
-  ClearPendingPins(Int, Int, String, String, String)
+  SavePendingPins(Int, Int, String, String, Int)
+  MergePendingPins(Int, Int, String, String, String, String, Int)
+  ClearPendingPins(Int, Int, String, String, String, Int)
   LoadTokens(Int, Int)
   SaveTokens(Int, Int, String)
   ClearTokens(Int, Int)

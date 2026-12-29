@@ -87,6 +87,12 @@ pub struct MobileAppState {
   priv ctrl_gen : signals::Ref[Int]
   priv state_load_phase : signals::Ref[StateLoadPhase]
   priv state_load_gen : signals::Ref[Int]
+  priv has_completed_state_load : signals::Ref[Bool]
+  priv disk_deferred_invalidated : signals::Ref[Bool]
+  priv pending_clear_envelope_accounts : Map[String, Int]
+  priv inflight_clear_envelopes : Array[(Int, String)]
+  priv inflight_pins_persist_clears : Array[(Int, Int, String, Int)]
+  priv pending_clear_tokens_before_attach : signals::Ref[Bool]
   priv user_chose_shell_tab : signals::Ref[Bool]
   priv startup_search_intent : signals::Ref[Bool]
   priv startup_ops : Array[StartupOp]
@@ -158,6 +164,12 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     ctrl_gen: signals::ref_new(0),
     state_load_phase: signals::ref_new(StateLoadPhase::Idle),
     state_load_gen: signals::ref_new(0),
+    has_completed_state_load: signals::ref_new(false),
+    disk_deferred_invalidated: signals::ref_new(false),
+    pending_clear_envelope_accounts: Map::new(),
+    inflight_clear_envelopes: [],
+    inflight_pins_persist_clears: [],
+    pending_clear_tokens_before_attach: signals::ref_new(false),
     user_chose_shell_tab: signals::ref_new(false),
     startup_search_intent: signals::ref_new(false),
     startup_ops: [],
@@ -1272,6 +1284,7 @@ pub fn MobileAppState::sync_feature_enabled(self : MobileAppState) -> Bool {
 
 fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_enabled : Bool, next_enabled : Bool) -> Unit {
   if !next_enabled {
+    if prev_enabled && !self.has_completed_state_load.v { self.disk_deferred_invalidated.v = true }
     self.clear_deferred_unpin_tombstones()
     self.sync_inflight_title_edited.clear()
     self.sync_requested_while_loading_pins.v = 0
@@ -1310,7 +1323,15 @@ fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_ena
   }
 }
 
-pub fn MobileAppState::set_sync_feature_enabled(self : MobileAppState, enabled : Bool) -> Unit { if self.manager.v.settings.sync_feature_enabled != enabled { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, sync_feature_enabled: enabled } }) } }
+pub fn MobileAppState::set_sync_feature_enabled(self : MobileAppState, enabled : Bool) -> Unit {
+  if !enabled && !self.has_completed_state_load.v {
+    self.disk_deferred_invalidated.v = true
+    self.clear_deferred_unpin_tombstones()
+  }
+  if self.is_buffering_startup() || self.manager.v.settings.sync_feature_enabled != enabled {
+    self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, sync_feature_enabled: enabled } })
+  }
+}
 
 ///| Picks one setting. The one there is already is nothing to save, but a choice still while the saved ones are read.
 pub fn MobileAppState::set_search_engine(self : MobileAppState, engine : mobile_core::SearchEngine) -> Unit {
@@ -1604,8 +1625,20 @@ pub fn MobileAppState::tick_sync_scheduler(self : MobileAppState) -> Bool {
   self.dispatch_pending_sync_followup()
 }
 
+///| Attaches the single FIFO persistence worker at startup and flushes any
+///| pre-attach logout token/envelope clears. Production hosts attach once at boot;
+///| hot-swapping a live worker with an in-flight queue is out of scope.
 pub fn MobileAppState::attach_persist_worker(self : MobileAppState, w : ui::Worker[PersistCmd, PersistEv]) -> Unit {
   self.persist_worker.v = Some(w)
+  if self.pending_clear_tokens_before_attach.v {
+    self.pending_clear_tokens_before_attach.v = false
+    self.token_persist_seq.v += 1
+    let seq = self.token_persist_seq.v
+    if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
+      self.last_token_persist_error.v = "persist worker closed"
+    }
+  }
+  if self.sync_ctrl.v is Some(ctrl) { self.flush_pending_envelope_clears(ctrl) }
 }
 
 pub fn MobileAppState::attach_sync_worker(self : MobileAppState, w : ui::Worker[SyncCmd, SyncEv]) -> Unit {
@@ -1736,8 +1769,38 @@ pub fn MobileAppState::request_device_id_load(self : MobileAppState) -> Bool {
   w.send(PersistCmd::LoadDeviceId(prefix))
 }
 
+fn MobileAppState::queue_pending_clear_envelope(self : MobileAppState, acc : String) -> Unit {
+  if acc == "" { return }
+  self.pending_clear_envelope_accounts.set(acc, next_envelope_clear_gen())
+}
+
+fn MobileAppState::flush_pending_envelope_clears(self : MobileAppState, ctrl : MobileAuthSyncController) -> Unit {
+  if self.pending_clear_envelope_accounts.is_empty() { return }
+  if mobile_core::validate_mobile_device_id(ctrl.store.device_id).is_err() { return }
+  let w = match self.persist_worker.v { Some(x) => x; None => return }
+  let dev = ctrl.store.device_id
+  let accs : Array[String] = []
+  for acc in self.pending_clear_envelope_accounts.keys() { accs.push(acc) }
+  zan_sync_core::sort_strings(accs)
+  for acc in accs {
+    let req_gen = match self.pending_clear_envelope_accounts.get(acc) { Some(g) => g; None => continue }
+    let clear_ep = -req_gen
+    let mut in_flight = false
+    for pair in self.inflight_clear_envelopes { if pair.0 == clear_ep && pair.1 == acc { in_flight = true; break } }
+    if in_flight { continue }
+    let fk = pending_pins_file_key(acc, dev)
+    if w.send(PersistCmd::ClearPendingPins(self.ctrl_gen.v, clear_ep, fk, acc, dev, req_gen)) {
+      self.inflight_clear_envelopes.push((clear_ep, acc))
+    } else {
+      self.last_pins_persist_error.v = "persist worker closed"
+      self.bump_sync()
+    }
+  }
+}
+
 pub fn MobileAppState::request_pending_pins_load(self : MobileAppState) -> Bool {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return false }
+  self.flush_pending_envelope_clears(ctrl)
   let (acc, fk) = match (ctrl.persistent_account_key(), ctrl.pins_file_key()) {
     (Some(a), Some(k)) => (a, k)
     _ => { self.pins_load_phase.v = PinsLoadPhase::Idle; return false }
@@ -1767,12 +1830,16 @@ fn MobileAppState::persist_pending_pins_if_ready(self : MobileAppState) -> Unit 
   let cg = self.ctrl_gen.v
   let is_clear = !ctrl.store.has_persisted_sync_state()
   let covered = if is_clear { [] } else { self.covered_deferred_unpins(ctrl) }
+  let min_cgen = self.pending_clear_envelope_accounts.get(acc).unwrap_or(0)
   let ok = if is_clear {
-    w.send(PersistCmd::ClearPendingPins(cg, ep, fk, acc, ctrl.store.device_id))
+    w.send(PersistCmd::ClearPendingPins(cg, ep, fk, acc, ctrl.store.device_id, 0))
   } else {
-    w.send(PersistCmd::SavePendingPins(cg, ep, fk, ctrl.store.encode_pending_pins_envelope(acc)))
+    w.send(PersistCmd::SavePendingPins(cg, ep, fk, ctrl.store.encode_pending_pins_envelope(acc), min_cgen))
   }
-  if ok { self.inflight_pins_persist_unpins.push((ep, covered)) } else { self.last_pins_persist_error.v = "persist worker closed"; self.bump_sync() }
+  if ok {
+    if !is_clear && min_cgen > 0 { self.inflight_pins_persist_clears.push((cg, ep, acc, min_cgen)) }
+    self.inflight_pins_persist_unpins.push((ep, covered))
+  } else { self.last_pins_persist_error.v = "persist worker closed"; self.bump_sync() }
 }
 
 fn MobileAppState::persist_pending_pins_mutation(self : MobileAppState) -> Unit {
@@ -1785,7 +1852,12 @@ fn MobileAppState::persist_pending_pins_mutation(self : MobileAppState) -> Unit 
     _ => return
   }
   let covered = self.covered_deferred_unpins(ctrl)
-  if w.send(PersistCmd::MergePendingPins(self.ctrl_gen.v, ep, fk, acc, ctrl.store.device_id, ctrl.store.encode_pending_pins_envelope(acc))) {
+  let min_cgen = self.pending_clear_envelope_accounts.get(acc).unwrap_or(0)
+  let ok = w.send(PersistCmd::MergePendingPins(self.ctrl_gen.v, ep, fk, acc, ctrl.store.device_id, ctrl.store.encode_pending_pins_envelope(acc), min_cgen))
+  if ok {
+    if min_cgen > 0 {
+      self.inflight_pins_persist_clears.push((self.ctrl_gen.v, ep, acc, min_cgen))
+    }
     self.inflight_pins_persist_unpins.push((ep, covered))
   } else {
     self.last_pins_persist_error.v = "persist worker closed"
@@ -1801,6 +1873,8 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         Err(e) => { self.state_load_phase.v = StateLoadPhase::Failed; self.last_state_persist_error.v = e; self.startup_search_intent.v = false; self.bump() }
         Ok(None) => {
           self.state_load_phase.v = StateLoadPhase::Ready
+          self.has_completed_state_load.v = true
+          self.disk_deferred_invalidated.v = false
           self.last_state_persist_error.v = ""
           let user_chose_tab = self.user_chose_shell_tab.v || self.has_draft()
           self.user_chose_shell_tab.v = false
@@ -1857,6 +1931,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           Err(e) => { self.state_load_phase.v = StateLoadPhase::Failed; self.last_state_persist_error.v = e; self.startup_search_intent.v = false; self.bump() }
           Ok(restored_store) => {
             self.state_load_phase.v = StateLoadPhase::Ready
+            self.has_completed_state_load.v = true
             self.last_state_persist_error.v = ""
             let was_incog = self.manager.v.incognito_mode
             let prev_incog_active = if was_incog {
@@ -1871,6 +1946,18 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             let undoes = self.space_store.v.closed_tab_undo is Some(_)
             let was_shield = self.space_store.v.opaque_shield_armed
             let prev_sync = self.manager.v.settings.sync_feature_enabled
+            let disk_deferred_invalidated = self.disk_deferred_invalidated.v
+            self.disk_deferred_invalidated.v = false
+            let had_stale_disk_deferred = disk_deferred_invalidated && !restored_store.deferred_unpin_tombstones.is_empty()
+            if disk_deferred_invalidated {
+              restored_store.deferred_unpin_tombstones.clear()
+            }
+            let mem_deferred_unpins : Array[(String, String, Int64)] = []
+            if self.sync_ctrl.v is Some(ctrl) && ctrl.is_signed_in() && ctrl.persistent_account_key() is Some(cur_acc) {
+              for d in self.space_store.v.deferred_unpin_tombstones {
+                if d.0 == cur_acc { mem_deferred_unpins.push(d) }
+              }
+            }
             let normal_ids : Array[String] = []
             for s in self.slots { if s.persistent { normal_ids.push(s.tab_id) } }
             for tid in normal_ids { self.close_slot(tid) }
@@ -1878,8 +1965,13 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             self.reconcile_removed_tabs()
             restored_store.tabs = self.manager.v
             self.space_store.v = restored_store
+            for d in mem_deferred_unpins {
+              if !self.space_store.v.deferred_unpin_tombstones.contains(d) {
+                self.space_store.v.deferred_unpin_tombstones.push(d)
+              }
+            }
             self.remember_regular_space()
-            let saved = if self.startup_ops.length() > 0 { Some(self.encode_normal_snapshot()) } else { None }
+            let saved = if self.startup_ops.length() > 0 || had_stale_disk_deferred { Some(self.encode_normal_snapshot()) } else { None }
             let ops : Array[StartupOp] = []
             for op in self.startup_ops { ops.push(op) }
             self.startup_ops.clear()
@@ -1996,7 +2088,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             // (into Incognito and out again, or back where it was: nothing to save)
             if saved is Some(before) {
               let after = self.encode_normal_snapshot()
-              if after != before { self.persist_normal_snapshot(after) }
+              if after != before || had_stale_disk_deferred { self.persist_normal_snapshot(after) }
             }
             if self.find_tab_id.v is Some(fid) && (self.manager.v.active_tab_id != Some(fid) || self.shell_tab.untracked() != 0 || !signals::untracked(fn() { self.can_find() })) {
               self.close_find()
@@ -2010,6 +2102,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
     SavedState(Err(e)) => { self.last_state_persist_error.v = e; self.bump_load() }
     LoadedDeviceId(Ok(id)) => {
       if self.sync_ctrl.v is Some(ctrl) && ctrl.set_device_id(id) {
+        self.flush_pending_envelope_clears(ctrl)
         if ctrl.is_signed_in() {
           self.apply_deferred_unpin_tombstones(ctrl)
           if self.pins_load_phase.v == PinsLoadPhase::Idle {
@@ -2028,6 +2121,15 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
       let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
       guard ctrl.persistent_account_key() == Some(expected_acc) else { return }
       guard ctrl.session_epoch() == ep || ctrl.store.ui_state == mobile_core::SyncUiState::PausedReauth else { return }
+      if self.pending_clear_envelope_accounts.get(expected_acc).is_some() {
+        self.pins_load_phase.v = PinsLoadPhase::Failed
+        self.sync_requested_while_loading_pins.v = 0
+        if self.last_pins_persist_error.v == "" {
+          self.last_pins_persist_error.v = "pending envelope clear incomplete"
+        }
+        self.bump_sync()
+        return
+      }
       match res {
         Err(e) => {
           self.pins_load_phase.v = PinsLoadPhase::Failed
@@ -2036,7 +2138,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           self.bump_sync()
         }
         Ok(None) => {
-          self.last_pins_persist_error.v = ""
+          if self.pending_clear_envelope_accounts.is_empty() { self.last_pins_persist_error.v = "" }
           self.pins_load_phase.v = PinsLoadPhase::Ready(ctrl.session_epoch())
           if ctrl.store.has_pending_mutations() { self.persist_pending_pins_if_ready() }
           self.consume_deferred_sync_after_pins_ready(ctrl)
@@ -2052,7 +2154,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
               self.bump_sync()
             }
             Ok(_) => {
-              self.last_pins_persist_error.v = ""
+              if self.pending_clear_envelope_accounts.is_empty() { self.last_pins_persist_error.v = "" }
               self.pins_load_phase.v = PinsLoadPhase::Ready(ctrl.session_epoch())
               let mut removed_any = false
               for p in ctrl.store.pending_pins() {
@@ -2074,6 +2176,69 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
       }
     }
     SavedPins(cg, ep, res) | ClearedPins(cg, ep, res) => {
+      if ev is PersistEv::ClearedPins(_, _, _) && ep < 0 {
+        let mut matched_acc : Option[String] = None
+        let kept_inf : Array[(Int, String)] = []
+        for pair in self.inflight_clear_envelopes {
+          if pair.0 == ep && matched_acc.is_none() { matched_acc = Some(pair.1) } else { kept_inf.push(pair) }
+        }
+        self.inflight_clear_envelopes.clear()
+        for pair in kept_inf { self.inflight_clear_envelopes.push(pair) }
+        if matched_acc is Some(acc) {
+          let gen = -ep
+          match res {
+            Ok(_) => {
+              if self.pending_clear_envelope_accounts.get(acc) == Some(gen) {
+                let _ = self.pending_clear_envelope_accounts.remove(acc)
+              }
+              if cg == self.ctrl_gen.v && self.last_pins_persist_error.v != "" && self.pending_clear_envelope_accounts.is_empty() {
+                self.last_pins_persist_error.v = ""
+                self.bump_sync()
+              }
+            }
+            Err(e) => {
+              if cg == self.ctrl_gen.v {
+                self.last_pins_persist_error.v = e
+                if self.pending_clear_envelope_accounts.get(acc) == Some(gen) &&
+                self.sync_ctrl.v is Some(ctrl) && ctrl.persistent_account_key() == Some(acc) {
+                  self.pins_load_phase.v = PinsLoadPhase::Failed
+                  self.sync_requested_while_loading_pins.v = 0
+                }
+                self.bump_sync()
+              }
+            }
+          }
+        }
+        return
+      }
+      let mut settled_acc : Option[String] = None
+      if ev is PersistEv::SavedPins(_, _, _) {
+        let mut matched_clear : Option[(String, Int)] = None
+        let kept_clears : Array[(Int, Int, String, Int)] = []
+        for entry in self.inflight_pins_persist_clears {
+          if entry.0 == cg && entry.1 == ep && matched_clear.is_none() {
+            matched_clear = Some((entry.2, entry.3))
+          } else {
+            kept_clears.push(entry)
+          }
+        }
+        self.inflight_pins_persist_clears.clear()
+        for entry in kept_clears { self.inflight_pins_persist_clears.push(entry) }
+        if matched_clear is Some((acc, cgen)) {
+          if res is Ok(_) {
+            if self.pending_clear_envelope_accounts.get(acc) == Some(cgen) {
+              let _ = self.pending_clear_envelope_accounts.remove(acc)
+              settled_acc = Some(acc)
+            }
+            let kept_inf : Array[(Int, String)] = []
+            for pair in self.inflight_clear_envelopes {
+              if !(pair.0 == -cgen && pair.1 == acc) { kept_inf.push(pair) }
+            }
+            self.inflight_clear_envelopes.clear()
+            for pair in kept_inf { self.inflight_clear_envelopes.push(pair) }
+          }
+        }
+      }
       guard cg == self.ctrl_gen.v && self.sync_ctrl.v is Some(c) && c.session_epoch() == ep else { return }
       let mut covered : Array[(String, String, Int64)] = []
       while !self.inflight_pins_persist_unpins.is_empty() {
@@ -2087,7 +2252,14 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
       match res {
         Ok(_) => {
           self.confirm_deferred_unpins(covered)
-          if self.last_pins_persist_error.v != "" { self.last_pins_persist_error.v = ""; self.bump_sync() }
+          if settled_acc is Some(acc) && c.persistent_account_key() == Some(acc) && self.pins_load_phase.v == PinsLoadPhase::Failed {
+            self.pins_load_phase.v = PinsLoadPhase::Ready(ep)
+            if self.pending_clear_envelope_accounts.is_empty() { self.last_pins_persist_error.v = "" }
+            self.bump_sync()
+          } else if self.last_pins_persist_error.v != "" && self.pending_clear_envelope_accounts.is_empty() {
+            self.last_pins_persist_error.v = ""
+            self.bump_sync()
+          }
         }
         Err(e) => { self.last_pins_persist_error.v = e; self.bump_sync() }
       }
@@ -2300,6 +2472,7 @@ fn MobileAppState::persist_sync_tokens(self : MobileAppState, clear_if_unpersist
   guard self.persist_worker.v is Some(w) && self.sync_ctrl.v is Some(ctrl) else { return }
   match ctrl.stored_tokens_json() {
     Some(raw) => {
+      self.pending_clear_tokens_before_attach.v = false
       self.token_persist_seq.v += 1
       let seq = self.token_persist_seq.v
       if !w.send(PersistCmd::SaveTokens(self.ctrl_gen.v, seq, raw)) {
@@ -2524,7 +2697,9 @@ pub fn MobileAppState::complete_android_play_result(
 
 pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
-  let old_info = ctrl.sign_out()
+  let pre_acc = ctrl.persistent_account_key()
+  let _ = ctrl.sign_out()
+  if !self.has_completed_state_load.v { self.disk_deferred_invalidated.v = true }
   self.sync_auth_notice.v = ""
   self.pins_load_phase.v = PinsLoadPhase::Idle
   self.auto_restore_eligible.v = false
@@ -2533,17 +2708,19 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   self.sync_inflight_title_edited.clear()
   self.sync_requested_while_loading_pins.v = 0
   self.isolate_sync_pin_metadata(None)
+  if pre_acc is Some(acc) {
+    self.queue_pending_clear_envelope(acc)
+    self.flush_pending_envelope_clears(ctrl)
+  }
   if self.persist_worker.v is Some(w) {
-    if old_info is Some((ep, fk, acc, dev)) {
-      if !w.send(PersistCmd::ClearPendingPins(self.ctrl_gen.v, ep, fk, acc, dev)) {
-        self.last_pins_persist_error.v = "persist worker closed"
-      }
-    }
+    self.pending_clear_tokens_before_attach.v = false
     self.token_persist_seq.v += 1
     let seq = self.token_persist_seq.v
     if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
       self.last_token_persist_error.v = "persist worker closed"
     }
+  } else {
+    self.pending_clear_tokens_before_attach.v = true
   }
   self.bump_sync()
 }
