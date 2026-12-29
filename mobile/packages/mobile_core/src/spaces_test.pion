@@ -512,3 +512,105 @@ test "a title ending in an emoji keeps its presentation" {
   let s = MobileSpaceStore::new()
   debug_assert(s.edit_space("space-work", SpaceEdit::Title(" Love ❤️ ")) && spaces_test_read(s.snapshot_json()).spaces[0].title == "Love ❤️", "and is saved whole")
 }
+
+test "pinned site sync metadata roundtrips snapshot and clears on local edit or account switch" {
+  let s = MobileSpaceStore::new()
+  debug_assert(
+    s.pin_site("space-work", "https://docs.example.com", "Docs", sync_pin_id=Some("pin-desk-1"), sync_account_id=Some("lin@example.com")),
+    "pin with sync metadata succeeds",
+  )
+  debug_assert(
+    s.pin_site("space-design", "https://design.example.com", "Design", sync_pin_id=Some("pin-desk-2"), sync_account_id=Some("other@example.com")),
+    "second account pin succeeds",
+  )
+  let restored = spaces_test_read(s.snapshot_json())
+  debug_assert(
+    restored.spaces[0].pinned_sites.length() == 1 &&
+    restored.spaces[0].pinned_sites[0].sync_pin_id == Some("pin-desk-1") &&
+    restored.spaces[0].pinned_sites[0].sync_account_id == Some("lin@example.com"),
+    "snapshot_json persists and restores sync_pin_id and sync_account_id",
+  )
+  // Local edit without sync metadata clears prior sync_pin_id and sync_account_id.
+  debug_assert(restored.pin_site("space-work", "https://docs.example.com", "Docs Local"), "local edit succeeds")
+  debug_assert(
+    restored.spaces[0].pinned_sites[0].sync_pin_id is None && restored.spaces[0].pinned_sites[0].sync_account_id is None,
+    "local edit clears sync_pin_id and sync_account_id",
+  )
+  // Account switch clears metadata for non-matching accounts while keeping matching account metadata.
+  debug_assert(
+    restored.pin_site("space-work", "https://docs.example.com", "Docs", sync_pin_id=Some("pin-desk-1"), sync_account_id=Some("lin@example.com")),
+    "re-attach lin metadata",
+  )
+  debug_assert(restored.clear_sync_pin_metadata(keep_account_id=Some("other@example.com")), "clears lin metadata on switch to other")
+  debug_assert(restored.spaces[0].pinned_sites[0].sync_pin_id is None && restored.spaces[0].pinned_sites[0].sync_account_id is None, "lin pin metadata cleared")
+  debug_assert(restored.spaces[1].pinned_sites[0].sync_pin_id == Some("pin-desk-2") && restored.spaces[1].pinned_sites[0].sync_account_id == Some("other@example.com"), "other account metadata preserved")
+  debug_assert(restored.clear_sync_pin_metadata(keep_account_id=None), "sign-out clears all sync metadata")
+  debug_assert(restored.spaces[1].pinned_sites[0].sync_pin_id is None && restored.spaces[1].pinned_sites[0].sync_account_id is None, "all sync metadata cleared")
+}
+
+test "removing another space or closing incognito preserves closed tab undo in active space" {
+  let s = MobileSpaceStore::new()
+  let _ = s.open_tab_in_space(INCOGNITO_SPACE_ID, "https://incog.example.com", "Incog", 900L)
+  let t1 = match s.open_tab_in_space("space-work", "https://work.example.com/1", "Work 1", 1000L) { Some(t) => t; None => panic("missing t1") }
+  let _ = s.open_tab_in_space("space-work", "https://work.example.com/2", "Work 2", 1100L)
+  debug_assert(s.close_tab(t1.id, 1200L), "close tab populates closed_tab_undo in space-work")
+  debug_assert(s.closed_tab_undo is Some(u) && u.space_id == "space-work", "undo belongs to space-work")
+
+  // Removing an unrelated space must NOT clear space-work's undo.
+  debug_assert(s.remove_space("space-design"), "remove unrelated space-design")
+  debug_assert(s.closed_tab_undo is Some(u) && u.space_id == "space-work", "space-work undo preserved after removing space-design")
+
+  // Closing incognito space must NOT clear space-work's undo.
+  debug_assert(s.close_incognito_space().length() == 1, "close_incognito_space closed 1 incognito tab")
+  debug_assert(s.closed_tab_undo is Some(u) && u.space_id == "space-work", "space-work undo preserved after close_incognito_space")
+
+  // Removing the space that actually owns closed_tab_undo DOES clear it.
+  debug_assert(s.remove_space("space-work"), "remove owning space-work")
+  debug_assert(s.closed_tab_undo is None, "undo cleared when its owning space is removed")
+}
+
+test "account switch A to B to A clears old local space title timestamp so A remote title applies" {
+  let s = MobileSpaceStore::new()
+  debug_assert(s.edit_space("space-work", SpaceEdit::Title("AliceLocal")), "Alice renames space-work")
+  s.record_title_edit("space-work", 5000L, account_id=Some("alice@example.com"))
+  let view_b = DesktopSyncView::{
+    ..DesktopSyncView::empty(),
+    spaces: [SyncedSpace::{ id: "space-work", name: "BobOnly", pinned_tabs: [], updated_at_ms: 2000L }],
+  }
+  debug_assert(s.apply_synced_spaces_projection(view_b, account_id=Some("bob@example.com")), "Bob projection overrides title")
+  debug_assert(s.spaces[0].title == "BobOnly" && s.space_title_edited.get("space-work") is None, "Bob override invalidated Alice old timestamp")
+  let view_a = DesktopSyncView::{
+    ..DesktopSyncView::empty(),
+    spaces: [SyncedSpace::{ id: "space-work", name: "AliceRemote", pinned_tabs: [], updated_at_ms: 3000L }],
+  }
+  debug_assert(s.apply_synced_spaces_projection(view_a, account_id=Some("alice@example.com")), "switching back to Alice applies AliceRemote")
+  debug_assert(s.spaces[0].title == "AliceRemote", "BobOnly is not protected after switching back to Alice")
+}
+
+test "preserve_unknown_lww_fields retains nested desktop theme object on roundtrip" {
+  let theme_obj = json::JsonValue::JObj([json::field("mode", json::JsonValue::JStr("dark")), json::field("accent", json::JsonValue::JStr("#4B6BFF"))])
+  let base_entry = zan_sync_core::LwwEntry::{
+    id: "sp-work",
+    updated_at_ms: 1000L,
+    deleted_at_ms: None,
+    raw_fields: [
+      json::field("id", json::JsonValue::JStr("sp-work")),
+      json::field("name", json::JsonValue::JStr("Work")),
+      json::field("theme", theme_obj),
+      json::field("updated_at_ms", json::JsonValue::JInt(1000L)),
+    ],
+  }
+  let edited = zan_sync_core::LwwEntry::{
+    id: "sp-work",
+    updated_at_ms: 2000L,
+    deleted_at_ms: None,
+    raw_fields: [
+      json::field("id", json::JsonValue::JStr("sp-work")),
+      json::field("name", json::JsonValue::JStr("Renamed")),
+      json::field("updated_at_ms", json::JsonValue::JInt(2000L)),
+    ],
+  }
+  let enriched = preserve_unknown_lww_fields([edited], [base_entry])
+  let wire = json::stringify(json::JsonValue::JObj(enriched[0].raw_fields))
+  debug_assert(wire.contains("\"name\":\"Renamed\"") && wire.contains("\"mode\":\"dark\"") && wire.contains("#4B6BFF"), "nested theme object preserved across LWW edit")
+}

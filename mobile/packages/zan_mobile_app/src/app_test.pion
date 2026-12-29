@@ -961,7 +961,9 @@ fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64, worker_gen~ :
     worker_gen, session_epoch: epoch, sync_seq: seq, synced_at_ms,
     remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]",
     history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
-    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
+    active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]",
+    uploaded_bookmark_sigs_json: "[]", uploaded_visit_ids_json: "[]", uploaded_delete_keys_json: "[]",
+    history_cursors_json: "{}",
   })
 }
 
@@ -1626,6 +1628,9 @@ test "sync wake draws zero idle frames while unready and dispatches once when re
   debug_assert(state.request_persisted_load(), "enter Loading")
   state.handle_persist_event(PersistEv::LoadedState(1, Err("disk corrupt")))
   state.handle_persist_event(PersistEv::LoadedDeviceId(Ok("ios-dev-spin")))
+  if state.pins_load_phase() is PinsLoadPhase::Loading(pep, pgen) {
+    state.handle_persist_event(PersistEv::LoadedPendingPins(state.ctrl_gen(), pep, pgen, ctrl.persistent_account_key().unwrap_or(""), Ok(None)))
+  }
   t.frame()
   debug_assert(state.state_load_phase() == StateLoadPhase::Failed && state.next_sync_wake_delay_ms() is None, "Failed phase arms 0 timers")
   mobile_audit::assert_idle_quiet(t, ms=1000.0, label="failed-phase-zero-spin")

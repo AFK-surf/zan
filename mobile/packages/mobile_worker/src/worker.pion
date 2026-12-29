@@ -5,6 +5,7 @@ import "dal"
 import "fetch"
 import "fs"
 import "ioerr"
+import "json"
 import "mobile_core"
 import "os"
 import "rand"
@@ -163,6 +164,30 @@ pub fn execute_http_request(w : World, spec : seep_webdav::HttpRequestSpec, shou
   Ok(seep_webdav::HttpResponseView::{ status: resp.status, headers: hdrs, body: resp.body })
 }
 
+fn decode_pending_history_visits_json(raw : String) -> Result[Array[zan_sync_core::HistoryVisit], String] {
+  let out : Array[zan_sync_core::HistoryVisit] = []
+  if zan_sync_core::trim_ws(raw) == "" { return Ok(out) }
+  match json::parse(raw) {
+    Ok(json::JsonValue::JArr(items)) => {
+      for it in items { out.push(zan_sync_core::parse_strict_history_visit_value(it)?) }
+      Ok(out)
+    }
+    _ => Err("bad pending_history_visits_json")
+  }
+}
+
+fn decode_pending_history_deletes_json(raw : String) -> Result[Array[zan_sync_core::HistoryDelete], String] {
+  let out : Array[zan_sync_core::HistoryDelete] = []
+  if zan_sync_core::trim_ws(raw) == "" { return Ok(out) }
+  match json::parse(raw) {
+    Ok(json::JsonValue::JArr(items)) => {
+      for it in items { out.push(zan_sync_core::parse_strict_history_delete_value(it)?) }
+      Ok(out)
+    }
+    _ => Err("bad pending_history_deletes_json")
+  }
+}
+
 ///| Handles one `SyncCmd` with pre-read & final pre-send atomic epoch/worker_gen cancellation
 ///| (`SyncWorkerGuard`) and single-writer active-op tracking (`active_ops_atom`).
 pub fn handle_sync_cmd(
@@ -212,6 +237,11 @@ fn handle_sync_cmd_inner(
       let pending_pins = if zan_sync_core::trim_ws(req.pending_pins_json) == "" { [] } else {
         match zan_sync_core::parse_spaces_doc(req.pending_pins_json) { Ok(d) => d.pinned_tabs; Err(e) => { fail(e); return } }
       }
+      let pending_bookmarks = if zan_sync_core::trim_ws(req.pending_bookmarks_json) == "" { [] } else {
+        match zan_sync_core::parse_bookmarks_doc(req.pending_bookmarks_json) { Ok(d) => d.bookmarks; Err(e) => { fail(e); return } }
+      }
+      let pending_visits = match decode_pending_history_visits_json(req.pending_history_visits_json) { Ok(v) => v; Err(e) => { fail(e); return } }
+      let pending_deletes = match decode_pending_history_deletes_json(req.pending_history_deletes_json) { Ok(v) => v; Err(e) => { fail(e); return } }
       let cursors = match zan_mobile_app::decode_cursors_json(req.history_cursors_json) { Ok(c) => c; Err(e) => { fail(e); return } }
       let checked_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err("cancelled") } else { http_exec(spec) } }
       let run_once = fn(tok : String) {
@@ -220,7 +250,12 @@ fn handle_sync_cmd_inner(
           self_device_id: req.self_device_id, platform: mobile_core::Platform::from_wire(req.platform_wire),
           normal_tabs, pending_pins, history_cursors: cursors, now_ms: req.now_ms,
         }
-        mobile_core::run_drive_sync_cycle(input, checked_exec, should_cancel=cancelled)
+        mobile_core::run_drive_sync_cycle(
+          input, checked_exec, should_cancel=cancelled,
+          pending_bookmarks=pending_bookmarks,
+          pending_history_visits=pending_visits,
+          pending_history_deletes=pending_deletes,
+        )
       }
       let mut res = run_once(req.access_token)
       if !cancelled() && res is Err(mobile_core::SyncFailureKind::AuthExpired) && req.refresh_token != "" && req.token_url != "" && req.oauth_client_id != "" {
