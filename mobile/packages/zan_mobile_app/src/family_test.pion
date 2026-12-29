@@ -1537,3 +1537,62 @@ test "family: Page tray menu rows stack with zero vertical gap and keep at least
     r.t.dispose()
   }
 }
+
+///| How many capsules or discs `tall` high now drawn keep the half-point line round them.
+fn FamilyRig::lined(self : FamilyRig, tall : Double) -> Int {
+  let mut n = 0
+  for d in self.t.drawn() {
+    if d.alpha > 0.0 && d.h == tall && d.radius >= tall / 2.0 && d.edge.0 == family_line_w && (d.edge.1 & 0xFFL) > 0L { n += 1 }
+  }
+  n
+}
+
+test "family: the page's bar floats its address between its keys over the home indicator; a press on it edits the address, its end key opens the menu" {
+  for narrow in [false, true] {
+    let (w, h) = if narrow { (320.0, 568.0) } else { (393.0, 852.0) }
+    let r = family_rig(w~, h~)
+    let tabs = match r.at("3 tabs") { Some(x) => x; None => panic("no tabs key") }
+    let site = match r.at("docs.example.net") { Some(x) => x; None => panic("no address") }
+    let more = match r.at("More") { Some(x) => x; None => panic("no menu key") }
+    let plus = match r.at("New Tab") { Some(x) => x; None => panic("no New Tab") }
+    debug_assert(tabs.0 + tabs.2 <= site.0 && site.0 + site.2 <= plus.0 && more.0 >= site.0 && more.0 + more.2 <= site.0 + site.2, "\{w}: the address between the keys, its menu key in it")
+    debug_assert(tabs.1 == plus.1 && tabs.3 == plus.3 && site.1 + site.3 / 2.0 == tabs.1 + tabs.3 / 2.0, "\{w}: one line")
+    debug_assert(tabs.0 == w - plus.0 - plus.2 && site.1 + site.3 <= h - mobile_tokens::sp_24, "\{w}: as far in at either side, clear of the home indicator")
+    r.press("More")
+    debug_assert(r.shows("Refresh") && !r.state.normal_search_field.focused(), "\{w}: the end key opens the page's menu, not the address")
+    r.go("tap Close\nwait 700")
+    r.go("tap_unique docs.example.net\nwait 700")
+    debug_assert(r.state.normal_search_field.text() == "https://docs.example.net/guide" && r.state.normal_search_field.focused(), "\{w}: the address is up to be edited")
+    r.t.dispose()
+  }
+}
+
+test "family: the bar's address and keys and the search's field keep a half-point line, light, dark and in Incognito; Spaces' bar keeps none" {
+  for look in ["light", "dark", "incognito"] {
+    let r = family_rig(dark=look == "dark")
+    if look == "incognito" { family_open(r.t, r.state, "https://private.example.com", "Private", incognito=true); r.rest() }
+    debug_assert(r.lined(mobile_tokens::round_btn) == 3, look + ": the address and the two keys beside it")
+    r.go("tap New Tab\nwait 700")
+    debug_assert(r.lined(mobile_tokens::composer_h) == 1, look + ": the search's field, and nothing else of its panel")
+    r.go("type exam\nwait 400")
+    debug_assert(r.lined(mobile_tokens::composer_h) == 1, look + ": the same as words are typed")
+    r.go("tap Cancel\nwait 700")
+    r.state.shell_tab.set(1)
+    r.rest()
+    debug_assert(r.lined(mobile_tokens::round_btn) + r.lined(family_plus_h) == 0, look + ": none round the keys of Spaces' own bar")
+    r.t.dispose()
+  }
+}
+
+test "family: pressing the final point inside the address edits it" {
+  let r = family_rig(w=320.0, h=568.0, android=true, pages=0)
+  let host = "a-very-long-domain-that-needs-truncation.example.org"
+  family_open(r.t, r.state, "https://" + host + "/", "Test")
+  r.rest()
+  let d = match r.t.rect_of(host) { Some(v) => v; None => panic("no label") }
+  let m = match r.at("More") { Some(v) => v; None => panic("no menu") }
+  r.t.tap(d.0 + d.2 - 1.0, d.1 + d.3 / 2.0)
+  r.rest()
+  debug_assert(r.state.active_search_field().focused() && !r.shows("Refresh"), "label \{d.0}..\{d.0 + d.2}, More \{m.0}..\{m.0 + m.2}, Refresh \{r.shows("Refresh")}")
+  r.t.dispose()
+}
