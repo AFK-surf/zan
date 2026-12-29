@@ -150,6 +150,12 @@ fn build_sync_strip(
     }
     let dark = fn() -> Bool { lg::is_dark_in(bar) }
     let in_rail_row = fn() -> Bool { rail_place is Some(at) && (at.on)() && !at.pinned_layout.get() }
+    let sb_pads = fn() -> (Double, Double) {
+      match rail_place {
+        Some(at) => shell_ui::shell_rail_pads(at, shell_ui::SHELL_DOCKED_TRAILING_INSET)
+        None => (shell_ui::SP_8, shell_ui::SHELL_DOCKED_TRAILING_INSET)
+      }
+    }
     let action_disabled = fn() -> Bool {
       cur() == SyncStripKind::Failing && store.sync_status.get().state == "syncing"
     }
@@ -157,7 +163,14 @@ fn build_sync_strip(
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .height(view::Live::Is(Some(shell_ui::SHELL_ROW_H)))
-    .margin(view::Live::By(fn() { if in_rail_row() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 4.0, 0.0, 4.0) } }))
+    .margin(view::Live::By(fn() {
+      if in_rail_row() {
+        let (l, r) = sb_pads()
+        (shell_ui::RAIL_HOVER_EDGE - l, 0.0, shell_ui::RAIL_HOVER_EDGE - r, 0.0)
+      } else {
+        (0.0, 4.0, 0.0, 4.0)
+      }
+    }))
     .padding(view::Live::By(fn() { if tier() == 2 { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, 4.0, 0.0) } }))
     .gap(view::Live::By(fn() { if tier() == 2 { 0.0 } else { 2.0 } }))
     .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
@@ -199,7 +212,7 @@ fn build_sync_strip(
             .lies_along(view::Live::By(fn() { if in_rail_row() { view::Lies::Start } else { view::Lies::Middle } }))
             .padding(view::Live::By(fn() {
               if in_rail_row() {
-                (shell_ui::rail_icon_lead(shell_ui::IC_COMPACT) - shell_ui::SP_8, 0.0, 6.0, 0.0)
+                (shell_ui::rail_icon_lead(shell_ui::IC_COMPACT) - shell_ui::RAIL_HOVER_EDGE, 0.0, 6.0, 0.0)
               } else {
                 (0.0, 0.0, 0.0, 0.0)
               }
@@ -246,17 +259,30 @@ fn build_sync_strip(
               .min_width(view::Live::Is(Some(0.0)))
               .padding(view::Live::By(fn() {
                 if in_rail_row() {
-                  (shell_ui::rail_icon_lead(shell_ui::IC_COMPACT) - shell_ui::SP_8, 0.0, 6.0, 0.0)
+                  (shell_ui::rail_icon_lead(shell_ui::IC_COMPACT) - shell_ui::RAIL_HOVER_EDGE, 0.0, 6.0, 0.0)
                 } else {
                   (12.0, 0.0, 6.0, 0.0)
                 }
               }))
               .gap(view::Live::Is(8.0))
             } else {
-              b.width(view::Live::Is(Some(32.0))).rigid().center()
+              b
+              .width(view::Live::Is(Some(32.0)))
+              .rigid()
+              .center()
+              .margin(view::Live::By(fn() {
+                if in_rail_row() {
+                  // Concentric 4pt inset inside the [RAIL_HOVER_EDGE, card_w - RAIL_HOVER_EDGE] bar (`10 + 4 = 14`,
+                  // centering the 32x28 button at `RAIL_ICON_CENTER = 30pt` with `radius = SHELL_ROW_R`).
+                  (shell_ui::rail_icon_lead(32.0) - shell_ui::RAIL_HOVER_EDGE, 0.0, 0.0, 0.0)
+                } else {
+                  (0.0, 0.0, 0.0, 0.0)
+                }
+              }))
             }
+            let compact_rail = fn() -> Bool { t == 1 && in_rail_row() }
             let _ = b
-            .height(view::Live::Is(Some(shell_ui::SHELL_ROW_H)))
+            .height(view::Live::By(fn() { Some(if compact_rail() { 28.0 } else { shell_ui::SHELL_ROW_H }) }))
             .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
             .ground(view::Live::By(fn() {
               if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark()) } else { 0L }

@@ -377,6 +377,12 @@ fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[s
     let title = fn() -> String { tab_display_title(cur().tab) }
     let dark = fn() -> Bool { lg::is_dark_in(bar) }
     let in_rail_row = fn() -> Bool { rail_place is Some(at) && (at.on)() && !at.pinned_layout.get() }
+    let sb_lead = fn() -> Double {
+      match rail_place {
+        Some(at) => shell_ui::shell_rail_pads(at, shell_ui::SHELL_DOCKED_TRAILING_INSET).0
+        None => shell_ui::SP_8
+      }
+    }
     let e_of = fn() -> Double { match rail_place { Some(at) if (at.on)() => at.e.shown(bar); _ => 1.0 } }
     let p_of = fn() -> Double { match rail_place { Some(at) if (at.on)() => at.p.shown(bar); _ => 1.0 } }
     let _ = bar
@@ -412,7 +418,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[s
         .height(view::Live::By(fn() { Some(if in_rail_row() { shell_ui::RAIL_PITCH } else { 44.0 }) }))
         .padding(view::Live::By(fn() {
           if in_rail_row() {
-            (shell_ui::rail_icon_lead(shell_ui::SP_24) - shell_ui::SP_8, 0.0, shell_ui::SP_8, 0.0)
+            (shell_ui::rail_icon_lead(shell_ui::SP_24) - sb_lead(), 0.0, shell_ui::SP_8, 0.0)
           } else {
             (12.0, 0.0, 6.0, 0.0)
           }

@@ -89,7 +89,7 @@ test "RailPlace: shape, shell_shape, and slide cover left, right, dragged pinned
     (g_left.dx - 0.0).abs() < 0.01 && (g_left.dw - (-40.0)).abs() < 0.01 && g_left.dy == 0.0 && g_left.dh == 0.0,
     "left hover shape: \{g_left.dx}, \{g_left.dw}, \{g_left.dy}, \{g_left.dh}",
   )
-  debug_assert(g_left.corners == Some((0.0, 12.0, 12.0, 0.0)), "left hover corners")
+  debug_assert(g_left.corners == None, "left hover card keeps straight top/bottom edges under top toolbar")
   right.set(true)
   t.frame()
   let g_right = place.shape(root)
@@ -97,7 +97,7 @@ test "RailPlace: shape, shell_shape, and slide cover left, right, dragged pinned
     (g_right.dx - 40.0).abs() < 0.01 && (g_right.dw - (-40.0)).abs() < 0.01 && g_right.dy == 0.0 && g_right.dh == 0.0,
     "right hover shape: \{g_right.dx}, \{g_right.dw}, \{g_right.dy}, \{g_right.dh}",
   )
-  debug_assert(g_right.corners == Some((12.0, 0.0, 0.0, 12.0)), "right hover corners")
+  debug_assert(g_right.corners == None, "right hover card keeps straight top/bottom edges under top toolbar")
   debug_assert(place.slide(content, 244.0).abs() < 0.01, "right hover settled slide is 0")
   place.rail_narrow.set(true)
   mode.set(RailMode::Rail)
@@ -106,6 +106,10 @@ test "RailPlace: shape, shell_shape, and slide cover left, right, dragged pinned
   let sl_close = place.slide(content, RAIL_W)
   debug_assert((sh_close.dx - (-192.0)).abs() < 0.01 && (sh_close.dw - 192.0).abs() < 0.01, "right closing shell_shape: \{sh_close.dx}, \{sh_close.dw}")
   debug_assert((sl_close - (-192.0)).abs() < 0.01, "right closing slide keeps window X: \{sl_close}")
+  place.e.put(0.0)
+  t.frame()
+  let sl_rest = place.slide(content, RAIL_W)
+  debug_assert((sl_rest - (0.0 - RAIL_PAGE_GAP)).abs() < 0.01, "right resting rail shifts -RAIL_PAGE_GAP (-8pt) to center in 60pt channel: \{sl_rest}")
   place.rail_narrow.set(false)
   mode.set(RailMode::Pinned)
   room.set(0.0)

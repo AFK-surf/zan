@@ -2368,7 +2368,7 @@ fn zan_foot_btn(
           .row(view::Live::By(full_row))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .lies_along(view::Live::By(fn() { if full_row() { view::Lies::Start } else { view::Lies::Middle } }))
-          .padding(view::Live::By(fn() { if full_row() { (shell_ui::RAIL_ICON_X, 0.0, 8.0, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } }))
+          .padding(view::Live::By(fn() { if full_row() { (shell_ui::RAIL_ICON_X, 0.0, shell_ui::RAIL_HOVER_EDGE, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } }))
           .gap(view::Live::By(fn() { if full_row() { shell_ui::SP_10 } else { 0.0 } }))
         }
         None => {
