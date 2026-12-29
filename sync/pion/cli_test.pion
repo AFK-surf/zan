@@ -1,5 +1,6 @@
 ///| Unit tests for zan-sync CLI helpers (flag parsing, keyring slot naming, path helpers, diag log).
 
+import "dal"
 import "fetch"
 import "fs"
 import "rand"
@@ -135,4 +136,22 @@ test "delete_remote_persists_adapter_cleanup_pending_even_when_inbox_removal_fai
   let _ = fs::remove_dir(w, path_parent(pdir))
   let _ = fs::remove_dir(w, path_parent(path_parent(pdir)))
   let _ = fs::remove_dir(w, base)
+}
+
+test "matches_cached_entry_requires_matching_fid_version_and_size" {
+  let cm = CachedMeta::{ file_id: "fid_1", version: Some("3"), size: 120L }
+  let ok_entry = dal::GdrivePathEntry::{ file_id: "fid_1", version: Some("3"), size: Some(120L), modified_time: None }
+  assert(matches_cached_entry(ok_entry, cm), "exact fid+version+size matches")
+  let ok_no_sz = dal::GdrivePathEntry::{ file_id: "fid_1", version: Some("3"), size: None, modified_time: None }
+  assert(matches_cached_entry(ok_no_sz, cm), "exact fid+version with absent remote size matches")
+  let bad_ver = dal::GdrivePathEntry::{ file_id: "fid_1", version: Some("4"), size: Some(120L), modified_time: None }
+  assert(!matches_cached_entry(bad_ver, cm), "version bump invalidates cache")
+  let bad_fid = dal::GdrivePathEntry::{ file_id: "fid_2", version: Some("3"), size: Some(120L), modified_time: None }
+  assert(!matches_cached_entry(bad_fid, cm), "file_id swap invalidates cache")
+  let bad_sz = dal::GdrivePathEntry::{ file_id: "fid_1", version: Some("3"), size: Some(121L), modified_time: None }
+  assert(!matches_cached_entry(bad_sz, cm), "size mismatch invalidates cache")
+  let no_ver = dal::GdrivePathEntry::{ file_id: "fid_1", version: None, size: Some(120L), modified_time: None }
+  assert(!matches_cached_entry(no_ver, cm), "missing remote version falls back to GET")
+  let cm_no_ver = CachedMeta::{ file_id: "fid_1", version: None, size: 120L }
+  assert(!matches_cached_entry(ok_entry, cm_no_ver), "missing cached version falls back to GET")
 }

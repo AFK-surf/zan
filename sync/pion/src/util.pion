@@ -512,13 +512,18 @@ pub fn is_offline_fetch_error(e : fetch::FetchError) -> Bool {
   e.kind == fetch::ErrorKind::Connect || e.kind == fetch::ErrorKind::ConnectTimeout
 }
 
-pub fn execute_dal_request(w : World, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, DalRequestErr] {
+pub fn execute_dal_request(
+  w : World,
+  spec : seep_webdav::HttpRequestSpec,
+  keep : Option[fetch::Keep] = None,
+) -> Result[seep_webdav::HttpResponseView, DalRequestErr] {
   let is_lb = match zan_sync_core::validate_endpoint_url(spec.url) {
     Ok(v) => v
     Err(e) => return Err(DalRequestErr::Dal(dal::DalError::InvalidConfig(e)))
   }
   let req = fetch::minimal(spec.method, spec.url)
   configure_req(req, is_lb)
+  if keep is Some(k) { fetch::set_keep(req, k) }
   for h in spec.headers {
     let lk = zan_sync_core::ascii_lower(h.name)
     if lk == "host" || lk == "content-length" { continue }
