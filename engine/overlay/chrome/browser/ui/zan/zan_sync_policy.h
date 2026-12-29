@@ -1125,6 +1125,82 @@ inline bool ValidateOAuthLaunchUrl(std::string_view raw) {
   return raw.size() > kProdPrefix.size() &&
          raw.substr(0, kProdPrefix.size()) == kProdPrefix;
 }
+
+// Projects the user-visible `SyncStatusInfo` view for `StatusToDict()`:
+// - Preserves real build OAuth `configured` state even when `!feature_active`.
+// - Suppresses `consecutive_failures` while `offline` so UI does not flash an
+//   error badge during expected offline periods.
+// - Reflects in-flight active sync/login/logout as `state = "syncing"`.
+inline SyncStatusInfo ProjectSyncStatusView(
+    const SyncStatusInfo& status,
+    const SyncPrefs& eff,
+    bool feature_active,
+    bool in_flight,
+    bool active_op_is_logout,
+    bool offline,
+    std::optional<bool> oauth_configured) {
+  SyncStatusInfo view = status;
+  if (oauth_configured.has_value() && !feature_active) {
+    view.configured = *oauth_configured;
+  }
+  view.enabled = eff.enabled;
+  if (offline) {
+    view.consecutive_failures = 0;
+  }
+  if (in_flight && (feature_active || active_op_is_logout)) {
+    view.state = "syncing";
+    view.message = "Syncing...";
+  }
+  return view;
+}
+
+// Maps UI sync RPC method names to `ZanSyncCoordinator::RunRpc` subcommands.
+inline std::optional<std::string> ResolveSyncRpcSubcommand(
+    std::string_view method) {
+  if (method == "syncSignIn") return std::string("login");
+  if (method == "syncNow") return std::string("sync");
+  if (method == "syncDisconnect") return std::string("logout");
+  if (method == "syncDeleteCloudData") return std::string("delete-remote");
+  if (method == "syncCancelSignIn") return std::string("cancel-login");
+  return std::nullopt;
+}
+
+// Preserves `"paused_reauth"` (and non-empty account/device identity) when a
+// re-authentication login attempt fails, times out, or aborts so the recovery
+// banner does not vanish.
+inline SyncStatusInfo ResolvePostLoginFailureStatus(const SyncStatusInfo& prev,
+                                                    SyncStatusInfo next) {
+  if (prev.state == "paused_reauth" &&
+      (next.state == "error" || next.state == "signed_out" ||
+       next.state == "paused_reauth")) {
+    next.state = "paused_reauth";
+    if (next.message.empty() || next.message == "Sync is off") {
+      next.message = !prev.message.empty() ? prev.message
+                                           : "Sign in again to resume sync.";
+    }
+    if (next.account_email.empty()) next.account_email = prev.account_email;
+    if (next.device_id.empty()) next.device_id = prev.device_id;
+  }
+  return next;
+}
+
+// Normalizes a non-zero helper exit: only `sync` may preserve `"signed_out"`;
+// all other subcommands (e.g. `logout`, `delete-remote`, `login`) force
+// `"error"` unless already `"error"` or `"paused_reauth"`.
+inline SyncStatusInfo NormalizeNonZeroExitStatus(std::string_view subcommand,
+                                                 SyncStatusInfo updated) {
+  const bool keep_signed_out =
+      (subcommand == "sync") && (updated.state == "signed_out");
+  if (updated.state != "error" && updated.state != "paused_reauth" &&
+      !keep_signed_out) {
+    updated.state = "error";
+    if (updated.message.empty() || updated.message == "Sync is off") {
+      updated.message = "Sync could not finish — will try again later.";
+    }
+  }
+  return updated;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_POLICY_H_

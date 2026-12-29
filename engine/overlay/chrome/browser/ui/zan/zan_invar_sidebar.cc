@@ -7096,8 +7096,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
-  if (method == "syncSignIn" || method == "syncNow" ||
-      method == "syncDisconnect" || method == "syncDeleteCloudData") {
+  if (auto sub = ResolveSyncRpcSubcommand(method)) {
     ZanSyncCoordinator* sync =
         active_browser
             ? ZanSyncCoordinator::ForProfile(active_browser->GetProfile())
@@ -7106,22 +7105,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("sync_unavailable"));
       return;
     }
-    std::string sub = "sync";
-    bool confirm = false;
-    std::string expected_email;
-    if (method == "syncSignIn") {
-      sub = "login";
-    } else if (method == "syncDisconnect") {
-      sub = "logout";
-    } else if (method == "syncDeleteCloudData") {
-      sub = "delete-remote";
-      confirm = params.FindBool("confirm").value_or(false);
-      if (const std::string* email = params.FindString("expectedEmail")) {
-        expected_email = *email;
-      }
-    }
+    const bool is_del = (*sub == "delete-remote");
+    const bool confirm = is_del && params.FindBool("confirm").value_or(false);
+    const std::string* email =
+        is_del ? params.FindString("expectedEmail") : nullptr;
     sync->RunRpc(
-        std::move(sub), confirm, std::move(expected_email),
+        std::move(*sub), confirm, email ? *email : std::string(),
         base::BindOnce(&ZanInvarSidebar::ReplyForMount,
                        weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_,
                        req_id));
