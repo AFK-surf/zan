@@ -1108,7 +1108,7 @@ def run_all_tests(bin_path):
                 assert su_reauth["state"] == "paused_reauth" and su_reauth["consecutive_failures"] == 2 and su_reauth["last_error_offline"] is False, su_reauth
                 reauth_new_lines = open(log_f, "r", encoding="utf-8").read().splitlines()[lines_before_401:]
                 assert len(reauth_new_lines) == 1, f"refresh/401 failure must log exactly 1 line, got: {reauth_new_lines}"
-                assert "outcome=reauth http=401" in reauth_new_lines[0] and "failures=2" in reauth_new_lines[0], reauth_new_lines
+                assert "outcome=reauth http=401" in reauth_new_lines[0] and reauth_new_lines[0].endswith(" failures=2"), reauth_new_lines
 
                 # Offline login token exchange while in paused_reauth must log outcome=offline and preserve paused_reauth
                 lines_before_off_reauth = len(open(log_f, "r", encoding="utf-8").read().splitlines())

@@ -81,15 +81,10 @@ bool CreateStdoutPipe(base::File* read_end, base::File* write_end) {
 #if BUILDFLAG(IS_WIN)
   HANDLE r = nullptr;
   HANDLE w = nullptr;
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-  if (!::CreatePipe(&r, &w, &sa, 0)) return false;
-  if (!::SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0)) {
-    ::CloseHandle(r);
-    ::CloseHandle(w);
-    return false;
-  }
+  // Create both ends non-inheritable to avoid a race where `r` or `w` leaks
+  // into concurrent child processes; `base::LaunchProcess` marks `w`
+  // inheritable via `opts.handles_to_inherit` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+  if (!::CreatePipe(&r, &w, nullptr, 0)) return false;
   *read_end = base::File(r);
   *write_end = base::File(w);
   return true;
