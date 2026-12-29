@@ -31,6 +31,21 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.8">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.8</span>
+        <time class="cl-date" datetime="2026-12-29">December 29, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Faster, more reliable optional Google Drive Sync, hardened pin and tab restore, Windows auto-updater reliability, and accurate About version reporting</h2>
+      <ul class="cl-items">
+        <li><strong>Faster, more reliable optional Google Drive Sync (off by default)</strong>: Skips redundant same-bucket readbacks, adds resumable batch uploads and parallel Drive I/O, preserves transient 401 refresh errors, persists error state with redacted logs on 120s timeouts, and pulls before pushing with content-based bookmark deduplication on first sync to prevent bookmark trees from doubling on a new device.</li>
+        <li><strong>Pin &amp; tab restore reliability</strong>: Connects <code>PinRestoreStateMachine</code> to sidebar pin transactions, tombstone cleanup, native <code>⌘⇧T</code>/<code>⌘Z</code> tab restore, and orphan cleanup.</li>
+        <li><strong>Windows auto-updater reliability</strong>: Replaces <code>icacls.exe</code> subprocesses with native Windows <code>advapi32</code> AppContainer ACL calls, classifies directory-swap access contention accurately as busy with failure-stage diagnostics, and dismisses the progress window before performing a single automatic UAC fallback install if the update service fails.</li>
+        <li><strong>Accurate packaged version on About</strong>: Seeds the packaged version at startup and preserves it during update checks, eliminating the <code>Development</code> flash on the About page.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.7">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.7</span>
