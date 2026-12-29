@@ -807,6 +807,17 @@ fn execute_upload_task(
   }
 }
 
+fn flush_upload_checkpoint(
+  w : World,
+  cfg : SyncCliConfig,
+  st : zan_sync_core::SyncStateDoc,
+  count : Int,
+) -> Unit {
+  if save_state_file(w, cfg, st) is Err(_) {
+    log_sync_event(w, cfg, "sync", "checkpoint", DiagOutcome::Error, count=count, failures=st.consecutive_failures)
+  }
+}
+
 fn apply_upload_checkpoint(
   w : World,
   cfg : SyncCliConfig,
@@ -839,7 +850,7 @@ fn apply_upload_checkpoint(
   }
   let next_dirty = dirty + 1
   if next_dirty >= CHECKPOINT_BATCH_SIZE {
-    let _ = save_state_file(w, cfg, st)
+    flush_upload_checkpoint(w, cfg, st, next_dirty)
     0
   } else {
     next_dirty
@@ -1103,7 +1114,7 @@ fn upload_all_outbox(
 
   // Flush any remaining partial checkpoint so an interrupted sync never loses completed uploads.
   if dirty > 0 {
-    let _ = save_state_file(sess.w, cfg, st)
+    flush_upload_checkpoint(sess.w, cfg, st, dirty)
   }
 
   for i = 0; i < n_tasks; i = i + 1 {

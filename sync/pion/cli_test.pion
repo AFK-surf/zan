@@ -155,3 +155,40 @@ test "matches_cached_entry_requires_matching_fid_version_and_size" {
   let cm_no_ver = CachedMeta::{ file_id: "fid_1", version: None, size: 120L }
   assert(!matches_cached_entry(ok_entry, cm_no_ver), "missing cached version falls back to GET")
 }
+
+test "upload_checkpoint_logs_non_pii_error_when_state_unwritable" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-ckpt-err-" + suffix)
+  let cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, profile: "default" }
+  let state_path = sync_path(cfg, "state.json")
+  let pdir = path_parent(state_path)
+  let _ = fs::create_dir_all(w, pdir)
+  // Place a directory at state.json so atomic rename fails cross-platform while sync.log stays writable.
+  let _ = fs::create_dir(w, state_path)
+  let st = zan_sync_core::SyncStateDoc::{
+    ..zan_sync_core::empty_sync_state_doc("dev-ckpt"),
+    account_email: Some("lin@example.com"),
+    consecutive_failures: 1,
+  }
+  let out = UploadOutcome::SnapDone(
+    "v1/devices/dev-ckpt/meta.json",
+    CachedMeta::{ file_id: "fid_meta", version: Some("1"), size: 64L },
+    Some("fid_meta:1:abc"),
+    0,
+  )
+  let next_dirty = apply_upload_checkpoint(w, cfg, st, CHECKPOINT_BATCH_SIZE - 1, out)
+  assert(next_dirty == 0, "checkpoint batch resets dirty counter and continues on write failure")
+  assert(st.file_ids.get("v1/devices/dev-ckpt/meta.json") == Some("fid_meta"), "in-memory file_ids still updated")
+  assert(st.content_hashes.get("v1/devices/dev-ckpt/meta.json") == Some("fid_meta:1:abc"), "in-memory content_hashes still updated")
+  flush_upload_checkpoint(w, cfg, st, 2)
+  let log_raw = match read_optional_text(w, sync_path(cfg, "sync.log")) { Ok(Some(s)) => s, _ => "" }
+  assert(log_raw.contains(" cmd=sync stage=checkpoint outcome=error http=0 count=6 dur_ms=0 failures=1\n"), "batch checkpoint error logged")
+  assert(log_raw.contains(" cmd=sync stage=checkpoint outcome=error http=0 count=2 dur_ms=0 failures=1\n"), "tail flush checkpoint error logged")
+  assert(!log_raw.contains("lin@example.com") && !log_raw.contains("meta.json"), "checkpoint diag log contains zero PII or paths")
+  let _ = fs::remove_dir(w, state_path)
+  let _ = remove_optional_file(w, sync_path(cfg, "sync.log"))
+  let _ = fs::remove_dir(w, pdir)
+  let _ = fs::remove_dir(w, path_parent(pdir))
+  let _ = fs::remove_dir(w, path_parent(path_parent(pdir)))
+  let _ = fs::remove_dir(w, base)
+}

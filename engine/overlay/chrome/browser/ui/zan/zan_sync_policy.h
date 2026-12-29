@@ -1509,6 +1509,149 @@ inline std::optional<std::string> DecodeSyncPinnedTabSpaceId(
   return std::string(wire_space_id);
 }
 
+namespace sync_policy_detail {
+
+inline void AppendJsonEscapedString(std::string_view s, std::string* out) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  out->push_back('"');
+  for (char ch : s) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    switch (ch) {
+      case '"': out->append("\\\""); break;
+      case '\\': out->append("\\\\"); break;
+      case '\b': out->append("\\b"); break;
+      case '\f': out->append("\\f"); break;
+      case '\n': out->append("\\n"); break;
+      case '\r': out->append("\\r"); break;
+      case '\t': out->append("\\t"); break;
+      default:
+        if (uc < 0x20u) {
+          out->append("\\u00");
+          out->push_back(kHex[(uc >> 4) & 0xFu]);
+          out->push_back(kHex[uc & 0xFu]);
+        } else {
+          out->push_back(ch);
+        }
+        break;
+    }
+  }
+  out->push_back('"');
+}
+
+}  // namespace sync_policy_detail
+
+// Plain-English, non-PII timeout message for host watchdog kills.
+inline std::string FormatSyncTimeoutMessage(int timeout_seconds) {
+  if (timeout_seconds > 0) {
+    return "Sync timed out after " + std::to_string(timeout_seconds) + "s";
+  }
+  return "Sync timed out — will try again later.";
+}
+
+// Updates a parsed on-disk `SyncStatusInfo` after a host watchdog timeout,
+// preserving existing non-secret account/device/timestamp/scope fields and
+// keeping `paused_reauth` intact on timed-out re-auth login attempts.
+inline SyncStatusInfo BuildSyncTimeoutStatus(const SyncStatusInfo& disk,
+                                             std::string_view subcommand,
+                                             int timeout_seconds) {
+  SyncStatusInfo next = disk;
+  next.state = "error";
+  next.message = FormatSyncTimeoutMessage(timeout_seconds);
+  next.last_error_offline = false;
+  return subcommand == "login"
+             ? ResolvePostLoginFailureStatus(disk, std::move(next))
+             : next;
+}
+
+// Serializes `SyncStatusInfo` to canonical `status.json` schema compatible
+// with both `sync/pion/core` `parse_status` and `ParseSyncStatusJson`.
+// Emits only known non-secret fields; never copies OAuth/auth secret keys.
+inline std::string SerializeSyncStatusJson(const SyncStatusInfo& info) {
+  const std::string_view state =
+      sync_policy_detail::IsValidSyncState(info.state) ? std::string_view(info.state)
+                                                       : std::string_view("error");
+  const int64_t last_sync_ms = info.last_sync_ms > 0 ? info.last_sync_ms : 0;
+  const int64_t next_retry_ms = info.next_retry_ms > 0 ? info.next_retry_ms : 0;
+  const int failures = info.consecutive_failures > 0 ? info.consecutive_failures : 0;
+  std::string out;
+  out.reserve(256);
+  out.append("{\"state\":");
+  sync_policy_detail::AppendJsonEscapedString(state, &out);
+  out.append(",\"message\":");
+  sync_policy_detail::AppendJsonEscapedString(info.message, &out);
+  out.append(",\"last_sync_ms\":");
+  out.append(std::to_string(last_sync_ms));
+  out.append(",\"next_retry_ms\":");
+  out.append(std::to_string(next_retry_ms));
+  out.append(",\"device_id\":");
+  sync_policy_detail::AppendJsonEscapedString(info.device_id, &out);
+  out.append(",\"pending_changes\":");
+  out.append(info.pending_changes ? "true" : "false");
+  out.append(",\"consecutive_failures\":");
+  out.append(std::to_string(failures));
+  out.append(",\"last_error_offline\":");
+  out.append(info.last_error_offline ? "true" : "false");
+  if (!info.account_email.empty()) {
+    out.append(",\"account_email\":");
+    sync_policy_detail::AppendJsonEscapedString(info.account_email, &out);
+  }
+  if (!info.synced_scopes.empty()) {
+    out.append(",\"synced_scopes\":[");
+    for (size_t i = 0; i < info.synced_scopes.size(); ++i) {
+      if (i > 0) out.push_back(',');
+      sync_policy_detail::AppendJsonEscapedString(info.synced_scopes[i], &out);
+    }
+    out.push_back(']');
+  }
+  out.append("}\n");
+  return out;
+}
+
+// Reads existing `status.json` text, preserves non-secret fields, transitions
+// to timeout error state, and returns canonical JSON for atomic persistence.
+inline std::string MergeTimeoutIntoStatusJson(std::string_view existing_json,
+                                              std::string_view subcommand,
+                                              int timeout_seconds,
+                                              bool oauth_configured,
+                                              bool enabled) {
+  const SyncStatusInfo disk =
+      ParseSyncStatusJson(existing_json, oauth_configured, enabled);
+  return SerializeSyncStatusJson(
+      BuildSyncTimeoutStatus(disk, subcommand, timeout_seconds));
+}
+
+// Sanitizes a diagnostic token to `[a-z0-9_-]{1,32}` (aligned with
+// `sync/pion/src/diag_log.pion` `sanitize_diag_token`).
+inline std::string SanitizeSyncDiagToken(std::string_view raw) {
+  if (raw.empty()) return "unknown";
+  std::string out;
+  const size_t limit = raw.size() > 32 ? 32 : raw.size();
+  out.reserve(limit);
+  for (size_t i = 0; i < limit; ++i) {
+    const unsigned char b = static_cast<unsigned char>(raw[i]);
+    const bool ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+                    b == '_' || b == '-';
+    out.push_back(ok ? static_cast<char>(b) : '_');
+  }
+  return out.empty() ? std::string("unknown") : out;
+}
+
+// Formats a redacted, zero-PII structured timeout line for `sync.log`
+// (exact parity with `sync/pion/src/diag_log.pion` `format_diag_log_line`).
+inline std::string FormatSyncTimeoutLogLine(int64_t ts_ms,
+                                            std::string_view subcommand,
+                                            int64_t dur_ms,
+                                            int consecutive_failures) {
+  const int64_t safe_ts = ts_ms < 0 ? 0 : ts_ms;
+  const int64_t safe_dur = dur_ms < 0 ? 0 : dur_ms;
+  const int safe_fail = consecutive_failures < 0 ? 0 : consecutive_failures;
+  return std::to_string(safe_ts) +
+         " cmd=" + SanitizeSyncDiagToken(subcommand) +
+         " stage=timeout outcome=error http=0 count=0 dur_ms=" +
+         std::to_string(safe_dur) +
+         " failures=" + std::to_string(safe_fail) + "\n";
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_POLICY_H_

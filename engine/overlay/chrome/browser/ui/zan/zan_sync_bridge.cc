@@ -20,6 +20,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -141,6 +142,38 @@ bool TerminateProcessBounded(
   return TerminateProcessBoundedWin(proc.Handle(), cleanup_deadline, exit_code);
 #else
   return TerminateProcessBoundedPosix(proc.Pid(), cleanup_deadline, exit_code);
+#endif
+}
+
+// Best-effort non-PII diagnostic append to `<profile_sync_dir>/sync.log`.
+// Enforces regular-file, 0600-mode (POSIX), and 256 KiB cap matching
+// `sync/pion/src/diag_log.pion` without ever blocking or failing sync.
+void AppendSyncDiagLogBestEffort(const base::FilePath& log_path,
+                                 std::string_view line) {
+  if (log_path.empty() || line.empty()) return;
+  constexpr int64_t kSyncLogMaxBytes = 262144;
+#if BUILDFLAG(IS_WIN)
+  base::File log_file(
+      log_path, base::File::FLAG_OPEN_ALWAYS | base::File::FLAG_APPEND);
+  if (!log_file.IsValid()) return;
+  const int64_t len = log_file.GetLength();
+  if (len >= 0 &&
+      len + static_cast<int64_t>(line.size()) <= kSyncLogMaxBytes) {
+    (void)log_file.WriteAtCurrentPosAndCheck(base::as_byte_span(line));
+  }
+#else
+  const int fd = ::open(log_path.value().c_str(),
+                        O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW |
+                            O_NONBLOCK | O_CLOEXEC,
+                        S_IRUSR | S_IWUSR);
+  if (fd < 0) return;
+  struct stat st {};
+  if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+      (st.st_mode & 0077) == 0 && st.st_size >= 0 &&
+      st.st_size + static_cast<int64_t>(line.size()) <= kSyncLogMaxBytes) {
+    (void)::write(fd, line.data(), line.size());
+  }
+  ::close(fd);
 #endif
 }
 
@@ -729,12 +762,24 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   if (timed_out) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled);
-    SyncStatusInfo to = disk;
-    to.state = "error";
-    to.message = "Sync timed out — will try again later.";
-    return subcommand == "login"
-               ? ResolvePostLoginFailureStatus(disk, std::move(to))
-               : to;
+    const int timeout_secs = static_cast<int>(effective_timeout.InSeconds());
+    SyncStatusInfo to = BuildSyncTimeoutStatus(disk, subcommand, timeout_secs);
+    const base::FilePath sync_dir =
+        GetProfileSyncDir(user_data_dir, valid_profile);
+    if (!sync_dir.empty() && subcommand != "status" &&
+        base::CreateDirectory(sync_dir)) {
+      const std::string status_json = SerializeSyncStatusJson(to);
+      if (IsSafeSyncJsonPayload(status_json)) {
+        (void)base::ImportantFileWriter::WriteFileAtomically(
+            sync_dir.AppendASCII("status.json"), status_json);
+      }
+      AppendSyncDiagLogBestEffort(
+          sync_dir.AppendASCII("sync.log"),
+          FormatSyncTimeoutLogLine(
+              base::Time::Now().InMillisecondsSinceUnixEpoch(), subcommand,
+              effective_timeout.InMilliseconds(), to.consecutive_failures));
+    }
+    return to;
   }
   if (user_cancelled) {
     return ReadSyncStatusBlocking(user_data_dir, exe_dir, valid_profile,

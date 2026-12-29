@@ -1446,6 +1446,95 @@ void TestImplicitDefaultSpacePinnedTabCodec() {
         "invalid UTF-8 local spaceId is rejected");
 }
 
+void TestSyncTimeoutPersistenceAndLogFormatting() {
+  // Merging timeout into an existing syncing status.json preserves non-secret
+  // fields (account_email, device_id, last_sync_ms, synced_scopes, etc.) and
+  // transitions state to "error" with explicit non-PII timeout message.
+  const std::string existing_syncing =
+      R"({"state":"syncing","message":"Syncing...","last_sync_ms":1700000123456,"next_retry_ms":0,"device_id":"dev-host-1","pending_changes":true,"consecutive_failures":1,"last_error_offline":true,"account_email":"lin@example.com","synced_scopes":["tabs","history"]})";
+  const std::string merged = zan::MergeTimeoutIntoStatusJson(
+      existing_syncing, "sync", 120, /*oauth_configured=*/true,
+      /*enabled=*/true);
+  Check(zan::IsSafeSyncJsonPayload(merged),
+        "timeout status.json is valid safe JSON with no secret keys");
+  const zan::SyncStatusInfo parsed =
+      zan::ParseSyncStatusJson(merged, /*oauth_configured=*/true,
+                               /*enabled=*/true);
+  Check(parsed.state == "error", "timeout status.json transitions state to error");
+  Check(parsed.message == "Sync timed out after 120s",
+        "timeout status.json records explicit non-PII timeout message");
+  Check(parsed.account_email == "lin@example.com" &&
+            parsed.device_id == "dev-host-1" &&
+            parsed.last_sync_ms == 1700000123456LL &&
+            parsed.pending_changes && parsed.consecutive_failures == 1 &&
+            !parsed.last_error_offline,
+        "timeout status.json preserves account/device/timestamps/flags and clears offline");
+  Check(parsed.synced_scopes.size() == 2 && parsed.synced_scopes[0] == "tabs" &&
+            parsed.synced_scopes[1] == "history",
+        "timeout status.json preserves synced_scopes");
+
+  // Re-auth login timeout preserves paused_reauth state and account identity.
+  const std::string existing_reauth =
+      R"({"state":"paused_reauth","message":"Sign in again","account_email":"lin@example.com","device_id":"dev-reauth","last_sync_ms":1700000000000})";
+  const std::string merged_reauth = zan::MergeTimeoutIntoStatusJson(
+      existing_reauth, "login", 180, /*oauth_configured=*/true,
+      /*enabled=*/true);
+  const zan::SyncStatusInfo parsed_reauth =
+      zan::ParseSyncStatusJson(merged_reauth, true, true);
+  Check(parsed_reauth.state == "paused_reauth" &&
+            parsed_reauth.account_email == "lin@example.com" &&
+            parsed_reauth.device_id == "dev-reauth",
+        "login timeout preserves paused_reauth and account identity");
+
+  // Empty or secret-bearing input status.json produces clean non-secret JSON.
+  const std::string merged_empty =
+      zan::MergeTimeoutIntoStatusJson("", "sync", 120, true, true);
+  const zan::SyncStatusInfo parsed_empty =
+      zan::ParseSyncStatusJson(merged_empty, true, true);
+  Check(zan::IsSafeSyncJsonPayload(merged_empty) &&
+            parsed_empty.state == "error" &&
+            parsed_empty.message == "Sync timed out after 120s" &&
+            parsed_empty.account_email.empty(),
+        "empty existing status.json produces clean error JSON");
+
+  const std::string secret_input =
+      R"({"state":"syncing","access_token":"ya29.secret","account_email":"lin@example.com"})";
+  const std::string merged_secret =
+      zan::MergeTimeoutIntoStatusJson(secret_input, "sync", 120, true, true);
+  Check(zan::IsSafeSyncJsonPayload(merged_secret) &&
+            merged_secret.find("access_token") == std::string::npos &&
+            merged_secret.find("ya29.secret") == std::string::npos,
+        "secret-bearing existing status.json is never copied into output");
+
+  // Special characters in device_id escape cleanly and round-trip.
+  zan::SyncStatusInfo esc_info;
+  esc_info.state = "error";
+  esc_info.message = zan::FormatSyncTimeoutMessage(0);
+  esc_info.device_id = "dev\"a\\b\nc";
+  const std::string esc_json = zan::SerializeSyncStatusJson(esc_info);
+  const zan::SyncStatusInfo esc_parsed =
+      zan::ParseSyncStatusJson(esc_json, true, true);
+  Check(zan::IsSafeSyncJsonPayload(esc_json) &&
+            esc_parsed.device_id == "dev\"a\\b\nc" &&
+            esc_parsed.message == "Sync timed out — will try again later.",
+        "JSON string escaping round-trips quotes, backslashes, and newlines");
+
+  // Structured non-PII timeout log line matches diag_log.pion format.
+  const std::string log_line =
+      zan::FormatSyncTimeoutLogLine(1700000123456LL, "sync", 120000LL, 2);
+  Check(log_line ==
+            "1700000123456 cmd=sync stage=timeout outcome=error http=0 count=0 "
+            "dur_ms=120000 failures=2\n",
+        "timeout sync.log line matches exact structured diag format");
+  const std::string clamped_log =
+      zan::FormatSyncTimeoutLogLine(-5LL, "SYNC https://x", -10LL, -3);
+  Check(clamped_log ==
+            "0 cmd=_____https___x stage=timeout outcome=error http=0 count=0 "
+            "dur_ms=0 failures=0\n" &&
+            clamped_log.find("https://") == std::string::npos,
+        "timeout sync.log sanitizes cmd token and clamps negative metrics");
+}
+
 }  // namespace
 
 int main() {
@@ -1465,6 +1554,7 @@ int main() {
   TestValidateLoopbackEndpointUrl();
   TestScopeAdapterWiringPolicies();
   TestImplicitDefaultSpacePinnedTabCodec();
+  TestSyncTimeoutPersistenceAndLogFormatting();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }
