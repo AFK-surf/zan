@@ -33,6 +33,7 @@ pub struct DriveSyncOutput {
   pub file_ids : Map[String, String]
   pub history_cursors : Map[String, (String, Int64)]
   pub uploaded_pin_sigs : Array[(String, String)]
+  pub uploaded_space_sigs : Array[(String, String)]
   pub uploaded_bookmark_sigs : Array[(String, String)]
   pub uploaded_visit_ids : Array[String]
   pub uploaded_delete_keys : Array[String]
@@ -286,6 +287,8 @@ pub fn run_drive_sync_cycle(
   max_upload_bytes~ : Int64 = DRIVE_MAX_FILE_BYTES,
   device_name~ : String = "",
   app_version~ : String = "0.1.0",
+  pending_spaces~ : Array[zan_sync_core::LwwEntry] = [],
+  pending_space_edits~ : Array[PendingSpaceEdit] = [],
   pending_bookmarks~ : Array[zan_sync_core::LwwEntry] = [],
   pending_history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
   pending_history_visit_records~ : Array[PendingHistoryVisit] = [],
@@ -300,6 +303,9 @@ pub fn run_drive_sync_cycle(
   if zan_sync_core::trim_ws(input.config.access_token) == "" { return Err(SyncFailureKind::AuthExpired) }
   if !input.pending_pins.is_empty() && validate_pending_pin_entries(input.pending_pins) is Err(msg) {
     return Err(SyncFailureKind::TransportError("invalid pending pins: " + msg))
+  }
+  if !pending_spaces.is_empty() && validate_pending_space_entries(pending_spaces) is Err(msg) {
+    return Err(SyncFailureKind::TransportError("invalid pending spaces: " + msg))
   }
   if !pending_bookmarks.is_empty() && validate_pending_bookmark_entries(pending_bookmarks) is Err(msg) {
     return Err(SyncFailureKind::TransportError("invalid pending bookmarks: " + msg))
@@ -511,7 +517,45 @@ pub fn run_drive_sync_cycle(
     }
     zan_sync_core::SpacesDoc::{ ..doc, spaces: next_spaces }
   }
-  let mut self_wire_needs_write = !input.pending_pins.is_empty()
+  let eff_space_edits : Array[PendingSpaceEdit] = if !pending_space_edits.is_empty() {
+    pending_space_edits
+  } else {
+    let out : Array[PendingSpaceEdit] = []
+    for sp in pending_spaces { if pending_space_edit_from_lww(sp) is Some(pe) { out.push(pe) } }
+    out
+  }
+  let winning_pending_edits : Array[PendingSpaceEdit] = []
+  let winning_pending_spaces : Array[zan_sync_core::LwwEntry] = []
+  let superseded_pending_edits : Array[PendingSpaceEdit] = []
+  for pe in eff_space_edits {
+    if pe.id == INCOGNITO_SPACE_ID || global_incog_ids.get(pe.id).is_some() { continue }
+    let field_beaten = fn(field_key : String, expected : String, ts : Int64) -> Bool {
+      let probe = zan_sync_core::LwwEntry::{ id: pe.id, updated_at_ms: ts, deleted_at_ms: None, raw_fields: [] }
+      for pair in remote_spaces {
+        for r in pair.1.spaces {
+          if r.id != pe.id { continue }
+          if pair.0 != input.self_device_id {
+            if lww_remote_beats_local(pair.0, r, input.self_device_id, probe) { return true }
+          } else {
+            let r_ts = lww_effective_ts(r)
+            if r_ts > ts { return true }
+            if r_ts == ts && (r.deleted_at_ms.is_some() || zan_sync_core::j_get_str(r.raw_fields, field_key) == Some(expected)) {
+              return true
+            }
+          }
+        }
+      }
+      false
+    }
+    let (wn, sn) = match pe.name { Some((v, ts)) => if field_beaten("name", v, ts) { (None, Some((v, ts))) } else { (Some((v, ts)), None) }; None => (None, None) }
+    let (wi, si) = match pe.icon { Some((v, ts)) => if field_beaten("icon", v, ts) { (None, Some((v, ts))) } else { (Some((v, ts)), None) }; None => (None, None) }
+    let (wc, sc) = match pe.color { Some((v, ts)) => if field_beaten("color", v, ts) { (None, Some((v, ts))) } else { (Some((v, ts)), None) }; None => (None, None) }
+    let win_pe = PendingSpaceEdit::{ id: pe.id, name: wn, icon: wi, color: wc }
+    let sup_pe = PendingSpaceEdit::{ id: pe.id, name: sn, icon: si, color: sc }
+    if !win_pe.is_empty() { winning_pending_edits.push(win_pe); winning_pending_spaces.push(win_pe.to_lww_entry()) }
+    if !sup_pe.is_empty() { superseded_pending_edits.push(sup_pe) }
+  }
+  let mut self_wire_needs_write = !input.pending_pins.is_empty() || !winning_pending_spaces.is_empty()
   if !self_wire_needs_write && (self_spaces_sanitized || !self_incognito_spaces.is_empty()) {
     let base_self = match remote_self_spaces { Some(d) => d; None => zan_sync_core::empty_spaces_doc() }
     let target_wire = zan_sync_core::stringify_spaces_doc(attach_self_stubs(base_self))
@@ -535,10 +579,11 @@ pub fn run_drive_sync_cycle(
     let base_self = match remote_self_spaces { Some(d) => d; None => zan_sync_core::empty_spaces_doc() }
     let all_remote_spaces = if remote_spaces.is_empty() { zan_sync_core::empty_spaces_doc() } else { zan_sync_core::merge_spaces_docs(remote_spaces) }
     let enriched_pins = preserve_unknown_lww_fields(input.pending_pins, all_remote_spaces.pinned_tabs)
-    let delta = build_mobile_spaces_delta(enriched_pins, input.now_ms)
+    let enriched_spaces = preserve_unknown_lww_fields(winning_pending_spaces, all_remote_spaces.spaces)
+    let delta = build_mobile_spaces_delta(enriched_pins, input.now_ms, spaces=enriched_spaces)
     // Pass `(self, base_self)` then `(self, delta)`: `stable_sort` keeps later entry on exact `(ts, device_id)` tie
     // so same-ms local edits win over stale remote self while carrying forward unknown fields.
-    let merged_raw = if input.pending_pins.is_empty() {
+    let merged_raw = if input.pending_pins.is_empty() && winning_pending_spaces.is_empty() {
       zan_sync_core::SpacesDoc::{ ..base_self, updated_at_ms: if input.now_ms > base_self.updated_at_ms { input.now_ms } else { base_self.updated_at_ms } }
     } else {
       zan_sync_core::merge_spaces_docs([(input.self_device_id, base_self), (input.self_device_id, delta)])
@@ -693,6 +738,7 @@ pub fn run_drive_sync_cycle(
   let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "tabs.json", self_tabs_wire, input.now_ms + 1L, exec, should_cancel)?
 
   let uploaded_pin_sigs : Array[(String, String)] = []
+  let uploaded_space_sigs : Array[(String, String)] = []
   if merged_self_opt is Some((merged_self, merged_wire)) {
     let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "spaces.json", merged_wire, input.now_ms + 2L, exec, should_cancel)?
     let surviving_pin_ids : Map[String, Bool] = Map::new()
@@ -700,6 +746,13 @@ pub fn run_drive_sync_cycle(
     for pin in input.pending_pins {
       if surviving_pin_ids.get(pin.id).is_some() {
         uploaded_pin_sigs.push((pin.id, lww_entry_signature(pin)))
+      }
+    }
+    let surviving_space_ids : Map[String, Bool] = Map::new()
+    for s in merged_self.spaces { surviving_space_ids.set(s.id, true) }
+    for pe in winning_pending_edits {
+      if surviving_space_ids.get(pe.id).is_some() {
+        uploaded_space_sigs.push((pe.id, json::stringify(encode_pending_space_edit_obj(pe))))
       }
     }
     let next_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
@@ -710,6 +763,9 @@ pub fn run_drive_sync_cycle(
     if !replaced { next_spaces.push((input.self_device_id, merged_self)) }
     remote_spaces.clear()
     for pair in next_spaces { remote_spaces.push(pair) }
+  }
+  for pe in superseded_pending_edits {
+    uploaded_space_sigs.push((pe.id, json::stringify(encode_pending_space_edit_obj(pe))))
   }
 
   let uploaded_bookmark_sigs : Array[(String, String)] = []
@@ -766,7 +822,7 @@ pub fn run_drive_sync_cycle(
     remote_spaces, remote_bookmarks, other_devices, history_visits, history_deletes,
     history_visit_buckets, history_delete_buckets, active_history_paths,
     file_ids: fresh_file_ids, history_cursors: next_cursors,
-    uploaded_pin_sigs, uploaded_bookmark_sigs, uploaded_visit_ids, uploaded_delete_keys,
+    uploaded_pin_sigs, uploaded_space_sigs, uploaded_bookmark_sigs, uploaded_visit_ids, uploaded_delete_keys,
     incognito_space_ids, self_incognito_spaces, synced_at_ms: input.now_ms,
   })
 }

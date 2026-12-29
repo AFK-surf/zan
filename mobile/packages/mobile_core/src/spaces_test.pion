@@ -575,13 +575,13 @@ test "account switch A to B to A clears old local space title timestamp so A rem
   s.record_title_edit("space-work", 5000L, account_id=Some("alice@example.com"))
   let view_b = DesktopSyncView::{
     ..DesktopSyncView::empty(),
-    spaces: [SyncedSpace::{ id: "space-work", name: "BobOnly", pinned_tabs: [], updated_at_ms: 2000L }],
+    spaces: [SyncedSpace::{ id: "space-work", name: "BobOnly", icon: None, color: None, pinned_tabs: [], updated_at_ms: 2000L }],
   }
   debug_assert(s.apply_synced_spaces_projection(view_b, account_id=Some("bob@example.com")), "Bob projection overrides title")
   debug_assert(s.spaces[0].title == "BobOnly" && s.space_title_edited.get("space-work") is None, "Bob override invalidated Alice old timestamp")
   let view_a = DesktopSyncView::{
     ..DesktopSyncView::empty(),
-    spaces: [SyncedSpace::{ id: "space-work", name: "AliceRemote", pinned_tabs: [], updated_at_ms: 3000L }],
+    spaces: [SyncedSpace::{ id: "space-work", name: "AliceRemote", icon: None, color: None, pinned_tabs: [], updated_at_ms: 3000L }],
   }
   debug_assert(s.apply_synced_spaces_projection(view_a, account_id=Some("alice@example.com")), "switching back to Alice applies AliceRemote")
   debug_assert(s.spaces[0].title == "AliceRemote", "BobOnly is not protected after switching back to Alice")
@@ -613,4 +613,87 @@ test "preserve_unknown_lww_fields retains nested desktop theme object on roundtr
   let enriched = preserve_unknown_lww_fields([edited], [base_entry])
   let wire = json::stringify(json::JsonValue::JObj(enriched[0].raw_fields))
   debug_assert(wire.contains("\"name\":\"Renamed\"") && wire.contains("\"mode\":\"dark\"") && wire.contains("#4B6BFF"), "nested theme object preserved across LWW edit")
+}
+
+test "apply_synced_spaces_projection projects all 89 icons, emojis, 8 colors, fallbacks, and preserves local on missing/null" {
+  // 1. All 89 SPACE_ICON_KEYS round-trip through desktop `icon:<key>` format on inbound new Space.
+  for key in SPACE_ICON_KEYS {
+    let s = MobileSpaceStore::new()
+    let view = DesktopSyncView::{
+      ..DesktopSyncView::empty(),
+      spaces: [SyncedSpace::{ id: "sp-" + key, name: "S-" + key, icon: Some("icon:" + key), color: Some("teal"), pinned_tabs: [], updated_at_ms: 1000L }],
+    }
+    debug_assert(s.apply_synced_spaces_projection(view), "new space projected for " + key)
+    let mut found = false
+    for sp in s.spaces {
+      if sp.id == "sp-" + key {
+        found = true
+        debug_assert(sp.icon_key == key, "icon_key matches " + key)
+        debug_assert(sp.palette == space_palette_design(), "teal maps to design palette")
+      }
+    }
+    debug_assert(found, "space exists for " + key)
+  }
+
+  // 2. All 8 SPACE_THEME_KEYS + emoji + legacy icon:sparkle + unknown/null fallback on new Space.
+  let s = MobileSpaceStore::new()
+  for ckey in SPACE_THEME_KEYS {
+    let view = DesktopSyncView::{
+      ..DesktopSyncView::empty(),
+      spaces: [SyncedSpace::{ id: "sp-c-" + ckey, name: ckey, icon: Some("🚀"), color: Some(ckey), pinned_tabs: [], updated_at_ms: 1000L }],
+    }
+    debug_assert(s.apply_synced_spaces_projection(view), "color space created: " + ckey)
+    for sp in s.spaces {
+      if sp.id == "sp-c-" + ckey {
+        debug_assert(sp.icon_key == "🚀", "emoji preserved on new space")
+        debug_assert(space_theme_key(sp.palette) == Some(ckey), "color roundtrips: " + ckey)
+      }
+    }
+  }
+  let view_legacy = DesktopSyncView::{
+    ..DesktopSyncView::empty(),
+    spaces: [
+      SyncedSpace::{ id: "sp-sparkle", name: "Sparkle", icon: Some("icon:sparkle"), color: Some("purple"), pinned_tabs: [], updated_at_ms: 1000L },
+      SyncedSpace::{ id: "sp-fallback", name: "Fallback", icon: Some("icon:nonexistent_xyz"), color: Some("magenta_unknown"), pinned_tabs: [], updated_at_ms: 1000L },
+      SyncedSpace::{ id: "sp-nulls", name: "Nulls", icon: None, color: None, pinned_tabs: [], updated_at_ms: 1000L },
+      SyncedSpace::{ id: INCOGNITO_SPACE_ID, name: "Hacked", icon: Some("icon:fire"), color: Some("red"), pinned_tabs: [], updated_at_ms: 9999L },
+    ],
+  }
+  debug_assert(s.apply_synced_spaces_projection(view_legacy), "legacy & fallback spaces applied")
+  for sp in s.spaces {
+    if sp.id == "sp-sparkle" { debug_assert(sp.icon_key == "sparkles" && sp.palette == space_palette_purple(), "icon:sparkle -> sparkles + purple") }
+    if sp.id == "sp-fallback" { debug_assert(sp.icon_key == "folder" && sp.palette == space_palette_work(), "unknown icon/color fall back to folder + work") }
+    if sp.id == "sp-nulls" { debug_assert(sp.icon_key == "folder" && sp.palette == space_palette_work(), "null icon/color fall back to folder + work") }
+    if sp.id == INCOGNITO_SPACE_ID { debug_assert(sp.title == "Incognito" && sp.icon_key == "eye_off", "incognito never mutated by sync") }
+  }
+
+  // 3. Updating existing Space: valid remote icon/color updates; missing/null/unknown NEVER overwrites local.
+  debug_assert(s.edit_space("space-work", SpaceEdit::Icon("rocket")), "local icon set to rocket")
+  debug_assert(s.edit_space("space-work", SpaceEdit::Theme("orange")), "local theme set to orange")
+  let view_partial = DesktopSyncView::{
+    ..DesktopSyncView::empty(),
+    spaces: [SyncedSpace::{ id: "space-work", name: "Work Updated", icon: Some("icon:unknown_999"), color: None, pinned_tabs: [], updated_at_ms: 2000L }],
+  }
+  debug_assert(s.apply_synced_spaces_projection(view_partial), "partial remote update applies title only")
+  debug_assert(s.spaces[0].title == "Work Updated" && s.spaces[0].icon_key == "rocket" && s.spaces[0].palette == space_palette_orange(), "missing/unknown remote icon & color do not clobber local")
+
+  let view_full = DesktopSyncView::{
+    ..DesktopSyncView::empty(),
+    spaces: [SyncedSpace::{ id: "space-work", name: "Work Final", icon: Some("icon:flask"), color: Some("green"), pinned_tabs: [], updated_at_ms: 3000L }],
+  }
+  debug_assert(s.apply_synced_spaces_projection(view_full), "valid remote icon/color updates existing space")
+  debug_assert(s.spaces[0].title == "Work Final" && s.spaces[0].icon_key == "flask" && s.spaces[0].palette == space_palette_green(), "existing space updated with remote icon + color")
+}
+
+test "remote space missing name keeps existing local title while updating icon" {
+  let doc = match zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":5000,\"spaces\":[{\"id\":\"space-work\",\"icon\":\"icon:flask\",\"updated_at_ms\":5000}],\"pinnedTabs\":[]}") {
+    Ok(d) => d
+    Err(e) => panic("parse: " + e)
+  }
+  let view = project_desktop_sync_view(doc, [])
+  debug_assert(view.spaces.length() == 1 && view.spaces[0].name == "" && view.spaces[0].icon == Some("icon:flask"), "missing name projects as empty string, not Space")
+  let s = MobileSpaceStore::new()
+  debug_assert(s.spaces[0].id == "space-work" && s.spaces[0].title == "Work", "precondition: space-work titled Work")
+  debug_assert(s.apply_synced_spaces_projection(view, account_id=Some("lin@example.com")), "projection updates icon")
+  debug_assert(s.spaces[0].title == "Work" && s.spaces[0].icon_key == "flask", "missing remote name never overwrites Work with Space")
 }
