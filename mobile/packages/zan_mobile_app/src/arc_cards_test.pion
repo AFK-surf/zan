@@ -1,5 +1,6 @@
 ///| The deck of a Space's tabs: which cards are made, how a finger turns them and closes them, and what Undo gives back.
 
+import "hostapi"
 import "mobile_audit"
 import "mobile_core"
 import "mobile_tokens"
@@ -1094,6 +1095,227 @@ test "deck: across 9 tabs on iOS and Android (393x852 and 411x914), cards 2..8 k
         r.rest()
         debug_assert(r.tab_ids() == ids, tag + ": back to 9 tabs")
       }
+      r.t.dispose()
+    }
+  }
+}
+
+test "deck: widening left pane via vertical hinge and toggling keyboard preserves middle card across 5 tabs" {
+  let r = family_rig(w=951.0, h=669.0, pages=0)
+  for i in 1..=5 { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+  r.rest()
+  debug_assert(r.middle() == 5, "initial last tab centered: \{r.middle()}")
+
+  // Vertical hinge widens left pane from 320 -> 475 while viewport widens before strip re-layout.
+  r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r.rest()
+  debug_assert(r.middle() == 5, "hinge widening must keep card 5 centered: \{r.middle()}")
+  let (x5, _, w5, _) = match r.at("Tab 5, Page 5") { Some(b) => b; None => panic("missing Tab 5 after hinge") }
+  debug_assert(x5 >= 0.0 && x5 + w5 <= 470.0 && ((x5 + w5 / 2.0) - 237.5).abs() <= 1.0, "Tab 5 centered in 475pt left pane: x=\{x5} w=\{w5}")
+
+  // Toggle keyboard 270pt -> 0pt on card 5.
+  r.keyboard(951.0, 669.0, 270.0)
+  debug_assert(r.middle() == 5, "keyboard open must keep card 5 centered: \{r.middle()}")
+  let (x5k, _, w5k, _) = match r.at("Tab 5, Page 5") { Some(b) => b; None => panic("missing Tab 5 with keyboard") }
+  debug_assert(x5k >= 0.0 && x5k + w5k <= 470.0 && ((x5k + w5k / 2.0) - 237.5).abs() <= 1.0, "Tab 5 centered with keyboard: x=\{x5k} w=\{w5k}")
+  r.keyboard(951.0, 669.0, 0.0)
+  debug_assert(r.middle() == 5, "keyboard dismiss must keep card 5 centered: \{r.middle()}")
+
+  // Switch to middle card 3 and toggle keyboard 270pt -> 0pt.
+  r.card(3)
+  debug_assert(r.middle() == 3, "turned to card 3: \{r.middle()}")
+  r.keyboard(951.0, 669.0, 270.0)
+  debug_assert(r.middle() == 3, "keyboard open must keep card 3 centered: \{r.middle()}")
+  let (x3k, _, w3k, _) = match r.at("Tab 3, Page 3") { Some(b) => b; None => panic("missing Tab 3 with keyboard") }
+  debug_assert(x3k >= 0.0 && x3k + w3k <= 470.0 && ((x3k + w3k / 2.0) - 237.5).abs() <= 1.0, "Tab 3 centered with keyboard: x=\{x3k} w=\{w3k}")
+  r.keyboard(951.0, 669.0, 0.0)
+  debug_assert(r.middle() == 3, "keyboard dismiss must keep card 3 centered: \{r.middle()}")
+  r.sound("5 tabs hinge + keyboard cycle")
+  r.t.dispose()
+}
+
+test "review: opening a tab as the Duo keyboard retracts centers the new tab" {
+  let r = family_rig(w=951.0, h=669.0, pages=1)
+  r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r.keyboard(951.0, 669.0, 270.0)
+  let _ = r.state.open_url("https://example.org/new", title="New")
+  r.keyboard(951.0, 669.0, 0.0)
+  debug_assert(r.state.active_tab_id() == Some(r.tab_ids()[1]), "new tab is active")
+  debug_assert(r.middle() == 2, "new tab centered, got \{r.middle()}")
+  r.t.dispose()
+}
+
+test "review: new card moves smoothly after submit with the Duo keyboard up" {
+  let r = family_rig(w=951.0, h=669.0, pages=1)
+  r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r.rest()
+  r.press("New Tab")
+  r.keyboard(951.0, 669.0, 270.0)
+  r.t.type_text("example.com")
+  r.rest()
+  r.t.enter()
+  r.rest()
+  debug_assert(r.state.active_tab_id() == Some(r.tab_ids()[1]), "new tab is active")
+  debug_assert(r.middle() == 2, "new tab centered, got \{r.middle()}")
+  r.t.dispose()
+}
+
+test "review: keep current card through zero step" {
+  let r = family_rig(at=1)
+  debug_assert(r.middle() == 3, "initial card")
+  r.t.resize(1.0, 852.0)
+  r.rest()
+  r.t.resize(393.0, 852.0)
+  r.rest()
+  debug_assert(r.middle() == 3, "restored card is \{r.middle()}")
+  r.t.dispose()
+}
+
+test "review: width change with unchanged step does not snap back first horizontal drag" {
+  let r = family_rig(w=951.0, h=669.0, pages=0)
+  for i in 1..=5 { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+  r.rest()
+  r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r.rest()
+  r.card(3)
+  r.keyboard(951.0, 669.0, 270.0)
+  debug_assert(r.middle() == 3, "centered on card 3 before width nudge: \{r.middle()}")
+  let (_, _, w3_before, _) = match r.at("Tab 3, Page 3") { Some(b) => b; None => panic("missing Tab 3 before nudge") }
+  // Height constrains the card width here (176pt < 475*0.72), so widening the window + hinge together
+  // (left pane 475 -> 485, right pane kept at 470 so `page` is identical) changes `size().0` while
+  // leaving `step` unchanged, `reach >= expected_reach`, and `drawn == want`.
+  r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":480,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r.keyboard(961.0, 669.0, 270.0)
+  let (_, _, w3_after, _) = match r.at("Tab 3, Page 3") { Some(b) => b; None => panic("missing Tab 3 after nudge") }
+  debug_assert(w3_after == w3_before && r.middle() == 3, "step unchanged (\{w3_before} vs \{w3_after}) and still on card 3: \{r.middle()}")
+  // First horizontal drag toward card 4 must move to card 4 and must not be snapped back to card 3.
+  r.go("drag 320 220 -130 0 360\nwait 900")
+  debug_assert(r.middle() == 4, "first drag after width nudge moved to card 4, got \{r.middle()}")
+  r.t.dispose()
+}
+
+test "review: unchanged step nudge while dragging keeps the card under the finger" {
+  let r = family_rig(w=951.0, h=669.0, pages=2)
+  r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r.keyboard(951.0, 669.0, 270.0)
+  r.t.touch(0, 180.0, 250.0)
+  for i in 1..=6 { r.t.touch(1, 180.0 + i.to_double() * 10.0, 250.0); r.t.frame() }
+  let before = match r.at("Tab 2, Harbour walks") { Some(a) => a; None => panic("missing card") }
+  r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":480,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r.keyboard(961.0, 669.0, 270.0)
+  let after = match r.at("Tab 2, Harbour walks") { Some(a) => a; None => panic("missing card") }
+  for i in 1..=5 { r.t.touch(1, 240.0 + i.to_double() * 10.0, 250.0); r.t.frame() }
+  r.rest()
+  r.t.touch(2, 290.0, 250.0)
+  r.rest()
+  debug_assert(r.middle() == 1 && before.2 == after.2 && (after.0 - before.0 - 5.0).abs() <= 1.0, "settled \{r.middle()}, x \{before.0} -> \{after.0}, width \{before.2} -> \{after.2}")
+  r.t.dispose()
+
+  // Also cover unhinged portrait width micro-nudge (393 -> 393.5) mid-drag.
+  let p = family_rig(w=393.0, h=852.0, pages=2, at=1)
+  p.t.touch(0, 140.0, 420.0)
+  for i in 1..=8 { p.t.touch(1, 140.0 + i.to_double() * 12.0, 420.0); p.t.frame() }
+  let pb = match p.at("Tab 2, Harbour walks") { Some(a) => a; None => panic("missing portrait card") }
+  p.t.resize(393.5, 852.0)
+  p.rest()
+  let pa = match p.at("Tab 2, Harbour walks") { Some(a) => a; None => panic("missing portrait card after nudge") }
+  for i in 1..=5 { p.t.touch(1, 236.0 + i.to_double() * 12.0, 420.0); p.t.frame() }
+  p.t.touch(2, 296.0, 420.0)
+  p.rest()
+  debug_assert(p.middle() == 1 && pb.2 == pa.2 && (pa.0 - pb.0).abs() <= 1.5, "portrait settled \{p.middle()}, x \{pb.0} -> \{pa.0}, width \{pb.2} -> \{pa.2}")
+  p.t.dispose()
+}
+
+test "deck: a short held drag keeps the same card as the keyboard retracts" {
+  for count in [2, 3, 5, 9, 20] {
+    let r = family_rig(w=951.0, h=669.0, pages=0)
+    r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+    r.keyboard(951.0, 669.0, 270.0)
+    for i in 1..=count { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+    r.rest()
+    debug_assert(r.shows("Close tab \{count}"), "n=\{count}: start on last card")
+    r.t.touch(0, 180.0, 250.0)
+    for i in 1..=3 { r.t.touch(1, 180.0 + i.to_double() * 10.0, 250.0); r.t.frame() }
+    r.keyboard(951.0, 669.0, 0.0)
+    r.t.touch(2, 210.0, 250.0)
+    r.rest()
+    debug_assert(r.state.active_tab_id() == Some(r.tab_ids()[count - 1]), "n=\{count}: last tab active")
+    debug_assert(r.shows("Close tab \{count}"), "n=\{count}: short drag did not land on Close tab \{count}")
+    if count < 10 {
+      debug_assert(r.middle() == count, "n=\{count}: short drag landed on \{r.middle()}")
+    }
+    r.t.dispose()
+  }
+
+  // Over-half-step held drag while keyboard retracts lands on the adjacent previous card.
+  let r2 = family_rig(w=951.0, h=669.0, pages=0)
+  r2.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+  r2.keyboard(951.0, 669.0, 270.0)
+  for i in 1..=5 { family_open(r2.t, r2.state, "https://www.example.com/p\{i}", "Page \{i}") }
+  r2.rest()
+  r2.t.touch(0, 120.0, 250.0)
+  for i in 1..=10 { r2.t.touch(1, 120.0 + i.to_double() * 11.0, 250.0); r2.t.frame() }
+  r2.keyboard(951.0, 669.0, 0.0)
+  r2.t.touch(2, 230.0, 250.0)
+  r2.rest()
+  debug_assert(r2.middle() == 4, "over-half drag during keyboard retract landed on \{r2.middle()}, expected 4")
+  r2.t.dispose()
+}
+
+test "hold: widening the pane keeps the last card through a short drag" {
+  // Modes: 0 = keyboard stays 270pt, 1 = keyboard stays 0pt, 2 = keyboard retracts 270 -> 0 in same frame as hinge.
+  for android in [false, true] {
+    for mode in [0, 1, 2] {
+      for count in [3, 5, 20] {
+        let r = family_rig(w=951.0, h=669.0, pages=0, android~)
+        for i in 1..=count { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+        r.rest()
+        if mode != 1 { r.keyboard(951.0, 669.0, 270.0) }
+        debug_assert(r.shows("Close tab \{count}"), "android=\{android} mode=\{mode} n=\{count}: start")
+        let y = if mode == 1 { 360.0 } else { 250.0 }
+        r.t.touch(0, 140.0, y)
+        for i in 1..=3 { r.t.touch(1, 140.0 + i.to_double() * 10.0, y); r.t.frame() }
+        r.rest()
+        r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+        if mode == 2 {
+          r.keyboard(951.0, 669.0, 0.0)
+        } else {
+          r.rest()
+        }
+        r.t.touch(2, 170.0, y)
+        r.rest()
+        debug_assert(r.state.active_tab_id() == Some(r.tab_ids()[count - 1]), "android=\{android} mode=\{mode} n=\{count}: active")
+        debug_assert(r.shows("Close tab \{count}"), "android=\{android} mode=\{mode} n=\{count}: did not land on Close tab \{count}")
+        if count < 10 {
+          debug_assert(r.middle() == count, "android=\{android} mode=\{mode} n=\{count}: landed on \{r.middle()}")
+        }
+        r.t.dispose()
+      }
+    }
+  }
+}
+
+test "hold: one zero step frame while dragging keeps the last card" {
+  // Cover 1 and 3 zero-step frames, releasing either after restoring width or while still at zero step.
+  for frames in [1, 3] {
+    for release_before_restore in [false, true] {
+      let r = family_rig(at=1)
+      r.t.touch(0, 140.0, 420.0)
+      for i in 1..=3 { r.t.touch(1, 140.0 + i.to_double() * 10.0, 420.0); r.t.frame() }
+      r.rest()
+      r.t.resize(1.0, 852.0)
+      for _ in 0..<frames { r.t.frame() }
+      if release_before_restore {
+        r.t.touch(2, 170.0, 420.0)
+        r.t.frame()
+      }
+      r.t.resize(393.0, 852.0)
+      r.rest()
+      if !release_before_restore {
+        r.t.touch(2, 170.0, 420.0)
+        r.rest()
+      }
+      debug_assert(r.middle() == 3, "frames=\{frames} early_release=\{release_before_restore}: landed on \{r.middle()}")
       r.t.dispose()
     }
   }

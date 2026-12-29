@@ -2,6 +2,7 @@
 ///| its left. They stand in a strip that scrolls across, a step a card: a finger across turns it, a flick as far as it
 ///| goes, and it rests on a card; a finger up carries the middle one and, far or fast enough, closes it.
 
+import "dmath"
 import "invar_icons"
 import "mobile_core"
 import "mobile_tokens"
@@ -23,11 +24,11 @@ let arc_card_step : Double = 0.894
 let arc_card_tall_most : Double = 555.0
 let arc_card_wide_most : Double = 0.72
 ///| How far, of its width, each card under the middle one shows past the one over it; how far more the first of them
-///| stands out from under the middle one; and over how much of a step it comes out from there, so that it has the
-///| strip's own pace as it becomes the middle one (`arc_card_x`).
+///| stands out from under the middle one; and the exponential decay rate matching the strip's own pace at `d = 0`
+///| (`arc_card_x`) without a mid-flight braking kink.
 let arc_card_under_step : Double = 0.04
 let arc_card_under_out : Double = 0.113
-let arc_card_under_span : Double = 3.0 * arc_card_under_out / (arc_card_step - arc_card_under_step)
+let arc_card_under_rate : Double = (arc_card_step - arc_card_under_step) / arc_card_under_out
 ///| How tall a card's head is, how far in from the card's sides what stands in it does (clear of the card's round
 ///| corners, so its mark and its cross sit on the card's straight edge), and how wide its site's mark is.
 let arc_head_h : Double = mobile_tokens::sp_32
@@ -195,8 +196,7 @@ fn arc_card_room(w : Double, h : Double, top : Double, page : Double) -> (Double
 fn arc_card_x(d : Double) -> Double {
   if d >= 0.0 { return d * arc_card_step }
   let c = d.max(-2.5)
-  let u = (c / arc_card_under_span + 1.0).max(0.0)
-  c * arc_card_under_step + (u * u * u - 1.0) * arc_card_under_out
+  c * arc_card_under_step + (dmath::exp(c * arc_card_under_rate) - 1.0) * arc_card_under_out
 }
 
 ///| How much of a card `d` places from the middle is seen before it leaves the left end of the window: 1 inside, fading
@@ -312,34 +312,110 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
     // (the strip says where it rests by the deck no longer: that held the deck for as long as the strip was held)
     let _ = sc.settle_to(fn(to : Double, _v : Double) -> Double { to })
   })
-  // (a room of another size, its step another: the same card in the middle of it)
-  room.reacts(fn() { place().2 * arc_card_step }, fn(st) {
-    let known = deck.step.untracked() > 0.0
+  // (single continuous card-position invariant: `card_pos` holds the deck position in card units `[0, (n-1).max(0)]`,
+  // and `need_sync` marks when pixel scroll must be re-applied to `card_pos * st` once `st > 0` and strip reach
+  // catches up. Never sample `sc.drawn_now()` into `card_pos` while `st <= 0` or `reach` is clamped—even in hand.)
+  let card_pos : signals::Ref[Double] = signals::ref_new(0.0)
+  let need_sync : signals::Ref[Bool] = signals::ref_new(false)
+  let sync_pos = fn(pos : Double) {
+    let n = signals::untracked(ids).length()
+    let max_idx = (n - 1).max(0).to_double()
+    let clamped = pos.min(max_idx).max(0.0)
+    card_pos.v = clamped
+    let st = deck.step.untracked()
+    if st <= 0.0 {
+      need_sync.v = true
+      return
+    }
+    let expected_reach = max_idx * st
+    let want = clamped * st
+    sc.put(want)
+    let reach = signals::untracked(fn() { sc.reach() })
+    let drawn = signals::untracked(fn() { sc.drawn_now() })
+    need_sync.v = reach + 0.5 < expected_reach || (drawn - want).abs() > 0.5
+  }
+  // (a room of another size, its step another: keep the same continuous card position across step changes, pane
+  // widening before strip re-layout, and transient `step == 0`, while leaving pure unchanged-step drags untouched)
+  room.reacts(fn() { (place().2 * arc_card_step, size().0) }, fn(now) {
+    let st = now.0
+    let prev_st = deck.step.untracked()
+    let had_step = prev_st > 0.0
+    let was_sync = need_sync.v
+    let in_hand = signals::untracked(fn() { sc.in_hand() })
+    let n = signals::untracked(ids).length()
+    let max_idx = (n - 1).max(0).to_double()
+    let reach = signals::untracked(fn() { sc.reach() })
     deck.step.set(st)
-    if known { sc.put(deck.at.untracked().to_double() * st) }
+    if st <= 0.0 {
+      if had_step || was_sync { need_sync.v = true }
+      return
+    }
+    let expected_reach = max_idx * st
+    if in_hand && had_step && (st - prev_st).abs() <= 1.0e-6 && reach + 0.5 >= expected_reach && !was_sync {
+      return
+    }
+    if in_hand {
+      let prev_expected = max_idx * prev_st
+      let pos = if !was_sync && had_step && reach + 0.5 >= prev_expected {
+        signals::untracked(fn() { sc.drawn_now() }) / prev_st
+      } else {
+        card_pos.v
+      }
+      sync_pos(pos)
+      return
+    }
+    if had_step || was_sync {
+      sync_pos(arc_card_at(card_pos.v, 1.0, n).to_double())
+    }
   })
   let step = fn() { deck.step.untracked() }
   let mid = fn(n : Int) { signals::untracked(fn() { arc_card_at(sc.drawn_now(), step(), n) }) }
   // (and whether the middle one is the last, no card over its side: told with it, so a tab opened or closed wakes this
   // one watch for the heads, none of them)
   let tail = signals::signal(true)
-  room.reacts(fn() { let n = ids().length(); let i = arc_card_at(sc.drawn_now(), deck.step.get(), n); (i, i + 1 >= n) }, fn(now) {
-    if deck.at.untracked() != now.0 { deck.at.set(now.0) }
-    if tail.untracked() != now.1 { tail.set(now.1) }
+  room.reacts(fn() { (ids().length(), deck.step.get(), sc.drawn_now(), sc.reach()) }, fn(now) {
+    let (n, st, drawn, reach) = now
+    let max_idx = (n - 1).max(0).to_double()
+    let expected_reach = max_idx * st
+    if st <= 0.0 || reach + 0.5 < expected_reach {
+      need_sync.v = true
+      return
+    }
+    if need_sync.v {
+      let clamped = card_pos.v.min(max_idx).max(0.0)
+      card_pos.v = clamped
+      let want = clamped * st
+      if (drawn - want).abs() > 0.5 {
+        sc.put(want)
+        if (signals::untracked(fn() { sc.drawn_now() }) - want).abs() > 0.5 {
+          return
+        }
+      }
+      need_sync.v = false
+    } else {
+      card_pos.v = (drawn / st).min(max_idx).max(0.0)
+    }
+    let i = arc_card_at(card_pos.v, 1.0, n)
+    let is_tail = i + 1 >= n
+    if deck.at.untracked() != i { deck.at.set(i) }
+    if tail.untracked() != is_tail { tail.set(is_tail) }
   })
   // (card `i` in the middle, come there from where the deck is drawn now)
   let turn_to = fn(i : Int) {
     let st = step()
-    // (a room too narrow for a card has no step to turn by)
-    if st <= 0.0 { return }
-    let from = signals::untracked(fn() { sc.drawn_now() }) / st - deck.slide.value_at(room.cause_at())
-    sc.put(i.to_double() * st)
+    // (a room too narrow for a card has no step to turn by; preserve target until a positive step returns)
+    if st <= 0.0 {
+      sync_pos(i.to_double())
+      return
+    }
+    let from = (if need_sync.v { card_pos.v } else { signals::untracked(fn() { sc.drawn_now() }) / st }) - deck.slide.value_at(room.cause_at())
+    sync_pos(i.to_double())
     deck.slide.put(i.to_double() - from)
     mobile_tokens::go_way(deck.slide, room, 0.0, mobile_tokens::m_fling, reach=st)
   }
   // (card `i` in the middle at once, whatever was on its way or in the hand: nothing turned, opened or carried)
   let stand_at = fn(i : Int) {
-    sc.put(i.to_double() * step())
+    sync_pos(i.to_double())
     deck.slide.put(0.0)
     deck.gap.put(0.0)
     deck.lifted.set("")
@@ -360,7 +436,11 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
     let old_tabs = prev_tabs.v
     prev_tabs.v = signals::untracked(fn() { s.tabs_here() })
     let st = step()
-    let at = mid(before.length())
+    let at = if need_sync.v || st <= 0.0 || signals::untracked(fn() { sc.reach() }) + 0.5 < (before.length() - 1).max(0).to_double() * st {
+      arc_card_at(card_pos.v, 1.0, before.length())
+    } else {
+      mid(before.length())
+    }
     let open = fn(from : Int, to : Int, by : Double) {
       deck.gap_in.set((from, to))
       deck.gap.put(by)
@@ -405,9 +485,10 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
         if k >= now.length() {
           turn_to((now.length() - 1).min(at).max(0))
         } else if k < at {
-          sc.put((at - 1).to_double() * st)
+          sync_pos((at - 1).to_double())
           open(0, k, -1.0)
         } else {
+          if need_sync.v { sync_pos(at.to_double()) }
           open(k, now.length(), 1.0)
         }
       }
@@ -447,13 +528,32 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
           exiting.v.clear()
           exiting_rev.set(exiting_rev.untracked() + 1)
         }
-        if at >= now.length() && now.length() > 0 { sc.put((now.length() - 1).to_double() * st) }
+        if at >= now.length() && now.length() > 0 {
+          sync_pos((now.length() - 1).to_double())
+        } else if need_sync.v {
+          sync_pos(arc_card_at(card_pos.v, 1.0, now.length()).to_double())
+        }
       }
     }
   }, at_start=false)
   // (the hand lets go: it rests on the card nearest where it would have come to rest)
   let _ = sc.settle_to(fn(predicted : Double, _v : Double) -> Double {
-    let to = arc_card_at(predicted, step(), signals::untracked(ids).length()).to_double() * step()
+    let n = signals::untracked(ids).length()
+    let st = step()
+    let expected_reach = (n - 1).max(0).to_double() * st
+    let reach = signals::untracked(fn() { sc.reach() })
+    if st <= 0.0 || reach + 0.5 < expected_reach || need_sync.v {
+      let target = arc_card_at(card_pos.v, 1.0, n)
+      card_pos.v = target.to_double()
+      need_sync.v = true
+      let to = target.to_double() * st
+      if st > 0.0 && signals::untracked(ui::reduced_motion) { sc.put(to) }
+      return to
+    }
+    let target = arc_card_at(predicted, st, n)
+    card_pos.v = target.to_double()
+    need_sync.v = false
+    let to = target.to_double() * st
     if signals::untracked(ui::reduced_motion) { sc.put(to) }
     to
   })
