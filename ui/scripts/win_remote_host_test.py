@@ -129,49 +129,6 @@ int main() {
 
 
 class WinRemoteHostContract(unittest.TestCase):
-    def test_view_win_guards_all_hwnd_entries(self):
-        remote_branch_entries = (
-            "SetInvarPopupShortcutTarget(",
-            "SetInvarChildBlurCallback(",
-            "SetInvarChildTopResizePassthroughDip(",
-            "AttachInvarNativeViewPlatform(",
-            "SyncInvarNativeViewBoundsPlatform(",
-            "SyncEmptyNtpBoundsPlatform(",
-            "QueryWinFlyoutPresentStatePlatform(",
-            "PrepareHiddenFlyoutChildHwndPlatform(",
-            "PeekRailViewMountedPlatform(",
-            "DetachInvarNativeViewPlatform(",
-            "FocusInvarNativeViewPlatform(",
-            "InvarNativeViewHasFocusPlatform(",
-            "PointerStartedInSidebarPlatform(",
-            "NotePopupPointerRequestPlatform(",
-            "FinishPopupPointerPlatform(",
-            "ResetPopupPointerPlatform(",
-        )
-        for fn in remote_branch_entries + ("SetWindowPointerGatePlatform(",):
-            m = re.search(rf"^\w+\s+{re.escape(fn)}", VIEW_WIN_CC, re.M)
-            self.assertIsNotNone(m, f"definition of {fn} not found")
-            body = VIEW_WIN_CC.index("{", m.end())
-            end = VIEW_WIN_CC.index("\n}\n", body)
-            snippet = VIEW_WIN_CC[body:end]
-            self.assertIn(
-                "WinNativeSurfaceHandle::FromRaw(",
-                snippet,
-                f"{fn} must decode surface handle via WinNativeSurfaceHandle",
-            )
-            if fn == "SetWindowPointerGatePlatform(":
-                self.assertIn(
-                    ".local_hwnd()",
-                    snippet,
-                    f"{fn} must extract local_hwnd() to prevent remote handle leakage",
-                )
-            else:
-                self.assertIn(
-                    "handle.is_remote()",
-                    snippet,
-                    f"{fn} must explicitly guard handle.is_remote()",
-                )
-
     def test_cpp20_win_native_surface_handle_runtime(self):
         harness = r"""
 #include <cassert>
@@ -191,32 +148,30 @@ int main() {
   // 1. Default-constructed and nullptr handles.
   const WinNativeSurfaceHandle empty_default;
   assert(empty_default.is_null());
-  assert(!empty_default.is_remote());
+  assert(!empty_default.is_valid());
+  assert(!static_cast<bool>(empty_default));
   assert(empty_default.remote_surface_id() == 0);
-  assert(empty_default.local_raw_handle() == nullptr);
-  assert(empty_default.local_hwnd() == nullptr);
+  assert(empty_default.raw_handle() == nullptr);
 
   const auto null_h = WinNativeSurfaceHandle::FromRaw(nullptr);
   assert(null_h.is_null());
-  assert(!null_h.is_remote());
+  assert(!null_h.is_valid());
   assert(null_h.remote_surface_id() == 0);
-  assert(null_h.local_raw_handle() == nullptr);
-  assert(null_h.local_hwnd() == nullptr);
+  assert(null_h.raw_handle() == nullptr);
   assert(!IsWinRemoteNativeHandle(nullptr));
   assert(WinRemoteSurfaceIdFromHandle(nullptr) == 0);
 
-  // 2. Ordinary local pseudo-HWND handle.
+  // 2. Untagged pseudo-HWND handle is rejected as invalid/null.
   void* local_raw = reinterpret_cast<void*>(uintptr_t{0x123456u});
   const auto local_h = WinNativeSurfaceHandle::FromRaw(local_raw);
-  assert(!local_h.is_null());
-  assert(!local_h.is_remote());
+  assert(local_h.is_null());
+  assert(!local_h.is_valid());
   assert(local_h.remote_surface_id() == 0);
-  assert(local_h.local_raw_handle() == local_raw);
-  assert(local_h.local_hwnd() == static_cast<::HWND__*>(local_raw));
+  assert(local_h.raw_handle() == nullptr);
   assert(!IsWinRemoteNativeHandle(local_raw));
   assert(WinRemoteSurfaceIdFromHandle(local_raw) == 0);
 
-  // 3. Valid remote handles (1, 42, INT32_MAX): strict mutual exclusion.
+  // 3. Valid remote handles (1, 42, INT32_MAX).
   for (int32_t sid : {int32_t{1}, int32_t{42}, INT32_MAX}) {
     void* raw = MakeWinRemoteNativeHandle(sid);
     assert(raw != nullptr);
@@ -225,42 +180,45 @@ int main() {
 
     const auto h = WinNativeSurfaceHandle::FromRaw(raw);
     assert(!h.is_null());
-    assert(h.is_remote());
+    assert(h.is_valid());
+    assert(static_cast<bool>(h));
     assert(h.remote_surface_id() == sid);
-    assert(h.local_raw_handle() == nullptr);
-    assert(h.local_hwnd() == nullptr);
+    assert(h.raw_handle() == raw);
   }
 
-  // 4. Invalid remote surface IDs (0, -1) produce nullptr.
-  for (int32_t bad_sid : {int32_t{0}, int32_t{-1}}) {
+  // 4. Invalid remote surface IDs (0, -1, INT32_MIN) produce nullptr.
+  for (int32_t bad_sid : {int32_t{0}, int32_t{-1}, INT32_MIN}) {
     void* raw = MakeWinRemoteNativeHandle(bad_sid);
     assert(raw == nullptr);
     const auto h = WinNativeSurfaceHandle::FromRaw(raw);
     assert(h.is_null());
-    assert(!h.is_remote());
+    assert(!h.is_valid());
     assert(h.remote_surface_id() == 0);
-    assert(h.local_raw_handle() == nullptr);
-    assert(h.local_hwnd() == nullptr);
+    assert(h.raw_handle() == nullptr);
+    assert(!IsWinRemoteNativeHandle(raw));
+    assert(WinRemoteSurfaceIdFromHandle(raw) == 0);
   }
 
-  // 5. Forged mask with zero surface id (kWinRemoteHandleMask | 0) is NOT remote.
-  void* forged_zero = reinterpret_cast<void*>(kWinRemoteHandleMask | uintptr_t{0u});
-  const auto forged_h = WinNativeSurfaceHandle::FromRaw(forged_zero);
-  assert(!forged_h.is_null());
-  assert(!forged_h.is_remote());
-  assert(forged_h.remote_surface_id() == 0);
-  assert(forged_h.local_raw_handle() == forged_zero);
-  assert(!IsWinRemoteNativeHandle(forged_zero));
-  assert(WinRemoteSurfaceIdFromHandle(forged_zero) == 0);
+  // 5. Forged masks with zero or out-of-range (>= 0x80000000) low 32 bits are
+  //    rejected identically by both WinNativeSurfaceHandle and free helpers.
+  for (uint32_t bad_low : {uint32_t{0u}, uint32_t{0x80000000u}, uint32_t{0xFFFFFFFFu}}) {
+    void* forged = reinterpret_cast<void*>(kWinRemoteHandleMask | uintptr_t{bad_low});
+    const auto forged_h = WinNativeSurfaceHandle::FromRaw(forged);
+    assert(forged_h.is_null());
+    assert(!forged_h.is_valid());
+    assert(forged_h.remote_surface_id() == 0);
+    assert(forged_h.raw_handle() == nullptr);
+    assert(!IsWinRemoteNativeHandle(forged));
+    assert(WinRemoteSurfaceIdFromHandle(forged) == 0);
+  }
 
-  // 6. High-bits non-'ZANR' pointer is treated as local, never remote.
+  // 6. High-bits non-'ZANR' pointer is rejected.
   void* other_hi = reinterpret_cast<void*>((uintptr_t{0x5A414E53u} << 32) | 42u);
   const auto other_h = WinNativeSurfaceHandle::FromRaw(other_hi);
-  assert(!other_h.is_null());
-  assert(!other_h.is_remote());
+  assert(other_h.is_null());
+  assert(!other_h.is_valid());
   assert(other_h.remote_surface_id() == 0);
-  assert(other_h.local_raw_handle() == other_hi);
-  assert(other_h.local_hwnd() == static_cast<::HWND__*>(other_hi));
+  assert(other_h.raw_handle() == nullptr);
   assert(!IsWinRemoteNativeHandle(other_hi));
   assert(WinRemoteSurfaceIdFromHandle(other_hi) == 0);
 
@@ -725,14 +683,7 @@ constexpr LONG_PTR WS_EX_LAYERED = 0x00080000L;
 constexpr LONG_PTR WS_EX_NOREDIRECTIONBITMAP = 0x00200000L;
 constexpr DWORD LWA_ALPHA = 0x00000002u;
 constexpr UINT WM_TIMER = 0x0113u;
-constexpr UINT WM_MOUSEMOVE = 0x0200u;
 constexpr int VK_LBUTTON = 0x01;
-
-inline LPARAM MAKELPARAM(short x, short y) {
-  return static_cast<LPARAM>(
-      (static_cast<uint32_t>(static_cast<uint16_t>(y)) << 16) |
-      static_cast<uint32_t>(static_cast<uint16_t>(x)));
-}
 
 namespace base {
 template <class T>
@@ -770,18 +721,9 @@ static ScreenWin g_screen;
 ScreenWin* GetScreenWin() { return &g_screen; }
 }  // namespace display::win
 
-struct PostedMessage {
-  HWND hwnd;
-  UINT msg;
-  WPARAM wparam;
-  LPARAM lparam;
-};
-
 static std::set<HWND> g_live_hwnds;
 static std::map<HWND, LONG_PTR> g_ex_styles;
 static std::vector<HWND> g_is_window_calls;
-static std::vector<HWND> g_screen_to_client_calls;
-static std::vector<PostedMessage> g_post_message_calls;
 static int g_set_timer_calls = 0;
 static int g_kill_timer_calls = 0;
 static int g_set_layered_calls = 0;
@@ -834,18 +776,6 @@ static SHORT GetAsyncKeyState(int vk) {
   return g_lbutton_down ? static_cast<SHORT>(0x8000) : 0;
 }
 
-static BOOL ScreenToClient(HWND hwnd, POINT* pt) {
-  g_screen_to_client_calls.push_back(hwnd);
-  pt->x -= 10;
-  pt->y -= 20;
-  return 1;
-}
-
-static BOOL PostMessageW(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-  g_post_message_calls.push_back({hwnd, msg, wparam, lparam});
-  return 1;
-}
-
 namespace zan {
 namespace {
 """
@@ -860,23 +790,18 @@ namespace {
 int main() {
   using namespace zan;
   HWND kOverlay = reinterpret_cast<HWND>(uintptr_t{0x00101000u});
-  HWND kLocalChild = reinterpret_cast<HWND>(uintptr_t{0x00202000u});
   void* kRemoteChild = MakeWinRemoteNativeHandle(7);
   assert(IsWinRemoteNativeHandle(kRemoteChild));
-  assert(!IsWinRemoteNativeHandle(kLocalChild));
   assert(!IsWinRemoteNativeHandle(kOverlay));
 
   g_live_hwnds.insert(kOverlay);
-  g_live_hwnds.insert(kLocalChild);
   const LONG_PTR kOrigEx = 0x00000008L;
   g_ex_styles[kOverlay] = kOrigEx;
   views::Widget widget{kOverlay};
 
-  // 1. Remote 'ZANR' handle: overlay still toggles click-through, but child
-  //    must NEVER be passed to IsWindow / ScreenToClient / PostMessageW.
+  // Remote 'ZANR' handle: overlay toggles click-through and never passes
+  // the remote handle to IsWindow.
   g_is_window_calls.clear();
-  g_screen_to_client_calls.clear();
-  g_post_message_calls.clear();
   g_set_timer_calls = 0;
   g_kill_timer_calls = 0;
   g_set_layered_calls = 0;
@@ -894,8 +819,6 @@ int main() {
   for (HWND h : g_is_window_calls) {
     assert(!IsWinRemoteNativeHandle(h));
   }
-  assert(g_screen_to_client_calls.empty());
-  assert(g_post_message_calls.empty());
 
   // Move cursor inside gate: click-through must turn off.
   g_cursor = POINT{150, 150};
@@ -906,50 +829,6 @@ int main() {
   assert(SetWindowPointerGatePlatform(&widget, kRemoteChild, 0, 0, 0, 0));
   assert(g_kill_timer_calls == 1);
   assert(g_ex_styles[kOverlay] == kOrigEx);
-
-  // 2. Real local HWND: preserves click-through AND IsWindow / ScreenToClient / PostMessageW.
-  g_is_window_calls.clear();
-  g_screen_to_client_calls.clear();
-  g_post_message_calls.clear();
-  g_set_timer_calls = 0;
-  g_kill_timer_calls = 0;
-  g_cursor = POINT{500, 500};
-
-  assert(SetWindowPointerGatePlatform(&widget, kLocalChild, 100, 100, 200, 200));
-  assert(g_set_timer_calls == 1);
-  assert(g_ex_styles[kOverlay] == (kOrigEx | WS_EX_LAYERED | WS_EX_TRANSPARENT));
-  bool saw_local_child_is_window = false;
-  for (HWND h : g_is_window_calls) {
-    if (h == kLocalChild) saw_local_child_is_window = true;
-  }
-  assert(saw_local_child_is_window);
-  assert(g_screen_to_client_calls.size() == 1 && g_screen_to_client_calls[0] == kLocalChild);
-  assert(g_post_message_calls.size() == 1);
-  assert(g_post_message_calls[0].hwnd == kLocalChild);
-  assert(g_post_message_calls[0].msg == WM_MOUSEMOVE);
-  assert(g_post_message_calls[0].wparam == 0);
-  assert(g_post_message_calls[0].lparam == MAKELPARAM(490, 480));
-
-  // Unchanged cursor does not re-post WM_MOUSEMOVE.
-  OnboardingPointerGateTimerProc(kOverlay, WM_TIMER, kZanOnboardingPointerGateTimerId, 0);
-  assert(g_post_message_calls.size() == 1);
-
-  // Moved cursor outside forwards updated client coordinates.
-  g_cursor = POINT{510, 520};
-  OnboardingPointerGateTimerProc(kOverlay, WM_TIMER, kZanOnboardingPointerGateTimerId, 0);
-  assert(g_screen_to_client_calls.size() == 2 && g_screen_to_client_calls[1] == kLocalChild);
-  assert(g_post_message_calls.size() == 2);
-  assert(g_post_message_calls[1].lparam == MAKELPARAM(500, 500));
-
-  // Moving cursor inside restores ex-style and stops forwarding.
-  g_cursor = POINT{150, 150};
-  OnboardingPointerGateTimerProc(kOverlay, WM_TIMER, kZanOnboardingPointerGateTimerId, 0);
-  assert(g_ex_styles[kOverlay] == kOrigEx);
-  assert(g_post_message_calls.size() == 2);
-
-  // Clear gate.
-  assert(SetWindowPointerGatePlatform(&widget, kLocalChild, 0, 0, 0, 0));
-  assert(g_kill_timer_calls == 1);
   return 0;
 }
 """
@@ -983,65 +862,9 @@ int main() {
         )
 
     def test_production_win_switches_resolution(self):
-        # Compile the exact #if BUILDFLAG(IS_WIN) switch resolution block from zan_switches.cc.
-        win_block_start = SWITCHES_CC.index("#if BUILDFLAG(IS_WIN)\nbool HasExplicitRemoteLibSwitch()")
-        win_block_end = SWITCHES_CC.index("\n#endif\n\n}  // namespace zan", win_block_start)
-        win_block = SWITCHES_CC[win_block_start + len("#if BUILDFLAG(IS_WIN)\n"):win_block_end]
-        harness = (
-            r"""
-#include <algorithm>
+        harness = r"""
 #include <cassert>
-#include <map>
-#include <string>
-
-#include "chrome/browser/ui/zan/zan_remote_win_policy.h"
-
-namespace base {
-enum { DIR_EXE = 1 };
-struct FilePath {
-  std::string value;
-  FilePath() = default;
-  explicit FilePath(std::string v) : value(std::move(v)) {}
-  FilePath AppendASCII(const std::string& name) const {
-    return FilePath(value + "/" + name);
-  }
-  bool empty() const { return value.empty(); }
-};
-struct CommandLine {
-  std::map<std::string, std::string> switches;
-  static CommandLine* current;
-  static const CommandLine* ForCurrentProcess() { return current; }
-  bool HasSwitch(const char* name) const { return switches.count(name) != 0; }
-  FilePath GetSwitchValuePath(const char* name) const {
-    auto it = switches.find(name);
-    return it == switches.end() ? FilePath() : FilePath(it->second);
-  }
-};
-CommandLine* CommandLine::current = nullptr;
-struct PathService {
-  static bool ok;
-  static std::string exe_dir;
-  static bool Get(int key, FilePath* out) {
-    if (!ok || key != DIR_EXE) return false;
-    *out = FilePath(exe_dir);
-    return true;
-  }
-};
-bool PathService::ok = true;
-std::string PathService::exe_dir = "C:/Zan";
-bool PathExists(const FilePath& p) { return !p.empty(); }
-}  // namespace base
-
-namespace zan {
-inline constexpr char kZanRemoteLibSwitch[] = "zan-remote-lib";
-inline bool IsShellEnabled() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return !cmd || !cmd->HasSwitch("disable-zan-shell");
-}
-"""
-            + win_block
-            + r"""
-}  // namespace zan
+#include "chrome/browser/ui/zan/zan_switches.cc"
 
 int main() {
   using namespace zan;
@@ -1049,7 +872,6 @@ int main() {
   base::CommandLine::current = &cmd;
 
   // 1. Default DIR_EXE resolution when no override switch is passed.
-  assert(!HasExplicitRemoteLibSwitch());
   assert(GetRemoteLibraryPath().value == "C:/Zan/zan_remote.dll");
   assert(GetGpuReplayLibraryPath().value == "C:/Zan/zan_invar_gpu.dll");
   {
@@ -1058,10 +880,10 @@ int main() {
   }
 
   // 2. --zan-remote-lib overrides default remote path, while GetGpuReplayLibraryPath()
-  //    always resolves DIR_EXE/zan_invar_gpu.dll (no --zan-gpu-lib override).
+  //    always resolves DIR_EXE/zan_invar_gpu.dll (no --zan-gpu-lib or --zan-invar-lib override).
   cmd.switches[kZanRemoteLibSwitch] = "D:/cand/zan_remote.dll";
   cmd.switches["zan-gpu-lib"] = "D:/cand/zan_invar_gpu.dll";
-  assert(HasExplicitRemoteLibSwitch());
+  cmd.switches["zan-invar-lib"] = "D:/cand/zan_invar_shell.dll";
   assert(GetRemoteLibraryPath().value == "D:/cand/zan_remote.dll");
   assert(GetGpuReplayLibraryPath().value == "C:/Zan/zan_invar_gpu.dll");
 
@@ -1081,11 +903,58 @@ int main() {
   return 0;
 }
 """
-        )
+        mock_headers = {
+            "build/build_config.h": (
+                "#pragma once\n"
+                "#define BUILDFLAG(x) BUILDFLAG_INTERNAL_##x()\n"
+                "#define BUILDFLAG_INTERNAL_IS_WIN() (1)\n"
+                "#define BUILDFLAG_INTERNAL_IS_MAC() (0)\n"
+            ),
+            "base/files/file_path.h": (
+                "#pragma once\n#include <string>\nnamespace base {\n"
+                "struct FilePath {\n"
+                "  std::string value;\n"
+                "  FilePath() = default;\n"
+                "  explicit FilePath(std::string v) : value(std::move(v)) {}\n"
+                "  FilePath AppendASCII(const std::string& n) const { return FilePath(value + \"/\" + n); }\n"
+                "  bool empty() const { return value.empty(); }\n"
+                "};\n}\n"
+            ),
+            "base/files/file_util.h": (
+                "#pragma once\n#include \"base/files/file_path.h\"\n"
+                "namespace base { inline bool PathExists(const FilePath& p) { return !p.empty(); } }\n"
+            ),
+            "base/base_paths.h": "#pragma once\nnamespace base { enum { DIR_EXE = 1 }; }\n",
+            "base/debug/alias.h": "#pragma once\nnamespace base::debug { inline void Alias(const void*) {} }\n",
+            "base/command_line.h": (
+                "#pragma once\n#include <map>\n#include <string>\n#include \"base/files/file_path.h\"\n"
+                "namespace base {\nstruct CommandLine {\n"
+                "  std::map<std::string, std::string> switches;\n"
+                "  static inline CommandLine* current = nullptr;\n"
+                "  static const CommandLine* ForCurrentProcess() { return current; }\n"
+                "  bool HasSwitch(const char* name) const { return switches.count(name) != 0; }\n"
+                "  FilePath GetSwitchValuePath(const char* name) const {\n"
+                "    auto it = switches.find(name);\n"
+                "    return it == switches.end() ? FilePath() : FilePath(it->second);\n"
+                "  }\n};\n}\n"
+            ),
+            "base/path_service.h": (
+                "#pragma once\n#include <string>\n#include \"base/base_paths.h\"\n#include \"base/files/file_path.h\"\n"
+                "namespace base {\nstruct PathService {\n"
+                "  static inline bool ok = true;\n"
+                "  static inline std::string exe_dir = \"C:/Zan\";\n"
+                "  static bool Get(int key, FilePath* out) {\n"
+                "    if (!ok || key != DIR_EXE) return false;\n"
+                "    *out = FilePath(exe_dir);\n"
+                "    return true;\n"
+                "  }\n};\n}\n"
+            ),
+        }
         compile_and_run(
             harness,
             "win_remote_switches_asan",
             include_overlay=True,
+            mock_headers=mock_headers,
             sanitize=True,
         )
 
