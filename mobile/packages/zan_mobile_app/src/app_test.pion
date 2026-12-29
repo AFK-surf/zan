@@ -952,9 +952,9 @@ test "mobile_audit packaging consistency helpers reject comments, duplicates, bo
   debug_assert(check_ios_plist_schemes(second_bad_plist).is_err(), "second CFBundleURLSchemes block with placeholder must fail")
 }
 
-fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64) -> SyncEv {
+fn make_sync_done_ev(epoch : Int, seq : Int, synced_at_ms : Int64, worker_gen~ : Int = 0) -> SyncEv {
   SyncEv::SyncDone(SyncDonePayload::{
-    session_epoch: epoch, sync_seq: seq, synced_at_ms,
+    worker_gen, session_epoch: epoch, sync_seq: seq, synced_at_ms,
     remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]",
     history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
     active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]", history_cursors_json: "{}",
@@ -1143,7 +1143,7 @@ test "sync scheduler wiring: visibility flush, stale triggers, backoff banner (>
 
   // Failure #1 -> banner stays Hidden, backoff 30s.
   now.v = 250000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
   debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "1st failure keeps banner Hidden")
   now.v = 279999L
   debug_assert(!state.tick_sync_scheduler(), "blocked during 30s backoff")
@@ -1153,7 +1153,7 @@ test "sync scheduler wiring: visibility flush, stale triggers, backoff banner (>
 
   // Failure #2 -> banner surfaces ConsecutiveFailures(2), backoff 120s.
   now.v = 281000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r_b1.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r_b1.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
   debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::ConsecutiveFailures(2), "2nd failure surfaces banner")
   now.v = 400999L
   debug_assert(!state.tick_sync_scheduler(), "blocked during 120s backoff")
@@ -1163,7 +1163,7 @@ test "sync scheduler wiring: visibility flush, stale triggers, backoff banner (>
 
   // AuthExpired -> NeedsReauth immediately, zero scheduling until re-activated.
   now.v = 402000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r_b2.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r_b2.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
   debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::NeedsReauth, "AuthExpired shows NeedsReauth")
   now.v = 999999L
   debug_assert(!state.tick_sync_scheduler(), "PausedReauth halts scheduling")
@@ -1192,37 +1192,40 @@ test "sync scheduler wiring: concurrent manual request_sync keeps in_flight unti
 
   let ep = ctrl.activate_session("tok-c", Some("carol@example.com"), now_ms=now.v)
   debug_assert(state.request_sync(), "seq=1 dispatched")
-  debug_assert(state.request_sync(), "seq=2 manual concurrent dispatched")
+  debug_assert(state.request_sync(), "seq=2 manual coalesced")
   let r1 = recv_run_sync(sctx, "seq=1")
+
+  // seq=1 failing releases in_flight and arms 30s backoff; coalesced seq=2 waits until backoff expires.
+  now.v = 2000L
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("stale-1")))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "seq=1 failure releases in_flight")
+  debug_assert(ctrl.scheduler.consecutive_failures() == 1 && ctrl.scheduler.backoff_until_ms() == Some(32000L), "seq=1 failure arms 30s backoff")
+  now.v = 32000L
+  debug_assert(state.tick_sync_scheduler(), "coalesced seq=2 dispatches once backoff expires")
   let r2 = recv_run_sync(sctx, "seq=2")
   debug_assert(r2.sync_seq > r1.sync_seq, "seq monotonic")
-
-  // seq=1 failing (or succeeding) must NOT clear in_flight or increment failures while seq=2 is still in flight.
-  now.v = 2000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("stale-1")))
-  debug_assert(ctrl.scheduler.is_in_flight(), "seq=1 failure must not clear in_flight while seq=2 is active")
-  debug_assert(ctrl.scheduler.consecutive_failures() == 0, "seq=1 failure must not increment backoff")
+  debug_assert(ctrl.scheduler.is_in_flight(), "seq=2 is in_flight")
 
   // seq=2 completing clears in_flight and updates last_success_ms.
-  now.v = 3000L
+  now.v = 33000L
   state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
   debug_assert(!ctrl.scheduler.is_in_flight(), "seq=2 completion clears in_flight")
-  debug_assert(ctrl.scheduler.last_success_ms() == 3000L, "seq=2 recorded last_success_ms")
+  debug_assert(ctrl.scheduler.last_success_ms() == 33000L, "seq=2 recorded last_success_ms")
 
   // Closed worker send failure clears immediate_reason, enters 30s backoff, and surfaces ConsecutiveFailures(2) on 2nd failure.
   sw.close()
-  now.v = 20000L
+  now.v = 50000L
   state.on_other_devices_opened()
   debug_assert(ctrl.scheduler.consecutive_failures() == 1, "closed worker failure #1 recorded")
-  debug_assert(ctrl.scheduler.next_due_ms() == Some(50000L), "immediate_reason cleared; 30s backoff armed")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(80000L), "immediate_reason cleared; 30s backoff armed")
   debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "1st closed-worker failure stays Hidden")
-  now.v = 49999L
+  now.v = 79999L
   debug_assert(!state.tick_sync_scheduler(), "blocked during 30s backoff")
-  now.v = 50000L
+  now.v = 80000L
   debug_assert(!state.tick_sync_scheduler(), "retry #2 also fails on closed worker")
   debug_assert(ctrl.scheduler.consecutive_failures() == 2, "closed worker failure #2 recorded")
   debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::ConsecutiveFailures(2), "2nd closed-worker failure surfaces banner")
-  debug_assert(ctrl.scheduler.next_due_ms() == Some(170000L), "120s backoff armed after 2nd failure")
+  debug_assert(ctrl.scheduler.next_due_ms() == Some(200000L), "120s backoff armed after 2nd failure")
 
   t.dispose()
   debug_assert(count_closed_run_syncs(sctx) == 0, "zero unexpected RunSync commands")
@@ -1255,23 +1258,23 @@ test "sync scheduler wiring: P1 success between failures resets count, P2#1 conc
 
   // P1: seq1 fails (failures=1) -> seq2 starts at +30s -> manual seq3 starts while seq2 in-flight -> seq2 succeeds -> seq3 fails => failures=1 (Hidden, 30s backoff)!
   now.v = 21000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("err1")))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r_od.sync_seq, mobile_core::SyncFailureKind::TransportError("err1")))
   debug_assert(ctrl.scheduler.consecutive_failures() == 1, "seq1 failed => 1")
   now.v = 51000L
   debug_assert(state.tick_sync_scheduler(), "seq2 retry")
   let r2 = recv_run_sync(sctx, "seq2")
   now.v = 52000L
   let _ = match state.pin_url_to_space("https://example.com/p", "P", "sp-1") { Ok(id) => id; Err(e) => panic(e) }
-  debug_assert(state.request_sync(), "seq3 manual concurrent (covers pin edit)")
-  let r3 = recv_run_sync(sctx, "seq3")
+  debug_assert(state.request_sync(), "seq3 manual coalesced (covers pin edit)")
 
   now.v = 53000L
   state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  let r3 = recv_run_sync(sctx, "seq3")
   debug_assert(ctrl.scheduler.is_in_flight(), "seq2 success keeps in_flight while seq3 active")
   debug_assert(ctrl.scheduler.consecutive_failures() == 0, "seq2 success reset failure count")
 
   now.v = 54000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r3.sync_seq, mobile_core::SyncFailureKind::TransportError("err3")))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r3.sync_seq, mobile_core::SyncFailureKind::TransportError("err3")))
   debug_assert(ctrl.scheduler.consecutive_failures() == 1, "seq3 failure is 1st failure, not 2nd")
   debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::Hidden, "stays Hidden after 1st post-success failure")
   debug_assert(ctrl.scheduler.backoff_until_ms() == Some(84000L), "30s backoff, not 120s")
@@ -1282,10 +1285,10 @@ test "sync scheduler wiring: P1 success between failures resets count, P2#1 conc
   let r4 = recv_run_sync(sctx, "seq4")
   now.v = 85000L
   let _ = match state.pin_url_to_space("https://example.com/p2", "P2", "sp-1") { Ok(id) => id; Err(e) => panic(e) }
-  debug_assert(state.request_sync(), "seq5 manual absorbs dirty_while_in_flight")
-  let r5 = recv_run_sync(sctx, "seq5")
+  debug_assert(state.request_sync(), "seq5 manual coalesced (absorbs dirty_while_in_flight)")
   now.v = 86000L
   state.handle_sync_event(make_sync_done_ev(ep, r4.sync_seq, now.v))
+  let r5 = recv_run_sync(sctx, "seq5")
   now.v = 87000L
   state.handle_sync_event(make_sync_done_ev(ep, r5.sync_seq, now.v))
   debug_assert(!ctrl.scheduler.has_dirty(), "absorbed dirty leaves zero extra follow-up")
@@ -1326,7 +1329,7 @@ test "browse page has zero persistent sync banner normally and renders single-li
   debug_assert(state.request_sync(), "sync #1")
   let r1 = recv_run_sync(sctx, "fail #1")
   now.v = 4000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("net1")))
   t.frame()
   debug_assert(t.rect_of("Retry Sync") is None, "1st failure keeps browse page clean")
 
@@ -1335,7 +1338,7 @@ test "browse page has zero persistent sync banner normally and renders single-li
   debug_assert(state.request_sync(), "sync #2")
   let r2 = recv_run_sync(sctx, "fail #2")
   now.v = 36000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r2.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r2.sync_seq, mobile_core::SyncFailureKind::TransportError("net2")))
   t.frame()
   debug_assert(t.rect_of("Could not update right now. Tap to retry.") is Some(_), "2nd failure shows recovery copy")
   debug_assert(t.rect_of("Retry Sync") is Some(_), "2nd failure shows Retry Sync button")
@@ -1347,7 +1350,7 @@ test "browse page has zero persistent sync banner normally and renders single-li
 
   // AuthExpired: NeedsReauth banner appears and tapping Sign in again starts iOS PKCE sign-in.
   now.v = 37000L
-  state.handle_sync_event(SyncEv::SyncFailed(ep, r_retry.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r_retry.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
   t.frame()
   debug_assert(t.rect_of("Sign in again to resume syncing.") is Some(_), "AuthExpired shows reauth copy")
   debug_assert(t.rect_of("Sign In") is Some(_), "AuthExpired shows Sign In button")
@@ -1665,10 +1668,10 @@ test "narrow 320pt browse sync recovery banner stays single-line" {
   let tn = ui::Tester::tree(fn(root) { app_root_with_state(root, st_n, dark=fn() { false }) }, w=320.0, h=640.0, platform=1)
   tn.frame()
   debug_assert(st_n.request_sync(), "narrow fail 1")
-  st_n.handle_sync_event(SyncEv::SyncFailed(ep_n, 1, mobile_core::SyncFailureKind::TransportError("e1")))
+  st_n.handle_sync_event(SyncEv::SyncFailed(0, ep_n, 1, mobile_core::SyncFailureKind::TransportError("e1")))
   now_n.v = 40000L
   debug_assert(st_n.request_sync(), "narrow fail 2")
-  st_n.handle_sync_event(SyncEv::SyncFailed(ep_n, 2, mobile_core::SyncFailureKind::TransportError("e2")))
+  st_n.handle_sync_event(SyncEv::SyncFailed(0, ep_n, 2, mobile_core::SyncFailureKind::TransportError("e2")))
   tn.frame()
   match tn.rect_of("Could not update right now. Tap to retry.") {
     Some((_, _, _, rh)) => debug_assert(rh <= 24.0, "320pt sync banner must stay single-line, got height=\{rh}")
@@ -1915,7 +1918,7 @@ test "D7 #2: 3-state sync worker lifecycle (never-on=0 workers, off=close_worker
   debug_assert(state.request_sync(), "State 3: fresh worker dispatches RunSync")
   let r2 = recv_run_sync(ctx2, "rebuilt worker RunSync")
   now.v = 3000L
-  state.handle_sync_event(make_sync_done_ev(ctrl.session_epoch(), r2.sync_seq, now.v))
+  state.handle_sync_event(make_sync_done_ev(ctrl.session_epoch(), r2.sync_seq, now.v, worker_gen=r2.worker_gen))
   debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Synced(3000L), "State 3: rebuilt worker completed SyncDone")
 
   state.dispose()
@@ -3153,4 +3156,789 @@ test "browser_prewarm: window_hide and window_show roundtrip does not re-enter o
   debug_assert(t.browser_prewarms().length() == 1, "still 1 prewarm after resume and open")
   t.dispose()
   assert_all_views_closed(t, "prewarm-hide-show")
+}
+
+test "lifecycle: cancelled sign-in releases scheduling" {
+  let now = signals::ref_new(1000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com")
+  let ctrl = MobileAuthSyncController::new(cfg, "and-dev-cancel", mobile_core::Platform::Android)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let _ = ctrl.activate_session("tok-and-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "initial sync dispatched")
+  let _ = recv_run_sync(sctx, "initial sync")
+  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler is in_flight")
+
+  // Starting Android sign-in advances epoch (dropping old in-flight sync); cancelling keeps original session
+  // and must leave scheduler.is_in_flight() == false so future dirty edits & ticker schedule normally.
+  let rid = match ctrl.begin_android_sign_in(now.v + 100L) { Ok(id) => id; Err(e) => panic(e) }
+  let dec = state.complete_android_play_result(rid, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec == mobile_core::AuthCallbackDecision::Cancelled, "android sign-in cancelled")
+  debug_assert(!ctrl.scheduler.is_in_flight(), "cancelled sign-in released scheduler in_flight")
+  debug_assert(ctrl.is_signed_in(), "original signed-in session preserved")
+
+  let _ = state.open_url("https://example.com/after-cancel", title="After Cancel")
+  debug_assert(ctrl.scheduler.next_due_ms().is_some(), "dirty edit arms next_due_ms after cancelled sign-in")
+  debug_assert(state.next_sync_wake_delay_ms().is_some(), "sync wake ticker recovers after cancelled sign-in")
+  debug_assert(state.request_sync(), "new request_sync succeeds after cancelled sign-in")
+  let r2 = recv_run_sync(sctx, "post-cancel sync")
+  debug_assert(r2.session_epoch == ctrl.session_epoch(), "post-cancel sync uses current epoch")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no stray sync commands")
+}
+
+test "lifecycle: deferred followup behind offline deletion recovers" {
+  let now = signals::ref_new(2000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-del-off", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-del-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let r1 = recv_run_sync(sctx, "sync 1")
+  debug_assert(state.request_sync(), "sync 2 coalesced as followup")
+  debug_assert(ctrl.request_delete_remote_device_data(), "remote delete started")
+  match sctx.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    _ => panic("expected DeleteRemoteDeviceData")
+  }
+  state.on_network_online_change(false)
+
+  // Sync 1 finishes while offline + delete in flight: must release in_flight and NOT dispatch offline RunSync.
+  now.v = 3000L
+  state.handle_sync_event(make_sync_done_ev(ep, r1.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler released while followup deferred behind offline deletion")
+
+  // Delete completes while still offline: still 0 offline RunSync, in_flight stays false.
+  now.v = 4000L
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(0, ep, Ok(1)))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler remains idle while still offline after delete")
+
+  // Reconnect triggers exactly 1 recovered coalesced sync.
+  now.v = 5000L
+  state.on_network_online_change(true)
+  let r2 = recv_run_sync(sctx, "recovered followup sync")
+  debug_assert(r2.sync_seq > r1.sync_seq, "recovered followup sync dispatched on reconnect")
+  now.v = 6000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "recovered sync settled cleanly")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "lifecycle: replacement worker can accept sync after loss" {
+  let now = signals::ref_new(3000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-replace", mobile_core::Platform::IOS)
+  let (sw1, sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep1 = ctrl.activate_session("tok-rep-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched to worker 1")
+  let r1 = recv_run_sync(sctx1, "worker 1 sync")
+  debug_assert(ctrl.scheduler.is_in_flight(), "worker 1 sync in flight")
+
+  // Worker 1 is lost without emitting SyncDone/SyncFailed; attaching replacement worker 2 fails open
+  // without bumping account session_epoch so local persistence loads remain valid.
+  let (sw2, sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_sync_worker(sw2)
+  debug_assert(ctrl.session_epoch() == ep1, "replacement worker preserved account session_epoch")
+  debug_assert(!ctrl.scheduler.is_in_flight(), "replacement worker released old in_flight")
+  debug_assert(state.sync_ui_state() != mobile_core::SyncUiState::Syncing, "stale Syncing UI state cleared")
+
+  // Late terminal event from lost worker 1 is ignored.
+  state.handle_sync_event(SyncEv::SyncFailed(r1.worker_gen, ep1, r1.sync_seq, mobile_core::SyncFailureKind::AuthExpired))
+  debug_assert(ctrl.is_signed_in(), "late AuthExpired from lost worker 1 ignored")
+
+  // New request_sync immediately dispatches onto replacement worker 2 and completes cleanly.
+  debug_assert(state.request_sync(), "new sync dispatched to replacement worker 2")
+  let r2 = recv_run_sync(sctx2, "worker 2 sync")
+  debug_assert(r2.session_epoch == ep1 && r2.sync_seq > r1.sync_seq && r2.worker_gen > r1.worker_gen, "worker 2 sync keeps epoch with monotonic seq and worker_gen")
+  now.v = 4000L
+  state.handle_sync_event(make_sync_done_ev(r2.session_epoch, r2.sync_seq, now.v, worker_gen=r2.worker_gen))
+  debug_assert(!ctrl.scheduler.is_in_flight() && state.sync_ui_state() == mobile_core::SyncUiState::Synced(4000L), "worker 2 sync completed")
+
+  sw1.close()
+  sw2.close()
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx1) == 0 && count_closed_run_syncs(sctx2) == 0, "zero stray sync commands")
+}
+
+test "lifecycle: closed persist worker on sign-out reports error even after older save succeeds" {
+  let now = signals::ref_new(4000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-signout-seq", mobile_core::Platform::IOS)
+  let (pw1, pctx1) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw, _sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw1)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  // Enqueue SaveTokens #1 via TokensRefreshed on pw1 and read the real enqueued seq from pctx1.
+  let ep = ctrl.activate_session("acc-1", Some("alice@example.com"), now_ms=now.v, refresh_token="rt-1", expires_at_ms=now.v + 3600000L)
+  let refreshed_json = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-2", refresh_token: "rt-2", expires_at_ms: now.v + 7200000L, account_email: Some("alice@example.com"),
+  })
+  state.handle_sync_event(SyncEv::TokensRefreshed(0, ep, refreshed_json))
+  pw1.close()
+  let mut save_cg = -1
+  let mut save_seq = -1
+  while pctx1.recv() is Some(cmd) {
+    if cmd is PersistCmd::SaveTokens(cg, seq, _) { save_cg = cg; save_seq = seq }
+  }
+  debug_assert(save_seq > 0, "SaveTokens #1 enqueued with positive sequence")
+
+  // Replace persist worker with a closed worker and sign out -> ClearTokens fails to enqueue.
+  let (pw_closed, _pctx_closed) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  pw_closed.close()
+  state.attach_persist_worker(pw_closed)
+  state.sign_out_sync()
+  debug_assert(state.token_persist_seq() > save_seq, "sign-out ClearTokens incremented token_persist_seq")
+  debug_assert(state.token_persist_error() == "persist worker closed" && state.last_persist_error() == "persist worker closed", "sign-out enqueue failure recorded")
+
+  // Late Ok(()) for older SaveTokens #1 must NOT clear the newer sign-out failure.
+  state.handle_persist_event(PersistEv::SavedTokens(save_cg, save_seq, Ok(())))
+  debug_assert(state.token_persist_error() == "persist worker closed" && state.last_persist_error() == "persist worker closed", "older SaveTokens Ok did not clear newer sign-out error")
+
+  t.dispose()
+}
+
+test "lifecycle: a coalesced request waits while offline" {
+  let now = signals::ref_new(5000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-off-coal", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-off-1", Some("alice@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let r1 = recv_run_sync(sctx, "sync 1")
+  debug_assert(state.request_sync(), "sync 2 coalesced")
+  state.on_network_online_change(false)
+
+  // Sync 1 completes while offline: scheduler must NOT stay in_flight and 0 offline RunSync may be sent.
+  now.v = 6000L
+  state.handle_sync_event(make_sync_done_ev(ep, r1.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler released while coalesced followup waits offline")
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Synced(6000L), "UI shows settled Synced while waiting offline")
+
+  // Reconnect immediately dispatches the waiting coalesced request once.
+  now.v = 7000L
+  state.on_network_online_change(true)
+  let r2 = recv_run_sync(sctx, "online coalesced sync")
+  debug_assert(r2.sync_seq > r1.sync_seq, "coalesced followup dispatched once online")
+  now.v = 8000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "followup settled cleanly")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "lifecycle: late success cannot clear newer failed enqueue" {
+  let now = signals::ref_new(6000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-late-ok", mobile_core::Platform::IOS)
+  let (pw1, pctx1) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw, _sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw1)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  // Save #1 enqueued on pw1; read real enqueued (cg, seq1) from pctx1.
+  let ep = ctrl.activate_session("acc-1", Some("alice@example.com"), now_ms=now.v, refresh_token="rt-1", expires_at_ms=now.v + 3600000L)
+  let r1_json = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-2", refresh_token: "rt-2", expires_at_ms: now.v + 7200000L, account_email: Some("alice@example.com"),
+  })
+  state.handle_sync_event(SyncEv::TokensRefreshed(0, ep, r1_json))
+  pw1.close()
+  let mut cg1 = -1
+  let mut seq1 = -1
+  while pctx1.recv() is Some(cmd) {
+    if cmd is PersistCmd::SaveTokens(cg, seq, _) { cg1 = cg; seq1 = seq }
+  }
+  debug_assert(seq1 > 0, "SaveTokens #1 enqueued with real sequence")
+
+  // Save #2 fails to enqueue on closed worker.
+  let (pw_closed, _pctx_closed) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  pw_closed.close()
+  state.attach_persist_worker(pw_closed)
+  let r2_json = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-3", refresh_token: "rt-3", expires_at_ms: now.v + 10800000L, account_email: Some("alice@example.com"),
+  })
+  state.handle_sync_event(SyncEv::TokensRefreshed(0, ep, r2_json))
+  let seq2 = state.token_persist_seq()
+  debug_assert(seq2 > seq1, "failed SaveTokens #2 still advanced token_persist_seq")
+  debug_assert(state.token_persist_error() == "persist worker closed" && state.last_persist_error() == "persist worker closed", "failed SaveTokens #2 recorded error")
+
+  // Late SavedTokens(seq1, Ok(())) cannot clear newer SaveTokens #2 enqueue failure.
+  state.handle_persist_event(PersistEv::SavedTokens(cg1, seq1, Ok(())))
+  debug_assert(state.token_persist_error() == "persist worker closed" && state.last_persist_error() == "persist worker closed", "late seq1 Ok did not clear seq2 enqueue error")
+
+  // A subsequent real SaveTokens #3 on a live worker succeeds and clears the error.
+  let (pw3, pctx3) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw3)
+  let r3_json = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-4", refresh_token: "rt-4", expires_at_ms: now.v + 14400000L, account_email: Some("alice@example.com"),
+  })
+  state.handle_sync_event(SyncEv::TokensRefreshed(0, ep, r3_json))
+  pw3.close()
+  let mut cg3 = -1
+  let mut seq3 = -1
+  while pctx3.recv() is Some(cmd) {
+    if cmd is PersistCmd::SaveTokens(cg, seq, _) { cg3 = cg; seq3 = seq }
+  }
+  debug_assert(seq3 > seq2, "SaveTokens #3 enqueued on live worker")
+  state.handle_persist_event(PersistEv::SavedTokens(cg3, seq3, Ok(())))
+  debug_assert(state.token_persist_error() == "" && state.last_persist_error() == "", "live SaveTokens #3 Ok cleared token_persist_error")
+
+  t.dispose()
+}
+
+test "replacement of the network worker preserves a pending cold restore" {
+  let now = signals::ref_new(7000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-rep-tok", mobile_core::Platform::IOS)
+  let (pw, pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw1, _sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  // Auto LoadTokens(cg, ep) was enqueued on enabling Sync; replace network worker BEFORE it completes.
+  let (load_cg, load_ep) = match pctx.recv() {
+    Some(PersistCmd::LoadTokens(cg, ep)) => (cg, ep)
+    _ => panic("expected initial LoadTokens")
+  }
+  let (sw2, _sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_sync_worker(sw2)
+
+  let stored = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-restored", refresh_token: "rt-restored", expires_at_ms: now.v + 3600000L, account_email: Some("lin@example.com"),
+  })
+  state.handle_persist_event(PersistEv::LoadedTokens(load_cg, load_ep, Ok(Some(stored))))
+  debug_assert(ctrl.is_signed_in() && ctrl.persistent_account_key() == Some("lin@example.com"), "cold restore succeeded after network worker replacement")
+
+  sw1.close()
+  sw2.close()
+  pw.close()
+  t.dispose()
+}
+
+test "replacement keeps pending pin restoration alive" {
+  let now = signals::ref_new(8000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-rep-pins", mobile_core::Platform::IOS)
+  let (pw, pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw1, _sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw)
+  state.manager.v.settings.sync_feature_enabled = true
+  let t = make_tester(state)
+
+  let _ = ctrl.activate_session("tok-pins-1", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(state.request_pending_pins_load(), "LoadPendingPins enqueued")
+  let (pcg, pep, pgen, pacc) = match pctx.recv() {
+    Some(PersistCmd::LoadPendingPins(cg, ep, gen, _, acc)) => (cg, ep, gen, acc)
+    _ => panic("expected LoadPendingPins")
+  }
+
+  // Replace network worker while LoadPendingPins is in flight.
+  let (sw2, _sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_sync_worker(sw2)
+
+  let seed_store = mobile_core::MobileSyncStore::signed_out(device_id="ios-dev-rep-pins")
+  let _ = match seed_store.pin_url_to_space("https://zan.bz/kept-pin", "Kept Pin", "sp-1", now.v) { Ok(id) => id; Err(e) => panic(e) }
+  let env_raw = seed_store.encode_pending_pins_envelope("lin@example.com")
+  state.handle_persist_event(PersistEv::LoadedPendingPins(pcg, pep, pgen, pacc, Ok(Some(env_raw))))
+  debug_assert(state.pins_load_phase() == PinsLoadPhase::Ready(pep), "pins load reached Ready after worker replacement")
+  debug_assert(ctrl.store.pending_pin_count() == 1, "disk pin restored after worker replacement")
+
+  sw1.close()
+  sw2.close()
+  pw.close()
+  t.dispose()
+}
+
+test "an offline failed coalesced request respects backoff on reconnect" {
+  let now = signals::ref_new(9000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-off-fail-bo", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-bo-1", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let r1 = recv_run_sync(sctx, "sync 1")
+  debug_assert(state.request_sync(), "sync 2 coalesced")
+  state.on_network_online_change(false)
+
+  // Sync 1 fails while offline -> 30s backoff armed, in_flight released.
+  now.v = 10000L
+  state.handle_sync_event(SyncEv::SyncFailed(0, ep, r1.sync_seq, mobile_core::SyncFailureKind::TransportError("503")))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "in_flight released on failure")
+  debug_assert(ctrl.scheduler.backoff_until_ms() == Some(40000L), "30s backoff armed")
+
+  // Reconnect 3s later: MUST respect remaining 27s backoff (0 immediate RunSync) and keep wake armed.
+  now.v = 13000L
+  state.on_network_online_change(true)
+  debug_assert(!ctrl.scheduler.is_in_flight(), "reconnect during backoff did not bypass cooldown")
+  debug_assert(state.next_sync_wake_delay_ms().is_some(), "wake armed for backoff expiry")
+
+  // After backoff expires, tick dispatches the coalesced follow-up once.
+  now.v = 40000L
+  debug_assert(state.tick_sync_scheduler(), "tick dispatched follow-up after backoff expiry")
+  let r2 = recv_run_sync(sctx, "post-backoff sync")
+  debug_assert(r2.sync_seq > r1.sync_seq, "follow-up dispatched after backoff")
+  now.v = 41000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "follow-up settled")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "a failed delete with an earlier followup respects scheduled backoff" {
+  let now = signals::ref_new(11000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-del-fail-bo", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-delf-1", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let r1 = recv_run_sync(sctx, "sync 1")
+  debug_assert(state.request_sync(), "earlier followup coalesced")
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete started")
+  match sctx.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    _ => panic("expected DeleteRemoteDeviceData")
+  }
+
+  // Sync 1 succeeds while delete is still in flight -> followup waits behind delete.
+  now.v = 12000L
+  state.handle_sync_event(make_sync_done_ev(ep, r1.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "in_flight released while followup waits behind delete")
+
+  // Delete fails with 503 -> arms 30s backoff; followup MUST NOT bypass backoff immediately.
+  now.v = 13000L
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(0, ep, Err(mobile_core::SyncFailureKind::TransportError("503"))))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "failed delete did not bypass backoff with immediate RunSync")
+  debug_assert(ctrl.scheduler.backoff_until_ms() == Some(43000L), "failed delete armed 30s backoff")
+  debug_assert(state.next_sync_wake_delay_ms().is_some(), "wake armed for backoff expiry")
+
+  // After backoff expires, tick dispatches the deferred followup cleanly.
+  now.v = 43000L
+  debug_assert(state.tick_sync_scheduler(), "tick dispatched followup after delete backoff")
+  let r2 = recv_run_sync(sctx, "post-delete-backoff sync")
+  debug_assert(r2.sync_seq > r1.sync_seq, "followup dispatched after delete backoff")
+  now.v = 44000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "settled cleanly")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "reloading local state cannot strand a coalesced sync" {
+  let now = signals::ref_new(15000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-reload-coal", mobile_core::Platform::IOS)
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-rel-1", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let r1 = recv_run_sync(sctx, "sync 1")
+  debug_assert(state.request_sync(), "sync 2 coalesced")
+
+  // Enter startup buffering (local state reload) BEFORE sync 1 completes.
+  debug_assert(state.request_persisted_load(), "entered Loading")
+  now.v = 16000L
+  state.handle_sync_event(make_sync_done_ev(ep, r1.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler released while buffering startup")
+
+  // LoadedState finishes -> coalesced sync is NOT stranded and immediately dispatches.
+  now.v = 17000L
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  let r2 = recv_run_sync(sctx, "post-reload followup sync")
+  debug_assert(r2.sync_seq > r1.sync_seq, "coalesced sync dispatched once local state reload finished")
+  now.v = 18000L
+  state.handle_sync_event(make_sync_done_ev(ep, r2.sync_seq, now.v))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "settled cleanly")
+
+  pw.close()
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "cancelling sign in settles sync status" {
+  let now = signals::ref_new(19000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::android_play("android-client.apps.googleusercontent.com")
+  let ctrl = MobileAuthSyncController::new(cfg, "and-dev-settle", mobile_core::Platform::Android)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let _ = ctrl.activate_session("tok-settle-1", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let _ = recv_run_sync(sctx, "sync 1")
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Syncing, "in-flight shows Syncing")
+
+  let rid = match ctrl.begin_android_sign_in(now.v + 100L) { Ok(id) => id; Err(e) => panic(e) }
+  let dec = state.complete_android_play_result(rid, mobile_core::AndroidPlayResult::ResolutionRequired, host_error="cancelled")
+  debug_assert(dec == mobile_core::AuthCallbackDecision::Cancelled, "sign-in cancelled")
+  debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Ready, "cancelling sign-in settled UI from Syncing to Ready")
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler is not in_flight after cancel")
+
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "reconnecting during sync disable permits automatic wake on enable" {
+  let now = signals::ref_new(21000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-reconn-off", mobile_core::Platform::IOS)
+  let (sw1, _sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let _ = ctrl.activate_session("tok-reconn-1", Some("lin@example.com"), now_ms=now.v)
+  state.on_network_online_change(false)
+  debug_assert(!ctrl.scheduler.is_online(), "went offline while Sync enabled")
+
+  // Disable Sync, reconnect while disabled (0 RunSync dispatched), then re-enable Sync.
+  state.set_sync_feature_enabled(false)
+  now.v = 60000L
+  state.on_network_online_change(true)
+  debug_assert(ctrl.scheduler.is_online(), "online state recorded even while Sync disabled")
+  debug_assert(!ctrl.has_worker(), "no worker spawned while Sync disabled")
+
+  let (sw2, sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.set_sync_worker_factory(fn() { Some(sw2) })
+  state.set_sync_feature_enabled(true)
+  debug_assert(state.next_sync_wake_delay_ms().is_some(), "automatic wake is armed immediately upon re-enabling Sync")
+  debug_assert(state.tick_sync_scheduler(), "ticker dispatches sync once re-enabled")
+  let r = recv_run_sync(sctx2, "re-enabled wake sync")
+  debug_assert(r.session_epoch == ctrl.session_epoch(), "dispatched with current epoch")
+
+  sw1.close()
+  sw2.close()
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx2) == 0, "no extra sync commands")
+}
+
+test "old delete error cannot settle a new delete" {
+  let now = signals::ref_new(22000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-del-err-wg", mobile_core::Platform::IOS)
+  let (sw1, sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-del-err", Some("lin@example.com"), now_ms=now.v)
+  let old_wg = ctrl.worker_gen()
+  debug_assert(ctrl.request_delete_remote_device_data(), "old delete dispatched")
+  match sctx1.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == old_wg => ()
+    _ => panic("expected old DeleteRemoteDeviceData")
+  }
+
+  let (sw2, sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_sync_worker(sw2)
+  let new_wg = ctrl.worker_gen()
+  debug_assert(new_wg > old_wg, "worker_gen incremented on replacement")
+  debug_assert(ctrl.request_delete_remote_device_data(), "new delete dispatched")
+  match sctx2.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == new_wg => ()
+    _ => panic("expected new DeleteRemoteDeviceData")
+  }
+
+  // Late AuthExpired from replaced worker MUST be ignored: new delete stays in flight and session stays signed in.
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(old_wg, ep, Err(mobile_core::SyncFailureKind::AuthExpired)))
+  debug_assert(ctrl.is_delete_in_flight() && ctrl.is_signed_in(), "old delete AuthExpired did not settle new delete or sign out")
+
+  // Real completion from new worker settles cleanly.
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(new_wg, ep, Ok(1)))
+  debug_assert(!ctrl.is_delete_in_flight() && ctrl.is_signed_in(), "new delete settled cleanly")
+
+  sw2.close()
+  t.dispose()
+}
+
+test "old delete success cannot settle a new delete" {
+  let now = signals::ref_new(23000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-del-ok-wg", mobile_core::Platform::IOS)
+  let (sw1, sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-del-ok", Some("lin@example.com"), now_ms=now.v)
+  let old_wg = ctrl.worker_gen()
+  debug_assert(ctrl.request_delete_remote_device_data(), "old delete dispatched")
+  match sctx1.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == old_wg => ()
+    _ => panic("expected old DeleteRemoteDeviceData")
+  }
+
+  let (sw2, sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_sync_worker(sw2)
+  let new_wg = ctrl.worker_gen()
+  debug_assert(ctrl.request_delete_remote_device_data(), "new delete dispatched")
+  match sctx2.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == new_wg => ()
+    _ => panic("expected new DeleteRemoteDeviceData")
+  }
+
+  // Late Ok(1) from replaced worker MUST be ignored: new delete stays in flight.
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(old_wg, ep, Ok(1)))
+  debug_assert(ctrl.is_delete_in_flight(), "old delete Ok did not settle new delete")
+
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(new_wg, ep, Ok(1)))
+  debug_assert(!ctrl.is_delete_in_flight(), "new delete Ok settled cleanly")
+
+  sw2.close()
+  t.dispose()
+}
+
+test "late refresh from the replaced worker is ignored" {
+  let now = signals::ref_new(24000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-ref-wg", mobile_core::Platform::IOS)
+  let (pw, pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw1, _sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw)
+  state.manager.v.settings.sync_feature_enabled = true
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("acc-init", Some("lin@example.com"), now_ms=now.v, refresh_token="rt-init", expires_at_ms=now.v + 3600000L)
+  let old_wg = ctrl.worker_gen()
+  let (sw2, _sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_sync_worker(sw2)
+  let new_wg = ctrl.worker_gen()
+
+  let fresh_json = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-new", refresh_token: "rt-new", expires_at_ms: now.v + 7200000L, account_email: Some("lin@example.com"),
+  })
+  let stale_json = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-stale", refresh_token: "rt-stale", expires_at_ms: now.v + 7200000L, account_email: Some("lin@example.com"),
+  })
+  state.handle_sync_event(SyncEv::TokensRefreshed(new_wg, ep, fresh_json))
+  state.handle_sync_event(SyncEv::TokensRefreshed(old_wg, ep, stale_json))
+
+  let stored_now = match ctrl.stored_tokens_json() { Some(s) => s; None => panic("missing stored tokens") }
+  debug_assert(stored_now.contains("acc-new") && stored_now.contains("rt-new") && !stored_now.contains("acc-stale"), "stale worker refresh did not overwrite active tokens")
+
+  pw.close()
+  let mut save_count = 0
+  while pctx.recv() is Some(cmd) {
+    if cmd is PersistCmd::SaveTokens(_, _, _) { save_count += 1 }
+  }
+  debug_assert(save_count == 1, "only 1 SaveTokens enqueued from active worker")
+
+  sw2.close()
+  t.dispose()
+}
+
+test "successful deletion cannot bypass a sync retry cooldown" {
+  let now = signals::ref_new(25000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-del-cool", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-cool", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let r1 = recv_run_sync(sctx, "sync 1")
+  now.v = 26000L
+  state.handle_sync_event(SyncEv::SyncFailed(r1.worker_gen, ep, r1.sync_seq, mobile_core::SyncFailureKind::RateLimited))
+  debug_assert(ctrl.scheduler.backoff_until_ms() == Some(56000L), "30s rate-limit cooldown armed")
+
+  // Start delete during cooldown, request sync (deferred behind delete), then complete delete Ok while still in cooldown.
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete dispatched")
+  match sctx.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    _ => panic("expected DeleteRemoteDeviceData")
+  }
+  debug_assert(!state.request_sync(), "sync deferred while delete in flight")
+  now.v = 28000L
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(ctrl.worker_gen(), ep, Ok(1)))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "successful deletion did not bypass active 30s retry cooldown")
+
+  // Once cooldown expires, tick dispatches cleanly.
+  now.v = 56000L
+  debug_assert(state.tick_sync_scheduler(), "tick dispatches once cooldown expires")
+  let r2 = recv_run_sync(sctx, "post-cooldown sync")
+  debug_assert(r2.sync_seq > r1.sync_seq, "dispatched after cooldown")
+
+  sw.close()
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "reload releases deferred sync behind a completed delete" {
+  let now = signals::ref_new(27000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-del-reload", mobile_core::Platform::IOS)
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-del-rel", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete dispatched")
+  match sctx.recv() {
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    _ => panic("expected DeleteRemoteDeviceData")
+  }
+  debug_assert(!state.request_sync(), "sync deferred behind delete")
+  debug_assert(state.request_persisted_load(), "entered local state reload")
+
+  // Delete completes while local state reload is still buffering -> no premature RunSync.
+  now.v = 28000L
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(ctrl.worker_gen(), ep, Ok(1)))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "deferred sync waited for local state reload")
+
+  // LoadedState finishes -> deferred sync releases and dispatches cleanly.
+  now.v = 29000L
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  let r = recv_run_sync(sctx, "post-reload deferred sync")
+  debug_assert(r.session_epoch == ep, "deferred sync dispatched after LoadedState")
+
+  pw.close()
+  sw.close()
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no extra sync commands")
+}
+
+test "background retry has a real wake deadline" {
+  let now = signals::ref_new(30000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-bg-wake", mobile_core::Platform::IOS)
+  let (sw, sctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let ep = ctrl.activate_session("tok-bg-wake", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(state.request_sync(), "sync 1 dispatched")
+  let r1 = recv_run_sync(sctx, "sync 1")
+  debug_assert(state.request_sync(), "sync 2 coalesced")
+  state.on_app_visibility_change(false)
+
+  // Round 1 hits 429 RateLimited in background -> 30s cooldown armed; wake key & delay must agree on 30000.0ms.
+  now.v = 31000L
+  state.handle_sync_event(SyncEv::SyncFailed(r1.worker_gen, ep, r1.sync_seq, mobile_core::SyncFailureKind::RateLimited))
+  debug_assert(!ctrl.scheduler.is_in_flight(), "in_flight released on RateLimited")
+  debug_assert(state.next_sync_wake_delay_ms() == Some(30000.0), "background retry reports exact 30000.0ms backoff delay")
+  debug_assert(state.sync_wake_key() != "", "sync_wake_key is non-empty whenever next_sync_wake_delay_ms is Some")
+
+  sw.close()
+  t.dispose()
+  debug_assert(count_closed_run_syncs(sctx) == 0, "no premature sync dispatched during backoff")
+}
+
+test "close_worker preserves a pending cold restore" {
+  let now = signals::ref_new(32000L)
+  let state = MobileAppState::new(clock=fn() { now.v })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "ios-dev-close-restore", mobile_core::Platform::IOS)
+  let (pw, pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  let (sw1, _sctx1) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw1)
+  state.attach_sync_controller(ctrl)
+  state.attach_persist_worker(pw)
+  state.set_sync_feature_enabled(true)
+  let t = make_tester(state)
+
+  let (load_cg, load_ep) = match pctx.recv() {
+    Some(PersistCmd::LoadTokens(cg, ep)) => (cg, ep)
+    _ => panic("expected initial LoadTokens")
+  }
+  let old_wg = ctrl.worker_gen()
+  ctrl.close_worker()
+  let (sw2, _sctx2) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  state.attach_sync_worker(sw2)
+  debug_assert(ctrl.worker_gen() > old_wg && ctrl.session_epoch() == load_ep, "close_worker incremented worker_gen without bumping session_epoch")
+
+  let stored = zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
+    access_token: "acc-close-restored", refresh_token: "rt-close-restored", expires_at_ms: now.v + 3600000L, account_email: Some("lin@example.com"),
+  })
+  state.handle_persist_event(PersistEv::LoadedTokens(load_cg, load_ep, Ok(Some(stored))))
+  debug_assert(ctrl.is_signed_in() && ctrl.persistent_account_key() == Some("lin@example.com"), "cold restore succeeded after close_worker + attach_sync_worker")
+
+  sw2.close()
+  pw.close()
+  t.dispose()
 }

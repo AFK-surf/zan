@@ -1325,24 +1325,29 @@ test "family: concurrent Sync now keeps Settings summary Syncing when older requ
   s.set_sync_feature_enabled(true)
   r.rest()
 
-  // Dispatch two overlapping Sync now requests.
+  // Dispatch two overlapping Sync now requests (second coalesces until first finishes).
   debug_assert(s.request_sync(), "first sync dispatched")
   let req1 = recv_run_sync(sctx, "conc fail req1")
-  debug_assert(s.request_sync(), "second sync dispatched")
+  debug_assert(s.request_sync(), "second sync coalesced")
+  r.rest()
+  debug_assert(r.shows("Syncing"), "Settings home shows Syncing while in flight")
+
+  // First request fails -> releases in_flight and arms 30s backoff; coalesced follow-up waits for backoff.
+  now.v = 2000L
+  s.handle_sync_event(SyncEv::SyncFailed(req1.worker_gen, ep, req1.sync_seq, mobile_core::SyncFailureKind::TransportError("transient")))
+  r.rest()
+  debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler released in_flight after failure")
+  debug_assert(ctrl.scheduler.backoff_until_ms() == Some(32000L), "30s backoff armed after failure")
+  now.v = 32000L
+  debug_assert(s.tick_sync_scheduler(), "coalesced follow-up dispatches once backoff expires")
   let req2 = recv_run_sync(sctx, "conc fail req2")
   r.rest()
-  debug_assert(r.shows("Syncing"), "Settings home shows Syncing while both in flight")
-
-  // First request fails while second is still in flight -> must remain Syncing (not Error).
-  now.v = 2000L
-  s.handle_sync_event(SyncEv::SyncFailed(ep, req1.sync_seq, mobile_core::SyncFailureKind::TransportError("transient")))
-  r.rest()
-  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler stays in_flight for newer request")
-  debug_assert(s.sync_ui_state() == mobile_core::SyncUiState::Syncing, "ui_state stays Syncing while newer request is in flight")
-  debug_assert(r.shows("Syncing") && !r.shows("Error"), "Settings home keeps Syncing and does not flash Error")
+  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler is in_flight for follow-up request")
+  debug_assert(s.sync_ui_state() == mobile_core::SyncUiState::Syncing, "ui_state is Syncing while follow-up request is in flight")
+  debug_assert(r.shows("Syncing") && !r.shows("Error"), "Settings home shows Syncing during follow-up retry")
 
   // Second request succeeds -> transitions to terminal Up to date.
-  now.v = 3000L
+  now.v = 33000L
   s.handle_sync_event(make_sync_done_ev(ep, req2.sync_seq, now.v))
   r.rest()
   debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler idle after newest request finishes")
@@ -1365,22 +1370,22 @@ test "family: concurrent Sync now keeps Settings summary Syncing when older requ
 
   debug_assert(s.request_sync(), "first sync dispatched")
   let req1 = recv_run_sync(sctx, "conc ok req1")
-  debug_assert(s.request_sync(), "second sync dispatched")
-  let req2 = recv_run_sync(sctx, "conc ok req2")
+  debug_assert(s.request_sync(), "second sync coalesced")
   r.rest()
 
-  // First request succeeds while second is still in flight -> snapshot applied, but summary stays Syncing.
+  // First request succeeds while coalesced follow-up is pending -> snapshot applied, dispatches follow-up, summary stays Syncing.
   now.v = 2000L
   s.handle_sync_event(make_sync_done_ev(ep, req1.sync_seq, now.v))
+  let req2 = recv_run_sync(sctx, "conc ok req2")
   r.rest()
-  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler stays in_flight for newer request")
+  debug_assert(ctrl.scheduler.is_in_flight(), "scheduler stays in_flight for follow-up request")
   debug_assert(ctrl.store.last_sync_seq() == req1.sync_seq, "older snapshot still applied")
-  debug_assert(s.sync_ui_state() == mobile_core::SyncUiState::Syncing, "ui_state stays Syncing while newer request is in flight")
+  debug_assert(s.sync_ui_state() == mobile_core::SyncUiState::Syncing, "ui_state stays Syncing while follow-up request is in flight")
   debug_assert(r.shows("Syncing") && !r.shows("Up to date"), "Settings home keeps Syncing until newest finishes")
 
   // Second request fails -> transitions to terminal Error.
   now.v = 3000L
-  s.handle_sync_event(SyncEv::SyncFailed(ep, req2.sync_seq, mobile_core::SyncFailureKind::Offline))
+  s.handle_sync_event(SyncEv::SyncFailed(req2.worker_gen, ep, req2.sync_seq, mobile_core::SyncFailureKind::Offline))
   r.rest()
   debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler idle after newest request finishes")
   debug_assert(r.shows("Offline") && !r.shows("Syncing"), "Settings home transitions to terminal Offline")
