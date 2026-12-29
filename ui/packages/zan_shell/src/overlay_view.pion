@@ -4487,6 +4487,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   build_zan_delete_dialog(root, store, model.dark)
   // 7b. Sync cloud data deletion confirmation dialog (sync_ui.pion), mounted over Settings.
   build_zan_sync_delete_dialog(root, store, model.dark)
+  sync_avatar_keep(root, store)
   // 7c. Auto-Archive Tabs floating dropdown menu, mounted over Settings so it is never clipped by cards or scroll view.
   build_zan_auto_archive_menu(root, store, model.dark)
   // 8. Import from Arc's window, in Settings' place (over it, its keys first).

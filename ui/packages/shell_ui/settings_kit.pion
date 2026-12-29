@@ -394,8 +394,18 @@ pub fn sk_ink_on(ground : Int64) -> Int64 {
   if (1.05 / (l + 0.05)) >= ((l + 0.05) / 0.0675) { 0xFFFFFFFFL } else { 0x1C1C1EFFL }
 }
 
+///| The hairline inside a pictured avatar's rim: it keeps a pale picture apart from a pale card and a dark one from a
+///| dark card, and is too faint to read as a frame on any other.
+pub fn sk_avatar_rim(dark : Bool) -> (Double, Int64) {
+  (lg::hairline_w, if dark { 0xFFFFFF29L } else { 0x0000001AL })
+}
+
 ///| A round avatar `size` across: the first letter of `name_by` (or the icon `mark_by` gives, a Space's, where it has one)
-///| on `ground_by`. While `active_by` holds, an accent ring
+///| on `ground_by`. While `active_by` holds, a check badge on its lower right.
+///| `photo_by`: the key of the person's own picture (`ui::add_image`), "" while they have none. Once it is decoded it
+///| takes the letter's place in the same round, covering it from its middle, with `sk_avatar_rim` inside its edge;
+///| till then, and for good where it cannot be decoded, the letter on its ground stays. The two are never drawn
+///| together and the round is never left empty: the picture is news, there in one frame with no motion.
 pub fn sk_avatar(
   parent : view::View,
   name_by : () -> String,
@@ -403,18 +413,42 @@ pub fn sk_avatar(
   active_by~ : () -> Bool = fn() { false },
   size~ : Double = SP_24 + SP_4,
   mark_by? : () -> String,
+  photo_by? : () -> String,
 ) -> view::View {
   parent.box(fn(av : view::View) -> Unit {
+    let photo = fn() -> String { match photo_by { Some(key) => key(); None => "" } }
+    let pictured = fn() -> Bool {
+      let k = photo()
+      k != "" && av.image_ready(k, size * av.pixel_scale())
+    }
     let _ = av
     .width(view::Live::Is(Some(size)))
     .height(view::Live::Is(Some(size)))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(size / 2.0))
     .center()
-    .ground(view::Live::By(ground_by))
+    // (under its picture no ground: the letter's color would show as a fringe round the picture's edge)
+    .ground(view::Live::By(fn() { if pictured() { 0L } else { ground_by() } }))
     .says(view::Live::By(fn() {
       Some(view::said(view::Role::Image, label=name_by() + (if active_by() { ", in use" } else { "" })))
     }))
+    if photo_by is Some(_) {
+      // (its picture is the round's own, its corners the round's: drawn only once decoded, which drawing it asks for)
+      let _ = av
+      .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        let k = photo()
+        if k == "" { None } else { Some((k, "", 0)) }
+      }))
+      .image_covers(view::Live::Is(true))
+      .image_fades(view::Live::Is(false))
+      av.show(pictured, at_once=true, fn(rim : view::View) -> Unit {
+        let _ = rim
+        .over(view::Live::Is(true))
+        .radius(view::Live::Is(size / 2.0))
+        .points(view::Live::Is(false))
+        .edge(view::Live::By(fn() { sk_avatar_rim(lg::is_dark_in(rim)) }))
+      })
+    }
     // (in use: a check badge on its lower right, cut out of the card by its rim; never a ring, the focus's mark)
     av.show(active_by, at_once=true, fn(badge : view::View) -> Unit {
       let d = SP_12 + SP_2
@@ -441,13 +475,17 @@ pub fn sk_avatar(
         }
       />
     }
-    match mark_by {
-      None => initial(av)
-      Some(mark) => av.pick(fn() { shell_space_icon_glyph(mark()) is None && (mark() == "" || mark().starts_with("icon:")) }, at_once=true,
-        fn(face : view::View, plain : Bool) -> Unit {
-          if plain { initial(face) } else { shell_space_icon_mark(face, mark, size=size * 0.55, color_by=fn() { sk_ink_on(ground_by()) }) }
-        })
+    let face = fn(at : view::View) -> Unit {
+      match mark_by {
+        None => initial(at)
+        Some(mark) => at.pick(fn() { shell_space_icon_glyph(mark()) is None && (mark() == "" || mark().starts_with("icon:")) }, at_once=true,
+          fn(face : view::View, plain : Bool) -> Unit {
+            if plain { initial(face) } else { shell_space_icon_mark(face, mark, size=size * 0.55, color_by=fn() { sk_ink_on(ground_by()) }) }
+          })
+      }
     }
+    // (one that may have a picture: its letter in a branch of no box, laid out as the letter of one that has none)
+    if photo_by is Some(_) { av.show(fn() { !pictured() }, at_once=true, contents=true, face) } else { face(av) }
   })
 }
 

@@ -1,0 +1,105 @@
+// `sk_avatar` with a picture of the person's own (`photo_by`): what the round shows frame by frame while the picture
+// is decoded, once it is, and where it never can be.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+let AV_TEST_SIZE : Double = SP_24 + SP_4
+let AV_TEST_GROUND : Int64 = 0x1565C0FFL
+
+// A picture's bytes for a key (the Tester's host makes up the pixels of what it is handed: 400 x 300 of them).
+fn av_test_bytes(tag : Int) -> Bytes {
+  "avatar-\{tag}".to_bytes()
+}
+
+// Bytes the Tester's host cannot decode: its own raw format's name with no size after it.
+fn av_test_broken() -> Bytes {
+  "MBRAWPRE".to_bytes()
+}
+
+fn av_test_tree(key : signals::Signal[String], dark~ : Bool = false) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.padding(view::Live::Is((SP_20, SP_20, SP_20, SP_20)))
+    let _ = sk_avatar(root, fn() { "lin@example.com" }, fn() { AV_TEST_GROUND }, size=AV_TEST_SIZE, photo_by=fn() { key.get() })
+  }, w=120.0, h=80.0, dark=dark, theme=lg::ui_theme)
+}
+
+// What the round shows in the last frame: its letter, its picture (where it is drawn, how round, how opaque).
+fn av_test_rect(t : ui::Tester) -> (Double, Double, Double, Double) {
+  match t.query(view::Role::Image, label="lin@example.com") { Some(n) => n.rect; None => (-1.0, -1.0, -1.0, -1.0) }
+}
+
+fn av_test_letter(t : ui::Tester) -> Bool {
+  t.rect_of("L") is Some(_)
+}
+
+fn av_test_ground(t : ui::Tester) -> Bool {
+  for r in t.drawn_rects() {
+    if r.4 == AV_TEST_GROUND { return true }
+  }
+  false
+}
+
+test "sk_avatar: the letter stays till the picture is decoded, then the picture alone, in the same round" {
+  let key = signals::signal("")
+  let t = av_test_tree(key)
+  t.draw()
+  debug_assert(av_test_letter(t) && av_test_ground(t) && t.drawn_images().length() == 0, "no picture: the letter on its ground")
+  let at = av_test_rect(t)
+
+  let bytes = av_test_bytes(1)
+  t.decode_bytes_after(bytes, 80.0)
+  ui::add_image("mem:av-test:1", bytes)
+  key.set("mem:av-test:1")
+  let mut pictured_at = -1
+  for f in 0..<12 {
+    t.frame(ms=16.0)
+    let images = t.drawn_images()
+    let letter = av_test_letter(t)
+    debug_assert(letter != (images.length() == 1), "frame \{f}: the letter or the picture, never both and never neither (letter \{letter}, pictures \{images.length()})")
+    debug_assert(letter == av_test_ground(t), "frame \{f}: the letter's ground is drawn with the letter and only with it")
+    if images.length() == 1 && pictured_at < 0 { pictured_at = f }
+    if pictured_at >= 0 { debug_assert(!letter, "frame \{f}: the letter never comes back once the picture is shown") }
+  }
+  debug_assert(pictured_at >= 4, "the picture is shown only once its decode is done (80 ms on): first at frame \{pictured_at}")
+
+  let img = t.drawn_images()[0]
+  debug_assert(img[0] == at.0 && img[1] == at.1 && img[2] == AV_TEST_SIZE && img[3] == AV_TEST_SIZE, "the picture fills the letter's round: \{img[0]},\{img[1]} \{img[2]}x\{img[3]} in \{at.0},\{at.1}")
+  debug_assert(img[8] == 1.0, "the picture is there at once, not faded in: \{img[8]}")
+  let round = t.drawn_image_rounds()[0].0
+  debug_assert(round.0 == AV_TEST_SIZE / 2.0 && round.1 == round.0 && round.2 == round.0 && round.3 == round.0, "the picture is cut round: \{round.0} \{round.1} \{round.2} \{round.3}")
+  // (the Tester's host makes up a 400 x 300 picture: covering a square, its sides are cut and its height kept whole)
+  debug_assert(img[5] == 0.0 && img[7] == 1.0 && img[4] > 0.0 && img[6] < 1.0 && (img[4] * 2.0 + img[6] - 1.0).abs() < 0.001, "a wide picture covers the round from its middle, never squeezed: \{img[4]} \{img[5]} \{img[6]} \{img[7]}")
+  debug_assert(av_test_rect(t) == at, "the avatar keeps its place and its name")
+  let mut rims = 0
+  for r in t.drawn_rects() {
+    if r.0 == at.0 && r.1 == at.1 && r.2 == at.2 && r.3 == at.3 && (r.4 & 0xFFL) == 0L { rims += 1 }
+  }
+  debug_assert(rims == 1, "over the picture its hairline alone, a round of no fill: \{rims}")
+  t.assert_ui_craft()
+
+  key.set("")
+  t.draw()
+  debug_assert(av_test_letter(t) && av_test_ground(t) && t.drawn_images().length() == 0, "the picture gone: the letter again")
+  ui::forget_image("mem:av-test:1")
+  t.dispose()
+}
+
+test "sk_avatar: a picture that cannot be decoded, and one whose bytes never come, leave the letter" {
+  let key = signals::signal("mem:av-test:broken")
+  ui::add_image("mem:av-test:broken", av_test_broken())
+  let t = av_test_tree(key)
+  t.draw()
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(av_test_letter(t) && av_test_ground(t) && t.drawn_images().length() == 0, "undecodable: the letter on its ground")
+  key.set("mem:av-test:never-handed-over")
+  t.draw()
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(av_test_letter(t) && av_test_ground(t) && t.drawn_images().length() == 0, "no bytes: the letter on its ground")
+  ui::forget_image("mem:av-test:broken")
+  t.dispose()
+}
