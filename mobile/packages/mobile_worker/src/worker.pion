@@ -164,12 +164,12 @@ pub fn execute_http_request(w : World, spec : seep_webdav::HttpRequestSpec, shou
   Ok(seep_webdav::HttpResponseView::{ status: resp.status, headers: hdrs, body: resp.body })
 }
 
-fn decode_pending_history_visits_json(raw : String) -> Result[Array[zan_sync_core::HistoryVisit], String] {
-  let out : Array[zan_sync_core::HistoryVisit] = []
+fn decode_pending_history_visits_json(raw : String) -> Result[Array[mobile_core::PendingHistoryVisit], String] {
+  let out : Array[mobile_core::PendingHistoryVisit] = []
   if zan_sync_core::trim_ws(raw) == "" { return Ok(out) }
   match json::parse(raw) {
     Ok(json::JsonValue::JArr(items)) => {
-      for it in items { out.push(zan_sync_core::parse_strict_history_visit_value(it)?) }
+      for it in items { out.push(mobile_core::parse_pending_history_visit_value(it)?) }
       Ok(out)
     }
     _ => Err("bad pending_history_visits_json")
@@ -242,6 +242,7 @@ fn handle_sync_cmd_inner(
       }
       let pending_visits = match decode_pending_history_visits_json(req.pending_history_visits_json) { Ok(v) => v; Err(e) => { fail(e); return } }
       let pending_deletes = match decode_pending_history_deletes_json(req.pending_history_deletes_json) { Ok(v) => v; Err(e) => { fail(e); return } }
+      let self_incog = match mobile_core::decode_self_incognito_spaces_pairs(req.self_incognito_spaces_json) { Ok(v) => v; Err(e) => { fail(e); return } }
       let cursors = match zan_mobile_app::decode_cursors_json(req.history_cursors_json) { Ok(c) => c; Err(e) => { fail(e); return } }
       let checked_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err("cancelled") } else { http_exec(spec) } }
       let run_once = fn(tok : String) {
@@ -253,8 +254,9 @@ fn handle_sync_cmd_inner(
         mobile_core::run_drive_sync_cycle(
           input, checked_exec, should_cancel=cancelled,
           pending_bookmarks=pending_bookmarks,
-          pending_history_visits=pending_visits,
+          pending_history_visit_records=pending_visits,
           pending_history_deletes=pending_deletes,
+          known_self_incognito_spaces=self_incog,
         )
       }
       let mut res = run_once(req.access_token)

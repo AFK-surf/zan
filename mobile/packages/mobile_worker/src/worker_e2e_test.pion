@@ -685,6 +685,8 @@ test "6. P0 controller replacement blocks stale same-epoch SyncDone, AuthExpired
     remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
     active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]",
     uploaded_bookmark_sigs_json: "[]", uploaded_visit_ids_json: "[]", uploaded_delete_keys_json: "[]",
+    incognito_space_ids_json: "[]",
+    self_incognito_spaces_json: "",
     history_cursors_json: "{}",
   }
   // Direct handle_sync_event_for(gen_a, ...) AND old worker emit MUST both be rejected!
@@ -709,6 +711,8 @@ test "6. P0 controller replacement blocks stale same-epoch SyncDone, AuthExpired
     remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]", history_delete_buckets_json: "[]",
     active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]",
     uploaded_bookmark_sigs_json: "[]", uploaded_visit_ids_json: "[]", uploaded_delete_keys_json: "[]",
+    incognito_space_ids_json: "[]",
+    self_incognito_spaces_json: "",
     history_cursors_json: "{}",
   }
   sctx_b.emit(zan_mobile_app::SyncEv::SyncDone(bob_done))
@@ -787,6 +791,8 @@ test "7. P1#2 Loading pin B + 401 merges/persists A+B across switch-before-drain
     remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
     history_delete_buckets_json: "[]", active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]",
     uploaded_bookmark_sigs_json: "[]", uploaded_visit_ids_json: "[]", uploaded_delete_keys_json: "[]",
+    incognito_space_ids_json: "[]",
+    self_incognito_spaces_json: "",
     history_cursors_json: "{}",
   }
   state.handle_sync_event(zan_mobile_app::SyncEv::SyncDone(bob_empty_sync))
@@ -955,6 +961,7 @@ test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes Au
     api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3",
     self_device_id: "ios-dev-9", platform_wire: "ios", tabs_json: "[]", pending_pins_json: "",
     pending_bookmarks_json: "", pending_history_visits_json: "", pending_history_deletes_json: "",
+    self_incognito_spaces_json: "",
     history_cursors_json: "{}", now_ms: now.v,
   }
   handle_sync_cmd(zan_mobile_app::SyncCmd::RunSync(synthetic_req), ctrl.worker_guard(), fn(r) { srv.handle(r) }, fn(_) { }, blocked_epoch=blocked)
@@ -970,6 +977,8 @@ test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes Au
     remote_spaces_json: "[]", remote_bookmarks_json: "[]", other_devices_json: "[]", history_visit_buckets_json: "[]",
     history_delete_buckets_json: "[]", active_history_paths_json: "[]", uploaded_pin_sigs_json: "[]",
     uploaded_bookmark_sigs_json: "[]", uploaded_visit_ids_json: "[]", uploaded_delete_keys_json: "[]",
+    incognito_space_ids_json: "[]",
+    self_incognito_spaces_json: "",
     history_cursors_json: "{}",
   }
   debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncDone(done2), 9200L) == zan_mobile_app::SyncApplyOutcome::SnapshotSynced, "seq=2 applied")
@@ -4183,4 +4192,640 @@ test "signed-in unpin uses unified two-phase durability across empty device_id a
   tb.dispose()
   let _ = drain_closed_persist(w, dir_c, pcb)
   cleanup_tmp_dir(w, dir_c)
+}
+
+test "cross-device incognito Space filters spaces, other devices, outgoing tabs, and same-URL same-ms history" (w : World) {
+  let dir = make_tmp_dir(w, "incog-all-exits")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  srv.seed("v1/devices/ios-incog-split/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Valid\",\"updated_at_ms\":79000}],\"pinnedTabs\":[{\"id\":\"valid\",\"url\":\"https://normal.example/\",\"space_id\":\"space-work\",\"updated_at_ms\":79000}]}")
+  srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":78000,\"spaces\":[{\"id\":\"space-work\",\"is_incognito\":true,\"updated_at_ms\":78000}]}")
+  srv.seed("v1/devices/mac-2/tabs.json", "{\"updated_at_ms\":78000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://secret.example/\",\"space_id\":\"space-work\",\"updated_at_ms\":78000},{\"url\":\"https://remote-normal.example/\",\"space_id\":\"space-design\",\"updated_at_ms\":78000}]}")
+
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-incog-split", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let _ = c.activate_session("tok-inc", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(s.request_pending_pins_load() && pump_persist_once(w, dir, pc), "load pending")
+  t.frame()
+
+  now.v = 82000L
+  let _ = s.open_space("space-work")
+  let priv = s.open_url("https://public.example/", title="Marked")
+  debug_assert(priv.space_id == Some("space-work") && !priv.incognito, "marked Space visit")
+  now.v = 82000L
+  let _ = s.open_space("space-design")
+  let pubtab = s.open_url("https://public.example/", title="Public")
+  debug_assert(pubtab.space_id == Some("space-design"), "normal control visit")
+  let _ = s.space_store.v.open_tab_in_space("space-work", "https://marked-tab.example/", "MarkedTab", 82000L)
+
+  debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "sync")
+  t.frame()
+
+  let patched = match srv.entries.get("v1/devices/ios-incog-split/spaces.json") { Some(e) => e.body; None => panic("missing sanitized spaces.json") }
+  let tabs = match srv.entries.get("v1/devices/ios-incog-split/tabs.json") { Some(e) => e.body; None => "" }
+  let mut history = ""
+  for k in srv.entries.keys() { if k.contains("/history/") && srv.entries.get(k) is Some(e) { history = history + e.body } }
+  let mut secret_other = false
+  let mut normal_other = false
+  for pair in s.synced_other_devices() {
+    for tab in pair.1 {
+      if tab.url == "https://secret.example/" { secret_other = true }
+      if tab.url == "https://remote-normal.example/" { normal_other = true }
+    }
+  }
+  let mut view_has_work = false
+  for sp in c.store.view.spaces { if sp.id == "space-work" { view_has_work = true } }
+  // After sync learns `space-work` is incognito, new visits in `space-work` are skipped immediately.
+  now.v = 83000L
+  let _ = s.open_space("space-work")
+  let _ = s.open_url("https://after-known.example/", title="AfterKnown")
+  let pending_after_known = c.store.pending_history_visit_count()
+
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(!patched.contains("space-work") && !patched.contains("valid") && !view_has_work, "spaces sanitized: " + patched)
+  debug_assert(normal_other && !secret_other, "other_devices filtered")
+  debug_assert(tabs.contains("public.example") && !tabs.contains("marked-tab.example") && !tabs.contains("Marked"), "outgoing tabs=" + tabs)
+  debug_assert(history.contains("Public") && !history.contains("Marked") && !history.contains("space_id") && pending_after_known == 0, "outgoing history=" + history)
+}
+
+test "single flagged favorite never erases parent Space or sibling pins" (w : World) {
+  let dir = make_tmp_dir(w, "flagged-fav-siblings")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  srv.seed("v1/devices/ios-incog-split/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Valid\",\"updated_at_ms\":79000}],\"pinnedTabs\":[{\"id\":\"valid\",\"url\":\"https://normal.example/\",\"space_id\":\"space-work\",\"updated_at_ms\":79000}]}")
+  srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":78000,\"favorites\":[{\"id\":\"secret\",\"space_id\":\"space-work\",\"is_incognito\":true,\"updated_at_ms\":78000}]}")
+
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-incog-split", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let _ = c.activate_session("tok-inc", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(s.request_pending_pins_load() && pump_persist_once(w, dir, pc), "load pending")
+  t.frame()
+  now.v = 81000L
+  let _ = must_ok(s.pin_url_to_space("https://sibling.example/", "Sibling", "space-work"))
+  debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "sync PATCH")
+  t.frame()
+
+  let patched = match srv.entries.get("v1/devices/ios-incog-split/spaces.json") { Some(e) => e.body; None => panic("missing spaces.json") }
+  let mut has_work = false
+  for sp in c.store.view.spaces { if sp.id == "space-work" { has_work = true } }
+  let pending = c.store.pending_pin_count()
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(has_work && pending == 0 && patched.contains("Valid") && patched.contains("valid") && patched.contains("sibling.example") && !patched.contains("secret"), "pending=" + pending.to_string() + " PATCH=" + patched)
+}
+
+test "blocked pin is not acknowledged, stays hidden across reauth and cache clear, retries when unflagged, and resets on account switch" (w : World) {
+  let dir = make_tmp_dir(w, "blocked-pin-lifecycle")
+  let now = signals::ref_new(80000L)
+  let srv = MockServer::new()
+  srv.seed("v1/devices/ios-incog-split/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Valid\",\"updated_at_ms\":79000}],\"pinnedTabs\":[{\"id\":\"valid\",\"url\":\"https://normal.example/\",\"space_id\":\"space-work\",\"updated_at_ms\":79000}]}")
+  srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":78000,\"spaces\":[{\"id\":\"space-work\",\"is_incognito\":true,\"updated_at_ms\":78000}]}")
+
+  let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-incog-split", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s.attach_sync_controller(c)
+  s.set_sync_feature_enabled(true)
+  let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s)
+    p_ref.v = Some(pc)
+    sy_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t.frame()
+  let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+  let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+  let _ = c.activate_session("tok-inc", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(s.request_pending_pins_load() && pump_persist_once(w, dir, pc), "load pending")
+  t.frame()
+  now.v = 81000L
+  let _ = must_ok(s.pin_url_to_space("https://queued.example/", "Queued", "space-work"))
+  debug_assert(c.store.pending_pin_count() == 1, "pin queued")
+  debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "sync while incognito")
+  t.frame()
+  let before = match srv.entries.get("v1/devices/ios-incog-split/spaces.json") { Some(e) => e.body; None => panic("missing spaces.json") }
+  let n_blocked = c.store.pending_pin_count()
+  let mut visible_blocked = false
+  for sp in c.store.view.spaces { if sp.id == "space-work" { visible_blocked = true } }
+  debug_assert(!before.contains("queued.example") && n_blocked == 1 && !visible_blocked, "blocked pin unacked and hidden")
+
+  // Same-account reauth and clear_remote_cache must keep `space-work` hidden until next snapshot.
+  let _ = c.activate_session("tok-reauth", Some("lin@example.com"), now_ms=81500L)
+  let mut visible_after_reauth = false
+  for sp in c.store.view.spaces { if sp.id == "space-work" { visible_after_reauth = true } }
+  debug_assert(!visible_after_reauth && c.store.is_space_incognito("space-work") && c.store.pending_pin_count() == 1, "reauth preserves global_incog_ids and pending pin")
+  c.clear_remote_cache()
+  let mut visible_after_clear = false
+  for sp in c.store.view.spaces { if sp.id == "space-work" { visible_after_clear = true } }
+  debug_assert(!visible_after_clear && c.store.is_space_incognito("space-work"), "clear_remote_cache preserves global_incog_ids")
+
+  // Once remote flag is lifted, queued pin retries and becomes visible.
+  srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":82000,\"spaces\":[]}")
+  now.v = 83000L
+  debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "retry after unflag")
+  t.frame()
+  let after = match srv.entries.get("v1/devices/ios-incog-split/spaces.json") { Some(e) => e.body; None => "" }
+  let mut visible_after_unflag = false
+  for sp in c.store.view.spaces { if sp.id == "space-work" { visible_after_unflag = true } }
+  debug_assert(after.contains("queued.example") && c.store.pending_pin_count() == 0 && visible_after_unflag, "queued pin uploaded and visible after unflag: " + after)
+
+  // Re-establish incognito flag, then switch account: new account must never inherit prior account flags.
+  srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":84000,\"spaces\":[{\"id\":\"space-work\",\"is_incognito\":true,\"updated_at_ms\":84000}]}")
+  now.v = 85000L
+  debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "sync re-flagged")
+  t.frame()
+  debug_assert(c.store.is_space_incognito("space-work"), "flag active for account A")
+  let _ = c.activate_session("tok-bob", Some("bob@example.com"), now_ms=86000L)
+  debug_assert(!c.store.is_space_incognito("space-work"), "account switch clears global_incog_ids")
+  let _ = must_ok(s.pin_url_to_space("https://bob-work.example/", "BobWork", "space-work"))
+  let mut bob_visible = false
+  for sp in c.store.view.spaces { if sp.id == "space-work" { bob_visible = true } }
+
+  t.dispose()
+  let _ = drain_closed_persist(w, dir, pc)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(bob_visible, "new account sees space-work without inheriting old account incognito flag")
+}
+
+test "clock rollback visit_id collision preserves private vs public Space ownership in both load orders" (w : World) {
+  let run_case = fn(open_before_load : Bool) {
+    let tag = if open_before_load { "rollback-open-first" } else { "rollback-load-first" }
+    let dir = make_tmp_dir(w, tag)
+    let now = signals::ref_new(80000L)
+    let srv = MockServer::new()
+    srv.seed("v1/devices/ios-incog-split/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Valid\",\"updated_at_ms\":79000}],\"pinnedTabs\":[{\"id\":\"valid\",\"url\":\"https://normal.example/\",\"space_id\":\"space-work\",\"updated_at_ms\":79000}]}")
+    srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":78000,\"spaces\":[{\"id\":\"space-work\",\"is_incognito\":true,\"updated_at_ms\":78000}]}")
+
+    let s = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+    let c = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-incog-split", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+    s.attach_sync_controller(c)
+    s.set_sync_feature_enabled(true)
+    let p_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+    let sy_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root) {
+      zan_mobile_app::app_root_with_state(root, s, dark=fn() { false })
+      let (pc, sc) = attach_worker_pairs(root, s)
+      p_ref.v = Some(pc)
+      sy_ref.v = Some(sc)
+    }, w=390.0, h=844.0, platform=1, words_over_held=false)
+    t.frame()
+    let pc = match p_ref.v { Some(x) => x; None => panic("pc") }
+    let sc = match sy_ref.v { Some(x) => x; None => panic("sc") }
+
+    let _ = c.activate_session("tok-inc", Some("lin@example.com"), now_ms=now.v)
+    let prev = mobile_core::MobileSyncStore::signed_out(device_id="ios-incog-split")
+    let _ = prev.record_history_visit("https://marked.example/", "Marked", 77000L, space_id="space-work")
+    let _ = prev.record_history_visit("https://public.example/", "DiskNormal", 77000L, space_id="space-design")
+    let fk = zan_mobile_app::pending_pins_file_key("lin@example.com", "ios-incog-split")
+    let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), prev.encode_pending_pins_envelope("lin@example.com")))
+
+    if open_before_load {
+      debug_assert(s.request_pending_pins_load(), "queue cold read")
+      now.v = 77000L
+      let _ = s.open_space("space-design")
+      let pubtab = s.open_url("https://public.example/", title="Public")
+      debug_assert(pubtab.space_id == Some("space-design"), "normal control before load")
+      debug_assert(pump_persist_once(w, dir, pc), "read after live visit")
+      t.frame()
+    } else {
+      debug_assert(s.request_pending_pins_load() && pump_persist_once(w, dir, pc), "load pending first")
+      t.frame()
+      now.v = 77000L
+      let _ = s.open_space("space-design")
+      let pubtab = s.open_url("https://public.example/", title="Public")
+      debug_assert(pubtab.space_id == Some("space-design"), "normal control after load")
+    }
+
+    debug_assert(s.request_sync() && pump_sync_once(sc, c.worker_guard(), fn(r) { srv.handle(r) }), "sync")
+    t.frame()
+    let patched = match srv.entries.get("v1/devices/ios-incog-split/spaces.json") { Some(e) => e.body; None => panic("missing spaces.json") }
+    let tabs = match srv.entries.get("v1/devices/ios-incog-split/tabs.json") { Some(e) => e.body; None => "" }
+    let mut history = ""
+    for k in srv.entries.keys() { if k.contains("/history/") && srv.entries.get(k) is Some(e) { history = history + e.body } }
+    let remaining = c.store.pending_history_visit_count()
+
+    t.dispose()
+    let _ = drain_closed_persist(w, dir, pc)
+    cleanup_tmp_dir(w, dir)
+    debug_assert(tabs.contains("public.example") && !tabs.contains("Marked") && !patched.contains("space-work"), tag + " positive control")
+    debug_assert(history.contains("DiskNormal") && history.contains("Public") && !history.contains("Marked") && !history.contains("space_id") && remaining == 0, tag + " outgoing history=" + history)
+  }
+  run_case(false)
+  run_case(true)
+}
+
+fn must_sync_ok(
+  r : Result[mobile_core::DriveSyncOutput, mobile_core::SyncFailureKind],
+) -> mobile_core::DriveSyncOutput {
+  match r {
+    Ok(v) => v
+    Err(_) => panic("expected DriveSyncOutput Ok")
+  }
+}
+
+test "self-only incognito Space keeps zero-PII stub across stateless rounds and restarts until another device revokes" (w : World) {
+  let srv = MockServer::new()
+  srv.seed(
+    "v1/devices/ios-self-incog/spaces.json",
+    "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"SecretWork\",\"icon\":\"icon:lock\",\"incognito\":true,\"updated_at_ms\":79000}],\"pinnedTabs\":[{\"id\":\"p1\",\"url\":\"https://secret.example/\",\"space_id\":\"space-work\",\"updated_at_ms\":79000}]}",
+  )
+  srv.seed(
+    "v1/devices/mac-2/tabs.json",
+    "{\"updated_at_ms\":79000,\"platform\":\"macos\",\"tabs\":[{\"url\":\"https://remote-secret.example/\",\"space_id\":\"space-work\",\"updated_at_ms\":79000},{\"url\":\"https://remote-pub.example/\",\"space_id\":\"space-design\",\"updated_at_ms\":79000}]}",
+  )
+  let cfg = dal::GdriveConfig::{ access_token: "tok", api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3" }
+  let tabs = [
+    mobile_core::MobileTab::{ id: "t1", url: "https://work-tab.example/", title: "WorkTab", incognito: false, can_go_back: false, last_active_ms: 80000L, archived_at_ms: None, space_id: Some("space-work") },
+    mobile_core::MobileTab::{ id: "t2", url: "https://pub-tab.example/", title: "PubTab", incognito: false, can_go_back: false, last_active_ms: 80001L, archived_at_ms: None, space_id: Some("space-design") },
+  ]
+  let work_pin = mobile_core::pin_to_space("pin-w", "https://work-pin.example/", "WorkPin", "space-work", 80000L)
+  let work_visit = mobile_core::PendingHistoryVisit::{
+    visit: zan_sync_core::HistoryVisit::{ url: "https://work-hist.example/", title: "WorkHist", visited_at_ms: 80000L, visit_id: "v-w-1", extra: [] },
+    space_id: "space-work",
+  }
+  let pub_visit = mobile_core::PendingHistoryVisit::{
+    visit: zan_sync_core::HistoryVisit::{ url: "https://pub-hist.example/", title: "PubHist", visited_at_ms: 80001L, visit_id: "v-p-1", extra: [] },
+    space_id: "space-design",
+  }
+
+  // Stateless round 1: strips PII & children, keeps minimal zero-PII stub, blocks tabs/pins/history/other_devices.
+  let out1 = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-self-incog", platform: mobile_core::Platform::IOS, normal_tabs: tabs, pending_pins: [work_pin], history_cursors: Map::new(), now_ms: 80000L },
+    fn(r) { srv.handle(r) },
+    pending_history_visit_records=[work_visit, pub_visit],
+  ))
+  let sp1 = match srv.entries.get("v1/devices/ios-self-incog/spaces.json") { Some(e) => e.body; None => panic("missing spaces.json") }
+  let tb1 = match srv.entries.get("v1/devices/ios-self-incog/tabs.json") { Some(e) => e.body; None => "" }
+  let mut hist1 = ""
+  for k in srv.entries.keys() { if k.contains("/history/") && srv.entries.get(k) is Some(e) { hist1 = hist1 + e.body } }
+  debug_assert(sp1.contains("space-work") && sp1.contains("\"incognito\":true") && !sp1.contains("SecretWork") && !sp1.contains("icon:lock") && !sp1.contains("work-pin.example") && !sp1.contains("secret.example"), "round 1 zero-PII stub: " + sp1)
+  debug_assert(tb1.contains("pub-tab.example") && !tb1.contains("work-tab.example"), "round 1 tabs: " + tb1)
+  debug_assert(hist1.contains("pub-hist.example") && !hist1.contains("work-hist.example"), "round 1 history: " + hist1)
+  debug_assert(out1.uploaded_pin_sigs.is_empty() && out1.other_devices.length() == 1 && out1.other_devices[0].tabs.length() == 1 && out1.other_devices[0].tabs[0].url == "https://remote-pub.example/", "round 1 pin unacked and other_devices filtered")
+
+  // Stateless round 2 (no local state): stub on Drive keeps `space-work` isolated across every exit.
+  let work_visit2 = mobile_core::PendingHistoryVisit::{
+    visit: zan_sync_core::HistoryVisit::{ url: "https://work-hist-2.example/", title: "WorkHist2", visited_at_ms: 81000L, visit_id: "v-w-2", extra: [] },
+    space_id: "space-work",
+  }
+  let out2 = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-self-incog", platform: mobile_core::Platform::IOS, normal_tabs: tabs, pending_pins: [work_pin], history_cursors: out1.history_cursors, now_ms: 81000L },
+    fn(r) { srv.handle(r) },
+    pending_history_visit_records=[work_visit2],
+  ))
+  let sp2 = match srv.entries.get("v1/devices/ios-self-incog/spaces.json") { Some(e) => e.body; None => "" }
+  let tb2 = match srv.entries.get("v1/devices/ios-self-incog/tabs.json") { Some(e) => e.body; None => "" }
+  let mut hist2 = ""
+  for k in srv.entries.keys() { if k.contains("/history/") && srv.entries.get(k) is Some(e) { hist2 = hist2 + e.body } }
+  debug_assert(!sp2.contains("work-pin.example") && !tb2.contains("work-tab.example") && !hist2.contains("work-hist-2.example") && out2.uploaded_pin_sigs.is_empty(), "round 2 still isolated")
+
+  // Round 3: another device publishes a newer explicit non-incognito Space -> revokes self stub and unblocks.
+  srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":85000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Work\",\"incognito\":false,\"updated_at_ms\":85000}]}")
+  let out3 = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-self-incog", platform: mobile_core::Platform::IOS, normal_tabs: tabs, pending_pins: [work_pin], history_cursors: out2.history_cursors, now_ms: 86000L },
+    fn(r) { srv.handle(r) },
+    pending_history_visit_records=[work_visit2],
+  ))
+  let sp3 = match srv.entries.get("v1/devices/ios-self-incog/spaces.json") { Some(e) => e.body; None => "" }
+  let tb3 = match srv.entries.get("v1/devices/ios-self-incog/tabs.json") { Some(e) => e.body; None => "" }
+  let mut hist3 = ""
+  for k in srv.entries.keys() { if k.contains("/history/") && srv.entries.get(k) is Some(e) { hist3 = hist3 + e.body } }
+  debug_assert(sp3.contains("work-pin.example") && !sp3.contains("\"incognito\":true") && tb3.contains("work-tab.example") && hist3.contains("work-hist-2.example") && out3.uploaded_pin_sigs.length() == 1 && out3.self_incognito_spaces.is_empty(), "explicit newer revocation unblocks")
+
+  // Full App persistence across cold restart keeps self-only incognito marker in account envelope.
+  let dir = make_tmp_dir(w, "self-incog-restart")
+  let srv_app = MockServer::new()
+  srv_app.seed("v1/devices/ios-self-app/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Secret\",\"incognito\":true,\"updated_at_ms\":79000}]}")
+  let now = signals::ref_new(80000L)
+  let s1 = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c1 = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-self-app", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s1.attach_sync_controller(c1)
+  s1.set_sync_feature_enabled(true)
+  let p1_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy1_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t1 = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s1, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s1)
+    p1_ref.v = Some(pc); sy1_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t1.frame()
+  let pc1 = match p1_ref.v { Some(x) => x; None => panic("pc1") }
+  let sc1 = match sy1_ref.v { Some(x) => x; None => panic("sc1") }
+  let _ = c1.activate_session("tok-1", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(s1.request_pending_pins_load() && pump_persist_once(w, dir, pc1), "s1 load")
+  t1.frame()
+  debug_assert(s1.request_sync() && pump_sync_once(sc1, c1.worker_guard(), fn(r) { srv_app.handle(r) }), "s1 sync")
+  t1.frame()
+  t1.dispose()
+  let _ = drain_closed_persist(w, dir, pc1)
+
+  let s2 = zan_mobile_app::MobileAppState::new(clock=fn() { now.v + 5000L })
+  let c2 = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-self-app", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s2.attach_sync_controller(c2)
+  s2.set_sync_feature_enabled(true)
+  let p2_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let t2 = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s2, dark=fn() { false })
+    let (pc, _) = attach_worker_pairs(root, s2)
+    p2_ref.v = Some(pc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t2.frame()
+  let pc2 = match p2_ref.v { Some(x) => x; None => panic("pc2") }
+  let _ = c2.activate_session("tok-2", Some("lin@example.com"), now_ms=now.v + 5000L)
+  debug_assert(s2.request_pending_pins_load() && pump_persist_once(w, dir, pc2), "s2 load restored envelope")
+  t2.frame()
+  let restored_incog = c2.store.is_space_incognito("space-work")
+  let _ = s2.open_space("space-work")
+  let _ = s2.open_url("https://after-restart.example/", title="AfterRestart")
+  let pending_after_restart = c2.store.pending_history_visit_count()
+  t2.dispose()
+  let _ = drain_closed_persist(w, dir, pc2)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(restored_incog && pending_after_restart == 0, "cold restart restored self incognito isolation")
+}
+
+test "remote history bucket visit_id collision writes new visit without loss and keeps idempotent retry deduplicated" {
+  let srv = MockServer::new()
+  let bucket_path = "v1/devices/ios-col/history/" + zan_sync_core::hour_bucket_from_ms(80000L) + ".jsonl"
+  srv.seed(bucket_path, "{\"url\":\"https://old.example/\",\"title\":\"Old\",\"visited_at_ms\":80000,\"visit_id\":\"v-ios-col-80000-1\"}\n")
+  let cfg = dal::GdriveConfig::{ access_token: "tok", api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3" }
+  let new_visit = mobile_core::PendingHistoryVisit::{
+    visit: zan_sync_core::HistoryVisit::{ url: "https://new.example/", title: "New", visited_at_ms: 80000L, visit_id: "v-ios-col-80000-1", extra: [] },
+    space_id: "space-design",
+  }
+  let out1 = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-col", platform: mobile_core::Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 81000L },
+    fn(r) { srv.handle(r) },
+    pending_history_visit_records=[new_visit],
+  ))
+  let body1 = match srv.entries.get(bucket_path) { Some(e) => e.body; None => panic("missing bucket") }
+  debug_assert(body1.contains("https://old.example/") && body1.contains("https://new.example/") && body1.contains("v-ios-col-80000-1-c1"), "remapped visit written alongside old: " + body1)
+  debug_assert(out1.uploaded_visit_ids.contains("id:v-ios-col-80000-1"), "original local visit_id settled after real upload")
+
+  // Lost-ACK retry of the same new_visit must recognize -c1 by content and never append -c2.
+  let out_retry_new = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-col", platform: mobile_core::Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out1.history_cursors, now_ms: 81500L },
+    fn(r) { srv.handle(r) },
+    pending_history_visit_records=[new_visit],
+  ))
+  let body_retry_new = match srv.entries.get(bucket_path) { Some(e) => e.body; None => panic("missing bucket") }
+  let mut line_count = 0
+  for l in body_retry_new.split("\n") { if l != "" { line_count += 1 } }
+  debug_assert(
+    body_retry_new == body1 && !body_retry_new.contains("-c2") && line_count == 2 && out_retry_new.uploaded_visit_ids.contains("id:v-ios-col-80000-1"),
+    "lost-ACK retry of remapped visit stayed deduplicated with strictly 2 lines: " + body_retry_new,
+  )
+
+  // Idempotent retry of the exact same old visit must acknowledge without duplicating lines.
+  let same_old = mobile_core::PendingHistoryVisit::{
+    visit: zan_sync_core::HistoryVisit::{ url: "https://old.example/", title: "Old", visited_at_ms: 80000L, visit_id: "v-ios-col-80000-1", extra: [] },
+    space_id: "space-design",
+  }
+  let out2 = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-col", platform: mobile_core::Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: out_retry_new.history_cursors, now_ms: 82000L },
+    fn(r) { srv.handle(r) },
+    pending_history_visit_records=[same_old],
+  ))
+  let body2 = match srv.entries.get(bucket_path) { Some(e) => e.body; None => panic("missing bucket") }
+  debug_assert(body2 == body1 && out2.uploaded_visit_ids.contains("id:v-ios-col-80000-1"), "idempotent retry did not rewrite or duplicate")
+}
+
+test "repeated pending delta merges before load completes remain idempotent without duplicating visits" (w : World) {
+  let dir = make_tmp_dir(w, "pending-delta-replay")
+  let fk = zan_mobile_app::pending_pins_file_key("lin@example.com", "ios-rep")
+  let disk = mobile_core::MobileSyncStore::signed_out(device_id="ios-rep")
+  let _ = disk.record_history_visit("https://hidden.example/", "Hidden", 1000L, space_id="space-work")
+  let _ = must_ok(atomic_write_text(w, must_ok(pending_pins_path(dir, fk)), disk.encode_pending_pins_envelope("lin@example.com")))
+
+  let mem = mobile_core::MobileSyncStore::signed_out(device_id="ios-rep")
+  let _ = mem.record_history_visit("https://one.example/", "One", 1000L, space_id="space-design")
+  let _ = must_ok(merge_save_pins_file(w, dir, fk, "lin@example.com", "ios-rep", mem.encode_pending_pins_envelope("lin@example.com")))
+  let _ = mem.record_history_visit("https://two.example/", "Two", 1000L, space_id="space-design")
+  let _ = must_ok(merge_save_pins_file(w, dir, fk, "lin@example.com", "ios-rep", mem.encode_pending_pins_envelope("lin@example.com")))
+
+  let raw = match must_ok(read_optional_text(w, must_ok(pending_pins_path(dir, fk)))) { Some(s) => s; None => panic("missing envelope") }
+  let loaded = mobile_core::MobileSyncStore::signed_out(device_id="ios-rep")
+  let _ = must_ok(loaded.restore_pending_pins_envelope(raw, "lin@example.com"))
+  let count_after_replay = loaded.pending_history_visit_count()
+
+  // Same-ms duplicate visit in one batch must still preserve both distinct visits.
+  let mem_dup = mobile_core::MobileSyncStore::signed_out(device_id="ios-rep")
+  let _ = mem_dup.record_history_visit("https://one.example/", "One", 1000L, space_id="space-design")
+  let _ = mem_dup.record_history_visit("https://one.example/", "One", 1000L, space_id="space-design")
+  let _ = must_ok(merge_save_pins_file(w, dir, fk, "lin@example.com", "ios-rep", mem_dup.encode_pending_pins_envelope("lin@example.com")))
+  let raw_dup = match must_ok(read_optional_text(w, must_ok(pending_pins_path(dir, fk)))) { Some(s) => s; None => panic("missing dup envelope") }
+  let loaded_dup = mobile_core::MobileSyncStore::signed_out(device_id="ios-rep")
+  let _ = must_ok(loaded_dup.restore_pending_pins_envelope(raw_dup, "lin@example.com"))
+  let count_after_dup = loaded_dup.pending_history_visit_count()
+
+  cleanup_tmp_dir(w, dir)
+  debug_assert(count_after_replay == 3, "expected strictly 3 visits after cumulative replay, got " + count_after_replay.to_string())
+  debug_assert(count_after_dup == 4, "expected 4 visits when second genuine same-ms visit added, got " + count_after_dup.to_string())
+}
+
+test "flat pending history with extra space_id is filtered when incognito and stripped before upload" {
+  let srv = MockServer::new()
+  srv.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":78000,\"spaces\":[{\"id\":\"space-work\",\"is_incognito\":true,\"updated_at_ms\":78000}]}")
+  let cfg = dal::GdriveConfig::{ access_token: "tok", api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3" }
+  let flat_incog = zan_sync_core::HistoryVisit::{
+    url: "https://priv-flat.example/", title: "PrivFlat", visited_at_ms: 80000L, visit_id: "v-flat-1",
+    extra: [json::field("space_id", json::JsonValue::JStr("space-work"))],
+  }
+  let flat_norm = zan_sync_core::HistoryVisit::{
+    url: "https://pub-flat.example/", title: "PubFlat", visited_at_ms: 80001L, visit_id: "v-flat-2",
+    extra: [json::field("space_id", json::JsonValue::JStr("space-design"))],
+  }
+  let out = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-flat", platform: mobile_core::Platform::IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 81000L },
+    fn(r) { srv.handle(r) },
+    pending_history_visits=[flat_incog, flat_norm],
+  ))
+  let mut hist = ""
+  for k in srv.entries.keys() { if k.contains("/history/") && srv.entries.get(k) is Some(e) { hist = hist + e.body } }
+  debug_assert(hist.contains("pub-flat.example") && !hist.contains("priv-flat.example") && !hist.contains("space_id"), "flat extra space_id filtered and stripped: " + hist)
+  debug_assert(out.uploaded_visit_ids.contains("id:v-flat-1") && out.uploaded_visit_ids.contains("id:v-flat-2"), "both visits settled")
+}
+
+test "remote tombstone, omitted incognito flag, and dual-marked peer clear never revoke self incognito isolation" (w : World) {
+  let cfg = dal::GdriveConfig::{ access_token: "tok", api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3" }
+  let tabs = [
+    mobile_core::MobileTab::{ id: "t1", url: "https://work-tab.example/", title: "WorkTab", incognito: false, can_go_back: false, last_active_ms: 80000L, archived_at_ms: None, space_id: Some("space-work") },
+    mobile_core::MobileTab::{ id: "t2", url: "https://pub-tab.example/", title: "PubTab", incognito: false, can_go_back: false, last_active_ms: 80001L, archived_at_ms: None, space_id: Some("space-design") },
+  ]
+  let work_pin = mobile_core::pin_to_space("pin-w", "https://work-pin.example/", "WorkPin", "space-work", 80000L)
+  let work_visit = mobile_core::PendingHistoryVisit::{
+    visit: zan_sync_core::HistoryVisit::{ url: "https://work-hist.example/", title: "WorkHist", visited_at_ms: 80000L, visit_id: "v-w-1", extra: [] },
+    space_id: "space-work",
+  }
+
+  // Case 1: peer tombstone with newer timestamp must NOT revoke self incognito marker.
+  let srv_tomb = MockServer::new()
+  srv_tomb.seed("v1/devices/ios-tomb/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"incognito\":true,\"updated_at_ms\":79000}]}")
+  srv_tomb.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":85000,\"spaces\":[{\"id\":\"space-work\",\"updated_at_ms\":85000,\"deleted_at_ms\":85000}]}")
+  let out_tomb = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-tomb", platform: mobile_core::Platform::IOS, normal_tabs: tabs, pending_pins: [work_pin], history_cursors: Map::new(), now_ms: 86000L },
+    fn(r) { srv_tomb.handle(r) },
+    pending_history_visit_records=[work_visit],
+  ))
+  let sp_tomb = match srv_tomb.entries.get("v1/devices/ios-tomb/spaces.json") { Some(e) => e.body; None => "" }
+  let tb_tomb = match srv_tomb.entries.get("v1/devices/ios-tomb/tabs.json") { Some(e) => e.body; None => "" }
+  let mut h_tomb = ""
+  for k in srv_tomb.entries.keys() { if k.contains("/history/") && srv_tomb.entries.get(k) is Some(e) { h_tomb = h_tomb + e.body } }
+  debug_assert(sp_tomb.contains("\"incognito\":true") && !sp_tomb.contains("work-pin.example") && !tb_tomb.contains("work-tab.example") && !h_tomb.contains("work-hist.example") && out_tomb.uploaded_pin_sigs.is_empty() && !out_tomb.self_incognito_spaces.is_empty(), "peer tombstone never revokes self incognito")
+
+  // Case 2: peer entry omitting incognito/is_incognito with newer timestamp must NOT revoke self incognito marker.
+  let srv_omit = MockServer::new()
+  srv_omit.seed("v1/devices/ios-omit/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"incognito\":true,\"updated_at_ms\":79000}]}")
+  srv_omit.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":85000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Work\",\"updated_at_ms\":85000}]}")
+  let out_omit = must_sync_ok(mobile_core::run_drive_sync_cycle(
+    mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-omit", platform: mobile_core::Platform::IOS, normal_tabs: tabs, pending_pins: [work_pin], history_cursors: Map::new(), now_ms: 86000L },
+    fn(r) { srv_omit.handle(r) },
+    pending_history_visit_records=[work_visit],
+  ))
+  let sp_omit = match srv_omit.entries.get("v1/devices/ios-omit/spaces.json") { Some(e) => e.body; None => "" }
+  let tb_omit = match srv_omit.entries.get("v1/devices/ios-omit/tabs.json") { Some(e) => e.body; None => "" }
+  let mut h_omit = ""
+  for k in srv_omit.entries.keys() { if k.contains("/history/") && srv_omit.entries.get(k) is Some(e) { h_omit = h_omit + e.body } }
+  debug_assert(sp_omit.contains("\"incognito\":true") && !sp_omit.contains("work-pin.example") && !tb_omit.contains("work-tab.example") && !h_omit.contains("work-hist.example") && out_omit.uploaded_pin_sigs.is_empty() && !out_omit.self_incognito_spaces.is_empty(), "peer omitted flag never revokes self incognito")
+
+  // Case 3: both iOS and Mac mark space-work incognito; then Mac clears spaces:[], including full App restart -> still isolated.
+  let dir = make_tmp_dir(w, "dual-mark-peer-clear")
+  let srv_dual = MockServer::new()
+  srv_dual.seed("v1/devices/ios-dual/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"name\":\"Secret\",\"incognito\":true,\"updated_at_ms\":79000}]}")
+  srv_dual.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":79500,\"spaces\":[{\"id\":\"space-work\",\"name\":\"MacSecret\",\"incognito\":true,\"updated_at_ms\":79500}]}")
+  let now = signals::ref_new(80000L)
+  let s1 = zan_mobile_app::MobileAppState::new(clock=fn() { now.v })
+  let c1 = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dual", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s1.attach_sync_controller(c1)
+  s1.set_sync_feature_enabled(true)
+  let p1_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy1_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t1 = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s1, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s1)
+    p1_ref.v = Some(pc); sy1_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t1.frame()
+  let pc1 = match p1_ref.v { Some(x) => x; None => panic("pc1") }
+  let sc1 = match sy1_ref.v { Some(x) => x; None => panic("sc1") }
+  let _ = c1.activate_session("tok-1", Some("lin@example.com"), now_ms=now.v)
+  debug_assert(s1.request_pending_pins_load() && pump_persist_once(w, dir, pc1), "dual s1 load")
+  t1.frame()
+  debug_assert(s1.request_sync() && pump_sync_once(sc1, c1.worker_guard(), fn(r) { srv_dual.handle(r) }), "dual s1 sync")
+  t1.frame()
+  t1.dispose()
+  let _ = drain_closed_persist(w, dir, pc1)
+
+  // Mac clears spaces:[] before iOS restarts and syncs again.
+  srv_dual.seed("v1/devices/mac-1/spaces.json", "{\"updated_at_ms\":85000,\"spaces\":[]}")
+  let s2 = zan_mobile_app::MobileAppState::new(clock=fn() { now.v + 6000L })
+  let c2 = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-dual", mobile_core::Platform::IOS, api_base="http://127.0.0.1:9/drive/v3", upload_base="http://127.0.0.1:9/upload/drive/v3")
+  s2.attach_sync_controller(c2)
+  s2.set_sync_feature_enabled(true)
+  let p2_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]]] = signals::ref_new(None)
+  let sy2_ref : signals::Ref[Option[ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]]] = signals::ref_new(None)
+  let t2 = ui::Tester::tree(fn(root) {
+    zan_mobile_app::app_root_with_state(root, s2, dark=fn() { false })
+    let (pc, sc) = attach_worker_pairs(root, s2)
+    p2_ref.v = Some(pc); sy2_ref.v = Some(sc)
+  }, w=390.0, h=844.0, platform=1, words_over_held=false)
+  t2.frame()
+  let pc2 = match p2_ref.v { Some(x) => x; None => panic("pc2") }
+  let sc2 = match sy2_ref.v { Some(x) => x; None => panic("sc2") }
+  let _ = c2.activate_session("tok-2", Some("lin@example.com"), now_ms=now.v + 6000L)
+  debug_assert(s2.request_pending_pins_load() && pump_persist_once(w, dir, pc2), "dual s2 load")
+  t2.frame()
+  let _ = s2.open_space("space-work")
+  let _ = s2.open_url("https://work-after-peer-clear.example/", title="WorkAfterPeerClear")
+  let _ = must_ok(s2.pin_url_to_space("https://work-after-peer-clear.example/", "WorkAfterPeerClear", "space-work"))
+  debug_assert(s2.request_sync() && pump_sync_once(sc2, c2.worker_guard(), fn(r) { srv_dual.handle(r) }), "dual s2 sync")
+  t2.frame()
+  let sp_dual = match srv_dual.entries.get("v1/devices/ios-dual/spaces.json") { Some(e) => e.body; None => "" }
+  let tb_dual = match srv_dual.entries.get("v1/devices/ios-dual/tabs.json") { Some(e) => e.body; None => "" }
+  let mut h_dual = ""
+  for k in srv_dual.entries.keys() { if k.contains("/history/") && srv_dual.entries.get(k) is Some(e) { h_dual = h_dual + e.body } }
+  let still_incog = c2.store.is_space_incognito("space-work")
+  t2.dispose()
+  let _ = drain_closed_persist(w, dir, pc2)
+  cleanup_tmp_dir(w, dir)
+  debug_assert(still_incog && sp_dual.contains("\"incognito\":true") && !sp_dual.contains("work-after-peer-clear.example") && !tb_dual.contains("work-after-peer-clear.example") && !h_dual.contains("work-after-peer-clear.example"), "dual-marked Space stays isolated after peer clears and restart")
+}
+
+test "malformed or duplicate peer incognito flags never revoke self incognito isolation" {
+  let cfg = dal::GdriveConfig::{ access_token: "tok", api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3" }
+  let tabs = [
+    mobile_core::MobileTab::{ id: "t1", url: "https://work-tab.example/", title: "WorkTab", incognito: false, can_go_back: false, last_active_ms: 80000L, archived_at_ms: None, space_id: Some("space-work") },
+    mobile_core::MobileTab::{ id: "t2", url: "https://pub-tab.example/", title: "PubTab", incognito: false, can_go_back: false, last_active_ms: 80001L, archived_at_ms: None, space_id: Some("space-design") },
+  ]
+  let work_pin = mobile_core::pin_to_space("pin-w", "https://work-pin.example/", "WorkPin", "space-work", 80000L)
+  let work_visit = mobile_core::PendingHistoryVisit::{
+    visit: zan_sync_core::HistoryVisit::{ url: "https://work-hist.example/", title: "WorkHist", visited_at_ms: 80000L, visit_id: "v-w-1", extra: [] },
+    space_id: "space-work",
+  }
+  let payloads = [
+    ("str-is-incognito", "{\"updated_at_ms\":85000,\"spaces\":[{\"id\":\"space-work\",\"incognito\":false,\"is_incognito\":\"true\",\"updated_at_ms\":85000}]}"),
+    ("int-incognito", "{\"updated_at_ms\":85000,\"spaces\":[{\"id\":\"space-work\",\"incognito\":1,\"is_incognito\":false,\"updated_at_ms\":85000}]}"),
+    ("dup-incognito", "{\"updated_at_ms\":85000,\"spaces\":[{\"id\":\"space-work\",\"incognito\":true,\"incognito\":false,\"updated_at_ms\":85000}]}"),
+  ]
+  for pair in payloads {
+    let tag = pair.0
+    let peer_json = pair.1
+    let srv = MockServer::new()
+    srv.seed("v1/devices/ios-mal/spaces.json", "{\"updated_at_ms\":79000,\"spaces\":[{\"id\":\"space-work\",\"incognito\":true,\"updated_at_ms\":79000}]}")
+    srv.seed("v1/devices/mac-1/spaces.json", peer_json)
+    let res = mobile_core::run_drive_sync_cycle(
+      mobile_core::DriveSyncInput::{ config: cfg, self_device_id: "ios-mal", platform: mobile_core::Platform::IOS, normal_tabs: tabs, pending_pins: [work_pin], history_cursors: Map::new(), now_ms: 86000L },
+      fn(r) { srv.handle(r) },
+      pending_history_visit_records=[work_visit],
+    )
+    let sp = match srv.entries.get("v1/devices/ios-mal/spaces.json") { Some(e) => e.body; None => "" }
+    let tb = match srv.entries.get("v1/devices/ios-mal/tabs.json") { Some(e) => e.body; None => "" }
+    let mut hist = ""
+    for k in srv.entries.keys() { if k.contains("/history/") && srv.entries.get(k) is Some(e) { hist = hist + e.body } }
+    match res {
+      Ok(out) => {
+        debug_assert(
+          sp.contains("\"incognito\":true") && !sp.contains("work-pin.example") && !tb.contains("work-tab.example") && !hist.contains("work-hist.example") && out.uploaded_pin_sigs.is_empty() && !out.self_incognito_spaces.is_empty(),
+          tag + " must never revoke self incognito",
+        )
+      }
+      Err(_) => {
+        // Strict parse rejection (e.g. duplicate key) must also fail closed with zero leaks.
+        debug_assert(!sp.contains("work-pin.example") && !tb.contains("work-tab.example") && !hist.contains("work-hist.example"), tag + " failed closed with zero leaks")
+      }
+    }
+  }
 }

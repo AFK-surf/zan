@@ -163,9 +163,121 @@ pub fn clear_sync_session(_current : DesktopSyncView) -> (SyncUiState, DesktopSy
   (SyncUiState::SignedOut, DesktopSyncView::empty())
 }
 
-fn entry_is_incognito(raw_fields : Array[json::JsonField], space_id : String) -> Bool {
+pub fn entry_is_incognito(raw_fields : Array[json::JsonField], space_id : String) -> Bool {
   if space_id == INCOGNITO_SPACE_ID { return true }
   zan_sync_core::j_get_bool(raw_fields, "incognito") == Some(true) || zan_sync_core::j_get_bool(raw_fields, "is_incognito") == Some(true)
+}
+
+///| Builds a minimal zero-PII isolation stub for a self-only incognito Space.
+pub fn make_zero_pii_incog_stub(id : String, updated_at_ms : Int64) -> zan_sync_core::LwwEntry {
+  let fields : Array[json::JsonField] = []
+  zan_sync_core::jf_s(fields, "id", id)
+  zan_sync_core::jf_b(fields, "incognito", true)
+  zan_sync_core::jf_i(fields, "updated_at_ms", updated_at_ms)
+  zan_sync_core::LwwEntry::{ id, updated_at_ms, deleted_at_ms: None, raw_fields: fields }
+}
+
+///| Extracts trimmed `space_id` from `HistoryVisit.extra` when present and non-empty.
+pub fn extract_visit_extra_space_id(extra : Array[json::JsonField]) -> Option[String] {
+  let mut found : Option[String] = None
+  for f in extra {
+    if f.key == "space_id" && f.value is json::JsonValue::JStr(s) {
+      let trimmed = zan_sync_core::trim_ws(s)
+      if trimmed != "" { found = Some(trimmed) }
+    }
+  }
+  found
+}
+
+///| Strips local `space_id` metadata from a `HistoryVisit.extra` list, returning `(cleaned_extra, extracted_space_id)`.
+pub fn strip_extra_space_id(extra : Array[json::JsonField]) -> (Array[json::JsonField], Option[String]) {
+  let cleaned : Array[json::JsonField] = []
+  for f in extra {
+    if f.key == "space_id" { continue }
+    cleaned.push(f)
+  }
+  (cleaned, extract_visit_extra_space_id(extra))
+}
+
+///| Collects Space IDs explicitly marked incognito at the Space level across all device documents.
+///| Never promotes item-level incognito flags on favorites/pinnedTabs/folders to their parent Space ID.
+pub fn collect_incognito_space_ids(docs : Array[(String, zan_sync_core::SpacesDoc)]) -> Map[String, Bool] {
+  let ids : Map[String, Bool] = Map::new()
+  ids.set(INCOGNITO_SPACE_ID, true)
+  for pair in docs {
+    for entry in pair.1.spaces {
+      if entry.id != "" && entry_is_incognito(entry.raw_fields, entry.id) {
+        ids.set(entry.id, true)
+      }
+    }
+  }
+  ids
+}
+
+fn filter_lww_children_no_incognito(
+  entries : Array[zan_sync_core::LwwEntry],
+  incog_ids : Map[String, Bool],
+) -> (Array[zan_sync_core::LwwEntry], Bool) {
+  let out : Array[zan_sync_core::LwwEntry] = []
+  let mut stripped = false
+  for entry in entries {
+    let sid = zan_sync_core::j_get_str(entry.raw_fields, "space_id").unwrap_or("")
+    if incog_ids.get(sid).is_some() || entry_is_incognito(entry.raw_fields, sid) {
+      stripped = true
+      continue
+    }
+    out.push(entry)
+  }
+  (out, stripped)
+}
+
+///| Strips incognito Spaces and child records from a `SpacesDoc`, returning `(sanitized_doc, stripped)`.
+pub fn sanitize_spaces_doc_no_incognito_checked(
+  doc : zan_sync_core::SpacesDoc,
+  incog_ids : Map[String, Bool],
+) -> (zan_sync_core::SpacesDoc, Bool) {
+  let spaces : Array[zan_sync_core::LwwEntry] = []
+  let mut stripped = false
+  for entry in doc.spaces {
+    if incog_ids.get(entry.id).is_some() || entry_is_incognito(entry.raw_fields, entry.id) {
+      stripped = true
+      continue
+    }
+    spaces.push(entry)
+  }
+  let (favorites, s_fav) = filter_lww_children_no_incognito(doc.favorites, incog_ids)
+  let (folders, s_fol) = filter_lww_children_no_incognito(doc.folders, incog_ids)
+  let (pinned_tabs, s_pin) = filter_lww_children_no_incognito(doc.pinned_tabs, incog_ids)
+  let (archived_tabs, s_arc) = filter_lww_children_no_incognito(doc.archived_tabs, incog_ids)
+  let (boosts, s_boo) = filter_lww_children_no_incognito(doc.boosts, incog_ids)
+  let any_stripped = stripped || s_fav || s_fol || s_pin || s_arc || s_boo
+  (zan_sync_core::SpacesDoc::{ ..doc, spaces, favorites, folders, pinned_tabs, archived_tabs, boosts }, any_stripped)
+}
+
+///| Strips incognito Spaces and child records from a `SpacesDoc`.
+pub fn sanitize_spaces_doc_no_incognito(
+  doc : zan_sync_core::SpacesDoc,
+  incog_ids : Map[String, Bool],
+) -> zan_sync_core::SpacesDoc {
+  sanitize_spaces_doc_no_incognito_checked(doc, incog_ids).0
+}
+
+///| Filters tabs belonging to globally incognito Spaces or marked incognito from `other_devices`.
+pub fn filter_other_devices_no_incognito(
+  other_devices : Array[zan_sync_core::OtherDeviceTabs],
+  incog_ids : Map[String, Bool],
+) -> Array[zan_sync_core::OtherDeviceTabs] {
+  let out : Array[zan_sync_core::OtherDeviceTabs] = []
+  for dev in other_devices {
+    let tabs : Array[zan_sync_core::TabRecord] = []
+    for t in dev.tabs {
+      let sid = t.space_id.unwrap_or("")
+      if incog_ids.get(sid).is_some() || entry_is_incognito(t.extra, sid) { continue }
+      tabs.push(t)
+    }
+    out.push(zan_sync_core::OtherDeviceTabs::{ ..dev, tabs })
+  }
+  out
 }
 
 ///| Projects `zan_sync_core` documents into a read-only mobile `DesktopSyncView`.
@@ -177,10 +289,14 @@ pub fn project_desktop_sync_view(
   other_devices : Array[zan_sync_core::OtherDeviceTabs],
   history_visits~ : Array[zan_sync_core::HistoryVisit] = [],
   history_deletes~ : Array[zan_sync_core::HistoryDelete] = [],
+  extra_incognito_space_ids~ : Map[String, Bool] = Map::new(),
 ) -> DesktopSyncView {
   // Phase 1: scan all remote Spaces first to collect incognito Space IDs and deleted Space tombstones.
   let incognito_space_ids : Map[String, Bool] = Map::new()
   incognito_space_ids.set(INCOGNITO_SPACE_ID, true)
+  for k in extra_incognito_space_ids.keys() {
+    if k != "" { incognito_space_ids.set(k, true) }
+  }
   let deleted_space_ts : Map[String, Int64] = Map::new()
   let deleted_space_ids : Array[String] = []
   for entry in spaces_doc.spaces {
@@ -306,6 +422,10 @@ pub fn project_desktop_sync_view(
   let filtered = zan_sync_core::filter_history_visits(history_visits, history_deletes)
   let recent_history : Array[SyncedHistoryItem] = []
   for v in filtered {
+    let v_sid = extract_visit_extra_space_id(v.extra).unwrap_or("")
+    if v_sid != "" && (incognito_space_ids.get(v_sid).is_some() || entry_is_incognito(v.extra, v_sid)) {
+      continue
+    }
     recent_history.push(SyncedHistoryItem::{
       url: v.url,
       title: if v.title == "" { v.url } else { v.title },
@@ -471,10 +591,12 @@ pub fn build_mobile_device_tabs(
   tabs : Array[MobileTab],
   platform : Platform,
   updated_at_ms : Int64,
+  incognito_space_ids~ : Map[String, Bool] = Map::new(),
 ) -> zan_sync_core::TabsDoc {
   let out : Array[zan_sync_core::TabRecord] = []
   for t in tabs {
-    if t.incognito || t.archived_at_ms.is_some() { continue }
+    let sid = t.space_id.unwrap_or("")
+    if t.incognito || t.archived_at_ms.is_some() || sid == INCOGNITO_SPACE_ID || incognito_space_ids.get(sid).is_some() { continue }
     out.push(zan_sync_core::TabRecord::{
       title: t.title,
       url: t.url,
@@ -663,15 +785,85 @@ fn remote_entry_settles_pending(remote : zan_sync_core::LwwEntry, pend : zan_syn
   if r_ts > p_ts { true } else if r_ts < p_ts { false } else if remote.deleted_at_ms.is_some() && pend.deleted_at_ms.is_none() { true } else { lww_entry_signature(remote) == lww_entry_signature(pend) }
 }
 
+pub struct PendingHistoryVisit {
+  pub visit : zan_sync_core::HistoryVisit
+  pub space_id : String
+}
+
+pub fn pending_history_visit_to_json(item : PendingHistoryVisit) -> json::JsonValue {
+  let fs : Array[json::JsonField] = [
+    json::field("visit", zan_sync_core::history_visit_to_json(item.visit)),
+  ]
+  if item.space_id != "" {
+    fs.push(json::field("space_id", json::JsonValue::JStr(item.space_id)))
+  }
+  json::JsonValue::JObj(fs)
+}
+
+pub fn parse_pending_history_visit_value(jval : json::JsonValue) -> Result[PendingHistoryVisit, String] {
+  match jval {
+    json::JsonValue::JObj(fields) => match zan_sync_core::j_get(fields, "visit") {
+      Some(v_val) => {
+        let raw_visit = zan_sync_core::parse_strict_history_visit_value(v_val)?
+        let (clean_extra, inner_sid) = strip_extra_space_id(raw_visit.extra)
+        let outer_sid = match zan_sync_core::j_get(fields, "space_id") {
+          None | Some(json::JsonValue::JNull) => ""
+          Some(json::JsonValue::JStr(s)) => zan_sync_core::trim_ws(s)
+          Some(_) => return Err("bad space_id in pending history visit")
+        }
+        if outer_sid != "" && inner_sid is Some(isid) && isid != outer_sid {
+          return Err("conflicting space_id in pending history visit")
+        }
+        let space_id = if outer_sid != "" { outer_sid } else { inner_sid.unwrap_or("") }
+        Ok(PendingHistoryVisit::{ visit: zan_sync_core::HistoryVisit::{ ..raw_visit, extra: clean_extra }, space_id })
+      }
+      None => {
+        let raw_visit = zan_sync_core::parse_strict_history_visit_value(jval)?
+        let (clean_extra, inner_sid) = strip_extra_space_id(raw_visit.extra)
+        Ok(PendingHistoryVisit::{ visit: zan_sync_core::HistoryVisit::{ ..raw_visit, extra: clean_extra }, space_id: inner_sid.unwrap_or("") })
+      }
+    }
+    _ => Err("bad pending history visit entry")
+  }
+}
+
+pub fn encode_self_incognito_spaces_pairs(pairs : Array[(String, Int64)]) -> String {
+  if pairs.is_empty() { return "" }
+  let items : Array[json::JsonValue] = []
+  for p in pairs {
+    items.push(json::JsonValue::JArr([json::JsonValue::JStr(p.0), json::JsonValue::JInt(p.1)]))
+  }
+  json::stringify(json::JsonValue::JArr(items))
+}
+
+pub fn decode_self_incognito_spaces_pairs(raw : String) -> Result[Array[(String, Int64)], String] {
+  let out : Array[(String, Int64)] = []
+  if zan_sync_core::trim_ws(raw) == "" { return Ok(out) }
+  match json::parse(raw) {
+    Ok(json::JsonValue::JArr(items)) => {
+      for it in items {
+        guard it is json::JsonValue::JArr(a) && a.length() == 2 && (a[0], a[1]) is (json::JsonValue::JStr(sid), json::JsonValue::JInt(ts)) else {
+          return Err("bad self_incognito_spaces entry")
+        }
+        if sid != "" && sid != INCOGNITO_SPACE_ID { out.push((sid, ts)) }
+      }
+      Ok(out)
+    }
+    _ => Err("bad self_incognito_spaces")
+  }
+}
+
 pub struct MobileSyncStore {
   pub mut device_id : String
   pub mut ui_state : SyncUiState
   pub mut view : DesktopSyncView
   priv mut remote_spaces : Map[String, zan_sync_core::SpacesDoc]
   priv mut remote_bookmarks : Map[String, zan_sync_core::BookmarksDoc]
+  priv mut global_incog_ids : Map[String, Bool]
+  priv mut self_incog_spaces : Map[String, Int64]
   priv mut local_pending_pins : Array[zan_sync_core::LwwEntry]
   priv mut local_pending_bookmarks : Array[zan_sync_core::LwwEntry]
-  priv mut local_pending_history_visits : Array[zan_sync_core::HistoryVisit]
+  priv mut local_pending_history_visits : Array[PendingHistoryVisit]
   priv mut local_pending_history_deletes : Array[zan_sync_core::HistoryDelete]
   priv mut other_devices : Array[zan_sync_core::OtherDeviceTabs]
   priv mut visit_buckets : Map[String, Array[zan_sync_core::HistoryVisit]]
@@ -687,11 +879,31 @@ pub fn MobileSyncStore::signed_out(device_id~ : String = "") -> MobileSyncStore 
   MobileSyncStore::{
     device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(),
     remote_spaces: Map::new(), remote_bookmarks: Map::new(),
+    global_incog_ids: Map::new(), self_incog_spaces: Map::new(),
     local_pending_pins: [], local_pending_bookmarks: [],
     local_pending_history_visits: [], local_pending_history_deletes: [],
     other_devices: [], visit_buckets: Map::new(), delete_buckets: Map::new(),
     next_pin_seq: 1, next_bookmark_seq: 1, next_visit_seq: 1, last_synced_ms: 0L, last_sync_seq: 0,
   }
+}
+
+pub fn MobileSyncStore::is_space_incognito(self : MobileSyncStore, space_id : String) -> Bool {
+  space_id == INCOGNITO_SPACE_ID || self.global_incog_ids.get(space_id).is_some() || self.self_incog_spaces.get(space_id).is_some()
+}
+
+pub fn MobileSyncStore::self_incognito_spaces_list(self : MobileSyncStore) -> Array[(String, Int64)] {
+  let keys : Array[String] = []
+  for k in self.self_incog_spaces.keys() { keys.push(k) }
+  zan_sync_core::sort_strings(keys)
+  let out : Array[(String, Int64)] = []
+  for k in keys {
+    if self.self_incog_spaces.get(k) is Some(ts) { out.push((k, ts)) }
+  }
+  out
+}
+
+pub fn MobileSyncStore::encode_self_incognito_spaces_json(self : MobileSyncStore) -> String {
+  encode_self_incognito_spaces_pairs(self.self_incognito_spaces_list())
 }
 
 pub fn MobileSyncStore::pending_pin_count(self : MobileSyncStore) -> Int { self.local_pending_pins.length() }
@@ -769,16 +981,141 @@ fn MobileSyncStore::has_pin_id(self : MobileSyncStore, id : String) -> Bool {
   false
 }
 
+fn parse_trailing_seq(id : String) -> Option[Int] {
+  let mut dash = -1
+  for i in 0..<id.length() { if id.code_unit_at(i).to_int() == 0x2D { dash = i } }
+  if dash >= 0 && dash + 1 < id.length() { id.slice(dash + 1, id.length()).to_int() } else { None }
+}
+
 fn MobileSyncStore::advance_seq_past_pins(self : MobileSyncStore, pins : Array[zan_sync_core::LwwEntry]) -> Unit {
   let mut max_seq = self.next_pin_seq - 1
   for p in pins {
-    let mut dash = -1
-    for i in 0..<p.id.length() { if p.id.code_unit_at(i).to_int() == 0x2D { dash = i } }
-    if dash >= 0 && dash + 1 < p.id.length() {
-      if p.id.slice(dash + 1, p.id.length()).to_int() is Some(n) && n > max_seq { max_seq = n }
-    }
+    if parse_trailing_seq(p.id) is Some(n) && n > max_seq { max_seq = n }
   }
   if max_seq + 1 > self.next_pin_seq { self.next_pin_seq = max_seq + 1 }
+}
+
+fn MobileSyncStore::advance_seq_past_visits(self : MobileSyncStore, visits : Array[PendingHistoryVisit]) -> Unit {
+  let mut max_seq = self.next_visit_seq - 1
+  for item in visits {
+    if parse_trailing_seq(item.visit.visit_id) is Some(n) && n > max_seq { max_seq = n }
+  }
+  if max_seq + 1 > self.next_visit_seq { self.next_visit_seq = max_seq + 1 }
+}
+
+fn MobileSyncStore::has_pending_visit_id(self : MobileSyncStore, vid : String) -> Bool {
+  for item in self.local_pending_history_visits { if item.visit.visit_id == vid { return true } }
+  false
+}
+
+fn MobileSyncStore::allocate_unique_visit_id(self : MobileSyncStore, visited_at_ms : Int64, used_ids : Map[String, Bool]) -> String {
+  let mut vid = "v-" + self.device_id + "-\{visited_at_ms}-\{self.next_visit_seq}"
+  self.next_visit_seq += 1
+  while used_ids.get(vid).is_some() {
+    vid = "v-" + self.device_id + "-\{visited_at_ms}-\{self.next_visit_seq}"
+    self.next_visit_seq += 1
+  }
+  used_ids.set(vid, true)
+  vid
+}
+
+fn pending_visit_same_content(a : PendingHistoryVisit, b : PendingHistoryVisit) -> Bool {
+  a.space_id == b.space_id &&
+  a.visit.url == b.visit.url &&
+  a.visit.title == b.visit.title &&
+  a.visit.visited_at_ms == b.visit.visited_at_ms
+}
+
+fn MobileSyncStore::merge_pending_history_visits(
+  self : MobileSyncStore,
+  disk_visits : Array[PendingHistoryVisit],
+  mem_visits : Array[PendingHistoryVisit],
+) -> Array[PendingHistoryVisit] {
+  self.advance_seq_past_visits(disk_visits)
+  self.advance_seq_past_visits(mem_visits)
+  let used_ids : Map[String, Bool] = Map::new()
+  for list in [disk_visits, mem_visits] {
+    for item in list {
+      if item.visit.visit_id != "" { used_ids.set(item.visit.visit_id, true) }
+    }
+  }
+  let by_id : Map[String, Int] = Map::new()
+  let seen_no_id : Map[String, Bool] = Map::new()
+  let out : Array[PendingHistoryVisit] = []
+  for item in disk_visits {
+    if self.is_space_incognito(item.space_id) { continue }
+    let vid = item.visit.visit_id
+    if vid != "" {
+      match by_id.get(vid) {
+        None => {
+          by_id.set(vid, out.length())
+          out.push(item)
+        }
+        Some(prev_idx) => {
+          if pending_visit_same_content(out[prev_idx], item) { continue }
+          let new_vid = self.allocate_unique_visit_id(item.visit.visited_at_ms, used_ids)
+          let reassigned = PendingHistoryVisit::{
+            visit: zan_sync_core::HistoryVisit::{ ..item.visit, visit_id: new_vid },
+            space_id: item.space_id,
+          }
+          by_id.set(new_vid, out.length())
+          out.push(reassigned)
+        }
+      }
+    } else {
+      let key = item.space_id + "|" + item.visit.url + "|" + item.visit.title + "@" + item.visit.visited_at_ms.to_string()
+      if seen_no_id.get(key).is_none() {
+        seen_no_id.set(key, true)
+        out.push(item)
+      }
+    }
+  }
+  let disk_count = out.length()
+  let claimed_disk_indices : Map[Int, Bool] = Map::new()
+  for item in mem_visits {
+    if self.is_space_incognito(item.space_id) { continue }
+    let vid = item.visit.visit_id
+    if vid != "" {
+      match by_id.get(vid) {
+        None => {
+          by_id.set(vid, out.length())
+          out.push(item)
+        }
+        Some(prev_idx) => {
+          if pending_visit_same_content(out[prev_idx], item) &&
+          (prev_idx >= disk_count || claimed_disk_indices.get(prev_idx).is_none()) {
+            if prev_idx < disk_count { claimed_disk_indices.set(prev_idx, true) }
+            continue
+          }
+          let mut matched_idx = -1
+          for i in 0..<disk_count {
+            if claimed_disk_indices.get(i).is_none() && pending_visit_same_content(out[i], item) {
+              matched_idx = i
+              break
+            }
+          }
+          if matched_idx >= 0 {
+            claimed_disk_indices.set(matched_idx, true)
+            continue
+          }
+          let new_vid = self.allocate_unique_visit_id(item.visit.visited_at_ms, used_ids)
+          let reassigned = PendingHistoryVisit::{
+            visit: zan_sync_core::HistoryVisit::{ ..item.visit, visit_id: new_vid },
+            space_id: item.space_id,
+          }
+          by_id.set(new_vid, out.length())
+          out.push(reassigned)
+        }
+      }
+    } else {
+      let key = item.space_id + "|" + item.visit.url + "|" + item.visit.title + "@" + item.visit.visited_at_ms.to_string()
+      if seen_no_id.get(key).is_none() {
+        seen_no_id.set(key, true)
+        out.push(item)
+      }
+    }
+  }
+  out
 }
 
 fn MobileSyncStore::reproject(self : MobileSyncStore) -> Unit {
@@ -810,7 +1147,13 @@ fn MobileSyncStore::reproject(self : MobileSyncStore) -> Unit {
       }
     }
   }
-  self.view = project_desktop_sync_view(merged, self.other_devices, history_visits=all_visits, history_deletes=all_deletes)
+  self.view = project_desktop_sync_view(
+    merged,
+    self.other_devices,
+    history_visits=all_visits,
+    history_deletes=all_deletes,
+    extra_incognito_space_ids=self.global_incog_ids,
+  )
 }
 
 fn merge_history_visits_dedup(existing : Array[zan_sync_core::HistoryVisit], incoming : Array[zan_sync_core::HistoryVisit]) -> Array[zan_sync_core::HistoryVisit] {
@@ -860,6 +1203,8 @@ pub fn MobileSyncStore::load_remote_snapshot(
   uploaded_bookmark_sigs~ : Array[(String, String)] = [],
   uploaded_visit_ids~ : Array[String] = [],
   uploaded_delete_keys~ : Array[String] = [],
+  incognito_space_ids~ : Array[String] = [],
+  self_incognito_spaces~ : Array[(String, Int64)] = [],
   synced_at_ms~ : Int64 = 0L,
   sync_seq~ : Int = 0,
 ) -> Bool {
@@ -894,9 +1239,9 @@ pub fn MobileSyncStore::load_remote_snapshot(
   if !uploaded_visit_ids.is_empty() {
     let ack : Map[String, Bool] = Map::new()
     for k in uploaded_visit_ids { ack.set(k, true) }
-    let kept_v : Array[zan_sync_core::HistoryVisit] = []
-    for v in self.local_pending_history_visits {
-      if ack.get(zan_sync_core::history_visit_key(v)).is_none() { kept_v.push(v) }
+    let kept_v : Array[PendingHistoryVisit] = []
+    for item in self.local_pending_history_visits {
+      if ack.get(zan_sync_core::history_visit_key(item.visit)).is_none() { kept_v.push(item) }
     }
     self.local_pending_history_visits = kept_v
   }
@@ -909,8 +1254,32 @@ pub fn MobileSyncStore::load_remote_snapshot(
     }
     self.local_pending_history_deletes = kept_d
   }
+  let next_incog = collect_incognito_space_ids(remote_spaces)
+  for sid in incognito_space_ids {
+    if sid != "" { next_incog.set(sid, true) }
+  }
+  let next_self_incog : Map[String, Int64] = Map::new()
+  for pair in self_incognito_spaces {
+    if pair.0 != "" && pair.0 != INCOGNITO_SPACE_ID {
+      next_self_incog.set(pair.0, pair.1)
+      next_incog.set(pair.0, true)
+    }
+  }
+  self.self_incog_spaces = next_self_incog
+  self.global_incog_ids = next_incog
+  if !self.local_pending_history_visits.is_empty() {
+    let kept_v : Array[PendingHistoryVisit] = []
+    for item in self.local_pending_history_visits {
+      if !self.is_space_incognito(item.space_id) { kept_v.push(item) }
+    }
+    self.local_pending_history_visits = kept_v
+  }
   let next_map : Map[String, zan_sync_core::SpacesDoc] = Map::new()
-  for pair in remote_spaces { if validate_mobile_device_id(pair.0).is_ok() { next_map.set(pair.0, pair.1) } }
+  for pair in remote_spaces {
+    if validate_mobile_device_id(pair.0).is_ok() {
+      next_map.set(pair.0, sanitize_spaces_doc_no_incognito(pair.1, next_incog))
+    }
+  }
   self.remote_spaces = next_map
   if validate_mobile_device_id(self.device_id).is_ok() && next_map.get(self.device_id) is Some(self_remote) {
     let kept : Array[zan_sync_core::LwwEntry] = []
@@ -921,7 +1290,7 @@ pub fn MobileSyncStore::load_remote_snapshot(
     }
     self.local_pending_pins = kept
   }
-  self.other_devices = other_devices
+  self.other_devices = filter_other_devices_no_incognito(other_devices, next_incog)
   let next_bm : Map[String, zan_sync_core::BookmarksDoc] = Map::new()
   for pair in remote_bookmarks { if validate_mobile_device_id(pair.0).is_ok() { next_bm.set(pair.0, pair.1) } }
   self.remote_bookmarks = next_bm
@@ -1041,15 +1410,31 @@ pub fn MobileSyncStore::has_pending_mutations(self : MobileSyncStore) -> Bool {
   !self.local_pending_pins.is_empty() || !self.local_pending_bookmarks.is_empty() || !self.local_pending_history_visits.is_empty() || !self.local_pending_history_deletes.is_empty()
 }
 
-///| Records a normal-mode history visit into `local_pending_history_visits`.
-pub fn MobileSyncStore::record_history_visit(self : MobileSyncStore, url : String, title : String, now_ms : Int64) -> Option[String] {
+pub fn MobileSyncStore::has_persisted_sync_state(self : MobileSyncStore) -> Bool {
+  self.has_pending_mutations() || !self.self_incog_spaces.is_empty()
+}
+
+///| Records a normal-mode history visit into `local_pending_history_visits` with its owning `space_id`.
+pub fn MobileSyncStore::record_history_visit(
+  self : MobileSyncStore,
+  url : String,
+  title : String,
+  now_ms : Int64,
+  space_id~ : String = "",
+) -> Option[String] {
   let clean_url = zan_sync_core::trim_ws(url)
+  let clean_space = zan_sync_core::trim_ws(space_id)
   if clean_url == "" || validate_mobile_device_id(self.device_id).is_err() { return None }
-  let visit_id = "v-" + self.device_id + "-\{now_ms}-\{self.next_visit_seq}"
+  if self.is_space_incognito(clean_space) { return None }
+  let mut visit_id = "v-" + self.device_id + "-\{now_ms}-\{self.next_visit_seq}"
   self.next_visit_seq += 1
+  while self.has_pending_visit_id(visit_id) {
+    visit_id = "v-" + self.device_id + "-\{now_ms}-\{self.next_visit_seq}"
+    self.next_visit_seq += 1
+  }
   let clean_title = if zan_sync_core::trim_ws(title) == "" { clean_url } else { title }
   let visit = zan_sync_core::HistoryVisit::{ url: clean_url, title: clean_title, visited_at_ms: now_ms, visit_id, extra: [] }
-  self.local_pending_history_visits.push(visit)
+  self.local_pending_history_visits.push(PendingHistoryVisit::{ visit, space_id: clean_space })
   Some(visit_id)
 }
 
@@ -1129,7 +1514,7 @@ pub fn MobileSyncStore::encode_pending_bookmarks_json(self : MobileSyncStore) ->
 pub fn MobileSyncStore::encode_pending_history_visits_json(self : MobileSyncStore) -> String {
   if self.local_pending_history_visits.is_empty() { return "" }
   let items : Array[json::JsonValue] = []
-  for v in self.local_pending_history_visits { items.push(zan_sync_core::history_visit_to_json(v)) }
+  for item in self.local_pending_history_visits { items.push(pending_history_visit_to_json(item)) }
   json::stringify(json::JsonValue::JArr(items))
 }
 
@@ -1153,7 +1538,7 @@ pub fn MobileSyncStore::encode_pending_pins_envelope(self : MobileSyncStore, acc
   }
   if !self.local_pending_history_visits.is_empty() {
     let vs : Array[json::JsonValue] = []
-    for v in self.local_pending_history_visits { vs.push(zan_sync_core::history_visit_to_json(v)) }
+    for item in self.local_pending_history_visits { vs.push(pending_history_visit_to_json(item)) }
     fs.push(json::field("history_visits", json::JsonValue::JArr(vs)))
   }
   if !self.local_pending_history_deletes.is_empty() {
@@ -1161,10 +1546,18 @@ pub fn MobileSyncStore::encode_pending_pins_envelope(self : MobileSyncStore, acc
     for d in self.local_pending_history_deletes { ds.push(zan_sync_core::history_delete_to_json(d)) }
     fs.push(json::field("history_deletes", json::JsonValue::JArr(ds)))
   }
+  let self_incog = self.self_incognito_spaces_list()
+  if !self_incog.is_empty() {
+    let si : Array[json::JsonValue] = []
+    for pair in self_incog {
+      si.push(json::JsonValue::JArr([json::JsonValue::JStr(pair.0), json::JsonValue::JInt(pair.1)]))
+    }
+    fs.push(json::field("self_incognito_spaces", json::JsonValue::JArr(si)))
+  }
   json::stringify(json::JsonValue::JObj(fs))
 }
 
-fn decode_envelope_aux_mutations(fields : Array[json::JsonField]) -> Result[(Array[zan_sync_core::LwwEntry], Array[zan_sync_core::HistoryVisit], Array[zan_sync_core::HistoryDelete]), String] {
+fn decode_envelope_aux_mutations(fields : Array[json::JsonField]) -> Result[(Array[zan_sync_core::LwwEntry], Array[PendingHistoryVisit], Array[zan_sync_core::HistoryDelete], Array[(String, Int64)]), String] {
   let bms : Array[zan_sync_core::LwwEntry] = match zan_sync_core::j_get(fields, "bookmarks_doc") {
     Some(v) => {
       let bdoc = zan_sync_core::parse_bookmarks_doc(json::stringify(v))?
@@ -1174,10 +1567,10 @@ fn decode_envelope_aux_mutations(fields : Array[json::JsonField]) -> Result[(Arr
     }
     None => []
   }
-  let visits : Array[zan_sync_core::HistoryVisit] = match zan_sync_core::j_get(fields, "history_visits") {
+  let visits : Array[PendingHistoryVisit] = match zan_sync_core::j_get(fields, "history_visits") {
     Some(json::JsonValue::JArr(items)) => {
-      let out : Array[zan_sync_core::HistoryVisit] = []
-      for it in items { out.push(zan_sync_core::parse_strict_history_visit_value(it)?) }
+      let out : Array[PendingHistoryVisit] = []
+      for it in items { out.push(parse_pending_history_visit_value(it)?) }
       out
     }
     Some(_) => return Err("bad history_visits in pending envelope")
@@ -1192,7 +1585,11 @@ fn decode_envelope_aux_mutations(fields : Array[json::JsonField]) -> Result[(Arr
     Some(_) => return Err("bad history_deletes in pending envelope")
     None => []
   }
-  Ok((bms, visits, deletes))
+  let self_incog : Array[(String, Int64)] = match zan_sync_core::j_get(fields, "self_incognito_spaces") {
+    Some(v) => decode_self_incognito_spaces_pairs(json::stringify(v))?
+    None => []
+  }
+  Ok((bms, visits, deletes, self_incog))
 }
 
 ///| Restores raw pending pins JSON (validates `device_id`).
@@ -1217,10 +1614,16 @@ pub fn MobileSyncStore::restore_pending_pins_envelope(self : MobileSyncStore, ra
   let dev = zan_sync_core::j_get_str(fields, "device_id").unwrap_or("")
   if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
   let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
-  let (bms, visits, deletes) = decode_envelope_aux_mutations(fields)?
+  let (bms, visits, deletes, self_incog) = decode_envelope_aux_mutations(fields)?
+  let next_si : Map[String, Int64] = Map::new()
+  for pair in self_incog {
+    next_si.set(pair.0, pair.1)
+    self.global_incog_ids.set(pair.0, true)
+  }
+  self.self_incog_spaces = next_si
   let n = self.restore_pending_pins_json(json::stringify(sdoc_val))?
   self.local_pending_bookmarks = bms
-  self.local_pending_history_visits = visits
+  self.local_pending_history_visits = self.merge_pending_history_visits(visits, [])
   self.local_pending_history_deletes = deletes
   Ok(n)
 }
@@ -1263,7 +1666,12 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
   let dev = zan_sync_core::j_get_str(fields, "device_id").unwrap_or("")
   if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
   let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
-  let (disk_bms, disk_visits, disk_deletes) = decode_envelope_aux_mutations(fields)?
+  let (disk_bms, disk_visits, disk_deletes, disk_self_incog) = decode_envelope_aux_mutations(fields)?
+  for pair in disk_self_incog {
+    let prev = self.self_incog_spaces.get(pair.0).unwrap_or(-1L)
+    if pair.1 > prev { self.self_incog_spaces.set(pair.0, pair.1) }
+    self.global_incog_ids.set(pair.0, true)
+  }
   let sdoc_raw = json::stringify(sdoc_val)
   let doc = zan_sync_core::parse_spaces_doc(sdoc_raw)?
   validate_spaces_doc_lww_invariants(doc)?
@@ -1278,9 +1686,10 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
     let mem_bdoc = zan_sync_core::BookmarksDoc::{ ..zan_sync_core::empty_bookmarks_doc(), bookmarks: enriched_mem_bms }
     self.local_pending_bookmarks = zan_sync_core::merge_bookmarks_docs([(self.device_id, disk_bdoc), (self.device_id, mem_bdoc)]).bookmarks
   }
-  if !disk_visits.is_empty() { self.local_pending_history_visits = merge_history_visits_dedup(disk_visits, self.local_pending_history_visits) }
+  if !disk_visits.is_empty() { self.local_pending_history_visits = self.merge_pending_history_visits(disk_visits, self.local_pending_history_visits) }
   if !disk_deletes.is_empty() { self.local_pending_history_deletes = merge_history_deletes_dedup(disk_deletes, self.local_pending_history_deletes) }
   self.advance_seq_past_pins(self.local_pending_pins)
+  self.advance_seq_past_visits(self.local_pending_history_visits)
   self.reproject()
   Ok(self.local_pending_pins.length())
 }
@@ -1306,6 +1715,8 @@ pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {
 pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
   let (st, empty_view) = clear_sync_session(self.view)
   self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new()
+  self.global_incog_ids = Map::new()
+  self.self_incog_spaces = Map::new()
   self.local_pending_pins = []; self.local_pending_bookmarks = []
   self.local_pending_history_visits = []; self.local_pending_history_deletes = []
   self.other_devices = []; self.visit_buckets = Map::new(); self.delete_buckets = Map::new()

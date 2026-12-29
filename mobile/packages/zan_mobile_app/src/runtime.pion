@@ -78,6 +78,7 @@ pub struct SyncRequest {
   pub pending_bookmarks_json : String
   pub pending_history_visits_json : String
   pub pending_history_deletes_json : String
+  pub self_incognito_spaces_json : String
   pub history_cursors_json : String
   pub now_ms : Int64
 }
@@ -103,6 +104,8 @@ pub struct SyncDonePayload {
   pub uploaded_bookmark_sigs_json : String
   pub uploaded_visit_ids_json : String
   pub uploaded_delete_keys_json : String
+  pub incognito_space_ids_json : String
+  pub self_incognito_spaces_json : String
   pub history_cursors_json : String
 }
 
@@ -217,6 +220,8 @@ pub fn encode_sync_done_payload(worker_gen : Int, epoch : Int, sync_seq : Int, o
   for k in out.uploaded_visit_ids { v_id_arr.push(json::JsonValue::JStr(k)) }
   let d_key_arr : Array[json::JsonValue] = []
   for k in out.uploaded_delete_keys { d_key_arr.push(json::JsonValue::JStr(k)) }
+  let incog_arr : Array[json::JsonValue] = []
+  for k in out.incognito_space_ids { incog_arr.push(json::JsonValue::JStr(k)) }
   SyncDonePayload::{
     worker_gen, session_epoch: epoch, sync_seq, synced_at_ms: out.synced_at_ms,
     remote_spaces_json: json::stringify(json::JsonValue::JArr(sp_arr)),
@@ -229,6 +234,8 @@ pub fn encode_sync_done_payload(worker_gen : Int, epoch : Int, sync_seq : Int, o
     uploaded_bookmark_sigs_json: json::stringify(json::JsonValue::JArr(bm_sig_arr)),
     uploaded_visit_ids_json: json::stringify(json::JsonValue::JArr(v_id_arr)),
     uploaded_delete_keys_json: json::stringify(json::JsonValue::JArr(d_key_arr)),
+    incognito_space_ids_json: json::stringify(json::JsonValue::JArr(incog_arr)),
+    self_incognito_spaces_json: mobile_core::encode_self_incognito_spaces_pairs(out.self_incognito_spaces),
     history_cursors_json: encode_cursors_json(out.history_cursors),
   }
 }
@@ -253,7 +260,7 @@ fn decode_str_list(raw : String, ctx : String) -> Result[Array[String], String] 
   Ok(out)
 }
 
-fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[(String, zan_sync_core::BookmarksDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Array[(String, String)], Array[String], Array[String], Map[String, (String, Int64)]), String] {
+fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[(String, zan_sync_core::BookmarksDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Array[(String, String)], Array[String], Array[String], Array[String], Array[(String, Int64)], Map[String, (String, Int64)]), String] {
   let r_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
   for it in parse_jarr(p.remote_spaces_json, "remote_spaces")? {
     guard it is json::JsonValue::JArr(a) && a.length() == 2 && a[0] is json::JsonValue::JStr(id) else { return Err("bad remote_spaces") }
@@ -292,7 +299,9 @@ fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_s
   let u_bm_sigs = decode_str_pairs(p.uploaded_bookmark_sigs_json, "bm_sigs")?
   let u_vids = decode_str_list(p.uploaded_visit_ids_json, "visit_ids")?
   let u_dkeys = decode_str_list(p.uploaded_delete_keys_json, "delete_keys")?
-  Ok((r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_bm_sigs, u_vids, u_dkeys, decode_cursors_json(p.history_cursors_json)?))
+  let incog_ids = decode_str_list(p.incognito_space_ids_json, "incognito_space_ids")?
+  let self_incog = mobile_core::decode_self_incognito_spaces_pairs(p.self_incognito_spaces_json)?
+  Ok((r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, decode_cursors_json(p.history_cursors_json)?))
 }
 
 pub struct SyncWorkerGuard {
@@ -618,6 +627,7 @@ pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, n
     pending_bookmarks_json: self.store.encode_pending_bookmarks_json(),
     pending_history_visits_json: self.store.encode_pending_history_visits_json(),
     pending_history_deletes_json: self.store.encode_pending_history_deletes_json(),
+    self_incognito_spaces_json: self.store.encode_self_incognito_spaces_json(),
     history_cursors_json: encode_cursors_json(self.history_cursors), now_ms,
   }
   self.store.ui_state = mobile_core::SyncUiState::Syncing
@@ -677,7 +687,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
     }
     SyncDone(p) => {
       if p.session_epoch != self.session_epoch || p.sync_seq <= self.last_event_seq { return SyncApplyOutcome::Ignored }
-      let (r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_bm_sigs, u_vids, u_dkeys, n_cur) = match decode_sync_done_payload(p) {
+      let (r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, n_cur) = match decode_sync_done_payload(p) {
         Ok(v) => v
         Err(e) => {
           if p.sync_seq <= self.store.last_sync_seq() { return SyncApplyOutcome::Ignored }
@@ -694,6 +704,8 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
         history_visit_buckets=v_b, history_delete_buckets=d_b, active_history_paths=Some(a_paths),
         uploaded_pin_sigs=u_sigs, uploaded_bookmark_sigs=u_bm_sigs,
         uploaded_visit_ids=u_vids, uploaded_delete_keys=u_dkeys,
+        incognito_space_ids=incog_ids,
+        self_incognito_spaces=self_incog,
         synced_at_ms=p.synced_at_ms, sync_seq=p.sync_seq,
       ) { return SyncApplyOutcome::Ignored }
       self.last_event_seq = p.sync_seq
