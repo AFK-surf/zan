@@ -425,6 +425,161 @@ void TestMatchesUndoReceiptStamp() {
   CHECK(!zan::MatchesUndoReceiptStamp(after_evict, t1));
 }
 
+void TestResolveOrMintReplacementInBucket() {
+  struct TestEntry {
+    TestEntry(std::string id, std::string u, std::string sp, std::string fld)
+        : new_id(std::move(id)),
+          url(std::move(u)),
+          persist_space(std::move(sp)),
+          folder_id(std::move(fld)) {}
+    std::string new_id;
+    std::string url;
+    std::string persist_space;
+    std::string folder_id;
+    uint64_t confirmed_ver = 0;
+  };
+  auto make_minter = []() {
+    int seq = 0;
+    return [seq]() mutable { return "R" + std::to_string(++seq); };
+  };
+
+  // 1. Interleaved A(F) / B(G) / C(F) and A(F) / C(F) / B(G) produce 2 IDs.
+  for (const auto& seq_folders : {
+           std::vector<std::string>{"F", "G", "F"},
+           std::vector<std::string>{"F", "F", "G"},
+       }) {
+    std::vector<TestEntry> bucket;
+    auto mint = make_minter();
+    std::vector<std::string> ids;
+    for (const std::string& fld : seq_folders) {
+      ids.push_back(zan::ResolveOrMintReplacementInBucket(
+          bucket, "https://x.test/", "sp1", fld,
+          [](const std::string&) { return true; },
+          [](const std::string&) { return false; }, mint));
+    }
+    std::set<std::string> uniq(ids.begin(), ids.end());
+    CHECK(uniq.size() == 2);
+    if (seq_folders[1] == "G") {
+      CHECK(ids[0] == ids[2] && ids[0] != ids[1]);
+    } else {
+      CHECK(ids[0] == ids[1] && ids[0] != ids[2]);
+    }
+  }
+
+  // 2. Non-empty initial slot X->R(G) encountering F/G and G/F reuses R(G) and
+  // mints only S for F.
+  for (const auto& order : {
+           std::vector<std::string>{"F", "G"},
+           std::vector<std::string>{"G", "F"},
+       }) {
+    std::vector<TestEntry> bucket;
+    bucket.emplace_back("R_G", "https://x.test/", "sp1", "G");
+    auto mint = make_minter();
+    std::map<std::string, std::string> out;
+    for (const std::string& fld : order) {
+      out[fld] = zan::ResolveOrMintReplacementInBucket(
+          bucket, "https://x.test/", "sp1", fld,
+          [](const std::string&) { return true; },
+          [](const std::string&) { return false; }, mint);
+    }
+    CHECK(out["G"] == "R_G");
+    CHECK(out["F"] == "R1");
+  }
+
+  // 3. Cross-batch X->R(G) -> batch 2 F -> batch 3 G still reuses R(G).
+  {
+    std::vector<TestEntry> bucket;
+    auto mint = make_minter();
+    const std::string rg = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "G",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    const std::string sf = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    const std::string rg2 = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "G",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    CHECK(rg2 == rg && sf != rg);
+  }
+
+  // 4. Local occupation conflict returns private ID U without overwriting
+  // shared slot R; another unoccupied F window still gets R.
+  {
+    std::vector<TestEntry> bucket;
+    auto mint = make_minter();
+    const std::string r_shared = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    const std::string u_priv = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F",
+        [](const std::string&) { return true; },
+        [&](const std::string& c) { return c == r_shared; }, mint);
+    const std::string r_other = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    CHECK(u_priv != r_shared);
+    CHECK(r_other == r_shared);
+  }
+
+  // 5. Dead entry (!is_live_or_busy) is replaced with R2 (confirmed_ver=0) and
+  // moved to MRU back.
+  {
+    std::vector<TestEntry> bucket;
+    bucket.emplace_back("R_OLD", "https://x.test/", "sp1", "F");
+    bucket.back().confirmed_ver = 99;
+    bucket.emplace_back("R_G", "https://x.test/", "sp1", "G");
+    auto mint = make_minter();
+    const std::string r2 = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F",
+        [](const std::string& c) { return c != "R_OLD"; },
+        [](const std::string&) { return false; }, mint);
+    CHECK(r2 == "R1");
+    CHECK(bucket.size() == 2);
+    CHECK(bucket.back().new_id == r2 && bucket.back().confirmed_ver == 0);
+  }
+
+  // 6. Per-key LRU cap of 16 evicts least-recently-used while preserving a
+  // previously touched older entry.
+  {
+    std::vector<TestEntry> bucket;
+    auto mint = make_minter();
+    std::vector<std::string> minted;
+    for (int i = 0; i < 16; ++i) {
+      minted.push_back(zan::ResolveOrMintReplacementInBucket(
+          bucket, "https://x.test/", "sp1", "F" + std::to_string(i),
+          [](const std::string&) { return true; },
+          [](const std::string&) { return false; }, mint));
+    }
+    CHECK(bucket.size() == 16);
+    // Touch F0 so F1 becomes the LRU entry.
+    const std::string f0_again = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F0",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    CHECK(f0_again == minted[0]);
+    // Insert 17th entry F16 -> evicts F1, keeps F0.
+    (void)zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F16",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    CHECK(bucket.size() == 16);
+    CHECK(zan::ResolveOrMintReplacementInBucket(
+              bucket, "https://x.test/", "sp1", "F0",
+              [](const std::string&) { return true; },
+              [](const std::string&) { return false; }, mint) == minted[0]);
+    const std::string f1_new = zan::ResolveOrMintReplacementInBucket(
+        bucket, "https://x.test/", "sp1", "F1",
+        [](const std::string&) { return true; },
+        [](const std::string&) { return false; }, mint);
+    CHECK(f1_new != minted[1]);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +587,7 @@ int main() {
   TestBgReadCoalescer();
   TestReconcilerAndUndoTrackerInterleavings();
   TestMatchesUndoReceiptStamp();
+  TestResolveOrMintReplacementInBucket();
   std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
   return 0;
 }
