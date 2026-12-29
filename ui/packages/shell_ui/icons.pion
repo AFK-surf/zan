@@ -12,9 +12,14 @@ import "paint"
 import "view"
 
 pub let ICON_SIDEBAR : String = "panel-left"
-pub let ICON_BACK : String = "chevron-left"
-pub let ICON_FORWARD : String = "chevron-right"
-pub let ICON_RELOAD : String = "refresh"
+///| The page's history and its Reload (the sidebar's top row, the toolbar, a pane's header, Little Zan's bar, and the
+///| menu rows of the same commands): arrows, as the page menu's Back and Forward. A panel's own way back and a pager's
+///| ends are chevrons (ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT); what is fetched again that is no page (an update, a
+///| sync, a live folder) is ICON_REFRESH.
+pub let ICON_BACK : String = "arrow-left"
+pub let ICON_FORWARD : String = "arrow-right"
+pub let ICON_RELOAD : String = "rotate-cw"
+pub let ICON_REFRESH : String = "refresh"
 pub let ICON_LOCK : String = "lock"
 pub let ICON_SHIELD : String = "shield"
 pub let ICON_SEARCH : String = "search"
@@ -33,6 +38,7 @@ pub let ICON_CLOSE : String = "close"
 pub let ICON_PLUS : String = "plus"
 pub let ICON_FOLDER : String = "folder"
 pub let ICON_CHEVRON_DOWN : String = "chevron-down"
+pub let ICON_CHEVRON_LEFT : String = "chevron-left"
 pub let ICON_CHEVRON_RIGHT : String = "chevron-right"
 pub let ICON_PLAY : String = "play"
 pub let ICON_PAUSE : String = "pause"
@@ -106,7 +112,7 @@ pub fn shell_icon_names() -> Array[String] {
     "layout-grid", "link", "list", "lock", "lock-filled", "menu", "map-pin", "mic", "moon", "moon-filled", "more-horizontal",
     "paintbrush-round", "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen",
     "picture-in-picture", "pin", "pin-filled", "play", "plus", "puzzle", "puzzle-square",
-    "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
+    "refresh", "rotate-cw", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
     "sidebar-filled", "sliders", "split", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
     "trash", "undo", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
     "zap-filled", "heart-filled", "bell-filled", "home-filled", "sun-filled", "mail-filled", "chat-filled",
@@ -184,36 +190,97 @@ fn shell_icon_stand_in(name : String) -> Option[String] {
   else if name == ICON_PROFILE { Some("user") }
   else if name == ICON_THEME { Some("palette") }
   else if name == ICON_EXTENSION_ROW { Some("layout-grid") }
+  else if name == ICON_RELOAD { Some(ICON_REFRESH) }
   else { None }
 }
 
-///| Renders a crisp vector icon with reactive color.
+///| Which way a glyph points along the row: -1 to its start (Back), 1 to its end (Forward), 0 for one that points
+///| neither way. What it leans by while its button is pressed (ShellLean).
+pub fn shell_icon_heading(name : String) -> Double {
+  if name == ICON_BACK { -1.0 } else if name == ICON_FORWARD { 1.0 } else { 0.0 }
+}
+
+///| Whether a glyph turns under a press (Reload's: ShellSpin), which the glyph a button shows in its place (Stop's cross)
+///| does not.
+pub fn shell_icon_turns(name : String) -> Bool {
+  name == ICON_RELOAD
+}
+
+///| How far across the outlines of `shapes` reach, their pen aside.
+fn shell_icon_reach(shapes : Array[paint::Shape]) -> Double {
+  let mut left = 1.0e9
+  let mut right = -1.0e9
+  for shape in shapes {
+    for outline in shape.outlines {
+      let mut i = 0
+      while i + 1 < outline.0.length() {
+        left = ui::dmin(left, outline.0[i])
+        right = ui::dmax(right, outline.0[i])
+        i += 2
+      }
+    }
+  }
+  ui::dmax(0.0, right - left)
+}
+
+///| The outlines of a navigation button's glyph: `shell_icon_shapes`', and one that points (Back's, Forward's arrow)
+///| grown about the square's middle until it reaches as far across as Reload's beside it. (A pack may frame its arrows
+///| smaller than its circles: invar-icons' in 15 of its 24 units, the circle in 21, so at one size the arrows read
+///| small.) Only the outline grows: the pen stays the one every glyph of this size is drawn with, so the arrow is larger
+///| and no heavier than its neighbours.
+pub fn shell_nav_icon_shapes(
+  name : String,
+  size : Double,
+  ink : Int64,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+) -> Array[paint::Shape] {
+  let shapes = shell_icon_shapes(name, size, ink, weight=weight)
+  if shell_icon_heading(name) == 0.0 {
+    return shapes
+  }
+  let reach = shell_icon_reach(shapes)
+  let wanted = shell_icon_reach(shell_icon_shapes(ICON_RELOAD, size, ink, weight=weight))
+  if !(reach > 0.0) || reach >= wanted {
+    return shapes
+  }
+  let grown = wanted / reach
+  let mid = size * 0.5
+  let out : Array[paint::Shape] = []
+  for shape in shapes {
+    let outlines : Array[(Array[Double], Bool)] = []
+    for outline in shape.outlines {
+      let points : Array[Double] = []
+      for at in outline.0 {
+        points.push(mid + (at - mid) * grown)
+      }
+      outlines.push((points, outline.1))
+    }
+    out.push(paint::Shape::{ ..shape, outlines: outlines })
+  }
+  out
+}
+
+///| Renders a crisp vector icon with reactive color. `nav`: as a navigation button draws it (`shell_nav_icon_shapes`).
 pub fn shell_icon(
   parent : view::View,
   name : String,
   size~ : Double = IC_MD,
   color_by~ : () -> Int64,
   weight~ : icons::IconWeight = icons::IconWeight::Regular,
+  nav~ : Bool = false,
   loc~ : String = "",
 ) -> view::View {
-  parent.box(loc=loc, fn(node : view::View) -> Unit {
-    let _ = node
-    .width(view::Live::Is(Some(size)))
-    .height(view::Live::Is(Some(size)))
-    .shrink(view::Live::Is(0.0))
-    .points(view::Live::Is(false))
-    .shapes(view::Live::Is(shell_icon_shapes(name, size, 0x01010100L, weight=weight)))
-    .tint(view::Live::By(color_by), loc=loc)
-  })
+  shell_icon_by(parent, fn() { name }, size=size, color_by=color_by, weight=weight, nav=nav, loc=loc)
 }
 
-///| Renders a crisp vector icon with both reactive name and reactive color.
+///| Renders a crisp vector icon with both reactive name and reactive color. `nav`: as `shell_icon`'s.
 pub fn shell_icon_by(
   parent : view::View,
   name_by : () -> String,
   size~ : Double = IC_MD,
   color_by~ : () -> Int64,
   weight~ : icons::IconWeight = icons::IconWeight::Regular,
+  nav~ : Bool = false,
   loc~ : String = "",
 ) -> view::View {
   parent.box(loc=loc, fn(node : view::View) -> Unit {
@@ -222,7 +289,13 @@ pub fn shell_icon_by(
     .height(view::Live::Is(Some(size)))
     .shrink(view::Live::Is(0.0))
     .points(view::Live::Is(false))
-    .shapes(view::Live::By(fn() { shell_icon_shapes(name_by(), size, 0x01010100L, weight=weight) }))
+    .shapes(view::Live::By(fn() {
+      if nav {
+        shell_nav_icon_shapes(name_by(), size, 0x01010100L, weight=weight)
+      } else {
+        shell_icon_shapes(name_by(), size, 0x01010100L, weight=weight)
+      }
+    }))
     .tint(view::Live::By(color_by), loc=loc)
   })
 }

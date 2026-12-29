@@ -136,7 +136,7 @@ fn build_app_menu_cards(
 
                 panel.show(ready, at_once=true, fn(u : view::View) -> Unit {
                   let _ = u.gap(view::Live::Is(CTX_ROW_GAP))
-                  watch_other(sidebar_menu_item(menu, u, fn() { if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" } }, fn() { shell_ui::ICON_RELOAD }, fn() { close_action(); store.request_restart_to_update() },
+                  watch_other(sidebar_menu_item(menu, u, fn() { if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" } }, fn() { shell_ui::ICON_REFRESH }, fn() { close_action(); store.request_restart_to_update() },
                     icon_ink=Some(fn(ic) { zan_menu_mark_ink(zan_menu_hue_ctx.get(ic), lg::is_dark_in(ic)) }))) |> ignore
                   sidebar_ctx_divider(u)
                 })
@@ -259,7 +259,7 @@ fn build_app_menu_cards(
             settings_page_open(action_store(), shell_ui::SETTINGS_TAB_SHORTCUTS, ov_scope="shortcuts")
           }) |> ignore
           panel.show(fn() { !ready() }, at_once=true, fn(c : view::View) -> Unit {
-            sidebar_menu_item(menu, c, fn() { "Check for Updates" }, fn() { shell_ui::ICON_RELOAD }, fn() {
+            sidebar_menu_item(menu, c, fn() { "Check for Updates" }, fn() { shell_ui::ICON_REFRESH }, fn() {
               close_action()
               (store.invoke)("checkForUpdates", "{}")
               (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))

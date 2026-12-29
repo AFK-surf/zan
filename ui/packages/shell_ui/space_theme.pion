@@ -1980,7 +1980,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
             swipe_flipped.v = true
           }
         })
-        st_icon_btn(row, "Previous Themes", ICON_BACK, dark, fn() { page.set(page.untracked() - 1) }, disabled=fn() { page.get() <= 0 })
+        st_icon_btn(row, "Previous Themes", ICON_CHEVRON_LEFT, dark, fn() { page.set(page.untracked() - 1) }, disabled=fn() { page.get() <= 0 })
         let _ = row.box(fn(sw : view::View) -> Unit {
           let _ = sw.row(true).lines_up(Some(view::Along::Middle))
           for k in 0..<ST_PER_PAGE {
@@ -2024,7 +2024,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
             })
           }
         })
-        st_icon_btn(row, "More Themes", ICON_FORWARD, dark, fn() { page.set(page.untracked() + 1) }, disabled=fn() { page.get() >= pages - 1 })
+        st_icon_btn(row, "More Themes", ICON_CHEVRON_RIGHT, dark, fn() { page.set(page.untracked() + 1) }, disabled=fn() { page.get() >= pages - 1 })
       })
       // 3. Intensity (the wave) and grain (the dial).
       let _ = panel.box(fn(row : view::View) -> Unit {

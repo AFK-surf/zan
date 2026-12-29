@@ -512,13 +512,16 @@ pub fn shell_frame_icon_btn(
     Some(f) => f
     None => fn() { icon_name }
   }
+  // (a glyph that points leans under the hand, Reload's turns under it: ShellLean, ShellSpin)
+  let lean = ShellLean::new()
   // `disabled` goes to headless: a disabled button takes no press and no focus and is read out as disabled.
   let v = headless::button(
     parent,
     label_now,
-    fn(_e) -> Unit { on_press() },
+    fn(_e) -> Unit { lean.sent(); on_press() },
     disabled=disabled,
     fn(b : view::View, btn : headless::Button) -> Unit {
+      let held = fn() { btn.pressed() && !disabled() }
       let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
       let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
       let _ = b
@@ -547,12 +550,13 @@ pub fn shell_frame_icon_btn(
         .points(view::Live::Is(false))
         .center()
         .ground(view::Live::By(fn() { shell_state_wash(model.dark(), hover_t(), act_t()) }))
-        shell_press(face, fn() { btn.pressed() && !disabled() })
+        shell_press(face, held)
         shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
         let glyph = shell_icon_by(
           face,
           icon_now,
           size=IC_MD,
+          nav=true,
           color_by=fn() {
             let d = model.dark()
             if disabled() {
@@ -562,8 +566,9 @@ pub fn shell_frame_icon_btn(
             }
           },
         )
+        lean.on(glyph, signals::untracked(icon_now), IC_MD, held)
         match spin {
-          Some(sp) => sp.on(glyph)
+          Some(sp) => sp.on(glyph, pressed=fn() { held() && shell_icon_turns(icon_now()) })
           None => ()
         }
       })
@@ -1183,46 +1188,118 @@ pub fn shell_turns_open(glyph : view::View, open : () -> Bool) -> Unit {
   glyph.turn(view::Live::By(fn() { MO_TURN_OPEN * way.shown(glyph) })) |> ignore
 }
 
-///| How long a pressed Reload's glyph takes for its one turn, and the curve it turns on (under way within a frame or two
-///| of the press, the bulk in the middle, a long settle: cubic-bezier(0.3, 0, 0.2, 1)).
-pub let MO_SPIN_MS : Double = 450.0
+///| About how long a pressed Reload's glyph takes to land from its one turn (a turn and a half at most, half as long
+///| again).
+pub let MO_SPIN_MS : Double = 500.0
 
-pub fn shell_ease_spin() -> (Double) -> Double {
-  motion::cubic_bezier(0.3, 0.0, 0.2, 1.0)
+///| How far a pressed Reload's glyph turns on under the hand before it is let go (an eighth of a turn, MO_TURN_OPEN's),
+///| and how far a pressed glyph that points leans the way it points, as a share of its size (an eighth: 2pt of 16).
+pub let MO_SPIN_WIND : Double = 0.125
+pub let MO_LEAN : Double = 0.125
+
+///| How fast a glyph that points is sent the way it points as its button's press is done before it has leaned at all (a
+///| tap, a key: no hold seen), in leans a second: out most of its lean and back on `shell_spring_turn`. One let go part
+///| of the way out is sent on by as much as is left of it, one held all the way by nothing.
+let MO_LEAN_KICK : Double = 60.0
+
+///| The spring a glyph goes under the hand on as its button is pressed: there in ~70ms and no further (it is held
+///| there), from where it is and as fast as it goes if told mid-way. `threshold`: what it rests within, in what it moves.
+pub fn shell_spring_held(threshold~ : Double = 0.004) -> motion::Spec {
+  motion::spring(ratio=1.0, stiffness=3000.0, threshold=threshold)
+}
+
+///| The spring it comes back on as a press is called off (let go off the button, the button disabled under the hand):
+///| as far back in as long as `shell_spring_turn`, nothing past it (nothing happened).
+pub fn shell_spring_called_off(threshold~ : Double = 0.004) -> motion::Spec {
+  motion::spring(ratio=1.0, stiffness=1300.0, threshold=threshold)
+}
+
+///| The spring a let-go Reload goes round on: off at once from where the hand turned it to and as fast as it goes, the
+///| bulk of the turn in its first quarter second, landed by MO_SPIN_MS with nothing past upright. `turns`: how far it
+///| has to go; further than one, as much softer, so no turn is faster than one press's.
+pub fn shell_spring_spin(turns : Double) -> motion::Spec {
+  let far = dmath::max(1.0, turns)
+  motion::spring(ratio=1.0, stiffness=256.0 / (far * far), threshold=0.002)
 }
 
 ///| A glyph that turns once clockwise as its button is pressed (Reload), still once it lands: the frame asks for nothing
-///| at rest. A press mid-way sets it on to the next whole turn at least half a turn on (at most a turn and a half), over
-///| MO_SPIN_MS a turn: presses as fast as a person makes them never turn it faster than one press does, nor keep it
-///| going more than a turn and a half past the last. `turning` (followed): it is on its way, so a button that changes
-///| what it does in place (Reload / Stop) can keep what it showed till the turn lands; `cancel`: upright and still at
-///| once (what it turned for is no longer shown: another tab). Reduced motion: no turn, and one on its way lands at once.
+///| at rest. It follows the hand (`on`'s `pressed`): pressed, it turns MO_SPIN_WIND on and is held there
+///| (`shell_spring_held`); let go with the press done (`spin`), it goes on round from where it is to the next whole
+///| turn (`shell_spring_spin`), never back to upright first; let go with the press called off, it comes back upright
+///| (`shell_spring_called_off`) and turns no further. A press done with no hold seen (a tap, a key) turns it from where
+///| it is. A press mid-way sets it on to the next whole turn at least half a turn on (at most a turn and a half): presses
+///| as fast as a person makes them never turn it faster than one press does, nor keep it going more than a turn and a
+///| half past the last. `turning` (followed): it is off upright, held or on its way, so a button that changes what it
+///| does in place (Reload / Stop) can keep what it showed till the turn lands; `cancel`: upright and still at once (what
+///| it turned for is no longer shown: another tab). Reduced motion: no turn, and one on its way lands at once.
+///| A turn or a hold is its glyph's own: as that glyph is let go (its button no longer built: no room for it, another
+///| bar showing) it is upright, still and bound to nothing, so the button built again starts as one never pressed and
+///| does what it shows (a hand let go after the button went is never heard of).
+///| It holds its glyph and nothing its button's builder made (no closure of theirs: they read `turning`, and it kept by
+///| them would keep them).
 pub struct ShellSpin {
   priv way : motion::NodeWay
   priv mut glyph : Option[view::View]
+  priv wound : signals::Signal[Bool]
+  /// Which binding its glyph is (ShellSpin::on's count): what a glyph let go checks it still is before it unbinds.
+  priv mut bound : Int
 }
 
 pub fn ShellSpin::new() -> ShellSpin {
-  ShellSpin::{ way: motion::NodeWay::new(0.0), glyph: None }
+  ShellSpin::{ way: motion::NodeWay::new(0.0), glyph: None, wound: signals::signal(false), bound: 0 }
 }
 
-///| Turns `glyph` with it (by what is left of its last whole turn: upright, exactly, at rest).
-pub fn ShellSpin::on(self : ShellSpin, glyph : view::View) -> Unit {
+///| Turns `glyph` with it (by what is left of its last whole turn: upright, exactly, at rest), and under the hand while
+///| `pressed` holds (its button's press as shown, not disabled, and showing the glyph that turns: `shell_icon_turns`,
+///| so Stop's cross is never turned).
+pub fn ShellSpin::on(self : ShellSpin, glyph : view::View, pressed? : () -> Bool) -> Unit {
+  // (a glyph bound over another still there starts upright too: what was turned or held was the other's)
+  if self.glyph is Some(_) { self.cancel() }
   self.glyph = Some(glyph)
+  self.bound += 1
+  let mine = self.bound
+  glyph.owns(fn() {
+    // (not one let go after the next was bound: that one's turn is its own)
+    if self.bound == mine {
+      self.cancel()
+      self.glyph = None
+    }
+  }) |> ignore
   glyph.reacts(ui::reduced_motion, fn(reduced : Bool) -> Unit { if reduced { self.cancel() } }, at_start=false)
+  match pressed {
+    Some(down) =>
+      glyph.reacts(down, fn(on : Bool) -> Unit {
+        if ui::reduced_motion() { return }
+        let at = glyph.cause_at()
+        if on {
+          // (on its way round already: the press mid-way is its own turn once it is done, nothing held back for it)
+          if self.way.goes_at(at) && self.way.target() > self.way.value_at(at) {
+            return
+          }
+          self.wound.set(true)
+          self.way.go(glyph, self.way.value_at(at).floor() + MO_SPIN_WIND, shell_spring_held(threshold=0.0005))
+        } else if self.wound.untracked() {
+          // (let go with no press done: back upright, the way it came)
+          self.wound.set(false)
+          self.way.go(glyph, self.way.target().floor(), shell_spring_called_off(threshold=0.0005))
+        }
+      }, at_start=false)
+    None => ()
+  }
   glyph.turn(view::Live::By(fn() {
     let v = self.way.shown(glyph)
     6.283185307179586 * (v - v.floor())
   })) |> ignore
 }
 
-///| On to the next whole turn at least half a turn from where it is.
+///| On to the next whole turn at least half a turn from where it is, as fast as it goes there.
 pub fn ShellSpin::spin(self : ShellSpin) -> Unit {
   match self.glyph {
     Some(g) if g.alive() && !ui::reduced_motion() => {
       let now = self.way.value_at(g.cause_at())
       let to = (now + 0.5).floor() + 1.0
-      self.way.go(g, to, shell_spec(MO_SPIN_MS * (to - now), ease=shell_ease_spin()))
+      if self.wound.untracked() { self.wound.set(false) }
+      self.way.go(g, to, shell_spring_spin(to - now))
     }
     _ => ()
   }
@@ -1230,14 +1307,78 @@ pub fn ShellSpin::spin(self : ShellSpin) -> Unit {
 
 ///| Upright and still at once.
 pub fn ShellSpin::cancel(self : ShellSpin) -> Unit {
+  if self.wound.untracked() { self.wound.set(false) }
   self.way.put(0.0)
 }
 
-///| Whether its glyph is on its way round (followed: told as a turn is said and as it lands).
+///| Whether its glyph is off upright, held under the hand or on its way round (followed: told as a turn is said and as
+///| it lands).
 pub fn ShellSpin::turning(self : ShellSpin) -> Bool {
+  let wound = self.wound.get()
   match self.glyph {
-    Some(g) => self.way.goes(g)
+    Some(g) => wound || self.way.goes(g)
     None => false
+  }
+}
+
+///| A glyph that points (Back, Forward: `shell_icon_heading`) and follows the hand: pressed, it leans MO_LEAN of its
+///| size the way it points and is held there (`shell_spring_held`); let go with the press done (`sent`), it springs
+///| back a whisker past where it rests (`shell_spring_turn`); let go with the press called off, it comes back with
+///| nothing past (`shell_spring_called_off`). A press done before it has leaned (a tap, a key) sends it out and back
+///| once (MO_LEAN_KICK). Each from where it is and as fast as it goes. Where it is drawn only (`View::drawn_off`):
+///| nothing laid out again, nothing asked for at rest. Reduced motion: it stays where it rests, and one leaning as
+///| motion is reduced is back there at once.
+pub struct ShellLean {
+  priv way : motion::NodeWay
+  priv mut glyph : Option[view::View]
+  priv mut held : Bool
+  priv mut done : Bool
+}
+
+pub fn ShellLean::new() -> ShellLean {
+  ShellLean::{ way: motion::NodeWay::new(0.0), glyph: None, held: false, done: false }
+}
+
+///| `glyph` (drawn `size` across, showing icon `name` for good) leans with it while `pressed` holds (its button's press
+///| as shown, and not disabled). A glyph that points neither way is left as it is, nothing bound to it.
+pub fn ShellLean::on(self : ShellLean, glyph : view::View, name : String, size : Double, pressed : () -> Bool) -> Unit {
+  let reach = shell_icon_heading(name) * MO_LEAN * size
+  if reach == 0.0 { return }
+  self.glyph = Some(glyph)
+  glyph.reacts(pressed, fn(on : Bool) -> Unit {
+    self.held = on
+    let done = self.done
+    self.done = false
+    if ui::reduced_motion() {
+      self.way.put(0.0)
+    } else if on {
+      self.way.go(glyph, 1.0, shell_spring_held())
+    } else {
+      self.lets_go(glyph, done)
+    }
+  }, at_start=false)
+  glyph.reacts(ui::reduced_motion, fn(reduced : Bool) -> Unit { if reduced { self.way.put(0.0) } }, at_start=false)
+  glyph.drawn_off(view::Live::By(fn() { (reach * self.way.shown(glyph), 0.0) }), exact=true) |> ignore
+}
+
+///| Back to where it rests: sprung back as a press done (sent on first by what is left of its lean), eased back as one
+///| called off.
+fn ShellLean::lets_go(self : ShellLean, glyph : view::View, done : Bool) -> Unit {
+  if done {
+    let at = glyph.cause_at()
+    let left = 1.0 - dmath::clamp(self.way.value_at(at), 0.0, 1.0)
+    self.way.go(glyph, 0.0, shell_spring_turn(), velocity=self.way.velocity_at(at) + MO_LEAN_KICK * left)
+  } else {
+    self.way.go(glyph, 0.0, shell_spring_called_off())
+  }
+}
+
+///| Its button's press is done (said by the button as it runs its press): told before its letting go, that springs it
+///| back; told after, or with no hold seen at all, it is sprung back from where it is.
+pub fn ShellLean::sent(self : ShellLean) -> Unit {
+  match self.glyph {
+    Some(g) if g.alive() && !ui::reduced_motion() => if self.held { self.done = true } else { self.lets_go(g, true) }
+    _ => ()
   }
 }
 
