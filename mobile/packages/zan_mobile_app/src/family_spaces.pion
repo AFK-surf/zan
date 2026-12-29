@@ -65,13 +65,13 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
     row.reacts(fn() { s.space().is_incognito() && row.laid_size_told() is Some(_) }, fn(last) { scroll.put(if last { scroll.most() } else { 0.0 }) })
     let _ = root.box(fn(room) {
       let _ = room.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).center().points(view::Live::Is(false))
-      room.switch_by(open, fn(at, now) {
+      // (with room for it, not Incognito, and no search beside that has it, the cat over a plate; else the Space's own mark as before)
+      room.switch_by(fn() { let now = open(); (now.0, now.1, now.1 && !s.space().is_incognito() && !s.beside.get() && family_cat_fits(page, root)) }, fn(at, now) {
         if !now.1 { return }
         let hidden = s.app.space_store.v.active_space().is_incognito()
-        let _ = mobile_ui::EmptyState(
-          at, icon=family_space_icon(s.app.space_store.v.active_space().icon_key), title=fn() { "No tabs in " + s.space().title },
-          message=fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } },
-        )
+        let title = fn() { "No tabs in " + s.space().title }
+        let message = fn() { if hidden { "Pages you open here leave no history on this device." } else { "Open a page and it stays here." } }
+        if now.2 { family_cat_plate(at, s, title, message) } else { let _ = mobile_ui::EmptyState(at, icon=family_space_icon(s.app.space_store.v.active_space().icon_key), title~, message~) }
       })
     })
     // (the page's own bar, its `+` where the page has it)
@@ -142,5 +142,30 @@ fn family_ring(cell : view::View, chosen : () -> Bool) -> Unit {
   cell.show(chosen, at_once=true, fn(ring) {
     let out = Some(-mobile_tokens::sp_4)
     let _ = mobile_ui::chosen_ring(ring.over(view::Live::Is(true), edges=(out, out, out, out)).points(view::Live::Is(false)), radius=mobile_tokens::r_m + mobile_tokens::sp_4, width=2.0)
+  })
+}
+
+///| How tall an empty Space's plate stands with the room about it and its cat, where type is of its own size.
+let family_plate_room : Double = 156.0
+
+///| Whether the room between the Spaces' row and the bar holds the cat over its plate: the cat's own rise and, by the
+///| size of the page's type, the plate with room about them. On a phone held on its side it does not.
+fn family_cat_fits(page : view::View, root : view::View) -> Bool {
+  let room = page.window_h() - mobile_tokens::safe_top(root) - mobile_tokens::round_btn - family_bar_tall(page, false)
+  room >= cat_rise(family_cat_space_w) + family_plate_room * mobile_tokens::type_scale_here(page)
+}
+
+///| A Space with no tabs, where there is room: the cat over a plate that says so and what would change it.
+#render_thread
+fn family_cat_plate(at : view::View, s : FamilyState, title : () -> String, message : () -> String) -> Unit {
+  let _ = at.box(fn(col) {
+    let _ = col.align_items(view::Along::Middle).padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, 0.0)))
+    let perch = col.box(fn(perch) { let _ = perch.shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(cat_rise(family_cat_space_w)))) })
+    family_cat(perch, family_cat_space_w, fn() { s.app.shell_tab.get() == 1 && !s.space().is_incognito() && !(s.app.state_load_phase() is Loading(_)) }, fn() { 0.0 }, fn() { cat_rise(family_cat_space_w) }, s.dark, fn() { 0 }, s.cat_refused_epoch)
+    let _ = mobile_ui::Surface(col, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(plate) {
+      let _ = plate.shrink(view::Live::Is(0.0)).gap(view::Live::Is(mobile_tokens::empty_title_to_message)).pad_xy(mobile_tokens::sp_24, mobile_tokens::sp_20).max_width(view::Live::Is(Some(mobile_tokens::empty_message_w + 2.0 * mobile_tokens::sp_24)))
+      let _ = mobile_ui::Title(plate, text=title, level=3, lines=.Wrap, centered=true)
+      let _ = mobile_ui::Label(plate, text=message, style=.Subheadline, ink=.Secondary, wrap=true, centered=true)
+    })
   })
 }

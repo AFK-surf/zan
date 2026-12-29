@@ -3,6 +3,7 @@ name = "zan_mobile_app"
 version = "0.1.0"
 
 [dependencies]
+dmath = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "dmath-v0.1.1", subdir = "packages/dmath" }
 json = { std = true }
 mobile_core = { workspace = true }
 zan_sync_core = { workspace = true }

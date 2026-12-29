@@ -58,6 +58,13 @@ rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/flate"
 
 [[package]]
+name = "gpu"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "rev:32746900bf6373f126624b92f2165c15ee47a1c4"
+rev = "32746900bf6373f126624b92f2165c15ee47a1c4"
+subdir = "packages/gpu"
+
+[[package]]
 name = "halt"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:fd5440570adfc17a7ec968d4262bc093dfa6e4e2"
@@ -84,6 +91,13 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:fd5440570adfc17a7ec968d4262bc093dfa6e4e2"
 rev = "fd5440570adfc17a7ec968d4262bc093dfa6e4e2"
 subdir = "packages/host"
+
+[[package]]
+name = "host_gpu3d"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:fd5440570adfc17a7ec968d4262bc093dfa6e4e2"
+rev = "fd5440570adfc17a7ec968d4262bc093dfa6e4e2"
+subdir = "packages/host_gpu3d"
 
 [[package]]
 name = "hostapi"

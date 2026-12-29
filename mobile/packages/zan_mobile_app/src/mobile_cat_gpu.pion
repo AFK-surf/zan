@@ -1,0 +1,484 @@
+// Desktop onboarding_cat geometry, rotation and material layout. A single
+// sample at native density, with the head and wrists cached independently.
+//
+// Isolation note: kept inside `mobile/` rather than extracted into a shared package
+// with `ui/packages/zan_shell/src/onboarding_cat.pion` because `mobile/deps.env`
+// pins `INVAR_REV` independently of desktop `ui/deps.env` and this module depends
+// on `ui`/`view`/`signals`. Exit condition: extract into a shared GPU cat package
+// once desktop and mobile `INVAR_REV` pins converge.
+import "dmath"
+import "signals"
+import "ui"
+import "view"
+
+let ob_cat_msl : String = include_str("family_cat.metal")
+let cat_vertex : String = include_str("family_cat.vert")
+let cat_fragment : String = include_str("family_cat.frag")
+
+let ob_cat_half_width : Double = 1.18
+let ob_cat_top : Double = 1.6775
+let ob_cat_ledge : Double = -0.2
+let ONBOARDING_CAT_ASPECT : Double = 0.9
+
+let ob_cat_block_bytes : Int = 208
+fn ob_clamp(x : Double, lo : Double, hi : Double) -> Double {
+  dmath::max(lo, dmath::min(hi, x))
+}
+
+fn ob_ease(a : Double, b : Double, t : Double) -> Double {
+  let u = ob_clamp((t - a) / (b - a), 0.0, 1.0)
+  u * u * (3.0 - 2.0 * u)
+}
+
+fn ob_grid_index16_bytes(cols : Int, rows : Int) -> Bytes {
+  let count = cols * rows * 6
+  let b = Bytes::new(count * 2)
+  let stride = cols + 1
+  let mut off = 0
+  for r in 0..<rows {
+    for c in 0..<cols {
+      let v00 = r * stride + c
+      let v01 = (r + 1) * stride + c
+      let v10 = r * stride + c + 1
+      let v11 = (r + 1) * stride + c + 1
+      b.write_i32_le(off, v00 | (v01 << 16))
+      b.write_i32_le(off + 4, v10 | (v10 << 16))
+      b.write_i32_le(off + 8, v01 | (v11 << 16))
+      off = off + 12
+    }
+  }
+  b
+}
+
+fn ob_strand5_index16_bytes() -> Bytes {
+  // 9 u16 indices padded to 20 bytes (even i32 words)
+  let b = Bytes::new(20)
+  b.write_i32_le(0, 0 | (1 << 16))
+  b.write_i32_le(4, 2 | (2 << 16))
+  b.write_i32_le(8, 1 | (3 << 16))
+  b.write_i32_le(12, 2 | (3 << 16))
+  b.write_i32_le(16, 4)
+  b
+}
+
+fn ob_cat_block_put(b : Bytes, at : Int, v0 : Double, v1 : Double, v2 : Double, v3 : Double) -> Unit {
+  b.write_f32_le(at * 16, v0.to_float())
+  b.write_f32_le(at * 16 + 4, v1.to_float())
+  b.write_f32_le(at * 16 + 8, v2.to_float())
+  b.write_f32_le(at * 16 + 12, v3.to_float())
+}
+
+fn ob_cat_to_world(x : Double, y : Double, z : Double, cx : Double, sx : Double, cy : Double, sy : Double, cz : Double, sz : Double) -> (Double, Double, Double) {
+  let x1 = cx * x - sx * y
+  let y1 = sx * x + cx * y
+  let x2 = cy * x1 - sy * z
+  let z2 = sy * x1 + cy * z
+  let y3 = cz * y1 - sz * z2
+  let z3 = sz * y1 + cz * z2
+  (x2, y3, z3)
+}
+
+fn ob_cat_fill_rot(b : Bytes, tilt : Double, turn : Double, lift : Double) -> Unit {
+  let cx = dmath::cos(tilt)
+  let sx = dmath::sin(tilt)
+  let cy = dmath::cos(-turn)
+  let sy = dmath::sin(-turn)
+  let cz = dmath::cos(-lift)
+  let sz = dmath::sin(-lift)
+  let (c0x, c0y, c0z) = ob_cat_to_world(1.0, 0.0, 0.0, cx, sx, cy, sy, cz, sz)
+  let (c1x, c1y, c1z) = ob_cat_to_world(0.0, 1.0, 0.0, cx, sx, cy, sy, cz, sz)
+  let (c2x, c2y, c2z) = ob_cat_to_world(0.0, 0.0, 1.0, cx, sx, cy, sy, cz, sz)
+  ob_cat_block_put(b, 9, c0x, c1x, c2x, cx)
+  ob_cat_block_put(b, 10, c0y, c1y, c2y, sx)
+  ob_cat_block_put(b, 11, c0z, c1z, c2z, 0.0)
+  let (elx, ely, _) = ob_cat_to_world(-0.344, 0.178, 0.641, cx, sx, cy, sy, cz, sz)
+  let (erx, ery, _) = ob_cat_to_world(0.344, 0.178, 0.641, cx, sx, cy, sy, cz, sz)
+  ob_cat_block_put(b, 12, elx, ely, erx, ery)
+}
+
+fn ob_cat_bytes_eq(a : Bytes, b : Bytes, n : Int) -> Bool {
+  for i in 0..<n {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+struct OnboardingCat {
+  target : ui::ShaderTarget
+  head_target : ui::ShaderTarget
+  paw_target : ui::ShaderTarget
+  pipes : Array[ui::Gpu3dPipeline]
+  mut verts : Option[ui::Gpu3dBuffer]
+  mut ib_head : Option[ui::Gpu3dBuffer]
+  mut ib_eye : Option[ui::Gpu3dBuffer]
+  mut ib_paw : Option[ui::Gpu3dBuffer]
+  mut ib_strand5 : Option[ui::Gpu3dBuffer]
+  mut u_head : Option[ui::Gpu3dBuffer]
+  mut u_paw : Option[ui::Gpu3dBuffer]
+  mut u_blit_head : Option[ui::Gpu3dBuffer]
+  mut u_blit_paw : Option[ui::Gpu3dBuffer]
+  mut u_shadow : Option[ui::Gpu3dBuffer]
+  mut samp : Option[ui::Gpu3dSampler]
+  block : Bytes
+  last_block : Bytes
+  head_key : Bytes
+  mut last_grip : Double
+  work_block : Bytes
+  mut has_drawn : Bool
+  mut head_valid : Bool
+  // (moves each time its pipelines are made anew, so what waits for them asks the new ones)
+  made : signals::Signal[Int]
+  // (the GPU draws 3D and would not make them: nothing asks again before it is lost and back)
+  mut refused : Bool
+  refused_epoch : signals::Ref[Option[Int]]
+  strands : Int
+}
+
+///| What the GPU says of a set of pipelines: every one compiled, some still to come, or one that never will be.
+let OB_GPU_READY : Int = 1
+let OB_GPU_WAITING : Int = 0
+let OB_GPU_NEVER : Int = -1
+
+fn ob_gpu_ready(pipes : Array[ui::Gpu3dPipeline], refused : Bool) -> Int {
+  if refused { return OB_GPU_NEVER }
+  // (none made: the GPU has not said that it draws 3D. A remote one that draws none need not say so at all: that is
+  // waited for like one still to answer)
+  if pipes.length() == 0 {
+    return if ui::gpu_surface_epoch() > 0 && !ui::gpu3d_supported() { OB_GPU_NEVER } else { OB_GPU_WAITING }
+  }
+  let mut all = OB_GPU_READY
+  // (every one is asked, so that each is followed)
+  for p in pipes {
+    match p.status() {
+      Some(ui::Gpu3dPipelineStatus::Ready) => ()
+      Some(ui::Gpu3dPipelineStatus::Failed) => all = OB_GPU_NEVER
+      _ => if all == OB_GPU_READY { all = OB_GPU_WAITING }
+    }
+  }
+  all
+}
+
+fn ob_cat_pipeline(part : Int) -> ui::Gpu3dPipelineDesc {
+  let (msl_vs, msl_fs) = match part {
+    0 => ("vs_p0", "fs_coat")
+    1 => ("vs_p1", "fs_coat")
+    2 => ("vs_p2", "fs_eye")
+    3 => ("vs_p3", "fs_paw")
+    4 => ("vs_p4", "fs_pawfur")
+    5 => ("vs_p5", "fs_coat")
+    6 => ("vs_p6", "fs_p6")
+    _ => ("vs_blit", "fs_blit")
+  }
+  let prefix = "#version 300 es\n#define PART \{part}\n"
+  let is_composite = part >= 6
+  ui::Gpu3dPipelineDesc::{
+    ..ui::Gpu3dPipelineDesc::default(),
+    shader: ui::Gpu3dShaderSource::per_backend(
+      msl=ob_cat_msl,
+      msl_vertex_entry=msl_vs,
+      msl_fragment_entry=msl_fs,
+      glsl_vertex=prefix + cat_vertex, glsl_fragment=prefix + cat_fragment,
+    ),
+    uniform_blocks: [(0, "U")],
+    texture_bindings: if part == 7 { [(0, 0, "g_tex")] } else { [] },
+    vertex_layout: ui::Gpu3dVertexLayout::{ stride: 4, attrs: [] },
+    has_depth: !is_composite,
+    sample_count: 1,
+    depth_state: if is_composite { ui::Gpu3dDepthState::disabled() } else { ui::Gpu3dDepthState::less() },
+    blend_state: if part == 7 { ui::Gpu3dBlendState::premul_alpha() } else { ui::Gpu3dBlendState::disabled() },
+  }
+}
+
+#render_thread
+fn cat_model(host : view::View, width : Double, live : () -> Bool, refused_epoch : signals::Ref[Option[Int]]) -> OnboardingCat {
+  let scale = signals::untracked(fn() { ob_clamp(host.pixel_scale(), 1.0, 3.0) })
+  let pw = (width * scale).round().to_int()
+  let ph = (pw.to_double() * ONBOARDING_CAT_ASPECT).ceil().to_int()
+  let target = ui::ShaderTarget::new(pw, ph)
+  target.bind(host)
+  let head_target = ui::ShaderTarget::new(pw, ph)
+  head_target.bind(host)
+  let paw_target = ui::ShaderTarget::new(pw, ph)
+  paw_target.bind(host)
+  let cat = OnboardingCat::{
+    target, head_target, paw_target, pipes: [],
+    verts: None, ib_head: None, ib_eye: None, ib_paw: None, ib_strand5: None,
+    u_head: None, u_paw: None, u_blit_head: None, u_blit_paw: None, u_shadow: None, samp: None,
+    block: Bytes::new(ob_cat_block_bytes),
+    last_block: Bytes::new(ob_cat_block_bytes),
+    head_key: Bytes::new(ob_cat_block_bytes),
+    work_block: Bytes::new(ob_cat_block_bytes),
+    last_grip: -1.0, has_drawn: false, head_valid: false,
+    made: signals::signal(0), refused: false, refused_epoch, strands: pw * 40,
+  }
+  host.owns(fn() { cat.drop() })
+  let last_epoch : signals::Ref[Int] = signals::ref_new(-1)
+  host.reacts(fn() { (live(), ui::gpu_surface_epoch()) }, fn(state) {
+    if state.1 != last_epoch.v {
+      last_epoch.v = state.1
+      cat.refused = cat.refused_epoch.v == Some(state.1)
+    }
+    if state.0 {
+      if !cat.refused { let _ = cat.build() }
+    } else if cat.pipes.length() > 0 || cat.verts is Some(_) {
+      cat.drop()
+      cat.made.set(cat.made.untracked() + 1)
+    }
+  }, at_start=true)
+  host.reacts(fn() { cat.ready() }, fn(status) {
+    if status == OB_GPU_NEVER && (!cat.refused || cat.pipes.length() > 0 || cat.verts is Some(_)) {
+      cat.refuse()
+    }
+  }, at_start=true)
+  cat
+}
+
+///| Locks the static fallback for the current GPU surface epoch and releases all GPU3D resources immediately.
+fn OnboardingCat::refuse(self : OnboardingCat) -> Unit {
+  let ep = ui::gpu_surface_epoch()
+  if self.refused && self.refused_epoch.v == Some(ep) && self.pipes.length() == 0 && self.verts is None { return }
+  self.refused = true
+  self.refused_epoch.v = Some(ep)
+  self.drop()
+  self.made.set(self.made.untracked() + 1)
+}
+
+///| Whether the GPU can draw it yet (OB_GPU_READY, OB_GPU_WAITING, OB_GPU_NEVER), followed: a first run compiles its
+/// shaders, which takes a second or more.
+fn OnboardingCat::ready(self : OnboardingCat) -> Int {
+  let _ = self.made.get()
+  ob_gpu_ready(self.pipes, self.refused)
+}
+fn OnboardingCat::drop(self : OnboardingCat) -> Unit {
+  for p in self.pipes { p.release() }
+  self.pipes.clear()
+  match self.verts { Some(b) => b.release(); None => () }
+  match self.ib_head { Some(b) => b.release(); None => () }
+  match self.ib_eye { Some(b) => b.release(); None => () }
+  match self.ib_paw { Some(b) => b.release(); None => () }
+  match self.ib_strand5 { Some(b) => b.release(); None => () }
+  match self.u_head { Some(b) => b.release(); None => () }
+  match self.u_paw { Some(b) => b.release(); None => () }
+  match self.u_blit_head { Some(b) => b.release(); None => () }
+  match self.u_blit_paw { Some(b) => b.release(); None => () }
+  match self.u_shadow { Some(b) => b.release(); None => () }
+  match self.samp { Some(s) => s.release(); None => () }
+  self.verts = None
+  self.ib_head = None
+  self.ib_eye = None
+  self.ib_paw = None
+  self.ib_strand5 = None
+  self.u_head = None
+  self.u_paw = None
+  self.u_blit_head = None
+  self.u_blit_paw = None
+  self.u_shadow = None
+  self.samp = None
+  self.has_drawn = false
+  self.head_valid = false
+  self.last_grip = -1.0
+}
+
+fn OnboardingCat::held(self : OnboardingCat) -> Bool {
+  guard self.verts is Some(v) && self.ib_head is Some(ih) && self.ib_eye is Some(ie) &&
+  self.ib_paw is Some(ip) && self.ib_strand5 is Some(is5) && self.u_head is Some(uh) &&
+  self.u_paw is Some(up) && self.u_blit_head is Some(ubh) && self.u_blit_paw is Some(ubp) &&
+  self.u_shadow is Some(us) && self.samp is Some(sp) else { return false }
+  if !v.is_alive() || !ih.is_alive() || !ie.is_alive() || !ip.is_alive() || !is5.is_alive() ||
+  !uh.is_alive() || !up.is_alive() || !ubh.is_alive() || !ubp.is_alive() || !us.is_alive() ||
+  !sp.is_alive() || self.pipes.length() != 8 {
+    return false
+  }
+  for p in self.pipes {
+    if !p.is_alive() { return false }
+  }
+  true
+}
+
+fn OnboardingCat::build(self : OnboardingCat) -> Bool {
+  if !ui::gpu3d_supported() {
+    // (back from a loss without 3D: what it had made is no longer waited for)
+    if self.pipes.length() > 0 {
+      self.drop()
+      self.made.set(self.made.untracked() + 1)
+    }
+    return false
+  }
+  if self.held() { return true }
+  self.drop()
+  self.verts = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Vertex, Bytes::new(16))
+  self.ib_head = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_grid_index16_bytes(96, 48))
+  self.ib_eye = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_grid_index16_bytes(48, 24))
+  self.ib_paw = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_grid_index16_bytes(24, 12))
+  self.ib_strand5 = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Index16, ob_strand5_index16_bytes())
+  self.u_head = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_paw = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_blit_head = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_blit_paw = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.u_shadow = ui::Gpu3dBuffer::new(ui::Gpu3dBufferUsage::Uniform, self.block)
+  self.samp = ui::Gpu3dSampler::new(ui::Gpu3dSamplerDesc::{
+    wrap_s: ui::Gpu3dAddressMode::ClampToEdge,
+    wrap_t: ui::Gpu3dAddressMode::ClampToEdge,
+    mag_filter: ui::Gpu3dFilterMode::Linear,
+    min_filter: ui::Gpu3dFilterMode::Linear,
+    compare: ui::Gpu3dCompareFunc::None,
+  })
+  let parts : Array[ui::Gpu3dPipelineDesc] = []
+  for part in 0..<8 { parts.push(ob_cat_pipeline(part)) }
+  if ui::Gpu3dPipeline::new_batch(parts) is Some(pipes) {
+    for pipe in pipes { self.pipes.push(pipe) }
+  }
+  if !self.held() {
+    self.refuse()
+    return false
+  }
+  self.refused = false
+  self.made.set(self.made.untracked() + 1)
+  true
+}
+fn OnboardingCat::put(self : OnboardingCat, at : Int, a : Double, b : Double, c : Double, d : Double) -> Unit {
+  ob_cat_block_put(self.block, at, a, b, c, d)
+}
+
+fn ob_cat_part(
+  pipe : ui::Gpu3dPipeline, verts : ui::Gpu3dBuffer, uniforms : ui::Gpu3dBuffer,
+  index_buffer : Option[ui::Gpu3dBuffer], count : Int, instances : Int,
+) -> ui::Gpu3dDrawCall {
+  ui::Gpu3dDrawCall::{
+    ..ui::Gpu3dDrawCall::default(),
+    pipeline: pipe,
+    vertex_buffers: [verts],
+    index_buffer,
+    count,
+    instance_count: instances,
+    uniforms: [(0, uniforms)],
+  }
+}
+
+fn ob_cat_blit(
+  pipe : ui::Gpu3dPipeline, verts : ui::Gpu3dBuffer, uniforms : ui::Gpu3dBuffer,
+  tex_id : Int, samp : ui::Gpu3dSampler,
+) -> ui::Gpu3dDrawCall {
+  ui::Gpu3dDrawCall::{
+    ..ui::Gpu3dDrawCall::default(),
+    pipeline: pipe,
+    vertex_buffers: [verts],
+    count: 6,
+    instance_count: 1,
+    uniforms: [(0, uniforms)],
+    textures: [(0, 0, tex_id, samp)],
+  }
+}
+
+fn OnboardingCat::draw(self : OnboardingCat, pose : CatPose, blink : Double, ear : Double, breath : Double, dark : Bool) -> Bool {
+  let down = pose.down
+  let x = pose.look
+  let y = 0.09 - 0.53 * down
+  let turn = x * 0.27
+  let tilt = 0.056 * (1.0 - down) - 0.065 * x
+  let lift = 0.028 - 0.158 * down
+  let offset = -1.94 * (1.0 - pose.up) + 0.034 * breath + 0.034 * down
+  let scale_y = 1.0 / (ob_cat_half_width * ONBOARDING_CAT_ASPECT)
+  let ledge = ob_cat_ledge
+  let grip = ob_ease(0.08, 0.95, down) * ob_ease(0.6, 1.0, pose.up)
+  let left = ob_ease(0.0, 0.91, grip)
+  let right = ob_ease(0.09, 1.0, grip)
+  self.put(0, tilt, turn, lift, 0.0)
+  // Keep the composite translation out of both mesh keys.
+  self.put(1, offset, 0.0, 0.0, 0.0)
+  self.put(2, ear, -0.42 * ear, 0.0, 0.0)
+  self.put(4, -0.79, cat_wrist(left), 0.0, 0.0)
+  self.put(5, 0.79, cat_wrist(right), 0.0, 0.0)
+  self.put(6, 0.25 - 0.14 * down, 0.16 * down, blink, blink)
+  self.put(7, x, y, 0.0, 0.0)
+  let contact = ob_ease(0.55, 1.0, grip) * (if dark { 1.0 } else { 0.69 })
+  self.put(8, scale_y, ledge, 0.52 * ob_ease(0.4, 0.98, grip), contact)
+  ob_cat_fill_rot(self.block, tilt, turn, lift)
+  guard self.held() && self.verts is Some(verts) && self.ib_head is Some(ib_head) &&
+  self.ib_eye is Some(ib_eye) && self.ib_paw is Some(ib_paw) && self.ib_strand5 is Some(ib_strand5) &&
+  self.u_head is Some(u_head) && self.u_paw is Some(u_paw) &&
+  self.u_blit_head is Some(u_blit_head) && self.u_blit_paw is Some(u_blit_paw) &&
+  self.u_shadow is Some(u_shadow) && self.samp is Some(samp) else { return false }
+
+  if self.has_drawn && ob_cat_bytes_eq(self.block, self.last_block, ob_cat_block_bytes) {
+    return true
+  }
+
+  let ps = self.pipes
+
+  self.block.blit_to(self.work_block, 0, 0, ob_cat_block_bytes)
+  ob_cat_block_put(self.work_block, 1, 0.0, 0.0, 0.0, 0.0)
+  ob_cat_block_put(self.work_block, 8, scale_y, -10.0, 0.0, 0.0)
+  let head_changed = !self.head_valid || !ob_cat_bytes_eq(self.work_block, self.head_key, ob_cat_block_bytes)
+  if head_changed {
+    if !u_head.update(0, self.work_block) { return false }
+    let head_draws : Array[ui::Gpu3dDrawCall] = []
+    if blink < 1.0 {
+      head_draws.push(ob_cat_part(ps[2], verts, u_head, Some(ib_eye), 48 * 24 * 6, 2))
+    }
+    head_draws.push(ob_cat_part(ps[0], verts, u_head, Some(ib_head), 96 * 48 * 6, 1))
+    head_draws.push(ob_cat_part(ps[1], verts, u_head, None, self.strands * 3, 1))
+    head_draws.push(ob_cat_part(ps[5], verts, u_head, Some(ib_strand5), 9, self.strands / 12))
+    if !self.head_target.draw_3d(ui::Gpu3dPassDesc::{
+      ..ui::Gpu3dPassDesc::default(),
+      has_depth: true,
+      sample_count: 1,
+      clear_color: Some((0.0, 0.0, 0.0, 0.0)),
+      clear_depth: Some(1.0),
+      draws: head_draws,
+    }) { return false }
+    self.work_block.blit_to(self.head_key, 0, 0, ob_cat_block_bytes)
+    self.head_valid = true
+  }
+
+  // These are folded paws. The wrist curve alone determines both meshes,
+  // including the amount of toe that has cleared the lip.
+  if grip > 0.0 && grip != self.last_grip {
+    if !u_paw.update(0, self.block) { return false }
+    let paw_draws = [
+      ob_cat_part(ps[3], verts, u_paw, Some(ib_paw), 24 * 12 * 6, 4),
+      ob_cat_part(ps[4], verts, u_paw, Some(ib_strand5), 9, 2 * (self.strands / 7)),
+    ]
+    if !self.paw_target.draw_3d(ui::Gpu3dPassDesc::{
+      ..ui::Gpu3dPassDesc::default(),
+      has_depth: true,
+      sample_count: 1,
+      clear_color: Some((0.0, 0.0, 0.0, 0.0)),
+      clear_depth: Some(1.0),
+      draws: paw_draws,
+    }) { return false }
+    self.last_grip = grip
+  }
+
+  let comp_draws : Array[ui::Gpu3dDrawCall] = []
+  if contact > 0.0 {
+    if !u_shadow.update(0, self.block) { return false }
+    comp_draws.push(ob_cat_part(ps[6], verts, u_shadow, None, 6, 1))
+  }
+  self.block.blit_to(self.work_block, 0, 0, ob_cat_block_bytes)
+  ob_cat_block_put(self.work_block, 8, scale_y, ledge, offset, 1.0)
+  if !u_blit_head.update(0, self.work_block) { return false }
+  comp_draws.push(ob_cat_blit(ps[7], verts, u_blit_head, self.head_target.texture_id(), samp))
+
+  if grip > 0.0 {
+    ob_cat_block_put(self.work_block, 8, scale_y, ledge, 0.0, 0.0)
+    if !u_blit_paw.update(0, self.work_block) { return false }
+    comp_draws.push(ob_cat_blit(ps[7], verts, u_blit_paw, self.paw_target.texture_id(), samp))
+  }
+
+  let ok = self.target.draw_3d(ui::Gpu3dPassDesc::{
+    ..ui::Gpu3dPassDesc::default(),
+    clear_color: Some((0.0, 0.0, 0.0, 0.0)),
+    draws: comp_draws,
+  })
+  if ok {
+    self.block.blit_to(self.last_block, 0, 0, ob_cat_block_bytes)
+    self.has_drawn = true
+  }
+  ok
+}
+
+// Up from behind the card, then curl down onto its front face.
+fn cat_wrist(t : Double) -> Double {
+  -0.64 + 0.42 * ob_ease(0.0, 0.7, t) - 0.07 * ob_ease(0.7, 1.0, t)
+}

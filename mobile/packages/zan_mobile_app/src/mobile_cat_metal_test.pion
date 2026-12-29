@@ -2,6 +2,8 @@
 ///| structural parsing of `struct U` exact 208-byte layout, per-entry-point parameter
 ///| and slot-binding verification, and source hygiene).
 
+import "fs"
+
 let cat_metal_src : String = include_str("family_cat.metal")
 
 fn is_ascii_ws(c : Int) -> Bool {
@@ -319,4 +321,13 @@ test "mobile_cat_metal: shader source has no URLs, email addresses, or stray mar
   debug_assert(!cat_metal_src.contains("@"), "unexpected @ in shader")
   debug_assert(!cat_metal_src.contains("TODO"), "unexpected TODO in shader")
   debug_assert(!cat_metal_src.contains("FIXME"), "unexpected FIXME in shader")
+}
+
+test "mobile_cat_metal: the shader is the desktop cat's line for line, but for the one line that fades its shadow" (w : World) {
+  let desktop = read_repo_file(w, find_mobile_dir(w) + "/../ui/packages/zan_shell/src/onboarding_cat.metal").split("\n")
+  let mobile = cat_metal_src.split("\n")
+  debug_assert(desktop.length() == mobile.length(), "desktop has \{desktop.length()} lines, mobile \{mobile.length()}")
+  let other : Array[Int] = []
+  for i in 0..<desktop.length() { if desktop[i] != mobile[i] { other.push(i + 1) } }
+  debug_assert(other.length() == 1 && mobile[other[0] - 1] == "  float a = min(.94, cast) * u.frame.w;", "\{other.length()} lines differ")
 }

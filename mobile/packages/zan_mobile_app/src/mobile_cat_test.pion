@@ -1,0 +1,518 @@
+///| The cat held to where it may stand, to the room it needs, and to what it costs while nothing of it moves.
+
+import "hostapi"
+import "mobile_audit"
+import "mobile_core"
+import "mobile_tokens"
+import "signals"
+import "ui"
+
+///| How far down the window the lip of the cat's picture stands, where one is drawn (a host with no GPU for it).
+fn FamilyRig::cat_lip(self : FamilyRig) -> Option[Double] {
+  for d in self.t.drawn() { if d.image is Some(x) && x.0 == family_cat_key && d.alpha > 0.0 { return Some(d.y + d.w * 0.68) } }
+  None
+}
+
+fn FamilyRig::cat(self : FamilyRig) -> Bool { self.cat_lip() is Some(_) }
+
+test "cat: it stands behind the lip of an empty search and of an empty Space, and nowhere a page, its tabs, a tray or settings are" {
+  let r = family_rig()
+  debug_assert(!r.cat(), "none over a page read")
+  r.press("More")
+  debug_assert(!r.cat(), "none with its tray")
+  r.press("Close")
+  r.press("3 tabs")
+  debug_assert(!r.cat(), "none among a Space's tabs")
+  r.press("New Tab")
+  let panel = 852.0 - family_panel_h
+  debug_assert(r.cat_lip() is Some(y) && (y - panel).abs() < 0.5, "an empty search: its lip is the panel's, \{panel}")
+  r.t.type_text("harbour")
+  r.rest()
+  debug_assert(r.cat_lip() is Some(y) && (y - panel).abs() < 0.5, "it stays as words are typed, what they bring under it")
+  r.press("Clear")
+  debug_assert(r.cat(), "emptied, it is there still")
+  r.press("Cancel")
+  debug_assert(!r.cat(), "none once the search is left")
+  r.press("3 tabs")
+  r.press("Personal")
+  let plate = match r.t.rect_of("No tabs in Personal") { Some((_, y, _, _)) => y - mobile_tokens::sp_20; None => panic("no empty Space") }
+  debug_assert(r.cat_lip() is Some(y) && (y - plate).abs() < 0.5, "a Space with no tabs: its lip is the plate's, \{plate}")
+  r.go_incognito()
+  debug_assert(!r.cat() && r.shows("No tabs in Incognito"), "Incognito keeps its own mark, no cat")
+  r.press("Settings")
+  debug_assert(!r.cat(), "none behind settings")
+  mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="settings")
+  r.t.dispose()
+}
+
+test "cat: the plate of an empty Space says which it is the frame it is left for another" {
+  let r = family_rig(pages=0, at=1)
+  let plain = "Open a page and it stays here."
+  let hidden = "Pages you open here leave no history on this device."
+  debug_assert(r.cat() && r.shows("No tabs in Work") && r.shows(plain) && !r.shows(hidden), "Work, empty")
+  let _ = r.state.open_space(mobile_core::INCOGNITO_SPACE_ID)
+  r.t.frame()
+  debug_assert(!r.cat() && r.shows("No tabs in Incognito") && r.shows(hidden) && !r.shows(plain), "Incognito, a frame on: no cat")
+  r.sound("empty Incognito plate")
+  let _ = r.state.open_space("space-work")
+  r.t.frame()
+  debug_assert(r.cat() && r.shows("No tabs in Work") && r.shows(plain) && !r.shows(hidden), "Work again, a frame on")
+  r.sound("empty Work plate")
+  r.t.dispose()
+}
+
+test "cat: it is up only with room for all of it, turns its eyes with each letter, and changes its way with no jump" {
+  let need = cat_rise(family_cat_search_w)
+  debug_assert(cat_goal(need, need, 4).up == 1.0 && cat_goal(need - 1.0, need, 4).up == 0.0 && cat_goal(0.0, need, 0).up == 0.0, "up with \{need} clear over the lip, down with less")
+  let idle = cat_goal(200.0, need, 0)
+  let typing = cat_goal(200.0, need, 4)
+  debug_assert(idle.down == 0.0 && typing.down == 1.0 && typing.look != cat_goal(200.0, need, 5).look, "it looks down at what is typed, and along it")
+  debug_assert(cat_goal(200.0, need, 19).look == cat_goal(200.0, need, 60).look, "no further than the field goes")
+  let half = idle.towards(typing, 0.5)
+  debug_assert(half.down > 0.0 && half.down < 1.0, "on its way")
+  let back = half.towards(idle, 0.0)
+  debug_assert(back == half && half.towards(idle, 1.0) == idle, "turned round where it is, it ends where it was")
+  let gone = cat_goal(need - 1.0, need, 4)
+  debug_assert(typing.towards(gone, 0.35).up > 0.0 && typing.towards(gone, 0.35).up < 1.0 && typing.towards(gone, 0.72).up == 0.0, "behind the lip before what takes its room has come")
+}
+
+test "cat: over the keyboard it stands only where the page leaves it room, and a short window keeps its words whole without it" {
+  // (a phone 393 by 852 with its keyboard up leaves it room; one 375 by 667 does not)
+  for look in [(393.0, 852.0, 336.0, true), (375.0, 667.0, 260.0, false)] {
+    let (w, h, keys, fits) = look
+    let r = family_rig(w~, h~, pages=0)
+    debug_assert(r.cat(), "\{w}x\{h}: over the search's panel")
+    r.keyboard(w, h, keys)
+    debug_assert(r.cat() == fits, "\{w}x\{h}, keyboard \{keys}: \{r.cat()}")
+    if r.cat_lip() is Some(y) {
+      let head = match r.at("Work") { Some((_, hy, _, hh)) => hy + hh; None => panic("no title") }
+      debug_assert(y - cat_rise(family_cat_search_w) >= head, "\{w}x\{h}: its ears are on the title, \{y} under \{head}")
+    }
+    r.sound("\{w}x\{h} keyboard up")
+    r.t.set_ime_inset(0.0)
+    r.t.resize(w, h)
+    r.rest()
+    debug_assert(r.cat(), "\{w}x\{h}: back as the keyboard goes")
+    r.t.dispose()
+  }
+  for dark in [false, true] {
+    let r = family_rig(w=375.0, h=667.0, dark~, scale=1.3, pages=0, at=1)
+    debug_assert(r.cat() && r.shows("No tabs in Work"), "375x667 at 1.3: the plate under it")
+    r.sound("375x667 at 1.3 empty Space, dark \{dark}")
+    r.press("New Tab")
+    debug_assert(r.cat(), "375x667 at 1.3: the search")
+    r.sound("375x667 at 1.3 empty search, dark \{dark}")
+    r.t.dispose()
+  }
+  for look in [(852.0, 393.0, 1.0), (667.0, 375.0, 1.3)] {
+    let (w, h, scale) = look
+    let r = family_rig(w~, h~, scale~, pages=0, at=1)
+    debug_assert(!r.cat(), "\{w}x\{h} at \{scale}: no room for it")
+    for words in ["No tabs in Work", "Open a page and it stays here."] {
+      match r.t.rect_of(words) { Some((_, y, _, tall)) => debug_assert(y >= 0.0 && y + tall <= h - 34.0 + 0.5, "\{w}x\{h} at \{scale}: \{words} is cut, \{y} to \{y + tall}"); None => panic("\{w}x\{h}: not there: " + words) }
+    }
+    r.sound("\{w}x\{h} at \{scale} empty Space")
+    r.t.dispose()
+  }
+}
+
+///| A host that draws 3D, each of its passes counted in `passes`, its pipelines of `status`; and what puts it back.
+fn cat_gpu_rig(passes : signals::Ref[Int], made : signals::Ref[Int], status : Int, pages~ : Int = 3, at~ : Int = 0, w~ : Double = 393.0, h~ : Double = 852.0, draw_ok~ : () -> Bool = fn() { true }, create_ok~ : Bool = true, status_fn~ : Option[() -> Int] = None, on_buf~ : (Bytes) -> Unit = fn(_) { () }, boot~ : (MobileAppState) -> Unit = fn(_s) { () }) -> (FamilyRig, () -> Unit) {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let was_supported : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let was_destroy : signals::Ref[(Int) -> Unit] = signals::ref_new(fn(_) { () })
+  let t = ui::Tester::tree(fn(root) {
+    let ext = hostapi::host_ext()
+    was_supported.v = ext.layer_supported
+    was_destroy.v = ext.layer_destroy
+    ext.layer_supported = fn() { true }
+    ext.layer_destroy = fn(_id) { () }
+    hostapi::set_gpu3d_hooks(
+      fn() { hostapi::gpu3d_cap_supported },
+      fn(_, _, _) { made.v += 1; true },
+      fn(_, _, data) { on_buf(data); true },
+      fn(_) { () },
+      fn(_, _, _, _, _, _) { true },
+      fn(_) { () },
+      fn(_, _) { made.v += 1; true },
+      fn(_) { () },
+      fn(_, _, _, _, _) { passes.v += 1; draw_ok() },
+      fn() { () },
+      pipelines_create=Some(fn(ids : Array[Int], _blob : Bytes) -> Bool { made.v += ids.length(); create_ok }),
+      pipeline_status=Some(fn(_id : Int) -> Int {
+        match status_fn { Some(f) => f(); None => status }
+      }),
+    )
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    app_root_with_state(root, state, dark=fn() { false })
+    boot(state)
+  }, w~, h~, platform=1)
+  let sites = [("https://www.example.com/journal", "Autumn light in the old town"), ("https://maps.example.org/harbour", "Harbour walks"), ("https://docs.example.net/guide", "Field guide")]
+  for i in 0..<pages { family_open(t, state, sites[i].0, sites[i].1) }
+  state.shell_tab.set(at)
+  t.frame()
+  let _ = mobile_audit::walk_on(t, 60)
+  let r = FamilyRig::{ t, state }
+  (r, fn() {
+    t.dispose()
+    hostapi::reset_gpu3d_hooks()
+    let ext = hostapi::host_ext()
+    ext.layer_supported = was_supported.v
+    ext.layer_destroy = was_destroy.v
+  })
+}
+
+test "cat: drawn by the GPU it costs no frame and no pass once it is still, and the GPU keeps nothing of it away from where it stands" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let (r, done) = cat_gpu_rig(passes, made, hostapi::gpu3d_pipeline_ready)
+  debug_assert(ui::gpu3d_supported(), "the host draws 3D")
+  // (ten seconds at rest: no frame of the app's, no pass of the GPU's)
+  let still = fn(label : String) {
+    let was = passes.v
+    mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label~)
+    debug_assert(passes.v == was, "\{label}: \{passes.v - was} passes at rest")
+  }
+  let none = fn(label : String) {
+    debug_assert(ui::gpu3d_live_count() == 0, "\{label}: the GPU keeps \{ui::gpu3d_live_count()}")
+    still(label)
+  }
+  none("a page read")
+  // (the rig's pages are opened over the empty search it began with: what that made is let go, as `none` said)
+  made.v = 0
+  passes.v = 0
+  r.press("3 tabs")
+  none("a Space's tabs")
+  debug_assert(passes.v == 0 && made.v == 0, "nothing of it made where it is not to be seen: \{made.v} made, \{passes.v} passes")
+  r.press("New Tab")
+  debug_assert(passes.v > 0 && ui::gpu3d_live_count() > 0, "an empty search draws it")
+  still("an empty search")
+  let mut was = passes.v
+  r.t.type_text("harb")
+  r.rest()
+  debug_assert(passes.v > was, "it looks down at what is typed")
+  still("words typed")
+  was = passes.v
+  r.press("Clear")
+  debug_assert(passes.v > was, "and up again")
+  still("the field emptied")
+  r.press("Cancel")
+  none("the search left")
+  r.press("3 tabs")
+  was = passes.v
+  r.press("Personal")
+  debug_assert(passes.v > was && ui::gpu3d_live_count() > 0, "an empty Space draws it")
+  still("an empty Space")
+  hostapi::window_hide()
+  r.rest()
+  none("the app out of sight")
+  was = passes.v
+  hostapi::window_show()
+  r.rest()
+  debug_assert(passes.v > was && ui::gpu3d_live_count() > 0, "in sight again it is drawn again")
+  still("in sight again")
+  r.press("Settings")
+  none("settings")
+  done()
+  debug_assert(ui::gpu3d_live_count() == 0, "the app gone, the GPU keeps \{ui::gpu3d_live_count()}")
+}
+
+test "cat: a GPU that draws 3D and will not make this one shows its picture instead, and draws no pass" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let (r, done) = cat_gpu_rig(passes, made, hostapi::gpu3d_pipeline_failed, pages=0, at=1)
+  debug_assert(ui::gpu3d_supported() && r.cat() && r.shows("No tabs in Work"), "an empty Space: its picture")
+  debug_assert(ui::gpu3d_live_count() == 0, "failed pipelines release GPU3D resources in empty Space: \{ui::gpu3d_live_count()}")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="its picture over an empty Space")
+  debug_assert(ui::gpu3d_live_count() == 0, "still zero GPU3D resources after idle in empty Space: \{ui::gpu3d_live_count()}")
+  r.press("New Tab")
+  debug_assert(r.cat(), "an empty search: its picture")
+  debug_assert(ui::gpu3d_live_count() == 0, "failed pipelines release GPU3D resources in search: \{ui::gpu3d_live_count()}")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="its picture over an empty search")
+  debug_assert(passes.v == 0, "\{passes.v} passes of what was never made")
+  done()
+}
+
+test "cat: pending pipelines hand off from still WebP to 3D directly at goal pose with no blank frame" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let pipe_status : signals::Ref[Int] = signals::ref_new(hostapi::gpu3d_pipeline_pending)
+  let blit_offsets : Array[Double] = []
+  let (r, done) = cat_gpu_rig(
+    passes, made, hostapi::gpu3d_pipeline_pending, pages=0, at=0,
+    status_fn=Some(fn() { pipe_status.v }),
+    on_buf=fn(data : Bytes) {
+      if data.length() >= ob_cat_block_bytes {
+        // u_blit_head writes (scale_y, ledge, offset, 1.0) at slot 8 (bytes 128..144)
+        let w = data.read_f32_le(140).to_double()
+        let ledge = data.read_f32_le(132).to_double()
+        if (w - 1.0).abs() < 0.01 && (ledge - ob_cat_ledge).abs() < 0.01 {
+          blit_offsets.push(data.read_f32_le(136).to_double())
+        }
+      }
+    },
+  )
+  // 60 frames while pipelines are pending: still WebP stays visible, 0 GPU draw passes
+  for _ in 0..<60 {
+    r.t.frame()
+    debug_assert(r.cat() && passes.v == 0, "still WebP visible during pending compile")
+  }
+  // Pipelines finish compiling -> Ready: first 3D composite must land directly at goal (up = 1.0, offset ~ 0.0)
+  pipe_status.v = hostapi::gpu3d_pipeline_ready
+  r.rest()
+  debug_assert(!r.cat() && passes.v > 0, "handed off from still WebP to 3D")
+  debug_assert(blit_offsets.length() > 0, "captured head blit uniform offset")
+  let first_offset = blit_offsets[0]
+  debug_assert(first_offset >= -0.1, "first 3D handoff frame must be in visible zone (up=1.0, offset ~ 0.0), got offset=\{first_offset}")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="after pending-to-ready handoff")
+  done()
+}
+
+test "cat: immediate-ready pipelines hand off from still WebP to 3D directly at goal pose on the first composite with no blank frame" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let blit_offsets : Array[Double] = []
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  let was_supported : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let was_destroy : signals::Ref[(Int) -> Unit] = signals::ref_new(fn(_) { () })
+  let t = ui::Tester::tree(fn(root) {
+    let ext = hostapi::host_ext()
+    was_supported.v = ext.layer_supported
+    was_destroy.v = ext.layer_destroy
+    ext.layer_supported = fn() { true }
+    ext.layer_destroy = fn(_id) { () }
+    hostapi::set_gpu3d_hooks(
+      fn() { hostapi::gpu3d_cap_supported },
+      fn(_, _, _) { made.v += 1; true },
+      fn(_, _, data) {
+        if data.length() >= ob_cat_block_bytes {
+          let w = data.read_f32_le(140).to_double()
+          let ledge = data.read_f32_le(132).to_double()
+          if (w - 1.0).abs() < 0.01 && (ledge - ob_cat_ledge).abs() < 0.01 {
+            blit_offsets.push(data.read_f32_le(136).to_double())
+          }
+        }
+        true
+      },
+      fn(_) { () },
+      fn(_, _, _, _, _, _) { true },
+      fn(_) { () },
+      fn(_, _) { made.v += 1; true },
+      fn(_) { () },
+      fn(_, _, _, _, _) { passes.v += 1; true },
+      fn() { () },
+      pipelines_create=Some(fn(ids : Array[Int], _blob : Bytes) -> Bool { made.v += ids.length(); true }),
+      pipeline_status=Some(fn(_id : Int) -> Int { hostapi::gpu3d_pipeline_ready }),
+    )
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    app_root_with_state(root, state, dark=fn() { false })
+  }, w=393.0, h=852.0, platform=1)
+  // No 60-frame warmup: inspect the very first frames directly
+  t.frame()
+  let r = FamilyRig::{ t, state }
+  debug_assert(blit_offsets.length() > 0 && passes.v > 0, "immediate-ready drew on initial frame")
+  debug_assert(!r.cat(), "still WebP hidden once first 3D composite succeeded")
+  let first_offset = blit_offsets[0]
+  debug_assert(first_offset >= -0.1, "immediate-ready first 3D frame must be in visible zone (up=1.0, offset ~ 0.0), got offset=\{first_offset}")
+  r.rest()
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="after immediate-ready handoff")
+  t.dispose()
+  hostapi::reset_gpu3d_hooks()
+  let ext = hostapi::host_ext()
+  ext.layer_supported = was_supported.v
+  ext.layer_destroy = was_destroy.v
+}
+
+test "cat: same GPU epoch remembers terminal failure across hide, show, and Space remounts with zero new GPU creations" {
+  // Case 1: failed pipelines
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let (r, done) = cat_gpu_rig(passes, made, hostapi::gpu3d_pipeline_failed, pages=0, at=0)
+  let first_made = made.v
+  debug_assert(first_made > 0 && ui::gpu3d_live_count() == 0 && r.cat(), "initial failure recorded and released")
+  hostapi::window_hide()
+  r.rest()
+  hostapi::window_show()
+  r.rest()
+  debug_assert(made.v == first_made && ui::gpu3d_live_count() == 0 && r.cat(), "hide->show does not recreate GPU3D: made=\{made.v} vs \{first_made}")
+  r.state.select_shell_tab(1)
+  r.rest()
+  debug_assert(made.v == first_made && ui::gpu3d_live_count() == 0 && r.cat(), "empty Space remount does not recreate GPU3D: made=\{made.v} vs \{first_made}")
+  r.press("New Tab")
+  debug_assert(made.v == first_made && ui::gpu3d_live_count() == 0 && r.cat(), "New Tab remount does not recreate GPU3D: made=\{made.v} vs \{first_made}")
+  done()
+
+  // Case 2: permanent draw rejection
+  let dp : signals::Ref[Int] = signals::ref_new(0)
+  let dm : signals::Ref[Int] = signals::ref_new(0)
+  let (rd, done_d) = cat_gpu_rig(dp, dm, hostapi::gpu3d_pipeline_ready, pages=0, at=0, draw_ok=fn() { false })
+  let first_dm = dm.v
+  debug_assert(first_dm > 0 && ui::gpu3d_live_count() == 0 && rd.cat(), "initial draw refusal recorded and released")
+  hostapi::window_hide()
+  rd.rest()
+  hostapi::window_show()
+  rd.rest()
+  rd.state.select_shell_tab(1)
+  rd.rest()
+  debug_assert(dm.v == first_dm && ui::gpu3d_live_count() == 0 && rd.cat(), "draw-refused epoch does not recreate GPU3D across hide->show->Space: made=\{dm.v} vs \{first_dm}")
+  done_d()
+
+  // Case 3: synchronous pipelines_create returning false
+  let cp : signals::Ref[Int] = signals::ref_new(0)
+  let cm : signals::Ref[Int] = signals::ref_new(0)
+  let (rc, done_c) = cat_gpu_rig(cp, cm, hostapi::gpu3d_pipeline_ready, pages=0, at=0, create_ok=false)
+  let first_cm = cm.v
+  debug_assert(first_cm > 0 && ui::gpu3d_live_count() == 0 && rc.cat() && cp.v == 0, "sync pipelines_create failure recorded and released")
+  hostapi::window_hide()
+  rc.rest()
+  hostapi::window_show()
+  rc.rest()
+  rc.state.select_shell_tab(1)
+  rc.rest()
+  debug_assert(cm.v == first_cm && ui::gpu3d_live_count() == 0 && rc.cat() && cp.v == 0, "sync pipelines_create refusal does not recreate GPU3D across hide->show->Space: made=\{cm.v} vs \{first_cm}")
+  done_c()
+}
+
+test "cat: Incognito never creates GPU3D resources in empty Space or search typing" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let (r, done) = cat_gpu_rig(passes, made, hostapi::gpu3d_pipeline_ready, pages=3, at=1)
+  made.v = 0
+  passes.v = 0
+  r.go_incognito()
+  debug_assert(!r.cat() && r.shows("No tabs in Incognito"), "Incognito empty Space shows no cat")
+  debug_assert(ui::gpu3d_live_count() == 0 && made.v == 0 && passes.v == 0, "Incognito empty Space creates no GPU3D: live=\{ui::gpu3d_live_count()}, made=\{made.v}, passes=\{passes.v}")
+  r.press("New Tab")
+  debug_assert(!r.cat(), "Incognito search shows no cat")
+  debug_assert(ui::gpu3d_live_count() == 0 && made.v == 0 && passes.v == 0, "Incognito search creates no GPU3D: live=\{ui::gpu3d_live_count()}, made=\{made.v}, passes=\{passes.v}")
+  r.t.type_text("hidden")
+  r.rest()
+  debug_assert(ui::gpu3d_live_count() == 0 && made.v == 0 && passes.v == 0, "Incognito typing creates no GPU3D or passes: live=\{ui::gpu3d_live_count()}, made=\{made.v}, passes=\{passes.v}")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="Incognito search typing")
+  done()
+}
+
+test "cat: retreating on landscape or keyboard releases GPU3D resources and stops scheduling frames while typing" {
+  // Baseline: landscape direct-start search (cat never created) typing frame counts
+  let base_passes : signals::Ref[Int] = signals::ref_new(0)
+  let base_made : signals::Ref[Int] = signals::ref_new(0)
+  let (rb, done_b) = cat_gpu_rig(base_passes, base_made, hostapi::gpu3d_pipeline_ready, pages=0, at=0, w=852.0, h=393.0)
+  debug_assert(ui::gpu3d_live_count() == 0 && base_passes.v == 0, "landscape direct start creates no GPU3D")
+  rb.t.type_text("a")
+  let base_a = mobile_audit::host_frames_over(rb.t, 1000.0)
+  rb.t.type_text("b")
+  let base_ab = mobile_audit::host_frames_over(rb.t, 1000.0)
+  done_b()
+
+  // Case 1: 393x852 -> 852x393 landscape rotation retreat
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let (r, done) = cat_gpu_rig(passes, made, hostapi::gpu3d_pipeline_ready, pages=0, at=0, w=393.0, h=852.0)
+  debug_assert(ui::gpu3d_live_count() > 0 && passes.v > 0, "portrait search draws 3D cat")
+  r.t.resize(852.0, 393.0)
+  r.rest()
+  debug_assert(ui::gpu3d_live_count() == 0, "landscape retreat releases GPU3D: \{ui::gpu3d_live_count()}")
+  let passes_after_retreat = passes.v
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="landscape retreated")
+  debug_assert(passes.v == passes_after_retreat, "no passes while retreated")
+  r.t.type_text("a")
+  let retreated_a = mobile_audit::host_frames_over(r.t, 1000.0)
+  r.t.type_text("b")
+  let retreated_ab = mobile_audit::host_frames_over(r.t, 1000.0)
+  debug_assert(ui::gpu3d_live_count() == 0 && passes.v == passes_after_retreat, "typing while retreated keeps GPU3D at 0 and draws no pass")
+  debug_assert(retreated_a <= base_a && retreated_ab <= base_ab, "retreated typing scheduled extra frames: (\{retreated_a}, \{retreated_ab}) vs baseline (\{base_a}, \{base_ab})")
+  // Recovering portrait room rebuilds and draws the cat again
+  r.t.resize(393.0, 852.0)
+  r.rest()
+  debug_assert(ui::gpu3d_live_count() > 0 && passes.v > passes_after_retreat, "portrait recovery rebuilds 3D cat")
+  done()
+
+  // Case 2: 375x667 -> 375x407 (260pt keyboard) retreat
+  let kp : signals::Ref[Int] = signals::ref_new(0)
+  let km : signals::Ref[Int] = signals::ref_new(0)
+  let (rk, done_k) = cat_gpu_rig(kp, km, hostapi::gpu3d_pipeline_ready, pages=0, at=0, w=375.0, h=667.0)
+  debug_assert(ui::gpu3d_live_count() > 0 && kp.v > 0, "375x667 search draws 3D cat")
+  rk.keyboard(375.0, 667.0, 260.0)
+  debug_assert(ui::gpu3d_live_count() == 0, "keyboard retreat releases GPU3D: \{ui::gpu3d_live_count()}")
+  let kp_retreat = kp.v
+  rk.t.type_text("a")
+  let k_a = mobile_audit::host_frames_over(rk.t, 1000.0)
+  rk.t.type_text("b")
+  let k_ab = mobile_audit::host_frames_over(rk.t, 1000.0)
+  debug_assert(ui::gpu3d_live_count() == 0 && kp.v == kp_retreat, "typing under keyboard keeps GPU3D at 0 and draws no pass")
+  debug_assert(k_a <= base_a && k_ab <= base_ab, "keyboard-retreated typing scheduled extra frames: (\{k_a}, \{k_ab}) vs baseline (\{base_a}, \{base_ab})")
+  rk.t.set_ime_inset(0.0)
+  rk.t.resize(375.0, 667.0)
+  rk.rest()
+  debug_assert(ui::gpu3d_live_count() > 0 && kp.v > kp_retreat, "dismissing keyboard rebuilds 3D cat")
+  done_k()
+  debug_assert(ui::gpu3d_live_count() == 0, "cleanup leaves zero GPU3D resources")
+}
+
+test "cat: rejected draw keeps the still picture visible, bounds retries, and releases GPU3D on permanent failure" {
+  // Permanent draw rejection: must keep still picture visible, stop retrying, and drop GPU3D
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let (r, done) = cat_gpu_rig(passes, made, hostapi::gpu3d_pipeline_ready, pages=0, at=0, draw_ok=fn() { false })
+  debug_assert(r.cat(), "permanent draw failure keeps still WebP visible")
+  debug_assert(ui::gpu3d_live_count() == 0, "permanent draw failure releases GPU3D resources: \{ui::gpu3d_live_count()}")
+  let attempts = passes.v
+  debug_assert(attempts > 0 && attempts <= CAT_DRAW_FAIL_LIMIT * 4, "bounded retry attempts: \{attempts}")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="permanent draw failure")
+  debug_assert(passes.v == attempts && r.cat() && ui::gpu3d_live_count() == 0, "stays idle with still visible and 0 GPU3D")
+  done()
+
+  // Transient draw rejection: first 2 draw attempts fail, then succeed
+  let t_passes : signals::Ref[Int] = signals::ref_new(0)
+  let t_made : signals::Ref[Int] = signals::ref_new(0)
+  let rejects : signals::Ref[Int] = signals::ref_new(2)
+  let (rt, done_t) = cat_gpu_rig(t_passes, t_made, hostapi::gpu3d_pipeline_ready, pages=0, at=0, draw_ok=fn() {
+    if rejects.v > 0 {
+      rejects.v -= 1
+      false
+    } else {
+      true
+    }
+  })
+  debug_assert(rejects.v == 0, "transient failures were retried")
+  debug_assert(!rt.cat() && ui::gpu3d_live_count() > 0 && t_passes.v > 2, "transient failure recovers to 3D cat and hides still")
+  let settled = t_passes.v
+  mobile_audit::assert_idle_quiet(rt.t, ms=10000.0, label="recovered from transient draw failure")
+  debug_assert(t_passes.v == settled, "no extra passes after recovery")
+  done_t()
+  debug_assert(ui::gpu3d_live_count() == 0, "cleanup leaves zero GPU3D resources")
+}
+
+test "cat: the app started and its saved tabs read, the GPU is asked for nothing till the cat is to be seen" {
+  let passes : signals::Ref[Int] = signals::ref_new(0)
+  let made : signals::Ref[Int] = signals::ref_new(0)
+  let loading = fn() {
+    let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    cat_gpu_rig(passes, made, hostapi::gpu3d_pipeline_ready, pages=0, boot=fn(state) { state.attach_persist_worker(pw); debug_assert(state.request_persisted_load(), "load") })
+  }
+  // (a saved tab comes: straight to its page)
+  let (r, done) = loading()
+  debug_assert(made.v == 0 && passes.v == 0, "while they are read: \{made.v} made, \{passes.v} passes")
+  r.comes("space-personal")
+  debug_assert(made.v == 0 && passes.v == 0 && ui::gpu3d_live_count() == 0, "its page come: \{made.v} made, \{passes.v} passes")
+  mobile_audit::assert_idle_quiet(r.t, ms=10000.0, label="started to a page")
+  r.press("1 tab")
+  r.press("New Tab")
+  debug_assert(made.v > 0 && passes.v > 0, "asked for as the search is opened")
+  r.press("Cancel")
+  debug_assert(ui::gpu3d_live_count() == 0, "and let go as it is left: \{ui::gpu3d_live_count()}")
+  done()
+  // (none comes: the empty search, the cat over it)
+  made.v = 0
+  passes.v = 0
+  let (r2, done2) = loading()
+  debug_assert(made.v == 0 && passes.v == 0, "while none is known of: \{made.v} made, \{passes.v} passes")
+  r2.state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  r2.rest()
+  debug_assert(made.v > 0 && passes.v > 0, "none saved: the search's own cat")
+  let was = passes.v
+  mobile_audit::assert_idle_quiet(r2.t, ms=10000.0, label="started to an empty search")
+  debug_assert(passes.v == was, "\{passes.v - was} passes at rest")
+  done2()
+  debug_assert(ui::gpu3d_live_count() == 0, "the app gone, the GPU keeps \{ui::gpu3d_live_count()}")
+}
