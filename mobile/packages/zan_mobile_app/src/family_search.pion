@@ -111,11 +111,14 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
   let typing = fn() { let t = field.text(); if s.on_search() { was.v = t.trim() != "" && t != s.prefill.v }; was.v }
   let rest = col.box(fn(rest) { let _ = rest.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)) })
   let panel = mobile_ui::Surface(col, kind=.Raised, radius=.R(mobile_tokens::r_sheet), clips=true, children=fn(panel) {
-    let _ = panel.height(view::Live::Is(Some(family_panel_h))).shrink(view::Live::Is(1.0)).padding(view::Live::By(fn() {
+    let _ = panel.height(view::Live::Is(Some(family_panel_h))).shrink(view::Live::Is(1.0)).margin(view::Live::By(fn() {
+      let x = if mobile_ui::stack_paned(v) { mobile_tokens::sheet_inset } else { 0.0 }
+      (x, 0.0, x, 0.0)
+    })).padding(view::Live::By(fn() {
       (0.0, mobile_tokens::sp_16, 0.0, if v.keyboard_inset() > 0.0 { 0.0 } else { mobile_tokens::safe_bottom(v) })
     }))
     let _ = panel.box(fn(head) {
-      let _ = head.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = family_bar_side(v); (x, 0.0, x, 0.0) }))
+      let _ = head.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = mobile_tokens::tray_side_in(family_wide(panel)); (x, 0.0, x, 0.0) }))
       let incognito = s.app.space_store.v.active_space().is_incognito()
       let found = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
       // INFRA-WORKAROUND(invar): `mobile_ui::SearchField` takes no line for its capsule and hands back only the row
@@ -239,7 +242,7 @@ fn family_sites(room : view::View, s : FamilyState) -> Unit {
 fn family_hits(room : view::View, s : FamilyState) -> Unit {
   let field = s.app.active_search_field()
   let was : signals::Ref[Array[FamilyHit]] = signals::ref_new([])
-  let _ = room.padding(view::Live::By(fn() { let x = family_bar_side(room) - mobile_tokens::sp_4; (x, mobile_tokens::sp_8, x, mobile_tokens::sp_12) }))
+  let _ = room.padding(view::Live::By(fn() { let x = mobile_tokens::tray_side_in(family_wide(room)) - mobile_tokens::sp_4; (x, mobile_tokens::sp_8, x, mobile_tokens::sp_12) }))
   room.each(fn() { let typed = field.text(); if s.on_search() { was.v = s.hits(typed) }; was.v }, fn(h) { h.tab_id + " " + h.url }, fn(line, hit) {
     let first = hit.untracked()
     let words = first.tab_id == "search"
