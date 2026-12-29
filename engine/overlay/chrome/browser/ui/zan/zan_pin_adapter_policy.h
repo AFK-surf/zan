@@ -5,7 +5,9 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_PIN_ADAPTER_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_PIN_ADAPTER_POLICY_H_
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -295,6 +297,42 @@ inline bool MatchesUndoReceiptStamp(
     const std::optional<PinTombstoneStamp>& cur,
     const PinTombstoneStamp& expected) {
   return cur.has_value() && *cur == expected;
+}
+
+template <typename EntryT,
+          typename LiveFn,
+          typename OccupiedFn,
+          typename MintFn>
+std::string ResolveOrMintReplacementInBucket(
+    std::vector<EntryT>& bucket,
+    std::string_view url,
+    std::string_view persist_space,
+    std::string_view folder_id,
+    LiveFn&& is_live_or_busy,
+    OccupiedFn&& is_locally_occupied,
+    MintFn&& mint_id,
+    size_t max_per_key = 16) {
+  for (auto it = bucket.begin(); it != bucket.end(); ++it) {
+    if (it->url != url || it->persist_space != persist_space ||
+        it->folder_id != folder_id) {
+      continue;
+    }
+    if (is_live_or_busy(it->new_id)) {
+      std::rotate(it, it + 1, bucket.end());
+      const std::string& shared_id = bucket.back().new_id;
+      return is_locally_occupied(shared_id) ? std::string(mint_id())
+                                            : shared_id;
+    }
+    bucket.erase(it);
+    break;
+  }
+  std::string minted(mint_id());
+  bucket.emplace_back(minted, std::string(url), std::string(persist_space),
+                      std::string(folder_id));
+  while (bucket.size() > max_per_key) {
+    bucket.erase(bucket.begin());
+  }
+  return minted;
 }
 
 }  // namespace zan

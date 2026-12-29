@@ -119,7 +119,7 @@ struct AutoTitleWriteOutcome {
 // Cross-window Profile-level single-flight create/deferred-remove transactions.
 std::map<PinKey, PinTxnState>& ProfilePinTxns();
 std::map<PinKey, std::map<uint64_t, PinWaiterRef>>& ProfilePinWaiters();
-std::map<PinKey, PinReplacement>& TombstoneReplacements();
+std::map<PinKey, std::vector<PinReplacement>>& TombstoneReplacements();
 std::set<PinKey>& RevocableCancelCreates();
 
 bool HasBusyPinTxnInProfile(const std::string& profile_id);
