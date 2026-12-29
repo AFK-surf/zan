@@ -27,3 +27,76 @@ def invoke_control(resolve_fn, *, initial=None, sleep=time.sleep, com_error_type
             if not is_transient_uia_error(error, com_error_type) or attempt == 2:
                 raise
             sleep(.05)
+
+
+def rect_nonempty(rect):
+    if rect is None:
+        return False
+    return rect.right > rect.left and rect.bottom > rect.top
+
+
+def is_visible_control(is_offscreen, rect, *, require_nonempty_rect=True):
+    if is_offscreen:
+        return False
+    if require_nonempty_rect and not rect_nonempty(rect):
+        return False
+    return True
+
+
+def filter_cached_entries(entries, *, require_nonempty_rect=True):
+    """Filter (name, control_type, is_offscreen, rect, payload) tuples to visible controls."""
+    out = []
+    for name, control_type, is_offscreen, rect, payload in entries:
+        if not is_visible_control(
+            is_offscreen, rect, require_nonempty_rect=require_nonempty_rect
+        ):
+            continue
+        out.append((name or "", control_type, payload))
+    return out
+
+
+def match_specs(spec_list, entries, wrap=None):
+    """Group visible (name, control_type, payload) entries into {spec: [wrapped, ...]}."""
+    unique_specs = list(dict.fromkeys(spec_list))
+    results = {spec: [] for spec in unique_specs}
+    by_label = {}
+    for spec in unique_specs:
+        by_label.setdefault(spec[0], []).append(spec)
+    for name, control_type, payload in entries:
+        candidates = by_label.get(name)
+        if not candidates:
+            continue
+        matched = [spec for spec in candidates if spec[1] is None or spec[1] == control_type]
+        if not matched:
+            continue
+        item = wrap(payload) if wrap is not None else payload
+        for spec in matched:
+            results[spec].append(item)
+    return results
+
+
+def filter_settings_entries(roles, entries):
+    """Select visible (name, control_type, payload) entries matching {label: role}."""
+    return [
+        (name, control_type, payload)
+        for name, control_type, payload in entries
+        if roles.get(name) == control_type
+    ]
+
+
+def filter_tab_button_entries(entries):
+    """Select visible (name, payload) entries whose control_type is TabItem or Button."""
+    return [
+        (name, payload)
+        for name, control_type, payload in entries
+        if control_type in ("TabItem", "Button")
+    ]
+
+
+def extract_rename_profile_names(entries, prefix="Rename Profile "):
+    """Extract profile names from visible Button entries whose label starts with prefix."""
+    return [
+        name[len(prefix):]
+        for name, control_type, _ in entries
+        if control_type == "Button" and name.startswith(prefix)
+    ]
