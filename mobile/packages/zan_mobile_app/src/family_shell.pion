@@ -75,8 +75,9 @@ let family_fold_from : Double = 92.0
 ///| page's own scroll says it stands (`ui::BrowserScroll`) and by nothing else, so a page at rest moves nothing.
 struct FamilyFold {
   folded : signals::Signal[Bool]
-  // (the page last heard of: whose it is, where it stood within what it scrolls, how tall its room was, a finger on it)
-  seen : signals::Ref[Option[(String, Double, Double, Bool)]]
+  // (the page last heard of: whose it is, where it stood within what it scrolls, how tall its room was, a finger on it,
+  // and its last known scrollable upper bound, or < 0 when content height was unknown)
+  seen : signals::Ref[Option[(String, Double, Double, Bool, Double)]]
   // (how far it has gone the way it goes now; whether a finger's own move goes on, and how far its last step was: under
   // 0 while no step of it is known)
   travel : signals::Ref[Double]
@@ -102,15 +103,25 @@ fn FamilyFold::open(self : FamilyFold, anew~ : Bool = false) -> Unit {
 ///| faster: a page that stops, turns or leaps has ended it, and what it does next is its own script's. The one word a
 ///| host says as the finger lifts, the page still where it was, is no stop: what the page runs on by comes after it,
 ///| and where the finger's own pace was never heard, the first step of that only sets it.
-fn FamilyFold::scrolled(self : FamilyFold, id : String, at : ui::BrowserScroll, reads : Bool) -> Unit {
+fn FamilyFold::scrolled(self : FamilyFold, id : String, at : ui::BrowserScroll, reads : Bool, bottom_inset : Double) -> Unit {
   if !reads { return }
-  let most = if at.content_height > 0.0 { (at.content_height - at.viewport_height).max(0.0) } else { at.y }
+  // iOS WKWebView reports raw contentSize and adds scrollable tail via contentInset.bottom;
+  // Android WebView injects tail space into the document so content_height already includes bottom_inset.
+  let extra = if ui::platform() == 1 { bottom_inset } else { 0.0 }
+  let most = if at.content_height > 0.0 { (at.content_height + extra - at.viewport_height).max(0.0) } else { at.y }
+  let bound = if at.content_height > 0.0 { most } else { -1.0 }
   let y = at.y.max(0.0).min(most)
   let was = self.seen.v
-  self.seen.v = Some((id, y, at.viewport_height, at.dragging))
+  self.seen.v = Some((id, y, at.viewport_height, at.dragging, bound))
   if at.y <= 0.0 { return self.open() }
-  let (last, held) = match was { Some((tab, last, tall, held)) if tab == id && tall == at.viewport_height => (last, held); _ => { self.travel.v = 0.0; self.dragged.v = at.dragging; self.step.v = -1.0; return } }
-  let dy = y - last
+  let (last, held, prev_most) = match was { Some((tab, last, tall, held, prev_most)) if tab == id && tall == at.viewport_height => (last, held, prev_most); _ => { self.travel.v = 0.0; self.dragged.v = at.dragging; self.step.v = -1.0; return } }
+  // When the scrollable upper bound shrinks (e.g. folded bottom inset or Android tail spacer shrinking after fold),
+  // passive clamping from the old tail region down to the new bound only updates the baseline rather than counting as
+  // a reverse gesture; upward movement clearly beyond the shrunk bound still preserves real reverse intent.
+  let shrunk_clamp = prev_most >= 0.0 && bound >= 0.0 && bound < prev_most && last > bound
+  let base = if shrunk_clamp { bound } else { last }
+  let dy = y - base
+  if shrunk_clamp && dy == 0.0 { self.travel.v = 0.0; self.dragged.v = at.dragging; self.step.v = -1.0; return }
   if held && !at.dragging && dy == 0.0 { return }
   let paced = at.dragging || self.step.v >= 0.0
   if at.dragging { if !self.dragged.v { self.travel.v = 0.0 }; self.dragged.v = true } else if dy == 0.0 || dy * self.travel.v < 0.0 || (paced && dy.abs() > self.step.v * 2.0 + 1.0) { self.dragged.v = false }
@@ -417,9 +428,13 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
     maybe_prewarm_after_settle()
   }, at_start=false)
   root.reacts(fn() { family_ids(s.stack.entries(), fn(e) { e.key }) }, fn(keys) { s.left(keys, signals::untracked(split)) }, at_start=false)
-  // (the bar whole for another page, and under a search, a find bar, a tray, a fault or Spaces; no scroll folds it there)
-  let reads = root.memo(fn() { ui::browser_scroll_supported() && app.shell_tab.get() == 0 && !s.on_search() && !app.find_open() && !s.tray.is_open() && app.active_banner_key() == "" })
-  app.page_scrolled.v = fn(id, at) { s.fold.scrolled(id, at, signals::untracked(fn() { reads() && app.active_tab_id() == Some(id) })) }
+  // (the bar whole for another page, and under a keyboard, a search, a find bar, a tray, a fault or Spaces; no scroll folds it there)
+  let reads = root.memo(fn() { ui::browser_scroll_supported() && root.keyboard_inset() == 0.0 && app.shell_tab.get() == 0 && !s.on_search() && !app.find_open() && !s.tray.is_open() && app.active_banner_key() == "" })
+  app.page_scrolled.v = fn(id, at) {
+    let reading = signals::untracked(fn() { reads() && app.active_tab_id() == Some(id) })
+    let inset = signals::untracked(fn() { family_browser_bottom_inset(root, s) })
+    s.fold.scrolled(id, at, reading, inset)
+  }
   root.reacts(reads, fn(_on) { s.fold.open() }, at_start=false)
   root.reacts(fn() { app.active_stage_key() }, fn(_key) { s.fold.open(anew=true) }, at_start=false)
   root.owns(fn() { app.page_scrolled.v = fn(_id, _at) { } })

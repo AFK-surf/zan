@@ -232,8 +232,8 @@ test "deck: Undo for a card closed twenty cards back has a card in sight in ever
     let r = family_deck_of(50, 30)
     let (x, y, w, h) = match r.at("Close tab 30") { Some(at) => at; None => panic("no key") }
     r.t.tap(x + w / 2.0, y + h / 2.0)
-    // (four flicks, five cards each: a card goes under the middle one fast and comes out from under it as fast)
-    for _ in 0..<4 { r.go("drag 40 420 345 0 100\nwait 1000") }
+    // (nine flicks back ~20 cards: a card goes under the middle one fast and comes out from under it as fast)
+    for _ in 0..<9 { r.go("drag 40 420 260 0 140\nwait 350") }
     let at = r.stood().0
     debug_assert(r.shows("Undo") && at.contains("Page 10") && !at.contains("Page 24"), hand + ": turned far back: " + at.join("; "))
     let finger = fn(kind : Int, i : Int) { if hand == "turns" { r.t.touch(kind, 200.0 + 12.0 * i.to_double(), 420.0) } else { r.t.touch(kind, 200.0, 420.0 - 20.0 * i.to_double()) } }
@@ -445,7 +445,7 @@ test "deck: near Undo two cards ahead has no blank frame and cancels any in-prog
 }
 
 test "deck: vertical lift hit zone excludes the next card's overlap while preserving full-width horizontal scroll" {
-  let (cx, _, w, _) = arc_card_room(393.0, 852.0 - 92.0, 144.0, arc_page_shape(393.0, 701.0))
+  let (cx, _, w, _) = arc_card_room(393.0, 852.0 - 92.0, 144.0, arc_page_shape(393.0, 852.0 - 59.0))
   let clipped = arc_card_lift_right(cx, w, true)
   let full = arc_card_lift_right(cx, w, false)
   debug_assert(clipped < 310.0 && full > 330.0, "overlap clip: clipped=\{clipped}, full=\{full}")
@@ -616,7 +616,7 @@ test "deck: hit-testing during positive gap close matches actual drawn card span
 }
 
 test "deck: arc_card_rect matches centered arc_card_scale across offsets and lifts" {
-  let (cx, cy, w, h) = arc_card_room(393.0, 852.0 - 92.0, 144.0, arc_page_shape(393.0, 701.0))
+  let (cx, cy, w, h) = arc_card_room(393.0, 852.0 - 92.0, 144.0, arc_page_shape(393.0, 852.0 - 59.0))
   let head = mobile_tokens::sp_32
   let full_h = h + head
   let samples = [(0.0, 0.0), (0.0, -120.0), (-0.5, -45.0), (-1.0, 0.0), (-2.0, -80.0), (0.6, 0.0)]
