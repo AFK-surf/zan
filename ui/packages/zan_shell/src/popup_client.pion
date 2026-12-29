@@ -340,11 +340,28 @@ fn SidebarStore::set_popup_surface(self : SidebarStore, menu : Option[PopupMenuS
 
 fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
   let current = fn() { store.popup.surface.get() }
+  let origin_id = fn() -> Int {
+    match store.popup.surface.untracked() {
+      Some(m) => m.origin_surface
+      None => 0
+    }
+  }
+  let action_store = fn() -> SidebarStore { zan_popup_origin_store(store, origin_id()) }
   let close = fn(reason : String) {
     if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.message(reason, None)) }
   }
+  // Re-arm the host's rail expand lock strictly before closing a native popup into a sidebar inline field
+  // or panel: on macOS, opening the popup NSWindow deactivates the main window and causes the host to clear
+  // `sidebar_transient_open_` while `sidebar_transient_wanted()` stays `true` with no edge change.
+  let keep_rail_card_open = fn() {
+    let sb = action_store()
+    if sb.rail_in_place.untracked() && sb.rail_mode.untracked().allows_card_actions() {
+      (sb.invoke)("setSidebarTransientOpen", "{\"open\":true}")
+    }
+  }
   // (a row that opens a field in the sidebar: the keys are this window's, the host's to send there as it closes)
   let field_close = Some(fn() {
+    keep_rail_card_open()
     if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.field_close()) }
   })
   // Re-install the combined keymap whenever a native `app` popup opens on this reused overlay root:
@@ -367,13 +384,6 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     fn(gen : Int) { if gen > 0 { root.keymap(view::Live::Is(app_popup_keymap)) |> ignore } },
     at_start=true,
   )
-  let origin_id = fn() -> Int {
-    match store.popup.surface.untracked() {
-      Some(m) => m.origin_surface
-      None => 0
-    }
-  }
-  let action_store = fn() -> SidebarStore { zan_popup_origin_store(store, origin_id()) }
   build_context_menu_surface(root, store,
     fn() { match current() { Some(m) => m.kind; None => "" } },
     fn() { match current() { Some(m) => m.target; None => "" } },
@@ -403,6 +413,10 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
         close_menu=Some(fn() { close("action") }),
         action_store~,
         field_close~,
+        panel_close=Some(fn() {
+          keep_rail_card_open()
+          close("action")
+        }),
       )
       build_download_menu_rows(body, root, store, kind_by, target_by,
         keys, fn() { close("action") }, action_store~)

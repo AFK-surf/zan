@@ -318,6 +318,7 @@ fn build_space_menu_rows(
   close_menu~ : Option[() -> Unit] = None,
   action_store~ : () -> SidebarStore = fn() { store },
   field_close~ : Option[() -> Unit] = None,
+  panel_close~ : Option[() -> Unit] = None,
 ) -> Unit {
   body.show(fn() { kind_by() == "space" }, at_once=true, fn(sm : view::View) -> Unit {
     let arrows = sidebar_button_menu(sm)
@@ -326,6 +327,10 @@ fn build_space_menu_rows(
       None => fn() { store.close_context_menu() }
     }
     let close_to_field = match field_close {
+      Some(f) => f
+      None => close
+    }
+    let close_to_panel = match panel_close {
       Some(f) => f
       None => close
     }
@@ -355,7 +360,7 @@ fn build_space_menu_rows(
       store.snapshot.get().search_engines.length() > 1 && zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get())
     }, at_once=true, fn(gw : view::View) -> Unit { sidebar_ctx_opener(gw, SPACE_SUB_ENGINE) })
     sidebar_ctx_row(sm, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, fn() {
-      close()
+      close_to_panel()
       manage_spaces()
     })
     // (the last Space is never deleted: the row and its divider are not there)
