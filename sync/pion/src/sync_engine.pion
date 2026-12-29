@@ -1066,6 +1066,17 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
     try_drive(sess, st, delete_remote_file(sess, e.file_id), stage="delete_files")?
   }
   delete_keyring_checked(w, cfg)?
+  finalize_delete_remote_local_cleanup(w, cfg, st, inbox_path, listed.length(), start_mono)
+}
+
+fn finalize_delete_remote_local_cleanup(
+  w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc,
+  inbox_path : String, deleted_count : Int, start_mono : Int64,
+) -> Result[String, String] {
+  let marker_err = match atomic_write_text(w, sync_path(cfg, "adapter_cleanup_pending"), "1\n") {
+    Ok(_) => None
+    Err(e) => Some(e)
+  }
   let inbox_err = match remove_optional_file(w, inbox_path) {
     Ok(_) => None
     Err(e) => Some(e)
@@ -1078,15 +1089,19 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
     Err(e) => Some(e)
   }
   let out_res = write_status(w, cfg, reset, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
+  if marker_err is Some(me) {
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
+    return Err("remote data deleted and signed out, but failed to write adapter_cleanup_pending: " + me)
+  }
   if inbox_err is Some(ie) {
-    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=listed.length(), dur_ms=elapsed_dur_ms(w, start_mono))
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to remove inbox.json: " + ie)
   }
   if state_err is Some(se) {
-    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=listed.length(), dur_ms=elapsed_dur_ms(w, start_mono))
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to reset state.json: " + se)
   }
   let out = out_res?
-  log_sync_event(w, cfg, "delete-remote", "done", DiagOutcome::Ok, http=200, count=listed.length(), dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+  log_sync_event(w, cfg, "delete-remote", "done", DiagOutcome::Ok, http=200, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
   Ok(zan_sync_core::stringify_status(out) + "\n")
 }

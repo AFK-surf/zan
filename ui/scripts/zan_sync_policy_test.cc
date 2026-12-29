@@ -1103,6 +1103,271 @@ void TestValidateLoopbackEndpointUrl() {
   }
 }
 
+void TestScopeAdapterWiringPolicies() {
+  // Default-off zero side-effects: all adapters stay off.
+  zan::SyncPrefs off;
+  Check(zan::ComputeDesiredSyncAdapters(false, false, off) ==
+            zan::SyncAdapterDesiredSet{false, false, false},
+        "default-off prefs desire zero adapters");
+
+  // Feature disabled forces all adapters off even if enabled+scopes are true.
+  zan::SyncPrefs feat_off;
+  feat_off.feature_enabled = false;
+  feat_off.enabled = true;
+  feat_off.history = true;
+  feat_off.bookmarks = true;
+  feat_off.extensions = true;
+  Check(zan::ComputeDesiredSyncAdapters(false, false, feat_off) ==
+            zan::SyncAdapterDesiredSet{false, false, false},
+        "feature_enabled=false desires zero adapters");
+
+  // Sync enabled=false forces all adapters off.
+  zan::SyncPrefs sync_off = feat_off;
+  sync_off.feature_enabled = true;
+  sync_off.enabled = false;
+  Check(zan::ComputeDesiredSyncAdapters(false, false, sync_off) ==
+            zan::SyncAdapterDesiredSet{false, false, false},
+        "enabled=false desires zero adapters");
+
+  // Active with default opt-in OFF extensions.
+  zan::SyncPrefs active;
+  active.feature_enabled = true;
+  active.enabled = true;
+  active.history = true;
+  active.bookmarks = true;
+  active.extensions = false;
+  Check(zan::ComputeDesiredSyncAdapters(false, false, active) ==
+            zan::SyncAdapterDesiredSet{true, true, false},
+        "per-scope gating keeps extensions off when opt-in is false");
+
+  // Shutdown or permanent profile deletion tears down all adapters.
+  active.extensions = true;
+  Check(zan::ComputeDesiredSyncAdapters(false, false, active) ==
+            zan::SyncAdapterDesiredSet{true, true, true},
+        "all 3 adapters active when enabled");
+  Check(zan::ComputeDesiredSyncAdapters(true, false, active) ==
+            zan::SyncAdapterDesiredSet{false, false, false},
+        "shutting_down tears down all adapters");
+  Check(zan::ComputeDesiredSyncAdapters(false, true, active) ==
+            zan::SyncAdapterDesiredSet{false, false, false},
+        "permanently_deleted tears down all adapters");
+
+  // Bounded adapter warmup backoff: 1s -> 2s -> 4s -> stop.
+  Check(zan::ComputeAdapterWarmupDelayMs(-1) == std::nullopt,
+        "negative retry index stops warmup");
+  Check(zan::ComputeAdapterWarmupDelayMs(0) == 1000, "warmup retry 0 is 1000ms");
+  Check(zan::ComputeAdapterWarmupDelayMs(1) == 2000, "warmup retry 1 is 2000ms");
+  Check(zan::ComputeAdapterWarmupDelayMs(2) == 4000, "warmup retry 2 is 4000ms");
+  Check(zan::ComputeAdapterWarmupDelayMs(3) == std::nullopt,
+        "warmup retry 3 terminates bounded loop");
+
+  // Exact History ACK generation gate.
+  Check(zan::ShouldAckHistoryExport(7, true, 3, 3, false, false),
+        "valid sync success in matching session gen ACKs history");
+  Check(!zan::ShouldAckHistoryExport(0, true, 3, 3, false, false),
+        "seq=0 never ACKs");
+  Check(!zan::ShouldAckHistoryExport(7, false, 3, 3, false, false),
+        "failed sync never ACKs");
+  Check(!zan::ShouldAckHistoryExport(7, true, 2, 3, false, false),
+        "stale op_gen after logout/re-login never ACKs");
+  Check(!zan::ShouldAckHistoryExport(7, true, 3, 3, true, false),
+        "shutting_down never ACKs");
+  Check(!zan::ShouldAckHistoryExport(7, true, 3, 3, false, true),
+        "permanently_deleted never ACKs");
+
+  // P0-1 & P1-3: Persisted owner verification & cleanup gating (logout -> restart -> login B).
+  Check(zan::NormalizeSyncAccountEmail("  Lin@Example.COM ") ==
+            "lin@example.com",
+        "owner email normalized to trimmed lowercase");
+  Check(!zan::ShouldCleanAdapterStateForOwner(false, false, "", "kai@example.com"),
+        "no state files on disk needs no cleanup");
+  Check(zan::ShouldCleanAdapterStateForOwner(true, false, "", "kai@example.com"),
+        "state files with missing/corrupt owner must be wiped");
+  Check(zan::ShouldCleanAdapterStateForOwner(true, true, "lin@example.com",
+                                             "kai@example.com"),
+        "logout -> restart -> login B wipes A's state files");
+  Check(!zan::ShouldCleanAdapterStateForOwner(true, true, "Lin@Example.com",
+                                              "lin@example.com"),
+        "same account re-login preserves offline state files");
+  Check(!zan::CanConstructSyncAdapters(false, false, false, "lin@example.com",
+                                       "lin@example.com"),
+        "unverified owner blocks premature startup adapter construction");
+  Check(!zan::CanConstructSyncAdapters(true, true, false, "lin@example.com",
+                                       "lin@example.com"),
+        "cleanup in flight blocks SetScope/SetEnabled adapter rebuild");
+  Check(!zan::CanConstructSyncAdapters(true, false, true, "lin@example.com",
+                                       "lin@example.com"),
+        "delete failure fails closed and blocks adapter construction");
+  Check(!zan::CanConstructSyncAdapters(true, false, false, "lin@example.com",
+                                       "kai@example.com"),
+        "owner mismatch blocks adapter construction");
+  Check(zan::CanConstructSyncAdapters(true, false, false, "Lin@Example.com",
+                                      "lin@example.com"),
+        "verified matching owner allows adapter construction");
+
+  // P1-4: Strict scope intersection + adapter instance generation gate.
+  Check(zan::ShouldApplySyncedScope(true, true, true, false, 2, 2),
+        "matching requested, inbox, enabled, non-cancelled, same gen applies");
+  Check(!zan::ShouldApplySyncedScope(false, true, true, false, 2, 2),
+        "scope toggled ON mid-sync (not requested) waits for next sync");
+  Check(!zan::ShouldApplySyncedScope(true, false, true, false, 2, 2),
+        "scope absent from inbox synced_scopes is not applied/ACKed");
+  Check(!zan::ShouldApplySyncedScope(true, true, false, false, 2, 2),
+        "scope toggled OFF mid-sync is not applied/ACKed");
+  Check(!zan::ShouldApplySyncedScope(true, true, true, true, 2, 2),
+        "cancelled sync never applies/ACKs");
+  Check(!zan::ShouldApplySyncedScope(true, true, true, false, 2, 3),
+        "recreated adapter instance gen mismatch blocks stale apply/ACK");
+
+  // P2-8: Persistent adapter state load error surfaces as error status.
+  zan::SyncStatusInfo synced_view;
+  synced_view.state = "synced";
+  synced_view.message = "Synced";
+  zan::SyncStatusInfo err_view =
+      zan::ApplyAdapterErrorToStatusView(synced_view, true, true);
+  Check(err_view.state == "error" && !err_view.message.empty(),
+        "adapter state load error surfaces explicit error status");
+  Check(zan::ApplyAdapterErrorToStatusView(synced_view, false, true).state ==
+            "synced",
+        "disabled sync does not override status view");
+  zan::SyncStatusInfo syncing_view;
+  syncing_view.state = "syncing";
+  Check(zan::ApplyAdapterErrorToStatusView(syncing_view, true, true).state ==
+            "syncing",
+        "syncing status preserved while op in flight");
+
+  // Shutdown stale-outbox guard across all 5 scopes + history pending queue.
+  zan::SyncPrefs p_hist;
+  p_hist.history = true;
+  Check(zan::ShouldSkipShutdownFlushForStaleOutbox(1, 2, p_hist, false),
+        "stale dirty_seq with history enabled skips shutdown flush");
+  Check(zan::ShouldSkipShutdownFlushForStaleOutbox(2, 2, p_hist, true),
+        "history pending changes skips shutdown flush even when dirty_seq matches");
+  Check(!zan::ShouldSkipShutdownFlushForStaleOutbox(2, 2, p_hist, false),
+        "clean dirty_seq and no history pending allows shutdown flush");
+  zan::SyncPrefs p_bm;
+  p_bm.bookmarks = true;
+  Check(zan::ShouldSkipShutdownFlushForStaleOutbox(1, 2, p_bm, false),
+        "stale dirty_seq with bookmarks enabled skips shutdown flush");
+  zan::SyncPrefs p_ext;
+  p_ext.extensions = true;
+  Check(zan::ShouldSkipShutdownFlushForStaleOutbox(1, 2, p_ext, false),
+        "stale dirty_seq with extensions enabled skips shutdown flush");
+  Check(!zan::ShouldSkipShutdownFlushForStaleOutbox(1, 2, off, true),
+        "all scopes off does not trigger stale-outbox skip");
+
+  // R3 P0-1: Astra parked-outbox guard & authoritative state.json conflict check.
+  Check(!zan::ShouldApplyPostSyncForAccount("", "lin@example.com"),
+        "empty in-flight account refuses ACK/replay");
+  Check(!zan::ShouldApplyPostSyncForAccount("lin@example.com", ""),
+        "empty result account refuses ACK/replay");
+  Check(!zan::ShouldApplyPostSyncForAccount("lin@example.com",
+                                            "kai@example.com"),
+        "account switch mid-sync (A outbox parked, B result) refuses ACK/replay");
+  Check(zan::ShouldApplyPostSyncForAccount("Lin@Example.com",
+                                           "lin@example.com"),
+        "matching account allows post-sync ACK/replay");
+  Check(!zan::IsStateAccountConflicting("lin@example.com", ""),
+        "absent state.json email is not a conflict");
+  Check(!zan::IsStateAccountConflicting("lin@example.com", "Lin@Example.COM"),
+        "matching state.json email is not a conflict");
+  Check(zan::IsStateAccountConflicting("lin@example.com", "kai@example.com"),
+        "conflicting state.json email fails closed");
+  Check(zan::IsStateAccountConflicting("", "kai@example.com"),
+        "empty expected email with state.json owner fails closed");
+
+  // R3 P1-3: delete-remote cleanup pending marker & visible error in signed_out.
+  Check(zan::ShouldCleanAdapterStateForOwner(false, true, "lin@example.com",
+                                             "lin@example.com", true),
+        "cleanup pending marker forces cleanup retry on next startup");
+  zan::SyncStatusInfo signed_out_view;
+  signed_out_view.state = "signed_out";
+  signed_out_view.message = "Sync is off";
+  zan::SyncStatusInfo cleanup_err = zan::ApplyAdapterErrorToStatusView(
+      signed_out_view, /*sync_enabled=*/false, /*has_adapter_error=*/true,
+      /*cleanup_failed=*/true);
+  Check(cleanup_err.state == "error" && !cleanup_err.message.empty(),
+        "delete-remote cleanup failure remains visible even in signed_out/disabled");
+
+  // R3 P2-8: SyncedScopesFromMask derives all 5 scopes cleanly.
+  const auto all_scopes = zan::SyncedScopesFromMask({true, true, true, true, true});
+  Check(all_scopes.size() == 5 && all_scopes[0] == "tabs" &&
+            all_scopes[1] == "history" && all_scopes[2] == "spaces" &&
+            all_scopes[3] == "bookmarks" && all_scopes[4] == "extensions",
+        "SyncedScopesFromMask maps all 5 scopes in canonical order");
+
+  // R3+ P1-2: >64 KiB (90 KiB) valid state.json parses cleanly; corrupt/oversized -> kError.
+  std::string large_state = "{\"device_id\":\"dev-1\",\"account_email\":\"Lin@Example.COM\",\"history_cursors\":{";
+  for (int i = 0; i < 1900; ++i) {
+    if (i > 0) large_state += ",";
+    large_state += "\"v1/devices/dev-1/history/2026-12-29T" +
+                   std::to_string(i) + ".jsonl\":12345";
+  }
+  large_state += "}}";
+  Check(large_state.size() > 65536 && large_state.size() < zan::kMaxSyncStateJsonBytes,
+        "90 KiB+ state.json exceeds legacy 64 KiB cap");
+  const auto ok_large = zan::ParseStateAccountEmailJson(large_state);
+  Check(ok_large.status == zan::SyncStateEmailReadStatus::kOk &&
+            ok_large.account_email == "lin@example.com",
+        "90 KiB+ valid state.json parses authoritative account_email");
+  const auto bad_json = zan::ParseStateAccountEmailJson("{corrupt");
+  Check(bad_json.status == zan::SyncStateEmailReadStatus::kError,
+        "corrupt state.json fails closed with kError");
+  const auto bad_type = zan::ParseStateAccountEmailJson("{\"account_email\":123}");
+  Check(bad_type.status == zan::SyncStateEmailReadStatus::kError,
+        "non-string account_email in state.json fails closed with kError");
+  const auto empty_state = zan::ParseStateAccountEmailJson("");
+  Check(empty_state.status == zan::SyncStateEmailReadStatus::kError,
+        "empty state.json fails closed with kError");
+
+  // R5 P1-2: Strict RFC 3629 UTF-8 validation in ParseStateAccountEmailJson.
+  const std::string invalid_ff("{\"account_email\":\"b@exam\xffple.org\"}", 34);
+  Check(zan::ParseStateAccountEmailJson(invalid_ff).status ==
+            zan::SyncStateEmailReadStatus::kError,
+        "0xFF byte in state.json fails closed with kError");
+  const std::string overlong("{\"account_email\":\"b@\xc0\xaf.org\"}", 27);
+  Check(zan::ParseStateAccountEmailJson(overlong).status ==
+            zan::SyncStateEmailReadStatus::kError,
+        "overlong UTF-8 in state.json fails closed with kError");
+  const std::string surrogate("{\"account_email\":\"b@\xed\xa0\x80.org\"}", 28);
+  Check(zan::ParseStateAccountEmailJson(surrogate).status ==
+            zan::SyncStateEmailReadStatus::kError,
+        "UTF-16 surrogate in state.json fails closed with kError");
+  const std::string truncated("{\"account_email\":\"b@\xe2\x82.org\"}", 27);
+  Check(zan::ParseStateAccountEmailJson(truncated).status ==
+            zan::SyncStateEmailReadStatus::kError,
+        "truncated multibyte UTF-8 in state.json fails closed with kError");
+
+  // R5 P0 & P1-1: Account mismatch non-synced projection & delete-remote committed error.
+  zan::SyncStatusInfo switched;
+  switched.state = "idle";
+  switched.account_email = "kai@example.com";
+  switched.last_sync_ms = 0;
+  switched.message = "Sync account changed — refreshing.";
+  zan::SyncPrefs active_prefs;
+  active_prefs.feature_enabled = true;
+  active_prefs.enabled = true;
+  const zan::SyncStatusInfo switched_view = zan::ProjectSyncStatusView(
+      switched, active_prefs, /*feature_active=*/true, /*in_flight=*/false,
+      /*active_op_is_logout=*/false, /*offline=*/false, std::nullopt);
+  Check(switched_view.state == "idle" && switched_view.last_sync_ms == 0 &&
+            switched_view.synced_scopes.empty(),
+        "account-mismatch settled view is idle (never synced)");
+
+  zan::SyncStatusInfo del_err;
+  del_err.state = "error";
+  del_err.message = "inbox.json could not be removed";
+  zan::SyncPrefs disabled_prefs;
+  disabled_prefs.feature_enabled = true;
+  disabled_prefs.enabled = false;
+  const zan::SyncStatusInfo del_err_view = zan::ProjectSyncStatusView(
+      del_err, disabled_prefs, /*feature_active=*/true, /*in_flight=*/false,
+      /*active_op_is_logout=*/false, /*offline=*/false, std::nullopt);
+  Check(del_err_view.state == "error" && !del_err_view.enabled &&
+            del_err_view.message == "inbox.json could not be removed",
+        "delete-remote committed helper error remains visible after disabling sync");
+}
+
 }  // namespace
 
 int main() {
@@ -1120,6 +1385,7 @@ int main() {
   TestProjectSyncStatusView();
   TestSyncRpcAndFailureStatusPolicies();
   TestValidateLoopbackEndpointUrl();
+  TestScopeAdapterWiringPolicies();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }
