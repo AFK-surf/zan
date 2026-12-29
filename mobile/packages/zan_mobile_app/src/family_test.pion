@@ -560,7 +560,10 @@ test "family: the card in the middle has its title whole and its close key on it
     let (x2, _, _, _) = match r.at("Tab 2, Harbour walks") { Some(b) => b; None => panic(tag + ": no card before it") }
     debug_assert(x2 < x && w >= 120.0 && h >= 120.0, tag + ": the card before stands out at its left: \{x2} of \{x}, \{w}x\{h}")
     let (cx, cy, cw, ch) = match r.at("Close tab 3") { Some(b) => b; None => panic(tag + ": no close key") }
-    debug_assert(cw >= 44.0 && ch >= 44.0 && cx >= x && cx + cw <= x + w + 0.5 && cy + ch / 2.0 < y, tag + ": the close key is \{cw}x\{ch} at \{cx},\{cy} over a card at \{x},\{y}")
+    // (the last card's key: its cross ends as far in from the card's side as its mark stands from the other, the key
+    // itself a finger wide round it)
+    let ink = cx + (cw + arc_close_ink) / 2.0
+    debug_assert(cw >= 44.0 && ch >= 44.0 && cx >= x && (x + w - arc_head_in - ink).abs() < 0.5 && cy + ch / 2.0 < y, tag + ": the close key is \{cw}x\{ch} at \{cx},\{cy} over a card \{w} wide at \{x},\{y}")
     // (large type may end the name over the card in an ellipsis; the card itself says it on two lines)
     debug_assert(r.t.rect_of(title) is Some(_) && (at.2 > 1.0 || !mobile_audit::words_cut(r.t, title)), tag + ": the title is cut")
     r.t.tap(cx + cw / 2.0, cy + ch / 2.0)
