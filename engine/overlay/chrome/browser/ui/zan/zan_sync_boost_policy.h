@@ -180,6 +180,34 @@ inline bool IsConfirmableLegacyBoostHostId(std::string_view raw_id) {
   return NormalizeBoostHost(raw_id) == raw_id;
 }
 
+// Returns true iff `s` is a canonical 36-char lowercase UUID (`8-4-4-4-12`).
+inline bool IsUuidLikeBoostId(std::string_view s) {
+  if (s.size() != 36) return false;
+  for (size_t i = 0; i < 36; ++i) {
+    const char ch = s[i];
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (ch != '-') return false;
+    } else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true iff `raw_id` is a valid normalized single-label hostname
+// (e.g. `"printer"`, excluding `"localhost"`, dotted hosts, `h-<64hex>`, and
+// canonical UUIDs) that pre-hash store versions could have written as a Boost
+// tombstone ID. Never canonicalized standalone; only promoted to `h-<sha256>`
+// when a live Boost in the merge corroborates the exact same normalized host.
+inline bool IsSingleLabelLegacyBoostHostCandidate(std::string_view raw_id) {
+  if (raw_id.empty() || raw_id == "localhost" ||
+      IsValidBoostSyncId(raw_id) || IsUuidLikeBoostId(raw_id)) {
+    return false;
+  }
+  if (raw_id.find('.') != std::string_view::npos) return false;
+  return NormalizeBoostHost(raw_id) == raw_id;
+}
+
 // Canonicalizes a Boost tombstone ID to `h-<sha256>`:
 // - Already valid `h-<64 hex>` -> returned verbatim.
 // - Confirmable legacy normalized hostname -> `"h-" + Sha256Hex(raw_id)`.
@@ -301,12 +329,10 @@ inline SyncBoostMergeResult ResolveSyncBoostMerge(
   std::set<std::string> verified_legacy_hosts;
   auto collect_verified = [&](const std::vector<SyncBoostEntry>& entries) {
     for (const SyncBoostEntry& e : entries) {
-      if (e.deleted_at_ms > 0 || e.raw_id.empty() ||
-          IsValidBoostSyncId(e.raw_id) || e.norm_host.empty()) {
-        continue;
-      }
-      if (NormalizeBoostHost(e.norm_host) == e.raw_id) {
-        verified_legacy_hosts.insert(e.raw_id);
+      if (e.deleted_at_ms > 0 || e.norm_host.empty()) continue;
+      const std::string nh = NormalizeBoostHost(e.norm_host);
+      if (IsSingleLabelLegacyBoostHostCandidate(nh)) {
+        verified_legacy_hosts.insert(nh);
       }
     }
   };

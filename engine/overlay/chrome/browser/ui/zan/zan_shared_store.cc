@@ -3014,9 +3014,13 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
   }
 
   constexpr const char* kBoostsCol = "boosts";
+  constexpr const char* kBoostLegacyTombstonesKey = "__boost_legacy_tombstones";
   const base::ListValue* inc_boosts = incoming.FindList(kBoostsCol);
+  const base::ListValue* inc_legacy_boost_tombs =
+      incoming.FindList(kBoostLegacyTombstonesKey);
   const base::ListValue* cur_boosts = prof_cand.FindList(kBoostsCol);
-  if (inc_boosts || cur_boosts || p_tombs.FindList(kBoostsCol)) {
+  if (inc_boosts || inc_legacy_boost_tombs || cur_boosts ||
+      p_tombs.FindList(kBoostsCol)) {
     // Align `css`/`customCss` precedence with `zan_sync_data.cc`:
     // incoming prefers authoritative protocol `css` (fallback `customCss`),
     // while local desktop prefers persisted `customCss` (fallback `css`).
@@ -3114,8 +3118,13 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
         if (rd > 0) {
           const std::string raw_id = TextOf(*d, "id");
           const std::string cid = CanonicalizeBoostTombstoneId(raw_id);
-          if (cid.empty()) continue;
-          entry.id = cid;
+          if (!cid.empty()) {
+            entry.id = cid;
+          } else if (IsSingleLabelLegacyBoostHostCandidate(raw_id)) {
+            entry.id = raw_id;
+          } else {
+            continue;
+          }
           entry.raw_id = raw_id;
         } else {
           entry.norm_host = NormalizeBoostHost(boost_incoming_raw_host(*d));
@@ -3125,6 +3134,24 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
           entry.stable_tie_key = boost_tie_key(*d, /*is_incoming=*/true);
           entry.extra_tie_key = boost_extra_tie_key(*d);
         }
+        inc_dicts_b.push_back(d);
+        inc_entries_b.push_back(std::move(entry));
+      }
+    }
+    if (inc_legacy_boost_tombs) {
+      for (const base::Value& iv : *inc_legacy_boost_tombs) {
+        const base::DictValue* d = iv.GetIfDict();
+        if (!d) continue;
+        const int64_t rd = SafeIntMs(*d, "deleted_at_ms");
+        const std::string raw_id = TextOf(*d, "id");
+        if (rd <= 0 || !IsSingleLabelLegacyBoostHostCandidate(raw_id)) continue;
+        SyncBoostEntry entry;
+        entry.id = raw_id;
+        entry.raw_id = raw_id;
+        entry.updated_at_ms = SafeIntMs(*d, "updated_at_ms");
+        entry.deleted_at_ms = rd;
+        entry.source_index = inc_dicts_b.size();
+        entry.from_remote = true;
         inc_dicts_b.push_back(d);
         inc_entries_b.push_back(std::move(entry));
       }

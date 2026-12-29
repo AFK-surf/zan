@@ -299,8 +299,6 @@ std::set<std::string> CollectVerifiedLegacyBoostHosts(
         dv && !dv->is_none()) {
       continue;
     }
-    const std::string* raw_id = d->FindString("id");
-    if (!raw_id || raw_id->empty() || IsValidBoostSyncId(*raw_id)) continue;
     const std::string* first =
         d->FindString(incoming_order ? "domain" : "host");
     const std::string* second =
@@ -308,8 +306,11 @@ std::set<std::string> CollectVerifiedLegacyBoostHosts(
     std::string raw_host;
     if (first && !first->empty()) raw_host = *first;
     else if (second && !second->empty()) raw_host = *second;
-    if (!raw_host.empty() && NormalizeBoostHost(raw_host) == *raw_id) {
-      verified.insert(*raw_id);
+    if (!raw_host.empty()) {
+      const std::string nh = NormalizeBoostHost(raw_host);
+      if (IsSingleLabelLegacyBoostHostCandidate(nh)) {
+        verified.insert(nh);
+      }
     }
   }
   return verified;
@@ -1015,7 +1016,8 @@ bool ValidateKnownFields(const base::DictValue& d,
 
 std::optional<base::ListValue> NormalizeIncomingListStrict(
     const base::ListValue& items,
-    std::string_view collection) {
+    std::string_view collection,
+    base::ListValue* out_legacy_boost_tombstones = nullptr) {
   const std::set<std::string> verified_legacy_hosts =
       collection == "boosts"
           ? CollectVerifiedLegacyBoostHosts(items, /*incoming_order=*/true)
@@ -1053,7 +1055,14 @@ std::optional<base::ListValue> NormalizeIncomingListStrict(
         if (cid.empty() && verified_legacy_hosts.contains(*id)) {
           cid = "h-" + Sha256Hex(*id);
         }
-        if (cid.empty()) continue;
+        if (cid.empty()) {
+          if (out_legacy_boost_tombstones &&
+              IsSingleLabelLegacyBoostHostCandidate(*id)) {
+            out_legacy_boost_tombstones->Append(
+                MakeMinimalTombstone(*id, upd_ms, *del_ms));
+          }
+          continue;
+        }
         out.Append(MakeMinimalTombstone(cid, upd_ms, *del_ms));
         continue;
       }
@@ -1162,10 +1171,16 @@ std::optional<base::DictValue> PrepareSyncInboxSpacesPatch(
     const base::ListValue* list = val->GetIfList();
     if (!list) return std::nullopt;
     if (list->empty()) continue;
-    std::optional<base::ListValue> normalized =
-        NormalizeIncomingListStrict(*list, key);
+    base::ListValue legacy_boost_tombstones;
+    std::optional<base::ListValue> normalized = NormalizeIncomingListStrict(
+        *list, key,
+        std::string_view(key) == "boosts" ? &legacy_boost_tombstones : nullptr);
     if (!normalized) return std::nullopt;
     if (!normalized->empty()) patch.Set(key, std::move(*normalized));
+    if (!legacy_boost_tombstones.empty()) {
+      patch.Set("__boost_legacy_tombstones",
+                std::move(legacy_boost_tombstones));
+    }
   }
   return patch;
 }
