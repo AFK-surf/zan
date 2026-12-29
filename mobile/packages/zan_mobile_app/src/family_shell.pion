@@ -447,8 +447,15 @@ fn family_text(
 
 ///| A row that opens a page, its `›` dark enough to be seen by itself (`mobile_ui::NavRow` draws it 2.5:1).
 #render_thread
-fn family_push_row(parent : view::View, title : String, value~ : () -> String = fn() { "" }, leading~ : mobile_ui::Leading = mobile_ui::Leading::NoLead, on_push~ : () -> Unit) -> Unit {
-  let _ = mobile_ui::Row(parent, title=fn() { title }, leading~, density=.Setting, on_press=on_push, trailing=.Custom(fn(end) {
+fn family_push_row(
+  parent : view::View,
+  title : String,
+  value~ : () -> String = fn() { "" },
+  leading~ : mobile_ui::Leading = mobile_ui::Leading::NoLead,
+  density~ : mobile_ui::RowDensity = .Setting,
+  on_push~ : () -> Unit,
+) -> Unit {
+  let _ = mobile_ui::Row(parent, title=fn() { title }, leading~, density~, on_press=on_push, trailing=.Custom(fn(end) {
     let _ = end.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_8))
     let _ = family_text(end, value, .Body, ink=.Secondary, tabular=true)
     let _ = mobile_ui::Accessory(end, kind=.Chevron, ink=mobile_ui::Ink::Secondary)

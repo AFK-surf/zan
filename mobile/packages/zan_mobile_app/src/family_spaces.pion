@@ -119,10 +119,10 @@ fn family_space_pill(parent : view::View, s : FamilyState, space : mobile_core::
 
 ///| A Space: its mark in its own colour, its name, how many tabs it holds; the open one ringed.
 #render_thread
-fn family_space_card(parent : view::View, s : FamilyState, space : mobile_core::MobileSpace, width~ : () -> Double, on_press~ : () -> Unit) -> Unit {
+fn family_space_card(parent : view::View, s : FamilyState, space : mobile_core::MobileSpace, width~ : () -> Double, grow~ : () -> Double = fn() { 0.0 }, on_press~ : () -> Unit) -> Unit {
   let chosen = fn() { (s.here)() == space.id }
   let _ = parent.box(fn(cell) {
-    let _ = cell.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(width()) }))
+    let _ = cell.shrink(view::Live::Is(0.0)).grow(view::Live::By(grow)).width(view::Live::By(fn() { Some(width()) }))
     // (its colour in the page's own light or dark; Incognito is dark everywhere)
     mobile_tokens::provide_look(cell, fn(look) {
       let dark = look.dark || space.is_incognito()

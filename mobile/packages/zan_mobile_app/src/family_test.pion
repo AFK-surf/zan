@@ -1473,3 +1473,67 @@ test "family: the menu's Back goes back in the page and ends the menu; a page wi
   debug_assert(r.shows("Copy Link") && !r.shows("Link copied") && r.t.clipboard() == "", "its Copy Link is off: nothing copied, nothing said")
   r.t.dispose()
 }
+
+test "family: Page tray action cards fill the full row width flush with the address capsule" {
+  for spec in [(375.0, 812.0, true), (375.0, 812.0, false), (393.0, 852.0, true)] {
+    let (w, h, dark) = spec
+    let r = family_rig(w~, h~, dark~)
+    r.go("tap More\nwait 700")
+    let back = match r.at("Back") { Some(rc) => rc; None => panic("Back button missing in Page tray") }
+    let copy = match r.at("Copy Link") { Some(rc) => rc; None => panic("Copy Link button missing in Page tray") }
+    let share = match r.at("Share") { Some(rc) => rc; None => panic("Share button missing in Page tray") }
+    let refresh = match r.at("Refresh") { Some(rc) => rc; None => panic("Refresh button missing in Page tray") }
+    let capsule_left = back.0 - mobile_tokens::sp_2
+    let capsule_right = copy.0 + copy.2 + mobile_tokens::sp_2
+    debug_assert((share.1 - refresh.1).abs() < 0.5, "Share and Refresh stand on one row")
+    debug_assert((share.2 - refresh.2).abs() <= 1.0, "Share and Refresh have equal width: \{share.2} vs \{refresh.2}")
+    debug_assert((refresh.0 - (share.0 + share.2) - mobile_tokens::sp_8).abs() <= 0.5, "gap between Share and Refresh is sp_8")
+    debug_assert((share.0 - capsule_left).abs() <= 0.5, "Share left edge (\{share.0}) aligns with address capsule left (\{capsule_left})")
+    debug_assert(((refresh.0 + refresh.2) - capsule_right).abs() <= 0.5, "Refresh right edge (\{refresh.0 + refresh.2}) aligns with address capsule right (\{capsule_right})")
+    r.sound("tray full-width \{w}x\{h} \{dark}")
+    r.t.dispose()
+  }
+}
+
+test "family: tray card width caps columns by actual item count and wraps under large type scale" {
+  // Normal type scale (1.0): 1, 2, 3, and 4 items in a 330pt row (fits up to 3 cards of least=96, gap=12).
+  ui::set_font_scale(Some(1.0))
+  debug_assert(family_share_cols(330.0, 96.0, 12.0, 1) == 1.0, "1 space uses 1 column")
+  debug_assert(family_share_w(330.0, 96.0, 12.0, 1) == 330.0, "1 space fills row width")
+  debug_assert(family_share_cols(330.0, 96.0, 12.0, 2) == 2.0, "2 spaces use 2 columns")
+  debug_assert(family_share_w(330.0, 96.0, 12.0, 2) == 159.0, "2 spaces split row width evenly")
+  debug_assert(family_share_cols(330.0, 96.0, 12.0, 3) == 3.0, "3 spaces use 3 columns")
+  debug_assert(family_share_w(330.0, 96.0, 12.0, 3) == 102.0, "3 spaces split row width in thirds")
+  debug_assert(family_share_cols(330.0, 96.0, 12.0, 4) == 3.0, "4+ spaces cap at 3 columns")
+  debug_assert(family_share_w(330.0, 96.0, 12.0, 4) == 102.0, "4+ spaces keep 3-column card width")
+
+  // Large type scale (2.5) forces wrapping fallback to 1 column when two cards no longer fit.
+  ui::set_font_scale(Some(2.5))
+  debug_assert(family_share_cols(330.0, 66.0, 8.0, 2) == 1.0, "large type scale wraps 2 action cards to 1 column")
+  debug_assert(family_share_w(330.0, 66.0, 8.0, 2) == 330.0, "wrapped single-column action card fills row width")
+  ui::set_font_scale(None)
+
+  // Real Page tray at 320pt narrow width + 2.5x type scale wraps Share/Refresh cleanly onto two stacked full-width rows.
+  let r = family_rig(w=320.0, h=812.0, scale=2.5)
+  r.go("tap More\nwait 700")
+  let share = match r.at("Share") { Some(rc) => rc; None => panic("Share missing when wrapped") }
+  let refresh = match r.at("Refresh") { Some(rc) => rc; None => panic("Refresh missing when wrapped") }
+  debug_assert(refresh.1 > share.1 + share.3 - 0.5, "Share and Refresh wrap vertically at narrow 2.5x scale")
+  debug_assert((share.0 - refresh.0).abs() <= 0.5 && (share.2 - refresh.2).abs() <= 0.5, "wrapped cards share full row width")
+  r.t.dispose()
+}
+
+test "family: Page tray menu rows stack with zero vertical gap and keep at least 44pt touch height" {
+  for dark in [false, true] {
+    let r = family_rig(w=375.0, h=812.0, dark~)
+    r.go("tap More\nwait 700")
+    let find_row = match r.at("Find in Page") { Some(rc) => rc; None => panic("Find in Page missing in Page tray") }
+    let move_row = match r.at("Move to Another Space") { Some(rc) => rc; None => panic("Move to Another Space missing in Page tray") }
+    let vertical_gap = move_row.1 - (find_row.1 + find_row.3)
+    debug_assert(find_row.3 >= 44.0, "Find in Page touch height >= 44pt: \{find_row.3}")
+    debug_assert(move_row.3 >= 44.0, "Move to Another Space touch height >= 44pt: \{move_row.3}")
+    debug_assert(vertical_gap.abs() <= 0.5, "Find in Page and Move to Another Space sit flush with 0pt gap, got \{vertical_gap}")
+    r.sound("tray compact menu rows \{dark}")
+    r.t.dispose()
+  }
+}

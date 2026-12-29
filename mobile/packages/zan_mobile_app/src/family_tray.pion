@@ -183,11 +183,17 @@ fn family_sync_banner(v : view::View, app : MobileAppState) -> Unit {
 }
 
 ///| A thing to do with the page: its glyph over its name on a card as full as a Space's (`mobile_ui::ActionStrip`'s are
-///| 60pt tall), three to a line while the names are whole.
+///| 60pt tall), up to three to a line while the names are whole, filling the row when all `count` fit on one line.
 #render_thread
-fn family_action(row : view::View, name : String, icon : invar_icons::Icon, run : () -> Unit) -> Unit {
+fn family_action(row : view::View, count : Int, name : String, icon : invar_icons::Icon, run : () -> Unit) -> Unit {
   let _ = row.box(fn(cell) {
-    let _ = cell.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(family_share_w(family_wide(row), 66.0, mobile_tokens::sp_8)) }))
+    let _ = cell
+    .shrink(view::Live::Is(0.0))
+    .grow(view::Live::By(fn() {
+      let n = family_share_cols(family_wide(row), 66.0, mobile_tokens::sp_8, count)
+      if count.to_double() <= n || n <= 1.0 { 1.0 } else { 0.0 }
+    }))
+    .width(view::Live::By(fn() { Some(family_share_w(family_wide(row), 66.0, mobile_tokens::sp_8, count)) }))
     let _ = mobile_ui::Pressable(cell, label=fn() { name }, on_press=run, children=fn(press) {
       let _ = mobile_ui::Surface(press, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(card) {
         let _ = card.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(family_action_h))).center().gap(view::Live::Is(mobile_tokens::sp_8)).pad_xy(mobile_tokens::sp_2, mobile_tokens::sp_12)
@@ -225,17 +231,20 @@ fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
       })
       let _ = body.box(fn(row) {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).wraps(view::Live::Is(Some(mobile_tokens::sp_8)))
-        family_action(row, "Share", invar_icons::share_up(), act(fn(tab) {
+        family_action(row, 2, "Share", invar_icons::share_up(), act(fn(tab) {
           if !ui::share(tab.url, "", "", "".to_bytes()) { s.toasts.show(.Failure, fn() { "Sharing is not available" }) }
         }))
-        family_action(row, "Refresh", invar_icons::refresh(), act(fn(_tab) { s.app.reload_tab(id) }))
+        family_action(row, 2, "Refresh", invar_icons::refresh(), act(fn(_tab) { s.app.reload_tab(id) }))
       })
-      body.show(fn() { s.app.can_find() }, at_once=true, fn(slot) {
-        let _ = mobile_ui::Row(slot, title=fn() { "Find in Page" }, leading=.Glyph(invar_icons::search(), .Primary), density=.Setting, on_press=act(fn(_tab) { s.app.open_find() }))
+      body.show(fn() { s.app.can_find() || !incognito }, at_once=true, fn(list) {
+        let _ = list.fills_across(view::Live::Is(true))
+        list.show(fn() { s.app.can_find() }, at_once=true, fn(slot) {
+          let _ = mobile_ui::Row(slot, title=fn() { "Find in Page" }, leading=.Glyph(invar_icons::search(), .Primary), density=.Compact, on_press=act(fn(_tab) { s.app.open_find() }))
+        })
+        if !incognito {
+          family_push_row(list, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), density=.Compact, on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
+        }
       })
-      if !incognito {
-        family_push_row(body, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
-      }
     })
   })
 }
@@ -246,12 +255,24 @@ fn family_move_step(s : FamilyState, id : String) -> mobile_ui::TrayStep {
     let _ = mobile_ui::TrayPane(v, title=fn() { "Move to Space" }, close=fn() { host.close() }, back=fn() { host.back() }, children=fn(body) {
       let _ = body.box(fn(row) {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).wraps(view::Live::Is(Some(mobile_tokens::sp_12))).padding(view::Live::Is((0.0, mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4)))
+        let spaces : Array[mobile_core::MobileSpace] = []
         for space in s.app.space_store.v.spaces {
-          if space.is_incognito() { continue }
-          family_space_card(row, s, space, width=fn() { family_share_w(family_wide(row), family_space_least, mobile_tokens::sp_12) }, on_press=fn() {
-            if !ready() || signals::untracked(fn() { host.step() }) != Some("move") { return }
-            if s.app.manager.v.active_tab_id == Some(id) && s.app.move_tab(id, space.id) { host.push(family_moved_step(s, id, space)) } else { host.close() }
-          })
+          if !space.is_incognito() { spaces.push(space) }
+        }
+        let count = spaces.length()
+        for space in spaces {
+          family_space_card(
+            row, s, space,
+            width=fn() { family_share_w(family_wide(row), family_space_least, mobile_tokens::sp_12, count) },
+            grow=fn() {
+              let n = family_share_cols(family_wide(row), family_space_least, mobile_tokens::sp_12, count)
+              if count.to_double() <= n || n <= 1.0 { 1.0 } else { 0.0 }
+            },
+            on_press=fn() {
+              if !ready() || signals::untracked(fn() { host.step() }) != Some("move") { return }
+              if s.app.manager.v.active_tab_id == Some(id) && s.app.move_tab(id, space.id) { host.push(family_moved_step(s, id, space)) } else { host.close() }
+            },
+          )
         }
       })
     })
@@ -265,9 +286,15 @@ fn family_step_guard(v : view::View) -> () -> Bool {
   fn() { v.cause_at() - from >= 300.0 }
 }
 
-///| How wide a card is in a tray's row `w` wide: as many to a line, three at most, as are `least` wide, a name whole.
-fn family_share_w(w : Double, least : Double, gap : Double) -> Double {
-  let n = ((w + gap) / (least * mobile_tokens::type_scale() + gap)).floor().max(1.0).min(3.0)
+///| How many cards stand on one line in a tray's row `w` wide: at most three, and never more than `count` (at least one).
+fn family_share_cols(w : Double, least : Double, gap : Double, count : Int) -> Double {
+  let cap = count.to_double().max(1.0).min(3.0)
+  ((w + gap) / (least * mobile_tokens::type_scale() + gap)).floor().max(1.0).min(cap)
+}
+
+///| How wide a card is in a tray's row `w` wide: as many to a line, at most `min(3, count)`, as are `least` wide, a name whole.
+fn family_share_w(w : Double, least : Double, gap : Double, count : Int) -> Double {
+  let n = family_share_cols(w, least, gap, count)
   ((w - gap * (n - 1.0)) / n).floor()
 }
 
