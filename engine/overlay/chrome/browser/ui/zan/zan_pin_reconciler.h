@@ -1020,6 +1020,24 @@ class PinReconciler {
     }
   }
 
+  // Aborts only `(pid, id)` when readback epoch allocation is exhausted,
+  // fencing late reads for this key without touching sibling keys in `pid`.
+  std::vector<PinReconcileAction> AbortKeyForExhaustedEpoch(
+      const std::string& pid,
+      const std::string& id) {
+    if (pid.empty() || id.empty()) {
+      return {};
+    }
+    if (auto it = slots_.find({pid, id}); it != slots_.end()) {
+      return EmitVerifyAndErase(it, 0, UINT64_MAX);
+    }
+    RaiseOptionalFloor(rejected_readback_epoch_by_key_, {pid, id}, UINT64_MAX);
+    PinReconcileAction act =
+        MakeAction(PinReconcileActionKind::kMarkVerify, pid, id);
+    act.refresh_store = true;
+    return {std::move(act)};
+  }
+
   bool Empty() const { return slots_.empty(); }
 
  private:

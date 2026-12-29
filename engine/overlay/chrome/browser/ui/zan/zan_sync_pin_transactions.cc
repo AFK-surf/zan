@@ -15,6 +15,7 @@
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "content/public/browser/web_contents.h"
 
@@ -24,6 +25,90 @@ namespace {
 std::map<std::string, std::deque<std::string>>& TombstoneReplacementOrder() {
   static base::NoDestructor<std::map<std::string, std::deque<std::string>>> ord;
   return *ord;
+}
+
+std::map<std::string, uint64_t>& ProfileReadEpochs() {
+  static base::NoDestructor<std::map<std::string, uint64_t>> epochs;
+  return *epochs;
+}
+
+std::map<std::string, uint64_t>& ProfileReservedEpochs() {
+  static base::NoDestructor<std::map<std::string, uint64_t>> epochs;
+  return *epochs;
+}
+
+void NoteReservedProfileReadEpoch(const std::string& profile_id,
+                                  uint64_t epoch) {
+  if (profile_id.empty() || epoch == 0) {
+    return;
+  }
+  uint64_t& cur = ProfileReservedEpochs()[profile_id];
+  if (epoch > cur) {
+    cur = epoch;
+  }
+}
+
+std::map<PinKey, base::DictValue>& PinSnapshots() {
+  static base::NoDestructor<std::map<PinKey, base::DictValue>> snaps;
+  return *snaps;
+}
+
+std::map<std::string, std::deque<std::string>>& PinSnapshotOrder() {
+  static base::NoDestructor<std::map<std::string, std::deque<std::string>>> ord;
+  return *ord;
+}
+
+std::map<PinKey, PinTombstoneStamp>& PinUndoReceipts() {
+  static base::NoDestructor<std::map<PinKey, PinTombstoneStamp>> receipts;
+  return *receipts;
+}
+
+std::map<std::string, std::deque<std::string>>& PinUndoReceiptOrder() {
+  static base::NoDestructor<std::map<std::string, std::deque<std::string>>> ord;
+  return *ord;
+}
+
+PinRemoveUndoTracker& GlobalPinRemoveUndoTracker() {
+  static base::NoDestructor<PinRemoveUndoTracker> tracker;
+  return *tracker;
+}
+
+BgReadCoalescer& GlobalBgReadCoalescer() {
+  static base::NoDestructor<BgReadCoalescer> coalescer;
+  return *coalescer;
+}
+
+struct ReceiptVerifyEntry {
+  uint64_t min_epoch = 0;
+  PinTombstoneStamp stamp;
+  uint64_t target_move_seq = 0;
+  std::vector<PinHolderState> holders;
+  bool retried = false;
+};
+
+std::map<PinKey, ReceiptVerifyEntry>& ReceiptVerifyMinEpochs() {
+  static base::NoDestructor<std::map<PinKey, ReceiptVerifyEntry>> epochs;
+  return *epochs;
+}
+
+bool HasPendingReceiptVerify(const std::string& profile_id) {
+  for (const auto& [k, ep] : ReceiptVerifyMinEpochs()) {
+    if (k.first == profile_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::map<std::string, int>& ActiveProfileSpaceMigrations() {
+  static base::NoDestructor<std::map<std::string, int>> active;
+  return *active;
+}
+
+PinLocation PinLocationFromDict(const base::DictValue& dict) {
+  const std::string* sp = dict.FindString("spaceId");
+  const std::string* fld = dict.FindString("folderId");
+  return {sp ? *sp : std::string(), fld ? *fld : std::string()};
 }
 
 }  // namespace
@@ -429,6 +514,29 @@ void ClearGlobalPinTxnStateForProfile(const std::string& profile_id) {
     it = (it->first == profile_id) ? RevocableCancelCreates().erase(it)
                                    : std::next(it);
   }
+  auto ep_of = [&](const auto& m) -> uint64_t {
+    auto it = m.find(profile_id);
+    return it != m.end() ? it->second : 0;
+  };
+  const uint64_t r_ep = ep_of(ProfileReadEpochs());
+  const uint64_t v_ep = ep_of(ProfileReservedEpochs());
+  const uint64_t clear_ep = r_ep > v_ep ? r_ep : v_ep;
+  if (clear_ep > 0) {
+    ProfileReadEpochs()[profile_id] = clear_ep;
+    NoteReservedProfileReadEpoch(profile_id, clear_ep);
+  }
+  GlobalPinReconciler().ClearProfile(
+      profile_id,
+      clear_ep > 0 ? std::optional<uint64_t>(clear_ep) : std::nullopt);
+  std::erase_if(ReconcilerRetiredPinIds(),
+                [&](const PinKey& k) { return k.first == profile_id; });
+  erase_pid(PinSnapshots());
+  PinSnapshotOrder().erase(profile_id);
+  erase_pid(PinUndoReceipts());
+  PinUndoReceiptOrder().erase(profile_id);
+  GlobalPinRemoveUndoTracker().ClearProfile(profile_id);
+  GlobalBgReadCoalescer().ClearRequired(profile_id);
+  erase_pid(ReceiptVerifyMinEpochs());
 }
 
 void ErasePinTxnTombstoneAndCancel(const std::string& profile_id,
@@ -529,6 +637,81 @@ struct PinTxnHelpers {
                                         folder_id);
         },
         is_locally_occupied);
+  }
+
+  static std::pair<BrowserWindowInterface*, content::WebContents*>
+  FindSurvivingTabBrowserAndContents(ZanInvarSidebar* sb,
+                                     const std::string& profile_id,
+                                     int tab_id) {
+    if (!sb || profile_id.empty() || tab_id <= 0) {
+      return {nullptr, nullptr};
+    }
+    std::vector<BrowserWindowInterface*> browsers;
+    auto add_b = [&](BrowserWindowInterface* b) {
+      if (!b) {
+        return;
+      }
+      for (BrowserWindowInterface* ex : browsers) {
+        if (ex == b) {
+          return;
+        }
+      }
+      browsers.push_back(b);
+    };
+    add_b(sb->GetActiveBrowser());
+    add_b(sb->browser_);
+    if (auto* mgr =
+            sb->browser_ ? ZanWindowGroupManager::GetInstance() : nullptr) {
+      if (ZanWindowGroup* group = mgr->GetGroupForHost(sb->browser_)) {
+        for (const auto& [prof, member] : group->GetSurvivingMembers()) {
+          add_b(member);
+        }
+      }
+    }
+    for (BrowserWindowInterface* b : browsers) {
+      if (ZanInvarSidebar::ProfileIdForProfile(b->GetProfile()) != profile_id) {
+        continue;
+      }
+      TabStripModel* model = b->GetTabStripModel();
+      auto idx = model ? sb->FindTabIndexById(model, tab_id) : std::nullopt;
+      if (!idx) {
+        continue;
+      }
+      return {b, model->GetWebContentsAt(*idx)};
+    }
+    return {nullptr, nullptr};
+  }
+
+  static base::WeakPtr<ZanInvarSidebar> FindLiveSidebarWeakById(
+      const std::vector<base::WeakPtr<ZanInvarSidebar>>& live,
+      uintptr_t sidebar_id) {
+    for (const auto& sb : live) {
+      if (sb && reinterpret_cast<uintptr_t>(sb.get()) == sidebar_id) {
+        return sb;
+      }
+    }
+    return nullptr;
+  }
+
+  static void LatchFailedCreateForHolders(
+      const std::string& pid,
+      const std::string& id,
+      uint64_t failed_move_seq,
+      const std::vector<PinHolderState>& holders) {
+    auto live = ZanInvarSidebar::CollectLiveSidebars();
+    for (const PinHolderState& h : holders) {
+      base::WeakPtr<ZanInvarSidebar> sb =
+          FindLiveSidebarWeakById(live, h.sidebar_id);
+      ZanInvarSidebar::TabPlacement* pl =
+          sb ? sb->FindTabPlacement(pid, h.tab_id) : nullptr;
+      if (pl && pl->bind_gen == h.bind_gen && pl->pin_id == id &&
+          pl->loc_edit_gen == failed_move_seq) {
+        pl->pin_synced = false;
+        pl->failed_create_pin_id = id;
+        pl->failed_create_store_ver = sb->cached_store_ver_;
+        pl->failed_create_loc_edit_gen = failed_move_seq;
+      }
+    }
   }
 };
 
@@ -1302,6 +1485,423 @@ void ZanInvarSidebar::ReconcilePinFoldersAfterRead(
       if (ShouldClearPinFolderAfterRead(pl.pin_folder, pl.pin_space,
                                         folder_spaces, disk_pin)) {
         pl.pin_folder.clear();
+      }
+    }
+  }
+}
+
+PinReconciler& GlobalPinReconciler() {
+  static base::NoDestructor<PinReconciler> reconciler;
+  return *reconciler;
+}
+
+std::set<PinKey>& ReconcilerRetiredPinIds() {
+  static base::NoDestructor<std::set<PinKey>> ids;
+  return *ids;
+}
+
+uint64_t AllocProfileReadEpoch(const std::string& profile_id,
+                               uint64_t min_epoch) {
+  if (profile_id.empty()) {
+    return 0;
+  }
+  uint64_t& cur = ProfileReadEpochs()[profile_id];
+  if (cur == UINT64_MAX) {
+    return 0;
+  }
+  uint64_t next = ZanInvarSidebar::AllocPinGen();
+  if (next <= cur) {
+    next = cur + 1;
+  }
+  if (next < min_epoch) {
+    next = min_epoch;
+  }
+  cur = next;
+  NoteReservedProfileReadEpoch(profile_id, next);
+  return next;
+}
+
+std::optional<uint64_t> LastStartedProfileReadEpoch(
+    const std::string& profile_id) {
+  auto it = ProfileReadEpochs().find(profile_id);
+  if (it == ProfileReadEpochs().end() || it->second == 0) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+uint64_t NextRequiredReadbackEpoch(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return 0;
+  }
+  auto it = ProfileReadEpochs().find(profile_id);
+  const uint64_t cur = it != ProfileReadEpochs().end() ? it->second : 0;
+  if (cur == UINT64_MAX) {
+    return 0;
+  }
+  const uint64_t next = cur + 1;
+  NoteReservedProfileReadEpoch(profile_id, next);
+  return next;
+}
+
+void RecordPinSnapshot(const std::string& profile_id,
+                       const std::string& pin_id,
+                       base::DictValue snapshot) {
+  if (profile_id.empty() || pin_id.empty()) {
+    return;
+  }
+  PinSnapshots()[{profile_id, pin_id}] = std::move(snapshot);
+  for (const std::string& evicted :
+       RecordBoundedPinSnapshot(PinSnapshotOrder()[profile_id], pin_id)) {
+    PinSnapshots().erase({profile_id, evicted});
+  }
+}
+
+void ErasePinSnapshot(const std::string& profile_id,
+                      const std::string& pin_id) {
+  PinSnapshots().erase({profile_id, pin_id});
+  if (auto it = PinSnapshotOrder().find(profile_id);
+      it != PinSnapshotOrder().end()) {
+    std::erase(it->second, pin_id);
+  }
+}
+
+bool HasPinSnapshot(const std::string& profile_id,
+                    const std::string& pin_id) {
+  auto it = PinSnapshots().find({profile_id, pin_id});
+  return it != PinSnapshots().end() && !it->second.empty();
+}
+
+void RecordPinUndoReceipt(const std::string& profile_id,
+                          const std::string& pin_id,
+                          PinTombstoneStamp stamp) {
+  if (profile_id.empty() || pin_id.empty() || !stamp.IsValid()) {
+    return;
+  }
+  PinUndoReceipts()[{profile_id, pin_id}] = stamp;
+  for (const std::string& evicted :
+       RecordBoundedPinSnapshot(PinUndoReceiptOrder()[profile_id], pin_id)) {
+    PinUndoReceipts().erase({profile_id, evicted});
+  }
+}
+
+void ErasePinUndoReceipt(const std::string& profile_id,
+                         const std::string& pin_id) {
+  PinUndoReceipts().erase({profile_id, pin_id});
+  if (auto it = PinUndoReceiptOrder().find(profile_id);
+      it != PinUndoReceiptOrder().end()) {
+    std::erase(it->second, pin_id);
+  }
+}
+
+std::optional<PinTombstoneStamp> FindPinUndoReceipt(
+    const std::string& profile_id,
+    const std::string& pin_id) {
+  auto it = PinUndoReceipts().find({profile_id, pin_id});
+  if (it == PinUndoReceipts().end() || !it->second.IsValid()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+void MarkPendingRemoveUndo(const std::string& profile_id,
+                           const std::string& pin_id,
+                           uint64_t op_gen) {
+  GlobalPinRemoveUndoTracker().MarkOp(profile_id, pin_id, op_gen);
+}
+
+void SetDeferredRemoveUndo(const std::string& profile_id,
+                           const std::string& pin_id,
+                           bool save_undo) {
+  GlobalPinRemoveUndoTracker().SetDeferred(profile_id, pin_id, save_undo);
+}
+
+void ClearDeferredRemoveUndo(const std::string& profile_id,
+                             const std::string& pin_id) {
+  GlobalPinRemoveUndoTracker().ClearDeferred(profile_id, pin_id);
+}
+
+bool HasPendingRemoveUndo(const std::string& profile_id,
+                          const std::string& pin_id) {
+  return GlobalPinRemoveUndoTracker().HasPending(profile_id, pin_id);
+}
+
+void BeginProfileSpaceMigration(const std::string& profile_id) {
+  if (!profile_id.empty()) {
+    ++ActiveProfileSpaceMigrations()[profile_id];
+  }
+}
+
+void EndProfileSpaceMigration(const std::string& profile_id) {
+  auto it = ActiveProfileSpaceMigrations().find(profile_id);
+  if (it == ActiveProfileSpaceMigrations().end()) {
+    return;
+  }
+  if (--it->second <= 0) {
+    ActiveProfileSpaceMigrations().erase(it);
+  }
+}
+
+bool HasActiveProfileSpaceMigration(const std::string& profile_id) {
+  auto it = ActiveProfileSpaceMigrations().find(profile_id);
+  return it != ActiveProfileSpaceMigrations().end() && it->second > 0;
+}
+
+bool HasActivePinWorkInProfile(const std::string& profile_id) {
+  return !GlobalPinReconciler().ActivePinIdsForProfile(profile_id).empty();
+}
+
+bool IsPinManaged(const std::string& profile_id, const std::string& pin_id) {
+  return GlobalPinReconciler().IsKeyManaged(profile_id, pin_id);
+}
+
+bool IsPinRemoveInFlight(const std::string& profile_id,
+                         const std::string& pin_id) {
+  return GlobalPinReconciler().IsInflight(profile_id, pin_id,
+                                          PinInflightOp::kRemove);
+}
+
+bool IsPinSuppressedByReconciler(const std::string& profile_id,
+                                 const std::string& pin_id) {
+  if (IsPinRemoveInFlight(profile_id, pin_id)) {
+    return true;
+  }
+  return ReconcilerRetiredPinIds().contains({profile_id, pin_id}) &&
+         GlobalPinReconciler().IsAwaitingReadback(profile_id, pin_id);
+}
+
+bool DispatchBackgroundProfileRead(const std::string& profile_id,
+                                   uint64_t min_epoch) {
+  auto* store = ZanSharedStore::GetInstance();
+  if (!store || profile_id.empty() ||
+      !ZanSharedStore::IsSafeProfileId(profile_id)) {
+    return false;
+  }
+  NoteReservedProfileReadEpoch(profile_id, min_epoch);
+  if (GlobalBgReadCoalescer().CoalesceIfInflight(profile_id, min_epoch)) {
+    return true;
+  }
+  const uint64_t read_epoch = AllocProfileReadEpoch(profile_id, min_epoch);
+  if (read_epoch == 0) {
+    return false;
+  }
+  GlobalBgReadCoalescer().MarkInflight(profile_id, read_epoch);
+  store->ReadState(
+      profile_id,
+      base::BindOnce(
+          [](std::string pid, uint64_t started_epoch, base::DictValue state) {
+            const uint64_t rerun_epoch = GlobalBgReadCoalescer().Complete(pid);
+            const std::string* raw_status = state.FindString("profileStatus");
+            const std::string status =
+                raw_status ? *raw_status : std::string("error");
+            ZanInvarSidebar::FeedPinReconcilerReadback(
+                pid, started_epoch, status, state.FindDict("profile"));
+            if (rerun_epoch > started_epoch &&
+                (HasActivePinWorkInProfile(pid) ||
+                 HasPendingReceiptVerify(pid))) {
+              DispatchBackgroundProfileRead(pid, rerun_epoch);
+            }
+          },
+          profile_id, read_epoch));
+  return true;
+}
+
+bool ZanInvarSidebar::IsProfileWritableForPinReconcile(
+    const std::string& profile_id) {
+  return ZanSharedStore::GetInstance() &&
+         ZanSharedStore::IsSafeProfileId(profile_id) &&
+         !HasActiveProfileSpaceMigration(profile_id) &&
+         GlobalProfileMigrationGate().IsWritable(profile_id);
+}
+
+void ZanInvarSidebar::ExecutePinReconcileActions(
+    const std::vector<PinReconcileAction>&) {}
+
+void ZanInvarSidebar::FeedPinReconcilerReadback(
+    const std::string& profile_id,
+    uint64_t read_started_epoch,
+    const std::string& profile_status,
+    const base::DictValue* prof_dict) {
+  const std::vector<std::string> active_ids =
+      GlobalPinReconciler().ActivePinIdsForProfile(profile_id);
+  if (active_ids.empty() && !HasPendingReceiptVerify(profile_id)) {
+    return;
+  }
+  const bool read_ok =
+      (profile_status == "ok" || profile_status == "not_found");
+  std::map<std::string, PinLocation> disk_locs;
+  std::map<std::string, PinTombstoneAccum> tomb_accums;
+  if (read_ok && prof_dict) {
+    if (const base::ListValue* pins = prof_dict->FindList("pinnedTabs")) {
+      for (const base::Value& v : *pins) {
+        const base::DictValue* d = v.GetIfDict();
+        const std::string* id = d ? d->FindString("id") : nullptr;
+        if (id && !id->empty()) {
+          disk_locs[*id] = PinLocationFromDict(*d);
+        }
+      }
+    }
+    if (const base::DictValue* st = prof_dict->FindDict("syncTombstones")) {
+      if (const base::ListValue* tl = st->FindList("pinnedTabs")) {
+        for (const base::Value& tv : *tl) {
+          const base::DictValue* td = tv.GetIfDict();
+          const std::string* tid = td ? td->FindString("id") : nullptr;
+          if (!tid || tid->empty()) {
+            continue;
+          }
+          const std::optional<double> del = td->FindDouble("deleted_at_ms");
+          const std::optional<double> upd = td->FindDouble("updated_at_ms");
+          AccumulatePinTombstoneRow(tomb_accums[*tid], del.has_value(),
+                                    del.value_or(0.0),
+                                    td->contains("updated_at_ms"),
+                                    upd.has_value(), upd.value_or(0.0));
+        }
+      }
+    }
+  }
+  auto eval_disk_tomb = [&](const std::string& id, bool present,
+                            const std::optional<PinTombstoneStamp>& rcpt) {
+    const auto tit = tomb_accums.find(id);
+    const bool has_tomb =
+        tit != tomb_accums.end() && tit->second.has_positive_del;
+    const std::optional<PinTombstoneStamp> unique =
+        tit != tomb_accums.end() ? tit->second.unique_valid : std::nullopt;
+    return EvaluateReadbackTombstone(read_ok, present, has_tomb, unique, rcpt);
+  };
+  const bool writable = IsProfileWritableForPinReconcile(profile_id);
+  for (const std::string& id : active_ids) {
+    const std::optional<uint64_t> fence =
+        LastStartedProfileReadEpoch(profile_id);
+    const auto loc_it = disk_locs.find(id);
+    const bool present = read_ok && loc_it != disk_locs.end();
+    const ReadbackTombstoneEval eval =
+        eval_disk_tomb(id, present, FindPinUndoReceipt(profile_id, id));
+    std::optional<PinLocation> loc;
+    if (present) {
+      loc = loc_it->second;
+    }
+    auto actions = GlobalPinReconciler().OnReadbackCompleted(
+        profile_id, id, read_ok, read_started_epoch, present, loc, writable,
+        writable ? AllocPinGen() : 0, NextRequiredReadbackEpoch(profile_id),
+        eval.disk_tombstoned, fence);
+    if (!actions.empty()) {
+      if (eval.clear_stale_receipt) {
+        ErasePinUndoReceipt(profile_id, id);
+      }
+      if (eval.disk_tombstoned || present) {
+        ErasePinSnapshot(profile_id, id);
+      }
+    }
+    ExecutePinReconcileActions(actions);
+  }
+  if (read_ok) {
+    auto& verify_map = ReceiptVerifyMinEpochs();
+    bool schedule_retry_sync = false;
+    auto live = CollectLiveSidebars();
+    for (auto it = verify_map.begin(); it != verify_map.end();) {
+      if (it->first.first != profile_id ||
+          read_started_epoch < it->second.min_epoch) {
+        ++it;
+        continue;
+      }
+      const std::string id = it->first.second;
+      ReceiptVerifyEntry entry = std::move(it->second);
+      it = verify_map.erase(it);
+      const std::optional<PinTombstoneStamp> cur_receipt =
+          FindPinUndoReceipt(profile_id, id);
+      if (!MatchesUndoReceiptStamp(cur_receipt, entry.stamp)) {
+        continue;
+      }
+      const bool present = disk_locs.contains(id);
+      const ReadbackTombstoneEval eval =
+          eval_disk_tomb(id, present, cur_receipt);
+      if (present || eval.clear_stale_receipt) {
+        ErasePinUndoReceipt(profile_id, id);
+      }
+      if (eval.disk_tombstoned || present) {
+        ErasePinSnapshot(profile_id, id);
+      }
+      if (!present && !eval.disk_tombstoned && eval.clear_stale_receipt) {
+        for (const PinHolderState& h : entry.holders) {
+          base::WeakPtr<ZanInvarSidebar> sb =
+              PinTxnHelpers::FindLiveSidebarWeakById(live, h.sidebar_id);
+          TabPlacement* pl =
+              sb ? sb->FindTabPlacement(profile_id, h.tab_id) : nullptr;
+          if (pl && pl->bind_gen == h.bind_gen && pl->pin_id == id &&
+              pl->loc_edit_gen == entry.target_move_seq &&
+              pl->failed_create_pin_id == id) {
+            pl->failed_create_pin_id.clear();
+            pl->failed_create_store_ver = 0;
+            pl->failed_create_loc_edit_gen = 0;
+          }
+        }
+        schedule_retry_sync = true;
+      } else if (!present && !eval.disk_tombstoned &&
+                 !eval.clear_stale_receipt &&
+                 IsProfileWritableForPinReconcile(profile_id)) {
+        PinTxnHelpers::LatchFailedCreateForHolders(
+            profile_id, id, entry.target_move_seq, entry.holders);
+      }
+    }
+    if (schedule_retry_sync) {
+      for (const auto& sb : live) {
+        if (sb && sb->GetActiveProfileId() == profile_id) {
+          sb->SchedulePinSync();
+        }
+      }
+    }
+  } else {
+    auto& verify_map = ReceiptVerifyMinEpochs();
+    std::vector<std::pair<std::string, ReceiptVerifyEntry>> failed_entries;
+    std::vector<std::string> newly_retried_ids;
+    uint64_t retry_epoch = 0;
+    for (auto it = verify_map.begin(); it != verify_map.end();) {
+      if (it->first.first != profile_id ||
+          read_started_epoch < it->second.min_epoch) {
+        ++it;
+        continue;
+      }
+      if (!MatchesUndoReceiptStamp(
+              FindPinUndoReceipt(profile_id, it->first.second),
+              it->second.stamp)) {
+        it = verify_map.erase(it);
+        continue;
+      }
+      if (!it->second.retried) {
+        const uint64_t next_ep = NextRequiredReadbackEpoch(profile_id);
+        if (next_ep != 0) {
+          it->second.retried = true;
+          it->second.min_epoch = next_ep;
+          newly_retried_ids.push_back(it->first.second);
+          if (next_ep > retry_epoch) {
+            retry_epoch = next_ep;
+          }
+          ++it;
+          continue;
+        }
+      }
+      failed_entries.emplace_back(it->first.second, std::move(it->second));
+      it = verify_map.erase(it);
+    }
+    if (retry_epoch != 0 &&
+        !DispatchBackgroundProfileRead(profile_id, retry_epoch)) {
+      for (const std::string& id : newly_retried_ids) {
+        if (auto it = verify_map.find({profile_id, id});
+            it != verify_map.end()) {
+          failed_entries.emplace_back(id, std::move(it->second));
+          verify_map.erase(it);
+        }
+      }
+    }
+    for (const auto& [id, entry] : failed_entries) {
+      if (!MatchesUndoReceiptStamp(FindPinUndoReceipt(profile_id, id),
+                                   entry.stamp)) {
+        continue;
+      }
+      LOG(WARNING) << "Pin undo receipt verification read failed for " << id;
+      if (IsProfileWritableForPinReconcile(profile_id)) {
+        PinTxnHelpers::LatchFailedCreateForHolders(
+            profile_id, id, entry.target_move_seq, entry.holders);
       }
     }
   }

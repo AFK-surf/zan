@@ -1429,6 +1429,92 @@ void RunActionDrivenConvergenceFuzz(uint64_t base_seed, int runs) {
   }
 }
 
+void TestAbortKeyForExhaustedEpochIsolatesSiblingKeys() {
+  PinReconciler rec;
+  const PinLocation loc_a{"sp-a", ""};
+  const PinLocation loc_b{"sp-b", ""};
+  const PinHolderState h_a =
+      MakeHolder(1, 10, 100, "https://a.example", "sp-a", "", 1);
+  const PinHolderState h_b =
+      MakeHolder(1, 11, 101, "https://b.example", "sp-b", "", 2);
+
+  // Put (P, A) into awaiting-readback state and (P, B) into in-flight upsert.
+  rec.RegisterHolder("P", "A", h_a);
+  auto acts_a = rec.OnReadbackCompleted("P", "A", /*read_ok=*/true, 1,
+                                        /*disk_present=*/true, loc_a,
+                                        /*writable=*/true, /*next_op_gen=*/1,
+                                        /*next_readback_epoch=*/10);
+  CHECK(acts_a.size() == 1 &&
+        acts_a[0].kind == PinReconcileActionKind::kRequestReadback);
+  rec.RegisterHolder("P", "B", h_b);
+  auto acts_b = rec.OnReadbackCompleted("P", "B", /*read_ok=*/true, 1, false,
+                                        std::nullopt, /*writable=*/true,
+                                        /*next_op_gen=*/2,
+                                        /*next_readback_epoch=*/11);
+  CHECK(acts_b.size() == 1 &&
+        acts_b[0].kind == PinReconcileActionKind::kUpsert);
+  CHECK(rec.IsKeyManaged("P", "A"));
+  CHECK(rec.IsKeyManaged("P", "B"));
+
+  // Aborting A for exhausted epoch releases only A with kMarkVerify and leaves
+  // sibling B in the same profile intact.
+  auto abort_a = rec.AbortKeyForExhaustedEpoch("P", "A");
+  CHECK(abort_a.size() == 1);
+  CHECK(abort_a[0].kind == PinReconcileActionKind::kMarkVerify);
+  CHECK(abort_a[0].profile_id == "P");
+  CHECK(abort_a[0].pin_id == "A");
+  CHECK(abort_a[0].refresh_store);
+  CHECK(abort_a[0].affected_holders.size() == 1);
+  CHECK(abort_a[0].affected_holders[0].tab_id == 10);
+  CHECK(!rec.IsKeyManaged("P", "A"));
+  CHECK(rec.IsKeyManaged("P", "B"));
+
+  // Re-registering a new-generation holder on A must still fence late readbacks
+  // at UINT64_MAX without releasing the newly registered slot.
+  rec.RegisterHolder(
+      "P", "A", MakeHolder(1, 10, 200, "https://a.example", "sp-a", "", 3));
+  auto late_a = rec.OnReadbackCompleted("P", "A", /*read_ok=*/true, UINT64_MAX,
+                                        /*disk_present=*/true, loc_a,
+                                        /*writable=*/true, /*next_op_gen=*/3,
+                                        /*next_readback_epoch=*/12,
+                                        /*disk_tombstoned=*/false);
+  CHECK(late_a.empty());
+  CHECK(rec.IsKeyManaged("P", "A"));
+
+  // Sibling B still settles cleanly through write completion + readback.
+  auto finish_b = rec.OnOpFinished("P", "B", PinInflightOp::kUpsert,
+                                   /*op_gen=*/2, PinOpOutcome::kInserted, loc_b,
+                                   /*writable=*/true, /*next_op_gen=*/4,
+                                   /*next_readback_epoch=*/13);
+  CHECK(finish_b.size() == 1);
+  CHECK(finish_b[0].kind == PinReconcileActionKind::kRequestReadback);
+  CHECK(finish_b[0].required_readback_epoch == 13);
+  auto rb_b = rec.OnReadbackCompleted("P", "B", /*read_ok=*/true, 13,
+                                      /*disk_present=*/true, loc_b,
+                                      /*writable=*/true, /*next_op_gen=*/5,
+                                      /*next_readback_epoch=*/14);
+  CHECK(rb_b.size() == 1);
+  CHECK(rb_b[0].kind == PinReconcileActionKind::kFlushWaiters);
+  CHECK(rb_b[0].disk_known && rb_b[0].disk_present);
+  CHECK(!rec.IsKeyManaged("P", "B"));
+
+  // Missing key still emits kMarkVerify and fences future holders at UINT64_MAX.
+  auto abort_missing = rec.AbortKeyForExhaustedEpoch("P", "missing");
+  CHECK(abort_missing.size() == 1);
+  CHECK(abort_missing[0].kind == PinReconcileActionKind::kMarkVerify);
+  CHECK(abort_missing[0].refresh_store);
+  CHECK(abort_missing[0].affected_holders.empty());
+  rec.RegisterHolder(
+      "P", "missing",
+      MakeHolder(1, 12, 202, "https://m.example", "sp-m", "", 1));
+  auto late_missing = rec.OnReadbackCompleted(
+      "P", "missing", /*read_ok=*/true, UINT64_MAX, /*disk_present=*/true,
+      PinLocation{"sp-m", ""}, /*writable=*/true, /*next_op_gen=*/6,
+      /*next_readback_epoch=*/15, /*disk_tombstoned=*/false);
+  CHECK(late_missing.empty());
+  CHECK(rec.IsKeyManaged("P", "missing"));
+}
+
 }  // namespace
 
 int main() {
@@ -1461,6 +1547,7 @@ int main() {
   TestContradictoryTombstoneWrongTargetAndStaleGen();
   TestExternalDivergenceExhaustionEmitsMarkVerify();
   TestFullPatchLocationOnlyAndIdleReadOnlyMatch();
+  TestAbortKeyForExhaustedEpochIsolatesSiblingKeys();
   constexpr uint64_t kSeed = 0x5A414E3242310009ULL;
   constexpr int kRuns = 10000;
   RunActionDrivenConvergenceFuzz(kSeed, kRuns);

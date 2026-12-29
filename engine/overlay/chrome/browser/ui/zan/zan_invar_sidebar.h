@@ -838,6 +838,13 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnProfileDeletedPinCleanup(const std::string& profile_id,
                                   bool clear_global);
   void RevivePin(const std::string& profile_id, const std::string& pin_id);
+  static void ExecutePinReconcileActions(
+      const std::vector<zan::PinReconcileAction>& actions);
+  static void FeedPinReconcilerReadback(const std::string& profile_id,
+                                        uint64_t read_started_epoch,
+                                        const std::string& profile_status,
+                                        const base::DictValue* prof_dict);
+  static bool IsProfileWritableForPinReconcile(const std::string& profile_id);
   int OpenHeldBackPin(BrowserWindowInterface* browser, int row_id);
   void OpenHeldBackPins(BrowserWindowInterface* browser,
                         const std::string& method,
@@ -1075,6 +1082,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const std::string& profile_id,
       const std::map<std::string, std::string>& folder_spaces);
   friend struct PinTxnHelpers;
+  friend uint64_t AllocProfileReadEpoch(const std::string& profile_id,
+                                        uint64_t min_epoch);
+  friend bool DispatchBackgroundProfileRead(const std::string& profile_id,
+                                            uint64_t min_epoch);
 
   struct PendingArchive {
     PendingArchive();
