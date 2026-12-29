@@ -1253,6 +1253,47 @@ void TestCopyPasteCollisionMetaClearSafeDelete() {
         "deleting pasted copy never tombstones or deletes original converged bookmark on peer");
 }
 
+// Copying a rebound bookmark while sync is off duplicates its `zan_sync_id`
+// meta. The one-shot dedup must leave every effective ID unique before export,
+// or deleting the copy would tombstone the original on every other device.
+void TestOfflineCopiedSyncIdDedup() {
+  using Fix = zan::BookmarkSyncIdFix;
+  const std::string u1 = "aaaaaaaa-0000-4000-8000-000000000001",
+                    u2 = "aaaaaaaa-0000-4000-8000-000000000002",
+                    u3 = "aaaaaaaa-0000-4000-8000-000000000003",
+                    u4 = "aaaaaaaa-0000-4000-8000-000000000004";
+  // Pre-order decides between two rebound copies; untouched nodes are kept.
+  std::vector<zan::BookmarkSyncIdClaim> nodes = {
+      {u1, "remote-id-1"}, {u2, "remote-id-1"}, {u3, ""}, {u4, u4}};
+  auto fixes = zan::PlanBookmarkSyncIdDedup(nodes);
+  Check(fixes == std::vector<Fix>{Fix::kKeep, Fix::kClearMeta, Fix::kKeep, Fix::kKeep},
+        "first rebound node in pre-order keeps the shared ID, the offline copy falls back to its UUID");
+  nodes[1].meta_id.clear();
+  for (Fix f : zan::PlanBookmarkSyncIdDedup(nodes)) Check(f == Fix::kKeep, "dedup is idempotent");
+
+  // A node whose ID is its own UUID keeps it even when a rebound node claiming
+  // that UUID (in any letter case) comes first; reserved-root meta is no claim.
+  fixes = zan::PlanBookmarkSyncIdDedup(
+      {{u2, "AAAAAAAA-0000-4000-8000-000000000001"}, {u1, ""}, {u3, "bookmark_bar"}});
+  Check(fixes == std::vector<Fix>{Fix::kClearMeta, Fix::kKeep, Fix::kKeep},
+        "native UUID owner outranks an earlier rebound claimant");
+
+  // The duplicate cannot fall back to its own UUID when an earlier rebound node
+  // legitimately owns it: it needs a fresh ID instead of a second collision.
+  fixes = zan::PlanBookmarkSyncIdDedup({{u3, u1}, {u2, "remote-id-1"}, {u1, "remote-id-1"}});
+  Check(fixes == std::vector<Fix>{Fix::kKeep, Fix::kKeep, Fix::kReassign},
+        "duplicate whose own UUID is already owned is reassigned");
+
+  // Defense in depth: duplicated IDs reaching the export never duplicate on the wire.
+  const auto doc = zan::BuildBookmarksExportDoc(
+      true,
+      {{"remote-id-1", "Spec", std::string("https://spec.example/"), "bookmark_bar", 0, 1000, {}},
+       {"remote-id-1", "Spec", std::string("https://spec.example/"), "other", 0, 1000, {}}},
+      {}, 2000);
+  Check(doc.has_value() && doc->bookmarks.size() == 1 && doc->bookmarks[0].parent_id == "bookmark_bar",
+        "export emits a duplicated local ID once, first in pre-order");
+}
+
 }  // namespace
 
 int main() {
@@ -1310,6 +1351,7 @@ int main() {
   TestPostConvergenceRenameAndDeleteSync();
   TestPersistedHasAppliedRemoteAndInitialPullFollowup();
   TestCopyPasteCollisionMetaClearSafeDelete();
+  TestOfflineCopiedSyncIdDedup();
 
   std::cout << "SYNC_BOOKMARKS_POLICY_OK (" << g_checks << " checks)\n";
   return 0;
