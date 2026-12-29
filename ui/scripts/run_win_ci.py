@@ -746,6 +746,7 @@ def run_lane_b(
     set_vars = {
         "ZAN_WIN_TEST_WORKERS": base_env.get("ZAN_WIN_TEST_WORKERS") or "2",
         "PYTHONUTF8": "1",
+        "PYTHONUNBUFFERED": "1",
     }
     if updater_bin:
         set_vars["ZAN_PREBUILT_UPDATER_BIN"] = updater_bin

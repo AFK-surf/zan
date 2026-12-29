@@ -8,6 +8,7 @@ from collections.abc import Mapping
 import argparse
 import concurrent.futures
 import glob
+import math
 import os
 from pathlib import Path
 import re
@@ -16,15 +17,52 @@ import sys
 import tempfile
 import time
 
-from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags, run_capture
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_summary, deadline_context, linker_flags, run_capture
 
 EXTRA_CC_SRCS = {
     "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
     "peek_motion_policy_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
 WORKERS = 4
+TIMEOUT_EXIT_CODE = 124
+SUBTEST_TIMEOUT_ENV = "ZAN_WIN_SUBTEST_TIMEOUT_SECS"
+DEFAULT_SUBTEST_TIMEOUT_SECS = 180.0
+HEARTBEAT_ENV = "ZAN_WIN_TEST_HEARTBEAT_SECS"
+DEFAULT_HEARTBEAT_SECS = 30.0
+MAX_TIMEOUT_SECS = 86400.0
+FAILURE_TAIL_LINES = 20
 # Runs the zan-updater run_win_ci.py builds beside Lane A, so it waits for ZAN_PREBUILT_UPDATER_READY_FILE when set.
 UPDATER_TEST = "updater_wire_parity_test.py"
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _resolve_float_env(
+    env: Mapping[str, str] | None,
+    key: str,
+    default: float,
+    *,
+    allow_zero: bool = False,
+) -> float:
+    raw = (os.environ if env is None else env).get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        kind = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"Invalid {key}={raw!r}: expected a {kind} finite number <= {int(MAX_TIMEOUT_SECS)}") from exc
+    if not math.isfinite(value) or value < 0 or value > MAX_TIMEOUT_SECS or (not allow_zero and value <= 0):
+        kind = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"Invalid {key}={raw!r}: expected a {kind} finite number <= {int(MAX_TIMEOUT_SECS)}")
+    return value
+
+
+def resolve_subtest_timeout(env: Mapping[str, str] | None = None) -> float:
+    return _resolve_float_env(env, SUBTEST_TIMEOUT_ENV, DEFAULT_SUBTEST_TIMEOUT_SECS, allow_zero=False)
+
+
+def resolve_heartbeat_secs(env: Mapping[str, str] | None = None) -> float:
+    return _resolve_float_env(env, HEARTBEAT_ENV, DEFAULT_HEARTBEAT_SECS, allow_zero=True)
 
 
 def resolve_workers(env: Mapping[str, str] | None = None) -> int:
@@ -82,25 +120,48 @@ class CasBuild(list):
         self.out = out
 
 
-def _capture(cmd: list[str]) -> tuple[int, str]:
-    proc = run_capture(cmd, prefix="zan_win_test_out_", runner=subprocess.run)
-    return proc.returncode, proc.stdout or ""
+def _capture(cmd: list[str], *, timeout: float | None = None) -> tuple[int, str]:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = run_capture(cmd, prefix="zan_win_test_out_", runner=subprocess.run)
+        return proc.returncode, proc.stdout or ""
+    effective_timeout = resolve_subtest_timeout() if timeout is None else timeout
+    try:
+        proc = run_capture(cmd, prefix="zan_win_test_out_", timeout=effective_timeout)
+        return proc.returncode, proc.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.output if isinstance(exc.output, str) else ""
+        if partial and not partial.endswith("\n"):
+            partial += "\n"
+        cmd_str = " ".join(cmd)
+        return TIMEOUT_EXIT_CODE, f"{partial}TIMEOUT: {cmd_str} exceeded {effective_timeout:.1f}s\n"
 
 
-def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
+def run_cmds(cmds: list[list[str]], *, timeout: float | None = None) -> tuple[int, str, float]:
     started = time.monotonic()
+    total_timeout = resolve_subtest_timeout() if timeout is None else timeout
+    deadline = started + total_timeout
     chunks: list[str] = []
     rc = 0
-    for cmd in cmds:
-        if isinstance(cmd, CasBuild):
-            step_rc, out, _ = cas_build(list(cmd), cmd.out, run=_capture)
-        else:
-            step_rc, out = _capture(cmd)
-        if out:
-            chunks.append(out)
-        if step_rc != 0:
-            rc = step_rc
-            break
+
+    def bounded_capture(cmd: list[str]) -> tuple[int, str]:
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            return _capture(cmd)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return TIMEOUT_EXIT_CODE, f"TIMEOUT: {' '.join(cmd)} exceeded {total_timeout:.1f}s\n"
+        return _capture(cmd, timeout=max(0.05, remaining))
+
+    with deadline_context(deadline):
+        for cmd in cmds:
+            if isinstance(cmd, CasBuild):
+                step_rc, out, _ = cas_build(list(cmd), cmd.out, run=bounded_capture)
+            else:
+                step_rc, out = bounded_capture(cmd)
+            if out:
+                chunks.append(out)
+            if step_rc != 0:
+                rc = step_rc
+                break
     return rc, "".join(chunks), time.monotonic() - started
 
 
@@ -124,6 +185,7 @@ def execute_tasks(
     boost_file: str = "",
     updater_ready_file: str = "",
     poll_interval: float = 0.25,
+    heartbeat_secs: float | None = None,
     runner=run_cmds,
 ) -> tuple[dict[str, tuple[int, str, float]], bool]:
     """Run ordered_tasks with up to `workers` concurrent slots, expanding to `boost_workers` once `boost_file` appears.
@@ -134,16 +196,22 @@ def execute_tasks(
     can_boost = bool(boost_file) and max_workers > workers
     active_limit = workers
     boosted = False
+    hb_secs = resolve_heartbeat_secs() if heartbeat_secs is None else heartbeat_secs
+    started_all = time.monotonic()
+    next_hb = (started_all + hb_secs) if hb_secs > 0 else None
     completed: dict[str, tuple[int, str, float]] = {}
     deferred = [t for t in ordered_tasks if updater_ready_file and os.path.basename(t[1]) == UPDATER_TEST]
     pending = deque(t for t in ordered_tasks if t not in deferred)
     in_flight: dict[concurrent.futures.Future, str] = {}
+    in_flight_started: dict[concurrent.futures.Future, float] = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         def fill_slots() -> None:
             while len(in_flight) < active_limit and pending:
                 name, _, cmds = pending.popleft()
-                in_flight[executor.submit(runner, cmds)] = name
+                fut = executor.submit(runner, cmds)
+                in_flight[fut] = name
+                in_flight_started[fut] = time.monotonic()
 
         def release_deferred() -> None:
             nonlocal deferred
@@ -162,7 +230,12 @@ def execute_tasks(
         fill_slots()
         while in_flight or deferred:
             if in_flight:
-                timeout = poll_interval if (deferred or (can_boost and not boosted)) else None
+                waits: list[float] = []
+                if deferred or (can_boost and not boosted):
+                    waits.append(poll_interval)
+                if next_hb is not None:
+                    waits.append(max(0.01, next_hb - time.monotonic()))
+                timeout = min(waits) if waits else None
                 done, _ = concurrent.futures.wait(
                     in_flight,
                     timeout=timeout,
@@ -170,7 +243,19 @@ def execute_tasks(
                 )
                 for fut in done:
                     name = in_flight.pop(fut)
-                    completed[name] = fut.result()
+                    in_flight_started.pop(fut, None)
+                    res = fut.result()
+                    completed[name] = res
+                    rc, out, secs = res
+                    print(f"[win-tests] done {name} (rc={rc}, {secs:.1f}s)", file=sys.stderr, flush=True)
+                    if rc != 0 and out:
+                        tail_lines = out.splitlines()[-FAILURE_TAIL_LINES:]
+                        if tail_lines:
+                            print(
+                                f"[win-tests] tail {name} (rc={rc}):\n" + "\n".join(tail_lines),
+                                file=sys.stderr,
+                                flush=True,
+                            )
             else:
                 time.sleep(poll_interval)
             if deferred:
@@ -179,6 +264,26 @@ def execute_tasks(
                 active_limit = max_workers
                 boosted = True
             fill_slots()
+            now = time.monotonic()
+            if next_hb is not None and now >= next_hb:
+                if in_flight:
+                    running = ", ".join(
+                        f"{name} ({now - in_flight_started[fut]:.0f}s)"
+                        for fut, name in sorted(in_flight.items(), key=lambda item: in_flight_started[item[0]])
+                    )
+                    print(
+                        f"[win-tests] still running ({now - started_all:.0f}s): {running}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                elif deferred:
+                    waiting_names = ", ".join(t[0] for t in deferred)
+                    print(
+                        f"[win-tests] waiting for prebuilt updater ({now - started_all:.0f}s): {waiting_names}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                next_hb = now + hb_secs
 
     return completed, boosted
 
@@ -258,6 +363,8 @@ def _main(stats: str, windows_only: bool = False) -> int:
     try:
         workers = resolve_workers()
         boost_workers = resolve_boost_workers(os.environ, workers)
+        subtest_timeout = resolve_subtest_timeout()
+        heartbeat_secs = resolve_heartbeat_secs()
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
@@ -290,6 +397,8 @@ def _main(stats: str, windows_only: bool = False) -> int:
         boost_workers=boost_workers,
         boost_file=boost_file,
         updater_ready_file=updater_ready_file,
+        heartbeat_secs=heartbeat_secs,
+        runner=lambda cmds: run_cmds(cmds, timeout=subtest_timeout),
     )
     results = [(name, completed[name]) for name, _, _ in tasks]
 

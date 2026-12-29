@@ -85,6 +85,28 @@ def cancel_context(cancel_event: threading.Event | None):
             _PROBE_CTX.cancel_event = prev
 
 
+class _PchTimeoutError(RuntimeError):
+    def __init__(self, rc: int, output: str) -> None:
+        super().__init__(output)
+        self.rc = rc
+        self.output = output
+
+
+@contextlib.contextmanager
+def deadline_context(deadline: float | None):
+    prev = getattr(_PROBE_CTX, "deadline", _PROBE_UNSET)
+    if deadline is not None:
+        _PROBE_CTX.deadline = deadline
+    try:
+        yield
+    finally:
+        if prev is _PROBE_UNSET:
+            if hasattr(_PROBE_CTX, "deadline"):
+                delattr(_PROBE_CTX, "deadline")
+        else:
+            _PROBE_CTX.deadline = prev
+
+
 def _probe_pgid_alive(pgid: int) -> bool:
     if pgid <= 0:
         return False
@@ -178,6 +200,20 @@ def _kill_probe_tree(proc: subprocess.Popen[bytes], *, isolate_pg: bool = True) 
             pass
 
 
+def _format_timeout_expired(exc: subprocess.TimeoutExpired) -> str:
+    chunks: list[str] = []
+    for part in (exc.output, exc.stderr):
+        if isinstance(part, bytes):
+            part = part.decode("utf-8", errors="replace")
+        if isinstance(part, str) and part:
+            chunks.append(part if part.endswith("\n") else part + "\n")
+    text = "".join(chunks)
+    if "TIMEOUT:" not in text:
+        cmd_str = " ".join(str(x) for x in exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
+        text += f"TIMEOUT: {cmd_str} exceeded {exc.timeout:.1f}s\n"
+    return text
+
+
 def _run_compiler_version(
     compiler: str,
     *,
@@ -187,7 +223,17 @@ def _run_compiler_version(
     if ev is not None and ev.is_set():
         raise ProbeCancelledError(f"compiler probe cancelled before start: {compiler}")
     cmd = [compiler, "--version"]
-    timeout = _compiler_version_timeout()
+    base_timeout = _compiler_version_timeout()
+    ctx_deadline: float | None = getattr(_PROBE_CTX, "deadline", None)
+    if ctx_deadline is not None:
+        remaining = ctx_deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(
+                cmd, base_timeout, output="", stderr=f"TIMEOUT: {' '.join(cmd)} exceeded shared deadline\n",
+            )
+        timeout = min(base_timeout, max(0.05, remaining))
+    else:
+        timeout = base_timeout
     if subprocess.run is not _ORIG_SUBPROCESS_RUN:
         return run_capture(
             cmd,
@@ -270,10 +316,14 @@ _compiler_version.cache_clear = _compiler_version_cached.cache_clear  # type: ig
 _compiler_version.cache_info = _compiler_version_cached.cache_info  # type: ignore[attr-defined]
 
 
-def is_clang(compiler: str) -> bool:
+def is_clang(compiler: str, *, propagate_timeout: bool = False) -> bool:
     try:
         proc = _compiler_version(compiler, os.environ.get("PATH", ""))
-    except (OSError, subprocess.TimeoutExpired, ProbeCancelledError):
+    except subprocess.TimeoutExpired:
+        if propagate_timeout:
+            raise
+        return False
+    except (OSError, ProbeCancelledError):
         return False
     return "clang" in proc.stdout.lower()
 
@@ -994,9 +1044,14 @@ def _extract_safe_top_includes(src_path: str) -> set[str]:
     return incs
 
 
-def _pch_flags_and_sources(cmd: Sequence[str], out: str) -> tuple[list[str], list[str]] | None:
+def _pch_flags_and_sources(
+    cmd: Sequence[str],
+    out: str,
+    *,
+    propagate_timeout: bool = False,
+) -> tuple[list[str], list[str]] | None:
     """Return `(pch_build_flags, cpp_sources)` when `cmd` is eligible for a strict-subset Clang PCH, else None."""
-    if not cmd or not is_clang(cmd[0]):
+    if not cmd or not is_clang(cmd[0], propagate_timeout=propagate_timeout):
         return None
     flags: list[str] = []
     sources: list[str] = []
@@ -1046,12 +1101,21 @@ def _pch_flags_and_sources(cmd: Sequence[str], out: str) -> tuple[list[str], lis
     return flags, sources
 
 
-def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
+def _ensure_pch(
+    cmd: Sequence[str],
+    out: str,
+    *,
+    run: Callable[[list[str]], tuple[int, str]] = _default_run,
+) -> tuple[str, str] | None:
     """Return `(pch_path, hdr_path)` for `cmd` when ZAN_CPP_PCH_DIR is set and a strict-subset profile matches."""
     pch_dir = os.environ.get(PCH_DIR_ENV)
     if not pch_dir:
         return None
-    parsed = _pch_flags_and_sources(cmd, out)
+    deadline: float | None = getattr(_PROBE_CTX, "deadline", None)
+    try:
+        parsed = _pch_flags_and_sources(cmd, out, propagate_timeout=deadline is not None)
+    except subprocess.TimeoutExpired as exc:
+        raise _PchTimeoutError(124, _format_timeout_expired(exc)) from exc
     if parsed is None:
         return None
     flags, sources = parsed
@@ -1070,8 +1134,14 @@ def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
     if chosen is None:
         return None
     prof_name, headers = chosen
+    try:
+        compiler_ident = _compiler_identity(cmd[0], os.environ.get("PATH", ""))
+    except subprocess.TimeoutExpired as exc:
+        if deadline is not None:
+            raise _PchTimeoutError(124, _format_timeout_expired(exc)) from exc
+        return None
     key_blob = json.dumps({
-        "compiler": _compiler_identity(cmd[0], os.environ.get("PATH", "")),
+        "compiler": compiler_ident,
         "flags": flags,
         "profile": prof_name,
         "headers": headers,
@@ -1085,7 +1155,13 @@ def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
     pch_path = os.path.join(pch_dir, f"{prof_name}_{key}.h.pch")
     if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
         return pch_path, hdr_path
-    with key_lock:
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0 or not key_lock.acquire(timeout=max(0.01, rem)):
+            raise _PchTimeoutError(124, f"TIMEOUT: waiting for PCH lock ({prof_name}_{key})\n")
+    else:
+        key_lock.acquire()
+    try:
         if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
             return pch_path, hdr_path
         lock_fh = None
@@ -1094,7 +1170,18 @@ def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
             if os.name != "nt":
                 import fcntl
                 lock_fh = open(os.path.join(pch_dir, f".{prof_name}_{key}.lock"), "wb")
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                if deadline is not None:
+                    while True:
+                        try:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                raise _PchTimeoutError(124, f"TIMEOUT: waiting for PCH file lock ({prof_name}_{key})\n")
+                            time.sleep(min(0.05, max(0.005, rem)))
+                else:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
                 if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
                     return pch_path, hdr_path
             if not os.path.isfile(hdr_path):
@@ -1111,12 +1198,28 @@ def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
                     if not os.path.isfile(hdr_path):
                         raise
             tmp_pch = f"{pch_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            pch_cmd = [cmd[0], *flags, "-x", "c++-header", hdr_path, "-o", tmp_pch]
             try:
-                proc = run_capture(
-                    [cmd[0], *flags, "-x", "c++-header", hdr_path, "-o", tmp_pch],
-                    prefix="zan_pch_",
-                )
-                if proc.returncode != 0:
+                if run is not _default_run:
+                    pch_rc, pch_out = run(pch_cmd)
+                elif deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise _PchTimeoutError(124, f"TIMEOUT: {' '.join(pch_cmd)}\n")
+                    try:
+                        proc = run_capture(pch_cmd, prefix="zan_pch_", timeout=max(0.05, rem))
+                        pch_rc, pch_out = proc.returncode, proc.stdout or ""
+                    except subprocess.TimeoutExpired as exc:
+                        partial = exc.output if isinstance(exc.output, str) else ""
+                        if partial and not partial.endswith("\n"):
+                            partial += "\n"
+                        raise _PchTimeoutError(124, f"{partial}TIMEOUT: {' '.join(pch_cmd)}\n") from exc
+                else:
+                    proc = run_capture(pch_cmd, prefix="zan_pch_")
+                    pch_rc, pch_out = proc.returncode, proc.stdout or ""
+                if pch_rc != 0:
+                    if pch_rc == 124 and (deadline is not None or "TIMEOUT:" in pch_out):
+                        raise _PchTimeoutError(pch_rc, pch_out)
                     if os.path.isfile(pch_path) and os.path.isfile(hdr_path):
                         return pch_path, hdr_path
                     with _PCH_LOCK:
@@ -1146,6 +1249,8 @@ def _ensure_pch(cmd: Sequence[str], out: str) -> tuple[str, str] | None:
                     lock_fh.close()
                 except OSError:
                     pass
+    finally:
+        key_lock.release()
 
 
 def _with_pch_cmd(cmd: Sequence[str], pch_path: str) -> list[str]:
@@ -1225,7 +1330,10 @@ def cas_syntax_check(
     contract as `cas_build`. Only a clean (rc=0, empty output) check is cached."""
     cas = os.environ.get(CAS_DIR_ENV)
     if not cas:
-        pch = _ensure_pch(cmd, "")
+        try:
+            pch = _ensure_pch(cmd, "", run=run)
+        except _PchTimeoutError as exc:
+            return exc.rc, exc.output, "fail"
         rc, output = run(_with_pch_cmd(cmd, pch[0]) if pch else list(cmd))
         return rc, output, "bypass"
     build = _Build(cmd, "", work)
@@ -1239,12 +1347,21 @@ def cas_syntax_check(
         if _lookup_check(cas, build, key):
             _cas_record("hit")
             return 0, "", "hit"
+    except subprocess.TimeoutExpired as exc:
+        if getattr(_PROBE_CTX, "deadline", None) is not None:
+            _cas_record("fail")
+            return 124, _format_timeout_expired(exc), "fail"
+        key = key if isinstance(key, str) else None
     except _CAS_ERRORS:
         key = key if isinstance(key, str) else None
     fd, depfile = tempfile.mkstemp(suffix=".d")
     os.close(fd)
     try:
-        pch = _ensure_pch(build.cmd, "")
+        try:
+            pch = _ensure_pch(build.cmd, "", run=run)
+        except _PchTimeoutError as exc:
+            _cas_record("fail")
+            return exc.rc, exc.output, "fail"
         exec_cmd = _with_pch_cmd(build.cmd, pch[0]) if pch else list(build.cmd)
         rc, output = run([*exec_cmd, "-MD", "-MF", depfile])
         if rc != 0:
@@ -1291,7 +1408,10 @@ def cas_build(
     kind one of CAS_KINDS. Without ZAN_CPP_CAS_DIR it runs `cmd` as it is. Only a build that exited 0 is kept."""
     cas = os.environ.get(CAS_DIR_ENV)
     if not cas:
-        pch = _ensure_pch(cmd, str(out))
+        try:
+            pch = _ensure_pch(cmd, str(out), run=run)
+        except _PchTimeoutError as exc:
+            return exc.rc, exc.output, "fail"
         rc, output = run(_with_pch_cmd(cmd, pch[0]) if pch else list(cmd))
         return rc, output, "bypass"
     build = _Build(cmd, out, work)
@@ -1305,12 +1425,21 @@ def cas_build(
         if _lookup(cas, build, key):
             _cas_record("hit")
             return 0, "", "hit"
+    except subprocess.TimeoutExpired as exc:
+        if getattr(_PROBE_CTX, "deadline", None) is not None:
+            _cas_record("fail")
+            return 124, _format_timeout_expired(exc), "fail"
+        key = key if isinstance(key, str) else None
     except _CAS_ERRORS:
         key = key if isinstance(key, str) else None
     fd, depfile = tempfile.mkstemp(suffix=".d")
     os.close(fd)
     try:
-        pch = _ensure_pch(build.cmd, build.out)
+        try:
+            pch = _ensure_pch(build.cmd, build.out, run=run)
+        except _PchTimeoutError as exc:
+            _cas_record("fail")
+            return exc.rc, exc.output, "fail"
         exec_cmd = _with_pch_cmd(build.cmd, pch[0]) if pch else list(build.cmd)
         rc, output = run([*exec_cmd, "-MD", "-MF", depfile])
         if rc != 0:
