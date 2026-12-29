@@ -75,6 +75,7 @@ fn thaw_cli_config(c : SessionCfg) -> SyncCliConfig {
 struct AuthBox {
   mut tokens : zan_sync_core::OAuthTokens
   mut refreshed_once : Bool
+  mut refresh_err : Option[DriveCallErr]
 }
 
 struct SyncSession {
@@ -99,7 +100,7 @@ fn new_sync_session(
     cfg: freeze_cli_config(cfg),
     cmd,
     start_mono_ms,
-    auth: Mutex::new(AuthBox::{ tokens, refreshed_once }),
+    auth: Mutex::new(AuthBox::{ tokens, refreshed_once, refresh_err: None }),
     retry: dal::RetryPolicy::default(),
   }
 }
@@ -246,11 +247,22 @@ fn call_drive_with_keep[T](
           if !a.refreshed_once {
             a.refreshed_once = true
             match refresh_access_token(s.w, thaw_cli_config(s.cfg), a.tokens, cmd=s.cmd) {
-              Ok(nt) => { a.tokens = nt; return Ok(()) }
-              Err(re) => return Err(refresh_err_to_drive(re))
+              Ok(nt) => {
+                a.tokens = nt
+                a.refresh_err = None
+                return Ok(())
+              }
+              Err(re) => {
+                let de = refresh_err_to_drive(re)
+                a.refresh_err = Some(de)
+                return Err(de)
+              }
             }
           }
-          Err(DriveCallErr::Reauth(401, msg))
+          match a.refresh_err {
+            Some(prev_err) => Err(prev_err)
+            None => Err(DriveCallErr::Reauth(401, msg))
+          }
         })
         match refresh_res {
           Ok(_) => continue

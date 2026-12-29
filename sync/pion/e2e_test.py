@@ -46,6 +46,12 @@ class MockGoogleState:
         self.force_patch_500_name = None
         self.fail_after_n_posts = None
         self.post_count = 0
+        self.block_post_after = None
+        self.kill_gate_hit = threading.Event()
+        self.kill_gate_release = threading.Event()
+        self.force_refresh_status = None
+        self.invalidate_token_after_list = False
+        self.tcp_connections = 0
         self.max_chunk_bytes = None
         self.token_expires_in = 3600
 
@@ -75,6 +81,13 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def make_handler(state: MockGoogleState):
     class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            with state.lock:
+                state.tcp_connections += 1
+
         def log_message(self, fmt, *args):
             pass
 
@@ -179,6 +192,11 @@ def make_handler(state: MockGoogleState):
                         return
                     rt = flat.get("refresh_token", "")
                     with state.lock:
+                        forced_refresh_st = state.force_refresh_status
+                    if forced_refresh_st is not None:
+                        self._send_json(forced_refresh_st, {"error": "temporarily_unavailable"})
+                        return
+                    with state.lock:
                         if state.force_401 or rt not in state.refresh_to_email:
                             self._send_json(401, {"error": "invalid_grant"})
                             return
@@ -200,11 +218,20 @@ def make_handler(state: MockGoogleState):
                 if self._check_rate_limit():
                     return
                 with state.lock:
-                    if state.fail_after_n_posts is not None and state.post_count >= state.fail_after_n_posts:
+                    if state.block_post_after is not None and state.post_count >= state.block_post_after:
+                        should_block = True
+                        fail_post = False
+                    elif state.fail_after_n_posts is not None and state.post_count >= state.fail_after_n_posts:
+                        should_block = False
                         fail_post = True
                     else:
                         state.post_count += 1
+                        should_block = False
                         fail_post = False
+                if should_block:
+                    state.kill_gate_hit.set()
+                    state.kill_gate_release.wait(timeout=30)
+                    return
                 if fail_post:
                     self._send_json(400, {"error": {"code": 400, "message": "simulated mid-upload interruption"}})
                     return
@@ -316,15 +343,6 @@ def make_handler(state: MockGoogleState):
                     state.drive_requests.append(("GET", self.path))
                 if self._check_rate_limit():
                     return
-                with state.lock:
-                    if state.fail_after_n_posts is not None and state.post_count >= state.fail_after_n_posts:
-                        fail_post = True
-                    else:
-                        state.post_count += 1
-                        fail_post = False
-                if fail_post:
-                    self._send_json(400, {"error": {"code": 400, "message": "simulated mid-upload interruption"}})
-                    return
                 email = self._auth_email()
                 if not email:
                     self._send_json(401, {"error": {"code": 401}})
@@ -343,6 +361,11 @@ def make_handler(state: MockGoogleState):
                             "version": rec["version"],
                             "modifiedTime": rec["modifiedTime"],
                         })
+                    if state.invalidate_token_after_list:
+                        state.invalidate_token_after_list = False
+                        for tok, em in list(state.token_to_email.items()):
+                            if em == email:
+                                del state.token_to_email[tok]
                 items.sort(key=lambda x: (x["name"], x["id"]))
                 self._send_json(200, {"files": items})
                 return
@@ -372,6 +395,7 @@ def make_handler(state: MockGoogleState):
                     m = re.match(r"bytes=(\d+)-(\d*)", rng)
                     if not m:
                         self.send_response(416)
+                        self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     start = int(m.group(1))
@@ -379,6 +403,7 @@ def make_handler(state: MockGoogleState):
                     if start >= len(data):
                         self.send_response(416)
                         self.send_header("Content-Range", f"bytes */{len(data)}")
+                        self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     end = min(end, len(data) - 1)
@@ -407,15 +432,6 @@ def make_handler(state: MockGoogleState):
                 with state.lock:
                     state.drive_requests.append(("DELETE", self.path))
                 if self._check_rate_limit():
-                    return
-                with state.lock:
-                    if state.fail_after_n_posts is not None and state.post_count >= state.fail_after_n_posts:
-                        fail_post = True
-                    else:
-                        state.post_count += 1
-                        fail_post = False
-                if fail_post:
-                    self._send_json(400, {"error": {"code": 400, "message": "simulated mid-upload interruption"}})
                     return
                 email = self._auth_email()
                 if not email:
@@ -1472,15 +1488,18 @@ def run_all_tests(bin_path):
 
             with state.lock:
                 state.drive_requests.clear()
+                conns_before_m1 = state.tcp_connections
             r_m1 = run_cli(bin_path, common_sync + ["--data-dir", dir_m, "--keyring-file", kr_m], env=sync_env)
             assert r_m1.returncode == 0, r_m1.stderr
             with state.lock:
                 m1_reqs = list(state.drive_requests)
+                m1_conns = state.tcp_connections - conns_before_m1
                 m_files = state.account_files("multi53@example.com")
                 own_hist_fids = {fid for fid, rec in m_files.items() if rec["name"].startswith(f"v1/devices/{dev_m_id}/history/")}
             own_hist_gets = [p for m, p in m1_reqs if m == "GET" and any(f"/files/{fid}" in p for fid in own_hist_fids)]
             assert len(own_hist_gets) == 0, f"Step 3 must not re-GET own freshly uploaded history buckets, got {len(own_hist_gets)} GETs (total Drive reqs={len(m1_reqs)})"
             assert len(m1_reqs) <= 65, f"Expected <=65 Drive requests for 53-bucket first sync, got {len(m1_reqs)}"
+            assert m1_conns < len(m1_reqs) // 2, f"Expected HTTP/1.1 keep-alive connection reuse (conns={m1_conns} vs reqs={len(m1_reqs)})"
             inbox_m1 = json.load(open(os.path.join(pdir(dir_m), "inbox.json")))
             vids_m1 = {v["visit_id"] for v in inbox_m1["history_visits"]}
             assert len(inbox_m1["history_visits"]) == 502 and "ov1" in vids_m1 and "ov2" in vids_m1 and "vm_0" in vids_m1 and "vm_499" in vids_m1
@@ -1541,7 +1560,117 @@ def run_all_tests(bin_path):
             assert r_ext.returncode == 0, r_ext.stderr
             vids_ext = {v["visit_id"] for v in json.load(open(os.path.join(pdir(dir_r), "inbox.json")))["history_visits"]}
             assert "v_ext" in vids_ext, "External version bump on own bucket must not be skipped"
-            print("[PASS] 9. 53-bucket first sync (0 own-bucket GETs), mid-upload checkpoint resume (0 dup uploads), and remote version invalidation")
+
+            # 9D) Deterministic hard kill (SIGKILL / TerminateProcess) mid-upload after 2 checkpoint batches (12 POSTs):
+            #     state.json already has >=12 checkpointed entries while last_sync_ms==0 and no inbox.json;
+            #     restarting zan-sync resumes with 0 duplicate uploads, 0 duplicate remote names, and 500/500 visits.
+            dir_k = os.path.join(tmp, "kill53")
+            kr_k = os.path.join(tmp, "kr_k")
+            with state.lock:
+                state.about_email = "kill53@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_k, kr_k)
+            assert rc == 0, err
+            dev_k_id = json.load(open(os.path.join(pdir(dir_k), "state.json")))["device_id"]
+            outbox_53_k = dict(outbox_53)
+            outbox_53_k["meta"] = dict(outbox_53["meta"], device_id=dev_k_id)
+            json.dump(outbox_53_k, open(os.path.join(pdir(dir_k), "outbox.json"), "w"))
+
+            with state.lock:
+                state.drive_requests.clear()
+                state.post_count = 0
+                state.block_post_after = 12
+                state.kill_gate_hit.clear()
+                state.kill_gate_release.clear()
+            merged_k_env = os.environ.copy()
+            merged_k_env.update(sync_env)
+            proc_k = subprocess.Popen(
+                [bin_path] + common_sync + ["--data-dir", dir_k, "--keyring-file", kr_k],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=merged_k_env,
+            )
+            try:
+                if not state.kill_gate_hit.wait(timeout=15):
+                    rc_early = proc_k.poll()
+                    err_txt = ""
+                    if rc_early is not None:
+                        _, err_bytes = proc_k.communicate(timeout=5)
+                        err_txt = err_bytes.decode("utf-8", errors="replace")
+                    raise AssertionError(
+                        f"Timed out waiting for 13th POST kill gate (rc={rc_early}, post_count={state.post_count}, stderr={err_txt!r})"
+                    )
+                st_k_path = os.path.join(pdir(dir_k), "state.json")
+                deadline = time.monotonic() + 10.0
+                st_k_mid = None
+                while time.monotonic() < deadline:
+                    try:
+                        cand = json.load(open(st_k_path))
+                        if len(cand.get("file_ids", {})) >= 12 and len(cand.get("content_hashes", {})) >= 12:
+                            st_k_mid = cand
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.01)
+                proc_k.kill()
+                proc_k.wait(timeout=10)
+            finally:
+                with state.lock:
+                    state.block_post_after = None
+                state.kill_gate_release.set()
+                if proc_k.poll() is None:
+                    proc_k.kill()
+                    proc_k.wait(timeout=10)
+            assert st_k_mid is not None, "Expected >=12 checkpointed file_ids/content_hashes on disk before kill()"
+            st_k_disk = json.load(open(os.path.join(pdir(dir_k), "state.json")))
+            assert len(st_k_disk["file_ids"]) >= 12 and len(st_k_disk["content_hashes"]) >= 12
+            assert st_k_disk["last_sync_ms"] == 0, f"Expected last_sync_ms==0 after mid-upload kill, got {st_k_disk['last_sync_ms']}"
+            assert not os.path.exists(os.path.join(pdir(dir_k), "inbox.json")), "inbox.json must not exist after mid-upload kill"
+
+            with state.lock:
+                state.drive_requests.clear()
+            r_k_res = run_cli(bin_path, common_sync + ["--data-dir", dir_k, "--keyring-file", kr_k], env=sync_env)
+            assert r_k_res.returncode == 0, r_k_res.stderr
+            with state.lock:
+                k_res_reqs = list(state.drive_requests)
+                k_files = list(state.account_files("kill53@example.com").values())
+            k_res_writes = [(m, p) for m, p in k_res_reqs if m in ("POST", "PATCH")]
+            assert len(k_res_writes) == 57 - len(st_k_disk["content_hashes"]), (
+                f"Expected {57 - len(st_k_disk['content_hashes'])} remaining writes after kill(), got {len(k_res_writes)}"
+            )
+            k_names = [rec["name"] for rec in k_files]
+            assert len(k_names) == len(set(k_names)), f"Duplicate remote filenames after kill()+resume: {len(k_names)} vs {len(set(k_names))}"
+            inbox_k = json.load(open(os.path.join(pdir(dir_k), "inbox.json")))
+            assert len(inbox_k["history_visits"]) == 500 and len({v["visit_id"] for v in inbox_k["history_visits"]}) == 500
+
+            # 9E) Concurrent 401 refresh encountering transient HTTP 503 must report `error` (never `paused_reauth`)
+            dir_401 = os.path.join(tmp, "conc401")
+            kr_401 = os.path.join(tmp, "kr_401")
+            with state.lock:
+                state.about_email = "conc401@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_401, kr_401)
+            assert rc == 0, err
+            dev_401_id = json.load(open(os.path.join(pdir(dir_401), "state.json")))["device_id"]
+            outbox_401 = dict(outbox_53)
+            outbox_401["meta"] = dict(outbox_53["meta"], device_id=dev_401_id)
+            json.dump(outbox_401, open(os.path.join(pdir(dir_401), "outbox.json"), "w"))
+            with state.lock:
+                saved_401_toks = [tok for tok, em in state.token_to_email.items() if em == "conc401@example.com"]
+            assert saved_401_toks, "Expected access token for conc401@example.com"
+            for _attempt in range(3):
+                with state.lock:
+                    for tok in saved_401_toks:
+                        state.token_to_email[tok] = "conc401@example.com"
+                    state.invalidate_token_after_list = True
+                    state.force_refresh_status = 503
+                r_401 = run_cli(bin_path, common_sync + ["--data-dir", dir_401, "--keyring-file", kr_401], env=sync_env)
+                with state.lock:
+                    state.force_refresh_status = None
+                    state.invalidate_token_after_list = False
+                assert r_401.returncode != 0, "Concurrent 401 with 503 refresh must fail"
+                st_401 = json.load(open(os.path.join(pdir(dir_401), "status.json")))
+                assert st_401["state"] == "error", f"Transient 503 during concurrent 401 refresh must report 'error', got {st_401}"
+
+            print(f"[PASS] 9. 53-bucket first sync (0 own-bucket GETs, HTTP/1.1 keep-alive conns={m1_conns}/{len(m1_reqs)}), kill()+resume (0 dup uploads), and concurrent 401/503 -> error")
 
     finally:
         server.shutdown()
