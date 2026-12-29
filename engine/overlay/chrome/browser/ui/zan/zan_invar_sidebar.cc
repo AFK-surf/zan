@@ -1056,6 +1056,7 @@ ZanInvarSidebar::ZanInvarSidebar(
       state_controller_(state_controller),
       host_view_(host_view),
       window_id_(std::move(window_id)) {
+  cached_update_status_.current_version = GetBundledZanVersion();
   if (browser_) {
     LiveSidebarsByHost()[browser_] = this;
   }
@@ -9483,18 +9484,7 @@ void ZanInvarSidebar::OnUpdateStatusLoaded(uint64_t seq,
   if (!in_progress) {
     update_check_poll_count_ = 0;
   }
-  const bool changed =
-      cached_update_status_.total_bytes != info.total_bytes ||
-      cached_update_status_.state != info.state ||
-      cached_update_status_.current_version != info.current_version ||
-      cached_update_status_.available_version != info.available_version ||
-      cached_update_status_.layer != info.layer ||
-      cached_update_status_.downloaded_bytes != info.downloaded_bytes ||
-      cached_update_status_.full_archive_bytes != info.full_archive_bytes ||
-      cached_update_status_.checked_at != info.checked_at ||
-      cached_update_status_.message != info.message;
-  if (changed) {
-    cached_update_status_ = std::move(info);
+  if (ApplyLoadedUpdateStatus(cached_update_status_, std::move(info))) {
     PushSnapshot();
   }
   if (in_progress && update_check_poll_count_ < max_polls) {
@@ -9530,13 +9520,7 @@ void ZanInvarSidebar::OnInFlightUpdateStatusLoaded(uint64_t seq,
   }
   // Only the updater's own progress is taken from the file here; how the check
   // ended is `OnCheckForUpdatesFinished`'s to say.
-  if ((info.state == "downloading" || info.state == "installing") &&
-      (cached_update_status_.state != info.state ||
-       cached_update_status_.available_version != info.available_version ||
-       cached_update_status_.layer != info.layer ||
-       cached_update_status_.downloaded_bytes != info.downloaded_bytes ||
-       cached_update_status_.total_bytes != info.total_bytes)) {
-    cached_update_status_ = std::move(info);
+  if (ApplyInFlightUpdateStatus(cached_update_status_, std::move(info))) {
     PushSnapshot();
   }
   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
@@ -9554,7 +9538,7 @@ void ZanInvarSidebar::OnCheckForUpdatesFinished(uint64_t seq,
   update_check_in_flight_ = false;
   const bool background_still_checking = IsUpdateInProgressState(info.state);
   if (seq == update_status_seq_) {
-    cached_update_status_ = std::move(info);
+    ApplyFinishedUpdateCheckStatus(cached_update_status_, std::move(info));
     PushSnapshot();
   }
   ReplyForMount(reply_surface_id, expected_mount_gen, req_id, true,

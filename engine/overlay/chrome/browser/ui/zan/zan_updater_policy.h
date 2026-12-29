@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace zan {
 
@@ -54,6 +55,74 @@ inline std::string NormalizeUpdateState(std::string_view raw) {
     return std::string(raw);
   }
   return "idle";
+}
+
+// Applies a polled `ReadUpdateStatusBlocking` result to the sidebar's cached
+// status. Preserves an already-loaded non-empty `current_version` if `incoming`
+// omits it, and returns true iff any snapshot-visible field changed.
+inline bool ApplyLoadedUpdateStatus(UpdateStatusInfo& cached,
+                                    UpdateStatusInfo incoming) {
+  if (incoming.current_version.empty() && !cached.current_version.empty()) {
+    incoming.current_version = cached.current_version;
+  }
+  const bool changed =
+      cached.total_bytes != incoming.total_bytes ||
+      cached.state != incoming.state ||
+      cached.current_version != incoming.current_version ||
+      cached.available_version != incoming.available_version ||
+      cached.layer != incoming.layer ||
+      cached.downloaded_bytes != incoming.downloaded_bytes ||
+      cached.full_archive_bytes != incoming.full_archive_bytes ||
+      cached.checked_at != incoming.checked_at ||
+      cached.message != incoming.message;
+  if (!changed) {
+    return false;
+  }
+  cached = std::move(incoming);
+  return true;
+}
+
+// Applies an in-flight `ReadInFlightUpdateStatusBlocking` poll while a user-
+// initiated `checkForUpdates` is running. Only the updater's active progress
+// (`downloading` / `installing`) replaces progress fields (settlement belongs
+// to `OnCheckForUpdatesFinished`), while a non-empty `current_version` is
+// always adopted and never overwritten with empty. Returns true iff the cached
+// status changed and warrants a snapshot push.
+inline bool ApplyInFlightUpdateStatus(UpdateStatusInfo& cached,
+                                      UpdateStatusInfo incoming) {
+  if (incoming.state == "downloading" || incoming.state == "installing") {
+    if (incoming.current_version.empty() && !cached.current_version.empty()) {
+      incoming.current_version = cached.current_version;
+    }
+    const bool changed =
+        cached.state != incoming.state ||
+        cached.current_version != incoming.current_version ||
+        cached.available_version != incoming.available_version ||
+        cached.layer != incoming.layer ||
+        cached.downloaded_bytes != incoming.downloaded_bytes ||
+        cached.total_bytes != incoming.total_bytes;
+    if (!changed) {
+      return false;
+    }
+    cached = std::move(incoming);
+    return true;
+  }
+  if (!incoming.current_version.empty() &&
+      cached.current_version != incoming.current_version) {
+    cached.current_version = std::move(incoming.current_version);
+    return true;
+  }
+  return false;
+}
+
+// Applies the settled result of `RunCheckForUpdatesBlocking`, preserving an
+// already-loaded non-empty `current_version` if `incoming` omits it.
+inline void ApplyFinishedUpdateCheckStatus(UpdateStatusInfo& cached,
+                                           UpdateStatusInfo incoming) {
+  if (incoming.current_version.empty() && !cached.current_version.empty()) {
+    incoming.current_version = cached.current_version;
+  }
+  cached = std::move(incoming);
 }
 
 // True while zan-updater is still working on an update: the host keeps reading

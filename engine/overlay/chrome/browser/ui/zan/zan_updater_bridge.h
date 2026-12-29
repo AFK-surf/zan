@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_BRIDGE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_BRIDGE_H_
 
+#include <string>
+
 #include "base/files/file_path.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
@@ -12,6 +14,11 @@ base::FilePath GetZanUserDataDir();
 
 // Resolves the directory containing the running Chromium executable.
 base::FilePath GetZanExecutableDir();
+
+// Reads and caches the packaged bundle's `zan-version.json` version once per
+// process (empty string for unpackaged development builds). Safe to call on
+// the UI thread without triggering Chromium's blocking-call DCHECK.
+const std::string& GetBundledZanVersion();
 
 // Blocking helper (call on ThreadPool with MayBlock): reads
 // `<UserData>/updates/status.json` and `<bundle>/zan-version.json`.
