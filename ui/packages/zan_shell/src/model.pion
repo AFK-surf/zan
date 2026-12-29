@@ -2618,6 +2618,10 @@ pub struct SidebarStore {
   pub update_restarting_epoch : signals::Signal[Int]
   pub update_action_notice : signals::Signal[String]
   pub sync_action_notice : signals::Signal[String]
+  // (the latest `syncSignIn` / `syncNow` request still unanswered, 0 when none: Settings → Sync waits on these, and
+  // only that request's own answer, in the Profile that asked, ends the wait)
+  pub sync_sign_in_req : signals::Signal[Int64]
+  pub sync_now_req : signals::Signal[Int64]
   pub sync_supported : signals::Signal[Bool]
   pub sync_status : signals::Signal[SyncStatusState]
   pub other_devices : signals::Signal[Array[OtherDeviceItem]]
@@ -3078,6 +3082,8 @@ pub fn SidebarStore::new(
     update_restarting_epoch: signals::signal(0),
     update_action_notice: signals::signal(""),
     sync_action_notice: signals::signal(""),
+    sync_sign_in_req: signals::signal(0L),
+    sync_now_req: signals::signal(0L),
     sync_supported: signals::signal(false),
     sync_status: signals::signal(SyncStatusState::empty()),
     other_devices: signals::signal([]),
@@ -3411,6 +3417,11 @@ pub fn SidebarStore::atc_clear_edit(self : SidebarStore) -> Unit {
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
   let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method == "setDefaultBrowser" && self.default_browser_calling.v { 0 - self.default_browser_req_seq.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
+  if method == "syncSignIn" {
+    self.sync_sign_in_req.set(req_id)
+  } else if method == "syncNow" {
+    self.sync_now_req.set(req_id)
+  }
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
     self.split_ahead_calling.v = false
@@ -3820,6 +3831,13 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
     return
+  }
+  // (before the overlay check below: a refusal is not shown to an overlay opened since, but the wait still ends. An
+  // older request's late answer matches nothing and ends nothing)
+  if method == "syncSignIn" && req_id == self.sync_sign_in_req.untracked() {
+    self.sync_sign_in_req.set(0L)
+  } else if method == "syncNow" && req_id == self.sync_now_req.untracked() {
+    self.sync_now_req.set(0L)
   }
   if ok && folder_pin_after is Some((fid, tids)) && fid != "" {
     for tid in tids {
@@ -5162,6 +5180,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_favorite_url.set(next_active_fav_url)
   let prev_profile_id = self.active_profile_id.untracked()
   self.active_profile_id.set(snap.active_profile_id)
+  if snap.active_profile_id != prev_profile_id {
+    // (another Profile's sync is another account's: nothing asked of the last one is waited on here)
+    self.sync_sign_in_req.set(0L)
+    self.sync_now_req.set(0L)
+  }
   // (Site Controls speaks of the page it was opened on: another tab, Space or Profile shown puts it away)
   if snap.active_profile_id != prev_profile_id || snap.active_tab_id != prev_active_tab_id ||
       snap.active_space_id != self.active_space_id.untracked() {
