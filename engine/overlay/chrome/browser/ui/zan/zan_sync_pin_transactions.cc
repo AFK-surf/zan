@@ -14,6 +14,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
@@ -2572,6 +2573,313 @@ void ZanInvarSidebar::FeedPinReconcilerReadback(
       }
     }
   }
+}
+
+
+void ZanInvarSidebar::BindPreCreatedFavoritePin(
+    const std::string& profile_id,
+    int tab_id,
+    const std::string& url,
+    const std::string& pre_created_pin_id,
+    const std::string& persist_space,
+    const std::string& resolved_folder,
+    const base::DictValue& applied) {
+  auto& pl = tab_placements_by_profile_[profile_id][tab_id];
+  pl.pin_id = pre_created_pin_id;
+  pl.pinned_url = std::string(NormalizeEssentialUrl(url));
+  pl.pin_space = persist_space;
+  pl.pin_folder = resolved_folder;
+  pl.pin_synced = true;
+  pl.pin_removed = false;
+  pl.user_pin_intent_gen = 0;
+  pl.failed_create_pin_id.clear();
+  pl.failed_create_store_ver = 0;
+  pl.failed_create_loc_edit_gen = 0;
+  pl.bind_gen = AllocPinGen();
+  if (BrowserWindowInterface* browser = GetActiveBrowser()) {
+    if (TabStripModel* model = browser->GetTabStripModel()) {
+      if (const auto idx = FindTabIndexById(model, tab_id)) {
+        SaveSessionTab(model->GetWebContentsAt(*idx));
+      }
+    }
+  }
+  if (cached_favorites_profile_id_ == profile_id) {
+    if (const base::ListValue* pins = applied.FindList("pinnedTabs")) {
+      cached_pins_ = pins->Clone();
+      cached_pins_.EraseIf([&](const base::Value& item) {
+        const base::DictValue* pin = item.GetIfDict();
+        const std::string* pid_s = pin ? pin->FindString("id") : nullptr;
+        return !pid_s || IsPinSuppressedByReconciler(profile_id, *pid_s);
+      });
+    }
+  }
+}
+
+FavoriteReleaseReceipt::FavoriteReleaseReceipt() = default;
+FavoriteReleaseReceipt::FavoriteReleaseReceipt(
+    FavoriteReleaseReceipt&&) noexcept = default;
+FavoriteReleaseReceipt& FavoriteReleaseReceipt::operator=(
+    FavoriteReleaseReceipt&&) noexcept = default;
+FavoriteReleaseReceipt::~FavoriteReleaseReceipt() = default;
+
+base::DictValue BuildFavoriteReleasePatch(const std::string& fav_id,
+                                          const std::string& pin_id,
+                                          const std::string& url,
+                                          const std::string& title,
+                                          const std::string& persist_space,
+                                          const std::string& folder_id,
+                                          bool pinned) {
+  base::DictValue ops;
+  base::DictValue fav_op;
+  base::ListValue rem;
+  rem.Append(fav_id);
+  base::ListValue req_rem;
+  req_rem.Append(fav_id);
+  fav_op.Set("remove", std::move(rem));
+  fav_op.Set("requireRemoved", std::move(req_rem));
+  ops.Set("favorites", std::move(fav_op));
+
+  if (pinned && !pin_id.empty()) {
+    base::DictValue pin;
+    pin.Set("id", pin_id);
+    pin.Set("url", url);
+    pin.Set("title", title.empty() ? url : title);
+    pin.Set("spaceId", persist_space);
+    pin.Set("folderId", folder_id);
+    base::ListValue ins;
+    ins.Append(std::move(pin));
+    base::DictValue pin_op;
+    pin_op.Set("insert", std::move(ins));
+    pin_op.Set("requireLiveSpace", true);
+    pin_op.Set("skipTombstoned", true);
+    pin_op.Set("failOnSkip", true);
+    ops.Set("pinnedTabs", std::move(pin_op));
+  }
+
+  base::DictValue patch;
+  patch.Set("__ops", std::move(ops));
+  return patch;
+}
+
+FavoriteReleaseReceipt ParseFavoriteReleaseApplied(
+    const std::string& fav_id,
+    bool ok,
+    const base::DictValue& applied,
+    const base::DictValue& fallback_favorite,
+    size_t fallback_slot) {
+  FavoriteReleaseReceipt out;
+  if (!ok || fav_id.empty()) {
+    return out;
+  }
+  if (const base::ListValue* removed_items =
+          applied.FindList("__removedItems_favorites")) {
+    for (const base::Value& item : *removed_items) {
+      const base::DictValue* dict = item.GetIfDict();
+      const std::string* id = dict ? dict->FindString("id") : nullptr;
+      if (id && *id == fav_id) {
+        out.claimed = true;
+        out.removed_favorite = dict->Clone();
+        break;
+      }
+    }
+  }
+  if (!out.claimed) {
+    if (const base::ListValue* removed =
+            applied.FindList("__removed_favorites")) {
+      for (const base::Value& v : *removed) {
+        if (const std::string* gone = v.GetIfString(); gone && *gone == fav_id) {
+          out.claimed = true;
+          out.removed_favorite = fallback_favorite.Clone();
+          break;
+        }
+      }
+    }
+  }
+  if (!out.claimed) {
+    return out;
+  }
+  if (const base::DictValue* tombs =
+          applied.FindDict("__removedTombstone_favorites")) {
+    if (const base::DictValue* td = tombs->FindDict(fav_id)) {
+      out.removed_tombstone = td->Clone();
+    }
+  }
+  std::optional<std::string> prev_id;
+  if (const base::DictValue* prevs =
+          applied.FindDict("__removedPrevId_favorites")) {
+    if (const std::string* pid = prevs->FindString(fav_id)) {
+      prev_id = *pid;
+    }
+  }
+  std::optional<int> orig_index;
+  if (const base::DictValue* idxs =
+          applied.FindDict("__removedIndex_favorites")) {
+    orig_index = idxs->FindInt(fav_id);
+  }
+  const FavoriteRestoreOrderSpec spec =
+      BuildFavoriteRestoreOrderSpec(fav_id, prev_id, orig_index, fallback_slot);
+  out.removed_prev_id = spec.prev_id;
+  out.removed_index = spec.index;
+  return out;
+}
+
+base::DictValue BuildFavoriteReleaseCompensationPatch(
+    const std::string& fav_id,
+    base::DictValue removed_favorite,
+    std::optional<base::DictValue> removed_tombstone,
+    const std::string& removed_prev_id,
+    int removed_index,
+    const std::string& pre_created_pin_id) {
+  base::DictValue ops;
+  if (removed_tombstone.has_value()) {
+    base::DictValue fav_op;
+    base::ListValue upserts;
+    upserts.Append(std::move(removed_favorite));
+    fav_op.Set("upsert", std::move(upserts));
+    fav_op.Set("ifTombstone", std::move(*removed_tombstone));
+    base::DictValue restore_order;
+    restore_order.Set("id", fav_id);
+    restore_order.Set("prevId", removed_prev_id);
+    restore_order.Set("index", removed_index);
+    fav_op.Set("restoreOrder", std::move(restore_order));
+    ops.Set("favorites", std::move(fav_op));
+  }
+
+  if (!pre_created_pin_id.empty()) {
+    base::DictValue pin_op;
+    base::ListValue rem;
+    rem.Append(pre_created_pin_id);
+    pin_op.Set("remove", std::move(rem));
+    ops.Set("pinnedTabs", std::move(pin_op));
+  }
+
+  base::DictValue patch;
+  if (!ops.empty()) {
+    patch.Set("__ops", std::move(ops));
+  }
+  return patch;
+}
+
+void ZanInvarSidebar::HandleReleaseFavorite(const base::DictValue& params,
+                                            int32_t reply_surface_id,
+                                            uint64_t req_id) {
+  const std::string pid = GetActiveProfileId();
+  const std::string* id = params.FindString("id");
+  const base::DictValue* favorite =
+      id && cached_favorites_profile_id_ == pid ? FindFavorite(*id) : nullptr;
+  if (std::string err = favorite ? WhyFavoriteStays(pid, *id, params)
+                                 : std::string("favorite_not_found");
+      !err.empty()) {
+    Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
+    return;
+  }
+  const bool pinned = params.FindBool("pinned").value_or(true);
+  const std::string* folder_param = params.FindString("folderId");
+  const std::string* space_param = params.FindString("spaceId");
+  std::optional<std::string> resolved_space =
+      space_param ? *space_param : std::string();
+  const std::string resolved_folder =
+      folder_param ? *folder_param : std::string();
+  if (std::string err = ResolveTabPlace(
+          folder_param ? std::make_optional(*folder_param) : std::nullopt,
+          resolved_space);
+      !err.empty()) {
+    Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
+    return;
+  }
+  const std::string resolved_space_str =
+      resolved_space.value_or(std::string());
+  std::string persist_space;
+  std::string pin_id;
+  std::string norm_url;
+  std::string fav_title;
+  if (pinned) {
+    const PersistSpaceResult ps =
+        ResolvePersistSpaceState(pid, resolved_space_str);
+    if (ps.status != PersistSpaceStatus::kResolved) {
+      Reply(reply_surface_id, req_id, false, base::Value("spaces_not_loaded"));
+      return;
+    }
+    persist_space = std::string(ps.space_id);
+    if (!persist_space.empty() && persist_space != resolved_space_str) {
+      Reply(reply_surface_id, req_id, false, base::Value("space_not_found"));
+      return;
+    }
+    const std::string* raw_url = favorite->FindString("url");
+    norm_url = std::string(
+        NormalizeEssentialUrl(raw_url ? *raw_url : std::string()));
+    if (norm_url.empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+      return;
+    }
+    const std::string* raw_title = favorite->FindString("title");
+    fav_title = raw_title ? *raw_title : std::string();
+    pin_id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+  }
+  size_t slot = 0;
+  while (slot < cached_favorites_.size() &&
+         cached_favorites_[slot].GetIfDict() != favorite) {
+    ++slot;
+  }
+  base::DictValue frozen_params = params.Clone();
+  frozen_params.Set("spaceId", resolved_space_str);
+  frozen_params.Set("folderId", resolved_folder);
+  base::DictValue patch = BuildFavoriteReleasePatch(
+      *id, pin_id, norm_url, fav_title, persist_space, resolved_folder, pinned);
+  ZanSharedStore::GetInstance()->WriteProfile(
+      pid, std::move(patch), reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t gen,
+             uint64_t rid, std::string profile_id, base::FilePath profile_path,
+             std::string fav_id, base::DictValue fallback_fav, size_t slot,
+             base::DictValue params, std::string pre_created_pin_id,
+             std::string persist_space, std::string resolved_folder, bool ok,
+             uint64_t /*ver*/, std::string err, base::DictValue applied) {
+            FavoriteReleaseReceipt receipt = ParseFavoriteReleaseApplied(
+                fav_id, ok, applied, fallback_fav, slot);
+            if (!receipt.claimed) {
+              if (self) {
+                self->ReplyForMount(
+                    sid, gen, rid, false,
+                    base::Value(ok ? "favorite_not_found" : err));
+              }
+              return;
+            }
+            err = self ? self->WhyFavoriteStays(profile_id, fav_id, params)
+                       : std::string("profile_window_closed");
+            if (err.empty()) {
+              err = self->PlaceReleasedFavorite(
+                  sid, gen, rid, profile_id, receipt.removed_favorite, params,
+                  applied, pre_created_pin_id, persist_space, resolved_folder);
+            }
+            if (err.empty()) {
+              return;
+            }
+            if (!IsProfileDeletionCommitted(profile_id, profile_path)) {
+              base::DictValue comp_patch =
+                  BuildFavoriteReleaseCompensationPatch(
+                      fav_id, std::move(receipt.removed_favorite),
+                      std::move(receipt.removed_tombstone),
+                      receipt.removed_prev_id, receipt.removed_index,
+                      pre_created_pin_id);
+              if (!comp_patch.empty()) {
+                if (auto* store = ZanSharedStore::GetInstance()) {
+                  store->WriteProfile(
+                      profile_id, std::move(comp_patch), 0,
+                      base::BindOnce(
+                          [](bool, uint64_t, std::string, base::DictValue) {}));
+                }
+              }
+            }
+            if (self) {
+              self->ReplyForMount(sid, gen, rid, false,
+                                  base::Value(std::move(err)));
+            }
+          },
+          weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id, pid,
+          GetActiveBrowser()->GetProfile()->GetPath(), *id, favorite->Clone(),
+          slot, std::move(frozen_params), std::move(pin_id),
+          std::move(persist_space), std::move(resolved_folder)));
 }
 
 }  // namespace zan

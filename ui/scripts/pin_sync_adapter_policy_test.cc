@@ -805,6 +805,22 @@ void TestDeferredMigrationDeleteAndUndoPreservation() {
   }
 }
 
+void TestBuildFavoriteRestoreOrderSpec() {
+  // 1. prev_id present + orig_index present -> preserved verbatim.
+  auto s1 = zan::BuildFavoriteRestoreOrderSpec("b", std::string("a"), 2, 0);
+  CHECK(s1.id == "b" && s1.prev_id == "a" && s1.index == 2);
+  // 2. prev_id == "" (front of list) -> empty prev_id, index 0.
+  auto s2 = zan::BuildFavoriteRestoreOrderSpec("a", std::string(""), 0, 3);
+  CHECK(s2.id == "a" && s2.prev_id.empty() && s2.index == 0);
+  // 3. prev_id absent and orig_index absent -> fall back to fallback_slot.
+  auto s3 = zan::BuildFavoriteRestoreOrderSpec("c", std::nullopt, std::nullopt,
+                                               4);
+  CHECK(s3.id == "c" && s3.prev_id.empty() && s3.index == 4);
+  // 4. Negative orig_index -> fall back to fallback_slot.
+  auto s4 = zan::BuildFavoriteRestoreOrderSpec("d", std::string("c"), -1, 1);
+  CHECK(s4.id == "d" && s4.prev_id == "c" && s4.index == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -816,6 +832,7 @@ int main() {
   TestUnpinBeforeTombstoneRotateAndQueuedSyncPins();
   TestUndoCloseThenUnpinDuringInflightRemove();
   TestDeferredMigrationDeleteAndUndoPreservation();
+  TestBuildFavoriteRestoreOrderSpec();
   std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
   return 0;
 }
