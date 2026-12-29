@@ -490,6 +490,69 @@ def find_forbidden_in_decoded(node, forbidden_substrings, path="$"):
     return hits
 
 
+SYNC_LOG_FORBIDDEN_PATTERNS = (
+    ("unexpected oauth2 sync request", re.compile(r"oauth2\.googleapis\.com", re.IGNORECASE)),
+    ("unexpected drive sync request", re.compile(r"googleapis\.com/(?:upload/)?drive/v3", re.IGNORECASE)),
+)
+
+RELAUNCH_TXT_RE = re.compile(r'^PASS: relaunch_first_200_ms=(\d+) \(.*?"GET /page-b HTTP/1\.[01]" 200(?:\s[^)\r\n]*)?\)$')
+
+
+def _required_smoke_artifacts(plat):
+    req = [
+        "relaunch.txt",
+        "smoke-server.log",
+        f"{plat}-01b-settings-sync-off.png",
+        f"{plat}-02a-page-a-bottom.png",
+        f"{plat}-02b-page-a-bottom-tapped.png",
+        f"{plat}-06-after-relaunch.png",
+        "mobile_state.json",
+        "mobile_state.after-relaunch.json",
+    ]
+    if plat == "ios":
+        req.extend([
+            "ios-05-incognito.png",
+            "ios-05b-incognito-background.png",
+            "ios-coldstart.log",
+            "ios-sim.log",
+            "ios-relaunch.log",
+        ])
+    elif plat == "android":
+        req.extend([
+            "android-coldstart-logcat.log",
+            "android-logcat.log",
+            "android-relaunch-logcat.log",
+        ])
+    else:
+        raise ValueError(f"unknown platform for verify_required_artifacts: {plat}")
+    return req
+
+
+def verify_required_artifacts(plat, odir):
+    """Single-source mandatory artifact validator used by both per-round and summary gates."""
+    req_files = _required_smoke_artifacts(plat)
+    missing = []
+    relaunch_ms = None
+    for rel in req_files:
+        fp = os.path.join(odir, rel)
+        if not os.path.isfile(fp) or os.path.getsize(fp) == 0:
+            missing.append(f"{rel} (missing or empty)")
+        elif rel.endswith(".png"):
+            try:
+                _decode_png_rgb_rows(fp)
+            except Exception as exc:
+                missing.append(f"{rel} (corrupt PNG: {exc})")
+        elif rel == "relaunch.txt":
+            with open(fp, "r", encoding="utf-8", errors="replace") as rf:
+                rtxt = rf.read().strip()
+            hit = RELAUNCH_TXT_RE.fullmatch(rtxt)
+            if hit is None:
+                missing.append(f"relaunch.txt (invalid format: {rtxt!r})")
+            else:
+                relaunch_ms = int(hit.group(1))
+    return req_files, missing, relaunch_ms
+
+
 def check_incognito_tabs_field(container, label, errors):
     if "incognito_tabs" not in container:
         return
@@ -629,6 +692,16 @@ def verify_artifacts(
             if tab_doc is not None:
                 if "settings" in tab_doc and not isinstance(tab_doc["settings"], dict):
                     errors.append(f"mobile_state.json '{settings_label}' must be a JSON object")
+                elif isinstance(tab_doc.get("settings"), dict):
+                    sync_flag = tab_doc["settings"].get("sync_feature_enabled")
+                    if sync_flag is True:
+                        errors.append(
+                            f"mobile_state.json '{settings_label}.sync_feature_enabled' must be false on cold start, got true"
+                        )
+                    elif is_v1 and sync_flag is not False:
+                        errors.append(
+                            f"mobile_state.json '{settings_label}.sync_feature_enabled' must be explicitly false, got {sync_flag!r}"
+                        )
                 tabs = tab_doc.get("tabs")
                 archived = tab_doc.get("archived_tabs", [])
                 if not isinstance(tabs, list):
@@ -718,7 +791,7 @@ def verify_artifacts(
             errors.append(f"log file missing at {log_path}")
         else:
             non_ws_lines = 0
-            fatal_patterns = build_log_fatal_patterns(app_id)
+            fatal_patterns = list(build_log_fatal_patterns(app_id)) + list(SYNC_LOG_FORBIDDEN_PATTERNS)
             with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                 log_lines = f.readlines()
             for idx, line in enumerate(log_lines):
@@ -766,19 +839,48 @@ def serve_smoke_pages(bind_host, port_file, req_log_file, tls_cert=None, tls_key
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if path == "/page-a-bottom-hit":
+                body = b"bottom-hit-ok\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path in pages:
                 title, bg, fg, heading, sub = pages[path]
-                html = (
-                    "<!doctype html><html><head><meta charset='utf-8'>"
-                    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                    f"<title>{title}</title>"
-                    f"<style>html,body{{margin:0;height:100%;background:{bg};color:{fg};"
-                    "font-family:-apple-system,system-ui,sans-serif;display:flex;align-items:center;"
-                    "justify-content:center;text-align:center;}main{padding:24px;}"
-                    "h1{font-size:44px;margin:0 0 16px;letter-spacing:1px;}"
-                    "p{font-size:22px;opacity:.92;margin:0;}</style>"
-                    f"</head><body><main><h1>{heading}</h1><p>{sub}</p></main></body></html>"
-                ).encode("utf-8")
+                if path == "/page-a":
+                    html = (
+                        "<!doctype html><html><head><meta charset='utf-8'>"
+                        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                        f"<title>{title}</title>"
+                        f"<style>html,body{{margin:0;padding:0;min-height:220vh;background:{bg};color:{fg};"
+                        "font-family:-apple-system,system-ui,sans-serif;display:flex;flex-direction:column;"
+                        "justify-content:space-between;text-align:center;}main{padding:48px 24px;}"
+                        "h1{font-size:44px;margin:0 0 16px;letter-spacing:1px;}"
+                        "p{font-size:22px;opacity:.92;margin:0;}"
+                        "footer{margin:0;padding:0;width:100%;}"
+                        "#bottom-action{display:block;width:100%;height:84px;border:0;margin:0;"
+                        "background:#FFD600;color:#111111;font-size:22px;font-weight:700;cursor:pointer;}</style>"
+                        f"</head><body><main><h1>{heading}</h1><p>{sub}</p></main>"
+                        "<footer><button id='bottom-action' type='button' "
+                        "onclick=\"this.textContent='BOTTOM TAPPED OK';this.style.background='#00C853';"
+                        "this.style.color='#FFFFFF';fetch('/page-a-bottom-hit').catch(function(){});\">"
+                        "LAST LINE TAP TARGET</button></footer></body></html>"
+                    ).encode("utf-8")
+                else:
+                    html = (
+                        "<!doctype html><html><head><meta charset='utf-8'>"
+                        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                        f"<title>{title}</title>"
+                        f"<style>html,body{{margin:0;height:100%;background:{bg};color:{fg};"
+                        "font-family:-apple-system,system-ui,sans-serif;display:flex;align-items:center;"
+                        "justify-content:center;text-align:center;}main{padding:24px;}"
+                        "h1{font-size:44px;margin:0 0 16px;letter-spacing:1px;}"
+                        "p{font-size:22px;opacity:.92;margin:0;}</style>"
+                        f"</head><body><main><h1>{heading}</h1><p>{sub}</p></main></body></html>"
+                    ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -4452,6 +4554,467 @@ elif cmd == "wait-request":
     if err_msg:
         sys.stderr.write(err_msg + "\n")
     sys.exit(rc)
+elif cmd == "verify-sync-off":
+    # verify-sync-off <png_path> <log_path_or_empty> [--state <mobile_state.json>]
+    png_path = sys.argv[2]
+    log_path = sys.argv[3] if len(sys.argv) > 3 else ""
+    state_path = ""
+    i = 4
+    while i < len(sys.argv):
+        if sys.argv[i] == "--state" and i + 1 < len(sys.argv):
+            state_path = sys.argv[i + 1]
+            i += 2
+        else:
+            raise SystemExit(f"ERROR: unknown verify-sync-off arg: {sys.argv[i]}")
+    if not os.path.isfile(png_path) or os.path.getsize(png_path) == 0:
+        sys.stderr.write(f"FAIL: Settings Sync=Off screenshot missing or empty: {png_path}\n")
+        sys.exit(1)
+    try:
+        _decode_png_rgb_rows(png_path, max_row=32)
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: invalid Settings Sync=Off PNG {png_path}: {exc}\n")
+        sys.exit(1)
+    if state_path:
+        if not os.path.isfile(state_path) or os.path.getsize(state_path) == 0:
+            sys.stderr.write(f"FAIL: mobile_state.json missing or empty for Sync=Off check: {state_path}\n")
+            sys.exit(1)
+        try:
+            with open(state_path, "r", encoding="utf-8", errors="replace") as sf:
+                sdata = json.load(sf)
+        except Exception as exc:
+            sys.stderr.write(f"FAIL: invalid mobile_state.json {state_path}: {exc}\n")
+            sys.exit(1)
+        settings_obj = None
+        if isinstance(sdata, dict):
+            if isinstance(sdata.get("tab_snapshot"), dict) and isinstance(sdata["tab_snapshot"].get("settings"), dict):
+                settings_obj = sdata["tab_snapshot"]["settings"]
+            elif isinstance(sdata.get("settings"), dict):
+                settings_obj = sdata["settings"]
+        if not isinstance(settings_obj, dict) or settings_obj.get("sync_feature_enabled") is not False:
+            got_val = settings_obj.get("sync_feature_enabled") if isinstance(settings_obj, dict) else "<missing settings>"
+            sys.stderr.write(
+                f"FAIL: mobile_state.json must explicitly set sync_feature_enabled=false on cold start (got {got_val!r})\n"
+            )
+            sys.exit(1)
+    if log_path:
+        if not os.path.isfile(log_path):
+            sys.stderr.write(f"FAIL: cold-start log missing for Sync=Off check: {log_path}\n")
+            sys.exit(1)
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            ltxt = lf.read()
+        if not ltxt.strip():
+            sys.stderr.write(f"FAIL: cold-start log is empty for Sync=Off check: {log_path}\n")
+            sys.exit(1)
+        for pat_name, pat_re in SYNC_LOG_FORBIDDEN_PATTERNS:
+            if pat_re.search(ltxt):
+                sys.stderr.write(f"FAIL: {pat_name} found in cold-start log while Sync is default-off\n")
+                sys.exit(1)
+    if sys.platform != "darwin":
+        sys.stderr.write(
+            f"FAIL: Vision OCR unavailable on non-darwin platform ({sys.platform}); refusing unverified UI Sync=Off pass\n"
+        )
+        sys.exit(1)
+    swift_ocr = (
+        "import Foundation\nimport Vision\nimport ImageIO\n"
+        "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
+        "guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),\n"
+        "      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { fputs(\"OCR_LOAD_FAIL\\n\", stderr); exit(2) }\n"
+        "let req = VNRecognizeTextRequest()\n"
+        "req.recognitionLevel = .fast\n"
+        "req.usesLanguageCorrection = false\n"
+        "let handler = VNImageRequestHandler(cgImage: cg, options: [:])\n"
+        "try handler.perform([req])\n"
+        "var out: [[String: Any]] = []\n"
+        "for obs in req.results ?? [] {\n"
+        "  if let top = obs.topCandidates(1).first {\n"
+        "    let b = obs.boundingBox\n"
+        "    out.append([\"text\": top.string, \"x\": b.origin.x, \"y\": b.origin.y, \"w\": b.size.width, \"h\": b.size.height])\n"
+        "  }\n"
+        "}\n"
+        "let data = try JSONSerialization.data(withJSONObject: out, options: [])\n"
+        "if let s = String(data: data, encoding: .utf8) { print(s) }\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as tf:
+        tf.write(swift_ocr)
+        swift_path = tf.name
+    try:
+        proc = subprocess.run(["swift", swift_path, png_path], text=True, capture_output=True, timeout=60)
+    finally:
+        try:
+            os.unlink(swift_path)
+        except OSError:
+            pass
+    if proc.returncode != 0:
+        sys.stderr.write(f"FAIL: Vision OCR failed on {png_path}: {proc.stderr.strip()}\n")
+        sys.exit(1)
+    try:
+        obs_list = json.loads(proc.stdout.strip() or "[]")
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: Vision OCR returned invalid JSON on {png_path}: {exc}\n")
+        sys.exit(1)
+    # Sort top-to-bottom (Vision origin is bottom-left: higher y = higher on screen), then left-to-right.
+    valid_obs = []
+    for item in obs_list:
+        txt = str(item.get("text", "")).strip()
+        if not txt:
+            continue
+        x = float(item.get("x", 0.0))
+        y = float(item.get("y", 0.0))
+        w = max(0.0, float(item.get("w", 0.0)))
+        h = max(0.001, float(item.get("h", 0.001)))
+        valid_obs.append({"text": txt, "x": x, "y": y, "w": w, "h": h, "y_mid": y + h * 0.5, "y_max": y + h})
+    valid_obs.sort(key=lambda o: (-o["y_mid"], o["x"]))
+    rows = []
+    for o in valid_obs:
+        placed = False
+        for row in rows:
+            # Same horizontal row if vertical bounds overlap or midpoints are within half the smaller height
+            ref = row[0]
+            overlap = min(o["y_max"], ref["y_max"]) - max(o["y"], ref["y"])
+            if overlap > 0 or abs(o["y_mid"] - ref["y_mid"]) <= 0.5 * min(o["h"], ref["h"]):
+                row.append(o)
+                placed = True
+                break
+        if not placed:
+            rows.append([o])
+    row_texts = []
+    for row in rows:
+        row.sort(key=lambda o: o["x"])
+        row_texts.append(" ".join(o["text"] for o in row))
+    full_text = " ".join(row_texts)
+    has_settings = any("settings" in rt.lower() for rt in row_texts)
+    sync_off_rows = [
+        rt for rt in row_texts
+        if re.fullmatch(r"sync\s+off(?:\s*[>›»])?", rt.strip(), re.IGNORECASE)
+    ]
+    sync_on_rows = [
+        rt for rt in row_texts
+        if re.fullmatch(r"sync\s+on(?:\s*[>›»])?", rt.strip(), re.IGNORECASE)
+    ]
+    has_sync_off = (len(sync_off_rows) == 1 and len(sync_on_rows) == 0)
+    has_signin = bool(re.search(r"\bsign\s*in\b", full_text, re.IGNORECASE))
+    if not (has_settings and has_sync_off) or has_signin:
+        sys.stderr.write(
+            f"FAIL: UI Sync=Off assertion failed on {png_path} "
+            f"(settings={has_settings}, sync_off_rows={len(sync_off_rows)}, sync_on_rows={len(sync_on_rows)}, sign_in={has_signin}); "
+            f"OCR rows={row_texts}\n"
+        )
+        sys.exit(1)
+    print(f"PASS: UI Settings Sync=Off verified (ocr_rows={len(row_texts)}, sync=Off, sign_in_hidden=true)")
+elif cmd == "verify-bottom-line-tap":
+    # verify-bottom-line-tap <before_png> <after_png> <req_log> <pre_lines>
+    before_png, after_png, req_log, pre_lines = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+    ok_req, msg_req, _ = check_request_log(req_log, pre_lines, "/page-a-bottom-hit")
+    if not ok_req:
+        sys.stderr.write(f"FAIL: bottom-line tap HTTP assertion failed: {msg_req}\n")
+        sys.exit(1)
+    bw, bh, bbpp, brows = _decode_png_rgb_rows(before_png)
+    aw, ah, abpp, arows = _decode_png_rgb_rows(after_png)
+    if bw != aw or bh != ah:
+        sys.stderr.write(f"FAIL: before/after screenshot dimensions mismatch ({bw}x{bh} vs {aw}x{ah})\n")
+        sys.exit(1)
+    y0 = int(bh * 0.60)
+    yellow_before = 0
+    green_after = 0
+    transitioned = 0
+    cur_consec = 0
+    max_consec = 0
+    max_row_ratio = 0.0
+    for y in range(y0, bh):
+        brow = brows[y]
+        arow = arows[y]
+        row_trans = 0
+        for x in range(bw):
+            bi = x * bbpp
+            ai = x * abpp
+            br, bg, bb = brow[bi], brow[bi + 1], brow[bi + 2]
+            ar, ag, ab = arow[ai], arow[ai + 1], arow[ai + 2]
+            is_y = br >= 210 and bg >= 175 and bb <= 70
+            is_g = ar <= 70 and ag >= 160 and 45 <= ab <= 135
+            if is_y:
+                yellow_before += 1
+            if is_g:
+                green_after += 1
+            if is_y and is_g:
+                transitioned += 1
+                row_trans += 1
+        row_ratio = row_trans / max(1, bw)
+        if row_ratio > max_row_ratio:
+            max_row_ratio = row_ratio
+        if 4 * row_trans >= bw:
+            cur_consec += 1
+            if cur_consec > max_consec:
+                max_consec = cur_consec
+        else:
+            cur_consec = 0
+    if yellow_before < 200:
+        sys.stderr.write(f"FAIL: last-line yellow target not visible above floating bar before tap (yellow_px={yellow_before})\n")
+        sys.exit(1)
+    if green_after < 200:
+        sys.stderr.write(f"FAIL: last-line tapped green state not visible after tap (green_px={green_after})\n")
+        sys.exit(1)
+    if transitioned < 200 or max_consec < 8:
+        sys.stderr.write(
+            f"FAIL: bottom-line same-coordinate yellow->green transition failed "
+            f"(transitioned_px={transitioned}, consec_rows={max_consec}, max_row_ratio={max_row_ratio:.3f}, "
+            f"yellow_before={yellow_before}, green_after={green_after})\n"
+        )
+        sys.exit(1)
+    print(
+        f"PASS: bottom-line visible & tappable verified "
+        f"(yellow_before={yellow_before}px, green_after={green_after}px, transitioned={transitioned}px, "
+        f"consec_rows={max_consec}, max_row_ratio={max_row_ratio:.2f}, {msg_req})"
+    )
+elif cmd == "verify-ios-privacy-snapshot":
+    # verify-ios-privacy-snapshot <fg_png> <splashboard_dir> <out_bg_png> <min_mtime_float> [--bundle-id <id>] [--before-snaps <file>]
+    fg_png, snap_dir, out_bg_png, min_mtime = sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
+    bundle_id = "surf.afk.zan"
+    before_snaps_path = ""
+    i = 6
+    while i < len(sys.argv):
+        if sys.argv[i] == "--bundle-id" and i + 1 < len(sys.argv):
+            bundle_id = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == "--before-snaps" and i + 1 < len(sys.argv):
+            before_snaps_path = sys.argv[i + 1]
+            i += 2
+        else:
+            raise SystemExit(f"ERROR: unknown verify-ios-privacy-snapshot arg: {sys.argv[i]}")
+    fw, fh, fbpp, frows = _decode_png_rgb_rows(fg_png)
+    total_px = max(1, fw * fh)
+    purple_fg = 0
+    for row in frows:
+        for x in range(0, len(row) - 2, fbpp):
+            r, g, b = row[x], row[x + 1], row[x + 2]
+            if 45 <= r <= 120 and g <= 55 and 105 <= b <= 185:
+                purple_fg += 1
+    fg_ratio = purple_fg / total_px
+    if fg_ratio < 0.20:
+        sys.stderr.write(f"FAIL: foreground incognito screenshot lacks expected #4A148C content (purple_ratio={fg_ratio:.3f})\n")
+        sys.exit(1)
+    before_map = {}
+    if before_snaps_path and os.path.isfile(before_snaps_path):
+        with open(before_snaps_path, "r", encoding="utf-8", errors="replace") as bf:
+            for ln in bf:
+                parts = ln.rstrip("\n").split("\t")
+                if len(parts) >= 2:
+                    try:
+                        before_map[parts[0]] = float(parts[1])
+                    except ValueError:
+                        pass
+    scene_dir = os.path.join(snap_dir, f"sceneID:{bundle_id}-default")
+    cands = []
+    stale_count = 0
+    if os.path.isdir(scene_dir):
+        for fn in os.listdir(scene_dir):
+            if fn.endswith((".ktx", ".png")):
+                fp = os.path.join(scene_dir, fn)
+                if not os.path.isfile(fp):
+                    continue
+                mt = os.path.getmtime(fp)
+                sz = os.path.getsize(fp)
+                if mt < min_mtime:
+                    stale_count += 1
+                    continue
+                if fn in before_map and mt <= before_map[fn]:
+                    stale_count += 1
+                    continue
+                cands.append((mt, sz, fp))
+    cands.sort(reverse=True)
+    if not cands:
+        sys.stderr.write(
+            f"FAIL: no fresh SplashBoard background snapshot (>= {min_mtime:.3f}) found under {scene_dir} "
+            f"(ignored_stale={stale_count})\n"
+        )
+        sys.exit(1)
+    if cands:
+        swift_ktx = (
+            "import Foundation\nimport Metal\nimport MetalKit\nimport ImageIO\nimport UniformTypeIdentifiers\n"
+            "let src = URL(fileURLWithPath: CommandLine.arguments[1])\n"
+            "let dst = URL(fileURLWithPath: CommandLine.arguments[2])\n"
+            "let forceSwapRB = CommandLine.arguments.count > 3 && CommandLine.arguments[3] == \"1\"\n"
+            "guard let dev = MTLCreateSystemDefaultDevice() else { exit(2) }\n"
+            "let loader = MTKTextureLoader(device: dev)\n"
+            "guard let tex = try? loader.newTexture(URL: src, options: [.SRGB: false, .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)]) else { exit(3) }\n"
+            "let w = tex.width, h = tex.height\n"
+            "guard w > 0, h > 0 else { exit(3) }\n"
+            "let kernel = \"\"\"\n"
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void sample_rgba8(texture2d<float, access::sample> img [[texture(0)]], device uchar4* out [[buffer(0)]], uint2 xy [[thread_position_in_grid]]) {\n"
+            "  if (xy.x >= img.get_width() || xy.y >= img.get_height()) return;\n"
+            "  constexpr sampler nearest(coord::pixel, filter::nearest);\n"
+            "  float4 c = clamp(img.sample(nearest, float2(xy) + 0.5), 0.0, 1.0);\n"
+            "  out[xy.x + xy.y * img.get_width()] = uchar4(round(c * 255.0));\n"
+            "}\n"
+            "\"\"\"\n"
+            "guard let lib = try? dev.makeLibrary(source: kernel, options: nil),\n"
+            "      let fn = lib.makeFunction(name: \"sample_rgba8\"),\n"
+            "      let pipe = try? dev.makeComputePipelineState(function: fn),\n"
+            "      let outBuf = dev.makeBuffer(length: w * h * 4, options: .storageModeShared),\n"
+            "      let q = dev.makeCommandQueue(),\n"
+            "      let cb = q.makeCommandBuffer(),\n"
+            "      let enc = cb.makeComputeCommandEncoder() else { exit(4) }\n"
+            "enc.setComputePipelineState(pipe)\n"
+            "enc.setTexture(tex, index: 0)\n"
+            "enc.setBuffer(outBuf, offset: 0, index: 0)\n"
+            "enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))\n"
+            "enc.endEncoding()\n"
+            "cb.commit()\n"
+            "cb.waitUntilCompleted()\n"
+            "guard cb.status == .completed else { exit(5) }\n"
+            "let ptr = outBuf.contents().assumingMemoryBound(to: UInt8.self)\n"
+            "var buf = [UInt8](UnsafeBufferPointer(start: ptr, count: w * h * 4))\n"
+            "let doSwap = forceSwapRB && (tex.pixelFormat == .rgba8Unorm || tex.pixelFormat == .rgba8Unorm_srgb)\n"
+            "if doSwap {\n"
+            "  var idx = 0\n"
+            "  while idx + 2 < buf.count {\n"
+            "    let tmp = buf[idx]; buf[idx] = buf[idx + 2]; buf[idx + 2] = tmp\n"
+            "    idx += 4\n"
+            "  }\n"
+            "}\n"
+            "let cs = CGColorSpaceCreateDeviceRGB()\n"
+            "guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),\n"
+            "      let img = ctx.makeImage(),\n"
+            "      let dest = CGImageDestinationCreateWithURL(dst as CFURL, UTType.png.identifier as CFString, 1, nil) else { exit(6) }\n"
+            "CGImageDestinationAddImage(dest, img, nil)\n"
+            "if !CGImageDestinationFinalize(dest) { exit(7) }\n"
+            "print(\"DECODED \\(w)x\\(h) pixel_format=\\(tex.pixelFormat.rawValue) swap_rb=\\(doSwap)\")\n"
+        )
+    KTX1_MAGIC = b"\xABKTX 11\xBB\r\n\x1A\n"
+    swift_ktx_path = None
+    newest_info = None
+    try:
+        for cand_idx, (snap_mtime, snap_size, snap_path) in enumerate(cands):
+            if snap_size == 0:
+                sys.stderr.write(f"FAIL: SplashBoard background snapshot is empty: {snap_path}\n")
+                sys.exit(1)
+            target_png = out_bg_png if cand_idx == 0 else f"{out_bg_png}.cand{cand_idx}.png"
+            pixel_fmt = "png"
+            if snap_path.endswith(".png"):
+                try:
+                    bw, bh, bbpp, brows = _decode_png_rgb_rows(snap_path)
+                except Exception as exc:
+                    sys.stderr.write(f"FAIL: corrupt PNG SplashBoard snapshot {snap_path}: {exc}\n")
+                    sys.exit(1)
+                bp = 0
+                for row in brows:
+                    for x in range(0, len(row) - 2, bbpp):
+                        r, g, b = row[x], row[x + 1], row[x + 2]
+                        if 45 <= r <= 120 and g <= 55 and 105 <= b <= 185:
+                            bp += 1
+                bg_purple_ratio = bp / max(1, bw * bh)
+                if cand_idx == 0 and os.path.abspath(snap_path) != os.path.abspath(out_bg_png):
+                    with open(snap_path, "rb") as src_f, open(out_bg_png, "wb") as dst_f:
+                        dst_f.write(src_f.read())
+                if bg_purple_ratio >= 0.01:
+                    sys.stderr.write(
+                        f"FAIL: iOS background PNG privacy snapshot {os.path.basename(snap_path)} leaked incognito purple pixels (purple_ratio={bg_purple_ratio:.4f})\n"
+                    )
+                    sys.exit(1)
+            elif snap_path.endswith(".ktx"):
+                with open(snap_path, "rb") as kf:
+                    hdr = kf.read(80)
+                swap_rb = "0"
+                if hdr.startswith(KTX1_MAGIC):
+                    if len(hdr) < 64:
+                        sys.stderr.write(f"FAIL: truncated KTX1 header ({len(hdr)}B) in {snap_path}\n")
+                        sys.exit(1)
+                    endian_le = struct.unpack("<I", hdr[12:16])[0]
+                    if endian_le == 0x04030201:
+                        endian_fmt = "<"
+                    elif endian_le == 0x01020304:
+                        endian_fmt = ">"
+                    else:
+                        sys.stderr.write(f"FAIL: invalid KTX1 endianness marker {hex(endian_le)} in {snap_path}\n")
+                        sys.exit(1)
+                    gl_format = struct.unpack(endian_fmt + "I", hdr[24:28])[0]
+                    if gl_format in (0x80E0, 0x80E1):
+                        swap_rb = "1"
+                if sys.platform != "darwin":
+                    sys.stderr.write(f"FAIL: Metal KTX decoder unavailable on non-darwin platform ({sys.platform})\n")
+                    sys.exit(1)
+                if swift_ktx_path is None:
+                    with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as tf:
+                        tf.write(swift_ktx)
+                        swift_ktx_path = tf.name
+                p = subprocess.run(["swift", swift_ktx_path, snap_path, target_png, swap_rb], text=True, capture_output=True, timeout=60)
+                if p.returncode != 0 or not os.path.isfile(target_png) or os.path.getsize(target_png) == 0:
+                    sys.stderr.write(
+                        f"FAIL: failed to decode KTX SplashBoard snapshot {snap_path} (rc={p.returncode}, stderr={p.stderr.strip()})\n"
+                    )
+                    sys.exit(1)
+                m_fmt = re.search(r"pixel_format=(\d+)", p.stdout)
+                pixel_fmt = m_fmt.group(1) if m_fmt else "unknown"
+                bw, bh, bbpp, brows = _decode_png_rgb_rows(target_png)
+                bp = 0
+                for row in brows:
+                    for x in range(0, len(row) - 2, bbpp):
+                        r, g, b = row[x], row[x + 1], row[x + 2]
+                        if 45 <= r <= 120 and g <= 55 and 105 <= b <= 185:
+                            bp += 1
+                bg_purple_ratio = bp / max(1, bw * bh)
+                if cand_idx > 0:
+                    try:
+                        os.unlink(target_png)
+                    except OSError:
+                        pass
+                if bg_purple_ratio >= 0.01:
+                    sys.stderr.write(
+                        f"FAIL: iOS background KTX privacy snapshot {os.path.basename(snap_path)} leaked incognito purple pixels "
+                        f"(pixel_format={pixel_fmt}, purple_ratio={bg_purple_ratio:.4f})\n"
+                    )
+                    sys.exit(1)
+            if cand_idx == 0:
+                newest_info = (os.path.basename(snap_path), snap_size, pixel_fmt, bg_purple_ratio)
+    finally:
+        if swift_ktx_path is not None:
+            try:
+                os.unlink(swift_ktx_path)
+            except OSError:
+                pass
+    snap_name, snap_size, pixel_fmt, bg_purple_ratio = newest_info
+    print(
+        f"PASS: iOS background privacy snapshot verified "
+        f"(fg_purple={fg_ratio:.3f}, checked={len(cands)}, snapshot={snap_name}, size={snap_size}B, "
+        f"decoded_png=True, pixel_format={pixel_fmt}, bg_purple={bg_purple_ratio:.4f})"
+    )
+elif cmd == "verify-required-artifacts":
+    # verify-required-artifacts <platform> <out_dir>
+    plat, odir = sys.argv[2], sys.argv[3]
+    try:
+        req_files, missing, _ = verify_required_artifacts(plat, odir)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}")
+    if missing:
+        sys.stderr.write(f"FAIL: mandatory smoke artifacts incomplete for {plat}:\n")
+        for m in missing:
+            sys.stderr.write(f"  - {m}\n")
+        sys.exit(1)
+    print(f"PASS: all {len(req_files)} mandatory {plat} smoke artifacts present and non-empty")
+elif cmd == "summarize-rounds":
+    # summarize-rounds <out_dir> <platform> <rc1> [rc2 ...]
+    out_dir = sys.argv[2]
+    plat = sys.argv[3]
+    summary_path = os.path.join(out_dir, "summary.json")
+    with open(summary_path, "r", encoding="utf-8") as sf:
+        data = json.load(sf)
+    artifact_missing = False
+    for n, code in enumerate(map(int, sys.argv[4:]), 1):
+        name = f"round-{n}"
+        rdir = os.path.join(out_dir, name)
+        _, round_errs, relaunch_ms = verify_required_artifacts(plat, rdir)
+        if code == 0 and round_errs:
+            sys.stderr.write(f"FAIL: {name} exited 0 but mandatory artifacts failed: {'; '.join(round_errs)}\n")
+            code = 1
+            artifact_missing = True
+        data["rounds"].append(dict(round=n, exit_code=code, dir=name,
+                                   relaunch_first_200_ms=relaunch_ms))
+        data["rounds_passed"] += (code == 0)
+    with open(summary_path, "w", encoding="utf-8") as sf:
+        sf.write(json.dumps(data, indent=2) + "\n")
+    if artifact_missing:
+        sys.exit(1)
 elif cmd == "verify":
     # verify <platform> <state_json> <log_file> <webview_ver_or_empty> <exp_url::title> ... [--app-id <id>] --forbid <sub1> ...
     platform = sys.argv[2]
@@ -4868,6 +5431,32 @@ run_android_smoke() {
   sleep 3
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01-launch.png"
 
+  # 5b. Cold-start Settings Sync=Off UI assertion (tap [0] Spaces badge -> Settings gear -> verify Sync=Off -> Back -> + FAB)
+  echo "[android] verifying cold-start Settings Sync=Off..."
+  local eff_dpi="${screen_dpi:-420}"
+  [[ "$eff_dpi" =~ ^[1-9][0-9]*$ ]] || eff_dpi=420
+  local back_y
+  back_y="$(android_spaces_row_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
+  local nav_top_y=$(( back_y + 10 * eff_dpi / 160 ))
+  local spaces_badge_x=$(( screen_w * 905 / 1000 ))
+  local settings_btn_x=$(( screen_w * 905 / 1000 ))
+  run_with_timeout 15 adb -s "$serial" shell input tap "$spaces_badge_x" "$nav_top_y"
+  sleep 0.9
+  run_with_timeout 15 adb -s "$serial" shell input tap "$settings_btn_x" "$reading_bar_y"
+  sleep 1.2
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01b-settings-sync-off.png"
+  local sync_cold_log="$OUT_DIR/android-coldstart-logcat.log"
+  if ! run_with_timeout 15 adb -s "$serial" logcat -d > "$sync_cold_log"; then
+    echo "FAIL: failed to collect Android cold-start logcat for Sync=Off check" >&2
+    exit 1
+  fi
+  run_py_engine verify-sync-off "$OUT_DIR/android-01b-settings-sync-off.png" "$sync_cold_log"
+  local back_x=$(( screen_w * 8 / 100 ))
+  run_with_timeout 15 adb -s "$serial" shell input tap "$back_x" "$nav_top_y"
+  sleep 0.9
+  run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
+  sleep 1.5
+
   # 6. Open Page A in normal tab 1
   local pre_page_a_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
@@ -4881,6 +5470,35 @@ run_android_smoke() {
     --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
   sleep 1
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02-page-a.png"
+
+  # 6b. Scroll Page A to bottom, verify last line visible above floating bar and tappable
+  echo "[android] verifying Page A last-line visibility & tap above floating bottom bar..."
+  local swipe_x=$(( screen_w / 2 ))
+  local swipe_y1=$(( screen_h * 75 / 100 ))
+  local swipe_y2=$(( screen_h * 18 / 100 ))
+  run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" "$swipe_y1" "$swipe_x" "$swipe_y2" 300
+  sleep 0.7
+  run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" "$swipe_y1" "$swipe_x" "$swipe_y2" 300
+  sleep 1.0
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02a-page-a-bottom.png"
+  local pre_bottom_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_bottom_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  local eff_dpi="${screen_dpi:-420}"
+  [[ "$eff_dpi" =~ ^[1-9][0-9]*$ ]] || eff_dpi=420
+  local bottom_tap_y=$(( screen_h - 86 * eff_dpi / 160 ))
+  echo "[android] tapping Page A bottom target at (${swipe_x}, ${bottom_tap_y})"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$swipe_x" "$bottom_tap_y"
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_bottom_lines" "/page-a-bottom-hit" \
+    --timeout 10 --poll-ms 200 \
+    --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID"
+  sleep 0.6
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02b-page-a-bottom-tapped.png"
+  run_py_engine verify-bottom-line-tap "$OUT_DIR/android-02a-page-a-bottom.png" "$OUT_DIR/android-02b-page-a-bottom-tapped.png" "$OUT_DIR/smoke-server.log" "$pre_bottom_lines"
+  # Unfold bottom bar by swiping down slightly so tabs button is exposed
+  run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" $(( screen_h * 35 / 100 )) "$swipe_x" $(( screen_h * 75 / 100 )) 300
+  sleep 0.9
 
   # 7. Reading bar tab-count -> Spaces -> New Tab FAB -> open Page B in normal tab 2
   echo "[android] opening new normal tab for Page B: $url_b"
@@ -4996,6 +5614,7 @@ run_android_smoke() {
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+  run_py_engine verify-sync-off "$OUT_DIR/android-01b-settings-sync-off.png" "$log_file" --state "$state_file"
 
   # 11. Cold relaunch and verify live HTTP 200 reload + fresh post-relaunch mobile_state.json + logcat
   local pre_relaunch_lines=0
@@ -5042,6 +5661,8 @@ run_android_smoke() {
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+  run_py_engine verify-sync-off "$OUT_DIR/android-01b-settings-sync-off.png" "$relaunch_log" --state "$relaunch_state"
+  run_py_engine verify-required-artifacts android "$OUT_DIR"
 
   echo "[android] PASS: Android smoke + cold-kill restore verified (pid=$relaunch_pid, WebView=$wv_ver)"
 }
@@ -5324,6 +5945,29 @@ if m:
   local spaces_swipe_start_x=$(( ios_w * 85 / 100 )) spaces_swipe_end_x=$(( ios_w * 15 / 100 ))
   local incog_card_x=$(( ios_w * 82 / 100 ))
 
+  # Cold-start Settings Sync=Off UI assertion: tap [0] Spaces badge -> Settings gear -> verify Sync=Off -> Back -> + FAB
+  echo "[ios] verifying cold-start Settings Sync=Off..."
+  local spaces_badge_x=$(( ios_w * 905 / 1000 ))
+  local settings_btn_x=$(( ios_w * 905 / 1000 ))
+  local nav_top_y=$(( spaces_row_y + 7 ))
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$spaces_badge_x" -y "$nav_top_y" >/dev/null
+  sleep 0.9
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$settings_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.1
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-01b-settings-sync-off.png" >/dev/null
+  local ios_cold_log="$OUT_DIR/ios-coldstart.log"
+  if ! run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$start_ts" \
+    --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+    > "$ios_cold_log"; then
+    echo "FAIL: failed to collect iOS cold-start simulator logs from $udid" >&2
+    exit 1
+  fi
+  run_py_engine verify-sync-off "$OUT_DIR/ios-01b-settings-sync-off.png" "$ios_cold_log"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x $(( ios_w * 8 / 100 )) -y "$nav_top_y" >/dev/null
+  sleep 0.9
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$fab_x" -y "$fab_y" >/dev/null
+  sleep 1.3
+
   # Open Page A
   local pre_page_a_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
@@ -5336,6 +5980,33 @@ if m:
     --pid-check ps -p "$launch_pid"
   sleep 1
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02-page-a.png" >/dev/null
+
+  # Scroll Page A to bottom, verify last line visible above floating bar and tappable
+  echo "[ios] verifying Page A last-line visibility & tap above floating bottom bar..."
+  local swipe_x=$(( ios_w / 2 ))
+  local swipe_y1=$(( ios_h * 75 / 100 ))
+  local swipe_y2=$(( ios_h * 18 / 100 ))
+  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y "$swipe_y1" --end-x "$swipe_x" --end-y "$swipe_y2" --duration 0.3 >/dev/null
+  sleep 0.7
+  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y "$swipe_y1" --end-x "$swipe_x" --end-y "$swipe_y2" --duration 0.3 >/dev/null
+  sleep 1.0
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02a-page-a-bottom.png" >/dev/null
+  local pre_bottom_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_bottom_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  local bottom_tap_y=$(( ios_h - 86 ))
+  echo "[ios] tapping Page A bottom target at (${swipe_x}, ${bottom_tap_y})"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$swipe_x" -y "$bottom_tap_y" >/dev/null
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_bottom_lines" "/page-a-bottom-hit" \
+    --timeout 10 --poll-ms 200 \
+    --pid-check ps -p "$launch_pid"
+  sleep 0.6
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02b-page-a-bottom-tapped.png" >/dev/null
+  run_py_engine verify-bottom-line-tap "$OUT_DIR/ios-02a-page-a-bottom.png" "$OUT_DIR/ios-02b-page-a-bottom-tapped.png" "$OUT_DIR/smoke-server.log" "$pre_bottom_lines"
+  # Unfold bottom bar by swiping down slightly so tabs button is exposed
+  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y $(( ios_h * 35 / 100 )) --end-x "$swipe_x" --end-y $(( ios_h * 75 / 100 )) --duration 0.3 >/dev/null
+  sleep 0.9
 
   # Reading bar tab-count -> Spaces -> New Tab FAB -> Page B
   echo "[ios] opening new normal tab for Page B: $url_b"
@@ -5377,6 +6048,35 @@ if m:
   sleep 1
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-05-incognito.png" >/dev/null
 
+  # iOS background privacy snapshot cover assertion (QA1838): background app via Home to trigger
+  # sceneWillResignActive / sceneDidEnterBackground and verify SplashBoard snapshot privacy shield.
+  echo "[ios] verifying Incognito background privacy snapshot cover..."
+  local pre_kill_data_dir before_snaps_file
+  pre_kill_data_dir="$(run_with_timeout 15 xcrun simctl get_app_container "$udid" "$IOS_BUNDLE_ID" data)"
+  before_snaps_file="$OUT_DIR/ios-splashboard-before.tsv"
+  python3 - "$pre_kill_data_dir/Library/SplashBoard/Snapshots/sceneID:${IOS_BUNDLE_ID}-default" "$before_snaps_file" <<'PYSNAP'
+import os, sys
+sdir, outp = sys.argv[1], sys.argv[2]
+with open(outp, "w", encoding="utf-8") as f:
+    if os.path.isdir(sdir):
+        for fn in sorted(os.listdir(sdir)):
+            fp = os.path.join(sdir, fn)
+            if os.path.isfile(fp):
+                f.write(f"{fn}\t{os.path.getmtime(fp):.6f}\t{os.path.getsize(fp)}\n")
+PYSNAP
+  local bg_ts
+  bg_ts="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+  run_with_timeout 15 "$axe_bin" button home --udid "$udid" >/dev/null
+  sleep 2.0
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-05c-home-screen.png" >/dev/null
+  run_py_engine verify-ios-privacy-snapshot \
+    "$OUT_DIR/ios-05-incognito.png" \
+    "$pre_kill_data_dir/Library/SplashBoard/Snapshots" \
+    "$OUT_DIR/ios-05b-incognito-background.png" \
+    "$bg_ts" \
+    --bundle-id "$IOS_BUNDLE_ID" \
+    --before-snaps "$before_snaps_file"
+
   # Cold kill
   echo "[ios] cold-killing $IOS_BUNDLE_ID..."
   run_with_timeout 20 xcrun simctl terminate "$udid" "$IOS_BUNDLE_ID"
@@ -5409,6 +6109,7 @@ if m:
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+  run_py_engine verify-sync-off "$OUT_DIR/ios-01b-settings-sync-off.png" "$log_file" --state "$state_file"
 
   # Cold relaunch and verify live HTTP 200 reload + fresh post-relaunch mobile_state.json + logs
   local pre_relaunch_lines=0
@@ -5469,6 +6170,8 @@ if m:
     "${url_a}::${PAGE_A_TITLE}" \
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
+  run_py_engine verify-sync-off "$OUT_DIR/ios-01b-settings-sync-off.png" "$relaunch_log" --state "$relaunch_state"
+  run_py_engine verify-required-artifacts ios "$OUT_DIR"
   echo "[ios] PASS: iOS Simulator smoke + cold-kill restore verified (udid=$udid, pid=$relaunch_pid)"
 }
 
@@ -6065,6 +6768,300 @@ JSON
   fi
   rm -rf "$ab_td"
   echo "[self-test] PASS shell (ab-summary-and-spec-cli): --coldstart-ab-spec, stdin/file --ab-summary, per-direction table, DIRECTION_REVERSAL fail, legacy undirected, invalid/empty threshold, and dir-write error verified"
+
+  # 8. Extended smoke gate assertions: Sync=Off (state/log/OCR), iOS privacy snapshot (mtime/PNG/KTX1 RGBA+BGRA),
+  #    bottom-line same-coordinate yellow->green tap, and strict unified artifact manifest + relaunch.txt format.
+  python3 - "$0" <<'PYEXT'
+import json, os, struct, subprocess, sys, tempfile, textwrap, time, zlib
+from pathlib import Path
+
+script_text = Path(sys.argv[1]).read_text(encoding="utf-8")
+engine_src = script_text.split("run_py_engine_exec() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+def write_png(path, w, h, bg, rects=()):
+    rows = []
+    for y in range(h):
+        row = bytearray([0])
+        for x in range(w):
+            c = bg
+            for x0, y0, x1, y1, rc in rects:
+                if x0 <= x < x1 and y0 <= y < y1:
+                    c = rc
+            row.extend(c)
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
+    root = Path(td)
+    eng = root / "engine.py"
+    eng.write_text(engine_src, encoding="utf-8")
+
+    def run_eng(expected_rc, label, *args, force_linux=False):
+        if force_linux:
+            cmd = [sys.executable, "-c", "import sys; sys.platform='linux'; exec(open(sys.argv[1]).read())", str(eng), *map(str, args)]
+        else:
+            cmd = [sys.executable, str(eng), *map(str, args)]
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=90)
+        if p.returncode != expected_rc:
+            raise AssertionError(f"{label}: expected rc={expected_rc}, got {p.returncode}: {(p.stdout + p.stderr).strip()}")
+
+    url_a, url_b = "http://10.0.2.2:18080/page-a", "http://10.0.2.2:18080/page-b"
+    v1_good = {
+        "version": 1,
+        "spaces": [{"id": "space-work", "title": "Work", "icon_key": "briefcase", "kind": "regular", "pinned_sites": []}],
+        "active_space_id": "space-work",
+        "tab_snapshot": {
+            "tabs": [
+                {"id": "tab-1", "url": url_a, "title": "Zan Smoke Page A", "last_active_ms": 1, "space_id": "space-work"},
+                {"id": "tab-2", "url": url_b, "title": "Zan Smoke Page B", "last_active_ms": 2, "space_id": "space-work"},
+            ],
+            "archived_tabs": [],
+            "active_tab_id": "tab-2",
+            "settings": {"open_to": "search", "search_engine": "google", "archive_after": "24h", "sync_feature_enabled": False},
+            "next_id": 3,
+        },
+    }
+    v1_bad = json.loads(json.dumps(v1_good))
+    v1_bad["tab_snapshot"]["settings"]["sync_feature_enabled"] = True
+    legacy_bad = json.loads(json.dumps(v1_bad["tab_snapshot"]))
+    (root / "good.json").write_text(json.dumps(v1_good), encoding="utf-8")
+    (root / "bad.json").write_text(json.dumps(v1_bad), encoding="utf-8")
+    (root / "legacy_bad.json").write_text(json.dumps(legacy_bad), encoding="utf-8")
+    (root / "clean.log").write_text("clean log\n", encoding="utf-8")
+    (root / "empty.log").write_text("   \n", encoding="utf-8")
+    (root / "activity.log").write_text("oauth2.googleapis.com\n", encoding="utf-8")
+    (root / "upload.log").write_text("PATCH https://www.googleapis.com/upload/drive/v3/files/test?uploadType=media\n", encoding="utf-8")
+
+    # Group 2: baseline verify rejects v1 sync_feature_enabled=true & oauth2/drive/upload-drive log activity
+    for plat, wv in (("ios", ""), ("android", "136.0.7103.60")):
+        run_eng(1, f"verify-{plat}-sync-true-activity", "verify", plat, root / "bad.json", root / "activity.log", wv,
+                f"{url_a}::Zan Smoke Page A", f"{url_b}::Zan Smoke Page B", "--forbid", "/incognito", "Zan Secret Incognito", "zan-incognito")
+        run_eng(1, f"verify-{plat}-upload-drive", "verify", plat, root / "good.json", root / "upload.log", wv,
+                f"{url_a}::Zan Smoke Page A", f"{url_b}::Zan Smoke Page B", "--forbid", "/incognito", "Zan Secret Incognito", "zan-incognito")
+
+    # Group 4: bottom-line same-coordinate yellow->green consecutive-row coverage
+    white = (255, 255, 255)
+    write_png(root / "secret.png", 128, 128, (74, 20, 140))
+    write_png(root / "plain.png", 128, 128, white)
+    write_png(root / "yellow.png", 300, 600, white, [(0, 471, 300, 555, (255, 214, 0))])
+    write_png(root / "green.png", 300, 600, white, [(0, 471, 300, 555, (0, 200, 83))])
+    write_png(root / "static.png", 300, 600, white, [(0, 370, 20, 380, (255, 214, 0)), (280, 370, 300, 380, (0, 200, 83))])
+    write_png(root / "edges_y.png", 300, 600, white, [(0, 380, 10, 390, (255, 214, 0)), (290, 380, 300, 390, (255, 214, 0))])
+    write_png(root / "edges_g.png", 300, 600, white, [(0, 380, 10, 390, (0, 200, 83)), (290, 380, 300, 390, (0, 200, 83))])
+    write_png(root / "onerow_y.png", 300, 600, white, [(0, 362, 300, 363, (255, 214, 0))])
+    write_png(root / "onerow_g.png", 300, 600, white, [(0, 362, 300, 363, (0, 200, 83))])
+    for label, exp_rc, b, a, route, status, skip in (
+        ("bottom-transition", 0, "yellow", "green", "", "200", 0),
+        ("bottom-same-static", 1, "static", "static", "", "200", 0),
+        ("bottom-no-change", 1, "yellow", "yellow", "", "200", 0),
+        ("bottom-edges-only", 1, "edges_y", "edges_g", "", "200", 0),
+        ("bottom-one-row", 1, "onerow_y", "onerow_g", "", "200", 0),
+        ("bottom-old-line", 1, "yellow", "green", "", "200", 1),
+        ("bottom-http-404", 1, "yellow", "green", "", "404", 0),
+        ("bottom-wrong-route", 1, "yellow", "green", "-other", "200", 0),
+    ):
+        (root / "server.log").write_text(f'[mono=1.000000] 127.0.0.1 - "GET /page-a-bottom-hit{route} HTTP/1.1" {status} -\n', encoding="utf-8")
+        run_eng(exp_rc, label, "verify-bottom-line-tap", root / f"{b}.png", root / f"{a}.png", root / "server.log", skip)
+
+    # Group 3 non-darwin fail-closed
+    run_eng(1, "sync-off-non-darwin-fail-closed", "verify-sync-off", root / "plain.png", root / "clean.log", "--state", root / "good.json", force_linux=True)
+
+    # Group 1: iOS privacy snapshot (absent, covered PNG, stale PNG, purple PNG, two fresh with one leak, bad KTX small & large)
+    scene = root / "Snapshots" / "sceneID:surf.afk.zan-default"
+    scene.mkdir(parents=True)
+    for label, exp_rc, src, age in (
+        ("snap-absent", 1, None, 0),
+        ("snap-covered-png", 0, "plain.png", 0),
+        ("snap-stale-png", 1, "plain.png", 600),
+        ("snap-purple-png", 1, "secret.png", 0),
+        ("snap-bad-ktx-large", 1, bytes(16385), 0),
+        ("snap-bad-ktx-small", 1, b"not a KTX", 0),
+    ):
+        ts = time.time() - 1.0
+        target = None
+        if src is not None:
+            target = scene / ("bg.ktx" if isinstance(src, bytes) else "bg.png")
+            target.write_bytes(src if isinstance(src, bytes) else (root / src).read_bytes())
+            os.utime(target, (ts + 1.0 - age, ts + 1.0 - age))
+        run_eng(exp_rc, label, "verify-ios-privacy-snapshot", root / "secret.png", root / "Snapshots", root / "out_bg.png", ts)
+        if target is not None:
+            target.unlink()
+    # Two fresh snapshots where older one leaks purple and newer one is white -> must reject
+    ts2 = time.time() - 2.0
+    p_old = scene / "older.png"
+    p_new = scene / "newer.png"
+    p_old.write_bytes((root / "secret.png").read_bytes())
+    p_new.write_bytes((root / "plain.png").read_bytes())
+    os.utime(p_old, (ts2 + 0.5, ts2 + 0.5))
+    os.utime(p_new, (ts2 + 1.0, ts2 + 1.0))
+    run_eng(1, "snap-two-fresh-one-leak", "verify-ios-privacy-snapshot", root / "secret.png", root / "Snapshots", root / "out_bg.png", ts2)
+    p_old.unlink(); p_new.unlink()
+
+    # Group 1 & 3 Darwin-only: KTX1 RGBA/BGRA + ASTC 4x4 GPU sampling + Vision OCR strict row & Sign In checks
+    if sys.platform == "darwin":
+        for rgb, exp_rc in (((255, 255, 255), 0), ((74, 20, 140), 1)):
+            for fmt in (0x1908, 0x80E1):
+                px = bytes((rgb if fmt == 0x1908 else rgb[::-1]) + (255,)) * (128 * 128)
+                head = b"\xABKTX 11\xBB\r\n\x1A\n" + struct.pack("<14I", 0x04030201, 0x1401, 1, fmt, 0x8058, 0x1908, 128, 128, 0, 0, 1, 1, 0, len(px))
+                kp = scene / "sample.ktx"
+                kp.write_bytes(head + px)
+                run_eng(exp_rc, f"ktx1-{rgb}-{hex(fmt)}", "verify-ios-privacy-snapshot", root / "secret.png", root / "Snapshots", root / "out_ktx.png", time.time() - 1.0)
+                kp.unlink()
+            # ASTC 4x4 solid color block (0x93B0)
+            block = bytes.fromhex("fcfdffffffffffff") + struct.pack("<4H", *(v * 257 for v in (*rgb, 255)))
+            astc_data = block * (32 * 32)
+            astc_head = b"\xABKTX 11\xBB\r\n\x1A\n" + struct.pack("<14I", 0x04030201, 0, 1, 0, 0x93B0, 0x1908, 128, 128, 0, 0, 1, 1, 0, len(astc_data))
+            kp = scene / "astc.ktx"
+            kp.write_bytes(astc_head + astc_data)
+            run_eng(exp_rc, f"ktx1-astc4x4-{rgb}", "verify-ios-privacy-snapshot", root / "secret.png", root / "Snapshots", root / "out_astc.png", time.time() - 1.0)
+            kp.unlink()
+        swift_labels = root / "labels.swift"
+        swift_labels.write_text(textwrap.dedent("""
+            import AppKit
+            let outDir = CommandLine.arguments[1]
+            for (name, rows) in [
+              ("off", ["Settings", "Sync    Off"]),
+              ("spaced", ["Settings", "Sync                     Off"]),
+              ("on", ["Settings", "Sync    On"]),
+              ("other", ["Settings", "Sync    On", "Notifications    Off"]),
+              ("onFootnote", ["Settings", "Sync    On", "Sync is off by default."]),
+              ("onOff", ["Settings", "Sync    On", "Sync    Off"]),
+              ("split", ["Settings", "Sync    Off", "Sign in", "with Google"]),
+              ("banner", ["Settings", "Sync    Off", "Sign in with Google"]),
+              ("sign", ["Settings", "Sync    Off", "Sign In"]),
+            ] {
+              let im = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 960, pixelsHigh: 1500, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+              NSGraphicsContext.saveGraphicsState()
+              NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: im)
+              NSColor.white.setFill()
+              NSBezierPath(rect: NSRect(x: 0, y: 0, width: 960, height: 1500)).fill()
+              for (i, s) in rows.enumerated() {
+                (s as NSString).draw(at: NSPoint(x: 80, y: 1300 - 170 * i), withAttributes: [.font: NSFont.systemFont(ofSize: 62), .foregroundColor: NSColor.black])
+              }
+              NSGraphicsContext.restoreGraphicsState()
+              try im.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: outDir + "/" + name + ".png"))
+            }
+        """), encoding="utf-8")
+        subprocess.run(["swift", str(swift_labels), str(root)], check=True, timeout=90)
+        for label, exp_rc, png_name, log_name, state_name in (
+            ("ocr-valid", 0, "off", "clean", "good"),
+            ("ocr-spaced", 0, "spaced", "clean", "good"),
+            ("ocr-v1-true", 1, "off", "clean", "bad"),
+            ("ocr-legacy-true", 1, "off", "clean", "legacy_bad"),
+            ("ocr-empty-log", 1, "off", "empty", "good"),
+            ("ocr-activity", 1, "off", "activity", "good"),
+            ("ocr-upload-drive", 1, "off", "upload", "good"),
+            ("ocr-sync-on", 1, "on", "clean", "good"),
+            ("ocr-sync-on-other-off", 1, "other", "clean", "good"),
+            ("ocr-on-footnote", 1, "onFootnote", "clean", "good"),
+            ("ocr-on-and-off", 1, "onOff", "clean", "good"),
+            ("ocr-split-signin", 1, "split", "clean", "good"),
+            ("ocr-inline-signin", 1, "banner", "clean", "good"),
+            ("ocr-sign-in", 1, "sign", "clean", "good"),
+        ):
+            run_eng(exp_rc, label, "verify-sync-off", root / f"{png_name}.png", root / f"{log_name}.log", "--state", root / f"{state_name}.json")
+
+    # Exact 25% width boundary without integer floor rounding (4 * row_trans >= bw)
+    (root / "server.log").write_text('[mono=1.000000] 127.0.0.1 - "GET /page-a-bottom-hit HTTP/1.1" 200 -\n', encoding="utf-8")
+    for bw_test, under_cols, exact_cols in ((300, 74, 75), (301, 75, 76), (393, 98, 99)):
+        write_png(root / "w_b_u.png", bw_test, 100, (255, 255, 255), [(0, 70, under_cols, 90, (255, 214, 0))])
+        write_png(root / "w_a_u.png", bw_test, 100, (255, 255, 255), [(0, 70, under_cols, 90, (0, 200, 83))])
+        run_eng(1, f"bottom-width-{bw_test}-under-{under_cols}", "verify-bottom-line-tap", root / "w_b_u.png", root / "w_a_u.png", root / "server.log", 0)
+        write_png(root / "w_b_e.png", bw_test, 100, (255, 255, 255), [(0, 70, exact_cols, 90, (255, 214, 0))])
+        write_png(root / "w_a_e.png", bw_test, 100, (255, 255, 255), [(0, 70, exact_cols, 90, (0, 200, 83))])
+        run_eng(0, f"bottom-width-{bw_test}-exact-{exact_cols}", "verify-bottom-line-tap", root / "w_b_e.png", root / "w_a_e.png", root / "server.log", 0)
+
+    # Group 5: unified artifact manifest & strict relaunch.txt with single-mutation summary tests
+    good_relaunch = 'PASS: relaunch_first_200_ms=125 (server HTTP 200 request confirmed for /page-b: [mono=1.000] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -)\n'
+    def mk_custom_png(w, h, raw_bytes, corrupt_crc=False):
+        def chunk(tag, data, bad_crc=False):
+            crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+            if bad_crc:
+                crc ^= 1
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_bytes), bad_crc=corrupt_crc) + chunk(b"IEND", b"")
+
+    empty_idat_png = mk_custom_png(4, 4, b"")
+    bad_crc_png = mk_custom_png(4, 4, (b"\x00" + b"\xff\xff\xff" * 4) * 4, corrupt_crc=True)
+    bad_filter5_png = mk_custom_png(4, 4, (b"\x05" + b"\xff\xff\xff" * 4) * 4)
+    height_mismatch_png = mk_custom_png(4, 5, (b"\x00" + b"\xff\xff\xff" * 4) * 4)
+
+    def populate_valid_round(d: Path, plat: str):
+        d.mkdir(parents=True, exist_ok=True)
+        req = [
+            "relaunch.txt", "smoke-server.log", "mobile_state.json", "mobile_state.after-relaunch.json",
+            f"{plat}-01b-settings-sync-off.png", f"{plat}-02a-page-a-bottom.png",
+            f"{plat}-02b-page-a-bottom-tapped.png", f"{plat}-06-after-relaunch.png",
+        ] + (["ios-05-incognito.png", "ios-05b-incognito-background.png", "ios-coldstart.log", "ios-sim.log", "ios-relaunch.log"]
+             if plat == "ios" else ["android-coldstart-logcat.log", "android-logcat.log", "android-relaunch-logcat.log"])
+        for rel in req:
+            if rel.endswith(".png"):
+                (d / rel).write_bytes((root / "plain.png").read_bytes())
+            elif rel == "relaunch.txt":
+                (d / rel).write_text(good_relaunch, encoding="utf-8")
+            elif rel.endswith(".json"):
+                (d / rel).write_bytes((root / "good.json").read_bytes())
+            else:
+                (d / rel).write_text("clean\n", encoding="utf-8")
+
+    def mutate_round(d: Path, plat: str, case: str):
+        p06 = d / f"{plat}-06-after-relaunch.png"
+        if case == "missing-06":
+            p06.unlink()
+        elif case == "missing-02a":
+            (d / f"{plat}-02a-page-a-bottom.png").unlink()
+        elif case == "truncated-24b-png":
+            p06.write_bytes((root / "plain.png").read_bytes()[:24])
+        elif case == "empty-idat-png":
+            p06.write_bytes(empty_idat_png)
+        elif case == "bad-crc-png":
+            p06.write_bytes(bad_crc_png)
+        elif case == "invalid-filter5-png":
+            p06.write_bytes(bad_filter5_png)
+        elif case == "height-mismatch-png":
+            p06.write_bytes(height_mismatch_png)
+        elif case == "suffix-fail":
+            (d / "relaunch.txt").write_text(good_relaunch.strip() + "FAIL\n", encoding="utf-8")
+        elif case == "wrong-404":
+            (d / "relaunch.txt").write_text("PASS: relaunch_first_200_ms=82 (GET /wrong 404)\n", encoding="utf-8")
+        elif case == "status-2000":
+            (d / "relaunch.txt").write_text('PASS: relaunch_first_200_ms=82 ([mono=1.000] 127.0.0.1 - "GET /page-b HTTP/1.1" 2000 -)\n', encoding="utf-8")
+        elif case == "status-200OK":
+            (d / "relaunch.txt").write_text('PASS: relaunch_first_200_ms=82 ([mono=1.000] 127.0.0.1 - "GET /page-b HTTP/1.1" 200OK -)\n', encoding="utf-8")
+
+    neg_cases = (
+        "missing-06", "missing-02a", "truncated-24b-png", "empty-idat-png",
+        "bad-crc-png", "invalid-filter5-png", "height-mismatch-png",
+        "suffix-fail", "wrong-404", "status-2000", "status-200OK",
+    )
+    for plat in ("ios", "android"):
+        d = root / f"art-{plat}"
+        populate_valid_round(d, plat)
+        run_eng(0, f"artifacts-{plat}-complete", "verify-required-artifacts", plat, d)
+        for case in neg_cases:
+            populate_valid_round(d, plat)
+            mutate_round(d, plat, case)
+            run_eng(1, f"artifacts-{plat}-{case}", "verify-required-artifacts", plat, d)
+
+    # Single-mutation summarize-rounds tests (shared single-source engine)
+    sroot = root / "sum-check"
+    r1 = sroot / "round-1"
+    populate_valid_round(r1, "ios")
+    (sroot / "summary.json").write_text('{"rounds":[],"rounds_passed":0}', encoding="utf-8")
+    run_eng(0, "summary-valid", "summarize-rounds", sroot, "ios", "0")
+    for case in neg_cases:
+        populate_valid_round(r1, "ios")
+        (sroot / "summary.json").write_text('{"rounds":[],"rounds_passed":0}', encoding="utf-8")
+        mutate_round(r1, "ios", case)
+        run_eng(1, f"summary-{case}", "summarize-rounds", sroot, "ios", "0")
+
+print("[self-test] PASS shell (extended-smoke-gates): Sync=Off state/log/OCR, iOS privacy snapshot (ASTC4x4/RGBA/BGRA/multi-snap), bottom-line consecutive-row tap, and unified artifact manifest verified")
+PYEXT
 }
 
 run_rounds() {
@@ -6123,22 +7120,7 @@ PY
     if [ "$rc" -ne 0 ]; then failed="$rc"; fi
   done
 
-  python3 - "$OUT_DIR" "${codes[@]}" <<'PY'
-import json, re, sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-summary = root / "summary.json"
-data = json.loads(summary.read_text())
-for n, code in enumerate(map(int, sys.argv[2:]), 1):
-    name = f"round-{n}"
-    log = root / name / "relaunch.txt"
-    hit = re.match(r"PASS: relaunch_first_200_ms=(\d+)", log.read_text()) if log.is_file() else None
-    data["rounds"].append(dict(round=n, exit_code=code, dir=name,
-                               relaunch_first_200_ms=int(hit[1]) if hit else None))
-    data["rounds_passed"] += code == 0
-summary.write_text(json.dumps(data, indent=2) + "\n")
-PY
+  run_py_engine summarize-rounds "$OUT_DIR" "$platform" "${codes[@]}"
   return "$failed"
 }
 
