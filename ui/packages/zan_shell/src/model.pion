@@ -2505,6 +2505,15 @@ pub struct SidebarStore {
   pub library_section : signals::Signal[String]
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
+  ///| Held true across a synchronous native popupClose -> inline field/panel handoff in rail-in-place
+  ///| mode so a synchronous host `popupClosed` snapshot cannot drop `sidebar_transient_wanted()` to false
+  ///| before the target inline creator or Library opens.
+  pub rail_popup_handoff : signals::Signal[Bool]
+  ///| Request id of an in-flight cross-Space `showProfileInWindow` invoked for a sidebar inline action
+  ///| (Rename / Icon / New Folder / FolderRename / FolderNewSubfolder / PinRename) while in rail-in-place
+  ///| Hover/Pinned mode (`-1L` when idle). Keeps `sidebar_transient_wanted()` true until the async reply
+  ///| lands or a 2000ms fail-open timeout clears it.
+  pub rail_space_go_req : signals::Signal[Int64]
   pub new_folder_parent_id : signals::Signal[String]
   ///| How often the sidebar's New Folder row was opened (folder_row.pion).
   pub new_folder_opened : signals::Signal[Int]
@@ -2985,6 +2994,8 @@ pub fn SidebarStore::new(
     library_section: signals::signal("downloads"),
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
+    rail_popup_handoff: signals::signal(false),
+    rail_space_go_req: signals::signal(-1L),
     new_folder_parent_id: signals::signal(""),
     new_folder_opened: signals::signal(0),
     new_folder_landing: signals::signal(None),
@@ -3455,10 +3466,27 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
   // (the window asked to show a Space: what was to follow an earlier ask follows nothing now, and what follows
   // this one is this call's own, taken here: another made while this one is on its way finds none)
   if method == "showProfileInWindow" {
+    let mut handoff_req = -1L
     self.space_go_then.v = match self.space_go_calling.v {
-      Some((sid, what)) => Some((req_id, sid, what))
+      Some((sid, what)) => {
+        let is_inline = match what {
+          SpaceMenuAct::Rename
+          | SpaceMenuAct::Icon
+          | SpaceMenuAct::Folder
+          | SpaceMenuAct::LiveFolder
+          | SpaceMenuAct::FolderRename(_)
+          | SpaceMenuAct::FolderNewSubfolder(_)
+          | SpaceMenuAct::PinRename(_) => true
+          _ => false
+        }
+        if is_inline && self.rail_in_place.untracked() && self.rail_mode.untracked().allows_card_actions() {
+          handoff_req = req_id
+        }
+        Some((req_id, sid, what))
+      }
       None => None
     }
+    self.rail_space_go_req.set(handoff_req)
     self.space_go_calling.v = None
   }
 }

@@ -1913,11 +1913,11 @@ fn build_create_menu_rows(
   kind_by : () -> String,
   close : () -> Unit,
   action_store~ : () -> SidebarStore = fn() { store },
-  field_close~ : Option[() -> Unit] = None,
+  field_close~ : Option[(() -> Unit) -> Unit] = None,
 ) -> Unit {
   let close_to_field = match field_close {
     Some(f) => f
-    None => close
+    None => fn(run) { close(); run() }
   }
   // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
   body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
@@ -1925,14 +1925,16 @@ fn build_create_menu_rows(
     cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
       sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
         let sb = action_store()
-        close_to_field(); sb.library_open.set(false); zan_close_inline_creators(sb)
-        zan_open_create_space(sb)
+        close_to_field(fn() {
+          sb.library_open.set(false)
+          zan_close_inline_creators(sb)
+          zan_open_create_space(sb)
+        })
       })
     })
     sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
       let sb = action_store()
-      close_to_field()
-      zan_open_new_folder(sb)
+      close_to_field(fn() { zan_open_new_folder(sb) })
     })
     sidebar_ctx_divider(cm)
     sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
@@ -2527,6 +2529,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     let kind = store.context_menu_kind.get()
     let active_card = store.rail_mode.get().allows_card_actions()
     let sidebar_inline = active_card && (
+      store.rail_popup_handoff.get() ||
+      store.rail_space_go_req.get() >= 0L ||
       store.new_folder_open.get() ||
       store.new_space_open.get() ||
       store.space_edit.place.get() == "sidebar" ||
@@ -2587,6 +2591,24 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let transient_wait_stop : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
   let cancel_transient_wait = fn() -> Unit { (transient_wait_stop.v)(); transient_wait_stop.v = fn() { () } }
   root.owns(cancel_transient_wait) |> ignore
+  // 2000ms fail-open fallback for cross-Space `showProfileInWindow` inline handoff locks so an unanswered
+  // or dropped IPC reply can never wedge `sidebar_transient_wanted()` open indefinitely.
+  let space_go_wait_stop : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  let cancel_space_go_wait = fn() -> Unit { (space_go_wait_stop.v)(); space_go_wait_stop.v = fn() { () } }
+  root.owns(fn() {
+    cancel_space_go_wait()
+    store.rail_space_go_req.set(-1L)
+  }) |> ignore
+  root.reacts(fn() { store.rail_space_go_req.get() }, fn(rid : Int64) -> Unit {
+    cancel_space_go_wait()
+    if rid < 0L { return }
+    space_go_wait_stop.v = ui::after(root, 2000.0, later=true, fn() {
+      space_go_wait_stop.v = fn() { () }
+      if store.rail_space_go_req.untracked() == rid {
+        store.rail_space_go_req.set(-1L)
+      }
+    })
+  }, at_start=true)
   root.reacts(fn() {
     if !store.rail_in_place.get() { return false }
     let m = store.rail_mode.get()

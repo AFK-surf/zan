@@ -35,7 +35,7 @@ pub fn build_context_menu_surface(
   popup_state~ : Option[() -> Option[PopupMenuState]] = None,
   update_popup_bounds~ : Option[(PopupRect) -> Unit] = None,
   held_by~ : () -> Bool = fn() { false },
-  field_close~ : Option[() -> Unit] = None,
+  field_close~ : Option[(() -> Unit) -> Unit] = None,
   subs~ : Option[MenuSubs] = None,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
@@ -312,14 +312,14 @@ fn build_tab_folder_menu_body(
   body : view::View, root : view::View, store : SidebarStore,
   kind_by : () -> String, target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
   action_store~ : () -> SidebarStore = fn() { store },
-  field_close~ : Option[() -> Unit] = None,
+  field_close~ : Option[(() -> Unit) -> Unit] = None,
 ) -> Unit {
   // (a row's field is its row's in the sidebar the menu was asked from, which has rows for the Space in use alone: the
   // Library's columns ask this menu for another Space's folder or pin too, which has no field there to take the keys)
-  let close_to_row = fn(has_row : Bool) -> Unit {
+  let close_to_row = fn(has_row : Bool, then_open : () -> Unit) -> Unit {
     match field_close {
-      Some(f) if has_row => f()
-      _ => close()
+      Some(f) if has_row => f(then_open)
+      _ => { close(); then_open() }
     }
   }
   // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
@@ -501,17 +501,16 @@ fn build_tab_folder_menu_body(
         },
       )
     })
-    let pin_row_closing = fn(shut : () -> Unit, shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+    let pin_row_closing = fn(shut : (() -> Unit) -> Unit, shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
       tm.show(fn() { get_tab() is Some(t) && t.pinned && shown(t) }, at_once=true, fn(w : view::View) -> Unit {
         sidebar_ctx_row(w, fn() { label }, fn() { icon }, fn() {
           let tab = signals::untracked(get_tab)
-          shut()
-          if tab is Some(t) { run(t) }
+          shut(fn() { if tab is Some(t) { run(t) } })
         })
       })
     }
     let pin_row = fn(shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
-      pin_row_closing(close, shown, label, icon, run)
+      pin_row_closing(fn(then_open) { close(); then_open() }, shown, label, icon, run)
     }
     let edits = fn(t : TabItem) -> Bool { store.snapshot.get().pin_edit_capable && t.essential_id == "" }
     pin_row(fn(t) { tab_pin_home(t) != "" }, "Reset Pinned Tab", shell_ui::ICON_UNDO, fn(t) { (store.invoke)("resetPinnedTab", json_obj_int("id", t.id)) })
@@ -522,9 +521,9 @@ fn build_tab_folder_menu_body(
     )
     // (a pin with no page yet has no record to name; its field is the row's: a split's half and the Icon Rail have none)
     pin_row_closing(
-      fn() {
+      fn(then_open) {
         let sb = action_store()
-        close_to_row(signals::untracked(get_tab) is Some(t) && zan_tab_target_space(sb, t) is Some(_))
+        close_to_row(signals::untracked(get_tab) is Some(t) && zan_tab_target_space(sb, t) is Some(_), then_open)
       },
       fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && !action_store().sidebar_rail_active.get() },
       "Rename…", "pen", fn(t) {
@@ -649,29 +648,31 @@ fn build_tab_folder_menu_body(
       sidebar_ctx_row(rn, fn() { "Rename…" }, fn() { "pen" }, fn() {
         let (fid, sb) = (signals::untracked(target_id_by), action_store())
         let target = zan_folder_target_space(sb, fid)
-        close_to_row(target is Some(_))
-        match target {
-          Some("") => folder_rename_open(sb, fid)
-          Some(sid) => {
-            sb.library_open.set(false)
-            zan_space_menu_go(sb, sid, SpaceMenuAct::FolderRename(fid))
+        close_to_row(target is Some(_), fn() {
+          match target {
+            Some("") => folder_rename_open(sb, fid)
+            Some(sid) => {
+              sb.library_open.set(false)
+              zan_space_menu_go(sb, sid, SpaceMenuAct::FolderRename(fid))
+            }
+            None => ()
           }
-          None => ()
-        }
+        })
       }, a11y_by=Some(fn() { "Rename " + name() }))
     })
     sidebar_ctx_row(fm, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
       let (fid, sb) = (signals::untracked(target_id_by), action_store())
       let target = zan_folder_target_space(sb, fid)
-      close_to_row(target is Some(_))
-      match target {
-        Some("") => zan_open_new_subfolder(sb, fid)
-        Some(sid) => {
-          sb.library_open.set(false)
-          zan_space_menu_go(sb, sid, SpaceMenuAct::FolderNewSubfolder(fid))
+      close_to_row(target is Some(_), fn() {
+        match target {
+          Some("") => zan_open_new_subfolder(sb, fid)
+          Some(sid) => {
+            sb.library_open.set(false)
+            zan_space_menu_go(sb, sid, SpaceMenuAct::FolderNewSubfolder(fid))
+          }
+          None => ()
         }
-        None => ()
-      }
+      })
     }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
     fm.show(can_add_active, at_once=true, fn(add : view::View) {
       sidebar_ctx_row(add, fn() { "Add Active Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {

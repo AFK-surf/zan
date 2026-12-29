@@ -157,21 +157,37 @@ fn zan_space_menu_go(sb : SidebarStore, sid : String, what : SpaceMenuAct) -> Un
 ///| other: a call another took over or the host refused does nothing, so a later visit to the Space opens nothing
 ///| that was asked for before it.
 fn zan_space_go_answered(sb : SidebarStore, req_id : Int64, landed : Bool) -> Unit {
-  guard sb.space_go_then.v is Some((rid, sid, what)) && rid == req_id else { return }
+  let clear_handoff = fn() {
+    if sb.rail_space_go_req.untracked() == req_id {
+      sb.rail_space_go_req.set(-1L)
+    }
+  }
+  guard sb.space_go_then.v is Some((rid, sid, what)) && rid == req_id else {
+    clear_handoff()
+    return
+  }
   sb.space_go_then.v = None
-  if !landed || sid != zan_effective_space_id(sb.snapshot.untracked()) { return }
+  if !landed || sid != zan_effective_space_id(sb.snapshot.untracked()) {
+    clear_handoff()
+    return
+  }
   // (a field or a picker of the sidebar's opens once what the switch itself closes there is closed)
   match what {
-    SpaceMenuAct::Theme | SpaceMenuAct::Profile(_) | SpaceMenuAct::LivePulls | SpaceMenuAct::Delete => zan_space_menu_do(sb, sb, sid, what)
+    SpaceMenuAct::Theme | SpaceMenuAct::Profile(_) | SpaceMenuAct::LivePulls | SpaceMenuAct::Delete => {
+      clear_handoff()
+      zan_space_menu_do(sb, sb, sid, what)
+    }
     _ => signals::after_flush(fn() {
-      guard sb.sidebar_tree.v is Some(tree) && sid == zan_effective_space_id(sb.snapshot.untracked()) else { return }
-      // (in the sidebar's own window: an answer that came inside a press in the host's popup ends with that popup's
-      // in place, where a field of the sidebar's is given no keys)
-      ui::in_tree_window(tree, fn() {
-        // (the tab the Space shows took the keys as the window went there: asked back, for the field)
-        (sb.invoke)("focusSidebar", "{}")
-        zan_space_menu_do(sb, sb, sid, what)
-      })
+      if sb.sidebar_tree.v is Some(tree) && sid == zan_effective_space_id(sb.snapshot.untracked()) {
+        // (in the sidebar's own window: an answer that came inside a press in the host's popup ends with that popup's
+        // in place, where a field of the sidebar's is given no keys)
+        ui::in_tree_window(tree, fn() {
+          // (the tab the Space shows took the keys as the window went there: asked back, for the field)
+          (sb.invoke)("focusSidebar", "{}")
+          zan_space_menu_do(sb, sb, sid, what)
+        })
+      }
+      clear_handoff()
     })
   }
 }
@@ -205,19 +221,21 @@ fn zan_popup_origin_store(store : SidebarStore, origin_surface : Int) -> Sidebar
 ///| to the Space first; what the window shows is as the sidebar the menu was opened in has it, the one that takes it
 ///| there, known before the menu goes.
 fn zan_space_menu_act(
-  store : SidebarStore, action_store : () -> SidebarStore, target_by : () -> String, close : () -> Unit, close_to_field : () -> Unit,
+  store : SidebarStore, action_store : () -> SidebarStore, target_by : () -> String, close : () -> Unit, close_to_field : (() -> Unit) -> Unit,
 ) -> (SpaceMenuAct) -> () -> Unit {
   fn(what : SpaceMenuAct) -> () -> Unit {
     fn() {
       let (sid, sb) = (target_by(), action_store())
-      match what {
-        SpaceMenuAct::Rename | SpaceMenuAct::Icon | SpaceMenuAct::Folder | SpaceMenuAct::LiveFolder => close_to_field()
-        _ => close()
+      let run = fn() {
+        if zan_space_menu_here(sb, sid, what) {
+          zan_space_menu_do(store, sb, sid, what)
+        } else {
+          zan_space_menu_go(sb, sid, what)
+        }
       }
-      if zan_space_menu_here(sb, sid, what) {
-        zan_space_menu_do(store, sb, sid, what)
-      } else {
-        zan_space_menu_go(sb, sid, what)
+      match what {
+        SpaceMenuAct::Rename | SpaceMenuAct::Icon | SpaceMenuAct::Folder | SpaceMenuAct::LiveFolder => close_to_field(run)
+        _ => { close(); run() }
       }
     }
   }
@@ -244,8 +262,8 @@ fn zan_spaces_beside(store : SidebarStore, sid : String) -> Array[(String, Strin
 }
 
 ///| Those cards (`sidebar_ctx_opener`), for the menu `close` closes, `field_close` for a row that opens a field.
-fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : Option[() -> Unit], action_store : () -> SidebarStore) -> MenuSubs {
-  let close_to_field = match field_close { Some(f) => f, None => close }
+fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : Option[(() -> Unit) -> Unit], action_store : () -> SidebarStore) -> MenuSubs {
+  let close_to_field = match field_close { Some(f) => f; None => fn(run) { close(); run() } }
   MenuSubs::{
     name: fn(key) { key },
     count: fn(key, sid) {
@@ -317,8 +335,8 @@ fn build_space_menu_rows(
   manage_spaces : () -> Unit,
   close_menu~ : Option[() -> Unit] = None,
   action_store~ : () -> SidebarStore = fn() { store },
-  field_close~ : Option[() -> Unit] = None,
-  panel_close~ : Option[() -> Unit] = None,
+  field_close~ : Option[(() -> Unit) -> Unit] = None,
+  panel_close~ : Option[(() -> Unit) -> Unit] = None,
 ) -> Unit {
   body.show(fn() { kind_by() == "space" }, at_once=true, fn(sm : view::View) -> Unit {
     let arrows = sidebar_button_menu(sm)
@@ -328,11 +346,11 @@ fn build_space_menu_rows(
     }
     let close_to_field = match field_close {
       Some(f) => f
-      None => close
+      None => fn(run) { close(); run() }
     }
     let close_to_panel = match panel_close {
       Some(f) => f
-      None => close
+      None => fn(run) { close(); run() }
     }
     let act = zan_space_menu_act(store, action_store, target_by, close, close_to_field)
     // A Space of another Profile is not one the host changes yet: it is once the window has gone to it.
@@ -360,8 +378,7 @@ fn build_space_menu_rows(
       store.snapshot.get().search_engines.length() > 1 && zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get())
     }, at_once=true, fn(gw : view::View) -> Unit { sidebar_ctx_opener(gw, SPACE_SUB_ENGINE) })
     sidebar_ctx_row(sm, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, fn() {
-      close_to_panel()
-      manage_spaces()
+      close_to_panel(manage_spaces)
     })
     // (the last Space is never deleted: the row and its divider are not there)
     sm.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
