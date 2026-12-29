@@ -835,7 +835,12 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         }
       }
       match zan_sync_core::parse_outbox_doc(oraw) {
-        Ok(v) => Some(v)
+        Ok(v) => {
+          if zan_sync_core::check_outbox_account_email(v, sess.tokens.account_email) is Err(e) {
+            return Err(fail_local(w, cfg, st, sess.tokens.account_email, e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
+          }
+          Some(v)
+        }
         Err(e) => return Err(fail_local(w, cfg, st, sess.tokens.account_email, "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
       }
     }
@@ -967,8 +972,8 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       updated_at_ms: done_ms,
       synced_scopes: zan_sync_core::scopes_to_names(sc),
       other_devices: others,
-      history_visits: if sc.history { zan_sync_core::filter_history_visits(all_visits, all_deletes) } else { match prev_inbox { Some(p) => p.history_visits, None => [] } },
-      history_deletes: if sc.history { all_deletes } else { match prev_inbox { Some(p) => p.history_deletes, None => [] } },
+      history_visits: if sc.history { zan_sync_core::filter_history_visits(all_visits, all_deletes) } else { match prev_inbox { Some(p) => zan_sync_core::filter_history_visits(p.history_visits, []), None => [] } },
+      history_deletes: if sc.history { zan_sync_core::filter_history_deletes(all_deletes) } else { match prev_inbox { Some(p) => zan_sync_core::filter_history_deletes(p.history_deletes), None => [] } },
       spaces: if sc.spaces { zan_sync_core::merge_spaces_docs(sp_src) } else { match prev_inbox { Some(p) => p.spaces, None => zan_sync_core::empty_spaces_doc() } },
       bookmarks: if sc.bookmarks { zan_sync_core::merge_bookmarks_docs(bm_src) } else { match prev_inbox { Some(p) => p.bookmarks, None => zan_sync_core::empty_bookmarks_doc() } },
       extensions: if sc.extensions { zan_sync_core::merge_extensions_docs(ex_src) } else { match prev_inbox { Some(p) => p.extensions, None => zan_sync_core::empty_extensions_doc() } },

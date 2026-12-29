@@ -32,9 +32,11 @@ struct BookmarkStateReadResult {
 
 class ZanSyncBookmarksAdapter : public bookmarks::BookmarkModelObserver {
  public:
-  explicit ZanSyncBookmarksAdapter(Profile* profile,
-                                   base::RepeatingClosure on_structural_changed = {},
-                                   base::FilePath state_path_override = {});
+  explicit ZanSyncBookmarksAdapter(
+      Profile* profile,
+      base::RepeatingClosure on_structural_changed = {},
+      base::FilePath state_path_override = {},
+      scoped_refptr<base::SequencedTaskRunner> io_task_runner = nullptr);
   ZanSyncBookmarksAdapter(const ZanSyncBookmarksAdapter&) = delete;
   ZanSyncBookmarksAdapter& operator=(const ZanSyncBookmarksAdapter&) = delete;
   ~ZanSyncBookmarksAdapter() override;
@@ -43,6 +45,7 @@ class ZanSyncBookmarksAdapter : public bookmarks::BookmarkModelObserver {
   bool IsActive() const { return model_ != nullptr; }
   bool IsModelLoaded() const { return model_ != nullptr && model_->loaded(); }
   bool IsStateLoaded() const { return state_loaded_; }
+  bool HasStateLoadError() const { return state_load_failed_; }
   std::optional<base::DictValue> ExportBookmarksDoc(int64_t now_ms);
   bool ApplyBookmarksDoc(const base::DictValue& doc);
   bool ApplyBookmarksDoc(const base::DictValue& doc, int64_t now_ms);

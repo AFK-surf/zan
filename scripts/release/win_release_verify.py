@@ -174,7 +174,11 @@ def parse_tasklist_csv(raw_output: str, target_image: str = "zan-sync.exe") -> l
 
 
 def find_sync_residue_files(profile_dir: Path) -> list[str]:
-    return sorted(p.relative_to(profile_dir).as_posix() for p in profile_dir.rglob("*") if p.is_file() and "zan-sync" in p.name.lower()) if profile_dir.is_dir() else []
+    return sorted(
+        p.relative_to(profile_dir).as_posix()
+        for p in profile_dir.rglob("*")
+        if (p.is_file() or p.is_dir()) and ("zan-sync" in p.name.lower() or "zan_sync" in p.name.lower())
+    ) if profile_dir.is_dir() else []
 
 
 def run_sync_hold_window(
@@ -218,7 +222,7 @@ def evaluate_sync_silence(
     if sync_dir_exists:
         errors.append("unexpected <user-data-dir>/sync directory created while sync is default-off")
     if sync_files:
-        errors.append(f"unexpected *zan-sync* files created under user-data-dir: {sync_files}")
+        errors.append(f"unexpected *zan-sync*/*zan_sync* files created under user-data-dir: {sync_files}")
     return {
         "ok": not errors, "pollCount": poll_count, "holdSeconds": round(hold_seconds, 2),
         "browserExitedEarly": browser_exited_early, "observedSyncPids": pids,

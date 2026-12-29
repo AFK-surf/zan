@@ -36,21 +36,30 @@ struct HistoryExportSnapshot {
   base::ListValue history_deletes;
 };
 
+struct HistoryStateReadResult {
+  enum class Status { kOk, kNotFound, kError };
+  Status status = Status::kNotFound;
+  SyncHistoryPersistedState state;
+};
+
 // Chromium `history::HistoryService` adapter for optional Google Drive history
 // sync. Inactive (safe no-op) for OTR, Guest, System, or shutting-down
 // profiles. Persists compact hashed dedup/delete state, pending deletes, and
 // local clear-all watermark atomically across restarts.
 class ZanSyncHistoryAdapter : public history::HistoryServiceObserver {
  public:
-  ZanSyncHistoryAdapter(Profile* profile,
-                        base::RepeatingClosure on_browse_changed,
-                        base::FilePath state_path = base::FilePath());
+  ZanSyncHistoryAdapter(
+      Profile* profile,
+      base::RepeatingClosure on_browse_changed,
+      base::FilePath state_path = base::FilePath(),
+      scoped_refptr<base::SequencedTaskRunner> io_task_runner = nullptr);
   ZanSyncHistoryAdapter(const ZanSyncHistoryAdapter&) = delete;
   ZanSyncHistoryAdapter& operator=(const ZanSyncHistoryAdapter&) = delete;
   ~ZanSyncHistoryAdapter() override;
 
   bool IsActive() const { return history_service_ != nullptr; }
   bool HasPendingChanges() const { return queue_.HasPendingChanges(); }
+  bool HasStateLoadError() const { return state_load_failed_; }
 
   void SeedRecentHistoryIfNeeded(base::OnceClosure on_ready);
   HistoryExportSnapshot BuildExportSnapshot(int64_t now_ms);
@@ -78,7 +87,7 @@ class ZanSyncHistoryAdapter : public history::HistoryServiceObserver {
     int64_t now_ms = 0;
   };
 
-  void OnPersistedStateLoaded(std::optional<SyncHistoryPersistedState> loaded);
+  void OnPersistedStateLoaded(HistoryStateReadResult loaded);
   void StartSeedQuery();
   void OnSeedQueryComplete(history::QueryResults results);
   void ApplyInboxHistoryNow(const base::ListValue& visits,
@@ -102,6 +111,7 @@ class ZanSyncHistoryAdapter : public history::HistoryServiceObserver {
 
   SyncHistoryQueue queue_;
   bool state_loaded_ = false;
+  bool state_load_failed_ = false;
   bool persist_pending_after_load_ = false;
   bool persist_in_flight_ = false;
   bool persist_dirty_ = false;

@@ -70,6 +70,13 @@ std::map<Profile*, std::set<std::string>>& CancelledSyncIdsByProfile() {
   static base::NoDestructor<std::map<Profile*, std::set<std::string>>> map;
   return *map;
 }
+std::map<std::pair<const content::BrowserContext*, std::string>, bool>&
+AllowedSyncInstalls() {
+  static base::NoDestructor<
+      std::map<std::pair<const content::BrowserContext*, std::string>, bool>>
+      map;
+  return *map;
+}
 std::optional<int64_t> SafeExactInt64(const base::Value* val) {
   if (!val || (!val->is_int() && !val->is_double())) return std::nullopt;
   const double v = val->GetDouble();
@@ -132,8 +139,14 @@ bool ShouldAllowSyncedWebstoreExtensionInstall(
   if (!p || p->ShutdownStarted() ||
       !ShouldSyncBrowserContext(p->IsOffTheRecord(), p->IsGuestSession(),
                                 p->IsSystemProfile())) return false;
+  Profile* orig = p->GetOriginalProfile();
+  auto& allowed = AllowedSyncInstalls();
+  if (auto it = allowed.find({orig, ext->id()});
+      it == allowed.end() || !it->second) {
+    return false;
+  }
   auto& cancelled = CancelledSyncIdsByProfile();
-  if (auto it = cancelled.find(p->GetOriginalProfile());
+  if (auto it = cancelled.find(orig);
       it != cancelled.end() && it->second.contains(ext->id())) return false;
   return CheckSyncableExtensionForProfile(p, ext);
 }
@@ -231,7 +244,8 @@ void FlushMergeAndWriteOnIo(base::FilePath path,
 
 ZanSyncExtensionsAdapter::ZanSyncExtensionsAdapter(
     Profile* profile, base::RepeatingClosure on_structural_changed,
-    base::FilePath state_file_path)
+    base::FilePath state_file_path,
+    scoped_refptr<base::SequencedTaskRunner> io_task_runner)
     : on_structural_changed_(std::move(on_structural_changed)),
       state_file_path_(std::move(state_file_path)) {
   if (!profile || profile->ShutdownStarted() ||
@@ -249,9 +263,12 @@ ZanSyncExtensionsAdapter::ZanSyncExtensionsAdapter(
   registry_ = registry;
   if (state_file_path_.empty())
     state_file_path_ = original->GetPath().AppendASCII(kStateFileName);
-  io_task_runner_ = base::ThreadPool::CreateSequencedTaskRunner(
-      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
-       base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
+  io_task_runner_ =
+      io_task_runner
+          ? std::move(io_task_runner)
+          : base::ThreadPool::CreateSequencedTaskRunner(
+                {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+                 base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
   registry_observation_.Observe(registry_);
   SeedObservedStateFromRegistry();
   io_task_runner_->PostTaskAndReplyWithResult(
@@ -262,6 +279,7 @@ ZanSyncExtensionsAdapter::ZanSyncExtensionsAdapter(
 
 ZanSyncExtensionsAdapter::~ZanSyncExtensionsAdapter() {
   FlushPendingPersistForShutdown();
+  RevokeQueuedPendingInstalls();
   while (!pre_disabled_by_us_.empty())
     RollbackPreDisableIfUninstalled(std::string(*pre_disabled_by_us_.begin()));
   if (profile_) CancelledSyncIdsByProfile().erase(profile_);
@@ -328,13 +346,14 @@ bool ZanSyncExtensionsAdapter::ApplyExtensionsDoc(const base::DictValue& doc,
   }
   base::AutoReset<bool> guard(&applying_remote_, true);
   for (const auto& tomb : plan.to_cancel_pending_install) {
+    AllowedSyncInstalls().erase({profile_, tomb.id});
     if (IsPendingOwnedBySyncInternal(pending_mgr, tomb.id)) {
       tracker_.RecordPendingInstallCancelled(tomb, now_ms);
       SyncCancelledPredicateSet();
-      pending_mgr->Remove(tomb.id);
     } else {
       tracker_.ClearPendingRemoteIntent(tomb.id);
     }
+    pending_added_by_us_.erase(tomb.id);
     RollbackPreDisableIfUninstalled(tomb.id);
     if (!installed_ids.contains(tomb.id)) {
       tracker_.RecordRemoteApplied(tomb, now_ms);
@@ -377,14 +396,18 @@ bool ZanSyncExtensionsAdapter::ApplyExtensionsDoc(const base::DictValue& doc,
       for (const auto& r : plan.to_install_from_webstore) {
         tracker_.ClearPendingRemoteIntent(r.id);
         SyncCancelledPredicateSet();
+        AllowedSyncInstalls()[{profile_, r.id}] = true;
         if (pending_mgr->AddFromSync(r.id, webstore_url, base::Version(),
                                      &ShouldAllowSyncedWebstoreExtensionInstall, false)) {
+          pending_added_by_us_.insert(r.id);
           tracker_.RecordPendingInstallQueued(r);
           if (!r.enabled && prefs && !prefs->HasDisableReason(r.id, kUserDisable)) {
             prefs->AddDisableReason(r.id, kUserDisable);
             pre_disabled_by_us_.insert(r.id);
           }
           params.ids.push_back(r.id);
+        } else {
+          AllowedSyncInstalls().erase({profile_, r.id});
         }
       }
       if (!params.ids.empty()) { params.install_immediately = true; updater->CheckNow(std::move(params)); }
@@ -429,6 +452,8 @@ void ZanSyncExtensionsAdapter::OnExtensionInstalled(
       commit(true);
     }
     tracker_.ClearPendingRemoteIntent(id);
+    AllowedSyncInstalls().erase({profile_, id});
+    pending_added_by_us_.erase(id);
     pre_disabled_by_us_.erase(id);
     SyncCancelledPredicateSet();
     if (committed) SchedulePersistState();
@@ -451,6 +476,8 @@ void ZanSyncExtensionsAdapter::OnExtensionUninstalled(
   if (!IsActive() || !ext) return;
   const std::string& id = ext->id();
   observed_enabled_state_.erase(id);
+  AllowedSyncInstalls().erase({profile_, id});
+  pending_added_by_us_.erase(id);
   pre_disabled_by_us_.erase(id);
   tracker_.ClearPendingRemoteIntent(id);
   SyncCancelledPredicateSet();
@@ -487,6 +514,7 @@ void ZanSyncExtensionsAdapter::OnExtensionUnloaded(
 }
 void ZanSyncExtensionsAdapter::OnShutdown(ExtensionRegistry*) {
   FlushPendingPersistForShutdown();
+  RevokeQueuedPendingInstalls();
   while (!pre_disabled_by_us_.empty())
     RollbackPreDisableIfUninstalled(std::string(*pre_disabled_by_us_.begin()));
   if (profile_) CancelledSyncIdsByProfile().erase(profile_);
@@ -619,6 +647,15 @@ void ZanSyncExtensionsAdapter::RollbackPreDisableIfUninstalled(const std::string
   if (registry_->GetExtensionById(id, ExtensionRegistry::EVERYTHING) != nullptr) return;
   if (auto* prefs = ExtensionPrefs::Get(profile_))
     prefs->RemoveDisableReason(id, kUserDisable);
+}
+void ZanSyncExtensionsAdapter::RevokeQueuedPendingInstalls() {
+  if (profile_) {
+    auto& allowed = AllowedSyncInstalls();
+    for (const std::string& id : pending_added_by_us_) {
+      allowed.erase({profile_, id});
+    }
+  }
+  pending_added_by_us_.clear();
 }
 void ZanSyncExtensionsAdapter::SyncCancelledPredicateSet() {
   if (!profile_) return;
