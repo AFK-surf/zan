@@ -1,5 +1,7 @@
 #include <cassert>
 #include <cstdio>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1149,6 +1151,156 @@ int main() {
                                      /*cached_read_epoch=*/400,
                                      /*barrier_epoch=*/0)
                .trigger_followup_read);
+  }
+
+  // 2c: Cold-start deferred undo, unspaced "" preservation, URL-fallback
+  //     binding recovery, last_unsynced_move vs edited_after_undo split,
+  //     folder space compatibility, and deferred explicit unpin policy.
+  {
+    assert(DecideExplicitUndoPinAction(/*cancel_create_pending=*/true,
+                                       /*has_inflight_remove=*/false,
+                                       /*cache_not_ready=*/true,
+                                       /*has_forgotten_snap=*/false,
+                                       /*rec_pinned=*/true) ==
+           ExplicitUndoPinAction::kAwaitDeferredRemove);
+    assert(DecideExplicitUndoPinAction(false, true, false, false, true) ==
+           ExplicitUndoPinAction::kDeferRevive);
+    assert(DecideExplicitUndoPinAction(false, false, true, true, true) ==
+           ExplicitUndoPinAction::kDeferRevive);
+    assert(DecideExplicitUndoPinAction(false, false, true, false, true) ==
+           ExplicitUndoPinAction::kDeferPromoteIntent);
+    assert(DecideExplicitUndoPinAction(false, false, true, false, false) ==
+           ExplicitUndoPinAction::kEvaluatePromoteNow);
+    assert(DecideExplicitUndoPinAction(false, false, false, false, true) ==
+           ExplicitUndoPinAction::kEvaluatePromoteNow);
+
+    // Unspaced profile & pre-load (!spaces_loaded) preserve legal empty ""
+    // space instead of polluting persisted placement with display fallback.
+    assert(ResolveUndoTargetSpaceId("", /*space_in_profile=*/false,
+                                    /*unspaced_profile_confirmed=*/true,
+                                    /*spaces_loaded=*/true, "default")
+               .empty());
+    assert(ResolveUndoTargetSpaceId("", /*space_in_profile=*/false,
+                                    /*unspaced_profile_confirmed=*/false,
+                                    /*spaces_loaded=*/false, "default")
+               .empty());
+    assert(ResolveUndoTargetSpaceId("", false, true, true, "foreign-space")
+               .empty());
+    assert(ResolveUndoTargetSpaceId("deleted-s", false, true, true, "default") ==
+           "default");
+    assert(ResolveUndoTargetSpaceId("space-a", true, false, true, "default") ==
+           "space-a");
+
+    // Owned space + valid folder -> promote & restore.
+    ExplicitUndoIntentInput ready_owned;
+    ready_owned.rec_pinned = true;
+    ready_owned.has_pin_id = true;
+    ready_owned.space_strictly_owned = true;
+    ready_owned.cache_ready = true;
+    const DeferredUndoRestoreResult ok_res = DecideDeferredUndoRestore(
+        ready_owned, /*edited_after_undo=*/false,
+        /*last_unsynced_move=*/false, /*has_named_original_space=*/true,
+        /*has_expected_folder=*/true, /*current_folder_empty=*/true,
+        /*folder_valid_in_space=*/true);
+    assert(ok_res.promote_intent && ok_res.restore_space &&
+           ok_res.restore_folder && !ok_res.unpin_deleted_space &&
+           !ok_res.seed_user_move_baseline);
+
+    // Split `last_unsynced_move` (from pre-close) vs `edited_after_undo`
+    // (real edit after this undo):
+    // 1) Auto-fallback after pre-close move to T (`last_unsynced_move=true`,
+    //    `edited_after_undo=false`, T moved out -> `space_strictly_owned=false`,
+    //    `has_live_pin=false`): still validates and rejects moved-out T.
+    ExplicitUndoIntentInput moved_out_t = ready_owned;
+    moved_out_t.space_strictly_owned = false;
+    moved_out_t.has_live_pin = false;
+    const DeferredUndoRestoreResult reject_moved_t = DecideDeferredUndoRestore(
+        moved_out_t, /*edited_after_undo=*/false, /*last_unsynced_move=*/true,
+        /*has_named_original_space=*/true, /*has_expected_folder=*/false,
+        /*current_folder_empty=*/true, /*folder_valid_in_space=*/false);
+    assert(reject_moved_t.unpin_deleted_space && !reject_moved_t.promote_intent &&
+           !reject_moved_t.seed_user_move_baseline);
+
+    // 2) Pre-close move to owned T with live disk pin at (S, F) and
+    //    `!pin_synced`: seeds merge baseline and restores T so MergePinLocation
+    //    writes T instead of snapping back to (S, F).
+    ExplicitUndoIntentInput owned_t_live = ready_owned;
+    owned_t_live.has_live_pin = true;
+    const DeferredUndoRestoreResult seed_pre_close = DecideDeferredUndoRestore(
+        owned_t_live, /*edited_after_undo=*/false, /*last_unsynced_move=*/true,
+        /*has_named_original_space=*/true, /*has_expected_folder=*/false,
+        /*current_folder_empty=*/true, /*folder_valid_in_space=*/false,
+        /*delete_in_flight=*/false, /*has_live_revive_holder=*/false,
+        /*pin_already_synced=*/false);
+    assert(seed_pre_close.seed_user_move_baseline &&
+           seed_pre_close.restore_space && !seed_pre_close.unpin_deleted_space);
+    const PinLocationMerge merged_after_seed = MergePinLocation(
+        /*synced=*/true, /*base_space=*/"space-s", /*base_folder=*/"fld-f",
+        /*tab_space=*/"space-t", /*tab_folder=*/"",
+        /*rec_space=*/"space-s", /*rec_folder=*/"fld-f");
+    assert(merged_after_seed.space_id == "space-t" &&
+           merged_after_seed.folder_id.empty() &&
+           merged_after_seed.write_space && merged_after_seed.write_folder);
+
+    // 3) Real edit after undo (`edited_after_undo=true`) never unpins or
+    //    overwrites, and seeds baseline only when live pin & !pin_synced.
+    const DeferredUndoRestoreResult edited_live = DecideDeferredUndoRestore(
+        owned_t_live, /*edited_after_undo=*/true, /*last_unsynced_move=*/false,
+        true, true, true, true, false, false, /*pin_already_synced=*/false);
+    assert(edited_live.seed_user_move_baseline && !edited_live.restore_space &&
+           !edited_live.unpin_deleted_space);
+    const DeferredUndoRestoreResult edited_synced = DecideDeferredUndoRestore(
+        owned_t_live, /*edited_after_undo=*/true, /*last_unsynced_move=*/false,
+        true, true, true, true, false, false, /*pin_already_synced=*/true);
+    assert(!edited_synced.seed_user_move_baseline);
+
+    // Close-location protection preserves original space (including "") when
+    // `!edited_after_undo`, even when `last_unsynced_move` is true, and carries
+    // `last_unsynced_move` across re-close.
+    assert(ShouldPreserveDeferredUndoCloseLocation(10, 10, 3, 3));
+    assert(!ShouldPreserveDeferredUndoCloseLocation(10, 10, 3, 4));
+    assert(!ShouldPreserveDeferredUndoCloseLocation(10, 11, 3, 3));
+    assert(ShouldCarryUnsyncedUserMoveOnClose(10, 10, 3, 3, true, false, true));
+    assert(ShouldCarryUnsyncedUserMoveOnClose(10, 10, 3, 4, false, false, true));
+    assert(!ShouldCarryUnsyncedUserMoveOnClose(10, 10, 3, 4, false, true, true));
+    assert(!ShouldCarryUnsyncedUserMoveOnClose(10, 10, 3, 4, false, false, false));
+
+    // Shared folder-to-space check: wildcard "" or exact match only.
+    assert(IsFolderSpaceCompatible("space-a", "space-a"));
+    assert(IsFolderSpaceCompatible("", "space-a"));
+    assert(IsFolderSpaceCompatible("", ""));
+    assert(!IsFolderSpaceCompatible("space-a", ""));
+    assert(!IsFolderSpaceCompatible("space-b", "space-a"));
+
+    // URL-fallback undo binding recovery policy.
+    assert(ShouldRestoreUrlFallbackPinId(true, true, false, false, false, false,
+                                         false));
+    assert(ShouldRestoreUrlFallbackPinId(true, true, false, true, true, false,
+                                         false));
+    assert(ShouldRestoreUrlFallbackPinId(true, true, false, true, false, true,
+                                         true));
+    assert(!ShouldRestoreUrlFallbackPinId(true, true, true, false, true, true,
+                                          false));
+    assert(!ShouldRestoreUrlFallbackPinId(true, true, false, true, false, false,
+                                          false));
+    assert(!ShouldRestoreUrlFallbackPinId(true, true, false, true, true, false,
+                                          true));
+
+    // Cold-start explicit unpin & folder restore gates.
+    assert(ShouldDeferExplicitUnpinBeforeReadback(false, true));
+    assert(!ShouldDeferExplicitUnpinBeforeReadback(true, true));
+    assert(!ShouldDeferExplicitUnpinBeforeReadback(false, false));
+    assert(ShouldEmitDeferredExplicitUnpinOnReadback(true, false, false));
+    assert(!ShouldEmitDeferredExplicitUnpinOnReadback(false, false, false));
+    assert(!ShouldEmitDeferredExplicitUnpinOnReadback(true, true, false));
+    assert(!ShouldEmitDeferredExplicitUnpinOnReadback(true, false, true));
+    assert(!ShouldRestoreUndoTargetFolder(false, true, true));
+    assert(ShouldRestoreUndoTargetFolder(true, true, true));
+    assert(!ShouldRestoreUndoTargetFolder(true, true, false));
+    assert(ShouldProtectDeferredUndoTab("pin-1", "pin-1", 10, 10, true));
+    assert(!ShouldProtectDeferredUndoTab("pin-1", "pin-1", 10, 10, false));
+    assert(ShouldAdvanceDeferredUndoLocGenOnAutoFallback(10, 10, "S", "S", 3, 3));
+    assert(!ShouldAdvanceDeferredUndoLocGenOnAutoFallback(10, 10, "S", "T", 3, 3));
   }
 
   std::printf("PINNED_TAB_POLICY_TEST_OK\n");

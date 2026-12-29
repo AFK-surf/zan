@@ -1056,6 +1056,64 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void ReconcilePinFoldersAfterRead(
       const std::string& profile_id,
       const std::map<std::string, std::string>& folder_spaces);
+  static void RefreshDeferredUndoIntentWaiters(const std::string& profile_id,
+                                               const std::string& pin_id);
+  void EraseDeferredUndoPinsForPin(const std::string& profile_id,
+                                   const std::string& pin_id);
+  void OnTabUnpinnedPlacementCleanup(const std::string& profile_id,
+                                     int tab_id,
+                                     content::WebContents* wc);
+  static void ClearPendingExplicitUnpin(const std::string& profile_id,
+                                        const std::string& pin_id);
+  void DisableDeferredUndoSyncProtectionForPin(const std::string& profile_id,
+                                               const std::string& pin_id);
+  void ClearDeferredUndoPinsForProfile(const std::string& profile_id);
+  void OnTabIdReplacedDeferredUndo(const std::string& profile_id,
+                                   int old_tab_id,
+                                   int new_tab_id);
+  bool IsTabProtectedByDeferredUndo(const std::string& profile_id,
+                                    int tab_id,
+                                    const std::string& pin_id,
+                                    uint64_t bind_gen) const;
+  void OnAutoSpaceFallbackDeferredUndo(const std::string& profile_id,
+                                       int tab_id,
+                                       const std::string& moved_space_id,
+                                       const std::string& fallback_space_id,
+                                       uint64_t bind_gen,
+                                       uint64_t prev_loc_edit_gen,
+                                       uint64_t new_loc_edit_gen);
+  void ResolveDeferredUndoCloseLocation(const std::string& profile_id,
+                                        int tab_id,
+                                        bool rec_pinned,
+                                        std::string* out_space_id,
+                                        std::string* out_folder_id,
+                                        bool* out_user_moved_unsynced);
+  bool HandOffPinBindingAndDeferredUndo(const std::string& profile_id,
+                                        int tab_id);
+  void TakeHandedPinBindingAndDeferredUndo(const std::string& profile_id,
+                                           int tab_id,
+                                           TabPlacement* handed);
+  bool IsFolderValidInSpace(const std::string& profile_id,
+                            const std::string& folder_id,
+                            const std::string& expected_space_id) const;
+  void ApplyUndoTargetPlacementAndRevive(const std::string& pid,
+                                         TabStripModel* model,
+                                         int new_tid,
+                                         bool target_pinned,
+                                         const std::string& target_space,
+                                         const std::string& rec_folder_id);
+  bool HandleExplicitUndoPinRestore(const std::string& pid,
+                                    int tab_id,
+                                    bool rec_pinned,
+                                    bool space_in_profile,
+                                    const std::string& rec_space_id,
+                                    const std::string& rec_folder_id,
+                                    const std::string& initial_auto_space_id,
+                                    bool rec_user_moved_unsynced = false,
+                                    const std::string& rec_pin_id = {});
+  void OnSharedStoreReadDeferredUndo(const std::string& profile_id,
+                                     uint64_t seq,
+                                     bool global_ok);
   friend struct PinTxnHelpers;
   friend uint64_t AllocProfileReadEpoch(const std::string& profile_id,
                                         uint64_t min_epoch);
@@ -1177,6 +1235,20 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool pin_sync_scheduled_ = false;
   base::flat_map<std::pair<std::string, std::string>, zan::PinTitleTracker>
       pin_title_state_;
+  struct DeferredUndoPinEntry {
+    int tab_id = 0;
+    std::string expected_pin_id;
+    uint64_t expected_bind_gen = 0;
+    std::string original_space_id;
+    std::string original_folder_id;
+    std::string current_auto_space_id;
+    uint64_t expected_loc_edit_gen = 0;
+    bool sync_protected = true;
+    bool last_unsynced_move = false;
+    bool await_readback_eval = true;
+  };
+  std::map<std::pair<std::string, int>, DeferredUndoPinEntry>
+      deferred_undo_pins_;
   std::set<std::pair<std::string, std::string>> pins_pending_verify_;
   uint64_t cached_store_ver_ = 0;
   uint64_t cached_profile_snapshot_ver_ = 0;

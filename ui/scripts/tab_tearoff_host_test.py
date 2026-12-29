@@ -370,10 +370,10 @@ class ZanInvarSidebar {
     const TabPlacement* pl = FindTabPlacement(pid, id);
     return pl && !pl->essential_id.empty();
   }
-  void HandOffPlacement(const std::string& profile_id,
-                        int tab_id,
-                        const std::string& space_id);
-  bool TakeHandedPlacement(const std::string& profile_id, int tab_id);
+  void HandOffPlacement(const std::string&, int, const std::string&);
+  bool TakeHandedPlacement(const std::string&, int);
+  bool HandOffPinBindingAndDeferredUndo(const std::string&, int) { return false; }
+  void TakeHandedPinBindingAndDeferredUndo(const std::string&, int, TabPlacement*) {}
   void HandleDetachTabToNewWindow(TabStripModel* model,
                                   const base::DictValue& params,
                                   int32_t reply_surface_id,

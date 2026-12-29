@@ -299,6 +299,31 @@ inline bool MatchesUndoReceiptStamp(
   return cur.has_value() && *cur == expected;
 }
 
+// Production drain loop for cold-start explicit unpins after readback.
+template <typename PendingMap, typename CanContinueFn, typename HasCachedFn,
+          typename HasLiveTabFn, typename HasReviveFn, typename EmitRemoveFn>
+size_t DrainDeferredExplicitUnpins(const std::string& profile_id,
+                                   PendingMap& pending_by_profile,
+                                   CanContinueFn&& can_continue,
+                                   HasCachedFn&& has_cached,
+                                   HasLiveTabFn&& has_live_tab,
+                                   HasReviveFn&& has_revive,
+                                   EmitRemoveFn&& emit_remove) {
+  size_t emitted = 0;
+  while (can_continue()) {
+    auto uit = pending_by_profile.find(profile_id);
+    if (uit == pending_by_profile.end() || uit->second.empty()) break;
+    const std::string pin_id = uit->second.begin()->first;
+    uit->second.erase(uit->second.begin());
+    if (uit->second.empty()) pending_by_profile.erase(uit);
+    if (has_cached(pin_id) && !has_live_tab(pin_id) && !has_revive(pin_id) &&
+        emit_remove(pin_id)) {
+      ++emitted;
+    }
+  }
+  return emitted;
+}
+
 template <typename EntryT,
           typename LiveFn,
           typename OccupiedFn,

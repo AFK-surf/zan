@@ -1170,6 +1170,251 @@ constexpr ProfileReadFollowupDecision DecideProfileReadFollowup(
   return {};
 }
 
+enum class ExplicitUndoPinAction {
+  kAwaitDeferredRemove,
+  kDeferRevive,
+  kDeferPromoteIntent,
+  kEvaluatePromoteNow,
+};
+
+constexpr ExplicitUndoPinAction DecideExplicitUndoPinAction(
+    bool cancel_create_pending,
+    bool has_inflight_remove,
+    bool cache_not_ready,
+    bool has_forgotten_snap,
+    bool rec_pinned) noexcept {
+  if (cancel_create_pending) {
+    return ExplicitUndoPinAction::kAwaitDeferredRemove;
+  }
+  if (has_inflight_remove) {
+    return ExplicitUndoPinAction::kDeferRevive;
+  }
+  if (cache_not_ready) {
+    if (has_forgotten_snap) {
+      return ExplicitUndoPinAction::kDeferRevive;
+    }
+    if (rec_pinned) {
+      return ExplicitUndoPinAction::kDeferPromoteIntent;
+    }
+  }
+  return ExplicitUndoPinAction::kEvaluatePromoteNow;
+}
+
+// Shared folder-to-space ownership check used by both post-readback
+// UndoCloseTab and deferred cold-undo restoration so a folder moved to
+// another Space is never assigned back into the tab's old Space.
+constexpr bool IsFolderSpaceCompatible(
+    std::string_view folder_space_id,
+    std::string_view expected_space_id) noexcept {
+  return folder_space_id.empty() || folder_space_id == expected_space_id;
+}
+
+// Resolves the persisted `target_space` for `UndoCloseTab`: preserves legal
+// empty `""` when unspaced profile ownership is confirmed or while spaces are
+// not yet loaded so display fallbacks (`"default"` or foreign spaces) never
+// pollute persisted placements or subsequent close records.
+constexpr std::string_view ResolveUndoTargetSpaceId(
+    std::string_view rec_space_id,
+    bool space_in_profile,
+    bool unspaced_profile_confirmed,
+    bool spaces_loaded,
+    std::string_view fallback_space) noexcept {
+  if (!rec_space_id.empty() && space_in_profile) {
+    return rec_space_id;
+  }
+  if (rec_space_id.empty() && (unspaced_profile_confirmed || !spaces_loaded)) {
+    return std::string_view();
+  }
+  return fallback_space;
+}
+
+// URL-fallback undo binding recovery: re-attaches `rec.pin_id` only when not
+// already occupied by another live tab and either cache is not yet ready, the
+// pin still exists in cache, or a revive/delete/forgotten lifecycle is live.
+constexpr bool ShouldRestoreUrlFallbackPinId(
+    bool rec_pinned,
+    bool has_rec_pin_id,
+    bool occupied_by_other_tab,
+    bool cache_ready,
+    bool has_live_pin,
+    bool has_revive_or_delete_lifecycle,
+    bool pending_removed) noexcept {
+  if (!rec_pinned || !has_rec_pin_id || occupied_by_other_tab) {
+    return false;
+  }
+  if (!cache_ready) {
+    return true;
+  }
+  if (has_live_pin && !pending_removed) {
+    return true;
+  }
+  return has_revive_or_delete_lifecycle;
+}
+
+// Cold-start explicit unpin (before first profile readback) decision:
+// - Record only when `!cache_ready` and `!pin_id.empty()`.
+// - Consume once at first healthy global+profile readback only when `K` exists
+//   in cache, no live tab holds `K`, and no active reconciler entry exists.
+constexpr bool ShouldDeferExplicitUnpinBeforeReadback(
+    bool cache_ready,
+    bool has_pin_id) noexcept {
+  return !cache_ready && has_pin_id;
+}
+
+constexpr bool ShouldEmitDeferredExplicitUnpinOnReadback(
+    bool has_cached_pin,
+    bool has_live_tab_holding_pin,
+    bool has_active_revive) noexcept {
+  return has_cached_pin && !has_live_tab_holding_pin && !has_active_revive;
+}
+
+// Post-readback UndoCloseTab folder restore gate: only restore a folder when
+// the restored tab remains pinned (`target_pinned = rec.pinned && !unpin`).
+constexpr bool ShouldRestoreUndoTargetFolder(
+    bool target_pinned,
+    bool has_folder_id,
+    bool folder_valid_in_space) noexcept {
+  return target_pinned && has_folder_id && folder_valid_in_space;
+}
+
+// Deferred cold-undo lifecycle guards:
+// - Auto-fallback caused by another window moving Space S advances
+//   `expected_loc_edit_gen` and updates `current_auto_space_id` only when the
+//   entry's current auto-fallback space matches `moved_space_id` with matching
+//   `bind_gen` and `prev_loc_edit_gen` (real user moves remain un-advanced, and
+//   immutable `original_space_id` / `original_folder_id` never change).
+// - Closing a tab with an unchanged deferred entry preserves original `(S, F)`.
+// - `SyncPins` only shields a tab when `sync_protected` is true and `(pin_id,
+//   bind_gen)` matches.
+constexpr bool ShouldAdvanceDeferredUndoLocGenOnAutoFallback(
+    uint64_t expected_bind_gen,
+    uint64_t current_bind_gen,
+    std::string_view current_auto_space_id,
+    std::string_view moved_space_id,
+    uint64_t expected_loc_edit_gen,
+    uint64_t prev_loc_edit_gen) noexcept {
+  return (expected_bind_gen == 0 || expected_bind_gen == current_bind_gen) &&
+         !current_auto_space_id.empty() &&
+         current_auto_space_id == moved_space_id &&
+         expected_loc_edit_gen == prev_loc_edit_gen;
+}
+
+constexpr bool ShouldPreserveDeferredUndoCloseLocation(
+    uint64_t expected_bind_gen,
+    uint64_t current_bind_gen,
+    uint64_t expected_loc_edit_gen,
+    uint64_t current_loc_edit_gen) noexcept {
+  return (expected_bind_gen == 0 || expected_bind_gen == current_bind_gen) &&
+         expected_loc_edit_gen == current_loc_edit_gen;
+}
+
+constexpr bool ShouldCarryUnsyncedUserMoveOnClose(
+    uint64_t expected_bind_gen,
+    uint64_t current_bind_gen,
+    uint64_t expected_loc_edit_gen,
+    uint64_t current_loc_edit_gen,
+    bool entry_last_unsynced_move,
+    bool pin_synced,
+    bool rec_pinned) noexcept {
+  return rec_pinned && !pin_synced &&
+         (expected_bind_gen == 0 || expected_bind_gen == current_bind_gen) &&
+         (entry_last_unsynced_move ||
+          expected_loc_edit_gen != current_loc_edit_gen);
+}
+
+constexpr bool ShouldProtectDeferredUndoTab(
+    std::string_view expected_pin_id,
+    std::string_view current_pin_id,
+    uint64_t expected_bind_gen,
+    uint64_t current_bind_gen,
+    bool sync_protected = true) noexcept {
+  return sync_protected && expected_pin_id == current_pin_id &&
+         (expected_bind_gen == 0 || expected_bind_gen == current_bind_gen);
+}
+
+// Deleted/foreign original-space rejection gate for both post-readback and
+// deferred cold-start explicit undo (applies uniformly to empty and non-empty
+// `pin_id` so the tab unpins instead of creating a new pin in a fallback Space).
+constexpr bool ShouldUnpinDeletedSpaceColdUndoPolicy(
+    const ExplicitUndoIntentInput& in,
+    bool has_named_original_space,
+    bool delete_in_flight,
+    bool has_live_revive_holder,
+    bool edited_after_undo) noexcept {
+  return in.rec_pinned && in.cache_ready && has_named_original_space &&
+         !in.space_strictly_owned && !in.has_live_pin && !in.verify_pending &&
+         !in.pending_removed && !delete_in_flight && !in.txn_busy &&
+         !has_live_revive_holder && !edited_after_undo;
+}
+
+// Cold-start explicit undo space/folder restoration, intent promotion,
+// pre-readback user-move propagation, and deleted-space unpin decision once
+// spaces and profile folders finish loading.
+// Splits `last_unsynced_move` (carried from pre-close only to seed merge
+// baseline) from `edited_after_undo` (real edit after this undo) so
+// auto-fallback still validates and rejects moved-out original space `T`.
+struct DeferredUndoRestoreResult {
+  bool promote_intent = false;
+  bool restore_space = false;
+  bool restore_folder = false;
+  bool unpin_deleted_space = false;
+  bool seed_user_move_baseline = false;
+};
+
+constexpr DeferredUndoRestoreResult DecideDeferredUndoRestore(
+    const ExplicitUndoIntentInput& intent_in,
+    bool edited_after_undo,
+    bool last_unsynced_move,
+    bool has_named_original_space,
+    bool has_expected_folder,
+    bool current_folder_empty,
+    bool folder_valid_in_space,
+    bool delete_in_flight = false,
+    bool has_live_revive_holder = false,
+    bool pin_already_synced = false) noexcept {
+  DeferredUndoRestoreResult out;
+  if (edited_after_undo) {
+    out.seed_user_move_baseline = intent_in.rec_pinned &&
+                                  intent_in.cache_ready &&
+                                  intent_in.has_live_pin &&
+                                  !intent_in.pin_removed &&
+                                  !pin_already_synced;
+    return out;
+  }
+  if (ShouldPromoteExplicitUndoIntent(intent_in)) {
+    out.promote_intent = true;
+    out.restore_space = true;
+    out.restore_folder = has_expected_folder && current_folder_empty &&
+                         folder_valid_in_space;
+    return out;
+  }
+  const bool can_restore_unbound = !intent_in.has_pin_id &&
+                                   intent_in.rec_pinned &&
+                                   intent_in.space_strictly_owned &&
+                                   intent_in.cache_ready &&
+                                   !intent_in.pin_removed;
+  if (can_restore_unbound) {
+    out.restore_space = true;
+    out.restore_folder = has_expected_folder && current_folder_empty &&
+                         folder_valid_in_space;
+    return out;
+  }
+  if (ShouldUnpinDeletedSpaceColdUndoPolicy(
+          intent_in, has_named_original_space, delete_in_flight,
+          has_live_revive_holder, /*edited_after_undo=*/false)) {
+    out.unpin_deleted_space = true;
+    return out;
+  }
+  if (last_unsynced_move && intent_in.rec_pinned && intent_in.cache_ready &&
+      intent_in.has_live_pin && !intent_in.pin_removed &&
+      !pin_already_synced &&
+      (!has_named_original_space || intent_in.space_strictly_owned)) {
+    out.seed_user_move_baseline = true;
+    out.restore_space = true;
+  }
+  return out;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_PINNED_TAB_POLICY_H_

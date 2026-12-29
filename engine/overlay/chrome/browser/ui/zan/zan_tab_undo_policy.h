@@ -88,6 +88,8 @@ struct ClosedTabRecord {
   std::string folder_id;
   std::string space_id;
   bool was_active = false;
+  bool user_moved_unsynced = false;
+  std::string pin_id;
 };
 
 struct CloseTabUndoRecord {

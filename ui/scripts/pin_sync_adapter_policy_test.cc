@@ -694,6 +694,136 @@ void TestUnpinBeforeTombstoneRotateAndQueuedSyncPins() {
   CHECK(bucket.size() == 1 && bucket[0].new_id == "R1");
 }
 
+void TestGlobalFailProfileOkAndMidLoopUnpinPreserve() {
+  struct Entry {
+    uintptr_t sidebar_id = 0;
+    int tab_id = 0;
+    uint64_t bind_gen = 0;
+  };
+  std::map<std::string, std::map<std::string, Entry>> pending_unpins;
+  pending_unpins["P0"]["K1"] = {1, 10, 100};
+  pending_unpins["P0"]["K2"] = {1, 11, 101};
+  pending_unpins["P1"]["K1"] = {2, 20, 200};
+
+  uint64_t active_seq = 1;
+  std::string active_pid = "P0";
+  std::vector<std::string> emitted_deletes;
+
+  auto run_drain = [&](const std::string& pid, uint64_t seq, bool global_ok,
+                       bool writable, bool b_holds_k1, bool switch_mid_loop) {
+    if (!global_ok || !writable) {
+      return size_t{0};
+    }
+    return zan::DrainDeferredExplicitUnpins(
+        pid, pending_unpins,
+        [&]() { return seq == active_seq && active_pid == pid && writable; },
+        [&](const std::string&) { return true; },
+        [&](const std::string& pin_id) {
+          return b_holds_k1 && pin_id == "K1";
+        },
+        [&](const std::string&) { return false; },
+        [&](const std::string& pin_id) {
+          emitted_deletes.push_back(pid + ":" + pin_id);
+          if (switch_mid_loop) {
+            active_pid = "P1";
+            ++active_seq;
+          }
+          return true;
+        });
+  };
+
+  // Global read failed: gate not writable, queue untouched.
+  CHECK(run_drain("P0", 1, /*global_ok=*/false, /*writable=*/false,
+                  /*b_holds_k1=*/false, /*switch_mid_loop=*/false) == 0);
+  CHECK(emitted_deletes.empty());
+  CHECK(pending_unpins["P0"].size() == 2);
+
+  // Mid-loop profile switch: drains K1, leaves K2 and P1:K1 queued.
+  active_seq = 2;
+  CHECK(run_drain("P0", 2, /*global_ok=*/true, /*writable=*/true,
+                  /*b_holds_k1=*/false, /*switch_mid_loop=*/true) == 1);
+  CHECK(emitted_deletes.size() == 1 && emitted_deletes[0] == "P0:K1");
+  CHECK(pending_unpins["P0"].size() == 1 &&
+        pending_unpins["P0"].contains("K2"));
+  CHECK(pending_unpins["P1"].contains("K1"));
+
+  // Next sync on P0 drains K2 without touching P1:K1.
+  active_pid = "P0";
+  active_seq = 4;
+  CHECK(run_drain("P0", 4, /*global_ok=*/true, /*writable=*/true,
+                  /*b_holds_k1=*/false, /*switch_mid_loop=*/false) == 1);
+  CHECK(emitted_deletes.size() == 2 && emitted_deletes[1] == "P0:K2");
+  CHECK(!pending_unpins.contains("P0"));
+  CHECK(pending_unpins["P1"].contains("K1"));
+
+  // Window B holds K1 across 3 scenarios (A stays / A closes / A switches
+  // profile): remove == 0 in all 3 cases.
+  for (int mode = 0; mode < 3; ++mode) {
+    pending_unpins["P0"]["K1"] = {1, 10 + mode, 300 + static_cast<uint64_t>(mode)};
+    emitted_deletes.clear();
+    active_pid = "P0";
+    active_seq = 10 + static_cast<uint64_t>(mode);
+    CHECK(run_drain("P0", active_seq, /*global_ok=*/true, /*writable=*/true,
+                    /*b_holds_k1=*/true, /*switch_mid_loop=*/false) == 0);
+    CHECK(emitted_deletes.empty());
+  }
+}
+
+void TestUrlFallbackTargetAndUnspacedColdUndoInReconciler() {
+  // URL-fallback undo writes target (S, F2) before registering holder so the
+  // first upsert targets (S, F2) directly instead of stale snapshot (S, F1).
+  {
+    zan::PinReconciler r;
+    r.RecordFallbackSnapshot("P0", "K", "https://u.test", {"S", "F1"});
+    CHECK(zan::ShouldRestoreUrlFallbackPinId(true, true, false, true, false,
+                                             true, false));
+    const zan::PinLocation target = zan::ResolveUndoSpaceLocation(
+        /*space_resolved=*/true, "S", "F2", {"S", "F1"});
+    r.RegisterHolder("P0", "K",
+                     zan::PinHolderState{1, 42, 10, "https://u.test", target,
+                                         /*move_seq=*/11});
+    auto step_acts = r.StepSlot("P0", "K", /*writable=*/true, /*next_gen=*/100,
+                                /*next_epoch=*/1, std::nullopt);
+    CHECK(step_acts.size() == 1);
+    CHECK(step_acts[0].kind == zan::PinReconcileActionKind::kRequestReadback);
+    auto acts = r.OnReadbackCompleted(
+        "P0", "K", /*read_ok=*/true, /*readback_epoch=*/1,
+        /*disk_present=*/false, std::nullopt, /*writable=*/true,
+        /*next_gen=*/101, /*next_epoch=*/2, /*disk_tombstoned=*/false,
+        std::nullopt);
+    CHECK(acts.size() == 1);
+    CHECK(acts[0].kind == zan::PinReconcileActionKind::kUpsert);
+    CHECK(acts[0].target.space_id == "S" && acts[0].target.folder_id == "F2");
+  }
+
+  // Unspaced cold undo (!spaces_loaded) preserves legal empty "" space.
+  {
+    const std::string target_sp(zan::ResolveUndoTargetSpaceId(
+        /*rec_space_id=*/"", /*space_in_profile=*/false,
+        /*unspaced_profile_confirmed=*/false, /*spaces_loaded=*/false,
+        /*fallback_space=*/"default"));
+    CHECK(target_sp.empty());
+
+    zan::PinReconciler r;
+    r.RecordFallbackSnapshot("P0", "K", "https://empty.test", {"", ""});
+    r.RegisterHolder("P0", "K",
+                     zan::PinHolderState{1, 7, 10, "https://empty.test",
+                                         {target_sp, ""}, /*move_seq=*/0});
+    auto step_acts = r.StepSlot("P0", "K", /*writable=*/true, /*next_gen=*/100,
+                                /*next_epoch=*/1, std::nullopt);
+    CHECK(step_acts.size() == 1);
+    CHECK(step_acts[0].kind == zan::PinReconcileActionKind::kRequestReadback);
+    auto acts = r.OnReadbackCompleted(
+        "P0", "K", /*read_ok=*/true, /*readback_epoch=*/1,
+        /*disk_present=*/false, std::nullopt, /*writable=*/true,
+        /*next_gen=*/101, /*next_epoch=*/2, /*disk_tombstoned=*/false,
+        std::nullopt);
+    CHECK(acts.size() == 1);
+    CHECK(acts[0].kind == zan::PinReconcileActionKind::kUpsert);
+    CHECK(acts[0].target.space_id.empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -703,6 +833,8 @@ int main() {
   TestMatchesUndoReceiptStamp();
   TestResolveOrMintReplacementInBucket();
   TestUnpinBeforeTombstoneRotateAndQueuedSyncPins();
+  TestGlobalFailProfileOkAndMidLoopUnpinPreserve();
+  TestUrlFallbackTargetAndUnspacedColdUndoInReconciler();
   std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
   return 0;
 }
