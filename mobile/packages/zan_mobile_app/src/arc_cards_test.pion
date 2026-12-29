@@ -1,0 +1,698 @@
+///| The deck of a Space's tabs: which cards are made, how a finger turns them and closes them, and what Undo gives back.
+
+import "mobile_audit"
+import "mobile_core"
+import "mobile_tokens"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///| The cards made now, by what each says it is.
+fn FamilyRig::cards(self : FamilyRig) -> Array[String] {
+  let out : Array[String] = []
+  for n in self.t.all(view::Role::Button, has="Tab ") { if n.label.starts_with("Tab ") { out.push(n.label) } }
+  out
+}
+
+///| Which card stands in the middle: the one with the close key over it.
+fn FamilyRig::middle(self : FamilyRig) -> Int {
+  let mut at = 0
+  for k in 1..<10 { if self.shows("Close tab \{k}") { at = k } }
+  at
+}
+
+fn FamilyRig::tab_ids(self : FamilyRig) -> Array[String] { family_ids(self.state.manager.v.tabs, fn(t) { t.id }) }
+
+test "deck: of 50 tabs, and of 200, six cards at most are made, round the one in the middle" {
+  let r = family_rig()
+  for n in [50, 200] {
+    for i in r.state.manager.v.tabs.length()..<n { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+    r.state.select_shell_tab(1)
+    r.rest()
+    let made = r.cards()
+    debug_assert(made.length() >= 3 && made.length() <= 6, "\{n} tabs: \{made.length()} cards made")
+    debug_assert(made.contains("Tab \{n}, Page \{n - 1}") && !made.contains("Tab 1, Autumn light in the old town"), "\{n} tabs: the last opened is in the middle: " + made.join("; "))
+    // (turned back by three, the window goes with it)
+    for _ in 0..<3 { r.go("drag 180 420 150 0 250\nwait 1100") }
+    let made = r.cards()
+    debug_assert(made.length() <= 6 && made.contains("Tab \{n - 3}, Page \{n - 4}") && made.contains("Tab \{n - 6}, Page \{n - 7}"), "\{n} tabs, three back: " + made.join("; "))
+    r.sound("\{n} tabs")
+    r.state.select_shell_tab(0)
+    r.rest()
+  }
+  r.t.dispose()
+}
+
+test "deck: a drag past half a card turns to the next and a flick goes on to the card it would rest by; less comes back, and so does a pull past either end" {
+  let r = family_rig(at=1)
+  debug_assert(r.middle() == 3, "the page read is in the middle: \{r.middle()}")
+  r.go("drag 180 420 150 0 250\nwait 1100")
+  debug_assert(r.middle() == 2, "dragged past its half, one card back: \{r.middle()}")
+  r.go("drag 180 420 40 0 700\nwait 1100")
+  debug_assert(r.middle() == 2, "a slow 40 is short of a turn: \{r.middle()}")
+  r.go("drag 180 420 50 0 100\nwait 1100")
+  debug_assert(r.middle() == 1, "a flick of 50 turns one: \{r.middle()}")
+  r.go("drag 180 420 200 0 250\nwait 1100")
+  debug_assert(r.middle() == 1, "pulled past the first, it comes back: \{r.middle()}")
+  // (a hard flick goes past a card and rests on the one after; one caught as it glides goes on from where it is)
+  r.go("drag 250 420 -150 0 120\nwait 1300")
+  debug_assert(r.middle() == 3, "a hard flick goes two cards on: \{r.middle()}")
+  r.go("drag 180 420 150 0 250\nwait 200\ndrag 180 420 150 0 250\nwait 1100")
+  debug_assert(r.middle() == 1, "a card caught as it glides goes on from where it is: \{r.middle()}")
+  r.go("drag 250 420 -150 0 120\nwait 1300\ndrag 250 420 -200 0 250\nwait 1100")
+  debug_assert(r.middle() == 3, "pulled past the last, it comes back: \{r.middle()}")
+  r.sound("turned")
+  // (a press on the card beside the middle brings it there; a press on the middle opens it)
+  r.go("tap Tab 2, Harbour walks\nwait 700")
+  debug_assert(r.middle() == 2 && r.state.shell_tab.untracked() == 1, "a card at the side comes to the middle")
+  r.go("tap Tab 2, Harbour walks\nwait 700")
+  debug_assert(r.state.shell_tab.untracked() == 0 && r.state.manager.v.active_tab() is Some(t) && t.title == "Harbour walks", "the middle card opens")
+  r.sound("opened")
+  mobile_audit::assert_idle_quiet(r.t, label="deck at rest")
+  r.t.dispose()
+}
+
+test "deck: a card pushed up a quarter of its height is closed, less comes back; Undo puts it where it was, the page read" {
+  let r = family_rig(at=1)
+  let (ids, read) = (r.tab_ids(), r.state.active_tab_id())
+  r.card(2)
+  r.go("drag 196 420 0 -70 400\nwait 700")
+  debug_assert(r.tab_ids() == ids && r.middle() == 2, "70 up is short of closing")
+  r.go("drag 196 420 0 -220 300\nwait 700")
+  debug_assert(r.tab_ids() == [ids[0], ids[2]] && r.shows("Undo") && r.state.active_tab_id() == read, "pushed up, the middle card is closed and the page read is still the one")
+  r.sound("closed")
+  r.go("tap Undo\nwait 700")
+  debug_assert(r.tab_ids() == ids && r.state.active_tab_id() == Some(ids[1]) && r.middle() == 2, "Undo: where it was, in the middle again and read: \{r.middle()}")
+  // (the page read itself, flicked up: a short way, fast)
+  r.card(3)
+  r.go("drag 196 420 0 -60 50\nwait 700")
+  debug_assert(r.tab_ids() == [ids[0], ids[1]] && r.state.active_tab_id() == Some(ids[1]), "a flick up closes; the one before is read")
+  r.go("tap Undo\nwait 700")
+  debug_assert(r.tab_ids() == ids && r.state.active_tab_id() == read && r.middle() == 3, "Undo: read again, last as it was")
+  r.sound("undone")
+  r.t.dispose()
+}
+
+test "deck: cards closed one on another's heels leave the Space empty, and Undo gives the last one back" {
+  let r = family_rig(at=1)
+  let ids = r.tab_ids()
+  r.go("drag 196 420 0 -220 120\nwait 60\ndrag 196 420 0 -220 120\nwait 60\ndrag 196 420 0 -220 120\nwait 900")
+  debug_assert(r.tab_ids().length() == 0 && r.shows("No tabs in Work") && r.cards().length() == 0, "three pushed up: \{r.tab_ids().length()} left")
+  r.sound("empty")
+  r.go("tap Undo\nwait 700")
+  debug_assert(r.tab_ids().length() == 1 && ids.contains(r.tab_ids()[0]) && r.middle() == 1 && !r.shows("No tabs in Work"), "Undo: the last closed is back, alone in the middle")
+  r.sound("one back")
+  mobile_audit::assert_idle_quiet(r.t, label="after Undo")
+  r.t.dispose()
+}
+
+test "deck: on a small phone at 1.3, on a phone on its side and dark on Android a finger across turns one card, all sound" {
+  // (the last of each: how far the finger goes, past half of its card's step)
+  for at in [(375.0, 667.0, 1.3, false, 110), (852.0, 393.0, 1.0, false, 180), (393.0, 852.0, 1.0, true, 130)] {
+    let (w, h, scale, night, far) = at
+    let tag = "\{w}x\{h} at \{scale}"
+    let r = family_rig(w~, h~, scale~, dark=night, android=night, at=1)
+    debug_assert(r.middle() == 3, tag + ": the page read is in the middle: \{r.middle()}")
+    r.sound(tag, android=night)
+    r.go("drag \{w * 0.45} \{h * 0.58} \{far} 0 700\nwait 1100")
+    debug_assert(r.middle() == 2, tag + ": one card back: \{r.middle()}")
+    r.sound(tag + " turned", android=night)
+    r.t.dispose()
+  }
+}
+
+test "deck: Incognito's cards are its own pages alone" {
+  let r = family_rig(at=1)
+  family_open(r.t, r.state, "https://private.example.com/one", "Private one", incognito=true)
+  family_open(r.t, r.state, "https://private.example.com/two", "Private two", incognito=true)
+  r.state.select_shell_tab(1)
+  r.rest()
+  debug_assert(r.cards() == ["Tab 1, Private one", "Tab 2, Private two"] && r.middle() == 2, "Incognito's deck: " + r.cards().join("; "))
+  r.sound("Incognito's deck")
+  r.t.dispose()
+}
+
+///| The cards that stand now, one closed and on its way out too, by the pages they name; and whether one is in sight.
+fn FamilyRig::stood(self : FamilyRig) -> (Array[String], Bool) {
+  let out : Array[String] = []
+  let mut seen = false
+  for word in self.t.words() {
+    if word.0.starts_with("Page ") {
+      if !out.contains(word.0) { out.push(word.0) }
+      if word.5 > 0.3 && word.1 < 393.0 && word.1 + word.3 > 0.0 { seen = true }
+    }
+  }
+  (out, seen)
+}
+
+///| `n` pages in Work, the `at`th read, and Spaces over them.
+fn family_deck_of(n : Int, at : Int) -> FamilyRig {
+  let r = family_rig(pages=0)
+  for i in 1..=n { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+  r.state.select_tab(r.tab_ids()[at - 1])
+  r.state.select_shell_tab(1)
+  r.rest()
+  r
+}
+
+test "deck: a card closed in Incognito is drawn in no frame of the Space gone to next" {
+  let private = fn(r : FamilyRig) -> Array[String] {
+    let out : Array[String] = []
+    for word in r.t.words() { if word.0.contains("rivate") { out.push(word.0) } }
+    out
+  }
+  for to in ["space-work", "space-design"] {
+    let r = family_rig(at=1)
+    family_open(r.t, r.state, "https://private.example.com/one", "Private one", incognito=true)
+    family_open(r.t, r.state, "https://private.example.com/two", "Private two", incognito=true)
+    r.state.select_shell_tab(1)
+    r.rest()
+    r.go("drag 196 420 0 -220 120\nwait 60")
+    debug_assert(r.state.manager.v.incognito_tabs.length() == 1 && private(r).contains("Private two"), to + ": the card closed is on its way out still: " + private(r).join("; "))
+    let _ = r.state.open_space(to)
+    for i in 0..<30 {
+      r.t.frame()
+      debug_assert(private(r).length() == 0, "\{to}, frame \{i}: " + private(r).join("; "))
+    }
+    debug_assert(if to == "space-work" { r.cards().length() == 3 && r.middle() == 3 } else { r.shows("No tabs in Design") }, to + ": its own stand there")
+    r.sound(to + " after Incognito")
+    r.t.dispose()
+  }
+}
+
+test "deck: an empty Space says what it is itself, Incognito or not, as one is left for the other" {
+  let r = family_rig(pages=0, at=1)
+  let plain = "Open a page and it stays here."
+  let hidden = "Pages you open here leave no history on this device."
+  // (the picture over its words, by what it covers of the 72 points over them, every fourth)
+  let mark = fn() -> String {
+    let (x, y, w, _) = match r.t.rect_of("No tabs in " + r.state.space_store.v.active_space().title) { Some(at) => at; None => panic("no empty Space") }
+    let out = StringBuilder()
+    for j in 0..<18 { for i in 0..<18 { out.write_string(if r.t.shape_cover(x + w / 2.0 - 36.0 + i.to_double() * 4.0, y - 76.0 + j.to_double() * 4.0) > 0.5 { "#" } else { "." }) } }
+    out.to_string()
+  }
+  let work = mark()
+  debug_assert(r.shows("No tabs in Work") && r.shows(plain) && !r.shows(hidden), "Work, empty")
+  let _ = r.state.open_space(mobile_core::INCOGNITO_SPACE_ID)
+  r.t.frame()
+  debug_assert(work.contains("#") && r.shows("No tabs in Incognito") && r.shows(hidden) && !r.shows(plain) && mark() != work, "Incognito, empty, a frame on: " + mark())
+  r.sound("empty Incognito")
+  let _ = r.state.open_space("space-work")
+  r.t.frame()
+  debug_assert(r.shows("No tabs in Work") && r.shows(plain) && !r.shows(hidden) && mark() == work, "Work again, a frame on: " + mark())
+  r.sound("empty Work")
+  r.t.dispose()
+}
+
+test "deck: a card closed among 50, and among 200, stands with five others at most till it is gone, then six stand" {
+  for n in [50, 200] {
+    let r = family_deck_of(n, 10)
+    debug_assert(r.stood().0.length() == 6 && r.shows("Close tab 10"), "\{n}: six stand round the tenth")
+    let (x, y, w, h) = match r.at("Close tab 10") { Some(at) => at; None => panic("no key") }
+    r.t.tap(x + w / 2.0, y + h / 2.0)
+    let mut went = 0
+    for i in 0..<40 {
+      r.t.frame()
+      let stood = r.stood().0
+      debug_assert(stood.length() <= 6, "\{n}, frame \{i}: \{stood.length()} stand: " + stood.join("; "))
+      if stood.contains("Page 10") { went += 1 }
+    }
+    debug_assert(r.tab_ids().length() == n - 1 && went >= 5 && went < 20, "\{n}: the card closed went over \{went} frames")
+    debug_assert(r.stood().0.length() == 6 && r.stood().0.contains("Page 13"), "\{n}: six again once it is gone: " + r.stood().0.join("; "))
+    r.sound("\{n} tabs, one closed")
+    r.t.dispose()
+  }
+}
+
+test "deck: Undo for a card closed twenty cards back has a card in sight in every frame, and that card in the middle" {
+  // (the last: with a finger on the deck as Undo comes, turning it or carrying its middle card up)
+  for hand in ["none", "turns", "carries"] {
+    let r = family_deck_of(50, 30)
+    let (x, y, w, h) = match r.at("Close tab 30") { Some(at) => at; None => panic("no key") }
+    r.t.tap(x + w / 2.0, y + h / 2.0)
+    // (four flicks, five cards each: a card goes under the middle one fast and comes out from under it as fast)
+    for _ in 0..<4 { r.go("drag 60 420 300 0 100\nwait 1000") }
+    let at = r.stood().0
+    debug_assert(r.shows("Undo") && at.contains("Page 10") && !at.contains("Page 24"), hand + ": turned far back: " + at.join("; "))
+    let finger = fn(kind : Int, i : Int) { if hand == "turns" { r.t.touch(kind, 200.0 + 12.0 * i.to_double(), 420.0) } else { r.t.touch(kind, 200.0, 420.0 - 20.0 * i.to_double()) } }
+    if hand == "none" {
+      let (x, y, w, h) = match r.at("Undo") { Some(at) => at; None => panic("no Undo") }
+      r.t.tap(x + w / 2.0, y + h / 2.0)
+    } else {
+      finger(0, 0)
+      for i in 1..<6 { finger(1, i); r.t.frame() }
+      debug_assert(r.state.undo_close(r.state.undo_token()), hand + ": undone under the finger")
+    }
+    for i in 0..<40 {
+      if hand != "none" && i < 8 { finger(if i < 7 { 1 } else { 2 }, 6 + i) }
+      r.t.frame()
+      let (stood, seen) = r.stood()
+      debug_assert(seen && stood.length() <= 6, "\{hand}, frame \{i}: in sight \{seen}, \{stood.length()} stand: " + stood.join("; "))
+    }
+    r.rest()
+    // (a finger that was turning the deck goes on turning it from the card come back; one that was carrying a card
+    // carries none, and closes none as it lets go, however far up it went)
+    debug_assert(r.tab_ids().length() == 50 && r.stood().0.contains("Page 30") && (hand == "turns" || r.shows("Close tab 30")), hand + ": the thirtieth is back: " + r.stood().0.join("; "))
+    r.sound(hand + ": far Undo")
+    mobile_audit::assert_idle_quiet(r.t, label=hand + ": after a far Undo")
+    r.t.dispose()
+  }
+}
+
+test "deck: Spaces left for one another time after time leave nothing of their decks watching" {
+  let r = family_rig(at=1)
+  let _ = r.state.open_space("space-design")
+  family_open(r.t, r.state, "https://type.example.org/specimens", "Type specimens")
+  r.state.select_shell_tab(1)
+  let round = fn() { for to in ["space-work", "space-design"] { let _ = r.state.open_space(to); r.rest() } }
+  round()
+  let held = (signals::live_node_count(), signals::live_link_count())
+  for _ in 0..<6 { round() }
+  debug_assert((signals::live_node_count(), signals::live_link_count()) == held, "six rounds on: \{signals::live_node_count()} nodes, \{signals::live_link_count()} links, from \{held.0}, \{held.1}")
+  r.t.dispose()
+}
+
+test "deck: a card is closed a quarter of its height up, and a finger going up beside the middle card carries nothing" {
+  debug_assert(arc_card_closes(-100.0, 0.0, 400.0) && !arc_card_closes(-99.5, 0.0, 400.0) && arc_card_closes(-10.0, -0.7, 400.0) && !arc_card_closes(-10.0, -0.5, 400.0), "a quarter up closes, and a flick")
+  let r = family_rig(at=1)
+  let ids = r.tab_ids()
+  // (the first card in the middle has nothing to its left, the last nothing to its right)
+  r.card(1)
+  r.go("drag 40 420 0 -260 200\nwait 700")
+  debug_assert(r.tab_ids() == ids && r.middle() == 1, "up beside the first card")
+  r.card(3)
+  r.go("drag 362 420 0 -260 200\nwait 700")
+  debug_assert(r.tab_ids() == ids && r.middle() == 3, "up beside the last card")
+  r.go("drag 196 760 0 -260 200\nwait 700")
+  debug_assert(r.tab_ids() == ids, "up from under the cards")
+  // (carried well over the head of the card that takes its place, the two never say their names one over the other)
+  r.card(1)
+  r.go("drag 110 420 0 -260 200\nwait 700")
+  debug_assert(r.tab_ids() == [ids[1], ids[2]], "up on the first card itself")
+  r.go("drag 110 560 0 -420 250\nwait 700")
+  debug_assert(r.tab_ids() == [ids[2]], "and far up")
+  r.sound("carried")
+  r.t.dispose()
+}
+
+test "deck: a strip its deck has let go of rests where it is let go, by that deck's cards no longer" {
+  let state = MobileAppState::new(clock=fn() { 1000L })
+  for i in 1..=8 { let _ = state.open_url("https://www.example.com/p\{i}", title="Page \{i}") }
+  let deck = ArcDeck::new(motion::NodeWay::new(0.0))
+  let stands = signals::signal(true)
+  let t = ui::Tester::tree(fn(root) {
+    mobile_tokens::provide_safe_area(root, 59.0, 34.0)
+    let s = FamilyState::new(root, state, fn() { false })
+    root.fill().switch_by(fn() { stands.get() }, fn(at, deck_stands) {
+      let _ = at.fill()
+      if deck_stands {
+        arc_cards(at, s, deck, fn() { 144.0 }, fn() { 100.0 })
+      } else {
+        let _ = at.scrolls(deck.scroll, fn(row) { let _ = row.box(fn(long) { let _ = long.shrink(view::Live::Is(0.0)).fixed(4000.0, 200.0) }) }, fill=false)
+      }
+    })
+    let _ = root.owns(fn() { state.dispose() })
+  }, w=393.0, h=852.0, platform=1)
+  let _ = mobile_audit::walk_on(t, 30)
+  // (how far it comes to rest from a card's place, in steps, flicked `by` from where it stands)
+  let rests = fn(by : Double) -> Double {
+    let from = signals::untracked(fn() { deck.scroll.drawn_now() })
+    t.drag(250.0, 420.0, 250.0 + by, 420.0, steps=3)
+    let _ = mobile_audit::walk_on(t, 150)
+    let cards = signals::untracked(fn() { deck.scroll.drawn_now() }) / deck.step.untracked()
+    debug_assert(signals::untracked(fn() { deck.scroll.drawn_now() }) != from, "the flick moved it")
+    (cards - cards.round()).abs()
+  }
+  debug_assert(rests(90.0) < 0.001, "the deck's strip rests on a card")
+  for _ in 0..<3 {
+    stands.set(false)
+    let _ = mobile_audit::walk_on(t, 10)
+    let off = rests(-70.0)
+    debug_assert(off > 0.02, "let go of by its deck it rests where the flick leaves it: \{off} of a step from a card")
+    stands.set(true)
+    let _ = mobile_audit::walk_on(t, 30)
+    debug_assert(rests(90.0) < 0.001, "made again, the deck's strip rests on a card again")
+  }
+  t.dispose()
+}
+
+test "deck: horizontal drag within 180ms of closing stays within 6 mounted cards" {
+  let r = family_deck_of(50, 10)
+  let (x, y, w, h) = match r.at("Close tab 10") { Some(at) => at; None => panic("no key") }
+  r.t.tap(x + w / 2.0, y + h / 2.0)
+  // Advance ~80ms (< 180ms leave window) while Page 10 is still exiting, then drag left past half a step.
+  for i in 0..<5 {
+    r.t.frame()
+    let stood = r.stood().0
+    debug_assert(stood.length() <= 6, "before drag frame \{i}: \{stood.length()} stand: " + stood.join("; "))
+  }
+  debug_assert(r.stood().0.contains("Page 10"), "Page 10 is still exiting at ~80ms")
+  r.t.touch(0, 260.0, 420.0)
+  for i in 1..=10 {
+    r.t.touch(1, 260.0 - 16.0 * i.to_double(), 420.0)
+    r.t.frame()
+    let stood = r.stood().0
+    debug_assert(stood.length() <= 6, "drag frame \{i}: \{stood.length()} stand: " + stood.join("; "))
+  }
+  r.t.touch(2, 100.0, 420.0)
+  for i in 0..<30 {
+    r.t.frame()
+    let stood = r.stood().0
+    debug_assert(stood.length() <= 6, "settle frame \{i}: \{stood.length()} stand: " + stood.join("; "))
+  }
+  r.rest()
+  debug_assert(r.tab_ids().length() == 49 && r.stood().0.length() <= 6, "settled cleanly after close+drag")
+  r.t.dispose()
+}
+
+test "deck: rapid triple flick-close within 180ms mounts successor Page 13 and preserves prior exiting lift offset" {
+  let r = family_deck_of(50, 10)
+  let page_y = fn(name : String) -> Option[Double] {
+    for word in r.t.words() { if word.0 == name { return Some(word.2) } }
+    None
+  }
+  let base_y = match page_y("Page 10") { Some(y) => y; None => panic("Page 10 not found") }
+  // Fast flick up on Page 10 (3 frames = ~50ms)
+  r.t.touch(0, 196.0, 420.0)
+  r.t.touch(1, 196.0, 320.0); r.t.frame()
+  r.t.touch(1, 196.0, 210.0); r.t.frame()
+  r.t.touch(2, 196.0, 190.0); r.t.frame()
+  debug_assert(r.tab_ids().length() == 49, "Page 10 closed")
+  let y10_after_close = match page_y("Page 10") { Some(y) => y; None => panic("Page 10 should still be exiting") }
+  debug_assert(y10_after_close < base_y - 100.0, "Page 10 retained upward lift offset: \{y10_after_close} vs \{base_y}")
+  // Immediately touch down on Page 11's actual drawn face as it slides in from the right (< 180ms) and verify Page 10 does NOT snap back
+  r.t.touch(0, 300.0, 420.0); r.t.frame()
+  match page_y("Page 10") {
+    Some(y10_on_down) => debug_assert(y10_on_down < base_y - 100.0, "next Down must not zero Page 10 lift: \{y10_on_down} vs \{base_y}")
+    None => panic("Page 10 exited too early")
+  }
+  // Complete flick-close of Page 11
+  r.t.touch(1, 300.0, 210.0); r.t.frame()
+  r.t.touch(2, 300.0, 190.0); r.t.frame()
+  debug_assert(r.tab_ids().length() == 48 && r.stood().0.length() <= 6, "Page 11 closed within budget")
+  // Immediately flick-close Page 12 on its actual drawn face within 180ms
+  r.t.touch(0, 300.0, 420.0)
+  r.t.touch(1, 300.0, 210.0); r.t.frame()
+  r.t.touch(2, 300.0, 190.0); r.t.frame()
+  debug_assert(r.tab_ids().length() == 47, "Page 12 closed")
+  let stood = r.stood().0
+  debug_assert(stood.length() <= 6, "triple rapid close kept <= 6 cards: " + stood.join("; "))
+  debug_assert(stood.contains("Page 13"), "successor Page 13 must be mounted immediately: " + stood.join("; "))
+  for i in 0..<30 {
+    r.t.frame()
+    debug_assert(r.stood().0.length() <= 6, "settle frame \{i}: <= 6")
+  }
+  r.rest()
+  debug_assert(r.stood().0.contains("Page 13") && r.shows("Close tab 10"), "Page 13 stands in the middle")
+  r.t.dispose()
+}
+
+test "deck: near Undo two cards ahead has no blank frame and cancels any in-progress lift gesture" {
+  // Part 1: close Page 10, swipe forward to Page 13 (two steps ahead), tap Undo -> no 0-opacity frame, Page 10 centered
+  let r = family_deck_of(50, 10)
+  let (x, y, w, h) = match r.at("Close tab 10") { Some(at) => at; None => panic("no key") }
+  r.t.tap(x + w / 2.0, y + h / 2.0)
+  r.rest()
+  for _ in 0..<2 { r.go("drag 250 420 -150 0 250\nwait 1100") }
+  debug_assert(r.stood().0.contains("Page 13") && r.shows("Undo"), "at Page 13 with Undo visible")
+  let (ux, uy, uw, uh) = match r.at("Undo") { Some(at) => at; None => panic("no Undo") }
+  r.t.tap(ux + uw / 2.0, uy + uh / 2.0)
+  for i in 0..<30 {
+    r.t.frame()
+    let (stood, seen) = r.stood()
+    debug_assert(seen && stood.length() <= 6, "near Undo frame \{i}: seen=\{seen}, count=\{stood.length()}: " + stood.join("; "))
+  }
+  r.rest()
+  debug_assert(r.tab_ids().length() == 50 && r.shows("Close tab 10") && r.stood().0.contains("Page 10"), "Page 10 restored in the middle")
+  r.t.dispose()
+
+  // Part 2: lifting Page 13 when undo_close fires, then continuing past close threshold must NOT close Page 13
+  let r2 = family_deck_of(50, 10)
+  let (x2, y2, w2, h2) = match r2.at("Close tab 10") { Some(at) => at; None => panic("no key") }
+  r2.t.tap(x2 + w2 / 2.0, y2 + h2 / 2.0)
+  r2.rest()
+  for _ in 0..<2 { r2.go("drag 250 420 -150 0 250\nwait 1100") }
+  r2.t.touch(0, 196.0, 420.0)
+  for i in 1..<5 { r2.t.touch(1, 196.0, 420.0 - 15.0 * i.to_double()); r2.t.frame() }
+  debug_assert(r2.state.undo_close(r2.state.undo_token()), "undo_close fired mid-lift")
+  for i in 5..<14 { r2.t.touch(1, 196.0, 420.0 - 20.0 * i.to_double()); r2.t.frame() }
+  r2.t.touch(2, 196.0, 140.0)
+  r2.rest()
+  debug_assert(r2.tab_ids().length() == 50, "mid-lift Undo must not close Page 13 on release: \{r2.tab_ids().length()} tabs")
+  r2.t.dispose()
+}
+
+test "deck: vertical lift hit zone excludes the next card's overlap while preserving full-width horizontal scroll" {
+  let (cx, _, w, _) = arc_card_room(393.0, 852.0 - 100.0, 144.0)
+  let clipped = arc_card_lift_right(cx, w, true)
+  let full = arc_card_lift_right(cx, w, false)
+  debug_assert(clipped < 305.0 && full > 325.0, "overlap clip: clipped=\{clipped}, full=\{full}")
+  let r = family_rig(w=393.0, h=852.0, at=1)
+  let ids = r.tab_ids()
+  r.card(1)
+  // (315, 420) lies on Card 2's overlapping edge over Card 1: swiping up must NOT close Card 1
+  r.go("drag 315 420 0 -260 200\nwait 700")
+  debug_assert(r.tab_ids() == ids, "swipe up at (315, 420) must not close Card 1: tabs=\{r.tab_ids().length()}")
+  // Horizontal drag starting at (315, 420) must still scroll to Card 2
+  r.card(1)
+  r.go("drag 315 420 -160 0 250\nwait 1100")
+  debug_assert(r.middle() == 2, "horizontal drag from (315, 420) still turns to Card 2: \{r.middle()}")
+  r.t.dispose()
+}
+
+test "deck: furthest left card converges in position and fades to 0 across the half-step boundary" {
+  debug_assert((arc_card_x(-3.5) - arc_card_x(-2.5)).abs() < 0.0001, "left edge converges across [-3.5, -2.5]: \{arc_card_x(-3.5)} vs \{arc_card_x(-2.5)}")
+  debug_assert(arc_card_edge_alpha(-3.5) == 0.0 && arc_card_edge_alpha(-2.5) == 1.0 && (arc_card_edge_alpha(-3.0) - 0.5).abs() < 0.0001, "edge alpha fades smoothly across [-3.5, -2.5]")
+  let r = family_rig(w=669.0, h=951.0, pages=0)
+  for i in 1..=12 { family_open(r.t, r.state, "https://www.example.com/p\{i}", "Page \{i}") }
+  r.state.select_tab(r.tab_ids()[5])
+  r.state.select_shell_tab(1)
+  r.rest()
+  let min_card_x = fn() -> Double {
+    let mut left = 9999.0
+    for n in r.t.all(view::Role::Button, has="Tab ") {
+      if n.label.starts_with("Tab ") {
+        match r.t.rect_of(n.label) {
+          Some((x, _, _, _)) if x < left => left = x
+          _ => ()
+        }
+      }
+    }
+    left
+  }
+  r.t.touch(0, 420.0, 480.0)
+  let mut prev = min_card_x()
+  for i in 1..=30 {
+    r.t.touch(1, 420.0 - 8.0 * i.to_double(), 480.0)
+    r.t.frame()
+    let cur = min_card_x()
+    debug_assert((cur - prev).abs() < 4.0, "slow drag frame \{i}: leftmost edge jumped from \{prev} to \{cur}")
+    prev = cur
+  }
+  r.t.touch(2, 180.0, 480.0)
+  r.rest()
+  r.t.dispose()
+}
+
+test "deck: mid-rebound re-touch on the encroaching next card does not close the middle card, while resting lift still closes" {
+  let r = family_rig(w=393.0, h=852.0, at=1)
+  family_open(r.t, r.state, "https://private.example.com/one", "Private one", incognito=true)
+  family_open(r.t, r.state, "https://private.example.com/two", "Private two", incognito=true)
+  r.state.select_shell_tab(1)
+  r.rest()
+  r.card(1)
+  debug_assert(r.state.manager.v.incognito_tabs.length() == 2 && r.middle() == 1, "two incognito tabs, first centered")
+  // Slow drag left ~88pt (~0.4 step) and release so the deck rebounds toward card 1 while card 2 sits over x=260
+  r.t.touch(0, 220.0, 420.0)
+  for i in 1..=10 {
+    r.t.touch(1, 220.0 - 8.8 * i.to_double(), 420.0)
+    r.t.frame()
+  }
+  r.t.touch(2, 132.0, 420.0)
+  r.t.frame()
+  // Immediately re-touch at (260, 420) (now on card 2's drawn face) and swipe up 220pt
+  r.t.touch(0, 260.0, 420.0)
+  for i in 1..=8 {
+    r.t.touch(1, 260.0, 420.0 - 27.5 * i.to_double())
+    r.t.frame()
+  }
+  r.t.touch(2, 260.0, 200.0)
+  r.rest()
+  debug_assert(r.state.manager.v.incognito_tabs.length() == 2 && r.middle() == 1, "mid-rebound touch at (260, 420) must not close card 1: left=\{r.state.manager.v.incognito_tabs.length()}")
+  // At rest, swiping up on the uncovered middle card still closes it
+  r.go("drag 196 420 0 -220 200\nwait 700")
+  debug_assert(r.state.manager.v.incognito_tabs.length() == 1, "resting lift on middle card closes it: left=\{r.state.manager.v.incognito_tabs.length()}")
+  r.t.dispose()
+}
+
+test "deck: tapping an exiting card within the 180ms leave window does not switch or open a tab" {
+  let r = family_rig(w=393.0, h=852.0, at=1)
+  debug_assert(r.tab_ids().length() == 3 && r.middle() == 3, "starts on last card 3")
+  let (x, y, w, h) = match r.at("Close tab 3") { Some(at) => at; None => panic("no Close tab 3") }
+  r.t.tap(x + w / 2.0, y + h / 2.0)
+  // Within the 180ms exit window (~50ms), tap the exposed exiting card face
+  for _ in 0..<3 { r.t.frame() }
+  r.t.tap(315.0, 420.0)
+  r.rest()
+  debug_assert(r.tab_ids().length() == 2 && r.middle() == 2 && r.state.shell_tab.untracked() == 1, "tapping exiting card must not switch or open: middle=\{r.middle()}, shell_tab=\{r.state.shell_tab.untracked()}")
+  r.t.dispose()
+}
+
+test "deck: hit-testing during positive gap close matches actual drawn card spans" {
+  // Case 1: close B from (135, 600); 50ms later swipe up from (100, 600) (visually on A) -> C must NOT close
+  let r1 = family_rig(w=393.0, h=852.0, at=1)
+  family_open(r1.t, r1.state, "https://private.example.com/a", "Private A", incognito=true)
+  family_open(r1.t, r1.state, "https://private.example.com/b", "Private B", incognito=true)
+  family_open(r1.t, r1.state, "https://private.example.com/c", "Private C", incognito=true)
+  r1.state.select_shell_tab(1)
+  r1.rest()
+  r1.card(2)
+  debug_assert(r1.state.manager.v.incognito_tabs.length() == 3 && r1.middle() == 2, "three incognito tabs, B centered")
+  r1.t.touch(0, 135.0, 600.0)
+  r1.t.touch(1, 135.0, 490.0); r1.t.frame()
+  r1.t.touch(1, 135.0, 380.0); r1.t.frame()
+  r1.t.touch(2, 135.0, 380.0); r1.t.frame()
+  debug_assert(r1.state.manager.v.incognito_tabs.length() == 2, "B closed from (135, 600)")
+  for _ in 0..<2 { r1.t.frame() }
+  r1.t.touch(0, 100.0, 600.0)
+  for i in 1..=8 {
+    r1.t.touch(1, 100.0, 600.0 - 27.5 * i.to_double())
+    r1.t.frame()
+  }
+  r1.t.touch(2, 100.0, 380.0)
+  r1.rest()
+  debug_assert(r1.state.manager.v.incognito_tabs.length() == 2, "swipe at (100, 600) on A after (135, 600) close must not close C: left=\{r1.state.manager.v.incognito_tabs.length()}")
+  r1.t.dispose()
+
+  // Case 2: close B from (196, 420); 50ms later swipe up from (100, 600) (visually on A) -> C must NOT close
+  let r2 = family_rig(w=393.0, h=852.0, at=1)
+  family_open(r2.t, r2.state, "https://private.example.com/a", "Private A", incognito=true)
+  family_open(r2.t, r2.state, "https://private.example.com/b", "Private B", incognito=true)
+  family_open(r2.t, r2.state, "https://private.example.com/c", "Private C", incognito=true)
+  r2.state.select_shell_tab(1)
+  r2.rest()
+  r2.card(2)
+  r2.t.touch(0, 196.0, 420.0)
+  r2.t.touch(1, 196.0, 310.0); r2.t.frame()
+  r2.t.touch(1, 196.0, 200.0); r2.t.frame()
+  r2.t.touch(2, 196.0, 200.0); r2.t.frame()
+  debug_assert(r2.state.manager.v.incognito_tabs.length() == 2, "B closed from (196, 420)")
+  for _ in 0..<2 { r2.t.frame() }
+  r2.t.touch(0, 100.0, 600.0)
+  for i in 1..=8 {
+    r2.t.touch(1, 100.0, 600.0 - 27.5 * i.to_double())
+    r2.t.frame()
+  }
+  r2.t.touch(2, 100.0, 380.0)
+  r2.rest()
+  debug_assert(r2.state.manager.v.incognito_tabs.length() == 2, "swipe at (100, 600) on A after (196, 420) close must not close C: left=\{r2.state.manager.v.incognito_tabs.length()}")
+  r2.t.dispose()
+
+  // Case 3: close B from (196, 420); 50ms later swipe up from (350, 420) (visually on C) -> C MUST close
+  let r3 = family_rig(w=393.0, h=852.0, at=1)
+  family_open(r3.t, r3.state, "https://private.example.com/a", "Private A", incognito=true)
+  family_open(r3.t, r3.state, "https://private.example.com/b", "Private B", incognito=true)
+  family_open(r3.t, r3.state, "https://private.example.com/c", "Private C", incognito=true)
+  r3.state.select_shell_tab(1)
+  r3.rest()
+  r3.card(2)
+  r3.t.touch(0, 196.0, 420.0)
+  r3.t.touch(1, 196.0, 310.0); r3.t.frame()
+  r3.t.touch(1, 196.0, 200.0); r3.t.frame()
+  r3.t.touch(2, 196.0, 200.0); r3.t.frame()
+  debug_assert(r3.state.manager.v.incognito_tabs.length() == 2, "B closed before catching C")
+  for _ in 0..<2 { r3.t.frame() }
+  r3.t.touch(0, 350.0, 420.0)
+  for i in 1..=8 {
+    r3.t.touch(1, 350.0, 420.0 - 27.5 * i.to_double())
+    r3.t.frame()
+  }
+  r3.t.touch(2, 350.0, 200.0)
+  r3.rest()
+  debug_assert(r3.state.manager.v.incognito_tabs.length() == 1, "swipe at (350, 420) on C's drawn face must close C: left=\{r3.state.manager.v.incognito_tabs.length()}")
+  r3.t.dispose()
+}
+
+test "deck: arc_card_rect matches centered arc_card_scale across offsets and lifts" {
+  let (cx, cy, w, h) = arc_card_room(393.0, 852.0 - 100.0, 144.0)
+  let head = mobile_tokens::sp_32
+  let full_h = h + head
+  let samples = [(0.0, 0.0), (0.0, -120.0), (-0.5, -45.0), (-1.0, 0.0), (-2.0, -80.0), (0.6, 0.0)]
+  for pair in samples {
+    let (off, up) = pair
+    let sc = arc_card_scale(off)
+    let r = arc_card_rect(cx, cy, w, h, head, off, up)
+    let want_l = cx + arc_card_x(off) * w + w * (1.0 - sc) * 0.5
+    let want_t = cy - head + up + full_h * (1.0 - sc) * 0.5
+    let want_w = w * sc
+    let want_h = full_h * sc
+    debug_assert((r.0 - want_l).abs() < 1.0e-9 && (r.1 - want_t).abs() < 1.0e-9, "origin mismatch at (\{off}, \{up})")
+    debug_assert(((r.2 - r.0) - want_w).abs() < 1.0e-9 && ((r.3 - r.1) - want_h).abs() < 1.0e-9, "size mismatch at (\{off}, \{up})")
+    debug_assert(arc_rect_has(r, (r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5), "center inside rect")
+    debug_assert(!arc_rect_has(r, r.0 - 0.1, (r.1 + r.3) * 0.5) && !arc_rect_has(r, (r.0 + r.2) * 0.5, r.3 + 0.1), "outside rejected")
+  }
+}
+
+test "deck: mid-return vertical hit-testing tracks lifted card rect and excludes exposed card below" {
+  // Case 1: slow lift B by 120pt (< 138.75pt), pause and release; ~50ms later re-touch (196, 665) on A below B and swipe up 180pt -> B must NOT close
+  let r1 = family_rig(w=393.0, h=852.0, at=1)
+  family_open(r1.t, r1.state, "https://private.example.com/a", "Private A", incognito=true)
+  family_open(r1.t, r1.state, "https://private.example.com/b", "Private B", incognito=true)
+  family_open(r1.t, r1.state, "https://private.example.com/c", "Private C", incognito=true)
+  r1.state.select_shell_tab(1)
+  r1.rest()
+  r1.card(2)
+  debug_assert(r1.state.manager.v.incognito_tabs.length() == 3 && r1.middle() == 2, "three incognito tabs, B centered")
+  r1.t.touch(0, 196.0, 420.0)
+  for i in 1..=12 {
+    r1.t.touch(1, 196.0, 420.0 - 10.0 * i.to_double())
+    r1.t.frame()
+  }
+  for _ in 0..<4 {
+    r1.t.touch(1, 196.0, 300.0)
+    r1.t.frame()
+  }
+  r1.t.touch(2, 196.0, 300.0)
+  for _ in 0..<3 { r1.t.frame() }
+  debug_assert(r1.state.manager.v.incognito_tabs.length() == 3, "slow 120pt lift release must not close B")
+  r1.t.touch(0, 196.0, 665.0)
+  for i in 1..=8 {
+    r1.t.touch(1, 196.0, 665.0 - 22.5 * i.to_double())
+    r1.t.frame()
+  }
+  r1.t.touch(2, 196.0, 485.0)
+  r1.rest()
+  debug_assert(r1.state.manager.v.incognito_tabs.length() == 3, "swipe at (196, 665) on exposed A below returning B must not close B: left=\{r1.state.manager.v.incognito_tabs.length()}")
+  r1.t.dispose()
+
+  // Case 2: same 120pt lift release; ~50ms later re-touch (196, 550) on still-visible B and swipe up 180pt -> B MUST close
+  let r2 = family_rig(w=393.0, h=852.0, at=1)
+  family_open(r2.t, r2.state, "https://private.example.com/a", "Private A", incognito=true)
+  family_open(r2.t, r2.state, "https://private.example.com/b", "Private B", incognito=true)
+  family_open(r2.t, r2.state, "https://private.example.com/c", "Private C", incognito=true)
+  r2.state.select_shell_tab(1)
+  r2.rest()
+  r2.card(2)
+  r2.t.touch(0, 196.0, 420.0)
+  for i in 1..=12 {
+    r2.t.touch(1, 196.0, 420.0 - 10.0 * i.to_double())
+    r2.t.frame()
+  }
+  for _ in 0..<4 {
+    r2.t.touch(1, 196.0, 300.0)
+    r2.t.frame()
+  }
+  r2.t.touch(2, 196.0, 300.0)
+  for _ in 0..<3 { r2.t.frame() }
+  debug_assert(r2.state.manager.v.incognito_tabs.length() == 3, "slow 120pt lift release must not close B before re-grab")
+  r2.t.touch(0, 196.0, 550.0)
+  for i in 1..=8 {
+    r2.t.touch(1, 196.0, 550.0 - 22.5 * i.to_double())
+    r2.t.frame()
+  }
+  r2.t.touch(2, 196.0, 370.0)
+  r2.rest()
+  debug_assert(r2.state.manager.v.incognito_tabs.length() == 2, "swipe at (196, 550) on visible returning B must close B: left=\{r2.state.manager.v.incognito_tabs.length()}")
+  r2.t.dispose()
+}

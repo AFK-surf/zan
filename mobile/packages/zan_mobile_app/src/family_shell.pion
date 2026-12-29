@@ -418,7 +418,11 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
         }
       },
     )
-    let _ = mobile_ui::ToastOverlay(host, host=s.toasts)
+    // (over the bar at the foot, clear of the deck's heads and near the thumb that closed a tab; over the search's
+    // panel while that stands at the foot instead, never on what it answers)
+    let _ = mobile_ui::ToastOverlay(host, host=s.toasts, place=.Foot, foot_inset=fn() {
+      if s.on_search() && (app.shell_tab.get() == 0 || s.beside.get()) { family_panel_h } else { family_bar_tall(host, false) }
+    })
   })
 }
 

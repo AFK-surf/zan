@@ -1,0 +1,592 @@
+///| The tabs of the open Space as a deck of cards: one in the middle, the next over its right edge, the ones before under
+///| its left. They stand in a strip that scrolls across, a step a card: a finger across turns it, a flick as far as it
+///| goes, and it rests on a card; a finger up carries the middle one and, far or fast enough, closes it.
+
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///| How many cards are made before the one in the middle and after it: six at most, however many tabs there are.
+let arc_cards_before : Int = 3
+let arc_cards_after : Int = 2
+///| How far up, of its height, a card let go of is closed; and how fast (points a ms) a flick up closes it from lower.
+let arc_close_at : Double = 0.25
+let arc_close_fast : Double = 0.6
+///| How far, of a card's width, the strip scrolls from one card to the next.
+let arc_card_step : Double = 0.894
+///| How far up a card is carried before what stands over the deck's head (the Spaces' row, the close key) is out of its
+///| way; and how long (ms) a card closed takes to go.
+let arc_lift_clear : Double = 12.0
+let arc_leave_ms : Double = 180.0
+///| How many cards away a tab that comes may be for the deck to turn to it: further, the deck stands at it at once.
+let arc_turn_far : Int = 2
+
+struct ArcExiting {
+  id : String
+  mut at : Int
+  up : Double
+  go : motion::NodeWay
+  tab : Option[mobile_core::MobileTab]
+}
+
+struct ArcDeck {
+  // (the strip the cards stand in, how far it is scrolled from a card to the next, and which of them it is scrolled to)
+  scroll : view::Scroll
+  step : signals::Signal[Double]
+  at : signals::Signal[Int]
+  // (how far, in cards, the deck is drawn from where it is scrolled: a turn not the hand's sets out from where it was)
+  slide : motion::NodeWay
+  // (how far up, in points, the card `lifted` is carried; and the release offset handed to a card just closed by a lift)
+  lift : motion::NodeWay
+  lifted : signals::Signal[String]
+  closed_up : signals::Ref[(String, Double)]
+  // (the room, in cards, the cards `gap_in` (from, before) keep open: what a closed card leaves, what one come back takes)
+  gap : motion::NodeWay
+  gap_in : signals::Signal[(Int, Int)]
+}
+
+///| A Space's deck, its own from where it is scrolled to the card it is closing; `lift` is the page's, which stands by it.
+fn ArcDeck::new(lift : motion::NodeWay) -> ArcDeck {
+  ArcDeck::{ scroll: view::Scroll::across(), step: signals::signal(0.0), at: signals::signal(0), slide: motion::NodeWay::new(0.0), lift, lifted: signals::signal(""), closed_up: signals::ref_new(("", 0.0)), gap: motion::NodeWay::new(0.0), gap_in: signals::signal((0, 0)) }
+}
+
+///| How far the strip is drawn scrolled, what shows of it past an end with it: followed.
+fn ArcDeck::drawn(self : ArcDeck) -> Double { self.scroll.drawn_now() - self.scroll.past_drawn_now() }
+
+///| How much room, in cards, the card at `at` keeps open before it as `v` is drawn: followed.
+fn ArcDeck::room(self : ArcDeck, v : view::View, at : Int) -> Double {
+  let (from, before) = self.gap_in.get()
+  if at >= from && at < before { self.gap.shown(v) } else { 0.0 }
+}
+
+///| How far from the middle, in cards, the card at `at` is drawn as `v` is: followed. `gone`: a card closed, on its way
+///| out from where it stood.
+fn ArcDeck::off(self : ArcDeck, v : view::View, at : Int, gone~ : Bool = false) -> Double {
+  let step = self.step.get()
+  at.to_double() - (if step > 0.0 { self.drawn() / step } else { 0.0 }) + self.slide.shown(v) + (if gone { 0.0 } else { self.room(v, at) })
+}
+
+///| Untracked gap room matching `ArcDeck::room`, evaluated at time `now`.
+fn ArcDeck::room_at(self : ArcDeck, now : Double, at : Int) -> Double {
+  let (from, before) = self.gap_in.untracked()
+  if at >= from && at < before { self.gap.value_at(now) } else { 0.0 }
+}
+
+///| Untracked card offset matching `ArcDeck::off`, evaluated at time `now` for pointer hit-testing.
+fn ArcDeck::off_at(self : ArcDeck, now : Double, at : Int) -> Double {
+  let step = self.step.untracked()
+  let drawn = signals::untracked(fn() { self.drawn() })
+  at.to_double() - (if step > 0.0 { drawn / step } else { 0.0 }) + self.slide.value_at(now) + self.room_at(now, at)
+}
+
+///| How much is seen (`0 … 1`) of what stands over the deck's head while a card is carried up, as `v` is drawn.
+fn arc_head_seen(lift : motion::NodeWay, v : view::View) -> Double { (1.0 + lift.shown(v) / arc_lift_clear).max(0.0).min(1.0) }
+
+///| Where the deck's cards stand in a room `w` by `h` whose head is `top` down: the left edge, top, width and height of
+///| the one in the middle. A card has the shape of the page it is of: a phone's held upright, the room's own on its side.
+fn arc_card_room(w : Double, h : Double, top : Double) -> (Double, Double, Double, Double) {
+  let tall = (h - mobile_tokens::sp_28 - top).min(555.0).max(120.0)
+  let wide = (tall * (if w > h { w / h } else { 0.4414 })).min(w * 0.72)
+  (w * 0.211, top, wide, tall)
+}
+
+///| How far across, in its own widths, a card `d` places from the middle is drawn: a step to the right, under the middle
+///| one's left edge to the left, the ones before that showing an edge each, converging to the -2.5 boundary so a slow
+///| drag past a half-step never pops the furthest edge. From under the middle one it comes out as fast as the strip goes
+///| by the time it is the middle one: no card changes its pace at a stroke, however fast the flick.
+fn arc_card_x(d : Double) -> Double {
+  if d >= 0.0 { return d * arc_card_step }
+  let c = d.max(-2.5)
+  let u = (c + 1.0).max(0.0)
+  -0.29 + (c + 1.0) * 0.045 + u * u * u * (0.131 + 0.114 * u)
+}
+
+///| How much of a card `d` places from the middle is seen before it leaves the left end of the window: 1 inside, fading
+///| smoothly to 0 across [-2.5, -3.5] so unmounting the furthest card is invisible.
+fn arc_card_edge_alpha(d : Double) -> Double { (3.5 + d).max(0.0).min(1.0) }
+
+///| The right edge of the middle card's uncovered vertical-lift hit zone: clipped to the next card's left edge when one
+///| lies over it.
+fn arc_card_lift_right(cx : Double, w : Double, has_next : Bool) -> Double {
+  cx + w * (if has_next { arc_card_step } else { 1.0 })
+}
+
+///| How deep under the middle one a card `d` places from it lies: 0 on it and after it, 1 a card before, 2 at most.
+fn arc_card_under(d : Double) -> Double { (-d).max(0.0).min(2.0) }
+
+///| How large a card `off` places from the middle is drawn: 1 on it and after it, scaling slightly down under its left.
+fn arc_card_scale(off : Double) -> Double { 1.0 - 0.03 * arc_card_under(off) }
+
+///| The drawn 2D bounding box `(left, top, right, bottom)` in the viewport of a card at offset `off` and lift `up`
+///| after centered `arc_card_scale`.
+fn arc_card_rect(cx : Double, cy : Double, w : Double, h : Double, head : Double, off : Double, up : Double) -> (Double, Double, Double, Double) {
+  let sc = arc_card_scale(off)
+  let full_h = h + head
+  let base_l = cx + arc_card_x(off) * w
+  let base_t = cy - head + up
+  let inset_x = w * (1.0 - sc) * 0.5
+  let inset_y = full_h * (1.0 - sc) * 0.5
+  (base_l + inset_x, base_t + inset_y, base_l + w - inset_x, base_t + full_h - inset_y)
+}
+
+///| Whether point `(x, y)` lies inside `(left, top, right, bottom)`.
+fn arc_rect_has(r : (Double, Double, Double, Double), x : Double, y : Double) -> Bool {
+  x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
+}
+
+///| Which of `n` tabs are made as cards round the one at `at`.
+fn arc_cards_made(n : Int, at : Int) -> (Int, Int) {
+  let from = (at - arc_cards_before).max(0)
+  (from, (at + arc_cards_after + 1).min(n).max(from))
+}
+
+///| The active cards of `all` from `from` to `to` that stand round the one at `at` while `exiting_count` cards are still
+///| leaving: six at most including those leaving, the center card `at` always first, then the nearest (preferring cards
+///| already mounted on ties).
+fn arc_cards_kept(all : Array[String], from : Int, to : Int, at : Int, made : Array[String], exiting_count : Int) -> Array[(String, Int)] {
+  let budget = (arc_cards_before + arc_cards_after + 1 - exiting_count).max(0)
+  if budget == 0 { return [] }
+  let picks : Array[Int] = []
+  for i in from..<to { picks.push(i) }
+  while picks.length() > budget {
+    let mut drop = -1
+    for k in 0..<picks.length() {
+      let idx = picks[k]
+      if idx == at { continue }
+      if drop < 0 {
+        drop = k
+      } else {
+        let d_k = (idx - at).abs()
+        let d_d = (picks[drop] - at).abs()
+        let k_new = !made.contains(all[idx])
+        let d_new = !made.contains(all[picks[drop]])
+        if d_k > d_d || (d_k == d_d && k_new && !d_new) || (d_k == d_d && k_new == d_new && k > drop) {
+          drop = k
+        }
+      }
+    }
+    if drop < 0 { break }
+    let _ = picks.remove(drop)
+  }
+  let out : Array[(String, Int)] = []
+  for idx in picks { out.push((all[idx], idx)) }
+  out
+}
+
+///| Whether a card `tall`, let go of `up` (points, negative upward) at `vy` (points a ms), is closed: a quarter of its
+///| height up or more, or flicked up faster than a flick is.
+fn arc_card_closes(up : Double, vy : Double, tall : Double) -> Bool { up <= -arc_close_at * tall || vy < -arc_close_fast }
+
+///| Which of `n` cards a strip scrolled `x`, a step `step`, has in the middle.
+fn arc_card_at(x : Double, step : Double, n : Int) -> Int {
+  if step <= 0.0 { 0 } else { (x / step + 0.5).floor().to_int().min(n - 1).max(0) }
+}
+
+///| What made `now` of `before`: one tab gone (-1) or one come (1), and where; anything else (0), another Space's tabs.
+fn arc_cards_turned(before : Array[String], now : Array[String]) -> (Int, Int) {
+  let d = now.length() - before.length()
+  if d != 1 && d != -1 { return (0, 0) }
+  let (less, more) = if d == 1 { (before, now) } else { (now, before) }
+  let mut k = 0
+  while k < less.length() && less[k] == more[k] { k += 1 }
+  for i in k..<less.length() { if less[i] != more[i + 1] { return (0, 0) } }
+  (d, k)
+}
+
+#render_thread
+fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Double, foot : () -> Double) -> Unit {
+  let ids = room.memo(fn() { family_ids(s.tabs_here(), fn(t) { t.id }) })
+  let tabs = room.keyed_by(fn() { s.tabs_here() }, fn(t) { t.id })
+  let size = fn() { match room.laid_size_told() { Some(x) => x; None => (room.window_w(), room.window_h()) } }
+  let place = room.memo(fn() { let (w, h) = size(); arc_card_room(w, h - foot(), top()) })
+  let sc = deck.scroll
+  let made : signals::Ref[Array[String]] = signals::ref_new([])
+  let exiting : signals::Ref[Array[ArcExiting]] = signals::ref_new([])
+  let exiting_rev = signals::signal(0)
+  let _ = room.owns(fn() {
+    deck.slide.stop()
+    deck.gap.stop()
+    for ex in exiting.v { ex.go.stop() }
+    exiting.v.clear()
+    // (the Spaces' row back in sight, whatever card was on its way up as the deck went)
+    deck.lift.stop()
+    deck.lift.put(0.0)
+    // (the strip says where it rests by the deck no longer: that held the deck for as long as the strip was held)
+    let _ = sc.settle_to(fn(to : Double, _v : Double) -> Double { to })
+  })
+  // (a room of another size, its step another: the same card in the middle of it)
+  room.reacts(fn() { place().2 * arc_card_step }, fn(st) {
+    let known = deck.step.untracked() > 0.0
+    deck.step.set(st)
+    if known { sc.put(deck.at.untracked().to_double() * st) }
+  })
+  let step = fn() { deck.step.untracked() }
+  let mid = fn(n : Int) { signals::untracked(fn() { arc_card_at(sc.drawn_now(), step(), n) }) }
+  room.reacts(fn() { arc_card_at(sc.drawn_now(), deck.step.get(), ids().length()) }, fn(i) { deck.at.set(i) })
+  // (card `i` in the middle, come there from where the deck is drawn now)
+  let turn_to = fn(i : Int) {
+    let st = step()
+    let from = signals::untracked(fn() { sc.drawn_now() }) / st - deck.slide.value_at(room.cause_at())
+    sc.put(i.to_double() * st)
+    deck.slide.put(i.to_double() - from)
+    mobile_tokens::go_way(deck.slide, room, 0.0, mobile_tokens::m_fling, reach=st)
+  }
+  // (card `i` in the middle at once, whatever was on its way or in the hand: nothing turned, opened or carried)
+  let stand_at = fn(i : Int) {
+    sc.put(i.to_double() * step())
+    deck.slide.put(0.0)
+    deck.gap.put(0.0)
+    deck.lifted.set("")
+    deck.lift.put(0.0)
+  }
+  // (the open tab in the middle as the page comes and once the strip is laid out: before that it goes nowhere)
+  room.reacts(fn() { (s.app.shell_tab.get() == 1, room.laid_size_told() is Some(_)) }, fn(_now) {
+    let i = signals::untracked(fn() { match s.app.active_tab_id() { Some(id) => ids().index_of(id).unwrap_or(-1); None => -1 } })
+    // (a Space with no tab of its own has no card to stand in the middle)
+    if i >= 0 { stand_at(i) }
+  })
+  // (a tab gone leaves its room to the ones beside it, one come back takes it from them: neither jumps)
+  let was : signals::Ref[Array[String]] = signals::ref_new(signals::untracked(ids))
+  let prev_tabs : signals::Ref[Array[mobile_core::MobileTab]] = signals::ref_new(signals::untracked(fn() { s.tabs_here() }))
+  room.reacts(ids, fn(now) {
+    let before = was.v
+    was.v = now
+    let old_tabs = prev_tabs.v
+    prev_tabs.v = signals::untracked(fn() { s.tabs_here() })
+    let st = step()
+    let at = mid(before.length())
+    let open = fn(from : Int, to : Int, by : Double) {
+      deck.gap_in.set((from, to))
+      deck.gap.put(by)
+      mobile_tokens::go_way(deck.gap, room, 0.0, mobile_tokens::m_move, reach=st)
+    }
+    let prune_exiting = fn(limit : Int) {
+      let live : Array[ArcExiting] = []
+      for ex in exiting.v { if ex.go.goes_at(room.cause_at()) { live.push(ex) } else { ex.go.stop() } }
+      while live.length() > limit {
+        let old = live.remove(0)
+        old.go.stop()
+      }
+      exiting.v = live
+    }
+    match arc_cards_turned(before, now) {
+      (-1, k) => {
+        let closed_id = before[k]
+        if k < at {
+          for ex in exiting.v { if ex.at > k { ex.at = ex.at - 1 } }
+        }
+        let release_up = if deck.closed_up.v.0 == closed_id {
+          let u = deck.closed_up.v.1
+          deck.closed_up.v = ("", 0.0)
+          u
+        } else if deck.lifted.untracked() == closed_id {
+          let u = deck.lift.value_at(room.cause_at())
+          deck.lifted.set("")
+          u
+        } else {
+          0.0
+        }
+        if made.v.contains(closed_id) && !signals::untracked(ui::reduced_motion) {
+          let mut closed_tab : Option[mobile_core::MobileTab] = None
+          for t in old_tabs { if t.id == closed_id { closed_tab = Some(t); break } }
+          let go = motion::NodeWay::new(0.0)
+          go.go_ms(room, 1.0, arc_leave_ms, ease=.Linear)
+          exiting.v.push(ArcExiting::{ id: closed_id, at: k, up: release_up, go, tab: closed_tab })
+          let max_exit = if now.length() > 0 { arc_cards_before + arc_cards_after } else { arc_cards_before + arc_cards_after + 1 }
+          prune_exiting(max_exit)
+          exiting_rev.set(exiting_rev.untracked() + 1)
+        }
+        if k >= now.length() {
+          turn_to((now.length() - 1).min(at).max(0))
+        } else if k < at {
+          sc.put((at - 1).to_double() * st)
+          open(0, k, -1.0)
+        } else {
+          open(k, now.length(), 1.0)
+        }
+      }
+      (1, k) => {
+        // (unconditionally cancel any in-progress lift gesture when a tab is restored)
+        deck.lifted.set("")
+        deck.lift.stop()
+        deck.lift.put(0.0)
+        let kept : Array[ArcExiting] = []
+        let mut changed = false
+        for ex in exiting.v {
+          if ex.id == now[k] {
+            ex.go.stop()
+            changed = true
+          } else {
+            if ex.at >= k { ex.at = ex.at + 1 }
+            kept.push(ex)
+          }
+        }
+        if changed {
+          exiting.v = kept
+          exiting_rev.set(exiting_rev.untracked() + 1)
+        }
+        let old_after = if k <= at { at + 1 } else { at }
+        let (w_from, w_to) = arc_cards_made(now.length(), k)
+        let can_turn = (k - at).abs() <= arc_turn_far && old_after >= w_from && old_after < w_to
+        if !can_turn {
+          stand_at(k)
+        } else {
+          open(k + 1, now.length(), -1.0)
+          turn_to(k)
+        }
+      }
+      _ => {
+        if exiting.v.length() > 0 {
+          for ex in exiting.v { ex.go.stop() }
+          exiting.v.clear()
+          exiting_rev.set(exiting_rev.untracked() + 1)
+        }
+        if at >= now.length() && now.length() > 0 { sc.put((now.length() - 1).to_double() * st) }
+      }
+    }
+  }, at_start=false)
+  // (the hand lets go: it rests on the card nearest where it would have come to rest)
+  let _ = sc.settle_to(fn(predicted : Double, _v : Double) -> Double {
+    let to = arc_card_at(predicted, step(), signals::untracked(ids).length()).to_double() * step()
+    if signals::untracked(ui::reduced_motion) { sc.put(to) }
+    to
+  })
+  let port = room.box(fn(port) {
+    let _ = port.fill().scrolls(sc, fn(row) {
+      let _ = row.box(fn(strip) {
+        let _ = strip.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(size().0 + (ids().length() - 1).max(0).to_double() * place().2 * arc_card_step) })).height(view::Live::By(fn() { Some(size().1) }))
+        // (active window + still-exiting cards: strictly <= 6 at every frame, center card always mounted)
+        strip.each(fn() {
+          let _ = exiting_rev.get()
+          let all = ids()
+          let live_ex : Array[ArcExiting] = []
+          for ex in exiting.v {
+            if ex.go.goes(room) { live_ex.push(ex) } else { ex.go.stop() }
+          }
+          let max_exit = if all.length() > 0 { arc_cards_before + arc_cards_after } else { arc_cards_before + arc_cards_after + 1 }
+          while live_ex.length() > max_exit {
+            let old = live_ex.remove(0)
+            old.go.stop()
+          }
+          exiting.v = live_ex
+          let at = deck.at.get().min((all.length() - 1).max(0))
+          let (from, to) = arc_cards_made(all.length(), at)
+          let active = arc_cards_kept(all, from, to, at, made.v, live_ex.length())
+          let out : Array[(String, Int, Bool)] = []
+          let emitted : Array[Bool] = []
+          for _ in 0..<live_ex.length() { emitted.push(false) }
+          for item in active {
+            for j in 0..<live_ex.length() {
+              if !emitted[j] && live_ex[j].at <= item.1 {
+                out.push((live_ex[j].id, live_ex[j].at, true))
+                emitted[j] = true
+              }
+            }
+            out.push((item.0, item.1, false))
+          }
+          for j in 0..<live_ex.length() {
+            if !emitted[j] { out.push((live_ex[j].id, live_ex[j].at, true)) }
+          }
+          out
+        }, fn(card) { card.0 }, fn(slot, card) {
+          let id = card.untracked().0
+          made.v.push(id)
+          let _ = slot.owns(fn() {
+            match made.v.index_of(id) {
+              Some(idx) => { let _ = made.v.remove(idx) }
+              None => ()
+            }
+          })
+          let at = fn() { card.get().1 }
+          let leaving = fn() { card.get().2 }
+          let find_exit = fn() -> Option[ArcExiting] {
+            for ex in exiting.v { if ex.id == id { return Some(ex) } }
+            None
+          }
+          let going = fn() -> Double {
+            if leaving() {
+              match find_exit() { Some(ex) => ex.go.shown(slot); None => 1.0 }
+            } else { 0.0 }
+          }
+          let lift_up = fn() -> Double {
+            if leaving() {
+              match find_exit() { Some(ex) => ex.up; None => 0.0 }
+            } else if deck.lifted.get() == id {
+              deck.lift.shown(slot)
+            } else { 0.0 }
+          }
+          // (its tab as last known: a card closed says what it said as it goes)
+          let kept : signals::Ref[Option[mobile_core::MobileTab]] = signals::ref_new(None)
+          let tab = fn() {
+            if tabs.get(id) is Some(t) {
+              kept.v = Some(t)
+            } else if kept.v is None {
+              match find_exit() { Some(ex) => if ex.tab is Some(t) { kept.v = Some(t) }; None => () }
+            }
+            kept.v
+          }
+          arc_card(slot, s, deck, id, at, leaving, going, lift_up, tab, place, fn() { if deck.at.untracked() == at() { s.select(id) } else { turn_to(at()) } })
+        })
+        arc_cards_lift(strip, s, deck, ids, place)
+      })
+    }, slop=ui::touch_slop(), fill=false, fades=false)
+  })
+  mobile_ui::said_group(port, fn() { "Tabs" })
+  // (a key over the middle card's head that closes it, for who swipes nothing)
+  let _ = room.box(fn(head) {
+    let _ = head.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .margin(view::Live::By(fn() { let (x, y, w, _) = place(); (x + w * arc_card_step - mobile_tokens::round_btn, y - mobile_tokens::round_btn + mobile_tokens::sp_6, 0.0, 0.0) }))
+    .alpha(view::Live::By(fn() { (1.0 - 8.0 * deck.off(head, deck.at.get()).abs()).max(0.0).min(arc_head_seen(deck.lift, head)) }))
+    let _ = mobile_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "Close tab \{deck.at.get() + 1}" }, kind=.Plain, glyph=mobile_tokens::g_16, on_press=fn() {
+      let all = s.tabs_here()
+      let i = deck.at.get()
+      if i < all.length() { view::transition(fn() { s.close_tab(all[i]) }) }
+    })
+  })
+}
+
+///| A tab's card: its site's mark over its head, its face with no picture of the page: a letter, its title, its site.
+#render_thread
+fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at : () -> Int, leaving : () -> Bool, going : () -> Double, lift_up : () -> Double, tab : () -> Option[mobile_core::MobileTab], place : () -> (Double, Double, Double, Double), on_press : () -> Unit) -> Unit {
+  let _ = id
+  let site = slot.memo(fn() { match tab() { Some(t) => family_host(t.url); None => "" } })
+  let title = fn() { match tab() { Some(t) if t.title != "" && t.title != t.url => t.title; Some(_) => site(); None => "" } }
+  let head = mobile_tokens::sp_32
+  let step = fn() { place().2 * arc_card_step }
+  let off = slot.memo(fn() { deck.off(slot, at(), gone=leaving()) })
+  // (where the strip has it, but under the middle one's left edge once it is past it; up as the hand carries it, and a
+  // little on as it is closed from there)
+  let _ = slot.over(view::Live::By(fn() { true }), edges=(Some(0.0), Some(0.0), None, None))
+  .points(view::Live::By(fn() { !leaving() }))
+  .presses(view::Live::By(fn() { !leaving() }))
+  .margin(view::Live::By(fn() { let (x, y, _, _) = place(); (x + at().to_double() * step(), y - head, 0.0, 0.0) }))
+  .width(view::Live::By(fn() { Some(place().2) })).height(view::Live::By(fn() { Some(place().3 + head) }))
+  .offset(view::Live::By(fn() {
+    let up = lift_up()
+    (arc_card_x(off()) * place().2 - at().to_double() * step() + deck.drawn(), up + going() * 0.4 * (up + arc_lift_clear).min(0.0))
+  }))
+  .alpha(view::Live::By(fn() { (1.0 - going()) * arc_card_edge_alpha(off()) }))
+  let _ = slot.scale(view::Live::By(fn() { arc_card_scale(off()) }))
+  let _ = slot.box(fn(mark) {
+    let _ = mark.height(view::Live::Is(Some(head))).row(view::Live::Is(true)).align_items(view::Along::Middle).points(view::Live::Is(false))
+    // (a card closed takes its head with it at once: the one that takes its place says its own there)
+    .alpha(view::Live::By(fn() { if leaving() { 0.0 } else { (2.0 - arc_card_under(off())).min(1.0) } }))
+    let _ = mobile_ui::Surface(mark, kind=.Pill, radius=.R(mobile_tokens::sp_4), children=fn(box) {
+      let _ = box.fixed(18.0, 18.0).center().hides(view::Live::Is(true))
+      let _ = family_text(box, fn() { family_letter(site()) }, .Caption1)
+    })
+    // (its title beside its mark while it is the middle one: never as wide as a step, so two never meet)
+    let _ = mobile_ui::Label(mark, text=title, style=.Subheadline, weight=mobile_tokens::w_medium, lines=.One).margin(view::Live::Is((mobile_tokens::sp_8, 0.0, 0.0, 0.0)))
+    .max_width(view::Live::By(fn() { Some(step() - mobile_tokens::round_btn - mobile_tokens::sp_32) })).alpha(view::Live::By(fn() {
+      // (nor while it makes room for a card come back, which stands where it stood)
+      (1.0 - 2.0 * off().abs() - 2.0 * deck.room(mark, at()).abs()).max(0.0)
+    }))
+  })
+  let _ = mobile_ui::Pressable(slot, label=fn() { "Tab \{at() + 1}, " + title() }, description=site, selected=fn() { deck.at.get() == at() }, on_press=fn() { if !signals::untracked(leaving) { on_press() } }, children=fn(press) {
+    let _ = press.grow(view::Live::Is(1.0))
+    let _ = mobile_ui::Surface(press, kind=.Raised, radius=.R(mobile_tokens::r_l), clips=true, fill_by=fn() {
+      let th = mobile_tokens::theme(press)
+      mobile_tokens::lerp_color(mobile_tokens::lerp_color(mobile_ui::surface_fill(th, .Raised), th.accent, 0.08), 0x000000FFL, 0.09 * arc_card_under(off()))
+    }, children=fn(face) {
+      let _ = face.fills_across(view::Live::Is(true)).height(view::Live::By(fn() { Some(place().3) }))
+      // (what a card under the middle one says is cut by it: it says nothing till it is on top, and nothing a third of
+      // its way out, carried however far up over the head of the one that takes its place. Its words keep clear of
+      // where the next card lies over it; on a card wider than tall they stand beside its letter)
+      face.switch_by(fn() { let (_, _, w, h) = place(); w > h }, fn(body, flat) {
+        let _ = body.fill().center().row(view::Live::Is(flat)).gap(view::Live::Is(mobile_tokens::sp_16)).alpha(view::Live::By(fn() { (1.0 - arc_card_under(off()).min(1.0)) * (1.0 - 3.0 * going()).max(0.0) }))
+        .padding(view::Live::By(fn() { let x = place().2 * (1.0 - arc_card_step) + mobile_tokens::sp_8; (x, mobile_tokens::sp_16, x, mobile_tokens::sp_16) }))
+        let _ = mobile_ui::Surface(body, kind=.Pill, radius=.R(mobile_tokens::r_m), children=fn(box) {
+          let _ = box.fixed(64.0, 64.0).center().hides(view::Live::Is(true))
+          let _ = family_text(box, fn() { family_letter(site()) }, .Title1)
+        })
+        let _ = body.box(fn(words) {
+          let _ = words.shrink(view::Live::Is(1.0)).gap(view::Live::Is(mobile_tokens::sp_8)).fills_across(view::Live::Is(!flat))
+          let _ = mobile_ui::Label(words, text=title, style=.Headline, centered=!flat, lines=.Max(2))
+          let _ = family_text(words, site, .Footnote, ink=.Secondary, centered=!flat)
+        })
+      })
+    })
+  })
+}
+
+///| A finger going up on the middle card carries it and, far or fast enough as it lets go, closes it: the card goes on
+///| from where it was let go, and what it was carried over comes back once it is gone. One that went down beside the
+///| middle card's place carries nothing.
+#render_thread
+fn arc_cards_lift(strip : view::View, s : FamilyState, deck : ArcDeck, ids : () -> Array[String], place : () -> (Double, Double, Double, Double)) -> Unit {
+  // (where the finger was as it took the card, how far up the card was then, and which card id Down locked onto)
+  let grab = signals::ref_new((0.0, 0.0))
+  let held_id = signals::ref_new("")
+  let home = fn(after : Double) { mobile_tokens::go_way(deck.lift, strip, 0.0, mobile_tokens::spring_of(1.0, mobile_tokens::snap_response, threshold=0.25, delay=after), reach=1.0) }
+  // (the middle card's uncovered 2D drawn rect in the viewport at `now`, occluded by any higher mounted card over it)
+  let hit_card = fn(x : Double, y : Double, now : Double) -> Option[String] {
+    let all = signals::untracked(ids)
+    if all.length() == 0 { return None }
+    let (cx, cy, w, h) = signals::untracked(place)
+    let head = mobile_tokens::sp_32
+    let at = deck.at.untracked().min(all.length() - 1).max(0)
+    let id = all[at]
+    let lift_of = fn(cid : String) -> Double {
+      if deck.lifted.untracked() == cid { deck.lift.value_at(now) } else { 0.0 }
+    }
+    let sx = x - signals::untracked(fn() { deck.drawn() })
+    let mid = arc_card_rect(cx, cy, w, h, head, deck.off_at(now, at), lift_of(id))
+    if !arc_rect_has(mid, sx, y) { return None }
+    let end = (at + arc_cards_after + 1).min(all.length())
+    for j in (at + 1)..<end {
+      if arc_rect_has(arc_card_rect(cx, cy, w, h, head, deck.off_at(now, j), lift_of(all[j])), sx, y) {
+        return None
+      }
+    }
+    Some(id)
+  }
+  let on_card = fn(x : Double, y : Double) -> Bool { hit_card(x, y, strip.cause_at()) is Some(_) }
+  let _ = strip.claims(fn(dx : Double, dy : Double) -> Bool { dy.abs() > ui::touch_slop() && dy.abs() > dx.abs() }, from=on_card).on_drag(fn(d : view::Drag) {
+    match d.kind {
+      view::DragIs::Down => {
+        match hit_card(d.x, d.y, d.at) {
+          Some(id) => {
+            let up = if deck.lifted.untracked() == id { deck.lift.value_at(d.at) } else { 0.0 }
+            held_id.v = id
+            grab.v = (d.wy, up)
+            deck.lifted.set(id)
+            deck.lift.put(up)
+          }
+          None => held_id.v = ""
+        }
+      }
+      // (the card it took stood elsewhere at once meanwhile, or Down missed the uncovered card: it carries none)
+      view::DragIs::Moved => {
+        if held_id.v == "" || deck.lifted.untracked() != held_id.v { return }
+        deck.lift.put((grab.v.1 + d.wy - grab.v.0).min(0.0))
+      }
+      view::DragIs::Up => {
+        let id = held_id.v
+        held_id.v = ""
+        if id == "" || deck.lifted.untracked() != id { return }
+        let up = deck.lift.value_at(d.at)
+        match family_tab_by(signals::untracked(fn() { s.tabs_here() }), id) {
+          Some(t) if arc_card_closes(up, d.vy(), signals::untracked(place).3) => {
+            deck.closed_up.v = (t.id, up)
+            deck.lifted.set("")
+            deck.lift.put(up)
+            view::transition(fn() { s.close_tab(t) })
+            home(arc_leave_ms)
+          }
+          _ => home(0.0)
+        }
+      }
+      view::DragIs::Off => {
+        let id = held_id.v
+        held_id.v = ""
+        if id == "" || deck.lifted.untracked() != id { return }
+        home(0.0)
+      }
+    }
+  })
+}

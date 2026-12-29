@@ -12,6 +12,7 @@ collections = { workspace = true }
 invar_icons = { workspace = true }
 headless_core = { workspace = true }
 hostapi = { workspace = true }
+motion = { workspace = true }
 nav = { workspace = true }
 paint = { workspace = true }
 signals = { workspace = true }
