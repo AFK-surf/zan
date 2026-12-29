@@ -291,6 +291,12 @@ inline bool ShouldSendForgetOnTabDelete(bool pin_removed) {
   return !pin_removed;
 }
 
+inline bool MatchesUndoReceiptStamp(
+    const std::optional<PinTombstoneStamp>& cur,
+    const PinTombstoneStamp& expected) {
+  return cur.has_value() && *cur == expected;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_PIN_ADAPTER_POLICY_H_

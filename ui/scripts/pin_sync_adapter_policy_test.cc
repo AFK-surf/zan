@@ -7,7 +7,9 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +17,7 @@
 
 #include "chrome/browser/ui/zan/zan_pin_adapter_policy.h"
 #include "chrome/browser/ui/zan/zan_pin_reconciler.h"
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 
 #define CHECK(expr)                                                          \
   do {                                                                       \
@@ -394,12 +397,41 @@ void TestReconcilerAndUndoTrackerInterleavings() {
   }
 }
 
+void TestMatchesUndoReceiptStamp() {
+  const PinTombstoneStamp t1{100.0, 10.0};
+  const PinTombstoneStamp t2{200.0, 20.0};
+  CHECK(zan::MatchesUndoReceiptStamp(t1, t1));
+  // Cleared receipt returns false.
+  CHECK(!zan::MatchesUndoReceiptStamp(std::nullopt, t1));
+  // Replaced by newer tombstone T2 returns false.
+  CHECK(!zan::MatchesUndoReceiptStamp(t2, t1));
+  // Evicted by the 32-entry bounded receipt ring returns false.
+  std::map<std::string, PinTombstoneStamp> receipts;
+  std::deque<std::string> order;
+  receipts["k0"] = t1;
+  (void)zan::RecordBoundedPinSnapshot(order, "k0");
+  for (int i = 1; i <= 32; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    receipts[key] = PinTombstoneStamp{100.0 + i, 0.0};
+    for (const std::string& evicted :
+         zan::RecordBoundedPinSnapshot(order, key)) {
+      receipts.erase(evicted);
+    }
+  }
+  const auto it = receipts.find("k0");
+  const std::optional<PinTombstoneStamp> after_evict =
+      it != receipts.end() ? std::optional<PinTombstoneStamp>(it->second)
+                           : std::nullopt;
+  CHECK(!zan::MatchesUndoReceiptStamp(after_evict, t1));
+}
+
 }  // namespace
 
 int main() {
   TestProductionPolicyFunctions();
   TestBgReadCoalescer();
   TestReconcilerAndUndoTrackerInterleavings();
+  TestMatchesUndoReceiptStamp();
   std::cout << "pin_sync_adapter_policy_test: ALL PASSED\n";
   return 0;
 }

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -12,6 +13,8 @@
 #include "base/functional/function_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_pin_adapter_policy.h"
+#include "chrome/browser/ui/zan/zan_pin_reconciler.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 
 namespace zan {
@@ -203,6 +206,57 @@ bool ShouldClearPinFolderAfterRead(
 void ClearGlobalPinTxnStateForProfile(const std::string& profile_id);
 void ErasePinTxnTombstoneAndCancel(const std::string& profile_id,
                                    const std::string& pin_id);
+
+// Level-triggered pin reconciler state & readback helpers.
+PinReconciler& GlobalPinReconciler();
+std::set<PinKey>& ReconcilerRetiredPinIds();
+
+uint64_t AllocProfileReadEpoch(const std::string& profile_id,
+                               uint64_t min_epoch = 0);
+std::optional<uint64_t> LastStartedProfileReadEpoch(
+    const std::string& profile_id);
+uint64_t NextRequiredReadbackEpoch(const std::string& profile_id);
+
+void RecordPinSnapshot(const std::string& profile_id,
+                       const std::string& pin_id,
+                       base::DictValue snapshot);
+void ErasePinSnapshot(const std::string& profile_id,
+                      const std::string& pin_id);
+bool HasPinSnapshot(const std::string& profile_id,
+                    const std::string& pin_id);
+
+void RecordPinUndoReceipt(const std::string& profile_id,
+                          const std::string& pin_id,
+                          PinTombstoneStamp stamp);
+void ErasePinUndoReceipt(const std::string& profile_id,
+                         const std::string& pin_id);
+std::optional<PinTombstoneStamp> FindPinUndoReceipt(
+    const std::string& profile_id,
+    const std::string& pin_id);
+
+void MarkPendingRemoveUndo(const std::string& profile_id,
+                           const std::string& pin_id,
+                           uint64_t op_gen);
+void SetDeferredRemoveUndo(const std::string& profile_id,
+                           const std::string& pin_id,
+                           bool save_undo);
+void ClearDeferredRemoveUndo(const std::string& profile_id,
+                             const std::string& pin_id);
+bool HasPendingRemoveUndo(const std::string& profile_id,
+                          const std::string& pin_id);
+
+void BeginProfileSpaceMigration(const std::string& profile_id);
+void EndProfileSpaceMigration(const std::string& profile_id);
+bool HasActiveProfileSpaceMigration(const std::string& profile_id);
+
+bool HasActivePinWorkInProfile(const std::string& profile_id);
+bool IsPinManaged(const std::string& profile_id, const std::string& pin_id);
+bool IsPinRemoveInFlight(const std::string& profile_id,
+                         const std::string& pin_id);
+bool IsPinSuppressedByReconciler(const std::string& profile_id,
+                                 const std::string& pin_id);
+bool DispatchBackgroundProfileRead(const std::string& profile_id,
+                                   uint64_t min_epoch);
 
 }  // namespace zan
 
