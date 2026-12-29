@@ -210,11 +210,8 @@ fn family_space_sheet(host : view::View, s : FamilyState) -> Unit {
   let edit = fn(change : mobile_core::SpaceEdit) { let _ = s.app.edit_space(s.editing.get(), change) }
   let _ = host.box(fn(layer) {
     let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
-    // INFRA-WORKAROUND(invar): OledBlack compresses sheet_oled (L=0.168) and well_oled (L=0.208),
-    // making the dark Edit Space sheet and its Name field blend into the dark scrim and sheet;
-    // remove once upstream invar-ui lifts OledBlack sheet/well contrast.
     mobile_tokens::provide_look(layer, fn(look) {
-      look.with_canvas(.Standard).with_brand(family_accent(space().palette, look.dark))
+      look.with_brand(family_accent(space().palette, look.dark))
     })
     let _ = mobile_ui::Sheet(layer, host=s.space_sheet, fit=fn() { true }, head=fn(head) {
       let _ = mobile_ui::SheetHead(head, title=fn() { "Edit Space" }, on_close=fn() { s.space_sheet.close() })

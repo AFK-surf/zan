@@ -2,6 +2,7 @@
 
 import "mobile_core"
 import "mobile_tokens"
+import "mobile_ui"
 import "signals"
 import "ui"
 import "view"
@@ -131,10 +132,13 @@ test "the Space sheet is sound in light and dark, on a narrow phone, on Android 
   }
 }
 
-test "dark Edit Space sheet uses Standard dark surface elevation so sheet and Name field separate cleanly" {
+test "dark Edit Space sheet uses native OledBlack sheet elevation and lifts Well fields cleanly" {
   let oled = mobile_tokens::Theme::from_preset(mobile_tokens::MobilePreset::default().with_canvas(.OledBlack).with_dark(true))
   let std = mobile_tokens::Theme::from_preset(mobile_tokens::MobilePreset::default().with_canvas(.Standard).with_dark(true))
-  debug_assert(std.sheet != oled.sheet && std.well != oled.well && std.well != std.sheet, "Standard dark lifts sheet and well distinctly above OledBlack")
+  let field_on_sheet = mobile_ui::surface_fill_on(oled, .Well, .Sheet)
+  debug_assert(oled.sheet == mobile_tokens::sheet_oled && oled.sheet != oled.canvas && oled.sheet != oled.well, "OledBlack dark sheet lifts cleanly above canvas and well")
+  debug_assert(field_on_sheet == oled.pill && field_on_sheet != oled.sheet, "Well inside OledBlack dark sheet lifts to pill above sheet")
+  debug_assert(oled.well != std.well, "OledBlack dark home cards keep pure OLED well")
   let r = family_rig(w=393.0, dark=true, at=1)
   r.go("tap Work\nwait 900")
   debug_assert(r.shows("Edit Space") && r.shows("Icons") && r.shows("Emoji"), "dark sheet opens cleanly")
