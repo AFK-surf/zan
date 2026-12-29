@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <set>
 #include <string>
@@ -454,6 +455,16 @@ bool find_pixel_outside_damage(const std::vector<WireRect>& damage, uint32_t& ox
 
 enum class TickStatus { kPacket, kIdle, kError };
 
+// Matches Invar's `ivr_now()` (`packages/host_remote/native/remote_win.cpp:245-251`)
+// so synthetic tick timestamps share the remote host's QPC clock domain.
+double qpc_now_ms() {
+  static LARGE_INTEGER hz = {};
+  LARGE_INTEGER t = {};
+  if (!hz.QuadPart) QueryPerformanceFrequency(&hz);
+  QueryPerformanceCounter(&t);
+  return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(hz.QuadPart);
+}
+
 TickStatus tick_once(const ZanRemoteWinApi* remote,
                      RemoteSinkState& sink,
                      double& now_ms,
@@ -564,7 +575,7 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
 
   // Start producer with ZAN_REMOTE_DEVICE_REPORTS -> MUST negotiate level 7 (IV_WIRE_V2).
   RemoteSinkState sink = {};
-  double now_ms = 100.0;
+  double now_ms = qpc_now_ms();
   constexpr uint64_t kEpochV2 = 1;
   const int level = remote->start(
       &sink, on_wake, on_packet, kEpochV2,
@@ -1048,11 +1059,12 @@ int main(int argc, char** argv) {
   CHECK(gpu_test_api != nullptr && gpu_test_api->create != nullptr);
 
   RemoteSinkState sink = {};
-  double now_ms = 100.0;
+  double now_ms = qpc_now_ms();
   constexpr uint64_t kEpoch1 = 1;
   const int start_level = remote->start(
       &sink, on_wake, on_packet, kEpoch1,
-      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_CONTEXT_MENU);
+      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_CONTEXT_MENU |
+          ZAN_REMOTE_TOP_TOOLBAR);
   CHECK(start_level == ZAN_REMOTE_WITH_SPLIT_HEADER);
 
   LiveAxCapture ax_cap = {};
@@ -1093,6 +1105,10 @@ int main(int argc, char** argv) {
   CHECK(iv_wire_inspect(pkt1.bytes.data(), pkt1.bytes.size(), &pkt1_inspected) == IV_OK);
   CHECK(pkt1_inspected.abi_version == IV_WIRE_V1);
   CHECK((pkt1_inspected.capabilities & IV_CAP_BACKDROP) == 0u);
+  // Windows Remote upgrades legacy clear=0 sidebar attaches to transparent clear_bg=1
+  // so shadowRoom and unpin-collapse regions reveal the webpage underneath.
+  CHECK(pkt1_inspected.clear[0] == 0.0f && pkt1_inspected.clear[1] == 0.0f &&
+        pkt1_inspected.clear[2] == 0.0f && pkt1_inspected.clear[3] == 0.0f);
 
   // Verify live zan_remote.dll emits a parseable UIA accessibility tree via set_ax_tree
   // containing the Sidebar landmark and invocable controls, and accepts input_ax_action.
@@ -1145,7 +1161,7 @@ int main(int argc, char** argv) {
 
   // Settle any initial entrance/theme transition so frame 1 is a steady baseline.
   // Explicitly distinguish kIdle from kError (never swallow tick failures).
-  now_ms += 2000.0;
+  now_ms = std::max(now_ms, qpc_now_ms()) + 2000.0;
   for (int s = 0; s < 2; ++s) {
     CapturedPacket settle_pkt = {};
     const TickStatus st = tick_once(remote, sink, now_ms, settle_pkt);
@@ -1162,7 +1178,7 @@ int main(int argc, char** argv) {
     pkt1 = std::move(settle_pkt);
   }
 
-  // ---- 2. Incremental state update -> partial damage preserves outside sentinel & retires cleanly ----
+  // ---- 2. Incremental sidebar state update (transparent clear_bg=1) ----
   remote->snapshot(sid, kSnapshot2, static_cast<uint32_t>(strlen(kSnapshot2)));
   CapturedPacket pkt2 = {};
   CHECK(tick_for_packet(remote, sink, now_ms, pkt2));
@@ -1176,30 +1192,20 @@ int main(int argc, char** argv) {
   CHECK(hdr2.serial == pkt2.lease.serial);
   CHECK(hdr2.base_serial == pkt1.lease.serial);
   CHECK(!hdr2.damage.empty());
-  uint32_t out_x = 0, out_y = 0;
-  CHECK(find_pixel_outside_damage(hdr2.damage, out_x, out_y));
-
-  // Paint a sentinel pixel strictly outside the partial damage rects; replay MUST preserve it.
-  const uint8_t sentinel_bgra[4] = {0xFF, 0x00, 0xFE, 0xFF};
-  const D3D11_BOX sentinel_box = {out_x, out_y, 0, out_x + 1, out_y + 1, 1};
-  wt1.ctx->UpdateSubresource(wt1.target, 0, &sentinel_box, sentinel_bgra, 4, 4);
 
   CHECK(gpu_api->encode(gpu1, to_gpu_lease(pkt2.lease), wt1.ctx, wt1.target,
                         pkt2.bytes.data(), pkt2.bytes.size()));
   CHECK(!gpu_lost_fn(gpu1));
   std::vector<uint8_t> px2;
   CHECK(readback_bgra(wt1, px2));
-  const size_t sentinel_off = (static_cast<size_t>(out_y) * kWidth + out_x) * 4;
-  CHECK(memcmp(px2.data() + sentinel_off, sentinel_bgra, 4) == 0);
   size_t diff_px = 0;
   size_t same_px = 0;
   for (size_t i = 0; i < px1.size(); i += 4) {
-    if (i == sentinel_off) continue;
     if (memcmp(px1.data() + i, px2.data() + i, 4) == 0) same_px++;
     else diff_px++;
   }
-  printf("remote_win_gpu_test: [frame2] bytes=%zu flags=%u damage_rects=%zu sentinel=(%u,%u) diff_px=%zu same_px=%zu\n",
-         pkt2.bytes.size(), pkt2.flags, hdr2.damage.size(), out_x, out_y, diff_px, same_px);
+  printf("remote_win_gpu_test: [frame2] bytes=%zu flags=%u damage_rects=%zu diff_px=%zu same_px=%zu\n",
+         pkt2.bytes.size(), pkt2.flags, hdr2.damage.size(), diff_px, same_px);
   CHECK(diff_px > 500);
   CHECK(same_px > 5000);
 
@@ -1459,7 +1465,7 @@ int main(int argc, char** argv) {
   // Advance past tab-switch transitions and wait for either idle or 2 consecutive
   // pixel-identical frames on epoch 2 (never swallowing tick errors) before
   // capturing `px_cold_ref` and holding `held_pkt` in flight.
-  now_ms += 2000.0;
+  now_ms = std::max(now_ms, qpc_now_ms()) + 5000.0;
   constexpr uint64_t kEpoch2 = 2;
   constexpr uint64_t kEpoch3 = 3;
   WarpTarget wt_lost = {};
@@ -1566,6 +1572,39 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> px_recovered;
   CHECK(readback_bgra(wt_recovered, px_recovered));
   CHECK(px_recovered.size() == px_cold_ref.size());
+  const bool rec_eq =
+      (px_recovered.size() == px_cold_ref.size() &&
+       memcmp(px_recovered.data(), px_cold_ref.data(), px_cold_ref.size()) == 0);
+  if (!rec_eq) {
+    size_t rec_diff_px = 0;
+    int max_delta = 0;
+    int shown = 0;
+    printf("remote_win_gpu_test: [rec_mismatch] rec_flags=%u rec_bytes=%zu\n",
+           rec_pkt.flags, rec_pkt.bytes.size());
+    for (int y = 0; y < kHeight; ++y) {
+      for (int x = 0; x < kWidth; ++x) {
+        const size_t off = (static_cast<size_t>(y) * kWidth + x) * 4;
+        if (off + 4 > px_recovered.size() || off + 4 > px_cold_ref.size()) continue;
+        if (memcmp(px_recovered.data() + off, px_cold_ref.data() + off, 4) != 0) {
+          rec_diff_px++;
+          for (int c = 0; c < 4; ++c) {
+            int d = static_cast<int>(px_recovered[off + c]) - static_cast<int>(px_cold_ref[off + c]);
+            if (d < 0) d = -d;
+            if (d > max_delta) max_delta = d;
+          }
+          if (shown < 5) {
+            printf("remote_win_gpu_test: [rec_diff %d] (%d,%d) ref=%02x%02x%02x%02x rec=%02x%02x%02x%02x\n",
+                   shown, x, y,
+                   px_cold_ref[off], px_cold_ref[off + 1], px_cold_ref[off + 2], px_cold_ref[off + 3],
+                   px_recovered[off], px_recovered[off + 1], px_recovered[off + 2], px_recovered[off + 3]);
+            shown++;
+          }
+        }
+      }
+    }
+    printf("remote_win_gpu_test: [rec_mismatch_summary] diff_px=%zu max_delta=%d\n",
+           rec_diff_px, max_delta);
+  }
   CHECK(memcmp(px_recovered.data(), px_cold_ref.data(), px_cold_ref.size()) == 0);
 
   CHECK(gpu_api->retire(gpu_rec, to_gpu_lease(rec_pkt.lease)));
@@ -1912,6 +1951,119 @@ int main(int argc, char** argv) {
 
     remote->detach(menu_sid);
     CHECK(remote->set_input_callbacks(nullptr) == 1);
+  }
+
+  // ---- 7c. Opaque non-sidebar surface (clear=0 -> clear[3]==1.0f) partial-damage kept sentinel ----
+  // Non-sidebar surfaces attached with clear=0 stay opaque so D3D11 partial-damage
+  // target reuse (`kept == 1` in iv_d3d11.cpp) preserves pixels strictly outside damage rects.
+  {
+    constexpr uint64_t kEpoch5 = 5;
+    WarpTarget wt_opaque = {};
+    CHECK(open_warp_target(wt_opaque));
+    void* gpu_opaque = gpu_api->create(wt_opaque.dev, wt_opaque.ctx, kEpoch5);
+    CHECK(gpu_opaque != nullptr);
+    CHECK(!gpu_lost_fn(gpu_opaque));
+    CHECK(remote->restart(kEpoch5) == 1);
+
+    const int tb_sid = remote->attach("top_toolbar", 11, 0, &vt, nullptr);
+    CHECK(tb_sid > 0);
+    CHECK(remote->resize(tb_sid, kWidth, kHeight, kScale) == 1);
+
+    static constexpr const char* kTopToolbarSnap1 =
+        R"({"activeTabId":"tab-1","url":"https://alpha.test/","host":"alpha.test","path":"/","canGoBack":false,"canGoForward":false,"isSecure":true,"darkMode":false,"isPaper":false,"paperNoise":false,"frameBg":"#F5F5F7"})";
+    static constexpr const char* kTopToolbarSnap2 =
+        R"({"activeTabId":"tab-1","url":"https://beta.test/inspector","host":"beta.test","path":"/inspector","canGoBack":true,"canGoForward":false,"isSecure":true,"darkMode":false,"isPaper":false,"paperNoise":false,"frameBg":"#F5F5F7"})";
+
+    remote->snapshot(tb_sid, kTopToolbarSnap1, static_cast<uint32_t>(strlen(kTopToolbarSnap1)));
+    CapturedPacket tb_pkt1 = {};
+    CHECK(tick_for_packet(remote, sink, now_ms, tb_pkt1));
+    CHECK(tb_pkt1.lease.epoch == kEpoch5);
+    CHECK(tb_pkt1.lease.surface == static_cast<uint32_t>(tb_sid));
+    iv_frame tb_f1 = {};
+    tb_f1.struct_size = sizeof(tb_f1);
+    CHECK(iv_wire_inspect(tb_pkt1.bytes.data(), tb_pkt1.bytes.size(), &tb_f1) == IV_OK);
+    CHECK(tb_f1.clear[3] == 1.0f);
+
+    CHECK(gpu_api->encode(gpu_opaque, to_gpu_lease(tb_pkt1.lease), wt_opaque.ctx, wt_opaque.target,
+                          tb_pkt1.bytes.data(), tb_pkt1.bytes.size()));
+    CHECK(!gpu_lost_fn(gpu_opaque));
+    std::vector<uint8_t> tb_px1;
+    CHECK(readback_bgra(wt_opaque, tb_px1));
+    CHECK(gpu_api->retire(gpu_opaque, to_gpu_lease(tb_pkt1.lease)));
+    remote->retire(tb_pkt1.lease, 0);
+    CHECK(refs_of(wt_opaque.target) == wt_opaque.target_base);
+
+    // Settle any initial transition so tb_pkt1 is a steady baseline.
+    now_ms = std::max(now_ms, qpc_now_ms()) + 2000.0;
+    for (int s = 0; s < 2; ++s) {
+      CapturedPacket sp = {};
+      const TickStatus st = tick_once(remote, sink, now_ms, sp);
+      CHECK(st != TickStatus::kError);
+      if (st != TickStatus::kPacket) break;
+      CHECK(gpu_api->encode(gpu_opaque, to_gpu_lease(sp.lease), wt_opaque.ctx, wt_opaque.target,
+                            sp.bytes.data(), sp.bytes.size()));
+      CHECK(!gpu_lost_fn(gpu_opaque));
+      CHECK(readback_bgra(wt_opaque, tb_px1));
+      CHECK(gpu_api->retire(gpu_opaque, to_gpu_lease(sp.lease)));
+      remote->retire(sp.lease, 0);
+      CHECK(refs_of(wt_opaque.target) == wt_opaque.target_base);
+      tb_pkt1 = std::move(sp);
+    }
+
+    remote->snapshot(tb_sid, kTopToolbarSnap2, static_cast<uint32_t>(strlen(kTopToolbarSnap2)));
+    CapturedPacket tb_pkt2 = {};
+    CHECK(tick_for_packet(remote, sink, now_ms, tb_pkt2));
+    CHECK(tb_pkt2.lease.epoch == kEpoch5);
+    CHECK(tb_pkt2.lease.surface == static_cast<uint32_t>(tb_sid));
+    CHECK(tb_pkt2.lease.serial > tb_pkt1.lease.serial);
+    CHECK((tb_pkt2.flags & kWireFullFrame) == 0u);
+    CHECK((tb_pkt2.flags & kWireFullResources) == 0u);
+
+    iv_frame tb_f2 = {};
+    tb_f2.struct_size = sizeof(tb_f2);
+    CHECK(iv_wire_inspect(tb_pkt2.bytes.data(), tb_pkt2.bytes.size(), &tb_f2) == IV_OK);
+    CHECK(tb_f2.clear[3] == 1.0f);
+
+    WireHeaderInfo tb_hdr2 = {};
+    CHECK(parse_wire_header(tb_pkt2.bytes, tb_hdr2));
+    CHECK(tb_hdr2.serial == tb_pkt2.lease.serial);
+    CHECK(tb_hdr2.base_serial == tb_pkt1.lease.serial);
+    CHECK(!tb_hdr2.damage.empty());
+    uint32_t out_x = 0, out_y = 0;
+    CHECK(find_pixel_outside_damage(tb_hdr2.damage, out_x, out_y));
+
+    // Paint a sentinel pixel strictly outside the partial damage rects; replay MUST preserve it.
+    const uint8_t sentinel_bgra[4] = {0xFF, 0x00, 0xFE, 0xFF};
+    const D3D11_BOX sentinel_box = {out_x, out_y, 0, out_x + 1, out_y + 1, 1};
+    wt_opaque.ctx->UpdateSubresource(wt_opaque.target, 0, &sentinel_box, sentinel_bgra, 4, 4);
+
+    CHECK(gpu_api->encode(gpu_opaque, to_gpu_lease(tb_pkt2.lease), wt_opaque.ctx, wt_opaque.target,
+                          tb_pkt2.bytes.data(), tb_pkt2.bytes.size()));
+    CHECK(!gpu_lost_fn(gpu_opaque));
+    std::vector<uint8_t> tb_px2;
+    CHECK(readback_bgra(wt_opaque, tb_px2));
+    const size_t sentinel_off = (static_cast<size_t>(out_y) * kWidth + out_x) * 4;
+    CHECK(memcmp(tb_px2.data() + sentinel_off, sentinel_bgra, 4) == 0);
+    size_t tb_diff_px = 0;
+    size_t tb_same_px = 0;
+    for (size_t i = 0; i < tb_px1.size(); i += 4) {
+      if (i == sentinel_off) continue;
+      if (memcmp(tb_px1.data() + i, tb_px2.data() + i, 4) == 0) tb_same_px++;
+      else tb_diff_px++;
+    }
+    printf("remote_win_gpu_test: [opaque_kept] bytes=%zu flags=%u damage_rects=%zu sentinel=(%u,%u) diff_px=%zu same_px=%zu\n",
+           tb_pkt2.bytes.size(), tb_pkt2.flags, tb_hdr2.damage.size(), out_x, out_y, tb_diff_px, tb_same_px);
+    CHECK(tb_diff_px > 20);
+    CHECK(tb_same_px > 5000);
+
+    CHECK(gpu_api->retire(gpu_opaque, to_gpu_lease(tb_pkt2.lease)));
+    remote->retire(tb_pkt2.lease, 0);
+    CHECK(gpu_api->unbind(gpu_opaque, to_gpu_lease(tb_pkt2.lease)));
+    remote->detach(tb_sid);
+    CHECK(gpu_api->destroy(gpu_opaque));
+    gpu_opaque = nullptr;
+    check_warp_refcounts(wt_opaque, "opaque_kept_destroy");
+    close_warp_target(wt_opaque);
   }
 
   // ---- 8. Wire v2 (`zan_gpu_v2` + level-7 `ZAN_REMOTE_WITH_REPORTS`) in fresh child process ----
