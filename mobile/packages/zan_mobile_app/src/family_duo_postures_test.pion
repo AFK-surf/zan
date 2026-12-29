@@ -2,6 +2,7 @@
 ///| 951x669 unfolded landscape two-pane) and continuous fold/unfold/rotation
 ///| state preservation across iOS & Android, Light & Dark, and 1.0x / 1.3x type scale.
 
+import "hostapi"
 import "mobile_audit"
 import "mobile_core"
 import "mobile_tokens"
@@ -365,5 +366,54 @@ test "duo: search panel and hits keep sheet_most_w width and alignment under lat
 
     r.t.dispose()
     assert_all_views_closed(r.t, tag)
+  }
+}
+
+test "duo: 951x669 vertical hinge + 270pt keyboard keeps active left-pane card centered, clear of hinge, and audit-clean" {
+  let hinge_msg = "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}"
+  for android in [false, true] {
+    for dark in [false, true] {
+      for scale in [1.0, 1.3] {
+        let tag = "duo-hinge-kbd \{if android { "android" } else { "ios" }} \{if dark { "dark" } else { "light" }} \{scale}x"
+        let r = family_rig(w=951.0, h=669.0, dark~, android~, scale~, pages=3)
+        r.t.post(hostapi::system_channel, hinge_msg)
+        r.rest()
+
+        // Vertical hinge widens left pane (320 -> 475) without drifting away from the active card (Tab 3).
+        let right_x = duo_expect_two_pane(r, tag + " hinge")
+        let left_w = right_x - mobile_tokens::split_rule_w
+        debug_assert((left_w - 475.0).abs() <= 0.5, "\{tag}: expected hinge left pane 475, got \{left_w}")
+        debug_assert(r.middle() == 3, "\{tag}: hinge resize drifted active card to \{r.middle()}")
+        let (x0, _, w0, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": missing Tab 3 before kbd") }
+        debug_assert(x0 >= 0.0 && x0 + w0 <= 470.0, "\{tag}: Tab 3 crosses hinge before kbd: [\{x0}, \{x0 + w0}]")
+        debug_assert(((x0 + w0 / 2.0) - left_w / 2.0).abs() <= 1.0, "\{tag}: Tab 3 not centered before kbd: center=\{x0 + w0 / 2.0} vs \{left_w / 2.0}")
+        r.sound(tag + " hinge no-kbd", android~)
+
+        // Open Search + 270pt software keyboard: left-pane bottom bar yields room, card stays centered & clear of hinge.
+        r.press("New Tab")
+        r.keyboard(951.0, 669.0, 270.0)
+        debug_assert(r.middle() == 3, "\{tag}: keyboard open drifted active card to \{r.middle()}")
+        debug_assert(!r.shows("Archive") && !r.shows("Settings"), "\{tag}: Spaces bottom bar should hide while keyboard is up")
+        let (xk, yk, wk, hk) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": missing Tab 3 with kbd") }
+        debug_assert(xk >= 0.0 && xk + wk <= 470.0, "\{tag}: Tab 3 crosses vertical hinge with kbd: [\{xk}, \{xk + wk}]")
+        debug_assert(((xk + wk / 2.0) - left_w / 2.0).abs() <= 1.0, "\{tag}: Tab 3 not centered with kbd: center=\{xk + wk / 2.0} vs \{left_w / 2.0}")
+        debug_assert(yk + hk <= 669.0 - 270.0 + 0.5, "\{tag}: Tab 3 extends under keyboard: bottom=\{yk + hk}")
+        debug_assert(wk >= 140.0 && hk >= 180.0, "\{tag}: Tab 3 crushed under keyboard: \{wk}x\{hk}")
+        r.sound(tag + " hinge kbd-270", android~)
+
+        // Dismiss keyboard: bottom bar returns, card stays on Tab 3, centered and clear of hinge.
+        r.keyboard(951.0, 669.0, 0.0)
+        r.press("Cancel")
+        debug_assert(r.middle() == 3, "\{tag}: keyboard dismiss drifted active card to \{r.middle()}")
+        debug_assert(r.shows("Archive") && r.shows("Settings"), "\{tag}: Spaces bottom bar did not return after keyboard dismiss")
+        let (xd, _, wd, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": missing Tab 3 after kbd") }
+        debug_assert(xd >= 0.0 && xd + wd <= 470.0, "\{tag}: Tab 3 crosses hinge after kbd: [\{xd}, \{xd + wd}]")
+        debug_assert(((xd + wd / 2.0) - left_w / 2.0).abs() <= 1.0, "\{tag}: Tab 3 not centered after kbd: center=\{xd + wd / 2.0} vs \{left_w / 2.0}")
+        r.sound(tag + " hinge kbd-0", android~)
+
+        r.t.dispose()
+        assert_all_views_closed(r.t, tag)
+      }
+    }
   }
 }

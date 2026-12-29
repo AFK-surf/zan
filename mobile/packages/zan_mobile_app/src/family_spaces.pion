@@ -46,10 +46,13 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
     // (which Space is open and whether it has no tab: what stands under the row is that Space's own, made anew as it is
     // another, the one before let go whole with all it was drawing, a card on its way out too)
     let open = root.memo(fn() { let store = s.store(); (store.active_space_id, store.tabs_in_space(store.active_space_id).length() == 0) })
-    // (the deck under the Spaces' row and the bar, in all the page: a card carried up leaves by the screen's head)
+    // (the deck under the Spaces' row and the bar, in all the page: a card carried up leaves by the screen's head;
+    // while the keyboard is up the bar gives its room to the deck, matching `family_reading`)
+    let typing = fn() { root.keyboard_inset() > 0.0 }
+    let foot = fn() { if typing() { 0.0 } else { family_bar_tall(page, false) } }
     root.switch_by(open, fn(at, now) {
       let _ = at.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-      if !now.1 { arc_cards(at, s, ArcDeck::new(lift), fn() { mobile_tokens::safe_top(root) + family_deck_top }, fn() { family_bar_tall(page, false) }, fn() { family_page_shape(root) }) }
+      if !now.1 { arc_cards(at, s, ArcDeck::new(lift), fn() { mobile_tokens::safe_top(root) + family_deck_top }, foot, fn() { family_page_shape(root) }) }
     })
     let scroll = view::Scroll::across()
     let row = mobile_ui::ScrollRow(root, label=fn() { "All Spaces" }, scroll~, children=fn(row) {
@@ -82,8 +85,8 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
         if now.2 { family_cat_plate(at, s, title, message) } else { let _ = mobile_ui::EmptyState(at, picture=fn(mark) { family_space_empty_mark(mark, fn() { s.space().icon_key }) }, title~, message~) }
       })
     })
-    // (the page's own bar, its `+` where the page has it)
-    let _ = root.box(fn(bar) {
+    // (the page's own bar, its `+` where the page has it; hidden while the keyboard is up, matching `family_reading`)
+    root.show(fn() { !typing() }, at_once=true, fn(bar) {
       let _ = bar.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { Some(family_bar_tall(page, false)) })).padding(view::Live::By(fn() { (mobile_tokens::safe_left(root), family_bar_top, mobile_tokens::safe_right(root), 0.0) }))
       let _ = bar.box(fn(row) {
         let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(page) + mobile_tokens::sp_2; (x, 0.0, x, 0.0) }))
