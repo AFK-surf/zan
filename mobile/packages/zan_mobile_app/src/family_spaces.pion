@@ -28,11 +28,11 @@ fn family_glow(v : view::View) -> view::View {
   }))
 }
 
-///| The shape of the page a tab is read in, as `arc_page_shape` says it: the window's own under the screen's head and
-///| over the bar, or the pane's that stands beside Spaces; no other for a keyboard, which only stands over it.
+///| The shape of the page a tab is read in, as `arc_page_shape` says it: the window's own under the screen's head to
+///| its foot, or the pane's that stands beside Spaces; no other for a keyboard, which only stands over it.
 fn family_page_shape(v : view::View) -> Double {
   let wide = match family_panes(v) { Some((_, right)) => right; None => v.window_w() - mobile_tokens::safe_left(v) - mobile_tokens::safe_right(v) }
-  arc_page_shape(wide, v.window_h() + v.keyboard_inset() - mobile_tokens::safe_top(v) - family_bar_tall(v, false))
+  arc_page_shape(wide, v.window_h() + v.keyboard_inset() - mobile_tokens::safe_top(v))
 }
 
 ///| Spaces: the open one's colour behind, every Space a pill in a row, its tabs a deck of cards, the bar the page has.

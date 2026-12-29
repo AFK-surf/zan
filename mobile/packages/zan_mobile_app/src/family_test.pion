@@ -51,7 +51,7 @@ fn FamilyRig::card(self : FamilyRig, n : Int) -> Unit {
     for k in 1..<10 { if self.shows("Close tab \{k}") { at = k } }
     if at == n { return }
     debug_assert(at > 0, "no deck to turn")
-    self.go("drag 180 420 \{if at > n { 150 } else { -150 }} 0 250\nwait 1100")
+    self.go("drag 180 420 \{if at > n { 130 } else { -130 }} 0 250\nwait 1100")
   }
   panic("card \{n} never came to the middle")
 }
