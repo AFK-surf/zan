@@ -3,17 +3,23 @@
 #
 # Usage:
 #   bash mobile/scripts/build-mobile-hosts.sh --check-only
+#   bash mobile/scripts/build-mobile-hosts.sh --self-test
 #   bash mobile/scripts/build-mobile-hosts.sh --ios-sim [--out-dir <dir>]
 #   bash mobile/scripts/build-mobile-hosts.sh --ios-device --unsigned [--out-dir <dir>]
 #   bash mobile/scripts/build-mobile-hosts.sh --ios-device --profile <path.mobileprovision> [--install] [--device <udid>] [--sign-identity <id>] [--bundle-id <id>] [--team-id <id>] [--out-dir <dir>]
-#   bash mobile/scripts/build-mobile-hosts.sh --android-apk [--out-dir <dir>]
+#   bash mobile/scripts/build-mobile-hosts.sh --android-apk [--install] [--serial <adb-serial>] [--print-android-sha1] [--out-dir <dir>]
+#   bash mobile/scripts/build-mobile-hosts.sh --android-release [--install] [--serial <adb-serial>] [--print-android-sha1] [--out-dir <dir>]
+#   bash mobile/scripts/build-mobile-hosts.sh --print-android-sha1 [--out-dir <dir>]
 #   bash mobile/scripts/build-mobile-hosts.sh --ios-sim --android-apk [--out-dir <dir>]
 #
 # Output bundles produced by --ios-sim (ad-hoc signed simulator .app),
 # --ios-device (unsigned verification or local development-signed .app), and
 # --android-apk (Gradle assembleDebug .apk) are strictly local/debug
 # verification artifacts and must never be treated as App Store / Play release builds.
+# --android-release produces a locally signed release APK via Gradle assembleRelease
+# using ZAN_ANDROID_KEYSTORE_* environment variables (never falls back to debug).
 set -euo pipefail
+set +x
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MOBILE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -26,8 +32,10 @@ DO_CHECK=0
 DO_IOS_SIM=0
 DO_IOS_DEVICE=0
 DO_ANDROID_APK=0
+DO_ANDROID_RELEASE=0
+DO_PRINT_ANDROID_SHA1=0
+DO_INSTALL=0
 IOS_UNSIGNED=0
-IOS_INSTALL=0
 IOS_DEVICE_ID=""
 IOS_DEVICE_EXPLICIT=0
 IOS_SIGN_IDENTITY=""
@@ -35,6 +43,8 @@ IOS_PROFILE=""
 IOS_BUNDLE_ID="${ZAN_IOS_BUNDLE_ID:-}"
 IOS_BUNDLE_ID_EXPLICIT=0
 IOS_TEAM_ID=""
+ANDROID_SERIAL_ARG=""
+ANDROID_SERIAL_EXPLICIT=0
 TMP_ROOT=""
 TMP_INVAR=""
 
@@ -101,9 +111,10 @@ def resolve_oauth_values(ios_cid: str, ios_scheme: str, android_cid: str) -> tup
                 )
         effective_ios_scheme = derived
     elif ios_scheme:
-        if not RFC3986_SCHEME_RE.fullmatch(ios_scheme):
-            raise ValueError(f"ZAN_IOS_OAUTH_REVERSED_SCHEME is not valid RFC 3986: {ios_scheme!r}")
-        effective_ios_scheme = ios_scheme
+        raise ValueError(
+            "ZAN_IOS_OAUTH_REVERSED_SCHEME cannot be set without ZAN_IOS_OAUTH_CLIENT_ID "
+            "(provide both or set ZAN_IOS_OAUTH_CLIENT_ID alone to auto-derive the reversed scheme)"
+        )
 
     if android_cid:
         validate_google_client_id(android_cid, "ZAN_ANDROID_OAUTH_CLIENT_ID")
@@ -305,6 +316,7 @@ test_prepare_host_entry_dir_fail_closed() {
   set +e
   sub_out="$(
     set -euo pipefail
+set +x
     TMP_ROOT=""
     TMP_INVAR=""
     trap cleanup EXIT
@@ -346,10 +358,11 @@ test_prepare_host_entry_dir_fail_closed() {
 
 usage() {
   cat <<'EOF'
-Usage: build-mobile-hosts.sh [--check-only] [--ios-sim] [--ios-device ...] [--android-apk] [--out-dir <dir>]
+Usage: build-mobile-hosts.sh [--check-only|--self-test] [--ios-sim] [--ios-device ...] [--android-apk|--android-release] [--print-android-sha1] [--install] [--serial <adb-serial>] [--out-dir <dir>]
 
 Options:
   --check-only             Run fast static manifest/plist/gradle/pin validation and offline self-tests.
+  --self-test              Alias for --check-only.
   --ios-sim                Build unsigned (ad-hoc) iOS Simulator arm64 Zan.app bundle.
   --ios-device             Build iOS physical-device arm64 (iphoneos SDK) Zan.app bundle.
   --unsigned               With --ios-device: build unsigned Zan.app for compile verification only.
@@ -357,11 +370,58 @@ Options:
   --sign-identity <id>     With --ios-device --profile: codesign identity name or SHA-1 (auto-matched by Team ID if omitted).
   --bundle-id <id>         Override iOS CFBundleIdentifier (validated against --profile if provided).
   --team-id <id>           Expected 10-character Apple Developer Team ID (validated against --profile).
-  --install                With --ios-device --profile: install signed Zan.app via xcrun devicectl.
-  --device <udid>          With --install: target physical iOS device UDID, CoreDevice ID, or name.
+  --install                With --ios-device --profile (devicectl) or --android-apk/--android-release (adb install -r).
+  --device <udid>          With --ios-device --profile --install: target physical iOS device UDID, CoreDevice ID, or name.
   --android-apk            Build Android arm64-v8a debug APK via Gradle (assembleDebug).
+  --android-release        Build signed Android arm64-v8a release APK via Gradle (assembleRelease); requires ZAN_ANDROID_KEYSTORE_* env vars.
+  --serial <adb-serial>    With --android-apk/--android-release --install: target adb device serial (adb -s <serial>).
+  --print-android-sha1     Print Android signing certificate SHA-1 fingerprint (standalone or at end of Android APK build).
   --out-dir <dir>          Output directory (default: out/mobile-hosts; cannot be empty or /).
 EOF
+}
+
+resolve_canonical_file_path() {
+  python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$1"
+}
+
+validate_android_release_env() {
+  set +x
+  local missing=()
+  local var_name val
+  for var_name in \
+    ZAN_ANDROID_KEYSTORE_PATH \
+    ZAN_ANDROID_KEYSTORE_PASSWORD \
+    ZAN_ANDROID_KEY_ALIAS \
+    ZAN_ANDROID_KEY_PASSWORD; do
+    val="${!var_name:-}"
+    if [[ -z "${val//[[:space:]]/}" ]]; then
+      missing+=("$var_name")
+    fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "ERROR: --android-release requires all release signing environment variables (never falls back to debug signing); missing: ${missing[*]}" >&2
+    exit 2
+  fi
+  if [ ! -f "$ZAN_ANDROID_KEYSTORE_PATH" ] || [ ! -r "$ZAN_ANDROID_KEYSTORE_PATH" ]; then
+    echo "ERROR: ZAN_ANDROID_KEYSTORE_PATH does not exist or is not readable: $ZAN_ANDROID_KEYSTORE_PATH" >&2
+    exit 2
+  fi
+  ZAN_ANDROID_KEYSTORE_PATH="$(resolve_canonical_file_path "$ZAN_ANDROID_KEYSTORE_PATH")"
+  export ZAN_ANDROID_KEYSTORE_PATH
+}
+
+validate_ios_device_oauth_preflight() {
+  if [ -z "${ZAN_IOS_OAUTH_CLIENT_ID:-}" ] && [ -z "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" ]; then
+    return 0
+  fi
+  local out=""
+  if ! out="$(run_oauth_stage_py resolve-ios-scheme \
+    "${ZAN_IOS_OAUTH_CLIENT_ID:-}" \
+    "${ZAN_IOS_OAUTH_REVERSED_SCHEME:-}" \
+    "" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    exit 2
+  fi
 }
 
 validate_ios_bundle_id() {
@@ -381,8 +441,37 @@ validate_ios_team_id() {
 }
 
 validate_ios_device_flags() {
-  if [ "$DO_CHECK" -eq 1 ] && { [ "$DO_IOS_SIM" -eq 1 ] || [ "$DO_IOS_DEVICE" -eq 1 ] || [ "$DO_ANDROID_APK" -eq 1 ]; }; then
-    echo "ERROR: --check-only cannot be combined with --ios-sim, --ios-device, or --android-apk" >&2
+  if [ "$DO_CHECK" -eq 1 ] && { [ "$DO_IOS_SIM" -eq 1 ] || [ "$DO_IOS_DEVICE" -eq 1 ] || [ "$DO_ANDROID_APK" -eq 1 ] || [ "$DO_ANDROID_RELEASE" -eq 1 ] || [ "$DO_PRINT_ANDROID_SHA1" -eq 1 ]; }; then
+    echo "ERROR: --check-only/--self-test cannot be combined with build or print flags" >&2
+    exit 2
+  fi
+  if [ "$DO_ANDROID_RELEASE" -eq 1 ]; then
+    if [ "$DO_IOS_SIM" -eq 1 ] || [ "$DO_IOS_DEVICE" -eq 1 ] || [ "$DO_ANDROID_APK" -eq 1 ]; then
+      echo "ERROR: --android-release cannot be combined with --ios-sim, --ios-device, or --android-apk" >&2
+      exit 2
+    fi
+    validate_android_release_env
+  fi
+  if [ "$ANDROID_SERIAL_EXPLICIT" -eq 1 ]; then
+    if [ "$DO_ANDROID_APK" -eq 0 ] && [ "$DO_ANDROID_RELEASE" -eq 0 ]; then
+      echo "ERROR: --serial requires --android-apk or --android-release" >&2
+      exit 2
+    fi
+    if [ "$DO_INSTALL" -eq 0 ]; then
+      echo "ERROR: --serial requires --install" >&2
+      exit 2
+    fi
+    if [[ -z "${ANDROID_SERIAL_ARG//[[:space:]]/}" ]]; then
+      echo "ERROR: --serial must be non-empty" >&2
+      exit 2
+    fi
+  fi
+  if [ "$DO_PRINT_ANDROID_SHA1" -eq 1 ] && [ "$DO_ANDROID_APK" -eq 0 ] && [ "$DO_ANDROID_RELEASE" -eq 0 ] && { [ "$DO_IOS_SIM" -eq 1 ] || [ "$DO_IOS_DEVICE" -eq 1 ]; }; then
+    echo "ERROR: --print-android-sha1 cannot be combined with iOS-only builds (pass --android-apk/--android-release or run --print-android-sha1 standalone)" >&2
+    exit 2
+  fi
+  if [ "$DO_INSTALL" -eq 1 ] && [ "$DO_IOS_DEVICE" -eq 0 ] && [ "$DO_ANDROID_APK" -eq 0 ] && [ "$DO_ANDROID_RELEASE" -eq 0 ]; then
+    echo "ERROR: --install requires --ios-device --profile, --android-apk, or --android-release" >&2
     exit 2
   fi
   if [ "$IOS_BUNDLE_ID_EXPLICIT" -eq 1 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_IOS_DEVICE" -eq 0 ]; then
@@ -396,14 +485,14 @@ validate_ios_device_flags() {
     validate_ios_team_id "$IOS_TEAM_ID" || exit 2
   fi
   if [ "$DO_IOS_DEVICE" -eq 0 ]; then
-    if [ "$IOS_UNSIGNED" -eq 1 ] || [ "$IOS_INSTALL" -eq 1 ] || [ "$IOS_DEVICE_EXPLICIT" -eq 1 ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ -n "$IOS_PROFILE" ] || [ -n "$IOS_TEAM_ID" ]; then
-      echo "ERROR: --unsigned, --profile, --sign-identity, --team-id, --install, and --device require --ios-device" >&2
+    if [ "$IOS_UNSIGNED" -eq 1 ] || [ "$IOS_DEVICE_EXPLICIT" -eq 1 ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ -n "$IOS_PROFILE" ] || [ -n "$IOS_TEAM_ID" ]; then
+      echo "ERROR: --unsigned, --profile, --sign-identity, --team-id, and --device require --ios-device" >&2
       exit 2
     fi
     return 0
   fi
   if [ "$IOS_DEVICE_EXPLICIT" -eq 1 ]; then
-    if [ "$IOS_INSTALL" -eq 0 ]; then
+    if [ "$DO_INSTALL" -eq 0 ]; then
       echo "ERROR: --device requires --install" >&2
       exit 2
     fi
@@ -413,7 +502,7 @@ validate_ios_device_flags() {
     fi
   fi
   if [ "$IOS_UNSIGNED" -eq 1 ]; then
-    if [ -n "$IOS_PROFILE" ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ "$IOS_INSTALL" -eq 1 ]; then
+    if [ -n "$IOS_PROFILE" ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ "$DO_INSTALL" -eq 1 ]; then
       echo "ERROR: --unsigned cannot be combined with --profile, --sign-identity, or --install" >&2
       exit 2
     fi
@@ -430,6 +519,7 @@ To obtain a local development provisioning profile in 1 step:
 EOF
     exit 2
   fi
+  validate_ios_device_oauth_preflight
 }
 
 run_ios_device_py() {
@@ -803,12 +893,544 @@ test_ios_device_cli_validation() {
   fi
   # Ensure invalid ZAN_IOS_BUNDLE_ID does not break non-iOS (--android-apk) flag validation.
   (
-    DO_CHECK=0 DO_IOS_SIM=0 DO_IOS_DEVICE=0 DO_ANDROID_APK=1
+    DO_CHECK=0 DO_IOS_SIM=0 DO_IOS_DEVICE=0 DO_ANDROID_APK=1 DO_ANDROID_RELEASE=0 DO_PRINT_ANDROID_SHA1=0
     IOS_BUNDLE_ID="invalid_ios_bundle" IOS_BUNDLE_ID_EXPLICIT=0
-    IOS_UNSIGNED=0 IOS_INSTALL=0 IOS_DEVICE_EXPLICIT=0 IOS_DEVICE_ID="" IOS_SIGN_IDENTITY="" IOS_PROFILE="" IOS_TEAM_ID=""
+    IOS_UNSIGNED=0 DO_INSTALL=0 IOS_DEVICE_EXPLICIT=0 IOS_DEVICE_ID="" IOS_SIGN_IDENTITY="" IOS_PROFILE="" IOS_TEAM_ID=""
+    ANDROID_SERIAL_EXPLICIT=0 ANDROID_SERIAL_ARG=""
     validate_ios_device_flags
   ) || { echo "ERROR: invalid ZAN_IOS_BUNDLE_ID unexpectedly broke --android-apk validation" >&2; exit 1; }
   echo "OK: iOS device CLI flag validation negative checks passed"
+}
+
+test_android_self_install_and_ios_oauth_preflight() {
+  ensure_tmp_root
+  local td="$TMP_ROOT/android-self-install-test"
+  rm -rf "$td"
+  mkdir -p "$td/bin"
+  local fake_ks="$td/release.jks"
+  local fake_apk="$td/zan-test.apk"
+  printf 'FAKE-KEYSTORE' > "$fake_ks"
+  printf 'FAKE-APK' > "$fake_apk"
+  local secret_store_pass="SUPER_SECRET_STORE_PASS_98765"
+  local secret_key_pass="SUPER_SECRET_KEY_PASS_54321"
+  local rc out=""
+
+  # 1. --android-release missing any keystore env var -> exit 2 naming the missing var (never falls back, never leaks secrets)
+  local missing_var
+  for missing_var in \
+    ZAN_ANDROID_KEYSTORE_PATH \
+    ZAN_ANDROID_KEYSTORE_PASSWORD \
+    ZAN_ANDROID_KEY_ALIAS \
+    ZAN_ANDROID_KEY_PASSWORD; do
+    rc=0
+    set +e
+    out="$(
+      ZAN_ANDROID_KEYSTORE_PATH="$fake_ks" \
+      ZAN_ANDROID_KEYSTORE_PASSWORD="$secret_store_pass" \
+      ZAN_ANDROID_KEY_ALIAS="zan-release" \
+      ZAN_ANDROID_KEY_PASSWORD="$secret_key_pass" \
+      env -u "$missing_var" bash "$0" --android-release 2>&1
+    )"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 2 ]; then
+      echo "ERROR: expected exit 2 for --android-release missing $missing_var, got rc=$rc ($out)" >&2
+      exit 1
+    fi
+    if [[ "$out" != *"$missing_var"* ]]; then
+      echo "ERROR: --android-release missing $missing_var did not name variable in output: $out" >&2
+      exit 1
+    fi
+    if [[ "$out" == *"$secret_store_pass"* ]] || [[ "$out" == *"$secret_key_pass"* ]]; then
+      echo "ERROR: --android-release leaked secret password into output" >&2
+      exit 1
+    fi
+  done
+
+  # Also check whitespace-only password is rejected with exit 2 and zero secret leak
+  rc=0
+  set +e
+  out="$(
+    ZAN_ANDROID_KEYSTORE_PATH="$fake_ks" \
+    ZAN_ANDROID_KEYSTORE_PASSWORD="   " \
+    ZAN_ANDROID_KEY_ALIAS="zan-release" \
+    ZAN_ANDROID_KEY_PASSWORD="$secret_key_pass" \
+    bash "$0" --android-release 2>&1
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 2 ] || [[ "$out" != *"ZAN_ANDROID_KEYSTORE_PASSWORD"* ]] || [[ "$out" == *"$secret_key_pass"* ]]; then
+    echo "ERROR: whitespace-only ZAN_ANDROID_KEYSTORE_PASSWORD check failed (rc=$rc)" >&2
+    exit 1
+  fi
+
+  # 2. --android-release mutual exclusions and --serial / --install flag rules -> exit 2
+  local bad_args
+  for bad_args in \
+    "--android-release --check-only" \
+    "--android-release --self-test" \
+    "--android-release --ios-device --unsigned" \
+    "--android-release --ios-sim" \
+    "--android-release --android-apk" \
+    "--android-apk --serial emulator-5554" \
+    "--android-release --serial emulator-5554" \
+    "--ios-device --unsigned --serial emulator-5554" \
+    "--print-android-sha1 --check-only"; do
+    rc=0
+    # shellcheck disable=SC2086
+    ZAN_ANDROID_KEYSTORE_PATH="$fake_ks" \
+    ZAN_ANDROID_KEYSTORE_PASSWORD="$secret_store_pass" \
+    ZAN_ANDROID_KEY_ALIAS="zan-release" \
+    ZAN_ANDROID_KEY_PASSWORD="$secret_key_pass" \
+    ZAN_IOS_BUNDLE_ID="" \
+    bash "$0" $bad_args >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 2 ]; then
+      echo "ERROR: expected exit 2 for 'build-mobile-hosts.sh $bad_args', got rc=$rc" >&2
+      exit 1
+    fi
+  done
+  rc=0
+  ZAN_IOS_BUNDLE_ID="" bash "$0" --android-apk --install --serial "" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne 2 ]; then
+    echo "ERROR: expected exit 2 for empty --serial '', got rc=$rc" >&2
+    exit 1
+  fi
+
+  # 3. Mock adb: verify --android-apk --install --serial <id> args and error propagation
+  local adb_log="$td/adb.log"
+  cat > "$td/bin/adb" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$MOCK_ADB_LOG"
+exit "${MOCK_ADB_EXIT:-0}"
+EOF
+  chmod +x "$td/bin/adb"
+
+  (
+    export PATH="$td/bin:$PATH"
+    export MOCK_ADB_LOG="$adb_log"
+    export MOCK_ADB_EXIT=0
+    install_android_apk "$fake_apk" "emulator-5554" >/dev/null
+  )
+  local recorded_adb
+  recorded_adb="$(cat "$adb_log")"
+  if [ "$recorded_adb" != "-s emulator-5554 install -r $fake_apk" ]; then
+    echo "ERROR: mock adb with --serial got unexpected args: '$recorded_adb'" >&2
+    exit 1
+  fi
+
+  (
+    export PATH="$td/bin:$PATH"
+    export MOCK_ADB_LOG="$adb_log"
+    export MOCK_ADB_EXIT=0
+    install_android_apk "$fake_apk" "" >/dev/null
+  )
+  recorded_adb="$(cat "$adb_log")"
+  if [ "$recorded_adb" != "install -r $fake_apk" ]; then
+    echo "ERROR: mock adb without --serial got unexpected args: '$recorded_adb'" >&2
+    exit 1
+  fi
+
+  rc=0
+  (
+    export PATH="$td/bin:$PATH"
+    export MOCK_ADB_LOG="$adb_log"
+    export MOCK_ADB_EXIT=7
+    install_android_apk "$fake_apk" "emulator-5554" >/dev/null 2>&1
+  ) || rc=$?
+  if [ "$rc" -ne 7 ]; then
+    echo "ERROR: install_android_apk did not propagate adb exit code 7 (got rc=$rc)" >&2
+    exit 1
+  fi
+
+  # 4. Mock apksigner & mock keytool: verify SHA-1 extraction, failure propagation, atomic publish, and zero secret leak
+  cat > "$td/bin/apksigner" <<'EOF'
+#!/usr/bin/env bash
+if [ "${MOCK_APKSIGNER_FAIL:-0}" = "1" ]; then
+  echo "DOES NOT VERIFY" >&2
+  exit 1
+fi
+if [ "${MOCK_APKSIGNER_NO_SHA1:-0}" = "1" ]; then
+  echo "Verified using v2 scheme"
+  exit 0
+fi
+if [ "${MOCK_APKSIGNER_PUBKEY_ONLY:-0}" = "1" ]; then
+  echo "Signer #1 public key SHA-1 digest: a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+  exit 0
+fi
+if [ "${MOCK_APKSIGNER_41_HEX:-0}" = "1" ]; then
+  echo "Signer #1 certificate SHA-1 digest: a1b2c3d4e5f60718293a4b5c6d7e8f90123456789"
+  exit 0
+fi
+echo "Signer #1 certificate DN: CN=Zan Test"
+echo "Signer #1 certificate SHA-1 digest: a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+EOF
+  chmod +x "$td/bin/apksigner"
+
+  cat > "$td/bin/keytool" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == *"SUPER_SECRET_"* ]]; then
+    echo "ERROR: secret password leaked onto keytool command line!" >&2
+    exit 99
+  fi
+done
+if [ "${MOCK_KEYTOOL_UNSIGNED_ZIP:-0}" = "1" ]; then
+  echo "Not a signed jar file"
+  exit 0
+fi
+if [ "${MOCK_KEYTOOL_REQUIRE_ENV:-0}" = "1" ]; then
+  if [[ "$*" != *"-storepass:env ZAN_ANDROID_KEYSTORE_PASSWORD"* ]]; then
+    echo "ERROR: keytool must pass password via -storepass:env ZAN_ANDROID_KEYSTORE_PASSWORD" >&2
+    exit 98
+  fi
+fi
+echo "Alias name: zan-release"
+echo "Certificate fingerprints:"
+echo "         SHA1: 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44"
+EOF
+  chmod +x "$td/bin/keytool"
+
+  # P1-1: Release verification requires apksigner + valid SHA-1, and atomic publish preserves prior APK on failure
+  local pub_dir="$td/publish"
+  mkdir -p "$pub_dir"
+  local final_rel_apk="$pub_dir/zan-mobile-release.apk"
+  printf 'PREVIOUS-VERIFIED-APK' > "$final_rel_apk"
+
+  # Missing apksigner in release mode -> MUST fail even when keytool is present, and MUST NOT overwrite final_rel_apk
+  local no_apksigner_bin="$td/bin-no-apksigner"
+  mkdir -p "$no_apksigner_bin"
+  cp "$td/bin/keytool" "$no_apksigner_bin/keytool"
+  rc=0
+  (
+    export PATH="$no_apksigner_bin:/usr/bin:/bin"
+    export ANDROID_HOME="$td/empty-sdk"
+    export ANDROID_SDK_ROOT="$td/empty-sdk"
+    export HOME="$td/empty-home"
+    publish_verified_android_apk "$fake_apk" "$final_rel_apk" "release" "" 1 >/dev/null 2>&1
+  ) || rc=$?
+  if [ "$rc" -eq 0 ] || [ "$(cat "$final_rel_apk")" != "PREVIOUS-VERIFIED-APK" ]; then
+    echo "ERROR: release publish without apksigner must fail and preserve previous APK (rc=$rc)" >&2
+    exit 1
+  fi
+
+  # Failing apksigner in release mode -> MUST fail and preserve final_rel_apk
+  rc=0
+  PATH="$td/bin:$PATH" MOCK_APKSIGNER_FAIL=1 publish_verified_android_apk "$fake_apk" "$final_rel_apk" "release" "" 1 >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || [ "$(cat "$final_rel_apk")" != "PREVIOUS-VERIFIED-APK" ]; then
+    echo "ERROR: release publish with failing apksigner must fail and preserve previous APK (rc=$rc)" >&2
+    exit 1
+  fi
+
+  # apksigner returning 0 without SHA-1 digest in release mode -> MUST fail and preserve final_rel_apk
+  rc=0
+  PATH="$td/bin:$PATH" MOCK_APKSIGNER_NO_SHA1=1 publish_verified_android_apk "$fake_apk" "$final_rel_apk" "release" "" 1 >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] || [ "$(cat "$final_rel_apk")" != "PREVIOUS-VERIFIED-APK" ]; then
+    echo "ERROR: release publish with missing SHA-1 must fail and preserve previous APK (rc=$rc)" >&2
+    exit 1
+  fi
+
+  # Unsigned ZIP where keytool exits 0 with "Not a signed jar file" -> MUST fail when require_sha1=1
+  rc=0
+  (
+    export PATH="$no_apksigner_bin:/usr/bin:/bin"
+    export ANDROID_HOME="$td/empty-sdk"
+    export ANDROID_SDK_ROOT="$td/empty-sdk"
+    export HOME="$td/empty-home"
+    export JAVA_HOME=""
+    MOCK_KEYTOOL_UNSIGNED_ZIP=1 verify_and_print_android_apk_signature "$fake_apk" "debug" "" 1 >/dev/null 2>&1
+  ) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "ERROR: unsigned ZIP with keytool rc=0 ('Not a signed jar file') was not rejected when SHA-1 is required" >&2
+    exit 1
+  fi
+
+  # R3 P1: Command-substitution publish_verified_android_apk handles cp & mv failure cleanly (0 staging residue, old APK untouched)
+  local dbg_apk="$pub_dir/zan-mobile-debug.apk"
+  printf 'PREVIOUS-DEBUG-APK' > "$dbg_apk"
+  rc=0
+  set +e
+  out="$(
+    export PATH="$no_apksigner_bin:/usr/bin:/bin"
+    export ANDROID_HOME="$td/empty-sdk"
+    export ANDROID_SDK_ROOT="$td/empty-sdk"
+    export HOME="$td/empty-home"
+    sig_summary="$(publish_verified_android_apk "$td/missing-src.apk" "$dbg_apk" "debug" "" 0 2>&1)"
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] || [ "$(cat "$dbg_apk")" != "PREVIOUS-DEBUG-APK" ] || [ -n "$(find "$pub_dir" -name '*.staging.*' 2>/dev/null)" ]; then
+    echo "ERROR: publish_verified_android_apk cp failure did not fail cleanly or left staging residue (rc=$rc)" >&2
+    exit 1
+  fi
+
+  local fail_mv_bin="$td/bin-fail-mv"
+  mkdir -p "$fail_mv_bin"
+  cp "$td/bin/apksigner" "$fail_mv_bin/apksigner"
+  printf '#!/usr/bin/env bash\nexit 13\n' > "$fail_mv_bin/mv"
+  chmod +x "$fail_mv_bin/mv"
+  rc=0
+  set +e
+  out="$(
+    export PATH="$fail_mv_bin:/usr/bin:/bin"
+    sig_summary="$(publish_verified_android_apk "$fake_apk" "$final_rel_apk" "release" "" 1 2>&1)"
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 13 ] || [ "$(cat "$final_rel_apk")" != "PREVIOUS-VERIFIED-APK" ] || [ -n "$(find "$pub_dir" -name '*.staging.*' 2>/dev/null)" ]; then
+    echo "ERROR: publish_verified_android_apk mv failure did not return 13, preserve old APK, or clean staging (rc=$rc)" >&2
+    exit 1
+  fi
+
+  # R3 P2-1: Reject public-key-only SHA-1 and 41-char hex certificate SHA-1 (no publish, no adb)
+  rm -f "$adb_log"
+  local bad_sig_env
+  for bad_sig_env in MOCK_APKSIGNER_PUBKEY_ONLY MOCK_APKSIGNER_41_HEX; do
+    rc=0
+    set +e
+    (
+      export PATH="$td/bin:$PATH"
+      export MOCK_ADB_LOG="$adb_log"
+      export "$bad_sig_env=1"
+      sig_summary="$(publish_verified_android_apk "$fake_apk" "$final_rel_apk" "release" "" 1 2>&1)" || exit $?
+      install_android_apk "$final_rel_apk" "emulator-5554"
+    ) >/dev/null 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] || [ "$(cat "$final_rel_apk")" != "PREVIOUS-VERIFIED-APK" ] || [ -e "$adb_log" ]; then
+      echo "ERROR: $bad_sig_env was not rejected cleanly before publish/adb (rc=$rc)" >&2
+      exit 1
+    fi
+  done
+  if printf '         SHA1: 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55\n' | extract_sha1_fingerprint keytool >/dev/null 2>&1; then
+    echo "ERROR: extract_sha1_fingerprint keytool unexpectedly accepted 21-byte fingerprint" >&2
+    exit 1
+  fi
+
+  # Valid apksigner in release mode -> atomically publishes new APK and prints normalized SHA-1
+  out="$(PATH="$td/bin:$PATH" publish_verified_android_apk "$fake_apk" "$final_rel_apk" "release" "" 1 2>&1)"
+  if [[ "$out" != *"A1:B2:C3:D4:E5:F6:07:18:29:3A:4B:5C:6D:7E:8F:90:12:34:56:78"* ]] || [[ "$out" != *"signing_verified: yes (apksigner)"* ]] || [ "$(cat "$final_rel_apk")" != "FAKE-APK" ]; then
+    echo "ERROR: valid release publish/verification failed (out=$out)" >&2
+    exit 1
+  fi
+
+  # Standalone --print-android-sha1 with mock keytool via env password (no leak to argv or output)
+  set +e
+  out="$(
+    PATH="$td/bin:$PATH" \
+    JAVA_HOME="" \
+    MOCK_KEYTOOL_REQUIRE_ENV=1 \
+    ZAN_ANDROID_KEYSTORE_PATH="$fake_ks" \
+    ZAN_ANDROID_KEYSTORE_PASSWORD="$secret_store_pass" \
+    ZAN_ANDROID_KEY_ALIAS="zan-release" \
+    ZAN_ANDROID_KEY_PASSWORD="$secret_key_pass" \
+    bash "$0" --print-android-sha1 2>&1
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] || [[ "$out" != *"11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44"* ]]; then
+    echo "ERROR: --print-android-sha1 keystore test failed (rc=$rc, out=$out)" >&2
+    exit 1
+  fi
+  if [[ "$out" == *"$secret_store_pass"* ]] || [[ "$out" == *"$secret_key_pass"* ]]; then
+    echo "ERROR: --print-android-sha1 leaked secret password into output" >&2
+    exit 1
+  fi
+
+  # P1-2: bash -x xtrace MUST NOT leak signing passwords in --android-release or --print-android-sha1
+  set +e
+  out="$(
+    ZAN_ANDROID_KEYSTORE_PATH="$fake_ks" \
+    ZAN_ANDROID_KEYSTORE_PASSWORD="$secret_store_pass" \
+    ZAN_ANDROID_KEY_ALIAS="zan-release" \
+    ZAN_ANDROID_KEY_PASSWORD="" \
+    bash -x "$0" --android-release 2>&1
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 2 ] || [[ "$out" == *"$secret_store_pass"* ]]; then
+    echo "ERROR: bash -x --android-release leaked password or wrong rc ($rc)" >&2
+    exit 1
+  fi
+
+  set +e
+  out="$(
+    PATH="$td/bin:$PATH" \
+    JAVA_HOME="" \
+    MOCK_KEYTOOL_REQUIRE_ENV=1 \
+    ZAN_ANDROID_KEYSTORE_PATH="$fake_ks" \
+    ZAN_ANDROID_KEYSTORE_PASSWORD="$secret_store_pass" \
+    ZAN_ANDROID_KEY_ALIAS="zan-release" \
+    ZAN_ANDROID_KEY_PASSWORD="$secret_key_pass" \
+    bash -x "$0" --print-android-sha1 2>&1
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] || [[ "$out" == *"$secret_store_pass"* ]] || [[ "$out" == *"$secret_key_pass"* ]]; then
+    echo "ERROR: bash -x --print-android-sha1 leaked password or failed (rc=$rc)" >&2
+    exit 1
+  fi
+
+  # P2-1: Nonexistent keystore path -> exit 2 immediately; relative path resolves to canonical absolute path
+  rc=0
+  ZAN_ANDROID_KEYSTORE_PATH="$td/does-not-exist.jks" \
+  ZAN_ANDROID_KEYSTORE_PASSWORD="$secret_store_pass" \
+  ZAN_ANDROID_KEY_ALIAS="zan-release" \
+  ZAN_ANDROID_KEY_PASSWORD="$secret_key_pass" \
+  bash "$0" --android-release >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne 2 ]; then
+    echo "ERROR: expected exit 2 for nonexistent ZAN_ANDROID_KEYSTORE_PATH, got rc=$rc" >&2
+    exit 1
+  fi
+
+  local resolved_ks
+  resolved_ks="$(
+    cd "$td"
+    export ZAN_ANDROID_KEYSTORE_PATH="./release.jks"
+    export ZAN_ANDROID_KEYSTORE_PASSWORD="$secret_store_pass"
+    export ZAN_ANDROID_KEY_ALIAS="zan-release"
+    export ZAN_ANDROID_KEY_PASSWORD="$secret_key_pass"
+    validate_android_release_env
+    printf '%s' "$ZAN_ANDROID_KEYSTORE_PATH"
+  )"
+  if [[ "$resolved_ks" != /* ]] || [ "$resolved_ks" != "$(resolve_canonical_file_path "$fake_ks")" ]; then
+    echo "ERROR: relative ZAN_ANDROID_KEYSTORE_PATH was not canonicalized: '$resolved_ks'" >&2
+    exit 1
+  fi
+
+  # P2-2: Multiple release APK candidates -> fail non-zero and list candidates (never silently pick first)
+  local multi_dir="$td/multi-release"
+  mkdir -p "$multi_dir"
+  printf 'A' > "$multi_dir/app-release-a.apk"
+  printf 'B' > "$multi_dir/app-release-b.apk"
+  rc=0
+  set +e
+  out="$(select_single_android_apk "$multi_dir" "release" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] || [[ "$out" != *"app-release-a.apk"* ]] || [[ "$out" != *"app-release-b.apk"* ]]; then
+    echo "ERROR: select_single_android_apk did not reject multiple release APK candidates (rc=$rc, out=$out)" >&2
+    exit 1
+  fi
+
+  # R3 P2-2: Single release APK with embedded newline in filename succeeds via find -print0
+  local nl_dir="$td/nl-release"
+  mkdir -p "$nl_dir"
+  local nl_apk="$nl_dir/app"$'\n'"release.apk"
+  printf 'NL' > "$nl_apk"
+  out="$(select_single_android_apk "$nl_dir" "release")"
+  if [ "$out" != "$nl_apk" ]; then
+    echo "ERROR: select_single_android_apk failed on filename containing newline" >&2
+    exit 1
+  fi
+
+  # P2-3: Value-taking option followed by another option (e.g. --serial --print-android-sha1) -> exit 2;
+  # iOS-only + --print-android-sha1 -> exit 2
+  for bad_args in \
+    "--android-apk --install --serial --print-android-sha1" \
+    "--ios-device --profile --install" \
+    "--ios-sim --print-android-sha1" \
+    "--ios-device --unsigned --print-android-sha1"; do
+    rc=0
+    # shellcheck disable=SC2086
+    ZAN_IOS_BUNDLE_ID="" bash "$0" $bad_args >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 2 ]; then
+      echo "ERROR: expected exit 2 for 'build-mobile-hosts.sh $bad_args', got rc=$rc" >&2
+      exit 1
+    fi
+  done
+
+  # 5. iOS --ios-device OAuth/Scheme preflight: mismatch -> exit 2, standalone reversed scheme -> exit 2, match -> exit 0, unset -> exit 0
+  rc=0
+  set +e
+  out="$(
+    ZAN_IOS_BUNDLE_ID="" \
+    ZAN_IOS_OAUTH_CLIENT_ID="12345-abc.apps.googleusercontent.com" \
+    ZAN_IOS_OAUTH_REVERSED_SCHEME="com.googleusercontent.apps.99999-wrong" \
+    bash "$0" --ios-device --unsigned 2>&1
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 2 ] || [[ "$out" != *"does not match"* ]]; then
+    echo "ERROR: expected exit 2 on mismatched --ios-device OAuth client ID & reversed scheme, got rc=$rc ($out)" >&2
+    exit 1
+  fi
+
+  # P2-4: Standalone ZAN_IOS_OAUTH_REVERSED_SCHEME without ZAN_IOS_OAUTH_CLIENT_ID -> exit 2
+  rc=0
+  set +e
+  out="$(
+    ZAN_IOS_BUNDLE_ID="" \
+    ZAN_IOS_OAUTH_CLIENT_ID="" \
+    ZAN_IOS_OAUTH_REVERSED_SCHEME="com.googleusercontent.apps.12345-abc" \
+    bash "$0" --ios-device --unsigned 2>&1
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 2 ] || [[ "$out" != *"ZAN_IOS_OAUTH_CLIENT_ID"* ]]; then
+    echo "ERROR: expected exit 2 on standalone ZAN_IOS_OAUTH_REVERSED_SCHEME without client ID, got rc=$rc ($out)" >&2
+    exit 1
+  fi
+
+  rc=0
+  set +e
+  out="$(
+    ZAN_IOS_BUNDLE_ID="" \
+    ZAN_IOS_OAUTH_CLIENT_ID="not_valid_client_id" \
+    ZAN_IOS_OAUTH_REVERSED_SCHEME="" \
+    bash "$0" --ios-device --unsigned 2>&1
+  )"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 2 ]; then
+    echo "ERROR: expected exit 2 on malformed --ios-device ZAN_IOS_OAUTH_CLIENT_ID, got rc=$rc ($out)" >&2
+    exit 1
+  fi
+
+  # Matching OAuth client ID + reversed scheme passes preflight
+  (
+    ZAN_IOS_OAUTH_CLIENT_ID="12345-abc.apps.googleusercontent.com" \
+    ZAN_IOS_OAUTH_REVERSED_SCHEME="com.googleusercontent.apps.12345-abc" \
+    validate_ios_device_oauth_preflight
+  ) || { echo "ERROR: matching iOS OAuth client ID and reversed scheme failed preflight" >&2; exit 1; }
+
+  # Unset OAuth env vars preserve existing behavior (pass with exit 0)
+  (
+    ZAN_IOS_OAUTH_CLIENT_ID="" \
+    ZAN_IOS_OAUTH_REVERSED_SCHEME="" \
+    validate_ios_device_oauth_preflight
+  ) || { echo "ERROR: empty iOS OAuth env vars failed preflight" >&2; exit 1; }
+
+  # Verify Info.plist OAuth scheme injection + cross-URLType idempotent dedupe
+  local test_plist="$td/Info.plist"
+  cp "$PKG_DIR/ios/Info.plist" "$test_plist"
+  inject_and_verify_ios_info_plist_oauth_scheme "$test_plist" "surf.afk.zan" "com.googleusercontent.apps.12345-abc"
+
+  local multi_urltype_plist="$td/Info-multi.plist"
+  cp "$PKG_DIR/ios/Info.plist" "$multi_urltype_plist"
+  python3 - "$multi_urltype_plist" <<'PY'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+with p.open("rb") as f:
+    data = plistlib.load(f)
+data["CFBundleURLTypes"].append({
+    "CFBundleURLName": "surf.afk.zan.oauth",
+    "CFBundleURLSchemes": ["com.googleusercontent.apps.12345-abc"],
+})
+with p.open("wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+PY
+  inject_and_verify_ios_info_plist_oauth_scheme "$multi_urltype_plist" "surf.afk.zan" "com.googleusercontent.apps.12345-abc"
+  python3 - "$multi_urltype_plist" <<'PY'
+import pathlib, plistlib, sys
+with pathlib.Path(sys.argv[1]).open("rb") as f:
+    data = plistlib.load(f)
+first_schemes = data["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+if "com.googleusercontent.apps.12345-abc" in first_schemes:
+    raise SystemExit(f"ERROR: scheme was duplicated into CFBundleURLTypes[0]: {first_schemes!r}")
+PY
+
+  rm -rf "$td"
+  echo "OK: Android self-install (--android-release/--serial/--print-android-sha1) & iOS --ios-device OAuth preflight self-tests passed"
 }
 
 validate_out_dir() {
@@ -846,44 +1468,62 @@ file_size_bytes() {
   wc -c < "$1" | tr -d '[:space:]'
 }
 
+require_opt_value() {
+  local opt="$1"
+  local argc="$2"
+  local val="${3:-}"
+  if [ "$argc" -le 0 ] || [[ -z "${val//[[:space:]]/}" ]] || [[ "$val" == -* ]]; then
+    echo "ERROR: $opt requires a value (got '${val:-<missing>}')" >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --check-only) DO_CHECK=1 ;;
+    --check-only|--self-test) DO_CHECK=1 ;;
     --ios-sim) DO_IOS_SIM=1 ;;
     --ios-device) DO_IOS_DEVICE=1 ;;
     --unsigned) IOS_UNSIGNED=1 ;;
-    --install) IOS_INSTALL=1 ;;
+    --install) DO_INSTALL=1 ;;
     --device)
       shift
-      [ "$#" -gt 0 ] || { echo "ERROR: --device requires a device UDID or name" >&2; exit 2; }
+      require_opt_value "--device" "$#" "${1:-}"
       IOS_DEVICE_ID="$1"
       IOS_DEVICE_EXPLICIT=1
       ;;
     --sign-identity)
       shift
-      [ "$#" -gt 0 ] || { echo "ERROR: --sign-identity requires an identity name or SHA-1" >&2; exit 2; }
+      require_opt_value "--sign-identity" "$#" "${1:-}"
       IOS_SIGN_IDENTITY="$1"
       ;;
     --profile)
       shift
-      [ "$#" -gt 0 ] || { echo "ERROR: --profile requires a .mobileprovision path" >&2; exit 2; }
+      require_opt_value "--profile" "$#" "${1:-}"
       IOS_PROFILE="$1"
       ;;
     --bundle-id)
       shift
-      [ "$#" -gt 0 ] || { echo "ERROR: --bundle-id requires a bundle identifier" >&2; exit 2; }
+      require_opt_value "--bundle-id" "$#" "${1:-}"
       IOS_BUNDLE_ID="$1"
       IOS_BUNDLE_ID_EXPLICIT=1
       ;;
     --team-id)
       shift
-      [ "$#" -gt 0 ] || { echo "ERROR: --team-id requires an Apple Team ID" >&2; exit 2; }
+      require_opt_value "--team-id" "$#" "${1:-}"
       IOS_TEAM_ID="$1"
       ;;
     --android-apk) DO_ANDROID_APK=1 ;;
+    --android-release) DO_ANDROID_RELEASE=1 ;;
+    --print-android-sha1) DO_PRINT_ANDROID_SHA1=1 ;;
+    --serial)
+      shift
+      require_opt_value "--serial" "$#" "${1:-}"
+      ANDROID_SERIAL_ARG="$1"
+      ANDROID_SERIAL_EXPLICIT=1
+      ;;
     --out-dir)
       shift
-      [ "$#" -gt 0 ] || { echo "ERROR: --out-dir requires a path" >&2; exit 2; }
+      require_opt_value "--out-dir" "$#" "${1:-}"
       OUT_DIR="$1"
       ;;
     -h|--help) usage; exit 0 ;;
@@ -892,7 +1532,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-if [ "$DO_CHECK" -eq 0 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_IOS_DEVICE" -eq 0 ] && [ "$DO_ANDROID_APK" -eq 0 ]; then
+if [ "$DO_CHECK" -eq 0 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_IOS_DEVICE" -eq 0 ] && [ "$DO_ANDROID_APK" -eq 0 ] && [ "$DO_ANDROID_RELEASE" -eq 0 ] && [ "$DO_PRINT_ANDROID_SHA1" -eq 0 ]; then
   usage >&2
   exit 2
 fi
@@ -941,6 +1581,7 @@ run_check_only() {
   test_prepare_host_entry_dir_fail_closed
   test_ios_device_shell_paths
   test_ios_device_cli_validation
+  test_android_self_install_and_ios_oauth_preflight
   validate_android_app_id "${ZAN_ANDROID_APP_ID:-surf.afk.zan}"
 
   python3 - "$MOBILE_DIR" "$PION_REV" "$INVAR_REV" "$INVAR_UI_REV" <<'PY'
@@ -1318,6 +1959,62 @@ resolve_gradle_bin() {
   exit 1
 }
 
+inject_and_verify_ios_info_plist_oauth_scheme() {
+  local plist_path="$1"
+  local bundle_id="$2"
+  local effective_ios_scheme="$3"
+
+  if [ -n "$effective_ios_scheme" ]; then
+    validate_rfc3986_scheme "$effective_ios_scheme"
+    python3 - "$plist_path" "$effective_ios_scheme" <<'PY'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+scheme = sys.argv[2]
+with p.open("rb") as f:
+    data = plistlib.load(f)
+url_types = data.get("CFBundleURLTypes", [])
+if not url_types:
+    raise SystemExit("ERROR: Info.plist missing CFBundleURLTypes")
+existing_schemes = [
+    s
+    for entry in url_types
+    if isinstance(entry, dict)
+    for s in (entry.get("CFBundleURLSchemes") or [])
+]
+if scheme not in existing_schemes:
+    schemes = url_types[0].setdefault("CFBundleURLSchemes", [])
+    schemes.append(scheme)
+with p.open("wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+PY
+  fi
+
+  if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$plist_path" >/dev/null
+  fi
+  python3 - "$plist_path" "$bundle_id" "$effective_ios_scheme" <<'PY'
+import pathlib, plistlib, re, sys
+p = pathlib.Path(sys.argv[1])
+expected_bid = sys.argv[2]
+expected_scheme = sys.argv[3]
+with p.open("rb") as f:
+    data = plistlib.load(f)
+if data.get("CFBundleIdentifier") != expected_bid:
+    raise SystemExit(f"ERROR: built Info.plist CFBundleIdentifier {data.get('CFBundleIdentifier')!r} != {expected_bid!r}")
+rfc3986 = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+all_schemes = []
+for entry in data.get("CFBundleURLTypes", []):
+    for s in entry.get("CFBundleURLSchemes", []):
+        if "ZAN_IOS_OAUTH_CLIENT_PREFIX" in s or not rfc3986.match(s):
+            raise SystemExit(f"ERROR: built Info.plist contains invalid URL scheme: {s!r}")
+        all_schemes.append(s)
+if expected_scheme and expected_scheme not in all_schemes:
+    raise SystemExit(
+        f"ERROR: built Info.plist CFBundleURLSchemes missing expected OAuth scheme {expected_scheme!r}: {all_schemes!r}"
+    )
+PY
+}
+
 stage_ios_info_plist_and_verify() {
   local app_dir="$1"
   local bin_path="$2"
@@ -1328,41 +2025,7 @@ stage_ios_info_plist_and_verify() {
   if [ "$bundle_id" != "surf.afk.zan" ]; then
     plutil -replace CFBundleIdentifier -string "$bundle_id" "$app_dir/Info.plist"
   fi
-  if [ -n "$effective_ios_scheme" ]; then
-    validate_rfc3986_scheme "$effective_ios_scheme"
-    python3 - "$app_dir/Info.plist" "$effective_ios_scheme" <<'PY'
-import pathlib, plistlib, sys
-p = pathlib.Path(sys.argv[1])
-scheme = sys.argv[2]
-with p.open("rb") as f:
-    data = plistlib.load(f)
-url_types = data.get("CFBundleURLTypes", [])
-if not url_types:
-    raise SystemExit("ERROR: Info.plist missing CFBundleURLTypes")
-schemes = url_types[0].setdefault("CFBundleURLSchemes", [])
-if scheme not in schemes:
-    schemes.append(scheme)
-with p.open("wb") as f:
-    plistlib.dump(data, f, fmt=plistlib.FMT_XML)
-PY
-  fi
-
-  # Post-build Info.plist verification: valid XML, RFC 3986 schemes only, zero placeholder strings.
-  plutil -lint "$app_dir/Info.plist"
-  python3 - "$app_dir/Info.plist" "$bundle_id" <<'PY'
-import pathlib, plistlib, re, sys
-p = pathlib.Path(sys.argv[1])
-expected_bid = sys.argv[2]
-with p.open("rb") as f:
-    data = plistlib.load(f)
-if data.get("CFBundleIdentifier") != expected_bid:
-    raise SystemExit(f"ERROR: built Info.plist CFBundleIdentifier {data.get('CFBundleIdentifier')!r} != {expected_bid!r}")
-rfc3986 = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
-for entry in data.get("CFBundleURLTypes", []):
-    for s in entry.get("CFBundleURLSchemes", []):
-        if "ZAN_IOS_OAUTH_CLIENT_PREFIX" in s or not rfc3986.match(s):
-            raise SystemExit(f"ERROR: built Info.plist contains invalid URL scheme: {s!r}")
-PY
+  inject_and_verify_ios_info_plist_oauth_scheme "$app_dir/Info.plist" "$bundle_id" "$effective_ios_scheme"
 
   # Verify invar ios-privacy.md hygiene without swallowing otool/nm exit codes.
   local otool_out nm_out
@@ -1493,7 +2156,7 @@ build_ios_device() {
   echo "  size_bytes: $size_bytes"
   echo "  sha256:     $sha256"
 
-  if [ "$IOS_INSTALL" -eq 1 ]; then
+  if [ "$DO_INSTALL" -eq 1 ]; then
     local devices_json="$TMP_ROOT/devicectl-devices.json"
     xcrun devicectl list devices --json-output "$devices_json" >/dev/null
     local selected_pair target_udid target_name
@@ -1506,7 +2169,310 @@ build_ios_device() {
   fi
 }
 
+extract_sha1_fingerprint() {
+  local source_kind="${1:-apksigner}"
+  python3 -c '
+import re, sys
+kind = sys.argv[1]
+text = sys.stdin.read()
+if kind == "apksigner":
+    m = re.search(r"^\s*Signer #\d+ certificate SHA-1 digest:\s*([0-9A-Fa-f]{40})\s*$", text, re.MULTILINE)
+    if m:
+        h = m.group(1).upper()
+        print(":".join(h[i : i + 2] for i in range(0, 40, 2)))
+        sys.exit(0)
+elif kind == "keytool":
+    m = re.search(r"^\s*SHA1:\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){19})\s*$", text, re.MULTILINE)
+    if m:
+        print(m.group(1).upper())
+        sys.exit(0)
+sys.exit(1)
+' "$source_kind"
+}
+
+resolve_keytool_bin() {
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/keytool" ]; then
+    echo "$JAVA_HOME/bin/keytool"
+  elif command -v keytool >/dev/null 2>&1; then
+    command -v keytool
+  elif [ -x "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin/keytool" ]; then
+    echo "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin/keytool"
+  else
+    echo ""
+  fi
+}
+
+resolve_apksigner_bin() {
+  local bt_dir="${1:-}"
+  if [ -n "$bt_dir" ] && [ -x "$bt_dir/apksigner" ]; then
+    echo "$bt_dir/apksigner"
+    return 0
+  fi
+  if command -v apksigner >/dev/null 2>&1; then
+    command -v apksigner
+    return 0
+  fi
+  local sdk_root cand
+  for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk"; do
+    if [ -n "$sdk_root" ] && [ -d "$sdk_root/build-tools" ]; then
+      cand="$(ls -d "$sdk_root"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+      if [ -n "$cand" ] && [ -x "$cand" ]; then
+        echo "$cand"
+        return 0
+      fi
+    fi
+  done
+  echo ""
+}
+
+verify_and_print_android_apk_signature() {
+  local apk_path="$1"
+  local mode="${2:-debug}"
+  local bt_dir="${3:-}"
+  local require_sha1="${4:-0}"
+  local label="android-apk"
+  [ "$mode" = "release" ] && label="android-release"
+  [ "$mode" = "release" ] && require_sha1=1
+
+  local apksigner_bin keytool_bin
+  apksigner_bin="$(resolve_apksigner_bin "$bt_dir")"
+  keytool_bin="$(resolve_keytool_bin)"
+
+  if [ -n "$apksigner_bin" ]; then
+    local verify_out="" verify_rc=0
+    set +e
+    verify_out="$("$apksigner_bin" verify --print-certs "$apk_path" 2>&1)"
+    verify_rc=$?
+    set -e
+    if [ "$verify_rc" -ne 0 ]; then
+      echo "ERROR: [$label] apksigner verify failed for $apk_path:" >&2
+      printf '%s\n' "$verify_out" >&2
+      return "$verify_rc"
+    fi
+    local sha1=""
+    sha1="$(printf '%s\n' "$verify_out" | extract_sha1_fingerprint apksigner || true)"
+    if [ -z "$sha1" ] && [ "$require_sha1" -eq 1 ]; then
+      echo "ERROR: [$label] apksigner verified $apk_path but no valid SHA-1 certificate fingerprint was found" >&2
+      return 1
+    fi
+    echo "  signing_verified: yes (apksigner)"
+    if [ -n "$sha1" ]; then
+      echo "  signing_sha1:     $sha1"
+    else
+      echo "  signing_sha1:     (apksigner verified; SHA-1 digest not found in output)"
+    fi
+    return 0
+  fi
+
+  if [ "$mode" = "release" ]; then
+    echo "ERROR: [$label] apksigner not found (checked build-tools, PATH, ANDROID_HOME/ANDROID_SDK_ROOT/~/Library/Android/sdk); refusing unverified release APK" >&2
+    return 1
+  fi
+
+  if [ -n "$keytool_bin" ]; then
+    local kt_out="" kt_rc=0
+    set +e
+    kt_out="$("$keytool_bin" -printcert -jarfile "$apk_path" 2>&1)"
+    kt_rc=$?
+    set -e
+    local sha1=""
+    if [ "$kt_rc" -eq 0 ]; then
+      sha1="$(printf '%s\n' "$kt_out" | extract_sha1_fingerprint keytool || true)"
+    fi
+    if [ -n "$sha1" ]; then
+      echo "  signing_sha1:     $sha1"
+      return 0
+    fi
+    if [ "$require_sha1" -eq 1 ]; then
+      echo "ERROR: [$label] could not extract valid signing SHA-1 fingerprint from $apk_path (APK may be unsigned)" >&2
+      return 1
+    fi
+    echo "  signing_sha1:     (unavailable via keytool -printcert)"
+    return 0
+  fi
+
+  if [ "$require_sha1" -eq 1 ]; then
+    echo "ERROR: [$label] neither apksigner nor keytool found; cannot extract signing SHA-1 fingerprint" >&2
+    return 1
+  fi
+  echo "  signing_sha1:     (unavailable: neither apksigner nor keytool found)"
+}
+
+publish_verified_android_apk() {
+  local src_apk="$1"
+  local final_apk="$2"
+  local mode="${3:-debug}"
+  local bt_dir="${4:-}"
+  local require_sha1="${5:-0}"
+  local out_dir rc=0
+  out_dir="$(dirname "$final_apk")" || return $?
+  mkdir -p "$out_dir" || return $?
+  local staged_apk=""
+  staged_apk="$(mktemp "$out_dir/.$(basename "$final_apk").staging.XXXXXX")" || return $?
+  if cp "$src_apk" "$staged_apk"; then
+    :
+  else
+    rc=$?
+    rm -f "$staged_apk"
+    return "$rc"
+  fi
+  local sig_out="" sig_rc=0
+  set +e
+  sig_out="$(verify_and_print_android_apk_signature "$staged_apk" "$mode" "$bt_dir" "$require_sha1" 2>&1)"
+  sig_rc=$?
+  set -e
+  if [ "$sig_rc" -ne 0 ]; then
+    rm -f "$staged_apk"
+    printf '%s\n' "$sig_out" >&2
+    return "$sig_rc"
+  fi
+  if mv -f "$staged_apk" "$final_apk"; then
+    :
+  else
+    rc=$?
+    rm -f "$staged_apk"
+    return "$rc"
+  fi
+  printf '%s\n' "$sig_out"
+}
+
+select_single_android_apk() {
+  local apk_dir="$1"
+  local mode="${2:-debug}"
+  local candidates=()
+  local item
+  if [ "$mode" = "release" ]; then
+    while IFS= read -r -d '' item; do
+      [ -n "$item" ] && candidates+=("$item")
+    done < <(find "$apk_dir" -maxdepth 2 -type f -name '*.apk' ! -name '*-unsigned.apk' -print0 2>/dev/null)
+  else
+    while IFS= read -r -d '' item; do
+      [ -n "$item" ] && candidates+=("$item")
+    done < <(find "$apk_dir" -maxdepth 2 -type f -name '*.apk' -print0 2>/dev/null)
+  fi
+  if [ "${#candidates[@]}" -eq 0 ]; then
+    echo "ERROR: Gradle did not produce a${mode:+ $mode} APK under $apk_dir" >&2
+    return 1
+  fi
+  if [ "${#candidates[@]}" -gt 1 ]; then
+    echo "ERROR: found ${#candidates[@]} candidate $mode APKs under $apk_dir; refusing to silently pick first:" >&2
+    printf '  - %s\n' "${candidates[@]}" >&2
+    return 1
+  fi
+  printf '%s\n' "${candidates[0]}"
+}
+
+print_android_sha1_standalone() {
+  set +x
+  local keytool_bin
+  keytool_bin="$(resolve_keytool_bin)"
+
+  if [ -n "${ZAN_ANDROID_KEYSTORE_PATH:-}" ]; then
+    local missing=()
+    local var_name val
+    for var_name in ZAN_ANDROID_KEYSTORE_PATH ZAN_ANDROID_KEYSTORE_PASSWORD ZAN_ANDROID_KEY_ALIAS; do
+      val="${!var_name:-}"
+      if [[ -z "${val//[[:space:]]/}" ]]; then
+        missing+=("$var_name")
+      fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+      echo "ERROR: --print-android-sha1 with ZAN_ANDROID_KEYSTORE_PATH requires: ${missing[*]}" >&2
+      exit 2
+    fi
+    if [ ! -f "$ZAN_ANDROID_KEYSTORE_PATH" ] || [ ! -r "$ZAN_ANDROID_KEYSTORE_PATH" ]; then
+      echo "ERROR: keystore file not found or not readable: $ZAN_ANDROID_KEYSTORE_PATH" >&2
+      exit 2
+    fi
+    ZAN_ANDROID_KEYSTORE_PATH="$(resolve_canonical_file_path "$ZAN_ANDROID_KEYSTORE_PATH")"
+    export ZAN_ANDROID_KEYSTORE_PATH
+    [ -n "$keytool_bin" ] || { echo "ERROR: keytool not found on PATH or JAVA_HOME" >&2; exit 1; }
+    local kt_out="" kt_rc=0
+    set +e
+    kt_out="$("$keytool_bin" -list -v -keystore "$ZAN_ANDROID_KEYSTORE_PATH" -alias "$ZAN_ANDROID_KEY_ALIAS" -storepass:env ZAN_ANDROID_KEYSTORE_PASSWORD 2>&1)"
+    kt_rc=$?
+    set -e
+    if [ "$kt_rc" -ne 0 ]; then
+      echo "ERROR: keytool failed to inspect keystore '$ZAN_ANDROID_KEYSTORE_PATH' (alias='$ZAN_ANDROID_KEY_ALIAS', rc=$kt_rc)" >&2
+      exit 1
+    fi
+    local sha1=""
+    sha1="$(printf '%s\n' "$kt_out" | extract_sha1_fingerprint keytool || true)"
+    [ -n "$sha1" ] || { echo "ERROR: could not extract SHA-1 fingerprint from keytool output" >&2; exit 1; }
+    echo "[android-sha1] keystore: $ZAN_ANDROID_KEYSTORE_PATH (alias=$ZAN_ANDROID_KEY_ALIAS)"
+    echo "  signing_sha1:     $sha1"
+    return 0
+  fi
+
+  if [ -f "$OUT_DIR/android-release/zan-mobile-release.apk" ]; then
+    echo "[android-sha1] apk: $OUT_DIR/android-release/zan-mobile-release.apk"
+    verify_and_print_android_apk_signature "$OUT_DIR/android-release/zan-mobile-release.apk" "release" "" 1
+    return 0
+  fi
+  if [ -f "$OUT_DIR/android-apk/zan-mobile-debug.apk" ]; then
+    echo "[android-sha1] apk: $OUT_DIR/android-apk/zan-mobile-debug.apk"
+    verify_and_print_android_apk_signature "$OUT_DIR/android-apk/zan-mobile-debug.apk" "debug" "" 1
+    return 0
+  fi
+  if [ -f "$HOME/.android/debug.keystore" ]; then
+    [ -n "$keytool_bin" ] || { echo "ERROR: keytool not found on PATH or JAVA_HOME" >&2; exit 1; }
+    local kt_out="" kt_rc=0
+    set +e
+    kt_out="$(ZAN_ANDROID_DEBUG_STOREPASS="android" "$keytool_bin" -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass:env ZAN_ANDROID_DEBUG_STOREPASS 2>&1)"
+    kt_rc=$?
+    set -e
+    if [ "$kt_rc" -ne 0 ]; then
+      echo "ERROR: keytool failed to inspect $HOME/.android/debug.keystore (rc=$kt_rc)" >&2
+      exit 1
+    fi
+    local sha1=""
+    sha1="$(printf '%s\n' "$kt_out" | extract_sha1_fingerprint keytool || true)"
+    [ -n "$sha1" ] || { echo "ERROR: could not extract SHA-1 fingerprint from $HOME/.android/debug.keystore" >&2; exit 1; }
+    echo "[android-sha1] keystore: $HOME/.android/debug.keystore (alias=androiddebugkey)"
+    echo "  signing_sha1:     $sha1"
+    return 0
+  fi
+
+  echo "ERROR: --print-android-sha1 found no keystore or built APK; set ZAN_ANDROID_KEYSTORE_PATH/ZAN_ANDROID_KEYSTORE_PASSWORD/ZAN_ANDROID_KEY_ALIAS or build with --android-apk / --android-release first" >&2
+  exit 2
+}
+
+install_android_apk() {
+  local apk_path="$1"
+  local serial="${2:-}"
+  [ -f "$apk_path" ] || { echo "ERROR: Android APK not found for install: $apk_path" >&2; return 1; }
+  local adb_bin
+  adb_bin="$(command -v adb 2>/dev/null || true)"
+  [ -n "$adb_bin" ] || { echo "ERROR: adb not found on PATH (install Android platform-tools)" >&2; return 1; }
+  if [ -n "$serial" ]; then
+    echo "[android-install] installing $apk_path onto device serial=$serial..."
+    "$adb_bin" -s "$serial" install -r "$apk_path"
+  else
+    echo "[android-install] installing $apk_path via adb..."
+    "$adb_bin" install -r "$apk_path"
+  fi
+}
+
 build_android_apk() {
+  set +x
+  local mode="${1:-debug}"
+  local label="android-apk"
+  local gradle_task="assembleDebug"
+  local apk_subdir="debug"
+  local out_subdir="android-apk"
+  local out_filename="zan-mobile-debug.apk"
+  local summary_desc="Gradle debug APK, NOT Play Store release signed"
+
+  if [ "$mode" = "release" ]; then
+    validate_android_release_env
+    label="android-release"
+    gradle_task="assembleRelease"
+    apk_subdir="release"
+    out_subdir="android-release"
+    out_filename="zan-mobile-release.apk"
+    summary_desc="Gradle signed release APK via ZAN_ANDROID_KEYSTORE_*"
+  fi
+
   resolve_pion_toolchain
 
   local app_id="${ZAN_ANDROID_APP_ID:-surf.afk.zan}"
@@ -1544,7 +2510,7 @@ build_android_apk() {
   if [ ! -d "$invar_dir/android/app/src/main/java/dev/invar" ]; then
     local cache_invar="${XDG_CACHE_HOME:-$HOME/.cache}/zan-mobile/invar-android-${INVAR_REV}"
     if [ ! -d "$cache_invar/android/app/src/main/java/dev/invar" ]; then
-      echo "[android-apk] fetching pinned AFK-surf/invar@${INVAR_REV:0:10} android host sources into $cache_invar..."
+      echo "[$label] fetching pinned AFK-surf/invar@${INVAR_REV:0:10} android host sources into $cache_invar..."
       mkdir -p "$(dirname "$cache_invar")"
       TMP_INVAR="$(mktemp -d "$(dirname "$cache_invar")/invar-android-${INVAR_REV:0:10}.XXXXXX")"
       git init -q "$TMP_INVAR"
@@ -1588,39 +2554,33 @@ PY
   local gradle_build="$TMP_ROOT/gradle-build"
   mkdir -p "$stage_jni/arm64-v8a" "$gradle_build"
 
-  echo "[android-apk] gradle: $gradle_bin, ndk: $(basename "$ndk_dir"), build-tools: $(basename "$bt_dir")"
-  echo "[android-apk] compiling libinvar_android.so (android_arm64, --entry-symbol invar_main)..."
+  echo "[$label] gradle: $gradle_bin, ndk: $(basename "$ndk_dir"), build-tools: $(basename "$bt_dir")"
+  echo "[$label] compiling libinvar_android.so (android_arm64, --entry-symbol invar_main)..."
   "$PIONC" build --release --locked --target android_arm64 --entry-symbol invar_main \
     --emit-cdylib "$stage_jni/arm64-v8a/libinvar_android.so" "$build_entry_dir"
 
-  echo "[android-apk] running Gradle assembleDebug (isolated build & cache dirs)..."
+  echo "[$label] running Gradle $gradle_task (isolated build & cache dirs)..."
   ZAN_ANDROID_APP_ID="$app_id" "$gradle_bin" --no-daemon \
     --project-cache-dir "$TMP_ROOT/gradle-project-cache" \
     -p "$PKG_DIR/android" \
     -PzanInvarAndroidDir="$invar_dir/android" \
     -PzanAndroidJniLibsDir="$stage_jni" \
     -PzanAndroidBuildDir="$gradle_build" \
-    assembleDebug
+    "$gradle_task"
 
-  local built_apk
-  built_apk="$(find "$gradle_build/outputs/apk/debug" -maxdepth 2 -name '*.apk' | sort | head -n 1 || true)"
-  [ -f "$built_apk" ] || { echo "ERROR: Gradle assembleDebug did not produce an APK under $gradle_build/outputs/apk/debug" >&2; exit 1; }
+  local built_apk=""
+  built_apk="$(select_single_android_apk "$gradle_build/outputs/apk/$apk_subdir" "$mode")"
 
-  local apk_out="$OUT_DIR/android-apk"
-  local final_apk="$apk_out/zan-mobile-debug.apk"
-  mkdir -p "$apk_out"
-  cp "$built_apk" "$final_apk"
-
-  # Verify merged manifest minSdk=30 and required runtime DEX classes (no silent missing runtime deps).
+  # Verify merged manifest minSdk=30 and required runtime DEX classes BEFORE publishing to final output.
   local badging_file="$TMP_ROOT/badging.txt"
   local dex_file="$TMP_ROOT/dexdump.txt"
-  "$bt_dir/aapt2" dump badging "$final_apk" > "$badging_file"
+  "$bt_dir/aapt2" dump badging "$built_apk" > "$badging_file"
   if ! grep -Eq "^(minSdkVersion|sdkVersion):'30'$" "$badging_file"; then
     echo "ERROR: expected minSdkVersion:'30' / sdkVersion:'30' in APK badging:" >&2
     head -n 10 "$badging_file" >&2
     exit 1
   fi
-  "$bt_dir/dexdump" -f "$final_apk" > "$dex_file"
+  "$bt_dir/dexdump" -f "$built_apk" > "$dex_file"
   local req_class
   for req_class in \
     "Lkotlin/jvm/internal/Intrinsics;" \
@@ -1636,16 +2596,37 @@ PY
     fi
   done
 
+  local apk_out="$OUT_DIR/$out_subdir"
+  local final_apk="$apk_out/$out_filename"
+  local require_sha1=0
+  if [ "$mode" = "release" ] || [ "$DO_PRINT_ANDROID_SHA1" -eq 1 ]; then
+    require_sha1=1
+  fi
+  local sig_summary
+  sig_summary="$(publish_verified_android_apk "$built_apk" "$final_apk" "$mode" "$bt_dir" "$require_sha1")"
+
   local size_bytes sha256
   size_bytes="$(file_size_bytes "$final_apk")"
   sha256="$(shasum -a 256 "$final_apk" | awk '{print $1}')"
-  echo "[android-apk] BUILT (Gradle debug APK, NOT Play Store release signed):"
-  echo "  apk_path:   $final_apk"
-  echo "  app_id:     $app_id"
-  echo "  min_sdk:    30"
-  echo "  size_bytes: $size_bytes"
-  echo "  sha256:     $sha256"
+  echo "[$label] BUILT ($summary_desc):"
+  echo "  apk_path:         $final_apk"
+  echo "  app_id:           $app_id"
+  echo "  min_sdk:          30"
+  echo "  size_bytes:       $size_bytes"
+  echo "  sha256:           $sha256"
+  printf '%s\n' "$sig_summary"
+
+  if [ "$DO_INSTALL" -eq 1 ]; then
+    install_android_apk "$final_apk" "$ANDROID_SERIAL_ARG"
+    echo "[$label] INSTALLED${ANDROID_SERIAL_ARG:+ on serial=$ANDROID_SERIAL_ARG}"
+  fi
 }
+
+# Standalone --print-android-sha1 skips full static self-tests for fast inspection (and avoids self-test recursion).
+if [ "$DO_PRINT_ANDROID_SHA1" -eq 1 ] && [ "$DO_CHECK" -eq 0 ] && [ "$DO_IOS_SIM" -eq 0 ] && [ "$DO_IOS_DEVICE" -eq 0 ] && [ "$DO_ANDROID_APK" -eq 0 ] && [ "$DO_ANDROID_RELEASE" -eq 0 ]; then
+  print_android_sha1_standalone
+  exit 0
+fi
 
 # Always run static validation first.
 run_check_only
@@ -1659,5 +2640,9 @@ if [ "$DO_IOS_DEVICE" -eq 1 ]; then
 fi
 
 if [ "$DO_ANDROID_APK" -eq 1 ]; then
-  build_android_apk
+  build_android_apk debug
+fi
+
+if [ "$DO_ANDROID_RELEASE" -eq 1 ]; then
+  build_android_apk release
 fi
