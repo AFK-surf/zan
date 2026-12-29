@@ -1,12 +1,15 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SYNC_BRIDGE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SYNC_BRIDGE_H_
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "base/files/file_path.h"
+#include "base/functional/callback.h"
 #include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
@@ -89,6 +92,16 @@ bool WriteSyncOutboxBlocking(const base::FilePath& user_data_dir,
 // When `subcommand == "delete-remote"`, `confirm` must be true and
 // `expected_email` must be a valid non-empty single-`@` email (passed as
 // `--expected-email <email>`); otherwise fails closed without spawning.
+// State values shared between `RunSyncCommandBlocking` and the UI-thread
+// `on_auth_url` handler for `login --no-browser` in-Zan OAuth tab opening.
+inline constexpr int kAuthUrlOpenPending = 0;
+inline constexpr int kAuthUrlOpenSucceeded = 1;
+inline constexpr int kAuthUrlOpenRejected = 2;
+
+using OAuthLaunchCallback = base::OnceCallback<void(
+    std::string auth_url,
+    std::shared_ptr<std::atomic<int>> open_state)>;
+
 SyncStatusInfo RunSyncCommandBlocking(
     std::string_view subcommand,
     const base::FilePath& user_data_dir,
@@ -98,7 +111,9 @@ SyncStatusInfo RunSyncCommandBlocking(
     bool confirm,
     base::TimeDelta timeout = base::TimeDelta(),
     bool enabled = true,
-    std::string_view expected_email = {});
+    std::string_view expected_email = {},
+    std::shared_ptr<std::atomic<bool>> cancel_flag = nullptr,
+    OAuthLaunchCallback on_auth_url = {});
 
 // Serializes `SyncStatusInfo` + per-category `SyncPrefs` into the snapshot /
 // RPC dict format (`syncStatus`).

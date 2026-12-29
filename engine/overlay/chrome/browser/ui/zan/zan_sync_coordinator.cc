@@ -5,14 +5,23 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
+#include "chrome/browser/ui/browser_window.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/version_info/version_info.h"
 #include "content/public/browser/network_service_instance.h"
+#include "ui/base/page_transition_types.h"
+#include "ui/base/window_open_disposition.h"
+#include "url/gurl.h"
 
 namespace zan {
 
@@ -811,6 +820,62 @@ void ZanSyncCoordinator::OnOutboxStoreRead(
                       std::move(outbox), snap_seq);
 }
 
+void ZanSyncCoordinator::OpenOAuthUrlInProfile(
+    uint64_t op_gen,
+    std::string auth_url,
+    std::shared_ptr<std::atomic<int>> open_state) {
+  auto reject = [&]() {
+    if (open_state) {
+      open_state->store(kAuthUrlOpenRejected, std::memory_order_release);
+    }
+  };
+  if (shutting_down_ || permanently_deleted_ || !in_flight_ ||
+      op_gen != session_gen_ || !profile_ || profile_->ShutdownStarted() ||
+      IsPermanentlyDeleted() ||
+      (active_op_cancel_ &&
+       active_op_cancel_->load(std::memory_order_acquire))) {
+    reject();
+    return;
+  }
+  const GURL url(auth_url);
+  if (!url.is_valid()) {
+    reject();
+    return;
+  }
+  Profile* original = profile_->GetOriginalProfile();
+  if (!original || original->ShutdownStarted()) {
+    reject();
+    return;
+  }
+  BrowserWindowInterface* target = nullptr;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach(
+        [&](BrowserWindowInterface* window) {
+          if (!window || window->IsDeleteScheduled() ||
+              window->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
+              window->GetProfile() != original) {
+            return true;
+          }
+          target = window;
+          return false;
+        },
+        BrowserCollection::Order::kActivation);
+  }
+  if (!target) {
+    reject();
+    return;
+  }
+  NavigateParams nav_params(target, url, ui::PAGE_TRANSITION_LINK);
+  nav_params.disposition = WindowOpenDisposition::kNewForegroundTab;
+  nav_params.window_action = NavigateParams::WindowAction::kShowWindow;
+  ::Navigate(&nav_params);
+  const bool opened = nav_params.navigated_or_inserted_contents != nullptr;
+  if (open_state) {
+    open_state->store(opened ? kAuthUrlOpenSucceeded : kAuthUrlOpenRejected,
+                      std::memory_order_release);
+  }
+}
+
 void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
                                              uint64_t sync_epoch,
                                              std::string subcommand,
@@ -822,15 +887,55 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
   const std::string scopes_csv = ComputeEnabledScopesCsv(eff);
   const bool enabled = (subcommand == "login") ? true : eff.enabled;
   auto cancel = active_op_cancel_;
+  OAuthLaunchCallback on_auth_url;
+  if (subcommand == "login") {
+    scoped_refptr<base::SequencedTaskRunner> ui_runner =
+        base::SequencedTaskRunner::GetCurrentDefault();
+    base::WeakPtr<ZanSyncCoordinator> weak_self = weak_factory_.GetWeakPtr();
+    on_auth_url = base::BindOnce(
+        [](scoped_refptr<base::SequencedTaskRunner> runner,
+           base::WeakPtr<ZanSyncCoordinator> self, uint64_t gen,
+           std::string url, std::shared_ptr<std::atomic<int>> open_st) {
+          base::ScopedClosureRunner reject_on_drop(base::BindOnce(
+              [](std::shared_ptr<std::atomic<int>> st) {
+                int expected = kAuthUrlOpenPending;
+                if (st) {
+                  st->compare_exchange_strong(expected, kAuthUrlOpenRejected,
+                                              std::memory_order_acq_rel);
+                }
+              },
+              open_st));
+          runner->PostTask(
+              FROM_HERE,
+              base::BindOnce(
+                  [](base::WeakPtr<ZanSyncCoordinator> coord, uint64_t g,
+                     std::string u, std::shared_ptr<std::atomic<int>> st,
+                     base::ScopedClosureRunner /*guard*/) {
+                    if (!coord) return;
+                    coord->OpenOAuthUrlInProfile(g, std::move(u),
+                                                 std::move(st));
+                  },
+                  self, gen, std::move(url), std::move(open_st),
+                  std::move(reject_on_drop)));
+        },
+        std::move(ui_runner), std::move(weak_self), op_gen);
+  }
+  // Use `SKIP_ON_SHUTDOWN` for `login` so normal browser shutdown waits for
+  // the 50ms cancel poll slice to terminate `zan-sync` and release its lock.
+  const base::TaskShutdownBehavior shutdown_behavior =
+      (subcommand == "login")
+          ? base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN
+          : base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN;
   base::ThreadPool::PostTaskAndReplyWithResult(
       FROM_HERE,
-      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
-       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+      {base::MayBlock(), base::WithBaseSyncPrimitives(),
+       base::TaskPriority::USER_VISIBLE, shutdown_behavior},
       base::BindOnce(
           [](std::string sub, base::FilePath udd, base::FilePath ed,
              std::string pid, std::string scopes, bool conf, bool en,
              bool import_spaces, std::string exp_email, std::string outbox,
-             uint64_t snap_seq, std::shared_ptr<std::atomic<bool>> cancel_flag) {
+             uint64_t snap_seq, std::shared_ptr<std::atomic<bool>> cancel_flag,
+             OAuthLaunchCallback auth_cb) {
             SyncRunResult res;
             if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
               res.cancelled = true;
@@ -853,7 +958,11 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
             }
             res.status = RunSyncCommandBlocking(
                 sub, udd, ed, pid, scopes, conf, base::TimeDelta(), en,
-                exp_email);
+                exp_email, cancel_flag, std::move(auth_cb));
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+              res.cancelled = true;
+              return res;
+            }
             if (sub != "logout" && sub != "delete-remote") {
               res.inbox = ReadSyncInboxBlocking(udd, pid);
             }
@@ -882,7 +991,7 @@ void ZanSyncCoordinator::LaunchOperationTask(uint64_t op_gen,
           scopes_csv, confirm, enabled,
           subcommand == "sync" && EffectivePrefs().spaces,
           std::move(expected_email), std::move(outbox_json), built_dirty_seq,
-          std::move(cancel)),
+          std::move(cancel), std::move(on_auth_url)),
       base::BindOnce(&ZanSyncCoordinator::OnOperationFinished,
                      weak_factory_.GetWeakPtr(), op_gen, sync_epoch,
                      subcommand));
@@ -1251,7 +1360,8 @@ void ZanSyncCoordinator::FlushOnShutdownIfDirty() {
   if (profile_id_.empty() || scopes_csv.empty()) return;
   base::ThreadPool::PostTask(
       FROM_HERE,
-      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+      {base::MayBlock(), base::WithBaseSyncPrimitives(),
+       base::TaskPriority::USER_VISIBLE,
        base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
       base::BindOnce(
           [](base::FilePath udd, base::FilePath ed, std::string pid,

@@ -143,6 +143,9 @@ class ZanSyncCoordinator
                            std::string expected_email,
                            std::string outbox_json,
                            uint64_t built_dirty_seq);
+  void OpenOAuthUrlInProfile(uint64_t op_gen,
+                             std::string auth_url,
+                             std::shared_ptr<std::atomic<int>> open_state);
   void OnOperationFinished(uint64_t op_gen,
                            uint64_t sync_epoch,
                            std::string subcommand,
