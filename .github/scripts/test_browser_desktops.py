@@ -508,7 +508,7 @@ class DesktopTest(unittest.TestCase):
         def field(body, name):
             return re.search(rf"(?m)^ +{name}: (.+)$", body)[1]
 
-        self.assertEqual(field(desktop, "if"), "inputs.repeats == '1' && inputs.suites == 'all'")
+        self.assertEqual(field(desktop, "if"), "inputs.repeats == '1' && inputs.suites == 'all' && !inputs.sync_five_scopes")
         self.assertEqual(field(desktop.split("\n      - name: Run browser suites\n", 1)[1], "if"), "inputs.version == ''")
         for body, guard in ((desktop, "inputs.version == ''"), (soak, "inputs.suites == 'all'")):
             steps = body.split("\n      - name: ")[1:]

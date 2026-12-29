@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from socketserver import ThreadingTCPServer
 import subprocess
 import sys
@@ -163,10 +164,19 @@ def _make_mock_google_handler(state: _LoopbackMockGoogleState):
                 if not email:
                     self._send_json(401, {"error": "unauthorized"})
                     return
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                m_name = re.search(r"name='([^']+)'", q)
                 with state.lock:
                     files = [
-                        {"id": m["id"], "name": m["name"], "version": str(m["version"])}
+                        {
+                            "id": m["id"],
+                            "name": m["name"],
+                            "size": str(len(m["content"])),
+                            "version": str(m["version"]),
+                        }
                         for m in state._acct(email).values()
+                        if not m_name or m["name"] == m_name.group(1)
                     ]
                 self._send_json(200, {"files": files})
                 return
@@ -184,6 +194,32 @@ def _make_mock_google_handler(state: _LoopbackMockGoogleState):
                     return
                 if qs.get("alt") == ["media"]:
                     raw = meta["content"]
+                    rng = self.headers.get("Range")
+                    if rng:
+                        m = re.match(r"bytes=(\d+)-(\d*)", rng.strip())
+                        if not m:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{len(raw)}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        start = int(m.group(1))
+                        end = int(m.group(2)) if m.group(2) else len(raw) - 1
+                        if start >= len(raw) or end < start:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{len(raw)}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        end = min(end, len(raw) - 1)
+                        chunk = raw[start : end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{len(raw)}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Content-Length", str(len(raw)))

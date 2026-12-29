@@ -42,7 +42,7 @@ on:
           - 'full'
           - 'smoke'
       only_job:
-        description: 'Optional single job id to run on workflow_dispatch (empty or all = full matrix; e.g. updater-win-sfx, native-ui-win, native-ui, native-ui-offline, updater, updater-win, win-installer-smoke, browser-mac, browser-win, patch-cold-check, mobile)'
+        description: 'Optional single job id to run on workflow_dispatch (empty or all = full matrix; e.g. updater-win-sfx, native-ui-win, native-ui, native-ui-offline, updater, updater-win, win-installer-smoke, browser-mac, browser-win, sync-five-scopes-mac, sync-five-scopes-win, patch-cold-check, mobile)'
         required: false
         type: string
         default: ''
@@ -267,9 +267,9 @@ jobs:
           only_job="${INPUT_ONLY_JOB:-}"
           case "${only_job}" in
             ""|all) only_job="" ;;
-            updater|updater-win|updater-win-sfx|win-installer-smoke|native-ui|native-ui-offline|native-ui-win|browser-mac|browser-win|patch-cold-check|mobile) ;;
+            updater|updater-win|updater-win-sfx|win-installer-smoke|native-ui|native-ui-offline|native-ui-win|browser-mac|browser-win|sync-five-scopes-mac|sync-five-scopes-win|patch-cold-check|mobile) ;;
             *)
-              echo "::error::Invalid only_job input (expected empty, 'all', or one of: updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, patch-cold-check, mobile)" >&2
+              echo "::error::Invalid only_job input (expected empty, 'all', or one of: updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, sync-five-scopes-mac, sync-five-scopes-win, patch-cold-check, mobile)" >&2
               exit 1
               ;;
           esac
@@ -1380,7 +1380,7 @@ jobs:
       prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
-    if: needs.changes.outputs.ui_mac == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_mac_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac')
+    if: needs.changes.outputs.ui_mac == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_mac_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui' || needs.changes.outputs.only_job == 'browser-mac' || needs.changes.outputs.only_job == 'sync-five-scopes-mac')
     runs-on: macos-15
     # 8m20s has been seen with the long leak gate and the real browser cases both due: 15 leaves a slow runner room.
     timeout-minutes: 15
@@ -1755,6 +1755,7 @@ jobs:
           ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
           ZAN_RUN_UPDATER_TESTS: ${{ needs.changes.outputs.updater_mac == 'true' && '1' || '0' }}
+          ZAN_BUILD_SYNC_HELPER: ${{ github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-mac' && '1' || '0' }}
           ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui
         run: |
           chmod +x "$PIONC" "$PION_QBE" "$ZAN_UPDATE_WINDOW_SMOKE_BIN"
@@ -1762,6 +1763,20 @@ jobs:
           if [[ "$ZAN_BUILD_TRACE" == 1 ]]; then
             python3 ui/scripts/real_browser/mac_candidate.py --stage
           fi
+          if [[ "$ZAN_BUILD_SYNC_HELPER" == 1 ]]; then
+            mkdir -p ui/out/sync-mac
+            "$PIONC" build --locked --release sync/pion -o ui/out/sync-mac/zan-sync
+            chmod +x ui/out/sync-mac/zan-sync
+          fi
+
+      - name: Upload zan-sync helper (sync-five-scopes-mac only)
+        if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-mac'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-sync-darwin-arm64-attempt-${{ github.run_attempt }}
+          path: ui/out/sync-mac/
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload browser candidate
         id: candidate
@@ -2068,7 +2083,7 @@ jobs:
       prune_prefixes: ${{ steps.prune-out.outputs.prefixes }}
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
     needs: changes
-    if: needs.changes.outputs.ui_win == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_win_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-win' || needs.changes.outputs.only_job == 'browser-win')
+    if: needs.changes.outputs.ui_win == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.ui_win_pr == 'true') && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'native-ui-win' || needs.changes.outputs.only_job == 'browser-win' || needs.changes.outputs.only_job == 'sync-five-scopes-win')
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:
@@ -2398,6 +2413,7 @@ jobs:
           set "PION_SRC=%CD%\ui\deps\pion"
           set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
           set "ZAN_BROWSER_CHANGED=${{ needs.changes.outputs.browser }}"
+          set "ZAN_BUILD_SYNC_HELPER=${{ github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-win' && '1' || '0' }}"
           set "INVENTORY=%RUNNER_TEMP%\zan-inventory-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%.tsv"
           set "ZAN_CPP_CAS_DIR=%RUNNER_TEMP%\zan-cpp-cas"
           if "${{ github.ref }}"=="refs/heads/main" set "ZAN_CPP_CAS_PRUNE_UNUSED=1"
@@ -2409,6 +2425,20 @@ jobs:
             python -X utf8 ui/scripts/real_browser/win_candidate.py --stage
             if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
           )
+          if "%ZAN_BUILD_SYNC_HELPER%"=="1" (
+            mkdir ui\out\sync-win 2>nul
+            "%PIONC%" build --locked --release sync/pion -o ui\out\sync-win\zan-sync.exe
+            if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
+          )
+
+      - name: Upload zan-sync helper (sync-five-scopes-win only)
+        if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-win'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zan-sync-win32-x64-attempt-${{ github.run_attempt }}
+          path: ui/out/sync-win/
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload browser candidate
         id: candidate
@@ -2507,7 +2537,7 @@ jobs:
   browser-mac:
     name: Browser darwin-arm64
     needs: [changes, native-ui]
-    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-mac')
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-mac' || needs.changes.outputs.only_job == 'sync-five-scopes-mac')
     permissions:
       contents: read
       actions: read
@@ -2522,11 +2552,12 @@ jobs:
       suites: ${{ needs.changes.outputs.browser_suites }}
       tier: ${{ needs.changes.outputs.browser_tier }}
       run_extended_smoke: ${{ needs.changes.outputs.run_extended_smoke == 'true' }}
+      sync_five_scopes: ${{ github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-mac' }}
 
   browser-win:
     name: Browser win32-x64
     needs: [changes, native-ui-win]
-    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-win')
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || needs.changes.outputs.only_job == '' || needs.changes.outputs.only_job == 'browser-win' || needs.changes.outputs.only_job == 'sync-five-scopes-win')
     permissions:
       contents: read
       actions: read
@@ -2541,6 +2572,7 @@ jobs:
       suites: ${{ needs.changes.outputs.browser_suites }}
       tier: ${{ needs.changes.outputs.browser_tier }}
       run_extended_smoke: ${{ needs.changes.outputs.run_extended_smoke == 'true' }}
+      sync_five_scopes: ${{ github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-win' }}
 
   patch-cold-check:
     outputs:
