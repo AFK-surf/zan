@@ -897,3 +897,234 @@ test "space_theme: rail translucent ground 3-stop gradient matches host SmoothFa
   )
   t.dispose()
 }
+
+test "space_theme_color_at: 1/2/3-stop linear & smooth_stops and Paper match GPU ground within 1/255" {
+  let c0 : Int64 = 0xF5A65BFFL
+  let c1 : Int64 = 0xE86F51FFL
+  let c2 : Int64 = 0xF9C39EFFL
+  let ch = fn(col : Int64, shift : Int) -> Int { ((col >> shift) & 0xFFL).to_int() }
+  let max_rgb_diff = fn(a : Int64, b : Int64) -> Int {
+    let dr = (ch(a, 24) - ch(b, 24)).abs()
+    let dg = (ch(a, 16) - ch(b, 16)).abs()
+    let db = (ch(a, 8) - ch(b, 8)).abs()
+    let m = if dr > dg { dr } else { dg }
+    if db > m { db } else { m }
+  }
+  let fade_at = fn(d : Double, len : Double) -> Double {
+    if len == 0.0 { return 1.0 }
+    if len < 0.0 {
+      let k = dmath::clamp(d / (-len), 0.0, 1.0)
+      let u = 1.0 - k
+      return 1.0 - u * u * u * (4.0 - 3.0 * u)
+    }
+    dmath::clamp(d / len, 0.0, 1.0)
+  }
+  let eval_gpu_at = fn(t : ui::Tester, px : Double, py : Double) -> Int64 {
+    let insts = t.drawn_instances()
+    let cuts = t.drawn_cut()
+    let mut dr = 0.0
+    let mut dg = 0.0
+    let mut db = 0.0
+    let mut da = 0.0
+    for i, inst in insts {
+      let kind = inst[5].to_int()
+      if kind != 0 && kind != 16 { continue }
+      let (cx0, cy0, cx1, cy1) = cuts[i].5
+      if px < cx0 || px >= cx1 || py < cy0 || py >= cy1 { continue }
+      let ix = inst[0]
+      let iy = inst[1]
+      let iw = inst[2]
+      let ih = inst[3]
+      if px < ix || px >= ix + iw || py < iy || py >= iy + ih { continue }
+      let (sr, sg, sb, sa) = if kind == 16 {
+        let u = if iw > 0.0 { dmath::clamp((px - ix) / iw, 0.0, 1.0) } else { 0.0 }
+        let v = if ih > 0.0 { dmath::clamp((py - iy) / ih, 0.0, 1.0) } else { 0.0 }
+        let dx = inst[21]
+        let dy = inst[22]
+        let t = dmath::clamp((u - 0.5) * dx + (v - 0.5) * dy + 0.5, 0.0, 1.0)
+        (
+          inst[8] + (inst[12] - inst[8]) * t,
+          inst[9] + (inst[13] - inst[9]) * t,
+          inst[10] + (inst[14] - inst[10]) * t,
+          dmath::clamp(inst[11] + (inst[15] - inst[11]) * t, 0.0, 1.0),
+        )
+      } else {
+        let f = dmath::clamp(
+          inst[11] *
+            fade_at(py - inst[52], inst[53]) *
+            fade_at(inst[54] - py, inst[55]) *
+            fade_at(px - inst[56], inst[57]) *
+            fade_at(inst[58] - px, inst[59]),
+          0.0,
+          1.0,
+        )
+        (inst[8], inst[9], inst[10], f)
+      }
+      if sa <= 0.0 { continue }
+      let nr = sr * sa + dr * da * (1.0 - sa)
+      let ng = sg * sa + dg * da * (1.0 - sa)
+      let nb = sb * sa + db * da * (1.0 - sa)
+      let na = sa + da * (1.0 - sa)
+      if na > 0.0 {
+        dr = nr / na
+        dg = ng / na
+        db = nb / na
+        da = na
+      }
+    }
+    let ri = dmath::clamp((dr * 255.0).round(), 0.0, 255.0).to_int().to_int64()
+    let gi = dmath::clamp((dg * 255.0).round(), 0.0, 255.0).to_int().to_int64()
+    let bi = dmath::clamp((db * 255.0).round(), 0.0, 255.0).to_int().to_int64()
+    (ri << 24) | (gi << 16) | (bi << 8) | 0xFFL
+  }
+  let model = ntp_test_model(ui::Field::new(), signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false }))
+  let sw = 284.0
+  let sh = 720.0
+  let wf = (996.0, 40.0, 1280.0, 760.0)
+  // 1-stop, 2-stop, and 3-stop linear (`build_space_theme_ground`) + smooth (`build_rail_translucent_ground`).
+  for stops in [[c0], [c0, c2], [c0, c1, c2]] {
+    let t_lin = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.fill().ground(view::Live::Is(stops[0]))
+      build_space_theme_ground(
+        root,
+        model,
+        stops_by=fn() { stops },
+        sidebar_paper=fn() { false },
+        window_frame=Some(fn() { wf }),
+        paper_grain=fn() { false },
+      )
+    }, w=sw, h=sh, theme=lg::ui_theme)
+    t_lin.draw()
+    let ff = space_theme_full_frame(wf, sw, sh, false)
+    for pt in [(40.0, 0.5), (40.0, 360.0), (40.0, 712.0), (244.0, 0.5), (244.0, 712.0)] {
+      let gpu = eval_gpu_at(t_lin, pt.0, pt.1)
+      let got = space_theme_color_at(stops, 0.0, false, ff, pt.0, pt.1, smooth_stops=false)
+      let diff = max_rgb_diff(gpu, got)
+      debug_assert(diff <= 1, "linear \{stops.length()}-stop at (\{pt.0},\{pt.1}): gpu=\{gpu} vs sampler=\{got} diff=\{diff}")
+    }
+    t_lin.dispose()
+
+    let t_sm = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.fill()
+      build_rail_translucent_ground(
+        root,
+        model,
+        fn() { true },
+        fn() { (stops, 0.0, 0.0) },
+        window_frame=Some(fn() { wf }),
+        fn(_) { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: 0.0, dh: 0.0, corners: None } },
+        fn(_) { 1.0 },
+        fn(_) { view::GroundShape::{ dx: 0.0, dy: 0.0, dw: -sw, dh: 0.0, corners: None } },
+        fn(_) { 0.0 },
+        fn(_) { () },
+      )
+    }, w=sw, h=sh, theme=lg::ui_theme)
+    t_sm.draw()
+    for pt in [(40.0, 0.5), (40.0, 360.0), (40.0, 712.0), (244.0, 0.5), (244.0, 712.0)] {
+      let gpu = eval_gpu_at(t_sm, pt.0, pt.1)
+      let got = space_theme_color_at(stops, 0.0, false, ff, pt.0, pt.1, smooth_stops=true)
+      let diff = max_rgb_diff(gpu, got)
+      debug_assert(diff <= 1, "smooth \{stops.length()}-stop at (\{pt.0},\{pt.1}): gpu=\{gpu} vs sampler=\{got} diff=\{diff}")
+    }
+    t_sm.dispose()
+  }
+  // Paper light & dark (`paper_alpha = 1.0` matches `st_paper_color_at` directly; `0.5` blends cleanly).
+  for dark in [false, true] {
+    let ff = space_theme_full_frame((0.0, 40.0, 1280.0, 760.0), sw, sh, true)
+    let p_top = space_theme_color_at([0x000000FFL], 1.0, dark, ff, 244.0, 0.0)
+    let p_bot = space_theme_color_at([0x000000FFL], 1.0, dark, ff, 244.0, 712.0)
+    let exp_top = st_paper_color_at(dark, 244.0 / 1280.0, 40.0 / 760.0)
+    let exp_bot = st_paper_color_at(dark, 244.0 / 1280.0, 752.0 / 760.0)
+    debug_assert(max_rgb_diff(p_top, exp_top) == 0 && max_rgb_diff(p_bot, exp_bot) == 0,
+      "Paper dark=\{dark} sampler must match st_paper_color_at exactly")
+    let half = space_theme_color_at([c0], 0.5, dark, ff, 244.0, 0.0)
+    let exp_half = shell_mix(c0, exp_top, 0.5)
+    debug_assert(max_rgb_diff(half, exp_half) <= 1, "Paper half-alpha blend must match shell_mix")
+  }
+}
+
+test "rail_hover_join: concave fillet, arc shadow, and curved rim geometry mirror cleanly and never enter [PB, H]" {
+  let h = 720.0
+  let pb = rail_hover_join_page_bottom(h)
+  debug_assert((pb - 712.0).abs() < 0.01, "PB must be H - 8 = 712, got \{pb}")
+  let fw = RAIL_JOIN_FADE_W
+  // 1. Top & bottom 8pt concave fillets on left and right: exact mirror `x' = fw - x` and 0.5pt card overlap.
+  let jl = rail_hover_join_shapes(h, false, 0xEEDDCCFFL, 0xDDCCBBFFL)
+  let jr = rail_hover_join_shapes(h, true, 0xEEDDCCFFL, 0xDDCCBBFFL)
+  debug_assert(jl.length() == 2 && jr.length() == 2, "expected 2 concave fillets (top + bottom), got \{jl.length()}/\{jr.length()}")
+  for idx in 0..<2 {
+    let pl = jl[idx].outlines[0].0
+    let pr = jr[idx].outlines[0].0
+    debug_assert(jl[idx].outlines[0].1 && jr[idx].outlines[0].1, "fillet contour must be closed")
+    debug_assert(pl.length() == pr.length() && pl.length() >= 8, "mirrored fillets must have identical vertex count")
+    let mut min_lx = 1.0e9
+    let mut max_lx = -1.0e9
+    let mut min_rx = 1.0e9
+    let mut max_rx = -1.0e9
+    let mut max_y = -1.0e9
+    for i in 0..<(pl.length() / 2) {
+      let lx = pl[i * 2]
+      let ly = pl[i * 2 + 1]
+      let rx = pr[i * 2]
+      let ry = pr[i * 2 + 1]
+      debug_assert((lx + rx - fw).abs() <= 0.05 && (ly - ry).abs() <= 0.05,
+        "fillet[\{idx}] vertex \{i} not mirrored: (\{lx},\{ly}) vs (\{rx},\{ry})")
+      if lx < min_lx { min_lx = lx }
+      if lx > max_lx { max_lx = lx }
+      if rx < min_rx { min_rx = rx }
+      if rx > max_rx { max_rx = rx }
+      if ly > max_y { max_y = ly }
+    }
+    debug_assert((min_lx - (-0.5)).abs() <= 0.05 && (max_lx - 8.0).abs() <= 0.05,
+      "left fillet X span [\{min_lx}, \{max_lx}] must be [-0.5, 8.0]")
+    debug_assert((min_rx - (fw - 8.0)).abs() <= 0.05 && (max_rx - (fw + 0.5)).abs() <= 0.05,
+      "right fillet X span [\{min_rx}, \{max_rx}] must be [6.0, 14.5]")
+    debug_assert(max_y <= pb + 0.01, "fillet must never extend into [PB, H], got max_y=\{max_y}")
+  }
+  // 2. Arc shadows: non-empty on left & right, mirrored, strictly in [0, PB], empty on degenerate height.
+  let al = rail_hover_arc_shadow_shapes(pb, false, false)
+  let ar = rail_hover_arc_shadow_shapes(pb, true, false)
+  debug_assert(al.length() > 0 && al.length() == ar.length(), "arc shadow shapes must be non-empty and symmetric")
+  debug_assert(rail_hover_arc_shadow_shapes(15.9, false, false).is_empty(), "degenerate PB < 16.0 returns empty arcs")
+  for sh in al {
+    let pts = sh.outlines[0].0
+    for i in 0..<(pts.length() / 2) {
+      let y = pts[i * 2 + 1]
+      debug_assert(y >= -0.01 && y <= pb + 0.01, "arc shadow must stay in [0, PB], got y=\{y}")
+    }
+  }
+  // 3. Curved 1pt hairline: straight [8, PB-8], concave arcs fading before y=0 and y=PB, zero stroke in [PB, H].
+  let rl = rail_hover_rim_shapes(h, false, 0x00000014L)
+  let rr = rail_hover_rim_shapes(h, true, 0x00000014L)
+  debug_assert(rl.length() > 3 && rl.length() == rr.length(), "rim shapes must include straight + top/bottom fading arcs")
+  let mid_l = rl[0].outlines[0].0
+  let mid_r = rr[0].outlines[0].0
+  debug_assert((mid_l[0] - (-0.5)).abs() <= 0.01 && (mid_l[1] - 8.0).abs() <= 0.01 && (mid_l[3] - (pb - 8.0)).abs() <= 0.01,
+    "left rim straight must span x=-0.5, y=[8, PB-8]")
+  debug_assert((mid_r[0] - (fw + 0.5)).abs() <= 0.01 && (mid_r[1] - 8.0).abs() <= 0.01 && (mid_r[3] - (pb - 8.0)).abs() <= 0.01,
+    "right rim straight must span x=14.5, y=[8, PB-8]")
+  let mut min_rim_y = 1.0e9
+  let mut max_rim_y = -1.0e9
+  for sh in rl {
+    let pts = sh.outlines[0].0
+    for i in 0..<(pts.length() / 2) {
+      let y = pts[i * 2 + 1]
+      if y < min_rim_y { min_rim_y = y }
+      if y > max_rim_y { max_rim_y = y }
+    }
+  }
+  debug_assert(min_rim_y > 0.0 && max_rim_y < pb,
+    "fading rim arcs must terminate strictly before y=0 and y=PB (never enter [PB, H]), got [\{min_rim_y}, \{max_rim_y}]")
+  // 4. Short-window `H < 24` (`H = 20`): `PB = max(0, H - 8) = 12 < 16` matches `sh_clip`/`foot_fade` and all 3
+  //    shape builders consistently return empty without overlapping top/bottom fillets.
+  let short_pb = rail_hover_join_page_bottom(20.0)
+  debug_assert((short_pb - 12.0).abs() < 0.01, "short H=20 PB must be 12.0 (H - 8), got \{short_pb}")
+  debug_assert(rail_hover_join_shapes(20.0, false, 0xEEDDCCFFL, 0xDDCCBBFFL).is_empty(), "short H=20 fillets must be empty")
+  debug_assert(rail_hover_arc_shadow_shapes(short_pb, false, false).is_empty(), "short H=20 arc shadows must be empty")
+  debug_assert(rail_hover_rim_shapes(20.0, false, 0x00000014L).is_empty(), "short H=20 rim must be empty")
+  // Boundary `H = 24` (`PB = 16 == 2 * RAIL_PAGE_GAP`): all 3 builders emit cleanly.
+  debug_assert((rail_hover_join_page_bottom(24.0) - 16.0).abs() < 0.01, "H=24 PB must be 16.0")
+  debug_assert(rail_hover_join_shapes(24.0, false, 0xEEDDCCFFL, 0xDDCCBBFFL).length() == 2, "H=24 must emit 2 fillets")
+  debug_assert(!rail_hover_arc_shadow_shapes(16.0, false, false).is_empty(), "H=24 must emit arc shadows")
+  debug_assert(!rail_hover_rim_shapes(24.0, false, 0x00000014L).is_empty(), "H=24 must emit rim shapes")
+}

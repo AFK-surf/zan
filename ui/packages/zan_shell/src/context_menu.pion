@@ -37,6 +37,8 @@ pub fn build_context_menu_surface(
   held_by~ : () -> Bool = fn() { false },
   field_close~ : Option[(() -> Unit) -> Unit] = None,
   subs~ : Option[MenuSubs] = None,
+  rail_place~ : Option[shell_ui::RailPlace] = None,
+  origin_x_by~ : () -> Double = fn() { 0.0 },
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
@@ -58,10 +60,11 @@ pub fn build_context_menu_surface(
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
     .stacked(view::Live::Is(50))
     .presses(view::Live::By(is_open))
+    zan_bind_rail_overlay_clip(root, ctx_host, rail_place)
     // (each opening, or another menu, made anew in the layer: shell_menu_show)
     shell_ui::shell_menu_show(ctx_host, is_open, key_by=fn() { kind_by() + "|" + target_id_by() }, fn(layer : view::View) -> Unit {
       let _ = layer
-      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .over_at(view::Live::By(fn() { (Some(origin_x_by()), Some(0.0), None, None) }))
       .width(view::Live::By(fn() {
         Some(area_by().0)
       }))

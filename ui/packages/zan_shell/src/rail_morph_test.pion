@@ -6034,3 +6034,446 @@ test "rail in place: sync strip (IconOnly/Compact/Full) and media bar align to t
     }
   })
 }
+
+test "rail in place: Option A 8pt concave join isolates shadow to [0, PB], mirrors left/right, guards composed Windows clip, keeps Library unclipped, and runs 0-layout transitions" {
+  with_zan_test_globals(fn() {
+    let mk_join_snap = fn(pres : String, mirror : Bool, dark : Bool, room : Int, extra : String) -> String {
+      let side = if mirror { "right" } else { "left" }
+      let sw = if pres == "rail" { 52 } else if pres == "hidden" { 0 } else { 244 }
+      let ox = if mirror { 996 } else { 0 }
+      let extra_room = if room > 0 { ",\"shadowRoom\":\{room}" } else { "" }
+      let theme = if dark {
+        ",\"theme\":{\"mode\":\"dark\",\"intensity\":0.45,\"grain\":0.0,\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#2C313A\"},{\"x\":0.85,\"y\":0.75,\"color\":\"#3B3347\"}]}"
+      } else {
+        ",\"theme\":{\"mode\":\"light\",\"intensity\":0.40,\"grain\":0.0,\"points\":[{\"x\":0.2,\"y\":0.3,\"color\":\"#F5A65B\"},{\"x\":0.5,\"y\":0.9,\"color\":\"#E86F51\"},{\"x\":0.85,\"y\":0.75,\"color\":\"#F9C39E\"}]}"
+      }
+      "{\"windowId\":\"w-optA\",\"windowTranslucent\":false,\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":100," +
+        "\"sidebarWidth\":\{sw},\"sidebarExpandedWidth\":244,\"sidebarPresentation\":\"\{pres}\",\"sidebarSide\":\"\{side}\",\"sidebarSidePref\":\"\{side}\"," +
+        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"railInPlace\":true,\"leadingInset\":78," +
+        "\"windowWidth\":1280,\"windowHeight\":760,\"sidebarOriginX\":\{ox},\"sidebarOriginY\":40\{extra_room}," +
+        "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true}," +
+        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Apricot\",\"profileId\":\"Default\"\{theme}}]," +
+        "\"tabs\":[{\"id\":100,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"spaceId\":\"sp-work\"}]" + extra +
+        "}"
+    }
+    // Inspect Option A instances with strict horizontal clip checks (any mistaken `root.clips(true)` clipping
+    // `shadowRoom` fails immediately) and separate filled concave fillets from stroked arcs/rim.
+    let inspect_join_surface = fn(t : ui::Tester, mirror : Bool, card_w : Double, surf_w : Double, h : Double) -> (Int, Int, Int, Int, Int, Int, Int) {
+      let insts = t.drawn_instances()
+      let cuts = t.drawn_cut()
+      let pb = h - shell_ui::RAIL_PAGE_GAP
+      let card_x = if mirror { surf_w - card_w } else { 0.0 }
+      let join_x0 = if mirror { card_x - shell_ui::RAIL_JOIN_FADE_W } else { card_w }
+      let join_x1 = join_x0 + shell_ui::RAIL_JOIN_FADE_W
+      let mut shadow_ok = 0
+      let mut shadow_leaked_foot = 0
+      let mut foot_fade_ok = 0
+      let mut top_fill_ok = 0
+      let mut bot_fill_ok = 0
+      let mut rim_stroke_ok = 0
+      let mut rim_in_foot = 0
+      for i, inst in insts {
+        let kind = inst[5].to_int()
+        let ix = inst[0]
+        let iy = inst[1]
+        let iw = inst[2]
+        let ih = inst[3]
+        let ia = inst[11]
+        let (_ck, _cx, _cy, _cw, _ch, clip_box) = cuts[i]
+        let (cl0, _ct0, cr0, cb0) = clip_box
+        // Drop shadow instances (kind == 2): must extend horizontally into `shadowRoom` unclipped AND stay clipped vertically to `y <= PB`.
+        if kind == 2 && ih > 200.0 && ia > 0.001 {
+          let shadow_reaches_room = if mirror { cl0 <= card_x - 10.0 } else { cr0 >= card_w + 10.0 }
+          if cb0 <= pb + 0.1 && shadow_reaches_room {
+            shadow_ok += 1
+          } else if cb0 > pb + 0.1 {
+            shadow_leaked_foot += 1
+          }
+        }
+        // Bottom 8pt smoothstep foot_fade rect (kind == 0) in `[PB, H]` with GPU smooth fade (`< -13`) and unclipped horizontal span.
+        if kind == 0 && (iy - pb).abs() <= 0.5 && (ih - shell_ui::RAIL_PAGE_GAP).abs() <= 0.5 && (iw - (shell_ui::RAIL_JOIN_FADE_W + 0.5)).abs() <= 0.6 && ia > 0.01 {
+          let want_x = if mirror { join_x0 } else { card_w - 0.5 }
+          let has_smooth = if mirror { inst[57] < -13.0 } else { inst[59] < -13.0 }
+          let h_unclipped = cl0 <= join_x0 + 0.6 && cr0 >= join_x1 - 0.6
+          if (ix - want_x).abs() <= 0.6 && has_smooth && h_unclipped {
+            foot_fade_ok += 1
+          }
+        }
+        // Filled concave fillets (`kind == 11 && inst[4] == 0.0`) vs 1pt rim strokes (`kind == 18` straight rim
+        // `[8, PB-8]` with `iw <= 3`, or `kind == 11` 1pt rim corner arcs with `hw = inst[4] == 0.5`); explicitly
+        // excludes wider `2..10pt` soft outer arc shadow strokes (`hw >= 1.0`).
+        if (kind == 11 || kind == 18) && ia > 0.005 && ix >= join_x0 - 1.5 && ix + iw <= join_x1 + 1.5 {
+          let h_unclipped = cl0 <= ix + 0.6 && cr0 >= ix + iw - 0.6
+          let is_straight_rim = kind == 18 && iw <= 3.0 && ih >= pb - 20.0 && iy >= 0.0 && iy + ih <= pb + 0.5
+          let is_arc_rim = kind == 11 && (inst[4] - 0.5).abs() <= 0.1 && iy >= 0.0 && iy + ih <= pb + 0.5
+          let is_fill = (kind == 11 && inst[4] == 0.0) || (kind == 18 && !is_straight_rim)
+          if is_fill && h_unclipped {
+            if iy <= 2.0 && iy + ih <= 10.0 {
+              top_fill_ok += 1
+            }
+            if iy >= pb - 10.0 && iy + ih <= pb + 1.0 {
+              bot_fill_ok += 1
+            }
+          } else if (is_straight_rim || is_arc_rim) && h_unclipped {
+            rim_stroke_ok += 1
+          }
+          if dmath::min(iy + ih, cb0) > pb + 0.5 {
+            rim_in_foot += 1
+          }
+        }
+      }
+      (shadow_ok, shadow_leaked_foot, foot_fade_ok, top_fill_ok, bot_fill_ok, rim_stroke_ok, rim_in_foot)
+    }
+
+    // 1. Left & Right Hover across Light Apricot, Dark Studio, and real Windows `composed=Some(true)` + `flyout_radii=(12,12)`.
+    let mut sid = 10010
+    for mirror in [false, true] {
+      for dark in [false, true] {
+        for composed in [false, true] {
+          sid += 1
+          let store = rd_store(sid, mk_join_snap("floating", mirror, dark, 40, ""))
+          if composed {
+            store.composed.set(Some(true))
+            store.flyout_radii.set((12.0, 12.0))
+            debug_assert(
+              store.composed.untracked() == Some(true) && store.flyout_radii.untracked() == (12.0, 12.0),
+              "composed & flyout_radii signals must be armed before mount",
+            )
+          }
+          let t = ui::Tester::tree(
+            fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+            w=284.0,
+            h=720.0,
+            theme=lg::ui_theme,
+            scroll_each_limit=50,
+            fanout_limit=64,
+          )
+          t.run_for(320.0)
+          t.draw()
+          let (sh_ok, sh_leak, foot_ok, top_ok, bot_ok, rim_ok, rim_foot) = inspect_join_surface(t, mirror, 244.0, 284.0, 720.0)
+          debug_assert(
+            sh_ok >= 1 && sh_leak == 0,
+            "mirror=\{mirror} dark=\{dark} composed=\{composed}: shadow must reach shadowRoom and stay clipped to [0, PB] (ok=\{sh_ok}, leak=\{sh_leak})",
+          )
+          debug_assert(
+            foot_ok >= 1 && top_ok >= 1 && bot_ok >= 1 && rim_ok >= 1 && rim_foot == 0,
+            "mirror=\{mirror} dark=\{dark} composed=\{composed}: expected unclipped foot_fade + top/bot filled fillets + rim strokes and 0 in [PB, H] (foot=\{foot_ok}, top=\{top_ok}, bot=\{bot_ok}, rim=\{rim_ok}, rim_foot=\{rim_foot})",
+          )
+          let cf = t.contrast_faults()
+          debug_assert(cf.is_empty(), "mirror=\{mirror} dark=\{dark} composed=\{composed} contrast faults: " + cf.join("; "))
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="optA mirror=\{mirror} dark=\{dark} composed=\{composed}")
+          t.dispose()
+        }
+      }
+    }
+
+    // 1b. Legacy non-rail composed Windows control (`rail_in_place=false`, `composed=Some(true)`, `flyout_radii=(12,12)`):
+    //     MUST still round & clip the card to `(12, 12, 12, 12)` without Option A joins.
+    sid += 1
+    let leg_snap = mk_join_snap("floating", false, false, 0, "")
+      .replace("\"railInPlace\":true", "\"railInPlace\":false")
+      .replace("\"collapsedIconRailPref\":true", "\"collapsedIconRailPref\":false")
+    let sleg = rd_store(sid, leg_snap)
+    sleg.composed.set(Some(true))
+    sleg.flyout_radii.set((12.0, 12.0))
+    debug_assert(!sleg.rail_in_place.untracked() && sleg.composed.untracked() == Some(true), "legacy composed control")
+    let tleg = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, sleg) },
+      w=244.0,
+      h=720.0,
+      theme=lg::ui_theme,
+      scroll_each_limit=50,
+      fanout_limit=64,
+    )
+    tleg.run_for(320.0)
+    tleg.draw()
+    let mut saw_legacy_r12 = false
+    for r in tleg.drawn_rect_corners() {
+      let (rx, ry, rw, rh, _, rads) = r
+      if rx <= 0.5 && ry <= 0.5 && (rw - 244.0).abs() <= 0.5 && (rh - 720.0).abs() <= 0.5 {
+        if (rads.0 - 12.0).abs() <= 0.2 && (rads.1 - 12.0).abs() <= 0.2 && (rads.2 - 12.0).abs() <= 0.2 && (rads.3 - 12.0).abs() <= 0.2 {
+          saw_legacy_r12 = true
+        }
+      }
+    }
+    debug_assert(saw_legacy_r12, "legacy rail_in_place=false composed=true must still keep (12,12,12,12) corners")
+    tleg.dispose()
+
+    // 2. Resting `Rail`, `Pinned`, `Hidden` emit ZERO concave join / foot_fade instances; `HiddenHover` shows them.
+    for case in [("rail", 52.0, 0), ("rail", 284.0, 40), ("pinned", 244.0, 0), ("hidden", 284.0, 40)] {
+      sid += 1
+      let (pres, sw, room) = case
+      let store = rd_store(sid, mk_join_snap(pres, false, false, room, ""))
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+        w=sw,
+        h=720.0,
+        theme=lg::ui_theme,
+        scroll_each_limit=50,
+        fanout_limit=64,
+      )
+      t.run_for(320.0)
+      t.draw()
+      let (_sh_ok, sh_leak, foot_ok, top_ok, bot_ok, rim_ok, rim_foot) = inspect_join_surface(t, false, 244.0, sw, 720.0)
+      debug_assert(
+        sh_leak == 0 && foot_ok == 0 && top_ok == 0 && bot_ok == 0 && rim_ok == 0 && rim_foot == 0,
+        "resting pres=\{pres} sw=\{sw} room=\{room} must emit 0 join/foot_fade/rim instances (foot=\{foot_ok}, top=\{top_ok}, bot=\{bot_ok}, rim=\{rim_ok})",
+      )
+      t.dispose()
+    }
+    // HiddenHover (`floating` with `collapsedIconRailPref: false`) MUST show concave joins & isolated shadow.
+    sid += 1
+    let hh_snap = mk_join_snap("floating", false, false, 40, "").replace("\"collapsedIconRailPref\":true", "\"collapsedIconRailPref\":false")
+    let shh = rd_store(sid, hh_snap)
+    debug_assert(shh.rail_mode.untracked() == shell_ui::RailMode::HiddenHover, "expected HiddenHover mode")
+    let thh = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, shh) },
+      w=284.0,
+      h=720.0,
+      theme=lg::ui_theme,
+      scroll_each_limit=50,
+      fanout_limit=64,
+    )
+    thh.run_for(320.0)
+    thh.draw()
+    let (hh_sh, hh_leak, hh_foot, hh_top, hh_bot, hh_rim, hh_rf) = inspect_join_surface(thh, false, 244.0, 284.0, 720.0)
+    debug_assert(
+      hh_sh >= 1 && hh_leak == 0 && hh_foot >= 1 && hh_top >= 1 && hh_bot >= 1 && hh_rim >= 1 && hh_rf == 0,
+      "HiddenHover must render Option A concave joins & [0, PB] shadow (sh=\{hh_sh}, leak=\{hh_leak}, foot=\{hh_foot}, top=\{hh_top}, bot=\{hh_bot}, rim=\{hh_rim})",
+    )
+    thh.dispose()
+
+    // 3. Hover + Library open keeps Search Library unclipped AND preserves Option A joins & shadow isolation.
+    sid += 1
+    let slib = rd_store(sid, mk_join_snap("floating", false, false, 40, ""))
+    let tlib = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, slib) },
+      w=284.0,
+      h=720.0,
+      theme=lg::ui_theme,
+      scroll_each_limit=50,
+      fanout_limit=64,
+    )
+    tlib.run_for(300.0)
+    slib.library_open.set(true)
+    tlib.run_for(300.0)
+    tlib.draw()
+    let search_r = tlib.get(view::Role::TextField, label="Search Library").rect
+    debug_assert(search_r.1 >= 11.0 && search_r.1 <= 20.0 && search_r.2 > 80.0 && search_r.0 + search_r.2 <= 236.0,
+      "Hover + Library search bar must stay unclipped inside card header, got (\{search_r.0}, \{search_r.1}, \{search_r.2})")
+    let (lsh, lleak, lfoot, ltop, lbot, lrim, lrf) = inspect_join_surface(tlib, false, 244.0, 284.0, 720.0)
+    debug_assert(
+      lsh >= 1 && lleak == 0 && lfoot >= 1 && ltop >= 1 && lbot >= 1 && lrim >= 1 && lrf == 0,
+      "Hover + Library must keep Option A concave joins & [0, PB] shadow intact",
+    )
+    tlib.dispose()
+
+    // 4. `Rail <-> Hover` animation frames keep `laid == 0` (must arm `tree_frames_from_now()` and verify `len == 8`).
+    sid += 1
+    let sm = rd_store(sid, mk_join_snap("rail", false, false, 40, ""))
+    let tm = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, sm) },
+      w=284.0,
+      h=720.0,
+      theme=lg::ui_theme,
+      scroll_each_limit=50,
+      fanout_limit=64,
+    )
+    tm.run_for(300.0)
+    sm.apply_snapshot(parse_snapshot_json(mk_join_snap("floating", false, false, 40, "")))
+    tm.frame(ms=0.1)
+    tm.tree_frames_from_now()
+    for _ in 0..<8 {
+      tm.frame(ms=16.67)
+    }
+    let open_frames = tm.tree_frames()
+    debug_assert(open_frames.length() == 8, "Rail -> Hover must capture 8 in-flight frames, got \{open_frames.length()}")
+    let mut open_laid = 0
+    for f in open_frames { open_laid += f.laid }
+    debug_assert(open_laid == 0, "Rail -> Hover in-flight frames must have laid==0 with Option A joins, got \{open_laid}")
+    tm.run_for(300.0)
+    sm.apply_snapshot(parse_snapshot_json(mk_join_snap("rail", false, false, 40, "")))
+    tm.frame(ms=0.1)
+    tm.tree_frames_from_now()
+    for _ in 0..<8 {
+      tm.frame(ms=16.67)
+    }
+    let close_frames = tm.tree_frames()
+    debug_assert(close_frames.length() == 8, "Hover -> Rail must capture 8 in-flight frames, got \{close_frames.length()}")
+    let mut close_laid = 0
+    for f in close_frames { close_laid += f.laid }
+    debug_assert(close_laid == 0, "Hover -> Rail in-flight frames must have laid==0 with Option A joins, got \{close_laid}")
+    tm.dispose()
+  })
+}
+
+test "rail in place: right Hover inline fallback Create menu and shrinking Downloads peek stay clipped to card and never leak into shadowRoom" {
+  with_zan_test_globals(fn() {
+    let mk_ov_snap = fn(pres : String, mirror : Bool, room : Int, extra : String) -> String {
+      let side = if mirror { "right" } else { "left" }
+      let sw = if pres == "rail" { 52 } else { 244 }
+      let ox = if mirror { 996 } else { 0 }
+      let extra_room = if room > 0 { ",\"shadowRoom\":\{room}" } else { "" }
+      "{\"windowId\":\"w-ovclip\",\"windowTranslucent\":false,\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":100," +
+        "\"sidebarWidth\":\{sw},\"sidebarExpandedWidth\":244,\"sidebarPresentation\":\"\{pres}\",\"sidebarSide\":\"\{side}\",\"sidebarSidePref\":\"\{side}\"," +
+        "\"topToolbarVisible\":true,\"collapsedIconRailPref\":true,\"collapsedIconRailWidth\":52,\"railInPlace\":true," +
+        "\"windowWidth\":1280,\"windowHeight\":760,\"sidebarOriginX\":\{ox},\"sidebarOriginY\":40\{extra_room}," +
+        "\"hostCaps\":{\"collapsedIconRailV1\":true,\"railInPlaceV1\":true,\"sidebarSideV1\":true}," +
+        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"tabs\":[{\"id\":100,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"spaceId\":\"sp-work\"}]" + extra +
+        "}"
+    }
+
+    // 1. Right Hover (`sw=284`, `card=[40, 284)`): inline fallback Create menu (no `popupV1`) must lay out and clip
+    //    strictly inside `[40, 284)` with zero pixels in `[0, 40)` shadowRoom; shadowRoom click must NOT be swallowed
+    //    by the menu scrim, while clicking "New Folder" inside `[40, 284)` works normally.
+    let s_ctx = rd_store(10051, mk_ov_snap("floating", true, 40, ""))
+    let t_ctx = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, s_ctx) },
+      w=284.0,
+      h=720.0,
+      theme=lg::ui_theme,
+      scroll_each_limit=50,
+      fanout_limit=64,
+    )
+    t_ctx.run_for(320.0)
+    // Unlock right-side trailing `+` button by moving pointer off the right 52pt column into the card.
+    t_ctx.move_to(100.0, 200.0)
+    t_ctx.run_for(120.0)
+    t_ctx.click(view::Role::Button, label="Create New")
+    t_ctx.run_for(280.0)
+    debug_assert(s_ctx.context_menu_kind.untracked() == "create", "clicking + without popupV1 must open inline Create menu")
+    let menu_reg = t_ctx.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let nf_btn = t_ctx.get(view::Role::Button, label="New Folder").rect
+    debug_assert(
+      menu_reg.0 >= 47.0 && menu_reg.0 + menu_reg.2 <= 277.0,
+      "right Hover inline Create menu rect [\{menu_reg.0}, \{menu_reg.0 + menu_reg.2}] must lie inside [48, 276] (card [40, 284))",
+    )
+    debug_assert(
+      nf_btn.0 >= 47.0 && nf_btn.0 + nf_btn.2 <= 277.0,
+      "right Hover inline New Folder button [\{nf_btn.0}, \{nf_btn.0 + nf_btn.2}] must lie inside card [40, 284)",
+    )
+    // Verify drawn menu card & scrim instances have clip left >= 39.5 (zero spill into `[0, 40)` shadowRoom).
+    t_ctx.draw()
+    let cuts = t_ctx.drawn_cut()
+    let mut saw_menu_rect = false
+    for c in cuts {
+      let (kind, rx, ry, rw, rh, clip_box) = c
+      let (cl0, _ct0, cr0, _cb0) = clip_box
+      if kind == 0 && (rx - menu_reg.0).abs() <= 1.0 && (ry - menu_reg.1).abs() <= 1.0 && rw >= 120.0 && rh >= 60.0 {
+        saw_menu_rect = true
+        debug_assert(cl0 >= 39.5 && cr0 <= 284.5, "inline Create menu clip [\{cl0}, \{cr0}] must stay inside [40, 284)")
+      }
+      // Scrim rect (near-transparent full card layer) must also clip inside `[40, 284)`.
+      if kind == 0 && rw >= 200.0 && rh >= 700.0 && cl0 >= 39.5 && cr0 <= 284.5 {
+        debug_assert(rx >= 39.5, "right Hover inline menu scrim must start at card_x=40, got x=\{rx}")
+      }
+    }
+    debug_assert(saw_menu_rect, "expected drawn inline Create menu card rect inside [40, 284)")
+    // Clicking in `[0, 40)` shadowRoom must NOT hit the menu scrim or dismiss the menu.
+    t_ctx.press_at(12.0, 400.0)
+    t_ctx.release(12.0, 400.0)
+    t_ctx.run_for(60.0)
+    debug_assert(s_ctx.context_menu_kind.untracked() == "create", "shadowRoom click at x=12 must NOT be swallowed by right Hover menu scrim")
+    // Clicking "New Folder" inside `[40, 284)` works normally.
+    t_ctx.click(view::Role::Button, label="New Folder")
+    t_ctx.run_for(120.0)
+    debug_assert(s_ctx.new_folder_open.untracked(), "clicking New Folder inside right Hover inline menu must open inline creator")
+    t_ctx.dispose()
+
+    // 2. Downloads peek (`dl_body`, stacked(48)) on Hover -> Rail collapse: drawn clip must follow the shrinking
+    //    card edge on BOTH left and right (including right-side `trailingSeamInset=9` where `dl_body` is inset 2pt
+    //    from root right edge); at the exact same mid-collapse frame, tapping the download row's layout box OUTSIDE
+    //    the shrinking card (even just 1pt outside under `trailingSeamInset=9`) must NOT open the download
+    //    (`bounds_input`), while tapping INSIDE the shrinking card MUST still open it (non-vacuous).
+    let dl_json = ",\"downloads\":" + dp_downloads()
+    // `(mirror, seam_inset, probe_offset, clip_tol)`: cover zero-seam left/right AND right `trailingSeamInset=9` (1pt outside edge).
+    for spec in [(false, 0, 18.0, 0.2), (true, 0, 18.0, 0.2), (true, 9, 1.0, 0.1)] {
+      let (mirror, seam_inset, probe_offset, clip_tol) = spec
+      let seam_json = if seam_inset > 0 { ",\"trailingSeamInset\":\{seam_inset}" } else { "" }
+      for click_inside in [false, true] {
+        let opened : Array[String] = []
+        let sid = (if mirror { if seam_inset > 0 { 10056 } else { 10054 } } else { 10052 }) + (if click_inside { 1 } else { 0 })
+        let s_dl = SidebarStore::new(sid, fn(m, p) {
+          if m == "openDownloadItem" || m == "showDownloadInFolder" { opened.push(p) }
+        }, fn(_, _, _, _) { () })
+        s_dl.apply_snapshot(parse_snapshot_json(mk_ov_snap("floating", mirror, 40, seam_json + dl_json)))
+        let t_dl = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_sidebar_view(root, s_dl) },
+          w=284.0,
+          h=720.0,
+          theme=lg::ui_theme,
+          scroll_each_limit=50,
+          fanout_limit=64,
+        )
+        t_dl.run_for(320.0)
+        // Hover Library button to open `dl_peek` over `dl_body`.
+        let lib_r = t_dl.get(view::Role::Button, label="Library").rect
+        t_dl.move_to(lib_r.0 + lib_r.2 * 0.5, lib_r.1 + lib_r.3 * 0.5)
+        t_dl.run_for(600.0)
+        let dl_row_r = t_dl.get(view::Role::Button, label="Comma-Staging-247-arm64-mac.dmg, 23 hours ago").rect
+        debug_assert(dl_row_r.2 > 80.0 && dl_row_r.3 > 20.0, "mirror=\{mirror}, seam=\{seam_inset}: downloads peek row must open in Hover")
+        // Start Hover -> Rail collapse on the same 284pt surface (`dl_body` lingers during 240ms + 210ms exit).
+        s_dl.apply_snapshot(parse_snapshot_json(mk_ov_snap("rail", mirror, 40, seam_json + dl_json)))
+        t_dl.frame(ms=0.1)
+        // Advance into mid-collapse where `shown_w` is strictly between 65 and 195 (`dl_peek` still visible).
+        let mut checked_mid = false
+        for _ in 0..<10 {
+          t_dl.frame(ms=16.67)
+          t_dl.draw()
+          // Measure current live card bounds from the full-height card ground rect (`rh > 700`).
+          let mut live_card_l = 0.0
+          let mut live_card_r = 284.0
+          for r in t_dl.drawn_rects() {
+            if r.3 >= 718.0 && r.2 >= 50.0 && r.2 <= 245.0 {
+              live_card_l = r.0
+              live_card_r = r.0 + r.2
+              break
+            }
+          }
+          let live_w = live_card_r - live_card_l
+          if live_w > 65.0 && live_w < 195.0 {
+            if !click_inside {
+              // Every drawn cut inside the download peek band (`y` around `dl_row_r`) must be clipped to `[live_card_l, live_card_r]`.
+              let mut saw_dl_inst = false
+              for c in t_dl.drawn_cut() {
+                let (_k, _rx, ry, _rw, rh, clip_box) = c
+                let (cl0, _ct0, cr0, _cb0) = clip_box
+                if ry >= dl_row_r.1 - 2.0 && ry + rh <= dl_row_r.1 + dl_row_r.3 + 2.0 && rh >= 8.0 && rh <= 60.0 {
+                  saw_dl_inst = true
+                  if !mirror {
+                    debug_assert(cr0 <= live_card_r + clip_tol,
+                      "left Hover->Rail seam=\{seam_inset} dl_peek clip right=\{cr0} leaked past moving card edge \{live_card_r}")
+                  } else {
+                    debug_assert(cl0 >= live_card_l - clip_tol,
+                      "right Hover->Rail seam=\{seam_inset} dl_peek clip left=\{cl0} leaked past moving card edge \{live_card_l}")
+                  }
+                }
+              }
+              debug_assert(saw_dl_inst, "mirror=\{mirror}, seam=\{seam_inset}: expected active dl_peek instances during mid-collapse (live_w=\{live_w})")
+            }
+            let outside_x = if !mirror { live_card_r + probe_offset } else { live_card_l - probe_offset }
+            let inside_x = if !mirror { live_card_l + 24.0 } else { live_card_r - 24.0 }
+            let row_cy = dl_row_r.1 + dl_row_r.3 * 0.5
+            if outside_x > dl_row_r.0 + 2.0 && outside_x < dl_row_r.0 + dl_row_r.2 - 2.0 {
+              opened.clear()
+              if !click_inside {
+                t_dl.tap(outside_x, row_cy)
+                debug_assert(opened.is_empty(),
+                  "mirror=\{mirror}, seam=\{seam_inset}: tap outside shrinking card at x=\{outside_x} (card [\{live_card_l}, \{live_card_r}]) must NOT hit dl_peek row")
+              } else {
+                t_dl.tap(inside_x, row_cy)
+                debug_assert(opened == ["{\"id\":59}"],
+                  "mirror=\{mirror}, seam=\{seam_inset}: tap inside shrinking card at x=\{inside_x} must still open dl_peek row, got " + opened.join(","))
+              }
+              checked_mid = true
+              break
+            }
+          }
+        }
+        debug_assert(checked_mid, "mirror=\{mirror}, seam=\{seam_inset}, click_inside=\{click_inside}: must hit mid-collapse frame for dl_peek check")
+        t_dl.dispose()
+      }
+    }
+  })
+}

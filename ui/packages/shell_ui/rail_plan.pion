@@ -15,6 +15,7 @@
 import "dmath"
 import "lg"
 import "motion"
+import "paint"
 import "signals"
 import "ui"
 import "view"
@@ -23,6 +24,8 @@ pub let RAIL_W : Double = 52.0
 ///| Outer window-frame gap beside the resting 52pt rail surface (MultiContentsView page card margin):
 ///| the visual rail channel is `RAIL_W + RAIL_PAGE_GAP = 60pt` wide, centered 30pt from the window edge.
 pub let RAIL_PAGE_GAP : Double = 8.0
+///| Width of the fixed-geometry hover concave join + bottom frame smoothstep fade box (`FADE_W = 14pt`).
+pub let RAIL_JOIN_FADE_W : Double = 14.0
 pub let RAIL_PITCH : Double = 36.0
 pub let RAIL_FACE : Double = 32.0
 ///| The icons' column in the unpinned rail/hover layout: centered inside the 60pt visual channel (`[22, 38]` -> 22pt
@@ -574,6 +577,200 @@ pub fn RailPlace::shadow(self : RailPlace, n : view::View, dark : Bool) -> (Doub
   }
   let blur = dmath::min(SP_12, avail / 3.0)
   (blur, SP_0, lg::alpha(0x000000FFL, (if dark { 0.8 } else { 0.24 }) * self.f.shown(n)))
+}
+
+fn rail_smoothstep_down(t : Double) -> Double {
+  let x = dmath::clamp(t, 0.0, 1.0)
+  1.0 - x * x * (3.0 - 2.0 * x)
+}
+
+///| Page bottom Y inside a hover surface of height `h` (`PB = max(0, H - R)` matching `sh_clip` and `foot_fade`).
+pub fn rail_hover_join_page_bottom(h : Double) -> Double {
+  dmath::max(0.0, h - RAIL_PAGE_GAP)
+}
+
+///| Horizontal `drawn_off.x` of the fixed-width `RAIL_JOIN_FADE_W` concave join / rim / arc-shadow overlay box
+///| so local `x = 0` aligns with `card_r` on the left and local `x = RAIL_JOIN_FADE_W` aligns with `card_l` on the right.
+pub fn rail_hover_join_drawn_x(at : RailPlace, n : view::View, surface_w : Double) -> Double {
+  let cw = dmath::min(surface_w, at.shown_w(n))
+  let away = (1.0 - at.v.shown(n)) * ((at.width)() + (at.room)())
+  if (at.right)() {
+    surface_w - cw + away - RAIL_JOIN_FADE_W
+  } else {
+    cw - away
+  }
+}
+
+///| Top and bottom 8pt concave fillet shapes (Option A) in local coordinates of the `RAIL_JOIN_FADE_W x H` join box.
+///| Extends `0.5pt` inside the card edge (`x = -0.5` left / `x = RAIL_JOIN_FADE_W + 0.5` right) to eliminate fractional
+///| DPI seams on Windows 1.25x/1.5x displays. Geometry depends only on `(h, right, colors)` — zero per-frame rebuilds.
+pub fn rail_hover_join_shapes(
+  h : Double,
+  right : Bool,
+  top_color : Int64,
+  bot_color : Int64,
+) -> Array[paint::Shape] {
+  let r = RAIL_PAGE_GAP
+  let pb = rail_hover_join_page_bottom(h)
+  if pb < 2.0 * r {
+    return []
+  }
+  let fw = RAIL_JOIN_FADE_W
+  let pi = 3.141592653589793
+  let half_pi = 1.5707963267948966
+  let p = paint::Pen::new(tol=0.1)
+  if !right {
+    if (top_color & 0xFFL) != 0L {
+      p.begin()
+      p.move_to(-0.5, 0.0)
+      p.line_to(r, 0.0)
+      p.arc(r, r, r, -half_pi, -pi, ccw=true)
+      p.line_to(-0.5, r)
+      p.close()
+      p.fill(top_color)
+    }
+    if (bot_color & 0xFFL) != 0L && pb >= 2.0 * r - 0.01 {
+      p.begin()
+      p.move_to(-0.5, pb - r)
+      p.line_to(0.0, pb - r)
+      p.arc(r, pb - r, r, pi, half_pi, ccw=true)
+      p.line_to(-0.5, pb)
+      p.close()
+      p.fill(bot_color)
+    }
+  } else {
+    if (top_color & 0xFFL) != 0L {
+      p.begin()
+      p.move_to(fw + 0.5, 0.0)
+      p.line_to(fw - r, 0.0)
+      p.arc(fw - r, r, r, -half_pi, 0.0, ccw=false)
+      p.line_to(fw + 0.5, r)
+      p.close()
+      p.fill(top_color)
+    }
+    if (bot_color & 0xFFL) != 0L && pb >= 2.0 * r - 0.01 {
+      p.begin()
+      p.move_to(fw + 0.5, pb - r)
+      p.line_to(fw, pb - r)
+      p.arc(fw - r, pb - r, r, 0.0, half_pi, ccw=false)
+      p.line_to(fw + 0.5, pb)
+      p.close()
+      p.fill(bot_color)
+    }
+  }
+  p.shapes()
+}
+
+///| Concentric soft outer shadow arcs on the webpage side of the top & bottom 8pt concave fillets (`y in [0, pb]`).
+///| Rendered inside `sh_clip` underneath the opaque fillets so the fillet masks the inner half cleanly while the outer
+///| half gently bridges the vertical card shadow along the concave curves and tapers to 0 at `y -> 0` and `y -> pb`.
+pub fn rail_hover_arc_shadow_shapes(
+  pb : Double,
+  right : Bool,
+  dark : Bool,
+) -> Array[paint::Shape] {
+  let r = RAIL_PAGE_GAP
+  if pb < 2.0 * r {
+    return []
+  }
+  let fw = RAIL_JOIN_FADE_W
+  let pi = 3.141592653589793
+  let half_pi = 1.5707963267948966
+  let base_a = if dark { 0.045 } else { 0.014 }
+  let rings : Array[(Double, Double, Double)] = [
+    (7.6, 1.8, 1.0),
+    (6.4, 2.2, 0.55),
+    (5.0, 2.4, 0.25),
+  ]
+  let segs = 6
+  let p = paint::Pen::new(tol=0.15)
+  let cx = if right { fw - r } else { r }
+  let emit_quadrant = fn(cy : Double, a0 : Double, a1 : Double, ccw : Bool) -> Unit {
+    for ring in rings {
+      let (rr, sw, rw) = ring
+      for i in 0..<segs {
+        let u0 = i.to_double() / segs.to_double()
+        let u1 = (i + 1).to_double() / segs.to_double()
+        let um = (u0 + u1) * 0.5
+        let ramp = dmath::clamp(um / 0.25, 0.25, 1.0)
+        let fade = ramp * rail_smoothstep_down(um)
+        let alpha = base_a * rw * fade
+        if alpha <= 0.0015 {
+          continue
+        }
+        let s0 = a0 + (a1 - a0) * u0
+        let s1 = a0 + (a1 - a0) * u1
+        p.begin()
+        p.arc(cx, cy, rr, s0, s1, ccw=ccw)
+        p.stroke(lg::alpha(0x000000FFL, alpha), width=sw)
+      }
+    }
+  }
+  if !right {
+    emit_quadrant(r, pi, 1.5 * pi, false)
+    emit_quadrant(pb - r, pi, half_pi, true)
+  } else {
+    emit_quadrant(r, 0.0, -half_pi, true)
+    emit_quadrant(pb - r, 0.0, half_pi, false)
+  }
+  p.shapes()
+}
+
+///| Page-side 1pt card hairline following Option A: straight in `[8, PB - 8]`, C1-tangent around the top and bottom
+///| 8pt concave fillets (`r = 8.5` centered on `(8, 8)` / `(8, PB - 8)`), fading smoothly to 0 over the final ~5pt
+///| approaching `y = 0` and `y = PB` (never forming a top/bottom horizontal bar and drawing zero pixels in `[PB, H]`).
+pub fn rail_hover_rim_shapes(
+  h : Double,
+  right : Bool,
+  color : Int64,
+) -> Array[paint::Shape] {
+  let r = RAIL_PAGE_GAP
+  let pb = rail_hover_join_page_bottom(h)
+  if pb < 2.0 * r || (color & 0xFFL) == 0L {
+    return []
+  }
+  let fw = RAIL_JOIN_FADE_W
+  let pi = 3.141592653589793
+  let half_pi = 1.5707963267948966
+  let rs = r + 0.5
+  let solid_u = 0.30
+  let end_u = 0.65
+  let fade_segs = 8
+  let p = paint::Pen::new(tol=0.1)
+  let line_x = if right { fw + 0.5 } else { -0.5 }
+  // Mid straight segment `[8, PB - 8]`.
+  p.begin()
+  p.move_to(line_x, r)
+  p.line_to(line_x, pb - r)
+  p.stroke(color, width=1.0)
+  let cx = if right { fw - r } else { r }
+  let emit_rim_arc = fn(cy : Double, a0 : Double, a1 : Double, ccw : Bool) -> Unit {
+    let asolid = a0 + (a1 - a0) * solid_u
+    p.begin()
+    p.arc(cx, cy, rs, a0, asolid, ccw=ccw)
+    p.stroke(color, width=1.0)
+    for i in 0..<fade_segs {
+      let u0 = solid_u + (end_u - solid_u) * i.to_double() / fade_segs.to_double()
+      let u1 = solid_u + (end_u - solid_u) * (i + 1).to_double() / fade_segs.to_double()
+      let um = (u0 + u1) * 0.5
+      let k = rail_smoothstep_down((um - solid_u) / (end_u - solid_u))
+      let seg_c = lg::alpha(color, k)
+      if (seg_c & 0xFFL) == 0L {
+        continue
+      }
+      p.begin()
+      p.arc(cx, cy, rs, a0 + (a1 - a0) * u0, a0 + (a1 - a0) * u1, ccw=ccw)
+      p.stroke(seg_c, width=1.0)
+    }
+  }
+  if !right {
+    emit_rim_arc(r, pi, 1.5 * pi, false)
+    emit_rim_arc(pb - r, pi, half_pi, true)
+  } else {
+    emit_rim_arc(r, 0.0, -half_pi, true)
+    emit_rim_arc(pb - r, 0.0, half_pi, false)
+  }
+  p.shapes()
 }
 
 ///| Follows the mode from `root`: in slower than out, always from where it is, at once where motion is reduced.
