@@ -287,11 +287,13 @@ import os
 import re
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
+import zlib
 from decimal import Decimal
 
 MIN_WEBVIEW_MAJOR = 133
@@ -1645,7 +1647,7 @@ CONTENT_INSETS_RE = re.compile(
 )
 VISIBLE_FLAG_RE = re.compile(r"\b(?:mVisible|visible)\s*=\s*(true|false)\b", re.IGNORECASE)
 DISPLAY_HEADER_RE = re.compile(r"^\s*Display(?::\s+mDisplayId=|\s+#?)(\d+)\b")
-DISPLAY_ID_FIELD_RE = re.compile(r"\b(?:mDisplayId|displayId)\s*=\s*(\d+)\b")
+DISPLAY_ID_FIELD_RE = re.compile(r"\b(?:mDisplayId\s*=\s*|displayId(?:\s*=\s*|\s+))(\d+)\b")
 WINDOW_HEADER_RE = re.compile(r"^\s*Window\s*(?:#\d+\s+)?Window\{([^\n}]*)\}")
 INSETS_TYPE_STATUS_RE = re.compile(
     r"\b(?:mType|type)\s*=\s*(?:statusBars|ITYPE_STATUS_BAR|displayCutoutTop|displayCutout|ITYPE_TOP_DISPLAY_CUTOUT)\b"
@@ -1654,10 +1656,18 @@ INSETS_TYPE_CUTOUT_RE = re.compile(
     r"\b(?:mType|type)\s*=\s*(?:displayCutoutTop|displayCutout|ITYPE_TOP_DISPLAY_CUTOUT)\b"
 )
 DISPLAY_CUTOUT_INSETS_RE = re.compile(
-    r"\bDisplayCutout\{[^}\n]*\binsets\s*=\s*Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:-|,)"
+    r"\bDisplayCutout\{[^}\n]*\binsets\s*=\s*Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:-|,)\s*(-?\d+)\s*,\s*(-?\d+)\s*\)[^}\n]*\}"
 )
+SIDE_HINT_RE = re.compile(r"\bsideHint\s*=\s*([A-Za-z_]+)\b", re.IGNORECASE)
 DISPLAY_DEVICE_INACTIVE_RE = re.compile(r"\bstate\s+(?:OFF|DOZE(?:_SUSPEND)?)\b")
-UNIQUE_ID_RE = re.compile(r'\buniqueId\s*=\s*"?([^",\s}]+)"?')
+UNIQUE_ID_RE = re.compile(r'\buniqueId(?:\s*=\s*|\s+)"?([^",\s}]+)"?')
+CUTOUT_NULL_RE = re.compile(
+    r"\b(?:mBaseDisplayCutout|mDisplayCutout|DisplayCutout|cutout)\s*(?:=\s*|\s+)(?:WmDisplayCutout\{\s*(?:null|NO_CUTOUT)\s*\}|null|NO_CUTOUT)\b"
+)
+WINDOW_FOCUS_RE = re.compile(r"\bmCurrentFocus\s*=\s*(null|Window\{[^\n}]*\})")
+WINDOW_FLAGS_CLAUSE_RE = re.compile(r"(?<![A-Za-z0-9_])(?:fl|flags)\s*=\s*([^\n}]+)")
+WINDOW_FLAGS_HEX_RE = re.compile(r"^(?:0[xX]|#)([0-9a-fA-F]+)\b")
+WINDOW_FLAGS_SECURE_SYM_RE = re.compile(r"\b(?:FLAG_)?SECURE\b")
 INPUT_SHOWN_RE = re.compile(r"\bmInputShown\s*=\s*(true|false)\b", re.IGNORECASE)
 
 
@@ -1840,27 +1850,61 @@ def android_search_dpi(screen_w, screen_h, density=None):
     return int(density) if density else (short * 160) // 411
 
 
-def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None):
+def _clean_excerpt(text, limit=180):
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if len(s) > limit:
+        return s[: limit - 3] + "..."
+    return s
+
+
+def inspect_android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None, screen_w=None):
     # Safe top inset on the primary display (displayId=0):
-    # 1) Primary source: dumpsys window display 0 statusBars + explicit DisplayCutout / displayCutout* InsetsSource.
-    #    When display 0 already reports an explicit non-zero cutout in window_dump, never let dumpsys display override it.
-    # 2) Fallback: active primary DisplayDeviceInfo lines (excluding EXTERNAL and state OFF/DOZE; preferring display 0's
-    #    uniqueId, then FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY, then active INTERNAL) when window_dump has no cutout.
+    # 1) Primary source: dumpsys window display 0 statusBars + explicit DisplayCutout / TOP displayCutout* InsetsSource.
+    #    When display 0 already reports an explicit valid non-zero cutout in window_dump, never let dumpsys display override it.
+    # 2) Fallback: active primary DisplayDeviceInfo lines (excluding EXTERNAL, state OFF/DOZE, and any UID mapped to displayId != 0;
+    #    matching display 0's uniqueId when known, else unambiguous FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY / single active INTERNAL).
     max_top = int(screen_h) * 0.15
+    max_cutout_bound = int(screen_h) / 3.0
     status_candidates = []
     win_cutout_candidates = []
+    win_cutout_errors = []
     embedded_device_lines = []
-    display0_unique_id = None
+    display_uids = {}
+
+    def _record_display_uid(disp_id, line):
+        if disp_id is None or "uniqueId" not in line or "DisplayDeviceInfo{" in line:
+            return
+        for um in UNIQUE_ID_RE.finditer(line):
+            uid = um.group(1).strip()
+            if uid and uid.lower() != "null":
+                display_uids.setdefault(disp_id, set()).add(uid)
+
+    def _inspect_cutout_tokens(line, out_candidates, out_errors):
+        has_cutout_obj = "DisplayCutout{" in line
+        has_cutout_kw = bool(re.search(r"\b(?:mDisplayCutout|DisplayCutout|cutout)\b", line))
+        if not has_cutout_obj and not has_cutout_kw:
+            return
+        if not has_cutout_obj:
+            if CUTOUT_NULL_RE.search(line):
+                return
+            out_errors.append(_clean_excerpt(line, limit=120))
+            return
+        matches = list(DISPLAY_CUTOUT_INSETS_RE.finditer(line))
+        if not matches:
+            out_errors.append(_clean_excerpt(line, limit=120))
+            return
+        for cm in matches:
+            top_inset = int(cm.group(2))
+            if top_inset < 0 or top_inset >= max_cutout_bound:
+                out_errors.append(f"out-of-range cutout top={top_inset} (screen_h={screen_h})")
+            elif top_inset > 0:
+                out_candidates.append((top_inset, _clean_excerpt(line)))
 
     def _scan_window_line(line, cur_disp):
-        nonlocal display0_unique_id
         if "DisplayDeviceInfo{" in line:
             embedded_device_lines.append(line)
             return
-        if cur_disp == 0 and display0_unique_id is None and "uniqueId" in line:
-            um = UNIQUE_ID_RE.search(line)
-            if um:
-                display0_unique_id = um.group(1)
+        _record_display_uid(cur_disp, line)
         if "InsetsSource" in line:
             for seg in line.split("InsetsSource")[1:]:
                 if not INSETS_TYPE_STATUS_RE.search(seg):
@@ -1868,18 +1912,40 @@ def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None):
                 vm = VISIBLE_FLAG_RE.search(seg)
                 if vm and vm.group(1).lower() == "false":
                     continue
-                fm = FRAME_RECT_RE.search(seg)
-                if fm and float(fm.group(2)) == 0 and 0 < float(fm.group(4)) <= max_top:
-                    val = int(float(fm.group(4)))
-                    if INSETS_TYPE_CUTOUT_RE.search(seg):
-                        win_cutout_candidates.append(val)
-                    else:
-                        status_candidates.append(val)
-        if "DisplayCutout{" in line:
-            for cm in DISPLAY_CUTOUT_INSETS_RE.finditer(line):
-                top_inset = int(cm.group(2))
-                if 0 < top_inset <= max_top:
-                    win_cutout_candidates.append(top_inset)
+                if INSETS_TYPE_CUTOUT_RE.search(seg):
+                    sh_m = SIDE_HINT_RE.search(seg)
+                    side_hint = sh_m.group(1).upper() if sh_m else None
+                    if side_hint in ("LEFT", "RIGHT", "BOTTOM"):
+                        continue
+                    is_explicit_top = (side_hint == "TOP") or bool(
+                        re.search(r"\b(?:mType|type)\s*=\s*(?:displayCutoutTop|ITYPE_TOP_DISPLAY_CUTOUT)\b", seg)
+                    )
+                    fm = FRAME_RECT_RE.search(seg)
+                    if not fm:
+                        if is_explicit_top or "frame=" in seg or "mFrame=" in seg:
+                            win_cutout_errors.append(
+                                f"unparseable TOP displayCutout InsetsSource: {_clean_excerpt('InsetsSource' + seg, limit=120)}"
+                            )
+                        continue
+                    left = float(fm.group(1))
+                    top = float(fm.group(2))
+                    right = float(fm.group(3))
+                    bottom = float(fm.group(4))
+                    if not is_explicit_top:
+                        if not (top == 0 and left == 0 and (screen_w is None or right >= float(screen_w) / 2.0)):
+                            continue
+                    val = int(bottom)
+                    if top != 0 or val < 0 or val >= max_cutout_bound:
+                        win_cutout_errors.append(f"out-of-range TOP displayCutout InsetsSource top={val}")
+                    elif val > 0:
+                        win_cutout_candidates.append((val, _clean_excerpt("InsetsSource" + seg)))
+                else:
+                    fm = FRAME_RECT_RE.search(seg)
+                    if fm and float(fm.group(2)) == 0:
+                        val = int(float(fm.group(4)))
+                        if 0 < val <= max_top:
+                            status_candidates.append((val, _clean_excerpt("InsetsSource" + seg)))
+        _inspect_cutout_tokens(line, win_cutout_candidates, win_cutout_errors)
 
     section_display_id = None
     display_id = None
@@ -1897,6 +1963,9 @@ def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None):
         if disp in (None, 0):
             for wl in window_lines:
                 _scan_window_line(wl, disp)
+        else:
+            for wl in window_lines:
+                _record_display_uid(disp, wl)
         in_window = False
         window_lines = []
         window_section_disp = None
@@ -1907,6 +1976,7 @@ def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None):
             _flush_window()
             section_display_id = hdr_id if hdr_kind == "display" else None
             display_id = section_display_id
+            _record_display_uid(display_id, line)
             continue
         if WINDOW_HEADER_RE.match(line):
             _flush_window()
@@ -1924,12 +1994,20 @@ def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None):
         if dfm:
             display_id = int(dfm.group(1))
         if display_id not in (None, 0):
+            _record_display_uid(display_id, line)
             continue
         _scan_window_line(line, display_id)
 
     _flush_window()
-    if win_cutout_candidates:
-        return max(status_candidates + win_cutout_candidates)
+    if win_cutout_errors:
+        fallback_top = max(status_candidates, key=lambda item: item[0])[0] if status_candidates else (24 * dpi) // 160
+        return {
+            "safe_top": fallback_top,
+            "source": "none",
+            "trusted": False,
+            "has_win_cutout": False,
+            "excerpt": f"invalid primary window cutout: {win_cutout_errors[0]}",
+        }
 
     device_lines = list(embedded_device_lines)
     if display_dump:
@@ -1938,50 +2016,139 @@ def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None):
             hdr_kind, hdr_id = _parse_display_header(line)
             if hdr_kind is not None:
                 disp_section_id = hdr_id if hdr_kind == "display" else None
+                _record_display_uid(disp_section_id, line)
                 continue
             dfm = DISPLAY_ID_FIELD_RE.search(line)
             if dfm:
                 disp_section_id = int(dfm.group(1))
             if "DisplayDeviceInfo{" in line:
                 device_lines.append(line)
-            elif disp_section_id == 0 and display0_unique_id is None and "uniqueId" in line:
-                um = UNIQUE_ID_RE.search(line)
-                if um:
-                    display0_unique_id = um.group(1)
+            else:
+                _record_display_uid(disp_section_id, line)
+
+    primary_uids = display_uids.get(0, set())
+    non_primary_uids = set().union(*(uids for did, uids in display_uids.items() if did != 0)) if display_uids else set()
+
+    if len(primary_uids) > 1 or bool(primary_uids & non_primary_uids):
+        fallback_top = max(status_candidates, key=lambda item: item[0])[0] if status_candidates else (24 * dpi) // 160
+        return {
+            "safe_top": fallback_top,
+            "source": "none",
+            "trusted": False,
+            "has_win_cutout": False,
+            "excerpt": f"conflicting primary display uniqueIds: primary={sorted(primary_uids)!r}, non_primary={sorted(non_primary_uids)!r}",
+        }
+    if win_cutout_candidates:
+        best_val, best_ex = max(status_candidates + win_cutout_candidates, key=lambda item: item[0])
+        return {
+            "safe_top": best_val,
+            "source": "window",
+            "trusted": True,
+            "has_win_cutout": True,
+            "excerpt": best_ex,
+        }
 
     eligible = []
+    seen_eligible = set()
+    ignored_external = 0
     for line in device_lines:
-        if "type EXTERNAL" in line or DISPLAY_DEVICE_INACTIVE_RE.search(line):
+        if "type EXTERNAL" in line:
+            ignored_external += 1
+            continue
+        if DISPLAY_DEVICE_INACTIVE_RE.search(line):
             continue
         if "FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY" in line or "type INTERNAL" in line:
-            eligible.append(line)
+            um = UNIQUE_ID_RE.search(line)
+            if um is not None and um.group(1).strip() in non_primary_uids:
+                continue
+            norm = _clean_excerpt(line, limit=1000)
+            if norm not in seen_eligible:
+                seen_eligible.add(norm)
+                eligible.append(line)
 
-    selected = eligible
-    if display0_unique_id is not None:
-        uid_matched = [
-            l for l in eligible
-            if (um := UNIQUE_ID_RE.search(l)) is not None and um.group(1) == display0_unique_id
-        ]
-        if uid_matched:
-            selected = uid_matched
-    if selected is eligible:
+    uid_conflict = False
+    uid_mismatch = False
+    uid_ambiguous = False
+    display0_unique_id = None
+    if len(primary_uids) > 1:
+        uid_conflict = True
+        selected = []
+    elif len(primary_uids) == 1:
+        display0_unique_id = next(iter(primary_uids))
+        if display0_unique_id in non_primary_uids:
+            uid_conflict = True
+            selected = []
+        else:
+            selected = [
+                l for l in eligible
+                if (um := UNIQUE_ID_RE.search(l)) is not None and um.group(1).strip() == display0_unique_id
+            ]
+            if not selected:
+                uid_mismatch = True
+    else:
         default_flagged = [l for l in eligible if "FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY" in l]
-        if default_flagged:
-            selected = default_flagged
+        selected = default_flagged if default_flagged else eligible
+        distinct_uids = {um.group(1).strip() for l in selected if (um := UNIQUE_ID_RE.search(l)) is not None}
+        if len(distinct_uids) > 1 or (not distinct_uids and len(selected) > 1):
+            uid_ambiguous = True
+            selected = []
 
     disp_cutout_candidates = []
+    disp_cutout_errors = []
     for line in selected:
-        if "DisplayCutout{" not in line:
-            continue
-        for cm in DISPLAY_CUTOUT_INSETS_RE.finditer(line):
-            top_inset = int(cm.group(2))
-            if 0 < top_inset <= max_top:
-                disp_cutout_candidates.append(top_inset)
+        _inspect_cutout_tokens(line, disp_cutout_candidates, disp_cutout_errors)
 
-    all_candidates = status_candidates + disp_cutout_candidates
-    if all_candidates:
-        return max(all_candidates)
-    return (24 * dpi) // 160
+    best_status = max(status_candidates, key=lambda item: item[0]) if status_candidates else None
+    best_disp = max(disp_cutout_candidates, key=lambda item: item[0]) if disp_cutout_candidates else None
+    if selected and not disp_cutout_errors:
+        if best_disp is not None and (best_status is None or best_disp[0] > best_status[0]):
+            return {
+                "safe_top": best_disp[0],
+                "source": "display",
+                "trusted": True,
+                "has_win_cutout": False,
+                "excerpt": best_disp[1],
+            }
+        if best_status is not None:
+            return {
+                "safe_top": best_status[0],
+                "source": "window",
+                "trusted": True,
+                "has_win_cutout": False,
+                "excerpt": best_status[1],
+            }
+
+    fallback_top = best_status[0] if best_status is not None else (24 * dpi) // 160
+    if disp_cutout_errors:
+        reason = f"invalid primary display cutout: {disp_cutout_errors[0]}"
+    elif uid_conflict:
+        reason = f"conflicting primary display uniqueIds: {sorted(primary_uids)!r}"
+    elif uid_mismatch:
+        reason = f"primary display uniqueId={display0_unique_id!r} not found in active INTERNAL display info"
+    elif uid_ambiguous:
+        reason = "ambiguous primary INTERNAL display uniqueId in dumpsys display"
+    elif not (window_dump or "").strip() and not (display_dump or "").strip():
+        reason = "empty window/display dumps"
+    elif not selected and best_status is not None:
+        if ignored_external > 0:
+            reason = f"primary INTERNAL display unconfirmed in dumpsys display (ignored_external={ignored_external})"
+        else:
+            reason = "primary INTERNAL display unconfirmed in dumpsys display"
+    elif ignored_external > 0:
+        reason = f"no primary statusBars/displayCutout (ignored_external={ignored_external})"
+    else:
+        reason = "no primary statusBars/displayCutout"
+    return {
+        "safe_top": fallback_top,
+        "source": "none",
+        "trusted": False,
+        "has_win_cutout": False,
+        "excerpt": reason,
+    }
+
+
+def android_status_bar_foot(window_dump, screen_h, dpi, display_dump=None, screen_w=None):
+    return inspect_android_status_bar_foot(window_dump, screen_h, dpi, display_dump=display_dump, screen_w=screen_w)["safe_top"]
 
 
 def android_search_head_foot(window_dump, screen_h, dpi):
@@ -1995,9 +2162,527 @@ def spaces_row_y(safe_top, dpi=160):
     return int(safe_top) + (23 * int(dpi)) // 160
 
 
-def compute_android_spaces_row_y(window_dump, screen_w, screen_h, density=None, display_dump=None):
+def inspect_android_spaces_row_y(window_dump, screen_w, screen_h, density=None, display_dump=None):
     dpi = android_search_dpi(screen_w, screen_h, density)
-    return spaces_row_y(android_status_bar_foot(window_dump, screen_h, dpi, display_dump=display_dump), dpi)
+    info = inspect_android_status_bar_foot(window_dump, screen_h, dpi, display_dump=display_dump, screen_w=screen_w)
+    info["dpi"] = dpi
+    info["y"] = spaces_row_y(info["safe_top"], dpi)
+    return info
+
+
+def compute_android_spaces_row_y(window_dump, screen_w, screen_h, density=None, display_dump=None):
+    return inspect_android_spaces_row_y(window_dump, screen_w, screen_h, density=density, display_dump=display_dump)["y"]
+
+
+def _paeth_predictor(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_rgb_rows(path, max_row=None):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"invalid PNG signature in {path}")
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    idat_parts = []
+    saw_iend = False
+    saw_trns = False
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        pos += 8
+        if pos + length + 4 > len(data):
+            raise ValueError(f"truncated PNG chunk {ctype!r} in {path}")
+        chunk = data[pos : pos + length]
+        crc_stored = struct.unpack(">I", data[pos + length : pos + length + 4])[0]
+        crc_calc = zlib.crc32(ctype + chunk) & 0xFFFFFFFF
+        if crc_calc != crc_stored:
+            raise ValueError(f"PNG CRC mismatch in chunk {ctype!r} of {path}")
+        pos += length + 4
+        if ctype == b"IHDR":
+            if length != 13:
+                raise ValueError(f"invalid IHDR length {length} in {path}")
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"tRNS":
+            saw_trns = True
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk)
+        elif ctype == b"IEND":
+            if length != 0:
+                raise ValueError(f"invalid IEND length {length} in {path}")
+            saw_iend = True
+            break
+    if not saw_iend:
+        raise ValueError(f"truncated PNG missing IEND chunk in {path}")
+    if width is None or height is None or width <= 0 or height <= 0:
+        raise ValueError(f"missing or empty IHDR in {path}")
+    if bit_depth != 8 or color_type not in (2, 6) or interlace != 0:
+        raise ValueError(f"unsupported PNG format in {path}: bit_depth={bit_depth}, color_type={color_type}, interlace={interlace}")
+    if color_type == 2 and saw_trns:
+        raise ValueError(f"unsupported RGB PNG with tRNS transparency chunk in {path}")
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat_parts))
+    expected_raw_len = height * (stride + 1)
+    if len(raw) != expected_raw_len:
+        raise ValueError(f"unexpected PNG decompressed byte length {len(raw)} != {expected_raw_len} in {path}")
+    need_rows = height if max_row is None else min(height, max_row)
+    rows = []
+    prev = bytes(stride)
+    off = 0
+    for _ in range(need_rows):
+        ftype = raw[off]
+        off += 1
+        src = raw[off : off + stride]
+        off += stride
+        if ftype == 0:
+            cur = src
+        elif ftype == 1:
+            buf = bytearray(src)
+            for i in range(bpp, stride):
+                buf[i] = (buf[i] + buf[i - bpp]) & 0xFF
+            cur = bytes(buf)
+        elif ftype == 2:
+            cur = bytes((src[i] + prev[i]) & 0xFF for i in range(stride))
+        elif ftype == 3:
+            buf = bytearray(src)
+            for i in range(stride):
+                left = buf[i - bpp] if i >= bpp else 0
+                buf[i] = (buf[i] + ((left + prev[i]) >> 1)) & 0xFF
+            cur = bytes(buf)
+        elif ftype == 4:
+            buf = bytearray(src)
+            for i in range(stride):
+                left = buf[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                ul = prev[i - bpp] if i >= bpp else 0
+                buf[i] = (buf[i] + _paeth_predictor(left, up, ul)) & 0xFF
+            cur = bytes(buf)
+        else:
+            raise ValueError(f"unsupported PNG filter type {ftype} in {path}")
+        rows.append(cur)
+        prev = cur
+    return width, height, bpp, rows
+
+
+def _read_state_space_strict(state_path, label):
+    if not state_path or not os.path.isfile(state_path):
+        return False, f"missing {label} mobile_state.json ({state_path or 'unset'})", None
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as exc:
+        return False, f"unreadable or corrupt {label} mobile_state.json: {exc}", None
+    if not isinstance(doc, dict):
+        return False, f"invalid {label} mobile_state.json root type: {type(doc).__name__}", None
+    ver = doc.get("version")
+    if type(ver) is not int or ver != 1:
+        return False, f"invalid or missing {label} mobile_state.json v1 version: {ver!r}", None
+    spaces = doc.get("spaces")
+    if not isinstance(spaces, list) or len(spaces) == 0 or not all(isinstance(s, dict) for s in spaces):
+        return False, f"missing or invalid {label} v1 spaces list in mobile_state.json", None
+    tab_snapshot = doc.get("tab_snapshot")
+    if not isinstance(tab_snapshot, dict) or not isinstance(tab_snapshot.get("tabs"), list):
+        return False, f"missing or invalid {label} v1 tab_snapshot.tabs list in mobile_state.json", None
+    sid = doc.get("active_space_id")
+    if not isinstance(sid, str) or not sid.strip() or sid != sid.strip():
+        return False, f"missing or blank {label} v1 active_space_id: {sid!r}", None
+    if sid.lower() == "space-incognito" or "incognito" in sid.lower():
+        return False, f"unexpected incognito active_space_id persisted in {label} mobile_state.json: {sid!r}", None
+    matched_spaces = []
+    for sp in spaces:
+        sp_id = sp.get("id")
+        if sp_id == "space-incognito" or sp.get("kind") == "incognito" or sp.get("is_incognito") is True:
+            if sp_id == sid:
+                return False, f"active_space_id '{sid}' matched incognito space in {label} mobile_state.json", None
+            return False, f"leaked incognito space in {label} mobile_state.json spaces", None
+        if sp_id == sid:
+            matched_spaces.append(sp)
+    if len(matched_spaces) != 1:
+        return False, (
+            f"{label} mobile_state.json active_space_id '{sid}' matched {len(matched_spaces)} spaces (expected 1)"
+        ), None
+    return True, "", sid
+
+
+def _parse_window_descriptor(inside):
+    parts = (inside or "").strip().split()
+    if len(parts) < 2:
+        return None, ""
+    win_id = parts[0]
+    rest = parts[1:]
+    if rest and re.match(r"^u\d+$", rest[0]):
+        rest = rest[1:]
+    title = " ".join(rest).strip()
+    return win_id, title
+
+
+def _window_title_matches_app(title, app_id):
+    return title == app_id or title.startswith(app_id + "/")
+
+
+def _extract_window_flag_secure(window_lines):
+    # Only scan mAttrs=... / mAttrs{...} and its indented continuation lines inside the matched window block.
+    # Never read flags= from child records such as InsetsSource.
+    attrs_lines = []
+    in_attrs = False
+    attrs_indent = 0
+    brace_depth = 0
+    saw_open_brace = False
+    for line in window_lines:
+        if not in_attrs:
+            am = re.search(r"\bmAttrs\s*(?:=|\{)", line)
+            if not am:
+                continue
+            in_attrs = True
+            attrs_indent = len(line) - len(line.lstrip(" \t"))
+            frag = line[am.start() :]
+            attrs_lines.append(frag)
+            if "{" in frag:
+                saw_open_brace = True
+                brace_depth = frag.count("{") - frag.count("}")
+                if brace_depth <= 0:
+                    in_attrs = False
+                    saw_open_brace = False
+                    brace_depth = 0
+        else:
+            stripped = line.strip()
+            if not stripped or "InsetsSource" in line:
+                in_attrs = False
+                saw_open_brace = False
+                brace_depth = 0
+                continue
+            cur_indent = len(line) - len(line.lstrip(" \t"))
+            if not saw_open_brace and cur_indent <= attrs_indent:
+                in_attrs = False
+                continue
+            if saw_open_brace and cur_indent <= attrs_indent and not stripped.startswith("}"):
+                in_attrs = False
+                saw_open_brace = False
+                brace_depth = 0
+                continue
+            attrs_lines.append(line)
+            if saw_open_brace:
+                brace_depth += line.count("{") - line.count("}")
+                if brace_depth <= 0:
+                    in_attrs = False
+                    saw_open_brace = False
+                    brace_depth = 0
+
+    saw_flags = False
+    is_secure = False
+    for line in attrs_lines:
+        for fm in WINDOW_FLAGS_CLAUSE_RE.finditer(line):
+            clause = fm.group(1).strip()
+            # Stop before the next key=value attribute on the same line (e.g. pfl=, bhv=, vsysui=)
+            next_kv = re.search(r"\s+[a-zA-Z_][a-zA-Z0-9_]*=", clause)
+            if next_kv:
+                clause = clause[: next_kv.start()].strip()
+            if not clause:
+                continue
+            saw_flags = True
+            hm = WINDOW_FLAGS_HEX_RE.match(clause)
+            if hm:
+                if (int(hm.group(1), 16) & 0x2000) != 0:
+                    is_secure = True
+            elif WINDOW_FLAGS_SECURE_SYM_RE.search(clause):
+                is_secure = True
+    return saw_flags, is_secure
+
+
+def _inspect_android_focused_zan_window(window_dump, app_id, label):
+    if window_dump is None or not window_dump.strip():
+        return False, f"empty {label} dumpsys window output", None
+
+    section_display_id = None
+    display_id = None
+    explicit_d0_focus = None
+    fallback_d0_focus = None
+    saw_non_d0_focus = False
+
+    windows_by_id = {}
+    in_window = False
+    cur_win_id = None
+    cur_win_title = ""
+    cur_win_section_disp = None
+    cur_win_indent = 0
+    cur_win_lines = []
+
+    def _flush_win():
+        nonlocal in_window, cur_win_id, cur_win_title, cur_win_section_disp, cur_win_indent, cur_win_lines
+        if not in_window:
+            return
+        text = "\n".join(cur_win_lines)
+        dfm = DISPLAY_ID_FIELD_RE.search(text)
+        wdisp = int(dfm.group(1)) if dfm else cur_win_section_disp
+        saw_flags, is_secure = _extract_window_flag_secure(cur_win_lines)
+        if cur_win_id is not None:
+            windows_by_id.setdefault(cur_win_id, []).append(
+                {
+                    "win_id": cur_win_id,
+                    "title": cur_win_title,
+                    "display_id": wdisp,
+                    "has_flags": saw_flags,
+                    "is_secure": is_secure,
+                }
+            )
+        in_window = False
+        cur_win_id = None
+        cur_win_title = ""
+        cur_win_section_disp = None
+        cur_win_indent = 0
+        cur_win_lines = []
+
+    for line in window_dump.splitlines():
+        hdr_kind, hdr_id = _parse_display_header(line)
+        if hdr_kind is not None:
+            _flush_win()
+            section_display_id = hdr_id if hdr_kind == "display" else None
+            display_id = section_display_id
+            continue
+        wm = WINDOW_HEADER_RE.match(line)
+        if wm:
+            _flush_win()
+            wid, wtitle = _parse_window_descriptor(wm.group(1))
+            in_window = True
+            cur_win_id = wid
+            cur_win_title = wtitle
+            cur_win_section_disp = section_display_id
+            cur_win_indent = len(line) - len(line.lstrip(" \t"))
+            cur_win_lines = [line]
+            continue
+        if in_window:
+            line_indent = len(line) - len(line.lstrip(" \t"))
+            if not line.strip() or line_indent <= cur_win_indent or WINDOW_FOCUS_RE.search(line):
+                _flush_win()
+            else:
+                cur_win_lines.append(line)
+                continue
+        dfm = DISPLAY_ID_FIELD_RE.search(line)
+        if dfm:
+            display_id = int(dfm.group(1))
+        fm = WINDOW_FOCUS_RE.search(line)
+        if fm:
+            fval = fm.group(1).strip()
+            if display_id == 0:
+                explicit_d0_focus = fval
+            elif display_id is None:
+                fallback_d0_focus = fval
+            else:
+                saw_non_d0_focus = True
+
+    _flush_win()
+
+    focus_on_d0 = explicit_d0_focus is not None
+    focus_val = explicit_d0_focus if focus_on_d0 else fallback_d0_focus
+    if focus_val is None:
+        if saw_non_d0_focus:
+            return False, f"{label}: Display #0 mCurrentFocus missing (only secondary display focus found)", None
+        return False, f"{label}: Display #0 mCurrentFocus missing in dumpsys window", None
+    if focus_val == "null":
+        return False, f"{label}: Display #0 mCurrentFocus=null", None
+    if not (focus_val.startswith("Window{") and focus_val.endswith("}")):
+        return False, f"{label}: unparseable Display #0 mCurrentFocus={focus_val!r}", None
+
+    win_id, title = _parse_window_descriptor(focus_val[len("Window{") : -1])
+    if not win_id or not _window_title_matches_app(title, app_id):
+        return False, (
+            f"{label}: Display #0 mCurrentFocus is '{title or focus_val}', not exact app '{app_id}'"
+        ), None
+
+    candidates = [
+        rec for rec in windows_by_id.get(win_id, [])
+        if _window_title_matches_app(rec["title"], app_id)
+        and (rec["display_id"] == 0 or (rec["display_id"] is None and focus_on_d0))
+    ]
+    if not candidates:
+        return False, (
+            f"{label}: Display #0 focused window Window{{{win_id} {title}}} block missing or lacks Display #0 ownership in dumpsys window"
+        ), None
+    with_flags = [rec for rec in candidates if rec["has_flags"]]
+    if not with_flags:
+        return False, (
+            f"{label}: Display #0 focused window Window{{{win_id} {title}}} missing mAttrs layout flags (fl=/flags=)"
+        ), None
+    rec = with_flags[0]
+    return True, "", {
+        "win_id": win_id,
+        "title": title,
+        "is_secure": rec["is_secure"],
+    }
+
+
+def _sample_region_metrics(rows1, bpp1, rows2, bpp2, x0, x1, y0, y1):
+    step_x = max(1, (x1 - x0) // 180)
+    step_y = max(1, (y1 - y0) // 240)
+    total = 0
+    changed = 0
+    before_luma_sum = 0.0
+    after_luma_sum = 0.0
+    before_trans = 0
+    after_trans = 0
+    for y in range(y0, y1, step_y):
+        r1_row = rows1[y]
+        r2_row = rows2[y]
+        for x in range(x0, x1, step_x):
+            i1 = x * bpp1
+            i2 = x * bpp2
+            r1, g1, b1 = r1_row[i1], r1_row[i1 + 1], r1_row[i1 + 2]
+            r2, g2, b2 = r2_row[i2], r2_row[i2 + 1], r2_row[i2 + 2]
+            if bpp1 == 4 and r1_row[i1 + 3] < 255:
+                before_trans += 1
+            if bpp2 == 4 and r2_row[i2 + 3] < 255:
+                after_trans += 1
+            if max(abs(r1 - r2), abs(g1 - g2), abs(b1 - b2)) >= 12:
+                changed += 1
+            before_luma_sum += (0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1) / 255.0
+            after_luma_sum += (0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2) / 255.0
+            total += 1
+    if total == 0:
+        return None
+    return {
+        "changed_ratio": changed / total,
+        "before_luma": before_luma_sum / total,
+        "after_luma": after_luma_sum / total,
+        "before_trans_ratio": before_trans / total,
+        "after_trans_ratio": after_trans / total,
+    }
+
+
+def verify_incognito_switch(
+    before_png,
+    after_png,
+    before_state_path=None,
+    after_state_path=None,
+    spaces_row_y_px=None,
+    before_focus_dump=None,
+    after_focus_dump=None,
+    app_id="surf.afk.zan",
+):
+    bf_ok, bf_err, before_win = _inspect_android_focused_zan_window(before_focus_dump, app_id, "before-incognito")
+    if not bf_ok:
+        return False, bf_err, {}
+    af_ok, af_err, after_win = _inspect_android_focused_zan_window(after_focus_dump, app_id, "after-incognito")
+    if not af_ok:
+        return False, af_err, {}
+    if before_win["win_id"] != after_win["win_id"]:
+        return False, (
+            f"focused Zan window changed across Incognito gesture "
+            f"(before=Window{{{before_win['win_id']}}}, after=Window{{{after_win['win_id']}}})"
+        ), {}
+    if before_win["is_secure"]:
+        return False, (
+            f"before-incognito focused window Window{{{before_win['win_id']}}} already had FLAG_SECURE set "
+            f"(expected regular Space before switch)"
+        ), {}
+    if not after_win["is_secure"]:
+        return False, (
+            f"still on regular Space: focused window Window{{{after_win['win_id']}}} did not transition "
+            f"FLAG_SECURE false->true"
+        ), {}
+
+    b_ok, b_err, before_space = _read_state_space_strict(before_state_path, "before-incognito")
+    if not b_ok:
+        return False, b_err, {}
+    a_ok, a_err, after_space = _read_state_space_strict(after_state_path, "after-incognito")
+    if not a_ok:
+        return False, a_err, {}
+
+    if after_space != before_space:
+        return False, (
+            f"persisted active_space_id changed from '{before_space}' to regular space '{after_space}' "
+            f"instead of Incognito"
+        ), {"before_space": before_space, "after_space": after_space}
+
+    try:
+        w1, h1, bpp1, rows1 = _decode_png_rgb_rows(before_png)
+        w2, h2, bpp2, rows2 = _decode_png_rgb_rows(after_png)
+    except (OSError, ValueError, zlib.error, struct.error) as exc:
+        return False, f"unreadable screenshot: {exc}", {}
+    if (w1, h1) != (w2, h2) or w1 < 16 or h1 < 16:
+        return False, f"screenshot dimensions mismatch or too small: before={w1}x{h1}, after={w2}x{h2}", {}
+
+    if spaces_row_y_px is not None and 0 < int(spaces_row_y_px) < h1:
+        row_center = int(spaces_row_y_px)
+    else:
+        row_center = int(h1 * 0.08)
+    half_band = max(4, min(int(h1 * 0.04), max(6, int(h1 * 0.02))))
+    pill_y0 = max(0, row_center - half_band)
+    pill_y1 = min(h1, max(pill_y0 + 1, row_center + half_band))
+    pill_x0 = int(w1 * 0.04)
+    pill_x1 = max(pill_x0 + 1, int(w1 * 0.96))
+    pill_rx0 = int(w1 * 0.50)
+
+    content_y0 = min(h1 - 4, max(pill_y1 + 2, int(h1 * 0.14)))
+    content_y1 = max(content_y0 + 1, int(h1 * 0.85))
+    content_x0 = int(w1 * 0.05)
+    content_x1 = max(content_x0 + 1, int(w1 * 0.95))
+
+    pill_m = _sample_region_metrics(rows1, bpp1, rows2, bpp2, pill_x0, pill_x1, pill_y0, pill_y1)
+    pill_right_m = _sample_region_metrics(rows1, bpp1, rows2, bpp2, pill_rx0, pill_x1, pill_y0, pill_y1)
+    content_m = _sample_region_metrics(rows1, bpp1, rows2, bpp2, content_x0, content_x1, content_y0, content_y1)
+    if pill_m is None or pill_right_m is None or content_m is None:
+        return False, "empty comparison ROI for incognito switch verification", {}
+
+    for label, m in (("pill-row", pill_m), ("content", content_m)):
+        if m["before_trans_ratio"] > 0.05 or m["after_trans_ratio"] > 0.05:
+            return False, (
+                f"abnormal transparent RGBA screenshot in {label} ROI "
+                f"(before_trans={m['before_trans_ratio']:.3f}, after_trans={m['after_trans_ratio']:.3f})"
+            ), {}
+
+    secure_black_frame = pill_m["after_luma"] <= 0.02 and content_m["after_luma"] <= 0.02
+    metrics = {
+        "window_id": after_win["win_id"],
+        "flag_secure_transition": "false->true",
+        "secure_black_frame": secure_black_frame,
+        "changed_ratio": round(content_m["changed_ratio"], 4),
+        "before_luma": round(content_m["before_luma"], 4),
+        "after_luma": round(content_m["after_luma"], 4),
+        "pill_changed_ratio": round(pill_m["changed_ratio"], 4),
+        "pill_right_changed_ratio": round(pill_right_m["changed_ratio"], 4),
+        "pill_after_luma": round(pill_m["after_luma"], 4),
+        "before_space": before_space,
+        "after_space": after_space,
+    }
+    if not secure_black_frame:
+        if pill_m["changed_ratio"] < 0.06 or pill_right_m["changed_ratio"] < 0.06:
+            return False, (
+                f"still on regular Space (top Spaces pill row at y={row_center} did not transition to Incognito pill: "
+                f"pill_changed={pill_m['changed_ratio']:.3f}, pill_right_changed={pill_right_m['changed_ratio']:.3f}, "
+                f"persisted_space={after_space})"
+            ), metrics
+        if pill_m["after_luma"] > 0.35:
+            return False, (
+                f"top Spaces pill row not in dark Incognito theme (pill_after_luma={pill_m['after_luma']:.3f} > 0.350, "
+                f"persisted_space={after_space})"
+            ), metrics
+        if content_m["changed_ratio"] < 0.08:
+            return False, (
+                f"still on regular Space (content region unchanged after Incognito gesture: "
+                f"changed_ratio={content_m['changed_ratio']:.3f} < 0.080, before_luma={content_m['before_luma']:.3f}, "
+                f"after_luma={content_m['after_luma']:.3f}, persisted_space={after_space})"
+            ), metrics
+        if content_m["after_luma"] > 0.35:
+            return False, (
+                f"not in dark Incognito Space (after_luma={content_m['after_luma']:.3f} > 0.350, "
+                f"before_luma={content_m['before_luma']:.3f}, changed_ratio={content_m['changed_ratio']:.3f}, "
+                f"persisted_space={after_space})"
+            ), metrics
+    return True, (
+        f"window={after_win['win_id']}, flag_secure=false->true, secure_black_frame={str(secure_black_frame).lower()}, "
+        f"pill_changed={pill_m['changed_ratio']:.3f}, changed_ratio={content_m['changed_ratio']:.3f}, "
+        f"before_luma={content_m['before_luma']:.3f}, after_luma={content_m['after_luma']:.3f}, "
+        f"persisted_space={after_space}"
+    ), metrics
 
 
 # How far down an iPhone held upright keeps its screen's head clear, in points, by how tall the screen is.
@@ -2574,6 +3259,399 @@ def run_ime_and_ab_self_tests():
     )
     assert android_status_bar_foot(multi_disp_win, 800, 160) == 52
     assert compute_android_spaces_row_y(multi_disp_win, 360, 800, density=160) == 75
+  # Verify inspect_android_spaces_row_y metadata & trust semantics + verify_incognito_switch
+    info_notchless = inspect_android_spaces_row_y(
+        "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true",
+        1080,
+        2400,
+        density=420,
+        display_dump=primary_null_disp,
+    )
+    assert info_notchless["trusted"] is True and info_notchless["source"] == "window" and info_notchless["y"] == 123, info_notchless
+    # window statusBars=63 alone without confirmed primary INTERNAL display must NOT be trusted (prevents early 123 fallback)
+    info_unconfirmed_disp = inspect_android_spaces_row_y(
+        "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true",
+        1080,
+        2400,
+        density=420,
+        display_dump="",
+    )
+    assert info_unconfirmed_disp["trusted"] is False and info_unconfirmed_disp["source"] == "none", info_unconfirmed_disp
+    info_unconfirmed_ext = inspect_android_spaces_row_y(
+        "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true",
+        1080,
+        2400,
+        density=420,
+        display_dump=ext_disp_only,
+    )
+    assert info_unconfirmed_ext["trusted"] is False and info_unconfirmed_ext["source"] == "none", info_unconfirmed_ext
+    # UID conflict: display 0 uniqueId="local:1" AND Android 16 DisplayInfo `uniqueId "local:1"` (including on Display header line)
+    # must never adopt local:9 INTERNAL cutout=210
+    win_uid1 = (
+        "  Display: mDisplayId=0 (organized)\n"
+        '    uniqueId="local:1"\n'
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    win_uid1_a16 = (
+        '  Display: mDisplayId=0 (organized) uniqueId "local:1"\n'
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    disp_uid9 = (
+        '  DisplayDeviceInfo{"Other Screen": uniqueId="local:9", 1080 x 2400, density 420, '
+        "cutout DisplayCutout{insets=Rect(0, 210 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+    )
+    disp_uid1 = (
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2400, density 420, '
+        "cutout DisplayCutout{insets=Rect(0, 128 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n"
+    )
+    for w_uid in (win_uid1, win_uid1_a16):
+        info_uid_conflict = inspect_android_spaces_row_y(w_uid, 1080, 2400, density=420, display_dump=disp_uid9)
+        assert info_uid_conflict["trusted"] is False and info_uid_conflict["source"] == "none" and info_uid_conflict["y"] != 270, info_uid_conflict
+        info_uid_match = inspect_android_spaces_row_y(w_uid, 1080, 2400, density=420, display_dump=disp_uid9 + disp_uid1)
+        assert info_uid_match["trusted"] is True and info_uid_match["source"] == "display" and info_uid_match["y"] == 188, info_uid_match
+
+    # R4 P1: Display 1 UID exclusion when Display 0 lacks UID + Display 0 conflicting UIDs
+    win_d0_no_uid = (
+        "  Display: mDisplayId=0 (organized)\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    disp_d1_local9 = (
+        "  Display 1:\n"
+        '    mBaseDisplayInfo=DisplayInfo{"Cover", displayId 1, type INTERNAL, uniqueId "local:9"}\n'
+        '  DisplayDeviceInfo{"Panel": uniqueId="local:9", 1080 x 2400, density 420, cutout DisplayCutout{insets=Rect(0, 210 - 0, 0)}, type INTERNAL, state ON}\n'
+    )
+    info_d1_excl = inspect_android_spaces_row_y(win_d0_no_uid, 1080, 2400, density=420, display_dump=disp_d1_local9)
+    assert info_d1_excl["trusted"] is False and info_d1_excl["source"] == "none" and info_d1_excl["y"] != 270, info_d1_excl
+    win_d0_dual_uid = (
+        '  Display: mDisplayId=0 (organized) uniqueId "local:9"\n'
+        '    mBaseDisplayInfo=DisplayInfo{"Built-in", displayId 0, uniqueId "local:1"}\n'
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    info_d0_dual = inspect_android_spaces_row_y(win_d0_dual_uid, 1080, 2400, density=420, display_dump=disp_uid9 + disp_uid1)
+    assert info_d0_dual["trusted"] is False and info_d0_dual["source"] == "none" and info_d0_dual["y"] != 270, info_d0_dual
+    # R5 P1: window non-zero cutout must NOT bypass primary UID conflict (intra-window dual UID & cross-dump Display 1 conflict)
+    win_d0_dual_with_cutout = (
+        win_d0_dual_uid + "    mDisplayCutout=DisplayCutout{insets=Rect(0, 210 - 0, 0)}\n"
+    )
+    info_d0_dual_cut = inspect_android_spaces_row_y(win_d0_dual_with_cutout, 1080, 2400, density=420, display_dump=disp_uid9 + disp_uid1)
+    assert info_d0_dual_cut["trusted"] is False and info_d0_dual_cut["source"] == "none" and info_d0_dual_cut["y"] != 270, info_d0_dual_cut
+    win_d0_cross_conflict = (
+        '  Display: mDisplayId=0 (organized) uniqueId "local:9"\n'
+        "    mDisplayCutout=DisplayCutout{insets=Rect(0, 210 - 0, 0)}\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    info_d0_cross_cut = inspect_android_spaces_row_y(win_d0_cross_conflict, 1080, 2400, density=420, display_dump=disp_d1_local9)
+    assert info_d0_cross_cut["trusted"] is False and info_d0_cross_cut["source"] == "none" and info_d0_cross_cut["y"] != 270, info_d0_cross_cut
+    win_d0_clean_cutout = (
+        '  Display: mDisplayId=0 (organized) uniqueId "local:1"\n'
+        "    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    info_d0_clean_cut = inspect_android_spaces_row_y(win_d0_clean_cutout, 1080, 2400, density=420, display_dump="")
+    assert info_d0_clean_cut["trusted"] is True and info_d0_clean_cut["source"] == "window" and info_d0_clean_cut["y"] == 188, info_d0_clean_cut
+
+    # R4 P2-1: Landscape sideHint=LEFT displayCutout [0,0][128,1080] must be skipped (legal 123);
+    # corrupt sideHint=TOP and truncated DisplayCutout{insets=Rect(0, 0 -  must fail untrusted
+    win_land_left = (
+        "  Display: mDisplayId=0 (organized)\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][2400,63] visible=true sideHint=TOP\n"
+        "    InsetsSource id=7 type=displayCutout frame=[0,0][128,1080] visible=true sideHint=LEFT\n"
+    )
+    info_land_left = inspect_android_spaces_row_y(win_land_left, 2400, 1080, density=420, display_dump=primary_null_disp)
+    assert info_land_left["trusted"] is True and info_land_left["source"] == "window" and info_land_left["y"] == 123, info_land_left
+    win_corrupt_top_src = (
+        "  Display: mDisplayId=0 (organized)\n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true sideHint=TOP\n"
+        "    InsetsSource id=7 type=displayCutout frame=[0,0][1080,xx] visible=true sideHint=TOP\n"
+    )
+    info_corrupt_top = inspect_android_spaces_row_y(win_corrupt_top_src, 1080, 2400, density=420, display_dump=primary_null_disp)
+    assert info_corrupt_top["trusted"] is False and info_corrupt_top["source"] == "none", info_corrupt_top
+    win_trunc_cutout = (
+        "  Display: mDisplayId=0 (organized)\n"
+        "    mDisplayCutout=DisplayCutout{insets=Rect(0, 0 - \n"
+        "    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    )
+    info_trunc_cutout = inspect_android_spaces_row_y(win_trunc_cutout, 1080, 2400, density=420, display_dump=primary_null_disp)
+    assert info_trunc_cutout["trusted"] is False and info_trunc_cutout["source"] == "none", info_trunc_cutout
+
+    # Malformed or out-of-range declared cutout must fail untrusted (never silently return 123);
+    # legitimate null/NO_CUTOUT/omitted cutout on primary INTERNAL must return 123.
+    win_bar63 = "InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n"
+    for bad_cutout_disp in (
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2400, cutout DisplayCutout{insets=Rect(0, xx - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n',
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2400, cutout DisplayCutout{insets=Rect(0, 1400 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n',
+    ):
+        info_bad_cutout = inspect_android_spaces_row_y(win_bar63, 1080, 2400, density=420, display_dump=bad_cutout_disp)
+        assert info_bad_cutout["trusted"] is False and info_bad_cutout["source"] == "none", info_bad_cutout
+    for ok_notchless_disp in (
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2400, cutout null, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n',
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2400, DisplayCutout=null, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n',
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2400, cutout NO_CUTOUT, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n',
+        '  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2400, density 420, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}\n',
+    ):
+        info_ok_notchless = inspect_android_spaces_row_y(win_bar63, 1080, 2400, density=420, display_dump=ok_notchless_disp)
+        assert info_ok_notchless["trusted"] is True and info_ok_notchless["source"] == "window" and info_ok_notchless["y"] == 123, info_ok_notchless
+
+    info_ext_only = inspect_android_spaces_row_y("", 1080, 2400, density=420, display_dump=ext_disp_only)
+    assert info_ext_only["trusted"] is False and info_ext_only["source"] == "none", info_ext_only
+    info_ext_plus_int = inspect_android_spaces_row_y("", 1080, 2400, density=420, display_dump=ext_disp_only + real_p6_disp)
+    assert info_ext_plus_int["trusted"] is True and info_ext_plus_int["source"] == "display" and info_ext_plus_int["y"] == 188, info_ext_plus_int
+
+    def _write_test_png(path, w_px, h_px, bg_rgb, rects=(), rgba=False, alpha=255):
+        bpp = 4 if rgba else 3
+        raw_rows = []
+        for y_i in range(h_px):
+            row = bytearray(1 + w_px * bpp)
+            row[0] = 0
+            for x_i in range(w_px):
+                rgb = bg_rgb
+                for (cx0, cy0, cx1, cy1, crgb) in rects:
+                    if cx0 <= x_i < cx1 and cy0 <= y_i < cy1:
+                        rgb = crgb
+                        break
+                off = 1 + x_i * bpp
+                row[off], row[off + 1], row[off + 2] = rgb
+                if rgba:
+                    row[off + 3] = alpha
+            raw_rows.append(bytes(row))
+        def _chunk(ctype, payload):
+            crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+            return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+        ihdr = struct.pack(">IIBBBBB", w_px, h_px, 8, 6 if rgba else 2, 0, 0, 0)
+        idat = zlib.compress(b"".join(raw_rows), 1)
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b""))
+
+    def _mk_win_dump(focus_line, win_blocks, disp_hdr="Display: mDisplayId=0 (organized)", extra_lines=""):
+        return f"WINDOW MANAGER DISPLAY CONTENTS\n  {disp_hdr}\n    {focus_line}\n{extra_lines}WINDOW MANAGER WINDOWS\n{win_blocks}\n"
+
+    with tempfile.TemporaryDirectory() as incog_td:
+        work_png = os.path.join(incog_td, "work.png")
+        incog_png = os.path.join(incog_td, "incog.png")
+        black_secure_png = os.path.join(incog_td, "black-secure.png")
+        design_png = os.path.join(incog_td, "design.png")
+        dark_work_png = os.path.join(incog_td, "dark-work.png")
+        dark_work_halved_png = os.path.join(incog_td, "dark-work-halved.png")
+        trans_rgba_png = os.path.join(incog_td, "trans-rgba.png")
+        bad_crc_png = os.path.join(incog_td, "bad-crc.png")
+        no_iend_png = os.path.join(incog_td, "no-iend.png")
+        work_pills = ((4, 8, 22, 16, (75, 107, 255)), (26, 8, 44, 16, (18, 165, 148)))
+        incog_pills = ((36, 8, 60, 16, (166, 172, 194)),)
+        work_cards = ((8, 30, 56, 70, (13, 71, 161)), (8, 74, 56, 108, (27, 94, 32)))
+        work_pills_half = tuple((x0, y0, x1, y1, (r // 2, g // 2, b // 2)) for (x0, y0, x1, y1, (r, g, b)) in work_pills)
+        work_cards_half = tuple((x0, y0, x1, y1, (r // 2, g // 2, b // 2)) for (x0, y0, x1, y1, (r, g, b)) in work_cards)
+        _write_test_png(work_png, 64, 128, (246, 247, 252), rects=work_pills + work_cards)
+        _write_test_png(incog_png, 64, 128, (18, 19, 24), rects=incog_pills)
+        _write_test_png(black_secure_png, 64, 128, (0, 0, 0), rgba=True, alpha=255)
+        _write_test_png(design_png, 64, 128, (244, 251, 249), rects=incog_pills)
+        _write_test_png(dark_work_png, 64, 128, (14, 17, 26), rects=work_pills + work_cards)
+        _write_test_png(dark_work_halved_png, 64, 128, (7, 8, 13), rects=work_pills_half + work_cards_half)
+        _write_test_png(trans_rgba_png, 64, 128, (0, 0, 0), rgba=True, alpha=0)
+        with open(incog_png, "rb") as f:
+            raw_png = bytearray(f.read())
+        with open(no_iend_png, "wb") as f:
+            f.write(raw_png[:-12])
+        raw_png[-1] ^= 0xFF
+        with open(bad_crc_png, "wb") as f:
+            f.write(raw_png)
+
+        st_work = os.path.join(incog_td, "work.json")
+        st_design = os.path.join(incog_td, "design.json")
+        st_empty = os.path.join(incog_td, "empty.json")
+        st_blank_id = os.path.join(incog_td, "blank-id.json")
+        st_corrupt = os.path.join(incog_td, "corrupt.json")
+        st_missing = os.path.join(incog_td, "missing.json")
+        v1_base = {"version": 1, "spaces": [{"id": "space-work", "title": "Work"}], "tab_snapshot": {"tabs": []}}
+        with open(st_work, "w", encoding="utf-8") as f:
+            json.dump({**v1_base, "active_space_id": "space-work"}, f)
+        with open(st_design, "w", encoding="utf-8") as f:
+            json.dump({**v1_base, "active_space_id": "space-design"}, f)
+        with open(st_empty, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        with open(st_blank_id, "w", encoding="utf-8") as f:
+            json.dump({**v1_base, "active_space_id": "   "}, f)
+        with open(st_corrupt, "w", encoding="utf-8") as f:
+            f.write("{corrupt-json")
+
+        before_plain_dump = _mk_win_dump(
+            "mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 package=surf.afk.zan\n"
+            "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN SPLIT_TOUCH HARDWARE_ACCELERATED pfl=NO_MOVE_ANIMATION}\n",
+        )
+        after_sec_sym_dump = _mk_win_dump(
+            "mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 package=surf.afk.zan\n"
+            "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN SECURE HARDWARE_ACCELERATED pfl=NO_MOVE_ANIMATION}\n",
+        )
+        after_sec_hex_dump = (
+            "WINDOW MANAGER WINDOWS (dumpsys window windows)\n"
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 package=surf.afk.zan\n"
+            "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=0x81812100 pfl=0x16020040}\n"
+            "  mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}\n"
+        )
+        after_shade_conflict = _mk_win_dump(
+            "mCurrentFocus=Window{shade1 u0 com.android.systemui/NotificationShade}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SECURE}\n",
+            extra_lines="    mFocusedApp=ActivityRecord{r1 u0 surf.afk.zan/dev.invar.MainActivity t1}\n",
+        )
+        after_null_focus = _mk_win_dump(
+            "mCurrentFocus=null",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SECURE}\n",
+            extra_lines="    mFocusedApp=ActivityRecord{r1 u0 surf.afk.zan/dev.invar.MainActivity t1}\n",
+        )
+        after_disp1_only = _mk_win_dump(
+            "mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=1 mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SECURE}\n",
+            disp_hdr="Display: mDisplayId=1 (organized)",
+        )
+        after_beta_pkg = _mk_win_dump(
+            "mCurrentFocus=Window{abc1234 u0 surf.afk.zan.beta/dev.invar.MainActivity}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan.beta/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SECURE}\n",
+        )
+        # R4 P2-2: no display ID anywhere -> reject; InsetsSource flags=0x2000 -> NOT FLAG_SECURE; multiline mAttrs fl= -> accept
+        no_disp_id_before = (
+            "WINDOW MANAGER WINDOWS\n"
+            "  mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}\n"
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN}\n"
+        )
+        no_disp_id_after = (
+            "WINDOW MANAGER WINDOWS\n"
+            "  mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}\n"
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SECURE}\n"
+        )
+        after_insets_0x2000 = _mk_win_dump(
+            "mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 package=surf.afk.zan\n"
+            "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN}\n"
+            "    InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true flags=0x2000\n",
+        )
+        after_multiline_attrs_hex = _mk_win_dump(
+            "mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 package=surf.afk.zan\n"
+            "    mAttrs={(0,0)(fillxfill) sim={adjust=resize} ty=BASE_APPLICATION\n"
+            "      fl=0x81812100\n"
+            "      pfl=0x16020040}\n",
+        )
+        after_multiline_attrs_flags = _mk_win_dump(
+            "mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}",
+            "  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:\n"
+            "    mDisplayId=0 package=surf.afk.zan\n"
+            "    mAttrs={(0,0)(fillxfill) sim={adjust=resize} ty=BASE_APPLICATION\n"
+            "      flags=[LAYOUT_IN_SCREEN SECURE]\n"
+            "      pfl=NO_MOVE_ANIMATION}\n",
+        )
+        # RGB PNG (color_type=2) with tRNS chunk must be rejected
+        rgb_trns_png = os.path.join(incog_td, "rgb-trns.png")
+        with open(incog_png, "rb") as f:
+            incog_bytes = f.read()
+        trns_payload = struct.pack(">HHH", 0, 0, 0)
+        trns_chunk = struct.pack(">I", len(trns_payload)) + b"tRNS" + trns_payload + struct.pack(">I", zlib.crc32(b"tRNS" + trns_payload) & 0xFFFFFFFF)
+        # Insert tRNS right after IHDR (8-byte sig + 25-byte IHDR = 33 bytes)
+        with open(rgb_trns_png, "wb") as f:
+            f.write(incog_bytes[:33] + trns_chunk + incog_bytes[33:])
+
+        # R4 P2-3: strict v1 state negative fixtures
+        st_ver_float = os.path.join(incog_td, "ver-float.json")
+        st_no_tabs = os.path.join(incog_td, "no-tabs.json")
+        st_bad_tabs = os.path.join(incog_td, "bad-tabs.json")
+        st_missing_sp = os.path.join(incog_td, "missing-sp.json")
+        st_incog_kind = os.path.join(incog_td, "incog-kind.json")
+        with open(st_ver_float, "w", encoding="utf-8") as f:
+            json.dump({**v1_base, "version": 1.0, "active_space_id": "space-work"}, f)
+        with open(st_no_tabs, "w", encoding="utf-8") as f:
+            json.dump({**v1_base, "tab_snapshot": {}, "active_space_id": "space-work"}, f)
+        with open(st_bad_tabs, "w", encoding="utf-8") as f:
+            json.dump({**v1_base, "tab_snapshot": {"tabs": "invalid"}, "active_space_id": "space-work"}, f)
+        with open(st_missing_sp, "w", encoding="utf-8") as f:
+            json.dump({**v1_base, "active_space_id": "space-missing"}, f)
+        with open(st_incog_kind, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "spaces": [{"id": "space-work", "kind": "incognito"}], "tab_snapshot": {"tabs": []}, "active_space_id": "space-work"}, f)
+
+        # Reject: whole-screen RGB-halved dark Work without FLAG_SECURE transition
+        ok_no_sec, msg_no_sec, _ = verify_incognito_switch(
+            dark_work_png, dark_work_halved_png, st_work, st_work, spaces_row_y_px=12,
+            before_focus_dump=before_plain_dump, after_focus_dump=before_plain_dump,
+        )
+        assert not ok_no_sec and "FLAG_SECURE" in msg_no_sec, (ok_no_sec, msg_no_sec)
+        # Reject: missing Display #0 ownership on both focus & window, and InsetsSource flags=0x2000 spoof
+        ok_nodisp, msg_nodisp, _ = verify_incognito_switch(
+            work_png, incog_png, st_work, st_work, spaces_row_y_px=12,
+            before_focus_dump=no_disp_id_before, after_focus_dump=no_disp_id_after,
+        )
+        assert not ok_nodisp and "Display #0" in msg_nodisp, (ok_nodisp, msg_nodisp)
+        ok_ins_sec, msg_ins_sec, _ = verify_incognito_switch(
+            work_png, incog_png, st_work, st_work, spaces_row_y_px=12,
+            before_focus_dump=before_plain_dump, after_focus_dump=after_insets_0x2000,
+        )
+        assert not ok_ins_sec and "FLAG_SECURE" in msg_ins_sec, (ok_ins_sec, msg_ins_sec)
+        # Reject: SystemUI NotificationShade conflict, mCurrentFocus=null, Display #1-only, surf.afk.zan.beta
+        for tag, bad_after in (
+            ("shade", after_shade_conflict),
+            ("null", after_null_focus),
+            ("disp1", after_disp1_only),
+            ("beta", after_beta_pkg),
+        ):
+            ok_fg, msg_fg, _ = verify_incognito_switch(
+                work_png, incog_png, st_work, st_work, spaces_row_y_px=12,
+                before_focus_dump=before_plain_dump, after_focus_dump=bad_after,
+            )
+            assert not ok_fg, f"{tag} unexpectedly passed: {msg_fg}"
+        # Reject: regular space switch, {} state, whitespace-only active_space_id, corrupt/missing, float version, bad tab_snapshot/tabs, missing/incognito space
+        for tag, bs, as_ in (
+            ("design", st_work, st_design),
+            ("empty-after", st_work, st_empty),
+            ("empty-both", st_empty, st_empty),
+            ("blank-id", st_blank_id, st_blank_id),
+            ("corrupt", st_corrupt, st_work),
+            ("missing", st_missing, st_work),
+            ("ver-float", st_ver_float, st_ver_float),
+            ("no-tabs", st_no_tabs, st_no_tabs),
+            ("bad-tabs", st_bad_tabs, st_bad_tabs),
+            ("missing-sp", st_missing_sp, st_missing_sp),
+            ("incog-kind", st_incog_kind, st_incog_kind),
+        ):
+            ok_st, msg_st, _ = verify_incognito_switch(
+                work_png, incog_png, bs, as_, spaces_row_y_px=12,
+                before_focus_dump=before_plain_dump, after_focus_dump=after_sec_sym_dump,
+            )
+            assert not ok_st, f"state case {tag} unexpectedly passed: {msg_st}"
+        # Reject: PNG integrity, transparent RGBA, and RGB tRNS chunk even when FLAG_SECURE transitioned
+        for tag, bad_png, expect_sub in (
+            ("no-iend", no_iend_png, "IEND"),
+            ("bad-crc", bad_crc_png, "CRC"),
+            ("trans-rgba", trans_rgba_png, "transparent RGBA"),
+            ("rgb-trns", rgb_trns_png, "tRNS"),
+        ):
+            ok_p, msg_p, _ = verify_incognito_switch(
+                work_png, bad_png, st_work, st_work, spaces_row_y_px=12,
+                before_focus_dump=before_plain_dump, after_focus_dump=after_sec_sym_dump,
+            )
+            assert not ok_p and expect_sub in msg_p, (tag, ok_p, msg_p)
+        # Accept: non-SECURE -> SECURE (symbolic, hex 0x2000, multiline mAttrs fl=/flags=[...]) with visible Incognito PNG AND all-black FLAG_SECURE PNG
+        for tag, b_png, a_png, a_dump in (
+            ("light-work->incog-sym", work_png, incog_png, after_sec_sym_dump),
+            ("dark-work->incog-hex", dark_work_png, incog_png, after_sec_hex_dump),
+            ("work->black-secure-frame", work_png, black_secure_png, after_sec_sym_dump),
+            ("work->multiline-attrs-hex", work_png, incog_png, after_multiline_attrs_hex),
+            ("work->multiline-attrs-flags", work_png, black_secure_png, after_multiline_attrs_flags),
+        ):
+            ok_pass, msg_pass, _ = verify_incognito_switch(
+                b_png, a_png, st_work, st_work, spaces_row_y_px=12,
+                before_focus_dump=before_plain_dump, after_focus_dump=a_dump,
+            )
+            assert ok_pass, f"{tag} failed: {msg_pass}"
+    print("[self-test] PASS incognito-switch-verify: rejected no-FLAG_SECURE/shade/null/disp1/beta/{}/blank-id/corrupt/missing/bad-PNG; accepted false->true FLAG_SECURE (sym+hex) with visible & all-black frames")
     print("[self-test] PASS spaces-row-y: ios 667/20, 736/20, 852/59, 874/62; android 800dp/52, 800dp/24, 2400px/136 & cutout 128->188 at 420dpi, hidden/display-1 filtered")
     print("[self-test] PASS android-ime (density): 1080x2400@2.5x ime->865 closed->1745; 375x667 closed->405 ime->145; 393x852 closed->590")
 
@@ -3015,10 +4093,83 @@ elif cmd == "android-spaces-y":
     with open(sys.argv[4], "r", encoding="utf-8", errors="replace") as f:
         text = f.read()
     disp_text = None
-    if len(sys.argv) > 6 and sys.argv[6] and os.path.isfile(sys.argv[6]):
-        with open(sys.argv[6], "r", encoding="utf-8", errors="replace") as f:
-            disp_text = f.read() or None
-    print(compute_android_spaces_row_y(text, int(sys.argv[2]), int(sys.argv[3]), density=int(sys.argv[5]), display_dump=disp_text))
+    detail_mode = False
+    extra = sys.argv[6:]
+    if extra and extra[0] != "--detail":
+        if extra[0] and os.path.isfile(extra[0]):
+            with open(extra[0], "r", encoding="utf-8", errors="replace") as f:
+                disp_text = f.read() or None
+        extra = extra[1:]
+    if "--detail" in extra:
+        detail_mode = True
+    info = inspect_android_spaces_row_y(text, int(sys.argv[2]), int(sys.argv[3]), density=int(sys.argv[5]), display_dump=disp_text)
+    if detail_mode:
+        ex = info["excerpt"].replace("\t", " ").replace("\n", " ")
+        print(f"{info['y']}\t{info['safe_top']}\t{info['source']}\t{1 if info['trusted'] else 0}\t{1 if info['has_win_cutout'] else 0}\t{ex}")
+    else:
+        print(info["y"])
+elif cmd == "verify-incognito-switch":
+    before_png = sys.argv[2]
+    after_png = sys.argv[3]
+    before_state = None
+    after_state = None
+    row_y = None
+    before_focus_path = None
+    after_focus_path = None
+    app_id = "surf.afk.zan"
+    i = 4
+    while i < len(sys.argv):
+        if sys.argv[i] == "--before-state" and i + 1 < len(sys.argv):
+            before_state = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == "--after-state" and i + 1 < len(sys.argv):
+            after_state = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == "--spaces-row-y" and i + 1 < len(sys.argv):
+            row_y = int(sys.argv[i + 1])
+            i += 2
+        elif sys.argv[i] == "--before-focus" and i + 1 < len(sys.argv):
+            before_focus_path = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == "--after-focus" and i + 1 < len(sys.argv):
+            after_focus_path = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == "--app-id" and i + 1 < len(sys.argv):
+            app_id = sys.argv[i + 1]
+            i += 2
+        else:
+            raise SystemExit(f"ERROR: unknown verify-incognito-switch arg: {sys.argv[i]}")
+    before_focus_text = None
+    if before_focus_path is not None:
+        try:
+            with open(before_focus_path, "r", encoding="utf-8", errors="replace") as f:
+                before_focus_text = f.read()
+        except OSError:
+            before_focus_text = ""
+    after_focus_text = None
+    if after_focus_path is not None:
+        try:
+            with open(after_focus_path, "r", encoding="utf-8", errors="replace") as f:
+                after_focus_text = f.read()
+        except OSError:
+            after_focus_text = ""
+    ok, msg, _metrics = verify_incognito_switch(
+        before_png,
+        after_png,
+        before_state_path=before_state,
+        after_state_path=after_state,
+        spaces_row_y_px=row_y,
+        before_focus_dump=before_focus_text,
+        after_focus_dump=after_focus_text,
+        app_id=app_id,
+    )
+    if not ok:
+        sys.stderr.write(
+            f"FAIL [env-not-ready]: Incognito Space switch verification failed ({msg}) — "
+            f"aborting before /incognito navigation (gesture/environment failure, not a product incognito leak)\n"
+        )
+        sys.exit(1)
+    print(f"[android] incognito switch verified: {msg}")
 elif cmd == "ios-spaces-y":
     print(ios_spaces_row_y(sys.argv[2]))
 elif cmd == "coldstart-ab-spec":
@@ -3522,7 +4673,8 @@ run_android_smoke() {
   # a panel standing on the keyboard.
   # Invar renders on a single SurfaceView without virtual a11y nodes, so targets are
   # derived from the Family shell proportions relative to display size; search_y adapts
-  # dynamically to Android IME top when Gboard / soft keyboard is visible.
+  # dynamically to Android IME top when Gboard / soft keyboard is visible, and spaces_row_y
+  # is sampled right before the Incognito switch gesture with bounded retry.
   local search_x search_y reading_bar_y tabs_btn_x fab_x fab_y
   local spaces_row_y spaces_swipe_start_x spaces_swipe_end_x incog_card_x
   search_x=$(( screen_w * 40 / 100 ))
@@ -3530,8 +4682,6 @@ run_android_smoke() {
   tabs_btn_x=$(( screen_w * 12 / 100 ))
   fab_x=$(( screen_w * 50 / 100 ))
   fab_y=$(( screen_h * 943 / 1000 ))
-  # (the Spaces' row of pills, its middle 23pt under the status bar as the display has it: a tap and a swipe alike)
-  spaces_row_y="$(android_spaces_row_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
   spaces_swipe_start_x=$(( screen_w * 85 / 100 ))
   spaces_swipe_end_x=$(( screen_w * 15 / 100 ))
   incog_card_x=$(( screen_w * 82 / 100 ))
@@ -3579,7 +4729,7 @@ run_android_smoke() {
   sleep 1
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-04-page-b.png"
 
-  # 8. Reading bar tab-count -> Spaces -> swipe to Incognito Space -> New Tab FAB -> open Incognito page
+  # 8. Reading bar tab-count -> Spaces -> re-sample primary safe-top/cutout -> swipe to Incognito Space -> verify switch -> New Tab FAB -> open Incognito page
   local pre_incog_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_incog_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
@@ -3587,10 +4737,59 @@ run_android_smoke() {
   echo "[android] opening Private tab: $url_incog"
   run_with_timeout 15 adb -s "$serial" shell input tap "$tabs_btn_x" "$reading_bar_y"
   sleep 1.2
+  local before_incog_png="$OUT_DIR/android-05a-spaces-before-incognito.png"
+  local after_incog_png="$OUT_DIR/android-05b-spaces-after-incognito.png"
+  local before_incog_state="$OUT_DIR/mobile_state.before-incognito.json"
+  local after_incog_state="$OUT_DIR/mobile_state.after-incognito-switch.json"
+  local before_incog_focus="$OUT_DIR/android-05a-focus.txt"
+  local after_incog_focus="$OUT_DIR/android-05b-focus.txt"
+  run_with_timeout 15 adb -s "$serial" shell dumpsys window </dev/null > "$before_incog_focus" 2>/dev/null || : > "$before_incog_focus"
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$before_incog_png"
+  local st_try pulled_before=0
+  for st_try in 1 2 3 4; do
+    if android_pull_state_json "$serial" "$ANDROID_APP_ID" "$before_incog_state"; then
+      pulled_before=1
+      break
+    fi
+    sleep 0.4
+  done
+  if [ "$pulled_before" -ne 1 ]; then
+    echo "FAIL [env-not-ready]: could not read mobile_state.json before Incognito switch — aborting before /incognito navigation" >&2
+    exit 1
+  fi
+  spaces_row_y="$(android_spaces_row_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
+  echo "[android] incognito switch gesture: swipe=(${spaces_swipe_start_x},${spaces_row_y})->(${spaces_swipe_end_x},${spaces_row_y}), tap=(${incog_card_x},${spaces_row_y})"
   run_with_timeout 15 adb -s "$serial" shell input swipe "$spaces_swipe_start_x" "$spaces_row_y" "$spaces_swipe_end_x" "$spaces_row_y" 300
   sleep 0.8
   run_with_timeout 15 adb -s "$serial" shell input tap "$incog_card_x" "$spaces_row_y"
   sleep 1.0
+  local incog_pid
+  incog_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
+  if [ -z "$incog_pid" ]; then
+    echo "FAIL [env-not-ready]: $ANDROID_APP_ID exited during Incognito Space switch" >&2
+    exit 1
+  fi
+  run_with_timeout 15 adb -s "$serial" shell dumpsys window </dev/null > "$after_incog_focus" 2>/dev/null || : > "$after_incog_focus"
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$after_incog_png"
+  local pulled_after=0
+  for st_try in 1 2 3 4; do
+    if android_pull_state_json "$serial" "$ANDROID_APP_ID" "$after_incog_state"; then
+      pulled_after=1
+      break
+    fi
+    sleep 0.4
+  done
+  if [ "$pulled_after" -ne 1 ]; then
+    echo "FAIL [env-not-ready]: could not read mobile_state.json after Incognito switch — aborting before /incognito navigation" >&2
+    exit 1
+  fi
+  run_py_engine verify-incognito-switch "$before_incog_png" "$after_incog_png" \
+    --spaces-row-y "$spaces_row_y" \
+    --before-state "$before_incog_state" \
+    --after-state "$after_incog_state" \
+    --before-focus "$before_incog_focus" \
+    --after-focus "$after_incog_focus" \
+    --app-id "$ANDROID_APP_ID"
   run_with_timeout 15 adb -s "$serial" shell input tap "$fab_x" "$fab_y"
   sleep 1.5
   search_y="$(android_search_field_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
@@ -3767,16 +4966,42 @@ android_spaces_row_y() {
   local screen_h="$3"
   local dpi="${4:-}"
   [[ "$dpi" =~ ^[1-9][0-9]*$ ]] || dpi=$(( (screen_w < screen_h ? screen_w : screen_h) * 160 / 411 ))
-  local td y win_rc=0 disp_rc=0
+  local max_attempts="${ANDROID_INSETS_MAX_ATTEMPTS:-6}"
+  local retry_sleep="${ANDROID_INSETS_RETRY_SLEEP:-0.5}"
+  [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || max_attempts=6
+
+  local td attempt detail y="" safe_top="" source="none" trusted="0" has_win_cutout="0" excerpt=""
+  local win_rc=0 disp_rc=0
   td="$(mktemp -d "${TMPDIR:-/tmp}/zan-android-row.XXXXXX")"
-  # Collect both dumpsys window and dumpsys display (primary DisplayDeviceInfo cutout fallback);
-  # a dump that fails is discarded so partial stdout never skews the safe-top inset.
-  run_with_timeout 15 adb -s "$serial" shell dumpsys window </dev/null > "$td/window.txt" 2>/dev/null || { win_rc=$?; : > "$td/window.txt"; }
-  run_with_timeout 15 adb -s "$serial" shell dumpsys display </dev/null > "$td/display.txt" 2>/dev/null || { disp_rc=$?; : > "$td/display.txt"; }
-  y="$(run_py_engine android-spaces-y "$screen_w" "$screen_h" "$td/window.txt" "$dpi" "$td/display.txt")"
+  for attempt in $(seq 1 "$max_attempts"); do
+    win_rc=0
+    disp_rc=0
+    # Collect both dumpsys window and dumpsys display (primary DisplayDeviceInfo cutout fallback);
+    # a dump that fails is discarded so partial stdout never skews the safe-top inset.
+    run_with_timeout 15 adb -s "$serial" shell dumpsys window </dev/null > "$td/window.txt" 2>/dev/null || { win_rc=$?; : > "$td/window.txt"; }
+    run_with_timeout 15 adb -s "$serial" shell dumpsys display </dev/null > "$td/display.txt" 2>/dev/null || { disp_rc=$?; : > "$td/display.txt"; }
+    detail="$(run_py_engine android-spaces-y "$screen_w" "$screen_h" "$td/window.txt" "$dpi" "$td/display.txt" --detail)"
+    IFS=$'\t' read -r y safe_top source trusted has_win_cutout excerpt <<< "$detail"
+    # If dumpsys display failed and window did not already expose an explicit display cutout,
+    # treat the sample as incomplete and retry rather than risking a missed primary cutout.
+    if [ "$trusted" = "1" ] && [ "$disp_rc" -ne 0 ] && [ "$has_win_cutout" != "1" ]; then
+      trusted="0"
+      excerpt="incomplete dumpsys display (disp_rc=${disp_rc}) without window cutout; ${excerpt}"
+    fi
+    if [ "$trusted" = "1" ]; then
+      rm -rf "$td"
+      echo "[android] spaces_row_y=${y} (safe_top=${safe_top}, source=${source}, attempt=${attempt}/${max_attempts}, screen=${screen_w}x${screen_h}, dpi=${dpi}, win_rc=${win_rc}, disp_rc=${disp_rc}, excerpt=${excerpt})" >&2
+      echo "$y"
+      return 0
+    fi
+    echo "[android] spaces_row_y attempt ${attempt}/${max_attempts} untrusted (source=${source}, fallback_y=${y}, win_rc=${win_rc}, disp_rc=${disp_rc}, excerpt=${excerpt})" >&2
+    if [ "$attempt" -lt "$max_attempts" ] && [ "$retry_sleep" != "0" ]; then
+      sleep "$retry_sleep"
+    fi
+  done
   rm -rf "$td"
-  echo "[android] spaces_row_y=${y} (screen=${screen_w}x${screen_h}, dpi=${dpi}, win_rc=${win_rc}, disp_rc=${disp_rc})" >&2
-  echo "$y"
+  echo "FAIL [env-not-ready]: Android primary display safe-top/cutout unavailable after ${max_attempts} attempts (source=${source}, screen=${screen_w}x${screen_h}, dpi=${dpi}, win_rc=${win_rc}, disp_rc=${disp_rc}, excerpt=${excerpt}); refusing untrusted fallback y=${y} (environment/gesture readiness failure, not a product incognito leak)" >&2
+  return 1
 }
 
 ios_search_field_y() {
@@ -4385,6 +5610,8 @@ PY
   ln -s "$(command -v grep)" "$and_y_bin/grep"
   ln -s "$(command -v mktemp)" "$and_y_bin/mktemp"
   ln -s "$(command -v rm)" "$and_y_bin/rm"
+  ln -s "$(command -v seq)" "$and_y_bin/seq"
+  ln -s "$(command -v cat)" "$and_y_bin/cat"
   cat > "$and_y_bin/adb" <<'MOCKADB_IME'
 #!/bin/bash
 if [[ "$*" == *"dumpsys input_method"* ]]; then
@@ -4392,8 +5619,28 @@ if [[ "$*" == *"dumpsys input_method"* ]]; then
   exit "${MOCK_IM_RC:-0}"
 fi
 if [[ "$*" == *"dumpsys display"* ]]; then
+  if [ -n "${MOCK_COUNTER_FILE:-}" ]; then
+    cnt="$(cat "$MOCK_COUNTER_FILE" 2>/dev/null || echo 0)"
+    if [ "$cnt" -ge "${MOCK_LATE_AT:-999}" ]; then
+      printf '%s\n' "${MOCK_LATE_DISP:-}"
+    else
+      printf '%s\n' "${MOCK_DUMPSYS_DISP:-}"
+    fi
+    exit "${MOCK_DISP_RC:-${MOCK_ADB_RC:-0}}"
+  fi
   printf '%s\n' "${MOCK_DUMPSYS_DISP:-}"
   exit "${MOCK_DISP_RC:-${MOCK_ADB_RC:-0}}"
+fi
+if [ -n "${MOCK_COUNTER_FILE:-}" ]; then
+  cnt="$(cat "$MOCK_COUNTER_FILE" 2>/dev/null || echo 0)"
+  cnt=$(( cnt + 1 ))
+  printf '%s' "$cnt" > "$MOCK_COUNTER_FILE"
+  if [ "$cnt" -ge "${MOCK_LATE_AT:-999}" ]; then
+    printf '%s\n' "${MOCK_LATE_WIN:-}"
+  else
+    printf '%s\n' "${MOCK_DUMPSYS_WIN:-}"
+  fi
+  exit "${MOCK_ADB_RC:-0}"
 fi
 printf '%s\n' "${MOCK_DUMPSYS_WIN:-}"
 exit "${MOCK_ADB_RC:-0}"
@@ -4406,16 +5653,146 @@ MOCKADB_IME
   ay_hid_log="$and_y_td/hid.err"
   ay_err_log="$and_y_td/err.err"
   ay_im_err_log="$and_y_td/im-err.err"
-  local as_bar as_none as_err as_disp
-  as_bar="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' android_spaces_row_y "emulator-5554" 360 800 160 2>/dev/null)"
-  as_none="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='' android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
-  as_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' android_spaces_row_y "emulator-5554" 360 800 160 2>/dev/null)"
-  as_disp="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true' MOCK_DUMPSYS_DISP='  DisplayDeviceInfo{"Built-in Screen": cutout DisplayCutout{insets=Rect(0, 128 - 0, 0)}, type INTERNAL, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}' android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
-  if [ "$as_bar" != "75" ] || [ "$as_none" != "123" ] || [ "$as_err" != "47" ] || [ "$as_disp" != "188" ]; then
-    echo "ERROR: android_spaces_row_y shell test failed: bar=$as_bar (want 75) none=$as_none (want 123) err=$as_err (want 47) disp=$as_disp (want 188)" >&2
+
+  # 6a. Legitimate notchless screen (visible statusBars + confirmed primary INTERNAL display with cutout null)
+  local as_bar as_notchless as_notchless_log="$and_y_td/notchless.err"
+  local notchless_disp='  DisplayDeviceInfo{"Built-in Screen": cutout null, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}'
+  as_bar="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' MOCK_DUMPSYS_DISP="$notchless_disp" android_spaces_row_y "emulator-5554" 360 800 160 2>/dev/null)"
+  as_notchless="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true' MOCK_DUMPSYS_DISP="$notchless_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_notchless_log")"
+  if [ "$as_bar" != "75" ] || [ "$as_notchless" != "123" ] || ! grep -q "source=window" "$as_notchless_log"; then
+    rm -rf "$and_y_td"
+    echo "ERROR: android_spaces_row_y notchless test failed: bar=$as_bar (want 75) notchless=$as_notchless (want 123)" >&2
     exit 1
   fi
-  echo "[self-test] PASS shell (android-spaces-row-y): 52pt status bar -> 75, none named at 420dpi -> 123, no dump -> 47, dumpsys display 128px cutout -> 188"
+  echo "[self-test] PASS shell (android-spaces-row-y-notchless): visible statusBars with confirmed notchless primary accepted (52->75, 63@420dpi->123, source=window)"
+
+  # 6b. rc=0 empty initial dumps (and statusBars=63 with empty/EXTERNAL-only display) -> late primary cutout appears -> bounded retry succeeds with 188
+  local as_late as_late_log="$and_y_td/late.err" as_late_cnt="$and_y_td/late.cnt"
+  local as_late_bar as_late_bar_log="$and_y_td/late-bar.err" as_late_bar_cnt="$and_y_td/late-bar.cnt"
+  local ext_line='  DisplayDeviceInfo{"HDMI": uniqueId="local:999", 1920 x 1080, cutout DisplayCutout{insets=Rect(0, 150 - 0, 0)}, type EXTERNAL}'
+  local int_line='  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:4619827259835644672", 1080 x 2400, cutout DisplayCutout{insets=Rect(0, 128 - 0, 0)}, type INTERNAL, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}'
+  as_late="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_COUNTER_FILE="$as_late_cnt" MOCK_LATE_AT=3 MOCK_DUMPSYS_WIN='' MOCK_DUMPSYS_DISP='' MOCK_LATE_DISP="$int_line" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_late_log")"
+  as_late_bar="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_COUNTER_FILE="$as_late_bar_cnt" MOCK_LATE_AT=3 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true' MOCK_LATE_WIN='InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true' MOCK_DUMPSYS_DISP="$ext_line" MOCK_LATE_DISP="$int_line" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_late_bar_log")"
+  if [ "$as_late" != "188" ] || ! grep -q "source=display" "$as_late_log" || ! grep -q "DisplayCutout{insets=Rect(0, 128 - 0, 0)}" "$as_late_log" || \
+     [ "$as_late_bar" != "188" ] || ! grep -q "source=display" "$as_late_bar_log"; then
+    rm -rf "$and_y_td"
+    echo "ERROR: android_spaces_row_y late-cutout retry test failed: y=$as_late bar_y=$as_late_bar (want 188)" >&2
+    cat "$as_late_log" "$as_late_bar_log" >&2 || true
+    exit 1
+  fi
+  echo "[self-test] PASS shell (android-spaces-row-y-late-cutout-retry): empty & unconfirmed statusBars=63 retried until primary cutout 128 -> 188 (source=display)"
+
+  # 6c. Permanently missing insets/cutout (empty rc=0, adb rc=1, Android 16 UID conflict, malformed cutout) -> fails [env-not-ready]; late matching UID succeeds with 188
+  local as_none="" as_none_rc=0 as_none_log="$and_y_td/none.err"
+  as_none="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=3 MOCK_DUMPSYS_WIN='' MOCK_DUMPSYS_DISP='' android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_none_log")" || as_none_rc=$?
+  local as_err="" as_err_rc=0 as_err_log="$and_y_td/adb-err.err"
+  as_err="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=2 MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][360,52] visible=true' android_spaces_row_y "emulator-5554" 360 800 160 2>"$as_err_log")" || as_err_rc=$?
+  local as_uid="" as_uid_rc=0 as_uid_log="$and_y_td/uid-conflict.err"
+  local uid1_win=$'  Display: mDisplayId=0 (organized) uniqueId "local:1"\n    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n'
+  local uid9_disp='  DisplayDeviceInfo{"Other": uniqueId="local:9", 1080 x 2400, density 420, cutout DisplayCutout{insets=Rect(0, 210 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}'
+  local uid1_disp='  DisplayDeviceInfo{"Built-in": uniqueId="local:1", 1080 x 2400, density 420, cutout DisplayCutout{insets=Rect(0, 128 - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}'
+  as_uid="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=2 MOCK_DUMPSYS_WIN="$uid1_win" MOCK_DUMPSYS_DISP="$uid9_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_uid_log")" || as_uid_rc=$?
+  local as_uid_late="" as_uid_late_cnt="$and_y_td/uid-late.cnt"
+  as_uid_late="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_COUNTER_FILE="$as_uid_late_cnt" MOCK_LATE_AT=3 MOCK_DUMPSYS_WIN="$uid1_win" MOCK_LATE_WIN="$uid1_win" MOCK_DUMPSYS_DISP="$uid9_disp" MOCK_LATE_DISP="$uid1_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
+  local as_badcut="" as_badcut_rc=0 as_badcut_log="$and_y_td/badcut.err"
+  local badcut_disp='  DisplayDeviceInfo{"Built-in": uniqueId="local:1", 1080 x 2400, cutout DisplayCutout{insets=Rect(0, xx - 0, 0)}, type INTERNAL, state ON, FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY}'
+  as_badcut="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=2 MOCK_DUMPSYS_WIN="$uid1_win" MOCK_DUMPSYS_DISP="$badcut_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_badcut_log")" || as_badcut_rc=$?
+  # R5 P1 shell retry checks: window cutout=210 + dual UID / cross-dump UID conflict must retry -> 188 on recovery, fail [env-not-ready] if persistent, and clean cutout=128 succeeds immediately
+  local dual_cut_win=$'  Display: mDisplayId=0 (organized) uniqueId "local:9"\n    mBaseDisplayInfo=DisplayInfo{"Built-in", displayId 0, uniqueId "local:1"}\n    mDisplayCutout=DisplayCutout{insets=Rect(0, 210 - 0, 0)}\n    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n'
+  local cross_cut_win=$'  Display: mDisplayId=0 (organized) uniqueId "local:9"\n    mDisplayCutout=DisplayCutout{insets=Rect(0, 210 - 0, 0)}\n    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n'
+  local cross_d1_disp=$'  Display 1:\n    mBaseDisplayInfo=DisplayInfo{"Cover", displayId 1, type INTERNAL, uniqueId "local:9"}\n'"$uid9_disp"
+  local clean_cut_win=$'  Display: mDisplayId=0 (organized) uniqueId "local:1"\n    mDisplayCutout=DisplayCutout{insets=Rect(0, 128 - 0, 0)}\n    InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true\n'
+  local as_dual_retry="" as_dual_cnt="$and_y_td/dual-cut.cnt" as_dual_fail="" as_dual_fail_rc=0 as_dual_fail_log="$and_y_td/dual-cut-fail.err"
+  local as_cross_retry="" as_cross_cnt="$and_y_td/cross-cut.cnt" as_cross_fail="" as_cross_fail_rc=0 as_cross_fail_log="$and_y_td/cross-cut-fail.err"
+  local as_clean_cut=""
+  as_dual_retry="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_COUNTER_FILE="$as_dual_cnt" MOCK_LATE_AT=3 MOCK_DUMPSYS_WIN="$dual_cut_win" MOCK_LATE_WIN="$clean_cut_win" MOCK_DUMPSYS_DISP="$uid9_disp" MOCK_LATE_DISP="$uid1_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
+  as_dual_fail="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=2 MOCK_DUMPSYS_WIN="$dual_cut_win" MOCK_DUMPSYS_DISP="$uid9_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_dual_fail_log")" || as_dual_fail_rc=$?
+  as_cross_retry="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_COUNTER_FILE="$as_cross_cnt" MOCK_LATE_AT=3 MOCK_DUMPSYS_WIN="$cross_cut_win" MOCK_LATE_WIN="$clean_cut_win" MOCK_DUMPSYS_DISP="$cross_d1_disp" MOCK_LATE_DISP="$uid1_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
+  as_cross_fail="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=2 MOCK_DUMPSYS_WIN="$cross_cut_win" MOCK_DUMPSYS_DISP="$cross_d1_disp" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_cross_fail_log")" || as_cross_fail_rc=$?
+  as_clean_cut="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=1 MOCK_DUMPSYS_WIN="$clean_cut_win" MOCK_DUMPSYS_DISP="" android_spaces_row_y "emulator-5554" 1080 2400 420 2>/dev/null)"
+  if [ "$as_none_rc" -eq 0 ] || [ -n "$as_none" ] || ! grep -q "FAIL \[env-not-ready\]" "$as_none_log" || ! grep -q "source=none" "$as_none_log" || \
+     [ "$as_err_rc" -eq 0 ] || [ -n "$as_err" ] || ! grep -q "FAIL \[env-not-ready\]" "$as_err_log" || \
+     [ "$as_uid_rc" -eq 0 ] || [ -n "$as_uid" ] || ! grep -q "FAIL \[env-not-ready\]" "$as_uid_log" || \
+     [ "$as_uid_late" != "188" ] || \
+     [ "$as_badcut_rc" -eq 0 ] || [ -n "$as_badcut" ] || ! grep -q "FAIL \[env-not-ready\]" "$as_badcut_log" || \
+     [ "$as_dual_retry" != "188" ] || [ "$as_dual_fail_rc" -eq 0 ] || [ -n "$as_dual_fail" ] || ! grep -q "FAIL \[env-not-ready\]" "$as_dual_fail_log" || \
+     [ "$as_cross_retry" != "188" ] || [ "$as_cross_fail_rc" -eq 0 ] || [ -n "$as_cross_fail" ] || ! grep -q "FAIL \[env-not-ready\]" "$as_cross_fail_log" || \
+     [ "$as_clean_cut" != "188" ]; then
+    rm -rf "$and_y_td"
+    echo "ERROR: android_spaces_row_y permanent-missing/UID-conflict/bad-cutout test failed: none_rc=$as_none_rc err_rc=$as_err_rc uid_rc=$as_uid_rc uid_late='$as_uid_late' badcut_rc=$as_badcut_rc dual_retry='$as_dual_retry' dual_fail_rc=$as_dual_fail_rc cross_retry='$as_cross_retry' cross_fail_rc=$as_cross_fail_rc clean_cut='$as_clean_cut'" >&2
+    exit 1
+  fi
+  echo "[self-test] PASS shell (android-spaces-row-y-env-not-ready): missing, adb-fail, Android-16 UID mismatch & malformed cutout failed [env-not-ready]; late UID match -> 188"
+
+  # 6d. Secondary EXTERNAL cutout interference -> ignored alone (fails [env-not-ready]), primary INTERNAL wins when both present
+  local as_ext="" as_ext_rc=0 as_ext_log="$and_y_td/ext.err" as_ext_int="" as_ext_int_log="$and_y_td/ext-int.err"
+  as_ext="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 ANDROID_INSETS_MAX_ATTEMPTS=2 MOCK_DUMPSYS_WIN='' MOCK_DUMPSYS_DISP="$ext_line" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_ext_log")" || as_ext_rc=$?
+  as_ext_int="$(PATH="$and_y_bin" ANDROID_INSETS_RETRY_SLEEP=0 MOCK_DUMPSYS_WIN='InsetsSource id=1 type=statusBars frame=[0,0][1080,63] visible=true' MOCK_DUMPSYS_DISP="$ext_line"$'\n'"$int_line" android_spaces_row_y "emulator-5554" 1080 2400 420 2>"$as_ext_int_log")"
+  if [ "$as_ext_rc" -eq 0 ] || [ -n "$as_ext" ] || ! grep -q "ignored_external=1" "$as_ext_log" || \
+     [ "$as_ext_int" != "188" ] || ! grep -q "source=display" "$as_ext_int_log"; then
+    rm -rf "$and_y_td"
+    echo "ERROR: android_spaces_row_y EXTERNAL cutout test failed: ext_rc=$as_ext_rc ext='$as_ext' ext_int='$as_ext_int'" >&2
+    exit 1
+  fi
+  echo "[self-test] PASS shell (android-spaces-row-y-external-cutout): EXTERNAL cutout ignored alone ([env-not-ready]), primary INTERNAL 128 -> 188 won"
+
+  # 6e. CLI verify-incognito-switch enforces Display #0 FLAG_SECURE false->true transition, strict v1 state, and PNG integrity
+  local sw_work="$and_y_td/sw-work.png" sw_incog="$and_y_td/sw-incog.png" sw_black="$and_y_td/sw-black.png"
+  local sw_state="$and_y_td/sw-work.json" sw_empty_state="$and_y_td/sw-empty.json" sw_bfocus="$and_y_td/sw-bfocus.txt" sw_afocus="$and_y_td/sw-afocus.txt"
+  printf '{"version":1,"spaces":[{"id":"space-work","title":"Work"}],"active_space_id":"space-work","tab_snapshot":{"tabs":[]}}\n' > "$sw_state"
+  printf '{}\n' > "$sw_empty_state"
+  cat > "$sw_bfocus" <<'BFOCUS'
+WINDOW MANAGER DISPLAY CONTENTS
+  Display: mDisplayId=0 (organized)
+    mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}
+WINDOW MANAGER WINDOWS
+  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:
+    mDisplayId=0 mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SPLIT_TOUCH}
+BFOCUS
+  cat > "$sw_afocus" <<'AFOCUS'
+WINDOW MANAGER DISPLAY CONTENTS
+  Display: mDisplayId=0 (organized)
+    mCurrentFocus=Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}
+WINDOW MANAGER WINDOWS
+  Window #4 Window{abc1234 u0 surf.afk.zan/dev.invar.MainActivity}:
+    mDisplayId=0 mAttrs={(0,0)(fillxfill) fl=LAYOUT_IN_SCREEN SECURE SPLIT_TOUCH}
+AFOCUS
+  python3 - "$sw_work" "$sw_incog" "$sw_black" <<'PYPNG'
+import struct, sys, zlib
+def mk(path, bg, rects):
+    rows = []
+    for y in range(128):
+        r = bytearray(1 + 64 * 3)
+        for x in range(64):
+            rgb = bg
+            for (x0, y0, x1, y1, c) in rects:
+                if x0 <= x < x1 and y0 <= y < y1:
+                    rgb = c
+                    break
+            o = 1 + x * 3
+            r[o], r[o + 1], r[o + 2] = rgb
+        rows.append(bytes(r))
+    def ch(t, p): return struct.pack(">I", len(p)) + t + p + struct.pack(">I", zlib.crc32(t + p) & 0xFFFFFFFF)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", 64, 128, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(b"".join(rows), 1)) + ch(b"IEND", b""))
+mk(sys.argv[1], (246, 247, 252), [(4, 8, 22, 16, (75, 107, 255)), (8, 30, 56, 100, (13, 71, 161))])
+mk(sys.argv[2], (18, 19, 24), [(36, 8, 60, 16, (166, 172, 194))])
+mk(sys.argv[3], (0, 0, 0), [])
+PYPNG
+  local sw_stay_rc=0 sw_stay_err="$and_y_td/sw-stay.err" sw_bad_rc=0 sw_bad_err="$and_y_td/sw-bad.err" sw_ok_out="" sw_blk_out=""
+  run_py_engine verify-incognito-switch "$sw_work" "$sw_incog" --spaces-row-y 12 --before-state "$sw_state" --after-state "$sw_state" --before-focus "$sw_bfocus" --after-focus "$sw_bfocus" --app-id surf.afk.zan >/dev/null 2>"$sw_stay_err" || sw_stay_rc=$?
+  run_py_engine verify-incognito-switch "$sw_work" "$sw_incog" --spaces-row-y 12 --before-state "$sw_state" --after-state "$sw_empty_state" --before-focus "$sw_bfocus" --after-focus "$sw_afocus" --app-id surf.afk.zan >/dev/null 2>"$sw_bad_err" || sw_bad_rc=$?
+  sw_ok_out="$(run_py_engine verify-incognito-switch "$sw_work" "$sw_incog" --spaces-row-y 12 --before-state "$sw_state" --after-state "$sw_state" --before-focus "$sw_bfocus" --after-focus "$sw_afocus" --app-id surf.afk.zan)"
+  sw_blk_out="$(run_py_engine verify-incognito-switch "$sw_work" "$sw_black" --spaces-row-y 12 --before-state "$sw_state" --after-state "$sw_state" --before-focus "$sw_bfocus" --after-focus "$sw_afocus" --app-id surf.afk.zan)"
+  if [ "$sw_stay_rc" -eq 0 ] || ! grep -q "FAIL \[env-not-ready\]" "$sw_stay_err" || ! grep -q "FLAG_SECURE" "$sw_stay_err" || \
+     [ "$sw_bad_rc" -eq 0 ] || ! grep -q "FAIL \[env-not-ready\]" "$sw_bad_err" || \
+     ! printf '%s' "$sw_ok_out" | grep -q "incognito switch verified" || \
+     ! printf '%s' "$sw_blk_out" | grep -q "secure_black_frame=true"; then
+    rm -rf "$and_y_td"
+    echo "ERROR: verify-incognito-switch shell test failed: stay_rc=$sw_stay_rc bad_rc=$sw_bad_rc ok_out='$sw_ok_out' blk_out='$sw_blk_out'" >&2
+    exit 1
+  fi
+  echo "[self-test] PASS shell (android-incognito-switch-verify): missing FLAG_SECURE & empty {} state rejected ([env-not-ready]); visible & FLAG_SECURE all-black frames verified"
   ay_vis="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_vis_log")"
   ay_hid="$(PATH="$and_y_bin" MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=false flags= sideHint=BOTTOM' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_hid_log")"
   ay_err="$(PATH="$and_y_bin" MOCK_ADB_RC=1 MOCK_DUMPSYS_WIN='InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true' android_search_field_y "emulator-5554" 1080 2400 2>"$ay_err_log")" || ay_err_rc=$?
