@@ -142,13 +142,14 @@ class ZanSharedStore {
                      uintptr_t origin_id,
                      WriteCallback callback);
 
-  // Merges validated `archivedTabs` from an `inbox.json` `spaces` patch
-  // (produced by `PrepareSyncInboxSpacesPatch`) into `profiles/<id>.json` on
-  // the FIFO `io_runner_` using 2-way LWW, bounded 30d/500-entry
-  // (clock-range, effective-ts, id) tombstones, local-space `spaceId`
-  // validation against `global.json`, and 200-item retention. Commits only the
-  // Profile file (`global_updated` is false; `RollbackProfileOnIo` is used by
-  // local `DeleteSpaceOnIo`/`RestoreSpaceOnIo`).
+  // Merges validated `archivedTabs` and `boosts` from an `inbox.json` `spaces`
+  // patch (produced by `PrepareSyncInboxSpacesPatch`) into `profiles/<id>.json`
+  // on the FIFO `io_runner_` using 2-way LWW (single-key `h-<sha256(norm_host)>`
+  // LWW for `boosts`), bounded 30d/500-entry (clock-range, effective-ts,
+  // id) tombstones, local-space `spaceId` validation against `global.json`, and
+  // 200-item archivedTabs retention. Commits only the Profile file
+  // (`global_updated` is false; `RollbackProfileOnIo` is used by local
+  // `DeleteSpaceOnIo`/`RestoreSpaceOnIo`).
   void MergeSyncedSpaces(const std::string& profile_id,
                          base::DictValue normalized_spaces_patch,
                          uintptr_t origin_id,

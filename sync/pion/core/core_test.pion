@@ -558,3 +558,56 @@ test "parse_lww_entry_rejects_blank_id_and_handles_updated_at_ms" {
   assert(parse_bookmarks_doc("{\"bookmarks\":[{\"id\":\"bm1\",\"updated_at_ms\":null}]}").is_err(), "bookmark null updated_at_ms must fail")
   assert(parse_extensions_doc("{\"extensions\":[{\"id\":\"ext1\",\"updated_at_ms\":false}]}").is_err(), "extension bool updated_at_ms must fail")
 }
+
+test "merge_spaces_docs_boost_saturated_tombstone_wins_regardless_of_device_id" {
+  let max_safe = "9007199254740991"
+  let bid = "h-a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947"
+  let sp_t = "{\"id\":\"sp-sat\",\"updated_at_ms\":" + max_safe + ",\"deleted_at_ms\":" + max_safe + "}"
+  let b_t = "{\"id\":\"" + bid + "\",\"updated_at_ms\":" + max_safe + ",\"deleted_at_ms\":" + max_safe + "}"
+  let tomb_json = "{\"updated_at_ms\":" + max_safe + ",\"spaces\":[" + sp_t + "],\"boosts\":[" + b_t + "]}"
+  let tomb_doc = ok_or_fail(parse_spaces_doc(tomb_json), "parse sat tomb doc")
+  let sp_l = "{\"id\":\"sp-sat\",\"name\":\"Live\",\"updated_at_ms\":" + max_safe + "}"
+  let b_l = "{\"id\":\"" + bid + "\",\"domain\":\"example.com\",\"css\":\"body{}\",\"updated_at_ms\":" + max_safe + "}"
+  let live_json = "{\"updated_at_ms\":" + max_safe + ",\"spaces\":[" + sp_l + "],\"boosts\":[" + b_l + "]}"
+  let live_doc = ok_or_fail(parse_spaces_doc(live_json), "parse sat live doc")
+  // Order 1: dev-a holds tomb, dev-z holds live
+  let m1 = merge_spaces_docs([("dev-a", tomb_doc), ("dev-z", live_doc)])
+  assert(
+    m1.boosts.length() == 1 && m1.boosts[0].deleted_at_ms == Some(9007199254740991L),
+    "boost sat tomb beats higher device_id live",
+  )
+  assert(
+    m1.spaces.length() == 1 && m1.spaces[0].deleted_at_ms.is_none(),
+    "non-boost spaces retains device_id tie-break",
+  )
+
+  // Order 2: dev-z holds tomb, dev-a holds live
+  let m2 = merge_spaces_docs([("dev-z", tomb_doc), ("dev-a", live_doc)])
+  assert(
+    m2.boosts.length() == 1 && m2.boosts[0].deleted_at_ms == Some(9007199254740991L),
+    "boost sat tomb beats lower device_id live",
+  )
+
+  // Blank 3rd peer merges snapshot and reaches fixed point
+  let m3 = merge_spaces_docs([("dev-c", empty_spaces_doc()), ("dev-a", m1)])
+  assert(
+    m3.boosts.length() == 1 && m3.boosts[0].deleted_at_ms == Some(9007199254740991L),
+    "blank 3rd peer converges to boost sat tomb",
+  )
+  assert(stringify_spaces_doc(m1) == stringify_spaces_doc(m3), "boost sat tomb merge is fixed point")
+}
+
+test "merge_spaces_docs_boost_explicit_empty_css_and_custom_css_blocks_old_carry" {
+  let bid = "h-a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947"
+  let old_b = "{\"id\":\"" + bid + "\",\"domain\":\"example.com\"," +
+  "\"css\":\"old{}\",\"customCss\":\"old{}\",\"updated_at_ms\":10}"
+  let new_b = "{\"id\":\"" + bid + "\",\"domain\":\"example.com\"," +
+  "\"css\":\"\",\"customCss\":\"\",\"updated_at_ms\":30}"
+  let old_doc = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":10,\"boosts\":[" + old_b + "]}"), "parse old boost")
+  let new_doc = ok_or_fail(parse_spaces_doc("{\"updated_at_ms\":30,\"boosts\":[" + new_b + "]}"), "parse new boost")
+  let merged = merge_spaces_docs([("dev-a", old_doc), ("dev-b", new_doc)])
+  let wire = stringify_spaces_doc(merged)
+  assert(merged.boosts.length() == 1 && merged.boosts[0].updated_at_ms == 30L, "newer boost @30 wins")
+  assert(wire.contains("\"css\":\"\"") && wire.contains("\"customCss\":\"\""), "empty css and customCss preserved")
+  assert(!wire.contains("old{}"), "older customCss must not resurrect via unknown-field carry-forward")
+}

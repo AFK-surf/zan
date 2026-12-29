@@ -18,6 +18,7 @@ import chromium_test_stubs as stubs
 from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice as take
 
 STORE_SRC = (ZAN_DIR / "zan_shared_store.cc").read_text(encoding="utf-8")
+SYNCDATA_SRC = (ZAN_DIR / "zan_sync_data.cc").read_text(encoding="utf-8")
 BOOST_SRC = (ZAN_DIR / "zan_boost_manager.cc").read_text(encoding="utf-8")
 BOOST_HEADER = (ZAN_DIR / "zan_boost_manager.h").read_text(encoding="utf-8")
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -51,9 +52,11 @@ HARNESS_CODE = (
 
 #if defined(_WIN32)
 #define ZAN_BUILDFLAG_IS_WIN 1
+#define ZAN_BUILDFLAG_IS_MAC 0
 #include <windows.h>
 #else
 #define ZAN_BUILDFLAG_IS_WIN 0
+#define ZAN_BUILDFLAG_IS_MAC 1
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
@@ -111,9 +114,13 @@ struct Value {
   Value(ListValue&& l);
 
   bool is_none() const { return kind == Kind::kNone; }
-  std::optional<bool> GetIfBool() const {
-    return kind == Kind::kBool ? std::optional<bool>(bool_val) : std::nullopt;
-  }
+  bool is_bool() const { return kind == Kind::kBool; }
+  bool is_double() const { return kind == Kind::kNumber; }
+  bool is_int() const { return false; }
+  bool is_dict() const { return kind == Kind::kDict; }
+  bool is_list() const { return kind == Kind::kList; }
+  double GetDouble() const { return num_val; }
+  std::optional<bool> GetIfBool() const { return kind == Kind::kBool ? std::optional<bool>(bool_val) : std::nullopt; }
   std::optional<double> GetIfDouble() const {
     return kind == Kind::kNumber ? std::optional<double>(num_val) : std::nullopt;
   }
@@ -129,29 +136,26 @@ struct Value {
 
 struct DictValue : std::map<string, Value> {
   using std::map<string, Value>::map;
-  Value* Find(const string& k) {
-    auto it = find(k);
+  Value* Find(std::string_view k) {
+    auto it = find(string(k));
     return it == std::map<string, Value>::end() ? nullptr : &it->second;
   }
-  const Value* Find(const string& k) const {
-    auto it = find(k);
+  const Value* Find(std::string_view k) const {
+    auto it = find(string(k));
     return it == std::map<string, Value>::end() ? nullptr : &it->second;
   }
-  std::optional<bool> FindBool(const string& k) const {
-    const Value* v = Find(k);
-    return v ? v->GetIfBool() : std::nullopt;
+  std::optional<bool> FindBool(std::string_view k) const {
+    const Value* v = Find(k); return v ? v->GetIfBool() : std::nullopt;
   }
-  std::optional<int> FindInt(const string& k) const {
+  std::optional<int> FindInt(std::string_view k) const {
     auto n = FindDouble(k);
     if (n && *n >= INT_MIN && *n <= INT_MAX && *n == static_cast<int>(*n))
       return static_cast<int>(*n);
     return std::nullopt;
   }
-  std::optional<double> FindDouble(const string& k) const {
-    const Value* v = Find(k);
-    return v ? v->GetIfDouble() : std::nullopt;
+  std::optional<double> FindDouble(std::string_view k) const {
+    const Value* v = Find(k); return v ? v->GetIfDouble() : std::nullopt;
   }
-  // Mutable iteration for DeleteSpaceOnIo's tabMetaByUrl rehoming.
   struct Iter {
     std::map<string, Value>::iterator it;
     bool operator!=(const Iter& o) const { return it != o.it; }
@@ -168,22 +172,15 @@ struct DictValue : std::map<string, Value> {
   };
   ConstIter begin() const { return ConstIter{std::map<string, Value>::begin()}; }
   ConstIter end() const { return ConstIter{std::map<string, Value>::end()}; }
-  const string* FindString(const string& k) const {
-    const Value* v = Find(k);
-    return v ? v->GetIfString() : nullptr;
+  const string* FindString(std::string_view k) const {
+    const Value* v = Find(k); return v ? v->GetIfString() : nullptr;
   }
-  ListValue* FindList(const string& k) { Value* v = Find(k); return v ? v->GetIfList() : nullptr; }
-  const ListValue* FindList(const string& k) const {
-    const Value* v = Find(k);
-    return v ? v->GetIfList() : nullptr;
-  }
-  DictValue* FindDict(const string& k) { Value* v = Find(k); return v ? v->GetIfDict() : nullptr; }
-  const DictValue* FindDict(const string& k) const {
-    const Value* v = Find(k);
-    return v ? v->GetIfDict() : nullptr;
-  }
-  void Set(string k, Value v) { insert_or_assign(std::move(k), std::move(v)); }
-  void Remove(const string& k) { erase(k); }
+  ListValue* FindList(std::string_view k) { Value* v = Find(k); return v ? v->GetIfList() : nullptr; }
+  const ListValue* FindList(std::string_view k) const { const Value* v = Find(k); return v ? v->GetIfList() : nullptr; }
+  DictValue* FindDict(std::string_view k) { Value* v = Find(k); return v ? v->GetIfDict() : nullptr; }
+  const DictValue* FindDict(std::string_view k) const { const Value* v = Find(k); return v ? v->GetIfDict() : nullptr; }
+  void Set(std::string_view k, Value v) { insert_or_assign(string(k), std::move(v)); }
+  void Remove(std::string_view k) { erase(string(k)); }
   std::optional<Value> Extract(const string& k);
   DictValue Clone() const {
     DictValue out;
@@ -250,19 +247,20 @@ string EscapeJson(const string& s) {
 
 void SerializeValue(const Value& v, string& out) {
   switch (v.kind) {
-    case Value::Kind::kNone:
-      out += "null";
-      break;
-    case Value::Kind::kBool:
-      out += v.bool_val ? "true" : "false";
-      break;
+    case Value::Kind::kNone: out += "null"; break;
+    case Value::Kind::kBool: out += v.bool_val ? "true" : "false"; break;
     case Value::Kind::kNumber: {
-      if (v.num_val >= -9007199254740991.0 && v.num_val <= 9007199254740991.0 && static_cast<double>(static_cast<int64_t>(v.num_val)) == v.num_val) { out += std::to_string(static_cast<int64_t>(v.num_val)); } else { std::ostringstream oss; oss << v.num_val; out += oss.str(); }
+      if (v.num_val >= -9007199254740991.0 && v.num_val <= 9007199254740991.0 &&
+          static_cast<double>(static_cast<int64_t>(v.num_val)) == v.num_val) {
+        out += std::to_string(static_cast<int64_t>(v.num_val));
+      } else {
+        std::ostringstream oss;
+        oss << v.num_val;
+        out += oss.str();
+      }
       break;
     }
-    case Value::Kind::kString:
-      out += EscapeJson(v.str_val);
-      break;
+    case Value::Kind::kString: out += EscapeJson(v.str_val); break;
     case Value::Kind::kList:
       out.push_back('[');
       for (size_t i = 0; i < v.list_val->size(); ++i) {
@@ -287,24 +285,17 @@ void SerializeValue(const Value& v, string& out) {
 }
 
 std::string NumberToString(uint64_t n) { return std::to_string(n); }
-
 std::optional<string> WriteJson(const DictValue& d) {
-  string out;
-  SerializeValue(Value(d), out);
-  return out;
+  string out; SerializeValue(Value(d), out); return out;
 }
 
 class MiniJsonParser {
  public:
   explicit MiniJsonParser(const string& src) : s_(src) {}
-
   std::optional<Value> ParseRoot() {
-    SkipWs();
-    auto v = ParseValue();
+    SkipWs(); auto v = ParseValue();
     if (!v) return std::nullopt;
-    SkipWs();
-    if (pos_ != s_.size()) return std::nullopt;
-    return v;
+    SkipWs(); return pos_ == s_.size() ? v : std::nullopt;
   }
 
  private:
@@ -347,21 +338,16 @@ class MiniJsonParser {
       return str ? std::optional<Value>(Value(std::move(*str))) : std::nullopt;
     }
     if (c == '{') {
-      ++pos_;
-      DictValue d;
-      SkipWs();
+      ++pos_; DictValue d; SkipWs();
       if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return Value(std::move(d)); }
       while (pos_ < s_.size()) {
-        SkipWs();
-        auto key = ParseString();
+        SkipWs(); auto key = ParseString();
         if (!key) return std::nullopt;
         SkipWs();
         if (pos_ >= s_.size() || s_[pos_] != ':') return std::nullopt;
-        ++pos_;
-        auto val = ParseValue();
+        ++pos_; auto val = ParseValue();
         if (!val) return std::nullopt;
-        d.Set(std::move(*key), std::move(*val));
-        SkipWs();
+        d.Set(std::move(*key), std::move(*val)); SkipWs();
         if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
         if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return Value(std::move(d)); }
         return std::nullopt;
@@ -427,11 +413,7 @@ struct FilePath {
   FilePath AppendASCII(const string& s) const { return FilePath(p / s); }
   FilePath DirName() const { return FilePath(p.parent_path()); }
   FilePath BaseName() const { return FilePath(p.filename()); }
-  FilePath RemoveExtension() const {
-    auto copy = p;
-    copy.replace_extension();
-    return FilePath(std::move(copy));
-  }
+  FilePath RemoveExtension() const { auto c = p; c.replace_extension(); return FilePath(std::move(c)); }
   string AsUTF8Unsafe() const { return p.string(); }
   StringType value() const { return p.native(); }
   StringType FinalExtension() const { return p.extension().native(); }
@@ -439,52 +421,31 @@ struct FilePath {
 
 class File {
  public:
-  enum Flags : uint32_t {
-    FLAG_OPEN = 1 << 0,
-    FLAG_READ = 1 << 1,
-  };
+  enum Flags : uint32_t { FLAG_OPEN = 1 << 0, FLAG_READ = 1 << 1 };
   enum Error {
-    FILE_OK = 0,
-    FILE_ERROR_FAILED = -1,
-    FILE_ERROR_NOT_FOUND = -4,
-    FILE_ERROR_ACCESS_DENIED = -5,
-    FILE_ERROR_NOT_A_DIRECTORY = -11,
+    FILE_OK = 0, FILE_ERROR_FAILED = -1, FILE_ERROR_NOT_FOUND = -4,
+    FILE_ERROR_ACCESS_DENIED = -5, FILE_ERROR_NOT_A_DIRECTORY = -11,
   };
-
-  File(const FilePath& path, uint32_t /*flags*/) {
+  File(const FilePath& path, uint32_t) {
 #if defined(_WIN32)
     handle_ = ::CreateFileW(
-        path.value().c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        path.value().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle_ == INVALID_HANDLE_VALUE) {
-      DWORD err = ::GetLastError();
-      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-        error_ = FILE_ERROR_NOT_FOUND;
-      } else if (err == ERROR_ACCESS_DENIED) {
-        error_ = FILE_ERROR_ACCESS_DENIED;
-      } else {
-        error_ = FILE_ERROR_FAILED;
-      }
+      DWORD e = ::GetLastError();
+      error_ = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? FILE_ERROR_NOT_FOUND
+               : (e == ERROR_ACCESS_DENIED ? FILE_ERROR_ACCESS_DENIED : FILE_ERROR_FAILED);
     }
 #else
     fd_ = ::open(path.value().c_str(), O_RDONLY);
     if (fd_ < 0) {
-      if (errno == ENOENT) {
-        error_ = FILE_ERROR_NOT_FOUND;
-      } else if (errno == EACCES || errno == EPERM) {
-        error_ = FILE_ERROR_ACCESS_DENIED;
-      } else if (errno == ENOTDIR) {
-        error_ = FILE_ERROR_NOT_A_DIRECTORY;
-      } else {
-        error_ = FILE_ERROR_FAILED;
-      }
+      error_ = (errno == ENOENT) ? FILE_ERROR_NOT_FOUND
+               : (errno == EACCES || errno == EPERM) ? FILE_ERROR_ACCESS_DENIED
+               : (errno == ENOTDIR) ? FILE_ERROR_NOT_A_DIRECTORY : FILE_ERROR_FAILED;
     }
 #endif
   }
-
   ~File() { Close(); }
-
   bool IsValid() const {
 #if defined(_WIN32)
     return handle_ != INVALID_HANDLE_VALUE;
@@ -498,18 +459,11 @@ class File {
 #endif
   void Close() {
 #if defined(_WIN32)
-    if (handle_ != INVALID_HANDLE_VALUE) {
-      ::CloseHandle(handle_);
-      handle_ = INVALID_HANDLE_VALUE;
-    }
+    if (handle_ != INVALID_HANDLE_VALUE) { ::CloseHandle(handle_); handle_ = INVALID_HANDLE_VALUE; }
 #else
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
+    if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
 #endif
   }
-
  private:
 #if defined(_WIN32)
   HANDLE handle_ = INVALID_HANDLE_VALUE;
@@ -519,10 +473,13 @@ class File {
   Error error_ = FILE_OK;
 };
 
-bool CreateDirectory(const FilePath& p) {
-  std::error_code ec;
-  std::filesystem::create_directories(p.p, ec);
-  return !ec;
+bool CreateDirectory(const FilePath& p) { std::error_code e; std::filesystem::create_directories(p.p, e); return !e; }
+enum TrimPositions { TRIM_ALL = 3 };
+bool IsStringUTF8(std::string_view) { return true; }
+std::string_view TrimWhitespaceASCII(std::string_view s, int) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+  return s;
 }
 
 inline int g_write_call_count = 0;
@@ -536,9 +493,7 @@ struct ImportantFileWriter {
   static bool WriteFileAtomically(const FilePath& p, string content) {
     ++g_write_call_count;
     if ((g_fail_write_on_call > 0 && g_write_call_count == g_fail_write_on_call) ||
-        (g_fail_writes_from_call > 0 && g_write_call_count >= g_fail_writes_from_call)) {
-      return false;
-    }
+        (g_fail_writes_from_call > 0 && g_write_call_count >= g_fail_writes_from_call)) return false;
     std::ofstream f(p.p, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
@@ -548,38 +503,26 @@ struct ImportantFileWriter {
   }
 };
 
-bool ReadFileToStringWithMaxSize(const FilePath& path,
-                                 string* raw,
-                                 size_t max_size) {
+bool ReadFileToStringWithMaxSize(const FilePath& path, string* raw, size_t max_size) {
 #if !defined(_WIN32)
   struct stat st {};
-  if (::stat(path.value().c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
-    return false;
-  }
+  if (::stat(path.value().c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return false;
 #endif
   std::ifstream f(path.p, std::ios::binary);
   if (!f) return false;
-  string data((std::istreambuf_iterator<char>(f)),
-              std::istreambuf_iterator<char>());
+  string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (f.bad() || data.size() > max_size) return false;
   *raw = std::move(data);
   return true;
 }
 
-// Mirrors Chromium base/files/file_util_{posix,win}.cc DeleteFile semantics:
-// returns true if removed OR already absent (ENOENT / ERROR_FILE_NOT_FOUND /
-// ERROR_PATH_NOT_FOUND); returns false on EACCES / permission / IO errors.
 bool DeleteFile(const FilePath& path) {
 #if defined(_WIN32)
-  if (::DeleteFileW(path.value().c_str())) {
-    return true;
-  }
+  if (::DeleteFileW(path.value().c_str())) return true;
   DWORD err = ::GetLastError();
   return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
 #else
-  if (::unlink(path.value().c_str()) == 0) {
-    return true;
-  }
+  if (::unlink(path.value().c_str()) == 0) return true;
   return errno == ENOENT;
 #endif
 }
@@ -588,62 +531,39 @@ struct FileEnumerator {
   enum FileType { FILES = 1 << 0 };
   enum class FolderSearchPolicy { MATCH_ONLY };
   enum class ErrorPolicy { STOP_ENUMERATION };
-
   std::vector<FilePath> entries;
   size_t idx = 0;
   File::Error err = File::FILE_OK;
-
-  FileEnumerator(const FilePath& dir,
-                 bool /*recursive*/,
-                 int /*file_type*/,
-                 const FilePath::StringType& pattern,
-                 FolderSearchPolicy,
-                 ErrorPolicy) {
+  FileEnumerator(const FilePath& dir, bool, int, const FilePath::StringType& pattern,
+                 FolderSearchPolicy, ErrorPolicy) {
 #if defined(_WIN32)
     std::wstring search = dir.value();
-    if (!search.empty() && search.back() != L'\\' && search.back() != L'/') {
-      search.push_back(L'\\');
-    }
+    if (!search.empty() && search.back() != L'\\' && search.back() != L'/') search.push_back(L'\\');
     search += pattern.empty() ? L"*" : pattern;
     WIN32_FIND_DATAW fd{};
-    HANDLE h = ::FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd,
-                                  FindExSearchNameMatch, nullptr, 0);
+    HANDLE h = ::FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
     if (h == INVALID_HANDLE_VALUE) {
       DWORD e = ::GetLastError();
-      if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
-        err = File::FILE_ERROR_NOT_FOUND;
-      } else if (e == ERROR_ACCESS_DENIED) {
-        err = File::FILE_ERROR_ACCESS_DENIED;
-      } else {
-        err = File::FILE_ERROR_FAILED;
-      }
+      err = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? File::FILE_ERROR_NOT_FOUND
+            : (e == ERROR_ACCESS_DENIED ? File::FILE_ERROR_ACCESS_DENIED : File::FILE_ERROR_FAILED);
       return;
     }
     do {
       std::wstring name = fd.cFileName;
-      if (name == L"." || name == L"..") continue;
-      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+      if (name == L"." || name == L".." || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
       entries.emplace_back(dir.p / name);
     } while (::FindNextFileW(h, &fd));
     DWORD e = ::GetLastError();
     ::FindClose(h);
-    if (e != ERROR_NO_MORE_FILES) {
-      err = (e == ERROR_ACCESS_DENIED) ? File::FILE_ERROR_ACCESS_DENIED
-                                       : File::FILE_ERROR_FAILED;
-    }
+    if (e != ERROR_NO_MORE_FILES)
+      err = (e == ERROR_ACCESS_DENIED) ? File::FILE_ERROR_ACCESS_DENIED : File::FILE_ERROR_FAILED;
 #else
     (void)pattern;
     DIR* d = ::opendir(dir.value().c_str());
     if (!d) {
-      if (errno == ENOENT) {
-        err = File::FILE_ERROR_NOT_FOUND;
-      } else if (errno == EACCES || errno == EPERM) {
-        err = File::FILE_ERROR_ACCESS_DENIED;
-      } else if (errno == ENOTDIR) {
-        err = File::FILE_ERROR_NOT_A_DIRECTORY;
-      } else {
-        err = File::FILE_ERROR_FAILED;
-      }
+      err = (errno == ENOENT) ? File::FILE_ERROR_NOT_FOUND
+            : (errno == EACCES || errno == EPERM) ? File::FILE_ERROR_ACCESS_DENIED
+            : (errno == ENOTDIR) ? File::FILE_ERROR_NOT_A_DIRECTORY : File::FILE_ERROR_FAILED;
       return;
     }
     while (struct dirent* ent = ::readdir(d)) {
@@ -651,20 +571,12 @@ struct FileEnumerator {
       if (name == "." || name == "..") continue;
       auto full = dir.p / name;
       struct stat st {};
-      if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-        entries.emplace_back(std::move(full));
-      }
+      if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) entries.emplace_back(std::move(full));
     }
     ::closedir(d);
 #endif
   }
-
-  FilePath Next() {
-    if (idx < entries.size()) {
-      return entries[idx++];
-    }
-    return FilePath();
-  }
+  FilePath Next() { return idx < entries.size() ? entries[idx++] : FilePath(); }
   File::Error GetError() const { return err; }
 };
 }  // namespace base
@@ -838,6 +750,13 @@ struct ZanSharedStore {
     + take(STORE_SRC, "ZanSharedStore::IoWriteResult ZanSharedStore::WriteGlobalOnIo(", "void ZanSharedStore::ReadState(")
     + r"""
 }  // namespace zan
+namespace zan::sync_data_test {
+"""
+    + take(SYNCDATA_SRC, "constexpr double kMaxExactJsonInt =", "}  // namespace\n\nSyncStoreSnapshotInput")
+    + take(SYNCDATA_SRC, "void ApplyCanonicalString(", "}  // namespace\n\nstd::optional<base::DictValue> PrepareSync")
+    + take(SYNCDATA_SRC, "std::optional<base::DictValue> PrepareSyncInboxSpacesPatch(", "}  // namespace zan")
+    + r"""
+}  // namespace zan::sync_data_test
 
 using D = base::DictValue;
 using L = base::ListValue;
@@ -2063,15 +1982,48 @@ int main() {
     D inc{{"spaces", L{D{{"id", "sp-1"}, {"name", "Remote1"}, {"updated_at_ms", kSyncNow}}, D{{"id", "sp-other"}, {"name", "Hijack"}, {"updated_at_ms", kSyncNow}}, D{{"id", "sp-other-dead"}, {"name", "HijackDead"}, {"updated_at_ms", kSyncNow}}, D{{"id", "sp-new"}, {"name", "New"}, {"updated_at_ms", kSyncNow}}}}, {"favorites", L{D{{"id", "fav-loc"}, {"url", "https://fav-r.test"}, {"updated_at_ms", kSyncNow}}, D{{"id", "fav-new"}, {"url", "https://fav-n.test"}, {"updated_at_ms", kSyncNow}}}}, {"folders", L{mk_tb("fld-loc", kSyncNow, kSyncNow), D{{"id", "fld-new"}, {"title", "NewF"}, {"spaceId", "sp-new"}, {"parentId", "fld-child"}, {"updated_at_ms", kSyncNow}}, D{{"id", "fld-bad"}, {"title", "Bad"}, {"spaceId", "sp-other"}, {"updated_at_ms", kSyncNow}}}}, {"pinnedTabs", L{D{{"id", "pin-new"}, {"url", "https://new.test"}, {"spaceId", "sp-1"}, {"folderId", "fld-new"}, {"updated_at_ms", kSyncNow}}, D{{"id", "pin-bad"}, {"url", "https://bad.test"}, {"spaceId", "sp-other"}, {"updated_at_ms", kSyncNow}}}}, {"archivedTabs", L{D{{"id", "a-file"}, {"url", "https://spoof.test"}, {"spaceId", "sp-1"}, {"archivedAt", 9500.0}, {"updated_at_ms", kSyncNow}}, D{{"id", "a-bad-sp"}, {"url", "https://bad.test"}, {"spaceId", "sp-other"}, {"archivedAt", 6000.0}, {"updated_at_ms", kSyncNow}}, mk_tb("a-del", kSyncNow, kSyncNow), D{{"id", "a-ok"}, {"url", "https://ok.test"}, {"spaceId", "sp-1"}, {"archivedAt", 5000.0}, {"updated_at_ms", kSyncNow}}}}, {"boosts", L{D{{"id", "proto-b1"}, {"host", "example.com"}, {"css", "remote{}"}, {"updated_at_ms", kSyncNow}}, D{{"id", "b-new"}, {"host", "new.test"}, {"css", "n{}"}, {"updated_at_ms", kSyncNow}}}}};
     auto m_res = sm.MergeSyncedSpacesOnIo(mroot, "Default", inc.Clone(), std::make_shared<std::atomic<bool>>(false)); int wc_m = base::g_write_call_count; auto m_rep = sm.MergeSyncedSpacesOnIo(mroot, "Default", inc.Clone(), std::make_shared<std::atomic<bool>>(false));
     const auto* m_st = m_res.effective_patch.FindDict("syncTombstones");
-    Expect(m_res.ok && m_res.global_updated && !m_res.effective_patch.contains("boosts") && m_st && !m_st->contains("boosts") && m_res.effective_patch.contains("favorites") && m_res.effective_patch.contains("folders") && m_res.effective_patch.contains("pinnedTabs") && m_res.effective_patch.contains("archivedTabs") && m_rep.ok && !m_rep.global_updated && m_rep.effective_patch.empty() && base::g_write_call_count == wc_m, "5-col merge updates global+profile, omits boosts+boosts-tomb from effective_patch, 2nd round 0 writes");
-    Expect(sm_rel.MergeSyncedSpacesOnIo(mroot, "Default", inc.Clone(), nullptr).ok && base::g_write_call_count == wc_m, "reloaded store replays 5-col merge with 0 writes");
-    const auto& dp = sm_rel.io_profiles_["Default"]; const auto* at = dp.FindList("archivedTabs"); const auto* pt = dp.FindList("pinnedTabs"); const auto* fl = dp.FindList("folders"); const auto* dpt = dp.FindDict("syncTombstones");
+    Expect(m_res.ok && m_res.global_updated && m_res.effective_patch.contains("boosts") && m_st && !m_st->contains("boosts") && m_res.effective_patch.contains("favorites") && m_res.effective_patch.contains("folders") && m_res.effective_patch.contains("pinnedTabs") && m_res.effective_patch.contains("archivedTabs") && m_rep.ok && !m_rep.global_updated && m_rep.effective_patch.empty() && base::g_write_call_count == wc_m, "6-col merge updates global+profile, emits changed collections, 2nd round 0 writes");
+    Expect(sm_rel.MergeSyncedSpacesOnIo(mroot, "Default", inc.Clone(), nullptr).ok && base::g_write_call_count == wc_m, "reloaded store replays 6-col merge with 0 writes");
+    const auto& dp = sm_rel.io_profiles_["Default"]; const auto* at = dp.FindList("archivedTabs"); const auto* pt = dp.FindList("pinnedTabs"); const auto* fl = dp.FindList("folders"); const auto* bt = dp.FindList("boosts"); const auto* dpt = dp.FindDict("syncTombstones");
     bool fl_ok = fl && fl->size() == 8, pt_ok = pt && pt->size() == 3;
     if (fl_ok) for (const auto& fv : *fl) { const std::string fid = zan::TextOf(fv, "id"), pid = zan::TextOf(fv, "parentId"); if (fid == "fld-desc" ? pid != "fld-c1" : (fid == "fld-wchild" ? pid != "fld-wild" : !pid.empty())) fl_ok = false; }
     if (pt_ok) for (const auto& pv : *pt) if (!zan::TextOf(pv, "folderId").empty()) pt_ok = false;
     Expect(sm_rel.io_global_.FindList("spaces")->size() == 3 && zan::TextOf((*sm_rel.io_global_.FindList("spaces"))[1], "name") == "Other1" && ReadFileText(mdir / "global.json").find("HijackDead") == string::npos && at->size() == 2 && zan::TextOf((*at)[0], "id") == "a-file" && zan::TextOf((*at)[1], "id") == "a-ok" && fl_ok && pt_ok, "cross-profile live+tombstone space hijack rejected, folders break cycle preserving fld-desc->fld-c1, pinnedTabs clear invalid folderId");
+    const std::string h_ex = zan::BoostSyncIdForHost("example.com"), h_new = zan::BoostSyncIdForHost("new.test");
+    auto b_clr = sm.MergeSyncedSpacesOnIo(mroot, "Default", D{{"boosts", L{D{{"id", "proto-b1"}, {"host", "example.com"}, {"css", ""}, {"customCss", "stale{}"}, {"updated_at_ms", kSyncNow + 10.0}}}}}, nullptr);
+    const bool clr_ok = b_clr.ok && zan::TextOf((*sm.io_profiles_["Default"].FindList("boosts"))[0], "customCss").empty();
+    auto b_rm = sm.WriteProfileOnIo(mroot, "Default", D{{"__ops", D{{"boosts", D{{"remove", L{"example.com"}}}}}}});
+    const auto* bt_after = sm.io_profiles_["Default"].FindDict("syncTombstones")->FindList("boosts");
+    bool has_h_ex_tomb = false; for (const auto& tv : *bt_after) if (zan::TextOf(tv, "id") == h_ex) has_h_ex_tomb = true;
     auto eq_list = [](const D& a, const D& b, const char* k) { return *base::WriteJson(D{{"v", a.FindList(k)->Clone()}}) == *base::WriteJson(D{{"v", b.FindList(k)->Clone()}}); };
-    Expect(eq_list(dp, init_p, "boosts") && eq_list(*dpt, *init_p.FindDict("syncTombstones"), "boosts") && eq_list(*dpt, *init_p.FindDict("syncTombstones"), "favorites") && dpt->FindList("folders")->size() == 2 && eq_list(*dpt, *init_p.FindDict("syncTombstones"), "pinnedTabs") && dpt->FindList("archivedTabs")->size() == 1, "reloaded boosts+tombstones untouched; merged tombstones persisted");
+    Expect(bt && bt->size() == 2 && zan::TextOf((*bt)[0], "id") == h_ex && zan::TextOf((*bt)[1], "id") == h_new && zan::TextOf((*bt)[0], "css") == "remote{}" && zan::TextOf((*bt)[0], "customCss") == "remote{}" && clr_ok && zan::TextOf((*sm.io_profiles_["Default"].FindList("boosts"))[0], "id") == h_new && b_rm.ok && has_h_ex_tomb && eq_list(*dpt, *init_p.FindDict("syncTombstones"), "favorites") && dpt->FindList("folders")->size() == 2 && eq_list(*dpt, *init_p.FindDict("syncTombstones"), "pinnedTabs") && dpt->FindList("archivedTabs")->size() == 1, "boosts upgrade to h-<sha256>, clear customCss, emit hashed tombstones; merged tombstones persisted");
+    // R5/R6 Boost regressions: unrelated write preserves timestamps/tombstones, legacy host tomb migration, order-independent dedup, Zap empty css.
+    auto r5_dir = mk_dir("sync_boost_r5_regress"); base::FilePath r5_root(r5_dir); Store sr5;
+    const double kDay = 86400000.0; const std::string h_x = zan::BoostSyncIdForHost("x.test"), h_y = zan::BoostSyncIdForHost("y.test"), h_z = zan::BoostSyncIdForHost("z.test"), kUuid = "550e8400-e29b-41d4-a716-446655440000";
+    put_j(r5_dir / "profiles" / "Default.json", D{{"boosts", L{D{{"host", "x.test"}, {"customCss", "x{}"}, {"updated_at_ms", kSyncNow - 100.0}}, D{{"host", "y.test"}, {"customCss", "y{}"}}, D{{"id", kUuid}, {"host", "z.test"}, {"customCss", "z{}"}, {"updated_at_ms", kSyncNow - 100.0}}}}, {"syncTombstones", D{{"boosts", L{D{{"id", "del.test"}, {"updated_at_ms", kSyncNow - kDay}, {"deleted_at_ms", kSyncNow - kDay}}, D{{"id", kUuid}, {"updated_at_ms", kSyncNow - kDay}, {"deleted_at_ms", kSyncNow - kDay}}}}}}});
+    Expect(sr5.WriteProfileOnIo(r5_root, "Default", D{{"favorites", L{D{{"id", "f1"}, {"url", "https://f.test"}}}}}).ok, "unrelated favorites write succeeds");
+    const auto* r5_b = sr5.io_profiles_["Default"].FindList("boosts"); const auto* r5_t = sr5.io_profiles_["Default"].FindDict("syncTombstones")->FindList("boosts");
+    Expect(r5_b && r5_b->size() == 3 && (*r5_b)[0].GetDict().FindDouble("updated_at_ms").value_or(-1.0) == kSyncNow - 100.0 && !(*r5_b)[1].GetDict().contains("updated_at_ms") && (*r5_b)[2].GetDict().FindDouble("updated_at_ms").value_or(-1.0) == kSyncNow - 100.0 && r5_t && r5_t->size() == 2 && zan::TextOf((*r5_t)[0], "id") == zan::BoostSyncIdForHost("del.test") && (*r5_t)[0].GetDict().FindDouble("deleted_at_ms").value_or(0.0) == kSyncNow - kDay && zan::TextOf((*r5_t)[1], "id") == kUuid, "unrelated write preserves Boost updated_at_ms, migrates legacy host tomb, keeps UUID tomb");
+    Expect(sr5.MergeSyncedSpacesOnIo(r5_root, "Default", D{{"boosts", L{D{{"id", h_x}, {"domain", "x.test"}, {"css", "x20{}"}, {"updated_at_ms", kSyncNow - 50.0}}, D{{"id", h_z}, {"updated_at_ms", kSyncNow - 50.0}, {"deleted_at_ms", kSyncNow - 50.0}}, D{{"id", zan::BoostSyncIdForHost("del.test")}, {"domain", "del.test"}, {"css", "old{}"}, {"updated_at_ms", kSyncNow - 2 * kDay}}}}}, nullptr).ok, "remote newer edit/delete win over migrated Boosts while legacy host tomb blocks older live");
+    const auto* r5_b2 = sr5.io_profiles_["Default"].FindList("boosts");
+    Expect(r5_b2 && r5_b2->size() == 2 && zan::TextOf((*r5_b2)[0], "customCss") == "x20{}" && zan::TextOf((*r5_b2)[1], "host") == "y.test", "x.test updated to x20{}, z.test deleted, del.test did not resurrect");
+    auto r5_ed = sr5.WriteProfileOnIo(r5_root, "Default", D{{"__ops", D{{"boosts", D{{"upsert", L{D{{"host", "x.test"}, {"colorHex", "#112233"}}}}}}}}});
+    Expect(r5_ed.ok && (*sr5.io_profiles_["Default"].FindList("boosts"))[0].GetDict().FindDouble("updated_at_ms").value_or(0.0) > kSyncNow - 50.0, "real Boost content edit still bumps updated_at_ms");
+    const auto exp_leg = zan::sync_data_test::ExportLwwCollection(L{}, D{{"boosts", L{D{{"id", "x.test"}, {"updated_at_ms", kSyncNow - kDay}, {"deleted_at_ms", kSyncNow - kDay}}, D{{"id", kUuid}, {"updated_at_ms", kSyncNow - kDay}, {"deleted_at_ms", kSyncNow - kDay}}}}}, "boosts");
+    Expect(exp_leg.size() == 1 && zan::TextOf(exp_leg[0], "id") == h_x, "ExportLwwCollection migrates legacy host tomb to h-<sha256> and omits plaintext/UUID");
+    const auto inc_leg = zan::sync_data_test::PrepareSyncInboxSpacesPatch(D{{"updated_at_ms", kSyncNow}, {"spaces", L{}}, {"favorites", L{}}, {"folders", L{}}, {"pinnedTabs", L{}}, {"archivedTabs", L{}}, {"boosts", L{D{{"id", "y.test"}, {"updated_at_ms", kSyncNow - kDay}, {"deleted_at_ms", kSyncNow - kDay}}, D{{"id", kUuid}, {"updated_at_ms", kSyncNow - kDay}, {"deleted_at_ms", kSyncNow - kDay}}}}});
+    Expect(inc_leg && inc_leg->FindList("boosts")->size() == 1 && zan::TextOf((*inc_leg->FindList("boosts"))[0], "id") == h_y, "PrepareSyncInboxSpacesPatch canonicalizes legacy host tomb to h-<sha256> and skips UUID");
+    const D bx{{"host", "x.test"}, {"customCss", "x{}"}, {"updated_at_ms", 50.0}}, by{{"host", "x.test"}, {"customCss", "y{}"}, {"updated_at_ms", 50.0}};
+    const auto exp_xy = zan::sync_data_test::ExportLwwCollection(L{bx.Clone(), by.Clone()}, D{}, "boosts"), exp_yx = zan::sync_data_test::ExportLwwCollection(L{by.Clone(), bx.Clone()}, D{}, "boosts");
+    Expect(exp_xy.size() == 1 && exp_yx.size() == 1 && *base::WriteJson(D{{"b", exp_xy.Clone()}}) == *base::WriteJson(D{{"b", exp_yx.Clone()}}), "ExportLwwCollection same-host same-ms Boost dedup is order-independent");
+    const D zap_b{{"host", "zap.test"}, {"zappedSelectors", L{".ad"}}, {"updated_at_ms", kSyncNow}};
+    const auto exp_zap = zan::sync_data_test::ExportLwwCollection(L{zap_b.Clone()}, D{}, "boosts");
+    const auto inc_zap = zan::sync_data_test::PrepareSyncInboxSpacesPatch(D{{"updated_at_ms", kSyncNow}, {"spaces", L{}}, {"favorites", L{}}, {"folders", L{}}, {"pinnedTabs", L{}}, {"archivedTabs", L{}}, {"boosts", L{D{{"id", zan::BoostSyncIdForHost("zap.test")}, {"domain", "zap.test"}, {"css", ""}, {"customCss", "body{color:red}"}, {"updated_at_ms", kSyncNow}}}}});
+    Expect(exp_zap.size() == 1 && exp_zap[0].GetDict().FindString("css") && exp_zap[0].GetDict().FindString("css")->empty() && exp_zap[0].GetDict().FindString("customCss") && exp_zap[0].GetDict().FindString("customCss")->empty() && inc_zap && sr5.MergeSyncedSpacesOnIo(r5_root, "Default", inc_zap->Clone(), nullptr).ok, "Zap-only Boost emits empty css+customCss and incoming empty css clears stale customCss");
+    bool zap_cleared = false; for (const auto& v : *sr5.io_profiles_["Default"].FindList("boosts")) if (zan::TextOf(v, "host") == "zap.test") zap_cleared = zan::TextOf(v, "customCss").empty();
+    const D c_abs{{"host", "tie.test"}, {"updated_at_ms", 50.0}}, c_emp{{"host", "tie.test"}, {"customCss", ""}, {"updated_at_ms", 50.0}}, n_emp{{"host", "tie.test"}, {"name", ""}, {"updated_at_ms", 50.0}};
+    auto exp_j = [](const D& a, const D& b) { return *base::WriteJson(D{{"b", zan::sync_data_test::ExportLwwCollection(L{a.Clone(), b.Clone()}, D{}, "boosts")}}); };
+    Expect(zap_cleared && exp_j(c_abs, c_emp) == exp_j(c_emp, c_abs) && exp_j(c_abs, n_emp) == exp_j(n_emp, c_abs), "Zap merge has empty customCss and absent-vs-empty Boost export dedup is order-independent");
     auto ls_dir = mk_dir("sync_last_space_guard"), cs_dir = mk_dir("sync_cascade_lower_bound"), ren_dir = mk_dir("sync_reorder_restart_order"), rb_dir = mk_dir("sync_prepend_no_order"), df_dir = mk_dir("sync_merge_double_fault"); Store sls, scasc, sren1, sren2, smdf;
     put_j(ls_dir / "global.json", D{{"spaces", L{mk_sp("sp-only", "Default", "Only", kSyncNow - 5000.0)}}});
     Expect(sls.MergeSyncedSpacesOnIo(base::FilePath(ls_dir), "Default", D{{"spaces", L{mk_tb("sp-only", kSyncNow, kSyncNow)}}}, nullptr).ok && sls.io_global_.FindList("spaces")->size() == 1 && (*sls.io_global_.FindList("spaces"))[0].GetDict().FindDouble("updated_at_ms").value_or(0.0) == kSyncNow - 5000.0, "last-space safeguard keeps sole space without bumping updated_at_ms");
@@ -2333,7 +2285,14 @@ def main() -> int:
             "(breaks Chromium base/files/file_util.h DeleteFileW/CreateDirectoryW macro mapping on Windows)"
         )
 
-    compile_and_run(HARNESS_CODE, "store_io_test")
+    src = HARNESS_CODE.replace(
+        "  const string* GetIfString() const {",
+        "  bool is_string() const { return kind == Kind::kString; }\n"
+        "  const string& GetString() const { return str_val; }\n"
+        "  const string* GetIfString() const {",
+        1,
+    )
+    compile_and_run(src, "store_io_test")
     return 0
 
 
