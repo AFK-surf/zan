@@ -2787,13 +2787,19 @@ test "DoD #4 R3 P1-2: failed unmount clear carries pending_capture_clear to next
 test "browser_prewarm: cold start prewarms persistent normal partition once and never repeats on redraw, theme, tab switch, or already-mounted browser" {
   let dark_sig = signals::signal(false)
   let state = MobileAppState::new(clock=fn() { 1000L })
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  let _ = state.request_persisted_load()
   let t = ui::Tester::tree(fn(root) {
     app_root_with_state(root, state, dark=fn() { dark_sig.get() })
   }, w=393.0, h=852.0, platform=1)
   t.frame()
+  debug_assert(t.browser_prewarms().length() == 0, "no prewarm while persisted state is still Loading")
 
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  t.frame()
   let prewarms = t.browser_prewarms()
-  debug_assert(prewarms.length() == 1, "expected exactly 1 prewarm on cold start")
+  debug_assert(prewarms.length() == 1, "expected exactly 1 prewarm after empty Search cold start")
   debug_assert(prewarms[0] == (NORMAL_BROWSER_PARTITION, true), "prewarm must target persistent normal partition")
 
   // Redraws, theme toggles, shell tab switches, and opening/switching normal tabs must not re-prewarm.
@@ -2812,8 +2818,11 @@ test "browser_prewarm: cold start prewarms persistent normal partition once and 
   t.dispose()
   assert_all_views_closed(t, "prewarm-normal-once")
 
-  // Mounting a state that already has a persistent browser slot must not issue a prewarm.
+  // Mounting a state that already has a persistent browser slot must not issue a prewarm on LoadedState.
   let state_mounted = MobileAppState::new(clock=fn() { 2000L })
+  let (pw2, _pctx2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state_mounted.attach_persist_worker(pw2)
+  let _ = state_mounted.request_persisted_load()
   let mount_ready = signals::signal(false)
   let t2 = ui::Tester::tree(fn(root) {
     root.switch_by(fn() { mount_ready.get() }, fn(host, ready) {
@@ -2824,22 +2833,73 @@ test "browser_prewarm: cold start prewarms persistent normal partition once and 
   let _ = state_mounted.open_url("https://example.com/already", title="Already", incognito=false)
   mount_ready.set(true)
   t2.frame()
+  state_mounted.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+  t2.frame()
   debug_assert(t2.browser_prewarms().length() == 0, "zero prewarm when persistent browser is already mounted")
   t2.dispose()
   assert_all_views_closed(t2, "prewarm-already-mounted")
 }
 
-test "browser_prewarm: incognito start emits zero prewarms; immediate incognito switch, search cancel, and late LoadedState never re-enter or prewarm incognito" {
-  // 1. State already in incognito before mount emits 0 prewarms.
-  let incog_state = MobileAppState::new(clock=fn() { 1000L })
-  incog_state.set_incognito(true)
-  let t_incog = make_tester(incog_state)
-  t_incog.frame()
-  debug_assert(t_incog.browser_prewarms().length() == 0, "incognito cold start must never prewarm")
-  t_incog.dispose()
-  assert_all_views_closed(t_incog, "prewarm-incog-cold-start")
+test "browser_prewarm: ActiveTab 1-tab restore cold start emits zero prewarms and mounts browser directly" {
+  let seed = mobile_core::MobileSpaceStore::new()
+  let tab = seed.open_tab_in_active_space("https://example.com/restored", "Restored", 100L)
+  let raw_snap = seed.snapshot_json()
 
-  // 2. Normal cold start -> Loading -> immediate incognito switch + cancel search + late LoadedState (Ok(Some), Ok(None), Err).
+  let state = MobileAppState::new(clock=fn() { 1500L })
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  let _ = state.request_persisted_load()
+  let t = make_tester(state, android=true)
+  t.frame()
+  debug_assert(t.browser_prewarms().length() == 0, "zero prewarm during Loading before ActiveTab restore")
+
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw_snap))))
+  t.frame()
+  debug_assert(state.surface() == mobile_core::MobileSurface::Reading, "ActiveTab restore lands on Reading")
+  debug_assert(t.native_nodes().length() == 1, "ActiveTab restore mounts real browser directly")
+  debug_assert(state.has_browser_slot() && state.browser_for(tab.id) is Some(_), "restored tab has mounted persistent browser slot")
+  debug_assert(t.browser_prewarms().length() == 0, "ActiveTab 1-tab restore must emit 0 browser_prewarm calls")
+
+  // Subsequent navigation after ActiveTab restore must also never prewarm.
+  state.select_shell_tab(1)
+  t.frame()
+  state.select_shell_tab(0)
+  t.frame()
+  let _ = state.open_url("https://example.com/next", title="Next", incognito=false)
+  t.frame()
+  debug_assert(t.browser_prewarms().length() == 0, "still 0 prewarms after navigating away and opening another tab")
+  t.dispose()
+  assert_all_views_closed(t, "prewarm-active-tab-restore")
+}
+
+test "browser_prewarm: incognito start emits zero prewarms; immediate incognito switch, search cancel, and late LoadedState never re-enter or prewarm incognito" {
+  let spaces_seed = mobile_core::MobileSpaceStore::new()
+  spaces_seed.tabs.settings = mobile_core::MobileSettings::{ ..spaces_seed.tabs.settings, open_to: mobile_core::OpenTo::Spaces }
+  let spaces_snap = spaces_seed.snapshot_json()
+
+  // 1. State already in incognito before mount emits 0 prewarms across Ok(None), Ok(Some(Spaces)), and Err.
+  for kind in [0, 1, 2] {
+    let incog_state = MobileAppState::new(clock=fn() { 1000L })
+    incog_state.set_incognito(true)
+    let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    incog_state.attach_persist_worker(pw)
+    let _ = incog_state.request_persisted_load()
+    let t_incog = make_tester(incog_state)
+    t_incog.frame()
+    if kind == 0 {
+      incog_state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(spaces_snap))))
+    } else if kind == 1 {
+      incog_state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+    } else {
+      incog_state.handle_persist_event(PersistEv::LoadedState(1, Err("disk error")))
+    }
+    t_incog.frame()
+    debug_assert(t_incog.browser_prewarms().length() == 0, "incognito cold start must never prewarm")
+    t_incog.dispose()
+    assert_all_views_closed(t_incog, "prewarm-incog-cold-start")
+  }
+
+  // 2. Normal cold start -> Loading -> immediate incognito switch + exit + cancel search + late LoadedState (Ok(Some(ActiveTab)), Ok(None), Err).
   let seed = mobile_core::MobileSpaceStore::new()
   let _ = seed.open_tab_in_active_space("https://example.com/restored", "Restored", 100L)
   let raw_snap = seed.snapshot_json()
@@ -2851,10 +2911,7 @@ test "browser_prewarm: incognito start emits zero prewarms; immediate incognito 
     let _ = state.request_persisted_load()
     let t = make_tester(state, android=true)
     t.frame()
-    debug_assert(
-      t.browser_prewarms().length() == 1 && t.browser_prewarms()[0] == (NORMAL_BROWSER_PARTITION, true),
-      "single persistent normal prewarm during Loading",
-    )
+    debug_assert(t.browser_prewarms().length() == 0, "zero prewarm during Loading")
 
     // Immediately switch to incognito, open private tab, exit incognito, cancel search draft.
     state.set_incognito(true)
@@ -2866,7 +2923,7 @@ test "browser_prewarm: incognito start emits zero prewarms; immediate incognito 
     state.active_search_field().set("")
     t.frame()
 
-    // Deliver late LoadedState: 0 = Ok(Some), 1 = Ok(None), 2 = Err.
+    // Deliver late LoadedState: 0 = Ok(Some(ActiveTab)), 1 = Ok(None), 2 = Err.
     if kind == 0 {
       state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw_snap))))
     } else if kind == 1 {
@@ -2876,53 +2933,206 @@ test "browser_prewarm: incognito start emits zero prewarms; immediate incognito 
     }
     t.frame()
 
-    let got = t.browser_prewarms()
-    debug_assert(got.length() == 1 && got[0] == (NORMAL_BROWSER_PARTITION, true), "late LoadedState and incognito switch must never re-enter or prewarm incognito")
+    // A real browser slot is already mounted (the private tab or restored normal tab), so 0 prewarms fire and incognito is never prewarmed.
+    debug_assert(t.browser_prewarms().length() == 0, "never prewarm when a real browser slot is already mounted or after incognito tab")
     t.dispose()
     assert_all_views_closed(t, "prewarm-late-loaded")
   }
 }
 
-test "browser_prewarm: OpenTo::Spaces cold start prewarms once and first page open takes over cleanly" {
+test "browser_prewarm: OpenTo::Spaces same snapshot single-pane vs two-pane split and Loading TabGrid choice" {
   let seed = mobile_core::MobileSpaceStore::new()
   seed.tabs.settings = mobile_core::MobileSettings::{ ..seed.tabs.settings, open_to: mobile_core::OpenTo::Spaces }
-  let _ = seed.open_tab_in_active_space("https://example.com/existing", "Existing", 100L)
+  let existing = seed.open_tab_in_active_space("https://example.com/existing", "Existing", 100L)
   let raw_snap = seed.snapshot_json()
 
-  let state = MobileAppState::new(clock=fn() { 3000L })
-  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
-  state.attach_persist_worker(pw)
-  let _ = state.request_persisted_load()
-  let t = make_tester(state)
-  t.frame()
+  // 1. Single-pane (390x844): OpenTo::Spaces defers browser mount and prewarms once on LoadedState.
+  let state_1p = MobileAppState::new(clock=fn() { 3000L })
+  let (pw1, _pctx1) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state_1p.attach_persist_worker(pw1)
+  let _ = state_1p.request_persisted_load()
+  let t1 = ui::Tester::tree(fn(root) { app_root_with_state(root, state_1p) }, w=390.0, h=844.0, platform=2)
+  t1.frame()
+  debug_assert(t1.browser_prewarms().length() == 0, "1-pane: zero prewarm during Loading")
+
+  state_1p.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw_snap))))
+  t1.frame()
+  debug_assert(state_1p.shell_tab.untracked() == 1 && state_1p.surface() == mobile_core::MobileSurface::TabGrid, "1-pane: lands on Spaces")
+  debug_assert(!state_1p.has_browser_slot() && t1.native_nodes().length() == 0, "1-pane: 0 real browser mounts on Spaces")
   debug_assert(
-    t.browser_prewarms().length() == 1 && t.browser_prewarms()[0] == (NORMAL_BROWSER_PARTITION, true),
-    "OpenTo::Spaces cold start prewarms persistent normal partition once",
+    t1.browser_prewarms().length() == 1 && t1.browser_prewarms()[0] == (NORMAL_BROWSER_PARTITION, true),
+    "1-pane: OpenTo::Spaces prewarms persistent normal partition once after LoadedState",
   )
 
-  state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw_snap))))
-  t.frame()
-  debug_assert(state.shell_tab.untracked() == 1 && state.surface() == mobile_core::MobileSurface::TabGrid, "lands on Spaces without mounting browser yet")
-  debug_assert(t.native_nodes().length() == 0, "no browser mounted on Spaces")
-  debug_assert(t.browser_prewarms().length() == 1, "still exactly 1 prewarm after LoadedState")
-
   // First page open after Spaces cold start mounts persistent browser cleanly without re-prewarming.
-  let first = state.open_url("https://example.com/first-after-spaces", title="First", incognito=false)
+  let first = state_1p.open_url("https://example.com/first-after-spaces", title="First", incognito=false)
+  t1.frame()
+  let nv = match state_1p.browser_for(first.id) { Some(v) => v; None => panic("expected mounted persistent browser slot") }
+  debug_assert(t1.view_stands(nv) is Some(_), "1-pane: first browser view mounted after OpenTo::Spaces prewarm")
+  debug_assert(t1.browser_prewarms().length() == 1, "1-pane: no second prewarm on first page open")
+  t1.dispose()
+  assert_all_views_closed(t1, "prewarm-open-to-spaces-1p")
+
+  // 2. Two-pane split (951x669): same OpenTo::Spaces snapshot mounts the active tab in right pane -> 0 prewarms, 1 real mount.
+  let state_2p = MobileAppState::new(clock=fn() { 3100L })
+  let (pw2, _pctx2) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state_2p.attach_persist_worker(pw2)
+  let _ = state_2p.request_persisted_load()
+  let t2 = ui::Tester::tree(fn(root) { app_root_with_state(root, state_2p) }, w=951.0, h=669.0, platform=2)
+  t2.frame()
+  debug_assert(t2.browser_prewarms().length() == 0, "2-pane: zero prewarm during Loading")
+
+  state_2p.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw_snap))))
+  t2.frame()
+  debug_assert(state_2p.has_browser_slot() && state_2p.browser_for(existing.id) is Some(_), "2-pane: settle mounts active normal tab")
+  debug_assert(t2.native_nodes().length() == 1, "2-pane: exact 1 real browser mount")
+  debug_assert(t2.browser_prewarms().length() == 0, "2-pane: OpenTo::Spaces with active tab must emit 0 prewarms")
+  t2.dispose()
+  assert_all_views_closed(t2, "prewarm-open-to-spaces-2p")
+
+  // 3. Two-pane split (951x669) with manual TabGrid selection during Loading -> still 0 prewarms, 1 real mount.
+  let state_2p_tabgrid = MobileAppState::new(clock=fn() { 3200L })
+  let (pw3, _pctx3) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state_2p_tabgrid.attach_persist_worker(pw3)
+  let _ = state_2p_tabgrid.request_persisted_load()
+  let t3 = ui::Tester::tree(fn(root) { app_root_with_state(root, state_2p_tabgrid) }, w=951.0, h=669.0, platform=2)
+  t3.frame()
+  state_2p_tabgrid.select_shell_tab(1)
+  t3.frame()
+  debug_assert(t3.browser_prewarms().length() == 0, "2-pane TabGrid during Loading: 0 prewarms before LoadedState")
+
+  state_2p_tabgrid.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(raw_snap))))
+  t3.frame()
+  debug_assert(state_2p_tabgrid.has_browser_slot() && t3.native_nodes().length() == 1, "2-pane TabGrid: exact 1 real browser mount")
+  debug_assert(t3.browser_prewarms().length() == 0, "2-pane TabGrid: 0 prewarms when right pane mounts active tab")
+  t3.dispose()
+  assert_all_views_closed(t3, "prewarm-tabgrid-2p")
+
+  // 4. Empty persisted snapshot (StartupSurface::Search) -> prewarms once on LoadedState.
+  let empty_seed = mobile_core::MobileSpaceStore::new()
+  let empty_snap = empty_seed.snapshot_json()
+  let state_search = MobileAppState::new(clock=fn() { 3500L })
+  let (pw_s, _pctx_s) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state_search.attach_persist_worker(pw_s)
+  let _ = state_search.request_persisted_load()
+  let t_search = make_tester(state_search, android=true)
+  t_search.frame()
+  debug_assert(t_search.browser_prewarms().length() == 0, "zero prewarm during Loading before Search LoadedState")
+
+  state_search.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(empty_snap))))
+  t_search.frame()
+  debug_assert(state_search.shell_tab.untracked() == 0 && state_search.surface() == mobile_core::MobileSurface::SearchEmpty, "empty snapshot lands on Search")
+  debug_assert(t_search.native_nodes().length() == 0, "no browser mounted on empty Search")
+  debug_assert(
+    t_search.browser_prewarms().length() == 1 && t_search.browser_prewarms()[0] == (NORMAL_BROWSER_PARTITION, true),
+    "empty Search cold start prewarms persistent normal partition once after LoadedState",
+  )
+  t_search.dispose()
+  assert_all_views_closed(t_search, "prewarm-empty-search")
+}
+
+test "browser_prewarm: Settings route (shell_tab == 2) during Loading preserves Settings and prewarms once" {
+  let spaces_seed = mobile_core::MobileSpaceStore::new()
+  spaces_seed.tabs.settings = mobile_core::MobileSettings::{ ..spaces_seed.tabs.settings, open_to: mobile_core::OpenTo::Spaces }
+  let spaces_snap = spaces_seed.snapshot_json()
+
+  for kind in [0, 1] {
+    let state = MobileAppState::new(clock=fn() { 3700L })
+    let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+    state.attach_persist_worker(pw)
+    let _ = state.request_persisted_load()
+    let t = make_tester(state, android=true)
+    t.frame()
+    state.select_shell_tab(2)
+    t.frame()
+    debug_assert(t.browser_prewarms().length() == 0, "Settings during Loading: 0 prewarms before LoadedState")
+
+    if kind == 0 {
+      state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
+    } else {
+      state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(spaces_snap))))
+    }
+    t.frame()
+    debug_assert(state.shell_tab.untracked() == 2, "Settings route preserved after LoadedState")
+    debug_assert(!state.has_browser_slot() && t.native_nodes().length() == 0, "no browser mounted while on Settings")
+    debug_assert(
+      t.browser_prewarms().length() == 1 && t.browser_prewarms()[0] == (NORMAL_BROWSER_PARTITION, true),
+      "Settings route after LoadedState emits exact 1 normal prewarm",
+    )
+    t.dispose()
+    assert_all_views_closed(t, "prewarm-settings-route")
+  }
+}
+
+test "browser_prewarm: mark_persistence_unavailable prewarms normal once, skips incognito, and never disturbs Loading" {
+  // 1. Normal cold start where persistence cannot start (data_root empty / thread::start failure) -> 1 normal prewarm.
+  let state = MobileAppState::new(clock=fn() { 3800L })
+  let t = make_tester(state, android=true)
   t.frame()
-  let nv = match state.browser_for(first.id) { Some(v) => v; None => panic("expected mounted persistent browser slot") }
-  debug_assert(t.view_stands(nv) is Some(_), "first browser view mounted after OpenTo::Spaces prewarm")
-  debug_assert(t.browser_prewarms().length() == 1, "no second prewarm on first page open")
+  debug_assert(state.state_load_phase() == StateLoadPhase::Idle, "starts Idle without persist worker")
+  debug_assert(t.browser_prewarms().length() == 0, "Idle emits 0 prewarms before persistence status is known")
+
+  state.mark_persistence_unavailable(reason="hostapi::data_root() empty")
+  t.frame()
+  debug_assert(state.state_load_phase() == StateLoadPhase::Failed, "mark_persistence_unavailable transitions Idle -> Failed")
+  debug_assert(
+    t.browser_prewarms().length() == 1 && t.browser_prewarms()[0] == (NORMAL_BROWSER_PARTITION, true),
+    "persistence unavailable fallback emits exact 1 normal prewarm",
+  )
+
+  // With no persist worker attached, Failed must NOT buffer startup_ops on ongoing normal Space switches and tab opens/closes.
+  let spaces = state.space_store.v.spaces
+  debug_assert(spaces.length() >= 2, "at least 2 regular spaces for switch test")
+  let _ = state.open_space(spaces[1].id)
+  let _ = state.open_space(spaces[0].id)
+  let t_a = state.open_url("https://example.com/no-worker-a", title="A", incognito=false)
+  let t_b = state.open_url("https://example.com/no-worker-b", title="B", incognito=false)
+  let _ = state.close_tab(t_b.id)
+  let _ = state.close_tab(t_a.id)
+  t.frame()
+  debug_assert(state.startup_ops.length() == 0, "persistence unavailable without worker must never buffer startup_ops")
+  debug_assert(t.browser_prewarms().length() == 1, "still exact 1 prewarm after Space switches and tab open/close")
   t.dispose()
-  assert_all_views_closed(t, "prewarm-open-to-spaces")
+  assert_all_views_closed(t, "prewarm-persist-unavailable")
+
+  // 2. Incognito cold start with mark_persistence_unavailable -> 0 prewarms.
+  let incog = MobileAppState::new(clock=fn() { 3850L })
+  incog.set_incognito(true)
+  let t_incog = make_tester(incog, android=true)
+  t_incog.frame()
+  incog.mark_persistence_unavailable(reason="persist thread::start failed")
+  t_incog.frame()
+  debug_assert(t_incog.browser_prewarms().length() == 0, "incognito emits 0 prewarms even when persistence is unavailable")
+  t_incog.dispose()
+  assert_all_views_closed(t_incog, "prewarm-persist-unavailable-incog")
+
+  // 3. Normal Idle -> Loading path is unaffected by mark_persistence_unavailable and emits 0 prewarms before LoadedState.
+  let loading = MobileAppState::new(clock=fn() { 3900L })
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  loading.attach_persist_worker(pw)
+  let _ = loading.request_persisted_load()
+  let t_loading = make_tester(loading, android=true)
+  t_loading.frame()
+  loading.mark_persistence_unavailable()
+  t_loading.frame()
+  debug_assert(loading.state_load_phase() is StateLoadPhase::Loading(_), "mark_persistence_unavailable does not disturb Loading")
+  debug_assert(t_loading.browser_prewarms().length() == 0, "normal Loading emits 0 prewarms before LoadedState")
+  t_loading.dispose()
+  assert_all_views_closed(t_loading, "prewarm-loading-unaffected")
 }
 
 test "browser_prewarm: window_hide and window_show roundtrip does not re-enter or crash" {
   let state = MobileAppState::new(clock=fn() { 4000L })
+  let (pw, _pctx) : (ui::Worker[PersistCmd, PersistEv], ui::WorkerCtx[PersistCmd, PersistEv]) = ui::Worker::pair()
+  state.attach_persist_worker(pw)
+  let _ = state.request_persisted_load()
   let t = make_tester(state, android=true)
+  t.frame()
+  state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
   t.frame()
   debug_assert(
     t.browser_prewarms().length() == 1 && t.browser_prewarms()[0] == (NORMAL_BROWSER_PARTITION, true),
-    "initial prewarm once",
+    "initial prewarm once after empty LoadedState",
   )
 
   // Background/foreground roundtrips via Tester window state and host window_hide/window_show.

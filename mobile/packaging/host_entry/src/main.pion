@@ -210,10 +210,12 @@ pub fn main(w : World) -> Int {
         Err(e) => {
           pw.close()
           hostapi::log("zan_mobile: persist thread::start failed: " + e.message)
+          state.mark_persistence_unavailable(reason="persist thread::start failed: " + e.message)
         }
       }
     } else {
       hostapi::log("zan_mobile: hostapi::data_root() empty; persistence disabled")
+      state.mark_persistence_unavailable(reason="hostapi::data_root() empty")
     }
 
     let sync_slot = SyncWorkerSlot::{
