@@ -168,7 +168,7 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
     })
     // (the page's own bar, its `+` where the page has it)
     let _ = root.box(fn(bar) {
-      let _ = bar.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { Some(family_bar_tall(page, false)) })).padding(view::Live::Is((0.0, family_bar_top, 0.0, 0.0)))
+      let _ = bar.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { Some(family_bar_tall(page)) })).padding(view::Live::Is((0.0, family_bar_top, 0.0, 0.0)))
       let _ = bar.box(fn(row) {
         let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(page) + mobile_tokens::sp_2; (x, 0.0, x, 0.0) }))
         family_bar_key(row, invar_icons::archive(), fn() { "Archive" }, fn() { s.app.select_shell_tab(2); s.stack.push("archive", .Archive) })

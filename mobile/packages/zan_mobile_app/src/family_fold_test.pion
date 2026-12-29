@@ -26,56 +26,116 @@ fn FamilyRig::page_foot(self : FamilyRig) -> Double {
   match self.t.view_stands(self.view()) { Some((_, _, _, foot, _)) => foot; None => panic("no page") }
 }
 
-///| How much of the page's foot the bar's own keys, or the name it folds to, stand over: none, ever.
-fn FamilyRig::covered(self : FamilyRig) -> Double {
-  let head = match self.at(if self.folded() { "Show Toolbar" } else { "New Tab" }) { Some((_, y, _, _)) => y; None => panic("no bar") }
-  (self.page_foot() - head).max(0.0)
+///| Where a key of the bar stands.
+fn FamilyRig::key(self : FamilyRig, name : String) -> (Double, Double, Double, Double) {
+  match self.at(name) { Some(x) => x; None => panic("no " + name) }
 }
+
+///| A place and a size, said.
+fn family_said(x : (Double, Double, Double, Double)) -> String { "\{x.0},\{x.1} \{x.2}x\{x.3}" }
+
+///| The glass drawn round the middle of the screen's foot (the `+`'s, or the name it draws in to): its head and how tall.
+fn FamilyRig::mid_glass(self : FamilyRig) -> (Double, Double) {
+  for g in self.t.drawn_glass() {
+    if (g.0 + g.2 / 2.0 - 196.5).abs() < 1.0 { return (g.1, g.3) }
+  }
+  panic("no glass in the middle")
+}
+
+fn FamilyRig::mid_said(self : FamilyRig) -> String { let (y, h) = self.mid_glass(); "\{h} tall at \{y}" }
 
 test "fold: a slow drag down past the bar's height folds it to the site's name, 12 back up unfolds it" {
   let r = family_rig()
-  let whole = r.page_foot()
+  debug_assert(r.page_foot() == 852.0, "the page goes on under the bar to the screen's foot: \{r.page_foot()}")
   r.drags(0.0, 92.0)
   debug_assert(!r.folded() && r.shows("New Tab"), "within the bar's own height it stays")
   r.drags(92.0, 124.0)
   debug_assert(r.folded() && !r.shows("New Tab") && !r.shows("3 tabs"), "folded: the name alone")
-  debug_assert(r.page_foot() - whole == 44.0, "the page takes the room the bar gave up: \{r.page_foot() - whole}")
-  let name = match r.at("Show Toolbar") { Some((_, y, _, h)) => y + h / 2.0; None => panic("no name") }
-  debug_assert(name > r.page_foot() && name < 852.0, "the name stands under the page, on the screen: \{name} under \{r.page_foot()}")
+  debug_assert(r.page_foot() == 852.0, "the page is no other size for it: \{r.page_foot()}")
+  let name = r.key("Show Toolbar")
+  debug_assert(name.1 + name.3 / 2.0 == 852.0 - 34.0 && name.3 >= 44.0 && name.2 >= 120.0, "the name floats just over the home indicator, a finger's reach round it: \{family_said(name)}")
+  debug_assert(r.mid_glass() == (852.0 - 20.0 - 28.0, 28.0), "the name's own ground, 28 tall, 20 off the foot: \{r.mid_said()}")
   r.sound("folded")
   r.drags(124.0, 116.0)
   debug_assert(r.folded(), "8 up is a finger's own shake")
   r.drags(116.0, 108.0)
   debug_assert(!r.folded() && r.shows("New Tab") && r.shows("More"), "12 up brings the bar back")
-  debug_assert(r.page_foot() == whole && r.covered() == 0.0, "the page ends at the whole bar's head again: \{r.page_foot()} for \{whole}")
+  debug_assert(r.page_foot() == 852.0 && r.mid_glass() == (852.0 - 24.0 - 56.0, 56.0), "the `+` whole again over the same page: \{r.mid_said()}")
   r.t.dispose()
 }
 
-test "fold: the page ends at the bar's head, whole or folded: a page of 830 folds, opens and folds again, and another address in the same view is covered by nothing" {
+test "fold: the bar floats over the page and never sizes it: a page of 830 folds, opens and folds again, and another address in the same view keeps its room" {
   let r = family_rig()
-  let whole = r.page_foot()
-  debug_assert(r.covered() == 0.0, "whole: nothing over the page")
+  debug_assert(r.page_foot() == 852.0, "whole: the page down to the screen's foot")
   // (830 of page in 700 of room: 130 to go)
   r.drags(0.0, 130.0, step=2.0, content=830.0)
-  debug_assert(r.folded() && r.page_foot() - whole == 44.0 && r.covered() == 0.0, "folded, the page down to the name's bar")
-  // (its room now 744, the page stands 86 down at most, and says so)
-  r.scrolls(86.0, content=830.0, tall=744.0, dragging=false)
-  r.rest()
-  debug_assert(r.folded(), "the word of its new room turns nothing")
+  debug_assert(r.folded() && r.page_foot() == 852.0, "folded, the page as it stood")
   r.press("Show Toolbar")
-  debug_assert(!r.folded() && r.page_foot() == whole && r.covered() == 0.0, "opened by a press: the page's foot stands on the bar, none of it under: \{r.page_foot()}")
-  r.scrolls(86.0, content=830.0, dragging=false)
-  r.drags(86.0, 130.0, step=2.0, content=830.0)
-  debug_assert(r.folded() && r.covered() == 0.0, "its room 700 again, the page reaches 130 and folds once more")
+  debug_assert(!r.folded() && r.page_foot() == 852.0, "opened by a press over the same page: \{r.page_foot()}")
+  r.scrolls(60.0, content=830.0, dragging=false)
+  r.drags(60.0, 130.0, step=2.0, content=830.0)
+  debug_assert(r.folded(), "the page reaches 130 again and folds once more")
   // (the same view goes to a page of one screen, which says nothing of where it stands)
   let nv = r.view()
   r.t.browser_follows(nv.id(), "https://www.example.com/short")
   r.t.browser_page(nv.id(), title="Short", loading=false)
   r.rest()
-  debug_assert(r.covered() == 0.0, "nothing of the short page is under the bar")
+  debug_assert(r.page_foot() == 852.0, "the short page has the screen too")
   r.press("Show Toolbar")
-  debug_assert(!r.folded() && r.page_foot() == whole && r.covered() == 0.0, "and its bar opens over none of it")
+  debug_assert(!r.folded() && r.page_foot() == 852.0, "and its bar opens over it")
   r.t.dispose()
+}
+
+test "bar: three keys float apart over the page's foot, of glass, and solid where the system asks for less transparency" {
+  for look in [(false, false), (true, false), (false, true)] {
+    let (dark, android) = look
+    let r = family_rig(dark~, android~)
+    let said = "dark=\{dark} android=\{android}"
+    let (tabs, plus, more) = (r.key("3 tabs"), r.key("New Tab"), r.key("More"))
+    debug_assert(plus.2 == 96.0 && plus.3 == 56.0 && plus.0 + plus.2 / 2.0 == 196.5 && plus.1 + plus.3 == 852.0 - 24.0, "\{said}: the `+` in the middle, clear of the home indicator: \{family_said(plus)}")
+    debug_assert(tabs.1 + tabs.3 / 2.0 == plus.1 + plus.3 / 2.0 && more.1 + more.3 / 2.0 == plus.1 + plus.3 / 2.0, "\{said}: the three on one line: \{family_said(tabs)} \{family_said(more)}")
+    debug_assert(tabs.0 + tabs.2 / 2.0 == 393.0 - (more.0 + more.2 / 2.0) && tabs.0 + tabs.2 < plus.0 && plus.0 + plus.2 < more.0, "\{said}: a key at each side, apart from the `+`: \{family_said(tabs)} \{family_said(more)}")
+    let glass = r.t.drawn_glass()
+    debug_assert(glass.length() == 3, "\{said}: each key its own glass: \{glass.length()}")
+    for g in glass { debug_assert(g.3 == 44.0 || g.3 == 56.0, "\{said}: a disc of 44 or the `+` of 56: \{g.3}") }
+    r.sound("whole " + said, android~)
+    r.t.set_reduce_transparency(true)
+    r.rest()
+    debug_assert(r.t.drawn_glass().length() == 0, "\{said}: less transparency, no glass")
+    r.sound("whole, solid " + said, android~)
+    r.drags(0.0, 124.0)
+    debug_assert(r.folded() && r.t.drawn_glass().length() == 0, "\{said}: folded solid")
+    r.sound("folded, solid " + said, android~)
+    r.t.set_reduce_transparency(false)
+    r.rest()
+    debug_assert(r.mid_glass() == (852.0 - 20.0 - 28.0, 28.0), "\{said}: glass again, the name's: \{r.mid_said()}")
+    r.sound("folded " + said, android~)
+    r.t.dispose()
+  }
+}
+
+test "bar: it draws in to the name on a spring, and with motion reduced is there at once" {
+  for still in [false, true] {
+    let r = family_rig()
+    r.t.set_reduce_motion(still)
+    r.rest()
+    let mut y = 92.0
+    while !r.folded() && y < 200.0 { y += 4.0; r.scrolls(y) }
+    debug_assert(r.folded(), "folded by \{y}")
+    // (the frame it turns on is drawn as it stood; reduced, the next has it there)
+    let _ = mobile_audit::walk_on(r.t, 3)
+    let (head, tall) = r.mid_glass()
+    if still {
+      debug_assert(head == 852.0 - 20.0 - 28.0 && tall == 28.0, "reduced: the name at once: \{head} \{tall}")
+    } else {
+      debug_assert(tall > 28.0 && tall < 56.0 && head > 852.0 - 24.0 - 56.0 && head < 852.0 - 20.0 - 28.0, "on its way, one ground between the two: \{head} \{tall}")
+    }
+    r.rest()
+    debug_assert(r.mid_glass() == (852.0 - 20.0 - 28.0, 28.0), "at rest the name's")
+    r.press("Show Toolbar")
+    debug_assert(!r.folded() && r.mid_glass() == (852.0 - 24.0 - 56.0, 56.0), "and back, whole")
+    r.t.dispose()
+  }
 }
 
 test "fold: 24 down is counted from under the bar's height: 93 and 115 stay, 116 folds" {

@@ -114,7 +114,12 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
     let _ = panel.box(fn(head) {
       let _ = head.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = family_bar_side(v); (x, 0.0, x, 0.0) }))
       let incognito = s.app.space_store.v.active_space().is_incognito()
-      let _ = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
+      let bar = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
+      // INFRA-WORKAROUND(invar): `mobile_ui::SearchField` of invar-ui says no line round its floating capsule, so the
+      // capsule (the second thing the field holds, after what takes Back) is given its hairline from here; a test
+      // holds it there. It goes with the pin whose field says the line itself.
+      let held = bar.kids()
+      if held.length() > 1 { family_search_line(held[1]) }
     })
     panel.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
       let _ = note.shrink(view::Live::Is(0.0))
@@ -159,6 +164,16 @@ fn family_keyboard(v : view::View, s : FamilyState, field : ui::Field) -> Unit {
 
 ///| How far over the screen's foot its bar stands: as the tray does, which so covers it edge to edge.
 fn family_foot(v : view::View) -> Double { mobile_tokens::safe_bottom(v).max(mobile_tokens::dialog_side) }
+
+///| How wide the line round the floating search field is: half a point, a hairline.
+let family_search_line_w : Double = 0.5
+
+///| A hairline round the search field's floating capsule, so its edge reads on the panel it floats on: faint ink in
+///| light, a faint highlight in dark and in Incognito. It stands in the place of the rim the capsule has in dark,
+///| never beside it; of glass the capsule has its own outline and takes none.
+fn family_search_line(capsule : view::View) -> Unit {
+  mobile_ui::surface_line(capsule, fn(th) { if mobile_ui::liquid_drawn(capsule) { (0.0, 0L) } else { (family_search_line_w, mobile_tokens::menu_rim(th)) } })
+}
 
 ///| How far in the foot's bar stands: as the tray does, a phone's width and centred on a wider page.
 fn family_bar_side(v : view::View) -> Double {

@@ -466,26 +466,26 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     let tab_id = match state.active_tab_id() { Some(id) => id; None => panic(tag + ": expected active tab") }
     let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic(tag + ": expected browser") }
     debug_assert(nv.page_at().0 == "https://zan.bz", tag + ": navigated to zan.bz")
-    // (the bar's keys stand on the middle of its 56pt `+`, 12 under its head)
-    let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 40.0 }
+    // (the bar floats over the page's foot: the page itself goes on under it to the screen's)
+    let bar_mid = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 }
     let resting_vy1 = match t.view_stands(nv) {
       Some((vx0, vy0, vx1, vy1, shown)) => {
         debug_assert(shown, "\{tag}: browser must be shown")
         debug_assert(vx0 == 0.0 && vx1 == w, "\{tag}: browser not as wide as the screen: \{vx0}..\{vx1}")
         debug_assert((vy0 - safe_top).abs() < 0.6, "\{tag}: browser starts at \{vy0}, not under the status bar \{safe_top}")
-        debug_assert((bar_top - vy1).abs() < 0.6, "\{tag}: browser ends \{bar_top - vy1} over the reading bar, not on it")
+        debug_assert((h - vy1).abs() < 0.6 && bar_mid < vy1, "\{tag}: browser ends at \{vy1}, not at the screen's foot \{h} under the floating bar at \{bar_mid}")
         vy1
       }
       None => panic(tag + ": browser view not standing")
     }
 
-    // The page's own keyboard: the reading bar goes and the page takes its room.
+    // The page's own keyboard: the reading bar goes; the page had the screen already and stays as it is.
     t.set_ime_inset(260.0)
     t.frame()
     debug_assert(t.all(view::Role::Button, label="More").length() == 0, "\{tag}: reading bar over the keyboard")
     match t.view_stands(nv) {
       Some((_, _, _, k_vy1, _)) => {
-        debug_assert(k_vy1 > resting_vy1 + 30.0, "\{tag}: keyboard open must reclaim the reading bar's space: k_vy1=\{k_vy1} vs resting=\{resting_vy1}")
+        debug_assert(k_vy1 == resting_vy1, "\{tag}: the bar going for the keyboard must not size the page: k_vy1=\{k_vy1} vs resting=\{resting_vy1}")
         debug_assert(h - k_vy1 <= 48.0, "\{tag}: excessive bottom whitespace while keyboard open: \{h - k_vy1}")
       }
       None => panic(tag + ": browser missing while keyboard open")
@@ -524,7 +524,8 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
   match tl.view_stands(l_nv) {
     Some((vx0, vy0, vx1, vy1, shown)) => {
       debug_assert(shown && vx1 - vx0 >= 400.0 && vy1 - vy0 >= 80.0, "844x390: browser rect invalid")
-      debug_assert(vx0 >= 59.0 && vx1 <= 785.0 && vy1 <= 390.0 - 56.0, "844x390: browser bounds invalid")
+      // (down to the screen's foot, the bar floating over it)
+      debug_assert(vx0 >= 59.0 && vx1 <= 785.0 && vy1 == 390.0, "844x390: browser bounds invalid: \{vx0}..\{vx1}, down to \{vy1}")
     }
     None => panic("844x390: browser not standing")
   }

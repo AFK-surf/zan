@@ -1,0 +1,39 @@
+///| The grounds of what is drawn round all of `of` (x, y, w, h): `card`, of what is as large as a tray's card, each of
+///| them; else of the least alone.
+fn family_tray_grounds(r : FamilyRig, of : (Double, Double, Double, Double), card~ : Bool, tall~ : Double = 0.0) -> Array[Int64] {
+  let (x, y, w, h) = of
+  let found : Array[Int64] = []
+  let mut least = 1.0e12
+  for d in r.t.drawn() {
+    if (d.ground & 0xFFL) == 0L || d.x > x || d.y > y || d.x + d.w < x + w || d.y + d.h < y + h { continue }
+    if card {
+      if d.w >= 300.0 && d.h >= 200.0 { found.push(d.ground) }
+    } else if d.h <= 120.0 && (tall == 0.0 || d.h == tall) && d.w * d.h < least {
+      found.clear()
+      found.push(d.ground)
+      least = d.w * d.h
+    }
+  }
+  found
+}
+
+test "tray: what the page's menu holds stands off its card in dark as in light, the address and each action a step lighter than it" {
+  for dark in [false, true] {
+    let r = family_rig(dark~)
+    r.press("More")
+    r.rest()
+    let said = "dark=\{dark}"
+    let share = match r.at("Share") { Some(b) => b; None => panic(said + ": no Share") }
+    let back = match r.at("Back") { Some(b) => b; None => panic(said + ": no Back") }
+    // (the action's tile, and the capsule the address is in, as tall as a composer; and all that is drawn under them)
+    let tile = family_tray_grounds(r, share, card=false)
+    let pill = family_tray_grounds(r, back, card=false, tall=mobile_tokens::composer_h)
+    let under = family_tray_grounds(r, share, card=true)
+    debug_assert(tile.length() == 1 && pill.length() == 1 && under.length() > 0, "\{said}: a tile, a capsule and a card under them: \{tile.length()} \{pill.length()} \{under.length()}")
+    for g in under { debug_assert(tile[0] != g && pill[0] != g, "\{said}: a well in the colour of what it is on is lost in it: \{g}") }
+    let step = if dark { mobile_tokens::pill_on_well_oled } else { mobile_tokens::Theme::light().pill }
+    debug_assert(tile[0] == step && pill[0] == step, "\{said}: a step over the card: \{tile[0]} \{pill[0]}, not \{step}")
+    r.sound("menu " + said)
+    r.t.dispose()
+  }
+}

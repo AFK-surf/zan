@@ -219,6 +219,24 @@ test "family: every page is native and reads, light, dark and incognito, on both
   }
 }
 
+test "family: the search field's floating capsule has one hairline round it, half a point: faint ink in light, a faint highlight in dark and Incognito" {
+  for look in ["light", "dark", "incognito"] {
+    let r = family_rig(dark=look == "dark")
+    if look == "incognito" { family_open(r.t, r.state, "https://private.example.com", "Private", incognito=true); let _ = mobile_audit::walk_on(r.t, 60) }
+    let line = (0.5, mobile_tokens::menu_rim(if look == "light" { mobile_tokens::Theme::light() } else { mobile_tokens::Theme::dark() }))
+    for typed in [false, true] {
+      r.go(if typed { "type exam\nwait 400" } else { "tap New Tab\nwait 700" })
+      // (the capsule: the one ground as tall as the field with an edge to it)
+      let lined : Array[view::Drawn] = []
+      for d in r.t.drawn() { if d.h == mobile_tokens::composer_h && d.w >= 200.0 && d.edge.0 > 0.0 { lined.push(d) } }
+      debug_assert(lined.length() == 1, "\{look} typed=\{typed}: one lined capsule, not \{lined.length()}")
+      debug_assert(lined[0].edge == line, "\{look} typed=\{typed}: its line \{lined[0].edge.0} wide")
+    }
+    r.sound(look + " lined search", light_typing=look == "light")
+    r.t.dispose()
+  }
+}
+
 test "family: words at 1.3 fit a phone 375 wide on every page" {
   let r = family_rig(w=375.0, h=667.0, scale=1.3)
   r.sound("1.3 reading")
