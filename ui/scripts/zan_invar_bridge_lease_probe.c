@@ -621,6 +621,8 @@ int main(void) {
         "download_hold capability advertised");
   Check(ZAN_INVAR_CAP_RAIL_IN_PLACE == (1u << 25),
         "rail_in_place capability bit is 1u << 25");
+  Check(ZAN_RAIL_IN_PLACE_RELEASED == 1,
+        "rail_in_place release gate is enabled");
   // Verify the single release-gate constant `ZAN_RAIL_IN_PLACE_RELEASED`:
   // when 0, only exact `ZAN_RAIL_IN_PLACE_DEV=1` enables bit 25; when 1, bit 25
   // is advertised by default regardless of the dev env override.
