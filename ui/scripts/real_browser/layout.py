@@ -308,16 +308,19 @@ def fullscreen_case(start, profile, until):
 
 
 def private_right_pref_ignored_case(start, profile, until):
-    """Without `--zan-rail-in-place-dev`, a stored `sidebar_side=\"right\"` pref
-    must NOT force the top toolbar visible or place the sidebar on the right in
-    a newly opened Private/Incognito window."""
+    """When `--disable-zan-rail-in-place` is active, a stored
+    `sidebar_side=\"right\"` pref must NOT force the top toolbar visible or
+    place the sidebar on the right in a newly opened Private/Incognito window."""
     prefs_dir = profile / "Default"
     prefs_dir.mkdir(parents=True, exist_ok=True)
     (prefs_dir / "Preferences").write_text(
         json.dumps({"zan": {"top_toolbar_visible": False, "sidebar_side": "right"}}),
         encoding="utf-8",
     )
-    with start(title="Private right-pref probe") as browser:
+    with start(
+        title="Private right-pref probe",
+        extra_args=["--disable-zan-rail-in-place"],
+    ) as browser:
         def pages():
             targets = browser.cdp("Target.getTargets")["targetInfos"]
             return {t["targetId"] for t in targets if t["type"] == "page"}
@@ -348,7 +351,7 @@ def private_right_pref_ignored_case(start, profile, until):
             private_left_and_toolbar_hidden,
             settle=.25,
         )
-        browser.check("private window ignores stored right-side pref when dev switch is off")
+        browser.check("private window ignores stored right-side pref when --disable-zan-rail-in-place is set")
         browser.cdp("Target.closeTarget", targetId=private_target)
         until("private window closed", lambda: pages() == before, browser.proc)
         browser.cdp("Target.activateTarget", targetId=original)

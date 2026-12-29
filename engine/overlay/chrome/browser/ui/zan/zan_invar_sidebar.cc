@@ -3224,15 +3224,20 @@ void ZanInvarSidebar::ApplyInitialWindowPreferences(
           SidebarSide::kRight;
   SetSidebarSideRightPreferredForBrowser(browser, side_right);
   const PrefService* prefs = TopToolbarPrefsFor(browser->GetProfile());
+  const auto* loader = ZanInvarLoader::ForSidebar();
+  const bool right_capable = ShouldEmitRightSideHostCap(
+      IsRailInPlaceDevEnabled(),
+      loader && loader->is_loaded() &&
+          loader->HasCapability(ZAN_INVAR_CAP_RAIL_IN_PLACE));
   if (!prefs) {
     const bool initial_preferred = !IsTopToolbarHiddenForBrowser(browser);
-    const bool host_cap = IsRailInPlaceDevEnabled();
     if (ShouldCapturePrivateWindowTopToolbarPreference(
-            /*has_profile_prefs=*/false, host_cap, side_right,
+            /*has_profile_prefs=*/false, right_capable, side_right,
             TopToolbarPreferredVisibleForBrowser(browser).has_value())) {
       SetTopToolbarPreferredVisibleForBrowser(browser, initial_preferred);
     }
-    if (IsEffectiveTopToolbarVisible(initial_preferred, host_cap, side_right)) {
+    if (IsEffectiveTopToolbarVisible(initial_preferred, right_capable,
+                                     side_right)) {
       SetTopToolbarHiddenForBrowser(browser, false);
     }
     return;
@@ -3242,8 +3247,15 @@ void ZanInvarSidebar::ApplyInitialWindowPreferences(
           ? prefs->GetBoolean(kTopToolbarVisiblePref)
           : !IsTopToolbarHiddenByDefault();
   const bool toolbar_visible = IsEffectiveTopToolbarVisible(
-      preferred_toolbar_visible, IsRailInPlaceDevEnabled(), side_right);
+      preferred_toolbar_visible, right_capable, side_right);
   SetTopToolbarHiddenForBrowser(browser, !toolbar_visible);
+}
+
+bool ZanInvarSidebar::IsRightSideCapable() const {
+  return shell_view_ &&
+         ShouldEmitRightSideHostCap(
+             shell_view_->IsRightSideHostCapEnabled(),
+             shell_view_->HasRailInPlaceUiCap());
 }
 
 bool ZanInvarSidebar::TopToolbarPreferredVisible(
@@ -3264,11 +3276,11 @@ bool ZanInvarSidebar::TopToolbarPreferredVisible(
 }
 
 void ZanInvarSidebar::ApplyTopToolbarPreference() {
-  const bool host_cap = shell_view_ && shell_view_->IsRightSideHostCapEnabled();
+  const bool right_capable = IsRightSideCapable();
   const bool side_right = IsSidebarSideRightPreferredForBrowser(browser_);
   if (browser_ &&
       ShouldCapturePrivateWindowTopToolbarPreference(
-          TopToolbarPrefsFor(browser_->GetProfile()) != nullptr, host_cap,
+          TopToolbarPrefsFor(browser_->GetProfile()) != nullptr, right_capable,
           side_right,
           TopToolbarPreferredVisibleForBrowser(browser_).has_value())) {
     // Capture the private/guest window's pre-force toolbar visibility before
@@ -3278,7 +3290,7 @@ void ZanInvarSidebar::ApplyTopToolbarPreference() {
         browser_, !IsTopToolbarHiddenForBrowser(browser_));
   }
   const bool visible = IsEffectiveTopToolbarVisible(
-      TopToolbarPreferredVisible(browser_), host_cap, side_right);
+      TopToolbarPreferredVisible(browser_), right_capable, side_right);
   if (attached_to_host_view_) {
     SetTopToolbarVisible(browser_, visible);
   } else {
@@ -3330,7 +3342,7 @@ void ZanInvarSidebar::ApplyCollapsedIconRailPreference() {
       ParseSidebarSide(side_prefs->GetString(kSidebarSidePref)) ==
           SidebarSide::kRight;
   SetSidebarSideRightPreferredForBrowser(browser_, side_right);
-  if (shell_view_ && shell_view_->IsRightSideHostCapEnabled()) {
+  if (IsRightSideCapable()) {
     ApplyTopToolbarPreference();
   }
 }
@@ -5923,7 +5935,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       // to Left restores it.
       SetTopToolbarPreferredVisibleForBrowser(browser_, *visible);
       const bool effective = IsEffectiveTopToolbarVisible(
-          *visible, shell_view_ && shell_view_->IsRightSideHostCapEnabled(),
+          *visible, IsRightSideCapable(),
           IsSidebarSideRightPreferredForBrowser(browser_));
       ok = SetTopToolbarVisible(browser_, effective);
       PushSnapshot();
@@ -6052,11 +6064,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "setSidebarSide") {
     const std::string* side = params.FindString("side");
-    const bool host_enabled =
-        shell_view_ && shell_view_->IsRightSideHostCapEnabled();
-    if (!side || !ShouldAcceptSetSidebarSide(host_enabled, *side)) {
+    const bool right_capable = IsRightSideCapable();
+    if (!side || !ShouldAcceptSetSidebarSide(right_capable, *side)) {
       Reply(reply_surface_id, req_id, false,
-            base::Value(host_enabled ? "invalid_side" : "unsupported"));
+            base::Value(right_capable ? "invalid_side" : "unsupported"));
       return;
     }
     if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {

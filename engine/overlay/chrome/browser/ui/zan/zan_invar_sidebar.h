@@ -540,6 +540,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void ShowToastIfActive(const std::string& message,
                          base::OnceClosure undo = base::OnceClosure());
   bool TopToolbarPreferredVisible(BrowserWindowInterface* browser) const;
+  bool IsRightSideCapable() const;
   void ApplyTopToolbarPreference();
   void OnTopToolbarPreferenceChanged();
   void BindCollapsedIconRailPreference();

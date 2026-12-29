@@ -1196,18 +1196,18 @@ int main(int argc, char** argv) {
                 1280);
   static_assert(ComputeRailInPlaceSidePanelClipStartDip(20, false, 40) == 0);
 
-  // Left-side default-on host gate / right-side dev-switch gate / escape switch
-  // (`--disable-zan-rail-in-place`) full 64-case truth table covering all 5
-  // release-readiness invariants:
+  // Left + right default-on host gate / legacy `--zan-rail-in-place-dev`
+  // compatibility arg / escape switch (`--disable-zan-rail-in-place`) full
+  // 128-case truth table covering all 5 release-readiness invariants (plus
+  // Astra P1 legacy-UI compatibility when `ui_cap=false` and `right_pref=true`):
   //   (1) UI without bit25: inactive, railInPlaceV1=false, sidebarSideV1=false,
   //       mount-time shadow-room hooks OFF regardless of switches.
-  //   (2) UI with bit25 + collapsed_pref=false + no dev switch: inactive
-  //       (even if stored pref says "right").
-  //   (3) UI with bit25 + collapsed_pref=true + no dev switch: left-side active,
-  //       right-side strictly OFF (even if stored pref says "right"),
-  //       railInPlaceV1=true, sidebarSideV1=false.
+  //   (2) UI with bit25 + collapsed_pref=false + right_pref=false (no disable):
+  //       inactive (zero impact on existing users).
+  //   (3) UI with bit25 + right_pref=true + no dev switch (no disable):
+  //       active, right_active=true, railInPlaceV1=true, sidebarSideV1=true.
   //   (4) `--disable-zan-rail-in-place`: everything OFF even if dev switch set.
-  //   (5) `--zan-rail-in-place-dev` (without disable): both left and right work.
+  //   (5) `--zan-rail-in-place-dev` (without disable): equivalent to default.
   for (bool invar_ui : {false, true}) {
     for (bool dev_sw : {false, true}) {
       for (bool disable_sw : {false, true}) {
@@ -1216,15 +1216,14 @@ int main(int argc, char** argv) {
         const bool right_host =
             IsRailInPlaceRightHostEnabled(invar_ui, dev_sw, disable_sw);
         assert(left_host == (invar_ui && !disable_sw));
-        assert(right_host == (invar_ui && dev_sw && !disable_sw));
+        assert(right_host == (invar_ui && !disable_sw));
         // Disable switch always overrides dev switch (Invariant 4).
         if (disable_sw) {
           assert(!left_host && !right_host);
         }
-        // Without dev switch, right host is never enabled (Invariant 3).
-        if (!dev_sw) {
-          assert(!right_host);
-        }
+        // Invariant 5: dev_sw is a no-op compatible with default right_host.
+        assert(right_host == IsRailInPlaceRightHostEnabled(invar_ui, !dev_sw,
+                                                           disable_sw));
         for (bool ui_cap : {false, true}) {
           const bool emit_rip = ShouldEmitRailInPlaceHostCap(left_host, ui_cap);
           const bool emit_side =
@@ -1238,46 +1237,92 @@ int main(int argc, char** argv) {
           if (!ui_cap) {
             assert(!emit_rip && !emit_side && !install_hooks);
           }
-          for (bool collapsed_pref : {false, true}) {
-            for (bool right_pref : {false, true}) {
-              const bool eff_right =
-                  IsEffectiveRightSidePreferred(right_host, right_pref);
-              assert(eff_right == (right_host && right_pref));
-              const bool active = IsRailInPlaceActive(
-                  left_host, /*shell_enabled=*/invar_ui,
-                  /*is_normal_browser=*/true, /*is_member_browser=*/false,
-                  /*is_fullscreen=*/false, ui_cap,
-                  /*native_top_toolbar_active=*/true, collapsed_pref,
-                  eff_right);
-              const bool right_active = IsRightSideActive(active, eff_right);
-              // Invariant 1: no bit25 -> inactive regardless of switches/prefs.
-              if (!ui_cap) {
-                assert(!active && !right_active);
-              }
-              // Invariant 2: bit25 + pref false + no dev switch -> inactive
-              // even if stored pref is "right".
-              if (invar_ui && ui_cap && !collapsed_pref && !dev_sw &&
-                  !disable_sw) {
-                assert(!active && !right_active);
-              }
-              // Invariant 3: bit25 + pref true + no dev switch -> left active,
-              // right strictly inactive even if stored pref is "right".
-              if (invar_ui && ui_cap && collapsed_pref && !dev_sw &&
-                  !disable_sw) {
-                assert(active && !right_active);
-                assert(emit_rip && !emit_side);
-              }
-              // Invariant 4: disable switch -> completely inactive.
-              if (disable_sw) {
-                assert(!active && !right_active && !emit_rip && !emit_side &&
-                       !install_hooks);
-              }
-              // Invariant 5: dev switch (no disable) + bit25 -> left and right
-              // both work identically to post-#1428.
-              if (invar_ui && dev_sw && !disable_sw && ui_cap) {
-                assert(emit_rip && emit_side && install_hooks);
-                assert(active == (collapsed_pref || right_pref));
-                assert(right_active == right_pref);
+          for (bool top_toolbar_pref : {false, true}) {
+            for (bool collapsed_pref : {false, true}) {
+              for (bool right_pref : {false, true}) {
+                const bool eff_right_cap =
+                    ShouldEmitRightSideHostCap(right_host, ui_cap);
+                const bool eff_right =
+                    IsEffectiveRightSidePreferred(right_host, right_pref);
+                assert(eff_right == (right_host && right_pref));
+                const bool normal_toolbar_visible =
+                    IsEffectiveTopToolbarVisible(top_toolbar_pref,
+                                                 eff_right_cap, right_pref);
+                const bool private_capture =
+                    ShouldCapturePrivateWindowTopToolbarPreference(
+                        /*has_profile_prefs=*/false, eff_right_cap, right_pref,
+                        /*already_captured=*/false);
+                const bool private_toolbar_visible =
+                    IsEffectiveTopToolbarVisible(top_toolbar_pref,
+                                                 eff_right_cap, right_pref);
+                const bool accept_set_right =
+                    ShouldAcceptSetSidebarSide(eff_right_cap, "right");
+                const bool active = IsRailInPlaceActive(
+                    left_host, /*shell_enabled=*/invar_ui,
+                    /*is_normal_browser=*/true, /*is_member_browser=*/false,
+                    /*is_fullscreen=*/false, ui_cap,
+                    /*native_top_toolbar_active=*/normal_toolbar_visible,
+                    collapsed_pref, eff_right);
+                const bool right_active =
+                    IsRightSideActive(active, eff_right);
+                // Invariant 1: no bit25 -> inactive regardless of switches or
+                // prefs, and never forces top toolbar or accepts setSidebarSide
+                // (Astra P1 legacy-UI compatibility guard).
+                if (!ui_cap) {
+                  assert(!active && !right_active);
+                  assert(!eff_right_cap && !accept_set_right);
+                  assert(normal_toolbar_visible == top_toolbar_pref);
+                  assert(private_toolbar_visible == top_toolbar_pref);
+                  assert(!private_capture);
+                }
+                // Explicit Astra P1 counterexample: legacy UI (ui_cap=false) on
+                // new default-on host + stored right_pref=true +
+                // top_toolbar_pref=false + collapsed_pref=false.
+                if (invar_ui && !dev_sw && !disable_sw && !ui_cap &&
+                    !top_toolbar_pref && !collapsed_pref && right_pref) {
+                  assert(!normal_toolbar_visible && !private_toolbar_visible);
+                  assert(!private_capture && !accept_set_right);
+                  assert(!emit_side && !right_active);
+                }
+                // Invariant 2: bit25 + collapsed_pref=false + right_pref=false
+                // -> inactive (zero impact on existing users).
+                if (invar_ui && ui_cap && !collapsed_pref && !right_pref &&
+                    !disable_sw) {
+                  assert(!active && !right_active);
+                  assert(normal_toolbar_visible == top_toolbar_pref);
+                }
+                // Invariant 3: bit25 + right_pref=true + no dev switch ->
+                // forces top toolbar visible (normal & private), captures
+                // private pref, accepts setSidebarSide, and activates right
+                // side by default.
+                if (invar_ui && ui_cap && right_pref && !dev_sw &&
+                    !disable_sw) {
+                  assert(normal_toolbar_visible && private_toolbar_visible);
+                  assert(private_capture && accept_set_right);
+                  assert(active && right_active);
+                  assert(emit_rip && emit_side);
+                }
+                // Invariant 4: disable switch -> completely inactive even with
+                // dev_sw, never forces top toolbar or accepts setSidebarSide.
+                if (disable_sw) {
+                  assert(!active && !right_active && !emit_rip && !emit_side &&
+                         !install_hooks && !accept_set_right &&
+                         !private_capture);
+                  assert(normal_toolbar_visible == top_toolbar_pref);
+                  assert(private_toolbar_visible == top_toolbar_pref);
+                }
+                // Invariant 5: dev switch (no disable) + bit25 -> equivalent to
+                // default behavior across left and right.
+                if (invar_ui && dev_sw && !disable_sw && ui_cap) {
+                  assert(emit_rip && emit_side && install_hooks);
+                  assert(accept_set_right);
+                  assert(normal_toolbar_visible ==
+                         (top_toolbar_pref || right_pref));
+                  assert(active ==
+                         ((collapsed_pref && normal_toolbar_visible) ||
+                          right_pref));
+                  assert(right_active == right_pref);
+                }
               }
             }
           }

@@ -996,8 +996,8 @@ def layout_cases(exe, lib):
         print(f"Starting layout case: {name}", flush=True)
         try:
             with scratch("zan-layout-" + name + "-") as profile:
-                def start(profile_id="Default", title="Profile smoke"):
-                    return launch(exe, profile, lib, profile_id=profile_id, title=title)
+                def start(profile_id="Default", title="Profile smoke", extra_args=None):
+                    return launch(exe, profile, lib, profile_id=profile_id, title=title, extra_args=extra_args)
                 timed_case(f"layout.{name}", lambda: run_case(start, profile, until))
         except Exception as error:
             print(f"Layout case {name} failed: {error}", flush=True)
