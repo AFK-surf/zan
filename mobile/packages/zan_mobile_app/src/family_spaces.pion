@@ -82,7 +82,7 @@ fn family_build_spaces_layout(space_id : String, cols : Int, ids : Array[String]
 fn family_spaces(v : view::View, s : FamilyState) -> Unit {
   let page = mobile_ui::screen(v)
   let top = fn(c : view::View) { mobile_tokens::safe_top(c) + mobile_tokens::sp_8 }
-  let foot = fn(c : view::View) { mobile_tokens::foot_of(c) + mobile_tokens::fab_d + mobile_tokens::sp_24 }
+  let foot = fn(_c : view::View) { mobile_tokens::sp_12 }
   let sc = view::Scroll::list()
   let _ = page.box(fn(root) {
     let _ = root.fill()
@@ -143,7 +143,6 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
             let _ = head.row(view::Live::Is(true)).align_items(view::Along::Middle).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(mobile_tokens::bar_h)))
             .padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::chrome_x, 0.0)))
             let _ = mobile_ui::Title(head, text=fn() { "Spaces" }, level=1).grow(view::Live::Is(1.0))
-            let _ = mobile_ui::IconButton(head, icon=invar_icons::settings(), label=fn() { "Settings" }, kind=.Quiet, on_press=fn() { s.app.select_shell_tab(2) })
           })
           let scroll = view::Scroll::across()
           let row = mobile_ui::ScrollRow(top_box, label=fn() { "All Spaces" }, scroll~, children=fn(row) {
@@ -167,9 +166,18 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
         end_room=fn() { foot(page) },
       )
     })
+    // (the page's own bar, its `+` where the page has it)
+    let _ = root.box(fn(bar) {
+      let _ = bar.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { Some(family_bar_tall(page, false)) })).padding(view::Live::Is((0.0, family_bar_top, 0.0, 0.0)))
+      let _ = bar.box(fn(row) {
+        let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(page) + mobile_tokens::sp_2; (x, 0.0, x, 0.0) }))
+        family_bar_key(row, invar_icons::archive(), fn() { "Archive" }, fn() { s.app.select_shell_tab(2); s.stack.push("archive", .Archive) })
+        family_bar_plus(row, s)
+        family_bar_key(row, invar_icons::settings(), fn() { "Settings" }, fn() { s.app.select_shell_tab(2) })
+      })
+    })
     let _ = mobile_ui::EasingEdge(root, top=true, height=0.0, reach=fn(e : view::View) -> Double { mobile_tokens::safe_top(e) + mobile_tokens::sp_8 }, rest=fn() { mobile_tokens::sp_8 }, scroll=fn() { Some(sc) })
   })
-  let _ = mobile_ui::FAB(page, icon=invar_icons::plus(), label=fn() { "New Tab" }, on_press=fn() { s.search(new_tab=true) })
 }
 
 ///| A Space: its mark in its own colour, its name, how many tabs it holds; the open one ringed.

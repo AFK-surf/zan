@@ -43,7 +43,7 @@ test "typing in SearchField drives real NativeView::browser, page_at() sync, and
   let state = MobileAppState::new(clock=fn() { now.v })
   let t = make_tester(state)
 
-  let said = t.drive("timeout 3000\ntap Search or enter website\ntype zan mobile\nenter\nwait 200", max=12000)
+  let said = t.drive("timeout 3000\ntap Search...\ntype zan mobile\nenter\nwait 200", max=12000)
   debug_assert(said.contains("DRIVE PASS"), said.join("\n"))
 
   let tab_id = match state.active_tab_id() { Some(id) => id; None => panic("expected active tab") }
@@ -437,7 +437,7 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     t.frame()
     mobile_audit::assert_mobile_native(t, label=tag + "-safe-area-home", android=false)
 
-    let (x, y, rw, rh) = match t.rect_of("Search or enter website") {
+    let (x, y, rw, rh) = match t.rect_of("Search...") {
       Some(r) => r
       None => panic(tag + ": SearchField rect missing")
     }
@@ -461,19 +461,19 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     }
     debug_assert(found_capsule, "\{tag}: visible SearchField capsule (w>=200, h>=40) missing inside safe area")
 
-    let said = t.drive("timeout 3000\ntap Search or enter website\ntype zan.bz\nenter\nwait 200", max=12000)
+    let said = t.drive("timeout 3000\ntap Search...\ntype zan.bz\nenter\nwait 200", max=12000)
     debug_assert(said.contains("DRIVE PASS"), tag + ": " + said.join("\n"))
     let tab_id = match state.active_tab_id() { Some(id) => id; None => panic(tag + ": expected active tab") }
     let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic(tag + ": expected browser") }
     debug_assert(nv.page_at().0 == "https://zan.bz", tag + ": navigated to zan.bz")
-    // (the bar's buttons are 44 in its 56)
-    let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 28.0 }
+    // (the bar's keys stand on the middle of its 56pt `+`, 12 under its head)
+    let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 40.0 }
     let resting_vy1 = match t.view_stands(nv) {
       Some((vx0, vy0, vx1, vy1, shown)) => {
         debug_assert(shown, "\{tag}: browser must be shown")
         debug_assert(vx0 == 0.0 && vx1 == w, "\{tag}: browser not as wide as the screen: \{vx0}..\{vx1}")
         debug_assert((vy0 - safe_top).abs() < 0.6, "\{tag}: browser starts at \{vy0}, not under the status bar \{safe_top}")
-        debug_assert((bar_top - vy1 - 8.0).abs() < 0.6, "\{tag}: browser ends \{bar_top - vy1} over the reading bar, not 8")
+        debug_assert((bar_top - vy1).abs() < 0.6, "\{tag}: browser ends \{bar_top - vy1} over the reading bar, not on it")
         vy1
       }
       None => panic(tag + ": browser view not standing")
@@ -508,7 +508,7 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     w=844.0, h=390.0, platform=1,
   )
   tl.frame()
-  let (lx, ly, lrw, lrh) = match tl.rect_of("Search or enter website") {
+  let (lx, ly, lrw, lrh) = match tl.rect_of("Search...") {
     Some(r) => r
     None => panic("844x390: SearchField rect missing")
   }
@@ -2634,13 +2634,13 @@ test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until conf
     },
     android=true,
   )
-  debug_assert(t.rect_of("Search or enter website") is Some(_), "normal search field mounted")
+  debug_assert(t.rect_of("Search...") is Some(_), "normal search field mounted")
 
   // Enter incognito while host rejects capture exclusion -> incognito SearchField must NOT mount or accept focus/input.
   state.set_incognito(true)
   t.frame()
   debug_assert(calls.length() == 1 && calls[0] == true, "forward shield attempted")
-  debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Search or enter website") is None, "P0: incognito SearchField absent while unconfirmed")
+  debug_assert(t.rect_of("Private search...") is None && t.rect_of("Search...") is None, "P0: incognito SearchField absent while unconfirmed")
   debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "protection placeholder shown")
   debug_assert(t.rect_of("Back to Spaces") is Some(_), "escape hatch shown while blocked")
 
@@ -2654,7 +2654,7 @@ test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until conf
   state.select_shell_tab(0)
   state.set_incognito(true)
   t.frame()
-  debug_assert(t.rect_of("Private search or website") is None && t.rect_of("Enabling privacy protection...") is Some(_), "fail-closed again on re-entry")
+  debug_assert(t.rect_of("Private search...") is None && t.rect_of("Enabling privacy protection...") is Some(_), "fail-closed again on re-entry")
 
   // Once host confirms via 200ms retry, incognito SearchField mounts and accepts focus/input.
   allow_true.v = true
@@ -2662,8 +2662,8 @@ test "DoD #4 R3 P0: unconfirmed shield unmounts incognito SearchField until conf
   t.frame()
   debug_assert(calls.length() == 4 && calls[3] == true, "retry confirmed shield")
   debug_assert(t.rect_of("Enabling privacy protection...") is None, "placeholder cleared after confirm")
-  debug_assert(t.rect_of("Private search or website") is Some(_), "incognito SearchField mounted after confirm")
-  let typed = t.drive("timeout 3000\ntap Private search or website\ntype private query\nwait 100", max=12000)
+  debug_assert(t.rect_of("Private search...") is Some(_), "incognito SearchField mounted after confirm")
+  let typed = t.drive("timeout 3000\ntap Private search...\ntype private query\nwait 100", max=12000)
   debug_assert(typed.contains("DRIVE PASS"), typed.join("\n"))
   debug_assert(state.active_search_field().text() == "private query", "incognito SearchField accepts input after confirm")
 
@@ -2704,7 +2704,7 @@ test "DoD #4 R3 P1-1: failed exit clears shield_confirmed so rapid re-entry re-c
   t.frame()
   debug_assert(calls.length() == 3 && calls[2] == true, "P1-1: rapid re-entry MUST re-issue set_exclude_capture(0, true)")
   debug_assert(t.native_nodes().length() == 0, "P1-1: incognito WebView stays unmounted from tree until re-confirmed")
-  debug_assert(t.rect_of("Private search or website") is None, "P1-1: incognito SearchField stays unmounted until re-confirmed")
+  debug_assert(t.rect_of("Private search...") is None, "P1-1: incognito SearchField stays unmounted until re-confirmed")
   debug_assert(t.rect_of("Enabling privacy protection...") is Some(_), "P1-1: protection placeholder visible")
 
   // Host recovers on retry -> re-confirmed and content mounts again.

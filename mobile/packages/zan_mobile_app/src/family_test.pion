@@ -118,14 +118,14 @@ test "family: search answers over the field, opens an open tab or a new one, and
   let field_y = match r.at("Cancel") { Some((_, y, _, _)) => y; None => panic("no field") }
   let hit = match r.at("Harbour walks") { Some((_, y, _, h)) => y + h; None => panic("no hit for the open tab") }
   let words = match r.at("harbour") { Some((_, y, _, _)) => y; None => panic("no row for the words") }
-  debug_assert(words < hit && hit < field_y, "the best match stands nearest the field")
+  debug_assert(field_y < hit && hit <= words, "the best match stands nearest the field")
   let before = r.state.manager.v.tabs.length()
   r.go("tap Harbour walks\nwait 600")
   debug_assert(r.state.manager.v.tabs.length() == before && r.state.manager.v.active_tab() is Some(t) && t.url == "https://maps.example.org/harbour", "an open tab is gone to, not opened again")
 
   // The bar's address goes to the field, no suggestions for it, and what is sent stays in the same tab.
   let id = r.state.active_tab_id()
-  r.go("tap maps.example.org\nwait 600")
+  r.go("tap More\nwait 600\ntap maps.example.org\nwait 600")
   debug_assert(r.state.normal_search_field.text() == "https://maps.example.org/harbour", "the address is there to edit")
   debug_assert(r.t.rect_of("Search with Google") is None, "nothing is suggested for the page's own address")
   r.go("type zan.bz\nenter\nwait 600")
@@ -237,14 +237,14 @@ test "family: words at 1.3 fit a phone 375 wide on every page" {
   r.t.dispose()
 }
 
-test "family: the page's three cards are 76 tall and stand in one line, their names whole, on a phone 375 wide at 1.3 too" {
+test "family: the page's cards are 76 tall and stand in one line, their names whole, on a phone 375 wide at 1.3 too" {
   for at in [(393.0, 852.0, 1.0), (375.0, 667.0, 1.0), (375.0, 667.0, 1.3), (951.0, 669.0, 1.3)] {
     for android in [false, true] {
       let r = family_rig(w=at.0, h=at.1, scale=at.2, android~)
       let tag = "\{at.0} at \{at.2}, android \{android}"
       r.press("More")
       let mut line = -1.0
-      for name in ["Share", "Copy Link", "Refresh"] {
+      for name in ["Share", "Refresh"] {
         let (x, y, w, h) = match r.at(name) { Some(b) => b; None => panic(tag + ": no " + name) }
         let words = match r.t.rect_of(name) { Some(b) => b; None => panic(tag + ": cut: " + name) }
         debug_assert(h >= 76.0 && h <= 88.0 && (line < 0.0 || line == y), "\{tag}: \{name} is \{h} tall at \{y}")
@@ -297,9 +297,9 @@ test "family: 951x669, from an empty Work straight to an empty Incognito, nothin
       let s = r.state
       r.go("tap New Tab\nwait 500\ntype regular\nwait 300")
       r.go_incognito()
-      debug_assert(s.is_incognito() && r.shows("Private search or website") && !r.shows("Search or enter website"), "the field on the page is Incognito's own")
+      debug_assert(s.is_incognito() && r.shows("Private search...") && !r.shows("Search..."), "the field on the page is Incognito's own")
       debug_assert(!s.normal_search_field.focused() && !r.shows("regular"), "the normal field has let go of the keys")
-      r.go("tap Private search or website\nwait 400\ntype privateword\nwait 300")
+      r.go("tap Private search...\nwait 400\ntype privateword\nwait 300")
       let private = s.active_search_field()
       debug_assert(private.text() == "privateword" && s.normal_search_field.text() == "regular", "typed to the wrong field: \{s.normal_search_field.text()}")
       if end == "submit" {
@@ -351,10 +351,10 @@ test "family: on 375x667 with the keyboard up what is out of sight takes no pres
     r.go("type exam\nwait 400")
     r.sound("\{scale} hits over the keyboard", light_typing=true)
     let field = match r.at("Cancel") { Some((_, y, _, _)) => y; None => panic("no field") }
-    let mut foot = 0.0
-    for name in ["Field guide", "Harbour walks", "Autumn light in the old town"] { if r.at(name) is Some((_, y, _, h)) && y + h > foot { foot = y + h } }
-    debug_assert(foot > 0.0 && foot < field && field - foot < 90.0 * scale, "\{scale}: the best match ends at \{foot}, the field starts at \{field}")
-    // A press over the list, where rows are scrolled out under the head, opens nothing.
+    let mut head = 0.0
+    for name in ["Field guide", "Harbour walks", "Autumn light in the old town"] { if r.at(name) is Some((_, y, _, _)) && (head == 0.0 || y < head) { head = y } }
+    debug_assert(head > field && head - field < 90.0 * scale, "\{scale}: the best match starts at \{head}, the field at \{field}")
+    // A press over the panel, where no row stands, opens nothing.
     let before = r.state.manager.v.tabs.length()
     r.t.tap(300.0, 40.0)
     r.rest()
@@ -369,7 +369,7 @@ test "family: Back ends the tray, then the search, then goes back in the page, t
   r.t.browser_follows(nv.id(), "https://docs.example.net/second")
   r.t.browser_page(nv.id(), title="Second", loading=false)
   r.rest()
-  r.go("tap docs.example.net\nwait 600")
+  r.go("tap More\nwait 600\ntap docs.example.net\nwait 600")
   debug_assert(r.shows("Cancel"), "editing the address")
   r.t.back()
   r.rest()
@@ -569,7 +569,7 @@ test "family: two tabs on one address are one hit, the one last used, and each i
   r.press("Field guide")
   debug_assert(s.active_tab_id() == Some(first) && s.manager.v.tabs.length() == 2, "it opens the one last used")
   // Editing the address of one, the other is the hit.
-  r.go("tap docs.example.net\nwait 600\ntype field\nwait 400")
+  r.go("tap More\nwait 600\ntap docs.example.net\nwait 600\ntype field\nwait 400")
   r.press("Field guide")
   debug_assert(s.active_tab_id() == Some(s.manager.v.tabs[1].id), "and from it the other")
   r.t.dispose()
@@ -696,7 +696,7 @@ test "family: a search begun while the saved tabs are read goes on over them, in
   for how in ["typed", "New Tab"] {
     let (r, _) = family_loading()
     let s = r.state
-    if how == "New Tab" { s.select_shell_tab(1); r.rest(); r.go("tap New Tab\nwait 600") } else { r.go("tap Search or enter website\nwait 200\ntype unfinished\nwait 300") }
+    if how == "New Tab" { s.select_shell_tab(1); r.rest(); r.go("tap New Tab\nwait 600") } else { r.go("tap Search...\nwait 200\ntype unfinished\nwait 300") }
     r.comes("space-personal")
     debug_assert(r.shows("Cancel") && !r.shows("More") && s.shell_tab.untracked() == 0, how + ": pulled away to the page")
     debug_assert(s.normal_search_field.focused(), how + ": the keyboard went")
@@ -713,7 +713,7 @@ test "family: cancelling search during cold-start load keeps keyboard dismissed 
       let tag = (if android { "android " } else { "ios " }) + outcome
       let (r, _) = family_loading(android~)
       let field = r.state.normal_search_field
-      r.go("tap Search or enter website\nwait 400\ntap Cancel\nwait 500")
+      r.go("tap Search...\nwait 400\ntap Cancel\nwait 500")
       debug_assert(!field.focused(), tag + ": keyboard stayed up after Cancel")
       if outcome == "none" {
         r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(None)))
@@ -738,7 +738,7 @@ test "family: focusing empty search during cold-start load keeps search active w
     let tag = if android { "android" } else { "ios" }
     let (r, _) = family_loading(android~)
     let field = r.state.normal_search_field
-    r.go("tap Search or enter website\nwait 150")
+    r.go("tap Search...\nwait 150")
     debug_assert(field.focused() && field.text() == "", tag + ": empty search field did not focus")
     r.comes("space-personal")
     debug_assert(field.focused() && !r.shows("More") && r.shows("Cancel"), tag + ": restored tab stole focus from active empty search")
@@ -759,7 +759,7 @@ test "family: editing the active tab address during cold-start load keeps naviga
       let is_incog = mode == "incognito"
       family_open(r.t, s, "https://maps.example.org/harbour", "Harbour walks", incognito=is_incog)
       r.rest()
-      r.go("tap maps.example.org\nwait 400")
+      r.go("tap More\nwait 600\ntap maps.example.org\nwait 400")
       if mode == "comes" { r.comes("space-personal") }
       let before_id = s.active_tab_id()
       let before_count = if is_incog { s.manager.v.incognito_tabs.length() } else { s.manager.v.tabs.length() }
@@ -778,7 +778,7 @@ test "family: failed or invalid LoadedState clears startup_search_intent while k
       let tag = (if android { "android " } else { "ios " }) + outcome
       let (r, _) = family_loading(android~)
       let field = r.state.normal_search_field
-      r.go("tap Search or enter website\nwait 150")
+      r.go("tap Search...\nwait 150")
       debug_assert(field.focused() && field.text() == "" && r.state.has_draft(), tag + ": expected startup_search_intent active during Loading")
       if outcome == "err" {
         r.state.handle_persist_event(PersistEv::LoadedState(1, Err("unreadable")))
@@ -802,7 +802,7 @@ test "family: beside Spaces the page is there for good: Back ends the tray, the 
       r.t.browser_follows(nv.id(), "https://docs.example.net/second")
       r.t.browser_page(nv.id(), title="Second", loading=false)
       r.rest()
-      r.go("tap docs.example.net\nwait 600\ntap Cancel\nwait 600\ntap docs.example.net\nwait 600")
+      r.go("tap More\nwait 600\ntap docs.example.net\nwait 600\ntap Cancel\nwait 600\ntap More\nwait 600\ntap docs.example.net\nwait 600")
       let back = fn(says : String) { debug_assert(r.t.takes_back(), says + ": nothing takes Back"); r.t.back(); r.rest() }
       back("search")
       debug_assert(!r.shows("Cancel"), "Back ends the search")
@@ -831,7 +831,7 @@ test "family: turned to two panes and back, a search, its draft and a page of se
   let r = family_rig(w=669.0, h=951.0)
   let s = r.state
   let turn = fn(wide : Bool) { if wide { r.t.resize(951.0, 669.0) } else { r.t.resize(669.0, 951.0) }; r.rest() }
-  r.go("tap docs.example.net\nwait 600\ntype draft\nwait 300")
+  r.go("tap More\nwait 600\ntap docs.example.net\nwait 600\ntype draft\nwait 300")
   for wide in [true, false] {
     turn(wide)
     debug_assert(r.shows("Cancel") && s.normal_search_field.text() == "draft" && s.normal_search_field.focused(), "wide \{wide}: the search")
@@ -918,8 +918,11 @@ test "family: the page turns to its search and back on the way, nothing laid out
     let field = r.state.normal_search_field
     let tag = "\{w}x\{h}, reduced \{still}"
     let tap = fn(name : String) { match r.at(name) { Some((x, y, w, h)) => r.t.tap(x + w / 2.0, y + h / 2.0); None => panic(tag + ": not there: " + name) } }
+    // (the page's address is in its menu: that is put up first, and at rest, before the name in it is pressed)
+    let menu = fn() { if !r.shows("Share") { r.press("More") } }
     let track = fn(name : String) -> Array[(Double, Double)] {
       let seen : Array[(Double, Double)] = []
+      if name != "Cancel" { menu() }
       tap(name)
       debug_assert(field.focused() == (name != "Cancel"), tag + ": the keyboard waits for the way")
       for _i in 0..<24 { r.t.frame(); seen.push(r.search_seen()) }
@@ -936,17 +939,19 @@ test "family: the page turns to its search and back on the way, nothing laid out
     debug_assert(if still { go[0].0 == 0.0 } else { go[0].0 > 0.4 && go[2].0 < go[0].0 && go[2].1 > go[0].1 }, "\{tag}: it goes at once: \{go[0].0}")
     debug_assert(go[8].0 < 0.02 && !r.shows("Cancel") && r.shows("More"), tag + ": it is there still")
     for name in ["docs.example.net", "Cancel"] {
+      if name != "Cancel" { menu() }
       let laid = mobile_audit::motion_laid(r.t, fn() { tap(name) }, frames=30)
       if mobile_audit::motion_fault(laid) is Some(f) { panic("\{tag}: \{name}: " + f) }
       r.rest()
     }
     mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label=tag)
     // Turned round on its way it is the same search, the field with it.
+    menu()
     tap("docs.example.net")
     let _ = mobile_audit::walk_on(r.t, 4)
     tap("Cancel")
     let _ = mobile_audit::walk_on(r.t, 2)
-    tap("docs.example.net")
+    tap("New Tab")
     r.rest()
     r.t.type_text("zan")
     r.rest()
@@ -962,6 +967,7 @@ test "family: the page turns to its search and back on the way, nothing laid out
     }
     for by in [("docs.example.net", "", "Cancel"), ("docs.example.net", "zan", "Cancel"), ("docs.example.net", "example", "Harbour walks"), ("maps.example.org", "", "Cancel")] {
       let (from, typed, out) = by
+      menu()
       tap(from)
       r.rest()
       if typed != "" { r.t.type_text(typed); r.rest() }
@@ -1183,7 +1189,7 @@ test "family: Back to Spaces on the incognito privacy shield leaves incognito, c
     state.shell_tab.set(0)
     r.rest()
     if from_search {
-      r.go("tap Search or enter website\nwait 400\ntype draft\nwait 300")
+      r.go("tap Search...\nwait 400\ntype draft\nwait 300")
     }
     // Enter incognito while capture exclusion is refused -> privacy shield blocks view.
     state.set_incognito(true)
@@ -1192,7 +1198,7 @@ test "family: Back to Spaces on the incognito privacy shield leaves incognito, c
     r.press("Back to Spaces")
     debug_assert(!state.is_incognito(), "Back to Spaces exited incognito")
     debug_assert(state.shell_tab.untracked() == 1 && state.surface() == mobile_core::MobileSurface::TabGrid, "Back to Spaces switched to Spaces (shell_tab=\{state.shell_tab.untracked()})")
-    debug_assert(r.shows("Spaces") && !r.shows("Cancel") && !r.shows("Search or enter website"), "Back to Spaces landed on Spaces without search overlay")
+    debug_assert(r.shows("Spaces") && !r.shows("Cancel") && !r.shows("Search..."), "Back to Spaces landed on Spaces without search overlay")
     t.dispose()
     assert_all_views_closed(t, "shield-back-to-spaces")
   }
@@ -1394,4 +1400,25 @@ test "family: disabling Sync while in flight and re-enabling clears stale Syncin
   debug_assert(s2.sync_ui_state() == mobile_core::SyncUiState::Synced(2000L), "restores previous Synced state")
   debug_assert(r2.shows("Up to date") && !r2.shows("Syncing"), "re-enabled Settings home shows Up to date, never stale Syncing")
   r2.t.dispose()
+}
+
+test "family: the menu's Back goes back in the page and ends the menu; a page with no address has no link to copy" {
+  let r = family_rig()
+  let nv = r.view()
+  r.t.browser_follows(nv.id(), "https://docs.example.net/second")
+  r.t.browser_page(nv.id(), title="Second", loading=false)
+  r.rest()
+  r.go("tap More\nwait 600")
+  r.press("Back")
+  let now = match r.state.manager.v.active_tab() { Some(t) => t.url; None => "" }
+  debug_assert(!r.shows("Copy Link") && r.shows("More") && now != "https://docs.example.net/second", "Back went back in the page and the menu is gone: \{now}")
+  r.t.dispose()
+  let r = family_rig(pages=0)
+  let blank = r.state.open_url("")
+  r.rest()
+  debug_assert(blank.url == "" && r.state.active_tab_id() == Some(blank.id), "a page of no address: \{blank.url}")
+  r.go("tap More\nwait 600")
+  r.press("Copy Link")
+  debug_assert(r.shows("Copy Link") && !r.shows("Link copied") && r.t.clipboard() == "", "its Copy Link is off: nothing copied, nothing said")
+  r.t.dispose()
 }

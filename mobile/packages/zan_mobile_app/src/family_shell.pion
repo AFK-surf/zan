@@ -26,6 +26,7 @@ struct FamilyState {
   undo : signals::Ref[Int]
   turns : signals::Ref[Bool]
   beside : signals::Signal[Bool]
+  fold : FamilyFold
   here : () -> String
   accent : () -> Int64
   dark : () -> Bool
@@ -46,10 +47,71 @@ fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) 
   let dark_now = family_look(root, fn() { dark() || app.is_incognito() })
   FamilyState::{
     app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
-    searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false),
+    searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false), fold: FamilyFold::new(),
     here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space(), dark_now()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
     hits_cache: signals::ref_new(None),
+  }
+}
+
+///| How far down a page is read on, in one go, before its bar folds, and how far back before it is whole again; and how
+///| far from its head a page must stand for the bar to fold at all: the bar's own height.
+let family_fold_down : Double = 24.0
+let family_fold_up : Double = 12.0
+let family_fold_from : Double = 92.0
+
+///| The reading bar folded to the site's name as the page is read on, and whole again as it is read back: by where the
+///| page's own scroll says it stands (`ui::BrowserScroll`) and by nothing else, so a page at rest moves nothing.
+struct FamilyFold {
+  folded : signals::Signal[Bool]
+  // (the page last heard of: whose it is, where it stood within what it scrolls, how tall its room was, a finger on it)
+  seen : signals::Ref[Option[(String, Double, Double, Bool)]]
+  // (how far it has gone the way it goes now; whether a finger's own move goes on, and how far its last step was: under
+  // 0 while no step of it is known)
+  travel : signals::Ref[Double]
+  dragged : signals::Ref[Bool]
+  step : signals::Ref[Double]
+}
+
+fn FamilyFold::new() -> FamilyFold {
+  FamilyFold::{ folded: signals::signal(false), seen: signals::ref_new(None), travel: signals::ref_new(0.0), dragged: signals::ref_new(false), step: signals::ref_new(0.0) }
+}
+
+///| Whole again, the move that folded it over. `anew`: for another page, what was heard of this one forgotten.
+fn FamilyFold::open(self : FamilyFold, anew~ : Bool = false) -> Unit {
+  self.travel.v = 0.0
+  self.dragged.v = false
+  if anew { self.seen.v = None }
+  if self.folded.untracked() { view::transition(fn() { self.folded.set(false) }) }
+}
+
+///| The page of tab `id` says where it stands; `reads`: whether it is the page read now, with nothing over it.
+///| A bounce past either end is no way gone (a height of `0` is one not known yet), nor is the word a page says as its
+///| own room changes with the bar. A finger's move goes on, the finger off, only as the page runs out one way and no
+///| faster: a page that stops, turns or leaps has ended it, and what it does next is its own script's. The one word a
+///| host says as the finger lifts, the page still where it was, is no stop: what the page runs on by comes after it,
+///| and where the finger's own pace was never heard, the first step of that only sets it.
+fn FamilyFold::scrolled(self : FamilyFold, id : String, at : ui::BrowserScroll, reads : Bool) -> Unit {
+  if !reads { return }
+  let most = if at.content_height > 0.0 { (at.content_height - at.viewport_height).max(0.0) } else { at.y }
+  let y = at.y.max(0.0).min(most)
+  let was = self.seen.v
+  self.seen.v = Some((id, y, at.viewport_height, at.dragging))
+  if at.y <= 0.0 { return self.open() }
+  let (last, held) = match was { Some((tab, last, tall, held)) if tab == id && tall == at.viewport_height => (last, held); _ => { self.travel.v = 0.0; self.dragged.v = at.dragging; self.step.v = -1.0; return } }
+  let dy = y - last
+  if held && !at.dragging && dy == 0.0 { return }
+  let paced = at.dragging || self.step.v >= 0.0
+  if at.dragging { if !self.dragged.v { self.travel.v = 0.0 }; self.dragged.v = true } else if dy == 0.0 || dy * self.travel.v < 0.0 || (paced && dy.abs() > self.step.v * 2.0 + 1.0) { self.dragged.v = false }
+  self.step.v = dy.abs()
+  if dy == 0.0 { return }
+  self.travel.v = (if dy * self.travel.v < 0.0 { 0.0 } else { self.travel.v }) + dy
+  let folded = self.folded.untracked()
+  // (down by 24 counted from under the bar's own height: the page's head is never what folds it)
+  if !folded && self.dragged.v && paced && self.travel.v.min(y - family_fold_from) >= family_fold_down {
+    view::transition(fn() { self.folded.set(true) })
+  } else if folded && self.travel.v <= -family_fold_up {
+    self.open()
   }
 }
 
@@ -290,7 +352,7 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
   let s = FamilyState::new(root, app, dark)
   let incognito_blocked = fn() { app.should_exclude_from_capture() && !shield_confirmed.get() }
   mobile_tokens::provide_preset(root, fn() {
-    mobile_tokens::MobilePreset::default().with_cta(.Ink).with_canvas(.OledBlack).with_dark((s.dark)()).with_brand((s.accent)())
+    mobile_tokens::MobilePreset::default().with_icons(.Invar({ ..mobile_tokens::IconVariant::default(), stroke: .Regular })).with_cta(.Ink).with_canvas(.OledBlack).with_dark((s.dark)()).with_brand((s.accent)())
   })
   root.reacts(s.dark, hostapi::set_dark)
   let _ = root.fill()
@@ -311,6 +373,12 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
     s.settle(at.1)
   }, at_start=false)
   root.reacts(fn() { family_ids(s.stack.entries(), fn(e) { e.key }) }, fn(keys) { s.left(keys, signals::untracked(split)) }, at_start=false)
+  // (the bar whole for another page, and under a search, a tray, a fault or Spaces; no scroll folds it there)
+  let reads = root.memo(fn() { ui::browser_scroll_supported() && app.shell_tab.get() == 0 && !s.on_search() && !s.tray.is_open() && app.active_banner_key() == "" })
+  app.page_scrolled.v = fn(id, at) { s.fold.scrolled(id, at, signals::untracked(fn() { reads() && app.active_tab_id() == Some(id) })) }
+  root.reacts(reads, fn(_on) { s.fold.open() }, at_start=false)
+  root.reacts(fn() { app.active_stage_key() }, fn(_key) { s.fold.open(anew=true) }, at_start=false)
+  root.owns(fn() { app.page_scrolled.v = fn(_id, _at) { } })
   root.reacts(fn() { app.undo_token() }, fn(token) { if s.undo.v != 0 && s.undo.v != token { s.toasts.hide() } }, at_start=false)
   root.switch_by(incognito_blocked, fn(host, blocked) {
     let _ = host.fill()
