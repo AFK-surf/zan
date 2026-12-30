@@ -95,12 +95,29 @@ assert_case() {
   local want_leak_long="${10:-false}" want_ui_win_pr="${11:-false}" want_updater_mac="${12:-auto}"
   local want_ui_mac_pr="${13:-false}" want_updater_win_sfx_pr="${14:-false}" want_mobile="${15:-false}"
   local want_browser_full="${16:-false}" want_run_extended_smoke="${17:-false}"
+  local want_updater_win_updater="${18:-auto}" want_updater_win_sync="${19:-auto}" want_sfx="${20:-auto}"
   if [[ "${want_updater_mac}" == "auto" ]]; then
     if [[ "${event}" == "push" || "${event}" == "workflow_dispatch" ]]; then want_updater_mac=true; else want_updater_mac=false; fi
   fi
   local want_updater_win="${want_updater}"
   if [[ "${want_updater}" == "linux" ]]; then want_updater=true; want_updater_win=false
   elif [[ "${want_updater}" == "windows" ]]; then want_updater=false; want_updater_win=true; fi
+  if [[ "${want_updater_win_updater}" == "auto" ]]; then want_updater_win_updater="${want_updater_win}"; fi
+  if [[ "${want_updater_win_sync}" == "auto" ]]; then
+    if [[ "${want_updater_win}" == "true" && ( "${event}" == "push" || "${event}" == "schedule" || "${event}" == "workflow_dispatch" ) ]]; then
+      want_updater_win_sync=true
+    else
+      want_updater_win_sync=false
+    fi
+  fi
+  if [[ "${want_updater_win}" == "true" && ( "${event}" == "push" || "${event}" == "schedule" || "${event}" == "workflow_dispatch" ) ]]; then
+    want_updater_win_updater=true
+    want_updater_win_sync=true
+  fi
+  if [[ "${want_sfx}" == "auto" ]]; then
+    if [[ "${event}" == "schedule" ]]; then want_sfx=false
+    else want_sfx="${want_updater_win}"; fi
+  fi
 
   local out_file="${WORK}/out.${PART}.txt"
   run_classifier "${event}" "${pr_base}" "${push_before}" "${head_sha}" "${out_file}"
@@ -114,10 +131,8 @@ assert_case() {
   done < "$out_file"
   [[ "$cold" == 1 ]] || fail "${name}: patch_cold missing, duplicated or malformed:
 $(<"$out_file")"
-  local want_sfx="${want_updater_win}"
-  [[ "$event" == "schedule" ]] && want_sfx=false
-  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nbrowser_full=%s\nrun_extended_smoke=%s\nleak_long=%s\nmobile=%s\n' \
-    "${want_updater}" "${want_updater_win}" "$want_sfx" "${want_updater_win_sfx_pr}" "${want_updater_mac}" \
+  printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_updater=%s\nupdater_win_sync=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nbrowser_full=%s\nrun_extended_smoke=%s\nleak_long=%s\nmobile=%s\n' \
+    "${want_updater}" "${want_updater_win}" "${want_updater_win_updater}" "${want_updater_win_sync}" "$want_sfx" "${want_updater_win_sfx_pr}" "${want_updater_mac}" \
     "${want_installer}" "${want_ui}" "${want_ui_mac_pr}" "${want_ui}" "${want_ui}" "${want_ui_win_pr}" \
     "${want_browser}" "${want_browser_full}" "${want_run_extended_smoke}" "${want_leak_long}" "${want_mobile}"
   [[ "${got}" == "${want}" ]] || fail "${name}: got:
@@ -130,15 +145,20 @@ ${want}"
 assert_flags() { # <label> <events_csv> <flags_space> <head_sha>
   local label="$1" events="$2" flags="$3" head_sha="$4"
   local u=false inst=false ui=false br=false bf=false es=false ll=false wp=false um=auto mp=false sp=false mob=false tok ev
+  local uwu=auto uws=auto sfx=auto
   for tok in ${flags}; do
     case "${tok}" in
       -) ;;
-      all) u=true inst=true ui=true br=true bf=true es=true ll=true wp=true um=true mp=true sp=true mob=true ;;
+      all) u=true inst=true ui=true br=true bf=true es=true ll=true wp=true um=true mp=true sp=true mob=true uwu=true uws=true sfx=true ;;
       -leak_long) ll=false ;;
       -mobile) mob=false ;;
       -browser_full) bf=false ;;
       -run_extended_smoke) es=false ;;
       updater) u=true ;; linux) u=linux ;; windows) u=windows ;;
+      sync) u=true uwu=false uws=true sfx=false ;;
+      updater_win_sync) uws=true ;;
+      updater_win_updater) uwu=true ;;
+      updater_win_sfx) sfx=true ;;
       installer) inst=true ;; ui) ui=true ;; browser) br=true ;; browser_full) bf=true ;; run_extended_smoke) es=true ;; leak_long) ll=true ;;
       ui_win_pr) wp=true ;; updater_mac) um=true ;; updater_mac=false) um=false ;;
       ui_mac_pr) mp=true ;; updater_win_sfx_pr) sp=true ;; mobile) mob=true ;;
@@ -148,9 +168,9 @@ assert_flags() { # <label> <events_csv> <flags_space> <head_sha>
   local IFS=,
   for ev in ${events}; do
     case "${ev}" in
-      pr) assert_case "${label}[pr]" pull_request "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" ;;
-      push) assert_case "${label}[push]" push "" "${BASE_SHA}" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" ;;
-      mg) assert_case "${label}[mg]" merge_group "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" ;;
+      pr) assert_case "${label}[pr]" pull_request "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" "$uwu" "$uws" "$sfx" ;;
+      push) assert_case "${label}[push]" push "" "${BASE_SHA}" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" "$uwu" "$uws" "$sfx" ;;
+      mg) assert_case "${label}[mg]" merge_group "${BASE_SHA}" "" "${head_sha}" "$u" "$inst" "$ui" "$br" "$ll" "$wp" "$um" "$mp" "$sp" "$mob" "$bf" "$es" "$uwu" "$uws" "$sfx" ;;
       *) fail "unknown event '${ev}' in ${label}" ;;
     esac
   done
@@ -185,10 +205,14 @@ updater-mac-platform-test  | mg        | updater installer ui updater_mac       
 updater-client-no-ui       | push      | updater installer                                | updater/pion/src/machine_client.pion
 updater-res                | push      | updater installer                                | updater/pion/res/updater.rc
 installer-no-ui            | pr        | updater installer                                | installer/ui/src/main.pion
-sync-pion                  | pr,push   | updater mobile                                   | sync/pion/src/main.pion sync/pion/core/src/merge.pion
-sync-pion-core-only        | pr,push,mg| updater mobile                                   | sync/pion/core/src/schema.pion
-sync-pion-cli-only         | pr,push,mg| updater                                          | sync/pion/cli/src/main.pion
+sync-pion                  | pr,mg,push| sync mobile                                      | sync/pion/src/main.pion sync/pion/core/src/merge.pion
+sync-pion-core-only        | pr,push,mg| sync mobile                                      | sync/pion/core/src/schema.pion
+sync-pion-cli-only         | pr,push,mg| sync                                             | sync/pion/cli/src/main.pion
+sync-and-updater-mixed     | pr,mg,push| updater updater_win_updater updater_win_sync updater_win_sfx installer updater_mac | sync/pion/src/main.pion updater/pion/src/manifest.pion
+sync-and-ui-mixed          | pr,mg     | sync ui browser                                  | sync/pion/src/main.pion ui/packages/zan_shell/src/sidebar.pion
+sync-and-deps-mixed        | pr,mg,push| all -mobile                                      | sync/pion/src/main.pion ui/deps.env
 release-native-host-check  | pr,push   | linux ui browser                                 | scripts/release/native-host-check.mjs
+win-pion-env-ps1           | pr,mg,push| updater updater_win_updater updater_win_sync updater_win_sfx installer | scripts/release/win-pion-env.ps1
 win-pion-build             | push      | updater installer                                | scripts/release/win-pion-build.mjs
 release-drill-py           | pr        | updater installer                                | scripts/release/adr010_real_upgrade_drill.py
 release-zan-ico            | push      | updater installer                                | scripts/release/zan.ico
@@ -389,16 +413,16 @@ REPO="${FIXTURE}"
 # Unreachable/missing push before SHA, schedule crons, workflow_dispatch
 HEAD="$(commit_paths docs/only.md)"
 for before in "" "0000000000000000000000000000000000000000" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"; do
-  assert_case "push-main-bad-before-${before:-empty}" push "" "${before}" "${HEAD}" true true true true true true auto true true true true true
+  assert_case "push-main-bad-before-${before:-empty}" push "" "${before}" "${HEAD}" true true true true true true auto true true true true true true true true
 done
 assert_case "schedule-cache-jobs" schedule "" "" "${HEAD}" windows true true false false false
 SCHEDULE_CRON="17 */4 * * *" assert_case "schedule-cache-cron" schedule "" "" "${HEAD}" windows true true false false false
 out_patrol="${WORK}/out.${PART}.patrol.txt"
 SCHEDULE_CRON="47 */4 * * *" run_classifier schedule "" "" "${HEAD}" "${out_patrol}"
-want_patrol=$'updater=false\nupdater_win=false\nupdater_win_sfx=false\nupdater_win_sfx_pr=false\nupdater_mac=false\ninstaller=false\nui_mac=true\nui_mac_pr=false\nui_offline=false\nui_win=true\nui_win_pr=false\nbrowser=true\nbrowser_full=false\nrun_extended_smoke=false\nleak_long=true\npatch_cold=false\nmobile=false'
+want_patrol=$'updater=false\nupdater_win=false\nupdater_win_updater=false\nupdater_win_sync=false\nupdater_win_sfx=false\nupdater_win_sfx_pr=false\nupdater_mac=false\ninstaller=false\nui_mac=true\nui_mac_pr=false\nui_offline=false\nui_win=true\nui_win_pr=false\nbrowser=true\nbrowser_full=false\nrun_extended_smoke=false\nleak_long=true\npatch_cold=false\nmobile=false'
 [[ "$(cat "${out_patrol}")" == "${want_patrol}" ]] || fail "schedule-full-patrol mismatch: $(cat "${out_patrol}")"
 PASS_COUNT=$((PASS_COUNT + 1))
-assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true true auto true true true true true
+assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true true auto true true true true true true true true
 
 # leak_long: LEAK_LONG_PATHS vs neighbours, special chars, sealed stream, rename, missing/failing verify-native-ui.sh
 for LISTED in ui/packages/zan_shell/pion.toml ui/packages/zan_shell/pion.lock ui/packages/shell_ui/pion.toml \
@@ -721,8 +745,8 @@ assert_case "merge-group-ui" merge_group "${BASE_SHA}" "" "${HEAD}" false false 
 HEAD="$(commit_paths updater/pion/src/update_command.pion)"
 SECOND_PR="$(PARENT="${HEAD}" commit_paths ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "merge-group-two-prs-add-up" merge_group "${BASE_SHA}" "" "${SECOND_PR}" true true true true false false true
-assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true true true true true true true true
-assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true true true true true true true true
+assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true true true true true true true true true true true
+assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true true true true true true true true true true true
 HEAD="$(commit_paths docs/queued.md)"
 OUT_FILE="${WORK}/out.${PART}.txt"
 : > "${OUT_FILE}"
@@ -1048,12 +1072,16 @@ python3 -I -B - "${JUDGE}" <<'PY'
 import contextlib, io, json, os, runpy, subprocess, sys
 judge = sys.argv[1]
 JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "patch-cold-check", "mobile")
-FALSE = {k: "false" for k in ("updater", "updater_win", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "browser_full", "run_extended_smoke", "leak_long", "patch_cold", "mobile")}
+FALSE = {k: "false" for k in ("updater", "updater_win", "updater_win_updater", "updater_win_sync", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "browser_full", "run_extended_smoke", "leak_long", "patch_cold", "mobile")}
 DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win_sfx", "win-installer-smoke": "installer", "native-ui": "ui_mac",
        "native-ui-offline": "ui_offline", "native-ui-win": "ui_win", "browser-mac": "browser", "browser-win": "browser", "patch-cold-check": "patch_cold", "mobile": "mobile"}
 
 def needs(outputs=None, changes="success", only_job="", **results):
-    outputs = {**FALSE, **(outputs or {})}
+    raw = outputs or {}
+    outputs = {**FALSE, **raw}
+    if outputs.get("updater_win") == "true" and "updater_win_updater" not in raw and "updater_win_sync" not in raw:
+        outputs["updater_win_updater"] = "true"
+        outputs["updater_win_sync"] = "true"
     if only_job: outputs["only_job"] = only_job
     n = {"changes": {"result": changes, "outputs": outputs if changes == "success" else {}}}
     for job in JOBS:
@@ -1107,7 +1135,10 @@ for label, event, draft, cron, outputs, only_job, due in (
     ("UI non-Win PR", "pull_request", "false", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline"}),
     ("UI Win PR", "pull_request", "false", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "ui_win_pr": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui-win"}),
     ("UI Mac PR", "pull_request", "false", "", {"ui_mac": "true", "ui_mac_pr": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui"}),
-    ("SFX PR", "pull_request", "false", "", {"updater": "true", "updater_win": "true", "updater_win_sfx": "true", "updater_win_sfx_pr": "true", "installer": "true"}, "", {"updater", "updater-win", "updater-win-sfx"}),
+    ("SFX PR", "pull_request", "false", "", {"updater": "true", "updater_win": "true", "updater_win_updater": "true", "updater_win_sync": "false", "updater_win_sfx": "true", "updater_win_sfx_pr": "true", "installer": "true"}, "", {"updater", "updater-win", "updater-win-sfx"}),
+    ("PR sync-only", "pull_request", "false", "", {"updater": "true", "updater_win": "true", "updater_win_updater": "false", "updater_win_sync": "true", "updater_win_sfx": "false", "mobile": "true"}, "", {"updater", "updater-win", "mobile"}),
+    ("merge_group sync-only", "merge_group", "", "", {"updater": "true", "updater_win": "true", "updater_win_updater": "false", "updater_win_sync": "true", "updater_win_sfx": "false", "mobile": "true"}, "", {"updater", "updater-win", "mobile"}),
+    ("PR updater-only", "pull_request", "false", "", {"updater": "true", "updater_win": "true", "updater_win_updater": "true", "updater_win_sync": "false", "updater_win_sfx": "true", "installer": "true"}, "", {"updater", "updater-win"}),
     ("Mobile-only PR", "pull_request", "false", "", {"mobile": "true"}, "", {"mobile"}),
     ("Mobile-only merge_group", "merge_group", "", "", {"mobile": "true"}, "", {"mobile"}),
     ("Mobile-only push", "push", "", "", {"mobile": "true"}, "", {"mobile"}),
@@ -1147,6 +1178,12 @@ cases.extend([
     ("PR ui_win_pr without ui_win", needs({"ui_win_pr": "true"}), {"event": "pull_request"}, 1),
     ("PR ui_mac_pr without ui_mac", needs({"ui_mac_pr": "true"}), {"event": "pull_request"}, 1),
     ("PR sfx_pr without sfx", needs({"updater_win_sfx_pr": "true"}), {"event": "pull_request"}, 1),
+    ("PR updater_win_updater without updater_win", needs({"updater_win_updater": "true"}), {"event": "pull_request"}, 1),
+    ("PR updater_win_sync without updater_win", needs({"updater_win_sync": "true"}), {"event": "pull_request"}, 1),
+    ("PR updater_win with neither half", needs({"updater_win": "true", "updater_win_updater": "false", "updater_win_sync": "false"}), {"event": "pull_request"}, 1),
+    ("push updater_win with only sync", needs({"updater_win": "true", "updater_win_updater": "false", "updater_win_sync": "true"}), {"event": "push"}, 1),
+    ("push updater_win with only updater", needs({"updater_win": "true", "updater_win_updater": "true", "updater_win_sync": "false"}), {"event": "push"}, 1),
+    ("schedule updater_win with only updater", needs({"updater_win": "true", "updater_win_updater": "true", "updater_win_sync": "false"}), {"event": "schedule", "schedule_cron": "17 */4 * * *"}, 1),
     ("empty dispatch", needs(), {"event": "workflow_dispatch"}, 1),
     ("dispatch unknown only_job", needs(ALL, only_job="nonexistent"), {"event": "workflow_dispatch"}, 1),
     ("PR with only_job", needs(ALL, only_job="native-ui-win"), {"event": "pull_request"}, 1),
@@ -1244,7 +1281,10 @@ def check(label, head, want, mq="default", recent="default", succeeded=writers, 
                EVENT_NAME=event, PUSH_BEFORE_SHA=base, REPO_DIR=repo, GITHUB_OUTPUT="")
     if cli:
         output = subprocess.check_output(["bash", script], env=env, text=True, stderr=subprocess.PIPE)
-        active = {k for k, v in (line.split("=") for line in output.splitlines()) if v == "true"}
+        parsed = dict(line.split("=") for line in output.splitlines())
+        if parsed.get("updater_win_updater") != parsed.get("updater_win") or parsed.get("updater_win_sync") != parsed.get("updater_win"):
+            sys.exit(f"{label}: push/schedule must keep updater_win_updater and updater_win_sync aligned with updater_win: {parsed}")
+        active = {k for k, v in parsed.items() if v == "true" and k not in ("updater_win_updater", "updater_win_sync")}
     else:
         groups = scheduled if event == "schedule" else verified
         sys.argv = [helper, *(["--schedule"] if event == "schedule" else []), head, *sorted(groups)]

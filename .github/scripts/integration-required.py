@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "browser_full", "run_extended_smoke", "leak_long", "patch_cold", "mobile")
+OUTPUTS = ("updater", "updater_win", "updater_win_updater", "updater_win_sync", "updater_win_sfx", "updater_win_sfx_pr", "updater_mac", "installer", "ui_mac", "ui_mac_pr", "ui_offline", "ui_win", "ui_win_pr", "browser", "browser_full", "run_extended_smoke", "leak_long", "patch_cold", "mobile")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(name, output, *excluded, pr_output=None, only_aliases=()):
@@ -109,6 +109,14 @@ def judge(needs, event, schedule_cron=""):
         bad("changes: ui_win_pr=true requires ui_win=true")
     if outputs.get("updater_win_sfx_pr") and not outputs.get("updater_win_sfx"):
         bad("changes: updater_win_sfx_pr=true requires updater_win_sfx=true")
+    if outputs.get("updater_win_updater") and not outputs.get("updater_win"):
+        bad("changes: updater_win_updater=true requires updater_win=true")
+    if outputs.get("updater_win_sync") and not outputs.get("updater_win"):
+        bad("changes: updater_win_sync=true requires updater_win=true")
+    if outputs.get("updater_win") and not (outputs.get("updater_win_updater") or outputs.get("updater_win_sync")):
+        bad("changes: updater_win=true requires updater_win_updater=true or updater_win_sync=true")
+    if event in ("push", "schedule") and outputs.get("updater_win") and not (outputs.get("updater_win_updater") and outputs.get("updater_win_sync")):
+        bad(f"changes: {event} with updater_win=true requires both updater_win_updater=true and updater_win_sync=true")
     if event == "workflow_dispatch" and not all(outputs.values()):
         bad("workflow_dispatch must select the full matrix")
     if not ok:
