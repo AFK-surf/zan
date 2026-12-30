@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   ALLOWED_CI_WORKFLOW_PATH,
+  EXTENDED_SMOKE_STEP_NAME,
   REQUIRED_EXTENDED_SMOKE_JOBS,
   decodeLatestJsonEngineVersion,
   evaluateExtendedSmokeRun,
@@ -25,9 +26,44 @@ function encodeSignedLatest(manifestObj, overrides = {}) {
   });
 }
 
+function makeExtendedSmokeStep(overrides = {}) {
+  return {
+    name: EXTENDED_SMOKE_STEP_NAME,
+    status: "completed",
+    conclusion: "success",
+    ...overrides,
+  };
+}
+
 function makeAllGreenJobs(extraJobs = []) {
   return [
-    ...REQUIRED_EXTENDED_SMOKE_JOBS.map((name) => ({ name, status: "completed", conclusion: "success" })),
+    ...REQUIRED_EXTENDED_SMOKE_JOBS.map((name) => {
+      if (name === "Browser darwin-arm64 / desktop" || name === "Browser win32-x64 / desktop") {
+        return {
+          name,
+          status: "completed",
+          conclusion: "success",
+          steps: [
+            { name: "Run browser suites", status: "completed", conclusion: "success" },
+            makeExtendedSmokeStep(),
+          ],
+        };
+      }
+      return { name, status: "completed", conclusion: "success" };
+    }),
+    { name: "Mobile iOS (Simulator)", status: "completed", conclusion: "skipped" },
+    ...extraJobs,
+  ];
+}
+
+function makeLegacyAllGreenJobs(extraJobs = []) {
+  return [
+    { name: "Browser darwin-arm64 / desktop", status: "completed", conclusion: "success" },
+    { name: "Browser darwin-arm64 / extended_smoke", status: "completed", conclusion: "success" },
+    { name: "Browser win32-x64 / desktop", status: "completed", conclusion: "success" },
+    { name: "Browser win32-x64 / desktop-layout", status: "completed", conclusion: "success" },
+    { name: "Browser win32-x64 / extended_smoke", status: "completed", conclusion: "success" },
+    { name: "Integration Required", status: "completed", conclusion: "success" },
     { name: "Mobile iOS (Simulator)", status: "completed", conclusion: "skipped" },
     ...extraJobs,
   ];
@@ -155,7 +191,7 @@ describe("verify-extended-smoke-gate", () => {
     assert.equal(ghCalled, false);
   });
 
-  it("passes when engineVersion changed and full CI run (CI or CI (Native UI & Updater)) succeeded with all 6 required jobs green and 0 non-success/skipped jobs", async () => {
+  it("passes when engineVersion changed and full CI run (CI or CI (Native UI & Updater)) succeeded with all 4 required jobs, dual-platform Extended desktop smoke steps, and 0 non-success/skipped jobs", async () => {
     for (const workflowName of ["CI", "CI (Native UI & Updater)"]) {
       const res = await verifyExtendedSmokeGate(
         {
@@ -172,7 +208,22 @@ describe("verify-extended-smoke-gate", () => {
       assert.equal(res.workflowName, workflowName);
       assert.equal(res.headSha, HEAD_SHA);
       assert.equal(res.totalJobs, REQUIRED_EXTENDED_SMOKE_JOBS.length + 1);
+      assert.equal(res.extendedSmokeChecks["darwin-arm64"].mode, "step");
+      assert.equal(res.extendedSmokeChecks["win32-x64"].mode, "step");
     }
+
+    const legacyRes = await verifyExtendedSmokeGate(
+      {
+        liveEngineVersion: LIVE_ENGINE,
+        candidateEngineVersion: NEXT_ENGINE,
+        extendedSmokeRunId: "888001",
+        expectedHeadSha: HEAD_SHA,
+      },
+      { run: makeGhRunner({ jobs: makeLegacyAllGreenJobs() }) },
+    );
+    assert.equal(legacyRes.passed, true);
+    assert.equal(legacyRes.extendedSmokeChecks["darwin-arm64"].mode, "legacy_job");
+    assert.equal(legacyRes.extendedSmokeChecks["win32-x64"].mode, "legacy_job");
 
     const logs = [];
     const code = await main(
@@ -186,6 +237,113 @@ describe("verify-extended-smoke-gate", () => {
     );
     assert.equal(code, 0);
     assert.match(logs[0], /EXTENDED_SMOKE_GATE_OK/);
+  });
+
+  it("rejects desktop=success when Extended desktop smoke step is missing, skipped, failed, cancelled, incomplete, duplicated, or ambiguous with legacy job", async () => {
+    for (const platformJob of ["Browser darwin-arm64 / desktop", "Browser win32-x64 / desktop"]) {
+      // Missing step (ordinary run_extended_smoke=false run)
+      const missingStep = makeAllGreenJobs().map((j) =>
+        j.name === platformJob
+          ? { ...j, steps: [{ name: "Run browser suites", status: "completed", conclusion: "success" }] }
+          : j,
+      );
+      await assert.rejects(
+        () =>
+          verifyExtendedSmokeGate(
+            {
+              liveEngineVersion: LIVE_ENGINE,
+              candidateEngineVersion: NEXT_ENGINE,
+              extendedSmokeRunId: "888001",
+              expectedHeadSha: HEAD_SHA,
+            },
+            { run: makeGhRunner({ jobs: missingStep }) },
+          ),
+        new RegExp(`required step "${EXTENDED_SMOKE_STEP_NAME}" in "${platformJob}" is missing`),
+      );
+
+      // No steps array at all
+      const noSteps = makeAllGreenJobs().map((j) =>
+        j.name === platformJob ? { name: j.name, status: j.status, conclusion: j.conclusion } : j,
+      );
+      await assert.rejects(
+        () =>
+          verifyExtendedSmokeGate(
+            {
+              liveEngineVersion: LIVE_ENGINE,
+              candidateEngineVersion: NEXT_ENGINE,
+              extendedSmokeRunId: "888001",
+              expectedHeadSha: HEAD_SHA,
+            },
+            { run: makeGhRunner({ jobs: noSteps }) },
+          ),
+        new RegExp(`required step "${EXTENDED_SMOKE_STEP_NAME}" in "${platformJob}" is missing`),
+      );
+
+      // Bad step conclusion/status
+      for (const [label, stepOverride, errRe] of [
+        ["skipped", { conclusion: "skipped" }, /conclusion=skipped/],
+        ["failure", { conclusion: "failure" }, /conclusion=failure/],
+        ["cancelled", { conclusion: "cancelled" }, /conclusion=cancelled/],
+        ["in_progress", { status: "in_progress", conclusion: null }, /status=in_progress/],
+        ["missing status", { status: undefined, conclusion: "success" }, /status=null/],
+      ]) {
+        const badStepJobs = makeAllGreenJobs().map((j) =>
+          j.name === platformJob
+            ? { ...j, steps: [{ name: "Run browser suites", status: "completed", conclusion: "success" }, makeExtendedSmokeStep(stepOverride)] }
+            : j,
+        );
+        await assert.rejects(
+          () =>
+            verifyExtendedSmokeGate(
+              {
+                liveEngineVersion: LIVE_ENGINE,
+                candidateEngineVersion: NEXT_ENGINE,
+                extendedSmokeRunId: "888001",
+                expectedHeadSha: HEAD_SHA,
+              },
+              { run: makeGhRunner({ jobs: badStepJobs }) },
+            ),
+          errRe,
+          `${platformJob} ${label}`,
+        );
+      }
+
+      // Duplicate step
+      const dupStepJobs = makeAllGreenJobs().map((j) =>
+        j.name === platformJob ? { ...j, steps: [...j.steps, makeExtendedSmokeStep()] } : j,
+      );
+      await assert.rejects(
+        () =>
+          verifyExtendedSmokeGate(
+            {
+              liveEngineVersion: LIVE_ENGINE,
+              candidateEngineVersion: NEXT_ENGINE,
+              extendedSmokeRunId: "888001",
+              expectedHeadSha: HEAD_SHA,
+            },
+            { run: makeGhRunner({ jobs: dupStepJobs }) },
+          ),
+        /appeared 2 times/,
+      );
+    }
+
+    // Ambiguous: both in-job step and legacy standalone job
+    const ambiguousJobs = makeAllGreenJobs([
+      { name: "Browser win32-x64 / extended_smoke", status: "completed", conclusion: "success" },
+    ]);
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888001",
+            expectedHeadSha: HEAD_SHA,
+          },
+          { run: makeGhRunner({ jobs: ambiguousJobs }) },
+        ),
+      /ambiguous extended smoke evidence for win32-x64/,
+    );
   });
 
   it("rejects counterexample 1: cancelled overall run where 4/4 browser jobs are green but Mobile is cancelled and Integration Required failed", async () => {
@@ -212,8 +370,8 @@ describe("verify-extended-smoke-gate", () => {
     );
   });
 
-  it("rejects counterexample 2: win32-x64 / extended_smoke skipped even if overall run succeeded", async () => {
-    const jobs = makeAllGreenJobs().map((j) =>
+  it("rejects counterexample 2: legacy win32-x64 / extended_smoke skipped even if overall run succeeded", async () => {
+    const jobs = makeLegacyAllGreenJobs().map((j) =>
       j.name === "Browser win32-x64 / extended_smoke" ? { ...j, conclusion: "skipped" } : j,
     );
     await assert.rejects(

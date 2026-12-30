@@ -2779,11 +2779,19 @@ describe("release-cut publish and freeze parsing", () => {
       run_attempt: 1,
     };
     const greenJobs = [
-      { name: "Browser darwin-arm64 / desktop", status: "completed", conclusion: "success" },
-      { name: "Browser darwin-arm64 / extended_smoke", status: "completed", conclusion: "success" },
-      { name: "Browser win32-x64 / desktop", status: "completed", conclusion: "success" },
+      {
+        name: "Browser darwin-arm64 / desktop",
+        status: "completed",
+        conclusion: "success",
+        steps: [{ name: "Extended desktop smoke", status: "completed", conclusion: "success" }],
+      },
+      {
+        name: "Browser win32-x64 / desktop",
+        status: "completed",
+        conclusion: "success",
+        steps: [{ name: "Extended desktop smoke", status: "completed", conclusion: "success" }],
+      },
       { name: "Browser win32-x64 / desktop-layout", status: "completed", conclusion: "success" },
-      { name: "Browser win32-x64 / extended_smoke", status: "completed", conclusion: "success" },
       { name: "Integration Required", status: "completed", conclusion: "success" },
       { name: "Mobile iOS (Simulator)", status: "completed", conclusion: "skipped" },
     ];
