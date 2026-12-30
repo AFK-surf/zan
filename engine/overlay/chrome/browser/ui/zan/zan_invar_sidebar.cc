@@ -1214,7 +1214,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
-  snapshot_coalesce_timer_.Stop();
+  ClearPendingSnapshot();
   StopAutoArchiveTimers();
   collapse_subscription_ = {};
   window_group_subscription_ = {};
@@ -3902,7 +3902,8 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
   // Requesting native focus can synchronously open a different root.
   if (!is_current())
     return;
-  auto snap = BuildSnapshot();
+  std::vector<std::pair<uintptr_t, uint8_t>> live_audio_bits;
+  auto snap = BuildSnapshot(&live_audio_bits);
   if (!is_current())
     return;
   event.Set("restoreFocus", restore && owns_window() &&
@@ -3913,7 +3914,7 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
     ++snapshot_counters_.encodes;
   }
   if (json && surface_id_ > 0 && loader->is_loaded()) {
-    snapshot_gate_.InvalidateLastPushed();
+    snapshot_gate_.InvalidateLastPushed(); CommitTabAudioBaseline(live_audio_bits);
     ++snapshot_counters_.direct_pushes;
     loader->push_snapshot()(surface_id_, json->data(),
                             static_cast<uint32_t>(json->size()));
@@ -3937,15 +3938,13 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
     bool open,
     int seq) {
   StopOmniboxSession();
-  snapshot_coalesce_timer_.Stop();
-  snapshot_gate_.ClearPending();
-  base::DictValue snap = BuildSnapshot();
+  ClearPendingSnapshot();
+  std::vector<std::pair<uintptr_t, uint8_t>> live_audio_bits;
+  base::DictValue snap = BuildSnapshot(&live_audio_bits);
   SyncTopToolbar(snap);
   if (surface_id_ > 0 && SurfaceLoader()->is_loaded()) {
     std::optional<std::string> encoded = base::WriteJson(snap);
-    if (encoded) {
-      ++snapshot_counters_.encodes;
-    }
+    if (encoded) { ++snapshot_counters_.encodes; CommitTabAudioBaseline(live_audio_bits); }
     if (encoded && snapshot_gate_.ShouldPush(*encoded)) {
       snapshot_coalesce_policy_.RecordPush(
           base::TimeTicks::Now().since_origin().InMilliseconds());
@@ -4163,8 +4162,7 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
 }
 
 void ZanInvarSidebar::PushSnapshot() {
-  snapshot_coalesce_timer_.Stop();
-  snapshot_gate_.ClearPending();
+  ClearPendingSnapshot();
   // (inside a batch: one push at its end, HandleTabBatch)
   if (snapshot_batch_.Hold()) {
     ++snapshot_counters_.held;
@@ -4174,13 +4172,14 @@ void ZanInvarSidebar::PushSnapshot() {
     return;
   }
   ++snapshot_counters_.push_builds;
-  base::DictValue snap = BuildSnapshot();
+  std::vector<std::pair<uintptr_t, uint8_t>> live_audio_bits;
+  base::DictValue snap = BuildSnapshot(&live_audio_bits);
   SyncTopToolbar(snap);
   std::optional<std::string> encoded = base::WriteJson(snap);
   if (!encoded) {
     return;
   }
-  ++snapshot_counters_.encodes;
+  ++snapshot_counters_.encodes; CommitTabAudioBaseline(live_audio_bits);
   if (!snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
@@ -4562,14 +4561,7 @@ void ZanInvarSidebar::ShowToastIfActive(const std::string& message,
   }
 }
 
-void ZanInvarSidebar::ScheduleCoalescedSnapshot() {
-  if (snapshot_gate_.RequestCoalesced()) {
-    snapshot_coalesce_timer_.Start(
-        FROM_HERE, base::Milliseconds(kSidebarSnapshotCoalesceWindowMs),
-        base::BindOnce(&ZanInvarSidebar::PushSnapshot,
-                       weak_factory_.GetWeakPtr()));
-  }
-}
+void ZanInvarSidebar::ScheduleCoalescedSnapshot() { ScheduleCoalescedSnapshotWithTier(SidebarSnapshotCoalesceTier::kFast); }
 
 void ZanInvarSidebar::OnTabStripModelChanged(
     TabStripModel* tab_strip_model,
@@ -4757,6 +4749,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     const auto* replace = change.GetReplace();
     if (replace->old_contents) {
       ForgetFaviconSource(replace->old_contents);
+      tab_audio_bits_.erase(reinterpret_cast<uintptr_t>(replace->old_contents.get()));
       if (replace->new_contents && replace->new_contents->GetBrowserContext() ==
                                        replace->old_contents->GetBrowserContext()) {
         const int old_id =
@@ -4979,38 +4972,41 @@ void ZanInvarSidebar::OnTabStripModelChanged(
 
 void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
                                      TabChangeType change_type) {
+  bool audio_changed = false, fast_visible = !tab || !observed_model_;
   if (tab) {
-    const auto kind = change_type == TabChangeType::kLoadingOnly
-                          ? SidebarTabChangeKind::kLoadingOnly
-                          : SidebarTabChangeKind::kAll;
-    if (ShouldSyncFaviconAndMediaOnTabChange(kind)) {
-      SyncTabFavicon(tab->GetContents(), GetFaviconScopeKey());
-      EnsureTabMediaSessionObserved(tab->GetContents());
+    content::WebContents* wc = tab->GetContents();
+    if (ShouldSyncFaviconAndMediaOnTabChange(
+            change_type == TabChangeType::kLoadingOnly
+                ? SidebarTabChangeKind::kLoadingOnly
+                : SidebarTabChangeKind::kAll)) {
+      SyncTabFavicon(wc, GetFaviconScopeKey());
+      EnsureTabMediaSessionObserved(wc);
     }
     KeepPinCurrent(tab);
+    if (wc) audio_changed = RecordTabAudioChanged(wc, wc->IsCurrentlyAudible(), wc->IsAudioMuted());
+    if (!fast_visible) {
+      fast_visible = !wc || wc == observed_model_->GetActiveWebContents();
+      if (!fast_visible) {
+        const int act = observed_model_->active_index();
+        if (const auto sp = act != TabStripModel::kNoTab ? observed_model_->GetSplitForTab(act) : std::nullopt) {
+          const int idx = observed_model_->GetIndexOfWebContents(wc);
+          fast_visible = idx == TabStripModel::kNoTab || observed_model_->GetSplitForTab(idx) == sp;
+        }
+      }
+    }
   }
-  ScheduleCoalescedSnapshot();
+  ScheduleCoalescedSnapshotWithTier(ClassifyTabChangeCoalesceTier(fast_visible, audio_changed, snapshot_batch_.depth > 0));
 }
 
-void ZanInvarSidebar::EnsureTabMediaSessionObserved(
-    content::WebContents* wc) {
-  if (!wc) {
-    return;
-  }
+void ZanInvarSidebar::EnsureTabMediaSessionObserved(content::WebContents* wc) {
+  if (!wc) return;
   const uintptr_t key = reinterpret_cast<uintptr_t>(wc);
-  if (tab_media_observers_.contains(key)) {
-    return;
-  }
-  if (auto* session = content::MediaSession::GetIfExists(wc)) {
-    tab_media_observers_.emplace(
-        key,
-        std::make_unique<TabMediaSessionObserver>(wc, this, key, session));
-  }
+  if (tab_media_observers_.contains(key)) return;
+  if (auto* session = content::MediaSession::GetIfExists(wc))
+    tab_media_observers_.emplace(key, std::make_unique<TabMediaSessionObserver>(wc, this, key, session));
 }
 
-void ZanInvarSidebar::RemoveTabMediaSessionObserver(uintptr_t key) {
-  tab_media_observers_.erase(key);
-}
+void ZanInvarSidebar::RemoveTabMediaSessionObserver(uintptr_t key) { tab_media_observers_.erase(key); tab_audio_bits_.erase(key); }
 
 #if CHROME_VERSION_MAJOR >= 160
 void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle tab_handle) {
@@ -10596,6 +10592,7 @@ bool IsHostDark(BrowserView* bv) {
 }  // namespace
 
 base::DictValue ZanInvarSidebar::BuildSnapshot() const {
+  auto out_audio_bits = std::exchange(audio_baseline_capture_, std::nullopt);
   ++snapshot_counters_.builds;
   base::DictValue snap;
   const std::string active_profile_id = GetActiveProfileId();
@@ -11160,6 +11157,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           entry.Set("spaceId", active_space_id_);
         }
         PopulateTabMeta(wc, entry);
+        if (out_audio_bits) out_audio_bits->emplace_back(reinterpret_cast<uintptr_t>(wc), PackTabAudioBits(wc->IsCurrentlyAudible(), wc->IsAudioMuted()));
         std::string effective_url = url;
         bool effective_back = chrome::CanGoBack(wc);
         bool effective_fwd = chrome::CanGoForward(wc);
@@ -11268,6 +11266,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     snap.Set("activeBoostHost", std::string());
     snap.Set("boostZapActive", false);
   }
+  if (out_audio_bits) audio_baseline_capture_ = std::move(out_audio_bits);
   return snap;
 }
 
@@ -11318,7 +11317,6 @@ void ZanInvarSidebar::DetachSurface() {
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
-  snapshot_coalesce_timer_.Stop();
   startup_update_refresh_timer_.Stop();
   update_status_poll_timer_.Stop();
   StopAutoArchiveTimers();
