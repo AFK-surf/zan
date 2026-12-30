@@ -50,6 +50,7 @@ fn family_settings(v : view::View, s : FamilyState) -> Unit {
     family_group(page, fn(g) {
       family_push_row(g, "Search Engine", value=fn() { settings().search_engine.label() }, on_push=fn() { s.stack.push("engines", .SearchEngines) })
       family_push_row(g, "Open To", value=fn() { family_open_to_label(settings().open_to) }, on_push=fn() { s.stack.push("open-to", .OpenTo) })
+      family_push_row(g, "Style", value=fn() { family_style_label(settings().ui_style) }, on_push=fn() { s.stack.push("style", .Style) })
       family_push_row(g, "Archive", value=fn() { "\{s.app.archived_count()}" }, on_push=fn() { s.stack.push("archive", .Archive) })
       family_push_row(g, "Sync", value=fn() { family_sync_summary(s.app) }, on_push=fn() { s.stack.push("sync", .Sync) })
     })

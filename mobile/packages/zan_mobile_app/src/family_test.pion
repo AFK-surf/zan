@@ -1056,7 +1056,7 @@ test "family: one setting picked while the saved ones are read changes that one 
           _ => mobile_core::MobileSettings::{ ..was, archive_after: .Hours24 }
         }
       }
-      let disk = mobile_core::MobileSettings::{ open_to: .Spaces, search_engine: .DuckDuckGo, archive_after: .Never, sync_feature_enabled: true }
+      let disk = mobile_core::MobileSettings::{ open_to: .Spaces, search_engine: .DuckDuckGo, archive_after: .Never, sync_feature_enabled: true, ui_style: .Family }
       let seed = mobile_core::MobileSpaceStore::new()
       seed.tabs.settings = if same { picked(disk) } else { disk }
       s.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))

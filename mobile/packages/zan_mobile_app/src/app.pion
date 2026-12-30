@@ -1380,6 +1380,10 @@ pub fn MobileAppState::set_open_to(self : MobileAppState, open_to : mobile_core:
   if self.is_buffering_startup() || self.manager.v.settings.open_to != open_to { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, open_to } }) }
 }
 
+pub fn MobileAppState::set_ui_style(self : MobileAppState, ui_style : mobile_core::UiStyle) -> Unit {
+  if self.is_buffering_startup() || self.manager.v.settings.ui_style != ui_style { self.change_settings(fn(now) { mobile_core::MobileSettings::{ ..now, ui_style } }) }
+}
+
 fn MobileAppState::can_dispatch_sync_now(self : MobileAppState) -> Bool {
   self.manager.v.settings.sync_feature_enabled && !self.is_buffering_startup() && self.pins_load_phase.v != PinsLoadPhase::Failed && match self.sync_ctrl.v {
     Some(c) => c.can_dispatch_sync()
