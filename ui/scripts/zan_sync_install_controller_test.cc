@@ -2949,6 +2949,406 @@ void TestTransientInstallDeferralRecoveryAndZeroSpinGuard() {
   CHECK(sched.NextDueMs(now + 100) == now + 100 + zan::kSyncBackoffStep1Ms);
 }
 
+void TestCoordinatorPolicyDecisionsAndGateState() {
+  // 1. ShouldPauseInstallSync (single source of truth for install_paused_).
+  {
+    CHECK(!zan::ShouldPauseInstallSync(false, true, true));
+    CHECK(!zan::ShouldPauseInstallSync(false, true, false, /*force_pause=*/true));
+    CHECK(!zan::ShouldPauseInstallSync(true, false, true));
+    CHECK(!zan::ShouldPauseInstallSync(true, false, false, /*force_pause=*/true));
+    CHECK(zan::ShouldPauseInstallSync(true, true, true));
+    CHECK(!zan::ShouldPauseInstallSync(true, true, false));
+    CHECK(zan::ShouldPauseInstallSync(true, true, false, /*force_pause=*/true));
+  }
+
+  // 2. Owner verified scheduler action.
+  {
+    CHECK(zan::EvaluateOwnerVerifiedAction("signed_out", false) ==
+          zan::OwnerVerifiedSchedulerAction::kNone);
+    CHECK(zan::EvaluateOwnerVerifiedAction("paused_reauth", false) ==
+          zan::OwnerVerifiedSchedulerAction::kActivateAuthExpired);
+    CHECK(zan::EvaluateOwnerVerifiedAction("synced", false) ==
+          zan::OwnerVerifiedSchedulerAction::kActivateAndArm);
+    CHECK(zan::EvaluateOwnerVerifiedAction("synced", true) ==
+          zan::OwnerVerifiedSchedulerAction::kArmOnly);
+  }
+
+  // 3. Install controller change wake-up plan (all boundary & mutant guards).
+  {
+    // 3a. Feature disabled -> kDisableFeature + monotonic auth_gen.
+    {
+      zan::InstallControllerChangeInput in;
+      in.feature_active = false;
+      in.install_auth_gen = 3;
+      in.last_observed_auth_gen = 1;
+      const auto p = zan::EvaluateInstallControllerChange(in);
+      CHECK(p.action == zan::InstallChangeAction::kDisableFeature);
+      CHECK(p.next_observed_auth_gen == 3);
+
+      // next_observed_auth_gen must be monotonic (never regress to lower gen).
+      in.last_observed_auth_gen = 5;
+      in.install_auth_gen = 2;
+      const auto p_mono = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_mono.next_observed_auth_gen == 5);
+    }
+
+    // 3b. Login committing: matching email keeps committing, explicitly_disabled
+    //     or signed-out breaks out into kSignOutOrRefresh even when local_signed_in=false.
+    {
+      zan::InstallControllerChangeInput in;
+      in.feature_active = true;
+      in.install_hydrated = true;
+      in.install_enabled = true;
+      in.effective_enabled = true;
+      in.is_login_committing = true;
+      in.install_account_email = "alice@example.com";
+      in.in_flight_login_email = "ALICE@example.com";
+      CHECK(zan::EvaluateInstallControllerChange(in).action ==
+            zan::InstallChangeAction::kKeepLoginCommitting);
+
+      // explicitly_disabled=true must NOT stay in kKeepLoginCommitting and
+      // must trigger kSignOutOrRefresh even with local_signed_in=false.
+      in.install_explicitly_disabled = true;
+      in.install_enabled = false;
+      const auto p_dis = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_dis.action == zan::InstallChangeAction::kSignOutOrRefresh);
+      CHECK(p_dis.install_signed_out && !p_dis.should_refresh_local_state);
+    }
+
+    // 3c. install_signed_out requires install_hydrated=true; local_signed_in
+    //     includes install_defer_retry_pending=true alone.
+    {
+      zan::InstallControllerChangeInput in;
+      in.feature_active = true;
+      in.install_hydrated = false;
+      in.install_enabled = false;
+      in.install_explicitly_disabled = true;
+      in.scheduler_signed_in = true;
+      CHECK(zan::EvaluateInstallControllerChange(in).action ==
+            zan::InstallChangeAction::kReconcileAndWake);
+
+      in.install_hydrated = true;
+      in.scheduler_signed_in = false;
+      in.install_defer_retry_pending = false;
+      CHECK(zan::EvaluateInstallControllerChange(in).action ==
+            zan::InstallChangeAction::kReconcileAndWake);
+
+      in.install_defer_retry_pending = true;
+      const auto p_defer = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_defer.action == zan::InstallChangeAction::kSignOutOrRefresh);
+      CHECK(p_defer.install_signed_out);
+    }
+
+    // 3d. gen_advanced requires auth_gen_initialized=true; empty session email
+    //     is NOT an account mismatch; session_busy suppresses refresh on
+    //     kSignOutOrRefresh.
+    {
+      zan::InstallControllerChangeInput in;
+      in.feature_active = true;
+      in.install_hydrated = true;
+      in.install_enabled = true;
+      in.effective_enabled = true;
+      in.auth_gen_initialized = false;
+      in.last_observed_auth_gen = 2;
+      in.install_auth_gen = 3;
+      in.session_account_email = "bob@example.com";
+      in.install_account_email = "alice@example.com";
+      CHECK(zan::EvaluateInstallControllerChange(in).action ==
+            zan::InstallChangeAction::kReconcileAndWake);
+
+      in.auth_gen_initialized = true;
+      const auto p_mm = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_mm.action == zan::InstallChangeAction::kSignOutOrRefresh);
+      CHECK(!p_mm.install_signed_out && p_mm.should_refresh_local_state);
+
+      in.session_busy = true;
+      const auto p_mm_busy = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_mm_busy.action == zan::InstallChangeAction::kSignOutOrRefresh);
+      CHECK(!p_mm_busy.should_refresh_local_state);
+
+      // Empty session_account_email must NOT trigger account_mismatch sign-out.
+      in.session_busy = false;
+      in.session_account_email = "";
+      CHECK(zan::EvaluateInstallControllerChange(in).action ==
+            zan::InstallChangeAction::kReconcileAndWake);
+    }
+
+    // 3e. clear_runtime_enabled_halted requires non-empty install_account_email
+    //     and downstream branches must use the post-clear effective_enabled.
+    {
+      zan::InstallControllerChangeInput in;
+      in.feature_active = true;
+      in.install_hydrated = true;
+      in.install_enabled = true;
+      in.effective_enabled = false;  // halted prior to clear
+      in.local_state_loaded = true;
+      in.scheduler_signed_in = false;
+      in.should_block_upload = false;
+      in.install_account_email = "";
+      const auto p_no_email = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_no_email.action == zan::InstallChangeAction::kReconcileAndWake);
+      CHECK(!p_no_email.clear_runtime_enabled_halted);
+      CHECK(!p_no_email.should_refresh_local_state);
+
+      in.install_account_email = "alice@example.com";
+      const auto p_cleared = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_cleared.action == zan::InstallChangeAction::kReconcileAndWake);
+      CHECK(p_cleared.clear_runtime_enabled_halted);
+      CHECK(p_cleared.should_refresh_local_state);
+    }
+
+    // 3f. local_state_loaded=false vs true, session_busy guard on kReconcileAndWake,
+    //     should_arm_timer requires scheduler_signed_in=true, and resume deferred sync.
+    {
+      zan::InstallControllerChangeInput in;
+      in.feature_active = true;
+      in.install_hydrated = true;
+      in.install_enabled = false;
+      in.effective_enabled = false;
+      in.local_state_loaded = false;
+      in.session_busy = false;
+      CHECK(zan::EvaluateInstallControllerChange(in).should_refresh_local_state);
+
+      in.session_busy = true;
+      CHECK(!zan::EvaluateInstallControllerChange(in).should_refresh_local_state);
+
+      in.session_busy = false;
+      in.local_state_loaded = true;
+      CHECK(!zan::EvaluateInstallControllerChange(in).should_refresh_local_state);
+
+      // Unpause: should_arm_timer is false when scheduler_signed_in=false,
+      // true when scheduler_signed_in=true.
+      in.install_enabled = true;
+      in.effective_enabled = true;
+      in.install_account_email = "alice@example.com";
+      in.install_paused = true;
+      in.should_block_upload = false;
+      in.can_export = true;
+      in.scheduler_signed_in = false;
+      in.install_defer_retry_pending = true;
+      in.scan_state = zan::ScanCompleteness::kComplete;
+      const auto p_not_signed = zan::EvaluateInstallControllerChange(in);
+      CHECK(!p_not_signed.should_arm_timer);
+      CHECK(!p_not_signed.should_resume_deferred_sync);
+
+      in.scheduler_signed_in = true;
+      const auto p_wake = zan::EvaluateInstallControllerChange(in);
+      CHECK(p_wake.action == zan::InstallChangeAction::kReconcileAndWake);
+      CHECK(p_wake.should_arm_timer && p_wake.should_resume_deferred_sync);
+    }
+  }
+
+  // 4. ArmTimer deferral guard.
+  {
+    CHECK(zan::ShouldArmSyncTimer(false, false, false, false, 0, true, true,
+                                  true));
+    CHECK(!zan::ShouldArmSyncTimer(true, false, false, false, 0, true, true,
+                                   true));
+    CHECK(!zan::ShouldArmSyncTimer(false, true, false, false, 0, true, true,
+                                   true));
+    CHECK(!zan::ShouldArmSyncTimer(false, false, true, false, 0, true, true,
+                                   true));
+    CHECK(!zan::ShouldArmSyncTimer(false, false, false, true, 0, true, true,
+                                   true));
+    CHECK(!zan::ShouldArmSyncTimer(false, false, false, false, 1, true, true,
+                                   true));
+    CHECK(!zan::ShouldArmSyncTimer(false, false, false, false, 0, false, true,
+                                   true));
+    CHECK(!zan::ShouldArmSyncTimer(false, false, false, false, 0, true, false,
+                                   true));
+    CHECK(!zan::ShouldArmSyncTimer(false, false, false, false, 0, true, true,
+                                   false));
+  }
+}
+
+void TestStartupScanIoFailureSelfHealsBothOrderings() {
+  // P2-A regression counterexample: single startup disk scan IO failure
+  // (`scan_ok=false`) MUST emit notification + schedule backoff retry, and
+  // self-heal to automatic sync regardless of whether local state loaded
+  // before or after the failed scan (2/2 orderings).
+  for (const bool load_before_scan_fail : {false, true}) {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore ctrl(w.MakePersistFn());
+    std::vector<int64_t> scan_retry_delays;
+    int drained_notifications = 0;
+    ctrl.SetScanRetryCallback(
+        [&](int64_t delay_ms) { scan_retry_delays.push_back(delay_ms); });
+    ctrl.SetQueueDrainedCallback([&]() { ++drained_notifications; });
+
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = true;
+    init.migrated = true;
+    init.account_email = "alice@example.com";
+    init.primary_profile_slug = "default";
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    bool install_paused = false;
+    bool local_state_loaded = false;
+    zan::SyncScheduler sched;
+    int64_t now = 100000;
+
+    auto run_local_state_load = [&]() {
+      local_state_loaded = true;
+      const auto eff = ctrl.EffectiveSyncPrefs("Default");
+      const bool block = ctrl.ShouldBlockUpload("Default", "alice@example.com");
+      const auto res = zan::ResolveLocalProfileAccountOnLoad(
+          true, eff.enabled, ctrl.hydrated(), ctrl.config(), block,
+          "alice@example.com", "synced");
+      install_paused = zan::ShouldPauseInstallSync(true, eff.enabled, block);
+      if (res.action == zan::LocalProfileAccountAction::kActivate) {
+        const auto act = zan::EvaluateOwnerVerifiedAction(
+            res.resolved_state, sched.is_signed_in());
+        install_paused = zan::ShouldPauseInstallSync(true, eff.enabled, block);
+        if (act == zan::OwnerVerifiedSchedulerAction::kActivateAndArm) {
+          sched.OnSessionActivated(now, /*schedule_startup_pull=*/true);
+        }
+      } else {
+        sched.SignOut();
+      }
+    };
+
+    const auto sid1 = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid1.has_value());
+    if (load_before_scan_fail) {
+      run_local_state_load();
+      CHECK(install_paused && !sched.is_signed_in());
+    }
+
+    // Startup scan fails once (`scan_ok=false`): cancel with schedule_retry=true.
+    const int notif_before = drained_notifications;
+    ctrl.CancelProfileScan(*sid1, /*schedule_retry=*/true);
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+    CHECK(scan_retry_delays.size() == 1 && scan_retry_delays[0] == 500);
+    CHECK(drained_notifications == notif_before + 1);
+
+    if (!load_before_scan_fail) {
+      run_local_state_load();
+      CHECK(install_paused && !sched.is_signed_in());
+    }
+
+    // Backoff timer fires after 500ms -> retry scan succeeds!
+    now += scan_retry_delays.back();
+    const auto sid2 = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid2.has_value());
+    const int notif_before_ok = drained_notifications;
+    const auto d2 = ctrl.CompleteProfileScan(
+        *sid2, ctrl.effective_auth_generation(),
+        {zan::ProfileScanObservation{"Default", "alice@example.com", false}});
+    CHECK(d2.kind == zan::InstallDecisionKind::kAccept);
+    w.DrainAllOk();
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+    CHECK(drained_notifications > notif_before_ok);
+
+    // Controller change notification wakes paused coordinator!
+    const auto eff = ctrl.EffectiveSyncPrefs("Default");
+    const bool block_after =
+        ctrl.ShouldBlockUpload("Default", "alice@example.com");
+    const auto plan = zan::EvaluateInstallControllerChange({
+        .feature_active = eff.feature_enabled,
+        .install_hydrated = ctrl.hydrated(),
+        .install_enabled = ctrl.config().enabled,
+        .install_explicitly_disabled = ctrl.config().explicitly_disabled,
+        .effective_enabled = eff.enabled,
+        .install_auth_gen = ctrl.config().auth_generation,
+        .auth_gen_initialized = true,
+        .last_observed_auth_gen = ctrl.config().auth_generation,
+        .scheduler_signed_in = sched.is_signed_in(),
+        .status_enabled = eff.enabled,
+        .local_state_loaded = local_state_loaded,
+        .install_paused = install_paused,
+        .should_block_upload = block_after,
+        .has_pending_writes = ctrl.has_pending_writes(),
+        .needs_helper_verification = ctrl.needs_helper_verification(),
+        .scan_state = ctrl.scan_state(),
+        .install_account_email = ctrl.config().account_email,
+    });
+    CHECK(plan.action == zan::InstallChangeAction::kReconcileAndWake);
+    CHECK(plan.should_refresh_local_state);
+    install_paused = zan::ShouldPauseInstallSync(true, eff.enabled, block_after);
+    CHECK(!install_paused);
+
+    // Coordinator reloads local state -> activates session -> arms timer -> syncs!
+    run_local_state_load();
+    CHECK(!install_paused && sched.is_signed_in());
+    CHECK(zan::ShouldArmSyncTimer(false, false, install_paused, false, 0,
+                                  eff.feature_enabled, eff.enabled, true));
+    CHECK(sched.NextDueMs(now).has_value());
+  }
+
+  // Also verify async scan commit persist failure AND PumpWriteQueue dequeue
+  // rejection both schedule escalating backoff retries, and success resets backoff.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore ctrl(w.MakePersistFn());
+    std::vector<int64_t> scan_retry_delays;
+    ctrl.SetScanRetryCallback(
+        [&](int64_t delay_ms) { scan_retry_delays.push_back(delay_ms); });
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = true;
+    init.account_email = "alice@example.com";
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    const auto sid1 = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid1.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid1, 0,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kDeferWritePending);
+    w.CompleteNext(false, "disk_io_err");
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+    CHECK(scan_retry_delays.size() == 1 && scan_retry_delays[0] == 500);
+
+    // Queued CompleteProfileScan rejected on dequeue in PumpWriteQueue
+    // (queued commit bumps auth_generation to 5 before scan dequeues)
+    // MUST revert scan_state to kNotStarted and emit scan retry (1000ms).
+    const auto sid_dq = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid_dq.has_value());
+    ctrl.EnqueueConfigCommit([](zan::InstallSyncConfig& cfg) {
+      cfg.device_id = "dev-busy";
+      return true;
+    });
+    ctrl.EnqueueConfigCommit([](zan::InstallSyncConfig& cfg) {
+      cfg.auth_generation = 5;
+      return true;
+    });
+    CHECK(ctrl.write_in_flight());
+    bool dq_ok = true;
+    std::string dq_err;
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid_dq, 0,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false}},
+                  [&](bool ok, std::string err) {
+                    dq_ok = ok;
+                    dq_err = std::move(err);
+                  })
+              .kind == zan::InstallDecisionKind::kDeferWritePending);
+    w.DrainAllOk();
+    CHECK(!dq_ok && dq_err == "stale_generation");
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+    CHECK(scan_retry_delays.size() == 2 && scan_retry_delays[1] == 1000);
+
+    const auto sid3 = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid3.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid3, ctrl.effective_auth_generation(),
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kDeferWritePending);
+    w.DrainAllOk();
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+
+    // Backoff counter reset after success: a future scan cancel starts at 500ms.
+    const auto sid4 = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid4.has_value());
+    ctrl.CancelProfileScan(*sid4, /*schedule_retry=*/true);
+    CHECK(scan_retry_delays.size() == 3 && scan_retry_delays[2] == 500);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2983,6 +3383,8 @@ int main() {
   TestStaleLoginCommitRejectedAfterSameGenSignOut();
   TestSecondaryProfileAccountInheritanceAndForeignBlock();
   TestTransientInstallDeferralRecoveryAndZeroSpinGuard();
+  TestCoordinatorPolicyDecisionsAndGateState();
+  TestStartupScanIoFailureSelfHealsBothOrderings();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return EXIT_FAILURE;

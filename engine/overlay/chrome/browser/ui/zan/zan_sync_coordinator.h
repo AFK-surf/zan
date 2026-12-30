@@ -285,6 +285,8 @@ class ZanSyncCoordinator
   void OnSharedStoreChanged(uintptr_t origin_id,
                             const base::DictValue& payload);
   void OnInstallControllerChanged();
+  void RefreshInstallPaused(bool force_pause = false);
+  void ResetInstallDeferralState();
   bool IsPermanentlyDeleted() const;
   void HaltForProfileDeletion();
   bool HaltIfProfileDeleted();

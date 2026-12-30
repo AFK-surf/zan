@@ -101,6 +101,9 @@ ZanSyncInstallController::ZanSyncInstallController() {
   });
   core_.SetQueueDrainedCallback([this]() { NotifyChanged(); });
   core_.SetRefreshRetryCallback([this](int64_t delay_ms) { ScheduleHelperRefreshRetry(last_user_data_dir_, delay_ms); });
+  core_.SetScanRetryCallback([this](int64_t delay_ms) {
+    ScheduleDiskScanRetry(last_user_data_dir_, delay_ms);
+  });
 }
 ZanSyncInstallController::~ZanSyncInstallController() = default;
 base::CallbackListSubscription ZanSyncInstallController::RegisterChangeCallback(base::RepeatingClosure cb) {
@@ -321,6 +324,7 @@ void ZanSyncInstallController::EnsureInitialized(const base::FilePath& user_data
   if (!IsMultiProfileSyncEnabled() || user_data_dir.empty()) return;
   last_user_data_dir_ = user_data_dir;
   const std::string req_dir(requesting_profile_dir);
+  if (!req_dir.empty()) last_requesting_profile_dir_ = req_dir;
   if (!core_.hydrated()) {
     if (init_in_flight_) return;
     auto* store = ZanSharedStore::GetInstance();
@@ -340,7 +344,8 @@ void ZanSyncInstallController::OnInitialStoreRead(base::FilePath user_data_dir, 
   if (core_.hydrated()) StartDiskScanIfNeeded(user_data_dir, requesting_profile_dir);
 }
 void ZanSyncInstallController::StartDiskScanIfNeeded(const base::FilePath& user_data_dir, const std::string& requesting_profile_dir) {
-  if (!core_.hydrated() || scan_in_flight_ || core_.scan_state() != ScanCompleteness::kNotStarted ||
+  if (!core_.hydrated() || scan_in_flight_ || scan_retry_timer_.IsRunning() ||
+      core_.scan_state() != ScanCompleteness::kNotStarted ||
       core_.has_pending_scan_commit() || user_data_dir.empty()) return;
   std::vector<std::string> seed{!MapProfileDirToSyncSlug(requesting_profile_dir).empty() ? requesting_profile_dir : "Default"};
   const uint64_t scan_gen = core_.effective_auth_generation();
@@ -355,11 +360,30 @@ void ZanSyncInstallController::StartDiskScanIfNeeded(const base::FilePath& user_
 }
 void ZanSyncInstallController::OnDiskScanCompleted(uint64_t scan_id, uint64_t scan_gen, DiskScanBundle bundle) {
   scan_in_flight_ = false;
-  if (!bundle.scan_ok) { core_.CancelProfileScan(scan_id); return; }
+  if (!bundle.scan_ok) { core_.CancelProfileScan(scan_id, /*schedule_retry=*/true); return; }
   const uint64_t eff_gen = bundle.helper_snapshot.valid && bundle.helper_snapshot.auth_generation > scan_gen
                                ? bundle.helper_snapshot.auth_generation : scan_gen;
   const InstallDecision d = core_.CompleteProfileScanWithHelper(scan_id, eff_gen, bundle.observations, bundle.helper_snapshot);
-  if (d.kind != InstallDecisionKind::kAccept && d.kind != InstallDecisionKind::kDeferWritePending) core_.CancelProfileScan(scan_id);
+  if (d.kind != InstallDecisionKind::kAccept && d.kind != InstallDecisionKind::kDeferWritePending) {
+    core_.CancelProfileScan(scan_id, /*schedule_retry=*/true);
+  }
+}
+void ZanSyncInstallController::ScheduleDiskScanRetry(
+    const base::FilePath& user_data_dir,
+    int64_t delay_ms) {
+  if (!IsMultiProfileSyncEnabled() || user_data_dir.empty() || scan_in_flight_ ||
+      core_.scan_state() != ScanCompleteness::kNotStarted ||
+      core_.has_pending_scan_commit()) {
+    return;
+  }
+  scan_retry_timer_.Start(
+      FROM_HERE, base::Milliseconds(delay_ms),
+      base::BindOnce(&ZanSyncInstallController::OnDiskScanRetryTimer,
+                     weak_factory_.GetWeakPtr(), user_data_dir));
+}
+void ZanSyncInstallController::OnDiskScanRetryTimer(
+    base::FilePath user_data_dir) {
+  StartDiskScanIfNeeded(user_data_dir, last_requesting_profile_dir_);
 }
 
 void ZanSyncInstallController::RefreshHelperSnapshotAsync(const base::FilePath& user_data_dir, bool force_rerun) {
