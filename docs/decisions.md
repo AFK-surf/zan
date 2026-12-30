@@ -34,8 +34,9 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-011 | Product | The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right | Accepted | 2026-12-25 | `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion` |
 | PDR-012 | Product | Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core | Superseded in part by PDR-014 | 2026-12-27 | `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs` |
 | PDR-013 | Product | Peek card with a navigation bar on top | Accepted | 2026-12-25 | `zan_peek_widget.cc`, `split_header.pion` |
-| PDR-014 | Product | Browser-wide single sync account, per-profile cloud bucketing, and account-switch confirmation gate | Accepted | 2026-12-30 | #1784 |
-| PDR-015 | Product | Today tabs belong to the Profile and sync both ways (`open_tabs.json`) | Accepted | 2026-12-30 | `sync/pion/core/src/schema.pion`, `zan_auto_archive_policy.h`, `ZanInvarSidebar::AppendHeldBackPins` |
+| PDR-014 | Product | Browser-wide single sync account, per-profile cloud bucketing, and account-switch confirmation gate | Partially superseded by PDR-016 | 2026-12-30 | #1784 |
+| PDR-015 | Product | Today tabs belong to the Profile and sync both ways (`open_tabs.json`) | Partially superseded by PDR-016 | 2026-12-30 | `sync/pion/core/src/schema.pion`, `zan_auto_archive_policy.h`, `ZanInvarSidebar::AppendHeldBackPins` |
+| PDR-016 | Product | Multi-profile sync hardening, no same-name auto-merge, and staged rollout order | Accepted | 2026-12-30 | #1800 |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -346,7 +347,7 @@ Rules:
 
 ## PDR-014 — Browser-wide single sync account, per-profile cloud bucketing, and account-switch confirmation gate
 
-- **Status**: Accepted (owner-approved on 2026-12-30T03:09Z) · **Date**: 2026-12-30 · **Ref**: #1784
+- **Status**: Accepted (owner-approved on 2026-12-30T03:09Z; Partially superseded by PDR-016) · **Date**: 2026-12-30 · **Ref**: #1784
 - **Supersedes**: PDR-012 (per-profile sync account/credential scoping and unbucketed per-profile device directories only; `drive.appdata`, opt-in default-off, `zan-sync` process isolation, password/cookie exclusion, and OAuth/privacy rules remain unchanged)
 - **Decision**:
   - **Browser-wide single sync account**: Sync uses **one Google Drive account per Zan installation**, completely orthogonal to Space Profiles (Sync Account → Profile → Space). Profiles remain cookie, password, and website-session isolation containers; the sync account is only a transport pipe to Google Drive. Each installation has one `device_id` (so "Other Devices" lists a machine once), "What to sync" toggles apply account-wide across all Profiles, and "Other Devices" scopes displayed tabs to the active window's Profile.
@@ -379,7 +380,7 @@ Rules:
 
 ## PDR-015 — Today tabs belong to the Profile and sync both ways
 
-- **Status**: Accepted · **Date**: 2026-12-30 · **Ref**: `sync/pion/core/src/schema.pion` (`LwwEntry`, `merge_lww_entries`), `engine/overlay/chrome/browser/ui/zan/zan_auto_archive_policy.h`, `engine/overlay/chrome/browser/ui/zan/zan_sync_policy.h` (`EncodeSyncPinnedTabSpaceId`), `ZanInvarSidebar::AppendHeldBackPins`, `zan_session_placement.h`
+- **Status**: Accepted (Partially superseded by PDR-016 for staging order) · **Date**: 2026-12-30 · **Ref**: `sync/pion/core/src/schema.pion` (`LwwEntry`, `merge_lww_entries`), `engine/overlay/chrome/browser/ui/zan/zan_auto_archive_policy.h`, `engine/overlay/chrome/browser/ui/zan/zan_sync_policy.h` (`EncodeSyncPinnedTabSpaceId`), `ZanInvarSidebar::AppendHeldBackPins`, `zan_session_placement.h`
 - **Amends**: PDR-012 (open tabs were a read-only list per device, `tabs.json` shown in `Library → Other Devices`; that list stays for devices that cannot do this) and PDR-014 (one more file in each profile bucket). Extends PDR-007's row model from pins to Today. Supersedes nothing.
 - **Problem**: With sync on, another device has a Space's pins but not its Today tabs: those sit in `Library → Other Devices` as a list to read. Picking up on the other device means finding each page again.
 - **Reference**: In real Arc, Today tabs are shared by windows and machines, not by Spaces (The Browser Company's memo "There and back again: the product dilemma", 2023; Arc 1.5). A tab closed in one place closes in the others, a page in use included, and the pages do not follow each other. The memo calls that model's cost "data loss was likely" against its own rule "Never lose a tab". Arc ended service on 2026-12-22, so this is from its maker's writing and its users' reports, not a capture.
@@ -433,3 +434,30 @@ Rules:
 - **Verification gate before Stage 3 is switched on**: real macOS and Windows windows on Real Chromium, one of each as the pair: a tab opened, taken to another address and closed on one appears, follows and goes on the other with no page made there until its row is acted on; a tab in use survives a close from the other device as decided above; a released `v0.6.9` build as a third device shows and is shown under `Other Devices` unchanged. Mock host is no evidence for this.
 - **Non-goals**: mirroring a page's state or navigating two devices together; syncing split layout or window geometry; a per-tab or per-Space opt-out; any new setting; merging same-address tabs after the first link; copying older devices' `tabs.json` into Today; end-to-end encryption or a CRDT.
 - **Acceptance**: Owner-approved on 2026-12-30T08:58Z (recommended close policy).
+
+## PDR-016 — Multi-profile sync hardening, no same-name auto-merge, and staged rollout order
+
+- **Status**: Accepted (owner-approved on 2026-12-30T09:26Z after 3-way consult) · **Date**: 2026-12-30 · **Ref**: #1800
+- **Supersedes**:
+  - `PDR-014` (only the clauses covering first-time secondary-profile linking by trimmed case-insensitive name, primary-profile legacy-root binding/deletion semantics, remote Profile deletion handling, cross-bucket move / async missing-profile creation / legacy migration / installation-lock mechanics, and the separate Stage 1 / Stage 2 rollout split; all other `PDR-014` clauses—including the browser-wide single sync account, per-profile cloud bucket layout, `#1735` Part 2 dialog behavior, `Last synced with A`, `login_hint`, and Stage 3–4 scope—remain in effect).
+  - `PDR-015` (only the **Staging** section's references to PDR-014 `[Stage 1]` and the clause permitting Stage 3 desktop host cut to share the same host cut as PDR-014 `[Stage 2]`; all other `PDR-015` clauses—cloud format, merge/conflict/bounds rules, desktop/mobile contracts, and the real-window verification gate—remain in effect).
+- **Decision**:
+  - **No same-name auto-merge for secondary profiles**: Primary-to-primary binds the fixed cloud primary identity; pre-existing secondary profiles on separate machines stay separate and merge **exclusively by stable `profile_id`** (never auto-merged by trimmed case-insensitive name, matching Arc's safety boundary against irreversible cross-client bookmark/history/extension mixing).
+  - **Fixed cloud primary identity**: Top-level `v1/devices/<device_id>/` corresponds to one fixed logical cloud primary identity; each machine persists its local Profile directory binding on first link and never silently drifts; deleting the primary profile never auto-promotes another profile into the legacy root.
+  - **Profile deletion semantics (initiating vs. receiving device)**:
+    - **Initiating device**: Keeps the explicit deletion confirmation note, clearly informing the user that deleting the Profile revokes sync membership on other devices while leaving each other device's local Chrome Profile, cookies, and website sign-ins intact.
+    - **Receiving device**: Remote Profile deletion **unlinks sync membership only** and prevents resurrection on other devices—it **never** invokes Chrome's local profile deletion API. The local Chrome Profile, cookies, website sign-ins, local passwords, and extension storage remain completely intact, surfaced via a non-modal notice with explicit local actions (such as rejoining sync or manually deleting the local Profile).
+  - **Cross-bucket move, async creation, legacy migration & installation lock invariants**:
+    - **Cross-bucket Space move**: Executes in strict order: write destination bucket content → publish versioned `space_owners` update in `index.json` → write source-bucket deletion tombstone(s) (including in the primary bucket when moving out of the primary profile so older clients do not keep stale copies). Readers follow authoritative `index.json` `space_owners` (holding if destination content has not arrived yet) so split-brain and legacy-client writebacks cannot flip ownership back.
+    - **Async creation of missing secondary profiles**: Missing secondary profiles create asynchronously as empty shells via a browser-level service; incoming Spaces are held out of `global.json` until creation succeeds and the `profile_id` mapping is persisted inside that Profile (preventing orphan-Space cleanup from emitting remote deletions); failure retries and never falls back to `Default`.
+    - **Legacy migration & installation lock**: Already-mixed legacy root data is never auto-split; mappable old secondary directories execute copy → readback verify → mark migrated before leaving the legacy root. An installation-level mutex serializes shared `meta.json` writes and OAuth token refresh across buckets.
+  - **Staged rollout order & follow-up boundary**:
+    - **Account-switch gate lands with Stage 2**: `#1735` Part 2 (`Cancel` / `Combine and Sync`, `Last synced with A`, `login_hint`) lands directly on the browser-wide single-account model alongside multi-profile Stage 2 (no throwaway per-profile dialog), capability-gated at macOS and Windows parity.
+    - **`PDR-015` Today tabs staging alignment**:
+      - Today Stage 1 (pure `sync/pion/core` helpers) may land in parallel with browser-wide single-account multi-profile sync (`PDR-014`/`PDR-016`).
+      - Today Stage 2 (`zan-sync` helper `open_tabs.json` behind `--open-tabs`) lands after multi-profile Stage 2's bucketed helper part so `open_tabs.json` writes directly onto bucketed paths.
+      - Today Stage 3 (desktop host and UI on macOS and Windows) lands in a **subsequent** host cut after multi-profile Stage 2 has shipped—never in the same or an earlier host cut—and enabling it still requires both the account-switch confirmation gate (landed with Stage 2) and `PDR-015`'s dual-platform real-window verification gate.
+    - **Follow-up config sync (after multi-profile & Today)**: Air Traffic Control routing rules (paused whenever the target Space/Profile is unresolved, never falling back to a wrong profile), per-platform custom keyboard shortcuts, and recognizable search engine preferences.
+- **Why**: A 3-way consult surfaced irreversible mixing and local data-loss hazards in name-based secondary-profile auto-merge, remote local-profile deletion, unsequenced cross-bucket Space moves, synchronous/fallback profile creation, and concurrent legacy-root migration, as well as wasted effort in building a throwaway per-profile account-switch dialog or shipping Today desktop host support before multi-profile Stage 2 has stabilized.
+- **Consequences**: `PDR-014` and `PDR-015` remain preserved verbatim for auditability with their status lines pointing here. Multi-profile Stage 2 and `#1735` Part 2 land together ahead of `PDR-015`'s desktop host cut; deleting the primary profile unlinks it from sync without auto-promoting another profile into the legacy root (leaving older single-profile mobile builds empty until Stage 3 ships).
+- **Acceptance**: Owner-approved on 2026-12-30T09:26Z (after 3-way consult).
