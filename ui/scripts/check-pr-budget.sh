@@ -372,6 +372,21 @@ PID_CXX=$!
   python3 "$ROOT/ui/scripts/check_macos_platform.py" "$ROOT"
   # 4m. Bidirectional file coverage between engine/overlay/chrome/browser/ui/zan/ and its BUILD.gn.
   python3 "$ROOT/ui/scripts/check_zan_build_gn.py" "$ROOT"
+  # 4n. Report remaining LEGACY-HOST markers (informational per AGENTS.md rule 3 so host-cut release prep PRs can
+  #     retire them without blocking future temporary markers) and block already-retired legacy-host fallback helpers.
+  if git -C "$ROOT" grep -nE '^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+arc_legacy_folder_name[[:space:]]*\(' -- 'ui/*.pion' >/dev/null 2>&1; then
+    echo "ERROR: retired legacy-host fallback helper 'arc_legacy_folder_name' re-introduced under ui/:" >&2
+    git -C "$ROOT" grep -nE '^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+arc_legacy_folder_name[[:space:]]*\(' -- 'ui/*.pion' >&2
+    exit 1
+  fi
+  LEGACY_HOST_HITS="$(git -C "$ROOT" grep -n 'LEGACY-HOST:' -- . ':!ui/scripts/check-pr-budget.sh' ':!ui/scripts/check_pr_budget_test.py' || true)"
+  if [ -n "$LEGACY_HOST_HITS" ]; then
+    LEGACY_HOST_COUNT="$(printf '%s\n' "$LEGACY_HOST_HITS" | wc -l | tr -d '[:space:]')"
+    echo "LEGACY_HOST_MARKERS=${LEGACY_HOST_COUNT}"
+    printf '%s\n' "$LEGACY_HOST_HITS" | sed 's/^/  /'
+  else
+    echo "LEGACY_HOST_MARKERS=0"
+  fi
   echo "REDLINE_LINT_GATES_OK"
 ) > "$STAGE_DIR/lint.out" 2> "$STAGE_DIR/lint.err" &
 PID_LINT=$!

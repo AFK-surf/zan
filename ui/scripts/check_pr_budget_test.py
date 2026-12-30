@@ -672,6 +672,28 @@ def test_widevine_rule_4a() -> None:
         )
         res = run_budget()
         assert res.returncode == 0, f"expected stub ratchet to allow shrinkage + exempted tests, got rc={res.returncode}\n{res.stderr}"
+        assert "LEGACY_HOST_MARKERS=0" in res.stdout.splitlines(), res.stdout
+
+        # Rule 4n: LEGACY-HOST count reporting (non-blocking for future temporary markers) & retired helper guard.
+        reset_repo()
+        (repo / "ui/tmp_legacy_marker.pion").write_text(
+            "// LEGACY-HOST: temporary compat until next host cut. Do not revive arc_legacy_folder_name.\n"
+            "fn arc_legacy_folder_name_for_export() -> Unit { () }\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "ui/tmp_legacy_marker.pion"], cwd=repo, check=True)
+        res_marker = run_budget()
+        assert res_marker.returncode == 0, f"expected rule 4n to allow temporary LEGACY-HOST comment & longer identifier, got rc={res_marker.returncode}\n{res_marker.stderr}"
+        assert "LEGACY_HOST_MARKERS=1" in res_marker.stdout.splitlines(), res_marker.stdout
+        assert "ui/tmp_legacy_marker.pion:1:" in res_marker.stdout, res_marker.stdout
+
+        reset_repo()
+        (repo / "ui/packages/tmp_retired_helper.pion").parent.mkdir(parents=True, exist_ok=True)
+        (repo / "ui/packages/tmp_retired_helper.pion").write_text("fn arc_legacy_folder_name() -> Unit { () }\n", encoding="utf-8")
+        subprocess.run(["git", "add", "ui/packages/tmp_retired_helper.pion"], cwd=repo, check=True)
+        res_retired = run_budget()
+        assert res_retired.returncode != 0, "expected rule 4n to reject retired arc_legacy_folder_name helper"
+        assert "retired legacy-host fallback helper" in res_retired.stderr, res_retired.stderr
 
 
 if __name__ == "__main__":
