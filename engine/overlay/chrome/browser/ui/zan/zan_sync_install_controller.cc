@@ -299,6 +299,7 @@ ZanSyncInstallController::DiskScanBundle ZanSyncInstallController::ScanInstallDi
           }
           if (!matched) bundle.observations.push_back({pid, {}, false, true, std::move(legacy)});
         }
+        if (pit.GetError() != base::File::FILE_OK) { bundle.scan_ok = false; return bundle; }
       }
     }
   }
@@ -395,14 +396,21 @@ InstallDecision ZanSyncInstallController::ResolveInstallArgsForCommand(
     std::string_view local_profile_dir, std::string_view observed_profile_email,
     SyncInstallArgs* out_args) {
   InstallDecision d;
-  if (out_args) { out_args->install_dir.clear(); out_args->bucket_id.clear(); }
+  if (out_args) {
+    out_args->install_dir.clear();
+    out_args->bucket_id.clear();
+    out_args->primary_profile_slug.clear();
+  }
   if (!IsMultiProfileSyncEnabled()) { d.allow_upload = true; d.reason = "disabled"; return d; }
   const std::string install_dir_utf8 = user_data_dir.AsUTF8Unsafe();
   if (user_data_dir.empty() || install_dir_utf8.empty())
     return {InstallDecisionKind::kRejectInvalidProfile, false, false, false, {}, "missing_install_dir"};
   last_user_data_dir_ = user_data_dir;
   if (subcommand != "sync") {
-    if (out_args) out_args->install_dir = install_dir_utf8;
+    if (out_args) {
+      out_args->install_dir = install_dir_utf8;
+      out_args->primary_profile_slug = core_.config().primary_profile_slug;
+    }
     d.allow_upload = true; d.reason = "ok"; return d;
   }
   if (!core_.hydrated())
@@ -414,7 +422,11 @@ InstallDecision ZanSyncInstallController::ResolveInstallArgsForCommand(
     RefreshHelperSnapshotAsync(user_data_dir, /*force_rerun=*/false);
   }
   if (d.kind == InstallDecisionKind::kAccept && d.allow_upload && !d.bucket_id.empty()) {
-    if (out_args) { out_args->install_dir = install_dir_utf8; out_args->bucket_id = d.bucket_id; }
+    if (out_args) {
+      out_args->install_dir = install_dir_utf8;
+      out_args->bucket_id = d.bucket_id;
+      out_args->primary_profile_slug = core_.config().primary_profile_slug;
+    }
     if (d.state_mutated) NotifyChanged();
   }
   return d;

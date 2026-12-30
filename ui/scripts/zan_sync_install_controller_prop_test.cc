@@ -799,11 +799,24 @@ struct Harness {
     CheckInvariantsAfterStep(drain_before);
   }
 
-  void EvSignOutBrowserWide() {
-    BeginStep("SignOutBrowserWide()");
+  void EvSignOutBrowserWide(
+      std::optional<uint64_t> min_target_gen = std::nullopt) {
+    BeginStep(min_target_gen.has_value()
+                  ? "SignOutBrowserWide(min=" +
+                        std::to_string(*min_target_gen) + ")"
+                  : "SignOutBrowserWide()");
     const uint64_t drain_before = drain_notify_count;
-    const uint64_t target_gen = oracle.EffectiveGen() + 1;
-    oracle.high_water_gen = target_gen;
+    const uint64_t eff = oracle.EffectiveGen();
+    if (min_target_gen.has_value() && *min_target_gen > 0 &&
+        eff > *min_target_gen) {
+      (void)ctrl.SignOutBrowserWide({}, min_target_gen);
+      oracle.FlushRemainingInlineHelpers(ctrl.config());
+      CheckInvariantsAfterStep(drain_before);
+      return;
+    }
+    const uint64_t target_gen =
+        min_target_gen.has_value() ? *min_target_gen : (eff + 1);
+    oracle.high_water_gen = (std::max)(oracle.high_water_gen, target_gen);
     const uint64_t iid = oracle.next_intent_id++;
     OracleIntent oi;
     oi.id = iid;
@@ -811,9 +824,11 @@ struct Harness {
     oi.target_gen = target_gen;
     oracle.queue.push_back(oi);
 
-    (void)ctrl.SignOutBrowserWide([this, iid](bool ok, std::string) {
-      oracle.OnNonHelperSettledById(iid, ok, ctrl.config());
-    });
+    (void)ctrl.SignOutBrowserWide(
+        [this, iid](bool ok, std::string) {
+          oracle.OnNonHelperSettledById(iid, ok, ctrl.config());
+        },
+        min_target_gen);
     oracle.FlushRemainingInlineHelpers(ctrl.config());
     CheckInvariantsAfterStep(drain_before);
   }
@@ -939,6 +954,33 @@ struct Harness {
     const uint64_t drain_before = drain_notify_count;
     const bool was_hydrated = ctrl.hydrated();
     const uint64_t eff_before = oracle.EffectiveGen();
+    const auto cfg_before = ctrl.config();
+    const auto committed_snap_before = ctrl.committed_helper_snapshot();
+    bool has_pending_signout_at_next = false;
+    bool has_pending_own_helper_at_next = false;
+    auto inspect_pending = [&](const OracleIntent& e) {
+      if (e.kind == OracleIntentKind::kSignOut &&
+          e.target_gen >= expected_gen + 1) {
+        has_pending_signout_at_next = true;
+      }
+      if (e.kind == OracleIntentKind::kApplyHelper && e.snap.valid &&
+          e.snap.auth_generation >= expected_gen + 1) {
+        if (!e.snap.signed_out && e.snap.auth_generation == expected_gen + 1 &&
+            zan::SyncEmailsEqualIgnoreCase(e.snap.account_email, email)) {
+          has_pending_own_helper_at_next = true;
+        } else {
+          has_pending_signout_at_next = true;
+        }
+      }
+    };
+    if (oracle.has_in_flight_write) inspect_pending(oracle.in_flight_write);
+    for (const auto& e : oracle.queue) inspect_pending(e);
+    const bool committed_own_helper_ok =
+        committed_snap_before.valid && !committed_snap_before.signed_out &&
+        committed_snap_before.auth_generation == expected_gen + 1 &&
+        zan::SyncEmailsEqualIgnoreCase(committed_snap_before.account_email,
+                                       email) &&
+        !cfg_before.account_email.empty();
     const uint64_t iid = oracle.next_intent_id++;
     const bool had_inflight = oracle.has_in_flight_write;
     current_sync_call_id = iid;
@@ -969,10 +1011,16 @@ struct Harness {
       RecordViolation("I7", "SetSyncEnabled accepted while !hydrated");
     }
     const bool allowed_own_refresh_ahead =
-        enabled && expected_gen + 1 == eff_before && !email.empty();
+        enabled && expected_gen + 1 == eff_before && !email.empty() &&
+        !has_pending_signout_at_next &&
+        (committed_own_helper_ok || has_pending_own_helper_at_next);
     if (was_hydrated && expected_gen != eff_before && !allowed_own_refresh_ahead &&
         d.kind != zan::InstallDecisionKind::kRejectStaleGeneration) {
       RecordViolation("I7", "SetSyncEnabled accepted stale expected_auth_gen");
+    }
+    if (enabled && ctrl.config().enabled && ctrl.config().account_email.empty()) {
+      RecordViolation("I7", "SetSyncEnabled(true) produced enabled=true with "
+                            "empty account_email");
     }
     oracle.FlushRemainingInlineHelpers(ctrl.config());
     CheckInvariantsAfterStep(drain_before);
@@ -985,6 +1033,10 @@ struct Harness {
     const bool was_scan_commit =
         oracle.has_in_flight_write &&
         oracle.in_flight_write.kind == OracleIntentKind::kScanComplete;
+    const bool was_set_sync_enabled_true =
+        oracle.has_in_flight_write &&
+        oracle.in_flight_write.kind == OracleIntentKind::kSetSyncEnabled &&
+        oracle.in_flight_write.bool_arg;
     const bool scan_had_helper =
         was_scan_commit && oracle.in_flight_write.snap.valid;
     const zan::InstallSyncConfig cfg_before_write = ctrl.config();
@@ -992,6 +1044,11 @@ struct Harness {
     pending_writes.pop_front();
     oracle.OnPersistCompleted(ok, cur.candidate);
     if (cur.done) cur.done(ok, ok ? std::string() : std::string("disk_full"));
+    if (ok && was_set_sync_enabled_true && ctrl.config().enabled &&
+        ctrl.config().account_email.empty()) {
+      RecordViolation("I7", "SetSyncEnabled(true) commit produced enabled=true "
+                            "with empty account_email");
+    }
     if (ok && was_scan_commit &&
         (cfg_before_write.migrated || cfg_before_write.explicitly_disabled)) {
       const auto& after = ctrl.config();
@@ -1685,7 +1742,12 @@ bool RunRandomFuzzer(uint64_t* out_total_steps,
         } else if (pick < 89) {
           h.EvCancelForeignAccount(kProfiles[rng.Range(3)]);
         } else if (pick < 92) {
-          h.EvSignOutBrowserWide();
+          const uint64_t eff = h.oracle.EffectiveGen();
+          if (eff > 0 && rng.Chance(1, 2)) {
+            h.EvSignOutBrowserWide(eff);
+          } else {
+            h.EvSignOutBrowserWide();
+          }
         } else if (pick < 94) {
           h.EvSetFeatureEnabled(rng.Chance(1, 2));
         } else if (pick < 97) {
@@ -1748,6 +1810,7 @@ enum class BfsAction : uint8_t {
   kWriteFail,
   kFireRetry,
   kSignOut,
+  kSignOutSameGen,
   kResolveProfile1,
   kConfirmProfile1,
   kSetFeatureOff,
@@ -1844,6 +1907,9 @@ void ApplyBfsAction(Harness& h, BfsAction act) {
       break;
     case BfsAction::kSignOut:
       h.EvSignOutBrowserWide();
+      break;
+    case BfsAction::kSignOutSameGen:
+      if (eff > 0) h.EvSignOutBrowserWide(eff);
       break;
     case BfsAction::kResolveProfile1:
       h.EvResolveOrAssignBucket("Profile 1", "p_1111222233334444",
@@ -2011,6 +2077,9 @@ bool RunBoundedBfs(uint64_t* out_states_explored,
       if (h.ctrl.config().feature_enabled && !h.ctrl.config().enabled) {
         next_actions.push_back(BfsAction::kSetSyncEnabledOn);
         next_actions.push_back(BfsAction::kSetSyncEnabledOnPrevGen);
+      }
+      if (node.path.size() <= 2 && !h.ctrl.config().account_email.empty()) {
+        next_actions.push_back(BfsAction::kSignOutSameGen);
       }
       if (node.path.size() <= 1) {
         next_actions.push_back(BfsAction::kSignOut);

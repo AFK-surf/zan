@@ -53,6 +53,7 @@ enum class SyncTriggerReason {
   kForegroundPoll,
   kBackgroundPoll,
   kBackoffRetry,
+  kInstallReady,
 };
 
 struct SyncDueEntry {
@@ -298,6 +299,25 @@ class SyncScheduler {
     in_flight_epoch_ = 0;
     RestoreAllInFlightDirty();
     return true;
+  }
+
+  // Schedules a prompt retry (clearing any backoff) once a transient local
+  // deferral (such as an async install-config bucket bind write) has drained.
+  // No-op when not schedulable or already in-flight.
+  void ScheduleImmediateRetry(int64_t now_ms, int64_t delay_ms = 0) {
+    if (!CanSchedule() || in_flight_) return;
+    consecutive_failures_ = 0;
+    offline_retry_failures_ = 0;
+    backoff_until_ms_.reset();
+    int64_t clamped_delay = delay_ms > 0 ? delay_ms : 0;
+    if (clamped_delay > kSyncStartupPullDelayMs) {
+      clamped_delay = kSyncStartupPullDelayMs;
+    }
+    const int64_t due = ClampAdd(now_ms, clamped_delay);
+    if (!immediate_due_ms_.has_value() || due < *immediate_due_ms_) {
+      immediate_reason_ = SyncTriggerReason::kInstallReady;
+      immediate_due_ms_ = due;
+    }
   }
 
   // Enters `paused_reauth` and preserves pending dirty changes so edits made

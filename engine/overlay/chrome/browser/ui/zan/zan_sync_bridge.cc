@@ -609,10 +609,28 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   cmd_in.loopback_base = loopback_base;
   std::string loopback_keyring_utf8;
   if (!loopback_base.empty() && !user_data_dir.empty()) {
-    loopback_keyring_utf8 =
-        user_data_dir.AppendASCII("sync")
-            .AppendASCII("loopback-keyring-" + valid_profile + ".json")
-            .AsUTF8Unsafe();
+    const base::FilePath sync_dir = user_data_dir.AppendASCII("sync");
+    bool install_exists = false;
+    bool primary_exists = false;
+    bool profile_exists = false;
+    if (!install_args.install_dir.empty()) {
+      install_exists = base::PathExists(
+          sync_dir.AppendASCII("loopback-keyring-install.json"));
+      if (!install_args.primary_profile_slug.empty()) {
+        const std::string valid_primary =
+            ValidateSyncProfileId(install_args.primary_profile_slug);
+        if (!valid_primary.empty()) {
+          primary_exists = base::PathExists(sync_dir.AppendASCII(
+              "loopback-keyring-" + valid_primary + ".json"));
+        }
+      }
+      profile_exists = base::PathExists(
+          sync_dir.AppendASCII("loopback-keyring-" + valid_profile + ".json"));
+    }
+    const std::string keyring_name = ResolveLoopbackKeyringFileName(
+        subcommand, valid_profile, install_args, install_exists, primary_exists,
+        profile_exists);
+    loopback_keyring_utf8 = sync_dir.AppendASCII(keyring_name).AsUTF8Unsafe();
     cmd_in.loopback_keyring_file = loopback_keyring_utf8;
   }
   cmd_in.install_args = install_args;

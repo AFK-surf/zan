@@ -320,6 +320,35 @@ void TestBackoffOfflineReauthAndEpochGuard() {
           "new sync can start cleanly after CancelInFlightSync");
   }
 
+  // ScheduleImmediateRetry: clears backoff and schedules a prompt kInstallReady
+  // trigger without violating in-flight or signed-out guards.
+  {
+    zan::SyncScheduler ir;
+    ir.ScheduleImmediateRetry(100000, 50);
+    Check(!ir.NextDueMs(100000).has_value(),
+          "ScheduleImmediateRetry is no-op while signed out");
+    ir.OnSessionActivated(100000, /*schedule_startup_pull=*/false);
+    const uint64_t ep = ir.OnSyncStarted();
+    Check(ir.OnSyncFailure(ep, 100100, false, false), "enter 30s backoff");
+    Check(ir.backoff_until_ms().has_value() && ir.consecutive_failures() == 1,
+          "backoff armed before ScheduleImmediateRetry");
+    ir.ScheduleImmediateRetry(100200, 50);
+    Check(!ir.backoff_until_ms().has_value() && ir.consecutive_failures() == 0,
+          "ScheduleImmediateRetry clears stale backoff");
+    const auto due = ir.NextDueEntry(100200);
+    Check(due.has_value() && due->due_ms == 100250 &&
+              due->reason == zan::SyncTriggerReason::kInstallReady,
+          "ScheduleImmediateRetry sets prompt kInstallReady due");
+    Check(ir.PollDue(100250) == zan::SyncTriggerReason::kInstallReady,
+          "ScheduleImmediateRetry fires at due_ms");
+    // Clamp excessively large delay to kSyncStartupPullDelayMs.
+    ir.ScheduleImmediateRetry(100300, 999999);
+    const auto clamped = ir.NextDueEntry(100300);
+    Check(clamped.has_value() &&
+              clamped->due_ms <= 100300 + zan::kSyncStartupPullDelayMs,
+          "ScheduleImmediateRetry clamps delay to startup pull window");
+  }
+
   // Re-login resets failures & resumes.
   s.OnSessionActivated(910000);
   Check(!s.is_paused_reauth() && s.consecutive_failures() == 0,

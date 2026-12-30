@@ -57,6 +57,103 @@ inline int64_t ComputeHelperRefreshRetryDelayMs(uint32_t attempt) {
 inline bool IsTransientInstallDeferral(const InstallDecision& d) {
   return d.kind == InstallDecisionKind::kDeferScanIncomplete || d.kind == InstallDecisionKind::kDeferWritePending;
 }
+
+inline constexpr int kMaxImmediateInstallDeferralRetries = 3;
+inline constexpr int64_t kInstallDeferralImmediateRetryDelayMs = 50;
+
+enum class TransientInstallDeferralAction {
+  kDeferUntilControllerChanged,
+  kRetryImmediately,
+  kFallbackBackoff,
+};
+
+inline TransientInstallDeferralAction DecideTransientInstallDeferralAction(
+    int next_consecutive_deferrals,
+    bool has_pending_writes,
+    bool needs_helper_verification,
+    ScanCompleteness scan_state) {
+  if (next_consecutive_deferrals > kMaxImmediateInstallDeferralRetries) {
+    return TransientInstallDeferralAction::kFallbackBackoff;
+  }
+  if (!has_pending_writes && !needs_helper_verification) {
+    if (scan_state == ScanCompleteness::kComplete) {
+      return TransientInstallDeferralAction::kRetryImmediately;
+    }
+    if (scan_state == ScanCompleteness::kNotStarted) {
+      return TransientInstallDeferralAction::kFallbackBackoff;
+    }
+  }
+  return TransientInstallDeferralAction::kDeferUntilControllerChanged;
+}
+
+inline bool ShouldResumeDeferredInstallSync(
+    bool install_defer_retry_pending,
+    bool has_pending_writes,
+    bool needs_helper_verification,
+    ScanCompleteness scan_state,
+    bool effective_enabled,
+    bool can_export,
+    bool scheduler_signed_in,
+    bool session_busy,
+    bool install_paused) {
+  return install_defer_retry_pending && !has_pending_writes &&
+         !needs_helper_verification &&
+         scan_state == ScanCompleteness::kComplete && effective_enabled &&
+         can_export && scheduler_signed_in && !session_busy && !install_paused;
+}
+
+enum class LocalProfileAccountAction {
+  kActivate,
+  kSignOut,
+  kPauseBlocked,
+};
+
+struct LocalProfileAccountResolution {
+  LocalProfileAccountAction action = LocalProfileAccountAction::kSignOut;
+  std::string resolved_account_email;
+  std::string resolved_state;
+  bool inherited_from_install = false;
+};
+
+inline LocalProfileAccountResolution ResolveLocalProfileAccountOnLoad(
+    bool multi_profile_enabled,
+    bool eff_enabled,
+    bool install_hydrated,
+    const InstallSyncConfig& install_cfg,
+    bool should_block_upload,
+    std::string_view local_account_email,
+    std::string_view local_state) {
+  LocalProfileAccountResolution res;
+  res.resolved_account_email = ValidateExpectedSyncEmail(local_account_email);
+  res.resolved_state = std::string(local_state);
+  if (!eff_enabled) {
+    res.action = LocalProfileAccountAction::kSignOut;
+    return res;
+  }
+  if (multi_profile_enabled && should_block_upload) {
+    res.action = LocalProfileAccountAction::kPauseBlocked;
+    return res;
+  }
+  if (multi_profile_enabled && res.resolved_account_email.empty() &&
+      install_hydrated && install_cfg.enabled &&
+      !install_cfg.explicitly_disabled) {
+    const std::string install_email =
+        ValidateExpectedSyncEmail(install_cfg.account_email);
+    if (!install_email.empty()) {
+      res.resolved_account_email = install_email;
+      res.inherited_from_install = true;
+      if (res.resolved_state.empty() || res.resolved_state == "signed_out") {
+        res.resolved_state = "synced";
+      }
+    }
+  }
+  if (!res.resolved_account_email.empty()) {
+    res.action = LocalProfileAccountAction::kActivate;
+  } else {
+    res.action = LocalProfileAccountAction::kSignOut;
+  }
+  return res;
+}
 inline const char* InstallDecisionReason(InstallDecisionKind kind) {
   switch (kind) {
     case InstallDecisionKind::kAccept: return "ok";
@@ -530,6 +627,7 @@ class InstallSyncControllerCore {
     }
     if (eff == pre_login_gen + 1) {
       if (MatchesLoginHelperSnap(committed_helper_snapshot_, pre_login_gen + 1, login_email) &&
+          !cfg_.account_email.empty() &&
           !(write_in_flight_ && in_flight_intent_.kind == IntentKind::kSignOut &&
             in_flight_intent_.target_gen >= pre_login_gen + 1)) {
         for (const auto& e : write_queue_)
@@ -739,6 +837,7 @@ class InstallSyncControllerCore {
           const bool own_refresh_landed_ok =
               (cand.auth_generation == pi.target_gen + 1 &&
                high_water_generation_ == pi.target_gen + 1 &&
+               !cand.account_email.empty() &&
                MatchesLoginHelperSnap(committed_helper_snapshot_, pi.target_gen + 1, pi.obs_email));
           if (!same_gen_ok && !own_refresh_landed_ok) {
             *err = "stale_generation"; return EvalOutcome::kReject;
