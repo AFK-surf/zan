@@ -52,6 +52,13 @@
 #include "zan_remote_ax_tree.h"
 #include "zan_remote_win_api.h"
 #include "zan_remote_win_policy.h"
+#include "zan_win_gpu_budget.h"
+
+static_assert(kZanWinGpuLiveBytes == 512ULL * 1024ULL * 1024ULL,
+              "Windows GPU live_bytes budget must be 512 MiB");
+static_assert(kZanWinGpuLiveBytes >= static_cast<uint64_t>(IV_GPU_LIVE_BYTES) &&
+                  kZanWinGpuLiveBytes <= static_cast<uint64_t>(IV_GPU_LIVE_BYTES_MAX),
+              "Windows GPU live_bytes budget must stay within [IV_GPU_LIVE_BYTES, IV_GPU_LIVE_BYTES_MAX]");
 
 namespace {
 
@@ -637,7 +644,7 @@ int run_v2_report_probe(const char* remote_dll_utf8, const char* gpu_dll_utf8) {
   g_ivo_now_ms = 100.0;
   g_ivo_outside_reset_calls = 0;
   ivo_configure(IV_WIRE_V2, IV_SHADER_LANG_HLSL, kGrantedV2Caps,
-                0u, IV_GPU_LIVE_BYTES, true);
+                0u, kZanWinGpuLiveBytes, true);
   CHECK(ivo_gpu3d_caps() == 0);
   CHECK(g_ivo_outside_reset_calls == 0);
   ivo_report(rep_buf, init_rlen);
@@ -1050,6 +1057,7 @@ int main(int argc, char** argv) {
   const ZanGpuApi* gpu_api = gpu_v1_fn();
   const ZanGpuApi2* gpu_api2 = gpu_v2_fn();
   const ZanGpuApi* gpu_test_api = gpu_test_v1_fn();
+  const ZanGpuApi2* gpu_test_api2 = gpu_test_v2_fn();
   CHECK(remote != nullptr && remote->struct_size == sizeof(ZanRemoteWinApi));
   CHECK(remote->report != nullptr && remote->capabilities != nullptr &&
         remote->input_ax_action != nullptr &&
@@ -1058,6 +1066,8 @@ int main(int argc, char** argv) {
   CHECK(gpu_api2 != nullptr && gpu_api2->struct_size == sizeof(ZanGpuApi2) &&
         gpu_api2->calls.create != nullptr && gpu_api2->take_report != nullptr);
   CHECK(gpu_test_api != nullptr && gpu_test_api->create != nullptr);
+  CHECK(gpu_test_api2 != nullptr && gpu_test_api2->struct_size == sizeof(ZanGpuApi2) &&
+        gpu_test_api2->calls.create != nullptr && gpu_test_api2->take_report != nullptr);
 
   RemoteSinkState sink = {};
   double now_ms = qpc_now_ms();
@@ -2238,6 +2248,199 @@ int main(int argc, char** argv) {
     }
     check_warp_refcounts(wt_atlas, "compact_atlas_1801_destroy");
     close_warp_target(wt_atlas);
+  }
+
+  // ---- 7e. Multi-window ring-fill glyph atlas overflow (#1801): 128 MiB red control vs 512 MiB green acceptance ----
+  // Proves two properties on real D3D11 WARP:
+  //   (1) Red control (live_bytes = 0 -> 128 MiB default via zan_invar_gpu_test.dll):
+  //       Growing surfaces to 4096x2048 (32 MiB/surface via y>=1024 then x=2048) fills
+  //       128 MiB across surfaces 1..4 and returns exact IV_LIMIT (not IV_INVALID) on surface 5.
+  //   (2) Green acceptance (production zan_invar_gpu.dll with kZanWinGpuLiveBytes = 512 MiB):
+  //       6 surfaces x 4096x2048 (192 MiB) and 9 surfaces x 2048x2048 (144 MiB) all encode
+  //       with 0 IV_LIMIT, 0 device_lost, and 0 COM leaks.
+  {
+    constexpr uint32_t kCapsV2 =
+        IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D;
+    CHECK(kZanWinGpuLiveBytes == 512ULL * 1024ULL * 1024ULL);
+    CHECK(kZanWinGpuLiveBytes >= static_cast<uint64_t>(IV_GPU_LIVE_BYTES));
+    CHECK(kZanWinGpuLiveBytes <= static_cast<uint64_t>(IV_GPU_LIVE_BYTES_MAX));
+
+    auto encode_atlas_pkt = [&](const ZanLease& lease,
+                                uint64_t base_serial,
+                                uint32_t flags,
+                                iv_rect rect,
+                                uint8_t fill_byte,
+                                std::vector<uint8_t>& out_pkt) -> bool {
+      const size_t px_bytes = static_cast<size_t>(rect.width) * rect.height * 4u;
+      std::vector<uint8_t> pixels(px_bytes, fill_byte);
+      iv_frame f = {};
+      f.struct_size = sizeof(f);
+      f.abi_version = IV_WIRE_V2;
+      f.capabilities = kCapsV2;
+      f.flags = flags;
+      f.epoch = lease.epoch;
+      f.generation = lease.generation;
+      f.serial = lease.serial;
+      f.base_serial = base_serial;
+      f.surface = lease.surface;
+      f.slot = lease.slot;
+      f.atlas_generation = 1;
+      f.width = static_cast<uint32_t>(kWidth);
+      f.height = static_cast<uint32_t>(kHeight);
+      f.scale = static_cast<float>(kScale);
+      f.logical_width = static_cast<float>(kWidth);
+      f.logical_height = static_cast<float>(kHeight);
+      f.clear[3] = 1.0f;
+      if ((flags & IV_FULL_FRAME) == 0u) {
+        f.damage_count = 1;
+        f.damage[0] = {0u, 0u, 16u, 16u};
+      }
+      f.update_count = 1;
+      f.updates[0].id = IV_ATLAS_MASK;
+      f.updates[0].format = IV_BGRA8_PREMUL;
+      f.updates[0].rect = rect;
+      f.updates[0].length = static_cast<uint32_t>(px_bytes);
+      f.updates[0].pixels = pixels.data();
+
+      out_pkt.resize(IV_WIRE_V2_HEADER_BYTES + 1024u + px_bytes);
+      size_t written = 0;
+      if (iv_wire_encode(&f, nullptr, 0, out_pkt.data(), out_pkt.size(), &written) != IV_OK) {
+        return false;
+      }
+      out_pkt.resize(written);
+      return true;
+    };
+
+    // (1) Red control: live_bytes = 0 (default 128 MiB) MUST hit exact IV_LIMIT on surface 5.
+    {
+      constexpr uint64_t kEpochRed = 7;
+      WarpTarget wt_red = {};
+      CHECK(open_warp_target(wt_red));
+      CHECK(SetEnvironmentVariableW(L"ZAN_GPU_TEST_LIVE_BYTES", L"0") != 0);
+      void* gpu_red = gpu_test_api2->calls.create(wt_red.dev, wt_red.ctx, kEpochRed);
+      CHECK(SetEnvironmentVariableW(L"ZAN_GPU_TEST_LIVE_BYTES", nullptr) != 0);
+      CHECK(gpu_red != nullptr);
+      CHECK(!gpu_test_lost_fn(gpu_red));
+
+      if (gpu_red) {
+        bool hit_limit = false;
+        uint32_t bound_count = 0;
+        for (uint32_t s = 1; s <= 6; ++s) {
+          // Step 1: y=1024 grows IV_ATLAS_MASK to 2048x2048 (16 MiB).
+          ZanLease l1 = {kEpochRed, 1u, 1u, s, 0u};
+          std::vector<uint8_t> pkt1;
+          CHECK(encode_atlas_pkt(l1, 0u, IV_FULL_FRAME | IV_FULL_RESOURCES,
+                                 {0u, 1024u, 128u, 22u}, 0x40u, pkt1));
+          SetLastError(0);
+          const bool ok1 = gpu_test_api2->calls.encode(gpu_red, l1, wt_red.ctx, wt_red.target,
+                                                       pkt1.data(), pkt1.size());
+          bound_count = s;
+          if (s <= 4) {
+            CHECK(ok1);
+            CHECK(!gpu_test_lost_fn(gpu_red));
+            CHECK(gpu_test_api2->calls.retire(gpu_red, l1));
+          } else {
+            const DWORD err = GetLastError();
+            CHECK(!ok1);
+            CHECK(err == (static_cast<DWORD>(kZanGpuTestLastRcMask) | static_cast<DWORD>(IV_LIMIT)));
+            CHECK(!gpu_test_lost_fn(gpu_red));
+            hit_limit = true;
+            break;
+          }
+
+          // Step 2: x=2048 grows IV_ATLAS_MASK to 4096x2048 (32 MiB/surface; 4 surfaces = 128 MiB).
+          ZanLease l2 = {kEpochRed, 1u, 2u, s, 1u};
+          std::vector<uint8_t> pkt2;
+          CHECK(encode_atlas_pkt(l2, 1u, 0u, {2048u, 0u, 128u, 22u}, 0x80u, pkt2));
+          CHECK(gpu_test_api2->calls.encode(gpu_red, l2, wt_red.ctx, wt_red.target,
+                                            pkt2.data(), pkt2.size()));
+          CHECK(!gpu_test_lost_fn(gpu_red));
+          CHECK(gpu_test_api2->calls.retire(gpu_red, l2));
+        }
+        CHECK(hit_limit);
+        for (uint32_t s = 1; s <= bound_count; ++s) {
+          ZanLease lu = {kEpochRed, 1u, 1u, s, 0u};
+          CHECK(gpu_test_api2->calls.unbind(gpu_red, lu));
+        }
+        CHECK(gpu_test_api2->calls.destroy(gpu_red));
+        gpu_red = nullptr;
+        printf("remote_win_gpu_test: [multi_win_atlas_red_128m] surface 5 tripped exact IV_LIMIT OK\n");
+      }
+      check_warp_refcounts(wt_red, "multi_win_atlas_red_128m_destroy");
+      close_warp_target(wt_red);
+    }
+
+    // (2a) Green acceptance: production zan_invar_gpu.dll (512 MiB) handles 6 surfaces x 4096x2048 (192 MiB).
+    {
+      constexpr uint64_t kEpochGreen6 = 8;
+      WarpTarget wt_6 = {};
+      CHECK(open_warp_target(wt_6));
+      void* gpu_6 = gpu_api2->calls.create(wt_6.dev, wt_6.ctx, kEpochGreen6);
+      CHECK(gpu_6 != nullptr);
+      CHECK(!gpu_lost_fn(gpu_6));
+
+      if (gpu_6) {
+        for (uint32_t s = 1; s <= 6; ++s) {
+          ZanLease l1 = {kEpochGreen6, 1u, 1u, s, 0u};
+          std::vector<uint8_t> pkt1;
+          CHECK(encode_atlas_pkt(l1, 0u, IV_FULL_FRAME | IV_FULL_RESOURCES,
+                                 {0u, 1024u, 128u, 22u}, 0x50u, pkt1));
+          CHECK(gpu_api2->calls.encode(gpu_6, l1, wt_6.ctx, wt_6.target,
+                                       pkt1.data(), pkt1.size()));
+          CHECK(!gpu_lost_fn(gpu_6));
+          CHECK(gpu_api2->calls.retire(gpu_6, l1));
+
+          ZanLease l2 = {kEpochGreen6, 1u, 2u, s, 1u};
+          std::vector<uint8_t> pkt2;
+          CHECK(encode_atlas_pkt(l2, 1u, 0u, {2048u, 0u, 128u, 22u}, 0x90u, pkt2));
+          CHECK(gpu_api2->calls.encode(gpu_6, l2, wt_6.ctx, wt_6.target,
+                                       pkt2.data(), pkt2.size()));
+          CHECK(!gpu_lost_fn(gpu_6));
+          CHECK(gpu_api2->calls.retire(gpu_6, l2));
+        }
+        for (uint32_t s = 1; s <= 6; ++s) {
+          ZanLease lu = {kEpochGreen6, 1u, 2u, s, 1u};
+          CHECK(gpu_api2->calls.unbind(gpu_6, lu));
+        }
+        CHECK(gpu_api2->calls.destroy(gpu_6));
+        gpu_6 = nullptr;
+        printf("remote_win_gpu_test: [multi_win_atlas_6x4096x2048] 192 MiB under 512 MiB budget OK\n");
+      }
+      check_warp_refcounts(wt_6, "multi_win_atlas_6x4096x2048_destroy");
+      close_warp_target(wt_6);
+    }
+
+    // (2b) Green acceptance: production zan_invar_gpu.dll (512 MiB) handles 9 surfaces x 2048x2048 (144 MiB).
+    {
+      constexpr uint64_t kEpochGreen9 = 9;
+      WarpTarget wt_9 = {};
+      CHECK(open_warp_target(wt_9));
+      void* gpu_9 = gpu_api2->calls.create(wt_9.dev, wt_9.ctx, kEpochGreen9);
+      CHECK(gpu_9 != nullptr);
+      CHECK(!gpu_lost_fn(gpu_9));
+
+      if (gpu_9) {
+        for (uint32_t s = 1; s <= 9; ++s) {
+          ZanLease l1 = {kEpochGreen9, 1u, 1u, s, 0u};
+          std::vector<uint8_t> pkt1;
+          CHECK(encode_atlas_pkt(l1, 0u, IV_FULL_FRAME | IV_FULL_RESOURCES,
+                                 {0u, 1024u, 128u, 22u}, 0x60u, pkt1));
+          CHECK(gpu_api2->calls.encode(gpu_9, l1, wt_9.ctx, wt_9.target,
+                                       pkt1.data(), pkt1.size()));
+          CHECK(!gpu_lost_fn(gpu_9));
+          CHECK(gpu_api2->calls.retire(gpu_9, l1));
+        }
+        for (uint32_t s = 1; s <= 9; ++s) {
+          ZanLease lu = {kEpochGreen9, 1u, 1u, s, 0u};
+          CHECK(gpu_api2->calls.unbind(gpu_9, lu));
+        }
+        CHECK(gpu_api2->calls.destroy(gpu_9));
+        gpu_9 = nullptr;
+        printf("remote_win_gpu_test: [multi_win_atlas_9x2048x2048] 144 MiB under 512 MiB budget OK\n");
+      }
+      check_warp_refcounts(wt_9, "multi_win_atlas_9x2048x2048_destroy");
+      close_warp_target(wt_9);
+    }
   }
 
   // ---- 8. Wire v2 (`zan_gpu_v2` + level-7 `ZAN_REMOTE_WITH_REPORTS`) in fresh child process ----
