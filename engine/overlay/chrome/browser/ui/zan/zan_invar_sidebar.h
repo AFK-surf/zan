@@ -76,6 +76,7 @@ class ZoomController;
 
 namespace zan {
 
+struct SessionPlacement;
 struct ZanDownloadDragDiskProbe;
 enum class ToolbarIntent;
 class ZanArcImport;
@@ -721,6 +722,15 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static std::string ParseSpaceThemeFields(const base::DictValue* raw,
                                            base::DictValue* fields);
   static uint64_t NextPinGeneration();
+  static content::WebContents* AddAsleepTabForSidebar(
+      BrowserWindowInterface* browser,
+      const std::string& url,
+      const std::string& title,
+      bool pinned,
+      const SessionPlacement& placement);
+  static bool IsTabAsleepForSidebar(content::WebContents* wc);
+  static std::string ExplicitCommittedPageTitleForSidebar(
+      content::WebContents* wc);
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
   const base::DictValue* FindFavorite(const std::string& id) const;
   void TakeFavorites(const std::string& profile_id, base::DictValue& applied);

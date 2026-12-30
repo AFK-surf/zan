@@ -366,6 +366,7 @@ source_set("zan") {
     "zan_invar_mount.h",
     "zan_invar_sidebar.cc",
     "zan_invar_sidebar_folders.cc",
+    "zan_invar_sidebar_held_back_rows.cc",
     "zan_invar_sidebar_spaces.cc",
     "zan_invar_sidebar.h",
     "zan_little_zan.cc",
