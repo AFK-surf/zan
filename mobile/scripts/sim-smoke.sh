@@ -15,6 +15,7 @@ INCOG_TITLE="Zan Secret Incognito"
 
 ROUNDS=1
 MODE=""
+TACTILE_MODE=0
 APP_PATH=""
 APK_PATH=""
 OUT_DIR=""
@@ -64,6 +65,9 @@ Options:
   --self-test              Run offline assertion-engine unit tests (no simulator/network required).
   --ios-sim                Run deterministic iOS Simulator smoke + cold-kill restore verification.
   --android-apk            Run deterministic Android Emulator smoke + cold-kill restore verification.
+  --tactile                With --ios-sim or --android-apk, run the 4-step real-page Tactile style
+                           verification (Settings regular check, Edit Space Icons->Emoji swipe,
+                           real local page + Page Sheet, cold-kill persistence) with zero retries.
   --ab-summary <path|->    Summarize paired bidirectional (forward A->B / reverse B->A) cold-start A/B JSON
                            (median, mean, sample SD, absolute ms delta, % delta, PASS/FAIL vs threshold).
   --ab-threshold-ms <ms>   Regression threshold in ms for --ab-summary / --coldstart-ab-spec (default: 50.0).
@@ -182,7 +186,19 @@ cleanup() {
       fi
     fi
     if [ -n "$CREATED_REVERSE_PORT" ]; then
-      run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" reverse --remove "tcp:${CREATED_REVERSE_PORT}" >/dev/null 2>&1 || true
+      if [ "${TACTILE_MODE:-0}" = "1" ]; then
+        if ! run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" reverse --remove "tcp:${CREATED_REVERSE_PORT}" >/dev/null 2>&1; then
+          echo "[cleanup] WARNING: failed to remove adb reverse tcp:${CREATED_REVERSE_PORT} on $ANDROID_ACTIVE_SERIAL" >&2
+        fi
+        local rev_list=""
+        if ! rev_list="$(run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" reverse --list 2>/dev/null)"; then
+          echo "[cleanup] WARNING: failed to verify adb reverse --list on $ANDROID_ACTIVE_SERIAL after removing tcp:${CREATED_REVERSE_PORT}" >&2
+        elif printf '%s\n' "$rev_list" | adb_reverse_list_has_device_port "$CREATED_REVERSE_PORT"; then
+          echo "[cleanup] WARNING: adb reverse tcp:${CREATED_REVERSE_PORT} still active on device side of $ANDROID_ACTIVE_SERIAL" >&2
+        fi
+      else
+        run_with_timeout 10 adb -s "$ANDROID_ACTIVE_SERIAL" reverse --remove "tcp:${CREATED_REVERSE_PORT}" >/dev/null 2>&1 || true
+      fi
     fi
     if [ "${#DISABLED_IMES[@]}" -gt 0 ]; then
       local dime
@@ -976,6 +992,7 @@ def serve_smoke_pages(bind_host, port_file, req_log_file, tls_cert=None, tls_key
         "/page-a": ("Zan Smoke Page A", "#0B3D91", "#FFFFFF", "ZAN SMOKE PAGE A", "Normal Tab 1 — Cold-Kill Persistence"),
         "/page-b": ("Zan Smoke Page B", "#0E6B3E", "#FFFFFF", "ZAN SMOKE PAGE B", "Normal Tab 2 — Cold-Kill Persistence"),
         "/incognito": ("Zan Secret Incognito", "#4A148C", "#FFFFFF", "ZAN SECRET INCOGNITO", "Private Tab — Must Never Persist"),
+        "/tactile-demo": ("Zan Tactile Demo", "#145A32", "#FFFFFF", "ZAN TACTILE PAGE", "Real Simulator Sheet & Cold-Kill Persistence"),
     }
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -5061,6 +5078,188 @@ elif cmd == "check-open-to":
         sys.stderr.write(f"FAIL: mobile_state.json open_to mismatch (got {got_val!r}, expected {expected_val!r})\n")
         sys.exit(1)
     print(f"PASS: mobile_state.json open_to={got_val}")
+elif cmd == "check-ui-style":
+    # check-ui-style <state_json> <expected_value> [context_label]
+    if len(sys.argv) < 4:
+        raise SystemExit("ERROR: check-ui-style requires <state_json> <expected_value> [context_label]")
+    state_path, expected_val = sys.argv[2], sys.argv[3]
+    ctx = sys.argv[4] if len(sys.argv) >= 5 else ""
+    settings_obj, st_err = _extract_settings_obj(state_path)
+    if st_err:
+        sys.stderr.write(f"FAIL: {st_err}\n")
+        sys.exit(1)
+    got_val = settings_obj.get("ui_style") if isinstance(settings_obj, dict) else None
+    if got_val != expected_val:
+        sys.stderr.write(f"FAIL: mobile_state.json ui_style mismatch (got {got_val!r}, expected {expected_val!r})\n")
+        sys.exit(1)
+    suffix = f" {ctx}" if ctx else ""
+    print(f"PASS: mobile_state.json ui_style={got_val}{suffix}")
+elif cmd == "ocr-assert":
+    # ocr-assert <png_path> [--must <regex>]... [--forbid <regex>]...
+    # Exit codes: 0=pass, 1=missing --must (retryable while waiting paint), 2=matched --forbid (fatal), 3=OCR/image error (fatal)
+    if len(sys.argv) < 3:
+        raise SystemExit("ERROR: ocr-assert requires <png_path> [--must <re> | --forbid <re>]...")
+    png_path = sys.argv[2]
+    must_pats, forbid_pats = [], []
+    i = 3
+    while i < len(sys.argv):
+        if sys.argv[i] == "--must" and i + 1 < len(sys.argv):
+            must_pats.append(sys.argv[i + 1]); i += 2
+        elif sys.argv[i] == "--forbid" and i + 1 < len(sys.argv):
+            forbid_pats.append(sys.argv[i + 1]); i += 2
+        else:
+            raise SystemExit(f"ERROR: unknown ocr-assert arg: {sys.argv[i]}")
+    try:
+        _decode_png_rgb_rows(png_path, max_row=32)
+        ocr_rows = _vision_ocr_rows(png_path)
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: ocr-assert tool/OCR error on {png_path}: {exc}\n")
+        sys.exit(3)
+    row_texts = [r["text"] for r in ocr_rows]
+    joined = "\n".join(row_texts)
+    for pat in forbid_pats:
+        if re.search(pat, joined, re.IGNORECASE):
+            sys.stderr.write(f"FAIL: ocr-assert matched forbidden /{pat}/ in {png_path}; OCR rows={row_texts}\n")
+            sys.exit(2)
+    for pat in must_pats:
+        if not re.search(pat, joined, re.IGNORECASE):
+            sys.stderr.write(f"FAIL: ocr-assert missing /{pat}/ in {png_path}; OCR rows={row_texts}\n")
+            sys.exit(1)
+    print(f"PASS: ocr-assert verified ({png_path}, rows={len(row_texts)})")
+elif cmd == "diff-region":
+    # diff-region <png1> <png2> <y0_frac> <y1_frac> [min_ratio]
+    if len(sys.argv) < 6:
+        raise SystemExit("ERROR: diff-region requires <png1> <png2> <y0_frac> <y1_frac> [min_ratio]")
+    p1, p2 = sys.argv[2], sys.argv[3]
+    y0_f, y1_f = float(sys.argv[4]), float(sys.argv[5])
+    min_ratio = float(sys.argv[6]) if len(sys.argv) >= 7 else 0.02
+    w1, h1, bpp1, rows1 = _decode_png_rgb_rows(p1)
+    w2, h2, bpp2, rows2 = _decode_png_rgb_rows(p2)
+    if (w1, h1) != (w2, h2):
+        sys.stderr.write(f"FAIL: diff-region dimension mismatch: {w1}x{h1} vs {w2}x{h2}\n")
+        sys.exit(1)
+    y0 = max(0, int(h1 * y0_f))
+    y1 = min(h1, int(h1 * y1_f))
+    if y1 <= y0 or w1 <= 0:
+        sys.stderr.write(f"FAIL: diff-region empty band [{y0},{y1}) for {w1}x{h1}\n")
+        sys.exit(1)
+    total = w1 * (y1 - y0)
+    changed = 0
+    for y in range(y0, y1):
+        r1 = rows1[y]
+        r2 = rows2[y]
+        for x in range(w1):
+            o1 = x * bpp1
+            o2 = x * bpp2
+            if bpp1 == 4:
+                a1 = r1[o1 + 3]
+                c1r = (r1[o1] * a1 + 255 * (255 - a1) + 127) // 255
+                c1g = (r1[o1 + 1] * a1 + 255 * (255 - a1) + 127) // 255
+                c1b = (r1[o1 + 2] * a1 + 255 * (255 - a1) + 127) // 255
+            else:
+                c1r, c1g, c1b = r1[o1], r1[o1 + 1], r1[o1 + 2]
+            if bpp2 == 4:
+                a2 = r2[o2 + 3]
+                c2r = (r2[o2] * a2 + 255 * (255 - a2) + 127) // 255
+                c2g = (r2[o2 + 1] * a2 + 255 * (255 - a2) + 127) // 255
+                c2b = (r2[o2 + 2] * a2 + 255 * (255 - a2) + 127) // 255
+            else:
+                c2r, c2g, c2b = r2[o2], r2[o2 + 1], r2[o2 + 2]
+            if abs(c1r - c2r) + abs(c1g - c2g) + abs(c1b - c2b) > 30:
+                changed += 1
+    ratio = changed / max(1, total)
+    if ratio < min_ratio:
+        sys.stderr.write(f"FAIL: diff-region ratio={ratio:.4f} < {min_ratio:.4f} ({changed}/{total} px in [{y0_f},{y1_f}])\n")
+        sys.exit(1)
+    print(f"PASS: diff-region REGION_DIFF_RATIO={ratio:.4f} changed={changed}/{total}")
+elif cmd == "check-space-emoji":
+    # check-space-emoji <before_state_json> <after_state_json> <space_id> [expected_before] [expected_after]
+    if len(sys.argv) < 5:
+        raise SystemExit("ERROR: check-space-emoji requires <before_state_json> <after_state_json> <space_id> [expected_before] [expected_after]")
+    before_path, after_path, space_id = sys.argv[2], sys.argv[3], sys.argv[4]
+    exp_before = sys.argv[5] if len(sys.argv) >= 6 else "briefcase"
+    exp_after = sys.argv[6] if len(sys.argv) >= 7 else "\U0001f680"
+    def _read_unique_icon_key(path, label):
+        with open(path, "r", encoding="utf-8") as sf:
+            st = json.load(sf)
+        spaces = st.get("spaces") if isinstance(st, dict) else None
+        if not isinstance(spaces, list):
+            sys.stderr.write(f"FAIL: check-space-emoji ({label}) missing spaces array in {path}\n")
+            sys.exit(1)
+        hits = [sp for sp in spaces if isinstance(sp, dict) and sp.get("id") == space_id]
+        if len(hits) != 1:
+            sys.stderr.write(f"FAIL: check-space-emoji ({label}) expected exactly 1 space {space_id!r} in {path}, found {len(hits)}\n")
+            sys.exit(1)
+        raw_icon = hits[0].get("icon_key")
+        if not isinstance(raw_icon, str):
+            sys.stderr.write(f"FAIL: check-space-emoji ({label}) icon_key for {space_id!r} must be str, got {type(raw_icon).__name__}: {raw_icon!r}\n")
+            sys.exit(1)
+        return raw_icon
+    before_icon = _read_unique_icon_key(before_path, "before")
+    after_icon = _read_unique_icon_key(after_path, "after")
+    if before_icon != exp_before:
+        sys.stderr.write(f"FAIL: check-space-emoji before icon_key for {space_id!r} mismatch: got {before_icon!r}, expected {exp_before!r}\n")
+        sys.exit(1)
+    if after_icon != exp_after or after_icon == before_icon:
+        sys.stderr.write(f"FAIL: check-space-emoji after icon_key for {space_id!r} mismatch: before={before_icon!r}, after={after_icon!r}, expected={exp_after!r}\n")
+        sys.exit(1)
+    print(f"PASS: space {space_id} transitioned icon_key {before_icon} -> {after_icon}")
+elif cmd == "check-tactile-log":
+    # check-tactile-log <platform> <log_path> [--app-id <id>]
+    if len(sys.argv) < 4:
+        raise SystemExit("ERROR: check-tactile-log requires <platform> <log_path> [--app-id <id>]")
+    plat = sys.argv[2]
+    log_path = sys.argv[3]
+    app_id = "surf.afk.zan"
+    i = 4
+    while i < len(sys.argv):
+        if sys.argv[i] == "--app-id" and i + 1 < len(sys.argv):
+            app_id = sys.argv[i + 1]; i += 2
+        else:
+            raise SystemExit(f"ERROR: unknown check-tactile-log arg: {sys.argv[i]}")
+    errs = _scan_fatal_log_file(log_path, plat, app_id=app_id)
+    if plat == "ios" and os.path.isfile(log_path):
+        fatal_err_re = re.compile(r"\bFatal error\b")
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            for idx, line in enumerate(lf, 1):
+                if fatal_err_re.search(line):
+                    errs.append(f"log fatal pattern [iOS Fatal error] at line {idx}: {line.strip()[:220]}")
+    if errs:
+        sys.stderr.write(f"FAIL: tactile fatal log scan failed ({plat}, {log_path}):\n")
+        for e in errs:
+            sys.stderr.write(f"  - {e}\n")
+        sys.exit(1)
+    print(f"PASS: tactile fatal log scan clean ({plat}, {log_path})")
+elif cmd == "write-tactile-summary":
+    # write-tactile-summary <out_dir> <platform> <exit_code>
+    from pathlib import Path
+    import hashlib
+    if len(sys.argv) < 5:
+        raise SystemExit("ERROR: write-tactile-summary requires <out_dir> <platform> <exit_code>")
+    out_dir = Path(sys.argv[2])
+    plat = sys.argv[3]
+    rc = int(sys.argv[4])
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    key_prefix = "IOS" if plat == "ios" else "ANDROID"
+    lines = [
+        f"GIT_SHA={summary['git_head']}",
+        f"GIT_DIRTY={'true' if summary['git_dirty'] else 'false'}",
+        f"{key_prefix}_ARTIFACT_SHA256={summary['artifact_sha256']}",
+        f"TACTILE_{key_prefix}_EXIT_CODE={rc}",
+        "RETRIES=0",
+    ]
+    (out_dir / "tactile-summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    sums = []
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.name in ("sha256sums.txt", "run.log"):
+            continue
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        sums.append(f"{h.hexdigest()}  ./{p.relative_to(out_dir).as_posix()}")
+    (out_dir / "sha256sums.txt").write_text("\n".join(sums) + ("\n" if sums else ""), encoding="utf-8")
+    print(f"PASS: wrote tactile-summary.txt and sha256sums.txt ({len(sums)} files)")
 elif cmd == "verify-open-to-spaces":
     # verify-open-to-spaces <platform> <state_json> <relaunch_log> <server_log> <pre_lines> <png_path> <wv_or_empty> <exp_url::title> ... [--app-id <id>] [--forbid <sub1> ...]
     if len(sys.argv) < 9:
@@ -5550,17 +5749,44 @@ elif cmd == "verify-required-artifacts":
         sys.exit(1)
     print(f"PASS: all {len(req_files)} mandatory {plat} smoke artifacts present and non-empty")
 elif cmd == "summarize-rounds":
-    # summarize-rounds <out_dir> <platform> <rc1> [rc2 ...]
+    # summarize-rounds <out_dir> <platform> [--tactile] <rc1> [rc2 ...]
     out_dir = sys.argv[2]
     plat = sys.argv[3]
+    rest = sys.argv[4:]
+    tactile_mode = False
+    if rest and rest[0] == "--tactile":
+        tactile_mode = True
+        rest = rest[1:]
     summary_path = os.path.join(out_dir, "summary.json")
     with open(summary_path, "r", encoding="utf-8") as sf:
         data = json.load(sf)
     artifact_missing = False
-    for n, code in enumerate(map(int, sys.argv[4:]), 1):
+    for n, code in enumerate(map(int, rest), 1):
         name = f"round-{n}"
         rdir = os.path.join(out_dir, name)
-        _, round_errs, relaunch_ms = verify_required_artifacts(plat, rdir)
+        if tactile_mode:
+            req = [
+                "smoke-server.log",
+                f"{plat}-01-settings-tactile-selected.png",
+                f"{plat}-02b-edit-space-icons.png",
+                f"{plat}-02c-edit-space-emoji.png",
+                f"{plat}-02e-tactile-page.png",
+                f"{plat}-03-tactile-page-sheet.png",
+                f"{plat}-04-after-cold-relaunch-tactile.png",
+                f"{plat}-05-after-cold-relaunch-tactile-spaces.png",
+                f"{plat}-mobile_state-before-kill.json",
+                f"{plat}-mobile_state-after-emoji.json",
+                f"{plat}-mobile_state-after-relaunch.json",
+                "android-logcat.txt" if plat == "android" else "ios-console.log",
+            ]
+            round_errs = [
+                f"{f} (missing or empty)"
+                for f in req
+                if not (os.path.isfile(os.path.join(rdir, f)) and os.path.getsize(os.path.join(rdir, f)) > 0)
+            ]
+            relaunch_ms = None
+        else:
+            _, round_errs, relaunch_ms = verify_required_artifacts(plat, rdir)
         if code == 0 and round_errs:
             sys.stderr.write(f"FAIL: {name} exited 0 but mandatory artifacts failed: {'; '.join(round_errs)}\n")
             code = 1
@@ -5664,9 +5890,14 @@ acquire_emu_lock() {
   return 1
 }
 
+adb_reverse_list_has_device_port() {
+  local port="$1"
+  awk -v target="tcp:${port}" '$2 == target { found = 1 } END { exit(found ? 0 : 1) }'
+}
+
 acquire_free_emu_port() {
   local used port
-  used="$(adb devices 2>/dev/null | awk '/^emulator-[0-9]+/{sub(/^emulator-/,"",$1); print $1}')"
+  used="$(run_with_timeout 15 adb devices 2>/dev/null | awk '/^emulator-[0-9]+/{sub(/^emulator-/,"",$1); print $1}')"
   for port in 5564 5566 5568 5570 5572 5574 5576 5578 5580 5582; do
     if printf '%s\n' "$used" | grep -qx "$port"; then
       continue
@@ -6458,8 +6689,8 @@ create_ephemeral_ios_sim() {
   local spec dev_type runtime udid
   spec="$(python3 - <<'PY'
 import json, subprocess, sys
-dt_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"]))
-rt_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "available", "-j"]))
+dt_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"], timeout=15))
+rt_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "available", "-j"], timeout=15))
 
 iphones = [d for d in dt_data.get("devicetypes", []) if "iPhone" in d.get("name", "")]
 if not iphones:
@@ -7136,6 +7367,579 @@ PYSNAP
   echo "[ios] PASS: iOS Simulator smoke + cold-kill restore verified (udid=$udid, pid=$dod3_pid, old_pid=$dod3_old_pid)"
 }
 
+warn_if_high_local_load() {
+  if [ "$TACTILE_MODE" -eq 0 ] && [ -n "${CI:-}" ]; then
+    return 0
+  fi
+  local load1
+  load1="$(uptime 2>/dev/null | sed -E 's/.*load averages?:[[:space:]]*([0-9]+(\.[0-9]+)?).*/\1/' || true)"
+  if [[ "$load1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    python3 - "$load1" <<'PY' || true
+import sys
+v = float(sys.argv[1])
+if v > 18.0:
+    sys.stderr.write(f"[warn] high local 1m load detected ({v:.2f} > 18.0); simulator timing may be slower or risk ANR\n")
+PY
+  fi
+}
+
+run_android_tactile_smoke() {
+  [ -f "$APK_PATH" ] || { echo "ERROR: APK not found: $APK_PATH" >&2; exit 2; }
+  validate_identifier "--app-id" "$ANDROID_APP_ID"
+  if [ -n "$ANDROID_SERIAL" ]; then
+    validate_emulator_serial "$ANDROID_SERIAL"
+  fi
+  command -v adb >/dev/null 2>&1 || { echo "ERROR: adb not found on PATH" >&2; exit 1; }
+  mkdir -p "$OUT_DIR"
+
+  local serial="$ANDROID_SERIAL"
+  if [ -n "$serial" ]; then
+    local explicit_port="${serial#emulator-}"
+    if ! acquire_emu_lock "$explicit_port"; then
+      echo "ERROR: emulator $serial is currently locked by another sim-smoke.sh run" >&2
+      exit 1
+    fi
+    if ! run_with_timeout 15 adb devices | awk '$2=="device"{print $1}' | grep -qx "$serial"; then
+      echo "ERROR: specified --serial $serial is not online" >&2
+      exit 1
+    fi
+    echo "[tactile-android] reusing existing emulator $serial (exclusive lock acquired)"
+  else
+    command -v emulator >/dev/null 2>&1 || { echo "ERROR: emulator not found on PATH" >&2; exit 1; }
+    acquire_free_emu_port
+    local port="$PICKED_EMU_PORT"
+    serial="emulator-${port}"
+    local emu_log="$OUT_DIR/emulator-${ANDROID_AVD}.log"
+    local emu_cmd=(emulator -avd "$ANDROID_AVD" -no-window -no-audio -no-boot-anim -no-snapshot -gpu host -port "$port")
+    if [ "${#EMULATOR_EXTRA_ARGS[@]}" -gt 0 ]; then
+      emu_cmd+=("${EMULATOR_EXTRA_ARGS[@]}")
+    fi
+    echo "[tactile-android] booting AVD '$ANDROID_AVD' on $serial (${emu_cmd[*]})..."
+    "${emu_cmd[@]}" >"$emu_log" 2>&1 &
+    STARTED_EMU_PID=$!
+    STARTED_EMU_SERIAL="$serial"
+
+    run_with_timeout 120 adb -s "$serial" wait-for-device
+    assert_owned_emu_alive
+    CONFIRMED_OWNED_EMU=1
+    local booted="" i
+    for i in $(seq 1 90); do
+      assert_owned_emu_alive
+      booted="$(run_with_timeout 10 adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+      if [ "$booted" = "1" ]; then break; fi
+      sleep 2
+    done
+    if [ "$booted" != "1" ]; then
+      echo "ERROR: Android emulator $serial did not finish booting within 180s" >&2
+      exit 1
+    fi
+    sleep 3
+  fi
+
+  assert_owned_emu_alive
+  local wv_dump="$OUT_DIR/webviewupdate.txt"
+  run_with_timeout 20 adb -s "$serial" shell dumpsys webviewupdate > "$wv_dump"
+  run_py_engine check-webview "$wv_dump" >/dev/null
+  ANDROID_ACTIVE_SERIAL="$serial"
+  android_enforce_ascii_ime "$serial"
+
+  # Reuse sim-smoke.sh self-signed TLS cert + WebView SPKI allowlist + adb reverse (never cleartext HTTP)
+  TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke.XXXXXX")"
+  local tls_cert="$TMP_WORK/smoke.crt"
+  local tls_key="$TMP_WORK/smoke.key"
+  run_with_timeout 20 openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$tls_key" -out "$tls_cert" -days 1 \
+    -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" >/dev/null 2>&1
+  local spki_hash
+  spki_hash="$(openssl x509 -in "$tls_cert" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 | tr -d '\r\n')"
+
+  local has_prev_wv
+  has_prev_wv="$(run_with_timeout 10 adb -s "$serial" shell '[ -f /data/local/tmp/webview-command-line ] && echo YES || echo NO' | tr -d '\r')"
+  if [ "$has_prev_wv" = "YES" ]; then
+    PREV_WEBVIEW_CMDLINE_B64="$(run_with_timeout 10 adb -s "$serial" shell 'cat /data/local/tmp/webview-command-line' | base64 | tr -d '\r\n')"
+    HAD_PREV_WEBVIEW_CMDLINE=1
+  fi
+  WROTE_WEBVIEW_CMDLINE=1
+  run_with_timeout 15 adb -s "$serial" shell "printf '_ --ignore-certificate-errors-spki-list=%s\n' '$spki_hash' > /data/local/tmp/webview-command-line && chmod 644 /data/local/tmp/webview-command-line"
+
+  start_smoke_server "127.0.0.1" "$tls_cert" "$tls_key"
+  run_with_timeout 15 adb -s "$serial" reverse --no-rebind "tcp:${SMOKE_PORT}" "tcp:${SMOKE_PORT}" >/dev/null
+  CREATED_REVERSE_PORT="$SMOKE_PORT"
+  local demo_url="https://127.0.0.1:${SMOKE_PORT}/tactile-demo"
+
+  local wm_out screen_w screen_h screen_dpi
+  wm_out="$(run_with_timeout 15 adb -s "$serial" shell wm size | tr -d '\r')"
+  screen_w="$(printf '%s\n' "$wm_out" | awk -F'[ x]+' '/Physical size|Override size/{w=$(NF-1)} END{print w}')"
+  screen_h="$(printf '%s\n' "$wm_out" | awk -F'[ x]+' '/Physical size|Override size/{h=$NF} END{print h}')"
+  screen_dpi="$(run_with_timeout 15 adb -s "$serial" shell wm density | tr -d '\r' | awk '/Physical density|Override density/{d=$NF} END{print d}')"
+  [ -n "$screen_w" ] && [ -n "$screen_h" ] || { echo "ERROR: failed to query Android screen size" >&2; exit 1; }
+  [[ "$screen_dpi" =~ ^[1-9][0-9]*$ ]] || screen_dpi=420
+
+  local reading_bar_y=$(( screen_h * 943 / 1000 ))
+  local tabs_btn_x=$(( screen_w * 12 / 100 ))
+  local settings_btn_x=$(( screen_w * 905 / 1000 ))
+  local spaces_badge_x=$(( screen_w * 905 / 1000 ))
+  local plus_btn_x=$(( screen_w / 2 ))
+  local more_btn_x=$(( screen_w * 775 / 1000 ))
+
+  run_with_timeout 30 adb -s "$serial" uninstall "$ANDROID_APP_ID" >/dev/null 2>&1 || true
+  run_with_timeout 60 adb -s "$serial" install -r "$APK_PATH" >/dev/null
+  run_with_timeout 15 adb -s "$serial" logcat -c
+  run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
+  sleep 3.5
+
+  local old_pid
+  old_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")"
+  [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: app PID missing after launch on Android" >&2; exit 1; }
+  echo "[tactile-android] launched $ANDROID_APP_ID pid=$old_pid"
+
+  local spaces_row_y
+  spaces_row_y="$(android_spaces_row_y "$serial" "$screen_w" "$screen_h" "$screen_dpi")"
+  local nav_top_y=$(( spaces_row_y + 10 * screen_dpi / 160 ))
+
+  # Step 1: Settings -> Style -> Tactile; verify Settings remains Regular style & state persisted
+  run_with_timeout 15 adb -s "$serial" shell input tap "$spaces_badge_x" "$nav_top_y"
+  sleep 1.2
+  run_with_timeout 15 adb -s "$serial" shell input tap "$settings_btn_x" "$reading_bar_y"
+  sleep 1.5
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-00-settings-initial.png"
+
+  local style_xy settings_hdr_xy style_x style_y back_y back_x=$(( screen_w * 10 / 100 ))
+  style_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00-settings-initial.png" "$screen_w" "$screen_h" '^style\b' --require-row '\bsettings\b')"
+  settings_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00-settings-initial.png" "$screen_w" "$screen_h" '^settings$')"
+  read -r style_x style_y <<< "$style_xy"
+  read -r _ back_y <<< "$settings_hdr_xy"
+
+  run_with_timeout 15 adb -s "$serial" shell input tap "$style_x" "$style_y"
+  sleep 1.2
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-00b-style-page.png"
+  local tac_xy tac_x tac_y
+  tac_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00b-style-page.png" "$screen_w" "$screen_h" '^tactile$')"
+  read -r tac_x tac_y <<< "$tac_xy"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$tac_x" "$tac_y"
+  sleep 1.2
+
+  run_with_timeout 15 adb -s "$serial" shell input tap "$back_x" "$back_y"
+  sleep 1.2
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01-settings-tactile-selected.png"
+  run_py_engine ocr-assert "$OUT_DIR/android-01-settings-tactile-selected.png" --must '\bsettings\b' --must '\btactile\b'
+  android_pull_state_json "$serial" "$ANDROID_APP_ID" "$OUT_DIR/android-mobile_state-before-kill.json"
+  run_py_engine check-ui-style "$OUT_DIR/android-mobile_state-before-kill.json" tactile "before cold kill"
+
+  # Step 2: Tactile Spaces -> Edit Space -> horizontal swipe Icons -> Emoji
+  run_with_timeout 15 adb -s "$serial" shell input tap "$back_x" "$back_y"
+  sleep 1.5
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02-tactile-spaces.png"
+  local work_xy work_x work_y
+  work_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-02-tactile-spaces.png" "$screen_w" "$screen_h" 'work.*design')"
+  read -r _ work_y <<< "$work_xy"
+  work_x=$(( screen_w * 15 / 100 ))
+
+  run_with_timeout 15 adb -s "$serial" shell input tap "$work_x" "$work_y"
+  sleep 1.5
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02b-edit-space-icons.png"
+  run_py_engine ocr-assert "$OUT_DIR/android-02b-edit-space-icons.png" --must 'edit\s+space' --must '\bicons\b' --must '\bemoji\b'
+  local edit_hdr_xy icons_tab_xy edit_hdr_y icons_tab_y
+  edit_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-02b-edit-space-icons.png" "$screen_w" "$screen_h" 'edit\s+space')"
+  icons_tab_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-02b-edit-space-icons.png" "$screen_w" "$screen_h" '\bicons\b')"
+  read -r _ edit_hdr_y <<< "$edit_hdr_xy"
+  read -r _ icons_tab_y <<< "$icons_tab_xy"
+
+  local swipe_y=$(( icons_tab_y + screen_h * 15 / 100 ))
+  if [ "$swipe_y" -gt $(( screen_h - 180 )) ]; then swipe_y=$(( screen_h - 180 )); fi
+  local swipe_x1=$(( screen_w * 82 / 100 )) swipe_x2=$(( screen_w * 18 / 100 ))
+  run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x1" "$swipe_y" "$swipe_x2" "$swipe_y" 300
+  sleep 1.2
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02c-edit-space-emoji.png"
+  run_py_engine diff-region "$OUT_DIR/android-02b-edit-space-icons.png" "$OUT_DIR/android-02c-edit-space-emoji.png" 0.60 0.92 0.02
+  run_py_engine ocr-assert "$OUT_DIR/android-02c-edit-space-emoji.png" --must 'edit\s+space' --must '\bemoji\b'
+  local edit_hdr_after_xy emoji_tab_xy edit_hdr_after_y emoji_tab_y
+  edit_hdr_after_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-02c-edit-space-emoji.png" "$screen_w" "$screen_h" 'edit\s+space')"
+  emoji_tab_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-02c-edit-space-emoji.png" "$screen_w" "$screen_h" '\bemoji\b')"
+  read -r _ edit_hdr_after_y <<< "$edit_hdr_after_xy"
+  read -r _ emoji_tab_y <<< "$emoji_tab_xy"
+  local emoji_pick_x=$(( screen_w * 10 / 100 ))
+  local emoji_pick_y=$(( emoji_tab_y + screen_h * 65 / 1000 ))
+  run_with_timeout 15 adb -s "$serial" shell input tap "$emoji_pick_x" "$emoji_pick_y"
+  sleep 1.0
+  run_with_timeout 15 adb -s "$serial" shell input tap $(( screen_w * 11 / 100 )) "$edit_hdr_after_y"
+  sleep 1.2
+  android_pull_state_json "$serial" "$ANDROID_APP_ID" "$OUT_DIR/android-mobile_state-after-emoji.json"
+  run_py_engine check-space-emoji "$OUT_DIR/android-mobile_state-before-kill.json" "$OUT_DIR/android-mobile_state-after-emoji.json" space-work
+  echo "[tactile-android] PASS step 2: Edit Space horizontal swipe Icons->Emoji + persisted emoji icon verified"
+
+  # Step 3: Real local HTTPS page (HTTP 200) -> Page menu Sheet (Find in Page + Move to Another Space)
+  local pre_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  run_with_timeout 15 adb -s "$serial" shell input tap "$plus_btn_x" "$reading_bar_y"
+  sleep 1.5
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02d-search.png"
+  local srch_xy srch_x srch_y
+  if srch_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-02d-search.png" "$screen_w" "$screen_h" 'search' 2>/dev/null)"; then
+    read -r srch_x srch_y <<< "$srch_xy"
+    run_with_timeout 15 adb -s "$serial" shell input tap "$srch_x" "$srch_y"
+    sleep 0.6
+  fi
+  run_with_timeout 15 adb -s "$serial" shell input text "$demo_url"
+  sleep 0.5
+  run_with_timeout 15 adb -s "$serial" shell input keyevent 66
+
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_lines" "/tactile-demo" --timeout 15 --poll-ms 250
+  sleep 1.5
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02e-tactile-page.png"
+  run_py_engine ocr-assert "$OUT_DIR/android-02e-tactile-page.png" \
+    --must 'zan\s+tactile\s+page' \
+    --forbid 'webpage\s+not\s+available' \
+    --forbid 'ERR_CLEARTEXT_NOT_PERMITTED'
+
+  run_with_timeout 15 adb -s "$serial" shell input tap "$more_btn_x" "$reading_bar_y"
+  sleep 1.5
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-03-tactile-page-sheet.png"
+  run_py_engine ocr-assert "$OUT_DIR/android-03-tactile-page-sheet.png" \
+    --must 'find\s+in\s+page' \
+    --must 'move\s+to\s+another\s+space' \
+    --forbid 'webpage\s+not\s+available' \
+    --forbid 'ERR_CLEARTEXT_NOT_PERMITTED'
+  echo "[tactile-android] PASS step 3: Tactile Page Sheet verified (Find in Page + Move to Another Space visible)"
+
+  # Step 4: Force-kill & cold-relaunch -> verify PID changed, Tactile persisted, Spaces restored, 0 crashes
+  local pre_kill_pid
+  pre_kill_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")"
+  [ "$pre_kill_pid" = "$old_pid" ] || { echo "FAIL: pre-kill PID mismatch on Android (expected=$old_pid got=$pre_kill_pid)" >&2; exit 1; }
+  run_with_timeout 15 adb -s "$serial" shell am force-stop "$ANDROID_APP_ID"
+  local gone_pid="" kill_i
+  for kill_i in 1 2 3 4 5 6 7 8 9 10; do
+    gone_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")"
+    if [ "$gone_pid" = "__NO_PID__" ]; then break; fi
+    sleep 0.5
+  done
+  [ "$gone_pid" = "__NO_PID__" ] || { echo "FAIL: app still running after force-stop: $gone_pid" >&2; exit 1; }
+
+  local relaunch_pre_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    relaunch_pre_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$relaunch_pre_lines" "/tactile-demo" --timeout 20 --poll-ms 250
+  local new_pid
+  new_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")"
+  [[ "$new_pid" =~ ^[1-9][0-9]*$ ]] && [ "$new_pid" != "$old_pid" ] || {
+    echo "FAIL: cold-relaunch PID check failed (old_pid=$old_pid new_pid=$new_pid)" >&2; exit 1
+  }
+  local paint_ok=0 paint_i ocr_rc=1
+  for paint_i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1.0
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-04-after-cold-relaunch-tactile.png"
+    set +e
+    run_py_engine ocr-assert "$OUT_DIR/android-04-after-cold-relaunch-tactile.png" \
+      --must 'zan\s+tactile\s+page' \
+      --forbid 'webpage\s+not\s+available' \
+      --forbid 'ERR_CLEARTEXT_NOT_PERMITTED'
+    ocr_rc=$?
+    set -e
+    if [ "$ocr_rc" -eq 0 ]; then
+      paint_ok=1
+      break
+    elif [ "$ocr_rc" -ne 1 ]; then
+      echo "FAIL: cold-relaunch Tactile page aborted with non-retryable ocr-assert rc=$ocr_rc" >&2
+      exit "$ocr_rc"
+    fi
+  done
+  [ "$paint_ok" -eq 1 ] || { echo "FAIL: cold-relaunch Tactile page did not paint within 10s" >&2; exit 1; }
+
+  run_with_timeout 15 adb -s "$serial" shell input tap "$tabs_btn_x" "$reading_bar_y"
+  sleep 1.5
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-05-after-cold-relaunch-tactile-spaces.png"
+  run_py_engine ocr-assert "$OUT_DIR/android-05-after-cold-relaunch-tactile-spaces.png" --must 'work\b' --must '\bdesign\b' --must 'zan\s+tactile\s+demo'
+
+  android_pull_state_json "$serial" "$ANDROID_APP_ID" "$OUT_DIR/android-mobile_state-after-relaunch.json"
+  run_py_engine check-ui-style "$OUT_DIR/android-mobile_state-after-relaunch.json" tactile "after cold relaunch"
+  local end_pid
+  end_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")"
+  [ "$end_pid" = "$new_pid" ] || { echo "FAIL: app PID not alive at end of Android tactile smoke (expected=$new_pid got=$end_pid)" >&2; exit 1; }
+
+  if ! run_with_timeout 25 adb -s "$serial" logcat -d > "$OUT_DIR/android-logcat.txt"; then
+    echo "[tactile-android] FAIL: failed to collect Android logcat from $serial" >&2
+    exit 1
+  fi
+  run_py_engine check-tactile-log android "$OUT_DIR/android-logcat.txt" --app-id "$ANDROID_APP_ID"
+  echo "[tactile-android] ALL_PASS=true old_pid=$old_pid new_pid=$new_pid"
+}
+
+query_ios_logical_display_size() {
+  local axe_bin="$1" udid="$2" ios_dims="" q_w="" q_h=""
+  if ! ios_dims="$(run_with_timeout 10 "$axe_bin" displays --udid "$udid" 2>/dev/null | python3 -c '
+import re, sys
+t = sys.stdin.read()
+m = re.search(r"([0-9]{3,4})\s*[x×]\s*([0-9]{3,4})", t)
+if m:
+    print(f"{m.group(1)} {m.group(2)}")
+')"; then
+    echo "FAIL: axe displays command failed or timed out for udid=$udid" >&2
+    return 1
+  fi
+  if [ -n "$ios_dims" ]; then
+    q_w="$(printf '%s\n' "$ios_dims" | awk '{print $1}')"
+    q_h="$(printf '%s\n' "$ios_dims" | awk '{print $2}')"
+    if [[ "$q_w" =~ ^[1-9][0-9]*$ ]] && [[ "$q_h" =~ ^[1-9][0-9]*$ ]] && [ "$q_w" -ge 320 ] && [ "$q_w" -le 1500 ] && [ "$q_h" -ge 480 ] && [ "$q_h" -le 2000 ]; then
+      printf '%s %s\n' "$q_w" "$q_h"
+      return 0
+    fi
+  fi
+  echo "FAIL: failed to query valid iOS logical display size via axe displays (got: ${ios_dims:-empty})" >&2
+  return 1
+}
+
+run_ios_tactile_smoke() {
+  [ -d "$APP_PATH" ] || { echo "ERROR: iOS .app bundle not found: $APP_PATH" >&2; exit 2; }
+  validate_identifier "--bundle-id" "$IOS_BUNDLE_ID"
+  command -v xcrun >/dev/null 2>&1 || { echo "ERROR: xcrun not found on PATH" >&2; exit 1; }
+  local axe_bin
+  axe_bin="$(resolve_axe_bin)"
+  [ -n "$axe_bin" ] || { echo "ERROR: 'axe' CLI not found on PATH" >&2; exit 1; }
+  mkdir -p "$OUT_DIR"
+
+  local udid
+  if [ -n "$IOS_UDID" ]; then
+    udid="$IOS_UDID"
+    local state
+    state="$(run_with_timeout 15 xcrun simctl list devices | grep "$udid" | head -n 1 || true)"
+    [ -n "$state" ] || { echo "ERROR: specified --udid $udid not found" >&2; exit 1; }
+    if [[ "$state" != *"(Booted)"* ]]; then
+      run_with_timeout 90 xcrun simctl boot "$udid"
+      run_with_timeout 90 xcrun simctl bootstatus "$udid" -b >/dev/null
+      sleep 2
+    fi
+  else
+    create_ephemeral_ios_sim
+    udid="$CREATED_IOS_UDID"
+    echo "[tactile-ios] booting ephemeral isolated simulator $udid..."
+    run_with_timeout 90 xcrun simctl boot "$udid"
+    run_with_timeout 90 xcrun simctl bootstatus "$udid" -b >/dev/null
+    sleep 2
+  fi
+
+  IOS_ACTIVE_UDID="$udid"
+  start_smoke_server "127.0.0.1"
+  local demo_url="http://127.0.0.1:${SMOKE_PORT}/tactile-demo"
+
+  run_with_timeout 30 xcrun simctl terminate "$udid" "$IOS_BUNDLE_ID" >/dev/null 2>&1 || true
+  run_with_timeout 30 xcrun simctl uninstall "$udid" "$IOS_BUNDLE_ID" >/dev/null 2>&1 || true
+  run_with_timeout 60 xcrun simctl install "$udid" "$APP_PATH"
+
+  local start_ts
+  start_ts="$(date -u '+%Y-%m-%d %H:%M:%S+0000')"
+  IOS_LOG_START_TS="$start_ts"
+
+  local launch_out old_pid
+  launch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
+  old_pid="$(printf '%s\n' "$launch_out" | awk '{print $NF}')"
+  [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: app PID missing after launch on iOS" >&2; exit 1; }
+  echo "[tactile-ios] launched $IOS_BUNDLE_ID pid=$old_pid"
+  sleep 3.0
+
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-00-launch.png" >/dev/null
+  local ios_dims ios_w="" ios_h=""
+  if ! ios_dims="$(query_ios_logical_display_size "$axe_bin" "$udid")"; then
+    exit 1
+  fi
+  read -r ios_w ios_h <<< "$ios_dims"
+  echo "[tactile-ios] logical display size: ${ios_w}x${ios_h} pt"
+  local reading_bar_y=$(( ios_h * 939 / 1000 ))
+  local tabs_btn_x=$(( ios_w * 12 / 100 ))
+  local settings_btn_x=$(( ios_w * 905 / 1000 ))
+  local spaces_badge_x=$(( ios_w * 905 / 1000 ))
+  local plus_btn_x=$(( ios_w / 2 ))
+  local more_btn_x=$(( ios_w * 775 / 1000 ))
+  local spaces_row_y nav_top_y
+  spaces_row_y="$(run_py_engine ios-spaces-y "$ios_h")"
+  nav_top_y=$(( spaces_row_y + 7 ))
+
+  # Dismiss first-time keyboard tip if present
+  local cont_xy cx cy
+  if cont_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00-launch.png" "$ios_w" "$ios_h" '^continue$' 2>/dev/null)"; then
+    read -r cx cy <<< "$cont_xy"
+    run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$cx" -y "$cy" >/dev/null
+    sleep 0.8
+  fi
+
+  # Step 1: Settings -> Style -> Tactile; verify Settings remains Regular style & state persisted
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$spaces_badge_x" -y "$nav_top_y" >/dev/null
+  sleep 1.2
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$settings_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.5
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-00-settings-initial.png" >/dev/null
+
+  local style_xy settings_hdr_xy style_x style_y back_y back_x=$(( ios_w * 10 / 100 ))
+  style_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00-settings-initial.png" "$ios_w" "$ios_h" '^style\b' --require-row '\bsettings\b')"
+  settings_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00-settings-initial.png" "$ios_w" "$ios_h" '^settings$')"
+  read -r style_x style_y <<< "$style_xy"
+  read -r _ back_y <<< "$settings_hdr_xy"
+
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$style_x" -y "$style_y" >/dev/null
+  sleep 1.2
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-00b-style-page.png" >/dev/null
+  local tac_xy tac_x tac_y
+  tac_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00b-style-page.png" "$ios_w" "$ios_h" '^tactile$')"
+  read -r tac_x tac_y <<< "$tac_xy"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tac_x" -y "$tac_y" >/dev/null
+  sleep 1.2
+
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$back_x" -y "$back_y" >/dev/null
+  sleep 1.2
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-01-settings-tactile-selected.png" >/dev/null
+  run_py_engine ocr-assert "$OUT_DIR/ios-01-settings-tactile-selected.png" --must '\bsettings\b' --must '\btactile\b'
+
+  local data_dir state_file
+  data_dir="$(run_with_timeout 15 xcrun simctl get_app_container "$udid" "$IOS_BUNDLE_ID" data)"
+  state_file="$(find "$data_dir" -name mobile_state.json 2>/dev/null | head -n 1 || true)"
+  [ -n "$state_file" ] && [ -s "$state_file" ] || { echo "FAIL: mobile_state.json missing on iOS" >&2; exit 1; }
+  cp "$state_file" "$OUT_DIR/ios-mobile_state-before-kill.json"
+  run_py_engine check-ui-style "$OUT_DIR/ios-mobile_state-before-kill.json" tactile "before cold kill"
+
+  # Step 2: Tactile Spaces -> Edit Space -> horizontal swipe Icons -> Emoji
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$back_x" -y "$back_y" >/dev/null
+  sleep 1.5
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02-tactile-spaces.png" >/dev/null
+  local work_xy work_x work_y
+  work_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-02-tactile-spaces.png" "$ios_w" "$ios_h" 'work.*design')"
+  read -r _ work_y <<< "$work_xy"
+  work_x=$(( ios_w * 15 / 100 ))
+
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$work_x" -y "$work_y" >/dev/null
+  sleep 1.5
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02b-edit-space-icons.png" >/dev/null
+  run_py_engine ocr-assert "$OUT_DIR/ios-02b-edit-space-icons.png" --must 'edit\s+space' --must '\bicons\b' --must '\bemoji\b'
+  local edit_hdr_xy icons_tab_xy edit_hdr_y icons_tab_y
+  edit_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-02b-edit-space-icons.png" "$ios_w" "$ios_h" 'edit\s+space')"
+  icons_tab_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-02b-edit-space-icons.png" "$ios_w" "$ios_h" '\bicons\b')"
+  read -r _ edit_hdr_y <<< "$edit_hdr_xy"
+  read -r _ icons_tab_y <<< "$icons_tab_xy"
+
+  local swipe_y=$(( icons_tab_y + ios_h * 15 / 100 ))
+  if [ "$swipe_y" -gt $(( ios_h - 80 )) ]; then swipe_y=$(( ios_h - 80 )); fi
+  local swipe_x1=$(( ios_w * 82 / 100 )) swipe_x2=$(( ios_w * 18 / 100 ))
+  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x1" --start-y "$swipe_y" --end-x "$swipe_x2" --end-y "$swipe_y" --duration 0.3 >/dev/null
+  sleep 1.2
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02c-edit-space-emoji.png" >/dev/null
+  run_py_engine diff-region "$OUT_DIR/ios-02b-edit-space-icons.png" "$OUT_DIR/ios-02c-edit-space-emoji.png" 0.60 0.92 0.02
+  run_py_engine ocr-assert "$OUT_DIR/ios-02c-edit-space-emoji.png" --must 'edit\s+space' --must '\bemoji\b'
+  local edit_hdr_after_xy emoji_tab_xy edit_hdr_after_y emoji_tab_y
+  edit_hdr_after_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-02c-edit-space-emoji.png" "$ios_w" "$ios_h" 'edit\s+space')"
+  emoji_tab_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-02c-edit-space-emoji.png" "$ios_w" "$ios_h" '\bemoji\b')"
+  read -r _ edit_hdr_after_y <<< "$edit_hdr_after_xy"
+  read -r _ emoji_tab_y <<< "$emoji_tab_xy"
+  local emoji_pick_x=$(( ios_w * 10 / 100 ))
+  local emoji_pick_y=$(( emoji_tab_y + ios_h * 65 / 1000 ))
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$emoji_pick_x" -y "$emoji_pick_y" >/dev/null
+  sleep 1.0
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x $(( ios_w * 11 / 100 )) -y "$edit_hdr_after_y" >/dev/null
+  sleep 1.2
+  cp "$state_file" "$OUT_DIR/ios-mobile_state-after-emoji.json"
+  run_py_engine check-space-emoji "$OUT_DIR/ios-mobile_state-before-kill.json" "$OUT_DIR/ios-mobile_state-after-emoji.json" space-work
+  echo "[tactile-ios] PASS step 2: Edit Space horizontal swipe Icons->Emoji + persisted emoji icon verified"
+
+  # Step 3: Real local HTTP page (HTTP 200) -> Page menu Sheet (Find in Page + Move to Another Space)
+  local pre_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$plus_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.5
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02d-search.png" >/dev/null
+  local srch_xy srch_x srch_y
+  if srch_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-02d-search.png" "$ios_w" "$ios_h" 'search' 2>/dev/null)"; then
+    read -r srch_x srch_y <<< "$srch_xy"
+    run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$srch_x" -y "$srch_y" >/dev/null
+    sleep 0.6
+  fi
+  run_with_timeout 15 "$axe_bin" type "$demo_url" --udid "$udid" >/dev/null
+  sleep 0.5
+  run_with_timeout 15 "$axe_bin" key 40 --udid "$udid" >/dev/null
+
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_lines" "/tactile-demo" --timeout 15 --poll-ms 250
+  sleep 1.5
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02e-tactile-page.png" >/dev/null
+  run_py_engine ocr-assert "$OUT_DIR/ios-02e-tactile-page.png" \
+    --must 'zan\s+tactile\s+page' \
+    --forbid 'webpage\s+not\s+available' \
+    --forbid 'ERR_CLEARTEXT_NOT_PERMITTED'
+
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$more_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.5
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-03-tactile-page-sheet.png" >/dev/null
+  run_py_engine ocr-assert "$OUT_DIR/ios-03-tactile-page-sheet.png" \
+    --must 'find\s+in\s+page' \
+    --must 'move\s+to\s+another\s+space' \
+    --forbid 'webpage\s+not\s+available' \
+    --forbid 'ERR_CLEARTEXT_NOT_PERMITTED'
+  echo "[tactile-ios] PASS step 3: Tactile Page Sheet verified (Find in Page + Move to Another Space visible)"
+
+  # Step 4: Force-kill & cold-relaunch -> verify PID changed, Tactile persisted, Spaces restored, 0 crashes
+  ps -p "$old_pid" >/dev/null 2>&1 || { echo "FAIL: iOS app $old_pid not alive before cold kill" >&2; exit 1; }
+  run_with_timeout 20 xcrun simctl terminate "$udid" "$IOS_BUNDLE_ID"
+  local kill_i
+  for kill_i in 1 2 3 4 5 6 7 8 9 10; do
+    if ! ps -p "$old_pid" >/dev/null 2>&1; then break; fi
+    sleep 0.5
+  done
+  if ps -p "$old_pid" >/dev/null 2>&1; then
+    echo "FAIL: iOS app $old_pid still running after simctl terminate" >&2
+    exit 1
+  fi
+  local relaunch_pre_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    relaunch_pre_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  local relaunch_out new_pid
+  relaunch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
+  new_pid="$(printf '%s\n' "$relaunch_out" | awk '{print $NF}')"
+  [[ "$new_pid" =~ ^[1-9][0-9]*$ ]] && [ "$new_pid" != "$old_pid" ] && ps -p "$new_pid" >/dev/null 2>&1 || {
+    echo "FAIL: cold-relaunch PID check failed (old_pid=$old_pid new_pid=$new_pid)" >&2; exit 1
+  }
+  run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$relaunch_pre_lines" "/tactile-demo" --timeout 20 --poll-ms 250
+  local paint_ok=0 paint_i ocr_rc=1
+  for paint_i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1.0
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-04-after-cold-relaunch-tactile.png" >/dev/null
+    set +e
+    run_py_engine ocr-assert "$OUT_DIR/ios-04-after-cold-relaunch-tactile.png" \
+      --must 'zan\s+tactile\s+page' \
+      --forbid 'webpage\s+not\s+available' \
+      --forbid 'ERR_CLEARTEXT_NOT_PERMITTED'
+    ocr_rc=$?
+    set -e
+    if [ "$ocr_rc" -eq 0 ]; then
+      paint_ok=1
+      break
+    elif [ "$ocr_rc" -ne 1 ]; then
+      echo "FAIL: cold-relaunch Tactile page aborted with non-retryable ocr-assert rc=$ocr_rc" >&2
+      exit "$ocr_rc"
+    fi
+  done
+  [ "$paint_ok" -eq 1 ] || { echo "FAIL: cold-relaunch Tactile page did not paint within 10s" >&2; exit 1; }
+
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tabs_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.5
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-05-after-cold-relaunch-tactile-spaces.png" >/dev/null
+  run_py_engine ocr-assert "$OUT_DIR/ios-05-after-cold-relaunch-tactile-spaces.png" --must 'work\b' --must '\bdesign\b' --must 'zan\s+tactile\s+demo'
+
+  cp "$state_file" "$OUT_DIR/ios-mobile_state-after-relaunch.json"
+  run_py_engine check-ui-style "$OUT_DIR/ios-mobile_state-after-relaunch.json" tactile "after cold relaunch"
+  ps -p "$new_pid" >/dev/null 2>&1 || { echo "FAIL: iOS app $new_pid exited before end of tactile smoke" >&2; exit 1; }
+
+  if ! run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$start_ts" \
+    --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+    > "$OUT_DIR/ios-console.log"; then
+    echo "[tactile-ios] FAIL: failed to collect iOS simulator logs from $udid" >&2
+    exit 1
+  fi
+  run_py_engine check-tactile-log ios "$OUT_DIR/ios-console.log"
+  echo "[tactile-ios] ALL_PASS=true old_pid=$old_pid new_pid=$new_pid"
+}
+
 # --- Argument Parsing ---
 
 while [ "$#" -gt 0 ]; do
@@ -7143,6 +7947,7 @@ while [ "$#" -gt 0 ]; do
     --self-test) MODE="self-test" ;;
     --ios-sim) MODE="ios-sim" ;;
     --android-apk) MODE="android-apk" ;;
+    --tactile) TACTILE_MODE=1 ;;
     --ab-summary)
       MODE="ab-summary"
       shift; [ "$#" -gt 0 ] || { echo "ERROR: --ab-summary requires a JSON file path or '-'" >&2; exit 2; }
@@ -8214,6 +9019,103 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
         run_eng(1, "open-to-spaces-wrong-state-fail", "verify-open-to-spaces", "ios", root / "good.json", root / "clean.log", srv_clean, 1, root / "spaces_restored.png", "", *dod3_tabs)
         run_eng(0, "open-to-subpage-valid-tap", "find-open-to-spaces-tap", root / "open_to_valid.png", 402, 874)
         run_eng(20, "open-to-subpage-reject-subtext", "find-open-to-spaces-tap", root / "open_to_bad_subtext.png", 402, 874)
+        # Group 9: --tactile mode engine helpers (check-ui-style, ocr-assert rc=0/1/2/3, diff-region RGBA alpha, check-space-emoji, check-tactile-log, write-tactile-summary)
+        v1_tactile = json.loads(json.dumps(v1_good))
+        v1_tactile["tab_snapshot"]["settings"]["ui_style"] = "tactile"
+        tac_state = root / "state_tactile.json"
+        tac_state.write_text(json.dumps(v1_tactile), encoding="utf-8")
+        run_eng(0, "tactile-ui-style-pass", "check-ui-style", tac_state, "tactile", "after cold relaunch")
+        run_eng(1, "tactile-ui-style-wrong-fail", "check-ui-style", root / "good.json", "tactile")
+        run_eng(0, "tactile-ocr-assert-pass", "ocr-assert", root / "spaces_restored.png", "--must", r"\bwork\b", "--forbid", "ERR_CLEARTEXT_NOT_PERMITTED")
+        run_eng(1, "tactile-ocr-assert-missing-fail", "ocr-assert", root / "spaces_restored.png", "--must", r"find\s+in\s+page")
+        run_eng(2, "tactile-ocr-assert-forbid-precedence-rc2", "ocr-assert", root / "spaces_restored.png", "--must", r"find\s+in\s+page", "--forbid", r"\bwork\b")
+        run_eng(3, "tactile-ocr-assert-missing-file-rc3", "ocr-assert", root / "does_not_exist.png", "--must", r"\bwork\b")
+        run_eng(0, "tactile-diff-region-changed-pass", "diff-region", root / "relaunch_white.png", root / "relaunch_green.png", "0.20", "0.80", "0.02")
+        run_eng(1, "tactile-diff-region-identical-fail", "diff-region", root / "relaunch_white.png", root / "relaunch_white.png", "0.20", "0.80", "0.02")
+        # RGBA alpha-compositing: transparent black (0,0,0,0) over white == white -> 0% diff (must FAIL)
+        def write_rgba_solid(path, w, h, rgba):
+            def _ck(ct, data):
+                return struct.pack(">I", len(data)) + ct + data + struct.pack(">I", zlib.crc32(ct + data) & 0xFFFFFFFF)
+            ih = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            row = b"\x00" + bytes(rgba) * w
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + _ck(b"IHDR", ih) + _ck(b"IDAT", zlib.compress(row * h)) + _ck(b"IEND", b""))
+        rgba_white = root / "rgba_white.png"
+        rgba_trans_black = root / "rgba_trans_black.png"
+        write_rgba_solid(rgba_white, 40, 40, (255, 255, 255, 255))
+        write_rgba_solid(rgba_trans_black, 40, 40, (0, 0, 0, 0))
+        run_eng(1, "tactile-diff-region-transparent-black-vs-white-fail", "diff-region", rgba_white, rgba_trans_black, "0.10", "0.90", "0.02")
+        # Space emoji transition proof: briefcase -> 🚀 passes; unchanged/non-str/wrong-char/duplicate-id all fail
+        v1_emoji = json.loads(json.dumps(v1_tactile))
+        v1_emoji["spaces"][0]["icon_key"] = "\U0001f680"
+        emoji_state = root / "state_emoji.json"
+        emoji_state.write_text(json.dumps(v1_emoji), encoding="utf-8")
+        run_eng(0, "tactile-space-emoji-transition-pass", "check-space-emoji", tac_state, emoji_state, "space-work")
+        run_eng(1, "tactile-space-emoji-unchanged-ascii-fail", "check-space-emoji", tac_state, tac_state, "space-work")
+        run_eng(1, "tactile-space-emoji-unchanged-rocket-fail", "check-space-emoji", emoji_state, emoji_state, "space-work")
+        for bad_lbl, bad_val in [
+            ("non-str-list", ["\U0001f353"]),
+            ("cjk-han", "\u6c49"),
+            ("zwsp", "\u200b"),
+            ("unexpected-fox", "\U0001f98a"),
+        ]:
+            v_bad = json.loads(json.dumps(v1_tactile))
+            v_bad["spaces"][0]["icon_key"] = bad_val
+            p_bad = root / f"state_bad_{bad_lbl}.json"
+            p_bad.write_text(json.dumps(v_bad), encoding="utf-8")
+            run_eng(1, f"tactile-space-emoji-{bad_lbl}-fail", "check-space-emoji", tac_state, p_bad, "space-work")
+        v_dup = json.loads(json.dumps(v1_emoji))
+        v_dup["spaces"].append({"id": "space-work", "title": "Work Dup", "icon_key": "\U0001f680"})
+        p_dup = root / "state_dup_work.json"
+        p_dup.write_text(json.dumps(v_dup), encoding="utf-8")
+        run_eng(1, "tactile-space-emoji-duplicate-id-fail", "check-space-emoji", tac_state, p_dup, "space-work")
+        # adb reverse column-2 device-side match helper: host-only port must not match, device-side port must match
+        rev_host_only = subprocess.run(
+            ["bash", "-c", 'eval "$(sed -n "/^adb_reverse_list_has_device_port()/,/^}/p" "$1")"; printf "emulator-5554 tcp:41234 tcp:43210\\n" | adb_reverse_list_has_device_port 43210', "_", sys.argv[1]],
+            capture_output=True, text=True,
+        )
+        assert rev_host_only.returncode == 1, f"host-only port should not match device column: rc={rev_host_only.returncode}"
+        rev_dev_hit = subprocess.run(
+            ["bash", "-c", 'eval "$(sed -n "/^adb_reverse_list_has_device_port()/,/^}/p" "$1")"; printf "emulator-5554 tcp:41234 tcp:43210\\n" | adb_reverse_list_has_device_port 41234', "_", sys.argv[1]],
+            capture_output=True, text=True,
+        )
+        assert rev_dev_hit.returncode == 0, f"device-side port should match column 2: rc={rev_dev_hit.returncode}"
+        # query_ios_logical_display_size: prints valid dims then exits 7 must fail; exits 0 must pass
+        fake_axe_fail = root / "fake_axe_fail.sh"
+        fake_axe_fail.write_text("#!/usr/bin/env bash\necho 'Display 1: 402x874'\nexit 7\n", encoding="utf-8")
+        fake_axe_fail.chmod(0o755)
+        fake_axe_ok = root / "fake_axe_ok.sh"
+        fake_axe_ok.write_text("#!/usr/bin/env bash\necho 'Display 1: 402x874'\nexit 0\n", encoding="utf-8")
+        fake_axe_ok.chmod(0o755)
+        axe_helper_loader = 'set -euo pipefail; eval "$(sed -n "/^run_with_timeout()/,/^}/p" "$1")"; eval "$(sed -n "/^query_ios_logical_display_size()/,/^}/p" "$1")"; query_ios_logical_display_size "$2" "FAKE-UDID"'
+        axe_fail_res = subprocess.run(["bash", "-c", axe_helper_loader, "_", sys.argv[1], str(fake_axe_fail)], capture_output=True, text=True)
+        assert axe_fail_res.returncode == 1, f"axe displays exit 7 after printing dims must fail: rc={axe_fail_res.returncode} out={axe_fail_res.stdout} err={axe_fail_res.stderr}"
+        axe_ok_res = subprocess.run(["bash", "-c", axe_helper_loader, "_", sys.argv[1], str(fake_axe_ok)], capture_output=True, text=True)
+        assert axe_ok_res.returncode == 0 and axe_ok_res.stdout.strip() == "402 874", f"axe displays exit 0 must return 402 874: rc={axe_ok_res.returncode} out={axe_ok_res.stdout} err={axe_ok_res.stderr}"
+        # Tactile fatal log scan: multi-line Android FATAL EXCEPTION, empty log, iOS Fatal error all fail; clean passes
+        and_multiline_fatal = root / "and_multiline_fatal.log"
+        and_multiline_fatal.write_text(
+            "12-30 06:10:01.001  202  202 E AndroidRuntime: FATAL EXCEPTION: main\n"
+            "12-30 06:10:01.002  202  202 E AndroidRuntime: Process: surf.afk.zan, PID: 202\n",
+            encoding="utf-8",
+        )
+        run_eng(1, "tactile-log-android-multiline-fatal-fail", "check-tactile-log", "android", and_multiline_fatal, "--app-id", "surf.afk.zan")
+        empty_log = root / "empty_tactile.log"
+        empty_log.write_text("", encoding="utf-8")
+        run_eng(1, "tactile-log-empty-fail", "check-tactile-log", "ios", empty_log)
+        ios_fatal_log = root / "ios_fatal_error.log"
+        ios_fatal_log.write_text("2026-12-30 06:10:01.001 Df Zan[100:1] Fatal error: Unexpectedly found nil\n", encoding="utf-8")
+        run_eng(1, "tactile-log-ios-fatal-error-fail", "check-tactile-log", "ios", ios_fatal_log)
+        run_eng(0, "tactile-log-clean-pass", "check-tactile-log", "ios", root / "clean.log")
+        # write-tactile-summary excludes run.log so inner sha256sums.txt verifies cleanly even as run.log is appended
+        tsum_dir = root / "tsum_out"
+        tsum_dir.mkdir()
+        (tsum_dir / "summary.json").write_text(json.dumps({"git_head": "a" * 40, "git_dirty": False, "artifact_sha256": "b" * 64}), encoding="utf-8")
+        (tsum_dir / "run.log").write_text("streaming stdout...\n", encoding="utf-8")
+        run_eng(0, "tactile-write-summary-excludes-runlog", "write-tactile-summary", tsum_dir, "ios", "0")
+        sums_txt = (tsum_dir / "sha256sums.txt").read_text(encoding="utf-8")
+        assert "run.log" not in sums_txt, f"run.log must not appear in inner sha256sums.txt: {sums_txt}"
+        chk = subprocess.run(["shasum", "-a", "256", "-c", "sha256sums.txt"], cwd=str(tsum_dir), capture_output=True, text=True)
+        assert chk.returncode == 0, f"inner sha256sums.txt verify failed: {chk.stdout} {chk.stderr}"
 
 print("[self-test] PASS shell (extended-smoke-gates): Sync=Off state/log/OCR (rc=20 vs rc=1), iOS privacy snapshot (ASTC4x4/RGBA/BGRA/multi-snap), bottom-line consecutive-row tap, relaunch Page B paint (RGB+RGBA alpha), Android strict allowlist native-crash scoping, Open To = Spaces cold-start, and unified artifact manifest verified")
 PYEXT
@@ -8259,6 +9161,12 @@ with (Path(dest) / "summary.json").open("x") as out:
                    rounds_requested=int(count), rounds_passed=0, rounds=[]), out, indent=2)
 PY
 
+  local fn_name="run_${platform}_smoke"
+  if [ "$TACTILE_MODE" -eq 1 ]; then
+    fn_name="run_${platform}_tactile_smoke"
+    warn_if_high_local_load
+  fi
+
   for ((n=1; n<=ROUNDS; n++)); do
     # A conditional invocation would suppress errexit throughout the smoke.
     set +e
@@ -8267,7 +9175,7 @@ PY
       OUT_DIR="$OUT_DIR/round-$n"
       mkdir "$OUT_DIR"
       trap cleanup EXIT
-      "run_${platform}_smoke"
+      "$fn_name"
     )
     rc=$?
     set -e
@@ -8275,9 +9183,19 @@ PY
     if [ "$rc" -ne 0 ]; then failed="$rc"; fi
   done
 
-  run_py_engine summarize-rounds "$OUT_DIR" "$platform" "${codes[@]}"
+  if [ "$TACTILE_MODE" -eq 1 ]; then
+    run_py_engine summarize-rounds "$OUT_DIR" "$platform" --tactile "${codes[@]}"
+    run_py_engine write-tactile-summary "$OUT_DIR" "$platform" "$failed"
+  else
+    run_py_engine summarize-rounds "$OUT_DIR" "$platform" "${codes[@]}"
+  fi
   return "$failed"
 }
+
+if [ "$TACTILE_MODE" -eq 1 ] && [ "$MODE" != "android-apk" ] && [ "$MODE" != "ios-sim" ]; then
+  echo "ERROR: --tactile requires --ios-sim or --android-apk" >&2
+  exit 2
+fi
 
 case "$MODE" in
   self-test)
