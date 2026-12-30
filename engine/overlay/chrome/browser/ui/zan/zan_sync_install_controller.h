@@ -30,7 +30,15 @@ class ZanSyncInstallController {
   base::CallbackListSubscription RegisterChangeCallback(base::RepeatingClosure callback);
   const InstallSyncConfig& config() const { return core_.config(); }
   bool hydrated() const { return core_.hydrated(); }
+  bool has_pending_writes() const { return core_.has_pending_writes(); }
+  uint64_t effective_auth_generation() const { return core_.effective_auth_generation(); }
   ScanCompleteness scan_state() const { return core_.scan_state(); }
+  SyncPrefs EffectiveSyncPrefs(std::string_view local_profile_dir) const;
+  void SetFeatureEnabled(bool enabled, PersistCallback callback = {});
+  void SetScope(std::string_view scope, bool enabled, PersistCallback callback = {});
+  void SetSyncEnabled(bool enabled, uint64_t expected_auth_gen,
+                      PersistCallback callback = {},
+                      std::string_view account_email = {});
 
   void HydrateFromGlobalDict(const base::DictValue* global_dict, bool readable);
   void EnsureInitialized(const base::FilePath& user_data_dir, std::string_view requesting_profile_dir);
@@ -41,7 +49,8 @@ class ZanSyncInstallController {
   void RefreshHelperSnapshotAsync(const base::FilePath& user_data_dir, bool force_rerun = false);
   void ConfirmForeignAccount(std::string_view local_profile_dir, PersistCallback callback = {});
   InstallDecision CancelForeignAccount(std::string_view local_profile_dir);
-  void SignOutBrowserWide(PersistCallback callback = {});
+  void SignOutBrowserWide(PersistCallback callback = {},
+                          std::optional<uint64_t> min_target_gen = std::nullopt);
   static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
   static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
   static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);
@@ -55,7 +64,9 @@ class ZanSyncInstallController {
     std::vector<ProfileScanObservation> observations;
   };
   ZanSyncInstallController(); ~ZanSyncInstallController();
-  static DiskScanBundle ScanInstallDiskBlocking(base::FilePath user_data_dir, std::string requesting_profile_dir);
+  static DiskScanBundle ScanInstallDiskBlocking(base::FilePath user_data_dir,
+                                                std::string requesting_profile_dir,
+                                                bool read_legacy_sync_prefs);
   static HelperInstallStateSnapshot ReadHelperInstallStateBlocking(base::FilePath user_data_dir);
   static std::string GenerateSecondaryBucketId();
   void OnInitialStoreRead(base::FilePath user_data_dir, std::string requesting_profile_dir, base::DictValue state);

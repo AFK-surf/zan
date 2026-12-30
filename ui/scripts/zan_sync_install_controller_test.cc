@@ -1953,6 +1953,669 @@ void TestForcedBurstCoalescingZeroSpuriousRetryTimer() {
   }
 }
 
+// 21. Part 2A: Legacy single-profile syncPrefs one-time migration (Default on,
+//     secondary-only on, all off, multi-secondary ambiguous, explicitly_disabled
+//     guardrail, migrated idempotency) + 16 MiB inbox SSOT boundary.
+void TestLegacySyncPrefsOneTimeMigrationAndInboxCap() {
+  // 21a. Default enabled -> migrates scopes + last_synced_email, sets migrated=true.
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    CHECK(ctrl.HydrateFromGlobal(init, true).kind ==
+          zan::InstallDecisionKind::kAccept);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    zan::SyncPrefs def_lp;
+    def_lp.feature_enabled = true;
+    def_lp.enabled = true;
+    def_lp.tabs = true;
+    def_lp.spaces = true;
+    def_lp.bookmarks = false;
+    def_lp.history = true;
+    def_lp.extensions = true;
+    zan::SyncPrefs p1_lp;
+    p1_lp.feature_enabled = true;
+    p1_lp.enabled = true;
+    p1_lp.tabs = false;
+    p1_lp.bookmarks = true;
+    const auto d = ctrl.CompleteProfileScan(
+        *sid, 0,
+        {zan::ProfileScanObservation{"Default", "alice@example.com", true,
+                                     true, def_lp},
+         zan::ProfileScanObservation{"Profile 1", "bob@example.com", false,
+                                     true, p1_lp}});
+    CHECK(d.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.config().migrated);
+    CHECK(ctrl.config().feature_enabled && ctrl.config().enabled);
+    CHECK(ctrl.config().has_explicit_scopes);
+    CHECK(ctrl.config().tabs && ctrl.config().history && ctrl.config().spaces &&
+          !ctrl.config().bookmarks && ctrl.config().extensions);
+    CHECK(ctrl.config().last_synced_email == "alice@example.com");
+    CHECK(ctrl.config().primary_profile_slug == "default");
+
+    // Subsequent scan with different legacy prefs MUST NOT overwrite migrated state!
+    const auto sid2 = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid2.has_value());
+    zan::SyncPrefs altered;
+    altered.feature_enabled = true;
+    altered.enabled = true;
+    altered.tabs = false;
+    altered.bookmarks = true;
+    const auto d2 = ctrl.CompleteProfileScan(
+        *sid2, 0,
+        {zan::ProfileScanObservation{"Default", "other@example.com", true,
+                                     true, altered},
+         zan::ProfileScanObservation{"Profile 1", "", false, false, {}}});
+    CHECK(d2.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(!d2.state_mutated);
+    CHECK(ctrl.config().tabs && !ctrl.config().bookmarks);
+    CHECK(ctrl.config().last_synced_email == "alice@example.com");
+  }
+
+  // 21b. Default off, ONLY Profile 1 enabled -> Profile 1 becomes primary & migrates.
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    zan::SyncPrefs off_lp;
+    zan::SyncPrefs p1_lp;
+    p1_lp.feature_enabled = true;
+    p1_lp.enabled = true;
+    p1_lp.spaces = true;
+    p1_lp.bookmarks = true;
+    const auto d = ctrl.CompleteProfileScan(
+        *sid, 0,
+        {zan::ProfileScanObservation{"Default", "", false, true, off_lp},
+         zan::ProfileScanObservation{"Profile 1", "p1@example.com", false,
+                                     true, p1_lp}});
+    CHECK(d.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.config().migrated);
+    CHECK(ctrl.config().feature_enabled && ctrl.config().enabled);
+    CHECK(ctrl.config().primary_profile_slug == "profile-1");
+    CHECK(!ctrl.config().tabs && ctrl.config().spaces &&
+          ctrl.config().bookmarks);
+    CHECK(ctrl.config().last_synced_email == "p1@example.com");
+  }
+
+  // 21c. All profiles off -> MUST stay feature_enabled=false, enabled=false!
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    zan::SyncPrefs off_lp;
+    const auto d = ctrl.CompleteProfileScan(
+        *sid, 0,
+        {zan::ProfileScanObservation{"Default", "", false, true, off_lp},
+         zan::ProfileScanObservation{"Profile 1", "", false, true, off_lp}});
+    CHECK(d.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.config().migrated);
+    CHECK(!ctrl.config().feature_enabled && !ctrl.config().enabled);
+  }
+
+  // 21d. explicitly_disabled=true -> MUST NOT migrate or re-enable!
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    init.explicitly_disabled = true;
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    zan::SyncPrefs on_lp;
+    on_lp.feature_enabled = true;
+    on_lp.enabled = true;
+    on_lp.tabs = true;
+    const auto d = ctrl.CompleteProfileScan(
+        *sid, 0,
+        {zan::ProfileScanObservation{"Default", "alice@example.com", true,
+                                     true, on_lp}});
+    CHECK(d.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(!ctrl.config().feature_enabled && !ctrl.config().enabled);
+    CHECK(!ctrl.config().tabs);
+  }
+
+  // 21e. 16 MiB inbox.json SSOT boundary checks.
+  CHECK(zan::kMaxSyncInboxJsonBytes == 16u * 1024u * 1024u);
+  CHECK(zan::IsValidSyncInboxByteLength(0));
+  CHECK(zan::IsValidSyncInboxByteLength(
+      static_cast<int64_t>(zan::kMaxSyncInboxJsonBytes)));
+  CHECK(!zan::IsValidSyncInboxByteLength(
+      static_cast<int64_t>(zan::kMaxSyncInboxJsonBytes) + 1));
+  CHECK(!zan::IsValidSyncInboxByteLength(-1));
+}
+
+// 22. Part 2A: Install-level SetFeatureEnabled / SetScope / SetSyncEnabled +
+//     cross-profile EffectiveSyncPrefs projection & unhydrated fail-closed.
+void TestInstallPrefsMutatorsAndCrossProfileProjection() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+
+  // Unhydrated: EffectiveSyncPrefs MUST fail closed; mutators MUST reject.
+  {
+    const zan::SyncPrefs eff = ctrl.EffectiveSyncPrefs("Default");
+    CHECK(!eff.feature_enabled && !eff.enabled && eff.profile_id == "Default");
+    bool cb_ok = true;
+    std::string cb_err;
+    CHECK(ctrl.SetFeatureEnabled(true, [&](bool ok, std::string e) {
+                cb_ok = ok;
+                cb_err = std::move(e);
+              }).kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+    CHECK(!cb_ok && cb_err == "not_hydrated");
+    CHECK(ctrl.SetScope("tabs", true).kind ==
+          zan::InstallDecisionKind::kDeferScanIncomplete);
+    CHECK(ctrl.SetSyncEnabled(true, 0).kind ==
+          zan::InstallDecisionKind::kDeferScanIncomplete);
+  }
+
+  zan::InstallSyncConfig init;
+  init.auth_generation = 4;
+  init.account_email = "alice@example.com";
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  // Feature disabled -> SetScope MUST reject with sync_feature_disabled.
+  {
+    bool cb_ok = true;
+    std::string cb_err;
+    CHECK(ctrl.SetScope("tabs", true, [&](bool ok, std::string e) {
+                cb_ok = ok;
+                cb_err = std::move(e);
+              }).kind == zan::InstallDecisionKind::kRejectInvalidProfile);
+    CHECK(!cb_ok && cb_err == "sync_feature_disabled");
+    CHECK(ctrl.SetScope("bogus", true).reason == "invalid_scope");
+  }
+
+  // Serialized FIFO: SetFeatureEnabled(true) -> SetSyncEnabled(true, 4, alice) -> SetScope("extensions", true).
+  CHECK(ctrl.SetFeatureEnabled(true).kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(ctrl.SetSyncEnabled(true, 4, {}, "alice@example.com").kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(ctrl.SetScope("extensions", true).kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+
+  CHECK(ctrl.config().feature_enabled && ctrl.config().enabled);
+  CHECK(ctrl.config().has_explicit_scopes);
+  CHECK(ctrl.config().tabs && ctrl.config().history && ctrl.config().spaces &&
+        ctrl.config().bookmarks && ctrl.config().extensions);
+  CHECK(ctrl.config().auth_generation == 4);
+
+  // Cross-profile projection: Default & Profile 1 see identical switches with own profile_id.
+  const zan::SyncPrefs p_def = ctrl.EffectiveSyncPrefs("Default");
+  const zan::SyncPrefs p_sec = ctrl.EffectiveSyncPrefs("Profile 1");
+  CHECK(p_def.profile_id == "Default" && p_sec.profile_id == "Profile 1");
+  CHECK(p_def.feature_enabled && p_def.enabled && p_def.extensions);
+  CHECK(p_sec.feature_enabled && p_sec.enabled && p_sec.extensions);
+
+  // SetFeatureEnabled(false) sets explicitly_disabled=true and does NOT bump auth_generation!
+  CHECK(ctrl.SetFeatureEnabled(false).kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+  CHECK(!ctrl.config().feature_enabled && !ctrl.config().enabled &&
+        ctrl.config().explicitly_disabled);
+  CHECK(ctrl.config().auth_generation == 4);
+  CHECK(!ctrl.EffectiveSyncPrefs("Profile 1").feature_enabled);
+  CHECK(!ctrl.EffectiveSyncPrefs("Profile 1").enabled);
+}
+
+// 23. Review P1 #1: Single sign-out MUST NOT double-bump auth_generation (6->7)
+//     regardless of whether helper refresh arrives before or after SignOutBrowserWide.
+void TestSingleSignOutIdempotentGenerationBothTimings() {
+  for (int refresh_first : {1, 0}) {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    const uint64_t pre_signout_gen = ctrl.effective_auth_generation();
+    CHECK(pre_signout_gen == 5);
+
+    zan::HelperInstallStateSnapshot helper_out;
+    helper_out.valid = true;
+    helper_out.signed_out = true;
+    helper_out.auth_generation = 6;
+    helper_out.primary_root_slug = "default";
+
+    if (refresh_first) {
+      CHECK(ctrl.ApplyHelperSnapshot(helper_out).kind ==
+            zan::InstallDecisionKind::kAccept);
+      writer.DrainAllOk();
+      CHECK(ctrl.config().auth_generation == 6);
+      const auto plan =
+          ctrl.SignOutBrowserWide({}, pre_signout_gen + 1);
+      CHECK(plan.new_auth_generation == 6);
+      writer.DrainAllOk();
+    } else {
+      const auto plan =
+          ctrl.SignOutBrowserWide({}, pre_signout_gen + 1);
+      CHECK(plan.new_auth_generation == 6);
+      writer.DrainAllOk();
+      CHECK(ctrl.ApplyHelperSnapshot(helper_out).kind ==
+            zan::InstallDecisionKind::kAccept);
+      writer.DrainAllOk();
+    }
+
+    CHECK(ctrl.config().auth_generation == 6);
+    CHECK(ctrl.effective_auth_generation() == 6);
+    CHECK(!ctrl.config().enabled && ctrl.config().account_email.empty());
+
+    // Subsequent scan with real helper gen 6 MUST succeed ("ok"), never stale!
+    const auto sid = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    const auto d = ctrl.CompleteProfileScanWithHelper(
+        *sid, 6,
+        {zan::ProfileScanObservation{"Default", "", false}}, helper_out);
+    writer.DrainAllOk();
+    CHECK(d.kind == zan::InstallDecisionKind::kAccept ||
+          d.kind == zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+    CHECK(ctrl.config().auth_generation == 6);
+  }
+}
+
+// 24. Review P1 #2: explicitly_disabled=true, migrated=false with active helper
+//     snapshot (gen >= 1) MUST preserve explicitly_disabled and skip migration.
+void TestExplicitlyDisabledSurvivesActiveHelperSnapshotAndSkipsMigration() {
+  zan::InstallSyncControllerCore ctrl;
+  zan::InstallSyncConfig init;
+  init.explicitly_disabled = true;
+  init.migrated = false;
+  init.feature_enabled = false;
+  init.enabled = false;
+  init.auth_generation = 0;
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  const auto sid = ctrl.BeginProfileScan({"Default"});
+  CHECK(sid.has_value());
+  zan::HelperInstallStateSnapshot active_snap;
+  active_snap.valid = true;
+  active_snap.auth_generation = 1;
+  active_snap.account_email = "alice@example.com";
+  active_snap.primary_root_slug = "default";
+  zan::SyncPrefs legacy_on;
+  legacy_on.feature_enabled = true;
+  legacy_on.enabled = true;
+  legacy_on.tabs = true;
+  legacy_on.spaces = true;
+
+  const auto d = ctrl.CompleteProfileScanWithHelper(
+      *sid, 1,
+      {zan::ProfileScanObservation{"Default", "alice@example.com", true, true,
+                                   legacy_on}},
+      active_snap);
+  CHECK(d.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.config().explicitly_disabled);
+  CHECK(!ctrl.config().feature_enabled);
+  CHECK(!ctrl.config().enabled);
+  CHECK(!ctrl.config().tabs && !ctrl.config().spaces);
+  CHECK(!ctrl.config().migrated);
+}
+
+// 25. Review P1 #3B + P2 #5: Stale SetSyncEnabled(true) after SignOutBrowserWide
+//     is rejected and never creates enabled=1 with empty email; sync persist
+//     failure returns non-kAccept consistent with callback.
+void TestVersionedSetSyncEnabledRejectsAfterSignOutAndSyncFailConsistency() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 5;
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  (void)ctrl.SignOutBrowserWide();
+  bool stale_ok = true;
+  std::string stale_err;
+  const auto stale_d = ctrl.SetSyncEnabled(
+      true, /*expected_auth_gen=*/5,
+      [&](bool ok, std::string err) {
+        stale_ok = ok;
+        stale_err = std::move(err);
+      },
+      "alice@example.com");
+  CHECK(stale_d.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(!stale_ok && stale_err == "stale_generation");
+  writer.DrainAllOk();
+  CHECK(ctrl.config().auth_generation == 6);
+  CHECK(!ctrl.config().enabled && ctrl.config().account_email.empty());
+
+  // Even at current gen 6, SetSyncEnabled(true) with empty email MUST reject!
+  const auto empty_d = ctrl.SetSyncEnabled(true, 6);
+  CHECK(empty_d.kind == zan::InstallDecisionKind::kDeferWritePending ||
+        empty_d.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+  writer.DrainAllOk();
+  CHECK(!ctrl.config().enabled && ctrl.config().account_email.empty());
+
+  // Sync persist failure consistency: callback(false) matches non-kAccept return
+  // AND preserves exact error reason ("disk_full"), never misclassifying as stale.
+  zan::InstallSyncControllerCore fail_ctrl(
+      [](const zan::InstallSyncConfig&,
+         zan::InstallSyncControllerCore::PersistDoneCallback done) {
+        if (done) done(false, "disk_full");
+      });
+  zan::InstallSyncConfig f_init;
+  f_init.feature_enabled = true;
+  f_init.account_email = "alice@example.com";
+  f_init.auth_generation = 1;
+  (void)fail_ctrl.HydrateFromGlobal(f_init, true);
+  bool f_ok = true;
+  std::string f_err;
+  const auto fd1 = fail_ctrl.SetFeatureEnabled(
+      false, [&](bool ok, std::string e) { f_ok = ok; f_err = std::move(e); });
+  CHECK(!f_ok && f_err == "disk_full" &&
+        fd1.kind != zan::InstallDecisionKind::kAccept &&
+        fd1.reason == "disk_full");
+  f_ok = true;
+  f_err.clear();
+  const auto fd2 = fail_ctrl.SetScope(
+      "tabs", true,
+      [&](bool ok, std::string e) { f_ok = ok; f_err = std::move(e); });
+  CHECK(!f_ok && f_err == "disk_full" &&
+        fd2.kind != zan::InstallDecisionKind::kAccept &&
+        fd2.reason == "disk_full");
+  f_ok = true;
+  f_err.clear();
+  const auto fd3 = fail_ctrl.SetSyncEnabled(
+      true, 1, [&](bool ok, std::string e) { f_ok = ok; f_err = std::move(e); },
+      "alice@example.com");
+  CHECK(!f_ok && f_err == "disk_full" &&
+        fd3.kind != zan::InstallDecisionKind::kAccept &&
+        fd3.reason == "disk_full");
+}
+
+// 26. Review R2 P1 #1 & #2: First login with empty install email succeeds;
+//     stale login A rejected against newer account B (gen 7) or sign-out (gen 6).
+void TestLoginEmailBindingAndAccountMismatchRejection() {
+  // 26a. First-time login with empty install account_email succeeds.
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto d = ctrl.SetSyncEnabled(true, 0, {}, "alice@example.com");
+    CHECK(d.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.config().enabled);
+    CHECK(ctrl.config().account_email == "alice@example.com");
+  }
+
+  // 26b. Account A completes when install already holds account B (gen 7) -> reject!
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = true;
+    init.account_email = "bob@example.com";
+    init.auth_generation = 7;
+    (void)ctrl.HydrateFromGlobal(init, true);
+    CHECK(ctrl.SetSyncEnabled(true, 7, {}, "alice@example.com").kind ==
+          zan::InstallDecisionKind::kRejectStaleGeneration);
+    CHECK(ctrl.SetSyncEnabled(true, 5, {}, "alice@example.com").kind ==
+          zan::InstallDecisionKind::kRejectStaleGeneration);
+    CHECK(ctrl.config().account_email == "bob@example.com");
+    CHECK(ctrl.config().auth_generation == 7);
+  }
+
+  // 26c. Account A lags behind sign-out (gen 6) -> reject & keep enabled=false!
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = false;
+    init.explicitly_disabled = true;
+    init.auth_generation = 6;
+    (void)ctrl.HydrateFromGlobal(init, true);
+    CHECK(ctrl.SetSyncEnabled(true, 5, {}, "alice@example.com").kind ==
+          zan::InstallDecisionKind::kRejectStaleGeneration);
+    CHECK(!ctrl.config().enabled && ctrl.config().account_email.empty());
+  }
+}
+
+// 27. Review R2 P1 #3: Late SignOutBrowserWide(6) after newer login B (gen 7)
+//     MUST reject with stale_generation and preserve gen 7 / enabled=true / B!
+void TestLateSignOutDoesNotWipeNewerLoginB() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 5;
+  init.primary_profile_slug = "default";
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  // Logout A starts at gen 5 (target_gen = 6), helper writes logout gen 6.
+  zan::HelperInstallStateSnapshot out6;
+  out6.valid = true;
+  out6.signed_out = true;
+  out6.auth_generation = 6;
+  out6.primary_root_slug = "default";
+  CHECK(ctrl.ApplyHelperSnapshot(out6).kind ==
+        zan::InstallDecisionKind::kAccept);
+  writer.DrainAllOk();
+
+  // Newer login B advances install to gen 7 (bob@example.com, enabled=true).
+  zan::HelperInstallStateSnapshot login7;
+  login7.valid = true;
+  login7.signed_out = false;
+  login7.auth_generation = 7;
+  login7.account_email = "bob@example.com";
+  login7.primary_root_slug = "default";
+  CHECK(ctrl.ApplyHelperSnapshot(login7).kind ==
+        zan::InstallDecisionKind::kAccept);
+  writer.DrainAllOk();
+  CHECK(ctrl.SetSyncEnabled(true, 7, {}, "bob@example.com").kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+  CHECK(ctrl.config().auth_generation == 7 && ctrl.config().enabled &&
+        ctrl.config().account_email == "bob@example.com");
+
+  // Late async cleanup from logout A calls SignOutBrowserWide(done, target=6).
+  bool late_ok = true;
+  std::string late_err;
+  const auto plan = ctrl.SignOutBrowserWide(
+      [&](bool ok, std::string e) {
+        late_ok = ok;
+        late_err = std::move(e);
+      },
+      /*min_target_gen=*/6);
+  CHECK(plan.new_auth_generation == 0);
+  CHECK(!late_ok && late_err == "stale_generation");
+  writer.DrainAllOk();
+  CHECK(ctrl.config().auth_generation == 7);
+  CHECK(ctrl.config().enabled);
+  CHECK(ctrl.config().account_email == "bob@example.com");
+}
+
+// 28. Review R3 P1 #1/#2/#3: Full review_probe matrix (A0/A1/A2 refresh race,
+//     B 4x signout+relogin timings, C restart-signed-out, D cancel+retry,
+//     E migration zero-relogin with email present and absent, plus concurrent
+//     signout / account-B rejection).
+void TestMonotonicAuthGenerationLoginCommitAndMigrationMatrix() {
+  auto make_snap = [](uint64_t gen, bool signed_out, const char* email) {
+    zan::HelperInstallStateSnapshot s;
+    s.valid = true;
+    s.auth_generation = gen;
+    s.signed_out = signed_out;
+    s.account_email = email;
+    s.primary_root_slug = "default";
+    s.device_id = "dev";
+    return s;
+  };
+  auto do_scan = [](zan::InstallSyncControllerCore& c, AsyncGlobalWriter& w,
+                    const zan::HelperInstallStateSnapshot& snap) {
+    const auto sid = c.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    const uint64_t sg = (std::max)(c.effective_auth_generation(),
+                                   snap.valid ? snap.auth_generation : 0);
+    (void)c.CompleteProfileScanWithHelper(
+        *sid, sg, {zan::ProfileScanObservation{"Default", "", false}}, snap);
+    w.DrainAllOk();
+  };
+  auto do_login = [&](zan::InstallSyncControllerCore& c, AsyncGlobalWriter& w,
+                      const char* email, bool refresh_first) {
+    const uint64_t pre_op = c.effective_auth_generation();
+    const auto after = make_snap(pre_op + 1, false, email);
+    bool ok = false;
+    if (refresh_first) {
+      (void)c.BeginHelperRefresh(true);
+      (void)c.FinishHelperRefresh(after);
+      w.DrainAllOk();
+      (void)c.SetSyncEnabled(true, pre_op,
+                             [&](bool o, std::string) { ok = o; }, email);
+      w.DrainAllOk();
+    } else {
+      (void)c.BeginHelperRefresh(true);
+      (void)c.SetSyncEnabled(true, pre_op,
+                             [&](bool o, std::string) { ok = o; }, email);
+      w.DrainAllOk();
+      (void)c.FinishHelperRefresh(after);
+      w.DrainAllOk();
+    }
+    return ok;
+  };
+
+  // A0 & A1: Fresh login at gen 5 with refresh after or before SetSyncEnabled.
+  for (bool rf : {false, true}) {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig i;
+    i.feature_enabled = i.migrated = true;
+    i.auth_generation = 5;
+    i.primary_profile_slug = "default";
+    (void)c.HydrateFromGlobal(i, true);
+    do_scan(c, w, {});
+    CHECK(do_login(c, w, "alice@example.com", rf));
+    CHECK(c.config().auth_generation == 6 && c.config().enabled &&
+          c.config().account_email == "alice@example.com");
+  }
+
+  // A2: SetSyncEnabled queued behind peer write while own helper refresh lands.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig i;
+    i.feature_enabled = i.migrated = true;
+    i.auth_generation = 5;
+    i.primary_profile_slug = "default";
+    (void)c.HydrateFromGlobal(i, true);
+    do_scan(c, w, {});
+    (void)c.SetScope("history", true);
+    bool ok = false;
+    (void)c.BeginHelperRefresh(true);
+    (void)c.SetSyncEnabled(true, 5, [&](bool o, std::string) { ok = o; },
+                           "alice@example.com");
+    (void)c.FinishHelperRefresh(make_snap(6, false, "alice@example.com"));
+    w.DrainAllOk();
+    CHECK(ok && c.config().auth_generation == 6 && c.config().enabled &&
+          c.config().account_email == "alice@example.com");
+  }
+
+  // B: Sign out then sign back in across all 4 refresh timings -> 1st attempt succeeds.
+  for (bool so_rf : {false, true}) {
+    for (bool li_rf : {false, true}) {
+      AsyncGlobalWriter w;
+      zan::InstallSyncControllerCore c(w.MakePersistFn());
+      zan::InstallSyncConfig i;
+      i.feature_enabled = i.enabled = i.migrated = i.has_explicit_scopes = true;
+      i.tabs = true;
+      i.account_email = i.last_synced_email = "alice@example.com";
+      i.auth_generation = 5;
+      i.primary_profile_slug = "default";
+      (void)c.HydrateFromGlobal(i, true);
+      do_scan(c, w, make_snap(5, false, "alice@example.com"));
+
+      const uint64_t pre_so = c.effective_auth_generation();
+      const auto out = make_snap(pre_so + 1, true, "");
+      (void)c.BeginHelperRefresh(true);
+      if (so_rf) {
+        (void)c.FinishHelperRefresh(out);
+        w.DrainAllOk();
+      }
+      (void)c.SignOutBrowserWide({}, pre_so + 1);
+      w.DrainAllOk();
+      if (!so_rf) {
+        (void)c.FinishHelperRefresh(out);
+        w.DrainAllOk();
+      }
+      CHECK(c.config().auth_generation == 6 && !c.config().enabled &&
+            c.config().explicitly_disabled);
+
+      CHECK(do_login(c, w, "alice@example.com", li_rf));
+      CHECK(c.config().auth_generation == 7 && c.config().enabled &&
+            !c.config().explicitly_disabled &&
+            c.config().account_email == "alice@example.com");
+    }
+  }
+
+  // C: Restart while signed out at gen 6, startup scan reads signed_out snap, then sign in.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig i;
+    i.feature_enabled = i.migrated = i.explicitly_disabled = true;
+    i.has_explicit_scopes = i.tabs = true;
+    i.last_synced_email = "alice@example.com";
+    i.auth_generation = 6;
+    i.primary_profile_slug = "default";
+    (void)c.HydrateFromGlobal(i, true);
+    do_scan(c, w, make_snap(6, true, ""));
+    CHECK(do_login(c, w, "alice@example.com", false));
+    CHECK(c.config().auth_generation == 7 && c.config().enabled &&
+          !c.config().explicitly_disabled);
+  }
+
+  // D: Fresh install, first sign-in cancelled (writes gen 0 signed_out), then retried.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig i;
+    (void)c.HydrateFromGlobal(i, true);
+    do_scan(c, w, {});
+    (void)c.SetFeatureEnabled(true);
+    w.DrainAllOk();
+    (void)c.BeginHelperRefresh(true);
+    (void)c.FinishHelperRefresh(make_snap(0, true, ""));
+    w.DrainAllOk();
+    CHECK(do_login(c, w, "alice@example.com", false));
+    CHECK(c.config().auth_generation == 1 && c.config().enabled &&
+          c.config().account_email == "alice@example.com");
+  }
+
+  // E: Legacy migration populates account_email when available and never signs out.
+  for (const char* email : {"alice@example.com", ""}) {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig i;
+    (void)c.HydrateFromGlobal(i, true);
+    zan::SyncPrefs lp;
+    lp.feature_enabled = lp.enabled = lp.tabs = true;
+    const auto sid = c.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    (void)c.CompleteProfileScan(
+        *sid, 0,
+        {zan::ProfileScanObservation{"Default", email, true, true, lp}});
+    w.DrainAllOk();
+    CHECK(c.config().migrated && c.config().feature_enabled &&
+          c.config().enabled && !c.config().explicitly_disabled);
+    if (std::string_view(email).empty()) {
+      CHECK(c.config().account_email.empty());
+    } else {
+      CHECK(c.config().account_email == email &&
+            c.config().last_synced_email == email);
+    }
+    const auto bd =
+        c.ResolveOrAssignBucketForProfile("Default", "p_aaaabbbbccccdddd", email);
+    CHECK(bd.kind == zan::InstallDecisionKind::kDeferWritePending);
+    w.DrainAllOk();
+    CHECK(c.config().enabled && !c.config().explicitly_disabled);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1976,6 +2639,14 @@ int main() {
   TestOrthogonalRefreshVerificationEpochModel();
   TestReadFailBeforeWriteSuccessAndSyncPersistRetryDedup();
   TestForcedBurstCoalescingZeroSpuriousRetryTimer();
+  TestLegacySyncPrefsOneTimeMigrationAndInboxCap();
+  TestInstallPrefsMutatorsAndCrossProfileProjection();
+  TestSingleSignOutIdempotentGenerationBothTimings();
+  TestExplicitlyDisabledSurvivesActiveHelperSnapshotAndSkipsMigration();
+  TestVersionedSetSyncEnabledRejectsAfterSignOutAndSyncFailConsistency();
+  TestLoginEmailBindingAndAccountMismatchRejection();
+  TestLateSignOutDoesNotWipeNewerLoginB();
+  TestMonotonicAuthGenerationLoginCommitAndMigrationMatrix();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return EXIT_FAILURE;

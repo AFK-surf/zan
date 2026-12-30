@@ -5,6 +5,8 @@
 #include <memory>
 #include <utility>
 
+#include "base/containers/span.h"
+#include "base/files/file.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
@@ -22,7 +24,7 @@ namespace {
 
 constexpr size_t kMaxInstallStateJsonBytes = 256 * 1024;
 constexpr size_t kMaxProfileStateJsonBytes = 512 * 1024;
-constexpr size_t kMaxProfileInboxJsonBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxLegacyProfileStoreJsonBytes = 8 * 1024 * 1024;
 constexpr double kMaxSafeJsonUint64 = 9007199254740991.0;
 
 uint64_t ReadNonNegativeUint64(const base::DictValue& dict, std::string_view key) {
@@ -42,9 +44,30 @@ bool ReadRegularFileStrict(const base::FilePath& path, size_t max_bytes,
   if (id.status == ZanFileIdentity::Status::kNotFound) return true;
   if (id.status == ZanFileIdentity::Status::kError) return false;
   *out_exists = true;
-  std::optional<int64_t> sz = base::GetFileSize(path);
-  if (!sz || *sz < 0 || static_cast<size_t>(*sz) > max_bytes) return false;
-  return base::ReadFileToStringWithMaxSize(path, out, max_bytes);
+  base::File f(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!f.IsValid()) return false;
+  const int64_t len = f.GetLength();
+  if (len < 0 || static_cast<uint64_t>(len) > max_bytes) return false;
+  out->assign(static_cast<size_t>(len), '\0');
+  if (len == 0) return true;
+  return f.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(*out));
+}
+
+bool ReadRegularInboxStrict(const base::FilePath& path,
+                            std::string* out, bool* out_exists) {
+  *out_exists = false;
+  if (base::IsLink(path)) return false;
+  const ZanFileIdentity id = GetZanFileIdentityOnIo(path);
+  if (id.status == ZanFileIdentity::Status::kNotFound) return true;
+  if (id.status == ZanFileIdentity::Status::kError) return false;
+  *out_exists = true;
+  base::File f(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!f.IsValid()) return false;
+  const int64_t len = f.GetLength();
+  if (!IsValidSyncInboxByteLength(len)) return false;
+  out->assign(static_cast<size_t>(len), '\0');
+  if (len == 0) return true;
+  return f.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(*out));
 }
 
 void InspectStateDictPaths(const base::DictValue& state_dict,
@@ -185,7 +208,7 @@ HelperInstallStateSnapshot ZanSyncInstallController::ReadHelperInstallStateBlock
              ? ParseHelperInstallStateJson(raw) : HelperInstallStateSnapshot{};
 }
 ZanSyncInstallController::DiskScanBundle ZanSyncInstallController::ScanInstallDiskBlocking(
-    base::FilePath user_data_dir, std::string requesting_profile_dir) {
+    base::FilePath user_data_dir, std::string requesting_profile_dir, bool read_legacy_sync_prefs) {
   DiskScanBundle bundle;
   if (user_data_dir.empty() || base::IsLink(user_data_dir)) { bundle.scan_ok = false; return bundle; }
   const base::FilePath sync_dir = user_data_dir.AppendASCII("sync");
@@ -224,12 +247,59 @@ ZanSyncInstallController::DiskScanBundle ZanSyncInstallController::ScanInstallDi
         }
         if (!obs.has_legacy_root_data && !has_secondary) {
           std::string raw_inbox; bool inbox_exists = false;
-          if (!ReadRegularFileStrict(dir.AppendASCII("inbox.json"), kMaxProfileInboxJsonBytes, &raw_inbox, &inbox_exists)) { bundle.scan_ok = false; return bundle; }
+          if (!ReadRegularInboxStrict(dir.AppendASCII("inbox.json"), &raw_inbox, &inbox_exists)) { bundle.scan_ok = false; return bundle; }
           if (inbox_exists && !base::TrimWhitespaceASCII(raw_inbox, base::TRIM_ALL).empty()) obs.has_legacy_root_data = true;
         }
         bundle.observations.push_back(std::move(obs));
       }
       if (it.GetError() != base::File::FILE_OK) { bundle.scan_ok = false; return bundle; }
+    }
+  }
+  if (read_legacy_sync_prefs) {
+    const std::string req_slug_for_legacy = MapProfileDirToSyncSlug(requesting_profile_dir);
+    const base::FilePath zan_dir = user_data_dir.AppendASCII("Zan");
+    if (!base::IsLink(zan_dir) &&
+        GetZanFileIdentityOnIo(zan_dir).status == ZanFileIdentity::Status::kFound) {
+      const base::FilePath zan_profiles_dir = zan_dir.AppendASCII("profiles");
+      if (!base::IsLink(zan_profiles_dir) &&
+          GetZanFileIdentityOnIo(zan_profiles_dir).status == ZanFileIdentity::Status::kFound &&
+          base::DirectoryExists(zan_profiles_dir)) {
+        base::FileEnumerator pit(zan_profiles_dir, false, base::FileEnumerator::FILES, FILE_PATH_LITERAL(""),
+                                 base::FileEnumerator::FolderSearchPolicy::MATCH_ONLY, base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
+        for (base::FilePath file = pit.Next(); !file.empty(); file = pit.Next()) {
+          if (file.FinalExtension() != FILE_PATH_LITERAL(".json")) continue;
+          if (base::IsLink(file)) continue;
+          const std::string pid = file.RemoveExtension().BaseName().AsUTF8Unsafe();
+          const std::string pslug = MapProfileDirToSyncSlug(pid);
+          if (!ZanSharedStore::IsSafeProfileId(pid) || pslug.empty()) continue;
+          const bool is_critical_legacy =
+              install_sync_detail::BucketIdEqualsIgnoreCase(pslug, kReservedDefaultBucketId) ||
+              (!req_slug_for_legacy.empty() &&
+               install_sync_detail::BucketIdEqualsIgnoreCase(pslug, req_slug_for_legacy));
+          const ZanFileIdentity fid = GetZanFileIdentityOnIo(file);
+          if (fid.status == ZanFileIdentity::Status::kNotFound) continue;
+          if (fid.status == ZanFileIdentity::Status::kError) {
+            if (is_critical_legacy) { bundle.scan_ok = false; return bundle; }
+            continue;
+          }
+          std::string raw_prof; bool prof_exists = false;
+          if (!ReadRegularFileStrict(file, kMaxLegacyProfileStoreJsonBytes, &raw_prof, &prof_exists)) {
+            if (is_critical_legacy) { bundle.scan_ok = false; return bundle; }
+            continue;
+          }
+          if (!prof_exists) continue;
+          auto pdict = base::JSONReader::ReadDict(raw_prof, base::JSON_PARSE_RFC);
+          if (!pdict || !pdict->FindDict("syncPrefs")) continue;
+          SyncPrefs legacy = SyncPrefsFromProfileDict(&*pdict, pid);
+          bool matched = false;
+          for (auto& obs : bundle.observations) {
+            if (install_sync_detail::BucketIdEqualsIgnoreCase(MapProfileDirToSyncSlug(obs.local_profile_dir), pslug)) {
+              obs.has_legacy_sync_prefs = true; obs.legacy_sync_prefs = std::move(legacy); matched = true; break;
+            }
+          }
+          if (!matched) bundle.observations.push_back({pid, {}, false, true, std::move(legacy)});
+        }
+      }
     }
   }
   const std::string req_slug = MapProfileDirToSyncSlug(requesting_profile_dir);
@@ -275,10 +345,11 @@ void ZanSyncInstallController::StartDiskScanIfNeeded(const base::FilePath& user_
   const uint64_t scan_gen = core_.effective_auth_generation();
   const std::optional<uint64_t> scan_id = core_.BeginProfileScan(seed);
   if (!scan_id) return;
+  const bool read_legacy_sync_prefs = !core_.config().migrated && !core_.config().explicitly_disabled;
   scan_in_flight_ = true;
   base::ThreadPool::PostTaskAndReplyWithResult(
       FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-      base::BindOnce(&ZanSyncInstallController::ScanInstallDiskBlocking, user_data_dir, requesting_profile_dir),
+      base::BindOnce(&ZanSyncInstallController::ScanInstallDiskBlocking, user_data_dir, requesting_profile_dir, read_legacy_sync_prefs),
       base::BindOnce(&ZanSyncInstallController::OnDiskScanCompleted, weak_factory_.GetWeakPtr(), *scan_id, scan_gen));
 }
 void ZanSyncInstallController::OnDiskScanCompleted(uint64_t scan_id, uint64_t scan_gen, DiskScanBundle bundle) {
@@ -369,11 +440,47 @@ InstallDecision ZanSyncInstallController::CancelForeignAccount(std::string_view 
   return core_.CancelForeignAccount(local_profile_dir);
 }
 
-void ZanSyncInstallController::SignOutBrowserWide(PersistCallback callback) {
+SyncPrefs ZanSyncInstallController::EffectiveSyncPrefs(std::string_view local_profile_dir) const {
+  return core_.EffectiveSyncPrefs(local_profile_dir);
+}
+
+void ZanSyncInstallController::SetFeatureEnabled(bool enabled, PersistCallback callback) {
   auto shared_cb = std::make_shared<PersistCallback>(std::move(callback));
-  (void)core_.SignOutBrowserWide([shared_cb](bool ok, std::string err) {
+  const InstallDecision d = core_.SetFeatureEnabled(enabled, [shared_cb](bool ok, std::string err) {
     if (shared_cb && *shared_cb) std::move(*shared_cb).Run(ok, std::move(err));
   });
+  if (d.state_mutated) NotifyChanged();
+}
+
+void ZanSyncInstallController::SetScope(std::string_view scope, bool enabled, PersistCallback callback) {
+  auto shared_cb = std::make_shared<PersistCallback>(std::move(callback));
+  const InstallDecision d = core_.SetScope(scope, enabled, [shared_cb](bool ok, std::string err) {
+    if (shared_cb && *shared_cb) std::move(*shared_cb).Run(ok, std::move(err));
+  });
+  if (d.state_mutated) NotifyChanged();
+}
+
+void ZanSyncInstallController::SetSyncEnabled(bool enabled, uint64_t expected_auth_gen,
+                                              PersistCallback callback,
+                                              std::string_view account_email) {
+  auto shared_cb = std::make_shared<PersistCallback>(std::move(callback));
+  const InstallDecision d = core_.SetSyncEnabled(
+      enabled, expected_auth_gen,
+      [shared_cb](bool ok, std::string err) {
+        if (shared_cb && *shared_cb) std::move(*shared_cb).Run(ok, std::move(err));
+      },
+      account_email);
+  if (d.state_mutated) NotifyChanged();
+}
+
+void ZanSyncInstallController::SignOutBrowserWide(
+    PersistCallback callback, std::optional<uint64_t> min_target_gen) {
+  auto shared_cb = std::make_shared<PersistCallback>(std::move(callback));
+  (void)core_.SignOutBrowserWide(
+      [shared_cb](bool ok, std::string err) {
+        if (shared_cb && *shared_cb) std::move(*shared_cb).Run(ok, std::move(err));
+      },
+      min_target_gen);
   NotifyChanged();
 }
 
