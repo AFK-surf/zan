@@ -322,11 +322,25 @@ fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
       })
       body.show(fn() { s.app.can_find() || !incognito }, at_once=true, fn(list) {
         let _ = list.fills_across(view::Live::Is(true))
-        list.show(fn() { s.app.can_find() }, at_once=true, fn(slot) {
-          let _ = mobile_ui::Row(slot, title=fn() { "Find in Page" }, leading=.Glyph(invar_icons::search(), .Primary), density=.Compact, on_press=act(fn(_tab) { s.app.open_find() }))
-        })
-        if !incognito {
-          family_push_row(list, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), density=.Compact, on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
+        let rows = fn(col : view::View, grooved : Bool) {
+          col.show(fn() { s.app.can_find() }, at_once=true, fn(slot) {
+            let _ = mobile_ui::Row(slot, title=fn() { "Find in Page" }, leading=.Glyph(invar_icons::search(), .Primary), density=.Compact, on_press=act(fn(_tab) { s.app.open_find() }))
+          })
+          if !incognito {
+            if grooved { col.show(fn() { s.app.can_find() }, at_once=true, fn(slot) { let _ = family_groove(slot) }) }
+            family_push_row(col, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), density=.Compact, on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
+          }
+        }
+        // (tactile, what leads on from the page stands in one well sunk in the plate, as where the page is does: the
+        // keys over it are what is done here, the wells where one goes; a groove of the well's own between its rows,
+        // the library's line being cut in the colour of a plate the well does not stand on)
+        if family_tactile(list) {
+          let _ = family_well(list, .R(mobile_tokens::r_m), clips=true, fn(well) {
+            let _ = well.fills_across(view::Live::Is(true))
+            rows(well, true)
+          })
+        } else {
+          rows(list, false)
         }
       })
     })

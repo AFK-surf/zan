@@ -122,11 +122,14 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
       let _ = head.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = mobile_tokens::tray_side_in(family_wide(panel)); (x, 0.0, x, 0.0) }))
       let incognito = s.app.space_store.v.active_space().is_incognito()
       let found = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=!tactile, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
-      // INFRA-WORKAROUND(invar): `mobile_ui::SearchField` takes no line for its capsule and hands back only the row
-      // that holds it, so the capsule is taken as that row's second node (after the one that catches Back). Goes once
-      // the field says its own line.
-      let parts = found.kids()
-      if parts.length() > 1 { let _ = if tactile { family_sunk(parts[1]) } else { family_lined(parts[1]) } }
+      // (tactile, the field is one in a page, sunk in the app's well as every field is: `family_field_well`)
+      // INFRA-WORKAROUND(invar): a floating `mobile_ui::SearchField` takes no line for its capsule and hands back
+      // only the row that holds it, so the capsule is taken as that row's second node (after the one that catches
+      // Back). Goes once the floating field says its own line.
+      if !tactile {
+        let parts = found.kids()
+        if parts.length() > 1 { let _ = family_lined(parts[1]) }
+      }
     })
     panel.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
       let _ = note.shrink(view::Live::Is(0.0))

@@ -90,3 +90,67 @@ test "family: tactile in two panes, 951x669, is native and reads, light and dark
     r.t.dispose()
   }
 }
+
+test "family: tactile provide_key_face and provide_field_well cast tray/sheet keys and fields while regular Search keeps its 0.5pt capsule edge" {
+  for dark in [false, true] {
+    let tag = if dark { "dark" } else { "light" }
+    // 1. Tactile: tray Close key gets coral fill + 5 gel inset layers; Search & Edit Space fields get family_well fill/edge/inset.
+    let r = family_rig(dark~, boot=fn(state) { state.set_ui_style(.Tactile) })
+    let th = mobile_tokens::Theme::from_preset(family_tactile_look(mobile_tokens::MobilePreset::default().with_dark(dark), false))
+    let danger = mobile_tokens::tone_fill(th, mobile_tokens::Tone::Danger)
+    let well_fill = family_well_fill(th)
+    r.go("tap More\nwait 900")
+    let tree = match ui::view_tree() { Some(tr) => tr; None => panic("no tree") }
+    let close_rect = match r.at("Close") { Some(at) => at; None => panic(tag + ": no Close in tray") }
+    let mut close_coral = false
+    for d in r.t.drawn() {
+      if d.ground == danger && d.x >= close_rect.0 - 1.0 && d.x + d.w <= close_rect.0 + close_rect.2 + 1.0 && d.y >= close_rect.1 - 1.0 && d.y + d.h <= close_rect.1 + close_rect.3 + 1.0 {
+        debug_assert(tree.inset_shadows_of(d.id).length() == 5, tag + ": tactile tray Close must have 5 gel inset layers")
+        close_coral = true
+      }
+    }
+    debug_assert(close_coral, tag + ": tactile tray Close key must be cast in coral via provide_key_face")
+    // Press Close key: paint-only (laid == 0) and idle quiet.
+    let laid = mobile_audit::motion_laid(r.t, fn() { r.t.press_at(close_rect.0 + close_rect.2 / 2.0, close_rect.1 + close_rect.3 / 2.0) }, frames=20)
+    if mobile_audit::motion_fault(laid, exempt=0) is Some(f) { panic(tag + " tray Close press: " + f) }
+    r.t.release(close_rect.0 + close_rect.2 / 2.0, close_rect.1 + close_rect.3 / 2.0)
+    r.rest()
+    mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="tactile key_face " + tag)
+    // Tactile Search field sunk via provide_field_well.
+    r.go("tap New Tab\nwait 900")
+    let mut found_well = false
+    for d in r.t.drawn() {
+      if d.ground == well_fill && (d.edge.0 - family_frame_w).abs() < 0.01 && tree.inset_shadows_of(d.id).length() == 1 && d.w > 200.0 {
+        found_well = true
+      }
+    }
+    debug_assert(found_well, tag + ": tactile Search field must be sunk via provide_field_well")
+    r.go("tap Cancel\nwait 700")
+    // Edit Space sheet: Close key coral + Name field sunk via provide_field_well.
+    r.state.shell_tab.set(1)
+    r.rest()
+    r.go("tap Work\nwait 900")
+    let mut sheet_well = false
+    for d in r.t.drawn() {
+      if d.ground == well_fill && (d.edge.0 - family_frame_w).abs() < 0.01 && tree.inset_shadows_of(d.id).length() == 1 && d.w > 180.0 {
+        sheet_well = true
+      }
+    }
+    debug_assert(sheet_well, tag + ": Edit Space field must be sunk via provide_field_well")
+    mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label="tactile edit space " + tag)
+    r.t.dispose()
+
+    // 2. Regular (!tactile): Search capsule keeps its 0.5pt border via family_lined.
+    let reg = family_rig(dark~)
+    reg.go("tap New Tab\nwait 900")
+    let mut reg_lined = false
+    for d in reg.t.drawn() {
+      if (d.edge.0 - family_frame_w).abs() < 0.01 && (d.edge.1 & 0xFFL) > 0L && d.w > 200.0 && d.h >= 36.0 && d.h <= 56.0 {
+        reg_lined = true
+      }
+    }
+    debug_assert(reg_lined, tag + ": regular Search capsule must keep its 0.5pt border")
+    mobile_audit::assert_idle_quiet(reg.t, ms=2000.0, label="regular search " + tag)
+    reg.t.dispose()
+  }
+}
