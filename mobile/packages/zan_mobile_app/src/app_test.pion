@@ -3953,3 +3953,99 @@ test "close_worker preserves a pending cold restore" {
   pw.close()
   t.dispose()
 }
+
+test "reconcile_removed_tabs: O(N) Map cleanup removes batch-deleted normal and incognito slots and snapshots while preserving surviving tabs" {
+  let state = MobileAppState::new(clock=fn() { 11000L })
+  let t = make_tester(state)
+  let ids : Array[String] = []
+  for i in 0..<60 {
+    let tab = state.open_url("https://rec\{i}.example.com/p", title="Rec \{i}")
+    if i >= 32 && i < 48 {
+      let _ = state.tab_snapshots.store_bytes(tab.id, tab.url, snap_test_png())
+    }
+    ids.push(tab.id)
+  }
+  let incog_keep = state.open_url("https://incog-keep.example.com/p", title="Incog Keep", incognito=true)
+  let incog_drop = state.open_url("https://incog-drop.example.com/p", title="Incog Drop", incognito=true)
+  debug_assert(state.slots.length() == 62, "all 60 normal + 2 incognito slots live before batch removal")
+
+  // Remove 40 normal tabs and 1 incognito tab directly from manager, then reconcile in one pass.
+  let kept_normal : Array[mobile_core::MobileTab] = []
+  for i in 0..<state.manager.v.tabs.length() {
+    if i >= 40 { kept_normal.push(state.manager.v.tabs[i]) }
+  }
+  state.manager.v.tabs = kept_normal
+  let kept_incog : Array[mobile_core::MobileTab] = []
+  for tab in state.manager.v.incognito_tabs {
+    if tab.id == incog_keep.id { kept_incog.push(tab) }
+  }
+  state.manager.v.incognito_tabs = kept_incog
+
+  state.reconcile_removed_tabs()
+  debug_assert(state.slots.length() == 21, "20 surviving normal + 1 surviving incognito slot")
+  for i in 0..<40 {
+    debug_assert(state.browser_for(ids[i]) is None, "removed normal tab \{i} slot closed")
+    debug_assert(state.tab_snapshots.key_for(ids[i]) is None, "removed normal tab \{i} snapshot dropped")
+  }
+  for i in 40..<60 {
+    debug_assert(state.browser_for(ids[i]) is Some(_), "surviving normal tab \{i} slot kept")
+    if i < 48 {
+      debug_assert(state.tab_snapshots.key_for(ids[i]) is Some(_), "surviving normal tab \{i} snapshot kept")
+    }
+  }
+  debug_assert(state.browser_for(incog_keep.id) is Some(_), "surviving incognito slot kept")
+  debug_assert(state.browser_for(incog_drop.id) is None, "removed incognito slot closed")
+  debug_assert(t.browser_drops().contains("zan-incognito-" + incog_drop.id), "removed incognito partition dropped")
+  debug_assert(!t.browser_drops().contains("zan-incognito-" + incog_keep.id), "surviving incognito partition preserved")
+  t.dispose()
+}
+
+test "tab_snapshots: prune_to and prune_to_map drop stale cache, in-flight, and key signals while keeping live tabs" {
+  let cache = TabSnapshotCache::new()
+  let _ = cache.store_bytes("t1", "https://p1.example.com", snap_test_png())
+  let _ = cache.store_bytes("t2", "https://p2.example.com", snap_test_png())
+  let _ = cache.begin_capture("t3", "https://p3.example.com", 103, incognito=false, force=true)
+  let _ = cache.key_for("t4")
+  debug_assert(cache.key_for("t1") is Some(_) && cache.key_for("t2") is Some(_), "t1/t2 cached")
+  debug_assert(cache.is_in_flight("t3", "https://p3.example.com"), "t3 in-flight")
+
+  // prune_to (Array wrapper -> Map) keeps t1 and t3, drops t2 and t4.
+  cache.prune_to(["t1", "t3"])
+  debug_assert(cache.key_for("t1") is Some(_), "t1 kept by prune_to")
+  debug_assert(cache.key_for("t2") is None, "t2 dropped by prune_to")
+  debug_assert(cache.is_in_flight("t3", "https://p3.example.com"), "t3 in-flight kept by prune_to")
+
+  // prune_to_map keeps only t1, drops t3 in-flight.
+  let live_map : Map[String, Bool] = Map::new()
+  live_map.set("t1", true)
+  cache.prune_to_map(live_map)
+  debug_assert(cache.key_for("t1") is Some(_), "t1 kept by prune_to_map")
+  debug_assert(!cache.is_in_flight("t3", "https://p3.example.com"), "t3 in-flight dropped by prune_to_map")
+  cache.clear_all()
+}
+
+test "close_slot: detaching self.slots before close and snapshot invalidation prevents synchronous re-entrancy orphan slots" {
+  let state = MobileAppState::new(clock=fn() { 11500L })
+  let t = make_tester(state)
+  let tab_a = state.open_url("https://reent-a.example.com/p", title="A")
+  let tab_b = state.open_url("https://reent-b.example.com/p", title="B")
+  let _ = state.tab_snapshots.store_bytes(tab_a.id, tab_a.url, snap_test_png())
+  let _ = state.tab_snapshots.store_bytes(tab_b.id, tab_b.url, snap_test_png())
+  debug_assert(state.browser_for(tab_a.id) is Some(_) && state.browser_for(tab_b.id) is Some(_), "both slots live")
+
+  let triggered = signals::ref_new(false)
+  let stop_sub = signals::effect(fn() {
+    let key = state.tab_snapshots.key_for(tab_a.id)
+    if key is None && !triggered.v {
+      triggered.v = true
+      let _ = state.close_tab(tab_b.id)
+    }
+  })
+
+  debug_assert(state.close_tab(tab_a.id), "close tab_a")
+  debug_assert(triggered.v, "synchronous snapshot subscriber fired during close_slot(tab_a)")
+  debug_assert(state.browser_for(tab_a.id) is None, "tab_a slot removed")
+  debug_assert(state.browser_for(tab_b.id) is None, "re-entrantly closed tab_b slot must not be overwritten back as orphan")
+  stop_sub()
+  t.dispose()
+}
