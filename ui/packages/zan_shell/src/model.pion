@@ -2632,6 +2632,9 @@ pub struct SidebarStore {
   // only that request's own answer, in the Profile that asked, ends the wait)
   pub sync_sign_in_req : signals::Signal[Int64]
   pub sync_now_req : signals::Signal[Int64]
+  pub sync_probe_req : signals::Signal[Int64]
+  pub sync_switch_action_req : signals::Signal[Int64]
+  pub sync_switch_action_sig : signals::Ref[String]
   pub sync_supported : signals::Signal[Bool]
   pub sync_status : signals::Signal[SyncStatusState]
   pub other_devices : signals::Signal[Array[OtherDeviceItem]]
@@ -2639,6 +2642,9 @@ pub struct SidebarStore {
   pub other_device_tab_signals : Map[String, signals::Signal[Option[OtherDeviceTabItem]]]
   pub sync_confirm_delete_open : signals::Signal[Bool]
   pub sync_confirm_delete_target : signals::Ref[(String, String, Int)]
+  pub sync_profile_combine_target : signals::Signal[Option[SyncAccountSwitchState]]
+  pub sync_switch_resolved_sig : signals::Signal[String]
+  pub sync_switch_seen_host : signals::Ref[Bool]
   pub sync_session_gen : signals::Ref[Int]
   pub downloads : signals::Signal[DownloadsState]
   ///| How many times a download's menu led away from the sidebar (downloads_menu.pion): the preview goes as it does.
@@ -3103,6 +3109,9 @@ pub fn SidebarStore::new(
     sync_action_notice: signals::signal(""),
     sync_sign_in_req: signals::signal(0L),
     sync_now_req: signals::signal(0L),
+    sync_probe_req: signals::signal(0L),
+    sync_switch_action_req: signals::signal(0L),
+    sync_switch_action_sig: signals::ref_new(""),
     sync_supported: signals::signal(false),
     sync_status: signals::signal(SyncStatusState::empty()),
     other_devices: signals::signal([]),
@@ -3110,6 +3119,9 @@ pub fn SidebarStore::new(
     other_device_tab_signals: Map::new(),
     sync_confirm_delete_open: signals::signal(false),
     sync_confirm_delete_target: signals::ref_new(("", "", -1)),
+    sync_profile_combine_target: signals::signal(None),
+    sync_switch_resolved_sig: signals::signal(""),
+    sync_switch_seen_host: signals::ref_new(false),
     sync_session_gen: signals::ref_new(0),
     downloads: signals::signal(DownloadsState::empty()),
     downloads_left: signals::signal(0),
@@ -3459,6 +3471,11 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
     self.sync_sign_in_req.set(req_id)
   } else if method == "syncNow" {
     self.sync_now_req.set(req_id)
+  } else if method == "syncProbeProfileCombine" || method == "syncRetryAccountProbe" {
+    self.sync_probe_req.set(req_id)
+  } else if method == "syncConfirmProfileCombine" || method == "syncCancelProfileCombine" || method == "syncConfirmAccountSwitch" || method == "syncCancelAccountSwitch" {
+    self.sync_switch_action_req.set(req_id)
+    self.sync_switch_action_sig.v = self.sync_switch_resolved_sig.untracked()
   }
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -3904,6 +3921,19 @@ pub fn SidebarStore::handle_invoke_reply(
     }
     return
   }
+  // Browser-level sync switch/combine confirm/cancel settles across Profile switches too,
+  // as long as the request still matches the currently resolved target signature.
+  if (method == "syncConfirmProfileCombine" || method == "syncCancelProfileCombine" || method == "syncConfirmAccountSwitch" || method == "syncCancelAccountSwitch") && req_id == self.sync_switch_action_req.untracked() {
+    let action_sig = self.sync_switch_action_sig.v
+    self.sync_switch_action_req.set(0L)
+    self.sync_switch_action_sig.v = ""
+    if action_sig != "" && self.sync_switch_resolved_sig.untracked() == action_sig {
+      if !ok || (self.sync_status.untracked().pending_switch is None && !self.sync_switch_seen_host.v) {
+        self.sync_switch_resolved_sig.set("")
+        self.sync_switch_seen_host.v = false
+      }
+    }
+  }
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
     return
   }
@@ -3913,6 +3943,11 @@ pub fn SidebarStore::handle_invoke_reply(
     self.sync_sign_in_req.set(0L)
   } else if method == "syncNow" && req_id == self.sync_now_req.untracked() {
     self.sync_now_req.set(0L)
+  } else if (method == "syncProbeProfileCombine" || method == "syncRetryAccountProbe") && req_id == self.sync_probe_req.untracked() {
+    self.sync_probe_req.set(0L)
+    if !ok {
+      sync_mark_local_probe_failed(self)
+    }
   }
   if ok && folder_pin_after is Some((fid, tids)) && fid != "" {
     for tid in tids {
@@ -4257,6 +4292,8 @@ pub fn SidebarStore::apply_overlay_only(
     let session_changed = (ov.open && (!was_open || ov.seq != self.last_overlay_seq.v)) || (was_open && !ov.open)
     if session_changed {
       zan_discard_surface_ime(self.surface_id)
+      sync_invalidate_delete_confirm(self)
+      sync_clear_local_combine(self)
     }
     self.overlay_open.set(ov.open)
     // (told again within one opening too: the choice moves and stills come in under the same seq)
@@ -5837,12 +5874,45 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   if !sync_snap_ui_visible(snap) {
     sync_invalidate_delete_confirm(self)
+    sync_clear_local_combine(self)
   }
   if !sync_snap_other_devices_visible(snap) && self.library_section.untracked() == "devices" {
     self.library_section.set("downloads")
   }
   if !sync_can_delete_cloud(snap.sync_status) || snap.sync_status.account_email != prev_sync_email || snap.active_profile_id != prev_profile_id {
     sync_invalidate_delete_confirm(self)
+  }
+  // Host-driven `pendingSwitch` takes ownership over any local profile-combine preview, and clears stale local probe/resolve guards.
+  match snap.sync_status.pending_switch {
+    Some(sw) => {
+      let sw_sig = sync_switch_sig(sw)
+      let res = self.sync_switch_resolved_sig.untracked()
+      if res != "" && res == sw_sig {
+        self.sync_switch_seen_host.v = true
+      } else {
+        sync_clear_local_combine(self)
+        sync_close_delete_confirm(self)
+        if res != "" {
+          self.sync_switch_resolved_sig.set("")
+          self.sync_switch_action_req.set(0L)
+          self.sync_switch_action_sig.v = ""
+          self.sync_switch_seen_host.v = false
+        }
+      }
+    }
+    None => {
+      if self.sync_switch_resolved_sig.untracked() != "" {
+        if self.sync_switch_seen_host.v || self.sync_switch_action_req.untracked() == 0L {
+          self.sync_switch_resolved_sig.set("")
+          self.sync_switch_action_req.set(0L)
+          self.sync_switch_action_sig.v = ""
+          self.sync_switch_seen_host.v = false
+        }
+      }
+      if !sync_is_signed_in(snap.sync_status) || snap.sync_status.account_email != prev_sync_email {
+        sync_clear_local_combine(self)
+      }
+    }
   }
   let is_rail = snap.sidebar_presentation == "rail"
   self.sidebar_rail_active.set(is_rail)
@@ -5918,6 +5988,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     // while leaving passive same-Profile same-tab refreshes untouched.
     zan_discard_surface_ime(self.surface_id)
     sync_invalidate_delete_confirm(self)
+    if profile_changed || !snap.overlay.open || (snap.overlay.open && (!was_open || snap.overlay.seq != prev_overlay_seq)) {
+      sync_clear_local_combine(self)
+    }
   }
   self.overlay_open.set(snap.overlay.open)
   self.mru_switcher.set(snap.mru_switcher)
