@@ -357,6 +357,7 @@ pub fn isolate_previous_account_files(
   }
   remove_optional_file(w, sync_path(cfg, "inbox.json"))?
   clear_avatar_cache(w, cfg)?
+  clear_peer_cache(w, cfg)?
   remove_optional_file(w, sync_path(cfg, "status.json"))
 }
 

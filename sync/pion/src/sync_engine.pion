@@ -168,6 +168,15 @@ fn new_step2_cache() -> Step2Cache {
   }
 }
 
+enum ParsedDoc {
+  Meta(String, zan_sync_core::DeviceMeta)
+  Tabs(String, zan_sync_core::TabsDoc)
+  Deletes(Array[zan_sync_core::HistoryDelete])
+  Spaces(String, zan_sync_core::SpacesDoc)
+  Bookmarks(String, zan_sync_core::BookmarksDoc)
+  Extensions(String, zan_sync_core::ExtensionsDoc)
+}
+
 enum DriveCallErr {
   Reauth(Int, String)
   RateLimited(Int64, Int, String)
@@ -1250,6 +1259,9 @@ fn verify_account_binding(
     Err(fail_local(sess.w, cfg, st, sess_email(sess), "signed-in Google account does not match profile sync state", cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
     Some(_) => Ok((st, about_photo_link))
     None => {
+      if clear_peer_cache(sess.w, cfg) is Err(pe) {
+        return Err(fail_local(sess.w, cfg, st, sess_email(sess), "failed to clean peer cache: " + pe, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+      }
       let bound_st = zan_sync_core::SyncStateDoc::{ ..st, account_email: Some(cur_email) }
       if save_state_file(sess.w, cfg, bound_st) is Err(e) {
         return Err(fail_local(sess.w, cfg, st, sess_email(sess), e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
@@ -1437,6 +1449,11 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         st = cleared
       }
       let _ = clear_avatar_cache(w, cfg)
+      if clear_peer_cache(w, cfg) is Err(pe) {
+        let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), None, 0L)
+        log_sync_event(w, cfg, "sync", "keyring", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
+        return Err("signed out, but failed to clean peer cache: " + pe)
+      }
       let out = write_status(w, cfg, st, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)?
       log_sync_event(w, cfg, "sync", "keyring", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
       return Ok(zan_sync_core::stringify_status(out) + "\n")
@@ -1581,9 +1598,12 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     ([], init_cursors, init_fids)
   }
 
-  // Collect remote non-history docs that are not satisfied by Step 2 in-memory cache.
+  // Collect remote non-history docs in strict sorted path order so cache hit rate
+  // never changes the relative merge order of deletes/spaces/bookmarks/extensions.
   // kind: 0=meta, 1=tabs, 2=deletes, 3=spaces, 4=bookmarks, 5=extensions
-  let doc_tasks : Array[(String, String, dal::GdrivePathEntry, Int)] = []
+  let peer_cache = load_peer_cache(w, cfg, sess_email(sess).unwrap_or(""))
+  let slot_docs : Array[Option[ParsedDoc]] = []
+  let doc_tasks : Array[(Int, String, String, dal::GdrivePathEntry, Int)] = []
   for p in paths {
     let entry = match active.get(p) { Some(e) => e, None => continue }
     if !p.starts_with("v1/devices/") { continue }
@@ -1594,47 +1614,93 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let rel = rest.slice(sl + 1, rest.length())
 
     if rel == "meta.json" {
+      let slot = slot_docs.length()
+      slot_docs.push(None)
       if step2_cache.own_meta is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
-        metas.set(dev, doc)
+        slot_docs[slot] = Some(ParsedDoc::Meta(dev, doc))
+      } else if dev != st.device_id && read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_device_meta(craw) is Ok(doc) {
+        slot_docs[slot] = Some(ParsedDoc::Meta(dev, doc))
       } else {
-        doc_tasks.push((p, dev, entry, 0))
+        doc_tasks.push((slot, p, dev, entry, 0))
       }
     } else if rel == "tabs.json" && sc.tabs && dev != st.device_id {
-      doc_tasks.push((p, dev, entry, 1))
+      let slot = slot_docs.length()
+      slot_docs.push(None)
+      if read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_tabs_doc(craw) is Ok(doc) {
+        slot_docs[slot] = Some(ParsedDoc::Tabs(dev, doc))
+      } else {
+        doc_tasks.push((slot, p, dev, entry, 1))
+      }
     } else if rel == "deletes.jsonl" && sc.history {
+      let slot = slot_docs.length()
+      slot_docs.push(None)
       if step2_cache.own_deletes is Some((cp, cm, dels)) && cp == p && matches_cached_entry(entry, cm) {
-        for d in dels { all_deletes.push(d) }
+        slot_docs[slot] = Some(ParsedDoc::Deletes(dels))
       } else {
         if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
           return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit"))
         }
-        doc_tasks.push((p, dev, entry, 2))
+        let mut hit_dels = false
+        if dev != st.device_id && read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) {
+          let parsed_dels : Array[zan_sync_core::HistoryDelete] = []
+          let mut dels_ok = true
+          if craw.length() > 0 {
+            for ln in craw.split("\n") {
+              if ln.length() == 0 { continue }
+              match zan_sync_core::parse_strict_history_delete(ln) {
+                Ok(d) => parsed_dels.push(d)
+                Err(_) => { dels_ok = false; break }
+              }
+            }
+          }
+          if dels_ok {
+            slot_docs[slot] = Some(ParsedDoc::Deletes(parsed_dels))
+            hit_dels = true
+          }
+        }
+        if !hit_dels {
+          doc_tasks.push((slot, p, dev, entry, 2))
+        }
       }
     } else if rel == "spaces.json" && sc.spaces {
+      let slot = slot_docs.length()
+      slot_docs.push(None)
       if step2_cache.own_spaces is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
-        sp_src.push((dev, doc))
+        slot_docs[slot] = Some(ParsedDoc::Spaces(dev, doc))
+      } else if dev != st.device_id && read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_spaces_doc(craw) is Ok(doc) {
+        slot_docs[slot] = Some(ParsedDoc::Spaces(dev, doc))
       } else {
-        doc_tasks.push((p, dev, entry, 3))
+        doc_tasks.push((slot, p, dev, entry, 3))
       }
     } else if rel == "bookmarks.json" && sc.bookmarks {
       if step2_cache.skip_own_bookmarks && dev == st.device_id {
         // Initial pull-before-push: exclude own bookmarks so peer-only inbox reaches client dedup.
-      } else if step2_cache.own_bookmarks is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
-        bm_src.push((dev, doc))
       } else {
-        doc_tasks.push((p, dev, entry, 4))
+        let slot = slot_docs.length()
+        slot_docs.push(None)
+        if step2_cache.own_bookmarks is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
+          slot_docs[slot] = Some(ParsedDoc::Bookmarks(dev, doc))
+        } else if dev != st.device_id && read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_bookmarks_doc(craw) is Ok(doc) {
+          slot_docs[slot] = Some(ParsedDoc::Bookmarks(dev, doc))
+        } else {
+          doc_tasks.push((slot, p, dev, entry, 4))
+        }
       }
     } else if rel == "extensions.json" && sc.extensions {
+      let slot = slot_docs.length()
+      slot_docs.push(None)
       if step2_cache.own_extensions is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
-        ex_src.push((dev, doc))
+        slot_docs[slot] = Some(ParsedDoc::Extensions(dev, doc))
+      } else if dev != st.device_id && read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_extensions_doc(craw) is Ok(doc) {
+        slot_docs[slot] = Some(ParsedDoc::Extensions(dev, doc))
       } else {
-        doc_tasks.push((p, dev, entry, 5))
+        doc_tasks.push((slot, p, dev, entry, 5))
       }
     }
   }
 
   for dt in doc_tasks {
-    let (p, _, entry, kind) = dt
+    let (_, p, _, entry, kind) = dt
     if kind != 2 && entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
       return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit", cmd="sync", stage="download", start_mono_ms=start_mono))
     }
@@ -1645,7 +1711,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let doc_raws : Array[Option[Result[String, DriveCallErr]]] = []
     for _i = 0; _i < n_docs; _i = _i + 1 { doc_raws.push(None) }
     if n_docs == 1 {
-      let (_, _, entry, kind) = doc_tasks[0]
+      let (_, _, _, entry, kind) = doc_tasks[0]
       let keep = fetch::keep_new(KEEP_IDLE_MS)
       let r = if kind == 2 {
         match read_jsonl_lines_chunked_with_keep(sess, Some(keep), entry.file_id, 0L, true, false, zan_sync_core::MAX_JSONL_BYTES, true) {
@@ -1665,7 +1731,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       let task_ch : Channel[Option[(Int, String, Int)]] = Channel::new(n_docs + n_workers)
       let res_ch : Channel[Option[(Int, Result[String, DriveCallErr])]] = Channel::new(n_docs + n_workers)
       for i = 0; i < n_docs; i = i + 1 {
-        let (_, _, entry, kind) = doc_tasks[i]
+        let (_, _, _, entry, kind) = doc_tasks[i]
         let _ = task_ch.send(Some((i, entry.file_id, kind)))
       }
       for _w = 0; _w < n_workers; _w = _w + 1 { let _ = task_ch.send(None) }
@@ -1710,7 +1776,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     }
 
     for i = 0; i < n_docs; i = i + 1 {
-      let (p, dev, _, kind) = doc_tasks[i]
+      let (slot, p, dev, entry, kind) = doc_tasks[i]
       let raw_text = match doc_raws[i] {
         Some(Ok(v)) => v
         Some(Err(e)) => return Err(fail_drive(sess.w, cfg, st, sess_email(sess), e, cmd="sync", stage="download", start_mono_ms=start_mono))
@@ -1718,40 +1784,57 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       }
       if kind == 0 {
         match zan_sync_core::parse_device_meta(raw_text) {
-          Ok(v) => metas.set(dev, v)
+          Ok(v) => slot_docs[slot] = Some(ParsedDoc::Meta(dev, v))
           Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
         }
       } else if kind == 1 {
         match zan_sync_core::parse_tabs_doc(raw_text) {
-          Ok(v) => tabs_map.set(dev, v)
+          Ok(v) => slot_docs[slot] = Some(ParsedDoc::Tabs(dev, v))
           Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
         }
       } else if kind == 2 {
+        let parsed_dels : Array[zan_sync_core::HistoryDelete] = []
         if raw_text.length() > 0 {
           for ln in raw_text.split("\n") {
             if ln.length() == 0 { continue }
             match zan_sync_core::parse_strict_history_delete(ln) {
-              Ok(d) => all_deletes.push(d)
+              Ok(d) => parsed_dels.push(d)
               Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e))
             }
           }
         }
+        slot_docs[slot] = Some(ParsedDoc::Deletes(parsed_dels))
       } else if kind == 3 {
         match zan_sync_core::parse_spaces_doc(raw_text) {
-          Ok(v) => sp_src.push((dev, v))
+          Ok(v) => slot_docs[slot] = Some(ParsedDoc::Spaces(dev, v))
           Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
         }
       } else if kind == 4 {
         match zan_sync_core::parse_bookmarks_doc(raw_text) {
-          Ok(v) => bm_src.push((dev, v))
+          Ok(v) => slot_docs[slot] = Some(ParsedDoc::Bookmarks(dev, v))
           Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
         }
       } else if kind == 5 {
         match zan_sync_core::parse_extensions_doc(raw_text) {
-          Ok(v) => ex_src.push((dev, v))
+          Ok(v) => slot_docs[slot] = Some(ParsedDoc::Extensions(dev, v))
           Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
         }
       }
+      if dev != st.device_id {
+        put_peer_cache_raw(w, cfg, peer_cache, p, entry, raw_text, is_jsonl=kind == 2)
+      }
+    }
+  }
+
+  for slot in slot_docs {
+    match slot {
+      Some(ParsedDoc::Meta(dev, v)) => metas.set(dev, v)
+      Some(ParsedDoc::Tabs(dev, v)) => tabs_map.set(dev, v)
+      Some(ParsedDoc::Deletes(dels)) => { for d in dels { all_deletes.push(d) } }
+      Some(ParsedDoc::Spaces(dev, v)) => sp_src.push((dev, v))
+      Some(ParsedDoc::Bookmarks(dev, v)) => bm_src.push((dev, v))
+      Some(ParsedDoc::Extensions(dev, v)) => ex_src.push((dev, v))
+      None => ()
     }
   }
 
@@ -1805,6 +1888,8 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   if save_state_file(w, cfg, committed) is Err(e) {
     return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
+  prune_peer_cache(peer_cache, active, own_pfx)
+  save_peer_cache(w, cfg, peer_cache)
   let mut final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess_email(sess), 0L)?
   if sess_email(sess) is Some(cur_email) && cur_email.length() > 0 {
     if about_photo_link.is_none() {
@@ -1907,6 +1992,10 @@ fn finalize_delete_remote_local_cleanup(
     Ok(_) => None
     Err(e) => Some(e)
   }
+  let peer_cache_err = match clear_peer_cache(w, cfg) {
+    Ok(_) => None
+    Err(e) => Some(e)
+  }
   // Preserve account_email on reset state.json so a subsequent different-account login still parks
   // the retained outbox.json, while the same account can re-login even if inbox cleanup failed.
   let reset = zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(st.device_id), account_email: st.account_email }
@@ -1926,6 +2015,10 @@ fn finalize_delete_remote_local_cleanup(
   if avatar_err is Some(ae) {
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to clean avatar cache: " + ae)
+  }
+  if peer_cache_err is Some(pce) {
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
+    return Err("remote data deleted and signed out, but failed to clean peer cache: " + pce)
   }
   if state_err is Some(se) {
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))

@@ -259,3 +259,96 @@ test "avatar_status_resolution_account_isolation_and_clear" (w : World) {
   let _ = fs::remove_dir(w, path_parent(path_parent(pdir)))
   let _ = fs::remove_dir(w, base)
 }
+
+test "peer_cache_roundtrip_validation_orphan_prune_and_account_isolation" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-peer-cache-test-" + suffix)
+  let cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, profile: "default" }
+  let p1 = "v1/devices/peer-1/tabs.json"
+  let p2 = "v1/devices/peer-1/meta.json"
+  let raw1 = "{\"platform\":\"macos\",\"updated_at_ms\":1,\"tabs\":[]}"
+  let raw2 = "{\"schema_version\":1,\"device_id\":\"peer-1\",\"device_name\":\"Peer1\",\"platform\":\"macos\",\"app_version\":\"0.6.9\",\"updated_at_ms\":1}"
+  let e1 = dal::GdrivePathEntry::{ file_id: "fid_t1", version: Some("2"), size: Some(raw1.to_bytes().length().to_int64()), modified_time: Some("2026-12-30T01:00:00.000Z") }
+  let e2 = dal::GdrivePathEntry::{ file_id: "fid_m1", version: Some("1"), size: Some(raw2.to_bytes().length().to_int64()), modified_time: Some("2026-12-30T01:00:00.000Z") }
+
+  // Put and persist two peer entries
+  let cache = load_peer_cache(w, cfg, "Lin@Example.com")
+  put_peer_cache_raw(w, cfg, cache, p1, e1, raw1)
+  put_peer_cache_raw(w, cfg, cache, p2, e2, raw2)
+  save_peer_cache(w, cfg, cache)
+
+  // Reload for same account (case-insensitive) -> hits on exact match, misses on version/mtime/size/fid change
+  let loaded = load_peer_cache(w, cfg, "lin@example.com")
+  assert(read_peer_cache_raw(w, cfg, loaded, p1, e1) == Some(raw1), "exact peer cache hit")
+  assert(read_peer_cache_raw(w, cfg, loaded, p2, e2) == Some(raw2), "second peer cache hit")
+  assert(read_peer_cache_raw(w, cfg, loaded, p1, dal::GdrivePathEntry::{ ..e1, version: Some("3") }).is_none(), "version change misses")
+  assert(read_peer_cache_raw(w, cfg, loaded, p1, dal::GdrivePathEntry::{ ..e1, modified_time: Some("2026-12-30T02:00:00.000Z") }).is_none(), "modified_time change misses")
+  assert(read_peer_cache_raw(w, cfg, loaded, p1, dal::GdrivePathEntry::{ ..e1, file_id: "fid_other" }).is_none(), "file_id change misses")
+  assert(read_peer_cache_raw(w, cfg, loaded, p1, dal::GdrivePathEntry::{ ..e1, size: Some(999L) }).is_none(), "size change misses")
+
+  // Corrupt blob -> fail-open None
+  let blob1 = path_join(peer_cache_dir(cfg), peer_blob_name(p1))
+  assert(atomic_write_text(w, blob1, "tampered").is_ok(), "tamper blob")
+  assert(read_peer_cache_raw(w, cfg, loaded, p1, e1).is_none(), "corrupted blob sha256 mismatch fails open")
+
+  // Prune vanished peer file -> deletes orphan blob from disk
+  let active : Map[String, dal::GdrivePathEntry] = Map::new()
+  active.set(p2, e2)
+  prune_peer_cache(loaded, active, "v1/devices/self-dev/")
+  save_peer_cache(w, cfg, loaded)
+  assert(stat_file_exists(w, blob1) == Ok(false), "orphan blob deleted on prune")
+  assert(stat_file_exists(w, path_join(peer_cache_dir(cfg), peer_blob_name(p2))) == Ok(true), "active blob retained")
+
+  // Different account load -> wipes previous account cache completely
+  let other = load_peer_cache(w, cfg, "other@example.com")
+  assert(other.entries.length() == 0, "different account gets empty cache")
+  assert(stat_file_exists(w, peer_cache_dir(cfg)) == Ok(false), "account mismatch wipes peer_cache dir")
+
+  // Secret gate refuses to write JSON or JSONL containing secret keys to disk
+  let sec_cache = load_peer_cache(w, cfg, "lin@example.com")
+  let sec_json = "{\"platform\":\"macos\",\"updated_at_ms\":1,\"tabs\":[],\"access_token\":\"leaked\"}"
+  let sec_jsonl = "{\"url\":\"https://a.example\",\"deleted_at_ms\":1,\"refresh_token\":\"leaked\"}"
+  put_peer_cache_raw(w, cfg, sec_cache, p1, e1, sec_json, is_jsonl=false)
+  put_peer_cache_raw(w, cfg, sec_cache, "v1/devices/peer-1/deletes.jsonl", e2, sec_jsonl, is_jsonl=true)
+  assert(sec_cache.entries.length() == 0, "secret-bearing JSON/JSONL must never be cached")
+  assert(stat_file_exists(w, peer_cache_dir(cfg)) == Ok(false), "secret gate creates no cache files")
+
+  // Full cache-hit round (dirty == false) still sweeps orphan managed blobs/tmp files
+  // while leaving unknown external files untouched
+  let sweep_cache = load_peer_cache(w, cfg, "lin@example.com")
+  put_peer_cache_raw(w, cfg, sweep_cache, p2, e2, raw2)
+  save_peer_cache(w, cfg, sweep_cache)
+  let stray_blob = path_join(peer_cache_dir(cfg), peer_blob_name("v1/devices/peer-old/tabs.json"))
+  let stray_tmp = path_join(peer_cache_dir(cfg), "index.json.tmp.deadbeef0123")
+  let foreign_tmp = path_join(peer_cache_dir(cfg), "index.json.tmp.notes")
+  let external_file = path_join(peer_cache_dir(cfg), "external_note.txt")
+  assert(atomic_write_text(w, stray_blob, "orphan").is_ok(), "create stray blob")
+  assert(atomic_write_text(w, stray_tmp, "tmp").is_ok(), "create stray tmp")
+  assert(atomic_write_text(w, foreign_tmp, "keep notes").is_ok(), "create foreign tmp")
+  assert(atomic_write_text(w, external_file, "keep me").is_ok(), "create external file")
+  let clean_reload = load_peer_cache(w, cfg, "lin@example.com")
+  assert(!clean_reload.dirty, "reload starts clean (dirty == false)")
+  save_peer_cache(w, cfg, clean_reload)
+  assert(stat_file_exists(w, stray_blob) == Ok(false), "dirty==false sweep removes stray managed blob")
+  assert(stat_file_exists(w, stray_tmp) == Ok(false), "dirty==false sweep removes stray managed tmp")
+  assert(stat_file_exists(w, foreign_tmp) == Ok(true), "orphan sweep preserves non-matching index.json.tmp.notes")
+  assert(stat_file_exists(w, external_file) == Ok(true), "orphan sweep preserves unknown external file")
+
+  // clear_peer_cache deletes managed files without touching unknown external files or non-matching tmp names
+  assert(clear_peer_cache(w, cfg).is_ok(), "clear_peer_cache with external file succeeds")
+  assert(stat_file_exists(w, peer_cache_index_path(cfg)) == Ok(false), "index.json removed")
+  assert(stat_file_exists(w, path_join(peer_cache_dir(cfg), peer_blob_name(p2))) == Ok(false), "managed blob removed")
+  assert(stat_file_exists(w, foreign_tmp) == Ok(true), "clear_peer_cache preserves index.json.tmp.notes")
+  assert(stat_file_exists(w, external_file) == Ok(true), "clear_peer_cache preserves external file")
+
+  // Regular file occupying `peer_cache` path is preserved and skipped by read/write/clear
+  let _ = fs::remove_all(w, peer_cache_dir(cfg))
+  assert(atomic_write_text(w, peer_cache_dir(cfg), "keep-regular-file").is_ok(), "create regular file named peer_cache")
+  let reg_cache = load_peer_cache(w, cfg, "lin@example.com")
+  put_peer_cache_raw(w, cfg, reg_cache, p2, e2, raw2)
+  save_peer_cache(w, cfg, reg_cache)
+  assert(clear_peer_cache(w, cfg).is_ok(), "clear_peer_cache skips regular file named peer_cache")
+  assert(read_optional_text(w, peer_cache_dir(cfg)) == Ok(Some("keep-regular-file")), "regular file named peer_cache must be preserved")
+
+  let _ = fs::remove_all(w, base)
+}
