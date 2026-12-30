@@ -31,6 +31,22 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.10">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.10</span>
+        <time class="cl-date" datetime="2026-12-30">December 30, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Streamlined Settings → Sync, expanded Windows GPU memory headroom, Little Zan focus polish, updater refusal safety, and Pion v0.4.0 &amp; dual-OS engine host refresh</h2>
+      <ul class="cl-items">
+        <li><strong>Streamlined Settings → Sync (off by default)</strong>: Simplifies <strong>Settings → Sync</strong> to a single two-row card — Google account with <strong>Sign Out</strong>, and a single <strong>Sync</strong> switch with live status — with a dynamic footnote listing the active categories (preserving any category preferences previously turned off by existing users) and a bottom <strong>Delete Cloud Data</strong> action. Sync remains off by default.</li>
+        <li><strong>Windows multi-window GPU memory headroom &amp; fallback diagnostics</strong>: Raises the Windows Remote GPU <code>live_bytes</code> memory budget to 512 MiB to reduce fallback during multi-window sessions and dense text rendering, and reports diagnostic context to Sentry if the Windows Remote GPU circuit breaker falls back.</li>
+        <li><strong>Little Zan focus &amp; window open polish</strong>: On macOS, opening an external link in Little Zan avoids flashing the main window and closing it returns focus to the source app when appropriate (included with the <code>0.6.10</code> engine hosts).</li>
+        <li><strong>Updater busy &amp; refusal safety</strong>: Stops the updater from writing <code>updater-status.json</code> when exiting busy (code 3) and enforces zero-byte modification of the install directory across all refusal exit paths.</li>
+        <li><strong>Toolchain, internal foundations &amp; dual-OS engine host refresh</strong>: Pins desktop Pion to <code>v0.4.0</code> (<code>abc8f487</code>), retires expired legacy-host fallback paths, advances optional Sync helper foundations, and pairs with rebuilt macOS and Windows Chromium 159 Stable release hosts (<code>0.6.10-m159.0.8154.113</code>).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.9">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.9</span>

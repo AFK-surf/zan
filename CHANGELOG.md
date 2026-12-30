@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.10] - 2026-12-30
+
+### Added & Improved
+- **Streamlined Settings → Sync (#1812)**: Simplifies **Settings → Sync** to a single two-row card — Google account with **Sign Out**, and a single **Sync** switch with live status — with a dynamic footnote listing the active categories (preserving any category preferences previously turned off by existing users) and a bottom **Delete Cloud Data** action. Sync remains off by default.
+- **Windows multi-window GPU memory headroom & fallback diagnostics (#1809, #1802)**: Raises the Windows Remote GPU `live_bytes` memory budget to 512 MiB to reduce fallback during multi-window sessions and dense text rendering, and reports diagnostic context to Sentry if the Windows Remote GPU circuit breaker falls back.
+- **Little Zan focus & window open polish (#1793)**: On macOS, opening an external link in Little Zan avoids flashing the main window and closing it returns focus to the source app when appropriate (takes effect with the `0.6.10` engine hosts).
+- **Updater busy & refusal safety (#1807, #1811)**: Stops the updater from writing `updater-status.json` when exiting busy (code 3) and enforces zero-byte modification of the install directory across all refusal exit paths.
+- **Toolchain & internal foundations (#1816, #1810, #1808, #1815, #1817)**: Pins desktop Pion to `v0.4.0` (`abc8f487`), retires expired legacy-host fallback paths, advances optional Sync helper foundations, and splits Windows CI desktop regression suites for faster runs.
+
+### Engine
+- Rebuilt `darwin-arm64` (`c5248cbe`, `160.6 MiB` / `168,425,121 B`) and `win32-x64` (`c5248cbe`, `210.8 MiB` / `221,050,067 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.10-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry).
+
 ## [0.6.9] - 2026-12-30
 
 ### Added & Improved
