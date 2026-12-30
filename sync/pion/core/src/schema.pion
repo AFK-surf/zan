@@ -371,6 +371,48 @@ fn validate_lww_known_fields(
       let _ = opt_null_str(fields, "favicon_url", ctx)?
       let _ = opt_null_i64(fields, "order", ctx)?
     }
+    "profiles" => {
+      match opt_str(fields, "id", ctx)? {
+        Some(pid) => { let _ = validate_profile_id(pid)? }
+        None => return Err(ctx + " missing required string 'id'")
+      }
+      match opt_i64(fields, "updated_at_ms", ctx)? {
+        Some(v) if v >= 0L && v <= k_max_safe_ms => ()
+        _ => return Err(ctx + " missing or out-of-range integer 'updated_at_ms'")
+      }
+      match opt_null_i64(fields, "deleted_at_ms", ctx)? {
+        Some(v) if v <= 0L || v > k_max_safe_ms => return Err(ctx + " field 'deleted_at_ms' out of safe positive range")
+        _ => ()
+      }
+      if is_tombstone {
+        let _ = opt_null_str(fields, "name", ctx)?
+      } else {
+        match opt_str(fields, "name", ctx)? {
+          Some(_) => ()
+          None => return Err(ctx + " missing required string 'name'")
+        }
+      }
+      let _ = opt_null_i64(fields, "order", ctx)?
+    }
+    "space_owners" => {
+      match opt_i64(fields, "updated_at_ms", ctx)? {
+        Some(v) if v >= 0L && v <= k_max_safe_ms => ()
+        _ => return Err(ctx + " missing or out-of-range integer 'updated_at_ms'")
+      }
+      match opt_null_i64(fields, "deleted_at_ms", ctx)? {
+        Some(v) if v <= 0L || v > k_max_safe_ms => return Err(ctx + " field 'deleted_at_ms' out of safe positive range")
+        _ => ()
+      }
+      if is_tombstone {
+        let _ = opt_null_str(fields, "profile_id", ctx)?
+      } else {
+        match opt_str(fields, "profile_id", ctx)? {
+          Some(pid) => { let _ = validate_profile_id(pid)? }
+          None => return Err(ctx + " missing required string 'profile_id'")
+        }
+      }
+      let _ = opt_null_i64(fields, "order", ctx)?
+    }
     "extensions" => {
       let _ = opt_bool(fields, "enabled", ctx)?
     }
