@@ -8,13 +8,21 @@
 #include <string_view>
 #include <vector>
 
+#include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_sync_install_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
 
 namespace zan {
+
+// Feature gate isolating PDR-014/016 multi-profile install-wide sync bridging.
+// Disabled by default until Part 1B/Part 2 end-to-end validation completes;
+// toggleable via `--enable-features=ZanMultiProfileSync`.
+BASE_DECLARE_FEATURE(kZanMultiProfileSync);
+bool IsMultiProfileSyncEnabled();
 
 // All `*Blocking` helpers below perform disk I/O or subprocess execution and
 // MUST be called only on a ThreadPool task runner with `base::MayBlock()`.
@@ -124,7 +132,8 @@ SyncStatusInfo RunSyncCommandBlocking(
     std::string_view expected_email = {},
     std::shared_ptr<std::atomic<bool>> cancel_flag = nullptr,
     OAuthLaunchCallback on_auth_url = {},
-    bool allow_avatar_read = false);
+    bool allow_avatar_read = false,
+    const SyncInstallArgs& install_args = {});
 
 // Serializes `SyncStatusInfo` + per-category `SyncPrefs` into the snapshot /
 // RPC dict format (`syncStatus`).
