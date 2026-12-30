@@ -1879,7 +1879,21 @@ def run_stage2_and_stage3(
                                 if isinstance(t, dict) and t.get("id")
                             }
 
-                        br_a.fill("Filter Settings", "Spaces")
+                        if find_control(br_a.desktop, "Clear", "Button"):
+                            br_a.click("Clear", control_type="Button", invoke=True)
+                        profiles_gate.until(
+                            "Settings Spaces nav button visible",
+                            lambda: bool(find_control(br_a.desktop, "Spaces", "Button")),
+                            br_a.proc,
+                            seconds=20,
+                        )
+                        br_a.click("Spaces", control_type="Button", invoke=True)
+                        profiles_gate.until(
+                            "Settings Spaces page rendered",
+                            lambda: bool(find_control(br_a.desktop, "New Space Name", "Edit")),
+                            br_a.proc,
+                            seconds=20,
+                        )
                         if len([
                             s for s in profiles_gate.stored_spaces(br_a).values()
                             if s.get("profileId", PROFILE_ID) == PROFILE_ID
@@ -1915,12 +1929,7 @@ def run_stage2_and_stage3(
                             "Delete Space Stage3TempSpace",
                             "Confirm Delete Space Stage3TempSpace",
                         ):
-                            if sys.platform == "win32":
-                                profiles_gate.invoke_control(
-                                    lambda lbl=label: br_a.control(lbl, control_type="Button")
-                                )
-                            else:
-                                br_a.desktop.click(br_a.control(label, control_type="Button"))
+                            br_a.click(label, control_type="Button", invoke=True)
                         profiles_gate.until(
                             "Stage 3 deleted space tombstone persisted in global.json",
                             lambda: space_a_del_id in _global_space_tombstone_ids(dev_a_dir),
