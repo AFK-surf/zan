@@ -13,17 +13,17 @@ fs = { std = true }
 ioerr = { std = true }
 os = { std = true }
 proc = { std = true }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/crypto" }
-strs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/strs" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/crypto" }
+strs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/strs" }
 fs_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "fs_ops-v0.4.1", subdir = "packages/fs_ops" }
-time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/time" }
-flate = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/flate" }
-tar = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/tar" }
-zip = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/zip" }
-zstd = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "be8b36c5da37a14d6da730afa6694f20276e3104", subdir = "packages/zstd" }
-updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/updater" }
-argp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/argp" }
+time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/time" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/flate" }
+tar = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/tar" }
+zip = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/zip" }
+zstd = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/zstd" }
+updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/updater" }
+argp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/argp" }
 rand = { std = true }
 term = { std = true }
 win_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "win_ops-v0.4.2", subdir = "packages/win_ops" }
