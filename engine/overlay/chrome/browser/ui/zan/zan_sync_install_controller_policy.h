@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,7 +31,14 @@ enum class InstallDecisionKind {
 struct ProfileScanObservation {
   std::string local_profile_dir, account_email;
   bool has_legacy_root_data = false;
+  bool has_legacy_sync_prefs = false;
+  SyncPrefs legacy_sync_prefs{};
 };
+
+inline bool IsValidSyncScopeName(std::string_view scope) {
+  return scope == "tabs" || scope == "history" || scope == "spaces" ||
+         scope == "bookmarks" || scope == "extensions";
+}
 
 struct InstallDecision {
   InstallDecisionKind kind = InstallDecisionKind::kAccept;
@@ -77,7 +85,20 @@ class InstallSyncControllerCore {
   void SetQueueDrainedCallback(std::function<void()> cb) { on_queue_drained_ = std::move(cb); }
   void SetRefreshRetryCallback(std::function<void(int64_t)> cb) { on_refresh_retry_needed_ = std::move(cb); }
   const InstallSyncConfig& config() const { return cfg_; }
+  const HelperInstallStateSnapshot& committed_helper_snapshot() const { return committed_helper_snapshot_; }
+  size_t active_scan_observation_count() const { return active_scan_observations_.size(); }
+  size_t expected_scan_slug_count() const { return expected_scan_slugs_.size(); }
   bool hydrated() const { return hydrated_; }
+  SyncPrefs EffectiveSyncPrefs(std::string_view local_profile_dir) const {
+    SyncPrefs p;
+    p.profile_id = std::string(local_profile_dir);
+    if (!hydrated_) return p;
+    p.feature_enabled = cfg_.feature_enabled;
+    p.enabled = cfg_.feature_enabled && cfg_.enabled;
+    p.tabs = cfg_.tabs; p.history = cfg_.history; p.spaces = cfg_.spaces;
+    p.bookmarks = cfg_.bookmarks; p.extensions = cfg_.extensions;
+    return p;
+  }
   ScanCompleteness scan_state() const { return scan_state_; }
   bool write_in_flight() const { return write_in_flight_; }
   bool has_pending_writes() const { return HasPendingWrite(); }
@@ -260,9 +281,16 @@ class InstallSyncControllerCore {
     const ProfileBucketBinding* ex = FindProfileBucketBinding(cfg_, local_profile_dir);
     return {InstallDecisionKind::kCancelZeroUpload, false, false, false, ex ? ex->bucket_id : std::string(), "cancelled_zero_upload"};
   }
-  BrowserWideSignOutPlan SignOutBrowserWide(PersistDoneCallback done = {}) {
-    const uint64_t target_gen = EffectiveAuthGeneration() + 1;
-    high_water_generation_ = target_gen;
+  BrowserWideSignOutPlan SignOutBrowserWide(
+      PersistDoneCallback done = {},
+      std::optional<uint64_t> min_target_gen = std::nullopt) {
+    const uint64_t eff = EffectiveAuthGeneration();
+    if (min_target_gen.has_value() && *min_target_gen > 0 && eff > *min_target_gen) {
+      if (done) done(false, "stale_generation");
+      return BrowserWideSignOutPlan{0, cfg_.last_synced_email, {}};
+    }
+    const uint64_t target_gen = min_target_gen.has_value() ? *min_target_gen : (eff + 1);
+    high_water_generation_ = (std::max)(high_water_generation_, target_gen);
     InstallSyncConfig preview = cfg_;
     BrowserWideSignOutPlan plan = ApplyBrowserWideAccountSignOut(preview);
     plan.new_auth_generation = target_gen;
@@ -279,6 +307,40 @@ class InstallSyncControllerCore {
     EnqueuePending(std::move(pi));
     return {InstallDecisionKind::kAccept, true, true, false, std::string(bucket_id), "unlinked_remote_delete"};
   }
+  InstallDecision SetFeatureEnabled(bool enabled, PersistDoneCallback done = {}) {
+    if (!hydrated_) return Reject(InstallDecisionKind::kDeferScanIncomplete, done, {}, "not_hydrated");
+    PendingIntent pi; pi.kind = IntentKind::kSetFeatureEnabled; pi.bool_arg = enabled;
+    return EnqueuePrefIntent(std::move(pi), std::move(done));
+  }
+  InstallDecision SetScope(std::string_view scope, bool enabled, PersistDoneCallback done = {}) {
+    if (!hydrated_) return Reject(InstallDecisionKind::kDeferScanIncomplete, done, {}, "not_hydrated");
+    if (!IsValidSyncScopeName(scope)) return Reject(InstallDecisionKind::kRejectInvalidProfile, done, {}, "invalid_scope");
+    if (!HasPendingWrite() && !cfg_.feature_enabled)
+      return Reject(InstallDecisionKind::kRejectInvalidProfile, done, {}, "sync_feature_disabled");
+    PendingIntent pi; pi.kind = IntentKind::kSetScope; pi.arg = std::string(scope); pi.bool_arg = enabled;
+    return EnqueuePrefIntent(std::move(pi), std::move(done));
+  }
+  InstallDecision SetSyncEnabled(bool enabled, uint64_t expected_auth_gen,
+                                 PersistDoneCallback done = {},
+                                 std::string_view account_email = {}) {
+    if (!hydrated_) return Reject(InstallDecisionKind::kDeferScanIncomplete, done, {}, "not_hydrated");
+    const std::string valid_email = ValidateExpectedSyncEmail(account_email);
+    if (enabled) {
+      if (valid_email.empty() || !IsLoginCommitAllowedAtEnqueue(expected_auth_gen, valid_email))
+        return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "stale_generation");
+      if (!HasPendingWrite()) {
+        if (!cfg_.feature_enabled)
+          return Reject(InstallDecisionKind::kRejectInvalidProfile, done, {}, "sync_feature_disabled");
+        if (!cfg_.account_email.empty() && !SyncEmailsEqualIgnoreCase(cfg_.account_email, valid_email))
+          return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "stale_generation");
+      }
+    } else if (expected_auth_gen != EffectiveAuthGeneration()) {
+      return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "stale_generation");
+    }
+    PendingIntent pi; pi.kind = IntentKind::kSetSyncEnabled;
+    pi.target_gen = expected_auth_gen; pi.bool_arg = enabled; pi.obs_email = valid_email;
+    return EnqueuePrefIntent(std::move(pi), std::move(done));
+  }
   void EnqueueConfigCommit(MutateFn mutate, PersistDoneCallback done = {}) {
     PendingIntent pi; pi.kind = IntentKind::kCustom; pi.custom_mutate = std::move(mutate);
     if (done) pi.dones.push_back(std::move(done));
@@ -294,7 +356,10 @@ class InstallSyncControllerCore {
   }
 
  private:
-  enum class IntentKind { kCustom, kScanComplete, kApplyHelper, kBindBucket, kConfirmForeign, kSignOut, kUnlinkRemote };
+  enum class IntentKind {
+    kCustom, kScanComplete, kApplyHelper, kBindBucket, kConfirmForeign,
+    kSignOut, kUnlinkRemote, kSetFeatureEnabled, kSetScope, kSetSyncEnabled,
+  };
   enum class EvalOutcome { kPersist, kNoOpOk, kReject };
 
   struct PendingIntent {
@@ -302,6 +367,7 @@ class InstallSyncControllerCore {
     MutateFn custom_mutate;
     std::vector<PersistDoneCallback> dones;
     uint64_t target_gen = 0, scan_id = 0, verify_epoch = 0;
+    bool bool_arg = false;
     std::string dir, arg, obs_email;
     HelperInstallStateSnapshot helper_snap;
     std::vector<ProfileScanObservation> scan_observations;
@@ -435,6 +501,45 @@ class InstallSyncControllerCore {
             persisted_write_count_ > before_writes, persisted_write_count_ > before_writes, false, {},
             ok ? "ok" : "scan_incomplete"};
   }
+  bool MatchesLoginHelperSnap(const HelperInstallStateSnapshot& snap,
+                              uint64_t next_gen,
+                              std::string_view login_email) const {
+    return snap.valid && !snap.signed_out && snap.auth_generation == next_gen &&
+           SyncEmailsEqualIgnoreCase(snap.account_email, login_email);
+  }
+  bool HasPendingOwnLoginHelperAt(uint64_t next_gen, std::string_view login_email) const {
+    bool found = false;
+    auto check = [&](const PendingIntent& e) -> bool {
+      if (e.kind == IntentKind::kSignOut && e.target_gen >= next_gen) return false;
+      if (e.kind == IntentKind::kApplyHelper && e.helper_snap.valid &&
+          e.helper_snap.auth_generation >= next_gen) {
+        if (MatchesLoginHelperSnap(e.helper_snap, next_gen, login_email)) found = true;
+        else return false;
+      }
+      return true;
+    };
+    if (write_in_flight_ && !check(in_flight_intent_)) return false;
+    for (const auto& e : write_queue_) if (!check(e)) return false;
+    return found;
+  }
+  bool IsLoginCommitAllowedAtEnqueue(uint64_t pre_login_gen, std::string_view login_email) const {
+    const uint64_t eff = EffectiveAuthGeneration();
+    if (eff == pre_login_gen) {
+      return !(committed_helper_snapshot_.valid && committed_helper_snapshot_.signed_out &&
+               committed_helper_snapshot_.auth_generation > pre_login_gen);
+    }
+    if (eff == pre_login_gen + 1) {
+      if (MatchesLoginHelperSnap(committed_helper_snapshot_, pre_login_gen + 1, login_email) &&
+          !(write_in_flight_ && in_flight_intent_.kind == IntentKind::kSignOut &&
+            in_flight_intent_.target_gen >= pre_login_gen + 1)) {
+        for (const auto& e : write_queue_)
+          if (e.kind == IntentKind::kSignOut && e.target_gen >= pre_login_gen + 1) return false;
+        return true;
+      }
+      return HasPendingOwnLoginHelperAt(pre_login_gen + 1, login_email);
+    }
+    return false;
+  }
   uint64_t EffectiveAuthGeneration() const {
     uint64_t g = (std::max)(high_water_generation_, cfg_.auth_generation);
     if (write_in_flight_)
@@ -443,6 +548,27 @@ class InstallSyncControllerCore {
     return g;
   }
   void EnqueuePending(PendingIntent pi) { write_queue_.push_back(std::move(pi)); PumpWriteQueue(); }
+  InstallDecision EnqueuePrefIntent(PendingIntent pi, PersistDoneCallback done) {
+    const uint64_t before_writes = persisted_write_count_;
+    auto res = std::make_shared<std::pair<bool, std::string>>(true, std::string());
+    pi.dones.push_back([res, user_done = std::move(done)](bool ok, std::string err) mutable {
+      res->first = ok;
+      res->second = err;
+      if (user_done) user_done(ok, std::move(err));
+    });
+    EnqueuePending(std::move(pi));
+    if (HasPendingWrite()) return {InstallDecisionKind::kDeferWritePending, false, true, false, {}, "write_pending"};
+    if (!res->first) {
+      const InstallDecisionKind rk =
+          (res->second == "stale_generation") ? InstallDecisionKind::kRejectStaleGeneration
+          : (res->second == "invalid_scope" || res->second == "sync_feature_disabled")
+                ? InstallDecisionKind::kRejectInvalidProfile
+                : InstallDecisionKind::kDeferWritePending;
+      return {rk, false, false, false, {}, res->second};
+    }
+    const bool m = persisted_write_count_ > before_writes;
+    return {InstallDecisionKind::kAccept, m, m, false, {}, "ok"};
+  }
 
   EvalOutcome EvaluateIntentOnCommitted(PendingIntent& pi, InstallSyncConfig& cand, std::string* err) {
     switch (pi.kind) {
@@ -460,16 +586,61 @@ class InstallSyncControllerCore {
         if (pi.scan_id != active_scan_id_ || pi.target_gen < cand.auth_generation) {
           *err = "stale_generation"; return EvalOutcome::kReject;
         }
+        const bool pre_scan_explicitly_disabled = cand.explicitly_disabled;
+        const bool pre_scan_feature_enabled = cand.feature_enabled;
+        const bool pre_scan_enabled = cand.enabled;
         bool ch = false;
         if (pi.helper_snap.valid) {
           if (pi.helper_snap.auth_generation < cand.auth_generation) { *err = "stale_generation"; return EvalOutcome::kReject; }
           if (ApplyHelperInstallState(cand, pi.helper_snap)) ch = true;
         }
+        if (pre_scan_explicitly_disabled) {
+          cand.explicitly_disabled = true;
+          cand.feature_enabled = pre_scan_feature_enabled;
+          cand.enabled = pre_scan_enabled;
+        }
         LegacyRootScanResult scan_res{true, {}};
         for (const auto& obs : pi.scan_observations)
           if (obs.has_legacy_root_data) AddUniqueSlug(scan_res.legacy_root_slugs, MapProfileDirToSyncSlug(obs.local_profile_dir));
         const HelperInstallStateSnapshot& eff_snap = pi.helper_snap.valid ? pi.helper_snap : committed_helper_snapshot_;
-        const std::string resolved_primary = ResolvePrimaryProfileSlug(cand, eff_snap, scan_res);
+        std::string resolved_primary = ResolvePrimaryProfileSlug(cand, eff_snap, scan_res);
+        bool any_legacy_prefs = false;
+        for (const auto& obs : pi.scan_observations)
+          if (obs.has_legacy_sync_prefs) { any_legacy_prefs = true; break; }
+        if (!cand.migrated && !pre_scan_explicitly_disabled && !cand.explicitly_disabled && any_legacy_prefs) {
+          const ProfileScanObservation* primary_obs = nullptr;
+          std::vector<const ProfileScanObservation*> active_obs;
+          for (const auto& obs : pi.scan_observations) {
+            if (!obs.has_legacy_sync_prefs) continue;
+            const std::string oslug = MapProfileDirToSyncSlug(obs.local_profile_dir);
+            if (!oslug.empty() && install_sync_detail::BucketIdEqualsIgnoreCase(oslug, resolved_primary))
+              primary_obs = &obs;
+            if (obs.legacy_sync_prefs.feature_enabled && obs.legacy_sync_prefs.enabled)
+              active_obs.push_back(&obs);
+          }
+          const ProfileScanObservation* selected = nullptr;
+          if (primary_obs && primary_obs->legacy_sync_prefs.feature_enabled && primary_obs->legacy_sync_prefs.enabled) {
+            selected = primary_obs;
+          } else if (active_obs.size() == 1) {
+            selected = active_obs.front();
+            if (cand.primary_profile_slug.empty()) {
+              const std::string sslug = MapProfileDirToSyncSlug(selected->local_profile_dir);
+              if (!sslug.empty()) resolved_primary = sslug;
+            }
+          }
+          if (selected) {
+            const SyncPrefs& lp = selected->legacy_sync_prefs;
+            cand.feature_enabled = lp.feature_enabled; cand.enabled = lp.enabled;
+            cand.has_explicit_scopes = true;
+            cand.tabs = lp.tabs; cand.history = lp.history; cand.spaces = lp.spaces;
+            cand.bookmarks = lp.bookmarks; cand.extensions = lp.extensions;
+            const std::string oe = ValidateExpectedSyncEmail(selected->account_email);
+            if (!oe.empty() && cand.last_synced_email.empty()) cand.last_synced_email = oe;
+            if (cand.enabled && cand.account_email.empty() && !cand.last_synced_email.empty())
+              cand.account_email = cand.last_synced_email;
+          }
+          cand.migrated = true; ch = true;
+        }
         pi.computed_legacy_conflicts.clear();
         for (const auto& ls : scan_res.legacy_root_slugs)
           if (!install_sync_detail::BucketIdEqualsIgnoreCase(ls, resolved_primary)) pi.computed_legacy_conflicts.push_back(ls);
@@ -504,13 +675,96 @@ class InstallSyncControllerCore {
         }
         return EvalOutcome::kNoOpOk;
       }
-      case IntentKind::kSignOut:
-        (void)ApplyBrowserWideAccountSignOut(cand);
-        if (cand.auth_generation < pi.target_gen) cand.auth_generation = pi.target_gen;
-        return EvalOutcome::kPersist;
+      case IntentKind::kSignOut: {
+        if (pi.target_gen < cand.auth_generation) {
+          *err = "stale_generation"; return EvalOutcome::kReject;
+        }
+        bool ch = false;
+        if (!cand.account_email.empty()) {
+          cand.last_synced_email = cand.account_email;
+          cand.account_email.clear();
+          ch = true;
+        }
+        if (cand.enabled) { cand.enabled = false; ch = true; }
+        if (!cand.migrated) { cand.migrated = true; ch = true; }
+        if (!cand.explicitly_disabled) { cand.explicitly_disabled = true; ch = true; }
+        if (cand.auth_generation < pi.target_gen) { cand.auth_generation = pi.target_gen; ch = true; }
+        return ch ? EvalOutcome::kPersist : EvalOutcome::kNoOpOk;
+      }
       case IntentKind::kUnlinkRemote:
         if (pi.target_gen < cand.auth_generation) { *err = "stale_generation"; return EvalOutcome::kReject; }
         return UnlinkRemoteDeletedProfile(cand, pi.dir) ? EvalOutcome::kPersist : EvalOutcome::kNoOpOk;
+      case IntentKind::kSetFeatureEnabled: {
+        if (!hydrated_) { *err = "not_hydrated"; return EvalOutcome::kReject; }
+        if (!pi.bool_arg) {
+          if (!cand.feature_enabled && !cand.enabled && cand.explicitly_disabled && cand.migrated)
+            return EvalOutcome::kNoOpOk;
+          cand.feature_enabled = false; cand.enabled = false;
+          cand.explicitly_disabled = true; cand.migrated = true;
+          return EvalOutcome::kPersist;
+        }
+        if (cand.feature_enabled && !cand.explicitly_disabled && cand.migrated) return EvalOutcome::kNoOpOk;
+        cand.feature_enabled = true; cand.explicitly_disabled = false; cand.migrated = true;
+        return EvalOutcome::kPersist;
+      }
+      case IntentKind::kSetScope: {
+        if (!hydrated_) { *err = "not_hydrated"; return EvalOutcome::kReject; }
+        if (!cand.feature_enabled) { *err = "sync_feature_disabled"; return EvalOutcome::kReject; }
+        bool* field = nullptr;
+        if (pi.arg == "tabs") field = &cand.tabs;
+        else if (pi.arg == "history") field = &cand.history;
+        else if (pi.arg == "spaces") field = &cand.spaces;
+        else if (pi.arg == "bookmarks") field = &cand.bookmarks;
+        else if (pi.arg == "extensions") field = &cand.extensions;
+        if (!field) { *err = "invalid_scope"; return EvalOutcome::kReject; }
+        if (*field == pi.bool_arg && cand.has_explicit_scopes) return EvalOutcome::kNoOpOk;
+        *field = pi.bool_arg; cand.has_explicit_scopes = true;
+        return EvalOutcome::kPersist;
+      }
+      case IntentKind::kSetSyncEnabled: {
+        if (!hydrated_) { *err = "not_hydrated"; return EvalOutcome::kReject; }
+        if (pi.bool_arg) {
+          if (!cand.feature_enabled) { *err = "sync_feature_disabled"; return EvalOutcome::kReject; }
+          if (pi.obs_email.empty()) { *err = "stale_generation"; return EvalOutcome::kReject; }
+          if (!cand.account_email.empty() && !SyncEmailsEqualIgnoreCase(cand.account_email, pi.obs_email)) {
+            *err = "stale_generation"; return EvalOutcome::kReject;
+          }
+          const bool same_gen_ok =
+              (cand.auth_generation == pi.target_gen &&
+               (high_water_generation_ == pi.target_gen ||
+                (high_water_generation_ == pi.target_gen + 1 &&
+                 HasPendingOwnLoginHelperAt(pi.target_gen + 1, pi.obs_email))) &&
+               !(committed_helper_snapshot_.valid && committed_helper_snapshot_.signed_out &&
+                 committed_helper_snapshot_.auth_generation > pi.target_gen));
+          const bool own_refresh_landed_ok =
+              (cand.auth_generation == pi.target_gen + 1 &&
+               high_water_generation_ == pi.target_gen + 1 &&
+               MatchesLoginHelperSnap(committed_helper_snapshot_, pi.target_gen + 1, pi.obs_email));
+          if (!same_gen_ok && !own_refresh_landed_ok) {
+            *err = "stale_generation"; return EvalOutcome::kReject;
+          }
+          InstallSyncConfig next = cand;
+          if (next.account_email.empty()) next.account_email = pi.obs_email;
+          if (next.last_synced_email.empty()) next.last_synced_email = pi.obs_email;
+          next.enabled = true; next.explicitly_disabled = false; next.migrated = true;
+          ApplyDefaultScopesIfUnset(next);
+          if (next.enabled == cand.enabled && next.explicitly_disabled == cand.explicitly_disabled &&
+              next.migrated == cand.migrated && next.has_explicit_scopes == cand.has_explicit_scopes &&
+              next.account_email == cand.account_email && next.last_synced_email == cand.last_synced_email &&
+              next.tabs == cand.tabs && next.history == cand.history && next.spaces == cand.spaces &&
+              next.bookmarks == cand.bookmarks && next.extensions == cand.extensions) {
+            return EvalOutcome::kNoOpOk;
+          }
+          cand = std::move(next);
+          return EvalOutcome::kPersist;
+        }
+        if (pi.target_gen != cand.auth_generation || cand.auth_generation < high_water_generation_) {
+          *err = "stale_generation"; return EvalOutcome::kReject;
+        }
+        if (!cand.enabled) return EvalOutcome::kNoOpOk;
+        cand.enabled = false;
+        return EvalOutcome::kPersist;
+      }
     }
     return EvalOutcome::kNoOpOk;
   }

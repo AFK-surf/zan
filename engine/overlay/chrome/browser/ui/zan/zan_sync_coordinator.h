@@ -310,6 +310,10 @@ class ZanSyncCoordinator
   bool runtime_feature_halted_ = false;
   bool runtime_enabled_halted_ = false;
   bool install_paused_ = false;
+  bool install_auth_gen_initialized_ = false;
+  uint64_t last_observed_install_auth_gen_ = 0;
+  uint64_t pre_op_install_auth_gen_ = 0;
+  std::string in_flight_login_email_;
   uint64_t feature_intent_seq_ = 0;
   uint64_t dirty_seq_ = 1;
   uint64_t outbox_built_dirty_seq_ = 0;
