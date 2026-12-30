@@ -64,6 +64,9 @@ fn accept_with_deadline(
 }
 
 pub fn run_login(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  let pre_st = load_or_init_state(w, cfg, false)?
+  let pre_ist = if is_install_mode(cfg) { load_install_state(w, cfg)? } else { None }
+  verify_profile_bucket_binding(w, cfg, pre_st, pre_ist, allow_paused_rebind=true)?
   with_sync_lock(w, cfg, fn() { run_login_locked(w, cfg) })
 }
 
@@ -86,10 +89,15 @@ fn write_login_error_status(
 
 fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let start_mono = proc::monotonic_ms(w)
-  let (state_doc, start_gen) = match with_install_lock(w, cfg, fn() {
+  let (state_doc, start_gen, ist_opt) = match with_install_lock(w, cfg, fn() {
     reconcile_pending_switch(w, cfg)?
-    let gen = if is_install_mode(cfg) { ensure_install_migrated_locked(w, cfg, false)?.auth_generation } else { 0L }
-    Ok((load_or_init_state(w, cfg, !is_install_mode(cfg))?, gen))
+    let (gen, iopt) = if is_install_mode(cfg) {
+      let ist = ensure_install_migrated_locked(w, cfg, false)?
+      (ist.auth_generation, Some(ist))
+    } else {
+      (0L, None)
+    }
+    Ok((load_or_init_state(w, cfg, !is_install_mode(cfg))?, gen, iopt))
   }) {
     Ok(v) => v
     Err(e) => {
@@ -100,6 +108,7 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       return Err(e)
     }
   }
+  verify_profile_bucket_binding(w, cfg, state_doc, ist_opt, allow_paused_rebind=true)?
   if cfg.client_id.length() == 0 || cfg.client_secret.length() == 0 {
     write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_missing_config(), start_gen)
     log_sync_event(w, cfg, "login", "config", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
@@ -422,7 +431,11 @@ fn finish_install_login(
       if profile_needs_isolation(w, cfg, cur_st, ist, Some(cur))? {
         if cfg.confirm {
           isolate_previous_account_files(w, cfg, cur_st.account_email, cur_st.device_id)?
-          save_state_file(w, cfg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(ist.device_id), account_email: Some(cur) })?
+          save_state_file(w, cfg, zan_sync_core::SyncStateDoc::{
+            ..zan_sync_core::empty_sync_state_doc(ist.device_id),
+            account_email: Some(cur),
+            managed_bucket_id: next_managed_bucket_on_account_reset(cur_st.managed_bucket_id),
+          })?
           paused = remove_str(paused, cfg.profile)
         } else {
           paused = add_unique_str(paused, cfg.profile)

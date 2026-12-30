@@ -43,6 +43,9 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   if cfg.expected_email.is_some() && sub != "delete-remote" {
     return Err("--expected-email is only valid with delete-remote")
   }
+  if cfg.bucket.is_some() && sub != "sync" {
+    return Err("--bucket is only valid with sync")
+  }
   if sub == "status" {
     run_status(w, cfg)
   } else if sub == "login" {

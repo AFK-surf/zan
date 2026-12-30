@@ -582,13 +582,14 @@ pub struct SyncStateDoc {
   pub content_hashes : Map[String, String]
   pub next_retry_ms : Int64
   pub consecutive_failures : Int
+  pub managed_bucket_id : Option[String]
 }
 
 pub fn empty_sync_state_doc(device_id : String) -> SyncStateDoc {
   SyncStateDoc::{
     device_id, account_email: None, file_ids: Map::new(), history_cursors: Map::new(),
     history_cursor_fids: Map::new(), last_sync_ms: 0L, content_hashes: Map::new(), next_retry_ms: 0L,
-    consecutive_failures: 0,
+    consecutive_failures: 0, managed_bucket_id: None,
   }
 }
 
@@ -653,6 +654,10 @@ pub fn parse_sync_state_doc(raw : String) -> Result[SyncStateDoc, String] {
     content_hashes: parse_str_map_strict(f, "content_hashes", "state.json")?,
     next_retry_ms: opt_i64(f, "next_retry_ms", "state.json")?.unwrap_or(0L),
     consecutive_failures: parse_non_neg_int_count(f, "consecutive_failures", "state.json")?,
+    managed_bucket_id: match opt_null_str(f, "managed_bucket_id", "state.json")? {
+      Some(b) if b.length() > 0 => Some(b)
+      _ => None
+    },
   })
 }
 
@@ -685,6 +690,7 @@ pub fn sync_state_doc_to_json(st : SyncStateDoc) -> json::JsonValue {
   jf_v(f, "content_hashes", str_map_json(st.content_hashes))
   jf_i(f, "next_retry_ms", st.next_retry_ms)
   jf_i(f, "consecutive_failures", st.consecutive_failures.to_int64())
+  if st.managed_bucket_id is Some(mb) && mb.length() > 0 { jf_s(f, "managed_bucket_id", mb) }
   json::JsonValue::JObj(f)
 }
 
@@ -697,6 +703,7 @@ pub struct OutboxDoc {
   pub spaces : Option[SpacesDoc]
   pub bookmarks : Option[BookmarksDoc]
   pub extensions : Option[ExtensionsDoc]
+  pub profile_index : Option[ProfileIndexDoc]
 }
 
 pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
@@ -729,6 +736,10 @@ pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
     extensions: match j_get_unique(f, "extensions", "outbox.json")? {
       None | Some(json::JsonValue::JNull) => None
       Some(v) => Some(parse_extensions_doc_value(v)?)
+    },
+    profile_index: match j_get_unique(f, "profile_index", "outbox.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(v) => Some(parse_profile_index_doc_value(v)?)
     },
   })
 }
@@ -781,6 +792,7 @@ pub struct InboxDoc {
   pub spaces : SpacesDoc
   pub bookmarks : BookmarksDoc
   pub extensions : ExtensionsDoc
+  pub profile_index : Option[ProfileIndexDoc]
 }
 
 fn req_str_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[String, String] {
@@ -905,6 +917,10 @@ pub fn parse_inbox_doc(raw : String) -> Result[InboxDoc, String] {
     spaces: parse_inbox_spaces(req_obj_val(f, "spaces")?)?,
     bookmarks: parse_inbox_bookmarks(req_obj_val(f, "bookmarks")?)?,
     extensions: parse_inbox_extensions(req_obj_val(f, "extensions")?)?,
+    profile_index: match j_get_unique(f, "profile_index", "inbox.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(v) => Some(parse_profile_index_doc_value(v)?)
+    },
   })
 }
 
@@ -937,6 +953,7 @@ pub fn inbox_doc_to_json(doc : InboxDoc) -> json::JsonValue {
   jf_v(f, "spaces", spaces_doc_to_json(doc.spaces))
   jf_v(f, "bookmarks", bookmarks_doc_to_json(doc.bookmarks))
   jf_v(f, "extensions", extensions_doc_to_json(doc.extensions))
+  if doc.profile_index is Some(pi) { jf_v(f, "profile_index", profile_index_doc_to_json(pi)) }
   json::JsonValue::JObj(f)
 }
 

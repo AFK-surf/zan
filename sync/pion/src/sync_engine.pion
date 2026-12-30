@@ -18,6 +18,7 @@ struct SessionCfg {
   data_dir : String
   install_dir : String
   profile : String
+  bucket : Option[String]
   backend : String
   client_id : String
   client_secret : String
@@ -38,6 +39,7 @@ fn freeze_cli_config(c : SyncCliConfig) -> SessionCfg {
     data_dir: c.data_dir,
     install_dir: c.install_dir,
     profile: c.profile,
+    bucket: c.bucket,
     backend: c.backend,
     client_id: c.client_id,
     client_secret: c.client_secret,
@@ -59,6 +61,7 @@ fn thaw_cli_config(c : SessionCfg) -> SyncCliConfig {
     data_dir: c.data_dir,
     install_dir: c.install_dir,
     profile: c.profile,
+    bucket: c.bucket,
     backend: c.backend,
     client_id: c.client_id,
     client_secret: c.client_secret,
@@ -157,6 +160,7 @@ struct Step2Cache {
   mut own_bookmarks : Option[(String, CachedMeta, zan_sync_core::BookmarksDoc)]
   mut skip_own_bookmarks : Bool
   mut own_extensions : Option[(String, CachedMeta, zan_sync_core::ExtensionsDoc)]
+  mut own_index : Option[(String, CachedMeta, zan_sync_core::ProfileIndexDoc)]
 }
 
 fn new_step2_cache() -> Step2Cache {
@@ -168,6 +172,7 @@ fn new_step2_cache() -> Step2Cache {
     own_bookmarks: None,
     skip_own_bookmarks: false,
     own_extensions: None,
+    own_index: None,
   }
 }
 
@@ -178,6 +183,7 @@ enum ParsedDoc {
   Spaces(String, zan_sync_core::SpacesDoc)
   Bookmarks(String, zan_sync_core::BookmarksDoc)
   Extensions(String, zan_sync_core::ExtensionsDoc)
+  ProfileIndex(String, zan_sync_core::ProfileIndexDoc)
 }
 
 enum DriveCallErr {
@@ -598,6 +604,111 @@ fn own_rel_in_scope(rel : String, sc : zan_sync_core::SyncScopes) -> Bool {
   else { false }
 }
 
+pub fn split_device_path(p : String) -> Option[(String, String)] {
+  if !p.starts_with("v1/devices/") { return None }
+  let rest = p.slice(11, p.length())
+  let sl = rest.index_of("/")
+  if sl <= 0 { return None }
+  Some((rest.slice(0, sl), rest.slice(sl + 1, rest.length())))
+}
+
+pub fn strip_bucket_prefix(rest : String, bucket_prefix : String) -> Option[String] {
+  if bucket_prefix.length() == 0 {
+    if rest.starts_with("profiles/") { return None }
+    Some(rest)
+  } else {
+    if !rest.starts_with(bucket_prefix) { return None }
+    Some(rest.slice(bucket_prefix.length(), rest.length()))
+  }
+}
+
+fn lww_entry_ts(e : zan_sync_core::LwwEntry) -> Int64 {
+  match e.deleted_at_ms { Some(d) if d > e.updated_at_ms => d, _ => e.updated_at_ms }
+}
+
+///| Strictly gate outbound `space_owners` advancements on proven uploaded bucket content:
+///| - Already-committed entries (`<=` existing own `index.json` version with same owner) and
+///|   tombstones pass through.
+///| - Any NEW or ADVANCING live `space_owners` entry is allowed ONLY when:
+///|   (1) target `profile_id` == current syncing bucket,
+///|   (2) `sc_spaces` is enabled AND `uploaded_spaces` was uploaded/verified in Step 2, AND
+///|   (3) `uploaded_spaces.spaces` holds a live entry with the same `id` and `updated_at_ms >= owner.updated_at_ms`.
+pub fn filter_index_for_uploaded_spaces(
+  doc : zan_sync_core::ProfileIndexDoc,
+  sc_spaces : Bool,
+  uploaded_spaces : Option[zan_sync_core::SpacesDoc],
+  logical_bucket : String,
+  bucket_prefix : String,
+  settled_primary : Option[String],
+  existing_own_index : Option[zan_sync_core::ProfileIndexDoc],
+) -> zan_sync_core::ProfileIndexDoc {
+  let existing_owners : Map[String, zan_sync_core::LwwEntry] = Map::new()
+  if existing_own_index is Some(ex) {
+    for eo in ex.space_owners {
+      let keep = match existing_owners.get(eo.id) {
+        Some(prev) => {
+          let ta = lww_entry_ts(eo); let tb = lww_entry_ts(prev)
+          ta > tb || (ta == tb && eo.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
+        }
+        None => true
+      }
+      if keep { existing_owners.set(eo.id, eo) }
+    }
+  }
+  let live_uploaded_ts : Map[String, Int64] = Map::new()
+  if sc_spaces && uploaded_spaces is Some(sp_doc) {
+    let latest_sp : Map[String, zan_sync_core::LwwEntry] = Map::new()
+    for sp in sp_doc.spaces {
+      let keep = match latest_sp.get(sp.id) {
+        Some(prev) => {
+          let ta = lww_entry_ts(sp); let tb = lww_entry_ts(prev)
+          ta > tb || (ta == tb && sp.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
+        }
+        None => true
+      }
+      if keep { latest_sp.set(sp.id, sp) }
+    }
+    for sid in latest_sp.keys() {
+      if latest_sp.get(sid) is Some(sp) && sp.deleted_at_ms.is_none() {
+        live_uploaded_ts.set(sid, sp.updated_at_ms)
+      }
+    }
+  }
+  let eff_cur_bucket = if bucket_prefix.length() == 0 {
+    settled_primary.unwrap_or(logical_bucket)
+  } else {
+    logical_bucket
+  }
+  let kept : Array[zan_sync_core::LwwEntry] = []
+  for so in doc.space_owners {
+    if so.deleted_at_ms.is_some() {
+      kept.push(so)
+      continue
+    }
+    let target_pid = zan_sync_core::j_get_str(so.raw_fields, "profile_id")
+    let already_committed = match existing_owners.get(so.id) {
+      Some(prev) if prev.deleted_at_ms.is_none() => {
+        zan_sync_core::j_get_str(prev.raw_fields, "profile_id") == target_pid && so.updated_at_ms <= prev.updated_at_ms
+      }
+      _ => false
+    }
+    if already_committed {
+      kept.push(so)
+      continue
+    }
+    let targets_cur_bucket = match target_pid {
+      Some(pid) => pid == eff_cur_bucket
+      None => false
+    }
+    if !targets_cur_bucket { continue }
+    match live_uploaded_ts.get(so.id) {
+      Some(sp_ts) if sp_ts >= so.updated_at_ms => kept.push(so)
+      _ => ()
+    }
+  }
+  zan_sync_core::ProfileIndexDoc::{ ..doc, space_owners: kept }
+}
+
 ///| Stream-deduplicate and strictly validate JSONL duplicate copies into `winner` before deleting `obs`.
 fn merge_duplicate_jsonl(
   sess : SyncSession,
@@ -876,19 +987,21 @@ fn upload_all_outbox(
   cfg : SyncCliConfig,
   st : zan_sync_core::SyncStateDoc,
   remote : Map[String, dal::GdrivePathEntry],
-  own_pfx : String,
+  own_dev_pfx : String,
+  bucket_prefix : String,
   ob : zan_sync_core::OutboxDoc,
 ) -> Result[Step2Cache, DriveCallErr] {
   let sc = cfg.enabled_scopes
   let plat = os::os_name()
   let cache = new_step2_cache()
   let tasks : Array[UploadTask] = []
+  let own_pfx = own_dev_pfx + bucket_prefix
 
   let meta = match ob.meta {
     Some(m) => zan_sync_core::DeviceMeta::{ ..m, device_id: st.device_id, platform: if m.platform.length() > 0 { m.platform } else { plat } }
     None => zan_sync_core::DeviceMeta::{ schema_version: 1, device_id: st.device_id, device_name: "Zan", platform: plat, app_version: "0.0.0", updated_at_ms: clock_now_ms(sess.w), extra: [] }
   }
-  let meta_path = own_pfx + "meta.json"
+  let meta_path = own_dev_pfx + "meta.json"
   let meta_str = zan_sync_core::stringify_device_meta(meta)
   let meta_bytes = meta_str.to_bytes()
   if zan_sync_core::check_jsonl_size_limit(meta_bytes.length()) is Err(e) {
@@ -953,15 +1066,12 @@ fn upload_all_outbox(
   if sc.bookmarks && ob.bookmarks is Some(bm) {
     let mut peer_has_bookmarks = false
     for p in remote.keys() {
-      if !p.starts_with("v1/devices/") { continue }
-      let rest = p.slice(11, p.length())
-      let sl = rest.index_of("/")
-      if sl <= 0 { continue }
-      let dev = rest.slice(0, sl)
-      let rel = rest.slice(sl + 1, rest.length())
-      if dev != st.device_id && rel == "bookmarks.json" {
-        peer_has_bookmarks = true
-        break
+      match split_device_path(p) {
+        Some((dev, rest)) if dev != st.device_id && strip_bucket_prefix(rest, bucket_prefix) == Some("bookmarks.json") => {
+          peer_has_bookmarks = true
+          break
+        }
+        _ => ()
       }
     }
     if bm.awaiting_initial_pull && peer_has_bookmarks {
@@ -1232,6 +1342,7 @@ fn verify_account_binding(
   cfg : SyncCliConfig,
   st : zan_sync_core::SyncStateDoc,
   inbox_exists : Bool,
+  defer_save : Bool = false,
 ) -> Result[(zan_sync_core::SyncStateDoc, Option[String]), String] {
   let mut about_photo_link : Option[String] = None
   if sess_email(sess).is_none() {
@@ -1266,15 +1377,37 @@ fn verify_account_binding(
         return Err(fail_local(sess.w, cfg, st, sess_email(sess), "failed to clean peer cache: " + pe, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
       }
       let bound_st = zan_sync_core::SyncStateDoc::{ ..st, account_email: Some(cur_email) }
-      if save_state_file(sess.w, cfg, bound_st) is Err(e) {
-        return Err(fail_local(sess.w, cfg, st, sess_email(sess), e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+      if !defer_save {
+        if save_state_file(sess.w, cfg, bound_st) is Err(e) {
+          return Err(fail_local(sess.w, cfg, st, sess_email(sess), e, cmd=sess.cmd, stage="account_bind", start_mono_ms=sess.start_mono_ms))
+        }
       }
       Ok((bound_st, about_photo_link))
     }
   }
 }
 
+///| Read-only pre-lock check for definite bucket/data-dir conflicts so rejected invocations
+///| create ZERO directories, ZERO `sync.lock` files, and issue ZERO Drive or `/about` requests.
+fn preflight_sync_conflict_readonly(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  let st = load_or_init_state(w, cfg, false)?
+  let ist_opt = if is_install_mode(cfg) { load_install_state(w, cfg)? } else { None }
+  verify_profile_bucket_binding(w, cfg, st, ist_opt)?
+  let ist = match ist_opt { Some(d) => d, None => return Ok(()) }
+  if cfg.bucket.is_none() { check_omitted_bucket_allowed(ist, cfg)? }
+  if ist.signed_out { return Ok(()) }
+  let _ = check_install_data_dir_match(w, ist, cfg)?
+  match cfg.bucket {
+    Some(raw_bucket) => {
+      let _ = resolve_and_check_bucket_binding(w, ist, cfg, raw_bucket, ist.primary_profile_id, st, is_preflight=true)?
+      Ok(())
+    }
+    None => check_omitted_bucket_allowed(ist, cfg)
+  }
+}
+
 pub fn run_sync(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  preflight_sync_conflict_readonly(w, cfg)?
   with_sync_lock(w, cfg, fn() { with_install_lock(w, cfg, fn() { run_sync_locked(w, cfg) }) })
 }
 
@@ -1300,6 +1433,7 @@ fn read_history_buckets(
   in_cursors : Map[String, Int64],
   in_fids : Map[String, String],
   full_rebuild : Bool,
+  bucket_prefix : String,
 ) -> Result[(Array[zan_sync_core::HistoryVisit], Map[String, Int64], Map[String, String], Bool), String] {
   let had_seed = !full_rebuild && prev_inbox.is_some() && (in_cursors.length() > 0 || in_fids.length() > 0)
   if had_seed {
@@ -1315,11 +1449,10 @@ fn read_history_buckets(
   let to_fetch : Array[(String, String, Int64)] = []
   for p in paths {
     let entry = match active.get(p) { Some(e) => e, None => continue }
-    if !p.starts_with("v1/devices/") { continue }
-    let rest = p.slice(11, p.length())
-    let sl = rest.index_of("/")
-    if sl <= 0 { continue }
-    let rel = rest.slice(sl + 1, rest.length())
+    let rel = match split_device_path(p) {
+      Some((_, rest)) => match strip_bucket_prefix(rest, bucket_prefix) { Some(r) => r, None => continue }
+      None => continue
+    }
     if !is_hour_bucket_rel_path(rel) { continue }
     if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
       return Err(fail_local(sess.w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit"))
@@ -1433,11 +1566,13 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let _ = zan_sync_core::validate_endpoint_url(cfg.upload_base)?
   reconcile_pending_switch(w, cfg)?
   let mut st = load_or_init_state(w, cfg, !is_install_mode(cfg))?
+  let mut inst_state_opt : Option[InstallStateDoc] = None
+  let mut eff_bucket : Option[String] = cfg.bucket
   if is_install_mode(cfg) {
     let mut ist = ensure_install_migrated_locked(w, cfg, true)?
-    ist = register_profile_dir(ist, sync_profile_dir(cfg))
-    save_install_state(w, cfg, ist)?
-    // Check signed_out and purge any crash-residue keyring slots BEFORE profile pause checks.
+    verify_profile_bucket_binding(w, cfg, st, Some(ist))?
+    if cfg.bucket.is_none() { check_omitted_bucket_allowed(ist, cfg)? }
+    // Check signed_out and purge any crash-residue keyring slots BEFORE profile pause & bucket checks.
     if ist.signed_out {
       if delete_install_keyring_checked(w, cfg) is Err(ke) {
         return Err(fail_local(w, cfg, st, None, ke, cmd="sync", stage="keyring", start_mono_ms=start_mono))
@@ -1453,12 +1588,31 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     if profile_needs_isolation(w, cfg, st, ist, ist.account_email)? {
       return Err(fail_local(w, cfg, st, st.account_email, "profile '" + cfg.profile + "' was previously synced with a different Google account; sign in with --confirm to switch this profile", cmd="sync", stage="account_bind", start_mono_ms=start_mono))
     }
+    let cur_dd = check_install_data_dir_match(w, ist, cfg)?
+    // Pass 1 (pre-flight): reject definite local bucket binding conflicts with 0 Drive calls & 0 local writes.
+    if cfg.bucket is Some(raw_bucket) {
+      let _ = resolve_and_check_bucket_binding(w, ist, cfg, raw_bucket, ist.primary_profile_id, st, is_preflight=true)?
+    } else {
+      check_omitted_bucket_allowed(ist, cfg)?
+      if ist.dir_bucket_prefixes.get(cfg.profile) == Some("") {
+        eff_bucket = Some("primary")
+      } else {
+        let next_dd = match ist.bound_data_dir { Some(d) if d.length() > 0 => Some(d), _ => if cur_dd.length() > 0 { Some(cur_dd) } else { None } }
+        ist = register_profile_dir(InstallStateDoc::{ ..ist, bound_data_dir: next_dd }, sync_profile_dir(cfg))
+        save_install_state(w, cfg, ist)?
+      }
+    }
+    inst_state_opt = Some(ist)
     st = zan_sync_core::SyncStateDoc::{ ..st, device_id: ist.device_id }
+  } else {
+    verify_profile_bucket_binding(w, cfg, st, None)?
   }
-  if save_state_file(w, cfg, st) is Err(e) {
-    write_error_preserving_status(w, cfg, st, st.account_email, zan_sync_core::status_message_error())
-    log_sync_event(w, cfg, "sync", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
-    return Err(e)
+  if eff_bucket.is_none() {
+    if save_state_file(w, cfg, st) is Err(e) {
+      write_error_preserving_status(w, cfg, st, st.account_email, zan_sync_core::status_message_error())
+      log_sync_event(w, cfg, "sync", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
+      return Err(e)
+    }
   }
 
   let raw_tok = match read_keyring_tokens(w, cfg) {
@@ -1527,11 +1681,13 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   let sess = new_sync_session(w, cfg, "sync", start_mono, tokens, refreshed)
-  let (bound_st, init_photo_link) = verify_account_binding(sess, cfg, st, inbox_exists)?
+  let (bound_st, init_photo_link) = verify_account_binding(sess, cfg, st, inbox_exists, defer_save=eff_bucket.is_some())?
   st = bound_st
   let mut about_photo_link = init_photo_link
 
-  let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Syncing, zan_sync_core::status_message_syncing(), sess_email(sess), 0L)?
+  if eff_bucket.is_none() {
+    let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Syncing, zan_sync_core::status_message_syncing(), sess_email(sess), 0L)?
+  }
 
   // 0) Read, strictly validate, and parse local outbox.json BEFORE any Drive mutations (including dup cleanup).
   let sc = cfg.enabled_scopes
@@ -1556,19 +1712,119 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
   }
 
-  // 1) List & deduplicate enabled own files in appDataFolder (merge unique JSONL before deleting obs).
+  // 1) List appDataFolder & build canonical entry map (read-only until bucket binding passes).
   let listed = try_drive(sess, cfg, st, list_all(sess, "v1/devices"))?
   let grouped = group_by_path(listed)
-  let own_pfx = "v1/devices/" + st.device_id + "/"
+  let own_dev_pfx = "v1/devices/" + st.device_id + "/"
   let remote_canonical : Map[String, dal::GdrivePathEntry] = Map::new()
+  let remote_paths : Array[String] = []
   for p in grouped.keys() {
-    if grouped.get(p) is Some(arr) && zan_sync_core::resolve_duplicate_gdrive_entries(arr) is Some((win, obs)) {
+    if grouped.get(p) is Some(arr) && zan_sync_core::resolve_duplicate_gdrive_entries(arr) is Some((win, _)) {
       remote_canonical.set(p, win)
-      if p.starts_with(own_pfx) {
-        let rel = p.slice(own_pfx.length(), p.length())
-        if !own_rel_in_scope(rel, sc) { continue }
+      remote_paths.push(p)
+    }
+  }
+  zan_sync_core::sort_strings(remote_paths)
+
+  // 1b) In bucket mode: read ALL remote index.json files (including ALL duplicate copies of own
+  //     index.json; fail-closed on any corrupt copy), determine candidate primary_profile_id,
+  //     run Pass 2 conflict check, and ONLY THEN persist install_state.json.
+  let mut bucket_prefix = ""
+  let mut logical_bucket = ""
+  let mut settled_primary : Option[String] = match inst_state_opt { Some(ist) => ist.primary_profile_id, None => None }
+  let mut remote_own_index : Option[(dal::GdrivePathEntry, zan_sync_core::ProfileIndexDoc)] = None
+  let own_index_obs_fids : Array[String] = []
+  let own_index_path = own_dev_pfx + zan_sync_core::PROFILE_INDEX_FILE_NAME
+  if eff_bucket is Some(raw_bucket) {
+    let ist = match inst_state_opt { Some(d) => d, None => return Err("--bucket requires --install-dir") }
+    let remote_index_sources : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
+    let own_index_copies : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
+    for p in remote_paths {
+      match split_device_path(p) {
+        Some((dev, rest)) if rest == zan_sync_core::PROFILE_INDEX_FILE_NAME => {
+          if dev == st.device_id {
+            if grouped.get(p) is Some(arr) && zan_sync_core::resolve_duplicate_gdrive_entries(arr) is Some((win, obs)) {
+              for oid in obs { own_index_obs_fids.push(oid) }
+              for e in arr {
+                if e.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
+                  return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit", cmd="sync", stage="index", start_mono_ms=start_mono))
+                }
+                let rr = try_drive(sess, cfg, st, read_bytes(sess, e.file_id, None), stage="index")?
+                let doc = match zan_sync_core::parse_profile_index_doc(rr.data.to_string()) {
+                  Ok(d) => d
+                  Err(pe) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + pe, cmd="sync", stage="index", start_mono_ms=start_mono))
+                }
+                remote_index_sources.push((dev, doc))
+                own_index_copies.push((dev, doc))
+              }
+              if !own_index_copies.is_empty() {
+                let merged_existing_own = match zan_sync_core::merge_profile_index_docs(own_index_copies, persisted_primary_profile_id=ist.primary_profile_id) {
+                  Ok(m) => m
+                  Err(me) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + " merge: " + me, cmd="sync", stage="index", start_mono_ms=start_mono))
+                }
+                remote_own_index = Some((win, merged_existing_own))
+              }
+            }
+          } else if ist.primary_profile_id.is_none() && remote_canonical.get(p) is Some(entry) {
+            if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
+              return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit", cmd="sync", stage="index", start_mono_ms=start_mono))
+            }
+            let rr = try_drive(sess, cfg, st, read_bytes(sess, entry.file_id, None), stage="index")?
+            let doc = match zan_sync_core::parse_profile_index_doc(rr.data.to_string()) {
+              Ok(d) => d
+              Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="index", start_mono_ms=start_mono))
+            }
+            remote_index_sources.push((dev, doc))
+          }
+        }
+        _ => ()
+      }
+    }
+    let candidate_primary : Option[String] = match ist.primary_profile_id {
+      Some(p) if p.length() > 0 => Some(p)
+      _ => if !remote_index_sources.is_empty() {
+        let merged_rem = match zan_sync_core::merge_profile_index_docs(remote_index_sources, persisted_primary_profile_id=None) {
+          Ok(m) => m
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote index.json merge: " + e, cmd="sync", stage="index", start_mono_ms=start_mono))
+        }
+        Some(merged_rem.primary_profile_id)
+      } else {
+        match parsed_outbox {
+          Some(ob) => match ob.profile_index { Some(pi) => Some(pi.primary_profile_id), None => None }
+          None => None
+        }
+      }
+    }
+    // Pass 2: check ALL binding & route conflicts BEFORE persisting primary_profile_id or install_state.json!
+    let resolved = resolve_and_check_bucket_binding(w, ist, cfg, raw_bucket, candidate_primary, st, is_preflight=false)?
+    st = zan_sync_core::SyncStateDoc::{ ..st, managed_bucket_id: Some(resolved.logical_bucket) }
+    save_install_state(w, cfg, resolved.next_ist)?
+    save_state_file(w, cfg, st)?
+    let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Syncing, zan_sync_core::status_message_syncing(), sess_email(sess), 0L)?
+    inst_state_opt = Some(resolved.next_ist)
+    bucket_prefix = resolved.bucket_prefix
+    logical_bucket = resolved.logical_bucket
+    settled_primary = resolved.primary_profile_id
+  }
+
+  // Deduplicate enabled own files in appDataFolder (merge unique JSONL before deleting obs;
+  // own duplicate index.json copies are NEVER deleted here — merged & written first in Step 2b).
+  let own_bucket_pfx = own_dev_pfx + bucket_prefix
+  for p in remote_paths {
+    if grouped.get(p) is Some(arr) && zan_sync_core::resolve_duplicate_gdrive_entries(arr) is Some((win, obs)) {
+      if p == own_index_path {
+        if eff_bucket.is_some() { st.file_ids.set(p, win.file_id) }
+        continue
+      }
+      let is_own_dev_file = p == own_dev_pfx + "meta.json"
+      let bucket_rel_opt : Option[String] = if p.starts_with(own_bucket_pfx) {
+        let br = p.slice(own_bucket_pfx.length(), p.length())
+        if bucket_prefix.length() > 0 && br == "meta.json" { None } else if own_rel_in_scope(br, sc) { Some(br) } else { None }
+      } else { None }
+      if is_own_dev_file || bucket_rel_opt.is_some() {
         st.file_ids.set(p, win.file_id)
         if !obs.is_empty() {
+          let rel = bucket_rel_opt.unwrap_or("")
           let is_del = rel == "deletes.jsonl"
           let is_hist = is_hour_bucket_rel_path(rel)
           if is_del || is_hist {
@@ -1586,8 +1842,63 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
 
   // 2) Upload local outbox changes for enabled scopes (bounded concurrency + incremental checkpoints).
   let step2_cache = match parsed_outbox {
-    Some(ob) => try_drive(sess, cfg, st, upload_all_outbox(sess, cfg, st, remote_canonical, own_pfx, ob))?
+    Some(ob) => try_drive(sess, cfg, st, upload_all_outbox(sess, cfg, st, remote_canonical, own_dev_pfx, bucket_prefix, ob))?
     None => new_step2_cache()
+  }
+
+  // 2b) Monotonic index.json publish ONLY AFTER Step 2 bucket content upload succeeded!
+  //     Also merges & writes back duplicate remote own index.json copies BEFORE deleting obsolete copies.
+  if eff_bucket.is_some() {
+    let existing_own_opt : Option[zan_sync_core::ProfileIndexDoc] = match remote_own_index { Some((_, d)) => Some(d), None => None }
+    let uploaded_sp_opt : Option[zan_sync_core::SpacesDoc] = match step2_cache.own_spaces { Some((_, _, sp)) => Some(sp), None => None }
+    let own_idx_src : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
+    if existing_own_opt is Some(ex) { own_idx_src.push((st.device_id, ex)) }
+    let mut has_local_idx_update = false
+    if parsed_outbox is Some(ob) && ob.profile_index is Some(local_idx) {
+      let filtered_idx = filter_index_for_uploaded_spaces(
+        local_idx, sc.spaces, uploaded_sp_opt, logical_bucket, bucket_prefix, settled_primary, existing_own_opt,
+      )
+      let skip_empty = !sc.spaces && filtered_idx.profiles.is_empty() && filtered_idx.space_owners.is_empty() && existing_own_opt.is_none()
+      if !skip_empty {
+        own_idx_src.push((st.device_id, filtered_idx))
+        has_local_idx_update = true
+      }
+    }
+    let need_index_write = has_local_idx_update || !own_index_obs_fids.is_empty()
+    if need_index_write && !own_idx_src.is_empty() {
+      let merged_own = match zan_sync_core::merge_profile_index_docs(own_idx_src, persisted_primary_profile_id=settled_primary) {
+        Ok(m) => m
+        Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "index.json merge failed: " + e, cmd="sync", stage="index", start_mono_ms=start_mono))
+      }
+      let idx_str = zan_sync_core::stringify_profile_index_doc(merged_own)
+      let idx_bytes = idx_str.to_bytes()
+      if zan_sync_core::check_jsonl_size_limit(idx_bytes.length()) is Err(e) {
+        return Err(fail_local(w, cfg, st, sess_email(sess), "snapshot " + own_index_path + ": " + e, cmd="sync", stage="index", start_mono_ms=start_mono))
+      }
+      let idx_digest = crypto::sha256_hex(idx_bytes)
+      let mut idx_cached = false
+      if own_index_obs_fids.is_empty() {
+        if remote_canonical.get(own_index_path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+          let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, idx_digest)
+          if st.content_hashes.get(own_index_path) is Some(c) && c == expected {
+            step2_cache.own_index = Some((own_index_path, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: idx_bytes.length().to_int64() }, merged_own))
+            idx_cached = true
+          }
+        }
+      }
+      if !idx_cached {
+        let (nfid, ver_opt) = try_drive(sess, cfg, st, write_remote_bytes(sess, st, own_index_path, idx_bytes), stage="index")?
+        match ver_opt {
+          Some(ver) if ver.length() > 0 => st.content_hashes.set(own_index_path, zan_sync_core::content_cache_entry(nfid, ver, idx_digest))
+          _ => { let _ = st.content_hashes.remove(own_index_path) }
+        }
+        step2_cache.own_index = Some((own_index_path, CachedMeta::{ file_id: nfid, version: ver_opt, size: idx_bytes.length().to_int64() }, merged_own))
+      }
+      // Delete obsolete duplicate index.json copies ONLY AFTER merged result is written to Drive!
+      for oid in own_index_obs_fids {
+        try_drive(sess, cfg, st, delete_remote_file(sess, oid), stage="index")?
+      }
+    }
   }
 
   // 3) Re-list & merge all devices into inbox.json using staged cursors and Step 2 in-memory cache.
@@ -1609,12 +1920,13 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let sp_src : Array[(String, zan_sync_core::SpacesDoc)] = []
   let bm_src : Array[(String, zan_sync_core::BookmarksDoc)] = []
   let ex_src : Array[(String, zan_sync_core::ExtensionsDoc)] = []
+  let idx_src : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
 
   // Read history hour buckets first (with automatic single clean rebuild on any cursor invalidation).
   let (all_visits, staged_cursors, staged_fids) = if sc.history {
-    let (v1, c1, f1, rebuild) = read_history_buckets(sess, cfg, st, paths, active, step2_cache, prev_inbox, init_cursors, init_fids, false)?
+    let (v1, c1, f1, rebuild) = read_history_buckets(sess, cfg, st, paths, active, step2_cache, prev_inbox, init_cursors, init_fids, false, bucket_prefix)?
     if rebuild {
-      let (v2, c2, f2, _) = read_history_buckets(sess, cfg, st, paths, active, step2_cache, None, Map::new(), Map::new(), true)?
+      let (v2, c2, f2, _) = read_history_buckets(sess, cfg, st, paths, active, step2_cache, None, Map::new(), Map::new(), true, bucket_prefix)?
       (v2, c2, f2)
     } else {
       (v1, c1, f1)
@@ -1624,21 +1936,16 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   // Collect remote non-history docs in strict sorted path order so cache hit rate
-  // never changes the relative merge order of deletes/spaces/bookmarks/extensions.
-  // kind: 0=meta, 1=tabs, 2=deletes, 3=spaces, 4=bookmarks, 5=extensions
+  // never changes the relative merge order of deletes/spaces/bookmarks/extensions/index.
+  // kind: 0=meta, 1=tabs, 2=deletes, 3=spaces, 4=bookmarks, 5=extensions, 6=profile_index
   let peer_cache = load_peer_cache(w, cfg, sess_email(sess).unwrap_or(""))
   let slot_docs : Array[Option[ParsedDoc]] = []
   let doc_tasks : Array[(Int, String, String, dal::GdrivePathEntry, Int)] = []
   for p in paths {
     let entry = match active.get(p) { Some(e) => e, None => continue }
-    if !p.starts_with("v1/devices/") { continue }
-    let rest = p.slice(11, p.length())
-    let sl = rest.index_of("/")
-    if sl <= 0 { continue }
-    let dev = rest.slice(0, sl)
-    let rel = rest.slice(sl + 1, rest.length())
+    let (dev, rest) = match split_device_path(p) { Some(v) => v, None => continue }
 
-    if rel == "meta.json" {
+    if rest == "meta.json" {
       let slot = slot_docs.length()
       slot_docs.push(None)
       if step2_cache.own_meta is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
@@ -1648,7 +1955,22 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       } else {
         doc_tasks.push((slot, p, dev, entry, 0))
       }
-    } else if rel == "tabs.json" && sc.tabs && dev != st.device_id {
+      continue
+    }
+    if rest == zan_sync_core::PROFILE_INDEX_FILE_NAME && eff_bucket.is_some() {
+      let slot = slot_docs.length()
+      slot_docs.push(None)
+      if step2_cache.own_index is Some((cp, cm, doc)) && cp == p && matches_cached_entry(entry, cm) {
+        slot_docs[slot] = Some(ParsedDoc::ProfileIndex(dev, doc))
+      } else if dev != st.device_id && read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_profile_index_doc(craw) is Ok(doc) {
+        slot_docs[slot] = Some(ParsedDoc::ProfileIndex(dev, doc))
+      } else {
+        doc_tasks.push((slot, p, dev, entry, 6))
+      }
+      continue
+    }
+    let rel = match strip_bucket_prefix(rest, bucket_prefix) { Some(r) => r, None => continue }
+    if rel == "tabs.json" && sc.tabs && dev != st.device_id {
       let slot = slot_docs.length()
       slot_docs.push(None)
       if read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_tabs_doc(craw) is Ok(doc) {
@@ -1844,6 +2166,11 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
           Ok(v) => slot_docs[slot] = Some(ParsedDoc::Extensions(dev, v))
           Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
         }
+      } else if kind == 6 {
+        match zan_sync_core::parse_profile_index_doc(raw_text) {
+          Ok(v) => slot_docs[slot] = Some(ParsedDoc::ProfileIndex(dev, v))
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        }
       }
       if dev != st.device_id {
         put_peer_cache_raw(w, cfg, peer_cache, p, entry, raw_text, is_jsonl=kind == 2)
@@ -1859,6 +2186,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       Some(ParsedDoc::Spaces(dev, v)) => sp_src.push((dev, v))
       Some(ParsedDoc::Bookmarks(dev, v)) => bm_src.push((dev, v))
       Some(ParsedDoc::Extensions(dev, v)) => ex_src.push((dev, v))
+      Some(ParsedDoc::ProfileIndex(dev, v)) => idx_src.push((dev, v))
       None => ()
     }
   }
@@ -1882,6 +2210,15 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     match prev_inbox { Some(p) => p.other_devices, None => [] }
   }
 
+  let merged_profile_index : Option[zan_sync_core::ProfileIndexDoc] = if !idx_src.is_empty() {
+    match zan_sync_core::merge_profile_index_docs(idx_src, persisted_primary_profile_id=settled_primary) {
+      Ok(m) => Some(m)
+      Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "index.json merge failed: " + e, cmd="sync", stage="merge", start_mono_ms=start_mono))
+    }
+  } else {
+    None
+  }
+
   let done_ms = clock_now_ms(w)
   let inbox_j = zan_sync_core::inbox_doc_to_json(
     zan_sync_core::InboxDoc::{
@@ -1893,6 +2230,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       spaces: if sc.spaces { zan_sync_core::merge_spaces_docs(sp_src) } else { match prev_inbox { Some(p) => p.spaces, None => zan_sync_core::empty_spaces_doc() } },
       bookmarks: if sc.bookmarks { zan_sync_core::merge_bookmarks_docs(bm_src) } else { match prev_inbox { Some(p) => p.bookmarks, None => zan_sync_core::empty_bookmarks_doc() } },
       extensions: if sc.extensions { zan_sync_core::merge_extensions_docs(ex_src) } else { match prev_inbox { Some(p) => p.extensions, None => zan_sync_core::empty_extensions_doc() } },
+      profile_index: merged_profile_index,
     },
   )
   if zan_sync_core::json_contains_secret_keys(inbox_j) {
@@ -1913,7 +2251,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   if save_state_file(w, cfg, committed) is Err(e) {
     return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
-  prune_peer_cache(peer_cache, active, own_pfx)
+  prune_peer_cache(peer_cache, active, own_dev_pfx)
   save_peer_cache(w, cfg, peer_cache)
   let mut final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess_email(sess), 0L)?
   if sess_email(sess) is Some(cur_email) && cur_email.length() > 0 {
@@ -2071,8 +2409,12 @@ fn finalize_delete_remote_local_cleanup(
     Ok(_) => None
     Err(e) => Some(e)
   }
-  // Preserve account_email on reset state.json; never backfill/overwrite an unowned or foreign profile.
-  let reset = zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(st.device_id), account_email: st.account_email }
+  // Preserve account_email & managed_bucket_id on reset state.json; never backfill/overwrite an unowned or foreign profile.
+  let reset = zan_sync_core::SyncStateDoc::{
+    ..zan_sync_core::empty_sync_state_doc(st.device_id),
+    account_email: st.account_email,
+    managed_bucket_id: st.managed_bucket_id,
+  }
   let state_err = if preserve_profile_state { None } else {
     match save_state_file(w, cfg, reset) {
       Ok(_) => None

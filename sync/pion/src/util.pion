@@ -146,6 +146,7 @@ pub struct SyncCliConfig {
   pub mut data_dir : String
   pub mut install_dir : String
   pub mut profile : String
+  pub mut bucket : Option[String]
   pub backend : String
   pub mut client_id : String
   pub mut client_secret : String
@@ -166,6 +167,7 @@ pub fn default_cli_config() -> SyncCliConfig {
     data_dir: "",
     install_dir: "",
     profile: "default",
+    bucket: None,
     backend: "gdrive",
     client_id: "",
     client_secret: "",
@@ -180,6 +182,14 @@ pub fn default_cli_config() -> SyncCliConfig {
     once: true,
     expected_email: None,
   }
+}
+
+pub fn validate_bucket_arg(raw : String) -> Result[String, String] {
+  let valid = zan_sync_core::validate_profile_id(raw)?
+  if valid == "default" {
+    return Err("invalid --bucket: 'default' is reserved; use 'primary' for the primary bucket")
+  }
+  Ok(valid)
 }
 
 pub fn validate_expected_email(raw : String) -> Result[String, String] {
@@ -220,6 +230,7 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
     if f == "--data-dir" && i + 1 < n { cfg.data_dir = args[i + 1]; i = i + 2 }
     else if f == "--install-dir" && i + 1 < n { cfg.install_dir = args[i + 1]; i = i + 2 }
     else if f == "--profile" && i + 1 < n { cfg.profile = args[i + 1]; i = i + 2 }
+    else if f == "--bucket" && i + 1 < n { cfg.bucket = Some(validate_bucket_arg(args[i + 1])?); i = i + 2 }
     else if f == "--config" && i + 1 < n { cfg_path = args[i + 1]; i = i + 2 }
     else if f == "--auth-url" && i + 1 < n { cfg.auth_url = args[i + 1]; i = i + 2 }
     else if f == "--token-url" && i + 1 < n { cfg.token_url = args[i + 1]; i = i + 2 }
@@ -234,6 +245,9 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
     else { return Err("unknown or incomplete flag: " + f) }
   }
   cfg.profile = zan_sync_core::validate_profile_id(cfg.profile)?
+  if cfg.bucket.is_some() && cfg.install_dir.length() == 0 {
+    return Err("--bucket requires --install-dir")
+  }
   cfg.client_id = env_get(w, "ZAN_SYNC_GOOGLE_CLIENT_ID").unwrap_or("")
   cfg.client_secret = env_get(w, "ZAN_SYNC_GOOGLE_CLIENT_SECRET").unwrap_or("")
   if cfg_path.length() > 0 {
