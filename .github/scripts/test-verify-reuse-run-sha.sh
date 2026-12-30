@@ -134,6 +134,21 @@ run_merge_window_tests() {
   sha_chromium_channel="$(mw_commit "mw-chromium-channel" "scripts/release/check-chromium-channel.mjs" $'export const c = 1;\n')"
   mw_expect_fail "check-chromium-channel-mjs" "v0.6.5@${mw_base}" "${sha_chromium_channel}" "v0.6.5" "${mw_base}" "scripts/release/check-chromium-channel.mjs"
 
+  # 5a2. Any .github/workflows/* change MUST be blocked in merge-window mode (GITHUB_TOKEN lacks workflows:write for tag creation across workflow diffs)
+  local sha_ci_yml sha_browser_desktops_yml
+  sha_ci_yml="$(mw_commit "mw-ci-yml" ".github/workflows/ci.yml" $'name: CI\n# changed\n')"
+  mw_expect_fail "workflow-ci-yml" "v0.6.5@${mw_base}" "${sha_ci_yml}" "v0.6.5" "${mw_base}" ".github/workflows/ci.yml"
+
+  sha_browser_desktops_yml="$(mw_commit "mw-browser-desktops-yml" ".github/workflows/browser-desktops.yml" $'name: Browser Desktops\n# changed\n')"
+  mw_expect_fail "workflow-browser-desktops-yml" "v0.6.5@${mw_base}" "${sha_browser_desktops_yml}" "v0.6.5" "${mw_base}" ".github/workflows/browser-desktops.yml"
+
+  local sha_wf_test_sh sha_wf_test_mjs
+  sha_wf_test_sh="$(mw_commit "mw-wf-test-sh" ".github/workflows/foo_test.sh" $'#!/usr/bin/env bash\nexit 0\n')"
+  mw_expect_fail "workflow-test-sh" "v0.6.5@${mw_base}" "${sha_wf_test_sh}" "v0.6.5" "${mw_base}" ".github/workflows/foo_test.sh"
+
+  sha_wf_test_mjs="$(mw_commit "mw-wf-test-mjs" ".github/workflows/x.test.mjs" $'export const x = 1;\n')"
+  mw_expect_fail "workflow-test-mjs" "v0.6.5@${mw_base}" "${sha_wf_test_mjs}" "v0.6.5" "${mw_base}" ".github/workflows/x.test.mjs"
+
   # 5b. Fail-closed when awk fails inside extract_env_var (both --check-merge-window and default reuse mode)
   local bad_awk_bin="${WORK}/bad-awk-bin"
   mkdir -p "${bad_awk_bin}"
@@ -545,6 +560,10 @@ test_surface_case() {
 
 # Red cases: critical release execution surfaces MUST fail-closed
 test_surface_case fail "release-yml" ".github/workflows/release.yml" $'name: Release Zan\n# changed\n'
+test_surface_case fail "ci-yml" ".github/workflows/ci.yml" $'name: CI\n# changed\n'
+test_surface_case fail "browser-desktops-yml" ".github/workflows/browser-desktops.yml" $'name: Browser Desktops\n# changed\n'
+test_surface_case fail "workflow-test-sh" ".github/workflows/foo_test.sh" $'#!/usr/bin/env bash\nexit 0\n'
+test_surface_case fail "workflow-test-mjs" ".github/workflows/x.test.mjs" $'export const x = 1;\n'
 test_surface_case fail "publish-r2" "scripts/release/publish-r2-release.mjs" $'console.log("publish2");\n'
 test_surface_case fail "r2-state" "scripts/release/r2-state.mjs" $'export const state = 2;\n'
 test_surface_case fail "r2-s3" "scripts/release/r2-s3.mjs" $'export const s3 = 2;\n'
@@ -828,6 +847,8 @@ for label, payload in negative_cases:
 import yaml
 wf = yaml.safe_load(text)
 on_cfg = wf.get("on") if "on" in wf else wf.get(True)
+if not isinstance(on_cfg, dict) or "workflow_dispatch" not in on_cfg or "push" in on_cfg:
+    sys.exit(f"release.yml must trigger only via workflow_dispatch (no push.tags trigger that re-runs on manual tag backfill): {list((on_cfg or {}).keys())!r}")
 wd_inputs = (on_cfg or {}).get("workflow_dispatch", {}).get("inputs", {})
 if "expected_sha" not in wd_inputs or wd_inputs["expected_sha"].get("default") != "":
     sys.exit(f"release.yml workflow_dispatch.inputs.expected_sha missing or non-empty default: {wd_inputs.get('expected_sha')!r}")
@@ -969,8 +990,29 @@ if rc == 0 or any(c.startswith("gh ") for c in calls) or "verify remote state" n
     sys.exit(f"Ensure step must fail closed with 0 gh calls when initial ls-remote exits 128: rc={rc} calls={calls!r} err={err!r}")
 
 rc, err, calls = run_ensure_tag_step(ls_remote_rcs=[0, 128], gh_rc=1)
-if rc == 0 or "verify remote state" not in err or "Recovery (R2 already published):" in err:
+if rc == 0 or "verify remote state" not in err or "Recovery (R2 already published" in err:
     sys.exit(f"Ensure step must fail closed without blind POST recovery when race re-check ls-remote exits 128: rc={rc} calls={calls!r} err={err!r}")
+
+rc, err, calls = run_ensure_tag_step(ls_remote_rcs=[0, 0], gh_rc=1)
+if rc == 0 or "do NOT re-dispatch release.yml" not in err:
+    sys.exit(f"Ensure step must exit non-zero and warn not to re-dispatch release.yml on POST failure: rc={rc} err={err!r}")
+if ensure_tag_step.get("continue-on-error") is True:
+    sys.exit("Ensure Git tag v<version> must not set continue-on-error: true (run must turn red when tag creation fails)")
+
+r2_publish_step = find_step("publish-release", "Publish R2 release artifacts, .zdelta patches & signed latest.json")
+if r2_publish_step.get("id") != "r2_publish":
+    sys.exit(f"Publish R2 step must have id: r2_publish, got {r2_publish_step.get('id')!r}")
+
+want_post_r2_if = "${{ always() && !cancelled() && steps.r2_publish.outcome == 'success' && inputs.publish_release == true }}"
+for post_name in (
+    "Clear ZAN_RELEASE_PUBLISH_LOCK after publish",
+    "Trigger N-1 -> N dual-platform real upgrade drills",
+    "Trigger Windows signed release package verify",
+    "Trigger website deploy",
+):
+    post_step = find_step("publish-release", post_name)
+    if post_step.get("if") != want_post_r2_if:
+        sys.exit(f"post-R2 step '{post_name}' if: mismatch:\n  got:  {post_step.get('if')!r}\n  want: {want_post_r2_if!r}")
 
 # 4) Post-publish win-release-verify dispatch failure still allows pages.yml dispatch to run.
 dispatch_names = {"Trigger Windows signed release package verify", "Trigger website deploy"}
