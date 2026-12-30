@@ -109,7 +109,8 @@ class ZanSyncCoordinator
     bool cancelled = false;
     bool outbox_written = false;
     bool inbox_spaces_error = false;
-    bool delete_remote_committed = false;
+    SyncFileProbeStatus delete_remote_marker_probe =
+        SyncFileProbeStatus::kNotFound;
     uint64_t built_dirty_seq = 0;
     SyncStatusInfo status;
     SyncInboxInfo inbox;
@@ -190,10 +191,37 @@ class ZanSyncCoordinator
                            uint64_t sync_epoch,
                            std::string subcommand,
                            SyncRunResult result);
+  struct OwnerVerifyPrepResult {
+    bool ok = false;
+    bool needs_tombstone_clear = false;
+    bool needs_owner_write = false;
+    bool delete_helper_marker = false;
+  };
+  static OwnerVerifyPrepResult PrepareOwnerVerificationOnIo(
+      base::FilePath dir,
+      base::FilePath user_data_dir,
+      std::string profile_id,
+      std::string norm_email);
+
   void CompleteSignOutAndPersist(LoginSessionOperation op,
                                  SyncStatusInfo status,
-                                 bool wipe_adapter_files,
+                                 SyncCleanupLevel cleanup_level,
                                  bool helper_err);
+  void OnSignOutCleanupPrepared(LoginSessionOperation op,
+                                uint64_t sign_out_gen,
+                                bool helper_err,
+                                bool prep_ok);
+  void OnSignOutTombstonesCleared(LoginSessionOperation op,
+                                  uint64_t sign_out_gen,
+                                  bool helper_err,
+                                  bool ok,
+                                  uint64_t version,
+                                  std::string error,
+                                  base::DictValue applied_patch);
+  void FinishSignOutCleanupAndPersist(LoginSessionOperation op,
+                                      uint64_t sign_out_gen,
+                                      bool helper_err,
+                                      bool cleanup_ok);
   void FailSyncOperation(const LoginSessionOperation& op,
                          uint64_t sync_epoch,
                          std::string_view message,
@@ -223,6 +251,22 @@ class ZanSyncCoordinator
       std::vector<OtherDeviceInfo> verified_devices = {},
       base::OnceClosure on_done = {},
       bool reset_scheduler = true);
+  void OnOwnerVerifyPrepared(uint64_t verify_gen,
+                             std::string norm_email,
+                             std::vector<OtherDeviceInfo> verified_devices,
+                             base::OnceClosure on_done,
+                             OwnerVerifyPrepResult prep);
+  void OnOwnerVerifyTombstonesCleared(
+      uint64_t verify_gen,
+      std::string norm_email,
+      std::vector<OtherDeviceInfo> verified_devices,
+      base::OnceClosure on_done,
+      bool needs_owner_write,
+      bool delete_helper_marker,
+      bool ok,
+      uint64_t version,
+      std::string error,
+      base::DictValue applied_patch);
   void OnAdapterOwnerVerified(uint64_t verify_gen,
                               std::string norm_email,
                               std::vector<OtherDeviceInfo> verified_devices,

@@ -1546,7 +1546,10 @@ struct LoginSession {
     return true;
   }
   std::optional<LoginSessionOperation> StartOp(LoginSessionOpKind kind) {
-    if (active_op || (kind == LoginSessionOpKind::kSync && !can_export())) return std::nullopt;
+    if (active_op || phase == LoginSessionPhase::kVerifyingOwner ||
+        (kind == LoginSessionOpKind::kSync && !can_export())) {
+      return std::nullopt;
+    }
     active_op = LoginSessionOperation{++next_op_id, kind, generation,
                                       is_ready() ? account_email : std::string()};
     return active_op;
@@ -1566,19 +1569,126 @@ struct LoginSession {
   void ClearActiveOp() { active_op.reset(); }
 };
 
-inline bool ShouldCleanAdapterStateForOwner(
-    bool any_state_file_exists, bool owner_file_valid,
+enum class SyncCleanupLevel {
+  kNone,
+  kTombstonesOnly,
+  kFullWipe,
+};
+
+enum class SyncFileProbeStatus {
+  kExists,
+  kNotFound,
+  kError,
+};
+
+inline constexpr std::string_view kSyncCleanupMarkerTombstonesOnly =
+    "tombstones";
+inline constexpr std::string_view kSyncCleanupMarkerFullWipe = "full";
+
+// Combines two pending cleanup levels; `kFullWipe` never downgrades to
+// `kTombstonesOnly` or `kNone`.
+inline SyncCleanupLevel MergeSyncCleanupLevel(SyncCleanupLevel existing,
+                                              SyncCleanupLevel requested) {
+  if (existing == SyncCleanupLevel::kFullWipe ||
+      requested == SyncCleanupLevel::kFullWipe) {
+    return SyncCleanupLevel::kFullWipe;
+  }
+  if (existing == SyncCleanupLevel::kTombstonesOnly ||
+      requested == SyncCleanupLevel::kTombstonesOnly) {
+    return SyncCleanupLevel::kTombstonesOnly;
+  }
+  return SyncCleanupLevel::kNone;
+}
+
+// Parses on-disk pending cleanup markers. Any stat/probe I/O error returns
+// `std::nullopt` (fail-closed so callers never downgrade markers or skip
+// cleanup). Helper pending marker or any legacy / unrecognized / unreadable
+// existing local marker fails closed to `kFullWipe`.
+inline std::optional<SyncCleanupLevel> ParseLocalCleanupPendingMarker(
+    SyncFileProbeStatus local_marker,
+    bool local_marker_read_ok,
+    std::string_view local_marker_content,
+    SyncFileProbeStatus helper_marker) {
+  if (local_marker == SyncFileProbeStatus::kError ||
+      helper_marker == SyncFileProbeStatus::kError) {
+    return std::nullopt;
+  }
+  if (helper_marker == SyncFileProbeStatus::kExists) {
+    return SyncCleanupLevel::kFullWipe;
+  }
+  if (local_marker == SyncFileProbeStatus::kNotFound) {
+    return SyncCleanupLevel::kNone;
+  }
+  if (local_marker_read_ok &&
+      sync_policy_detail::TrimAsciiWhitespace(local_marker_content) ==
+          kSyncCleanupMarkerTombstonesOnly) {
+    return SyncCleanupLevel::kTombstonesOnly;
+  }
+  return SyncCleanupLevel::kFullWipe;
+}
+
+inline std::string_view SerializeLocalCleanupPendingMarker(
+    SyncCleanupLevel level) {
+  return level == SyncCleanupLevel::kTombstonesOnly
+             ? kSyncCleanupMarkerTombstonesOnly
+             : kSyncCleanupMarkerFullWipe;
+}
+
+// Evaluates required cleanup on owner verification purely by account ownership
+// and pending cleanup level (no `any_state_file_exists` short-circuit so
+// cross-account `syncTombstones` in `ZanSharedStore` are always cleared even
+// when all 3 adapter state files are absent).
+inline SyncCleanupLevel ComputeCleanupLevelForOwner(
+    bool owner_file_valid,
     std::string_view persisted_owner_email,
     std::string_view current_account_email,
-    bool cleanup_pending_marker = false) {
-  if (cleanup_pending_marker) return true;
-  if (!any_state_file_exists) return false;
+    SyncCleanupLevel pending_level = SyncCleanupLevel::kNone) {
   if (!owner_file_valid || persisted_owner_email.empty() ||
-      current_account_email.empty()) {
-    return true;
+      current_account_email.empty() ||
+      !SyncEmailsEqualIgnoreCase(persisted_owner_email,
+                                 current_account_email)) {
+    return SyncCleanupLevel::kFullWipe;
   }
-  return !SyncEmailsEqualIgnoreCase(persisted_owner_email,
-                                    current_account_email);
+  return pending_level;
+}
+
+// Helper pending marker (`kSyncDirCleanupPendingFile`) may ONLY be deleted by
+// owner-verification finalization when this verification round actually
+// observed the helper marker present AND executed `kFullWipe` to consume it.
+// Otherwise leave it untouched so a concurrent/late helper marker is never lost.
+inline bool ShouldDeleteHelperCleanupMarker(
+    SyncFileProbeStatus observed_helper_marker,
+    SyncCleanupLevel executed_level) {
+  return observed_helper_marker == SyncFileProbeStatus::kExists &&
+         executed_level == SyncCleanupLevel::kFullWipe;
+}
+
+enum class DeleteRemoteOutcome {
+  kCommittedFullWipe,
+  kSignedOutTombstonesOnly,
+  kNotCommitted,
+  kProbeErrorFailClosed,
+};
+
+// Three-state resolution for `delete-remote` helper completion:
+// - Only `kExists` triggers destructive `kCommittedFullWipe`.
+// - `kError` fails closed (`kProbeErrorFailClosed`) without deleting local
+//   adapter state, blocking export until verified on retry/restart.
+// - `kNotFound` with `status_state == "signed_out"` clears tombstones only;
+//   otherwise returns `kNotCommitted`.
+inline DeleteRemoteOutcome ResolveDeleteRemoteOutcome(
+    SyncFileProbeStatus marker_probe,
+    std::string_view status_state) {
+  if (marker_probe == SyncFileProbeStatus::kExists) {
+    return DeleteRemoteOutcome::kCommittedFullWipe;
+  }
+  if (marker_probe == SyncFileProbeStatus::kError) {
+    return DeleteRemoteOutcome::kProbeErrorFailClosed;
+  }
+  if (status_state == "signed_out") {
+    return DeleteRemoteOutcome::kSignedOutTombstonesOnly;
+  }
+  return DeleteRemoteOutcome::kNotCommitted;
 }
 
 inline constexpr int kSyncAdapterWarmupMaxRetries = 3;

@@ -1857,6 +1857,76 @@ def run_stage2_and_stage3(
                             seconds=25,
                         )
                         time.sleep(0.5)
+                        # Confirm Alice's Default.json already holds `pin_a1_id` tombstone before
+                        # sign-out, and create + delete a standalone Space so `global.json` also
+                        # holds a persisted `syncTombstones.spaces` entry (`space_a_del_id`).
+                        if pin_a1_id not in p2p.tombstone_ids(
+                            p2p.read_profile_store(dev_a_dir, PROFILE_ID)
+                        ):
+                            raise AssertionError(
+                                f"Stage 3 setup failed: expected pin tombstone {pin_a1_id} in Default.json before sign-out"
+                            )
+
+                        def _global_space_tombstone_ids(udd: Path) -> set[str]:
+                            gp = udd / "Zan" / "global.json"
+                            if not gp.is_file():
+                                return set()
+                            doc = json.loads(gp.read_text(encoding="utf-8"))
+                            tombs = (doc.get("syncTombstones") or {}).get("spaces") or []
+                            return {
+                                str(t.get("id"))
+                                for t in tombs
+                                if isinstance(t, dict) and t.get("id")
+                            }
+
+                        br_a.fill("Filter Settings", "Spaces")
+                        if len([
+                            s for s in profiles_gate.stored_spaces(br_a).values()
+                            if s.get("profileId", PROFILE_ID) == PROFILE_ID
+                        ]) < 2:
+                            br_a.fill("New Space Name", "Stage3KeepSpace")
+                            br_a.submit("New Space Name")
+                            profiles_gate.until(
+                                "Stage 3 keeper space persisted",
+                                lambda: any(
+                                    item.get("name") == "Stage3KeepSpace"
+                                    for item in profiles_gate.stored_spaces(br_a).values()
+                                ),
+                                br_a.proc,
+                                seconds=20,
+                            )
+                        br_a.fill("New Space Name", "Stage3TempSpace")
+                        br_a.submit("New Space Name")
+                        space_a_del_id = profiles_gate.until(
+                            "Stage 3 temp space persisted",
+                            lambda: next(
+                                (
+                                    key
+                                    for key, item in profiles_gate.stored_spaces(br_a).items()
+                                    if item.get("name") == "Stage3TempSpace"
+                                    and item.get("profileId", PROFILE_ID) == PROFILE_ID
+                                ),
+                                None,
+                            ),
+                            br_a.proc,
+                            seconds=20,
+                        )
+                        for label in (
+                            "Delete Space Stage3TempSpace",
+                            "Confirm Delete Space Stage3TempSpace",
+                        ):
+                            if sys.platform == "win32":
+                                profiles_gate.invoke_control(
+                                    lambda lbl=label: br_a.control(lbl, control_type="Button")
+                                )
+                            else:
+                                br_a.desktop.click(br_a.control(label, control_type="Button"))
+                        profiles_gate.until(
+                            "Stage 3 deleted space tombstone persisted in global.json",
+                            lambda: space_a_del_id in _global_space_tombstone_ids(dev_a_dir),
+                            br_a.proc,
+                            seconds=20,
+                        )
                     finally:
                         if find_control(br_a.desktop, "Filter Settings", "Edit"):
                             profiles_gate.close_settings(
@@ -1892,6 +1962,21 @@ def run_stage2_and_stage3(
                     sign_out_in_settings(br_a, profiles_gate, dev_a_dir)
                     br_a.check("Stage 3 Device A offline delete persisted & signed out Alice")
 
+                # Verify sign-out itself cleared Alice's local pin & space tombstones
+                # before Bob signs in (so sign-out cleanup is not masked by account switch).
+                remaining_pin_tombs = p2p.tombstone_ids(
+                    p2p.read_profile_store(dev_a_dir, PROFILE_ID)
+                )
+                if pin_a1_id in remaining_pin_tombs:
+                    raise AssertionError(
+                        f"Stage 3 sign-out did not clear pin tombstone {pin_a1_id} from Default.json"
+                    )
+                remaining_space_tombs = _global_space_tombstone_ids(dev_a_dir)
+                if space_a_del_id in remaining_space_tombs:
+                    raise AssertionError(
+                        f"Stage 3 sign-out did not clear space tombstone {space_a_del_id} from global.json"
+                    )
+
                 p2p.sign_in_profile_to_mock_google(
                     str(helper_bin),
                     mock_base_url,
@@ -1926,18 +2011,19 @@ def run_stage2_and_stage3(
                 # Signing out intentionally preserves local Chromium profile data (open tabs &
                 # local History SQLite), so when Bob signs into the same local profile those
                 # remaining local tabs/visits belong to the local profile. What MUST be wiped
-                # on account switch (zero leak to Bob's Drive and `inbox.json`) is Alice's
-                # history sync state (deleted history + offline pending delete), bookmarks
-                # sync state (including id-only guid tombstone), and Alice's device IDs
-                # (`dev_a_id`, `dev_b_id`). Note: Device A disabled `extensions` in Round 4
-                # before non-empty extensions were injected for Device B, so Stage 3 does not
-                # claim local Device A extensions-state cleanup coverage (EXT_* tokens remain
-                # guarded defensively).
-                # Refs #1735: `Default.json` spaces/pins LWW delete tombstone (`pin_a1_id`)
-                # cleanup on same-profile account switch is tracked separately for v0.6.8.
+                # on sign-out / account switch (zero leak to Bob's first and subsequent Drive
+                # uploads and `inbox.json`) is Alice's history sync state (deleted history +
+                # offline pending delete), bookmarks sync state (including id-only guid
+                # tombstone), `Default.json` pin tombstone (`pin_a1_id`) + `global.json` space
+                # tombstone (`space_a_del_id`, Refs #1735), and Alice's device IDs (`dev_a_id`,
+                # `dev_b_id`). Note: Device A disabled `extensions` in Round 4 before non-empty
+                # extensions were injected for Device B, so Stage 3 does not claim local Device
+                # A extensions-state cleanup coverage (EXT_* tokens remain guarded defensively).
                 alice_sync_state_forbidden = (
                     dev_a_id,
                     dev_b_id,
+                    pin_a1_id,
+                    space_a_del_id,
                     bm_a1_guid,
                     fx["hist_a1"],
                     fx["hist_a2"],
@@ -1956,7 +2042,7 @@ def run_stage2_and_stage3(
                     dev_a_dir, BOB_EMAIL, alice_sync_state_forbidden
                 )
                 report["cross_account_isolation"] = (
-                    "PASS (history incl. offline pending delete + bookmarks guid tombstone + device_id)"
+                    "PASS (history incl. offline pending delete + bookmarks guid tombstone + Default.json pin & global.json space tombstones + device_id)"
                 )
                 print(
                     f"[stage2+3] OK scopes={report['scopes']} "

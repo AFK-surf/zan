@@ -638,40 +638,21 @@ struct ZanSharedStore {
   void TellIfLeftChanged(uintptr_t origin_id, const IoWriteResult& res);
   static bool IsSafeProfileId(const string& profile_id);
   void EnsureGlobalLoadedOnIo(const base::FilePath& root);
-  void EnsureProfileLoadedOnIo(const base::FilePath& root,
-                               const string& profile_id);
+  void EnsureProfileLoadedOnIo(const base::FilePath& root, const string& profile_id);
   IoWriteResult WriteGlobalOnIo(base::FilePath root, base::DictValue patch);
-  IoWriteResult WriteProfileOnIo(base::FilePath root,
-                                 string profile_id,
-                                 base::DictValue patch);
+  IoWriteResult WriteProfileOnIo(base::FilePath root, string profile_id, base::DictValue patch);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, string space_id);
   IoWriteResult RestoreSpaceOnIo(base::FilePath root, base::DictValue snapshot);
   IoWriteResult SetSpaceProfileOnIo(base::FilePath root, string space_id, string profile_id);
   IoWriteResult MoveSpaceIntoFolderOnIo(base::FilePath root, string space_id, string to_space_id, string folder_id);
-  IoWriteResult DeleteFolderOnIo(base::FilePath root,
-                                 string profile_id,
-                                 string folder_id,
-                                 bool only_if_empty);
-  IoWriteResult RestoreFolderOnIo(base::FilePath root,
-                                  string profile_id,
-                                  base::DictValue snapshot);
-  IoWriteResult MergeSyncedSpacesOnIo(
-      base::FilePath root,
-      string profile_id,
-      base::DictValue incoming,
-      std::shared_ptr<std::atomic<bool>> cancel_flag,
-      std::optional<uint64_t> export_sync_rev = std::nullopt);
+  IoWriteResult DeleteFolderOnIo(base::FilePath root, string profile_id, string folder_id, bool only_if_empty);
+  IoWriteResult RestoreFolderOnIo(base::FilePath root, string profile_id, base::DictValue snapshot);
+  IoWriteResult MergeSyncedSpacesOnIo(base::FilePath root, string profile_id, base::DictValue incoming, std::shared_ptr<std::atomic<bool>> cancel_flag, std::optional<uint64_t> export_sync_rev = std::nullopt);
+  IoWriteResult ClearSyncTombstonesOnIo(base::FilePath root, string profile_id);
   bool CommitProfileOnIo(const base::FilePath& root, const string& profile_id, base::DictValue candidate, string* error); void BumpSyncRevOnIo(std::string_view scope, std::string_view col); void RollbackProfileOnIo(const base::FilePath& root, const string& profile_id, FileStatus prev_status, const base::DictValue* prev_prof, const char* op_name, IoWriteResult* out);
-  void OnFolderWriteDone(string profile_id,
-                         uintptr_t origin_id,
-                         WriteCallback callback,
-                         IoWriteResult result);
-  IoWriteResult DeleteProfileOnIo(base::FilePath root,
-                                  string profile_id,
-                                  string fallback_profile_id);
-  IoWriteResult ReconcileOrphanedProfilesOnIo(base::FilePath root,
-                                              std::set<string> live_profile_ids,
-                                              string fallback_profile_id);
+  void OnFolderWriteDone(string profile_id, uintptr_t origin_id, WriteCallback callback, IoWriteResult result);
+  IoWriteResult DeleteProfileOnIo(base::FilePath root, string profile_id, string fallback_profile_id);
+  IoWriteResult ReconcileOrphanedProfilesOnIo(base::FilePath root, std::set<string> live_profile_ids, string fallback_profile_id);
 
   std::shared_ptr<CallbackRecord> DispatchWriteReply(string pid, IoWriteResult res) {
     auto global = """
@@ -2217,6 +2198,21 @@ int main() {
     const auto fsnap1 = *base::WriteJson(D{{"f", sfav.io_profiles_["Default"].FindList("favorites")->Clone()}});
     const D* stat = sfav.io_profiles_["Default"].FindDict("syncTombstones");
     Expect(!fos_str->ok && fos_str->error == "invalid_fail_on_skip" && !fos_num->ok && fos_num->error == "invalid_fail_on_skip" && !fos_empty->ok && fos_empty->error == "invalid_insert" && !fos_mix->ok && fos_mix->error == "invalid_insert" && !fos_dead->ok && fos_dead->error == "invalid_pin_space" && !fos_tomb->ok && fos_tomb->error == "pin_tombstoned" && base::g_write_call_count == wca && sfav.version_ == vera && sfav.change_callbacks_.events.size() == eva && fsnap0 == fsnap1 && !sfav.io_profiles_["Default"].FindList("pinnedTabs") && stat->FindList("favorites")->size() == 1, "failOnSkip rejects invalid types/ids/mixed/dead-space/tombstoned atomically (0 writes)");
+    // #1735 ClearSyncTombstonesOnIo: 5-col inline deleted_at_ms, multi-profile isolation, rollback, corrupt owner.
+    auto cst_dir = mk_dir("sync_clear_tombs"), cst_rb = mk_dir("sync_clear_tombs_rb"), cst_bad = mk_dir("sync_clear_tombs_bad");
+    base::FilePath cst_rt(cst_dir), cst_rb_rt(cst_rb), cst_bad_rt(cst_bad); Store scst, scst_rb, scst_bad;
+    put_j(cst_dir / "global.json", D{{"spaces", L{D{{"id", "sp-live"}, {"profileId", "Default"}, {"name", "L"}}, D{{"id", "sp-del-def"}, {"deleted_at_ms", 100.0}}, D{{"id", "sp-del-p2"}, {"profileId", "P2"}, {"deleted_at_ms", 100.0}}}}, {"syncTombstones", D{{"extraKey", 7}, {"spaces", L{D{{"id", "sp-same"}, {"profileId", "Default"}, {"deleted_at_ms", 100.0}}, D{{"id", "sp-same"}, {"profileId", "P2"}, {"deleted_at_ms", 200.0}, {"k", "keep"}}, D{{"id", "sp-imp"}, {"deleted_at_ms", 300.0}}}}}}});
+    put_j(cst_dir / "profiles" / "Default.json", D{{"syncPrefs", D{{"enabled", true}}}, {"favorites", L{D{{"id", "f1"}, {"url", "https://a.test"}}, D{{"id", "f2"}, {"deleted_at_ms", 10.0}}}}, {"folders", L{D{{"id", "d1"}, {"deleted_at_ms", 10.0}}}}, {"pinnedTabs", L{D{{"id", "p1"}, {"deleted_at_ms", 10.0}}}}, {"archivedTabs", L{D{{"id", "a1"}, {"deleted_at_ms", 10.0}}}}, {"boosts", L{D{{"id", "b1"}, {"deleted_at_ms", 10.0}}}}, {"syncTombstones", D{{"pinnedTabs", L{D{{"id", "pt1"}, {"deleted_at_ms", 10.0}}}}}}});
+    auto r_cst = scst.ClearSyncTombstonesOnIo(cst_rt, "Default"); const D& cp = scst.io_profiles_["Default"]; const D& cg = scst.io_global_; const L* gtl = cg.FindDict("syncTombstones") ? cg.FindDict("syncTombstones")->FindList("spaces") : nullptr;
+    Expect(r_cst.ok && !cp.contains("syncTombstones") && cp.FindDict("syncPrefs") && cp.FindList("favorites")->size() == 1 && cp.FindList("folders")->empty() && cp.FindList("pinnedTabs")->empty() && cp.FindList("archivedTabs")->empty() && cp.FindList("boosts")->empty(), "ClearSyncTombstonesOnIo removes syncTombstones and inline deleted_at_ms across all 5 profile cols");
+    Expect(cg.FindList("spaces")->size() == 2 && cg.FindDict("syncTombstones")->FindInt("extraKey") == 7 && gtl && gtl->size() == 1 && zan::TextOf((*gtl)[0], "id") == "sp-same" && zan::TextOf((*gtl)[0], "profileId") == "P2" && zan::TextOf((*gtl)[0], "k") == "keep", "ClearSyncTombstonesOnIo preserves other-profile same-ID space tombstones and unknown keys");
+    put_j(cst_rb / "global.json", D{{"syncTombstones", D{{"spaces", L{D{{"id", "sp-rb"}, {"profileId", "Default"}, {"deleted_at_ms", 100.0}}}}}}});
+    put_j(cst_rb / "profiles" / "Default.json", D{{"syncTombstones", D{{"pinnedTabs", L{D{{"id", "pt-rb"}, {"deleted_at_ms", 10.0}}}}}}});
+    base::g_write_call_count = 0; base::g_fail_write_on_call = 2; auto r_cst_rb = scst_rb.ClearSyncTombstonesOnIo(cst_rb_rt, "Default"); base::g_fail_write_on_call = 0;
+    Expect(!r_cst_rb.ok && r_cst_rb.error == "global_update_failed" && !r_cst_rb.left_changed && scst_rb.io_profiles_["Default"].FindDict("syncTombstones") != nullptr, "ClearSyncTombstonesOnIo rolls back profile file on global.json write failure");
+    put_j(cst_bad / "global.json", D{{"syncTombstones", D{{"spaces", L{D{{"id", "sp-bad"}, {"profileId", 42}, {"deleted_at_ms", 100.0}}}}}}});
+    auto r_bad = scst_bad.ClearSyncTombstonesOnIo(cst_bad_rt, "Default");
+    Expect(!r_bad.ok && r_bad.error == "global_sync_tombstones_corrupt", "ClearSyncTombstonesOnIo fails closed on non-string profileId");
     auto mskip = sfav.WriteProfileOnIo(fav_rt, "Default", D{{"__ops", D{{"tabMetaByUrl", D{{"upsert", D{{"https://f1.test", D{{"x", 1}}}}}}}, {"pinnedTabs", D{{"insert", L{D{{"id", "p-tomb"}, {"url", "https://f1.test"}, {"spaceId", "sp-live"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}}}}}});
     auto aok = fav_pin(D{{"insert", L{D{{"id", "p-ok"}, {"url", "https://f1.test"}, {"spaceId", "sp-live"}}}}, {"requireLiveSpace", true}, {"skipTombstoned", true}, {"failOnSkip", true}});
     Expect(mskip.ok && has_id(mskip.effective_patch.FindList("__tombstoned_pinnedTabs"), "p-tomb") && aok->ok && sfav.io_profiles_["Default"].FindList("favorites")->size() == 2 && sfav.io_profiles_["Default"].FindList("pinnedTabs")->size() == 1 && zan::TextOf((*sfav.io_profiles_["Default"].FindList("pinnedTabs"))[0], "id") == "p-ok", "multi-op without failOnSkip keeps skip semantics; failOnSkip=true commits both");

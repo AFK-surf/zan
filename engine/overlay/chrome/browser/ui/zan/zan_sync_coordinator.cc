@@ -94,28 +94,114 @@ base::FilePath SyncProfileDirFile(const base::FilePath& user_data_dir,
       .AppendASCII(slug).AppendASCII(filename);
 }
 
-bool DeleteAllAdapterFilesWithMarkerBlocking(base::FilePath dir,
-                                             base::FilePath sync_marker,
-                                             bool include_owner) {
+SyncFileProbeStatus ProbeSyncFileBlocking(const base::FilePath& path) {
+  if (path.empty()) return SyncFileProbeStatus::kNotFound;
+  switch (GetZanFileIdentityOnIo(path).status) {
+    case ZanFileIdentity::Status::kFound:
+      return SyncFileProbeStatus::kExists;
+    case ZanFileIdentity::Status::kNotFound:
+      return SyncFileProbeStatus::kNotFound;
+    case ZanFileIdentity::Status::kError:
+      return SyncFileProbeStatus::kError;
+  }
+}
+
+bool DeleteOptionalSyncFileBlocking(const base::FilePath& path) {
+  const SyncFileProbeStatus st = ProbeSyncFileBlocking(path);
+  if (st == SyncFileProbeStatus::kNotFound) return true;
+  if (st == SyncFileProbeStatus::kError) return false;
+  return base::DeleteFile(path);
+}
+
+std::optional<SyncCleanupLevel> ReadPendingCleanupLevelBlocking(
+    const base::FilePath& dir,
+    const base::FilePath& sync_marker,
+    SyncFileProbeStatus* out_helper_probe = nullptr) {
+  const base::FilePath marker = dir.AppendASCII(kAdapterCleanupPendingFile);
+  const SyncFileProbeStatus local_probe = ProbeSyncFileBlocking(marker);
+  std::string raw;
+  const bool local_read_ok =
+      local_probe == SyncFileProbeStatus::kExists &&
+      base::ReadFileToStringWithMaxSize(marker, &raw, 256);
+  const SyncFileProbeStatus helper_probe =
+      sync_marker.empty() ? SyncFileProbeStatus::kNotFound
+                          : ProbeSyncFileBlocking(sync_marker);
+  if (out_helper_probe) *out_helper_probe = helper_probe;
+  return ParseLocalCleanupPendingMarker(local_probe, local_read_ok, raw,
+                                        helper_probe);
+}
+
+bool WriteCleanupPendingMarkerBlocking(const base::FilePath& dir,
+                                       SyncCleanupLevel level) {
+  if (dir.empty() || level == SyncCleanupLevel::kNone) return false;
+  const base::FilePath marker = dir.AppendASCII(kAdapterCleanupPendingFile);
+  return base::ImportantFileWriter::WriteFileAtomically(
+      marker, SerializeLocalCleanupPendingMarker(level));
+}
+
+bool DeleteAdapterFilesWithoutClearingMarkersBlocking(
+    const base::FilePath& dir) {
   if (dir.empty()) return false;
   bool ok = true;
   auto del_pair = [&](const char* name) {
-    for (const std::string& fn : {std::string(name), std::string(name) + ".tmp"}) {
-      const base::FilePath p = dir.AppendASCII(fn);
-      if (base::PathExists(p) && !base::DeleteFile(p)) ok = false;
+    for (const std::string& fn :
+         {std::string(name), std::string(name) + ".tmp"}) {
+      if (!DeleteOptionalSyncFileBlocking(dir.AppendASCII(fn))) ok = false;
     }
   };
   for (const char* name : kAdapterStateFiles) del_pair(name);
-  if (include_owner) del_pair(kAdapterOwnerFile);
-  const base::FilePath marker = dir.AppendASCII(kAdapterCleanupPendingFile);
-  if (!ok) {
-    (void)base::ImportantFileWriter::WriteFileAtomically(marker, "1");
+  del_pair(kAdapterOwnerFile);
+  return ok;
+}
+
+bool DeleteCleanupPendingMarkersBlocking(base::FilePath dir,
+                                         base::FilePath sync_marker) {
+  if (dir.empty()) return false;
+  const bool m1 = DeleteOptionalSyncFileBlocking(
+      dir.AppendASCII(kAdapterCleanupPendingFile));
+  const bool m2 =
+      sync_marker.empty() || DeleteOptionalSyncFileBlocking(sync_marker);
+  return m1 && m2;
+}
+
+bool WriteAdapterOwnerBlocking(const base::FilePath& dir,
+                               std::string_view norm_email) {
+  if (dir.empty() || norm_email.empty()) return false;
+  const base::FilePath owner_path = dir.AppendASCII(kAdapterOwnerFile);
+  base::DictValue root;
+  root.Set("account_email", norm_email);
+  auto payload = base::WriteJson(root);
+  return payload &&
+         base::ImportantFileWriter::WriteFileAtomically(owner_path, *payload);
+}
+
+bool StageCleanupOnIo(base::FilePath dir,
+                      base::FilePath sync_marker,
+                      SyncCleanupLevel requested_level) {
+  if (dir.empty()) return false;
+  const std::optional<SyncCleanupLevel> existing =
+      ReadPendingCleanupLevelBlocking(dir, sync_marker);
+  if (!existing) return false;
+  const SyncCleanupLevel effective =
+      MergeSyncCleanupLevel(*existing, requested_level);
+  if (effective == SyncCleanupLevel::kNone) return true;
+  if (!WriteCleanupPendingMarkerBlocking(dir, effective)) return false;
+  if (effective == SyncCleanupLevel::kFullWipe &&
+      !DeleteAdapterFilesWithoutClearingMarkersBlocking(dir)) {
     return false;
   }
-  const bool m1 = !base::PathExists(marker) || base::DeleteFile(marker);
-  const bool m2 = sync_marker.empty() || !base::PathExists(sync_marker) ||
-                  base::DeleteFile(sync_marker);
-  return m1 && m2;
+  return true;
+}
+
+bool FinalizeOwnerVerificationOnIo(base::FilePath dir,
+                                   base::FilePath sync_marker,
+                                   std::string norm_email,
+                                   bool write_owner,
+                                   bool delete_helper_marker) {
+  if (dir.empty() || norm_email.empty()) return false;
+  if (write_owner && !WriteAdapterOwnerBlocking(dir, norm_email)) return false;
+  return DeleteCleanupPendingMarkersBlocking(
+      dir, delete_helper_marker ? sync_marker : base::FilePath());
 }
 
 SyncStateEmailReadResult ReadAuthoritativeStateEmailBlocking(
@@ -140,56 +226,61 @@ SyncStateEmailReadResult ReadAuthoritativeStateEmailBlocking(
   return ParseStateAccountEmailJson(raw);
 }
 
-bool VerifyOrCleanAdapterOwnerBlocking(base::FilePath dir,
-                                       base::FilePath user_data_dir,
-                                       std::string profile_id,
-                                       std::string norm_email) {
-  if (dir.empty() || norm_email.empty()) return false;
-  const base::FilePath marker = dir.AppendASCII(kAdapterCleanupPendingFile);
+}  // namespace
+
+// static
+ZanSyncCoordinator::OwnerVerifyPrepResult
+ZanSyncCoordinator::PrepareOwnerVerificationOnIo(base::FilePath dir,
+                                                 base::FilePath user_data_dir,
+                                                 std::string profile_id,
+                                                 std::string norm_email) {
+  OwnerVerifyPrepResult res;
+  if (dir.empty() || norm_email.empty()) return res;
   const base::FilePath sync_marker =
       SyncProfileDirFile(user_data_dir, profile_id, kSyncDirCleanupPendingFile);
   const auto state_read =
       ReadAuthoritativeStateEmailBlocking(user_data_dir, profile_id);
-  if (state_read.status == SyncStateEmailReadStatus::kError) return false;
+  if (state_read.status == SyncStateEmailReadStatus::kError) return res;
   if (state_read.status == SyncStateEmailReadStatus::kOk &&
       IsStateAccountConflicting(norm_email, state_read.account_email)) {
-    (void)DeleteAllAdapterFilesWithMarkerBlocking(dir, sync_marker, true);
-    return false;
+    (void)StageCleanupOnIo(dir, sync_marker, SyncCleanupLevel::kFullWipe);
+    return res;
   }
-  const bool pending_cleanup =
-      base::PathExists(marker) ||
-      (!sync_marker.empty() && base::PathExists(sync_marker));
-  bool any_state = false;
-  for (const char* name : kAdapterStateFiles) {
-    if (base::PathExists(dir.AppendASCII(name)) ||
-        base::PathExists(dir.AppendASCII(std::string(name) + ".tmp"))) {
-      any_state = true;
-      break;
-    }
-  }
+  SyncFileProbeStatus helper_probe = SyncFileProbeStatus::kNotFound;
+  const std::optional<SyncCleanupLevel> pending_level =
+      ReadPendingCleanupLevelBlocking(dir, sync_marker, &helper_probe);
+  if (!pending_level) return res;
   const base::FilePath owner_path = dir.AppendASCII(kAdapterOwnerFile);
+  const SyncFileProbeStatus owner_probe = ProbeSyncFileBlocking(owner_path);
+  if (owner_probe == SyncFileProbeStatus::kError) return res;
   std::string raw;
   SyncStateEmailReadResult owner_rd;
-  if (base::ReadFileToStringWithMaxSize(owner_path, &raw, 4096)) {
+  if (owner_probe == SyncFileProbeStatus::kExists &&
+      base::ReadFileToStringWithMaxSize(owner_path, &raw, 4096)) {
     owner_rd = ParseStateAccountEmailJson(raw);
   }
   const bool owner_valid = owner_rd.status == SyncStateEmailReadStatus::kOk &&
                            !owner_rd.account_email.empty();
-  if (ShouldCleanAdapterStateForOwner(any_state, owner_valid,
-                                      owner_rd.account_email, norm_email,
-                                      pending_cleanup) &&
-      !DeleteAllAdapterFilesWithMarkerBlocking(dir, sync_marker,
-                                               pending_cleanup)) {
-    return false;
+  const SyncCleanupLevel cleanup_level = ComputeCleanupLevelForOwner(
+      owner_valid, owner_rd.account_email, norm_email, *pending_level);
+  if (cleanup_level == SyncCleanupLevel::kNone) {
+    if (owner_rd.account_email != norm_email &&
+        !WriteAdapterOwnerBlocking(dir, norm_email)) {
+      return res;
+    }
+    res.ok = true;
+    return res;
   }
-  base::DictValue root;
-  root.Set("account_email", norm_email);
-  auto payload = base::WriteJson(root);
-  return payload &&
-         base::ImportantFileWriter::WriteFileAtomically(owner_path, *payload);
+  if (!StageCleanupOnIo(dir, sync_marker, cleanup_level)) return res;
+  res.ok = true;
+  res.needs_tombstone_clear = true;
+  res.needs_owner_write = cleanup_level == SyncCleanupLevel::kFullWipe ||
+                          !owner_valid ||
+                          owner_rd.account_email != norm_email;
+  res.delete_helper_marker =
+      ShouldDeleteHelperCleanupMarker(helper_probe, cleanup_level);
+  return res;
 }
-
-}  // namespace
 
 ZanSyncCoordinator::SyncRunResult::SyncRunResult() = default;
 ZanSyncCoordinator::SyncRunResult::SyncRunResult(SyncRunResult&&) = default;
@@ -1348,7 +1439,7 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
                 sub, udd, ed, pid, scopes, conf, base::TimeDelta(), en,
                 exp_email, cancel_flag, std::move(auth_cb), can_read_avatar);
             if (sub == "delete-remote") {
-              res.delete_remote_committed = base::PathExists(
+              res.delete_remote_marker_probe = ProbeSyncFileBlocking(
                   SyncProfileDirFile(udd, pid, kSyncDirCleanupPendingFile));
             }
             if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -1409,10 +1500,11 @@ void ZanSyncCoordinator::FinishOperation(const LoginSessionOperation& op,
   }
 }
 
-void ZanSyncCoordinator::CompleteSignOutAndPersist(LoginSessionOperation op,
-                                                   SyncStatusInfo status,
-                                                   bool wipe_adapter_files,
-                                                   bool helper_err) {
+void ZanSyncCoordinator::CompleteSignOutAndPersist(
+    LoginSessionOperation op,
+    SyncStatusInfo status,
+    SyncCleanupLevel cleanup_level,
+    bool helper_err) {
   runtime_enabled_halted_ = true;
   SignOutSession();
   status_ = std::move(status);
@@ -1420,49 +1512,119 @@ void ZanSyncCoordinator::CompleteSignOutAndPersist(LoginSessionOperation op,
   status_.consecutive_failures = 0;
   NotifyChanged();
   const uint64_t sign_out_gen = login_session_.generation;
-  auto persist_off = base::BindOnce(
-      [](base::WeakPtr<ZanSyncCoordinator> self, LoginSessionOperation op,
-         uint64_t gen, bool helper_err, bool del_ok) {
-        if (!self || self->shutting_down_) return;
-        if (!del_ok) self->login_session_.MarkCleanupFailed(gen);
-        self->EnqueuePrefWrite(
-            base::BindOnce([](SyncPrefs& c) { c.enabled = false; }),
-            base::BindOnce(
-                [](base::WeakPtr<ZanSyncCoordinator> c,
-                   LoginSessionOperation op, bool helper_err, bool del_ok,
-                   bool pref_ok, std::string pref_err) {
-                  if (!c || c->shutting_down_) return;
-                  if (!pref_ok) {
-                    c->FinishOperation(
-                        op, false,
-                        base::Value(pref_err.empty() ? "sync_persist_failed"
-                                                     : pref_err));
-                  } else if (!del_ok) {
-                    c->FinishOperation(
-                        op, false,
-                        base::Value("sync_adapter_cleanup_failed"));
-                  } else if (helper_err) {
-                    c->FinishOperation(
-                        op, false, base::Value("delete_remote_helper_error"));
-                  } else {
-                    c->FinishOperation(op, true);
-                  }
-                },
-                self, std::move(op), helper_err, del_ok));
-      },
-      weak_factory_.GetWeakPtr(), std::move(op), sign_out_gen, helper_err);
-  if (wipe_adapter_files && profile_ && !profile_->GetPath().empty()) {
-    EnsureAdapterIoRunner()->PostTaskAndReplyWithResult(
-        FROM_HERE,
-        base::BindOnce(&DeleteAllAdapterFilesWithMarkerBlocking,
-                       profile_->GetPath(),
-                       SyncProfileDirFile(GetZanUserDataDir(), profile_id_,
-                                          kSyncDirCleanupPendingFile),
-                       true),
-        std::move(persist_off));
+  if (cleanup_level == SyncCleanupLevel::kNone) {
+    FinishSignOutCleanupAndPersist(std::move(op), sign_out_gen, helper_err,
+                                   /*cleanup_ok=*/true);
     return;
   }
-  std::move(persist_off).Run(/*del_ok=*/true);
+  if (!profile_ || profile_->GetPath().empty()) {
+    FinishSignOutCleanupAndPersist(std::move(op), sign_out_gen, helper_err,
+                                   /*cleanup_ok=*/false);
+    return;
+  }
+  EnsureAdapterIoRunner()->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&StageCleanupOnIo, profile_->GetPath(),
+                     SyncProfileDirFile(GetZanUserDataDir(), profile_id_,
+                                        kSyncDirCleanupPendingFile),
+                     cleanup_level),
+      base::BindOnce(&ZanSyncCoordinator::OnSignOutCleanupPrepared,
+                     weak_factory_.GetWeakPtr(), std::move(op), sign_out_gen,
+                     helper_err));
+}
+
+void ZanSyncCoordinator::OnSignOutCleanupPrepared(LoginSessionOperation op,
+                                                  uint64_t sign_out_gen,
+                                                  bool helper_err,
+                                                  bool prep_ok) {
+  if (shutting_down_ || IsPermanentlyDeleted() ||
+      !login_session_.MatchesOp(op)) {
+    return;
+  }
+  if (!prep_ok || sign_out_gen != login_session_.generation) {
+    FinishSignOutCleanupAndPersist(std::move(op), sign_out_gen, helper_err,
+                                   /*cleanup_ok=*/false);
+    return;
+  }
+  auto* store = ZanSharedStore::GetInstance();
+  if (!store || !ZanSharedStore::IsSafeProfileId(profile_id_)) {
+    FinishSignOutCleanupAndPersist(std::move(op), sign_out_gen, helper_err,
+                                   /*cleanup_ok=*/false);
+    return;
+  }
+  store->ClearSyncTombstones(
+      profile_id_, kSyncStoreOriginId,
+      base::BindOnce(&ZanSyncCoordinator::OnSignOutTombstonesCleared,
+                     weak_factory_.GetWeakPtr(), std::move(op), sign_out_gen,
+                     helper_err));
+}
+
+void ZanSyncCoordinator::OnSignOutTombstonesCleared(
+    LoginSessionOperation op,
+    uint64_t sign_out_gen,
+    bool helper_err,
+    bool ok,
+    uint64_t /*version*/,
+    std::string error,
+    base::DictValue /*applied_patch*/) {
+  if (error == "profile_deleted") {
+    HaltForProfileDeletion();
+    FinishOperation(op, false, base::Value("profile_deleted"));
+    return;
+  }
+  if (shutting_down_ || IsPermanentlyDeleted() ||
+      !login_session_.MatchesOp(op)) {
+    return;
+  }
+  if (!ok || sign_out_gen != login_session_.generation || !profile_ ||
+      profile_->GetPath().empty()) {
+    FinishSignOutCleanupAndPersist(std::move(op), sign_out_gen, helper_err,
+                                   /*cleanup_ok=*/false);
+    return;
+  }
+  EnsureAdapterIoRunner()->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&DeleteCleanupPendingMarkersBlocking, profile_->GetPath(),
+                     SyncProfileDirFile(GetZanUserDataDir(), profile_id_,
+                                        kSyncDirCleanupPendingFile)),
+      base::BindOnce(&ZanSyncCoordinator::FinishSignOutCleanupAndPersist,
+                     weak_factory_.GetWeakPtr(), std::move(op), sign_out_gen,
+                     helper_err));
+}
+
+void ZanSyncCoordinator::FinishSignOutCleanupAndPersist(
+    LoginSessionOperation op,
+    uint64_t sign_out_gen,
+    bool helper_err,
+    bool cleanup_ok) {
+  if (shutting_down_ || IsPermanentlyDeleted() ||
+      !login_session_.MatchesOp(op)) {
+    return;
+  }
+  if (!cleanup_ok) login_session_.MarkCleanupFailed(sign_out_gen);
+  EnqueuePrefWrite(
+      base::BindOnce([](SyncPrefs& c) { c.enabled = false; }),
+      base::BindOnce(
+          [](base::WeakPtr<ZanSyncCoordinator> c, LoginSessionOperation op,
+             bool helper_err, bool del_ok, bool pref_ok,
+             std::string pref_err) {
+            if (!c || c->shutting_down_) return;
+            if (!pref_ok) {
+              c->FinishOperation(
+                  op, false,
+                  base::Value(pref_err.empty() ? "sync_persist_failed"
+                                               : pref_err));
+            } else if (!del_ok) {
+              c->FinishOperation(op, false,
+                                 base::Value("sync_adapter_cleanup_failed"));
+            } else if (helper_err) {
+              c->FinishOperation(op, false,
+                                 base::Value("delete_remote_helper_error"));
+            } else {
+              c->FinishOperation(op, true);
+            }
+          },
+          weak_factory_.GetWeakPtr(), std::move(op), helper_err, cleanup_ok));
 }
 
 void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
@@ -1485,12 +1647,37 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
   const int64_t now_ms = NowEpochMs();
 
   if (subcommand == "logout" || subcommand == "delete-remote") {
-    const bool del_committed =
-        subcommand == "delete-remote" && result.delete_remote_committed;
-    if (result.status.state == "signed_out" || del_committed) {
-      const bool helper_err = result.status.state != "signed_out";
+    if (subcommand == "delete-remote") {
+      const DeleteRemoteOutcome outcome = ResolveDeleteRemoteOutcome(
+          result.delete_remote_marker_probe, result.status.state);
+      if (outcome == DeleteRemoteOutcome::kCommittedFullWipe ||
+          outcome == DeleteRemoteOutcome::kSignedOutTombstonesOnly) {
+        const bool helper_err = result.status.state != "signed_out";
+        const SyncCleanupLevel level =
+            outcome == DeleteRemoteOutcome::kCommittedFullWipe
+                ? SyncCleanupLevel::kFullWipe
+                : SyncCleanupLevel::kTombstonesOnly;
+        CompleteSignOutAndPersist(std::move(op), std::move(result.status),
+                                  level, helper_err);
+        return;
+      }
+      if (outcome == DeleteRemoteOutcome::kProbeErrorFailClosed) {
+        login_session_.MarkCleanupFailed(login_session_.generation);
+        ResetScopeAdapters();
+        other_devices_.clear();
+        timer_.Stop();
+        status_ = std::move(result.status);
+        NormalizeSettledStatus(status_, EffectivePrefs().enabled);
+        status_.enabled = EffectivePrefs().enabled;
+        status_.consecutive_failures =
+            offline_ ? 0 : scheduler_.consecutive_failures();
+        FinishOperation(op, false, base::Value("sync_adapter_cleanup_failed"));
+        return;
+      }
+    } else if (result.status.state == "signed_out") {
       CompleteSignOutAndPersist(std::move(op), std::move(result.status),
-                                subcommand == "delete-remote", helper_err);
+                                SyncCleanupLevel::kTombstonesOnly,
+                                /*helper_err=*/false);
       return;
     }
     if (op.generation != login_session_.generation) {
@@ -1658,7 +1845,7 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
                                      /*offline=*/false);
     } else if (result.status.state == "signed_out") {
       CompleteSignOutAndPersist(std::move(op), std::move(result.status),
-                                /*wipe_adapter_files=*/false,
+                                SyncCleanupLevel::kTombstonesOnly,
                                 /*helper_err=*/false);
       return;
     } else {
@@ -1956,10 +2143,89 @@ void ZanSyncCoordinator::BeginOwnerVerification(
   const uint64_t verify_gen = login_session_.BeginVerifyOwner(norm);
   EnsureAdapterIoRunner()->PostTaskAndReplyWithResult(
       FROM_HERE,
-      base::BindOnce(&VerifyOrCleanAdapterOwnerBlocking, profile_->GetPath(),
-                     GetZanUserDataDir(), profile_id_, norm),
-      base::BindOnce(&ZanSyncCoordinator::OnAdapterOwnerVerified,
+      base::BindOnce(&ZanSyncCoordinator::PrepareOwnerVerificationOnIo,
+                     profile_->GetPath(), GetZanUserDataDir(), profile_id_,
+                     norm),
+      base::BindOnce(&ZanSyncCoordinator::OnOwnerVerifyPrepared,
                      weak_factory_.GetWeakPtr(), verify_gen, norm,
+                     std::move(verified_devices), std::move(on_done)));
+}
+
+void ZanSyncCoordinator::OnOwnerVerifyPrepared(
+    uint64_t verify_gen,
+    std::string norm_email,
+    std::vector<OtherDeviceInfo> verified_devices,
+    base::OnceClosure on_done,
+    OwnerVerifyPrepResult prep) {
+  if (shutting_down_ || IsPermanentlyDeleted() || !IsFeatureActive() ||
+      !EffectivePrefs().enabled || verify_gen != login_session_.generation ||
+      login_session_.phase != LoginSessionPhase::kVerifyingOwner ||
+      login_session_.account_email != norm_email) {
+    if (on_done) std::move(on_done).Run();
+    return;
+  }
+  if (!prep.ok) {
+    OnAdapterOwnerVerified(verify_gen, std::move(norm_email), {},
+                           std::move(on_done), /*ok=*/false);
+    return;
+  }
+  if (!prep.needs_tombstone_clear) {
+    OnAdapterOwnerVerified(verify_gen, std::move(norm_email),
+                           std::move(verified_devices), std::move(on_done),
+                           /*ok=*/true);
+    return;
+  }
+  auto* store = ZanSharedStore::GetInstance();
+  if (!store || !ZanSharedStore::IsSafeProfileId(profile_id_)) {
+    OnAdapterOwnerVerified(verify_gen, std::move(norm_email), {},
+                           std::move(on_done), /*ok=*/false);
+    return;
+  }
+  store->ClearSyncTombstones(
+      profile_id_, kSyncStoreOriginId,
+      base::BindOnce(&ZanSyncCoordinator::OnOwnerVerifyTombstonesCleared,
+                     weak_factory_.GetWeakPtr(), verify_gen,
+                     std::move(norm_email), std::move(verified_devices),
+                     std::move(on_done), prep.needs_owner_write,
+                     prep.delete_helper_marker));
+}
+
+void ZanSyncCoordinator::OnOwnerVerifyTombstonesCleared(
+    uint64_t verify_gen,
+    std::string norm_email,
+    std::vector<OtherDeviceInfo> verified_devices,
+    base::OnceClosure on_done,
+    bool needs_owner_write,
+    bool delete_helper_marker,
+    bool ok,
+    uint64_t /*version*/,
+    std::string error,
+    base::DictValue /*applied_patch*/) {
+  if (error == "profile_deleted") {
+    HaltForProfileDeletion();
+    if (on_done) std::move(on_done).Run();
+    return;
+  }
+  if (shutting_down_ || IsPermanentlyDeleted() || !IsFeatureActive() ||
+      !EffectivePrefs().enabled || verify_gen != login_session_.generation ||
+      login_session_.phase != LoginSessionPhase::kVerifyingOwner ||
+      login_session_.account_email != norm_email) {
+    if (on_done) std::move(on_done).Run();
+    return;
+  }
+  if (!ok || !profile_ || profile_->GetPath().empty()) {
+    OnAdapterOwnerVerified(verify_gen, std::move(norm_email), {},
+                           std::move(on_done), /*ok=*/false);
+    return;
+  }
+  EnsureAdapterIoRunner()->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&FinalizeOwnerVerificationOnIo, profile_->GetPath(),
+                     SyncProfileDirFile(GetZanUserDataDir(), profile_id_,
+                                        kSyncDirCleanupPendingFile),
+                     norm_email, needs_owner_write, delete_helper_marker),
+      base::BindOnce(&ZanSyncCoordinator::OnAdapterOwnerVerified,
+                     weak_factory_.GetWeakPtr(), verify_gen, norm_email,
                      std::move(verified_devices), std::move(on_done)));
 }
 

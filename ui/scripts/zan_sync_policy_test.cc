@@ -1175,20 +1175,112 @@ void TestScopeAdapterWiringPolicies() {
   Check(!zan::ShouldAckHistoryExport(7, true, 3, 3, false, true),
         "permanently_deleted never ACKs");
 
-  // P0-1 & P1-3: Persisted owner verification & cleanup gating (logout -> restart -> login B).
+  // P0-1 & #1735: Persisted owner verification & two-level cleanup gating
+  // (no any_state_file_exists skip; kFullWipe never downgrades to kTombstonesOnly).
   Check(zan::NormalizeSyncAccountEmail("  Lin@Example.COM ") ==
             "lin@example.com",
         "owner email normalized to trimmed lowercase");
-  Check(!zan::ShouldCleanAdapterStateForOwner(false, false, "", "kai@example.com"),
-        "no state files on disk needs no cleanup");
-  Check(zan::ShouldCleanAdapterStateForOwner(true, false, "", "kai@example.com"),
-        "state files with missing/corrupt owner must be wiped");
-  Check(zan::ShouldCleanAdapterStateForOwner(true, true, "lin@example.com",
-                                             "kai@example.com"),
-        "logout -> restart -> login B wipes A's state files");
-  Check(!zan::ShouldCleanAdapterStateForOwner(true, true, "Lin@Example.com",
-                                              "lin@example.com"),
-        "same account re-login preserves offline state files");
+  Check(zan::ComputeCleanupLevelForOwner(false, "", "kai@example.com") ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "missing/invalid owner requires kFullWipe even with no adapter state files");
+  Check(zan::ComputeCleanupLevelForOwner(true, "lin@example.com",
+                                         "kai@example.com") ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "account switch (A -> B) requires kFullWipe even with no adapter state files");
+  Check(zan::ComputeCleanupLevelForOwner(true, "Lin@Example.com",
+                                         "lin@example.com") ==
+            zan::SyncCleanupLevel::kNone,
+        "same account re-login with no pending preserves offline state");
+  Check(zan::ComputeCleanupLevelForOwner(
+            true, "lin@example.com", "lin@example.com",
+            zan::SyncCleanupLevel::kTombstonesOnly) ==
+            zan::SyncCleanupLevel::kTombstonesOnly,
+        "same account re-login replays pending kTombstonesOnly without wiping offline history");
+  Check(zan::ComputeCleanupLevelForOwner(
+            true, "lin@example.com", "kai@example.com",
+            zan::SyncCleanupLevel::kTombstonesOnly) ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "account switch upgrades pending kTombstonesOnly to kFullWipe");
+  Check(zan::MergeSyncCleanupLevel(zan::SyncCleanupLevel::kFullWipe,
+                                   zan::SyncCleanupLevel::kTombstonesOnly) ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "kFullWipe never downgrades to kTombstonesOnly");
+  Check(zan::MergeSyncCleanupLevel(zan::SyncCleanupLevel::kTombstonesOnly,
+                                   zan::SyncCleanupLevel::kFullWipe) ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "kTombstonesOnly upgrades cleanly to kFullWipe");
+  Check(zan::MergeSyncCleanupLevel(zan::SyncCleanupLevel::kNone,
+                                   zan::SyncCleanupLevel::kTombstonesOnly) ==
+            zan::SyncCleanupLevel::kTombstonesOnly,
+        "normal sign-out sets kTombstonesOnly from kNone");
+  Check(zan::ParseLocalCleanupPendingMarker(
+            zan::SyncFileProbeStatus::kExists, true,
+            zan::SerializeLocalCleanupPendingMarker(
+                zan::SyncCleanupLevel::kTombstonesOnly),
+            zan::SyncFileProbeStatus::kNotFound) ==
+            zan::SyncCleanupLevel::kTombstonesOnly,
+        "serialized kTombstonesOnly marker round-trips");
+  Check(zan::ParseLocalCleanupPendingMarker(
+            zan::SyncFileProbeStatus::kExists, true, "1",
+            zan::SyncFileProbeStatus::kNotFound) ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "legacy local pending marker fails closed to kFullWipe");
+  Check(zan::ParseLocalCleanupPendingMarker(
+            zan::SyncFileProbeStatus::kExists, false, "",
+            zan::SyncFileProbeStatus::kNotFound) ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "unreadable local pending marker fails closed to kFullWipe");
+  Check(zan::ParseLocalCleanupPendingMarker(
+            zan::SyncFileProbeStatus::kExists, true, "tombstones",
+            zan::SyncFileProbeStatus::kExists) ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "helper pending marker overrides local kTombstonesOnly to kFullWipe");
+  Check(zan::ParseLocalCleanupPendingMarker(
+            zan::SyncFileProbeStatus::kNotFound, false, "",
+            zan::SyncFileProbeStatus::kNotFound) ==
+            zan::SyncCleanupLevel::kNone,
+        "absent markers parse as kNone");
+  Check(!zan::ParseLocalCleanupPendingMarker(
+             zan::SyncFileProbeStatus::kError, false, "",
+             zan::SyncFileProbeStatus::kNotFound)
+             .has_value() &&
+            !zan::ParseLocalCleanupPendingMarker(
+                 zan::SyncFileProbeStatus::kNotFound, false, "",
+                 zan::SyncFileProbeStatus::kError)
+                 .has_value(),
+        "stat/probe I/O errors fail closed without downgrading or skipping cleanup");
+  Check(zan::ShouldDeleteHelperCleanupMarker(
+            zan::SyncFileProbeStatus::kExists,
+            zan::SyncCleanupLevel::kFullWipe) &&
+            !zan::ShouldDeleteHelperCleanupMarker(
+                zan::SyncFileProbeStatus::kNotFound,
+                zan::SyncCleanupLevel::kFullWipe) &&
+            !zan::ShouldDeleteHelperCleanupMarker(
+                zan::SyncFileProbeStatus::kNotFound,
+                zan::SyncCleanupLevel::kTombstonesOnly) &&
+            !zan::ShouldDeleteHelperCleanupMarker(
+                zan::SyncFileProbeStatus::kError,
+                zan::SyncCleanupLevel::kFullWipe) &&
+            !zan::ShouldDeleteHelperCleanupMarker(
+                zan::SyncFileProbeStatus::kExists,
+                zan::SyncCleanupLevel::kTombstonesOnly),
+        "helper cleanup marker deleted only when observed kExists and consumed by kFullWipe");
+  Check(zan::ResolveDeleteRemoteOutcome(zan::SyncFileProbeStatus::kExists,
+                                        "error") ==
+            zan::DeleteRemoteOutcome::kCommittedFullWipe &&
+            zan::ResolveDeleteRemoteOutcome(zan::SyncFileProbeStatus::kNotFound,
+                                            "signed_out") ==
+                zan::DeleteRemoteOutcome::kSignedOutTombstonesOnly &&
+            zan::ResolveDeleteRemoteOutcome(zan::SyncFileProbeStatus::kNotFound,
+                                            "error") ==
+                zan::DeleteRemoteOutcome::kNotCommitted &&
+            zan::ResolveDeleteRemoteOutcome(zan::SyncFileProbeStatus::kError,
+                                            "error") ==
+                zan::DeleteRemoteOutcome::kProbeErrorFailClosed &&
+            zan::ResolveDeleteRemoteOutcome(zan::SyncFileProbeStatus::kError,
+                                            "signed_out") ==
+                zan::DeleteRemoteOutcome::kProbeErrorFailClosed,
+        "delete-remote three-state probe: only kExists wipes; kError fails closed without destructive wipe");
   // LoginSession state-machine invariants: A -> B -> A stale verify / sync
   // replies cannot unlock, ACK, or finish newer ops; LoginCommitting is
   // non-cancellable; kCleanupFailed blocks adapters/export/shutdown-flush until
@@ -1204,8 +1296,12 @@ void TestScopeAdapterWiringPolicies() {
     // A -> B -> A verification race: stale A1 and B2 replies cannot unlock A3.
     const uint64_t g_a1 = s.BeginVerifyOwner("Lin@Example.COM");
     Check(s.phase == zan::LoginSessionPhase::kVerifyingOwner &&
-              !s.can_construct_adapters() && !s.can_export(),
-          "kVerifyingOwner blocks adapters and export");
+              !s.can_construct_adapters() && !s.can_export() &&
+              !s.StartOp(zan::LoginSessionOpKind::kLogin).has_value() &&
+              !s.StartOp(zan::LoginSessionOpKind::kLogout).has_value() &&
+              !s.StartOp(zan::LoginSessionOpKind::kSync).has_value() &&
+              !s.StartOp(zan::LoginSessionOpKind::kDeleteRemote).has_value(),
+          "kVerifyingOwner blocks adapters, export, and overlapping account/sync ops");
     const uint64_t g_b2 = s.BeginVerifyOwner("kai@example.com");
     const uint64_t g_a3 = s.BeginVerifyOwner("lin@example.com");
     Check(!s.CompleteVerifyOwner(g_a1, "lin@example.com", true) &&
@@ -1351,9 +1447,11 @@ void TestScopeAdapterWiringPolicies() {
         "empty expected email with state.json owner fails closed");
 
   // R3 P1-3: delete-remote cleanup pending marker & visible error in signed_out.
-  Check(zan::ShouldCleanAdapterStateForOwner(false, true, "lin@example.com",
-                                             "lin@example.com", true),
-        "cleanup pending marker forces cleanup retry on next startup");
+  Check(zan::ComputeCleanupLevelForOwner(
+            true, "lin@example.com", "lin@example.com",
+            zan::SyncCleanupLevel::kFullWipe) ==
+            zan::SyncCleanupLevel::kFullWipe,
+        "full-wipe pending marker forces cleanup retry on next startup");
   zan::SyncStatusInfo signed_out_view;
   signed_out_view.state = "signed_out";
   signed_out_view.message = "Sync is off";

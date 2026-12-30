@@ -174,6 +174,14 @@ class ZanSharedStore {
                          std::optional<uint64_t> export_sync_rev,
                          MergeCallback callback);
 
+  // Atomically clears LWW `syncTombstones` (and any inline deleted rows with
+  // positive integer `deleted_at_ms`) belonging to `profile_id` across
+  // `profiles/<profile_id>.json` and `global.json` on the FIFO `io_runner_`,
+  // strictly isolating other Profiles' tombstones and unknown keys.
+  void ClearSyncTombstones(const std::string& profile_id,
+                           uintptr_t origin_id,
+                           WriteCallback callback);
+
   base::CallbackListSubscription RegisterChangeCallback(
       ChangeCallbackList::CallbackType callback);
 
@@ -222,6 +230,9 @@ class ZanSharedStore {
 
   // Has every window read anew after a failure that left things `left_changed`.
   void TellIfLeftChanged(uintptr_t origin_id, const IoWriteResult& res);
+  void NotifyDualWriteResult(const std::string& profile_id,
+                             uintptr_t origin_id,
+                             IoWriteResult& res);
 
   static const char* StatusToString(FileStatus status);
   base::FilePath ResolveRootDir();
@@ -264,6 +275,8 @@ class ZanSharedStore {
       base::DictValue incoming,
       std::shared_ptr<std::atomic<bool>> cancel_flag,
       std::optional<uint64_t> export_sync_rev = std::nullopt);
+  IoWriteResult ClearSyncTombstonesOnIo(base::FilePath root,
+                                        std::string profile_id);
   // Writes `candidate` as the state of `profile_id` and keeps it (every
   // Profile write's last step); false, with `error` set, when it cannot be
   // written.
