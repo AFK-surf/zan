@@ -62,6 +62,17 @@ inline constexpr size_t kMaxSyncAvatarBytes = 512 * 1024;
 // typical Google avatars are 2-6 KiB; >64 KiB silently falls back to initials
 // so `PushSnapshot()` payloads stay small on every tab switch.
 inline constexpr size_t kMaxSyncAvatarInlineBytes = 64 * 1024;
+// Single source of truth for the maximum `inbox.json` file size read by both
+// `zan_sync_bridge.cc` and `zan_sync_data.cc` (16 MiB).
+inline constexpr size_t kMaxSyncInboxJsonBytes = 16 * 1024 * 1024;
+
+inline constexpr bool IsValidSyncInboxByteLength(int64_t length) {
+  return length >= 0 && length <= static_cast<int64_t>(kMaxSyncInboxJsonBytes);
+}
+
+inline constexpr bool IsValidStrictSyncInboxByteLength(int64_t length) {
+  return length > 0 && IsValidSyncInboxByteLength(length);
+}
 
 inline bool IsValidSyncAvatarFileName(std::string_view name) {
   return name == kSyncAvatarFileName;
@@ -976,6 +987,17 @@ inline SyncInboxInfo ParseOtherDevicesFromInboxJson(std::string_view json) {
     return sc.SkipValue(1);
   });
   return (ok && sc.AtEnd()) ? out : SyncInboxInfo{};
+}
+
+// Production bounded entry point used by `ReadSyncInboxBlocking`: rejects
+// payloads exceeding `kMaxSyncInboxJsonBytes` before parsing `other_devices`.
+inline SyncInboxInfo ParseBoundedOtherDevicesFromInboxJson(
+    std::string_view json) {
+  if (json.size() > kMaxSyncInboxJsonBytes ||
+      !IsValidSyncInboxByteLength(static_cast<int64_t>(json.size()))) {
+    return SyncInboxInfo{};
+  }
+  return ParseOtherDevicesFromInboxJson(json);
 }
 
 inline std::string ResolveSyncBinaryPath(std::string_view exe_dir_raw, bool is_macos) {

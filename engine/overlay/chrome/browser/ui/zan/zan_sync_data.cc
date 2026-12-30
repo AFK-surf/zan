@@ -692,8 +692,6 @@ SyncInboxData::~SyncInboxData() = default;
 
 namespace {
 
-constexpr size_t kMaxSyncInboxDataJsonBytes = 16 * 1024 * 1024;
-
 bool IsExactInt64Min(const base::Value* v, int64_t min_val) {
   if (!v || (!v->is_int() && !v->is_double())) return false;
   const auto n = SafeExactInt64(v->GetDouble());
@@ -898,7 +896,7 @@ SyncInboxData ReadSyncInboxStrictBlocking(const base::FilePath& user_data_dir,
   base::File file(inbox_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
   if (!file.IsValid()) return fail("inbox_unreadable");
   const int64_t length = file.GetLength();
-  if (length <= 0 || length > static_cast<int64_t>(kMaxSyncInboxDataJsonBytes))
+  if (!IsValidStrictSyncInboxByteLength(length))
     return fail(length == 0 ? "inbox_empty" : "inbox_read_failed");
   std::string raw(static_cast<size_t>(length), '\0');
   if (!file.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(raw)))

@@ -62,7 +62,6 @@ namespace {
 
 constexpr size_t kMaxSyncVersionJsonBytes = 64 * 1024;
 constexpr size_t kMaxSyncStatusJsonBytes = 64 * 1024;
-constexpr size_t kMaxSyncInboxJsonBytes = 4 * 1024 * 1024;
 constexpr size_t kMaxSyncOutboxJsonBytes = 8 * 1024 * 1024;
 
 bool IsMacPlatform() {
@@ -290,10 +289,10 @@ SyncInboxSpacesReadResult ReadSyncInboxSpacesBlocking(
     res.error = "inbox_unreadable";
     return res;
   }
-  // Read directly from the already-opened `base::File` (bounded to
-  // `kMaxSyncInboxJsonBytes`) to avoid a close-then-reopen TOCTOU window.
+  // Read directly from the already-opened `base::File` (bounded by
+  // `IsValidSyncInboxByteLength`) to avoid a close-then-reopen TOCTOU window.
   const int64_t length = file.GetLength();
-  if (length < 0 || length > static_cast<int64_t>(kMaxSyncInboxJsonBytes)) {
+  if (!IsValidSyncInboxByteLength(length)) {
     res.error = "inbox_read_failed";
     return res;
   }
@@ -340,12 +339,20 @@ SyncInboxInfo ReadSyncInboxBlocking(const base::FilePath& user_data_dir,
   if (sync_dir.empty()) {
     return SyncInboxInfo{};
   }
-  std::string raw;
-  if (!base::ReadFileToStringWithMaxSize(sync_dir.AppendASCII("inbox.json"),
-                                         &raw, kMaxSyncInboxJsonBytes)) {
+  base::File file(sync_dir.AppendASCII("inbox.json"),
+                  base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!file.IsValid()) {
     return SyncInboxInfo{};
   }
-  return ParseOtherDevicesFromInboxJson(raw);
+  const int64_t length = file.GetLength();
+  if (!IsValidSyncInboxByteLength(length) || length == 0) {
+    return SyncInboxInfo{};
+  }
+  std::string raw(static_cast<size_t>(length), '\0');
+  if (!file.ReadAtCurrentPosAndCheck(base::as_writable_byte_span(raw))) {
+    return SyncInboxInfo{};
+  }
+  return ParseBoundedOtherDevicesFromInboxJson(raw);
 }
 
 SyncPrefs SyncPrefsFromProfileDict(const base::DictValue* profile_dict,
