@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-30
+
+### Added & Improved
+- **Settings → Sync account avatar (#1762)**: Displays your Google account profile picture in the **Settings → Sync** header row with zero-layout-shift letter-circle fallback and a subtle edge ring in light and dark themes.
+- **Desktop Space icon parity (#1780)**: Resolves all 200 mobile custom Space icon keys cleanly on desktop.
+- **Optional Sync reliability & cross-account isolation (#1770, #1771, #1772, #1776, #1779)**: Deduplicates offline-copied bookmark `zan_sync_id` values before export or removal (#1770); prevents legacy single-label Boost entries from resurrecting across sync inbox space patches (#1771); tightens avatar read cancellation guards during sign-out and teardown (#1772); consolidates account ownership and in-flight operation lifecycle into a single `LoginSession` state machine (#1776); and clears per-profile `syncTombstones` and global space tombstones on sign-out and account switch with rollback on partial failure while serializing owner verification against account operations so previous accounts' deletion tombstones never leak into a newly signed-in account (#1779). Sync remains off by default.
+- **Toolchain & UI runtime update (#1777)**: Updates Pion (`2e5f4ea7`), `pion-packages` (`75e17b81`, including `updater`/`zstd`), and Invar (`f0cd70ee`) across desktop UI, sync helper, and updater.
+
+### Engine
+- Rebuilt `darwin-arm64` (`275fac55`, `160.6 MiB` / `168,412,118 B`) and `win32-x64` (`275fac55`, `210.8 MiB` / `221,047,304 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.9-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry). Delta from `0.6.8`: macOS `74.5 MiB` (`78,113,796 B`, 46.4% of full `160.6 MiB`), Windows `35.2 MiB` (`36,943,699 B`, 16.7% of full `210.8 MiB`).
+
 ## [0.6.8] - 2026-12-29
 
 ### Added & Improved

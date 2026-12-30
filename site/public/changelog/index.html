@@ -31,6 +31,21 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.9">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.9</span>
+        <time class="cl-date" datetime="2026-12-30">December 30, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Google account avatar in Settings → Sync, 200-icon desktop Space parity, hardened cross-account Sync isolation, and native UI runtime &amp; dual-OS engine host refresh</h2>
+      <ul class="cl-items">
+        <li><strong>Settings → Sync account avatar</strong>: Displays your Google account profile picture in the <strong>Settings → Sync</strong> header row with zero-layout-shift letter-circle fallback and a subtle edge ring in light and dark themes.</li>
+        <li><strong>Desktop Space icon parity</strong>: Resolves all 200 mobile custom Space icon keys cleanly on desktop.</li>
+        <li><strong>Optional Sync reliability &amp; cross-account isolation (off by default)</strong>: Deduplicates offline-copied bookmark <code>zan_sync_id</code> values before export or removal, prevents legacy single-label Boost entries from resurrecting across sync inbox space patches, tightens avatar read cancellation guards during sign-out and teardown, consolidates account ownership and in-flight operation lifecycle into a single <code>LoginSession</code> state machine, and clears per-profile <code>syncTombstones</code> and global space tombstones on sign-out and account switch with rollback on partial failure while serializing owner verification against account operations so previous accounts' deletion tombstones never leak into a newly signed-in account.</li>
+        <li><strong>Toolchain, native UI runtime &amp; dual-OS engine host refresh</strong>: Updates Pion (<code>2e5f4ea7</code>), <code>pion-packages</code> (<code>75e17b81</code>, including <code>updater</code>/<code>zstd</code>), and Invar (<code>f0cd70ee</code>) across desktop UI, sync helper, and updater, paired with rebuilt macOS and Windows Chromium 159 Stable release hosts and <code>0.6.8 → 0.6.9</code> binary deltas.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.8">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.8</span>
