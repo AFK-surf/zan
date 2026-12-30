@@ -43,16 +43,16 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
   let lift = motion::NodeWay::new(0.0)
   let _ = page.box(fn(root) {
     let _ = family_glow(root.fill())
-    // (which Space is open and whether it has no tab: what stands under the row is that Space's own, made anew as it is
-    // another, the one before let go whole with all it was drawing, a card on its way out too)
+    // (which Space is open and whether it has no tab: non-empty Space switches reuse the `arc_cards` shell and reset its
+    // deck state inside `arc_cards` on `active_space_id` change; switching to or from an empty Space mounts/unmounts it)
     let open = root.memo(fn() { let store = s.store(); (store.active_space_id, store.tabs_in_space(store.active_space_id).length() == 0) })
     // (the deck under the Spaces' row and the bar, in all the page: a card carried up leaves by the screen's head;
     // while the keyboard is up the bar gives its room to the deck, matching `family_reading`)
     let typing = fn() { root.keyboard_inset() > 0.0 }
     let foot = fn() { if typing() { 0.0 } else { family_bar_tall(page, false) } }
-    root.switch_by(open, fn(at, now) {
+    root.switch_by(fn() { !open().1 }, fn(at, has_tabs) {
       let _ = at.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-      if !now.1 { arc_cards(at, s, ArcDeck::new(lift), fn() { mobile_tokens::safe_top(root) + family_deck_top }, foot, fn() { family_page_shape(root) }) }
+      if has_tabs { arc_cards(at, s, ArcDeck::new(lift), fn() { mobile_tokens::safe_top(root) + family_deck_top }, foot, fn() { family_page_shape(root) }) }
     })
     let scroll = view::Scroll::across()
     let row = mobile_ui::ScrollRow(root, label=fn() { "All Spaces" }, scroll~, children=fn(row) {

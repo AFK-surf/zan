@@ -51,6 +51,7 @@ let arc_turn_far : Int = 2
 
 struct ArcExiting {
   id : String
+  space_id : String
   mut at : Int
   up : Double
   go : motion::NodeWay
@@ -317,6 +318,10 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
   // catches up. Never sample `sc.drawn_now()` into `card_pos` while `st <= 0` or `reach` is clamped—even in hand.)
   let card_pos : signals::Ref[Double] = signals::ref_new(0.0)
   let need_sync : signals::Ref[Bool] = signals::ref_new(false)
+  let ignore_drag_until_up : signals::Ref[Bool] = signals::ref_new(false)
+  let close_press_target : signals::Ref[Option[(String, String)]] = signals::ref_new(None)
+  let close_epoch : signals::Signal[Int] = signals::signal(0)
+  let close_is_pressed : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
   let sync_pos = fn(pos : Double) {
     let n = signals::untracked(ids).length()
     let max_idx = (n - 1).max(0).to_double()
@@ -351,10 +356,10 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
       return
     }
     let expected_reach = max_idx * st
-    if in_hand && had_step && (st - prev_st).abs() <= 1.0e-6 && reach + 0.5 >= expected_reach && !was_sync {
-      return
-    }
-    if in_hand {
+    if in_hand && !ignore_drag_until_up.v {
+      if had_step && (st - prev_st).abs() <= 1.0e-6 && reach + 0.5 >= expected_reach && !was_sync {
+        return
+      }
       let prev_expected = max_idx * prev_st
       let pos = if !was_sync && had_step && reach + 0.5 >= prev_expected {
         signals::untracked(fn() { sc.drawn_now() }) / prev_st
@@ -373,10 +378,30 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
   // (and whether the middle one is the last, no card over its side: told with it, so a tab opened or closed wakes this
   // one watch for the heads, none of them)
   let tail = signals::signal(true)
+  room.reacts(fn() { sc.in_hand() }, fn(in_hand) {
+    if !in_hand && ignore_drag_until_up.v {
+      ignore_drag_until_up.v = false
+      let n = signals::untracked(ids).length()
+      sync_pos(arc_card_at(card_pos.v, 1.0, n).to_double())
+    }
+  }, at_start=false)
   room.reacts(fn() { (ids().length(), deck.step.get(), sc.drawn_now(), sc.reach()) }, fn(now) {
     let (n, st, drawn, reach) = now
     let max_idx = (n - 1).max(0).to_double()
     let expected_reach = max_idx * st
+    if ignore_drag_until_up.v {
+      if !signals::untracked(fn() { sc.in_hand() }) {
+        ignore_drag_until_up.v = false
+      } else {
+        let clamped = arc_card_at(card_pos.v, 1.0, n).to_double()
+        card_pos.v = clamped
+        if st > 0.0 && reach + 0.5 >= expected_reach {
+          let want = clamped * st
+          if (drawn - want).abs() > 0.5 { sc.put(want) }
+        }
+        return
+      }
+    }
     if st <= 0.0 || reach + 0.5 < expected_reach {
       need_sync.v = true
       return
@@ -413,13 +438,28 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
     deck.slide.put(i.to_double() - from)
     mobile_tokens::go_way(deck.slide, room, 0.0, mobile_tokens::m_fling, reach=st)
   }
+  let reset_motion = fn() {
+    let now = room.cause_at()
+    deck.slide.stop()
+    if deck.slide.value_at(now) != 0.0 { deck.slide.put(0.0) }
+    deck.gap.stop()
+    if deck.gap.value_at(now) != 0.0 { deck.gap.put(0.0) }
+    if deck.gap_in.untracked() != (0, 0) { deck.gap_in.set((0, 0)) }
+    if deck.lifted.untracked() != "" { deck.lifted.set("") }
+    deck.lift.stop()
+    if deck.lift.value_at(now) != 0.0 { deck.lift.put(0.0) }
+  }
   // (card `i` in the middle at once, whatever was on its way or in the hand: nothing turned, opened or carried)
   let stand_at = fn(i : Int) {
     sync_pos(i.to_double())
-    deck.slide.put(0.0)
-    deck.gap.put(0.0)
-    deck.lifted.set("")
-    deck.lift.put(0.0)
+    let n = signals::untracked(ids).length()
+    if n > 0 {
+      let clamped_i = i.min(n - 1).max(0)
+      if deck.at.untracked() != clamped_i { deck.at.set(clamped_i) }
+      let is_tail = clamped_i + 1 >= n
+      if tail.untracked() != is_tail { tail.set(is_tail) }
+    }
+    reset_motion()
   }
   // (the open tab in the middle as the page comes and once the strip is laid out: before that it goes nowhere)
   room.reacts(fn() { (s.app.shell_tab.get() == 1, room.laid_size_told() is Some(_)) }, fn(_now) {
@@ -430,11 +470,37 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
   // (a tab gone leaves its room to the ones beside it, one come back takes it from them: neither jumps)
   let was : signals::Ref[Array[String]] = signals::ref_new(signals::untracked(ids))
   let prev_tabs : signals::Ref[Array[mobile_core::MobileTab]] = signals::ref_new(signals::untracked(fn() { s.tabs_here() }))
+  let last_space : signals::Ref[String] = signals::ref_new(signals::untracked(s.here))
   room.reacts(ids, fn(now) {
     let before = was.v
     was.v = now
     let old_tabs = prev_tabs.v
     prev_tabs.v = signals::untracked(fn() { s.tabs_here() })
+    let cur_space = signals::untracked(s.here)
+    if cur_space != last_space.v {
+      last_space.v = cur_space
+      ignore_drag_until_up.v = signals::untracked(fn() { sc.in_hand() })
+      if close_press_target.v is Some(_) || signals::untracked(close_is_pressed.v) {
+        close_press_target.v = None
+        close_epoch.set(close_epoch.untracked() + 1)
+      }
+      deck.closed_up.v = ("", 0.0)
+      if exiting.v.length() > 0 {
+        for ex in exiting.v { ex.go.stop() }
+        exiting.v.clear()
+        exiting_rev.set(exiting_rev.untracked() + 1)
+      }
+      if now.length() > 0 {
+        let i = signals::untracked(fn() {
+          match s.app.active_tab_id() {
+            Some(id) => now.index_of(id).unwrap_or(0)
+            None => 0
+          }
+        })
+        stand_at(i)
+      }
+      return
+    }
     let st = step()
     let at = if need_sync.v || st <= 0.0 || signals::untracked(fn() { sc.reach() }) + 0.5 < (before.length() - 1).max(0).to_double() * st {
       arc_card_at(card_pos.v, 1.0, before.length())
@@ -477,7 +543,7 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
           for t in old_tabs { if t.id == closed_id { closed_tab = Some(t); break } }
           let go = motion::NodeWay::new(0.0)
           go.go_ms(room, 1.0, arc_leave_ms, ease=.Linear)
-          exiting.v.push(ArcExiting::{ id: closed_id, at: k, up: release_up, go, tab: closed_tab })
+          exiting.v.push(ArcExiting::{ id: closed_id, space_id: signals::untracked(s.here), at: k, up: release_up, go, tab: closed_tab })
           let max_exit = if now.length() > 0 { arc_cards_before + arc_cards_after } else { arc_cards_before + arc_cards_after + 1 }
           prune_exiting(max_exit)
           exiting_rev.set(exiting_rev.untracked() + 1)
@@ -540,6 +606,14 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
   let _ = sc.settle_to(fn(predicted : Double, _v : Double) -> Double {
     let n = signals::untracked(ids).length()
     let st = step()
+    if ignore_drag_until_up.v {
+      ignore_drag_until_up.v = false
+      let target = arc_card_at(card_pos.v, 1.0, n)
+      card_pos.v = target.to_double()
+      let to = target.to_double() * st
+      if st > 0.0 { sc.put(to) }
+      return to
+    }
     let expected_reach = (n - 1).max(0).to_double() * st
     let reach = signals::untracked(fn() { sc.reach() })
     if st <= 0.0 || reach + 0.5 < expected_reach || need_sync.v {
@@ -565,9 +639,10 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
         strip.each(fn() {
           let _ = exiting_rev.get()
           let all = ids()
+          let cur_space = signals::untracked(s.here)
           let live_ex : Array[ArcExiting] = []
           for ex in exiting.v {
-            if ex.go.goes(room) { live_ex.push(ex) } else { ex.go.stop() }
+            if ex.space_id == cur_space && ex.go.goes(room) { live_ex.push(ex) } else { ex.go.stop() }
           }
           let max_exit = if all.length() > 0 { arc_cards_before + arc_cards_after } else { arc_cards_before + arc_cards_after + 1 }
           while live_ex.length() > max_exit {
@@ -642,6 +717,7 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
   // (`arc_close_in`). It is pressed only while it is seen whole, the card at rest under it: as the deck is turned or
   // the card carried it takes no press, and one let go of by then closes nothing)
   let _ = room.box(fn(head) {
+    close_is_pressed.v = fn() { head.pressed_in() }
     let key_clear = fn() -> Bool {
       let (cx, cy, w, h) = place()
       let at = deck.at.get()
@@ -665,13 +741,32 @@ fn arc_cards(room : view::View, s : FamilyState, deck : ArcDeck, top : () -> Dou
     head.switch_by(fn() {
       let all = ids()
       let i = deck.at.get()
-      if i >= 0 && i < all.length() { all[i] } else { "" }
-    }, fn(slot, mid_id) {
-      if mid_id != "" {
+      (i >= 0 && i < all.length(), close_epoch.get())
+    }, fn(slot, key) {
+      if key.0 {
+        slot.reacts(fn() { slot.pressed_in() }, fn(pressed) {
+          if pressed {
+            let all = signals::untracked(ids)
+            let i = deck.at.untracked()
+            if i >= 0 && i < all.length() {
+              close_press_target.v = Some((signals::untracked(s.here), all[i]))
+            } else {
+              close_press_target.v = None
+            }
+          } else {
+            close_press_target.v = None
+          }
+        }, at_start=false)
         let _ = mobile_ui::IconButton(slot, icon=invar_icons::close(), label=fn() { "Close tab \{deck.at.get() + 1}" }, kind=.Plain, glyph=mobile_tokens::g_16, on_press=fn() {
+          let locked = close_press_target.v
+          close_press_target.v = None
+          let cur_space = signals::untracked(s.here)
+          if cur_space != last_space.v { return }
           let all = signals::untracked(fn() { s.tabs_here() })
           let i = deck.at.untracked()
-          if i >= 0 && i < all.length() && all[i].id == mid_id && deck.key_stands(room.cause_at(), signals::untracked(place), all.length(), arc_close_reach(room)) { view::transition(fn() { s.close_tab(all[i]) }) }
+          if i < 0 || i >= all.length() { return }
+          if locked is Some((ps, pt)) && (ps != cur_space || pt != all[i].id) { return }
+          if deck.key_stands(room.cause_at(), signals::untracked(place), all.length(), arc_close_reach(room)) { view::transition(fn() { s.close_tab(all[i]) }) }
         })
       }
     })

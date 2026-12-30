@@ -1320,3 +1320,237 @@ test "hold: one zero step frame while dragging keeps the last card" {
     }
   }
 }
+
+test "deck: rapid non-empty Space switches with exiting cards leak zero exiting residue across Incognito and regular Spaces" {
+  let r = family_rig(at=1)
+  let _ = r.state.open_space("space-design")
+  family_open(r.t, r.state, "https://design.example.com/d1", "Design one")
+  family_open(r.t, r.state, "https://design.example.com/d2", "Design two")
+  family_open(r.t, r.state, "https://private.example.com/i1", "Secret one", incognito=true)
+  family_open(r.t, r.state, "https://private.example.com/i2", "Secret two", incognito=true)
+  r.state.select_shell_tab(1)
+  r.rest()
+  let words_with = fn(needle : String) -> Array[String] {
+    let out : Array[String] = []
+    for word in r.t.words() { if word.0.contains(needle) { out.push(word.0) } }
+    out
+  }
+  // Swipe up Secret two in Incognito so it is mid-exit at t=60ms, then switch to non-empty Design.
+  r.go("drag 196 420 0 -220 120\nwait 60")
+  debug_assert(words_with("Secret two").length() > 0, "Secret two should be exiting before switch")
+  let _ = r.state.open_space("space-design")
+  for i in 0..<20 {
+    r.t.frame()
+    debug_assert(words_with("Secret").length() == 0, "Design frame \{i}: leaked Incognito word: " + words_with("Secret").join("; "))
+  }
+  debug_assert(r.cards().length() == 2 && r.middle() == 2 && r.shows("Design two"), "Design deck aligned after Incognito switch: " + r.cards().join("; "))
+  // Now swipe up Design two so it is mid-exit at t=60ms, then switch to non-empty Work.
+  r.go("drag 196 420 0 -220 120\nwait 60")
+  debug_assert(words_with("Design two").length() > 0, "Design two should be exiting before switch")
+  let _ = r.state.open_space("space-work")
+  for i in 0..<20 {
+    r.t.frame()
+    debug_assert(words_with("Design one").length() == 0 && words_with("Design two").length() == 0 && words_with("Secret").length() == 0, "Work frame \{i}: leaked prior Space exiting card")
+  }
+  debug_assert(r.cards().length() == 3 && r.middle() == 3, "Work deck aligned after Design switch: middle=\{r.middle()}")
+  r.sound("rapid-space-switch-zero-exiting-leak")
+  r.t.dispose()
+}
+
+test "deck: reusing arc_cards across non-empty Spaces resets mid-drag and lift offsets and aligns active card on Phone and Duo" {
+  for duo in [false, true] {
+    let (w, h, drag_x, drag_y) = if duo { (951.0, 669.0, 180.0, 340.0) } else { (393.0, 852.0, 196.0, 420.0) }
+    let tag = if duo { "duo" } else { "phone" }
+    let r = family_rig(w~, h~, pages=0, at=1)
+    // Space A (Work): 4 tabs, active on tab 3 (index 2).
+    let work_ids : Array[String] = []
+    for i in 1..=4 {
+      family_open(r.t, r.state, "https://work.example.com/w\{i}", "Work \{i}")
+      if r.state.active_tab_id() is Some(id) { work_ids.push(id) }
+    }
+    r.state.select_tab(work_ids[2])
+    // Space B (Design): 3 tabs, active on tab 1 (index 0).
+    let _ = r.state.open_space("space-design")
+    let design_ids : Array[String] = []
+    for i in 1..=3 {
+      family_open(r.t, r.state, "https://design.example.com/d\{i}", "Design \{i}")
+      if r.state.active_tab_id() is Some(id) { design_ids.push(id) }
+    }
+    r.state.select_tab(design_ids[0])
+    // Return to Space A on Spaces screen.
+    let _ = r.state.open_space("space-work")
+    r.state.select_shell_tab(1)
+    r.rest()
+    debug_assert(r.middle() == 3 && r.shows("Work 3"), "\{tag}: Space A starts centered on tab 3, got \{r.middle()}")
+    // Start a vertical lift gesture on Space A card 3 (without releasing), then switch to Space B.
+    r.t.touch(0, drag_x, drag_y)
+    for i in 1..=5 {
+      r.t.touch(1, drag_x, drag_y - i.to_double() * 18.0)
+      r.t.frame()
+    }
+    let _ = r.state.open_space("space-design")
+    r.t.frame()
+    // Releasing the stale finger from Space A must not close Space B's centered card.
+    r.t.touch(2, drag_x, drag_y - 90.0)
+    r.rest()
+    debug_assert(r.state.space_store.v.tabs_in_space("space-design").length() == 3, "\{tag}: stale lift release must not close Space B tab")
+    debug_assert(r.middle() == 1 && r.shows("Design 1"), "\{tag}: Space B centered on tab 1 after lift switch, got \{r.middle()}")
+    // Close button in Space B must close Design 1 specifically.
+    let (bx, by, bw, bh) = match r.at("Close tab 1") { Some(rect) => rect; None => panic("\{tag}: missing Close tab 1 in Space B") }
+    r.t.tap(bx + bw / 2.0, by + bh / 2.0)
+    r.rest()
+    let design_after = family_ids(r.state.space_store.v.tabs_in_space("space-design"), fn(t) { t.id })
+    debug_assert(design_after == [design_ids[1], design_ids[2]], "\{tag}: Space B Close tab 1 should close Design 1")
+    // Start a horizontal drag offset in Space B (without releasing), then switch back to Space A.
+    r.t.touch(0, drag_x, drag_y)
+    for i in 1..=4 {
+      r.t.touch(1, drag_x - i.to_double() * 18.0, drag_y)
+      r.t.frame()
+    }
+    let _ = r.state.open_space("space-work")
+    r.t.frame()
+    r.t.touch(2, drag_x - 72.0, drag_y)
+    r.rest()
+    debug_assert(r.middle() == 3 && r.shows("Work 3"), "\{tag}: Space A re-centered on tab 3 after horizontal drag switch, got \{r.middle()}")
+    let (wx, wy, ww, wh) = match r.at("Close tab 3") { Some(rect) => rect; None => panic("\{tag}: missing Close tab 3 in Space A") }
+    r.t.tap(wx + ww / 2.0, wy + wh / 2.0)
+    r.rest()
+    let work_after = family_ids(r.state.space_store.v.tabs_in_space("space-work"), fn(t) { t.id })
+    debug_assert(work_after == [work_ids[0], work_ids[1], work_ids[3]], "\{tag}: Space A Close tab 3 should close Work 3")
+    r.t.dispose()
+  }
+}
+
+test "deck: persistent close button survives multi-card swipes, closes only current center card, and blocks presses while moving" {
+  let r = family_deck_of(8, 8)
+  let initial_ids = r.tab_ids()
+  debug_assert(r.middle() == 8, "starts on Close tab 8, got \{r.middle()}")
+  let close_rect = match r.at("Close tab 8") { Some(rect) => rect; None => panic("missing Close tab 8") }
+  // Mid-drag while cards are moving, tapping where the close button sits must be blocked by key_stands.
+  r.t.touch(0, 180.0, 420.0)
+  for i in 1..=4 {
+    r.t.touch(1, 180.0 + i.to_double() * 25.0, 420.0)
+    r.t.frame()
+  }
+  r.t.tap(close_rect.0 + close_rect.2 / 2.0, close_rect.1 + close_rect.3 / 2.0)
+  r.t.frame()
+  debug_assert(r.tab_ids().length() == 8, "close button press during active drag must not close any tab")
+  r.rest()
+  // Swipe across multiple card boundaries down to card 4, then close card 4 via the persistent close button.
+  while r.middle() > 4 { r.go("drag 180 420 150 0 250\nwait 1100") }
+  debug_assert(r.middle() == 4 && r.shows("Close tab 4"), "swiped to card 4, got \{r.middle()}")
+  let (x4, y4, w4, h4) = match r.at("Close tab 4") { Some(rect) => rect; None => panic("missing Close tab 4") }
+  r.t.tap(x4 + w4 / 2.0, y4 + h4 / 2.0)
+  r.rest()
+  let after_4 = r.tab_ids()
+  debug_assert(after_4.length() == 7 && !after_4.contains(initial_ids[3]) && after_4.contains(initial_ids[2]) && after_4.contains(initial_ids[4]), "Close tab 4 must close only Page 4")
+  // Swipe further down to card 2 and close card 2 via the same persistent close button.
+  while r.middle() > 2 { r.go("drag 180 420 150 0 250\nwait 1100") }
+  debug_assert(r.middle() == 2 && r.shows("Close tab 2"), "swiped to card 2, got \{r.middle()}")
+  let (x2, y2, w2, h2) = match r.at("Close tab 2") { Some(rect) => rect; None => panic("missing Close tab 2") }
+  r.t.tap(x2 + w2 / 2.0, y2 + h2 / 2.0)
+  r.rest()
+  let after_2 = r.tab_ids()
+  debug_assert(after_2.length() == 6 && !after_2.contains(initial_ids[1]) && after_2.contains(initial_ids[0]) && after_2.contains(initial_ids[2]), "Close tab 2 must close only Page 2")
+  r.sound("persistent-close-button-after-swipes")
+  r.t.dispose()
+}
+
+test "deck: holding close button across Space switch never closes the destination Space tab on release" {
+  for mode in [0, 1] {
+    // mode 0 = Phone 393x852, mode 1 = Duo 951x669 with vertical hinge + 270pt keyboard
+    for from_incognito in [false, true] {
+      for hold_frames in [0, 2] {
+        let tag = (if mode == 1 { "duo" } else { "phone" }) + (if from_incognito { ", incognito->work" } else { ", design->work" }) + ", hold=\{hold_frames}"
+        let (w, h) = if mode == 1 { (951.0, 669.0) } else { (393.0, 852.0) }
+        let r = family_rig(w~, h~, pages=3, at=1)
+        if mode == 1 {
+          r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+          r.keyboard(951.0, 669.0, 270.0)
+        }
+        let work_before = family_ids(r.state.space_store.v.tabs_in_space("space-work"), fn(t) { t.id })
+        debug_assert(work_before.length() == 3, tag + ": 3 work tabs")
+        if from_incognito {
+          family_open(r.t, r.state, "https://private.example.com/p1", "Private 1", incognito=true)
+          family_open(r.t, r.state, "https://private.example.com/p2", "Private 2", incognito=true)
+        } else {
+          let _ = r.state.open_space("space-design")
+          family_open(r.t, r.state, "https://design.example.com/d1", "Design 1")
+          family_open(r.t, r.state, "https://design.example.com/d2", "Design 2")
+        }
+        r.state.select_shell_tab(1)
+        r.rest()
+        let (kx, ky, kw, kh) = match r.at("Close tab \{r.middle()}") { Some(rect) => rect; None => panic(tag + ": missing Close tab") }
+        let (px, py) = (kx + kw / 2.0, ky + kh / 2.0)
+        r.t.touch(0, px, py)
+        for _ in 0..<hold_frames { r.t.frame() }
+        let _ = r.state.open_space("space-work")
+        r.t.frame()
+        r.t.touch(2, px, py)
+        r.rest()
+        let work_after = family_ids(r.state.space_store.v.tabs_in_space("space-work"), fn(t) { t.id })
+        debug_assert(work_after == work_before, tag + ": releasing held close button after Space switch must not close Work tab: \{work_after.length()} vs \{work_before.length()}")
+        debug_assert(r.middle() == 3, tag + ": Work stays centered on tab 3, got \{r.middle()}")
+        // A fresh normal tap on Work's close button still closes Work's center tab.
+        let (wx, wy, ww, wh) = match r.at("Close tab 3") { Some(rect) => rect; None => panic(tag + ": missing Work Close tab 3") }
+        r.t.tap(wx + ww / 2.0, wy + wh / 2.0)
+        r.rest()
+        let work_closed = family_ids(r.state.space_store.v.tabs_in_space("space-work"), fn(t) { t.id })
+        debug_assert(work_closed == [work_before[0], work_before[1]], tag + ": subsequent fresh tap closes Work tab 3")
+        r.t.dispose()
+      }
+    }
+  }
+}
+
+test "deck: continuing horizontal drag moves after Space switch does not drift the new Space deck" {
+  for mode in [0, 1] {
+    // mode 0 = Phone 393x852, mode 1 = Duo 951x669 with vertical hinge + 270pt keyboard
+    for from_incognito in [false, true] {
+      let tag = (if mode == 1 { "duo" } else { "phone" }) + (if from_incognito { ", incognito->work" } else { ", design->work" })
+      let (w, h, drag_x, drag_y) = if mode == 1 { (951.0, 669.0, 160.0, 220.0) } else { (393.0, 852.0, 160.0, 420.0) }
+      let r = family_rig(w~, h~, pages=3, at=1)
+      if mode == 1 {
+        r.t.post(hostapi::system_channel, "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}")
+        r.keyboard(951.0, 669.0, 270.0)
+      }
+      let (work_rest_x, _, _, _) = match r.at("Tab 3, Field guide") { Some(rect) => rect; None => panic(tag + ": missing Work Tab 3 at rest") }
+      if from_incognito {
+        family_open(r.t, r.state, "https://private.example.com/p1", "Private 1", incognito=true)
+        family_open(r.t, r.state, "https://private.example.com/p2", "Private 2", incognito=true)
+        family_open(r.t, r.state, "https://private.example.com/p3", "Private 3", incognito=true)
+      } else {
+        let _ = r.state.open_space("space-design")
+        family_open(r.t, r.state, "https://design.example.com/d1", "Design 1")
+        family_open(r.t, r.state, "https://design.example.com/d2", "Design 2")
+        family_open(r.t, r.state, "https://design.example.com/d3", "Design 3")
+      }
+      r.state.select_shell_tab(1)
+      r.rest()
+      // Start an active horizontal drag in source Space.
+      r.t.touch(0, drag_x, drag_y)
+      for i in 1..=5 {
+        r.t.touch(1, drag_x + i.to_double() * 14.0, drag_y)
+        r.t.frame()
+      }
+      // Switch to Work mid-drag, then keep moving the same finger across multiple frames.
+      let _ = r.state.open_space("space-work")
+      r.t.frame()
+      for i in 6..=14 {
+        r.t.touch(1, drag_x + i.to_double() * 18.0, drag_y)
+        r.t.frame()
+        let (cur_x, _, _, _) = match r.at("Tab 3, Field guide") { Some(rect) => rect; None => panic(tag + ": missing Work Tab 3 during stale Move \{i}") }
+        debug_assert((cur_x - work_rest_x).abs() <= 1.5, tag + ": stale Move \{i} drifted Work Tab 3 x=\{cur_x} vs rest=\{work_rest_x}")
+      }
+      r.t.touch(2, drag_x + 14.0 * 18.0, drag_y)
+      r.rest()
+      let (after_x, _, _, _) = match r.at("Tab 3, Field guide") { Some(rect) => rect; None => panic(tag + ": missing Work Tab 3 after stale Up") }
+      debug_assert(r.middle() == 3 && (after_x - work_rest_x).abs() <= 1.0, tag + ": Work must remain centered on Tab 3 after stale drag release: middle=\{r.middle()}, x=\{after_x} vs \{work_rest_x}")
+      // A brand-new horizontal drag after release must still turn Work from card 3 to card 2.
+      let fresh_dx = if mode == 1 { 95.0 } else { 160.0 }
+      r.go("drag \{drag_x} \{drag_y} \{fresh_dx} 0 360\nwait 900")
+      debug_assert(r.middle() == 2, tag + ": fresh horizontal drag in Work after stale drag release must turn to card 2, got \{r.middle()}")
+      r.t.dispose()
+    }
+  }
+}
