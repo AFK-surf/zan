@@ -300,6 +300,66 @@ void TestExplicitAllOffScopesAndValidation() {
   CHECK(zan::ShouldBlockUploadForProfile(cfg_new, "Default"));
 }
 
+void TestLoopbackKeyringPathResolution() {
+  // 1. Legacy single-profile mode (install_dir empty): ALWAYS per-profile file.
+  {
+    zan::SyncInstallArgs single{};
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "login", "default", single, /*install_exists=*/true,
+              /*primary_exists=*/true, /*profile_exists=*/true) ==
+          "loopback-keyring-default.json");
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "sync", "profile-1", single, /*install_exists=*/true,
+              /*primary_exists=*/true, /*profile_exists=*/false) ==
+          "loopback-keyring-profile-1.json");
+  }
+
+  // 2. Multi-profile mode (install_dir non-empty): shared install keyring.
+  {
+    zan::SyncInstallArgs mp{"/tmp/udd", "p_1111222233334444", "default"};
+    // login always uses install keyring even when legacy keyring exists.
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "login", "default", mp, /*install_exists=*/false,
+              /*primary_exists=*/true, /*profile_exists=*/true) ==
+          "loopback-keyring-install.json");
+    // sync uses install keyring if it exists.
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "sync", "profile-1", mp, /*install_exists=*/true,
+              /*primary_exists=*/true, /*profile_exists=*/true) ==
+          "loopback-keyring-install.json");
+    // legacy migration fallback: reuse primary profile keyring for both Default
+    // and Profile 1 when install keyring does not exist yet.
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "sync", "profile-1", mp, /*install_exists=*/false,
+              /*primary_exists=*/true, /*profile_exists=*/false) ==
+          "loopback-keyring-default.json");
+    // Fallback to own profile keyring when neither install nor primary exists.
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "sync", "profile-1", mp, /*install_exists=*/false,
+              /*primary_exists=*/false, /*profile_exists=*/true) ==
+          "loopback-keyring-profile-1.json");
+    // None exist -> default to install keyring.
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "sync", "profile-1", mp, /*install_exists=*/false,
+              /*primary_exists=*/false, /*profile_exists=*/false) ==
+          "loopback-keyring-install.json");
+    // Invalid primary_profile_slug (path traversal) is ignored safely.
+    zan::SyncInstallArgs bad_primary{"/tmp/udd", "p_1111222233334444",
+                                     "../evil"};
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "sync", "profile-1", bad_primary, /*install_exists=*/false,
+              /*primary_exists=*/true, /*profile_exists=*/false) ==
+          "loopback-keyring-install.json");
+    // Empty primary_profile_slug must NOT default to "default" via
+    // ValidateSyncProfileId("").
+    zan::SyncInstallArgs empty_primary{"/tmp/udd", "p_1111222233334444", ""};
+    CHECK(zan::ResolveLoopbackKeyringFileName(
+              "sync", "profile-1", empty_primary, /*install_exists=*/false,
+              /*primary_exists=*/true, /*profile_exists=*/false) ==
+          "loopback-keyring-install.json");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -308,6 +368,7 @@ int main() {
   TestDualPauseFieldsSeparated();
   TestStrictMonotonicAuthGeneration();
   TestExplicitAllOffScopesAndValidation();
+  TestLoopbackKeyringPathResolution();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return EXIT_FAILURE;

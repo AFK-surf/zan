@@ -31,6 +31,7 @@ class ZanSyncInstallController {
   const InstallSyncConfig& config() const { return core_.config(); }
   bool hydrated() const { return core_.hydrated(); }
   bool has_pending_writes() const { return core_.has_pending_writes(); }
+  bool needs_helper_verification() const { return core_.needs_helper_verification(); }
   uint64_t effective_auth_generation() const { return core_.effective_auth_generation(); }
   ScanCompleteness scan_state() const { return core_.scan_state(); }
   SyncPrefs EffectiveSyncPrefs(std::string_view local_profile_dir) const;

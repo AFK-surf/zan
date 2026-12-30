@@ -51,7 +51,9 @@ struct LegacyRootScanResult {
   std::vector<std::string> legacy_root_slugs;
 };
 
-struct SyncInstallArgs { std::string install_dir, bucket_id; };
+struct SyncInstallArgs {
+  std::string install_dir, bucket_id, primary_profile_slug;
+};
 
 struct SyncHelperCommandInput {
   std::string_view subcommand, user_data_dir, profile_slug, scopes_csv;
@@ -268,6 +270,29 @@ inline BrowserWideSignOutPlan ApplyBrowserWideAccountSignOut(InstallSyncConfig& 
     if (!b.local_profile_dir.empty()) plan.affected_profile_dirs.push_back(b.local_profile_dir);
   }
   return plan;
+}
+
+inline std::string ResolveLoopbackKeyringFileName(
+    std::string_view subcommand,
+    std::string_view valid_profile,
+    const SyncInstallArgs& install_args,
+    bool install_keyring_exists,
+    bool primary_keyring_exists,
+    bool profile_keyring_exists) {
+  const std::string profile_name =
+      "loopback-keyring-" + std::string(valid_profile) + ".json";
+  if (install_args.install_dir.empty()) return profile_name;
+  const std::string install_name = "loopback-keyring-install.json";
+  if (install_keyring_exists || subcommand == "login") return install_name;
+  if (!install_args.primary_profile_slug.empty()) {
+    const std::string valid_primary =
+        ValidateSyncProfileId(install_args.primary_profile_slug);
+    if (!valid_primary.empty() && primary_keyring_exists) {
+      return "loopback-keyring-" + valid_primary + ".json";
+    }
+  }
+  if (profile_keyring_exists) return profile_name;
+  return install_name;
 }
 
 inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput& in) {

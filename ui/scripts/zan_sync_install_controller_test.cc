@@ -2616,6 +2616,339 @@ void TestMonotonicAuthGenerationLoginCommitAndMigrationMatrix() {
   }
 }
 
+void TestStaleLoginCommitRejectedAfterSameGenSignOut() {
+  auto make_snap = [](uint64_t gen, bool signed_out, std::string email) {
+    zan::HelperInstallStateSnapshot s;
+    s.valid = true;
+    s.auth_generation = gen;
+    s.signed_out = signed_out;
+    s.account_email = std::move(email);
+    return s;
+  };
+
+  // N8a-1: SignOutBrowserWide lands (gen=1, enabled=false, email="") and
+  // helper confirms signed_out=true at gen=1; stale SetSyncEnabled(true, 0)
+  // MUST be rejected with stale_generation and zero disk writes.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.migrated = true;
+    (void)c.HydrateFromGlobal(init, true);
+    const auto sid = c.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    (void)c.CompleteProfileScan(
+        *sid, 0, {zan::ProfileScanObservation{"Default", "", false}});
+    w.DrainAllOk();
+    (void)c.SignOutBrowserWide({});
+    w.DrainAllOk();
+    CHECK(c.config().auth_generation == 1 && !c.config().enabled &&
+          c.config().account_email.empty());
+    (void)c.ApplyHelperSnapshot(make_snap(1, true, ""));
+    w.DrainAllOk();
+    const uint64_t writes_before = c.persisted_write_count();
+    bool done_ok = true;
+    std::string done_err;
+    const auto dec = c.SetSyncEnabled(
+        true, 0,
+        [&](bool ok, std::string err) {
+          done_ok = ok;
+          done_err = std::move(err);
+        },
+        "alice@example.com");
+    CHECK(dec.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+    CHECK(dec.reason == "stale_generation");
+    CHECK(!done_ok && done_err == "stale_generation");
+    CHECK(!c.has_pending_writes() && c.persisted_write_count() == writes_before);
+    CHECK(!c.config().enabled && c.config().account_email.empty());
+  }
+
+  // N8a-2 (enqueue guard): Real same-generation SignOutBrowserWide(min=1) lands
+  // AFTER helper snapshot (gen=1, signed_out=false, email=alice) committed.
+  // Stale SetSyncEnabled(true, 0, alice) MUST be rejected immediately at
+  // enqueue with stale_generation (no pending write, enabled stays false).
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.migrated = true;
+    (void)c.HydrateFromGlobal(init, true);
+    const auto sid = c.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    (void)c.CompleteProfileScan(
+        *sid, 0, {zan::ProfileScanObservation{"Default", "", false}});
+    w.DrainAllOk();
+    (void)c.ApplyHelperSnapshot(make_snap(1, false, "alice@example.com"));
+    w.DrainAllOk();
+    CHECK(c.config().auth_generation == 1 &&
+          c.config().account_email == "alice@example.com");
+    (void)c.SignOutBrowserWide({}, /*min_target_gen=*/1);
+    w.DrainAllOk();
+    CHECK(c.config().auth_generation == 1 && !c.config().enabled &&
+          c.config().account_email.empty());
+    const uint64_t writes_before = c.persisted_write_count();
+    const auto dec = c.SetSyncEnabled(true, 0, {}, "alice@example.com");
+    CHECK(dec.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+    CHECK(dec.reason == "stale_generation");
+    CHECK(!c.has_pending_writes() && c.persisted_write_count() == writes_before);
+    CHECK(!c.config().enabled && c.config().account_email.empty());
+  }
+
+  // N8a-3 (dequeue guard): SetSyncEnabled(true, 0, alice) is enqueued while an
+  // in-flight write clears account_email at gen=1 (leaving committed helper
+  // snapshot at gen=1 active alice). On dequeue, `own_refresh_landed_ok` MUST
+  // still reject with stale_generation and keep enabled=false.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.migrated = true;
+    (void)c.HydrateFromGlobal(init, true);
+    const auto sid = c.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    (void)c.CompleteProfileScan(
+        *sid, 0, {zan::ProfileScanObservation{"Default", "", false}});
+    w.DrainAllOk();
+    (void)c.ApplyHelperSnapshot(make_snap(1, false, "alice@example.com"));
+    w.DrainAllOk();
+    // In-flight write clears account_email while keeping auth_generation==1.
+    c.EnqueueConfigCommit([](zan::InstallSyncConfig& cfg) {
+      cfg.account_email.clear();
+      cfg.enabled = false;
+      cfg.explicitly_disabled = true;
+      return true;
+    });
+    CHECK(c.has_pending_writes());
+    bool done_ok = true;
+    std::string done_err;
+    const auto dec = c.SetSyncEnabled(
+        true, 0,
+        [&](bool ok, std::string err) {
+          done_ok = ok;
+          done_err = std::move(err);
+        },
+        "alice@example.com");
+    CHECK(dec.kind == zan::InstallDecisionKind::kDeferWritePending);
+    w.DrainAllOk();
+    CHECK(!done_ok && done_err == "stale_generation");
+    CHECK(!c.config().enabled && c.config().account_email.empty());
+  }
+
+  // N8b: Normal login completion where helper refresh (gen=1, signed_out=false,
+  // email=alice) landed before SetSyncEnabled(true, 0, alice) MUST succeed and
+  // persist enabled=true, account_email=alice.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore c(w.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.migrated = true;
+    (void)c.HydrateFromGlobal(init, true);
+    const auto sid = c.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    (void)c.CompleteProfileScan(
+        *sid, 0, {zan::ProfileScanObservation{"Default", "", false}});
+    w.DrainAllOk();
+    (void)c.ApplyHelperSnapshot(make_snap(1, false, "alice@example.com"));
+    w.DrainAllOk();
+    bool done_ok = false;
+    const auto dec = c.SetSyncEnabled(
+        true, 0, [&](bool ok, std::string) { done_ok = ok; },
+        "alice@example.com");
+    CHECK(dec.kind == zan::InstallDecisionKind::kDeferWritePending);
+    w.DrainAllOk();
+    CHECK(done_ok);
+    CHECK(c.config().enabled && c.config().account_email == "alice@example.com");
+  }
+}
+
+void TestSecondaryProfileAccountInheritanceAndForeignBlock() {
+  // S5 (real InstallSyncControllerCore::ShouldBlockUpload):
+  // Signed-out profile with multi-profile enabled MUST resolve to kSignOut
+  // (never kPauseBlocked / install_paused=true), even though ShouldBlockUpload
+  // returns true while !cfg.enabled; after login completes with drain swallowed
+  // during kLoginCommitting, re-evaluating ShouldBlockUpload yields unpaused
+  // and scheduler arms promptly.
+  {
+    AsyncGlobalWriter w;
+    zan::InstallSyncControllerCore ctrl(w.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = false;
+    init.migrated = true;
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    (void)ctrl.CompleteProfileScan(
+        *sid, 0,
+        {zan::ProfileScanObservation{"Default", "", false},
+         zan::ProfileScanObservation{"Profile 1", "", false}});
+    w.DrainAllOk();
+
+    // Signed-out state: real ShouldBlockUpload() is true because !cfg.enabled.
+    const bool real_block_before = ctrl.ShouldBlockUpload("Default", "");
+    CHECK(real_block_before);
+    const auto eff_before = ctrl.EffectiveSyncPrefs("Default");
+    CHECK(!eff_before.enabled);
+    const auto on_load_out = zan::ResolveLocalProfileAccountOnLoad(
+        /*multi_profile_enabled=*/true, eff_before.enabled, ctrl.hydrated(),
+        ctrl.config(), real_block_before, "", "signed_out");
+    CHECK(on_load_out.action == zan::LocalProfileAccountAction::kSignOut);
+
+    // Login completes -> SetSyncEnabled(true, 0, alice) commits; even if drain
+    // notification was swallowed during kLoginCommitting, re-evaluating real
+    // ShouldBlockUpload() yields false so install_paused_ is cleared and
+    // scheduler arms immediately.
+    (void)ctrl.SetSyncEnabled(true, 0, {}, "alice@example.com");
+    w.DrainAllOk();
+    const bool real_block_after =
+        ctrl.ShouldBlockUpload("Default", "alice@example.com");
+    CHECK(!real_block_after);
+
+    // Secondary Profile 1 without status.json inherits alice@example.com.
+    const auto eff_p1 = ctrl.EffectiveSyncPrefs("Profile 1");
+    CHECK(eff_p1.enabled);
+    const auto p1 = zan::ResolveLocalProfileAccountOnLoad(
+        /*multi_profile_enabled=*/true, eff_p1.enabled, ctrl.hydrated(),
+        ctrl.config(), ctrl.ShouldBlockUpload("Profile 1", ""), "",
+        "signed_out");
+    CHECK(p1.action == zan::LocalProfileAccountAction::kActivate);
+    CHECK(p1.inherited_from_install);
+    CHECK(p1.resolved_account_email == "alice@example.com");
+    CHECK(p1.resolved_state == "synced");
+
+    // Foreign Profile 2 (bob@example.com) is blocked by real ShouldBlockUpload
+    // and NEVER inherits alice@example.com.
+    const bool real_block_p2 =
+        ctrl.ShouldBlockUpload("Profile 2", "bob@example.com");
+    CHECK(real_block_p2);
+    const auto p2 = zan::ResolveLocalProfileAccountOnLoad(
+        /*multi_profile_enabled=*/true, eff_p1.enabled, ctrl.hydrated(),
+        ctrl.config(), real_block_p2, "bob@example.com", "synced");
+    CHECK(p2.action == zan::LocalProfileAccountAction::kPauseBlocked);
+    CHECK(!p2.inherited_from_install);
+    CHECK(p2.resolved_account_email == "bob@example.com");
+
+    // Browser-wide sign-out -> Profile 1 resolves to kSignOut.
+    (void)ctrl.SignOutBrowserWide({});
+    w.DrainAllOk();
+    const auto eff_out = ctrl.EffectiveSyncPrefs("Profile 1");
+    CHECK(!eff_out.enabled);
+    const auto p1_out = zan::ResolveLocalProfileAccountOnLoad(
+        /*multi_profile_enabled=*/true, eff_out.enabled, ctrl.hydrated(),
+        ctrl.config(), ctrl.ShouldBlockUpload("Profile 1", ""), "",
+        "signed_out");
+    CHECK(p1_out.action == zan::LocalProfileAccountAction::kSignOut);
+    CHECK(p1_out.resolved_account_email.empty());
+  }
+}
+
+void TestTransientInstallDeferralRecoveryAndZeroSpinGuard() {
+  AsyncGlobalWriter w;
+  zan::InstallSyncControllerCore c(w.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.migrated = true;
+  init.account_email = "alice@example.com";
+  (void)c.HydrateFromGlobal(init, true);
+  const auto sid = c.BeginProfileScan({"Default", "Profile 1"});
+  CHECK(sid.has_value());
+  (void)c.CompleteProfileScan(
+      *sid, 0,
+      {zan::ProfileScanObservation{"Default", "alice@example.com", false},
+       zan::ProfileScanObservation{"Profile 1", "", false}});
+  w.DrainAllOk();
+
+  zan::SyncScheduler sched;
+  int64_t now = 500000;
+  sched.OnSessionActivated(now, /*schedule_startup_pull=*/false);
+  // Steady-state foreground poll becomes due at +60s.
+  now += zan::kSyncForegroundPollMs;
+  CHECK(sched.PollDue(now) == zan::SyncTriggerReason::kForegroundPoll);
+  const uint64_t ep1 = sched.OnSyncStarted();
+
+  // First sync triggers async bucket bind -> kDeferWritePending.
+  const auto d1 = c.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_1122334455667788", "alice@example.com");
+  CHECK(d1.kind == zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(zan::IsTransientInstallDeferral(d1));
+  int consecutive_deferrals = 1;
+  const auto act1 = zan::DecideTransientInstallDeferralAction(
+      consecutive_deferrals, c.has_pending_writes(),
+      c.needs_helper_verification(), c.scan_state());
+  CHECK(act1 ==
+        zan::TransientInstallDeferralAction::kDeferUntilControllerChanged);
+  CHECK(sched.CancelInFlightSync(ep1));
+  CHECK(sched.consecutive_failures() == 0);
+  CHECK(!sched.backoff_until_ms().has_value());
+  bool defer_retry_pending = true;
+
+  // ArmTimer guard: even though steady-state poll is still due at `now`
+  // (delay=0), `defer_retry_pending` suppresses immediate 0ms re-entry so the
+  // 3-retry budget is NOT burned before WriteGlobal finishes.
+  CHECK(sched.NextDueMs(now).has_value() && *sched.NextDueMs(now) <= now);
+  CHECK(!zan::ShouldResumeDeferredInstallSync(
+      defer_retry_pending, c.has_pending_writes(),
+      c.needs_helper_verification(), c.scan_state(), /*eff_enabled=*/true,
+      /*can_export=*/true, sched.is_signed_in(), /*busy=*/false,
+      /*install_paused=*/false));
+
+  // WriteGlobal finishes 10ms later -> controller drains -> resume promptly!
+  now += 10;
+  w.DrainAllOk();
+  CHECK(zan::ShouldResumeDeferredInstallSync(
+      defer_retry_pending, c.has_pending_writes(),
+      c.needs_helper_verification(), c.scan_state(), /*eff_enabled=*/true,
+      /*can_export=*/true, sched.is_signed_in(), /*busy=*/false,
+      /*install_paused=*/false));
+  defer_retry_pending = false;
+  sched.ScheduleImmediateRetry(now, zan::kInstallDeferralImmediateRetryDelayMs);
+  const auto due2 = sched.NextDueEntry(now);
+  CHECK(due2.has_value());
+  CHECK(due2->due_ms <= now + zan::kInstallDeferralImmediateRetryDelayMs);
+  CHECK(sched.consecutive_failures() == 0);
+
+  // Within <=50ms sync fires and immediately resolves bound bucket.
+  now += zan::kInstallDeferralImmediateRetryDelayMs;
+  CHECK(sched.PollDue(now).has_value());
+  const uint64_t ep2 = sched.OnSyncStarted();
+  const auto d2 = c.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_9999999999999999", "alice@example.com");
+  CHECK(d2.kind == zan::InstallDecisionKind::kAccept && d2.allow_upload &&
+        d2.bucket_id == "p_1122334455667788");
+  CHECK(sched.OnSyncSuccess(ep2, now + 20));
+
+  // Rare race: deferral returned when queue already drained & scan complete
+  // -> kRetryImmediately (not stuck waiting for another change event).
+  CHECK(zan::DecideTransientInstallDeferralAction(
+            1, /*has_pending_writes=*/false,
+            /*needs_helper_verification=*/false,
+            zan::ScanCompleteness::kComplete) ==
+        zan::TransientInstallDeferralAction::kRetryImmediately);
+
+  // Defensive liveness: if no write, refresh, or scan is in progress
+  // (`kNotStarted`), fall back to bounded backoff instead of hanging forever.
+  CHECK(zan::DecideTransientInstallDeferralAction(
+            1, /*has_pending_writes=*/false,
+            /*needs_helper_verification=*/false,
+            zan::ScanCompleteness::kNotStarted) ==
+        zan::TransientInstallDeferralAction::kFallbackBackoff);
+
+  // >3 consecutive deferrals without progress -> fall back to 30s backoff.
+  CHECK(zan::DecideTransientInstallDeferralAction(
+            4, /*has_pending_writes=*/true,
+            /*needs_helper_verification=*/false,
+            zan::ScanCompleteness::kComplete) ==
+        zan::TransientInstallDeferralAction::kFallbackBackoff);
+  const uint64_t ep3 = sched.OnSyncStarted();
+  CHECK(sched.OnSyncFailure(ep3, now + 100, false, false));
+  CHECK(sched.consecutive_failures() == 1);
+  CHECK(sched.NextDueMs(now + 100) == now + 100 + zan::kSyncBackoffStep1Ms);
+}
+
 }  // namespace
 
 int main() {
@@ -2647,6 +2980,9 @@ int main() {
   TestLoginEmailBindingAndAccountMismatchRejection();
   TestLateSignOutDoesNotWipeNewerLoginB();
   TestMonotonicAuthGenerationLoginCommitAndMigrationMatrix();
+  TestStaleLoginCommitRejectedAfterSameGenSignOut();
+  TestSecondaryProfileAccountInheritanceAndForeignBlock();
+  TestTransientInstallDeferralRecoveryAndZeroSpinGuard();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return EXIT_FAILURE;
