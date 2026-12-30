@@ -664,6 +664,17 @@ constexpr bool LittleZanActivatedByLink(double link_ms_after_active) {
          link_ms_after_active <= kLittleZanActivationMs;
 }
 
+// When Little Zan opened alone over another app (leaving Zan's other windows
+// behind that app), closing it yields activation back to that app so AppKit
+// does not pull Zan's main browser window to the front over it.
+inline constexpr double kLittleZanReturnTimeoutMs = 150;
+constexpr bool LittleZanShouldReturnToOrigin(bool has_origin,
+                                             bool app_active,
+                                             bool has_other_little_zan,
+                                             bool released) {
+  return has_origin && app_active && !has_other_little_zan && !released;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_LITTLE_ZAN_POLICY_H_

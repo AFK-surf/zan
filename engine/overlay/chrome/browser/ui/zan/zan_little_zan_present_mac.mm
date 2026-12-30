@@ -172,7 +172,7 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
     _ticker = frames;
   }
   [NSNotificationCenter.defaultCenter addObserver:self
-                                         selector:@selector(stop)
+                                         selector:@selector(windowWillClose)
                                              name:NSWindowWillCloseNotification
                                            object:window];
   // A screen that gives no frames (asleep, or none) must not leave the window
@@ -195,9 +195,9 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
                                         _link.x, _link.y));
     if (ms >= zan::kLittleZanShrinkMs) {
       // (it stays gone until the window closes)
-      [self stop];
       void (^done)() = _done;
       _done = nil;
+      [self stop];
       if (done) {
         done();
       }
@@ -212,6 +212,10 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
 - (void)end {
   _began -= 3600;
   [self step];
+}
+- (void)windowWillClose {
+  [self stop];
+  _done = nil;
 }
 - (void)stop {
   // (either kind stops on the same message)
@@ -295,6 +299,17 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
 }
 @end
 
+// Tracks the external app that Little Zan opened over so closing Little Zan
+// returns activation to it instead of letting AppKit pull Zan's main window
+// to the front over it.
+@interface ZanLittleReturn : NSObject
+@property(nonatomic) pid_t originPid;
+@property(nonatomic) BOOL armed;
+@property(nonatomic) BOOL released;
+- (instancetype)initWithWindow:(NSWindow*)window originPid:(pid_t)pid;
+- (void)disarm;
+@end
+
 // A link another app opens makes Zan the active app, and the system brings
 // every window of an app it makes active to the front. Zan's other windows go
 // back behind the window of that app, so Little Zan alone comes up over it.
@@ -305,22 +320,38 @@ bool Draw(NSWindow* window, const zan::LittleZanZoom& at) {
 namespace {
 
 char kLittleFrontKey;
+char kLittleReturnKey;
 
-// When Zan last became the active app, and the window a link opened just
-// before it did (the link and the activation come in either order). In
+NSHashTable<NSWindow*>* LiveLittleZanWindows() {
+  static NSHashTable<NSWindow*>* windows = [NSHashTable weakObjectsHashTable];
+  return windows;
+}
+
+// When Zan last became the active app, and windows a link opened just before
+// it did (the link and the activation come in either order). In
 // NSProcessInfo.systemUptime.
 NSTimeInterval g_active_since = -3600;
-__weak NSWindow* g_opened = nil;
-NSTimeInterval g_opened_at = 0;
+pid_t g_pending_origin_pid = 0;
+NSTimeInterval g_pending_origin_at = -3600;
+bool g_pending_origin_from_workspace = false;
 
-// Orders every other window of the app that lies over the frontmost window of
-// another app behind that window, in the order they are in.
-void PutOthersBack(NSWindow* window) {
+NSMapTable<NSWindow*, NSNumber*>* PendingOpenedWindows() {
+  static NSMapTable<NSWindow*, NSNumber*>* pending =
+      [NSMapTable weakToStrongObjectsMapTable];
+  return pending;
+}
+
+// Orders every other non-Little-Zan window of the app that lies over the
+// frontmost window of another app behind that window, in the order they are in.
+// Returns that other app's PID, or 0 if none was found.
+pid_t PutOthersBack(NSWindow* window) {
+  NSHashTable<NSWindow*>* live = LiveLittleZanWindows();
   NSArray* on_screen = CFBridgingRelease(CGWindowListCopyWindowInfo(
       kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
       kCGNullWindowID));
   NSMutableArray<NSWindow*>* raised = [NSMutableArray array];
   NSInteger other = 0;
+  pid_t other_pid = 0;
   // (front to back)
   for (NSDictionary* info in on_screen) {
     CGRect bounds = CGRectZero;
@@ -335,36 +366,335 @@ void PutOthersBack(NSWindow* window) {
     }
     const NSInteger number =
         [info[(__bridge id)kCGWindowNumber] integerValue];
-    if ([info[(__bridge id)kCGWindowOwnerPID] integerValue] != getpid()) {
+    const pid_t pid =
+        static_cast<pid_t>([info[(__bridge id)kCGWindowOwnerPID] intValue]);
+    if (pid != getpid()) {
       other = number;
+      other_pid = pid;
       break;
     }
     NSWindow* own = [NSApp windowWithWindowNumber:number];
-    // (a child window goes with its parent)
-    if (own && own != window && !own.parentWindow) {
+    // (a child window goes with its parent; never push another live Little Zan
+    // window behind the origin app when a batch opens multiple links at once)
+    if (own && own != window && !own.parentWindow &&
+        ![live containsObject:own]) {
       [raised addObject:own];
     }
   }
   if (!other) {
-    return;
+    return 0;
   }
   for (NSWindow* own in raised.reverseObjectEnumerator) {
     [own orderWindow:NSWindowBelow relativeTo:other];
   }
+  return other_pid;
 }
 
-void PutOthersBackSoon(NSWindow* window) {
+bool OtherLittleZanAbove(NSWindow* closing, pid_t origin_pid) {
+  NSHashTable<NSWindow*>* live = LiveLittleZanWindows();
+  if (live.count <= 1) {
+    return false;
+  }
+  NSArray* on_screen = CFBridgingRelease(CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID));
+  for (NSDictionary* info in on_screen) {
+    CGRect bounds = CGRectZero;
+    CGRectMakeWithDictionaryRepresentation(
+        (__bridge CFDictionaryRef)info[(__bridge id)kCGWindowBounds], &bounds);
+    if ([info[(__bridge id)kCGWindowLayer] integerValue] != 0 ||
+        [info[(__bridge id)kCGWindowAlpha] doubleValue] <= 0 ||
+        bounds.size.width < 64 || bounds.size.height < 64) {
+      continue;
+    }
+    const pid_t pid =
+        static_cast<pid_t>([info[(__bridge id)kCGWindowOwnerPID] intValue]);
+    if (pid == origin_pid) {
+      return false;
+    }
+    if (pid != getpid()) {
+      continue;
+    }
+    const NSInteger number =
+        [info[(__bridge id)kCGWindowNumber] integerValue];
+    NSWindow* own = [NSApp windowWithWindowNumber:number];
+    if (own && own != closing && [live containsObject:own] && own.visible &&
+        !own.miniaturized) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasFreshPendingOrigin(NSTimeInterval now) {
+  // Allow up to kLittleZanFrontHoldMs between PrepareLittleZanExternalOpen and
+  // PresentLittleZan in case WebContents/Widget init crosses the 1s activation
+  // window.
+  return g_pending_origin_pid > 0 && g_pending_origin_pid != getpid() &&
+         (now - g_pending_origin_at) * 1000 >= 0 &&
+         (now - g_pending_origin_at) * 1000 <= zan::kLittleZanFrontHoldMs;
+}
+
+void RecordOrigin(NSWindow* window, pid_t other_pid, BOOL arm) {
+  if (!window) {
+    return;
+  }
+  ZanLittleReturn* existing =
+      objc_getAssociatedObject(window, &kLittleReturnKey);
+  if (existing && existing.released) {
+    // Once explicitly released (Promote, OAuth popup, or user switched to a
+    // Zan window), never re-arm or recreate from a queued async pass.
+    return;
+  }
+  const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+  const bool has_pending = HasFreshPendingOrigin(now);
+  pid_t pid = 0;
+  if (has_pending && g_pending_origin_from_workspace) {
+    // When Prepare captured NSWorkspace.frontmostApplication before Zan
+    // became active, prefer it even if that app is a floating panel.
+    pid = g_pending_origin_pid;
+  } else if (other_pid > 0 && other_pid != getpid()) {
+    pid = other_pid;
+  } else if (has_pending) {
+    pid = g_pending_origin_pid;
+  }
+  if (existing) {
+    if (existing.originPid <= 0 && pid > 0 && pid != getpid()) {
+      existing.originPid = pid;
+    }
+    if (arm) {
+      existing.armed = YES;
+    }
+    return;
+  }
+  if (pid <= 0 || pid == getpid()) {
+    return;
+  }
+  ZanLittleReturn* ret = [[ZanLittleReturn alloc] initWithWindow:window
+                                                       originPid:pid];
+  ret.armed = arm;
+  objc_setAssociatedObject(window, &kLittleReturnKey, ret,
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+void ApplyAlone(NSWindow* window) {
+  if (!window) {
+    return;
+  }
+  // Push other Zan windows behind the origin app synchronously right now so
+  // they do not flash over it while waiting for the next runloop turn.
+  const pid_t sync_pid = PutOthersBack(window);
+  RecordOrigin(window, sync_pid, /*arm=*/NO);
+  g_pending_origin_pid = 0;
+  g_pending_origin_from_workspace = false;
   __weak NSWindow* weak = window;
-  // (the system is still ordering the app's windows in, and Little Zan itself)
+  // Belt-and-suspenders pass in case the system finishes ordering the app's
+  // windows asynchronously on the next turn.
   dispatch_async(dispatch_get_main_queue(), ^{
     NSWindow* strong = weak;
-    if (strong.visible && !strong.miniaturized) {
-      PutOthersBack(strong);
+    if (!strong || !strong.visible || strong.miniaturized) {
+      return;
     }
+    ZanLittleReturn* existing =
+        objc_getAssociatedObject(strong, &kLittleReturnKey);
+    if (existing && existing.released) {
+      return;
+    }
+    const pid_t async_pid = PutOthersBack(strong);
+    RecordOrigin(strong, async_pid, /*arm=*/YES);
   });
 }
 
+NSRunningApplication* ResolveOriginAppToReturn(NSWindow* window) {
+  ZanLittleReturn* ret = objc_getAssociatedObject(window, &kLittleReturnKey);
+  if (!ret) {
+    return nil;
+  }
+  const pid_t origin_pid = ret.originPid;
+  NSRunningApplication* origin_app =
+      origin_pid > 0 ? [NSRunningApplication
+                           runningApplicationWithProcessIdentifier:origin_pid]
+                     : nil;
+  const bool has_origin = origin_app != nil && !origin_app.terminated;
+  const bool has_other_lz =
+      has_origin && OtherLittleZanAbove(window, origin_pid);
+  if (!zan::LittleZanShouldReturnToOrigin(has_origin, NSApp.active,
+                                          has_other_lz, ret.released)) {
+    return nil;
+  }
+  return origin_app;
+}
+
+void FinishDismiss(NSWindow* window, void (^done)()) {
+  if (!done) {
+    return;
+  }
+  NSRunningApplication* origin_app = ResolveOriginAppToReturn(window);
+  ZanLittleReturn* ret = objc_getAssociatedObject(window, &kLittleReturnKey);
+  [ret disarm];
+  objc_setAssociatedObject(window, &kLittleReturnKey, nil,
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if (!origin_app) {
+    done();
+    return;
+  }
+  // Keep Little Zan unseen and click-through while cooperatively yielding
+  // activation to the origin app. Once NSApp resigns active, -[NSWindow close]
+  // will not promote Zan's main browser window to the front over it.
+  window.alphaValue = 0;
+  window.ignoresMouseEvents = YES;
+  __weak NSWindow* weak_window = window;
+  __block void (^pending)() = [done copy];
+  __block id resign_observer = nil;
+  __block id main_observer = nil;
+  __block BOOL user_chose_zan = NO;
+  void (^complete)(BOOL) = ^(BOOL timed_out) {
+    if (!pending) {
+      return;
+    }
+    void (^cb)() = pending;
+    pending = nil;
+    if (resign_observer) {
+      [NSNotificationCenter.defaultCenter removeObserver:resign_observer];
+      resign_observer = nil;
+    }
+    if (main_observer) {
+      [NSNotificationCenter.defaultCenter removeObserver:main_observer];
+      main_observer = nil;
+    }
+    NSWindow* closing = weak_window;
+    if (timed_out && !user_chose_zan && NSApp.active && closing) {
+      // Bind the fallback to the actual -[NSWindow close] rather than a blind
+      // dispatch_async that could race with LittleZan::OnShrunk's PostTask,
+      // and cancel it if the user selects another Zan window before close.
+      __block id close_observer = nil;
+      __block id late_main_observer = nil;
+      __block BOOL late_user_chose = NO;
+      void (^cleanup_late)() = ^{
+        if (close_observer) {
+          [NSNotificationCenter.defaultCenter removeObserver:close_observer];
+          close_observer = nil;
+        }
+        if (late_main_observer) {
+          [NSNotificationCenter.defaultCenter
+              removeObserver:late_main_observer];
+          late_main_observer = nil;
+        }
+      };
+      late_main_observer = [NSNotificationCenter.defaultCenter
+          addObserverForName:NSWindowDidBecomeMainNotification
+                      object:nil
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(NSNotification* note) {
+                    NSWindow* front = note.object;
+                    if (front && front != closing &&
+                        front.canBecomeMainWindow &&
+                        ![LiveLittleZanWindows() containsObject:front]) {
+                      late_user_chose = YES;
+                      cleanup_late();
+                    }
+                  }];
+      close_observer = [NSNotificationCenter.defaultCenter
+          addObserverForName:NSWindowWillCloseNotification
+                      object:closing
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(NSNotification*) {
+                    const BOOL should_push = !late_user_chose && NSApp.active;
+                    cleanup_late();
+                    if (should_push) {
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                        if (NSApp.active) {
+                          PutOthersBack(nil);
+                        }
+                      });
+                    }
+                  }];
+    }
+    cb();
+  };
+  resign_observer = [NSNotificationCenter.defaultCenter
+      addObserverForName:NSApplicationDidResignActiveNotification
+                  object:nil
+                   queue:NSOperationQueue.mainQueue
+              usingBlock:^(NSNotification*) {
+                complete(NO);
+              }];
+  main_observer = [NSNotificationCenter.defaultCenter
+      addObserverForName:NSWindowDidBecomeMainNotification
+                  object:nil
+                   queue:NSOperationQueue.mainQueue
+              usingBlock:^(NSNotification* note) {
+                NSWindow* front = note.object;
+                NSWindow* closing = weak_window;
+                if (front && front != closing && front.parentWindow != closing &&
+                    front.sheetParent != closing &&
+                    front.canBecomeMainWindow &&
+                    ![LiveLittleZanWindows() containsObject:front]) {
+                  // The user explicitly focused a Zan window during the
+                  // handoff window: stay in Zan and close immediately.
+                  user_chose_zan = YES;
+                  complete(NO);
+                }
+              }];
+  if (@available(macOS 14.0, *)) {
+    [NSApp yieldActivationToApplication:origin_app];
+    [origin_app activateWithOptions:0];
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [origin_app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+  }
+  dispatch_after(
+      dispatch_time(DISPATCH_TIME_NOW,
+                    static_cast<int64_t>(zan::kLittleZanReturnTimeoutMs *
+                                         NSEC_PER_MSEC)),
+      dispatch_get_main_queue(), ^{
+        complete(YES);
+      });
+}
+
 }  // namespace
+
+@implementation ZanLittleReturn {
+  __weak NSWindow* _window;
+}
+- (instancetype)initWithWindow:(NSWindow*)window originPid:(pid_t)pid {
+  if ((self = [super init])) {
+    _window = window;
+    _originPid = pid;
+    [NSNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(otherBecameMain:)
+               name:NSWindowDidBecomeMainNotification
+             object:nil];
+  }
+  return self;
+}
+- (void)otherBecameMain:(NSNotification*)note {
+  if (!_armed || _released) {
+    return;
+  }
+  NSWindow* window = _window;
+  NSWindow* front = note.object;
+  if (!window || !front || front == window || front.parentWindow == window ||
+      front.sheetParent == window || !front.canBecomeMainWindow ||
+      [LiveLittleZanWindows() containsObject:front]) {
+    return;
+  }
+  // The person explicitly focused another Zan window: stay in Zan on close.
+  [self disarm];
+}
+- (void)disarm {
+  _released = YES;
+  _originPid = 0;
+  _window = nil;
+  [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (void)dealloc {
+  [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+@end
 
 @implementation ZanLittleAlone
 // From the start of the process: the first link must know when Zan became the
@@ -376,29 +706,76 @@ void PutOthersBackSoon(NSWindow* window) {
                    queue:nil
               usingBlock:^(NSNotification*) {
                 g_active_since = NSProcessInfo.processInfo.systemUptime;
-                NSWindow* opened = g_opened;
-                g_opened = nil;
-                if (opened &&
-                    zan::LittleZanActivatedByLink(
-                        (g_opened_at - g_active_since) * 1000)) {
-                  PutOthersBackSoon(opened);
+                NSMapTable<NSWindow*, NSNumber*>* pending =
+                    PendingOpenedWindows();
+                NSMutableArray<NSWindow*>* ready = [NSMutableArray array];
+                for (NSWindow* opened in pending) {
+                  NSNumber* opened_at = [pending objectForKey:opened];
+                  if (opened_at &&
+                      zan::LittleZanActivatedByLink(
+                          (opened_at.doubleValue - g_active_since) * 1000)) {
+                    [ready addObject:opened];
+                  }
+                }
+                [pending removeAllObjects];
+                for (NSWindow* opened in ready) {
+                  ApplyAlone(opened);
                 }
               }];
 }
 + (void)keep:(NSWindow*)window {
   const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
   if (!NSApp.active) {
-    g_opened = window;
-    g_opened_at = now;
-  } else if (zan::LittleZanActivatedByLink((now - g_active_since) * 1000)) {
-    PutOthersBackSoon(window);
+    [PendingOpenedWindows() setObject:@(now) forKey:window];
+  } else if (zan::LittleZanActivatedByLink((now - g_active_since) * 1000) ||
+             HasFreshPendingOrigin(now)) {
+    ApplyAlone(window);
   }
 }
 @end
 
 namespace zan {
 
+void PrepareLittleZanExternalOpenWindow() {
+  const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+  bool has_other_visible = false;
+  for (NSWindow* other in NSApp.windows) {
+    if (other.visible && other.canBecomeMainWindow) {
+      has_other_visible = true;
+      break;
+    }
+  }
+  if (!has_other_visible) {
+    return;
+  }
+  if (!NSApp.active) {
+    NSRunningApplication* front =
+        NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front && front.processIdentifier != getpid()) {
+      g_pending_origin_pid = front.processIdentifier;
+      g_pending_origin_at = now;
+      g_pending_origin_from_workspace = true;
+    }
+    return;
+  }
+  if (zan::LittleZanActivatedByLink((now - g_active_since) * 1000)) {
+    const pid_t other_pid = PutOthersBack(nil);
+    if (other_pid > 0 && other_pid != getpid()) {
+      g_pending_origin_pid = other_pid;
+      g_pending_origin_at = now;
+      g_pending_origin_from_workspace = false;
+    }
+  }
+}
+
+void RegisterLittleZanWindow(NSWindow* window) {
+  if (window) {
+    [LiveLittleZanWindows() addObject:window];
+  }
+}
+
 void PresentLittleZanWindow(NSWindow* window, bool from_outside) {
+  RegisterLittleZanWindow(window);
   ZanLittleMotion* motion = MotionOf(window);
   motion.link = NSEvent.mouseLocation;
   if (window.visible && window.alphaValue > 0) {
@@ -429,18 +806,39 @@ void ReleaseLittleZanFrontWindow(NSWindow* window) {
   [front releaseHold];
   objc_setAssociatedObject(window, &kLittleFrontKey, nil,
                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  ZanLittleReturn* ret = objc_getAssociatedObject(window, &kLittleReturnKey);
+  if (!ret) {
+    ret = [[ZanLittleReturn alloc] initWithWindow:window originPid:0];
+    objc_setAssociatedObject(window, &kLittleReturnKey, ret,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  [ret disarm];
 }
 
 bool DismissLittleZanWindow(NSWindow* window, void (^done)()) {
   ZanLittleMotion* motion = MotionOf(window);
-  if (ReduceMotion() || motion.shrinking || !window.visible ||
-      (window.alphaValue <= 0 && !motion.zooming) || window.miniaturized ||
+  if (motion.shrinking || !window.visible || window.miniaturized ||
       (window.styleMask & NSWindowStyleMaskFullScreen)) {
     return false;
   }
+  if (ReduceMotion() || (window.alphaValue <= 0 && !motion.zooming)) {
+    if (!ResolveOriginAppToReturn(window)) {
+      return false;
+    }
+    window.ignoresMouseEvents = YES;
+    FinishDismiss(window, done);
+    return true;
+  }
   // Nothing in it answers the pointer any more.
   window.ignoresMouseEvents = YES;
-  [motion shrink:window done:done];
+  __weak NSWindow* weak_window = window;
+  [motion shrink:window
+            done:^{
+              NSWindow* strong_window = weak_window;
+              if (strong_window) {
+                FinishDismiss(strong_window, done);
+              }
+            }];
   return true;
 }
 
