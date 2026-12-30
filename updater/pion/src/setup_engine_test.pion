@@ -1,7 +1,10 @@
+import "base64"
+import "crypto"
 import "fs"
 import "fs_ops"
 import "ioerr"
 import "os"
+import "proc"
 import "rand"
 import "tar"
 import "win_ops"
@@ -28,7 +31,7 @@ fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log :
   }
   SetupEngine::{
     idle_wait_ms: SETUP_IDLE_WAIT_MS, mutex_wait_ms: SETUP_MUTEX_WAIT_MS,
-    root, machine, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
+    root, machine, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 }, failure_locked: false,
     retire: fn() -> Result[Unit, String] { Ok(()) },
     open_shell: fn(_engine : SetupEngine) -> Result[SetupShell, String] { Ok(SetupShell::{
       registry,
@@ -602,4 +605,664 @@ test "setup_remove retries transient locks, accepts mid-retry disappearance, fai
   debug_assert(win_regular(w, path_join(root, "Uninstall.exe")), "Uninstall.exe remains for retry")
 
   let _ = fs::remove_all(w, tmp)
+}
+
+struct InstallTreeEntry {
+  rel : String
+  kind : String
+  bytes : Bytes
+}
+
+fn snapshot_install_tree_walk(w : World, base : String, prefix : String, out : Array[InstallTreeEntry]) -> Result[Unit, String] {
+  let dir = if prefix == "" { base } else { path_join(base, prefix) }
+  let entries = io_result(fs::read_dir(w, dir))?
+  for entry in entries {
+    let rel = if prefix == "" { entry.name } else { prefix + "/" + entry.name }
+    let full = path_join(base, rel)
+    let info = io_result(fs::lstat(w, full))?
+    if info.reparse_tag != 0 {
+      out.push(InstallTreeEntry::{ rel, kind: "reparse:" + info.reparse_tag.to_string(), bytes: Bytes::new(0) })
+    } else if info.kind is fs::FileKind::Dir {
+      out.push(InstallTreeEntry::{ rel, kind: "dir", bytes: Bytes::new(0) })
+      snapshot_install_tree_walk(w, base, rel, out)?
+    } else if info.kind is fs::FileKind::File {
+      let data = io_result(fs::read_file(w, full))?
+      out.push(InstallTreeEntry::{ rel, kind: "file", bytes: data })
+    } else {
+      out.push(InstallTreeEntry::{ rel, kind: "other", bytes: Bytes::new(0) })
+    }
+  }
+  Ok(())
+}
+
+fn snapshot_install_tree(w : World, root : String) -> Result[Array[InstallTreeEntry], String] {
+  let out : Array[InstallTreeEntry] = []
+  snapshot_install_tree_walk(w, root, "", out)?
+  // Insertion sort by relative path for deterministic byte-for-byte comparison.
+  for i in 1..<out.length() {
+    let key = out[i]
+    let mut j = i
+    while j > 0 && out[j - 1].rel > key.rel {
+      out[j] = out[j - 1]
+      j -= 1
+    }
+    out[j] = key
+  }
+  Ok(out)
+}
+
+fn diff_install_tree(
+  w : World, root : String, before : Array[InstallTreeEntry], label : String,
+) -> Result[Unit, String] {
+  let after = snapshot_install_tree(w, root)?
+  let mut diff = ""
+  let mut i = 0
+  let mut j = 0
+  while i < before.length() && j < after.length() {
+    let b = before[i]
+    let a = after[j]
+    if b.rel < a.rel {
+      diff = diff + " removed=" + b.rel
+      i += 1
+    } else if b.rel > a.rel {
+      diff = diff + " added=" + a.rel
+      j += 1
+    } else {
+      if b.kind != a.kind {
+        diff = diff + " kind-changed=" + b.rel + "(" + b.kind + "->" + a.kind + ")"
+      } else if !sfx_same(b.bytes, a.bytes) {
+        diff = diff + " bytes-changed=" + b.rel
+      }
+      i += 1
+      j += 1
+    }
+  }
+  while i < before.length() {
+    diff = diff + " removed=" + before[i].rel
+    i += 1
+  }
+  while j < after.length() {
+    diff = diff + " added=" + after[j].rel
+    j += 1
+  }
+  if diff == "" { Ok(()) } else { Err(label + ": install tree mutated:" + diff) }
+}
+
+fn assert_install_tree_unchanged(
+  w : World, root : String, before : Array[InstallTreeEntry], label : String,
+) -> Unit {
+  must_ok(diff_install_tree(w, root, before, label))
+}
+
+fn combine_test_and_cleanup(outcome : Result[Unit, String], cleaned : Result[Unit, String]) -> Result[Unit, String] {
+  match (outcome, cleaned) {
+    (Ok(_), Ok(_)) => Ok(())
+    (Err(err), Ok(_)) => Err(err)
+    (Ok(_), Err(clean_err)) => Err("cleanup failed: " + clean_err)
+    (Err(err), Err(clean_err)) => Err(err + "; cleanup failed: " + clean_err)
+  }
+}
+
+fn write_flipped_copy(w : World, src : String, dst : String) -> Result[Unit, String] {
+  let raw = io_result(fs::read_file(w, src))?
+  if raw.length() == 0 { return Err("cannot flip empty file " + src) }
+  let copy = Bytes::new(raw.length())
+  for i in 0..<raw.length() { copy[i] = raw[i] }
+  let last = copy.length() - 1
+  copy[last] = (copy[last].to_int() ^ 0xFF).to_byte()
+  io_result(fs::write_file(w, dst, copy))
+}
+
+fn seed_refusal_install_tree_result(w : World, root : String, version : String, with_prior_status : Bool) -> Result[Unit, String] {
+  let write_file = fn(rel : String, text : String) -> Result[Unit, String] {
+    let path = path_join(root, rel)
+    io_result(fs::create_dir_all(w, path_dir(path)))?
+    io_result(fs::write_file(w, path, text.to_bytes()))
+  }
+  write_file("Application/chrome.exe", "installed-chrome-" + version)?
+  write_file("Application/zan-version.json", "{\"version\":\"" + version + "\"}")?
+  write_file("Application/locales/en-US.pak", "locale-bytes-" + version)?
+  for name in ["ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    write_file(name, "installed-" + name + "-" + version)?
+  }
+  write_file(".zan-installed", "zan=" + version + "\r\nlayout=machine-application-v1\r\n")?
+  if with_prior_status {
+    write_file(
+      MACHINE_PUBLIC_STATUS_FILE,
+      "{\"stage\":\"grant-sandbox\",\"code\":15,\"version\":\"0.5.15\"}\n",
+    )?
+  }
+  Ok(())
+}
+
+fn seed_refusal_install_tree(w : World, root : String, version : String, with_prior_status : Bool) -> Unit {
+  must_ok(seed_refusal_install_tree_result(w, root, version, with_prior_status))
+}
+
+fn build_refusal_setup_exe_result(w : World, tmp : String, tag : String, version : String) -> Result[String, String] {
+  let src = path_join(tmp, "payload-" + tag)
+  let stub = path_join(tmp, "stub-" + tag)
+  let ui = path_join(tmp, "ui-" + tag)
+  let exe = path_join(tmp, "Setup-" + tag + ".exe")
+  io_result(fs::create_dir_all(w, src))?
+  io_result(fs::write_file(w, ui, ("Installer UI " + version).to_bytes()))?
+  io_result(fs::write_file(w, stub, sfx_test_pe(4096)))?
+  for name in ["chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
+    io_result(fs::write_file(w, path_join(src, name), ("new-" + version + "-" + name).to_bytes()))?
+  }
+  io_result(fs::write_file(w, path_join(src, "zan-version.json"), ("{\"version\":\"" + version + "\"}").to_bytes()))?
+  let _ = pack_sfx(w, stub, ui, "", src, version, exe)?
+  Ok(exe)
+}
+
+fn build_refusal_setup_exe(w : World, tmp : String, tag : String, version : String) -> String {
+  must_ok(build_refusal_setup_exe_result(w, tmp, tag, version))
+}
+
+test "machine_write_failure_stage leaves install tree byte-identical for every non-15/16 refusal exit code" (w : World) {
+  // Only post-refusal apply/swap/marker failures (15/16) may write updater-status.json.
+  // Every pre-commit refusal/pre-flight/cancellation code (including DLL hardening 10)
+  // must leave the installation tree byte-identical.
+  let refusal_codes = [-1, 0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 17, 1223]
+  let stages = ["busy", "uac", "acl-guard", "conflict", "marker", "setup", "swap", "grant-sandbox", "delta-base", "delta-unpack", "service"]
+  for with_prior_status in [false, true] {
+    let tmp = mk_tmp(w, "refusal-stage-prop")
+    let root = path_join(tmp, "Zan")
+    seed_refusal_install_tree(w, root, "0.5.14", with_prior_status)
+    let before = must_ok(snapshot_install_tree(w, root))
+    for code in refusal_codes {
+      for stage in stages {
+        machine_write_failure_stage(root, stage, code, "0.5.15")
+        assert_install_tree_unchanged(
+          w,
+          root,
+          before,
+          "status_write prior=" + with_prior_status.to_string() + " code=" + code.to_string() + " stage=" + stage,
+        )
+      }
+    }
+    let _ = fs::remove_all(w, tmp)
+  }
+}
+
+test "silent and install-pipe machine Setup pre-commit refusals leave install tree byte-identical and preserve swap/cleanup exit 15" (w : World) {
+  for with_prior_status in [false, true] {
+    let tmp = mk_tmp(w, "setup-refusal-prop")
+    let root = path_join(tmp, "Zan")
+    seed_refusal_install_tree(w, root, "0.5.15", with_prior_status)
+    let setup_upgrade = build_refusal_setup_exe(w, tmp, "0.5.16", "0.5.16")
+    let setup_downgrade = build_refusal_setup_exe(w, tmp, "0.5.14", "0.5.14")
+    let setup_bad_trailer = path_join(tmp, "Setup-corrupt.exe")
+    write_fake(w, setup_bad_trailer, "not-a-valid-sfx")
+    let setup_bad_ui = path_join(tmp, "Setup-bad-ui.exe")
+    let raw_upgrade = must_ok(io_result(fs::read_file(w, setup_upgrade)))
+    let file_u = must_ok(fs_result(fs_ops::open_ro(setup_upgrade)))
+    let trailer_u = must_ok(read_sfx_trailer(file_u))
+    let _ = file_u.close()
+    let tampered = Bytes::new(raw_upgrade.length())
+    for i in 0..<raw_upgrade.length() { tampered[i] = raw_upgrade[i] }
+    let ui_off = trailer_u.ui_offset.to_int()
+    tampered[ui_off] = (tampered[ui_off].to_int() ^ 0xFF).to_byte()
+    must_ok(io_result(fs::write_file(w, setup_bad_ui, tampered)))
+
+    let programs = path_join(tmp, "Programs")
+    let desktop = path_join(tmp, "Desktop")
+    let missing_desktop = path_join(tmp, "MissingDesktop")
+    let linked_desktop = path_join(tmp, "LinkedDesktop")
+    let menu = path_join(programs, "Zan")
+    must_ok(io_result(fs::create_dir_all(w, menu)))
+    must_ok(io_result(fs::create_dir_all(w, desktop)))
+    must_ok(io_result(fs::symlink_dir(w, desktop, linked_desktop)))
+
+    // 1. Silent (/S) entry (silent=true, install_pipe disabled -> never pipe-cancelled):
+    // pre-commit refusal exits leave the installation tree byte-identical.
+    let silent_cases = [
+      ("downgrade-conflict", 17),
+      ("shortcut-missing-preflight", 12),
+      ("shortcut-reparse-commit", 12),
+      ("corrupt-sfx-trailer", 15),
+      ("tampered-ui-sha256", 15),
+    ]
+    for item in silent_cases {
+      let (name, expected_code) = item
+      let before = must_ok(snapshot_install_tree(w, root))
+      let log : Array[String] = []
+      let base = setup_fixture(w, root, true, "", log)
+      let mut engine = SetupEngine::{ ..base, silent: true, idle_wait_ms: 150 }
+      let mut exe = setup_upgrade
+      if name == "downgrade-conflict" {
+        exe = setup_downgrade
+      } else if name == "shortcut-missing-preflight" {
+        engine = SetupEngine::{
+          ..engine,
+          open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] {
+            setup_shortcut_guard(w, e, menu, missing_desktop)?
+            base.open_shell(e)
+          },
+        }
+      } else if name == "shortcut-reparse-commit" {
+        engine = SetupEngine::{
+          ..engine,
+          open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] {
+            let s = base.open_shell(e)?
+            Ok(SetupShell::{
+              ..s,
+              create_shortcuts: fn(_dir : String, _desktop : Bool) -> Result[Unit, String] {
+                setup_shortcut_guard(w, e, menu, linked_desktop)
+              },
+            })
+          },
+        }
+      } else if name == "corrupt-sfx-trailer" {
+        exe = setup_bad_trailer
+      } else if name == "tampered-ui-sha256" {
+        exe = setup_bad_ui
+      }
+      let res = setup_machine_transaction_finalize(engine, setup_fixture_run(w, engine, exe, false))
+      debug_assert(res.is_err(), name + " must refuse")
+      debug_assert(engine.code == expected_code, name + " exit code expected " + expected_code.to_string() + ", got " + engine.code.to_string())
+      assert_install_tree_unchanged(w, root, before, name + " prior=" + with_prior_status.to_string())
+    }
+
+    // 2. Install-pipe (--install-pipe) entry (silent=false, pipe enabled):
+    // 2a. Pre-swap cancellation during prepare exits 1 and leaves install tree byte-identical.
+    let before_cancel = must_ok(snapshot_install_tree(w, root))
+    let cancel_engine = SetupEngine::{ ..setup_fixture(w, root, true, "cancel", []), silent: false, idle_wait_ms: 150 }
+    let cancel_res = setup_machine_transaction_finalize(cancel_engine, setup_fixture_run(w, cancel_engine, setup_upgrade, false))
+    debug_assert(cancel_res.is_err() && cancel_engine.code == 1, "pipe pre-swap cancel exits 1")
+    assert_install_tree_unchanged(w, root, before_cancel, "pipe-cancel-1 prior=" + with_prior_status.to_string())
+
+    // 2b. Swap/commit failure even when pipe becomes cancelled preserves exit 15 (never downgraded to 1),
+    // and broken-pipe error emission still preserves exit 15 instead of turning into fail(1, e).
+    let before_swap_fail = must_ok(snapshot_install_tree(w, root))
+    let mut swap_cancelled = false
+    let swap_base = setup_fixture(w, root, true, "", [])
+    let swap_engine = SetupEngine::{
+      ..swap_base,
+      silent: false,
+      idle_wait_ms: 150,
+      pipe: SetupPipe::{ emit: swap_base.pipe.emit, cancelled: fn() -> Bool { swap_cancelled } },
+      open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] {
+        let s = swap_base.open_shell(e)?
+        Ok(SetupShell::{
+          ..s,
+          create_shortcuts: fn(_dir : String, _desktop : Bool) -> Result[Unit, String] {
+            swap_cancelled = true
+            Err("commit failure after late cancel")
+          },
+        })
+      },
+    }
+    let swap_res = setup_machine_transaction_finalize(swap_engine, setup_fixture_run(w, swap_engine, setup_upgrade, false))
+    debug_assert(swap_res.is_err() && swap_engine.code == 15, "swap failure preserves exit 15 even when cancelled")
+    let broken_pipe = SetupPipe::{
+      emit: fn(_line : String) -> Result[Unit, String] { Err("broken pipe") },
+      cancelled: fn() -> Bool { true },
+    }
+    let pipe_opts = setup_args(["--install-pipe"], "")
+    let reported_15 = setup_windows_report_error(w, bind_windows_host(), broken_pipe, pipe_opts, swap_engine, "commit failure")
+    debug_assert(reported_15 == 15, "broken pipe error write still preserves exit 15")
+    assert_install_tree_unchanged(w, root, before_swap_fail, "pipe-swap-fail-15 prior=" + with_prior_status.to_string())
+
+    // 2c. Pre-swap cancellation whose abandon() cleanup fails upgrades exit to 15 and outer finalize keeps 15.
+    let mut cleanup_cancelled = false
+    let cleanup_base = setup_fixture(w, root, true, "", [])
+    let bad_slot = path_join(root, "current.json.new")
+    let cleanup_engine = SetupEngine::{
+      ..cleanup_base,
+      silent: false,
+      idle_wait_ms: 150,
+      pipe: SetupPipe::{ emit: cleanup_base.pipe.emit, cancelled: fn() -> Bool { cleanup_cancelled } },
+      grant: fn(_stage : String) -> Result[Unit, String] {
+        // Place a directory in a prepared file slot so abandon() cleanup fails after cancel.
+        must_ok(io_result(fs::create_dir_all(w, bad_slot)))
+        cleanup_cancelled = true
+        Ok(())
+      },
+    }
+    let cleanup_res = setup_machine_transaction_finalize(cleanup_engine, setup_fixture_run(w, cleanup_engine, setup_upgrade, false))
+    debug_assert(cleanup_res is Err(msg) && msg.contains("cleanup failed"), "abandon cleanup failure reported")
+    debug_assert(cleanup_engine.code == 15, "failed abandon after cancel keeps exit 15 across outer finalize")
+    let _ = fs::remove_dir(w, bad_slot)
+    let _ = setup_remove(w, path_join(root, ".zan-staging"))
+
+    // 2d. Commit shortcut guard (exit 12) whose abandon() cleanup fails upgrades to exit 15 (never 12 or 1).
+    let mut commit12_cancelled = false
+    let commit12_base = setup_fixture(w, root, true, "", [])
+    let commit12_engine = SetupEngine::{
+      ..commit12_base,
+      silent: false,
+      idle_wait_ms: 150,
+      pipe: SetupPipe::{ emit: commit12_base.pipe.emit, cancelled: fn() -> Bool { commit12_cancelled } },
+      open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] {
+        let s = commit12_base.open_shell(e)?
+        Ok(SetupShell::{
+          ..s,
+          create_shortcuts: fn(_dir : String, _desktop : Bool) -> Result[Unit, String] {
+            must_ok(io_result(fs::create_dir_all(w, bad_slot)))
+            commit12_cancelled = true
+            setup_shortcut_guard(w, e, menu, linked_desktop)
+          },
+        })
+      },
+    }
+    let commit12_res = setup_machine_transaction_finalize(commit12_engine, setup_fixture_run(w, commit12_engine, setup_upgrade, false))
+    debug_assert(commit12_res is Err(msg) && msg.contains("cleanup failed"), "commit-12 cleanup failure reported")
+    debug_assert(commit12_engine.code == 15, "commit-12 with failed abandon upgrades to exit 15")
+    let _ = fs::remove_dir(w, bad_slot)
+    let _ = setup_remove(w, path_join(root, ".zan-staging"))
+
+    // 2e. Post-commit marker removal failure (exit 16) with late cancel locks exit 16
+    // across outer finalize and broken-pipe error emission (distinct from pre-commit refusals).
+    let marker16_root = path_join(tmp, "Marker16Zan")
+    seed_refusal_install_tree(w, marker16_root, "0.5.15", with_prior_status)
+    let mut marker16_cancelled = false
+    let marker16_base = setup_fixture(w, marker16_root, true, "", [])
+    let marker16_engine = SetupEngine::{
+      ..marker16_base,
+      silent: false,
+      idle_wait_ms: 150,
+      pipe: SetupPipe::{ emit: marker16_base.pipe.emit, cancelled: fn() -> Bool { marker16_cancelled } },
+      open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] {
+        let s = marker16_base.open_shell(e)?
+        Ok(SetupShell::{
+          ..s,
+          create_shortcuts: fn(_dir : String, _desktop : Bool) -> Result[Unit, String] {
+            // Turn .zan-staging into a directory right as commit succeeds so post-commit removal fails (exit 16).
+            let marker_path = path_join(marker16_root, ".zan-staging")
+            must_ok(io_result(fs::remove_file(w, marker_path)))
+            must_ok(io_result(fs::create_dir_all(w, marker_path)))
+            marker16_cancelled = true
+            Ok(())
+          },
+        })
+      },
+    }
+    let marker16_res = setup_machine_transaction_finalize(marker16_engine, setup_fixture_run(w, marker16_engine, setup_upgrade, false))
+    debug_assert(marker16_res.is_err() && marker16_engine.code == 16, "post-commit marker removal failure preserves exit 16 despite cancel")
+    let reported_16 = setup_windows_report_error(w, bind_windows_host(), broken_pipe, pipe_opts, marker16_engine, "marker removal failed")
+    debug_assert(reported_16 == 16, "broken pipe error write preserves exit 16")
+
+    // 3. Exit 14: unowned installation tree (missing .zan-installed) must stay byte-identical.
+    let unowned_root = path_join(tmp, "UnownedZan")
+    write_fake(w, path_join(unowned_root, "Application/chrome.exe"), "foreign-app")
+    if with_prior_status {
+      write_fake(
+        w,
+        path_join(unowned_root, MACHINE_PUBLIC_STATUS_FILE),
+        "{\"stage\":\"grant-sandbox\",\"code\":15,\"version\":\"0.5.15\"}\n",
+      )
+    }
+    let before_unowned = must_ok(snapshot_install_tree(w, unowned_root))
+    let unowned_engine = SetupEngine::{ ..setup_fixture(w, unowned_root, true, "", []), silent: true, idle_wait_ms: 150 }
+    let unowned_res = setup_machine_transaction_finalize(unowned_engine, setup_fixture_run(w, unowned_engine, setup_upgrade, false))
+    debug_assert(unowned_res.is_err() && unowned_engine.code == 14, "unowned directory exits 14")
+    assert_install_tree_unchanged(w, unowned_root, before_unowned, "unowned-exit-14 prior=" + with_prior_status.to_string())
+
+    let _ = fs::remove_all(w, tmp)
+  }
+}
+
+test "Windows machine updater and Setup refusal matrix leaves install tree byte-identical across all refusal codes" (w : World) {
+  if !os::is_windows() { return }
+  let id = must_ok(io_result(rand::random_hex(w, 12)))
+  let parent = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  must_ok(machine_parents(parent))
+  let dir = path_join(parent, "Zan-Refusal-Prop-" + id)
+  must_ok(win_result(win_ops::ensure_admin_only_dir(dir)))
+
+  let run = fn() -> Result[Unit, String] {
+    let check = fn(cond : Bool, msg : String) -> Result[Unit, String] {
+      if cond { Ok(()) } else { Err(msg) }
+    }
+    let data = path_join(dir, "Updater")
+    let target = path_join(dir, "Target")
+    for d in [data, target] { win_result(win_ops::ensure_admin_only_dir(d))? }
+    let helper = build_win_lock_holder_result(w, dir)?
+    let signed = env_get(w, "ZAN_SIGNED_PE").unwrap_or("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    let signer = machine_signer(signed)?
+    let icacls = machine_system_tool("icacls.exe")?
+
+    let setup_0515 = build_refusal_setup_exe_result(w, dir, "0.5.15", "0.5.15")?
+    let setup_0513 = build_refusal_setup_exe_result(w, dir, "0.5.13", "0.5.13")?
+    io_result(fs::write_file(w, path_join(target, "chrome.exe"), "new browser 0.5.15".to_bytes()))?
+    io_result(fs::write_file(w, path_join(target, "zan-version.json"), "{\"version\":\"0.5.15\"}".to_bytes()))?
+    io_result(fs::write_file(w, path_join(target, "zan.ico"), "new icon".to_bytes()))?
+    for name in ["ZanLauncher.exe", "zan-updater.exe"] {
+      machine_install_root_file(w, signed, path_join(target, name))?
+    }
+
+    let seed = Bytes::new(32)
+    let key = match crypto::ed25519_public_key(seed) {
+      Ok(k) => UpdateKey::{ id: "refusal-prop", root: true, public_key: k }
+      Err(_) => return Err("failed to derive test key")
+    }
+    let bad_seed = Bytes::new(32)
+    bad_seed[0] = (1).to_byte()
+    let signed_digest = hash_bundle_file(w, signed)?
+    let tampered_pe = path_join(dir, "tampered-pe.exe")
+    write_flipped_copy(w, signed, tampered_pe)?
+
+    for with_prior_status in [false, true] {
+      let tag = if with_prior_status { "with-status" } else { "no-status" }
+      let root = path_join(dir, "Zan-" + tag)
+      let app = path_join(root, MACHINE_APP_DIR_NAME)
+      let app_exe = path_join(app, "chrome.exe")
+      win_result(win_ops::ensure_admin_only_dir(root))?
+      seed_refusal_install_tree_result(w, root, "0.5.14", with_prior_status)?
+
+      // Build a valid delta for this root's Application tree.
+      let patch = path_join(dir, "patch-" + tag + ".zdelta")
+      let base_sha = scan_bundle_tree(w, app, "win32-x64")?.sha256
+      let to_tree = build_release_delta(w, app, target, "win32-x64", "0.5.14", "0.5.15", patch)?.to_tree
+      let patch_digest = hash_bundle_file(w, patch)?
+      let tampered_patch = path_join(dir, "tampered-patch-" + tag + ".zdelta")
+      write_flipped_copy(w, patch, tampered_patch)?
+      // Guarantee delta.size < 80% of installer.size regardless of host PE compression ratio.
+      let delta_full_size = if signed_digest.size > patch_digest.size * 2L + 1024L {
+        signed_digest.size
+      } else {
+        patch_digest.size * 2L + 1024L
+      }
+
+      let make_manifest = fn(ver : String, paused : Bool, include_win : Bool, installer_size : Int64) -> Manifest {
+        let m = test_update_manifest()
+        let a = m.platforms["win32-x64"]
+        let d = DeltaArtifact::{ ..a.deltas[0], from_version: "0.5.14", from_tree_sha256: base_sha, size: patch_digest.size, sha256: patch_digest.sha256 }
+        let plat = PlatformArtifact::{
+          ..a,
+          installer: FileArtifact::{ ..a.installer, size: installer_size, sha256: signed_digest.sha256 },
+          deltas: [d],
+          tree_sha256: to_tree,
+        }
+        let platforms : Map[String, PlatformArtifact] = Map()
+        if include_win {
+          platforms["win32-x64"] = plat
+        } else {
+          platforms["darwin-arm64"] = test_macos_artifact(m)
+        }
+        Manifest::{ ..m, version: ver, paused, platforms }
+      }
+      let m_ok = make_manifest("0.5.15", false, true, signed_digest.size)
+      let env_ok = marshal_envelope(sign_update_with_base64_key(m_ok, key.id, base64::encode(seed))?)
+      let env_delta_ok = marshal_envelope(sign_update_with_base64_key(make_manifest("0.5.15", false, true, delta_full_size), key.id, base64::encode(seed))?)
+      let env_bad_sig = marshal_envelope(sign_update_with_base64_key(m_ok, key.id, base64::encode(bad_seed))?)
+      let env_paused = marshal_envelope(sign_update_with_base64_key(make_manifest("0.5.15", true, true, signed_digest.size), key.id, base64::encode(seed))?)
+      let env_no_plat = marshal_envelope(sign_update_with_base64_key(make_manifest("0.5.15", false, false, signed_digest.size), key.id, base64::encode(seed))?)
+      let env_downgrade = marshal_envelope(sign_update_with_base64_key(make_manifest("0.5.13", false, true, signed_digest.size), key.id, base64::encode(seed))?)
+      let env_delta_downgrade = marshal_envelope(sign_update_with_base64_key(make_manifest("0.5.13", false, true, delta_full_size), key.id, base64::encode(seed))?)
+      let env_replay = marshal_envelope(sign_update_with_base64_key(make_manifest("0.5.14", false, true, signed_digest.size), key.id, base64::encode(seed))?)
+
+      let cfg = MachineApply::{
+        idle_wait_ms: 150,
+        root,
+        data,
+        publisher: MachineTrustAnchor::Signed(signer),
+        keys: [key],
+        now: parse_rfc3339(m_ok.published_at)?.secs,
+        setup: fn(_w : World, _exe : String) -> Result[Int, String] { Err("refusal path must not run Setup") },
+        mutex: "Global\\ZanRefusalProp-" + id + "-" + tag,
+      }
+      let reg = MachineRegistration::{
+        hive: win_ops::RegHive::CurrentUser,
+        key: "Software\\ZanRefusalProp-" + id + "-" + tag,
+        notify: fn() -> Result[Unit, String] { Err("refusal path must not notify") },
+      }
+
+      // 1. Setup initial busy refusal (exit 3) — release lock before asserting.
+      let before = snapshot_install_tree(w, root)?
+      let h1 = start_win_lock_holder_result(w, helper, "file", app_exe, path_join(dir, "busy1-" + tag + ".ready"))?
+      let e_busy1 = SetupEngine::{ ..setup_fixture(w, root, true, "", []), silent: true, idle_wait_ms: 150 }
+      let r_busy1 = setup_fixture_run(w, e_busy1, setup_0515, false)
+      release_win_lock_holder_result(w, h1)?
+      check(r_busy1.is_err() && e_busy1.code == 3, "setup initial busy exit 3 (" + tag + ")")?
+      diff_install_tree(w, root, before, "setup-initial-busy-3 " + tag)?
+
+      // 2. Setup late busy refusal after staging & .zan-staging write (exit 3) — release lock before asserting.
+      let mut h2 : Option[proc::Child] = None
+      let base2 = setup_fixture(w, root, true, "", [])
+      let e_busy2 = SetupEngine::{
+        ..base2,
+        silent: true,
+        idle_wait_ms: 150,
+        grant: fn(_stage : String) -> Result[Unit, String] {
+          h2 = Some(start_win_lock_holder_result(w, helper, "file", app_exe, path_join(dir, "busy2-" + tag + ".ready"))?)
+          Ok(())
+        },
+      }
+      let r_busy2 = setup_fixture_run(w, e_busy2, setup_0515, false)
+      if h2 is Some(c) { release_win_lock_holder_result(w, c)? }
+      check(r_busy2.is_err() && e_busy2.code == 3, "setup late busy exit 3 (" + tag + ")")?
+      diff_install_tree(w, root, before, "setup-late-busy-3 " + tag)?
+
+      // 3. Delta initial busy refusal (exit 3) — release lock before asserting.
+      let h3 = start_win_lock_holder_result(w, helper, "file", app_exe, path_join(dir, "busy3-" + tag + ".ready"))?
+      let r_delta_busy = test_delta_apply(w, cfg, env_delta_ok, patch, reg)
+      release_win_lock_holder_result(w, h3)?
+      check(r_delta_busy? == 3, "delta initial busy exit 3 (" + tag + ")")?
+      diff_install_tree(w, root, before, "delta-initial-busy-3 " + tag)?
+
+      // 4. Installer mutex busy refusal (exit 4) on both full and delta paths — release mutex before asserting.
+      let h4 = start_win_lock_holder_result(w, helper, "mutex", cfg.mutex, path_join(dir, "mutex-" + tag + ".ready"))?
+      let r_full_mutex = test_apply_input(w, cfg, env_ok, signed)
+      let r_delta_mutex = test_delta_apply(w, cfg, env_delta_ok, patch, reg)
+      release_win_lock_holder_result(w, h4)?
+      check(r_full_mutex? == 4, "full mutex busy exit 4 (" + tag + ")")?
+      check(r_delta_mutex? == 4, "delta mutex busy exit 4 (" + tag + ")")?
+      diff_install_tree(w, root, before, "mutex-busy-4 " + tag)?
+
+      // 5. Pre-commit signature, paused, missing-platform, same-length SHA-256 digest, and Authenticode refusals.
+      for item in [
+        ("bad-envelope-sig", env_bad_sig, signed, "manifest signature verification failed"),
+        ("paused-manifest", env_paused, signed, "manifest is paused"),
+        ("missing-platform", env_no_plat, signed, "manifest missing win32-x64"),
+        ("payload-digest-mismatch", env_ok, tampered_pe, "machine installer digest mismatch"),
+      ] {
+        let (name, env_raw, input_path, expected_err) = item
+        let r = test_apply_input(w, cfg, env_raw, input_path)
+        check(
+          match r {
+            Err(msg) => msg.contains(expected_err)
+            Ok(_) => false
+          },
+          name + " full expected error '" + expected_err + "' (" + tag + ")",
+        )?
+        diff_install_tree(w, root, before, "full-" + name + " " + tag)?
+      }
+      let r_delta_digest = test_delta_apply(w, cfg, env_delta_ok, tampered_patch, reg)
+      check(
+        match r_delta_digest {
+          Err(msg) => msg.contains("machine installer digest mismatch")
+          Ok(_) => false
+        },
+        "delta same-length digest mismatch (" + tag + ")",
+      )?
+      diff_install_tree(w, root, before, "delta-digest-mismatch " + tag)?
+      let bad_pub_cfg = MachineApply::{
+        ..cfg,
+        publisher: MachineTrustAnchor::Signed(MachineSigner::{ ..signer, issuer: sha_repeat("0") }),
+      }
+      let r_bad_pub = test_apply_input(w, bad_pub_cfg, env_ok, signed)
+      check(
+        match r_bad_pub {
+          Err(msg) => msg.contains("Setup publisher or issuing CA differs from the protected updater")
+          Ok(_) => false
+        },
+        "authenticode publisher/CA mismatch (" + tag + ")",
+      )?
+      diff_install_tree(w, root, before, "full-authenticode-mismatch " + tag)?
+
+      // 6. Downgrade & conflict/replay refusals (exit 17) and redirected PF64 refusal (exit 11).
+      check(test_apply_input(w, cfg, env_downgrade, signed)? == 17, "full downgrade exit 17 (" + tag + ")")?
+      diff_install_tree(w, root, before, "full-downgrade-17 " + tag)?
+      check(test_delta_apply(w, cfg, env_delta_downgrade, patch, reg)? == 17, "delta downgrade exit 17 (" + tag + ")")?
+      diff_install_tree(w, root, before, "delta-downgrade-17 " + tag)?
+      let e_down = SetupEngine::{ ..setup_fixture(w, root, true, "", []), silent: true, idle_wait_ms: 150 }
+      check(setup_fixture_run(w, e_down, setup_0513, false).is_err() && e_down.code == 17, "setup downgrade exit 17 (" + tag + ")")?
+      diff_install_tree(w, root, before, "setup-downgrade-17 " + tag)?
+      let e_redir = SetupEngine::{ ..setup_fixture(w, root, true, "", []), silent: true, idle_wait_ms: 150 }
+      check(setup_machine_transaction(w, e_redir, setup_0515, false, root).is_err() && e_redir.code == 11, "pf64 redirect exit 11 (" + tag + ")")?
+      diff_install_tree(w, root, before, "setup-redirect-11 " + tag)?
+
+      // Record watermark at 0.5.14 to test replay refusal (exit 17).
+      let replay_data = path_join(dir, "Updater-replay-" + tag)
+      win_result(win_ops::ensure_admin_only_dir(replay_data))?
+      machine_write_mark(w, path_join(replay_data, "watermark.json"), Watermark::{
+        high_water_version: "0.5.14", high_water_published_at: "2026-01-01T00:00:00Z", revoked_key_ids: [],
+      })?
+      let replay_cfg = MachineApply::{ ..cfg, data: replay_data }
+      check(test_apply_input(w, replay_cfg, env_replay, signed)? == 17, "replay exit 17 (" + tag + ")")?
+      diff_install_tree(w, root, before, "full-replay-17 " + tag)?
+
+      // 7. Reparse point / symlink path-security refusal (exit 12) on delta & Setup inspect.
+      let link_target = path_join(dir, "external-" + tag + ".txt")
+      io_result(fs::write_file(w, link_target, "external".to_bytes()))?
+      let bad_link = path_join(root, "current.json")
+      io_result(fs::symlink_file(w, link_target, bad_link))?
+      let before_12 = snapshot_install_tree(w, root)?
+      let r_delta_12 = test_delta_apply(w, cfg, env_delta_ok, patch, reg)
+      let e_12 = SetupEngine::{ ..setup_fixture(w, root, true, "", []), silent: true, idle_wait_ms: 150 }
+      let r_setup_12 = setup_machine_locked(w, e_12, setup_0515, false, setup_inspect_machine)
+      let diff_12 = diff_install_tree(w, root, before_12, "symlink-12 " + tag)
+      let _ = fs::remove_file(w, bad_link)
+      check(r_delta_12? == 12, "delta symlink exit 12 (" + tag + ")")?
+      check(r_setup_12.is_err() && e_12.code == 12, "setup symlink exit 12 (" + tag + ")")?
+      diff_12?
+
+      // 8. Unsafe ACL refusal (exit 13) on delta & Setup inspect.
+      let weak_file = path_join(root, "current.json")
+      io_result(fs::write_file(w, weak_file, "{\"version\":\"0.5.14\"}".to_bytes()))?
+      let _ = run_updater_tool(w, [icacls, weak_file, "/grant", "*S-1-5-32-545:(M)", "/Q"])?
+      let before_13 = snapshot_install_tree(w, root)?
+      let r_delta_13 = test_delta_apply(w, cfg, env_delta_ok, patch, reg)
+      let e_13 = SetupEngine::{ ..setup_fixture(w, root, true, "", []), silent: true, idle_wait_ms: 150 }
+      let r_setup_13 = setup_machine_locked(w, e_13, setup_0515, false, setup_inspect_machine)
+      let diff_13 = diff_install_tree(w, root, before_13, "unsafe-acl-13 " + tag)
+      let _ = fs::remove_file(w, weak_file)
+      check(r_delta_13? == 13, "delta unsafe ACL exit 13 (" + tag + ")")?
+      check(r_setup_13.is_err() && e_13.code == 13, "setup unsafe ACL exit 13 (" + tag + ")")?
+      diff_13?
+
+      // 9. Missing machine installation marker refusal (exit 14) on delta path.
+      let no_marker_root = path_join(dir, "Zan-NoMarker-" + tag)
+      win_result(win_ops::ensure_admin_only_dir(no_marker_root))?
+      io_result(fs::create_dir_all(w, path_join(no_marker_root, "Application")))?
+      io_result(fs::write_file(w, path_join(no_marker_root, "Application/chrome.exe"), "no-marker".to_bytes()))?
+      if with_prior_status {
+        io_result(fs::write_file(
+          w,
+          path_join(no_marker_root, MACHINE_PUBLIC_STATUS_FILE),
+          "{\"stage\":\"grant-sandbox\",\"code\":15,\"version\":\"0.5.15\"}\n".to_bytes(),
+        ))?
+      }
+      let before_14 = snapshot_install_tree(w, no_marker_root)?
+      let no_marker_cfg = MachineApply::{ ..cfg, root: no_marker_root }
+      check(test_delta_apply(w, no_marker_cfg, env_delta_ok, patch, reg)? == 14, "delta missing marker exit 14 (" + tag + ")")?
+      diff_install_tree(w, no_marker_root, before_14, "delta-missing-marker-14 " + tag)?
+    }
+    Ok(())
+  }
+  let outcome = run()
+  let cleaned = io_result(fs::remove_all(w, dir))
+  must_ok(combine_test_and_cleanup(outcome, cleaned))
 }
